@@ -1105,7 +1105,8 @@ mod unicode_escape_tests {
         let t: String = decode_controls("3/4\\U+2300 EMT 45\\U+00B0").iter().map(|x| x.0).collect();
         assert_eq!(t, "3/4⌀ EMT 45°");
         assert_eq!(crate::mtext::plain_mtext("A\\PB \\U+2300 C"), "A\nB ⌀ C");
-        assert_eq!(crate::mtext::plain_mtext("x\\M+18140y"), "x?y");
+        // `\M+1` is Shift-JIS: 8140 is the ideographic space (decoded since upstream #1036).
+        assert_eq!(crate::mtext::plain_mtext("x\\M+18140y"), "x\u{3000}y");
         // Field codes show as #### and the text around them stays (battle test F1).
         assert_eq!(crate::mtext::plain_mtext("FILE %<\\AcVar Filename \\f \"%fn2\">% DATE %<\\AcVar Date>% END"), "FILE #### DATE #### END");
         // Not an escape: kept as typed.
