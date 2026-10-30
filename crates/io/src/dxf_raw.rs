@@ -8,7 +8,8 @@
 //! entities of types CADaddy doesn't model among the written ones (the entity writer leaves them
 //! out), puts the data back on the records that still exist and points each reference at what now
 //! has the role it named. Kept objects get new handles above the written ones (so they never
-//! collide with the handles the writer hands out). A reference to something that is gone is
+//! collide with the handles the writer hands out), except an object kept as its DWG bytes, which
+//! keeps its own when no written record has it (its bytes name handles). A reference to something that is gone is
 //! dropped (from reactor lists and dictionaries) or written as the null handle `0`; objects whose
 //! owner is gone go with it.
 
@@ -769,6 +770,10 @@ pub(crate) struct Scan<'d> {
     at: HashSet<u64>,
     own_xdict: HashSet<u64>,
     max_handle: u64,
+    /// Kept objects stored as their DWG bytes ([`is_raw_dwg`]), and those whose handle a written
+    /// record has: the others keep their own handle ([`Finisher::new`]).
+    raw: HashSet<u64>,
+    raw_taken: HashSet<u64>,
 }
 
 impl<'d> Scan<'d> {
@@ -783,8 +788,11 @@ impl<'d> Scan<'d> {
         }
         let mut extras: HashSet<u64> = f.entities.keys().map(|h| h.0).collect();
         extras.extend(all_entities(d).filter(|e| !e.common.xdata.is_empty()).map(|e| e.handle.0));
+        let raw = f.objects.iter().filter(|o| is_raw_dwg(&o.tags)).map(|o| o.handle.0).collect();
         Some(Scan {
             d,
+            raw,
+            raw_taken: HashSet::new(),
             ents: entity_handles(d),
             extras,
             place: Place::default(),
@@ -807,6 +815,11 @@ impl<'d> Scan<'d> {
         if let Some(m) = max_handle(body) {
             self.max_handle = self.max_handle.max(m);
         }
+        if !self.raw.is_empty()
+            && let Some(h) = head(body).handle.as_deref().and_then(handle).map(|h| h.0).filter(|h| self.raw.contains(h))
+        {
+            self.raw_taken.insert(h);
+        }
         let framing = matches!(kind.as_str(), "SECTION" | "ENDSEC");
         match sec.as_str() {
             "TABLES" if !framing => self.tables.push((kind, body.to_vec())),
@@ -825,6 +838,11 @@ impl<'d> Scan<'d> {
             _ => {}
         }
     }
+}
+
+/// Whether a kept object's groups are an object stored as its DWG bytes (`RAW_SUBCLASS`).
+fn is_raw_dwg(tags: &[RawTag]) -> bool {
+    tags.iter().any(|t| t.code == 100 && t.value.trim() == cadaddy_dwgcodec::entities::RAW_SUBCLASS)
 }
 
 /// Records a [`Scan`] kept, as [`identities`] takes them.
@@ -1112,7 +1130,25 @@ impl<'d> Finisher<'d> {
         let top = scan.max_handle.max(seed);
         let mut next = seed.max(top.saturating_add(1));
         let mut alive: HashMap<String, String> = HashMap::new();
-        for o in f.objects.iter().filter(|o| alive_memo.get(&o.handle.hex()) == Some(&true)) {
+        // An object kept as its DWG bytes (the bridge read, or CADaddy's own DWG reader) keeps its
+        // own handle when no written record has it: the references in its bytes name handles, and
+        // a save writes it back with the handle it had. One whose handle is taken is renumbered
+        // like the others. (The header's seed is raised past every handle written.)
+        let live = |o: &&ForeignObject| alive_memo.get(&o.handle.hex()) == Some(&true);
+        let mut taken: HashSet<u64> = HashSet::new();
+        for o in f.objects.iter().filter(live).filter(|o| scan.raw.contains(&o.handle.0)) {
+            if !scan.raw_taken.contains(&o.handle.0) && !written.contains(&o.handle.0) && taken.insert(o.handle.0) {
+                alive.insert(o.handle.hex(), o.handle.hex());
+            }
+        }
+        for o in f.objects.iter().filter(live) {
+            if alive.contains_key(&o.handle.hex()) {
+                continue;
+            }
+            while next < u64::MAX && taken.contains(&next) {
+                next += 1;
+            }
+            taken.insert(next);
             alive.insert(o.handle.hex(), format!("{next:X}"));
             next = next.saturating_add(1);
         }
