@@ -111,6 +111,7 @@ mod scopesplit;
 mod shapes;
 mod short_jamb_walls;
 mod site_services;
+mod sitecircuit;
 mod sitework;
 mod slabarea;
 mod soak5speed;

@@ -117,6 +117,7 @@ pub(crate) struct RouteRules {
     pub gear: GearRules,
     pub cable: CableRoute,
     pub switch_legs: SwitchLegs,
+    pub site: site::SiteRules,
 }
 
 /// How a cable (NM, MC, AC) runs between the boxes of a room's walls (Q6200 branchruns).
@@ -732,6 +733,10 @@ pub(crate) struct Field {
     /// The raceways routed on the level so far (Q6552): a later route keeps clear of them as of
     /// any obstacle, but they are no model element (no handle to report).
     laid: RefCell<Laid>,
+    /// The building's footprint on the level (its floors and shell, Q6677), its level's name and
+    /// the tolerance (a wall thickness, drawing units): a piece farther outside it is out across
+    /// the site, as bad as a blocked one. None: not known, nothing judged.
+    outline: Option<(std::rc::Rc<super::propfill::Footprints>, String, f64)>,
 }
 
 /// The most raceway pieces a level keeps for the routes after them.
@@ -812,7 +817,23 @@ impl Field {
                 }
             }
         }
-        Field { obs, cell, grid, frames: HashMap::new(), laid: RefCell::default() }
+        Field { obs, cell, grid, frames: HashMap::new(), laid: RefCell::default(), outline: None }
+    }
+    /// The building's footprint on `level` (Q6677): a path's pieces outside it by more than `tol`
+    /// (drawing units) count against it.
+    pub(crate) fn set_outline(&mut self, fps: std::rc::Rc<super::propfill::Footprints>, level: &str, tol: f64) {
+        if fps.has(level) && tol.is_finite() {
+            self.outline = Some((fps, level.to_string(), tol.max(0.0)));
+        }
+    }
+    /// How many of a path's inner points and pieces' middles lie outside the building's footprint
+    /// by more than its tolerance (its ends are the boxes it joins, judged by themselves).
+    fn outside_pieces(&self, path: &[Vec2]) -> usize {
+        let Some((fps, level, tol)) = &self.outline else { return 0 };
+        let out = |p: Vec2| fps.outside(level, p).is_some_and(|o| o.is_finite() && o > *tol);
+        let inner = path.iter().skip(1).take(path.len().saturating_sub(2)).filter(|p| out(**p)).count();
+        let mids = path.windows(2).filter(|w| matches!(w, [a, b] if out((*a + *b) * 0.5))).count();
+        inner + mids
     }
     fn c(v: f64, cell: f64) -> i64 {
         (v / cell).floor().clamp(-1e12, 1e12) as i64
@@ -1467,8 +1488,9 @@ pub(crate) fn route_leg_of(a: Vec2, b: Vec2, tiers: &[f64], r: f64, field: &Fiel
         let tiers_changed = l.z.windows(2).filter(|w| matches!(w, [p, q] if (p - q).abs() > 1e-9)).count() as f64;
         // Blocked pieces (and changes of tier through a framing member, Q6631) first, then
         // crossings of the raceways laid before (Q6552).
+        // A piece out across the site (outside the building's footprint, Q6677) is as bad.
         (
-            (l.blocked.len() + l.through, l.crossings.len()),
+            (l.blocked.len() + l.through + field.outside_pieces(&l.pts), l.crossings.len()),
             poly_len(&l.pts) + bend * (l.pts.len().saturating_sub(2) as f64 + tiers_changed) + bore * l.holes as f64,
         )
     };
@@ -2566,6 +2588,9 @@ pub(crate) struct Routed {
     /// box's circuit took on as its own buried raceway: its pieces carry the circuit now, so
     /// the keynote's empty copy goes.
     pub keynote_taken: BTreeSet<String>,
+    /// The circuit tags (ids) whose loads all stand on the site (Q6677): their buried raceway
+    /// carries them, so their estimated routes through the building go.
+    pub site: BTreeSet<String>,
 }
 
 /// The feeder a circuit's breaker serves, when it is one: its panel's schedule row for the
@@ -3291,6 +3316,10 @@ pub(crate) fn route(d: &Drawing, sp: &BuildingSpec) -> Routed {
             });
         }
     }
+    // The loads standing on the site (outside the building, at grade): carried by their buried
+    // raceway, never by building branch raceway out across the site (Q6677).
+    let site_loads = site::split(d, sp, &mut devs, rl, upf);
+    let site_fed = site::feed(sp, &site_loads, &gear, rl, upf, super::ugcircuit::spec_minimum(d));
     let mut obstacles: BTreeMap<String, Vec<Obs>> = BTreeMap::new();
     let mut n_obs = 0usize;
     // A run the build offset round something (its route corrected) turns back on itself: its
@@ -3385,6 +3414,14 @@ pub(crate) fn route(d: &Drawing, sp: &BuildingSpec) -> Routed {
     // shared empty one lays none.
     for l in sp.levels.iter().take(MAX_DEVICES) {
         fields.entry(l.name.to_ascii_lowercase()).or_insert_with(|| Field::new(Vec::new(), upf));
+    }
+    // Each level's building footprint: no route out across the site (Q6677).
+    {
+        let fps = std::rc::Rc::new(super::propfill::Footprints::of(d, sp));
+        let tol = rl.site.wall_ft.max(0.0) * upf;
+        for (k, f) in fields.iter_mut() {
+            f.set_outline(fps.clone(), k, tol);
+        }
     }
     let member_source = members.first().map(|m| m.source.clone()).unwrap_or_default();
     // The built ceilings by level (each room's from its elevations or RCP area, the RCPs'): their
@@ -4241,6 +4278,11 @@ pub(crate) fn route(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let Some(tag) = tag_at(c.tag) else { continue };
         let members: Vec<&Dev> = c.devs.iter().filter_map(|i| devs.get(*i)).collect();
         if members.is_empty() {
+            // A circuit whose loads all stand on the site: its buried raceway carries it (Q6677).
+            if site_fed.circuits.contains(&(c.level.to_ascii_lowercase(), c.label.trim().to_ascii_uppercase())) {
+                out.site.insert(tag.id.clone());
+                continue;
+            }
             // Listed after the routing, unless its label is routed under another of its tags.
             no_device.push((tag.id.clone(), c.label.clone(), c.level.clone(), tag_sheet(tag)));
             continue;
@@ -6189,6 +6231,9 @@ pub(crate) fn route(d: &Drawing, sp: &BuildingSpec) -> Routed {
     out.report["lv_outlets"] = json!(lv_outlets.len());
     out.report["lv_pathways"] = lv_out.report;
     out.report["fire_alarm"] = fa_out.report;
+    out.report["site_loads"] = site_fed.report;
+    // The check: no routed branch run reaches out across the site (Q6677).
+    out.report["branch_outside_building"] = site::outside_branch(d, sp, &runs, BRANCH_SYSTEM, rl, upf);
     out.cable = cable_paths;
     out.runs = runs;
     // The documents route the slab level's homeruns below the slab (Q6348): every routing does.
@@ -6197,6 +6242,7 @@ pub(crate) fn route(d: &Drawing, sp: &BuildingSpec) -> Routed {
     }
     out.runs.extend(lv_out.runs);
     out.runs.extend(fa_out.runs);
+    out.runs.extend(site_fed.runs);
     // Every run the routing writes has the shape the spec's own check asks (Q6662): a leg of no
     // length or a height per point is mended, one that can't be is dropped, each with a note.
     out.report["runs_checked"] = check_runs(&mut out.runs, upf);
@@ -6794,14 +6840,16 @@ pub(crate) fn apply(sp: &mut BuildingSpec, routed: &Routed) -> Replaced {
             || r.system == lv::LV_SYSTEM
             || fa::is_system(&r.system)
             || (r.system == super::printcond::CIRCUIT_SYSTEM
-                && c.is_some_and(|c| routed_tags.contains(c) || routed.feeders.contains(c) || elsewhere.contains(c)))
+                && c.is_some_and(|c| routed_tags.contains(c) || routed.feeders.contains(c) || elsewhere.contains(c) || routed.site.contains(c)))
+            // The site runs an earlier routing proposed: this routing proposes its own (Q6677).
+            || site::is_proposal(r)
     };
     let room = MAX_RUNS.saturating_sub(replaced.runs.len());
     replaced.runs.extend(
         sp.mep
             .runs
             .iter()
-            .filter(|r| r.system != BRANCH_SYSTEM && r.system != lv::LV_SYSTEM && !fa::is_system(&r.system) && gone(r))
+            .filter(|r| r.system != BRANCH_SYSTEM && r.system != lv::LV_SYSTEM && !fa::is_system(&r.system) && !site::is_proposal(r) && gone(r))
             .take(room)
             .cloned(),
     );
@@ -6946,7 +6994,7 @@ pub(crate) fn apply(sp: &mut BuildingSpec, routed: &Routed) -> Replaced {
 pub(crate) fn unrouted(d: &Drawing, sp: &BuildingSpec) -> BuildingSpec {
     let mut out = sp.clone();
     // The low-voltage pathways and the fire alarm circuits are the routing's own (none read).
-    out.mep.runs.retain(|r| r.system != lv::LV_SYSTEM && !fa::is_system(&r.system));
+    out.mep.runs.retain(|r| r.system != lv::LV_SYSTEM && !fa::is_system(&r.system) && !site::is_proposal(r));
     out.tags.retain(|t| t.kind != lv::TAG_KIND && t.kind != fa::TAG_KIND);
     // A routing went in: its routed runs, or circuits it set aside for want of a device (Q6489).
     if !sp.mep.runs.iter().any(|r| r.system == BRANCH_SYSTEM) && !sp.tags.iter().any(|t| t.fields.contains_key(NOT_ROUTED)) {
@@ -6981,7 +7029,7 @@ pub(crate) fn unrouted(d: &Drawing, sp: &BuildingSpec) -> BuildingSpec {
     // Nor a keynote's under-slab run a floor box's circuit took on (read again since).
     let mut have: BTreeSet<String> =
         out.mep.runs.iter().filter(|r| r.system == super::printcond::CIRCUIT_SYSTEM || r.system == super::ugplan::E_UG).map(key).collect();
-    for r in base.runs.into_iter().take(MAX_RUNS) {
+    for r in base.runs.into_iter().take(MAX_RUNS).filter(|r| !site::is_proposal(r)) {
         if have.insert(key(&r)) {
             out.mep.runs.push(r);
         }
@@ -7764,6 +7812,8 @@ pub(crate) use gap::panel_end_makeup_ft;
 pub(crate) mod fa;
 #[path = "conduitroute_lv.rs"]
 pub(crate) mod lv;
+#[path = "conduitroute_site.rs"]
+pub(crate) mod site;
 #[path = "conduitroute_size.rs"]
 pub(crate) mod size;
 

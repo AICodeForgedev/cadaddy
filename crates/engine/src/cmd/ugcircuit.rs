@@ -492,6 +492,29 @@ pub(crate) fn site_carries(sp: &BuildingSpec, label: &str) -> bool {
     })
 }
 
+/// The buried run that carries circuit `label` (a breaker of it), whatever made it (the site
+/// plan, the underground plan, a note): its id. `skip`: runs not counted (a routing's own
+/// proposals). None: no buried run carries it.
+pub(crate) fn carrying_run<'a>(sp: &'a BuildingSpec, label: &str, skip: &dyn Fn(&MepRun) -> bool) -> Option<&'a str> {
+    let want = breakers(sp, label);
+    if want.is_empty() {
+        return None;
+    }
+    let mut seen: BTreeMap<&str, bool> = BTreeMap::new();
+    for r in sp.mep.runs.iter().take(MAX_RUNS).filter(|r| is_buried(&r.id) && !skip(r)) {
+        let Some(l) = label_of(&r.id) else { continue };
+        let hit = *seen.entry(l).or_insert_with(|| {
+            breakers(sp, l)
+                .iter()
+                .any(|b| want.iter().any(|w| b.panel.eq_ignore_ascii_case(&w.panel) && b.numbers.iter().any(|n| w.numbers.contains(n))))
+        });
+        if hit {
+            return Some(r.id.as_str());
+        }
+    }
+    None
+}
+
 /// The specification's minimum raceway size as the job read it (`spec 26 05 33: Minimum Raceway
 /// Size: 1/2-inch`), when it gives one.
 pub(crate) fn spec_minimum(d: &cadaddy_doc::Drawing) -> Option<(f64, String)> {
@@ -570,6 +593,28 @@ mod tests {
         let b = breakers(&sp, "Q-4,6");
         assert_eq!((b.len(), b[0].poles, b[0].trip), (1, 2, None));
         assert!(breakers(&sp, "SITE").is_empty());
+    }
+
+    /// Q6677: the buried run carrying a circuit is found by its breakers, whatever made it; a run
+    /// the caller skips (a routing's own proposal) carries nothing.
+    #[test]
+    fn the_buried_run_carrying_a_circuit_is_found_by_its_breakers() {
+        let mut sp = spec();
+        let run = |id: &str, src: &str| {
+            let mut r = super::super::printcond::run(super::super::ugplan::E_UG, "L1", src, vec![[0.0, 0.0], [120.0, 0.0]], 1.0, -2.0);
+            r.id = id.into();
+            r
+        };
+        sp.mep.runs.push(run(&run_id("L1", "LP2-7, LP2-9", "S-1.0"), "S-1"));
+        sp.mep.runs.push(run(&run_id("L1", "LP2-11,13", "route.0"), "mine"));
+        sp.mep.runs.push(run("R5", "E-0"));
+        let none = |_: &MepRun| false;
+        assert_eq!(carrying_run(&sp, "LP2-9", &none), Some(run_id("L1", "LP2-7, LP2-9", "S-1.0").as_str()));
+        // A two-pole breaker named by its first number: carried.
+        assert!(carrying_run(&sp, "LP2-11", &none).is_some());
+        assert!(carrying_run(&sp, "LP2-11", &|r: &MepRun| r.source_sheet == "mine").is_none(), "its own proposal skipped");
+        assert!(carrying_run(&sp, "LP2-5", &none).is_none(), "no buried run names it");
+        assert!(carrying_run(&sp, "SITE", &none).is_none(), "no breaker named");
     }
 
     #[test]
