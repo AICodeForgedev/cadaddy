@@ -105,12 +105,18 @@ pub(crate) fn read_titled(texts: &[TextItem], segs: &[(Vec2, Vec2)], title: &str
 /// lines end (no rule under the last row).
 pub(crate) fn read_at(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, sheet: &str) -> Option<GridTable> {
     let h = t.height.max(1e-9);
-    // The header: the first text line under the title.
+    // The header: the first text line under the title, of the texts printed under the title
+    // itself (a note beside the table, level with the title's foot, is no header line); of any
+    // text in the title's reach when none is (fix-luminaire-plan-mark-real-table-unread).
+    let under =
+        |x: &&TextItem| x.rotation.abs() < 0.05 && x.at.y < t.at.y - 0.2 * h && x.at.y > t.at.y - 6.0 * h && (x.at.x - t.at.x).abs() < 40.0 * h;
     let header_y = texts
         .iter()
-        .filter(|x| x.rotation.abs() < 0.05 && x.at.y < t.at.y - 0.2 * h && x.at.y > t.at.y - 6.0 * h && (x.at.x - t.at.x).abs() < 40.0 * h)
+        .filter(under)
+        .filter(|x| under_title(t, x))
         .map(|x| x.at.y)
-        .max_by(f64::total_cmp)?;
+        .max_by(f64::total_cmp)
+        .or_else(|| texts.iter().filter(under).map(|x| x.at.y).max_by(f64::total_cmp))?;
     let tol = 0.05 * h;
     // The header's lettering height: a rule is longer than a letter's stroke (a sheet lettered
     // in strokes keeps them as lines, and a letter's stem crosses the header's baseline).
@@ -151,7 +157,8 @@ pub(crate) fn read_at(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, s
     xs.sort_by(f64::total_cmp);
     xs.dedup_by(|a, b| (*a - *b).abs() < 0.2 * h);
     if xs.len() < 3 {
-        return None;
+        // No grid crosses the header: the table is read by where its words are printed.
+        return read_by_words(texts, t, header_y, sheet);
     }
     let (x0, x1) = (xs.first().copied()?, xs.last().copied()?);
     // Where the column lines end under the header, followed down line by line (a column drawn
@@ -339,14 +346,48 @@ pub(crate) fn read_at(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, s
             rows.push(gather(lo, y + 0.7 * hk));
         }
     } else if lower.len() >= 2 {
-        for w in lower.windows(2).take(MAX_ROWS) {
-            let r = gather(w[1], w[0]);
-            // Another table drawn on under it (its notes' table): its title's row ends this one.
-            if another_title(&r) {
-                break;
-            }
-            if r.iter().any(|c| !c.is_empty()) {
-                rows.push(r);
+        // A band holding several rows (the table ruled under its header and at its foot, none
+        // between its rows): each first-column line printed level with texts of two other
+        // columns or more starts a row, the lines down to the next its own; a mark wrapped onto
+        // its cell's next line stays one row (fix-luminaire-plan-mark-real-table-unread).
+        let starts = |lo: f64, hi: f64| -> Vec<(f64, f64)> {
+            let mut ks: Vec<(f64, f64)> = texts
+                .iter()
+                .filter(|x| x.rotation.abs() < 0.05 && x.at.y > lo && x.at.y < hi && col(x.at.x) == Some(0) && !x.value.trim().is_empty())
+                .filter(|k| {
+                    let level: std::collections::BTreeSet<usize> = texts
+                        .iter()
+                        .filter(|x| x.rotation.abs() < 0.05 && (x.at.y - k.at.y).abs() < 0.5 * k.height.max(1e-9) && x.at.x < x1)
+                        .filter_map(|x| col(x.at.x))
+                        .filter(|c| *c > 0)
+                        .collect();
+                    level.len() >= 2
+                })
+                .map(|x| (x.at.y, x.height.max(1e-9)))
+                .collect();
+            ks.sort_by(|a, b| b.0.total_cmp(&a.0));
+            ks.dedup_by(|a, b| (a.0 - b.0).abs() < 0.5 * b.1);
+            ks
+        };
+        'bands: for w in lower.windows(2).take(MAX_ROWS) {
+            let ks = starts(w[1], w[0]);
+            let bands: Vec<(f64, f64)> = if ks.len() < 2 {
+                vec![(w[1], w[0])]
+            } else {
+                ks.iter()
+                    .enumerate()
+                    .map(|(i, (y, hk))| (ks.get(i + 1).map_or(w[1], |(n, hn)| n + 0.7 * hn), if i == 0 { w[0] } else { y + 0.7 * hk }))
+                    .collect()
+            };
+            for (lo, hi) in bands {
+                let r = gather(lo, hi);
+                // Another table drawn on under it (its notes' table): its title's row ends this one.
+                if another_title(&r) {
+                    break 'bands;
+                }
+                if r.iter().any(|c| !c.is_empty()) && rows.len() < MAX_ROWS {
+                    rows.push(r);
+                }
             }
         }
     } else {
@@ -381,6 +422,253 @@ pub(crate) fn read_at(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, s
     })
 }
 
+/// Where a text is printed across the sheet `(x0, x1)`: from its insertion point, a capital's
+/// width a letter ([`CAP_EM`]).
+fn printed_span(x: &TextItem) -> (f64, f64) {
+    (x.at.x, x.at.x + CAP_EM * x.height.max(0.0) * x.value.trim().chars().count() as f64)
+}
+
+/// Whether `x` is printed under the title `t`: across its width, or a couple of its letter
+/// heights to either side.
+fn under_title(t: &TextItem, x: &TextItem) -> bool {
+    let (t0, t1) = printed_span(t);
+    let (x0, x1) = printed_span(x);
+    let m = 2.0 * t.height.max(1e-9);
+    x1 >= t0 - m && x0 <= t1 + m
+}
+
+/// A blank band under a header word this many of its heights wide ends the header line (a
+/// column of long notes leaves a wide gap before its heading; the next thing on the sheet is
+/// further).
+const MAX_HEADER_GAP_H: f64 = 30.0;
+/// Header words closer than this many of their heights are one heading (`MOUNTING` `TYPE`).
+const HEADING_WORD_GAP_H: f64 = 1.0;
+/// A blank band between a table's text lines this many letter heights tall ends it (a blank
+/// line between groups of rows is two or three).
+const MAX_BLANK_H: f64 = 8.0;
+/// A cell's text may start this many letter heights left of the first heading (a mark centred
+/// under a short heading).
+const KEY_LEFT_H: f64 = 3.0;
+
+/// The table under the title `t` read by where its words are printed, for a table drawn with no
+/// grid crossing its header (`header_y` its first line under the title): its key heading and
+/// the lines stacked under it in its cell (`PLAN` over `MARK`), the header row the words within
+/// a letter height of the key heading's last line (the words over it name the columns under
+/// them, a group heading too), its columns split at the blank bands between the header's words
+/// that no row's text crosses, and its rows the lines starting with a text in the key column,
+/// the lines down to the next one (a wrapped catalog number, a note's next line) their own.
+/// Blank lines between groups of rows don't end it; a text across the key column (a note under
+/// the table), another table's title or heading, or a wide blank band does
+/// (fix-luminaire-plan-mark-real-table-unread). None when its header has less than three
+/// columns or it has no row.
+fn read_by_words(texts: &[TextItem], t: &TextItem, header_y: f64, sheet: &str) -> Option<GridTable> {
+    let h = t.height.max(1e-9);
+    // (its header and rows reach as far as its words go on, the key heading is under the title)
+    let flat: Vec<&TextItem> = texts.iter().filter(|x| x.rotation.abs() < 0.05 && x.height.is_finite() && x.height > 0.0).collect();
+    // The key heading (`TYPE`, `MARK`, `PLAN` over `MARK`): a schedule's words are read only
+    // under one (lettering under a title, a plan's notes, is no table). The highest in the
+    // header's lines (a group heading may be over it), under the title when one is, the nearest
+    // the title's start; then the lines stacked under it in its cell.
+    let keys: Vec<&TextItem> = flat
+        .iter()
+        .copied()
+        .filter(|x| {
+            x.at.y < header_y + 0.5 * x.height && x.at.y > header_y - 2.5 * x.height && (x.at.x - t.at.x).abs() < 40.0 * h && key_heading(&x.value)
+        })
+        .collect();
+    let titled: Vec<&TextItem> = keys.iter().copied().filter(|x| under_title(t, x)).collect();
+    let keys = if titled.is_empty() { keys } else { titled };
+    let top = keys.iter().map(|x| x.at.y).max_by(f64::total_cmp)?;
+    let mut key =
+        keys.iter().copied().filter(|x| top - x.at.y < 0.5 * x.height).min_by(|a, b| (a.at.x - t.at.x).abs().total_cmp(&(b.at.x - t.at.x).abs()))?;
+    for _ in 0..MAX_HEADER_BANDS {
+        let k = key;
+        let next = flat
+            .iter()
+            .copied()
+            .filter(|x| {
+                x.at.y < k.at.y - 0.5 * k.height
+                    && x.at.y > k.at.y - 2.2 * k.height
+                    && (x.at.x - k.at.x).abs() < 2.0 * k.height
+                    && key_heading(&x.value)
+            })
+            .max_by(|a, b| a.at.y.total_cmp(&b.at.y));
+        match next {
+            Some(n) => key = n,
+            None => break,
+        }
+    }
+    let (yk, hh) = (key.at.y, key.height);
+    // The header row: the words within a letter height of the key heading's last line, side by
+    // side from the key heading out until a wide blank band.
+    let mut row: Vec<&TextItem> = flat.iter().copied().filter(|x| x.at.y >= yk - 0.5 * hh && x.at.y <= yk + hh).collect();
+    row.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+    let at = row.iter().position(|x| std::ptr::eq(*x, key))?;
+    let gap_ok = |a: &TextItem, b: &TextItem| b.at.x - printed_span(a).1 <= MAX_HEADER_GAP_H * hh;
+    let mut lo = at;
+    while lo > 0 && row.get(lo - 1).zip(row.get(lo)).is_some_and(|(a, b)| gap_ok(a, b)) {
+        lo -= 1;
+    }
+    let mut hi = at;
+    while row.get(hi).zip(row.get(hi + 1)).is_some_and(|(a, b)| gap_ok(a, b)) {
+        hi += 1;
+    }
+    // Its headings: words closer than a space or two are one.
+    let mut heads: Vec<(f64, f64, String)> = Vec::new();
+    for x in row.get(lo..=hi).unwrap_or_default() {
+        let (s, e) = printed_span(x);
+        match heads.last_mut() {
+            Some(last) if s - last.1 < HEADING_WORD_GAP_H * hh => {
+                last.1 = last.1.max(e);
+                last.2.push(' ');
+                last.2.push_str(x.value.trim());
+            }
+            _ => heads.push((s, e, x.value.trim().to_string())),
+        }
+    }
+    if heads.len() < 3 {
+        return None;
+    }
+    let (first, last) = (heads.first()?.clone(), heads.last()?.clone());
+    let (x0, x1) = (first.0 - KEY_LEFT_H * hh, last.1 + hh);
+    // The key column ends where the next heading starts.
+    let key_end = heads.get(1).map_or(x1, |n| n.0);
+    // The rows: the text lines under the header row.
+    let mut body: Vec<&TextItem> = flat.iter().copied().filter(|x| x.at.y < yk - 0.5 * hh && x.at.x >= x0 && x.at.x <= x1).collect();
+    body.sort_by(|a, b| b.at.y.total_cmp(&a.at.y).then(a.at.x.total_cmp(&b.at.x)));
+    let mut lines: Vec<Vec<&TextItem>> = Vec::new();
+    for x in body {
+        match lines.last_mut() {
+            Some(l) if l.first().is_some_and(|f| f.at.y - x.at.y < 0.5 * f.height.max(x.height)) => l.push(x),
+            _ => lines.push(vec![x]),
+        }
+    }
+    let mut rows_lines: Vec<Vec<&TextItem>> = Vec::new();
+    let mut prev_y = yk;
+    for l in lines {
+        let Some(y) = l.first().map(|x| x.at.y) else { continue };
+        if prev_y - y > MAX_BLANK_H * hh || rows_lines.len() >= MAX_ROWS {
+            break;
+        }
+        let printed: Vec<String> = l.iter().map(|x| x.value.trim().to_string()).collect();
+        if another_title(&printed) {
+            break;
+        }
+        let in_key: Vec<&&TextItem> = l.iter().filter(|x| x.at.x < key_end - 0.5 * hh).collect();
+        if !in_key.is_empty() {
+            // A text across the key column into the next (a note under the table), or another
+            // table's key heading: the table has ended.
+            if in_key.iter().any(|x| printed_span(x).1 > key_end + hh || key_heading(&x.value)) {
+                break;
+            }
+            rows_lines.push(l);
+        } else if let Some(r) = rows_lines.last_mut() {
+            r.extend(l);
+        } else {
+            // (a line between the header and the first row's mark is no row's)
+            continue;
+        }
+        prev_y = y;
+    }
+    if rows_lines.is_empty() {
+        return None;
+    }
+    // The columns: split at the blank band between two headings that no text of the header or
+    // the rows crosses (its middle; between the headings' own words when every band is crossed).
+    let mut covered: Vec<(f64, f64)> = heads.iter().map(|(s, e, _)| (*s, *e)).collect();
+    covered.extend(rows_lines.iter().flatten().map(|x| printed_span(x)));
+    covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut xs = vec![x0];
+    for w in heads.windows(2) {
+        let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+        let (ca, cb) = ((a.0 + a.1) / 2.0, (b.0 + b.1) / 2.0);
+        let mut best: Option<(f64, f64)> = None;
+        let mut reach = ca;
+        for (s, e) in covered.iter().copied().filter(|(s, e)| *e > ca && *s < cb) {
+            if s > reach && best.is_none_or(|(p, q)| s - reach > q - p) {
+                best = Some((reach, s));
+            }
+            reach = reach.max(e);
+        }
+        if cb > reach && best.is_none_or(|(p, q)| cb - reach > q - p) {
+            best = Some((reach, cb));
+        }
+        let split = best.map_or(if a.1 < b.0 { (a.1 + b.0) / 2.0 } else { (ca + cb) / 2.0 }, |(p, q)| (p + q) / 2.0);
+        xs.push(split.max(xs.last().copied().unwrap_or(x0)));
+    }
+    xs.push(x1);
+    let col = |x: &TextItem| {
+        let (s, e) = printed_span(x);
+        let c = (s + e) / 2.0;
+        xs.windows(2).position(|w| c >= w[0] && c < w[1]).or_else(|| (c >= x1).then_some(heads.len() - 1))
+    };
+    // Each column's right side as printed: its widest text's end (where a wrapped catalog number
+    // reaches).
+    let mut rights = vec![f64::NEG_INFINITY; heads.len()];
+    for x in rows_lines.iter().flatten() {
+        if let Some(r) = col(x).and_then(|i| rights.get_mut(i)) {
+            *r = r.max(printed_span(x).1);
+        }
+    }
+    let gather = |items: &[&TextItem]| -> Vec<String> {
+        let mut cells = vec![String::new(); heads.len()];
+        let mut last: Vec<Option<&TextItem>> = vec![None; heads.len()];
+        let mut sorted: Vec<&TextItem> = items.to_vec();
+        sorted.sort_by(|a, b| b.at.y.total_cmp(&a.at.y).then(a.at.x.total_cmp(&b.at.x)));
+        let mut seen: Vec<&TextItem> = Vec::new();
+        for x in sorted {
+            if seen.iter().any(|s| s.value == x.value && (s.at - x.at).len() < 0.5 * s.height.max(x.height)) {
+                continue;
+            }
+            seen.push(x);
+            let Some(i) = col(x) else { continue };
+            let right = rights.get(i).copied().unwrap_or(f64::INFINITY);
+            let prev = last.get(i).copied().flatten();
+            if let Some(c) = cells.get_mut(i) {
+                if !c.is_empty() && !prev.is_some_and(|p| catalog_wraps(p, x, right)) {
+                    c.push(' ');
+                }
+                c.push_str(x.value.trim());
+            }
+            if let Some(l) = last.get_mut(i) {
+                *l = Some(x);
+            }
+        }
+        cells
+    };
+    // The headings: the words over each (the key heading's first lines, a group heading over the
+    // columns its width covers, else the one it is printed over), then its own.
+    let mut headers: Vec<String> = Vec::with_capacity(heads.len());
+    let mut over: Vec<&TextItem> =
+        flat.iter().copied().filter(|x| x.at.y > yk + hh && x.at.y < header_y + 0.6 * x.height && x.at.x >= x0 && x.at.x <= x1).collect();
+    over.sort_by(|a, b| b.at.y.total_cmp(&a.at.y).then(a.at.x.total_cmp(&b.at.x)));
+    for (i, (s, e, name)) in heads.iter().enumerate() {
+        let c = (s + e) / 2.0;
+        let mut words: Vec<&str> = over
+            .iter()
+            .filter(|x| {
+                let (p, q) = printed_span(x);
+                let spans = c >= p - hh && c <= q + hh;
+                spans || (col(x) == Some(i) && !heads.iter().any(|(s2, e2, _)| (s2 + e2) / 2.0 >= p - hh && (s2 + e2) / 2.0 <= q + hh))
+            })
+            .map(|x| x.value.trim())
+            .collect();
+        words.push(name);
+        headers.push(words.join(" "));
+    }
+    let rows: Vec<Vec<String>> = rows_lines.iter().map(|r| gather(r)).collect();
+    let bottom = rows_lines.last().and_then(|r| r.iter().map(|x| x.at.y).min_by(f64::total_cmp)).unwrap_or(yk) - 0.5 * hh;
+    let (notes, notes_bottom) = notes_under(texts, x0, x1, bottom);
+    Some(GridTable {
+        headers,
+        rows,
+        sheet: sheet.to_string(),
+        title: t.value.trim().to_string(),
+        notes,
+        extent: [x0, notes_bottom.min(bottom), x1, t.at.y + h],
+    })
+}
+
 /// Lines of a key heading stacked in one cell (or header bands it spans) looked at, at most.
 const MAX_HEADER_BANDS: usize = 3;
 
@@ -404,8 +692,10 @@ const CAP_EM: f64 = 0.6;
 /// letters, digits and separators that ends on a separator or reaches the cell's right side, and
 /// `next` one word of the same. Such a number is one value, joined with no space.
 fn catalog_wraps(prev: &TextItem, next: &TextItem, right: f64) -> bool {
-    let catalog_word = |v: &str| !v.is_empty() && v.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '-' | '/' | '.'));
-    let (p, n) = (prev.value.trim(), next.value.trim());
+    let catalog_word =
+        |v: &str| !v.is_empty() && v.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '-' | '/' | '.' | '(' | ')'));
+    // (the next line's first word goes on with the number: `...-(L50)-INVE` over `RTED LENSE`)
+    let (p, n) = (prev.value.trim(), next.value.split_whitespace().next().unwrap_or(""));
     let h = prev.height.max(1e-9);
     if (prev.at.y - next.at.y) < 0.5 * h || !catalog_word(p) || !catalog_word(n) {
         return false;
@@ -413,11 +703,12 @@ fn catalog_wraps(prev: &TextItem, next: &TextItem, right: f64) -> bool {
     let shaped = p.len() >= MIN_CATALOG_LEN && p.contains(['-', '/']) && p.chars().any(|c| c.is_ascii_digit());
     // (a long plain word under it is a description's next word, not a number's tail)
     let tail = n.len() <= MAX_PLAIN_TAIL || n.contains(['-', '/']) || n.chars().any(|c| c.is_ascii_digit());
-    if !tail {
+    if !shaped || !tail {
         return false;
     }
     let ends = prev.at.x + CAP_EM * h * p.chars().count() as f64;
-    shaped && (p.ends_with(['-', '/']) || ends >= right - 2.0 * CAP_EM * h)
+    // A number ending on a separator, or its next line starting with one (`-N-F1`), goes on.
+    p.ends_with(['-', '/']) || n.starts_with(['-', '/']) || ends >= right - 2.0 * CAP_EM * h
 }
 
 /// The extent `(x0, x1)` of the horizontal rule at `y` that `span` is a piece of: the pieces
@@ -752,6 +1043,208 @@ mod tests {
                 "{name}: {tb:#?}"
             );
         }
+    }
+
+    /// A two-line PLAN / MARK luminaire schedule laid out as a real sheet prints it (sheet
+    /// inches): the title at the table's left over a header whose other headings sit on MARK's
+    /// line, `LUMINAIRE SOURCE` and `ELECTRICAL` group headings level with PLAN, values centred
+    /// in their columns, a catalog number wrapped onto its cell's next line (twice, once mid
+    /// word), blank lines between groups of rows, a NOTES column of left-aligned notes wrapped
+    /// onto more lines, a NOTE under the table across its key column; beside it a note level
+    /// with the title's foot, another PLAN / MARK schedule above it and a title block to the
+    /// right. Made-up marks and catalog numbers.
+    fn plan_mark_sheet() -> Vec<TextItem> {
+        let at = |x: f64, y: f64, h: f64, v: &str| TextItem { value: v.to_string(), at: Vec2::new(x, y), height: h, rotation: 0.0 };
+        let (hd, rw) = (0.081, 0.079);
+        let mut v = vec![
+            at(16.94, 6.17, 0.26, "LUMINAIRE SCHEDULE"),
+            // beside the table, level with the title's foot and the header
+            at(12.63, 6.25, 0.08, "TIME SWITCH"),
+            at(12.63, 6.115, 0.08, "SEE DIAGRAM FOR"),
+            at(12.63, 5.99, 0.08, "NUMBER OF CIRCUITS"),
+            // another PLAN / MARK schedule above
+            at(22.0, 8.17, 0.26, "LIGHTING DEVICE SCHEDULE"),
+            at(21.97, 7.97, hd, "PLAN"),
+            at(21.96, 7.84, hd, "MARK"),
+            at(22.41, 7.84, hd, "MOUNTING TYPE"),
+            at(24.0, 7.84, hd, "DESCRIPTION"),
+            at(26.0, 7.84, hd, "VOLTAGE"),
+            at(22.0, 7.69, rw, "OS"),
+            at(22.41, 7.69, rw, "CEILING"),
+            at(24.0, 7.69, rw, "SENSOR"),
+            at(26.1, 7.69, rw, "120"),
+            // the header
+            at(23.56, 5.97, hd, "LUMINAIRE SOURCE"),
+            at(26.34, 5.97, hd, "ELECTRICAL"),
+            at(16.92, 5.95, hd, "PLAN"),
+            at(16.9, 5.82, hd, "MARK"),
+            at(17.36, 5.82, hd, "MANUFACTURER"),
+            at(19.14, 5.82, hd, "MODEL"),
+            at(20.4, 5.82, hd, "MOUNTING TYPE"),
+            at(21.68, 5.82, hd, "FINISH"),
+            at(22.41, 5.82, hd, "SOURCE TYPE"),
+            at(23.52, 5.82, hd, "LUMENS"),
+            at(24.31, 5.82, hd, "COLOR TEMP (K)"),
+            at(25.48, 5.82, hd, "CRI"),
+            at(26.04, 5.82, hd, "VOLTAGE"),
+            at(26.83, 5.82, hd, "LOAD (VA)"),
+            at(28.98, 5.82, hd, "NOTES"),
+            // a title block at the right
+            at(32.31, 3.35, 0.07, "Engineer:"),
+            at(32.31, 3.11, 0.07, "Drawn"),
+            at(32.33, 2.68, 0.12, "ELECTRICAL SCHEDULES"),
+            // under the table, across its key column
+            at(16.86, 3.06, 0.08, "NOTE: LUMINAIRES SHALL BE FURNISHED BY THE OWNER'S SUPPLIER. CONTACT THE SUPPLIER FOR PRICING."),
+        ];
+        // (mark, its x, maker, catalog and its next line, mounting, lumens, load, notes)
+        let rows: [(f64, &str, f64, &str, &str, &str, &str, &str, &[&str]); 9] = [
+            (5.67, "QX", 16.94, "MAKER ONE", "WQ-R-BLK", "SURFACE", "", "5", &["REMOTE HEAD POWERED FROM SIGN"]),
+            (5.52, "Q1", 17.0, "MAKER ONE", "AB2S-4-K8/930-G-R2-DIM-UNV", "SURFACE", "2400", "26", &["CUSTOM LUMEN PACKAGE"]),
+            (
+                5.37,
+                "Q1E",
+                16.97,
+                "MAKER ONE",
+                "AB2S-4-K8/930-G-R2-EM/7WLP-DIM-U|NV",
+                "SURFACE",
+                "2400",
+                "26",
+                &["CUSTOM LUMEN PACKAGE.", "WITH EMERGENCY BATTERY", "BACKUP."],
+            ),
+            (4.96, "Q2", 17.0, "MAKER ONE", "AB4P-4-K7/930-G-R2-DIM-UNV", "SURFACE", "2400", "23", &["CUSTOM LUMEN PACKAGE"]),
+            (
+                4.81,
+                "Q3",
+                17.0,
+                "MAKER ONE",
+                "77-4-K40/940-QRST-DIM-UNV",
+                "SURFACE",
+                "4000",
+                "30",
+                &["INSTALL IN COOLER IN A MANNER", "APPROVED BY ITS MAKER."],
+            ),
+            (
+                4.41,
+                "ZD14",
+                16.93,
+                "MAKER ONE",
+                "KPT-24-K75/950-QAB1209-(K50)-INVE|RTED LENS-DIM-UNV",
+                "RECESSED",
+                "5000",
+                "40",
+                &["TRIM KIT IN", "GYPSUM CEILINGS."],
+            ),
+            (4.14, "ZD14E", 16.9, "MAKER ONE", "KPT-24-K75/950-QAB1209-EM/7W", "RECESSED", "5000", "40", &[]),
+            (3.86, "ZH9", 16.93, "MAKER TWO", "3QR-TL-K20/940-DIM1-UNV-OW-OF|-N-F1", "RECESSED", "2000", "19", &[]),
+            (3.31, "ZH10", 16.93, "MAKER TWO", "QRS612940WHUNV", "RECESSED", "1215", "14", &["PACK."]),
+        ];
+        for (y, mark, mx, maker, catalog, mount, lumens, load, notes) in rows {
+            let mut cat = catalog.split('|');
+            let first = cat.next().unwrap_or("");
+            v.extend([
+                at(mx, y, rw, mark),
+                at(17.44, y, rw, maker),
+                at(19.25 - 0.024 * first.len() as f64, y, rw, first),
+                at(20.6, y, rw, mount),
+                at(21.68, y, rw, "WHITE"),
+                at(22.7, y, rw, "LED"),
+                at(26.21, y, rw, "120"),
+                at(27.05, y, rw, load),
+            ]);
+            if let Some(next) = cat.next() {
+                v.push(at(19.25 - 0.024 * next.len() as f64, y - 0.122, rw, next));
+            }
+            if !lumens.is_empty() {
+                v.extend([at(23.63, y, rw, lumens), at(24.64, y, rw, "4000"), at(25.52, y, rw, "80")]);
+            }
+            for (i, n) in notes.iter().enumerate() {
+                v.push(at(27.52, y - 0.123 * i as f64, rw, n));
+            }
+        }
+        v.retain(|x| !x.value.is_empty());
+        v
+    }
+
+    /// The marks `plan_mark_sheet` schedules, top down.
+    const PLAN_MARK_TYPES: [&str; 9] = ["QX", "Q1", "Q1E", "Q2", "Q3", "ZD14", "ZD14E", "ZH9", "ZH10"];
+
+    /// fix-luminaire-plan-mark-real-table-unread: a PLAN / MARK luminaire schedule printed as
+    /// words only (no grid crosses its header) is read by where they are: the key heading and
+    /// its stacked line, the header words within a letter height of MARK's line, columns split at
+    /// the blank bands no text crosses, a row per mark (blank lines between groups go on), the
+    /// wrapped catalog numbers and notes in their rows, the note across the key column ending
+    /// it; the note beside the title is no header line, the schedule above and the title block
+    /// no part of it.
+    #[test]
+    fn a_plan_mark_schedule_printed_without_a_grid_is_read_by_its_words() {
+        let v = plan_mark_sheet();
+        let Some(title) = v.first() else { return };
+        let tb = read_at(&v, &[], title, "E-9").unwrap_or_else(|| panic!("no table"));
+        assert_eq!(tb.headers.first().map(String::as_str), Some("PLAN MARK"), "{:?}", tb.headers);
+        for h in ["MANUFACTURER", "MODEL", "MOUNTING TYPE", "FINISH", "SOURCE TYPE", "CRI", "NOTES"] {
+            assert!(tb.headers.iter().any(|x| x == h), "{h}: {:?}", tb.headers);
+        }
+        assert!(tb.headers.iter().any(|x| x.ends_with("VOLTAGE")) && tb.headers.iter().any(|x| x.ends_with("LUMENS")), "{:?}", tb.headers);
+        let (types, _) = super::super::lightsched::fixture_types(&tb, &std::collections::BTreeSet::new());
+        let tags: Vec<&str> = types.iter().map(|f| f.tag.as_str()).collect();
+        assert_eq!(tags, PLAN_MARK_TYPES, "{tb:#?}");
+        let of = |tag: &str| types.iter().find(|f| f.tag == tag).unwrap_or_else(|| panic!("{tag}"));
+        assert_eq!(of("Q1E").model, "AB2S-4-K8/930-G-R2-EM/7WLP-DIM-UNV");
+        assert_eq!(of("ZD14").model, "KPT-24-K75/950-QAB1209-(K50)-INVERTED LENS-DIM-UNV");
+        assert_eq!(of("ZH9").model, "3QR-TL-K20/940-DIM1-UNV-OW-OF-N-F1");
+        assert_eq!(
+            (of("ZH10").manufacturer.as_str(), of("ZH10").voltage.as_str(), of("ZH10").installation.as_str()),
+            ("MAKER TWO", "120", "RECESSED")
+        );
+        assert_eq!(of("Q1E").notes, "CUSTOM LUMEN PACKAGE. WITH EMERGENCY BATTERY BACKUP.");
+        assert_eq!(of("ZD14E").notes, "");
+        assert_eq!(of("QX").va, None);
+        assert!(tb.notes.first().is_some_and(|n| n.starts_with("NOTE: LUMINAIRES")), "{:?}", tb.notes);
+        assert!(tb.extent[0] < 16.9 && tb.extent[2] > 29.0 && tb.extent[2] < 32.0, "{:?}", tb.extent);
+    }
+
+    /// fix-luminaire-plan-mark-real-table-unread: lettering under a schedule's title with no key
+    /// heading (a plan's numbered notes beside a ceiling height note) is no table.
+    #[test]
+    fn notes_under_a_schedule_title_with_no_key_heading_are_no_table() {
+        let v = vec![
+            t(2.0, 10.0, "FIXTURE SCHEDULE"),
+            t(0.1, 9.6, "CEILING HEIGHT"),
+            t(2.0, 9.6, "3."),
+            t(2.4, 9.6, "TILES TO BE CENTERED IN THE ROOM"),
+            t(0.1, 9.4, "SEE PLANS"),
+            t(2.0, 9.4, "4."),
+            t(2.4, 9.4, "SEE ELEVATIONS FOR WALL MOUNTED FIXTURES"),
+            t(0.1, 9.2, "F.F."),
+            t(2.0, 9.2, "5."),
+            t(2.4, 9.2, "COORDINATE WITH THE ARCHITECT"),
+        ];
+        let Some(title) = v.first() else { return };
+        assert_eq!(read_at(&v, &[], title, "X-9"), None);
+    }
+
+    /// fix-luminaire-plan-mark-real-table-unread: the same schedule drawn with its border, its
+    /// column lines and a rule under its header but none between its rows: the note beside the
+    /// title is no header line (the column lines cross the real one), and the band under the
+    /// header holds a row per mark printed level with the other columns' texts.
+    #[test]
+    fn a_plan_mark_schedule_ruled_only_round_its_header_has_a_row_per_mark() {
+        let v = plan_mark_sheet();
+        let Some(title) = v.first() else { return };
+        let vertical = |x: f64, top: f64| (Vec2::new(x, top), Vec2::new(x, 3.2));
+        let horizontal = |y: f64, x0: f64, x1: f64| (Vec2::new(x0, y), Vec2::new(x1, y));
+        let mut segs: Vec<(Vec2, Vec2)> =
+            [16.85, 17.3, 18.3, 20.25, 21.4, 22.25, 23.3, 25.9, 27.4, 30.6].iter().map(|x| vertical(*x, 6.09)).collect();
+        segs.extend([24.2, 25.3, 26.65].iter().map(|x| vertical(*x, 5.92)));
+        segs.extend([horizontal(6.09, 16.85, 30.6), horizontal(5.77, 16.85, 30.6), horizontal(3.2, 16.85, 30.6)]);
+        segs.extend([horizontal(5.92, 23.3, 25.9), horizontal(5.92, 25.9, 27.4)]);
+        let tb = read_at(&v, &segs, title, "E-9").unwrap_or_else(|| panic!("no table"));
+        assert_eq!(tb.headers.first().map(String::as_str), Some("PLAN MARK"), "{:?}", tb.headers);
+        let (types, _) = super::super::lightsched::fixture_types(&tb, &std::collections::BTreeSet::new());
+        let tags: Vec<&str> = types.iter().map(|f| f.tag.as_str()).collect();
+        assert_eq!(tags, PLAN_MARK_TYPES, "{tb:#?}");
+        let q1e = types.iter().find(|f| f.tag == "Q1E").map(|f| (f.manufacturer.as_str(), f.voltage.as_str(), f.notes.as_str()));
+        assert_eq!(q1e, Some(("MAKER ONE", "120", "CUSTOM LUMEN PACKAGE. WITH EMERGENCY BATTERY BACKUP.")));
     }
 
     /// fix-schedule-plan-mark-header-unread: a schedule whose key column numbers its types (`1`,
