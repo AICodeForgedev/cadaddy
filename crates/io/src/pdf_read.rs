@@ -6359,12 +6359,12 @@ fn tag_box_piece(inst: &SymbolInstance, pieces: &[Piece], strokes: &[Stroke]) ->
 /// lost the run, its poles fed by nothing (Q6673). Its symbol is measured by its
 /// own outline: the box round its tag's letters, else the outline nearest the tag (closed, about
 /// as wide as tall, no smaller than its letters), else a square [`LONE_SYMBOL_LETTERS`] letters
-/// wide on the tag. A piece no other copy of its type draws (by shape, wherever it lies) that is
-/// more than [`FOREIGN_STROKE_OVER`] times that size, or whose middle stands farther than that
-/// from it, is not the symbol's and stays loose where printed, as for copies that share an
-/// outline ([`release_foreign_strokes`]); a shape the type's other copies draw too (the line
-/// between a mark and its circuit) stays the symbol's, as it was. None left: the copy is its tag
-/// alone. A copy with no tag height to measure by keeps its cluster.
+/// wide on the tag. A piece more than [`FOREIGN_STROKE_OVER`] times that size that no other copy
+/// of its type draws (by shape, wherever it lies) reaches beyond the symbol: it is not the
+/// symbol's and stays loose where printed, as for copies that share an outline
+/// ([`release_foreign_strokes`]); a shape the type's other copies draw too (the line between a
+/// mark and its circuit) stays the symbol's, as it was, and so does every smaller piece. None
+/// left: the copy is its tag alone. A copy with no tag height to measure by keeps its cluster.
 fn lone_symbol(
     mut inst: SymbolInstance,
     pieces: &[Piece],
@@ -6402,11 +6402,8 @@ fn lone_symbol(
         [c.0 - half, c.1 - half, c.0 + half, c.1 + half]
     });
     let reach = FOREIGN_STROKE_OVER * extent(symbol);
-    // a piece the symbol's size: its middle within reach of it, no bigger than the reach
-    let within = |b: [f64; 4]| {
-        let c = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
-        extent(b) <= reach && c.0 >= symbol[0] - reach && c.0 <= symbol[2] + reach && c.1 >= symbol[1] - reach && c.1 <= symbol[3] + reach
-    };
+    // a piece no bigger than the reach (what lies within the cluster's bounds is near it)
+    let within = |b: [f64; 4]| extent(b) <= reach;
     // or a shape another copy of its type draws too (the line between a mark and its circuit,
     // drawn at every copy): the type's, as the copies' shared drawing is elsewhere
     let shared = |p: &Piece| drawn_by.get(&(p.fill, p.key.clone())).copied().unwrap_or(0) >= SHARED_STROKE_MIN;
@@ -6416,16 +6413,21 @@ fn lone_symbol(
     }
     let kept_box =
         keep.iter().filter_map(|&k| pieces.get(k)).filter_map(box_of).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
-    match kept_box {
+    // What leaves is linework bigger than the symbol, never the copy's own lettering: it is not
+    // `released` (that goes with the lettering a hidden text stands for, off), so a pipe or run
+    // passing between two labels stays on the plan.
+    let lettering = inst.released.len();
+    let mut inst = match kept_box {
         Some(b) => keep_pieces(inst, pieces, &keep, ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0), strokes, fills),
         None => {
-            let gone = std::mem::take(&mut inst.stroke_indices);
-            inst.released.extend(gone);
+            inst.stroke_indices.clear();
             inst.fill_indices.clear();
             inst.center = ((symbol[0] + symbol[2]) / 2.0, (symbol[1] + symbol[3]) / 2.0);
             inst
         }
-    }
+    };
+    inst.released.truncate(lettering);
+    inst
 }
 
 /// `inst` keeping only the pieces at `keep` (positions in `pieces`) and centred at `centre`; with
