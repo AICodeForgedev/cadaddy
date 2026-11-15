@@ -4471,15 +4471,17 @@ fn feeder_joints(cut: [Option<Cut>; 2], pieces: &mut Pieces, rw: &super::Raceway
 /// The feeder a feeder's run is routed for (`mep.feeders` index): its source names the feeder's
 /// tag and source (`feeder F7 PA→U-101→U-201`), and the gear it goes to first is the feeder's
 /// end, or a copy of it (`U-101` of a typical `U`). Feeders alike in all three are one type: the
-/// first.
+/// first. A row whose end names that very copy goes before a typical panel's row (Q6680: a
+/// per-copy row `F6 P1→U-101` beside the typical `F6 P1→U`).
 pub(crate) fn feeder_of_run(sp: &BuildingSpec, r: &MepRun) -> Option<usize> {
     let rest = r.source_sheet.strip_prefix("feeder ")?;
-    sp.mep.feeders.iter().take(MAX_RUNS).position(|f| {
-        rest.strip_prefix(&format!("{} {}→", f.tag, f.from)).is_some_and(|to| {
-            let first = to.split('→').next().unwrap_or_default();
-            !f.to.trim().is_empty() && feeder_lands_on(f, first)
-        })
-    })
+    let first_of = |f: &cadaddy_walk3d::Feeder| {
+        rest.strip_prefix(&format!("{} {}→", f.tag, f.from)).map(|to| to.split('→').next().unwrap_or_default().trim().to_string())
+    };
+    let feeders = || sp.mep.feeders.iter().take(MAX_RUNS);
+    feeders()
+        .position(|f| first_of(f).is_some_and(|first| !f.to.trim().is_empty() && f.to.trim().eq_ignore_ascii_case(&first)))
+        .or_else(|| feeders().position(|f| first_of(f).is_some_and(|first| !f.to.trim().is_empty() && feeder_lands_on(f, &first))))
 }
 
 /// Whether a piece of gear is one a feeder lands on: its source, its end, or a copy of its end.

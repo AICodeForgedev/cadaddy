@@ -117,6 +117,7 @@ mod soak5speed;
 mod sorted_print_walls;
 mod specrooms;
 mod spectag;
+mod stackcopyrows;
 mod stackfeeds;
 mod stair_treads_walls;
 mod stairs;
