@@ -15,7 +15,10 @@
 //! 4. while the plan is read, a group of wall pieces standing free inside the building (no end
 //!    meeting another wall, the outside or a door) no longer than
 //!    [`Rules::free_standing_max_ft`] is the equipment, shelving or casework drawn there (Q6637,
-//!    `wallgen/freestanding.rs`);
+//!    `wallgen/freestanding.rs`); and a group of pieces each shorter than a room's side hung on
+//!    one wall line, its other ends free in the room (stubs, small outlines against a wall: no
+//!    door, room name, wall type or a wall ahead of a free end within
+//!    [`Rules::hung_free_end_clear_ft`]), is the equipment standing against the wall (Q6670);
 //! 5. a storey whose rooms cover far less than its floor ([`under_roomed_levels`]: rooms built to
 //!    their casework, or rooms left out) is a finding (Q6487).
 //!
@@ -73,6 +76,15 @@ pub struct Rules {
     /// (a shaft, a closet, a walk-in), whatever stands against them.
     #[serde(default = "free_standing_room_min_ft")]
     pub free_standing_room_min_ft: f64,
+    /// An opening's width (feet): a short piece hung on a wall whose free end comes this close
+    /// to a wall ahead of it, or to a door, is a wall leaving a way through; farther, with nothing
+    /// there, it is equipment or casework standing against the wall (Q6670).
+    #[serde(default = "hung_free_end_clear_ft")]
+    pub hung_free_end_clear_ft: f64,
+}
+
+fn hung_free_end_clear_ft() -> f64 {
+    3.0
 }
 
 fn free_standing_room_min_ft() -> f64 {
@@ -100,6 +112,7 @@ impl Default for Rules {
             free_standing_max_ft: free_standing_max_ft(),
             free_standing_shell_clear_ft: free_standing_shell_clear_ft(),
             free_standing_room_min_ft: free_standing_room_min_ft(),
+            hung_free_end_clear_ft: hung_free_end_clear_ft(),
         }
     }
 }
@@ -125,6 +138,18 @@ pub struct Overbuilt {
 /// A plan box `[x0, y0, x1, y1]` (drawing units).
 pub type PlanBox = [f64; 4];
 
+/// A built floor: its level, its plan box and its plan area (drawing units squared; 0 or not
+/// finite: its box's). An irregular slab (an L, a notch, a patio's walls inside its box) covers
+/// far less than its box (Q6670: a storey's slab measured by its box held its kitchen's equipment
+/// as walls).
+pub type Floor = (String, PlanBox, f64);
+
+/// A floor's area, square feet: its plan area, at most its box's.
+fn floor_sq_ft(b: &PlanBox, area: f64, upf: f64) -> f64 {
+    let boxed = (b[2] - b[0]).abs() * (b[3] - b[1]).abs() / (upf * upf);
+    if finite_pos(area) { (area / (upf * upf)).min(boxed) } else { boxed }
+}
+
 fn finite_pos(v: f64) -> bool {
     v.is_finite() && v > 0.0
 }
@@ -139,9 +164,9 @@ const EMPTY: PlanBox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NE
 /// the outside) plus their floor area cut into rooms [`Rules::min_room_side_ft`] square (each
 /// such room adds two of its sides, the others its neighbours'), over by more than
 /// [`Rules::max_over_ratio`]. `walls`: each built wall's level, length (drawing units) and plan
-/// box; `floors`: each built floor's level and plan box (a storey without floors is measured on
-/// its walls' extents). `upf` drawing units a foot.
-pub fn overbuilt_levels(walls: &[(String, f64, PlanBox)], floors: &[(String, PlanBox)], upf: f64) -> Vec<Overbuilt> {
+/// box; `floors`: each built floor (its area its plan area, not its box's; a storey without floors
+/// is measured on its walls' extents). `upf` drawing units a foot.
+pub fn overbuilt_levels(walls: &[(String, f64, PlanBox)], floors: &[Floor], upf: f64) -> Vec<Overbuilt> {
     let upf = if finite_pos(upf) { upf } else { 12.0 };
     let r = rules();
     let side = if finite_pos(r.min_room_side_ft) { r.min_room_side_ft } else { 8.0 };
@@ -154,15 +179,14 @@ pub fn overbuilt_levels(walls: &[(String, f64, PlanBox)], floors: &[(String, Pla
         e.0 += len / upf;
         grow(&mut e.1, b);
     }
-    // Each storey's floors: their area (each floor's box) and their extents.
+    // Each storey's floors: their area (each floor's plan area) and their extents.
     let mut fl: BTreeMap<String, (f64, PlanBox)> = BTreeMap::new();
-    for (level, b) in floors {
+    for (level, b, area) in floors {
         if !b.iter().all(|v| v.is_finite()) {
             continue;
         }
-        let a = (b[2] - b[0]).abs() * (b[3] - b[1]).abs() / (upf * upf);
         let e = fl.entry(level.clone()).or_insert((0.0, EMPTY));
-        e.0 += a;
+        e.0 += floor_sq_ft(b, *area, upf);
         grow(&mut e.1, b);
     }
     let mut out = Vec::new();
@@ -200,10 +224,10 @@ pub struct UnderRoomed {
 }
 
 /// The storeys with rooms whose rooms cover less than [`Rules::min_room_share`] of their floor:
-/// `rooms` each built room's level and floor area (square feet), `floors` each built floor's level
-/// and plan box (laid over each other they count once: no more than their extents). A storey with
+/// `rooms` each built room's level and floor area (square feet), `floors` each built floor (its
+/// plan area; laid over each other they count once: no more than their extents). A storey with
 /// no floor, or none of its rooms built, isn't weighed here. `upf` drawing units a foot.
-pub fn under_roomed_levels(rooms: &[(String, f64)], floors: &[(String, PlanBox)], upf: f64) -> Vec<UnderRoomed> {
+pub fn under_roomed_levels(rooms: &[(String, f64)], floors: &[Floor], upf: f64) -> Vec<UnderRoomed> {
     let upf = if finite_pos(upf) { upf } else { 12.0 };
     let share = rules().min_room_share;
     if !finite_pos(share) {
@@ -216,12 +240,12 @@ pub fn under_roomed_levels(rooms: &[(String, f64)], floors: &[(String, PlanBox)]
         }
     }
     let mut fl: BTreeMap<String, (f64, PlanBox)> = BTreeMap::new();
-    for (level, b) in floors {
+    for (level, b, area) in floors {
         if !b.iter().all(|v| v.is_finite()) {
             continue;
         }
         let e = fl.entry(level.clone()).or_insert((0.0, EMPTY));
-        e.0 += (b[2] - b[0]).abs() * (b[3] - b[1]).abs() / (upf * upf);
+        e.0 += floor_sq_ft(b, *area, upf);
         grow(&mut e.1, b);
     }
     let mut out = Vec::new();
@@ -293,12 +317,44 @@ mod tests {
     #[test]
     fn a_storey_with_twice_a_buildings_walls_to_its_floor_is_overbuilt() {
         // 70' × 40' (2,800 sq ft, 220' round): at most 220 + 2 × 2,800 / 8 = 920'.
-        let floors = vec![("Level 1".to_string(), [0.0, 0.0, 70.0 * 12.0, 40.0 * 12.0])];
+        let floors = vec![("Level 1".to_string(), [0.0, 0.0, 70.0 * 12.0, 40.0 * 12.0], 0.0)];
         let over = overbuilt_levels(&storey("Level 1", 70.0, 40.0, 820.0), &floors, 12.0);
         assert_eq!(over.len(), 1, "{over:?}");
         assert!((over[0].walls_ft - 1_040.0).abs() < 1.0 && (over[0].can_hold_ft - 920.0).abs() < 1.0, "{over:?}");
         // Its shell and about 300' of rooms inside: a building.
         assert!(overbuilt_levels(&storey("Level 1", 70.0, 40.0, 300.0), &floors, 12.0).is_empty());
+    }
+
+    /// Q6670: storeys reading their kitchens' equipment as walls (0.37 and 0.42 ft of wall to the
+    /// square foot of slab) on slabs much smaller than their boxes are reported, measured on the
+    /// slab's own area; by their boxes they passed. With their real walls they pass.
+    #[test]
+    fn an_irregular_slab_holds_its_own_area_of_walls_not_its_boxes() {
+        let sq = 144.0;
+        // An 88' x 39' box round a 2,966 sq ft slab: 1,097' of walls. By the box: 254' + 2 x
+        // 3,432 / 8 = 1,112' (passed); by the slab: 254' + 741.5' = 995.5'.
+        let walls = storey("Level 1", 88.0, 39.0, 1_097.0 - 254.0);
+        let boxed = vec![("Level 1".to_string(), [0.0, 0.0, 88.0 * 12.0, 39.0 * 12.0], 0.0)];
+        assert!(overbuilt_levels(&walls, &boxed, 12.0).is_empty());
+        let slab = vec![("Level 1".to_string(), [0.0, 0.0, 88.0 * 12.0, 39.0 * 12.0], 2_966.0 * sq)];
+        let over = overbuilt_levels(&walls, &slab, 12.0);
+        assert_eq!(over.len(), 1, "{over:?}");
+        assert!((over[0].area_sq_ft - 2_966.0).abs() < 1e-6 && (over[0].can_hold_ft - 995.5).abs() < 1e-6, "{over:?}");
+        // About 500' of walls there: a building.
+        assert!(overbuilt_levels(&storey("Level 1", 88.0, 39.0, 250.0), &slab, 12.0).is_empty());
+        // A 112' x 72' box round a 5,555 sq ft slab: 2,354' of walls (0.42 ft a sq ft).
+        let walls = storey("Level 1", 112.0, 72.0, 2_354.0 - 368.0);
+        let boxed = vec![("Level 1".to_string(), [0.0, 0.0, 112.0 * 12.0, 72.0 * 12.0], 0.0)];
+        assert!(overbuilt_levels(&walls, &boxed, 12.0).is_empty());
+        let slab = vec![("Level 1".to_string(), [0.0, 0.0, 112.0 * 12.0, 72.0 * 12.0], 5_555.0 * sq)];
+        assert_eq!(overbuilt_levels(&walls, &slab, 12.0).len(), 1);
+        // A plan area bigger than its box (floors laid over each other) is the box's.
+        let over = vec![("Level 1".to_string(), [0.0, 0.0, 88.0 * 12.0, 39.0 * 12.0], 9_000.0 * sq)];
+        assert!(overbuilt_levels(&storey("Level 1", 88.0, 39.0, 843.0), &over, 12.0).is_empty());
+        // The rooms' share of the floor is weighed on the slab too.
+        let slab = vec![("Level 1".to_string(), [0.0, 0.0, 88.0 * 12.0, 39.0 * 12.0], 2_966.0 * sq)];
+        let under = under_roomed_levels(&[("Level 1".into(), 1_600.0)], &slab, 12.0);
+        assert!(under.is_empty(), "{under:?}");
     }
 
     #[test]
@@ -308,7 +364,7 @@ mod tests {
         let walls = storey("Level 2", 230.0, 66.0, 2_400.0);
         assert!(overbuilt_levels(&walls, &[], 12.0).is_empty());
         // Its floors give its area: the same.
-        let floors = vec![("Level 2".to_string(), [0.0, 0.0, 230.0 * 12.0, 66.0 * 12.0])];
+        let floors = vec![("Level 2".to_string(), [0.0, 0.0, 230.0 * 12.0, 66.0 * 12.0], 0.0)];
         assert!(overbuilt_levels(&walls, &floors, 12.0).is_empty());
     }
 
@@ -317,7 +373,7 @@ mod tests {
         // Walls strewn over 46' × 19' round a floor of 20' × 10': the floor is what holds them.
         let walls = storey("L1", 46.0, 19.0, 120.0);
         assert!(overbuilt_levels(&walls, &[], 12.0).is_empty());
-        let floors = vec![("L1".to_string(), [0.0, 0.0, 240.0, 120.0])];
+        let floors = vec![("L1".to_string(), [0.0, 0.0, 240.0, 120.0], 0.0)];
         assert_eq!(overbuilt_levels(&walls, &floors, 12.0).len(), 1);
     }
 
@@ -334,14 +390,14 @@ mod tests {
             ("L1".to_string(), 1e9, [f64::INFINITY, 0.0, 1.0, 1.0]),
             (String::new(), 100.0, [0.0, 0.0, 1.0, 1.0]),
         ];
-        assert!(overbuilt_levels(&walls, &[("L1".into(), [f64::NAN; 4])], f64::NAN).is_empty());
+        assert!(overbuilt_levels(&walls, &[("L1".into(), [f64::NAN; 4], f64::NAN)], f64::NAN).is_empty());
     }
 
     #[test]
     fn rooms_far_short_of_their_floor_are_reported() {
         // A 45' x 19' floor (855 sq ft): rooms of 211 sq ft are rooms built to their counters;
         // 586 sq ft is the building's rooms.
-        let floors = vec![("Level 1".to_string(), [0.0, 0.0, 45.0 * 12.0, 19.0 * 12.0])];
+        let floors = vec![("Level 1".to_string(), [0.0, 0.0, 45.0 * 12.0, 19.0 * 12.0], 0.0)];
         let under = under_roomed_levels(&[("Level 1".into(), 166.0), ("Level 1".into(), 45.0)], &floors, 12.0);
         assert_eq!(under.len(), 1, "{under:?}");
         assert!((under[0].rooms_sq_ft - 211.0).abs() < 1e-9 && (under[0].floor_sq_ft - 855.0).abs() < 1e-6, "{under:?}");
@@ -349,7 +405,7 @@ mod tests {
         // No floor, or no room: not weighed. Hostile numbers are skipped.
         assert!(under_roomed_levels(&[("Level 2".into(), 10.0)], &floors, 12.0).is_empty());
         assert!(under_roomed_levels(&[], &floors, 12.0).is_empty());
-        assert!(under_roomed_levels(&[("Level 1".into(), f64::NAN)], &[("Level 1".into(), [f64::NAN; 4])], f64::NAN).is_empty());
+        assert!(under_roomed_levels(&[("Level 1".into(), f64::NAN)], &[("Level 1".into(), [f64::NAN; 4], f64::NAN)], f64::NAN).is_empty());
     }
 
     #[test]

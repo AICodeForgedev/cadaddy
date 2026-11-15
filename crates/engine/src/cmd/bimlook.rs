@@ -1396,6 +1396,24 @@ fn span(pts: &[Vec3], flat: bool) -> f64 {
     if d.is_finite() { d } else { 0.0 }
 }
 
+/// A mesh's plan area (drawing units squared): its faces facing up, or (a ceiling drawn as one
+/// face seen from below) down, whichever there is more of. Never -0 (an empty sum of floats).
+pub(crate) fn plan_area(m: &cadaddy_doc::Mesh) -> f64 {
+    let (mut up, mut down) = (0.0_f64, 0.0_f64);
+    for n in m.triangles().into_iter().take(400_000).map(|t| (t[1] - t[0]).cross(t[2] - t[0])) {
+        if !n.is_finite() || n.len() <= 0.0 {
+            continue;
+        }
+        let k = n.z / n.len();
+        if k > 0.7 {
+            up += n.len() * 0.5;
+        } else if k < -0.7 {
+            down += n.len() * 0.5;
+        }
+    }
+    up.max(down).max(0.0)
+}
+
 pub(crate) fn quantity(c: &Class, e: &Entity, upf: f64) -> Value {
     // A piece of a run knows its own length (a bent stick's, a cable's along its path).
     if super::mepatoms::is_atom(e)
@@ -1410,23 +1428,7 @@ pub(crate) fn quantity(c: &Class, e: &Entity, upf: f64) -> Value {
     let height = if z1 >= z0 { z1 - z0 } else { 0.0 };
     let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
-    // Its plan area: its faces facing up, or (a ceiling drawn as one face seen from below) down,
-    // whichever there is more of. Never -0 (an empty sum of floats).
-    let up_area = || {
-        let (mut up, mut down) = (0.0_f64, 0.0_f64);
-        for n in m.triangles().into_iter().take(400_000).map(|t| (t[1] - t[0]).cross(t[2] - t[0])) {
-            if !n.is_finite() || n.len() <= 0.0 {
-                continue;
-            }
-            let k = n.z / n.len();
-            if k > 0.7 {
-                up += n.len() * 0.5;
-            } else if k < -0.7 {
-                down += n.len() * 0.5;
-            }
-        }
-        up.max(down).max(0.0)
-    };
+    let up_area = || plan_area(m);
     match c.category.as_str() {
         "Walls" | "Parapets" | "Railings" | "Curtain Walls" => {
             let len = span(&pts, true) / upf;
