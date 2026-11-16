@@ -631,13 +631,16 @@ fn access_point() -> Vec<Stroke> {
 /// found on each floor's view, two of each, each on its view's floor with its row the source. The
 /// same when the legend sheet's title block was misread (a riser diagram's `1ST FLOOR` taken for
 /// its title, so it stays a landscape sheet): its legend's own header names the low-voltage
-/// devices. Before: a low-voltage legend taught the symbol table nothing (only electrical and MEP
+/// devices. A power drawing on the plan (the electrical legend's receptacle) is its background, no
+/// device of it. Before: a low-voltage legend taught the symbol table nothing (only electrical and MEP
 /// sheets did), and numbered as landscape sheets neither sheet was read.
 #[test]
 fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view() {
     let run = |classified: bool, notes: &str| {
         let discipline = |title: &str| if classified { cadaddy_mepfix::printset::title_trade_discipline("L", title) } else { "L".to_string() };
         let mut set = Set::new();
+        // The set's electrical legend: its power drawing is on the low-voltage plan as background.
+        set.sheet("QE-001", "legend", true, |set, x0| set.legend(x0, &[("SPECIAL PURPOSE RECEPTACLE", special())]));
         set.sheet("QL-1", "legend", true, |set, x0| {
             set.text([x0 + 1.0, 20.0], "SYMBOL");
             set.text([x0 + 1.6, 20.0], "DESCRIPTION - LOW VOLTAGE DEVICES");
@@ -659,6 +662,7 @@ fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view()
                 set.draw(&card_reader(), [hi[0] - 0.07, 6.0], 3);
                 set.draw(&triangle(), [left + 6.0, lo[1] + 0.052], 0);
                 set.draw(&triangle(), [left + 9.0, hi[1] - 0.052], 2);
+                set.draw(&special(), [left + 12.0, lo[1] + 0.06], 0);
             }
         });
         // Two floor views, each its level's.
@@ -688,6 +692,8 @@ fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view()
         }
         assert_eq!(got, want, "{notes}: {:#?}", found.added);
         assert!(found.added.iter().all(|dv| dv.sheet == "QL-2" && dv.kind_source.starts_with("QL-1 legend: ")), "{:#?}", found.added);
+        // The electrical legend's receptacle drawn on it: background, no device of the plan.
+        assert_eq!(found.other_trade, 2, "{notes}");
     }
     // Numbered as landscape sheets: no plan is searched.
     assert!(run(false, "LOW VOLTAGE LEGEND AND NOTES").added.is_empty());

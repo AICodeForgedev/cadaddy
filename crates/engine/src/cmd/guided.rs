@@ -9133,7 +9133,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             .take(80)
             .collect();
         progress_line(&format!(
-            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived) by kind {kinds:?}; copies of devices read already {}; plain outlines with no second cue left out {}; known non-devices {}; questions {} in {:.1} s",
+            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived) by kind {kinds:?}; copies of devices read already {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
             found.entries,
             found.calibrated,
             found.sheets,
@@ -9142,6 +9142,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             found.read_already,
             found.uncued,
             found.known_not_devices,
+            found.other_trade,
             found.asked,
             symbols_clock.elapsed().as_secs_f64()
         ));
@@ -14306,6 +14307,8 @@ struct PlanSymbols {
     uncued: usize,
     read_already: usize,
     known_not_devices: usize,
+    /// Copies of power or fire alarm drawings on a low-voltage plan: its background, not devices.
+    other_trade: usize,
     zero_rows: Vec<String>,
     asked: usize,
     calibrated: usize,
@@ -14324,6 +14327,13 @@ struct ReadMark {
 
 /// The device read already that a copy of `e` found at `at` (`size` big) is: the nearest one no
 /// other copy took, of the entry's kind or marked with its lettering, within a tag's reach.
+/// Whether a symbol table entry is a low-voltage device's: its legend row is in a low-voltage
+/// table, its kind is a low-voltage outlet's ([`super::keynotes::lv_kind`]), or it is a
+/// communications or audio-visual appliance (a camera, an access point, a speaker).
+fn low_voltage_entry(e: &super::symtable::Entry) -> bool {
+    e.low_voltage || super::keynotes::lv_kind(&e.kind) || matches!(e.ifc.as_str(), "IfcCommunicationsAppliance" | "IfcAudioVisualAppliance")
+}
+
 fn read_mark_for<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: [f64; 2], size: f64) -> Option<&'a mut ReadMark> {
     let reach = super::symtable::TAG_REACH * size;
     marks
@@ -14826,6 +14836,7 @@ fn plan_symbols(
             break;
         }
         out.sheets += 1;
+        let low_voltage_plan = super::doc_objects::trade_of_discipline(&discipline) == "low voltage";
         let sub = super::printmep::sheet_drawing(d, sh);
         let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
         let region = job.sheet_regions.iter().find(|r| sheet_key(&r.number) == key);
@@ -14884,6 +14895,12 @@ fn plan_symbols(
             *out.report.by_row.entry(e.id.clone()).or_default().entry(number.clone()).or_default() += 1;
             if e.kind == "not_device" {
                 out.known_not_devices += 1;
+                continue;
+            }
+            // A low-voltage plan draws the low-voltage devices; a power or fire alarm drawing on it
+            // is its background (those plans count it).
+            if low_voltage_plan && !low_voltage_entry(e) {
+                out.other_trade += 1;
                 continue;
             }
             let at = [hit.at.x, hit.at.y];
@@ -21293,6 +21310,36 @@ fn legend_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadad
         });
         if speaks && seen.insert(n.clone()) {
             pages.push((n, page));
+        }
+    }
+    // The same, read again whole from its file (the job's drawing keeps a plan sheet's plan view
+    // only): the site-series sheets of the letters of a sheet filed for such a trade (`L-1` beside
+    // `L-2 LOW VOLTAGE PLANS`).
+    let letters = |n: &str| n.trim().chars().take_while(char::is_ascii_alphabetic).collect::<String>().to_ascii_uppercase();
+    let speaking: BTreeSet<String> = job
+        .sheets
+        .as_ref()
+        .and_then(|v| v.get("sheets"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|c| c.get("discipline").and_then(Value::as_str).is_some_and(|x| disciplines.iter().any(|y| y.eq_ignore_ascii_case(x.trim()))))
+        .filter_map(|c| c.get("number").and_then(Value::as_str).map(letters))
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !speaking.is_empty() {
+        let want = |number: &str, d: &str, _: &str, _: &str| {
+            site.contains(&d.trim().to_ascii_uppercase().as_str()) && speaking.contains(&letters(number)) && !seen.contains(number.trim())
+        };
+        for (n, page) in pages_where(job, &want) {
+            let texts = cadaddy_mepfix::sheet_facts::texts(&page);
+            let speaks = legend_tables(&texts).iter().any(|tb| {
+                let t = cadaddy_mepfix::printset::title_trade_discipline(&letters(&n), tb.title);
+                disciplines.iter().any(|x| x.eq_ignore_ascii_case(&t))
+            });
+            if speaks && pages.len() < MAX_LEGEND_SHEETS && seen.insert(n.clone()) {
+                pages.push((n, page));
+            }
         }
     }
     for x in std::iter::once("E".to_string()).chain(disciplines.into_iter().filter(|x| x != "E")) {
