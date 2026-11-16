@@ -720,6 +720,15 @@ pub(crate) fn hand_made(e: &Entity) -> bool {
     super::bimlook::made_tag(e, HAND_TAG).is_some()
 }
 
+/// Whether `e` carries a hand edit (Q6722): a copy or placement made by hand ([`hand_made`]:
+/// `element.add`, a copy of a generated element), or a generated element with an override
+/// applied (moved, retyped, verified, by a person or an agent). A rule that lays work out around
+/// it (routing, box clearance, a gang's height, the fire alarm rule's power supplies) never moves,
+/// erases or replaces it: what it would have done is reported as a review.
+pub(crate) fn hand_edited(e: &Entity) -> bool {
+    hand_made(e) || !overrides::applied_ids(&e.common.xdata).is_empty()
+}
+
 /// `xdata` with the build tag [`HAND_TAG`] added to its build block (once).
 fn with_hand_tag(xdata: &[cadaddy_doc::RawTag]) -> Vec<cadaddy_doc::RawTag> {
     let mut out = xdata.to_vec();

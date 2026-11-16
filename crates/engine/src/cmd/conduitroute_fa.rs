@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use cadaddy_doc::props::{self, Prop};
-use cadaddy_doc::{Drawing, Handle};
+use cadaddy_doc::{Drawing, Entity, Handle};
 use cadaddy_geom::{Vec2, Vec3};
 use cadaddy_walk3d::tags::ElementTag;
 use cadaddy_walk3d::{BuildingSpec, Made, MepEquipment, MepRun};
@@ -304,6 +304,71 @@ pub(crate) fn equipment_role(e: &MepEquipment) -> Option<Role> {
         None if spaced(&words).contains(" PANEL ") => Role::Panel,
         None => Role::Initiating,
     })
+}
+
+/// The fire alarm role of a built piece of equipment as it stands in the model (its build tags
+/// and properties): what a unit placed by hand is when no spec record is its own (a copy of
+/// another, `element.add`). None: not fire alarm equipment.
+pub(crate) fn element_role(e: &Entity) -> Option<Role> {
+    use super::super::bimlook::{made_name, made_prop, made_tag};
+    let part = made_tag(e, "part")?;
+    if !part.to_ascii_lowercase().starts_with("equipment") {
+        return None;
+    }
+    let ps = props::read(&e.common.xdata);
+    let get = |k: &str| {
+        made_prop(e, k).map(str::to_string).or_else(|| ps.get(k).or_else(|| ps.get(&k.to_ascii_lowercase())).map(Prop::text)).unwrap_or_default()
+    };
+    let mut properties = BTreeMap::new();
+    let fa = get("FA_KIND");
+    if !fa.trim().is_empty() {
+        properties.insert("FA_KIND".to_string(), fa);
+    }
+    let q = MepEquipment {
+        tag: made_tag(e, "tag").unwrap_or_default().to_string(),
+        kind: part.split_once(':').map(|(_, k)| k).unwrap_or_default().to_string(),
+        title: [get("TITLE"), get("type"), get("kind"), made_name(e).unwrap_or_default().to_string()].join(" ").trim().to_string(),
+        properties,
+        ..MepEquipment::default()
+    };
+    equipment_role(&q)
+}
+
+/// A piece of fire alarm equipment placed or moved by hand (Q6722): no rule erases, moves or
+/// replaces it.
+struct HandUnit {
+    handle: Handle,
+    level: String,
+    tag: String,
+    role: Role,
+    /// Made by hand (a copy, `element.add`): no spec record is its own.
+    made: bool,
+    /// Its plan box as the spec holds positions (its level's stacking move taken off).
+    min: [f64; 2],
+    max: [f64; 2],
+}
+
+/// The model's fire alarm equipment placed or moved by hand.
+fn hand_units(d: &Drawing) -> Vec<HandUnit> {
+    d.model
+        .iter()
+        .filter(|e| super::super::overrides::hand_edited(e))
+        .filter_map(|e| {
+            let role = element_role(e)?;
+            let (lo, hi) = mesh_box(e)?;
+            let off = super::super::bspec::stacked_by(e);
+            Some(HandUnit {
+                handle: e.handle,
+                level: super::super::bspec::made_level(e).unwrap_or_default(),
+                tag: super::super::bimlook::made_tag(e, "tag").unwrap_or_default().to_string(),
+                role,
+                made: super::super::overrides::hand_made(e),
+                min: [lo.x - off.x, lo.y - off.y],
+                max: [hi.x - off.x, hi.y - off.y],
+            })
+        })
+        .take(MAX_DEVICES)
+        .collect()
 }
 
 /// The built model's fire alarm devices: each device element of the fire alarm class (by its
@@ -708,6 +773,7 @@ pub(crate) fn remove_placed(d: &mut Drawing, tags: &[String]) -> usize {
         .model
         .iter()
         .filter(|e| super::super::bimlook::made_prop(e, PLACED_BY).is_some_and(|v| v == PLACED_BY_US))
+        .filter(|e| !super::super::overrides::hand_edited(e))
         .filter(|e| super::super::bimlook::made_tag(e, "tag").is_some_and(|t| want.contains(&t.to_ascii_uppercase())))
         .map(|e| e.handle)
         .collect();
@@ -724,7 +790,13 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
     let fr = rules();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let devs = devices(d, sp);
-    let ours = placed_by_rule;
+    // The units placed or moved by hand (Q6722): they stand as they are; a rule unit a person
+    // moved keeps its record, a copy or a placement by hand stands on its own.
+    let hand = hand_units(d);
+    let moved_rule: BTreeSet<(String, String)> =
+        hand.iter().filter(|u| !u.made).map(|u| (u.level.trim().to_ascii_lowercase(), u.tag.trim().to_ascii_uppercase())).collect();
+    let kept = |e: &MepEquipment| moved_rule.contains(&(e.level.trim().to_ascii_lowercase(), e.tag.trim().to_ascii_uppercase()));
+    let ours = |e: &MepEquipment| placed_by_rule(e) && !kept(e);
     // What an earlier build placed goes (its elements too): placed again below.
     let old: BTreeSet<String> = sp.mep.equipment.iter().filter(|e| ours(e)).map(|e| e.tag.to_ascii_uppercase()).collect();
     if devs.is_empty() && old.is_empty() {
@@ -736,6 +808,7 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
         .iter()
         .filter(|e| super::super::bimlook::made_tag(e, "part").is_some_and(|p| p.to_ascii_lowercase().starts_with("equipment")))
         .filter(|e| super::super::bimlook::made_prop(e, PLACED_BY).is_some_and(|v| v == PLACED_BY_US))
+        .filter(|e| !super::super::overrides::hand_edited(e))
         .map(|e| e.handle)
         .collect();
     for h in &gone {
@@ -773,8 +846,10 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
     let eq_centre = |e: &MepEquipment| Vec2::new((e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0);
     let mut placed: Vec<MepEquipment> = Vec::new();
     let mut not_placed: Vec<Value> = Vec::new();
-    let mut taken: Vec<(String, [f64; 2], [f64; 2])> = sp.mep.equipment.iter().map(|e| (e.level.clone(), e.min, e.max)).collect();
-    let mut tags: BTreeSet<String> = sp.mep.equipment.iter().map(|e| e.tag.to_ascii_uppercase()).collect();
+    let mut taken: Vec<(String, [f64; 2], [f64; 2])> =
+        sp.mep.equipment.iter().map(|e| (e.level.clone(), e.min, e.max)).chain(hand.iter().map(|u| (u.level.clone(), u.min, u.max))).collect();
+    let mut tags: BTreeSet<String> =
+        sp.mep.equipment.iter().map(|e| e.tag.to_ascii_uppercase()).chain(hand.iter().map(|u| u.tag.to_ascii_uppercase())).collect();
     // A tag of its own: the rules' tag whole when `whole` and free, else numbered.
     let new_tag = |base: &str, whole: bool, tags: &mut BTreeSet<String>| -> String {
         if whole && tags.insert(base.to_ascii_uppercase()) {
@@ -814,6 +889,13 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
     };
     // -- The control panel: the documents', else one by rule on the lowest storey wired. --
     let mut panel = sp.mep.equipment.iter().find(|e| equipment_role(e) == Some(Role::Panel)).map(|e| (e.tag.clone(), e.level.clone(), eq_centre(e)));
+    // A panel placed by hand is the panel: none is placed by rule.
+    if panel.is_none() {
+        panel = hand
+            .iter()
+            .find(|u| u.role == Role::Panel)
+            .map(|u| (u.tag.clone(), u.level.clone(), Vec2::new((u.min[0] + u.max[0]) / 2.0, (u.min[1] + u.max[1]) / 2.0)));
+    }
     let mut levels: Vec<String> = devs.iter().map(|x| x.level.clone()).collect::<BTreeSet<_>>().into_iter().collect();
     levels.sort_by(|a, b| elev(a).total_cmp(&elev(b)));
     if panel.is_none()
@@ -846,9 +928,11 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
             continue;
         }
         let have = sp.mep.equipment.iter().filter(|e| same_level(&e.level, level) && equipment_role(e) == Some(Role::Supply)).count();
+        // Supplies placed or moved by hand on the storey (Q6722): the rule places none beside them.
+        let by_hand = hand.iter().filter(|u| same_level(&u.level, level) && u.role == Role::Supply).count();
         let panel_here = panel.as_ref().is_some_and(|(_, l, _)| same_level(l, level));
         let need = if panel_here && load <= panel_cap + 1e-9 { 0 } else { ((load / supply_cap).ceil() as usize).max(1) };
-        let add = need.saturating_sub(have).min(MAX_PLACED);
+        let add = if by_hand > 0 { 0 } else { need.saturating_sub(have).min(MAX_PLACED) };
         let near = panel
             .as_ref()
             .map(|(_, l, c)| carry(*c, l, level))
@@ -876,7 +960,7 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
                     .push(json!({"what": "power supply", "level": level, "wanted": add, "placed": got, "why": "no room of the storey holds it"}));
             }
         }
-        by_level.push(json!({"level": level, "appliances": appliances, "amps": r2(load), "documented": have, "needed": need, "placed": got}));
+        by_level.push(json!({"level": level, "appliances": appliances, "amps": r2(load), "documented": have, "by_hand": by_hand, "needed": need, "placed": got}));
     }
     // -- Into the spec (the drawing's too) and built. --
     let new_tags: Vec<String> = placed.iter().map(|e| e.tag.clone()).collect();
@@ -897,6 +981,8 @@ pub(crate) fn place_equipment(d: &mut Drawing, sp: &mut BuildingSpec) -> Value {
         "built": built,
         "not_placed": not_placed,
         "by_level": by_level,
+        // Placed or moved by hand: kept as they stand (Q6722).
+        "by_hand": hand.iter().take(200).map(|u| json!({"handle": u.handle.hex(), "tag": u.tag, "level": u.level, "role": format!("{:?}", u.role).to_ascii_lowercase()})).collect::<Vec<_>>(),
         "source": fr.power_supply.source,
     })
 }
@@ -1009,7 +1095,8 @@ pub(super) fn route(cx: &Ctx) -> Out {
     let mut annunciators: Vec<Node> = Vec::new();
     let mut modules: Vec<Node> = Vec::new();
     for g in cx.gear.iter().take(MAX_DEVICES) {
-        let Some(role) = eq_of(&g.tag).and_then(equipment_role) else { continue };
+        // A unit placed by hand with no record of its own: its role as it stands (Q6722).
+        let Some(role) = eq_of(&g.tag).and_then(equipment_role).or_else(|| d.model.get(g.handle).and_then(|e| element_role(e))) else { continue };
         let n = Node {
             handle: g.handle,
             level: g.level.clone(),
