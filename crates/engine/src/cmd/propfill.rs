@@ -3808,6 +3808,10 @@ fn window_props(
                 "inferred: the opening has no tag of its own",
             ),
             Some("tag_on_wall") => (Source::print(&sheet, None), "the tag printed by an outside wall drawn through: the window's place is inferred"),
+            Some("tag_opening") => (
+                Source::print(&sheet, None),
+                "the tag printed by the opening drawn for it (its jambs across a wall drawn through, the nearest to the tag): the window centred in that opening",
+            ),
             Some("tag_jambs") => (
                 Source::print(&sheet, None),
                 "the tag printed by an outside wall drawn through, its type with no width given: the window's place is inferred, its width the jambs drawn there",

@@ -555,9 +555,11 @@ pub(crate) fn size_openings(
             let new_w = w * k;
             // When the opening has a swing (arc endpoints), scale the endpoints to the schedule
             // width so the wall cut and door leaf use the schedule width, not the drawn radius.
+            // A pair's width over one drawn leaf (about twice its swing) keeps the leaf as drawn:
+            // the build hangs the other leaf at the far jamb (Q6729).
             if let Some((_, ref mut ends)) = o.swing {
                 let ratio = if o.width > 1e-9 { new_w / o.width } else { 1.0 };
-                if (ratio - 1.0).abs() > 1e-9 {
+                if (ratio - 1.0).abs() > 1e-9 && !super::wallgen::pair_of_leaf(new_w, o.width) {
                     for e in ends.iter_mut() {
                         *e = o.at + (*e - o.at) * ratio;
                     }
