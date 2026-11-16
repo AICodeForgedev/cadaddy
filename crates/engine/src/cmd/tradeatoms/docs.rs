@@ -193,6 +193,8 @@ pub(crate) struct Read {
     pub files: Vec<Value>,
     pub facts: Vec<Fact>,
     pub unread: Vec<Value>,
+    /// The framing layouts its joist documents draw (Q6688), one per layout page.
+    pub layouts: Vec<super::layout::Layout>,
 }
 
 /// The trades a document is about, by the words of its name (and first page).
@@ -333,6 +335,22 @@ pub(crate) fn read(_s: &mut Session, paths: &[String], show_text: usize) -> Read
         facts_from(&text, &label, &title, &trades, &mut out.facts);
         let got = out.facts.len() - before;
         let mut fj = json!({"file": label, "trades": trades, "facts": got});
+        // A joist document's layout pages: the members each draws (Q6688).
+        let tup = title.to_ascii_uppercase();
+        if trades.contains(&"framing") && (tup.contains("JOIST") || tup.contains("EWP")) {
+            let pages = super::layout::layout_pages(&text);
+            let src = |p: u32| {
+                let s = format!("submittal {label} p.{p}");
+                if tup.contains("SUBMITTAL") { s } else { s.replacen("submittal ", "specification ", 1) }
+            };
+            let (layouts, errs) = super::layout::read_pages(&f, &pages, &src);
+            fj["layouts"] = json!(layouts.iter().map(|l| json!({"source": l.source, "levels": l.levels, "members": l.members.len(), "rows": l.rows.len(), "scale_from": l.scale_from})).collect::<Vec<_>>());
+            if !errs.is_empty() {
+                out.unread.push(json!({"file": label, "why": format!("layout pages: {}", errs.join("; "))}));
+            }
+            out.layouts.extend(layouts);
+            out.layouts.truncate(super::layout::MAX_LAYOUTS);
+        }
         if show_text > 0 {
             fj["text"] = json!(text.chars().take(show_text).collect::<String>());
         }
@@ -421,6 +439,20 @@ pub(crate) fn store(sp: &mut BuildingSpec, read: &Read, replace: bool) -> usize 
     }
     t["facts"] = Value::Array(all.iter().map(Fact::to_json).collect());
     t["read"] = Value::Array(files);
+    // The layouts: those of the documents read now replace their earlier reading.
+    let mut layouts: Vec<super::layout::Layout> =
+        if replace { Vec::new() } else { super::layout::layouts_of(sp).into_iter().filter(|l| !read_now.contains(document_of(&l.source))).collect() };
+    layouts.extend(read.layouts.iter().cloned());
+    if layouts.len() > super::layout::MAX_LAYOUTS {
+        layouts.drain(..layouts.len() - super::layout::MAX_LAYOUTS);
+    }
+    if layouts.is_empty() {
+        if let Some(o) = t.as_object_mut() {
+            o.remove("layouts");
+        }
+    } else {
+        t["layouts"] = Value::Array(layouts.iter().map(super::layout::Layout::to_json).collect());
+    }
     sp.trades = t;
     all.len()
 }
@@ -468,7 +500,7 @@ pub(super) fn whole_and_fraction(t: &str) -> Option<f64> {
 }
 
 /// Feet and inches as printed (`4'-0"`, `4'`, `18"`), in feet.
-fn feet_inches(s: &str) -> Option<f64> {
+pub(super) fn feet_inches(s: &str) -> Option<f64> {
     let t = s.trim().replace(['’', '′'], "'").replace(['”', '″'], "\"");
     if let Some((f, rest)) = t.split_once('\'') {
         let ft: f64 = f.trim().parse().ok()?;
@@ -796,7 +828,7 @@ pub(crate) fn scope_level(f: &Fact) -> Option<&str> {
 /// The levels a heading of a joist layout names, as the set's level codes: `2ND FLOOR FRAMING`,
 /// `Level: THIRD & FOURTH FLOOR FRAMING`, `LEVEL 2 JOIST LAYOUT` (a short line about the framing,
 /// never a layout's label or a note's sentence).
-fn heading_levels(line: &str) -> Option<Vec<String>> {
+pub(super) fn heading_levels(line: &str) -> Option<Vec<String>> {
     let u = line.trim().to_ascii_uppercase();
     if u.is_empty() || u.len() > 80 || u.contains('@') {
         return None;
@@ -949,7 +981,7 @@ fn is_mark(w: &str) -> bool {
 }
 
 /// A layout's labels in a row: `A4- 12 @ 16"`, `A1 - 12 @ 16"`: (mark, count, spacing).
-fn layout_labels(u: &str) -> Vec<(String, f64, f64)> {
+pub(super) fn layout_labels(u: &str) -> Vec<(String, f64, f64)> {
     let mut out = Vec::new();
     for (i, _) in u.match_indices('@').take(200) {
         let left = u.get(..i).unwrap_or_default().trim_end();

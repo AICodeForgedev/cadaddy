@@ -27,13 +27,14 @@
     {
       "id": "S-FLOOR-JOIST-BEARING",
       "trade": "structural",
-      "fills": "where a framed floor's joists bear between its outside walls: each joist line is cut at the bearing lines of the storey's walls under it that run across the joists, and each span is its own piece (numbers: line_fraction, the share of the floor's length a line of walls runs to be a bearing line; line_tol_in, walls this close are one line; angle_tol_deg, a wall this near square to the joists runs across them; min_span_ft, the shortest span kept; end_bearing_ft, a bearing line this near the floor's edge is the joists' end bearing, the joists running on over it to the edge in one piece (a cantilever); words: bearing_words a wall type that carries the floor, non_bearing_words one that doesn't)",
-      "basis": "trade practice: floor joists span between bearing lines (the outside walls, interior bearing walls, beams and a double-loaded corridor's walls), each span a joist of its own lapped or butted over the bearing; a wall line running most of the building's length across the joists carries them (its doors under headers) whatever stud the partition legend names (the structure's notes govern what bears), a wall typed non-bearing or a partition line the rooms break up does not; a joist runs on over a bearing near the floor's edge to the edge (a cantilever), one piece",
+      "fills": "where a framed floor's joists bear between its outside walls: each joist line is cut at the bearing lines of the storey's walls under it that run across the joists, and each span is its own piece (numbers: line_fraction, the share of the floor's length a line of walls runs to be a bearing line; line_tol_in, walls this close are one line; angle_tol_deg, a wall this near square to the joists runs across them; min_span_ft, the shortest span kept; end_bearing_ft, a bearing line this near the floor's edge is the joists' end bearing, the joists running on over it to the edge in one piece (a cantilever); turn_span_share, where no framing layout draws the floor, its joists run the long way (between bearing lines across the floor's length) instead of across its shorter side when that way's longest span is at most this share of the other's (Q6688); words: bearing_words a wall type that carries the floor, non_bearing_words one that doesn't)",
+      "basis": "trade practice: floor joists span between bearing lines (the outside walls, interior bearing walls, beams and a double-loaded corridor's walls), each span a joist of its own lapped or butted over the bearing; a wall line running most of the building's length across the joists carries them (its doors under headers) whatever stud the partition legend names (the structure's notes govern what bears), a wall typed non-bearing or a partition line the rooms break up does not; a joist runs on over a bearing near the floor's edge to the edge (a cantilever), one piece; joists span the short way between their bearings, not across the floor's box: where bearing partitions cross a long floor closer together than its width (a hotel's or apartment's demising walls), the joists run between them; a small difference keeps the usual direction across the floor's shorter side",
       "line_fraction": 0.75,
       "line_tol_in": 6.0,
       "angle_tol_deg": 10.0,
       "min_span_ft": 2.0,
       "end_bearing_ft": 4.0,
+      "turn_span_share": 0.75,
       "bearing_words": ["BEARING"],
       "non_bearing_words": ["NON-BEARING", "NONBEARING", "NON BEARING", "NON-LOAD", "NON LOAD"]
     },
@@ -421,6 +422,15 @@
       "legend_words": ["BELOW FINISHED CEILING", "BELOW FIN. CEILING", "BELOW FIN CEILING", "BELOW FIN. CLG", "BELOW FIN CLG", "BELOW THE CEILING", "BELOW CEILING", "BELOW CLG", "BELOW CEIL", "BELOW CLNG"],
       "skip_kinds": ["equipment connection", "junction box", "plumbing fixture", "plumbing stack", "damper", "disconnect"],
       "skip_from": ["equipment", "site_work", "ceiling", "floor", "hoistway"]
+    },
+    {
+      "id": "E-RECESS-CAVITY",
+      "trade": "electrical",
+      "fills": "a cabinet whose mounting sets it into its wall (a recessed or flush panel) where the wall can't hold it: its front is flush with the room face's finish and its back no deeper than the far face's board, so the wall holds its type's framing depth plus the near face's layers, else its built thickness less the far face's layers (a type with no framing), else less one board; a cabinet deeper than that is mounted on the wall's face instead, the design mounting kept beside it (numbers: face_board_in, the board on the far face of a wall whose type gives no layers; tol_in, how much deeper than the wall holds a cabinet may be and still go in; on_face, the mounting it is corrected to)",
+      "basis": "trade practice: a recessed cabinet in a framed wall is set between the studs through a cut-out in the near face's board, its front flush with the finished surface and its back against the board of the far face, so it can be no deeper than the framing plus the near face; NEC 312.3 lets a cabinet project from the finished surface, so where the wall can't take it the electrician mounts it on the face; alternative: frame the wall (or a furred-out bay of it) deep enough to take the cabinet, a change to the wall the framer and the architect make",
+      "face_board_in": 0.625,
+      "tol_in": 0.125,
+      "on_face": "surface, on the wall's face"
     },
     {
       "id": "E-JBOX-ACCESS",

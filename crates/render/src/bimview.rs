@@ -86,6 +86,15 @@ pub fn lineweight_px(px: f64) -> Lineweight {
     Lineweight::Mm100((px * SYSTEMS_MM100_PER_PX).round() as u16)
 }
 
+/// How opaque a line of an object with transparency `t` draws (255 solid; only an object's
+/// own percentage counts, 26 at the most transparent, [`crate::MAX_TRANSPARENCY`]).
+pub fn alpha_of(t: cadaddy_doc::Transparency) -> u8 {
+    match t {
+        cadaddy_doc::Transparency::Percent(p) => crate::alpha(p),
+        _ => 255,
+    }
+}
+
 /// The width a line of an object with lineweight `lw` takes in the Systems view, quarter
 /// pixels (0: no lineweight of its own, the look's thinnest).
 pub fn weight_of(lw: Lineweight) -> u8 {
@@ -128,6 +137,51 @@ struct ScreenTri {
     n: Vec3,
     color: Rgb,
     alpha: f64,
+}
+
+/// One see-through layer at a pixel: what skin it is ([`Layer::key`]), its depth, its lit
+/// colour and its opacity (0 … 255).
+#[derive(Clone, Copy, Debug)]
+struct Layer {
+    key: u32,
+    z: f32,
+    rgb: [u8; 3],
+    a: u8,
+}
+
+impl Layer {
+    const EMPTY: Layer = Layer { key: u32::MAX, z: f32::NEG_INFINITY, rgb: [0; 3], a: 0 };
+
+    /// The key of a see-through skin: its colour and opacity (a ghosted shell; one system's
+    /// see-through runs, their faces and their edges alike). Never [`Layer::EMPTY`]'s: a
+    /// see-through opacity is under 255.
+    fn key(c: Rgb, a: u8) -> u32 {
+        (u32::from(c.0) << 24) | (u32::from(c.1) << 16) | (u32::from(c.2) << 8) | u32::from(a.min(254))
+    }
+}
+
+/// The see-through layers a pixel keeps: the nearest of each skin, the nearest few skins.
+const LAYERS: usize = 4;
+
+/// Keeps `f` at a pixel's layers `at`: over the same skin's layer when it covers more (a run's
+/// solid pixel over another run's fringe) or as much and is nearer; else in a free slot; else
+/// over the farthest layer when nearer than it.
+fn keep_layer(at: &mut [Layer; LAYERS], f: Layer) {
+    if let Some(l) = at.iter_mut().find(|l| l.key == f.key) {
+        if f.a > l.a.saturating_add(2) || (f.a.saturating_add(2) >= l.a && f.z > l.z) {
+            *l = f;
+        }
+        return;
+    }
+    if let Some(l) = at.iter_mut().find(|l| l.key == u32::MAX) {
+        *l = f;
+        return;
+    }
+    if let Some(l) = at.iter_mut().min_by(|a, b| a.z.total_cmp(&b.z))
+        && f.z > l.z
+    {
+        *l = f;
+    }
 }
 
 /// Each pixel the triangle covers in the box `x0..x1`, `y0..y1`: `(index, depth)`.
@@ -318,10 +372,23 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
     // The opaque surfaces' edges, those behind a surface left out: the surface's own colour
     // darkened (a thin pipe's facets read as its colour, not as black).
     // In the Systems look each run at its own weight (its role's minimum, Q6663).
+    // A see-through run (its object's own transparency, Q6695) is drawn with the see-through
+    // surfaces instead.
+    let see_through = |l: &Line3| o.own_edges && l.alpha < 255;
+    let k_ink = light(Vec3::Z, o, sun).min(1.0) * 0.92;
+    let edge_ink = |l: &Line3| [f64::from(l.color.0) * k_ink, f64::from(l.color.1) * k_ink, f64::from(l.color.2) * k_ink];
     if o.edges && o.own_edges {
-        let k_ink = light(Vec3::Z, o, sun).min(1.0) * 0.92;
-        let ink = |l: &Line3| [f64::from(l.color.0) * k_ink, f64::from(l.color.1) * k_ink, f64::from(l.color.2) * k_ink];
-        draw_weighted(scene.lines.iter().filter(|l| l.edge && !l.faint), v, w, h, &depth, bias, &mut color, |l| pen_of(l, o), ink);
+        draw_weighted(
+            scene.lines.iter().filter(|l| l.edge && !l.faint && !see_through(l)),
+            v,
+            w,
+            h,
+            &depth,
+            bias,
+            &mut color,
+            |l| pen_of(l, o),
+            edge_ink,
+        );
     } else if o.edges {
         for l in scene.lines.iter().filter(|l| l.edge && !l.faint) {
             let lc = [f64::from(l.color.0) * EDGE_SHADE, f64::from(l.color.1) * EDGE_SHADE, f64::from(l.color.2) * EDGE_SHADE];
@@ -334,26 +401,47 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
             });
         }
     }
-    // See-through surfaces over what they are in front of: only the nearest one at a pixel (a
-    // ghosted shell reads as one pale skin, and what is behind two walls and a roof keeps its
-    // colour).
-    let mut ghost: Vec<Option<(f32, [f64; 3], f64)>> = vec![None; w * h];
+    // See-through surfaces over what they are in front of: at each pixel the nearest of each
+    // skin (a colour and opacity: a ghosted shell reads as one pale skin, what is behind two
+    // walls and a roof keeps its colour, and one system's see-through branch field, faces and
+    // edges at their weight, reads as one tint), back to front.
+    let mut layers: Vec<[Layer; LAYERS]> = Vec::new();
+    let byte3 = |c: [f64; 3]| c.map(|x| x.round().clamp(0.0, 255.0) as u8);
+    let slots = |layers: &mut Vec<[Layer; LAYERS]>, k: usize, f: Layer| {
+        if layers.is_empty() {
+            layers.resize(w * h, [Layer::EMPTY; LAYERS]);
+        }
+        if let Some(at) = layers.get_mut(k) {
+            keep_layer(at, f);
+        }
+    };
     for t in &clear {
-        let lit = shade_rgb(t.color, light(t.n, o, sun));
-        let a = t.alpha;
+        let rgb = byte3(shade_rgb(t.color, light(t.n, o, sun)));
+        let a = (t.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let key = Layer::key(t.color, a);
         cover(&t.s, w, h, |k, z| {
-            if depth.get(k).is_some_and(|d| z >= *d)
-                && let Some(g) = ghost.get_mut(k)
-                && g.is_none_or(|(gz, _, _)| z > gz)
-            {
-                *g = Some((z, lit, a));
+            if depth.get(k).is_some_and(|d| z >= *d) {
+                slots(&mut layers, k, Layer { key, z, rgb, a });
             }
         });
     }
-    for (c, g) in color.iter_mut().zip(&ghost) {
-        if let Some((_, lit, a)) = g {
-            for (ch, l) in c.iter_mut().zip(lit) {
-                *ch = *ch * (1.0 - a) + l * a;
+    for l in scene.lines.iter().filter(|l| see_through(l) && (o.edges || !l.edge)) {
+        let rgb = byte3(if l.edge { edge_ink(l) } else { [f64::from(l.color.0), f64::from(l.color.1), f64::from(l.color.2)] });
+        let key = Layer::key(l.color, l.alpha);
+        walk_wide(v.screen(l.a), v.screen(l.b), pen_of(l, o), w, h, |k, z, cov| {
+            if depth.get(k).is_some_and(|d| z + bias >= *d) {
+                let a = (f32::from(l.alpha) * cov.clamp(0.0, 1.0)).round() as u8;
+                slots(&mut layers, k, Layer { key, z, rgb, a });
+            }
+        });
+    }
+    for (c, at) in color.iter_mut().zip(&layers) {
+        let mut list: [Layer; LAYERS] = *at;
+        list.sort_by(|a, b| a.z.total_cmp(&b.z));
+        for l in list.iter().filter(|l| l.key != u32::MAX) {
+            let a = f64::from(l.a) / 255.0;
+            for (ch, x) in c.iter_mut().zip(l.rgb) {
+                *ch = *ch * (1.0 - a) + f64::from(x) * a;
             }
         }
     }
@@ -361,7 +449,7 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
     if o.edges {
         let faint = crate::shade::faint_ink(o.ink, bg);
         let fc = [f64::from(faint.0), f64::from(faint.1), f64::from(faint.2)];
-        for l in scene.lines.iter().filter(|l| l.edge && l.faint) {
+        for l in scene.lines.iter().filter(|l| l.edge && l.faint && !see_through(l)) {
             walk(v.screen(l.a), v.screen(l.b), w, h, |k, z| {
                 if depth.get(k).is_some_and(|d| z + bias >= *d)
                     && let Some(c) = color.get_mut(k)
@@ -376,12 +464,12 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
     }
     // Line objects on top (behind a surface left out); in the Systems look a run drawn as a
     // line (a coarse fidelity tier) at its weight.
-    let weighted = |l: &Line3| o.own_edges && l.weight > 0;
+    let weighted = |l: &Line3| o.own_edges && l.weight > 0 && !see_through(l);
     if o.own_edges {
         let ink = |l: &Line3| [f64::from(l.color.0), f64::from(l.color.1), f64::from(l.color.2)];
         draw_weighted(scene.lines.iter().filter(|l| !l.edge && weighted(l)), v, w, h, &depth, bias, &mut color, |l| pen_of(l, o), ink);
     }
-    for l in scene.lines.iter().filter(|l| !l.edge && !weighted(l)) {
+    for l in scene.lines.iter().filter(|l| !l.edge && !weighted(l) && !see_through(l)) {
         let lc = [f64::from(l.color.0), f64::from(l.color.1), f64::from(l.color.2)];
         walk(v.screen(l.a), v.screen(l.b), w, h, |k, z| {
             if depth.get(k).is_some_and(|d| z + bias >= *d)
@@ -407,7 +495,7 @@ mod tests {
         s.tris.push(Tri { p: [p[0], p[1], p[2]], color: c, mat, uv: [[0.0; 2]; 3] });
         s.tris.push(Tri { p: [p[0], p[2], p[3]], color: c, mat, uv: [[0.0; 2]; 3] });
         for k in 0..4 {
-            s.lines.push(Line3 { a: p[k], b: p[(k + 1) % 4], color: c, edge: true, faint: mat != crate::shade::NO_SURFACE, weight: 0 });
+            s.lines.push(Line3 { a: p[k], b: p[(k + 1) % 4], color: c, edge: true, faint: mat != crate::shade::NO_SURFACE, weight: 0, alpha: 255 });
         }
     }
 
@@ -457,7 +545,7 @@ mod tests {
         s.tris.push(Tri::plain([p[0], p[1], p[2]], c));
         s.tris.push(Tri::plain([p[0], p[2], p[3]], c));
         for k in 0..4 {
-            s.lines.push(Line3 { a: p[k], b: p[(k + 1) % 4], color: c, edge: true, faint: false, weight: 0 });
+            s.lines.push(Line3 { a: p[k], b: p[(k + 1) % 4], color: c, edge: true, faint: false, weight: 0, alpha: 255 });
         }
         let reddish = |r: &Raster, y: u32| {
             let q = at(r, 30, y);
@@ -482,7 +570,7 @@ mod tests {
         s.tris.push(Tri::plain([p[0], p[1], p[2]], c));
         s.tris.push(Tri::plain([p[0], p[2], p[3]], c));
         for k in 0..4 {
-            s.lines.push(Line3 { a: p[k], b: p[(k + 1) % 4], color: c, edge: true, faint: false, weight });
+            s.lines.push(Line3 { a: p[k], b: p[(k + 1) % 4], color: c, edge: true, faint: false, weight, alpha: 255 });
         }
         s
     }
@@ -517,7 +605,15 @@ mod tests {
     fn a_coarse_tier_run_line_draws_at_its_weight_in_the_systems_look() {
         let mut s = Scene::default();
         let c = Rgb(230, 40, 30);
-        s.lines.push(Line3 { a: Vec3::new(0.0, 5.05, 0.0), b: Vec3::new(10.0, 5.05, 0.0), color: c, edge: false, faint: false, weight: 12 });
+        s.lines.push(Line3 {
+            a: Vec3::new(0.0, 5.05, 0.0),
+            b: Vec3::new(10.0, 5.05, 0.0),
+            color: c,
+            edge: false,
+            faint: false,
+            weight: 12,
+            alpha: 255,
+        });
         quad(&mut s, -1.0, Rgb(250, 250, 250), crate::shade::NO_SURFACE);
         let sys = rasterize_bim(&s, &top_view(60), Rgb(255, 255, 255), &BimShade::systems(2.0));
         assert_eq!(red_rows(&sys, 0.6), 3);
@@ -539,6 +635,77 @@ mod tests {
         assert_eq!(weight_of(Lineweight::Mm100(211)), 32);
     }
 
+    /// A see-through run (Q6695: its object's own transparency) over a solid below: in the
+    /// Systems look its edges blend in its colour at its opacity, so what is below reads
+    /// through; the same run solid covers it.
+    #[test]
+    fn a_see_through_run_shows_what_is_below_it_in_the_systems_look() {
+        let blue = Rgb(20, 60, 230);
+        let orange = Rgb(250, 140, 20);
+        let draw = |alpha: u8| {
+            let mut s = Scene::default();
+            quad(&mut s, 0.0, blue, crate::shade::NO_SURFACE);
+            // A run along y 5 above the quad, an eighth of a pixel wide, drawn 4 px wide.
+            let p = [Vec3::new(0.0, 5.0, 1.0), Vec3::new(10.0, 5.0, 1.0), Vec3::new(10.0, 5.01, 1.0), Vec3::new(0.0, 5.01, 1.0)];
+            for k in 0..4 {
+                s.lines.push(Line3 { a: p[k], b: p[(k + 1) % 4], color: orange, edge: true, faint: false, weight: 16, alpha });
+            }
+            rasterize_bim(&s, &top_view(60), Rgb(255, 255, 255), &BimShade { ao: 0.0, ..BimShade::systems(2.0) })
+        };
+        let column = |r: &Raster| (10..50).map(|y| at(r, 30, y).map(i32::from)).collect::<Vec<_>>();
+        let solid = column(&draw(255));
+        assert!(solid.iter().any(|c| c[0] > c[2] + 100), "a solid run covers the blue: {solid:?}");
+        let clear = column(&draw(alpha_of(cadaddy_doc::Transparency::Percent(65))));
+        let mixed = clear.iter().filter(|c| c[0] > 80 && c[2] > c[0]).count();
+        assert!(mixed >= 3, "the blue reads through the run, tinted by it: {clear:?}");
+        assert!(!clear.iter().any(|c| c[0] > c[2] + 100), "never the solid run's colour: {clear:?}");
+    }
+
+    /// See-through surfaces: the nearest of each skin (a colour and opacity) blends once, and
+    /// different skins stack back to front (a see-through branch field under a ghosted floor
+    /// still reads).
+    #[test]
+    fn see_through_skins_blend_once_each_and_stack() {
+        let ghost = |name: &str| {
+            let opacity = if name == "a" { 0.4 } else { 0.5 };
+            SurfaceMat { name: name.into(), base: [0.8; 3], roughness: 1.0, metallic: 0.0, opacity, texture: None }
+        };
+        let look = BimShade { ao: 0.0, edges: false, ..BimShade::default() };
+        let one = {
+            let mut s = Scene::default();
+            s.surfaces.push(ghost("a"));
+            quad(&mut s, 0.0, Rgb(0, 0, 0), 0);
+            at(&rasterize_bim(&s, &top_view(40), Rgb(255, 255, 255), &look), 20, 20)
+        };
+        let same = {
+            let mut s = Scene::default();
+            s.surfaces.push(ghost("a"));
+            quad(&mut s, 0.0, Rgb(0, 0, 0), 0);
+            quad(&mut s, 1.0, Rgb(0, 0, 0), 0);
+            at(&rasterize_bim(&s, &top_view(40), Rgb(255, 255, 255), &look), 20, 20)
+        };
+        let two = {
+            let mut s = Scene::default();
+            s.surfaces.push(ghost("a"));
+            s.surfaces.push(ghost("b"));
+            quad(&mut s, 0.0, Rgb(0, 0, 0), 0);
+            quad(&mut s, 1.0, Rgb(0, 0, 0), 1);
+            at(&rasterize_bim(&s, &top_view(40), Rgb(255, 255, 255), &look), 20, 20)
+        };
+        assert!(one[0] < 200, "{one:?}");
+        assert_eq!(one, same, "one skin blends once");
+        assert!(two[0] + 40 < one[0], "two skins stack: {one:?} {two:?}");
+    }
+
+    #[test]
+    fn an_objects_own_transparency_is_its_lines_opacity() {
+        assert_eq!(alpha_of(cadaddy_doc::Transparency::ByLayer), 255);
+        assert_eq!(alpha_of(cadaddy_doc::Transparency::ByBlock), 255);
+        assert_eq!(alpha_of(cadaddy_doc::Transparency::Percent(0)), 255);
+        assert_eq!(alpha_of(cadaddy_doc::Transparency::Percent(65)), 89);
+        assert_eq!(alpha_of(cadaddy_doc::Transparency::Percent(200)), 26, "at most 90 %");
+    }
+
     #[test]
     fn hostile_views_never_panic() {
         let mut s = Scene::default();
@@ -551,6 +718,7 @@ mod tests {
             edge: false,
             faint: false,
             weight: 255,
+            alpha: 255,
         });
         for w in [1, 2, 300] {
             let r = rasterize_bim(&s, &top_view(w), Rgb(255, 255, 255), &BimShade { ao_reach: Some(f64::NAN), ..BimShade::default() });

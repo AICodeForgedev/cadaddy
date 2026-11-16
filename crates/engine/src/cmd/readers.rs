@@ -1743,6 +1743,10 @@ pub struct FireAlarmFacts {
     /// when the design shows none there.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub design: String,
+    /// The device its legend row names (`fire_alarm.shop_kinds`: `monitor_module`,
+    /// `door_holder`; Q6691); empty for a notification appliance.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
 }
 
 /// A switch designation printed by a switch symbol, as (tag, leg): `D,b` a dimmer (`SD`) on leg
@@ -1900,7 +1904,11 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         e.set("device_type", item, "plan");
         // A smoke, heat or duct detector: `S`, `SD`, or its mark with a subscript (`SR`).
         let up = tag.to_ascii_uppercase();
-        let detector = read == "fire alarm device" && up.chars().count() <= 2 && up.starts_with(['S', 'H', 'D']);
+        // (A shop drawing's device is what its legend row says: a `DH` is a door holder.)
+        let detector = read == "fire alarm device"
+            && up.chars().count() <= 2
+            && up.starts_with(['S', 'H', 'D'])
+            && dv.fire_alarm.as_ref().is_none_or(|f| f.kind.is_empty() || f.kind.ends_with("detector"));
         // A luminaire its plan draws only as the junction box it connects at is built into
         // casework or millwork: there, not at the ceiling, its connection said (Q6354).
         let casework = luminaire && !dv.connection.trim().is_empty();
@@ -2068,12 +2076,20 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
                 );
             }
         }
-        // A notification appliance the approved fire alarm shop drawing gives: its address,
-        // circuit, candela and mounting, the shop drawing its source; the design device it took
-        // the place of kept beside (Q6495).
+        // A fire alarm device the approved fire alarm shop drawing gives: its address, circuit
+        // (a loop device's signalling line circuit is the one its address names), candela,
+        // mounting and kind, the shop drawing its source; the design device it took the place of
+        // kept beside (Q6495, Q6691).
         if let Some(fa) = &dv.fire_alarm {
-            e.set("address", fa.address.clone(), "submittal");
-            e.set(if fa.loop_device { "slc_circuit" } else { "nac_circuit" }, fa.circuit.clone(), "submittal");
+            if !fa.address.is_empty() {
+                e.set("address", fa.address.clone(), "submittal");
+            }
+            if !fa.circuit.is_empty() {
+                e.set(if fa.loop_device { "slc_circuit" } else { "nac_circuit" }, fa.circuit.clone(), "submittal");
+            }
+            if !fa.kind.is_empty() {
+                e.set("fa_device_kind", fa.kind.clone(), "submittal");
+            }
             if let Some(cd) = fa.candela {
                 e.set("candela", format!("{cd} cd"), "submittal");
             }
