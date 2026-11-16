@@ -6,7 +6,7 @@
 //!
 //! - **What a note names.** A note on the plan names the item in words (`OVERFLOW SCUPPER`,
 //!   `ROOF HATCH`), or it is a keynote's number and the sheet's keynote list says what it is
-//!   (`0760.36  … SCUPPER, CONDUCTOR HEAD AND DOWNSPOUT …`, or a numbered list `3. ROOF HATCH`).
+//!   (`1100.02  … SCUPPER WITH ITS LEADER HEAD …`, or a numbered list `3. ROOF HATCH`).
 //! - **Where it points.** The far end of the note's leader (else the note's own spot): a scupper
 //!   is at the roof's edge there, as wide as the opening's drawn jambs round it; a hatch is the
 //!   box there (its curb's outer line).
@@ -44,7 +44,7 @@ const MAX_HATCH_LINES: usize = 50_000;
 const MAX_HATCH_AREAS: usize = 200;
 /// Keynote list rows read, at most.
 const MAX_KEYNOTES: usize = 2_000;
-/// A keynote code is at most this long (`0760.36`, `22-4`, `A12`).
+/// A keynote code is at most this long (`1100.02`, `22-4`, `A12`).
 const MAX_CODE: usize = 10;
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -180,7 +180,7 @@ struct Keynote {
     area: [f64; 4],
 }
 
-/// A keynote's code: one short word with a digit (`0760.36`, `12`, `4A`), no sentence.
+/// A keynote's code: one short word with a digit (`1100.02`, `12`, `4A`), no sentence.
 fn code_like(v: &str) -> bool {
     let v = v.trim().trim_end_matches('.');
     !v.is_empty()
