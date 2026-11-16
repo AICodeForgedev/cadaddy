@@ -709,7 +709,9 @@ const SHORT_ABBR: &[&str] = &["G", "W", "F", "V", "S"];
 /// found: a tag can name two systems run side by side (`1/2" HW & CW TO LAVATORY`, `HW/CW`), and
 /// a size can be written against its system (`1/2"CW`).
 fn parse_pipe_tag(t: &str) -> Option<(Option<f64>, &'static str, Option<&'static str>)> {
-    let up = t.to_ascii_uppercase().replace('\u{2033}', "\"");
+    // The inch mark as a print's lettering may set it: a double prime, a closing or opening
+    // double quote, two single quotes (`6” S`, `6'' S`).
+    let up = t.to_ascii_uppercase().replace(['\u{2033}', '\u{201D}', '\u{201C}'], "\"").replace("''", "\"");
     let words: Vec<&str> = up.split_whitespace().collect();
     // Skip texts that are too long to be pipe tags (schedules, notes, titles).
     if words.len() > 8 {
@@ -756,6 +758,11 @@ fn parse_pipe_tag(t: &str) -> Option<(Option<f64>, &'static str, Option<&'static
             if let Some((a, b)) = sys.and_then(|sys| systems(sys, rest)) {
                 return Some((Some(v), a, b));
             }
+            // The system written out after its size (`8" SANITARY MAIN`, `4" STORM`): the
+            // names of the rules data.
+            if let Some(a) = sys.and_then(system_name) {
+                return Some((Some(v), a, None));
+            }
             // Size without a system: skip (could be any dimension on the drawing).
             return None;
         }
@@ -773,6 +780,15 @@ fn parse_pipe_tag(t: &str) -> Option<(Option<f64>, &'static str, Option<&'static
         }
     }
     None
+}
+
+/// The system a word that writes a piping system out names (`SANITARY` → `SAN`), by the rules
+/// data's `pipes.size_label_system_names`: only after a size (a plan's title says `SANITARY` too).
+fn system_name(w: &str) -> Option<&'static str> {
+    let s = w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    let code =
+        cadaddy_mepfix::wordrules::pairs("pipes.size_label_system_names").iter().find(|(name, _)| name.eq_ignore_ascii_case(s)).map(|(_, c)| *c)?;
+    PIPE_SYSTEMS.iter().find(|(_, c, ..)| c.eq_ignore_ascii_case(code)).map(|(_, c, ..)| *c)
 }
 
 fn parse_pipe_size_str(s: &str) -> Option<f64> {
@@ -4267,6 +4283,20 @@ mod tests {
         // A single letter alone is still no tag.
         assert_eq!(parse_pipe_tag("V"), None);
         assert_eq!(parse_pipe_tag("W/D"), None);
+    }
+
+    #[test]
+    fn a_size_label_may_write_its_system_out() {
+        // Q6716: `8" SANITARY MAIN` sizes the main it labels; the name alone (a title) is no tag.
+        assert_eq!(parse_pipe_tag("8\" SANITARY MAIN."), Some((Some(8.0), "SAN", None)));
+        assert_eq!(parse_pipe_tag("4\" STORM"), Some((Some(4.0), "ST", None)));
+        assert_eq!(parse_pipe_tag("3\" WASTE"), Some((Some(3.0), "SAN", None)));
+        assert_eq!(parse_pipe_tag("PLUMBING 1ST FLOOR - SANITARY"), None);
+        assert_eq!(parse_pipe_tag("6\" CONCRETE"), None);
+        // The inch mark as a print may letter it.
+        assert_eq!(parse_pipe_tag("6\u{201D} S"), Some((Some(6.0), "SAN", None)));
+        assert_eq!(parse_pipe_tag("6'' S"), Some((Some(6.0), "SAN", None)));
+        assert_eq!(parse_pipe_tag("6' S"), None);
     }
 
     #[test]
