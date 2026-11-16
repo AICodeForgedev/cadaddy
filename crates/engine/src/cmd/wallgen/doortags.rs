@@ -198,13 +198,29 @@ fn inside(r: [f64; 4], p: [f64; 2]) -> bool {
 /// naming none is the level's when it lies in the level's region (every level's without one).
 /// Tags of one mark within `connect` (sheet units) of each other are one door.
 pub(crate) fn level_tags(sp: &BuildingSpec, level: &Level, connect: f64) -> Vec<DoorTag> {
+    let mut out: Vec<DoorTag> = Vec::new();
+    for (at, tag) in level_tag_points(sp, level, FamilyKind::Door) {
+        let Some(row) = sp.schedule.row(&tag.mark) else { continue };
+        let mark = tag.mark.trim().to_string();
+        if out.iter().any(|t| t.mark.eq_ignore_ascii_case(&mark) && t.at.dist(at) <= connect) {
+            continue;
+        }
+        out.push(DoorTag { at, mark, row: row.clone() });
+    }
+    out
+}
+
+/// The level's schedule tags of `kind` rows (doors, windows), each where it stands on the
+/// level's plan: a tag on another sheet registered onto the plan (an enlarged plan) put onto it;
+/// a tag naming its level is that level's, one naming none is the level's when it lies in the
+/// level's region (every level's without one).
+pub(crate) fn level_tag_points<'a>(sp: &'a BuildingSpec, level: &Level, kind: FamilyKind) -> Vec<(Vec2, &'a cadaddy_walk3d::OpeningTag)> {
     let covers = |l: &cadaddy_walk3d::SheetLink| {
         l.level.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&level.name)) || l.levels.iter().any(|n| n.eq_ignore_ascii_case(&level.name))
     };
-    let mut out: Vec<DoorTag> = Vec::new();
+    let mut out = Vec::new();
     for tag in sp.schedule.tags.iter().take(MAX_TAGS) {
-        let Some(row) = sp.schedule.row(&tag.mark).filter(|r| r.kind == FamilyKind::Door) else { continue };
-        if !tag.at.iter().all(|c| c.is_finite()) {
+        if !sp.schedule.row(&tag.mark).is_some_and(|r| r.kind == kind) || !tag.at.iter().all(|c| c.is_finite()) {
             continue;
         }
         let named = tag.level.as_deref().map(|l| l.eq_ignore_ascii_case(&level.name));
@@ -220,12 +236,7 @@ pub(crate) fn level_tags(sp: &BuildingSpec, level: &Level, connect: f64) -> Vec<
         if !at.iter().all(|c| c.is_finite()) || (named.is_none() && level.region.is_some_and(|r| !inside(r, at))) {
             continue;
         }
-        let at = Vec2::new(at[0], at[1]);
-        let mark = tag.mark.trim().to_string();
-        if out.iter().any(|t| t.mark.eq_ignore_ascii_case(&mark) && t.at.dist(at) <= connect) {
-            continue;
-        }
-        out.push(DoorTag { at, mark, row: row.clone() });
+        out.push((Vec2::new(at[0], at[1]), tag));
     }
     out
 }

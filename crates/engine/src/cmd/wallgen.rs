@@ -1936,6 +1936,10 @@ enum WindowBasis {
     /// A window tag at an open end of the plan (two walls ending at the outside, no wall drawn
     /// across them): the end wall built with the tag's window in it (inferred, Q6510).
     TagOpenEnd,
+    /// A window tag by a wall the plan draws through with the window's opening drawn in it (its
+    /// jambs across the wall): the tag's window centred in that opening, the one nearest the tag
+    /// (drawn, Q6730), never at the tag.
+    TagOpening,
 }
 
 impl WindowBasis {
@@ -1949,12 +1953,13 @@ impl WindowBasis {
             Self::TagJambs => "tag_jambs",
             Self::TagTypicalWidth => "tag_typical_width",
             Self::TagOpenEnd => "tag_open_end",
+            Self::TagOpening => "tag_opening",
         }
     }
 
     /// Drawn on the plan (else inferred from the plan's other windows or its tag alone).
     pub(crate) fn drawn(self) -> bool {
-        matches!(self, Self::Tag | Self::Glazing | Self::Symbol)
+        matches!(self, Self::Tag | Self::Glazing | Self::Symbol | Self::TagOpening)
     }
 
     /// The basis of an inferred window (its provenance).
@@ -1975,7 +1980,7 @@ impl WindowBasis {
             Self::TagOpenEnd => {
                 "a window tag printed at an open end of the plan (a corridor's or a space's two walls ending at the outside, no wall drawn across them): the end wall built across where the first of them ends, the tag's window centred in it at its type's width (the opening's when that is narrower)"
             }
-            Self::Tag | Self::Glazing | Self::Symbol => "",
+            Self::Tag | Self::Glazing | Self::Symbol | Self::TagOpening => "",
         }
     }
 }
@@ -3726,16 +3731,13 @@ fn plan_level_with(
             .and_then(|r| r.width_in)
             .map(|w| w * k)
     };
+    // A tag printed on another sheet registered onto the level's plan (an enlarged plan) is put
+    // onto the plan (Q6730), as a door's is.
     let window_tags: Vec<WindowTag> = g
         .spec
         .iter()
-        .flat_map(|sp| {
-            sp.schedule.tags.iter().filter(|tag| {
-                tag.level.as_deref().is_none_or(|l| l.eq_ignore_ascii_case(&level.name))
-                    && sp.schedule.row(&tag.mark).is_some_and(|r| r.kind == cadaddy_walk3d::FamilyKind::Window)
-            })
-        })
-        .map(|tag| (Vec2::new(tag.at[0], tag.at[1]), tag.mark.clone()))
+        .flat_map(|sp| doortags::level_tag_points(sp, level, cadaddy_walk3d::FamilyKind::Window))
+        .map(|(at, tag)| (at, tag.mark.clone()))
         .chain(window_marks_drawn(g.spec.as_ref(), &ents))
         .filter(|(p, _)| p.is_finite())
         .take(MAX_WINDOW_TAGS)
@@ -4129,6 +4131,7 @@ fn plan_level_with(
     };
     let mut no_host: Vec<(String, Vec2, &'static str)> = Vec::new();
     let mut open_ends = 0usize;
+    let (mut in_drawn_openings, mut inside_windows) = (0usize, 0usize);
     for (tag, f) in window_tags.iter().zip(&fits.per_tag) {
         if f.is_some() {
             continue;
@@ -4144,7 +4147,14 @@ fn plan_level_with(
             .filter(|(_, l)| {
                 near(l)
                     && l.basis.is_none_or(|b| {
-                        !matches!(b, WindowBasis::Tag | WindowBasis::TagOnWall | WindowBasis::TagJambs | WindowBasis::TagTypicalWidth)
+                        !matches!(
+                            b,
+                            WindowBasis::Tag
+                                | WindowBasis::TagOnWall
+                                | WindowBasis::TagJambs
+                                | WindowBasis::TagTypicalWidth
+                                | WindowBasis::TagOpening
+                        )
                     })
             })
             .min_by(|x, y| seg_dist(tag.at, x.1.a, x.1.b).total_cmp(&seg_dist(tag.at, y.1.a, y.1.b)))
@@ -4155,32 +4165,47 @@ fn plan_level_with(
             continue;
         }
         let on_outside = |p: Vec2, nrm: Vec2, t: f64| outside(p, nrm, t, &pl.walls);
+        let any_wall = |_: Vec2, _: Vec2, _: f64| true;
         // Its width: its type's (the schedule row, its tags' openings); else, for a mark with
         // neither (Q6369), the jambs the plan draws across the wall at the tag, else the level's
         // typical window. A tag with no width is still a window the plan draws.
-        // A width measured between drawn jambs places the window too: between them, not at the
-        // tag (Q6450). Every other width is centred at the tag's foot.
-        let (width, basis, at) = match fits.width_of(&tag.mark) {
-            Some(w) => (w, WindowBasis::TagOnWall, tag.at),
-            None => {
-                let probe = MIN_WINDOW_IN * k;
-                let jambs = host_wall(&pl.walls, tag.at, probe, reach, k, min_gap, &on_outside)
-                    .and_then(|h| pl.walls.get(h.wall).and_then(|w| jamb_span(&all_segs, w, h.at, k)));
-                match (jambs, typical_width) {
-                    (Some((s0, s1, mid)), _) => (s1 - s0, WindowBasis::TagJambs, mid),
-                    (None, Some(w)) => (w, WindowBasis::TagTypicalWidth, tag.at),
-                    (None, None) => {
-                        no_host.push((
-                            tag.mark.clone(),
-                            tag.at,
-                            "no width: no schedule row, no opening of its own, no jambs drawn and no other window on the level",
-                        ));
-                        continue;
-                    }
-                }
-            }
+        let known = fits.width_of(&tag.mark);
+        // The openings the plan draws (jambs across the wall) in the wall the tag is printed by,
+        // the best first for its window ([`drawn_openings`]).
+        let openings_by = |holds: &dyn Fn(Vec2, Vec2, f64) -> bool| -> Vec<(DrawnOpening, f64)> {
+            host_wall(&pl.walls, tag.at, MIN_WINDOW_IN * k, reach, k, min_gap, holds)
+                .and_then(|h| pl.walls.get(h.wall).map(|w| drawn_openings(&all_segs, w, h.at, k, reach, known)))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| (o, known.unwrap_or(o.width())))
+                .collect()
         };
-        let Some(host) = host_wall(&pl.walls, at, width, reach, k, min_gap, &on_outside) else {
+        // The window stands in the opening drawn for it nearest its tag, centred in it, never at
+        // the tag (Q6730; Q6450 for a mark sized by its jambs): its type's width there, else the
+        // opening's.
+        let basis_in_opening = if known.is_some() { WindowBasis::TagOpening } else { WindowBasis::TagJambs };
+        let mut placed: Option<(WindowHost, f64, WindowBasis)> = openings_by(&on_outside)
+            .into_iter()
+            .find_map(|(o, width)| host_wall(&pl.walls, o.mid, width, reach, k, min_gap, &on_outside).map(|h| (h, width, basis_in_opening)));
+        // No opening drawn for it: at its tag's foot, its type's width, else the level's typical
+        // window's.
+        let at_tag = match known {
+            Some(w) => Some((w, WindowBasis::TagOnWall)),
+            None => typical_width.map(|w| (w, WindowBasis::TagTypicalWidth)),
+        };
+        if placed.is_none() {
+            let Some((width, basis)) = at_tag else {
+                no_host.push((
+                    tag.mark.clone(),
+                    tag.at,
+                    "no width: no schedule row, no opening of its own, no jambs drawn and no other window on the level",
+                ));
+                continue;
+            };
+            placed = host_wall(&pl.walls, tag.at, width, reach, k, min_gap, &on_outside).map(|h| (h, width, basis));
+        }
+        if placed.is_none() {
+            let width = at_tag.map_or(0.0, |(w, _)| w);
             // No wall drawn to hold it: at an open end of the plan, the end wall the plan leaves
             // out is built, the tag's window in it (Q6510).
             if let Some(end) = open_end(&pl.walls, tag.at, width, reach, k, &on_outside)
@@ -4227,48 +4252,35 @@ fn plan_level_with(
                 open_ends += 1;
                 continue;
             }
+            // Not by an outside wall: an inside wall the tag is printed by with an opening of the
+            // window's own width drawn in it (an inside window, often tagged only on an enlarged
+            // plan, Q6730).
+            if let Some(want) = known {
+                let tol = MARK_WIDTH_TOL_IN * k;
+                placed = openings_by(&any_wall).into_iter().filter(|(o, _)| (o.width() - want).abs() <= tol).find_map(|(o, width)| {
+                    host_wall(&pl.walls, o.mid, width, reach, k, min_gap, &any_wall).map(|h| (h, width, WindowBasis::TagOpening))
+                });
+                if placed.is_some() {
+                    inside_windows += 1;
+                }
+            }
+        }
+        let Some((host, width, basis)) = placed else {
             no_host.push((tag.mark.clone(), tag.at, "no outside wall within its reach to hold it"));
             continue;
         };
-        let (head, sill) = mark_heights(&tag.mark);
-        for (j, s0, s1) in &host.spans {
-            if let Some(o) = pl.walls.get_mut(*j) {
-                o.cuts.push(Cut { s0: *s0, s1: *s1, window: true, head, sill, lift: 0.0 });
+        if set_window(&mut pl, &host, width, Some(tag.mark.clone()), basis, mark_heights(&tag.mark)) {
+            windows += 1;
+            if basis == WindowBasis::TagOpening {
+                in_drawn_openings += 1;
             }
         }
-        // The slots it spans were built solid: the window stands there instead.
-        let half_w = width / 2.0;
-        for o in pl.walls.iter_mut().take(MAX_OBJECTS) {
-            let t = o.thickness;
-            o.extra.retain(|(e0, e1, ..)| {
-                let m = (*e0 + *e1) * 0.5 - host.mid;
-                !(host.u.perp().dot(m).abs() <= t / 2.0 && host.u.dot(m).abs() < half_w)
-            });
-        }
-        let Some(w) = pl.walls.get(host.wall) else { continue };
-        let len = w.a.dist(w.b);
-        let u = (w.b - w.a) * (1.0 / len.max(1e-12));
-        let half = width / 2.0;
-        let on = w.a + u * host.at;
-        let (a, b) = (on - u * half, on + u * half);
-        let (thickness, source) = (w.thickness, w.source);
-        pl.leaves.push(Leaf {
-            a,
-            b,
-            window: true,
-            thickness,
-            source,
-            head,
-            sill,
-            along: None,
-            pair: None,
-            frame: Some((a, b)),
-            mark: Some(tag.mark.clone()),
-            basis: Some(basis),
-            at_tag: None,
-            lift: 0.0,
-        });
-        windows += 1;
+    }
+    if in_drawn_openings > 0 {
+        notes.push(format!(
+            "{}: {in_drawn_openings} window tags by walls the plan draws through set their windows in the openings drawn for them (jambs across the wall, the nearest to the tag), centred there, not at the tags ({inside_windows} in inside walls).",
+            level.name
+        ));
     }
     if open_ends > 0 {
         notes.push(format!(
@@ -4315,6 +4327,22 @@ fn plan_level_with(
             }
             pl.door_tags = report;
         }
+    }
+    // The openings the plan draws in outside walls it draws through (jambs across the wall) with
+    // no tag of their own (Q6730): the width of the tagged windows on the same facade (that wall
+    // line), that window (inferred: a typical window, its type the facade's identical openings').
+    let mut untagged = 0usize;
+    for (host, width, mark) in untagged_openings(&pl, &all_segs, k, min_gap, &|p, nrm, t, walls| outside(p, nrm, t, walls)) {
+        if set_window(&mut pl, &host, width, Some(mark.clone()), WindowBasis::Typical, mark_heights(&mark)) {
+            windows += 1;
+            untagged += 1;
+        }
+    }
+    if untagged > 0 {
+        notes.push(format!(
+            "{}: {untagged} untagged openings drawn in outside walls (jambs across a wall drawn through) the width of the tagged windows on the same facade built as that window (inferred, a typical window; the elevations' glazing confirms them).",
+            level.name
+        ));
     }
     let mut same = Vec::new();
     let (doors, windows) = one_per_swing(&mut pl.leaves, 6.0 * k, &mut same).unwrap_or((doors, windows));
@@ -5101,23 +5129,20 @@ fn end_wall_in(walls: &[PlanWall], own: usize, origin: Vec2, u: Vec2, r: f64, in
         .fold(0.0, f64::max)
 }
 
-/// The jambs a plan draws across a wall drawn through at a window (Q6369): short lines across
-/// the wall from face to face (as long as the wall is thick, give or take a quarter of it, their
-/// middles on its centreline), the nearest on each side of the point `at` along the wall (from
-/// its end `a`), a window's width apart ([`MIN_WINDOW_IN`] to [`MAX_JAMB_SPAN_IN`], drawing
-/// units, `k` per inch). Their stations along the wall (from `a`) and the point midway between
-/// them on its centreline: the window measured between them stands there (Q6450). None when the
-/// plan draws no such pair.
-fn jamb_span(segs: &[super::perceive::geometry::Seg], w: &PlanWall, at: f64, k: f64) -> Option<(f64, f64, Vec2)> {
+/// Where a plan draws jambs across a wall drawn through at its openings (Q6369): short lines
+/// across the wall from face to face (as long as the wall is thick, give or take a quarter of it,
+/// their middles on its centreline), their stations along it from its end `a` (drawing units, `k`
+/// per inch), in order along the piece (to a wall's thickness past its ends), a jamb drawn twice
+/// (within an inch) once.
+fn jamb_stations(segs: &[super::perceive::geometry::Seg], w: &PlanWall, k: f64) -> Vec<f64> {
     let len = w.a.dist(w.b);
     let t = w.thickness;
-    if !(len.is_finite() && len > 1e-9 && t.is_finite() && t > 0.0 && at.is_finite() && k.is_finite() && k > 0.0) {
-        return None;
+    if !(len.is_finite() && len > 1e-9 && t.is_finite() && t > 0.0 && k.is_finite() && k > 0.0) {
+        return Vec::new();
     }
     let u = (w.b - w.a) * (1.0 / len);
     let n = u.perp();
-    let span = MAX_JAMB_SPAN_IN * k;
-    let (mut left, mut right): (Option<f64>, Option<f64>) = (None, None);
+    let mut at: Vec<f64> = Vec::new();
     for sg in segs.iter().take(MAX_OBJECTS) {
         let d = sg.b - sg.a;
         let l = d.len();
@@ -5129,19 +5154,187 @@ fn jamb_span(segs: &[super::perceive::geometry::Seg], w: &PlanWall, at: f64, k: 
         if n.dot(mid - w.a).abs() > 0.25 * t {
             continue;
         }
-        let s = u.dot(mid - w.a) - at;
-        if s.abs() > span {
-            continue;
-        }
-        if s < 0.0 {
-            left = Some(left.map_or(s, |x: f64| x.max(s)));
-        } else {
-            right = Some(right.map_or(s, |x: f64| x.min(s)));
+        let s = u.dot(mid - w.a);
+        if s.is_finite() && s >= -t && s <= len + t && at.len() < MAX_JAMBS {
+            at.push(s);
         }
     }
-    let (s0, s1) = (at + left?, at + right?);
-    let width = s1 - s0;
-    (width >= MIN_WINDOW_IN * k && width <= span).then(|| (s0, s1, w.a + u * ((s0 + s1) / 2.0)))
+    at.sort_by(f64::total_cmp);
+    at.dedup_by(|b, a| *b - *a <= JAMB_SAME_IN * k);
+    at
+}
+
+/// Most jambs read along one wall piece.
+const MAX_JAMBS: usize = 4_096;
+
+/// Two jambs drawn this close (inches) along a wall are one jamb drawn twice.
+const JAMB_SAME_IN: f64 = 1.0;
+
+/// An opening a plan draws in a wall drawn through: two jambs next to each other along it
+/// ([`jamb_stations`]), their stations (from the wall's end `a`) and the point midway between
+/// them on its centreline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DrawnOpening {
+    s0: f64,
+    s1: f64,
+    mid: Vec2,
+}
+
+impl DrawnOpening {
+    fn width(&self) -> f64 {
+        self.s1 - self.s0
+    }
+}
+
+/// The openings drawn in wall `w` ([`jamb_stations`]) near the station `at` along it (the
+/// opening within `reach` of it, drawing units, `k` per inch), a window's width wide
+/// ([`MIN_WINDOW_IN`] to [`MAX_JAMB_SPAN_IN`]; for a window `want` wide, none narrower than it),
+/// best first for the window a tag by `at` marks (Q6730): glazing drawn between its jambs, then
+/// the window's own width (within [`MARK_WIDTH_TOL_IN`]), then an opening by the jambs' order
+/// along the wall (they come in pairs from its end, an opening's two jambs; the stretch between
+/// two openings is a pier), then the nearest to `at`. A tag printed beside its window, over the
+/// pier, still marks the window.
+fn drawn_openings(segs: &[super::perceive::geometry::Seg], w: &PlanWall, at: f64, k: f64, reach: f64, want: Option<f64>) -> Vec<DrawnOpening> {
+    let len = w.a.dist(w.b);
+    if !(len.is_finite() && len > 1e-9 && at.is_finite() && reach.is_finite()) {
+        return Vec::new();
+    }
+    let u = (w.b - w.a) * (1.0 / len);
+    let tol = MARK_WIDTH_TOL_IN * k;
+    let stations = jamb_stations(segs, w, k);
+    let mut found: Vec<((bool, bool, bool, f64, f64), DrawnOpening)> = Vec::new();
+    for (i, pair) in stations.windows(2).enumerate() {
+        let [s0, s1] = pair else { continue };
+        let (s0, s1) = (*s0, *s1);
+        let width = s1 - s0;
+        let off = (s0 - at).max(at - s1).max(0.0);
+        if width < MIN_WINDOW_IN * k || width > MAX_JAMB_SPAN_IN * k || off > reach || want.is_some_and(|x| width < x - tol) {
+            continue;
+        }
+        let glass = glazed(segs, w.a + u * s0, w.a + u * s1, w.thickness, k);
+        let fits = want.is_none_or(|x| (width - x).abs() <= tol);
+        let misfit = want.map_or(0.0, |x| (width - x).abs());
+        found.push(((!glass, !fits, i % 2 == 1, off, misfit), DrawnOpening { s0, s1, mid: w.a + u * ((s0 + s1) / 2.0) }));
+    }
+    found.sort_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.total_cmp(&b.3)).then(a.4.total_cmp(&b.4)));
+    found.into_iter().map(|(_, o)| o).collect()
+}
+
+/// The openings drawn in a level's outside walls the plan draws through with no window, door or
+/// cut in them (Q6730), each a window of the type the tagged windows on the same facade of its
+/// width (within [`TYPICAL_WIDTH_IN`]) are: where the window goes ([`host_wall`]), its width
+/// (that window's) and its mark. A
+/// wall piece's jambs, those of the openings cut in it already set aside, pair up in order from
+/// its end (an opening's two jambs; between two openings a pier). An opening of a width no tagged
+/// window on its wall line has stays wall (no type to give it).
+fn untagged_openings(
+    pl: &PlanLevel,
+    segs: &[super::perceive::geometry::Seg],
+    k: f64,
+    slot: f64,
+    outside: &dyn Fn(Vec2, Vec2, f64, &[PlanWall]) -> bool,
+) -> Vec<(WindowHost, f64, String)> {
+    // The same width as a drawn window (an identical opening, as a gap's typical window).
+    let tol = TYPICAL_WIDTH_IN * k;
+    let reach = TAG_REACH_IN * k;
+    let mut out: Vec<(WindowHost, f64, String)> = Vec::new();
+    // The windows a tag (or a window symbol) types: their marks, widths and ends.
+    let typed: Vec<(&str, f64, Vec2, Vec2)> = pl
+        .leaves
+        .iter()
+        .filter(|l| l.window && l.basis.is_some_and(|b| b != WindowBasis::Typical))
+        .filter_map(|l| Some((l.mark.as_deref()?, l.a.dist(l.b), l.a, l.b)))
+        .take(MAX_WINDOW_TAGS)
+        .collect();
+    if typed.is_empty() {
+        return out;
+    }
+    for w in pl.walls.iter().take(MAX_OBJECTS) {
+        let len = w.a.dist(w.b);
+        let t = w.thickness;
+        if !(len.is_finite() && len > 1e-9 && t.is_finite() && t > 0.0) {
+            continue;
+        }
+        let u = (w.b - w.a) * (1.0 / len);
+        let n = u.perp();
+        let near_cut = |s: f64| w.cuts.iter().any(|c| s > c.s0 - JAMB_SAME_IN * k && s < c.s1 + JAMB_SAME_IN * k);
+        let jambs: Vec<f64> = jamb_stations(segs, w, k).into_iter().filter(|s| *s > 0.0 && *s < len && !near_cut(*s)).collect();
+        for pair in jambs.chunks_exact(2) {
+            let [s0, s1] = pair else { continue };
+            let width = s1 - s0;
+            if width < MIN_WINDOW_IN * k || width > MAX_JAMB_SPAN_IN * k {
+                continue;
+            }
+            let mid = w.a + u * ((s0 + s1) / 2.0);
+            if !outside(mid, n, t, &pl.walls) || pl.leaves.iter().any(|l| seg_dist(mid, l.a, l.b) <= width / 2.0 + t) {
+                continue;
+            }
+            // The tagged windows on this facade (this wall line) of this opening's width: the
+            // mark most of them are (the first in order on a tie).
+            let on_line = |p: Vec2| n.dot(p - w.a).abs() <= t / 2.0 + k;
+            let same: Vec<(&str, f64)> =
+                typed.iter().filter(|(_, tw, a, b)| on_line(*a) && on_line(*b) && (tw - width).abs() <= tol).map(|(m, tw, ..)| (*m, *tw)).collect();
+            let count = |m: &str| same.iter().filter(|(x, _)| *x == m).count();
+            let Some((mark, tw)) = same.iter().copied().max_by(|a, b| count(a.0).cmp(&count(b.0)).then(b.0.cmp(a.0))) else { continue };
+            let holds = |p: Vec2, nrm: Vec2, th: f64| outside(p, nrm, th, &pl.walls);
+            if let Some(h) = host_wall(&pl.walls, mid, tw, reach, k, slot, &holds)
+                && !out.iter().any(|(o, ow, _)| o.mid.dist(h.mid) < (ow + tw) / 2.0)
+            {
+                out.push((h, tw, mark.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// A window cut into the wall line `host` holds ([`host_wall`]), `width` wide: the wall's pieces
+/// cut there, the solid slots built across its span taken out, its leaf added.
+fn set_window(
+    pl: &mut PlanLevel,
+    host: &WindowHost,
+    width: f64,
+    mark: Option<String>,
+    basis: WindowBasis,
+    heights: (Option<f64>, Option<f64>),
+) -> bool {
+    let (head, sill) = heights;
+    let Some(w) = pl.walls.get(host.wall) else { return false };
+    let len = w.a.dist(w.b);
+    let u = (w.b - w.a) * (1.0 / len.max(1e-12));
+    let half = width / 2.0;
+    let on = w.a + u * host.at;
+    let (a, b) = (on - u * half, on + u * half);
+    let (thickness, source) = (w.thickness, w.source);
+    for (j, s0, s1) in &host.spans {
+        if let Some(o) = pl.walls.get_mut(*j) {
+            o.cuts.push(Cut { s0: *s0, s1: *s1, window: true, head, sill, lift: 0.0 });
+        }
+    }
+    // The slots it spans were built solid: the window stands there instead.
+    for o in pl.walls.iter_mut().take(MAX_OBJECTS) {
+        let t = o.thickness;
+        o.extra.retain(|(e0, e1, ..)| {
+            let m = (*e0 + *e1) * 0.5 - host.mid;
+            !(host.u.perp().dot(m).abs() <= t / 2.0 && host.u.dot(m).abs() < half)
+        });
+    }
+    pl.leaves.push(Leaf {
+        a,
+        b,
+        window: true,
+        thickness,
+        source,
+        head,
+        sill,
+        along: None,
+        pair: None,
+        frame: Some((a, b)),
+        mark,
+        basis: Some(basis),
+        at_tag: None,
+        lift: 0.0,
+    });
+    true
 }
 
 /// The widest a window between two jambs drawn across a wall is taken to be (inches).
@@ -6909,6 +7102,17 @@ mod tests {
         extra: Vec<(&str, EntityKind)>,
         setup: &dyn Fn(&mut Drawing),
     ) -> (PlanLevel, Vec<String>) {
+        plan_room_with(south, north, extra, setup, None)
+    }
+
+    /// [`plan_room`] with a building spec (its schedule, tags and sheets).
+    fn plan_room_with(
+        south: &[(f64, f64)],
+        north: &[(f64, f64)],
+        extra: Vec<(&str, EntityKind)>,
+        setup: &dyn Fn(&mut Drawing),
+        spec: Option<cadaddy_walk3d::BuildingSpec>,
+    ) -> (PlanLevel, Vec<String>) {
         let mut d = Drawing::new_imperial();
         setup(&mut d);
         let mut push = |d: &mut Drawing, layer: &str, kind: EntityKind| {
@@ -6947,7 +7151,7 @@ mod tests {
         }))
         .unwrap();
         let level = rules.levels[0].clone();
-        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec };
         let mut notes = Vec::new();
         let pl = plan_level(&d, &g, &level, 12.0, &mut notes);
         (pl, notes)
@@ -7082,6 +7286,181 @@ mod tests {
                 .collect();
             assert_eq!(cuts, [(100.0, 172.0)], "tag at {tag_x}: {notes:?}");
         }
+    }
+
+    /// A window schedule's rows: (mark, width in inches, type).
+    fn window_spec(rows: &[(&str, f64, &str)]) -> cadaddy_walk3d::BuildingSpec {
+        let mut sp = cadaddy_walk3d::BuildingSpec::default();
+        sp.schedule.rows = rows
+            .iter()
+            .map(|(mark, w, ty)| cadaddy_walk3d::ScheduleRow {
+                kind: cadaddy_walk3d::FamilyKind::Window,
+                mark: (*mark).into(),
+                width_in: Some(*w),
+                height_in: Some(48.0),
+                sill_ft: None,
+                head_ft: None,
+                kind_type: Some((*ty).to_string()).filter(|t| !t.is_empty()),
+                frame: None,
+                fire_rating: None,
+                hardware: None,
+            })
+            .collect();
+        sp
+    }
+
+    /// The windows' stretches along x (inches, rounded) with their marks and bases, left to right.
+    fn window_spans_x(pl: &PlanLevel) -> Vec<(f64, f64, Option<String>, Option<&'static str>)> {
+        let mut out: Vec<_> = pl
+            .leaves
+            .iter()
+            .filter(|l| l.window)
+            .map(|l| (l.a.x.min(l.b.x).round(), l.a.x.max(l.b.x).round(), l.mark.clone(), l.basis.map(WindowBasis::as_str)))
+            .collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    }
+
+    /// The walls' window cuts along x (inches, rounded), left to right.
+    fn window_cuts_x(pl: &PlanLevel) -> Vec<(f64, f64)> {
+        let mut cuts: Vec<(f64, f64)> = pl
+            .walls
+            .iter()
+            .flat_map(|w| {
+                let u = (w.b - w.a) * (1.0 / w.a.dist(w.b));
+                w.cuts.iter().filter(|c| c.window).map(move |c| {
+                    let (x0, x1) = ((w.a + u * c.s0).x, (w.a + u * c.s1).x);
+                    (x0.min(x1).round(), x0.max(x1).round())
+                })
+            })
+            .collect();
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cuts
+    }
+
+    /// Q6730: a scheduled window (its width the schedule's) stands in the opening the plan draws
+    /// for it (jambs across a wall drawn through), centred on it, wherever its tag is printed by
+    /// it: inside the opening off-centre, or two feet past either jamb (over the solid wall).
+    /// Before, it was centred at the tag's foot (74" to 146" for a tag at 110").
+    #[test]
+    fn a_scheduled_window_stands_in_its_drawn_opening_not_at_its_tag() {
+        let (j0, j1) = (100.0 / 12.0, 172.0 / 12.0);
+        for tag_x in [110.0, 160.0, 136.0, 196.0, 76.0] {
+            let jambs = vec![
+                ("A-ANNO", text_ft((tag_x / 12.0, -20.0 / 12.0), "W7")),
+                ("A-WALL", line_ft((j0, 0.0), (j0, 0.5))),
+                ("A-WALL", line_ft((j1, 0.0), (j1, 0.5))),
+            ];
+            let (pl, notes) = plan_room_with(&[], &[], jambs, &|_| {}, Some(window_spec(&[("W7", 72.0, "")])));
+            assert_eq!(window_spans_x(&pl), [(100.0, 172.0, Some("W7".into()), Some("tag_opening"))], "tag at {tag_x}: {notes:?}");
+            assert_eq!(window_cuts_x(&pl), [(100.0, 172.0)], "tag at {tag_x}: {notes:?}");
+        }
+        // A window narrower than its drawn opening stands in its middle; one wider than any
+        // opening near its tag is still cut at its tag (no opening of its own drawn).
+        let jambs = vec![
+            ("A-ANNO", text_ft((190.0 / 12.0, -20.0 / 12.0), "W7")),
+            ("A-WALL", line_ft((j0, 0.0), (j0, 0.5))),
+            ("A-WALL", line_ft((j1, 0.0), (j1, 0.5))),
+        ];
+        let (pl, notes) = plan_room_with(&[], &[], jambs.clone(), &|_| {}, Some(window_spec(&[("W7", 60.0, "")])));
+        assert_eq!(window_spans_x(&pl), [(106.0, 166.0, Some("W7".into()), Some("tag_opening"))], "{notes:?}");
+        let (pl, notes) = plan_room_with(&[], &[], jambs, &|_| {}, Some(window_spec(&[("W7", 96.0, "")])));
+        assert_eq!(window_spans_x(&pl), [(142.0, 238.0, Some("W7".into()), Some("tag_on_wall"))], "{notes:?}");
+        assert!(WindowBasis::TagOpening.drawn() && !WindowBasis::TagOnWall.drawn());
+    }
+
+    /// Q6730: a facade of repeated windows whose tags are all printed the same way off to one
+    /// side (over the pier beside each window): each window in its own drawn opening, never in a
+    /// pier, even a pier as wide as the window.
+    #[test]
+    fn repeated_windows_tagged_beside_them_each_take_their_own_opening() {
+        // 36" windows at 12"–48" and 84"–120", a 36" pier between; 30" windows at 150"–180"
+        // and 204"–234" (a 24" pier). Each tag 26" right of its window's middle, over the pier
+        // beside it (the last one's left of it: the wall ends to its right).
+        let jamb = |x: f64| ("A-WALL", line_ft((x / 12.0, 0.0), (x / 12.0, 0.5)));
+        let mut ents: Vec<(&str, EntityKind)> = [12.0, 48.0, 84.0, 120.0, 150.0, 180.0, 204.0, 234.0].into_iter().map(jamb).collect();
+        for (x, mark) in [(56.0, "W1"), (128.0, "W1"), (191.0, "W2"), (193.0, "W2")] {
+            ents.push(("A-ANNO", text_ft((x / 12.0, -20.0 / 12.0), mark)));
+        }
+        let (pl, notes) = plan_room_with(&[], &[], ents, &|_| {}, Some(window_spec(&[("W1", 36.0, ""), ("W2", 30.0, "")])));
+        let got: Vec<(f64, f64, Option<String>)> = window_spans_x(&pl).into_iter().map(|(a, b, m, _)| (a, b, m)).collect();
+        let want = [(12.0, 48.0, "W1"), (84.0, 120.0, "W1"), (150.0, 180.0, "W2"), (204.0, 234.0, "W2")];
+        assert_eq!(got, want.map(|(a, b, m)| (a, b, Some(m.to_string()))), "{notes:?}");
+        assert_eq!(window_cuts_x(&pl), want.map(|(a, b, _)| (a, b)), "{notes:?}");
+    }
+
+    /// Q6730: an opening the plan draws (jambs across an outside wall drawn through) with no tag of
+    /// its own, the width of the tagged windows on the same facade, is that window (inferred, a
+    /// typical window); an untagged opening of a width no window on its facade has stays wall, and
+    /// so does one on another facade.
+    #[test]
+    fn an_untagged_drawn_opening_takes_the_type_of_the_same_windows_on_its_facade() {
+        let jamb = |x: f64, y: f64| ("A-WALL", line_ft((x / 12.0, y), (x / 12.0, y + 0.5)));
+        // South: W1 tagged at 40"–76", untagged 136"–172" (the same width) and 190"–230" (40", no
+        // window of its width on the facade).
+        // North: untagged 40"–76" (no tagged window on that facade).
+        let mut ents: Vec<(&str, EntityKind)> =
+            vec![jamb(40.0, 0.0), jamb(76.0, 0.0), jamb(136.0, 0.0), jamb(172.0, 0.0), jamb(190.0, 0.0), jamb(230.0, 0.0)];
+        ents.extend([jamb(40.0, 9.5), jamb(76.0, 9.5)]);
+        ents.push(("A-ANNO", text_ft((58.0 / 12.0, -20.0 / 12.0), "W1")));
+        let (pl, notes) = plan_room_with(&[], &[], ents, &|_| {}, Some(window_spec(&[("W1", 36.0, "")])));
+        let got = window_spans_x(&pl);
+        assert_eq!(got, [(40.0, 76.0, Some("W1".into()), Some("tag_opening")), (136.0, 172.0, Some("W1".into()), Some("typical"))], "{notes:?}");
+        assert!(pl.leaves.iter().filter(|l| l.window).all(|l| l.a.y.abs() < 6.0), "both on the south facade");
+        assert!(notes.iter().any(|n| n.contains("untagged openings")), "{notes:?}");
+    }
+
+    /// Q6730: a window tag printed on an enlarged plan (another sheet registered onto the level's
+    /// plan) is put onto the plan, and its window is built in the opening drawn for it, an inside
+    /// wall's too; a tag on another level's region is not the level's.
+    #[test]
+    fn an_enlarged_plan_window_tag_builds_its_window_in_the_floor_plan_wall() {
+        // A 5" partition across the room at x 10' with jambs 40"–76" drawn across it.
+        let part = |x: f64| ("A-WALL", line_ft((x / 12.0, 0.5), (x / 12.0, 9.5)));
+        let across = |y: f64| ("A-WALL", line_ft((117.5 / 12.0, y / 12.0), (122.5 / 12.0, y / 12.0)));
+        let ents = vec![part(117.5), part(122.5), across(40.0), across(76.0)];
+        let mut sp = window_spec(&[("W4", 36.0, "")]);
+        let tag = |at: [f64; 2], level: Option<&str>| cadaddy_walk3d::OpeningTag {
+            mark: "W4".into(),
+            at,
+            level: level.map(str::to_string),
+            ..Default::default()
+        };
+        // The enlarged sheet at twice the plan's scale, its tag at (5280, 116) landing at
+        // (130, 58) on the plan; another level's tag.
+        sp.schedule.tags = vec![tag([5_280.0, 116.0], None), tag([130.0, 58.0], Some("L2"))];
+        sp.sheets = vec![
+            serde_json::from_value(json!({
+                "number": "X-5", "level": "L1", "rect": [5_000.0, 0.0, 6_000.0, 1_000.0],
+                "registration": {"reference": "X-1", "method": "tags", "a": 0.5, "b": 0.0, "tx": -2_510.0, "ty": 0.0, "matched": 6},
+            }))
+            .unwrap(),
+        ];
+        let (pl, notes) = plan_room_with(&[], &[], ents, &|_| {}, Some(sp));
+        let got: Vec<(f64, f64, f64, Option<String>)> = pl
+            .leaves
+            .iter()
+            .filter(|l| l.window)
+            .map(|l| (l.a.x.round(), l.a.y.min(l.b.y).round(), l.a.y.max(l.b.y).round(), l.mark.clone()))
+            .collect();
+        assert_eq!(got, [(120.0, 40.0, 76.0, Some("W4".into()))], "{notes:?} {:?}", wall_lines(&pl));
+        assert_eq!(pl.window_tally.tagged.get("W4"), Some(&1), "the other tag is another level's");
+    }
+
+    /// Q6730: a storefront the plan tags (its schedule row's type says storefront) between jambs
+    /// drawn across the wall is built there, at the floor, its tag printed well off-centre.
+    #[test]
+    fn a_tagged_storefront_is_built_in_its_drawn_opening() {
+        let (j0, j1) = (60.0, 184.0);
+        let ents = vec![
+            ("A-ANNO", text_ft((200.0 / 12.0, -24.0 / 12.0), "SF2")),
+            ("A-WALL", line_ft((j0 / 12.0, 0.0), (j0 / 12.0, 0.5))),
+            ("A-WALL", line_ft((j1 / 12.0, 0.0), (j1 / 12.0, 0.5))),
+        ];
+        let (pl, notes) = plan_room_with(&[], &[], ents, &|_| {}, Some(window_spec(&[("SF2", 124.0, "ALUMINUM STOREFRONT")])));
+        assert_eq!(window_spans_x(&pl), [(60.0, 184.0, Some("SF2".into()), Some("tag_opening"))], "{notes:?}");
+        assert_eq!(pl.window_tally.storefront, 1);
+        assert_eq!(pl.leaves.iter().find(|l| l.window).and_then(|l| l.sill), Some(0.0), "a storefront's sill at the floor");
     }
 
     fn line_ft(a: (f64, f64), b: (f64, f64)) -> EntityKind {
