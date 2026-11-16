@@ -3209,7 +3209,18 @@ pub(crate) fn framing_over_levels(
     framing
 }
 
+/// The circuits routed through the model ([`route_all`]), then the runs a person or an agent
+/// laid by hand on the last routing (`conduit.reroute_run`, `conduit.add_run`, Q6687) laid again
+/// over it: each found again by its circuit and ends, or listed as orphaned (the report's
+/// `run_edits`).
 pub(crate) fn route(d: &Drawing, sp: &BuildingSpec) -> Routed {
+    let mut out = route_all(d, sp);
+    one::replay(d, sp, &mut out);
+    out
+}
+
+/// Every circuit routed through the model as it stands (the router's own routes, no edit).
+fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     let rl = rules();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let methods = Methods::stored(d);
@@ -7193,6 +7204,38 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
     let routed = route(s.doc()?, &sp);
     let replaced = apply(&mut sp, &routed);
     let d = s.doc_mut()?;
+    let cut = cut_pieces(d, &sp, &routed.report);
+    store_cable(d, &routed);
+    store_base(d, &replaced);
+    d.building_spec = Some(sp.to_json()).into();
+    s.touch();
+    Ok(json!({
+        "routed": true, "removed": cut.removed, "atoms": cut.atoms["atoms"], "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        "boxes": {"made": cut.atoms["boxesMade"], "by_reason": cut.atoms["boxesByReason"], "no_box": cut.atoms["noBox"], "gang_boxes": cut.atoms["gangBoxes"],
+            "ganged_devices": cut.atoms["gangedDevices"], "ends_at_equipment": cut.atoms["endsAtEquipment"], "open_ends": cut.atoms["openEnds"]},
+        // What the boxes did to clear each other, and the rated-wall remedy used (Q6488).
+        "box_clearance": cut.atoms["boxClearance"],
+        "feeders": feeders.json(),
+        "equipment_connections": equipment_connections,
+        "circuits": routed.report["routed_circuits"], "homeruns": routed.report["homeruns"], "routed_ft": routed.report["routed_ft"],
+        "clashes": routed.report["clashes"].as_array().map_or(0, Vec::len), "unrouted": routed.report["unrouted"].as_array().map_or(0, Vec::len),
+        "fire_alarm": {"equipment": fa_equipment, "circuits": routed.report["fire_alarm"]["circuits"], "routed_devices": routed.report["fire_alarm"]["routed_devices"],
+            "unrouted": routed.report["fire_alarm"]["unrouted"], "ft_by_system": routed.report["fire_alarm"]["ft_by_system"]},
+    }))
+}
+
+/// What cutting the pieces again did: the pieces removed, the atom build's report.
+pub(crate) struct Cut {
+    pub removed: usize,
+    pub atoms: Value,
+}
+
+/// The electrical pieces cut again from the spec's runs as they stand (each level's stacking move
+/// kept on them): the pieces there are now go, their systems' runs (and the feeders' routed runs,
+/// and the buried work once the model has pieces) are cut again, the breakers built again, the
+/// box fill checked; `report` (the routing's) is stored with the box fill's findings. A run's
+/// pieces come out where its spec points are: a run whose points didn't change is cut as it was.
+pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> Cut {
     // Each level's stacking move (a level's built objects all moved by the same).
     let mut offsets: BTreeMap<String, Vec2> = BTreeMap::new();
     for e in d.model.iter().filter(|e| super::wallgen::made_as(e).is_some()) {
@@ -7229,7 +7272,7 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
     }
     // The feeders' routed runs are cut into their pieces too (a job routes them after the build,
     // as whole runs), and the buried work: those whole runs go.
-    let feeder_whole = feeder_whole_runs(d, &sp, systems.contains(super::ugplan::E_UG));
+    let feeder_whole = feeder_whole_runs(d, sp, systems.contains(super::ugplan::E_UG));
     let mut shifted = sp.clone();
     shifted.mep.runs.retain(|r| systems.contains(&r.system) || super::ugplan::is_feeder_run(r));
     // A feeder's entry stubs are cut again only where they were pieces already; a routed feeder
@@ -7262,7 +7305,7 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
         d.remove_entity(*h);
     }
     // The routing's report first: the takeoff sizes each box by the conductors entering it.
-    store_report(d, &routed.report);
+    store_report(d, report);
     let before: BTreeSet<Handle> = d.model.handles().into_iter().collect();
     let atoms = super::mepatoms::build::build_named(d, &shifted, &names);
     let made: Vec<Handle> = d.model.handles().into_iter().filter(|h| !before.contains(h)).collect();
@@ -7274,27 +7317,11 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
         }
     }
     // The breakers again: the runs they feed were cut again (Q6166).
-    super::breakers::build(d, &sp);
-    let mut report = routed.report.clone();
+    super::breakers::build(d, sp);
+    let mut report = report.clone();
     check_box_fill(d, &mut report);
     store_report(d, &report);
-    store_cable(d, &routed);
-    store_base(d, &replaced);
-    d.building_spec = Some(sp.to_json()).into();
-    s.touch();
-    Ok(json!({
-        "routed": true, "removed": old.len(), "atoms": atoms["atoms"], "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-        "boxes": {"made": atoms["boxesMade"], "by_reason": atoms["boxesByReason"], "no_box": atoms["noBox"], "gang_boxes": atoms["gangBoxes"],
-            "ganged_devices": atoms["gangedDevices"], "ends_at_equipment": atoms["endsAtEquipment"], "open_ends": atoms["openEnds"]},
-        // What the boxes did to clear each other, and the rated-wall remedy used (Q6488).
-        "box_clearance": atoms["boxClearance"],
-        "feeders": feeders.json(),
-        "equipment_connections": equipment_connections,
-        "circuits": routed.report["routed_circuits"], "homeruns": routed.report["homeruns"], "routed_ft": routed.report["routed_ft"],
-        "clashes": routed.report["clashes"].as_array().map_or(0, Vec::len), "unrouted": routed.report["unrouted"].as_array().map_or(0, Vec::len),
-        "fire_alarm": {"equipment": fa_equipment, "circuits": routed.report["fire_alarm"]["circuits"], "routed_devices": routed.report["fire_alarm"]["routed_devices"],
-            "unrouted": routed.report["fire_alarm"]["unrouted"], "ft_by_system": routed.report["fire_alarm"]["ft_by_system"]},
-    }))
+    Cut { removed: old.len(), atoms }
 }
 
 /// Whether a model element is in the way of a branch route.
@@ -7387,6 +7414,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{group_by?: [\"level\",\"area\",\"circuit\"] (any of them; default level), file?: path (.csv; the table, each line with its elements' handles), force?: bool (replace an existing file), cost_db?: path (.csv: item, size?, unit, material_unit, labor_unit — labor_unit in DOLLARS per unit), labor_rate?: $/hour (turns labor dollars into hours; default the cost DB's manpower rate, else the estimate's rate), price?: bool (default true), scenario?: a value engineering scenario id (ve.scenario: its pieces in place of the design's it replaces)} → {lines: [{level?, area?, circuit?, kind, item, size, type, qty, unit, material, labor_dollars, labor_hours, labor_basis, via, handles, elements}], totals: {material, labor_dollars, labor_hours, cost}, firestop, unpriced, file}")
             .noundo(),
     ]
+    .into_iter()
+    .chain(one::specs())
+    .collect()
 }
 
 fn run_report(s: &mut Session, p: &Value) -> Result<Value> {
@@ -7764,6 +7794,8 @@ pub(crate) use gap::panel_end_makeup_ft;
 pub(crate) mod fa;
 #[path = "conduitroute_lv.rs"]
 pub(crate) mod lv;
+#[path = "conduitroute_one.rs"]
+pub(crate) mod one;
 #[path = "conduitroute_size.rs"]
 pub(crate) mod size;
 
