@@ -3515,7 +3515,17 @@ fn plan_level_with(
                 // The closed leaf lies along the wall: the arc end most in its direction.
                 let along = |e: Vec2| u.dot(e - o.at).abs();
                 let (closed, open) = if along(ends[0]) >= along(ends[1]) { (ends[0], ends[1]) } else { (ends[1], ends[0]) };
-                let s_end = u.dot(closed - w.a);
+                let mut s_end = u.dot(closed - w.a);
+                // A door the schedule sizes as a pair of its drawn leaf (Q6729): the other leaf
+                // hangs at the far jamb, mirrored, and the opening is the schedule's width.
+                let drawn_leaf = o.at.dist(closed);
+                let pair_leaf = (op_marks.contains_key(&o.handle) && pair_of_leaf(o.width, drawn_leaf)).then(|| {
+                    let s_far = s_at + (s_end - s_at) * (o.width / drawn_leaf);
+                    let hinge = o.at + u * (s_far - s_at);
+                    let inset = u * (LEAF_IN * k / 2.0 * (s_at - s_far).signum());
+                    s_end = s_far;
+                    (hinge + inset, hinge + (open - o.at) + inset)
+                });
                 let (head, _) = fitted.get(&o.handle).copied().unwrap_or((None, None));
                 w.cuts.push(Cut { s0: s_at.min(s_end), s1: s_at.max(s_end), window: false, head, sill: None, lift: 0.0 });
                 // The leaf stands open at the jamb, its face on the opening's edge (not in the wall).
@@ -3531,7 +3541,7 @@ fn plan_level_with(
                     head,
                     sill: None,
                     along,
-                    pair: None,
+                    pair: pair_leaf,
                     frame,
                     mark: None,
                     basis: None,
@@ -3884,8 +3894,18 @@ fn plan_level_with(
                         // The open end: the end farthest from the wall line.
                         let open =
                             if u.perp().dot(sw.ends[0] - jamb).abs() >= u.perp().dot(sw.ends[1] - jamb).abs() { sw.ends[0] } else { sw.ends[1] };
+                        let out = (open - jamb) * (1.0 / open.dist(jamb).max(1e-12));
                         let inset = along * (LEAF_IN * k / 2.0);
-                        leaf = Some((jamb + inset, jamb + inset + (open - jamb) * (span / open.dist(jamb).max(1e-12)), sw.handle, along, (j0, j1)));
+                        // A leaf half the opening is one of a pair (Q6729): both leaves, the other
+                        // hung at the far jamb (drawn there or not), not one leaf the opening wide.
+                        let half = (sw.r - span / 2.0).abs() < (sw.r - span).abs();
+                        let pair = half.then(|| {
+                            let far = if jamb.dist(j0) <= jamb.dist(j1) { j1 } else { j0 };
+                            let hinge = far - inset;
+                            (hinge, hinge + out * (span / 2.0))
+                        });
+                        let reach = if half { span / 2.0 } else { span };
+                        leaf = Some((jamb + inset, jamb + inset + out * reach, sw.handle, along, (j0, j1), pair));
                     }
                 }
             }
@@ -3922,7 +3942,7 @@ fn plan_level_with(
             // else open (the room beyond the crossing wall).
             let door_in = |s0: f64, s1: f64| {
                 spans.len() == 1
-                    || leaves.iter().any(|(.., (j0, j1))| {
+                    || leaves.iter().any(|(.., (j0, j1), _)| {
                         let m = u.dot((*j0 + *j1) * 0.5 - g0);
                         m > s0 && m < s1
                     })
@@ -3946,7 +3966,7 @@ fn plan_level_with(
             if !leaves.is_empty() {
                 extra.extend(piers.iter().map(|(p0, p1)| (g0 + u * *p0, g0 + u * *p1, z0, top)));
             }
-            for (a, b, h, along, frame) in leaves.into_iter().filter(|_| !covered) {
+            for (a, b, h, along, frame, pair) in leaves.into_iter().filter(|_| !covered) {
                 pl.leaves.push(Leaf {
                     a,
                     b,
@@ -3956,7 +3976,7 @@ fn plan_level_with(
                     head: None,
                     sill: None,
                     along: Some(along),
-                    pair: None,
+                    pair,
                     frame: Some(frame),
                     mark: None,
                     basis: None,
@@ -4313,6 +4333,20 @@ fn plan_level_with(
         ));
     }
     let doors = doors.saturating_sub(one_door_per_opening(&mut pl.leaves, 6.0 * k, &mut same));
+    // No wall stands across a door (Q6729).
+    let cleared = open_walls_across_doors(&mut pl.walls, &pl.leaves, k);
+    if cleared.opened > 0 {
+        notes.push(format!(
+            "{}: {} walls running across a door's opening (a second reading of its wall, a wall back to back with it) opened there too: a door opens through every wall its opening crosses (corrected for the field).",
+            level.name, cleared.opened
+        ));
+    }
+    if cleared.opening_lines + cleared.under_swings > 0 {
+        notes.push(format!(
+            "{}: {} line pairs lying inside a door's opening (the line drawn across it where the leaf shuts, a threshold, a header) and {} walls shorter than {SWING_STUB_IN}\" under a door's swing (its leaf or lines drawn about it) are no walls: not built.",
+            level.name, cleared.opening_lines, cleared.under_swings
+        ));
+    }
     for (source, window, at) in same.into_iter().take(MAX_OBJECTS) {
         let kind = if window { "window" } else { "door" };
         pl.skipped.push(Skipped { source, kind, at, why: Skip::Same });
@@ -6142,10 +6176,11 @@ fn one_per_swing(leaves: &mut Vec<Leaf>, tol: f64, gone: &mut Vec<(Handle, bool,
 /// Door leaves looked at for openings shared by two leaves, at most (a level; hostile drawings).
 const MAX_PAIRED: usize = 5_000;
 
-/// One door per opening. Two swings on the same side of one wall line are one door: a pair
-/// meeting in the middle of the opening (a double door) becomes one door with two leaves, and a
-/// swing overlapping another's span (the same leaf read again from another hinge) goes. Swings to
-/// either side of a wall (back-to-back connecting doors) stay doors of their own. `tol`: how near
+/// One door per opening. A pair meeting in the middle of the opening (a double door, its leaves
+/// swinging to one side or to either side) becomes one door with two leaves, and a swing on the
+/// same side overlapping another's span (the same leaf read again from another hinge) goes.
+/// Swings to either side of a wall over the same span (back-to-back connecting doors) stay doors
+/// of their own. `tol`: how near
 /// a pair's closed ends meet. How many leaves were folded into another or dropped; those go to
 /// `same`.
 fn one_door_per_opening(leaves: &mut Vec<Leaf>, tol: f64, same: &mut Vec<(Handle, bool, Vec2)>) -> usize {
@@ -6181,7 +6216,7 @@ fn one_door_per_opening(leaves: &mut Vec<Leaf>, tol: f64, same: &mut Vec<(Handle
             };
             if gone.get(j).copied().unwrap_or(true)
                 || ai.cross(aj).abs() > 0.1
-                || vi.dot(vj) <= 0.5
+                || vi.dot(vj).abs() <= 0.5
                 || ai.perp().dot(lj.a - li.a).abs() > li.thickness.max(lj.thickness) + tol
             {
                 continue;
@@ -6206,9 +6241,12 @@ fn one_door_per_opening(leaves: &mut Vec<Leaf>, tol: f64, same: &mut Vec<(Handle
                 }
                 (f, g) => f.or(g),
             };
-            if overlap > 0.5 * wi.min(wj) {
+            // Swinging to the same side, or a pair's leaves swinging to either side (Q6729: two
+            // arcs from one opening, meeting in its middle, are its two leaves).
+            let same_side = vi.dot(vj) > 0.5;
+            if same_side && overlap > 0.5 * wi.min(wj) {
                 // The same leaf again.
-            } else if ai.dot(aj) < -0.9 && ci.dist(cj) <= tol {
+            } else if ai.dot(aj) < -0.9 && ai.dot(ci - cj).abs() <= tol && overlap <= 0.5 * wi.min(wj) {
                 if let Some(l) = leaves.get_mut(i) {
                     l.pair = Some(pair);
                     l.frame = frame;
@@ -6232,6 +6270,121 @@ fn one_door_per_opening(leaves: &mut Vec<Leaf>, tol: f64, same: &mut Vec<(Handle
         keep
     });
     folded
+}
+
+/// A door's scheduled width this many times its drawn leaf (its swing's radius) is a pair of
+/// that leaf: two leaves, one drawn, the other hung at the far jamb (a 6'-0" pair drawn with one
+/// 3'-0" swing).
+const PAIR_OF_LEAF: (f64, f64) = (1.8, 2.2);
+
+/// Whether a door scheduled `width` wide whose drawn leaf is `leaf` wide is a pair of it.
+pub(crate) fn pair_of_leaf(width: f64, leaf: f64) -> bool {
+    leaf.is_finite() && leaf > 1e-9 && width.is_finite() && (PAIR_OF_LEAF.0..=PAIR_OF_LEAF.1).contains(&(width / leaf))
+}
+
+/// A wall shorter than this (inches) whose middle lies under a door's swing is the leaf, its
+/// hardware or a line drawn about the door read as a wall: no wall stands where a door swings.
+const SWING_STUB_IN: f64 = 24.0;
+
+/// What [`open_walls_across_doors`] did: walls cut for a door's opening, walls that were only the
+/// opening's own line, short walls under a swing.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DoorClearing {
+    opened: usize,
+    opening_lines: usize,
+    under_swings: usize,
+}
+
+/// No wall stands across a door (Q6729): every wall running along a door's opening line within
+/// the door's frame depth (its host, a second reading of it, a wall built back to back with it)
+/// is cut at the opening, between the door's sill and head; a wall lying wholly inside the
+/// opening with no opening of its own is the line the plan draws across it (where the leaf shuts,
+/// a threshold, a header) and goes; a wall shorter than [`SWING_STUB_IN`] under a single door's
+/// swing goes. Doors only: windows keep their host's reading.
+fn open_walls_across_doors(walls: &mut Vec<PlanWall>, leaves: &[Leaf], k: f64) -> DoorClearing {
+    let mut out = DoorClearing::default();
+    if !(k.is_finite() && k > 0.0) {
+        return out;
+    }
+    let mut gone = vec![false; walls.len()];
+    for l in leaves.iter().filter(|l| !l.window).take(MAX_OBJECTS) {
+        let Some((f0, f1)) = l.frame else { continue };
+        let fl = f0.dist(f1);
+        if !(fl.is_finite() && fl > k) {
+            continue;
+        }
+        let uo = (f1 - f0) * (1.0 / fl);
+        let (lo, hi) = (Vec2::new(f0.x.min(f1.x), f0.y.min(f1.y)), Vec2::new(f0.x.max(f1.x), f0.y.max(f1.y)));
+        for (i, w) in walls.iter_mut().enumerate() {
+            if gone.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            let len = w.a.dist(w.b);
+            let reach = w.thickness.max(l.thickness) + 2.0 * k;
+            if len <= 1e-9
+                || w.a.x.max(w.b.x) < lo.x - reach
+                || w.a.x.min(w.b.x) > hi.x + reach
+                || w.a.y.max(w.b.y) < lo.y - reach
+                || w.a.y.min(w.b.y) > hi.y + reach
+            {
+                continue;
+            }
+            let u = (w.b - w.a) * (1.0 / len);
+            // Along the opening's line, its body over the frame's line (a wall back to back with
+            // the host touches it).
+            if u.cross(uo).abs() > 0.05 || uo.perp().dot(w.a - f0).abs() > (w.thickness + l.thickness) / 2.0 + 0.5 * k {
+                continue;
+            }
+            let (s0, s1) = (u.dot(f0 - w.a).min(u.dot(f1 - w.a)), u.dot(f0 - w.a).max(u.dot(f1 - w.a)));
+            let (c0, c1) = (s0.max(0.0), s1.min(len));
+            if c1 - c0 <= k {
+                continue;
+            }
+            let cut_there = w.cuts.iter().any(|c| c.s0 < c1 - k && c.s1 > c0 + k);
+            if !cut_there && s0 <= 2.0 * k && s1 >= len - 2.0 * k {
+                if let Some(g) = gone.get_mut(i) {
+                    *g = true;
+                }
+                out.opening_lines += 1;
+                continue;
+            }
+            if w.cuts.iter().any(|c| !c.window && c.s0 <= c0 + 0.5 * k && c.s1 >= c1 - 0.5 * k) {
+                continue;
+            }
+            w.cuts.push(Cut { s0: c0, s1: c1, window: false, head: l.head, sill: l.sill, lift: l.lift });
+            out.opened += 1;
+        }
+        // A single door's swing: from the hinge, between the open leaf and where it shuts.
+        let Some(along) = l.along.filter(|_| l.pair.is_none()) else { continue };
+        let r = l.a.dist(l.b);
+        if !(r.is_finite() && r > k) {
+            continue;
+        }
+        let (e1, e2) = (l.b - l.a, along * r);
+        let turn = e1.cross(e2);
+        if turn.abs() <= 1e-9 * r * r {
+            continue;
+        }
+        for (i, w) in walls.iter().enumerate() {
+            if gone.get(i).copied().unwrap_or(true) || w.a.dist(w.b) >= SWING_STUB_IN * k {
+                continue;
+            }
+            let v = (w.a + w.b) * 0.5 - l.a;
+            if v.len() < r - k && e1.cross(v) * turn > 0.0 && v.cross(e2) * turn > 0.0 {
+                if let Some(g) = gone.get_mut(i) {
+                    *g = true;
+                }
+                out.under_swings += 1;
+            }
+        }
+    }
+    let mut i = 0;
+    walls.retain(|_| {
+        let keep = !gone.get(i).copied().unwrap_or(false);
+        i += 1;
+        keep
+    });
+    out
 }
 
 #[cfg(test)]
