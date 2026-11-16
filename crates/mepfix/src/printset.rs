@@ -671,8 +671,8 @@ pub fn reference_title(number: &str, title: &str) -> bool {
 }
 
 /// The discipline a sheet's title names over its number's letters: a sheet numbered in a site
-/// series (`L-2`, `V-1`: rule data `sheets.site_disciplines`) whose title names a trade that draws
-/// devices (`LOW VOLTAGE PLANS - FIRST AND SECOND FLOOR`: rule data `sheets.title_discipline`, a
+/// series (`L-5`, `V-1`: rule data `sheets.site_disciplines`) whose title names a trade that draws
+/// devices (`LOW VOLTAGE PLAN - LEVELS 1 & 2`: rule data `sheets.title_discipline`, a
 /// discipline of `sheets.device_disciplines`) is that trade's sheet, not a landscape or survey
 /// sheet: a set may number its low-voltage sheets `L` or `V`. A title with a site word
 /// (`LOW VOLTAGE LANDSCAPE LIGHTING PLAN`: `sheets.site_title_words`) stays the site sheet. Every
@@ -3625,15 +3625,15 @@ mod classify_tests {
     use super::{SheetEntry, canonical_discipline, classify_sheet_type, level_by_number, set_series};
 
     /// fix-lv-plan-devices-not-read: a set numbering its low-voltage sheets in a site series
-    /// (`L-1` notes, `L-2` plans; `V-2`) files them as the low-voltage trade's by their titles, so
+    /// (`L-7` notes, `L-8` plans; `V-2`) files them as the low-voltage trade's by their titles, so
     /// no stage takes them for landscape or survey sheets; a landscape sheet, a low-voltage
     /// landscape lighting plan and an electrical sheet titled for the low-voltage systems keep
     /// their disciplines.
     #[test]
     fn a_site_series_number_titled_for_a_device_trade_is_that_trades_sheet() {
         use super::title_trade_discipline as t;
-        assert_eq!(t("L", "LOW VOLTAGE PLANS - FIRST AND SECOND FLOOR"), "T");
-        assert_eq!(t("L", "LOW VOLTAGE NOTES"), "T");
+        assert_eq!(t("L", "LOW VOLTAGE PLAN - LEVELS 1 & 2"), "T");
+        assert_eq!(t("L", "LOW VOLTAGE LEGEND AND NOTES"), "T");
         assert_eq!(t("V", "TECHNOLOGY PLAN - LEVEL 2"), "T");
         assert_eq!(t("L", "FIRE ALARM PLAN"), "FP");
         assert_eq!(t("L", "LANDSCAPE PLAN"), "L");

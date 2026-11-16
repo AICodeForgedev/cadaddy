@@ -624,8 +624,8 @@ fn access_point() -> Vec<Stroke> {
     vec![Stroke::Round([0.0, 0.0, 0.05]), seg(0.0, 0.05, 0.0, 0.11), seg(-0.03, 0.11, 0.03, 0.11)]
 }
 
-/// fix-lv-plan-devices-not-read: a low-voltage set numbered in the landscape series (`L-1 LOW
-/// VOLTAGE NOTES` with its legend, `L-2 LOW VOLTAGE PLANS - FIRST AND SECOND FLOOR` printed as two
+/// fix-lv-plan-devices-not-read: a low-voltage set numbered in the landscape series (`QL-1 LOW
+/// VOLTAGE LEGEND AND NOTES` with its legend, `QL-2 LOW VOLTAGE PLAN - LEVELS 1 & 2` printed as two
 /// floor views). Filed as the low-voltage trade's by their titles (the classifier's rule), the
 /// legend's drawings with no mark (a wireless access point, a card reader, a data outlet) are
 /// found on each floor's view, two of each, each on its view's floor with its row the source.
@@ -639,7 +639,7 @@ fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view()
         set.sheet("QL-1", "legend", true, |set, x0| {
             set.legend(x0, &[("WIRELESS ACCESS POINT", access_point()), ("CARD READER", card_reader()), ("DATA OUTLET", triangle())]);
         });
-        set.retag(&discipline("LOW VOLTAGE NOTES"), &[]);
+        set.retag(&discipline("LOW VOLTAGE LEGEND AND NOTES"), &[]);
         set.sheet("QL-2", "plan", true, |set, x0| {
             for (left, right) in [(x0 + 1.0, x0 + 17.0), (x0 + 19.0, x0 + 35.0)] {
                 let (lo, hi) = set.room([left, 2.0], [right, 20.0]);
@@ -654,14 +654,13 @@ fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view()
         // Two floor views, each its level's.
         let x0 = set.next_x - SHEET_W - 4.0;
         let last = set.job.sheet_regions.pop().unwrap();
-        let d = discipline("LOW VOLTAGE PLANS - FIRST AND SECOND FLOOR");
+        let d = discipline("LOW VOLTAGE PLAN - LEVELS 1 & 2");
         if let Some(e) = set.job.sheets.as_mut().and_then(|v| v.get_mut("sheets")).and_then(Value::as_array_mut).and_then(|l| l.last_mut()) {
             e["discipline"] = json!(d);
         }
-        for (rect, level, title) in [
-            ([x0, 0.0, x0 + 18.0, SHEET_H], "1", "LOW VOLTAGE - 1ST FLOOR"),
-            ([x0 + 18.0, 0.0, x0 + SHEET_W, SHEET_H], "2", "LOW VOLTAGE - 2ND FLOOR"),
-        ] {
+        for (rect, level, title) in
+            [([x0, 0.0, x0 + 18.0, SHEET_H], "1", "LEVEL 1 - LOW VOLTAGE"), ([x0 + 18.0, 0.0, x0 + SHEET_W, SHEET_H], "2", "LEVEL 2 - LOW VOLTAGE")]
+        {
             let view = Some(SheetView { title: title.into(), rect });
             set.job.sheet_regions.push(SheetRegion { discipline: d.clone(), level: level.into(), view, ..last.clone() });
         }
