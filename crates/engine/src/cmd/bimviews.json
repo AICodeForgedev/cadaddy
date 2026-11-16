@@ -62,7 +62,7 @@
     {"key": "fire_alarm", "label": "Fire Alarm", "group": "Fire Alarm", "rgb": [228, 52, 160], "trades": ["conduit", "devices", "gear"], "words": ["fire alarm", "fa", "facp", "nac", "slc"]},
     {"key": "low_voltage", "label": "Low Voltage", "group": "Low Voltage", "rgb": [132, 76, 214], "trades": ["conduit", "tray", "devices", "gear"], "words": ["low voltage", "lv", "data", "telecom", "communications", "comm", "security", "cctv", "access control", "av", "catv", "das", "bda"]},
     {"key": "electrical_power", "label": "Electrical Power", "group": "Electrical Power", "rgb": [242, 138, 16], "trades": ["conduit", "tray", "gear", "devices", "lights"]},
-    {"key": "structure", "label": "Structure", "group": "Structure", "rgb": [150, 92, 40], "trades": ["structure"]},
+    {"key": "structure", "label": "Structure", "group": "Structure", "rgb": [150, 92, 40], "trades": ["structure"], "opacity": 1, "tint": 0},
     {"key": "casework", "label": "Casework", "group": "Casework", "rgb": [168, 124, 84], "trades": ["cabinets"]},
     {"key": "furniture", "label": "Furniture", "group": "Furniture", "rgb": [196, 164, 120], "trades": ["furniture"]}
   ]
