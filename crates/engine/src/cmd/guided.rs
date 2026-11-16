@@ -4517,7 +4517,21 @@ fn device_census(
         } else {
             trade_legends.get(&trade_of(&sheet)).map_or((&none, &no_rows), |(l, r)| (l, r))
         };
-        let listed: BTreeSet<String> = legend.types.iter().chain(shared.types.iter()).cloned().collect();
+        // A mark only a legend's keyed line makes one (`W = WALL CAMERA`, `W/B=`: a note's word or
+        // a slashed mark) speaks for that legend's own trade's sheets: an electrical plan's `W` is
+        // still lettering when only the low-voltage legend keys it.
+        let own_trade = trade_legends.get(&trade_of(&sheet)).map(|(l, _)| &l.types);
+        let listed: BTreeSet<String> = legend
+            .types
+            .iter()
+            .chain(
+                shared
+                    .types
+                    .iter()
+                    .filter(|t| !electrical(&sheet) || cadaddy_mepfix::sheet_facts::is_type_tag(t) || own_trade.is_some_and(|o| o.contains(*t))),
+            )
+            .cloned()
+            .collect();
         let plumbing = trade_of(&sheet) == "P";
         // Its grid bubbles (read when a symbol may be one).
         let mut bubbles_here: Option<Vec<(cadaddy_geom::Vec2, f64, String)>> = None;
@@ -4812,6 +4826,9 @@ fn device_census(
                         {
                             TagVerdict::Device(t)
                         }
+                        // A data outlet's drop count printed by its symbol (`2D`) on a sheet of a
+                        // trade that draws devices: that outlet.
+                        TagVerdict::NotDevice(_) if drop_count(tag).is_some() && device_trade(&sheet) => TagVerdict::Device(tag.trim().to_string()),
                         v => v,
                     }
                 };
@@ -4859,8 +4876,23 @@ fn device_census(
                         // that luminaire, not the switch the mark usually is.
                         let scheduled =
                             electrical(&sheet) && own.or(other).is_some_and(|(_, r)| super::lightsched::is_luminaire_title(&r.table, true));
-                        if dv.kind.is_empty() && (scheduled || super::readers::device_kind(&t) == "device") {
+                        // On a low-voltage sheet its legend's row says what a mark is, before what
+                        // the mark usually is on an electrical plan (`PS` a door power supply
+                        // there, not an occupancy sensor's power pack).
+                        let lv_row = super::doc_objects::trade_of_discipline(&trade_of(&sheet)) == "low voltage"
+                            && own.or(other).is_some_and(|(_, r)| row_kind(r, plumbing).is_some());
+                        if let Some(n) = drop_count(&t).filter(|_| dv.kind.is_empty() && own.or(other).is_none()) {
+                            dv.kind = "data_outlet".into();
+                            dv.ifc_class = "IfcOutlet".into();
+                            dv.kind_source = format!("{sheet}: {t} by its symbol, a data outlet of {n} drop(s) ({DROP_COUNT_RULE})");
+                            dv.notes.push(("drops".into(), n.to_string()));
+                        } else if dv.kind.is_empty() && (scheduled || lv_row || super::readers::device_kind(&t) == "device") {
                             resolve_mark(&mut dv, own.or(other), plumbing, sheet_texts, *tag_at);
+                            // Its mounting as its legend row says (`CEILING MOUNTED`, `WALL MOUNTED
+                            // 8' TO 10' AFF`), when the row gave it its kind.
+                            if let Some((sh, r)) = own.or(other).filter(|_| !dv.kind_source.is_empty()) {
+                                legend_mounting(&mut dv, sh, r);
+                            }
                         }
                         // A junction box tagged with a luminaire's type (and its circuit and
                         // switch leg) is that luminaire's connection: a luminaire built into
@@ -21071,6 +21103,84 @@ const NEAR_TEXT_DEFAULT_H: f64 = 6.0;
 /// A legend row's device kind and IFC class from its description (`DUPLEX RECEPTACLE - NEMA
 /// 5-20R`: a receptacle, `IfcOutlet`). None for a row that names no device (a mounting height
 /// note, a circuit designation, a fixture that the luminaire schedule types).
+/// Most drops one data outlet's mark counts.
+const MAX_DROPS: u32 = 12;
+/// Where a drop-count mark's meaning comes from.
+const DROP_COUNT_RULE: &str = "drafting convention: a data outlet's drop count printed by its symbol, rule data devices.drop_count_suffixes";
+
+/// The drops a data outlet's mark counts (`2D`: two drops; rule data `devices.drop_count_suffixes`
+/// gives the letters after the number), 1 to [`MAX_DROPS`].
+fn drop_count(tag: &str) -> Option<u32> {
+    let t = tag.trim().to_ascii_uppercase();
+    let digits: String = t.chars().take_while(char::is_ascii_digit).collect();
+    let rest = t.get(digits.len()..)?;
+    if digits.is_empty() || digits.len() > 2 || !cadaddy_mepfix::wordrules::words("devices.drop_count_suffixes").contains(&rest) {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|n| (1..=MAX_DROPS).contains(n))
+}
+
+/// A device's mounting by the legend row that gave it its kind (`sheet`'s `row`): `CEILING
+/// MOUNTED` (its `mounting` note), else the height the row writes (`WALL MOUNTED 8' TO 10' AFF`,
+/// `MOUNTED AT 12' TO 18' FROM GROUND LEVEL`: a range is set at its middle, the usual choice, the
+/// range kept in the note). A height it already has stays.
+fn legend_mounting(dv: &mut super::readers::ReadDevice, sheet: &str, row: &cadaddy_mepfix::device_types::LegendRow) {
+    let up = row.description.to_ascii_uppercase();
+    let source = format!("{sheet} {}: {} {}", row.table, dv.tag.trim(), row.description).trim().to_string();
+    if up.contains("CEILING MOUNTED") || up.contains("CEILING-MOUNTED") {
+        dv.notes.push(("mounting".into(), "ceiling".into()));
+        return;
+    }
+    if dv.aff_in.is_some() {
+        return;
+    }
+    if let Some((lo, hi)) = height_range_in(&up) {
+        dv.aff_in = Some(0.5 * (lo + hi));
+        dv.aff_note = format!("{source} (the middle of {}' to {}'; the trade may set it anywhere in that range)", lo / 12.0, hi / 12.0);
+    } else if let Some(z) = super::validate_height::aff_inches(&up) {
+        dv.aff_in = Some(z);
+        dv.aff_note = source;
+    }
+}
+
+/// A mounting height range a text writes in feet (`8' TO 10' AFF`, `12' TO18' FROM GROUND`), with
+/// a mounting word in it: (low, high) inches, 6 in to 20 ft.
+fn height_range_in(up: &str) -> Option<(f64, f64)> {
+    let mounted = ["MOUNT", "AFF", "A.F.F", "ABOVE", "GRADE", "GROUND"].iter().any(|w| up.contains(w));
+    if !mounted {
+        return None;
+    }
+    // Each `<number>'` in order, with where it ends.
+    let b = up.as_bytes();
+    let mut feet: Vec<(f64, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < b.len() && feet.len() < 16 {
+        // A number starts after no digit, point or letter (`TO18'`: after `TO` all the same).
+        let after = i
+            .checked_sub(1)
+            .and_then(|j| b.get(j))
+            .is_none_or(|p| !(p.is_ascii_digit() || *p == b'.') && (!p.is_ascii_alphabetic() || up.get(..i).is_some_and(|h| h.ends_with("TO"))));
+        if b.get(i).is_some_and(u8::is_ascii_digit) && after {
+            let start = i;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if b.get(i) == Some(&b'\'') {
+                if let Some(n) = up.get(start..i).and_then(|t| t.parse::<f64>().ok()) {
+                    feet.push((n * 12.0, start, i + 1));
+                }
+            }
+        }
+        i += 1;
+    }
+    feet.windows(2).find_map(|w| {
+        let ((lo, _, end), (hi, start, _)) = (w.first()?, w.get(1)?);
+        let between = up.get(*end..*start)?.trim();
+        let joined = between == "TO" || between == "-";
+        (joined && *lo >= 6.0 && *hi <= 240.0 && lo < hi).then_some((*lo, *hi))
+    })
+}
+
 pub(crate) fn legend_kind(description: &str) -> Option<(&'static str, &'static str)> {
     let u = description.to_ascii_uppercase();
     let has = |w: &str| u.contains(w);
@@ -51628,6 +51738,109 @@ mod tests {
         assert_eq!(j["by_source"]["unit_rcp"], json!(1));
         assert_eq!(j["by_source"]["legend"], json!(1));
         assert_eq!(j["by_source"]["derived"], json!(4));
+    }
+
+    /// fix-lv-plan-devices-not-read: a set numbers its low-voltage sheets in the landscape series:
+    /// `L-1 LOW VOLTAGE NOTES` (its legend: CAMERA with its keyed lines `C =` ceiling dome, `W =`
+    /// wall dome 8' to 10' AFF, `W/B=` exterior bullet 12' to 18' from the ground; CARD READER `CR`;
+    /// DOOR POWER SUPPLY `PS`) and `L-2 LOW VOLTAGE PLANS - FIRST AND SECOND FLOOR` (two floor
+    /// views). On each view two of each mark and two data outlets marked `2D`. Filed as the
+    /// low-voltage trade's by their titles (the classifier's rule), each mark is a device of its
+    /// legend row on its view's floor: the cameras of their keyed lines with the row's mounting,
+    /// `CR` and `PS` the legend's (not the electrical plan's usual occupancy sensor or outlet),
+    /// `2D` a data outlet of two drops. Filed by their number alone (landscape), none is.
+    #[test]
+    fn a_low_voltage_set_numbered_in_the_landscape_series_reads_its_devices_on_each_floor_view() {
+        let build = |classified: bool| {
+            let mut s = crate::Session::new();
+            let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+            let discipline = |title: &str| if classified { cadaddy_mepfix::printset::title_trade_discipline("L", title) } else { "L".to_string() };
+            let (notes, plans) = ("LOW VOLTAGE NOTES", "LOW VOLTAGE PLANS - FIRST AND SECOND FLOOR");
+            job.sheets = Some(json!({"sheets": [
+                {"number": "QL-1", "title": notes, "discipline": discipline(notes), "type": "general"},
+                {"number": "QL-2", "title": plans, "discipline": discipline(plans), "type": "plan", "level": "1"}
+            ]}));
+            job.sheets_loaded = true;
+            let lo = s.doc().map_or(0, |d| d.handseed);
+            let h = 5.0;
+            let legend = [
+                ("ELECTRICAL LEGEND", 100.0, 900.0, 8.0),
+                ("SYMBOL", 100.0, 880.0, h),
+                ("DESCRIPTION- LOW VOLTAGE DEVICES", 140.0, 880.0, h),
+                ("TV", 104.0, 860.0, h),
+                ("TELEVISION OUTLET", 140.0, 860.0, h),
+                ("C", 110.0, 845.0, h),
+                ("CAMERA", 140.0, 845.0, h),
+                ("C", 150.0, 838.0, h),
+                ("=", 160.0, 838.0, h),
+                ("CEILING MOUNTED DOME. ONE DROP RUN TO THE HEAD END.", 172.0, 838.0, h),
+                ("W =", 150.0, 831.0, h),
+                ("ONE DROP RUN TO THE HEAD END. DOME CAMERA WALL", 172.0, 831.0, h),
+                ("MOUNTED 8' TO 10' AFF. PROVIDE A RECESSED BOX.", 172.0, 824.0, h),
+                ("W/B=", 150.0, 817.0, h),
+                ("EXTERIOR MOUNTED BULLET CAMERA MOUNTED AT 12' TO18'", 172.0, 817.0, h),
+                ("FROM GROUND LEVEL.", 172.0, 810.0, h),
+                ("WIRELESS ACCESS POINT", 140.0, 800.0, h),
+                ("CR", 104.0, 790.0, h),
+                ("CARD READER", 140.0, 790.0, h),
+                ("PS", 104.0, 780.0, h),
+                ("DOOR POWER SUPPLY", 140.0, 780.0, h),
+            ];
+            add_sheet(&mut s, &legend, &[]);
+            let mid = s.doc().map_or(0, |d| d.handseed);
+            job.sheet_spans.push(SheetSpan { sheet: "QL-1".into(), lo, hi: mid });
+            // The plan sheet: its two floor views side by side, each with two of every mark.
+            let titles = [("LOW VOLTAGE - 1ST FLOOR", 1000.0), ("LOW VOLTAGE - 2ND FLOOR", 1500.0)];
+            let texts: Vec<(&str, f64, f64, f64)> = titles.iter().map(|(t, x)| (*t, x + 100.0, 120.0, 8.0)).collect();
+            let mut marks: Vec<(&str, f64, f64)> = Vec::new();
+            for (_, x) in titles {
+                for (i, m) in ["C", "W", "W/B", "CR", "PS", "2D"].iter().enumerate() {
+                    for k in 0..2 {
+                        marks.push((m, x + 40.0 + 50.0 * i as f64, 200.0 + 60.0 * f64::from(k)));
+                    }
+                }
+            }
+            add_sheet(&mut s, &texts, &marks);
+            let hi = s.doc().map_or(0, |d| d.handseed);
+            job.sheet_spans.push(SheetSpan { sheet: "QL-2".into(), lo: mid, hi });
+            job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 950.0, 1000.0], ..region("QL-1", "", &discipline(notes), "general", 0.0) });
+            for ((_, x), level) in titles.iter().zip(["1", "2"]) {
+                job.sheet_regions.push(SheetRegion { rect: [*x, 0.0, x + 450.0, 1000.0], ..region("QL-2", level, &discipline(plans), "plan", 0.0) });
+            }
+            device_census(&s, &job, &[], &[])
+        };
+        let census = build(true);
+        let mut by: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for dv in &census.placed {
+            *by.entry((dv.level.clone(), dv.tag.clone(), dv.kind.clone())).or_default() += 1;
+        }
+        let want: BTreeMap<(String, String, String), usize> = ["1", "2"]
+            .iter()
+            .flat_map(|l| {
+                [
+                    ("C", "camera"),
+                    ("W", "camera"),
+                    ("W/B", "camera"),
+                    ("CR", "low_voltage_device"),
+                    ("PS", "low_voltage_device"),
+                    ("2D", "data_outlet"),
+                ]
+                .map(|(t, k)| ((l.to_string(), t.to_string(), k.to_string()), 2))
+            })
+            .collect();
+        assert_eq!(by, want, "{:#?}", census.placed);
+        let of = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).collect::<Vec<_>>();
+        // The cameras' mountings by their keyed lines: the ceiling dome at the ceiling, the wall
+        // dome and the bullet at the middle of their ranges, the range kept in the note.
+        assert!(of("C").iter().all(|d| d.notes.contains(&("mounting".into(), "ceiling".into())) && d.aff_in.is_none()), "{:?}", of("C"));
+        assert!(of("W").iter().all(|d| d.aff_in == Some(108.0) && d.aff_note.contains("8' to 10'")), "{:?}", of("W"));
+        assert!(of("W/B").iter().all(|d| d.aff_in == Some(180.0) && d.aff_note.contains("12' to 18'")), "{:?}", of("W/B"));
+        assert!(of("W").iter().all(|d| d.kind_source.starts_with("QL-1 ELECTRICAL LEGEND: W CAMERA: ")), "{:?}", of("W"));
+        assert!(of("PS").iter().all(|d| d.kind_source.contains("DOOR POWER SUPPLY")), "{:?}", of("PS"));
+        assert!(of("2D").iter().all(|d| d.notes.contains(&("drops".into(), "2".into())) && d.ifc_class == "IfcOutlet"), "{:?}", of("2D"));
+        // Filed as landscape sheets by their number alone: nothing on them is a device.
+        let before = build(false);
+        assert!(before.placed.is_empty(), "{:#?}", before.placed);
     }
 }
 

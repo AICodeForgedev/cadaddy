@@ -817,6 +817,12 @@
     ]
    ]
   },
+  "devices.drop_count_suffixes": {
+   "source": "drafting convention: the letters after a number printed by a data outlet's symbol that make the number its drop count (`2D`: two data drops), on the sheets of a trade that draws devices",
+   "words": [
+    "D"
+   ]
+  },
   "devices.known_marks": {
    "source": "Marks electrical sets use with or without a legend: switches, sensors, fans, boxes, thermostats, fire-alarm and security devices. (trade practice; moved from device_types.rs `KNOWN_MARKS`)",
    "words": [
