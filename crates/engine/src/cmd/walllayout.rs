@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Building", "Read Drawn Dimensions"])
             .noundo(),
         CommandSpec::new(OBJECT, "Add Casework or Appliance Object", run_object)
-            .params("{kind: string (base_cabinet, upper_cabinet, sink_base, vanity, refrigerator, range, dishwasher, microwave, washer, dryer, tv or another casework or appliance kind), tag?, level?, box: [x0, y0, z0, x1, y1, z1] (drawing units, model), source?: where it was read (a submittal, an elevation)} → {handle}: an object other placements can be tied to (a box with its kind, tag and source)"),
+            .params("{kind: string (base_cabinet, upper_cabinet, sink_base, vanity, refrigerator, range, dishwasher, microwave, washer, dryer, bed, dresser, tv or another casework, appliance or furniture kind), tag?, level?, box: [x0, y0, z0, x1, y1, z1] (drawing units, model), source?: where it was read (a submittal, an elevation)} | {objects: [{kind, tag?, level?, box, source?}, ...] (at most 5,000: many in one call, read whole before any is placed)} → {handle, kind, tag, part: casework|furniture, level, kept} | {count, by_part, kept, handles, objects_first}: a model element of its kind (Q6696) other placements can be tied to: casework (cabinets, counters, appliances) or furniture by its kind (rules data, furniture.json), with its tag, level, size, source and provenance; counted in bim.tree, found by bim.props.find, drawn by the Cabinets and Furniture switches, exported and taken off, and kept through every build as a hand copy (an add override). Older drawings' layout objects are promoted on opening"),
     ]
 }
 
@@ -2408,47 +2408,120 @@ fn run_constrain(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"handle": h.hex(), "constraint": tie.to_json()}))
 }
 
-fn run_object(s: &mut Session, p: &Value) -> Result<Value> {
+/// Most objects one `bim.layout.object` call places (`objects`).
+const MAX_OBJECTS: usize = 5_000;
+
+/// One object of a `bim.layout.object` call, as read.
+struct NewObject {
+    kind: String,
+    tag: String,
+    level: Option<String>,
+    source: String,
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+/// One object's values (`what` names it in an error: `objects[3]`).
+fn new_object(p: &Value, what: &str) -> Result<NewObject> {
     let kind = str_param(p, "kind")
         .map(|k| k.trim().to_ascii_lowercase().replace(' ', "_"))
         .filter(|k| !k.is_empty() && k.len() <= 60)
-        .ok_or_else(|| bad(OBJECT, "`kind` is required (base_cabinet, upper_cabinet, refrigerator, …)"))?;
+        .ok_or_else(|| bad(OBJECT, format!("{what}`kind` is required (base_cabinet, upper_cabinet, refrigerator, …)")))?;
     let b: Vec<f64> = p
         .get("box")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_f64).filter(|v| v.is_finite() && v.abs() < 1e9).collect())
         .unwrap_or_default();
     let ([x0, y0, z0, x1, y1, z1], true) = (<[f64; 6]>::try_from(b.as_slice()).unwrap_or([0.0; 6]), b.len() == 6) else {
-        return Err(bad(OBJECT, "`box` must be [x0, y0, z0, x1, y1, z1]"));
+        return Err(bad(OBJECT, format!("{what}`box` must be [x0, y0, z0, x1, y1, z1]")));
     };
     if !(x1 > x0 && y1 > y0 && z1 > z0) {
-        return Err(bad(OBJECT, "`box` must have its second corner above and beyond its first"));
+        return Err(bad(OBJECT, format!("{what}`box` must have its second corner above and beyond its first")));
     }
-    let tag = str_param(p, "tag").map(|t| t.trim().chars().take(60).collect::<String>()).unwrap_or_default();
-    let level = str_param(p, "level").map(|t| t.trim().chars().take(60).collect::<String>()).filter(|l| !l.is_empty());
-    let source = str_param(p, "source").map(|t| t.trim().chars().take(200).collect::<String>()).unwrap_or_default();
-    let mut mesh = super::wallgen::empty_mesh();
-    super::wallgen::add_box(&mut mesh, Vec2::new(x0, (y0 + y1) / 2.0), Vec2::new(x1, (y0 + y1) / 2.0), y1 - y0, z0, z1);
-    let id = format!("object:{kind}:{tag}");
-    let mut x = vec![RawTag { code: 1001, value: CASEWORK_APP.into() }];
-    for v in [id.as_str(), tag.as_str(), kind.as_str(), if source.is_empty() { "user" } else { "document" }, source.as_str()] {
-        x.push(RawTag { code: 1000, value: v.to_string() });
+    Ok(NewObject {
+        kind,
+        tag: str_param(p, "tag").map(|t| t.trim().chars().take(60).collect::<String>()).unwrap_or_default(),
+        level: str_param(p, "level").map(|t| t.trim().chars().take(60).collect::<String>()).filter(|l| !l.is_empty()),
+        source: str_param(p, "source").map(|t| t.trim().chars().take(200).collect::<String>()).unwrap_or_default(),
+        lo: [x0, y0, z0],
+        hi: [x1, y1, z1],
+    })
+}
+
+fn run_object(s: &mut Session, p: &Value) -> Result<Value> {
+    // Every object is read before any is placed: one bad object places none.
+    let batch = p.get("objects").filter(|v| !v.is_null());
+    let objects: Vec<NewObject> = match batch {
+        None => vec![new_object(p, "")?],
+        Some(v) => {
+            let list = v
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| bad(OBJECT, "`objects` is a list of objects ({kind, tag?, level?, box, source?}, …)"))?;
+            if list.len() > MAX_OBJECTS {
+                return Err(bad(OBJECT, format!("`objects` holds at most {MAX_OBJECTS} objects a call ({} given)", list.len())));
+            }
+            list.iter().enumerate().map(|(i, o)| new_object(o, &format!("objects[{i}]: "))).collect::<Result<_>>()?
+        }
+    };
+    // A model element of its kind (Q6696): casework or furniture, with the build tags and
+    // properties its builder writes, kept through every build as a hand copy is.
+    let sp = super::furniture::spec_levels(s.doc()?);
+    let d = s.doc_mut()?;
+    let mut handles = Vec::with_capacity(objects.len());
+    for n in &objects {
+        let mut mesh = super::wallgen::empty_mesh();
+        let ([x0, y0, z0], [x1, y1, z1]) = (n.lo, n.hi);
+        super::wallgen::add_box(&mut mesh, Vec2::new(x0, (y0 + y1) / 2.0), Vec2::new(x1, (y0 + y1) / 2.0), y1 - y0, z0, z1);
+        let id = format!("object:{}:{}", n.kind, n.tag);
+        let mut x = vec![RawTag { code: 1001, value: CASEWORK_APP.into() }];
+        for v in [id.as_str(), n.tag.as_str(), n.kind.as_str(), if n.source.is_empty() { "user" } else { "document" }, n.source.as_str()] {
+            x.push(RawTag { code: 1000, value: v.to_string() });
+        }
+        let o = super::furniture::HandObject {
+            kind: &n.kind,
+            tag: &n.tag,
+            level: n.level.as_deref().unwrap_or(""),
+            source: &n.source,
+            min: n.lo,
+            max: n.hi,
+        };
+        let (layer, xdata) = super::furniture::hand_object_element(d, sp.as_deref(), &o, &x);
+        handles.push(d.add(&Space::Model, Common { layer: layer.into(), xdata: xdata.into(), ..Common::default() }, EntityKind::Mesh(mesh))?);
     }
-    let mut store = Props::default();
-    store.set("kind", Prop::new(kind.clone(), if source.is_empty() { Source::user() } else { Source::from_doc(SourceKind::Submittal, &source) }));
-    if let Some(l) = &level {
-        store.set("level", Prop::new(l.clone(), Source::user()));
+    let note = match objects.as_slice() {
+        [one] => format!("placed by hand ({OBJECT}: {})", one.kind),
+        many => format!("placed by hand ({OBJECT}: {} objects)", many.len()),
+    };
+    let kept = super::overrides::adopt(d, &handles, cadaddy_doc::overrides::Author::User, &note).map_err(|e| bad(OBJECT, e))?.len();
+    let summary = |h: &Handle, n: &NewObject| {
+        let e = d.model.get(*h);
+        let part = e.and_then(|e| super::wallgen::made_as(e)).unwrap_or_default();
+        let level = e.and_then(|e| super::bspec::made_level(e)).unwrap_or_default();
+        (part, level, json!({"handle": h.hex(), "kind": n.kind, "tag": n.tag}))
+    };
+    if batch.is_none()
+        && let (Some(h), Some(n)) = (handles.first(), objects.first())
+    {
+        let (part, level, mut one) = summary(h, n);
+        one["part"] = json!(part);
+        one["level"] = json!(level);
+        one["kept"] = json!(kept > 0);
+        return Ok(one);
     }
-    if !tag.is_empty() {
-        store.set("tag", Prop::new(tag.clone(), Source::user()));
+    let mut by_part: BTreeMap<String, usize> = BTreeMap::new();
+    let mut listed = Vec::new();
+    for (h, n) in handles.iter().zip(&objects) {
+        let (part, _, one) = summary(h, n);
+        *by_part.entry(part).or_default() += 1;
+        if listed.len() < 200 {
+            listed.push(one);
+        }
     }
-    let xdata = props::write(&x, &store);
-    let h = s.doc_mut()?.add(
-        &Space::Model,
-        Common { layer: "A-FURN-CASEWORK".into(), xdata: xdata.into(), ..Common::default() },
-        EntityKind::Mesh(mesh),
-    )?;
-    Ok(json!({"handle": h.hex(), "kind": kind, "tag": tag}))
+    s.echo(format!("Placed {} objects by hand (kept through rebuilds).", handles.len()));
+    Ok(
+        json!({"count": handles.len(), "by_part": by_part, "kept": kept, "handles": handles.iter().map(|h| h.hex()).collect::<Vec<_>>(), "objects_first": listed}),
+    )
 }
 
 #[cfg(test)]

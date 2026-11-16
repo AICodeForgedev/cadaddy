@@ -32,6 +32,7 @@ mod ifc_viewer;
 mod insert_units;
 mod labels;
 mod layer_tools;
+mod layout_objects;
 mod layout_template_saveas;
 mod output_guard4;
 mod output_guard5;

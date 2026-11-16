@@ -37,6 +37,10 @@
       {"kind": "furniture", "words": ["FURNITURE"], "long_in": [8, 180], "short_in": [8, 180], "sizes_in": [], "height_in": 30}
     ]
   },
+  "layout_objects": {
+    "source": "a casework, appliance or furniture object placed by hand (bim.layout.object, Q6696) is a model element: casework (the cabinets trade) when its kind is one of the casework kinds above or any kind none of these lists name (cabinets, counters, vanities, appliances), furniture when its kind is a furniture kind above, holds one of their words, or holds one of these words (loose items a furniture plan places that the sizes above don't list)",
+    "furniture_words": ["TV", "TELEVISION", "LAMP", "FLOOR LAMP", "ARTWORK"]
+  },
   "repeat": {
     "on": true,
     "match_tolerance_in": 12,
