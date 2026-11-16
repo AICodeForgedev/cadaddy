@@ -243,6 +243,9 @@ pub(crate) struct ClearBox {
     pub rated: bool,
     /// Its spot is kept for a back-to-back pair (rules `keep_kinds`): the other box moves.
     pub keep: bool,
+    /// A box of a device placed or moved by hand (Q6722): it never moves for any conflict; the
+    /// other box moves, else the pair is left (the caller reviews it).
+    pub pinned: bool,
 }
 
 /// Why a box moved.
@@ -457,7 +460,7 @@ pub(crate) fn clear(
                     let s = step * k as f64;
                     for (xi, x) in [j, i].into_iter().enumerate() {
                         let (Some(bx), Some(&cx)) = (boxes.get(x), at.get(x)) else { continue };
-                        if !bx.movable || (back && bx.keep && !keep_moves) {
+                        if !bx.movable || bx.pinned || (back && bx.keep && !keep_moves) {
                             continue;
                         }
                         for (di, dir) in [1.0, -1.0].into_iter().enumerate() {
@@ -534,6 +537,7 @@ mod tests {
             movable: true,
             rated,
             keep: false,
+            pinned: false,
         }
     }
 
@@ -553,6 +557,32 @@ mod tests {
         assert!((m.shift.len() - 4.5).abs() < 1e-9, "{:?}", m.shift);
         assert!(m.shift.y.abs() < 1e-9);
         assert!(c.putty.is_empty() && c.stuck.is_empty());
+    }
+
+    #[test]
+    fn a_box_placed_by_hand_never_moves_the_other_does_else_the_pair_is_left() {
+        let n = Vec2::new(0.0, 1.0);
+        // The later box (the one that would move) is pinned: the earlier one moves instead.
+        let mut boxes = vec![wall_box(10.0, 0.0, 44.0, n, 1, false), wall_box(10.0, 0.0, 44.0, n, 1, false)];
+        boxes[1].pinned = true;
+        let c = clear(&boxes, &rule(), 1.0, &|_, _| true, &|_, _| true);
+        assert_eq!(c.moved.len(), 1);
+        assert_eq!((c.moved[0].index, c.moved[0].from), (0, 1));
+        assert_eq!(moved_total(&c, 1), 0.0);
+        // Both pinned: nothing moves, the overlap is left for a review.
+        boxes[0].pinned = true;
+        let c = clear(&boxes, &rule(), 1.0, &|_, _| true, &|_, _| true);
+        assert!(c.moved.is_empty(), "{:?}", c.moved);
+        assert_eq!(c.stuck, vec![(0, 1)]);
+        // Back to back in a rated wall, one pinned: the other moves; both pinned: pads.
+        let mut pair = vec![wall_box(10.0, 0.0, 44.0, n, 1, true), wall_box(11.0, -6.0, 44.0, Vec2::new(0.0, -1.0), 1, true)];
+        pair[1].pinned = true;
+        let c = clear(&pair, &rule(), 1.0, &|_, _| true, &|_, _| true);
+        assert!(c.moved.iter().all(|m| m.index == 0) && !c.moved.is_empty(), "{:?}", c.moved);
+        pair[0].pinned = true;
+        let c = clear(&pair, &rule(), 1.0, &|_, _| true, &|_, _| true);
+        assert!(c.moved.is_empty());
+        assert_eq!(c.putty, vec![(0, 1)]);
     }
 
     #[test]

@@ -495,3 +495,51 @@ fn a_power_supply_goes_in_a_service_room_else_on_the_corridor_never_in_a_unit_or
     // Only a unit and a stair: not placed.
     assert_eq!(pick(&rooms[..2]), None);
 }
+
+/// The fire alarm equipment elements of the model: handle → (tag, plan centre in inches).
+fn fa_units(s: &crate::Session) -> BTreeMap<String, (String, [f64; 2])> {
+    let d = s.doc().expect("doc");
+    d.model
+        .iter()
+        .filter(|e| element_role(e).is_some_and(|r| r == Role::Supply))
+        .filter_map(|e| {
+            let (lo, hi) = mesh_box(e)?;
+            let tag = super::super::super::bimlook::made_tag(e, "tag").unwrap_or_default().to_string();
+            Some((e.handle.hex(), (tag, [(lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0])))
+        })
+        .collect()
+}
+
+#[test]
+fn a_power_supply_moved_or_copied_by_hand_is_kept_and_the_rule_places_none_beside_it() {
+    // Q6722: routing a corrected model erased the hand-placed supplies and placed its own again.
+    let mut tags = Vec::new();
+    for i in 0..16 {
+        tags.push(fa("L1", 14.0 + 2.8 * f64::from(i), 15.0, "HS", "horn/strobe", json!({"mount": "ceiling", "candela": "177cd"})));
+    }
+    tags.push(fa("L1", 30.0, 25.0, "S", "smoke detector", json!({"mount": "ceiling"})));
+    let mut s = building(60.0, &[], tags, vec![equipment("FACP", "fire alarm panel", "control panel", "L1", [6.0, 120.0], [30.0, 126.0])], &[]);
+    let ps = gear(&s, "NAC-PS-1").expect("the rule's power supply");
+    // The person moves the rule's supply 3 ft along its wall and copies it to a second spot
+    // (where the approved shop drawings put the supplies).
+    s.execute("element.move", &json!({"handle": ps, "delta_ft": [0.0, 3.0]})).expect("moved by hand");
+    let copy =
+        s.execute("copy", &json!({"handles": [ps], "delta": [0.0, 60.0]})).expect("copy")["handles"][0].as_str().expect("the copy").to_string();
+    let before = fa_units(&s);
+    assert_eq!(before.len(), 2, "{before:?}");
+    let r = s.execute("conduit.reroute", &json!({})).expect("reroute");
+    let after = fa_units(&s);
+    // Both kept where they were put; no supply added by the rule.
+    assert_eq!(after, before, "{r}");
+    assert!(after.contains_key(&ps) && after.contains_key(&copy));
+    let lvl = &r["fire_alarm"]["equipment"]["by_level"][0];
+    assert_eq!((lvl["by_hand"].clone(), lvl["placed"].clone()), (json!(2), json!(0)), "{r}");
+    // The appliances are routed to a supply placed by hand.
+    let rep = report(&mut s);
+    assert_eq!(rep["unrouted"], json!(0), "{rep}");
+    let by = rep["by_source"].as_array().cloned().unwrap_or_default();
+    assert!(by.iter().any(|b| b["source"] == json!("NAC-PS-1") && b["nacs"].as_u64().is_some_and(|n| n > 0)), "{by:?}");
+    // Routed again, and built again with the routing: the same two, no third.
+    s.execute("conduit.reroute", &json!({})).expect("again");
+    assert_eq!(fa_units(&s), before);
+}
