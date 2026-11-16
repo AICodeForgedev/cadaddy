@@ -618,3 +618,91 @@ fn a_combined_mep_sheets_legend_and_plans_are_read() {
         found.added
     );
 }
+
+/// A wireless access point: a circle with a short stroke out of its top (made up for the test).
+fn access_point() -> Vec<Stroke> {
+    vec![Stroke::Round([0.0, 0.0, 0.05]), seg(0.0, 0.05, 0.0, 0.11), seg(-0.03, 0.11, 0.03, 0.11)]
+}
+
+/// fix-lv-plan-devices-not-read: a low-voltage set numbered in the landscape series (`QL-1 LOW
+/// VOLTAGE LEGEND AND NOTES` with its legend, `QL-2 LOW VOLTAGE PLAN - LEVELS 1 & 2` printed as
+/// two floor views). Filed as the low-voltage trade's by their titles (the classifier's rule), the
+/// legend's drawings with no mark (a wireless access point, a card reader, a data outlet) are
+/// found on each floor's view, two of each, each on its view's floor with its row the source. The
+/// same when the legend sheet's title block was misread (a riser diagram's `1ST FLOOR` taken for
+/// its title, so it stays a landscape sheet): its legend's own header names the low-voltage
+/// devices. A power or fire alarm drawing on the plan (the electrical legend's receptacle, the
+/// pull station its own table lists) is its background, no device of it. Before: a low-voltage legend taught the symbol table nothing (only electrical and MEP
+/// sheets did), and numbered as landscape sheets neither sheet was read.
+#[test]
+fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view() {
+    let run = |classified: bool, notes: &str| {
+        let discipline = |title: &str| if classified { cadaddy_mepfix::printset::title_trade_discipline("L", title) } else { "L".to_string() };
+        let mut set = Set::new();
+        // The set's electrical legend: its power drawing is on the low-voltage plan as background.
+        set.sheet("QE-001", "legend", true, |set, x0| set.legend(x0, &[("SPECIAL PURPOSE RECEPTACLE", special())]));
+        set.sheet("QL-1", "legend", true, |set, x0| {
+            set.text([x0 + 1.0, 20.0], "SYMBOL");
+            set.text([x0 + 1.6, 20.0], "DESCRIPTION - LOW VOLTAGE DEVICES");
+            for (i, (words, strokes)) in [
+                ("WIRELESS ACCESS POINT", access_point()),
+                ("CARD READER", card_reader()),
+                ("DATA OUTLET", triangle()),
+                ("FIRE ALARM PULL STATION", hexagon()),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = 19.7 - 0.3 * i as f64;
+                set.text([x0 + 1.6, y], words);
+                set.draw(strokes, [x0 + 1.2, y + 0.04], 0);
+            }
+        });
+        set.retag(&discipline(notes), &[]);
+        set.sheet("QL-2", "plan", true, |set, x0| {
+            for (left, right) in [(x0 + 1.0, x0 + 17.0), (x0 + 19.0, x0 + 35.0)] {
+                let (lo, hi) = set.room([left, 2.0], [right, 20.0]);
+                set.draw(&access_point(), [left + 4.0, 10.0], 0);
+                set.draw(&access_point(), [left + 10.0, 14.0], 0);
+                set.draw(&card_reader(), [lo[0] + 0.07, 6.0], 1);
+                set.draw(&card_reader(), [hi[0] - 0.07, 6.0], 3);
+                set.draw(&triangle(), [left + 6.0, lo[1] + 0.052], 0);
+                set.draw(&triangle(), [left + 9.0, hi[1] - 0.052], 2);
+                set.draw(&special(), [left + 12.0, lo[1] + 0.06], 0);
+                set.draw(&hexagon(), [left + 8.0, 11.0], 0);
+            }
+        });
+        // Two floor views, each its level's.
+        let x0 = set.next_x - SHEET_W - 4.0;
+        let last = set.job.sheet_regions.pop().unwrap();
+        let d = discipline("LOW VOLTAGE PLAN - LEVELS 1 & 2");
+        if let Some(e) = set.job.sheets.as_mut().and_then(|v| v.get_mut("sheets")).and_then(Value::as_array_mut).and_then(|l| l.last_mut()) {
+            e["discipline"] = json!(d);
+        }
+        for (rect, level, title) in
+            [([x0, 0.0, x0 + 18.0, SHEET_H], "1", "LEVEL 1 - LOW VOLTAGE"), ([x0 + 18.0, 0.0, x0 + SHEET_W, SHEET_H], "2", "LEVEL 2 - LOW VOLTAGE")]
+        {
+            let view = Some(SheetView { title: title.into(), rect });
+            set.job.sheet_regions.push(SheetRegion { discipline: d.clone(), level: level.into(), view, ..last.clone() });
+        }
+        set.search(&shipped(), None)
+    };
+    let want: BTreeMap<(String, String), usize> = ["1", "2"]
+        .iter()
+        .flat_map(|l| ["wireless_access_point", "low_voltage_device", "data_outlet"].map(|k| ((l.to_string(), k.to_string()), 2)))
+        .collect();
+    for notes in ["LOW VOLTAGE LEGEND AND NOTES", "1ST FLOOR"] {
+        let found = run(true, notes);
+        let mut got: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for dv in &found.added {
+            *got.entry((dv.level.clone(), dv.kind.clone())).or_default() += 1;
+        }
+        assert_eq!(got, want, "{notes}: {:#?}", found.added);
+        assert!(found.added.iter().all(|dv| dv.sheet == "QL-2" && dv.kind_source.starts_with("QL-1 legend: ")), "{:#?}", found.added);
+        // The electrical legend's receptacle and the fire alarm pull station its own table lists,
+        // drawn on it: background (their plans count them), no device of the plan.
+        assert_eq!(found.other_trade, 4, "{notes}");
+    }
+    // Numbered as landscape sheets: no plan is searched.
+    assert!(run(false, "LOW VOLTAGE LEGEND AND NOTES").added.is_empty());
+}

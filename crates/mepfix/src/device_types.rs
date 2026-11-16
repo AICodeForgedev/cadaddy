@@ -161,7 +161,54 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
         let mut listed = BTreeSet::new();
         let mut described: Vec<(String, LegendRow)> = Vec::new();
         let mut ext = [h.at.x, h.at.y + hh, h.at.x, h.at.y];
+        // The last type-column row (a symbol's), and the last of its keyed lines with where its
+        // words start: a `W/B= EXTERIOR BULLET CAMERA ...` line under a CAMERA row, and the lines
+        // it runs on to.
+        let mut parent: Option<(usize, String)> = None;
+        let mut keyed: Option<(usize, f64)> = None;
         for (row, first) in rows.iter().zip(&firsts) {
+            let in_column = first.at.x - column <= TYPE_COLUMN_H * hh;
+            if !in_column && let Some((p, symbol_words)) = &parent {
+                let p = *p;
+                if let Some((key, words, x)) = keyed_line(row) {
+                    let description = clip(&format!("{symbol_words}: {words}"));
+                    let row = LegendRow { table: h.value.trim().to_string(), description };
+                    tags.insert(key.clone());
+                    listed.insert(key.clone());
+                    // The symbol row's own key refines into its keyed line; another key is a row.
+                    match described.iter().position(|(k, _)| *k == key) {
+                        Some(i) if i == p => {
+                            if let Some(d) = described.get_mut(i) {
+                                d.1 = row;
+                            }
+                            keyed = Some((i, x));
+                        }
+                        Some(_) => keyed = None,
+                        None => {
+                            described.push((key, row));
+                            keyed = Some((described.len() - 1, x));
+                        }
+                    }
+                } else if let Some((i, x)) = keyed
+                    && first.at.x >= x - TYPE_COLUMN_H * hh
+                    && let Some(d) = described.get_mut(i)
+                {
+                    // A keyed line's words run on to the next line.
+                    let more: Vec<&str> = sorted_values(row);
+                    d.1.description = clip(&format!("{} {}", d.1.description, more.join(" ")));
+                } else {
+                    keyed = None;
+                }
+                if is_type_tag(&first.value) {
+                    tags.insert(first.value.trim().to_string());
+                }
+                for t in row {
+                    ext =
+                        [ext[0].min(t.at.x), ext[1].min(t.at.y), ext[2].max(t.at.x + t.height * t.value.chars().count() as f64), ext[3].max(t.at.y)];
+                }
+                continue;
+            }
+            keyed = None;
             if is_type_tag(&first.value) {
                 let tag = first.value.trim().to_string();
                 tags.insert(tag.clone());
@@ -173,9 +220,12 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
                         let cut = (0..=MAX_DESCRIPTION).rev().find(|i| description.is_char_boundary(*i)).unwrap_or(0);
                         description.truncate(cut);
                     }
+                    parent = Some((described.len(), description.clone()));
                     described.push((tag.clone(), LegendRow { table: h.value.trim().to_string(), description }));
                     listed.insert(tag);
                 }
+            } else if in_column {
+                parent = None;
             }
             for t in row {
                 ext = [ext[0].min(t.at.x), ext[1].min(t.at.y), ext[2].max(t.at.x + t.height * t.value.chars().count() as f64), ext[3].max(t.at.y)];
@@ -191,6 +241,95 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
         for (tag, row) in described {
             out.rows.entry(tag).or_insert(row);
         }
+    }
+    out
+}
+
+/// A legend line that keys a mark under a symbol's row (`C = CEILING MOUNTED DOME`, `W/B=
+/// EXTERIOR BULLET`, `CA = ...`): its first text a mark ([`is_type_tag`], or capitals with a `/`:
+/// [`slashed_mark`]) followed by `=` (in the same text or the next), then words. The mark, the
+/// words after the `=`, and where the words start. None for any other line (`+60" = MOUNT AT 60"`
+/// starts with no mark).
+fn keyed_line(row: &[&TextItem]) -> Option<(String, String, f64)> {
+    let texts = run_of(row);
+    let first = texts.first()?;
+    let (key, after, rest_from) = match first.value.split_once('=') {
+        Some((k, a)) => (k.trim().to_string(), a.trim().to_string(), 1),
+        None => {
+            let next = texts.get(1)?;
+            let a = next.value.trim().strip_prefix('=')?;
+            (first.value.trim().to_string(), a.trim().to_string(), 2)
+        }
+    };
+    if !(is_type_tag(&key) || keyed_mark(&key)) {
+        return None;
+    }
+    let mut words: Vec<&str> = Vec::new();
+    if !after.is_empty() {
+        words.push(after.as_str());
+    }
+    words.extend(texts.iter().skip(rest_from).map(|t| t.value.trim()).filter(|v| !v.is_empty()));
+    if words.iter().map(|w| w.chars().filter(char::is_ascii_alphabetic).count()).sum::<usize>() < 3 {
+        return None;
+    }
+    let x = texts.get(rest_from).map_or(first.at.x, |t| t.at.x);
+    Some((key, words.join(" "), x))
+}
+
+/// A mark only a legend's keyed line makes one ([`keyed_line`]): capitals split by one `/`
+/// ([`slashed_mark`]), or one to three capitals that plan notes also use (`W`: with), where the
+/// legend says `W = ...`.
+pub fn keyed_mark(t: &str) -> bool {
+    let t = t.trim();
+    slashed_mark(t) || ((1..=3).contains(&t.len()) && t.chars().all(|c| c.is_ascii_uppercase()))
+}
+
+/// A mark of capitals split by one `/` (`W/B`, `F/S`): three to six characters.
+pub fn slashed_mark(t: &str) -> bool {
+    let t = t.trim();
+    let n = t.chars().count();
+    (3..=6).contains(&n)
+        && t.matches('/').count() == 1
+        && !t.starts_with('/')
+        && !t.ends_with('/')
+        && t.chars().all(|c| c.is_ascii_uppercase() || c == '/')
+}
+
+/// A row's texts left to right while they run on (each starts within [`RUN_GAP_H`] heights of
+/// where the one before it ends, a letter taken as [`LETTER_W`] of its height wide): the next
+/// table across the sheet (an ABBREVIATIONS list beside the legend) is no part of the line.
+fn run_of<'a>(row: &[&'a TextItem]) -> Vec<&'a TextItem> {
+    let mut texts: Vec<&TextItem> = row.to_vec();
+    texts.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+    let mut out: Vec<&TextItem> = Vec::new();
+    for t in texts {
+        if let Some(last) = out.last() {
+            let end = last.at.x + LETTER_W * last.height * last.value.chars().count() as f64;
+            if t.at.x - end > RUN_GAP_H * last.height.max(t.height) {
+                break;
+            }
+        }
+        out.push(t);
+    }
+    out
+}
+
+/// [`run_of`]'s texts, blanks left out.
+fn sorted_values<'a>(row: &[&'a TextItem]) -> Vec<&'a str> {
+    run_of(row).into_iter().map(|t| t.value.trim()).filter(|v| !v.is_empty()).collect()
+}
+
+/// A letter's width over its height, for where a line of lettering ends.
+const LETTER_W: f64 = 0.75;
+/// A gap wider than this many text heights ends a line of lettering.
+const RUN_GAP_H: f64 = 3.0;
+
+/// A description cut to [`MAX_DESCRIPTION`] at a character boundary.
+fn clip(text: &str) -> String {
+    let mut out = text.trim().to_string();
+    if out.len() > MAX_DESCRIPTION {
+        let cut = (0..=MAX_DESCRIPTION).rev().find(|i| out.is_char_boundary(*i)).unwrap_or(0);
+        out.truncate(cut);
     }
     out
 }
@@ -229,7 +368,9 @@ pub fn tag_verdict_listed(
     sheet_numbers: &BTreeSet<String>,
 ) -> TagVerdict {
     let t = tag.trim();
-    if !is_type_tag(t) {
+    // A mark with a `/` (`W/B`), or a note's word (`W`), is a device's only where a legend that
+    // speaks for the sheet keys it.
+    if !is_type_tag(t) && (!keyed_mark(t) || !listed.contains(t)) {
         // Lowercase switch legs, keynote numbers, dimensions, notes, long sheet numbers.
         return TagVerdict::NotDevice("lettering");
     }
@@ -248,6 +389,61 @@ mod tests {
 
     fn t(value: &str, x: f64, y: f64, h: f64) -> TextItem {
         TextItem { value: value.into(), at: Vec2::new(x, y), height: h, rotation: 0.0 }
+    }
+
+    /// fix-lv-plan-devices-not-read: a low-voltage legend keys its camera types on lines under
+    /// the CAMERA row (`C = CEILING MOUNTED DOME ...`, `W/B= EXTERIOR BULLET ...` running on to the
+    /// next line), beside an ABBREVIATIONS list on the same lines. Each key is a type with its
+    /// line's words (and the lines it runs on to, not the abbreviations); the symbol row's own key
+    /// takes its line; a `+60" = MOUNT AT 60"` line keys nothing; the rows after are rows again.
+    #[test]
+    fn a_legends_keyed_lines_under_a_symbol_row_are_types_of_it() {
+        let h = 1.0;
+        let texts = [
+            t("LEGEND", 0.0, 100.0, 1.5),
+            t("SYMBOL", 0.0, 98.0, h),
+            t("DESCRIPTION - LOW VOLTAGE DEVICES", 8.0, 98.0, h),
+            t("ABBREVIATIONS", 70.0, 98.0, h),
+            t("+xx\"", 2.0, 95.0, h),
+            t("INSTALL DEVICE AT HEIGHT INDICATED (+60\" = MOUNT AT 60\" AFF)", 8.0, 95.0, h),
+            t("TV", 2.0, 92.0, h),
+            t("TELEVISION OUTLET", 8.0, 92.0, h),
+            t("C", 3.5, 89.0, h),
+            t("CAMERA", 8.0, 89.0, h),
+            t("C", 10.0, 87.5, h),
+            t("=", 12.0, 87.5, h),
+            t("CEILING MOUNTED DOME. ONE DROP TO THE HEAD END.", 14.0, 87.5, h),
+            t("W =", 10.0, 86.0, h),
+            t("DOME CAMERA WALL MOUNTED 8' TO 10' AFF.", 14.0, 86.0, h),
+            t("C", 70.0, 86.0, h),
+            t("CONDUIT", 76.0, 86.0, h),
+            t("W/B=", 10.0, 84.5, h),
+            t("EXTERIOR BULLET CAMERA MOUNTED AT 12' TO 18'", 14.0, 84.5, h),
+            t("EMT", 70.0, 84.5, h),
+            t("FROM GROUND LEVEL.", 14.0, 83.0, h),
+            t("WIRELESS ACCESS POINT", 8.0, 81.5, h),
+            t("CR", 2.0, 80.0, h),
+            t("CARD READER", 8.0, 80.0, h),
+            t("PS", 2.0, 78.5, h),
+            t("DOOR POWER SUPPLY", 8.0, 78.5, h),
+        ];
+        let l = read_legend(&texts);
+        let types: Vec<&str> = l.types.iter().map(String::as_str).collect();
+        assert_eq!(types, ["C", "CR", "PS", "TV", "W", "W/B"], "{l:#?}");
+        let row = |k: &str| l.rows.get(k).map(|r| r.description.clone()).unwrap_or_default();
+        assert_eq!(row("C"), "CAMERA: CEILING MOUNTED DOME. ONE DROP TO THE HEAD END.");
+        assert_eq!(row("W"), "CAMERA: DOME CAMERA WALL MOUNTED 8' TO 10' AFF.");
+        assert_eq!(row("W/B"), "CAMERA: EXTERIOR BULLET CAMERA MOUNTED AT 12' TO 18' FROM GROUND LEVEL.");
+        assert_eq!(row("CR"), "CARD READER");
+        assert_eq!(row("PS"), "DOOR POWER SUPPLY");
+        // On a plan the slashed mark is a device where a legend keys it, lettering elsewhere.
+        let none = BTreeSet::new();
+        assert_eq!(tag_verdict("W/B", &l.types, &none, &none), TagVerdict::Device("W/B".into()));
+        let other: BTreeSet<String> = ["A".to_string()].into();
+        assert_eq!(tag_verdict("W/B", &other, &none, &none), TagVerdict::NotDevice("lettering"));
+        assert_eq!(tag_verdict("W", &l.types, &none, &none), TagVerdict::Device("W".into()));
+        assert_eq!(tag_verdict("W", &other, &none, &none), TagVerdict::NotDevice("lettering"));
+        assert!(!slashed_mark("/B") && !slashed_mark("W/") && !slashed_mark("A/B/C") && slashed_mark("F/S"));
     }
 
     #[test]
