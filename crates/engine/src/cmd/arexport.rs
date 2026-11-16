@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new(CMD, "Export for AR", run)
             .params(
-                "{room?: number or name, rooms?: [number or name] (default: one room, the first built), level?: name (all of it, or the level of `box`/`room`), box?: {min: [x, y], max: [x, y], z?: [from, to]} (building feet on the level; z feet above its floor), trades?: [trade or system] (electrical, plumbing, lights, conduit), kinds?: [kind] (receptacle, device, duct), anchor?: {corner: n (1-based, the sidecar's points) | grid: \"A-1\" | name: text, at?: [x, y] (building feet; without it the plan text `name`)} (default: the room corner nearest its entry), context?: \"translucent\"|\"solid\"|\"off\", small?: bool (keep the trades' loose pieces), clip?: bool (default true: cut what runs past the rooms or box, as a wall running on down the corridor), formats?: [\"glb\", \"usdz\"] (default both), max_triangles?, max_bytes? (lower the rules' caps), path?: where to write (NAME.glb / NAME.usdz / NAME.json beside each other; default beside the drawing), force?: bool (replace existing files), set?: bool (the whole building as the field app's package set in `dir`: building-architectural, building-mep-mains, building-mep-full, one package per level and one per room, and building.json, the index with the levels, rooms, equipment, systems, views, package hashes and the connection graph; never one package with every object), dir?: the package set's folder} → {files: {glb?, usdz?, sidecar}, bytes, nodes, meshes, triangles, kinds, trades, anchor, scope, dropped, simplified, cut_to_scope, seconds, checks} | with set: {dir, index, packages: [{name, view, nodes, triangles, generic, simplified, bytes}], rooms: {packages, triangles, max_triangles, model_bytes}, elements, links: {known, inferred, unknown}, left_out, manifest, seconds}",
+                "{room?: number or name, rooms?: [number or name] (default: one room, the first built), level?: name (all of it, or the level of `box`/`room`), box?: {min: [x, y], max: [x, y], z?: [from, to]} (building feet on the level; z feet above its floor), trades?: [trade or system] (electrical, plumbing, lights, conduit), kinds?: [kind] (receptacle, device, duct), anchor?: {corner: n (1-based, the sidecar's points) | grid: \"A-1\" | name: text, at?: [x, y] (building feet; without it the plan text `name`)} (default: the room corner nearest its entry), context?: \"translucent\"|\"solid\"|\"off\", small?: bool (keep the trades' loose pieces), clip?: bool (default true: cut what runs past the rooms or box, as a wall running on down the corridor), formats?: [\"glb\", \"usdz\"] (default both), max_triangles?, max_bytes? (this export's caps over the rules' (raise or lower; a job sets its own in its building spec's `ar_export.caps`); a set's level package over them is split into parts of the level, never leaving an element out), path?: where to write (NAME.glb / NAME.usdz / NAME.json beside each other; default beside the drawing), force?: bool (replace existing files), set?: bool (the whole building as the field app's package set in `dir`: building-architectural, building-mep-mains, building-mep-full, one package per level and one per room, and building.json, the index with the levels, rooms, equipment, systems, views, package hashes and the connection graph; never one package with every object), dir?: the package set's folder} → {files: {glb?, usdz?, sidecar}, bytes, nodes, meshes, triangles, kinds, trades, anchor, scope, dropped, simplified, cut_to_scope, seconds, checks} | with set: {dir, index, packages: [{name, view, nodes, triangles, generic, simplified, bytes}], rooms: {packages, triangles, max_triangles, model_bytes}, elements, links: {known, inferred, unknown}, left_out, manifest, seconds}",
             )
             .noundo()
             .files(),
@@ -1507,6 +1507,30 @@ struct Generated {
     meta: Map<String, Value>,
 }
 
+/// Whether a step draws an element as its box.
+fn item_as_box(it: &Item, step: Step) -> bool {
+    it.as_box || step.all_boxes || (it.context && step.context == Ctx::Boxes)
+}
+
+/// An element's triangles in the output frame (as its box or its own shape), cut above its
+/// height and to the scope's plan box; whether the plan box cut it.
+fn item_triangles(place: &Place, it: &Item, as_box: bool) -> (Vec<([[f64; 3]; 3], [f64; 3])>, bool) {
+    let tris = if as_box {
+        let (a, b) = (place.of_ft(it.lo), place.of_ft(it.hi));
+        box_triangles([a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])], [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])])
+    } else {
+        element_triangles(place, &it.level, it.e)
+    };
+    let tris = match it.cut_m {
+        Some(y) => cut_above(tris, y),
+        None => tris,
+    };
+    match place.clip {
+        Some(b) => clip_triangles(tris, b),
+        None => (tris, false),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_scene(d: &Drawing, items: &[Item], gens: &[Generated], place: &Place, rules: &Rules, mode: &str, step: Step, tri_cap: usize) -> Built {
     let (materials, mat_of) = materials_for(items, rules, mode);
@@ -1552,21 +1576,8 @@ fn build_scene(d: &Drawing, items: &[Item], gens: &[Generated], place: &Place, r
             *dropped_far.entry("context (over the caps)".into()).or_default() += 1;
             continue;
         }
-        let as_box = it.as_box || step.all_boxes || (it.context && step.context == Ctx::Boxes);
-        let tris = if as_box {
-            let (a, b) = (place.of_ft(it.lo), place.of_ft(it.hi));
-            box_triangles([a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])], [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])])
-        } else {
-            element_triangles(place, &it.level, it.e)
-        };
-        let tris = match it.cut_m {
-            Some(y) => cut_above(tris, y),
-            None => tris,
-        };
-        let (tris, cut) = match place.clip {
-            Some(b) => clip_triangles(tris, b),
-            None => (tris, false),
-        };
+        let as_box = item_as_box(it, step);
+        let (tris, cut) = item_triangles(place, it, as_box);
         let Some((at, g)) = to_geometry(&tris, mat) else { continue };
         if drawn + g.triangles() > tri_cap {
             *dropped_far.entry(it.kind.clone()).or_default() += 1;
@@ -1655,9 +1666,17 @@ fn formats(p: &Value) -> Result<(bool, bool)> {
     Ok((glb, usdz))
 }
 
+/// The most a call may set the caps to.
+const MOST_TRIANGLES: u64 = 50_000_000;
+const MOST_BYTES: u64 = 4_000_000_000;
+
+/// A cap: the call's own (`max_triangles` / `max_bytes`, raising or lowering the rules' cap, up
+/// to `MOST_*`), else the rules' (the shipped ones, or the job's `ar_export.caps` over them; 0 =
+/// none).
 fn cap_param(p: &Value, key: &str, rule: u64) -> Result<u64> {
     let rule = if rule == 0 { u64::MAX } else { rule };
-    Ok(count_param(CMD, p, key, 1, u64::MAX)?.map_or(rule, |v| v.min(rule)))
+    let most = if key == "max_bytes" { MOST_BYTES } else { MOST_TRIANGLES };
+    Ok(count_param(CMD, p, key, 1, most)?.unwrap_or(rule))
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1842,7 +1861,9 @@ fn fit(
                 at += 1;
                 continue;
             }
-            if tries < 12 {
+            // Fewer triangles only where the step leaves the far elements out; a step that
+            // keeps every element builds the same scene again.
+            if tries < 12 && step.far {
                 let ratio = max_bytes as f64 / size as f64 * 0.9;
                 tri_cap = ((built.scene.drawn_triangles() as f64) * ratio).floor() as usize;
                 continue;
