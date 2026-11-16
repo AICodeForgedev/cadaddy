@@ -3522,3 +3522,7 @@ menu	Modify	수정
 	Graphics: {adapter}	그래픽: {adapter}
 	Also available: {adapters}	사용 가능한 다른 장치: {adapters}
 	Door Hardware on the Latch Side	잠금 쪽 문 하드웨어
+	Reroute One Run	배관 하나 재배치
+	Add Conduit Run	전선관 경로 추가
+	Conduit Runs	전선관 경로
+	Conduit Run Edits	전선관 경로 편집
