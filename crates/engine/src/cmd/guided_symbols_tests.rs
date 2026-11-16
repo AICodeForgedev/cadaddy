@@ -759,6 +759,13 @@ fn a_library_drawing_with_a_scheduled_luminaire_mark_by_it_is_that_luminaire() {
         set.text([lo[0] + 0.03, 16.0], "S");
         set.text([lo[0] + 0.2, 16.0], "A1");
     });
+    // A low-voltage plan's data outlet with a scheduled mark printed by it: its outlet's letter.
+    set.sheet("T-101", "plan", true, |set, x0| {
+        let (lo, _) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        set.draw(&outlet, [lo[0] + 0.09, 7.0], 1);
+        set.text([lo[0] + 0.2, 6.95], "A1");
+    });
+    set.retag("T", &[]);
     let mut pages = legend_pages(set.s.doc().unwrap(), &set.job);
     pages.push(("E-601".into(), fixture_schedule_page(&[("K1B", "TRACK HEAD", "4"), ("K2", "TRACK HEAD, WIDE", "1"), ("A1", "2X4 TROFFER", "6")])));
     let found = plan_symbols(&mut set.s, &mut set.job, &pages, &TypicalMarks::default(), &shipped(), None).unwrap();
@@ -778,6 +785,7 @@ fn a_library_drawing_with_a_scheduled_luminaire_mark_by_it_is_that_luminaire() {
     assert_eq!(found.by_schedule_mark, heads.len() + 2);
     let mut others: Vec<&str> = found.added.iter().filter(|dv| dv.kind != "luminaire").map(|dv| dv.kind.as_str()).collect();
     others.sort_unstable();
-    assert_eq!(others, ["data_outlet", "data_outlet", "switch"], "{:#?}", found.added);
+    assert_eq!(others, ["data_outlet", "data_outlet", "data_outlet", "switch"], "{:#?}", found.added);
+    assert!(found.added.iter().any(|dv| dv.sheet == "T-101" && dv.kind == "data_outlet"), "{:#?}", found.added);
     assert!(found.added.iter().filter(|dv| dv.kind == "data_outlet").all(|dv| dv.derived.starts_with("derived: ")));
 }

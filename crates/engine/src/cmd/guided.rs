@@ -15129,8 +15129,10 @@ fn plan_symbols(
         let counts = out.report.by_sheet.entry(number.clone()).or_default();
         counts[0] += found.hits.len();
         let mut circuits_taken: BTreeSet<usize> = BTreeSet::new();
-        // The luminaire schedule's marks printed with the shared library's copies.
-        let marked = library_copy_marks(d, &found.hits, &table.entries, &scene.texts, &sub, &scheduled);
+        // The luminaire schedule's marks printed with the shared library's copies (a low-voltage
+        // plan draws low-voltage devices: a letter by its outlet is the outlet's).
+        let marked =
+            if low_voltage_plan { BTreeMap::new() } else { library_copy_marks(d, &found.hits, &table.entries, &scene.texts, &sub, &scheduled) };
         for (hit_i, hit) in found.hits.iter().enumerate() {
             let Some(e) = table.entries.get(hit.entry) else { continue };
             *hits_by_entry.entry(hit.entry).or_default() += 1;
