@@ -2912,7 +2912,7 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     let level_ceilings: Vec<Handle> = d
         .model
         .iter()
-        .filter(|e| wallgen::made_as(e).as_deref() == Some("ceiling"))
+        .filter(|e| wallgen::made_as(e).as_deref() == Some("ceiling") && !super::overrides::hand_made(e))
         .filter(|e| made_level(e).is_some_and(|l| room_levels.iter().any(|r| r.eq_ignore_ascii_case(&l))))
         .map(|e| e.handle)
         .collect();

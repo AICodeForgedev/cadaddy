@@ -623,7 +623,8 @@ pub(crate) fn remove(d: &mut Drawing, trades: Option<&BTreeSet<String>>) -> usiz
     let hs: Vec<Handle> = d
         .model
         .iter()
-        .filter(|e| is_trade_piece(e))
+        // A piece placed or copied by hand is no layout's (Q6686): every build keeps it.
+        .filter(|e| is_trade_piece(e) && !super::overrides::hand_made(e))
         .filter(|e| trades.is_none_or(|t| trade_of(e).is_some_and(|x| t.contains(&x))))
         .map(|e| e.handle)
         .take(MAX_ELEMENTS)

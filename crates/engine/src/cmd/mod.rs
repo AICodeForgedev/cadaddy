@@ -145,6 +145,7 @@ pub mod dgn;
 pub mod dimmodes;
 pub mod drywall;
 pub mod dwgprops;
+pub mod elementadd;
 pub(crate) mod feederfollow;
 pub mod fieldview;
 pub mod finishes;
@@ -915,6 +916,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(tags::specs());
         v.extend(mep::specs());
         v.extend(mepedit::specs());
+        v.extend(elementadd::specs());
         v.extend(walledit::specs());
         v.extend(callouts::specs());
         v.extend(clashreport::specs());

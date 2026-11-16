@@ -202,6 +202,7 @@ pub fn tool_definitions(has_ui: bool) -> Value {
             "inputSchema": {"type": "object", "properties": {"id": {"type": "string", "description": "job id (omit to see all)"}}}}),
     ];
     mep_edit_properties(&mut tools);
+    tools.push(element_tool());
     if has_ui {
         tools.push(json!({"name": "screenshot", "description": "Screenshot the CADaddy window (PNG).", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}}));
         tools.push(json!({"name": "ui_inspect", "description": "UI state: panels, canvas rect, view, cursor and snap, performance.", "inputSchema": {"type": "object", "properties": {}}}));
@@ -253,6 +254,69 @@ fn mep_edit_properties(tools: &mut [Value]) {
     for (k, v) in more {
         props.insert(k.to_string(), v);
     }
+}
+
+/// The `element` tool (Q6686): one building element of any family placed, edited, moved or
+/// deleted by hand (element.add, element.edit, element.move, element.delete, element.list).
+fn element_tool() -> Value {
+    let text = |d: &str| json!({"type": "string", "description": d});
+    let num = |d: &str| json!({"type": "number", "description": d});
+    let pair = |d: &str| json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": d});
+    let mut props = serde_json::Map::new();
+    for (k, v) in [
+        ("action", text("add (default) | edit | move | delete | list")),
+        (
+            "family",
+            text(
+                "add: joist, rim, blocking, truss, rafter, header, plate, stud, beam, column, footing, brace, wall, floor, ceiling, roof, soffit, railing, door, window, base_cabinet, wall_cabinet, tall_cabinet, countertop, shelving, casework, bed, desk, table, chair, sofa, dresser, wardrobe, furniture, equipment, device, light, plumbing_fixture, or any other name (a generic element); list: only this family",
+            ),
+        ),
+        ("handle", text("edit/move/delete: the element (hex handle)")),
+        ("level", text("its level (default the host's); list: only this level")),
+        ("start", pair("a line's start (members, walls, railings, cabinet runs)")),
+        ("end", pair("a line's end")),
+        (
+            "points",
+            json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "a line's points, or a slab/ceiling/roof outline"}),
+        ),
+        ("at", pair("a point element's place (column, piece, device, door, window)")),
+        ("unit", text("drawing (default) | ft | in: of every plan coordinate")),
+        ("host", text("a wall (door/window in it; a piece against its face), a ceiling (hung under it), a floor or roof (set on it): hex handle")),
+        ("justify", text("center | left | right: a line's body beside its line")),
+        ("rotation_deg", num("a point element's turn, counter-clockwise")),
+        ("size", text("nominal lumber \"2x10\" or inches \"36x24x30\"")),
+        (
+            "size_in",
+            json!({"type": "array", "items": {"type": "number"}, "minItems": 1, "maxItems": 3, "description": "inches: a line [across, vertical]; a point [width, depth, height]; a door/window [width, height]; an outline [thickness]; a height of 0 reaches the level above"}),
+        ),
+        ("bottom_ft", num("its underside over its level's floor, feet")),
+        ("top_ft", num("its top over its level's floor, feet")),
+        ("elevation_ft", num("its underside, absolute feet")),
+        ("type", text("type name or what it is bought as")),
+        ("kind", text("a device's or equipment's kind")),
+        ("tag", text("its mark")),
+        ("type_mark", text("its type mark")),
+        ("material", text("its material")),
+        ("spec_section", text("its specification section")),
+        ("circuit", text("its circuit")),
+        ("properties", json!({"type": "object", "description": "name → value (edit: null removes one)"})),
+        ("made", text("drawn | derived | inferred (default drawn with a sheet, else inferred)")),
+        ("sheet", text("the sheet that draws it")),
+        ("basis", text("why it is there")),
+        ("unsure", json!({"type": "boolean"})),
+        ("note", text("a note kept with it")),
+        ("by", text("user | agent")),
+        ("repeat", json!({"type": "object", "description": "add: {count, spacing_in, direction?: [dx, dy]}: copies side by side (a joist layout)"})),
+        ("delta_ft", json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3, "description": "move: [dx, dy, dz?] feet"})),
+        ("to", pair("move: where its start or point goes")),
+        ("rotate_deg", num("move: turn about its start or point")),
+        ("cursor", json!({"type": "integer", "minimum": 0, "description": "list: offset"})),
+        ("limit", json!({"type": "integer", "minimum": 1, "maximum": 500, "description": "list: per page (default 100)"})),
+    ] {
+        props.insert(k.to_string(), v);
+    }
+    json!({"name": "element", "description": "Place ONE building element by hand where the sheets put it, when the builders miss it or get it wrong: any family (joist, beam, truss, column, wall, slab, door, window, cabinet run, bed, equipment, device, luminaire, or any other name) by a line (start/end), a point (at + rotation_deg), an outline (points) or a host (a wall, ceiling or floor), with its level, height (bottom_ft / top_ft / elevation_ft, else the family's), size (size or size_in, else the family's generic size by rule), type, tag, properties and provenance (sheet, made, basis, unsure). It is a normal model element (every view, takeoff, BOM, clash, bim.element, AR export) kept through every rebuild (an add override). Actions: add (default; repeat lays copies side by side), edit (any value; the element is laid out again), move (delta_ft, to, rotate_deg, level; a generated element: a move override), delete (a generated element: a delete override), list. Ducts, pipes and terminals: the mep tool; conduit: conduit.route.",
+        "inputSchema": {"type": "object", "properties": Value::Object(props)}})
 }
 
 /// A new session picks up the job kept last (Q5276): when no print set is open and the drawing
@@ -945,6 +1009,23 @@ fn run_tool(b: &mut dyn Backend, name: &str, a: Value) -> Result<Value, String> 
                 None => return Err("cover needs an action — start with {action: \"status\"} or {action: \"init\", params: {model: \"<print set folder>\"}}".into()),
             };
             let params = a.get("params").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+            exec(b, command, params)
+        }
+        "element" => {
+            let command = match a.get("action").and_then(Value::as_str) {
+                None | Some("add") => "element.add",
+                Some("edit") => "element.edit",
+                Some("move") => "element.move",
+                Some("delete") => "element.delete",
+                Some("list") => "element.list",
+                Some(other) => {
+                    return Err(format!("element has no action `{}` — use add, edit, move, delete or list", other.chars().take(30).collect::<String>()));
+                }
+            };
+            let mut params = a.clone();
+            if let Some(o) = params.as_object_mut() {
+                o.remove("action");
+            }
             exec(b, command, params)
         }
         "mep" => {
