@@ -2428,6 +2428,20 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 store.set("review", Prop::new(v, Source::from_doc(SourceKind::Rule, "keynote rules")));
             }
         }
+        // A circuit label a rule took off a device of another system (Q6732: a thermostat, a fire
+        // alarm device, a lighting control on a receptacle's label): what was read kept beside
+        // it, and why. (A keynote's correction is said above.)
+        if field(t, "keynote").is_none() {
+            if let Some(c) = field(t, "circuit_read") {
+                store.set("circuit_read", Prop::new(c, Source::from_doc(SourceKind::Print, "the circuit label read by its symbol")));
+            }
+            if let Some(why) = field(t, "correction").filter(|_| t.fields.get("correction").is_some_and(|f| f.source == "rule")) {
+                store.set("correction", Prop::new(why, Source::from_doc(SourceKind::Rule, "branch circuit rules (keynotes.json branch_circuits)")));
+            }
+        }
+        // A circuit a rule derived (a lighting control's, its luminaires'): a rule's value, its
+        // basis beside it, never passed off as printed.
+        let derived_circuit = field(t, "circuit_basis").filter(|_| t.fields.get("circuit_basis").is_some_and(|f| f.source == "rule"));
         // A switch's or sensor's own leg (its designation), else the fixture's after its circuit.
         if let Some(leg) = field(t, "switch_leg") {
             store.set("switch_leg", Prop::new(leg, printed()).with_note("the lower-case letter of the fixtures it controls"));
@@ -2438,16 +2452,25 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 store.set("switch_leg", Prop::new(leg, printed()).with_note("the lower-case letter after its circuit: the switch that controls it"));
             }
             // A whole schedule cell (`U-101 13,15 (ROOM HEAT PUMP, 20 A 2 P)`): the schedule's
-            // circuit on its panel's schedule name, the rest in its own keys (Q6733).
+            // circuit on its panel's schedule name, the rest in its own keys (Q6733). A circuit a
+            // rule derived stays the rule's, its basis beside it (Q6732).
             let cell = super::circuitcell::read(&c, field(t, "panel").as_deref(), &cells).filter(super::circuitcell::Cell::says_more);
-            let c = match &cell {
-                Some(x) => {
+            let c = match (&derived_circuit, &cell) {
+                (Some(basis), _) => {
+                    store.set("circuit", Prop::new(c.clone(), Source::from_doc(SourceKind::Rule, basis)));
+                    store.set(
+                        "circuit_basis",
+                        Prop::new(basis.clone(), Source::from_doc(SourceKind::Rule, "branch circuit rules (keynotes.json branch_circuits)")),
+                    );
+                    c
+                }
+                (None, Some(x)) => {
                     let label = x.circuit();
                     store.set("circuit", Prop::new(label.clone(), printed()).with_note(&format!("read from the printed `{c}`")));
                     put_cell_parts(&mut store, x, printed());
                     label
                 }
-                None => {
+                (None, None) => {
                     store.set("circuit", Prop::new(c.clone(), printed()));
                     c
                 }

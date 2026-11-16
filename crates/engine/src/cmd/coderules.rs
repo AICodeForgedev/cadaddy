@@ -161,6 +161,54 @@ pub(crate) fn spot_in_room(
     Some((level, name.clone(), *a + (*b - *a) * t.min(0.9)))
 }
 
+/// A fire alarm control panel no label gave a circuit (its device read off the plans or the fire
+/// alarm shop drawings) takes the panel schedules' one circuit described as it (Q6732; rules
+/// `branch_circuits.fire_alarm_panel` in `keynotes.json`): the documents' row, its basis stored
+/// with it. Only one such panel and one such row: two of either is for the field to pair, and
+/// nothing is set. What was set.
+pub(crate) fn fire_alarm_panel_circuit(sp: &mut cadaddy_walk3d::BuildingSpec) -> Vec<String> {
+    let r = &super::keynotes::branch_circuits().fire_alarm_panel;
+    let up = |v: &str| v.trim().to_ascii_uppercase();
+    let words_of = |v: &str| -> Vec<String> {
+        up(v).split(|c: char| !c.is_ascii_alphanumeric() && c != '.').filter(|w| !w.is_empty()).map(str::to_string).collect()
+    };
+    let field = |t: &cadaddy_walk3d::tags::ElementTag, k: &str| t.fields.get(k).map(|f| up(&f.value)).unwrap_or_default();
+    let is_panel = |t: &cadaddy_walk3d::tags::ElementTag| {
+        let mark = field(t, "type_mark");
+        let named = format!("{} {}", field(t, "type"), field(t, "device_type"));
+        r.marks.iter().any(|m| !m.trim().is_empty() && up(m) == mark) || r.words.iter().any(|w| !w.trim().is_empty() && named.contains(&up(w)))
+    };
+    let panels: Vec<usize> = (0..sp.tags.len()).filter(|i| sp.tags.get(*i).is_some_and(is_panel)).collect();
+    let [only] = panels.as_slice() else { return Vec::new() };
+    if sp.tags.get(*only).is_none_or(|t| !field(t, "circuit").is_empty()) {
+        return Vec::new();
+    }
+    let rows: Vec<(String, String, String)> = sp
+        .mep
+        .panel_schedules
+        .iter()
+        .flat_map(|p| p.circuits.iter().map(move |c| (p, c)))
+        .filter(|(_, c)| {
+            let d = format!(" {} ", words_of(&c.description).join(" "));
+            r.row_words.iter().any(|w| !w.trim().is_empty() && d.contains(&format!(" {} ", words_of(w).join(" "))))
+                && !words_of(&c.description).iter().any(|w| r.row_not_words.iter().any(|n| !n.trim().is_empty() && w.starts_with(&up(n))))
+        })
+        .map(|(p, c)| {
+            let source = if p.source.trim().is_empty() { "panel schedule".to_string() } else { p.source.trim().to_string() };
+            (format!("{}-{}", p.panel.trim(), c.number.trim()), c.description.trim().to_string(), source)
+        })
+        .collect();
+    let [(circuit, described, source)] = rows.as_slice() else { return Vec::new() };
+    let Some(t) = sp.tags.get_mut(*only) else { return Vec::new() };
+    t.set("circuit", circuit.clone(), "schedule");
+    t.set(
+        "circuit_basis",
+        format!("{source} panel schedule: circuit {circuit} described {described:?}, the only one for the fire alarm panel ({})", r.source),
+        "rule",
+    );
+    vec![format!("{circuit} ({described}, {source}): the fire alarm control panel's")]
+}
+
 /// The receptacle circuits a panel schedule calls for in a place the code names (`RCPT - ELEVATOR
 /// CAB`) with no receptacle on any plan: the schedule says it is there, the plans are silent, so
 /// it is built in a room of that place, on its longest wall, from the schedule and the code, its
@@ -783,6 +831,56 @@ fn tags_follow_decisions(s: &mut Session) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fire alarm control panel with no circuit takes the one schedule row described as it
+    /// (Q6732): not a damper's or a power supply's row; none when two rows name it.
+    #[test]
+    fn a_fire_alarm_panel_takes_the_schedule_row_described_as_it() {
+        let mut sp = cadaddy_walk3d::BuildingSpec::from_json(
+            r#"{"version": 1, "units_per_foot": 12, "levels": [{"name": "Level 1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}]}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let ckt = |n: &str, d: &str| cadaddy_walk3d::PanelCircuit { number: n.into(), description: d.into(), ..Default::default() };
+        sp.mep.panel_schedules.push(cadaddy_walk3d::PanelSchedule {
+            panel: "Q".into(),
+            source: "E-31".into(),
+            circuits: vec![
+                ckt("3", "RCPT - LOBBY"),
+                ckt("5", "FIRE/SMOKE DAMPERS"),
+                ckt("7", "FIRE ALARM PS-2"),
+                ckt("9", "FIRE ALARM CONTROL PANEL"),
+            ],
+            ..Default::default()
+        });
+        let device = |id: &str, mark: &str, ty: &str| {
+            let mut t =
+                cadaddy_walk3d::tags::ElementTag { id: id.into(), kind: "fire_alarm_device".into(), level: "Level 1".into(), ..Default::default() };
+            t.set("type_mark", mark, "print");
+            t.set("type", ty, "print");
+            t
+        };
+        sp.tags.push(device("device:a", "FACP", "addressable fire alarm control panel"));
+        sp.tags.push(device("device:b", "P", "manual pull station"));
+        let set = fire_alarm_panel_circuit(&mut sp);
+        assert_eq!(set.len(), 1, "{set:?}");
+        let circuit = |sp: &cadaddy_walk3d::BuildingSpec, id: &str| {
+            sp.tags.iter().find(|t| t.id == id).and_then(|t| t.fields.get("circuit")).map(|f| f.value.clone())
+        };
+        assert_eq!((circuit(&sp, "device:a"), circuit(&sp, "device:b")), (Some("Q-9".to_string()), None));
+        assert!(
+            sp.tags.iter().find(|t| t.id == "device:a").is_some_and(|t| t.fields.get("circuit_basis").is_some_and(|f| f.value.contains("NFPA 72")))
+        );
+        // A circuit it has stands; two rows naming it are for the field to pair.
+        assert!(fire_alarm_panel_circuit(&mut sp).is_empty());
+        if let Some(t) = sp.tags.iter_mut().find(|t| t.id == "device:a") {
+            t.fields.remove("circuit");
+        }
+        if let Some(p) = sp.mep.panel_schedules.first_mut() {
+            p.circuits.push(ckt("11", "FACP"));
+        }
+        assert!(fire_alarm_panel_circuit(&mut sp).is_empty());
+        assert_eq!(circuit(&sp, "device:a"), None);
+    }
 
     /// A schedule's receptacle circuit in a code place that no plan draws is built in such a room,
     /// its basis on it; one the plans have, or with no such room, isn't.

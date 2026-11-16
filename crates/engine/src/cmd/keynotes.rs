@@ -47,7 +47,57 @@ struct Rules {
     equipment_receptacle: ReceptacleRules,
     device_requirements: DeviceRules,
     unpowered_boxes: UnpoweredBoxes,
+    branch_circuits: BranchCircuits,
     device_exclusions: ExclusionRules,
+}
+
+/// Which devices a circuit label printed by them may give a branch circuit (Q6732): the kinds
+/// that take none, the lighting controls (they take their luminaires' circuit), and why.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct BranchCircuits {
+    pub unpowered_kinds: Vec<String>,
+    pub unpowered_source: String,
+    pub lighting_control_kinds: Vec<String>,
+    pub lighting_control_source: String,
+    /// How far from a lighting control a luminaire whose circuit it takes may be, in label heights.
+    pub lighting_control_reach_h: f64,
+    pub fire_alarm_panel: FireAlarmPanelRule,
+}
+
+/// How a fire alarm control panel and the panel schedule row that feeds it are named.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct FireAlarmPanelRule {
+    pub marks: Vec<String>,
+    pub words: Vec<String>,
+    pub row_words: Vec<String>,
+    pub row_not_words: Vec<String>,
+    pub source: String,
+}
+
+/// The rules data for which devices take a branch circuit.
+pub(crate) fn branch_circuits() -> &'static BranchCircuits {
+    &rules().branch_circuits
+}
+
+/// Whether `kind` (`thermostat`, `fire_alarm_device`) has one of `words` at a word's start.
+fn kind_has(kind: &str, words: &[String]) -> bool {
+    let k = format!(" {} ", kind.replace('_', " ").to_ascii_lowercase());
+    words.iter().map(|w| w.trim().to_ascii_lowercase()).any(|w| !w.is_empty() && k.contains(&format!(" {w}")))
+}
+
+/// Whether a device of `kind` carries no branch circuit of the power system (a mechanical
+/// control, a fire alarm field device, a radio-coverage box, a low-voltage device): rules
+/// `branch_circuits.unpowered_kinds`, and every low-voltage kind ([`lv_kind`]).
+pub(crate) fn unpowered_kind(kind: &str) -> bool {
+    lv_kind(kind) || kind_has(kind, &branch_circuits().unpowered_kinds)
+}
+
+/// Whether a device of `kind` is a lighting control (`occupancy sensor`): rules
+/// `branch_circuits.lighting_control_kinds`.
+pub(crate) fn lighting_control_kind(kind: &str) -> bool {
+    kind_has(kind, &branch_circuits().lighting_control_kinds)
 }
 
 /// How a keynote that forbids a kind of device in its area is read ([`device_exclusions`]):
@@ -1499,6 +1549,18 @@ mod tests {
         let q =
             device_requirements("PAGING SYSTEM CEILING ANTENNA LOCATION. PROVIDE 6\"X6\"X4\" JUNCTION BOX. PROVIDE 3/4\" CONDUIT TO RISER.").unwrap();
         assert_eq!((q.box_role.as_deref(), q.unpowered), (Some("antenna"), true));
+        // A system's riser box carries its cable up the riser: no branch circuit either (Q6732).
+        let q = device_requirements("DAS SYSTEM RISER JUNCTION BOX 10\"X10\"X4\". PROVIDE 1-1/4\" CONDUIT BETWEEN EACH RISER BOX.").unwrap();
+        assert_eq!((q.box_role.as_deref(), q.unpowered), (Some("riser"), true));
+        // Which devices take a branch circuit from a label beside them (rules `branch_circuits`).
+        for k in ["thermostat", "fire_alarm_device", "fire alarm manual pull station", "bda_riser_box", "low_voltage_outlet", "smoke detector"] {
+            assert!(unpowered_kind(k), "{k}");
+        }
+        for k in ["receptacle", "junction_box", "occupancy_sensor", "luminaire", "equipment_connection", "switch"] {
+            assert!(!unpowered_kind(k), "{k}");
+        }
+        assert!(lighting_control_kind("occupancy_sensor") && lighting_control_kind("vacancy sensor") && !lighting_control_kind("thermostat"));
+        assert!(branch_circuits().lighting_control_reach_h > 0.0 && !branch_circuits().unpowered_source.is_empty());
         assert_eq!(q.mount_for("junction box").map(|m| m.0), Some("ceiling".to_string()));
         // A note over a kind of device in some rooms: the rooms' words, numbers and joins dropped.
         let q = device_requirements("ALL SUITE, LIBRARY AND FITNESS 125V RECEPTACLES SHALL BE TAMPER RESISTANT.").unwrap();
