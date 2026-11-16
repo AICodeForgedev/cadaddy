@@ -23,7 +23,7 @@ const MAX_ATOMS: usize = 1_500_000;
 /// Most levels the supports pass looks at.
 const MAX_LEVELS_LOOKED: usize = 500;
 /// Sides of a stick's or a cable's tube.
-const SIDES: u32 = 8;
+pub(crate) const SIDES: u32 = 8;
 
 /// A device's box in the making: where it is, which way its face looks, and its device.
 /// A device the build gives no box: where a run enters it.

@@ -74,10 +74,10 @@ const MAX_WALL_FT: f64 = 6.0;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new(ADD, "Add", run_add).params(concat!(
-            "{family: text (joist, rim, blocking, truss, rafter, header, plate, stud, beam, column, footing, brace, wall, floor, ceiling, roof, soffit, railing, door, window, base_cabinet, wall_cabinet, tall_cabinet, countertop, shelving, casework, bed, desk, table, chair, sofa, dresser, wardrobe, furniture, equipment, device, light, plumbing_fixture, or any other name: a generic element of that name; ducts, pipes, terminals and conduit go in with mep.add / conduit.route), ",
+            "{family: text (joist, rim, blocking, truss, rafter, header, plate, stud, beam, column, footing, brace, wall, floor, ceiling, roof, soffit, railing, door, window, base_cabinet, wall_cabinet, tall_cabinet, countertop, shelving, casework, bed, desk, table, chair, sofa, dresser, wardrobe, furniture, equipment, device, light, plumbing_fixture, door_hardware (an item of a door's hardware set: hinge, lockset, closer… by `kind`), or any other name: a generic element of that name, taken off by the piece; ducts, pipes, terminals and conduit go in with mep.add / conduit.route), ",
             "level?: name (default the host's), ",
             "start?: [x, y], end?: [x, y] | points?: [[x, y], ...] (a member, wall, railing or cabinet run along a line; a slab, ceiling or roof by its closed outline) | at?: [x, y] (a column, piece, device, door or window; with rotation_deg), unit?: drawing|ft|in (of every plan coordinate; default drawing units), ",
-            "host?: hex (a wall: a door or window in it, a piece against its face on the side of `at`, turned along it; a ceiling: hung under it; a floor, slab or roof: set on it), justify?: center|left|right (a line's body beside its line, left = to the left going start to end; default center), rotation_deg?: degrees (a point's, counter-clockwise from +x), ",
+            "host?: hex (a wall: a door or window in it, a piece against its face on the side of `at`, turned along it; a ceiling: hung under it; a floor, slab or roof: set on it; a door or window: an item of its hardware on it, at its middle unless `at`), justify?: center|left|right (a line's body beside its line, left = to the left going start to end; default center), rotation_deg?: degrees (a point's, counter-clockwise from +x), ",
             "size?: text (nominal lumber \"2x10\", or inches \"36x24x30\"), size_in?: [across, vertical] (a line) | [width, depth, height] or [width, depth] (a point) | [width, height] or [width, depth, height] (a door or window; depth default the wall's) | [thickness] (an outline): inches, a height of 0 = to the level above, ",
             "bottom_ft?: feet (its underside over its level's floor) | top_ft?: feet (its top over the floor) | elevation_ft?: feet (its underside, absolute); default the family's (a joist's top under the floor above, a cabinet on the floor, a light in the ceiling), ",
             "type?: text (type name or what it is bought as), kind?: text (a device's or equipment's kind: receptacle, smoke_detector, ahu…), tag?: text (its mark), type_mark?, material?, spec_section?, circuit?, panel?: text, properties?: object (name → value), ",
@@ -123,6 +123,9 @@ struct Family {
     part: String,
     trade: String,
     atom: String,
+    /// A trade's piece bought by its kind (an item of a door's hardware set: a hinge, a closer):
+    /// the kind asked for is the piece, `atom` when none is.
+    atom_from_kind: bool,
     element: String,
     layer: String,
     size: String,
@@ -168,6 +171,12 @@ fn rules() -> Rules {
 /// A family name as compared: lower case, `_` and `-` as spaces, single spaces.
 fn norm(s: &str) -> String {
     s.to_ascii_lowercase().replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a host is a door or window: what is placed on it (an item of its hardware) stands at
+/// its family's height, not on the opening's top.
+fn on_opening(h: &Entity) -> bool {
+    matches!(super::wallgen::made_as(h).as_deref(), Some("door" | "window" | "glass"))
 }
 
 impl Rules {
@@ -880,7 +889,7 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
     if let Some(l) = text(cmd, p, "level")?.filter(|x| !x.is_empty()) {
         pl.level = sp.level(&l).map(|x| x.name.clone()).ok_or_else(|| bad(cmd, format!("no level {l:?} in the building spec")))?;
     }
-    let pts = points_param(cmd, p, f)?;
+    let mut pts = points_param(cmd, p, f)?;
     let d = s.doc()?;
     let host = match text(cmd, p, "host")? {
         Some(h) if !h.is_empty() => {
@@ -902,6 +911,17 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
         return Err(bad(cmd, "`level` is required (or a `host` on a level)"));
     }
     let level = sp.level(&pl.level).cloned().ok_or_else(|| bad(cmd, format!("no level {:?} in the building spec", pl.level)))?;
+    // On a door or window named as its host (an item of its hardware): at its middle unless `at`
+    // says where.
+    if pts.is_none()
+        && fresh
+        && let Some(h) = host.as_ref().filter(|h| on_opening(h))
+    {
+        let b = cadaddy_doc::entity_bounds(d, h, 0);
+        if !b.is_empty() {
+            pts = Some(vec![[(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0]]);
+        }
+    }
     if let Some(pts) = pts {
         if fresh && fam.is_none() {
             pl.shape = match pts.len() {
@@ -947,6 +967,9 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
     }
     if let Some(k) = text(cmd, p, "kind")?.filter(|k| !k.is_empty()) {
         pl.kind = norm(&k).replace(' ', "_");
+    }
+    if fam.as_ref().is_some_and(|fm| fm.atom_from_kind) && !pl.kind.is_empty() && pl.kind != pl.family {
+        pl.atom = pl.kind.chars().take(MAX_KEY).collect();
     }
     if let Some(t) = text(cmd, p, "tag")? {
         pl.tag = t;
@@ -1064,7 +1087,7 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
     };
     let host_face = host.as_ref().and_then(|h| {
         let part = super::wallgen::made_as(h)?;
-        if matches!(part.as_str(), "wall" | "curtainwall") {
+        if matches!(part.as_str(), "wall" | "curtainwall") || on_opening(h) {
             return None;
         }
         Some((part, z_span(h)?))

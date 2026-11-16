@@ -586,7 +586,7 @@ fn classify_other(e: &Entity) -> Option<Class> {
 
 /// The model's elements with what each is: those `bim_props find` lists, so every handle it
 /// returns opens in `bim.element` and `bim.tree` totals the same.
-fn model_elements(d: &Drawing) -> impl Iterator<Item = (&Arc<Entity>, Class)> {
+pub(crate) fn model_elements(d: &Drawing) -> impl Iterator<Item = (&Arc<Entity>, Class)> {
     super::elemprops::elements(d).filter_map(move |(e, _)| classify(d, e).or_else(|| classify_other(e)).map(|c| (e, c)))
 }
 

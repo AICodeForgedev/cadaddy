@@ -16,6 +16,9 @@ use super::propfill::{Footprints, WallPiece};
 
 /// The trade practice rule this placement follows.
 pub(crate) const RULE: &str = "M-THROUGH-WALL";
+/// How a unit laid into a room from a typical room's view says so: its `position` source starts
+/// with these words (Q6697: its place across the wall is the room type's, not this room's).
+pub(crate) const TYPICAL_POSITION: &str = "typical room view";
 /// Most samples the behind-the-wall check takes along its probe line.
 const MAX_SAMPLES: usize = 400;
 /// A wall face this close to parallel to the unit's long side (|cos|) can be its wall.
@@ -34,6 +37,9 @@ pub(crate) struct Rule {
     pub grille_in: f64,
     pub probe_in: f64,
     pub behind_ft: f64,
+    /// How far (feet) a typical room's unit looks for its own room's outside wall past
+    /// `reach_in`, where that room's facade steps (Q6697).
+    pub step_ft: f64,
     pub basis: String,
 }
 
@@ -83,6 +89,9 @@ pub(crate) struct Seat {
     pub seated: Vec2,
     /// Where its depth came from.
     pub depth_from: String,
+    /// A typical room's unit seated in its own room's outside wall past `reach_in`: how far
+    /// across (drawing units) its room's facade steps from the view's place (Q6697).
+    pub stepped: Option<f64>,
 }
 
 /// Where a through-wall unit goes.
@@ -167,44 +176,66 @@ pub(crate) fn seat(
             walls.iter().filter(|(l, wh, _, zr)| *wh != h && on_level(l) && at_height(zr)).any(|(_, _, poly, _)| inside(poly, q))
         })
     };
-    // Each candidate face: (distance, wall, point on the face, run, outward, thickness).
-    let mut best: Option<(f64, Handle, Vec2, Vec2, Vec2, f64)> = None;
-    let mut nearest_inside: Option<f64> = None;
-    for (_, h, poly, _) in walls.iter().filter(|(l, _, _, zr)| on_level(l) && at_height(zr)).take(200_000) {
-        let n = poly.len();
-        let edges: Vec<(Vec2, Vec2)> = (0..n).filter_map(|i| Some((*poly.get(i)?, *poly.get((i + 1) % n)?))).collect();
-        let longest = edges.iter().map(|(a, b)| a.dist(*b)).fold(0.0, f64::max);
-        if longest.is_nan() || longest <= 1e-9 {
-            continue;
+    // The nearest outside wall face along its long side within `reach`: (distance, wall, point
+    // on the face, run, outward, thickness), and the nearest face with the building behind it.
+    // `far`: a typical room's unit looking past the reach for its own room's wall (Q6697): the
+    // face's run must take in its middle (a neighbour's wall that ends beside it is not its
+    // room's), and it may stand behind the face (outside the building, where its room is set in).
+    type Face = (f64, Handle, Vec2, Vec2, Vec2, f64);
+    let find = |reach: f64, far: bool| -> (Option<Face>, Option<f64>) {
+        let mut best: Option<Face> = None;
+        let mut nearest_inside: Option<f64> = None;
+        for (_, h, poly, _) in walls.iter().filter(|(l, _, _, zr)| on_level(l) && at_height(zr)).take(200_000) {
+            let n = poly.len();
+            let edges: Vec<(Vec2, Vec2)> = (0..n).filter_map(|i| Some((*poly.get(i)?, *poly.get((i + 1) % n)?))).collect();
+            let longest = edges.iter().map(|(a, b)| a.dist(*b)).fold(0.0, f64::max);
+            if longest.is_nan() || longest <= 1e-9 {
+                continue;
+            }
+            let ccw = cadaddy_geom::shoelace(poly) > 0.0;
+            for (a, b) in edges.iter().filter(|(a, b)| a.dist(*b) >= 0.5 * longest) {
+                let ab = *b - *a;
+                let len = ab.len();
+                let u = ab * (1.0 / len);
+                if (u.x * ax.x + u.y * ax.y).abs() < PARALLEL_COS {
+                    continue;
+                }
+                let along = (c - *a).x * u.x + (c - *a).y * u.y;
+                if far && !(0.0..=len).contains(&along) {
+                    continue;
+                }
+                let t = along.clamp(0.0, len);
+                let q = *a + u * t;
+                let dd = q.dist(c);
+                if dd.is_nan() || dd > reach || best.as_ref().is_some_and(|x| x.0 <= dd) {
+                    continue;
+                }
+                let out = if ccw { Vec2::new(u.y, -u.x) } else { Vec2::new(-u.y, u.x) };
+                // The wall's thickness behind this face: its farthest corner across it.
+                let thick = poly.iter().map(|v| (q - *v).x * out.x + (q - *v).y * out.y).fold(0.0, f64::max);
+                // The unit stands on this face's side (or in the wall), not behind the wall.
+                let side = (c - q).x * out.x + (c - q).y * out.y;
+                if thick.is_nan() || thick <= 1e-9 || (side < -thick && !far) {
+                    continue;
+                }
+                if !outside(*h, q - out * thick, out) {
+                    nearest_inside = Some(nearest_inside.map_or(dd, |x: f64| x.min(dd)));
+                    continue;
+                }
+                best = Some((dd, *h, q, u, out, thick));
+            }
         }
-        let ccw = cadaddy_geom::shoelace(poly) > 0.0;
-        for (a, b) in edges.iter().filter(|(a, b)| a.dist(*b) >= 0.5 * longest) {
-            let ab = *b - *a;
-            let len = ab.len();
-            let u = ab * (1.0 / len);
-            if (u.x * ax.x + u.y * ax.y).abs() < PARALLEL_COS {
-                continue;
-            }
-            let t = ((c - *a).x * u.x + (c - *a).y * u.y).clamp(0.0, len);
-            let q = *a + u * t;
-            let dd = q.dist(c);
-            if dd.is_nan() || dd > reach || best.as_ref().is_some_and(|x| x.0 <= dd) {
-                continue;
-            }
-            let out = if ccw { Vec2::new(u.y, -u.x) } else { Vec2::new(-u.y, u.x) };
-            // The wall's thickness behind this face: its farthest corner across it.
-            let thick = poly.iter().map(|v| (q - *v).x * out.x + (q - *v).y * out.y).fold(0.0, f64::max);
-            // The unit stands on this face's side (or in the wall), not behind the wall.
-            let side = (c - q).x * out.x + (c - q).y * out.y;
-            if thick.is_nan() || thick <= 1e-9 || side < -thick {
-                continue;
-            }
-            if !outside(*h, q - out * thick, out) {
-                nearest_inside = Some(nearest_inside.map_or(dd, |x: f64| x.min(dd)));
-                continue;
-            }
-            best = Some((dd, *h, q, u, out, thick));
-        }
+        (best, nearest_inside)
+    };
+    let (mut best, nearest_inside) = find(reach, false);
+    // A unit a typical room's view laid in (its place across the wall is the room type's): where
+    // its room's facade steps past the reach, its own room's outside wall within the rule's step.
+    let typical = e.sources.get("position").is_some_and(|p| p.trim_start().starts_with(TYPICAL_POSITION));
+    let step = Rule::inches(rule.step_ft * 12.0, upf) + short / 2.0;
+    let mut stepped = false;
+    if best.is_none() && typical && step > reach {
+        best = find(step, true).0;
+        stepped = best.is_some();
     }
     let Some((_, wall, q, u, out, thick)) = best else {
         let why = match nearest_inside {
@@ -242,6 +273,12 @@ pub(crate) fn seat(
         drawn: c,
         seated: (unit.a + unit.b) * 0.5,
         depth_from,
+        // How far across its room's wall is from the view's place: the unit's back (its side
+        // away from the room) to the wall's room face.
+        stepped: stepped.then(|| {
+            let back = c - out * (short / 2.0);
+            ((back - q).x * out.x + (back - q).y * out.y).abs()
+        }),
     }))
 }
 
@@ -249,6 +286,10 @@ pub(crate) fn seat(
 /// (derived: the plan's place along the wall and [`RULE`]) and its depth's source.
 pub(crate) fn seat_props(s: &Seat, upf: f64) -> Vec<(String, String)> {
     let inch = |v: f64| v / upf * 12.0;
+    // A typical room's unit in its own room's wall where the facade steps (Q6697).
+    let own = s.stepped.map_or(String::new(), |d| {
+        format!("; its room's own outside wall, {:.1} in from where its typical room's view puts it (the facade steps)", inch(d))
+    });
     vec![
         ("HOST_WALL".into(), s.wall.hex()),
         ("HOST_FACE".into(), format!("{:.3},{:.3}", s.out.x, s.out.y)),
@@ -256,7 +297,7 @@ pub(crate) fn seat_props(s: &Seat, upf: f64) -> Vec<(String, String)> {
         (
             "PLACEMENT".into(),
             format!(
-                "derived: its plan place along the wall, through the wall by {RULE} (sleeve {:.2} in deep through a {:.2} in wall, cabinet {:.2} in into the room)",
+                "derived: its plan place along the wall, through the wall by {RULE} (sleeve {:.2} in deep through a {:.2} in wall, cabinet {:.2} in into the room){own}",
                 inch(s.sleeve.depth),
                 inch(s.thickness),
                 inch(s.projection)
@@ -276,10 +317,18 @@ pub(crate) fn location_correction(s: &Seat, upf: f64) -> Option<cadaddy_walk3d::
         key: "location".into(),
         design: ft(s.drawn),
         corrected: ft(s.seated),
-        reason: format!(
-            "the plan draws the room cabinet in front of the wall; the unit goes through the outside wall in its sleeve ({:.1} in moved)",
-            s.drawn.dist(s.seated) / upf * 12.0
-        ),
+        reason: match s.stepped {
+            // Q6697: the view's place is its room type's wall line; this room's wall steps.
+            Some(d) => format!(
+                "the typical room's view puts the unit at its room type's outside wall; this room's own outside wall is {:.1} in from there (its facade steps), and the unit goes through it in its sleeve ({:.1} in moved)",
+                d / upf * 12.0,
+                s.drawn.dist(s.seated) / upf * 12.0
+            ),
+            None => format!(
+                "the plan draws the room cabinet in front of the wall; the unit goes through the outside wall in its sleeve ({:.1} in moved)",
+                s.drawn.dist(s.seated) / upf * 12.0
+            ),
+        },
         rule: RULE.into(),
     })
 }
@@ -544,6 +593,59 @@ mod tests {
         let e = ptac(60.0, 26.0, 102.0, 38.0);
         let Seated::In(s) = seat(&r, &e, "L1", &thick, None, 12.0, 12.0) else { panic!("seated") };
         assert!(s.unit.depth >= 18.0 && s.projection >= 0.0, "{s:?}");
+    }
+
+    /// Q6697: a row of rooms of one type, one 36 in deeper (its facade steps out), one 36 in
+    /// shallower (set in); each unit laid where the typical room's view puts it (the first room's
+    /// wall line). A typical room's unit goes through its own room's outside wall; one no typical
+    /// view laid stays a review item, never moved that far.
+    #[test]
+    fn a_typical_rooms_unit_goes_through_its_own_rooms_wall_where_the_facade_steps() {
+        let r = Rule::load();
+        // Rooms 144 in wide at x 0, 152, 304; facade walls 8 in thick, their outside faces at
+        // y 0, -36 and +36; the corridor wall at y 288.
+        let rooms = [(0.0, 0.0), (152.0, -36.0), (304.0, 36.0)];
+        let mut walls: Vec<WallPiece> = Vec::new();
+        for (i, (x, y)) in rooms.iter().enumerate() {
+            walls.push(piece(10 + i as u64, *x, *y, x + 144.0, y + 8.0));
+            walls.push(piece(20 + i as u64, x + 144.0, -36.0, x + 152.0, 288.0));
+        }
+        walls.push(piece(30, -8.0, -36.0, 0.0, 288.0));
+        walls.push(piece(31, -8.0, 288.0, 460.0, 296.0));
+        // The view's place in each: 42 x 14, its back on the first room's facade (y 8).
+        let laid = |x: f64, typical: bool| {
+            let mut e = ptac(x + 50.0, 8.0, x + 92.0, 22.0);
+            if typical {
+                e.sources.insert("position".into(), format!("{TYPICAL_POSITION} STUDIO laid into room R"));
+            }
+            e
+        };
+        for ((x, y), h) in rooms.iter().zip([10u64, 11, 12]) {
+            let Seated::In(s) = seat(&r, &laid(*x, true), "L1", &walls, None, 12.0, 12.0) else { panic!("room at {x}: seated") };
+            assert_eq!(s.wall, Handle(h), "room at {x}: {s:?}");
+            // Its sleeve flush with this room's outside face, the unit into the room from it.
+            let y0 = s.unit.a.y - s.unit.depth / 2.0;
+            assert!((y0 - y).abs() < 1e-6 && (s.out.y - 1.0).abs() < 1e-9, "room at {x}: {s:?}");
+            assert!((s.unit.a.x.min(s.unit.b.x) - (x + 50.0)).abs() < 1e-6, "along as drawn: {s:?}");
+            match s.stepped {
+                // Within reach: the usual seat, no step said.
+                None => assert_eq!(*y, 0.0, "{s:?}"),
+                Some(d) => {
+                    assert!((d - y.abs()).abs() < 1e-6, "{d} {s:?}");
+                    let c = location_correction(&s, 12.0).expect("moved");
+                    assert!(c.reason.contains("36.0 in") && c.reason.contains("facade steps") && c.rule == RULE, "{c:?}");
+                    let props = seat_props(&s, 12.0);
+                    assert!(props.iter().any(|(k, v)| k == "PLACEMENT" && v.contains("own outside wall")), "{props:?}");
+                }
+            }
+        }
+        // A unit drawn there on a plan of its own (no typical view): left for review as before.
+        for (x, _) in &rooms[1..] {
+            assert!(matches!(seat(&r, &laid(*x, false), "L1", &walls, None, 12.0, 12.0), Seated::Review(_)), "room at {x}");
+        }
+        // Past the rule's step: a review item too.
+        let near = Rule { step_ft: 2.0, ..r.clone() };
+        assert!(matches!(seat(&near, &laid(152.0, true), "L1", &walls, None, 12.0, 12.0), Seated::Review(_)));
     }
 
     #[test]
