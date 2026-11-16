@@ -1011,7 +1011,11 @@ fn collect<'a>(
             }
         }
         let kind = kind_of(e, &part);
-        let context = Rules::is(&rules.context.parts, &part);
+        // A trade's structural member (`atom:joist`, a truss, a rim) is structure: context like the
+        // shell's beams and columns (see-through, the first thing a cap gives up), so the framing
+        // never pushes the trades' own work out of a capped export (Q6689).
+        let member_kind = made_tag(e, "part").and_then(|p| p.strip_prefix("atom:")).filter(|k| Rules::is(&rules.small_parts.members, k));
+        let context = Rules::is(&rules.context.parts, &part) || member_kind.is_some();
         let (trade, system) = rules.trade_of(&kind, &class);
         let trade_words = [trade.as_str(), system.as_str(), class.group, class.key, class.category.as_str()];
         let kind_words = [kind.as_str(), part.as_str(), class.category.as_str(), class.ty.as_str()];
@@ -1028,8 +1032,7 @@ fn collect<'a>(
             let piece = mep_piece(e);
             let size_m = (0..3).map(|i| (hi[i] - lo[i]) * M_PER_FT).fold(0.0, f64::max);
             // A structural member long enough to see stays, whatever its part (Q6689).
-            let member = made_tag(e, "part").and_then(|p| p.strip_prefix("atom:")).is_some_and(|k| Rules::is(&rules.small_parts.members, k))
-                && size_m * 1000.0 >= rules.small_parts.member_min_mm.max(rules.small_parts.max_size_mm).max(0.0);
+            let member = member_kind.is_some() && size_m * 1000.0 >= rules.small_parts.member_min_mm.max(rules.small_parts.max_size_mm).max(0.0);
             let why = if member {
                 None
             } else if Rules::is(&rules.small_parts.parts, &part) {

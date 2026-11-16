@@ -133,5 +133,16 @@ fn field_export_keeps_members_by_size() {
     let kept =
         r["kinds"].as_object().map(|k| k.iter().filter(|(n, _)| n.contains("joist")).filter_map(|(_, v)| v.as_u64()).sum::<u64>()).unwrap_or(0);
     assert_eq!(kept, joists, "every joist in the field export: {}", r["kinds"]);
+    // The members are structure: context like the shell (see-through, the first thing a cap gives
+    // up), so the framing never pushes the trades' own work out of a capped export.
+    s.execute("element.add", &json!({"family": "equipment", "kind": "fan_coil", "level": "2", "at": [12, 6], "unit": "ft", "bottom_ft": 2}))
+        .unwrap_or_else(|e| panic!("element.add: {e}"));
+    let path = dir.join("level-2-bare").to_string_lossy().into_owned();
+    let r = s
+        .execute("bim.export.ar", &json!({"level": "2", "formats": ["glb"], "path": path, "context": "off"}))
+        .unwrap_or_else(|e| panic!("bim.export.ar: {e}"));
+    let left = r["kinds"].as_object().map(|k| k.keys().filter(|n| n.contains("joist")).count()).unwrap_or(0);
+    assert_eq!(left, 0, "with the context off no joist is drawn: {}", r["kinds"]);
+    assert!(r["dropped"]["context_off"].as_u64().unwrap_or(0) >= joists, "the joists left out as context: {}", r["dropped"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
