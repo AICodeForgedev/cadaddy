@@ -127,8 +127,9 @@ fn first_line_under(texts: &[TextItem], t: &TextItem) -> Option<f64> {
 /// `B - BASE` rows, a key of mounting codes) is a table of its own, its rows none of the
 /// schedule's: the schedule under the title `t` read at the first line further down that holds a
 /// key heading (`ID`, `TYPE`, `MARK`: [`key_heading`]) level with two other headings or more,
-/// within [`MAX_LEGEND_SKIP_H`] title heights and above any other table's title
-/// (fix-fixture-schedule-id-header-staggered). None when there's no such line.
+/// within [`MAX_LEGEND_SKIP_H`] title heights, above any other table's title and nearer this
+/// title than any other over it (fix-fixture-schedule-id-header-staggered). None when there's
+/// no such line.
 pub(crate) fn read_past_legend(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, sheet: &str) -> Option<GridTable> {
     let h = t.height.max(1e-9);
     let first = first_line_under(texts, t)?;
@@ -155,9 +156,24 @@ pub(crate) fn read_past_legend(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &Te
             })
             .count()
     };
+    // A header nearer another table's title over it than this one (schedules printed side by
+    // side, `LIGHTING SCHEDULE` beside `PLUMBING SCHEDULE`) is that table's.
+    let gap = |x: &TextItem, at: f64| {
+        let (s, e) = printed_span(x);
+        (s - at).max(at - e).max(0.0)
+    };
+    let others: Vec<&TextItem> = texts
+        .iter()
+        .filter(|o| !std::ptr::eq(*o, t) && o.rotation.abs() < 0.05 && o.height >= TITLE_SIZED * h && another_title(std::slice::from_ref(&o.value)))
+        .take(MAX_OTHER_TITLES)
+        .collect();
+    let ours = |k: &TextItem| {
+        let d = gap(t, k.at.x);
+        !others.iter().any(|o| o.at.y > k.at.y && gap(o, k.at.x) < d)
+    };
     let header_y = texts
         .iter()
-        .filter(|k| k.rotation.abs() < 0.05 && reach(k) && k.at.y > floor && key_heading(&k.value) && headings_level_with(k) >= 2)
+        .filter(|k| k.rotation.abs() < 0.05 && reach(k) && k.at.y > floor && key_heading(&k.value) && headings_level_with(k) >= 2 && ours(k))
         .map(|k| k.at.y)
         .max_by(f64::total_cmp)?;
     read_headed(texts, segs, t, header_y, sheet)
@@ -167,6 +183,8 @@ pub(crate) fn read_past_legend(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &Te
 const SIDEWAYS_SIN: f64 = 0.95;
 /// How far under its title a schedule's header may be printed past a legend, in title heights.
 const MAX_LEGEND_SKIP_H: f64 = 60.0;
+/// Other tables' titles on a sheet looked at, at most.
+const MAX_OTHER_TITLES: usize = 200;
 /// A table's title naming a schedule has at most this many words.
 const MAX_TITLE_WORDS: usize = 8;
 /// Another table's title is lettered at least this share of a title's height.
