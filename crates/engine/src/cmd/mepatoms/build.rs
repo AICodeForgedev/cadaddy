@@ -830,6 +830,13 @@ pub(crate) fn body(a: &Atom, upf: f64) -> Mesh {
             let s = a.body_in.max(0.1) / 12.0 * upf;
             block(&mut m, a.a, plan, s * 0.5, s, s);
         }
+        // A rooftop base (Q6685): from the roof surface up to what it carries.
+        "roof_support" => {
+            let s = a.body_in.max(0.1) / 12.0 * upf;
+            let (lo, hi) = (a.a.z.min(a.b.z), a.a.z.max(a.b.z));
+            let h = (hi - lo).max(0.5 / 12.0 * upf);
+            block(&mut m, Vec3::new(a.a.x, a.a.y, lo + h / 2.0), Vec2::new(1.0, 0.0), s, s, h);
+        }
         "elbow" | "offset" => tube(&mut m, a.a - dir * (r * 1.5), a.a + dir * (r * 1.5), r * 1.15, SIDES),
         // A field bend is part of its stick: a thin band marks it.
         "bend" => tube(&mut m, a.a - dir * (r * 0.3), a.a + dir * (r * 0.3), r * 1.05, SIDES),
@@ -3409,6 +3416,13 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
     })
 }
 
+/// Whether nothing is built over a level: a roof (or a parapet's top). Raceway there has no
+/// structure overhead to hang from (Q6685).
+fn open_above(level: &str) -> bool {
+    use cadaddy_walk3d::levels::{DatumKind, canonical_level};
+    canonical_level(level).is_some_and(|(_, k)| matches!(k, DatumKind::Roof | DatumKind::Parapet))
+}
+
 /// The raceways' supports beyond straps (Q6353, [`super::supports`]): the legs of every raceway
 /// stick above its floor, the straps on them, the floors over the lowest; the new pieces join
 /// `atoms`, and the straps they replace are returned so the build leaves them out.
@@ -3417,10 +3431,13 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
     let rl = rules();
     let sr = &rl.supports;
     let heights = super::super::ceilheight::Rule::load();
-    let mut floor_of: HashMap<String, (f64, Option<f64>)> = HashMap::new();
+    // Each level's floor, the structure over it, and whether nothing is built over it (a roof or
+    // a parapet's top: its raceways stand on the surface, Q6685).
+    let mut floor_of: HashMap<String, (f64, Option<f64>, bool)> = HashMap::new();
     for l in sp.levels.iter().take(MAX_LEVELS_LOOKED) {
-        let top = super::super::ceilingseat::structure_under(sp, &l.name, &heights).map(|h| (l.elevation_ft + h) * upf);
-        floor_of.insert(l.name.to_ascii_lowercase(), (l.elevation_ft * upf, top));
+        let open = open_above(&l.name);
+        let top = if open { None } else { super::super::ceilingseat::structure_under(sp, &l.name, &heights).map(|h| (l.elevation_ft + h) * upf) };
+        floor_of.insert(l.name.to_ascii_lowercase(), (l.elevation_ft * upf, top, open));
     }
     let mut floors: Vec<f64> = sp.levels.iter().take(MAX_LEVELS_LOOKED).map(|l| l.elevation_ft * upf).filter(|z| z.is_finite()).collect();
     floors.sort_by(f64::total_cmp);
@@ -3434,7 +3451,7 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
         match a.kind {
             "conduit" => {
                 let Some(rw) = rl.raceways.get(&a.ty) else { continue };
-                let (floor, top) = floor_of.get(&ctx.level.to_ascii_lowercase()).copied().unwrap_or((f64::NEG_INFINITY, None));
+                let (floor, top, open) = floor_of.get(&ctx.level.to_ascii_lowercase()).copied().unwrap_or((f64::NEG_INFINITY, None, false));
                 let n = run_ids.len();
                 let run = if ctx.run.is_empty() { usize::MAX - i } else { *run_ids.entry(ctx.run.clone()).or_insert(n) };
                 let pts: Vec<Vec3> = if a.path.len() >= 2 { a.path.clone() } else { vec![a.a, a.b] };
@@ -3454,6 +3471,7 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
                         size: a.size.clone(),
                         ty: a.ty.clone(),
                         top_z: top,
+                        rests_on: (open && floor.is_finite()).then_some(floor),
                     });
                 }
             }
@@ -3510,6 +3528,8 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
         "trapezes": planned.trapezes,
         "wallStruts": planned.wall_struts,
         "riserClamps": planned.riser_clamps,
+        "roofSupports": planned.roof_trapezes,
+        "roofBases": planned.roof_bases,
         "strutFt": r1(planned.strut_ft),
         "rodFt": r1(planned.rod_ft),
         "source": sr.bank_source,
