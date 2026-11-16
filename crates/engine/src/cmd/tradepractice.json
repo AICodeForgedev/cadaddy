@@ -423,6 +423,15 @@
       "skip_from": ["equipment", "site_work", "ceiling", "floor", "hoistway"]
     },
     {
+      "id": "E-RECESS-CAVITY",
+      "trade": "electrical",
+      "fills": "a cabinet whose mounting sets it into its wall (a recessed or flush panel) where the wall can't hold it: its front is flush with the room face's finish and its back no deeper than the far face's board, so the wall holds its type's framing depth plus the near face's layers, else its built thickness less the far face's layers (a type with no framing), else less one board; a cabinet deeper than that is mounted on the wall's face instead, the design mounting kept beside it (numbers: face_board_in, the board on the far face of a wall whose type gives no layers; tol_in, how much deeper than the wall holds a cabinet may be and still go in; on_face, the mounting it is corrected to)",
+      "basis": "trade practice: a recessed cabinet in a framed wall is set between the studs through a cut-out in the near face's board, its front flush with the finished surface and its back against the board of the far face, so it can be no deeper than the framing plus the near face; NEC 312.3 lets a cabinet project from the finished surface, so where the wall can't take it the electrician mounts it on the face; alternative: frame the wall (or a furred-out bay of it) deep enough to take the cabinet, a change to the wall the framer and the architect make",
+      "face_board_in": 0.625,
+      "tol_in": 0.125,
+      "on_face": "surface, on the wall's face"
+    },
+    {
       "id": "E-JBOX-ACCESS",
       "trade": "electrical",
       "fills": "how a junction box the build infers where runs meet is kept accessible when it sits over a gypsum (hard-lid) ceiling or soffit (panel_item, panel_size, panel_in: the flush access panel set in the ceiling under it, an element of its own listed with the box); a box over a grid ceiling is reached through its tiles, one over an open ceiling is seen",
