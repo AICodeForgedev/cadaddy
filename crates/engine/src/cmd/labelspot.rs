@@ -50,6 +50,8 @@ const MAX_LEADER_CORNERS: usize = 8;
 /// drawn box around the number).
 const LETTERING_TIP_H: f64 = 0.75;
 const KEYNOTE_TIP_H: f64 = 2.0;
+/// Leaders from one tag followed, at most (each names a symbol).
+const MAX_TAG_LEADERS: usize = 8;
 /// Lines of lettering of one sheet looked at for leaders' tips, at most.
 const MAX_LETTERING: usize = 40_000;
 
@@ -293,9 +295,35 @@ impl Leaders {
     /// The far end of a leader from a label's lettering (or from one of `with`: the lines printed
     /// with it, its keynote's marker), followed through its bends; the farthest such tip.
     pub(crate) fn leader_end(&self, label: &TextItem, with: &[&TextItem]) -> Option<Vec2> {
+        let mut best: Option<(f64, Vec2)> = None;
+        for tip in self.tips(label, with) {
+            let gap = tip.dist(label.at);
+            if best.is_none_or(|(g, _)| gap > g) {
+                best = Some((gap, tip));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// The far ends of every leader from a label's lettering (or from one of `with`), as
+    /// [`Leaders::leader_end`] follows each (Q6718: one tag may name two symbols, a leader to
+    /// each), in the order found; tips within a label height of one another once.
+    pub(crate) fn leader_ends(&self, label: &TextItem, with: &[&TextItem]) -> Vec<Vec2> {
+        let h = label.height;
+        let mut out: Vec<Vec2> = Vec::new();
+        for tip in self.tips(label, with) {
+            if !out.iter().any(|t| t.dist(tip) <= h) && out.len() < MAX_TAG_LEADERS {
+                out.push(tip);
+            }
+        }
+        out
+    }
+
+    /// Every leader's far end from a label's lettering or `with`'s, in the order found.
+    fn tips(&self, label: &TextItem, with: &[&TextItem]) -> Vec<Vec2> {
         let h = label.height;
         if !h.is_finite() || h <= 0.0 {
-            return None;
+            return Vec::new();
         }
         let boxes: Vec<(Vec2, Vec2, f64)> = std::iter::once(label).chain(with.iter().copied()).map(baseline).collect();
         let by_lettering = |p: Vec2, r: f64| boxes.iter().any(|(s, e, th)| seg_dist(p, *s, *e) <= r + 0.5 * th);
@@ -309,7 +337,7 @@ impl Leaders {
             let r = 0.5 * s.dist(e) + LEADER_START_H * h + th;
             starts.extend(self.ending_near(middle(t), r));
         }
-        let mut best: Option<(f64, Vec2)> = None;
+        let mut tips: Vec<Vec2> = Vec::new();
         for i in starts {
             let Some(&(a, b)) = self.segs.get(i) else { continue };
             let len = a.dist(b);
@@ -353,12 +381,9 @@ impl Leaders {
             if !slanted || self.tip_on_lettering(tip, &boxes) {
                 continue;
             }
-            let gap = tip.dist(label.at);
-            if best.is_none_or(|(g, _)| gap > g) {
-                best = Some((gap, tip));
-            }
+            tips.push(tip);
         }
-        best.map(|(_, p)| p)
+        tips
     }
 }
 
@@ -414,6 +439,231 @@ pub(crate) fn leader_pieces(
         }
     } else if leaderish(&e.kind) {
         out.push(e.kind.clone());
+    }
+}
+
+/// A symbol drawn at a leader's tip is at most this many tag heights across (a bigger piece is a
+/// wall, a room, a run).
+const SYMBOL_MAX_H: f64 = 8.0;
+/// Pieces this near one another (in tag heights) are one symbol's.
+const SYMBOL_JOIN_H: f64 = 0.1;
+/// Most pieces one symbol at a tip is made of (more is a drawing, not a symbol).
+const MAX_SYMBOL_GROUP: usize = 64;
+/// Two symbols back to back are drawn alike: each one's width and height within this share of the
+/// other's.
+const TWIN_SIZE: f64 = 0.2;
+/// Pieces of one sheet looked at as symbols at leaders' tips, at most.
+const MAX_SYMBOL_PIECES: usize = 400_000;
+
+/// One drawn piece a leader may end on.
+struct SymbolPiece {
+    /// Its box: min x, min y, max x, max y.
+    b: [f64; 4],
+    /// The object it is (or the insert it was opened from).
+    handle: cadaddy_doc::Handle,
+    /// A straight piece (a line, a polyline of one side): its ends (a leader's own last piece).
+    ends: Option<(Vec2, Vec2)>,
+}
+
+impl SymbolPiece {
+    fn dist(&self, p: Vec2) -> f64 {
+        let dx = (self.b[0] - p.x).max(p.x - self.b[2]).max(0.0);
+        let dy = (self.b[1] - p.y).max(p.y - self.b[3]).max(0.0);
+        dx.hypot(dy)
+    }
+
+    fn size(&self) -> f64 {
+        (self.b[2] - self.b[0]).max(self.b[3] - self.b[1])
+    }
+}
+
+fn box_gap(a: &[f64; 4], b: &[f64; 4]) -> f64 {
+    let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0.0);
+    let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0.0);
+    dx.hypot(dy)
+}
+
+fn box_union(a: &[f64; 4], b: &[f64; 4]) -> [f64; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// The symbols a tag set off them on leaders names (Q6718).
+///
+/// A type tag printed clear of a crowded wall (a corridor sconce's mark out in the corridor, an
+/// emergency unit's tag outside the stair it is in) is joined to its symbol by a leader: the tag
+/// names the symbol drawn at the leader's far end, not the spot the tag is printed at. A PDF
+/// import folds the strokes round a tag into the tag's symbol block (the lettering, the leader's
+/// first piece), so the block's point sits at the tag, while the symbol itself (an arc on the wall
+/// face) stays loose linework at the leader's tip. A tag with a leader to each of two symbols
+/// (two units back to back on a wall, one each side) names both; so does one leader ending on one
+/// of two symbols drawn alike back to back.
+///
+/// The rule is the drafting convention, not one set's: no sheet, mark or job value is in it.
+pub(crate) struct LeaderSymbols {
+    leaders: Leaders,
+    pieces: Vec<SymbolPiece>,
+    cells: HashMap<(i64, i64), Vec<usize>>,
+    cell: f64,
+}
+
+impl LeaderSymbols {
+    /// A sheet's leaders and its small drawn pieces, from its objects (`drawn`: the inserts whose
+    /// blocks were drawn from them, [`drawn_copies`]: opened into their pieces; another copy is
+    /// one piece, its box), `h` the sheet's usual tag height, `texts` its lettering.
+    pub(crate) fn of<'a>(
+        d: &cadaddy_doc::Drawing,
+        objects: impl IntoIterator<Item = &'a cadaddy_doc::Entity>,
+        drawn: &std::collections::HashSet<cadaddy_doc::Handle>,
+        texts: &[&TextItem],
+        h: f64,
+    ) -> LeaderSymbols {
+        let h = if h.is_finite() && h > 0.0 { h } else { 1.0 };
+        let cell = 4.0 * h;
+        let max_size = 2.0 * SYMBOL_MAX_H * h;
+        let mut kinds: Vec<cadaddy_doc::EntityKind> = Vec::new();
+        let mut pieces: Vec<SymbolPiece> = Vec::new();
+        let add = |e: &cadaddy_doc::Entity, handle: cadaddy_doc::Handle, pieces: &mut Vec<SymbolPiece>| {
+            if pieces.len() >= MAX_SYMBOL_PIECES || matches!(e.kind, cadaddy_doc::EntityKind::Text(_) | cadaddy_doc::EntityKind::MText(_)) {
+                return;
+            }
+            // An arrowhead is a leader's, not a symbol.
+            if arrowhead(&e.kind).is_some() {
+                return;
+            }
+            let bb = cadaddy_doc::entity_bounds(d, e, 0);
+            if bb.is_empty() {
+                return;
+            }
+            let b = [bb.min.x, bb.min.y, bb.max.x, bb.max.y];
+            if !b.iter().all(|v| v.is_finite()) || (b[2] - b[0]).max(b[3] - b[1]) > max_size {
+                return;
+            }
+            let ends = match &e.kind {
+                cadaddy_doc::EntityKind::Line(l) => Some((Vec2::new(l.a.x, l.a.y), Vec2::new(l.b.x, l.b.y))),
+                cadaddy_doc::EntityKind::LwPolyline(pl) if pl.vertices.len() == 2 => {
+                    pl.vertices.first().zip(pl.vertices.last()).map(|(a, b)| (Vec2::new(a.p.x, a.p.y), Vec2::new(b.p.x, b.p.y)))
+                }
+                _ => None,
+            };
+            pieces.push(SymbolPiece { b, handle, ends });
+        };
+        for e in objects {
+            leader_pieces(d, e, drawn, &mut kinds);
+            if matches!(e.kind, cadaddy_doc::EntityKind::Insert(_)) && drawn.contains(&e.handle) {
+                for part in super::modify::explode_kind(d, e).unwrap_or_default() {
+                    add(&part, e.handle, &mut pieces);
+                }
+            } else {
+                add(e, e.handle, &mut pieces);
+            }
+        }
+        let leaders = Leaders::of(kinds.iter(), cell).with_lettering(texts);
+        let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        for (i, p) in pieces.iter().enumerate() {
+            let (x0, y0) = Leaders::key_of(Vec2::new(p.b[0], p.b[1]), cell);
+            let (x1, y1) = Leaders::key_of(Vec2::new(p.b[2], p.b[3]), cell);
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    cells.entry((x, y)).or_default().push(i);
+                }
+            }
+        }
+        LeaderSymbols { leaders, pieces, cells, cell }
+    }
+
+    /// The pieces whose box is within `r` of `p` (each once).
+    fn near(&self, p: Vec2, r: f64) -> Vec<usize> {
+        let (x0, y0) = Leaders::key_of(p - Vec2::new(r, r), self.cell);
+        let (x1, y1) = Leaders::key_of(p + Vec2::new(r, r), self.cell);
+        if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 400 {
+            return Vec::new();
+        }
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                if let Some(v) = self.cells.get(&(x, y)) {
+                    seen.extend(v.iter().copied());
+                }
+            }
+        }
+        seen.into_iter().filter(|i| self.pieces.get(*i).is_some_and(|q| q.dist(p) <= r)).collect()
+    }
+
+    /// Where the symbols `tag` names on its leaders are drawn (the middle of each), `with` the
+    /// lines printed with it (its circuit label), `own` the tag's own symbol block (never the one
+    /// it points at). Empty when no leader leaves the tag or none ends on a drawn symbol.
+    pub(crate) fn named(&self, tag: &TextItem, with: &[&TextItem], own: cadaddy_doc::Handle) -> Vec<Vec2> {
+        let h = tag.height;
+        if !(h.is_finite() && h > 0.0 && tag.at.is_finite()) {
+            return Vec::new();
+        }
+        let reach = LEADER_SNAP_H * h;
+        let mut out: Vec<Vec2> = Vec::new();
+        for tip in self.leaders.leader_ends(tag, with) {
+            // The drawn pieces at the tip: small, not the tag's own block, none reaching back to
+            // the tag (a cluster holding the leader), not the leader's own last piece.
+            let at_tip: Vec<usize> = self
+                .near(tip, reach)
+                .into_iter()
+                .filter(|i| {
+                    self.pieces.get(*i).is_some_and(|q| {
+                        q.handle != own
+                            && q.size() <= SYMBOL_MAX_H * h
+                            && q.dist(tag.at) > 0.5 * h
+                            && q.ends.is_none_or(|(a, b)| a.dist(tip).min(b.dist(tip)) > LEADER_JOIN_H * h)
+                    })
+                })
+                .collect();
+            // A symbol's curves and outlines before plain lines (a wall's short stub by it).
+            let curved: Vec<usize> = at_tip.iter().copied().filter(|i| self.pieces.get(*i).is_some_and(|q| q.ends.is_none())).collect();
+            let mut free = if curved.is_empty() { at_tip } else { curved };
+            let mut symbols: Vec<[f64; 4]> = Vec::new();
+            while let Some(first) = free
+                .iter()
+                .copied()
+                .min_by(|a, b| self.dist_of(*a, tip).total_cmp(&self.dist_of(*b, tip)))
+                .and_then(|i| self.pieces.get(i).map(|q| (i, q.b)))
+            {
+                let (seed, mut b) = first;
+                free.retain(|i| *i != seed);
+                // The pieces touching it are the same symbol's.
+                for _ in 0..MAX_SYMBOL_GROUP {
+                    let Some(k) = free.iter().position(|i| self.pieces.get(*i).is_some_and(|q| box_gap(&q.b, &b) <= SYMBOL_JOIN_H * h)) else {
+                        break;
+                    };
+                    let i = free.swap_remove(k);
+                    if let Some(q) = self.pieces.get(i) {
+                        b = box_union(&b, &q.b);
+                    }
+                }
+                symbols.push(b);
+                if symbols.len() >= 2 * MAX_TAG_LEADERS {
+                    break;
+                }
+            }
+            let Some(first) = symbols.first().copied() else { continue };
+            let middle = |b: &[f64; 4]| Vec2::new((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+            let mut spots = vec![middle(&first)];
+            // A second symbol drawn alike beside it at the same tip: two back to back.
+            let (w, ht) = (first[2] - first[0], first[3] - first[1]);
+            let alike = |b: &[f64; 4]| {
+                let (bw, bh) = (b[2] - b[0], b[3] - b[1]);
+                (bw - w).abs() <= TWIN_SIZE * w.max(bw) && (bh - ht).abs() <= TWIN_SIZE * ht.max(bh) && box_gap(b, &first) > 0.0
+            };
+            if let Some(twin) = symbols.iter().skip(1).find(|b| alike(b)) {
+                spots.push(middle(twin));
+            }
+            for p in spots {
+                if out.len() < MAX_TAG_LEADERS && !out.iter().any(|q| q.dist(p) <= 0.5 * h) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    fn dist_of(&self, i: usize, p: Vec2) -> f64 {
+        self.pieces.get(i).map_or(f64::INFINITY, |q| q.dist(p))
     }
 }
 
@@ -821,6 +1071,44 @@ mod tests {
 
     fn text(v: &str, x: f64, y: f64) -> TextItem {
         TextItem { value: v.into(), at: Vec2::new(x, y), height: 4.0, rotation: 0.0 }
+    }
+
+    #[test]
+    fn a_tags_leaders_name_the_symbols_drawn_at_their_tips() {
+        // Q6718: `W` printed at (0,0) with two leaders, one to a small circle, one to an arc on a
+        // wall face with its twin back to back on the other face; `V` with a leader into empty
+        // space; `U` with a level leader (a wall's or a cabinet's edge, no leader).
+        use cadaddy_doc::{Arc, Circle, Common, EntityKind, Line, Space};
+        use cadaddy_geom::Vec3;
+        let mut d = cadaddy_doc::Drawing::default();
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        for k in [
+            line((1.0, 3.0), (-30.0, -20.0)),
+            EntityKind::Circle(Circle { center: Vec3::new(-32.0, -22.0, 0.0), radius: 2.0 }),
+            line((3.5, 3.0), (40.0, -25.0)),
+            EntityKind::Arc(Arc { center: Vec3::new(40.0, -27.0, 0.0), radius: 2.0, start: 0.0, end: std::f64::consts::PI }),
+            EntityKind::Arc(Arc { center: Vec3::new(40.0, -31.0, 0.0), radius: 2.0, start: std::f64::consts::PI, end: 2.0 * std::f64::consts::PI }),
+            line((201.0, 3.0), (170.0, -25.0)),
+            line((404.0, 2.0), (440.0, 2.0)),
+            EntityKind::Circle(Circle { center: Vec3::new(442.0, 2.0, 0.0), radius: 2.0 }),
+        ] {
+            d.add(&Space::Model, Common::default(), k).ok();
+        }
+        let drawn = drawn_copies(&d);
+        let tags = [text("W", 0.0, 0.0), text("V", 200.0, 0.0), text("U", 400.0, 0.0)];
+        let lettering: Vec<&TextItem> = tags.iter().collect();
+        let found = LeaderSymbols::of(&d, d.model.iter().map(|e| e.as_ref()), &drawn, &lettering, 4.0);
+        let none = cadaddy_doc::Handle(0);
+        let mut w: Vec<(i64, i64)> = found.named(&tags[0], &[], none).iter().map(|p| (p.x.round() as i64, p.y.round() as i64)).collect();
+        w.sort();
+        assert_eq!(w, vec![(-32, -22), (40, -32), (40, -26)]);
+        assert!(found.named(&tags[1], &[], none).is_empty(), "a leader into empty space names nothing");
+        assert!(found.named(&tags[2], &[], none).is_empty(), "a level line is no leader");
+        // Hostile heights and points name nothing.
+        let bad = TextItem { value: "W".into(), at: Vec2::new(0.0, 0.0), height: f64::NAN, rotation: 0.0 };
+        assert!(found.named(&bad, &[], none).is_empty());
+        let far = TextItem { value: "W".into(), at: Vec2::new(f64::INFINITY, 0.0), height: 4.0, rotation: 0.0 };
+        assert!(found.named(&far, &[], none).is_empty());
     }
 
     #[test]
