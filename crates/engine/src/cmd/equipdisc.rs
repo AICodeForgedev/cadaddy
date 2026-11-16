@@ -238,10 +238,19 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     // An earlier pass's connections go; the drawn disconnects it gave a circuit keep theirs (set
     // again below, the same).
-    let old: Vec<Handle> = d.model.iter().take(MAX_ELEMENTS).filter(|e| placed_here(e)).map(|e| e.handle).collect();
+    // One placed or moved by hand stays as it stands (Q6722): its load is connected by it.
+    let old: Vec<Handle> =
+        d.model.iter().take(MAX_ELEMENTS).filter(|e| placed_here(e) && !super::overrides::hand_edited(e)).map(|e| e.handle).collect();
     for h in &old {
         d.model.remove(*h);
     }
+    let served_by_hand: std::collections::BTreeSet<Handle> = d
+        .model
+        .iter()
+        .take(MAX_ELEMENTS)
+        .filter(|e| super::overrides::hand_edited(e))
+        .filter_map(|e| props::read(&e.common.xdata).get(SERVES_HANDLE).and_then(|p| Handle::parse_hex(p.text().trim())))
+        .collect();
     let gear_words: Vec<String> = super::conduitroute::rules().gear.kinds.iter().map(|w| w.to_ascii_uppercase()).collect();
     let mut devices: Vec<Device> = Vec::new();
     let mut loads: Vec<Load> = Vec::new();
@@ -347,10 +356,11 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     for ld in &loads {
         let same = |dv: &Device| dv.level.trim().eq_ignore_ascii_case(ld.level.trim());
         // A device of its circuit at it, or within sight and a connection's kind: connected.
-        let have = devices
-            .iter()
-            .filter(|dv| same(dv) && dv.circuit == ld.circuit)
-            .any(|dv| ld.gap(dv.at) <= at_reach || (ld.gap(dv.at) <= reach && rule.is_connection(&dv.kind)));
+        let have = served_by_hand.contains(&ld.handle)
+            || devices
+                .iter()
+                .filter(|dv| same(dv) && dv.circuit == ld.circuit)
+                .any(|dv| ld.gap(dv.at) <= at_reach || (ld.gap(dv.at) <= reach && rule.is_connection(&dv.kind)));
         if have {
             connected += 1;
             continue;

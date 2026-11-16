@@ -100,6 +100,7 @@ mod readerwire;
 mod rebuild_hand_made;
 mod relevel;
 mod requirements;
+mod reroutehand;
 mod rerouteone;
 mod riser_storeys;
 mod roofframing;

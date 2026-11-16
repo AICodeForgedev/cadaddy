@@ -982,6 +982,8 @@ fn replace_back_to_back_moves(d: &mut Drawing, b2b_rules: &[&str], upf: f64) -> 
         .model
         .iter()
         .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("device"))
+        // A device placed or moved by hand stands where it was put (Q6722).
+        .filter(|e| !super::super::overrides::hand_edited(e))
         .take(MAX_DEVICES)
         .filter_map(|e| {
             let ps = props::read(&e.common.xdata);
@@ -1447,6 +1449,13 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         })
         .take(MAX_DEVICES)
         .collect();
+    // The devices placed or moved by hand (a copy, `element.add`, a move or other override, by a
+    // person or an agent, Q6722): the boxes are laid to them where they stand; no clearance,
+    // jamb or gang height moves them (what it would have done is a review).
+    let pinned: BTreeSet<Handle> =
+        devices.iter().filter(|x| d.model.get(x.0).is_some_and(|e| super::super::overrides::hand_edited(e))).map(|x| x.0).collect();
+    // The devices' spots each rule left as they stand: (device, what it would have done).
+    let mut hand_kept: Vec<(Handle, String)> = Vec::new();
     // The built walls' faces, for a wall box: its front on the face of its wall.
     // The face's direction is `face_normal` (older models kept it in `host_face`, now the face's name).
     let walls = if devices.iter().any(|d| d.2.get("face_normal").or_else(|| d.2.get("host_face")).is_some()) {
@@ -1497,7 +1506,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         spot_keys.push(ps.get("gang_with").map(Prop::text).unwrap_or_default());
         // A device the build moved for the field (Q6252) gangs as where the documents draw it:
         // symbols drawn together gang, a device moved beside another doesn't.
-        let at = plan.center() - moved_for_field(ps, upf).unwrap_or(Vec2::new(0.0, 0.0));
+        // One placed by hand gangs where it stands (its earlier correction is not its spot now).
+        let at = if pinned.contains(h) { plan.center() } else { plan.center() - moved_for_field(ps, upf).unwrap_or(Vec2::new(0.0, 0.0)) };
         spots.push(GangSpot { level: level.clone(), family: family.to_string(), normal, at, z: (z0 + z1) / 2.0 });
     }
     let inch = upf / 12.0;
@@ -1708,11 +1718,22 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 .filter_map(|m| Some((m, rank(m), centre_of.get(m)?.1)))
                 .filter(|x| x.2.is_finite())
                 .filter(|_| hi - lo <= rl.gang.height_in * inch + 1e-9)
-                .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)));
+                // One placed by hand sets its gang's height (Q6722): it is never moved to another's.
+                .min_by(|a, b| (!pinned.contains(a.0)).cmp(&!pinned.contains(b.0)).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)));
             let z = one.map_or_else(|| pts.iter().map(|(_, z)| *z).sum::<f64>() / k, |x| x.2);
             if let Some((by, ..)) = one {
                 for m in members {
                     let Some(dz) = centre_of.get(m).map(|x| z - x.1).filter(|dz| dz.abs() >= 0.125 * inch) else { continue };
+                    if pinned.contains(m) {
+                        hand_kept.push((
+                            *m,
+                            format!(
+                                "placed by hand {} in off its gang's height: left as it stands (a review: set the plate at one height, or split the gang)",
+                                super::super::walltypes::frac(dz.abs() / inch)
+                            ),
+                        ));
+                        continue;
+                    }
                     let words = |h: &Handle| {
                         let ps = devices.iter().find(|x| x.0 == *h).map(|x| &x.2);
                         let kind = ps.and_then(|p| p.get("kind").map(Prop::text)).unwrap_or_else(|| "device".into());
@@ -1869,6 +1890,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             movable: wall_box && wall_of_box.is_some(),
             rated: false,
             keep: rl.box_clear.back_to_back.keep_kinds.iter().any(|k| k.trim().eq_ignore_ascii_case(bk)),
+            pinned: if n_gang > 1 { members.iter().any(|m| pinned.contains(m)) } else { pinned.contains(h) },
         });
         clear_of.push((bi, ring_of_box, if n_gang > 1 { members.to_vec() } else { vec![*h] }));
         boxes.push(DevBox {
@@ -1964,6 +1986,18 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         let Some(first) = js.first() else { continue };
         let hw = b.along.dot(first.u).abs() * b.w / 2.0 + b.out.dot(first.u).abs() * b.t / 2.0;
         let Some(shift) = super::super::tradeatoms::off_jambs(b.centre, hw, b.h / 2.0, js) else { continue };
+        if b.pinned {
+            for h in clear_of.get(i).map(|x| x.2.as_slice()).unwrap_or_default() {
+                hand_kept.push((
+                    *h,
+                    format!(
+                        "placed by hand with its box in the jamb studs of the opening beside it ({} along its wall would clear them): left as it stands",
+                        super::super::walltypes::frac(shift.len() / inch)
+                    ),
+                ));
+            }
+            continue;
+        }
         let p = b.centre + Vec3::new(shift.x, shift.y, 0.0);
         if super::super::tradeatoms::off_jambs(p, hw, b.h / 2.0, js).is_none() && fits(i, p) && lands(i, p) {
             off_jamb.push((i, shift));
@@ -2208,6 +2242,35 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         notes.push(format!(
             "{} pair(s) of boxes overlap and neither is a wall box that can move (ceiling boxes over each other: two luminaires read at one spot?): a review",
             cleared.stuck.len()
+        ));
+    }
+    // The clearance conflicts a box of a device placed by hand stands in (Q6722): left as they
+    // are, each a review.
+    let left_pairs = cleared
+        .stuck
+        .iter()
+        .map(|p| (p, "its box overlaps"))
+        .chain(cleared.putty.iter().map(|p| (p, "its box is back to back (putty pads) with")))
+        .chain(cleared.unseparated.iter().map(|p| (p, "its box is back to back, unseparated, with")));
+    for ((i, j), what) in left_pairs {
+        for (k, other) in [(*i, *j), (*j, *i)] {
+            if !clear_boxes.get(k).is_some_and(|b| b.pinned) {
+                continue;
+            }
+            for h in clear_of.get(k).map(|x| x.2.as_slice()).unwrap_or_default() {
+                hand_kept.push((*h, format!("placed by hand: {what} {}: left as it stands", describe(other))));
+            }
+        }
+    }
+    // Whatever a rule above did, a device placed by hand never moves.
+    device_moves.retain(|h, _| !pinned.contains(h));
+    hand_kept.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    hand_kept.dedup();
+    if !hand_kept.is_empty() && notes.len() < 200 {
+        notes.push(format!(
+            "{} device(s) placed or moved by hand kept where they stand ({} clearance, jamb or gang-height conflict(s) left as reviews)",
+            pinned.len(),
+            hand_kept.len()
         ));
     }
 
@@ -3376,6 +3439,10 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             "keptSpots": cleared.kept,
             "devicesSetAtGangHeight": gang_height.len(),
             "overlapReview": cleared.stuck.len(),
+            // Devices placed or moved by hand: kept, their conflicts reviews (Q6722).
+            "handPlaced": pinned.len(),
+            "handPlacedReview": hand_kept.len(),
+            "handPlacedList": hand_kept.iter().take(200).map(|(h, why)| json!({"device": h.hex(), "why": why})).collect::<Vec<_>>(),
             "source": cr.source,
             "backToBackSource": cr.back_to_back.source,
             "ratedWallRemedy": remedy.as_str(),
