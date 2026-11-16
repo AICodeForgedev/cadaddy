@@ -18335,8 +18335,9 @@ fn stamp_typical_mech(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpe
     out
 }
 
-/// The equipment the set's mechanical and plumbing schedules list and its mechanical and
-/// plumbing plans of the levels tag, not built yet ([`super::schedequip::read`]), on its sheets' places in the drawing.
+/// The equipment the set's mechanical and plumbing schedules list (on their schedule sheets and
+/// beside their plans) and its mechanical and plumbing plans of the levels tag, not built yet
+/// ([`super::schedequip::read`]), on its sheets' places in the drawing.
 fn scheduled_equipment(
     s: &Session,
     job: &GuidedJob,
@@ -18350,10 +18351,16 @@ fn scheduled_equipment(
     if refs.is_empty() {
         return Ok(super::schedequip::Read::default());
     }
-    if schedules.is_empty() {
-        return Ok(super::schedequip::Read::default());
-    }
     let d = s.doc()?;
+    // The mechanical and plumbing plans of no level yet: their schedules are read (a plan prints
+    // its set's schedules beside it, Q6702), their tags place nothing.
+    let unlevelled: Vec<(String, cadaddy_doc::Drawing)> = all
+        .iter()
+        .filter(|r| (r.discipline.eq_ignore_ascii_case("M") || r.discipline.eq_ignore_ascii_case("P")) && r.is_plan() && !r.builds())
+        .take(MAX_STAMP_SHEETS)
+        .map(|r| (r.number.clone(), super::printmep::sheet_drawing(d, r)))
+        .collect();
+    let pages: Vec<(&str, &cadaddy_doc::Drawing)> = schedules.iter().chain(unlevelled.iter()).map(|(n, page)| (n.as_str(), page)).collect();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let subs: Vec<(cadaddy_doc::Drawing, f64)> = refs
         .iter()
@@ -18365,7 +18372,7 @@ fn scheduled_equipment(
         .collect();
     let plans: Vec<super::schedequip::PlanIn> =
         refs.iter().zip(&subs).map(|(sheet, (drawing, su))| super::schedequip::PlanIn { sheet, drawing, sheet_upf: *su, upf }).collect();
-    Ok(super::schedequip::read(schedules, &plans, &sp.mep.equipment, &sp.levels))
+    Ok(super::schedequip::read(&pages, &plans, &sp.mep.equipment, &sp.levels))
 }
 
 /// The devices read off a mechanical plan whose mark names its equipment (a fan's `EF`): that

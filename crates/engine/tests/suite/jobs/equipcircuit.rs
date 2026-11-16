@@ -26,6 +26,10 @@ enum Via {
     Record,
     /// Its element's properties, set after the build (a fill or an edit).
     Props,
+    /// No circuit anywhere; its schedule row prints its electrical data (Q6702).
+    ElectricalData,
+    /// No circuit and no electrical data: no load.
+    Neither,
 }
 
 /// What stands at the unit besides it.
@@ -46,8 +50,11 @@ fn building(via: Via, at_unit: AtUnit) -> Session {
     let mut s = Session::empty();
     s.open_drawing(Drawing::new_imperial(), "Sample Floor Plan", None);
     let mut unit = json!({"tag": UNIT, "kind": "condensing_unit", "level": "Roof", "min": UNIT_MIN, "max": UNIT_MAX, "height_ft": 3, "bottom_ft": 1, "title": "CONDENSING UNIT SCHEDULE"});
-    if via == Via::Record {
-        unit["properties"] = json!({"CIRCUIT": CIRCUIT, "PANEL": "QP"});
+    match via {
+        Via::Record => unit["properties"] = json!({"CIRCUIT": CIRCUIT, "PANEL": "QP"}),
+        Via::ElectricalData => unit["properties"] = json!({"VOLTS/PH": "208/3", "MCA": "32", "MOCP": "40", "TONS": "5"}),
+        Via::Neither => unit["properties"] = json!({"TONS": "5", "WEIGHT (LBS)": "400"}),
+        Via::Props => {}
     }
     let row = |n: &str, d: &str, a: &str, p: u32| json!({"number": n, "description": d, "breaker": a, "poles": p, "protection": [], "source": "X-2"});
     let mut tags = vec![
@@ -194,4 +201,36 @@ fn equipment_with_a_connection_of_its_circuit_at_it_gets_nothing_more() {
     assert!(!unrouted_circuits(&mut s).iter().any(|c| c == CIRCUIT));
     let r: Value = s.execute("conduit.reroute", &json!({})).expect("reroute");
     assert_eq!(r["equipment_connections"]["connected"], json!(1), "{:#}", r["equipment_connections"]);
+}
+
+/// Q6702: a unit whose schedule row gives its electrical data (volts, MCA, MOCP) is a load even
+/// when no document names its circuit: it gets its connection beside its housing (a disconnect
+/// for a condensing unit), inferred, the rule's basis on it, its circuit left unnamed (never
+/// made up); a unit with no electrical data and no circuit gets none.
+#[test]
+fn a_unit_with_electrical_data_and_no_circuit_gets_its_connection() {
+    let serving = |s: &Session| -> Vec<(String, bool, String, String)> {
+        let d = s.doc().expect("doc");
+        d.model
+            .iter()
+            .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("device"))
+            .filter_map(|e| {
+                let ps = props::read(&e.common.xdata);
+                let text = |k: &str| ps.get(k).map(|p| p.text()).unwrap_or_default();
+                (text("serves") == UNIT).then(|| {
+                    (text("kind"), text("placed_by") == "E-EQUIP-DISCONNECT", text("circuit"), made_tag(e, "status").unwrap_or_default().to_string())
+                })
+            })
+            .collect()
+    };
+    let mut s = building(Via::ElectricalData, AtUnit::Nothing);
+    let r: Value = s.execute("conduit.reroute", &json!({})).expect("reroute");
+    let ec = &r["equipment_connections"];
+    assert_eq!((ec["built"].clone(), ec["built_no_circuit"].clone()), (json!(1), json!(1)), "{ec:#}");
+    let devs = serving(&s);
+    assert_eq!(devs, [("disconnect".to_string(), true, String::new(), "inferred".to_string())], "{ec:#}");
+    let basis = ec["built_list"][0]["basis"].as_str().unwrap_or_default();
+    assert!(basis.contains("E-EQUIP-DISCONNECT") && basis.contains("no document names its circuit"), "{basis}");
+    let s = building(Via::Neither, AtUnit::Nothing);
+    assert!(serving(&s).is_empty(), "no electrical data, no circuit: no connection");
 }

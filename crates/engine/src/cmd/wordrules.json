@@ -1489,7 +1489,8 @@
     "furnace",
     "vav",
     "mixing_box",
-    "heat_pump"
+    "heat_pump",
+    "air_conditioning"
    ]
   },
   "equipment.control_marks": {
@@ -1715,11 +1716,63 @@
     [
      "EUH",
      "unit_heater"
+    ],
+    [
+     "CUH",
+     "unit_heater"
+    ],
+    [
+     "MAU",
+     "make_up_air_unit"
+    ],
+    [
+     "MUA",
+     "make_up_air_unit"
+    ],
+    [
+     "KEF",
+     "exhaust_fan"
+    ],
+    [
+     "TEF",
+     "exhaust_fan"
+    ],
+    [
+     "GEF",
+     "exhaust_fan"
+    ],
+    [
+     "KH",
+     "kitchen_hood"
+    ],
+    [
+     "DH",
+     "duct_heater"
+    ],
+    [
+     "EDH",
+     "duct_heater"
+    ],
+    [
+     "EH",
+     "electric_heater"
+    ],
+    [
+     "AC",
+     "air_conditioning_unit"
+    ],
+    [
+     "ACU",
+     "air_conditioning_unit"
+    ],
+    [
+     "ACC",
+     "condensing_unit"
     ]
    ]
   },
   "equipment.kind_by_title_words": {
-   "source": "trade practice: an equipment schedule's title words and the kind of what its rows are, the first pair whose words the title has (a heat pump is no pump, a fan coil unit no fan, a packaged terminal unit no rooftop unit); read before equip_reader.rs `kind_from_title`'s own words (Q6313)",
+   "source": "trade practice: an equipment schedule's title words and the kind of what its rows are, the first pair whose words the title has (a heat pump is no pump, a fan coil unit no fan, a packaged terminal unit no rooftop unit, a relief hood no kitchen hood, a water heater no space heater); read before equip_reader.rs `kind_from_title`'s own words (Q6313); make-up air units, kitchen hoods, air curtains, duct and electric heaters, air conditioning units (Q6702)",
    "pairs": [
     [
      "HEAT PUMP",
@@ -1764,6 +1817,82 @@
     [
      "ROOF HOOD",
      "relief_hood"
+    ],
+    [
+     "MAKE-UP AIR",
+     "make_up_air_unit"
+    ],
+    [
+     "MAKEUP AIR",
+     "make_up_air_unit"
+    ],
+    [
+     "MAKE UP AIR",
+     "make_up_air_unit"
+    ],
+    [
+     "EXHAUST FAN",
+     "exhaust_fan"
+    ],
+    [
+     "KITCHEN HOOD",
+     "kitchen_hood"
+    ],
+    [
+     "EXHAUST HOOD",
+     "kitchen_hood"
+    ],
+    [
+     "HOOD",
+     "kitchen_hood"
+    ],
+    [
+     "AIR CURTAIN",
+     "air_curtain"
+    ],
+    [
+     "DUCT HEATER",
+     "duct_heater"
+    ],
+    [
+     "WATER HEATER",
+     "water_heater"
+    ],
+    [
+     "ELECTRIC HEAT",
+     "electric_heater"
+    ],
+    [
+     "WALL HEATER",
+     "electric_heater"
+    ],
+    [
+     "HEATER",
+     "electric_heater"
+    ],
+    [
+     "ROOFTOP",
+     "rtu"
+    ],
+    [
+     "PACKAGED",
+     "rtu"
+    ],
+    [
+     "AIR CONDITIONING UNIT",
+     "air_conditioning_unit"
+    ],
+    [
+     "AIR CONDITIONER",
+     "air_conditioning_unit"
+    ],
+    [
+     "MINI-SPLIT",
+     "split_system"
+    ],
+    [
+     "MINI SPLIT",
+     "split_system"
     ]
    ]
   },

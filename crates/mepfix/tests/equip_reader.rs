@@ -604,3 +604,147 @@ fn a_bare_number_in_two_schedules_is_two_units_of_their_kinds() {
         .collect();
     assert_eq!(got, want);
 }
+
+/// Q6702: a schedule whose header has two tiers (a tag cell spanning both, beside group headings
+/// `COOLING` and `ELECTRICAL` over their columns) and whose tag column's name is printed on two
+/// lines (`UNIT` over `TAG`) is read by its lower tier: its title is the one over the table, not
+/// the `ELECTRICAL` group heading (which would make it no equipment), and its units carry their
+/// electrical columns.
+#[test]
+fn a_two_tier_header_is_read_by_its_lower_tier_under_the_tables_title() {
+    let mut d = Drawing::default();
+    let (w, rh) = (12.0, 3.0);
+    // Title over the whole table.
+    text(&mut d, "TEXT", [2.0, 108.0], 1.3, "ROOFTOP UNIT SCHEDULE");
+    // Tag cell spanning both tiers, its name on two lines.
+    rect(&mut d, "BORDER", [0.0, 100.0], [w, 106.0]);
+    text(&mut d, "TEXT", [1.0, 103.5], 1.0, "UNIT");
+    text(&mut d, "TEXT", [1.0, 101.0], 1.0, "TAG");
+    // Group headings over their columns.
+    rect(&mut d, "BORDER", [w, 103.0], [2.0 * w, 106.0]);
+    text(&mut d, "TEXT", [w + 1.0, 104.0], 1.0, "COOLING");
+    rect(&mut d, "BORDER", [2.0 * w, 103.0], [5.0 * w, 106.0]);
+    text(&mut d, "TEXT", [2.0 * w + 1.0, 104.0], 1.0, "ELECTRICAL");
+    let lower = ["TONS", "VOLTS", "MCA", "MOCP"];
+    for (i, name) in lower.iter().enumerate() {
+        let x = w * (i + 1) as f64;
+        rect(&mut d, "BORDER", [x, 100.0], [x + w, 103.0]);
+        text(&mut d, "TEXT", [x + 1.0, 101.0], 1.0, name);
+    }
+    let rows = [["RTU-1", "5", "208/3", "32", "40"], ["RTU-2", "10", "460/3", "21", "25"]];
+    for (r, row) in rows.iter().enumerate() {
+        let y = 100.0 - rh * r as f64;
+        for (c, v) in row.iter().enumerate() {
+            let x = w * c as f64;
+            rect(&mut d, "TEXT", [x, y - rh], [x + w, y]);
+            text(&mut d, "TEXT", [x + 1.0, y - rh + 1.0], 1.0, v);
+        }
+    }
+    let tables = read_tables(&d, "M-601");
+    assert_eq!(tables.len(), 1, "{tables:#?}");
+    let t = tables.first().unwrap();
+    assert_eq!(t.title, "ROOFTOP UNIT SCHEDULE");
+    assert_eq!(t.columns, ["UNIT TAG", "TONS", "VOLTS", "MCA", "MOCP"]);
+    let items = scheduled(&tables);
+    let got: Vec<(&str, &str, Option<&str>)> =
+        items.iter().map(|x| (x.tag.as_str(), x.kind.as_str(), x.properties.get("MCA").map(String::as_str))).collect();
+    assert_eq!(got, [("RTU-1", "rtu", Some("32")), ("RTU-2", "rtu", Some("21"))]);
+    // Where the table is drawn: its header's top to its last row's bottom.
+    let placed = equip_reader::read_tables_placed(&d, "M-601");
+    let b = placed.first().map(|(_, b)| *b).unwrap();
+    assert_eq!(b, [0.0, 94.0, 60.0, 106.0]);
+}
+
+/// Q6702: a schedule printed on its side (the units' tags across the top, a property to a row)
+/// is a unit to a column: each unit with its properties; a table whose tag column holds tags is
+/// left as it is.
+#[test]
+fn a_schedule_printed_on_its_side_is_a_unit_to_a_column() {
+    use cadaddy_mepfix::equip_reader::{Table, transposed};
+    let mut d = Drawing::default();
+    table(
+        &mut d,
+        [0.0, 100.0],
+        "ROOFTOP UNIT SCHEDULE",
+        &[
+            &["MARK", "RTU-1", "RTU-2"],
+            &["SERVES", "DINING", "KITCHEN"],
+            &["NOMINAL TONS", "7.5", "5"],
+            &["VOLTS/PHASE", "208/3", "208/3"],
+            &["MCA", "38", "28"],
+        ],
+    );
+    let tables = read_tables(&d, "M-601");
+    let items = scheduled(&tables);
+    let got: Vec<(&str, &str, Option<&str>, Option<&str>)> = items
+        .iter()
+        .map(|x| (x.tag.as_str(), x.kind.as_str(), x.properties.get("MCA").map(String::as_str), x.properties.get("SERVES").map(String::as_str)))
+        .collect();
+    assert_eq!(got, [("RTU-1", "rtu", Some("38"), Some("DINING")), ("RTU-2", "rtu", Some("28"), Some("KITCHEN"))]);
+    // A table printed the usual way stays.
+    let usual = Table {
+        sheet: "M-601".into(),
+        title: "FAN SCHEDULE".into(),
+        columns: vec!["TAG".into(), "CFM".into()],
+        rows: vec![[("TAG".to_string(), "EF-1".to_string()), ("CFM".to_string(), "300".to_string())].into_iter().collect()],
+    };
+    assert_eq!(transposed(&usual), None);
+}
+
+/// Q6702: the kinds a small building's mechanical schedules list besides air handlers and fans
+/// (make-up air units, kitchen hoods, duct and wall heaters, air curtains, air conditioning
+/// units) are told by their schedules' titles and their tags' letters; a mechanical equipment
+/// schedule's row is told by its description, else is a unit of mechanical equipment; the tag
+/// column is found however its name is qualified.
+#[test]
+fn the_small_building_kinds_are_told_by_title_tag_or_description() {
+    use cadaddy_mepfix::equip_reader::{MECHANICAL_EQUIPMENT, Table, is_tag_column};
+    for (title, kind) in [
+        ("MAKE-UP AIR UNIT SCHEDULE", "make_up_air_unit"),
+        ("KITCHEN HOOD SCHEDULE", "kitchen_hood"),
+        ("KITCHEN HOOD EXHAUST FAN SCHEDULE", "exhaust_fan"),
+        ("RELIEF HOOD SCHEDULE", "relief_hood"),
+        ("ELECTRIC DUCT HEATER SCHEDULE", "duct_heater"),
+        ("ELECTRIC WALL HEATER SCHEDULE", "electric_heater"),
+        ("WATER HEATER SCHEDULE", "water_heater"),
+        ("AIR CURTAIN SCHEDULE", "air_curtain"),
+        ("SPLIT SYSTEM AIR CONDITIONING UNIT SCHEDULE", "split_system"),
+        ("AIR CONDITIONING UNIT SCHEDULE", "air_conditioning_unit"),
+        ("PACKAGED ROOFTOP AIR CONDITIONING UNITS", "rtu"),
+    ] {
+        assert_eq!(kind_from_title(title), Some(kind), "{title}");
+    }
+    for (tag, kind) in [
+        ("MAU-1", "make_up_air_unit"),
+        ("KH-2", "kitchen_hood"),
+        ("EH-1", "electric_heater"),
+        ("DH-1", "duct_heater"),
+        ("AC-2", "air_conditioning_unit"),
+        ("KEF-1", "exhaust_fan"),
+    ] {
+        assert_eq!(kind_from_tag(tag), Some(kind), "{tag}");
+    }
+    for n in ["TAG", "MARK", "UNIT TAG", "EQUIP. TAG", "EQUIPMENT TAG", "FAN MARK", "TAG NO.", "UNIT", "UNIT NO.", "DESIGNATION", "SYMBOL"] {
+        assert!(is_tag_column(n), "{n}");
+    }
+    for n in ["UNIT SIZE", "EQUIPMENT", "DESCRIPTION", "NO.", "ITEM", "UNIT WEIGHT (LBS)", "TAGGED LOCATION"] {
+        assert!(!is_tag_column(n), "{n}");
+    }
+    let columns: Vec<String> = ["TAG", "DESCRIPTION", "MCA"].iter().map(|c| c.to_string()).collect();
+    let row = |v: [&str; 3]| columns.iter().cloned().zip(v.iter().map(|s| s.to_string())).collect();
+    let tables = vec![Table {
+        sheet: "M-501".into(),
+        title: "MECHANICAL EQUIPMENT SCHEDULE".into(),
+        columns: columns.clone(),
+        rows: vec![row(["X-1", "GAS-FIRED MAKE-UP AIR UNIT", "18"]), row(["X-2", "ROOFTOP UNIT", "30"]), row(["Q-7", "CONDENSATE NEUTRALIZER", ""])],
+    }];
+    let got: Vec<(String, String)> = scheduled(&tables).into_iter().map(|x| (x.tag, x.kind)).collect();
+    assert_eq!(
+        got,
+        [
+            ("X-1".to_string(), "make_up_air_unit".to_string()),
+            ("X-2".to_string(), "rtu".to_string()),
+            ("Q-7".to_string(), MECHANICAL_EQUIPMENT.to_string())
+        ]
+    );
+}

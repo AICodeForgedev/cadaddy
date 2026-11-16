@@ -51,6 +51,7 @@ pub(crate) struct Rule {
     disconnect_words: Vec<String>,
     receptacle_words: Vec<String>,
     box_words: Vec<String>,
+    electrical_columns: Vec<String>,
     sizes_in: BTreeMap<String, [f64; 3]>,
     basis: String,
 }
@@ -107,6 +108,7 @@ impl Rule {
             disconnect_words: words("disconnect_words"),
             receptacle_words: words("receptacle_words"),
             box_words: words("box_words"),
+            electrical_columns: words("electrical_columns"),
             sizes_in,
             basis: super::provenance::rule(RULE).basis_for(""),
         }
@@ -137,6 +139,12 @@ impl Rule {
     /// junction box at a motor).
     pub(crate) fn is_connection(&self, kind: &str) -> bool {
         has_any(kind, &self.connection_kinds)
+    }
+
+    /// Whether a schedule row is an electrical load's: one of its electrical columns (volts, MCA,
+    /// MOCP) printed with a number.
+    fn electrical_row(&self, properties: &BTreeMap<String, String>) -> bool {
+        properties.iter().take(200).any(|(k, v)| v.chars().any(|c| c.is_ascii_digit()) && has_any(k, &self.electrical_columns))
     }
 
     /// Whether a device of `kind` is a disconnect.
@@ -273,11 +281,15 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         if loads.len() >= MAX_LOADS || !super::bimlook::made_tag(e, "part").is_some_and(|p| p.to_ascii_lowercase().starts_with("equipment")) {
             continue;
         }
-        let Some((circuit, panel)) = circuit_of(e) else { continue };
-        let Some((lo, hi)) = super::conduitroute::mesh_box(e) else { continue };
         let tag = super::bimlook::made_tag(e, "tag").unwrap_or_default().to_string();
         let level = super::bspec::made_level(e).unwrap_or_default();
         let rec = record(sp, &tag, &level);
+        // Its circuit; else (Q6702) a unit its schedule prints electrical data for is a load
+        // whose circuit no document names: it gets its connection all the same.
+        let Some((circuit, panel)) = circuit_of(e).or_else(|| rec.filter(|q| rule.electrical_row(&q.properties)).map(|_| Default::default())) else {
+            continue;
+        };
+        let Some((lo, hi)) = super::conduitroute::mesh_box(e) else { continue };
         // Site work is fed by its buried runs, never through the building.
         if rec.is_some_and(super::utilityxfmr::is_site) || props::read(&e.common.xdata).get(super::sitework::MARK).is_some() {
             continue;
@@ -353,13 +365,16 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let mut built: Vec<Value> = Vec::new();
     let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut adopted: Vec<(Handle, &Load)> = Vec::new();
+    // Connections built for loads whose circuit no document names.
+    let mut no_circuit = 0usize;
     for ld in &loads {
         let same = |dv: &Device| dv.level.trim().eq_ignore_ascii_case(ld.level.trim());
-        // A device of its circuit at it, or within sight and a connection's kind: connected.
+        // A device of its circuit at it, or within sight and a connection's kind: connected. A
+        // load of no known circuit: any device at it, or a connection within sight.
         let have = served_by_hand.contains(&ld.handle)
             || devices
                 .iter()
-                .filter(|dv| same(dv) && dv.circuit == ld.circuit)
+                .filter(|dv| same(dv) && (ld.circuit.is_empty() || dv.circuit == ld.circuit))
                 .any(|dv| ld.gap(dv.at) <= at_reach || (ld.gap(dv.at) <= reach && rule.is_connection(&dv.kind)));
         if have {
             connected += 1;
@@ -435,12 +450,19 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         if m.faces.is_empty() {
             continue;
         }
-        let why = format!(
-            "{} carries circuit {} and no device of that circuit stands at it: its {kind} beside its housing{}",
-            ld.tag,
-            ld.circuit,
-            if toward.is_some() { format!(", on the side toward panel {}", ld.panel) } else { String::new() }
-        );
+        let why = if ld.circuit.is_empty() {
+            format!(
+                "{}'s schedule gives its electrical data and no device stands at it: its {kind} beside its housing; no document names its circuit",
+                ld.tag
+            )
+        } else {
+            format!(
+                "{} carries circuit {} and no device of that circuit stands at it: its {kind} beside its housing{}",
+                ld.tag,
+                ld.circuit,
+                if toward.is_some() { format!(", on the side toward panel {}", ld.panel) } else { String::new() }
+            )
+        };
         let basis = super::provenance::rule(RULE).basis_for(&why);
         let mut xdata = super::wallgen::tag(cadaddy_walk3d::Part::Device, &ld.level, Handle(0));
         xdata.push(RawTag { code: 1000, value: format!("{}:{}", super::elemprops::ELEMENT_TAG, "device") });
@@ -451,7 +473,11 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         let src = Source::from_doc(SourceKind::Rule, RULE);
         let mut store = Props::default();
         store.set("kind", Prop::new(kind.replace(' ', "_"), src.clone()).with_note(&basis));
-        store.set("circuit", Prop::new(ld.circuit.clone(), Source::computed()).with_note(&format!("the circuit {} carries", ld.tag)));
+        if !ld.circuit.is_empty() {
+            store.set("circuit", Prop::new(ld.circuit.clone(), Source::computed()).with_note(&format!("the circuit {} carries", ld.tag)));
+        } else {
+            no_circuit += 1;
+        }
         if !ld.panel.is_empty() {
             store.set("panel", Prop::new(ld.panel.clone(), Source::computed()));
             store.set("fed_from", Prop::new(format!("panel {}, circuit {}", ld.panel, ld.circuit), Source::computed()));
@@ -491,6 +517,7 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         "drawn_disconnects": adopted.len(),
         "built": by_kind.values().sum::<usize>(),
         "built_by_kind": by_kind,
+        "built_no_circuit": no_circuit,
         "removed": old.len(),
         "connection_boxes": boxes,
         "took_circuit": took,
