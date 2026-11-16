@@ -199,7 +199,7 @@ fn layout_pdf() -> (Vec<u8>, Drawn) {
             }
             // Its label in the bay, turned with the sheet.
             let at = paper([(w[0] + w[1]) / 2.0, y0 + 1.0]);
-            text(&mut d, at, &format!("J1- {} @ 24\"", ((y1 - y0) / 2.0).ceil()), h, quarter);
+            text(&mut d, at, &format!("JA1- {} @ 24\"", ((y1 - y0) / 2.0).ceil()), h, quarter);
         }
     }
     // Rim boards on the partition lines, each side.
@@ -209,19 +209,19 @@ fn layout_pdf() -> (Vec<u8>, Drawn) {
             n.rims += 1;
         }
         let at = paper([x + 0.3, 10.0]);
-        text(&mut d, at, "R1", h, quarter);
+        text(&mut d, at, "RB1", h, quarter);
     }
     // Three 3-ply LVL flush beams across the corridor, a column under each end of the middle one.
     for (i, x) in [31.25, 56.25, 81.25].iter().enumerate() {
         member(&mut d, LVL, [*x, CORRIDOR_FT[0] + 0.25], [*x, CORRIDOR_FT[1] - 0.25], 5.25);
         n.beams += 1;
-        text(&mut d, paper([*x + 0.5, 30.0]), &format!("FB{}", i + 1), h, 0.0);
+        text(&mut d, paper([*x + 0.5, 30.0]), &format!("BM{}", i + 1), h, 0.0);
     }
     for y in CORRIDOR_FT {
         member(&mut d, COLUMN, [56.25 - 0.22, y], [56.25 + 0.22, y], 5.25);
         n.columns += 1;
     }
-    text(&mut d, paper([56.85, CORRIDOR_FT[0] - 0.4]), "C1", h, 0.0);
+    text(&mut d, paper([56.85, CORRIDOR_FT[0] - 0.4]), "PC1", h, 0.0);
     // Blocking panels between the first bay's south joists, at mid-span.
     let mut y = 1.0;
     while y + 2.0 < CORRIDOR_FT[0] - 0.5 {
@@ -229,22 +229,22 @@ fn layout_pdf() -> (Vec<u8>, Drawn) {
         n.blocking += 1;
         y += 2.0;
     }
-    text(&mut d, paper([6.6, 6.2]), "BLK1", h, quarter);
+    text(&mut d, paper([6.6, 6.2]), "BK1", h, quarter);
     // Heading, scale note and material table.
     text(&mut d, [1.0, 20.5], "2ND FLOOR FRAMING", 0.27, 0.0);
     text(&mut d, [18.5, 20.5], "Scale 1/8 inch : 1 ft.", 0.09, 0.0);
     let rows: Vec<(&str, Vec<[String; 7]>)> = vec![
-        ("I Joist (Flush)", vec![["J1".into(), "XJ 40".into(), "2.5".into(), "16".into(), String::new(), n.joists.to_string(), "14-0-0".into()]]),
+        ("Floor I-Joists", vec![["JA1".into(), "XJ 40".into(), "2.5".into(), "16".into(), String::new(), n.joists.to_string(), "14-0-0".into()]]),
         (
-            "LVL (Flush)",
-            (1..=3).map(|i| [format!("FB{i}"), "1.75 LVL".into(), "1.75".into(), "16".into(), "3".into(), "3".into(), "8-0-0".into()]).collect(),
+            "LVL Beams",
+            (1..=3).map(|i| [format!("BM{i}"), "1.75 LVL".into(), "1.75".into(), "16".into(), "3".into(), "3".into(), "8-0-0".into()]).collect(),
         ),
-        ("Blocking", vec![["BLK1".into(), "XJ 40".into(), "2.5".into(), "16".into(), String::new(), "Varies".into(), "40-0-0".into()]]),
+        ("Blocking", vec![["BK1".into(), "XJ 40".into(), "2.5".into(), "16".into(), String::new(), "Varies".into(), "40-0-0".into()]]),
         (
             "Rim Board",
-            vec![["R1".into(), "1.75 LVL RIM".into(), "1.75".into(), "16".into(), String::new(), (n.rims * 2).to_string(), "16-0-0".into()]],
+            vec![["RB1".into(), "1.75 LVL RIM".into(), "1.75".into(), "16".into(), String::new(), (n.rims * 2).to_string(), "16-0-0".into()]],
         ),
-        ("Column", vec![["C1".into(), "GLULAM COLUMN".into(), "5.25".into(), "5.25".into(), String::new(), "2".into(), "9-0-0".into()]]),
+        ("Column", vec![["PC1".into(), "GLULAM COLUMN".into(), "5.25".into(), "5.25".into(), String::new(), "2".into(), "9-0-0".into()]]),
     ];
     let cols = [0.0, 0.5, 2.6, 3.3, 4.0, 4.6, 5.3];
     let heads = ["Label", "Description", "Width", "Depth", "Plies", "Pcs", "Length"];
@@ -330,7 +330,7 @@ fn each_member_the_layout_draws_is_built_as_itself_on_its_floor() {
     assert_eq!(count(&mut s, "column", "2"), n.columns as f64, "{notes}");
     // Each 27' rim run cut to its 16' stock: two pieces a run.
     assert_eq!(count(&mut s, "rim", "2"), 2.0 * n.rims as f64, "{notes}");
-    assert!(notes.contains("R1 36/36") && notes.contains("J1 260/260"), "the counts checked against the table: {notes}");
+    assert!(notes.contains("RB1 36/36") && notes.contains("JA1 260/260"), "the counts checked against the table: {notes}");
     // The joists run the long way (between the partitions), none across the floor box, each
     // ending on a partition or an outside wall.
     let boxes = joist_boxes(&s, "2");
@@ -349,7 +349,7 @@ fn each_member_the_layout_draws_is_built_as_itself_on_its_floor() {
     assert!(notes.contains("turned 270°"), "{notes}");
     // A member's source is the layout, its label and depth the table's; drawn, not inferred.
     let p = props_of(&mut s, "beam");
-    assert!(p.contains("Sample I-Joist Layout") && p.contains("FB") && p.contains("16"), "{p}");
+    assert!(p.contains("Sample I-Joist Layout") && p.contains("BM") && p.contains("16"), "{p}");
     assert!(!tags_of(&s, "beam").contains("status:inferred"), "a drawn member is drawn: {p}");
     let _ = std::fs::remove_dir_all(&dir);
 }

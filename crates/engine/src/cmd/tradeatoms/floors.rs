@@ -1283,9 +1283,9 @@ fn longest_span(polys: &[Vec<Vec2>], dir: Vec2, bearings: &[Bearing]) -> f64 {
 }
 
 /// A floor's joists by the rule where no layout draws them ([`BEARING_RULE`]): they span the short
-/// way between the lines that bear them (of the two ways across the floor, the one whose longest
-/// span between its edges and the bearing lines across it is shorter; with no bearing line, the
-/// floor's shorter side), at the documents' spacing, each line cut at the bearing lines it
+/// way between the lines that bear them (across the floor's shorter side, unless the other way's
+/// longest span between its edges and the bearing lines across it is at most the rule's
+/// `turn_span_share` of this way's), at the documents' spacing, each line cut at the bearing lines it
 /// crosses; rim board round the outline. Each piece is marked inferred, with the rule.
 #[allow(clippy::too_many_arguments)]
 fn rule_joists(
@@ -1305,14 +1305,23 @@ fn rule_joists(
     let (y_lines, y_look) = bearing_lines(walls, sp, Vec2::new(0.0, 1.0), polys, upf);
     let (x_lines, x_look) = bearing_lines(walls, sp, Vec2::new(1.0, 0.0), polys, upf);
     let (sy, sx) = (longest_span(polys, Vec2::new(0.0, 1.0), &y_lines), longest_span(polys, Vec2::new(1.0, 0.0), &x_lines));
-    let (dir, bearings, look) = if sy <= sx + 1e-9 { (Vec2::new(0.0, 1.0), y_lines, y_look) } else { (Vec2::new(1.0, 0.0), x_lines, x_look) };
+    // Across the floor's shorter side, unless the other way's longest span is markedly shorter.
+    let share = super::super::provenance::rule_data(BEARING_RULE)
+        .get("turn_span_share")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.75)
+        .clamp(0.1, 1.0);
+    let usual_y = bounds_of(polys).is_none_or(|(lo, hi)| hi.x - lo.x >= hi.y - lo.y);
+    let take_y = if usual_y { sx > share * sy } else { sy <= share * sx };
+    let (dir, bearings, look) = if take_y { (Vec2::new(0.0, 1.0), y_lines, y_look) } else { (Vec2::new(1.0, 0.0), x_lines, x_look) };
     let truss = fj.member == "truss";
     let kind_name = if truss { "floor truss" } else { "I-joist" };
     let item = if series.is_empty() { format!("{} {kind_name}", inches_text(depth)) } else { format!("{} {series} {kind_name}", inches_text(depth)) };
     let w = 2.5 / 12.0 * upf;
     let basis = format!(
         "no framing layout draws this floor's members: joists at the documents' spacing spanning the short way between the lines that bear them ({BEARING_RULE}, longest span {})",
-        cadaddy_walk3d::feet(sy.min(sx) / upf)
+        cadaddy_walk3d::feet(if take_y { sy } else { sx } / upf)
     );
     let pct = |v: f64| (v * 100.0).round();
     batch.notes.push(if bearings.is_empty() {
@@ -1458,7 +1467,7 @@ fn drawn_framing(
         } else {
             (z1 - depth / 12.0 * upf, z1)
         };
-        if !(zt > zb) {
+        if zt.is_nan() || zb.is_nan() || zt <= zb {
             continue;
         }
         // A rim board's run is cut to its stock lengths.

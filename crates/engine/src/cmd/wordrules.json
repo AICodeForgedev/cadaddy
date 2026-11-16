@@ -2551,7 +2551,7 @@
    ]
   },
   "framing.layout_member_kinds": {
-   "source": "(drafting convention: the heading of each table of a framing or engineered-lumber layout's material list names the kind of member its rows are, `I Joist (Flush)`, `LVL/LSL (Flush)`, `Blocking`, `Rim Board`, `Column`, `Hanger`; else a row's description does; the first pair whose word the heading has decides, so the narrower words come first; Q6688)",
+   "source": "(drafting convention: the heading of each table of a framing or engineered-lumber layout's material list names the kind of member its rows are, `I-Joists`, `LVL Beams`, `Blocking`, `Rim Board`, `Columns`, `Hangers`; else a row's description does; the first pair whose word the heading has decides, so the narrower words come first; Q6688)",
    "pairs": [["BLOCKING", "blocking"], ["BLOCK", "blocking"], ["RIM", "rim"], ["COLUMN", "column"], ["POST", "column"], ["HANGER", "hardware"], ["CONNECTOR", "hardware"], ["STRAP", "hardware"], ["FASTENER", "hardware"], ["JOIST", "joist"], ["TRUSS", "joist"], ["LVL", "beam"], ["LSL", "beam"], ["PSL", "beam"], ["GLULAM", "beam"], ["GLU-LAM", "beam"], ["BEAM", "beam"], ["HEADER", "beam"], ["GIRDER", "beam"]]
   },
   "framing.layout_table_columns": {

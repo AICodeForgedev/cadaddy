@@ -2,10 +2,10 @@
 //!
 //! An engineered-lumber layout (the supplier's shop drawing) or a framing plan draws every member
 //! of a floor: each joist, beam, rim board, blocking panel and column a filled bar or square at
-//! its place, length and turn, in a colour per product, and labels them (`J7- 13 @ 24"`, `FB3`,
-//! `R1`, `C1`) against its material table (label, description, width, depth, quantity, plies,
-//! pieces, length; one table per kind under its heading: `I Joist`, `LVL`, `Blocking`,
-//! `Rim Board`, `Column`). This reads a page of one:
+//! its place, length and turn, in a colour per product, and labels them (`JA1- 13 @ 24"`, `BM3`,
+//! `RB1`, `PC1`) against its material table (label, description, width, depth, quantity, plies,
+//! pieces, length; one table per kind under its heading: `I-Joists`, `LVL Beams`,
+//! `Blocking`, `Rim Board`, `Columns`). This reads a page of one:
 //! - the material table's rows, each with its kind (its heading's words, `wordrules.json`
 //!   `framing.layout_member_kinds`; its columns by `framing.layout_table_columns`);
 //! - each filled rectangle, its colour and centreline; a colour takes the labels printed nearest
@@ -17,7 +17,7 @@
 //! The build ([`place`]) lays the page onto its floor by the floor's outline and the walls under
 //! it (the layout's joists end on the bearing walls the plans draw): of the four turns, the one
 //! whose extents match the floor's, slid onto the wall lines its joist ends vote for, kept when
-//! enough of its joist ends land on a wall, a beam or a rim. Nothing here names a job.
+//! enough of its joist ends land on a wall under it or the floor's edge. Nothing here names a job.
 
 use super::*;
 use cadaddy_mepfix::sheet_facts::{self, TextItem};
@@ -45,6 +45,8 @@ const SLIDE_FT: f64 = 6.0;
 const LAND_FT: f64 = 0.75;
 /// The share of its joist ends that must land on a wall, beam or rim for a layout to be kept.
 const MIN_LANDED: f64 = 0.5;
+/// Most times a colour's label is dropped for drawing far more pieces than the table lists.
+const MAX_DROPS: usize = 64;
 /// The usual drawing scales (sheet inches a foot) a scale from widths snaps to.
 const SCALES: [f64; 12] = [1.0 / 32.0, 1.0 / 16.0, 3.0 / 32.0, 0.125, 0.1875, 0.25, 0.375, 0.5, 0.75, 1.0, 1.5, 3.0];
 
@@ -54,7 +56,7 @@ pub(crate) struct Row {
     pub label: String,
     /// `joist`, `blocking`, `rim`, `beam`, `column`, or `hardware` (hangers: not members).
     pub kind: String,
-    /// The table's heading (`I Joist (Flush)`).
+    /// The table's heading (`I-Joists`).
     pub section: String,
     pub description: String,
     pub width_in: f64,
@@ -260,24 +262,23 @@ fn table_rows(texts: &[TextItem]) -> (Vec<Row>, Vec<bool>) {
             continue;
         };
         let (hy, hh) = lines.get(k).map_or((0.0, 0.0), |l| (l.0, l.1));
-        // Its heading: the line just over it.
-        let section = k
-            .checked_sub(1)
-            .and_then(|j| lines.get(j))
-            .filter(|l| l.0 - hy <= 3.0 * hh && header(l).is_none())
-            .map(|l| l.2.iter().filter_map(|i| texts.get(*i)).map(|t| t.value.trim()).collect::<Vec<_>>().join(" "))
+        // The table's span across the sheet: other lettering at the same height (a sheet's general
+        // notes beside the table, a plan's labels) is not its.
+        let (c0, c1) = cols.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), c| (lo.min(c.1), hi.max(c.1)));
+        let (x_lo, x_hi) = (c0 - 6.0 * hh, c1 + 20.0 * hh);
+        let mine = |l: &(f64, f64, Vec<usize>)| -> Vec<usize> {
+            l.2.iter().copied().filter(|i| texts.get(*i).is_some_and(|t| t.at.x >= x_lo && t.at.x <= x_hi)).collect()
+        };
+        // Its heading: the nearest line over it with lettering in its span.
+        let above = (0..k)
+            .rev()
+            .filter_map(|j| lines.get(j))
+            .take_while(|l| l.0 - hy <= 3.0 * hh && header(l).is_none())
+            .map(mine)
+            .find(|m| !m.is_empty())
             .unwrap_or_default();
-        if let Some(l) = k.checked_sub(1).and_then(|j| lines.get(j))
-            && l.0 - hy <= 3.0 * hh
-            && !section.is_empty()
-        {
-            for i in &l.2 {
-                if let Some(u) = used.get_mut(*i) {
-                    *u = true;
-                }
-            }
-        }
-        for i in lines.get(k).map(|l| l.2.clone()).unwrap_or_default() {
+        let section = above.iter().filter_map(|i| texts.get(*i)).map(|t| t.value.trim()).collect::<Vec<_>>().join(" ");
+        for i in above.iter().copied().chain(lines.get(k).map(mine).unwrap_or_default()) {
             if let Some(u) = used.get_mut(i) {
                 *u = true;
             }
@@ -289,8 +290,14 @@ fn table_rows(texts: &[TextItem]) -> (Vec<Row>, Vec<bool>) {
                 break;
             }
             // A row: each text in the column whose header starts at or left of it.
+            let row_texts = mine(l);
+            if row_texts.is_empty() {
+                // A line of other lettering only (the notes beside the table).
+                j += 1;
+                continue;
+            }
             let mut cells: BTreeMap<&'static str, String> = BTreeMap::new();
-            for i in &l.2 {
+            for i in &row_texts {
                 let Some(t) = texts.get(*i) else { continue };
                 let col = cols.iter().filter(|c| c.1 <= t.at.x + 0.5 * t.height).max_by(|a, b| a.1.total_cmp(&b.1)).or_else(|| cols.first());
                 if let Some((c, _)) = col {
@@ -311,7 +318,7 @@ fn table_rows(texts: &[TextItem]) -> (Vec<Row>, Vec<bool>) {
                 // A heading line between tables ends this one.
                 break;
             }
-            for i in &l.2 {
+            for i in &row_texts {
                 if let Some(u) = used.get_mut(*i) {
                     *u = true;
                 }
@@ -458,7 +465,7 @@ pub(crate) fn read_page(d: &Drawing, source: &str) -> Option<Layout> {
         };
         bars.push((colour, a, b, w));
     }
-    // The labels on the plan: a row's label printed alone or leading a count (`J7- 13 @ 24"`).
+    // The labels on the plan: a row's label printed alone or leading a count (`JA1- 13 @ 24"`).
     let mut labels: Vec<(String, Vec2, f64)> = Vec::new();
     for (i, t) in texts.iter().enumerate() {
         if used.get(i).copied().unwrap_or(true) || labels.len() >= MAX_LABELS {
@@ -472,75 +479,120 @@ pub(crate) fn read_page(d: &Drawing, source: &str) -> Option<Layout> {
         let Some(row) = members_rows.iter().find(|r| r.label.eq_ignore_ascii_case(&mark)) else { continue };
         labels.push((row.label.clone(), text_mid(t), t.height));
     }
-    // Each label votes for the colour of the bar nearest it.
-    let mut votes: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for (label, at, h) in &labels {
-        let near = bars
-            .iter()
-            .map(|(c, a, b, w)| (c, (seg_dist(*at, *a, *b) - w / 2.0).max(0.0)))
-            .filter(|(_, dist)| *dist <= LABEL_REACH_H * h)
-            .min_by(|x, y| x.1.total_cmp(&y.1));
-        if let Some((c, _)) = near {
-            *votes.entry((c.clone(), label.clone())).or_default() += 1;
-        }
-    }
-    let by_colour = |c: &str| -> Vec<(&str, usize)> { votes.iter().filter(|((vc, _), _)| vc == c).map(|((_, l), n)| (l.as_str(), *n)).collect() };
     let row_of = |l: &str| members_rows.iter().find(|r| r.label == l).copied();
+    // Each label votes for the colour of the bar nearest it; with the page's scale known, of the
+    // bars near it one as wide as its row's member (a rim board's label on a partition line is the
+    // rim's, not the wall's drawn under it).
+    let vote = |per_ft: Option<f64>| -> BTreeMap<(String, String), usize> {
+        let mut votes: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for (label, at, h) in &labels {
+            let reach = LABEL_REACH_H * h;
+            let want = per_ft.and_then(|k| row_of(label).map(|r| r.drawn_in() / 12.0 * k)).filter(|w| *w > 0.0);
+            let near = bars
+                .iter()
+                .map(|(c, a, b, w)| {
+                    let dist = (seg_dist(*at, *a, *b) - w / 2.0).max(0.0);
+                    let off = want.map_or(0.0, |x| if ((w - x) / x).abs() > 0.35 { 1.0 } else { 0.0 });
+                    (c, dist, off + dist / reach.max(1e-12))
+                })
+                .filter(|(_, dist, _)| *dist <= reach)
+                .min_by(|x, y| x.2.total_cmp(&y.2));
+            if let Some((c, _, _)) = near {
+                *votes.entry((c.clone(), label.clone())).or_default() += 1;
+            }
+        }
+        votes
+    };
+    let colour_votes = |votes: &BTreeMap<(String, String), usize>, c: &str| -> Vec<(String, usize)> {
+        votes.iter().filter(|((vc, _), _)| vc == c).map(|((_, l), n)| (l.clone(), *n)).collect()
+    };
     // The scale: the note, else the bars' widths against their rows' (the colour's most voted).
-    let (per_ft, scale_from) = match note_scale(&texts) {
-        Some(x) => x,
+    let note = note_scale(&texts);
+    let first = vote(note.as_ref().map(|n| n.0));
+    let (per_ft, scale_from, votes) = match note {
+        Some((k, from)) => (k, from, first),
         None => {
             let mut ks: Vec<f64> = Vec::new();
             for (c, _, _, w) in &bars {
-                let top = by_colour(c).into_iter().max_by_key(|x| x.1).and_then(|(l, _)| row_of(l));
+                let top = colour_votes(&first, c).into_iter().max_by_key(|x| x.1).and_then(|(l, _)| row_of(&l));
                 if let Some(r) = top.filter(|r| r.drawn_in() > 0.0) {
                     ks.push(w / r.drawn_in() * 12.0);
                 }
             }
             ks.sort_by(f64::total_cmp);
             let mid = ks.get(ks.len() / 2).copied().filter(|k| k.is_finite() && *k > 0.0)?;
-            (snap_scale(mid), format!("the bars' widths against the table's ({} bars)", ks.len()))
+            let k = snap_scale(mid);
+            (k, format!("the bars' widths against the table's ({} bars)", ks.len()), vote(Some(k)))
         }
     };
-    let mut members = Vec::new();
-    let mut unlabelled = 0usize;
-    for (c, a, b, w) in &bars {
-        let cands = by_colour(c);
-        if cands.is_empty() {
-            unlabelled += 1;
-            continue;
+    // Each bar the label (of those its colour took) whose row fits it best. A colour that would
+    // make far more pieces than its labels' rows list is not their product (a wall drawn under
+    // the framing as wide as a beam): its least voted label is dropped from it, and again.
+    let assign = |dropped: &BTreeSet<(String, String)>| -> (Vec<(Member, String)>, usize) {
+        let mut members: Vec<(Member, String)> = Vec::new();
+        let mut unlabelled = 0usize;
+        for (c, a, b, w) in &bars {
+            let cands: Vec<(String, usize)> =
+                colour_votes(&votes, c).into_iter().filter(|(l, _)| !dropped.contains(&(c.clone(), l.clone()))).collect();
+            if cands.is_empty() {
+                unlabelled += 1;
+                continue;
+            }
+            let len_ft = a.dist(*b) / per_ft;
+            let w_in = w / per_ft * 12.0;
+            let short = len_ft <= BLOCK_MAX_FT;
+            let square = a.dist(*b) <= 2.0 * w;
+            let has = |k: &str| cands.iter().any(|(l, _)| row_of(l).is_some_and(|r| r.kind == k));
+            let pick = cands
+                .iter()
+                .filter_map(|(l, _)| row_of(l))
+                .map(|r| {
+                    let mut pen = 0.0;
+                    if (r.kind == "blocking") != short && (r.kind == "blocking" || has("blocking")) {
+                        pen += 5.0;
+                    }
+                    if (r.kind == "column") != square && (r.kind == "column" || has("column")) {
+                        pen += 5.0;
+                    }
+                    let want = r.drawn_in();
+                    let werr = if want > 0.0 { ((w_in - want) / want).abs().min(2.0) } else { 0.5 };
+                    let near = labels
+                        .iter()
+                        .filter(|x| x.0 == r.label)
+                        .map(|x| (seg_dist(x.1, *a, *b) / (x.2 * LABEL_REACH_H * 10.0)).min(1.0))
+                        .fold(1.0f64, f64::min);
+                    (r, pen + werr + 0.5 * near)
+                })
+                .min_by(|x, y| x.1.total_cmp(&y.1));
+            match pick {
+                Some((r, _)) if members.len() < MAX_MEMBERS => members.push((Member { label: r.label.clone(), a: *a, b: *b, w: *w }, c.clone())),
+                _ => unlabelled += 1,
+            }
         }
-        let len_ft = a.dist(*b) / per_ft;
-        let w_in = w / per_ft * 12.0;
-        let short = len_ft <= BLOCK_MAX_FT;
-        let square = a.dist(*b) <= 2.0 * w;
-        let has = |k: &str| cands.iter().any(|(l, _)| row_of(l).is_some_and(|r| r.kind == k));
-        let pick = cands
-            .iter()
-            .filter_map(|(l, _)| row_of(l))
-            .map(|r| {
-                let mut pen = 0.0;
-                if (r.kind == "blocking") != short && (r.kind == "blocking" || has("blocking")) {
-                    pen += 5.0;
-                }
-                if (r.kind == "column") != square && (r.kind == "column" || has("column")) {
-                    pen += 5.0;
-                }
-                let want = r.drawn_in();
-                let werr = if want > 0.0 { ((w_in - want) / want).abs().min(2.0) } else { 0.5 };
-                let near = labels
-                    .iter()
-                    .filter(|x| x.0 == r.label)
-                    .map(|x| (seg_dist(x.1, *a, *b) / (x.2 * LABEL_REACH_H * 10.0)).min(1.0))
-                    .fold(1.0f64, f64::min);
-                (r, pen + werr + 0.5 * near)
+        (members, unlabelled)
+    };
+    let mut dropped: BTreeSet<(String, String)> = BTreeSet::new();
+    let (mut members, mut unlabelled) = assign(&dropped);
+    for _ in 0..MAX_DROPS {
+        let mut drawn: BTreeMap<&str, (f64, BTreeSet<&str>)> = BTreeMap::new();
+        for (m, c) in &members {
+            let e = drawn.entry(c.as_str()).or_default();
+            e.0 += row_of(&m.label).map_or(1.0, |r| r.plies.max(1.0));
+            e.1.insert(m.label.as_str());
+        }
+        let over = drawn.iter().find_map(|(c, (n, ls))| {
+            let listed: Option<f64> = ls.iter().map(|l| row_of(l).and_then(|r| r.pcs)).sum();
+            listed.filter(|l| *n > 2.0 * l + 4.0).and_then(|_| {
+                ls.iter()
+                    .min_by_key(|l| votes.get(&((*c).to_string(), (**l).to_string())).copied().unwrap_or(0))
+                    .map(|l| ((*c).to_string(), (*l).to_string()))
             })
-            .min_by(|x, y| x.1.total_cmp(&y.1));
-        match pick {
-            Some((r, _)) if members.len() < MAX_MEMBERS => members.push(Member { label: r.label.clone(), a: *a, b: *b, w: *w }),
-            _ => unlabelled += 1,
-        }
+        });
+        let Some(drop) = over else { break };
+        dropped.insert(drop);
+        (members, unlabelled) = assign(&dropped);
     }
+    let members: Vec<Member> = members.into_iter().map(|(m, _)| m).collect();
     if members.len() < MIN_MEMBERS {
         return None;
     }
@@ -551,7 +603,7 @@ pub(crate) fn read_page(d: &Drawing, source: &str) -> Option<Layout> {
     Some(Layout { source: source.chars().take(240).collect(), levels, per_ft, scale_from, rows, members, unlabelled })
 }
 
-/// The pages of a joist document whose text labels members (`J7- 13 @ 24"`, three or more).
+/// The pages of a joist document whose text labels members (`JA1- 13 @ 24"`, three or more).
 pub(crate) fn layout_pages(text: &str) -> Vec<u32> {
     let mut out = Vec::new();
     for chunk in text.split("--- page ").skip(1) {
@@ -635,7 +687,7 @@ fn bbox(pts: impl Iterator<Item = Vec2>) -> Option<(Vec2, Vec2)> {
 /// The most voted slide (drawing units) of a list, binned at `bin`: the votes' mean in the most
 /// voted bin and its neighbours; None with fewer than `least` votes.
 fn mode(votes: &[f64], bin: f64, least: usize) -> Option<f64> {
-    if votes.len() < least || !(bin > 0.0) {
+    if votes.len() < least || bin.is_nan() || bin <= 0.0 {
         return None;
     }
     let mut bins: BTreeMap<i64, usize> = BTreeMap::new();
@@ -656,7 +708,6 @@ pub(crate) fn place(l: &Layout, polys: &[Vec<Vec2>], walls: &[&super::walls::Wal
     }
     let rows: Vec<Option<usize>> = l.members.iter().map(|m| l.rows.iter().position(|r| r.label == m.label)).collect();
     let is_joist = |i: usize| rows.get(i).copied().flatten().and_then(|r| l.rows.get(r)).is_some_and(|r| r.kind == "joist");
-    let bearer = |i: usize| rows.get(i).copied().flatten().and_then(|r| l.rows.get(r)).is_some_and(|r| r.kind == "beam" || r.kind == "rim");
     let (fw, fh) = (fhi.x - flo.x, fhi.y - flo.y);
     let fc = (flo + fhi) * 0.5;
     let tol = LAND_FT * upf;
@@ -669,14 +720,14 @@ pub(crate) fn place(l: &Layout, polys: &[Vec<Vec2>], walls: &[&super::walls::Wal
         .take(20_000)
         .collect();
     // The best fit: the most joist ends landed, then the shortest slide.
-    let mut best: Option<(f64, f64, Placed)> = None;
+    let mut best: Option<(f64, f64, f64, Placed)> = None;
     let mut sizes = Vec::new();
     for k in 0..4 {
         let pts: Vec<(Vec2, Vec2, f64)> = l.members.iter().map(|m| (rot(m.a * f, k), rot(m.b * f, k), m.w * f)).collect();
         let Some((lo, hi)) = bbox(pts.iter().flat_map(|p| [p.0, p.1])) else { continue };
         let err = ((hi.x - lo.x) / fw - 1.0).abs().max(((hi.y - lo.y) / fh - 1.0).abs());
         sizes.push(format!("{}x{} ft turned {}°", ((hi.x - lo.x) / upf).round(), ((hi.y - lo.y) / upf).round(), k * 90));
-        if !(err <= SIZE_TOL) {
+        if err.is_nan() || err > SIZE_TOL {
             continue;
         }
         let mut t = fc - (lo + hi) * 0.5;
@@ -713,43 +764,67 @@ pub(crate) fn place(l: &Layout, polys: &[Vec<Vec2>], walls: &[&super::walls::Wal
                 }
             }
             let (dx, dy) = (mode(&vx, 0.25 * upf, 5).unwrap_or(0.0), mode(&vy, 0.25 * upf, 5).unwrap_or(0.0));
-            t = t + Vec2::new(dx, dy);
+            t += Vec2::new(dx, dy);
         }
         let placed: Vec<(Vec2, Vec2, f64)> = pts.iter().map(|(a, b, w)| (*a + t, *b + t, *w)).collect();
-        let bearers: Vec<&(Vec2, Vec2, f64)> = placed.iter().enumerate().filter(|(i, _)| bearer(*i)).map(|(_, p)| p).collect();
+        // Each joist end's gap to the nearest bearing the model has (a wall's face under the floor,
+        // the floor's edge; never the layout's own beams and rims, which move with it): landed
+        // within the tolerance; the mean gap tells two fits apart that land alike (a
+        // near-symmetric building turned a half turn).
         let mut landed = 0usize;
         let mut n_ends = 0usize;
+        let mut gaps = 0.0;
         for (i, (a, b, _)) in placed.iter().enumerate() {
             if !is_joist(i) {
                 continue;
             }
             for e in [*a, *b] {
                 n_ends += 1;
-                let on_wall = walls.iter().any(|w| seg_dist(e, w.ends()[0], w.ends()[1]) <= w.t / 2.0 + tol);
-                let on_bearer = bearers.iter().any(|(p, q, bw)| seg_dist(e, *p, *q) <= bw / 2.0 + tol);
-                let on_edge = edges.iter().any(|(p, q)| seg_dist(e, *p, *q) <= tol);
-                if on_wall || on_bearer || on_edge {
+                let on_wall = walls.iter().map(|w| {
+                    let [p, q] = w.ends();
+                    (seg_dist(e, p, q) - w.t / 2.0).max(0.0)
+                });
+                let on_edge = edges.iter().map(|(p, q)| seg_dist(e, *p, *q));
+                let gap = on_wall.chain(on_edge).fold(f64::INFINITY, f64::min);
+                if gap <= tol {
                     landed += 1;
                 }
+                gaps += gap.min(tol);
             }
         }
         let share = if n_ends == 0 { 0.0 } else { landed as f64 / n_ends as f64 };
+        let mean_gap = if n_ends == 0 { tol } else { gaps / n_ends as f64 };
         let members: Vec<PlacedMember> =
             placed.iter().zip(&rows).filter_map(|((a, b, w), r)| r.map(|row| PlacedMember { row, a: *a, b: *b, w: *w })).collect();
         let slide = t - (fc - (lo + hi) * 0.5);
+        let ft = |v: f64| (v / upf * 10.0).round() / 10.0;
         let how = format!(
-            "turned {}°, slid {:.1} ft x {:.1} ft from the floor's middle; {landed} of its {n_ends} joist ends on a wall, beam, rim or the floor's edge",
+            "turned {}°, slid {:.1} ft x {:.1} ft from the floor's middle, its members over ({}, {})-({}, {}) ft; {landed} of its {n_ends} joist ends on a wall under it or the floor's edge",
             k * 90,
             slide.x / upf,
-            slide.y / upf
+            slide.y / upf,
+            ft(lo.x + t.x),
+            ft(lo.y + t.y),
+            ft(hi.x + t.x),
+            ft(hi.y + t.y)
         );
         let cand = Placed { members, how, landed, ends: n_ends };
         let moved = slide.len() + err * upf;
-        if best.as_ref().is_none_or(|(s, m, _)| share > *s + 1e-9 || ((share - s).abs() <= 1e-9 && moved < *m)) {
-            best = Some((share, moved, cand));
+        // More ends landed (by more than one in a hundred), else the closer, else the shorter slide.
+        let better = |(s, g, m): (f64, f64, f64)| {
+            if (share - s).abs() > 0.01 {
+                share > s
+            } else if (mean_gap - g).abs() > 0.01 * upf {
+                mean_gap < g
+            } else {
+                moved < m
+            }
+        };
+        if best.as_ref().is_none_or(|(s, g, m, _)| better((*s, *g, *m))) {
+            best = Some((share, mean_gap, moved, cand));
         }
     }
-    let Some((share, _, p)) = best else {
+    let Some((share, _, _, p)) = best else {
         return Err(format!(
             "its extents ({}) don't match the floor's ({}x{} ft)",
             sizes.first().cloned().unwrap_or_default(),
@@ -758,7 +833,7 @@ pub(crate) fn place(l: &Layout, polys: &[Vec<Vec2>], walls: &[&super::walls::Wal
         ));
     };
     if !walls.is_empty() && p.ends > 0 && share < MIN_LANDED {
-        return Err(format!("only {} of its {} joist ends land on a wall, beam, rim or the floor's edge at the best fit", p.landed, p.ends));
+        return Err(format!("only {} of its {} joist ends land on a wall under it or the floor's edge at the best fit", p.landed, p.ends));
     }
     Ok(p)
 }
@@ -835,15 +910,15 @@ mod tests {
             &mut d,
             20.0,
             20.0,
-            "I Joist (Flush)",
-            &[["J1", "XJ 40", "2.5", "16", "", "300", "14-0-0"], ["J2", "XJ 80", "3.5", "16", "2", "40", "18-6-8"]],
+            "Floor I-Joists",
+            &[["JA1", "XJ 40", "2.5", "16", "", "300", "14-0-0"], ["JA2", "XJ 80", "3.5", "16", "2", "40", "18-6-8"]],
         );
-        table(&mut d, 20.0, 19.0, "Rim Board", &[["R1", "RIM 1 1/4", "1.25", "16", "", "30", "16-0-0"]]);
-        table(&mut d, 20.0, 18.4, "Column", &[["C1", "GLULAM COLUMN", "5.25", "5.25", "", "4", "9-0-0"]]);
+        table(&mut d, 20.0, 19.0, "Rim Board", &[["RB1", "RIM 1 1/4", "1.25", "16", "", "30", "16-0-0"]]);
+        table(&mut d, 20.0, 18.4, "Column", &[["PC1", "GLULAM COLUMN", "5.25", "5.25", "", "4", "9-0-0"]]);
         let texts = sheet_facts::texts(&d);
         let (rows, used) = table_rows(&texts);
         let got: Vec<(&str, &str, f64, f64)> = rows.iter().map(|r| (r.label.as_str(), r.kind.as_str(), r.drawn_in(), r.pcs.unwrap_or(0.0))).collect();
-        assert_eq!(got, vec![("J1", "joist", 2.5, 300.0), ("J2", "joist", 7.0, 40.0), ("R1", "rim", 1.25, 30.0), ("C1", "column", 5.25, 4.0)]);
+        assert_eq!(got, vec![("JA1", "joist", 2.5, 300.0), ("JA2", "joist", 7.0, 40.0), ("RB1", "rim", 1.25, 30.0), ("PC1", "column", 5.25, 4.0)]);
         assert!((rows.get(1).and_then(|r| r.length_ft).unwrap_or(0.0) - (18.5 + 8.0 / 16.0 / 12.0)).abs() < 1e-9);
         assert!(used.iter().all(|u| *u), "every text is the table's");
     }
@@ -851,8 +926,14 @@ mod tests {
     #[test]
     fn bars_take_their_colour_s_labels_blocking_the_short_ones_and_the_scale_from_the_note() {
         let mut d = Drawing::new_imperial();
-        table(&mut d, 20.0, 20.0, "I Joist", &[["J1", "XJ 40", "2.5", "16", "", "10", "14-0-0"], ["J2", "XJ 80", "3.5", "16", "2", "4", "14-0-0"]]);
-        table(&mut d, 20.0, 19.2, "Blocking", &[["B1", "XJ 40", "2.5", "16", "", "", "Varies"]]);
+        table(
+            &mut d,
+            20.0,
+            20.0,
+            "I-Joists",
+            &[["JA1", "XJ 40", "2.5", "16", "", "10", "14-0-0"], ["JA2", "XJ 80", "3.5", "16", "2", "4", "14-0-0"]],
+        );
+        table(&mut d, 20.0, 19.2, "Blocking", &[["BK1", "XJ 40", "2.5", "16", "", "", "Varies"]]);
         text(&mut d, [1.0, 9.0], "Scale 1/8 inch : 1 ft.", 0.09, 0.0);
         text(&mut d, [1.0, 9.5], "2ND FLOOR FRAMING", 0.27, 0.0);
         // Ten 12.5 ft joists at 24" (1/8" scale: 1.5625" long, 0.25" apart, 2.5" = 0.026").
@@ -869,16 +950,16 @@ mod tests {
             let y = 5.125 + 0.25 * i as f64;
             bar(&mut d, 3, [2.8, y - 0.11], [2.8, y + 0.11], 2.5 / 96.0);
         }
-        text(&mut d, [2.6, 5.3], "J1- 10 @ 24\"", 0.045, 0.0);
-        text(&mut d, [2.82, 5.6], "B1", 0.045, std::f64::consts::FRAC_PI_2);
-        text(&mut d, [2.6, 8.05], "J2- 2 @ 24\"", 0.045, 0.0);
+        text(&mut d, [2.6, 5.3], "JA1- 10 @ 24\"", 0.045, 0.0);
+        text(&mut d, [2.82, 5.6], "BK1", 0.045, std::f64::consts::FRAC_PI_2);
+        text(&mut d, [2.6, 8.05], "JA2- 2 @ 24\"", 0.045, 0.0);
         // A wall under the framing in grey, unlabelled.
         bar(&mut d, 8, [2.0, 4.8], [3.5625, 4.8], 5.5 / 96.0);
         let l = read_page(&d, "submittal Sample Layout p.3").expect("a layout");
         assert!((l.per_ft - 0.125).abs() < 1e-9 && l.scale_from.contains("scale note"), "{}", l.scale_from);
         assert_eq!(l.levels, vec!["2".to_string()]);
         let count = |lab: &str| l.members.iter().filter(|m| m.label == lab).count();
-        assert_eq!((count("J1"), count("J2"), count("B1")), (10, 2, 3), "{:?}", l.members);
+        assert_eq!((count("JA1"), count("JA2"), count("BK1")), (10, 2, 3), "{:?}", l.members);
         assert_eq!(l.unlabelled, 1, "the wall");
         // Round trip.
         assert_eq!(Layout::from_json(&l.to_json()).map(|x| x.members.len()), Some(15));
@@ -887,12 +968,12 @@ mod tests {
     #[test]
     fn with_no_scale_note_the_widths_give_the_usual_scale() {
         let mut d = Drawing::new_imperial();
-        table(&mut d, 20.0, 20.0, "I Joist", &[["J1", "XJ 40", "2.5", "16", "", "6", "14-0-0"]]);
+        table(&mut d, 20.0, 20.0, "I-Joists", &[["JA1", "XJ 40", "2.5", "16", "", "6", "14-0-0"]]);
         for i in 0..6 {
             let y = 5.0 + 0.5 * i as f64;
             bar(&mut d, 3, [2.0, y], [5.125, y], 2.5 / 48.0 * 1.04);
         }
-        text(&mut d, [3.0, 5.2], "J1- 6 @ 24\"", 0.06, 0.0);
+        text(&mut d, [3.0, 5.2], "JA1- 6 @ 24\"", 0.06, 0.0);
         let l = read_page(&d, "x").expect("layout");
         assert!((l.per_ft - 0.25).abs() < 1e-9, "1/4\" scale: {} ({})", l.per_ft, l.scale_from);
     }
@@ -904,9 +985,29 @@ mod tests {
             let y = 5.0 + 0.5 * i as f64;
             bar(&mut d, 3, [2.0, y], [5.0, y], 0.05);
         }
-        text(&mut d, [3.0, 5.2], "J1- 6 @ 24\"", 0.06, 0.0);
+        text(&mut d, [3.0, 5.2], "JA1- 6 @ 24\"", 0.06, 0.0);
         assert!(read_page(&d, "x").is_none());
-        assert_eq!(layout_pages("--- page 1 of 2 ---\nCOVER\n--- page 2 of 2 ---\nJ1- 6 @ 24\" J1- 4 @ 24\"\nJ2- 3 @ 16\"\n"), vec![2]);
+        assert_eq!(layout_pages("--- page 1 of 2 ---\nCOVER\n--- page 2 of 2 ---\nJ1- 6 @ 24\" JA1- 4 @ 24\"\nJ2- 3 @ 16\"\n"), vec![2]);
+    }
+
+    #[test]
+    fn notes_beside_the_table_at_its_rows_heights_are_not_its_cells() {
+        let mut d = Drawing::new_imperial();
+        table(
+            &mut d,
+            20.0,
+            20.0,
+            "Floor I-Joists",
+            &[["JA1", "XJ 40", "2.5", "16", "", "300", "14-0-0"], ["JA2", "XJ 80", "3.5", "16", "2", "40", "18-0-0"]],
+        );
+        // General notes far to the left, some lines at the table's rows, some between them.
+        for i in 0..8 {
+            text(&mut d, [1.0, 20.0 - 0.065 * i as f64], "Glue and nail the floor sheathing to the joists.", 0.07, 0.0);
+        }
+        let (rows, used) = table_rows(&sheet_facts::texts(&d));
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), vec!["JA1", "JA2"], "{rows:?}");
+        assert_eq!(rows.first().map(|r| (r.description.as_str(), r.section.as_str())), Some(("XJ 40", "Floor I-Joists")));
+        assert_eq!(used.iter().filter(|u| !**u).count(), 8, "the notes are not the table's");
     }
 
     #[test]
