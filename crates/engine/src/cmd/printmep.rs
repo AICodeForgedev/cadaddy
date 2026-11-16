@@ -162,7 +162,8 @@ pub(crate) struct SheetRef {
 }
 
 impl SheetRef {
-    fn is_plan(&self) -> bool {
+    /// Whether the sheet is a plan (a floor plan or an enlarged one).
+    pub fn is_plan(&self) -> bool {
         matches!(self.kind.as_str(), "plan" | "enlarged_plan")
     }
     /// Whether model elements are read off this sheet: a plan on a building level. A plan of no
