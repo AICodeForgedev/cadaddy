@@ -107,11 +107,18 @@ pub(crate) fn is_calculation_table(t: &GridTable, calc_sheet: bool) -> bool {
 /// no voltage ([`voltage_shaped`]: `MVOLT`, `120V`).
 fn mark_shaped(v: &str) -> bool {
     let v = v.trim();
-    !v.is_empty() && v.len() <= MAX_MARK && !v.contains(' ') && v.chars().any(|c| c.is_ascii_alphabetic()) && !voltage_shaped(v)
+    !v.is_empty() && mark_len(v) <= MAX_MARK && !v.contains(' ') && v.chars().any(|c| c.is_ascii_alphabetic()) && !voltage_shaped(v)
 }
 
-/// A type mark's most letters.
+/// A type mark's most letters (the parentheses it may be printed in aside).
 const MAX_MARK: usize = 6;
+
+/// A mark's letters, the parentheses round it aside: `(GS-2A)` has five
+/// (fix-fixture-schedule-id-header-staggered).
+fn mark_len(v: &str) -> usize {
+    let v = v.trim();
+    v.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(v).len()
+}
 
 /// Whether a cell is a voltage, never a type mark: a voltage word (`schedules.voltage_words`:
 /// `MVOLT`, `UNV`), or a number or a pair of them (`120`, `120/277`, `347-480`) with a volt unit
@@ -195,7 +202,7 @@ pub(crate) fn fixture_types(t: &GridTable, plan_tags: &BTreeSet<String>) -> (Vec
         // A type is short (`A`, `F1`, `XA`, or numbered under a key heading); a note row's text
         // isn't, nor is a voltage.
         let numbered = keyed && (1..=MAX_NUMBERED_MARK).contains(&tg.len()) && tg.chars().all(|c| c.is_ascii_digit());
-        if tg.is_empty() || tg.len() > MAX_MARK || tg.contains(' ') || (voltage_shaped(tg) && !numbered) {
+        if tg.is_empty() || mark_len(tg) > MAX_MARK || tg.contains(' ') || (voltage_shaped(tg) && !numbered) {
             continue;
         }
         let lamp_text = t.cell(r, lamp).to_string();
@@ -546,6 +553,20 @@ mod tests {
         text("BACKUP AS SHOWN ON PLANS.", 11.013, 14.748, 0.094, 0.0);
         text("RED LETTERS, BLACK HOUSING,", 9.255, 14.238, 0.094, 0.0);
         text("CEILING/BACK MOUNTING", 11.437, 14.092, 0.094, 0.0);
+        // A mark of five letters in its parentheses, its row three lines tall.
+        for (v, x, y) in [
+            ("(QG-2A)", 8.533, 13.902),
+            ("2x2 LED RECESSED LENSED TROFFER, ACRYLIC LENS, FLUSH", 9.413, 13.902),
+            ("3500K", 15.495, 13.902),
+            ("120/277", 16.147, 13.902),
+            ("28", 17.043, 13.902),
+            ("MATCH", 17.618, 13.902),
+            ("MAKER ONE (PNX 2X2 35K)", 19.550, 13.902),
+            ("STEEL DOOR; MAXIMUM 3-1/4\" DEPTH", 9.300, 13.755),
+            ("CEILING", 17.588, 13.755),
+        ] {
+            text(v, x, y, 0.094, 0.0);
+        }
         let mut line = |a: (f64, f64), b: (f64, f64)| {
             let l = Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) };
             d.add(&Space::Model, Common::default(), EntityKind::Line(l)).ok();
@@ -561,7 +582,7 @@ mod tests {
         line((18.720, 16.690), (29.370, 16.690));
         line((29.370, 16.875), (29.370, 10.005));
         let cols = [8.367, 9.178, 15.352, 16.018, 16.752, 17.483, 18.217, 18.720, 23.057, 26.178, 29.370];
-        let rules = [16.875, 16.690, 15.690, 15.358, 15.027, 14.697, 14.517, 14.033];
+        let rules = [16.875, 16.690, 15.690, 15.358, 15.027, 14.697, 14.517, 14.033, 13.551];
         for w in rules.windows(2) {
             for x in cols.iter().skip(1).take(cols.len() - 2) {
                 // (the OPTION columns are split from the group heading's rule down)
@@ -583,14 +604,15 @@ mod tests {
     /// legend: its types are its `ID` column's marks (none of the legend's codes), each with its
     /// row's description (wrapped lines joined), its voltage from the heading turned on its side
     /// and its maker from the OPTION column under the group heading; its `MATCH` / `CEILING`
-    /// finish one cell. Either way the sideways headings read.
+    /// finish one cell; a mark of five letters in parentheses (`(QG-2A)`) is a type. Either way
+    /// the sideways headings read.
     #[test]
     fn a_schedule_under_a_legend_is_read_by_its_id_column_and_sideways_headings() {
         for turned in [std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2] {
             let page = legend_over_schedule(turned);
             let (types, _) = super::super::guided::fixture_schedule(&[("EL-9".to_string(), page.clone())], &|_| true, &BTreeSet::new());
             let tags: Vec<&str> = types.iter().map(|t| t.tag.as_str()).collect();
-            assert_eq!(tags, ["(QA-1)", "(QB-1)", "(QB-2)", "(QB-3)", "(QX-1)"], "{turned}: {types:#?}");
+            assert_eq!(tags, ["(QA-1)", "(QB-1)", "(QB-2)", "(QB-3)", "(QX-1)", "(QG-2A)"], "{turned}: {types:#?}");
             let b1 = &types[1];
             assert_eq!(b1.description, "LED DOWNLIGHT, 0-10V DIMMING; PROVIDE WITH EMERGENCY BATTERY BACKUP AS SHOWN ON PLANS.", "{turned}");
             assert_eq!((b1.voltage.as_str(), b1.manufacturer.as_str()), ("120/277", "MAKER ONE (DLX6 30/10)"), "{turned}: {b1:#?}");
@@ -917,10 +939,12 @@ mod tests {
             assert!(voltage_shaped(v), "{v}");
             assert!(!mark_shaped(v), "{v}");
         }
-        for v in ["A", "AE", "F1", "V1", "XA", "S2", "LED"] {
+        for v in ["A", "AE", "F1", "V1", "XA", "S2", "LED", "(QG-2A)"] {
             assert!(!voltage_shaped(v), "{v}");
             assert!(mark_shaped(v), "{v}");
         }
+        // (the parentheses round a mark aside, its letters still count)
+        assert!(!mark_shaped("(LONGMARK)") && !mark_shaped("QG-2AB1"));
     }
 
     /// The plans' tags check the column: when the first type column's cells are on no plan and
