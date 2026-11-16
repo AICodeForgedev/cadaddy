@@ -162,16 +162,29 @@ fn every_system_and_equipment_takes_a_palette_colour_never_grey() {
     let r = Rules::defaults();
     let palette: BTreeSet<[u8; 3]> = r.systems_palette.iter().map(|p| p.rgb).chain([r.systems_other_rgb]).collect();
     assert!(palette.iter().all(|c| !grey(*c)), "the palette has no grey");
-    let mut equipment = 0;
+    // Branch work (Q6695) is its palette colour tinted towards white, drawn see-through by a
+    // material of its own; everything else solid in its palette colour.
+    let tint = r.systems_tint["branch"];
+    let pale: BTreeSet<[u8; 3]> = palette.iter().map(|c| c.map(|x| (f64::from(x) + (255.0 - f64::from(x)) * tint).round() as u8)).collect();
+    let (mut equipment, mut branch) = (0, 0);
     for e in d.model.iter().filter(|e| made_as(e).as_deref() == Some("mep")) {
         let c = rgb(&e.common.color).unwrap_or_else(|| panic!("{} has no colour of its own", label(e)));
-        assert!(palette.contains(&c), "{} is {c:?}, not a palette colour", label(e));
-        assert!(e.common.material.as_deref().is_none_or(str::is_empty), "{} keeps a material: {:?}", label(e), e.common.material);
+        let material = e.common.material.as_deref().filter(|m| !m.is_empty());
+        match material {
+            None => assert!(palette.contains(&c), "{} is {c:?}, not a palette colour", label(e)),
+            Some(m) => {
+                assert!(m.starts_with(bimviews::SYSTEM_MATERIAL), "{} keeps a material: {m}", label(e));
+                assert!(pale.contains(&c), "{} is {c:?}, not a pale palette colour", label(e));
+                branch += 1;
+            }
+        }
         if bimlook::made_tag(e, "kind") == Some("equipment") {
+            assert_eq!(material, None, "{}: equipment solid", label(e));
             equipment += 1;
         }
     }
     assert!(equipment >= 20, "{equipment}");
+    assert!(branch > 0, "branch ducts see-through");
     // Equipment takes its system's colour: the switchboard electrical power's, the DOAS the
     // mechanical equipment's, the fire pump fire protection's.
     let color_of = |tag: &str| {

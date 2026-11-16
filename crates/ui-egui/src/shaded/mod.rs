@@ -1415,7 +1415,8 @@ impl Gpu {
             clear_pipeline: pipeline("shaded_glass", "vs_tri", "fs_tri", &vb, wgpu::PrimitiveTopology::TriangleList, false, alpha),
             tri_x_pipeline: pipeline("shaded_tris_x", "vs_tri_x", "fs_tri", &vb_x, wgpu::PrimitiveTopology::TriangleList, true, None),
             clear_x_pipeline: pipeline("shaded_glass_x", "vs_tri_x", "fs_tri", &vb_x, wgpu::PrimitiveTopology::TriangleList, false, alpha),
-            line_pipeline: pipeline("shaded_lines", "vs_line", "fs_line", &vb_line, wgpu::PrimitiveTopology::LineList, false, None),
+            // Blended: a see-through run's edges (Q6695) carry their opacity; every other line is solid.
+            line_pipeline: pipeline("shaded_lines", "vs_line", "fs_line", &vb_line, wgpu::PrimitiveTopology::LineList, false, alpha),
             bg_pipeline,
             shadow_pipeline,
             depth_pipeline,
@@ -2289,6 +2290,19 @@ pub fn line_copies(weight: u8) -> &'static [u8] {
     ALL.get(..n).unwrap_or(&ALL)
 }
 
+/// The steps of a line's opacity in its corners' alpha (Q6695): a corner's alpha is
+/// `255 − (nudge + 9 × step)`, the nudge 0 … 8 ([`line_copies`]) and the step 0 (solid) …
+/// [`LINE_OPACITY_STEPS`] (clear); the shader draws it at `1 − step / LINE_OPACITY_STEPS`.
+pub const LINE_OPACITY_STEPS: u32 = 27;
+
+/// A line corner's alpha for nudge code `nudge` (a [`line_copies`] alpha) at opacity `alpha`
+/// (0 … 255).
+pub fn line_alpha_code(nudge: u8, alpha: u8) -> u8 {
+    let code = u32::from(255 - nudge.max(247));
+    let step = ((255 - u32::from(alpha)) * LINE_OPACITY_STEPS + 127) / 255;
+    u8::try_from(255 - (code + 9 * step.min(LINE_OPACITY_STEPS))).unwrap_or(255)
+}
+
 /// One buffer being packed: its vertices (and their second stream), welded, and the 16- and
 /// 32-bit indices that draw them.
 #[derive(Default)]
@@ -2510,7 +2524,8 @@ impl Pack {
             }
         }
         for l in lines.iter().filter(|l| !l.edge || edges) {
-            let own = how.own_edges && l.edge && !l.faint;
+            // A see-through run (its object's own transparency, Q6695) keeps its colour too.
+            let own = how.own_edges && l.edge && (!l.faint || l.alpha < 255);
             let c = match (l.edge && style == VisualStyle::ShadedEdges, l.faint) {
                 _ if own => l.color,
                 (true, true) => cadaddy_render::shade::faint_ink(dark, bg),
@@ -2518,9 +2533,11 @@ impl Pack {
                 _ => l.color,
             };
             let copies: &[u8] = if own { line_copies(l.weight) } else { &[255] };
+            let alpha = if own { l.alpha } else { 255 };
             for a in copies {
-                ends.corner(&mut self.lines, seen_lines, &line_bytes_a(rel(l.a), c, *a), &[], weld);
-                ends.corner(&mut self.lines, seen_lines, &line_bytes_a(rel(l.b), c, *a), &[], weld);
+                let a = line_alpha_code(*a, alpha);
+                ends.corner(&mut self.lines, seen_lines, &line_bytes_a(rel(l.a), c, a), &[], weld);
+                ends.corner(&mut self.lines, seen_lines, &line_bytes_a(rel(l.b), c, a), &[], weld);
             }
         }
         let relative = self.relative;
@@ -3267,7 +3284,8 @@ mod tests {
         let red = Rgb(200, 30, 20);
         let mut sc = Scene::default();
         let corners = [p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(0.0, 1.0, 0.0)];
-        sc.lines = (0..4).map(|i| Line3 { a: corners[i], b: corners[(i + 1) % 4], color: red, edge: true, faint: i == 3, weight: 0 }).collect();
+        sc.lines =
+            (0..4).map(|i| Line3 { a: corners[i], b: corners[(i + 1) % 4], color: red, edge: true, faint: i == 3, weight: 0, alpha: 255 }).collect();
         let pack_with = |own_edges: bool| {
             let how = Packing { style: VisualStyle::ShadedEdges, bg: Rgb(255, 255, 255), physical: false, layers: 0, extra: false, own_edges };
             let mut pack = Pack::new(true, false);
@@ -3300,7 +3318,7 @@ mod tests {
         let red = Rgb(200, 30, 20);
         let copies_of = |weight: u8| {
             let mut sc = Scene::default();
-            sc.lines = vec![Line3 { a: p(0.0, 0.0, 0.0), b: p(1.0, 0.0, 0.0), color: red, edge: true, faint: false, weight }];
+            sc.lines = vec![Line3 { a: p(0.0, 0.0, 0.0), b: p(1.0, 0.0, 0.0), color: red, edge: true, faint: false, weight, alpha: 255 }];
             let how = Packing { style: VisualStyle::ShadedEdges, bg: Rgb(255, 255, 255), physical: false, layers: 0, extra: false, own_edges: true };
             let mut pack = Pack::new(true, false);
             pack.emit(&how, &mut Materials::default(), &sc, 0, 0..0, 0..1, Vec3::ZERO);
@@ -3316,6 +3334,44 @@ mod tests {
         assert_eq!(copies_of(12).len(), 5, "3 px");
         assert_eq!(copies_of(255).len(), 9, "the widest");
         assert_eq!(line_copies(16), &[255, LINE_NUDGE_RIGHT, LINE_NUDGE_UP, LINE_NUDGE_LEFT, LINE_NUDGE_DOWN, LINE_NUDGE_RIGHT2, LINE_NUDGE_UP2]);
+    }
+
+    /// A see-through run's edges (Q6695: its object's own transparency, which also gives its
+    /// faces a see-through material, so its edges come as faint) keep their own colour in the
+    /// Systems view and carry their opacity beside each copy's nudge; solid lines and the
+    /// other styles are unchanged.
+    #[test]
+    fn see_through_runs_carry_their_opacity_in_their_own_colour() {
+        use super::*;
+        use cadaddy_render::shade::Line3;
+        let p = Vec3::new;
+        let red = Rgb(200, 30, 20);
+        let corners_of = |faint: bool, alpha: u8, own_edges: bool| {
+            let mut sc = Scene::default();
+            sc.lines = vec![Line3 { a: p(0.0, 0.0, 0.0), b: p(1.0, 0.0, 0.0), color: red, edge: true, faint, weight: 4, alpha }];
+            let how = Packing { style: VisualStyle::ShadedEdges, bg: Rgb(255, 255, 255), physical: false, layers: 0, extra: false, own_edges };
+            let mut pack = Pack::new(true, false);
+            pack.emit(&how, &mut Materials::default(), &sc, 0, 0..0, 0..1, Vec3::ZERO);
+            let v = LINE_VERTEX_SIZE as usize;
+            pack.lines.verts.chunks(v).filter_map(|c| c.get(12..16).map(|x| [x[0], x[1], x[2], x[3]])).collect::<Vec<_>>()
+        };
+        let clear = corners_of(true, 89, true);
+        assert!(!clear.is_empty() && clear.iter().all(|c| c[..3] == [red.0, red.1, red.2]), "its own colour: {clear:?}");
+        let step = (255 - u32::from(clear[0][3])) / 9;
+        assert_eq!(step, 18, "35 % opaque: 18 of 27 steps clear");
+        assert!(corners_of(false, 255, true).iter().all(|c| c[3] == 255), "a solid run as before");
+        assert!(corners_of(true, 255, true).iter().all(|c| c[..3] != [red.0, red.1, red.2]), "a ghost's edge stays faint ink");
+        assert!(corners_of(true, 89, false).iter().all(|c| c[3] == 255), "other styles draw lines solid");
+        // Every nudge keeps its code under every opacity.
+        for nudge in 247..=255u8 {
+            for alpha in [26u8, 89, 128, 254, 255] {
+                let a = line_alpha_code(nudge, alpha);
+                let raw = 255 - u32::from(a);
+                assert_eq!(raw % 9, u32::from(255 - nudge), "nudge {nudge} at {alpha}");
+                let opacity = 1.0 - f64::from((raw / 9).min(LINE_OPACITY_STEPS)) / f64::from(LINE_OPACITY_STEPS);
+                assert!((opacity - f64::from(alpha) / 255.0).abs() < 0.03, "{nudge} {alpha}: {opacity}");
+            }
+        }
     }
 
     /// Corners weld only when every value is the same: a flat quad's two triangles share their
@@ -3337,7 +3393,8 @@ mod tests {
             Tri::plain([p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(2.0, 0.5, 1.0)], red),
         ];
         let corners = [p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(0.0, 1.0, 0.0)];
-        sc.lines = (0..4).map(|i| Line3 { a: corners[i], b: corners[(i + 1) % 4], color: red, edge: false, faint: false, weight: 0 }).collect();
+        sc.lines =
+            (0..4).map(|i| Line3 { a: corners[i], b: corners[(i + 1) % 4], color: red, edge: false, faint: false, weight: 0, alpha: 255 }).collect();
         let how = Packing { style: VisualStyle::Shaded, bg: Rgb(255, 255, 255), physical: false, layers: 0, extra: false, own_edges: false };
         let mut mats = Materials::default();
         let mut pack = Pack::new(true, true);

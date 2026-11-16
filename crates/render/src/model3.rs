@@ -855,10 +855,11 @@ fn build_impl(
                 continue;
             }
             let Some((a, b)) = run_line(&el.bounds) else { continue };
-            let (color, weight) =
-                store.get(el.handle).map_or((Rgb(160, 160, 160), 0), |e| (own_rgb(e), crate::bimview::weight_of(e.common.lineweight)));
+            let (color, weight, alpha) = store.get(el.handle).map_or((Rgb(160, 160, 160), 0, 255), |e| {
+                (own_rgb(e), crate::bimview::weight_of(e.common.lineweight), crate::bimview::alpha_of(e.common.transparency))
+            });
             base.owner_now = el.handle;
-            crate::shade::push_line(&mut base, Line3 { a, b, color, edge: false, faint: false, weight });
+            crate::shade::push_line(&mut base, Line3 { a, b, color, edge: false, faint: false, weight, alpha });
             if line_show.len() < base.lines.len() {
                 line_show.push(Show { from, to: below });
                 runs += 1;
