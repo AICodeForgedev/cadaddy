@@ -51182,9 +51182,9 @@ mod tests {
     }
 
     /// fix-lv-plan-devices-not-read: a set numbers its low-voltage sheets in the landscape series:
-    /// `L-1 LOW VOLTAGE NOTES` (its legend: CAMERA with its keyed lines `C =` ceiling dome, `W =`
+    /// `QL-1 LOW VOLTAGE LEGEND AND NOTES` (its legend: CAMERA with its keyed lines `C =` ceiling dome, `W =`
     /// wall dome 8' to 10' AFF, `W/B=` exterior bullet 12' to 18' from the ground; CARD READER `CR`;
-    /// DOOR POWER SUPPLY `PS`) and `L-2 LOW VOLTAGE PLANS - FIRST AND SECOND FLOOR` (two floor
+    /// DOOR POWER SUPPLY `PS`) and `QL-2 LOW VOLTAGE PLAN - LEVELS 1 & 2` (two floor
     /// views). On each view two of each mark and two data outlets marked `2D`. Filed as the
     /// low-voltage trade's by their titles (the classifier's rule), each mark is a device of its
     /// legend row on its view's floor: the cameras of their keyed lines with the row's mounting,
@@ -51196,7 +51196,7 @@ mod tests {
             let mut s = crate::Session::new();
             let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
             let discipline = |title: &str| if classified { cadaddy_mepfix::printset::title_trade_discipline("L", title) } else { "L".to_string() };
-            let (notes, plans) = ("LOW VOLTAGE NOTES", "LOW VOLTAGE PLANS - FIRST AND SECOND FLOOR");
+            let (notes, plans) = ("LOW VOLTAGE LEGEND AND NOTES", "LOW VOLTAGE PLAN - LEVELS 1 & 2");
             job.sheets = Some(json!({"sheets": [
                 {"number": "QL-1", "title": notes, "discipline": discipline(notes), "type": "general"},
                 {"number": "QL-2", "title": plans, "discipline": discipline(plans), "type": "plan", "level": "1"}
@@ -51219,8 +51219,8 @@ mod tests {
                 ("ONE DROP RUN TO THE HEAD END. DOME CAMERA WALL", 172.0, 831.0, h),
                 ("MOUNTED 8' TO 10' AFF. PROVIDE A RECESSED BOX.", 172.0, 824.0, h),
                 ("W/B=", 150.0, 817.0, h),
-                ("EXTERIOR MOUNTED BULLET CAMERA MOUNTED AT 12' TO18'", 172.0, 817.0, h),
-                ("FROM GROUND LEVEL.", 172.0, 810.0, h),
+                ("EXTERIOR BULLET CAMERA, MOUNTED 12' TO18'", 172.0, 817.0, h),
+                ("ABOVE GRADE.", 172.0, 810.0, h),
                 ("WIRELESS ACCESS POINT", 140.0, 800.0, h),
                 ("CR", 104.0, 790.0, h),
                 ("CARD READER", 140.0, 790.0, h),
@@ -51231,7 +51231,7 @@ mod tests {
             let mid = s.doc().map_or(0, |d| d.handseed);
             job.sheet_spans.push(SheetSpan { sheet: "QL-1".into(), lo, hi: mid });
             // The plan sheet: its two floor views side by side, each with two of every mark.
-            let titles = [("LOW VOLTAGE - 1ST FLOOR", 1000.0), ("LOW VOLTAGE - 2ND FLOOR", 1500.0)];
+            let titles = [("LEVEL 1 - LOW VOLTAGE", 1000.0), ("LEVEL 2 - LOW VOLTAGE", 1500.0)];
             let texts: Vec<(&str, f64, f64, f64)> = titles.iter().map(|(t, x)| (*t, x + 100.0, 120.0, 8.0)).collect();
             let mut marks: Vec<(&str, f64, f64)> = Vec::new();
             for (_, x) in titles {
