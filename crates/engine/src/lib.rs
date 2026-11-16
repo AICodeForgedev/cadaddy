@@ -55,6 +55,7 @@ pub mod sysvars;
 pub mod ucs;
 pub mod undoctl;
 pub mod units;
+mod viewstate;
 pub mod workflows;
 pub mod writefile;
 
@@ -498,6 +499,18 @@ impl DocState {
     /// saved into its block.
     pub fn is_dirty(&self) -> bool {
         !Arc::ptr_eq(self.drawing(), &self.saved) || self.block_unsaved()
+    }
+    /// After the drawing went from `before` to the one now held: when `before` was the drawing as
+    /// saved and only how the model is looked at changed ([`viewstate`]), the new drawing is the
+    /// saved one (Q6575). Never in the Block Editor (its drawing is the block's).
+    fn keep_saved_through_view_change(&mut self, before: &Arc<Drawing>) {
+        if self.block_edit.is_none()
+            && Arc::ptr_eq(&self.saved, before)
+            && !Arc::ptr_eq(before, &self.doc)
+            && viewstate::only_view_differs(before, &self.doc)
+        {
+            self.saved = Arc::clone(&self.doc);
+        }
     }
     /// After undo/redo replaced the drawing (`before` is the one shown until then): if the current
     /// layout no longer exists, follow it to its other name when it was renamed (same tab order,
@@ -2713,18 +2726,23 @@ impl Session {
     /// for everything around it: the passes after a command (constraints, associativity, groups)
     /// are as able to panic as the command, and a panic there restores the drawing the same way.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
-        let before = self.state().ok().map(|s| (s.doc.clone(), s.selection.clone(), s.uid));
+        // The build records go back with the drawing (Q6464): a build the dead command made is
+        // gone with it, and is not settled by the next command.
+        let before = self.state().ok().map(|s| (s.doc.clone(), s.selection.clone(), s.uid, s.model_records.clone()));
         let outer = self.journal.is_outer();
+        let depth = self.journal.depth();
         let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute_guarded(id, params))) {
             Ok(r) => r,
             Err(p) => {
                 let msg = crate::guard::message(&*p);
                 crash_report::record(self, id, &msg);
-                if let Some((doc, sel, uid)) = before
+                self.journal.unwind_to(depth);
+                if let Some((doc, sel, uid, records)) = before
                     && let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid)
                 {
                     st.doc = doc;
                     st.selection = sel;
+                    st.model_records = records;
                 }
                 Err(EngineError::Internal(id.into(), msg))
             }
@@ -2952,6 +2970,7 @@ impl Session {
             cmd::wallgen::update_model(self);
         }
         let before = self.state().ok().map(|s| (s.doc.clone(), s.selection.clone(), s.uid));
+        let records_before = self.state().ok().map(|s| s.model_records.clone());
         let look_before = self.state().ok().map(DocState::model_look);
         let editing = self.state().is_ok_and(|s| s.block_edit.is_some());
         let run = spec.run;
@@ -2962,12 +2981,16 @@ impl Session {
                 let msg =
                     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
                 crash_report::record(self, id, &msg);
-                // Restore the drawing as it was.
+                // Restore the drawing as it was, and its build records with it: a build the command
+                // made died with it (Q6464).
                 if let Some((doc, sel, uid)) = &before
                     && let Some(st) = self.docs.iter_mut().find(|d| d.uid == *uid)
                 {
                     st.doc = doc.clone();
                     st.selection = sel.clone();
+                    if let Some(records) = records_before {
+                        st.model_records = records;
+                    }
                 }
                 return Err(EngineError::Internal(id.into(), msg));
             }
@@ -3008,6 +3031,14 @@ impl Session {
             if Arc::ptr_eq(&st.saved, &copy) {
                 st.saved = Arc::clone(doc);
             }
+        }
+        // A change to how the model is looked at and nothing else (the BIM look kept in the
+        // drawing: Q6575) leaves a drawing with nothing unsaved with nothing unsaved, as zoom and
+        // pan do; it is written with the drawing at its next save.
+        if let Some((doc, _, uid)) = &before
+            && let Some(st) = self.docs.iter_mut().find(|d| d.uid == *uid)
+        {
+            st.keep_saved_through_view_change(doc);
         }
         let grouped = self.lisp_groups_undo() || self.one_undo_step > 0;
         if spec.undoable
@@ -3545,9 +3576,14 @@ impl Session {
             }
             Err(EngineError::Internal(id, m)) => {
                 self.multiple = None;
-                // Restore and end the command.
+                // Restore and end the command; a build it made died with it (Q6464). Not the one of
+                // a command a transparent one interrupted: that goes on.
+                let outermost = self.suspended.is_none();
                 if let Ok(st) = self.state_mut() {
                     st.doc = run.before.clone();
+                    if outermost {
+                        cmd::revise3d::drop_unsettled(st);
+                    }
                 }
                 self.echo(format!("Internal error in {id}: {m}"));
                 self.resume_suspended();
@@ -3599,9 +3635,13 @@ impl Session {
         if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.finish_guarded(run, cancelled))) {
             let msg = crate::guard::message(&*p);
             crash_report::record(self, &id, &msg);
+            let outermost = self.suspended.is_none();
             if let Ok(st) = self.state_mut() {
                 st.doc = before;
                 st.selection = selection;
+                if outermost {
+                    cmd::revise3d::drop_unsettled(st);
+                }
             }
             self.echo(format!("Internal error in {id}: {msg}"));
         }
@@ -4119,6 +4159,8 @@ impl Session {
             st.set_model_look(l);
         }
         st.doc = snap.doc;
+        // Stepping over a change to how the model is looked at keeps a saved drawing saved.
+        st.keep_saved_through_view_change(&cur.doc);
         st.follow_layout(&cur.doc);
         // Views aren't all part of the drawing's undo: the untiled twist record follows the
         // live model view again.
@@ -4137,6 +4179,8 @@ impl Session {
             st.set_model_look(l);
         }
         st.doc = snap.doc;
+        // Stepping over a change to how the model is looked at keeps a saved drawing saved.
+        st.keep_saved_through_view_change(&cur.doc);
         st.follow_layout(&cur.doc);
         // Views aren't all part of the drawing's undo: the untiled twist record follows the
         // live model view again.

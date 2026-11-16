@@ -20,6 +20,7 @@ use super::*;
 use crate::{Result, Session};
 
 mod doortags;
+mod freestanding;
 mod heads;
 mod outline;
 
@@ -2681,6 +2682,35 @@ fn edit_walls(sp: &cadaddy_walk3d::BuildingSpec, level: &str, pl: &mut PlanLevel
     notes.push(format!("{note}."));
 }
 
+/// The wall type mark of `marks` that names the wall `w`: along it, its centreline within the
+/// wall's thickness (or 6"), over at least half the shorter of the two (the most overlap).
+fn mark_of<'a>(marks: &[&'a cadaddy_walk3d::WallMark], w: &PlanWall, upf: f64) -> Option<&'a cadaddy_walk3d::WallMark> {
+    let len = w.a.dist(w.b);
+    if len.is_nan() || len <= 1e-9 {
+        return None;
+    }
+    let u = (w.b - w.a) * (1.0 / len);
+    marks
+        .iter()
+        .filter_map(|m| {
+            let (a, b) = (Vec2::new(m.a[0], m.a[1]), Vec2::new(m.b[0], m.b[1]));
+            let ml = a.dist(b);
+            if ml.is_nan() || ml <= 1e-9 || u.cross((b - a) * (1.0 / ml)).abs() > 0.05 {
+                return None;
+            }
+            // Across: the mark's centreline within the wall's thickness (or 6").
+            let off = u.perp().dot((a + b) * 0.5 - w.a).abs();
+            if off > (w.thickness / 2.0).max(6.0 * upf / 12.0) {
+                return None;
+            }
+            let (s0, s1) = (u.dot(a - w.a), u.dot(b - w.a));
+            let overlap = s0.max(s1).min(len) - s0.min(s1).max(0.0);
+            (overlap >= 0.5 * len.min(ml)).then_some((*m, overlap))
+        })
+        .max_by(|x, y| x.1.total_cmp(&y.1))
+        .map(|(m, _)| m)
+}
+
 /// Give each wall the spec's wall mark on its centreline (on this level, along it and within its
 /// thickness, overlapping most of the shorter): the mark's wall type, and its height when it has
 /// one (else its type's).
@@ -2690,32 +2720,11 @@ fn mark_walls(sp: &cadaddy_walk3d::BuildingSpec, level: &str, z0: f64, upf: f64,
         return;
     }
     for w in walls.iter_mut() {
-        let len = w.a.dist(w.b);
         // A wall an edit placed with its type keeps it: a mark beside it is the wall it moved.
-        if len <= 1e-9 || w.edit.is_some() && w.wall_type.is_some() {
+        if w.edit.is_some() && w.wall_type.is_some() {
             continue;
         }
-        let u = (w.b - w.a) * (1.0 / len);
-        let best = marks
-            .iter()
-            .filter_map(|m| {
-                let (a, b) = (Vec2::new(m.a[0], m.a[1]), Vec2::new(m.b[0], m.b[1]));
-                let ml = a.dist(b);
-                if ml.is_nan() || ml <= 1e-9 || u.cross((b - a) * (1.0 / ml)).abs() > 0.05 {
-                    return None;
-                }
-                // Across: the mark's centreline within the wall's thickness (or 6").
-                let off = u.perp().dot((a + b) * 0.5 - w.a).abs();
-                if off > (w.thickness / 2.0).max(6.0 * upf / 12.0) {
-                    return None;
-                }
-                let (s0, s1) = (u.dot(a - w.a), u.dot(b - w.a));
-                let overlap = s0.max(s1).min(len) - s0.min(s1).max(0.0);
-                (overlap >= 0.5 * len.min(ml)).then_some((*m, overlap))
-            })
-            .max_by(|x, y| x.1.total_cmp(&y.1))
-            .map(|(m, _)| m);
-        let Some(m) = best else { continue };
+        let Some(m) = mark_of(&marks, w, upf) else { continue };
         let Some(t) = sp.wall_types.iter().find(|t| t.name.eq_ignore_ascii_case(&m.wall_type)) else { continue };
         w.wall_type = Some(t.name.clone());
         if let Some(h) = m.height_ft.or(t.height_ft).filter(|h| h.is_finite() && *h > 0.0) {
@@ -3022,6 +3031,13 @@ fn plan_level_with(
     if joined > 0 {
         notes.push(format!("{}: {joined} block-long pieces of wall faces joined.", level.name));
     }
+    // A grid drawn over the floor (the reflected ceiling's on a plan printed with it, a tile
+    // pattern): its lines are no wall faces (Q6659).
+    let grid = super::perceive::geometry::drop_grid_lines(&mut segs, &lim, k);
+    if grid > 0 {
+        notes
+            .push(format!("{}: {grid} lines of a grid drawn over the floor (a ceiling grid, a floor pattern) not taken for wall faces.", level.name));
+    }
     // The rounded outlines left out stay in sight until the symbols are read: a tub's or a basin's
     // rounded inner outline is the symbol's, and its pairs with the symbol's outline show the
     // outline is one (left out, the outline's edge paired with the wall face beside it as a wall).
@@ -3198,6 +3214,8 @@ fn plan_level_with(
             notes.push(format!("{}: {} line pairs outside the building left out (grids, dimensions, border).", level.name, before - pl.walls.len()));
         }
     }
+    // The walls read from face pairs come first; single-line walls and jambs after.
+    let pair_walls = pl.walls.len();
     // The source of each wall: the line it was found on (the nearest wall-layer object).
     // (Each object's centre worked out once: per wall and comparison it was most of a big plan's build.)
     let centres: Vec<(Vec2, Handle)> = wall_ents.iter().map(|e| (cadaddy_doc::entity_bounds(d, e, 0).center(), e.handle)).collect();
@@ -3256,6 +3274,63 @@ fn plan_level_with(
     if jamb_count > 0 {
         notes.push(format!("{}: {jamb_count} short wall pieces between an opening and a crossing wall (jambs) built.", level.name));
     }
+    // Openings: each cuts the wall it lies in (found here: their doors hold the walls they hang in).
+    let mut ops = openings(d, &ents, &all_segs, k);
+    // Pieces standing free inside the building, no end meeting another wall, the outside or a
+    // door, small: the equipment, shelving or casework drawn there, no walls (Q6637).
+    let doors: Vec<Vec2> =
+        ops.iter().flat_map(|o| std::iter::once(o.at).chain(o.swing.iter().flat_map(|s| s.1))).chain(jambs.iter().copied()).collect();
+    let wc = super::wallcheck::rules();
+    let sizes = freestanding::Sizes {
+        max_side: wc.free_standing_max_ft * upf,
+        shell_clear: wc.free_standing_shell_clear_ft * upf,
+        room_min: wc.free_standing_room_min_ft * upf,
+        max_opening: oz.max_ft * upf,
+        corner_post: CORNER_POST_IN * k,
+        room_side: wc.min_room_side_ft * upf,
+        free_end_clear: wc.hung_free_end_clear_ft * upf,
+        k,
+    };
+    let (free, free_len) = freestanding::drop_free_standing(&mut pl.walls, pair_walls, &doors, &sizes);
+    if free > 0 {
+        notes.push(format!(
+            "{}: {free} wall pieces ({:.0} ft) standing free inside the building (no end meeting another wall, the outside or a door) not taken for walls: equipment, shelving or casework drawn there.",
+            level.name,
+            free_len / upf
+        ));
+    }
+    // Short pieces hung on one wall line, their other ends free in the room, and small outlines
+    // against a wall: the equipment, shelving or casework standing against it (Q6670). A wall
+    // type's thickness on the legend, a wall a type mark names, or one filled solid along its
+    // body (the poché a drafter gives a cut wall), stays.
+    let pair_walls = pair_walls.saturating_sub(free);
+    let typed: Vec<f64> = g
+        .spec
+        .iter()
+        .flat_map(|sp| sp.wall_types.iter())
+        .filter(|t| t.assembly.is_some() && t.thickness_in.is_finite() && t.thickness_in > 0.0)
+        .map(|t| t.thickness_in * k)
+        .collect();
+    let marks: Vec<&cadaddy_walk3d::WallMark> =
+        g.spec.iter().flat_map(|sp| sp.walls.iter()).filter(|m| m.level.eq_ignore_ascii_case(&level.name)).take(MAX_OBJECTS).collect();
+    let fills = fills(d, &ents);
+    let kept: Vec<bool> = pl
+        .walls
+        .iter()
+        .map(|w| {
+            typed.iter().any(|t| (w.thickness - t).abs() <= TYPE_THICKNESS_SLACK_IN * k)
+                || mark_of(&marks, w, upf).is_some()
+                || w.a.dist(w.b) < sizes.room_side && poched(w, &fills, k)
+        })
+        .collect();
+    let (hung, hung_len) = freestanding::drop_hung_on_walls(&mut pl.walls, pair_walls, &kept, &doors, &room_names(&ents), &sizes);
+    if hung > 0 {
+        notes.push(format!(
+            "{}: {hung} wall pieces ({:.0} ft) hung on one wall line inside a room (stubs with a free end, small outlines against a wall; no door, room name, wall type or poché) not taken for walls: equipment, shelving or casework standing against the wall.",
+            level.name,
+            hung_len / upf
+        ));
+    }
     // Walls the plans tag: their type, and the height its rule gives there. First the walls
     // the spec's wall edits move, delete or add (Q6613).
     if let Some(sp) = &g.spec {
@@ -3309,8 +3384,6 @@ fn plan_level_with(
     if corners > 0 {
         notes.push(format!("{}: {corners} corners where two walls stopped short (a corner post between them) closed.", level.name));
     }
-    // Openings: each cuts the wall it lies in.
-    let mut ops = openings(d, &ents, &all_segs, k);
 
     // A family's size and heights for the blocks it covers (sheet units above the floor).
     let mut fitted: HashMap<Handle, (Option<f64>, Option<f64>)> = HashMap::new();
@@ -5667,6 +5740,68 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
+/// The fills (solids, hatches, traces) among a level's objects: their extents.
+fn fills(d: &Drawing, ents: &[&Arc<Entity>]) -> Vec<(Vec2, Vec2)> {
+    ents.iter()
+        .filter(|e| matches!(e.kind, EntityKind::Hatch(_) | EntityKind::Solid(_) | EntityKind::Trace(_)))
+        .filter_map(|e| {
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            (!b.is_empty() && b.min.is_finite() && b.max.is_finite()).then_some((b.min, b.max))
+        })
+        .take(MAX_OBJECTS)
+        .collect()
+}
+
+/// Whether the wall `w` (running across or up the plan) is filled along its body: a fill no wider
+/// than the wall over its middle and at least half its length (the poché a drafter gives a cut
+/// wall; a floor's hatch spreads far wider).
+fn poched(w: &PlanWall, fills: &[(Vec2, Vec2)], k: f64) -> bool {
+    let d = w.b - w.a;
+    let across_x = d.x.abs() >= d.y.abs();
+    let len = d.len();
+    // Only walls along the plan's axes: a fill's extents say nothing of a slanted one.
+    if len <= 1e-9 || d.x.abs().min(d.y.abs()) > 0.05 * len {
+        return false;
+    }
+    let mid = w.a.mid(w.b);
+    let slack = 2.0 * k;
+    fills.iter().any(|(lo, hi)| {
+        let ((a0, a1), (c0, c1), m_along, m_across) =
+            if across_x { ((lo.x, hi.x), (lo.y, hi.y), mid.x, mid.y) } else { ((lo.y, hi.y), (lo.x, hi.x), mid.y, mid.x) };
+        let (w0, w1) = if across_x { (w.a.x.min(w.b.x), w.a.x.max(w.b.x)) } else { (w.a.y.min(w.b.y), w.a.y.max(w.b.y)) };
+        let along = a1.min(w1) - a0.max(w0);
+        (a0 - slack..=a1 + slack).contains(&m_along)
+            && (c0 - slack..=c1 + slack).contains(&m_across)
+            && c1 - c0 <= w.thickness + slack
+            && along >= 0.5 * len
+    })
+}
+
+/// A wall piece within this many inches of a legend wall type's thickness is of that type.
+const TYPE_THICKNESS_SLACK_IN: f64 = 0.5;
+
+/// The room names lettered on a level's plan (where each is): a text with letters, 2 to 40
+/// characters, at most four words, none of the marks a note or label carries (`/ : = " # % @ ;`).
+fn room_names(ents: &[&Arc<Entity>]) -> Vec<Vec2> {
+    ents.iter()
+        .filter_map(|e| {
+            let (text, at) = match &e.kind {
+                EntityKind::Text(t) => (t.value.clone(), t.justify_point()),
+                EntityKind::MText(t) => (cadaddy_fonts::plain_mtext(&t.contents), t.insert.xy()),
+                _ => return None,
+            };
+            let n = text.trim().chars().count();
+            let words = text.split_whitespace().count();
+            let named = (2..=40).contains(&n)
+                && words <= 4
+                && text.chars().filter(|c| c.is_alphabetic()).count() >= 2
+                && !text.contains(['/', ':', '=', '"', '#', '%', '@', ';']);
+            (named && at.is_finite()).then_some(at)
+        })
+        .take(MAX_OBJECTS)
+        .collect()
+}
+
 /// Two dimension strings side by side stand at least this far apart, inches.
 const DIMENSION_STRINGS_APART_IN: f64 = 10.0;
 
@@ -7309,6 +7444,352 @@ mod tests {
         assert!(walls[4].b.dist(Vec2::new(700.0, 0.0)) < 1e-9 && walls[5].a.dist(Vec2::new(706.0, 0.0)) < 1e-9);
     }
 
+    /// Q6637: a 40' × 30' building (6" walls; units inches), a partition across it with a door,
+    /// and a kitchen's equipment drawn on the plan in its east half: shelving units as closed
+    /// outlines 18" and 12" deep, an L of two units meeting at a corner, a row of three, a 6"
+    /// box drawn line by line, a prep table's outline 2' deep with its shelf's line inside. The
+    /// walls planned there, and the notes.
+    fn planned_kitchen() -> (Vec<PlanWall>, Vec<String>) {
+        let mut d = Drawing::new_imperial();
+        let mut add = |kind: EntityKind| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(h, kind);
+            e.common.layer = "A-WALL".into();
+            d.model.push(e);
+        };
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        let outline = |pts: &[(f64, f64)]| {
+            EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: pts
+                    .iter()
+                    .map(|&(x, y)| cadaddy_geom::PolyVertex { p: Vec2::new(x, y), bulge: 0.0, start_width: 0.0, end_width: 0.0 })
+                    .collect(),
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            })
+        };
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| outline(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+        // The shell: its outside and inside faces.
+        add(rect(0.0, 0.0, 480.0, 360.0));
+        add(rect(6.0, 6.0, 474.0, 354.0));
+        // The partition at x = 240, 4½" thick, broken for a 3' door hung at its lower piece's end.
+        for x in [237.75, 242.25] {
+            add(line((x, 6.0), (x, 150.0)));
+            add(line((x, 186.0), (x, 354.0)));
+        }
+        add(EntityKind::Arc(cadaddy_doc::Arc { center: Vec3::new(240.0, 150.0, 0.0), radius: 36.0, start: 0.0, end: std::f64::consts::FRAC_PI_2 }));
+        // The kitchen: shelving 18" x 4', an L of 12" units, a row of three 2' units.
+        add(rect(300.0, 90.0, 348.0, 108.0));
+        add(rect(300.0, 200.0, 360.0, 212.0));
+        add(rect(348.0, 150.0, 360.0, 200.0));
+        for x in [300.0, 330.0, 360.0] {
+            add(rect(x, 270.0, x + 24.0, 282.0));
+        }
+        // A 6" x 30" box drawn line by line.
+        for (a, b) in [((420.0, 60.0), (420.0, 90.0)), ((426.0, 60.0), (426.0, 90.0)), ((420.0, 60.0), (426.0, 60.0)), ((420.0, 90.0), (426.0, 90.0))]
+        {
+            add(line(a, b));
+        }
+        // A prep table 2' x 6' with its undershelf's line 10" in.
+        add(rect(380.0, 140.0, 452.0, 164.0));
+        add(line((380.0, 150.0), (452.0, 150.0)));
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
+        let mut notes = Vec::new();
+        let walls = plan_level(&d, &g, &level, 12.0, &mut notes).walls;
+        (walls, notes)
+    }
+
+    #[test]
+    fn a_kitchens_shelving_and_equipment_standing_free_are_no_walls() {
+        let (walls, notes) = planned_kitchen();
+        let listed = || walls.iter().map(|w| format!("{:?}-{:?} {:.1}", w.a, w.b, w.thickness)).collect::<Vec<_>>().join("; ");
+        let mid = |w: &PlanWall| w.a.mid(w.b);
+        // Nothing in the kitchen but the shell: the equipment is no wall.
+        let in_kitchen = walls.iter().filter(|w| {
+            let m = mid(w);
+            m.x > 260.0 && m.x < 465.0 && m.y > 20.0 && m.y < 340.0
+        });
+        assert_eq!(in_kitchen.count(), 0, "{}", listed());
+        // The shell's four walls and the partition's two pieces, its door's hinge holding them.
+        assert_eq!(walls.iter().filter(|w| (w.thickness - 6.0).abs() < 0.1 && w.a.dist(w.b) > 300.0).count(), 4, "{}", listed());
+        assert_eq!(walls.iter().filter(|w| (w.thickness - 4.5).abs() < 0.1 && (mid(w).x - 240.0).abs() < 1.0).count(), 2, "{}", listed());
+        assert_eq!(walls.len(), 6, "{}", listed());
+        assert!(notes.iter().any(|n| n.contains("standing free inside the building")), "{notes:?}");
+    }
+
+    /// Q6670: a 40' × 30' building (6" walls; units inches), a partition across it with a door.
+    /// In its east half a kitchen's equipment stands against the walls, each piece joined to one:
+    /// three 12" x 30" units off the north wall, a 12" block 34" out from the south wall, a 4' x
+    /// 5' box of 4" sides against the east wall, an 8" L off the partition and an 18" shelf along
+    /// the north wall's face. In its west half, a closet against the north wall (4½" walls, a door
+    /// in its front) and a 5' x 5' room against the west wall, its name lettered inside when
+    /// `named`. The walls planned there, and the notes.
+    fn planned_kitchen_against_walls(named: bool) -> (Vec<PlanWall>, Vec<String>) {
+        let mut d = Drawing::new_imperial();
+        let mut add = |kind: EntityKind| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(h, kind);
+            e.common.layer = "A-WALL".into();
+            d.model.push(e);
+        };
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        let outline = |pts: &[(f64, f64)]| {
+            EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: pts
+                    .iter()
+                    .map(|&(x, y)| cadaddy_geom::PolyVertex { p: Vec2::new(x, y), bulge: 0.0, start_width: 0.0, end_width: 0.0 })
+                    .collect(),
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            })
+        };
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| outline(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+        add(rect(0.0, 0.0, 480.0, 360.0));
+        add(rect(6.0, 6.0, 474.0, 354.0));
+        for x in [237.75, 242.25] {
+            add(line((x, 6.0), (x, 150.0)));
+            add(line((x, 186.0), (x, 354.0)));
+        }
+        add(EntityKind::Arc(cadaddy_doc::Arc { center: Vec3::new(240.0, 150.0, 0.0), radius: 36.0, start: 0.0, end: std::f64::consts::FRAC_PI_2 }));
+        // The kitchen: units off the north wall, a block off the south wall.
+        for x in [294.0, 324.0, 354.0] {
+            add(rect(x, 324.0, x + 12.0, 354.0));
+        }
+        add(rect(300.0, 6.0, 312.0, 40.0));
+        // A box of 4" sides, its back the east wall.
+        for (a, b) in [
+            ((474.0, 90.0), (430.0, 90.0)),
+            ((430.0, 90.0), (430.0, 150.0)),
+            ((430.0, 150.0), (474.0, 150.0)),
+            ((474.0, 94.0), (434.0, 94.0)),
+            ((434.0, 94.0), (434.0, 146.0)),
+            ((434.0, 146.0), (474.0, 146.0)),
+        ] {
+            add(line(a, b));
+        }
+        // An 8" L off the partition: out 3'4", then down 2'.
+        add(outline(&[(242.25, 254.0), (282.0, 254.0), (282.0, 222.0), (274.0, 222.0), (274.0, 246.0), (242.25, 246.0)]));
+        // An 18" shelf 4' long along the north wall.
+        add(rect(400.0, 336.0, 448.0, 354.0));
+        // The closet: its sides, its front either side of a 30" door hung at the left piece's end.
+        for (a, b) in [
+            ((57.75, 291.75), (57.75, 354.0)),
+            ((62.25, 296.25), (62.25, 354.0)),
+            ((117.75, 296.25), (117.75, 354.0)),
+            ((122.25, 291.75), (122.25, 354.0)),
+            ((57.75, 291.75), (75.0, 291.75)),
+            ((62.25, 296.25), (75.0, 296.25)),
+            ((75.0, 291.75), (75.0, 296.25)),
+            ((105.0, 291.75), (122.25, 291.75)),
+            ((105.0, 296.25), (117.75, 296.25)),
+            ((105.0, 291.75), (105.0, 296.25)),
+        ] {
+            add(line(a, b));
+        }
+        add(EntityKind::Arc(cadaddy_doc::Arc { center: Vec3::new(75.0, 294.0, 0.0), radius: 30.0, start: 0.0, end: std::f64::consts::FRAC_PI_2 }));
+        // The small room against the west wall.
+        for (a, b) in [
+            ((6.0, 97.75), (68.25, 97.75)),
+            ((6.0, 102.25), (63.75, 102.25)),
+            ((6.0, 157.75), (63.75, 157.75)),
+            ((6.0, 162.25), (68.25, 162.25)),
+            ((63.75, 102.25), (63.75, 157.75)),
+            ((68.25, 97.75), (68.25, 162.25)),
+        ] {
+            add(line(a, b));
+        }
+        if named {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(
+                h,
+                EntityKind::Text(cadaddy_doc::Text {
+                    value: "STORAGE".into(),
+                    insert: Vec3::new(20.0, 128.0, 0.0),
+                    align_pt: None,
+                    height: 6.0,
+                    rotation: 0.0,
+                    width_factor: 1.0,
+                    oblique: 0.0,
+                    style: "STANDARD".into(),
+                    halign: cadaddy_doc::HAlign::default(),
+                    valign: cadaddy_doc::VAlign::default(),
+                }),
+            );
+            e.common.layer = "A-ANNO".into();
+            d.model.push(e);
+        }
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
+        let mut notes = Vec::new();
+        let walls = plan_level(&d, &g, &level, 12.0, &mut notes).walls;
+        (walls, notes)
+    }
+
+    /// Q6670: a wall filled solid along its body (its poché) is a cut wall; a floor's hatch
+    /// round it, or a fill over a slanted wall, says nothing.
+    #[test]
+    fn a_wall_filled_along_its_body_is_poched() {
+        let w = |a: (f64, f64), b: (f64, f64), t: f64| PlanWall {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+            thickness: t,
+            top: 0.0,
+            source: Handle(0),
+            cuts: Vec::new(),
+            extra: Vec::new(),
+            wall_type: None,
+            fixed_top: false,
+            head: None,
+            basis: None,
+            edit: None,
+        };
+        let stub = w((100.0, 300.0), (100.0, 246.0), 4.0);
+        let own = [(Vec2::new(98.0, 246.0), Vec2::new(102.0, 300.0))];
+        assert!(poched(&stub, &own, 1.0));
+        // A fill over a third of it, a floor's hatch, nothing: not its poché.
+        assert!(!poched(&stub, &[(Vec2::new(98.0, 280.0), Vec2::new(102.0, 300.0))], 1.0));
+        assert!(!poched(&stub, &[(Vec2::new(0.0, 0.0), Vec2::new(480.0, 360.0))], 1.0));
+        assert!(!poched(&stub, &[], 1.0));
+        // Across the plan, and slanted.
+        assert!(poched(&w((10.0, 50.0), (60.0, 50.0), 6.0), &[(Vec2::new(10.0, 47.0), Vec2::new(60.0, 53.0))], 1.0));
+        assert!(!poched(&w((10.0, 10.0), (50.0, 50.0), 6.0), &[(Vec2::new(10.0, 10.0), Vec2::new(50.0, 50.0))], 1.0));
+    }
+
+    #[test]
+    fn a_kitchens_equipment_against_the_walls_is_no_walls() {
+        let (walls, notes) = planned_kitchen_against_walls(true);
+        let listed = || walls.iter().map(|w| format!("{:?}-{:?} {:.1}", w.a, w.b, w.thickness)).collect::<Vec<_>>().join("; ");
+        let mid = |w: &PlanWall| w.a.mid(w.b);
+        let inside = |w: &PlanWall, x0: f64, x1: f64| {
+            let m = mid(w);
+            m.x > x0 && m.x < x1 && m.y > 8.0 && m.y < 352.0
+        };
+        // Nothing in the kitchen but the shell: the equipment against its walls is no wall.
+        assert_eq!(walls.iter().filter(|w| inside(w, 245.0, 472.0)).count(), 0, "{}", listed());
+        // The shell, the partition's two pieces, the closet's four (its door holds them) and the
+        // named room's three stay.
+        assert_eq!(walls.iter().filter(|w| (w.thickness - 6.0).abs() < 0.1 && w.a.dist(w.b) > 300.0).count(), 4, "{}", listed());
+        assert_eq!(walls.iter().filter(|w| (w.thickness - 4.5).abs() < 0.1 && (mid(w).x - 240.0).abs() < 1.0).count(), 2, "{}", listed());
+        assert_eq!(walls.iter().filter(|w| inside(w, 50.0, 130.0) && mid(w).y > 280.0).count(), 4, "{}", listed());
+        assert_eq!(walls.iter().filter(|w| inside(w, 8.0, 70.0) && mid(w).y > 90.0 && mid(w).y < 170.0).count(), 3, "{}", listed());
+        assert_eq!(walls.len(), 13, "{}", listed());
+        assert!(notes.iter().any(|n| n.contains("hung on one wall line")), "{notes:?}");
+        // Unnamed, with no door, the small room against the wall is a box of equipment.
+        let (walls, _) = planned_kitchen_against_walls(false);
+        assert_eq!(walls.iter().filter(|w| inside(w, 8.0, 70.0) && mid(w).y > 90.0 && mid(w).y < 170.0).count(), 0, "{}", listed());
+        assert_eq!(walls.len(), 10);
+    }
+
+    /// Q6659: a 40' × 25' building (6" walls; units inches) printed with its reflected ceiling:
+    /// a 6" partition between two rooms, a 2' ceiling grid in each room ending on the walls'
+    /// faces, a 2' × 2' light fixture and a diffuser (its outline and three slot lines) set in the
+    /// grid, a column grid line running through, out past the building. `grid`: the grid drawn
+    /// in both directions (else none). The walls planned there, and the notes.
+    fn planned_with_ceiling_grid(grid: bool) -> (Vec<PlanWall>, Vec<String>) {
+        let mut d = Drawing::new_imperial();
+        let mut add = |kind: EntityKind| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(h, kind);
+            e.common.layer = "A-WALL".into();
+            d.model.push(e);
+        };
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                    .iter()
+                    .map(|&(x, y)| cadaddy_geom::PolyVertex { p: Vec2::new(x, y), bulge: 0.0, start_width: 0.0, end_width: 0.0 })
+                    .collect(),
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            })
+        };
+        // The shell's faces and the partition's at x = 237 and 243.
+        add(rect(0.0, 0.0, 480.0, 300.0));
+        add(rect(6.0, 6.0, 474.0, 294.0));
+        add(line((237.0, 6.0), (237.0, 294.0)));
+        add(line((243.0, 6.0), (243.0, 294.0)));
+        if grid {
+            // Each room's grid: 2' apart, 14"-16" borders, the lines stopping on the walls' faces.
+            for (x0, x1, first) in [(6.0, 237.0, 20.0), (243.0, 474.0, 259.0)] {
+                let mut x = first;
+                while x < x1 - 12.0 {
+                    add(line((x, 6.0), (x, 294.0)));
+                    x += 24.0;
+                }
+                let mut y = 22.0;
+                while y < 282.0 {
+                    add(line((x0, y), (x1, y)));
+                    y += 24.0;
+                }
+            }
+        }
+        // The light fixture and the diffuser in room one's grid, and the diffuser's slots.
+        add(rect(44.0, 118.0, 68.0, 142.0));
+        add(rect(92.0, 118.0, 116.0, 142.0));
+        for y in [124.0, 130.0, 136.0] {
+            add(line((92.0, y), (116.0, y)));
+        }
+        // A column grid line through the building, out to its bubble.
+        add(line((140.0, -120.0), (140.0, 420.0)));
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
+        let mut notes = Vec::new();
+        let walls = plan_level(&d, &g, &level, 12.0, &mut notes).walls;
+        (walls, notes)
+    }
+
+    #[test]
+    fn a_ceiling_grid_printed_on_the_plan_is_no_walls() {
+        let (walls, notes) = planned_with_ceiling_grid(true);
+        let listed = || walls.iter().map(|w| format!("{:?}-{:?} {:.1}", w.a, w.b, w.thickness)).collect::<Vec<_>>().join("; ");
+        // The shell's four walls and the partition, 6" each; nothing paired with a grid line
+        // (the fixtures' edges, the column grid line, the walls' faces 14"-16" from a border line).
+        assert!(walls.iter().all(|w| (w.thickness - 6.0).abs() < 0.1), "{}", listed());
+        assert_eq!(
+            walls.iter().filter(|w| w.a.dist(w.b) > 280.0 && (w.a.x - 240.0).abs() < 1.0 && (w.b.x - 240.0).abs() < 1.0).count(),
+            1,
+            "the partition: {}",
+            listed()
+        );
+        let length: f64 = walls.iter().map(|w| w.a.dist(w.b)).sum();
+        let (bare, bare_notes) = planned_with_ceiling_grid(false);
+        let bare_length: f64 = bare.iter().map(|w| w.a.dist(w.b)).sum();
+        // The same walls as the plan without its ceiling grid.
+        assert_eq!(walls.len(), bare.len(), "{} against {bare_notes:?}", listed());
+        assert!((length - bare_length).abs() < 12.0, "{length} against {bare_length}: {}", listed());
+        assert!(notes.iter().any(|n| n.contains("lines of a grid drawn over the floor")), "{notes:?}");
+    }
+
     /// Q6583: a one-room-deep building (40' × 16', 6" walls; units inches) with what a plan
     /// draws beside its walls: a counter (a closed 24"-deep outline against the back wall, the
     /// line of its top 3" in from its front edge), a chase (two walls 17" apart, their faces 4"
@@ -7343,13 +7824,15 @@ mod tests {
         // line 3" in from its front edge.
         add(outline(&[(48.0, 162.0), (144.0, 162.0), (144.0, 186.0), (48.0, 186.0)]));
         add(line((48.0, 165.0), (144.0, 165.0)));
-        // The chase: a 4" wall and a 6" wall 17" apart, off the south wall's inside face.
+        // The chase: a 4" wall and a 6" wall 17" apart, off the south wall's inside face, longer
+        // than a room's side (shorter, with free ends and no wall type, they would be equipment
+        // hung on the wall: Q6670).
         for x in [240.0, 244.0, 261.0, 267.0] {
-            add(line((x, 6.0), (x, 72.0)));
+            add(line((x, 6.0), (x, 110.0)));
         }
         // One wall read twice: lines 2", 1" and 2" apart.
         for x in [360.0, 362.0, 363.0, 365.0] {
-            add(line((x, 6.0), (x, 72.0)));
+            add(line((x, 6.0), (x, 110.0)));
         }
         let rules: Rules = serde_json::from_value(json!({
             "units_per_foot": 12,
@@ -7374,12 +7857,12 @@ mod tests {
         // Nothing inside the counter's outline: its edge and its top's line are the counter's.
         assert!(!walls.iter().any(|w| (48.0..=144.0).contains(&mid_x(w)) && mid_y(w) > 158.0 && mid_y(w) < 184.0), "{}", listed());
         // The chase: its two walls, not the 17" of air between them.
-        let short = |w: &PlanWall| w.a.dist(w.b) < 100.0;
-        let chase: Vec<&PlanWall> = walls.iter().filter(|w| short(w) && (238.0..=270.0).contains(&mid_x(w)) && mid_y(w) < 80.0).collect();
+        let short = |w: &PlanWall| w.a.dist(w.b) < 150.0;
+        let chase: Vec<&PlanWall> = walls.iter().filter(|w| short(w) && (238.0..=270.0).contains(&mid_x(w)) && mid_y(w) < 120.0).collect();
         assert_eq!(chase.len(), 2, "{}", listed());
         assert!(chase.iter().all(|w| w.thickness < 7.0), "{}", listed());
         // The wall read twice: one wall.
-        assert_eq!(walls.iter().filter(|w| short(w) && (358.0..=367.0).contains(&mid_x(w)) && mid_y(w) < 80.0).count(), 1, "{}", listed());
+        assert_eq!(walls.iter().filter(|w| short(w) && (358.0..=367.0).contains(&mid_x(w)) && mid_y(w) < 120.0).count(), 1, "{}", listed());
         assert_eq!(walls.len(), 7, "{}", listed());
     }
 

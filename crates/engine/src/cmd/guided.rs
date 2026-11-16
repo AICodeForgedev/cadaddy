@@ -555,6 +555,14 @@ pub struct GuidedJob {
     /// Questions asked even in auto mode: a stage that should find things found none.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub always_ask: BTreeSet<String>,
+    /// Always-asked questions whose default leaves the model buildable (Q6668): a stage that
+    /// should find things found none, and its default ("none on these sheets") builds the rest
+    /// with that part empty and listed in the findings. Attended, they are asked like the rest of
+    /// [`Self::always_ask`]; in auto mode they take their default, recorded as an assumption
+    /// (`answered_by` [`ASSUMED`]) and listed in the report, instead of stopping the job.
+    /// Questions with no safe default (a plan's scale) are never here and still stop it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub assume_in_auto: BTreeSet<String>,
     /// Floor to floor (feet) given as an answer, over the sections' and the 10' guess.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storey_ft: Option<f64>,
@@ -934,6 +942,40 @@ fn is_site_reason(why: &str) -> bool {
     why == "site/civil" || why == super::sitework::SITE_WORK
 }
 
+/// Why a life safety, occupancy load or code plan is never built (Q6559): it is a reference
+/// sheet drawn over the floor plans for review; its symbols (pull stations, extinguishers, exit
+/// lights, card readers) are the trades' own plans' to place.
+pub const REFERENCE_SHEET: &str = "reference sheet (life safety, occupancy or code plan)";
+
+/// Whether sheet `number` titled `title` is a reference sheet ([`REFERENCE_SHEET`]), by the part
+/// of its title that types it ([`cadaddy_mepfix::printset::reference_title`]): `EQUIPMENT/ LIFE
+/// SAFETY` is the floor's equipment plan, which also prints its life safety.
+pub(crate) fn reference_sheet(number: &str, title: &str) -> bool {
+    cadaddy_mepfix::printset::reference_title(number, title)
+}
+
+/// A loaded sheet's region levels: its level, the levels it covers and why it is never built
+/// ([`not_built_reason`]). A trade's plan of the site reads on the site datum: no storey's stage
+/// takes its objects (the site work step builds them). A life safety or code plan is a reference
+/// sheet ([`REFERENCE_SHEET`]): no storey of its own, even when its views are titled by floor.
+pub(crate) fn region_levels(
+    number: &str,
+    discipline: &str,
+    title: &str,
+    level: String,
+    levels: Vec<String>,
+    level_source: &str,
+) -> (String, Vec<String>, &'static str) {
+    let not_built = not_built_reason(discipline, title, &level, level_source);
+    if not_built == super::sitework::SITE_WORK {
+        (super::sitework::SITE_LEVEL.to_string(), levels, not_built)
+    } else if !is_site_reason(not_built) && reference_sheet(number, title) {
+        (String::new(), Vec::new(), REFERENCE_SHEET)
+    } else {
+        (level, levels, not_built)
+    }
+}
+
 fn in_rect(r: &[f64; 4], at: [f64; 2]) -> bool {
     at[0] >= r[0].min(r[2]) && at[0] <= r[0].max(r[2]) && at[1] >= r[1].min(r[3]) && at[1] <= r[1].max(r[3])
 }
@@ -960,7 +1002,9 @@ pub fn not_built_reason(discipline: &str, title: &str, level: &str, level_source
 /// several levels is split even when its views carry no title the readers find (by its blocks
 /// of linework), so no floor-specific plan feeds two levels.
 pub(crate) fn split_view_regions(d: &cadaddy_doc::Drawing, regions: Vec<SheetRegion>, typical: &[bool]) -> Vec<SheetRegion> {
-    let candidate = |r: &SheetRegion| matches!(r.kind.as_str(), "plan" | "enlarged_plan") && r.view.is_none();
+    // A reference sheet stays whole and off every storey: its views titled by floor (`LIFE
+    // SAFETY PLAN - LEVEL 1`) don't make it that floor's plan (Q6559).
+    let candidate = |r: &SheetRegion| matches!(r.kind.as_str(), "plan" | "enlarged_plan") && r.view.is_none() && r.not_built != REFERENCE_SHEET;
     let sheets: Vec<Option<([f64; 4], [f64; 4], Vec<String>)>> = regions
         .iter()
         .enumerate()
@@ -987,14 +1031,18 @@ pub(crate) fn split_view_regions(d: &cadaddy_doc::Drawing, regions: Vec<SheetReg
             continue;
         }
         for v in found {
-            let not_built = if is_site_reason(&r.not_built) { r.not_built.clone() } else { String::new() };
-            out.push(SheetRegion {
-                level: v.level,
-                levels: v.levels,
-                not_built,
-                view: Some(SheetView { title: v.title, rect: v.rect }),
-                ..r.clone()
-            });
+            // A view that is itself a life safety or code plan (beside the floor's plans) is
+            // reference: on no storey.
+            let reference = !is_site_reason(&r.not_built) && cadaddy_mepfix::sheet_facts::is_reference_sheet(&v.title);
+            let not_built = if is_site_reason(&r.not_built) {
+                r.not_built.clone()
+            } else if reference {
+                REFERENCE_SHEET.to_string()
+            } else {
+                String::new()
+            };
+            let (level, levels) = if reference { (String::new(), Vec::new()) } else { (v.level, v.levels) };
+            out.push(SheetRegion { level, levels, not_built, view: Some(SheetView { title: v.title, rect: v.rect }), ..r.clone() });
         }
     }
     out
@@ -1317,6 +1365,7 @@ impl GuidedJob {
             sheet_picture_dpi: super::sheetcheck::DEFAULT_DPI,
             reimport: false,
             always_ask: BTreeSet::new(),
+            assume_in_auto: BTreeSet::new(),
             storey_ft: None,
             levels_given: Vec::new(),
             level_answers: BTreeMap::new(),
@@ -2708,6 +2757,54 @@ fn scale_questions(job: &mut GuidedJob, stage: StageName, regions: &mut [SheetRe
         );
         job.audit("plan_sheets_left_out_no_scale", "pipeline", None, Some(stage), Some(json!(left_out)));
     }
+    // Q6638: in an unattended job, a plan at paper size whose every level has its floor plan read
+    // at a scale on another sheet is not the plan its storey is built from: it is left out by
+    // default (`Not a plan`) and listed for review, so the job goes on instead of stopping. Asked
+    // (with that default) when someone answers.
+    let mut by_default: BTreeMap<String, String> = BTreeMap::new();
+    let mut defaults: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for i in 0..regions.len() {
+        let Some(r) = regions.get(i) else { continue };
+        if !at_paper(&r.number) || !matches!(r.kind.as_str(), "plan" | "enlarged_plan") || !r.not_built.is_empty() {
+            continue;
+        }
+        let Some(plans) = ps::storey_plans_elsewhere(r, regions, &at_paper) else { continue };
+        let number = base(&r.number);
+        if job.auto {
+            let t: String = title(&number).trim().chars().take(80).collect();
+            let what = if t.is_empty() { number.clone() } else { format!("{number} \"{t}\"") };
+            by_default.entry(number.to_ascii_uppercase()).or_insert_with(|| format!("{what}: its storey's floor plan is {}", plans.join(", ")));
+            if let Some(r) = regions.get_mut(i) {
+                r.not_built = format!(
+                    "{}: its storey's floor plan is {}, read at a scale; left out by default (unattended)",
+                    ps::NOT_STOREY_PLAN,
+                    plans.join(", ")
+                );
+            }
+        } else {
+            defaults.insert(number.to_ascii_uppercase(), plans);
+        }
+    }
+    if !by_default.is_empty() {
+        let list: Vec<String> = by_default.values().take(MAX_QUESTIONS_PER_STAGE).cloned().collect();
+        let more = by_default.len().saturating_sub(list.len());
+        progress_line(&format!("  sheets: {} plan sheet(s) with no scale left out by default, for review: {}", by_default.len(), list.join("; ")));
+        job.add_finding(
+            stage,
+            &format!(
+                "{} plan sheet(s) with no scale left out of the building by default, for review: not the plan their storey is built from ({}{})",
+                by_default.len(),
+                list.join("; "),
+                if more > 0 { format!("; and {more} more") } else { String::new() }
+            ),
+            "No scale reads on them and no plan of their floor gives one, and each of their levels is built from an architectural floor plan read at a scale, so an unattended job takes the default (Not a plan: leave it out) instead of stopping to ask; what they draw is missing until their scale is given",
+            3,
+            vec![ps::LEAVE_OUT.into(), "Give the sheet's scale (job.sheets.set) to build it".into()],
+            None,
+            false,
+        );
+        job.audit("plan_sheets_left_out_by_default", "pipeline", None, Some(stage), Some(json!(by_default)));
+    }
     let regions: &[SheetRegion] = regions;
     let built = |n: &str| {
         regions.iter().any(|r| {
@@ -2723,15 +2820,29 @@ fn scale_questions(job: &mut GuidedJob, stage: StageName, regions: &mut [SheetRe
         let number = base(sheet);
         let mut choices = printed.clone();
         choices.push(ps::LEAVE_OUT.into());
-        ps::ask_always(
-            job,
-            stage,
-            ps::no_scale_question(&number, &title(&number)),
-            "No scale note or lettering reads on it, its dimension strings don't agree on one, and no plan of its floor that prints its scale has its outline: built at the sheet's own size its level would be a few square feet. Give its scale as printed (1/8\" = 1'-0\", or drawing units a sheet inch), or say it is no plan".into(),
-            &number,
-            choices,
-            json!({"scale": "paper size", "printed_in_set": printed}),
-        );
+        let why = "No scale note or lettering reads on it, its dimension strings don't agree on one, and no plan of its floor that prints its scale has its outline: built at the sheet's own size its level would be a few square feet. Give its scale as printed (1/8\" = 1'-0\", or drawing units a sheet inch), or say it is no plan";
+        match defaults.get(&number.to_ascii_uppercase()) {
+            // Not the plan its storey is built from (Q6638): leaving it out is the default.
+            Some(plans) => ps::ask(
+                job,
+                stage,
+                ps::no_scale_question(&number, &title(&number)),
+                format!("{why}. Its storey is built from {}, read at a scale: leaving it out is the default", plans.join(", ")),
+                &number,
+                choices,
+                json!({"scale": "paper size", "printed_in_set": printed, "storey_plans": plans}),
+                Some(ps::LEAVE_OUT.into()),
+            ),
+            None => ps::ask_always(
+                job,
+                stage,
+                ps::no_scale_question(&number, &title(&number)),
+                why.into(),
+                &number,
+                choices,
+                json!({"scale": "paper size", "printed_in_set": printed}),
+            ),
+        }
         asked.insert(number.to_ascii_uppercase());
     }
     let min = ps::rules().min_level_footprint_sq_ft;
@@ -2981,15 +3092,12 @@ fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
                     let level = level_of(sh);
                     let field =
                         |k: &str| index_entry(base).and_then(|x| x.get(k)).or_else(|| sh.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
-                    let not_built = not_built_reason(&discipline, &field("title"), &level, &field("level_source"));
-                    // A trade's plan of the site reads on the site datum: no storey's stage
-                    // takes its objects (the site work step builds them).
-                    let level = if not_built == super::sitework::SITE_WORK { super::sitework::SITE_LEVEL.to_string() } else { level };
                     let levels: Vec<String> = sh
                         .get("levels")
                         .and_then(Value::as_array)
                         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                         .unwrap_or_default();
+                    let (level, levels, not_built) = region_levels(base, &discipline, &field("title"), level, levels, &field("level_source"));
                     typical.push(cadaddy_mepfix::sheet_reader::says_typical(&field("title")));
                     regions.push(SheetRegion {
                         number: base.to_string(),
@@ -3006,8 +3114,8 @@ fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
                         rect,
                         area: None,
                         title_block: None,
-                        not_built: not_built.to_string(),
                         levels,
+                        not_built: not_built.to_string(),
                         view: None,
                     });
                 }
@@ -3931,6 +4039,9 @@ struct DeviceCensus {
     not_device: BTreeMap<&'static str, usize>,
     /// Tag-shaped marks no legend lists, by tag.
     unlisted: BTreeMap<String, UnlistedTag>,
+    /// Unlisted marks printed once or twice: stray lettering, unless a legend on a sheet the job
+    /// doesn't load lists them (Q6638: a legend sheet's device schedule).
+    stray: BTreeSet<String>,
     /// Every type the loaded legends and schedules list, and how many tables listed them.
     legend_types: std::collections::BTreeSet<String>,
     legend_tables: usize,
@@ -4168,13 +4279,43 @@ fn device_census(
             (sheet, Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
         })
         .collect();
-    for (sheet, l) in unloaded.iter().chain(answered.iter()) {
+    for (_, l) in unloaded.iter().chain(answered.iter()) {
         c.legend_tables += 1;
         c.legend_types.extend(l.types.iter().cloned());
-        for (k, row) in &l.rows {
-            every_row.entry(k.clone()).or_insert_with(|| (sheet.clone(), row.clone()));
-        }
         every_legend.merge(l.clone());
+    }
+    // A row that names a device kind before one that names none (a misread table's `C CONDENSER
+    // WATER` on a details sheet against the legend sheet's `C CLOCK OUTLET (RECEPTACLE)`, Q6638).
+    for kinded in [true, false] {
+        for (sheet, l) in unloaded.iter().chain(answered.iter()) {
+            for (k, row) in l.rows.iter().filter(|(_, r)| row_kind(r, false).is_some() == kinded) {
+                every_row.entry(k.clone()).or_insert_with(|| (sheet.clone(), row.clone()));
+            }
+        }
+    }
+    // The set's legend sheet (titled a legend: no plan the job loads, Q6638) speaks for its own
+    // trade's sheets too, as it would loaded: a mechanical plan's marks are the MEP legend's.
+    let classified: Vec<&Value> = job.sheets.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array).into_iter().flatten().collect();
+    let legend_words = cadaddy_mepfix::wordrules::words("sheets.legend_notes_heading_words");
+    let legend_sheet_trade = |sheet: &str| -> Option<String> {
+        let entry =
+            classified.iter().find(|c| c.get("number").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(sheet.trim())))?;
+        let title = entry.get("title").and_then(Value::as_str).unwrap_or("").to_ascii_uppercase();
+        if !title.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|w| legend_words.contains(&w)) {
+            return None;
+        }
+        let d = entry.get("discipline").and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
+        (!d.is_empty() && d != "G").then_some(d)
+    };
+    for kinded in [true, false] {
+        for (sheet, l) in unloaded {
+            let Some(trade) = legend_sheet_trade(sheet) else { continue };
+            let (tl, rows) = trade_legends.entry(trade).or_default();
+            for (k, row) in l.rows.iter().filter(|(_, r)| row_kind(r, false).is_some() == kinded) {
+                tl.types.insert(k.clone());
+                rows.entry(k.clone()).or_insert_with(|| (sheet.clone(), row.clone()));
+            }
+        }
     }
     // A table whose heading names a trade speaks for that trade's sheets wherever it is printed
     // (a CASEWORK AND PLUMBING FIXTURE SCHEDULE on an architectural sheet types the plumbing
@@ -4996,6 +5137,7 @@ fn device_census(
         ));
     }
     let stray: usize = c.unlisted.values().filter(|u| u.count < MIN_REPEATED_TAG).map(|u| u.count).sum();
+    c.stray = c.unlisted.iter().filter(|(_, u)| u.count < MIN_REPEATED_TAG).map(|(t, _)| t.clone()).collect();
     c.unlisted.retain(|_, u| u.count >= MIN_REPEATED_TAG);
     if stray > 0 {
         *c.not_device.entry("unlisted, printed once or twice").or_default() += stray;
@@ -5406,6 +5548,17 @@ fn plan_sheets(job: &GuidedJob, discipline: &str) -> Vec<String> {
     out
 }
 
+/// Where room names may be when none were read on the architectural plans (Q6668), for review.
+fn zero_rooms_hints() -> Vec<String> {
+    vec![
+        "Room names or numbers may be tagged on another architectural sheet (an equipment, finish or furniture plan) rather than the floor plan"
+            .into(),
+        "Room names may be drawn as stroked lettering (lines, not text), which the reader can't read as names".into(),
+        "Room tags may sit outside the plan's view (in a schedule or a key plan); answer \"There should be rooms — re-check\" to read them again"
+            .into(),
+    ]
+}
+
 /// Evidence for a stage that read nothing: the plans it read (the first is the sheet to look at).
 fn zero_evidence(plans: &[String]) -> Option<QuestionEvidence> {
     let first = plans.first()?;
@@ -5693,21 +5846,29 @@ fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
 
     // MUST 1: No empty success — 0 rooms is a finding.
     if room_count == 0 {
-        job.add_finding(
-            StageName::Rooms,
-            "Rooms stage found 0 rooms",
-            "The rooms reader found no room labels or outlines in the loaded sheets",
-            4,
-            vec!["Check that the loaded sheets contain room tags".into(), "Try rooms.list directly on individual sheets".into()],
-            None,
-            false,
-        );
         // Raise a question rather than silently proceeding. With architectural plans in the set
-        // there should be rooms: that is always asked, never taken as the default.
+        // there should be rooms: that is always asked when someone is there to answer. Its
+        // default ("no room tags") still builds the walls, slab and MEP, with no rooms, so an
+        // unattended job takes it as an assumption and goes on (Q6668).
         let plans = plan_sheets(job, "A");
+        let (title, detail, hints): (String, String, Vec<String>) = if plans.is_empty() {
+            (
+                "Rooms stage found 0 rooms".into(),
+                "The rooms reader found no room labels or outlines in the loaded sheets".into(),
+                vec!["Check that the loaded sheets contain room tags".into(), "Try rooms.list directly on individual sheets".into()],
+            )
+        } else {
+            (
+                format!("Rooms stage found 0 rooms on the architectural plans ({})", plans.join(", ")),
+                "No room names were read on these plans; the building is built with its walls, slab and MEP and no rooms, for review".into(),
+                zero_rooms_hints(),
+            )
+        };
+        job.add_finding(StageName::Rooms, &title, &detail, 4, hints, None, false);
         let qid = job.next_qid(StageName::Rooms);
         if !plans.is_empty() {
             job.always_ask.insert(qid.clone());
+            job.assume_in_auto.insert(qid.clone());
         }
         let q = Question {
             id: qid,
@@ -6744,19 +6905,26 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // when they list any. The marks are a symbol's tag, or lettering the electrical plans print
     // again and again by plain linework (`LA-1` over `P1-6` by a rectangle drawn loose, Q6639).
     let unread: Vec<&String> = census.unread_marks.iter().filter(|(_, n)| **n >= MIN_UNREAD_MARK_REPEATS).map(|(t, _)| t).collect();
-    if !census.unlisted.is_empty() || !unread.is_empty() {
-        let plan_tags: BTreeSet<String> =
-            census.by_type.keys().chain(census.unlisted.keys()).chain(unread.iter().copied()).map(|t| t.trim().to_ascii_uppercase()).collect();
+    if !census.unlisted.is_empty() || !unread.is_empty() || !census.stray.is_empty() {
+        let plan_tags: BTreeSet<String> = census
+            .by_type
+            .keys()
+            .chain(census.unlisted.keys())
+            .chain(census.stray.iter())
+            .chain(unread.iter().copied())
+            .map(|t| t.trim().to_ascii_uppercase())
+            .collect();
         let unloaded = schedule_legends_on(&unloaded_schedule_pages(job), &plan_tags);
         let listed: Vec<&String> = census
             .unlisted
             .keys()
+            .chain(census.stray.iter())
             .chain(unread.iter().copied())
             .filter(|t| unloaded.iter().any(|(_, l)| l.types.contains(t.trim().to_ascii_uppercase().as_str())))
             .collect();
         if !unloaded.is_empty() {
             progress_line(&format!(
-                "  luminaire schedules on sheets not loaded: {} on {:?}; the plans' unlisted marks they list: {:?}",
+                "  luminaire schedules and legends on sheets not loaded: {} on {:?}; the plans' unlisted marks they list: {:?}",
                 unloaded.len(),
                 unloaded.iter().map(|(n, _)| n.as_str()).collect::<BTreeSet<_>>(),
                 listed
@@ -6901,7 +7069,10 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         );
         let qid = job.next_qid(StageName::Devices);
         if !e_plans.is_empty() {
+            // Asked when someone is there; its default ("no devices") builds the model with no
+            // devices, listed in the findings, so an unattended job assumes it (Q6668).
             job.always_ask.insert(qid.clone());
+            job.assume_in_auto.insert(qid.clone());
         }
         let q = Question {
             id: qid,
@@ -8018,7 +8189,16 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                         shells
                     })
                     .clone();
-                let (place, log) = arch_placer(s.doc()?, &sp, &shell, enlarged_fits(job), &sheet_import_scales(job), reference, &sheet_views);
+                let (place, log) = arch_placer(
+                    s.doc()?,
+                    &sp,
+                    &shell,
+                    enlarged_fits(job),
+                    &sheet_import_scales(job),
+                    reference,
+                    &sheet_views,
+                    room_types(&job_rooms(job)),
+                );
                 placer_log = Some(log);
                 let sim = placer.insert(held_placer(place));
                 // Architecture is the rule: what can't be put onto the plans isn't drawn (a finding).
@@ -8883,6 +9063,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                         &sheet_import_scales(job),
                         reference.as_deref().unwrap_or("A"),
                         &sheet_views,
+                        room_types(&job_rooms(job)),
                     );
                     placer_log = Some(log);
                     placer = Some(held_placer(place));
@@ -9021,13 +9202,16 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 let heights = typical_heights(s.doc()?, job, &mut stamped, &schedules);
                 if heights.notes + heights.elevations > 0 {
                     progress_line(&format!(
-                        "  typical rooms' height notes: {} read, {} stamped devices took theirs ({} from the architecture's plans first: {} sheets send locations or heights there {:?}; {} moved to the architecture's symbols); interior elevations: {} read, {} devices took their heights (at {:.1} s)",
+                        "  typical rooms' height notes: {} read, {} stamped devices took theirs ({} from the architecture's plans first: {} sheets send locations or heights there {:?}; {} moved to the architecture's symbols, {} of them to the spot its dimensions give (symbols already at their dimensioned spot {}, too far off it and left {})); interior elevations: {} read, {} devices took their heights (at {:.1} s)",
                         heights.notes,
                         heights.set,
                         heights.from_architecture,
                         heights.deferring_sheets.len(),
                         heights.deferring_sheets,
                         heights.moved,
+                        heights.dimensioned,
+                        heights.dimension_settled,
+                        heights.dimension_too_far,
                         heights.elevations,
                         heights.from_elevations,
                         stamp_clock.elapsed().as_secs_f64()
@@ -10597,6 +10781,24 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // The electrical sheets were read for the gear, keynotes, dampers, site work, underground
     // and lighting: none of the steps after reads them.
     drop(pages);
+    // Door hardware devices (card readers, door contacts, door holders) on their door's latch
+    // side below the head, the drawn spot kept on each (Q6605), before they are set on their faces.
+    let mut late_moved = 0usize;
+    if let Ok((sp, true)) = super::bspec::current(s, "bim_build") {
+        let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+        let sd = super::doorside::side(s.doc_mut()?, upf, true);
+        if sd.checked > 0 {
+            progress_line(&format!(
+                "  door hardware devices: {} looked at, {} moved to their door's latch side {:?}, {} brought below the head, {} already there; left as drawn: {} no door near, {} two doors as near, {} on a pair of doors",
+                sd.checked, sd.moved, sd.by_kind, sd.lowered, sd.right_side, sd.no_door, sd.ambiguous, sd.pair
+            ));
+        }
+        late_moved = sd.moved + sd.lowered;
+        if late_moved > 0 {
+            s.touch();
+        }
+        result["door_side"] = sd.report();
+    }
     // Each wall device placed relative to its named wall face (Q6174 walllayout).
     let t_layout = web_time::Instant::now();
     match super::walllayout::rehost(s, 0.0, None) {
@@ -10611,12 +10813,14 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             ));
             let dd = &v["drawn_dimensions"];
             progress_line(&format!(
-                "  drawn dimensions: {} read, {} placed on the model; {} devices' offsets documented by them, {} conflicts for review",
+                "  drawn dimensions: {} read, {} placed on the model; {} devices' offsets documented by them, {} conflicts for review ({} devices moved to their dimensioned spot)",
                 dd["read"].as_u64().unwrap_or(0),
                 dd["placed"].as_u64().unwrap_or(0),
                 dd["devices_documented"].as_u64().unwrap_or(0),
-                dd["conflicts"].as_u64().unwrap_or(0)
+                dd["conflicts"].as_u64().unwrap_or(0),
+                dd["moved_to_drawn"].as_u64().unwrap_or(0)
             ));
+            late_moved += dd["moved_to_drawn"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0));
             result["layout"] = v;
         }
         Err(e) => result["layout_error"] = json!(e.to_string()),
@@ -10634,7 +10838,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // Devices moved since the build (set in their walls again, up to their ceilings, to their RCP
     // spots, a keynote's ceiling box raised): their boxes and drops are cut again where they are.
     let raised = result["keynotes_ceiling_boxes_raised"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0));
-    match super::conduitroute::follow_reseated(s, reseated + ceiling_moved + raised + in_reach) {
+    match super::conduitroute::follow_reseated(s, reseated + ceiling_moved + raised + in_reach + late_moved) {
         Some(Ok(v)) => {
             progress_line(&format!("  conduit rerouted to the reseated devices: {v}"));
             // The GFCI decisions follow the circuits as now wired (Q6551): load side only where
@@ -10925,8 +11129,7 @@ fn under_roomed_check(s: &Session, job: &mut GuidedJob, result: &mut Value) -> R
     let d = s.doc()?;
     let upf = super::elemprops::units_per_foot(d);
     let rooms: Vec<(String, f64)> = super::bspec::room_elements(d).into_iter().map(|r| (r.level, r.area_sf)).collect();
-    let floors: Vec<(String, wc::PlanBox)> =
-        super::bimwork::elements(d).iter().filter(|e| e.category == "floor").map(|e| (e.level.clone(), [e.lo.x, e.lo.y, e.hi.x, e.hi.y])).collect();
+    let floors = built_floors(d, &super::bimwork::elements(d));
     let mut said = Vec::new();
     for u in wc::under_roomed_levels(&rooms, &floors, upf).iter().take(MAX_QUESTIONS_PER_STAGE) {
         let what = format!(
@@ -10954,6 +11157,21 @@ fn under_roomed_check(s: &Session, job: &mut GuidedJob, result: &mut Value) -> R
     Ok(())
 }
 
+/// The model's floors as the wall plausibility rules weigh them: each its level, plan box and its
+/// own plan area (a slab's top, not its box: Q6670).
+fn built_floors(d: &cadaddy_doc::Drawing, els: &[super::bimwork::El]) -> Vec<super::wallcheck::Floor> {
+    els.iter()
+        .filter(|e| e.category == "floor")
+        .map(|e| {
+            let area = match d.entity(e.handle).map(|x| &x.kind) {
+                Some(cadaddy_doc::EntityKind::Mesh(m)) => super::bimlook::plan_area(m),
+                _ => 0.0,
+            };
+            (e.level.clone(), [e.lo.x, e.lo.y, e.hi.x, e.hi.y], area)
+        })
+        .collect()
+}
+
 /// The storeys whose built walls total more than they can hold ([`super::wallcheck::overbuilt_levels`]):
 /// each a high finding and an always-asked question before the takeoff, never priced on silently.
 fn overbuilt_walls_check(s: &Session, job: &mut GuidedJob, result: &mut Value) -> Result<()> {
@@ -10966,8 +11184,7 @@ fn overbuilt_walls_check(s: &Session, job: &mut GuidedJob, result: &mut Value) -
         .filter(|e| e.category == "wall")
         .map(|e| (e.level.clone(), (e.hi.x - e.lo.x).hypot(e.hi.y - e.lo.y), [e.lo.x, e.lo.y, e.hi.x, e.hi.y]))
         .collect();
-    let floors: Vec<(String, wc::PlanBox)> =
-        els.iter().filter(|e| e.category == "floor").map(|e| (e.level.clone(), [e.lo.x, e.lo.y, e.hi.x, e.hi.y])).collect();
+    let floors = built_floors(d, &els);
     let over = wc::overbuilt_levels(&walls, &floors, upf);
     let side = wc::rules().min_room_side_ft;
     let mut said = Vec::new();
@@ -14063,7 +14280,8 @@ fn architect_objects_step(
             .collect();
         add_sheet_links(&mut sp_all, &extra);
         let d = s.doc()?;
-        let (place, _) = arch_placer(d, &sp_all, shells, enlarged_fits(job), &sheet_import_scales(job), reference, sheet_views);
+        let (place, _) =
+            arch_placer(d, &sp_all, shells, enlarged_fits(job), &sheet_import_scales(job), reference, sheet_views, room_types(&job_rooms(job)));
         let spans: BTreeMap<String, (u64, u64)> = arch.iter().filter_map(|sh| Some((sheet_key(&sh.number), sh.span?))).collect();
         for (sheet, at, row) in &hits {
             let Some(r) = rows.get(*row) else { continue };
@@ -15083,6 +15301,7 @@ fn typical_heights(
                     words: words.clone(),
                     notes: vec![(at, *h, note, appliance, which)],
                     others: Vec::new(),
+                    dimensioned: BTreeMap::new(),
                 }),
             }
         }
@@ -15121,6 +15340,49 @@ fn typical_heights(
                     .map(|(_, (c, _))| cadaddy_geom::Vec2::new(c[0], c[1]))
                     .take(MAX_STAMPED)
                     .collect();
+            }
+        }
+        // A dimensioned enlarged plan (Q6605): each symbol its dimension strings measure from a
+        // wall face or an edge stands at the dimensioned spot, not where it is drawn.
+        if sh.discipline.eq_ignore_ascii_case("A") {
+            let height_notes: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2, f64)> = texts
+                .iter()
+                .filter(|t| super::propfill::mount_height_in(&t.value).is_some() && t.height > 0.0 && t.at.is_finite())
+                .take(MAX_STAMPED)
+                .map(|t| {
+                    (t.at, t.at + cadaddy_geom::Vec2::from_angle(t.rotation) * (NOTE_CHAR_W * t.height * t.value.chars().count() as f64), t.height)
+                })
+                .collect();
+            let in_height_note = |p: cadaddy_geom::Vec2| {
+                height_notes.iter().any(|(a, b, th)| {
+                    let ab = *b - *a;
+                    let len2 = ab.x * ab.x + ab.y * ab.y;
+                    let u = if len2 > 0.0 { (((p - *a).x * ab.x + (p - *a).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                    p.dist(*a + ab * u) <= *th
+                })
+            };
+            let rects: Vec<[f64; 4]> = noted.iter().map(|v| v.view).collect();
+            let items = super::dimreader::items_by_rect(&sub, &rects);
+            for (v, it) in noted.iter_mut().zip(&items) {
+                // A value lettered in a mounting height note (`44\" AFF`, `COOKTOP 30\" AFF`) is
+                // the note's, never a dimension, whatever line it sits by.
+                let strings: Vec<super::dimreader::DimString> =
+                    super::dimreader::read(it, Some(1.0 / k_in)).strings.into_iter().filter(|st| !in_height_note(st.text_at)).collect();
+                if strings.is_empty() {
+                    continue;
+                }
+                let spots: Vec<cadaddy_geom::Vec2> = v.notes.iter().map(|n| n.0).chain(v.others.iter().copied()).collect();
+                let found = super::dimspot::dimensioned_spots(&strings, &spots, k_in, DIMENSIONED_MOVE_MAX_IN);
+                out.dimension_settled += found.settled;
+                out.dimension_too_far += found.too_far;
+                let n = v.notes.len();
+                for ds in found.spots {
+                    let slot = if ds.spot < n { v.notes.get_mut(ds.spot).map(|x| &mut x.0) } else { v.others.get_mut(ds.spot - n) };
+                    if let Some(at) = slot {
+                        *at = ds.to;
+                        v.dimensioned.insert(ds.spot, format!("{} on {} ({})", ds.why, sh.number, v.title));
+                    }
+                }
             }
         }
         let objects = super::bspec::plan_objects(&sub);
@@ -15326,6 +15588,10 @@ fn typical_heights(
                                                     dv.at[0] / ft,
                                                     dv.at[1] / ft
                                                 );
+                                                if let Some(why) = v.dimensioned.get(ni) {
+                                                    dv.located.push_str(&format!("; at its dimensioned spot, not its drawn symbol: {why}"));
+                                                    out.dimensioned += 1;
+                                                }
                                                 let off = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]) - was;
                                                 dv.at = [q.x + off.x, q.y + off.y];
                                                 out.moved += 1;
@@ -15921,6 +16187,11 @@ struct TypicalNotes {
     from_architecture: usize,
     /// Devices moved to the architecture's symbol.
     moved: usize,
+    /// Of them, at the spot the architecture's plan dimensions (not where it draws the symbol);
+    /// symbols a dimension measures already at their spot, and ones too far off it (left).
+    dimensioned: usize,
+    dimension_settled: usize,
+    dimension_too_far: usize,
     /// Typical rooms' interior elevations read, and the devices that took a height from one.
     elevations: usize,
     from_elevations: usize,
@@ -15948,6 +16219,10 @@ struct NotedView {
     notes: Vec<(cadaddy_geom::Vec2, f64, String, bool, String)>,
     /// The architecture's other symbols in it drawn like the noted ones (no note: a spot only).
     others: Vec<cadaddy_geom::Vec2>,
+    /// The spots (index as paired: the notes', then `notes.len() + i` for `others[i]`) the view's
+    /// dimension strings put somewhere else than where the symbol is drawn (Q6605), and why: a
+    /// dimensioned enlarged plan's number outranks its drawn symbol.
+    dimensioned: BTreeMap<usize, String>,
 }
 
 /// A point a typical room's view marks on its sheet, and what it gives a device: `view_at` is
@@ -16303,6 +16578,10 @@ const AFF_DEVICE_FT: f64 = 2.5;
 /// How far (feet) an electrical sheet's device may be from the architecture's symbol it is paired
 /// with when the sheet sends its locations there (its spots are reference only).
 const AFF_DEFERRED_FT: f64 = 4.5;
+/// The largest correction a dimensioned enlarged plan makes to a drawn symbol's spot, inches
+/// (Q6605): farther than this, a value read onto the wrong chain is likelier than a symbol drawn
+/// that far off; the symbol's spot is kept and counted.
+const DIMENSIONED_MOVE_MAX_IN: f64 = 36.0;
 /// Devices this close (feet) to a paired one, on its wall, are ganged with it: they take its
 /// note too.
 const GANG_FT: f64 = 0.8;
@@ -21756,8 +22035,9 @@ fn unloaded_schedule_pages(job: &GuidedJob) -> Vec<(String, cadaddy_doc::Drawing
 
 /// The luminaire schedules on sheets the job's drawing doesn't hold (`pages`, from
 /// [`unloaded_schedule_pages`]): each as a legend of its sheet, by number, its types checked
-/// against the tags the plans print (`plan_tags`). Their extents are another page's, so they
-/// carry none.
+/// against the tags the plans print (`plan_tags`); then each page's symbol legends and device
+/// schedules, the rows of the marks the plans print (a legend sheet is no plan the job loads,
+/// Q6638). Their extents are another page's, so they carry none.
 fn schedule_legends_on(
     pages: &[(String, cadaddy_doc::Drawing, bool)],
     plan_tags: &BTreeSet<String>,
@@ -21765,12 +22045,28 @@ fn schedule_legends_on(
     let mut out = Vec::new();
     for (number, d, electrical) in pages {
         let texts = cadaddy_mepfix::sheet_facts::texts(d);
+        let mut listed: BTreeSet<String> = BTreeSet::new();
         for tb in luminaire_schedules(&texts, || super::gridtable::segments(d), number, *electrical) {
             let mut l = schedule_legend(&tb, plan_tags);
             l.regions.clear();
             if !l.types.is_empty() {
+                listed.extend(l.types.iter().map(|t| t.trim().to_ascii_uppercase()));
                 out.push((number.clone(), l));
             }
+        }
+        // The set's legend sheet (its symbol legends and device schedules: `OS1` CEILING
+        // OCCUPANCY SENSOR) speaks for the plans though it is no plan the job loads (Q6638): the
+        // rows of the marks the plans print, the luminaire schedules' first.
+        let mut l = cadaddy_mepfix::device_types::read_legend(&texts);
+        l.regions.clear();
+        let keep = |t: &str| {
+            let u = t.trim().to_ascii_uppercase();
+            plan_tags.contains(&u) && !listed.contains(&u)
+        };
+        l.types.retain(|t| keep(t));
+        l.rows.retain(|k, _| keep(k));
+        if !l.types.is_empty() {
+            out.push((number.clone(), l));
         }
     }
     out
@@ -29634,7 +29930,10 @@ fn clip_to_box(poly: &[cadaddy_geom::Vec2], b: [f64; 4]) -> Vec<cadaddy_geom::Ve
 }
 
 /// The room types (the words of a name several rooms carry) and every word they use.
-fn room_types(rooms: &[JobRoom]) -> (BTreeSet<BTreeSet<String>>, BTreeSet<String>) {
+/// The job's room types (the words of a name several rooms carry) and their words.
+type RoomTypes = (BTreeSet<BTreeSet<String>>, BTreeSet<String>);
+
+fn room_types(rooms: &[JobRoom]) -> RoomTypes {
     let mut count: BTreeMap<BTreeSet<String>, usize> = BTreeMap::new();
     for (name, _, _, _) in rooms {
         *count.entry(type_words(name, None)).or_default() += 1;
@@ -30782,6 +31081,8 @@ fn log_sheet(log: &PlacerLog, entry: Value) {
 /// point would land off the level's plan, or the level has no plan to land on.
 /// `reference`: the discipline whose plans are the levels' (architecture, else the trade whose
 /// plans the floors were taken from, Q6284). The log says how each sheet was placed.
+/// `room_types`: the job's room types ([`room_types`]), whose typical-room views are no part of a
+/// floor (Q6159): never fitted onto one as a view of their own (Q6640).
 fn arch_placer(
     d: &cadaddy_doc::Drawing,
     sp: &cadaddy_walk3d::BuildingSpec,
@@ -30790,6 +31091,7 @@ fn arch_placer(
     plan_units: &[(String, f64)],
     reference: &str,
     sheet_views: &SheetViews,
+    room_types: RoomTypes,
 ) -> (impl Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim> + use<>, PlacerLog) {
     let log: PlacerLog = Default::default();
     let arch_ref = reference.eq_ignore_ascii_case("A");
@@ -30912,6 +31214,12 @@ fn arch_placer(
     // `sheets.other_level_view_title_words`), whose outline lies on the plan all the same. Each is
     // fitted onto the plan beside it by its linework (`beside_fit`).
     let other_level = cadaddy_mepfix::wordrules::words("sheets.other_level_view_title_words");
+    // Each trade sheet's titled views (its plan views with their titles, its other views), for
+    // fitting a sheet of several plan views view by view (Q6640), and the views the job gave a
+    // level.
+    let trade_views: Vec<TitledViews> =
+        sheets.iter().map(|b| if others.contains(&b.rect) { own_views_titled(sheet_views, d, &b.rect) } else { Default::default() }).collect();
+    let view_rects_v = view_rects.clone();
     // Each view's linework and the plan's, sampled off the drawing itself (every 3"): the sheet's
     // linework for fits leaves out what its frame shares with the other sheets of its size, and a
     // set whose trade sheets print the floor's background in the same spot loses part of the
@@ -31154,6 +31462,9 @@ fn arch_placer(
             super::sheetreg::scale_ratio(plan_sheet(key).and_then(|j| plan_upf.get(j).copied().flatten()), plan_upf.get(i).copied().flatten(), upf)
         }
     };
+    // For each view's own fit (Q6640): the levels' plan linework, plan sheets and the sheets'
+    // printed scales, as the whole sheet's fit has them.
+    let (target_v, plan_sheet_v, plan_upf_v, parts_v) = (target.clone(), plan_sheet.clone(), plan_upf.clone(), parts.clone());
     // A sheet's own linework laid on its level's plan (Q6284: a trade plan whose tags are few or
     // disagree draws the floor plan's walls all the same); once per sheet and level.
     let own_fit = {
@@ -31216,6 +31527,7 @@ fn arch_placer(
                         "scale": f.sim.scale(), "ratio": ratio, "score": f.score, "margin": f.margin, "drawn_off_scale": f.off_scale, "used": true})
                     }
                     None => json!({"sheet": number, "level": level, "method": "none", "used": false, "ratio": ratio,
+                    "linework": (!why.is_empty()).then_some(&why),
                     "why_not": if tgt.is_empty() {
                         "its level has no plan to put it onto".to_string()
                     } else if let Some(o) = &other {
@@ -31327,6 +31639,104 @@ fn arch_placer(
                     "why_not": got.is_none().then_some("its linework doesn't lie on the plan beside it at the sheet's scale")}),
             );
             fits.lock().ok()?.insert((bi, vi), got);
+            got
+        }
+    };
+    // A sheet of several plan views (Q6640: a power plan beside a lighting plan of the floor, a
+    // mezzanine's plan beside the floor below's) is no one drawing of its level's plan: each view
+    // its own linework laid on the plan, as a sheet of one view would be. Each view the sheet's
+    // titles name ([`own_views_titled`], a plan or not) holds the linework nearer its region than
+    // any other's (a title's region can be a part of its view: a row of rooms the corridor parts
+    // from the next); a sheet with no titled views is cut into its blocks of linework
+    // ([`super::sheetreg::SheetLines::view_blocks`]). Never a view titled as another level (the
+    // roof, the site: rule data `sheets.other_level_view_title_words`) unless its level is one,
+    // nor a typical room's or one room's view (stamped into its rooms, Q6159), nor one the job
+    // gave another level, nor a view that is most of its sheet (weighed whole already). Once per
+    // view and level.
+    let view_fit = {
+        let (lines, log, names) = (lines.clone(), log.clone(), sheet_names.clone());
+        let view_rects = view_rects_v;
+        let fits: std::sync::Mutex<std::collections::HashMap<(usize, usize, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
+        let cuts: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<Vec<SheetCut>>>> = Default::default();
+        move |p: [f64; 2], level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
+            let key = level_key(level);
+            let i = lines.sheet_at(p)?;
+            // The sheet's views, once.
+            let cut = {
+                let mut c = cuts.lock().ok()?;
+                match c.get(&i) {
+                    Some(v) => std::sync::Arc::clone(v),
+                    None => {
+                        let v = std::sync::Arc::new(trade_views.get(i).map_or_else(Vec::new, |t| sheet_cut(&lines, i, t)));
+                        c.insert(i, std::sync::Arc::clone(&v));
+                        v
+                    }
+                }
+            };
+            let far = |r: &[f64; 4]| (r[0] - p[0]).max(p[0] - r[2]).max(0.0).hypot((r[1] - p[1]).max(p[1] - r[3]).max(0.0));
+            let vi = (0..cut.len()).min_by(|a, b| far(&cut[*a].seed).total_cmp(&far(&cut[*b].seed)))?;
+            let v = cut.get(vi)?;
+            let titled_as_another = v.title.as_deref().is_some_and(|t| {
+                cadaddy_mepfix::sheet_reader::title_names(t, other_level) && !cadaddy_mepfix::sheet_reader::title_names(level, other_level)
+            });
+            let of_rooms = v.title.as_deref().is_some_and(|t| room_view(t, &room_types.0, &room_types.1));
+            if !v.plan || v.whole || titled_as_another || of_rooms || view_rects.iter().any(|(vk, vr)| *vk != key && inside(vr, mid(&v.seed))) {
+                return None;
+            }
+            let id = (i, vi, key.clone());
+            if let Some(f) = fits.lock().ok()?.get(&id) {
+                return *f;
+            }
+            let tgt = target_v(&key);
+            let other = plan_sheet_v(&key).and_then(|j| match (parts_v.get(i), parts_v.get(j)) {
+                (Some(a), Some(b)) if i != j => super::sheetreg::other_parts(a, b),
+                _ => None,
+            });
+            if tgt.is_empty() || other.is_some() {
+                fits.lock().ok()?.insert(id, None);
+                return None;
+            }
+            let ratio = super::sheetreg::scale_ratio(
+                plan_sheet_v(&key).and_then(|j| plan_upf_v.get(j).copied().flatten()),
+                plan_upf_v.get(i).copied().flatten(),
+                upf,
+            );
+            let started = web_time::Instant::now();
+            let fit = lines.fit_view_why(i, &v.pts, &tgt, ratio, &mut super::grids::FitStats::default());
+            let number = names.get(i).cloned().unwrap_or_default();
+            let region = {
+                let b = cadaddy_geom::Bounds2::from_points(v.pts.iter().copied());
+                if b.is_empty() { v.seed } else { [b.min.x, b.min.y, b.max.x, b.max.y] }
+            };
+            progress_line(&format!(
+                "  placer: {number}'s view {} {:?} on {level} by its linework at {ratio:.3} of its plan: {} ({} view points, {} plan points, {:.1} s)",
+                v.title.as_deref().map_or_else(|| "(untitled block)".to_string(), |t| format!("{t:?}")),
+                region.map(f64::round),
+                match &fit {
+                    Ok(f) => format!(
+                        "scale {:.3}, offset [{:.0}, {:.0}], {:.0}% on the plan, {:.0} points over the next best: used",
+                        f.sim.scale(),
+                        f.sim.tx,
+                        f.sim.ty,
+                        f.score * 100.0,
+                        f.margin * 100.0
+                    ),
+                    Err(why) => format!("no fit ({why})"),
+                },
+                v.pts.len(),
+                tgt.len(),
+                started.elapsed().as_secs_f64()
+            ));
+            let got = fit.as_ref().ok().map(|f| f.sim);
+            log_sheet(
+                &log,
+                json!({"sheet": number, "level": level, "method": "linework view", "view": v.title, "region": region,
+                    "view_points": v.pts.len(), "plan_points": tgt.len(), "ratio": ratio,
+                    "transform": got.map(|m| json!({"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty})),
+                    "scale": got.map(|m| m.scale()), "score": fit.as_ref().ok().map(|f| f.score), "margin": fit.as_ref().ok().map(|f| f.margin),
+                    "drawn_off_scale": fit.as_ref().ok().and_then(|f| f.off_scale), "used": got.is_some(), "why_not": fit.err()}),
+            );
+            fits.lock().ok()?.insert(id, got);
             got
         }
     };
@@ -31504,17 +31914,21 @@ fn arch_placer(
             regions.iter().filter(|(k, _)| *k == key).any(|(_, r)| inside(r, q))
                 || (regions.iter().all(|(k, _)| *k != key) && !planless.contains(&key))
         };
-        place(p, level, &lands).or_else(|| {
-            // An enlarged view the sheet map registered on its overall plan (by the box drawn
-            // round its part of the floor): onto that plan, then from there as its points go.
-            let sheet = sheet_rects.iter().find(|(_, r)| inside(r, p)).map(|(n, _)| n.as_str())?;
-            let e = enlarged.iter().find(|e| {
-                cadaddy_mepfix::printlinks::norm_sheet(&e.sheet) == sheet && inside(&e.reach, p) && !e.inner.iter().any(|r| inside(r, p))
-            })?;
-            let q = e.fit.apply(p);
-            let lands_q = |m: &cadaddy_mepfix::tagid::Sim| lands(&e.fit.then(m));
-            place(q, level, &lands_q).map(|m| e.fit.then(&m))
-        })
+        place(p, level, &lands)
+            .or_else(|| {
+                // An enlarged view the sheet map registered on its overall plan (by the box drawn
+                // round its part of the floor): onto that plan, then from there as its points go.
+                let sheet = sheet_rects.iter().find(|(_, r)| inside(r, p)).map(|(n, _)| n.as_str())?;
+                let e = enlarged.iter().find(|e| {
+                    cadaddy_mepfix::printlinks::norm_sheet(&e.sheet) == sheet && inside(&e.reach, p) && !e.inner.iter().any(|r| inside(r, p))
+                })?;
+                let q = e.fit.apply(p);
+                let lands_q = |m: &cadaddy_mepfix::tagid::Sim| lands(&e.fit.then(m));
+                place(q, level, &lands_q).map(|m| e.fit.then(&m))
+            })
+            // Else the plan view holding it, on its own (Q6640): last, after the enlarged views the
+            // sheet map registered (its registration of a view is the job's, by the box round it).
+            .or_else(|| view_fit(p, level).filter(|m| lands(m)))
     };
     // A point is placed once: the build asks again (to place it, to say why not, to stamp).
     let memo: std::sync::Mutex<std::collections::HashMap<(u64, u64, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
@@ -31649,6 +32063,60 @@ fn own_views_titled(views: &SheetViews, d: &cadaddy_doc::Drawing, rect: &[f64; 4
     (plans, others)
 }
 
+/// A sheet's plan views with their titles, and its other views ([`own_views_titled`]).
+type TitledViews = (Vec<([f64; 4], String)>, Vec<[f64; 4]>);
+
+/// One view of a trade sheet cut into its views for fitting view by view (Q6640): the region it
+/// grew from (its title's, or its block of linework), its title, whether it is a plan view, the
+/// sheet's linework it holds, and whether that is most of the sheet's.
+struct SheetCut {
+    seed: [f64; 4],
+    title: Option<String>,
+    plan: bool,
+    pts: Vec<cadaddy_geom::Vec2>,
+    whole: bool,
+}
+
+/// Sheet `i`'s views ([`SheetCut`]): each titled view (`views`: plan views with titles, and the
+/// other views) holds the sheet's linework nearer its region than any other's; a title whose
+/// region takes in most of the sheet is no view (it says nothing of where its view is). With no
+/// titled view left, the sheet's blocks of linework, each its own points.
+fn sheet_cut(lines: &super::sheetreg::SheetLines, i: usize, views: &TitledViews) -> Vec<SheetCut> {
+    let all = lines.points(i, None);
+    let most = |n: usize| n as f64 >= VIEW_OF_ITS_SHEET * all.len() as f64;
+    let mut seeds: Vec<([f64; 4], Option<String>, bool)> = views
+        .0
+        .iter()
+        .map(|(r, t)| (*r, Some(t.clone()), true))
+        .chain(views.1.iter().map(|r| (*r, None, false)))
+        .filter(|(r, _, _)| !most(lines.count(i, Some(r))))
+        .take(MAX_SHEET_CUT_VIEWS)
+        .collect();
+    if !seeds.iter().any(|s| s.2) {
+        seeds = lines.view_blocks(i).into_iter().take(MAX_SHEET_CUT_VIEWS).map(|r| (r, None, true)).collect();
+    }
+    let far = |r: &[f64; 4], p: &cadaddy_geom::Vec2| (r[0] - p.x).max(p.x - r[2]).max(0.0).hypot((r[1] - p.y).max(p.y - r[3]).max(0.0));
+    let mut pts: Vec<Vec<cadaddy_geom::Vec2>> = vec![Vec::new(); seeds.len()];
+    for p in &all {
+        if let Some(k) = (0..seeds.len()).min_by(|a, b| far(&seeds[*a].0, p).total_cmp(&far(&seeds[*b].0, p)))
+            && let Some(v) = pts.get_mut(k)
+        {
+            v.push(*p);
+        }
+    }
+    seeds
+        .into_iter()
+        .zip(pts)
+        .map(|((seed, title, plan), pts)| {
+            let whole = most(pts.len());
+            SheetCut { seed, title, plan, pts, whole }
+        })
+        .collect()
+}
+
+/// Views a trade sheet is cut into at most for fitting view by view (Q6640).
+const MAX_SHEET_CUT_VIEWS: usize = 24;
+
 /// The regions of the plan views (not elevations, sections, details, risers, diagrams,
 /// schedules) on each of the sheets `rects`, each sheet read on its own ([`SheetViews`]); a sheet
 /// listed twice is read once.
@@ -31714,6 +32182,10 @@ const MAX_BESIDE_POINTS: usize = 200_000;
 
 /// Other plan views of the floor a level's plan sheet fits onto its plan, at most (Q6641).
 const MAX_BESIDE_VIEWS: usize = 8;
+
+/// A view holding this share of its sheet's linework is the sheet's drawing, weighed whole
+/// already: not fitted again on its own (Q6640).
+const VIEW_OF_ITS_SHEET: f64 = 0.9;
 
 /// Points a job's placer remembers at most.
 const MAX_PLACER_MEMO: usize = 500_000;
@@ -33337,14 +33809,29 @@ fn confirm_plan_level(job: &mut GuidedJob, q: &Question, text: &str) -> Option<S
     Some(format!("sheet {number} is level {level}"))
 }
 
+/// `answered_by` of an always-asked question an unattended job answered with its default, which
+/// leaves the model buildable (Q6668): an assumption, listed in the report for review.
+pub const ASSUMED: &str = "assumed";
+
 fn auto_answer(job: &mut GuidedJob, name: StageName) -> usize {
     let (auto, always) = (job.auto, std::mem::take(&mut job.always_ask));
     let mut answered = Vec::new();
     let mut confirmed: Vec<Question> = Vec::new();
+    let assume = std::mem::take(&mut job.assume_in_auto);
     if let Some(st) = job.stage_mut(name) {
         let asked = st.questions.iter_mut().chain(st.completeness.iter_mut()).map(|q| (q, !auto));
         let samples = st.verify.iter_mut().enumerate().map(|(i, q)| (q, !auto && i < VERIFY_ASKED));
         for (q, asked) in asked.chain(samples) {
+            // Q6668: unattended, an always-asked question whose default leaves the model
+            // buildable takes it as an assumption (listed in the report) instead of stopping.
+            if auto && q.answer.is_none() && always.contains(&q.id) && assume.contains(&q.id) {
+                if let Some(def) = q.default.clone() {
+                    q.answer = Some(Value::String(def));
+                    q.answered_by = Some(ASSUMED.into());
+                    answered.push(q.id.clone());
+                }
+                continue;
+            }
             if q.answer.is_none() && !asked && !always.contains(&q.id) && q.default.is_some() {
                 if is_plausible_default(q) {
                     let def = q.default.clone().unwrap_or_default();
@@ -33360,6 +33847,7 @@ fn auto_answer(job: &mut GuidedJob, name: StageName) -> usize {
         }
     }
     job.always_ask = always;
+    job.assume_in_auto = assume;
     // A default that is a plan's level is applied as the answer would be.
     for q in &confirmed {
         if let Some(def) = q.default.as_deref() {
@@ -33401,12 +33889,26 @@ fn answer_counts(job: &GuidedJob) -> (usize, usize, usize, usize) {
         match (&q.answer, q.answered_by.as_deref()) {
             (None, _) => open += 1,
             // (the sheet-index checkpoint a job was told to go on past: `go_on`)
-            (Some(_), Some("default" | "go_on")) => automatic += 1,
+            (Some(_), Some("default" | "go_on" | ASSUMED)) => automatic += 1,
             (Some(_), Some("auto_guard")) => rejected += 1,
             _ => by_you += 1,
         }
     }
     (automatic, by_you, rejected, open)
+}
+
+/// The always-asked questions an unattended job answered with their default (Q6668): id,
+/// question, the answer assumed and its stage.
+fn assumed_questions(job: &GuidedJob) -> Vec<Value> {
+    job.stages
+        .iter()
+        .flat_map(|st| st.questions.iter().chain(st.verify.iter()).chain(st.completeness.iter()))
+        .filter(|q| q.answered_by.as_deref() == Some(ASSUMED))
+        .map(|q| {
+            let answer = q.answer.as_ref().and_then(Value::as_str).unwrap_or("");
+            json!({"id": q.id, "stage": q.stage.label(), "question": q.question, "assumed": answer})
+        })
+        .collect()
 }
 
 /// The job's mode and how its questions were answered, in words too.
@@ -33415,6 +33917,10 @@ fn answers_value(job: &GuidedJob) -> Value {
     let mut note = format!("{automatic} answered automatically, {by_you} by you");
     if rejected > 0 {
         note.push_str(&format!(", {rejected} rejected by auto-guard (implausible defaults)"));
+    }
+    let assumed = assumed_questions(job).len();
+    if assumed > 0 {
+        note.push_str(&format!(" ({assumed} of them always-asked questions assumed with their default, for review)"));
     }
     if open > 0 {
         note.push_str(&format!(", {open} waiting for an answer"));
@@ -33426,7 +33932,7 @@ fn answers_value(job: &GuidedJob) -> Value {
             note.push_str(" (auto mode: every question with a default took it)");
         }
     }
-    json!({"mode": if job.auto { "auto" } else { "interactive" }, "automatic": automatic, "by_you": by_you, "rejected": rejected, "open": open, "note": note})
+    json!({"mode": if job.auto { "auto" } else { "interactive" }, "automatic": automatic, "assumed": assumed, "by_you": by_you, "rejected": rejected, "open": open, "note": note})
 }
 
 /// A question as `job.next` gives it: with the sheet it is about and its picture, when known.
@@ -33591,6 +34097,9 @@ fn carry_answers(job: &mut GuidedJob, name: StageName) {
         job.worklist.retain(|w| w.id != *new);
         if job.always_ask.remove(new) {
             job.always_ask.insert(old_id.clone());
+        }
+        if job.assume_in_auto.remove(new) {
+            job.assume_in_auto.insert(old_id.clone());
         }
     }
     let mut gone = BTreeSet::new();
@@ -34084,8 +34593,9 @@ fn set_sheet_fact(job: &mut GuidedJob, number: &str, key: &str, value: &str) {
             "level" if r.view.is_none() => {
                 r.level = value.to_string();
                 r.levels.clear();
-                // The answer is the plan's level: it is built (unless it is a site plan).
-                if r.not_built == "no level" {
+                // The answer is the plan's level: it is built (unless it is a site plan; a
+                // reference sheet answered onto a level is that level's plan).
+                if r.not_built == "no level" || r.not_built == REFERENCE_SHEET {
                     r.not_built.clear();
                 }
             }
@@ -35565,6 +36075,17 @@ fn job_warnings(job: &GuidedJob, stats: Option<&ModelStats>) -> Vec<Value> {
     if !rejected.is_empty() {
         w.push(json!({"warning": "auto-guard rejections", "count": rejected.len(), "detail": format!("{} rejected: {}", rejected.len(), rejected.join("; "))}));
     }
+    // Always-asked questions an unattended job assumed with their default (Q6668).
+    let assumed = assumed_questions(job);
+    if !assumed.is_empty() {
+        let said: Vec<String> =
+            assumed.iter().map(|q| format!("{} → {}", q["question"].as_str().unwrap_or(""), q["assumed"].as_str().unwrap_or(""))).collect();
+        w.push(json!({
+            "warning": "assumed in auto mode",
+            "count": assumed.len(),
+            "detail": format!("{} question(s) a person is always asked, answered with their default to finish unattended, for review: {}", assumed.len(), said.join("; ")),
+        }));
+    }
 
     // Elements from the saved model: zero only from a count that saw all of it (Q6270).
     if let Some(ms) = stats {
@@ -35668,7 +36189,7 @@ fn cmd_report(s: &mut Session, _p: &Value) -> Result<Value> {
     for stage in &job.stages {
         for q in stage.questions.iter().chain(stage.verify.iter()).chain(stage.completeness.iter()) {
             if q.answer.is_some() {
-                if matches!(q.answered_by.as_deref(), Some("default" | "go_on")) {
+                if matches!(q.answered_by.as_deref(), Some("default" | "go_on" | ASSUMED)) {
                     automatic += 1;
                 } else {
                     confirmed += 1;
@@ -35844,6 +36365,10 @@ fn job_status_value(job: &GuidedJob, stats: Option<&ModelStats>) -> Value {
         .collect();
     if !rejected_qs.is_empty() {
         v["rejected_questions"] = json!(rejected_qs);
+    }
+    let assumed_qs = assumed_questions(job);
+    if !assumed_qs.is_empty() {
+        v["assumed_questions"] = json!(assumed_qs);
     }
     if let Some(from) = job.rerun_held {
         v["rerun_held"] = json!(from.label());
@@ -36473,6 +36998,63 @@ mod model_stats_tests {
                 assert!(job.always_ask.contains(&asked[0].id));
                 assert_eq!(result["levels_overbuilt"][0]["level"], "Level 1");
                 assert!(job.findings.iter().any(|f| f.severity >= 4 && f.description.starts_with(crate::cmd::wallcheck::OVERBUILT_QUESTION)));
+            }
+        }
+    }
+
+    /// Q6670: an L-shaped slab (2,966 sq ft in an 88' x 39' box) is weighed on its own area: a
+    /// storey with its kitchen read as walls (about 1,080 ft) is asked, though its box would hold
+    /// them; the same storey with its real walls is not.
+    #[test]
+    fn an_l_shaped_slab_holds_its_own_area_of_walls() {
+        use cadaddy_geom::Vec2;
+        let built = |inside: f64| {
+            let mut d = cadaddy_doc::Drawing::new_imperial();
+            let add = |d: &mut cadaddy_doc::Drawing, m: cadaddy_doc::Mesh, part: cadaddy_walk3d::Part| {
+                let mut e = cadaddy_doc::Entity::new(d.new_handle(), cadaddy_doc::EntityKind::Mesh(m));
+                e.common.xdata = crate::cmd::wallgen::tag(part, "Level 1", cadaddy_doc::Handle(0)).into();
+                d.model.push(e);
+            };
+            let (w, h) = (88.0 * 12.0, 39.0 * 12.0);
+            // The slab: 68' x 39' and a 20' x 15.7' wing (2,652 + 314 sq ft).
+            let mut slab = crate::cmd::wallgen::empty_mesh();
+            crate::cmd::wallgen::add_box(&mut slab, Vec2::new(0.0, h / 2.0), Vec2::new(68.0 * 12.0, h / 2.0), h, -4.0, 0.0);
+            let wing = 15.7 * 12.0;
+            crate::cmd::wallgen::add_box(&mut slab, Vec2::new(68.0 * 12.0, wing / 2.0), Vec2::new(w, wing / 2.0), wing, -4.0, 0.0);
+            add(&mut d, slab, cadaddy_walk3d::Part::Floor);
+            let wall = |d: &mut cadaddy_doc::Drawing, a: (f64, f64), b: (f64, f64)| {
+                let mut m = crate::cmd::wallgen::empty_mesh();
+                crate::cmd::wallgen::add_box(&mut m, Vec2::new(a.0, a.1), Vec2::new(b.0, b.1), 6.0, 0.0, 108.0);
+                add(d, m, cadaddy_walk3d::Part::Wall);
+            };
+            for (a, b) in [((0.0, 0.0), (w, 0.0)), ((w, 0.0), (w, h)), ((w, h), (0.0, h)), ((0.0, h), (0.0, 0.0))] {
+                wall(&mut d, a, b);
+            }
+            let (mut left, mut x) = (inside * 12.0, 12.0);
+            while left > 0.0 {
+                let l = left.min(h - 12.0);
+                wall(&mut d, (x, 6.0), (x, 6.0 + l));
+                left -= l;
+                x = (x + 7.0).min(w - 12.0);
+            }
+            d
+        };
+        for (inside, over) in [(800.0, true), (250.0, false)] {
+            let mut s = Session::new();
+            s.open_drawing(built(inside), "Sample Building", None);
+            let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+            let mut result = json!({});
+            overbuilt_walls_check(&s, &mut job, &mut result).unwrap();
+            assert_eq!(result.get("levels_overbuilt").is_some(), over, "{inside} ft inside: {result}");
+            if over {
+                let q = job
+                    .stages
+                    .iter()
+                    .flat_map(|st| st.completeness.iter())
+                    .find(|q| q.question.starts_with(crate::cmd::wallcheck::OVERBUILT_QUESTION));
+                let q = q.map(|q| q.question.clone()).unwrap_or_default();
+                // Its floor's own 2,966 sq ft, not its box's 3,432.
+                assert!(q.contains("2966 sq ft"), "{q}");
             }
         }
     }
@@ -38337,6 +38919,37 @@ mod tests {
         assert_eq!(census.unlisted.keys().collect::<Vec<_>>(), ["ZZ"], "the mark listed nowhere is still a question");
         // Kept in the stage's result and read back: the same legends.
         assert_eq!(schedule_legends_from(Some(&schedule_legends_json(&legends))), legends);
+    }
+
+    /// Q6638: the set's legend sheet, no plan the job loads, still speaks for the plans: its
+    /// device schedule's rows of the marks the plans print are read off its page; the rows of
+    /// marks no plan prints are not.
+    #[test]
+    fn a_legend_sheets_device_schedule_speaks_for_the_plans_it_is_not_one_of() {
+        let mut page = cadaddy_doc::Drawing::new_imperial();
+        let rows = [
+            ("DEVICE SCHEDULE", 100.0, 500.0, 8.0),
+            ("MARK", 100.0, 485.0, 5.0),
+            ("DESCRIPTION", 130.0, 485.0, 5.0),
+            ("OS1", 100.0, 472.0, 5.0),
+            ("CEILING OCCUPANCY SENSOR, DUAL TECHNOLOGY", 130.0, 472.0, 5.0),
+            ("VS1", 100.0, 460.0, 5.0),
+            ("WALL VACANCY SENSOR SWITCH", 130.0, 460.0, 5.0),
+            ("XQ", 100.0, 448.0, 5.0),
+            ("SAMPLE DEVICE NO PLAN PRINTS", 130.0, 448.0, 5.0),
+        ];
+        for (v, x, y, h) in rows {
+            page.add(&Space::Model, Common::default(), EntityKind::Text(text(v, x, y, h))).ok();
+        }
+        let tags: BTreeSet<String> = ["OS1", "VS1", "ZZ"].iter().map(|t| t.to_string()).collect();
+        let legends = schedule_legends_on(&[("X-005".to_string(), page, false)], &tags);
+        let types: Vec<&String> = legends.iter().flat_map(|(_, l)| l.types.iter()).collect();
+        assert_eq!(types, ["OS1", "VS1"], "{legends:#?}");
+        let (sheet, l) = legends.first().expect("the legend sheet's rows");
+        assert_eq!(sheet, "X-005");
+        assert!(l.regions.is_empty(), "another page's extents");
+        assert!(l.rows.get("OS1").is_some_and(|r| r.description.contains("OCCUPANCY SENSOR")), "{l:?}");
+        assert!(!l.rows.contains_key("XQ"), "a row no plan prints: {l:?}");
     }
 
     /// Q6165: what a mark resolves to. A row's description (`legend_kind`), else its table (a
@@ -41146,8 +41759,8 @@ mod tests {
         SHEET_VIEW_WALKS.with(|c| c.set(0));
         // The build's placers share one reading of the sheets' views.
         let views = SheetViews::default();
-        let (first, _) = arch_placer(d, &sp, &[], Vec::new(), &[], "A", &views);
-        let (second, _) = arch_placer(d, &sp, &[], Vec::new(), &[], "A", &views);
+        let (first, _) = arch_placer(d, &sp, &[], Vec::new(), &[], "A", &views, Default::default());
+        let (second, _) = arch_placer(d, &sp, &[], Vec::new(), &[], "A", &views, Default::default());
         let walks = SHEET_VIEW_WALKS.with(std::cell::Cell::get);
         assert!(walks <= 1, "the model was walked {walks} times for sheets' views by two placers of 20 levels");
         // The placers still place: a point on level 3's plan stays on it.
@@ -41231,7 +41844,8 @@ mod tests {
             ]
         }))
         .unwrap_or_else(|e| panic!("{e}"));
-        let (place, _) = arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default());
+        let (place, _) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default(), Default::default());
         let at = |p: [f64; 2]| place(p, "Level 1").map(|m| m.apply(p)).map(|q| [q[0].round(), q[1].round()]);
         // A duct's point where M-101 draws it lands where A-101 has that spot, by M-101's tags.
         assert_eq!(at([2560.0, 430.0]), Some([500.0, 400.0]));
@@ -41560,7 +42174,8 @@ mod tests {
             ]
         }))
         .unwrap_or_else(|e| panic!("{e}"));
-        let (place, log) = arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default());
+        let (place, log) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default(), Default::default());
         // A smoke detector in the fourth room drawn on the fire alarm sheet lands in that room on
         // the floor plan (to the linework's resolution: its lines are compared a foot or two apart).
         let p = [10500.0 + 700.0, 1300.0 + 540.0];
@@ -41642,7 +42257,8 @@ mod tests {
             "sheets": [{"number": "A-101", "discipline": "A", "level": "Level 1", "rect": [0, 0, 2600, 1800]}]
         }))
         .unwrap_or_else(|e| panic!("{e}"));
-        let (place, log) = arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default());
+        let (place, log) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default(), Default::default());
         let logged = || log.lock().map(|l| l.clone()).unwrap_or_default();
         // A light in the ceiling plan's fourth room: in that room on the floor plan (to the
         // linework's resolution: its lines are compared a few inches apart).
@@ -41666,7 +42282,8 @@ mod tests {
     #[test]
     fn a_sheet_of_another_building_in_the_same_title_block_is_not_stacked_on_the_plan() {
         let (s, sp) = frame_sheets();
-        let (place, log) = arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default());
+        let (place, log) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default(), Default::default());
         let at = |p: [f64; 2]| place(p, "Level 1").map(|m| m.apply(p));
         // The mechanical plan draws the floor plan's walls where the floor plan's sheet has them:
         // its frame holds.
@@ -41764,7 +42381,8 @@ mod tests {
                 line([x0 + a[0], a[1]], [x0 + b[0], b[1]]);
             }
         }
-        let (place, log) = arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default());
+        let (place, log) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default(), Default::default());
         let l = || log.lock().map(|l| l.clone()).unwrap_or_default();
         // A fixture drawn in a room on the plumbing plan lands in that room, by the frame exactly.
         let p = place([8500.0, 400.0], "Level 1").map(|m| m.apply([8500.0, 400.0])).unwrap_or_else(|| panic!("P-101 not placed: {:#?}", l()));
@@ -41779,6 +42397,216 @@ mod tests {
         // still placed.
         assert!(place([4500.0, 400.0], "Level 1").is_none(), "{l:#?}");
         assert!(place([2500.0, 400.0], "Level 1").is_some(), "{l:#?}");
+    }
+
+    /// Q6640: a trade sheet that prints two plan views of the floor side by side (a power plan
+    /// and a lighting plan, each titled, joined by a rule along their tops), no tags, grids or
+    /// frame to place it by. The whole sheet is twice the plan's width, so its linework had
+    /// nothing to weigh against the plan at the plan's scale, and its views, joined, made one
+    /// block: every device was left out. Each plan view is fitted on its own; a view of another
+    /// floor isn't put on this one.
+    #[test]
+    fn a_trade_sheet_of_two_plan_views_is_fitted_view_by_view() {
+        let mut s = crate::Session::new();
+        // A 200' x 60' floor: two rows of rooms of different sizes and door places either side
+        // of a corridor; the floor above (the mezzanine) another plan of rooms.
+        let floor = |at: [f64; 2], widths: &[f64]| -> Vec<([f64; 2], [f64; 2])> {
+            let total: f64 = widths.iter().sum();
+            let mut segs = vec![([0.0, 0.0], [total, 0.0]), ([0.0, 720.0], [total, 720.0])];
+            let room = |segs: &mut Vec<([f64; 2], [f64; 2])>, x: f64, y: f64, w: f64, h: f64, door: f64| {
+                segs.extend([
+                    ([x, y], [x + door, y]),
+                    ([x + door + 36.0, y], [x + w, y]),
+                    ([x + w, y], [x + w, y + h]),
+                    ([x + w, y + h], [x, y + h]),
+                    ([x, y + h], [x, y]),
+                ]);
+            };
+            let mut x = 0.0;
+            for (i, w) in widths.iter().enumerate() {
+                room(&mut segs, x, 360.0, *w, 360.0, 24.0 + 12.0 * i as f64);
+                room(&mut segs, x, 0.0, *w, 300.0, 30.0 + 9.0 * i as f64);
+                x += w;
+            }
+            segs.into_iter().map(|(a, b)| ([at[0] + a[0], at[1] + a[1]], [at[0] + b[0], at[1] + b[1]])).collect()
+        };
+        let ground: &[f64] = &[180.0, 240.0, 156.0, 300.0, 204.0, 168.0, 276.0, 192.0, 228.0, 216.0];
+        let upper: &[f64] = &[420.0, 132.0, 348.0, 288.0, 156.0, 516.0, 300.0, 240.0];
+        // Sheets of one title block 10000 apart (6000 x 2000): the two levels' plans, the
+        // electrical sheet, a sheet of the two floors' power plans, and two of the title block
+        // alone (so that the title block is the sheets' template).
+        let (power_at, light_at) = ([20500.0, 900.0], [23300.0, 900.0]);
+        let (upper_at, lower_at) = ([30500.0, 900.0], [33300.0, 900.0]);
+        {
+            let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+            let mut one_stroke = |a: [f64; 2], b: [f64; 2]| {
+                d.add(
+                    &Space::Model,
+                    Common { layer: "PDF".into(), ..Common::default() },
+                    EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }),
+                )
+                .ok();
+            };
+            // The title block's border and rules, each one stroke; and the rule along the views'
+            // tops that joins E-501's and E-502's views into one block of linework.
+            let mut frame: Vec<([f64; 2], [f64; 2])> = vec![([20300.0, 1650.0], [25900.0, 1650.0]), ([30300.0, 1650.0], [35900.0, 1650.0])];
+            for x0 in [0.0, 10000.0, 20000.0, 30000.0, 40000.0, 50000.0, 60000.0] {
+                frame.extend([
+                    ([x0 + 20.0, 20.0], [x0 + 5980.0, 20.0]),
+                    ([x0 + 5980.0, 20.0], [x0 + 5980.0, 1980.0]),
+                    ([x0 + 5980.0, 1980.0], [x0 + 20.0, 1980.0]),
+                    ([x0 + 20.0, 1980.0], [x0 + 20.0, 20.0]),
+                    ([x0 + 5700.0, 20.0], [x0 + 5700.0, 1980.0]),
+                    ([x0 + 5700.0, 600.0], [x0 + 5980.0, 600.0]),
+                    ([x0 + 5700.0, 1300.0], [x0 + 5980.0, 1300.0]),
+                ]);
+            }
+            for (a, b) in frame {
+                one_stroke(a, b);
+            }
+            let mut segs = floor([400.0, 800.0], ground);
+            segs.extend(floor([10400.0, 800.0], upper));
+            segs.extend(floor(power_at, ground));
+            segs.extend(floor(light_at, ground));
+            segs.extend(floor(upper_at, upper));
+            segs.extend(floor(lower_at, ground));
+            // E-503: E-501's two views again, untitled and not joined.
+            segs.extend(floor([power_at[0] + 40000.0, power_at[1]], ground));
+            segs.extend(floor([light_at[0] + 40000.0, light_at[1]], ground));
+            // The lighting plans' own lines: fixtures in the rooms.
+            for x0 in [light_at[0], light_at[0] + 40000.0] {
+                for i in 0..20 {
+                    let (x, y) = (x0 + 60.0 + 115.0 * f64::from(i), light_at[1] + 150.0 + 380.0 * f64::from(i % 2));
+                    segs.extend([([x, y], [x + 48.0, y]), ([x + 48.0, y], [x + 48.0, y + 24.0]), ([x + 48.0, y + 24.0], [x, y + 24.0])]);
+                }
+            }
+            // Each wall in 2' strokes, as a print's linework comes in.
+            for (a, b) in segs {
+                let n = ((b[0] - a[0]).hypot(b[1] - a[1]) / 24.0).ceil().max(1.0);
+                for i in 0..n as usize {
+                    let at = |f: f64| Vec3::new(a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, 0.0);
+                    d.add(
+                        &Space::Model,
+                        Common { layer: "PDF".into(), ..Common::default() },
+                        EntityKind::Line(cadaddy_doc::Line { a: at(i as f64 / n), b: at((i + 1) as f64 / n) }),
+                    )
+                    .ok();
+                }
+            }
+            // Each view's title and scale under it.
+            for (at, number, title) in [
+                ([400.0, 800.0], "1", "FIRST FLOOR PLAN"),
+                ([10400.0, 800.0], "1", "MEZZANINE FLOOR PLAN"),
+                (power_at, "1", "POWER PLAN"),
+                (light_at, "2", "LIGHTING PLAN"),
+                (upper_at, "1", "MEZZANINE POWER PLAN"),
+                (lower_at, "2", "FIRST FLOOR POWER PLAN"),
+            ] {
+                for (v, x, y, h) in [
+                    (number, at[0] - 30.0, at[1] - 70.0, 24.0),
+                    (title, at[0] + 40.0, at[1] - 56.0, 24.0),
+                    ("SCALE:  1/4\" = 1'-0\"", at[0] + 40.0, at[1] - 84.0, 12.0),
+                ] {
+                    d.add(&Space::Model, Common { layer: "PDF".into(), ..Common::default() }, EntityKind::Text(text(v, x, y, h))).ok();
+                }
+            }
+        }
+        let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "units_per_foot": 12.0,
+            "levels": [
+                {"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [350, 750, 2850, 1570]},
+                {"name": "Mezzanine", "elevation_ft": 12.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [10350, 750, 12850, 1570]}
+            ],
+            "sheets": [
+                {"number": "A-101", "discipline": "A", "level": "Level 1", "rect": [0, 0, 6000, 2000]},
+                {"number": "A-102", "discipline": "A", "level": "Mezzanine", "rect": [10000, 0, 16000, 2000]},
+                {"number": "E-501", "discipline": "E", "level": "Level 1", "rect": [20000, 0, 26000, 2000]},
+                {"number": "E-502", "discipline": "E", "level": "Mezzanine", "rect": [30000, 0, 36000, 2000]},
+                {"number": "Z-001", "discipline": "G", "rect": [40000, 0, 46000, 2000]},
+                {"number": "Z-002", "discipline": "G", "rect": [50000, 0, 56000, 2000]},
+                {"number": "E-503", "discipline": "E", "level": "Level 1", "rect": [60000, 0, 66000, 2000]}
+            ]
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let (place, log) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default(), Default::default());
+        let logged = || log.lock().map(|l| l.clone()).unwrap_or_default();
+        // A receptacle in the power plan's fourth room and a light in the lighting plan's: each in
+        // that room on the floor plan (to the linework's resolution: its lines are compared a
+        // foot or two apart).
+        let (dx, dy) = (700.0, 540.0);
+        for at in [power_at, light_at] {
+            let p = [at[0] + dx, at[1] + dy];
+            let got = place(p, "Level 1").map(|m| m.apply(p)).unwrap_or_else(|| panic!("{p:?} not placed: {:#?}", logged()));
+            assert!((got[0] - 400.0 - dx).abs() < 18.0 && (got[1] - 800.0 - dy).abs() < 18.0, "{got:?}: {:#?}", logged());
+        }
+        let l = logged();
+        // The whole sheet had nothing to weigh, and the log says how many points each side had.
+        let whole = l.iter().find(|v| v["sheet"] == "E-501" && v["method"] == "none").cloned().unwrap_or(Value::Null);
+        assert!(whole["linework"].as_str().is_some_and(|w| w.contains("nothing to weigh") && w.contains("sheet points")), "{l:#?}");
+        // The power plan's own fit is in the log: its title, its region, its points and the
+        // plan's (the lighting plan lies on E-503's, which its blocks placed).
+        assert!(
+            l.iter().any(|v| v["sheet"] == "E-501"
+                && v["method"] == "linework view"
+                && v["view"] == "POWER PLAN"
+                && v["used"] == true
+                && v["region"].is_array()
+                && v["view_points"].as_u64().is_some_and(|n| n >= 200)
+                && v["plan_points"].as_u64().is_some_and(|n| n >= 200)),
+            "{l:#?}"
+        );
+        // The same two views untitled and apart: the bigger block placed the sheet, and the other
+        // view's devices were left off the building; each block is now a view of its own.
+        for at in [power_at, light_at] {
+            let p = [at[0] + 40000.0 + dx, at[1] + dy];
+            let got = place(p, "Level 1").map(|m| m.apply(p)).unwrap_or_else(|| panic!("{p:?} not placed: {:#?}", logged()));
+            assert!((got[0] - 400.0 - dx).abs() < 18.0 && (got[1] - 800.0 - dy).abs() < 18.0, "{got:?}: {:#?}", logged());
+        }
+        assert!(
+            logged().iter().any(|v| v["sheet"] == "E-503" && v["method"] == "linework view" && v["view"].is_null() && v["used"] == true),
+            "{:#?}",
+            logged()
+        );
+        // A sheet of two floors' plans filed on the mezzanine: the mezzanine's view lands on the
+        // mezzanine's plan; the floor below's view is never put on the mezzanine.
+        let p = [upper_at[0] + 600.0, upper_at[1] + 540.0];
+        let got = place(p, "Mezzanine").map(|m| m.apply(p)).unwrap_or_else(|| panic!("{p:?} not placed: {:#?}", logged()));
+        assert!((got[0] - 10400.0 - 600.0).abs() < 18.0 && (got[1] - 800.0 - 540.0).abs() < 18.0, "{got:?}: {:#?}", logged());
+        let q = [lower_at[0] + dx, lower_at[1] + dy];
+        assert_eq!(place(q, "Mezzanine"), None, "{:#?}", logged());
+        // Its view given to its own level (as the job splits a sheet of several levels' plans), it
+        // lands on that level's plan.
+        let got = place(q, "Level 1").map(|m| m.apply(q)).unwrap_or_else(|| panic!("{q:?} not placed: {:#?}", logged()));
+        assert!((got[0] - 400.0 - dx).abs() < 18.0 && (got[1] - 800.0 - dy).abs() < 18.0, "{got:?}: {:#?}", logged());
+        // A view the sheet map registered on the overall plan (by the box round it) goes where
+        // that registration puts it, not where its own linework would.
+        let registered = EnlargedFit {
+            sheet: "E-501".into(),
+            reach: [power_at[0] - 100.0, power_at[1] - 100.0, power_at[0] + 2300.0, power_at[1] + 800.0],
+            inner: Vec::new(),
+            fit: cadaddy_mepfix::tagid::Sim::scale_offset(1.0, [400.0 - power_at[0] + 60.0, 800.0 - power_at[1]]),
+        };
+        let (place, log) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], vec![registered], &[], "A", &SheetViews::default(), Default::default());
+        let p = [power_at[0] + dx, power_at[1] + dy];
+        let got = place(p, "Level 1").map(|m| m.apply(p)).unwrap_or_else(|| panic!("{p:?} not placed: {:#?}", log.lock().map(|l| l.clone())));
+        assert!((got[0] - 400.0 - dx - 60.0).abs() < 1.0 && (got[1] - 800.0 - dy).abs() < 1.0, "{got:?}");
+        // A view titled as one of the job's room types is a typical room's plan (stamped into the
+        // rooms of its type, Q6159): never fitted onto the floor as a view of its own.
+        let power = BTreeSet::from(["POWER".to_string()]);
+        let (place, log) = arch_placer(
+            s.doc().unwrap_or_else(|e| panic!("{e}")),
+            &sp,
+            &[],
+            Vec::new(),
+            &[],
+            "A",
+            &SheetViews::default(),
+            (BTreeSet::from([power.clone()]), power),
+        );
+        let p = [power_at[0] + dx, power_at[1] + dy];
+        assert_eq!(place(p, "Level 1"), None, "{:#?}", log.lock().map(|l| l.clone()));
     }
 
     /// Four sheets of one title block, 4000 units apart: a level's plan whose sheet came in at
@@ -41855,8 +42683,16 @@ mod tests {
     #[test]
     fn a_sheet_of_one_scale_note_fits_an_off_scale_plan_at_their_ratio() {
         let (s, sp) = off_scale_plan_sheets(1.0, 2.0);
-        let (place, log) =
-            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[("A-401".to_string(), 6.0)], "A", &SheetViews::default());
+        let (place, log) = arch_placer(
+            s.doc().unwrap_or_else(|e| panic!("{e}")),
+            &sp,
+            &[],
+            Vec::new(),
+            &[("A-401".to_string(), 6.0)],
+            "A",
+            &SheetViews::default(),
+            Default::default(),
+        );
         let at = |p: [f64; 2]| place(p, "Roof").map(|m| m.apply(p));
         let l = || log.lock().map(|l| l.clone()).unwrap_or_default();
         // The trade sheet's (500, 400) of the walls, drawn twice the plan's size.
@@ -41869,7 +42705,8 @@ mod tests {
 
         // Both at the job's scale: one to one, as before.
         let (s, sp) = off_scale_plan_sheets(1.0, 1.0);
-        let (place, log) = arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default());
+        let (place, log) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "A", &SheetViews::default(), Default::default());
         let p = [4500.0, 400.0];
         let m = place(p, "Roof").map(|m| m.apply(p)).unwrap_or_else(|| panic!("M-401 not placed: {:#?}", log.lock().map(|l| l.clone())));
         assert!((m[0] - 500.0).abs() < 15.0 && (m[1] - 400.0).abs() < 15.0, "{m:?}");
@@ -41933,7 +42770,8 @@ mod tests {
             ]
         }))
         .unwrap_or_else(|e| panic!("{e}"));
-        let (place, log) = arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "M", &SheetViews::default());
+        let (place, log) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &[], Vec::new(), &[], "M", &SheetViews::default(), Default::default());
         let q = place([2800.0, 450.0], "Level 2").map(|m| m.apply([2800.0, 450.0]));
         assert!(q.is_some_and(|q| (q[0] - 500.0).abs() < 1.0 && (q[1] - 400.0).abs() < 1.0), "{q:?} {:#?}", log.lock().map(|l| l.clone()));
         let l = log.lock().map(|l| l.clone()).unwrap_or_default();
@@ -44528,6 +45366,167 @@ mod tests {
     }
 
     #[test]
+    fn a_device_the_architectures_enlarged_plan_dimensions_takes_the_dimensioned_spot_not_its_drawn_symbol() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let line = |s: &mut crate::Session, a: [f64; 2], b: [f64; 2]| {
+            s.execute("line", &json!({"points": [a, b]})).unwrap();
+        };
+        // The unit's linework (12' x 24', a cross wall every 4', stubs that tell its ends apart).
+        let unit = |s: &mut crate::Session, o: [f64; 2]| {
+            let mut segs =
+                vec![((0.0, 0.0), (144.0, 0.0)), ((144.0, 0.0), (144.0, 288.0)), ((144.0, 288.0), (0.0, 288.0)), ((0.0, 288.0), (0.0, 0.0))];
+            for k in 1..6 {
+                segs.push(((0.0, 48.0 * f64::from(k)), (144.0, 48.0 * f64::from(k))));
+            }
+            segs.push(((0.0, 100.0), (60.0, 100.0)));
+            segs.push(((100.0, 210.0), (144.0, 210.0)));
+            for ((ax, ay), (bx, by)) in segs {
+                line(s, [o[0] + ax, o[1] + ay], [o[0] + bx, o[1] + by]);
+            }
+        };
+        let sheet = |s: &mut crate::Session, x0: f64| {
+            for (a, b) in
+                [([0.0, 0.0], [2000.0, 0.0]), ([2000.0, 0.0], [2000.0, 1400.0]), ([2000.0, 1400.0], [0.0, 1400.0]), ([0.0, 1400.0], [0.0, 0.0])]
+            {
+                line(s, [x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+            }
+        };
+        let text = |s: &mut crate::Session, at: [f64; 2], t: &str, h: f64| {
+            s.execute("text", &json!({"at": at, "text": t, "height": h})).unwrap();
+        };
+        // The electrical sheet: the unit with a receptacle by the west wall (its own "18\" AFF"
+        // by it) and a switch by the east wall, and a general note sending locations and heights
+        // to the architecture's drawings.
+        let (xe, xa) = (4234.0, 7000.0);
+        let lo_e = s.doc().unwrap().handseed;
+        sheet(&mut s, xe);
+        let v = [xe + 300.0, 200.0];
+        unit(&mut s, v);
+        s.execute("circle", &json!({"center": [v[0] + 8.0, v[1] + 20.0], "radius": 4.0})).unwrap();
+        text(&mut s, [v[0] + 15.0, v[1] + 18.0], "18\" AFF", 4.0);
+        text(&mut s, [v[0], v[1] - 19.0], "ENLARGED TWIN SUITE", 7.4);
+        text(&mut s, [v[0], v[1] - 28.0], "SCALE: 1/4\" = 1'-0\"", 4.6);
+        text(&mut s, [xe + 1200.0, 900.0], "GENERAL NOTES", 6.0);
+        text(&mut s, [xe + 1200.0, 880.0], "1. SEE ARCHITECTURAL PLANS FOR DEVICE LOCATIONS AND", 4.0);
+        text(&mut s, [xe + 1205.0, 872.0], "MOUNTING HEIGHTS.", 4.0);
+        let hi_e = s.doc().unwrap().handseed;
+        // The architecture's enlarged plan of the unit: the receptacle 40 in further north on its
+        // wall ("44\" AFF"), the switch 20 in further north on its wall ("38\" AFF"), and a noted
+        // symbol on the south wall nearer the receptacle than its own symbol is (another wall's).
+        let lo_a = s.doc().unwrap().handseed;
+        sheet(&mut s, xa);
+        let w = [xa + 300.0, 200.0];
+        unit(&mut s, w);
+        for (c, note, at) in
+            [([8.0, 60.0], "44\" AFF", [15.0, 58.0]), ([136.0, 150.0], "38\" AFF", [112.0, 148.0]), ([40.0, 8.0], "60\" AFF", [48.0, 10.0])]
+        {
+            s.execute("circle", &json!({"center": [w[0] + c[0], w[1] + c[1]], "radius": 4.0})).unwrap();
+            text(&mut s, [w[0] + at[0], w[1] + at[1]], note, 4.0);
+        }
+        // Q6605: a dimension string west of the unit from the south wall's face to the
+        // receptacle's symbol says 5'-6": the symbol (drawn 60 in up) is 6 in short of its spot.
+        let dl = w[0] - 30.0;
+        line(&mut s, [dl, w[1] - 3.0], [dl, w[1] + 63.0]);
+        for y in [0.0, 60.0] {
+            line(&mut s, [dl - 1.5, w[1] + y - 1.5], [dl + 1.5, w[1] + y + 1.5]);
+            line(&mut s, [dl - 3.0, w[1] + y], [w[0] - 2.0, w[1] + y]);
+        }
+        line(&mut s, [w[0] - 2.0, w[1] + 60.0], [w[0] + 3.0, w[1] + 60.0]);
+        s.execute("text", &json!({"at": [dl - 1.0, w[1] + 22.0], "text": "5'-6\"", "height": 4.0, "rotation": 90.0})).unwrap();
+        // A microwave's receptacle symbol right by the switch, its note a label line over the
+        // height with the leader from the label (a tick by the label, then down to the symbol):
+        // an appliance's height, never the switch's.
+        s.execute("circle", &json!({"center": [w[0] + 136.0, w[1] + 125.0], "radius": 4.0})).unwrap();
+        text(&mut s, [w[0] + 60.0, w[1] + 140.0], "MICROWAVE", 4.0);
+        text(&mut s, [w[0] + 60.0, w[1] + 133.6], "65\" AFF", 4.0);
+        s.execute("pline", &json!({"vertices": [[w[0] + 132.0, w[1] + 125.0], [w[0] + 52.0, w[1] + 142.0], [w[0] + 59.6, w[1] + 142.0]]})).unwrap();
+        // A reading of strokes as a giant "44\" AFF" by the north wall: no note.
+        text(&mut s, [w[0] + 70.0, w[1] + 270.0], "44\" AFF", 40.0);
+        text(&mut s, [w[0], w[1] - 19.0], "UNIT PLAN - TWIN SUITE", 7.4);
+        text(&mut s, [w[0], w[1] - 28.0], "SCALE: 1/4\" = 1'-0\"", 4.6);
+        // Its interior elevation of the east wall (seen from inside: the north end at its left):
+        // the faceplates of the switch and of the microwave's receptacle, and the wall luminaire's
+        // bar 60 in up, 88 in from the north end, its tag's leader on it.
+        let el = [xa + 1000.0, 200.0];
+        for (a, b) in [
+            ((0.0, 0.0), (288.0, 0.0)),
+            ((288.0, 0.0), (288.0, 96.0)),
+            ((288.0, 96.0), (0.0, 96.0)),
+            ((0.0, 96.0), (0.0, 0.0)),
+            ((20.0, 30.0), (60.0, 30.0)),
+        ] {
+            line(&mut s, [el[0] + a.0, el[1] + a.1], [el[0] + b.0, el[1] + b.1]);
+        }
+        s.execute("circle", &json!({"center": [el[0] - 12.0, el[1]], "radius": 3.0})).unwrap();
+        text(&mut s, [el[0] - 20.0, el[1] + 4.0], "F.F.", 2.5);
+        let boxed = |s: &mut crate::Session, c: [f64; 2], w: f64, h: f64| {
+            let (x0, y0, x1, y1) = (c[0] - w / 2.0, c[1] - h / 2.0, c[0] + w / 2.0, c[1] + h / 2.0);
+            s.execute("pline", &json!({"vertices": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "closed": true})).unwrap();
+        };
+        boxed(&mut s, [el[0] + 138.0, el[1] + 38.0], 2.75, 4.5);
+        boxed(&mut s, [el[0] + 163.0, el[1] + 65.0], 2.75, 4.5);
+        boxed(&mut s, [el[0] + 88.0, el[1] + 60.0], 30.0, 2.0);
+        text(&mut s, [el[0] + 120.0, el[1] + 80.0], "X-1", 2.5);
+        line(&mut s, [el[0] + 119.0, el[1] + 80.5], [el[0] + 103.5, el[1] + 60.5]);
+        text(&mut s, [el[0], el[1] - 19.0], "TWIN SUITE - EAST WALL", 7.4);
+        text(&mut s, [el[0], el[1] - 28.0], "SCALE: 1/4\" = 1'-0\"", 4.6);
+        let hi_a = s.doc().unwrap().handseed;
+        unit(&mut s, [10_000.0, 0.0]);
+        let region = |number: &str, discipline: &str, x0: f64| SheetRegion {
+            number: number.into(),
+            level: "T".into(),
+            discipline: discipline.into(),
+            kind: "enlarged_plan".into(),
+            rect: [x0, 0.0, x0 + 2000.0, 1400.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        };
+        // The electrical sheet first: its own note must not win.
+        job.sheet_regions = vec![region("E-41", "E", xe), region("A-77", "A", xa)];
+        job.sheet_spans = vec![SheetSpan { sheet: "E-41".into(), lo: lo_e, hi: hi_e }, SheetSpan { sheet: "A-77".into(), lo: lo_a, hi: hi_a }];
+        let room = |n: &str, x: f64| json!({"name": "TWIN SUITE", "number": n, "level": "Level 2", "outline": [[x, 0], [x + 144.0, 0], [x + 144.0, 288], [x, 288]]});
+        if let Some(st) = job.stage_mut(StageName::Rooms) {
+            st.result = Some(json!({"rooms": [room("201", 10_000.0), room("202", 20_000.0)]}));
+        }
+        // (A second room of the type, not drawn on the floor: no fit there, nothing stamped.)
+        let device = |tag: &str, at: [f64; 2]| super::super::readers::ReadDevice {
+            tag: tag.into(),
+            at,
+            sheet: "E-41".into(),
+            level: "T".into(),
+            ..Default::default()
+        };
+        // (And a data outlet the notes don't speak of, by the north wall, and a wall luminaire by
+        // the east wall.)
+        let mut sconce = device("F1", [v[0] + 140.0, v[1] + 205.0]);
+        sconce.kind = "wall luminaire".into();
+        let read =
+            [device("A", [v[0] + 8.0, v[1] + 20.0]), device("S", [v[0] + 136.0, v[1] + 130.0]), device("D", [v[0] + 72.0, v[1] + 280.0]), sconce];
+        let unplaced: Vec<&super::super::readers::ReadDevice> = read.iter().collect();
+        let mut stamped = stamp_typical_rooms(s.doc().unwrap(), &job, &[], &unplaced).devices;
+        stamped.retain(|d| d.room == "201");
+        assert_eq!(stamped.len(), 4, "{stamped:?}");
+        let heights = typical_heights(s.doc().unwrap(), &job, &mut stamped, &[]);
+        assert_eq!(heights.deferring_sheets, ["E-41"], "{heights:?}");
+        let get = |tag: &str| stamped.iter().find(|d| d.tag == tag).unwrap_or_else(|| panic!("{tag}: {stamped:?}"));
+        // The receptacle: the architecture's 44 in, at the dimensioned 66 in up the west wall (its
+        // symbol is drawn at 60), and it says so; the switch stays at its undimensioned symbol.
+        let a = get("A");
+        assert_eq!(a.aff_in, Some(44.0), "{a:?}");
+        // (Drawn, it would stand at ~61 in: the symbol plus the stamp's own offset of the device
+        // from its symbol.)
+        assert!((a.at[0] - 10_008.0).abs() < 4.0 && (a.at[1] - 66.0).abs() < 2.0, "{a:?} {heights:?}");
+        assert!(a.located.contains("dimensioned 5'-6\"") && a.located.contains("A-77"), "{a:?}");
+        let sw = get("S");
+        assert!((sw.at[1] - 150.0).abs() < 4.0 && !sw.located.contains("dimensioned"), "{sw:?}");
+        assert_eq!((heights.moved, heights.dimensioned), (2, 1), "{heights:?}");
+    }
+
+    #[test]
     fn an_appliance_note_goes_to_the_receptacle_on_its_appliances_circuit_not_the_nearest() {
         // Q6344: the architecture's plan names each kitchenette receptacle's appliance
         // (`MICROWAVE 65" AFF`, `COOKTOP 30" AFF`); the electrical plan prints each receptacle's
@@ -46895,6 +47894,99 @@ mod tests {
         assert_eq!(kept, vec![typical]);
     }
 
+    /// Q6559: a life safety plan prints each floor as a view titled by its floor, with a LIFE
+    /// SAFETY LEGEND of its own (pull stations, card readers). It is a reference sheet: it stays
+    /// whole on no storey and none of its symbols is built; a view titled as a life safety plan
+    /// beside a floor's plan is reference too. The electrical plan's same marks are its devices.
+    #[test]
+    fn a_life_safety_plans_symbols_build_nothing() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let life = "LIFE SAFETY PLAN - 1ST AND 2ND FLOOR";
+        job.sheets = Some(json!({"sheets": [
+            {"number": "QG-1", "title": life, "discipline": "G", "type": "plan"},
+            {"number": "QA-1", "title": "FLOOR PLANS", "discipline": "A", "type": "plan"},
+            {"number": "QE-1", "title": "POWER PLAN", "discipline": "E", "type": "plan"}
+        ]}));
+        job.sheets_loaded = true;
+        // Each sheet 2016 x 1440, its views 300 square titled under them, its legend at its right.
+        let legend: Vec<(&str, f64, f64, f64)> = vec![
+            ("LIFE SAFETY LEGEND", 1500.0, 1200.0, 8.0),
+            ("DPS", 1505.0, 1185.0, 5.0),
+            ("DOUBLE ACTION PULL STATION", 1530.0, 1185.0, 5.0),
+            ("ACR", 1505.0, 1173.0, 5.0),
+            ("ACCESS CONTROL READER", 1530.0, 1173.0, 5.0),
+        ];
+        let sheet = |s: &mut crate::Session,
+                     job: &mut GuidedJob,
+                     n: &str,
+                     x0: f64,
+                     views: &[(f64, &str)],
+                     texts: &[(&str, f64, f64, f64)],
+                     syms: &[(&str, f64, f64)]| {
+            let lo = s.doc().map_or(0, |d| d.handseed);
+            let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+            // Its border.
+            for w in [[0.0, 0.0], [2016.0, 0.0], [2016.0, 1440.0], [0.0, 1440.0], [0.0, 0.0]].windows(2) {
+                if let [a, b] = w {
+                    let l = cadaddy_doc::Line {
+                        a: cadaddy_doc::geom::Vec3::new(x0 + a[0], a[1], 0.0),
+                        b: cadaddy_doc::geom::Vec3::new(x0 + b[0], b[1], 0.0),
+                    };
+                    let _ = d.add(&Space::Model, Common::default(), EntityKind::Line(l));
+                }
+            }
+            for (x, title) in views {
+                drawn_view(d, *x, 100.0, Some(title));
+            }
+            add_sheet(s, texts, syms);
+            let hi = s.doc().map_or(0, |d| d.handseed);
+            job.sheet_spans.push(SheetSpan { sheet: n.into(), lo, hi });
+        };
+        let views = [(100.0, "LIFE SAFETY PLAN - 1ST FLOOR"), (700.0, "LIFE SAFETY PLAN - 2ND FLOOR")];
+        sheet(
+            &mut s,
+            &mut job,
+            "QG-1",
+            0.0,
+            &views,
+            &legend,
+            &[("DPS", 150.0, 150.0), ("ACR", 250.0, 250.0), ("DPS", 750.0, 150.0), ("ACR", 850.0, 250.0)],
+        );
+        let views = [(3100.0, "1ST FLOOR PLAN"), (3700.0, "LIFE SAFETY PLAN - 2ND FLOOR")];
+        sheet(&mut s, &mut job, "QA-1", 3000.0, &views, &[], &[]);
+        sheet(&mut s, &mut job, "QE-1", 6000.0, &[], &[], &[("DPS", 6150.0, 150.0)]);
+        // The regions as the job loads them (the classify step left the reference sheet's level
+        // and the floor plans sheet's empty), then split by their views.
+        let region_of = |n: &str, d: &str, title: &str, level: &str, x: f64| {
+            let (level, levels, not_built) = region_levels(n, d, title, level.to_string(), Vec::new(), "title");
+            SheetRegion { rect: [x, 0.0, x + 2016.0, 1440.0], levels, not_built: not_built.to_string(), ..region(n, &level, d, "plan", x) }
+        };
+        let regions = vec![
+            region_of("QG-1", "G", life, "", 0.0),
+            region_of("QA-1", "A", "FLOOR PLANS", "", 3000.0),
+            region_of("QE-1", "E", "POWER PLAN", "1", 6000.0),
+        ];
+        let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
+        job.sheet_regions = split_view_regions(d, regions, &[false, false, false]);
+        let of = |n: &str| -> Vec<(String, String)> {
+            job.sheet_regions.iter().filter(|r| r.number == n).map(|r| (r.level.clone(), r.not_built.clone())).collect()
+        };
+        assert_eq!(of("QG-1"), [(String::new(), REFERENCE_SHEET.to_string())], "a reference sheet stays whole, on no storey");
+        assert_eq!(
+            of("QA-1"),
+            [("1".to_string(), String::new()), (String::new(), REFERENCE_SHEET.to_string())],
+            "its floor plan view is level 1's, its life safety view reference"
+        );
+        assert!(job.level_at([250.0, 250.0]).is_some_and(|r| !super::super::printmep::building_level(&r.level)));
+        assert!(job.level_at([3800.0, 250.0]).is_some_and(|r| !super::super::printmep::building_level(&r.level)));
+        assert!(job.level_at([3200.0, 250.0]).is_some_and(|r| r.level == "1"));
+        run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+        let on = |sheet: &str| -> Vec<String> { job.devices.iter().filter(|d| d.sheet == sheet).map(|d| d.tag.clone()).collect() };
+        assert!(on("QG-1").is_empty(), "a life safety plan's symbols build nothing: {:?}", on("QG-1"));
+        assert_eq!(on("QE-1"), vec!["DPS".to_string()], "the electrical plan's pull station is its device");
+    }
+
     #[test]
     fn a_floor_plan_title_filed_otherwise_is_asked_and_the_answer_makes_it_the_plan() {
         // Q6514: classify listed a sheet titled as a floor plan but filed as notes, on a floor with
@@ -48121,13 +49213,15 @@ mod tests {
     }
 
     /// MUST 3: no rooms on architectural plans, or no device symbols on electrical plans, is
-    /// asked even in auto mode; with no such plans in the set it takes its default as before.
+    /// always asked when someone is there to answer; with no such plans in the set it takes its
+    /// default as before. Q6668: unattended, its default ("none on these sheets") still builds
+    /// the model, so the job takes it as an assumption, listed in the report, and goes on.
     #[test]
     fn a_stage_that_found_nothing_on_its_plans_is_always_asked() {
-        for with_plans in [true, false] {
+        for (with_plans, auto) in [(true, false), (true, true), (false, false), (false, true)] {
             let mut s = crate::Session::new();
             let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
-            job.auto = true;
+            job.auto = auto;
             job.sheets = Some(json!({"sheets": []}));
             job.sheets_loaded = true;
             job.sheet_regions = if with_plans {
@@ -48140,18 +49234,102 @@ mod tests {
             for stage in [StageName::Rooms, StageName::Devices] {
                 auto_answer(&mut job, stage);
                 let open: Vec<String> = job.stage(stage).map(|st| st.unanswered().iter().map(|q| q.question.clone()).collect()).unwrap_or_default();
-                if with_plans {
-                    assert_eq!(open.len(), 1, "{stage:?}: {open:?}");
-                    let sheet = if stage == StageName::Rooms { "A-101" } else { "E-101" };
-                    assert!(open[0].contains(&format!("({sheet})")), "{open:?}");
-                    let q = job.next_question().map(|q| question_value(&job, q)).unwrap_or_default();
-                    assert_eq!(q["always_asked"], true, "{q}");
-                    assert_eq!(q["sheet"], "A-101", "the sheet to look at: {q}");
-                } else {
-                    assert!(open.is_empty(), "{stage:?}: {open:?}");
+                let zero = job.stage(stage).and_then(|st| st.completeness.iter().find(|q| q.question.starts_with("No ")).cloned()).expect("asked");
+                let sheet = if stage == StageName::Rooms { "A-101" } else { "E-101" };
+                match (with_plans, auto) {
+                    (true, false) => {
+                        assert_eq!(open.len(), 1, "{stage:?}: {open:?}");
+                        assert!(open[0].contains(&format!("({sheet})")), "{open:?}");
+                        let q = job.next_question().map(|q| question_value(&job, q)).unwrap_or_default();
+                        assert_eq!(q["always_asked"], true, "{q}");
+                        assert_eq!(q["sheet"], "A-101", "the sheet to look at: {q}");
+                    }
+                    (true, true) => {
+                        assert!(open.is_empty(), "unattended, the safe default is assumed: {stage:?}: {open:?}");
+                        assert_eq!(zero.answered_by.as_deref(), Some(ASSUMED), "{zero:?}");
+                        assert_eq!(zero.answer.as_ref().and_then(Value::as_str), zero.default.as_deref());
+                        assert!(zero.question.contains(&format!("({sheet})")), "{zero:?}");
+                    }
+                    (false, false) => {
+                        assert_eq!(open.len(), 1, "attended, asked as any question: {stage:?}: {open:?}");
+                        assert!(!job.always_ask.contains(&zero.id), "{zero:?}");
+                    }
+                    (false, true) => {
+                        assert!(open.is_empty(), "{stage:?}: {open:?}");
+                        assert_eq!(zero.answered_by.as_deref(), Some("default"), "no plans: a plain default");
+                    }
                 }
             }
+            let assumed = assumed_questions(&job);
+            let warned = job_warnings(&job, None).into_iter().find(|w| w["warning"] == "assumed in auto mode");
+            if with_plans && auto {
+                assert_eq!(assumed.len(), 2, "{assumed:?}");
+                assert!(assumed.iter().any(|q| q["stage"] == "rooms" && q["assumed"] == "No room tags on these sheets"), "{assumed:?}");
+                let w = warned.expect("the report lists what was assumed");
+                assert!(w["detail"].as_str().unwrap_or("").contains("A-101"), "{w}");
+                assert_eq!(answers_value(&job)["assumed"], 2);
+                // The finding names the plans read and where room names might be.
+                let f = job
+                    .findings
+                    .iter()
+                    .find(|f| f.stage == StageName::Rooms && f.description.starts_with("Rooms stage found 0 rooms"))
+                    .expect("finding");
+                assert!(f.description.contains("(A-101)"), "{f:?}");
+                assert!(
+                    f.actions.iter().any(|a| a.contains("another architectural sheet")) && f.actions.iter().any(|a| a.contains("stroked")),
+                    "{f:?}"
+                );
+                assert!(!f.blocking, "a finding, never a stop");
+            } else {
+                assert!(assumed.is_empty() && warned.is_none(), "{assumed:?}");
+            }
         }
+    }
+
+    /// Q6668: an always-asked question with no safe default (a plan's scale) still stops an
+    /// unattended job; the safe-default one beside it is assumed.
+    #[test]
+    fn auto_mode_still_stops_on_an_always_asked_question_with_no_safe_default() {
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+        job.auto = true;
+        let mut no_default = || {
+            let id = job.next_qid(StageName::Rooms);
+            job.always_ask.insert(id.clone());
+            id
+        };
+        let scale = no_default();
+        let left_out = no_default();
+        let rooms = job.next_qid(StageName::Rooms);
+        job.always_ask.insert(rooms.clone());
+        job.assume_in_auto.insert(rooms.clone());
+        let q = |id: &str, text: &str, default: Option<&str>| Question {
+            id: id.into(),
+            stage: StageName::Rooms,
+            question: text.into(),
+            why: String::new(),
+            choices: Vec::new(),
+            evidence: None,
+            default: default.map(str::to_string),
+            answer_schema: None,
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            kind: QuestionKind::Completeness,
+        };
+        if let Some(st) = job.stage_mut(StageName::Rooms) {
+            st.completeness.push(q(&scale, "Sample plan at what scale?", None));
+            st.completeness.push(q(&left_out, "Sample plan: more walls than the storey can hold?", Some("Build as read")));
+            st.completeness.push(q(
+                &rooms,
+                "No rooms read on the architectural plans (P-1). Are there room tags on them?",
+                Some("No room tags on these sheets"),
+            ));
+        }
+        assert_eq!(auto_answer(&mut job, StageName::Rooms), 1);
+        let open: Vec<String> = job.stage(StageName::Rooms).map(|st| st.unanswered().iter().map(|q| q.id.clone()).collect()).unwrap_or_default();
+        assert_eq!(open, vec![scale, left_out], "no default, or a default not marked safe: still asked");
+        assert_eq!(assumed_questions(&job).len(), 1);
+        assert!(job.always_ask.contains(&rooms) && job.assume_in_auto.contains(&rooms), "the sets are kept");
     }
 
     /// Q6324: room names come only from inside the architectural floor plans' views. A print set
@@ -48304,6 +49482,72 @@ mod tests {
             "{d}"
         );
         assert!(!said[0].blocking, "a finding, never a stop");
+    }
+
+    /// Q6638: a plan with no scale whose storey is built from another sheet's floor plan, read at
+    /// a scale (a trade's plan, a legend sheet filed as a plan), never stops an unattended job: it
+    /// is left out by default and listed for review. A floor plan that is its storey's only one
+    /// is still always asked; attended, the others are asked with leaving them out the default.
+    #[test]
+    fn a_plan_with_no_scale_beside_its_storeys_scaled_floor_plan_is_left_out_by_default_unattended() {
+        let regions = || {
+            vec![
+                region("A-101", "1", "A", "plan", 0.0),
+                region("M-105", "1", "M", "plan", 200.0),
+                region("A-107", "1", "A", "plan", 400.0),
+                region("A-102", "2", "A", "plan", 600.0),
+                region("E-102", "2", "E", "plan", 800.0),
+            ]
+        };
+        let sheets = [
+            json!({"number": "A-101", "title": "FIRST FLOOR PLAN", "type": "plan", "discipline": "A"}),
+            json!({"number": "M-105", "title": "SAMPLE NOTE REFERENCE", "type": "plan", "discipline": "M"}),
+            json!({"number": "A-107", "title": "FIRST FLOOR DIMENSION PLAN", "type": "plan", "discipline": "A"}),
+            json!({"number": "A-102", "title": "SECOND FLOOR PLAN", "type": "plan", "discipline": "A"}),
+            json!({"number": "E-102", "title": "SECOND FLOOR POWER PLAN", "type": "plan", "discipline": "E"}),
+        ];
+        let all: Vec<&Value> = sheets.iter().collect();
+        // A-101 is read at its scale; the others are at paper size.
+        let paper: Vec<String> = ["M-105", "A-107", "A-102", "E-102"].iter().map(|s| s.to_string()).collect();
+        let asked = |job: &GuidedJob| -> Vec<Question> {
+            job.stage(StageName::Rooms)
+                .map(|st| st.completeness.iter().filter(|q| q.question.starts_with(super::super::planscale::NO_SCALE_QUESTION)).cloned().collect())
+                .unwrap_or_default()
+        };
+        // Unattended.
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+        job.auto = true;
+        let mut rs = regions();
+        scale_questions(&mut job, StageName::Rooms, &mut rs, &paper, &all, 1.0);
+        let qs = asked(&job);
+        let names: Vec<&str> = qs.iter().map(|q| q.question.as_str()).collect();
+        assert_eq!(qs.len(), 2, "level 2 has no floor plan read at a scale, so its plans are asked: {names:#?}");
+        assert!(qs.iter().all(|q| job.always_ask.contains(&q.id)), "always asked: {names:#?}");
+        assert!(names.iter().any(|q| q.contains("A-102")) && names.iter().any(|q| q.contains("E-102")), "{names:#?}");
+        for n in ["M-105", "A-107"] {
+            let r = rs.iter().find(|r| r.number == n).expect("region");
+            assert!(r.not_built.starts_with(super::super::planscale::NOT_STOREY_PLAN) && r.not_built.contains("A-101"), "{n} left out: {r:?}");
+        }
+        assert!(rs.iter().any(|r| r.number == "A-101" && r.not_built.is_empty()), "the floor plan is built");
+        let said: Vec<&JobFinding> =
+            job.findings.iter().filter(|f| f.description.contains("left out of the building by default, for review")).collect();
+        assert_eq!(said.len(), 1, "{:#?}", job.findings);
+        let d = &said[0].description;
+        assert!(d.starts_with("2 plan sheet(s)") && d.contains("M-105 \"SAMPLE NOTE REFERENCE\": its storey's floor plan is A-101"), "{d}");
+        assert!(d.contains("A-107"), "{d}");
+        assert!(!said[0].blocking, "a finding, never a stop");
+        // Attended: asked, leaving them out the default; the storeys' own floor plans always.
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+        let mut rs = regions();
+        scale_questions(&mut job, StageName::Rooms, &mut rs, &paper, &all, 1.0);
+        let qs = asked(&job);
+        assert_eq!(qs.len(), 4, "{qs:#?}");
+        for q in &qs {
+            let trade = q.question.contains("M-105") || q.question.contains("A-107");
+            assert_eq!(job.always_ask.contains(&q.id), !trade, "{}", q.question);
+            assert_eq!(q.default.as_deref(), trade.then_some(super::super::planscale::LEAVE_OUT), "{}", q.question);
+        }
+        assert!(rs.iter().all(|r| r.not_built.is_empty()), "nothing left out before the answers");
     }
 
     /// A stage run again asks its questions again: the same ones keep their id and answer; an

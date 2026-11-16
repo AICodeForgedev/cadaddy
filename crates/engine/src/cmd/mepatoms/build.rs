@@ -1078,6 +1078,14 @@ pub(crate) fn mep_tags(level: &str, source: Handle, system: &str, kind: &str, si
 
 /// The atoms of the spec's electrical runs and its devices' boxes, into the model; the counts.
 pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
+    build_named(d, sp, &[])
+}
+
+/// [`build`] of a spec whose runs were moved out of the frame the spec stores them in (each
+/// level's stacking move): `names` holds each run's name as the spec has it (its
+/// [`super::super::mep::run_base`] before the move, by index), so its pieces carry the name every
+/// report and edit finds the run by. A run past the list is named by its own points.
+pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) -> Value {
     let started = web_time::Instant::now();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let rl = rules();
@@ -1765,6 +1773,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             circuits: String::new(),
             panel: ps.get("panel").map(Prop::text).unwrap_or_default(),
             run: String::new(),
+            feeder: String::new(),
             estimated: false,
             source: *h,
             body: Some((centre, along, bw, across, bh)),
@@ -2278,6 +2287,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let col_clear = |b: &DevBox, at: Vec3, top: f64| frame_cols.get_or_init(|| FrameCols::of(dr, sp, &moves, upf)).clear(&b.level, at, top, drop_r);
     let mut planned = plan_knockouts(&paths, &boxes, &gear, &moves, routed_touch, spacing, keep, upf, &col_clear, &mut knocked);
     let (mut chains_n, mut junctions, mut to_boxes, mut to_gear, mut open_ends, mut entry_gaps) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    // The run names given so far (each chain's pieces carry their own).
+    let mut run_names: BTreeSet<String> = BTreeSet::new();
     let mut over_bends = 0usize;
     // Buried raceway that comes up into the raceway above the floor: the project's wiring method
     // there, else the default.
@@ -2383,6 +2394,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                         circuits: m.circuits.clone(),
                         panel: m.panel.clone(),
                         run: String::new(),
+                        feeder: String::new(),
                         estimated: m.estimated,
                         source: Handle(0),
                         body: Some((at, Vec2::new(1.0, 0.0), bw, bh, bd)),
@@ -2579,7 +2591,20 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                     *land = Some(Land::Gear(g.handle));
                 }
             }
-            let run_id = format!("{}#{}", c.runs.first().and_then(|i| sp.mep.runs.get(*i)).map_or_else(String::new, super::super::mep::run_base), ci);
+            // Its name: the spec's name of its first run (in the frame the spec stores it) and
+            // its place among the group's chains, the next free place where another group's
+            // chain from the same spot took it (two feeder legs out of one panel): one name, one
+            // run.
+            let base = c
+                .runs
+                .first()
+                .and_then(|i| names.get(*i).filter(|n| !n.is_empty()).cloned().or_else(|| sp.mep.runs.get(*i).map(super::super::mep::run_base)))
+                .unwrap_or_default();
+            let run_id = (ci..ci.saturating_add(MAX_ATOMS))
+                .map(|k| format!("{base}#{k}"))
+                .find(|n| !run_names.contains(n))
+                .unwrap_or_else(|| format!("{base}#{ci}"));
+            run_names.insert(run_id.clone());
             let source = c
                 .runs
                 .first()
@@ -2625,6 +2650,15 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                 circuits: m.circuits.clone(),
                 panel: m.panel.clone(),
                 run: run_id.clone(),
+                // The leg its first run is of (also one that matches no schedule row: a route
+                // laid against the feed data still says which leg it is).
+                feeder: c
+                    .runs
+                    .first()
+                    .and_then(|i| sp.mep.runs.get(*i))
+                    .filter(|r| super::super::ugplan::is_feeder_run(r) && r.source_sheet.starts_with("feeder "))
+                    .map(|r| r.source_sheet.clone())
+                    .unwrap_or_default(),
                 estimated: m.estimated,
                 source,
                 body: None,
@@ -2797,6 +2831,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             a.extra.push(("junction", near.len().to_string(), "computed: the runs that meet there (a homerun joining a shared raceway)".into()));
             let mut jctx = ctx.clone();
             jctx.run = String::new();
+            jctx.feeder = String::new();
             jctx.source = Handle(0);
             jctx.body = Some((p, Vec2::new(1.0, 0.0), bw, bh, bd));
             jctx.src = rule_source(&br.source);
@@ -2817,6 +2852,65 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                 open_ends = open_ends.saturating_sub(1);
             }
         }
+    }
+    // -- Junction boxes over a hard ceiling (Q6562, NEC 314.29): an access panel under each. --
+    let (mut access_panels, mut access_unknown) = (0usize, 0usize);
+    let junction_boxes: Vec<usize> =
+        atoms.iter().enumerate().filter(|(_, (a, _))| a.kind == "box" && a.extra.iter().any(|x| x.0 == "junction")).map(|(i, _)| i).collect();
+    if !junction_boxes.is_empty() {
+        let jx = super::jboxaccess::Rule::load();
+        let built = super::super::propfill::built_ceilings_with_grids_on_plans(d);
+        for bi in junction_boxes {
+            if atoms.len() >= MAX_ATOMS {
+                break;
+            }
+            let Some((at, ctx)) = atoms.get(bi).map(|(a, c)| (a.a, c.clone())) else { continue };
+            let under = super::jboxaccess::under(sp, &built, &ctx.level, Vec2::new(at.x, at.y), upf);
+            if under == super::jboxaccess::Under::Unknown {
+                access_unknown += 1;
+            }
+            let Some(hard) = super::jboxaccess::over_hard(&under, at.z) else { continue };
+            let why = format!(
+                "the junction box where the runs meet is above {}, where nothing reaches it (NEC 314.29 keeps every box accessible): {} in the ceiling under it",
+                hard.what, jx.panel_item
+            );
+            if let Some(b) = atoms.get_mut(bi) {
+                b.0.extra.push(("design:access", format!("none: above {}", hard.what), "computed: the box as placed".into()));
+                b.0.extra.push(("access", format!("{} in the ceiling under it", jx.panel_item), jx.basis.clone()));
+                b.0.extra.push(("correction:access", format!("{}: {why}", super::jboxaccess::RULE), jx.basis.clone()));
+            }
+            // The panel is flush with the ceiling's underside: an element of its own (the takeoff
+            // counts it), connected to the box it serves.
+            let side = jx.panel_in / 12.0 * upf;
+            let thick = 0.75 / 12.0 * upf;
+            let mut pctx = ctx.clone();
+            pctx.body = Some((Vec3::new(at.x, at.y, hard.z + thick / 2.0), Vec2::new(1.0, 0.0), side, side, thick));
+            pctx.src = rule_source(&jx.basis);
+            pctx.made = Made::Inferred;
+            pctx.basis = jx.basis.clone();
+            let mut panel = Atom::fitting(
+                "access_panel",
+                jx.panel_item.clone(),
+                "access panel",
+                &jx.panel_size,
+                Vec3::new(at.x, at.y, hard.z),
+                Vec3::new(0.0, 0.0, 0.01 * upf),
+                jx.panel_in,
+                &jx.basis,
+            );
+            panel.connects = vec![bi];
+            panel.extra.push(("access_to", "the junction box over it".into(), "computed".into()));
+            panel.extra.push(("ceiling", hard.what.clone(), "computed: the ceiling under the box".into()));
+            // The box's own `connects` stay its runs' ends (its splices are read from them).
+            atoms.push((panel, pctx));
+            access_panels += 1;
+        }
+    }
+    if access_panels > 0 && notes.len() < 200 {
+        notes.push(format!(
+            "{access_panels} junction box(es) above a gypsum ceiling: an access panel in the ceiling under each ({})",
+            super::jboxaccess::RULE
+        ));
     }
     for (base, ends, deg, cite) in bend_notes {
         for e in ends.iter().flatten() {
@@ -2853,6 +2947,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             circuits: String::new(),
             panel: f.from.clone(),
             run: format!("feeder:{}@{}", st.feeder, st.gear),
+            feeder: String::new(),
             estimated: false,
             source: Handle(0),
             body: None,
@@ -3057,6 +3152,9 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         if !ctx.run.is_empty() {
             ps.set("run", Prop::new(ctx.run.clone(), computed()));
         }
+        if !ctx.feeder.is_empty() {
+            ps.set("feeder", Prop::new(ctx.feeder.clone(), computed()).with_note("the feeder leg it is part of, as the routing names it"));
+        }
         if !ctx.circuit.is_empty() {
             ps.set("circuit", Prop::new(ctx.circuit.clone(), computed()));
         }
@@ -3251,6 +3349,9 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         "atomsByKind": by_kind,
         "atomChains": chains_n,
         "junctionBoxes": junctions,
+        // Junction boxes over a gypsum ceiling and the access panels under them (Q6562); boxes
+        // over no ceiling the documents type are left as they are and counted.
+        "junctionAccess": {"accessPanels": access_panels, "ceilingNotKnown": access_unknown, "rule": super::jboxaccess::RULE},
         "deviceBoxes": boxes.len(),
         "boxesMade": box_reasons.values().sum::<usize>(),
         "boxesByReason": box_reasons,
@@ -3376,6 +3477,7 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
         let Some(mut ctx) = atoms.get(p.ctx_of).map(|x| x.1.clone()) else { continue };
         if p.shared {
             ctx.run = String::new();
+            ctx.feeder = String::new();
             ctx.circuit = String::new();
             ctx.circuits = String::new();
             ctx.source = Handle(0);
@@ -3653,6 +3755,7 @@ fn fa_atoms(sp: &BuildingSpec, upf: f64, boxes: &[DevBox], atoms: &mut Vec<(Atom
                     circuits: String::new(),
                     panel: source_tag.clone(),
                     run: r.id.clone(),
+                    feeder: String::new(),
                     estimated: false,
                     source: Handle(0),
                     body: None,
@@ -3816,6 +3919,9 @@ struct AtomCtx {
     circuits: String,
     panel: String,
     run: String,
+    /// The feeder leg it is the raceway or conductors of (`feeder <tag> <from>→<to>`, as the
+    /// routing names its runs); empty off a feeder.
+    feeder: String,
     estimated: bool,
     /// The plan object (or device) it was made for.
     source: Handle,
@@ -4427,15 +4533,17 @@ fn feeder_joints(cut: [Option<Cut>; 2], pieces: &mut Pieces, rw: &super::Raceway
 /// The feeder a feeder's run is routed for (`mep.feeders` index): its source names the feeder's
 /// tag and source (`feeder F7 PA→U-101→U-201`), and the gear it goes to first is the feeder's
 /// end, or a copy of it (`U-101` of a typical `U`). Feeders alike in all three are one type: the
-/// first.
+/// first. A row whose end names that very copy goes before a typical panel's row (Q6680: a
+/// per-copy row `F6 P1→U-101` beside the typical `F6 P1→U`).
 pub(crate) fn feeder_of_run(sp: &BuildingSpec, r: &MepRun) -> Option<usize> {
     let rest = r.source_sheet.strip_prefix("feeder ")?;
-    sp.mep.feeders.iter().take(MAX_RUNS).position(|f| {
-        rest.strip_prefix(&format!("{} {}→", f.tag, f.from)).is_some_and(|to| {
-            let first = to.split('→').next().unwrap_or_default();
-            !f.to.trim().is_empty() && feeder_lands_on(f, first)
-        })
-    })
+    let first_of = |f: &cadaddy_walk3d::Feeder| {
+        rest.strip_prefix(&format!("{} {}→", f.tag, f.from)).map(|to| to.split('→').next().unwrap_or_default().trim().to_string())
+    };
+    let feeders = || sp.mep.feeders.iter().take(MAX_RUNS);
+    feeders()
+        .position(|f| first_of(f).is_some_and(|first| !f.to.trim().is_empty() && f.to.trim().eq_ignore_ascii_case(&first)))
+        .or_else(|| feeders().position(|f| first_of(f).is_some_and(|first| !f.to.trim().is_empty() && feeder_lands_on(f, &first))))
 }
 
 /// Whether a piece of gear is one a feeder lands on: its source, its end, or a copy of its end.
@@ -4905,5 +5013,73 @@ mod tests {
         assert!((conduit_ft - 40.0).abs() < 0.5, "{conduit_ft} ft {r}");
         assert_eq!(r["racewayLaidOnce"]["ft"], json!(20.0), "{r}");
         assert_eq!(r["junctionBoxes"], json!(1), "{r}");
+    }
+
+    /// Q6562: a junction box the build infers over a gypsum ceiling gets an access panel in the
+    /// ceiling under it (NEC 314.29), listed with the box and counted; one over a grid or no
+    /// typed ceiling, or over a ceiling higher than the box, gets none.
+    #[test]
+    fn a_junction_box_over_a_gypsum_ceiling_gets_an_access_panel_under_it() {
+        let routed = |id: &str, end: f64| json!({"system": "E-BRANCH", "level": "Level 1", "id": id, "points": [[0, 0], [240, 0], [240, end]], "size_in": [0.5, 0], "bottoms_ft": [8.0, 8.0], "height_source": "routed"});
+        let build_with = |rcp: serde_json::Value| {
+            let sp = json!({
+                "version": 1, "units_per_foot": 12,
+                "levels": [{"name": "Level 1", "elevation_ft": 0, "height_ft": 10}],
+                "ceiling_types": [{"name": "CX-1", "kind": "gypsum"}, {"name": "CX-2", "kind": "grid"}],
+                "rcp": rcp,
+                "mep": {
+                    "systems": [{"name": "E-BRANCH", "layer": "E-BRANCH", "kind": "conduit", "size_in": [0.5, 0], "bottom_ft": 8, "show": true}],
+                    "runs": [routed("circuit:Level 1:room-1:Q-1#1", 120.0), routed("circuit:Level 1:room-1:Q-1#2", -120.0)]
+                },
+                "tags": [{"id": "circuit:Level 1:room-1:Q-1", "kind": "circuit", "level": "Level 1", "at_ft": [0, 0], "fields": {"circuit": {"value": "Q-1", "source": "plan"}, "panel": {"value": "Q", "source": "plan"}}}]
+            });
+            let sp = cadaddy_walk3d::BuildingSpec::from_json(&sp.to_string()).expect("spec");
+            let mut d = Drawing::default();
+            let r = build(&mut d, &sp);
+            (d, r)
+        };
+        let area = |ty: &str, h: f64| json!({"ceilings": [{"level": "Level 1", "room": "A", "outline": [[-60, -180], [540, -180], [540, 180], [-60, 180]], "height_ft": h, "ceiling_type": ty}]});
+        let of_kind = |d: &Drawing, k: &str| -> Vec<Props> {
+            d.model
+                .iter()
+                .map(|e| props::read(&e.common.xdata))
+                .filter(|ps| ps.get(super::super::ATOM_KEY).map(Prop::text).as_deref() == Some(k))
+                .collect()
+        };
+        let text = |ps: &Props, k: &str| ps.get(k).map(Prop::text).unwrap_or_default();
+        // Over a gypsum ceiling at 7'-6": one panel, at the ceiling, under the box.
+        let (d, r) = build_with(area("CX-1", 7.5));
+        assert_eq!(r["junctionBoxes"], json!(1), "{r}");
+        assert_eq!(r["junctionAccess"]["accessPanels"], json!(1), "{r}");
+        let panels = of_kind(&d, "access_panel");
+        assert_eq!(panels.len(), 1, "{r}");
+        let p = panels.first().expect("panel");
+        assert!(text(p, "item").to_ascii_lowercase().contains("access panel"), "{}", text(p, "item"));
+        assert!(text(p, "ceiling").contains("room A") && text(p, "ceiling").contains("7'-6\""), "{}", text(p, "ceiling"));
+        assert!(text(p, "elevation").parse::<f64>().is_ok_and(|z| (z - 7.5).abs() < 0.1), "flush with the ceiling: {}", text(p, "elevation"));
+        // Counted: the takeoff and the BOM list it.
+        let ix = super::super::Index::of(&d);
+        assert_eq!(
+            ix.rows.iter().filter(|(k, _)| k.kind == "access_panel").map(|(_, t)| t.count).sum::<u64>(),
+            1,
+            "{:?}",
+            ix.rows.keys().map(|k| &k.kind).collect::<Vec<_>>()
+        );
+        // The box keeps the design value beside the correction.
+        let jb: Vec<Props> = of_kind(&d, "box").into_iter().filter(|ps| ps.get("junction").is_some()).collect();
+        let b = jb.first().expect("junction box");
+        assert!(text(b, "design:access").starts_with("none"), "{}", text(b, "design:access"));
+        assert!(text(b, "access").to_ascii_lowercase().contains("access panel"), "{}", text(b, "access"));
+        assert!(text(b, "correction:access").starts_with(super::super::jboxaccess::RULE) && text(b, "correction:access").contains("314.29"));
+        // Over a grid ceiling: reached through its tiles, no panel.
+        let (d, r) = build_with(area("CX-2", 7.5));
+        assert_eq!((r["junctionAccess"]["accessPanels"].clone(), of_kind(&d, "access_panel").len()), (json!(0), 0), "{r}");
+        // A gypsum ceiling over the box (the box in the room under it): no panel.
+        let (d, r) = build_with(area("CX-1", 9.5));
+        assert_eq!(of_kind(&d, "access_panel").len(), 0, "{r}");
+        // No ceiling read: not known, left as it is and counted.
+        let (d, r) = build_with(json!({}));
+        assert_eq!(of_kind(&d, "access_panel").len(), 0, "{r}");
+        assert_eq!(r["junctionAccess"]["ceilingNotKnown"], json!(1), "{r}");
     }
 }

@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1289,
-    "count": 1289,
+    "callableAsJson": 1290,
+    "count": 1290,
     "ids": [
       "-attedit",
       "-block",
@@ -133,6 +133,7 @@
       "bim.completeness",
       "bim.count",
       "bim.dimming",
+      "bim.doorside",
       "bim.element",
       "bim.equipment_sizes",
       "bim.estimate",
@@ -1293,7 +1294,7 @@
       "zoom.realtime",
       "zoom.window"
     ],
-    "inMenus": 549,
+    "inMenus": 550,
     "typed": 565
   },
   "features": {
@@ -1447,7 +1448,7 @@
     "registeredCommands": 1175
   },
   "signedUpdates": true,
-  "version": "0.7.10",
+  "version": "0.7.11",
   "versions": {
     "dwg": {
       "bridge": {
