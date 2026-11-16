@@ -44923,7 +44923,7 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("{e}"));
             // (room, its x): two guest rooms, an office.
-            let rooms = [("GUEST ROOM 101", 0.0), ("GUEST ROOM 102", 200.0), ("OFFICE 103", 400.0)];
+            let rooms = [("GUEST ROOM 7A", 0.0), ("GUEST ROOM 7B", 200.0), ("OFFICE 7C", 400.0)];
             let dv = |tag: &str, kind: &str, at: [f64; 2], aff: f64| super::super::readers::ReadDevice {
                 tag: tag.into(),
                 kind: kind.into(),
