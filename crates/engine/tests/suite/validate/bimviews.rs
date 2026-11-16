@@ -216,7 +216,7 @@ fn floor_and_room_views_one_level_one_room() {
     let r = view(&mut s, json!({"room": "203"}));
     assert_eq!(r["view"], "room");
     assert_eq!(r["breadcrumb"], json!(["Building", "L2", "203"]));
-    assert_eq!(r["offered"], json!(["m", "e", "p", "cabinets", "furniture"]));
+    assert_eq!(r["offered"], json!(["m", "e", "p", "structure", "cabinets", "furniture"]));
     let d = shown(&s);
     let ls = labels(&d);
     assert_eq!(count(&ls, |l| l == "device"), 5, "its four receptacles and its lavatory: {ls:?}");
@@ -278,9 +278,10 @@ fn nothing_gets_past_the_active_view() {
         let (before, after) = per(&mut s, p.clone());
         assert!(!after.is_empty(), "{p}");
         assert!(after.len() < all.len(), "{p}: every object drawn");
-        // The switches add only what the view allows (cabinets, furniture in a room).
+        // The switches add only what the view allows (cabinets, furniture in a room and, since
+        // Q6689, in the Systems view).
         let r = view(&mut s, json!({}));
-        let room = r["view"] == "room";
+        let room = r["view"] == "room" || r["view"] == "systems";
         let extra: Vec<String> = after.difference(&before).filter_map(|h| s.doc().unwrap().model.get(*h)).map(|e| label(e)).collect();
         assert!(extra.iter().all(|l| room && (l == "furniture" || l == "casework")), "{p}: {extra:?}");
     }

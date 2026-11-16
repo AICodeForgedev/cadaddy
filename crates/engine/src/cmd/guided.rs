@@ -4466,6 +4466,19 @@ fn device_census(
             d.is_empty() || cadaddy_mepfix::wordrules::words("sheets.device_disciplines").contains(&d.as_str())
         })
     };
+    // The legends' drawings (Q6719): a circuit label by a symbol makes a receptacle only where the
+    // symbol could be the legend's receptacle, never by an exhaust fan's or a range's drawing.
+    let glyphs: Vec<super::unitmarks::Template> = {
+        let mut out = Vec::new();
+        let mut rule = None;
+        for g in 0..groups {
+            let (Some(t), Some(o)) = (texts.get(g), objects.get(g)) else { continue };
+            let sheet = sheet_of(g);
+            page_templates(d, sheet.split('/').next().unwrap_or(&sheet), t, || o.iter().map(|e| &***e), &mut out, &mut rule);
+        }
+        out
+    };
+    let mut glyph_of: std::collections::HashMap<String, LabelledGlyph> = std::collections::HashMap::new();
     for (g, syms) in symbols.iter().enumerate() {
         if spans.get(g).is_some_and(|sp| ceiling_plans.contains(sp.sheet.split('/').next().unwrap_or(&sp.sheet))) {
             for (_, _, h, _) in syms {
@@ -4562,6 +4575,23 @@ fn device_census(
         // import may hang the letter on another symbol nearby.
         let (subscript_of, compound) =
             if fire_alarm_sheet { fire_alarm_subscripts(syms, texts.get(g).map_or(&[][..], Vec::as_slice)) } else { Default::default() };
+        // What each circuit-labelled symbol's drawing is, by the legends' drawings (Q6719), and
+        // whether the legend's receptacle is found in any of this sheet's: where it is, a labelled
+        // drawing it isn't found in is another drawing (the search works at this sheet's size).
+        let mut outlets_here = false;
+        if electrical(&sheet) && kind.is_empty() && !glyphs.is_empty() {
+            for (tag, _, h, tag_at) in syms {
+                let tag = compound.get(h).unwrap_or(tag);
+                if !is_circuit_tag(tag) {
+                    continue;
+                }
+                let Some(e) = d.model.get(*h) else { continue };
+                let cadaddy_doc::EntityKind::Insert(ins) = &e.kind else { continue };
+                let text_h = tag_at.map_or(0.0, |(_, th)| th);
+                let verdict = glyph_of.entry(ins.block.clone()).or_insert_with(|| labelled_glyph(d, e, &glyphs, text_h));
+                outlets_here |= *verdict == LabelledGlyph::Outlet;
+            }
+        }
         for (tag, at, h, tag_at) in syms {
             if subscript_of.contains(h) {
                 *c.not_device.entry("a fire alarm symbol's subscript (part of its mark)").or_default() += 1;
@@ -4655,6 +4685,23 @@ fn device_census(
                             .find_map(|(ot, _, _, ota)| ota.filter(|(q, qh)| over(*q, *qh, ot)).map(|_| ot.clone()))
                     })
                 });
+                // What the legends' drawings say the symbol is (Q6719): a label printed by another
+                // drawing (an exhaust fan's, a range's) gives that equipment's circuit; a symbol is
+                // a receptacle only when it could be the legend's receptacle.
+                let drawn_as = match d.model.get(*h).map(|e| &e.kind) {
+                    Some(cadaddy_doc::EntityKind::Insert(ins)) => glyph_of.get(&ins.block),
+                    _ => None,
+                };
+                let not_outlet: Option<String> = match drawn_as {
+                    Some(LabelledGlyph::Other(row, legend_sheet)) => Some(format!(
+                        "a circuit label by the {row} drawing of the {legend_sheet} legend: that equipment's circuit, not a receptacle (a device needs its symbol)"
+                    )),
+                    Some(LabelledGlyph::Unmatched) if outlets_here => Some(
+                        "a circuit label by a drawing that is not the legend's receptacle (found by this sheet's other labels): the circuit of what is drawn there, not a receptacle (a device needs its symbol)"
+                            .to_string(),
+                    ),
+                    _ => None,
+                };
                 let fate = if bubble {
                     MarkFate::not_object("a callout bubble: its sheet reference reads like a circuit")
                 } else if !electrical(&sheet) {
@@ -4667,13 +4714,25 @@ fn device_census(
                     MarkFate::not_object(&format!(
                         "a circuit label under the type mark {m}: that device's label (its mark over its circuit), not a receptacle's"
                     ))
+                } else if let Some(why) = &not_outlet {
+                    MarkFate::not_object(why)
                 } else if !building {
                     MarkFate::left_out("receptacle", super::inventory::OUT_OF_SCOPE, "on a sheet of no building level")
                 } else {
                     MarkFate::object("receptacle", "a symbol its circuit labels: a receptacle")
                 };
                 c.fates.push((h.0, fate));
-                if electrical(&sheet) && kind.is_empty() && building && !bubble && mark_over.is_none() && circuit_text(tag, &sheet_numbers) {
+                if not_outlet.is_some() {
+                    *c.not_device.entry("a circuit label by another drawing than the legend's receptacle").or_default() += 1;
+                }
+                if electrical(&sheet)
+                    && kind.is_empty()
+                    && building
+                    && !bubble
+                    && mark_over.is_none()
+                    && not_outlet.is_none()
+                    && circuit_text(tag, &sheet_numbers)
+                {
                     // Its designations printed by it (GFCI, WP, USB…), else a plain one.
                     let near: Vec<&str> = tag_at
                         .map(|(p, h)| {
@@ -5133,6 +5192,17 @@ fn device_census(
             for (i, t) in texts.get(g).into_iter().flatten().enumerate() {
                 let Some((tag, leg)) = super::readers::switch_designation(&t.value) else { continue };
                 let text_handle = text_handles.get(g).and_then(|v| v.get(i)).copied().unwrap_or(0);
+                // A fixture's tag (`X-1 K7,b`: its circuit, its type the documents list, its
+                // switch leg) is no switch's designation (Q6719).
+                if super::unitmarks::fixture_tag(t, &page, luminaire_mark, &sheet_numbers) {
+                    if text_handle != 0 {
+                        c.fates.push((
+                            text_handle,
+                            MarkFate::not_object("a fixture's tag (its circuit, type and switch leg), not a switch's designation"),
+                        ));
+                    }
+                    continue;
+                }
                 let level = job.level_at([t.at.x, t.at.y]);
                 if legend.covers(t.at) || level.is_some_and(|r| !super::printmep::building_level(&r.level)) {
                     continue;
@@ -29630,11 +29700,19 @@ impl LegendTable<'_> {
         sub: &'d cadaddy_doc::Drawing,
         least: usize,
     ) -> Vec<(&cadaddy_mepfix::sheet_facts::TextItem, Vec<&'d cadaddy_doc::EntityKind>)> {
+        self.loose_cells_of(sub, sub.model.iter().map(|e| &**e), least)
+    }
+
+    /// [`Self::loose_cells`] among `objects` of `d` (a sheet's own objects in a drawing of many).
+    fn loose_cells_of<'d>(
+        &self,
+        d: &'d cadaddy_doc::Drawing,
+        objects: impl Iterator<Item = &'d cadaddy_doc::Entity>,
+        least: usize,
+    ) -> Vec<(&cadaddy_mepfix::sheet_facts::TextItem, Vec<&'d cadaddy_doc::EntityKind>)> {
         let h = self.h();
         let (x0, x1) = (self.head.at.x - 3.0 * h, self.desc_x - 0.5 * h);
-        let drawn: Vec<(cadaddy_geom::Bounds2, &cadaddy_doc::EntityKind)> = sub
-            .model
-            .iter()
+        let drawn: Vec<(cadaddy_geom::Bounds2, &cadaddy_doc::EntityKind)> = objects
             .filter(|e| {
                 matches!(
                     e.kind,
@@ -29645,7 +29723,7 @@ impl LegendTable<'_> {
                 )
             })
             .filter_map(|e| {
-                let b = cadaddy_doc::entity_bounds(sub, e, 0);
+                let b = cadaddy_doc::entity_bounds(d, e, 0);
                 (!b.is_empty() && b.min.x >= x0 && b.max.x <= x1 && b.min.y > self.below && b.max.y < self.head.at.y).then_some((b, &e.kind))
             })
             .take(MAX_LEGEND_SYMBOLS)
@@ -29699,49 +29777,111 @@ fn legend_templates(pages: &[(String, cadaddy_doc::Drawing)]) -> (Vec<super::uni
     let mut leg_rule = None;
     for (number, sub) in pages {
         let texts = cadaddy_mepfix::sheet_facts::texts(sub);
-        let tables = legend_tables(&texts);
-        for tb in &tables {
-            if leg_rule.is_none()
-                && let Some(row) = tb.rows.iter().find(|r| says_leg_rule(&r.value))
-            {
-                leg_rule = Some((number.clone(), row.value.trim().to_string()));
-            }
-            let mut cells: Vec<(&cadaddy_mepfix::sheet_facts::TextItem, Vec<super::unitmarks::Piece>)> = Vec::new();
-            for e in sub.model.iter().filter(|e| matches!(e.kind, cadaddy_doc::EntityKind::Insert(_))).take(MAX_LEGEND_SYMBOLS) {
-                let b = cadaddy_doc::entity_bounds(sub, e, 0);
-                if b.is_empty() || !tb.in_column(b.center()) {
-                    continue;
-                }
-                let Some(row) = tb.row_of(b.center()) else { continue };
-                let mut pieces = Vec::new();
-                for part in super::modify::explode_kind(sub, e).unwrap_or_default().iter().take(MAX_TEMPLATE_PARTS) {
-                    super::unitmarks::pieces(&part.kind, &mut pieces);
-                }
-                cells.push((row, pieces));
-            }
-            // (One object may draw a symbol: a closed polyline's triangle.)
-            for (row, cell) in tb.loose_cells(sub, 1) {
-                let mut pieces = Vec::new();
-                for k in cell.into_iter().take(MAX_TEMPLATE_PARTS) {
-                    super::unitmarks::pieces(k, &mut pieces);
-                }
-                cells.push((row, pieces));
-            }
-            // A table of low voltage devices: its symbols are on no power circuit.
-            let low_voltage = tb.title.to_ascii_uppercase().contains("LOW VOLTAGE");
-            for (row, pieces) in cells {
-                let Some((kind, ifc)) = legend_kind(&row.value) else { continue };
-                if let Some(mut tp) = super::unitmarks::Template::new(&row.value, number, kind, ifc, &pieces, row.height)
-                    && !out.contains(&tp)
-                {
-                    tp.low_voltage = low_voltage;
-                    out.push(tp);
-                }
-            }
-        }
+        page_templates(sub, number, &texts, || sub.model.iter().map(|e| &**e), &mut out, &mut leg_rule);
     }
     (out, leg_rule)
 }
+
+/// One sheet's legend drawings into `out` ([`legend_templates`]): its lettering `texts` and its
+/// objects (`objects`, of `d`), and the leg rule's row into `leg_rule` when none is there yet.
+fn page_templates<'d, I: Iterator<Item = &'d cadaddy_doc::Entity>>(
+    d: &'d cadaddy_doc::Drawing,
+    number: &str,
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    objects: impl Fn() -> I,
+    out: &mut Vec<super::unitmarks::Template>,
+    leg_rule: &mut Option<(String, String)>,
+) {
+    let tables = legend_tables(texts);
+    for tb in &tables {
+        if leg_rule.is_none()
+            && let Some(row) = tb.rows.iter().find(|r| says_leg_rule(&r.value))
+        {
+            *leg_rule = Some((number.to_string(), row.value.trim().to_string()));
+        }
+        let mut cells: Vec<(&cadaddy_mepfix::sheet_facts::TextItem, Vec<super::unitmarks::Piece>)> = Vec::new();
+        for e in objects().filter(|e| matches!(e.kind, cadaddy_doc::EntityKind::Insert(_))).take(MAX_LEGEND_SYMBOLS) {
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            if b.is_empty() || !tb.in_column(b.center()) {
+                continue;
+            }
+            let Some(row) = tb.row_of(b.center()) else { continue };
+            let mut pieces = Vec::new();
+            for part in super::modify::explode_kind(d, e).unwrap_or_default().iter().take(MAX_TEMPLATE_PARTS) {
+                super::unitmarks::pieces(&part.kind, &mut pieces);
+            }
+            cells.push((row, pieces));
+        }
+        // (One object may draw a symbol: a closed polyline's triangle.)
+        for (row, cell) in tb.loose_cells_of(d, objects(), 1) {
+            let mut pieces = Vec::new();
+            for k in cell.into_iter().take(MAX_TEMPLATE_PARTS) {
+                super::unitmarks::pieces(k, &mut pieces);
+            }
+            cells.push((row, pieces));
+        }
+        // A table of low voltage devices: its symbols are on no power circuit.
+        let low_voltage = tb.title.to_ascii_uppercase().contains("LOW VOLTAGE");
+        for (row, pieces) in cells {
+            let Some((kind, ifc)) = legend_kind(&row.value) else { continue };
+            if let Some(mut tp) = super::unitmarks::Template::new(&row.value, number, kind, ifc, &pieces, row.height)
+                && !out.contains(&tp)
+            {
+                tp.low_voltage = low_voltage;
+                out.push(tp);
+            }
+        }
+    }
+}
+
+/// What the legends' drawings say a symbol block a circuit label is printed by is (Q6719).
+#[derive(Clone, Debug, PartialEq)]
+enum LabelledGlyph {
+    /// The legend's receptacle (or another outlet's) drawing is found in it.
+    Outlet,
+    /// Another legend row's drawing is (its words, its sheet): an exhaust fan's, a motor's.
+    Other(String, String),
+    /// No legend drawing is found in it.
+    Unmatched,
+    /// Nothing to tell by: no lettering height, nothing drawn.
+    Unknown,
+}
+
+/// The legend drawings `glyphs` found in a symbol block's insert `e` (its lettering `text_h`
+/// high): an outlet's first, else another row's, else none ([`LabelledGlyph`]).
+fn labelled_glyph(d: &cadaddy_doc::Drawing, e: &cadaddy_doc::Entity, glyphs: &[super::unitmarks::Template], text_h: f64) -> LabelledGlyph {
+    if !(text_h.is_finite() && text_h > 0.0) {
+        return LabelledGlyph::Unknown;
+    }
+    let b = cadaddy_doc::entity_bounds(d, e, 0);
+    if b.is_empty() {
+        return LabelledGlyph::Unknown;
+    }
+    let mut pieces = Vec::new();
+    for part in super::modify::explode_kind(d, e).unwrap_or_default().iter().take(MAX_LABELLED_PARTS) {
+        super::unitmarks::pieces(&part.kind, &mut pieces);
+    }
+    if pieces.is_empty() {
+        return LabelledGlyph::Unknown;
+    }
+    let scene = super::unitmarks::Scene::new(pieces, 4.0 * text_h);
+    let area = [b.min.x - text_h, b.min.y - text_h, b.max.x + text_h, b.max.y + text_h];
+    let found = super::unitmarks::find_symbols(glyphs, &scene, area, text_h);
+    let rows: Vec<&super::unitmarks::Template> = found.iter().filter_map(|f| glyphs.get(f.template)).collect();
+    if rows.iter().any(|tp| tp.ifc == "IfcOutlet") {
+        return LabelledGlyph::Outlet;
+    }
+    // (A low voltage outlet's drawing carries no power circuit: the label is a receptacle's drawn
+    // by it, as the device reading takes it.)
+    match rows.iter().find(|tp| !tp.low_voltage && !super::keynotes::lv_kind(&tp.kind)) {
+        Some(tp) => LabelledGlyph::Other(tp.row.clone(), tp.sheet.clone()),
+        None if rows.is_empty() => LabelledGlyph::Unmatched,
+        None => LabelledGlyph::Unknown,
+    }
+}
+
+/// Objects of one labelled symbol block looked at, at most.
+const MAX_LABELLED_PARTS: usize = 256;
 
 /// Objects of one legend symbol looked at, at most.
 const MAX_TEMPLATE_PARTS: usize = 64;
@@ -38004,6 +38144,135 @@ mod tests {
             };
             d.add(&Space::Model, common(), EntityKind::Insert(ins)).ok();
         }
+    }
+
+    /// Q6719 (fix-circuit-label-read-as-device): a circuit label printed by a symbol makes a
+    /// receptacle only where the symbol could be the legend's receptacle. The plan prints `Q-3`
+    /// under an exhaust fan's drawing (a row of the legend) and `Q-8 HOR` by a range's (no row of
+    /// the legend); the legend's duplex receptacle is drawn at the two receptacles labelled
+    /// `Q-1` and `Q-2`. And a fixture's tag (`X-1 K7,b`, or `Z3,b` with Z3 a scheduled luminaire
+    /// type) is no switch's designation, where `D,c` still is.
+    #[test]
+    fn a_circuit_label_by_an_equipment_drawing_is_its_circuit_not_a_receptacle() {
+        use cadaddy_doc::Line;
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [{"number": "E-1", "discipline": "E", "sheet_type": "plan", "level": "1"}]}));
+        job.sheets_loaded = true;
+        job.luminaire_types = vec!["Z3".into()];
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        {
+            let Ok(d) = s.doc_mut() else { panic!("no drawing") };
+            let seg = |a: [f64; 2], b: [f64; 2]| EntityKind::Line(Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) });
+            let round = |c: [f64; 2], r: f64| EntityKind::Circle(Circle { center: Vec3::new(c[0], c[1], 0.0), radius: r });
+            let blocks: [(&str, Vec<EntityKind>); 3] = [
+                // A duplex receptacle: a circle with two bars in it.
+                ("PDF-SYM-31", vec![round([0.0, 0.0], 3.0), seg([-1.0, -2.0], [-1.0, 2.0]), seg([1.0, -2.0], [1.0, 2.0])]),
+                // An exhaust fan: a larger circle with four blades.
+                (
+                    "PDF-SYM-32",
+                    vec![
+                        round([0.0, 0.0], 6.0),
+                        seg([0.0, 0.0], [4.0, 2.0]),
+                        seg([0.0, 0.0], [-2.0, 4.0]),
+                        seg([0.0, 0.0], [-4.0, -2.0]),
+                        seg([0.0, 0.0], [2.0, -4.0]),
+                    ],
+                ),
+                // A range: its box and four burners.
+                (
+                    "PDF-SYM-33",
+                    vec![
+                        seg([-10.0, -7.0], [10.0, -7.0]),
+                        seg([10.0, -7.0], [10.0, 7.0]),
+                        seg([10.0, 7.0], [-10.0, 7.0]),
+                        seg([-10.0, 7.0], [-10.0, -7.0]),
+                        round([-5.0, -3.5], 2.5),
+                        round([5.0, -3.5], 2.5),
+                        round([-5.0, 3.5], 2.5),
+                        round([5.0, 3.5], 2.5),
+                    ],
+                ),
+            ];
+            for (name, parts) in blocks {
+                let mut b = Block::new(name);
+                for kind in parts {
+                    b.entities.push(cadaddy_doc::Entity { handle: d.new_handle(), common: Common::default(), kind });
+                }
+                d.blocks.insert(name.into(), std::sync::Arc::new(b));
+            }
+            let common = || Common { layer: "PDF".into(), ..Common::default() };
+            let texts = [
+                ("ELECTRICAL PLAN", 500.0, 900.0, 8.0),
+                ("SYMBOL LEGEND", 700.0, 800.0, 4.0),
+                ("SYMBOL", 700.0, 785.0, 2.0),
+                ("DESCRIPTION", 730.0, 785.0, 2.0),
+                ("DUPLEX RECEPTACLE", 730.0, 772.0, 2.0),
+                ("EXHAUST FAN", 730.0, 752.0, 2.0),
+                // The range's designation under its circuit.
+                ("HOR", 200.0, 189.0, 2.0),
+                // A fixture's tag: its circuit, then its type and switch leg; a scheduled type
+                // with its leg; a switch's designation.
+                ("X-1", 300.0, 100.0, 2.0),
+                ("K7,b", 306.0, 100.0, 2.0),
+                ("Z3,b", 400.0, 100.0, 2.0),
+                ("D,c", 500.0, 100.0, 2.0),
+            ];
+            for (v, x, y, h) in texts {
+                d.add(&Space::Model, common(), EntityKind::Text(text(v, x, y, h))).ok();
+            }
+            let symbols = [
+                ("PDF-SYM-31", "", 712.0, 773.0),
+                ("PDF-SYM-32", "", 712.0, 753.0),
+                ("PDF-SYM-31", "Q-1", 100.0, 300.0),
+                ("PDF-SYM-31", "Q-2", 160.0, 300.0),
+                ("PDF-SYM-32", "Q-3", 100.0, 200.0),
+                ("PDF-SYM-33", "Q-8", 200.0, 200.0),
+            ];
+            for (block, tag, x, y) in symbols {
+                let attribs = if tag.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Attrib {
+                        tag: "TAG".into(),
+                        text: text(tag, x, y - 8.0, 2.0),
+                        invisible: false,
+                        constant: false,
+                        prompt: String::new(),
+                        props: AttribProps::default(),
+                        multiline: None,
+                        modes: AttribModes::default(),
+                    }]
+                };
+                let ins = Insert {
+                    block: block.into(),
+                    insert: Vec3::new(x, y, 0.0),
+                    scale: Vec3::new(1.0, 1.0, 1.0),
+                    rotation: 0.0,
+                    attribs,
+                    cols: 1,
+                    rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    clip: None,
+                };
+                d.add(&Space::Model, common(), EntityKind::Insert(ins)).ok();
+            }
+        }
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-1", "1", "E", "plan", 0.0) });
+        let census = device_census(&s, &job, &[], &[]);
+        let mut receptacles: Vec<&str> = census.placed.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.as_str()).collect();
+        receptacles.sort_unstable();
+        assert_eq!(receptacles, ["Q-1", "Q-2"], "only the legend's receptacle drawings: {:#?}", census.placed);
+        // Each label left out says why: the fan's legend row, the range's other drawing.
+        let said: Vec<&str> = census.fates.iter().map(|(_, f)| f.reason.as_str()).collect();
+        assert!(said.iter().any(|r| r.contains("the EXHAUST FAN drawing of the E-1 legend")), "{said:#?}");
+        assert!(said.iter().any(|r| r.contains("not the legend's receptacle")), "{said:#?}");
+        let mut switches: Vec<(&str, &str)> = census.placed.iter().filter(|d| !d.leg.is_empty()).map(|d| (d.tag.as_str(), d.leg.as_str())).collect();
+        switches.sort_unstable();
+        assert_eq!(switches, [("SD", "c")], "a fixture's tag is no switch: {:#?}", census.placed);
     }
 
     /// A sheet's keynote list as a page of the print set: its heading and notes (each line a

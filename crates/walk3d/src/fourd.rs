@@ -185,9 +185,10 @@ pub struct Element {
     pub layer: String,
 }
 
-/// The atom parts of a bank's strut support (Q6353): its strut, rods, anchors and nuts, written
+/// The atom parts of a bank's strut support (Q6353): its strut, rods, anchors and nuts (and a
+/// rooftop base where nothing is overhead, Q6685), written
 /// as discrete accessories; the strut straps and riser clamps are their raceway's fittings.
-pub const RACEWAY_SUPPORT_PARTS: &[&str] = &["strut", "rod", "support_anchor", "strut_nut"];
+pub const RACEWAY_SUPPORT_PARTS: &[&str] = &["strut", "rod", "support_anchor", "strut_nut", "roof_support"];
 
 /// What a model-space object is as a 4D element: the IFC class IFC export writes it as (the
 /// same table as `cadaddy-io`'s IFC writer, checked against it there), its storey, its name (a

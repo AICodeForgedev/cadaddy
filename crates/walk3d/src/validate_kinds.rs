@@ -464,7 +464,7 @@ mod tests {
         // A bank's strut support is no piece of any one raceway; its strut straps are.
         assert_eq!(kind("strut_strap"), Some("conduit_fitting"));
         assert_eq!(kind("riser_clamp"), Some("conduit_fitting"));
-        for f in ["strut", "rod", "support_anchor", "strut_nut"] {
+        for f in ["strut", "rod", "support_anchor", "strut_nut", "roof_support"] {
             assert_eq!(class(f), "IfcDiscreteAccessory", "{f}");
             assert_eq!(kind(f), Some("raceway_support"), "{f}");
         }

@@ -19,7 +19,7 @@
 //! lines, the AR export's groups), never the electrical or mechanical work.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, RawTag, Space};
@@ -65,7 +65,17 @@ pub(crate) struct Rules {
     pub same_place_in: f64,
     pub casework: CaseworkRules,
     pub furniture: FurnitureRules,
+    pub layout_objects: LayoutObjects,
     pub repeat: Repeat,
+}
+
+/// Which part a layout object (`bim.layout.object`) is built as: the words that make one
+/// furniture beyond the furniture kinds' own.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct LayoutObjects {
+    pub source: String,
+    pub furniture_words: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1018,6 +1028,238 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, rooms: &[RoomRef]) -> (V
         "notes": notes,
     });
     (casework, furniture)
+}
+
+// ─── Objects placed by hand (Q6696) ─────────────────────────────────────────
+
+/// The id a layout object (`bim.layout.object`) carries first in its `CADADDY_CASEWORK` data.
+pub(crate) const OBJECT_ID_PREFIX: &str = "object:";
+/// The build tag `found:` of a layout object.
+const OBJECT_FOUND: &str = "layout_object";
+/// Most layout objects promoted on opening one drawing (hostile files).
+const MAX_PROMOTE: usize = 100_000;
+
+/// The building spec's levels and drawing units alone, read once per spec text (a pass that
+/// builds nothing else: a large job's spec runs to tens of megabytes, and an agent places a
+/// building's cabinets one call at a time). `None` without a spec.
+pub(crate) fn spec_levels(d: &Drawing) -> Option<Arc<BuildingSpec>> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct OnlyLevels {
+        levels: Vec<cadaddy_walk3d::Level>,
+        units_per_foot: f64,
+    }
+    type Kept = Option<(Weak<Option<String>>, Arc<BuildingSpec>)>;
+    static KEPT: Mutex<Kept> = Mutex::new(None);
+    let spec = &d.building_spec;
+    let text = spec.as_deref().filter(|t| !t.trim().is_empty())?;
+    {
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((w, sp)) = kept.as_ref()
+            && spec.is(w)
+        {
+            return Some(Arc::clone(sp));
+        }
+    }
+    let read: OnlyLevels = serde_json::from_str(text).ok()?;
+    let mut sp = BuildingSpec { levels: read.levels, ..BuildingSpec::default() };
+    if read.units_per_foot.is_finite() && read.units_per_foot > 0.0 {
+        sp.units_per_foot = read.units_per_foot;
+    }
+    let sp = Arc::new(sp);
+    *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = Some((spec.downgrade(), Arc::clone(&sp)));
+    Some(sp)
+}
+
+/// The build part a casework, appliance or furniture object of `kind` is: a casework kind of the
+/// rules data, else a furniture kind (by name or one of its words, or a layout-object furniture
+/// word), else casework (cabinets, counters, appliances).
+pub(crate) fn object_part(kind: &str) -> &'static str {
+    let r = rules();
+    if r.casework.kinds.iter().any(|k| k.kind.eq_ignore_ascii_case(kind)) {
+        return CASEWORK_PART;
+    }
+    let t = spaced(kind);
+    let worded = |w: &String| !w.trim().is_empty() && t.contains(&spaced(w));
+    if r.furniture.kinds.iter().any(|k| k.kind.eq_ignore_ascii_case(kind))
+        || kind_named(r, kind).is_some()
+        || r.layout_objects.furniture_words.iter().any(worded)
+    {
+        FURNITURE_PART
+    } else {
+        CASEWORK_PART
+    }
+}
+
+/// The layer a built element of `part` goes on, and its colour.
+fn part_layer(part: &str) -> (&'static str, u8) {
+    if part == FURNITURE_PART { (FURNITURE_LAYER, 42) } else { (CASEWORK_LAYER, 32) }
+}
+
+/// A casework, appliance or furniture object placed by hand, as its element is written.
+pub(crate) struct HandObject<'a> {
+    pub kind: &'a str,
+    pub tag: &'a str,
+    /// Its level; empty: the level the building spec puts its plan centre on.
+    pub level: &'a str,
+    /// Where it was read (a submittal, an elevation); empty: placed by a person.
+    pub source: &'a str,
+    /// Its box (drawing units, model): the low and the high corner.
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+/// The element `o` is: its layer (made in `d` if missing) and its XDATA — the build tags its
+/// builder writes (part, level, kind, type, size, tag, provenance, `hand:placed`), ahead of `old`
+/// (its `CADADDY_CASEWORK` data, which ties read, and any other application's stay), and its
+/// properties, each with its source (the ones `old` already holds stay).
+pub(crate) fn hand_object_element(d: &mut Drawing, sp: Option<&BuildingSpec>, o: &HandObject, old: &[RawTag]) -> (&'static str, Vec<RawTag>) {
+    let part = object_part(o.kind);
+    let upf = super::elemprops::units_per_foot(d);
+    let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+    let inch = upf / 12.0;
+    let centre = Vec2::new((o.min[0] + o.max[0]) / 2.0, (o.min[1] + o.max[1]) / 2.0);
+    let level = if o.level.trim().is_empty() {
+        sp.and_then(|sp| level_at(&sp.levels, centre.x, centre.y)).map(|l| l.name.clone()).unwrap_or_default()
+    } else {
+        o.level.trim().to_string()
+    };
+    let floor = sp.and_then(|sp| sp.level(&level)).map(|l| l.elevation_ft * upf).filter(|f| f.is_finite());
+    let size = |k: usize| round2((o.max.get(k).copied().unwrap_or(0.0) - o.min.get(k).copied().unwrap_or(0.0)) / inch);
+    let (w_in, d_in, h_in) = (size(0), size(1), size(2));
+    let ty = title(o.kind);
+    let name = if o.tag.is_empty() { ty.clone() } else { o.tag.to_string() };
+    let source = o.source.trim();
+    let (made, basis) = if source.is_empty() {
+        (Made::Inferred, "placed by hand (bim.layout.object) where a person put it".to_string())
+    } else {
+        (Made::Drawn, format!("placed by hand (bim.layout.object) from {source}"))
+    };
+    let t = |v: String| RawTag { code: 1000, value: v.chars().take(250).collect() };
+    let mut x = vec![
+        RawTag { code: 1001, value: super::wallgen::APP.into() },
+        t(part.into()),
+        t(level.clone()),
+        t(Handle(0).hex()),
+        t(name.replace(':', " ")),
+        t(format!("kind:{}", o.kind)),
+        t(format!("type:{ty}")),
+        t(format!("size:{w_in}x{d_in}")),
+        t(format!("found:{OBJECT_FOUND}")),
+    ];
+    if !o.tag.is_empty() {
+        x.push(t(format!("tag:{}", o.tag)));
+    }
+    x.push(t(format!("{}:placed", super::overrides::HAND_TAG)));
+    x.extend(super::provenance::tags(made, &basis));
+    // The build tags and the properties are written again; every other application's data stays.
+    let mut skipping = false;
+    for tg in old {
+        if tg.code == 1001 {
+            skipping = tg.value.trim().eq_ignore_ascii_case(super::wallgen::APP);
+        }
+        if !skipping {
+            x.push(tg.clone());
+        }
+    }
+    let given = if source.is_empty() { Source::user() } else { Source::from_doc(SourceKind::Submittal, source) };
+    let mut store = Props::default();
+    store.set("kind", Prop::new(o.kind.to_string(), given.clone()));
+    store.set("type", Prop::new(ty, given.clone()));
+    if !o.tag.is_empty() {
+        store.set("tag", Prop::new(o.tag.to_string(), given.clone()));
+        store.set("type_mark", Prop::new(o.tag.to_string(), given.clone()));
+    }
+    store.set("width", Prop::new(w_in, given.clone()).with_unit("in"));
+    store.set("depth", Prop::new(d_in, given.clone()).with_unit("in"));
+    store.set("height", Prop::new(h_in, given.clone()).with_unit("in"));
+    if let Some(f) = floor {
+        let mut b = Prop::new(round2((o.min[2] - f) / inch), given.clone()).with_unit("in");
+        b.note = Some("its bottom above the floor".into());
+        store.set("mount_height", b);
+        let mut top = Prop::new(round2((o.max[2] - f) / inch), given.clone()).with_unit("in");
+        top.note = Some("its top above the floor".into());
+        store.set("top_height", top);
+    }
+    if !source.is_empty() {
+        store.set("source_document", Prop::new(source.to_string(), given.clone()));
+    }
+    let mut by = Prop::new("user", Source::computed());
+    by.note = Some("placed by hand (bim.layout.object)".into());
+    store.set("placed_by", by);
+    if !level.is_empty() {
+        store.set("level", Prop::new(level, Source::computed()));
+    }
+    // What was set on it since it was placed outranks what it was placed with.
+    for (k, p) in props::read(old).iter() {
+        store.set(k, p.clone());
+    }
+    let (layer, color) = part_layer(part);
+    ensure_layer(d, layer, color);
+    (layer, props::write(&x, &store))
+}
+
+/// A layout object an older CADaddy placed (a box with `CADADDY_CASEWORK` data whose id is an
+/// `object:` id, without build tags): its kind, tag, source and box, if it is one.
+fn old_layout_object(e: &Entity) -> Option<(String, String, String, [f64; 3], [f64; 3])> {
+    if super::wallgen::made_as(e).is_some() {
+        return None;
+    }
+    let EntityKind::Mesh(m) = &e.kind else { return None };
+    let x = &e.common.xdata;
+    let i = x.iter().position(|t| t.code == 1001 && t.value == super::casework::CASEWORK_APP)?;
+    let field = |k: usize| x.get(i + k).filter(|t| t.code == 1000).map(|t| t.value.clone()).unwrap_or_default();
+    let (id, tag, kind, sheet) = (field(1), field(2), field(3), field(5));
+    if !id.starts_with(OBJECT_ID_PREFIX) || kind.trim().is_empty() {
+        return None;
+    }
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for v in m.vertices.iter().take(100_000).filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+        for (k, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+            if let (Some(a), Some(b)) = (lo.get_mut(k), hi.get_mut(k)) {
+                *a = a.min(c);
+                *b = b.max(c);
+            }
+        }
+    }
+    lo.iter().zip(&hi).all(|(a, b)| a.is_finite() && b > a).then_some((kind, tag, sheet, lo, hi))
+}
+
+/// Layout objects an older CADaddy placed as bare boxes, promoted (on opening the drawing) to the
+/// casework and furniture elements `bim.layout.object` makes now: counted, viewed, exported and
+/// taken off, and kept through every build (an `add` override, as a hand copy). The count
+/// promoted.
+pub(crate) fn promote_layout_objects(d: &mut Drawing) -> usize {
+    let found: Vec<(Handle, String, String, String, [f64; 3], [f64; 3])> = d
+        .model
+        .iter()
+        .take(MAX_SCAN)
+        .filter_map(|e| old_layout_object(e).map(|(k, t, s, lo, hi)| (e.handle, k, t, s, lo, hi)))
+        .take(MAX_PROMOTE)
+        .collect();
+    if found.is_empty() {
+        return 0;
+    }
+    let sp = spec_levels(d);
+    let mut done = Vec::with_capacity(found.len());
+    for (h, kind, tag, source, min, max) in &found {
+        let Some(old) = d.model.get(*h).map(|e| e.common.xdata.to_vec()) else { continue };
+        let level = props::read(&old).get("level").map(Prop::text).unwrap_or_default();
+        let o = HandObject { kind, tag, level: &level, source, min: *min, max: *max };
+        let (layer, x) = hand_object_element(d, sp.as_deref(), &o, &old);
+        let ok = d
+            .modify_entity(*h, |e| {
+                e.common.layer = layer.into();
+                e.common.xdata = x.into();
+            })
+            .is_ok();
+        if ok {
+            done.push(*h);
+        }
+    }
+    let note = "a layout object placed by hand (bim.layout.object), promoted to a model element on opening";
+    let _ = super::overrides::adopt(d, &done, cadaddy_doc::overrides::Author::User, note);
+    done.len()
 }
 
 /// Whether a built element is casework or furniture: its trade key (`cabinets`, `furniture`).

@@ -64,7 +64,7 @@ macro_rules! target_doc {
 }
 macro_rules! tail_doc {
     () => {
-        "reason?: text (why: kept with the correction), by?: user|agent (default user), rebuild?: bool (default true when the model is built: model.build again)"
+        "reason?: text (why: kept with the correction), by?: user|agent (default user), rebuild?: bool (default true when the model is built: only the element, and a moved unit's runs, built again; every other element and hand edit kept as it stands: `scope` says what)"
     };
 }
 
@@ -77,11 +77,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "at?: [x, y] (a terminal's place or a unit's centre), kind?: text (a terminal's: diffuser, register, grille, sprinkler_pendent, sprinkler_upright, sprinkler_sidewall, vav_box; a unit's: ahu, fan_coil, exhaust_fan, pump, water_heater), ",
             "tag?: text (a unit's mark), size_ft?: [x, y] (a unit's plan size), height_ft?: feet (a unit's), systems?: [name] (a unit's), type_mark?: text, properties?: object (a unit's, name → value), ",
             "made?: drawn|derived|inferred (default inferred), basis?: text (why it is there; default the reason), source_sheet?: text, ", tail_doc!(),
-            "} → {edit, status: applied, element, rebuilt, rebuild_error?, mepEdits?}: kept in the spec's mep.edits, applied on every build"
+            "} → {edit, status: applied, element, rebuilt, rebuild_error?, mepEdits?, scope?: {elements_rebuilt, mep_elements_kept, whole_mep, basis}}: kept in the spec's mep.edits, applied on every build"
         )),
         CommandSpec::new("mep.move", "Move MEP Element", run_move).params(concat!(
-            "{", target_doc!(), ", delta_ft?: [dx, dy] (feet), to?: [x, y] (drawing units: where its first point or centre goes), bottom_ft?: feet (over its floor), rise_ft?: feet (up, below 0 down: every height of it; a sloped run keeps its slope), ", tail_doc!(),
-            "} → {edit, status, element, rebuilt}"
+            "{", target_doc!(), ", delta_ft?: [dx, dy] (feet), to?: [x, y] (drawing units: where its first point or centre goes; a unit's runs ending at it follow it, only their last segment laid again), bottom_ft?: feet (over its floor), rise_ft?: feet (up, below 0 down: every height of it; a sloped run keeps its slope), ", tail_doc!(),
+            "} → {edit, status, element, rebuilt, scope?}"
         )),
         CommandSpec::new("mep.resize", "Resize MEP Element", run_resize).params(concat!(
             "{", target_doc!(), ", size_in?: [w, h] | [d] (a run or terminal, inches), size_ft?: [x, y] (equipment, about its centre), height_ft?: feet (equipment), ", tail_doc!(),
@@ -121,6 +121,8 @@ pub(crate) struct Rules {
     pub sprinkler_size_basis: String,
     pub join_part_kinds: Vec<String>,
     pub join_basis: String,
+    pub follow_basis: String,
+    pub scope_basis: String,
 }
 
 pub(crate) fn rules() -> Rules {
@@ -291,6 +293,98 @@ fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// Whether two level names are one level of the spec.
 fn same_level(sp: &BuildingSpec, a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim()) || sp.level(a).zip(sp.level(b)).is_some_and(|(x, y)| x.name == y.name)
+}
+
+/// One end of a run at a unit ([`connected_ends`]): the run, and which of its ends are there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct End {
+    pub run: usize,
+    pub first: bool,
+    pub last: bool,
+}
+
+/// The duct and pipe runs of `q`'s systems (any duct or pipe when it names none) on its level
+/// with an end at it: on its casing or within the rules' equipment reach, as the build joins
+/// them ([`join`]). None for electrical gear (fed by its feeders) or a riser (it passes the level).
+pub(crate) fn connected_ends(sp: &BuildingSpec, q: &MepEquipment) -> Vec<End> {
+    let r = rules();
+    if r.unconnected_kinds.iter().any(|u| u.eq_ignore_ascii_case(q.kind.trim())) {
+        return Vec::new();
+    }
+    let reach = r.equipment_reach_ft.max(0.0) * upf(sp);
+    let (lo, hi) =
+        ([q.min[0].min(q.max[0]) - reach, q.min[1].min(q.max[1]) - reach], [q.min[0].max(q.max[0]) + reach, q.min[1].max(q.max[1]) + reach]);
+    let inside = |p: Option<&[f64; 2]>| p.is_some_and(|p| p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1]);
+    let ducts_pipes =
+        |name: &str| sp.mep.systems.iter().any(|s| s.name.eq_ignore_ascii_case(name) && matches!(s.kind, MepKind::Duct | MepKind::Pipe));
+    let of_unit = |name: &str| q.systems.is_empty() || q.systems.iter().any(|s| s.eq_ignore_ascii_case(name));
+    sp.mep
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| {
+            x.top_ft.is_none() && x.points.len() >= 2 && same_level(sp, &x.level, &q.level) && of_unit(&x.system) && ducts_pipes(&x.system)
+        })
+        .filter_map(|(i, x)| {
+            let (first, last) = (inside(x.points.first()), inside(x.points.last()));
+            (first || last).then_some(End { run: i, first, last })
+        })
+        .collect()
+}
+
+/// A run's end at a moved unit follows it by `d` (Q6717): a run with both ends there moves whole;
+/// else only its last segment is laid again, square to the run as it was (a turn put in where the
+/// segment ran straight along x or y and the unit moved across it), the rest kept. The end's
+/// design place stays beside the new one as a correction.
+fn drag_end(r: &mut MepRun, end: End, d: [f64; 2], reason: &str, rule: &str, upf: f64) {
+    let pt = |p: [f64; 2]| format!("{:.2},{:.2} ft", p[0] / upf, p[1] / upf);
+    let n = r.points.len();
+    if n < 2 || !(end.first || end.last) {
+        return;
+    }
+    if end.first && end.last {
+        let was = r.points.first().copied().unwrap_or_default();
+        for p in &mut r.points {
+            *p = [p[0] + d[0], p[1] + d[1]];
+        }
+        let now = r.points.first().copied().unwrap_or_default();
+        push_correction(&mut r.corrections, "position", pt(was), pt(now), reason, rule);
+        return;
+    }
+    // Work on the end as the path's last point; turned back after.
+    if end.first {
+        r.points.reverse();
+        r.bottoms_ft.reverse();
+    }
+    let (Some(&prev), Some(&was)) = (r.points.get(n - 2), r.points.get(n - 1)) else { return };
+    let now = [was[0] + d[0], was[1] + d[1]];
+    let (dx, dy) = ((was[0] - prev[0]).abs(), (was[1] - prev[1]).abs());
+    let near = |a: [f64; 2], b: [f64; 2]| dist(a, b) <= 1e-6 * upf.max(1.0);
+    let turn = if dy <= dx * 1e-3 {
+        Some([now[0], prev[1]])
+    } else if dx <= dy * 1e-3 {
+        Some([prev[0], now[1]])
+    } else {
+        None
+    }
+    .filter(|t| !near(*t, now) && !near(*t, prev));
+    if let Some(last) = r.points.last_mut() {
+        *last = now;
+    }
+    if let Some(t) = turn {
+        r.points.insert(n - 1, t);
+        // The new segment at the unit stands at the height of the one it turns off.
+        let b = r.bottoms_ft.last().copied().unwrap_or(0.0);
+        if r.bottoms_ft.len() + 2 == r.points.len() {
+            r.bottoms_ft.push(b);
+        }
+    }
+    if end.first {
+        r.points.reverse();
+        r.bottoms_ft.reverse();
+    }
+    let key = if end.first { "first_point" } else { "last_point" };
+    push_correction(&mut r.corrections, key, pt(was), pt(now), reason, rule);
 }
 
 /// Where `e`'s element is in `sp` now: by the edit that added it, else by its level, system or
@@ -578,14 +672,29 @@ fn apply_one(sp: &mut BuildingSpec, e: &MepEdit, tol: f64) -> std::result::Resul
                     }
                 }
                 At::Equipment(i) => {
+                    // The runs ending at the unit where it stood follow it (Q6717).
+                    let ends = match (d, sp.mep.equipment.get(i)) {
+                        (Some(_), Some(q)) => connected_ends(sp, q),
+                        _ => Vec::new(),
+                    };
                     let q = sp.mep.equipment.get_mut(i).ok_or("the equipment is gone")?;
+                    let tag = q.tag.clone();
                     if let Some(d) = d {
                         let was = centre(q);
                         q.min = [q.min[0] + d[0], q.min[1] + d[1]];
                         q.max = [q.max[0] + d[0], q.max[1] + d[1]];
                         let now = centre(q);
                         push_correction(&mut q.corrections, "position", pt(was), pt(now), &reason, &rule);
+                        let why =
+                            format!("follows {} moved ({reason}): {}", if tag.is_empty() { "the unit" } else { tag.as_str() }, rules().follow_basis);
+                        for end in &ends {
+                            if let Some(r) = sp.mep.runs.get_mut(end.run) {
+                                drag_end(r, *end, d, &why, &rule, upf);
+                                r.edited_by = if e.by.is_empty() { "user".into() } else { e.by.clone() };
+                            }
+                        }
                     }
+                    let q = sp.mep.equipment.get_mut(i).ok_or("the equipment is gone")?;
                     if let Some(b) = b {
                         push_correction(&mut q.corrections, "bottom_ft", feet_text(q.bottom_ft), feet_text(b), &reason, &rule);
                         q.bottom_ft = b;
@@ -1265,6 +1374,9 @@ fn commit(cmd: &str, s: &mut Session, p: &Value, mut sp: BuildingSpec, mut e: Me
     e.id = next_id(&sp);
     e.by = by_param(cmd, p)?;
     e.reason = text(cmd, p, "reason")?.unwrap_or_default();
+    let mut before = sp.clone();
+    apply(&mut before);
+    let old = if e.op == "add" { None } else { find(&before, &e, rules().match_ft.max(0.0) * upf(&before)).ok() };
     sp.mep.edits.push(e.clone());
     let mut v = sp.clone();
     let out = apply(&mut v);
@@ -1272,9 +1384,11 @@ fn commit(cmd: &str, s: &mut Session, p: &Value, mut sp: BuildingSpec, mut e: Me
         return Err(bad(cmd, o.why.clone()));
     }
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-    let element = locate(&v, &e).map_or(Value::Null, |at| element_json(&v, at));
+    let new = locate(&v, &e);
+    let element = new.map_or(Value::Null, |at| element_json(&v, at));
     let mut r = json!({"edit": serde_json::to_value(&e).unwrap_or(Value::Null), "status": "applied", "element": element});
-    rebuild(cmd, s, p, &mut r)?;
+    let scope = Scope::of(before, v, old, new, e.op == "move");
+    rebuild(cmd, s, p, &mut r, scope)?;
     s.echo(format!(
         "{} {}: {} {} — kept in the building spec's edits; every build applies it.",
         e.id,
@@ -1285,24 +1399,259 @@ fn commit(cmd: &str, s: &mut Session, p: &Value, mut sp: BuildingSpec, mut e: Me
     Ok(r)
 }
 
-/// `model.build` again when asked (by default when the model is built).
-fn rebuild(cmd: &str, s: &mut Session, p: &Value, r: &mut Value) -> Result<()> {
-    let built = super::buildrec::read(s.doc()?).is_some() || s.state().is_ok_and(|st| st.wallgen.is_some());
-    if bool_param(cmd, p, "rebuild")?.unwrap_or(built) {
-        match s.execute("model.build", &json!({"echo": false})) {
-            Ok(b) => {
-                r["rebuilt"] = json!(true);
-                r["mepEdits"] = b.get("mepEdits").cloned().unwrap_or(Value::Null);
-            }
-            Err(err) => {
-                r["rebuilt"] = json!(false);
-                r["rebuild_error"] = json!(err.to_string());
+/// What one edit builds again (Q6717): its element in the spec as the builds saw it before the
+/// edit (`old`, in `before`) and after it (`new`, in `after`), and for a moved unit the runs
+/// ending at it (they follow it). Nothing named in either: the edit's element is found in
+/// neither, and every MEP element is built again.
+#[derive(Default)]
+pub(crate) struct Scope {
+    before: BuildingSpec,
+    after: BuildingSpec,
+    old: BTreeSet<At>,
+    new: BTreeSet<At>,
+}
+
+impl Scope {
+    fn of(before: BuildingSpec, after: BuildingSpec, old: Option<At>, new: Option<At>, moved: bool) -> Scope {
+        let mut sc = Scope { old: old.into_iter().collect(), new: new.into_iter().collect(), ..Scope::default() };
+        if moved {
+            // A moved unit's runs: those ending where it stood and where it stands (the same
+            // runs: a move leaves the lists' order as it was).
+            let ends = |v: &BuildingSpec, at: Option<At>| match at {
+                Some(At::Equipment(i)) => v.mep.equipment.get(i).map(|q| connected_ends(v, q)).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            for end in ends(&before, old).into_iter().chain(ends(&after, new)) {
+                sc.old.insert(At::Run(end.run));
+                sc.new.insert(At::Run(end.run));
             }
         }
-    } else {
+        sc.before = before;
+        sc.after = after;
+        sc
+    }
+
+    fn is_empty(&self) -> bool {
+        self.old.is_empty() && self.new.is_empty()
+    }
+}
+
+/// `model.build` again when asked (by default when the model is built). On a built model only
+/// what the edit touches is built again ([`Scope`]): the MEP part is built
+/// (`model.build {parts: [mep]}`: no other part is touched) and of it only the pieces of the
+/// edit's element (and a moved unit's runs) are taken; every other element stays as it stands,
+/// with every hand edit (an erase, a move, a correction) and the steps after its build.
+fn rebuild(cmd: &str, s: &mut Session, p: &Value, r: &mut Value, scope: Scope) -> Result<()> {
+    let rec = super::buildrec::read(s.doc()?);
+    let built = rec.is_some() || s.state().is_ok_and(|st| st.wallgen.is_some());
+    if !bool_param(cmd, p, "rebuild")?.unwrap_or(built) {
         r["rebuilt"] = json!(false);
+        return Ok(());
+    }
+    let old_doc = built.then(|| s.state().map(|st| std::sync::Arc::clone(&st.doc)).ok()).flatten();
+    let call = if old_doc.is_some() { json!({"echo": false, "parts": ["mep"]}) } else { json!({"echo": false}) };
+    match s.execute("model.build", &call) {
+        Ok(b) => {
+            r["rebuilt"] = json!(true);
+            r["mepEdits"] = b.get("mepEdits").cloned().unwrap_or(Value::Null);
+            if let Some(old) = old_doc {
+                let whole = scope.is_empty();
+                let (rebuilt, kept) = if whole {
+                    let n = b.get("parts").map(|x| (x["elements_rebuilt"].as_u64().unwrap_or(0), x["elements_kept"].as_u64().unwrap_or(0)));
+                    n.map_or((0, 0), |(a, k)| (a as usize, k as usize))
+                } else {
+                    narrow(s.doc_mut()?, &old, &scope)
+                };
+                r["scope"] = json!({
+                    "elements_rebuilt": rebuilt,
+                    "mep_elements_kept": kept,
+                    "whole_mep": whole,
+                    "basis": rules().scope_basis,
+                });
+                // The steps after the model's build still stand: its record keeps them.
+                if let (Some(old_rec), Some((_, now))) = (rec, s.pending_build.as_mut()) {
+                    now.steps = old_rec.steps;
+                    now.steps_dropped = old_rec.steps_dropped;
+                }
+            }
+        }
+        Err(err) => {
+            r["rebuilt"] = json!(false);
+            r["rebuild_error"] = json!(err.to_string());
+        }
     }
     Ok(())
+}
+
+/// A built MEP piece (not a person's copy).
+fn mep_piece(e: &Entity) -> bool {
+    super::wallgen::made_as(e).as_deref() == Some("mep") && super::revise3d::built_object(e)
+}
+
+/// What a built piece is, as a rebuild makes it again: its level, part, MEP id, tag and system.
+fn piece_key(e: &Entity) -> String {
+    let t = |k: &str| super::bimlook::made_tag(e, k).unwrap_or_default().to_string();
+    format!("{}|{}|{}|{}|{}", super::bspec::made_level(e).unwrap_or_default(), t("part"), t("mepid"), t("tag"), t("system"))
+}
+
+/// A piece's connections (`connects`, hex handles; at most [`MAX_CONNECTS`]).
+fn connects(e: &Entity) -> Vec<Handle> {
+    props::read(&e.common.xdata)
+        .get("connects")
+        .map(Prop::text)
+        .map(|t| t.split([',', ' ']).filter_map(Handle::parse_hex).take(MAX_CONNECTS).collect())
+        .unwrap_or_default()
+}
+
+fn set_connects(d: &mut Drawing, h: Handle, list: &[Handle]) {
+    let _ = d.modify_entity(h, |e: &mut Entity| {
+        let mut ps = props::read(&e.common.xdata);
+        ps.set("connects", Prop::new(list.iter().take(MAX_CONNECTS).map(|x| x.hex()).collect::<Vec<_>>().join(","), Source::computed()));
+        e.common.xdata = props::write(&e.common.xdata, &ps).into();
+    });
+}
+
+/// The wiring chain a built atom is of (its MEP id before the piece: `<chain>/<piece>`); none for
+/// a piece that is not an atom.
+fn chain_of(e: &Entity) -> Option<&str> {
+    let part = super::bimlook::made_tag(e, "part")?;
+    if !part.starts_with("atom:") {
+        return None;
+    }
+    super::bimlook::made_tag(e, "mepid")?.rsplit_once('/').map(|(c, _)| c)
+}
+
+/// The wiring chains in `d` laid along a run of `ats` (in `v`): a conduit or cable run is built
+/// as atoms that name only the chain, never the run, so the chain's sticks are matched to the
+/// runs they lie along ([`runs_along`]).
+fn chains_along(d: &Drawing, v: &BuildingSpec, ats: &BTreeSet<At>) -> BTreeSet<String> {
+    let wired =
+        |r: &MepRun| v.mep.systems.iter().any(|s| s.name.eq_ignore_ascii_case(&r.system) && matches!(s.kind, MepKind::Conduit | MepKind::Cable));
+    let runs: Vec<(usize, &MepRun)> =
+        ats.iter().filter_map(|a| if let At::Run(i) = a { v.mep.runs.get(*i).map(|r| (*i, r)) } else { None }).filter(|(_, r)| wired(r)).collect();
+    if runs.is_empty() {
+        return BTreeSet::new();
+    }
+    let inch = upf(v) / 12.0;
+    // Each chain of a touched run's system: its level, system, sticks and reach.
+    let mut chains: BTreeMap<String, (String, String, Vec<(Vec2, Vec2)>, f64)> = BTreeMap::new();
+    for e in d.model.iter().filter(|e| mep_piece(e)) {
+        let Some(chain) = chain_of(e) else { continue };
+        let system = super::bimlook::made_tag(e, "system").unwrap_or_default();
+        if !runs.iter().any(|(_, r)| r.system.eq_ignore_ascii_case(system)) {
+            continue;
+        }
+        let ps = props::read(&e.common.xdata);
+        let Some((a, b)) = super::mepatoms::build::stick_ends(&ps) else { continue };
+        let reach = (super::mepatoms::build::body_of(&ps) / 2.0 + 1.0) * inch;
+        let c = chains
+            .entry(chain.to_string())
+            .or_insert_with(|| (super::bspec::made_level(e).unwrap_or_default(), system.to_string(), Vec::new(), inch));
+        c.2.push((Vec2::new(a.x, a.y), Vec2::new(b.x, b.y)));
+        c.3 = c.3.max(reach);
+    }
+    chains
+        .into_iter()
+        .filter(|(_, (level, system, path, reach))| {
+            runs_along(v, system, level, path, *reach).into_iter().any(|at| matches!(at, At::Run(i) if runs.iter().any(|(j, _)| *j == i)))
+        })
+        .map(|(c, _)| c)
+        .collect()
+}
+
+/// After `model.build {parts: [mep]}`: of the MEP pieces just built only the scope's are taken;
+/// the model's own pieces of every other element come back as they stood (one erased by hand
+/// stays erased). The connections between the kept and the new pieces are mended: a kept piece
+/// that met a piece built again meets its new one, and the other way. Returns (pieces built
+/// again, pieces kept).
+fn narrow(d: &mut Drawing, old: &Drawing, sc: &Scope) -> (usize, usize) {
+    let (chains_new, chains_old) = (chains_along(d, &sc.after, &sc.new), chains_along(old, &sc.before, &sc.old));
+    let in_chain = |e: &Entity, chains: &BTreeSet<String>| !chains.is_empty() && chain_of(e).is_some_and(|c| chains.contains(c));
+    let mine_new = |e: &Entity| in_chain(e, &chains_new) || built_from(&sc.after, e).is_some_and(|at| sc.new.contains(&at));
+    let mine_old = |e: &Entity| in_chain(e, &chains_old) || built_from(&sc.before, e).is_some_and(|at| sc.old.contains(&at));
+    let mut fresh: Vec<Handle> = Vec::new();
+    let mut gone_new: Vec<(Handle, String)> = Vec::new();
+    for e in d.model.iter().filter(|e| mep_piece(e)) {
+        if mine_new(e) {
+            fresh.push(e.handle);
+        } else {
+            gone_new.push((e.handle, piece_key(e)));
+        }
+    }
+    for (h, _) in &gone_new {
+        d.model.remove(*h);
+    }
+    let mut kept_by_key: HashMap<String, Option<Handle>> = HashMap::new();
+    let mut gone_old: Vec<(Handle, String)> = Vec::new();
+    let mut back = 0usize;
+    for e in old.model.iter().filter(|e| mep_piece(e)) {
+        if mine_old(e) {
+            gone_old.push((e.handle, piece_key(e)));
+            continue;
+        }
+        if d.model.get(e.handle).is_some() {
+            continue;
+        }
+        d.bump_handseed(e.handle);
+        d.model.push_shared(std::sync::Arc::clone(e));
+        // A key two pieces share names neither.
+        kept_by_key.entry(piece_key(e)).and_modify(|x| *x = None).or_insert(Some(e.handle));
+        back += 1;
+    }
+    let mut fresh_by_key: HashMap<String, Option<Handle>> = HashMap::new();
+    for h in &fresh {
+        if let Some(e) = d.model.get(*h) {
+            fresh_by_key.entry(piece_key(e)).and_modify(|x| *x = None).or_insert(Some(*h));
+        }
+    }
+    // Each handle that went → its counterpart that stands.
+    let mut map: HashMap<Handle, Handle> = HashMap::new();
+    for (h, k) in &gone_new {
+        if let Some(Some(to)) = kept_by_key.get(k) {
+            map.insert(*h, *to);
+        }
+    }
+    for (h, k) in &gone_old {
+        if let Some(Some(to)) = fresh_by_key.get(k) {
+            map.insert(*h, *to);
+        }
+    }
+    // Every piece's connections, mapped and without a piece that is no more.
+    let mut lists: HashMap<Handle, Vec<Handle>> = HashMap::new();
+    let mut changed: BTreeSet<Handle> = BTreeSet::new();
+    for e in d.model.iter().filter(|e| mep_piece(e)) {
+        let was = connects(e);
+        if was.is_empty() {
+            continue;
+        }
+        let mut now: Vec<Handle> = was.iter().map(|h| map.get(h).copied().unwrap_or(*h)).collect();
+        now.retain(|h| *h != e.handle);
+        now.sort_unstable();
+        now.dedup();
+        let mut known = now.clone();
+        known.retain(|h| d.model.get(*h).is_some());
+        if known != was {
+            changed.insert(e.handle);
+        }
+        lists.insert(e.handle, known);
+    }
+    // A piece built again names what it meets: what it meets names it back.
+    for h in &fresh {
+        let meets = lists.get(h).cloned().unwrap_or_default();
+        for m in meets {
+            let l = lists.entry(m).or_default();
+            if !l.contains(h) {
+                l.push(*h);
+                changed.insert(m);
+            }
+        }
+    }
+    for h in changed {
+        if let Some(l) = lists.get(&h) {
+            set_connects(d, h, l);
+        }
+    }
+    (fresh.len(), back)
 }
 
 /// The provenance of an added element: `made` (default inferred) and its basis (default the reason).
@@ -1702,9 +2051,18 @@ fn run_edits(s: &mut Session, p: &Value) -> Result<Value> {
     bool_param(CMD, p, "rebuild")?;
     let (mut sp, _, _) = views(s, CMD)?;
     let mut reverted = Value::Null;
+    let mut scope = None;
     if let Some(id) = text(CMD, p, "revert")?.filter(|x| !x.is_empty()) {
         let i = sp.mep.edits.iter().position(|e| e.id.eq_ignore_ascii_case(&id)).ok_or_else(|| bad(CMD, format!("no edit {id}")))?;
+        let mut before = sp.clone();
+        apply(&mut before);
         let e = sp.mep.edits.remove(i);
+        let mut after = sp.clone();
+        apply(&mut after);
+        // Where the edit had it, and where the documents (and the other edits) give it again.
+        let old = locate(&before, &e);
+        let new = if e.op == "add" { None } else { find(&after, &e, rules().match_ft.max(0.0) * upf(&after)).ok() };
+        scope = Some(Scope::of(before, after, old, new, e.op == "move"));
         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
         reverted = serde_json::to_value(&e).unwrap_or(Value::Null);
         s.echo(format!("{} taken back: the {} is as the documents give it again.", e.id, e.element));
@@ -1754,7 +2112,7 @@ fn run_edits(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !reverted.is_null() {
         r["reverted"] = reverted;
-        rebuild(CMD, s, p, &mut r)?;
+        rebuild(CMD, s, p, &mut r, scope.unwrap_or_default())?;
     }
     Ok(r)
 }
@@ -2024,6 +2382,53 @@ mod tests {
         let mut again = sp.clone();
         apply(&mut again);
         assert_eq!(again.mep.runs.len(), sp.mep.runs.len());
+    }
+
+    #[test]
+    fn a_moved_unit_drags_its_runs_end_with_a_turn_and_keeps_the_design_place() {
+        let mut sp = spec();
+        let ahu = sp.mep.equipment.first().cloned().unwrap_or_else(|| panic!("the unit"));
+        assert_eq!(connected_ends(&sp, &ahu), vec![End { run: 0, first: true, last: false }], "the duct starts at the unit");
+        let gear = MepEquipment { kind: "panelboard".into(), ..ahu.clone() };
+        assert!(connected_ends(&sp, &gear).is_empty(), "electrical gear is fed by its feeders, not a duct");
+        sp.mep.edits.push(MepEdit {
+            id: "ME-1".into(),
+            op: "move".into(),
+            element: "equipment".into(),
+            level: "Level 1".into(),
+            tag: "AHU-1".into(),
+            delta: Some([0.0, 24.0]),
+            reason: "on its pad".into(),
+            ..MepEdit::default()
+        });
+        let out = apply(&mut sp);
+        assert!(out.iter().all(|o| o.applied), "{out:?}");
+        let r = sp.mep.runs.first().cloned().unwrap_or_else(|| panic!("the duct"));
+        assert_eq!(r.points, vec![[0.0, 24.0], [0.0, 0.0], [240.0, 0.0]], "a turn at the unit, the rest of the duct as it was");
+        assert_eq!(r.bottoms_ft, vec![10.0, 10.0]);
+        assert!(r.shape_ok());
+        let c = r.corrections.iter().find(|c| c.key == "first_point").cloned().unwrap_or_default();
+        assert_eq!((c.design.as_str(), c.corrected.as_str()), ("0.00,0.00 ft", "0.00,2.00 ft"));
+        assert!(c.reason.contains("AHU-1") && c.reason.contains("on its pad"), "{c:?}");
+    }
+
+    #[test]
+    fn a_run_end_dragged_along_it_or_a_run_wholly_at_the_unit_takes_no_turn() {
+        let of = |pts: Value| -> MepRun {
+            serde_json::from_value(json!({"system": "SA", "level": "Level 1", "points": pts, "size_in": [12, 8], "bottoms_ft": [10.0]}))
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let run = of(json!([[0, 0], [240, 0]]));
+        let mut along = run.clone();
+        drag_end(&mut along, End { run: 0, first: false, last: true }, [24.0, 0.0], "r", "x", 12.0);
+        assert_eq!((along.points, along.bottoms_ft), (vec![[0.0, 0.0], [264.0, 0.0]], vec![10.0]));
+        let mut whole = run.clone();
+        drag_end(&mut whole, End { run: 0, first: true, last: true }, [0.0, 12.0], "r", "x", 12.0);
+        assert_eq!(whole.points, vec![[0.0, 12.0], [240.0, 12.0]]);
+        let mut slant = of(json!([[0, 0], [120, 90]]));
+        drag_end(&mut slant, End { run: 0, first: false, last: true }, [0.0, 12.0], "r", "x", 12.0);
+        assert_eq!(slant.points, vec![[0.0, 0.0], [120.0, 102.0]], "a slanted end only moves");
+        assert!(slant.shape_ok());
     }
 
     #[test]

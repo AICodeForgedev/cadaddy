@@ -1484,6 +1484,8 @@ pub(crate) const PIECES: &[&str] = &[
     "support_anchor",
     "strut_nut",
     "riser_clamp",
+    // A rooftop base under raceway where nothing is overhead (Q6685).
+    "roof_support",
 ];
 
 /// Whether a piece is the trade's work, not something bought (a field bend or offset).
@@ -1738,6 +1740,7 @@ fn norm_kind(s: &str) -> String {
         "trapeze" | "trapezes" | "unistrut" | "channel" | "struts" => "strut".into(),
         "threaded_rod" | "rods" | "hanger_rod" => "rod".into(),
         "riser_clamps" => "riser_clamp".into(),
+        "roof_supports" | "rooftop_support" | "rooftop_supports" | "roof_base" | "roof_bases" => "roof_support".into(),
         "boxes" | "outlet_box" | "junction_box" => "box".into(),
         "mud_ring" | "plaster_ring" | "rings" => "ring".into(),
         "wires" | "conductor" | "conductors" => "wire".into(),
