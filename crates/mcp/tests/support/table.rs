@@ -48,6 +48,7 @@ pub fn table(dir: &str) -> Vec<(&'static str, Value, Value)> {
         ("stairs", json!({ "action": "list" }), json!({})),
         ("rooms", json!({ "action": "list" }), json!({})),
         ("mep", json!({ "action": "list" }), json!({ "cursor": -1 })),
+        ("element", json!({ "action": "list" }), json!({ "action": "fly" })),
         ("site_takeoff", json!({ "limit": 5 }), json!({ "limit": "ten" })),
         ("finishes_takeoff", json!({ "trade": "flooring" }), json!({ "page": "one" })),
         ("callouts", json!({ "page": 1 }), json!({ "page": "one" })),

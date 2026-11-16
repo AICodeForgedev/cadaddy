@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1289,
-    "count": 1289,
+    "callableAsJson": 1299,
+    "count": 1299,
     "ids": [
       "-attedit",
       "-block",
@@ -133,6 +133,7 @@
       "bim.completeness",
       "bim.count",
       "bim.dimming",
+      "bim.doorside",
       "bim.element",
       "bim.equipment_sizes",
       "bim.estimate",
@@ -293,9 +294,13 @@
       "concrete.review",
       "concrete.set",
       "concrete.signoff",
+      "conduit.add_run",
       "conduit.read",
       "conduit.reroute",
+      "conduit.reroute_run",
       "conduit.route",
+      "conduit.run_edits",
+      "conduit.runs",
       "conduit.takeoff",
       "cone",
       "constraintbar",
@@ -439,6 +444,11 @@
       "dxfout",
       "dynmode",
       "eattext",
+      "element.add",
+      "element.delete",
+      "element.edit",
+      "element.list",
+      "element.move",
       "elev.read",
       "elevator.read",
       "ellipse",
@@ -1293,7 +1303,7 @@
       "zoom.realtime",
       "zoom.window"
     ],
-    "inMenus": 549,
+    "inMenus": 550,
     "typed": 565
   },
   "features": {
@@ -1381,7 +1391,7 @@
   },
   "license": "FSL-1.1-ALv2",
   "mcp": {
-    "count": 56,
+    "count": 57,
     "tools": [
       "arch_read",
       "asbuilt",
@@ -1399,6 +1409,7 @@
       "cover",
       "drawing_query",
       "drawing_summary",
+      "element",
       "execute",
       "execute_many",
       "find_text",

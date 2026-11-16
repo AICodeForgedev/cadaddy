@@ -55,6 +55,35 @@ fn a_duct_in_the_way_is_cleared_by_going_over_it_or_around() {
     assert!(leg.blocked.is_empty() && leg.pts.len() == 2 && leg.z == vec![111.0], "{leg:?}");
 }
 
+/// Q6677: a leg along the building's edge kept from its straight path by a duct goes round it
+/// inside the building, not out across the site, once the field knows the building's footprint.
+#[test]
+fn a_leg_goes_round_an_obstacle_inside_the_building_not_out_across_the_site() {
+    // The storey: 40' x 30' from the origin (sheet inches); the leg along its south edge.
+    let sp: BuildingSpec = serde_json::from_value(json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "ceiling_ft": 9}],
+        "shells": {"L1": [[0.0, 0.0, 480.0, 360.0]]}
+    }))
+    .unwrap();
+    // A duct through every tier across the path, 4' each side of it.
+    let blocker = || vec![duct(100.0, -24.0, 124.0, 24.0, 100.0, 130.0)];
+    let (a, b) = (Vec2::new(12.0, 6.0), Vec2::new(228.0, 6.0));
+    let lowest = |l: &Leg| l.pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let mut field = Field::new(blocker(), UPF);
+    let fps = std::rc::Rc::new(super::super::propfill::Footprints::of(&Drawing::default(), &sp));
+    field.set_outline(fps, "L1", rules().site.wall_ft * UPF);
+    let leg = route_leg(a, b, &tiers(), 0.375, &field, UPF, &[], rules());
+    assert!(leg.blocked.is_empty(), "{leg:?}");
+    assert!(lowest(&leg) >= -rules().site.wall_ft * UPF, "round the duct inside the building: {:?}", leg.pts);
+    assert_eq!(field.outside_pieces(&leg.pts), 0);
+    // A path out past the south wall counts against a shape.
+    assert!(field.outside_pieces(&[a, Vec2::new(12.0, -60.0), Vec2::new(228.0, -60.0), b]) > 0);
+    // No footprint known: nothing judged.
+    let open = Field::new(blocker(), UPF);
+    assert_eq!(open.outside_pieces(&[a, Vec2::new(12.0, -60.0), Vec2::new(228.0, -60.0), b]), 0);
+}
+
 #[test]
 fn the_skip_list_lets_a_homerun_reach_its_own_panel() {
     let mut panel = duct(200.0, -10.0, 220.0, 10.0, 24.0, 120.0);
@@ -1106,6 +1135,7 @@ fn an_estimate_for_another_tag_of_a_routed_circuit_goes_and_a_rooms_own_stays() 
         minimum: None,
         no_device: BTreeSet::new(),
         keynote_taken: BTreeSet::new(),
+        site: BTreeSet::new(),
     };
     let gone = estimates_routed_elsewhere(&sp, &routed);
     assert_eq!(gone.iter().map(String::as_str).collect::<Vec<_>>(), ["circuit:L1:E-601:LP1-7", "circuit:L1:room-SUITE TYPE 2:U-3"], "{gone:?}");

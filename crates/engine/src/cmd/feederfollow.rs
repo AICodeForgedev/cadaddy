@@ -26,7 +26,12 @@
 //!   data says; a route drawn or entered by hand that differs is kept as given and said;
 //! - never both: a feeder is not routed where its typical panel's copies already take a route
 //!   that is kept as given (drawn, entered, a feeder of no listed tag); the two disagree, said,
-//!   and the copies keep their one raceway in.
+//!   and the copies keep their one raceway in;
+//! - the feeder rows are the feed data (Q6680): a feeder's leg that matches no row (laid for a row
+//!   since gone or replaced, as a typical panel's row by one row per copy) is off feed; one CADaddy
+//!   laid is not kept beside the rows, one a person drew or entered stays as given, said. A run is
+//!   called drawn by hand only when no routing made it (a later pass's note on a proposed height
+//!   doesn't make it a person's).
 //!
 //! Nothing is replaced silently: the report lists each feeder routed again and why.
 
@@ -117,9 +122,18 @@ fn group_of(sp: &BuildingSpec, r: &MepRun) -> String {
     }
 }
 
-/// A run CADaddy's feeder routing made (a person may have edited it since).
+/// A run CADaddy's feeder routing made (a person may have edited it since). A pass after the
+/// routing may say more on its height (`proposed (capped under the floor above)`): still made
+/// by the routing, not drawn by a person (Q6680).
 fn proposed(r: &MepRun) -> bool {
-    r.size_source == "feeder schedule" && r.height_source == "proposed"
+    r.size_source == "feeder schedule" && r.height_source.trim_start().starts_with("proposed")
+}
+
+/// Whether a stored route is a feeder's leg (its source names a feeder: `feeder F6 P1→U-101`)
+/// that matches no feeder row of the spec: the row it was laid for is gone or was replaced (a
+/// typical panel's row by one row per copy, Q6680).
+fn unlisted_leg(group: &str) -> bool {
+    group.strip_prefix('=').is_some_and(|s| s.trim_start().starts_with("feeder "))
 }
 
 /// What following the gear may do.
@@ -253,6 +267,25 @@ pub(crate) fn follow(sp: &mut BuildingSpec, mode: Mode) -> Followed {
             continue;
         }
         if new.is_empty() {
+            // A feeder's leg that matches no row (Q6680): the rows are the feed data, so it is
+            // off feed. One CADaddy laid goes (the row it was laid for is gone or replaced: never
+            // both); one a person drew or entered stays as given, said.
+            if unlisted_leg(g) {
+                out.off_feed_before += 1;
+                if old.iter().all(|r| proposed(r)) {
+                    out.dropped.push((
+                        name,
+                        "its feeder matches no feeder row now: the rows are the feed (the row it was laid for is gone or replaced)".into(),
+                    ));
+                    drop.insert(g.clone());
+                } else {
+                    out.kept += 1;
+                    if out.disagree.len() < MAX_LISTED {
+                        out.disagree.push((name, "a feeder route drawn or entered by hand that matches no feeder row, kept as given".into()));
+                    }
+                }
+                continue;
+            }
             // It can't be routed as the gear stands (its gear is gone, or not one piece): a route
             // CADaddy proposed to it goes; another (drawn, read, edited) stays as given.
             if feeder.is_some() && old.iter().all(|r| proposed(r)) {
@@ -393,7 +426,8 @@ pub(crate) fn off_feed_count(sp: &BuildingSpec) -> usize {
     for r in sp.mep.runs.iter().filter(|r| super::ugplan::is_feeder_run(r)).take(MAX_RUNS) {
         stored_by.entry(group_of(sp, r)).or_default().push(r);
     }
-    fresh_by.iter().filter(|(g, new)| g.starts_with('#') && stored_by.get(*g).is_some_and(|old| off_feed(old, new))).count()
+    let listed = fresh_by.iter().filter(|(g, new)| g.starts_with('#') && stored_by.get(*g).is_some_and(|old| off_feed(old, new))).count();
+    listed + stored_by.keys().filter(|g| unlisted_leg(g) && !fresh_by.contains_key(*g)).count()
 }
 
 /// The feeders whose stored route doesn't land on its gear, and those with placed gear and no
@@ -756,5 +790,81 @@ mod tests {
         let f = follow(&mut sp, Mode::Moved);
         assert_eq!(f.dropped.len(), 1, "{f:?}");
         assert!(!sp.mep.runs.iter().any(super::super::ugplan::is_feeder_run));
+    }
+
+    /// Q6680: the per-copy feed rows as written in place of the typical rows (two_stacks()).
+    fn copy_rows(sp: &mut BuildingSpec) {
+        let row = |tag: &str, from: &str, to: &str| cadaddy_walk3d::Feeder {
+            tag: tag.into(),
+            from: from.into(),
+            to: to.into(),
+            conduits: 1,
+            conduit_in: 1.25,
+            source: "made-up feeder schedule".into(),
+            ..Default::default()
+        };
+        sp.mep.feeders = vec![
+            row("F6", "P1", "U-101"),
+            row("F7", "U-101", "U-201"),
+            row("F7", "U-201", "U-301"),
+            row("F6", "P2", "U-302"),
+            row("F7", "U-302", "U-202"),
+            row("F7", "U-202", "U-102"),
+        ];
+    }
+
+    const AS_ROWS: [&str; 6] = [
+        "feeder F6 P1→U-101",
+        "feeder F7 U-101→U-201",
+        "feeder F7 U-201→U-301",
+        "feeder F6 P2→U-302",
+        "feeder F7 U-302→U-202",
+        "feeder F7 U-202→U-102",
+    ];
+
+    #[test]
+    fn a_grouped_route_matching_no_feeder_row_is_not_kept_beside_the_rows() {
+        let mut sp = two_stacks();
+        // The typical rows routed by the nearest stacks; then one row per copy written in their place.
+        sp.mep.runs = super::super::gearbuild::feeder_runs(&sp).0;
+        record_feeds(&mut sp);
+        copy_rows(&mut sp);
+        assert_eq!(off_feed_count(&sp), 2, "the two grouped chains match no row");
+        let f = follow(&mut sp, Mode::All);
+        assert_eq!(f.dropped.len(), 2, "{f:?}");
+        assert!(f.dropped.iter().all(|(n, why)| n.starts_with("F6 P") && why.contains("matches no feeder row")), "{f:?}");
+        assert_eq!((f.off_feed_before, f.off_feed_after), (2, 0), "{f:?}");
+        assert!(f.disagree.is_empty(), "{f:?}");
+        assert_eq!(laid(&sp), AS_ROWS.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>());
+        let again = follow(&mut sp, Mode::All);
+        assert!(!again.changed() && again.disagree.is_empty() && again.off_feed_before == 0, "{again:?}");
+
+        // Drawn or entered by hand: kept as given, counted off feed and said (not dropped).
+        let mut sp = two_stacks();
+        sp.mep.runs = super::super::gearbuild::feeder_runs(&sp).0.into_iter().map(|r| MepRun { height_source: "entered".into(), ..r }).collect();
+        let given = sp.mep.runs.clone();
+        record_feeds(&mut sp);
+        copy_rows(&mut sp);
+        let f = follow(&mut sp, Mode::All);
+        assert!(f.dropped.is_empty(), "{f:?}");
+        assert!(given.iter().all(|r| sp.mep.runs.contains(r)), "kept as given");
+        assert_eq!(f.disagree.len(), 2, "{f:?}");
+        assert!(f.disagree.iter().all(|(_, why)| why.contains("matches no feeder row")), "{f:?}");
+        assert_eq!((f.off_feed_before, f.off_feed_after), (2, 2), "{f:?}");
+    }
+
+    #[test]
+    fn a_routed_height_noted_by_a_later_pass_is_not_taken_for_a_route_drawn_by_hand() {
+        let mut sp = two_stacks();
+        sp.mep.runs = super::super::gearbuild::feeder_runs(&sp).0;
+        // A pass after the routing capped one run under the floor above and said so.
+        if let Some(r) = sp.mep.runs.iter_mut().find(|r| r.source_sheet.starts_with("feeder F6 P1→") && r.points.len() >= 2) {
+            r.height_source = "proposed (capped under the floor above)".into();
+        }
+        record_feeds(&mut sp);
+        let f = follow(&mut sp, Mode::Moved);
+        assert_eq!(f.rerouted.len(), 2, "{f:?}");
+        assert!(f.disagree.is_empty(), "never called drawn by hand: {f:?}");
+        assert_eq!(laid(&sp), AS_FED.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>());
     }
 }

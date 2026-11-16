@@ -1184,3 +1184,34 @@ fn mep_tool_adds_moves_and_lists_single_elements() {
     let listed = tool(&mut s, "mep", json!({"action": "edits"}));
     assert_eq!((listed["total"].as_u64(), listed["applied"].as_u64()), (Some(2), Some(2)), "{listed}");
 }
+
+#[test]
+fn element_tool_places_lists_moves_and_deletes_one_building_element() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    call(&mut s, 1, "initialize", json!({"protocolVersion": "2025-06-18"}));
+    let listed = call(&mut s, 2, "tools/list", json!({}));
+    assert!(listed.to_string().contains("\"name\":\"element\""), "the element tool is listed");
+    tool(
+        &mut s,
+        "execute",
+        json!({"command": "bspec.set", "params": {"replace": true, "spec": {
+        "units_per_foot": 12.0,
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9}]}}}),
+    );
+    let added = tool(
+        &mut s,
+        "element",
+        json!({"family": "joist", "level": "L1", "start": [0, 5], "end": [14, 5], "unit": "ft", "size": "2x10", "by": "agent"}),
+    );
+    let h = added["element"]["handle"].as_str().unwrap_or_default().to_string();
+    assert_eq!(added["element"]["size"], json!("2x10"), "{added}");
+    let moved = tool(&mut s, "element", json!({"action": "move", "handle": h, "delta_ft": [0, 2]}));
+    assert_eq!(moved["element"]["points"][0], json!([0.0, 84.0]), "{moved}");
+    let l = tool(&mut s, "element", json!({"action": "list"}));
+    assert_eq!(l["total"], json!(1), "{l}");
+    tool(&mut s, "element", json!({"action": "delete", "handle": h}));
+    let r = call(&mut s, 98, "tools/call", json!({"name": "element", "arguments": {"action": "fly"}}));
+    assert!(r.to_string().contains("add, edit, move, delete or list"), "{r}");
+    let e = tool_err(&mut s, "element", json!({"family": "duct", "level": "L1", "start": [0, 0], "end": [1, 0]}));
+    assert!(e.contains("mep.add"), "{e}");
+}

@@ -3203,6 +3203,18 @@ pub(crate) fn label_typical_copies(
     out
 }
 
+/// The pieces of gear a feeder row of their own feeds (indices into the equipment): a row whose
+/// end names that one placed piece (`P1→U-101`, `U-101→U-201`). A typical panel's copy fed so is
+/// not chained by the typical panel's rows (Q6680): one feed into each copy, the explicit row's.
+pub(crate) fn explicitly_fed(sp: &cadaddy_walk3d::BuildingSpec) -> BTreeSet<usize> {
+    let mut count: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (i, e) in sp.mep.equipment.iter().enumerate() {
+        let c = count.entry(e.tag.trim().to_ascii_uppercase()).or_insert((0, i));
+        c.0 += 1;
+    }
+    sp.mep.feeders.iter().filter_map(|f| count.get(&f.to.trim().to_ascii_uppercase()).filter(|c| c.0 == 1).map(|c| c.1)).collect()
+}
+
 /// One feeder to a typical panel and the copies it feeds: the feeder's index, its copies
 /// (indices into the equipment) in feed order from its source (through their feed-through
 /// lugs), and the plan label that gave them (none: the nearest stack, proposed); `recorded`: the
@@ -3241,6 +3253,9 @@ pub(crate) fn typical_feeds(sp: &cadaddy_walk3d::BuildingSpec) -> (Vec<TypicalFe
         let pre = format!("{}-", tag.to_ascii_uppercase());
         eq.iter().enumerate().filter(|(_, e)| e.kind == "panel" && e.tag.to_ascii_uppercase().starts_with(&pre)).map(|(i, _)| i).collect()
     };
+    // A copy a row of its own feeds (its `to` names that one copy) is fed by that row: the
+    // explicit rows are the feed data, never chained again beside them (Q6680).
+    let explicit = explicitly_fed(sp);
     let mut typical: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, f) in sp.mep.feeders.iter().enumerate() {
         if one(&f.from).is_some() && one(&f.to).is_none() {
@@ -3250,7 +3265,7 @@ pub(crate) fn typical_feeds(sp: &cadaddy_walk3d::BuildingSpec) -> (Vec<TypicalFe
     let mut out: Vec<TypicalFeed> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     for (tag, all_feeders) in &typical {
-        let fam_all = family(tag);
+        let fam_all: Vec<usize> = family(tag).into_iter().filter(|e| !explicit.contains(e)).collect();
         if fam_all.is_empty() {
             continue;
         }
@@ -3631,6 +3646,7 @@ pub(crate) fn record_typical_feeds(sp: &mut cadaddy_walk3d::BuildingSpec) -> Fed
         }
     }
     let typical: BTreeSet<String> = sp.mep.panel_schedules.iter().filter(|p| p.typical_of.is_some()).map(|p| p.panel.to_ascii_uppercase()).collect();
+    let explicit = explicitly_fed(sp);
     out.unfed = sp
         .mep
         .equipment
@@ -3638,6 +3654,7 @@ pub(crate) fn record_typical_feeds(sp: &mut cadaddy_walk3d::BuildingSpec) -> Fed
         .enumerate()
         .filter(|(i, e)| {
             !fed.contains(i)
+                && !explicit.contains(i)
                 && e.kind == "panel"
                 && typical.iter().any(|t| e.tag.eq_ignore_ascii_case(t) || e.tag.to_ascii_uppercase().starts_with(&format!("{t}-")))
         })
@@ -3679,6 +3696,8 @@ pub(crate) fn feeder_runs(sp: &cadaddy_walk3d::BuildingSpec) -> (Vec<cadaddy_wal
     };
     let typical: BTreeSet<String> =
         sp.mep.feeders.iter().filter(|f| one(&f.from).is_some() && one(&f.to).is_none()).map(|f| f.to.to_ascii_uppercase()).collect();
+    let explicit = explicitly_fed(sp);
+    let own_row = |g: &&Gear| sp.mep.equipment.iter().position(|e| std::ptr::eq(e, *g)).is_some_and(|i| explicit.contains(&i));
     let chain_of: BTreeMap<usize, Vec<&Gear>> =
         typical_feeds(sp).0.into_iter().map(|f| (f.feeder, f.chain.iter().filter_map(|&e| sp.mep.equipment.get(e)).collect())).collect();
     // Each conduit's leg, gear to gear; a chain's feed-throughs after its first leg.
@@ -3697,7 +3716,10 @@ pub(crate) fn feeder_runs(sp: &cadaddy_walk3d::BuildingSpec) -> (Vec<cadaddy_wal
             (b, format!("feeder {what}"))
         } else {
             let Some(chain) = chain_of.get(&i).cloned() else {
-                let why = if typical.contains(&f.to.to_ascii_uppercase()) && !family(&f.to).is_empty() {
+                let copies = family(&f.to);
+                let why = if typical.contains(&f.to.to_ascii_uppercase()) && !copies.is_empty() && copies.iter().all(&own_row) {
+                    "every placed copy of it is fed by a feeder row of its own"
+                } else if typical.contains(&f.to.to_ascii_uppercase()) && !copies.is_empty() {
                     "no placed copy of it left to feed"
                 } else {
                     "not one placed piece of gear at its end"
@@ -4643,5 +4665,56 @@ mod feeder_route_tests {
         // Every copy still fed once.
         let all: Vec<String> = feeds.iter().flat_map(tags).collect();
         assert_eq!(all.len(), all.iter().collect::<BTreeSet<_>>().len(), "{all:?}");
+    }
+
+    /// Q6680: a copy a feeder row of its own feeds (its `to` names that one copy) is fed by that
+    /// row; the typical panel's rows chain only the copies no row names, never a second route in.
+    #[test]
+    fn copies_fed_by_rows_of_their_own_are_not_chained_by_the_typical_rows() {
+        let mut sp = two_stacks();
+        let row = |tag: &str, from: &str, to: &str| cadaddy_walk3d::Feeder {
+            tag: tag.into(),
+            from: from.into(),
+            to: to.into(),
+            conduits: 1,
+            conduit_in: 1.25,
+            size: "#2".into(),
+            material: "cu".into(),
+            source: "made-up feeder schedule".into(),
+            ..Default::default()
+        };
+        // Stack 1 written one row per copy; stack 2 left to the typical rows.
+        sp.mep.feeders.extend([row("F6", "P1", "U-101"), row("F7", "U-101", "U-201"), row("F7", "U-201", "U-301")]);
+        let explicit = explicitly_fed(&sp);
+        let tags: BTreeSet<&str> = explicit.iter().filter_map(|&i| sp.mep.equipment.get(i)).map(|e| e.tag.as_str()).collect();
+        assert_eq!(tags, BTreeSet::from(["U-101", "U-201", "U-301"]));
+        let (feeds, _) = typical_feeds(&sp);
+        let chained: Vec<usize> = feeds.iter().flat_map(|f| f.chain.iter().copied()).collect();
+        assert!(chained.iter().all(|e| !explicit.contains(e)), "{feeds:?}");
+        assert_eq!(chained.len(), 3, "the other stack's copies are chained once: {feeds:?}");
+        let (runs, left) = feeder_runs(&sp);
+        let laid: BTreeSet<String> = runs.into_iter().map(|r| r.source_sheet).collect();
+        // Each copy one raceway in: the rows into stack 1, one typical row through stack 2, and
+        // the other typical row has no copy left to feed (said).
+        let mut into: BTreeMap<String, usize> = BTreeMap::new();
+        for c in &laid {
+            let names: Vec<&str> = c.splitn(3, ' ').nth(2).unwrap_or_default().split('→').collect();
+            for w in names.windows(2) {
+                *into.entry(w[1].to_string()).or_default() += 1;
+            }
+        }
+        assert_eq!(into.len(), 6, "{laid:#?}");
+        assert!(into.values().all(|n| *n == 1), "{laid:#?}");
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].contains("F6 P"), "{left:?}");
+        // Recorded: the explicitly fed copies are not called unfed.
+        let rep = record_typical_feeds(&mut sp);
+        assert_eq!(rep.unfed, 0, "{rep:?}");
+        // Every copy written one row per copy: no typical route at all, said why.
+        sp.mep.feeders.extend([row("F6", "P2", "U-302"), row("F7", "U-302", "U-202"), row("F7", "U-202", "U-102")]);
+        assert!(typical_feeds(&sp).0.is_empty());
+        let (_, left) = feeder_runs(&sp);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.iter().all(|l| l.contains("fed by a feeder row of its own")), "{left:?}");
     }
 }
