@@ -1004,6 +1004,71 @@ fn detect_fittings(d: &Drawing, runs: &[DuctRun], all_layers: bool, pdf_filter: 
 
 /// Detect terminals (diffusers, grilles) from DEVICE layer (or any layer in all_layers mode).
 fn detect_terminals(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<DetectedTerminal> {
+    detect_terminals_with(d, all_layers, pdf_filter, &std::collections::BTreeSet::new())
+}
+
+/// A mark as the schedules and plans print it, compared: capitals, no hyphen, space or dot
+/// (`SD-2`, `SD 2` and `sd2` are one mark).
+pub fn mark_key(mark: &str) -> String {
+    mark.trim().chars().filter(|c| !matches!(c, '-' | ' ' | '.')).flat_map(char::to_uppercase).take(MAX_MARK_CHARS).collect()
+}
+
+/// The longest mark compared (hostile input).
+const MAX_MARK_CHARS: usize = 16;
+
+/// The air devices on a sheet of any layer (a PDF import) tagged with one of the set's own air
+/// device marks `marks` (its air device schedule's, `S1`, `R-1`, `SD-2`; [`mark_key`] form or as
+/// printed): a mark is an air device's by the schedule that lists it, whatever letters it uses
+/// (Q6698: a schedule's `S1` and `R1` are a supply diffuser and a return grille, though no rule
+/// knows those letters). Only devices whose tag is one of `marks` are returned. `units_per_ft` as
+/// [`read_ducts_any_layer_at`].
+pub fn air_devices_marked(d: &Drawing, units_per_ft: Option<f64>, marks: &[String]) -> Vec<DetectedTerminal> {
+    let keys: std::collections::BTreeSet<String> = marks.iter().map(|m| mark_key(m)).filter(|m| !m.is_empty()).take(MAX_TERMINALS).collect();
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let known = units_per_ft.filter(|u| u.is_finite() && *u > 0.0).map(|u| u / 12.0);
+    // Read in building inches, where every reach and size the reader weighs is one of the
+    // building, then put back in the sheet's units (as [`read_scaled`]).
+    let up = known.filter(|k| (k - 1.0).abs() > 1e-9).map(|k| 1.0 / k);
+    let scaled;
+    let at = match up {
+        Some(up) => {
+            let m = cadaddy_geom::Mat3::scale(up, up);
+            let mut big = d.clone();
+            let mut store = cadaddy_doc::EntityStore::new();
+            store.push_many(
+                d.model
+                    .iter()
+                    .take(MAX_SEGS * 4)
+                    .map(|e| {
+                        let mut e = (**e).clone();
+                        e.kind.transform(&m);
+                        e
+                    })
+                    .collect(),
+            );
+            big.model = store;
+            scaled = big;
+            &scaled
+        }
+        None => d,
+    };
+    let pdf_filter = at.layers.iter().any(|l| l.name.to_ascii_uppercase().starts_with("PDF-BLACK"));
+    let mut out: Vec<DetectedTerminal> =
+        detect_terminals_with(at, true, pdf_filter, &keys).into_iter().filter(|t| keys.contains(&mark_key(&t.mark))).collect();
+    if let Some(up) = up {
+        for t in &mut out {
+            t.at = t.at * (1.0 / up);
+        }
+    }
+    out
+}
+
+/// [`detect_terminals`], `marks` ([`mark_key`] form) being the set's own air device marks: each
+/// is an air device's tag whatever its letters (an attribute of a symbol, lettering beside one).
+fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks: &std::collections::BTreeSet<String>) -> Vec<DetectedTerminal> {
+    let listed = |t: &str| !marks.is_empty() && marks.contains(&mark_key(t));
     let mut terminals = Vec::new();
     // A print that draws its work over a screened background: the background's lines and words
     // (the architecture's furniture and casework, room names) make no air device. A box is one
@@ -1128,7 +1193,8 @@ fn detect_terminals(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<Dete
     let (texts, owners): (Vec<(String, Vec2, String, f64)>, Vec<Option<cadaddy_doc::Handle>>) =
         pen_texts_owned(d, bg).into_iter().map(|(t, at, layer, h, owner)| ((t, at, layer, h), owner)).unzip();
     let tags_box = |j: usize, owner: Option<cadaddy_doc::Handle>| owners.get(j).copied().flatten().is_none_or(|o| Some(o) == owner);
-    let tag_ix: Vec<usize> = texts.iter().enumerate().filter(|(_, (t, ..))| is_terminal_tag(t)).map(|(i, _)| i).take(MAX_TERMINALS * 4).collect();
+    let tag_ix: Vec<usize> =
+        texts.iter().enumerate().filter(|(_, (t, ..))| is_terminal_tag(t) || listed(t)).map(|(i, _)| i).take(MAX_TERMINALS * 4).collect();
     // A callout's sheet number and a room's boxed number look like marks: no air device's tag.
     let boxes: Vec<(Vec2, Vec2)> = candidates.iter().map(|c| (c.0, c.1)).collect();
     let not_tags = lettering_of_callouts_and_boxes(d, &texts, &owners, &tag_ix, &segs, &boxes);
@@ -1138,7 +1204,7 @@ fn detect_terminals(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<Dete
     let tag_ix: Vec<usize> = tag_ix
         .into_iter()
         .filter(|j| !not_tags.contains(j))
-        .filter(|j| owners.get(*j).copied().flatten().is_none() || texts.get(*j).is_some_and(|(t, ..)| air_device_mark(t)))
+        .filter(|j| owners.get(*j).copied().flatten().is_none() || texts.get(*j).is_some_and(|(t, ..)| air_device_mark(t) || listed(t)))
         .collect();
     // A symbol the import kept with an air device's mark as its own tag is that air device,
     // however its face is drawn (a wall register at a duct's end, its outline in strokes): its
@@ -3308,6 +3374,46 @@ mod tests {
                 ("return_grille".to_string(), [400.0, 0.0], "SD-4".to_string(), Some([10.0, 6.0]), Some(260.0)),
             ]
         );
+    }
+
+    /// A schedule's own marks tag its air devices whatever their letters (Q6698): `S1` and `R-1`
+    /// kept as symbols' attributes are no rule's air device letters, so the plain reading drops
+    /// them; read with the set's air device schedule marks they are its devices, `S1` as the
+    /// plan prints it, and a symbol whose attribute is no mark of the schedule (`K4`) is none.
+    #[test]
+    fn a_schedules_marks_tag_its_air_devices_whatever_their_letters() {
+        let mut p = Print::new().with_both_pens();
+        symbol_grille(&mut p.d, [0.0, 0.0], Some(("S1", [16.0, 4.0], false, false)));
+        symbol_grille(&mut p.d, [400.0, 0.0], Some(("R1", [416.0, 4.0], false, false)));
+        symbol_grille(&mut p.d, [800.0, 0.0], Some(("K4", [816.0, 4.0], false, false)));
+        assert!(detect_terminals(&p.d, true, false).is_empty(), "no rule knows S or R as an air device's letters");
+        let marks = ["S1".to_string(), "R-1".to_string(), "S2".to_string()];
+        let mut got: Vec<(String, [f64; 2])> =
+            air_devices_marked(&p.d, Some(12.0), &marks).into_iter().map(|t| (t.mark, [t.at.x.round(), t.at.y.round()])).collect();
+        got.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        assert_eq!(got, vec![("S1".to_string(), [0.0, 0.0]), ("R1".to_string(), [400.0, 0.0])]);
+        // A sheet left at paper size (1/4" = 1'-0": 0.25 units per foot) reads the same devices,
+        // at the sheet's places.
+        let k = 0.25 / 12.0;
+        let mut small = p.d.clone();
+        let mut store = cadaddy_doc::EntityStore::new();
+        store.push_many(
+            p.d.model
+                .iter()
+                .map(|e| {
+                    let mut e = (**e).clone();
+                    e.kind.transform(&cadaddy_geom::Mat3::scale(k, k));
+                    e
+                })
+                .collect(),
+        );
+        small.model = store;
+        let mut paper: Vec<(String, [f64; 2])> =
+            air_devices_marked(&small, Some(0.25), &marks).into_iter().map(|t| (t.mark, [(t.at.x / k).round(), (t.at.y / k).round()])).collect();
+        paper.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        assert_eq!(paper, got);
+        assert!(air_devices_marked(&p.d, Some(12.0), &[]).is_empty());
+        assert_eq!(mark_key(" sd-2 "), "SD2");
     }
 
     /// A tag names one air device: two grilles' boxes beside one tag are one grille, the box

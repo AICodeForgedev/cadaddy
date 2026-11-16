@@ -105,6 +105,10 @@ pub(crate) struct Rules {
     pub codes: Vec<CodeRule>,
     pub kinds: Vec<KindRule>,
     pub damper_word: String,
+    /// Codes the trades also mark air devices with (`SD`, `CD`): read by these rules alone, a
+    /// damper only in a duct at a rated wall ([`air_device_code_by_rule`]).
+    pub air_device_codes: Vec<String>,
+    pub air_device_codes_source: String,
     pub max_code_chars: usize,
     pub legend_column_rows: usize,
     pub duct_reach_ft: f64,
@@ -266,16 +270,37 @@ pub(crate) struct Meaning {
 /// What `code` means on `sheet`: its own legend's row, else another sheet's of the set (`set` in
 /// order of preference), else the rules data. None when no legend and no rule knows the code.
 pub(crate) fn meaning(code: &str, sheet: &str, set: &[LegendEntry]) -> Option<Meaning> {
+    meaning_in(code, sheet, set, &[])
+}
+
+/// How a meaning the rules data alone gave starts its source (no legend of the set).
+const BY_RULE: &str = "rules data: ";
+
+/// [`meaning`] in a set whose air device schedule lists `air_devices`: after the legends, a code
+/// that is the letters of one of its marks (`SD` of `SD-2`) is that air device's, no damper
+/// (Q6698: a set's supply diffusers tagged `SD-2` were read as smoke dampers).
+pub(crate) fn meaning_in(code: &str, sheet: &str, set: &[LegendEntry], air_devices: &[cadaddy_walk3d::AirDeviceType]) -> Option<Meaning> {
     let c = code.trim().to_ascii_uppercase();
     let row =
         set.iter().find(|e| e.sheet == sheet && e.code.eq_ignore_ascii_case(&c)).or_else(|| set.iter().find(|e| e.code.eq_ignore_ascii_case(&c)));
     if let Some(e) = row {
         return Some(Meaning { kind: kind_of_words(&e.meaning), source: format!("{} legend: {} = {}", e.sheet, e.code, e.meaning) });
     }
+    if let Some(t) = air_devices.iter().take(MAX_LEGEND).find(|t| split_tag(&t.tag).is_some_and(|(letters, _)| letters == c)) {
+        return Some(Meaning { kind: None, source: format!("{} air device schedule: {} is an air device's mark", t.source, t.tag) });
+    }
     let r = rules();
     let rule = r.codes.iter().find(|x| x.code.eq_ignore_ascii_case(&c))?;
     let kind = kind_rule(&rule.kind)?;
-    Some(Meaning { kind: Some(kind), source: format!("rules data: {c} = {} ({})", kind.name, r.source) })
+    Some(Meaning { kind: Some(kind), source: format!("{BY_RULE}{c} = {} ({})", kind.name, r.source) })
+}
+
+/// Whether the damper `f` was read by the rules data alone (no legend or schedule of the set
+/// names its code) from a code the trades also mark air devices with (`SD`, `CD`): such a tag is
+/// a damper only in a duct at a rated wall, where one is required; elsewhere it is the air device
+/// the plans tag (Q6698).
+pub(crate) fn air_device_code_by_rule(f: &Found) -> bool {
+    f.kind_source.starts_with(BY_RULE) && rules().air_device_codes.iter().any(|c| c.eq_ignore_ascii_case(f.code.trim()))
 }
 
 /// A tag's code and number (`FSD-2` → `FSD`, `2`; `FD` → `FD`, ``).

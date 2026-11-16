@@ -26,6 +26,8 @@
     {"kind": "backdraft", "name": "backdraft damper", "words": [["BACKDRAFT"], ["BACK", "DRAFT"], ["GRAVITY"], ["BAROMETRIC"]], "rated": false, "powered": false, "fire_alarm": false},
     {"kind": "volume", "name": "volume damper", "words": [["VOLUME"], ["BALANCING"], ["OPPOSED", "BLADE"], ["CABLE", "OPERATED"], ["MANUAL"]], "rated": false, "powered": false, "fire_alarm": false}
   ],
+  "air_device_codes": ["SD", "CD"],
+  "air_device_codes_source": "trade practice: the same letters mark an air device on many mechanical plans (SD supply diffuser, CD ceiling diffuser), so a tag read by these letters with no legend or damper schedule of the set naming it a damper is a damper only in a duct at a rated wall, where a damper is required (IMC 607); elsewhere it is the air device the plans tag (Q6698)",
   "damper_word": "DAMPER",
   "max_code_chars": 5,
   "legend_column_rows": 1,
