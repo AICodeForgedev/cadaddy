@@ -21144,9 +21144,10 @@ fn legend_mounting(dv: &mut super::readers::ReadDevice, sheet: &str, row: &cadad
 }
 
 /// A mounting height range a text writes in feet (`8' TO 10' AFF`, `12' TO18' FROM GROUND`), with
-/// a mounting word in it: (low, high) inches, 6 in to 20 ft.
+/// a mounting word in it (rule data `devices.mounting_height_words`): (low, high) inches, 6 in to
+/// 20 ft.
 fn height_range_in(up: &str) -> Option<(f64, f64)> {
-    let mounted = ["MOUNT", "AFF", "A.F.F", "ABOVE", "GRADE", "GROUND"].iter().any(|w| up.contains(w));
+    let mounted = cadaddy_mepfix::wordrules::words("devices.mounting_height_words").iter().any(|w| up.contains(w));
     if !mounted {
         return None;
     }
@@ -21165,10 +21166,10 @@ fn height_range_in(up: &str) -> Option<(f64, f64)> {
             while b.get(i).is_some_and(u8::is_ascii_digit) {
                 i += 1;
             }
-            if b.get(i) == Some(&b'\'') {
-                if let Some(n) = up.get(start..i).and_then(|t| t.parse::<f64>().ok()) {
-                    feet.push((n * 12.0, start, i + 1));
-                }
+            if b.get(i) == Some(&b'\'')
+                && let Some(n) = up.get(start..i).and_then(|t| t.parse::<f64>().ok())
+            {
+                feet.push((n * 12.0, start, i + 1));
             }
         }
         i += 1;

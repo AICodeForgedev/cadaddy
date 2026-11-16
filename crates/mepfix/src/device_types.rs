@@ -370,7 +370,7 @@ pub fn tag_verdict_listed(
     let t = tag.trim();
     // A mark with a `/` (`W/B`), or a note's word (`W`), is a device's only where a legend that
     // speaks for the sheet keys it.
-    if !is_type_tag(t) && !(keyed_mark(t) && listed.contains(t)) {
+    if !is_type_tag(t) && (!keyed_mark(t) || !listed.contains(t)) {
         // Lowercase switch legs, keynote numbers, dimensions, notes, long sheet numbers.
         return TagVerdict::NotDevice("lettering");
     }
