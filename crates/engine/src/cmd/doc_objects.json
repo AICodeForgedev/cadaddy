@@ -59,6 +59,7 @@
   "host_offset_in": 6.0,
   "host_offset_source": "trade practice: a device set above, below or beside another clears it by 6 in where the note gives no distance",
   "host_reach_ft": 6.0,
+  "host_room_margin_ft": 1.0,
   "max_hosts": 20000,
   "host_source": "a note placing an object at, over, above, below or beside each object of a kind (`WIRELESS ACCESS POINT MOUNTED OVER THE LOW VOLTAGE OUTLET IN EACH GUEST ROOM`, `DOOR-AJAR BOX ABOVE EACH DOOR WITH A CARD READER`) is a placement rule: one at each such object the model has, where it stands, the note's offset (else the rules') off it",
   "not_new_words": ["EXISTING", "EX", "ABANDONED", "REMOVED", "DEMOLISHED", "RELOCATED", "REMOVE", "DEMO"],

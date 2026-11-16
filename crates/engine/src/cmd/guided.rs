@@ -26197,7 +26197,7 @@ fn doc_objects_step(
     let hosts: Vec<HostEl> = if notes.iter().any(|(_, _, t)| dob::note_objects(t).iter().any(|n| n.calls && n.host.as_ref().is_some_and(host_rule)))
         || found.iter().any(|f| keynote_host(f).is_some())
     {
-        model_hosts(s.doc()?, &sp, upf)
+        model_hosts(s.doc()?, &sp, upf, &rooms)
     } else {
         Vec::new()
     };
@@ -27336,13 +27336,11 @@ fn place_at_hosts(
     match &scope {
         Some(in_rooms) => {
             for &ri in in_rooms.iter().take(r.max_elements.max(1)) {
-                let Some((level, name, outline)) = rooms.get(ri) else { continue };
+                let Some((_, name, outline)) = rooms.get(ri) else { continue };
                 if outline.len() < 3 {
                     continue;
                 }
-                let held = |p: Vec2| cadaddy_geom::point_in_polygon(outline, p);
-                let cand: Vec<usize> =
-                    hosts.iter().enumerate().filter(|(_, e)| same_level_name(&e.level, level) && held(e.at) && names(e)).map(|(i, _)| i).collect();
+                let cand: Vec<usize> = hosts.iter().enumerate().filter(|(_, e)| e.room_at == Some(ri) && names(e)).map(|(i, _)| i).collect();
                 matched += cand.len();
                 let told: Vec<usize> = cand.iter().copied().filter(|&i| hosts.get(i).is_some_and(|e| told_apart(i, e))).collect();
                 let pick = if !told.is_empty() || h.qualifiers.is_empty() || cand.len() != 1 { told } else { cand };
@@ -27456,8 +27454,10 @@ fn keynote_objects_to_hosts(
     let room_of = |level: &str, p: cadaddy_geom::Vec2| {
         rooms
             .iter()
-            .filter(|(l, _, o)| same_level_name(l, level) && o.len() >= 3 && cadaddy_geom::point_in_polygon(o, p))
-            .min_by(|a, b| cadaddy_geom::shoelace(&a.2).abs().total_cmp(&cadaddy_geom::shoelace(&b.2).abs()))
+            .enumerate()
+            .filter(|(_, (l, _, o))| same_level_name(l, level) && o.len() >= 3 && cadaddy_geom::point_in_polygon(o, p))
+            .min_by(|a, b| cadaddy_geom::shoelace(&a.1.2).abs().total_cmp(&cadaddy_geom::shoelace(&b.1.2).abs()))
+            .map(|(i, _)| i)
     };
     // (distance, object, host); each object's host phrase.
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
@@ -27478,7 +27478,7 @@ fn keynote_objects_to_hosts(
             if dd <= reach
                 && same_level_name(&e.level, &f.level)
                 && dob::names_host(&h.words, &e.have)
-                && own.is_none_or(|(_, _, o)| cadaddy_geom::point_in_polygon(o, e.at))
+                && own.is_none_or(|ri| e.room_at == Some(ri))
                 && pairs.len() < 400_000
             {
                 pairs.push((dd, i, j));
@@ -27519,11 +27519,55 @@ struct HostEl {
     normal: Option<cadaddy_geom::Vec2>,
     /// A low-voltage outlet: the data connection of an object set over it.
     outlet: bool,
+    /// The room it is in ([`host_room`]), an index of the step's rooms.
+    room_at: Option<usize>,
+}
+
+/// The room (an index of `rooms`: level, name, outline) a host on `level` at `at` is in: the one
+/// its own `room` property names (its words in the room's name), else the one holding it, else
+/// the nearest within `margin` (a wall device stands in its wall, just outside the room's outline).
+fn host_room(level: &str, at: cadaddy_geom::Vec2, prop: &str, rooms: &[(String, String, Vec<cadaddy_geom::Vec2>)], margin: f64) -> Option<usize> {
+    use super::doc_objects::words;
+    let on = |l: &str| same_level_name(l, level);
+    let want = words(prop);
+    if !want.is_empty()
+        && let Some(i) = rooms.iter().position(|(l, n, o)| {
+            let have = words(n);
+            on(l) && o.len() >= 3 && want.iter().all(|w| have.contains(w))
+        })
+    {
+        return Some(i);
+    }
+    let edge = |o: &[cadaddy_geom::Vec2]| {
+        o.iter()
+            .zip(o.iter().cycle().skip(1))
+            .map(|(a, b)| {
+                let ab = *b - *a;
+                let l2 = ab.dot(ab);
+                let t = if l2 > 1e-12 { ((at - *a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                (at - (*a + ab * t)).len()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    // (inside: the smallest room holding it first; else the nearest edge within the margin)
+    let mut best: Option<(f64, usize)> = None;
+    for (i, (_, _, o)) in rooms.iter().enumerate().filter(|(_, (l, _, o))| on(l) && o.len() >= 3) {
+        let dd = if cadaddy_geom::point_in_polygon(o, at) { -1.0 / cadaddy_geom::shoelace(o).abs().max(1e-9) } else { edge(o) };
+        if dd <= margin && best.is_none_or(|(b, _)| dd < b) {
+            best = Some((dd, i));
+        }
+    }
+    best.map(|(_, i)| i)
 }
 
 /// The model's elements a note's host can be ([`HostEl`]): every element the build made but the
 /// building's parts and runs (the rules' `host_not_kinds`), with its words and its height.
-fn model_hosts(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpec, upf: f64) -> Vec<HostEl> {
+fn model_hosts(
+    d: &cadaddy_doc::Drawing,
+    sp: &cadaddy_walk3d::BuildingSpec,
+    upf: f64,
+    rooms: &[(String, String, Vec<cadaddy_geom::Vec2>)],
+) -> Vec<HostEl> {
     use super::doc_objects as dob;
     let r = dob::rules();
     let cap = r.max_hosts.clamp(1, 200_000);
@@ -27577,15 +27621,18 @@ fn model_hosts(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpec, upf:
             let v = cadaddy_geom::Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?);
             (v.is_finite() && v.len() > 0.5).then_some(v)
         });
+        let at = b.center() - super::bspec::stacked_by(e);
+        let room_at = host_room(&level, at, &text("room"), rooms, r.host_room_margin_ft.max(0.0) * upf);
         out.push(HostEl {
             have: dob::words(&said),
             label: format!("{} ({})", said.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase(), e.handle.hex()),
             level,
-            at: b.center() - super::bspec::stacked_by(e),
+            at,
             centre_in,
             top_in,
             normal,
             outlet: super::conduitroute::lv::is_outlet(&said),
+            room_at,
         });
     }
     out
@@ -44983,7 +45030,8 @@ mod tests {
             for (name, x) in rooms {
                 let office = name.starts_with("OFFICE");
                 if tv_in_rooms || office {
-                    devices.push(dv("TV", "low_voltage_outlet", [x + 70.0, 6.0], 60.0));
+                    // (in the wall, just outside the room's outline)
+                    devices.push(dv("TV", "low_voltage_outlet", [x + 70.0, -2.0], 60.0));
                 }
                 if data_in_rooms || office {
                     devices.push(dv("D", "data_outlet", [x + 130.0, 90.0], 18.0));
@@ -45021,7 +45069,7 @@ mod tests {
             }
             for e in waps {
                 let p = |k: &str| e.properties.get(k).cloned().unwrap_or_default();
-                assert!((mid(e).y - 6.0).abs() <= 12.0, "at its outlet: {:?}", mid(e));
+                assert!((mid(e).y + 2.0).abs() <= 12.0, "at its outlet: {:?}", mid(e));
                 assert_eq!((p("STATUS").as_str(), p("PROVENANCE").as_str()), ("derived", "derived"), "{:?}", e.properties);
                 assert!(p("BASIS").contains("QT-0 note"), "{}", p("BASIS"));
                 assert!(p("HOST").contains("low voltage outlet"), "{}", p("HOST"));
@@ -45081,6 +45129,7 @@ mod tests {
             top_in: top,
             normal: None,
             outlet: false,
+            room_at: None,
         };
         // Three doors; card readers by the first and the third (2 ft off), none by the second.
         let hosts = vec![
@@ -45126,31 +45175,38 @@ mod tests {
             keynote: Some(("16".into(), note.into())),
             ..Found::default()
         };
-        let outlet = |x: f64, y: f64| HostEl {
-            have: super::super::doc_objects::words("low voltage outlet TV"),
-            label: format!("outlet at {x}"),
-            level: "Level 1".into(),
-            at: Vec2::new(x, y),
-            centre_in: Some(44.0),
-            top_in: Some(46.25),
-            normal: None,
-            outlet: true,
-        };
-        // Two rooms side by side (12 ft wide); an outlet in each, the second's by the shared wall.
+        // Three rooms side by side (12 ft wide, 3 in apart: the walls between them).
         let room = |x: f64| {
-            (
-                "Level 1".to_string(),
-                "UNIT".to_string(),
-                vec![Vec2::new(x, 0.0), Vec2::new(x + 144.0, 0.0), Vec2::new(x + 144.0, 144.0), Vec2::new(x, 144.0)],
-            )
+            let o = vec![Vec2::new(x, 0.0), Vec2::new(x + 141.0, 0.0), Vec2::new(x + 141.0, 144.0), Vec2::new(x, 144.0)];
+            ("Level 1".to_string(), format!("UNIT {x}"), o)
         };
         let rooms = vec![room(0.0), room(144.0), room(288.0)];
-        let hosts = vec![outlet(30.0, 2.0), outlet(150.0, 2.0)];
+        let outlet = |x: f64, y: f64| {
+            let at = Vec2::new(x, y);
+            HostEl {
+                have: super::super::doc_objects::words("low voltage outlet TV"),
+                label: format!("outlet at {x}"),
+                level: "Level 1".into(),
+                at,
+                centre_in: Some(44.0),
+                top_in: Some(46.25),
+                normal: None,
+                outlet: true,
+                room_at: host_room("Level 1", at, "", &rooms, 12.0),
+            }
+        };
+        // An outlet in the first two rooms' walls (just outside their outlines): the second's in
+        // the wall it shares with the first, on its side.
+        let hosts = vec![outlet(30.0, -2.0), outlet(145.0, 20.0)];
+        assert_eq!(hosts.iter().map(|h| h.room_at).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
+        // A room property naming its room wins over the place.
+        assert_eq!(host_room("Level 1", Vec2::new(145.0, 20.0), "UNIT 0", &rooms, 12.0), Some(0));
+        assert_eq!(host_room("Level 1", Vec2::new(145.0, 200.0), "", &rooms, 12.0), None, "far outside every room");
         // The first room's marker is nearer the second room's outlet; the third room has none.
         let mut found = vec![wap(130.0, 10.0), wap(170.0, 10.0), wap(300.0, 10.0)];
         let moved = keynote_objects_to_hosts(&mut found, &hosts, &rooms, 120.0, 12.0);
         assert_eq!(moved, 2);
-        assert_eq!(found.iter().map(|f| f.at.x).collect::<Vec<_>>(), vec![30.0, 150.0, 300.0], "{found:?}");
+        assert_eq!(found.iter().map(|f| f.at.x).collect::<Vec<_>>(), vec![30.0, 145.0, 300.0], "{found:?}");
         assert_eq!(found[0].host, "outlet at 30");
         // Over it: the access point's middle at the outlet's 44 in.
         let centre = found[0].bottom_ft.map(|b| b * 12.0 + 0.75);
