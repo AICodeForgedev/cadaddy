@@ -12626,21 +12626,26 @@ fn identity_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) {
 /// not a tag) and is larger than any tagged run of its system on its level takes the median
 /// tagged size; a run over the same two points as one before it (either way, within a foot) is
 /// dropped.
+/// Only ducts (`ducts`, their systems) are sized so: a pipe's size is its label's or the width it
+/// is drawn at, and the largest pipe of a level (its building drain, a main whose label the
+/// reader didn't attach) is no measuring error to cut down to the branches' tags (Q6716).
 /// (Sizes set, runs dropped.)
 fn tidy_runs(runs: &mut Vec<cadaddy_walk3d::MepRun>, upf: f64, ducts: &BTreeSet<String>) -> (usize, usize) {
     let mut tagged: BTreeMap<(String, String), Vec<[f64; 2]>> = BTreeMap::new();
-    for r in runs.iter().filter(|r| r.size_source == "tag") {
+    for r in runs.iter().filter(|r| r.size_source == "tag" && ducts.contains(&r.system)) {
         tagged.entry((r.system.clone(), r.level.clone())).or_default().push(r.size_in);
     }
     let mut sized = 0;
-    for r in runs.iter_mut().filter(|r| r.size_source != "tag") {
+    for r in runs.iter_mut().filter(|r| r.size_source != "tag" && ducts.contains(&r.system)) {
         let Some(sizes) = tagged.get(&(r.system.clone(), r.level.clone())) else { continue };
         let biggest = sizes.iter().map(|s| s[0].max(s[1])).fold(0.0, f64::max);
         if r.size_in[0].max(r.size_in[1]) > biggest {
             let mut by_area: Vec<[f64; 2]> = sizes.clone();
             by_area.sort_by(|a, b| (a[0] * a[1]).total_cmp(&(b[0] * b[1])));
-            r.size_in = by_area[by_area.len() / 2];
-            sized += 1;
+            if let Some(median) = by_area.get(by_area.len() / 2) {
+                r.size_in = *median;
+                sized += 1;
+            }
         }
     }
     let before = runs.len();
@@ -44867,6 +44872,22 @@ mod tests {
         assert_eq!(runs.len(), 5);
         assert_eq!(runs[3].size_in, [12.0, 10.0], "the median tagged size");
         assert_eq!(runs[4].size_in, [10.0, 8.0]);
+
+        // Q6716: a waste plan's labelled branches (6" and 3") and its building drain drawn 8"
+        // wide whose own label wasn't attached: the drain stays 8", never the tags' median, and
+        // an unsized pipe isn't cut down to its level's tags either.
+        let mut pipes = vec![
+            run("SAN", [[0.0, 0.0], [100.0, 0.0]], [6.0, 0.0], "tag"),
+            run("SAN", [[0.0, 50.0], [100.0, 50.0]], [6.0, 0.0], "tag"),
+            run("SAN", [[0.0, 90.0], [100.0, 90.0]], [3.0, 0.0], "tag"),
+            run("SAN", [[200.0, 0.0], [300.0, 0.0]], [8.0, 0.0], "drawn width"),
+            run("V", [[0.0, 120.0], [100.0, 120.0]], [2.0, 0.0], "tag"),
+            run("V", [[200.0, 120.0], [300.0, 120.0]], [4.0, 0.0], "default"),
+        ];
+        let (sized, dropped) = tidy_runs(&mut pipes, 12.0, &BTreeSet::from(["SA".to_string()]));
+        assert_eq!((sized, dropped), (0, 0));
+        assert_eq!(pipes[3].size_in, [8.0, 0.0], "the drawn building drain keeps its size");
+        assert_eq!(pipes[5].size_in, [4.0, 0.0]);
     }
 
     #[test]

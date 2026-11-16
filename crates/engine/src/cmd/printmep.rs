@@ -1266,6 +1266,28 @@ mod tests {
         assert!(ducts.inverts.is_empty());
     }
 
+    #[test]
+    fn a_waste_plans_printed_drain_sizes_size_the_drains_they_label() {
+        // Q6716: a corridor drain labelled with the print's inch mark (`6” S`) and the building
+        // drain labelled with its system written out (`8" SANITARY MAIN`), lettered along each.
+        let mut s = Session::new();
+        s.execute("line", &json!({"points": [[0, 0], [600, 0]]})).expect("drain");
+        s.execute("text", &json!({"at": [300, 6], "text": "6\u{201D} S", "height": 4})).expect("tag");
+        s.execute("line", &json!({"points": [[0, 300], [600, 300]]})).expect("main");
+        s.execute("text", &json!({"at": [250, 306], "text": "8\" SANITARY MAIN", "height": 4})).expect("main tag");
+        let d = s.doc().expect("doc").clone();
+        let sh = SheetRef { rect: [-100.0, -10.0, 700.0, 500.0], ..sheet("P-101", "P", "1", 0.0) };
+        let (mep, read) = read_sheet(&d, &sh, MepKind::Pipe, 12.0);
+        let sized = |y: f64| {
+            mep.runs
+                .iter()
+                .find(|r| r.points.iter().all(|p| (p[1] - y).abs() < 1e-6))
+                .map(|r| (r.system.as_str(), r.size_in[0], r.size_source.as_str()))
+        };
+        assert_eq!(sized(0.0), Some(("SAN", 6.0, "tag")), "{read:?} {:?}", mep.runs);
+        assert_eq!(sized(300.0), Some(("SAN", 8.0, "tag")), "{read:?} {:?}", mep.runs);
+    }
+
     /// A duct's two sides with its size tag, and a title block titled `title`.
     fn titled_sheet(title: &str) -> Drawing {
         let mut s = Session::new();

@@ -2888,6 +2888,17 @@
     "DOMESTIC"
    ]
   },
+  "pipes.size_label_system_names": {
+   "source": "drafting convention: a pipe's size label may write its system out after the size (`8\" SANITARY MAIN`, `4\" STORM`); the name → our system code (mep.rs `system_name`, Q6716)",
+   "pairs": [
+    ["SANITARY", "SAN"],
+    ["SOIL", "SAN"],
+    ["WASTE", "SAN"],
+    ["STORM", "ST"],
+    ["VENT", "V"],
+    ["GAS", "G"]
+   ]
+  },
   "pipes.sanitary_title_words": {
    "source": "drafting convention: a plan title with one of these words draws the sanitary system (moved from mep.rs)",
    "words": [
