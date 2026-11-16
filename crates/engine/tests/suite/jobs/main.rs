@@ -136,6 +136,7 @@ mod takeoff_piece_handles;
 mod takeoff_trade_pieces;
 mod takeoff_windows;
 mod tradeatoms;
+mod trusslayout;
 mod typed_last;
 mod typicalfloors;
 mod ugplan;

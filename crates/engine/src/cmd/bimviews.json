@@ -37,6 +37,8 @@
   "shell_interior_opacity": 0.08,
   "systems_min_px": 2,
   "systems_weights": {"main": 4, "branch": 1.5, "device": 2, "equipment": 2},
+  "systems_opacity": {"main": 1, "branch": 0.35, "device": 1, "equipment": 1},
+  "systems_tint": {"main": 0, "branch": 0.5, "device": 0, "equipment": 0},
   "systems_other_rgb": [212, 172, 0],
   "systems_palette": [
     {"key": "supply_air", "label": "Supply Air", "group": "Mechanical Air", "rgb": [24, 112, 228], "trades": ["duct_supply", "terminals"]},

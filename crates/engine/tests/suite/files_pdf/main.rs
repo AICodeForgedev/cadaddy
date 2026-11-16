@@ -22,6 +22,7 @@ mod job_sheets_out;
 mod jobmep;
 mod jobtailheld;
 mod jobunits;
+mod joistlayout;
 mod legendsheet;
 mod levelregions;
 mod mepnoise;

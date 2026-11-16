@@ -126,6 +126,8 @@ pub(crate) struct Ctx {
     ground: BTreeSet<String>,
     inch: f64,
     recessed_words: Vec<String>,
+    /// The walls' stud cavities, for a recessed can deeper than its wall's (Q6560).
+    cav: crate::cmd::recess::Cavities,
 }
 
 impl Ctx {
@@ -143,7 +145,11 @@ impl Ctx {
             })
             .unwrap_or_default();
         let recessed_words = cadaddy_mepfix::wordrules::words("equipment.in_wall_mounting_words").iter().map(|w| w.to_ascii_uppercase()).collect();
-        Ctx { rated, ground, inch, recessed_words }
+        let cav = match (s.doc(), &sp) {
+            (Ok(d), Some(sp)) => crate::cmd::recess::Cavities::of(d, sp),
+            _ => crate::cmd::recess::Cavities::none(),
+        };
+        Ctx { rated, ground, inch, recessed_words, cav }
     }
 
     /// The verdict on `a` (moved by `shift`) meeting `b`: none when it is a clash as the
@@ -242,11 +248,32 @@ impl Ctx {
             return normal(Normal::Unit);
         }
         if says(&self.recessed_words) {
+            // Out of a wall built thinner than its type, whose framing holds it: the wall is what
+            // is wrong (its type's thickness would hold the can).
+            let by_type = self.cav.type_holds_in(wall.handle).filter(|h| (hi - lo) / self.inch <= h + 0.125);
+            if let Some(h) = by_type.filter(|_| pokes_far) {
+                return Some(Verdict::Conflict(format!(
+                    "recessed {}\" deep in a wall built {}\" thick, though its type's framing holds {}\": the wall is built thinner than its type ({})",
+                    r3((hi - lo) / self.inch),
+                    r3(wa.thick / self.inch),
+                    r3(h),
+                    crate::cmd::recess::RULE
+                )));
+            }
             if pokes_far {
                 return Some(Verdict::Conflict(format!(
                     "recessed {}\" deep in a {}\" wall, deeper than the wall: it comes out of the far face (a deeper wall or chase, or mounted on the face)",
                     r3((hi - lo) / self.inch),
                     r3(wa.thick / self.inch)
+                )));
+            }
+            // In the wall but deeper than the wall holds behind its face: its back is in the far
+            // face's board. Not a through-wall unit's sleeve, whose opening goes through the wall.
+            let why = self.cav.too_deep(wall.handle, wa.thick / self.inch, (hi - lo) / self.inch);
+            if let Some(why) = why.filter(|_| !says(&rules().through_wall_words)) {
+                return Some(Verdict::Conflict(format!(
+                    "recessed: {why}, so its back is in the far face (mounted on the face, or the wall framed deeper) ({})",
+                    crate::cmd::recess::RULE
                 )));
             }
             return normal(Normal::Recessed);

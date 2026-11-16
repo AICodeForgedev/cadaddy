@@ -1199,6 +1199,7 @@ pub(crate) fn read_framing(d: &Drawing, regions: &[(String, Bounds2)], level: &s
         deck_in: Some(deck_in),
         deck_status,
         source,
+        layout: None,
     })
 }
 
@@ -1306,6 +1307,7 @@ pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], lev
         deck_in: None,
         deck_status: None,
         source,
+        layout: None,
     })
 }
 
@@ -1503,6 +1505,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let rule = framing_rule();
     let mut framed = 0usize;
     let mut tops_report: Vec<Value> = Vec::new();
+    let mut layouts: Vec<Value> = Vec::new();
+    let mut notes = notes;
     for r in ext.roofs.iter().take(10_000) {
         let Some(level) = sp.level(&r.level) else { continue };
         let z0 = level.elevation_ft * upf;
@@ -1546,7 +1550,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             // the members stop under it rather than cut into it.
             let plumb_excess = (deck - deck_t / 12.0 * upf).max(0.0);
             let under_deck = |p: Vec2| (z0 - deck + rise(p) - bear).max(depth - plumb_excess) - depth;
-            framed += frame_roof(d, &FrameJob { level: &level.name, roof: &r.name, poly: &poly, z0: bear, depth, upf, rise: &under_deck }, f, &rule);
+            let members = roof_members(d, sp, &ext, r, &poly, f, &rule, upf, &mut layouts, &mut notes);
+            framed += frame_roof(d, &FrameJob { level: &level.name, roof: &r.name, z0: bear, depth, upf, rise: &under_deck }, f, &rule, &members);
         }
         let parapet = r.parapet_ft.or_else(|| sp.exterior.level_parapet(&r.level));
         // Round the outline, 8" thick inside it: a parapet up to its height over the high point;
@@ -1812,7 +1817,11 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             }
         }
     }
-    json!({ "roofs": roofs, "parapets": parapets, "parapetTops": tops_report, "roofFraming": framed, "crickets": crickets, "equipment": equipment, "roofDrains": drains, "facadeGlass": glass, "roofNotes": notes })
+    let mut out = json!({ "roofs": roofs, "parapets": parapets, "parapetTops": tops_report, "roofFraming": framed, "crickets": crickets, "equipment": equipment, "roofDrains": drains, "facadeGlass": glass, "roofNotes": notes });
+    if !layouts.is_empty() {
+        out["trussLayout"] = json!(layouts);
+    }
+    out
 }
 
 /// Most pieces of parapet the build reports.
@@ -2001,6 +2010,9 @@ fn add_box_under(m: &mut Mesh, a: Vec2, b: Vec2, t: f64, z0: f64, top: &dyn Fn(V
     let f = |v: [u32; 4]| MeshFace { v: v.iter().map(|i| base + i).collect(), hidden: 0 };
     m.faces.extend([f([3, 2, 1, 0]), f([4, 5, 6, 7]), f([0, 1, 5, 4]), f([1, 2, 6, 5]), f([2, 3, 7, 6]), f([3, 0, 4, 7])]);
 }
+/// The tag key of where a roof framing member drawn on a truss layout is drawn (its document,
+/// page, label and design).
+pub(crate) const DRAWN_ON: &str = "drawn_on";
 /// The build part of a roof framing member.
 pub(crate) const ROOF_MEMBER: &str = "roof-framing";
 
@@ -2009,7 +2021,6 @@ pub(crate) const ROOF_MEMBER: &str = "roof-framing";
 struct FrameJob<'a> {
     level: &'a str,
     roof: &'a str,
-    poly: &'a [Vec2],
     z0: f64,
     depth: f64,
     upf: f64,
@@ -2034,37 +2045,182 @@ fn rule_basis(rule: &FramingRule, f: &RoofFraming, what: &str) -> String {
     format!("{FRAMING_RULE}: {what}{from}; {}", rule.basis.trim_start_matches(&format!("{FRAMING_RULE}: ")))
 }
 
-/// A framed roof's members over its outline, each an element bearing at the level's elevation:
-/// how many were built.
-fn frame_roof(d: &mut Drawing, j: &FrameJob, f: &RoofFraming, rule: &FramingRule) -> usize {
+/// A member a framed roof is framed with: its ends (plan units), the truss the layout draws for it
+/// (none: the spacing rule's), and what it bears on.
+struct Member {
+    a: Vec2,
+    b: Vec2,
+    truss: Option<super::trusslayout::LaidTruss>,
+    bears: Option<String>,
+}
+
+/// The members a framed roof is framed with (Q6690). Where the roof level's framing has a truss
+/// layout: the trusses it draws, laid onto the roof by its grid bubbles (the roof plan's grid
+/// lines, else the storey's under it moved onto the roof plan; else by the trusses' extent
+/// against the roofs' outline), and the layout checked (per label the trusses placed against the
+/// design quantity, each end on a bearing) into `report`. Else (or when the layout lays nothing
+/// here) the spacing rule's members across the roof's short way, each cut into its spans between
+/// the bearing lines of the walls under the roof, never one piece across the roof's box.
+#[allow(clippy::too_many_arguments)]
+fn roof_members(
+    d: &Drawing,
+    sp: &BuildingSpec,
+    ext: &Exterior,
+    r: &Roof,
+    poly: &[Vec2],
+    f: &RoofFraming,
+    rule: &FramingRule,
+    upf: f64,
+    report: &mut Vec<Value>,
+    notes: &mut Vec<String>,
+) -> Vec<Member> {
+    let elevation = sp.level(&r.level).map_or(0.0, |l| l.elevation_ft);
+    // The storey under the roof, and the move that puts its plan under the roof's (as the stack
+    // centres a roof over the walls under it).
+    let under = top_walls(d, sp, elevation).map(|(l, w)| {
+        let rb = Bounds2::from_points(poly.iter().copied());
+        let shift = if rb.is_empty() || w.is_empty() { Vec2::ZERO } else { rb.center() - w.center() };
+        (l.name.clone(), shift)
+    });
+    if let Some(layout) = &f.layout {
+        // The level's roofs together: the layout draws the whole roof.
+        let all: Vec<Vec2> = ext
+            .roofs
+            .iter()
+            .filter(|x| x.level.eq_ignore_ascii_case(&r.level))
+            .flat_map(|x| x.outline.iter().map(|p| Vec2::new(p[0], p[1])))
+            .collect();
+        let hull = Bounds2::from_points(all.iter().copied());
+        let outline: Vec<Vec2> = if hull.is_empty() {
+            poly.to_vec()
+        } else {
+            vec![hull.min, Vec2::new(hull.max.x, hull.min.y), hull.max, Vec2::new(hull.min.x, hull.max.y)]
+        };
+        let mut grids = super::grids::level_grid_lines(d, sp, &r.level);
+        let mut grids_from = r.level.clone();
+        if grids.len() < 3
+            && let Some((storey, shift)) = &under
+        {
+            grids = super::grids::level_grid_lines(d, sp, storey).into_iter().map(|(l, a, b)| (l, a + *shift, b + *shift)).collect();
+            grids_from = storey.clone();
+        }
+        let laid = super::trusslayout::lay(layout, &grids, &outline, upf);
+        let several = ext.roofs.iter().filter(|x| x.level.eq_ignore_ascii_case(&r.level)).count() > 1;
+        let mine: Vec<super::trusslayout::LaidTruss> =
+            laid.trusses.iter().filter(|t| !several || cadaddy_geom::point_in_polygon(poly, (t.a + t.b) * 0.5)).cloned().collect();
+        if !mine.is_empty() {
+            // The bearing lines under the trusses: the walls across their main direction.
+            let dir = mine.iter().fold(Vec2::ZERO, |s, t| {
+                let v = t.b - t.a;
+                if v.x.abs() >= v.y.abs() { s + Vec2::new(v.x.abs(), 0.0) } else { s + Vec2::new(0.0, v.y.abs()) }
+            });
+            let bearings =
+                under.as_ref().map(|(storey, shift)| super::tradeatoms::roof_spans(d, sp, storey, *shift, poly, dir, &[], upf).1).unwrap_or_default();
+            let mut check = super::trusslayout::check(
+                layout,
+                &super::trusslayout::Laid { trusses: mine.clone(), pages: laid.pages.clone() },
+                poly,
+                &bearings,
+                upf,
+            );
+            check["roof"] = json!(r.name);
+            check["level"] = json!(r.level);
+            check["grids_from"] = json!(if grids.is_empty() { String::new() } else { grids_from });
+            notes.push(format!(
+                "{}: {} trusses as the truss layout {} draws them ({} designs; quantities off: {}; truss ends on no bearing: {}).",
+                r.level,
+                mine.len(),
+                layout.doc.chars().take(80).collect::<String>(),
+                layout.designs.len(),
+                check["qty_off"].as_array().map_or(0, Vec::len),
+                check["ends_off_bearing"]
+            ));
+            report.push(check);
+            return mine.into_iter().map(|t| Member { a: t.a, b: t.b, bears: None, truss: Some(t) }).collect();
+        }
+        notes.push(format!(
+            "{}: the truss layout {} lays no truss on roof {} ({}); its members are laid by the spacing rule.",
+            r.level,
+            layout.doc.chars().take(80).collect::<String>(),
+            r.name,
+            laid.pages.iter().filter_map(|p| p["laid"].as_str()).collect::<Vec<_>>().join("; ")
+        ));
+    }
+    let spacing = f.spacing_in / 12.0 * upf;
+    let lines = members(poly, spacing, rule.min_span_ft * upf);
+    let Some((storey, shift)) = &under else { return lines.into_iter().map(|(a, b)| Member { a, b, truss: None, bears: None }).collect() };
+    let dir = lines.first().map_or(Vec2::new(0.0, 1.0), |(a, b)| *b - *a);
+    let (spans, _) = super::tradeatoms::roof_spans(d, sp, storey, *shift, poly, dir, &lines, upf);
+    spans.into_iter().filter(|(a, b, _)| a.dist(*b) >= rule.min_span_ft * upf).map(|(a, b, bears)| Member { a, b, truss: None, bears }).collect()
+}
+
+/// A framed roof's members, each an element bearing at the level's elevation: how many were built.
+/// A truss the layout draws is as drawn (its label, type and plies; its design's height when
+/// given); the spacing rule's are derived or inferred as the notes gave their values.
+fn frame_roof(d: &mut Drawing, j: &FrameJob, f: &RoofFraming, rule: &FramingRule, members: &[Member]) -> usize {
     if d.layer("3D-Framing").is_none() {
         d.layers.push(cadaddy_doc::Layer { name: "3D-Framing".into(), color: cadaddy_doc::color::Color::Index(42), ..cadaddy_doc::Layer::default() });
     }
-    let spacing = f.spacing_in / 12.0 * j.upf;
     let chord = rule.chord_in / 12.0 * j.upf;
     // Every value a note gave: derived from it; else the rule's usual: inferred.
     let all_read = !ValueStatus::is_default(&f.spacing_status) && !ValueStatus::is_default(&f.depth_status);
     let made = if all_read { cadaddy_walk3d::Made::Derived } else { cadaddy_walk3d::Made::Inferred };
     let basis = rule_basis(rule, f, &format!("{} across the roof's short way", f.member));
     let mut n = 0usize;
-    for (i, (a, b)) in members(j.poly, spacing, rule.min_span_ft * j.upf).into_iter().enumerate() {
-        let mut m = super::wallgen::empty_mesh();
-        add_box_under(&mut m, a, b, chord, j.z0, &|p: Vec2| j.z0 + j.depth + (j.rise)(p));
+    for (i, m) in members.iter().take(MAX_MEMBERS * 4).enumerate() {
+        let (a, b) = (m.a, m.b);
+        let mut mesh = super::wallgen::empty_mesh();
         let t = |code: i32, v: String| RawTag { code, value: v };
         let mut x = vec![
             t(1001, super::wallgen::APP.into()),
             t(1000, ROOF_MEMBER.into()),
             t(1000, j.level.chars().take(255).collect()),
             t(1000, Handle(0).hex()),
-            t(1000, format!("{} {} {}", j.roof, f.member, i + 1).chars().take(240).collect()),
-            t(1000, format!("kind:{}", f.member)),
-            t(1000, format!("lf:{}", (a.dist(b) / j.upf * 100.0).round() / 100.0)),
-            t(1000, format!("depth_in:{}", f.depth_in)),
-            t(1000, format!("spacing_in:{}", f.spacing_in)),
         ];
-        x.extend(super::provenance::tags(made, &basis));
-        if !m.faces.is_empty()
-            && d.add(&Space::Model, Common { layer: "3D-Framing".into(), xdata: x.into(), ..Common::default() }, EntityKind::Mesh(m)).is_ok()
+        match &m.truss {
+            Some(tr) => {
+                // As deep as its design says (else the framing's), as wide as its plies.
+                let depth = tr.height_in.map_or(j.depth, |h| h / 12.0 * j.upf);
+                let extra = depth - j.depth;
+                add_box_under(&mut mesh, a, b, chord * f64::from(tr.ply), j.z0, &|p: Vec2| j.z0 + j.depth + extra + (j.rise)(p));
+                let label: String = tr.label.chars().take(24).collect();
+                x.push(t(1000, format!("{} {} {}", j.roof, label, i + 1).chars().take(240).collect()));
+                x.push(t(1000, "kind:truss".into()));
+                x.push(t(1000, format!("mark:{label}")));
+                if !tr.kind.is_empty() {
+                    x.push(t(1000, format!("truss_type:{}", tr.kind)));
+                }
+                x.push(t(1000, format!("ply:{}", tr.ply)));
+                x.push(t(1000, format!("lf:{}", (a.dist(b) / j.upf * 100.0).round() / 100.0)));
+                x.push(t(1000, format!("depth_in:{}", (depth / j.upf * 12.0 * 100.0).round() / 100.0)));
+                // Drawn (on the truss layout): where, kept beside the mark.
+                x.extend(super::provenance::tags(cadaddy_walk3d::Made::Drawn, ""));
+                x.push(t(1000, format!("{DRAWN_ON}:{}", tr.basis.chars().take(400).collect::<String>())));
+            }
+            None => {
+                add_box_under(&mut mesh, a, b, chord, j.z0, &|p: Vec2| j.z0 + j.depth + (j.rise)(p));
+                x.push(t(1000, format!("{} {} {}", j.roof, f.member, i + 1).chars().take(240).collect()));
+                x.push(t(1000, format!("kind:{}", f.member)));
+                x.push(t(1000, format!("lf:{}", (a.dist(b) / j.upf * 100.0).round() / 100.0)));
+                x.push(t(1000, format!("depth_in:{}", f.depth_in)));
+                x.push(t(1000, format!("spacing_in:{}", f.spacing_in)));
+                let basis = match &m.bears {
+                    Some(on) => rule_basis(
+                        rule,
+                        f,
+                        &format!(
+                            "{} across the roof's short way, spanning between its bearings ({})",
+                            f.member,
+                            on.chars().take(120).collect::<String>()
+                        ),
+                    ),
+                    None => basis.clone(),
+                };
+                x.extend(super::provenance::tags(made, &basis));
+            }
+        }
+        if !mesh.faces.is_empty()
+            && d.add(&Space::Model, Common { layer: "3D-Framing".into(), xdata: x.into(), ..Common::default() }, EntityKind::Mesh(mesh)).is_ok()
         {
             n += 1;
         }
@@ -2509,6 +2665,7 @@ mod tests {
             deck_in: Some(v),
             deck_status: Some(status),
             source: "S-4: ROOF TRUSSES".into(),
+            layout: None,
         };
         let mut f = framing(ValueStatus::Default, 1.5);
         deck_from_general_notes(&mut f, deck.as_ref());

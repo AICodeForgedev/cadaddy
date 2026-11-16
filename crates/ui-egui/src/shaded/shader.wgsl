@@ -236,11 +236,14 @@ fn vs_tri_x(v: VI, i: II, x: VX) -> VO {
 // Lines sit a little in front of the faces they lie on. A corner whose alpha is 254 (253,
 // 252, 251) is a copy of its line nudged a pixel along the view's right (up, left, down); 250
 // to 247 the same two pixels: the Systems view draws each run's edges as many times as its
-// weight needs (line_copies).
+// weight needs (line_copies). Below that, every 9 steps of alpha make the line one 27th more
+// see-through (line_alpha_code: a see-through run's edges).
 @vertex
 fn vs_line(v: VL, i: II) -> VO {
     var o: VO;
-    let code = 255 - i32(round(v.c.a * 255.0));
+    let raw = 255 - i32(round(v.c.a * 255.0));
+    let code = raw % 9;
+    let opacity = 1.0 - f32(min(raw / 9, 27)) / 27.0;
     var nudge = vec3<f32>(0.0);
     if (code >= 1 && code <= 8) {
         let c = (code - 1) % 4;
@@ -252,7 +255,7 @@ fn vs_line(v: VL, i: II) -> VO {
     let p = place(i, v.p) + nudge;
     o.pos = u.vp * vec4<f32>(p, 1.0);
     o.pos.z = o.pos.z - 0.002 * o.pos.w;
-    o.c = vec4<f32>(lin(v.c.rgb), 1.0);
+    o.c = vec4<f32>(lin(v.c.rgb), opacity);
     o.n = turn(i, vec3<f32>(0.0, 0.0, 1.0));
     o.wp = p;
     o.uv = vec2<f32>(0.0);
@@ -531,5 +534,5 @@ fn fs_tri(o: VO) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_line(o: VO) -> @location(0) vec4<f32> {
-    return enc(o.c.rgb);
+    return vec4<f32>(enc(o.c.rgb).rgb, o.c.a);
 }
