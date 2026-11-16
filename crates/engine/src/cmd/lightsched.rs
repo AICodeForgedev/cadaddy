@@ -475,6 +475,8 @@ mod tests {
                 text(word, x + 0.45, y, 0.079, 0.0);
             }
         }
+        // (a legend column's own NOTES heading, no table's title)
+        text("NOTES", 18.003, 18.255, 0.125, 0.0);
         for (i, v) in ["1.", "SUBMIT EACH TYPE FOR REVIEW BEFORE ORDERING.", "2.", "VERIFY CEILING TYPES BEFORE ORDERING."].iter().enumerate() {
             text(v, if i % 2 == 0 { 23.457 } else { 23.662 }, 21.795 - 0.15 * (i / 2) as f64, 0.095, 0.0);
         }
@@ -639,6 +641,112 @@ mod tests {
         page.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(title)).ok();
         let (types, _) = super::super::guided::fixture_schedule(&[("EL-9".to_string(), page)], &|_| true, &BTreeSet::new());
         assert!(types.is_empty(), "{types:#?}");
+    }
+
+    /// fix-fixture-schedule-id-header-staggered, the set's other revision (its geometry, every
+    /// mark and maker made up): the sheet's title over a legend, then the schedule's own title
+    /// (`... SCHEDULE - INTERIOR`), its header two lines: group headings (`LUMINAIRE`, `LAMP`,
+    /// `BALLAST`, `MANUFACTURER`) over a rule boxed a cell at a time under every column but the
+    /// key column, then `ID` / `TYPE` / `COLOR` / `WATTS` / `OPTION 1` with `MOUNTING` and
+    /// `VOLTAGE` on their sides. The two lines are one header, so `ID` is no type; the sheet's
+    /// title reads none past its legend (the schedule's own title does).
+    #[test]
+    fn group_headings_over_an_id_line_are_one_header() {
+        use cadaddy_geom::Vec2;
+        use cadaddy_mepfix::sheet_facts::TextItem;
+        let at = |v: &str, x: f64, y: f64, h: f64, rotation: f64| TextItem { value: v.into(), at: Vec2::new(x, y), height: h, rotation };
+        let up = std::f64::consts::FRAC_PI_2;
+        let mut texts = vec![
+            at("LIGHTING FIXTURE SCHEDULE", 16.263, 22.623, 0.248, 0.0),
+            at("ABBREVIATIONS", 14.463, 22.188, 0.248, 0.0),
+            at("MOUNTING", 8.447, 21.84, 0.125, 0.0),
+            at("NOTES", 18.003, 21.84, 0.125, 0.0),
+            at("LIGHTING FIXTURE SCHEDULE - INTERIOR", 17.427, 16.713, 0.097, 0.0),
+        ];
+        for (i, (code, word)) in [("C", "CEILING"), ("R", "RECESSED"), ("W", "WALL")].iter().enumerate() {
+            let y = 21.57 - 0.15 * i as f64;
+            texts.extend([at(code, 8.465, y, 0.079, 0.0), at("-", 8.715, y, 0.079, 0.0), at(word, 8.890, y, 0.079, 0.0)]);
+        }
+        for (v, x) in [("LUMINAIRE", 11.908), ("LAMP", 15.288), ("BALLAST", 17.382), ("OPTICS", 19.543), ("MANUFACTURER (CATALOG SERIES)", 23.717)] {
+            texts.push(at(v, x, 16.412, 0.097, 0.0));
+        }
+        for (v, x) in
+            [("ID", 8.712), ("Type Image", 9.233), ("TYPE", 11.850), ("TYPE", 14.927), ("WATTS", 18.398), ("OPTION 1", 22.975), ("OPTION 2", 26.432)]
+        {
+            texts.push(at(v, x, 15.238, 0.097, 0.0));
+        }
+        texts.extend([
+            at("LAMP", 15.852, 15.395, 0.097, 0.0),
+            at("COLOR", 15.798, 15.243, 0.097, 0.0),
+            at("MOUNTING", 14.332, 15.241, 0.097, up),
+            at("VOLTAGE", 17.987, 15.241, 0.097, up),
+        ]);
+        let rows: [(f64, &str, &str, &str, &str, &str); 2] = [
+            (15.058, "(QD-1)", "LED DOWNLIGHT; PROVIDE", "3000K", "10", "MAKER ONE (DLX6 30/10)"),
+            (14.6, "(QD-2)", "LINEAR PENDANT", "3500K", "24", "MAKER TWO (LNX4)"),
+        ];
+        for (y, mark, desc, color, watts, maker) in rows {
+            for (v, x) in [
+                (mark, 8.583),
+                (desc, 10.145),
+                ("CR", 14.192),
+                ("LED", 14.970),
+                (color, 15.845),
+                ("LED DRIVER", 16.600),
+                ("120/277", 17.702),
+                (watts, 18.558),
+                (maker, 21.9),
+            ] {
+                texts.push(at(v, x, y, 0.094, 0.0));
+            }
+        }
+        texts.push(at("WITH BATTERY BACKUP", 10.233, 14.912, 0.094, 0.0));
+        let mut segs: Vec<(Vec2, Vec2)> = Vec::new();
+        let mut line = |a: (f64, f64), b: (f64, f64)| segs.push((Vec2::new(a.0, a.1), Vec2::new(b.0, b.1)));
+        for y in [22.990, 22.523, 22.088, 16.965, 16.548] {
+            line((8.370, y), (29.208, y));
+        }
+        line((8.370, 22.990), (8.370, 14.310));
+        line((29.208, 22.990), (29.208, 14.310));
+        let cols = [8.370, 9.182, 10.008, 14.035, 14.535, 15.660, 16.410, 17.575, 18.303, 18.960, 20.022, 20.615, 25.946, 29.208];
+        for x in cols.iter().skip(1).take(cols.len() - 2) {
+            line((*x, 16.548), (*x, 14.310));
+        }
+        for w in cols.windows(2) {
+            if w[0] >= 10.0 {
+                line((w[0], 16.363), (w[1], 16.363));
+            }
+            for y in [15.190, 14.750, 14.310] {
+                line((w[0], y), (w[1], y));
+            }
+        }
+        let title = |v: &str| texts.iter().find(|t| t.value == v).cloned().unwrap_or_else(|| panic!("no {v}"));
+        let tb = read_schedule(&texts, &segs, &title("LIGHTING FIXTURE SCHEDULE - INTERIOR"), "EL-8").unwrap_or_else(|| panic!("no table"));
+        assert_eq!(
+            tb.headers,
+            [
+                "ID",
+                "Type Image",
+                "LUMINAIRE TYPE",
+                "MOUNTING",
+                "LAMP TYPE",
+                "LAMP COLOR",
+                "BALLAST",
+                "VOLTAGE",
+                "WATTS",
+                "OPTICS",
+                "",
+                "MANUFACTURER (CATALOG SERIES) OPTION 1",
+                "OPTION 2"
+            ],
+            "{tb:#?}"
+        );
+        let (types, _) = fixture_types(&tb, &BTreeSet::new());
+        let tags: Vec<&str> = types.iter().map(|t| t.tag.as_str()).collect();
+        assert_eq!(tags, ["(QD-1)", "(QD-2)"], "{tb:#?}");
+        assert_eq!((types[0].voltage.as_str(), types[0].manufacturer.as_str()), ("120/277", "MAKER ONE (DLX6 30/10)"));
+        let sheet = read_schedule(&texts, &segs, &title("LIGHTING FIXTURE SCHEDULE"), "EL-8");
+        assert!(sheet.as_ref().is_none_or(|t| fixture_types(t, &BTreeSet::new()).0.is_empty()), "{sheet:#?}");
     }
 
     fn table() -> GridTable {
