@@ -430,15 +430,16 @@
     {
       "id": "M-THROUGH-WALL",
       "trade": "mechanical",
-      "fills": "where a through-wall unit (a packaged terminal unit or another wall-sleeve unit, by its kind) goes: in the outside wall its plan symbol stands against, its wall sleeve through that wall (an opening cut in the wall, the sleeve flush with the wall's outside face and the outside grille in its end), the unit in the sleeve with its room cabinet projecting into the room; the plan symbol gives only its place along the wall (numbers: reach_in, how far in front of a wall's face its plan box may stand; unit_depth_in, the unit's depth from the outside face to the front of its cabinet when its product data gives none; sleeve_depth_in, the sleeve's depth when the wall is thinner; grille_in, the outside grille's depth; probe_in, how far past a wall's outside face the floor must end for it to be an outside wall; behind_ft, when its level has no floor or shell outline, how far behind an outside wall no wall of its level stands)",
-      "basis": "trade practice: a packaged terminal unit is installed through the outside wall in its wall sleeve (the sleeve set flush with the outside face, its outside grille in the end, the unit slid in from the room on its sub-base); plans draw the room cabinet in front of the wall, so the symbol places it along the wall, not across it; makers' standard sleeves are about 13-3/4 in deep and their units about 21 in from the outside face to the cabinet front; alternative: the depth and sleeve its product data or submittal gives",
+      "fills": "where a through-wall unit (a packaged terminal unit or another wall-sleeve unit, by its kind) goes: in the outside wall its plan symbol stands against, its wall sleeve through that wall (an opening cut in the wall, the sleeve flush with the wall's outside face and the outside grille in its end), the unit in the sleeve with its room cabinet projecting into the room; the plan symbol gives only its place along the wall (numbers: reach_in, how far in front of a wall's face its plan box may stand; unit_depth_in, the unit's depth from the outside face to the front of its cabinet when its product data gives none; sleeve_depth_in, the sleeve's depth when the wall is thinner; grille_in, the outside grille's depth; probe_in, how far past a wall's outside face the floor must end for it to be an outside wall; behind_ft, when its level has no floor or shell outline, how far behind an outside wall no wall of its level stands; step_ft, how far past reach_in a unit a typical room's view lays into a room looks for that room's own outside wall, where the room's facade steps out or is set in from the room type's)",
+      "basis": "trade practice: a packaged terminal unit is installed through the outside wall in its wall sleeve (the sleeve set flush with the outside face, its outside grille in the end, the unit slid in from the room on its sub-base); plans draw the room cabinet in front of the wall, so the symbol places it along the wall, not across it; makers' standard sleeves are about 13-3/4 in deep and their units about 21 in from the outside face to the cabinet front; a typical unit plan draws the unit in its room type's outside wall, so in each room it goes in that room's own outside wall, wherever the facade steps; alternative: the depth and sleeve its product data or submittal gives",
       "kinds": ["ptac", "pthp", "through_wall_unit", "packaged_terminal", "wall_sleeve_unit"],
       "reach_in": 24.0,
       "unit_depth_in": 21.0,
       "sleeve_depth_in": 13.75,
       "grille_in": 1.0,
       "probe_in": 12.0,
-      "behind_ft": 20.0
+      "behind_ft": 20.0,
+      "step_ft": 8.0
     },
     {
       "id": "M-EXHAUST-RISER",

@@ -71,5 +71,26 @@
     ],
     "scope_skip": ["AND", "OR", "THE", "OF", "IN", "AT", "NEW", "OTHER", "TYPICAL", "VOLT", "VOLTS", "AMP", "AMPS", "DUPLEX", "CONVENIENCE", "GENERAL", "PURPOSE", "SINGLE", "PHASE", "NEMA", "AREAS", "AREA", "ROOMS", "ROOM", "SPACES", "SPACE"],
     "scope_reach_words": 12
+  },
+  "device_exclusions": {
+    "_about": "A keynote that forbids a kind of device in an area (`CORRIDOR LIGHTING CONTROLLED BY OCCUPANCY SENSORS ONLY, NO MANUAL CONTROL`, `NO RECEPTACLES IN <rooms>`): no device of that kind is built there, whatever proposed it (another trade's sheet, a device made from lettering, a typical room's copy, a rule). One an electrical plan draws as its own symbol there is a conflict of the documents: the note governs its area, and the drawn one is listed with where it is drawn (keynotes.rs `device_exclusions`, the guided job's `keynote_exclusions`). Its area: the rooms of the note's sheet's levels whose names hold a word of the note (a word of none of the rules' phrases or `context_skip`), else the rooms its markers stand in.",
+    "source": "the documents' keynote: what it says is not installed in its area is not built there; the controls it names (the sensors) are the area's controls",
+    "rules": [
+      {"say": "manual lighting control (wall switch, dimmer)", "kinds": ["switch", "dimmer"], "except_kinds": ["sensor"],
+       "words": ["NO MANUAL CONTROL", "NO MANUAL CONTROLS", "NO MANUAL SWITCH", "NO MANUAL SWITCHES", "NO MANUAL SWITCHING", "NO MANUAL LIGHTING CONTROL",
+                 "NO WALL SWITCH", "NO WALL SWITCHES", "NO LOCAL SWITCH", "NO LOCAL SWITCHES", "NO LIGHT SWITCH", "NO LIGHT SWITCHES", "NO LIGHTING SWITCHES",
+                 "NO SWITCHES", "WITHOUT MANUAL CONTROL", "NOT MANUALLY SWITCHED", "NOT MANUALLY CONTROLLED",
+                 "SENSORS ONLY", "SENSOR ONLY", "SENSOR CONTROL ONLY", "OCCUPANCY SENSOR CONTROL ONLY"]},
+      {"say": "receptacle", "kinds": ["receptacle"], "except_kinds": [],
+       "words": ["NO RECEPTACLE", "NO RECEPTACLES", "NO CONVENIENCE RECEPTACLES", "NO CONVENIENCE OUTLETS", "NO OUTLETS"]}
+    ],
+    "limit_words": ["WITHIN", "NEAR", "ABOVE", "BELOW", "BEHIND", "UNDER", "OVER", "EXCEPT", "UNLESS", "BESIDE", "ADJACENT"],
+    "limit_reach_words": 4,
+    "_limit_words": "A note whose phrase is limited by one of these words right after it (`NO RECEPTACLE WITHIN 3 FT OF RACKS`, `NO MANUAL CONTROL EXCEPT AT <a place>`) is no rule over its whole area: where the other thing stands is not read, so its devices stay and the note is listed for review.",
+    "context_skip": ["LIGHTING", "LIGHTS", "LIGHT", "LUMINAIRES", "FIXTURES", "CONTROLLED", "CONTROL", "CONTROLS", "BY", "OCCUPANCY", "VACANCY", "OCCUPANT",
+                     "SENSOR", "SENSORS", "ONLY", "NO", "NOT", "MANUAL", "MANUALLY", "SWITCH", "SWITCHES", "SWITCHED", "PROVIDE", "PROVIDED", "SHALL", "BE", "ARE", "IS",
+                     "WITH", "FOR", "TO", "ON", "SEE", "PER", "SPEC", "SPECIFICATIONS", "DRAWINGS", "PLANS", "AUTOMATIC", "AUTOMATICALLY", "DAYLIGHT", "TIMER", "TIME", "CLOCK",
+                     "RELAY", "PANEL", "SYSTEM", "NETWORK", "ELECTRICAL", "CIRCUIT", "CIRCUITS", "ALL", "EACH", "EVERY", "ANY", "WALL", "LOCAL", "CEILING", "MOUNTED"],
+    "_context_skip": "the words of a note that never name its rooms (with `device_requirements.scope_skip`)"
   }
 }

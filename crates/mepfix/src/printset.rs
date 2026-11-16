@@ -670,6 +670,32 @@ pub fn reference_title(number: &str, title: &str) -> bool {
     }
 }
 
+/// The discipline a sheet's title names over its number's letters: a sheet numbered in a site
+/// series (`L-5`, `V-1`: rule data `sheets.site_disciplines`) whose title names a trade that draws
+/// devices (`LOW VOLTAGE PLAN - LEVELS 1 & 2`: rule data `sheets.title_discipline`, a
+/// discipline of `sheets.device_disciplines`) is that trade's sheet, not a landscape or survey
+/// sheet: a set may number its low-voltage sheets `L` or `V`. A title with a site word
+/// (`LOW VOLTAGE LANDSCAPE LIGHTING PLAN`: `sheets.site_title_words`) stays the site sheet. Every
+/// other discipline stays as read.
+pub fn title_trade_discipline(discipline: &str, title: &str) -> String {
+    let d = discipline.trim().to_ascii_uppercase();
+    if !crate::wordrules::words("sheets.site_disciplines").contains(&d.as_str()) {
+        return discipline.to_string();
+    }
+    let up = title.to_ascii_uppercase();
+    let words: Vec<&str> = up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.iter().any(|w| crate::wordrules::words("sheets.site_title_words").contains(w)) {
+        return discipline.to_string();
+    }
+    let devices = crate::wordrules::words("sheets.device_disciplines");
+    crate::wordrules::groups("sheets.title_discipline")
+        .iter()
+        .find(|(_, keywords)| keywords.iter().any(|kw| up.contains(kw)))
+        .map(|(value, _)| *value)
+        .filter(|value| devices.contains(value))
+        .map_or_else(|| discipline.to_string(), str::to_string)
+}
+
 /// Infer the discipline from the sheet number prefix.
 fn infer_discipline(number: &str) -> String {
     let up = number.to_ascii_uppercase();
@@ -1025,6 +1051,7 @@ pub fn run_classify(
                         };
                         e.title = rec.title.clone();
                         e.discipline = if rec.discipline.is_empty() { infer_discipline(&e.number) } else { rec.discipline.clone() };
+                        e.discipline = title_trade_discipline(&e.discipline, &e.title);
                         e.sheet_type = classify_sheet_type(&e.number, &e.title);
                         e.level = rec.level.clone().unwrap_or_else(|| infer_level(&e.title));
                         // Reference sheets (life safety, occupancy load, etc.) mention a
@@ -1072,6 +1099,7 @@ pub fn run_classify(
             if e.discipline.is_empty() && !e.number.is_empty() {
                 e.discipline = infer_discipline(&e.number);
             }
+            e.discipline = title_trade_discipline(&e.discipline, &e.title);
             if e.sheet_type.is_empty() && !e.title.is_empty() {
                 e.sheet_type = classify_sheet_type(&e.number, &e.title);
             }
@@ -1240,6 +1268,7 @@ pub fn run_classify_prints(
             e.title = if crate::sheet_facts::is_address_line(&rec.title) { String::new() } else { rec.title.clone() };
             let printed = if rec.printed_number.is_empty() { rec.number.as_str() } else { rec.printed_number.as_str() };
             e.discipline = if rec.discipline.is_empty() { infer_discipline(printed) } else { rec.discipline.clone() };
+            e.discipline = title_trade_discipline(&e.discipline, &e.title);
             // A consultant's title block may carry no title: the view titles say what is drawn.
             let type_text = if e.title.is_empty() { facts.view_titles.join(" / ") } else { e.title.clone() };
             e.sheet_type = classify_sheet_type(printed, &type_text);
@@ -3594,6 +3623,27 @@ impl PrintSetProject {
 #[cfg(test)]
 mod classify_tests {
     use super::{SheetEntry, canonical_discipline, classify_sheet_type, level_by_number, set_series};
+
+    /// fix-lv-plan-devices-not-read: a set numbering its low-voltage sheets in a site series
+    /// (`L-7` notes, `L-8` plans; `V-2`) files them as the low-voltage trade's by their titles, so
+    /// no stage takes them for landscape or survey sheets; a landscape sheet, a low-voltage
+    /// landscape lighting plan and an electrical sheet titled for the low-voltage systems keep
+    /// their disciplines.
+    #[test]
+    fn a_site_series_number_titled_for_a_device_trade_is_that_trades_sheet() {
+        use super::title_trade_discipline as t;
+        assert_eq!(t("L", "LOW VOLTAGE PLAN - LEVELS 1 & 2"), "T");
+        assert_eq!(t("L", "LOW VOLTAGE LEGEND AND NOTES"), "T");
+        assert_eq!(t("V", "TECHNOLOGY PLAN - LEVEL 2"), "T");
+        assert_eq!(t("L", "FIRE ALARM PLAN"), "FP");
+        assert_eq!(t("L", "LANDSCAPE PLAN"), "L");
+        assert_eq!(t("L", "PLANTING DETAILS"), "L");
+        assert_eq!(t("L", "LOW VOLTAGE LANDSCAPE LIGHTING PLAN"), "L");
+        assert_eq!(t("C", "SITE PLAN"), "C");
+        assert_eq!(t("E", "LOW VOLTAGE PLAN"), "E");
+        assert_eq!(t("A", "LOW VOLTAGE COORDINATION"), "A");
+        assert_eq!(t("L", ""), "L");
+    }
 
     #[test]
     fn a_series_is_five_numbers_of_a_disciplines_letters() {
