@@ -11,6 +11,7 @@ mod helper;
 
 mod accuracytrend;
 mod bimsystems;
+mod bimtint;
 mod bimviews;
 mod bimweights;
 mod clash_rerun;

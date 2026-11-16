@@ -206,6 +206,14 @@ pub struct Rules {
     /// feeders and risers, `branch`, `device` for devices, fixtures and fittings, `equipment`),
     /// pixels. A run wider than this on screen draws true to scale.
     pub systems_weights: BTreeMap<String, f64>,
+    /// How opaque the Systems view draws a system element by its role ([`Role`] keys, 0.1 … 1;
+    /// a role not named: solid), so branch work reads see-through under strong mains and solid
+    /// equipment (Q6695).
+    pub systems_opacity: BTreeMap<String, f64>,
+    /// How far towards white the Systems view lightens a system element's palette colour by its
+    /// role (0 its colour … 1 white; a role not named: 0), so branch work reads as a pale tint
+    /// of its mains' colour.
+    pub systems_tint: BTreeMap<String, f64>,
     /// The colour of a system no palette row names (never grey).
     pub systems_other_rgb: [u8; 3],
     /// The Systems view's palette: the first row whose trades hold an element's trade and,
@@ -231,6 +239,41 @@ pub struct SystemColor {
     /// make one trade read strongest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<f64>,
+    /// Its own opacity (one number for every role, or `{role: number}`), over the role's
+    /// [`Rules::systems_opacity`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<ByRole>,
+    /// Its own tint towards white (one number, or `{role: number}`), over the role's
+    /// [`Rules::systems_tint`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tint: Option<ByRole>,
+}
+
+/// A palette row's own value for every role (a number) or for the roles it names.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ByRole {
+    All(f64),
+    Each(BTreeMap<String, f64>),
+}
+
+impl ByRole {
+    /// Its value for `role` (`None`: a map that doesn't name it).
+    pub fn get(&self, role: Role) -> Option<f64> {
+        match self {
+            ByRole::All(v) => Some(*v),
+            ByRole::Each(m) => m.get(role.key()).copied(),
+        }
+    }
+}
+
+/// How the Systems view draws one system element: its colour (the palette's, tinted), its
+/// opacity and its weight on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemInk {
+    pub rgb: [u8; 3],
+    pub opacity: f64,
+    pub px: f64,
 }
 
 impl Default for Rules {
@@ -274,6 +317,8 @@ impl Default for Rules {
             shell_interior_opacity: 0.08,
             systems_min_px: 2.0,
             systems_weights: BTreeMap::new(),
+            systems_opacity: BTreeMap::new(),
+            systems_tint: BTreeMap::new(),
             systems_other_rgb: [212, 172, 0],
             systems_palette: Vec::new(),
         }
@@ -321,7 +366,36 @@ impl Rules {
         let k = row.and_then(|i| self.systems_palette.get(i)).and_then(|r| r.weight).filter(ok).unwrap_or(1.0);
         (base * k).clamp(1.0, cadaddy_render::bimview::MAX_WEIGHT_PX)
     }
+
+    /// How opaque the Systems view draws an element of `role` painted by palette row `row`
+    /// (Q6695): the row's own value for the role, else the role's, else solid; 0.1 … 1 (an
+    /// object is at most 90 % transparent).
+    pub fn opacity(&self, role: Role, row: Option<usize>) -> f64 {
+        let own = row.and_then(|i| self.systems_palette.get(i)).and_then(|r| r.opacity.as_ref()).and_then(|o| o.get(role));
+        let v = own.filter(|v| v.is_finite()).or_else(|| self.systems_opacity.get(role.key()).copied().filter(|v| v.is_finite()));
+        v.unwrap_or(1.0).clamp(MIN_OPACITY, 1.0)
+    }
+
+    /// How far towards white the Systems view lightens an element of `role` painted by palette
+    /// row `row`: the row's own value for the role, else the role's, else none; 0 … 1.
+    pub fn tint(&self, role: Role, row: Option<usize>) -> f64 {
+        let own = row.and_then(|i| self.systems_palette.get(i)).and_then(|r| r.tint.as_ref()).and_then(|t| t.get(role));
+        let v = own.filter(|v| v.is_finite()).or_else(|| self.systems_tint.get(role.key()).copied().filter(|v| v.is_finite()));
+        v.unwrap_or(0.0).clamp(0.0, 1.0)
+    }
+
+    /// How the Systems view draws an element of `role` in colour `rgb` (its palette row's,
+    /// `row`): the colour lightened by the tint, the opacity and the weight.
+    pub fn ink(&self, rgb: [u8; 3], role: Role, row: Option<usize>) -> SystemInk {
+        let t = self.tint(role, row);
+        let rgb = rgb.map(|c| (f64::from(c) + (255.0 - f64::from(c)) * t).round().clamp(0.0, 255.0) as u8);
+        SystemInk { rgb, opacity: self.opacity(role, row), px: self.weight_px(role, row) }
+    }
 }
+
+/// The most see-through the Systems view draws a system (an object's transparency stops at
+/// 90 %).
+pub const MIN_OPACITY: f64 = 0.1;
 
 /// The project's rules object in the building spec.
 fn project(d: &Drawing) -> Option<Value> {
@@ -1861,8 +1935,10 @@ pub const SHELL_INTERIOR: &str = "BIM Shell Interior";
 /// see-through (floor plates at their own opacity so they read on white; exterior walls, roofs
 /// and the facade at the look's ghost opacity; interior walls fainter), every system in its
 /// palette row's colour, solid and with no material of its own (never a grey box), at its
-/// role's and row's weight (Q6663: as its lineweight, [`Rules::weight_px`]); what a followed
-/// system leaves out see-through in its colour.
+/// role's and row's weight (Q6663: as its lineweight, [`Rules::weight_px`]), tint and opacity
+/// (Q6695, [`Rules::ink`]: branch work a pale see-through tint of its system's colour, as a
+/// material of that colour and opacity and the object's transparency, which its edges take);
+/// what a followed system leaves out see-through in its colour.
 pub fn paint_systems(
     out: &mut Drawing,
     s: &Scope,
@@ -1873,7 +1949,7 @@ pub fn paint_systems(
 ) {
     let r = &s.rules;
     let names = [SHELL_FLOOR, SHELL, SHELL_INTERIOR, bimlook::GHOST_MATERIAL];
-    out.materials.retain(|m| !names.iter().any(|n| m.name.eq_ignore_ascii_case(n)));
+    out.materials.retain(|m| !names.iter().any(|n| m.name.eq_ignore_ascii_case(n)) && !m.name.starts_with(SYSTEM_MATERIAL));
     let unit = |v: f64, d: f64| if v.is_finite() { v.clamp(0.02, 1.0) } else { d };
     for (name, rgb, opacity) in [
         (SHELL_FLOOR, r.shell_floor_rgb, unit(r.shell_floor_opacity, 0.3)),
@@ -1891,6 +1967,8 @@ pub fn paint_systems(
         });
     }
     let mut list: Vec<Entity> = Vec::with_capacity(paints.len());
+    // The see-through systems' materials, one a colour and opacity (Q6695).
+    let mut see_through: BTreeMap<([u8; 3], u8), String> = BTreeMap::new();
     for (h, (paint, role)) in paints.iter().take(MAX_SCAN) {
         let Some(e) = out.model.get(*h) else { continue };
         let row = match paint {
@@ -1914,18 +1992,56 @@ pub fn paint_systems(
             Paint::System(k) => (r.systems_palette.get(*k).map_or(r.systems_other_rgb, |row| row.rgb), None),
             Paint::Other => (r.systems_other_rgb, None),
         };
-        let material = material.or_else(|| faded.contains(h).then_some(bimlook::GHOST_MATERIAL));
         let mut c = (**e).clone();
+        // A system's colour, opacity and weight by its role and palette row: mains strong,
+        // branch work a pale see-through tint of the same colour, equipment solid.
+        let ink = role.filter(|_| material.is_none()).map(|role| r.ink(rgb, role, row));
+        let rgb = ink.map_or(rgb, |k| k.rgb);
+        // The shell is see-through by its material alone; a system by its role's opacity.
+        c.common.transparency = cadaddy_doc::Transparency::ByLayer;
+        let mut material = material.map(str::to_string);
+        if faded.contains(h) {
+            material = material.or_else(|| Some(bimlook::GHOST_MATERIAL.to_string()));
+        } else if let Some(k) = ink.filter(|k| k.opacity < OPAQUE) {
+            let pct = transparency_pct(k.opacity);
+            let name =
+                see_through.entry((rgb, pct)).or_insert_with(|| format!("{SYSTEM_MATERIAL} #{:02x}{:02x}{:02x} {pct}", rgb[0], rgb[1], rgb[2]));
+            material = material.or_else(|| Some(name.clone()));
+            c.common.transparency = cadaddy_doc::Transparency::Percent(pct);
+        }
         c.common.color = cadaddy_doc::color::Color::True(cadaddy_color::Rgb(rgb[0], rgb[1], rgb[2]));
-        c.common.material = material.map(str::to_string).into();
+        c.common.material = material.into();
         if let Some(lw) = weight {
             c.common.lineweight = lw;
         }
         list.push(c);
     }
+    for ((rgb, pct), name) in see_through {
+        out.materials.push(cadaddy_doc::material::Material {
+            name,
+            color: cadaddy_color::Rgb(rgb[0], rgb[1], rgb[2]),
+            roughness: 1.0,
+            metallic: 0.0,
+            opacity: 1.0 - f64::from(pct) / 100.0,
+            ..cadaddy_doc::material::Material::default()
+        });
+    }
     for c in list {
         out.model.push(c);
     }
+}
+
+/// The name the Systems view's see-through system materials start with (then the colour and
+/// the transparency percentage).
+pub const SYSTEM_MATERIAL: &str = "BIM System";
+
+/// An opacity at or above this draws solid.
+const OPAQUE: f64 = 0.995;
+
+/// The object transparency (percent, 0 … 90) of an opacity.
+fn transparency_pct(opacity: f64) -> u8 {
+    let t = (1.0 - opacity.clamp(MIN_OPACITY, 1.0)) * 100.0;
+    (t.round() as u8).min(cadaddy_render::MAX_TRANSPARENCY)
 }
 
 /// The built elements of `d` that the view of `look` draws (handles), and how many built
@@ -2025,7 +2141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{view?: systems|architectural|mep|floor|room (one at a time; never every object; systems, the default whole-building view of a model with MEP: the shell a pale ghost (floor plates, exterior walls, roofs), every duct, pipe mains and risers, fire mains, feeders, tray and all equipment solid, coloured by system from the rules' palette, branch work left out), full?: bool (MEP: every duct, plumbing mains 2\" and up, fire mains, every panel and its feeder, what passes through floors; default mains and big gear), level?: name | null (the Floor and Room views' level; a level picks the Floor view), room?: number or name | null (the Room view's room on the level; a room picks the Room view), up?: bool (Room to Floor to the whole building, as Esc), enter?: handle (the next view down at an element: its level, then its room), switches?: {m?, e?, p?, cabinets?, furniture?, branches?, interior?, site?: bool} (branches, interior walls and site objects: the Systems view's, off by default), follow?: handle | null (highlight what it feeds and what feeds it across levels, the rest faded)} → {view, full, level, room, breadcrumb: [name], switches: {m, e, p, cabinets, furniture}, offered: [switch] (this view's), levels: [name], rooms: [{number, name}] (the level's), drawn (built elements this view draws), total (built elements), left_out: {pipe_unknown_size, fire_pipe_unknown, panel_role_unknown}, legend?: [{key, label, group, color, count}] (the Systems view's systems drawn), presentation (bim.look's), follow?: {handle, elements}}: what the 3D BIM view draws; counts, takeoff, query, clash, export and plot never depend on it",
         ),
         CommandSpec::new(RULES_CMD, "BIM View Rules", run_rules).params(
-            "{rules?: {key: value} (any of the rules data's keys, each in its own shape: systems_palette ([{key, label, group, rgb, trades, words?, weight? (× its role's weight)}]), shell_floor_rgb ([r, g, b]), shell_wall_rgb ([r, g, b]), systems_other_rgb ([r, g, b]), architectural_parts ([part]), context_parts ([part]), level_context_parts ([part]), shell_parts ([part]), cabinet_parts ([part]), furniture_parts ([part]), raceway_atoms ([part]), cabinet_words ([word]), furniture_words ([word]), gear_words ([word]), panel_words ([word]), big_equipment_words ([word]), exhaust_fan_words ([word]), elevator_words ([word]), disconnect_words ([word]), fire_main_words ([word]), fire_branch_words ([word]), shell_floor_opacity (number), shell_interior_opacity (number), site_margin_ft (number), exterior_wall_tolerance_ft (number), systems_min_px (number), systems_weights ({main, branch, device, equipment}: each role's thinnest run on screen, px; the roles named replace the built-in ones), big_equipment_min_extent_ft (number), main_duct_min_in (number), large_pipe_min_in (number), plumbing_main_min_in (number), fire_main_min_in (number), feeder_min_in (number), floor_tolerance_ft (number), hoistway_pad_ft (number), unit_panel_copies (count), max_follow (count), default_view (a view name); kept in the drawing), reset?: bool (back to the built-in rules)} → {source: project|default, rules}: what each BIM view draws, per project",
+            "{rules?: {key: value} (any of the rules data's keys, each in its own shape: systems_palette ([{key, label, group, rgb, trades, words?, weight? (× its role's weight), opacity? (0.1 … 1, or {role: opacity}; over the role's), tint? (0 … 1 towards white, or {role: tint}; over the role's)}]), shell_floor_rgb ([r, g, b]), shell_wall_rgb ([r, g, b]), systems_other_rgb ([r, g, b]), architectural_parts ([part]), context_parts ([part]), level_context_parts ([part]), shell_parts ([part]), cabinet_parts ([part]), furniture_parts ([part]), raceway_atoms ([part]), cabinet_words ([word]), furniture_words ([word]), gear_words ([word]), panel_words ([word]), big_equipment_words ([word]), exhaust_fan_words ([word]), elevator_words ([word]), disconnect_words ([word]), fire_main_words ([word]), fire_branch_words ([word]), shell_floor_opacity (number), shell_interior_opacity (number), site_margin_ft (number), exterior_wall_tolerance_ft (number), systems_min_px (number), systems_weights ({main, branch, device, equipment}: each role's thinnest run on screen, px; the roles named replace the built-in ones), systems_opacity ({main, branch, device, equipment}: how opaque each role draws, 0.1 … 1; built in: branch 0.35, the rest solid), systems_tint ({main, branch, device, equipment}: how far each role's palette colour is lightened towards white, 0 … 1; built in: branch 0.5), big_equipment_min_extent_ft (number), main_duct_min_in (number), large_pipe_min_in (number), plumbing_main_min_in (number), fire_main_min_in (number), feeder_min_in (number), floor_tolerance_ft (number), hoistway_pad_ft (number), unit_panel_copies (count), max_follow (count), default_view (a view name); kept in the drawing), reset?: bool (back to the built-in rules)} → {source: project|default, rules}: what each BIM view draws, per project",
         ),
         CommandSpec::new(REPORT, "BIM View Report", run_report)
             .params("{width?: px (1600), height?: px (1000), level?: (the Floor view's; default the lowest), room?: (the Room view's; default the level's first)} → {total, views: {systems, architectural, mep, mep_full, floor, room: {drawn, all_switches_drawn, tris, build_ms, model_mb, gpu_mb_est, visible_ms, raster_ms}}}: what each view draws and costs on this model, measured (raster_ms: the CPU rasterizer drawing the whole view, a stand-in for a frame)")

@@ -74,6 +74,9 @@ fn building() -> Session {
     let mut s = Session::new();
     s.open_drawing(d, "Sample Building", None);
     s.execute("bim.view", &json!({"view": "systems", "switches": {"branches": true}})).unwrap();
+    // Widths are measured by colour strength: branch work solid and in full colour here (its
+    // built-in see-through tint, Q6695, is bimtint's).
+    s.execute("bim.view.rules", &json!({"rules": {"systems_opacity": {"branch": 1}, "systems_tint": {"branch": 0}}})).unwrap();
     s
 }
 
