@@ -12622,27 +12622,42 @@ fn identity_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) {
     job.audit("identity", "pipeline", None, Some(StageName::BimBuild), Some(json!({"merged": run.answer.get("merged"), "findings": findings.len()})));
 }
 
-/// [`run_bim_build`]'s tidy of the runs read: a duct run whose size wasn't read (`size_source`
+/// Why [`tidy_runs`] resizes a run it does.
+const TIDY_SIZE_RULE: &str = "a run whose size no tag gives that measures larger than every tagged run of its system on its level is two unrelated lines measured as one; it takes the system's usual tagged size (drainage excepted: its mains outgrow its branches)";
+
+/// [`run_bim_build`]'s tidy of the runs read: a run whose size wasn't read (`size_source`
 /// not a tag) and is larger than any tagged run of its system on its level takes the median
 /// tagged size; a run over the same two points as one before it (either way, within a foot) is
 /// dropped.
-/// Only ducts (`ducts`, their systems) are sized so: a pipe's size is its label's or the width it
-/// is drawn at, and the largest pipe of a level (its building drain, a main whose label the
-/// reader didn't attach) is no measuring error to cut down to the branches' tags (Q6716).
+/// Never a drain's (Q6716): a drainage system grows downstream, so its building drain or main is
+/// rightly larger than every branch its labels size (a main whose own label the reader didn't
+/// attach is no measuring error to cut down to the branches' tags). A size set so is kept on the
+/// run as a correction beside the size it was read at, with the reason, never silently.
 /// (Sizes set, runs dropped.)
 fn tidy_runs(runs: &mut Vec<cadaddy_walk3d::MepRun>, upf: f64, ducts: &BTreeSet<String>) -> (usize, usize) {
+    let sized_here = |r: &cadaddy_walk3d::MepRun| !super::ugplan::is_drainage(&r.system);
+    // A round pipe's size is its one dimension: its area goes as its square.
+    let area = |s: &[f64; 2]| if s[1] > 0.0 { s[0] * s[1] } else { s[0] * s[0] };
+    let text = |s: &[f64; 2]| if s[1] > 0.0 { format!("{}x{}", s[0], s[1]) } else { format!("{}\"", s[0]) };
     let mut tagged: BTreeMap<(String, String), Vec<[f64; 2]>> = BTreeMap::new();
-    for r in runs.iter().filter(|r| r.size_source == "tag" && ducts.contains(&r.system)) {
+    for r in runs.iter().filter(|r| r.size_source == "tag" && sized_here(r)) {
         tagged.entry((r.system.clone(), r.level.clone())).or_default().push(r.size_in);
     }
     let mut sized = 0;
-    for r in runs.iter_mut().filter(|r| r.size_source != "tag" && ducts.contains(&r.system)) {
+    for r in runs.iter_mut().filter(|r| r.size_source != "tag" && sized_here(r)) {
         let Some(sizes) = tagged.get(&(r.system.clone(), r.level.clone())) else { continue };
         let biggest = sizes.iter().map(|s| s[0].max(s[1])).fold(0.0, f64::max);
         if r.size_in[0].max(r.size_in[1]) > biggest {
             let mut by_area: Vec<[f64; 2]> = sizes.clone();
-            by_area.sort_by(|a, b| (a[0] * a[1]).total_cmp(&(b[0] * b[1])));
+            by_area.sort_by(|a, b| area(a).total_cmp(&area(b)));
             if let Some(median) = by_area.get(by_area.len() / 2) {
+                r.corrections.push(cadaddy_walk3d::RunCorrection {
+                    key: "size".into(),
+                    design: format!("{} ({})", text(&r.size_in), r.size_source),
+                    corrected: text(median),
+                    reason: format!("read larger than every size its system's tags give on {} (the median tagged size taken)", r.level),
+                    rule: TIDY_SIZE_RULE.into(),
+                });
                 r.size_in = *median;
                 sized += 1;
             }
@@ -44885,9 +44900,15 @@ mod tests {
             run("V", [[200.0, 120.0], [300.0, 120.0]], [4.0, 0.0], "default"),
         ];
         let (sized, dropped) = tidy_runs(&mut pipes, 12.0, &BTreeSet::from(["SA".to_string()]));
-        assert_eq!((sized, dropped), (0, 0));
+        assert_eq!((sized, dropped), (1, 0));
         assert_eq!(pipes[3].size_in, [8.0, 0.0], "the drawn building drain keeps its size");
-        assert_eq!(pipes[5].size_in, [4.0, 0.0]);
+        assert!(pipes[3].corrections.is_empty());
+        // A pressure (or vent) pipe measured larger than every tag of its level is still two lines
+        // measured as one: cut to its tags, the size it was read at kept beside it.
+        assert_eq!(pipes[5].size_in, [2.0, 0.0]);
+        let c = pipes[5].corrections.first().expect("the resize is recorded");
+        assert_eq!((c.key.as_str(), c.design.as_str(), c.corrected.as_str()), ("size", "4\" (default)", "2\""));
+        assert_eq!(runs[3].corrections.len(), 1, "a duct's resize is recorded too");
     }
 
     #[test]
