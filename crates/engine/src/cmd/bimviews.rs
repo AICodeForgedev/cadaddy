@@ -1963,6 +1963,13 @@ pub fn paint_systems(
             Paint::Other => (r.systems_other_rgb, None),
         };
         let material = material.or_else(|| faded.contains(h).then_some(bimlook::GHOST_MATERIAL));
+        // A system's colour is its own: an element on a layer the view ghosts (the trades'
+        // structural members sit on the structure trade's layers, Q6689) shows plain in its
+        // palette colour, never in the layer's ghost.
+        let material = material.or_else(|| {
+            (matches!(paint, Paint::System(_) | Paint::Other) && out.layer(&e.common.layer).is_some_and(|l| l.material.is_some()))
+                .then_some(cadaddy_doc::material::GLOBAL)
+        });
         let mut c = (**e).clone();
         c.common.color = cadaddy_doc::color::Color::True(cadaddy_color::Rgb(rgb[0], rgb[1], rgb[2]));
         c.common.material = material.map(str::to_string).into();

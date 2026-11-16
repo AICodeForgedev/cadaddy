@@ -81,6 +81,22 @@ fn systems_view_draws_every_structural_member() {
     let shown = bimlook::display(s.doc().unwrap()).expect("the BIM view of a built model");
     assert_eq!(atoms(&shown, "joist") as u64, joists, "the Systems view draws as many joists as bim.count counts");
     assert_eq!(atoms(&shown, "sheathing"), 0, "the trades' other pieces (sheathing, sheets) stay out");
+    let brown = {
+        let (r, _) = bimviews::Rules::of(s.doc().unwrap());
+        r.systems_palette.iter().find(|r| r.key == "structure").map(|r| r.rgb).expect("a structure palette row")
+    };
+    let painted: Vec<String> = shown
+        .model
+        .iter()
+        .filter(|e| atom(e).as_deref() == Some("joist"))
+        .map(|e| format!("{:?} {:?}", e.common.color, e.common.material))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(painted.len(), 1, "every joist painted alike: {painted:?}");
+    assert!(painted[0].contains(&format!("Rgb({}, {}, {})", brown[0], brown[1], brown[2])), "the joists in the structure colour: {painted:?}");
+    let joist = shown.model.iter().find(|e| atom(e).as_deref() == Some("joist")).expect("a joist");
+    assert!(shown.material_of(joist, None).is_none(), "plain, never the ghost of the structure layer: {painted:?}");
     // In the structure palette row's colour, at the branch weight (11 7/8" is under the 18" main).
     let legend = v["legend"].as_array().cloned().unwrap_or_default();
     let row = legend.iter().find(|l| l["key"] == json!("structure")).unwrap_or_else(|| panic!("structure in the legend: {v}"));
@@ -117,6 +133,13 @@ fn systems_view_draws_every_structural_member() {
     assert!(drawn_on >= drawn_off + joists, "model.render draws the joists: {drawn_off} → {drawn_on}");
     let differ = pic_on.pixels().zip(pic_off.pixels()).filter(|(p, q)| p.0.iter().zip(q.0).any(|(x, y)| x.abs_diff(y) > 6)).count();
     assert!(differ > 50, "the members show in the picture: {differ} pixels differ");
+    // ... in the structure colour (shaded, so near it: the warm brown, red well over blue).
+    let warm = |p: &image::Rgba<u8>| {
+        let [r, g, b, _] = p.0;
+        r > b.saturating_add(40) && r > g.saturating_add(20) && r < 230
+    };
+    let (w_on, w_off) = (pic_on.pixels().filter(|p| warm(p)).count(), pic_off.pixels().filter(|p| warm(p)).count());
+    assert!(w_on > w_off + 50, "the members drawn in the structure colour: {w_off} → {w_on} warm pixels");
 }
 
 #[test]
