@@ -1252,7 +1252,7 @@ fn atom_lines(
             "coupling" | "connector" | "elbow" | "offset" | "bend" | "strap" | "locknut" | "bushing" => ("conduit fittings", "each"),
             // The strut, rods, anchors and clamps of raceways run together (Q6353).
             "strut" | "rod" => ("raceway supports", "ft"),
-            "strut_strap" | "support_anchor" | "strut_nut" | "riser_clamp" => ("raceway supports", "each"),
+            "strut_strap" | "support_anchor" | "strut_nut" | "riser_clamp" | "roof_support" => ("raceway supports", "each"),
             "box" | "ring" | "access_panel" => ("boxes", "each"),
             "cable" | "wire" => ("wire", "ft"),
             _ => continue,

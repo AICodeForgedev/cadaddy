@@ -338,3 +338,102 @@ fn a_unit_added_by_hand_then_built_by_another_trades_documents_is_built_once() {
     assert_eq!(row["status"], json!("applied"), "{listed:#}");
     assert!(row["why"].as_str().is_some_and(|w| w.contains("not a second box") && w.contains("5.0 ft")), "{row:#}");
 }
+
+/// Every model element: handle → (what built it, its layer and geometry as text).
+fn snapshot(s: &Session) -> std::collections::BTreeMap<String, (Option<String>, String)> {
+    s.doc().unwrap().model.iter().map(|e| (e.handle.hex(), (made_as(e), format!("{}|{:?}", e.common.layer, e.kind)))).collect()
+}
+
+fn erase(s: &mut Session, h: &str) {
+    s.execute("erase", &json!({"handles": [h]})).unwrap();
+}
+
+/// Q6717: a one-element MEP edit on a built model with hand work (a wall and a pipe erased by
+/// hand) builds again only that element: after `mep.move` of one duct run the model differs only
+/// in that run's pieces (and its fittings); the erased wall and pipe stay erased, every other
+/// element keeps its handle and geometry, and the run is still joined to its unit.
+#[test]
+fn a_run_move_builds_only_that_run_and_keeps_every_hand_edit() {
+    let mut s = building();
+    let duct = s.execute("mep.list", &json!({"system": "M-DUCT-SUPP"})).unwrap()["items"][0]["id"].as_str().unwrap().to_string();
+    // Hand work: one built wall and the cold water pipe erased.
+    let wall = s.doc().unwrap().model.iter().find(|e| made_as(e).as_deref() == Some("wall")).map(|e| e.handle.hex()).expect("a built wall");
+    erase(&mut s, &wall);
+    let pipe = built(&s, "segment", "P-DOMW-CW").first().map(|(h, _)| h.clone()).expect("the pipe is built");
+    erase(&mut s, &pipe);
+    let walls = s.doc().unwrap().model.iter().filter(|e| made_as(e).as_deref() == Some("wall")).count();
+    let run_pieces: std::collections::BTreeSet<String> = built(&s, "", "M-DUCT-SUPP")
+        .into_iter()
+        .filter(|(_, t)| tag(t, "part").is_some_and(|p| p == "segment" || p.starts_with("fitting")))
+        .map(|(h, _)| h)
+        .collect();
+    assert!(!run_pieces.is_empty(), "the duct is built");
+    let before = snapshot(&s);
+
+    let r = s.execute("mep.move", &json!({"run": duct, "delta_ft": [0.0, 1.0], "reason": "clear of the beam"})).unwrap();
+    assert_eq!(r["rebuilt"], json!(true), "{r}");
+
+    // The hand work stands.
+    assert!(s.doc().unwrap().model.get(cadaddy_engine::doc::Handle::parse_hex(&wall).unwrap()).is_none(), "the erased wall stays erased");
+    let walls_now = s.doc().unwrap().model.iter().filter(|e| made_as(e).as_deref() == Some("wall")).count();
+    assert_eq!(walls_now, walls, "no wall came back");
+    assert!(built(&s, "segment", "P-DOMW-CW").is_empty(), "the erased pipe stays erased");
+    // Every element but the run's pieces is the same object, where it was.
+    let after = snapshot(&s);
+    let changed: Vec<&String> = before.iter().filter(|(h, v)| !run_pieces.contains(*h) && after.get(*h) != Some(v)).map(|(h, _)| h).collect();
+    assert!(changed.is_empty(), "only the run's pieces changed, these did too: {changed:?}");
+    let new_pieces: Vec<&String> = after.keys().filter(|h| !before.contains_key(*h)).collect();
+    assert!(!new_pieces.is_empty(), "the run is built again where it was moved");
+    for h in &new_pieces {
+        let e = s.doc().unwrap().model.get(cadaddy_engine::doc::Handle::parse_hex(h).unwrap()).unwrap();
+        assert_eq!(tag(&tags(e), "system"), Some("M-DUCT-SUPP"), "a new piece is the run's: {:?}", tags(e));
+    }
+    // The moved segment: its place as installed beside the documents', joined to the unit still.
+    let seg = built(&s, "segment", "M-DUCT-SUPP").first().map(|(h, _)| h.clone()).expect("the moved duct");
+    let ps = props_of(&s, &seg);
+    assert!(!text_of(&ps, "design:position").is_empty(), "{ps:?}");
+    let ahu = built(&s, "equipment", "").into_iter().find(|(_, t)| tag(t, "tag") == Some("AHU-1")).expect("the unit").0;
+    assert!(before.contains_key(&ahu), "the unit is the one that was there");
+    assert!(text_of(&ps, "connects").to_ascii_uppercase().contains(&ahu.to_ascii_uppercase()), "the moved duct still meets the unit: {ps:?}");
+    assert!(
+        text_of(&props_of(&s, &ahu), "connects").to_ascii_uppercase().contains(&seg.to_ascii_uppercase()),
+        "and the unit names the moved duct back"
+    );
+    assert_eq!(s.execute("bim.chain", &json!({"handle": seg})).unwrap()["source"]["tag"], "AHU-1");
+    assert_eq!(r["scope"]["whole_mep"], json!(false), "only the moved run is built again: {r}");
+}
+
+/// Q6717: moving a unit drags the ends of the runs connected to it: the supply duct ending at the
+/// air handler gets a new last segment (a turn where the unit moved across it), the rest of the
+/// duct stays; the duct's end keeps the documents' place beside the new one. The other runs and
+/// elements are not built again; reverting the move puts the duct back as drawn.
+#[test]
+fn a_moved_unit_drags_the_ends_of_its_runs_and_nothing_else() {
+    let mut s = building();
+    let pipe = built(&s, "segment", "P-DOMW-CW").first().map(|(h, _)| h.clone()).expect("the pipe is built");
+    let before = snapshot(&s);
+    let r = s.execute("mep.move", &json!({"tag": "AHU-1", "delta_ft": [0.0, -2.0], "reason": "set on the pad"})).unwrap();
+    assert_eq!((r["rebuilt"].as_bool(), r["scope"]["whole_mep"].as_bool()), (Some(true), Some(false)), "{r}");
+    let item = s.execute("mep.list", &json!({"system": "M-DUCT-SUPP"})).unwrap()["items"][0].clone();
+    assert_eq!(item["segments"], json!(2), "the duct's end at the unit is laid again with a turn: {item}");
+    let fix = item["corrections"].as_array().and_then(|c| c.iter().find(|c| c["key"] == "first_point")).cloned().unwrap_or(Value::Null);
+    assert_eq!((fix["design"].as_str(), fix["corrected"].as_str()), (Some("2.00,5.00 ft"), Some("2.00,3.00 ft")), "{item}");
+    assert!(fix["reason"].as_str().is_some_and(|w| w.contains("AHU-1") && w.contains("set on the pad")), "{fix}");
+    // The pipe, the walls and the registers stand as they were.
+    let after = snapshot(&s);
+    assert_eq!(after.get(&pipe), before.get(&pipe), "the cold water pipe is not built again");
+    let others: Vec<&String> =
+        before.iter().filter(|(_, v)| v.0.as_deref() != Some("mep")).filter(|(h, v)| after.get(*h) != Some(v)).map(|(h, _)| h).collect();
+    assert!(others.is_empty(), "no other element was built again: {others:?}");
+    // The duct is joined to the unit where it stands.
+    let ahu = built(&s, "equipment", "").into_iter().find(|(_, t)| tag(t, "tag") == Some("AHU-1")).expect("the unit").0;
+    let segs = built(&s, "segment", "M-DUCT-SUPP");
+    assert!(segs.iter().any(|(h, _)| text_of(&props_of(&s, h), "connects").to_ascii_uppercase().contains(&ahu.to_ascii_uppercase())), "{segs:?}");
+    // Taken back: the unit and the duct as the documents give them.
+    let id = r["edit"]["id"].as_str().unwrap().to_string();
+    let back = s.execute("mep.edits", &json!({"revert": id})).unwrap();
+    assert_eq!((back["rebuilt"].as_bool(), back["scope"]["whole_mep"].as_bool()), (Some(true), Some(false)), "{back}");
+    let item = s.execute("mep.list", &json!({"system": "M-DUCT-SUPP"})).unwrap()["items"][0].clone();
+    assert_eq!(item["segments"], json!(1), "{item}");
+    assert_eq!(snapshot(&s).get(&pipe), before.get(&pipe), "the pipe still not built again");
+}

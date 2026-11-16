@@ -127,3 +127,74 @@ fn the_takeoff_lists_the_supports() {
     // Every support line lists its model elements.
     assert!(lines.iter().all(|l| l["elements"].as_array().is_some_and(|e| !e.is_empty())), "{lines:?}");
 }
+
+/// Q6685: a made-up one-storey building with a flat roof over it: three 1" EMT runs 4" apart on
+/// the roof, 6 in over its surface, 40 ft along x; a fourth run alone on the roof 50 ft away; and
+/// the same bank of three hung under the roof in the storey. The build's report beside it.
+fn roof_building() -> (Session, Value) {
+    let mut s = Session::empty();
+    s.open_drawing(Drawing::new_imperial(), "Sample Roof Plan", None);
+    let run = |level: &str, y: f64, bottom: f64| json!({"system": "E-COND", "level": level, "points": [[0, y], [480, y]], "size_in": [1, 0], "bottoms_ft": [bottom], "size_source": "tag", "height_source": "tag"});
+    let spec = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [
+            {"name": "Level 1", "elevation_ft": 0, "height_ft": 12, "ceiling_ft": 9, "base": [0, 0]},
+            {"name": "Roof", "elevation_ft": 12, "height_ft": 10, "base": [0, 0]}
+        ],
+        "mep": {
+            "systems": [
+                {"name": "E-COND", "layer": "E-COND", "kind": "conduit", "size_in": [1, 0], "bottom_ft": 10}
+            ],
+            "runs": [
+                run("Roof", 600.0, 0.5), run("Roof", 604.0, 0.5), run("Roof", 608.0, 0.5),
+                run("Roof", 1200.0, 0.5),
+                run("Level 1", 0.0, 10.0), run("Level 1", 4.0, 10.0), run("Level 1", 8.0, 10.0)
+            ]
+        }
+    });
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).expect("spec");
+    let built = s.execute("model.build", &json!({"route": false})).expect("build");
+    assert!(built["atoms"].as_u64().unwrap_or(0) > 0, "{built}");
+    (s, built)
+}
+
+#[test]
+fn raceway_on_a_roof_stands_on_rooftop_bases_never_hangs_from_the_air() {
+    let (mut s, built) = roof_building();
+    let sup = &built["supports"];
+    // No rod, rod anchor or rod nut on the roof: nothing is built over it.
+    for kind in ["rod", "support_anchor", "strut_nut"] {
+        let c = count(&mut s, json!({"kind": kind, "level": "Roof"}));
+        assert_eq!(c["count"], json!(0), "{kind} on the roof: {c} {sup}");
+    }
+    // The roof bank: five struts on two bases each; the run alone: a base under each of its five
+    // straps.
+    assert_eq!(sup["roofSupports"], json!(5), "{sup}");
+    assert_eq!(count(&mut s, json!({"kind": "strut", "level": "Roof"}))["count"], json!(5), "{sup}");
+    assert_eq!(count(&mut s, json!({"kind": "roof_support", "level": "Roof"}))["count"], json!(15), "{sup}");
+    assert_eq!(count(&mut s, json!({"kind": "strap", "level": "Roof"}))["count"], json!(5), "the lone run keeps its straps: {sup}");
+    // Each base stands on the roof surface, inferred, with its rule.
+    let bases = pieces(&s, "roof_support");
+    assert_eq!(bases.len(), 15);
+    for p in &bases {
+        let z: f64 = text(p, "elevation").parse().unwrap_or(f64::NAN);
+        assert!(z.abs() < 0.05, "on the roof surface: {z} {p:?}");
+        assert!(text(p, "source_rule").contains("non-penetrating"), "{p:?}");
+    }
+    assert_eq!(count(&mut s, json!({"kind": "roof_support", "made": "inferred"}))["count"], json!(15), "built by rule, never passing for drawn");
+    // Under the roof the storey's bank still hangs, every rod topping out at the structure over it.
+    assert_eq!(sup["trapezes"], json!(5), "{sup}");
+    assert_eq!(count(&mut s, json!({"kind": "rod", "level": "Level 1"}))["count"], json!(10), "{sup}");
+    let rods = pieces(&s, "rod");
+    assert_eq!(rods.len(), 10, "{sup}");
+    for p in &rods {
+        let top: f64 = text(p, "elevation_top").parse().unwrap_or(f64::NAN);
+        assert!(top <= 12.0 + 1e-6, "no rod rises past the structure over it: {top}");
+    }
+    // The takeoff lists the bases as raceway supports.
+    let bom = s.execute("bim.bom", &json!({"group_by": "job"})).expect("bom");
+    let line = bom["lines"].as_array().into_iter().flatten().find(|l| l["item"].as_str().is_some_and(|i| i.contains("Rooftop support")));
+    let line = line.unwrap_or_else(|| panic!("a rooftop support line: {bom}"));
+    assert_eq!(line["category"], json!("raceway supports"));
+    assert_eq!(line["net"], json!(15.0), "{line}");
+}

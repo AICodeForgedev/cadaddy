@@ -15,5 +15,7 @@
   "sprinkler_size_in": [0.5, 0.0],
   "sprinkler_size_basis": "company default: a head's half-inch connection",
   "join_part_kinds": ["roof_curb", "equipment_stand"],
-  "join_basis": "one tag, one unit (Q6630): a piece added by hand whose tag the documents now build on its level (another trade's plan or schedule places it) is that unit, not a second box; its data go on the unit, which keeps the documents' place. A curb or stand carrying the unit's tag is a part under it, never the unit"
+  "join_basis": "one tag, one unit (Q6630): a piece added by hand whose tag the documents now build on its level (another trade's plan or schedule places it) is that unit, not a second box; its data go on the unit, which keeps the documents' place. A curb or stand carrying the unit's tag is a part under it, never the unit",
+  "follow_basis": "trade practice: a duct or pipe connected to a unit is connected again where the unit is set; the field re-lays only the length at the unit (an offset where the unit moved across the run), never the rest of the run",
+  "scope_basis": "a one-element edit (mep.add, mep.move, mep.resize, mep.delete, mep.set, a revert) builds again only the element it changes and the runs ending at a moved unit; every other element, and every hand edit made to the model, stays as it stands"
 }

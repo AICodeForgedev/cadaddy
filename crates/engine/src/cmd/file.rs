@@ -979,6 +979,9 @@ fn add_read(
     // an edit.
     let mut drawing = drawing;
     crate::cmd::table::cells::fill_missing_values(&mut drawing);
+    // Casework and furniture an older CADaddy placed by hand as bare boxes are model elements
+    // (Q6696): promoted as read, so the drawing as opened already counts them.
+    super::furniture::promote_layout_objects(&mut drawing);
     let i = s.open_drawing(drawing, &file_name(name), path);
     if let Some(st) = s.docs.get_mut(i) {
         // QSAVE keeps a binary DXF binary.
