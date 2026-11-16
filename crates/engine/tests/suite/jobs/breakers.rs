@@ -820,3 +820,123 @@ fn a_panel_schedules_header_goes_on_its_panels() {
     s.execute("bim.props.fill", &json!({})).expect("fill again");
     assert_eq!(v(&props_of(&mut s, &h), "mounting"), json!("flush"));
 }
+
+/// Whether a circuit value is one label, a panel and its numbers only (`U-13,15`).
+fn one_label(c: &str) -> bool {
+    let Some((p, n)) = c.split_once('-') else { return false };
+    !p.is_empty()
+        && p.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
+        && !n.is_empty()
+        && n.split(',').all(|x| !x.is_empty() && x.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+/// Q6733: equipment whose circuit is printed as a whole schedule cell, the typical panel's copy
+/// with the numbers and the row's load and breaker (`U-101 13,15 (ROOM HEAT PUMP, 20 A 2 P)`),
+/// takes the schedule's circuit on its panel's schedule name, the copy as its unit's own panel,
+/// the breaker and poles of the row and the load as its `circuit_description`; the takeoff's
+/// panels are the schedules', not one per copy. Made-up building: typical panel U copied as
+/// U-101 and U-102.
+#[test]
+fn a_circuit_printed_as_a_whole_schedule_cell_is_the_schedules_circuit_on_its_panel() {
+    let mut sp = spec();
+    let tags = sp["tags"].as_array_mut().expect("tags");
+    // A through-wall unit's connection tagged with the cell; a cell of bare numbers with the copy
+    // printed as its panel; the same with the row's words after it and no brackets.
+    let mut conn = device("device:L1:20", "equipment_connection", 35.0, "U-101 13,15 (ROOM HEAT PUMP, 20 A 2 P)");
+    conn["fields"]["type"] = json!({"value": "J", "source": "plan"});
+    tags.push(conn);
+    let mut bare = device("device:L1:21", "equipment_connection", 55.0, "13,15");
+    bare["fields"]["panel"] = json!({"value": "U-102", "source": "plan"});
+    tags.push(bare);
+    tags.push(device("device:L1:22", "equipment_connection", 56.0, "U-102-13,15 ROOM HEAT PUMP 20A 2P"));
+    // A fan whose record holds the copy and the cell (the schedule's electrical columns).
+    sp["mep"]["equipment"].as_array_mut().expect("equipment").push(json!({
+        "tag": "EF-7", "kind": "exhaust_fan", "level": "L1", "min": [2400, 2400], "max": [2412, 2412], "height_ft": 1, "bottom_ft": 8,
+        "properties": {"PANEL": "U-102", "CIRCUIT": "13,15 (ROOM HEAT PUMP, 20 A 2 P)"}
+    }));
+    // Routed: the connection built at the fan (it has none drawn) carries the schedule's circuit.
+    let mut routed = built(sp.clone(), true);
+    let conns: Vec<Value> = {
+        let d = routed.doc().expect("doc");
+        let hs: Vec<String> = d
+            .model
+            .iter()
+            .filter(|e| {
+                let ps = cadaddy_engine::doc::props::read(&e.common.xdata);
+                ps.get("placed_by").is_some_and(|p| p.text() == "E-EQUIP-DISCONNECT") && ps.get("serves").is_some_and(|p| p.text() == "EF-7")
+            })
+            .map(|e| e.handle.hex())
+            .collect();
+        hs
+    }
+    .iter()
+    .map(|h| props_of(&mut routed, h))
+    .collect();
+    assert_eq!(conns.len(), 1, "{conns:#?}");
+    let c = &conns[0];
+    assert_eq!((val(c, "circuit"), val(c, "panel"), val(c, "unit_panel")), (&json!("U-13,15"), &json!("U"), &json!("U-102")), "{c:#}");
+    let mut s = built(sp, false);
+    // As the job does after its build: the fill, then the breakers.
+    s.execute("bim.props.fill", &json!({})).expect("fill");
+    s.execute("bim.breakers", &json!({})).expect("breakers");
+    let by_id = |s: &mut Session, id: &str| -> String {
+        let d = s.doc().expect("doc");
+        d.model
+            .iter()
+            .find(|e| cadaddy_engine::cmd::bimlook::made_tag(e, "devid") == Some(id))
+            .map(|e| e.handle.hex())
+            .unwrap_or_else(|| panic!("no element for {id}"))
+    };
+    let unit_tag = |id: &str| if id.ends_with(":20") { "U-101" } else { "U-102" };
+    let u101 = panel_handle(&mut s, "U-101");
+    let u102 = panel_handle(&mut s, "U-102");
+    let cases = [("device:L1:20", u101.clone()), ("device:L1:21", u102.clone()), ("device:L1:22", u102.clone())];
+    for (id, unit) in &cases {
+        let h = by_id(&mut s, id);
+        let p = props_of(&mut s, &h);
+        let l = links(&mut s, &h);
+        assert_eq!((val(&p, "circuit"), val(&p, "panel")), (&json!("U-13,15"), &json!("U")), "{id}: {p:#}");
+        assert_eq!(l["fed_from_handle"], json!(unit), "{id}: the copy the cell names feeds it: {l:#} {p:#}");
+        assert_eq!(l["circuit_description"], "ROOM HEAT PUMP", "{id}: {l:#}");
+        assert_eq!((val(&p, "breaker"), val(&p, "poles")), (&json!("20"), &json!(2)), "{id}: {p:#}");
+        // The copy's breaker: the schedule's circuit on the unit's own panel.
+        let b = props_of(&mut s, l["breaker_handle"].as_str().unwrap_or_default());
+        assert_eq!((val(&b, "panel"), val(&b, "circuit")), (&json!(unit_tag(id)), &json!("U-13,15")), "{id}: {b:#}");
+        // The printed cell is kept beside it.
+        assert!(p["circuit"]["note"].as_str().is_some_and(|n| n.contains("13,15")), "{id}: {p:#}");
+    }
+    let fan = panel_handle(&mut s, "EF-7");
+    let p = props_of(&mut s, &fan);
+    assert_eq!((val(&p, "circuit"), val(&p, "panel"), val(&p, "unit_panel")), (&json!("U-13,15"), &json!("U"), &json!("U-102")), "{p:#}");
+    assert_eq!((val(&p, "breaker"), val(&p, "poles"), val(&p, "circuit_description")), (&json!("20"), &json!(2), &json!("ROOM HEAT PUMP")), "{p:#}");
+
+    // The check: every device's and equipment's circuit is one label naming a panel schedule.
+    let schedules = ["LP1", "U", "MDP", "P9", "LP2"];
+    let d = s.doc().expect("doc");
+    let mut bad = Vec::new();
+    for e in d.model.iter() {
+        let made = cadaddy_engine::cmd::wallgen::made_as(e);
+        // Equipment fed by a branch circuit (gear's own circuit is its feeder).
+        let gear = ["LP1", "LP2", "U-101", "U-102", "MDP"];
+        let mep_equipment = made.as_deref() == Some("mep")
+            && cadaddy_engine::cmd::bimlook::made_tag(e, "part").is_some_and(|p| p.starts_with("equipment"))
+            && cadaddy_engine::cmd::bimlook::made_tag(e, "tag").is_some_and(|t| !gear.contains(&t));
+        if made.as_deref() != Some("device") && !mep_equipment {
+            continue;
+        }
+        let ps = cadaddy_engine::doc::props::read(&e.common.xdata);
+        let Some(c) = ps.get("circuit").map(|p| p.text()).filter(|c| !c.is_empty()) else { continue };
+        let panel = ps.get("panel").map(|p| p.text()).unwrap_or_default();
+        if !one_label(&c) || !schedules.contains(&panel.as_str()) || !c.starts_with(&format!("{panel}-")) {
+            bad.push(format!("{}: circuit {c:?} panel {panel:?}", e.handle.hex()));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+
+    // A person's own circuit on another panel: its panel's links, not the copy the cell named.
+    let h = by_id(&mut s, "device:L1:20");
+    s.execute("bim.props.set", &json!({"handles": [h], "key": "circuit", "value": "LP1-2"})).expect("set");
+    let l = links(&mut s, &h);
+    assert_eq!((l["circuit"].clone(), l["panel"].clone()), (json!("LP1-2"), json!("LP1")), "{l:#}");
+    assert_eq!(l["fed_from_handle"], json!(panel_handle(&mut s, "LP1")), "{l:#}");
+}
