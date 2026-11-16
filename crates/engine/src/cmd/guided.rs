@@ -21318,8 +21318,8 @@ fn legend_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadad
         }
     }
     // The same, read again whole from its file (the job's drawing keeps a plan sheet's plan view
-    // only): the site-series sheets of the letters of a sheet filed for such a trade (`L-1` beside
-    // `L-2 LOW VOLTAGE PLANS`).
+    // only): the site-series sheets of the letters of a sheet filed for such a trade (`L-7` beside
+    // `L-8 LOW VOLTAGE PLANS`).
     let letters = |n: &str| n.trim().chars().take_while(char::is_ascii_alphabetic).collect::<String>().to_ascii_uppercase();
     let speaking: BTreeSet<String> = job
         .sheets
