@@ -117,6 +117,7 @@ pub mod spec_import;
 pub mod submittals;
 pub mod symtable;
 pub mod tags;
+pub(crate) mod trusslayout;
 mod vpsync;
 pub mod wholejob;
 pub mod wordrules;

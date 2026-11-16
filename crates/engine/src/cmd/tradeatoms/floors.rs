@@ -1162,6 +1162,55 @@ fn joist_spans(a: Vec2, b: Vec2, dir: Vec2, x: f64, bearings: &[Bearing], min_sp
     out
 }
 
+/// The roof's members over a storey (Q6690): the lines the storey's walls under the roof bear
+/// them on ([`bearing_lines`]: a bearing wall type, or a line of walls running most of the roof's
+/// length), its walls moved by `shift` onto the roof's plan, for members running along `dir`; and
+/// each of `lines` (members laid at the spacing rule) cut into its spans between them, each span
+/// with what it bears on. The bearing lines as segments, plan units.
+#[allow(clippy::type_complexity)]
+pub(crate) fn roof_spans(
+    d: &Drawing,
+    sp: &BuildingSpec,
+    storey: &str,
+    shift: Vec2,
+    poly: &[Vec2],
+    dir: Vec2,
+    lines: &[(Vec2, Vec2)],
+    upf: f64,
+) -> (Vec<(Vec2, Vec2, Option<String>)>, Vec<(Vec2, Vec2)>) {
+    let walls: Vec<super::walls::Wall> = d
+        .model
+        .iter()
+        .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("wall"))
+        .filter_map(|e| super::walls::read_wall(e))
+        .filter(|w| w.level.eq_ignore_ascii_case(storey))
+        .map(|mut w| {
+            w.o += shift;
+            w
+        })
+        .take(MAX_ELEMENTS)
+        .collect();
+    let refs: Vec<&super::walls::Wall> = walls.iter().collect();
+    let len = dir.len();
+    if !(len.is_finite() && len > 1e-12) {
+        return (lines.iter().map(|(a, b)| (*a, *b, None)).collect(), Vec::new());
+    }
+    let dir = dir * (1.0 / len);
+    let polys = vec![poly.to_vec()];
+    let (bearings, _) = bearing_lines(&refs, sp, dir, &polys, upf);
+    let rule_ft = |k: &str, d: f64| {
+        super::super::provenance::rule_data(BEARING_RULE).get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(d) * upf
+    };
+    let (min_span, end) = (rule_ft("min_span_ft", 2.0), rule_ft("end_bearing_ft", 4.0));
+    let across = Vec2::new(-dir.y, dir.x);
+    let mut spans = Vec::new();
+    for (a, b) in lines.iter().take(MAX_PER_ELEMENT) {
+        spans.extend(joist_spans(*a, *b, dir, a.dot(across), &bearings, min_span, end));
+    }
+    let segs = bearings.iter().map(|g| (dir * g.at + across * g.lo, dir * g.at + across * g.hi)).collect();
+    (spans, segs)
+}
+
 /// A floor framed with joists across its shorter span, each line cut into pieces at the bearing
 /// lines under it (counted per span), rim board round it, subfloor panels and the documents'
 /// underlayment.
@@ -1396,6 +1445,11 @@ struct RoofMember {
     lf: f64,
     depth_in: f64,
     spacing_in: f64,
+    /// A truss the layout draws (Q6690): its label, type and plies.
+    mark: String,
+    truss_type: String,
+    ply: u32,
+    basis: String,
 }
 
 /// Most roof members a build takes.
@@ -1422,6 +1476,10 @@ fn roof_members(d: &Drawing, upf: f64) -> Vec<RoofMember> {
                 lf: num(e, "lf").filter(|v| *v > 0.0).unwrap_or(block.a.dist(block.b) / upf),
                 depth_in: num(e, "depth_in").unwrap_or(0.0),
                 spacing_in: num(e, "spacing_in").unwrap_or(0.0),
+                mark: super::super::bimlook::made_tag(e, "mark").unwrap_or_default().chars().take(24).collect(),
+                truss_type: super::super::bimlook::made_tag(e, "truss_type").unwrap_or_default().chars().take(24).collect(),
+                ply: num(e, "ply").filter(|v| (1.0..=8.0).contains(v)).map_or(1, |v| v.round() as u32),
+                basis: super::super::bimlook::made_tag(e, super::super::exterior::DRAWN_ON).unwrap_or_default().chars().take(400).collect(),
                 block,
             })
         })
@@ -1498,6 +1556,15 @@ fn framed_roof(d: &Drawing, members: &[RoofMember], r: &Rules, upf: f64, batch: 
         }
         if m.depth_in > 0.0 {
             p = p.with("depth_in", num_text(m.depth_in), src.clone());
+        }
+        // A truss the layout draws: its label, type and plies, as the layout gives them.
+        if !m.mark.is_empty() {
+            let from = Source::from_doc(SourceKind::Submittal, &m.basis);
+            p.ty = m.mark.clone();
+            p = p.with("mark", m.mark.clone(), from.clone()).with("ply", m.ply.to_string(), from.clone());
+            if !m.truss_type.is_empty() {
+                p = p.with("truss_type", m.truss_type.clone(), from);
+            }
         }
         p = p.computed("body", "the roof's member as the roof is framed: its bearing, spacing and depth, up to the deck as the roof slopes");
         p.blocks.push(m.block);
