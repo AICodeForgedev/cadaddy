@@ -1192,7 +1192,10 @@ fn put(s: &mut Session, cmd: &str, pl: &Placement, sp: &BuildingSpec) -> Result<
     let ids = super::overrides::adopt(d, &[h], author, &note).map_err(|e| bad(cmd, e))?;
     if ids.is_empty() {
         d.model.remove(h);
-        return Err(bad(cmd, "overrides are hidden (override.show): show them before placing an element, so every rebuild keeps it"));
+        return Err(bad(
+            cmd,
+            "it could not be recorded as an added item: the overrides are hidden (override.show: show them first) or the drawing holds the most overrides it can (100,000)",
+        ));
     }
     Ok(h)
 }
