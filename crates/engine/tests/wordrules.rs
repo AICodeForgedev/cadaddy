@@ -299,6 +299,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/engine/src/cmd/guided.rs",
+        "[type device_type]",
+        "model kinds and property values: the property keys a model element's own xdata carries (type, device_type, type_mark…), read to name a host, not words read off a document",
+    ),
+    (
+        "crates/engine/src/cmd/guided.rs",
         "const UNDERGROUND_SHEETS",
         "our own output and command vocabulary (generated sheet names, file types, command ids, CAD entity types, layer names we write)",
     ),
