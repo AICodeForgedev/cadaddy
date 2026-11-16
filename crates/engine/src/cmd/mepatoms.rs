@@ -33,6 +33,7 @@ use crate::{Result, Session};
 
 pub(crate) mod boxclear;
 pub(crate) mod build;
+pub(crate) mod follow;
 pub(crate) mod jboxaccess;
 pub(crate) mod splices;
 pub(crate) mod supports;
@@ -1614,6 +1615,8 @@ pub(crate) fn reindex(d: &mut Drawing) -> usize {
 /// recount. A command that wrote the index itself (a build, `bim.atoms.edit`) is left alone.
 /// The cost follows the change, not the model's size.
 pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Drawing>>, uid: Option<u64>) {
+    // First the boxes follow the devices the command moved (Q6725): the index takes them in.
+    follow::after_command(s, before, uid);
     let Some(before) = before else { return };
     let Ok(st) = s.state() else { return };
     if uid.is_some_and(|u| u != st.uid) || std::sync::Arc::ptr_eq(before, &st.doc) || st.doc.model.unchanged_from(&before.model) {

@@ -581,3 +581,199 @@ fn levels_align_by_their_architectural_plans_grids_only() {
         assert!((at.0 - first.0).abs() < 1e-6 && (at.1 - first.1).abs() < 1e-6, "L{} at {at:?}, L1 at {first:?}", lv + 1);
     }
 }
+
+// ─── fix-grid-detect-wrong-rows ────────────────────────────────────────────
+
+fn text_at(s: &mut Session, at: [f64; 2], t: &str, h: f64, rotation: f64) {
+    s.execute("text", &json!({"at": at, "text": t, "height": h, "rotation": rotation})).unwrap();
+}
+
+/// What else a test plan draws round its grid.
+#[derive(Clone, Copy, Default)]
+struct Extras<'a> {
+    /// Where grid C is drawn (its line and bubble), 240" by the dimensions.
+    c_x: Option<f64>,
+    /// A long line (a building face, say) 18" east of grid C ending beside C's bubble.
+    face_beside_c: bool,
+    /// A section mark carrying the letter C, its cut line 18" east of grid C.
+    section_c: bool,
+    /// A second circle labelled 2 at the far end of a line 18" above grid 2.
+    rival_2: bool,
+    /// The values written on the stretches A–B, B–C, C–D.
+    dims: Option<[&'a str; 3]>,
+}
+
+/// A plan at `o`: grids A–D 10' apart (x 0..360, bubbles below at y −96), grids 1 and 2
+/// (y 0 and 120, bubbles at the left), a dimension string with ticks across A–D at y −40 and one
+/// across 1–2 at x −40, all values 10'-0" unless `x.dims` says otherwise.
+fn dimensioned_grid(s: &mut Session, o: [f64; 2], x: Extras) {
+    let p = |px: f64, py: f64| [o[0] + px, o[1] + py];
+    layer(s, "S-GRID");
+    let c_x = x.c_x.unwrap_or(240.0);
+    for (gx, label) in [(0.0, "A"), (120.0, "B"), (c_x, "C"), (360.0, "D")] {
+        line(s, p(gx, -78.0), p(gx, 480.0));
+        circle(s, p(gx, -96.0), 18.0);
+        text(s, p(gx - 4.0, -100.0), label);
+    }
+    for (gy, label) in [(0.0, "1"), (120.0, "2")] {
+        line(s, p(-78.0, gy), p(480.0, gy));
+        circle(s, p(-96.0, gy), 18.0);
+        text(s, p(-100.0, gy - 4.0), label);
+    }
+    layer(s, "A-ANNO");
+    // Across A–D: the dimension line, a tick at each grid, a value over each stretch.
+    let y = -40.0;
+    line(s, p(-6.0, y), p(366.0, y));
+    let values = x.dims.unwrap_or(["10'-0\"", "10'-0\"", "10'-0\""]);
+    for gx in [0.0, 120.0, 240.0, 360.0] {
+        line(s, p(gx - 2.0, y - 2.0), p(gx + 2.0, y + 2.0));
+    }
+    for (i, v) in values.iter().enumerate() {
+        let mid = 60.0 + 120.0 * i as f64;
+        text_at(s, p(mid - 8.0, y + 1.0), v, 6.0, 0.0);
+    }
+    // Across 1–2, reading up the sheet.
+    let xl = -40.0;
+    line(s, p(xl, -6.0), p(xl, 126.0));
+    for gy in [0.0, 120.0] {
+        line(s, p(xl - 2.0, gy - 2.0), p(xl + 2.0, gy + 2.0));
+    }
+    text_at(s, p(xl - 1.0, 52.0), "10'-0\"", 6.0, 90.0);
+    if x.face_beside_c {
+        layer(s, "A-WALL");
+        line(s, p(258.0, -90.0), p(258.0, 700.0));
+    }
+    if x.section_c {
+        layer(s, "A-ANNO");
+        circle(s, p(258.0, 600.0), 18.0);
+        text(s, p(254.0, 596.0), "C");
+        line(s, p(258.0, 582.0), p(258.0, -60.0));
+    }
+    if x.rival_2 {
+        layer(s, "A-ANNO");
+        circle(s, p(500.0, 138.0), 18.0);
+        text(s, p(496.0, 134.0), "2");
+        line(s, p(482.0, 138.0), p(-60.0, 138.0));
+    }
+    layer(s, "A-WALL");
+    line(s, p(0.0, 0.0), p(360.0, 0.0));
+    line(s, p(360.0, 0.0), p(360.0, 120.0));
+}
+
+fn one_level(x: Extras) -> Session {
+    let mut s = Session::new();
+    dimensioned_grid(&mut s, [0.0, 0.0], x);
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "region": [-600, -600, 1500, 1500]}],
+            "layers": [{"layer": "A-WALL", "role": "wall"}]
+        }}),
+    )
+    .unwrap();
+    s
+}
+
+/// The grids of one label `grids.detect` finds on L1: from and to.
+fn detected(s: &mut Session, label: &str) -> (Vec<(Value, Value)>, Value) {
+    let r = s.execute("grids.detect", &json!({"level": "L1"})).unwrap();
+    let l1 = level(&r, "L1").clone();
+    let gs = l1["grids"].as_array().unwrap().iter().filter(|g| g["label"] == label).map(|g| (g["from"].clone(), g["to"].clone())).collect();
+    (gs, l1)
+}
+
+/// The grid lines `model.build` stands up for one label: their x (vertical grids) or y.
+fn built(s: &mut Session, label: &str, x: bool) -> Vec<f64> {
+    s.execute("model.build", &json!({})).unwrap();
+    let tag = format!("grid:{label}");
+    s.doc()
+        .unwrap()
+        .model
+        .iter()
+        .filter(|e| e.common.layer == "3D-Grids" && e.common.xdata.iter().any(|t| t.value == tag))
+        .filter_map(|e| match &e.kind {
+            EntityKind::Line(l) => Some(if x { l.a.x } else { l.a.y }),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_long_line_ending_beside_a_bubble_is_not_its_grid() {
+    // A building face 18" east of grid C, longer than C's own line, ends beside C's bubble.
+    let mut s = one_level(Extras { face_beside_c: true, ..Extras::default() });
+    let (c, l1) = detected(&mut s, "C");
+    assert_eq!(c, vec![(json!([240.0, -78.0]), json!([240.0, 480.0]))], "grid C on its own line, where the dimensions put it: {l1}");
+    assert_eq!(built(&mut s, "C", true), vec![240.0], "the model's grid C");
+}
+
+#[test]
+fn a_section_mark_carrying_a_grid_letter_does_not_move_the_grid() {
+    // A section mark lettered C, its cut line 18" east of grid C and longer than C's line.
+    let mut s = one_level(Extras { section_c: true, ..Extras::default() });
+    let (c, l1) = detected(&mut s, "C");
+    assert_eq!(c, vec![(json!([240.0, -78.0]), json!([240.0, 480.0]))], "the bubble in the grid row is grid C's: {l1}");
+    assert!(l1.get("dimensionChecks").is_none(), "the dimensions agree with the grid: {l1}");
+    assert_eq!(built(&mut s, "C", true), vec![240.0], "the model's grid C");
+}
+
+#[test]
+fn two_lines_of_a_grid_label_go_by_the_dimension_strings() {
+    // Grids 1 and 2 have no row of three to go by: a second circle labelled 2, its line 18"
+    // above grid 2, is settled by the dimension string from grid 1 (10'-0").
+    let mut s = one_level(Extras { rival_2: true, ..Extras::default() });
+    let (two, l1) = detected(&mut s, "2");
+    assert_eq!(two, vec![(json!([-78.0, 120.0]), json!([480.0, 120.0]))], "grid 2 where the dimension from grid 1 puts it: {l1}");
+    assert_eq!(built(&mut s, "2", false), vec![120.0], "the model's grid 2");
+}
+
+#[test]
+fn grid_spacings_off_their_dimension_strings_are_reported() {
+    // Grid C drawn 18" east of where the dimensions (10'-0" each) put it.
+    let mut s = one_level(Extras { c_x: Some(258.0), ..Extras::default() });
+    let (_, l1) = detected(&mut s, "C");
+    let checks = l1["dimensionChecks"].as_array().unwrap_or_else(|| panic!("{l1}"));
+    let got: Vec<(Value, f64)> = checks.iter().map(|c| (c["grids"].clone(), c["off_in"].as_f64().unwrap())).collect();
+    assert_eq!(got, vec![(json!(["B", "C"]), 18.0), (json!(["C", "D"]), -18.0)], "{l1}");
+    assert!(checks.iter().all(|c| c["dimension_in"] == json!(120.0) && c["text"] == json!("10'-0\"")), "{l1}");
+    // The model's grid carries the same checks.
+    let b = s.execute("model.build", &json!({})).unwrap();
+    let text = b.to_string();
+    assert!(text.contains("dimensionChecks") && text.contains("\"off_in\":18.0"), "{b}");
+    // A plan that agrees with its dimensions has none.
+    let mut ok = one_level(Extras::default());
+    let (_, l1) = detected(&mut ok, "C");
+    assert!(l1.get("dimensionChecks").is_none(), "{l1}");
+}
+
+#[test]
+fn a_grid_the_other_sheets_put_elsewhere_is_reported() {
+    // The level's architectural plan draws grid C 18" east; its electrical and mechanical plans
+    // (drawn elsewhere, at other origins) agree with each other and the dimensions.
+    let mut s = Session::new();
+    dimensioned_grid(&mut s, [0.0, 0.0], Extras { c_x: Some(258.0), ..Extras::default() });
+    dimensioned_grid(&mut s, [3000.0, 37.0], Extras::default());
+    dimensioned_grid(&mut s, [6000.0, -11.0], Extras::default());
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "region": [-600, -600, 8000, 1500]}],
+            "sheets": [
+                {"number": "SA-1", "discipline": "A", "level": "L1", "rect": [-600, -600, 1500, 1500]},
+                {"number": "SE-1", "discipline": "E", "level": "L1", "rect": [2400, -600, 4500, 1500]},
+                {"number": "SM-1", "discipline": "M", "level": "L1", "rect": [5400, -600, 7500, 1500]}
+            ],
+            "layers": [{"layer": "A-WALL", "role": "wall"}]
+        }}),
+    )
+    .unwrap();
+    let (c, l1) = detected(&mut s, "C");
+    assert_eq!(c.len(), 1, "{l1}");
+    assert_eq!(l1["plan"], json!(["SA-1"]), "{l1}");
+    let others = l1["otherSheets"].as_array().unwrap_or_else(|| panic!("{l1}"));
+    assert_eq!(others.len(), 2, "{l1}");
+    for o in others {
+        assert_eq!(o["off"], json!([{"label": "C", "off_in": 18.0}]), "{l1}");
+    }
+    assert_eq!(l1["offByOtherSheets"], json!([{"label": "C", "sheets": 2, "off_in": 18.0}]), "{l1}");
+}

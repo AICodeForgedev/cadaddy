@@ -104,9 +104,11 @@ root node's `extras.cadaddy`, and in the USD layer's `customLayerData` dictionar
 `bim.export.ar.rules {rules: {...}}` (kept under `ar_export` in the building spec; `reset: true`
 goes back):
 
-- `caps`: `max_triangles` (300,000), `max_bytes` (50 MB), `max_elements`. A call can lower them
-  (`max_triangles`, `max_bytes`). Over a cap: the context as boxes, then no context, then the
-  elements furthest from the anchor, until it fits; the answer and sidecar report each step.
+- `caps`: `max_triangles` (300,000), `max_bytes` (50 MB), `max_elements`. A job raises or lowers
+  them for all its exports in its own rules; a call sets its own (`max_triangles` up to 50 million,
+  `max_bytes` up to 4 GB), above or below the rules'. Over a cap (one export): the context as
+  boxes, then no context, then the elements furthest from the anchor, until it fits; the answer and
+  sidecar report each step. A package set's level package never leaves an element out (below).
 - `context`: the build parts shown as context, the default mode (`translucent`, `solid`, `off`)
   and the opacity.
 - `skip_parts`: parts never exported (room elements: spaces, not things).
@@ -213,7 +215,7 @@ bim.export.ar {set: true, dir: "exports"}       then serve `exports` (its manife
 | `building-architectural` | Architectural | rooms (a floor tile each), walls, windows and doors (as boxes), floors, roof, parapets, stairs, solid; each level's exterior (its floor plates raised to its storey) for the opening reveal | yes |
 | `building-mep-mains` | MEP, the default | the floors and one outline (the outside edge of the largest floor plate, at the lowest floor) as the only context; electrical gear, house panels and their feeders, cable tray, main ducts, large pipe and risers, fire mains and risers, pumps, large mechanical equipment; each elevator as one hoistway volume with its machine or controller, its disconnect and its feeder | yes |
 | `building-mep-full` | Full MEP, on top of the mains | every other duct, air terminal and fan (a bathroom fan however small), plumbing main lines from the rules' size, every panel with its feeder, disconnects of large equipment, runs of unknown connection at the feeder size, and anything that passes through a floor | yes |
-| `levels/LEVEL` | Floor | the level's architecture as see-through context, walls and doors cut at `level_cut_ft`, ceilings and roof off by default (`overhead`), a tile per room (own node, number, name), cabinets, room and unit panels, lights, sprinkler heads and branch lines, the level's MEP | no |
+| `levels/LEVEL` (or `levels/LEVEL-part-N`) | Floor | the level's architecture as see-through context, walls and doors cut at `level_cut_ft`, ceilings and roof off by default (`overhead`), a tile per room (own node, number, name), cabinets, room and unit panels, lights, sprinkler heads and branch lines, the level's MEP | no |
 | `rooms/LEVEL-ROOM` | Room | everything in the room, true position from its anchor, ready for field alignment (the single-room export); furniture only here, its own group, off by default | no |
 
 - **Never everything.** No package holds every object of the model, and a single export that would
@@ -245,13 +247,26 @@ bim.export.ar {set: true, dir: "exports"}       then serve `exports` (its manife
 - **Generic.** The building packages' sidecars say `generic: true` and `field_alignment: false`:
   simplified on purpose (over 150,000 triangles: the context as boxes, then every element as its
   box, then the far elements), never for layout. Level and room packages keep true geometry.
+- **A level over the caps is split, never cut.** When a level's package (its context as boxes)
+  is over the triangle cap, the level is halved across the longer side of its plan at the
+  triangle-weighted middle, in turn, until each part fits: `levels/LEVEL-part-1`, `-part-2`…
+  Every element of the level is in exactly one part (the room tiles too); the sidecar's
+  `package.part` gives `index`, `of` and the part's plan box (`bounds_ft`). The parts share the
+  building frame, and `floor.by_level` lists them all, so the app loads the whole floor. Raise
+  the cap (the job's rules, or the call) for fewer, larger parts. A room package over the caps is
+  simplified (its context as boxes, then every element as its box), never cut either.
+- **Field alignment.** A level package's sidecar has `field_alignment: true` and `points`: the
+  level's gridline intersections (`grid_intersection`, from `grids.detect`, named like `A-1`) and
+  its rooms' corners (`room_corner`), each with its plan feet and its position on the level's
+  floor in the building frame. A level with neither has none and says `field_alignment: false`.
 
 **The index** (`building.json`, schema `cadaddy.ar.building/1`):
 - `frame`: the building and level packages share one frame: plan feet from `origin_plan_ft`, with
   the lowest floor's elevation (`datum_elevation_ft`) at y = 0. A room package's origin is its anchor.
 - `views`: `default` (`mep`, `mains`); `architectural`; `mep.densities` (`mains`, and `full` = mains
   plus full); `floor.by_level`; `room.by_room` (room id). The app loads exactly these.
-- `levels` (name, elevation, height, outline loops in plan feet, package, rooms), `rooms` (id,
+- `levels` (name, elevation, height, outline loops in plan feet, `package` (the first), `packages`
+  (all its parts), rooms), `rooms` (id,
   number, name, level, bounds, area, anchor, package), `equipment` (kind, tag, level, position,
   group, view, house/unit), `systems` by group (each system's elements in the mains and full).
 - `packages` and `room_packages`: each package's files (path, bytes, SHA-256), its triangles and

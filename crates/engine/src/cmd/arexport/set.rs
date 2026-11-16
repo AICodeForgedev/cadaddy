@@ -839,6 +839,18 @@ struct Pkg<'a> {
     left_out: BTreeMap<String, usize>,
     level: Option<String>,
     room: Option<usize>,
+    /// Which part of its level a level package is (`index` of `of`, 1-based) and its plan box
+    /// (building feet), when the level was split to fit the caps.
+    part: Option<Part>,
+}
+
+/// A part of a level split to fit the caps (Q6714).
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    index: usize,
+    of: usize,
+    lo: [f64; 2],
+    hi: [f64; 2],
 }
 
 fn clean(s: &str) -> String {
@@ -919,6 +931,31 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let sc = Scope { rooms: vec![r.clone()], ..Scope::default() };
         anchors.push(anchor_of(s, &json!({}), &sc, &sp, &frame, &rules, &all_rooms)?);
     }
+    // The gridline intersections of each level (grids.detect): the level packages' alignment
+    // points with their rooms' corners (none when the plans have no grids or can't be read).
+    let grid_xs: Vec<(String, String, [f64; 2])> = match s.execute("grids.detect", &json!({})) {
+        Ok(found) => found["levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(MAX_SET_LEVELS)
+            .flat_map(|l| {
+                let lvl = l["level"].as_str().unwrap_or_default().to_string();
+                l["intersections"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(MAX_LEVEL_POINTS)
+                    .filter_map(|x| {
+                        let at = x.get("at").and_then(pair)?;
+                        Some((lvl.clone(), x["label"].as_str().unwrap_or_default().to_string(), frame.to_ft_on(&lvl, Vec2::new(at[0], at[1]))))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|(l, _, at)| !l.is_empty() && at.iter().all(|v| v.is_finite()))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
     let d = s.doc()?;
     let mut read_rules = rules.clone();
     read_rules.caps.max_elements = MAX_SET_ELEMENTS as u64;
@@ -1038,6 +1075,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         left_out: BTreeMap::new(),
         level: None,
         room: None,
+        part: None,
     };
     let mut mains = Pkg { name: "building-mep-mains".into(), view: "mep", mode: "translucent", ..pkg_like(&arch) };
     let mut full = Pkg { name: "building-mep-full".into(), view: "mep", mode: "translucent", ..pkg_like(&arch) };
@@ -1189,6 +1227,32 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             .extend(tiles.iter().filter(|t| t.meta.get("level").and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case(&l.name))).cloned());
         levels.push(pk);
     }
+    // A level over the triangle cap: split into parts of its plan, never an element left out
+    // (Q6714).
+    let level_cap = usize::try_from(room_caps.0).unwrap_or(usize::MAX);
+    let levels: Vec<Pkg> = levels.into_iter().flat_map(|pk| split_level(pk, &place, level_cap)).collect();
+    // Each level's alignment points (the app snaps a level package to them in the field): its
+    // gridline intersections, then its rooms' corners, on its floor in the building frame.
+    let mut level_points: HashMap<String, Vec<Value>> = HashMap::new();
+    let at_floor =
+        |lv: &str, q: [f64; 2]| [(q[0] - origin[0]) * M_PER_FT, (floor_of(&sp, lv) - datum) * M_PER_FT, -(q[1] - origin[1]) * M_PER_FT].map(r4);
+    for (lv, label, at) in &grid_xs {
+        let list = level_points.entry(lv.to_ascii_lowercase()).or_default();
+        if list.len() < MAX_LEVEL_POINTS {
+            list.push(
+                json!({"name": label, "kind": "grid_intersection", "level": lv, "plan": [r4(at[0]), r4(at[1])], "position": at_floor(lv, *at)}),
+            );
+        }
+    }
+    for r in &all_rooms {
+        let list = level_points.entry(r.level.to_ascii_lowercase()).or_default();
+        for (i, c) in corners(&r.outline).iter().enumerate() {
+            if list.len() >= MAX_LEVEL_POINTS {
+                break;
+            }
+            list.push(json!({"name": format!("{} corner {}", r.label(), i + 1), "kind": "room_corner", "level": r.level, "plan": [r4(c[0]), r4(c[1])], "position": at_floor(&r.level, *c)}));
+        }
+    }
     let mut room_pkgs: Vec<Pkg> = Vec::new();
     let mut names_used: BTreeSet<String> = BTreeSet::new();
     let furniture_outside = roles.iter().zip(&in_rooms).filter(|(r, rs)| r.furniture && rs.is_empty()).count();
@@ -1278,7 +1342,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     (want_glb, want_usdz),
                     &Dropped::default(),
                     room_caps,
-                    &ROOM_STEPS,
+                    &SET_ROOM_STEPS,
                 )?;
                 (f, json!({"anchor": summ["anchor"]}))
             }
@@ -1296,8 +1360,22 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 let sc = Scope { level: pk.level.clone(), ..Scope::default() };
                 let mut summ = summary(&an, &sc, &rules, own_rules, pk.mode, small);
                 summ["package"] = json!({"name": pk.name, "view": pk.view, "level": pk.level});
+                if let Some(pt) = &pk.part {
+                    summ["package"]["part"] = json!({
+                        "index": pt.index,
+                        "of": pt.of,
+                        "bounds_ft": {"min": [r4(pt.lo[0]), r4(pt.lo[1])], "max": [r4(pt.hi[0]), r4(pt.hi[1])]},
+                        "why": "the level is over the triangle cap: split into parts of its plan, every element in one part",
+                    });
+                }
                 summ["generic"] = json!(pk.generic);
-                summ["field_alignment"] = json!(false);
+                // A level package aligns in the field on its level's grid intersections and room
+                // corners; a building package never does.
+                let points: &[Value] = match (&pk.level, pk.generic) {
+                    (Some(lv), false) => level_points.get(&lv.to_ascii_lowercase()).map(Vec::as_slice).unwrap_or_default(),
+                    _ => &[],
+                };
+                summ["field_alignment"] = json!(!points.is_empty());
                 if pk.generic {
                     summ["generic_note"] = json!("simplified on purpose for looking, not for layout: never align it to the field");
                 }
@@ -1311,7 +1389,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     &rules,
                     pk.mode,
                     &summ,
-                    &[],
+                    points,
                     &stem_name,
                     (want_glb, want_usdz),
                     &Dropped::default(),
@@ -1358,13 +1436,14 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let content: String = content.finalize().iter().map(|x| format!("{x:02x}")).collect();
         let tris = fitted.built.scene.drawn_triangles();
         let nodes = fitted.built.scene.nodes.len();
+        let aligns = fitted.sidecar["field_alignment"] == json!(true);
         let model_bytes = bytes.get("glb").and_then(Value::as_u64).unwrap_or(0).max(bytes.get("usdz").and_then(Value::as_u64).unwrap_or(0));
         let entry = json!({
             "name": pk.name,
             "view": pk.view,
             "level": pk.level,
             "generic": pk.generic,
-            "field_alignment": !pk.generic,
+            "field_alignment": aligns,
             "nodes": nodes,
             "triangles": tris,
             "simplified": fitted.sidecar["simplified"],
@@ -1505,7 +1584,13 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         graph.push(json!({"id": id, "kind": "room", "tag": r.label(), "group": "base", "level": r.level, "packages": packages_of.get(&id).cloned().unwrap_or_default()}));
     }
 
-    // The index.
+    // The index: each level's packages (its parts, when split), in order.
+    let mut level_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pk in &levels {
+        if let Some(lv) = &pk.level {
+            level_names.entry(lv.clone()).or_default().push(pk.name.clone());
+        }
+    }
     let level_entries: Vec<Value> = sp
         .levels
         .iter()
@@ -1516,7 +1601,8 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 "elevation_ft": r4(l.elevation_ft),
                 "height_ft": r4(l.height_ft),
                 "outline": level_outlines.get(&l.name).cloned().unwrap_or_default(),
-                "package": format!("levels/{}", clean(&l.name)),
+                "package": level_names.get(&l.name).and_then(|v| v.first()).cloned().unwrap_or_else(|| format!("levels/{}", clean(&l.name))),
+                "packages": level_names.get(&l.name).cloned().unwrap_or_else(|| vec![format!("levels/{}", clean(&l.name))]),
                 "rooms": all_rooms.iter().filter(|r| r.level.eq_ignore_ascii_case(&l.name)).count(),
             })
         })
@@ -1592,7 +1678,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|(g, m)| (g, json!(m.into_iter().map(|(n, (k, a, b))| json!({"name": n, "kind": k, "mains": a, "full": b})).collect::<Vec<_>>())))
         .collect();
-    let level_pkgs: Map<String, Value> = levels.iter().filter_map(|pk| Some((pk.level.clone()?, json!([pk.name])))).collect();
+    let level_pkgs: Map<String, Value> = level_names.iter().map(|(lv, names)| (lv.clone(), json!(names))).collect();
     let room_pkg_map: Map<String, Value> =
         room_pkgs.iter().filter(|pk| !pk.items.is_empty()).filter_map(|pk| Some((all_rooms.get(pk.room?)?.handle.hex(), json!([pk.name])))).collect();
     let group_rules: Map<String, Value> = {
@@ -1694,6 +1780,7 @@ fn pkg_like<'a>(p: &Pkg) -> Pkg<'a> {
         left_out: BTreeMap::new(),
         level: None,
         room: None,
+        part: None,
     }
 }
 
@@ -1713,8 +1800,115 @@ fn is_index(path: &Path) -> bool {
 /// then the far elements (the context is the view's point: it stays).
 const BUILDING_STEPS: [Step; 4] =
     [Step::of(Ctx::Full, false, false), Step::of(Ctx::Boxes, false, false), Step::of(Ctx::Boxes, true, false), Step::of(Ctx::Boxes, true, true)];
-/// A level package's: the context as boxes, then the far elements.
-const LEVEL_STEPS: [Step; 3] = [Step::of(Ctx::Full, false, false), Step::of(Ctx::Boxes, false, false), Step::of(Ctx::Boxes, false, true)];
+/// A level package's: the context as boxes, then (one element over the caps by itself) every
+/// element as its box. Never an element left out (Q6714): a level over the caps is split into
+/// parts first (`split_level`).
+const LEVEL_STEPS: [Step; 3] = [Step::of(Ctx::Full, false, false), Step::of(Ctx::Boxes, false, false), Step::of(Ctx::Boxes, true, false)];
+/// A room package's in the set: the context as boxes, then every element as its box; never an
+/// element left out (Q6714: the single-room export may leave the far ones out, and says so).
+const SET_ROOM_STEPS: [Step; 3] = [Step::of(Ctx::Full, false, false), Step::of(Ctx::Boxes, false, false), Step::of(Ctx::Boxes, true, false)];
+/// Most times a level is halved to fit the caps (at most 2^12 parts).
+const MAX_SPLITS: usize = 12;
+/// Most alignment points a level package carries.
+const MAX_LEVEL_POINTS: usize = 2_000;
+
+/// A level package's parts (Q6714): itself when its scene (the context as boxes) fits `cap`
+/// triangles, else its elements and its own nodes (the room tiles) halved across the longer side
+/// of their plan extent at the triangle-weighted middle, in turn, until each part fits. Every
+/// element is in exactly one part; none is ever left out.
+fn split_level<'a>(pk: Pkg<'a>, place: &Place, cap: usize) -> Vec<Pkg<'a>> {
+    let step = Step::of(Ctx::Boxes, false, false);
+    // Each member: (plan centre in building feet, triangles, item or own node index).
+    let mut members: Vec<([f64; 2], usize, Member)> = Vec::with_capacity(pk.items.len() + pk.gens.len());
+    for (i, it) in pk.items.iter().enumerate() {
+        let c = [(it.lo[0] + it.hi[0]) / 2.0, (it.lo[1] + it.hi[1]) / 2.0];
+        members.push((c, item_triangles(place, it, item_as_box(it, step)).0.len(), Member::Item(i)));
+    }
+    for (i, g) in pk.gens.iter().enumerate() {
+        let n = g.tris.len().max(1) as f64 * 3.0;
+        let (sx, sz) = g.tris.iter().flat_map(|(t, _)| t.iter()).fold((0.0, 0.0), |a, p| (a.0 + p[0], a.1 + p[2]));
+        let c = [sx / n / M_PER_FT + place.anchor[0], place.anchor[1] - sz / n / M_PER_FT];
+        members.push((c, g.tris.len(), Member::Gen(i)));
+    }
+    let total: usize = members.iter().map(|m| m.1).sum();
+    if total <= cap || members.len() < 2 {
+        return vec![pk];
+    }
+    let mut done: Vec<Vec<([f64; 2], usize, Member)>> = Vec::new();
+    let mut todo = vec![(members, 0usize)];
+    while let Some((mut ms, depth)) = todo.pop() {
+        let tris: usize = ms.iter().map(|m| m.1).sum();
+        if tris <= cap || depth >= MAX_SPLITS || ms.len() < 2 {
+            done.push(ms);
+            continue;
+        }
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for (c, ..) in &ms {
+            lo = [lo[0].min(c[0]), lo[1].min(c[1])];
+            hi = [hi[0].max(c[0]), hi[1].max(c[1])];
+        }
+        // Across the longer side: by x, else by y (then the other, for a stable order).
+        let along_y = hi[1] - lo[1] > hi[0] - lo[0];
+        let key = |c: [f64; 2]| if along_y { [c[1], c[0]] } else { c };
+        ms.sort_by(|a, b| {
+            let (ka, kb) = (key(a.0), key(b.0));
+            ka[0].total_cmp(&kb[0]).then_with(|| ka[1].total_cmp(&kb[1]))
+        });
+        // The triangle-weighted middle, never an empty half.
+        let mut at = 0usize;
+        let mut sum = 0usize;
+        for (i, m) in ms.iter().enumerate() {
+            if sum + m.1 > tris / 2 && i > 0 {
+                break;
+            }
+            sum += m.1;
+            at = i + 1;
+        }
+        let at = at.clamp(1, ms.len() - 1);
+        let second = ms.split_off(at);
+        // The first half is taken out first, so the parts go across the plan in order.
+        todo.push((second, depth + 1));
+        todo.push((ms, depth + 1));
+    }
+    let of = done.len();
+    let base = pk.name.clone();
+    done.into_iter()
+        .enumerate()
+        .map(|(k, ms)| {
+            let mut part = Pkg { name: format!("{base}-part-{}", k + 1), level: pk.level.clone(), room: pk.room, ..pkg_like(&pk) };
+            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for (c, _, m) in &ms {
+                match *m {
+                    Member::Item(i) => {
+                        if let Some(it) = pk.items.get(i) {
+                            lo = [lo[0].min(it.lo[0]), lo[1].min(it.lo[1])];
+                            hi = [hi[0].max(it.hi[0]), hi[1].max(it.hi[1])];
+                            part.items.push(it.clone());
+                        }
+                    }
+                    Member::Gen(i) => {
+                        if let Some(g) = pk.gens.get(i) {
+                            lo = [lo[0].min(c[0]), lo[1].min(c[1])];
+                            hi = [hi[0].max(c[0]), hi[1].max(c[1])];
+                            part.gens.push(g.clone());
+                        }
+                    }
+                }
+            }
+            part.left_out = pk.left_out.clone();
+            let ok = lo.iter().chain(hi.iter()).all(|v| v.is_finite());
+            part.part = Some(Part { index: k + 1, of, lo: if ok { lo } else { [0.0; 2] }, hi: if ok { hi } else { [0.0; 2] } });
+            part
+        })
+        .collect()
+}
+
+/// A member of a level package being split: one of its elements or its own nodes.
+#[derive(Clone, Copy, Debug)]
+enum Member {
+    Item(usize),
+    Gen(usize),
+}
 
 #[cfg(test)]
 mod tests {
