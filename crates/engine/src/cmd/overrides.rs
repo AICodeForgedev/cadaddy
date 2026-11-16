@@ -782,6 +782,55 @@ pub(crate) fn adopt(d: &mut Drawing, handles: &[Handle], author: Author, note: &
     Ok(ids)
 }
 
+/// A hand-made element its own command changed in place (`element.edit`, `element.move`,
+/// Q6686): its `add` overrides keep it as it is now. Returns how many.
+pub(crate) fn keep_as_now(d: &mut Drawing, h: Handle) -> std::result::Result<usize, String> {
+    let Some(e) = d.model.get(h).map(|e| (**e).clone()) else { return Ok(0) };
+    let ids = overrides::applied_ids(&e.common.xdata);
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut ov = load(d)?;
+    let mut n = 0;
+    for id in ids {
+        if let Some(o) = ov.get_mut(id)
+            && let Change::Add { entity } = &mut o.change
+        {
+            **entity = e.clone();
+            o.applied = Some(h);
+            n += 1;
+        }
+    }
+    if n > 0 {
+        d.overrides = Some(ov.to_json().map_err(|e| format!("overrides: {e}"))?).into();
+    }
+    Ok(n)
+}
+
+/// A hand-made element its own command took out (`element.delete`, Q6686): its `add` overrides
+/// `ids` go with it. Returns how many.
+pub(crate) fn let_go(d: &mut Drawing, ids: &[u32]) -> std::result::Result<usize, String> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut ov = load(d)?;
+    let mut n = 0;
+    for id in ids {
+        if matches!(ov.get(*id).map(|o| &o.change), Some(Change::Add { .. })) {
+            ov.remove(*id);
+            n += 1;
+        }
+    }
+    save(d, &ov).map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// Record an override of a generated element as `override.add` does (`element.move` and
+/// `element.delete` of a generated element, Q6686).
+pub(crate) fn record(s: &mut Session, p: &Value) -> Result<Value> {
+    run_add(s, p)
+}
+
 /// After a command called from outside: the generated elements a copying command ([`COPYING`])
 /// added are copies a person made, recorded as such; a hand-made copy changed since is kept as
 /// it is now (its `add` override's object), and one erased is let go (its override taken away).

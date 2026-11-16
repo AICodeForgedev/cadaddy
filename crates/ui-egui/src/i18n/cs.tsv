@@ -3503,3 +3503,7 @@ menu	Modify	Modifikace
 	Graphics: {adapter}	Grafika: {adapter}
 	Also available: {adapters}	K dispozici také: {adapters}
 	Door Hardware on the Latch Side	Dveřní kování na straně zámku
+	Reroute One Run	Přetrasovat jednu trasu
+	Add Conduit Run	Přidat trasu chráničky
+	Conduit Runs	Trasy chrániček
+	Conduit Run Edits	Úpravy tras chrániček

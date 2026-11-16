@@ -214,5 +214,11 @@
       "space_words": ["SPACE"],
       "source": "a power device the prints give no circuit is put on a spare circuit of the nearest panel of its level and routed, marked inferred (tradepractice.json E-UNCIRCUITED); one with no panel of its level within that rule's reach is proposed on the nearest panel with a spare breaker (else a new one), not built, priced apart, with a review item"
     }
+  },
+  "site": {
+    "beyond_ft": 5.0,
+    "reach_ft": 10.0,
+    "wall_ft": 2.0,
+    "source": "trade practice: a load standing on the site (outside the building, at grade: a pole light, a sign, a bollard, a site power pedestal) is fed by its own buried raceway out of the building (NEC 300.5 underground installations), never by building branch raceway laid above grade across open site; a load more than 5 ft beyond the building's footprint (its floors and shell) is the site's, as the buildings' rule places the site's work (a wall-mounted exterior device stands within it); a buried conduit within 10 ft of the load (its base, handhole or pad) reaches it; building branch raceway stays inside the building (in its walls and ceiling space): a routed piece more than 2 ft (a wall thickness and a box) outside the footprint is out across the site, no shape the router takes while one inside it is clear"
   }
 }

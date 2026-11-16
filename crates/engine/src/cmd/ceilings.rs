@@ -974,7 +974,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let replaced: Vec<Handle> = d
         .model
         .iter()
-        .filter(|e| super::wallgen::made_as(e).as_deref() == Some("ceiling"))
+        .filter(|e| super::wallgen::made_as(e).as_deref() == Some("ceiling") && !super::overrides::hand_made(e))
         .filter(|e| super::bspec::made_level(e).is_some_and(|l| levels.iter().any(|x| x.eq_ignore_ascii_case(&l))))
         .map(|e| e.handle)
         .collect();

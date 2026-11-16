@@ -1,0 +1,376 @@
+//! Q6686: one building element placed by hand, of any family. A one-level model with walls and
+//! two rooms; a 2x10 joist from (0, 5) to (14, 5) ft at 9'-1", a 36 in base cabinet run along a
+//! wall, a bed in a room and a door in a wall are each added with one command (`element.add`).
+//! Each is a normal model element — `bim.element`, the count index, the BOM, `bim.clash` and the
+//! AR export take it — and every build keeps it: `model.build {force}`, a build of OTHER parts,
+//! `bim.atoms.build`. It is edited, moved and deleted with its own commands, a generated element
+//! moved or deleted by an override, and bad input is refused with an error.
+
+use crate::helper::{scratch, serial};
+use cadaddy_engine::Session;
+use cadaddy_engine::cmd::wallgen::made_as;
+use cadaddy_engine::doc::{Drawing, Entity, EntityKind, Handle, Line, props};
+use cadaddy_engine::geom::Vec3;
+use serde_json::{Value, json};
+
+fn push(d: &mut Drawing, layer: &str, kind: EntityKind) {
+    let h = Handle(d.handseed.max(0x100));
+    d.handseed = h.0 + 1;
+    let mut e = Entity::new(h, kind);
+    e.common.layer = layer.into();
+    d.model.push(e);
+}
+
+/// Two 20' x 10' rooms of 6" walls side by side (feet; the drawing is in inches).
+fn plan() -> Drawing {
+    let mut d = Drawing::new_imperial();
+    let p = |(x, y): (f64, f64)| Vec3 { x: x * 12.0, y: y * 12.0, z: 0.0 };
+    for x0 in [0.0, 20.0] {
+        let o = [((0., 0.), (20., 0.)), ((20., 0.), (20., 10.)), ((20., 10.), (0., 10.)), ((0., 10.), (0., 0.))];
+        let i = [((0.5, 0.5), (19.5, 0.5)), ((19.5, 0.5), (19.5, 9.5)), ((19.5, 9.5), (0.5, 9.5)), ((0.5, 9.5), (0.5, 0.5))];
+        for ((ax, ay), (bx, by)) in o.into_iter().chain(i) {
+            push(&mut d, "A-WALL", EntityKind::Line(Line { a: p((ax + x0, ay)), b: p((bx + x0, by)) }));
+        }
+    }
+    d
+}
+
+fn built() -> Session {
+    let mut s = Session::empty();
+    s.open_drawing(plan(), "Sample Floor Plan", None);
+    let sp = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}],
+        "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "Partition"}],
+        "wall_types": [{"name": "Partition", "thickness_in": 6}],
+    });
+    s.execute("bspec.set", &json!({"replace": true, "spec": sp})).expect("spec");
+    s.execute("model.build", &json!({})).expect("build");
+    s
+}
+
+fn entity(s: &Session, h: &str) -> Option<Entity> {
+    let d = s.doc().ok()?;
+    d.model.get(Handle::parse_hex(h)?).map(|e| (**e).clone())
+}
+
+fn prop(s: &Session, h: &str, k: &str) -> String {
+    entity(s, h).map(|e| props::read(&e.common.xdata).get(k).map(props::Prop::text).unwrap_or_default()).unwrap_or_default()
+}
+
+/// (lowest, highest) corner of an element's body, feet.
+fn body_ft(s: &Session, h: &str) -> ([f64; 3], [f64; 3]) {
+    let e = entity(s, h).unwrap_or_else(|| panic!("{h} is in the model"));
+    let EntityKind::Mesh(m) = &e.kind else { panic!("{h} is a mesh") };
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for v in &m.vertices {
+        for (k, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+            lo[k] = lo[k].min(c / 12.0);
+            hi[k] = hi[k].max(c / 12.0);
+        }
+    }
+    (lo, hi)
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.02
+}
+
+/// The four elements of the finding, each one call; their handles.
+fn place_four(s: &mut Session) -> [String; 4] {
+    let joist = s
+        .execute(
+            "element.add",
+            &json!({"family": "joist", "level": "L1", "start": [0, 5], "end": [14, 5], "unit": "ft", "size": "2x10", "bottom_ft": 9.0 + 1.0 / 12.0, "sheet": "SX-1", "by": "agent"}),
+        )
+        .expect("joist");
+    let cab = s
+        .execute(
+            "element.add",
+            &json!({"family": "base cabinet", "level": "L1", "start": [2, 0.5], "end": [5, 0.5], "unit": "ft", "justify": "left", "tag": "B36", "spec_section": "06 41 00", "sheet": "AX-5"}),
+        )
+        .expect("cabinet");
+    let bed = s.execute("element.add", &json!({"family": "bed", "level": "L1", "at": [10, 5], "unit": "ft", "rotation_deg": 90, "made": "inferred", "basis": "furniture plan note", "unsure": true})).expect("bed");
+    let door = s
+        .execute(
+            "element.add",
+            &json!({"family": "door", "level": "L1", "at": [8, 0.3], "unit": "ft", "size_in": [36, 84], "tag": "D1", "sheet": "AX-1"}),
+        )
+        .expect("door");
+    let h = |v: &Value| v["element"]["handle"].as_str().unwrap_or_default().to_string();
+    [h(&joist), h(&cab), h(&bed), h(&door)]
+}
+
+#[test]
+fn a_joist_a_cabinet_run_a_bed_and_a_door_are_each_placed_by_one_command_as_normal_elements() {
+    let mut s = built();
+    let [joist, cab, bed, door] = place_four(&mut s);
+    for h in [&joist, &cab, &bed, &door] {
+        assert!(entity(&s, h).is_some(), "{h} placed");
+    }
+    // What the model calls each: the build part every reader takes.
+    let parts: Vec<Option<String>> = [&joist, &cab, &bed, &door].iter().map(|h| entity(&s, h).and_then(|e| made_as(&e))).collect();
+    assert_eq!(parts, vec![Some("atom".into()), Some("casework".into()), Some("furniture".into()), Some("door".into())]);
+
+    // The joist: 2x10 (1 1/2 x 9 1/4), 14 ft long, its underside at 9'-1", a framing piece.
+    let (lo, hi) = body_ft(&s, &joist);
+    assert!(near(lo[0], 0.0) && near(hi[0], 14.0), "{lo:?} {hi:?}");
+    assert!(near(hi[1] - lo[1], 1.5 / 12.0) && near(lo[2], 9.0 + 1.0 / 12.0) && near(hi[2] - lo[2], 9.25 / 12.0), "{lo:?} {hi:?}");
+    assert_eq!(prop(&s, &joist, "trade"), "framing");
+    assert_eq!(prop(&s, &joist, "size"), "2x10");
+    assert_eq!(prop(&s, &joist, "length_ft"), "14");
+    assert_eq!(prop(&s, &joist, "source_sheet"), "SX-1");
+    assert_eq!(prop(&s, &joist, "placed_by"), "agent");
+    // The cabinet run: 36 in long, 24 in deep off the wall face (justify left), 34 1/2 in high.
+    let (lo, hi) = body_ft(&s, &cab);
+    assert!(
+        near(lo[0], 2.0) && near(hi[0], 5.0) && near(lo[1], 0.5) && near(hi[1], 2.5) && near(lo[2], 0.0) && near(hi[2], 34.5 / 12.0),
+        "{lo:?} {hi:?}"
+    );
+    assert_eq!(prop(&s, &cab, "spec_section"), "06 41 00");
+    // The bed: turned 90 degrees (80 in along x is now along y), on the floor, inferred and unsure.
+    let (lo, hi) = body_ft(&s, &bed);
+    assert!(near(hi[0] - lo[0], 80.0 / 12.0) && near(hi[1] - lo[1], 60.0 / 12.0) && near(lo[2], 0.0), "{lo:?} {hi:?}");
+    let bed_e = entity(&s, &bed).unwrap();
+    let tags: Vec<String> = bed_e.common.xdata.iter().map(|t| t.value.clone()).collect();
+    assert!(tags.iter().any(|t| t == "status:inferred") && tags.iter().any(|t| t == "unsure:yes"), "{tags:?}");
+    assert_eq!(prop(&s, &bed, "unsure"), "true");
+    // The door: found its wall (the bottom wall, 6" thick, its centreline at y = 3"), set in it
+    // along it, from the floor to 7'-0", jambs on the plan.
+    let (lo, hi) = body_ft(&s, &door);
+    assert!(near(hi[0] - lo[0], 3.0) && near((lo[1] + hi[1]) / 2.0, 0.25) && near(lo[2], 0.0) && near(hi[2], 7.0), "{lo:?} {hi:?}");
+    let door_e = entity(&s, &door).unwrap();
+    assert!(door_e.common.xdata.iter().any(|t| t.value.starts_with("opening:")), "{:?}", door_e.common.xdata);
+
+    // bim.element reads each like the builders' own.
+    for (h, trade) in [(&joist, "structure"), (&cab, "cabinets"), (&bed, "furniture"), (&door, "openings")] {
+        let el = s.execute("bim.element", &json!({"handle": h})).unwrap_or_else(|e| panic!("bim.element {h}: {e}"));
+        assert_eq!(el["trade"], trade, "{h}: {el}");
+    }
+    // Counted: the joist in the count index, the cabinet, bed and door in the BOM.
+    let c = s.execute("bim.count", &json!({"trade": "framing", "kind": "joist"})).expect("count");
+    assert_eq!(c["count"].as_u64(), Some(1), "{c}");
+    let bom = s.execute("bim.bom", &json!({})).expect("bom");
+    let lines = bom["lines"].as_array().cloned().unwrap_or_default();
+    let has = |h: &str| lines.iter().any(|l| l["elements"].as_array().is_some_and(|e| e.iter().any(|x| x == h)));
+    for h in [&cab, &bed, &door] {
+        assert!(has(h), "{h} in a BOM line: {}", Value::Array(lines.clone()));
+    }
+    // Clash detection tests them.
+    // Clash detection tests them: a unit placed through a wall clashes with it (furniture is the
+    // architecture's, as the builders' own: it never clashes with a wall).
+    let unit = s
+        .execute("element.add", &json!({"family": "equipment", "kind": "fan_coil", "level": "L1", "at": [12, 0.25], "unit": "ft", "bottom_ft": 2}))
+        .expect("unit");
+    let ch = unit["element"]["handle"].as_str().unwrap().to_string();
+    let clash = s.execute("bim.clash", &json!({})).expect("clash");
+    let hit = clash["clashes"].as_array().into_iter().flatten().any(|c| c.to_string().contains(&format!("\"{ch}\"")));
+    assert!(hit, "the unit through the wall clashes: {clash}");
+}
+
+#[test]
+fn every_build_keeps_what_was_placed_by_hand() {
+    let mut s = built();
+    let four = place_four(&mut s);
+    let listed = s.execute("override.list", &json!({"kind": "add"})).expect("list");
+    assert_eq!(listed["overrides"].as_array().map(Vec::len), Some(4), "{listed}");
+    let present = |s: &Session| -> usize {
+        let d = s.doc().unwrap();
+        d.model.iter().filter(|e| e.common.xdata.iter().any(|t| t.value == "hand:placed")).count()
+    };
+    for (cmd, p) in [
+        ("model.build", json!({"force": true})),
+        ("model.build", json!({"parts": ["walls"]})),
+        ("model.build", json!({"parts": ["ceiling"]})),
+        ("bim.atoms.build", json!({"trades": ["framing"]})),
+        ("bim.atoms.build", json!({})),
+        ("model.build", json!({"force": true})),
+    ] {
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+        assert_eq!(present(&s), 4, "after {cmd} {p}");
+    }
+    // The same four (by their placement), still where they were placed.
+    let l = s.execute("element.list", &json!({})).expect("list");
+    assert_eq!(l["total"].as_u64(), Some(4), "{l}");
+    let fams: Vec<&str> = l["elements"].as_array().unwrap().iter().filter_map(|e| e["family"].as_str()).collect();
+    for f in ["joist", "base_cabinet", "bed", "door"] {
+        assert!(fams.contains(&f), "{f}: {l}");
+    }
+    let _ = four;
+    let joist = l["elements"].as_array().unwrap().iter().find(|e| e["family"] == "joist").unwrap()["handle"].as_str().unwrap().to_string();
+    let (lo, hi) = body_ft(&s, &joist);
+    assert!(near(lo[0], 0.0) && near(hi[0], 14.0) && near(lo[2], 9.0 + 1.0 / 12.0), "{lo:?} {hi:?}");
+}
+
+#[test]
+fn a_placed_element_is_edited_moved_and_deleted_and_the_rebuild_follows() {
+    let mut s = built();
+    let [joist, cab, bed, _door] = place_four(&mut s);
+    // Edit: the joist is a 2x12 of another type; a property added by bim.props.set stays.
+    s.execute("bim.props.set", &json!({"handle": joist, "key": "grade", "value": "No. 2"})).expect("props.set");
+    let e = s
+        .execute("element.edit", &json!({"handle": joist, "size": "2x12", "type": "2x12 SPF joist", "properties": {"material": "SPF"}}))
+        .expect("edit");
+    assert_eq!(e["element"]["size"], "2x12", "{e}");
+    let (lo, hi) = body_ft(&s, &joist);
+    assert!(near(hi[2] - lo[2], 11.25 / 12.0) && near(lo[2], 9.0 + 1.0 / 12.0), "{lo:?} {hi:?}");
+    assert_eq!(prop(&s, &joist, "material"), "SPF");
+    assert_eq!(prop(&s, &joist, "grade"), "No. 2", "a property set since stays");
+    // Move: the bed 2 ft east and turned back.
+    s.execute("element.move", &json!({"handle": bed, "delta_ft": [2, 0], "rotate_deg": -90})).expect("move");
+    let (lo, hi) = body_ft(&s, &bed);
+    assert!(near((lo[0] + hi[0]) / 2.0, 12.0) && near(hi[0] - lo[0], 60.0 / 12.0), "{lo:?} {hi:?}");
+    // Delete: the cabinet run, its override with it.
+    let d = s.execute("element.delete", &json!({"handle": cab})).expect("delete");
+    assert_eq!(d["overrides_removed"], json!(1), "{d}");
+    assert!(entity(&s, &cab).is_none());
+    // The rebuild keeps the edit and the move and doesn't bring the cabinet back.
+    s.execute("model.build", &json!({"force": true})).expect("rebuild");
+    let l = s.execute("element.list", &json!({})).expect("list");
+    assert_eq!(l["total"].as_u64(), Some(3), "{l}");
+    let els = l["elements"].as_array().unwrap();
+    let j = els.iter().find(|e| e["family"] == "joist").unwrap();
+    assert_eq!(j["size"], "2x12", "{j}");
+    let b = els.iter().find(|e| e["family"] == "bed").unwrap();
+    let (lo, hi) = body_ft(&s, b["handle"].as_str().unwrap());
+    assert!(near((lo[0] + hi[0]) / 2.0, 12.0), "{lo:?} {hi:?}");
+    // Undo takes back the last placement.
+    let n = s.execute("element.list", &json!({})).unwrap()["total"].as_u64();
+    s.execute("element.add", &json!({"family": "chair", "level": "L1", "at": [30, 5], "unit": "ft"})).expect("chair");
+    s.execute("undo", &json!({})).expect("undo");
+    assert_eq!(s.execute("element.list", &json!({})).unwrap()["total"].as_u64(), n);
+}
+
+#[test]
+fn a_generated_element_is_moved_and_deleted_by_an_override_kept_through_rebuilds() {
+    let mut s = built();
+    let d = s.doc().unwrap();
+    let wall = d.model.iter().find(|e| made_as(e).as_deref() == Some("wall")).map(|e| e.handle.hex()).expect("a built wall");
+    let r = s.execute("element.delete", &json!({"handle": wall, "by": "agent"})).expect("delete generated");
+    assert_eq!(r["override"]["kind"], "delete", "{r}");
+    s.execute("model.build", &json!({"force": true})).expect("rebuild");
+    let l = s.execute("override.list", &json!({"kind": "delete"})).expect("list");
+    assert_eq!(l["counts"]["active"].as_u64(), Some(1), "{l}");
+    // Edit of a generated element points to its own commands.
+    let d = s.doc().unwrap();
+    let other = d.model.iter().find(|e| made_as(e).as_deref() == Some("wall")).map(|e| e.handle.hex()).expect("a built wall");
+    let e = s.execute("element.edit", &json!({"handle": other, "size_in": [8, 0]})).unwrap_err().to_string();
+    assert!(e.contains("bim.props.set"), "{e}");
+}
+
+#[test]
+fn more_families_hosts_repeats_and_the_ar_export() {
+    let _g = serial();
+    let mut s = built();
+    // Five joists at 16 in, square to their run.
+    let r = s
+        .execute(
+            "element.add",
+            &json!({"family": "joist", "level": "L1", "start": [1, 1], "end": [1, 9], "unit": "ft", "repeat": {"count": 5, "spacing_in": 16}}),
+        )
+        .expect("repeat");
+    assert_eq!(r["count"], json!(5), "{r}");
+    let last = r["elements"][4].as_str().unwrap().to_string();
+    let (lo, _) = body_ft(&s, &last);
+    assert!(near(lo[0], 1.0 - 4.0 * 16.0 / 12.0 - 0.75 / 12.0), "to the run's left (-x going +y): {lo:?}");
+    // A default joist: its top under the floor above (10 ft), a 2x10 by rule.
+    let (lo, hi) = body_ft(&s, r["elements"][0].as_str().unwrap());
+    assert!(near(hi[2], 10.0) && near(hi[2] - lo[2], 9.25 / 12.0), "{lo:?} {hi:?}");
+    assert_eq!(r["element"]["defaulted"], json!(["size", "height"]), "{r}");
+    // A wall cabinet against a wall named as its host, a column, a beam, a slab outline, a light in
+    // the ceiling, a window found in its wall and a family no rule lists.
+    let d = s.doc().unwrap();
+    let top_wall = d
+        .model
+        .iter()
+        .filter(|e| made_as(e).as_deref() == Some("wall"))
+        .find(|e| {
+            let b = cadaddy_engine::doc::entity_bounds(d, e, 0);
+            b.min.y > 9.0 * 12.0 && b.max.x < 20.5 * 12.0
+        })
+        .map(|e| e.handle.hex())
+        .expect("the first room's top wall");
+    let wc = s
+        .execute(
+            "element.add",
+            &json!({"family": "wall cabinet", "host": top_wall, "start": [4, 9.5], "end": [8, 9.5], "unit": "ft", "justify": "right"}),
+        )
+        .expect("wall cabinet");
+    assert_eq!(wc["element"]["level"], "L1", "the host's level: {wc}");
+    let (lo, hi) = body_ft(&s, wc["element"]["handle"].as_str().unwrap());
+    assert!(hi[1] <= 9.5 + 0.02 && near(hi[1] - lo[1], 1.0) && near(lo[2], 4.5), "against the wall's room face: {lo:?} {hi:?}");
+    let col = s.execute("element.add", &json!({"family": "post", "level": "L1", "at": [10, 2], "unit": "ft"})).expect("column");
+    let (lo, hi) = body_ft(&s, col["element"]["handle"].as_str().unwrap());
+    assert!(near(lo[2], 0.0) && near(hi[2], 10.0), "floor to the level above: {lo:?} {hi:?}");
+    s.execute("element.add", &json!({"family": "beam", "level": "L1", "start": [0, 7], "end": [20, 7], "unit": "ft", "size_in": [3.5, 11.875]}))
+        .expect("beam");
+    let slab = s
+        .execute(
+            "element.add",
+            &json!({"family": "slab", "level": "L1", "points": [[0, 0], [20, 0], [20, 10], [0, 10]], "unit": "ft", "size_in": [5]}),
+        )
+        .expect("slab");
+    assert_eq!(prop(&s, slab["element"]["handle"].as_str().unwrap(), "area_sf"), "200");
+    let lt = s
+        .execute("element.add", &json!({"family": "luminaire", "level": "L1", "at": [5, 5], "unit": "ft", "tag": "A1", "circuit": "LP-2"}))
+        .expect("light");
+    let (_, hi) = body_ft(&s, lt["element"]["handle"].as_str().unwrap());
+    assert!(near(hi[2], 9.0), "in the ceiling: {hi:?}");
+    let lh = lt["element"]["handle"].as_str().unwrap().to_string();
+    let el = s.execute("bim.element", &json!({"handle": lh})).expect("light element");
+    assert_eq!(el["trade"], "lights", "{el}");
+    let win = s.execute("element.add", &json!({"family": "window", "level": "L1", "at": [15, 10], "unit": "ft"})).expect("window");
+    let (lo, hi) = body_ft(&s, win["element"]["handle"].as_str().unwrap());
+    assert!(near(lo[2], 3.0) && near(hi[2], 7.0), "sill 3 ft, head 7 ft: {lo:?} {hi:?}");
+    let g = s
+        .execute("element.add", &json!({"family": "Planter Box", "level": "L1", "at": [25, 5], "unit": "ft", "size_in": [48, 24, 30]}))
+        .expect("generic");
+    assert_eq!(g["element"]["part"], "planter_box", "{g}");
+    // The AR export of the level carries the placed elements.
+    let dir = scratch("element-add-ar");
+    let ar = s
+        .execute("bim.export.ar", &json!({"level": "L1", "formats": ["glb"], "path": dir.join("l1").to_string_lossy(), "anchor": {"name": "origin", "at": [0, 0]}, "small": true}))
+        .unwrap_or_else(|e| panic!("ar: {e}"));
+    let kinds = ar["kinds"].to_string().to_ascii_lowercase();
+    for k in ["joist", "beam", "column", "luminaire", "casework", "window", "planter_box"] {
+        assert!(kinds.contains(k), "{k} in the AR export: {}", ar["kinds"]);
+    }
+}
+
+#[test]
+fn bad_input_is_refused_with_an_error() {
+    let mut s = built();
+    for p in [
+        json!({}),
+        json!({"family": "joist"}),
+        json!({"family": "joist", "level": "L9", "start": [0, 0], "end": [1, 0]}),
+        json!({"family": "joist", "level": "L1", "start": [0, 0], "end": [0, 0]}),
+        json!({"family": "joist", "level": "L1", "start": [0, 0]}),
+        json!({"family": "joist", "level": "L1", "start": [0, 0], "end": [1e300, 0]}),
+        json!({"family": "joist", "level": "L1", "start": [0, 0], "end": [10, 0], "size": "0x9"}),
+        json!({"family": "joist", "level": "L1", "start": [0, 0], "end": [10, 0], "size_in": [-1, 9]}),
+        json!({"family": "joist", "level": "L1", "start": [0, 0], "end": [10, 0], "bottom_ft": 1e9}),
+        json!({"family": "joist", "level": "L1", "start": [0, 0], "end": [10, 0], "bottom_ft": 1, "top_ft": 2}),
+        json!({"family": "joist", "level": "L1", "start": [0, 0], "end": [10, 0], "repeat": {"count": 1_000_000, "spacing_in": 16}}),
+        json!({"family": "duct", "level": "L1", "start": [0, 0], "end": [10, 0]}),
+        json!({"family": "bed", "level": "L1", "at": [1, 1], "made": "guessed"}),
+        json!({"family": "bed", "level": "L1", "at": [1, 1], "properties": {"x": {"nested": 1}}}),
+        json!({"family": "slab", "level": "L1", "points": [[0, 0], [10, 0], [20, 0]]}),
+        json!({"family": "door", "level": "L1", "at": [500, 500], "unit": "ft"}),
+        json!({"family": "bed", "level": "L1", "at": [1, 1], "host": "ZZZ"}),
+        json!({"family": "bed", "level": "L1", "at": [1, 1], "unit": "parsecs"}),
+        json!({"family": "column", "level": "L1", "at": [1, 1], "bottom_ft": 12}),
+    ] {
+        assert!(s.execute("element.add", &p).is_err(), "refused: {p}");
+    }
+    for (cmd, p) in [
+        ("element.edit", json!({})),
+        ("element.edit", json!({"handle": "FFFFFF"})),
+        ("element.move", json!({"handle": "FFFFFF", "delta_ft": [1, 1]})),
+        ("element.delete", json!({"handle": "nothex"})),
+        ("element.move", json!({"handle": "FFFFFF", "delta_ft": [1e308, 1]})),
+    ] {
+        assert!(s.execute(cmd, &p).is_err(), "{cmd} refused: {p}");
+    }
+}

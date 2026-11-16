@@ -98,6 +98,7 @@ low-level `execute` only when needed.
 | `rooms` | Plan rooms as 3D spaces: list rooms with area/volume/finishes, zoom to a room, build see-through volumes. |
 | `stairs` | Stairs and ramps: detect from plan, list with code checks (riser/tread sizes), confirm, then model.build builds them. |
 | `mep` | MEP review: list runs/fittings by system and level with confidence, edit size/height/system, mark reviewed, rebuild. |
+| `element` | Place ONE building element by hand where the sheets put it (any family: joist, beam, truss, column, wall, slab, door, window, cabinet run, bed, equipment, device, luminaire, or any other name) by a line, a point, an outline or a host wall/ceiling/floor, with its level, height, size, type, tag, properties and provenance; `edit`, `move`, `delete`, `list`. A normal model element kept through every rebuild (commands `element.add`, `element.edit`, `element.move`, `element.delete`, `element.list`). |
 | `callouts` | Cross-reference callouts read from the imported print set (section marks, elevation tags, detail bubbles, enlarged-plan boundaries, match lines, key plans): each with its sheet, kind, detail, target and whether it resolves or is broken; filter by `kind`, `status`, `level`, paged. |
 | `arch_read` | The architecture of the open job's prints: doors (mark, hand, swing rooms, card reader), windows, stair, elevator, rooms with finishes and plate colours, each with its source sheet and status (drawing, schedule, guess); `apply: true` merges it into the building spec. |
 | `finishes_takeoff` | The finish takeoff from a print set's DXF sheets (or the open print set's): per-trade totals first, then 50 lines a page with room, quantity, unit, with-waste, source sheet and status (drawing, schedule, rule, guess), roll-ups by unit type and what was read only in part; filters `level`, `room`, `unit_type`, `trade`. With no rooms or finish schedule read it says to run `arch_read` first. |
@@ -178,6 +179,32 @@ low-level `execute` only when needed.
 |:-----|:------------|
 | `answer_close_prompt` | Respond to a "save changes?" prompt (save, discard or cancel). |
 | `quit_app` | Quit the application. |
+
+### Completing the model by hand
+
+The builders lay out what the documents give them; where they miss an element or get one wrong,
+place it yourself with `element.add` (MCP `element`), one element of any family at a time:
+
+```json
+{"family": "joist", "level": "Level 2", "start": [0, 5], "end": [14, 5], "unit": "ft", "size": "2x10", "bottom_ft": 9.0833, "sheet": "SX-1"}
+{"family": "base_cabinet", "level": "Level 1", "start": [2, 0.5], "end": [5, 0.5], "unit": "ft", "justify": "left", "tag": "B36"}
+{"family": "bed", "level": "Level 1", "at": [10, 5], "unit": "ft", "rotation_deg": 90}
+{"family": "door", "level": "Level 1", "at": [8, 0.3], "unit": "ft", "size_in": [36, 84]}
+{"family": "joist", "level": "Level 2", "start": [1, 1], "end": [1, 15], "unit": "ft", "repeat": {"count": 20, "spacing_in": 16}}
+```
+
+Each family's shape, build part, layer, generic size and default height are rules data
+(`crates/engine/src/cmd/elementadd.json`), each with its basis; a value it filled in is listed in
+the result's `defaulted` and has the rule as its source. The element carries the same build tags
+and properties as its builder's own, so every view, the takeoff, the BOM, the count index,
+`bim.clash`, `bim.element`, IFC and the AR export read it. It is recorded as an `add` override:
+`model.build` (whole or by `parts`), `bim.atoms.build` and every other rebuild keep it, its later
+edits included. `element.edit` changes any value (the body is laid out again; properties set since
+with `bim.props.set` stay), `element.move` moves or turns it (or records a move override for a
+generated element), `element.delete` takes it out (or records a delete override for a generated
+element), `element.list` lists what was placed by hand. A door or window finds the wall it is in
+(or takes `host`); the wall is not cut for it. Ducts, pipes and terminals go in with `mep.add`,
+conduit with `conduit.route`.
 
 ## Long workflows: in the app, or for agents only
 

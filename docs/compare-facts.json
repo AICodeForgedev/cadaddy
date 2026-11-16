@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1290,
-    "count": 1290,
+    "callableAsJson": 1299,
+    "count": 1299,
     "ids": [
       "-attedit",
       "-block",
@@ -294,9 +294,13 @@
       "concrete.review",
       "concrete.set",
       "concrete.signoff",
+      "conduit.add_run",
       "conduit.read",
       "conduit.reroute",
+      "conduit.reroute_run",
       "conduit.route",
+      "conduit.run_edits",
+      "conduit.runs",
       "conduit.takeoff",
       "cone",
       "constraintbar",
@@ -440,6 +444,11 @@
       "dxfout",
       "dynmode",
       "eattext",
+      "element.add",
+      "element.delete",
+      "element.edit",
+      "element.list",
+      "element.move",
       "elev.read",
       "elevator.read",
       "ellipse",
@@ -1382,7 +1391,7 @@
   },
   "license": "FSL-1.1-ALv2",
   "mcp": {
-    "count": 56,
+    "count": 57,
     "tools": [
       "arch_read",
       "asbuilt",
@@ -1400,6 +1409,7 @@
       "cover",
       "drawing_query",
       "drawing_summary",
+      "element",
       "execute",
       "execute_many",
       "find_text",

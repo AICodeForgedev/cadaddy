@@ -3686,3 +3686,7 @@ menu	Modify	Ändra
 	Graphics: {adapter}	Grafik: {adapter}
 	Also available: {adapters}	Även tillgängligt: {adapters}
 	Door Hardware on the Latch Side	Dörrbeslag på låssidan
+	Reroute One Run	Dra om en sträcka
+	Add Conduit Run	Lägg till rörsträcka
+	Conduit Runs	Rörsträckor
+	Conduit Run Edits	Ändringar av rörsträckor

@@ -930,6 +930,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         let mut handles: Vec<Handle> = walls.iter().map(|w| w.handle).collect();
         handles.sort_by_key(|h| h.0);
         handles.dedup();
+        // A wall placed by hand stays as it was placed (Q6686).
+        handles.retain(|h| d.model.get(*h).is_some_and(|e| !super::overrides::hand_made(e)));
         for h in handles {
             match cut_out(d, h, &inside, tol, max_t) {
                 Trim::Removed => removed += 1,
@@ -944,7 +946,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             .model
             .iter()
             .take(MAX_ELEMENTS)
-            .filter(|e| matches!(wallgen::made_as(e).as_deref(), Some("door" | "window")))
+            .filter(|e| matches!(wallgen::made_as(e).as_deref(), Some("door" | "window")) && !super::overrides::hand_made(e))
             .filter(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&level.name)))
             .filter(|e| inside.contains(cadaddy_doc::entity_bounds(d, e, 0).center()))
             .map(|e| e.handle)
