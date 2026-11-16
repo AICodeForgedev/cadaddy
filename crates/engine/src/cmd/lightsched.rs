@@ -650,6 +650,27 @@ mod tests {
         page.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(title)).ok();
         let (types, _) = super::super::guided::fixture_schedule(&[("EL-9".to_string(), page)], &|_| true, &BTreeSet::new());
         assert!(types.is_empty(), "{types:#?}");
+        // Schedules side by side: a lighting schedule whose title has only notes under it reads
+        // none of the keyed table under the plumbing schedule's title beside it.
+        use cadaddy_mepfix::sheet_facts::TextItem;
+        let at = |v: &str, x: f64, y: f64, h: f64| TextItem { value: v.into(), at: cadaddy_geom::Vec2::new(x, y), height: h, rotation: 0.0 };
+        let mut texts = vec![
+            at("LIGHTING FIXTURE SCHEDULE", 15.423, 22.968, 0.25),
+            at("PLUMBING SCHEDULE", 25.835, 22.968, 0.25),
+            at("PROVIDE EVERY FIXTURE UNLESS NOTED OTHERWISE", 14.816, 22.562, 0.125),
+            at("NO SUBSTITUTIONS.", 12.584, 22.187, 0.125),
+            at("SEE ELECTRICAL SHEETS.", 9.365, 22.189, 0.094),
+        ];
+        for (v, x) in [("ID", 23.234), ("FIXTURE DESCRIPTION", 23.861), ("MANUFACTURER", 26.113), ("MODEL", 28.113), ("REMARKS", 30.112)] {
+            texts.push(at(v, x, 22.231, 0.125));
+        }
+        for (i, (mark, what)) in [("P-1", "WATER CLOSET"), ("P-2", "LAVATORY"), ("P-3", "MOP SINK")].iter().enumerate() {
+            let y = 21.62 - 0.3 * i as f64;
+            texts.extend([at(mark, 23.343, y, 0.094), at(what, 23.866, y, 0.094), at("MAKER THREE", 26.116, y, 0.094), at("WC-1", 28.116, y, 0.094)]);
+        }
+        let title = texts.first().cloned().unwrap_or_else(|| panic!("no title"));
+        let read = read_schedule(&texts, &[], &title, "A-9");
+        assert!(read.as_ref().is_none_or(|t| fixture_types(t, &BTreeSet::new()).0.is_empty()), "{read:#?}");
     }
 
     /// fix-fixture-schedule-id-header-staggered, the set's other revision (its geometry, every
