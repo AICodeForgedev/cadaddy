@@ -148,6 +148,9 @@ pub(crate) struct Rules {
     pub host_offset_source: String,
     /// How far from a host (feet) the object that tells it apart stands (the card reader at a door).
     pub host_reach_ft: f64,
+    /// How far outside its room's outline (feet) a host is still the room's (a wall device
+    /// stands in its wall).
+    pub host_room_margin_ft: f64,
     /// The most model elements read as hosts.
     pub max_hosts: usize,
     pub host_source: String,
