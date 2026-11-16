@@ -23,8 +23,24 @@
     }
     ],
   "unpowered_boxes": {
-    "roles": ["antenna"],
-    "source": "trade practice: a system's antenna box holds its antenna's mount and cable, low-voltage only; no branch circuit lands in it (the system's power is its head-end's, on its own circuit)"
+    "roles": ["antenna", "riser"],
+    "source": "trade practice: a system's antenna box holds its antenna's mount and cable, and its riser box the cable's pull point up the riser, low-voltage only; no branch circuit lands in either (the system's power is its head-end's, on its own circuit)"
+  },
+  "branch_circuits": {
+    "_about": "Which devices a circuit label printed by them may give a branch circuit (guided.rs device census, Q6732). A device of an `unpowered_kinds` kind (a word of it at a word's start) takes no branch circuit from a label beside it: the label is a power device's drawn near it, or another trade's mark. A lighting control takes the circuit of the luminaires it controls: the label read by it is kept only when a luminaire within `lighting_control_reach_h` label heights carries it, else the nearest such luminaire's circuit. The label read is kept beside the device with the rule.",
+    "unpowered_kinds": ["thermostat", "humidistat", "temperature sensor", "humidity sensor", "co2 sensor", "fire alarm", "smoke detector", "heat detector", "duct detector", "pull station", "manual station", "horn", "strobe", "monitor module", "relay module", "control module", "bda", "das", "antenna", "card reader", "keypad", "camera", "speaker", "intercom", "nurse call"],
+    "unpowered_source": "NEC 725, 760 and 800 (Class 2 control, fire alarm and communications circuits) and trade practice: a mechanical control, a fire alarm field device (on its loop or notification circuit), a radio-coverage box and a low-voltage device carry no branch circuit of the power system; a power label by one is a power device's beside it, another trade's mark is no circuit",
+    "lighting_control_kinds": ["occupancy sensor", "vacancy sensor", "daylight sensor", "photocell", "photo sensor", "power pack"],
+    "lighting_control_source": "trade practice (NEC 404 and the energy code's lighting controls): a lighting control is wired on the circuit of the luminaires it switches (its switch leg, the room's lighting circuit), not on the nearest receptacle's",
+    "lighting_control_reach_h": 60.0,
+    "fire_alarm_panel": {
+      "_about": "A fire alarm control panel no label gives a circuit takes the panel schedules' one circuit described as it (coderules.rs `fire_alarm_panel_circuit`): `marks` its type marks, `words` its type's words; a row's description names it by `row_words` (a phrase) with none of `row_not_words` (a word's start: a power supply, a damper, a booster). Only one panel and one row: anything else is left as read.",
+      "marks": ["FACP"],
+      "words": ["FIRE ALARM CONTROL PANEL", "FIRE ALARM PANEL", "FIRE ALARM CONTROL UNIT"],
+      "row_words": ["FACP", "FIRE ALARM", "F.A.C.P.", "FA PANEL"],
+      "row_not_words": ["DAMPER", "NAC", "POWER SUPPLY", "PS", "BOOSTER", "EXTENDER", "ANNUNCIATOR", "DOOR", "SMOKE", "HORN", "STROBE"],
+      "source": "NFPA 72 10.6.5.1 (a fire alarm system's primary power is a dedicated branch circuit, its breaker marked FIRE ALARM CIRCUIT): the panel schedule's row described as the fire alarm panel is its circuit"
+    }
   },
   "equipment_receptacle": {
     "_about": "A keynote that calls for a receptacle for a piece of equipment (`30A/2P RECEPTACLE FOR <unit>, SET HORIZONTALLY IN ITS SUB-BASE`): the receptacle at its marker takes the note's rating, poles, orientation and place, and it is that equipment's connection, its only one (keynotes.rs `equipment_receptacle`, the guided job's typical rooms). The equipment's names are the rules data's own (`equipment.room_unit_tags`, `equipment.typical_load_words` in wordrules.json).",

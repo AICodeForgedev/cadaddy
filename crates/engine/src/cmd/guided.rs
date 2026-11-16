@@ -4479,6 +4479,8 @@ fn device_census(
         out
     };
     let mut glyph_of: std::collections::HashMap<String, LabelledGlyph> = std::collections::HashMap::new();
+    // Each sheet's circuit lettering height (its labels' median): the reach of a lighting control.
+    let mut label_h: BTreeMap<String, f64> = BTreeMap::new();
     for (g, syms) in symbols.iter().enumerate() {
         if spans.get(g).is_some_and(|sp| ceiling_plans.contains(sp.sheet.split('/').next().unwrap_or(&sp.sheet))) {
             for (_, _, h, _) in syms {
@@ -4510,6 +4512,9 @@ fn device_census(
         }
         let circuits: Vec<&TextItem> = texts.get(g).into_iter().flatten().filter(|t| circuit_text(&t.value, &sheet_numbers)).collect();
         let sheet = spans.get(g).map_or_else(String::new, |sp| sp.sheet.clone());
+        if let Some(h) = median_height(&circuits) {
+            label_h.entry(sheet.clone()).or_insert(h);
+        }
         // The types this sheet's legends list, and their rows with the sheet each is on.
         let no_rows = BTreeMap::new();
         let (shared, shared_rows) = if electrical(&sheet) {
@@ -4945,6 +4950,16 @@ fn device_census(
                                 });
                             }
                         }
+                        // A device of another system (a mechanical control, a fire alarm device on a
+                        // power plan, a radio-coverage box) carries no branch circuit: a circuit
+                        // label read by it is a power device's beside it or another trade's mark
+                        // (`RG-1`, a grille's) (Q6732). On its fire alarm plan a fire alarm
+                        // device's label is its loop, and stays.
+                        if !fire_alarm_sheet && super::keynotes::unpowered_kind(&k) && !dv.circuit.trim().is_empty() {
+                            let rules = super::keynotes::branch_circuits();
+                            let why = format!("a {} carries no branch circuit ({})", k.replace('_', " "), rules.unpowered_source);
+                            uncircuit(&mut dv, &why);
+                        }
                         c.fates.push((h.0, MarkFate::object(&k, &format!("its mark {t} is a device type")).with_source(&dv.kind_source)));
                         c.placed.push(dv);
                         *c.by_type.entry(t).or_default() += 1;
@@ -5301,6 +5316,7 @@ fn device_census(
         *c.by_type.entry(dv.tag.clone()).or_default() += 1;
         c.placed.push(dv);
     }
+    lighting_controls_on_luminaire_circuits(&mut c.placed, &label_h);
     // Replicate devices on typical-floor sheets: a sheet covering levels [2,3,4] places its
     // devices on each of those levels (the primary is already placed; clone for the rest).
     let mut extras: Vec<super::readers::ReadDevice> = Vec::new();
@@ -5323,6 +5339,129 @@ fn device_census(
         c.placed.extend(extras);
     }
     c
+}
+
+/// The median height of `texts` (finite, positive), if any.
+fn median_height(texts: &[&cadaddy_mepfix::sheet_facts::TextItem]) -> Option<f64> {
+    let mut h: Vec<f64> = texts.iter().map(|t| t.height).filter(|h| h.is_finite() && *h > 0.0).collect();
+    h.sort_by(f64::total_cmp);
+    h.get(h.len() / 2).copied()
+}
+
+/// Takes the circuit label read by a device off it (it can't carry it): the label kept beside it
+/// (`circuit_read`) with why (`correction`), never changed silently.
+fn uncircuit(dv: &mut super::readers::ReadDevice, why: &str) {
+    let read = std::mem::take(&mut dv.circuit);
+    let read = read.trim();
+    dv.notes.retain(|(k, _)| k != "circuit_read" && k != "correction");
+    dv.notes.push(("circuit_read".into(), read.to_string()));
+    dv.notes.push(("correction".into(), format!("circuit {read} read by its symbol is not built: {why}")));
+}
+
+/// A circuit label without its switch leg (`L-1,a` → `L-1`).
+fn without_leg(label: &str) -> &str {
+    let t = label.trim();
+    match t.rsplit_once(',') {
+        Some((head, leg)) if leg.trim().len() == 1 && leg.trim().chars().all(|c| c.is_ascii_lowercase()) => head.trim(),
+        _ => t,
+    }
+}
+
+/// A circuit label's switch leg (`L-1,a` → `a`), if any.
+fn leg_of(label: &str) -> &str {
+    let t = label.trim();
+    let bare = without_leg(t);
+    t.get(bare.len()..).map_or("", |r| r.trim_start_matches([',', ' ']).trim())
+}
+
+/// Whether a read device is a luminaire.
+fn read_luminaire(dv: &super::readers::ReadDevice) -> bool {
+    dv.kind.contains("luminaire") || dv.ifc_class == "IfcLightFixture"
+}
+
+/// Each lighting control (an occupancy sensor) on the circuit of the luminaires it controls
+/// (Q6732; rules `branch_circuits`): the label read by it stands when a luminaire of its sheet and
+/// level within reach (`lighting_control_reach_h` of its sheet's circuit lettering heights)
+/// carries it; else it takes the nearest such luminaire's circuit (one on its switch leg first).
+/// With no luminaire near, a label another power device of its sheet carries (a receptacle's) is
+/// that device's, and is taken off. What it read is kept beside it, with why.
+fn lighting_controls_on_luminaire_circuits(placed: &mut [super::readers::ReadDevice], label_h: &BTreeMap<String, f64>) {
+    let rules = super::keynotes::branch_circuits();
+    let kind_of =
+        |dv: &super::readers::ReadDevice| if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.clone() };
+    let controls: Vec<usize> =
+        (0..placed.len()).filter(|i| placed.get(*i).is_some_and(|dv| super::keynotes::lighting_control_kind(&kind_of(dv)))).collect();
+    if controls.is_empty() {
+        return;
+    }
+    // The luminaires with a circuit: sheet, level, where, circuit, leg.
+    let lights: Vec<(String, String, cadaddy_geom::Vec2, String, String)> = placed
+        .iter()
+        .filter(|dv| read_luminaire(dv) && !without_leg(&dv.circuit).is_empty())
+        .map(|dv| {
+            let leg = if dv.leg.is_empty() { leg_of(&dv.circuit).to_string() } else { dv.leg.clone() };
+            (dv.sheet.clone(), dv.level.clone(), cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]), without_leg(&dv.circuit).to_string(), leg)
+        })
+        .collect();
+    // The other power devices' circuits on each sheet (a receptacle's label).
+    let power: BTreeSet<(String, String)> = placed
+        .iter()
+        .filter(|dv| !read_luminaire(dv) && !super::keynotes::lighting_control_kind(&kind_of(dv)) && !super::keynotes::unpowered_kind(&kind_of(dv)))
+        .map(|dv| (dv.sheet.clone(), without_leg(&dv.circuit).to_string()))
+        .filter(|(_, c)| !c.is_empty())
+        .collect();
+    let reach_h =
+        if rules.lighting_control_reach_h.is_finite() && rules.lighting_control_reach_h > 0.0 { rules.lighting_control_reach_h } else { 60.0 };
+    for i in controls {
+        let Some(dv) = placed.get_mut(i) else { continue };
+        let at = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
+        let reach = reach_h * label_h.get(&dv.sheet).copied().unwrap_or(DEFAULT_MARK_HEIGHT);
+        let mut near: Vec<&(String, String, cadaddy_geom::Vec2, String, String)> =
+            lights.iter().filter(|(sh, lv, p, _, _)| *sh == dv.sheet && *lv == dv.level && p.dist(at) <= reach).collect();
+        near.sort_by(|a, b| a.2.dist(at).total_cmp(&b.2.dist(at)));
+        let read = without_leg(&dv.circuit).to_string();
+        if !read.is_empty() && near.iter().any(|l| l.3 == read) {
+            continue;
+        }
+        let pick = near.iter().find(|l| !dv.leg.is_empty() && l.4 == dv.leg).or_else(|| near.first()).copied();
+        let kind = kind_of(dv).replace('_', " ");
+        match pick {
+            Some((_, _, p, circuit, _)) => {
+                let off = p.dist(at);
+                // The circuit is derived (a rule's, not a label's): its basis said with it.
+                dv.notes.retain(|(k, _)| k != "circuit_basis");
+                dv.notes.push((
+                    "circuit_basis".into(),
+                    format!(
+                        "derived: the circuit of the luminaires it controls, the nearest within reach ({off:.0} drawing units) on {circuit} ({})",
+                        rules.lighting_control_source
+                    ),
+                ));
+                if read.is_empty() {
+                    dv.circuit = circuit.clone();
+                } else {
+                    uncircuit(
+                        dv,
+                        &format!(
+                            "the {kind} is on the circuit of the luminaires it controls: the nearest luminaire within reach ({off:.0} drawing units) is on {circuit}, not on {read} ({})",
+                            rules.lighting_control_source
+                        ),
+                    );
+                    dv.circuit = circuit.clone();
+                }
+            }
+            None if !read.is_empty() && power.contains(&(dv.sheet.clone(), read.clone())) => {
+                uncircuit(
+                    dv,
+                    &format!(
+                        "the {kind} is on the circuit of the luminaires it controls, and {read} is another power device's beside it (no luminaire within reach carries it) ({})",
+                        rules.lighting_control_source
+                    ),
+                );
+            }
+            None => {}
+        }
+    }
 }
 
 /// The job's sheet map, read off the sheets it loaded: each sheet's own objects (its handles)
@@ -28857,6 +28996,13 @@ fn equipment_step_reading(
             rooms.push((c.name.clone(), c.level.clone(), o));
         }
     }
+    // A fire alarm control panel no label gave a circuit: the schedules' row described as it (Q6732).
+    let fa_panel = super::coderules::fire_alarm_panel_circuit(&mut sp);
+    if !fa_panel.is_empty() {
+        let line = format!("  fire alarm control panel's circuit from the panel schedules: {}", fa_panel.join("; "));
+        report_progress(s, json!({"step": "code places"}), &line);
+        s.echo(line);
+    }
     // A receptacle a panel schedule calls for in a code place, no plan draws: built.
     let (built_silent, no_room_silent) = super::coderules::silent_place_receptacles(&mut sp, &rooms);
     if !built_silent.is_empty() {
@@ -39695,6 +39841,76 @@ mod tests {
             why("QE-0", "UGE")
         );
         assert_eq!(objects("QE-1"), vec!["S".to_string()]);
+    }
+
+    /// A circuit label is taken only by a device of the power system its form allows (Q6732): a
+    /// TV outlet 6 in from a receptacle's label, a thermostat 12 in from a grille's mark `RG-1`
+    /// (a mechanical mark is no circuit), a fire alarm device on a power plan by a receptacle's
+    /// label, and an occupancy sensor between a receptacle (`P-2`, 3 ft) and a luminaire on `L-1`
+    /// (8 ft): the sensor takes the luminaire's circuit, the others none, each label read kept
+    /// beside it with why.
+    #[test]
+    fn a_circuit_label_goes_only_to_a_device_of_the_power_system() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [{"number": "E-31", "sheet_type": "plan"}]}));
+        job.sheets_loaded = true;
+        job.luminaire_types = vec!["H".into()];
+        // Lettering 4 high, a foot about 6 units.
+        let texts: Vec<(&str, f64, f64, f64)> = vec![
+            ("P-9", 96.0, 506.0, 4.0),
+            ("RG-1", 406.0, 500.0, 4.0),
+            ("P-2", 716.0, 506.0, 4.0),
+            ("H", 650.0, 507.0, 4.0),
+            ("P-5", 1006.0, 500.0, 4.0),
+        ];
+        let syms: Vec<(&str, f64, f64)> = vec![
+            ("P-9", 100.0, 500.0),
+            ("TV", 103.0, 500.0),
+            ("T", 400.0, 500.0),
+            ("OS", 700.0, 500.0),
+            ("P-2", 718.0, 500.0),
+            ("L-1", 652.0, 500.0),
+            ("FA", 1000.0, 500.0),
+        ];
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        add_sheet(&mut s, &texts, &syms);
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: "E-31".into(), lo, hi });
+        job.sheet_regions.push(SheetRegion {
+            number: "E-31".into(),
+            level: "1".into(),
+            discipline: "E".into(),
+            kind: "plan".into(),
+            rect: [0.0, 0.0, 2000.0, 1000.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        });
+        let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+        let circuit = |tag: &str| job.devices.iter().find(|d| d.tag == tag).map(|d| d.circuit.clone());
+        let got: Vec<(&str, Option<String>)> = ["TV", "T", "FA", "OS", "H"].iter().map(|t| (*t, circuit(t))).collect();
+        let want: Vec<(&str, Option<String>)> = vec![
+            ("TV", Some(String::new())),
+            ("T", Some(String::new())),
+            ("FA", Some(String::new())),
+            ("OS", Some("L-1".into())),
+            ("H", Some("L-1".into())),
+        ];
+        assert_eq!(got, want, "{:?}\n{r:#}", job.devices);
+        // The power devices keep their own labels.
+        let recs: BTreeSet<String> = job.devices.iter().filter(|d| d.tag != "H").map(|d| d.circuit.clone()).collect();
+        assert!(recs.contains("P-9") && recs.contains("P-2"), "{:?}", job.devices);
+        // What each read and why it is not its circuit, beside it.
+        let note = |tag: &str, key: &str| {
+            job.devices.iter().find(|d| d.tag == tag).and_then(|d| d.notes.iter().find(|(k, _)| k == key)).map(|(_, v)| v.clone()).unwrap_or_default()
+        };
+        assert_eq!(note("FA", "circuit_read"), "P-5", "{:?}", job.devices);
+        assert_eq!(note("OS", "circuit_read"), "P-2", "{:?}", job.devices);
+        assert!(note("FA", "correction").contains("no branch circuit"), "{}", note("FA", "correction"));
+        assert!(note("OS", "correction").contains("luminaire"), "{}", note("OS", "correction"));
     }
 
     /// A low-voltage outlet and the receptacle beside it are two elements (Q6258): the import made
