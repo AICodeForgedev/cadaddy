@@ -136,9 +136,19 @@ fn systems_draws_ducts_mains_feeders_and_all_equipment_never_branch_work() {
     // The ghost shell: floors and the exterior walls, no interior walls, doors or rooms.
     assert!(has(&ls, |l| l == "floor"));
     assert!(has(&ls, |l| l == "wall A-WALL-EXTR"), "the exterior walls");
-    for not in ["wall A-WALL", "door", "window", "room", "ceiling", "column", "stair", "casework", "furniture", "device", "light"] {
+    for not in ["wall A-WALL", "door", "window", "room", "ceiling", "stair", "furniture", "device", "light"] {
         assert!(!has(&ls, |l| l == not), "{not} in the Systems view");
     }
+    // Structure is a system (Q6689): the columns draw; casework with its switch (on), furniture
+    // with its own (off until turned on).
+    assert!(has(&ls, |l| l == "column"), "the structural columns in the Systems view");
+    assert!(has(&ls, |l| l == "casework"), "casework under the cabinets switch");
+    view(&mut s, json!({"switches": {"structure": false, "cabinets": false}}));
+    let off = labels(&shown(&s));
+    assert!(!has(&off, |l| l == "column" || l == "casework"), "the structure and cabinets switches hide them");
+    view(&mut s, json!({"switches": {"structure": true, "cabinets": true, "furniture": true}}));
+    assert!(has(&labels(&shown(&s)), |l| l == "furniture"), "furniture with its switch on");
+    view(&mut s, json!({"switches": {"furniture": false}}));
     // No branch conduit, its pieces, boxes, wire, devices, heads, terminals or small pipe.
     for not in ["atom:", "E-BRANCH", "terminal:", "CW  0.75", "SPRINKLER BRANCH", "C-2  0.5"] {
         assert!(!has(&ls, |l| l.contains(not)), "{not} drawn at building scale");
