@@ -760,7 +760,7 @@ const MAX_MEMBERS: usize = 400_000;
 /// pieces are made.
 pub(crate) fn framing_members(d: &Drawing, sp: &BuildingSpec) -> Vec<Member> {
     let rules = Rules::of(d, sp);
-    let ctx = Ctx { upf: upf_of(sp), rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default() };
+    let ctx = Ctx { upf: upf_of(sp), rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default() };
     let mut batch = Batch::default();
     floors::lay_out(d, sp, &rules, &ctx, &mut batch, &|t: &str| t == "framing");
     let mut out = Vec::new();
@@ -802,6 +802,8 @@ pub(crate) struct Ctx {
     /// What the other trades set inside the walls (boxes, devices, equipment): the stud layout
     /// stands its studs beside them (Q6623).
     pub in_wall: InWallIndex,
+    /// The doors and windows: the stud layout frames each one's rough opening (Q6727).
+    pub units: InWallIndex,
 }
 
 /// A thing another trade sets in a wall: what it is, its body's points and its box.
@@ -811,6 +813,17 @@ pub(crate) struct InWall {
     pub pts: Vec<Vec3>,
     pub lo: Vec3,
     pub hi: Vec3,
+    /// A door's or window's frame line; none for other things.
+    pub line: Option<UnitLine>,
+}
+
+/// A door's or window's frame in plan: a point on its centreline, its direction along its wall
+/// (a unit vector) and half its depth across the wall (its casings').
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct UnitLine {
+    pub p: Vec2,
+    pub u: Vec2,
+    pub half: f64,
 }
 
 /// Most points of one in-wall thing's body looked at, and most things kept (hostile models).
@@ -919,7 +932,7 @@ fn in_wall_thing(e: &cadaddy_doc::Entity) -> Option<InWall> {
             pts.push(Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }));
         }
     }
-    Some(InWall { what, pts, lo, hi })
+    Some(InWall { what, pts, lo, hi, line: None })
 }
 
 /// A built room element.
@@ -941,6 +954,7 @@ impl Ctx {
         let mut rooms = Vec::new();
         let mut devices = Vec::new();
         let mut in_wall: Vec<(String, InWall)> = Vec::new();
+        let mut units: Vec<(String, InWall)> = Vec::new();
         for e in d.model.iter().filter(|e| super::wallgen::made_as(e).is_some()).take(MAX_ELEMENTS) {
             let part = super::wallgen::made_as(e).unwrap_or_default();
             let level = super::bspec::made_level(e).unwrap_or_default();
@@ -951,6 +965,13 @@ impl Ctx {
                 && let Some(it) = in_wall_thing(e)
             {
                 in_wall.push((level.clone(), it));
+            }
+            if framing
+                && matches!(part.as_str(), "door" | "window")
+                && units.len() < MAX_IN_WALL
+                && let Some(u) = walls::unit_of(e, &part)
+            {
+                units.push((level.clone(), u));
             }
             match part.as_str() {
                 "room" => {
@@ -989,7 +1010,8 @@ impl Ctx {
             }
         }
         let in_wall = InWallIndex::new(in_wall, upf);
-        Ctx { upf, rooms, devices, in_wall }
+        let units = InWallIndex::new(units, upf);
+        Ctx { upf, rooms, devices, in_wall, units }
     }
 
     /// The room of a level a plan point is in.

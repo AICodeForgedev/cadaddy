@@ -124,6 +124,11 @@ pub(crate) struct Drawn {
     pub counter_depth_in: Option<[f64; 2]>,
     /// The basin is always drawn in a counter (a kitchen sink): none round it, no basin.
     pub counter_required: bool,
+    /// The outline may be left open where other lines close it (an accessible tub's seat, its
+    /// apron or the alcove's wall drawn apart from it, Q6721): drawn with curves (its rounded
+    /// corners: no plain box such as a counter's) and along more than this share of its box's
+    /// sides. Never where a closed outline of the size overlaps it (the same fixture, drawn twice).
+    pub open_drawn_min: Option<f64>,
     /// A weaker likeness (a water closet's bowl with no tank drawn, a basin in no counter): taken
     /// only by the fixtures no stronger one is near.
     pub weak: bool,
@@ -167,6 +172,9 @@ struct Outline {
     closed: bool,
     /// Open along one of its own sides (both ends on one edge of its box).
     open_side: bool,
+    /// How much of its box's sides its line runs along (its length over the box's perimeter):
+    /// 1 for a closed outline, about a half for an outline left open at a corner.
+    drawn_share: f64,
     /// Drawn with curves: a circle or ellipse, an arc in it, or many short edges.
     rounded: bool,
     circle: bool,
@@ -211,6 +219,16 @@ fn polyline_outline(handle: u64, pts: &[Vec2], closed: bool) -> Option<Outline> 
     };
     let last = pts.last().copied().unwrap_or(first);
     let open_side = !closed && pts.len() >= 4 && on_edge(first, last, 0.02 * w.max(h));
+    let length: f64 = pts.windows(2).filter_map(|s| Some(s.first()?.dist(*s.get(1)?))).sum::<f64>()
+        + if closed { first.dist(pts.last().copied().unwrap_or(first)) } else { 0.0 };
+    let perimeter = 2.0 * (w + h);
+    let drawn_share = if closed {
+        1.0
+    } else if perimeter > 0.0 && length.is_finite() {
+        (length / perimeter).min(1.0)
+    } else {
+        0.0
+    };
     let mut out = Outline {
         handle,
         lo,
@@ -220,6 +238,7 @@ fn polyline_outline(handle: u64, pts: &[Vec2], closed: bool) -> Option<Outline> 
         long: w.max(h),
         closed,
         open_side,
+        drawn_share,
         rounded: pts.len() >= ROUNDED_VERTICES,
         circle: false,
     };
@@ -271,6 +290,7 @@ fn outline_of(handle: u64, kind: &EntityKind, gap: f64) -> Option<Outline> {
                 long: 2.0 * c.radius,
                 closed: true,
                 open_side: false,
+                drawn_share: 1.0,
                 rounded: true,
                 circle: true,
             })
@@ -294,6 +314,7 @@ fn outline_of(handle: u64, kind: &EntityKind, gap: f64) -> Option<Outline> {
                 long: 2.0 * major,
                 closed: true,
                 open_side: false,
+                drawn_share: 1.0,
                 rounded: true,
                 circle: false,
             })
@@ -409,6 +430,14 @@ fn plan_outlines(d: &Drawing, spans: &[(u64, u64, String)], gap: f64, largest: f
     (out, sheets)
 }
 
+/// How much two outlines' boxes overlap: their common area over the smaller box's.
+fn overlap(a: &Outline, b: &Outline) -> f64 {
+    let w = (a.hi.x.min(b.hi.x) - a.lo.x.max(b.lo.x)).max(0.0);
+    let h = (a.hi.y.min(b.hi.y) - a.lo.y.max(b.lo.y)).max(0.0);
+    let small = a.area().min(b.area());
+    if small > 0.0 { w * h / small } else { 0.0 }
+}
+
 /// The drawn fixtures of the families wanted near `points` (model units), from `outlines`.
 fn symbols_near(rules: &Rules, outlines: &[Outline], grid: &Grid, wanted: &BTreeSet<usize>, points: &[Vec2], inch: f64) -> Vec<Symbol> {
     let reach = rules.reach_ft * 12.0 * inch;
@@ -476,7 +505,15 @@ fn symbols_near(rules: &Rules, outlines: &[Outline], grid: &Grid, wanted: &BTree
                     continue;
                 }
                 if let Some(part) = alt.part {
-                    let shut = o.closed || (alt.basin && o.open_side);
+                    let left_open = |min: f64| {
+                        o.rounded
+                            && o.drawn_share > min
+                            // A closed outline of the size over it: that one is the fixture.
+                            && !grid.near(o.lo, o.hi, 0.0).into_iter().filter_map(|j| outlines.get(j)).any(|x| {
+                                x.closed && x.handle != o.handle && x.fits(&part, inch) && overlap(o, x) >= 0.5
+                            })
+                    };
+                    let shut = o.closed || (alt.basin && o.open_side) || alt.open_drawn_min.is_some_and(|m| !o.closed && left_open(m));
                     if !shut || (o.circle && !alt.basin) || (alt.rounded && !o.rounded) || !o.fits(&part, inch) {
                         continue;
                     }
@@ -910,6 +947,75 @@ mod tests {
             })
             .collect();
         add(d, EntityKind::LwPolyline(LwPolyline { vertices: v, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false }))
+    }
+
+    /// An accessible tub set into its alcove at the bath's end wall, drawn as an accessible tub
+    /// with its seat is (Q6721): its rounded basin's line runs from the top round the left end
+    /// and along the front, and stops part way up the right end (the seat and the wall close the
+    /// rest), with its front drawn as a strip of its own. 54 x 26 in, its lower left at `o`.
+    fn alcove_tub(d: &mut Drawing, o: [f64; 2]) -> u64 {
+        let pts = [
+            [9.0, 26.0],
+            [4.5, 26.0],
+            [2.0, 25.5],
+            [0.5, 24.0],
+            [0.0, 22.0],
+            [0.0, 4.0],
+            [0.5, 2.0],
+            [2.0, 0.5],
+            [4.0, 0.0],
+            [43.0, 0.0],
+            [47.0, 0.5],
+            [50.0, 2.0],
+            [52.6, 5.0],
+            [54.0, 8.0],
+        ];
+        let v: Vec<PolyVertex> = pts.iter().map(|p| PolyVertex::new(Vec2::new(o[0] + p[0], o[1] + p[1]))).collect();
+        let h = add(d, EntityKind::LwPolyline(LwPolyline { vertices: v, closed: false, const_width: 0.0, elevation: 0.0, plinegen: false }));
+        rect(d, o[0] - 3.0, o[1] - 3.0, o[0] + 57.0, o[1] - 1.0, false);
+        h
+    }
+
+    #[test]
+    fn an_accessible_tub_drawn_open_at_its_seat_takes_its_tag() {
+        let mut d = Drawing::default();
+        alcove_tub(&mut d, [0.0, 100.0]);
+        // Its tag a balloon out on the bath floor, 33 in in front of it.
+        let mut devs = vec![dev("T-3", 27.0, 80.0)];
+        let rep = fit_fixtures(&d, &spans_all(&d), &schedule(), &mut devs, 12.0, rules());
+        let at = devs.first().map(|d| d.at).unwrap_or_default();
+        assert!((at[0] - 27.0).abs() < 1.0 && (at[1] - 113.0).abs() < 1.0, "the tub in its alcove, not at its tag: {at:?} {rep:?}");
+        let f = rep.fits.first().expect("fit");
+        assert_eq!(f.provenance, "drawn");
+        assert!(f.basis.contains("left open where its seat"), "{}", f.basis);
+        // A closed tub outline in reach as well: the stronger likeness, taken first.
+        let mut both = Drawing::default();
+        alcove_tub(&mut both, [0.0, 100.0]);
+        rect(&mut both, 0.0, 0.0, 60.0, 32.0, true);
+        let mut devs = vec![dev("T-3", 27.0, 75.0)];
+        let _ = fit_fixtures(&both, &spans_all(&both), &schedule(), &mut devs, 12.0, rules());
+        let at = devs.first().map(|d| d.at).unwrap_or_default();
+        assert!((at[0] - 30.0).abs() < 1.0 && (at[1] - 16.0).abs() < 1.0, "the closed tub first: {at:?}");
+    }
+
+    /// The open likeness never makes a second tub of one drawn twice (a closed outline and an
+    /// open line over it), nor a tub of a counter's plain L of two edges.
+    #[test]
+    fn an_open_outline_over_a_closed_tub_or_a_counters_corner_is_no_tub() {
+        let mut d = Drawing::default();
+        rect(&mut d, 0.0, 0.0, 54.0, 26.0, true);
+        alcove_tub(&mut d, [0.0, 0.0]);
+        let mut devs = vec![dev("T-3", 27.0, 40.0), dev("T-3", 27.0, 50.0)];
+        let rep = fit_fixtures(&d, &spans_all(&d), &schedule(), &mut devs, 12.0, rules());
+        assert_eq!(rep.moved.get("tub"), Some(&1), "one tub drawn, one taken: {rep:?}");
+        assert_eq!(devs.get(1).map(|d| d.at), Some([27.0, 50.0]), "the second tag stays: {devs:?}");
+        // A counter's corner: its front and one end, plain (no rounded corners), tub-sized.
+        let mut c = Drawing::default();
+        let v: Vec<PolyVertex> = [[0.0, 26.0], [0.0, 0.0], [54.0, 0.0]].iter().map(|p| PolyVertex::new(Vec2::new(p[0], p[1]))).collect();
+        add(&mut c, EntityKind::LwPolyline(LwPolyline { vertices: v, closed: false, const_width: 0.0, elevation: 0.0, plinegen: false }));
+        let mut devs = vec![dev("T-3", 27.0, 40.0)];
+        let rep = fit_fixtures(&c, &spans_all(&c), &schedule(), &mut devs, 12.0, rules());
+        assert_eq!(rep.moved.get("tub"), None, "{rep:?}");
     }
 
     #[test]
