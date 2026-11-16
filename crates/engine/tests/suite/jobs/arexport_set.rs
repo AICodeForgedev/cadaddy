@@ -767,3 +767,175 @@ fn the_field_apps_fixture_comes_from_this_exporter() {
     copy(&d, &out, &index, None);
     copy(&d2, &out.with_file_name(format!("{}V2", out.file_name().unwrap().to_string_lossy())), &index2, Some(&changed));
 }
+
+/// Grids A and B (x 0 and 60 ft) and 1 and 2 (y 0 and 30 ft) on L1's plan, bubbled above and
+/// at the right (inside the level's region).
+fn l1_grids(s: &mut Session) {
+    if s.execute("layer.new", &json!({"name": "S-GRID", "current": true})).is_err() {
+        s.execute("layer.current", &json!({"name": "S-GRID"})).expect("layer");
+    }
+    let line = |s: &mut Session, a: [f64; 2], b: [f64; 2]| s.execute("line", &json!({"points": [a, b]})).expect("grid line");
+    for (x, label) in [(0.0, "A"), (720.0, "B")] {
+        line(s, [x, 392.0], [x, -30.0]);
+        s.execute("circle", &json!({"center": [x, 404.0], "radius": 12.0})).expect("bubble");
+        s.execute("text", &json!({"at": [x - 4.0, 400.0], "text": label, "height": 8})).expect("label");
+    }
+    for (y, label) in [(0.0, "1"), (360.0, "2")] {
+        line(s, [752.0, y], [-30.0, y]);
+        s.execute("circle", &json!({"center": [764.0, y], "radius": 12.0})).expect("bubble");
+        s.execute("text", &json!({"at": [760.0, y - 4.0], "text": label, "height": 8})).expect("label");
+    }
+}
+
+/// The building spec's own `ar_export` rules (the job's), over the shipped ones.
+fn job_ar_rules(s: &mut Session, rules: Value) {
+    let d = s.doc_mut().unwrap();
+    let mut spec: Value = serde_json::from_str(d.building_spec.as_deref().unwrap()).unwrap();
+    spec["ar_export"] = rules;
+    d.building_spec = Some(spec.to_string()).into();
+}
+
+/// A level's packages in the index (the Floor view's) and their sidecars' element ids.
+fn level_parts(d: &Path, level: &str) -> (Vec<String>, Vec<(BTreeSet<String>, Value)>) {
+    let index = read_json(&d.join("building.json"));
+    let names: Vec<String> = index["views"]["floor"]["by_level"][level].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let parts = names
+        .iter()
+        .map(|n| {
+            let (ids, _, side) = package(d, n);
+            (ids, side)
+        })
+        .collect();
+    (names, parts)
+}
+
+/// Q6714: a level package over the triangle cap is split into parts of the level (plan tiles),
+/// never leaving an element out: the parts together hold exactly the level's elements, each once.
+/// Every level package carries its alignment points (the level's room corners and grid
+/// intersections), and the caps can be raised, by the job's rules or by the call.
+#[test]
+fn a_level_over_the_cap_is_split_into_parts_and_keeps_every_element() {
+    let _g = serial();
+    let mut s = built();
+    l1_grids(&mut s);
+    // Under the shipped caps the small building's floor is one package.
+    let whole = dir("whole");
+    s.execute("bim.export.ar", &json!({"set": true, "dir": whole.to_string_lossy(), "formats": ["glb"]})).expect("whole");
+    let (names, parts) = level_parts(&whole, "L1");
+    assert_eq!(names, vec!["levels/L1".to_string()], "one package for the floor under the caps");
+    let (all, side) = parts[0].clone();
+    let tris = side["counts"]["triangles"].as_u64().unwrap();
+    assert!(all.len() > 20 && tris > 1_000, "{} elements, {tris} triangles", all.len());
+    assert!(side["dropped"]["over_caps"].as_object().unwrap().is_empty(), "{}", side["dropped"]);
+    let points = side["points"].as_array().unwrap().clone();
+    eprintln!("Q6714 L1: {} elements, {tris} triangles, {} alignment points, field_alignment {}", all.len(), points.len(), side["field_alignment"]);
+
+    // The job caps a package at a sixth of that floor: the floor is split, nothing is dropped.
+    let cap = tris / 6;
+    job_ar_rules(&mut s, json!({"caps": {"max_triangles": cap}}));
+    let split = dir("split");
+    s.execute("bim.export.ar", &json!({"set": true, "dir": split.to_string_lossy(), "formats": ["glb"]})).expect("split");
+    let (names, parts) = level_parts(&split, "L1");
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut held = 0usize;
+    let mut over = 0u64;
+    for (_, (ids, side)) in names.iter().zip(&parts) {
+        held += ids.len();
+        seen.extend(ids.iter().cloned());
+        over += side["dropped"]["over_caps"].as_object().unwrap().values().filter_map(Value::as_u64).sum::<u64>();
+    }
+    eprintln!(
+        "Q6714 L1 at a {cap}-triangle cap: {} packages {names:?}, {held} elements held ({} distinct) of {}, {over} left out over the caps",
+        names.len(),
+        seen.len(),
+        all.len()
+    );
+
+    // The call raises the cap over the job's.
+    let raised = dir("raised");
+    s.execute("bim.export.ar", &json!({"set": true, "dir": raised.to_string_lossy(), "formats": ["glb"], "max_triangles": tris * 10}))
+        .expect("raised");
+    let (raised_names, raised_parts) = level_parts(&raised, "L1");
+    let one = s
+        .execute(
+            "bim.export.ar",
+            &json!({"room": "102", "path": raised.join("r102").to_string_lossy(), "formats": ["glb"], "max_triangles": tris * 10}),
+        )
+        .expect("one room");
+    eprintln!("Q6714 raised to {}: {raised_names:?}; room 102 over_caps {}", tris * 10, one["dropped"]["over_caps"]);
+
+    // Its alignment points: the level's room corners and the grid intersections.
+    assert_eq!(side["field_alignment"], json!(true), "{side}");
+    let kinds: BTreeSet<&str> = points.iter().filter_map(|p| p["kind"].as_str()).collect();
+    assert_eq!(kinds, BTreeSet::from(["grid_intersection", "room_corner"]), "{points:?}");
+    let a1 = points.iter().find(|p| p["kind"] == "grid_intersection" && p["name"] == "A-1").unwrap_or_else(|| panic!("{points:?}"));
+    assert_eq!(a1["plan"], json!([0.0, 0.0]), "{a1}");
+    assert!(points.iter().all(|p| p["level"] == "L1"), "only L1's own points: {points:?}");
+    let (_, l2) = level_parts(&whole, "L2");
+    let l2_points = l2[0].1["points"].as_array().unwrap();
+    assert!(!l2_points.is_empty() && l2_points.iter().all(|p| p["kind"] == "room_corner" && p["level"] == "L2"), "{l2_points:?}");
+
+    // Split: every element in exactly one part, each part within the cap and aligned.
+    assert!(names.len() >= 2 && names.iter().all(|n| n.starts_with("levels/L1-part-")), "{names:?}");
+    for (n, (_, side)) in names.iter().zip(&parts) {
+        assert!(side["dropped"]["over_caps"].as_object().unwrap().is_empty(), "{n} dropped {}", side["dropped"]);
+        assert!(side["counts"]["triangles"].as_u64().unwrap() <= cap, "{n}: {}", side["counts"]);
+        assert!(!side["simplified"].as_str().unwrap().contains("left out"), "{n}: {}", side["simplified"]);
+        assert_eq!(side["field_alignment"], json!(true), "{n}");
+        assert!(side["points"].as_array().unwrap().iter().any(|p| p["kind"] == "grid_intersection"), "{n}: {}", side["points"]);
+        assert_eq!(side["package"]["part"]["of"], json!(names.len()), "{n}: {}", side["package"]);
+    }
+    assert_eq!(held, all.len(), "no element in two parts");
+    assert_eq!(seen, all, "the parts hold exactly the floor's elements");
+    let index = read_json(&split.join("building.json"));
+    // The room packages at that cap: simplified, never an element left out.
+    for r in index["room_packages"].as_array().unwrap() {
+        let n = r["name"].as_str().unwrap();
+        let (_, _, side) = package(&split, n);
+        assert!(side["dropped"]["over_caps"].as_object().unwrap().is_empty(), "{n} dropped {}", side["dropped"]);
+    }
+    let l1 = index["levels"].as_array().unwrap().iter().find(|l| l["name"] == "L1").unwrap();
+    assert_eq!(l1["packages"], json!(names), "{l1}");
+    assert_eq!(l1["package"], json!(names[0]), "{l1}");
+
+    // Raised: one package again, every element in it; a one-room export takes the raised cap too.
+    assert_eq!(raised_names, vec!["levels/L1".to_string()], "the raised cap holds the floor");
+    assert_eq!(raised_parts[0].0, all);
+    assert!(one["dropped"]["over_caps"].as_object().is_none_or(|m| m.is_empty()), "{}", one["dropped"]);
+}
+
+/// Q6714 at the shipped caps: a floor of 26,000 small parts (12 triangles each, over the 300,000
+/// triangle cap) is split into parts of the level holding every one of them.
+#[test]
+fn a_floor_over_the_shipped_cap_keeps_every_part() {
+    let _g = serial();
+    let mut s = built();
+    let first = s.doc().unwrap().handseed.max(0x100);
+    let n = 26_000usize;
+    for i in 0..n {
+        // A 2-inch cube (inches, 9 ft up), 200 across and 130 deep over the floor.
+        let (x, y) = (6.0 + (i % 200) as f64 * 3.5, 6.0 + (i / 200) as f64 * 2.6);
+        built_box(&mut s, "mep", &["system:CW", "kind:pipe", "part:segment"], [x, y, 100.0], [x + 2.0, y + 2.0, 102.0]);
+    }
+    let last = s.doc().unwrap().handseed;
+    let boxes: BTreeSet<String> = (first..last).map(|h| Handle(h).hex()).collect();
+    assert_eq!(boxes.len(), n);
+    let out = dir("shipped");
+    s.execute("bim.export.ar", &json!({"set": true, "dir": out.to_string_lossy(), "formats": ["glb"], "small": true})).expect("set");
+    let (names, parts) = level_parts(&out, "L1");
+    let mut held: BTreeMap<String, usize> = BTreeMap::new();
+    let mut over = 0u64;
+    for (_, (ids, side)) in names.iter().zip(&parts) {
+        for id in ids {
+            *held.entry(id.clone()).or_default() += 1;
+        }
+        over += side["dropped"]["over_caps"].as_object().unwrap().values().filter_map(Value::as_u64).sum::<u64>();
+        assert!(side["counts"]["triangles"].as_u64().unwrap() <= 300_000, "{}", side["counts"]);
+    }
+    let kept = boxes.iter().filter(|h| held.contains_key(*h)).count();
+    eprintln!("Q6714 shipped cap: {} packages, {kept} of {n} parts kept, {over} left out over the caps", names.len());
+    assert!(names.len() >= 2, "{names:?}");
+    assert_eq!(over, 0);
+    assert_eq!(kept, n, "every part is in the floor's packages");
+    assert!(held.values().all(|c| *c == 1), "each element in one part only");
+}
