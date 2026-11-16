@@ -86,15 +86,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "} → {element: {handle, family, part, kind, level, type, size_in, bottom_ft, top_ft, length_ft, override}, elements: [handle], count}: a normal model element, kept through every build (an add override, override.list)"
         )),
         CommandSpec::new(EDIT, "Edit", run_edit).params(concat!(
-            "{handle: hex (an element element.add placed), and any of element.add's values to change: type, kind, tag, size, size_in, start, end, points, at, rotation_deg, justify, bottom_ft, top_ft, elevation_ft, level, properties (null removes one), made, sheet, basis, unsure, note, unit}",
+            "{handle: hex (an element element.add placed), and any of element.add's values to change, type, kind, tag, size, size_in, start, end, points, at, rotation_deg, justify, bottom_ft, top_ft, elevation_ft, level, properties (null removes one), made, sheet, basis, unsure, note, by, unit}",
             " → {element}: laid out again from the changed values; its other properties stay"
         )),
         CommandSpec::new(MOVE, "Move", run_move).params(concat!(
-            "{handle: hex, delta_ft?: [dx, dy, dz?] (feet), to?: [x, y] (where its start or point goes; with unit), rotate_deg?: degrees (about its start or point), level?: name (onto another level, the same height over its floor)}",
+            "{handle: hex, delta_ft?: [dx, dy, dz?] (feet), to?: [x, y] (where its start or point goes; with unit), rotate_deg?: degrees (about its start or point), level?: name (onto another level, the same height over its floor), by?: user|agent (who a generated one's move override is recorded for; default the caller)}",
             " → {element}: an element element.add placed moves; a generated one is recorded as a move override (kept through rebuilds)"
         )),
         CommandSpec::new(DELETE, "Delete", run_delete).params(
-            "{handle: hex, note?: text} → {deleted, override?}: an element element.add placed is taken out (its add override with it); a generated one is recorded as a delete override (left out of every rebuild; override.revert puts it back)",
+            "{handle: hex, note?: text, by?: user|agent (who a generated one's delete override is recorded for; default the caller)} → {deleted, override?}: an element element.add placed is taken out (its add override with it); a generated one is recorded as a delete override (left out of every rebuild; override.revert puts it back)",
         ),
         CommandSpec::new(LIST, "Elements", run_list)
             .params(
