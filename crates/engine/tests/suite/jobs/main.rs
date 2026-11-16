@@ -89,6 +89,7 @@ mod parapetsteps;
 mod pdfocrjunk;
 mod pdfplans;
 mod perceive;
+mod piece_edits;
 mod piece_elevation;
 mod planview;
 mod progress_hotel;

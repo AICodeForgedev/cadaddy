@@ -33,6 +33,7 @@ use crate::{Result, Session};
 
 pub(crate) mod boxclear;
 pub(crate) mod build;
+pub(crate) mod follow;
 pub(crate) mod jboxaccess;
 pub(crate) mod splices;
 pub(crate) mod supports;
@@ -56,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{kind?: conduit|coupling|connector|elbow|bend|offset|strap|locknut|bushing|box|ring|cable|wire|breaker (a panel's, from its schedule row), a building piece (pour, rebar, mesh, tendon, anchor, chair, vapor_barrier, stud, track, plate, header, blocking, backing, sheathing, furring, joist, rim, truss, cmu, sheet, corner_bead, tape, compound, screws, batt, board, firestop, paint, flooring, base, tile, grid_main, grid_tee, wall_angle, frame, hardware_set, accessory, casework), a door or window, or a device kind (receptacle, switch, luminaire and the like), trade?: concrete|framing|drywall|insulation|firestopping|finishes|openings|specialties|masonry, item?: part of what it is bought as, size?: trade or conductor size (1\", #12, 4\" square, 5/8\", 3 5/8\"), type?: part of the type (EMT, NM 12/2, THHN, Type X), level?, room?, circuit?: panel and circuit (LP1-3), system?, made?: drawn|derived|inferred, group_by?: kind|item|size|type|level|room|circuit|system|trade|made, verify?: bool (recount every element and compare), refresh?: bool (rebuild the stored index from the elements)} → {count, length_ft, estimated (how many of them are on an estimated route), by_made: {drawn, derived, inferred} (each a total: what the documents draw, what was derived from a matching source, what a rule inferred), area_sf?, volume_cf?, volume_cy?, weight_lb?, pieces? (when an element stands for several: a box of screws, a run of chairs), rows?: [{value of the group_by dimension, count, length_ft, estimated, area_sf?, volume_cf?, volume_cy?, weight_lb?, pieces?}], from: index|recount, index_rows, ms, verify?: {count, length_ft, matches, recount_ms}}: counts of the built model's pieces from its stored index, no recompute")
             .noundo(),
         CommandSpec::new("bim.atoms.edit", "Edit Model Piece", run_edit)
-            .params("{handle, length_ft?: feet (a conduit stick, a cable, a wire: its new length), size?: text (trade size, conductor size), type?: text (material, cable type)} → {handle, kind, before: {size, type, length_ft}, after: {size, type, length_ft}, index: {rows, count}}: change one piece of a run; its 3D body and the model's count index follow"),
+            .params("{handle, length_ft?: feet (a conduit stick, a cable, a wire: its new length), size?: text (trade size, conductor size), type?: text (material, cable type)} → {handle, kind, before: {size, type, length_ft}, after: {size, type, length_ft}, bends?: {before, after} (a stick's bends: kept where they are, its last leg longer or shorter; a length that would cut a bend off is refused), index: {rows, count}}: change one piece of a run; its 3D body and the model's count index follow"),
         CommandSpec::new("bim.chain", "Walk the Feed", run_chain)
             .params("{handle, limit?: elements (2000)} → {from, breaker?: {handle, type, trip_a, poles, load, panel, source_row} (its circuit's breaker in the panel), path: [{handle, kind, item, size, circuit}], source: {handle, kind, tag}?, upstream: [{handle, tag}] (gear above the panel), circuit?: {system, name, source} (a fire alarm element's circuit), length_ft (raceway or cable on the path)}: from a device (or any piece) back to its panel through its box, raceway or cable, then up the feeders; a fire alarm device along its own circuit's cable to the power supply or control panel that circuit leaves, then up to the panel")
             .noundo(),
@@ -1619,6 +1620,15 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
     if uid.is_some_and(|u| u != st.uid) || std::sync::Arc::ptr_eq(before, &st.doc) || st.doc.model.unchanged_from(&before.model) {
         return;
     }
+    // A piece whose body the command moved, turned, scaled or stretched: its ends, length and
+    // height follow it (Q6723), before the index takes its length.
+    let edits = follow::followed_bodies(before, &st.doc);
+    if !edits.is_empty()
+        && let Ok(d) = s.doc_mut()
+    {
+        follow::write_followed(d, edits);
+    }
+    let Ok(st) = s.state() else { return };
     let (Some(old), Some(now)) = (before.embedded.get(INDEX_FILE), st.doc.embedded.get(INDEX_FILE)) else { return };
     if !std::sync::Arc::ptr_eq(old, now) {
         return;
@@ -2097,17 +2107,38 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(t) = &ty {
         ps2.set("type", Prop::new(t.clone(), user()));
     }
-    // A stick's body follows its new length (from its start, along it).
+    // A stick's body follows its new length: from its start, along its centreline, every bend
+    // kept where it is (its last leg longer or shorter); a cut that would take off a bend is
+    // refused (Q6723).
+    let mut bends: Option<(usize, usize)> = None;
     let new_mesh = match (&e.kind, length, old_key.kind.as_str()) {
-        (cadaddy_doc::EntityKind::Mesh(_), Some(l), "conduit") => build::stick_ends(&ps).map(|(a, b)| {
-            let dir = b - a;
-            let len = dir.len();
-            let b2 = if len > 1e-12 { a + dir * (l * upf / len) } else { b };
-            let dia = build::body_of(&ps);
-            let mut m = super::wallgen::empty_mesh();
-            build::tube(&mut m, a, b2, dia / 24.0 * upf, 8);
-            (m, b2)
-        }),
+        (cadaddy_doc::EntityKind::Mesh(m), Some(l), "conduit") => {
+            match follow::centreline(m).or_else(|| build::stick_ends(&ps).map(|(a, b)| vec![a, b])) {
+                Some(line) => {
+                    let line2 = follow::lengthened(&line, l * upf).map_err(|shortest| {
+                        bad(
+                            CMD,
+                            format!(
+                                "{} bends {} time(s) along its length and its last bend is {:.2} ft from its start: {l} ft would cut a bend off; give more than that, or change the run's route",
+                                h.hex(),
+                                follow::bends(&line),
+                                shortest / upf
+                            ),
+                        )
+                    })?;
+                    bends = Some((follow::bends(&line), follow::bends(&line2)));
+                    let r = build::body_of(&ps) / 24.0 * upf;
+                    let mut m2 = super::wallgen::empty_mesh();
+                    for w in line2.windows(2) {
+                        if let [a, b] = w {
+                            build::tube(&mut m2, *a, *b, r, build::SIDES);
+                        }
+                    }
+                    line2.last().copied().filter(|_| !m2.faces.is_empty()).map(|b2| (m2, b2))
+                }
+                None => None,
+            }
+        }
         _ => None,
     };
     if let Some((_, b2)) = &new_mesh {
@@ -2140,6 +2171,7 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
         "kind": old_key.kind,
         "before": before,
         "after": atom_view(&ps2),
+        "bends": bends.map(|(b, a)| json!({ "before": b, "after": a })),
         "index": { "rows": rows, "count": total },
     }))
 }

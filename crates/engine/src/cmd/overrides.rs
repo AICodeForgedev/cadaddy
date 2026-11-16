@@ -365,7 +365,8 @@ fn apply(d: &mut Drawing, o: &mut Override, h: Option<Handle>, touched: &mut Vec
         }
         Change::Move { delta } => {
             let (h, dl) = (h?, *delta);
-            let from = d.entity(h).and_then(|e| Some((super::bspec::made_level(e)?, super::relevel::span(e)?)));
+            let was = d.entity(h).map(|e| (**e).clone());
+            let from = was.as_ref().and_then(|e| Some((super::bspec::made_level(e)?, super::relevel::span(e)?)));
             d.modify_entity(h, |e| {
                 translated(e, dl);
                 e.common.xdata = overrides::mark(&e.common.xdata, id).into();
@@ -374,6 +375,10 @@ fn apply(d: &mut Drawing, o: &mut Override, h: Option<Handle>, touched: &mut Vec
             // Moved to another storey: filed under it (Q6491), after every build too.
             if let Some((from, z)) = from {
                 super::relevel::refile_moved(d, h, &from, z, dl[2]);
+            }
+            // A piece of a run: its ends and height where it now is (Q6723).
+            if let Some(was) = &was {
+                super::mepatoms::follow::follow_one(d, was, h);
             }
             touched.push(h);
             Some(h)
@@ -451,7 +456,8 @@ fn unapply(d: &mut Drawing, o: &Override, touched: &mut Vec<Handle>) -> Option<H
         Change::Move { delta } => {
             let h = marked(d, o)?;
             let back = [-delta[0], -delta[1], -delta[2]];
-            let from = d.entity(h).and_then(|e| Some((super::bspec::made_level(e)?, super::relevel::span(e)?)));
+            let was = d.entity(h).map(|e| (**e).clone());
+            let from = was.as_ref().and_then(|e| Some((super::bspec::made_level(e)?, super::relevel::span(e)?)));
             d.modify_entity(h, |e| {
                 translated(e, back);
                 e.common.xdata = overrides::unmark(&e.common.xdata, id).into();
@@ -459,6 +465,9 @@ fn unapply(d: &mut Drawing, o: &Override, touched: &mut Vec<Handle>) -> Option<H
             .ok()?;
             if let Some((from, z)) = from {
                 super::relevel::refile_moved(d, h, &from, z, back[2]);
+            }
+            if let Some(was) = &was {
+                super::mepatoms::follow::follow_one(d, was, h);
             }
             touched.push(h);
             Some(h)
