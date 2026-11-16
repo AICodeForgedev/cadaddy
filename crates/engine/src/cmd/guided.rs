@@ -24595,7 +24595,7 @@ fn dampers_step(
             })
             .collect()
     };
-    // The legends: each plan's own (taken first by [`dampers::meaning`]), then the mechanical
+    // The legends: each plan's own (taken first by [`dampers::meaning_in`]), then the mechanical
     // legend sheets', the other mechanical plans', then the electrical sheets' (a set printing the
     // mechanical abbreviations on an electrical sheet).
     let mut rows: Vec<dampers::LegendEntry> = Vec::new();
