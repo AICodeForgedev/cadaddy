@@ -2060,9 +2060,7 @@ pub fn paint_systems(
         // A system's colour is its own: an element on a layer the view ghosts (the trades'
         // structural members sit on the structure trade's layers, Q6689) shows plain in its
         // palette colour, never in the layer's ghost.
-        if material.is_none()
-            && matches!(paint, Paint::System(_) | Paint::Other)
-            && out.layer(&e.common.layer).is_some_and(|l| l.material.is_some())
+        if material.is_none() && matches!(paint, Paint::System(_) | Paint::Other) && out.layer(&e.common.layer).is_some_and(|l| l.material.is_some())
         {
             material = Some(cadaddy_doc::material::GLOBAL.to_string());
         }
