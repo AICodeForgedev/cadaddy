@@ -2437,7 +2437,14 @@ fn run_object(s: &mut Session, p: &Value) -> Result<Value> {
     // A model element of its kind (Q6696): casework or furniture, with the build tags and
     // properties its builder writes, kept through every build as a hand copy is.
     let sp = super::bspec::stored(s.doc()?).ok().flatten();
-    let o = super::furniture::HandObject { kind: &kind, tag: &tag, level: level.as_deref().unwrap_or(""), source: &source, min: [x0, y0, z0], max: [x1, y1, z1] };
+    let o = super::furniture::HandObject {
+        kind: &kind,
+        tag: &tag,
+        level: level.as_deref().unwrap_or(""),
+        source: &source,
+        min: [x0, y0, z0],
+        max: [x1, y1, z1],
+    };
     let d = s.doc_mut()?;
     let (layer, xdata) = super::furniture::hand_object_element(d, sp.as_ref(), &o, &x);
     let h = d.add(&Space::Model, Common { layer: layer.into(), xdata: xdata.into(), ..Common::default() }, EntityKind::Mesh(mesh))?;

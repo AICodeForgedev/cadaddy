@@ -165,7 +165,11 @@ fn box_mesh(lo: [f64; 3], hi: [f64; 3]) -> Mesh {
         v(lo[0], hi[1], hi[2]),
     ];
     let f = |a: [u32; 4]| MeshFace { v: a.to_vec(), hidden: 0 };
-    Mesh { vertices, faces: vec![f([0, 3, 2, 1]), f([4, 5, 6, 7]), f([0, 1, 5, 4]), f([1, 2, 6, 5]), f([2, 3, 7, 6]), f([3, 0, 4, 7])], ..Mesh::default() }
+    Mesh {
+        vertices,
+        faces: vec![f([0, 3, 2, 1]), f([4, 5, 6, 7]), f([0, 1, 5, 4]), f([1, 2, 6, 5]), f([2, 3, 7, 6]), f([3, 0, 4, 7])],
+        ..Mesh::default()
+    }
 }
 
 /// A layout object as an older CADaddy placed it: a bare box with its casework data.

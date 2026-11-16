@@ -1049,7 +1049,10 @@ pub(crate) fn object_part(kind: &str) -> &'static str {
     }
     let t = spaced(kind);
     let worded = |w: &String| !w.trim().is_empty() && t.contains(&spaced(w));
-    if r.furniture.kinds.iter().any(|k| k.kind.eq_ignore_ascii_case(kind)) || kind_named(r, kind).is_some() || r.layout_objects.furniture_words.iter().any(worded) {
+    if r.furniture.kinds.iter().any(|k| k.kind.eq_ignore_ascii_case(kind))
+        || kind_named(r, kind).is_some()
+        || r.layout_objects.furniture_words.iter().any(worded)
+    {
         FURNITURE_PART
     } else {
         CASEWORK_PART
