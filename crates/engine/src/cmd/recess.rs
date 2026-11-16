@@ -113,6 +113,14 @@ impl Cavities {
         }
     }
 
+    /// What wall `wall` holds by its type's framing, when its type gives framing (inches).
+    pub(crate) fn type_holds_in(&self, wall: Handle) -> Option<f64> {
+        match self.by_wall.get(&wall) {
+            Some(Holds::Studs { stud, near }) => Some(stud + near),
+            _ => None,
+        }
+    }
+
     /// Why a cabinet `depth_in` deep can't go into wall `wall` (`thick_in` thick as built): the
     /// wall holds less (none: it fits).
     pub(crate) fn too_deep(&self, wall: Handle, thick_in: f64, depth_in: f64) -> Option<String> {
@@ -200,6 +208,8 @@ mod tests {
         let mut c = Cavities::none();
         c.by_wall.insert(Handle(2), Holds::Studs { stud: 5.5, near: 0.625 });
         assert_eq!(c.fit(&e, Handle(2), 4.125, 4.0), Fit::InWall);
+        assert_eq!(c.type_holds_in(Handle(2)), Some(6.125));
+        assert_eq!(c.type_holds_in(Handle(1)), None);
         c.by_wall.insert(Handle(3), Holds::Studs { stud: 2.5, near: 0.5 });
         assert!(matches!(c.fit(&e, Handle(3), 8.0, 4.0), Fit::OnFace(_)), "2 1/2\" studs and a 1/2\" board can't take a 4\" can");
     }

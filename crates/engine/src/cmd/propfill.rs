@@ -3146,6 +3146,11 @@ fn put(store: &mut Props, key: &str, prop: Prop, filled: &mut BTreeMap<String, u
         if old.has_value() && !old.source.kind.is_assumed() && prop.source.kind.is_assumed() {
             return;
         }
+        // A value the build corrected for the field stays installed: the documents' value is
+        // its design value, kept beside it (Q6560: a recessed panel its wall can't hold).
+        if store.get(&format!("{}{key}", super::provenance::CORRECTION_PREFIX)).is_some_and(Prop::has_value) {
+            return;
+        }
     }
     if store.set(key, prop) {
         *filled.entry(key.to_string()).or_insert(0) += 1;
@@ -5023,6 +5028,29 @@ fn run_fill(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6560: a fill never takes back a value the build corrected for the field (a recessed
+    /// panel's mounting moved to the face): the schedule's value is its design value already.
+    #[test]
+    fn a_fill_keeps_a_value_corrected_for_the_field() {
+        let mut store = Props::default();
+        store.set("MOUNTING", Prop::new("recessed", Source::of(SourceKind::Print)));
+        let c = super::super::provenance::Correction {
+            key: "MOUNTING".into(),
+            design: "recessed".into(),
+            corrected: "surface".into(),
+            reason: "the wall can't hold it".into(),
+            rule: "E-RECESS-CAVITY".into(),
+        };
+        assert!(super::super::provenance::correct(&mut store, &c, Source::of(SourceKind::Print)));
+        let mut filled = BTreeMap::new();
+        put(&mut store, "mounting", Prop::new("flush", Source::from_doc(SourceKind::Schedule, "a panel schedule")), &mut filled);
+        assert_eq!(store.get("mounting").map(Prop::text).as_deref(), Some("surface"));
+        assert!(filled.is_empty());
+        // An uncorrected value takes the schedule's.
+        put(&mut store, "enclosure", Prop::new("NEMA 1", Source::from_doc(SourceKind::Schedule, "a panel schedule")), &mut filled);
+        assert_eq!(store.get("enclosure").map(Prop::text).as_deref(), Some("NEMA 1"));
+    }
 
     /// Q6321: the circuit an equipment record names, in each form a build writes it; a record
     /// naming none (an RFI, not named) gives none.

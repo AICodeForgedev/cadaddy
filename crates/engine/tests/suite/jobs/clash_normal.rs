@@ -241,6 +241,30 @@ fn a_can_standing_recessed_deeper_than_its_walls_studs_or_the_wall_is_a_clash() 
     assert!(of("LP1").is_none(), "the 4\" can is in its wall: {}", short(&r));
 }
 
+#[test]
+fn a_can_out_of_a_wall_built_thinner_than_its_type_names_the_wall() {
+    // The wall type's framing is 9 1/4" (it holds 9 3/4"), the wall built 7 1/4": an 8" can set
+    // in it comes out of the built far face, but its type would hold it.
+    let mut s = building(None, 4.0);
+    let mut spec = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+    spec["wall_types"][0]["assembly"]["layers"][1]["thickness_in"] = json!(9.25);
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    built_box(
+        &mut s,
+        "mep",
+        &["kind:equipment", "part:equipment:panel", "tag:LP4", "prop:MOUNTING=RECESSED"],
+        [-0.75, 200.0, 42.0],
+        [7.25, 220.0, 78.0],
+    );
+    let r = s.execute("bim.clash", &json!({})).unwrap();
+    let clashes = r["clashes"].as_array().cloned().unwrap_or_default();
+    let can = clashes
+        .iter()
+        .find(|c| has(c, "equipment", "wall") && c["message"].as_str().is_some_and(|m| m.contains("8\" deep")))
+        .unwrap_or_else(|| panic!("{}", short(&r)));
+    assert!(can["message"].as_str().unwrap_or_default().contains("built thinner than its type"), "{can}");
+}
+
 /// A box (inches) on L1 tagged as a build tags its elements: part, level, source, then `tags`.
 fn built_box(s: &mut Session, part: &str, tags: &[&str], lo: [f64; 3], hi: [f64; 3]) {
     let d = s.doc_mut().unwrap();

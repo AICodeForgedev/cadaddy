@@ -248,6 +248,18 @@ impl Ctx {
             return normal(Normal::Unit);
         }
         if says(&self.recessed_words) {
+            // Out of a wall built thinner than its type, whose framing holds it: the wall is what
+            // is wrong (its type's thickness would hold the can).
+            let by_type = self.cav.type_holds_in(wall.handle).filter(|h| (hi - lo) / self.inch <= h + 0.125);
+            if let Some(h) = by_type.filter(|_| pokes_far) {
+                return Some(Verdict::Conflict(format!(
+                    "recessed {}\" deep in a wall built {}\" thick, though its type's framing holds {}\": the wall is built thinner than its type ({})",
+                    r3((hi - lo) / self.inch),
+                    r3(wa.thick / self.inch),
+                    r3(h),
+                    crate::cmd::recess::RULE
+                )));
+            }
             if pokes_far {
                 return Some(Verdict::Conflict(format!(
                     "recessed {}\" deep in a {}\" wall, deeper than the wall: it comes out of the far face (a deeper wall or chase, or mounted on the face)",
