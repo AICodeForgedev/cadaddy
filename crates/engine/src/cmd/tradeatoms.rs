@@ -56,6 +56,7 @@ use crate::{Result, Session};
 
 mod docs;
 mod floors;
+mod layout;
 mod openings;
 mod rooms;
 mod walls;

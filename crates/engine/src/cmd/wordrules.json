@@ -2550,6 +2550,23 @@
     "SUBMITTAL"
    ]
   },
+  "framing.layout_member_kinds": {
+   "source": "(drafting convention: the heading of each table of a framing or engineered-lumber layout's material list names the kind of member its rows are, `I Joist (Flush)`, `LVL/LSL (Flush)`, `Blocking`, `Rim Board`, `Column`, `Hanger`; else a row's description does; the first pair whose word the heading has decides, so the narrower words come first; Q6688)",
+   "pairs": [["BLOCKING", "blocking"], ["BLOCK", "blocking"], ["RIM", "rim"], ["COLUMN", "column"], ["POST", "column"], ["HANGER", "hardware"], ["CONNECTOR", "hardware"], ["STRAP", "hardware"], ["FASTENER", "hardware"], ["JOIST", "joist"], ["TRUSS", "joist"], ["LVL", "beam"], ["LSL", "beam"], ["PSL", "beam"], ["GLULAM", "beam"], ["GLU-LAM", "beam"], ["BEAM", "beam"], ["HEADER", "beam"], ["GIRDER", "beam"]]
+  },
+  "framing.layout_table_columns": {
+   "source": "(drafting convention: the column headings of a framing or engineered-lumber layout's material list, each with the words a supplier heads it with; Q6688)",
+   "groups": [
+    {"value": "label", "words": ["LABEL", "MARK", "TAG", "ID", "SYMBOL"]},
+    {"value": "description", "words": ["DESCRIPTION", "PRODUCT", "MEMBER", "SERIES"]},
+    {"value": "width", "words": ["WIDTH", "WIDTH (IN)"]},
+    {"value": "depth", "words": ["DEPTH", "DEPTH (IN)"]},
+    {"value": "qty", "words": ["QTY", "QUANTITY", "COUNT"]},
+    {"value": "plies", "words": ["PLIES", "PLY"]},
+    {"value": "pcs", "words": ["PCS", "PIECES"]},
+    {"value": "length", "words": ["LENGTH", "LEN", "LENGTH (FT)"]}
+   ]
+  },
   "framing.layout_heading_words": {
    "source": "(drafting convention: the words of a joist or floor framing layout's heading that names the floor it is for, `2ND FLOOR FRAMING`, `LEVEL 3 JOIST LAYOUT`; Q6400)",
    "words": [

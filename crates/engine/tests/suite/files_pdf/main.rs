@@ -20,6 +20,7 @@ mod fpshopdrawings;
 mod job_sheets_out;
 mod jobmep;
 mod jobtailheld;
+mod joistlayout;
 mod jobunits;
 mod legendsheet;
 mod levelregions;
