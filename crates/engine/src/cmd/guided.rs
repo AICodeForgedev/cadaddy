@@ -8436,12 +8436,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             // (Its floor plan where one is titled so, not its finish or furniture plan.)
             let arch: Vec<&SheetRegion> =
                 job.sheet_regions.iter().filter(|r| r.kind == "plan" && r.not_built.is_empty() && r.discipline.eq_ignore_ascii_case("A")).collect();
-            // Each plan with whether it is titled as a floor plan and how many levels it draws.
-            let arch_plans: Vec<(String, [f64; 4], bool, usize)> = floor_plans_first(job, arch)
+            // Each plan with its place among its level's plans (titled as a floor plan, plainly,
+            // how many levels it draws): the one the draft read is the one built (Q6676).
+            let arch_plans: Vec<(String, [f64; 4], bool, bool, usize)> = floor_plans_first(job, arch)
                 .into_iter()
                 .map(|r| {
-                    let floor = cadaddy_mepfix::sheet_reader::names_floor_plan(&region_title(job, r));
-                    (r.level.clone(), r.plan_rect(), floor, r.all_levels().len().max(1))
+                    let (rect, floor, plain, levels) = plan_rank(job, r);
+                    (r.level.clone(), rect, floor, plain, levels)
                 })
                 .collect();
             if !arch_plans.is_empty()
@@ -8454,8 +8455,8 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 };
                 for level in &mut sp.levels {
                     let want = key(&level.name);
-                    let rects: Vec<([f64; 4], bool, usize)> =
-                        arch_plans.iter().filter(|(l, _, _, _)| !l.is_empty() && key(l) == want).map(|x| (x.1, x.2, x.3)).collect();
+                    let rects: Vec<([f64; 4], bool, bool, usize)> =
+                        arch_plans.iter().filter(|(l, ..)| !l.is_empty() && key(l) == want).map(|x| (x.1, x.2, x.3, x.4)).collect();
                     if let Some(r) = level_plan_rect(rects) {
                         progress_line(&format!("  level {}: region from its architectural plan {:?}", level.name, r.map(|v| v.round())));
                         level.region = Some(r);
@@ -34509,21 +34510,52 @@ fn region_title(job: &GuidedJob, r: &SheetRegion) -> String {
         .to_string()
 }
 
-/// A level's plan among its architectural plans `(rect, titled as a floor plan, levels it draws)`:
-/// one titled as its floor plan over its other plans, then one of this level alone over one that
-/// draws others too (one plan of an upper floor and a canopy is neither the floor's plan nor the
-/// roof plan), then the largest (a several-view sheet's floor plan, not its enlarged plans).
-/// Sheets come in at their plans' scales, so a 1/8" sheet is twice the size of a 1/4" one and its
-/// size alone says nothing of which plan is the level's (Q6396).
-fn level_plan_rect(mut rects: Vec<([f64; 4], bool, usize)>) -> Option<[f64; 4]> {
-    if rects.iter().any(|x| x.1) {
-        rects.retain(|x| x.1);
-    }
-    if let Some(fewest) = rects.iter().map(|x| x.2).min() {
-        rects.retain(|x| x.2 == fewest);
-    }
+/// A level's plan among its architectural plans `(rect, titled as a floor plan, its title names
+/// no part or other kind of plan, levels it draws)`: the index of the one [`level_plan_index`]
+/// takes, its rectangle.
+fn level_plan_rect(rects: Vec<([f64; 4], bool, bool, usize)>) -> Option<[f64; 4]> {
+    level_plan_index(&rects).and_then(|i| rects.get(i)).map(|x| x.0)
+}
+
+/// Which of a level's architectural plans `(rect, titled as a floor plan, its title names no part
+/// or other kind of plan, levels it draws)` is its floor plan: one titled as its floor plan over
+/// its other plans; then one whose title qualifies it as no part of the building or other kind of
+/// plan (`FIRST FLOOR PLAN` over `FIRST FLOOR PLAN - SHELL BUILDING AND SLAB`: rule data
+/// `sheets.part_floor_plan_title_words` and `sheets.not_floor_plan_title_words`, Q6676); then one
+/// of this level alone over one that draws others too (one plan of an upper floor and a canopy
+/// is neither the floor's plan nor the roof plan); then the largest (a several-view sheet's floor
+/// plan, not its enlarged plans); the first of plans alike. Sheets come in at their plans'
+/// scales, so a 1/8" sheet is twice the size of a 1/4" one and its size alone says nothing of
+/// which plan is the level's (Q6396). One choice for the level's draft (what its wall layers
+/// hold) and its region (what its walls are built from): two choices built one storey from one
+/// plan with the wall layers typed off another (Q6676).
+fn level_plan_index(rects: &[([f64; 4], bool, bool, usize)]) -> Option<usize> {
     let area = |a: &[f64; 4]| (a[2] - a[0]).abs() * (a[3] - a[1]).abs();
-    rects.into_iter().map(|x| x.0).max_by(|a, b| area(a).total_cmp(&area(b)))
+    let better = |a: &([f64; 4], bool, bool, usize), b: &([f64; 4], bool, bool, usize)| {
+        (a.1, a.2, std::cmp::Reverse(a.3)).cmp(&(b.1, b.2, std::cmp::Reverse(b.3))).then_with(|| area(&a.0).total_cmp(&area(&b.0))).is_gt()
+    };
+    let mut best: Option<usize> = None;
+    for (i, x) in rects.iter().enumerate() {
+        if best.and_then(|b| rects.get(b)).is_none_or(|b| better(x, b)) {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// Whether a plan's title names it no part of the building (its shell, its core, its slab) nor
+/// another kind of plan of the storey (a finish, furniture or code plan): rule data
+/// `sheets.part_floor_plan_title_words`, `sheets.not_floor_plan_title_words` (Q6676).
+fn plain_plan_title(title: &str) -> bool {
+    use cadaddy_mepfix::sheet_reader::title_names;
+    use cadaddy_mepfix::wordrules::words;
+    !title_names(title, words("sheets.part_floor_plan_title_words")) && !title_names(title, words("sheets.not_floor_plan_title_words"))
+}
+
+/// A plan region's place among its level's plans for [`level_plan_index`].
+fn plan_rank(job: &GuidedJob, r: &SheetRegion) -> ([f64; 4], bool, bool, usize) {
+    let title = region_title(job, r);
+    (r.plan_rect(), cadaddy_mepfix::sheet_reader::names_floor_plan(&title), plain_plan_title(&title), r.all_levels().len().max(1))
 }
 
 /// Each level's floor plans among `plans`: where a level has a plan titled as its floor plan, its
@@ -34887,8 +34919,17 @@ fn building_levels(job: &GuidedJob) -> Vec<Value> {
     };
     let mut plans = floor_plans_first(job, plans);
     plans.sort_by_key(|r| rank(&r.level));
-    // Dedup by canonical level name so aliases (R/RF/ROOF/T.O.) merge into one level.
-    plans.dedup_by(|a, b| level_name(&a.level).eq_ignore_ascii_case(&level_name(&b.level)));
+    // One plan per level, by canonical level name so aliases (R/RF/ROOF/T.O.) merge into one
+    // level: the one its region will be (Q6676), so the draft reads the plan the level is built
+    // from.
+    let mut chosen: Vec<&SheetRegion> = Vec::new();
+    for group in plans.chunk_by(|a, b| level_name(&a.level).eq_ignore_ascii_case(&level_name(&b.level))) {
+        let ranks: Vec<_> = group.iter().map(|r| plan_rank(job, r)).collect();
+        if let Some(r) = level_plan_index(&ranks).and_then(|i| group.get(i)) {
+            chosen.push(*r);
+        }
+    }
+    let plans = chosen;
     let index_levels: Vec<Value> = job.index.as_ref().and_then(|i| i.get("levels")).and_then(Value::as_array).cloned().unwrap_or_default();
     let read = |level: &str, key: &str| {
         index_levels
@@ -50872,11 +50913,11 @@ mod tests {
         let small = [0.0, 0.0, 1500.0, 1000.0];
         let big = [5000.0, 0.0, 8000.0, 2000.0];
         // The mezzanine: its floor plan (titled, one level) over the bigger two-level sheet.
-        assert_eq!(level_plan_rect(vec![(big, false, 2), (small, true, 1)]), Some(small));
+        assert_eq!(level_plan_rect(vec![(big, false, true, 2), (small, true, true, 1)]), Some(small));
         // The roof: its own roof plan over the two-level sheet, however big.
-        assert_eq!(level_plan_rect(vec![(big, false, 2), (small, false, 1)]), Some(small));
+        assert_eq!(level_plan_rect(vec![(big, false, true, 2), (small, false, true, 1)]), Some(small));
         // Plans alike: the largest (a several-view sheet's plan, not its enlarged plans).
-        assert_eq!(level_plan_rect(vec![(small, true, 1), (big, true, 1)]), Some(big));
+        assert_eq!(level_plan_rect(vec![(small, true, true, 1), (big, true, true, 1)]), Some(big));
         assert_eq!(level_plan_rect(Vec::new()), None);
     }
 
@@ -51140,6 +51181,46 @@ mod tests {
         assert_eq!(x0, [400.0, 600.0], "{levels:?}");
         let kept: Vec<&str> = floor_plans_first(&job, job.sheet_regions.iter().collect()).iter().map(|r| r.number.as_str()).collect();
         assert_eq!(kept, ["A-12", "A-21", "A-22"]);
+    }
+
+    /// Q6676: a storey printed twice as a floor plan (the shell building and its slab on one sheet,
+    /// the tenant's floor plan on the next) is drafted and built from one plan: its floor plan
+    /// with no part of the building in its title. The draft took the first plan of the level, the
+    /// level's region the largest: the wall layers were typed off the shell plan (no face pairs
+    /// on its wall layer, so every line of it a centreline wall) and built on the floor plan's
+    /// revision clouds and slab lines.
+    #[test]
+    fn a_storey_is_drafted_and_built_from_one_plan_its_floor_plan_not_its_shell_plan() {
+        let viewed = |number: &str, x: f64, w: f64, title: &str| {
+            let mut r = region(number, "1", "A", "plan", x);
+            r.view = Some(SheetView { title: title.into(), rect: [x + 5.0, 5.0, x + 5.0 + w, 75.0] });
+            r
+        };
+        // What the region step chooses among the level's architectural plans.
+        let region_of = |job: &GuidedJob| {
+            let arch: Vec<&SheetRegion> = job.sheet_regions.iter().filter(|r| r.discipline == "A").collect();
+            level_plan_rect(floor_plans_first(job, arch).into_iter().map(|r| plan_rank(job, r)).collect())
+        };
+        let drafted = |job: &GuidedJob| building_levels(job).first().and_then(|l| l["region"][0].as_f64());
+        for (shell_w, plan_w) in [(60.0, 90.0), (90.0, 60.0)] {
+            let mut job = GuidedJob::new("/tmp/prints", JobGoal::Bim);
+            job.sheet_regions = vec![
+                viewed("A-201", 0.0, shell_w, "First Floor Plan- Shell Bldg. and Interior Slab"),
+                viewed("A-204", 200.0, plan_w, "First Floor Plan"),
+                viewed("A-207", 400.0, 95.0, "First Floor Plan - Finishes"),
+            ];
+            assert_eq!(drafted(&job), Some(205.0), "drafted from the floor plan (shell {shell_w} wide, plan {plan_w})");
+            assert_eq!(region_of(&job).map(|r| r[0]), Some(205.0), "built from the same plan (shell {shell_w} wide, plan {plan_w})");
+        }
+        // A level whose one floor plan is the shell's is still built from it.
+        let mut job = GuidedJob::new("/tmp/prints", JobGoal::Bim);
+        job.sheet_regions = vec![viewed("A-201", 0.0, 60.0, "First Floor Plan- Shell Bldg. and Interior Slab")];
+        assert_eq!(drafted(&job), Some(5.0));
+        assert_eq!(region_of(&job).map(|r| r[0]), Some(5.0));
+        // Plans alike: the first, for the draft and the region both.
+        let mut job = GuidedJob::new("/tmp/prints", JobGoal::Bim);
+        job.sheet_regions = vec![viewed("A-201", 0.0, 60.0, "First Floor Plan"), viewed("A-202", 200.0, 60.0, "First Floor Plan")];
+        assert_eq!((drafted(&job), region_of(&job).map(|r| r[0])), (Some(5.0), Some(5.0)));
     }
 
     #[test]
