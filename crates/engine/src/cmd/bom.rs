@@ -1568,6 +1568,50 @@ fn built_model(s: &Session, lines: &mut Vec<Line>, pieces: &TradePieces) -> Resu
                 l.elements.clone_from(&hs);
             }
         }
+        // The built walls of a type no wall mark on their level names (Q6724: every model element
+        // on a line): measured from their meshes, by type and level.
+        let named: BTreeSet<(String, String)> = marked.iter().map(|(l, t)| (l.trim().to_ascii_lowercase(), t.trim().to_ascii_uppercase())).collect();
+        for (key, hs) in walls_of.iter().filter(|(k, _)| !named.contains(*k)) {
+            let (mut lf, mut area, mut level, mut ty) = (0.0f64, 0.0f64, String::new(), String::new());
+            for e in hs.iter().filter_map(|h| cadaddy_doc::Handle::parse_hex(h).and_then(|h| d.entity(h))) {
+                let EntityKind::Mesh(ref mesh) = e.kind else { continue };
+                let (height_ft, length_ft) = mesh_wall_dims(mesh, upf);
+                if length_ft.is_finite() && height_ft.is_finite() && length_ft > 0.0 && height_ft > 0.0 {
+                    lf += length_ft;
+                    area += length_ft * height_ft;
+                }
+                if level.is_empty() {
+                    level = super::bspec::made_level(e).unwrap_or_default();
+                    ty = super::bimlook::made_tag(e, "type").unwrap_or_default().trim().to_string();
+                }
+            }
+            if lf <= 0.0 {
+                continue;
+            }
+            let label = if key.1.is_empty() { "untyped".to_string() } else { ty };
+            let thick_in = sp.wall_types.iter().find(|t| t.name.eq_ignore_ascii_case(&label)).map_or(6.0, |t| t.thickness_in);
+            wall_lf_total += lf;
+            wall_area_total += area;
+            let rule = Some(format!("built walls of a type no wall mark on {level} names: from their meshes"));
+            for (item, unit, net) in [(format!("Wall {label}"), "lf", lf), (format!("Wall area {label}"), "sq ft", area)] {
+                add(
+                    lines,
+                    Line {
+                        trade: "general",
+                        category: "walls".into(),
+                        item,
+                        size: format!("{thick_in}\""),
+                        unit,
+                        net,
+                        status: "model",
+                        level: level.clone(),
+                        elements: hs.clone(),
+                        rule: rule.clone(),
+                        ..Line::default()
+                    },
+                );
+            }
+        }
     } else if has_any_built {
         // Derive wall LF and area from 3D mesh entities when the spec has no wall marks.
         // Group by (wall_type, level): sum LF and area from each mesh's bounding box.

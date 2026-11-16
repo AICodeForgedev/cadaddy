@@ -460,3 +460,39 @@ fn every_element_the_tree_counts_is_on_a_takeoff_and_bom_line() {
         assert!(in_bom(h), "{h} in a BOM line");
     }
 }
+
+#[test]
+fn built_walls_of_a_type_no_wall_mark_names_are_taken_off() {
+    // Q6724: the spec's wall marks name the partitions of L1; a wall of another type built there
+    // (a shaft wall placed by hand) was counted on no line: its length and its element nowhere.
+    let mut s = Session::empty();
+    s.open_drawing(Drawing::new_imperial(), "Sample Floor Plan", None);
+    let sp = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}],
+        "wall_types": [{"name": "Partition", "thickness_in": 6}, {"name": "Shaft", "thickness_in": 8}],
+        "walls": [{"level": "L1", "a": [0, 0], "b": [240, 0], "wall_type": "Partition"}],
+    });
+    s.execute("bspec.set", &json!({"replace": true, "spec": sp})).expect("spec");
+    let wall = |s: &mut Session, ty: &str, y: f64| {
+        let w = s
+            .execute("element.add", &json!({"family": "wall", "level": "L1", "start": [0, y], "end": [20, y], "unit": "ft", "type": ty}))
+            .expect("wall");
+        w["element"]["handle"].as_str().unwrap().to_string()
+    };
+    let partition = wall(&mut s, "Partition", 0.0);
+    let shaft = wall(&mut s, "Shaft", 12.0);
+    let (cat, on, takeoff) = tree_and_takeoff(&mut s);
+    assert_eq!(cat.get(&shaft).map(String::as_str), Some("Walls"));
+    for h in [&partition, &shaft] {
+        assert!(on.contains(h), "{h} on a takeoff line: {}", takeoff["csv"]);
+    }
+    let shaft_lf = takeoff["lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["unit"] == "lf" && l["elements"].as_array().is_some_and(|e| e.iter().any(|x| x == shaft.as_str())))
+        .expect("the shaft wall's line");
+    assert!((shaft_lf["qty"].as_f64().unwrap_or(0.0) - 20.0).abs() < 0.5, "{shaft_lf}");
+    assert!(shaft_lf["item"].as_str().unwrap_or_default().contains("Shaft"), "{shaft_lf}");
+}
