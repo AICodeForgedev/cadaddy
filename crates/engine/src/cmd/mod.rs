@@ -138,6 +138,7 @@ pub mod breakers;
 pub mod callouts;
 pub mod casework;
 pub(crate) mod caseworklights;
+pub(crate) mod circuitcell;
 pub(crate) mod circuitlinks;
 pub mod clashreport;
 pub mod cobie;

@@ -1923,6 +1923,9 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
     let heights = mount_heights(d, &marks);
     // The documents' panels: a circuit label naming another feeds from none (Q6319).
     let known_panels = super::breakers::documented_panels(sp);
+    // The schedules' names and the typical panels' copies, for a circuit printed as a whole
+    // schedule cell (Q6733).
+    let cells = super::circuitcell::Panels::of(sp);
     // What the validator reads the documents for: the same heights, the same order.
     let ask_kind = |t: &cadaddy_walk3d::tags::ElementTag| -> String {
         let own = t.kind.trim().replace(' ', "_");
@@ -2434,7 +2437,21 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
             if let Some(leg) = leg {
                 store.set("switch_leg", Prop::new(leg, printed()).with_note("the lower-case letter after its circuit: the switch that controls it"));
             }
-            store.set("circuit", Prop::new(c.clone(), printed()));
+            // A whole schedule cell (`U-101 13,15 (ROOM HEAT PUMP, 20 A 2 P)`): the schedule's
+            // circuit on its panel's schedule name, the rest in its own keys (Q6733).
+            let cell = super::circuitcell::read(&c, field(t, "panel").as_deref(), &cells).filter(super::circuitcell::Cell::says_more);
+            let c = match &cell {
+                Some(x) => {
+                    let label = x.circuit();
+                    store.set("circuit", Prop::new(label.clone(), printed()).with_note(&format!("read from the printed `{c}`")));
+                    put_cell_parts(&mut store, x, printed());
+                    label
+                }
+                None => {
+                    store.set("circuit", Prop::new(c.clone(), printed()));
+                    c
+                }
+            };
             match panel_of(&c) {
                 // A panel no schedule, one-line or riser has: the label as printed, fed from no
                 // panel (the design value kept beside), for review (`bim.breakers`).
@@ -3438,7 +3455,13 @@ pub(crate) fn circuit_links(
         // room it stands in, else the unit it was stamped into (an entry's receptacle on
         // the corridor's wall line is the unit's, on the unit's panel).
         let rooms = [store.get("room").filter(|r| r.has_value()).map(|r| r.text().trim().to_string()), stamped.map(str::to_string)];
-        let own = rooms.iter().flatten().map(|r| format!("{}-{}", p.trim(), r).to_ascii_uppercase()).find(|k| gear.contains_key(k));
+        // The typical copy its circuit cell named first (Q6733), while it is a copy of its panel.
+        let unit = store
+            .get(UNIT_PANEL)
+            .filter(|u| u.has_value())
+            .map(|u| u.text().trim().to_ascii_uppercase())
+            .filter(|u| u.starts_with(&format!("{}-", p.trim().to_ascii_uppercase())) && gear.contains_key(u));
+        let own = unit.or_else(|| rooms.iter().flatten().map(|r| format!("{}-{}", p.trim(), r).to_ascii_uppercase()).find(|k| gear.contains_key(k)));
         let key = own.unwrap_or_else(|| p.trim().to_ascii_uppercase());
         if let Some(gh) = gear.get(&key) {
             put(store, "fed_from_handle", Prop::new(gh.hex(), Source::computed()).with_note("the panel the circuit tag names"), tally);
@@ -4009,6 +4032,33 @@ fn made(e: &Entity, key: &str) -> Option<String> {
     super::bimlook::made_tag(e, key).map(str::to_string).filter(|v| !v.trim().is_empty())
 }
 
+/// The key a typical panel's copy a circuit cell names is kept under (`U-101` for a cell's
+/// `U-101 13,15`): the unit's own panel, its circuit's panel the schedule's name.
+pub(crate) const UNIT_PANEL: &str = "unit_panel";
+
+/// What a circuit cell says beside its circuit (Q6733): the typical copy it names (the unit's own
+/// panel), the breaker and poles it prints and the load it describes. A person's value stays;
+/// the schedule's row, where one is found, is put over these after.
+fn put_cell_parts(store: &mut Props, cell: &super::circuitcell::Cell, src: Source) {
+    let mut set = |k: &str, p: Prop| {
+        if !store.get(k).is_some_and(|o| o.source.kind == SourceKind::User) {
+            store.set(k, p);
+        }
+    };
+    if let Some(copy) = &cell.copy {
+        set(UNIT_PANEL, Prop::new(copy.clone(), src.clone()).with_note(&format!("the copy of typical panel {} the circuit names", cell.panel)));
+    }
+    if let Some(b) = &cell.breaker {
+        set("breaker", Prop::new(b.clone(), src.clone()));
+    }
+    if let Some(p) = cell.poles {
+        set("poles", Prop::new(p, src.clone()));
+    }
+    if !cell.description.is_empty() {
+        set("circuit_description", Prop::new(cell.description.clone(), src));
+    }
+}
+
 /// Circuit labels one equipment record's circuit lists, at most.
 const MAX_RECORD_CIRCUITS: usize = 12;
 
@@ -4155,6 +4205,7 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
         sp.mep.panel_schedules.iter().map(|p| (p.panel.trim().to_ascii_uppercase(), p)).collect();
     // The panels the documents have, for the circuits equipment records name.
     let known_panels = super::breakers::documented_panels(&sp);
+    let cells = super::circuitcell::Panels::of(&sp);
     // The walls, for the devices' host walls.
     let mut walls: Vec<(Handle, Option<String>, Bounds2)> = Vec::new();
     let mut work: Vec<(Handle, String)> = Vec::new();
@@ -4719,13 +4770,24 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                         // feed as a device carries them, so a schedule or a find by circuit sees it.
                         let rec =
                             |k: &str| rows.iter().find(|(rk, v)| rk.trim().eq_ignore_ascii_case(k) && !v.trim().is_empty()).map(|(_, v)| v.trim());
-                        if let Some(rc) = rec("CIRCUIT").and_then(|c| record_circuit(c, rec("PANEL"))) {
+                        // A whole schedule cell (Q6733): its circuit, panel and row.
+                        let cell = rec("CIRCUIT")
+                            .and_then(|c| super::circuitcell::read(c, rec("PANEL"), &cells))
+                            .filter(super::circuitcell::Cell::says_more);
+                        let from_record = match &cell {
+                            Some(x) => Some(RecordCircuit { key: x.circuit(), panel: x.panel.clone(), each: Vec::new() }),
+                            None => rec("CIRCUIT").and_then(|c| record_circuit(c, rec("PANEL"))),
+                        };
+                        if let Some(rc) = from_record {
                             let said = super::bimlook::made_prop(e, "SOURCE circuit").filter(|v| !v.trim().is_empty());
                             let src = match (rec("CIRCUIT_BASIS"), said) {
                                 (Some(b), _) => Source::from_doc(SourceKind::Rule, b),
                                 (None, Some(s)) => source_said(s, s),
                                 (None, None) => Source::print(&sheet, None),
                             };
+                            if let Some(x) = &cell {
+                                put_cell_parts(&mut store, x, src.clone());
+                            }
                             put_record_circuit(&mut store, &rc, src, &known_panels, tally);
                         }
                         // A panel's schedule header (Q6591): its bus, main, volts and phase,
