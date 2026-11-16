@@ -12667,25 +12667,45 @@ fn identity_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) {
     job.audit("identity", "pipeline", None, Some(StageName::BimBuild), Some(json!({"merged": run.answer.get("merged"), "findings": findings.len()})));
 }
 
-/// [`run_bim_build`]'s tidy of the runs read: a duct run whose size wasn't read (`size_source`
+/// Why [`tidy_runs`] resizes a run it does.
+const TIDY_SIZE_RULE: &str = "a run whose size no tag gives that measures larger than every tagged run of its system on its level is two unrelated lines measured as one; it takes the system's usual tagged size (drainage excepted: its mains outgrow its branches)";
+
+/// [`run_bim_build`]'s tidy of the runs read: a run whose size wasn't read (`size_source`
 /// not a tag) and is larger than any tagged run of its system on its level takes the median
 /// tagged size; a run over the same two points as one before it (either way, within a foot) is
 /// dropped.
+/// Never a drain's (Q6716): a drainage system grows downstream, so its building drain or main is
+/// rightly larger than every branch its labels size (a main whose own label the reader didn't
+/// attach is no measuring error to cut down to the branches' tags). A size set so is kept on the
+/// run as a correction beside the size it was read at, with the reason, never silently.
 /// (Sizes set, runs dropped.)
 fn tidy_runs(runs: &mut Vec<cadaddy_walk3d::MepRun>, upf: f64, ducts: &BTreeSet<String>) -> (usize, usize) {
+    let sized_here = |r: &cadaddy_walk3d::MepRun| !super::ugplan::is_drainage(&r.system);
+    // A round pipe's size is its one dimension: its area goes as its square.
+    let area = |s: &[f64; 2]| if s[1] > 0.0 { s[0] * s[1] } else { s[0] * s[0] };
+    let text = |s: &[f64; 2]| if s[1] > 0.0 { format!("{}x{}", s[0], s[1]) } else { format!("{}\"", s[0]) };
     let mut tagged: BTreeMap<(String, String), Vec<[f64; 2]>> = BTreeMap::new();
-    for r in runs.iter().filter(|r| r.size_source == "tag") {
+    for r in runs.iter().filter(|r| r.size_source == "tag" && sized_here(r)) {
         tagged.entry((r.system.clone(), r.level.clone())).or_default().push(r.size_in);
     }
     let mut sized = 0;
-    for r in runs.iter_mut().filter(|r| r.size_source != "tag") {
+    for r in runs.iter_mut().filter(|r| r.size_source != "tag" && sized_here(r)) {
         let Some(sizes) = tagged.get(&(r.system.clone(), r.level.clone())) else { continue };
         let biggest = sizes.iter().map(|s| s[0].max(s[1])).fold(0.0, f64::max);
         if r.size_in[0].max(r.size_in[1]) > biggest {
             let mut by_area: Vec<[f64; 2]> = sizes.clone();
-            by_area.sort_by(|a, b| (a[0] * a[1]).total_cmp(&(b[0] * b[1])));
-            r.size_in = by_area[by_area.len() / 2];
-            sized += 1;
+            by_area.sort_by(|a, b| area(a).total_cmp(&area(b)));
+            if let Some(median) = by_area.get(by_area.len() / 2) {
+                r.corrections.push(cadaddy_walk3d::RunCorrection {
+                    key: "size".into(),
+                    design: format!("{} ({})", text(&r.size_in), r.size_source),
+                    corrected: text(median),
+                    reason: format!("read larger than every size its system's tags give on {} (the median tagged size taken)", r.level),
+                    rule: TIDY_SIZE_RULE.into(),
+                });
+                r.size_in = *median;
+                sized += 1;
+            }
         }
     }
     let before = runs.len();
@@ -12994,16 +13014,43 @@ const LEVEL_VIEW_F1: f64 = 0.5;
 
 /// A typical-room plan's room type, as the words its title and a room's type name share: QUEEN
 /// is Q, ACC./ACCESSIBLE is ADA, SINGLE is dropped (a QUEEN room is the single one), the rest
-/// kept for a room name and, for a title, only the words some room type uses.
+/// kept for a room name and, for a title, only the words some room type uses, and the words that
+/// mark a unit accessible ([`variant_marks`]) whether a type uses them or not: the plan of an
+/// accessible unit is never the plain type's plan (Q6721), even where the job's rooms don't say
+/// which of them are the accessible ones.
 fn type_words(text: &str, vocabulary: Option<&BTreeSet<String>>) -> BTreeSet<String> {
     let upper = text.to_ascii_uppercase().replace("ACC.", "ADA ");
     upper
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(|w| cadaddy_mepfix::wordrules::pair_value("units.type_word_aliases", w).unwrap_or(w).to_string())
+        .map(type_alias)
         .filter(|w| !cadaddy_mepfix::wordrules::words("units.dropped_type_words").contains(&w.as_str()))
-        .filter(|w| vocabulary.is_none_or(|v| v.contains(w)))
+        .filter(|w| vocabulary.is_none_or(|v| v.contains(w)) || variant_marks().contains(w))
         .collect()
+}
+
+/// A room type's word as [`type_words`] writes it (QUEEN as Q, ACCESSIBLE as ADA: rules data).
+fn type_alias(w: &str) -> String {
+    cadaddy_mepfix::wordrules::pair_value("units.type_word_aliases", w).unwrap_or(w).to_string()
+}
+
+/// The single words that mark a room or unit accessible (the reach rule's room words, `ADA`,
+/// `ACCESSIBLE`, `HANDICAP`…, as [`type_words`] writes them): a unit type with one of them is a
+/// variant of the type without it, laid from its own plan.
+fn variant_marks() -> &'static BTreeSet<String> {
+    static MARKS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    MARKS.get_or_init(|| {
+        super::reach::Rule::load()
+            .room_words
+            .iter()
+            .take(64)
+            .map(|w| w.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect::<Vec<_>>())
+            .filter_map(|t| match t[..] {
+                [one] => Some(type_alias(&one.to_ascii_uppercase())),
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 /// Where `p` of a typical-room view (its block of linework `view`) falls in a room whose outline
@@ -13819,6 +13866,22 @@ fn stamp_typical_rooms(
                     variants.insert(room, (words.len(), level.clone(), outline.clone(), at, format!("{sheet} {title}")));
                 }
             }
+        }
+        // How each typical view went into its rooms: on the floor's lines (rigid), or by
+        // proportion of its box to the room's.
+        let mut fits: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for ((vb, ri), f) in &turns {
+            let Some((title, _, _)) = views.iter().find(|(_, r, _)| r.map(f64::to_bits) == *vb) else { continue };
+            let name = rooms.get(*ri).map_or("", |r| r.0.as_str());
+            let e = fits.entry(format!("{sheet} {title} into {name}")).or_default();
+            if f.rigid {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+        if !fits.is_empty() {
+            progress_line(&format!("  typical views into their rooms (rooms on the floor's lines, rooms by proportion): {fits:?}"));
         }
     }
     let mut derived_panels: BTreeMap<String, String> = BTreeMap::new();
@@ -30749,11 +30812,28 @@ fn clip_to_box(poly: &[cadaddy_geom::Vec2], b: [f64; 4]) -> Vec<cadaddy_geom::Ve
 type RoomTypes = (BTreeSet<BTreeSet<String>>, BTreeSet<String>);
 
 fn room_types(rooms: &[JobRoom]) -> RoomTypes {
+    room_types_of(rooms.iter().map(|r| r.0.as_str()))
+}
+
+/// [`room_types`] of the rooms' names: a name several rooms carry is a type, and so is an
+/// accessible unit of a type even where it is the only one of its kind (one accessible king
+/// among the kings): its name is the type's words and a word marking it accessible
+/// ([`variant_marks`]), a type of its own laid from its own plan, never the plain type's (Q6721).
+fn room_types_of<'a>(names: impl Iterator<Item = &'a str>) -> RoomTypes {
     let mut count: BTreeMap<BTreeSet<String>, usize> = BTreeMap::new();
-    for (name, _, _, _) in rooms {
+    for name in names {
         *count.entry(type_words(name, None)).or_default() += 1;
     }
-    let types: BTreeSet<BTreeSet<String>> = count.into_iter().filter(|(k, n)| *n > 1 && !k.is_empty()).map(|(k, _)| k).collect();
+    let mut types: BTreeSet<BTreeSet<String>> = count.iter().filter(|(k, n)| **n > 1 && !k.is_empty()).map(|(k, _)| k.clone()).collect();
+    let variants: Vec<BTreeSet<String>> = count
+        .keys()
+        .filter(|k| {
+            let plain: BTreeSet<String> = k.iter().filter(|w| !variant_marks().contains(*w)).cloned().collect();
+            plain.len() < k.len() && !plain.is_empty() && types.contains(&plain)
+        })
+        .cloned()
+        .collect();
+    types.extend(variants);
     let vocabulary: BTreeSet<String> = types.iter().flatten().cloned().collect();
     (types, vocabulary)
 }
@@ -31696,12 +31776,7 @@ fn typical_wall_tags(
             (outline.len() >= 3 && !name.is_empty()).then_some((name, level, outline))
         })
         .collect();
-    let mut count: BTreeMap<BTreeSet<String>, usize> = BTreeMap::new();
-    for (name, _, _) in &rooms {
-        *count.entry(type_words(name, None)).or_default() += 1;
-    }
-    let types: BTreeSet<BTreeSet<String>> = count.into_iter().filter(|(k, n)| *n > 1 && !k.is_empty()).map(|(k, _)| k).collect();
-    let vocabulary: BTreeSet<String> = types.iter().flatten().cloned().collect();
+    let (types, vocabulary) = room_types_of(rooms.iter().map(|r| r.0.as_str()));
     if types.is_empty() || marks.is_empty() {
         return out;
     }
@@ -41659,6 +41734,123 @@ mod tests {
         assert_eq!(rooms, BTreeMap::from([("201", 3), ("401", 3)]));
     }
 
+    /// Q6721: one unit plan sheet with two enlarged views drawn alike (12' x 24', inches): the
+    /// typical unit's (`typical`), a receptacle at (20, 20), and its accessible variant's
+    /// (`accessible`), a receptacle at (120, 260); rooms named `names` at x = 10000, 10400,
+    /// 10800... on one floor, drawn as the views are. The session, the job and the views' devices.
+    fn variant_plans_set(typical: &str, accessible: &str, names: &[&str]) -> (crate::Session, GuidedJob, Vec<super::super::readers::ReadDevice>) {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let line = |s: &mut crate::Session, a: [f64; 2], b: [f64; 2]| {
+            s.execute("line", &json!({"points": [a, b]})).unwrap();
+        };
+        let room_lines = |s: &mut crate::Session, o: [f64; 2]| {
+            let mut segs =
+                vec![((0.0, 0.0), (144.0, 0.0)), ((144.0, 0.0), (144.0, 288.0)), ((144.0, 288.0), (0.0, 288.0)), ((0.0, 288.0), (0.0, 0.0))];
+            for k in 1..6 {
+                segs.push(((0.0, 48.0 * f64::from(k)), (144.0, 48.0 * f64::from(k))));
+            }
+            segs.push(((0.0, 100.0), (60.0, 100.0)));
+            segs.push(((100.0, 210.0), (144.0, 210.0)));
+            for ((ax, ay), (bx, by)) in segs {
+                line(s, [o[0] + ax, o[1] + ay], [o[0] + bx, o[1] + by]);
+            }
+        };
+        let x0 = 4234.0;
+        let lo = s.doc().unwrap().handseed;
+        for (a, b) in [([0.0, 0.0], [2000.0, 0.0]), ([2000.0, 0.0], [2000.0, 1400.0]), ([2000.0, 1400.0], [0.0, 1400.0]), ([0.0, 1400.0], [0.0, 0.0])]
+        {
+            line(&mut s, [x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+        }
+        let views = [([x0 + 300.0, 200.0], typical), ([x0 + 1000.0, 200.0], accessible)];
+        for (v, title) in views {
+            room_lines(&mut s, v);
+            s.execute("text", &json!({"at": [v[0], v[1] - 19.0], "text": title, "height": 7.4})).unwrap();
+            s.execute("text", &json!({"at": [v[0], v[1] - 28.0], "text": "SCALE: 1/4\" = 1'-0\"", "height": 4.6})).unwrap();
+        }
+        let hi = s.doc().unwrap().handseed;
+        let xs: Vec<f64> = (0..names.len()).map(|i| 10_000.0 + 400.0 * i as f64).collect();
+        for x in &xs {
+            room_lines(&mut s, [*x, 0.0]);
+        }
+        job.sheet_regions = vec![SheetRegion {
+            number: "E-7".into(),
+            level: "2".into(),
+            discipline: "E".into(),
+            kind: "enlarged_plan".into(),
+            rect: [x0, 0.0, x0 + 2000.0, 1400.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        }];
+        job.sheet_spans = vec![SheetSpan { sheet: "E-7".into(), lo, hi }];
+        let rooms: Vec<Value> = names
+            .iter()
+            .zip(&xs)
+            .enumerate()
+            .map(|(i, (n, x))| json!({"name": n, "number": format!("2{:02}", i + 1), "level": "Level 2", "outline": [[x, 0], [x + 144.0, 0], [x + 144.0, 288], [x, 288]]}))
+            .collect();
+        if let Some(st) = job.stage_mut(StageName::Rooms) {
+            st.result = Some(json!({ "rooms": rooms }));
+        }
+        let device = |handle: &str, v: [f64; 2], at: [f64; 2]| super::super::readers::ReadDevice {
+            tag: "R".into(),
+            kind: "receptacle".into(),
+            circuit: "U-1".into(),
+            handle: handle.into(),
+            at: [v[0] + at[0], v[1] + at[1]],
+            sheet: "E-7".into(),
+            level: "Level 2".into(),
+            ..Default::default()
+        };
+        let read = vec![
+            device("TYP", views[0].0, [20.0, 20.0]),
+            device("ACC", views[1].0, [120.0, 260.0]),
+            // A third so the sheet is looked at (a sheet of one or two devices is no unit plan).
+            device("TYP2", views[0].0, [130.0, 140.0]),
+        ];
+        (s, job, read)
+    }
+
+    /// Q6721: each room is laid from the plan of its own unit type, an accessible variant's
+    /// included: the accessible unit (here the only one of its kind) takes the accessible plan's
+    /// receptacle where that plan draws it, the typical units the typical plan's only. Where the
+    /// job's rooms don't say which units are accessible, the accessible plan is never laid into
+    /// the plain type's rooms.
+    #[test]
+    fn an_accessible_units_plan_goes_into_its_own_rooms_never_the_typical_ones() {
+        let (s, job, read) = variant_plans_set("ENLARGED QUEEN", "ENLARGED ACC. QUEEN", &["QUEEN", "QUEEN", "QUEEN ADA"]);
+        let unplaced: Vec<&super::super::readers::ReadDevice> = read.iter().collect();
+        let stamped = stamp_typical_rooms(s.doc().unwrap(), &job, &[], &unplaced);
+        // Each room's devices, and whether each is within 6 in of where its type's plan draws it
+        // (the check the finding names).
+        let of = |room: &str, want: &[(&str, [f64; 2])]| -> bool {
+            let mut got: Vec<(&str, [f64; 2])> = stamped.devices.iter().filter(|d| d.room == room).map(|d| (d.handle.as_str(), d.at)).collect();
+            got.sort_by(|a, b| a.0.cmp(b.0));
+            got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1[0] - w.1[0]).hypot(g.1[1] - w.1[1]) <= 6.0)
+        };
+        let typ = |x: f64| [("TYP", [x + 20.0, 20.0]), ("TYP2", [x + 130.0, 140.0])];
+        assert!(of("201", &typ(10_000.0)) && of("202", &typ(10_400.0)), "{:?} {:?}", stamped.devices, stamped.report);
+        assert!(of("203", &[("ACC", [10_920.0, 260.0])]), "the accessible unit from its own plan: {:?} {:?}", stamped.devices, stamped.report);
+        // No room says it is the accessible one: its plan goes into none of the queens.
+        let (s, job, read) = variant_plans_set("ENLARGED QUEEN", "ENLARGED ACC. QUEEN", &["QUEEN", "QUEEN"]);
+        let unplaced: Vec<&super::super::readers::ReadDevice> = read.iter().collect();
+        let stamped = stamp_typical_rooms(s.doc().unwrap(), &job, &[], &unplaced);
+        assert!(stamped.devices.iter().all(|d| d.handle != "ACC"), "{:?}", stamped.devices);
+        assert_eq!(stamped.devices.len(), 4, "the typical plan's two in each queen: {:?}", stamped.report);
+        // An accessible variant typed by another of the rules' words (ACCESSIBLE): the same.
+        let (types, vocabulary) = room_types_of(["KING", "KING", "KING ACCESSIBLE"].into_iter());
+        assert_eq!(view_room_type("ENLARGED ACCESSIBLE KING", &types, &vocabulary), Some(type_words("ADA KING", None)));
+        assert_eq!(view_room_type("ENLARGED KING", &types, &vocabulary), Some(type_words("KING", None)));
+        let (types, vocabulary) = room_types_of(["KING", "KING"].into_iter());
+        assert_eq!(view_room_type("ENLARGED ADA KING", &types, &vocabulary), None, "no accessible king: no type of the job's");
+        // One lobby is still no type (only a variant of a type is a type alone).
+        let (types, _) = room_types_of(["KING", "KING", "LOBBY", "LOBBY ADA"].into_iter());
+        assert_eq!(types.len(), 1, "{types:?}");
+    }
+
     /// A two-storey set of guest rooms (inches): two of a type a typical-room view is drawn for
     /// (`KING`, 12' × 24') and two of a wider variant of it no view is drawn for (named `wide`,
     /// 16' × 24'), and a corridor; the view (`title`) letters the unit's panel (`PNLBD 'U'`) and
@@ -45055,6 +45247,28 @@ mod tests {
         assert_eq!(runs.len(), 5);
         assert_eq!(runs[3].size_in, [12.0, 10.0], "the median tagged size");
         assert_eq!(runs[4].size_in, [10.0, 8.0]);
+
+        // Q6716: a waste plan's labelled branches (6" and 3") and its building drain drawn 8"
+        // wide whose own label wasn't attached: the drain stays 8", never the tags' median, and
+        // an unsized pipe isn't cut down to its level's tags either.
+        let mut pipes = vec![
+            run("SAN", [[0.0, 0.0], [100.0, 0.0]], [6.0, 0.0], "tag"),
+            run("SAN", [[0.0, 50.0], [100.0, 50.0]], [6.0, 0.0], "tag"),
+            run("SAN", [[0.0, 90.0], [100.0, 90.0]], [3.0, 0.0], "tag"),
+            run("SAN", [[200.0, 0.0], [300.0, 0.0]], [8.0, 0.0], "drawn width"),
+            run("V", [[0.0, 120.0], [100.0, 120.0]], [2.0, 0.0], "tag"),
+            run("V", [[200.0, 120.0], [300.0, 120.0]], [4.0, 0.0], "default"),
+        ];
+        let (sized, dropped) = tidy_runs(&mut pipes, 12.0, &BTreeSet::from(["SA".to_string()]));
+        assert_eq!((sized, dropped), (1, 0));
+        assert_eq!(pipes[3].size_in, [8.0, 0.0], "the drawn building drain keeps its size");
+        assert!(pipes[3].corrections.is_empty());
+        // A pressure (or vent) pipe measured larger than every tag of its level is still two lines
+        // measured as one: cut to its tags, the size it was read at kept beside it.
+        assert_eq!(pipes[5].size_in, [2.0, 0.0]);
+        let c = pipes[5].corrections.first().expect("the resize is recorded");
+        assert_eq!((c.key.as_str(), c.design.as_str(), c.corrected.as_str()), ("size", "4\" (default)", "2\""));
+        assert_eq!(runs[3].corrections.len(), 1, "a duct's resize is recorded too");
     }
 
     #[test]
