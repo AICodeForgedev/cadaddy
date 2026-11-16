@@ -4085,6 +4085,15 @@
     "FLOOR PATTERN"
    ]
   },
+  "sheets.part_floor_plan_title_words": {
+   "source": "A floor plan title that qualifies the plan as one part of the building (its shell, its core, its slab), drawn beside the storey's own floor plan: where a level has a floor plan with no such word (nor a word of sheets.not_floor_plan_title_words), the level is drafted and built from that one (Q6676). Ranking only: a level whose one floor plan is so titled is still built from it. (drafting convention: general, no job's title)",
+   "words": [
+    "SHELL",
+    "CORE",
+    "SLAB",
+    "UNDERSLAB"
+   ]
+  },
   "sheets.import_discipline_prefix": {
    "source": "Known discipline prefixes: sheet number prefix → discipline code. (drafting convention: the sheet-number letters of a discipline, as the import check reads them; moved from import_check.rs `DISCIPLINE_PREFIX`)",
    "pairs": [

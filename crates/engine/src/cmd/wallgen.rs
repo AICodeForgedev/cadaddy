@@ -3225,26 +3225,36 @@ fn plan_level_with(
             w.source = *h;
         }
     }
-    for e in &centre_ents {
-        let t = wall_type(g, &e.common.layer).map_or(6.0, |t| t.thickness_in) * k;
-        for sg in segments(&[*e]) {
-            if pl.walls.len() < MAX_OBJECTS {
-                pl.walls.push(PlanWall {
-                    a: sg.a,
-                    b: sg.b,
-                    thickness: t,
-                    top: top_of(&sg.layer),
-                    source: e.handle,
-                    cuts: Vec::new(),
-                    extra: Vec::new(),
-                    wall_type: wall_type(g, &sg.layer).map(|t| t.name.clone()),
-                    fixed_top: fixed_of(&sg.layer),
-                    head: None,
-                    basis: None,
-                    edit: None,
-                });
-            }
+    // Each line of a centreline layer is a wall, but never a revision cloud's scallops, a dashed
+    // or dash-dot line's pieces, nor a lone piece shorter than the narrowest opening (Q6676).
+    let others: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
+    let centre_thickness = |i: usize| centre_ents.get(i).and_then(|e| wall_type(g, &e.common.layer)).map_or(6.0, |t| t.thickness_in) * k;
+    let (centre_pieces, left_out) = super::perceive::geometry::centreline_pieces(&centre_ents, &centre_thickness, k, oz.min_ft * upf, &others);
+    if left_out != super::perceive::geometry::CentrelineLeftOut::default() {
+        notes.push(format!(
+            "{}: on the centreline wall layers, {} revision cloud scallops, {} dashes of dashed or dash-dot lines and {} lone pieces shorter than an opening not taken for walls.",
+            level.name, left_out.scallops, left_out.dashes, left_out.lone
+        ));
+    }
+    for (i, sg) in centre_pieces {
+        let Some(e) = centre_ents.get(i) else { continue };
+        if pl.walls.len() >= MAX_OBJECTS {
+            break;
         }
+        pl.walls.push(PlanWall {
+            a: sg.a,
+            b: sg.b,
+            thickness: centre_thickness(i),
+            top: top_of(&sg.layer),
+            source: e.handle,
+            cuts: Vec::new(),
+            extra: Vec::new(),
+            wall_type: wall_type(g, &sg.layer).map(|t| t.name.clone()),
+            fixed_top: fixed_of(&sg.layer),
+            head: None,
+            basis: None,
+            edit: None,
+        });
     }
     // A pair of faces too short for a wall standing between an opening and a crossing wall is a
     // jamb: a wall however short (Q6614). The minimum length is for lone fragments.
@@ -6308,6 +6318,79 @@ mod tests {
         let level = rules.levels[0].clone();
         let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
         plan_level(&d, &g, &level, 12.0, &mut Vec::new()).walls.len()
+    }
+
+    /// Q6676: on a layer drawn as wall centrelines each line is a wall, but a revision cloud (a
+    /// run of short arcs bulging one way), a dash-dot line's pieces (a slab edge) and a lone
+    /// piece shorter than a door are none; a short stub against a wall still is.
+    #[test]
+    fn centreline_walls_are_never_clouds_dash_dot_lines_or_lone_short_pieces() {
+        let mut d = Drawing::new_imperial();
+        let mut add = |kind: EntityKind| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(h, kind);
+            e.common.layer = "A-WALL".into();
+            d.model.push(e);
+        };
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        // A 20' x 10' room's centrelines (inches), and a 10" stub off its south wall.
+        for (a, b) in [((0.0, 0.0), (240.0, 0.0)), ((240.0, 0.0), (240.0, 120.0)), ((240.0, 120.0), (0.0, 120.0)), ((0.0, 120.0), (0.0, 0.0))] {
+            add(line(a, b));
+        }
+        add(line((120.0, 0.0), (120.0, 10.0)));
+        // A 10" piece standing alone in the room.
+        add(line((60.0, 60.0), (70.0, 60.0)));
+        // A revision cloud over the room: fifteen 8" scallops, each a half circle in pieces.
+        for i in 0..15 {
+            let cx = 4.0 + 8.0 * f64::from(i);
+            add(EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: (0..=6)
+                    .map(|j| {
+                        let t = std::f64::consts::PI * (1.0 - f64::from(j) / 6.0);
+                        cadaddy_geom::PolyVertex {
+                            p: Vec2::new(cx + 4.0 * t.cos(), 200.0 + 4.0 * t.sin()),
+                            bulge: 0.0,
+                            start_width: 0.0,
+                            end_width: 0.0,
+                        }
+                    })
+                    .collect(),
+                closed: false,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }));
+        }
+        // A slab edge under the room drawn dash-dot: 24" dashes, 1" dots, 4" spaces.
+        let mut x = 0.0;
+        while x < 240.0 {
+            add(line((x, -60.0), (x + 24.0, -60.0)));
+            add(line((x + 28.0, -60.0), (x + 29.0, -60.0)));
+            x += 33.0;
+        }
+        let spec: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "units_per_foot": 12.0,
+            "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "Centreline walls"}],
+            "wall_types": [{"name": "Centreline walls", "thickness_in": 4.875, "from": "centerline"}]
+        }))
+        .unwrap();
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 9.5, "ceiling_ft": 8, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: Some(spec) };
+        let mut notes = Vec::new();
+        let walls = plan_level(&d, &g, &level, 12.0, &mut notes).walls;
+        let ends: Vec<[[i64; 2]; 2]> =
+            walls.iter().map(|w| [[w.a.x.round() as i64, w.a.y.round() as i64], [w.b.x.round() as i64, w.b.y.round() as i64]]).collect();
+        assert_eq!(walls.len(), 5, "the room's four walls and the stub: {ends:?} {notes:#?}");
+        assert!(ends.iter().any(|e| e[0][0] == 120 && e[1] == [120, 10]), "the stub against the wall stays: {ends:?}");
+        assert!(walls.iter().all(|w| w.a.y > -5.0 && w.a.y < 125.0 && w.b.y > -5.0 && w.b.y < 125.0), "no cloud, no slab edge: {ends:?}");
+        assert!(notes.iter().any(|n| n.contains("15 revision cloud scallops") && n.contains("1 lone pieces")), "{notes:#?}");
     }
 
     #[test]
