@@ -3815,6 +3815,9 @@ fn plan_level_with(
     let mark_heights = |mark: &str| -> (Option<f64>, Option<f64>) { window_heights(g.spec.as_ref(), mark, upf) };
     // (Each gap is found from both its pieces: counted once.)
     let mut bare_outside_gaps: Vec<(Vec2, Vec2)> = Vec::new();
+    // Gaps with no door or window built as a cased opening (a header at the door head), listed
+    // with their reason so each can be checked against the plan (Q6726).
+    let mut cased: Vec<(Vec2, Vec2)> = Vec::new();
     let (mut drawn_windows, mut typical_windows): (Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>) = (Vec::new(), Vec::new());
     let count_once = |v: &mut Vec<(Vec2, Vec2)>, g: (Vec2, Vec2)| {
         if v.len() < MAX_OBJECTS && !v.iter().any(|o| same_gap(*o, g, k)) {
@@ -4033,11 +4036,26 @@ fn plan_level_with(
                 corridor_gaps += 1;
             } else if width <= 8.0 * upf {
                 extra.push((g0, g1, z0 + pl.door_head, top));
+                count_once(&mut cased, (g0, g1));
             }
         }
         if let Some(w) = pl.walls.get_mut(wi) {
             w.extra.extend(extra.into_iter().filter(|(_, _, lo, hi)| hi > lo));
         }
+    }
+    if !cased.is_empty() {
+        let listed: Vec<String> = cased
+            .iter()
+            .take(MAX_CASED_LISTED)
+            .map(|(a, b)| format!("({:.0},{:.0})-({:.0},{:.0}) {:.0} in", a.x, a.y, b.x, b.y, a.dist(*b) / k))
+            .collect();
+        notes.push(format!(
+            "{}: {} gaps in a wall with no door or window drawn in them, nothing crossing them and no wider than 8', built as cased openings (inferred: a header at the door head): {}{}.",
+            level.name,
+            cased.len(),
+            listed.join(", "),
+            if cased.len() > listed.len() { ", …" } else { "" }
+        ));
     }
     if corridor_gaps > 0 {
         notes.push(format!(
@@ -4491,36 +4509,55 @@ fn faces_outside(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall], ope
 /// stands past the near one's face.
 const TOUCH_IN: f64 = 0.5;
 
-/// Whether a wall other than `i` and `j` (the pieces either side of the gap `g0`–`g1`, `t` thick)
-/// runs across the gap's line at each of its ends, on through it past both sides by more than `t`:
+/// Whether walls other than `i` and `j` (the pieces either side of the gap `g0`–`g1`, `t` thick)
+/// run across the gap's line at each of its ends, on through it past both sides by more than `t`:
 /// the gap is the space between two walls that cross the line (a corridor between two units'
-/// lined-up demising walls, each ending at a corridor wall), not an opening in one wall. A wall
-/// meeting a jamb end-on from one side (a partition at an outside wall's window) doesn't count.
+/// lined-up demising walls, each ending at a corridor wall), not an opening in one wall. The wall
+/// across may be one piece or two, one each side (Q6726: a corridor wall whose room-side face is
+/// broken where a demising wall tees into it is read as pieces parted at the tee, none of them
+/// past the line both ways). A wall meeting a jamb end-on from one side only (a partition at an
+/// outside wall's window) doesn't count.
 fn gap_between_crossing_walls(walls: &[PlanWall], i: usize, j: usize, g0: Vec2, g1: Vec2, t: f64) -> bool {
     let width = g0.dist(g1);
     if !(width.is_finite() && width > 1e-9) {
         return false;
     }
+    let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
     let u = (g1 - g0) * (1.0 / width);
+    // Across the gap's line: the side a point is on, and how far.
+    let n = u.perp();
     let crossed_at = |end: f64| {
-        walls.iter().enumerate().take(MAX_OBJECTS).any(|(kk, c)| {
+        // How far the walls at this end reach past the gap's line, each side.
+        let (mut neg, mut pos) = (0.0f64, 0.0f64);
+        for (kk, c) in walls.iter().enumerate().take(MAX_OBJECTS) {
             if kk == i || kk == j {
-                return false;
+                continue;
             }
             let d = c.b - c.a;
             let len = d.len();
             let den = u.cross(d);
             // (A zero-length or NaN wall: none.)
             if len.is_nan() || len <= 1e-9 || den.abs() <= 0.5 * len {
-                return false;
+                continue;
             }
-            // Where its line meets the gap's (s along the gap from g0, w along the wall).
+            // Where its line meets the gap's (s along the gap from g0).
             let s = (c.a - g0).cross(d) / den;
-            let w = (c.a - g0).cross(u) / den;
-            let reach = c.thickness / 2.0 + t.max(0.0) / 2.0;
-            let beyond = t.max(0.0) / len;
-            (s - end).abs() <= reach && w > beyond && w < 1.0 - beyond
-        })
+            let reach = c.thickness / 2.0 + t / 2.0;
+            let off = (s - end).abs();
+            if off.is_nan() || off > reach {
+                continue;
+            }
+            // Its ends either side of the gap's line; it has to come up to the line (a piece
+            // stopping at the jamb's face, a joint short of it, counts).
+            let (na, nb) = (n.dot(c.a - g0), n.dot(c.b - g0));
+            let (lo, hi) = (na.min(nb), na.max(nb));
+            if lo > reach || hi < -reach {
+                continue;
+            }
+            neg = neg.max(-lo);
+            pos = pos.max(hi);
+        }
+        neg > t && pos > t
     };
     crossed_at(0.0) && crossed_at(width)
 }
@@ -4533,6 +4570,9 @@ fn in_corridor_air(corridors: &[&cadaddy_walk3d::Circulation], mid: Vec2, nrm: V
     let on_floor = |p: Vec2| corridors.iter().any(|c| c.holds([p.x, p.y]));
     on_floor(mid) && on_floor(mid + off) && on_floor(mid - off)
 }
+
+/// Most cased openings a level's note lists by place.
+const MAX_CASED_LISTED: usize = 20;
 
 /// A window narrower than this (inches) beside a pier is no window: the pier's slot, filled.
 const MIN_WINDOW_IN: f64 = 12.0;
@@ -7347,6 +7387,184 @@ mod tests {
         // Crossed at one end only: no.
         let one = [w((0.0, -100.0), (0.0, -3.0)), w((0.0, 63.0), (0.0, 160.0)), w((-200.0, 0.0), (200.0, 0.0))];
         assert!(!gap_between_crossing_walls(&one, 0, 1, Vec2::new(0.0, -3.0), Vec2::new(0.0, 63.0), 6.0));
+        // Q6726: each corridor wall read as two pieces parted at the tee (overlapping, meeting
+        // at the line, or a joint short of it): crossed, as by one wall.
+        for (l, r) in [(3.0, -3.0), (0.0, 0.0), (-1.0, 1.0)] {
+            let pieces = [
+                w((0.0, -100.0), (0.0, -3.0)),
+                w((0.0, 63.0), (0.0, 160.0)),
+                w((-200.0, 0.0), (l, 0.0)),
+                w((r, 0.0), (200.0, 0.0)),
+                w((200.0, 60.0), (r, 60.0)),
+                w((l, 60.0), (-200.0, 60.0)),
+            ];
+            assert!(gap_between_crossing_walls(&pieces, 0, 1, Vec2::new(0.0, -3.0), Vec2::new(0.0, 63.0), 6.0), "pieces to {l} and from {r}");
+        }
+        // Pieces of one side only, or ending well short of the line on one side: no.
+        let short = [
+            w((0.0, -100.0), (0.0, -3.0)),
+            w((0.0, 63.0), (0.0, 160.0)),
+            w((-200.0, 0.0), (-12.0, 0.0)),
+            w((3.0, 0.0), (200.0, 0.0)),
+            w((-200.0, 60.0), (200.0, 60.0)),
+        ];
+        assert!(!gap_between_crossing_walls(&short, 0, 1, Vec2::new(0.0, -3.0), Vec2::new(0.0, 63.0), 6.0));
+    }
+
+    /// A double-loaded corridor (feet; 6" walls drawn by their two face lines on A-WALL, each
+    /// face broken where a wall tees into it): a 60' × 46' shell, the corridor's walls on
+    /// y 20–20.5 and 26.5–27 (6' clear between them), demising walls on x 20 and x 40 on both
+    /// sides of it, lined up and stopping at the corridor walls. `grid` adds a grid line on the
+    /// x 20 axis across the whole plan, on that layer (none for no grid). The level planned.
+    fn plan_corridor(grid: Option<&str>, corridor_pieces: bool) -> (PlanLevel, Vec<String>) {
+        let mut d = Drawing::new_imperial();
+        let mut push = |layer: &str, a: (f64, f64), b: (f64, f64)| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(
+                h,
+                EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a.0 * 12.0, a.1 * 12.0, 0.0), b: Vec3::new(b.0 * 12.0, b.1 * 12.0, 0.0) }),
+            );
+            e.common.layer = layer.into();
+            d.model.push(e);
+        };
+        // A face along x at y from x0 to x1, broken at the tees (x from–to).
+        let along_x = |push: &mut dyn FnMut(&str, (f64, f64), (f64, f64)), y: f64, x0: f64, x1: f64, breaks: &[(f64, f64)]| {
+            let mut from = x0;
+            for &(b0, b1) in breaks {
+                push("A-WALL", (from, y), (b0, y));
+                from = b1;
+            }
+            push("A-WALL", (from, y), (x1, y));
+        };
+        let along_y = |push: &mut dyn FnMut(&str, (f64, f64), (f64, f64)), x: f64, y0: f64, y1: f64, breaks: &[(f64, f64)]| {
+            let mut from = y0;
+            for &(b0, b1) in breaks {
+                push("A-WALL", (x, from), (x, b0));
+                from = b1;
+            }
+            push("A-WALL", (x, from), (x, y1));
+        };
+        let demising = [(19.75, 20.25), (39.75, 40.25)];
+        // The shell: outside faces whole, inside faces broken at the walls teeing into them.
+        for (a, b) in [((0.0, 0.0), (60.0, 0.0)), ((60.0, 0.0), (60.0, 46.0)), ((60.0, 46.0), (0.0, 46.0)), ((0.0, 46.0), (0.0, 0.0))] {
+            push("A-WALL", a, b);
+        }
+        along_x(&mut push, 0.5, 0.5, 59.5, &demising);
+        along_x(&mut push, 45.5, 0.5, 59.5, &demising);
+        for x in [0.5, 59.5] {
+            along_y(&mut push, x, 0.5, 45.5, &[(20.0, 20.5), (26.5, 27.0)]);
+        }
+        // The corridor's walls: the corridor face whole (or drawn unit by unit, each piece
+        // ending at a demising axis), the room face broken at the demising walls' tees.
+        for (corridor_face, room_face) in [(20.5, 20.0), (26.5, 27.0)] {
+            if corridor_pieces {
+                along_x(&mut push, corridor_face, 0.5, 59.5, &[(20.0, 20.0), (40.0, 40.0)]);
+            } else {
+                along_x(&mut push, corridor_face, 0.5, 59.5, &[]);
+            }
+            along_x(&mut push, room_face, 0.5, 59.5, &demising);
+        }
+        // The demising walls, south of the corridor and north of it; the one on x 40 south of
+        // it with a 3' cased opening (y 8–11, its jambs drawn closed).
+        for (x0, x1) in demising {
+            for x in [x0, x1] {
+                if x0 > 30.0 {
+                    push("A-WALL", (x, 0.5), (x, 8.0));
+                    push("A-WALL", (x, 11.0), (x, 20.0));
+                } else {
+                    push("A-WALL", (x, 0.5), (x, 20.0));
+                }
+                push("A-WALL", (x, 27.0), (x, 45.5));
+            }
+            if x0 > 30.0 {
+                push("A-WALL", (x0, 8.0), (x1, 8.0));
+                push("A-WALL", (x0, 11.0), (x1, 11.0));
+            }
+        }
+        if let Some(layer) = grid {
+            push(layer, (20.0, -4.0), (20.0, 50.0));
+        }
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 9.5, "ceiling_ft": 8, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
+        let mut notes = Vec::new();
+        let pl = plan_level(&d, &g, &level, 12.0, &mut notes);
+        (pl, notes)
+    }
+
+    /// Q6726: demising walls lined up across a double-loaded corridor, each stopping at a
+    /// corridor wall, are two walls each: no wall element runs across the corridor, and no header
+    /// (bulkhead) or door/window is built in the corridor between them, with or without a grid
+    /// line on their axis (on its own layer or among the wall lines, as a flattened print draws
+    /// it), whether the corridor walls are drawn whole or unit by unit. Before, the gap between the
+    /// two demising walls (the corridor's width plus its walls) was taken as a cased opening in one
+    /// wall and got a header across the corridor at the door head.
+    #[test]
+    fn demising_walls_lined_up_across_a_corridor_are_not_bridged() {
+        for (grid, pieces) in [(None, false), (Some("S-GRID"), false), (Some("A-WALL"), false), (None, true), (Some("A-WALL"), true)] {
+            let (pl, notes) = plan_corridor(grid, pieces);
+            let case = format!("grid {grid:?}, corridor walls in pieces {pieces}");
+            // In the corridor's air: x on a demising axis, y between the corridor walls' faces.
+            let in_corridor = |p: Vec2| (20.5 * 12.0..=26.5 * 12.0).contains(&p.y);
+            for x in [20.0 * 12.0, 40.0 * 12.0] {
+                let on_axis = |w: &PlanWall| (w.a.x - x).abs() < 3.0 && (w.b.x - x).abs() < 3.0;
+                // A wall on the axis covering the corridor's middle.
+                let across: Vec<_> =
+                    pl.walls.iter().filter(|w| on_axis(w) && w.a.y.min(w.b.y) < 23.5 * 12.0 && w.a.y.max(w.b.y) > 23.5 * 12.0).collect();
+                assert!(across.is_empty(), "{case}: no wall across the corridor at x {x}: {:?} {notes:?}", wall_lines(&pl));
+                // Headers, sills or fills in the corridor on the axis.
+                let boxes: Vec<_> = pl
+                    .walls
+                    .iter()
+                    .flat_map(|w| w.extra.iter())
+                    .filter(|(a, b, ..)| {
+                        (a.x - x).abs() < 3.0 && (b.x - x).abs() < 3.0 && (in_corridor(*a) || in_corridor(*b) || in_corridor(a.mid(*b)))
+                    })
+                    .collect();
+                assert!(boxes.is_empty(), "{case}: no header across the corridor at x {x}: {boxes:?} {:?} {notes:?}", wall_lines(&pl));
+                let leaves: Vec<_> = pl.leaves.iter().filter(|l| (l.a.x - x).abs() < 6.0 && in_corridor(l.a.mid(l.b))).collect();
+                assert!(
+                    leaves.is_empty(),
+                    "{case}: no door or window in the corridor at x {x}: {:?}",
+                    leaves.iter().map(|l| (l.a, l.b)).collect::<Vec<_>>()
+                );
+                // Both demising walls are built, up to the corridor walls (the one with the
+                // cased opening either side of it).
+                let spans: &[(f64, f64)] = if x > 300.0 { &[(1.0, 7.5), (11.5, 19.0), (28.0, 44.0)] } else { &[(1.0, 19.0), (28.0, 44.0)] };
+                for &(lo, hi) in spans {
+                    assert!(
+                        pl.walls.iter().any(|w| on_axis(w) && w.a.y.min(w.b.y) <= lo * 12.0 && w.a.y.max(w.b.y) >= hi * 12.0),
+                        "{case}: the demising wall at x {x}, y {lo}–{hi} built: {:?} {notes:?}",
+                        wall_lines(&pl)
+                    );
+                }
+            }
+            // The cased opening drawn in a demising wall, nothing crossing it, keeps its header
+            // and is listed with its reason.
+            let header = pl.walls.iter().flat_map(|w| w.extra.iter()).any(|(a, b, lo, _)| {
+                (a.x - 480.0).abs() < 3.0
+                    && (a.y.min(b.y) - 96.0).abs() < 1.0
+                    && (a.y.max(b.y) - 132.0).abs() < 1.0
+                    && (*lo - pl.door_head).abs() < 1e-6
+            });
+            assert!(header, "{case}: the cased opening keeps its header: {:?} {notes:?}", wall_lines(&pl));
+            assert!(
+                notes.iter().any(|n| n.contains("1 gaps in a wall with no door or window") && n.contains("36 in")),
+                "{case}: the cased opening listed: {notes:?}"
+            );
+            // The grid line is no wall: nothing stands outside the shell on its axis.
+            assert!(
+                !pl.walls.iter().any(|w| w.a.y.min(w.b.y) < -1.0 || w.a.y.max(w.b.y) > 47.0 * 12.0),
+                "{case}: no wall from the grid line past the shell: {:?}",
+                wall_lines(&pl)
+            );
+        }
     }
 
     #[test]
