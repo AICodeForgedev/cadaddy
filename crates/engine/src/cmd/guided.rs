@@ -14149,11 +14149,16 @@ struct ReadMark {
 
 /// The device read already that a copy of `e` found at `at` (`size` big) is: the nearest one no
 /// other copy took, of the entry's kind or marked with its lettering, within a tag's reach.
-/// Whether a symbol table entry is a low-voltage device's: its legend row is in a low-voltage
-/// table, its kind is a low-voltage outlet's ([`super::keynotes::lv_kind`]), or it is a
-/// communications or audio-visual appliance (a camera, an access point, a speaker).
+/// Whether a symbol table entry is a low-voltage device's: not a fire alarm device, and its legend
+/// row is in a low-voltage table, its kind is a low-voltage outlet's
+/// ([`super::keynotes::lv_kind`]), or it is a communications or audio-visual appliance (a camera,
+/// an access point, a speaker).
 fn low_voltage_entry(e: &super::symtable::Entry) -> bool {
-    e.low_voltage || super::keynotes::lv_kind(&e.kind) || matches!(e.ifc.as_str(), "IfcCommunicationsAppliance" | "IfcAudioVisualAppliance")
+    // A fire alarm device (an alarm, a detector) is the fire alarm plans' even when a low-voltage
+    // table lists it.
+    let fire_alarm = matches!(e.ifc.as_str(), "IfcAlarm" | "IfcSensor");
+    !fire_alarm
+        && (e.low_voltage || super::keynotes::lv_kind(&e.kind) || matches!(e.ifc.as_str(), "IfcCommunicationsAppliance" | "IfcAudioVisualAppliance"))
 }
 
 fn read_mark_for<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: [f64; 2], size: f64) -> Option<&'a mut ReadMark> {
@@ -21149,18 +21154,34 @@ fn legend_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadad
         .filter_map(|c| c.get("number").and_then(Value::as_str).map(letters))
         .filter(|l| !l.is_empty())
         .collect();
-    if !speaking.is_empty() {
-        let want = |number: &str, d: &str, _: &str, _: &str| {
-            site.contains(&d.trim().to_ascii_uppercase().as_str()) && speaking.contains(&letters(number)) && !seen.contains(number.trim())
-        };
-        for (n, page) in pages_where(job, &want) {
+    if !speaking.is_empty()
+        && let Some(read_pdf) = super::file::io().and_then(|h| h.read_pdf)
+    {
+        let classified: Vec<Value> = job.sheets.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        // A sheet of several views is listed once per view: its page once.
+        let mut tried: BTreeSet<String> = BTreeSet::new();
+        for c in classified.iter().take(MAX_SHEETS_SCANNED) {
+            let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let number = text("number");
+            let base = number.split('/').next().unwrap_or("").trim().to_string();
+            let d = text("discipline").to_ascii_uppercase();
+            if pages.len() >= MAX_LEGEND_SHEETS
+                || !site.contains(&d.as_str())
+                || !speaking.contains(&letters(&base))
+                || seen.contains(&base)
+                || !tried.insert(base.clone())
+            {
+                continue;
+            }
+            let Ok(page) = sheet_page_read(job, c, &mut files, read_pdf, false) else { continue };
             let texts = cadaddy_mepfix::sheet_facts::texts(&page);
             let speaks = legend_tables(&texts).iter().any(|tb| {
-                let t = cadaddy_mepfix::printset::title_trade_discipline(&letters(&n), tb.title);
+                let t = cadaddy_mepfix::printset::title_trade_discipline(&d, tb.title);
                 disciplines.iter().any(|x| x.eq_ignore_ascii_case(&t))
             });
-            if speaks && pages.len() < MAX_LEGEND_SHEETS && seen.insert(n.clone()) {
-                pages.push((n, page));
+            if speaks && seen.insert(base.clone()) {
+                pages.push((base, page));
             }
         }
     }
