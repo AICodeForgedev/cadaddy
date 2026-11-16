@@ -9375,12 +9375,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             .take(80)
             .collect();
         progress_line(&format!(
-            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived) by kind {kinds:?}; copies of devices read already {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
+            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived; {} typed by a luminaire schedule's mark printed by them) by kind {kinds:?}; copies of devices read already {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
             found.entries,
             found.calibrated,
             found.sheets,
             if found.timed_out { " (time or sheet limit reached: the rest not searched)" } else { "" },
             found.added.len(),
+            found.by_schedule_mark,
             found.read_already,
             found.uncued,
             found.known_not_devices,
@@ -14626,6 +14627,9 @@ struct PlanSymbols {
     known_not_devices: usize,
     /// Copies of power or fire alarm drawings on a low-voltage plan: its background, not devices.
     other_trade: usize,
+    /// Copies of a shared-library drawing with a luminaire schedule's mark printed by them:
+    /// luminaires of that type, whatever the library calls the drawing (Q6701).
+    by_schedule_mark: usize,
     zero_rows: Vec<String>,
     asked: usize,
     calibrated: usize,
@@ -14666,6 +14670,159 @@ fn read_mark_for<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: 
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, m)| m)
 }
+
+/// A luminaire type a mark printed on a plan names: its kind (`luminaire`, `wall luminaire`) and
+/// the document that lists it.
+struct ScheduledMark {
+    kind: &'static str,
+    source: String,
+}
+
+/// The luminaire types the set lists, by mark (upper case) (Q6701): its fixture schedules' rows
+/// (on `pages`, the sheets its legends may be on) and its lighting submittals' types.
+fn scheduled_luminaire_marks(pages: &[(String, cadaddy_doc::Drawing)], job: &GuidedJob) -> BTreeMap<String, ScheduledMark> {
+    let (types, _) = fixture_schedule(pages, &|_| true, &plan_device_tags(job));
+    let wall = |m: &str| job.wall_luminaire_types.iter().any(|w| w.trim().eq_ignore_ascii_case(m));
+    let kind_of = |m: &str| if wall(m) { "wall luminaire" } else { "luminaire" };
+    let mut out: BTreeMap<String, ScheduledMark> = types
+        .iter()
+        .map(|t| t.tag.trim().to_ascii_uppercase())
+        .zip(types.iter().map(|t| format!("{}: {} {}", t.source, t.tag.trim(), t.description.trim()).trim().to_string()))
+        .filter(|(m, _)| !m.is_empty())
+        .map(|(m, source)| (m.clone(), ScheduledMark { kind: kind_of(&m), source }))
+        .collect();
+    for m in job.luminaire_types.iter().chain(&job.wall_luminaire_types).map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty()) {
+        let source = format!("lighting submittal: {m}");
+        out.entry(m.clone()).or_insert(ScheduledMark { kind: kind_of(&m), source });
+    }
+    out
+}
+
+/// The luminaire schedule's mark a symbol's import gave it (Q6701): the `TAG` of the block the
+/// PDF import made of its drawing, the mark printed by it.
+fn tagged_mark_of<'a>(
+    d: &cadaddy_doc::Drawing,
+    handles: &[u64],
+    scheduled: &'a BTreeMap<String, ScheduledMark>,
+) -> Option<(String, &'a ScheduledMark)> {
+    handles.iter().take(MAX_TAGGED_HANDLES).find_map(|h| {
+        let e = d.entity(cadaddy_doc::Handle(*h))?;
+        let cadaddy_doc::EntityKind::Insert(ins) = &e.kind else { return None };
+        ins.attribs.iter().filter(|a| a.tag.eq_ignore_ascii_case("TAG")).find_map(|a| {
+            let mark = a.text.value.trim().to_ascii_uppercase();
+            scheduled.get(&mark).map(|m| (mark, m))
+        })
+    })
+}
+
+/// The marks a sheet's symbol blocks carry as their `TAG` (the PDF import puts the mark printed by
+/// a repeated drawing there, sometimes into a neighbour's block): each a text where it is printed.
+fn tag_texts(d: &cadaddy_doc::Drawing) -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
+    d.model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            cadaddy_doc::EntityKind::Insert(ins) => Some(ins),
+            _ => None,
+        })
+        .flat_map(|ins| ins.attribs.iter().filter(|a| a.tag.eq_ignore_ascii_case("TAG") && !a.invisible))
+        .filter(|a| a.text.height.is_finite() && a.text.height > 0.0 && !a.text.value.trim().is_empty())
+        .take(MAX_SHEET_TEXTS)
+        .map(|a| cadaddy_mepfix::sheet_facts::TextItem {
+            value: a.text.value.trim().to_string(),
+            at: a.text.insert.xy(),
+            height: a.text.height,
+            rotation: a.text.rotation,
+        })
+        .collect()
+}
+
+/// A symbol's objects looked at for its import's tag, at most.
+const MAX_TAGGED_HANDLES: usize = 16;
+
+/// The luminaire schedule's mark each shared-library copy on a sheet is printed with (Q6701), by
+/// its place among `hits`: the mark its own symbol block carries (the import's `TAG`), else a
+/// scheduled mark whose lettering is within a tag's reach of it, one mark to one copy, the
+/// nearest pairs first (heads along a track each have their mark beside them, a neighbour's a
+/// little further off); a copy left with no mark of its own takes the nearest one (a mark
+/// printed once for a pair). An entry known by its lettering (a switch's `S`) is what its
+/// lettering says, and the set's own legend drawings are what their rows say: neither looks.
+fn library_copy_marks<'a>(
+    d: &cadaddy_doc::Drawing,
+    hits: &[super::symtable::Hit],
+    entries: &[super::symtable::Entry],
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    sheet: &cadaddy_doc::Drawing,
+    scheduled: &'a BTreeMap<String, ScheduledMark>,
+) -> BTreeMap<usize, (String, &'a ScheduledMark)> {
+    let mut out: BTreeMap<usize, (String, &'a ScheduledMark)> = BTreeMap::new();
+    if scheduled.is_empty() {
+        return out;
+    }
+    let eligible: Vec<usize> = (0..hits.len())
+        .filter(|i| {
+            hits.get(*i)
+                .and_then(|h| entries.get(h.entry))
+                .is_some_and(|e| e.status() == "derived" && e.kind != "not_device" && e.letters.is_empty() && !e.strokes.is_empty())
+        })
+        .collect();
+    let mut open: Vec<usize> = Vec::new();
+    for i in eligible {
+        match hits.get(i).and_then(|h| tagged_mark_of(d, &h.handles, scheduled)) {
+            Some(m) => {
+                out.insert(i, m);
+            }
+            None => open.push(i),
+        }
+    }
+    if open.is_empty() {
+        return out;
+    }
+    // The scheduled marks printed on the sheet: its lettering and its symbol blocks' tags.
+    let tags = tag_texts(sheet);
+    let marks: Vec<(String, (cadaddy_geom::Vec2, cadaddy_geom::Vec2), f64)> = texts
+        .iter()
+        .chain(&tags)
+        .take(MAX_SHEET_TEXTS)
+        .filter_map(|t| {
+            let mark = t.value.trim().to_ascii_uppercase();
+            scheduled.contains_key(&mark).then(|| (mark, text_box(t), t.height))
+        })
+        .collect();
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for &i in &open {
+        let Some(h) = hits.get(i) else { continue };
+        for (j, (_, b, height)) in marks.iter().enumerate() {
+            let gap = box_gap((h.at, h.at), *b);
+            if gap.is_finite() && gap <= super::symtable::TAG_REACH * h.size.max(1e-9).max(*height) && pairs.len() < MAX_MARK_PAIRS {
+                pairs.push((gap, i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut used: BTreeSet<usize> = BTreeSet::new();
+    let take = |i: usize, j: usize, out: &mut BTreeMap<usize, (String, &'a ScheduledMark)>| {
+        if let Some((mark, _, _)) = marks.get(j)
+            && let Some(m) = scheduled.get(mark)
+        {
+            out.insert(i, (mark.clone(), m));
+        }
+    };
+    for &(_, i, j) in &pairs {
+        if !out.contains_key(&i) && used.insert(j) {
+            take(i, j, &mut out);
+        }
+    }
+    // No mark of its own left: the nearest (pairs are nearest first).
+    for &(_, i, j) in &pairs {
+        if !out.contains_key(&i) {
+            take(i, j, &mut out);
+        }
+    }
+    out
+}
+
+/// Copy-and-mark pairs within reach weighed on one sheet, at most.
+const MAX_MARK_PAIRS: usize = 200_000;
 
 /// Plan sheets searched for the symbol table's drawings, at most, and for how long (the rest are
 /// said); questions about drawings nothing explains, at most, each repeating this often or more.
@@ -15118,6 +15275,8 @@ fn plan_symbols(
     }
     out.entries = table.entries.len();
     super::symtable::keep(s.doc_mut()?, &table).map_err(|e| bad("bim_build", format!("symbol table: {e}")))?;
+    // The luminaire types the set's fixture schedules and lighting submittals list, by mark.
+    let scheduled = scheduled_luminaire_marks(pages, job);
     // The plans.
     let d = s.doc()?;
     let disciplines = super::symtable::plan_disciplines();
@@ -15211,7 +15370,9 @@ fn plan_symbols(
         let counts = out.report.by_sheet.entry(number.clone()).or_default();
         counts[0] += found.hits.len();
         let mut circuits_taken: BTreeSet<usize> = BTreeSet::new();
-        for hit in &found.hits {
+        // The luminaire schedule's marks printed with the shared library's copies.
+        let marked = library_copy_marks(d, &found.hits, &table.entries, &scene.texts, &sub, &scheduled);
+        for (hit_i, hit) in found.hits.iter().enumerate() {
             let Some(e) = table.entries.get(hit.entry) else { continue };
             *hits_by_entry.entry(hit.entry).or_default() += 1;
             *out.report.by_row.entry(e.id.clone()).or_default().entry(number.clone()).or_default() += 1;
@@ -15239,6 +15400,15 @@ fn plan_symbols(
                 continue;
             }
             read.entry(key.clone()).or_default().push(at);
+            // A shared-library drawing with a luminaire schedule's mark printed by it (Q6701): a
+            // luminaire of that type. The library only says what the drawing looks like; the
+            // printed mark and its schedule row say what it is (a track head drawn like the
+            // library's data outlet is the schedule's track head).
+            let typed = marked.get(&hit_i).cloned();
+            if typed.is_some() {
+                out.by_schedule_mark += 1;
+            }
+            let low_voltage = e.low_voltage && typed.is_none();
             // Its circuit: the nearest circuit label by it no other copy took.
             let circuit = scene
                 .texts
@@ -15246,7 +15416,7 @@ fn plan_symbols(
                 .enumerate()
                 .filter(|(i, t)| {
                     !circuits_taken.contains(i)
-                        && !e.low_voltage
+                        && !low_voltage
                         && t.at.dist(hit.at) <= 3.0 * reach.max(t.height)
                         && cadaddy_mepfix::sheet_facts::is_circuit_label(&t.value)
                         && !sheet_numbers.contains(&t.value.trim().to_ascii_uppercase())
@@ -15257,40 +15427,56 @@ fn plan_symbols(
                 t.value.trim().to_string()
             });
             let level = job.level_at(at).map_or_else(|| sh.level.clone(), |r| r.level.clone());
-            let drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
-            let derived = (e.status() == "derived").then(|| {
+            let mut drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
+            let derived = (e.status() == "derived" && typed.is_none()).then(|| {
                 format!("derived: the shared symbol library's {} drawing found on {number} ({}); no document of this set lists it", e.name, hit.cue)
             });
+            // What it is: the printed mark's type, else the table entry's kind.
+            let (tag, kind, kind_source, ifc, status, shown_as, cue) = match &typed {
+                Some((mark, m)) => {
+                    drawn_as = format!("{drawn_as}, its type by the mark {mark} printed by it");
+                    (
+                        mark.clone(),
+                        m.kind.to_string(),
+                        m.source.clone(),
+                        "IfcLightFixture".to_string(),
+                        "documented",
+                        String::new(),
+                        "a fixture schedule's mark by it",
+                    )
+                }
+                None => (e.kind.to_ascii_uppercase(), e.kind.clone(), e.source.clone(), e.ifc.clone(), e.status(), e.shown_as.clone(), hit.cue),
+            };
             let handle = hit.handles.first().map(|h| cadaddy_doc::Handle(*h).hex()).unwrap_or_default();
             // Its first stroke is the object; the others are strokes of that one symbol.
             for (i, h) in hit.handles.iter().enumerate() {
                 let f = if i == 0 {
-                    MarkFate::object(&e.kind, &format!("a copy of the symbol table's {} ({})", e.name, e.source))
+                    MarkFate::object(&kind, &format!("a copy of the symbol table's {} ({})", e.name, e.source))
                 } else {
-                    MarkFate::duplicate(&e.kind, &handle, &format!("a stroke of the symbol {handle} draws (the symbol table's {})", e.name))
+                    MarkFate::duplicate(&kind, &handle, &format!("a stroke of the symbol {handle} draws (the symbol table's {})", e.name))
                 };
                 fate(job, &cadaddy_doc::Handle(*h).hex(), f);
             }
             out.added.push(super::readers::ReadDevice {
-                tag: e.kind.to_ascii_uppercase(),
+                tag,
                 at,
                 sheet: number.clone(),
                 level,
                 circuit: circuit.unwrap_or_default(),
                 handle,
-                kind: e.kind.clone(),
-                kind_source: e.source.clone(),
-                ifc_class: e.ifc.clone(),
+                kind,
+                kind_source,
+                ifc_class: ifc,
                 derived: derived.unwrap_or_default(),
                 symbol: Some(super::readers::SymbolFacts {
                     entry: e.id.clone(),
-                    status: e.status().into(),
+                    status: status.into(),
                     as_drawn: super::symtable::signature(&hit.drawn),
                     drawn_as,
-                    shown_as: e.shown_as.clone(),
+                    shown_as,
                     drawn_at: at,
                     turn: hit.turn,
-                    cue: hit.cue.into(),
+                    cue: cue.into(),
                 }),
                 ..super::readers::ReadDevice::default()
             });
@@ -21391,10 +21577,11 @@ const NEAR_TEXTS: usize = 6;
 const NEAR_TEXT_LEN: usize = 160;
 
 /// What a legend or schedule row makes a device marked with its type: a plumbing fixture when
-/// its table is a plumbing fixture schedule; its description's kind ([`legend_kind`]); else a
-/// luminaire when the row or its table is a light fixture's (`LIGHT FIXTURE SCHEDULE`, `6" LED
-/// DOWNLIGHT`); else an equipment connection when its table schedules equipment. None: the row
-/// names no device.
+/// its table is a plumbing fixture schedule; a luminaire when its table is a light fixture
+/// schedule, whatever else its description names (only a lighting kind, an exit sign, is
+/// closer); else its description's kind ([`legend_kind`]); else a luminaire when the row is a
+/// light fixture's (`6" LED DOWNLIGHT`); else an equipment connection when its table schedules
+/// equipment. None: the row names no device.
 /// The kind a legend's or schedule's row names: a known kind ([`row_kind`]), else one minted from
 /// the row's text ([`super::inventory::legend_kind`]).
 pub(crate) fn kind_of_row(row: &cadaddy_mepfix::device_types::LegendRow, plumbing: bool) -> Option<String> {
@@ -21507,13 +21694,18 @@ fn row_kind(row: &cadaddy_mepfix::device_types::LegendRow, plumbing: bool) -> Op
     if table.contains("PLUMBING") || (plumbing && table.contains("FIXTURE")) {
         return Some(("plumbing fixture", "IfcSanitaryTerminal"));
     }
-    if let Some(k) = legend_kind(&row.description) {
-        return Some(k);
-    }
-    let desc = row.description.to_ascii_uppercase();
     let fixtures = !plumbing
         && !table.contains("PLUMBING")
         && cadaddy_mepfix::wordrules::words("schedules.luminaire_table_words").iter().any(|w| table.contains(w));
+    // A luminaire schedule's row is a luminaire (Q6701): the words of its description (`INSTALLED
+    // ONTO JUNCTION BOX`, `WITH RECEPTACLE`, `INTEGRAL OCCUPANCY SENSOR`) say how it is mounted or
+    // what it carries, never another kind. A lighting kind (an exit sign) still names it closer.
+    if let Some(k) = legend_kind(&row.description)
+        && (!fixtures || k.1 == "IfcLightFixture")
+    {
+        return Some(k);
+    }
+    let desc = row.description.to_ascii_uppercase();
     if fixtures || cadaddy_mepfix::wordrules::words("fixtures.luminaire_words").iter().any(|w| desc.contains(w)) {
         return Some(("luminaire", "IfcLightFixture"));
     }
@@ -40904,6 +41096,35 @@ mod tests {
         assert!(l.regions.is_empty(), "another page's extents");
         assert!(l.rows.get("OS1").is_some_and(|r| r.description.contains("OCCUPANCY SENSOR")), "{l:?}");
         assert!(!l.rows.contains_key("XQ"), "a row no plan prints: {l:?}");
+    }
+
+    /// Q6701: a luminaire schedule's row is a luminaire, whatever its description says of how it
+    /// is mounted or what it carries (`INSTALLED ONTO JUNCTION BOX`, a receptacle, a sensor); only
+    /// a lighting kind (an exit sign) names it closer. The same words in a legend's row still name
+    /// their device, and a plumbing fixture schedule's row is a plumbing fixture.
+    #[test]
+    fn a_luminaire_schedules_row_is_a_luminaire_whatever_its_description_mentions() {
+        use cadaddy_mepfix::device_types::LegendRow;
+        let row = |table: &str, description: &str| LegendRow { table: table.into(), description: description.into() };
+        let lum = Some(("luminaire", "IfcLightFixture"));
+        for (table, description) in [
+            ("LIGHT FIXTURE SCHEDULE", "6\" LED DOWNLIGHT INSTALLED ONTO JUNCTION BOX"),
+            ("LIGHT FIXTURE SCHEDULE", "4\" CYLINDER, MOUNTED TO RECESSED JUNCTION BOX"),
+            ("LUMINAIRE SCHEDULE", "UNDERCABINET STRIP WITH INTEGRAL RECEPTACLE"),
+            ("LIGHTING FIXTURE SCHEDULE", "2X4 TROFFER WITH INTEGRAL OCCUPANCY SENSOR"),
+            ("FIXTURE SCHEDULE", "WALL PACK, PHOTOCELL AND SWITCH CONTROLLED"),
+        ] {
+            assert_eq!(row_kind(&row(table, description), false), lum, "{table}: {description}");
+            assert_eq!(kind_of_row(&row(table, description), false).as_deref(), Some("luminaire"), "{table}: {description}");
+        }
+        assert_eq!(row_kind(&row("LIGHT FIXTURE SCHEDULE", "EXIT SIGN, RED LETTERS"), false), Some(("exit_sign", "IfcLightFixture")));
+        assert_eq!(row_kind(&row("SYMBOL LEGEND", "JUNCTION BOX"), false), Some(("junction_box", "IfcJunctionBox")));
+        assert_eq!(row_kind(&row("ELECTRICAL LEGEND", "4\" SQUARE JUNCTION BOX, CEILING"), false), Some(("junction_box", "IfcJunctionBox")));
+        assert_eq!(
+            row_kind(&row("PLUMBING FIXTURE SCHEDULE", "SINK WITH GARBAGE DISPOSER JUNCTION BOX"), false),
+            Some(("plumbing fixture", "IfcSanitaryTerminal"))
+        );
+        assert_eq!(row_kind(&row("FIXTURE SCHEDULE", "MOP SINK"), true), Some(("plumbing fixture", "IfcSanitaryTerminal")), "a plumbing sheet's");
     }
 
     /// Q6165: what a mark resolves to. A row's description (`legend_kind`), else its table (a

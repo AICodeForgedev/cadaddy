@@ -789,7 +789,7 @@ fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 }
 
 /// The middle of a text's lettering (its point is the start of its baseline).
-fn text_middle(t: &TextItem) -> Vec2 {
+pub(crate) fn text_middle(t: &TextItem) -> Vec2 {
     let n = t.value.trim().chars().count() as f64;
     t.at + Vec2::from_angle(t.rotation) * (0.3 * t.height * n) + Vec2::from_angle(t.rotation + std::f64::consts::FRAC_PI_2) * (0.5 * t.height)
 }
