@@ -1445,8 +1445,20 @@
    ]
   },
   "equipment.air_device_system": {
-   "source": "trade practice: an air device mark's letters and the air system it serves (CD-1: supply) (moved from equip_reader.rs)",
+   "source": "trade practice: an air device mark's letters and the air system it serves (CD-1: supply; S-1 supply, R-1 return, E-1 exhaust, the one-letter marks a mechanical plan tags its diffusers and grilles with, Q6698; T- is left out: it marks thermostats too) (moved from equip_reader.rs)",
    "pairs": [
+    [
+     "S",
+     "SA"
+    ],
+    [
+     "R",
+     "RA"
+    ],
+    [
+     "E",
+     "EA"
+    ],
     [
      "CD",
      "SA"

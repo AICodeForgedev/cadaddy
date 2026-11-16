@@ -1253,6 +1253,32 @@ mod tests {
         assert!(meaning("FD", "M-102", &own).is_some_and(|m| m.source.starts_with("M-102")));
     }
 
+    /// A set whose air device schedule marks its supply diffusers `SD-2` (Q6698): `SD` is that
+    /// air device's code, no smoke damper, unless a legend of the set says it is a damper. With
+    /// no schedule and no legend, the rules data's `SD` is one of the codes the trades also mark
+    /// air devices with: a damper by it alone only in a duct at a rated wall.
+    #[test]
+    fn an_air_device_schedules_mark_is_no_damper_and_sd_by_rule_alone_is_ambiguous() {
+        let air = vec![cadaddy_walk3d::AirDeviceType { tag: "SD-2".into(), properties: BTreeMap::new(), source: "M-601".into() }];
+        let sd = meaning_in("SD", "M-101", &[], &air);
+        assert!(sd.as_ref().is_some_and(|m| m.kind.is_none() && m.source.contains("air device schedule") && m.source.contains("SD-2")), "{sd:?}");
+        // Another code of the same set is still the rules data's.
+        assert!(meaning_in("FSD", "M-101", &[], &air).is_some_and(|m| m.kind.is_some_and(|k| k.kind == "fire_smoke")));
+        // The set's legend first: SD = SMOKE DAMPER there is a damper whatever the schedule.
+        let rows = legend(&legend_sheet(0.0, 100.0, &[("SD", "SMOKE DAMPER"), ("FD", "FIRE DAMPER")]), "M-001");
+        assert!(meaning_in("SD", "M-101", &rows, &air).is_some_and(|m| m.kind.is_some_and(|k| k.kind == "smoke")));
+        // By the rules data alone: SD is ambiguous, FSD not; a legend's SD is not.
+        let by_rule = |code: &str, set: &[LegendEntry]| {
+            let m = meaning_in(code, "M-101", set, &[]).expect("known");
+            let f = Found { code: code.into(), kind_source: m.source, ..Found::default() };
+            air_device_code_by_rule(&f)
+        };
+        assert!(by_rule("SD", &[]));
+        assert!(by_rule("CD", &[]));
+        assert!(!by_rule("FSD", &[]));
+        assert!(!by_rule("SD", &rows));
+    }
+
     #[test]
     fn tags_are_read_with_their_leaders_and_never_from_the_legend() {
         let rows =

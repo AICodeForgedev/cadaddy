@@ -1192,7 +1192,10 @@ fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks:
     // the symbol with it): it tags no other box, as a callout bubble's sheet number tags none.
     let (texts, owners): (Vec<(String, Vec2, String, f64)>, Vec<Option<cadaddy_doc::Handle>>) =
         pen_texts_owned(d, bg).into_iter().map(|(t, at, layer, h, owner)| ((t, at, layer, h), owner)).unzip();
-    let tags_box = |j: usize, owner: Option<cadaddy_doc::Handle>| owners.get(j).copied().flatten().is_none_or(|o| Some(o) == owner);
+    // (An attribute left among the tags is an air device's mark: it tags its own symbol and the
+    // boxes drawn on the sheet by it, its symbol often being only the tag's bubble, Q6698.)
+    let tags_box =
+        |j: usize, owner: Option<cadaddy_doc::Handle>| owner.is_none() || owners.get(j).copied().flatten().is_none_or(|o| Some(o) == owner);
     let tag_ix: Vec<usize> =
         texts.iter().enumerate().filter(|(_, (t, ..))| is_terminal_tag(t) || listed(t)).map(|(i, _)| i).take(MAX_TERMINALS * 4).collect();
     // A callout's sheet number and a room's boxed number look like marks: no air device's tag.
@@ -1210,6 +1213,7 @@ fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks:
     // however its face is drawn (a wall register at a duct's end, its outline in strokes): its
     // box is the symbol's extent, its kind its mark's air system (an attribute left in
     // `tag_ix` is an air device's mark by its letters).
+    let by_mark_from = candidates.len();
     if all_layers {
         for &j in &tag_ix {
             let Some(o) = owners.get(j).copied().flatten() else { continue };
@@ -1282,6 +1286,9 @@ fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks:
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(j, gap, _)| (j, gap));
         let (mark, size_in, cfm) = tag.map(|(j, _)| tag_block(&texts, j)).unwrap_or_default();
+        // A symbol taken for an air device by its mark alone (its bubble, its lettering) stands
+        // behind a box drawn by the mark: the drawn box is the device when one took the mark.
+        let tag = tag.map(|(j, gap)| (j, if i >= by_mark_from { gap + MARK_ONLY_BEHIND } else { gap }));
         read.push((DetectedTerminal { kind: (*kind).into(), at, confidence: 0.7, mark, size_in, cfm }, tag.filter(|_| *needs_tag)));
         if read.len() >= MAX_TERMINALS {
             break;
@@ -1306,6 +1313,10 @@ fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks:
     }
     terminals
 }
+
+/// How much farther than its gap a symbol taken for an air device by its mark alone stands from
+/// that mark, beside a drawn box that took it ([`detect_terminals_with`]).
+const MARK_ONLY_BEHIND: f64 = 1.0e6;
 
 /// The extent of the PDF symbol block reference `o` (a `PDF-SYM-n` of at most 64 pieces), where
 /// it is placed.
@@ -3376,22 +3387,22 @@ mod tests {
         );
     }
 
-    /// A schedule's own marks tag its air devices whatever their letters (Q6698): `S1` and `R-1`
+    /// A schedule's own marks tag its air devices whatever their letters (Q6698): `A1` and `B-1`
     /// kept as symbols' attributes are no rule's air device letters, so the plain reading drops
-    /// them; read with the set's air device schedule marks they are its devices, `S1` as the
+    /// them; read with the set's air device schedule marks they are its devices, `A1` as the
     /// plan prints it, and a symbol whose attribute is no mark of the schedule (`K4`) is none.
     #[test]
     fn a_schedules_marks_tag_its_air_devices_whatever_their_letters() {
         let mut p = Print::new().with_both_pens();
-        symbol_grille(&mut p.d, [0.0, 0.0], Some(("S1", [16.0, 4.0], false, false)));
-        symbol_grille(&mut p.d, [400.0, 0.0], Some(("R1", [416.0, 4.0], false, false)));
+        symbol_grille(&mut p.d, [0.0, 0.0], Some(("A1", [16.0, 4.0], false, false)));
+        symbol_grille(&mut p.d, [400.0, 0.0], Some(("B1", [416.0, 4.0], false, false)));
         symbol_grille(&mut p.d, [800.0, 0.0], Some(("K4", [816.0, 4.0], false, false)));
-        assert!(detect_terminals(&p.d, true, false).is_empty(), "no rule knows S or R as an air device's letters");
-        let marks = ["S1".to_string(), "R-1".to_string(), "S2".to_string()];
+        assert!(detect_terminals(&p.d, true, false).is_empty(), "no rule knows A or B as an air device's letters");
+        let marks = ["A1".to_string(), "B-1".to_string(), "A2".to_string()];
         let mut got: Vec<(String, [f64; 2])> =
             air_devices_marked(&p.d, Some(12.0), &marks).into_iter().map(|t| (t.mark, [t.at.x.round(), t.at.y.round()])).collect();
         got.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
-        assert_eq!(got, vec![("S1".to_string(), [0.0, 0.0]), ("R1".to_string(), [400.0, 0.0])]);
+        assert_eq!(got, vec![("A1".to_string(), [0.0, 0.0]), ("B1".to_string(), [400.0, 0.0])]);
         // A sheet left at paper size (1/4" = 1'-0": 0.25 units per foot) reads the same devices,
         // at the sheet's places.
         let k = 0.25 / 12.0;
@@ -3414,6 +3425,29 @@ mod tests {
         assert_eq!(paper, got);
         assert!(air_devices_marked(&p.d, Some(12.0), &[]).is_empty());
         assert_eq!(mark_key(" sd-2 "), "SD2");
+    }
+
+    /// One-letter marks (`R-1` return, `S-4` supply) are air devices' marks (Q6698). A mark the
+    /// import kept as the attribute of its tag's bubble tags the grille drawn by the bubble: the
+    /// grille is the device, at its own place; a bubble with no drawn device by it stands for its
+    /// device.
+    #[test]
+    fn a_one_letter_mark_on_its_bubble_tags_the_grille_drawn_by_it() {
+        let mut p = Print::new().with_both_pens();
+        p.barred_box(false, [0.0, 0.0], 12.0);
+        let mut bubble = cadaddy_doc::Block::new("PDF-SYM-8");
+        let circle = EntityKind::Circle(cadaddy_doc::Circle { center: cadaddy_geom::Vec3::ZERO, radius: 8.0 });
+        bubble.entities.push(cadaddy_doc::Entity { handle: p.d.new_handle(), common: cadaddy_doc::Common::default(), kind: circle });
+        p.d.blocks.insert("PDF-SYM-8".into(), std::sync::Arc::new(bubble));
+        symbol_insert(&mut p.d, "PDF-SYM-8", [34.0, 0.0], Some(("R-1", [30.0, -2.0], false, false)));
+        symbol_insert(&mut p.d, "PDF-SYM-8", [600.0, 0.0], Some(("S-4", [596.0, -2.0], false, false)));
+        let mut got: Vec<(String, [f64; 2], String)> =
+            detect_terminals(&p.d, true, false).into_iter().map(|t| (t.kind, [t.at.x.round(), t.at.y.round()], t.mark)).collect();
+        got.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        assert_eq!(
+            got,
+            vec![("return_grille".to_string(), [0.0, 0.0], "R-1".to_string()), ("supply_diffuser".to_string(), [600.0, 0.0], "S-4".to_string())]
+        );
     }
 
     /// A tag names one air device: two grilles' boxes beside one tag are one grille, the box
