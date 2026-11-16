@@ -4155,6 +4155,64 @@ fn device_census(
             }
         }
     }
+    // A tag set off its symbol on a leader names the symbol drawn at the leader's far end (Q6718):
+    // its device goes on that symbol, not where the import made the block round the tag (the
+    // tag's lettering and the leader's first piece). A tag with leaders to two symbols, or one
+    // to two drawn alike back to back, names both: the second is a device of its own.
+    let mut on_leader: BTreeMap<u64, Vec<cadaddy_geom::Vec2>> = BTreeMap::new();
+    let drawn_g = std::cell::OnceCell::new();
+    for (g, syms) in symbols.iter_mut().enumerate() {
+        let mut heights: Vec<f64> =
+            syms.iter().filter(|(t, _, _, _)| !t.is_empty()).filter_map(|(_, _, _, tag_at)| tag_at.map(|(_, th)| th)).collect();
+        if heights.is_empty() {
+            continue;
+        }
+        heights.sort_by(f64::total_cmp);
+        let th = heights.get(heights.len() / 2).copied().unwrap_or(DEFAULT_MARK_HEIGHT);
+        let page: Vec<&TextItem> = texts.get(g).into_iter().flatten().collect();
+        let found = super::labelspot::LeaderSymbols::of(
+            d,
+            objects.get(g).into_iter().flatten().map(|e| e.as_ref()),
+            drawn_g.get_or_init(|| super::labelspot::drawn_copies(d)),
+            &page,
+            th,
+        );
+        let before: Vec<(cadaddy_doc::Handle, cadaddy_geom::Vec2)> = syms.iter().map(|(_, at, h, _)| (*h, *at)).collect();
+        for (tag, at, h, tag_at) in syms.iter_mut() {
+            let Some((p, th)) = *tag_at else { continue };
+            if tag.is_empty() {
+                continue;
+            }
+            let label = TextItem { value: tag.clone(), at: p, height: th, rotation: 0.0 };
+            // The lines printed with it (its circuit label under it): a leader may leave from them.
+            let with: Vec<&TextItem> = page
+                .iter()
+                .copied()
+                .filter(|u| {
+                    let dy = p.y - u.at.y;
+                    dy > 0.3 * th && dy <= MARK_OVER_LABEL_H * th && (u.at.x - p.x).abs() <= th
+                })
+                .collect();
+            let spots = found.named(&label, &with, *h);
+            let Some(first) = spots.first().copied() else { continue };
+            let moved = first.dist(*at) > super::labelspot::LEADER_SNAP_H * th;
+            // A second symbol is no other symbol block's own.
+            let others: Vec<cadaddy_geom::Vec2> = spots
+                .iter()
+                .skip(1)
+                .copied()
+                .filter(|q| !before.iter().any(|(oh, o)| oh != h && o.dist(*q) <= super::labelspot::LEADER_SNAP_H * th))
+                .collect();
+            if !moved && others.is_empty() {
+                continue;
+            }
+            if moved {
+                *at = first;
+                on_shape.remove(&h.0);
+            }
+            on_leader.insert(h.0, others);
+        }
+    }
     // Sheet numbers: the set's, and each loaded sheet's own title block.
     let mut sheet_numbers = std::collections::BTreeSet::new();
     let listed = job.sheets.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array);
@@ -4903,6 +4961,11 @@ fn device_census(
             let outlines = || outlines_g.get_or_init(|| fixture_outlines(objects.get(g).into_iter().flatten().map(|e| &e.kind)));
             for t in sheet_texts.iter().filter(|t| luminaire(t.value.trim()) && !legend.covers(t.at)) {
                 let reach = LONE_MARK_REACH_H * t.height;
+                // A read symbol's own tag: its device is made already, on the symbol, wherever the
+                // tag's leader took it (Q6718).
+                if taken_labels.iter().any(|p| p.dist(t.at) <= TAKEN_BARE_EPS_H * t.height) {
+                    continue;
+                }
                 if job.level_at([t.at.x, t.at.y]).is_some_and(|r| !super::printmep::building_level(&r.level)) {
                     continue;
                 }
@@ -5147,6 +5210,26 @@ fn device_census(
         if cadaddy_doc::Handle::parse_hex(&dv.handle).is_some_and(|h| on_shape.contains(&h.0)) {
             dv.spot = super::symbolshape::SHAPE_SPOT_BASIS.to_string();
         }
+    }
+    // A device on the symbol its tag's leader ends on says so, and the second symbol the tag
+    // names (two back to back) is a second device (Q6718).
+    let mut second: Vec<super::readers::ReadDevice> = Vec::new();
+    for dv in c.placed.iter_mut() {
+        let Some(others) = cadaddy_doc::Handle::parse_hex(&dv.handle).and_then(|h| on_leader.get(&h.0)) else { continue };
+        if dv.spot.is_empty() {
+            dv.spot = super::labelspot::Spot::Leader.basis(&dv.tag, &dv.sheet);
+        }
+        for p in others {
+            let mut copy = dv.clone();
+            copy.at = [p.x, p.y];
+            copy.spot =
+                format!("{} (the second of two symbols it names, drawn back to back)", super::labelspot::Spot::Leader.basis(&dv.tag, &dv.sheet));
+            second.push(copy);
+        }
+    }
+    for dv in second {
+        *c.by_type.entry(dv.tag.clone()).or_default() += 1;
+        c.placed.push(dv);
     }
     // Replicate devices on typical-floor sheets: a sheet covering levels [2,3,4] places its
     // devices on each of those levels (the primary is already placed; clone for the rest).
@@ -39598,6 +39681,124 @@ mod tests {
         assert_eq!(got, want, "{r:#}");
         assert_eq!(r["luminaires_by_bare_mark"], json!(3), "{r:#}");
         assert!(job.devices.iter().all(|d| d.kind.contains("luminaire") || d.tag != "D"), "{:?}", job.devices);
+    }
+
+    /// fix-leader-symbol-at-tag (Q6718): a wall fixture's type tag printed clear of its symbol with
+    /// a leader to it names the symbol at the leader's far end. A corridor (each wall's two
+    /// faces) with a wall sconce drawn as an arc on the lower wall's corridor face at four places,
+    /// its mark `W7` over its circuit label 5 ft along the corridor, a leader from the mark to the
+    /// arc (straight, or with a level shoulder first); at the last place two units back to back,
+    /// an arc on each face of the wall. Plotted and read back as a PDF, the import makes the
+    /// block round the tag (its lettering), and the arcs stay loose linework. Each luminaire goes
+    /// on its arc (within 6 in), the back-to-back pair is two, and no second one is made at the
+    /// tag. Before the fix every one was at its tag, 60-70 in from its arc, and the pair was one.
+    #[test]
+    fn a_tag_on_a_leader_names_the_symbol_at_the_leaders_far_end() {
+        use cadaddy_doc::{Arc, Drawing, Line};
+        let mut d = Drawing::default();
+        let add = |d: &mut Drawing, k: EntityKind| {
+            d.add(&Space::Model, Common { layer: "E-LITE".into(), ..Common::default() }, k).ok();
+        };
+        let line = |d: &mut Drawing, a: (f64, f64), b: (f64, f64)| {
+            add(d, EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) }));
+        };
+        for y in [995.0, 1000.0, 1072.0, 1077.0] {
+            line(&mut d, (200.0, y), (3200.0, y));
+        }
+        let arc = |d: &mut Drawing, x: f64, y: f64, start: f64| {
+            add(d, EntityKind::Arc(Arc { center: Vec3::new(x, y, 0.0), radius: 6.0, start, end: start + std::f64::consts::PI }));
+        };
+        let xs = [600.0, 1400.0, 2200.0, 2900.0];
+        for (i, x) in xs.iter().enumerate() {
+            arc(&mut d, *x, 1000.0, 0.0);
+            let (tx, ty) = (x + 60.0, 1040.0);
+            add(&mut d, EntityKind::Text(text("W7", tx, ty, 9.0)));
+            add(&mut d, EntityKind::Text(text("Q-14", tx, ty - 12.0, 9.0)));
+            if i % 2 == 0 {
+                line(&mut d, (tx - 2.0, ty + 3.0), (x + 3.0, 1005.0));
+            } else {
+                line(&mut d, (tx - 2.0, ty + 3.0), (tx - 14.0, ty + 3.0));
+                line(&mut d, (tx - 14.0, ty + 3.0), (x + 3.0, 1005.0));
+            }
+        }
+        // The last one's twin on the wall's other face.
+        arc(&mut d, 2900.0, 995.0, std::f64::consts::PI);
+        // 36 x 24 in sheet at 1/8 in = 1 ft (model in inches).
+        let opts = cadaddy_io::pdf::PdfOptions {
+            paper_mm: Some((24.0 * 25.4, 36.0 * 25.4)),
+            landscape: Some(true),
+            fit: Some(true),
+            window: Some(cadaddy_geom::Bounds2::new(cadaddy_geom::Vec2::new(0.0, 0.0), cadaddy_geom::Vec2::new(36.0 * 96.0, 24.0 * 96.0))),
+            margins: Some([0.0; 4]),
+            compress: true,
+            stamp: Some(false),
+            hyperlinks: false,
+            ..cadaddy_io::pdf::PdfOptions::default()
+        };
+        let pdf = cadaddy_io::pdf::pdf(&d, &Space::Model, &opts).unwrap_or_else(|e| panic!("{e}"));
+        let imp =
+            cadaddy_io::pdf_read::read(&pdf, &cadaddy_io::pdf_read::PdfOptions { scale: Some(96.0), ..cadaddy_io::pdf_read::PdfOptions::default() })
+                .unwrap_or_else(|e| panic!("{e}"));
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [{"number": "E-901", "sheet_type": "plan"}]}));
+        job.sheets_loaded = true;
+        job.wall_luminaire_types = vec!["W7".into()];
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        {
+            let Ok(sd) = s.doc_mut() else { panic!("no drawing") };
+            for (name, b) in imp.drawing.blocks.iter() {
+                sd.blocks.insert(name.clone(), b.clone());
+            }
+            for e in imp.drawing.model.iter() {
+                sd.add(&Space::Model, e.common.clone(), e.kind.clone()).ok();
+            }
+        }
+        // The import made a symbol block round each tag: its point is at the tag, off the arc.
+        let inserts: Vec<cadaddy_geom::Vec2> = s
+            .doc()
+            .map(|d| {
+                d.model
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EntityKind::Insert(i) if i.attribs.iter().any(|a| a.tag == "TAG" && a.text.value == "W7") => Some(i.insert.xy()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(inserts.len(), 4, "the import's symbol blocks at the tags");
+        assert!(inserts.iter().all(|p| xs.iter().all(|x| cadaddy_geom::Vec2::new(*x, 1003.0).dist(*p) > 40.0)), "{inserts:?}");
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: "E-901".into(), lo, hi });
+        job.sheet_regions.push(SheetRegion {
+            number: "E-901".into(),
+            level: "1".into(),
+            discipline: "E".into(),
+            kind: "plan".into(),
+            rect: [0.0, 0.0, 3456.0, 2304.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        });
+        let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+        let lums: Vec<&super::super::readers::ReadDevice> = job.devices.iter().filter(|d| d.kind.contains("luminaire")).collect();
+        let at = |dv: &super::super::readers::ReadDevice| cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
+        // Each arc drawn (four on the corridor face, the twin on the other face) has its luminaire.
+        let arcs: Vec<cadaddy_geom::Vec2> =
+            xs.iter().map(|x| cadaddy_geom::Vec2::new(*x, 1003.0)).chain([cadaddy_geom::Vec2::new(2900.0, 992.0)]).collect();
+        let got: Vec<[i64; 2]> = lums.iter().map(|dv| [dv.at[0].round() as i64, dv.at[1].round() as i64]).collect();
+        assert_eq!(lums.len(), 5, "one luminaire per symbol, none at a tag: {got:?} {r:#}");
+        for a in &arcs {
+            assert!(lums.iter().any(|dv| at(dv).dist(*a) <= 6.0), "no luminaire within 6 in of the arc at {a:?}: {got:?}");
+        }
+        for dv in &lums {
+            assert!(arcs.iter().any(|a| at(dv).dist(*a) <= 6.0), "a luminaire off every arc: {:?} {got:?}", dv.at);
+            assert!(dv.spot.starts_with("at the end of the leader from its label W7 on E-901"), "{}", dv.spot);
+            assert_eq!(dv.tag, "W7");
+        }
     }
 
     #[test]
