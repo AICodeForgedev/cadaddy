@@ -53,6 +53,9 @@ pub(crate) const REPORT_FILE: &str = "route/report.json";
 /// Each routed leg's path as a cable runs it where that is not the raceway's (through the studs
 /// of the room's walls): what a cable alternative is measured on.
 pub(crate) const CABLE_FILE: &str = "route/cable.json";
+/// The conductors the last routing brought into each box (its report's `box_fill.pending`, before
+/// the box fill check put its findings there): cutting the pieces again sizes the boxes by it.
+pub(crate) const BOX_PENDING_FILE: &str = "route/box-pending.json";
 /// The specification's wiring methods as the job read them (the router's input).
 pub(crate) const METHODS_FILE: &str = "route/methods.json";
 const RULES: &str = include_str!("conduitroute.json");
@@ -6512,6 +6515,12 @@ fn box_fix(
 pub(crate) fn check_box_fill(d: &mut Drawing, report: &mut Value) {
     let rl = rules();
     let Some(pending) = report["box_fill"]["pending"].as_array().cloned() else { return };
+    // Kept beside the report (which keeps the check's findings in its place): cutting the pieces
+    // again from the stored routing (one run laid again, Q6687) sizes the boxes and their
+    // pigtails by it as the routing did.
+    if let Ok(b) = serde_json::to_vec(&pending) {
+        d.embedded.insert(BOX_PENDING_FILE.into(), std::sync::Arc::new(b));
+    }
     // The routing's view: what it brought into each device's box.
     let routed: HashMap<String, &Value> = pending.iter().filter_map(|p| Some((p["device"].as_str()?.to_ascii_uppercase(), p))).collect();
     // The pieces' view: what enters each box as built.

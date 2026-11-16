@@ -114,6 +114,24 @@ fn pieces(s: &mut Session, c: &str) -> Vec<String> {
     out
 }
 
+/// The takeoff's lines of every circuit but `but` (kind, item, size, quantity), sorted.
+fn takeoff_but(s: &mut Session, but: &str) -> Vec<String> {
+    let t = s.execute("conduit.takeoff", &json!({"group_by": ["circuit"], "price": false})).expect("takeoff");
+    let mut v: Vec<String> = t["lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| {
+            l["circuit"]
+                .as_str()
+                .is_some_and(|c| !c.is_empty() && !c.split(',').any(|x| x.trim() == but.trim_start_matches("LP1-") || x.trim() == but))
+        })
+        .map(|l| format!("{} | {} | {} | {} | {:.2}", l["circuit"], l["kind"], l["item"], l["size"], l["qty"].as_f64().unwrap_or(0.0)))
+        .collect();
+    v.sort();
+    v
+}
+
 /// The device of circuit `c` farthest north: its handle and plan centre (inches).
 fn north_device(s: &mut Session, c: &str) -> (String, [f64; 2]) {
     let d = s.doc().expect("doc");
@@ -146,6 +164,10 @@ fn one_run_is_laid_again_through_a_waypoint_keeping_its_circuit_and_every_other_
     assert!(!all0.is_empty(), "routed runs in the spec");
     let lp13 = pieces(&mut s, "LP1-3");
     assert!(!lp13.is_empty(), "LP1-3 has its pieces");
+    let takeoff0 = takeoff_but(&mut s, "LP1-1");
+    assert!(!takeoff0.is_empty(), "the other circuit's takeoff lines");
+    // The conductors the routing brought into each box are kept for a later cut.
+    assert!(s.doc().expect("doc").embedded.contains_key("route/box-pending.json"));
     // The leg to the receptacle in the north wing.
     let target = run_ending_near(&runs(&mut s, json!({"circuit": "LP1-1", "points": true})), [120.0, 480.0]).expect("a run to the north receptacle");
     let id = target["run"].as_str().expect("id").to_string();
@@ -188,6 +210,8 @@ fn one_run_is_laid_again_through_a_waypoint_keeping_its_circuit_and_every_other_
     assert_eq!(others(&all1, &id), others(&all0, &id));
     assert_eq!(r["other_runs_kept"].as_u64(), Some(all0.len() as u64 - 1), "{r:#}");
     assert_eq!(pieces(&mut s, "LP1-3"), lp13);
+    // Its sizes and quantities too (boxes, wire, raceway, supports).
+    assert_eq!(takeoff_but(&mut s, "LP1-1"), takeoff0);
     assert!(pieces(&mut s, "LP1-1").iter().any(|p| p == "wire"), "the circuit's wire is cut again");
     // The routed path is kept beside the one laid.
     let spec = s.execute("bspec.get", &json!({})).expect("spec");

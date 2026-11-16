@@ -808,6 +808,25 @@ fn cut_and_store(s: &mut Session, sp: &BuildingSpec, delta_ft: f64, line: Value)
     let n = list.len();
     report["run_edits"]["list"] = json!(list);
     report["run_edits"]["applied"] = json!(n);
+    // The boxes sized by the conductors the routing brought into each (the stored report keeps
+    // the box fill check's findings in their place).
+    // A model routed before they were kept: the routing worked out once more for them alone (its
+    // runs not taken: the stored ones stay), and kept.
+    let kept = d.embedded.get(super::BOX_PENDING_FILE).and_then(|b| serde_json::from_slice::<Value>(b).ok()).filter(Value::is_array);
+    let pending = match kept {
+        Some(p) => Some(p),
+        None => {
+            let fresh = super::route(d, &super::unrouted(d, sp));
+            let p = fresh.report["box_fill"]["pending"].clone();
+            if let Ok(b) = serde_json::to_vec(&p) {
+                d.embedded.insert(super::BOX_PENDING_FILE.into(), std::sync::Arc::new(b));
+            }
+            p.is_array().then_some(p)
+        }
+    };
+    if let Some(p) = pending {
+        report["box_fill"]["pending"] = p;
+    }
     d.building_spec = Some(sp.to_json()).into();
     let cut = super::cut_pieces(d, sp, &report);
     s.touch();
