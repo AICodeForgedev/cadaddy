@@ -625,21 +625,31 @@ fn access_point() -> Vec<Stroke> {
 }
 
 /// fix-lv-plan-devices-not-read: a low-voltage set numbered in the landscape series (`QL-1 LOW
-/// VOLTAGE LEGEND AND NOTES` with its legend, `QL-2 LOW VOLTAGE PLAN - LEVELS 1 & 2` printed as two
-/// floor views). Filed as the low-voltage trade's by their titles (the classifier's rule), the
+/// VOLTAGE LEGEND AND NOTES` with its legend, `QL-2 LOW VOLTAGE PLAN - LEVELS 1 & 2` printed as
+/// two floor views). Filed as the low-voltage trade's by their titles (the classifier's rule), the
 /// legend's drawings with no mark (a wireless access point, a card reader, a data outlet) are
-/// found on each floor's view, two of each, each on its view's floor with its row the source.
-/// Before: its legend sheet taught the symbol table nothing (only electrical and MEP sheets did),
-/// and numbered as landscape sheets neither was read.
+/// found on each floor's view, two of each, each on its view's floor with its row the source. The
+/// same when the legend sheet's title block was misread (a riser diagram's `1ST FLOOR` taken for
+/// its title, so it stays a landscape sheet): its legend's own header names the low-voltage
+/// devices. Before: a low-voltage legend taught the symbol table nothing (only electrical and MEP
+/// sheets did), and numbered as landscape sheets neither sheet was read.
 #[test]
 fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view() {
-    let run = |classified: bool| {
+    let run = |classified: bool, notes: &str| {
         let discipline = |title: &str| if classified { cadaddy_mepfix::printset::title_trade_discipline("L", title) } else { "L".to_string() };
         let mut set = Set::new();
         set.sheet("QL-1", "legend", true, |set, x0| {
-            set.legend(x0, &[("WIRELESS ACCESS POINT", access_point()), ("CARD READER", card_reader()), ("DATA OUTLET", triangle())]);
+            set.text([x0 + 1.0, 20.0], "SYMBOL");
+            set.text([x0 + 1.6, 20.0], "DESCRIPTION - LOW VOLTAGE DEVICES");
+            for (i, (words, strokes)) in
+                [("WIRELESS ACCESS POINT", access_point()), ("CARD READER", card_reader()), ("DATA OUTLET", triangle())].iter().enumerate()
+            {
+                let y = 19.7 - 0.3 * i as f64;
+                set.text([x0 + 1.6, y], words);
+                set.draw(strokes, [x0 + 1.2, y + 0.04], 0);
+            }
         });
-        set.retag(&discipline("LOW VOLTAGE LEGEND AND NOTES"), &[]);
+        set.retag(&discipline(notes), &[]);
         set.sheet("QL-2", "plan", true, |set, x0| {
             for (left, right) in [(x0 + 1.0, x0 + 17.0), (x0 + 19.0, x0 + 35.0)] {
                 let (lo, hi) = set.room([left, 2.0], [right, 20.0]);
@@ -666,17 +676,19 @@ fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view()
         }
         set.search(&shipped(), None)
     };
-    let found = run(true);
-    let mut got: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for dv in &found.added {
-        *got.entry((dv.level.clone(), dv.kind.clone())).or_default() += 1;
-    }
     let want: BTreeMap<(String, String), usize> = ["1", "2"]
         .iter()
         .flat_map(|l| ["wireless_access_point", "low_voltage_device", "data_outlet"].map(|k| ((l.to_string(), k.to_string()), 2)))
         .collect();
-    assert_eq!(got, want, "{:#?}", found.added);
-    assert!(found.added.iter().all(|dv| dv.sheet == "QL-2" && dv.kind_source.starts_with("QL-1 legend: ")), "{:#?}", found.added);
-    // Numbered as landscape sheets: no legend speaks and no plan is searched.
-    assert!(run(false).added.is_empty());
+    for notes in ["LOW VOLTAGE LEGEND AND NOTES", "1ST FLOOR"] {
+        let found = run(true, notes);
+        let mut got: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for dv in &found.added {
+            *got.entry((dv.level.clone(), dv.kind.clone())).or_default() += 1;
+        }
+        assert_eq!(got, want, "{notes}: {:#?}", found.added);
+        assert!(found.added.iter().all(|dv| dv.sheet == "QL-2" && dv.kind_source.starts_with("QL-1 legend: ")), "{:#?}", found.added);
+    }
+    // Numbered as landscape sheets: no plan is searched.
+    assert!(run(false, "LOW VOLTAGE LEGEND AND NOTES").added.is_empty());
 }

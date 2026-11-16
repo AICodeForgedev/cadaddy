@@ -21275,6 +21275,25 @@ fn legend_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadad
             )
         })
         .collect();
+    // A sheet numbered in a site series whose own legend's header names a trade those legends
+    // speak for (`DESCRIPTION - LOW VOLTAGE DEVICES` on an `L` sheet: a set numbering its
+    // low-voltage sheets so, whose title block was read as a view's title): its legend too.
+    let site = cadaddy_mepfix::wordrules::words("sheets.site_disciplines");
+    for r in job_sheet_refs(job).iter().filter(|r| site.contains(&r.discipline.trim().to_ascii_uppercase().as_str())) {
+        let n = r.number.split('/').next().unwrap_or("").to_string();
+        if pages.len() >= MAX_LEGEND_SHEETS || seen.contains(&n) {
+            continue;
+        }
+        let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
+        let texts = cadaddy_mepfix::sheet_facts::texts(&page);
+        let speaks = legend_tables(&texts).iter().any(|tb| {
+            let t = cadaddy_mepfix::printset::title_trade_discipline(&r.discipline, tb.title);
+            disciplines.iter().any(|x| x.eq_ignore_ascii_case(&t))
+        });
+        if speaks && seen.insert(n.clone()) {
+            pages.push((n, page));
+        }
+    }
     for x in std::iter::once("E".to_string()).chain(disciplines.into_iter().filter(|x| x != "E")) {
         for (n, page) in non_plan_pages(job, &x) {
             if seen.insert(n.clone()) {
