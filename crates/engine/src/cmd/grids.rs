@@ -11,6 +11,13 @@
 //!   of it, each repeating the grid) is read from its own architectural plan only: the set's
 //!   sheet link of discipline `discipline` (default `A`) for that level, its view when it has
 //!   one; without such a link, the other disciplines' sheets in its region are left out.
+//!   A grid's line points through its bubble's centre (a wall or building face ending beside
+//!   the bubble is not it); two lines of one label close together (a section mark carrying a
+//!   grid's letter) go by the bubble standing in its row of grid bubbles, then by the plan's
+//!   grid dimension strings. Each level's grid spacings are checked against its dimension
+//!   strings (`dimensionChecks`) and its grids against every other sheet showing the level, each
+//!   fitted onto it by the intersections (`otherSheets`, `offByOtherSheets`): any over 1" off
+//!   is reported (fix-grid-detect-wrong-rows). `model.build`'s grid carries the dimension checks.
 //! - `levels.align {reference?, discipline?, apply?}`: each level's intersections matched by
 //!   label with the reference level's give its scale and offset (`q ≈ s·p + t`): the fit most of
 //!   them agree with within 1", each two seeding one, so a tag read as a bubble or a label read
@@ -42,7 +49,7 @@ const MAX_ITEMS: usize = 10_000;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("grids.detect", "Detect Grids", run_detect)
-            .params("{level?: name, discipline?: the plan read on a level of several sheets (default A)} → {levels: [{level, sheet?: the level's own drawing, plan?: [the sheet numbers read], note?, grids: [{label, from, to, bubble}], intersections: [{label, at}]}]}")
+            .params("{level?: name, discipline?: the plan read on a level of several sheets (default A)} → {levels: [{level, sheet?: the level's own drawing, plan?: [the sheet numbers read], note?, grids: [{label, from, to, bubble}], intersections: [{label, at}], dimensionChecks?: [{grids, drawn_in, dimension_in, off_in, text}]: grid spacings over 1\" off the plan's dimension strings, otherSheets?: [{sheet, matched, agreeing, off: [{label, off_in}], note?}]: the level's other sheets' grids fitted onto its plan, offByOtherSheets?: [{label, sheets, off_in}]: grids two or more of them put over 1\" off}]}")
             .noundo(),
         CommandSpec::new("levels.align", "Align Levels by Grids", run_align).params(
             "{reference?: level (default the first with grids), discipline?: the plan each level is read from when its region holds several sheets (default A), apply?: bool (set each level's base point to its point of a common grid intersection; levels on their own sheet are read from it and get their base in its coordinates; the fit is the one most intersections agree with within 1\", the others left out and named; a level with fewer than 2 that agree, or two fits that agree equally, is left, with a note)} → {reference, levels: [{level, sheet?, plan?, matched, agreeing?, scale, offset: to the reference, residual, base?, left_out?, note?}]}",
@@ -435,10 +442,12 @@ fn grids_with(d: &Drawing, ents: &[&Arc<Entity>], k: f64, placing: bool, one_flo
     // How far the bubbles spread: a grid drawn from its bubble alone spans that much each way.
     let spread = cadaddy_geom::Bounds2::from_points(all.iter().map(|x| x.at));
     let reach = if spread.is_empty() { 120.0 * k } else { (spread.max - spread.min).len().max(120.0 * k) };
-    for Bubble { at: o, r, label } in all.iter().cloned() {
-        // The longest line with an end on (or in) the bubble.
-        let touching =
-            lines.iter().filter(|(a, b)| a.dist(o) <= 1.3 * r || b.dist(o) <= 1.3 * r).max_by(|x, y| x.0.dist(x.1).total_cmp(&y.0.dist(y.1)));
+    for bubble in all.iter() {
+        let Bubble { at: o, r, label } = bubble.clone();
+        // The longest line with an end on (or in) the bubble that points through its centre: a
+        // wall, a building face or another grid's line ending beside the bubble is not its line
+        // (fix-grid-detect-wrong-rows: such a line put a grid 13-39" off where it is drawn).
+        let touching = pointing(&lines, bubble);
         // A dashed grid line is pieces too short to be a line: its direction is across its row of
         // bubbles (a row across the top marks vertical grids, a column down the side horizontal).
         // The nearest bubble of the same family (numbers, or letters) lies along the row: a row
@@ -459,7 +468,7 @@ fn grids_with(d: &Drawing, ents: &[&Arc<Entity>], k: f64, placing: bool, one_flo
         };
         // The row of bubbles first (a wall or leader passing a bubble is no grid), its own line
         // for a bubble alone.
-        let (row, drawn) = (if placing { from_row() } else { None }, touching.copied());
+        let (row, drawn) = (if placing { from_row() } else { None }, touching);
         let line = row.map(|l| (l, false)).or(drawn.map(|l| (l, true))).or_else(|| from_row().map(|l| (l, false)));
         let Some(((a, b), drawn)) = line else { continue };
         // From the bubble end to the far end.
@@ -481,6 +490,226 @@ fn grids_with(d: &Drawing, ents: &[&Arc<Entity>], k: f64, placing: bool, one_flo
         out.push(Grid { label, a, b, bubble: o, drawn });
         if out.len() >= MAX_ITEMS {
             break;
+        }
+    }
+    drop_rivals(out, &all, ents, k)
+}
+
+/// Two lines of one label this close (and parallel) are rivals for one grid: a section or detail
+/// mark carrying a grid's letter, its cut line beside the grid's (fix-grid-detect-wrong-rows).
+/// Farther apart they are the same grid on two views of the sheet.
+const RIVAL_WITHIN_IN: f64 = 60.0;
+
+/// A dimension's witness is at a grid line within this.
+const ON_GRID_IN: f64 = 3.0;
+
+/// A grid's spacing may differ from its dimension string by this much before it is reported.
+const DIM_AGREE_IN: f64 = 1.0;
+
+/// The grids of `out` less each one a rival of its label beats: the rival whose bubble stands in
+/// its family's row of grid bubbles, then the one more of the plan's grid dimension strings
+/// witness ([`dim_support`]). Rivals equal on both are all kept.
+fn drop_rivals(out: Vec<Grid>, all: &[Bubble], ents: &[&Arc<Entity>], k: f64) -> Vec<Grid> {
+    let rivals = |g: &Grid, h: &Grid| {
+        let (u, v) = (g.b - g.a, h.b - h.a);
+        let (lu, lv) = (u.len(), v.len());
+        lu > 1e-9 && lv > 1e-9 && g.label.eq_ignore_ascii_case(&h.label) && u.cross(v).abs() <= 0.02 * lu * lv && {
+            let off = (h.a - g.a).cross(u).abs() / lu;
+            off > k && off <= RIVAL_WITHIN_IN * k
+        }
+    };
+    let any = out.iter().enumerate().any(|(i, g)| out.iter().skip(i + 1).any(|h| rivals(g, h)));
+    if !any {
+        return out;
+    }
+    let rank = rank_grids(&out, all, ents, k, rivals);
+    out.iter()
+        .enumerate()
+        .filter(|(i, g)| !out.iter().enumerate().any(|(j, h)| j != *i && rivals(g, h) && rank.get(j) > rank.get(*i)))
+        .map(|(_, g)| g.clone())
+        .collect()
+}
+
+/// Each grid's standing against its rivals (`rivals`): its bubble in its family's row of grid
+/// bubbles, then how many grid dimension witnesses are on its line (read only when two rivals
+/// stand equal on the first).
+fn rank_grids(gs: &[Grid], all: &[Bubble], ents: &[&Arc<Entity>], k: f64, rivals: impl Fn(&Grid, &Grid) -> bool) -> Vec<(bool, usize)> {
+    let row: Vec<bool> = gs.iter().map(|g| in_grid_row(all, &bubble_of(g, all))).collect();
+    let tie = gs.iter().enumerate().any(|(i, g)| gs.iter().enumerate().skip(i + 1).any(|(j, h)| rivals(g, h) && row.get(i) == row.get(j)));
+    let dims = if tie { dim_spans(ents, k) } else { Vec::new() };
+    gs.iter().zip(row).map(|(g, r)| (r, if tie { dim_support(g, gs, &dims, k) } else { 0 })).collect()
+}
+
+/// The bubble a grid was read from.
+fn bubble_of(g: &Grid, all: &[Bubble]) -> Bubble {
+    all.iter().find(|b| b.at.dist(g.bubble) <= 1e-9 && b.label == g.label).cloned().unwrap_or(Bubble { at: g.bubble, r: 0.0, label: g.label.clone() })
+}
+
+/// A dimension string's stretch measured square to some grids: its direction (unit, along the
+/// dimension line), its two witness positions along it, its value (inches) and text, and the
+/// dimension line it is on (a chain's stretches share it).
+#[derive(Clone, Debug)]
+struct DimSpan {
+    dir: Vec2,
+    at: (f64, f64),
+    inches: f64,
+    text: String,
+    chain: usize,
+}
+
+/// Dimension strings read at most for a plan's grids.
+const MAX_DIMS: usize = 20_000;
+
+/// The dimension strings of some objects: drawn as line work and text (a print's, read by
+/// [`super::dimreader`]) and linear DIMENSION objects (their extension origins and value).
+fn dim_spans(ents: &[&Arc<Entity>], k: f64) -> Vec<DimSpan> {
+    if !(k.is_finite() && k > 0.0) {
+        return Vec::new();
+    }
+    let items = super::dimreader::items_of(ents);
+    let read = super::dimreader::read(&items, Some(1.0 / k));
+    let mut out: Vec<DimSpan> = read
+        .strings
+        .iter()
+        .take(MAX_DIMS)
+        .map(|st| DimSpan {
+            dir: st.dir,
+            at: (st.ends.0.on_line.dot(st.dir), st.ends.1.on_line.dot(st.dir)),
+            inches: st.inches,
+            text: st.text.clone(),
+            chain: st.chain,
+        })
+        .collect();
+    // DIMENSION objects: each line of them (direction and place) one chain.
+    let first_chain = out.iter().map(|d| d.chain + 1).max().unwrap_or(0);
+    let mut lines: Vec<(Vec2, f64)> = Vec::new();
+    for e in ents.iter() {
+        if out.len() >= MAX_DIMS {
+            break;
+        }
+        let EntityKind::Dimension(dm) = &e.kind else { continue };
+        let (p, q) = (dm.p13.xy(), dm.p14.xy());
+        let dir = match dm.kind {
+            cadaddy_doc::DimKind::Linear { rotation } => Vec2::from_angle(rotation),
+            cadaddy_doc::DimKind::Aligned => (q - p).normalized(),
+            _ => continue,
+        };
+        let drawn = (q - p).dot(dir).abs();
+        if !(dir.is_finite() && drawn.is_finite() && drawn > 1e-9) {
+            continue;
+        }
+        // Its value: the text written over it, else what it measures.
+        let written = dm.text.trim();
+        let inches = if written.is_empty() || written.contains("<>") {
+            Some(drawn / k)
+        } else {
+            super::dimreader::values_in(written, false).first().map(|v| v.inches)
+        };
+        let Some(inches) = inches.filter(|v| v.is_finite() && *v > 0.0) else { continue };
+        let off = dm.defpt.xy().cross(dir);
+        let chain = match lines.iter().position(|(u, o)| u.cross(dir).abs() <= 0.02 && (o - off).abs() <= k) {
+            Some(i) => i,
+            None => {
+                lines.push((dir, off));
+                lines.len() - 1
+            }
+        };
+        let text = if written.is_empty() || written.contains("<>") { format!("{inches:.1}\"") } else { written.chars().take(40).collect() };
+        out.push(DimSpan { dir, at: (p.dot(dir), q.dot(dir)), inches, text, chain: first_chain + chain });
+    }
+    out
+}
+
+/// A grid square to a dimension's direction: its place along it.
+fn grid_at(g: &Grid, dir: Vec2) -> Option<f64> {
+    let u = g.b - g.a;
+    let lu = u.len();
+    (lu > 1e-9 && (u * (1.0 / lu)).dot(dir).abs() <= 0.035).then(|| g.a.dot(dir))
+}
+
+/// The dimension lines that dimension grids: two or more of their witness places on grid lines
+/// of different labels (`gs`) within [`ON_GRID_IN`]. A chain of a building's walls is not one.
+fn grid_chains(gs: &[Grid], dims: &[DimSpan], k: f64) -> std::collections::BTreeSet<usize> {
+    let mut on: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>> = std::collections::BTreeMap::new();
+    for d in dims {
+        for w in [d.at.0, d.at.1] {
+            for g in gs {
+                if grid_at(g, d.dir).is_some_and(|p| (p - w).abs() <= ON_GRID_IN * k) {
+                    on.entry(d.chain).or_default().insert(g.label.to_ascii_uppercase());
+                }
+            }
+        }
+    }
+    on.into_iter().filter(|(_, l)| l.len() >= 2).map(|(c, _)| c).collect()
+}
+
+/// How many witness places of the plan's grid dimension strings stand on grid `g`'s line.
+fn dim_support(g: &Grid, gs: &[Grid], dims: &[DimSpan], k: f64) -> usize {
+    let chains = grid_chains(gs, dims, k);
+    let mut at: Vec<(usize, i64)> = dims
+        .iter()
+        .filter(|d| chains.contains(&d.chain))
+        .flat_map(|d| {
+            let p = grid_at(g, d.dir);
+            [d.at.0, d.at.1]
+                .into_iter()
+                .filter(move |w| p.is_some_and(|p| (p - w).abs() <= ON_GRID_IN * k))
+                .map(move |w| (d.chain, (w / k).round() as i64))
+        })
+        .collect();
+    at.sort_unstable();
+    at.dedup();
+    at.len()
+}
+
+/// A grid spacing that disagrees with the dimension string between the two grids.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DimCheck {
+    pub grids: (String, String),
+    /// The spacing as the grid lines are drawn, and as the dimension says (inches).
+    pub drawn_in: f64,
+    pub dimension_in: f64,
+    pub text: String,
+}
+
+impl DimCheck {
+    fn to_json(&self) -> Value {
+        json!({
+            "grids": [self.grids.0, self.grids.1],
+            "drawn_in": (self.drawn_in * 100.0).round() / 100.0,
+            "dimension_in": (self.dimension_in * 100.0).round() / 100.0,
+            "off_in": ((self.drawn_in - self.dimension_in) * 100.0).round() / 100.0,
+            "text": self.text,
+        })
+    }
+}
+
+/// The grid spacings of `gs` that their dimension strings put more than [`DIM_AGREE_IN`] off:
+/// each stretch of a grid dimension line with one witness on a grid's line and the other near
+/// another grid's (within a fifth of its value and 5'), the two grids' spacing against its value.
+fn dim_checks(gs: &[Grid], dims: &[DimSpan], k: f64) -> Vec<DimCheck> {
+    let chains = grid_chains(gs, dims, k);
+    let mut out: Vec<DimCheck> = Vec::new();
+    for d in dims.iter().filter(|d| chains.contains(&d.chain)) {
+        let reach = (0.2 * d.inches).min(RIVAL_WITHIN_IN) * k;
+        let nearest = |w: f64| {
+            gs.iter()
+                .filter_map(|g| grid_at(g, d.dir).map(|p| (g, (p - w).abs(), p)))
+                .filter(|(_, off, _)| *off <= reach.max(ON_GRID_IN * k))
+                .min_by(|x, y| x.1.total_cmp(&y.1))
+        };
+        let (Some((g1, o1, p1)), Some((g2, o2, p2))) = (nearest(d.at.0), nearest(d.at.1)) else { continue };
+        if g1.label.eq_ignore_ascii_case(&g2.label) || o1.min(o2) > ON_GRID_IN * k {
+            continue;
+        }
+        let drawn = (p2 - p1).abs() / k;
+        if (drawn - d.inches).abs() <= DIM_AGREE_IN || out.len() >= MAX_ITEMS {
+            continue;
+        }
+        let (a, b) = if p1 <= p2 { (g1, g2) } else { (g2, g1) };
+        let c = DimCheck { grids: (a.label.clone(), b.label.clone()), drawn_in: drawn, dimension_in: d.inches, text: d.text.clone() };
+        if !out.contains(&c) {
+            out.push(c);
         }
     }
     out
@@ -533,6 +762,122 @@ struct LevelGrids {
     note: Option<String>,
     /// The set's sheets it was read from (its own plan's), when its region holds several.
     plan: Vec<String>,
+    /// Grid spacings its dimension strings put off (read only for `grids.detect`).
+    checks: Vec<DimCheck>,
+    /// The level's other sheets' grids against its own (read only for `grids.detect`).
+    cross: Vec<CrossSheet>,
+}
+
+/// Another sheet showing a level (another trade's copy of its plan, a shop drawing), its grids
+/// fitted onto the level's by their intersections ([`consensus`]): the grids it puts more than
+/// [`DIM_AGREE_IN`] away from where the level's plan draws them.
+#[derive(Clone, Debug)]
+struct CrossSheet {
+    sheet: String,
+    matched: usize,
+    agreeing: usize,
+    /// Label and how far off (inches, after the fit).
+    off: Vec<(String, f64)>,
+    note: Option<String>,
+}
+
+impl CrossSheet {
+    fn to_json(&self) -> Value {
+        let mut v = json!({
+            "sheet": self.sheet,
+            "matched": self.matched,
+            "agreeing": self.agreeing,
+            "off": self.off.iter().map(|(l, o)| json!({"label": l, "off_in": (o * 100.0).round() / 100.0})).collect::<Vec<_>>(),
+        });
+        if let Some(n) = &self.note {
+            v["note"] = json!(n);
+        }
+        v
+    }
+}
+
+/// Other sheets compared with a level's plan, at most.
+const MAX_CROSS_SHEETS: usize = 64;
+
+/// The level's other sheets ([`CrossSheet`]): every sheet link showing `level` drawn in `d` that
+/// is not its own plan (`own`, the sheet numbers read), each one's grid ([`plan_grid`]) fitted
+/// onto `grids` by the intersections most of them agree with within 1".
+fn cross_sheets(d: &Drawing, sp: &BuildingSpec, level: &str, all: &[&Arc<Entity>], own: &[String], grids: &[Grid], k: f64) -> Vec<CrossSheet> {
+    let xs = intersections(grids, k);
+    if xs.len() < 2 {
+        return Vec::new();
+    }
+    let shows = |x: &cadaddy_walk3d::levels::SheetLink| {
+        x.level.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(level)) || x.levels.iter().any(|l| l.eq_ignore_ascii_case(level))
+    };
+    let links: Vec<([f64; 4], String)> = sp
+        .sheets
+        .iter()
+        .take(MAX_ITEMS)
+        .filter(|x| shows(x) && !own.iter().any(|n| n.eq_ignore_ascii_case(&x.number)))
+        .filter_map(|x| x.view.as_ref().map(|v| v.rect).or(x.rect).filter(|r| r.iter().all(|v| v.is_finite())).map(|r| (r, x.number.clone())))
+        .take(MAX_CROSS_SHEETS)
+        .collect();
+    if links.is_empty() {
+        return Vec::new();
+    }
+    let centres: Vec<Option<Vec2>> = all
+        .iter()
+        .map(|e| {
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            (!b.is_empty()).then(|| b.center())
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (r, number) in links {
+        let mine: Vec<&Arc<Entity>> = all.iter().zip(centres.iter()).filter(|(_, c)| c.is_some_and(|c| holds(&r, c))).map(|(e, _)| *e).collect();
+        let theirs = plan_grid(d, &mine, k);
+        let their_xs = intersections(&theirs, k);
+        let matched = their_xs.iter().filter(|(n, _)| xs.iter().any(|(m, _)| m == n)).count();
+        let mut row = CrossSheet { sheet: number, matched, agreeing: 0, off: Vec::new(), note: None };
+        match consensus(&their_xs, &xs, k) {
+            Consensus::Found { s, t, agree, .. } => {
+                row.agreeing = agree.len();
+                for g in grids {
+                    let u = g.b - g.a;
+                    let lu = u.len();
+                    let Some(o) = theirs.iter().find(|o| {
+                        o.label.eq_ignore_ascii_case(&g.label) && lu > 1e-9 && {
+                            let v = o.b - o.a;
+                            v.len() > 1e-9 && u.cross(v).abs() <= 0.02 * lu * v.len()
+                        }
+                    }) else {
+                        continue;
+                    };
+                    let off = ((o.a * s + t) - g.a).cross(u).abs() / lu / k;
+                    if off > DIM_AGREE_IN && row.off.len() < MAX_ITEMS {
+                        row.off.push((g.label.clone(), off));
+                    }
+                }
+            }
+            Consensus::Ambiguous => row.note = Some("two fits of its grids agree equally well".into()),
+            Consensus::None => row.note = Some("fewer than 2 grid intersections in common agree within 1\"".into()),
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// The grids two or more of the level's other sheets put off its plan (each sheet showing the
+/// grid does), with how far (inches, the median) and by how many sheets.
+fn off_by_sheets(cross: &[CrossSheet], grids: &[Grid]) -> Vec<Value> {
+    let fitted: Vec<&CrossSheet> = cross.iter().filter(|c| c.note.is_none()).collect();
+    let mut out = Vec::new();
+    for g in grids {
+        let offs: Vec<f64> = fitted.iter().filter_map(|c| c.off.iter().find(|(l, _)| l.eq_ignore_ascii_case(&g.label)).map(|(_, o)| *o)).collect();
+        if offs.len() >= 2 && !out.iter().any(|v: &Value| v["label"] == json!(g.label)) {
+            let mut sorted = offs.clone();
+            sorted.sort_by(f64::total_cmp);
+            let mid = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            out.push(json!({"label": g.label, "sheets": offs.len(), "off_in": (mid * 100.0).round() / 100.0}));
+        }
+    }
+    out
 }
 
 /// Most bytes read of a level's own sheet.
@@ -639,14 +984,15 @@ fn level_objects<'a>(
 
 /// Each level's grids and intersections: levels drawn here from their own plan in this drawing,
 /// levels on their own sheet from that drawing (within their `region`, when set).
-fn by_level(s: &Session, sp: &BuildingSpec, discipline: &str) -> Result<Vec<LevelGrids>> {
+fn by_level(s: &Session, sp: &BuildingSpec, discipline: &str, checked: bool) -> Result<Vec<LevelGrids>> {
     let d = s.doc()?;
     let host = s.state().ok().and_then(|st| st.path.clone());
-    Ok(levels_grids(d, host.as_deref(), sp, discipline))
+    Ok(levels_grids(d, host.as_deref(), sp, discipline, checked))
 }
 
-/// [`by_level`] in `d` (its file at `host`, for the levels on sheets of their own).
-fn levels_grids(d: &Drawing, host: Option<&str>, sp: &BuildingSpec, discipline: &str) -> Vec<LevelGrids> {
+/// [`by_level`] in `d` (its file at `host`, for the levels on sheets of their own); `checked`:
+/// each level's grids against its dimension strings and its other sheets too.
+fn levels_grids(d: &Drawing, host: Option<&str>, sp: &BuildingSpec, discipline: &str, checked: bool) -> Vec<LevelGrids> {
     let k = units_per_inch(d);
     let all = plan_objects(d);
     let centre = |d: &Drawing, e: &Entity| {
@@ -655,12 +1001,25 @@ fn levels_grids(d: &Drawing, host: Option<&str>, sp: &BuildingSpec, discipline: 
     };
     let mut out = Vec::new();
     for l in &sp.levels {
-        let mut row =
-            LevelGrids { level: l.name.clone(), sheet: l.sheet.clone(), k, grids: Vec::new(), xs: Vec::new(), note: None, plan: Vec::new() };
+        let mut row = LevelGrids {
+            level: l.name.clone(),
+            sheet: l.sheet.clone(),
+            k,
+            grids: Vec::new(),
+            xs: Vec::new(),
+            note: None,
+            plan: Vec::new(),
+            checks: Vec::new(),
+            cross: Vec::new(),
+        };
         match &l.sheet {
             None => {
                 let (mine, plan) = level_objects(d, sp, l, &all, discipline);
                 row.grids = grids(d, &mine, k);
+                if checked {
+                    row.checks = dim_checks(&row.grids, &dim_spans(&mine, k), k);
+                    row.cross = cross_sheets(d, sp, &l.name, &all, &plan, &row.grids, k);
+                }
                 row.plan = plan;
             }
             Some(f) => match read_sheet(f, host) {
@@ -669,6 +1028,9 @@ fn levels_grids(d: &Drawing, host: Option<&str>, sp: &BuildingSpec, discipline: 
                     let inside = |c: Vec2| l.region.is_none_or(|r| holds(&r, c));
                     let mine: Vec<&Arc<Entity>> = plan_objects(&sd).into_iter().filter(|e| centre(&sd, e).is_some_and(inside)).collect();
                     row.grids = grids(&sd, &mine, row.k);
+                    if checked {
+                        row.checks = dim_checks(&row.grids, &dim_spans(&mine, row.k), row.k);
+                    }
                 }
                 Err(e) => row.note = Some(format!("its sheet {f} could not be read ({e}): check the level's sheet path, or set its base by hand")),
             },
@@ -701,7 +1063,7 @@ fn run_detect(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("grids.detect", format!("there is no level named {l}")));
     }
     let discipline = str_param(p, "discipline").unwrap_or(PLAN_DISCIPLINE).to_string();
-    let levels: Vec<Value> = by_level(s, &sp, &discipline)?
+    let levels: Vec<Value> = by_level(s, &sp, &discipline, true)?
         .into_iter()
         .filter(|l| only.is_none_or(|o| o.eq_ignore_ascii_case(&l.level)))
         .map(|l| {
@@ -718,6 +1080,18 @@ fn run_detect(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(n) = l.note {
                 row["note"] = json!(n);
+            }
+            // Grid spacings the dimension strings put off, and the grids the level's other
+            // sheets put elsewhere: the grid lines the field sets out by are checked both ways.
+            if !l.checks.is_empty() {
+                row["dimensionChecks"] = json!(l.checks.iter().map(DimCheck::to_json).collect::<Vec<_>>());
+            }
+            if !l.cross.is_empty() {
+                row["otherSheets"] = json!(l.cross.iter().map(CrossSheet::to_json).collect::<Vec<_>>());
+                let off = off_by_sheets(&l.cross, &l.grids);
+                if !off.is_empty() {
+                    row["offByOtherSheets"] = json!(off);
+                }
             }
             row
         })
@@ -833,7 +1207,7 @@ fn some_labels(v: &[String]) -> String {
 fn run_align(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut sp, _) = current(s, "levels.align")?;
     let discipline = str_param(p, "discipline").unwrap_or(PLAN_DISCIPLINE).to_string();
-    let found = by_level(s, &sp, &discipline)?;
+    let found = by_level(s, &sp, &discipline, false)?;
     let reference = match str_param(p, "reference") {
         Some(r) => sp.level(r).map(|l| l.name.clone()).ok_or_else(|| bad("levels.align", format!("there is no level named {r}")))?,
         None => {
@@ -939,7 +1313,7 @@ const MIN_STOREY_GRID_PAIRS: usize = 4;
 /// ways, moving it at most `max_move` (drawing units). The storeys moved (and by how much, in
 /// inches) and why the others weren't.
 pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -> (Vec<String>, Vec<String>) {
-    let found = levels_grids(d, None, sp, PLAN_DISCIPLINE);
+    let found = levels_grids(d, None, sp, PLAN_DISCIPLINE, false);
     // The storeys drawn here with a base and grids: name, elevation, base.
     let usable: Vec<(&LevelGrids, f64, Vec2)> = found
         .iter()
@@ -1011,7 +1385,7 @@ fn run_columns(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(f) = sp.level(&level).and_then(|l| l.sheet.as_ref()) {
         return Err(bad("grids.columns", format!("{level} is drawn on its own sheet ({f}): open that drawing and run grids.columns there")));
     }
-    let found = by_level(s, &sp, PLAN_DISCIPLINE)?;
+    let found = by_level(s, &sp, PLAN_DISCIPLINE, false)?;
     let d = s.doc()?;
     let k = units_per_inch(d);
     let Some(LevelGrids { xs, .. }) = found.iter().find(|l| l.level == level) else { return Err(bad("grids.columns", "no grids on that level")) };
@@ -1117,6 +1491,8 @@ pub(crate) struct BuiltGrid {
     pub level: String,
     pub lines: Vec<(String, Vec2, Vec2)>,
     pub plan: Vec<String>,
+    /// Grid spacings the plan's dimension strings put more than 1" off.
+    pub checks: Vec<DimCheck>,
 }
 
 impl BuiltGrid {
@@ -1131,6 +1507,9 @@ impl BuiltGrid {
         });
         if !self.plan.is_empty() {
             v["plan"] = json!(self.plan);
+        }
+        if !self.checks.is_empty() {
+            v["dimensionChecks"] = json!(self.checks.iter().map(DimCheck::to_json).collect::<Vec<_>>());
         }
         v
     }
@@ -1230,19 +1609,22 @@ fn plan_grid(d: &Drawing, ents: &[&Arc<Entity>], k: f64) -> Vec<Grid> {
             }
         })
     };
-    let mut one: Vec<Grid> = Vec::new();
+    let mut one: Vec<(Grid, (bool, usize))> = Vec::new();
     // Every bubble (a label on more than both ends of a line, as a keynote's or a tag's number
-    // repeats it, is checked by its own bubbles, not dropped): a drawn line first, then the longest.
-    for g in grids_with(d, ents, k, false, false) {
-        if !model_grid_label(&g.label) || !on_line(&g) {
-            continue;
-        }
-        match one.iter_mut().find(|o| o.label.eq_ignore_ascii_case(&g.label)) {
-            Some(o) if (o.drawn, o.a.dist(o.b)) < (g.drawn, g.a.dist(g.b)) => *o = g,
+    // repeats it, is checked by its own bubbles, not dropped): the one whose bubble stands in its
+    // row of grid bubbles first (a section mark carrying a grid's letter does not), then the one
+    // the grid dimension strings witness, then a drawn line, then the longest.
+    let found: Vec<Grid> = grids_with(d, ents, k, false, false).into_iter().filter(|g| model_grid_label(&g.label) && on_line(g)).collect();
+    let rank = rank_grids(&found, &all, ents, k, |g, h| g.label.eq_ignore_ascii_case(&h.label));
+    for (g, r) in found.into_iter().zip(rank) {
+        let key = |g: &Grid, r: (bool, usize)| (r.0, r.1, g.drawn, g.a.dist(g.b));
+        match one.iter_mut().find(|o| o.0.label.eq_ignore_ascii_case(&g.label)) {
+            Some(o) if key(&o.0, o.1) < key(&g, r) => *o = (g, r),
             Some(_) => {}
-            None => one.push(g),
+            None => one.push((g, r)),
         }
     }
+    let one: Vec<Grid> = one.into_iter().map(|(g, _)| g).collect();
     if one.len() < 2 {
         return Vec::new();
     }
@@ -1299,7 +1681,7 @@ fn built_walls(d: &Drawing) -> Vec<(String, cadaddy_geom::Bounds2)> {
 /// ([`grid_score`]) is the reference; a sheet elsewhere in the set (an enlarged plan, another
 /// wing's plan) is not, whatever its grid. A storey without links, or with no walls built, is
 /// read from its region (as `levels.align` reads it).
-fn reference_grid(d: &Drawing, sp: &BuildingSpec) -> Option<(String, Vec<Grid>, Vec<String>)> {
+fn reference_grid(d: &Drawing, sp: &BuildingSpec) -> Option<(String, Vec<Grid>, Vec<String>, Vec<DimCheck>)> {
     let k = units_per_inch(d);
     let all = plan_objects(d);
     let walls = built_walls(d);
@@ -1316,10 +1698,10 @@ fn reference_grid(d: &Drawing, sp: &BuildingSpec) -> Option<(String, Vec<Grid>, 
             own.retain(|(r, _)| holds(r, w.center()));
             [w.min.x - pad, w.min.y - pad, w.max.x + pad, w.max.y + pad]
         });
-        let mut best: Option<(Vec<Grid>, Vec<String>)> = None;
-        let mut consider = |gs: Vec<Grid>, plan: Vec<String>| {
-            if gs.len() >= 2 && best.as_ref().is_none_or(|(b, _)| grid_score(&gs) > grid_score(b)) {
-                best = Some((gs, plan));
+        let mut best: Option<(Vec<Grid>, Vec<String>, Vec<&Arc<Entity>>)> = None;
+        let mut consider = |gs: Vec<Grid>, plan: Vec<String>, mine| {
+            if gs.len() >= 2 && best.as_ref().is_none_or(|(b, ..)| grid_score(&gs) > grid_score(b)) {
+                best = Some((gs, plan, mine));
             }
         };
         if own.is_empty() {
@@ -1330,7 +1712,7 @@ fn reference_grid(d: &Drawing, sp: &BuildingSpec) -> Option<(String, Vec<Grid>, 
                     !b.is_empty() && holds(r, b.center())
                 });
             }
-            consider(plan_grid(d, &mine, k), plan);
+            consider(plan_grid(d, &mine, k), plan, mine);
         } else {
             let cs = centres.get_or_insert_with(|| {
                 all.iter()
@@ -1342,11 +1724,13 @@ fn reference_grid(d: &Drawing, sp: &BuildingSpec) -> Option<(String, Vec<Grid>, 
             });
             for (r, number) in own.iter().take(MAX_ITEMS) {
                 let mine: Vec<&Arc<Entity>> = all.iter().zip(cs.iter()).filter(|(_, c)| c.is_some_and(|c| holds(r, c))).map(|(e, _)| *e).collect();
-                consider(plan_grid(d, &mine, k), vec![number.clone()]);
+                consider(plan_grid(d, &mine, k), vec![number.clone()], mine);
             }
         }
-        if let Some((gs, plan)) = best {
-            return Some((l.name.clone(), gs, plan));
+        if let Some((gs, plan, mine)) = best {
+            // Its spacings against the plan's dimension strings (reported, the lines kept as drawn).
+            let checks = dim_checks(&gs, &dim_spans(&mine, k), k);
+            return Some((l.name.clone(), gs, plan, checks));
         }
     }
     None
@@ -1357,13 +1741,13 @@ fn reference_grid(d: &Drawing, sp: &BuildingSpec) -> Option<(String, Vec<Grid>, 
 /// views and IFC export (`IfcGrid`) hold it. `model.build` stacks it with its level and copies it
 /// to every building the plan stands for.
 pub(crate) fn build_grid(d: &mut Drawing, sp: &BuildingSpec) -> BuiltGrid {
-    let Some((level, lines, plan)) = reference_grid(d, sp) else { return BuiltGrid::default() };
+    let Some((level, lines, plan, checks)) = reference_grid(d, sp) else { return BuiltGrid::default() };
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let z = sp.level(&level).map_or(0.0, |l| l.elevation_ft * upf);
     if d.layer(GRID_LAYER).is_none() {
         d.layers.push(cadaddy_doc::Layer { name: GRID_LAYER.into(), color: cadaddy_doc::color::Color::Index(8), ..cadaddy_doc::Layer::default() });
     }
-    let mut out = BuiltGrid { level: level.clone(), lines: Vec::new(), plan };
+    let mut out = BuiltGrid { level: level.clone(), lines: Vec::new(), plan, checks };
     for g in lines.iter().take(MAX_ITEMS) {
         let t = |code: i32, v: String| RawTag { code, value: v };
         let label: String = g.label.trim().chars().take(16).collect();

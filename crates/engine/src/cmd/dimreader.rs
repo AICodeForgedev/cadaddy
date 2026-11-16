@@ -407,6 +407,27 @@ pub(crate) fn items_by_rect(d: &Drawing, rects: &[[f64; 4]]) -> Vec<Items> {
         if it.full() {
             continue;
         }
+        it.add_entity(e);
+    }
+    out
+}
+
+/// The line work and texts of some objects of one sheet (a plan's), as [`items_by_rect`] reads them.
+pub(crate) fn items_of(ents: &[&std::sync::Arc<cadaddy_doc::Entity>]) -> Items {
+    let mut it = Items::default();
+    for e in ents.iter().take(MAX_MODEL) {
+        if it.full() {
+            break;
+        }
+        it.add_entity(e);
+    }
+    it
+}
+
+impl Items {
+    /// One object's line work, marks or text.
+    fn add_entity(&mut self, e: &cadaddy_doc::Entity) {
+        let it = self;
         match &e.kind {
             EntityKind::Line(l) => it.add_path(&[l.a.xy(), l.b.xy()]),
             EntityKind::LwPolyline(p) => {
@@ -434,7 +455,8 @@ pub(crate) fn items_by_rect(d: &Drawing, rects: &[[f64; 4]]) -> Vec<Items> {
                 }
                 it.add_closed(&pts, true);
             }
-            EntityKind::Hatch(h) => {
+            // A hatch is a mark only when filled (a pattern is a material, not an arrowhead).
+            EntityKind::Hatch(h) if h.solid => {
                 for l in h.loops.iter().take(4) {
                     let pts: Vec<Vec2> = l.vertices.iter().map(|v| v.p).collect();
                     it.add_closed(&pts, true);
@@ -444,7 +466,6 @@ pub(crate) fn items_by_rect(d: &Drawing, rects: &[[f64; 4]]) -> Vec<Items> {
             _ => {}
         }
     }
-    out
 }
 
 // ─── Reading ───────────────────────────────────────────────────────────────
