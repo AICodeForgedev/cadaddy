@@ -134,13 +134,15 @@ pub(crate) fn read_past_legend(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &Te
     let first = first_line_under(texts, t)?;
     let lowest = t.at.y - MAX_LEGEND_SKIP_H * h;
     let reach = |x: &TextItem| (x.at.x - t.at.x).abs() < 40.0 * h && x.at.y < first - 0.5 * x.height.max(1e-9) && x.at.y > lowest;
-    // Another table's title (title-sized lettering naming a schedule or notes) ends the search.
-    let floor = texts
-        .iter()
-        .filter(|x| x.rotation.abs() < 0.05 && x.height >= TITLE_SIZED * h && reach(x) && another_title(std::slice::from_ref(&x.value)))
-        .map(|x| x.at.y)
-        .max_by(f64::total_cmp)
-        .unwrap_or(lowest);
+    // Another table's title ends the search: a few words naming a schedule, in any lettering (a
+    // sub-table's own title, `... SCHEDULE - INTERIOR`, read on its own), or title-sized lettering
+    // naming notes (a legend's `NOTES` column heading is no title).
+    let titled = |x: &TextItem| {
+        let u = x.value.trim().to_ascii_uppercase();
+        another_title(std::slice::from_ref(&x.value))
+            && (x.height >= TITLE_SIZED * h || (u.contains("SCHEDULE") && u.split_whitespace().count() <= MAX_TITLE_WORDS))
+    };
+    let floor = texts.iter().filter(|x| x.rotation.abs() < 0.05 && reach(x) && titled(x)).map(|x| x.at.y).max_by(f64::total_cmp).unwrap_or(lowest);
     let headings_level_with = |k: &TextItem| {
         let hk = k.height.max(1e-9);
         texts
@@ -165,6 +167,8 @@ pub(crate) fn read_past_legend(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &Te
 const SIDEWAYS_SIN: f64 = 0.95;
 /// How far under its title a schedule's header may be printed past a legend, in title heights.
 const MAX_LEGEND_SKIP_H: f64 = 60.0;
+/// A table's title naming a schedule has at most this many words.
+const MAX_TITLE_WORDS: usize = 8;
 /// Another table's title is lettered at least this share of a title's height.
 const TITLE_SIZED: f64 = 0.6;
 /// A heading turned on its side starts within this many letter heights of its header's line.
@@ -273,7 +277,10 @@ fn read_headed(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, header_y
     let key_mid = xs.first().zip(xs.get(1)).map(|(a, b)| 0.5 * (a + b));
     let over_key = |y: f64| key_mid.is_none_or(|m| pieces.iter().any(|p| (p.0 - y).abs() < 0.2 * h && p.1 <= m + tol && p.2 >= m - tol));
     let above = ys.iter().copied().filter(|y| *y > header_y && over_key(*y)).fold(t.at.y, f64::min);
-    let mut below = ys.iter().copied().filter(|y| *y < header_y).fold(f64::NEG_INFINITY, f64::max);
+    // Likewise under it: a rule under the group headings (`LUMINAIRE`, `LAMP`, `BALLAST` over
+    // their columns) but not under the key column leaves the header's words stacked under it in
+    // the header (`ID` / `TYPE`), not a row of the table.
+    let mut below = ys.iter().copied().filter(|y| *y < header_y && over_key(*y)).fold(f64::NEG_INFINITY, f64::max);
     // A key heading stacked in one cell (`PLAN` over `MARK`) under a rule that runs across most
     // of the header (a group heading's, `LUMINAIRE SOURCE` and `ELECTRICAL` side by side): the
     // band under that rule whose first cell is the heading's next line is the header's too, not
