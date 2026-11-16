@@ -141,6 +141,19 @@ fn mark_column(t: &GridTable, plan_tags: &BTreeSet<String>) -> Option<usize> {
     candidates.into_iter().find(|c| on_plans(*c)).or(first)
 }
 
+/// The schedule's column of fixtures per type (Q6701): the first column headed by a quantity word
+/// (`schedules.luminaire_quantity_headings`: `QUANTITY`, `QTY`) that counts no lamps. A
+/// quantity column headed by a lamp word (`schedules.lamp_column_words`: `LAMPS QTY`) or beside
+/// a lamp or source column (`LAMP TYPE | QTY | WATTS`) counts lamps per fixture.
+fn quantity_column(t: &GridTable) -> Option<usize> {
+    use cadaddy_mepfix::wordrules;
+    let lamp = |c: usize| wordrules::words("schedules.lamp_column_words").iter().any(|w| heads(t, c, w));
+    (0..t.headers.len()).find(|c| {
+        let counts = wordrules::words("schedules.luminaire_quantity_headings").iter().any(|w| heads(t, *c, w));
+        counts && !lamp(*c) && !c.checked_sub(1).is_some_and(lamp) && !lamp(c + 1)
+    })
+}
+
 /// The schedule's rows (by its columns' names), and whether its notes forbid substitutions;
 /// its column of marks checked against the tags the plans print (`plan_tags`, upper case; none:
 /// no check; [`mark_column`]). Marks its notes list as a scheduled type with a suffix
@@ -160,7 +173,7 @@ pub(crate) fn fixture_types(t: &GridTable, plan_tags: &BTreeSet<String>) -> (Vec
     if [maker, model, lamp, volts, install, desc].iter().all(Option::is_none) {
         return (Vec::new(), false);
     }
-    let qty = t.column(&["QTY"]).or_else(|| t.column(&["QUANTITY"]));
+    let qty = quantity_column(t);
     // A column a key heading names (`PLAN MARK`, `TYPE`) may number its types (`1`, `2`): a bare
     // number there is a mark, not a voltage (fix-schedule-plan-mark-header-unread).
     let keyed = tag.and_then(|c| t.headers.get(c)).is_some_and(|h| super::gridtable::key_heading(h));
@@ -563,6 +576,34 @@ mod tests {
             ..GridTable::default()
         };
         assert_eq!(fixture_types(&t, &BTreeSet::new()).0.iter().map(|f| f.tag.as_str()).collect::<Vec<_>>(), ["F1", "F2"]);
+    }
+
+    /// Q6701: the fixtures per type are the QUANTITY column, never a QTY that counts lamps (beside
+    /// the lamp or source column, or under a LAMPS heading); a schedule with only a lamps' QTY
+    /// gives no quantity, and a lone QTY by the type's own columns is the fixtures'.
+    #[test]
+    fn the_quantity_is_the_fixtures_column_never_the_lamps_qty() {
+        let row = |c: &[&str]| c.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let qty = |headers: &[&str], cells: &[&str]| {
+            let t = GridTable { headers: row(headers), rows: vec![row(cells)], ..GridTable::default() };
+            fixture_types(&t, &BTreeSet::new()).0.first().and_then(|f| f.quantity)
+        };
+        assert_eq!(
+            qty(
+                &["TYPE", "DESCRIPTION", "MANUFACTURER", "SOURCE", "QTY", "WATTS", "VOLTS", "QUANTITY"],
+                &["L1", "PENDANT", "MAKER ONE", "LED", "16", "40", "120", "5"]
+            ),
+            Some(5)
+        );
+        assert_eq!(qty(&["TYPE", "QUANTITY", "DESCRIPTION", "LAMP", "QTY"], &["E", "12", "EMERGENCY HEAD", "LED", "2"]), Some(12));
+        assert_eq!(
+            qty(&["TYPE", "DESCRIPTION", "LAMP TYPE", "QTY", "VOLTAGE"], &["X1", "EXIT SIGN", "LED", "3", "120"]),
+            None,
+            "the lamps' QTY alone"
+        );
+        assert_eq!(qty(&["TYPE", "DESCRIPTION", "LAMPS QTY", "VOLTAGE"], &["X1", "EXIT SIGN", "3", "120"]), None, "under a LAMPS heading");
+        assert_eq!(qty(&["TYPE", "QTY", "DESCRIPTION", "MANUFACTURER"], &["A", "6", "DOWNLIGHT", "MAKER ONE"]), Some(6));
+        assert_eq!(qty(&["MARK", "DESCRIPTION", "QUANT.", "VOLTAGE"], &["B", "SCONCE", "4", "120"]), Some(4));
     }
 
     #[test]

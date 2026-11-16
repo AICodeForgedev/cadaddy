@@ -3698,6 +3698,25 @@
     "ID"
    ]
   },
+  "schedules.luminaire_quantity_headings": {
+   "source": "format vocabulary of luminaire schedules: the words a column of fixtures per type is headed by (Q6701)",
+   "words": [
+    "QUANTITY",
+    "QUANT",
+    "QTY",
+    "COUNT"
+   ]
+  },
+  "schedules.lamp_column_words": {
+   "source": "format vocabulary of luminaire schedules: words of a column heading about the lamps or light source; a QTY column headed by one, or beside such a column, counts lamps per fixture, not fixtures (Q6701)",
+   "words": [
+    "LAMP",
+    "LAMPS",
+    "SOURCE",
+    "BULB",
+    "BULBS"
+   ]
+  },
   "schedules.not_mark_heading_words": {
    "source": "format vocabulary of luminaire schedules: words of a column heading that name another field than the fixture's mark, so a TYPE under them is not the mark column (a lamp's TYPE under the LAMPS group heading, a MOUNTING TYPE, a VOLTAGE) (fix-lum-schedule-type-column-wrong)",
    "words": [
