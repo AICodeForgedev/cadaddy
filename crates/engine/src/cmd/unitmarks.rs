@@ -15,8 +15,9 @@
 //! - the circuit labels no read device took: each a device the label names, a luminaire of the
 //!   fixture mark printed over it (a mark the fixture schedule or the submittals list), else a
 //!   luminaire when the legend says a lower-case letter after a circuit is a fixture's switch
-//!   leg, else a receptacle (a symbol only its circuit labels is a receptacle, as the device
-//!   reading takes it);
+//!   leg, else a receptacle where a leader from the label ends (a symbol only its circuit labels
+//!   is a receptacle, as the device reading takes it). A label with no symbol and no leader is no
+//!   device: text is never a device by itself (Q6719);
 //! - the switch designations no read switch took, one switch for each label: the letters by
 //!   one switch symbol are that switch's (`3,D,a`: one 3-way dimmer, `S3D`, on leg a).
 //!
@@ -748,6 +749,51 @@ pub(crate) fn switch_designations(t: &str) -> Vec<(String, String)> {
     vec![(tag, leg.trim().to_string())]
 }
 
+/// Whether a designation that reads like a switch's (`K7,b`) is a fixture's tag (Q6719): its code
+/// is a fixture type the documents list (`is_type`) that names no switch the device marks know
+/// (`K7,b` with `K7` in the luminaire schedule: luminaire K7 on leg b, never a switch `SK7`), or a
+/// circuit label is printed just before it on its line (`X-1 K7,b`: a fixture's circuit, type and
+/// switch leg). A switch's designation follows no circuit label.
+pub(crate) fn fixture_tag(t: &TextItem, texts: &[&TextItem], is_type: impl Fn(&str) -> bool, sheet_numbers: &BTreeSet<String>) -> bool {
+    let v = t.value.trim();
+    let Some((code, _)) = v.rsplit_once(',') else { return false };
+    let codes: Vec<&str> = code.split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
+    if codes.iter().any(|c| {
+        c.chars().any(|ch| ch.is_ascii_alphabetic())
+            && is_type(c)
+            && super::readers::switch_designation(&format!("{c},a")).is_none_or(|(tag, _)| super::readers::device_kind(&tag) == "device")
+    }) {
+        return true;
+    }
+    let h = t.height;
+    if !(h.is_finite() && h > 0.0 && t.rotation.is_finite()) {
+        return false;
+    }
+    let along = Vec2::from_angle(t.rotation);
+    let up = Vec2::from_angle(t.rotation + std::f64::consts::FRAC_PI_2);
+    texts.iter().any(|u| {
+        let n = u.value.trim().chars().count() as f64;
+        let d = t.at - u.at;
+        // Where the label's lettering ends, to where this one starts.
+        let gap = d.dot(along) - CHAR_W_H * u.height * n;
+        !std::ptr::eq(*u, t)
+            && u.height.is_finite()
+            && (u.rotation - t.rotation).abs() < 0.05
+            && d.dot(up).abs() <= LINE_DY_H * h
+            && gap >= -LINE_GAP_MIN_H * h
+            && gap <= LINE_GAP_MAX_H * h
+            && circuit_label(&u.value, sheet_numbers).is_some()
+    })
+}
+
+/// A label's letters are about this share of its height wide; the next word on its line starts
+/// at most this many heights before or after where it ends, on its line (this many heights off
+/// it at most).
+const CHAR_W_H: f64 = 0.6;
+const LINE_GAP_MIN_H: f64 = 0.6;
+const LINE_GAP_MAX_H: f64 = 2.5;
+const LINE_DY_H: f64 = 0.5;
+
 /// A read device's kind: the one read, else what its tag says.
 pub(crate) fn kind_of(dv: &ReadDevice) -> String {
     if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.clone() }
@@ -1044,6 +1090,12 @@ pub(crate) fn read_view(view: &View, symbols: &[Symbol], marks: &Marks) -> Vec<R
         {
             continue;
         }
+        // Text is never a device by itself (Q6719): a label no symbol took and no leader leaves
+        // (a circuit printed under an exhaust fan's or a range's drawing) names no receptacle of
+        // its own; it is the circuit of what is drawn there.
+        if over.is_none() && !(leg.is_some() && marks.leg_rule.is_some()) && spot == super::labelspot::Spot::Label {
+            continue;
+        }
         let mut dv = match (over, leg, &marks.leg_rule) {
             (Some((m, kind)), _, _) => new(
                 &m.value.trim().to_ascii_uppercase(),
@@ -1068,7 +1120,15 @@ pub(crate) fn read_view(view: &View, symbols: &[Symbol], marks: &Marks) -> Vec<R
     let on_label = |dv: &ReadDevice, t: &TextItem| {
         at_of(dv).dist(t.at) <= SWITCH_AT_H * t.height || dv.label_at.is_some_and(|p| Vec2::new(p[0], p[1]).dist(t.at) <= LABEL_AT_EPS_H * t.height)
     };
+    let fixture_type = |c: &str| {
+        let c = c.trim().to_ascii_uppercase();
+        marks.luminaires.contains(&c) || marks.wall_luminaires.contains(&c)
+    };
     for t in &texts {
+        // A fixture's tag (`X-1 K7,b`) is no switch (Q6719).
+        if fixture_tag(t, &texts, fixture_type, &marks.sheet_numbers) {
+            continue;
+        }
         let named = switch_designations(&t.value);
         if view.read.iter().any(|dv| !dv.leg.is_empty() && on_label(dv, t)) {
             continue;
@@ -1543,15 +1603,54 @@ mod tests {
         assert!(why.starts_with("at the end of the leader from its label X-8"), "{why}");
         let (p, _) = at("X-1,a").unwrap();
         assert_eq!(p, [158, 60], "{got:?}");
-        // No leader, no symbol: at its label, said so for review.
-        let (p, why) = at("X-4").unwrap();
-        assert_eq!(p, [40, 150]);
-        assert!(why.contains("location to check"), "{why}");
+        // No leader, no symbol: no device (Q6719: text is never a device by itself).
+        assert!(at("X-4").is_none(), "{got:?}");
         // Each holds the label it was made from.
         assert!(got.iter().all(|d| d.label_at.is_some()), "{got:?}");
         // Read again with those as read devices (moved off their labels): no second device.
         let again = View { read: got.iter().collect(), ..view };
         assert!(read_view(&again, &[], &marks).is_empty());
+    }
+
+    #[test]
+    fn circuit_labels_by_no_symbol_and_fixture_tags_are_no_devices() {
+        // Q6719: `Q-3` printed under an exhaust fan's drawing (no legend row draws it, no leader
+        // from the label) and `Q-8` with `HOR` under it by a range's: the equipment's circuits,
+        // no receptacles. A fixture's tag after its circuit (`X-1 K7,b`) and a scheduled fixture
+        // type with its leg (`Z3,b`) are no switches; `D,c` is a dimmer on leg c.
+        let texts = [
+            text("Q-3", [50.0, 50.0]),
+            text("Q-8", [120.0, 50.0]),
+            text("HOR", [120.0, 43.0]),
+            text("X-1", [0.0, 100.0]),
+            text("K7,b", [8.0, 100.0]),
+            text("Z3,b", [60.0, 100.0]),
+            text("D,c", [120.0, 100.0]),
+        ];
+        let view = View {
+            sheet: "E-9",
+            level: "1",
+            rect: [-10.0, 0.0, 200.0, 200.0],
+            texts: texts.iter().collect(),
+            read: Vec::new(),
+            leaders: None,
+            strokes: None,
+        };
+        let marks = Marks { luminaires: ["Z3".to_string()].into(), ..Marks::default() };
+        let got = read_view(&view, &[], &marks);
+        let devices: Vec<(String, String)> = got.iter().map(|d| (d.tag.clone(), d.leg.clone())).collect();
+        assert_eq!(devices, [("SD".to_string(), "c".to_string())], "{got:?}");
+        // The rule alone: a known switch's code stays a switch's though a fixture type is lettered
+        // the same; a circuit label far along the line, or on another line, is not the tag's.
+        let all: Vec<&TextItem> = texts.iter().collect();
+        let none = BTreeSet::new();
+        let at = |v: &str| texts.iter().find(|t| t.value == v).unwrap();
+        assert!(fixture_tag(at("K7,b"), &all, |_| false, &none));
+        assert!(fixture_tag(at("Z3,b"), &all, |c| c == "Z3", &none));
+        assert!(!fixture_tag(at("D,c"), &all, |c| c == "D", &none), "SD is a switch's mark");
+        let far = [text("X-1", [0.0, 100.0]), text("K7,b", [40.0, 100.0]), text("Q-5", [60.0, 110.0]), text("M7,a", [74.0, 100.0])];
+        let far_refs: Vec<&TextItem> = far.iter().collect();
+        assert!(!fixture_tag(&far[1], &far_refs, |_| false, &none) && !fixture_tag(&far[3], &far_refs, |_| false, &none));
     }
 
     #[test]
@@ -1674,7 +1773,8 @@ mod tests {
             text("Q-1,a", [100.0, 100.0]),
             // A circuit with a leg letter, no mark: the legend's rule makes it a fixture.
             text("Q-1,d", [140.0, 100.0]),
-            // A circuit alone with GFCI by it: a receptacle.
+            // A circuit alone with GFCI by it, nothing drawn by it and no leader from it: no
+            // device (Q6719: text is never a device by itself).
             text("Q-4", [20.0, 140.0]),
             text("GFCI", [20.0, 133.0]),
             // A switch read on its designation (its symbol a block): no second one from its
@@ -1740,7 +1840,6 @@ mod tests {
             [
                 "2X data_outlet - -",
                 "GFCI receptacle Q-20 -",
-                "GFCI receptacle Q-4 -",
                 "K2 luminaire Q-1,a -",
                 "LUMINAIRE luminaire Q-1,d -",
                 "REC receptacle Q-13,15 -",
@@ -1763,10 +1862,12 @@ mod tests {
         all.extend(got);
         let again = View { read: all.iter().collect(), ..view };
         assert!(read_view(&again, &legend_symbols(&tps, &found), &marks).is_empty());
-        // Without the legend's rule a circuit with a leg letter is a receptacle's.
+        // Without the legend's rule a circuit with a leg letter is a receptacle's label, and with
+        // no symbol by it and no leader from it that is no device (Q6719).
         let plain = Marks { leg_rule: None, ..marks };
         let view = View { read: have.iter().collect(), ..again };
-        assert!(read_view(&view, &legend_symbols(&tps, &found), &plain).iter().any(|d| d.circuit == "Q-1,d" && d.kind == "receptacle"));
+        let without = read_view(&view, &legend_symbols(&tps, &found), &plain);
+        assert!(without.iter().all(|d| d.circuit != "Q-1,d") && without.iter().any(|d| d.circuit == "Q-20"), "{without:?}");
     }
 
     #[test]
