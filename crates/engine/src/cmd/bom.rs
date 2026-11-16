@@ -1812,6 +1812,36 @@ fn built_model(s: &Session, lines: &mut Vec<Line>, pieces: &TradePieces) -> Resu
     if has_any_built && ceiling_sf_total <= 0.0 {
         missing.push("ceilings".into());
     }
+    // The ceilings' suspended grid (Q6724): each level's tees on a line of the area of the
+    // ceilings it hangs in (the RCP areas with a grid), else counted by the piece.
+    for ((part, level), (n, handles)) in &built {
+        if part != "grid" {
+            continue;
+        }
+        let area: f64 = sp
+            .rcp
+            .ceilings
+            .iter()
+            .filter(|c| c.grid.is_some() && c.level.eq_ignore_ascii_case(level))
+            .map(|c| cadaddy_geom::shoelace(&c.outline.iter().map(|p| cadaddy_geom::Vec2::new(p[0], p[1])).collect::<Vec<_>>()).abs() / (upf * upf))
+            .filter(|a| a.is_finite())
+            .sum();
+        let (unit, net) = if area > 0.0 { ("sq ft", area) } else { ("each", *n as f64) };
+        add(
+            lines,
+            Line {
+                trade: "general",
+                category: "ceilings".into(),
+                item: "Ceiling grid".into(),
+                unit,
+                net,
+                status: "model",
+                level: level.clone(),
+                elements: handles.clone(),
+                ..Line::default()
+            },
+        );
+    }
 
     // ── Floors: area by level (from the slab mesh outlines, not the sheet extents) ──
     let mut floor_sf_total = 0.0f64;
@@ -2970,7 +3000,7 @@ fn drywall_from_built_model(s: &mut Session, lines: &mut Vec<Line>) {
 
 /// The levels the walls' drywall is taken off one by one (more: the whole job's at once).
 const MAX_DRYWALL_LEVELS: usize = 200;
-/// The pieces of one board line listed as its elements.
+/// The walls of one board or framing line by drywall.takeoff listed as its elements.
 const PIECE_ELEMENTS: usize = 10;
 
 /// The model's own drywall (Q6370): the board sheets `bim.atoms.build` laid on the walls' faces
@@ -2984,7 +3014,7 @@ struct BoardPieces {
     walls: BTreeSet<cadaddy_doc::Handle>,
 }
 
-/// One board line of the pieces: their area, sheets and a few of them.
+/// One board line of the pieces: their area, sheets and the pieces.
 #[derive(Default)]
 struct BoardLine {
     area_sf: f64,
@@ -3030,7 +3060,8 @@ fn board_pieces(d: &cadaddy_doc::Drawing) -> Option<BoardPieces> {
             l.area_sf += m.area_sf;
         }
         l.sheets += if m.qty.is_finite() && m.qty > 0.0 { m.qty } else { 1.0 };
-        if l.elements.len() < PIECE_ELEMENTS {
+        // Every piece on its line (Q6724: the quantity traces to its objects).
+        if l.elements.len() < MAX_LINE_ELEMENTS {
             l.elements.push(e.handle.hex());
         }
     }
@@ -3249,6 +3280,15 @@ fn drywall(s: &mut Session, lines: &mut Vec<Line>, trade: &TradePieces) {
             frame_lines(r, wall_level, group_handles, None, false, lines);
         }
     }
+    // The board pieces of the ceilings the documents type (left off the pieces' lines above): on
+    // the typed board line of their level and material, else the level's first (Q6724: a
+    // quantity traces to its objects), each piece on one line.
+    let mut ceiling_sheets: BTreeMap<String, Vec<(String, Vec<String>)>> = BTreeMap::new();
+    for ((ceiling, k), b) in pieces.iter().flat_map(|p| p.lines.iter()) {
+        if *ceiling && typed.contains(&k.level) {
+            ceiling_sheets.entry(k.level.clone()).or_default().push((k.item.trim().to_ascii_lowercase(), b.elements.clone()));
+        }
+    }
     // Ceilings and soffits: board by type and layer, framing by type.
     for c in q["ceilings"].as_array().into_iter().flatten() {
         let part = c["part"].as_str().unwrap_or_default();
@@ -3266,6 +3306,19 @@ fn drywall(s: &mut Session, lines: &mut Vec<Line>, trade: &TradePieces) {
             Some(n) => format!("type {assembly}, layer {n}"),
             None => format!("type {assembly}"),
         };
+        let level = c["level"].as_str().unwrap_or_default().to_string();
+        let mut elements: Vec<String> = Vec::new();
+        if part == "ceiling"
+            && sf
+            && let Some(sheets) = ceiling_sheets.get_mut(&level)
+        {
+            let material = c["material"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+            let same = |m: &str| !m.is_empty() && !material.is_empty() && (m == material || m.contains(&material) || material.contains(m));
+            elements = sheets.iter_mut().filter(|(m, _)| same(m)).flat_map(|(_, e)| std::mem::take(e)).collect();
+            if elements.is_empty() {
+                elements = sheets.iter_mut().flat_map(|(_, e)| std::mem::take(e)).collect();
+            }
+        }
         add(
             lines,
             Line {
@@ -3276,7 +3329,8 @@ fn drywall(s: &mut Session, lines: &mut Vec<Line>, trade: &TradePieces) {
                 unit: if sf { "sq ft" } else { "ft" },
                 net: c["quantity"].as_f64().unwrap_or(0.0),
                 status: "model",
-                level: c["level"].as_str().unwrap_or_default().to_string(),
+                level,
+                elements,
                 ..Line::default()
             },
         );
@@ -3639,6 +3693,58 @@ fn trade_piece_lines(
     }
 }
 
+/// Every model element `bim.tree` counts on a takeoff line (Q6724): the elements of a build part
+/// no section above takes any of (a family placed by hand that the rules data doesn't list, a
+/// builder's part no section knows) each counted by the piece, on a line of its tree category
+/// (a generic family's from its name), its type, size, level and provenance, every handle on it.
+/// A part some line holds elements of is that section's to count.
+fn unlisted_lines(d: &cadaddy_doc::Drawing, refs: &super::bomrefs::Refs, lines: &mut Vec<Line>) {
+    let part_of = |h: &str| cadaddy_doc::Handle::parse_hex(h).and_then(|h| d.entity(h)).and_then(|e| super::wallgen::made_as(e));
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    for l in lines.iter() {
+        let (handles, _, _) = super::bomrefs::split(refs, d, &l.elements);
+        taken.extend(handles.iter().filter_map(|h| part_of(h)).map(|p| p.to_ascii_lowercase()));
+    }
+    type Key = (&'static str, String, String, String, String, &'static str);
+    let mut found: BTreeMap<Key, (usize, Vec<String>)> = BTreeMap::new();
+    for (e, c) in super::bimlook::model_elements(d) {
+        let Some(part) = super::wallgen::made_as(e).map(|p| p.to_ascii_lowercase()) else { continue };
+        if taken.contains(&part) {
+            continue;
+        }
+        let size = super::bimlook::made_tag(e, "size").filter(|z| !z.is_empty()).map(|z| z.replace('x', "\" x ") + "\"").unwrap_or_default();
+        let made = super::provenance::of_element(e).map_or("", |(m, _)| made_of(m.as_str()));
+        let key = (c.key, c.category.to_ascii_lowercase(), c.ty.clone(), size, c.level.clone(), made);
+        if !found.contains_key(&key) && found.len() >= MAX_LINES {
+            continue;
+        }
+        let (n, hs) = found.entry(key).or_default();
+        *n += 1;
+        if hs.len() < MAX_LINE_ELEMENTS {
+            hs.push(e.handle.hex());
+        }
+    }
+    for ((trade, category, item, size, level, made), (n, elements)) in found {
+        add(
+            lines,
+            Line {
+                trade,
+                rule: Some(format!("the model's {category} elements (bim.tree), by the piece: no takeoff of their own")),
+                category,
+                item,
+                size,
+                unit: "each",
+                net: n as f64,
+                status: "model",
+                level,
+                elements,
+                made,
+                ..Line::default()
+            },
+        );
+    }
+}
+
 /// The job's required items from the modelled work.
 fn required(lines: &[Line], levels: usize) -> Vec<(String, f64, &'static str, String)> {
     let mut out: Vec<(String, f64, &'static str, String)> = Vec::new();
@@ -3770,6 +3876,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, _) = current(s, "bim.bom")?;
     // Every line's elements as the model's objects (Q6529); the documents' ids beside them.
     let refs = super::bomrefs::Refs::of(d, &sp);
+    // Every model element on a line (Q6724): the parts no section above takes, by the piece.
+    unlisted_lines(d, &refs, &mut lines);
     // By circuit: each level's lines per branch circuit (Q6007).
     let by_circuit = group == "circuit";
     let by_level = group == "level" || by_circuit;
