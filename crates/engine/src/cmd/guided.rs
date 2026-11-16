@@ -23132,7 +23132,7 @@ fn luminaire_schedules(
         return Vec::new();
     }
     let segs = segs();
-    titles.into_iter().filter_map(|t| super::gridtable::read_at(texts, &segs, t, sheet)).collect()
+    titles.into_iter().filter_map(|t| super::lightsched::read_schedule(texts, &segs, t, sheet)).collect()
 }
 
 /// A luminaire schedule as a legend: its types (and the variants its notes list), its extent

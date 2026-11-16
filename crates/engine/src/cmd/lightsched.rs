@@ -36,6 +36,26 @@ pub(crate) fn is_luminaire_title(text: &str, electrical: bool) -> bool {
     titled(wordrules::words("schedules.luminaire_titles")) || (electrical && titled(wordrules::words("schedules.electrical_luminaire_titles")))
 }
 
+/// The luminaire schedule under its title `t` on a sheet (`texts` and `segs` its texts and line
+/// segments, `sheet` its name): the table under the title, else, when that table lists no types
+/// (it is a legend printed between the title and the schedule, ABBREVIATIONS of `B - BASE`
+/// rows), the one whose header is further down ([`super::gridtable::read_past_legend`],
+/// fix-fixture-schedule-id-header-staggered).
+pub(crate) fn read_schedule(
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    segs: &[(cadaddy_geom::Vec2, cadaddy_geom::Vec2)],
+    t: &cadaddy_mepfix::sheet_facts::TextItem,
+    sheet: &str,
+) -> Option<GridTable> {
+    let none = BTreeSet::new();
+    let lists = |tb: &GridTable| !fixture_types(tb, &none).0.is_empty();
+    let first = super::gridtable::read_at(texts, segs, t, sheet);
+    if first.as_ref().is_some_and(lists) {
+        return first;
+    }
+    super::gridtable::read_past_legend(texts, segs, t, sheet).filter(lists).or(first)
+}
+
 /// Words a luminaire schedule's title may carry beside its name (`TYPICAL`, `LEVEL 1`).
 const MAX_TITLE_EXTRA_WORDS: usize = 3;
 
@@ -402,6 +422,224 @@ pub(crate) fn drawn_schedule(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text on a test page, left-aligned on its baseline.
+    fn page_text(v: &str, x: f64, y: f64, h: f64, rotation: f64) -> cadaddy_doc::Text {
+        cadaddy_doc::Text {
+            insert: cadaddy_geom::Vec3::new(x, y, 0.0),
+            align_pt: None,
+            height: h,
+            value: v.into(),
+            rotation,
+            width_factor: 1.0,
+            oblique: 0.0,
+            style: "Standard".into(),
+            halign: cadaddy_doc::HAlign::default(),
+            valign: cadaddy_doc::VAlign::default(),
+        }
+    }
+
+    /// A sheet's luminaire schedule with a legend between its title and its header
+    /// (fix-fixture-schedule-id-header-staggered, the geometry of a real sheet, sheet inches; every
+    /// mark, maker and note made up): the title over an ABBREVIATIONS table (`C - CEILING` rows in
+    /// four code columns) beside GENERAL NOTES, then the schedule, its key column headed `ID`, its
+    /// narrow columns' headings turned on their sides (COLOR TEMP, VOLTAGE, WATTS, FINISH, FIXTURE
+    /// LUMENS), a group heading over its OPTION columns under a rule over those columns only, each
+    /// cell boxed on its own, and descriptions wrapped onto a second and third line. `turned`: the
+    /// sideways headings' rotation (read bottom to top, or top to bottom).
+    fn legend_over_schedule(turned: f64) -> cadaddy_doc::Drawing {
+        use cadaddy_doc::{Common, EntityKind, Line, Space};
+        use cadaddy_geom::Vec3;
+        let mut d = cadaddy_doc::Drawing::new_imperial();
+        let mut text = |v: &str, x: f64, y: f64, h: f64, rotation: f64| {
+            d.add(&Space::Model, Common::default(), EntityKind::Text(page_text(v, x, y, h, rotation))).ok();
+        };
+        text("LIGHTING FIXTURE SCHEDULE", 16.263, 22.530, 0.248, 0.0);
+        text("ABBREVIATIONS", 14.463, 22.095, 0.248, 0.0);
+        text("GENERAL NOTES", 24.883, 22.095, 0.248, 0.0);
+        for (v, x) in [("MOUNTING", 8.447), ("LUMINAIRE OPTIONS", 12.198), ("FINISH", 15.942), ("DIFFUSER/LENS", 18.003)] {
+            text(v, x, 21.75, 0.125, 0.0);
+        }
+        let codes: [[(&str, &str); 4]; 5] = [
+            [("C", "CEILING"), ("DL", "DAMP LOCATION"), ("WH", "WHITE"), ("OP", "OPAL")],
+            [("P", "PENDANT"), ("EM", "EMERGENCY BATTERY"), ("BK", "BLACK"), ("CL", "CLEAR")],
+            [("R", "RECESSED"), ("PC", "PHOTOCELL"), ("AL", "ALUMINUM"), ("FR", "FROSTED")],
+            [("S", "SURFACE"), ("WG", "WIRE GUARD"), ("BZ", "BRONZE"), ("PR", "PRISMATIC")],
+            [("W", "WALL"), ("OC", "OCCUPANCY SENSOR"), ("SV", "SILVER"), ("DF", "DIFFUSE")],
+        ];
+        for (i, row) in codes.iter().enumerate() {
+            let y = 21.477 - 0.15 * i as f64;
+            for ((code, word), x) in row.iter().zip([8.465, 12.242, 15.958, 18.007]) {
+                text(code, x, y, 0.079, 0.0);
+                text("-", x + 0.3, y, 0.079, 0.0);
+                text(word, x + 0.45, y, 0.079, 0.0);
+            }
+        }
+        for (i, v) in ["1.", "SUBMIT EACH TYPE FOR REVIEW BEFORE ORDERING.", "2.", "VERIFY CEILING TYPES BEFORE ORDERING."].iter().enumerate() {
+            text(v, if i % 2 == 0 { 23.457 } else { 23.662 }, 21.795 - 0.15 * (i / 2) as f64, 0.095, 0.0);
+        }
+        text("MANUFACTURER (CATALOG SERIES)", 22.850, 16.740, 0.097, 0.0);
+        for (v, x) in [("ID", 8.707), ("DESCRIPTION", 11.818), ("OPTION 1", 20.583), ("OPTION 2", 24.312), ("OPTION 3", 27.468)] {
+            text(v, x, 15.738, 0.097, 0.0);
+        }
+        // A heading read top to bottom is inserted at its top, to the left of its letters.
+        let side = |x: f64, len: usize| if turned > 0.0 { (x, 15.703) } else { (x - 0.097, 15.703 + 0.6 * 0.097 * len as f64) };
+        for (v, x) in [("COLOR TEMP", 15.732), ("VOLTAGE", 16.432), ("WATTS", 17.165), ("FINISH", 17.897), ("FIXTURE LUMENS", 18.515)] {
+            let (x, y) = side(x, v.len());
+            text(v, x, y, 0.097, turned);
+        }
+        // Rows: (y, the cells left to right by x), then the lines wrapped under them.
+        let rows: [(f64, &[(f64, &str)]); 5] = [
+            (
+                15.557,
+                &[
+                    (8.580, "(QA-1)"),
+                    (11.662, "CANOPY LUMINAIRE"),
+                    (15.495, "4000K"),
+                    (16.147, "120/277"),
+                    (17.043, "27"),
+                    (17.618, "MATCH"),
+                    (18.322, "3500"),
+                    (20.008, "MAKER ONE (CNP-40)"),
+                    (23.900, "OR APPROVED EQUAL"),
+                ],
+            ),
+            (
+                15.227,
+                &[
+                    (8.580, "(QB-1)"),
+                    (9.297, "LED DOWNLIGHT, 0-10V DIMMING; PROVIDE WITH EMERGENCY"),
+                    (15.495, "3000K"),
+                    (16.147, "120/277"),
+                    (17.043, "10"),
+                    (17.640, "WHITE"),
+                    (18.322, "1500"),
+                    (19.507, "MAKER ONE (DLX6 30/10)"),
+                ],
+            ),
+            (
+                14.895,
+                &[
+                    (8.580, "(QB-2)"),
+                    (9.393, "CYLINDER PENDANT; PROVIDE WITH EMERGENCY BATTERY"),
+                    (15.495, "3000K"),
+                    (16.147, "120/277"),
+                    (17.043, "18"),
+                    (17.640, "WHITE"),
+                    (18.322, "1500"),
+                    (19.378, "MAKER ONE (CYX4 30/15)"),
+                ],
+            ),
+            (
+                14.563,
+                &[(8.580, "(QB-3)"), (10.907, "LED LAMP, TYPE A19, 3000K"), (15.495, "3000K"), (16.147, "120/277"), (17.080, "0"), (18.322, "1575")],
+            ),
+            (
+                14.385,
+                &[
+                    (8.583, "(QX-1)"),
+                    (9.287, "COMBO EMERGENCY LED EXIT SIGN, SINGLE FACE,"),
+                    (16.147, "120/277"),
+                    (17.043, "26"),
+                    (17.637, "BLACK"),
+                    (18.430, "0"),
+                    (19.947, "MAKER TWO (XQ-LED)"),
+                ],
+            ),
+        ];
+        for (y, cells) in rows {
+            for (x, v) in cells {
+                text(v, *x, y, 0.094, 0.0);
+            }
+        }
+        text("CEILING", 17.588, 15.410, 0.094, 0.0);
+        text("BATTERY BACKUP AS SHOWN ON PLANS.", 9.762, 15.080, 0.094, 0.0);
+        text("BACKUP AS SHOWN ON PLANS.", 11.013, 14.748, 0.094, 0.0);
+        text("RED LETTERS, BLACK HOUSING,", 9.255, 14.238, 0.094, 0.0);
+        text("CEILING/BACK MOUNTING", 11.437, 14.092, 0.094, 0.0);
+        let mut line = |a: (f64, f64), b: (f64, f64)| {
+            let l = Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) };
+            d.add(&Space::Model, Common::default(), EntityKind::Line(l)).ok();
+        };
+        // The title's box, the legend's and the notes' (the notes' right side runs on down).
+        for y in [22.868, 22.432, 21.995, 16.875] {
+            line((8.367, y), (29.353, y));
+        }
+        line((8.367, 22.868), (8.367, 10.005));
+        line((29.353, 22.868), (29.353, 16.875));
+        line((23.357, 22.432), (23.357, 16.875));
+        // The schedule: its group heading's rule, its columns and its rows, a box a cell.
+        line((18.720, 16.690), (29.370, 16.690));
+        line((29.370, 16.875), (29.370, 10.005));
+        let cols = [8.367, 9.178, 15.352, 16.018, 16.752, 17.483, 18.217, 18.720, 23.057, 26.178, 29.370];
+        let rules = [16.875, 16.690, 15.690, 15.358, 15.027, 14.697, 14.517, 14.033];
+        for w in rules.windows(2) {
+            for x in cols.iter().skip(1).take(cols.len() - 2) {
+                // (the OPTION columns are split from the group heading's rule down)
+                if w[0] > 16.8 && *x > 18.8 {
+                    continue;
+                }
+                line((*x, w[0]), (*x, w[1]));
+            }
+        }
+        for y in rules.iter().skip(2) {
+            for w in cols.windows(2) {
+                line((w[0], *y), (w[1], *y));
+            }
+        }
+        d
+    }
+
+    /// fix-fixture-schedule-id-header-staggered: the schedule under a legend is read, not the
+    /// legend: its types are its `ID` column's marks (none of the legend's codes), each with its
+    /// row's description (wrapped lines joined), its voltage from the heading turned on its side
+    /// and its maker from the OPTION column under the group heading; its `MATCH` / `CEILING`
+    /// finish one cell. Either way the sideways headings read.
+    #[test]
+    fn a_schedule_under_a_legend_is_read_by_its_id_column_and_sideways_headings() {
+        for turned in [std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2] {
+            let page = legend_over_schedule(turned);
+            let (types, _) = super::super::guided::fixture_schedule(&[("EL-9".to_string(), page.clone())], &|_| true, &BTreeSet::new());
+            let tags: Vec<&str> = types.iter().map(|t| t.tag.as_str()).collect();
+            assert_eq!(tags, ["(QA-1)", "(QB-1)", "(QB-2)", "(QB-3)", "(QX-1)"], "{turned}: {types:#?}");
+            let b1 = &types[1];
+            assert_eq!(b1.description, "LED DOWNLIGHT, 0-10V DIMMING; PROVIDE WITH EMERGENCY BATTERY BACKUP AS SHOWN ON PLANS.", "{turned}");
+            assert_eq!((b1.voltage.as_str(), b1.manufacturer.as_str()), ("120/277", "MAKER ONE (DLX6 30/10)"), "{turned}: {b1:#?}");
+            assert_eq!(types[4].description, "COMBO EMERGENCY LED EXIT SIGN, SINGLE FACE, RED LETTERS, BLACK HOUSING, CEILING/BACK MOUNTING");
+            let texts = cadaddy_mepfix::sheet_facts::texts(&page);
+            let segs = super::super::gridtable::segments(&page);
+            let title = texts.iter().find(|t| t.value == "LIGHTING FIXTURE SCHEDULE").cloned().unwrap_or_else(|| panic!("no title"));
+            let tb = read_schedule(&texts, &segs, &title, "EL-9").unwrap_or_else(|| panic!("no table"));
+            assert_eq!(
+                tb.headers,
+                [
+                    "ID",
+                    "DESCRIPTION",
+                    "COLOR TEMP",
+                    "VOLTAGE",
+                    "WATTS",
+                    "FINISH",
+                    "FIXTURE LUMENS",
+                    "MANUFACTURER (CATALOG SERIES) OPTION 1",
+                    "MANUFACTURER (CATALOG SERIES) OPTION 2",
+                    "MANUFACTURER (CATALOG SERIES) OPTION 3"
+                ],
+                "{turned}"
+            );
+            assert_eq!(tb.rows.first().and_then(|r| r.get(5)).map(String::as_str), Some("MATCH CEILING"), "{turned}: {tb:#?}");
+        }
+    }
+
+    /// Another table's title between a legend and a keyed header further down ends the search:
+    /// that header is the other table's, and the legend lists no types.
+    #[test]
+    fn the_search_past_a_legend_stops_at_another_tables_title() {
+        let mut page = legend_over_schedule(std::f64::consts::FRAC_PI_2);
+        let title = page_text("PANEL SCHEDULE", 14.0, 18.5, 0.248, 0.0);
+        page.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(title)).ok();
+        let (types, _) = super::super::guided::fixture_schedule(&[("EL-9".to_string(), page)], &|_| true, &BTreeSet::new());
+        assert!(types.is_empty(), "{types:#?}");
+    }
 
     fn table() -> GridTable {
         let row = |c: &[&str]| c.iter().map(|x| x.to_string()).collect::<Vec<_>>();
