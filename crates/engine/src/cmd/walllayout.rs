@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Building", "Read Drawn Dimensions"])
             .noundo(),
         CommandSpec::new(OBJECT, "Add Casework or Appliance Object", run_object)
-            .params("{kind: string (base_cabinet, upper_cabinet, sink_base, vanity, refrigerator, range, dishwasher, microwave, washer, dryer, tv or another casework or appliance kind), tag?, level?, box: [x0, y0, z0, x1, y1, z1] (drawing units, model), source?: where it was read (a submittal, an elevation)} → {handle}: an object other placements can be tied to (a box with its kind, tag and source)"),
+            .params("{kind: string (base_cabinet, upper_cabinet, sink_base, vanity, refrigerator, range, dishwasher, microwave, washer, dryer, tv or another casework or appliance kind), tag?, level?, box: [x0, y0, z0, x1, y1, z1] (drawing units, model), source?: where it was read (a submittal, an elevation)} → {handle, kind, tag, part: casework|furniture, level, kept}: a model element of its kind (Q6696) other placements can be tied to: casework (cabinets, counters, appliances) or furniture by its kind (rules data, furniture.json), with its tag, level, size, source and provenance; counted in bim.tree, found by bim.props.find, drawn by the Cabinets and Furniture switches, exported and taken off, and kept through every build as a hand copy (an add override). Older drawings' layout objects are promoted on opening"),
     ]
 }
 
@@ -2434,21 +2434,20 @@ fn run_object(s: &mut Session, p: &Value) -> Result<Value> {
     for v in [id.as_str(), tag.as_str(), kind.as_str(), if source.is_empty() { "user" } else { "document" }, source.as_str()] {
         x.push(RawTag { code: 1000, value: v.to_string() });
     }
-    let mut store = Props::default();
-    store.set("kind", Prop::new(kind.clone(), if source.is_empty() { Source::user() } else { Source::from_doc(SourceKind::Submittal, &source) }));
-    if let Some(l) = &level {
-        store.set("level", Prop::new(l.clone(), Source::user()));
-    }
-    if !tag.is_empty() {
-        store.set("tag", Prop::new(tag.clone(), Source::user()));
-    }
-    let xdata = props::write(&x, &store);
-    let h = s.doc_mut()?.add(
-        &Space::Model,
-        Common { layer: "A-FURN-CASEWORK".into(), xdata: xdata.into(), ..Common::default() },
-        EntityKind::Mesh(mesh),
-    )?;
-    Ok(json!({"handle": h.hex(), "kind": kind, "tag": tag}))
+    // A model element of its kind (Q6696): casework or furniture, with the build tags and
+    // properties its builder writes, kept through every build as a hand copy is.
+    let sp = super::bspec::stored(s.doc()?).ok().flatten();
+    let o = super::furniture::HandObject { kind: &kind, tag: &tag, level: level.as_deref().unwrap_or(""), source: &source, min: [x0, y0, z0], max: [x1, y1, z1] };
+    let d = s.doc_mut()?;
+    let (layer, xdata) = super::furniture::hand_object_element(d, sp.as_ref(), &o, &x);
+    let h = d.add(&Space::Model, Common { layer: layer.into(), xdata: xdata.into(), ..Common::default() }, EntityKind::Mesh(mesh))?;
+    let kept = super::overrides::adopt(d, &[h], cadaddy_doc::overrides::Author::User, &format!("placed by hand ({OBJECT}: {kind})"))
+        .map_err(|e| bad(OBJECT, e))?
+        .len();
+    let e = d.model.get(h);
+    let part = e.and_then(|e| super::wallgen::made_as(e)).unwrap_or_default();
+    let level = e.and_then(|e| super::bspec::made_level(e)).unwrap_or_default();
+    Ok(json!({"handle": h.hex(), "kind": kind, "tag": tag, "part": part, "level": level, "kept": kept > 0}))
 }
 
 #[cfg(test)]
