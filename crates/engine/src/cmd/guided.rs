@@ -26183,6 +26183,46 @@ fn doc_objects_step(
     // The notes calling for a class in every room of a type: (class, count each, via, sheet,
     // the note, the type's words, the rooms).
     let mut room_calls: Vec<(String, u32, String, String, String, String, Vec<usize>)> = Vec::new();
+    // The model's objects a note can put a class's object at (the outlet a wireless access point
+    // goes over), read once a note names one (fix-note-device-per-instance).
+    let keynote_host = |f: &Found| {
+        f.keynote
+            .as_ref()
+            .filter(|_| f.how == How::Keynote)
+            .and_then(|(_, t)| dob::note_objects(t).into_iter().find(|n| n.class.kind == f.kind))
+            .and_then(|n| n.host)
+    };
+    let hosts: Vec<HostEl> = if notes.iter().any(|(_, _, t)| dob::note_objects(t).iter().any(|n| n.calls && n.host.is_some()))
+        || found.iter().any(|f| keynote_host(f).is_some())
+    {
+        model_hosts(s.doc()?, &sp, upf)
+    } else {
+        Vec::new()
+    };
+    // A keynote's object its note puts at a host (`… ACCESS POINT MOUNTED OVER OUTLET`): at the
+    // nearest such host by its marker, at the host's height.
+    let mut keynote_hosted = 0usize;
+    if !hosts.is_empty() {
+        let reach = r.keynote_reach_ft.max(0.0) * upf;
+        for f in found.iter_mut() {
+            let Some(h) = keynote_host(f) else { continue };
+            let Some(class) = dob::class_by_kind(&f.kind) else { continue };
+            let near = hosts
+                .iter()
+                .filter(|e| same_level_name(&e.level, &f.level) && (e.at - f.at).len() <= reach && dob::names_host(&h.words, &e.have))
+                .min_by(|a, b| (a.at - f.at).len().total_cmp(&(b.at - f.at).len()));
+            if let Some(e) = near {
+                let (at, bottom) = at_host(e, &h.place, h.offset_in, class, upf);
+                f.at = at;
+                f.bottom_ft = bottom;
+                f.host = e.label.clone();
+                f.host_connects = e.outlet;
+                keynote_hosted += 1;
+            }
+        }
+    }
+    let mut host_calls: Vec<Value> = Vec::new();
+    let mut no_host: Vec<Value> = Vec::new();
     for (number, level, text) in &notes {
         for nm in dob::note_objects(text) {
             let (class, n, via) = (nm.class, nm.count, nm.via);
@@ -26200,6 +26240,23 @@ fn doc_objects_step(
             if !nm.calls {
                 not_calls.entry(class.kind.clone()).or_insert(cite);
                 continue;
+            }
+            // `… MOUNTED OVER THE LOW VOLTAGE OUTLET IN EACH GUEST ROOM`: one at each such host
+            // the model has, where it stands; a room of the type with none of them, one in the
+            // room as below. A note whose hosts the model hasn't is listed and read on as a note
+            // naming the class (fix-note-device-per-instance).
+            if let Some(h) = &nm.host {
+                let placed =
+                    place_at_hosts(&HostCall { class, n, host: h, level, number, cite: &cite, via }, &hosts, &rooms, &existing, &mut found, upf);
+                if ["placed", "already_there"].iter().any(|k| placed.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0) {
+                    if host_calls.len() < 100 {
+                        host_calls.push(placed);
+                    }
+                    continue;
+                }
+                if no_host.len() < 100 && !no_host.iter().any(|v| v["note"] == json!(cite)) {
+                    no_host.push(placed);
+                }
             }
             // `IN EACH GUEST SUITE`: one (or the note's count) in every room of that type.
             let hits = dob::rooms_of_type(&nm.rooms, &rooms);
@@ -26609,7 +26666,15 @@ fn doc_objects_step(
             How::Keynote => format!("{}, at its marker", f.source),
             How::Note => format!("proposed: {} names it but no plan draws where (the room by trade practice)", f.source),
             How::Rooms => format!("{}; its place in the room not drawn", f.source),
+            How::Host => format!("{}, where its host stands", f.source),
         };
+        if f.how == How::Keynote && !f.host.is_empty() {
+            position.push_str(&format!(", set at the host its note names: {}", f.host));
+        }
+        // At its host: the host's height and the note's (or the rules') distance off it.
+        if let Some(b) = f.bottom_ft.filter(|b| b.is_finite() && *b >= 0.0 && *b < floor_h.max(1.0)) {
+            bottom = b;
+        }
         let mut systems: Vec<String> = Vec::new();
         if class.mount == "duct" {
             let near = ducts
@@ -26677,6 +26742,14 @@ fn doc_objects_step(
             props.insert("STATUS".into(), "derived".into());
             props.insert("BASIS".into(), format!("derived: {position}"));
         }
+        // A note puts it at each object of a kind and no plan draws it: derived from the note,
+        // at its host (fix-note-device-per-instance).
+        if f.how == How::Host {
+            props.insert("STATUS".into(), "derived".into());
+            props.insert("PROVENANCE".into(), "derived".into());
+            props.insert("BASIS".into(), format!("derived from a note placing one at each of its hosts: {position} ({})", r.host_source));
+            props.insert("HOST".into(), f.host.clone());
+        }
         // A typical room's view's keynote, laid into this room as the view's devices are: derived
         // from the note at the view's marker, its basis; no plan of its floor draws it (Q6547).
         if !f.typical.is_empty() {
@@ -26697,7 +26770,11 @@ fn doc_objects_step(
         sources.insert("size".to_string(), format!("rules data: {}", class.source));
         sources.insert(
             "elevation".to_string(),
-            if systems.is_empty() { format!("rules data: {} mount", class.mount) } else { "its duct's bottom".into() },
+            match (systems.is_empty(), f.bottom_ft.is_some()) {
+                (false, _) => "its duct's bottom".into(),
+                (true, true) => format!("its host's height ({}), {}", f.host, r.host_offset_source),
+                (true, false) => format!("rules data: {} mount", class.mount),
+            },
         );
         // Its connection: what its note says, else its class's.
         let via = if f.via.is_empty() { class.connection.clone() } else { f.via.clone() };
@@ -26780,6 +26857,11 @@ fn doc_objects_step(
         };
         match via.as_str() {
             "power" if drawn.is_some() || not_found => {}
+            // Set over the outlet that is its connection (a wireless access point over its data
+            // outlet): no box of its own.
+            "data" if f.host_connects => {
+                conn = json!({"via": "data", "host": f.host, "source": f.source});
+            }
             "power" => {
                 let pc = circuit_of(&f.via_source, &panels);
                 let mut extra = BTreeMap::new();
@@ -26876,7 +26958,7 @@ fn doc_objects_step(
             confidence: match f.how {
                 How::Tag => 0.8,
                 How::Keynote => 0.7,
-                How::Rooms => 0.6,
+                How::Rooms | How::Host => 0.6,
                 How::Note => 0.4,
             },
             ..Default::default()
@@ -26994,6 +27076,58 @@ fn doc_objects_step(
             });
         }
     }
+    // The notes putting an object at each host: how many built, and the notes no host matched.
+    let at_hosts: u64 = host_calls.iter().filter_map(|v| v["placed"].as_u64()).sum();
+    if at_hosts > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{at_hosts} object(s) a note puts at each of its hosts, built at them (derived: no plan draws them)"),
+            &format!(
+                "each one at a host the model has (its place and height, the note's or the rules' distance off it), the note its basis: {}",
+                host_calls
+                    .iter()
+                    .take(8)
+                    .map(|v| format!(
+                        "{} {} {} x{} ({})",
+                        v["kind"].as_str().unwrap_or(""),
+                        v["relation"].as_str().unwrap_or("").to_ascii_lowercase(),
+                        v["host"].as_str().unwrap_or("").to_ascii_lowercase(),
+                        v["placed"],
+                        v["note"].as_str().unwrap_or("")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            1,
+            vec!["Check a few against the plans; a host the note doesn't mean is moved or deleted by hand".into()],
+            None,
+            false,
+        );
+    }
+    if !no_host.is_empty() {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} note(s) put an object at each of a kind of host the model has none of", no_host.len()),
+            &format!(
+                "nothing is built at a host: {}",
+                no_host
+                    .iter()
+                    .take(8)
+                    .map(|v| format!(
+                        "{} ({}: {})",
+                        v["note"].as_str().unwrap_or(""),
+                        v["kind"].as_str().unwrap_or(""),
+                        v["why_none"].as_str().unwrap_or("")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            1,
+            vec!["Check the hosts are in the model (their devices read), or place the objects by hand".into()],
+            None,
+            false,
+        );
+    }
     if !proposed.is_empty() {
         job.add_finding(
             StageName::BimBuild,
@@ -27108,7 +27242,7 @@ fn doc_objects_step(
     }
     result["doc_objects"] = json!({
         "built": total, "by_kind": by_kind, "connection_boxes": boxes, "marks_read": marks_read, "already_in_model": already,
-        "proposed": proposed, "proposed_not_placed": proposed_not_placed, "proposed_by_rule": rule_only.len(), "rooms_called": rooms_called, "unpowered": unpowered, "notes_over_all": rules_over_all, "notes_calling_for_none": not_calls, "keynotes_describing_a_tagged_object": tagged_by_keynote, "marks_on_unplaced_plans": unplaced.iter().map(|(k, (n, sh, _))| json!({"kind": k, "marks": n, "sheet": sh})).collect::<Vec<_>>(), "remote_test_stations_shown": remote_tests, "elements": listed,
+        "proposed": proposed, "proposed_not_placed": proposed_not_placed, "proposed_by_rule": rule_only.len(), "rooms_called": rooms_called, "host_calls": host_calls, "notes_matching_no_host": no_host, "keynote_objects_at_hosts": keynote_hosted, "unpowered": unpowered, "notes_over_all": rules_over_all, "notes_calling_for_none": not_calls, "keynotes_describing_a_tagged_object": tagged_by_keynote, "marks_on_unplaced_plans": unplaced.iter().map(|(k, (n, sh, _))| json!({"kind": k, "marks": n, "sheet": sh})).collect::<Vec<_>>(), "remote_test_stations_shown": remote_tests, "elements": listed,
         "sheets": read_by_sheet, "legend_rows": legend_used, "unregistered": unregistered, "tags_of_other_schedules": of_other_schedules,
         "notes_naming": named.iter().map(|(k, (n, via, sh, _, cite, given))| json!({"kind": k, "count": n, "count_given": given, "via": via, "sheet": sh, "note": cite})).collect::<Vec<_>>(),
         "note_counts_differ": note_counts_differ,
@@ -27162,6 +27296,278 @@ const RECEPTACLE_OWN_ROOM_REACH: f64 = 3.0;
 /// How far past a typical room's view a keynote marker may stand and still be its (a share of the
 /// view's smaller side): a marker is often lettered on the unit's wall line, at the view's edge.
 const TYPICAL_MARKER_MARGIN: f64 = 0.06;
+
+/// A note putting a class's object at each host of a kind ([`place_at_hosts`]).
+struct HostCall<'a> {
+    class: &'static super::doc_objects::Class,
+    /// How many at each host.
+    n: u32,
+    host: &'a super::doc_objects::Host,
+    /// The note's sheet's level (empty: a general note, every level's).
+    level: &'a str,
+    number: &'a str,
+    cite: &'a str,
+    via: &'a str,
+}
+
+/// One object of the call's class at each host it names (fix-note-device-per-instance): the
+/// model's elements whose words name the host (`LOW VOLTAGE OUTLET`) and what tells it apart
+/// (`BEHIND THE TV`: its own words, or an object naming it within the rules' reach), in each room
+/// of the note's room type (a room with one such host but nothing telling it apart: that one;
+/// with none: one in the room, its place not drawn), else on the note's level. A host with the
+/// class's object already at it gets none. Added to `found`; the report row (`placed` 0: the
+/// note matched no host).
+fn place_at_hosts(
+    call: &HostCall,
+    hosts: &[HostEl],
+    rooms: &[(String, String, Vec<cadaddy_geom::Vec2>)],
+    existing: &[(String, String, String, cadaddy_geom::Vec2, String)],
+    found: &mut Vec<super::doc_objects::Found>,
+    upf: f64,
+) -> Value {
+    use super::doc_objects::{self as dob, Found, How};
+    use cadaddy_geom::Vec2;
+    let r = dob::rules();
+    let (class, h) = (call.class, call.host);
+    let names = |e: &HostEl| dob::names_host(&h.words, &e.have);
+    let reach = r.host_reach_ft.max(0.0) * upf;
+    let told_apart = |i: usize, e: &HostEl| {
+        h.qualifiers.iter().all(|q| {
+            dob::names_host(q, &e.have)
+                || hosts
+                    .iter()
+                    .enumerate()
+                    .any(|(j, o)| j != i && same_level_name(&o.level, &e.level) && (o.at - e.at).len() <= reach && dob::names_host(q, &o.have))
+        })
+    };
+    let had = |level: &str, p: Vec2, reach: f64, found: &[Found]| {
+        found.iter().any(|f| f.kind == class.kind && same_level_name(&f.level, level) && (f.at - p).len() <= reach)
+            || existing.iter().any(|(k, ty, l, at, _)| same_level_name(l, level) && (*at - p).len() <= reach && dob::is_class(class, k, ty))
+    };
+    let scope: Option<Vec<usize>> = (!h.rooms.is_empty()).then(|| dob::rooms_of_type(&h.rooms, rooms));
+    // (host, room name) to set one at; the rooms of the type with no host.
+    let mut chosen: Vec<(usize, String)> = Vec::new();
+    let mut hostless: Vec<usize> = Vec::new();
+    let mut matched = 0usize;
+    match &scope {
+        Some(in_rooms) => {
+            for &ri in in_rooms.iter().take(r.max_elements.max(1)) {
+                let Some((level, name, outline)) = rooms.get(ri) else { continue };
+                if outline.len() < 3 {
+                    continue;
+                }
+                let held = |p: Vec2| cadaddy_geom::point_in_polygon(outline, p);
+                let cand: Vec<usize> =
+                    hosts.iter().enumerate().filter(|(_, e)| same_level_name(&e.level, level) && held(e.at) && names(e)).map(|(i, _)| i).collect();
+                matched += cand.len();
+                let told: Vec<usize> = cand.iter().copied().filter(|&i| hosts.get(i).is_some_and(|e| told_apart(i, e))).collect();
+                let pick = if !told.is_empty() || h.qualifiers.is_empty() || cand.len() != 1 { told } else { cand };
+                if pick.is_empty() {
+                    hostless.push(ri);
+                }
+                chosen.extend(pick.into_iter().map(|i| (i, name.clone())));
+            }
+        }
+        None => {
+            for (i, e) in hosts.iter().enumerate() {
+                if (call.level.is_empty() || same_level_name(&e.level, call.level)) && names(e) {
+                    matched += 1;
+                    if told_apart(i, e) {
+                        chosen.push((i, String::new()));
+                    }
+                }
+            }
+        }
+    }
+    let mut placed = 0usize;
+    let mut already = 0usize;
+    let mut in_rooms = 0usize;
+    let cap = r.max_elements.max(1);
+    let near = r.existing_reach_ft.max(0.0) * upf;
+    if !chosen.is_empty() {
+        for (i, room) in chosen.iter().take(cap) {
+            let Some(e) = hosts.get(*i) else { continue };
+            if had(&e.level, e.at, near, found) {
+                already += 1;
+                continue;
+            }
+            let (at, bottom) = at_host(e, &h.place, h.offset_in, class, upf);
+            for k in 0..call.n {
+                found.push(Found {
+                    kind: class.kind.clone(),
+                    how: How::Host,
+                    sheet: call.number.to_string(),
+                    level: e.level.clone(),
+                    meaning: class.name.clone(),
+                    source: format!("{} (one {} each {}: {})", call.cite, h.relation.to_ascii_lowercase(), h.said().to_ascii_lowercase(), e.label),
+                    at: at + Vec2::new(0.0, f64::from(k) * 2.0 * upf),
+                    via: call.via.to_string(),
+                    via_source: if call.via.is_empty() { String::new() } else { call.cite.to_string() },
+                    room: room.clone(),
+                    host: e.label.clone(),
+                    bottom_ft: bottom,
+                    host_connects: e.outlet,
+                    ..Found::default()
+                });
+            }
+            placed += 1;
+        }
+        // A room of the type without such a host: one in it, its place not drawn.
+        for &ri in hostless.iter().take(cap) {
+            let Some((level, name, outline)) = rooms.get(ri) else { continue };
+            let held = |p: Vec2| cadaddy_geom::point_in_polygon(outline, p);
+            if found.iter().any(|f| f.kind == class.kind && same_level_name(&f.level, level) && held(f.at))
+                || existing.iter().any(|(k, ty, l, at, _)| same_level_name(l, level) && held(*at) && dob::is_class(class, k, ty))
+            {
+                continue;
+            }
+            let Some(mid) = cadaddy_geom::polygon_centroid(outline).filter(|c| held(*c)).or_else(|| outline.first().copied()) else { continue };
+            found.push(Found {
+                kind: class.kind.clone(),
+                how: How::Rooms,
+                sheet: call.number.to_string(),
+                level: level.clone(),
+                meaning: class.name.clone(),
+                source: format!(
+                    "{} (in each {} room: {name}; no {} found in it)",
+                    call.cite,
+                    h.rooms.join(" ").to_ascii_lowercase(),
+                    h.said().to_ascii_lowercase()
+                ),
+                at: mid,
+                via: call.via.to_string(),
+                via_source: if call.via.is_empty() { String::new() } else { call.cite.to_string() },
+                room: name.clone(),
+                ..Found::default()
+            });
+            in_rooms += 1;
+        }
+    }
+    let why = match (&scope, matched, chosen.len()) {
+        (Some(v), _, _) if v.is_empty() => format!("no room of the type {} in the model", h.rooms.join(" ").to_ascii_lowercase()),
+        (_, 0, _) => format!("no {} in the model", h.words.join(" ").to_ascii_lowercase()),
+        (_, _, 0) => format!("no {} told apart by {}", h.words.join(" ").to_ascii_lowercase(), h.said().to_ascii_lowercase()),
+        _ => String::new(),
+    };
+    json!({
+        "kind": class.kind, "relation": h.relation, "place": h.place, "host": h.said(), "room_type": h.rooms.join(" "),
+        "rooms": scope.as_ref().map(Vec::len), "hosts_named": matched, "hosts_matched": chosen.len(), "placed": placed + in_rooms,
+        "at_hosts": placed, "already_there": already, "in_rooms_without_host": in_rooms, "offset_in": h.offset_in,
+        "note": call.cite, "sheet": call.number, "why_none": why,
+    })
+}
+
+/// A model element a note can put a class's object at: the outlet a wireless access point goes
+/// over, the door a door-ajar box goes above (fix-note-device-per-instance).
+struct HostEl {
+    /// Its kind's and type's words, upper case.
+    have: Vec<String>,
+    /// What it is, for the object's basis (`low voltage outlet TV (1A2B)`).
+    label: String,
+    level: String,
+    at: cadaddy_geom::Vec2,
+    /// Its centre and its top above its floor, inches, where the model says.
+    centre_in: Option<f64>,
+    top_in: Option<f64>,
+    /// The way a wall device's face looks (an object beside it goes along its wall).
+    normal: Option<cadaddy_geom::Vec2>,
+    /// A low-voltage outlet: the data connection of an object set over it.
+    outlet: bool,
+}
+
+/// The model's elements a note's host can be ([`HostEl`]): every element the build made but the
+/// building's parts and runs (the rules' `host_not_kinds`), with its words and its height.
+fn model_hosts(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpec, upf: f64) -> Vec<HostEl> {
+    use super::doc_objects as dob;
+    let r = dob::rules();
+    let cap = r.max_hosts.clamp(1, 200_000);
+    let number = |t: String| t.split_whitespace().next().and_then(|x| x.trim_end_matches('"').parse::<f64>().ok()).filter(|v| v.is_finite());
+    let mut out = Vec::new();
+    for e in d.model.iter().take(2_000_000) {
+        if out.len() >= cap {
+            break;
+        }
+        if super::wallgen::made_as(e).is_none() {
+            continue;
+        }
+        let Some(kind) = super::elemprops::element_kind(e) else { continue };
+        let kind = super::elemprops::reported_kind(e, kind).to_ascii_lowercase();
+        if dob::is_run_kind(&kind) || r.host_not_kinds.iter().any(|k| k.eq_ignore_ascii_case(&kind)) {
+            continue;
+        }
+        let Some(level) = super::elemprops::level_of(e) else { continue };
+        let b = cadaddy_doc::entity_bounds(d, e, 0);
+        if b.is_empty() {
+            continue;
+        }
+        let ps = cadaddy_doc::props::read(&e.common.xdata);
+        let text = |k: &str| ps.get(k).map(|p| p.text()).unwrap_or_default();
+        let ty: Vec<String> = ["type", "device_type", "description", "fixture_description", "legend", "name", "type_mark"]
+            .iter()
+            .map(|k| text(k))
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        let said = format!("{} {}", kind.replace('_', " "), ty.join(" "));
+        // Its height: the model's mounting height (a device's centre), a door's head; else its body's.
+        let mut centre_in = number(text("mount_height")).or_else(|| number(text("height_aff")));
+        let mut top_in = match kind.as_str() {
+            "door" => number(text("height")),
+            _ => centre_in.map(|c| c + number(text("faceplate_h")).unwrap_or(4.5) / 2.0),
+        };
+        if centre_in.is_none()
+            && top_in.is_none()
+            && let cadaddy_doc::EntityKind::Mesh(m) = &e.kind
+        {
+            let elevation = sp.level(&level).map_or(0.0, |l| l.elevation_ft);
+            let zs = m.vertices.iter().take(200_000).map(|v| v.z).filter(|z| z.is_finite());
+            let (lo, hi) = zs.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), z| (lo.min(z), hi.max(z)));
+            let (lo_in, hi_in) = ((lo / upf - elevation) * 12.0, (hi / upf - elevation) * 12.0);
+            if lo_in.is_finite() && hi_in.is_finite() && lo_in >= -6.0 && hi_in <= 40.0 * 12.0 {
+                centre_in = Some((lo_in + hi_in) / 2.0);
+                top_in = Some(hi_in);
+            }
+        }
+        let normal = text("face_normal").split_once(',').and_then(|(x, y)| {
+            let v = cadaddy_geom::Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?);
+            (v.is_finite() && v.len() > 0.5).then_some(v)
+        });
+        out.push(HostEl {
+            have: dob::words(&said),
+            label: format!("{} ({})", said.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase(), e.handle.hex()),
+            level,
+            at: b.center() - super::bspec::stacked_by(e),
+            centre_in,
+            top_in,
+            normal,
+            outlet: super::conduitroute::lv::is_outlet(&said),
+        });
+    }
+    out
+}
+
+/// Where an object of `class` goes at its host by the note's relation (`place`: `on`, `at`,
+/// `above`, `below`, `beside`) and distance (`offset_in`, else the rules'): its plan point and
+/// its bottom above the floor (feet); `None` for the bottom when the host's height isn't known
+/// (the class's own mounting then).
+fn at_host(h: &HostEl, place: &str, offset_in: Option<f64>, class: &super::doc_objects::Class, upf: f64) -> (cadaddy_geom::Vec2, Option<f64>) {
+    let r = super::doc_objects::rules();
+    let tall = class.size_in[2].max(0.1);
+    let off = offset_in.unwrap_or(r.host_offset_in).clamp(0.0, 120.0);
+    let feet = |v: f64| Some((v / 12.0).max(0.0)).filter(|f| f.is_finite());
+    match place {
+        "above" => (h.at, h.top_in.or(h.centre_in).and_then(|t| feet(t + off))),
+        "below" => {
+            let under = h.centre_in.map(|c| c - (h.top_in.unwrap_or(c) - c).abs());
+            (h.at, under.and_then(|u| feet(u - off - tall)))
+        }
+        "beside" => {
+            let along = h.normal.map_or(cadaddy_geom::Vec2::new(1.0, 0.0), |n| cadaddy_geom::Vec2::new(-n.y, n.x) / n.len());
+            let step = (off + class.size_in[0].max(0.0) / 2.0 + 2.0) / 12.0 * upf;
+            (h.at + along * step, h.centre_in.and_then(|c| feet(c - tall / 2.0)))
+        }
+        _ => (h.at, h.centre_in.and_then(|c| feet(c - tall / 2.0))),
+    }
+}
 
 /// A keynote a typical room's view marks, calling for one object ([`typical_keynote_objects`]).
 struct TypicalKeyMark {
@@ -44494,6 +44900,167 @@ mod tests {
         let u = &unplaced[0];
         assert_eq!((u["kind"].as_str(), u["count"].as_u64()), (Some("ev_charging_station"), Some(1)), "{u:#}");
         assert!(u["note"].as_str().is_some_and(|n| n.contains("E-001 note")) && u["why"].as_str().is_some_and(|w| w.contains("asked")), "{u:#}");
+    }
+
+    /// fix-note-device-per-instance: a general note on a low-voltage page placing a device at each
+    /// host (`WIRELESS ACCESS POINT MOUNTED OVER THE LOW VOLTAGE OUTLET BEHIND THE TV IN EACH GUEST
+    /// ROOM`) builds one at each host it names, where the host stands and at its height, the note
+    /// its basis: two made-up guest rooms with a TV outlet and a data outlet each, an office with a
+    /// TV outlet. Before the fix the note built none (0 of 2). The same note in the finding's
+    /// words (`WILL BE MOUNTED OVER … IN GUEST ROOMS BEHIND THE TV LOCATION`) builds the same two;
+    /// with no TV outlet in the rooms the note matches no host: listed, and one goes in each guest
+    /// room as a note calling for one there does.
+    #[test]
+    fn a_note_placing_a_device_at_each_host_builds_one_at_each() {
+        use cadaddy_geom::Vec2;
+        // (TV outlets drawn in the guest rooms, data outlets there, the note) → (the access points,
+        // the connection boxes, the doc objects report, the job)
+        let run = |tv_in_rooms: bool, data_in_rooms: bool, note: &str| {
+            let mut s = crate::Session::new();
+            s.execute(
+                "bspec.set",
+                &json!({"replace": true, "spec": {"units_per_foot": 12, "levels": [{"name": "Level 1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "region": [-100, -100, 1000, 600], "base": [0, 0]}]}}),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            // (room, its x): two guest rooms, an office.
+            let rooms = [("GUEST ROOM 101", 0.0), ("GUEST ROOM 102", 200.0), ("OFFICE 103", 400.0)];
+            let dv = |tag: &str, kind: &str, at: [f64; 2], aff: f64| super::super::readers::ReadDevice {
+                tag: tag.into(),
+                kind: kind.into(),
+                at,
+                sheet: "QT-1".into(),
+                level: "Level 1".into(),
+                aff_in: Some(aff),
+                ..Default::default()
+            };
+            let mut devices = Vec::new();
+            for (name, x) in rooms {
+                let office = name.starts_with("OFFICE");
+                if tv_in_rooms || office {
+                    devices.push(dv("TV", "low_voltage_outlet", [x + 70.0, 6.0], 60.0));
+                }
+                if data_in_rooms || office {
+                    devices.push(dv("D", "data_outlet", [x + 130.0, 90.0], 18.0));
+                }
+            }
+            super::super::readers::place_devices(&mut s, &devices, "test").unwrap_or_else(|e| panic!("{e}"));
+            let (sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+            let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+            super::super::propfill::build_devices(d, &sp);
+            for (name, x) in rooms {
+                let outline = [Vec2::new(x, 0.0), Vec2::new(x + 144.0, 0.0), Vec2::new(x + 144.0, 180.0), Vec2::new(x, 180.0)];
+                super::super::bspec::add_room_element(d, &sp, "Level 1", &outline, name, Vec2::ZERO, &[]).unwrap_or_else(|| panic!("room {name}"));
+            }
+            // The low-voltage legend page's general notes.
+            let mut page = cadaddy_doc::Drawing::default();
+            for (v, y, h) in [("GENERAL NOTES", 4_600.0, 24.0), (format!("1. {note}").as_str(), 4_550.0, 18.0)] {
+                let _ = page.add(&Space::Model, Common { layer: "T-TEXT".into(), ..Common::default() }, EntityKind::Text(text(v, 12_600.0, y, h)));
+            }
+            let pages = vec![("QT-0".to_string(), page)];
+            let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+            let mut result = json!({});
+            site_then_documented_objects(&mut s, &mut job, &pages, None, &mut result);
+            assert!(result.get("doc_objects_error").is_none(), "{result:#}");
+            let (sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+            let waps: Vec<cadaddy_walk3d::MepEquipment> = sp.mep.equipment.iter().filter(|e| e.kind == "wireless_access_point").cloned().collect();
+            let boxes = sp.mep.equipment.iter().filter(|e| e.properties.get("DOC_OBJECT").is_some_and(|v| v == "connection")).count();
+            (waps, boxes, result["doc_objects"].clone(), job)
+        };
+        let mid = |e: &cadaddy_walk3d::MepEquipment| Vec2::new((e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0);
+        let each_at_tv = |waps: &[cadaddy_walk3d::MepEquipment], doc: &Value| {
+            assert_eq!(waps.len(), 2, "one in each guest room, none in the office: {doc:#}");
+            let xs: Vec<f64> = waps.iter().map(|e| mid(e).x).collect();
+            for want in [70.0, 270.0] {
+                assert!(xs.iter().any(|x| (x - want).abs() <= 12.0), "at the TV outlet ({want}): {xs:?}");
+            }
+            for e in waps {
+                let p = |k: &str| e.properties.get(k).cloned().unwrap_or_default();
+                assert!((mid(e).y - 6.0).abs() <= 12.0, "at its outlet: {:?}", mid(e));
+                assert_eq!((p("STATUS").as_str(), p("PROVENANCE").as_str()), ("derived", "derived"), "{:?}", e.properties);
+                assert!(p("BASIS").contains("QT-0 note"), "{}", p("BASIS"));
+                assert!(p("HOST").contains("low voltage outlet"), "{}", p("HOST"));
+                assert!(p("ROOM").starts_with("GUEST ROOM"), "{:?}", e.properties);
+                // Over the outlet: its middle at the outlet's 60" (its 1.5" body).
+                let centre_in = (e.bottom_ft + e.height_ft / 2.0) * 12.0;
+                assert!((centre_in - 60.0).abs() <= 1.0, "at the outlet's height: {centre_in}");
+            }
+        };
+        let (waps, boxes, doc, job) = run(true, true, "WIRELESS ACCESS POINT MOUNTED OVER THE LOW VOLTAGE OUTLET BEHIND THE TV IN EACH GUEST ROOM.");
+        eprintln!("note in each guest room: {} access points", waps.len());
+        each_at_tv(&waps, &doc);
+        // The outlet it is set over is its data connection: no box of its own.
+        assert_eq!(boxes, 0, "{doc:#}");
+        let call = &doc["host_calls"][0];
+        assert_eq!((call["hosts_matched"].as_u64(), call["placed"].as_u64(), call["rooms"].as_u64()), (Some(2), Some(2), Some(2)), "{doc:#}");
+        assert!(job.findings.iter().any(|f| f.description.contains("2 object(s) a note puts at each of its hosts")), "{:?}", job.findings);
+        // The finding's own wording: no PROVIDE, no EACH; the rooms plural, the TV after them.
+        let (waps, _, doc, _) = run(
+            true,
+            true,
+            "THE WIRELESS ACCESS POINT WILL BE MOUNTED OVER THE SINGLE GANG LOW VOLTAGE OUTLET IN GUEST ROOMS BEHIND THE TV LOCATION.",
+        );
+        each_at_tv(&waps, &doc);
+        // A guest room whose only low-voltage outlet is a data outlet: that one is the room's
+        // (nothing there tells another apart), at its height.
+        let note = "WIRELESS ACCESS POINT MOUNTED OVER THE LOW VOLTAGE OUTLET BEHIND THE TV IN EACH GUEST ROOM.";
+        let (waps, _, doc, _) = run(false, true, note);
+        assert_eq!(waps.len(), 2, "{doc:#}");
+        for e in &waps {
+            assert!((mid(e).x - 130.0).rem_euclid(200.0) <= 12.0 && ((e.bottom_ft + e.height_ft / 2.0) * 12.0 - 18.0).abs() <= 1.0, "{e:?}");
+        }
+        // No low-voltage outlet in the guest rooms: no host; listed, and one in each guest room
+        // (its place there not drawn), none in the office.
+        let (waps, _, doc, _) = run(false, false, note);
+        assert_eq!(waps.len(), 2, "{doc:#}");
+        assert!(waps.iter().all(|e| e.properties.get("DOC_OBJECT").is_some_and(|v| v == "note_rooms")), "{waps:#?}");
+        assert!(waps.iter().all(|e| (0.0..=144.0).contains(&mid(e).x.rem_euclid(200.0))), "{waps:#?}");
+        let none = &doc["notes_matching_no_host"][0];
+        assert_eq!(none["kind"].as_str(), Some("wireless_access_point"), "{doc:#}");
+        assert!(none["why_none"].as_str().is_some_and(|w| w.contains("no low voltage outlet")), "{none:#}");
+    }
+
+    /// fix-note-device-per-instance: `ABOVE EACH DOOR WITH A CARD READER`: the doors with a card
+    /// reader beside them are the hosts (what tells a host apart may be another object by it),
+    /// each box 6" over its door's head; a door that already has one gets none.
+    #[test]
+    fn a_device_above_each_door_with_a_card_reader_goes_over_those_doors() {
+        use super::super::doc_objects as dob;
+        use cadaddy_geom::Vec2;
+        let host = |what: &str, x: f64, top: Option<f64>| HostEl {
+            have: dob::words(what),
+            label: what.to_ascii_lowercase(),
+            level: "Level 1".into(),
+            at: Vec2::new(x, 0.0),
+            centre_in: top.map(|t| t / 2.0),
+            top_in: top,
+            normal: None,
+            outlet: false,
+        };
+        // Three doors; card readers by the first and the third (2 ft off), none by the second.
+        let hosts = vec![
+            host("door", 0.0, Some(84.0)),
+            host("door", 240.0, Some(84.0)),
+            host("door", 480.0, Some(96.0)),
+            host("card reader CR", 24.0, None),
+            host("card reader CR", 504.0, None),
+        ];
+        let n = dob::note_objects("PROVIDE A DOOR-AJAR JUNCTION BOX ABOVE EACH DOOR WITH A CARD READER.")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no class"));
+        let h = n.host.clone().unwrap_or_else(|| panic!("no host"));
+        let call = HostCall { class: n.class, n: 1, host: &h, level: "", number: "QT-0", cite: "QT-0 note: …", via: "" };
+        let mut found = Vec::new();
+        let row = place_at_hosts(&call, &hosts, &[], &[], &mut found, 12.0);
+        assert_eq!((row["hosts_named"].as_u64(), row["hosts_matched"].as_u64(), row["placed"].as_u64()), (Some(3), Some(2), Some(2)), "{row:#}");
+        let at: Vec<(f64, f64)> = found.iter().map(|f| (f.at.x, f.bottom_ft.unwrap_or(f64::NAN) * 12.0)).collect();
+        assert_eq!(at, vec![(0.0, 90.0), (480.0, 102.0)], "over each door's head by the rules' 6 in: {found:?}");
+        assert!(found.iter().all(|f| f.how == dob::How::Host && f.source.contains("above each door / card reader")), "{found:?}");
+        // One already over the first door: only the third gets one.
+        let existing = vec![("door_ajar_box".to_string(), String::new(), "Level 1".to_string(), Vec2::new(0.0, 6.0), String::new())];
+        let mut found = Vec::new();
+        let row = place_at_hosts(&call, &hosts, &[], &existing, &mut found, 12.0);
+        assert_eq!((row["placed"].as_u64(), row["already_there"].as_u64(), found.len()), (Some(1), Some(1), 1), "{row:#}");
     }
 
     #[test]
