@@ -86,7 +86,7 @@ fn a_layout_object_is_a_model_element_counted_viewed_taken_off_exported_and_kept
     // Two cabinets-trade objects (a base cabinet and an appliance) and two pieces of furniture
     // (a bed and a TV, a furniture word of the rules data).
     let objects = [
-        ("base_cabinet", "B18", [24.0, 6.0, 0.0, 42.0, 30.0, 34.5], "casework"),
+        ("base_cabinet", "BX-3", [24.0, 6.0, 0.0, 42.0, 30.0, 34.5], "casework"),
         ("refrigerator", "REF-1", [60.0, 6.0, 0.0, 90.0, 36.0, 70.0], "casework"),
         ("bed", "BED-1", [120.0, 40.0, 0.0, 180.0, 120.0, 24.0], "furniture"),
         ("tv", "TV-1", [300.0, 6.0, 30.0, 340.0, 10.0, 60.0], "furniture"),
@@ -113,7 +113,7 @@ fn a_layout_object_is_a_model_element_counted_viewed_taken_off_exported_and_kept
     // Each carries its tag, source, level, size and provenance.
     let p = s.execute("bim.props.get", &json!({"handle": handles[0]})).expect("props");
     let pr = &p["elements"][0]["props"];
-    assert_eq!(pr["type_mark"]["value"], "B18", "{pr}");
+    assert_eq!(pr["type_mark"]["value"], "BX-3", "{pr}");
     assert_eq!(pr["level"]["value"], "L1", "{pr}");
     assert_eq!(pr["width"]["value"].as_f64(), Some(18.0), "{pr}");
     assert_eq!(pr["top_height"]["value"].as_f64(), Some(34.5), "{pr}");
@@ -236,4 +236,34 @@ fn layout_objects_an_older_cadaddy_placed_are_promoted_on_opening() {
     let p = s2.execute("bim.props.get", &json!({"handle": r["handle"]})).expect("props");
     let pr = &p["elements"][0]["props"];
     assert_eq!((pr["mount_height"]["value"].as_f64(), pr["top_height"]["value"].as_f64()), (Some(0.0), Some(34.0)), "{pr}");
+}
+
+#[test]
+fn many_objects_are_placed_in_one_call_and_one_bad_object_places_none() {
+    let _g = serial();
+    let mut s = built();
+    let (total0, _) = tree(&mut s);
+    let objects: Vec<Value> = (0..30)
+        .map(|k| {
+            let x = 24.0 + f64::from(k) * 6.0;
+            let kind = ["upper_cabinet", "dishwasher", "nightstand"][usize::try_from(k).unwrap_or(0) % 3];
+            json!({"kind": kind, "tag": format!("M{k}"), "level": "L1", "box": [x, 40.0, 0.0, x + 5.0, 60.0, 30.0]})
+        })
+        .collect();
+    let r = s.execute("bim.layout.object", &json!({"objects": objects})).expect("batch");
+    assert_eq!(r["count"], 30, "{r}");
+    assert_eq!(r["kept"], 30, "{r}");
+    assert_eq!((r["by_part"]["casework"].as_u64(), r["by_part"]["furniture"].as_u64()), (Some(20), Some(10)), "{r}");
+    let (total, cats) = tree(&mut s);
+    assert_eq!(total, total0 + 30);
+    assert_eq!((cat(&cats, "Casework"), cat(&cats, "Furniture")), (20, 10), "{cats:?}");
+    // Read whole before any is placed: a bad box in the list places nothing; hostile lists are refused.
+    let bad = json!({"objects": [{"kind": "vanity", "box": [0, 0, 0, 10, 10, 10]}, {"kind": "vanity", "box": [0, 0, 0, -1, 1, 1]}]});
+    let e = s.execute("bim.layout.object", &bad).unwrap_err().to_string();
+    assert!(e.contains("objects[1]"), "{e}");
+    let too_many = json!({"objects": vec![json!({"kind": "vanity", "box": [0, 0, 0, 1, 1, 1]}); 5001]});
+    for p in [json!({"objects": []}), json!({"objects": "vanity"}), too_many] {
+        assert!(s.execute("bim.layout.object", &p).is_err(), "refused");
+    }
+    assert_eq!(tree(&mut s).0, total0 + 30, "nothing more placed");
 }
