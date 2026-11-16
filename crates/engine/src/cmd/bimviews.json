@@ -25,6 +25,8 @@
   "fire_main_words": ["main", "cross main", "feed main", "riser", "standpipe", "fdc", "fire service"],
   "fire_branch_words": ["branch", "branch line", "armover", "arm over", "sprig", "drop"],
   "raceway_atoms": ["conduit", "elbow", "bend", "offset", "cable"],
+  "structure_members": ["joist", "rim", "beam", "girder", "truss", "column", "post", "header", "brace"],
+  "structure_main_min_in": 18,
   "floor_tolerance_ft": 0.25,
   "hoistway_pad_ft": 1,
   "max_follow": 20000,
@@ -59,6 +61,9 @@
     {"key": "fire_protection", "label": "Fire Protection", "group": "Fire Protection", "rgb": [220, 36, 36], "trades": ["fire"]},
     {"key": "fire_alarm", "label": "Fire Alarm", "group": "Fire Alarm", "rgb": [228, 52, 160], "trades": ["conduit", "devices", "gear"], "words": ["fire alarm", "fa", "facp", "nac", "slc"]},
     {"key": "low_voltage", "label": "Low Voltage", "group": "Low Voltage", "rgb": [132, 76, 214], "trades": ["conduit", "tray", "devices", "gear"], "words": ["low voltage", "lv", "data", "telecom", "communications", "comm", "security", "cctv", "access control", "av", "catv", "das", "bda"]},
-    {"key": "electrical_power", "label": "Electrical Power", "group": "Electrical Power", "rgb": [242, 138, 16], "trades": ["conduit", "tray", "gear", "devices", "lights"]}
+    {"key": "electrical_power", "label": "Electrical Power", "group": "Electrical Power", "rgb": [242, 138, 16], "trades": ["conduit", "tray", "gear", "devices", "lights"]},
+    {"key": "structure", "label": "Structure", "group": "Structure", "rgb": [150, 92, 40], "trades": ["structure"]},
+    {"key": "casework", "label": "Casework", "group": "Casework", "rgb": [168, 124, 84], "trades": ["cabinets"]},
+    {"key": "furniture", "label": "Furniture", "group": "Furniture", "rgb": [196, 164, 120], "trades": ["furniture"]}
   ]
 }
