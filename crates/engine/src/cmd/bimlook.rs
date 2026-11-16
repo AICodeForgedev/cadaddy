@@ -464,7 +464,9 @@ pub fn classify(d: &Drawing, e: &Entity) -> Option<Class> {
                 "conduit" => noun.to_string(),
                 "box" | "ring" | "access_panel" => "Boxes".into(),
                 "breaker" => "Breakers".into(),
-                "strap" | "strut" | "strut_strap" | "rod" | "support_anchor" | "strut_nut" | "riser_clamp" => format!("{noun} Supports"),
+                "strap" | "strut" | "strut_strap" | "rod" | "support_anchor" | "strut_nut" | "riser_clamp" | "roof_support" => {
+                    format!("{noun} Supports")
+                }
                 "cable" => "Cable".into(),
                 "wire" => "Wire".into(),
                 "bend" => format!("{noun} Bends"),

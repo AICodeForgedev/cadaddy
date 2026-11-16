@@ -5,7 +5,10 @@
 //! raceway, its anchors) on a riser stack. The supports keep the raceways' own code spacing (the
 //! closest of those they carry) and stand at each end of the stretch the raceways share; the
 //! straps they replace go. A raceway run alone stays on its own straps. A raceway rising through
-//! a floor takes a riser clamp there. Rules: `supports` in `mepatoms.json`.
+//! a floor takes a riser clamp there. On a roof, or over any level with nothing built over it
+//! (Q6685), nothing is overhead to hang from: a bank's strut rests on rooftop bases standing on
+//! the roof surface and a raceway run alone has a base under each strap, never a rod up into
+//! the air. Rules: `supports` in `mepatoms.json`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -59,6 +62,12 @@ pub(crate) struct SupportRules {
     pub nut_source: String,
     pub riser_clamp_item: String,
     pub riser_source: String,
+    /// What a support stands on where nothing is over the raceway (a roof): its item, how many
+    /// under a bank's strut, its footprint (inches), why.
+    pub roof_support_item: String,
+    pub roof_supports_per_trapeze: usize,
+    pub roof_support_block_in: f64,
+    pub roof_support_source: String,
 }
 
 /// One straight piece of a raceway stick (sheet units).
@@ -79,6 +88,9 @@ pub(crate) struct Leg {
     pub ty: String,
     /// The underside of the structure over it (sheet units), when known.
     pub top_z: Option<f64>,
+    /// The surface it runs over (sheet units) where nothing is built over it (a roof): its
+    /// supports stand on that, never hang (Q6685).
+    pub rests_on: Option<f64>,
 }
 
 /// A raceway strap: its atom, the stick it holds, where it is.
@@ -110,6 +122,9 @@ pub(crate) struct Planned {
     pub trapezes: usize,
     pub wall_struts: usize,
     pub riser_clamps: usize,
+    /// Bank supports standing on a roof (strut on bases), and every base made.
+    pub roof_trapezes: usize,
+    pub roof_bases: usize,
     pub banks: usize,
     pub strut_ft: f64,
     pub rod_ft: f64,
@@ -224,7 +239,73 @@ pub(crate) fn plan(legs: &[Leg], straps: &[Strap], floors: &[f64], r: &SupportRu
         banks(legs, &bankable, straps, r, upf, base, room, &mut out);
     }
     risers(legs, &placed, floors, r, upf, base, room, &mut out);
+    lone_on_roof(legs, straps, r, upf, base, room, &mut out);
     out
+}
+
+/// The surface a horizontal leg's supports stand on, when nothing is over it.
+fn surface(l: &Leg) -> Option<f64> {
+    l.rests_on.filter(|z| z.is_finite())
+}
+
+/// A rooftop base from the surface `floor` up to `top` under plan point `at` (sheet units).
+fn roof_base(at: Vec3, floor: f64, top: f64, r: &SupportRules, upf: f64) -> Atom {
+    let foot = Vec3::new(at.x, at.y, floor);
+    let head = Vec3::new(at.x, at.y, top.max(floor));
+    let mut a = Atom::fitting(
+        "roof_support",
+        r.roof_support_item.clone(),
+        "support",
+        &r.strut_size,
+        foot,
+        Vec3::Z,
+        r.roof_support_block_in.max(1.0),
+        &r.roof_support_source,
+    );
+    a.b = head;
+    a.extra.push(("support", "rooftop base".into(), r.roof_support_source.clone()));
+    a.extra.push(("height_in", format!("{:.1}", (head.z - foot.z) / upf * 12.0), "computed".into()));
+    a
+}
+
+/// The straps of a raceway run alone over a roof hold it to a rooftop base each: nothing over
+/// it to hang from, nothing under it but the roof (Q6685). Straps the bank supports replaced
+/// are left out.
+fn lone_on_roof(legs: &[Leg], straps: &[Strap], r: &SupportRules, upf: f64, base: usize, room: usize, out: &mut Planned) {
+    if r.roof_support_item.is_empty() {
+        return;
+    }
+    let inch = upf / 12.0;
+    let mut by_atom: HashMap<usize, Vec<&Leg>> = HashMap::new();
+    for l in legs.iter().filter(|l| surface(l).is_some()) {
+        by_atom.entry(l.atom).or_default().push(l);
+    }
+    if by_atom.is_empty() {
+        return;
+    }
+    for s in straps {
+        if out.dropped.contains(&s.atom) || out.pieces.len() >= room || out.roof_bases >= MAX_SUPPORTS {
+            continue;
+        }
+        // The leg of its stick the strap is on: horizontal, the nearest.
+        let on = by_atom.get(&s.held).into_iter().flatten().filter(|l| (l.b.z - l.a.z).abs() <= inch).min_by(|p, q| {
+            let d = |l: &Leg| {
+                let u = l.b - l.a;
+                let n = dot(u, u);
+                let t = if n > 1e-12 { (dot(s.at - l.a, u) / n).clamp(0.0, 1.0) } else { 0.0 };
+                (l.a + u * t - s.at).len()
+            };
+            d(p).total_cmp(&d(q))
+        });
+        let Some(l) = on else { continue };
+        let Some(floor) = surface(l) else { continue };
+        let k = base + out.pieces.len();
+        let mut a = roof_base(s.at, floor, s.at.z - l.dia_in.max(0.1) / 2.0 * inch, r, upf);
+        a.connects = vec![s.atom];
+        out.back.push((s.atom, k));
+        out.pieces.push(NewPiece { atom: a, ctx_of: l.atom, shared: true });
+        out.roof_bases += 1;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -506,6 +587,25 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
         }
         return;
     }
+    // Nothing over it (a roof): the strut rests on bases standing on the surface, never on rods
+    // up into the air (Q6685).
+    let floor = held.iter().filter_map(|(i, _)| legs.get(*i).and_then(surface)).reduce(f64::max);
+    if let Some(floor) = floor.filter(|_| !r.roof_support_item.is_empty()) {
+        out.roof_trapezes += 1;
+        let n = r.roof_supports_per_trapeze.clamp(1, 8);
+        for k in 0..n {
+            let s = if n <= 1 { (lo + hi) / 2.0 } else { lo + over / 2.0 + (hi - lo - over) * k as f64 / (n - 1) as f64 };
+            let bi = base + out.pieces.len();
+            let mut a = roof_base(at(s), floor, z - depth / 2.0, r, upf);
+            a.connects = vec![si];
+            if let Some(x) = out.pieces.get_mut(si - base) {
+                x.atom.connects.push(bi);
+            }
+            out.pieces.push(NewPiece { atom: a, ctx_of: shared, shared: true });
+            out.roof_bases += 1;
+        }
+        return;
+    }
     out.trapezes += 1;
     let top = legs.get(first).and_then(|l| l.top_z).filter(|t| t.is_finite() && *t > z + inch);
     let top = top.unwrap_or(z + r.rod_default_ft.max(0.0) * upf);
@@ -611,6 +711,7 @@ mod tests {
             size: "1\"".into(),
             ty: "EMT".into(),
             top_z: Some(12.0 * 12.0),
+            rests_on: None,
         }
     }
 
@@ -626,7 +727,16 @@ mod tests {
     fn the_rules_are_data_with_their_sources() {
         let r = rules();
         assert!(r.bank_min_runs >= 2 && r.bank_gap_in > 0.0 && r.bank_min_ft > 0.0, "{r:?}");
-        for s in [&r.bank_source, &r.strut_source, &r.rod_source, &r.anchor_source, &r.riser_source, &r.strut_strap_source, &r.nut_source] {
+        for s in [
+            &r.bank_source,
+            &r.strut_source,
+            &r.rod_source,
+            &r.anchor_source,
+            &r.riser_source,
+            &r.strut_strap_source,
+            &r.nut_source,
+            &r.roof_support_source,
+        ] {
             assert!(s.len() > 40, "each rule says why: {s}");
         }
         assert!(!r.strut_item.is_empty() && !r.rod_item.is_empty() && !r.riser_clamp_item.is_empty());
@@ -670,6 +780,54 @@ mod tests {
             assert!(!x.shared);
         }
         assert_eq!(p.back.len(), 15);
+    }
+
+    /// Q6685: over a roof (nothing built over it) a bank's strut rests on rooftop bases standing
+    /// on the roof surface and a raceway run alone gets a base under each strap; no rod, rod
+    /// anchor or rod nut anywhere.
+    #[test]
+    fn raceway_on_a_roof_stands_on_bases_never_hangs() {
+        let upf = 12.0;
+        // The roof surface at 40 ft; three 1" runs side by side 7 in over it, one run alone.
+        let roof = 480.0;
+        let z = roof + 7.0;
+        let on_roof = |mut l: Leg| {
+            l.top_z = None;
+            l.rests_on = Some(roof);
+            l
+        };
+        let mut legs: Vec<Leg> = (0..3).map(|k| on_roof(leg(k, k, [0.0, 4.0 * k as f64, z], [480.0, 4.0 * k as f64, z], 1.0))).collect();
+        legs.push(on_roof(leg(3, 3, [0.0, 600.0, z], [480.0, 600.0, z], 1.0)));
+        let mut straps = Vec::new();
+        for (k, l) in legs.iter().enumerate() {
+            for (n, s) in support_stations(40.0, 3.0, 10.0).into_iter().enumerate() {
+                straps.push(Strap { atom: 100 + k * 10 + n, held: l.atom, at: Vec3::new(s * upf, l.a.y, l.a.z) });
+            }
+        }
+        let p = plan(&legs, &straps, &[], &rules(), upf, 1000, usize::MAX);
+        let k = kinds(&p);
+        assert_eq!(k.get("rod"), None, "nothing overhead to hang a rod from: {k:?}");
+        assert_eq!(k.get("support_anchor"), None, "{k:?}");
+        assert_eq!(k.get("strut_nut"), None, "{k:?}");
+        assert_eq!(p.trapezes, 0);
+        // The bank: five struts (40 ft, at most 10 ft apart) on two bases each.
+        assert_eq!(p.roof_trapezes, 5, "{p:?}");
+        assert_eq!(k.get("strut"), Some(&5));
+        assert_eq!(k.get("strut_strap"), Some(&15));
+        // The run alone: its five straps stay, each on a base of its own.
+        let lone: Vec<&NewPiece> = p.pieces.iter().filter(|x| x.atom.kind == "roof_support" && x.atom.a.y > 500.0).collect();
+        assert_eq!(lone.len(), 5, "{lone:?}");
+        assert!(lone.iter().all(|x| x.atom.connects.first().is_some_and(|c| (130..140).contains(c))), "each holds its strap");
+        assert_eq!(k.get("roof_support"), Some(&15), "ten under the struts, five under the lone run's straps");
+        assert_eq!(p.roof_bases, 15);
+        // Every base stands on the roof and reaches up to what it carries, never past the raceway.
+        for x in p.pieces.iter().filter(|x| x.atom.kind == "roof_support") {
+            assert!((x.atom.a.z - roof).abs() < 1e-9, "{:?}", x.atom);
+            assert!(x.atom.b.z > roof && x.atom.b.z < z, "{:?}", x.atom);
+            assert!(x.shared && !x.atom.item.is_empty() && x.atom.source.len() > 40);
+        }
+        // Nothing made reaches above the raceways.
+        assert!(p.pieces.iter().all(|x| x.atom.a.z.max(x.atom.b.z) <= z + 2.0), "no piece rises into the air");
     }
 
     #[test]

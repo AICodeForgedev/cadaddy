@@ -371,6 +371,10 @@
     "nuts_per_rod": 2,
     "nut_source": "trade practice: each rod holds the strut with a nut and washer under it and one over it",
     "riser_clamp_item": "Riser clamp",
-    "riser_source": "trade practice: a raceway rising through a floor is held at the floor by a riser clamp resting on the slab, one at each floor it passes (NEC 300.11(A) and its raceway article's securing rule)"
+    "riser_source": "trade practice: a raceway rising through a floor is held at the floor by a riser clamp resting on the slab, one at each floor it passes (NEC 300.11(A) and its raceway article's securing rule)",
+    "roof_support_item": "Rooftop support base",
+    "roof_supports_per_trapeze": 2,
+    "roof_support_block_in": 8.0,
+    "roof_support_source": "trade practice: on a roof, or over any level with nothing built over it, there is no structure to hang a rod from and the roofing is not pierced: raceway rests on non-penetrating rooftop supports set loose on the roof surface, two bases under the strut of raceways run side by side and one base under each strap of a raceway run alone, at the raceway's own support spacing (NEC 358.30, 344.30, 342.30, 352.30, 362.30; NEC 300.11(A)); alternative: strapping to a parapet or wall the raceway runs along, or a flashed support curb"
   }
 }
