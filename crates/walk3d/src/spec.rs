@@ -912,6 +912,12 @@ pub struct Exterior {
     /// deck on them), as its roof plans' notes say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub framing: Vec<RoofFraming>,
+    /// Scuppers through the parapets, as the roof plans' notes and keynotes place them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scuppers: Vec<Scupper>,
+    /// Roof hatches, as the roof plans' notes and keynotes place them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hatches: Vec<RoofHatch>,
 }
 
 impl Exterior {
@@ -923,6 +929,8 @@ impl Exterior {
             && self.drains.is_empty()
             && self.parapets.is_empty()
             && self.framing.is_empty()
+            && self.scuppers.is_empty()
+            && self.hatches.is_empty()
     }
 
     /// How a roof level is framed.
@@ -1215,6 +1223,47 @@ pub struct Equipment {
 pub struct RoofDrain {
     pub level: String,
     pub at: [f64; 2],
+}
+
+/// A scupper through a parapet, where the roof plan's note or keynote points (sheet units, on
+/// its level's plan).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scupper {
+    pub level: String,
+    /// The opening's middle on the roof's edge (the parapet's outside face).
+    pub at: [f64; 2],
+    /// Outward from the roof, square to the parapet (a unit vector).
+    pub out: [f64; 2],
+    /// The opening's width, inches: from its drawn jambs, else the rule's.
+    pub width_in: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width_status: Option<ValueStatus>,
+    /// The opening's height, inches.
+    pub height_in: f64,
+    /// A secondary (overflow) scupper: its inlet over the roof's low point, no conductor head.
+    #[serde(skip_serializing_if = "is_false")]
+    pub overflow: bool,
+    /// Its note names the conductor head and downspout it drains into.
+    #[serde(skip_serializing_if = "is_false")]
+    pub conductor: bool,
+    /// The note it was read from (a keynote: its number and its text).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// A roof hatch over its drawn box (sheet units, on its level's plan).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoofHatch {
+    pub level: String,
+    pub outline: Vec<[f64; 2]>,
+    /// Whether the box was drawn (read) or the rule's size put at the note's point (default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_status: Option<ValueStatus>,
+    /// The note it was read from.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 /// Door and window schedules read from the sheets (`schedules.read`).

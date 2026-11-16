@@ -66,6 +66,46 @@
       "basis": "trade practice: a wood or metal roof deck is a sheet of one thickness laid on the framing, the sloped joists or truss top chords setting the slope; only a flat structure with tapered fill or tapered insulation is a wedge, and that is its own layer; the outside walls close the space under a sloped roof's high side"
     },
     {
+      "id": "A-ROOF-DRAINAGE",
+      "trade": "architectural",
+      "fills": "a roof plan's drainage: a scupper through the parapet where a note or a keynote names one and points at an opening (an overflow scupper where it says so), its width from the opening's drawn jambs; a conductor head and a downspout to grade on the outside face under each primary scupper; a cricket (tapered insulation) over each area hatched as the plan's legend hatches crickets or tapered insulation, or named by a note",
+      "basis": "trade practice: a primary scupper empties into a conductor head on the outside face and a downspout carries the water to grade; an overflow scupper spills free where it can be seen; a scupper opening a plan draws without its size is the usual 12 x 6 in; tapered insulation is laid over the area the plan hatches for it",
+      "item_words": [
+        {"item": "overflow", "words": ["OVERFLOW SCUPPER", "EMERGENCY SCUPPER", "SECONDARY SCUPPER", "EMERGENCY OVERFLOW"]},
+        {"item": "scupper", "words": ["SCUPPER", "SCUPPERS"]},
+        {"item": "hatch", "words": ["ROOF HATCH", "ROOF ACCESS HATCH", "ROOF SCUTTLE", "ACCESS HATCH"]}
+      ],
+      "conductor_words": ["CONDUCTOR HEAD", "CONDUCTOR BOX", "LEADER HEAD", "COLLECTOR HEAD", "DOWNSPOUT", "DOWN SPOUT"],
+      "cricket_words": ["CRICKET", "CRICKETS", "SADDLE", "SADDLES", "TAPERED INSULATION", "TAPERED"],
+      "keynote_headings": ["KEYNOTES", "KEYED NOTES", "KEY NOTES", "SHEET NOTES"],
+      "scupper_in": [12.0, 6.0],
+      "opening_in": [4.0, 48.0],
+      "parapet_band_in": 12.0,
+      "tip_reach_ft": 3.0,
+      "note_reach_ft": 6.0,
+      "overflow_above_in": 2.0,
+      "overflow_basis": "code: a secondary (overflow) scupper's inlet stands 2 in over the low point of the roof it drains (IPC 1108, as IBC 1503.4.1 requires it)",
+      "conductor_head_in": [12.0, 6.0, 18.0],
+      "conductor_basis": "trade practice: a conductor head as wide as the scupper (12 in at least), 6 in deep and 18 in high, on the outside face under the scupper",
+      "downspout_in": [4.0, 5.0],
+      "downspout_off_wall_in": 1.0,
+      "downspout_basis": "trade practice: a 4 x 5 in rectangular downspout from the conductor head to grade, held 1 in off the wall, when the documents give no size",
+      "hatch_spacing_tolerance": 0.35,
+      "hatch_angle_deg": 8.0,
+      "legend_reach_h": 10.0
+    },
+    {
+      "id": "A-ROOF-ACCESS",
+      "trade": "architectural",
+      "fills": "a roof hatch over the box a note or keynote points at (its curb round it), and the fixed ladder under it from the storey below",
+      "basis": "trade practice: a roof hatch stands on a curb 12 in over the roof and opens over a fixed ladder up from the floor under it; code: a roof hatch is at least 16 sq ft with no side under 2 ft (IBC 1011.12.2), a fixed ladder 16 in clear between its rails with 7 in clear behind its rungs (OSHA 1910.23)",
+      "hatch_in": [48.0, 48.0],
+      "curb_in": 12.0,
+      "box_ft": [1.5, 12.0],
+      "ladder_in": [18.0, 7.0],
+      "ladder_basis": "trade practice: a fixed ladder under a roof hatch, from the floor of the storey under the roof up to the hatch; 18 in between its rails (OSHA 1910.23: 16 in clear at least), 7 in clear behind its rungs"
+    },
+    {
       "id": "E-GEAR-DRAWN",
       "trade": "electrical",
       "fills": "where a panelboard or switchboard stands when a plan draws it: the rectangle its label sits on or beside (numbers: label_reach_h text heights plus reach_ft feet from the label; a footprint depth_in and length_in in range, its long side at least min_ratio times its depth; panel_height_in and switchboard_height_in when no submittal gives the box)",

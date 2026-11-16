@@ -108,6 +108,7 @@ pub mod propfill;
 pub mod propuse;
 mod rasterout;
 pub mod rfi;
+mod roofitems;
 pub mod schedequip;
 pub mod schedules;
 pub mod scope;

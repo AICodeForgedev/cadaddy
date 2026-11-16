@@ -1931,8 +1931,62 @@ fn built_model(s: &Session, lines: &mut Vec<Line>, pieces: &TradePieces) -> Resu
             "parapet" => ("Parapet", "lf", tagged(handles, "lf").unwrap_or(0.0)),
             "roof-drain" => ("Roof drain", "each", *n as f64),
             "cricket" => ("Cricket", "each", *n as f64),
+            "conductor_head" => ("Conductor head", "each", *n as f64),
+            "downspout" => ("Downspout", "lf", tagged(handles, "lf").unwrap_or(0.0)),
+            "roof_hatch" => ("Roof hatch", "each", *n as f64),
+            "ladder" => ("Roof access ladder", "each", *n as f64),
+            "scupper" => {
+                // Primary and overflow scuppers on lines of their own (Q6731).
+                for overflow in [false, true] {
+                    let mine: Vec<String> = handles
+                        .iter()
+                        .filter(|hx| {
+                            cadaddy_doc::Handle::parse_hex(hx).and_then(|h| d.entity(h)).is_some_and(|e| {
+                                super::bimlook::made_name(e).is_some_and(|n| n.to_ascii_lowercase().starts_with("overflow")) == overflow
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    if !mine.is_empty() {
+                        add(
+                            lines,
+                            Line {
+                                trade: "architecture",
+                                category: "roofs".into(),
+                                item: if overflow { "Overflow scupper" } else { "Scupper" }.into(),
+                                unit: "each",
+                                net: mine.len() as f64,
+                                status: "model",
+                                level: level.clone(),
+                                elements: mine,
+                                ..Line::default()
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
             _ => continue,
         };
+        // Tapered insulation by its area too (Q6731).
+        if part == "cricket"
+            && let Some(sf) = tagged(handles, "area").filter(|a| *a > 0.0)
+        {
+            add(
+                lines,
+                Line {
+                    trade: "architecture",
+                    category: "roofs".into(),
+                    item: "Tapered insulation (crickets)".into(),
+                    unit: "sq ft",
+                    net: sf,
+                    status: "model",
+                    level: level.clone(),
+                    elements: handles.clone(),
+                    ..Line::default()
+                },
+            );
+        }
         if net > 0.0 {
             add(
                 lines,
