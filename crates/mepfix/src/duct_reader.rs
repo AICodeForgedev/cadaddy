@@ -3448,6 +3448,11 @@ mod tests {
             got,
             vec![("return_grille".to_string(), [0.0, 0.0], "R-1".to_string()), ("supply_diffuser".to_string(), [600.0, 0.0], "S-4".to_string())]
         );
+        // Types named by the air system they serve (`SA1`, `RA2`) are air devices' marks too;
+        // `T-1` (a thermostat's as often as a transfer grille's) and an unknown `K4` are not.
+        assert!(air_device_mark("SA1") && air_device_mark("RA2") && air_device_mark("E-1") && air_device_mark("S-4"));
+        assert!(!air_device_mark("T-1") && !air_device_mark("K4"));
+        assert_eq!((kind_of_mark("RA2"), kind_of_mark("E-1"), kind_of_mark("SA3")), ("return_grille", "exhaust_grille", "supply_diffuser"));
     }
 
     /// A tag names one air device: two grilles' boxes beside one tag are one grille, the box
