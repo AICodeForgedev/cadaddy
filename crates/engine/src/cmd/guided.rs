@@ -26192,7 +26192,9 @@ fn doc_objects_step(
             .and_then(|(_, t)| dob::note_objects(t).into_iter().find(|n| n.class.kind == f.kind))
             .and_then(|n| n.host)
     };
-    let hosts: Vec<HostEl> = if notes.iter().any(|(_, _, t)| dob::note_objects(t).iter().any(|n| n.calls && n.host.is_some()))
+    // (a host rule speaks of every host of a kind, or of the ones in rooms of a type)
+    let host_rule = |h: &dob::Host| h.each || !h.rooms.is_empty();
+    let hosts: Vec<HostEl> = if notes.iter().any(|(_, _, t)| dob::note_objects(t).iter().any(|n| n.calls && n.host.as_ref().is_some_and(host_rule)))
         || found.iter().any(|f| keynote_host(f).is_some())
     {
         model_hosts(s.doc()?, &sp, upf)
@@ -26200,27 +26202,9 @@ fn doc_objects_step(
         Vec::new()
     };
     // A keynote's object its note puts at a host (`… ACCESS POINT MOUNTED OVER OUTLET`): at the
-    // nearest such host by its marker, at the host's height.
-    let mut keynote_hosted = 0usize;
-    if !hosts.is_empty() {
-        let reach = r.keynote_reach_ft.max(0.0) * upf;
-        for f in found.iter_mut() {
-            let Some(h) = keynote_host(f) else { continue };
-            let Some(class) = dob::class_by_kind(&f.kind) else { continue };
-            let near = hosts
-                .iter()
-                .filter(|e| same_level_name(&e.level, &f.level) && (e.at - f.at).len() <= reach && dob::names_host(&h.words, &e.have))
-                .min_by(|a, b| (a.at - f.at).len().total_cmp(&(b.at - f.at).len()));
-            if let Some(e) = near {
-                let (at, bottom) = at_host(e, &h.place, h.offset_in, class, upf);
-                f.at = at;
-                f.bottom_ft = bottom;
-                f.host = e.label.clone();
-                f.host_connects = e.outlet;
-                keynote_hosted += 1;
-            }
-        }
-    }
+    // nearest such host by its marker in its own room (fix-note-device-per-instance).
+    let keynote_hosted =
+        if hosts.is_empty() { 0 } else { keynote_objects_to_hosts(&mut found, &hosts, &rooms, r.keynote_reach_ft.max(0.0) * upf, upf) };
     let mut host_calls: Vec<Value> = Vec::new();
     let mut no_host: Vec<Value> = Vec::new();
     for (number, level, text) in &notes {
@@ -26245,7 +26229,7 @@ fn doc_objects_step(
             // the model has, where it stands; a room of the type with none of them, one in the
             // room as below. A note whose hosts the model hasn't is listed and read on as a note
             // naming the class (fix-note-device-per-instance).
-            if let Some(h) = &nm.host {
+            if let Some(h) = nm.host.as_ref().filter(|h| host_rule(h)) {
                 let placed =
                     place_at_hosts(&HostCall { class, n, host: h, level, number, cite: &cite, via }, &hosts, &rooms, &existing, &mut found, upf);
                 if ["placed", "already_there"].iter().any(|k| placed.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0) {
@@ -27455,6 +27439,68 @@ fn place_at_hosts(
         "at_hosts": placed, "already_there": already, "in_rooms_without_host": in_rooms, "offset_in": h.offset_in,
         "note": call.cite, "sheet": call.number, "why_none": why,
     })
+}
+
+/// Each keynote object whose keynote puts it at a host (`… ACCESS POINT MOUNTED OVER OUTLET`)
+/// moved to that host: the nearest one its words name within `reach` of the marker, in the
+/// object's own room when the marker is in one, each host one object's (nearest pairs first); at
+/// the host's place and height. How many moved.
+fn keynote_objects_to_hosts(
+    found: &mut [super::doc_objects::Found],
+    hosts: &[HostEl],
+    rooms: &[(String, String, Vec<cadaddy_geom::Vec2>)],
+    reach: f64,
+    upf: f64,
+) -> usize {
+    use super::doc_objects::{self as dob, How};
+    let room_of = |level: &str, p: cadaddy_geom::Vec2| {
+        rooms
+            .iter()
+            .filter(|(l, _, o)| same_level_name(l, level) && o.len() >= 3 && cadaddy_geom::point_in_polygon(o, p))
+            .min_by(|a, b| cadaddy_geom::shoelace(&a.2).abs().total_cmp(&cadaddy_geom::shoelace(&b.2).abs()))
+    };
+    // (distance, object, host); each object's host phrase.
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    let mut asks: Vec<Option<dob::Host>> = vec![None; found.len()];
+    for (i, f) in found.iter().enumerate() {
+        let Some(h) = f
+            .keynote
+            .as_ref()
+            .filter(|_| f.how == How::Keynote)
+            .and_then(|(_, t)| dob::note_objects(t).into_iter().find(|n| n.class.kind == f.kind))
+            .and_then(|n| n.host)
+        else {
+            continue;
+        };
+        let own = room_of(&f.level, f.at);
+        for (j, e) in hosts.iter().enumerate() {
+            let dd = (e.at - f.at).len();
+            if dd <= reach
+                && same_level_name(&e.level, &f.level)
+                && dob::names_host(&h.words, &e.have)
+                && own.is_none_or(|(_, _, o)| cadaddy_geom::point_in_polygon(o, e.at))
+                && pairs.len() < 400_000
+            {
+                pairs.push((dd, i, j));
+            }
+        }
+        if let Some(a) = asks.get_mut(i) {
+            *a = Some(h);
+        }
+    }
+    let paired = dob::pair_nearest(pairs, found.len(), &(0..hosts.len()).collect::<Vec<_>>());
+    let mut moved = 0;
+    for ((f, j), h) in found.iter_mut().zip(paired).zip(asks) {
+        let (Some(j), Some(h)) = (j, h) else { continue };
+        let (Some(e), Some(class)) = (hosts.get(j), dob::class_by_kind(&f.kind)) else { continue };
+        let (at, bottom) = at_host(e, &h.place, h.offset_in, class, upf);
+        f.at = at;
+        f.bottom_ft = bottom;
+        f.host = e.label.clone();
+        f.host_connects = e.outlet;
+        moved += 1;
+    }
+    moved
 }
 
 /// A model element a note can put a class's object at: the outlet a wireless access point goes
@@ -45061,6 +45107,55 @@ mod tests {
         let mut found = Vec::new();
         let row = place_at_hosts(&call, &hosts, &[], &existing, &mut found, 12.0);
         assert_eq!((row["placed"].as_u64(), row["already_there"].as_u64(), found.len()), (Some(1), Some(1), 1), "{row:#}");
+    }
+
+    /// fix-note-device-per-instance: a keynote `… ACCESS POINT MOUNTED OVER OUTLET` laid into two
+    /// rooms: each one over the outlet in its own room by its marker (never the next room's
+    /// nearer one, never two over one), at the outlet's height; one with no outlet in reach stays
+    /// at its marker.
+    #[test]
+    fn a_keynote_object_goes_over_the_host_its_note_names_in_its_own_room() {
+        use super::super::doc_objects::{Found, How};
+        use cadaddy_geom::Vec2;
+        let note = "PROVIDE DUAL DATA OUTLET WITH WIRELESS ACCESS POINT MOUNTED OVER OUTLET.";
+        let wap = |x: f64, y: f64| Found {
+            kind: "wireless_access_point".into(),
+            how: How::Keynote,
+            level: "Level 1".into(),
+            at: Vec2::new(x, y),
+            keynote: Some(("16".into(), note.into())),
+            ..Found::default()
+        };
+        let outlet = |x: f64, y: f64| HostEl {
+            have: super::super::doc_objects::words("low voltage outlet TV"),
+            label: format!("outlet at {x}"),
+            level: "Level 1".into(),
+            at: Vec2::new(x, y),
+            centre_in: Some(44.0),
+            top_in: Some(46.25),
+            normal: None,
+            outlet: true,
+        };
+        // Two rooms side by side (12 ft wide); an outlet in each, the second's by the shared wall.
+        let room = |x: f64| {
+            (
+                "Level 1".to_string(),
+                "UNIT".to_string(),
+                vec![Vec2::new(x, 0.0), Vec2::new(x + 144.0, 0.0), Vec2::new(x + 144.0, 144.0), Vec2::new(x, 144.0)],
+            )
+        };
+        let rooms = vec![room(0.0), room(144.0), room(288.0)];
+        let hosts = vec![outlet(30.0, 2.0), outlet(150.0, 2.0)];
+        // The first room's marker is nearer the second room's outlet; the third room has none.
+        let mut found = vec![wap(130.0, 10.0), wap(170.0, 10.0), wap(300.0, 10.0)];
+        let moved = keynote_objects_to_hosts(&mut found, &hosts, &rooms, 120.0, 12.0);
+        assert_eq!(moved, 2);
+        assert_eq!(found.iter().map(|f| f.at.x).collect::<Vec<_>>(), vec![30.0, 150.0, 300.0], "{found:?}");
+        assert_eq!(found[0].host, "outlet at 30");
+        // Over it: the access point's middle at the outlet's 44 in.
+        let centre = found[0].bottom_ft.map(|b| b * 12.0 + 0.75);
+        assert!(centre.is_some_and(|c| (c - 44.0).abs() < 1e-6), "{centre:?}");
+        assert!(found[2].host.is_empty() && found[2].bottom_ft.is_none());
     }
 
     #[test]
