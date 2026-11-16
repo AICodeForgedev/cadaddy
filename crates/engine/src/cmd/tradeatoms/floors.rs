@@ -354,6 +354,8 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         let joists =
             r.fact("framing.floor_framing").is_some() || !r.is_default("framing.joist_spacing_in") || built.values().any(|b| b.member.is_some());
         let mut framed = 0;
+        // The framing layouts the joist documents draw (Q6688).
+        let layouts = super::layout::layouts_of(sp);
         // The walls the floors bear on: each floor's joists span between the lines of the
         // storey's walls under it that carry them.
         let walls: Vec<super::walls::Wall> = if joists {
@@ -383,7 +385,19 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                 if under.is_empty() {
                     under = walls.iter().filter(|w| w.level.eq_ignore_ascii_case(lv)).filter(over).collect();
                 }
-                framed_floor(lv, *h, polys, *z, built.get(h), &under, sp, r, upf, batch);
+                // The floor's own framing layout, laid on by the walls under it (Q6688).
+                let below_top = floors.iter().find(|f| f.0.eq_ignore_ascii_case(below)).map(|f| f.3);
+                let drawn = super::layout::layout_for(&layouts, lv).and_then(|l| match super::layout::place(l, polys, &under, upf) {
+                    Ok(p) => Some((l, p, below_top)),
+                    Err(why) => {
+                        batch.notes.push(format!(
+                            "{lv}: the framing layout {} was not laid on this floor ({why}): its framing is laid out by the rule",
+                            l.source
+                        ));
+                        None
+                    }
+                });
+                framed_floor(lv, *h, polys, *z, built.get(h), &under, sp, r, upf, drawn.as_ref().map(|(l, p, b)| (*l, p, *b)), batch);
                 framed += 1;
             }
         }
@@ -1225,9 +1239,12 @@ fn framed_floor(
     sp: &BuildingSpec,
     r: &Rules,
     upf: f64,
+    drawn: Option<(&super::layout::Layout, &super::layout::Placed, Option<f64>)>,
     batch: &mut Batch,
 ) {
-    let Some((lo, hi)) = bounds_of(polys) else { return };
+    if bounds_of(polys).is_none() {
+        return;
+    }
     let mut fj = floor_joists(r, level);
     // A floor whose own notes give its joists' depth, where the documents' framing gives none
     // for it (Q6408).
@@ -1243,8 +1260,7 @@ fn framed_floor(
             fj.src = src;
         }
     }
-    let (spacing, depth, series) = (fj.spacing, fj.depth, fj.series.clone());
-    let j_src = fj.src.clone();
+    let depth = fj.depth;
     // The floor element is the floor's topping and deck, its top the finished floor (Q6408): the
     // underlayment and the subfloor are its layers and the joists stand under them. A floor the
     // build gave no build-up has the rules' subfloor and the documents' underlayment.
@@ -1265,14 +1281,97 @@ fn framed_floor(
     let dz = depth / 12.0 * upf;
     let deck_top = top - top_t;
     let (z1, z0) = (deck_top - sub_t, deck_top - sub_t - dz);
-    // Joists span the shorter way: they run across the long side, spaced along it.
-    let along_x = hi.x - lo.x >= hi.y - lo.y;
-    let dir = if along_x { Vec2::new(0.0, 1.0) } else { Vec2::new(1.0, 0.0) };
+    if let Some((l, placed, below_top)) = drawn {
+        drawn_framing(level, host, l, placed, below_top, fj.depth, z1, upf, batch);
+    } else {
+        rule_joists(level, host, polys, walls, sp, r, &fj, (z0, z1), upf, batch);
+    }
+    let first = batch.pieces.len();
+    panels(
+        polys,
+        "framing",
+        "sheathing",
+        &format!("{} subfloor panel", inches_text(sub_in)),
+        r,
+        "framing.subfloor_in",
+        level,
+        host,
+        &|_, _| (z1, deck_top),
+        upf,
+        batch,
+    );
+    if built_deck.is_some_and(|d| (d - r.num("framing.subfloor_in", 0.75)).abs() > 1e-9) {
+        for p in batch.pieces.iter_mut().skip(first) {
+            p.size = inches_text(sub_in);
+        }
+    }
+    if let Some(u) = underlayment {
+        let area = area_of(polys) / (upf * upf);
+        let mut p = Piece::new("concrete", "underlayment", format!("{} gypsum cement underlayment", inches_text(u.0)), level, u.1);
+        p.host = Some(host);
+        p.size = inches_text(u.0);
+        p.area_sf = area;
+        p.volume_cf = area * u.0 / 12.0;
+        p.custom = Some(prism(polys, deck_top, top));
+        batch.push(p);
+    }
+}
+
+/// The longest span between a floor's edges and the bearing lines across `dir` (drawing units).
+fn longest_span(polys: &[Vec<Vec2>], dir: Vec2, bearings: &[Bearing]) -> f64 {
+    let (d0, d1) = polys.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.dot(dir)), hi.max(p.dot(dir))));
+    let mut at: Vec<f64> = bearings.iter().map(|g| g.at).filter(|t| *t > d0 && *t < d1).collect();
+    at.sort_by(f64::total_cmp);
+    let mut prev = d0;
+    let mut longest = 0.0f64;
+    for t in at.into_iter().chain(std::iter::once(d1)) {
+        longest = longest.max(t - prev);
+        prev = t;
+    }
+    longest
+}
+
+/// A floor's joists by the rule where no layout draws them ([`BEARING_RULE`]): they span the short
+/// way between the lines that bear them (across the floor's shorter side, unless the other way's
+/// longest span between its edges and the bearing lines across it is at most the rule's
+/// `turn_span_share` of this way's), at the documents' spacing, each line cut at the bearing lines it
+/// crosses; rim board round the outline. Each piece is marked inferred, with the rule.
+#[allow(clippy::too_many_arguments)]
+fn rule_joists(
+    level: &str,
+    host: Handle,
+    polys: &[Vec<Vec2>],
+    walls: &[&super::walls::Wall],
+    sp: &BuildingSpec,
+    r: &Rules,
+    fj: &FloorJoists,
+    (z0, z1): (f64, f64),
+    upf: f64,
+    batch: &mut Batch,
+) {
+    let (spacing, depth, series) = (fj.spacing, fj.depth, fj.series.clone());
+    let j_src = fj.src.clone();
+    let (y_lines, y_look) = bearing_lines(walls, sp, Vec2::new(0.0, 1.0), polys, upf);
+    let (x_lines, x_look) = bearing_lines(walls, sp, Vec2::new(1.0, 0.0), polys, upf);
+    let (sy, sx) = (longest_span(polys, Vec2::new(0.0, 1.0), &y_lines), longest_span(polys, Vec2::new(1.0, 0.0), &x_lines));
+    // Across the floor's shorter side, unless the other way's longest span is markedly shorter.
+    let share = super::super::provenance::rule_data(BEARING_RULE)
+        .get("turn_span_share")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.75)
+        .clamp(0.1, 1.0);
+    let usual_y = bounds_of(polys).is_none_or(|(lo, hi)| hi.x - lo.x >= hi.y - lo.y);
+    let take_y = if usual_y { sx > share * sy } else { sy <= share * sx };
+    let (dir, bearings, look) = if take_y { (Vec2::new(0.0, 1.0), y_lines, y_look) } else { (Vec2::new(1.0, 0.0), x_lines, x_look) };
     let truss = fj.member == "truss";
     let kind_name = if truss { "floor truss" } else { "I-joist" };
     let item = if series.is_empty() { format!("{} {kind_name}", inches_text(depth)) } else { format!("{} {series} {kind_name}", inches_text(depth)) };
     let w = 2.5 / 12.0 * upf;
-    let (bearings, look) = bearing_lines(walls, sp, dir, polys, upf);
+    let basis = format!(
+        "no framing layout draws this floor's members: joists at the documents' spacing spanning the short way between the lines that bear them ({BEARING_RULE}, longest span {})",
+        cadaddy_walk3d::feet(if take_y { sy } else { sx } / upf)
+    );
     let pct = |v: f64| (v * 100.0).round();
     batch.notes.push(if bearings.is_empty() {
         format!(
@@ -1341,6 +1440,7 @@ fn framed_floor(
                 if let Some(bears) = bears {
                     p = p.with("bears_on", bears, Source::from_doc(SourceKind::Rule, &rule.basis_for("")));
                 }
+                p.inferred = Some(basis.clone());
                 p.blocks.push(Block::new(pa, pb, w, z0, z1));
                 batch.push(p);
             }
@@ -1352,37 +1452,122 @@ fn framed_floor(
         p.host = Some(host);
         p.size = inches_text(depth);
         p.length_ft = a.dist(b) / upf;
+        p.inferred = Some("no framing layout draws this floor's rim: rim board round the floor's outline".into());
         p.blocks.push(Block::new(a, b, 1.25 / 12.0 * upf, z0, z1));
         batch.push(p);
     }
-    let first = batch.pieces.len();
-    panels(
-        polys,
-        "framing",
-        "sheathing",
-        &format!("{} subfloor panel", inches_text(sub_in)),
-        r,
-        "framing.subfloor_in",
-        level,
-        host,
-        &|_, _| (z1, deck_top),
-        upf,
-        batch,
-    );
-    if built_deck.is_some_and(|d| (d - r.num("framing.subfloor_in", 0.75)).abs() > 1e-9) {
-        for p in batch.pieces.iter_mut().skip(first) {
-            p.size = inches_text(sub_in);
+}
+
+/// A floor framed as its framing layout draws it (Q6688): each drawn member one piece of its
+/// table row's kind, depth, product and plies at its drawn place, length and turn (a rim board
+/// longer than its stock cut to it); a column from the floor under up to the member it carries.
+/// Each label's pieces are checked against the table's count.
+#[allow(clippy::too_many_arguments)]
+fn drawn_framing(
+    level: &str,
+    host: Handle,
+    l: &super::layout::Layout,
+    placed: &super::layout::Placed,
+    below_top: Option<f64>,
+    default_depth: f64,
+    z1: f64,
+    upf: f64,
+    batch: &mut Batch,
+) {
+    let kind_of = |k: &str| -> &'static str {
+        match k {
+            "blocking" => "blocking",
+            "rim" => "rim",
+            "beam" => "beam",
+            "column" => "column",
+            _ => "joist",
+        }
+    };
+    let depth_of = |row: &super::layout::Row| if row.depth_in > 0.0 { row.depth_in } else { default_depth };
+    // The members a column carries: the deepest beam or joist over it.
+    let carried = |c: Vec2, w: f64| {
+        placed
+            .members
+            .iter()
+            .filter_map(|m| l.rows.get(m.row).filter(|r| r.kind == "beam" || r.kind == "joist").map(|r| (m, depth_of(r))))
+            .filter(|(m, _)| {
+                let d = m.b - m.a;
+                let l2 = d.len2();
+                let t = if l2 > 0.0 { ((c - m.a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                c.dist(m.a + d * t) <= (w + m.w) / 2.0 + 0.25 * upf
+            })
+            .map(|(_, d)| d)
+            .fold(0.0f64, f64::max)
+    };
+    let mut drawn: BTreeMap<String, f64> = BTreeMap::new();
+    let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for m in &placed.members {
+        let Some(row) = l.rows.get(m.row) else { continue };
+        let kind = kind_of(&row.kind);
+        let depth = depth_of(row);
+        let plies = row.plies.max(1.0);
+        let what = if row.description.is_empty() { row.section.clone() } else { row.description.clone() };
+        let item =
+            if plies > 1.0 { format!("{} {what}, {}-ply", inches_text(depth), num_text(plies)) } else { format!("{} {what}", inches_text(depth)) };
+        let src = Source::from_doc(doc_kind(&l.source), &format!("{} (the layout draws {})", l.source, row.label));
+        let (zb, zt) = if kind == "column" {
+            let top = z1 - carried(m.a.mid(m.b), m.w).max(default_depth) / 12.0 * upf;
+            (below_top.unwrap_or(top - 9.0 * upf), top)
+        } else {
+            (z1 - depth / 12.0 * upf, z1)
+        };
+        if zt.is_nan() || zb.is_nan() || zt <= zb {
+            continue;
+        }
+        // A rim board's run is cut to its stock lengths.
+        let len_ft = m.a.dist(m.b) / upf;
+        let cuts = match row.length_ft.filter(|s| kind == "rim" && *s > 1.0 && len_ft > *s * 1.02) {
+            Some(stock) => lapped_pieces(len_ft, stock, 0.0),
+            None => vec![len_ft],
+        };
+        let dir = if len_ft > 0.0 { (m.b - m.a) / (len_ft * upf) } else { Vec2::new(1.0, 0.0) };
+        let mut at = m.a;
+        for cut in cuts {
+            let end = at + dir * (cut * upf);
+            let mut p = Piece::new("framing", kind, item.clone(), level, src.clone());
+            p.host = Some(host);
+            p.size = inches_text(depth);
+            p.ty = what.clone();
+            p.length_ft = if kind == "column" { (zt - zb) / upf } else { cut };
+            if plies > 1.0 {
+                p.qty = plies;
+            }
+            p = p.with("label", row.label.clone(), src.clone()).with("depth_in", num_text(depth), src.clone());
+            if plies > 1.0 {
+                p = p.with("plies", num_text(plies), src.clone());
+            }
+            p.blocks.push(Block::new(at, if end.dist(at) > 1e-9 { end } else { at + dir * m.w }, m.w, zb, zt));
+            batch.push(p);
+            *drawn.entry(row.label.clone()).or_default() += plies;
+            *by_kind.entry(kind).or_default() += 1;
+            at = end;
         }
     }
-    if let Some(u) = underlayment {
-        let area = area_of(polys) / (upf * upf);
-        let mut p = Piece::new("concrete", "underlayment", format!("{} gypsum cement underlayment", inches_text(u.0)), level, u.1);
-        p.host = Some(host);
-        p.size = inches_text(u.0);
-        p.area_sf = area;
-        p.volume_cf = area * u.0 / 12.0;
-        p.custom = Some(prism(polys, deck_top, top));
-        batch.push(p);
+    let kinds = by_kind.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ");
+    batch
+        .notes
+        .push(format!("{level}: framed as its framing layout draws it ({}; scale from {}; laid on {}): {kinds}", l.source, l.scale_from, placed.how));
+    // Each label's pieces against the table's count.
+    let mut checks = Vec::new();
+    let mut off = Vec::new();
+    for row in l.rows.iter().filter(|r| r.kind != "hardware") {
+        let Some(want) = row.pcs.filter(|n| *n > 0.0) else { continue };
+        let got = drawn.get(&row.label).copied().unwrap_or(0.0);
+        checks.push(format!("{} {}/{}", row.label, num_text(got), num_text(want)));
+        if (got - want).abs() > 0.5 {
+            off.push(format!("{} {} drawn, {} listed", row.label, num_text(got), num_text(want)));
+        }
+    }
+    if !checks.is_empty() {
+        batch.notes.push(format!("{level}: the layout's pieces against its table (drawn/listed): {}", checks.join(", ")));
+    }
+    if !off.is_empty() {
+        batch.notes.push(format!("{level}: the layout draws other counts than its table lists: {}", off.join("; ")));
     }
 }
 
