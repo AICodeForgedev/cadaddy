@@ -219,6 +219,9 @@ pub(crate) struct Host {
     pub offset_in: Option<f64>,
     /// The note says where the object is put (`MOUNTED`, `LOCATED`).
     pub placed: bool,
+    /// The note speaks of every such host (`OVER EACH OUTLET`, `OVER THE OUTLETS`), not of one
+    /// (`MOUNTED OVER OUTLET`: a keynote's, the outlet at its marker).
+    pub each: bool,
 }
 
 impl Host {
@@ -704,7 +707,10 @@ pub(crate) fn host_after(w: &[String], from: usize) -> Option<Host> {
     if words.is_empty() || !words.iter().any(|x| x.chars().filter(char::is_ascii_alphabetic).count() >= 2) {
         return None;
     }
-    let mut host = Host { place: rel.place.clone(), relation: rel.words.join(" "), words, offset_in, placed, ..Host::default() };
+    // `EACH` / `ALL` before the host's words, or its last word a plural.
+    let each = w.get(at + rel.words.len()..k).is_some_and(|ws| ws.iter().any(|x| is(&r.all_words, x)))
+        || words.last().is_some_and(|x| x.len() > 3 && x.ends_with('S') && !x.ends_with("SS"));
+    let mut host = Host { place: rel.place.clone(), relation: rel.words.join(" "), words, offset_in, placed, each, ..Host::default() };
     // What follows: the host's qualifiers and its rooms, until a stop word.
     while let Some(x) = w.get(k) {
         if is(&r.host_qualifier_words, x) || relation_at(k).is_some() {
@@ -1360,7 +1366,7 @@ mod tests {
         assert_eq!(n.class.kind, "wireless_access_point");
         assert!(n.calls);
         let h = n.host.unwrap_or_else(|| panic!("no host"));
-        assert_eq!((h.place.as_str(), h.relation.as_str(), h.offset_in), ("on", "OVER", None));
+        assert_eq!((h.place.as_str(), h.relation.as_str(), h.offset_in, h.each), ("on", "OVER", None, false));
         assert_eq!(
             (h.words.clone(), h.qualifiers.clone(), h.rooms.clone()),
             (w(&["LOW", "VOLTAGE", "OUTLET"]), vec![w(&["TV"])], w(&["GUEST", "ROOM"]))
@@ -1377,7 +1383,7 @@ mod tests {
         let n = first("PROVIDE A DOOR-AJAR JUNCTION BOX 6\" ABOVE EACH DOOR WITH A CARD READER.");
         assert_eq!(n.class.kind, "door_ajar_box");
         let h = n.host.unwrap_or_else(|| panic!("no host"));
-        assert_eq!((h.place.as_str(), h.offset_in), ("above", Some(6.0)));
+        assert_eq!((h.place.as_str(), h.offset_in, h.each), ("above", Some(6.0), true));
         assert_eq!((h.words.clone(), h.qualifiers.clone(), h.rooms.clone()), (w(&["DOOR"]), vec![w(&["CARD", "READER"])], Vec::<String>::new()));
         assert_eq!(first("PROVIDE A DOOR AJAR BOX 2 FT BELOW EACH CARD READER.").host.and_then(|h| h.offset_in), Some(24.0));
         // The rooms named before the class.
@@ -1394,6 +1400,10 @@ mod tests {
         // Mounted over the outlet, without rooms or a call: how it is mounted, no call.
         let n = first("WIRELESS ACCESS POINTS SHALL BE MOUNTED OVER THE DATA OUTLET.");
         assert!(n.host.is_some() && !n.calls);
+        // One host (a keynote's, the outlet at its marker), or every one of a kind.
+        let h = first("PROVIDE DUAL DATA OUTLET WITH WIRELESS ACCESS POINT MOUNTED OVER OUTLET (REQUIRES 2\" CLEARANCE AROUND OUTLET).").host;
+        assert_eq!(h.map(|h| (h.words, h.each)), Some((w(&["OUTLET"]), false)));
+        assert_eq!(first("PROVIDE A WAP ABOVE THE CORRIDOR DATA OUTLETS.").host.map(|h| h.each), Some(true));
     }
 
     #[test]
