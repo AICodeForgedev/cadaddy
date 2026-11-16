@@ -346,7 +346,7 @@ const GRID_THROUGH: f64 = 0.25;
 
 /// The centre and radius of a path drawn as a circle: every point within 6% of one radius from
 /// the centre and the points going at least 300° round it.
-fn round_path(pts: &[Vec2]) -> Option<(Vec2, f64)> {
+pub(crate) fn round_path(pts: &[Vec2]) -> Option<(Vec2, f64)> {
     let o = pts.iter().fold(Vec2::new(0.0, 0.0), |a, p| a + *p) * (1.0 / pts.len() as f64);
     let rs: Vec<f64> = pts.iter().map(|p| p.dist(o)).collect();
     let r = rs.iter().sum::<f64>() / rs.len() as f64;
@@ -677,6 +677,17 @@ fn levels_grids(d: &Drawing, host: Option<&str>, sp: &BuildingSpec, discipline: 
         out.push(row);
     }
     out
+}
+
+/// The grid lines (label, ends) a level drawn in `d` shows on its own plan: none for a level on a
+/// sheet of its own or one whose plan shows no grid (the truss layout reader lays a roof's layout
+/// by them, Q6690).
+pub(crate) fn level_grid_lines(d: &Drawing, sp: &BuildingSpec, level: &str) -> Vec<(String, Vec2, Vec2)> {
+    let Some(l) = sp.level(level).filter(|l| l.sheet.is_none()) else { return Vec::new() };
+    let k = units_per_inch(d);
+    let all = plan_objects(d);
+    let (mine, _) = level_objects(d, sp, l, &all, PLAN_DISCIPLINE);
+    grids(d, &mine, k).into_iter().take(MAX_ITEMS).map(|g| (g.label, g.a, g.b)).collect()
 }
 
 fn pt(p: Vec2) -> Value {

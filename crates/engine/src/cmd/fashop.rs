@@ -77,6 +77,9 @@ pub(crate) struct LegendRow {
     pub mounting: String,
     /// Its symbol cell marks it weatherproof (or its words say outdoor).
     pub weatherproof: bool,
+    /// The letters its symbol cell prints (`DM`, `PS1`; Q6691): a plan's symbol printing them
+    /// is this row's device.
+    pub letters: String,
 }
 
 impl LegendRow {
@@ -97,6 +100,35 @@ impl LegendRow {
         let u = self.description.to_ascii_uppercase();
         self.weatherproof || cadaddy_mepfix::wordrules::words("fire_alarm.outdoor_words").iter().any(|w| u.contains(w))
     }
+    /// The device it is (`fire_alarm.shop_kinds`, else `devices.legend_kind`) and its IFC class:
+    /// every row of a fire alarm legend is a device kind (Q6691).
+    pub fn kind(&self) -> Option<(&'static str, &'static str)> {
+        shop_kind(&self.description).or_else(|| super::guided::legend_kind(&self.description))
+    }
+    /// Its mounting height when its row prints one (`48" AFF`), inches.
+    pub fn aff_in(&self) -> Option<f64> {
+        super::propfill::mount_height_in(&self.mounting).or_else(|| super::propfill::mount_height_in(&self.description))
+    }
+    /// The mark a device of this row is built with: its symbol's letters, else the appliance it
+    /// is, else its kind.
+    fn mark(&self) -> String {
+        if !self.letters.is_empty() {
+            return self.letters.clone();
+        }
+        if let Some(a) = self.appliance() {
+            return a.to_string();
+        }
+        self.kind().map_or_else(|| ADDRESSABLE.to_string(), |k| k.0.replace('_', " ").to_ascii_uppercase())
+    }
+}
+
+/// The mark of a device whose symbol matched no legend row.
+const ADDRESSABLE: &str = "ADDRESSABLE DEVICE";
+
+/// The fire alarm device some words name (`fire_alarm.shop_kinds`): its kind and IFC class.
+pub(crate) fn shop_kind(words: &str) -> Option<(&'static str, &'static str)> {
+    let u = words.to_ascii_uppercase();
+    cadaddy_mepfix::wordrules::first_rule("fire_alarm.shop_kinds", |w| u.contains(w)).map(|r| (r.value, r.also))
 }
 
 /// A notification appliance on a shop drawing's plan.
@@ -124,9 +156,27 @@ pub(crate) struct ShopPlan {
     pub appliances: Vec<Appliance>,
     /// The room numbers printed on it and where.
     pub rooms: Vec<(String, Vec2)>,
-    /// The initiating devices its loop addresses label (`L7.42`: a detector, a pull station, a
-    /// module), each at the symbol its label takes: address, loop, where.
-    pub initiating: Vec<(String, String, Vec2)>,
+    /// Its other devices (Q6691): those its loop addresses label (`L7.42`, a dual module's
+    /// `L1.04.1/.2`: a detector, a pull station, a module) and those printing a legend row's
+    /// letters with no address (a power supply, an end-of-line resistor), each at its symbol.
+    pub devices: Vec<ShopDevice>,
+    /// Loop addresses printed with no symbol by them.
+    pub unplaced: Vec<String>,
+}
+
+/// A device (not a notification appliance) on a shop drawing's plan (Q6691).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ShopDevice {
+    /// Its loop address as printed (`L1.04.1/.2`), empty for one with none, and its loop (`L1`).
+    pub address: String,
+    pub circuit: String,
+    /// Where its symbol's middle is (page units).
+    pub at: Vec2,
+    /// Its legend row (index), and how it was told.
+    pub row: Option<usize>,
+    pub row_basis: String,
+    /// The letters its symbol prints.
+    pub letters: String,
 }
 
 /// A fire alarm shop drawing submittal as read.
@@ -139,11 +189,18 @@ pub(crate) struct FaShop {
     pub plans: Vec<ShopPlan>,
     /// Every appliance address any page lists (the plans and the riser diagram).
     pub listed: BTreeSet<String>,
+    /// The loop addresses (`L1.04`: loop and device) the pages that are no plan list (the riser
+    /// diagram), and the plans' (Q6691).
+    pub riser_loop: BTreeSet<String>,
 }
 
 impl FaShop {
     pub fn appliances(&self) -> usize {
         self.plans.iter().map(|p| p.appliances.len()).sum()
+    }
+    /// Its plans' other devices (modules, detectors, power supplies…).
+    pub fn devices(&self) -> usize {
+        self.plans.iter().map(|p| p.devices.len()).sum()
     }
     fn source(&self, page: u32) -> String {
         format!("{} p{page}", self.doc)
@@ -204,9 +261,18 @@ fn text_centre(t: &TextItem) -> Vec2 {
     Vec2::new(t.at.x + 0.5 * w * c - 0.5 * t.height * s, t.at.y + 0.5 * w * s + 0.5 * t.height * c)
 }
 
+/// A page's device legend as read: its rows, the rows each drawn shape is, and where the table
+/// is (page units: left, bottom, right, top).
+pub(crate) struct LegendTable {
+    pub rows: Vec<LegendRow>,
+    pub shapes: BTreeMap<Shape, Vec<usize>>,
+    pub bounds: [f64; 4],
+}
+
 /// The device legend on a page: its QTY | DESCRIPTION table (with MODEL, MOUNTING when it has
-/// them), each row with its symbol cell's drawn shape. None when the page has no such table.
-pub(crate) fn legend_of(d: &Drawing, texts: &[TextItem]) -> Option<(Vec<LegendRow>, BTreeMap<Shape, Vec<usize>>)> {
+/// them), each row with its symbol cell's drawn shape and letters. None when the page has no
+/// such table.
+pub(crate) fn legend_of(d: &Drawing, texts: &[TextItem]) -> Option<LegendTable> {
     let header = |words: &[&str]| -> Option<&TextItem> {
         texts.iter().find(|t| {
             let u = t.value.trim().to_ascii_uppercase();
@@ -238,9 +304,12 @@ pub(crate) fn legend_of(d: &Drawing, texts: &[TextItem]) -> Option<(Vec<LegendRo
         .filter(|t| t.rotation.sin().abs() < 0.2)
         .take(MAX_TEXTS)
         .collect();
+    // The symbol cell: left of the quantities.
+    let symbol_right = cols.iter().find(|c| c.0 == "qty").map_or(qty.at.x, |c| c.1) - 0.8 * h;
     // The rows: each entry of the QTY column, top down; a gap of more than six rows' heights ends
-    // the table.
-    let mut anchors: Vec<&TextItem> = below.iter().copied().filter(|t| col_of(text_centre(t).x) == Some("qty")).collect();
+    // the table. (The letters a symbol prints are in its cell, not the column.)
+    let mut anchors: Vec<&TextItem> =
+        below.iter().copied().filter(|t| col_of(text_centre(t).x) == Some("qty") && text_centre(t).x > symbol_right).collect();
     anchors.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
     let mut rows_y: Vec<f64> = Vec::new();
     for a in anchors {
@@ -272,25 +341,41 @@ pub(crate) fn legend_of(d: &Drawing, texts: &[TextItem]) -> Option<(Vec<LegendRo
             (below, above)
         })
         .collect();
-    let symbol_right = cols.iter().find(|c| c.0 == "qty").map_or(qty.at.x, |c| c.1) - 0.8 * h;
     let mut rows: Vec<LegendRow> = Vec::new();
     let mut shapes: BTreeMap<Shape, Vec<usize>> = BTreeMap::new();
     let wp_marks = cadaddy_mepfix::wordrules::words("fire_alarm.weatherproof_marks");
     for (i, (lo, hi)) in bands.iter().enumerate() {
+        let in_symbol_cell = |t: &TextItem| text_centre(t).x <= symbol_right || col_of(text_centre(t).x) == Some("symbol");
         let cell = |name: &str| {
-            let mut ts: Vec<&TextItem> =
-                below.iter().copied().filter(|t| t.at.y > *lo && t.at.y <= *hi && col_of(text_centre(t).x) == Some(name)).collect();
+            let mut ts: Vec<&TextItem> = below
+                .iter()
+                .copied()
+                .filter(|t| t.at.y > *lo && t.at.y <= *hi && col_of(text_centre(t).x) == Some(name))
+                .filter(|t| name == "symbol" || !in_symbol_cell(t))
+                .collect();
             ts.sort_by(|a, b| b.at.y.total_cmp(&a.at.y).then(a.at.x.total_cmp(&b.at.x)));
             ts.iter().map(|t| t.value.trim()).collect::<Vec<_>>().join(" ")
         };
         let q = cell("qty");
-        let weatherproof = cell("symbol").split_whitespace().any(|w| wp_marks.iter().any(|m| m.eq_ignore_ascii_case(w)));
+        let symbol_words: Vec<String> = below
+            .iter()
+            .filter(|t| t.at.y > *lo && t.at.y <= *hi && in_symbol_cell(t))
+            .flat_map(|t| t.value.split_whitespace().map(str::to_ascii_uppercase).collect::<Vec<_>>())
+            .collect();
+        let weatherproof = symbol_words.iter().any(|w| wp_marks.iter().any(|m| m.eq_ignore_ascii_case(w)));
+        let letters = symbol_words
+            .iter()
+            .filter(|w| !wp_marks.iter().any(|m| m.eq_ignore_ascii_case(w)) && w.chars().any(|c| c.is_ascii_alphabetic()) && w.len() <= 8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
         rows.push(LegendRow {
-            qty: q.trim().parse().ok(),
+            qty: q.split_whitespace().rev().find_map(|w| w.parse().ok()),
             description: cell("desc"),
             model: cell("model"),
             mounting: cell("mounting"),
             weatherproof,
+            letters,
         });
         // Its symbol: the linework left of its quantity, in its band.
         let drawn: Vec<&EntityKind> = d
@@ -309,7 +394,8 @@ pub(crate) fn legend_of(d: &Drawing, texts: &[TextItem]) -> Option<(Vec<LegendRo
             shapes.entry(shape).or_default().push(i);
         }
     }
-    Some((rows, shapes))
+    let bottom = bands.last().map_or(qty.at.y, |b| b.0);
+    Some(LegendTable { rows, shapes, bounds: [left, bottom, right, qty.at.y + 2.0 * h] })
 }
 
 /// Each address on a page with the candela printed by it (the same line or next to it): the
@@ -319,11 +405,13 @@ fn labels(texts: &[TextItem]) -> Vec<(String, String, Option<u32>, Vec2, f64)> {
     let candelas: Vec<(u32, Vec2)> =
         texts.iter().flat_map(|t| t.value.split_whitespace().filter_map(candela_of).map(|c| (c, text_centre(t))).collect::<Vec<_>>()).collect();
     for t in texts.iter().take(MAX_TEXTS) {
-        let words: Vec<&str> = t.value.split_whitespace().collect();
+        let placed = word_centres(t);
+        let words: Vec<&str> = placed.iter().map(|(w, _)| w.as_str()).collect();
         for (k, w) in words.iter().enumerate() {
             let Some((address, circuit)) = address_of(w) else { continue };
             let h = t.height.max(1e-9);
-            let at = text_centre(t);
+            // Where its own word is (a label may print more than its address).
+            let at = placed.get(k).map_or_else(|| text_centre(t), |p| p.1);
             let own = words.get(k + 1).and_then(|n| candela_of(n));
             let near = || {
                 candelas
@@ -342,39 +430,72 @@ fn labels(texts: &[TextItem]) -> Vec<(String, String, Option<u32>, Vec2, f64)> {
 }
 
 /// Read the shop drawing's imported pages (page number, the page as a drawing in sheet units).
-/// None when they hold no notification appliance with its candela.
+/// None when they hold no device: no notification appliance with its candela, no device with
+/// its loop address or its legend row's letters.
 pub(crate) fn read_pages(doc: &str, pages: &[(u32, Drawing)]) -> Option<FaShop> {
     let mut shop = FaShop { doc: doc.to_string(), ..Default::default() };
     let mut legend_shapes: BTreeMap<Shape, Vec<usize>> = BTreeMap::new();
+    let mut legend_box: Option<[f64; 4]> = None;
     let page_texts: Vec<Vec<TextItem>> = pages.iter().map(|(_, d)| sheet_facts::texts(d)).collect();
+    // The device legend: a QTY | DESCRIPTION table naming fire alarm devices, the one whose rows
+    // draw the most symbols (a bill of materials lists the same words, drawing none).
+    let mut best = 0usize;
     for ((page, d), texts) in pages.iter().zip(&page_texts) {
-        if shop.legend.is_empty()
-            && let Some((rows, shapes)) = legend_of(d, texts)
-            && rows.iter().any(|r| r.appliance().is_some())
-        {
-            shop.legend = rows;
-            legend_shapes = shapes;
+        let Some(table) = legend_of(d, texts) else { continue };
+        if !table.rows.iter().any(|r| r.kind().is_some()) {
+            continue;
+        }
+        let drawn: BTreeSet<usize> = table
+            .shapes
+            .values()
+            .flatten()
+            .copied()
+            .chain(table.rows.iter().enumerate().filter(|(_, r)| !r.letters.is_empty()).map(|(i, _)| i))
+            .collect();
+        if drawn.len() + 1 > best {
+            best = drawn.len() + 1;
+            shop.legend = table.rows;
+            legend_shapes = table.shapes;
+            legend_box = Some(table.bounds);
             shop.legend_page = Some(*page);
         }
     }
+    let is_appliance = |r: usize| shop.legend.get(r).is_some_and(|l| l.appliance().is_some());
     // The legend's symbols by their rows (for the shape finder): rows drawing one symbol (an
     // indoor strobe and its weatherproof one, told apart by the WP mark) share it.
-    let shape_rows: BTreeMap<Shape, (String, String)> = legend_shapes
-        .iter()
-        .filter_map(|(s, rows)| {
-            // Only the appliances' rows: another device's sample is no appliance's symbol.
-            let rows: Vec<String> =
-                rows.iter().filter(|r| shop.legend.get(**r).is_some_and(|l| l.appliance().is_some())).map(usize::to_string).collect();
-            (!rows.is_empty()).then(|| (s.clone(), (rows.join(","), String::new())))
-        })
-        .collect();
+    let shape_rows: BTreeMap<Shape, (String, String)> =
+        legend_shapes.iter().map(|(s, rows)| (s.clone(), (rows.iter().map(usize::to_string).collect::<Vec<_>>().join(","), String::new()))).collect();
+    // The rows by the letters their symbols print.
+    let mut letters_rows: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, r) in shop.legend.iter().enumerate() {
+        if !r.letters.is_empty() && !r.letters.contains(' ') {
+            letters_rows.entry(r.letters.to_ascii_uppercase()).or_default().push(i);
+        }
+    }
     let wp_marks = cadaddy_mepfix::wordrules::words("fire_alarm.weatherproof_marks");
+    // The loop addresses each page prints (the riser's, once the plans are known).
+    let mut page_loops: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
     for ((page, d), texts) in pages.iter().zip(&page_texts) {
         let found = labels(texts);
-        if found.is_empty() {
+        shop.listed.extend(found.iter().filter(|l| l.2.is_some()).map(|l| l.0.clone()));
+        let found: Vec<_> = found.into_iter().filter(|l| l.2.is_some()).collect();
+        // The loop addresses, each where its word is: address, where, its text, its height.
+        let loop_labels: Vec<(String, Vec2, usize, f64)> = texts
+            .iter()
+            .enumerate()
+            .take(MAX_TEXTS)
+            .flat_map(|(ti, t)| {
+                word_centres(t)
+                    .into_iter()
+                    .filter(|(w, _)| loop_address(w))
+                    .map(move |(w, p)| (w.trim_end_matches([',', ';', ':']).to_ascii_uppercase(), p, ti, t.height))
+            })
+            .take(MAX_APPLIANCES)
+            .collect();
+        page_loops.entry(*page).or_default().extend(loop_labels.iter().filter_map(|l| loop_parts(&l.0).map(|p| p.1)));
+        if found.is_empty() && loop_labels.is_empty() {
             continue;
         }
-        shop.listed.extend(found.iter().filter(|l| l.2.is_some()).map(|l| l.0.clone()));
         // The page's plan views and the level each names; a page whose titles are drawn as
         // shapes (no text to read) by its blocks of linework, each block's level told later by
         // its room numbers.
@@ -382,9 +503,10 @@ pub(crate) fn read_pages(doc: &str, pages: &[(u32, Drawing)]) -> Option<FaShop> 
             sheet_facts::view_titles(d, texts).into_iter().filter_map(|v| level_of_title(&v.title).map(|l| (v, l))).collect();
         if views.is_empty() {
             let regions = sheet_facts::view_regions(d);
+            let inside = |p: Vec2, r: &[f64; 4]| p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3];
             let labelled: Vec<[f64; 4]> = regions
                 .iter()
-                .filter(|(r, _)| found.iter().any(|l| l.2.is_some() && l.3.x >= r[0] && l.3.x <= r[2] && l.3.y >= r[1] && l.3.y <= r[3]))
+                .filter(|(r, _)| found.iter().any(|l| inside(l.3, r)) || loop_labels.iter().any(|l| inside(l.1, r)))
                 .map(|(r, _)| *r)
                 .collect();
             views = labelled
@@ -420,37 +542,80 @@ pub(crate) fn read_pages(doc: &str, pages: &[(u32, Drawing)]) -> Option<FaShop> 
                     .map(|(i, _)| i)
             })
         };
-        let h = found.iter().map(|l| l.4).fold(f64::INFINITY, f64::min);
-        let h = if h.is_finite() { h } else { 1.0 };
-        let symbols = super::loosesym::find(d, 0, u64::MAX, &shape_rows, &|_, _| true, SYMBOL_MAX_H * h, &[]);
-        // The device symbols (rings: circles, round closed outlines, one per centre), each taken
-        // by the nearest device label, one each: an appliance's label doesn't take the detector
-        // beside it, whose loop address is nearer it.
-        let rings = rings(d, SYMBOL_MAX_H * h);
-        let appliance_labels = found.iter().filter(|l| l.2.is_some()).count();
-        let loop_labels: Vec<(String, Vec2)> = texts
-            .iter()
-            .filter_map(|t| t.value.split_whitespace().find(|w| loop_address(w)).map(|w| (w.trim().to_ascii_uppercase(), text_centre(t))))
-            .take(MAX_APPLIANCES)
-            .collect();
-        let device_labels: Vec<Vec2> = found.iter().filter(|l| l.2.is_some()).map(|l| l.3).chain(loop_labels.iter().map(|l| l.1)).collect();
-        let taken: BTreeMap<usize, Vec2> = super::archauthority::pair(&device_labels, &rings, SYMBOL_REACH_H * h, |_, _| true)
-            .into_iter()
-            .filter_map(|(i, j)| rings.get(j).map(|r| (i, *r)))
-            .collect();
+        let h = found.iter().map(|l| l.4).chain(loop_labels.iter().map(|l| l.3)).fold(f64::INFINITY, f64::min);
+        let h = if h.is_finite() && h > 0.0 { h } else { 1.0 };
+        let shapes = super::loosesym::find(d, 0, u64::MAX, &shape_rows, &|_, _| true, SYMBOL_MAX_H * h, &[]);
+        // The device symbols (rings and boxes), the legend's own left out.
+        let in_legend =
+            |p: Vec2| Some(*page) == shop.legend_page && legend_box.is_some_and(|b| p.x >= b[0] && p.x <= b[2] && p.y >= b[1] && p.y <= b[3]);
+        let syms: Vec<Sym> = symbols(d, SYMBOL_MAX_H * h).into_iter().filter(|s| !in_legend(s.at)).collect();
+        // The letters each symbol prints (a legend row's: `DM`, `EOL`).
+        let mut sym_letters: Vec<Option<String>> = vec![None; syms.len()];
+        for t in texts.iter().take(MAX_TEXTS) {
+            for (w, p) in word_centres(t) {
+                let up = w.to_ascii_uppercase();
+                if !letters_rows.contains_key(&up) {
+                    continue;
+                }
+                let holder = syms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.holds(p))
+                    .min_by(|a, b| (a.1.half.x * a.1.half.y).total_cmp(&(b.1.half.x * b.1.half.y)))
+                    .map(|(j, _)| j);
+                if let Some(slot) = holder.and_then(|j| sym_letters.get_mut(j)) {
+                    *slot = Some(up);
+                }
+            }
+        }
+        // Whether a symbol's letters make it an appliance's (else another device's).
+        let sym_appliance: Vec<Option<bool>> =
+            sym_letters.iter().map(|l| l.as_ref().and_then(|l| letters_rows.get(l)).map(|rows| rows.iter().any(|r| is_appliance(*r)))).collect();
+        // Each device label (appliance addresses, then loop addresses) takes the nearest symbol,
+        // one each: an appliance's label doesn't take the detector beside it, whose loop address
+        // is nearer it, nor a lettered module.
+        let n_app = found.len();
+        let label_at: Vec<Vec2> = found.iter().map(|l| l.3).chain(loop_labels.iter().map(|l| l.1)).collect();
+        let sym_at: Vec<Vec2> = syms.iter().map(|s| s.at).collect();
+        let taken: BTreeMap<usize, usize> = super::archauthority::pair(&label_at, &sym_at, SYMBOL_REACH_H * h, |i, j| {
+            sym_appliance.get(j).copied().flatten().is_none_or(|app| app == (i < n_app))
+        })
+        .into_iter()
+        .collect();
         let wps: Vec<Vec2> = texts.iter().filter(|t| wp_marks.iter().any(|m| t.value.trim().eq_ignore_ascii_case(m))).map(text_centre).collect();
+        // A symbol's legend rows: by its letters, else by its drawn shape (rows of the kind wanted).
+        let rows_of = |j: Option<usize>, near: Vec2, reach: f64, appliance: bool| -> (Vec<usize>, &'static str) {
+            let by_letters: Vec<usize> = j
+                .and_then(|j| sym_letters.get(j))
+                .and_then(|l| l.as_ref())
+                .and_then(|l| letters_rows.get(l))
+                .map(|rows| rows.iter().copied().filter(|r| is_appliance(*r) == appliance).collect())
+                .unwrap_or_default();
+            if !by_letters.is_empty() {
+                return (by_letters, "letters");
+            }
+            let sym = shapes.iter().filter(|f| f.at.dist(near) <= reach).min_by(|a, b| a.at.dist(near).total_cmp(&b.at.dist(near)));
+            let rows: Vec<usize> = sym
+                .map(|f| f.row.split(',').filter_map(|r| r.parse::<usize>().ok()).filter(|r| is_appliance(*r) == appliance).collect())
+                .unwrap_or_default();
+            (rows, "shape")
+        };
         let mut plans: Vec<ShopPlan> =
             views.iter().map(|(v, l)| ShopPlan { page: *page, title: v.title.trim().to_string(), level: l.clone(), ..Default::default() }).collect();
-        for (k, (address, circuit, candela, at, lh)) in found.into_iter().filter(|l| l.2.is_some()).enumerate() {
+        for (k, (address, circuit, candela, at, lh)) in found.into_iter().enumerate() {
             let Some(vi) = view_of(at) else { continue };
-            // Its symbol: the ring its label took, else the legend shape nearest its label; its
-            // legend rows by that shape when one is there.
+            // Its symbol: the one its label took, else the legend shape nearest its label; its
+            // legend rows by that symbol's letters or shape.
             let reach = SYMBOL_REACH_H * lh;
-            let spot = taken.get(&k).copied();
+            let j = taken.get(&k).copied();
+            let spot = j.and_then(|j| syms.get(j)).map(|s| s.at);
             let near = spot.unwrap_or(at);
-            let sym = symbols.iter().filter(|f| f.at.dist(near) <= reach).min_by(|a, b| a.at.dist(near).total_cmp(&b.at.dist(near)));
-            let spot = spot.or(sym.map(|f| f.at)).unwrap_or(at);
-            let rows: Vec<usize> = sym.map(|f| f.row.split(',').filter_map(|r| r.parse::<usize>().ok()).collect()).unwrap_or_default();
+            let (rows, by) = rows_of(j, near, reach, true);
+            let spot = spot
+                .or_else(|| {
+                    shapes.iter().filter(|f| f.at.dist(near) <= reach).min_by(|a, b| a.at.dist(near).total_cmp(&b.at.dist(near))).map(|f| f.at)
+                })
+                .unwrap_or(at);
             let marked = wps.iter().any(|w| w.dist(spot) <= WP_REACH_H * lh);
             // Of the rows its symbol is, the one weatherproof as it is marked (else the most numerous).
             let row = {
@@ -464,6 +629,7 @@ pub(crate) fn read_pages(doc: &str, pages: &[(u32, Drawing)]) -> Option<FaShop> 
             };
             let weatherproof = marked || row.and_then(|r| shop.legend.get(r)).is_some_and(LegendRow::outdoor);
             let (row, row_basis) = match row {
+                Some(r) if by == "letters" => (Some(r), "its symbol prints the legend row's letters".to_string()),
                 Some(r) => (Some(r), "its symbol is the legend row's".to_string()),
                 None => match usual_row(&shop.legend, weatherproof) {
                     Some(r) => (
@@ -480,7 +646,8 @@ pub(crate) fn read_pages(doc: &str, pages: &[(u32, Drawing)]) -> Option<FaShop> 
                 p.appliances.push(Appliance { address, circuit, candela, at: spot, weatherproof, row, row_basis });
             }
         }
-        // The room numbers on each plan (numbers and room tags a few characters long).
+        // The room numbers on each plan (numbers and room tags a few characters long; not a
+        // symbol's letters).
         for t in texts.iter().filter(|t| t.rotation.sin().abs() < 0.2) {
             let v = t.value.trim();
             if v.is_empty()
@@ -490,6 +657,7 @@ pub(crate) fn read_pages(doc: &str, pages: &[(u32, Drawing)]) -> Option<FaShop> 
                 || address_of(v).is_some()
                 || candela_of(v).is_some()
                 || loop_address(v)
+                || letters_rows.contains_key(&v.to_ascii_uppercase())
             {
                 continue;
             }
@@ -499,17 +667,88 @@ pub(crate) fn read_pages(doc: &str, pages: &[(u32, Drawing)]) -> Option<FaShop> 
                 p.rooms.push((v.to_string(), text_centre(t)));
             }
         }
-        // The initiating devices, each at the symbol its loop label took.
-        for (k, (address, at)) in loop_labels.iter().enumerate() {
-            let Some(spot) = taken.get(&(appliance_labels + k)).copied() else { continue };
-            let loop_name = address.split('.').next().unwrap_or("").to_string();
-            if let Some(p) = view_of(*at).and_then(|vi| plans.get_mut(vi))
-                && !p.initiating.iter().any(|i| i.0 == *address)
+        // The other devices: each loop address at the symbol its label took, its row by the
+        // symbol's letters, else the letters its own label prints (`P L1.10`), else its shape.
+        let device_row = |rows: &[usize]| rows.iter().copied().max_by_key(|r| shop.legend.get(*r).and_then(|l| l.qty).unwrap_or(0));
+        let mut placed: BTreeSet<String> = BTreeSet::new();
+        let mut later: Vec<usize> = Vec::new();
+        for (k, (address, at, ti, lh)) in loop_labels.iter().enumerate() {
+            let Some((lp, base)) = loop_parts(address) else { continue };
+            let Some(j) = taken.get(&(n_app + k)).copied() else {
+                later.push(k);
+                continue;
+            };
+            let Some(sym) = syms.get(j) else { continue };
+            let (mut rows, mut by) = rows_of(Some(j), sym.at, SYMBOL_REACH_H * lh, false);
+            if by != "letters" {
+                let own: Vec<usize> = texts
+                    .get(*ti)
+                    .map(|t| {
+                        t.value
+                            .split_whitespace()
+                            .filter_map(|w| letters_rows.get(&w.to_ascii_uppercase()))
+                            .flatten()
+                            .copied()
+                            .filter(|r| !is_appliance(*r))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !own.is_empty() {
+                    (rows, by) = (own, "label");
+                }
+            }
+            let row = device_row(&rows);
+            let row_basis = match (row, by) {
+                (None, _) => "its symbol matched no legend row".to_string(),
+                (Some(_), "letters") => "its symbol prints the legend row's letters".to_string(),
+                (Some(_), "label") => "its label prints the legend row's letters".to_string(),
+                (Some(_), _) => "its symbol is the legend row's drawn sample".to_string(),
+            };
+            let letters = sym_letters.get(j).cloned().flatten().unwrap_or_default();
+            if let Some(p) = view_of(sym.at).or_else(|| view_of(*at)).and_then(|vi| plans.get_mut(vi))
+                && !p.devices.iter().any(|d| d.address == *address)
             {
-                p.initiating.push((address.clone(), loop_name, spot));
+                p.devices.push(ShopDevice { address: address.clone(), circuit: lp, at: sym.at, row, row_basis, letters });
+                placed.insert(base);
             }
         }
-        shop.plans.extend(plans.into_iter().filter(|p| !p.appliances.is_empty()));
+        // A label no symbol was left for: another point of a module already placed (`L1.04.2`
+        // printed apart from `L1.04.1`), else an address with no symbol by it.
+        for k in later {
+            let Some((address, at, _, _)) = loop_labels.get(k) else { continue };
+            if loop_parts(address).is_some_and(|(_, base)| placed.contains(&base)) {
+                continue;
+            }
+            if let Some(p) = view_of(*at).and_then(|vi| plans.get_mut(vi))
+                && p.unplaced.len() < MAX_ROOMS
+                && !p.unplaced.contains(address)
+            {
+                p.unplaced.push(address.clone());
+            }
+        }
+        // The symbols printing a legend row's letters that no label took: devices with no address
+        // (a power supply, an end-of-line resistor, a door holder).
+        for (j, sym) in syms.iter().enumerate() {
+            if taken.values().any(|t| *t == j) {
+                continue;
+            }
+            let Some(letters) = sym_letters.get(j).cloned().flatten() else { continue };
+            let rows: Vec<usize> = letters_rows.get(&letters).map(|r| r.iter().copied().filter(|r| !is_appliance(*r)).collect()).unwrap_or_default();
+            let Some(row) = device_row(&rows) else { continue };
+            if let Some(p) = view_of(sym.at).and_then(|vi| plans.get_mut(vi))
+                && p.devices.len() < MAX_APPLIANCES
+            {
+                p.devices.push(ShopDevice {
+                    address: String::new(),
+                    circuit: String::new(),
+                    at: sym.at,
+                    row: Some(row),
+                    row_basis: "its symbol prints the legend row's letters (no address: not on a loop)".to_string(),
+                    letters,
+                });
+            }
+        }
+        shop.plans.extend(plans.into_iter().filter(|p| !p.appliances.is_empty() || !p.devices.is_empty()));
     }
     // A page listing every appliance the other pages' plans show is the system's riser diagram,
     // no floor plan.
@@ -534,58 +773,215 @@ pub(crate) fn read_pages(doc: &str, pages: &[(u32, Drawing)]) -> Option<FaShop> 
         }
     }
     shop.plans.retain(|p| !riser.contains(&p.page));
-    (shop.appliances() > 0).then_some(shop)
+    // The loop addresses the pages that are no plan list: the riser's.
+    let plan_pages: BTreeSet<u32> = shop.plans.iter().map(|p| p.page).collect();
+    shop.riser_loop = page_loops.into_iter().filter(|(p, _)| !plan_pages.contains(p)).flat_map(|(_, a)| a).take(MAX_APPLIANCES).collect();
+    (shop.appliances() + shop.devices() > 0).then_some(shop)
 }
 
-/// A loop (signalling line circuit) device's address: `L7.42`.
+/// A loop (signalling line circuit) device's address: `L7.42`, a module's points `L1.04.1`,
+/// `L1.04.1/.2`.
 fn loop_address(token: &str) -> bool {
-    let Some((a, b)) = token.trim().split_once('.') else { return false };
-    let letters = a.chars().take_while(char::is_ascii_alphabetic).count();
-    (1..=3).contains(&letters)
-        && a.len() > letters
-        && a.len() <= letters + 3
-        && a.chars().skip(letters).all(|c| c.is_ascii_digit())
-        && (1..=3).contains(&b.len())
-        && b.chars().all(|c| c.is_ascii_digit())
+    loop_parts(token).is_some()
 }
 
-/// The round symbols on a page no wider than `max_size`: circles, and closed outlines whose
-/// corners all lie about one distance from their middle (a ring drawn as a filled outline);
-/// rings about one centre are one.
-fn rings(d: &Drawing, max_size: f64) -> Vec<Vec2> {
-    let mut out: Vec<(Vec2, f64)> = Vec::new();
-    let mut grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
-    if !(max_size.is_finite() && max_size > 0.0) {
-        return Vec::new();
+/// A loop address's loop and its device (`L1.04.1/.2` → `L1`, `L1.04`): the signalling line
+/// circuit a device is on is the one its address names (Q6691).
+pub(crate) fn loop_parts(token: &str) -> Option<(String, String)> {
+    let t = token.trim().trim_end_matches([',', ';', ':']);
+    let (a, rest) = t.split_once('.')?;
+    let letters = a.chars().take_while(char::is_ascii_alphabetic).count();
+    let digits = |s: &str, most: usize| !s.is_empty() && s.len() <= most && s.chars().all(|c| c.is_ascii_digit());
+    if !(1..=3).contains(&letters) || a.len() <= letters || !digits(a.get(letters..)?, 3) {
+        return None;
     }
+    let (device, points) = match rest.split_once('.') {
+        Some((dv, pts)) => (dv, Some(pts)),
+        None => (rest, None),
+    };
+    if !digits(device, 3) {
+        return None;
+    }
+    // A module's points: `1`, `1/.2`, `1/2`.
+    if let Some(pts) = points
+        && !pts.split('/').all(|p| digits(p.trim_start_matches('.'), 2))
+    {
+        return None;
+    }
+    let up = a.to_ascii_uppercase();
+    Some((up.clone(), format!("{up}.{device}")))
+}
+
+/// Each word of a text and where its middle is (a line of text starts at its insertion point;
+/// each character about 0.6 of its height wide).
+fn word_centres(t: &TextItem) -> Vec<(String, Vec2)> {
+    let w = 0.6 * t.height;
+    let (s, c) = t.rotation.sin_cos();
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let chars: Vec<char> = t.value.chars().take(256).collect();
+    for i in 0..=chars.len() {
+        let space = chars.get(i).is_none_or(|ch| ch.is_whitespace());
+        match (space, start) {
+            (false, None) => start = Some(i),
+            (true, Some(b)) => {
+                let along = w * (b as f64 + (i - b) as f64 / 2.0);
+                let word: String = chars.get(b..i).map(|cs| cs.iter().collect()).unwrap_or_default();
+                out.push((word, Vec2::new(t.at.x + along * c - 0.5 * t.height * s, t.at.y + along * s + 0.5 * t.height * c)));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A device symbol drawn on a page: its middle and half its size across and up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sym {
+    at: Vec2,
+    half: Vec2,
+}
+
+impl Sym {
+    /// Whether a point is in it (a little margin round it).
+    fn holds(&self, p: Vec2) -> bool {
+        (p.x - self.at.x).abs() <= 1.1 * self.half.x && (p.y - self.at.y).abs() <= 1.1 * self.half.y
+    }
+}
+
+/// The device symbols on a page no wider than `max_size`: rings (circles, closed outlines whose
+/// corners all lie about one distance from their middle) and boxes (closed rectangles, as a
+/// polyline or as four lines meeting at their corners: a module, a power supply, a resistor);
+/// symbols about one middle are one (the larger kept).
+fn symbols(d: &Drawing, max_size: f64) -> Vec<Sym> {
+    let mut out: Vec<Sym> = Vec::new();
+    if !(max_size.is_finite() && max_size > 0.0) {
+        return out;
+    }
+    let mut found: Vec<Sym> = Vec::new();
+    // Short straight lines across or up, for the boxes drawn as lines.
+    let tol = 0.03 * max_size;
+    let mut straight: Vec<(Vec2, Vec2)> = Vec::new();
     for e in d.model.iter() {
-        if out.len() >= MAX_TEXTS {
+        if found.len() >= MAX_TEXTS {
             break;
         }
-        let ring = match &e.kind {
-            EntityKind::Circle(c) if c.radius > 0.0 && 2.0 * c.radius <= max_size => Some((c.center.xy(), c.radius)),
-            EntityKind::LwPolyline(p) if p.vertices.len() >= 8 && p.vertices.len() <= 256 => {
-                let n = p.vertices.len() as f64;
-                let sum = p.vertices.iter().fold(Vec2::new(0.0, 0.0), |a, v| a + v.p);
-                let c = Vec2::new(sum.x / n, sum.y / n);
-                let (lo, hi) = p.vertices.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), v| (lo.min(v.p.dist(c)), hi.max(v.p.dist(c))));
-                let closed = p.closed || p.vertices.first().zip(p.vertices.last()).is_some_and(|(a, b)| a.p.dist(b.p) <= 0.05 * hi);
-                (closed && lo > 0.0 && hi <= 1.2 * lo && 2.0 * hi <= max_size).then_some((c, hi))
+        match &e.kind {
+            EntityKind::Circle(c) if c.radius > 0.0 && 2.0 * c.radius <= max_size => {
+                found.push(Sym { at: c.center.xy(), half: Vec2::new(c.radius, c.radius) });
             }
-            _ => None,
-        };
-        let Some((c, r)) = ring else { continue };
-        let cell = |v: f64| (v / max_size).floor() as i64;
-        let (cx, cy) = (cell(c.x), cell(c.y));
-        let near = (cx - 1..=cx + 1)
-            .flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y)))
-            .any(|k| grid.get(&k).is_some_and(|ix| ix.iter().any(|i| out.get(*i).is_some_and(|(o, or): &(Vec2, f64)| o.dist(c) <= 0.3 * or.max(r)))));
-        if !near {
-            grid.entry((cx, cy)).or_default().push(out.len());
-            out.push((c, r));
+            EntityKind::LwPolyline(p) if p.vertices.len() >= 4 && p.vertices.len() <= 256 => {
+                let first_last = p.vertices.first().zip(p.vertices.last()).map(|(a, b)| a.p.dist(b.p));
+                let (lo_x, lo_y, hi_x, hi_y) =
+                    p.vertices.iter().fold((f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |b, v| {
+                        (b.0.min(v.p.x), b.1.min(v.p.y), b.2.max(v.p.x), b.3.max(v.p.y))
+                    });
+                let (w, h) = (hi_x - lo_x, hi_y - lo_y);
+                if !(w > 0.0 && h > 0.0 && w <= max_size && h <= max_size) {
+                    continue;
+                }
+                let closed = p.closed || first_last.is_some_and(|g| g <= 0.05 * w.max(h));
+                if !closed {
+                    continue;
+                }
+                let corners: Vec<Vec2> = {
+                    let mut v: Vec<Vec2> = p.vertices.iter().map(|v| v.p).collect();
+                    if !p.closed && v.len() > 1 {
+                        v.pop();
+                    }
+                    v
+                };
+                // A box: four corners, each on the outline's box, its sides square to the page.
+                let on_box =
+                    |q: &Vec2| ((q.x - lo_x).abs() <= tol || (q.x - hi_x).abs() <= tol) && ((q.y - lo_y).abs() <= tol || (q.y - hi_y).abs() <= tol);
+                let straight_sides = p.vertices.iter().all(|v| v.bulge.abs() < 1e-6);
+                if corners.len() == 4 && straight_sides && corners.iter().all(on_box) {
+                    found.push(Sym { at: Vec2::new((lo_x + hi_x) / 2.0, (lo_y + hi_y) / 2.0), half: Vec2::new(w / 2.0, h / 2.0) });
+                    continue;
+                }
+                if corners.len() < 8 {
+                    continue;
+                }
+                let n = corners.len() as f64;
+                let sum = corners.iter().fold(Vec2::new(0.0, 0.0), |a, v| a + *v);
+                let c = Vec2::new(sum.x / n, sum.y / n);
+                let (lo, hi) = corners.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), v| (lo.min(v.dist(c)), hi.max(v.dist(c))));
+                if lo > 0.0 && hi <= 1.2 * lo {
+                    found.push(Sym { at: c, half: Vec2::new(hi, hi) });
+                }
+            }
+            EntityKind::Line(l) => {
+                let (a, b) = (l.a.xy(), l.b.xy());
+                let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+                if a.dist(b) <= max_size && a.dist(b) > tol && (dx <= tol || dy <= tol) && straight.len() < MAX_TEXTS {
+                    straight.push((a, b));
+                }
+            }
+            _ => {}
         }
     }
-    out.into_iter().map(|(c, _)| c).collect()
+    // The boxes drawn as four lines: a line across, the line across above it as long, and the
+    // two lines up joining their ends.
+    // The lines by their ends (cells two tolerances wide), to find the one joining two points.
+    let end_cell = |p: Vec2| ((p.x / (2.0 * tol)).floor() as i64, (p.y / (2.0 * tol)).floor() as i64);
+    let mut by_end: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for (i, (a, b)) in straight.iter().enumerate() {
+        by_end.entry(end_cell(*a)).or_default().push(i);
+        by_end.entry(end_cell(*b)).or_default().push(i);
+    }
+    let has_line = |p: Vec2, q: Vec2| {
+        let (cx, cy) = end_cell(p);
+        (cx - 1..=cx + 1).flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y))).any(|k| {
+            by_end
+                .get(&k)
+                .into_iter()
+                .flatten()
+                .filter_map(|i| straight.get(*i))
+                .any(|(a, b)| (a.dist(p) <= 1.5 * tol && b.dist(q) <= 1.5 * tol) || (a.dist(q) <= 1.5 * tol && b.dist(p) <= 1.5 * tol))
+        })
+    };
+    let mut grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    let cell_of = |p: Vec2| ((p.x / max_size).floor() as i64, (p.y / max_size).floor() as i64);
+    // Each line by its left (lower) end.
+    let left_end = |a: Vec2, b: Vec2| if (a.x, a.y) <= (b.x, b.y) { a } else { b };
+    for (i, (a, b)) in straight.iter().enumerate() {
+        grid.entry(cell_of(left_end(*a, *b))).or_default().push(i);
+    }
+    for (a, b) in straight.iter().filter(|(a, b)| (b.y - a.y).abs() <= tol) {
+        if found.len() >= MAX_TEXTS {
+            break;
+        }
+        let (l, r) = if a.x <= b.x { (*a, *b) } else { (*b, *a) };
+        let (cx, cy) = cell_of(l);
+        for k in (cx - 1..=cx + 1).flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y))) {
+            for j in grid.get(&k).into_iter().flatten() {
+                let Some((p, q)) = straight.get(*j) else { continue };
+                if (q.y - p.y).abs() > tol {
+                    continue;
+                }
+                let (l2, r2) = if p.x <= q.x { (*p, *q) } else { (*q, *p) };
+                let up = l2.y - l.y;
+                if up > tol && (l2.x - l.x).abs() <= tol && (r2.x - r.x).abs() <= tol && has_line(l, l2) && has_line(r, r2) {
+                    found.push(Sym { at: Vec2::new((l.x + r.x) / 2.0, l.y + up / 2.0), half: Vec2::new((r.x - l.x) / 2.0, up / 2.0) });
+                }
+            }
+        }
+    }
+    // One to a middle: the larger kept (a ring drawn in a box is one symbol).
+    found.sort_by(|a, b| (b.half.x * b.half.y).total_cmp(&(a.half.x * a.half.y)));
+    let mut kept: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for f in found {
+        let (cx, cy) = cell_of(f.at);
+        let dup = (cx - 1..=cx + 1).flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y))).any(|k| {
+            kept.get(&k).is_some_and(|ix| ix.iter().any(|i| out.get(*i).is_some_and(|o: &Sym| o.at.dist(f.at) <= 0.3 * o.half.x.max(o.half.y))))
+        });
+        if !dup {
+            kept.entry((cx, cy)).or_default().push(out.len());
+            out.push(f);
+        }
+    }
+    out
 }
 
 /// The legend row an appliance whose symbol matched none is taken as: the most numerous
@@ -807,10 +1203,31 @@ pub(crate) struct Applied {
     /// The legend's quantity against what was placed or read, where they differ.
     pub quantities: Vec<String>,
     pub by_kind: BTreeMap<String, usize>,
-    /// The design's initiating devices that took a shop drawing's loop address (and its spot),
-    /// and the loop-labelled symbols no design device was near.
+    /// The design's devices that took a shop drawing device's loop address (and its spot), and
+    /// the shop drawing's devices no design device was near (added from it).
     pub addressed: usize,
     pub initiating_unmatched: usize,
+    /// The shop drawing's other devices (Q6691): those that took a design device's place, those
+    /// of them that retyped it (the design read a door holder as a detector), those added; the
+    /// design's fire alarm devices no shop device was near (kept, for review).
+    pub devices_superseded: usize,
+    pub retyped: Vec<String>,
+    pub devices_added: usize,
+    pub design_kept: Vec<String>,
+}
+
+/// How far apart (feet) a shop drawing's equipment (a panel, a power supply) and the design's
+/// of its kind may be and still be one.
+const EQUIP_PAIR_FT: f64 = 30.0;
+
+/// Whether a read device is a fire alarm device a shop drawing's (not an appliance) may take the
+/// place of: a fire alarm plan's mark, or a kind `fire_alarm.design_kinds` lists.
+fn fire_alarm_design(dv: &ReadDevice) -> bool {
+    if notification(dv) || dv.fire_alarm.is_some() {
+        return false;
+    }
+    dv.kind == "fire alarm device"
+        || super::guided::legend_kind(&dv.kind_source).is_some_and(|(k, _)| cadaddy_mepfix::wordrules::words("fire_alarm.design_kinds").contains(&k))
 }
 
 /// Whether a read device is a notification appliance (`devices.legend_kind`): its mark, kind
@@ -895,6 +1312,7 @@ pub(crate) fn apply(shops: &[FaShop], rooms: &[ModelRoom], devices: &mut Vec<Rea
                     row_basis: a.row_basis.clone(),
                     design: String::new(),
                     loop_device: false,
+                    kind: String::new(),
                 };
                 let kind_source = format!(
                     "{} device legend: {}",
@@ -970,61 +1388,25 @@ pub(crate) fn apply(shops: &[FaShop], rooms: &[ModelRoom], devices: &mut Vec<Rea
                 keep
             });
             devices.extend(added);
-            // The design's initiating devices (detectors, pull stations) take the loop address
-            // and spot of the labelled symbol near them.
-            let init: Vec<usize> = devices
-                .iter()
-                .enumerate()
-                .filter(|(_, dv)| dv.level == level && dv.fire_alarm.is_none() && dv.kind == "fire alarm device" && !notification(dv))
-                .map(|(i, _)| i)
-                .collect();
-            let init_at: Vec<Vec2> = init.iter().filter_map(|i| devices.get(*i)).map(|dv| Vec2::new(dv.at[0], dv.at[1])).collect();
-            let shop_init: Vec<Vec2> = plan.initiating.iter().map(|(_, _, p)| fit.apply(*p)).collect();
-            let pairs = super::archauthority::pair(&shop_init, &init_at, INIT_PAIR_FT * upf, |_, _| true);
-            out.initiating_unmatched += plan.initiating.len().saturating_sub(pairs.len());
-            for (i, j) in pairs {
-                let (Some((address, lp, _)), Some(at), Some(dv)) =
-                    (plan.initiating.get(i), shop_init.get(i), init.get(j).and_then(|d| devices.get_mut(*d)))
-                else {
-                    continue;
-                };
-                let was = Vec2::new(dv.at[0], dv.at[1]);
-                let moved = was.dist(*at) / upf;
-                let source = format!("{} ({})", shop.source(plan.page), plan.title);
-                if moved > 0.05 {
-                    dv.drawn_at = Some([was.x, was.y]);
-                    dv.moved = format!("at its symbol {address} on the approved fire alarm shop drawing ({source})");
-                }
-                dv.at = [at.x, at.y];
-                dv.fire_alarm = Some(FireAlarmFacts {
-                    address: address.clone(),
-                    circuit: lp.clone(),
-                    loop_device: true,
-                    source,
-                    design: format!("the design plan's {} at [{:.1}, {:.1}] ft, {moved:.1} ft away", dv.tag, was.x / upf, was.y / upf),
-                    ..Default::default()
-                });
-                out.addressed += 1;
-            }
+            lay_devices(shop, plan, &label, &fit, &level, devices, upf, &mut placed_by_row, &mut out);
         }
         if covered.is_empty() {
             continue;
         }
-        // The legend's quantities against what was placed (its appliances) and read (its other
-        // devices, the design plans' on every level).
+        // The legend's quantities against what its plans placed (every row a device kind,
+        // Q6691); a counted kind its plans draw none of against the design plans' on every level.
         for (i, r) in shop.legend.iter().enumerate() {
             let Some(qty) = r.qty else { continue };
-            if r.appliance().is_some() {
-                let n = placed_by_row.get(&i).copied().unwrap_or(0);
+            let n = placed_by_row.get(&i).copied().unwrap_or(0);
+            let counted = super::guided::legend_kind(&r.description)
+                .map(|k| k.0)
+                .filter(|k| cadaddy_mepfix::wordrules::words("fire_alarm.counted_kinds").contains(k));
+            let Some(kind) = counted.filter(|_| n == 0 && r.appliance().is_none()) else {
                 if n != qty as usize {
                     out.quantities.push(format!("{}: the legend lists {qty}, its plans show {n}", r.description));
                 }
                 continue;
-            }
-            let Some((kind, _)) = super::guided::legend_kind(&r.description) else { continue };
-            if !cadaddy_mepfix::wordrules::words("fire_alarm.counted_kinds").contains(&kind) {
-                continue;
-            }
+            };
             let n = devices
                 .iter()
                 .filter(|dv| {
@@ -1036,8 +1418,249 @@ pub(crate) fn apply(shops: &[FaShop], rooms: &[ModelRoom], devices: &mut Vec<Rea
                 out.quantities.push(format!("{}: the legend lists {qty}, the design plans show {n}", r.description));
             }
         }
+        // The riser's loop addresses against the plans' (they must agree), and the addresses
+        // printed with no symbol by them.
+        let on_plans: BTreeSet<String> =
+            shop.plans.iter().flat_map(|p| p.devices.iter()).filter_map(|d| loop_parts(&d.address).map(|p| p.1)).collect();
+        if !shop.riser_loop.is_empty() {
+            let only_riser: Vec<&String> = shop.riser_loop.iter().filter(|a| !on_plans.contains(*a)).collect();
+            let only_plans: Vec<&String> = on_plans.iter().filter(|a| !shop.riser_loop.contains(*a)).collect();
+            let list = |v: &[&String]| v.iter().take(12).map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+            if !only_riser.is_empty() {
+                out.quantities.push(format!("the riser lists {} loop addresses no plan shows a device at: {}", only_riser.len(), list(&only_riser)));
+            }
+            if !only_plans.is_empty() {
+                out.quantities.push(format!("the plans show {} loop addresses the riser doesn't list: {}", only_plans.len(), list(&only_plans)));
+            }
+        }
+        let unplaced: Vec<String> = shop.plans.iter().flat_map(|p| p.unplaced.iter().map(move |a| format!("{a} (p{})", p.page))).collect();
+        if !unplaced.is_empty() {
+            out.quantities.push(format!(
+                "{} loop addresses are printed with no symbol by them: {}",
+                unplaced.len(),
+                unplaced.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
     }
     out
+}
+
+/// The shop drawing's other devices on a plan laid onto `level` by `fit` (Q6691): each takes the
+/// place of the design's fire alarm device near it (its kind first, then any within a
+/// detector's reach, then equipment of its kind farther off), retyping it when the legend says
+/// it is another device; the rest are added from the shop drawing. Every one carries its address,
+/// its loop (the signalling line circuit its address names), the legend's model, mounting and
+/// height, and the shop drawing as its source.
+#[allow(clippy::too_many_arguments)]
+fn lay_devices(
+    shop: &FaShop,
+    plan: &ShopPlan,
+    label: &str,
+    fit: &Fit,
+    level: &str,
+    devices: &mut Vec<ReadDevice>,
+    upf: f64,
+    placed_by_row: &mut BTreeMap<usize, usize>,
+    out: &mut Applied,
+) {
+    let source = format!("{} ({})", shop.source(plan.page), plan.title);
+    let row_of = |d: &ShopDevice| d.row.and_then(|r| shop.legend.get(r));
+    let shop_at: Vec<Vec2> = plan.devices.iter().map(|d| fit.apply(d.at)).collect();
+    let shop_kinds: Vec<Option<&str>> = plan.devices.iter().map(|d| row_of(d).and_then(LegendRow::kind).map(|k| k.0)).collect();
+    let cands: Vec<usize> = devices.iter().enumerate().filter(|(_, dv)| dv.level == level && fire_alarm_design(dv)).map(|(i, _)| i).collect();
+    let cand_at: Vec<Vec2> = cands.iter().filter_map(|i| devices.get(*i)).map(|dv| Vec2::new(dv.at[0], dv.at[1])).collect();
+    let cand_kind: Vec<Option<&'static str>> = cands
+        .iter()
+        .filter_map(|i| devices.get(*i))
+        .map(|dv| shop_kind(&dv.kind_source).or_else(|| super::guided::legend_kind(&dv.kind_source)).map(|k| k.0))
+        .collect();
+    let cand_tag: Vec<String> = cands.iter().filter_map(|i| devices.get(*i)).map(|dv| dv.tag.trim().to_ascii_uppercase()).collect();
+    // The same device: of one kind as read, or marked with the shop symbol's letters.
+    let same = |i: usize, j: usize| {
+        let kinds = shop_kinds.get(i).copied().flatten().zip(cand_kind.get(j).copied().flatten()).is_some_and(|(a, b)| a == b);
+        let letters =
+            plan.devices.get(i).is_some_and(|d| !d.letters.is_empty() && cand_tag.get(j).is_some_and(|t| t.eq_ignore_ascii_case(&d.letters)));
+        kinds || letters
+    };
+    let equipment = cadaddy_mepfix::wordrules::words("fire_alarm.equipment_kinds");
+    let mut by_shop: BTreeMap<usize, usize> = BTreeMap::new();
+    let passes: [(f64, u8); 4] = [(INIT_PAIR_FT, 0), (PAIR_FT, 0), (INIT_PAIR_FT, 1), (EQUIP_PAIR_FT, 2)];
+    for (reach, how) in passes {
+        let used: BTreeSet<usize> = by_shop.values().copied().collect();
+        let pairs = super::archauthority::pair(&shop_at, &cand_at, reach * upf, |i, j| {
+            !by_shop.contains_key(&i)
+                && !used.contains(&j)
+                && match how {
+                    0 => same(i, j),
+                    1 => true,
+                    _ => same(i, j) && shop_kinds.get(i).copied().flatten().is_some_and(|k| equipment.contains(&k)),
+                }
+        });
+        by_shop.extend(pairs);
+    }
+    let paired: BTreeSet<usize> = by_shop.values().copied().collect();
+    let mut added: Vec<ReadDevice> = Vec::new();
+    for (i, (d, at)) in plan.devices.iter().zip(&shop_at).enumerate() {
+        let row = row_of(d);
+        if let Some(r) = d.row {
+            *placed_by_row.entry(r).or_default() += 1;
+        }
+        let kind = row.and_then(LegendRow::kind);
+        let tag = if !d.letters.is_empty() { d.letters.clone() } else { row.map_or_else(|| ADDRESSABLE.to_string(), LegendRow::mark) };
+        let aff = row.and_then(LegendRow::aff_in);
+        let mount =
+            row.and_then(LegendRow::mount).map(str::to_string).unwrap_or_else(|| if aff.is_some() { "wall".to_string() } else { String::new() });
+        let facts = FireAlarmFacts {
+            address: d.address.clone(),
+            circuit: d.circuit.clone(),
+            loop_device: !d.address.is_empty(),
+            mount,
+            model: row.map(|r| r.model.clone()).unwrap_or_default(),
+            weatherproof: row.is_some_and(LegendRow::outdoor),
+            source: source.clone(),
+            row: row.map(|r| r.description.clone()).unwrap_or_default(),
+            row_basis: d.row_basis.clone(),
+            kind: kind.map(|k| k.0.to_string()).unwrap_or_default(),
+            ..Default::default()
+        };
+        let kind_source = format!(
+            "{} device legend: {}",
+            shop.source(shop.legend_page.unwrap_or(plan.page)),
+            row.map_or("(no legend row: its symbol matched none)", |r| r.description.as_str())
+        );
+        let ifc = kind.map_or("IfcAlarm", |k| k.1);
+        match by_shop.get(&i).and_then(|j| cands.get(*j)).and_then(|c| devices.get_mut(*c)) {
+            Some(dv) => {
+                let was = Vec2::new(dv.at[0], dv.at[1]);
+                let moved = was.dist(*at) / upf;
+                let design_kind = shop_kind(&dv.kind_source).or_else(|| super::guided::legend_kind(&dv.kind_source)).map(|k| k.0);
+                // Retyped: the legend names another device than the design read (a mark the
+                // shop symbol's letters print is the same device).
+                let same_mark = !d.letters.is_empty() && d.letters.eq_ignore_ascii_case(dv.tag.trim());
+                let retype = row.is_some() && kind.map(|k| k.0) != design_kind && !same_mark;
+                let mut facts = facts;
+                facts.design = format!(
+                    "the design plan's {} ({}{}) at [{:.1}, {:.1}] ft, {moved:.1} ft away{}",
+                    dv.tag,
+                    if dv.sheet.is_empty() { "?" } else { &dv.sheet },
+                    if dv.kind_source.is_empty() { String::new() } else { format!("; {}", dv.kind_source) },
+                    was.x / upf,
+                    was.y / upf,
+                    if retype { format!("; the shop drawing's legend says the device there is {}", facts.row) } else { String::new() }
+                );
+                if moved > 0.05 {
+                    dv.drawn_at = Some([was.x, was.y]);
+                    dv.moved = format!(
+                        "at its symbol {} on the approved fire alarm shop drawing ({source})",
+                        if d.address.is_empty() { tag.as_str() } else { d.address.as_str() }
+                    );
+                }
+                if retype {
+                    out.retyped.push(format!("{} → {} ({label})", dv.tag, facts.row));
+                }
+                dv.at = [at.x, at.y];
+                if row.is_some() {
+                    dv.tag = tag.clone();
+                    dv.kind_source = kind_source;
+                    dv.ifc_class = ifc.to_string();
+                    dv.aff_in = if aff.is_some() || retype { aff } else { dv.aff_in };
+                }
+                dv.kind = "fire alarm device".to_string();
+                // Its circuit: the loop its address names, not the design's.
+                if !d.circuit.is_empty() {
+                    dv.circuit = d.circuit.clone();
+                }
+                dv.fire_alarm = Some(facts);
+                out.devices_superseded += 1;
+                if !d.address.is_empty() {
+                    out.addressed += 1;
+                }
+            }
+            None => {
+                added.push(ReadDevice {
+                    tag: tag.clone(),
+                    at: [at.x, at.y],
+                    sheet: shop.source(plan.page),
+                    level: level.to_string(),
+                    circuit: d.circuit.clone(),
+                    kind: "fire alarm device".to_string(),
+                    kind_source,
+                    ifc_class: ifc.to_string(),
+                    aff_in: aff,
+                    fire_alarm: Some(facts),
+                    ..Default::default()
+                });
+                out.devices_added += 1;
+                out.initiating_unmatched += 1;
+            }
+        }
+        *out.by_kind.entry(tag).or_default() += 1;
+    }
+    // The design's fire alarm devices the shop drawing shows nothing near: kept, for review.
+    for (j, c) in cands.iter().enumerate() {
+        if paired.contains(&j) {
+            continue;
+        }
+        if let Some(dv) = devices.get(*c)
+            && out.design_kept.len() < MAX_ROOMS
+        {
+            out.design_kept.push(format!(
+                "the design plan's {} on {} at [{:.1}, {:.1}] ft ({label}: no shop drawing device within {PAIR_FT} ft)",
+                dv.tag,
+                if dv.sheet.is_empty() { "?" } else { &dv.sheet },
+                dv.at[0] / upf,
+                dv.at[1] / upf
+            ));
+        }
+    }
+    devices.extend(added);
+}
+
+/// The fire alarm panels the documents' words placed (`placed`: their tags) go where an
+/// approved shop drawing draws a device of their kind (`fa_device_kind`; Q6691): the one on their
+/// level, else the only one in the building. Their words' place is kept beside; the shop
+/// drawing's device element is the panel, so it goes. Said per panel moved.
+pub(crate) fn panels_to_shop_spots(sp: &mut cadaddy_walk3d::BuildingSpec, placed: &[String]) -> Vec<String> {
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let mut said = Vec::new();
+    let mut gone: BTreeSet<String> = BTreeSet::new();
+    let drawn: Vec<(String, String, String, [f64; 2], String)> = sp
+        .tags
+        .iter()
+        .filter_map(|t| {
+            let kind = t.fields.get("fa_device_kind")?.value.clone();
+            let source = t.fields.get("shop_drawing").map(|f| f.value.clone()).unwrap_or_default();
+            Some((t.id.clone(), kind, t.level.clone(), t.at_ft, source))
+        })
+        .collect();
+    for e in sp.mep.equipment.iter_mut().filter(|e| placed.iter().any(|t| t.eq_ignore_ascii_case(&e.tag))) {
+        let want = if e.kind == "annunciator" { "fa_annunciator" } else { "fire_alarm_panel" };
+        let of_kind: Vec<&(String, String, String, [f64; 2], String)> = drawn.iter().filter(|d| d.1 == want && !gone.contains(&d.0)).collect();
+        let here: Vec<&&(String, String, String, [f64; 2], String)> = of_kind.iter().filter(|d| d.2 == e.level).collect();
+        let pick = match (here.as_slice(), of_kind.as_slice()) {
+            ([one], _) => Some(**one),
+            ([], [one]) => Some(*one),
+            _ => None,
+        };
+        let Some((id, _, level, at, source)) = pick else { continue };
+        let (w, d) = (e.max[0] - e.min[0], e.max[1] - e.min[1]);
+        let was = [(e.min[0] + e.max[0]) / 2.0 / upf, (e.min[1] + e.max[1]) / 2.0 / upf];
+        let c = [at[0] * upf, at[1] * upf];
+        e.min = [c[0] - w / 2.0, c[1] - d / 2.0];
+        e.max = [c[0] + w / 2.0, c[1] + d / 2.0];
+        if let Some(p) = e.properties.get("PLACEMENT").cloned() {
+            e.properties.insert("DESIGN_PLACEMENT".to_string(), format!("{p} at [{:.1}, {:.1}] ft on {}", was[0], was[1], e.level));
+        }
+        e.properties.insert("PLACEMENT".to_string(), format!("drawn: where the approved fire alarm shop drawing draws it ({source})"));
+        e.sources.insert("position".to_string(), source.clone());
+        e.sources.insert("status".to_string(), "drawn".to_string());
+        let moved = ((was[0] - at[0]).powi(2) + (was[1] - at[1]).powi(2)).sqrt();
+        said.push(format!("{} moved {moved:.1} ft to [{:.1}, {:.1}] ft on {level} ({source})", e.tag, at[0], at[1]));
+        e.level = level.clone();
+        gone.insert(id.clone());
+    }
+    sp.tags.retain(|t| !gone.contains(&t.id));
+    said
 }
 
 #[cfg(test)]
@@ -1379,5 +2002,293 @@ mod tests {
         // The number printed twice is no pair; the rest agree.
         assert_eq!(n, 4);
         assert!(rms < 1e-6 && (fit.scale() - 2.0).abs() < 1e-9);
+    }
+
+    /// A closed square symbol as a polyline (`lines`: as four lines) with its letters in it.
+    fn lettered_box(d: &mut Drawing, c: [f64; 2], half: f64, letters: &str, lines: bool) {
+        let corners = [[c[0] - half, c[1] - half], [c[0] + half, c[1] - half], [c[0] + half, c[1] + half], [c[0] - half, c[1] + half]];
+        if lines {
+            for k in 0..4 {
+                line(d, corners[k], corners[(k + 1) % 4]);
+            }
+        } else {
+            push(
+                d,
+                EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                    vertices: corners.iter().map(|p| cadaddy_geom::PolyVertex { p: Vec2::new(p[0], p[1]), ..Default::default() }).collect(),
+                    closed: true,
+                    const_width: 0.0,
+                    elevation: 0.0,
+                    plinegen: false,
+                }),
+            );
+        }
+        lettered(d, c, letters);
+    }
+    /// Letters centred on a point (text height 0.1).
+    fn lettered(d: &mut Drawing, c: [f64; 2], letters: &str) {
+        if !letters.is_empty() {
+            text(d, [c[0] - 0.03 * letters.chars().count() as f64, c[1] - 0.05], 0.1, letters);
+        }
+    }
+
+    /// Q6691's legend: every device of the system, each with its symbol (a lettered box, a
+    /// lettered ring, the strobe's ring with an X).
+    fn system_legend_page() -> Drawing {
+        let mut d = Drawing::new_imperial();
+        let h = 0.1;
+        for (x, w) in [(1.0, "SYMBOL"), (2.0, "QTY"), (3.0, "DESCRIPTION"), (6.0, "MODEL #"), (8.0, "MOUNTING")] {
+            text(&mut d, [x, 20.0], h, w);
+        }
+        let rows: [(&str, &str, &str, &str, &str); 12] = [
+            ("", "2", "ACME CEILING MOUNT STROBE", "ZX-1", "CENTER OF TILE"),
+            ("DM", "2", "ACME DUAL MONITOR MODULE", "ZM-2", "ABOVE CEILING"),
+            ("M", "1", "ACME MONITOR MODULE", "ZM-1", "ABOVE CEILING"),
+            ("R", "2", "ACME RELAY MODULE", "ZR-1", "ABOVE CEILING"),
+            ("MVR", "1", "ACME MULTI-VOLTAGE RELAY MODULE", "ZR-6", "ABOVE CEILING"),
+            ("IM", "1", "ACME ISOLATOR MODULE", "ZI-1", "ABOVE CEILING"),
+            ("RCS", "2", "ACME AREA OF REFUGE CALL STATION", "ZC-1", "48\" AFF"),
+            ("PS1", "1", "ACME REMOTE NAC POWER SUPPLY", "ZP-8", "72\" AFF"),
+            ("EOL", "2", "ACME END OF LINE RESISTOR", "ZE-1", "IN LAST DEVICE"),
+            ("P", "2", "ACME DUAL ACTION PULL STATION", "ZP-1", "48\" AFF"),
+            ("DH", "1", "ACME MAGNETIC DOOR HOLDER", "ZD-1", "WALL 80\" AFF"),
+            ("S", "2", "ACME PHOTOELECTRIC SMOKE DETECTOR", "ZS-1", "CEILING"),
+        ];
+        for (i, (letters, q, desc, model, mount)) in rows.iter().enumerate() {
+            let y = 19.4 - 0.6 * i as f64;
+            text(&mut d, [2.0, y], h, q);
+            text(&mut d, [3.0, y + 0.08], h, desc);
+            text(&mut d, [6.0, y], h, model);
+            text(&mut d, [8.0, y], h, mount);
+            let c = [1.2, y + 0.05];
+            match i {
+                0 => strobe(&mut d, c, 0.12),
+                10 | 11 => {
+                    circle(&mut d, c, 0.14);
+                    lettered(&mut d, c, letters);
+                }
+                _ => lettered_box(&mut d, c, 0.14, letters, true),
+            }
+        }
+        d
+    }
+
+    /// One floor's shop plan: its rooms, its strobe and its devices (letters, the address
+    /// printed beside it, or none, and where), boxes as polylines or as lines.
+    fn system_plan_page(title: &str, rooms: &[&str], strobe_at: (&str, &str), devices: &[(&str, &str, [f64; 2])], lines: bool) -> Drawing {
+        let mut d = Drawing::new_imperial();
+        text(&mut d, [10.0, 22.0], 0.3, title);
+        text(&mut d, [10.0, 21.6], 0.2, "Scale: 1/8\" = 1'");
+        for (a, b) in [([2.0, 4.0], [30.0, 4.0]), ([30.0, 4.0], [30.0, 20.0]), ([30.0, 20.0], [2.0, 20.0]), ([2.0, 20.0], [2.0, 4.0])] {
+            line(&mut d, a, b);
+        }
+        for (i, n) in rooms.iter().enumerate() {
+            text(&mut d, [4.0 + 6.0 * i as f64, 8.0], 0.1, n);
+        }
+        strobe(&mut d, [4.5, 12.0], 0.12);
+        text(&mut d, [4.75, 12.05], 0.1, strobe_at.0);
+        text(&mut d, [4.75, 11.88], 0.1, strobe_at.1);
+        for (letters, address, c) in devices {
+            match *letters {
+                "S" | "DH" => {
+                    circle(&mut d, *c, 0.14);
+                    lettered(&mut d, *c, letters);
+                }
+                // A pull station's letter and address printed as one text, the letter in its box.
+                "P" => {
+                    lettered_box(&mut d, *c, 0.14, "", lines);
+                    text(&mut d, [c[0] - 0.03, c[1] - 0.05], 0.1, &format!("P {address}"));
+                    continue;
+                }
+                _ => lettered_box(&mut d, *c, 0.14, letters, lines),
+            }
+            if !address.is_empty() {
+                text(&mut d, [c[0] + 0.25, c[1] + 0.05], 0.1, address);
+            }
+        }
+        d
+    }
+
+    fn system_shop() -> Vec<(u32, Drawing)> {
+        let first: [(&str, &str, [f64; 2]); 12] = [
+            ("DM", "L1.04.1/.2", [7.0, 12.0]),
+            ("M", "L1.05", [9.0, 12.0]),
+            ("R", "L1.06", [11.0, 12.0]),
+            ("MVR", "L1.07", [13.0, 12.0]),
+            ("IM", "L1.08", [15.0, 12.0]),
+            ("RCS", "L1.09", [17.0, 12.0]),
+            ("PS1", "", [19.0, 12.0]),
+            ("EOL", "", [21.0, 12.0]),
+            ("P", "L1.10", [23.0, 12.0]),
+            ("DH", "", [25.0, 12.0]),
+            ("S", "L1.12", [27.0, 12.0]),
+            ("R", "L1.13", [27.0, 16.0]),
+        ];
+        let second: [(&str, &str, [f64; 2]); 5] = [
+            ("DM", "L2.04.1/.2", [7.0, 12.0]),
+            ("RCS", "L2.06", [17.0, 12.0]),
+            ("EOL", "", [21.0, 12.0]),
+            ("P", "L2.07", [23.0, 12.0]),
+            ("S", "L2.08", [27.0, 12.0]),
+        ];
+        let mut riser = Drawing::new_imperial();
+        let mut y = 18.0;
+        for (addr, cd) in [("BP7.N1.01", "15cd"), ("BP7.N1.02", "15cd")] {
+            text(&mut riser, [3.0, y], 0.1, addr);
+            text(&mut riser, [4.2, y], 0.1, cd);
+            y -= 0.4;
+        }
+        for (_, addr, _) in first.iter().chain(second.iter()).filter(|d| !d.1.is_empty()) {
+            text(&mut riser, [3.0, y], 0.1, addr);
+            y -= 0.4;
+        }
+        line(&mut riser, [0.0, 0.0], [20.0, 0.0]);
+        line(&mut riser, [20.0, 0.0], [20.0, 20.0]);
+        vec![
+            (2, system_legend_page()),
+            (4, system_plan_page("1st Fl. FA Plan", &["R-11", "R-12", "R-13", "R-14"], ("BP7.N1.01", "15cd"), &first, false)),
+            (5, system_plan_page("2nd Fl. FA Plan", &["R-21", "R-22", "R-23", "R-24"], ("BP7.N1.02", "15cd"), &second, true)),
+            (6, riser),
+        ]
+    }
+
+    /// Q6691, the finding's case: a two-floor shop drawing whose legend lists modules, relays, an
+    /// isolator, refuge call stations, a power supply, end-of-line resistors, pull stations, a
+    /// door holder and detectors beside its strobes. Before the fix only the strobes were placed.
+    /// Every legend row is placed as many times as its quantity, each at its symbol (not its
+    /// text), with the legend's model and mounting height and its loop from its address; the
+    /// design's detector drawn where the shop drawing shows a door holder is retyped.
+    #[test]
+    fn every_legend_device_of_the_shop_drawing_is_placed_with_its_address_loop_model_and_height() {
+        let shop = read_pages("Sample FA Shop.pdf", &system_shop()).unwrap_or_else(|| panic!("a shop drawing"));
+        let to_model = |p: [f64; 2]| Vec2::new(96.0 * p[0], 96.0 * p[1]);
+        let rooms: Vec<ModelRoom> = ["R-11", "R-12", "R-13", "R-14", "R-21", "R-22", "R-23", "R-24"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ModelRoom {
+                number: n.to_string(),
+                level: if i < 4 { "Level 1".into() } else { "Level 2".into() },
+                at: to_model([4.09 + 6.0 * (i % 4) as f64, 8.05]),
+            })
+            .collect();
+        let design = |tag: &str, p: Vec2, h: &str, src: &str| ReadDevice {
+            tag: tag.into(),
+            at: [p.x, p.y],
+            sheet: "E-901".into(),
+            level: "Level 1".into(),
+            handle: h.into(),
+            kind: "fire alarm device".into(),
+            kind_source: src.into(),
+            circuit: "E-1".into(),
+            ..Default::default()
+        };
+        let mut devices = vec![
+            // The design plan read the door holder's symbol as a detector, 2 ft off.
+            design("SD", to_model([25.0, 12.0]) + Vec2::new(24.0, 0.0), "X1", ""),
+            // The design's pull station 3 ft from the shop drawing's.
+            design("P", to_model([23.0, 12.0]) + Vec2::new(0.0, 36.0), "X2", "E-901 legend: MANUAL PULL STATION"),
+        ];
+        let done = apply(std::slice::from_ref(&shop), &rooms, &mut devices, 12.0);
+        eprintln!(
+            "read: {} plans, {} appliances, {} other devices; placed with shop facts: {}",
+            shop.plans.len(),
+            shop.appliances(),
+            shop.plans.iter().map(|p| p.devices.len()).sum::<usize>(),
+            devices.iter().filter(|d| d.fire_alarm.is_some()).count()
+        );
+        let mut by_row: BTreeMap<String, usize> = BTreeMap::new();
+        for d in &devices {
+            if let Some(f) = &d.fire_alarm {
+                *by_row.entry(f.row.clone()).or_default() += 1;
+            }
+        }
+        let want: BTreeMap<String, usize> = shop.legend.iter().filter_map(|r| r.qty.map(|q| (r.description.clone(), q as usize))).collect();
+        assert_eq!(want.len(), 12, "{:#?}", shop.legend);
+        assert_eq!(by_row, want, "per legend row: placed = the legend's quantity; {done:#?}");
+        assert!(done.quantities.is_empty(), "the legend, the plans and the riser agree: {:?}", done.quantities);
+        let by_address = |a: &str| {
+            devices.iter().find(|d| d.fire_alarm.as_ref().is_some_and(|f| f.address == a)).unwrap_or_else(|| panic!("{a} placed: {devices:#?}"))
+        };
+        // Within half a foot: the plan lies on the model by its room numbers.
+        let near = |d: &ReadDevice, p: [f64; 2]| Vec2::new(d.at[0], d.at[1]).dist(to_model(p)) < 6.0;
+        // The dual monitor module: at its box, its two points' address, its loop, the legend's model.
+        let dm = by_address("L1.04.1/.2");
+        assert!(near(dm, [7.0, 12.0]), "{dm:?}");
+        let f = dm.fire_alarm.as_ref().unwrap_or_else(|| panic!("facts"));
+        assert_eq!((f.circuit.as_str(), dm.circuit.as_str(), f.model.as_str(), dm.level.as_str()), ("L1", "L1", "ZM-2", "Level 1"));
+        // The pull station: the design's took the shop drawing's place, at its box (not the
+        // middle of its "P L1.10" text), its loop from its address (not the design's circuit),
+        // 48" from the legend.
+        let p = devices.iter().find(|d| d.handle == "X2").unwrap_or_else(|| panic!("X2 kept"));
+        assert_eq!(p.fire_alarm.as_ref().map(|f| f.address.as_str()), Some("L1.10"));
+        assert!(near(p, [23.0, 12.0]), "at its symbol: {p:?}");
+        assert_eq!((p.circuit.as_str(), p.aff_in), ("L1", Some(48.0)));
+        // The refuge call station's mounting height and model; the second floor's loop.
+        let rcs = by_address("L2.06");
+        assert_eq!((rcs.level.as_str(), rcs.circuit.as_str(), rcs.aff_in), ("Level 2", "L2", Some(48.0)));
+        assert_eq!(rcs.fire_alarm.as_ref().map(|f| f.model.as_str()), Some("ZC-1"));
+        // The detector the design drew where the shop drawing shows a door holder is the door holder.
+        let dh = devices.iter().find(|d| d.handle == "X1").unwrap_or_else(|| panic!("X1 kept"));
+        assert!(near(dh, [25.0, 12.0]), "{dh:?}");
+        assert_eq!(dh.fire_alarm.as_ref().map(|f| f.row.as_str()), Some("ACME MAGNETIC DOOR HOLDER"));
+        assert_ne!(dh.tag, "SD");
+        // Devices with no address (the power supply, the resistors) at their symbols too.
+        let ps = devices
+            .iter()
+            .find(|d| d.fire_alarm.as_ref().is_some_and(|f| f.row == "ACME REMOTE NAC POWER SUPPLY"))
+            .unwrap_or_else(|| panic!("the power supply"));
+        assert!(near(ps, [19.0, 12.0]) && ps.aff_in == Some(72.0), "{ps:?}");
+    }
+
+    #[test]
+    fn a_loop_address_names_its_loop_and_device_with_a_modules_points() {
+        assert_eq!(loop_parts("L1.04"), Some(("L1".to_string(), "L1.04".to_string())));
+        assert_eq!(loop_parts("L2.04.1/.2"), Some(("L2".to_string(), "L2.04".to_string())));
+        assert_eq!(loop_parts("l3.117.2,"), Some(("L3".to_string(), "L3.117".to_string())));
+        assert_eq!(loop_parts("SLC2.15"), Some(("SLC2".to_string(), "SLC2.15".to_string())));
+        for no in ["BP7.N1.03", "1.04", "L.04", "L1.04.x", "L1.0456", "R-11"] {
+            assert_eq!(loop_parts(no), None, "{no}");
+        }
+        assert!(address_of("L1.04.1").is_none(), "a module's point is no appliance address");
+    }
+
+    /// A panel the documents' words put along a wall of its room goes where the shop drawing
+    /// draws it; its words' place kept beside; the shop drawing's device is the panel.
+    #[test]
+    fn a_panel_the_shop_drawing_draws_stands_where_it_draws_it() {
+        let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+        let mut props = BTreeMap::new();
+        props.insert("PLACEMENT".to_string(), "proposed: along a wall of room R-11".to_string());
+        sp.mep.equipment.push(cadaddy_walk3d::MepEquipment {
+            tag: "FP-1".into(),
+            kind: "fire alarm panel".into(),
+            level: "Level 1".into(),
+            min: [0.0, 0.0],
+            max: [24.0, 6.0],
+            properties: props,
+            ..Default::default()
+        });
+        let mut drawn = cadaddy_walk3d::tags::ElementTag {
+            id: "device:Level 1:20.0,10.0".into(),
+            kind: "fire_alarm_device".into(),
+            level: "Level 1".into(),
+            at_ft: [20.0, 10.0],
+            ..Default::default()
+        };
+        drawn.set("fa_device_kind", "fire_alarm_panel", "submittal");
+        drawn.set("shop_drawing", "Sample FA Shop.pdf p4 (1st Fl. FA Plan)", "submittal");
+        let other = cadaddy_walk3d::tags::ElementTag { id: "device:Level 1:5.0,5.0".into(), level: "Level 1".into(), ..Default::default() };
+        sp.tags = vec![drawn, other];
+        let said = panels_to_shop_spots(&mut sp, &["FP-1".to_string()]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        let e = sp.mep.equipment.first().unwrap_or_else(|| panic!("the panel"));
+        assert_eq!((e.min, e.max), ([228.0, 117.0], [252.0, 123.0]));
+        assert!(e.properties.get("PLACEMENT").is_some_and(|p| p.starts_with("drawn")), "{:?}", e.properties);
+        assert!(e.properties.get("DESIGN_PLACEMENT").is_some_and(|p| p.contains("R-11") && p.contains("[1.0, 0.2]")), "{:?}", e.properties);
+        assert_eq!(sp.tags.len(), 1, "the shop drawing's device is the panel");
+        // A panel no shop drawing draws stays.
+        let mut sp2 = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+        sp2.mep.equipment.push(cadaddy_walk3d::MepEquipment { tag: "FP-1".into(), kind: "fire alarm panel".into(), ..Default::default() });
+        assert!(panels_to_shop_spots(&mut sp2, &["FP-1".to_string()]).is_empty());
     }
 }

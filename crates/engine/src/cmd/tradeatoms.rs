@@ -56,6 +56,8 @@ use crate::{Result, Session};
 
 mod docs;
 mod floors;
+pub(crate) use floors::roof_spans;
+mod layout;
 mod openings;
 mod rooms;
 mod walls;

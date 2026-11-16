@@ -2874,13 +2874,14 @@ pub(crate) fn mesh_pieces(m: &cadaddy_doc::Mesh) -> Vec<(Vec<Vec2>, [f64; 2])> {
 /// a door's head is a piece from the head up).
 pub(crate) type WallPiece = (Option<String>, Handle, Vec<Vec2>, [f64; 2]);
 
-/// A wall face a device goes on: the wall, the point on its face, the face's direction and its
-/// outward normal (toward the room).
+/// A wall face a device goes on: the wall, the point on its face, the face's direction, its
+/// outward normal (toward the room) and the wall's thickness behind it (drawing units).
 pub(crate) struct WallFace {
     pub(crate) wall: Handle,
     pub(crate) at: Vec2,
     pub(crate) along: Vec2,
     pub(crate) out: Vec2,
+    pub(crate) thick: f64,
 }
 
 /// The face of `level`'s nearest wall within `reach` of `p`: one of each footprint's long sides
@@ -2910,7 +2911,9 @@ pub(crate) fn wall_face(walls: &[WallPiece], level: &str, p: Vec2, reach: f64, z
             }
             // Outward: right of the edge on a counter-clockwise outline.
             let out = if ccw { Vec2::new(u.y, -u.x) } else { Vec2::new(-u.y, u.x) };
-            best = Some((dd, WallFace { wall: *h, at: q, along: u, out }));
+            // Its thickness: how far the outline reaches behind the face.
+            let thick = poly.iter().map(|v| -((*v - *a).x * out.x + (*v - *a).y * out.y)).fold(0.0, f64::max);
+            best = Some((dd, WallFace { wall: *h, at: q, along: u, out, thick }));
         }
     }
     best.map(|(_, f)| f)
@@ -3544,6 +3547,11 @@ fn put(store: &mut Props, key: &str, prop: Prop, filled: &mut BTreeMap<String, u
             return;
         }
         if old.has_value() && !old.source.kind.is_assumed() && prop.source.kind.is_assumed() {
+            return;
+        }
+        // A value the build corrected for the field stays installed: the documents' value is
+        // its design value, kept beside it (Q6560: a recessed panel its wall can't hold).
+        if store.get(&format!("{}{key}", super::provenance::CORRECTION_PREFIX)).is_some_and(Prop::has_value) {
             return;
         }
     }
@@ -5423,6 +5431,29 @@ fn run_fill(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6560: a fill never takes back a value the build corrected for the field (a recessed
+    /// panel's mounting moved to the face): the schedule's value is its design value already.
+    #[test]
+    fn a_fill_keeps_a_value_corrected_for_the_field() {
+        let mut store = Props::default();
+        store.set("MOUNTING", Prop::new("recessed", Source::of(SourceKind::Print)));
+        let c = super::super::provenance::Correction {
+            key: "MOUNTING".into(),
+            design: "recessed".into(),
+            corrected: "surface".into(),
+            reason: "the wall can't hold it".into(),
+            rule: "E-RECESS-CAVITY".into(),
+        };
+        assert!(super::super::provenance::correct(&mut store, &c, Source::of(SourceKind::Print)));
+        let mut filled = BTreeMap::new();
+        put(&mut store, "mounting", Prop::new("flush", Source::from_doc(SourceKind::Schedule, "a panel schedule")), &mut filled);
+        assert_eq!(store.get("mounting").map(Prop::text).as_deref(), Some("surface"));
+        assert!(filled.is_empty());
+        // An uncorrected value takes the schedule's.
+        put(&mut store, "enclosure", Prop::new("NEMA 1", Source::from_doc(SourceKind::Schedule, "a panel schedule")), &mut filled);
+        assert_eq!(store.get("enclosure").map(Prop::text).as_deref(), Some("NEMA 1"));
+    }
 
     /// Q6321: the circuit an equipment record names, in each form a build writes it; a record
     /// naming none (an RFI, not named) gives none.

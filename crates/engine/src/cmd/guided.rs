@@ -11397,20 +11397,40 @@ fn fa_shop_step(s: &Session, job: &mut GuidedJob, devices: &mut Vec<super::reade
         fate(job, h, MarkFate::left_out("fire alarm device", super::inventory::NOT_BUILT, why));
     }
     progress_line(&format!(
-        "  fire alarm shop drawings {:?}: {} appliances read; plans laid on {:?}; not laid {:?}; {} design devices superseded, {} added, {} design devices left out for review; by kind {:?}; initiating devices given their loop address {} ({} loop-labelled symbols with no design device near); legend quantities off {:?} ({:.1} s)",
+        "  fire alarm shop drawings {:?}: {} appliances and {} other devices read; plans laid on {:?}; not laid {:?}; appliances: {} design devices superseded, {} added, {} design devices left out for review; other devices: {} took a design device's place ({} of them given their loop address, {} retyped {:?}), {} added from the shop drawings, {} design fire alarm devices with no shop device near kept; by kind {:?}; legend, riser and plans differ {:?} ({:.1} s)",
         done.docs,
         shops.iter().map(super::fashop::FaShop::appliances).sum::<usize>(),
+        shops.iter().map(super::fashop::FaShop::devices).sum::<usize>(),
         done.plans,
         done.not_fit,
         done.superseded,
         done.added,
         done.left_out.len(),
-        done.by_kind,
+        done.devices_superseded,
         done.addressed,
-        done.initiating_unmatched,
+        done.retyped.len(),
+        done.retyped.iter().take(12).collect::<Vec<_>>(),
+        done.devices_added,
+        done.design_kept.len(),
+        done.by_kind,
         done.quantities,
         clock.elapsed().as_secs_f64()
     ));
+    if !done.design_kept.is_empty() {
+        job.add_finding(
+            StageName::BimBuild,
+            "Design fire alarm devices the shop drawings don't show",
+            &format!(
+                "{} fire alarm devices on the design plans have no device near them on the approved fire alarm shop drawings laid onto their levels: kept as the design draws them, to be reviewed ({})",
+                done.design_kept.len(),
+                done.design_kept.iter().take(12).cloned().collect::<Vec<_>>().join("; ")
+            ),
+            1,
+            vec!["Confirm with the fire alarm contractor whether these devices are in the system".into()],
+            None,
+            false,
+        );
+    }
     if !done.left_out.is_empty() {
         job.add_finding(
             StageName::BimBuild,
@@ -11444,7 +11464,7 @@ fn fa_shop_step(s: &Session, job: &mut GuidedJob, devices: &mut Vec<super::reade
         job.add_finding(
             StageName::BimBuild,
             "Fire alarm legend quantities differ",
-            &format!("the shop drawings' device legend against what the plans show: {}", done.quantities.join("; ")),
+            &format!("the shop drawings' device legend and riser against what the plans show: {}", done.quantities.join("; ")),
             1,
             vec!["Ask the fire alarm contractor which count is right".into()],
             None,
@@ -11782,6 +11802,11 @@ fn fa_panels_step(s: &mut Session, job: &mut GuidedJob, docs: &[super::scope::Do
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return };
     let rooms = s.doc().map(super::scope::room_boxes).unwrap_or_default();
     let (placed, not) = super::scope::place_panels(&mut sp, &places, &rooms);
+    // A panel an approved fire alarm shop drawing draws stands where it draws it (Q6691).
+    let drawn = super::fashop::panels_to_shop_spots(&mut sp, &placed);
+    if !drawn.is_empty() {
+        progress_line(&format!("  fire alarm panels where the shop drawings draw them: {}", drawn.join("; ")));
+    }
     let Ok(d) = s.doc_mut() else { return };
     d.building_spec = Some(sp.to_json()).into();
     // A panel the fire alarm wiring placed by rule at the build goes for the documents' (Q6503).
@@ -28360,6 +28385,7 @@ fn panels_onto_clear_faces(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::Bu
         return Vec::new();
     }
     let pieces = super::propfill::wall_footprints_on_plans(d);
+    let cav = super::recess::Cavities::of(d, sp);
     let doors = built_doors(d, upf);
     let levels: Vec<(String, f64)> = sp.levels.iter().map(|l| (l.name.clone(), l.elevation_ft)).collect();
     // Every box, its sides, for what stands in front of a panel: a panel as the build will set it.
@@ -28369,7 +28395,7 @@ fn panels_onto_clear_faces(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::Bu
         .iter()
         .map(|e| {
             let floor = levels.iter().find(|(n, _)| n.eq_ignore_ascii_case(&e.level)).map_or(0.0, |(_, f)| *f) * upf;
-            let (lo, hi) = super::validate_gear::as_the_build_sets_it(e, &pieces, floor, upf);
+            let (lo, hi) = super::validate_gear::as_the_build_sets_it(e, &pieces, floor, upf, &cav);
             (e.tag.clone(), e.level.to_ascii_lowercase(), lo, hi, [e.bottom_ft * 12.0, (e.bottom_ft + e.height_ft) * 12.0])
         })
         .collect();
@@ -33308,6 +33334,44 @@ fn roof_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
     };
     let mut out = Vec::new();
     let mut general_deck: Option<Option<(f64, String)>> = None;
+    // The truss layout among the submittals (Q6690): the trusses it draws frame the main roof
+    // (the lowest roof level), not a spacing across it. Several files are one layout.
+    let main_roof = roofs
+        .iter()
+        .min_by(|a, b| {
+            let el = |n: &str| sp.level(n).map_or(f64::INFINITY, |l| l.elevation_ft);
+            el(a).total_cmp(&el(b))
+        })
+        .cloned();
+    let truss_layout = {
+        let (layouts, unread) = super::trusslayout::read_files(&job.submittals);
+        for (f, e) in unread.iter().take(20) {
+            progress_line(&format!("  truss layout: {f} not read: {e}"));
+        }
+        let mut all: Option<cadaddy_walk3d::TrussLayout> = None;
+        for l in layouts {
+            progress_line(&format!(
+                "  truss layout {}: {} plan page(s), {} drawn trusses, {} designs",
+                l.doc,
+                l.pages.len(),
+                l.pages.iter().map(|p| p.trusses.len()).sum::<usize>(),
+                l.designs.len()
+            ));
+            match all.as_mut() {
+                None => all = Some(l),
+                Some(a) => {
+                    a.doc = format!("{}; {}", a.doc, l.doc).chars().take(400).collect();
+                    a.pages.extend(l.pages);
+                    for d in l.designs {
+                        if !a.designs.iter().any(|x| x.label.eq_ignore_ascii_case(&d.label)) {
+                            a.designs.push(d);
+                        }
+                    }
+                }
+            }
+        }
+        all
+    };
     for roof in &roofs {
         let of_level =
             |r: &SheetRegion| std::iter::once(&r.level).chain(r.levels.iter()).any(|l| !l.is_empty() && level_name(l).eq_ignore_ascii_case(roof));
@@ -33320,6 +33384,31 @@ fn roof_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
             }
         }
         let mut framing = super::exterior::read_framing(s.doc()?, &regions, roof);
+        if let Some(layout) = truss_layout.clone().filter(|_| main_roof.as_ref() == Some(roof)) {
+            match framing.as_mut() {
+                Some(f) => f.layout = Some(layout),
+                None => {
+                    // No note names the framing: the layout's trusses, as deep as its tallest
+                    // design (else the rule's usual), at the rule's spacing for what it doesn't draw.
+                    let rule = super::exterior::framing_rule();
+                    let tallest = layout.designs.iter().filter_map(|d| d.height_in).fold(None, |m: Option<f64>, h| Some(m.map_or(h, |m| m.max(h))));
+                    let st = |read: bool| Some(if read { cadaddy_walk3d::ValueStatus::Read } else { cadaddy_walk3d::ValueStatus::Default });
+                    framing = Some(cadaddy_walk3d::RoofFraming {
+                        level: roof.clone(),
+                        member: "truss".into(),
+                        spacing_in: rule.spacing_in,
+                        depth_in: tallest.unwrap_or(rule.depth_in),
+                        spacing_status: st(false),
+                        depth_status: st(tallest.is_some()),
+                        bearing_ft: None,
+                        deck_in: None,
+                        deck_status: None,
+                        source: format!("truss layout {}", layout.doc.chars().take(120).collect::<String>()),
+                        layout: Some(layout),
+                    });
+                }
+            }
+        }
         if let Some(f) = framing.as_mut() {
             // No deck on its own sheets: the structural general notes' roof deck, read once.
             if f.deck_status != Some(cadaddy_walk3d::ValueStatus::Read) {
