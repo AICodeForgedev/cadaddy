@@ -9106,6 +9106,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     let symbol_report: Value;
     // The objects the architect draws, completed by the electrical sheets (Q6612).
     let mut architect_report = Value::Null;
+    let mut exclusions_report = Value::Null;
     {
         let symbols_clock = web_time::Instant::now();
         let lib = super::symtable::library(None);
@@ -10004,6 +10005,15 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             }
             Err(e) => json!({"error": e.to_string()}),
         };
+        // A keynote that forbids a kind of device in its area (`… OCCUPANCY SENSORS ONLY, NO
+        // MANUAL CONTROL`): no device of that kind is built there, whatever proposed it (Q6720).
+        {
+            let e_pages = discipline_pages_upto(s.doc()?, job, "E", MAX_EXCLUSION_PAGES);
+            let rooms = job_rooms(job);
+            let place = |at: [f64; 2], level: &str| placer.as_deref().and_then(|sim| sim(at, level)).map(|m| m.apply(at));
+            let ex = keynote_exclusions(&e_pages, job, &rooms, &place, &mut devices);
+            exclusions_report = exclusions_record(job, &ex);
+        }
         let placed_now = super::readers::place_devices(s, &devices, "guided job");
         // A unit whose receptacle its keynote puts in its sub-base sits on that sub-base.
         if placed_now.is_ok()
@@ -10575,6 +10585,9 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     }
     result["symbol_table"] = symbol_report;
     result["architect_objects"] = architect_report;
+    if !exclusions_report.is_null() {
+        result["keynote_exclusions"] = exclusions_report;
+    }
     // The circuits stay in the spec after the build's own steps.
     if !circuits.is_empty()
         && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
@@ -18570,6 +18583,269 @@ fn keynoted_devices(
         }
     }
     by
+}
+
+/// Most electrical sheets read for keynotes that forbid a kind of device, and such notes kept
+/// (hostile sets).
+const MAX_EXCLUSION_PAGES: usize = 400;
+const MAX_EXCLUSION_NOTES: usize = 200;
+
+/// What [`keynote_exclusions`] did: each forbidding note read (its sheet, what it forbids, its
+/// rooms), the devices it left out, and the notes no room was found for or a limit keeps off
+/// their whole area.
+#[derive(Debug, Default)]
+struct Exclusions {
+    notes: Vec<Value>,
+    /// Each device left out: the device, the note (cited), its room, whether an electrical plan
+    /// draws it as its own symbol there (a conflict of the documents), and what made it.
+    removed: Vec<(super::readers::ReadDevice, String, String, bool, String)>,
+    limited: Vec<String>,
+    no_area: Vec<String>,
+}
+
+/// What made a device (its sheet's discipline `electrical` or not), and whether an electrical
+/// plan draws it as its own symbol where it is: not made by a check or copied from another room or
+/// floor, not read off another trade's sheet, and not made from lettering alone (a label with no
+/// symbol at its spot).
+fn device_source(dv: &super::readers::ReadDevice, electrical: bool) -> (bool, String) {
+    let symbol = dv.label_at.is_none() || matches!(super::labelspot::Spot::key_of_basis(&dv.spot), "leader" | "symbol" | "linework");
+    if !dv.made.is_empty() {
+        (false, format!("{} from {}", dv.made, dv.sheet))
+    } else if !dv.derived.is_empty() {
+        (false, format!("copied ({})", dv.derived.chars().take(120).collect::<String>()))
+    } else if !dv.template.is_empty() {
+        (false, format!("a copy of {}", dv.template))
+    } else if !dv.connection.is_empty() {
+        (false, format!("made from what {} draws ({})", dv.sheet, dv.connection.chars().take(120).collect::<String>()))
+    } else if !electrical {
+        (false, format!("read off {}, no electrical sheet", dv.sheet))
+    } else if !symbol {
+        (false, format!("made from its lettering on {} ({})", dv.sheet, dv.spot))
+    } else {
+        (true, format!("drawn on {}", dv.sheet))
+    }
+}
+
+/// The keynotes that forbid a kind of device in their area ([`super::keynotes::device_exclusions`]:
+/// `CORRIDOR LIGHTING CONTROLLED BY OCCUPANCY SENSORS ONLY, NO MANUAL CONTROL`), applied to the
+/// devices on the plans before they are built (Q6720): every device of a kind a note forbids in a
+/// room of its area is left out, whatever proposed it (another trade's sheet, lettering, a
+/// typical room's copy, a rule). A note's area: the rooms of its sheet's levels (its regions',
+/// and the levels of the devices read off it) whose names hold a word of the note, else the rooms
+/// its markers stand in (each marker put on its level's plan by `place`). `rooms` and the
+/// devices are on the levels' plans already. A note limited to part of its area (`NO RECEPTACLE
+/// WITHIN 3 FT OF RACKS`) leaves its devices, listed.
+fn keynote_exclusions(
+    pages: &[(String, cadaddy_doc::Drawing)],
+    job: &GuidedJob,
+    rooms: &[JobRoom],
+    place: &dyn Fn([f64; 2], &str) -> Option<[f64; 2]>,
+    devices: &mut Vec<super::readers::ReadDevice>,
+) -> Exclusions {
+    use super::keynotes;
+    use cadaddy_geom::Vec2;
+    let mut out = Exclusions::default();
+    // Each note's area: the note (cited), what it forbids, its rooms (indices into `rooms`).
+    let mut areas: Vec<(String, keynotes::Exclusion, Vec<usize>)> = Vec::new();
+    for (number, sub) in pages.iter().take(MAX_EXCLUSION_PAGES) {
+        let texts = cadaddy_mepfix::sheet_facts::texts(sub);
+        let lists_k = keynotes::lists(&texts);
+        let forbidding: Vec<(usize, &keynotes::Note, Vec<keynotes::Exclusion>)> = lists_k
+            .iter()
+            .enumerate()
+            .flat_map(|(li, l)| l.notes.iter().map(move |n| (li, n)))
+            .map(|(li, n)| (li, n, keynotes::device_exclusions(&n.text)))
+            .filter(|(_, _, x)| !x.is_empty())
+            .collect();
+        if forbidding.is_empty() {
+            continue;
+        }
+        let key = sheet_key(number);
+        // The sheet's levels: its regions', and those of the devices read off it.
+        let mut levels: BTreeSet<String> = BTreeSet::new();
+        for r in job.sheet_regions.iter().filter(|r| sheet_key(&r.number) == key) {
+            levels.extend(std::iter::once(&r.level).chain(r.levels.iter()).filter(|l| !l.trim().is_empty()).cloned());
+        }
+        levels.extend(devices.iter().filter(|dv| !dv.level.is_empty() && sheet_key(&dv.sheet) == key).map(|dv| dv.level.clone()));
+        let (segs, boxes, rounds) = keynote_marker_shapes(sub, &texts);
+        let mut markers: BTreeMap<usize, Vec<(String, [f64; 2])>> = BTreeMap::new();
+        for (li, n, found) in forbidding {
+            let cite = format!("{number} keynote {}: {}", n.number, n.text.chars().take(KEYNOTE_TEXT_CHARS).collect::<String>());
+            for x in found {
+                if areas.len() + out.limited.len() + out.no_area.len() >= MAX_EXCLUSION_NOTES {
+                    break;
+                }
+                if let Some(w) = &x.limited_by {
+                    out.notes.push(json!({"keynote": cite, "forbids": x.say, "limited_by": w}));
+                    out.limited.push(format!("{cite} (`{}` limited by `{w}`)", x.phrase));
+                    continue;
+                }
+                // The rooms its words name, on its sheet's levels.
+                let mine: Vec<usize> =
+                    (0..rooms.len()).filter(|i| rooms.get(*i).is_some_and(|r| levels.iter().any(|l| same_storey(l, &r.1)))).collect();
+                let names: Vec<&str> = mine.iter().filter_map(|i| rooms.get(*i)).map(|r| r.0.as_str()).collect();
+                let named: Vec<usize> = x
+                    .room_phrases
+                    .iter()
+                    .flat_map(|ph| keynotes::rooms_named(ph, &names))
+                    .filter_map(|j| mine.get(j).copied())
+                    .collect::<BTreeSet<usize>>()
+                    .into_iter()
+                    .collect();
+                let (area, by) = if named.is_empty() {
+                    let at_markers: BTreeSet<usize> = markers
+                        .entry(li)
+                        .or_insert_with(|| keynotes::owned_tags(&texts, &segs, &boxes, &rounds, &lists_k, li))
+                        .iter()
+                        .filter(|(num, _)| *num == n.number)
+                        .filter_map(|(_, at)| {
+                            let level = job.level_at(*at)?.level.clone();
+                            let p = place(*at, &level)?;
+                            rooms.iter().position(|r| same_storey(&r.1, &level) && cadaddy_geom::point_in_polygon(&r.2, Vec2::new(p[0], p[1])))
+                        })
+                        .collect();
+                    (at_markers.into_iter().collect::<Vec<_>>(), "its markers")
+                } else {
+                    (named, "the rooms its words name")
+                };
+                let names: Vec<String> = area.iter().filter_map(|i| rooms.get(*i)).map(|r| format!("{} {} ({})", r.0, r.3, r.1)).collect();
+                out.notes.push(json!({"keynote": cite, "forbids": x.say, "phrase": x.phrase, "rooms": names, "rooms_by": by, "levels": levels}));
+                if area.is_empty() {
+                    out.no_area.push(cite.clone());
+                    continue;
+                }
+                areas.push((cite.clone(), x, area));
+            }
+        }
+    }
+    if areas.is_empty() {
+        return out;
+    }
+    let mut kept = Vec::with_capacity(devices.len());
+    for dv in devices.drain(..) {
+        let kind = read_kind(&dv);
+        let p = Vec2::new(dv.at[0], dv.at[1]);
+        let hit = areas.iter().filter(|(_, x, _)| x.forbids(&kind)).find_map(|(cite, _, area)| {
+            area.iter()
+                .filter_map(|i| rooms.get(*i))
+                .find(|r| same_storey(&r.1, &dv.level) && cadaddy_geom::point_in_polygon(&r.2, p))
+                .map(|r| (cite.clone(), format!("{} {}", r.0, r.3).trim().to_string()))
+        });
+        match hit {
+            Some((cite, room)) => {
+                let key = sheet_key(&dv.sheet);
+                let electrical = job
+                    .sheet_regions
+                    .iter()
+                    .find(|r| sheet_key(&r.number) == key)
+                    .map_or_else(|| key.starts_with('E'), |r| r.discipline.eq_ignore_ascii_case("E"));
+                let (drawn, src) = device_source(&dv, electrical);
+                out.removed.push((dv, cite, room, drawn, src));
+            }
+            None => kept.push(dv),
+        }
+    }
+    *devices = kept;
+    out
+}
+
+/// Most devices a keynote left out listed in the job's findings and report.
+const EXCLUDED_LISTED: usize = 40;
+
+/// The job's record of [`keynote_exclusions`]: each device left out takes its fate (left out,
+/// the note and its room the reason), the build's findings say what went and why (a device an
+/// electrical plan draws as its own symbol there is a conflict of the documents, listed apart
+/// with where it is drawn) and which notes were not applied; the report for the stage's result.
+fn exclusions_record(job: &mut GuidedJob, ex: &Exclusions) -> Value {
+    if ex.notes.is_empty() {
+        return Value::Null;
+    }
+    let rules = super::keynotes::exclusion_rules();
+    let line = |dv: &super::readers::ReadDevice, cite: &str, room: &str, src: &str| {
+        format!(
+            "{} {} in {room} at ({:.0}, {:.0}), {src}: {}",
+            read_kind(dv),
+            dv.tag.trim(),
+            dv.at[0],
+            dv.at[1],
+            cite.split(':').next().unwrap_or(cite)
+        )
+    };
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
+    for (dv, cite, room, drawn, _) in &ex.removed {
+        *by.entry(cite.clone()).or_default() += 1;
+        let why = format!(
+            "left out: {cite} forbids it in {room}{} ({})",
+            if *drawn { "; the plan draws it there, a conflict of the documents the note governs" } else { "" },
+            rules.source
+        );
+        fate(job, &dv.handle, MarkFate::left_out(&read_kind(dv), super::inventory::NOT_BUILT, &why));
+    }
+    let (drawn, proposed): (Vec<_>, Vec<_>) = ex.removed.iter().partition(|(_, _, _, d, _)| *d);
+    if !proposed.is_empty() {
+        let list: Vec<String> = proposed.iter().take(EXCLUDED_LISTED).map(|(dv, c, r, _, src)| line(dv, c, r, src)).collect();
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} devices a keynote forbids in its area left out", proposed.len()),
+            &format!(
+                "Each was proposed by a reading or a rule (another trade's sheet, lettering, a typical room's copy), in a room whose keynote forbids its kind ({}); the area's controls are the ones the note names. {}",
+                by.keys().cloned().collect::<Vec<_>>().join("; "),
+                list.join("; ")
+            ),
+            1,
+            vec!["None needed: the keynotes govern their areas (check a note that should not reach a room so named)".into()],
+            None,
+            false,
+        );
+    }
+    if !drawn.is_empty() {
+        let list: Vec<String> = drawn.iter().take(EXCLUDED_LISTED).map(|(dv, c, r, _, src)| line(dv, c, r, src)).collect();
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} devices an electrical plan draws where its keynote forbids them: left out by the note", drawn.len()),
+            &format!("The plan draws its symbol in a room whose keynote forbids its kind: the documents conflict; the note, written for that area, governs. {}", list.join("; ")),
+            2,
+            vec!["Confirm with the engineer: the keynote (built), or the drawn device (put it back by hand)".into()],
+            None,
+            false,
+        );
+    }
+    if !ex.limited.is_empty() || !ex.no_area.is_empty() {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} keynotes forbidding a kind of device not applied", ex.limited.len() + ex.no_area.len()),
+            &format!(
+                "limited to part of their area (what they measure from is not read): {}; no room their words name or their markers stand in: {}",
+                if ex.limited.is_empty() { "none".to_string() } else { ex.limited.join("; ") },
+                if ex.no_area.is_empty() { "none".to_string() } else { ex.no_area.join("; ") }
+            ),
+            1,
+            vec!["Check those areas' devices against the notes".into()],
+            None,
+            false,
+        );
+    }
+    if !ex.removed.is_empty() {
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        for (dv, ..) in &ex.removed {
+            *kinds.entry(read_kind(dv)).or_default() += 1;
+        }
+        progress_line(&format!(
+            "  devices a keynote forbids in its area, left out: {} ({kinds:?}; drawn as symbols there: {})",
+            ex.removed.len(),
+            drawn.len()
+        ));
+    }
+    json!({
+        "notes": ex.notes,
+        "left_out": ex.removed.len(),
+        "drawn_left_out": drawn.len(),
+        "by_note": by,
+        "devices": ex.removed.iter().take(EXCLUDED_LISTED).map(|(dv, c, r, d, src)| json!({"line": line(dv, c, r, src), "drawn": d})).collect::<Vec<_>>(),
+        "limited": ex.limited,
+        "no_area": ex.no_area,
+        "source": rules.source,
+    })
 }
 
 /// Each unit room's equipment (PTAC, exhaust fan) that no device connects: a connection on the
@@ -29313,11 +29589,16 @@ fn electrical_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, c
 
 /// One discipline's sheets of the set (`E`, `P`), plans and the rest, each once.
 fn discipline_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob, discipline: &str) -> Vec<(String, cadaddy_doc::Drawing)> {
+    discipline_pages_upto(d, job, discipline, MAX_LEGEND_SHEETS)
+}
+
+/// [`discipline_pages`], at most `cap` of the job's drawing's sheets.
+fn discipline_pages_upto(d: &cadaddy_doc::Drawing, job: &GuidedJob, discipline: &str, cap: usize) -> Vec<(String, cadaddy_doc::Drawing)> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut pages: Vec<(String, cadaddy_doc::Drawing)> = job_sheet_refs(job)
         .iter()
         .filter(|r| r.discipline.eq_ignore_ascii_case(discipline) && seen.insert(r.number.split('/').next().unwrap_or("").to_string()))
-        .take(MAX_LEGEND_SHEETS)
+        .take(cap)
         .map(|sh| {
             (
                 sh.number.split('/').next().unwrap_or("").to_string(),
@@ -42724,6 +43005,169 @@ mod tests {
         assert_eq!(at([560.0, 430.0]), Some([560.0, 430.0]));
         // M-102's five stretched, turned tags are no fit: its frame places it, not them.
         assert_eq!(at([4500.0, 400.0]), Some([500.0, 400.0]));
+    }
+
+    /// Q6720: a made-up set on one level (inches; the rooms stage names it `Level 1`, the sheets
+    /// `1`), the corridor 100..900 x 300..360 and a small named room. The electrical plan E-101 (drawn 4000 right of the level's plan) prints its
+    /// keynotes: 1 (the corridor's lights on sensors only, no manual control), 2 (no receptacles,
+    /// its marker in the room) and 3 (no receptacle within 3 ft of something: limited). Its
+    /// devices, on the level's plan already (the placer's work): the corridor's four luminaires and
+    /// its occupancy sensor; in the corridor a switch symbol it draws, a switch made from its
+    /// lettering alone, a switch read off the mechanical plan M-101, one a check inferred from the
+    /// architect's sheet A-601, and a receptacle; in the room a switch and a receptacle it draws.
+    fn no_manual_control_set() -> (crate::Session, GuidedJob, Vec<super::super::readers::ReadDevice>) {
+        let mut s = crate::Session::new();
+        let common = || Common { layer: "PDF".into(), ..Common::default() };
+        {
+            let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+            for (v, x, y, h) in [
+                ("ELECTRICAL KEYNOTES:", 4700.0, 760.0, 6.0),
+                ("1. CORRIDOR LIGHTING CONTROLLED BY OCCUPANCY SENSORS ONLY, NO MANUAL CONTROL.", 4700.0, 748.0, 4.0),
+                ("2. NO CONVENIENCE RECEPTACLES.", 4700.0, 740.0, 4.0),
+                ("3. NO RECEPTACLE WITHIN 3 FT OF RACKS.", 4700.0, 732.0, 4.0),
+                ("2", 4250.0, 560.0, 4.0),
+            ] {
+                d.add(&Space::Model, common(), EntityKind::Text(text(v, x, y, h))).ok();
+            }
+        }
+        let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "units_per_foot": 12.0,
+            "levels": [{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [0, 0, 1000, 800]}],
+            "sheets": [
+                {"number": "A-101", "discipline": "A", "level": "Level 1", "rect": [0, 0, 1000, 800]},
+                {"number": "E-101", "discipline": "E", "level": "Level 1", "rect": [4000, 0, 5000, 800]}
+            ]
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        s.doc_mut().unwrap_or_else(|e| panic!("{e}")).building_spec = Some(sp.to_json()).into();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [
+            {"number": "A-101", "discipline": "A", "type": "plan", "level": "1"},
+            {"number": "M-101", "discipline": "M", "type": "plan", "level": "1"},
+            {"number": "E-101", "discipline": "E", "type": "plan", "level": "1"}
+        ]}));
+        job.sheets_loaded = true;
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 800.0], ..region("A-101", "1", "A", "plan", 0.0) });
+        job.sheet_regions.push(SheetRegion { rect: [2000.0, 0.0, 3000.0, 800.0], ..region("M-101", "1", "M", "plan", 2000.0) });
+        job.sheet_regions.push(SheetRegion { rect: [4000.0, 0.0, 5000.0, 800.0], ..region("E-101", "1", "E", "plan", 4000.0) });
+        let rooms = json!({"rooms": [
+            {"name": "SNACK ALCOVE", "number": "112", "level": "Level 1", "outline": [[200, 500], [296, 500], [296, 596], [200, 596]]},
+            {"name": "CORRIDOR", "number": "100", "level": "Level 1", "outline": [[100, 300], [900, 300], [900, 360], [100, 360]]}
+        ]});
+        if let Some(st) = job.stage_mut(StageName::Rooms) {
+            st.result = Some(rooms);
+        }
+        let dev = |tag: &str, kind: &str, x: f64, y: f64, n: u32| super::super::readers::ReadDevice {
+            tag: tag.into(),
+            at: [x, y],
+            sheet: "E-101".into(),
+            level: "1".into(),
+            circuit: "L1-7".into(),
+            kind: kind.into(),
+            handle: format!("{:X}", 0x7700 + n),
+            ..super::super::readers::ReadDevice::default()
+        };
+        let mut devices: Vec<super::super::readers::ReadDevice> =
+            [200.0, 400.0, 600.0, 800.0].iter().zip(1..).map(|(x, n)| dev("A", "luminaire", x + 5.0, 331.0, n)).collect();
+        devices.push(dev("OS", "", 400.0, 335.0, 5));
+        devices.push(dev("S", "", 850.0, 304.0, 6));
+        devices.push(super::super::readers::ReadDevice {
+            label_at: Some([4650.0, 340.0]),
+            spot: super::super::labelspot::Spot::Label.basis("a", "E-101"),
+            ..dev("S", "", 650.0, 340.0, 7)
+        });
+        devices.push(super::super::readers::ReadDevice { sheet: "M-101".into(), circuit: String::new(), ..dev("S", "", 300.0, 306.0, 8) });
+        devices.push(super::super::readers::ReadDevice {
+            sheet: "A-601".into(),
+            circuit: String::new(),
+            handle: String::new(),
+            made: "inferred".into(),
+            derived: "inferred: drawn on the architectural sheet A-601 (WALL SWITCH)".into(),
+            ..dev("S", "switch", 500.0, 354.0, 9)
+        });
+        devices.push(dev("", "receptacle", 450.0, 302.0, 10));
+        devices.push(dev("S", "", 240.0, 506.0, 11));
+        devices.push(dev("", "receptacle", 270.0, 590.0, 12));
+        (s, job, devices)
+    }
+
+    /// The switch-kind devices in the corridor and in the room of [`no_manual_control_set`], as
+    /// the spec's tags have them (feet).
+    fn switch_tags(s: &crate::Session) -> (usize, usize) {
+        let (sp, _) = super::super::bspec::current(s, "test").unwrap_or_else(|e| panic!("{e}"));
+        let switches: Vec<[f64; 2]> = sp.tags.iter().filter(|t| t.kind.contains("switch")).map(|t| [t.at_ft[0] * 12.0, t.at_ft[1] * 12.0]).collect();
+        let corridor = switches.iter().filter(|p| p[0] > 100.0 && p[0] < 900.0 && p[1] > 300.0 && p[1] < 360.0).count();
+        let room = switches.iter().filter(|p| p[0] > 200.0 && p[0] < 296.0 && p[1] > 500.0 && p[1] < 596.0).count();
+        (corridor, room)
+    }
+
+    #[test]
+    fn no_switch_is_built_where_a_keynote_says_sensors_only_no_manual_control() {
+        let (mut s, mut job, mut devices) = no_manual_control_set();
+        let corridor = |dv: &super::super::readers::ReadDevice| dv.at[0] > 100.0 && dv.at[0] < 900.0 && dv.at[1] > 300.0 && dv.at[1] < 360.0;
+        let is_switch = |dv: &super::super::readers::ReadDevice| read_kind(dv).contains("switch");
+        assert_eq!(devices.iter().filter(|dv| is_switch(dv) && corridor(dv)).count(), 4, "{devices:?}");
+        // The keynotes (Q6720).
+        let pages = discipline_pages_upto(s.doc().unwrap_or_else(|e| panic!("{e}")), &job, "E", MAX_EXCLUSION_PAGES);
+        let rooms = job_rooms(&job);
+        let place = |at: [f64; 2], _: &str| Some([at[0] - 4000.0, at[1]]);
+        let ex = keynote_exclusions(&pages, &job, &rooms, &place, &mut devices);
+        let report = exclusions_record(&mut job, &ex);
+        // No switch in the corridor, whatever made it: the lettering's, the mechanical sheet's, the
+        // check's, and the one the plan draws (a conflict, listed); the room's switch, the
+        // corridor's sensor, lights and receptacle (a limited note's) stay; the room's receptacle
+        // went by note 2's marker.
+        assert_eq!(devices.iter().filter(|dv| is_switch(dv) && corridor(dv)).count(), 0, "{devices:?}");
+        assert_eq!(devices.iter().filter(|dv| is_switch(dv)).count(), 1, "{devices:?}");
+        assert_eq!(devices.iter().filter(|dv| read_kind(dv) == "occupancy sensor").count(), 1, "{devices:?}");
+        assert_eq!(devices.iter().filter(|dv| dv.kind == "luminaire").count(), 4, "{devices:?}");
+        let recs: Vec<_> = devices.iter().filter(|dv| dv.kind == "receptacle").map(|dv| dv.at).collect();
+        assert_eq!(recs, vec![[450.0, 302.0]], "{devices:?}");
+        assert_eq!((report["left_out"].clone(), report["drawn_left_out"].clone()), (json!(5), json!(2)), "{report:#}");
+        assert_eq!(
+            report["by_note"]["E-101 keynote 1: CORRIDOR LIGHTING CONTROLLED BY OCCUPANCY SENSORS ONLY, NO MANUAL CONTROL."],
+            json!(4),
+            "{report:#}"
+        );
+        let notes = report["notes"].as_array().cloned().unwrap_or_default();
+        assert_eq!(notes.len(), 3, "{report:#}");
+        assert_eq!(
+            (notes[0]["rooms"].clone(), notes[0]["rooms_by"].clone()),
+            (json!(["CORRIDOR 100 (Level 1)"]), json!("the rooms its words name")),
+            "{report:#}"
+        );
+        assert_eq!(
+            (notes[1]["rooms"].clone(), notes[1]["rooms_by"].clone()),
+            (json!(["SNACK ALCOVE 112 (Level 1)"]), json!("its markers")),
+            "{report:#}"
+        );
+        assert_eq!(notes[2]["limited_by"], json!("WITHIN"), "{report:#}");
+        // The job says what went and why; the drawn ones are a conflict to confirm.
+        let finding = |w: &str| job.findings.iter().find(|f| f.description.contains(w)).map(|f| (f.description.clone(), f.why.clone()));
+        let (d, why) = finding("a keynote forbids in its area left out").unwrap_or_else(|| panic!("{:?}", job.findings));
+        assert!(
+            d.starts_with("3 ")
+                && why.contains("inferred from A-601")
+                && why.contains("made from its lettering on E-101")
+                && why.contains("read off M-101"),
+            "{d} {why}"
+        );
+        let (d, why) = finding("an electrical plan draws where its keynote forbids").unwrap_or_else(|| panic!("{:?}", job.findings));
+        assert!(d.starts_with("2 ") && why.contains("drawn on E-101") && why.contains("CORRIDOR 100"), "{d} {why}");
+        assert!(finding("not applied").is_some_and(|(_, w)| w.contains("keynote 3") && w.contains("WITHIN")), "{:?}", job.findings);
+        let fate_of = |h: &str| job.mark_fates.iter().find(|(k, _)| k.eq_ignore_ascii_case(h)).map(|(_, f)| f.clone());
+        assert!(
+            fate_of("7706").is_some_and(|f| f.status == super::super::inventory::NOT_BUILT && f.reason.contains("keynote 1")),
+            "{:?}",
+            job.mark_fates
+        );
+        // Built: no switch in the corridor; the room keeps its own.
+        super::super::readers::place_devices(&mut s, &devices, "test").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(switch_tags(&s), (0, 1));
+        // Rebuilt from the same reading: the same.
+        let mut again = devices.clone();
+        let ex = keynote_exclusions(&pages, &job, &rooms, &place, &mut again);
+        assert!(ex.removed.is_empty() && again.len() == devices.len(), "{:?}", ex.removed);
     }
 
     /// Q6612: a made-up set of three sheets on one level (inches): the architect's floor plan

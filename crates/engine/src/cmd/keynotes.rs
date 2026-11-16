@@ -47,6 +47,31 @@ struct Rules {
     equipment_receptacle: ReceptacleRules,
     device_requirements: DeviceRules,
     unpowered_boxes: UnpoweredBoxes,
+    device_exclusions: ExclusionRules,
+}
+
+/// How a keynote that forbids a kind of device in its area is read ([`device_exclusions`]):
+/// each rule's phrases and kinds, the words that limit a phrase to part of the area, and the
+/// note's words that never name a room.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ExclusionRules {
+    pub source: String,
+    pub rules: Vec<ExclusionRule>,
+    pub limit_words: Vec<String>,
+    pub limit_reach_words: usize,
+    pub context_skip: Vec<String>,
+}
+
+/// A kind of device a note forbids (`manual lighting control`): its words, the device kinds it
+/// is (a kind holding one of `kinds`, none of `except_kinds`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ExclusionRule {
+    pub say: String,
+    pub kinds: Vec<String>,
+    pub except_kinds: Vec<String>,
+    pub words: Vec<String>,
 }
 
 /// The roles of a keynote's box that no branch circuit feeds (`antenna`), and why.
@@ -279,6 +304,120 @@ pub(crate) fn device_requirements(text: &str) -> Option<DeviceReq> {
         q.mount = Some(("ceiling".to_string(), Vec::new(), String::new()));
     }
     (q.at_marker() || q.scope.is_some()).then_some(q)
+}
+
+/// The rules data for keynotes that forbid a kind of device in an area.
+pub(crate) fn exclusion_rules() -> &'static ExclusionRules {
+    &rules().device_exclusions
+}
+
+/// A kind of device a keynote forbids in its area ([`device_exclusions`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Exclusion {
+    /// What it forbids, as the rules data says it (`manual lighting control (wall switch, dimmer)`).
+    pub say: String,
+    /// The device kinds it forbids (a kind holding one of them), and the kinds it never takes.
+    pub kinds: Vec<String>,
+    pub except_kinds: Vec<String>,
+    /// The phrase of the note that forbids it (`NO MANUAL CONTROL`).
+    pub phrase: String,
+    /// The note's words that may name its rooms (`CORRIDOR`): none of the rule's phrases, nor a
+    /// word that never names a room; and the same as the runs the note writes them in
+    /// (`ELEVATOR LOBBY`), each a room's name ([`rooms_named`]).
+    pub room_words: Vec<String>,
+    pub room_phrases: Vec<Vec<String>>,
+    /// The word that limits the phrase to part of its area (`WITHIN` of `NO RECEPTACLE WITHIN 3
+    /// FT OF RACKS`): no rule over the whole area.
+    pub limited_by: Option<String>,
+}
+
+impl Exclusion {
+    /// Whether a device of `kind` is one it forbids.
+    pub fn forbids(&self, kind: &str) -> bool {
+        let k = kind.replace('_', " ").to_ascii_lowercase();
+        self.kinds.iter().any(|x| k.contains(x.as_str())) && !self.except_kinds.iter().any(|x| k.contains(x.as_str()))
+    }
+}
+
+/// The kinds of device a keynote forbids in its area (`… OCCUPANCY SENSORS ONLY, NO MANUAL
+/// CONTROL`: a wall switch or dimmer), each once, with the note's words that may name the area's
+/// rooms. All its words are the rules data's ([`exclusion_rules`]). Empty: it forbids none.
+pub(crate) fn device_exclusions(text: &str) -> Vec<Exclusion> {
+    let r = exclusion_rules();
+    let text: String = text.chars().take(MAX_NOTE_CHARS).collect();
+    let up: String = text.to_ascii_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' }).collect();
+    let toks: Vec<&str> = up.split_whitespace().collect();
+    let words_of = |p: &str| -> Vec<String> {
+        p.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+    };
+    let skip = &device_rules().scope_skip;
+    let reach = if r.limit_reach_words == 0 { 4 } else { r.limit_reach_words };
+    let rule_words: Vec<String> = r.rules.iter().flat_map(|x| x.words.iter().flat_map(|w| words_of(w))).collect();
+    let mut out: Vec<Exclusion> = Vec::new();
+    for rule in &r.rules {
+        // The rule's longest phrase in the note, where it is.
+        let mut found: Option<(Vec<String>, usize)> = None;
+        for w in &rule.words {
+            let p = words_of(w);
+            if p.is_empty() || found.as_ref().is_some_and(|(f, _)| f.len() >= p.len()) {
+                continue;
+            }
+            if let Some(i) = toks.windows(p.len()).position(|win| win.iter().zip(&p).all(|(a, b)| *a == b.as_str())) {
+                found = Some((p, i));
+            }
+        }
+        let Some((phrase, at)) = found else { continue };
+        let limited_by = toks
+            .iter()
+            .skip(at + phrase.len())
+            .take(reach)
+            .find(|t| r.limit_words.iter().any(|l| l.eq_ignore_ascii_case(t)))
+            .map(|t| (*t).to_string());
+        let mut room_words: Vec<String> = Vec::new();
+        let mut room_phrases: Vec<Vec<String>> = Vec::new();
+        let mut run: Vec<String> = Vec::new();
+        for t in &toks {
+            let t = (*t).to_string();
+            if t.len() <= 2 || t.chars().any(|c| c.is_ascii_digit()) || rule_words.contains(&t) || r.context_skip.contains(&t) || skip.contains(&t) {
+                if !run.is_empty() && !room_phrases.contains(&run) {
+                    room_phrases.push(std::mem::take(&mut run));
+                }
+                run.clear();
+                continue;
+            }
+            if !room_words.contains(&t) {
+                room_words.push(t.clone());
+            }
+            run.push(t);
+        }
+        if !run.is_empty() && !room_phrases.contains(&run) {
+            room_phrases.push(run);
+        }
+        out.push(Exclusion {
+            say: rule.say.clone(),
+            kinds: rule.kinds.iter().map(|k| k.to_ascii_lowercase()).collect(),
+            except_kinds: rule.except_kinds.iter().map(|k| k.to_ascii_lowercase()).collect(),
+            phrase: phrase.join(" "),
+            room_words,
+            room_phrases,
+            limited_by,
+        });
+    }
+    out
+}
+
+/// The rooms (indices into `names`, each a room's name) a note's run of room words names
+/// (`GUEST CORRIDOR`, `ELEVATOR LOBBY`): its last word is the room (`CORRIDOR`), the words before
+/// it say which, where a room's name holds them all (an `ELEVATOR LOBBY`, not the main `LOBBY`;
+/// with no `GUEST CORRIDOR` every `CORRIDOR`, never a `GUEST ROOM`). Whole words, a plural taken
+/// as its singular (`CORRIDORS` names a `CORRIDOR`).
+pub(crate) fn rooms_named(phrase: &[String], names: &[&str]) -> Vec<usize> {
+    let one = |w: &str| w.strip_suffix('S').filter(|s| s.len() > 2).unwrap_or(w).to_ascii_uppercase();
+    let Some(head) = phrase.last().map(|h| one(h)) else { return Vec::new() };
+    let words = |name: &str| -> Vec<String> { name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(one).collect() };
+    let heads: Vec<(usize, Vec<String>)> = names.iter().enumerate().map(|(i, n)| (i, words(n))).filter(|(_, w)| w.contains(&head)).collect();
+    let all: Vec<usize> = heads.iter().filter(|(_, w)| phrase.iter().all(|p| w.contains(&one(p)))).map(|(i, _)| *i).collect();
+    if all.is_empty() { heads.into_iter().map(|(i, _)| i).collect() } else { all }
 }
 
 /// What the keynotes at a device asked of it and it took ([`apply_to_tag`]).
@@ -1283,6 +1422,45 @@ pub(crate) fn work(text: &str) -> Option<Work> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6720: a keynote that forbids a kind of device in its area is read however the note words
+    /// it (`NO MANUAL CONTROL`, `… SENSORS ONLY`, `NO RECEPTACLES`): the kinds it forbids (a
+    /// switch or dimmer, never a sensor), the words that may name its rooms, and a limit that
+    /// keeps it off the whole area. A note that forbids nothing is none.
+    #[test]
+    fn a_keynote_that_forbids_a_kind_of_device_in_its_area_is_read() {
+        let x = device_exclusions("CORRIDOR LIGHTING CONTROLLED BY OCCUPANCY SENSORS ONLY, NO MANUAL CONTROL.");
+        assert_eq!(x.len(), 1, "{x:?}");
+        let e = &x[0];
+        assert_eq!((e.phrase.as_str(), e.room_words.clone(), e.limited_by.clone()), ("NO MANUAL CONTROL", vec!["CORRIDOR".to_string()], None));
+        for k in ["switch", "dimmer", "3way_switch"] {
+            assert!(e.forbids(k), "{k}");
+        }
+        for k in ["occupancy sensor", "occupancy_sensor", "receptacle", "luminaire"] {
+            assert!(!e.forbids(k), "{k}");
+        }
+        // Worded otherwise: sensors only, the rooms plural.
+        let x = device_exclusions("LIGHTS IN STAIRS AND VESTIBULES ARE ON OCCUPANCY SENSORS ONLY");
+        assert_eq!(x.first().map(|e| e.room_words.clone()), Some(vec!["STAIRS".to_string(), "VESTIBULES".to_string()]), "{x:?}");
+        assert_eq!(x[0].room_phrases, vec![vec!["STAIRS".to_string()], vec!["VESTIBULES".to_string()]]);
+        let names = ["Stair 2", "VESTIBULE", "LOBBY", "STAIR 1"];
+        assert_eq!((rooms_named(&x[0].room_phrases[0], &names), rooms_named(&x[0].room_phrases[1], &names)), (vec![0, 3], vec![1]));
+        // A receptacle note; one limited to a distance from something is no rule over its area.
+        let x = device_exclusions("NO RECEPTACLES IN ELEVATOR LOBBY");
+        assert!(x.len() == 1 && x[0].forbids("duplex receptacle") && !x[0].forbids("switch") && x[0].limited_by.is_none(), "{x:?}");
+        assert_eq!(x[0].room_phrases, vec![vec!["ELEVATOR".to_string(), "LOBBY".to_string()]]);
+        // The run's last word is the room, the words before it say which where a room holds them.
+        let names = ["LOBBY", "ELEVATOR LOBBY 2", "ELEVATOR MACHINE ROOM"];
+        assert_eq!(rooms_named(&x[0].room_phrases[0], &names), vec![1]);
+        let guest = device_exclusions("GUEST CORRIDOR LIGHTING ON OCCUPANCY SENSORS ONLY, NO MANUAL CONTROL");
+        assert_eq!(rooms_named(&guest[0].room_phrases[0], &["GUEST ROOM", "CORRIDOR", "CORRIDORS"]), vec![1, 2], "{guest:?}");
+        let x = device_exclusions("NO RECEPTACLE WITHIN 3 FT OF RACKS");
+        assert_eq!(x.first().and_then(|e| e.limited_by.clone()).as_deref(), Some("WITHIN"), "{x:?}");
+        // No such note: a switch leg note, a box note, a feature note.
+        for t in ["SWITCH LEG a CONTROLS CORRIDOR LIGHTS", "PROVIDE 4\"X4\" JUNCTION BOX", "ALL GUEST ROOM RECEPTACLES SHALL BE TAMPER-RESISTANT"] {
+            assert!(device_exclusions(t).is_empty(), "{t}");
+        }
+    }
 
     /// Q6249: a keynote that sets a device's features, ganging, mounting or pathway is read for
     /// the device at its marker, however the note words it; a note over a kind of device in some
