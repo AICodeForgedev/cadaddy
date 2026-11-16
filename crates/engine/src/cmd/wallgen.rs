@@ -4022,7 +4022,7 @@ fn plan_level_with(
             let frames: Vec<(f64, f64)> = leaves
                 .iter()
                 .filter(|_| !covered)
-                .map(|(.., (j0, j1))| (*j0, *j1))
+                .map(|(.., (j0, j1), _)| (*j0, *j1))
                 .chain(pl.leaves.iter().filter(|l| !l.window).filter_map(|l| l.frame))
                 .filter(|(f0, f1)| u.perp().dot(*f0 - g0).abs() <= t && u.perp().dot(*f1 - g0).abs() <= t)
                 .map(|(f0, f1)| (u.dot(f0 - g0).min(u.dot(f1 - g0)), u.dot(f0 - g0).max(u.dot(f1 - g0))))
