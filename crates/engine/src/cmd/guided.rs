@@ -11327,20 +11327,40 @@ fn fa_shop_step(s: &Session, job: &mut GuidedJob, devices: &mut Vec<super::reade
         fate(job, h, MarkFate::left_out("fire alarm device", super::inventory::NOT_BUILT, why));
     }
     progress_line(&format!(
-        "  fire alarm shop drawings {:?}: {} appliances read; plans laid on {:?}; not laid {:?}; {} design devices superseded, {} added, {} design devices left out for review; by kind {:?}; initiating devices given their loop address {} ({} loop-labelled symbols with no design device near); legend quantities off {:?} ({:.1} s)",
+        "  fire alarm shop drawings {:?}: {} appliances and {} other devices read; plans laid on {:?}; not laid {:?}; appliances: {} design devices superseded, {} added, {} design devices left out for review; other devices: {} took a design device's place ({} of them given their loop address, {} retyped {:?}), {} added from the shop drawings, {} design fire alarm devices with no shop device near kept; by kind {:?}; legend, riser and plans differ {:?} ({:.1} s)",
         done.docs,
         shops.iter().map(super::fashop::FaShop::appliances).sum::<usize>(),
+        shops.iter().map(super::fashop::FaShop::devices).sum::<usize>(),
         done.plans,
         done.not_fit,
         done.superseded,
         done.added,
         done.left_out.len(),
-        done.by_kind,
+        done.devices_superseded,
         done.addressed,
-        done.initiating_unmatched,
+        done.retyped.len(),
+        done.retyped.iter().take(12).collect::<Vec<_>>(),
+        done.devices_added,
+        done.design_kept.len(),
+        done.by_kind,
         done.quantities,
         clock.elapsed().as_secs_f64()
     ));
+    if !done.design_kept.is_empty() {
+        job.add_finding(
+            StageName::BimBuild,
+            "Design fire alarm devices the shop drawings don't show",
+            &format!(
+                "{} fire alarm devices on the design plans have no device near them on the approved fire alarm shop drawings laid onto their levels: kept as the design draws them, to be reviewed ({})",
+                done.design_kept.len(),
+                done.design_kept.iter().take(12).cloned().collect::<Vec<_>>().join("; ")
+            ),
+            1,
+            vec!["Confirm with the fire alarm contractor whether these devices are in the system".into()],
+            None,
+            false,
+        );
+    }
     if !done.left_out.is_empty() {
         job.add_finding(
             StageName::BimBuild,
@@ -11374,7 +11394,7 @@ fn fa_shop_step(s: &Session, job: &mut GuidedJob, devices: &mut Vec<super::reade
         job.add_finding(
             StageName::BimBuild,
             "Fire alarm legend quantities differ",
-            &format!("the shop drawings' device legend against what the plans show: {}", done.quantities.join("; ")),
+            &format!("the shop drawings' device legend and riser against what the plans show: {}", done.quantities.join("; ")),
             1,
             vec!["Ask the fire alarm contractor which count is right".into()],
             None,
@@ -11712,6 +11732,11 @@ fn fa_panels_step(s: &mut Session, job: &mut GuidedJob, docs: &[super::scope::Do
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return };
     let rooms = s.doc().map(super::scope::room_boxes).unwrap_or_default();
     let (placed, not) = super::scope::place_panels(&mut sp, &places, &rooms);
+    // A panel an approved fire alarm shop drawing draws stands where it draws it (Q6691).
+    let drawn = super::fashop::panels_to_shop_spots(&mut sp, &placed);
+    if !drawn.is_empty() {
+        progress_line(&format!("  fire alarm panels where the shop drawings draw them: {}", drawn.join("; ")));
+    }
     let Ok(d) = s.doc_mut() else { return };
     d.building_spec = Some(sp.to_json()).into();
     // A panel the fire alarm wiring placed by rule at the build goes for the documents' (Q6503).
