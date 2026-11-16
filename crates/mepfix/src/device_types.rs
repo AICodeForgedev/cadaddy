@@ -128,18 +128,35 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
             .filter(|t| !std::ptr::eq(*t, h) && t.at.x >= x0 && t.at.x <= x1 && t.at.y < h.at.y - 0.2 * hh && t.at.y > h.at.y - MAX_DEPTH * hh)
             .collect();
         below.sort_by(|a, b| b.at.y.total_cmp(&a.at.y).then(a.at.x.total_cmp(&b.at.x)));
-        // Rows, top down, until a blank band.
+        // Another table beside this one (an ABBREVIATIONS list, another legend or schedule)
+        // headed right of this heading and no higher than it: the lettering under it and right of
+        // where it starts is that table's, never words of this table's rows (Q6683).
+        let others: Vec<&TextItem> = texts
+            .iter()
+            .filter(|o| !std::ptr::eq(*o, h) && o.height.is_finite() && o.height > 0.0 && other_table_heading(&o.value))
+            .filter(|o| o.at.x > h.at.x + TYPE_COLUMN_H * hh && o.at.x <= x1 && o.at.y <= h.at.y + 2.0 * hh)
+            .take(MAX_TABLES)
+            .collect();
+        // A schedule's columns may stand far apart; a legend's description is one run of words.
+        let gap_ends = !h.value.to_ascii_uppercase().contains("SCHEDULE");
+        let foreign =
+            |t: &TextItem| !std::ptr::eq(t, h) && others.iter().any(|o| !std::ptr::eq(*o, t) && t.at.y < o.at.y && t.at.x >= o.at.x - 2.0 * o.height);
+        // Rows, top down, until a blank band. A row is the lettering on its first text's line: a
+        // text a little lower than the one before it but a whole line under the row's first is
+        // the next row's (two lists' lines of other spacings never chain into one row, Q6683).
         let mut rows: Vec<Vec<&TextItem>> = Vec::new();
         let mut last_y = h.at.y;
         let mut last_h = hh;
+        let mut row_line = (f64::INFINITY, hh);
         for t in below {
             let gap = last_y - t.at.y;
             if gap > ROW_GAP * last_h.max(t.height) {
                 break;
             }
             match rows.last_mut() {
-                Some(row) if gap <= 0.5 * t.height.min(last_h) => row.push(t),
+                Some(row) if row_line.0 - t.at.y <= 0.5 * t.height.min(row_line.1) => row.push(t),
                 _ => {
+                    row_line = (t.at.y, t.height);
                     if rows.len() >= MAX_ROWS {
                         break;
                     }
@@ -212,17 +229,15 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
             if is_type_tag(&first.value) {
                 let tag = first.value.trim().to_string();
                 tags.insert(tag.clone());
-                if first.at.x - column <= TYPE_COLUMN_H * hh && !abbreviated(first) {
-                    let mut rest: Vec<&&TextItem> = row.iter().filter(|t| !std::ptr::eq(**t, *first)).collect();
-                    rest.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
-                    let mut description = rest.iter().map(|t| t.value.trim()).filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" ");
-                    if description.len() > MAX_DESCRIPTION {
-                        let cut = (0..=MAX_DESCRIPTION).rev().find(|i| description.is_char_boundary(*i)).unwrap_or(0);
-                        description.truncate(cut);
-                    }
+                let description = (first.at.x - column <= TYPE_COLUMN_H * hh && !abbreviated(first) && !foreign(first))
+                    .then(|| row_description(first, row, &foreign, gap_ends))
+                    .filter(|d| abbreviation_pairs(d) < MIN_ABBREVIATION_PAIRS);
+                if let Some(description) = description {
                     parent = Some((described.len(), description.clone()));
                     described.push((tag.clone(), LegendRow { table: h.value.trim().to_string(), description }));
                     listed.insert(tag);
+                } else if in_column {
+                    parent = None;
                 }
             } else if in_column {
                 parent = None;
@@ -244,6 +259,64 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
     }
     out
 }
+
+/// Whether a text heads another table than a device legend's own rows: a legend's, a
+/// schedule's or an abbreviation list's heading (`ABBREVIATIONS`, `MARKS AND SYMBOLS LEGEND`).
+/// A column's header (`SYMBOL`, `DESCRIPTION`, `NOTES`) is none.
+fn other_table_heading(t: &str) -> bool {
+    let u = t.trim().to_ascii_uppercase();
+    u.len() <= 60 && (is_device_table_heading(&u) || u.split(|c: char| !c.is_ascii_alphabetic()).any(|w| w.starts_with(ABBREVIATION)))
+}
+
+/// The word an abbreviation list's heading starts with.
+const ABBREVIATION: &str = "ABBREVIATION";
+
+/// A type row's description: its other texts left to right, leaving out another table's
+/// (`foreign`); in a legend (`gap_ends`) up to the first gap wider than [`DESCRIPTION_GAP_H`]
+/// text heights (a title block's or a far table's lettering on the same line is no part of it);
+/// cut to [`MAX_DESCRIPTION`].
+fn row_description(first: &TextItem, row: &[&TextItem], foreign: &dyn Fn(&TextItem) -> bool, gap_ends: bool) -> String {
+    let mut rest: Vec<&TextItem> = row.iter().copied().filter(|t| !std::ptr::eq(*t, first) && !foreign(t)).collect();
+    rest.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+    let mut words: Vec<&str> = Vec::new();
+    let mut end = first.at.x + LETTER_W * first.height * first.value.chars().count() as f64;
+    for t in rest {
+        if gap_ends && t.at.x - end > DESCRIPTION_GAP_H * t.height.max(first.height) {
+            break;
+        }
+        end = end.max(t.at.x + LETTER_W * t.height * t.value.chars().count() as f64);
+        let v = t.value.trim();
+        if !v.is_empty() {
+            words.push(v);
+        }
+    }
+    clip(&words.join(" "))
+}
+
+/// A gap wider than this many text heights between a row's texts ends its description.
+const DESCRIPTION_GAP_H: f64 = 30.0;
+
+/// How many abbreviations a description spells out (`DR - DOOR OD - OUTSIDE DIAMETER`: two): a
+/// key of one to four capitals, a dash or `=` on its own, then a word.
+fn abbreviation_pairs(description: &str) -> usize {
+    let words: Vec<&str> = description.split_whitespace().collect();
+    words
+        .windows(3)
+        .filter(|w| match w {
+            [k, sep, word] => {
+                (1..=4).contains(&k.len())
+                    && k.chars().all(|c| c.is_ascii_uppercase())
+                    && matches!(*sep, "-" | "=" | "\u{2013}")
+                    && word.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            }
+            _ => false,
+        })
+        .count()
+}
+
+/// A description spelling out this many abbreviations is an abbreviation list's lines, never a
+/// device type's row.
+const MIN_ABBREVIATION_PAIRS: usize = 2;
 
 /// A legend line that keys a mark under a symbol's row (`C = CEILING MOUNTED DOME`, `W/B=
 /// EXTERIOR BULLET`, `CA = ...`): its first text a mark ([`is_type_tag`], or capitals with a `/`:
@@ -585,6 +658,53 @@ mod tests {
         }
         assert!(lists_device_types("LIFE SAFETY LEGEND"), "its pull stations and extinguishers are");
         assert!(is_device_table_heading("PLANT LEGEND"), "still a legend (its rows aren't notes), of no device types");
+    }
+
+    /// Q6683: a symbols legend beside an abbreviation list. Its `A` row has no words of its own
+    /// on its line; the list's two columns, of other line spacings, print `DR - DOOR` and `OD -
+    /// OUTSIDE DIAMETER` a little under it. Those are the list's lines: never words of `A`'s row,
+    /// never one row of two lines. A row whose words are abbreviations spelled out is no type;
+    /// lettering far along the row's line (a title block's) is no part of its description.
+    #[test]
+    fn a_rows_words_are_never_another_tables_or_the_next_line() {
+        let h = 1.0;
+        let mut v = vec![
+            t("SYMBOLS LEGEND", 0.0, 100.0, 2.0),
+            t("ABBREVIATIONS", 20.0, 100.0, 2.0),
+            t("A", 0.0, 90.0, h),
+            t("DR - DOOR", 20.0, 89.7, h),
+            t("OD - OUTSIDE DIAMETER", 40.0, 89.4, h),
+            t("B", 0.0, 87.0, h),
+            t("DOOR TAG", 6.0, 87.0, h),
+            t("EL - ELEVATION", 20.0, 86.4, h),
+        ];
+        let l = read_legend(&v);
+        let row = |l: &Legend, k: &str| l.rows.get(k).map(|r| r.description.clone());
+        assert_eq!(row(&l, "A").as_deref(), Some(""), "{:?}", l.rows);
+        assert_eq!(row(&l, "B").as_deref(), Some("DOOR TAG"), "{:?}", l.rows);
+        // The same lines with no heading over the list: the two lines still never chain, and a
+        // row spelling out abbreviations is none.
+        v.retain(|x| x.value != "ABBREVIATIONS");
+        let l = read_legend(&v);
+        assert_eq!(row(&l, "A").as_deref(), Some("DR - DOOR"), "the line's own text, never the next line's: {:?}", l.rows);
+        let joined = vec![
+            t("SYMBOLS LEGEND", 0.0, 100.0, 2.0),
+            t("A", 0.0, 90.0, h),
+            t("DR - DOOR", 6.0, 90.0, h),
+            t("OD - OUTSIDE DIAMETER", 20.0, 90.0, h),
+            t("C", 0.0, 87.0, h),
+            t("CEILING FAN", 6.0, 87.0, h),
+            t("WRITTEN CONSENT OF THE DESIGNER", 150.0, 87.0, h),
+            t("D", 0.0, 84.0, h),
+            t("DUPLEX RECEPTACLE - 20A", 6.0, 84.0, h),
+        ];
+        let l = read_legend(&joined);
+        assert!(!l.types.contains("A") && !l.rows.contains_key("A"), "an abbreviation list's line: {:?}", l.rows);
+        assert_eq!(row(&l, "C").as_deref(), Some("CEILING FAN"), "{:?}", l.rows);
+        assert_eq!(row(&l, "D").as_deref(), Some("DUPLEX RECEPTACLE - 20A"), "{:?}", l.rows);
+        assert_eq!(abbreviation_pairs("DR - DOOR OD - OUTSIDE DIAMETER"), 2);
+        assert_eq!(abbreviation_pairs("NIGHT LIGHT - 120V"), 0);
+        assert_eq!(abbreviation_pairs("EF-1 EXHAUST FAN"), 0);
     }
 
     /// Q6165: a sheet's tags are its own legends' types: with a legend in the set, a sheet whose

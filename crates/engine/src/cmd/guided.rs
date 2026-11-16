@@ -4220,11 +4220,24 @@ fn device_census(
         sheet_numbers.extend(device_types::sheet_number_forms(n));
     }
     let mut legends = Vec::with_capacity(groups);
-    for t in &texts {
+    for (g, t) in texts.iter().enumerate() {
         if let Some(id) = sheet_facts::identify_sheet(t) {
             sheet_numbers.extend(device_types::sheet_number_forms(&id.number));
         }
-        let l = device_types::read_legend(t);
+        // A title block's lettering (the designer's copyright line, the project's name) is no
+        // legend's row (Q6683).
+        let number = spans.get(g).map_or("", |sp| sp.sheet.split('/').next().unwrap_or(&sp.sheet)).trim();
+        let blocks: Vec<[f64; 4]> =
+            job.sheet_regions.iter().filter(|r| r.number.eq_ignore_ascii_case(number)).filter_map(|r| r.title_block).collect();
+        let l = if blocks.is_empty() {
+            device_types::read_legend(t)
+        } else {
+            let inside = |p: cadaddy_geom::Vec2, b: &[f64; 4]| {
+                p.x >= b[0].min(b[2]) && p.x <= b[0].max(b[2]) && p.y >= b[1].min(b[3]) && p.y <= b[1].max(b[3])
+            };
+            let kept: Vec<TextItem> = t.iter().filter(|x| !blocks.iter().any(|b| inside(x.at, b))).cloned().collect();
+            device_types::read_legend(&kept)
+        };
         c.legend_tables += l.regions.len();
         c.legend_types.extend(l.types.iter().cloned());
         legends.push(l);
@@ -4290,6 +4303,27 @@ fn device_census(
             *k = keys;
         }
     }
+    // A sheet of a trade that draws no devices (architectural, structural, general) letters its
+    // doors, wall types, sections and details with the marks a device uses: its legends' rows
+    // type no device mark, anywhere, unless the row names a device or its table a device trade
+    // (Q6683). Their symbols are still samples.
+    for (g, l) in legends.iter_mut().enumerate() {
+        let sheet = spans.get(g).map_or("", |sp| sp.sheet.as_str());
+        if !sheet.is_empty() && !draws_devices(&sheet_discipline(job, sheet)) {
+            device_rows_only(l);
+        }
+    }
+    let unloaded: Vec<(String, Legend)> = unloaded
+        .iter()
+        .map(|(sheet, l)| {
+            let mut l = l.clone();
+            if !draws_devices(&sheet_discipline(job, sheet)) {
+                device_rows_only(&mut l);
+            }
+            (sheet.clone(), l)
+        })
+        .collect();
+    let unloaded = unloaded.as_slice();
     c.legend_types = legends.iter().flat_map(|l| l.types.iter().cloned()).collect();
     // The legends that speak for a sheet besides its own: on an electrical sheet every device
     // legend of the set (its legend sheet, the reflected ceiling plans' fixture legends); on
@@ -4334,7 +4368,11 @@ fn device_census(
                 .iter()
                 .map(|(k, v)| (k.trim().to_ascii_uppercase(), device_types::LegendRow { table: table.clone(), description: v.clone() }))
                 .collect();
-            (sheet, Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
+            let mut l = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows };
+            if !draws_devices(&sheet_discipline(job, &sheet)) {
+                device_rows_only(&mut l);
+            }
+            (sheet, l)
         })
         .collect();
     for (_, l) in unloaded.iter().chain(answered.iter()) {
@@ -4493,7 +4531,14 @@ fn device_census(
         // (an electrical site plan's does); another trade's sheet any legend of its own.
         let site_g = site.get(g).copied().unwrap_or(false);
         let keys = keyed.get(g);
-        let own_devices = if site_g { device_legend(legend) } else { !legend.regions.is_empty() };
+        // Another trade's sheet: a legend of its own that lists devices (Q6683).
+        let own_devices = if site_g {
+            device_legend(legend)
+        } else if device_trade(&sheet_of_g) {
+            !legend.regions.is_empty()
+        } else {
+            !legend.types.is_empty()
+        };
         if (site_g || !device_trade(&sheet_of_g)) && !fire_alarm_g && !own_devices {
             let why = if site_g { SITE_MARK_WHY } else { "on another trade's sheet (no device legend of its own)" };
             *c.not_device.entry(why).or_default() += syms.len();
@@ -21093,6 +21138,49 @@ pub(crate) fn kind_of_row(row: &cadaddy_mepfix::device_types::LegendRow, plumbin
 /// Why a mark on a civil or landscape sheet with no device legend of its own is no device
 /// (Q6596): the sheet letters its lines and keys its plants with marks a device shares.
 pub(crate) const SITE_MARK_WHY: &str = "a line label or plant key on a civil or landscape sheet (no device legend of its own)";
+
+/// Whether a sheet of `discipline` is a trade's that draws devices (`sheets.device_disciplines`;
+/// no discipline known: it may).
+fn draws_devices(discipline: &str) -> bool {
+    let d = discipline.trim().to_ascii_uppercase();
+    d.is_empty() || cadaddy_mepfix::wordrules::words("sheets.device_disciplines").contains(&d.as_str())
+}
+
+/// A sheet's discipline (`A-101`, or a view of it `A-101/2`): its region's, else the set
+/// index's, else its number's letters.
+fn sheet_discipline(job: &GuidedJob, sheet: &str) -> String {
+    let number = sheet.split('/').next().unwrap_or(sheet).trim();
+    if let Some(r) = job.sheet_regions.iter().find(|r| r.number.eq_ignore_ascii_case(number) && !r.discipline.trim().is_empty()) {
+        return r.discipline.trim().to_string();
+    }
+    let listed = job
+        .index
+        .as_ref()
+        .into_iter()
+        .chain(job.sheets.as_ref())
+        .filter_map(|i| i.get("sheets").and_then(Value::as_array))
+        .flatten()
+        .find(|sh| sh.get("number").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(number)))
+        .and_then(|sh| sh.get("discipline").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    listed.map_or_else(|| cadaddy_mepfix::sheet_facts::discipline_of(number), str::to_string)
+}
+
+/// A legend of a sheet that draws no devices (Q6683), kept to the rows that may type a device
+/// mark: a row naming a device kind ([`row_kind`]: a device's words, a fixture or equipment
+/// schedule's row) or one of a table that names a device trade (`devices.trade_table_words`,
+/// an `ELECTRICAL LEGEND` printed on an architectural sheet). A door, wall type, section or
+/// abbreviation row keeps its mark a mark of that sheet's trade.
+fn device_rows_only(l: &mut cadaddy_mepfix::device_types::Legend) {
+    let trade_words = cadaddy_mepfix::wordrules::words("devices.trade_table_words");
+    l.rows.retain(|_, r| {
+        let table = r.table.to_ascii_uppercase();
+        row_kind(r, false).is_some() || trade_words.iter().any(|w| table.contains(w))
+    });
+    let rows = &l.rows;
+    l.types.retain(|t| rows.contains_key(t));
+}
 
 /// Whether a legend row keys a line, not a device (Q6596): a utility, grading or boundary line's
 /// key (`S` SANITARY SEWER, `UGE` UNDERGROUND ELECTRIC LINE). Its description has a word of
@@ -39838,6 +39926,106 @@ mod tests {
         assert_eq!(census.unlisted.keys().collect::<Vec<_>>(), ["ZZ"], "the mark listed nowhere is still a question");
         // Kept in the stage's result and read back: the same legends.
         assert_eq!(schedule_legends_from(Some(&schedule_legends_json(&legends))), legends);
+    }
+
+    /// Q6683: an electrical plan's one-letter marks (`A`, `C`) its own legend doesn't list. The
+    /// architectural legend sheet's SYMBOLS LEGEND letters `A` (a wall type) beside its
+    /// abbreviations; the structural sheet's MARKS AND SYMBOLS LEGEND has a `C` row with no words
+    /// of its own, the title block's copyright line on its line. Neither types a device mark:
+    /// the marks stay unlisted (a question, or stray lettering when printed once or twice), none
+    /// placed with a kind of those words. A row of that sheet that
+    /// names a device (`D` DUPLEX RECEPTACLE), and a general sheet's ELECTRICAL LEGEND (`Q`, a
+    /// kind of its own words), still type theirs; the plan's own legend's `J` is a junction box.
+    #[test]
+    fn another_trades_legend_types_no_device_mark() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [
+            {"number": "E-1", "discipline": "E", "sheet_type": "plan", "level": "1"},
+            {"number": "QA-0", "discipline": "A", "sheet_type": "schedule"},
+            {"number": "QS-0", "discipline": "S", "sheet_type": "schedule"},
+            {"number": "QG-0", "discipline": "G", "sheet_type": "schedule"}
+        ]}));
+        job.sheets_loaded = true;
+        let span = |s: &mut crate::Session, job: &mut GuidedJob, number: &str, texts: &[(&str, f64, f64, f64)], marks: &[(&str, f64, f64)]| {
+            let lo = s.doc().map_or(0, |d| d.handseed);
+            add_sheet(s, texts, marks);
+            let hi = s.doc().map_or(0, |d| d.handseed);
+            job.sheet_spans.push(SheetSpan { sheet: number.into(), lo, hi });
+        };
+        let mut marks: Vec<(&str, f64, f64)> = (0..3).map(|i| ("A", 100.0 + 40.0 * f64::from(i), 300.0)).collect();
+        marks.extend((0..2).map(|i| ("C", 100.0 + 40.0 * f64::from(i), 200.0)));
+        marks.extend((0..2).map(|i| ("D", 100.0 + 40.0 * f64::from(i), 100.0)));
+        marks.extend((0..2).map(|i| ("Q", 300.0 + 40.0 * f64::from(i), 100.0)));
+        marks.extend((0..2).map(|i| ("J", 300.0 + 40.0 * f64::from(i), 200.0)));
+        let plan = [
+            ("ELECTRICAL PLAN", 500.0, 900.0, 8.0),
+            ("SYMBOL LEGEND", 700.0, 800.0, 8.0),
+            ("J", 700.0, 772.0, 5.0),
+            ("JUNCTION BOX", 730.0, 772.0, 5.0),
+            ("TC", 700.0, 760.0, 5.0),
+            ("TIME CLOCK", 730.0, 760.0, 5.0),
+        ];
+        span(&mut s, &mut job, "E-1", &plan, &marks);
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-1", "1", "E", "plan", 0.0) });
+        // The architectural legend sheet: its symbols legend beside its abbreviations.
+        let arch = [
+            ("SYMBOLS LEGEND", 2100.0, 800.0, 8.0),
+            ("A", 2100.0, 780.0, 5.0),
+            ("WALL TYPE, SEE THE PARTITION TYPES", 2130.0, 780.0, 5.0),
+            ("1", 2100.0, 768.0, 5.0),
+            ("KEYED NOTE, SEE THE NOTES ON THE SHEET", 2130.0, 768.0, 5.0),
+            ("D", 2100.0, 756.0, 5.0),
+            ("DUPLEX RECEPTACLE", 2130.0, 756.0, 5.0),
+            ("ABBREVIATIONS", 2400.0, 800.0, 8.0),
+            ("DR - DOOR", 2400.0, 779.0, 5.0),
+            ("OD - OUTSIDE DIAMETER", 2400.0, 767.0, 5.0),
+        ];
+        span(&mut s, &mut job, "QA-0", &arch, &[]);
+        job.sheet_regions.push(SheetRegion { rect: [2000.0, 0.0, 3000.0, 1000.0], ..region("QA-0", "", "A", "schedule", 2000.0) });
+        // The structural sheet: a `C` row of no words, the title block's line on its line.
+        let structural = [
+            ("MARKS AND SYMBOLS LEGEND", 4100.0, 800.0, 8.0),
+            ("C", 4100.0, 780.0, 5.0),
+            ("B", 4100.0, 768.0, 5.0),
+            ("BEAM MARK, SEE THE FRAMING PLAN", 4130.0, 768.0, 5.0),
+            ("NO USE WITHOUT THE WRITTEN CONSENT OF THE DESIGNER", 4800.0, 780.0, 5.0),
+        ];
+        span(&mut s, &mut job, "QS-0", &structural, &[]);
+        job.sheet_regions.push(SheetRegion {
+            rect: [4000.0, 0.0, 5000.0, 1000.0],
+            title_block: Some([4780.0, 0.0, 5000.0, 1000.0]),
+            ..region("QS-0", "", "S", "schedule", 4000.0)
+        });
+        // A general sheet's electrical legend: its rows still type the plans' marks.
+        let general = [
+            ("ELECTRICAL LEGEND", 6100.0, 800.0, 8.0),
+            ("Q", 6100.0, 780.0, 5.0),
+            ("NIGHT GLOW MARKER, 24V", 6130.0, 780.0, 5.0),
+            ("TC2", 6100.0, 768.0, 5.0),
+            ("TIME CLOCK", 6130.0, 768.0, 5.0),
+        ];
+        span(&mut s, &mut job, "QG-0", &general, &[]);
+        job.sheet_regions.push(SheetRegion { rect: [6000.0, 0.0, 7000.0, 1000.0], ..region("QG-0", "", "G", "schedule", 6000.0) });
+        let census = device_census(&s, &job, &[], &[]);
+        let of = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).collect::<Vec<_>>();
+        let kinds: Vec<(String, String, String)> = census.placed.iter().map(|d| (d.tag.clone(), d.kind.clone(), d.kind_source.clone())).collect();
+        assert!(of("A").is_empty() && of("C").is_empty(), "marks typed by another trade's legend: {kinds:?} ({:?})", census.not_device);
+        assert!(
+            census.placed.iter().all(|d| !d.kind_source.starts_with("QA-0 SYMBOLS LEGEND: A") && !d.kind_source.starts_with("QS-0")),
+            "{kinds:?}"
+        );
+        // Unlisted: `A`, printed three times, a question; `C`, printed twice, stray lettering.
+        assert!(
+            census.unlisted.contains_key("A") && census.stray.contains("C"),
+            "{:?} {:?} ({:?})",
+            census.unlisted,
+            census.stray,
+            census.not_device
+        );
+        assert!(of("D").len() == 2 && of("D").iter().all(|d| d.kind == "receptacle"), "a row naming a device: {kinds:?}");
+        assert!(of("Q").len() == 2 && of("Q").iter().all(|d| d.kind == "legend:night glow marker 24v"), "an electrical legend: {kinds:?}");
+        assert!(of("J").len() == 2 && of("J").iter().all(|d| d.kind_source.is_empty() || d.kind_source.contains("JUNCTION")), "{kinds:?}");
     }
 
     /// Q6638: the set's legend sheet, no plan the job loads, still speaks for the plans: its

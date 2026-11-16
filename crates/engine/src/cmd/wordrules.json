@@ -4549,6 +4549,26 @@
     }
    ]
   },
+  "devices.trade_table_words": {
+   "source": "drafting convention: words of a legend's or schedule's heading that name a trade that draws devices (`ELECTRICAL LEGEND`, `FIRE ALARM SYMBOLS`); such a table on an architectural, structural or general sheet still types device marks (Q6683)",
+   "words": [
+    "ELECTRICAL",
+    "LIGHTING",
+    "LUMINAIRE",
+    "POWER",
+    "FIRE ALARM",
+    "LOW VOLTAGE",
+    "TECHNOLOGY",
+    "TELECOM",
+    "SECURITY",
+    "PLUMBING",
+    "MECHANICAL",
+    "HVAC",
+    "FIRE PROTECTION",
+    "SPRINKLER",
+    "DEVICE"
+   ]
+  },
   "sheets.trade_heading_words": {
    "source": "drafting convention: the words a table heading names a trade by, per discipline letter (value) (moved from guided.rs `trade_names`)",
    "groups": [
