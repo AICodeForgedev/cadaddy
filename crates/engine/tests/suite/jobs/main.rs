@@ -44,6 +44,7 @@ mod doccheck;
 mod doorside;
 mod drywall_views;
 mod duct3d_truth;
+mod element_add;
 mod elemprops;
 mod emtsize;
 mod equip_mounting;
