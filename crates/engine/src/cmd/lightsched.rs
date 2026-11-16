@@ -664,7 +664,7 @@ mod tests {
         for (v, x) in [("ID", 23.234), ("FIXTURE DESCRIPTION", 23.861), ("MANUFACTURER", 26.113), ("MODEL", 28.113), ("REMARKS", 30.112)] {
             texts.push(at(v, x, 22.231, 0.125));
         }
-        for (i, (mark, what)) in [("P-1", "WATER CLOSET"), ("P-2", "LAVATORY"), ("P-3", "MOP SINK")].iter().enumerate() {
+        for (i, (mark, what)) in [("PZ-71", "WATER CLOSET"), ("PZ-72", "LAVATORY"), ("PZ-73", "MOP SINK")].iter().enumerate() {
             let y = 21.62 - 0.3 * i as f64;
             texts.extend([at(mark, 23.343, y, 0.094), at(what, 23.866, y, 0.094), at("MAKER THREE", 26.116, y, 0.094), at("WC-1", 28.116, y, 0.094)]);
         }
