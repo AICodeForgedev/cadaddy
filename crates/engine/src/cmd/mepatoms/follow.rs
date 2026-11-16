@@ -596,7 +596,7 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
         // The family, the cable or raceway it is on, the box the rules give its gangs now.
         let fam = d.model.get(main).map_or("device", |e| family(e));
         let on_cable = rule_box(fam, n, true).is_some_and(|b| b.item == text(&bps, "item"))
-            && !rule_box(fam, n, false).is_some_and(|b| b.item == text(&bps, "item"));
+            && rule_box(fam, n, false).is_none_or(|b| b.item != text(&bps, "item"));
         let ring_size_one =
             rules().box_choice(fam).map(|c| c.ring_size.trim().to_string()).filter(|r| !r.is_empty()).unwrap_or_else(|| rules().ring.size.clone());
         // What is joined to the box: rings, the fittings in it, the pieces landing in it.
