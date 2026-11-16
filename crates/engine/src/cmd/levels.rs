@@ -1445,6 +1445,7 @@ mod tests {
             deck_in: None,
             deck_status: None,
             source: String::new(),
+            layout: None,
         });
         store(&mut s, &sp).unwrap();
         s.execute("levels.set", &json!({ "name": "L4", "height_ft": 8.09375 })).unwrap();

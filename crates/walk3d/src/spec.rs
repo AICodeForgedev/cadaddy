@@ -991,6 +991,79 @@ pub struct RoofFraming {
     /// The note that names the framing, and its sheet (`S-1: ROOF TRUSSES @ 24" OC`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
+    /// The truss layout drawing read for the roof (Q6690): when there is one, the roof's members
+    /// are the trusses it draws, not a spacing across the roof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<TrussLayout>,
+}
+
+/// A truss layout shop drawing as read (Q6690): each drawn member line on its plan pages (page
+/// units, as drawn) with its label, the grid bubbles each page draws (to lay it onto the model),
+/// and the truss designs (label, quantity, plies, type) its design pages give.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrussLayout {
+    /// The document it was read from (its file name).
+    pub doc: String,
+    pub pages: Vec<TrussLayoutPage>,
+    pub designs: Vec<TrussDesign>,
+}
+
+/// One plan page of a truss layout: its drawn trusses and grid bubbles, page units.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrussLayoutPage {
+    pub page: u32,
+    pub trusses: Vec<DrawnTruss>,
+    pub bubbles: Vec<LayoutBubble>,
+    /// The page's label height (page units): its tolerances are measured in it.
+    pub text_h: f64,
+}
+
+/// A truss the layout draws: its label and its two ends (bearing to bearing, as drawn).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrawnTruss {
+    pub label: String,
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    /// Its label was printed on it (false: it took the label of a like line, same colour and
+    /// length, as layouts label one of a run).
+    pub labelled: bool,
+}
+
+/// A grid bubble on a layout page: its label and centre (page units), and the end of the grid
+/// line it heads (the line's direction tells which way the grid runs).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutBubble {
+    pub label: String,
+    pub at: [f64; 2],
+    /// The grid line runs up and down the page (it fixes an x), else across it (a y).
+    pub vertical: bool,
+}
+
+/// A truss design as its design page (or the layout's truss list) gives it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrussDesign {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qty: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ply: Option<u32>,
+    /// `common`, `girder`, `gable`, `flat`, `mono`, ... (the type's words, rule data); empty when
+    /// the design names none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// The type as printed (`COMMON`, `GABLE`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub type_text: String,
+    /// Its overall height, inches, when the design gives it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height_in: Option<f64>,
+    /// The page it was read from.
+    pub page: u32,
 }
 
 /// A parapet height read from an elevation (above the roof line), for the roofs of a level. A

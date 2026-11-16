@@ -33168,6 +33168,44 @@ fn roof_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
     };
     let mut out = Vec::new();
     let mut general_deck: Option<Option<(f64, String)>> = None;
+    // The truss layout among the submittals (Q6690): the trusses it draws frame the main roof
+    // (the lowest roof level), not a spacing across it. Several files are one layout.
+    let main_roof = roofs
+        .iter()
+        .min_by(|a, b| {
+            let el = |n: &str| sp.level(n).map_or(f64::INFINITY, |l| l.elevation_ft);
+            el(a).total_cmp(&el(b))
+        })
+        .cloned();
+    let truss_layout = {
+        let (layouts, unread) = super::trusslayout::read_files(&job.submittals);
+        for (f, e) in unread.iter().take(20) {
+            progress_line(&format!("  truss layout: {f} not read: {e}"));
+        }
+        let mut all: Option<cadaddy_walk3d::TrussLayout> = None;
+        for l in layouts {
+            progress_line(&format!(
+                "  truss layout {}: {} plan page(s), {} drawn trusses, {} designs",
+                l.doc,
+                l.pages.len(),
+                l.pages.iter().map(|p| p.trusses.len()).sum::<usize>(),
+                l.designs.len()
+            ));
+            match all.as_mut() {
+                None => all = Some(l),
+                Some(a) => {
+                    a.doc = format!("{}; {}", a.doc, l.doc).chars().take(400).collect();
+                    a.pages.extend(l.pages);
+                    for d in l.designs {
+                        if !a.designs.iter().any(|x| x.label.eq_ignore_ascii_case(&d.label)) {
+                            a.designs.push(d);
+                        }
+                    }
+                }
+            }
+        }
+        all
+    };
     for roof in &roofs {
         let of_level =
             |r: &SheetRegion| std::iter::once(&r.level).chain(r.levels.iter()).any(|l| !l.is_empty() && level_name(l).eq_ignore_ascii_case(roof));
@@ -33180,6 +33218,31 @@ fn roof_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
             }
         }
         let mut framing = super::exterior::read_framing(s.doc()?, &regions, roof);
+        if let Some(layout) = truss_layout.clone().filter(|_| main_roof.as_ref() == Some(roof)) {
+            match framing.as_mut() {
+                Some(f) => f.layout = Some(layout),
+                None => {
+                    // No note names the framing: the layout's trusses, as deep as its tallest
+                    // design (else the rule's usual), at the rule's spacing for what it doesn't draw.
+                    let rule = super::exterior::framing_rule();
+                    let tallest = layout.designs.iter().filter_map(|d| d.height_in).fold(None, |m: Option<f64>, h| Some(m.map_or(h, |m| m.max(h))));
+                    let st = |read: bool| Some(if read { cadaddy_walk3d::ValueStatus::Read } else { cadaddy_walk3d::ValueStatus::Default });
+                    framing = Some(cadaddy_walk3d::RoofFraming {
+                        level: roof.clone(),
+                        member: "truss".into(),
+                        spacing_in: rule.spacing_in,
+                        depth_in: tallest.unwrap_or(rule.depth_in),
+                        spacing_status: st(false),
+                        depth_status: st(tallest.is_some()),
+                        bearing_ft: None,
+                        deck_in: None,
+                        deck_status: None,
+                        source: format!("truss layout {}", layout.doc.chars().take(120).collect::<String>()),
+                        layout: Some(layout),
+                    });
+                }
+            }
+        }
         if let Some(f) = framing.as_mut() {
             // No deck on its own sheets: the structural general notes' roof deck, read once.
             if f.deck_status != Some(cadaddy_walk3d::ValueStatus::Read) {

@@ -1399,6 +1399,7 @@ mod tests {
             deck_in: None,
             deck_status: None,
             source: String::new(),
+            layout: None,
         };
         // Storey 0..8 under a roof at 10.
         assert!(set_height_check(0.0, 8.0, 10.0, "ROOF", true, None).is_ok());
