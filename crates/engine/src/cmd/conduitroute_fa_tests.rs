@@ -496,7 +496,7 @@ fn a_power_supply_goes_in_a_service_room_else_on_the_corridor_never_in_a_unit_or
     assert_eq!(pick(&rooms[..2]), None);
 }
 
-/// The fire alarm equipment elements of the model: handle â†’ (tag, plan centre in inches).
+/// The fire alarm equipment elements of the model: handle → (tag, plan centre in inches).
 fn fa_units(s: &crate::Session) -> BTreeMap<String, (String, [f64; 2])> {
     let d = s.doc().expect("doc");
     d.model
