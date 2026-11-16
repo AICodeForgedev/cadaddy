@@ -374,3 +374,125 @@ fn bad_input_is_refused_with_an_error() {
         assert!(s.execute(cmd, &p).is_err(), "{cmd} refused: {p}");
     }
 }
+
+/// The elements `bim.tree` files under each category, and the takeoff's lines' elements.
+fn tree_and_takeoff(s: &mut Session) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeSet<String>, Value) {
+    let tree = s.execute("bim.tree", &json!({"limit": 1000})).expect("tree");
+    let mut cat = std::collections::BTreeMap::new();
+    for lv in tree["levels"].as_array().into_iter().flatten() {
+        for tr in lv["trades"].as_array().into_iter().flatten() {
+            for c in tr["categories"].as_array().into_iter().flatten() {
+                for ty in c["types"].as_array().into_iter().flatten() {
+                    for e in ty["elements"].as_array().into_iter().flatten() {
+                        cat.insert(e["handle"].as_str().unwrap_or_default().to_string(), c["name"].as_str().unwrap_or_default().to_string());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cat.len() as u64, tree["total"].as_u64().unwrap_or(0), "every element listed: {tree}");
+    let takeoff = s.execute("bim.takeoff", &json!({"group_by": "level", "keep": false})).expect("takeoff");
+    let on: std::collections::BTreeSet<String> = takeoff["lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|l| l["elements"].as_array().into_iter().flatten())
+        .filter_map(|h| h.as_str().map(str::to_string))
+        .collect();
+    (cat, on, takeoff)
+}
+
+#[test]
+fn every_element_the_tree_counts_is_on_a_takeoff_and_bom_line() {
+    // Q6724: elements placed under a family the rules data lists only as a generic name, or as
+    // door hardware on a door, were in the tree and the AR export but on no takeoff or BOM line.
+    let mut s = built();
+    let [_, _, _, door] = place_four(&mut s);
+    let mut hinges = Vec::new();
+    for _ in 0..3 {
+        let h =
+            s.execute("element.add", &json!({"family": "door hardware", "host": door, "kind": "hinge", "type": "Hinge 4-1/2 BB"})).expect("hinge");
+        hinges.push(h["element"]["handle"].as_str().unwrap().to_string());
+    }
+    let closer = s.execute("element.add", &json!({"family": "closer", "host": door, "bottom_ft": 6.5})).expect("closer");
+    let closer = closer["element"]["handle"].as_str().unwrap().to_string();
+    let mut planters = Vec::new();
+    for x in [25.0, 30.0] {
+        let g = s
+            .execute("element.add", &json!({"family": "Planter Box", "level": "L1", "at": [x, 5], "unit": "ft", "size_in": [48, 24, 30]}))
+            .expect("generic");
+        planters.push(g["element"]["handle"].as_str().unwrap().to_string());
+    }
+    // The hinges: an item of the door's hardware on it (its level, at its middle, about the
+    // lever's height), each a hinge piece of the openings trade.
+    let (lo, hi) = body_ft(&s, &hinges[0]);
+    assert!(near((lo[0] + hi[0]) / 2.0, 8.0) && near(lo[2], 3.0), "on the door at its middle: {lo:?} {hi:?}");
+    let (lo, _) = body_ft(&s, &closer);
+    assert!(near(lo[2], 6.5), "{lo:?}");
+    assert_eq!(prop(&s, &hinges[0], "trade"), "openings");
+    let c = s.execute("bim.count", &json!({"trade": "openings", "kind": "hinge"})).expect("count");
+    assert_eq!(c["count"].as_u64(), Some(3), "{c}");
+
+    // The check: every element the tree counts is on a takeoff line, category by category.
+    let (cat, on, takeoff) = tree_and_takeoff(&mut s);
+    let mut off: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (h, c) in &cat {
+        if !on.contains(h) {
+            *off.entry(c.as_str()).or_default() += 1;
+        }
+    }
+    assert!(off.is_empty(), "tree elements on no takeoff line, by category: {off:?}\n{}", takeoff["csv"]);
+    let line_of = |h: &str| {
+        takeoff["lines"].as_array().into_iter().flatten().find(|l| l["elements"].as_array().is_some_and(|e| e.iter().any(|x| x == h))).cloned()
+    };
+    let hinge_line = line_of(&hinges[0]).expect("a hinge line");
+    assert_eq!(hinge_line["count"], json!(3.0), "{hinge_line}");
+    assert_eq!(hinge_line["unit"], "each", "{hinge_line}");
+    assert!(hinge_line.to_string().contains("Hinge 4-1/2 BB"), "{hinge_line}");
+    let planter_line = line_of(&planters[0]).expect("a planter line");
+    assert_eq!(planter_line["count"], json!(2.0), "{planter_line}");
+    assert_eq!(planter_line["category"], "planter box", "{planter_line}");
+    assert_eq!(planter_line["level"], "L1", "{planter_line}");
+    // The BOM has them too.
+    let bom = s.execute("bim.bom", &json!({})).expect("bom");
+    let in_bom = |h: &str| bom["lines"].as_array().into_iter().flatten().any(|l| l["elements"].as_array().is_some_and(|e| e.iter().any(|x| x == h)));
+    for h in hinges.iter().chain(&planters).chain([&closer]) {
+        assert!(in_bom(h), "{h} in a BOM line");
+    }
+}
+
+#[test]
+fn built_walls_of_a_type_no_wall_mark_names_are_taken_off() {
+    // Q6724: the spec's wall marks name the partitions of L1; a wall of another type built there
+    // (a shaft wall placed by hand) was counted on no line: its length and its element nowhere.
+    let mut s = Session::empty();
+    s.open_drawing(Drawing::new_imperial(), "Sample Floor Plan", None);
+    let sp = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}],
+        "wall_types": [{"name": "Partition", "thickness_in": 6}, {"name": "Shaft", "thickness_in": 8}],
+        "walls": [{"level": "L1", "a": [0, 0], "b": [240, 0], "wall_type": "Partition"}],
+    });
+    s.execute("bspec.set", &json!({"replace": true, "spec": sp})).expect("spec");
+    let wall = |s: &mut Session, ty: &str, y: f64| {
+        let w = s
+            .execute("element.add", &json!({"family": "wall", "level": "L1", "start": [0, y], "end": [20, y], "unit": "ft", "type": ty}))
+            .expect("wall");
+        w["element"]["handle"].as_str().unwrap().to_string()
+    };
+    let partition = wall(&mut s, "Partition", 0.0);
+    let shaft = wall(&mut s, "Shaft", 12.0);
+    let (cat, on, takeoff) = tree_and_takeoff(&mut s);
+    assert_eq!(cat.get(&shaft).map(String::as_str), Some("Walls"));
+    for h in [&partition, &shaft] {
+        assert!(on.contains(h), "{h} on a takeoff line: {}", takeoff["csv"]);
+    }
+    let shaft_lf = takeoff["lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["unit"] == "lf" && l["elements"].as_array().is_some_and(|e| e.iter().any(|x| x == shaft.as_str())))
+        .expect("the shaft wall's line");
+    assert!((shaft_lf["qty"].as_f64().unwrap_or(0.0) - 20.0).abs() < 0.5, "{shaft_lf}");
+    assert!(shaft_lf["item"].as_str().unwrap_or_default().contains("Shaft"), "{shaft_lf}");
+}
