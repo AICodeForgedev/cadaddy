@@ -1419,9 +1419,58 @@
     }
    ]
   },
-  "equipment.air_device_system": {
-   "source": "trade practice: an air device mark's letters and the air system it serves (CD-1: supply) (moved from equip_reader.rs)",
+  "equipment.air_device_duty_words": {
+   "source": "drafting convention: the words an air device schedule row's type or description prints (`SUPPLY DIFFUSER`, `RETURN GRILLE`, `EXHAUST REGISTER`) and the air system the device serves; the first word the row prints, in this order, decides (Q6698)",
    "pairs": [
+    [
+     "EXHAUST",
+     "EA"
+    ],
+    [
+     "TRANSFER",
+     "RA"
+    ],
+    [
+     "RETURN",
+     "RA"
+    ],
+    [
+     "SUPPLY",
+     "SA"
+    ],
+    [
+     "DIFFUSER",
+     "SA"
+    ]
+   ]
+  },
+  "equipment.air_device_system": {
+   "source": "trade practice: an air device mark's letters and the air system it serves (CD-1: supply; S-1 supply, R-1 return, E-1 exhaust, the one-letter marks a mechanical plan tags its diffusers and grilles with, and SA1, RA1, EA1, types named by the air system they serve, Q6698; T- is left out: it marks thermostats too) (moved from equip_reader.rs)",
+   "pairs": [
+    [
+     "SA",
+     "SA"
+    ],
+    [
+     "RA",
+     "RA"
+    ],
+    [
+     "EA",
+     "EA"
+    ],
+    [
+     "S",
+     "SA"
+    ],
+    [
+     "R",
+     "RA"
+    ],
+    [
+     "E",
+     "EA"
+    ],
     [
      "CD",
      "SA"

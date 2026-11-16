@@ -4052,6 +4052,10 @@ struct DeviceCensus {
     fates: Vec<(u64, super::inventory::MarkFate)>,
 }
 
+/// Two air devices of one level closer than this (feet) are one device read twice (the plans'
+/// reading and the reading by the air device schedule's marks, Q6698).
+const AIR_DEVICE_SAME_FT: f64 = 2.0;
+
 /// An unlisted tag printed by fewer symbols than this is stray lettering, not a question.
 const MIN_REPEATED_TAG: usize = 3;
 /// Most crops drawn for unlisted tags.
@@ -8990,6 +8994,58 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                         found.air_devices.iter().take(20).map(|t| t.tag.as_str()).collect::<Vec<_>>().join(", ")
                     ));
                     sp.mep.air_device_schedule = std::mem::take(&mut found.air_devices);
+                }
+                // The air devices the plans tag with the schedule's own marks (Q6698): a mark is
+                // an air device's by the schedule that lists it, whatever its letters (`S1`,
+                // `R1`), so each symbol a mechanical plan tags with one is that device, put onto
+                // its level's plan as the rest of its sheet was. One the plans' reading has
+                // already (the same place) is kept, given its mark if it had none.
+                if !sp.mep.air_device_schedule.is_empty() {
+                    let marks: Vec<String> = sp.mep.air_device_schedule.iter().map(|t| t.tag.clone()).collect();
+                    let bottom = sp.mep.band_bottom_ft("terminal").unwrap_or(8.5);
+                    let read = super::printmep::marked_air_devices(s.doc()?, &job_sheet_refs(job), job_units_per_foot(s), &marks, bottom);
+                    let upf_t = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+                    let (mut added, mut had, mut tagged, mut unplaced) = (0usize, 0usize, 0usize, 0usize);
+                    let mut by_mark: BTreeMap<String, usize> = BTreeMap::new();
+                    for mut t in read {
+                        let Some(m) = sim(t.at, &t.level) else {
+                            unplaced += 1;
+                            continue;
+                        };
+                        t.at = m.apply(t.at);
+                        let key = cadaddy_mepfix::duct_reader::mark_key(&t.tag);
+                        let reach = AIR_DEVICE_SAME_FT * upf_t;
+                        let same = sp.mep.terminals.iter_mut().find(|o| {
+                            o.level == t.level && (o.at[0] - t.at[0]).hypot(o.at[1] - t.at[1]) <= reach && !o.terminal_kind.starts_with("sprinkler")
+                        });
+                        if let Some(o) = same {
+                            had += 1;
+                            if o.tag.trim().is_empty() {
+                                o.tag.clone_from(&t.tag);
+                                o.cfm = o.cfm.or(t.cfm);
+                                tagged += 1;
+                            }
+                            continue;
+                        }
+                        if let Some((kind, sys)) = sp
+                            .mep
+                            .air_device_schedule
+                            .iter()
+                            .find(|r| cadaddy_mepfix::duct_reader::mark_key(&r.tag) == key)
+                            .and_then(super::printmep::air_device_duty)
+                        {
+                            t.terminal_kind = kind.to_string();
+                            t.system = sys.to_string();
+                        }
+                        *by_mark.entry(t.tag.trim().to_ascii_uppercase()).or_default() += 1;
+                        sp.mep.terminals.push(t);
+                        added += 1;
+                    }
+                    if added + had + unplaced > 0 {
+                        progress_line(&format!(
+                            "  air devices the plans tag with the air device schedule's marks: {added} added {by_mark:?}, {had} read already ({tagged} given their mark), {unplaced} on sheets not placeable"
+                        ));
+                    }
                 }
                 let read_n = found.candidates.len();
                 found.choose(|e| match sim(e.min, &e.level) {
@@ -24830,7 +24886,7 @@ fn dampers_step(
             })
             .collect()
     };
-    // The legends: each plan's own (taken first by [`dampers::meaning`]), then the mechanical
+    // The legends: each plan's own (taken first by [`dampers::meaning_in`]), then the mechanical
     // legend sheets', the other mechanical plans', then the electrical sheets' (a set printing the
     // mechanical abbreviations on an electrical sheet).
     let mut rows: Vec<dampers::LegendEntry> = Vec::new();
@@ -24862,7 +24918,7 @@ fn dampers_step(
     let mut read_on: BTreeMap<String, usize> = BTreeMap::new();
     let mut codes_by_sheet: Vec<Value> = Vec::new();
     for sh in &sheets {
-        let known = |c: &str| dampers::meaning(c, &sh.r.number, &rows).is_some();
+        let known = |c: &str| dampers::meaning_in(c, &sh.r.number, &rows, &sp.mep.air_device_schedule).is_some();
         let tags = dampers::tags(&sh.texts, &sh.segs, &sh.rounds, &rows, &known);
         let mut codes: BTreeMap<String, usize> = BTreeMap::new();
         for tg in &tags {
@@ -24896,7 +24952,7 @@ fn dampers_step(
             }
         }
         for tag in tags {
-            let Some(m) = dampers::meaning(&tag.code, &sh.r.number, &rows) else { continue };
+            let Some(m) = dampers::meaning_in(&tag.code, &sh.r.number, &rows, &sp.mep.air_device_schedule) else { continue };
             let Some(kind) = m.kind else {
                 let e = not_dampers.entry(tag.code.clone()).or_insert((0, m.source.clone()));
                 e.0 += 1;
@@ -25006,7 +25062,30 @@ fn dampers_step(
             .collect()
     };
     let tags_read = found.len();
-    let (mut placed, unplaced) = dampers::place(found, ducts.get(..n_drawn).unwrap_or(&ducts), &walls, upf);
+    let (mut placed, mut unplaced) = dampers::place(found, ducts.get(..n_drawn).unwrap_or(&ducts), &walls, upf);
+    // A code the trades also mark air devices with (`SD`), read by the rules data alone: a damper
+    // only in a duct at a rated wall; elsewhere the air device the plans tag (Q6698).
+    {
+        let why = format!("{} ({})", "rules data: an air device's letters too, and not in a duct at a rated wall", r.air_device_codes_source);
+        let mut not_here = |f: &Found| {
+            let e = not_dampers.entry(f.code.clone()).or_insert((0, why.clone()));
+            e.0 += 1;
+        };
+        placed.retain(|p| {
+            let keep = !dampers::air_device_code_by_rule(&p.found) || p.wall.and_then(|w| walls.get(w)).is_some_and(|w| w.rating.is_some());
+            if !keep {
+                not_here(&p.found);
+            }
+            keep
+        });
+        unplaced.retain(|(f, _)| {
+            let keep = !dampers::air_device_code_by_rule(f);
+            if !keep {
+                not_here(f);
+            }
+            keep
+        });
+    }
     let all_crossings = dampers::crossings(&ducts, &walls);
     // A rated damper with no wall in reach: the rated wall along its duct, else the architectural
     // plans' rated wall type tag there that the model has without its rating (or not at all).

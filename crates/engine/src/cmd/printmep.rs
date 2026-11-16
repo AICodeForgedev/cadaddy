@@ -392,6 +392,15 @@ fn reference_title(title: &str) -> Option<&'static str> {
     cadaddy_mepfix::wordrules::pairs("sheets.reference_words").iter().find(|(w, _)| up.contains(w)).map(|(_, k)| *k)
 }
 
+/// Whether the cut-out sheet `sub` says it is a plan: its title block's title or one of its view
+/// titles names a plan (rules data `sheets.plan_view_words`, none of `sheets.not_plan_view_words`).
+fn titled_plan(sub: &Drawing) -> bool {
+    use cadaddy_mepfix::sheet_facts;
+    let texts = sheet_facts::texts(sub);
+    sheet_facts::identify_sheet(&texts).is_some_and(|id| sheet_facts::names_a_plan(&id.title))
+        || sheet_facts::view_titles(sub, &texts).iter().any(|v| sheet_facts::names_a_plan(&v.title))
+}
+
 /// Whether the cut-out sheet `sub` is a details/schedules/diagrams sheet by its own titles: its
 /// title block's title, else (no title read) its view titles when there are several and every
 /// one is a reference view's.
@@ -470,9 +479,12 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
         ..BuildingSpec::default()
     };
     // A notes sheet (DO NOT SCALE, as the per-sheet duct read skips): its schedule tables'
-    // parallel lines are not ducts.
+    // parallel lines are not ducts. A plan prints the same general note (DO NOT SCALE, REFER TO
+    // ARCHITECTURAL DRAWINGS) in its notes column: a sheet whose title or a view title names a
+    // plan is read (Q6698: a mechanical floor plan with general notes read nothing).
     if trade == MepKind::Duct
         && let Some(note) = super::import_check::detect_do_not_scale(&sub)
+        && !titled_plan(&sub)
     {
         read.warnings.push(format!("{}: a notes sheet (\"{note}\"): no ducts read", sh.number));
         return (Mep::default(), read);
@@ -644,6 +656,74 @@ pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Opti
         add(&mut out.mep, mep, room);
     }
     out
+}
+
+/// The air devices each mechanical plan of `sheets` draws tagged with a mark of the set's air
+/// device schedule (`marks`, as the schedule prints them), in each sheet's own place (Q6698): a
+/// mark is an air device's by the schedule that lists it, whatever its letters (`S1`, `R1`), so
+/// a symbol the plan tags with it is that device. The plans [`read_sheet`] reads ducts on, by
+/// the same rules (a notes, details or schedules sheet draws none); each on its sheet's level
+/// (and the other levels a typical plan stands for), `bottom_ft` its bottom. Every device is
+/// typed by the plan's tag (its mark, neck size, airflow); [`air_device_duty`] gives its kind
+/// from its schedule row.
+pub(crate) fn marked_air_devices(d: &Drawing, sheets: &[SheetRef], upf: f64, marks: &[String], bottom_ft: f64) -> Vec<cadaddy_walk3d::MepTerminal> {
+    let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+    let mut out = Vec::new();
+    if marks.is_empty() {
+        return out;
+    }
+    for sh in sheets.iter().filter(|s| s.trade() == Some(MepKind::Duct)).take(MAX_SHEETS) {
+        let sub = sheet_drawing(d, sh);
+        if sub.model.is_empty() || (super::import_check::detect_do_not_scale(&sub).is_some() && !titled_plan(&sub)) || reference_sheet(&sub).is_some()
+        {
+            continue;
+        }
+        let sheet_upf = paper_units_per_foot(&sub, sh).unwrap_or(upf);
+        let found = cadaddy_mepfix::duct_reader::air_devices_marked(&sub, Some(sheet_upf), marks);
+        let mut levels = vec![sh.level.clone()];
+        levels.extend(extra_levels_for(sh));
+        for code in &levels {
+            let level = level_name(code);
+            for t in &found {
+                if out.len() >= MAX_SET_RUNS {
+                    return out;
+                }
+                let (kind, system) = super::readers::terminal_kind_of(&t.kind, &t.mark);
+                out.push(cadaddy_walk3d::MepTerminal {
+                    system: system.to_string(),
+                    level: level.clone(),
+                    at: [t.at.x, t.at.y],
+                    size_in: t.size_in.filter(|s| s[0].is_finite() && s[0] > 0.0 && s[1].is_finite()).unwrap_or([12.0, 12.0]),
+                    bottom_ft,
+                    terminal_kind: kind,
+                    objects: Vec::new(),
+                    source_sheet: sh.number.clone(),
+                    made: Default::default(),
+                    basis: String::new(),
+                    corrections: Vec::new(),
+                    tag: t.mark.clone(),
+                    cfm: t.cfm.filter(|c| c.is_finite() && *c > 0.0),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// What air an air device of the schedule row `row` moves, by the words its row prints (its
+/// type or description: `SUPPLY DIFFUSER`, `RETURN GRILLE`; rules data
+/// `equipment.air_device_duty_words`): its terminal kind and air system. None when the row names
+/// no duty.
+pub(crate) fn air_device_duty(row: &cadaddy_walk3d::AirDeviceType) -> Option<(&'static str, &'static str)> {
+    let text: String = row.properties.iter().take(64).map(|(k, v)| format!(" {k} {v} ")).collect::<String>().to_ascii_uppercase();
+    let sys = cadaddy_mepfix::wordrules::pairs("equipment.air_device_duty_words").iter().find(|(w, _)| text.contains(w)).map(|(_, s)| *s)?;
+    let kind = match sys {
+        "SA" => "supply_diffuser",
+        "RA" => "return_grille",
+        "EA" => "exhaust_grille",
+        _ => return None,
+    };
+    Some((kind, sys))
 }
 
 /// Additional level codes (beyond the primary) for a multi-level sheet.
@@ -1196,6 +1276,108 @@ mod tests {
         assert_eq!(sheet_drawing(&d, &sh).model.len(), 3);
     }
 
+    /// A grille drawn as a symbol the import folded (`PDF-SYM-n`), its tag kept as its attribute.
+    fn tagged_grille(d: &mut Drawing, at: [f64; 2], mark: &str) {
+        use cadaddy_doc::{Entity, EntityKind};
+        use cadaddy_geom::{Vec2, Vec3};
+        let name = "PDF-SYM-3";
+        if !d.blocks.contains_key(name) {
+            let mut b = cadaddy_doc::Block::new(name);
+            let h = 12.0;
+            let vertices = [[-h, -h], [h, -h], [h, h], [-h, h]].iter().map(|p| cadaddy_geom::PolyVertex::new(Vec2::new(p[0], p[1]))).collect();
+            let kind = EntityKind::LwPolyline(cadaddy_doc::LwPolyline { vertices, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false });
+            b.entities.push(Entity { handle: d.new_handle(), common: cadaddy_doc::Common::default(), kind });
+            for k in [-0.5, 0.0, 0.5] {
+                let kind = EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(-h, k * h, 0.0), b: Vec3::new(h, k * h, 0.0) });
+                b.entities.push(Entity { handle: d.new_handle(), common: cadaddy_doc::Common::default(), kind });
+            }
+            d.blocks.insert(name.into(), std::sync::Arc::new(b));
+        }
+        let attrib = cadaddy_doc::Attrib {
+            tag: "TAG".into(),
+            text: cadaddy_doc::Text {
+                insert: Vec3::new(at[0] + 16.0, at[1] + 4.0, 0.0),
+                align_pt: None,
+                height: 4.0,
+                value: mark.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::Left,
+                valign: cadaddy_doc::VAlign::Baseline,
+            },
+            invisible: false,
+            constant: false,
+            prompt: String::new(),
+            props: cadaddy_doc::AttribProps::default(),
+            multiline: None,
+            modes: cadaddy_doc::AttribModes::default(),
+        };
+        let ins = cadaddy_doc::Insert {
+            block: name.into(),
+            insert: Vec3::new(at[0], at[1], 0.0),
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            rotation: 0.0,
+            attribs: vec![attrib],
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            clip: None,
+        };
+        let common = cadaddy_doc::Common { layer: "PDF-GEOMETRY".into(), ..Default::default() };
+        d.add(&Space::Model, common, EntityKind::Insert(ins)).expect("insert");
+    }
+
+    /// Q6698: a mechanical plan's grilles tagged `S1` and `R1` (no rule's air device letters) are
+    /// the air devices of the set's air device schedule that lists those marks: each on the
+    /// sheet's level, with its mark; one tagged with no mark of the schedule (`K4`) is none. A
+    /// notes sheet draws none.
+    #[test]
+    fn a_plans_symbols_tagged_with_the_air_device_schedules_marks_are_its_air_devices() {
+        let mut d = Drawing::default();
+        tagged_grille(&mut d, [100.0, 100.0], "S1");
+        tagged_grille(&mut d, [400.0, 100.0], "R1");
+        tagged_grille(&mut d, [700.0, 100.0], "K4");
+        let sh = SheetRef { rect: [0.0, 0.0, 1000.0, 600.0], ..sheet("M-101", "M", "1", 0.0) };
+        let marks = vec!["S1".to_string(), "R-1".to_string()];
+        let got = marked_air_devices(&d, std::slice::from_ref(&sh), 12.0, &marks, 8.5);
+        let mut tags: Vec<(String, String, [f64; 2])> =
+            got.iter().map(|t| (t.tag.clone(), t.source_sheet.clone(), [t.at[0].round(), t.at[1].round()])).collect();
+        tags.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(tags, vec![("R1".into(), "M-101".into(), [400.0, 100.0]), ("S1".into(), "M-101".into(), [100.0, 100.0])]);
+        assert!(got.iter().all(|t| t.level == level_name("1") && (t.bottom_ft - 8.5).abs() < 1e-9));
+        // An electrical plan and a schedule with no marks read none.
+        assert!(marked_air_devices(&d, &[SheetRef { discipline: "E".into(), ..sh.clone() }], 12.0, &marks, 8.5).is_empty());
+        assert!(marked_air_devices(&d, std::slice::from_ref(&sh), 12.0, &[], 8.5).is_empty());
+        // A notes sheet (its general note, no plan title) draws none.
+        let note = cadaddy_doc::Text {
+            insert: cadaddy_geom::Vec3::new(800.0, 500.0, 0.0),
+            align_pt: None,
+            height: 4.0,
+            value: "DO NOT SCALE DRAWINGS".into(),
+            rotation: 0.0,
+            width_factor: 1.0,
+            oblique: 0.0,
+            style: "Standard".into(),
+            halign: cadaddy_doc::HAlign::Left,
+            valign: cadaddy_doc::VAlign::Baseline,
+        };
+        d.add(&Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(note)).expect("note");
+        assert!(marked_air_devices(&d, std::slice::from_ref(&sh), 12.0, &marks, 8.5).is_empty());
+        // The schedule row's words give the device's duty.
+        let row = |k: &str, v: &str| cadaddy_walk3d::AirDeviceType {
+            tag: "R1".into(),
+            properties: [(k.to_string(), v.to_string())].into_iter().collect(),
+            source: "M-601".into(),
+        };
+        assert_eq!(air_device_duty(&row("DESCRIPTION", "RETURN GRILLE")), Some(("return_grille", "RA")));
+        assert_eq!(air_device_duty(&row("TYPE", "SUPPLY DIFFUSER")), Some(("supply_diffuser", "SA")));
+        assert_eq!(air_device_duty(&row("SERVICE", "EXHAUST")), Some(("exhaust_grille", "EA")));
+        assert_eq!(air_device_duty(&row("MODEL", "XYZ-200")), None);
+    }
+
     #[test]
     fn a_notes_sheet_reads_no_ducts() {
         let mut s = Session::new();
@@ -1213,6 +1395,15 @@ mod tests {
         assert!(plain.runs > 0, "the same sheet without the note reads its duct: {plain:?}");
         assert!(mep.runs.is_empty(), "{notes:?}");
         assert!(notes.warnings.iter().any(|w| w.contains("notes sheet")), "{notes:?}");
+        // The same note in a plan's notes column: the plan's view title says it is one, so its
+        // duct is read (Q6698).
+        s.execute("text", &json!({"at": [20, 60], "text": "SECOND FLOOR HVAC PLAN", "height": 4})).expect("title");
+        s.execute("text", &json!({"at": [20, 52], "text": "SCALE: 1/4\" = 1'-0\"", "height": 2})).expect("scale");
+        let d = s.doc().expect("doc").clone();
+        let (mep, titled) = read_sheet(&d, &sh, MepKind::Duct, 12.0);
+        assert!(titled_plan(&sheet_drawing(&d, &sh)), "{titled:?}");
+        assert!(!mep.runs.is_empty(), "{titled:?}");
+        assert!(!titled.warnings.iter().any(|w| w.contains("notes sheet")), "{titled:?}");
     }
 
     #[test]
