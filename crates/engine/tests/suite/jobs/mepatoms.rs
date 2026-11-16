@@ -401,7 +401,7 @@ fn an_edit_off_the_model_leaves_the_stored_index_as_it_is() {
 
 /// A 20' x 10' room of 6" walls with the devices given as (kind, x ft, y ft, mounting height in),
 /// on circuit LP1-3.
-fn room_with(devices: &[(&str, f64, f64, f64)]) -> Session {
+pub(crate) fn room_with(devices: &[(&str, f64, f64, f64)]) -> Session {
     room_with_circuit(devices, "LP1-3")
 }
 
