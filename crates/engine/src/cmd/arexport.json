@@ -21,7 +21,9 @@
     "parts": ["atom"],
     "mep_pieces": ["strap", "staple", "connector", "coupling", "wire", "cable", "ring", "locknut", "bushing", "clip", "hanger", "support", "bend", "fitting"],
     "max_size_mm": 30,
-    "source": "the trades' loose pieces (studs, sheets, straps, staples, connectors, wire) and anything under 30 mm across: too small to see on a phone, and thousands of them"
+    "members": ["joist", "rim", "beam", "girder", "truss", "column", "post", "header", "brace"],
+    "member_min_mm": 600,
+    "source": "the trades' loose pieces (studs, sheets, straps, staples, connectors, wire) and anything under 30 mm across: too small to see on a phone, and thousands of them; a structural member (joist, rim, beam, girder, truss, column, post, header, brace) is judged by its size, not its part: one 600 mm long or more is kept (a joist is 12-18 ft)"
   },
   "colors": {
     "_comment": "RGB 0-255 by the element's system (the BIM view's trade keys), then by trade group; `default` for anything else. Context parts use their own colour with the context opacity.",

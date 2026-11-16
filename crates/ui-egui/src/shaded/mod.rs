@@ -549,6 +549,7 @@ fn switch_label(k: &str) -> &'static str {
         "m" => "M",
         "e" => "E",
         "p" => "P",
+        "structure" => crate::i18n::t("Structure"),
         "cabinets" => crate::i18n::t("Cabinets"),
         "branches" => crate::i18n::t("Branches"),
         "interior" => crate::i18n::t("Interior Walls"),

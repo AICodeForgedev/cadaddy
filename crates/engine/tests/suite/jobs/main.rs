@@ -123,6 +123,7 @@ mod stairs;
 mod stud_boxes;
 mod swing_joined;
 mod symbol_walls;
+mod systems_structure;
 mod tagidentity;
 mod takeoff_drywall_pieces;
 mod takeoff_one_source;

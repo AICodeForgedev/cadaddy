@@ -157,7 +157,7 @@ pub struct Look {
     /// The Room view's room (its number, else its name) on `level`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room: Option<String>,
-    /// The views' switches turned off: `m`, `e`, `p`, `cabinets`.
+    /// The views' switches turned off: `m`, `e`, `p`, `structure`, `cabinets`.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub switched_off: BTreeSet<String>,
     /// Furniture in the Room view (off unless turned on).
@@ -663,6 +663,7 @@ pub(crate) fn display_summary_in(
     let faded = std::cell::RefCell::new(std::collections::HashSet::new());
     let paints = std::cell::RefCell::new(HashMap::new());
     let drawn = std::cell::Cell::new(0usize);
+    let members = std::cell::RefCell::new(std::collections::HashSet::new());
     let own = if storey.is_none() { shown.level.as_deref().and_then(|l| super::storey::Storey::of(d, l)) } else { None };
     let storey = storey.or(own.as_ref());
     let mut out = compose_in(d, &shown, ghost, stack, storey, &|e, c| {
@@ -672,6 +673,9 @@ pub(crate) fn display_summary_in(
         let (s, w) = scope.shows_what(d, e, c);
         if s != Shown::No {
             drawn.set(drawn.get() + 1);
+            if matches!(w, bimviews::What::Member { .. }) {
+                members.borrow_mut().insert(e.handle);
+            }
             if systems {
                 let paint = scope.paint_what(e, c, w);
                 paints.borrow_mut().insert(e.handle, (paint, scope.role(e, c, w)));
@@ -688,6 +692,7 @@ pub(crate) fn display_summary_in(
     });
     let paints: HashMap<Handle, (Paint, Option<bimviews::Role>)> = paints.into_inner();
     let faded = faded.into_inner();
+    show_members(&mut out, &members.into_inner());
     let mut legend = Vec::new();
     if systems {
         bimviews::paint_systems(&mut out, &scope, look, ghost, &paints, &faded);
@@ -718,6 +723,45 @@ pub(crate) fn display_summary_in(
     }
     Some((out, Drew { drawn: drawn.get(), legend }))
 }
+
+/// The structural members a view draws (Q6689) shown whatever their layer: the trades' pieces
+/// sit on layers created off (they stay inside their walls until a person turns the layer on),
+/// but the view's structure switch is what shows a joist or a truss. Each member on a layer that
+/// is off or frozen moves, in the view's drawing only, to an on copy of its layer (its colour,
+/// linetype and weight kept); the layer's other pieces stay as they were.
+fn show_members(out: &mut Drawing, members: &std::collections::HashSet<Handle>) {
+    if members.is_empty() {
+        return;
+    }
+    let mut moved: Vec<Entity> = Vec::new();
+    let mut copies: BTreeMap<String, cadaddy_doc::Layer> = BTreeMap::new();
+    for h in members.iter().take(MAX_SCAN) {
+        let Some(e) = out.model.get(*h) else { continue };
+        let Some(l) = out.layer(&e.common.layer).filter(|l| !l.visible()) else { continue };
+        let name = format!("{}{MEMBER_LAYER_SUFFIX}", l.name.as_str());
+        copies.entry(name.clone()).or_insert_with(|| {
+            let mut c = l.clone();
+            c.name = name.as_str().into();
+            c.on = true;
+            c.frozen = false;
+            c
+        });
+        let mut c = (**e).clone();
+        c.common.layer = name.as_str().into();
+        moved.push(c);
+    }
+    for (name, l) in copies {
+        if out.layer(&name).is_none() {
+            out.layers.push(l);
+        }
+    }
+    for c in moved {
+        out.model.replace(c);
+    }
+}
+
+/// The suffix of the view drawing's on copy of a structural member's off layer ([`show_members`]).
+pub const MEMBER_LAYER_SUFFIX: &str = " (structure)";
 
 /// How far each level's built elements move so the storeys stack: each level is built over its
 /// own plan, and plans drawn side by side on one sheet would stand side by side. A level's base

@@ -112,10 +112,11 @@ impl View {
     }
 }
 
-/// The switches the views offer: the trades (M, E, P), cabinets (Floor and Room), furniture
-/// (Room only, off by default); the Systems view's branch work, interior walls and the site
-/// (objects off the building), each off by default.
-pub const SWITCHES: [&str; 8] = ["m", "e", "p", "cabinets", "furniture", "branches", "interior", "site"];
+/// The switches the views offer: the trades (M, E, P), the structural members (Systems, Floor
+/// and Room, Q6689), cabinets (Systems, Floor and Room), furniture (Systems and Room, off by
+/// default); the Systems view's branch work, interior walls and the site (objects off the
+/// building), each off by default.
+pub const SWITCHES: [&str; 9] = ["m", "e", "p", "structure", "cabinets", "furniture", "branches", "interior", "site"];
 
 /// The switches that are off until turned on.
 pub const OFF_BY_DEFAULT: [&str; 4] = ["furniture", "branches", "interior", "site"];
@@ -184,6 +185,14 @@ pub struct Rules {
     pub fire_main_words: Vec<String>,
     pub fire_branch_words: Vec<String>,
     pub raceway_atoms: Vec<String>,
+    /// The structural members (Q6689): a trade piece (`atom:<kind>`) or a built part of these
+    /// kinds (joists, rims, beams, girders, trusses, columns, posts, headers) is structure the
+    /// views draw (the Systems view in the structure palette row's colour, under the structure
+    /// switch); the trades' other pieces (studs, sheets, plates, blocking) stay inside their walls.
+    pub structure_members: Vec<String>,
+    /// A structural member this deep or deeper (inches, its middle dimension: a joist's depth,
+    /// a column's width) draws at the Systems view's `main` weight; shallower at `branch`.
+    pub structure_main_min_in: f64,
     pub floor_tolerance_ft: f64,
     pub hoistway_pad_ft: f64,
     pub max_follow: usize,
@@ -262,6 +271,8 @@ impl Default for Rules {
             fire_main_words: Vec::new(),
             fire_branch_words: Vec::new(),
             raceway_atoms: Vec::new(),
+            structure_members: Vec::new(),
+            structure_main_min_in: 18.0,
             floor_tolerance_ft: 0.25,
             hoistway_pad_ft: 1.0,
             max_follow: 20_000,
@@ -352,7 +363,13 @@ pub enum What {
     /// Walls, doors, windows, rooms, ceilings, stairs, roof (not floors).
     Arch,
     Floor,
+    /// Footings and other structure that is not a member: the shell's.
     Structure,
+    /// A structural member (Q6689, the rules' `structure_members`): a joist, rim, beam, girder,
+    /// truss, column, post or header; `main` by its depth against `structure_main_min_in`.
+    Member {
+        main: bool,
+    },
     Site,
     /// A trade's piece inside walls, floors and the roof (studs, sheets, pours, finishes).
     Piece,
@@ -444,6 +461,7 @@ impl What {
             | What::Light
             | What::ElevatorDisconnect => Some("e"),
             What::Pipe { .. } | What::Fixture => Some("p"),
+            What::Member { .. } => Some("structure"),
             _ => None,
         }
     }
@@ -793,7 +811,11 @@ impl Scope {
             };
         }
         if part == "atom" {
-            return What::Piece;
+            let piece = bimlook::made_tag(e, "part").and_then(|p| p.strip_prefix("atom:")).unwrap_or("");
+            return if part_in(piece, &r.structure_members) { self.member(e) } else { What::Piece };
+        }
+        if part_in(&part, &r.structure_members) {
+            return self.member(e);
         }
         if part_in(&part, &r.furniture_parts) {
             return What::Furniture;
@@ -834,6 +856,20 @@ impl Scope {
             _ if has_any(&text, &r.cabinet_words) => What::Cabinet,
             _ => What::Other,
         }
+    }
+
+    /// A structural member: `main` when its middle dimension (a joist's or beam's depth, a
+    /// column's width) is at least the rules' `structure_main_min_in`.
+    fn member(&self, e: &Entity) -> What {
+        let depth_in = mesh_box(e).and_then(|(lo, hi)| {
+            let s = hi - lo;
+            let mut x = [s.x.abs(), s.y.abs(), s.z.abs()];
+            x.sort_by(f64::total_cmp);
+            let d = x.get(1).copied()? / self.upf * 12.0;
+            d.is_finite().then_some(d)
+        });
+        let min = self.rules.feet(self.rules.structure_main_min_in, 18.0);
+        What::Member { main: depth_in.is_some_and(|d| d >= min) }
     }
 
     /// A piece of equipment: elevator gear, a panel, switchgear, a fan, big or small.
@@ -1037,6 +1073,13 @@ impl Scope {
         let main = |m: bool| if m || crossing() { Role::Main } else { Role::Branch };
         Some(match w {
             What::Feeder { .. } | What::Tray => Role::Main,
+            What::Member { main: m } => {
+                if m {
+                    Role::Main
+                } else {
+                    Role::Branch
+                }
+            }
             What::Duct { main: m } => main(m),
             What::Pipe { size } => main(size.is_some_and(|z| z >= r.plumbing_main_min_in)),
             What::FirePipe { main: m, size } => main(m.or_else(|| size.map(|z| z >= r.fire_main_min_in)) == Some(true)),
@@ -1107,6 +1150,11 @@ impl Scope {
                         x
                     }
                     What::Branch | What::Fitting | What::Box | What::Terminal | What::Head | What::Device | What::Light | What::Fixture => branches,
+                    // Structure is a system (Q6689): its members under the structure switch
+                    // ([`What::trade`]); casework and furniture under their own.
+                    What::Member { .. } => true,
+                    What::Cabinet => self.on("cabinets"),
+                    What::Furniture => self.on("furniture"),
                     _ => false,
                 };
                 yes(s)
@@ -1159,7 +1207,7 @@ impl Scope {
                     return Shown::No;
                 }
                 let s = match w {
-                    What::Arch | What::Floor | What::Structure => true,
+                    What::Arch | What::Floor | What::Structure | What::Member { .. } => true,
                     What::Cabinet => self.on("cabinets"),
                     What::Gear
                     | What::Panel(_)
@@ -1193,7 +1241,7 @@ impl Scope {
                     };
                 }
                 let part = super::wallgen::made_as(e).unwrap_or_default();
-                if matches!(w, What::Arch | What::Floor | What::Structure) && part_in(&part, &r.level_context_parts) {
+                if matches!(w, What::Arch | What::Floor | What::Structure | What::Member { .. }) && part_in(&part, &r.level_context_parts) {
                     Shown::Ghost
                 } else {
                     Shown::No
@@ -2022,10 +2070,10 @@ impl ShownCache {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new(CMD, "BIM Views", run_view).menu(&["View", "BIM Views"]).params(
-            "{view?: systems|architectural|mep|floor|room (one at a time; never every object; systems, the default whole-building view of a model with MEP: the shell a pale ghost (floor plates, exterior walls, roofs), every duct, pipe mains and risers, fire mains, feeders, tray and all equipment solid, coloured by system from the rules' palette, branch work left out), full?: bool (MEP: every duct, plumbing mains 2\" and up, fire mains, every panel and its feeder, what passes through floors; default mains and big gear), level?: name | null (the Floor and Room views' level; a level picks the Floor view), room?: number or name | null (the Room view's room on the level; a room picks the Room view), up?: bool (Room to Floor to the whole building, as Esc), enter?: handle (the next view down at an element: its level, then its room), switches?: {m?, e?, p?, cabinets?, furniture?, branches?, interior?, site?: bool} (branches, interior walls and site objects: the Systems view's, off by default), follow?: handle | null (highlight what it feeds and what feeds it across levels, the rest faded)} → {view, full, level, room, breadcrumb: [name], switches: {m, e, p, cabinets, furniture}, offered: [switch] (this view's), levels: [name], rooms: [{number, name}] (the level's), drawn (built elements this view draws), total (built elements), left_out: {pipe_unknown_size, fire_pipe_unknown, panel_role_unknown}, legend?: [{key, label, group, color, count}] (the Systems view's systems drawn), presentation (bim.look's), follow?: {handle, elements}}: what the 3D BIM view draws; counts, takeoff, query, clash, export and plot never depend on it",
+            "{view?: systems|architectural|mep|floor|room (one at a time; never every object; systems, the default whole-building view of a model with MEP: the shell a pale ghost (floor plates, exterior walls, roofs), every duct, pipe mains and risers, fire mains, feeders, tray and all equipment solid, the structural members (joists, beams, trusses, columns) in the structure colour, casework and furniture with their switches, coloured by system from the rules' palette, branch work left out), full?: bool (MEP: every duct, plumbing mains 2\" and up, fire mains, every panel and its feeder, what passes through floors; default mains and big gear), level?: name | null (the Floor and Room views' level; a level picks the Floor view), room?: number or name | null (the Room view's room on the level; a room picks the Room view), up?: bool (Room to Floor to the whole building, as Esc), enter?: handle (the next view down at an element: its level, then its room), switches?: {m?, e?, p?, structure?, cabinets?, furniture?, branches?, interior?, site?: bool} (structure: the structural members (joists, beams, trusses, columns), on by default; branches, interior walls and site objects: the Systems view's, off by default; furniture off by default), follow?: handle | null (highlight what it feeds and what feeds it across levels, the rest faded)} → {view, full, level, room, breadcrumb: [name], switches: {m, e, p, structure, cabinets, furniture, branches, interior, site}, offered: [switch] (this view's), levels: [name], rooms: [{number, name}] (the level's), drawn (built elements this view draws), total (built elements), left_out: {pipe_unknown_size, fire_pipe_unknown, panel_role_unknown}, legend?: [{key, label, group, color, count}] (the Systems view's systems drawn), presentation (bim.look's), follow?: {handle, elements}}: what the 3D BIM view draws; counts, takeoff, query, clash, export and plot never depend on it",
         ),
         CommandSpec::new(RULES_CMD, "BIM View Rules", run_rules).params(
-            "{rules?: {key: value} (any of the rules data's keys, each in its own shape: systems_palette ([{key, label, group, rgb, trades, words?, weight? (× its role's weight)}]), shell_floor_rgb ([r, g, b]), shell_wall_rgb ([r, g, b]), systems_other_rgb ([r, g, b]), architectural_parts ([part]), context_parts ([part]), level_context_parts ([part]), shell_parts ([part]), cabinet_parts ([part]), furniture_parts ([part]), raceway_atoms ([part]), cabinet_words ([word]), furniture_words ([word]), gear_words ([word]), panel_words ([word]), big_equipment_words ([word]), exhaust_fan_words ([word]), elevator_words ([word]), disconnect_words ([word]), fire_main_words ([word]), fire_branch_words ([word]), shell_floor_opacity (number), shell_interior_opacity (number), site_margin_ft (number), exterior_wall_tolerance_ft (number), systems_min_px (number), systems_weights ({main, branch, device, equipment}: each role's thinnest run on screen, px; the roles named replace the built-in ones), big_equipment_min_extent_ft (number), main_duct_min_in (number), large_pipe_min_in (number), plumbing_main_min_in (number), fire_main_min_in (number), feeder_min_in (number), floor_tolerance_ft (number), hoistway_pad_ft (number), unit_panel_copies (count), max_follow (count), default_view (a view name); kept in the drawing), reset?: bool (back to the built-in rules)} → {source: project|default, rules}: what each BIM view draws, per project",
+            "{rules?: {key: value} (any of the rules data's keys, each in its own shape: systems_palette ([{key, label, group, rgb, trades, words?, weight? (× its role's weight)}]), shell_floor_rgb ([r, g, b]), shell_wall_rgb ([r, g, b]), systems_other_rgb ([r, g, b]), architectural_parts ([part]), context_parts ([part]), level_context_parts ([part]), shell_parts ([part]), cabinet_parts ([part]), furniture_parts ([part]), raceway_atoms ([part]), structure_members ([atom kind or part]), structure_main_min_in (number), cabinet_words ([word]), furniture_words ([word]), gear_words ([word]), panel_words ([word]), big_equipment_words ([word]), exhaust_fan_words ([word]), elevator_words ([word]), disconnect_words ([word]), fire_main_words ([word]), fire_branch_words ([word]), shell_floor_opacity (number), shell_interior_opacity (number), site_margin_ft (number), exterior_wall_tolerance_ft (number), systems_min_px (number), systems_weights ({main, branch, device, equipment}: each role's thinnest run on screen, px; the roles named replace the built-in ones), big_equipment_min_extent_ft (number), main_duct_min_in (number), large_pipe_min_in (number), plumbing_main_min_in (number), fire_main_min_in (number), feeder_min_in (number), floor_tolerance_ft (number), hoistway_pad_ft (number), unit_panel_copies (count), max_follow (count), default_view (a view name); kept in the drawing), reset?: bool (back to the built-in rules)} → {source: project|default, rules}: what each BIM view draws, per project",
         ),
         CommandSpec::new(REPORT, "BIM View Report", run_report)
             .params("{width?: px (1600), height?: px (1000), level?: (the Floor view's; default the lowest), room?: (the Room view's; default the level's first)} → {total, views: {systems, architectural, mep, mep_full, floor, room: {drawn, all_switches_drawn, tris, build_ms, model_mb, gpu_mb_est, visible_ms, raster_ms}}}: what each view draws and costs on this model, measured (raster_ms: the CPU rasterizer drawing the whole view, a stand-in for a frame)")
@@ -2060,11 +2108,11 @@ pub fn view_json(d: &Drawing, look: &Look) -> Value {
         crumb.push(r.clone());
     }
     let offered: Vec<&str> = match view {
-        View::Systems => vec!["m", "e", "p", "branches", "interior", "site"],
+        View::Systems => vec!["m", "e", "p", "structure", "cabinets", "furniture", "branches", "interior", "site"],
         View::Architectural => vec![],
         View::Mep => vec!["m", "e", "p"],
-        View::Floor => vec!["m", "e", "p", "cabinets"],
-        View::Room => vec!["m", "e", "p", "cabinets", "furniture"],
+        View::Floor => vec!["m", "e", "p", "structure", "cabinets"],
+        View::Room => vec!["m", "e", "p", "structure", "cabinets", "furniture"],
     };
     let Tally { shown: drawn, total, left, legend } = tally(d, look);
     let mut out = json!({
@@ -2182,8 +2230,9 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if let Some(sw) = p.get("switches").filter(|v| !v.is_null()) {
-        let o =
-            sw.as_object().ok_or_else(|| bad(CMD, "`switches` must be {m?, e?, p?, cabinets?, furniture?, branches?, interior?, site?: bool}"))?;
+        let o = sw
+            .as_object()
+            .ok_or_else(|| bad(CMD, "`switches` must be {m?, e?, p?, structure?, cabinets?, furniture?, branches?, interior?, site?: bool}"))?;
         for (k, v) in o {
             let k = k.trim().to_ascii_lowercase();
             let on = v.as_bool().ok_or_else(|| bad(CMD, format!("switch `{k}` must be true or false")))?;
@@ -2196,14 +2245,14 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
                         look.switched_on.remove(&k);
                     }
                 }
-                "m" | "e" | "p" | "cabinets" => {
+                "m" | "e" | "p" | "structure" | "cabinets" => {
                     if on {
                         look.switched_off.remove(&k);
                     } else {
                         look.switched_off.insert(k);
                     }
                 }
-                _ => return Err(bad(CMD, format!("no switch `{k}`: m, e, p, cabinets, furniture, branches, interior or site"))),
+                _ => return Err(bad(CMD, format!("no switch `{k}`: m, e, p, structure, cabinets, furniture, branches, interior or site"))),
             }
         }
     }
