@@ -295,7 +295,9 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         let rec = record(sp, &tag, &level);
         // Its circuit; else (Q6702) a unit its schedule prints electrical data for is a load
         // whose circuit no document names: it gets its connection all the same.
-        let Some((circuit, panel, unit)) = circuit_of(e, &cells).or_else(|| rec.filter(|q| rule.electrical_row(&q.properties)).map(|_| Default::default())) else {
+        let Some((circuit, panel, unit)) =
+            circuit_of(e, &cells).or_else(|| rec.filter(|q| rule.electrical_row(&q.properties)).map(|_| Default::default()))
+        else {
             continue;
         };
         let Some((lo, hi)) = super::conduitroute::mesh_box(e) else { continue };
