@@ -17986,7 +17986,7 @@ fn stamp_typical_mech(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpe
                     let (unit_bottom, unit_height) = stamped_unit_mount(it.kind, ceiling);
                     let mut sources = BTreeMap::new();
                     sources.insert("sheet".to_string(), sh.number.clone());
-                    sources.insert("position".to_string(), format!("typical room view {title} laid into room {room}"));
+                    sources.insert("position".to_string(), format!("{} {title} laid into room {room}", super::throughwall::TYPICAL_POSITION));
                     sources.insert("outline".to_string(), it.how.clone());
                     sources.insert("height".to_string(), if fan { format!("in the room's ceiling ({ceiling:.2} ft)") } else { unit_height });
                     let mut properties = BTreeMap::new();
@@ -40822,6 +40822,120 @@ mod tests {
                 notes[1]
             );
         }
+    }
+
+    /// Q6697: a typical room's through-wall unit goes in each room's own outside wall: one room
+    /// as the view, one whose facade steps 3 ft out, one set 3 ft in. The view lays each unit
+    /// at the room type's wall line (3 ft into the room, or 3 ft outside the building); seated,
+    /// each goes through its own room's outside wall, the step said on it.
+    #[test]
+    fn a_typical_rooms_through_wall_unit_goes_in_each_rooms_own_outside_wall() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let line = |s: &mut crate::Session, a: [f64; 2], b: [f64; 2]| {
+            s.execute("line", &json!({"points": [a, b]})).unwrap();
+        };
+        // The unit's linework at `o`, its outside wall line `out` inches below its y = 0 (the
+        // view and the rooms alike, but for that wall).
+        let unit = |s: &mut crate::Session, o: [f64; 2], out: f64| {
+            let p = |x: f64, y: f64| [o[0] + x, o[1] + y];
+            let mut segs =
+                vec![((0.0, -out), (144.0, -out)), ((144.0, -out), (144.0, 288.0)), ((144.0, 288.0), (0.0, 288.0)), ((0.0, 288.0), (0.0, -out))];
+            for k in 1..6 {
+                segs.push(((0.0, 48.0 * f64::from(k)), (144.0, 48.0 * f64::from(k))));
+            }
+            segs.push(((0.0, 100.0), (60.0, 100.0)));
+            segs.push(((100.0, 210.0), (144.0, 210.0)));
+            for ((ax, ay), (bx, by)) in segs {
+                line(s, p(ax, ay), p(bx, by));
+            }
+        };
+        let x0 = 4234.0;
+        let lo = s.doc().unwrap().handseed;
+        for (a, b) in [([0.0, 0.0], [2000.0, 0.0]), ([2000.0, 0.0], [2000.0, 1400.0]), ([2000.0, 1400.0], [0.0, 1400.0]), ([0.0, 1400.0], [0.0, 0.0])]
+        {
+            line(&mut s, [x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+        }
+        let v = [x0 + 300.0, 200.0];
+        unit(&mut s, v, 0.0);
+        // The unit: a 42 x 14 in box, its back on the outside wall line, tagged.
+        let (ux, uw, ud) = (50.0, 42.0, 14.0);
+        let corners = |o: [f64; 2]| json!([[o[0] + ux, o[1]], [o[0] + ux + uw, o[1]], [o[0] + ux + uw, o[1] + ud], [o[0] + ux, o[1] + ud]]);
+        s.execute("pline", &json!({"vertices": corners(v), "closed": true})).unwrap();
+        s.execute("text", &json!({"at": [v[0] + ux + 10.0, v[1] + 30.0], "text": "PTAC", "height": 4.0})).unwrap();
+        s.execute("text", &json!({"at": [v[0], v[1] - 19.0], "text": "MECH ENLARGED STUDIO K", "height": 7.4})).unwrap();
+        s.execute("text", &json!({"at": [v[0], v[1] - 28.0], "text": "SCALE: 1/4\" = 1'-0\"", "height": 4.6})).unwrap();
+        let hi = s.doc().unwrap().handseed;
+        // Three rooms of the type on the floor: as the view; its outside wall 36 in further out;
+        // 36 in set in.
+        let rooms = [("R1", 10_000.0, 0.0), ("R2", 10_400.0, 36.0), ("R3", 10_800.0, -36.0)];
+        for (_, x, out) in rooms {
+            unit(&mut s, [x, 0.0], out);
+        }
+        job.sheet_regions = vec![SheetRegion {
+            number: "M-9".into(),
+            level: "T".into(),
+            discipline: "M".into(),
+            kind: "enlarged_plan".into(),
+            rect: [x0, 0.0, x0 + 2000.0, 1400.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        }];
+        job.sheet_spans = vec![SheetSpan { sheet: "M-9".into(), lo, hi }];
+        let room = |n: &str, x: f64, out: f64| json!({"name": "STUDIO K", "number": n, "level": "Level 2", "outline": [[x, -out], [x + 144.0, -out], [x + 144.0, 288], [x, 288]]});
+        if let Some(st) = job.stage_mut(StageName::Rooms) {
+            st.result = Some(json!({"rooms": rooms.iter().map(|(n, x, out)| room(n, *x, *out)).collect::<Vec<_>>()}));
+        }
+        let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+        sp.levels = vec![cadaddy_walk3d::Level {
+            name: "Level 2".into(),
+            elevation_ft: 12.0,
+            height_ft: 12.0,
+            ceiling_ft: 9.0,
+            region: None,
+            base: None,
+            attr: None,
+            sheet: None,
+        }];
+        let mech = stamp_typical_mech(s.doc().unwrap(), &sp, &job);
+        let units: Vec<&cadaddy_walk3d::MepEquipment> = mech.equipment.iter().filter(|e| e.kind == "ptac").collect();
+        assert_eq!(units.len(), 3, "{:?}", mech.report);
+        // The rooms' walls as built: each facade 8 in thick outside its room's face, the
+        // partitions between them, the corridor wall.
+        let piece = |h: u64, x0: f64, y0: f64, x1: f64, y1: f64| -> super::super::propfill::WallPiece {
+            let p = cadaddy_geom::Vec2::new;
+            (Some("Level 2".into()), cadaddy_doc::Handle(h), vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)], [0.0, 120.0])
+        };
+        let mut walls = Vec::new();
+        for (i, (_, x, out)) in rooms.iter().enumerate() {
+            walls.push(piece(10 + i as u64, *x, -out - 8.0, x + 144.0, -out));
+            walls.push(piece(20 + i as u64, x - 8.0, -44.0, *x, 296.0));
+            walls.push(piece(30 + i as u64, x + 144.0, -44.0, x + 152.0, 296.0));
+        }
+        walls.push(piece(40, 9_990.0, 288.0, 11_000.0, 296.0));
+        let tw = super::super::throughwall::Rule::load();
+        // Each unit's back off its own room's outside wall face, seated (inches; + into the room).
+        let mut off: Vec<(&str, f64)> = Vec::new();
+        for (n, x, out) in rooms {
+            let e = units.iter().find(|e| e.properties.get("room").map(String::as_str) == Some(n)).unwrap_or_else(|| panic!("room {n}"));
+            match super::super::throughwall::seat(&tw, e, "Level 2", &walls, None, 12.0, 12.0) {
+                super::super::throughwall::Seated::In(st) => {
+                    // The sleeve's outside end on the facade's outside face: the unit's back.
+                    let back = st.unit.a.y - st.unit.depth / 2.0;
+                    off.push((n, back - (-out - 8.0)));
+                    // Along the wall where the view puts it (to the fit's 6 in).
+                    assert!((st.unit.a.x.min(st.unit.b.x) - (x + ux)).abs() <= 6.0 && (st.unit.a.x - st.unit.b.x).abs() - uw < 0.5, "{n}: {st:?}");
+                    assert_eq!(st.stepped.is_some(), out != 0.0, "{n}: {st:?}");
+                }
+                super::super::throughwall::Seated::Review(_) => off.push((n, f64::NAN)),
+            }
+        }
+        assert!(off.iter().all(|(_, d)| d.abs() <= 2.0), "backs off their own room's outside wall (in; NaN: not through a wall): {off:?}");
+        // Each says where it was laid: the typical room's view.
+        assert!(units.iter().all(|e| e.sources.get("position").is_some_and(|p| p.starts_with(super::super::throughwall::TYPICAL_POSITION))));
     }
 
     /// Q6547 fix-note-range-asked-not-built-per-unit: a keynote on a typical unit's enlarged plan
