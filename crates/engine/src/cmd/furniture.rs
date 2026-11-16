@@ -19,7 +19,7 @@
 //! lines, the AR export's groups), never the electrical or mechanical work.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
 use cadaddy_doc::{Common, Drawing, Entity, EntityKind, Handle, Mesh, RawTag, Space};
@@ -1039,6 +1039,38 @@ const OBJECT_FOUND: &str = "layout_object";
 /// Most layout objects promoted on opening one drawing (hostile files).
 const MAX_PROMOTE: usize = 100_000;
 
+/// The building spec's levels and drawing units alone, read once per spec text (a pass that
+/// builds nothing else: a large job's spec runs to tens of megabytes, and an agent places a
+/// building's cabinets one call at a time). `None` without a spec.
+pub(crate) fn spec_levels(d: &Drawing) -> Option<Arc<BuildingSpec>> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct OnlyLevels {
+        levels: Vec<cadaddy_walk3d::Level>,
+        units_per_foot: f64,
+    }
+    type Kept = Option<(Weak<Option<String>>, Arc<BuildingSpec>)>;
+    static KEPT: Mutex<Kept> = Mutex::new(None);
+    let spec = &d.building_spec;
+    let text = spec.as_deref().filter(|t| !t.trim().is_empty())?;
+    {
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((w, sp)) = kept.as_ref()
+            && spec.is(w)
+        {
+            return Some(Arc::clone(sp));
+        }
+    }
+    let read: OnlyLevels = serde_json::from_str(text).ok()?;
+    let mut sp = BuildingSpec { levels: read.levels, ..BuildingSpec::default() };
+    if read.units_per_foot.is_finite() && read.units_per_foot > 0.0 {
+        sp.units_per_foot = read.units_per_foot;
+    }
+    let sp = Arc::new(sp);
+    *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = Some((spec.downgrade(), Arc::clone(&sp)));
+    Some(sp)
+}
+
 /// The build part a casework, appliance or furniture object of `kind` is: a casework kind of the
 /// rules data, else a furniture kind (by name or one of its words, or a layout-object furniture
 /// word), else casework (cabinets, counters, appliances).
@@ -1208,13 +1240,13 @@ pub(crate) fn promote_layout_objects(d: &mut Drawing) -> usize {
     if found.is_empty() {
         return 0;
     }
-    let sp = super::bspec::stored(d).ok().flatten();
+    let sp = spec_levels(d);
     let mut done = Vec::with_capacity(found.len());
     for (h, kind, tag, source, min, max) in &found {
         let Some(old) = d.model.get(*h).map(|e| e.common.xdata.to_vec()) else { continue };
         let level = props::read(&old).get("level").map(Prop::text).unwrap_or_default();
         let o = HandObject { kind, tag, level: &level, source, min: *min, max: *max };
-        let (layer, x) = hand_object_element(d, sp.as_ref(), &o, &old);
+        let (layer, x) = hand_object_element(d, sp.as_deref(), &o, &old);
         let ok = d
             .modify_entity(*h, |e| {
                 e.common.layer = layer.into();

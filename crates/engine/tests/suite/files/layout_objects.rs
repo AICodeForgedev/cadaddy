@@ -217,4 +217,23 @@ fn layout_objects_an_older_cadaddy_placed_are_promoted_on_opening() {
     assert_eq!(layout_objects(&s2), 2);
     let (_, cats) = tree(&mut s2);
     assert_eq!((cat(&cats, "Casework"), cat(&cats, "Furniture")), (1, 1), "after the rebuild: {cats:?}");
+
+    // A spec changed since (a second level, 10 ft up): an object on it stands on its floor (the
+    // levels are read again, never an older copy's).
+    let sp = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [
+            {"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]},
+            {"name": "L2", "elevation_ft": 10, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]},
+        ],
+        "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "Partition"}],
+        "wall_types": [{"name": "Partition", "thickness_in": 6}],
+    });
+    s2.execute("bspec.set", &json!({"replace": true, "spec": sp})).expect("spec");
+    let r = s2
+        .execute("bim.layout.object", &json!({"kind": "vanity", "tag": "V-2", "level": "L2", "box": [24.0, 6.0, 120.0, 54.0, 27.0, 154.0]}))
+        .expect("object on L2");
+    let p = s2.execute("bim.props.get", &json!({"handle": r["handle"]})).expect("props");
+    let pr = &p["elements"][0]["props"];
+    assert_eq!((pr["mount_height"]["value"].as_f64(), pr["top_height"]["value"].as_f64()), (Some(0.0), Some(34.0)), "{pr}");
 }

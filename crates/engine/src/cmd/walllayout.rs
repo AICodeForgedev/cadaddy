@@ -2436,7 +2436,7 @@ fn run_object(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A model element of its kind (Q6696): casework or furniture, with the build tags and
     // properties its builder writes, kept through every build as a hand copy is.
-    let sp = super::bspec::stored(s.doc()?).ok().flatten();
+    let sp = super::furniture::spec_levels(s.doc()?);
     let o = super::furniture::HandObject {
         kind: &kind,
         tag: &tag,
@@ -2446,7 +2446,7 @@ fn run_object(s: &mut Session, p: &Value) -> Result<Value> {
         max: [x1, y1, z1],
     };
     let d = s.doc_mut()?;
-    let (layer, xdata) = super::furniture::hand_object_element(d, sp.as_ref(), &o, &x);
+    let (layer, xdata) = super::furniture::hand_object_element(d, sp.as_deref(), &o, &x);
     let h = d.add(&Space::Model, Common { layer: layer.into(), xdata: xdata.into(), ..Common::default() }, EntityKind::Mesh(mesh))?;
     let kept = super::overrides::adopt(d, &[h], cadaddy_doc::overrides::Author::User, &format!("placed by hand ({OBJECT}: {kind})"))
         .map_err(|e| bad(OBJECT, e))?
