@@ -874,3 +874,48 @@ fn a_receptacle_read_from_its_circuit_label_is_the_copy_found_by_its_form() {
     assert!(found.added.iter().any(|dv| (dv.at[0] - 6.0).abs() < 0.01), "{:#?}", found.added);
     assert_eq!(found.added.len(), 3, "{:#?}", found.added);
 }
+
+/// The import groups a symbol with the linework round it into one block: a receptacle drawn as
+/// that block's 101st part is found by its form like a loose one (Q6707).
+#[test]
+fn a_receptacle_deep_in_a_symbol_block_is_found() {
+    use cadaddy_doc::{Block, Common, EntityKind, Space};
+    use cadaddy_geom::Vec3;
+    let mut set = Set::new();
+    set.sheet("E-101", "plan", true, |set, x0| {
+        set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        let Ok(d) = set.s.doc_mut() else { panic!("no drawing") };
+        let mut b = Block::new("PDF-SYM-7");
+        let mut add = |kind: EntityKind| {
+            let handle = d.new_handle();
+            b.entities.push(cadaddy_doc::Entity { handle, common: Common::default(), kind });
+        };
+        let line = |a: [f64; 2], c: [f64; 2]| EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(c[0], c[1], 0.0) });
+        // A hundred short dashes of a wall's hatch beside it, then the receptacle.
+        for i in 0..100 {
+            let x = -1.0 + 0.004 * f64::from(i);
+            add(line([x, 0.5], [x + 0.002, 0.52]));
+        }
+        add(EntityKind::Circle(cadaddy_doc::Circle { center: Vec3::ZERO, radius: 0.055 }));
+        add(line([-0.12, -0.0175], [0.052, -0.0175]));
+        add(line([-0.12, 0.0175], [0.052, 0.0175]));
+        d.blocks.insert("PDF-SYM-7".into(), std::sync::Arc::new(b));
+        let ins = cadaddy_doc::Insert {
+            block: "PDF-SYM-7".into(),
+            insert: Vec3::new(x0 + 2.18, 9.0, 0.0),
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            rotation: 0.0,
+            attribs: Vec::new(),
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            clip: None,
+        };
+        d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).ok();
+    });
+    let found = set.search(&shipped(), None);
+    let recs: Vec<[f64; 2]> = found.added.iter().filter(|dv| dv.kind == "receptacle").map(|dv| dv.at).collect();
+    assert_eq!(recs.len(), 1, "{:#?}", found.added);
+    assert!(recs.iter().all(|a| (a[0] - 2.18).abs() < 0.005 && (a[1] - 9.0).abs() < 0.005), "{recs:?}");
+}

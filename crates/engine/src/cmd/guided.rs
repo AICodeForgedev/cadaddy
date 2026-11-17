@@ -14634,8 +14634,9 @@ const MAX_SYMBOL_SHEETS: usize = 600;
 const SYMBOL_SEARCH_SECS: f64 = 300.0;
 const MAX_SYMBOL_QUESTIONS: usize = 8;
 const MIN_SYMBOL_REPEATS: usize = 3;
-/// Pieces of one sheet looked at, at most.
+/// Pieces of one sheet looked at, at most; parts of one symbol block of a plan, at most.
 const MAX_SYMBOL_PIECES: usize = 200_000;
+const MAX_SYMBOL_INSERT_PARTS: usize = 2_048;
 /// A view a plan sheet's detail or schedule takes up: less than this share of the sheet (more is
 /// the sheet's plan whatever its title says).
 const NOT_PLAN_VIEW_SHARE: f64 = 0.5;
@@ -15158,7 +15159,9 @@ fn plan_symbols(
                     if read_handles.contains(&e.handle.hex().to_ascii_uppercase()) {
                         continue;
                     }
-                    for part in super::modify::explode_kind(&sub, e).unwrap_or_default().iter().take(MAX_TEMPLATE_PARTS) {
+                    // Every part of a symbol block (the import groups a symbol with the linework round
+                    // it: a receptacle may be its 80th part, Q6707); the sheet's pieces stay capped.
+                    for part in super::modify::explode_kind(&sub, e).unwrap_or_default().iter().take(MAX_SYMBOL_INSERT_PARTS) {
                         super::unitmarks::pieces(&part.kind, &mut mine);
                         if let Some((c, r)) = super::symtable::ring_of(&part.kind)
                             && rings.len() < MAX_SYMBOL_PIECES
