@@ -27,7 +27,10 @@
     "reach_ft": 6.0,
     "min_size_in": 3.0,
     "basis": "code and trade practice: a horizontal drain above grade empties into a stack or the building drain (IPC chapter 7), so each storey's drains no stack serves are carried down by a stack at their point nearest the building drain, standing on the lowest floor and going on below the slab into it; the stack is not smaller than the largest branch it serves (IPC 710.1.2) nor 3 in. where it serves a water closet (IPC 710.1.4); drains within reach of a stack are joined to it by a level arm falling to it",
-    "arm_basis": "trade practice: a storey's drains beside a stack are joined to it by a level arm falling to it at the code's slope (IPC 704.1)"
+    "arm_basis": "trade practice: a storey's drains beside a stack are joined to it by a level arm falling to it at the code's slope (IPC 704.1)",
+    "offset_systems": ["SAN", "V"],
+    "offset_reach_ft": 40.0,
+    "offset_basis": "riser practice (fix-stack-offset-ignored): a stack exists on a floor only where that floor's plan draws one; where a floor whose plan draws a stack of the line elsewhere (and has no drains of its own at the upper stack's place) lies under a stack, the stack is offset in the floor space above it to the nearest stack that floor draws (within 40 ft, company default), falling at the code's slope (IPC 704.1; a drainage offset above the lowest branch is sized as a building drain, IPC 711.2), never carried down through its rooms; check the offset against the riser diagram"
   },
   "stack_tags": {
     "about": "A stack or riser tag the plumbing plans letter: its size, its line and its direction (`4\" SAN UP`, `3\" VENT STACK`, `2\" CW UP`, `4\" W DN`) is a vertical run through the storeys it names",
