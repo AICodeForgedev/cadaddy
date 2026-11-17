@@ -4072,6 +4072,12 @@ fn device_census(
     let mut c = DeviceCensus::default();
     let Ok(d) = s.doc() else { return c };
     let Some(store) = d.space(&s.space()) else { return c };
+    // A sheet of no level is no floor's, but an enlarged view on it the sheet map gave a level is
+    // that floor's (Q6700).
+    let enlarged_levels = EnlargedLevels::of(job);
+    let building_at = |sheet: &str, at: [f64; 2]| {
+        job.level_at(at).is_none_or(|r| super::printmep::building_level(&r.level)) || enlarged_levels.at(sheet, at).is_some()
+    };
     // Group objects by the sheet whose import made them; anything else is one more group.
     let mut spans = job.sheet_spans.clone();
     spans.sort_by_key(|sp| sp.lo);
@@ -4620,7 +4626,7 @@ fn device_census(
             } else {
                 None
             };
-            if let Some(t) = marked.filter(|_| job.level_at([at.x, at.y]).is_none_or(|r| super::printmep::building_level(&r.level))) {
+            if let Some(t) = marked.filter(|_| building_at(&sheet, [at.x, at.y])) {
                 let (lum, source) = luminaire_of(&t);
                 // A junction box lettered at the symbol (`J` in its circle): the luminaire's
                 // connection, the luminaire built into casework or millwork.
@@ -4656,7 +4662,7 @@ fn device_census(
                 c.circuit += 1;
                 // On an electrical plan a symbol only its circuit labels is a receptacle on that
                 // circuit (a GFCI one when GFCI is printed by it): receptacles carry no type mark.
-                let building = job.level_at([at.x, at.y]).is_none_or(|r| super::printmep::building_level(&r.level));
+                let building = building_at(&sheet, [at.x, at.y]);
                 // A bubble the import made a symbol of: the sheet it points at is the symbol's tag.
                 // (A "bubble" whose number is a device's type mark, `E` over `A-1`, is that
                 // device's mark over its circuit.)
@@ -4835,7 +4841,7 @@ fn device_census(
                 match verdict {
                     // A sheet of no level (uncertain, not answered) or on the site datum is a
                     // reference sheet: nothing on it is a model element.
-                    TagVerdict::Device(t) if job.level_at([at.x, at.y]).is_some_and(|r| !super::printmep::building_level(&r.level)) => {
+                    TagVerdict::Device(t) if !building_at(&sheet, [at.x, at.y]) => {
                         *c.not_device.entry("on a sheet of no building level").or_default() += 1;
                         let k = kind_of_tag(&t);
                         let k = if k.is_empty() { super::readers::device_kind(&t).to_string() } else { k };
@@ -5497,6 +5503,75 @@ fn enlarged_fits(job: &GuidedJob) -> Vec<EnlargedFit> {
 
 /// Registered enlarged views the placer takes at most.
 const MAX_ENLARGED_FITS: usize = 500;
+
+/// The enlarged views of a part of a floor the sheet map gave a level (Q6700): the level whose
+/// floor plan a view registered onto, else the one it gave a view that registered nowhere (its
+/// title's, or the level its sheet's other views registered onto). Not a typical room's view (its
+/// devices are stamped into the rooms of its type).
+struct EnlargedLevels {
+    /// (sheet, reach, the smaller views inside it, level): the registered views first.
+    views: Vec<(String, [f64; 4], Vec<[f64; 4]>, String)>,
+}
+
+impl EnlargedLevels {
+    fn of(job: &GuidedJob) -> Self {
+        let Some(enlarged) = job.links.as_ref().and_then(|l| l.get("enlarged")).and_then(Value::as_array) else {
+            return Self { views: Vec::new() };
+        };
+        let rooms = job_rooms(job);
+        let (types, vocabulary) = room_types(&rooms);
+        let rect = |v: &Value| -> Option<[f64; 4]> {
+            let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
+            <[f64; 4]>::try_from(a).ok().filter(|r| r.iter().all(|x| x.is_finite()))
+        };
+        let mut listed: Vec<&Value> = enlarged.iter().collect();
+        listed.sort_by_key(|e| e.get("registered").and_then(Value::as_bool) != Some(true));
+        let views = listed
+            .into_iter()
+            .filter(|e| !room_view(e.get("title").and_then(Value::as_str).unwrap_or(""), &types, &vocabulary))
+            .filter_map(|e| {
+                let level = e.get("level").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty())?.to_string();
+                let sheet = cadaddy_mepfix::printlinks::norm_sheet(e.get("on_sheet").and_then(Value::as_str)?);
+                let inner = e.get("inner").and_then(Value::as_array).map(|v| v.iter().filter_map(rect).collect()).unwrap_or_default();
+                Some((sheet, rect(e.get("reach")?)?, inner, level))
+            })
+            .take(MAX_ENLARGED_FITS)
+            .collect();
+        Self { views }
+    }
+
+    /// The level of the view holding a point of a sheet (its number, `E-9/2` read as `E-9`).
+    fn at(&self, sheet: &str, at: [f64; 2]) -> Option<&str> {
+        if self.views.is_empty() {
+            return None;
+        }
+        let inside = |r: &[f64; 4], p: [f64; 2]| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3];
+        let sheet = cadaddy_mepfix::printlinks::norm_sheet(sheet.split('/').next().unwrap_or(sheet));
+        self.views
+            .iter()
+            .find(|(s, reach, inner, _)| *s == sheet && inside(reach, at) && !inner.iter().any(|r| inside(r, at)))
+            .map(|(_, _, _, level)| level.as_str())
+    }
+}
+
+/// Devices read off a sheet that names no level (an enlarged plan titled by its area alone:
+/// `ENLARGED CORE POWER PLAN`) take the level of the enlarged view holding them
+/// ([`EnlargedLevels`], Q6700). The placer puts each device onto its level's plan, so one of no
+/// level is placed nowhere. How many took a level.
+fn levels_from_enlarged(job: &GuidedJob, devices: &mut [super::readers::ReadDevice]) -> usize {
+    if !devices.iter().any(|dv| dv.level.trim().is_empty()) {
+        return 0;
+    }
+    let views = EnlargedLevels::of(job);
+    let mut n = 0usize;
+    for dv in devices.iter_mut().filter(|dv| dv.level.trim().is_empty()) {
+        if let Some(level) = views.at(&dv.sheet, dv.at) {
+            dv.level = level.to_string();
+            n += 1;
+        }
+    }
+    n
+}
 
 /// The enlarged sheets are the authority inside their boundaries (one count per device): each
 /// registered enlarged plan's devices are moved to where they sit on its overall plan (and take
@@ -7082,6 +7157,10 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // The sheet map: what the sheets' callouts point at, where the enlarged plans sit. Its bubbles
     // are no devices (a bubble's sheet reference reads like a circuit).
     let links = job_links(s, job);
+    // The census reads which enlarged views have a level off the job's sheet map (Q6700).
+    if let Some(l) = &links {
+        job.links = Some(super::printset::links_summary(l));
+    }
     let bubbles: Vec<([f64; 2], f64, String, String)> =
         links.iter().flat_map(|l| l.callouts.iter()).map(|c| (c.at, c.radius, c.detail.clone(), c.target_sheet.clone())).collect();
     let mut census = device_census(s, job, &bubbles, &[]);
@@ -9186,6 +9265,14 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             "by_sheet": found.report.by_sheet.iter().map(|(sh, c)| (sh.clone(), json!({"found": c[0], "devices": c[1], "asked": c[2]}))).collect::<serde_json::Map<String, Value>>(),
         });
         job.devices.extend(found.added);
+    }
+    // An enlarged plan's sheet that names no level: its devices are on the level its view
+    // registered onto (Q6700).
+    let mut devices_now = std::mem::take(&mut job.devices);
+    let leveled = levels_from_enlarged(job, &mut devices_now);
+    job.devices = devices_now;
+    if leveled > 0 {
+        progress_line(&format!("  devices on enlarged views of no level, given the level their view registered onto: {leveled}"));
     }
     let mut all_devices = job.devices.clone();
     // Where each plumbing fixture went: onto the fixture the architectural plan draws, or left at
@@ -41147,6 +41234,58 @@ mod tests {
         assert_eq!(moved, 1);
         let at = |h: &str| census.placed.iter().find(|d| d.handle == h).map(|d| d.at);
         assert_eq!((at("A1"), at("B2")), (Some([10.0, 10.0]), Some([1010.0, 10.0])));
+    }
+
+    /// Q6700: the devices of an enlarged view on a sheet that names no level take the level its
+    /// view registered onto, or the level the sheet map gave a view that registered nowhere; a
+    /// smaller view's inside it (registered nowhere, no level), a device that has a level and one
+    /// of another sheet keep theirs.
+    #[test]
+    fn devices_of_an_enlarged_view_of_no_level_take_the_level_it_registered_onto() {
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let view = |detail: &str, registered: bool, reach: [f64; 4]| cadaddy_mepfix::printlinks::Enlarged {
+            sheet: "E-9".into(),
+            overall_sheet: "E-1".into(),
+            detail: detail.into(),
+            title: "ENLARGED CORE POWER PLAN".into(),
+            level: if registered { "1".into() } else { String::new() },
+            registered,
+            devices: 2,
+            fit: Some(cadaddy_mepfix::tagid::Sim { tx: 1000.0, ..cadaddy_mepfix::tagid::Sim::IDENTITY }),
+            reach: Some(reach),
+            inner: if registered { vec![[60.0, 60.0, 90.0, 90.0]] } else { Vec::new() },
+            ..Default::default()
+        };
+        // A view of another sheet that registered nowhere, its level its sheet's other views'.
+        let elsewhere = cadaddy_mepfix::printlinks::Enlarged {
+            sheet: "E-7".into(),
+            level: "1".into(),
+            reach: Some([0.0, 0.0, 50.0, 50.0]),
+            ..Default::default()
+        };
+        let links = cadaddy_mepfix::printlinks::SheetLinks {
+            enlarged: vec![view("1", true, [0.0, 0.0, 100.0, 100.0]), view("2", false, [60.0, 60.0, 90.0, 90.0]), elsewhere],
+            ..Default::default()
+        };
+        job.links = Some(super::super::printset::links_summary(&links));
+        let dev = |h: &str, sheet: &str, at: [f64; 2], level: &str| super::super::readers::ReadDevice {
+            tag: "A".into(),
+            at,
+            sheet: sheet.into(),
+            level: level.into(),
+            handle: h.into(),
+            ..Default::default()
+        };
+        let mut devices = vec![
+            dev("1", "E-9", [10.0, 10.0], ""),
+            dev("2", "E-9", [70.0, 70.0], ""),
+            dev("3", "E-9", [20.0, 20.0], "2"),
+            dev("4", "E-8", [10.0, 10.0], ""),
+            dev("5", "E-7", [10.0, 10.0], ""),
+        ];
+        assert_eq!(levels_from_enlarged(&job, &mut devices), 2);
+        let levels: Vec<&str> = devices.iter().map(|d| d.level.as_str()).collect();
+        assert_eq!(levels, ["1", "", "2", "", "1"]);
     }
 
     /// Q6615: an elevator pit plan's and a hoistway (shaft) plan's devices are marked for the
