@@ -530,3 +530,164 @@ fn a_page_drawing_two_floors_puts_each_view_onto_its_floor_and_reads_no_backgrou
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Q6739: the code-analysis sheet `G-001` (made up): sprinklered under NFPA 13, the sprinklers a
+/// deferred submittal, on a 36" × 24" page with its title block.
+fn code_sheet() -> Vec<u8> {
+    let mut d = Drawing::new_imperial();
+    let notes = [
+        "CODE SUMMARY",
+        "OCCUPANCY: RESIDENTIAL GROUP R-1",
+        "CONSTRUCTION TYPE   V-A",
+        "NUMBER OF STORIES: 2",
+        "AUTOMATIC SPRINKLER SYSTEM PROVIDED (NFPA 13)",
+        "FIRE SPRINKLER SYSTEM: DEFERRED SUBMITTAL",
+    ];
+    for (i, t) in notes.iter().enumerate() {
+        text(&mut d, [2.0, 21.0 - 0.6 * i as f64], t, 0.2);
+    }
+    for (a, b) in [([30.0, 0.5], [35.5, 0.5]), ([35.5, 0.5], [35.5, 4.0]), ([35.5, 4.0], [30.0, 4.0]), ([30.0, 4.0], [30.0, 0.5])] {
+        line(&mut d, 7, a, b);
+    }
+    text(&mut d, [30.2, 3.6], "DRAWING TITLE", 0.12);
+    text(&mut d, [30.2, 3.3], "CODE SUMMARY", 0.14);
+    text(&mut d, [30.2, 2.0], "SHEET NO.", 0.12);
+    text(&mut d, [30.2, 1.2], "G-001", 0.4);
+    let o = cadaddy_io::pdf::PdfOptions {
+        paper_mm: Some((36.0 * 25.4, 24.0 * 25.4)),
+        landscape: Some(true),
+        fit: Some(true),
+        window: Some(cadaddy_engine::geom::Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(36.0, 24.0))),
+        margins: Some([0.0; 4]),
+        title: "Code summary".into(),
+        stamp: Some(false),
+        ..cadaddy_io::pdf::PdfOptions::default()
+    };
+    cadaddy_io::pdf::pdf(&d, &Space::Model, &o).expect("plot code sheet")
+}
+
+/// The set (`G-001`, `A-101`, `A-102`) as one PDF in `Drawings/`; `A-102` read back.
+fn sprinklered_set(dir: &Path) -> Drawing {
+    let mut set = generate_hotel(42, HotelSize::Small).expect("generate hotel");
+    set.truth.sheets.retain(|s| ["A-101", "A-102"].contains(&s.number.as_str()));
+    let mut pages: Vec<(Vec<u8>, String, String)> = vec![(code_sheet(), "G-001 CODE SUMMARY".into(), String::new())];
+    pages.extend(
+        set.truth.sheets.iter().map(|sh| (set.file(&sh.pdf).expect("sheet pdf").to_vec(), format!("{} {}", sh.number, sh.title), String::new())),
+    );
+    std::fs::write(dir.join("Drawings").join("Sample Set.pdf"), cadaddy_io::pdf_merge::merge(&pages).expect("merge")).expect("write set");
+    let second = set.truth.sheets.iter().find(|s| s.number == "A-102").expect("A-102");
+    let bytes = set.file(&second.pdf).expect("pdf").to_vec();
+    cadaddy_io::pdf_read::read_json(&bytes, &json!({"scale": 1, "layout": false, "images": false})).expect("read A-102").0
+}
+
+/// The second floor's fire alarm shop drawing (made up): the floor's background and room numbers,
+/// four devices drawn as small red circles on their red circuit, a legend naming the sprinkler
+/// system's waterflow switch, and a title block numbering it `FA-1` under the fire alarm
+/// contractor's name, which says fire protection. It is no sprinkler plan.
+fn fire_alarm_drawing(plan: &Drawing) -> Vec<u8> {
+    let mut d = Drawing::new_imperial();
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for e in plan.model.iter() {
+        if let EntityKind::Line(l) = &e.kind {
+            for p in [[l.a.x, l.a.y], [l.b.x, l.b.y]] {
+                lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+                hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+            }
+            line(&mut d, 8, tr([l.a.x, l.a.y]), tr([l.b.x, l.b.y]));
+        }
+    }
+    let tags = room_numbers(plan);
+    for (k, at, h, _) in &tags {
+        text(&mut d, tr(*at), k, h * K);
+    }
+    let mut picked: Vec<[f64; 2]> = tags.iter().map(|t| t.3).collect();
+    picked.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let step = (picked.len() / 4).max(1);
+    let devices: Vec<[f64; 2]> = (0..4).filter_map(|i| picked.get(i * step)).map(|c| [c[0], c[1] - 0.3]).collect();
+    for c in &devices {
+        head(&mut d, tr(*c), false);
+    }
+    for w in devices.windows(2) {
+        bar(&mut d, tr(w[0]), tr(w[1]), 0.02);
+    }
+    let (lx, ly) = (tr(lo)[0] - 5.0, tr(hi)[1] - 0.5);
+    text(&mut d, [lx, ly], "FIRE ALARM LEGEND", 0.12);
+    text(&mut d, [lx + 0.4, ly - 0.5], "SPRINKLER WATERFLOW SWITCH", 0.1);
+    text(&mut d, [lx + 0.4, ly - 0.8], "SMOKE DETECTOR", 0.1);
+    let (bx, by) = (tr(hi)[0] - 4.0, tr(lo)[1] - 3.0);
+    text(&mut d, [bx, by + 2.0], "ACME FIRE PROTECTION", 0.12);
+    text(&mut d, [bx, by + 1.6], "DRAWING TITLE", 0.12);
+    text(&mut d, [bx, by + 1.3], "SECOND FLOOR FIRE ALARM PLAN", 0.14);
+    text(&mut d, [bx, by + 0.6], "SHEET NO.", 0.12);
+    text(&mut d, [bx, by], "FA-1", 0.4);
+    let opts =
+        json!({"layers": false, "fit": false, "center": true, "scale": 1.0, "width": 864, "height": 1118, "landscape": true, "lineweights": true});
+    cadaddy_io::pdf::plot(&d, &Space::Model, &opts).expect("plot")
+}
+
+/// Q6739: the code sheet says the building is sprinklered (NFPA 13, a deferred submittal), the set
+/// has no FP sheet and the job is given only the fire alarm shop drawings, whose every page prints
+/// the contractor's "fire protection" name. No head or pipe is built from them; the job report
+/// lists the sprinkler shop drawings as missing input and offers the ones the project's
+/// submittals folder holds; answered, they are read and built.
+#[test]
+fn a_sprinklered_building_with_no_fire_protection_drawings_reports_the_input_missing_and_builds_no_stray_heads() {
+    let _g = serial();
+    real_pdf_reader();
+    let dir = folder("sprinklered");
+    let plan = sprinklered_set(&dir);
+    let fa = dir.join("Fire Alarm Shop Drawings.pdf");
+    std::fs::write(&fa, fire_alarm_drawing(&plan)).expect("write fire alarm drawing");
+    // The sprinkler shop drawings are in the project's submittals folder, not given to the job.
+    let subs = dir.join("Project Submittals").join("21 13 13 Sprinklers");
+    std::fs::create_dir_all(&subs).expect("submittals");
+    let offered = subs.join("Shop Drawings.pdf");
+    std::fs::write(&offered, shop_drawing(&plan).0).expect("write shop drawing");
+    let mut s = run(&dir, Some(&fa));
+    let job = job_state(&s);
+    let read = stage(&job, "mep_read")["result"]["fire_protection"].clone();
+    eprintln!("fire protection read: {read:#}");
+    // The fire alarm page is another trade's sheet: none of its circles is a head.
+    assert_eq!(read["heads"], json!(0), "{read:#}");
+    assert_eq!(read["missing"], json!(true), "{read:#}");
+    let others: Vec<&str> = read["other_trade_pages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(others.len() == 1 && others[0].contains("FA-1"), "{read:#}");
+    // The code sheet requires sprinklers, as a deferred submittal.
+    let said = &read["sprinklers"];
+    assert_eq!(said["required"], json!(true), "{said:#}");
+    assert!(said["by"].as_str().is_some_and(|b| b.starts_with("G-001") && b.contains("NFPA 13")), "{said:#}");
+    assert!(said["deferred_submittal"].as_str().is_some_and(|d| d.contains("DEFERRED")), "{said:#}");
+    let missing = &read["missing_input"];
+    assert_eq!(missing["input"], json!("sprinkler shop drawings"), "{read:#}");
+    let shown = offered.display().to_string();
+    assert_eq!(missing["offered"], json!([shown]), "{missing:#}");
+    let f = findings(&job);
+    assert!(f.iter().any(|x| x.starts_with("Sprinkler shop drawings needed") && x.contains("G-001")), "{f:#?}");
+    // Nothing of fire protection is built.
+    let (parts, _) = built(&s);
+    assert!(parts.is_empty(), "no head or pipe from the fire alarm drawing: {parts:?}");
+    // The job report says what is missing.
+    let report = s.execute("job.report", &json!({})).expect("job.report");
+    let warned: Vec<&Value> = report["warnings"].as_array().into_iter().flatten().filter(|w| w["warning"] == "missing input").collect();
+    assert_eq!(warned.len(), 1, "{:#}", report["warnings"]);
+    let detail = warned[0]["detail"].as_str().unwrap_or("");
+    assert!(detail.starts_with("sprinkler shop drawings needed") && detail.contains("Shop Drawings.pdf"), "{detail}");
+    assert_eq!(report["missing_inputs"].as_array().map(Vec::len), Some(1), "{:#}", report["missing_inputs"]);
+    // Offered: the question takes them, and fire protection is read again with them.
+    let qs = stage(&job, "mep_read")["questions"].as_array().cloned().unwrap_or_default();
+    let q = qs
+        .iter()
+        .find(|q| q["question"].as_str().is_some_and(|t| t.starts_with("Sprinkler shop drawings found in the project folder")))
+        .expect("offer asked");
+    s.execute("job.answer", &json!({"id": q["id"], "answer": "Read them for the sprinklers"})).expect("job.answer");
+    let job = job_state(&s);
+    let read = stage(&job, "mep_read")["result"]["fire_protection"].clone();
+    assert_eq!(read["heads"], json!(5), "{read:#}");
+    assert_eq!(read["missing"], json!(false), "{read:#}");
+    let (parts, _) = built(&s);
+    assert_eq!(parts.get("part:terminal:sprinkler_pendent"), Some(&4), "{parts:?}");
+    let report = s.execute("job.report", &json!({})).expect("job.report");
+    assert_eq!(report["missing_inputs"], json!([]), "{report:#}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

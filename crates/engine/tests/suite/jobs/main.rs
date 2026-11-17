@@ -23,6 +23,7 @@ mod bimwork_levels;
 mod bomtrades;
 mod boxfollow;
 mod boxondevice;
+mod branchfeeder;
 mod branchgap;
 mod branchlength;
 mod breakers;
