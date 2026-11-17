@@ -34916,8 +34916,9 @@ fn level_plan_index(rects: &[([f64; 4], bool, bool, usize)]) -> Option<usize> {
 /// `sheets.part_floor_plan_title_words`, `sheets.not_floor_plan_title_words` (Q6676).
 fn plain_plan_title(title: &str) -> bool {
     use cadaddy_mepfix::sheet_reader::title_names;
-    use cadaddy_mepfix::wordrules::words;
-    !title_names(title, words("sheets.part_floor_plan_title_words")) && !title_names(title, words("sheets.not_floor_plan_title_words"))
+    use cadaddy_mepfix::wordrules;
+    !title_names(title, wordrules::words("sheets.part_floor_plan_title_words"))
+        && !title_names(title, wordrules::words("sheets.not_floor_plan_title_words"))
 }
 
 /// A plan region's place among its level's plans for [`level_plan_index`].
