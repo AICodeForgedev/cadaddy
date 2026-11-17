@@ -745,6 +745,9 @@ pub(crate) fn build_with_progress(s: &mut Session, g: &WallGen, deadline: &web_t
 pub(crate) struct Storey {
     pub level: String,
     pub shell: Vec<[Vec2; 2]>,
+    /// The lower-left corner of its closed loop of exterior walls, stray pieces outside it left
+    /// out ([`outline::loop_corner`]): what the storeys are stacked by (Q6735).
+    pub corner: Option<Vec2>,
     pub circulation: Vec<cadaddy_walk3d::Circulation>,
     /// The circulation labels of its plan not traced, and why.
     pub missed: Vec<String>,
@@ -762,11 +765,13 @@ pub(crate) fn shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Vec<Stor
     let mut notes = Vec::new();
     // Each storey: its walls, its shell and its circulation labels (kind, text, middle).
     let mut plans: Vec<(String, Vec<(Vec2, Vec2, f64)>, Vec<[Vec2; 2]>, Vec<(CirculationKind, String, Vec2)>)> = Vec::new();
+    let mut corners: Vec<Option<Vec2>> = Vec::new();
     for level in g.rules.levels.iter().filter(|l| l.sheet.is_none() && !roof_level(&g.rules.levels, &l.name)) {
         let pl = plan_level(d, &g, level, upf, &mut notes);
         let Some((lo, hi)) = pl.footprint() else { continue };
         let walls: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
         let Some(o) = outline::building_whole(&walls, lo, hi, upf) else { continue };
+        corners.push(outline::loop_corner(&walls, lo, hi, upf));
         plans.push((level.name.clone(), walls, o.rects, circulation_labels(d, level)));
     }
     let trace = |walls: &[(Vec2, Vec2, f64)], shell: &[[Vec2; 2]], labels: &[(CirculationKind, String, Vec2)]| {
@@ -804,7 +809,7 @@ pub(crate) fn shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Vec<Stor
                 Err(why) => missed.push(format!("'{name}' at {:?}: {why}", [at.x.round(), at.y.round()])),
             }
         }
-        out.push(Storey { level: level.clone(), shell: shell.clone(), circulation, missed });
+        out.push(Storey { level: level.clone(), shell: shell.clone(), corner: corners.get(b).copied().flatten(), circulation, missed });
     }
     out
 }

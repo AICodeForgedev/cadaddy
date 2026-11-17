@@ -8277,6 +8277,9 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // The building's shell first: each storey's outline from its exterior walls, before anything
     // is placed in it (rooms, MEP and devices go inside it).
     let mut shells: Option<Vec<(String, Vec<[cadaddy_geom::Vec2; 2]>)>> = None;
+    // Each storey's corner of its closed loop of exterior walls, stray pieces outside it left out:
+    // what the storeys are stacked by (Q6735).
+    let mut loop_corners: Vec<(String, cadaddy_geom::Vec2)> = Vec::new();
     // Then the corridors, stairs and elevator hoistways inside it, before the rooms.
     let mut circulation: Vec<cadaddy_walk3d::Circulation> = Vec::new();
     // What no registration could put onto the plans, kept out of the model: listed with why in
@@ -8508,8 +8511,9 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             {
                 let shell = shells
                     .get_or_insert_with(|| {
-                        let (shells, found) = building_shells(s, &sp, job);
+                        let (shells, found, corners) = building_shells(s, &sp, job);
                         circulation = found;
+                        loop_corners = corners;
                         shells
                     })
                     .clone();
@@ -9376,8 +9380,9 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 if placer.is_none() {
                     let shell = shells
                         .get_or_insert_with(|| {
-                            let (shells, found) = building_shells(s, &sp, job);
+                            let (shells, found, corners) = building_shells(s, &sp, job);
                             circulation = found;
+                            loop_corners = corners;
                             shells
                         })
                         .clone();
@@ -10362,50 +10367,12 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     }
     // Each storey stacks by its shell's lower-left corner (the building's outline), not by the
     // lower-left of all its wall linework: a stray line or a site note there moved a storey
-    // off the ones above and below it (B4-016). A level given a base keeps it.
-    if let Some(sh) = shells.as_ref()
-        && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
-    {
-        let mut set = Vec::new();
-        for (name, rects) in sh {
-            let Some(l) = sp.levels.iter_mut().find(|l| l.name.eq_ignore_ascii_case(name) && l.base.is_none()) else { continue };
-            let corner = rects.iter().fold([f64::INFINITY; 2], |c, [a, b]| [c[0].min(a.x).min(b.x), c[1].min(a.y).min(b.y)]);
-            if corner.iter().all(|v| v.is_finite()) {
-                l.base = Some(corner);
-                set.push(l.name.clone());
-            }
-        }
-        if !set.is_empty() {
-            progress_line(&format!("  storeys stacked by their shells' corners: {}", set.join(", ")));
-        }
-        // Then each storey onto the one under it by the rooms they share (a typical floor's
-        // 3NN over 2NN): a shell drawn a foot off on one sheet no longer moves that storey.
-        let (moved, not) = register_storeys_by_rooms(s.doc()?, &mut sp);
-        if !moved.is_empty() {
-            progress_line(&format!("  storeys lined up on the rooms of the one under them: {}", moved.join("; ")));
-        }
-        if !not.is_empty() {
-            progress_line(&format!("  storeys not lined up by their rooms: {}", not.join("; ")));
-        }
-        // Then by the grids of their architectural plans, where those agree: a shell's corner
-        // differs by the wall build-up from floor to floor, the grid lines don't (Q6404).
-        let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-        let (moved, not) = super::grids::align_storeys(s.doc()?, &mut sp, MAX_REGISTER_FT * upf);
-        if !moved.is_empty() {
-            progress_line(&format!("  storeys lined up on their grids: {}", moved.join("; ")));
-        }
-        if !not.is_empty() {
-            progress_line(&format!("  storeys not lined up by their grids: {}", not.join("; ")));
-        }
-        // The shells go to the build: a wall line well past its storey's is none of its walls.
-        // Without their slivers (a strip a wall thick: a stray wall line traced into the shell,
-        // L4's ran 7' past the building), so the stray line is measured from the floor.
-        let sliver = SHELL_SLIVER_FT * if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-        sp.shells = sh
-            .iter()
-            .map(|(n, rects)| (n.clone(), rects.iter().filter(|[a, b]| (b.x - a.x).abs() >= sliver).map(|[a, b]| [a.x, a.y, b.x, b.y]).collect()))
-            .collect();
-        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    // off the ones above and below it (B4-016). Q6735: the corner of its closed loop of exterior
+    // walls, the wall pieces outside it or not joined to it left out (a canopy's or a symbol's
+    // pieces a few feet out pulled the corner, and the storey, 4-7 ft). A level given a base
+    // keeps it.
+    if let Some(sh) = shells.as_ref() {
+        stack_storeys(s, job, sh, &loop_corners)?;
     }
     // How every wall is built: the partition legend's types, the walls the plans' tags type.
     if job.sheet_regions.iter().any(|r| r.kind == "legend")
@@ -33681,8 +33648,8 @@ fn building_shells(
     s: &Session,
     sp: &cadaddy_walk3d::BuildingSpec,
     job: &GuidedJob,
-) -> (Vec<(String, Vec<[cadaddy_geom::Vec2; 2]>)>, Vec<cadaddy_walk3d::Circulation>) {
-    let Ok(d) = s.doc() else { return (Vec::new(), Vec::new()) };
+) -> (Vec<(String, Vec<[cadaddy_geom::Vec2; 2]>)>, Vec<cadaddy_walk3d::Circulation>, Vec<(String, cadaddy_geom::Vec2)>) {
+    let Ok(d) = s.doc() else { return (Vec::new(), Vec::new(), Vec::new()) };
     let started = web_time::Instant::now();
     let key = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
     let rooms: Vec<(String, [f64; 2])> = job
@@ -33700,6 +33667,7 @@ fn building_shells(
     let mut circulation = Vec::new();
     let mut missed = Vec::new();
     let mut shells = Vec::new();
+    let mut corners = Vec::new();
     for storey in storeys {
         let (l, rects) = (&storey.level, &storey.shell);
         // The level's rooms on its own plan (the rooms stage also reads its other sheets: a
@@ -33717,6 +33685,9 @@ fn building_shells(
         circulation.extend(storey.circulation);
         if !storey.missed.is_empty() {
             missed.push(format!("{} {}", storey.level, storey.missed.join(", ")));
+        }
+        if let Some(c) = storey.corner {
+            corners.push((storey.level.clone(), c));
         }
         shells.push((storey.level, storey.shell));
     }
@@ -33740,7 +33711,7 @@ fn building_shells(
     if !missed.is_empty() {
         progress_line(&format!("  circulation labels not traced: {}", missed.join("; ")));
     }
-    (shells, circulation)
+    (shells, circulation, corners)
 }
 
 /// The most rooms the rooms stage kept that are checked against the model (and reported).
@@ -33985,18 +33956,33 @@ fn ceiling_height_tag(t: &str) -> Option<f64> {
 /// A shell strip narrower than this is a sliver (a wall's thickness), feet.
 const SHELL_SLIVER_FT: f64 = 2.0;
 
-/// Rooms two storeys must share for one to be lined up on the other.
-const MIN_REGISTER_ROOMS: usize = 10;
-/// The most a storey is moved onto the one under it, feet (more is a different floor, not a
-/// sheet drawn off).
+/// Rooms two storeys must share, agreeing on one shift, for one to be stacked on the other by
+/// them (Q6735: at least three).
+const MIN_REGISTER_ROOMS: usize = 3;
+/// How far two stacked storeys' rooms may lie off each other and the stack stand, feet. More
+/// and the storey is restacked by its rooms (Q6735); a stack no check confirms is asked about.
 const MAX_REGISTER_FT: f64 = 3.0;
 
-/// B4-016: each storey with a base, from the second up, lined up on the storey under it by the
+/// What [`register_storeys_by_rooms`] did: the storeys moved (and by how much), the levels it
+/// placed, why the others weren't, and (measuring only) each storey's rooms' shift off the one
+/// under it, feet.
+#[derive(Default)]
+struct RoomStack {
+    moved: Vec<String>,
+    placed: Vec<String>,
+    not: Vec<String>,
+    off: Vec<(String, String, f64)>,
+}
+
+/// B4-016: each storey with a base, from the second up, stacked on the storey under it by the
 /// room numbers both print (`312` over `212`: the same room the floor below has, same number
 /// after the level's digit): the middle of the paired rooms' shifts, where at least
-/// [`MIN_REGISTER_ROOMS`] pair up and most of them agree within a foot, of at most
-/// [`MAX_REGISTER_FT`]. The levels moved (and by how much), and why the others weren't.
-fn register_storeys_by_rooms(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::BuildingSpec) -> (Vec<String>, Vec<String>) {
+/// [`MIN_REGISTER_ROOMS`] pair up and most of them agree within a foot (the best rigid fit of
+/// the rooms). Q6735: however far it is from where its shell's corner put it (a stray wall piece
+/// outside the face pulled that corner 4-7 ft and the storey with it; the rooms are where the
+/// plans put them). With `apply` false nothing moves: each paired storey's shift is measured
+/// (`off`), the check that a stack stands.
+fn register_storeys_by_rooms(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::BuildingSpec, apply: bool) -> RoomStack {
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let numbers = super::identity::number_texts(d);
     let inside = |r: &[f64; 4], p: [f64; 2]| p[0] >= r[0].min(r[2]) && p[0] <= r[0].max(r[2]) && p[1] >= r[1].min(r[3]) && p[1] <= r[1].max(r[3]);
@@ -34024,7 +34010,7 @@ fn register_storeys_by_rooms(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::
         })
         .collect();
     floors.sort_by(|a, b| sp.levels[*a].elevation_ft.total_cmp(&sp.levels[*b].elevation_ft));
-    let (mut out, mut not) = (Vec::new(), Vec::new());
+    let mut out = RoomStack::default();
     for w in floors.windows(2) {
         let (lo, hi) = (&sp.levels[w[0]], &sp.levels[w[1]]);
         let (Some(rlo), Some(rhi), Some(blo), Some(bhi)) = (lo.region, hi.region, lo.base, hi.base) else { continue };
@@ -34033,7 +34019,7 @@ fn register_storeys_by_rooms(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::
         // The rooms both print, paired by the fit (its scale near 1; a pair is the places nearest
         // each other after it).
         let Some(fit) = cadaddy_mepfix::tagid::fit_by_tags(&mine, &theirs, 2.0 * upf, (0.98, 1.02)) else {
-            not.push(format!("{name} onto {below}: no fit ({} and {} room numbers)", mine.len(), theirs.len()));
+            out.not.push(format!("{name} onto {below}: no fit ({} and {} room numbers)", mine.len(), theirs.len()));
             continue;
         };
         let mut pairs: Vec<[f64; 2]> = Vec::new();
@@ -34055,25 +34041,172 @@ fn register_storeys_by_rooms(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::
         // A plain shift: the middle of the pairs' shifts, most of them within a foot of it.
         let t = [median(pairs.iter().map(|p| p[0]).collect()), median(pairs.iter().map(|p| p[1]).collect())];
         let agree = pairs.iter().filter(|p| (p[0] - t[0]).hypot(p[1] - t[1]) <= upf).count();
-        if pairs.len() < MIN_REGISTER_ROOMS || (agree as f64) < 0.7 * pairs.len() as f64 {
-            not.push(format!("{name} onto {below}: {} rooms paired, {agree} agree on a shift", pairs.len()));
+        if agree < MIN_REGISTER_ROOMS || (agree as f64) < 0.7 * pairs.len() as f64 {
+            out.not.push(format!("{name} onto {below}: {} rooms paired, {agree} agree on a shift", pairs.len()));
             continue;
         }
         // Same room, same place in the building: p_hi - base_hi = p_lo - base_lo.
         let base = [blo[0] - t[0], blo[1] - t[1]];
         let moved = (base[0] - bhi[0]).hypot(base[1] - bhi[1]) / upf;
-        if moved > MAX_REGISTER_FT {
-            not.push(format!("{name} onto {below}: {moved:.1}' off, more than {MAX_REGISTER_FT}' (another floor plan)"));
+        if !apply {
+            out.off.push((name, below, moved));
             continue;
         }
+        out.placed.push(name.clone());
         if moved <= 0.05 {
             continue;
         }
         let (dx, dy) = ((base[0] - bhi[0]) / upf, (base[1] - bhi[1]) / upf);
         sp.levels[w[1]].base = Some(base);
-        out.push(format!("{name} by ({dx:.2}', {dy:.2}') onto {below} ({agree} of {} rooms)", pairs.len()));
+        let how = if moved > MAX_REGISTER_FT {
+            format!(", restacked: the stack had its rooms {moved:.1}' off, more than {MAX_REGISTER_FT}'")
+        } else {
+            String::new()
+        };
+        out.moved.push(format!("{name} by ({dx:.2}', {dy:.2}') onto {below} ({agree} of {} rooms{how})", pairs.len()));
     }
-    (out, not)
+    out
+}
+
+/// Each storey of the job's build stacked (B4-016, Q6404, Q6735; see the caller): its base at
+/// the corner of its closed loop of exterior walls (`corners`; else its shell's `sh`), then onto
+/// the storey under it by their rooms, then by their grids; the stack checked by the rooms and
+/// the grids again, a storey no check confirms asked about, and each storey's place reported.
+/// The shells go to the spec. A level given a base keeps it. Each storey's place (the report).
+fn stack_storeys(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    sh: &[(String, Vec<[cadaddy_geom::Vec2; 2]>)],
+    corners: &[(String, cadaddy_geom::Vec2)],
+) -> Result<Vec<String>> {
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(Vec::new()) };
+    let mut set = Vec::new();
+    let mut by_corner: Vec<(String, [f64; 2])> = Vec::new();
+    for (name, rects) in sh {
+        let Some(l) = sp.levels.iter_mut().find(|l| l.name.eq_ignore_ascii_case(name) && l.base.is_none()) else { continue };
+        let corner = corners
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, c)| [c.x, c.y])
+            .unwrap_or_else(|| rects.iter().fold([f64::INFINITY; 2], |c, [a, b]| [c[0].min(a.x).min(b.x), c[1].min(a.y).min(b.y)]));
+        if corner.iter().all(|v| v.is_finite()) {
+            l.base = Some(corner);
+            set.push(l.name.clone());
+            by_corner.push((l.name.clone(), corner));
+        }
+    }
+    if !set.is_empty() {
+        progress_line(&format!("  storeys stacked by their shells' corners: {}", set.join(", ")));
+    }
+    // Then each storey onto the one under it by the rooms they share (a typical floor's
+    // 3NN over 2NN): a shell drawn a foot off on one sheet no longer moves that storey, and a
+    // stack whose rooms lie more than 3' off is restacked by them (Q6735).
+    let rooms = register_storeys_by_rooms(s.doc()?, &mut sp, true);
+    if !rooms.moved.is_empty() {
+        progress_line(&format!("  storeys lined up on the rooms of the one under them: {}", rooms.moved.join("; ")));
+    }
+    if !rooms.not.is_empty() {
+        progress_line(&format!("  storeys not lined up by their rooms: {}", rooms.not.join("; ")));
+    }
+    // Then by the grids of their architectural plans, where those agree: a shell's corner
+    // differs by the wall build-up from floor to floor, the grid lines don't (Q6404).
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let before_grids: Vec<(String, Option<[f64; 2]>)> = sp.levels.iter().map(|l| (l.name.clone(), l.base)).collect();
+    let (moved, not, grid_off) = super::grids::align_storeys(s.doc()?, &mut sp, MAX_REGISTER_FT * upf);
+    if !moved.is_empty() {
+        progress_line(&format!("  storeys lined up on their grids: {}", moved.join("; ")));
+    }
+    if !not.is_empty() {
+        progress_line(&format!("  storeys not lined up by their grids: {}", not.join("; ")));
+    }
+    // Q6735: the stack stands only where the rooms (and the grids) confirm it: each storey's
+    // rooms measured again on the one under it, and the grids' measure. A storey still off
+    // by more than 3' is asked about; each storey's offset from its corner, and what placed
+    // it, reported.
+    let check = register_storeys_by_rooms(s.doc()?, &mut sp.clone(), false);
+    let by_grids: Vec<String> =
+        sp.levels.iter().filter(|l| before_grids.iter().any(|(n, b)| *n == l.name && *b != l.base)).map(|l| l.name.clone()).collect();
+    let report = storey_stack_report(&sp, &by_corner, &rooms.placed, &by_grids);
+    if !report.is_empty() {
+        progress_line(&format!("  storeys stacked: {}", report.join("; ")));
+    }
+    let mut doubts: Vec<String> = check
+        .off
+        .iter()
+        .filter(|(_, _, ft)| *ft > MAX_REGISTER_FT)
+        .map(|(l, below, ft)| format!("{l}: its rooms lie {ft:.1}' off {below}'s"))
+        .collect();
+    // A storey the grids put further off than a sheet is drawn off (onto the lowest storey's
+    // grids), whether the rooms placed it or nothing did: the two checks disagree.
+    doubts.extend(grid_off.iter().map(|(l, inches)| format!("{l}: its grids put it {inches:.1}\" off")));
+    if !doubts.is_empty() {
+        progress_line(&format!("  storeys no check confirms the stack of: {}", doubts.join("; ")));
+        let qid = job.next_qid(StageName::BimBuild);
+        let q = Question {
+            id: qid,
+            stage: StageName::BimBuild,
+            question: format!(
+                "These storeys may not stack on the ones under them: {}. Keep the stack as built, or line them up (grids.align, or each level's base)?",
+                doubts.join("; ")
+            ),
+            why: format!(
+                "the storeys were stacked by their exterior walls' corners and restacked by their rooms where at least {MIN_REGISTER_ROOMS} agree; the rooms or the grids still measure these more than {MAX_REGISTER_FT}' off, and no check could restack them"
+            ),
+            choices: vec!["Keep the stack as built".into(), "Line them up by hand".into()],
+            evidence: Some(QuestionEvidence {
+                crop_png_path: None,
+                sheet: None,
+                at: None,
+                values: Some(json!({"storeys": doubts, "stacked": report})),
+                handles: Vec::new(),
+                tiled_crops: None,
+                leftovers: Vec::new(),
+            }),
+            default: Some("Keep the stack as built".into()),
+            answer_schema: None,
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            kind: QuestionKind::Doubt,
+        };
+        if let Some(st) = job.stage_mut(StageName::BimBuild) {
+            st.questions.push(q);
+        }
+    }
+    // The shells go to the build: a wall line well past its storey's is none of its walls.
+    // Without their slivers (a strip a wall thick: a stray wall line traced into the shell,
+    // L4's ran 7' past the building), so the stray line is measured from the floor.
+    let sliver = SHELL_SLIVER_FT * if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    sp.shells = sh
+        .iter()
+        .map(|(n, rects)| (n.clone(), rects.iter().filter(|[a, b]| (b.x - a.x).abs() >= sliver).map(|[a, b]| [a.x, a.y, b.x, b.y]).collect()))
+        .collect();
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(report)
+}
+
+/// Each storey's final place in the stack (Q6735): its offset from the corner of its exterior
+/// walls' loop (feet; its base given, else 0), and what placed it: the grids, the rooms of the
+/// storey under it, or that corner.
+fn storey_stack_report(sp: &cadaddy_walk3d::BuildingSpec, by_corner: &[(String, [f64; 2])], by_rooms: &[String], by_grids: &[String]) -> Vec<String> {
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let mut levels: Vec<&cadaddy_walk3d::Level> = sp.levels.iter().filter(|l| by_corner.iter().any(|(n, _)| *n == l.name)).collect();
+    levels.sort_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft));
+    levels
+        .iter()
+        .filter_map(|l| {
+            let (_, c) = by_corner.iter().find(|(n, _)| *n == l.name)?;
+            let b = l.base?;
+            let how = if by_grids.contains(&l.name) {
+                "its grids"
+            } else if by_rooms.contains(&l.name) {
+                "the rooms under it"
+            } else {
+                "its exterior walls' corner"
+            };
+            Some(format!("{} by {how}, ({:.2}', {:.2}') off that corner", l.name, (b[0] - c[0]) / upf, (b[1] - c[1]) / upf))
+        })
+        .collect()
 }
 
 /// How far under the next floor a ceiling is at most (the slab and a plenum's least), feet.
@@ -49536,6 +49669,146 @@ mod tests {
         assert!(end_pieces(&[[f64::NAN, 50.0], [150.0, 50.0]], &inside).is_empty());
     }
 
+    /// Three storeys' plans side by side (storey `i` at x = 4000 i, inches): a 200' x 60' shell
+    /// of 8" walls, its south face broken by openings, a corridor wall 33'-4" up and ten rooms
+    /// north of it, numbered by the storey's digit. Level 1 draws three 6 7/8" pieces 2'-6" to
+    /// 6'-7" outside its south face (a canopy's), Level 3 one 2' piece 3' outside its west face;
+    /// no grids. The session, its spec stored.
+    fn stray_piece_storeys() -> crate::Session {
+        use cadaddy_doc::{Drawing, Entity, Line};
+        let mut d = Drawing::default();
+        let line = |d: &mut Drawing, a: (f64, f64), b: (f64, f64)| {
+            let h = cadaddy_doc::Handle(d.handseed.max(0x100));
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(h, EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) }));
+            e.common.layer = "A-WALL".into();
+            d.model.push(e);
+        };
+        let rect = |d: &mut Drawing, (x0, y0): (f64, f64), (x1, y1): (f64, f64)| {
+            for (a, b) in [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))] {
+                line(d, a, b);
+            }
+        };
+        for i in 0..3 {
+            let ox = 4000.0 * f64::from(i);
+            // The south face broken by 3' openings every 33'-4"; the other faces whole.
+            let mut x0 = 0.0;
+            for gap in [400.0f64, 800.0, 1200.0, 1600.0, 2000.0, 2400.0] {
+                let x1 = gap;
+                line(&mut d, (ox + x0, 0.0), (ox + x1, 0.0));
+                line(&mut d, (ox + x0.max(8.0), 8.0), (ox + x1.min(2392.0), 8.0));
+                if x1 < 2400.0 {
+                    line(&mut d, (ox + x1, 0.0), (ox + x1, 8.0));
+                    line(&mut d, (ox + x1 + 36.0, 0.0), (ox + x1 + 36.0, 8.0));
+                }
+                x0 = x1 + 36.0;
+            }
+            line(&mut d, (ox + 2400.0, 0.0), (ox + 2400.0, 720.0));
+            line(&mut d, (ox + 2400.0, 720.0), (ox, 720.0));
+            line(&mut d, (ox, 720.0), (ox, 0.0));
+            line(&mut d, (ox + 2392.0, 8.0), (ox + 2392.0, 712.0));
+            line(&mut d, (ox + 2392.0, 712.0), (ox + 8.0, 712.0));
+            line(&mut d, (ox + 8.0, 712.0), (ox + 8.0, 8.0));
+            line(&mut d, (ox + 8.0, 400.0), (ox + 2392.0, 400.0));
+            line(&mut d, (ox + 8.0, 408.0), (ox + 2392.0, 408.0));
+            for k in 1..10 {
+                let x = ox + 240.0 * f64::from(k);
+                line(&mut d, (x - 4.0, 408.0), (x - 4.0, 712.0));
+                line(&mut d, (x + 4.0, 408.0), (x + 4.0, 712.0));
+            }
+        }
+        for x in [600.0, 1000.0, 1500.0] {
+            rect(&mut d, (x, -78.875), (x + 6.875, -30.0));
+        }
+        rect(&mut d, (8000.0 - 36.0 - 6.875, 300.0), (8000.0 - 36.0, 324.0));
+        let mut s = crate::Session::empty();
+        s.open_drawing(d, "Sample Floor Plan", None);
+        for i in 0..3 {
+            let ox = 4000.0 * f64::from(i);
+            for k in 0..10 {
+                let at = [ox + 240.0 * f64::from(k) + 100.0, 560.0];
+                s.execute("text", &json!({"at": at, "text": format!("{}{:02}", i + 1, k + 1), "height": 8})).unwrap();
+            }
+        }
+        let levels: Vec<Value> = (0..3)
+            .map(|i| {
+                let ox = 4000.0 * f64::from(i);
+                json!({"name": format!("Level {}", i + 1), "elevation_ft": 10 * i, "height_ft": 10, "region": [ox - 300.0, -300, ox + 2700.0, 1000]})
+            })
+            .collect();
+        let spec = json!({
+            "version": 1, "units_per_foot": 12, "levels": levels,
+            "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "CMU-8"}],
+            "wall_types": [{"name": "CMU-8", "thickness_in": 8}],
+        });
+        s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+        s
+    }
+
+    #[test]
+    fn stray_wall_pieces_outside_the_face_dont_shift_a_storey_off_the_stack() {
+        let mut s = stray_piece_storeys();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let (sp, _) = super::super::bspec::current(&s, "test").unwrap();
+        let (shells, _, corners) = building_shells(&s, &sp, &job);
+        assert_eq!(shells.len(), 3, "{shells:?}");
+        // The strays are read as walls and pull the whole plate's corner out (what the storeys
+        // were stacked by before Q6735): Level 1's 6' south, Level 3's 3' west.
+        let rect_corner = |l: &str| {
+            let (_, r) = shells.iter().find(|(n, _)| n == l).unwrap();
+            r.iter().fold([f64::INFINITY; 2], |c, [a, b]| [c[0].min(a.x).min(b.x), c[1].min(a.y).min(b.y)])
+        };
+        let read = |l: &str| super::super::wallgen::planned_walls(s.doc().unwrap(), &sp, l);
+        let outside = |l: &str| {
+            read(l).into_iter().filter(|(a, b, _)| a.y.min(b.y) < 0.0 || a.x.min(b.x) < 4000.0 * 2.0 - 8.0 && a.x > 7000.0).collect::<Vec<_>>()
+        };
+        assert!(rect_corner("Level 1")[1] < -60.0, "{:?}: read outside {:?}", rect_corner("Level 1"), outside("Level 1"));
+        assert!(rect_corner("Level 3")[0] < 8000.0 - 30.0, "{:?}: read outside {:?}", rect_corner("Level 3"), outside("Level 3"));
+        let report = stack_storeys(&mut s, &mut job, &shells, &corners).unwrap();
+        let (sp, _) = super::super::bspec::current(&s, "test").unwrap();
+        let base = |l: &str| sp.level(l).and_then(|x| x.base).unwrap();
+        // Every storey's rooms overlay the storey under it within 3": the same room number is at
+        // the same place in the building.
+        for i in 1..3 {
+            let (lo, hi) = (base(&format!("Level {i}")), base(&format!("Level {}", i + 1)));
+            let off = [(hi[0] - lo[0]) - 4000.0, hi[1] - lo[1]];
+            assert!(off[0].hypot(off[1]) <= 3.0, "Level {} lies {off:?} off Level {i}; {report:?}", i + 1);
+        }
+        assert_eq!(report.len(), 3, "each storey's place reported: {report:?}");
+        assert!(report.iter().all(|r| r.contains(" by ") && r.contains("off that corner")), "{report:?}");
+        // Nothing left to ask: every stack is confirmed.
+        let asked = job.stage(StageName::BimBuild).map_or(0, |st| st.questions.len());
+        assert_eq!(asked, 0, "{report:?}");
+    }
+
+    #[test]
+    fn a_stack_whose_rooms_lie_feet_off_is_restacked_by_them() {
+        // The same storeys, Level 2's corner given 6' south of its own (as a stray piece outside
+        // its face would): its rooms put it back, and Level 3 stays on it.
+        let mut s = stray_piece_storeys();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let (sp, _) = super::super::bspec::current(&s, "test").unwrap();
+        let (shells, _, mut corners) = building_shells(&s, &sp, &job);
+        for (l, c) in corners.iter_mut() {
+            if l == "Level 2" {
+                c.y -= 72.0;
+            }
+        }
+        let report = stack_storeys(&mut s, &mut job, &shells, &corners).unwrap();
+        let (sp, _) = super::super::bspec::current(&s, "test").unwrap();
+        let base = |l: &str| sp.level(l).and_then(|x| x.base).unwrap();
+        for i in 1..3 {
+            let (lo, hi) = (base(&format!("Level {i}")), base(&format!("Level {}", i + 1)));
+            let off = [(hi[0] - lo[0]) - 4000.0, hi[1] - lo[1]];
+            assert!(off[0].hypot(off[1]) <= 3.0, "Level {} lies {off:?} off Level {i}; {report:?}", i + 1);
+        }
+        // Placed by the rooms about 6' north of the corner it was given (within the 3" a cell of
+        // the walls' raster leaves between the storeys' corners).
+        let level2 = report.iter().find(|r| r.starts_with("Level 2 by the rooms under it, (")).unwrap_or_else(|| panic!("{report:?}"));
+        let dy: f64 = level2.split(", ").nth(2).and_then(|v| v.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()).unwrap_or(0.0);
+        assert!((dy - 6.0).abs() <= 0.25, "{report:?}");
+    }
+
     #[test]
     fn a_storey_drawn_a_foot_off_lines_up_on_the_rooms_of_the_one_under_it() {
         // Level 2's twelve rooms at their places; Level 3's sheet the same rooms 12 units (1')
@@ -49555,18 +49828,41 @@ mod tests {
             ]}"#,
         )
         .expect("spec");
-        let (moved, _) = register_storeys_by_rooms(s.doc().unwrap(), &mut sp);
-        assert_eq!(moved.len(), 1, "{moved:?}");
+        let got = register_storeys_by_rooms(s.doc().unwrap(), &mut sp, true);
+        assert_eq!(got.moved.len(), 1, "{:?}", got.moved);
+        assert_eq!(got.placed, vec!["Level 3".to_string()]);
         let b = sp.level("Level 3").and_then(|l| l.base).expect("base");
         assert!((b[0] - 5012.0).abs() < 1e-6 && (b[1] - 6.0).abs() < 1e-6, "{b:?}");
         assert_eq!(sp.level("Level 2").and_then(|l| l.base), Some([0.0, 0.0]), "the one under it stays");
-        // Lined up already: nothing moves; and a shift past 3' is a different floor, left alone.
-        assert!(register_storeys_by_rooms(s.doc().unwrap(), &mut sp).0.is_empty());
+        // Lined up already: nothing moves, and the check measures it on.
+        assert!(register_storeys_by_rooms(s.doc().unwrap(), &mut sp, true).moved.is_empty());
+        let check = register_storeys_by_rooms(s.doc().unwrap(), &mut sp.clone(), false);
+        assert!(check.off.len() == 1 && check.off[0].2 < 0.01, "{:?}", check.off);
+        // Q6735: a stack 5' off (a stray piece pulled its corner) is restacked by its rooms, not
+        // left off as another floor; measuring alone moves nothing.
         if let Some(l) = sp.levels.iter_mut().find(|l| l.name == "Level 3") {
             l.base = Some([5000.0 - 60.0, 0.0]);
         }
-        let (moved, not) = register_storeys_by_rooms(s.doc().unwrap(), &mut sp);
-        assert!(moved.is_empty() && not.iter().any(|n| n.contains("more than")), "{moved:?} {not:?}");
+        let check = register_storeys_by_rooms(s.doc().unwrap(), &mut sp, false);
+        assert!(check.off.len() == 1 && (check.off[0].2 - (72.0f64.hypot(6.0) / 12.0)).abs() < 0.01, "{:?}", check.off);
+        assert_eq!(sp.level("Level 3").and_then(|l| l.base), Some([4940.0, 0.0]));
+        let got = register_storeys_by_rooms(s.doc().unwrap(), &mut sp, true);
+        assert!(got.moved.len() == 1 && got.moved[0].contains("restacked"), "{:?} {:?}", got.moved, got.not);
+        let b = sp.level("Level 3").and_then(|l| l.base).expect("base");
+        assert!((b[0] - 5012.0).abs() < 1e-6 && (b[1] - 6.0).abs() < 1e-6, "{b:?}");
+        // Too few rooms agreeing (two): left where it is.
+        let mut few = crate::Session::new();
+        for k in 0..2 {
+            let x = 100.0 + 150.0 * f64::from(k);
+            few.execute("text", &json!({"at": [x, 100.0], "text": format!("2{:02}", k + 1), "height": 8})).unwrap();
+            few.execute("text", &json!({"at": [x + 5000.0 + 60.0, 100.0], "text": format!("3{:02}", k + 1), "height": 8})).unwrap();
+        }
+        let mut sp2 = sp.clone();
+        if let Some(l) = sp2.levels.iter_mut().find(|l| l.name == "Level 3") {
+            l.base = Some([5000.0, 0.0]);
+        }
+        let got = register_storeys_by_rooms(few.doc().unwrap(), &mut sp2, true);
+        assert!(got.moved.is_empty() && got.placed.is_empty(), "{:?}", got.moved);
     }
 
     #[test]
