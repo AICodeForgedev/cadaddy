@@ -2093,7 +2093,7 @@ mod tests {
             (("5", "", "", "", "1,200"), ("6", "SPARE", "20", "1", "0")),
             (("7", "LIGHTING", "20", "1", "500"), ("8", "CHARGER STATION", "40", "2", "5,000")),
             (("9", "", "", "", "900"), ("10", "", "", "", "5,000")),
-            (("11", "BOOSTER PUMP", "20", "3", "900"), ("12", "SPACE ONLY", "", "", "0")),
+            (("11", "CIRCULATING PUMP", "20", "3", "900"), ("12", "SPACE ONLY", "", "", "0")),
             (("13", "", "", "", "900"), ("14", "SPACE ONLY", "", "", "0")),
         ];
         for (i, ((ln, ld, la, lp, ll), (rn, rd, ra, rp, rl))) in rows.iter().enumerate() {
@@ -2132,7 +2132,7 @@ mod tests {
                 ("6", "SPARE", 1, Some(0.0)),
                 ("7", "LIGHTING", 1, Some(500.0)),
                 ("8", "CHARGER STATION", 2, Some(10000.0)),
-                ("9", "BOOSTER PUMP", 3, Some(2700.0)),
+                ("9", "CIRCULATING PUMP", 3, Some(2700.0)),
                 ("12", "SPACE ONLY", 1, Some(0.0)),
                 ("14", "SPACE ONLY", 1, Some(0.0)),
             ],
