@@ -211,7 +211,11 @@
     "cable": ["nm1-18", "nm2-32", "nm3-53", "nm4-68"],
     "power_families": ["switch", "receptacle"],
     "source": "devices of one kind side by side on one wall face, at one mounting height, within 2 ft of each other (a plan symbol is about that wide at 1/8 in scale: symbols drawn together are ganged) share one box and one ring, up to 4 gangs: 2 gangs in a 4 in square with a 2 gang ring, 3 and 4 in a gang box (company default; power and low voltage never share one: NEC 800.133(A))",
-    "height_source": "the devices in one box stand at one height, under one plate: the height of the one whose height the documents give first (its own note, an elevation, the enlarged plan's note, then the schedules, legend and general notes; the lower on a tie), the others' own heights kept beside (trade practice: a ganged plate is one height)"
+    "height_source": "the devices in one box stand at one height, under one plate: the height of the one whose height the documents give first (its own note, an elevation, the enlarged plan's note, then the schedules, legend and general notes; the lower on a tie), the others' own heights kept beside (trade practice: a ganged plate is one height)",
+    "placed_gap_in": 2.0,
+    "placed_height_in": 1.0,
+    "room_probe_in": 6.0,
+    "placed_source": "devices share a box only in one room, on one wall face: never with a device past a wall standing between them (another room); a device placed or moved by hand stands where the person set it, so it shares a box only side by side with the next (at most 2 in between their bodies, at one height), else it gets a box of its own built on it (trade practice: a gang box holds devices side by side under one plate)"
   },
   "box_clear": {
     "gap_in": 0.25,
