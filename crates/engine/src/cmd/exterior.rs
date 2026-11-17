@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{region: [x0,y0,x1,y1] (the elevation on the sheet), facade?: north|south|east|west (else from its title), apply?: bool (into the spec: level elevations and heights, window sill and head, the facade's bands, the roof level's parapet height)} → {facade, levels: [{label, name, y, elevation_ft, matched?}], roof_ft?, parapet_ft?, parapet?: {level, height_ft, applied, roofs (given it), kept (roofs keeping their roof-plan note)}, parapets: [{height_ft, start_ft?, end_ft?}] (every top of parapet the elevation marks, lowest first, over the stretch of the facade where the silhouette's top stands at it, feet from the roof level's left end (its tall edges that reach the roof line, not a lower wing's); none = the whole facade; applied, they replace only this facade's), parapets_unplaced: [height_ft] (tops the silhouette meets nowhere while another's does), windows: {count, sill_ft, head_ft}, bands: [...], assumed: [{item, value, assumed, why}], conflicts: [...], applied}",
         ),
         CommandSpec::new("roof.read", "Read Roof Plan", run_roof).params(
-            "{region: [x0,y0,x1,y1] (the roof plan on the sheet), level?: the roof level's name (default: one named ROOF), apply?: bool} → {roofs: [{name, outline, slope?: {down, rise_per_ft, direction_status?}, parapet_ft?, parapet_status?, parapet_from?}], crickets, equipment, drains, assumed: [{item, value, assumed, why}] (each default put in), conflicts: [...] (roof-plan parapet notes the elevation disagrees with), applied}",
+            "{region: [x0,y0,x1,y1] (the roof plan on the sheet), level?: the roof level's name (default: one named ROOF), apply?: bool} → {roofs: [{name, outline, slope?: {down, rise_per_ft, direction_status?}, parapet_ft?, parapet_status?, parapet_from?}], crickets (outlines a note names, and areas hatched as the legend's cricket or tapered insulation sample), equipment, drains, scuppers: [{at, out, width_in, width_status, height_in, overflow?, conductor?, note}] (where a note or keynote naming a scupper points at the roof's edge, as wide as the opening's drawn jambs), hatches: [{outline, size_status, note}] (the box a roof hatch note points at), items: [text], assumed: [{item, value, assumed, why}] (each default put in), conflicts: [...] (roof-plan parapet notes the elevation disagrees with), applied}",
         ),
     ]
 }
@@ -88,7 +88,7 @@ fn units(sp: &BuildingSpec) -> f64 {
 }
 
 /// The straight segments of the objects (line, polyline pieces).
-fn segments(ents: &[&Arc<Entity>]) -> Vec<(Vec2, Vec2, Handle)> {
+pub(crate) fn segments(ents: &[&Arc<Entity>]) -> Vec<(Vec2, Vec2, Handle)> {
     let mut out = Vec::new();
     for e in ents {
         for sg in super::perceive::geometry::segments(&[*e]) {
@@ -99,7 +99,7 @@ fn segments(ents: &[&Arc<Entity>]) -> Vec<(Vec2, Vec2, Handle)> {
 }
 
 /// Closed outlines: closed polylines (and polylines whose ends meet).
-fn outlines(ents: &[&Arc<Entity>]) -> Vec<(Vec<Vec2>, Handle)> {
+pub(crate) fn outlines(ents: &[&Arc<Entity>]) -> Vec<(Vec<Vec2>, Handle)> {
     ents.iter()
         .filter_map(|e| match &e.kind {
             EntityKind::LwPolyline(p) if p.vertices.len() >= 3 => {
@@ -149,7 +149,12 @@ pub(crate) fn pitch(t: &str) -> Option<f64> {
         let n: String = up[..i].chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<Vec<_>>().into_iter().rev().collect();
         return n.parse::<f64>().ok().map(|n| n / 100.0).filter(|v| (0.0..=3.0).contains(v));
     }
-    let per_foot = up.contains("/FT") || up.contains("PERFT") || up.contains("/1'-0") || up.contains("\":12\"") || up.contains("IN/FT");
+    let per_foot = up.contains("/FT")
+        || up.contains("PERFT")
+        || up.contains("PERFOOT")
+        || up.contains("/1'-0")
+        || up.contains("\":12\"")
+        || up.contains("IN/FT");
     if per_foot {
         return first_number(&t.to_ascii_uppercase()).map(|i| i / 12.0).filter(|v| (0.0..=3.0).contains(v));
     }
@@ -741,6 +746,11 @@ fn run_roof(s: &mut Session, p: &Value) -> Result<Value> {
         equipment.extend(read.equipment);
         drains = read.drains;
     }
+    // Its scuppers, hatches and hatched crickets (Q6731).
+    let edges: Vec<Vec<Vec2>> = roofs.iter().map(|r| r.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect()).collect();
+    let items = roof_items(d, &sp, &level, &region, &edges, &crickets);
+    crickets.extend(items.crickets);
+    let (scuppers, hatches) = (items.scuppers, items.hatches);
     let apply = bool_or(p, "apply", false);
     let result = json!({
         "level": level,
@@ -748,6 +758,9 @@ fn run_roof(s: &mut Session, p: &Value) -> Result<Value> {
         "crickets": serde_json::to_value(&crickets).unwrap_or(Value::Null),
         "equipment": serde_json::to_value(&equipment).unwrap_or(Value::Null),
         "drains": serde_json::to_value(&drains).unwrap_or(Value::Null),
+        "scuppers": serde_json::to_value(&scuppers).unwrap_or(Value::Null),
+        "hatches": serde_json::to_value(&hatches).unwrap_or(Value::Null),
+        "items": items.notes,
         "assumed": assumptions,
         "conflicts": conflicts,
         "applied": apply,
@@ -757,6 +770,10 @@ fn run_roof(s: &mut Session, p: &Value) -> Result<Value> {
         sp.exterior.crickets.retain(|r| !r.level.eq_ignore_ascii_case(&level));
         sp.exterior.equipment.retain(|r| !r.level.eq_ignore_ascii_case(&level));
         sp.exterior.drains.retain(|r| !r.level.eq_ignore_ascii_case(&level));
+        sp.exterior.scuppers.retain(|r| !r.level.eq_ignore_ascii_case(&level));
+        sp.exterior.hatches.retain(|r| !r.level.eq_ignore_ascii_case(&level));
+        sp.exterior.scuppers.extend(scuppers);
+        sp.exterior.hatches.extend(hatches);
         sp.exterior.roofs.extend(roofs);
         sp.exterior.crickets.extend(crickets);
         sp.exterior.equipment.extend(equipment);
@@ -1732,7 +1749,9 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         vertices.push(Vec3::new(apex.x, apex.y, base(apex) + c.height_ft * upf));
         let k = u32::try_from(poly.len()).unwrap_or(0);
         let faces = (0..k).map(|i| MeshFace { v: vec![i, (i + 1) % k, k], hidden: 0 }).collect();
-        if k >= 3 && add(d, "3D-Roofs", tag("cricket", &level.name, ""), Mesh { vertices, faces, kind: MeshKind::Polyface }) {
+        // Its area of tapered insulation (Q6731), what the roofing takeoff measures.
+        let area = cadaddy_geom::shoelace(&poly).abs() / (upf * upf);
+        if k >= 3 && add(d, "3D-Roofs", measured(tag("cricket", &level.name, ""), "area", area), Mesh { vertices, faces, kind: MeshKind::Polyface }) {
             crickets += 1;
         }
     }
@@ -1760,6 +1779,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             drains += 1;
         }
     }
+    let drainage = roof_drainage(d, sp, &ext, &roof_at);
     // Facades: glass panels on the building's outside face, materials named on its walls.
     if !sp.exterior.facades.is_empty() {
         let ground = sp.levels.iter().min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft)).map(|l| (l.name.clone(), l.elevation_ft));
@@ -1818,10 +1838,151 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         }
     }
     let mut out = json!({ "roofs": roofs, "parapets": parapets, "parapetTops": tops_report, "roofFraming": framed, "crickets": crickets, "equipment": equipment, "roofDrains": drains, "facadeGlass": glass, "roofNotes": notes });
+    if let (Some(o), Value::Object(m)) = (out.as_object_mut(), drainage) {
+        o.extend(m);
+    }
     if !layouts.is_empty() {
         out["trussLayout"] = json!(layouts);
     }
     out
+}
+
+/// The roof plans' scuppers through their parapets, a conductor head and a downspout to grade
+/// under each primary one, the roof hatches on their curbs and a fixed ladder under each (Q6731,
+/// [`super::roofitems`]): their counts.
+fn roof_drainage(d: &mut Drawing, sp: &BuildingSpec, ext: &Exterior, roof_at: &dyn Fn(&str, Vec2) -> Option<f64>) -> Value {
+    use super::roofitems::{ACCESS_RULE, DRAINAGE_RULE};
+    use cadaddy_walk3d::Made;
+    let upf = units(sp);
+    let inch = upf / 12.0;
+    let rule = super::roofitems::drainage();
+    let acc = super::roofitems::access();
+    let tag = |part: &str, level: &str, name: &str, ty: &str| {
+        let t = |code: i32, v: String| RawTag { code, value: v };
+        vec![
+            t(1001, super::wallgen::APP.into()),
+            t(1000, part.into()),
+            t(1000, level.chars().take(255).collect()),
+            t(1000, Handle(0).hex()),
+            t(1000, name.chars().take(240).collect()),
+            t(1000, format!("type:{}", ty.chars().take(200).collect::<String>())),
+        ]
+    };
+    let with = |mut x: Vec<RawTag>, made: Made, basis: &str| {
+        x.extend(super::provenance::tags(made, basis));
+        x
+    };
+    let add = |d: &mut Drawing, x: Vec<RawTag>, m: Mesh| {
+        !m.faces.is_empty()
+            && d.add(&Space::Model, Common { layer: "3D-Roofs".into(), xdata: x.into(), ..Common::default() }, EntityKind::Mesh(m)).is_ok()
+    };
+    let grade = sp.levels.iter().map(|l| l.elevation_ft).fold(f64::INFINITY, f64::min);
+    let grade_z = if grade.is_finite() { grade * upf } else { 0.0 };
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let (mut scuppers, mut overflows, mut heads, mut downspouts, mut hatches, mut ladders) = (0, 0, 0, 0, 0, 0);
+    // The parapet the build stands round a roof's edge (8" inside it).
+    let parapet_t = 8.0 * inch;
+    for s in ext.scuppers.iter().take(10_000) {
+        let Some(level) = sp.level(&s.level) else { continue };
+        let out = Vec2::new(s.out[0], s.out[1]);
+        let at = Vec2::new(s.at[0], s.at[1]);
+        if !(out.len() > 1e-9 && at.is_finite() && s.width_in > 0.0 && s.height_in > 0.0) {
+            continue;
+        }
+        let out = out * (1.0 / out.len());
+        let u = out.perp();
+        let w = s.width_in.min(120.0) * inch;
+        let z0 = level.elevation_ft * upf;
+        let surface = z0 + roof_at(&level.name, at - out * (parapet_t + inch)).unwrap_or(0.0);
+        // Code: an overflow's inlet stands over the roof's low point; a primary's is at it.
+        let bottom = if s.overflow { surface + rule.overflow_above_in * inch } else { surface };
+        let mut m = super::wallgen::empty_mesh();
+        super::wallgen::add_box(&mut m, at - out * parapet_t, at + out * (2.0 * inch), w, bottom, bottom + s.height_in.min(60.0) * inch);
+        let size = format!("{} x {} in", s.width_in, s.height_in);
+        let (name, made, basis) = if s.overflow {
+            ("Overflow scupper", Made::Derived, format!("{}: the roof plan's {}; {}", DRAINAGE_RULE, s.note, rule.overflow_basis))
+        } else {
+            ("Scupper", Made::Drawn, String::new())
+        };
+        let mut x = with(tag("scupper", &level.name, name, &format!("{name} {size}")), made, &basis);
+        x.push(RawTag { code: 1000, value: format!("bottom_ft:{}", r2(bottom / upf)) });
+        if add(d, x, m) {
+            if s.overflow {
+                overflows += 1;
+            } else {
+                scuppers += 1;
+            }
+        }
+        if s.overflow {
+            continue;
+        }
+        // Under a primary: a conductor head on the outside face, a downspout from it to grade.
+        let [hw, hd, hh] = rule.conductor_head_in;
+        let hw = hw.max(s.width_in).min(120.0) * inch;
+        let (hd, hh) = (hd * inch, hh * inch);
+        let c = at + out * (hd / 2.0 + 0.5 * inch);
+        let head_bottom = bottom - hh;
+        let (made, why) = if s.conductor {
+            (Made::Derived, format!("{}: the roof plan's {} names it with its scupper", DRAINAGE_RULE, s.note))
+        } else {
+            (Made::Inferred, format!("{}: {}", DRAINAGE_RULE, rule.conductor_basis))
+        };
+        let mut m = super::wallgen::empty_mesh();
+        super::wallgen::add_box(&mut m, c - u * (hw / 2.0), c + u * (hw / 2.0), hd, head_bottom, bottom);
+        let ty = format!("Conductor head {} x {} x {} in", r2(hw / inch), r2(hd / inch), r2(hh / inch));
+        if add(d, with(tag("conductor_head", &level.name, "Conductor head", &ty), made, &why), m) {
+            heads += 1;
+        }
+        let [dw, dd] = rule.downspout_in;
+        let (dw, dd) = (dw * inch, dd * inch);
+        let c = at + out * (rule.downspout_off_wall_in * inch + dd / 2.0);
+        if head_bottom > grade_z {
+            let mut m = super::wallgen::empty_mesh();
+            super::wallgen::add_box(&mut m, c - u * (dw / 2.0), c + u * (dw / 2.0), dd, grade_z, head_bottom);
+            let why = if s.conductor { why.clone() } else { format!("{}: {}", DRAINAGE_RULE, rule.downspout_basis) };
+            let mut x = with(tag("downspout", &level.name, "Downspout", &format!("Downspout {} x {} in", r2(dw / inch), r2(dd / inch))), made, &why);
+            x.push(RawTag { code: 1000, value: format!("lf:{}", r2((head_bottom - grade_z) / upf)) });
+            if add(d, x, m) {
+                downspouts += 1;
+            }
+        }
+    }
+    for h in ext.hatches.iter().take(10_000) {
+        let Some(level) = sp.level(&h.level) else { continue };
+        let poly: Vec<Vec2> = h.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        if poly.len() < 3 {
+            continue;
+        }
+        let b = Bounds2::from_points(poly.iter().copied());
+        let c = b.center();
+        let z = level.elevation_ft * upf + roof_at(&level.name, c).unwrap_or(0.0);
+        let read = h.size_status == Some(ValueStatus::Read);
+        let (made, why) = if read { (Made::Drawn, String::new()) } else { (Made::Derived, format!("{ACCESS_RULE}: {} ({})", acc.basis, h.note)) };
+        let ty = format!("Roof hatch {} x {} in, {} in curb", r2(b.width() / inch), r2(b.height() / inch), acc.curb_in);
+        if let Some(m) = super::bspec::prism(&poly, z, z + acc.curb_in * inch)
+            && add(d, with(tag("roof_hatch", &level.name, "Roof hatch", &ty), made, &why), m)
+        {
+            hatches += 1;
+        }
+        // The ladder under it, up from the storey below the roof.
+        let below = sp.levels.iter().filter(|l| l.elevation_ft < level.elevation_ft - 1e-6).map(|l| l.elevation_ft).fold(f64::NEG_INFINITY, f64::max);
+        if below.is_finite() && z > below * upf {
+            let [lw, ld] = acc.ladder_in;
+            let along = if b.width() >= b.height() { Vec2::new(1.0, 0.0) } else { Vec2::new(0.0, 1.0) };
+            let mut m = super::wallgen::empty_mesh();
+            super::wallgen::add_box(&mut m, c - along * (lw * inch / 2.0), c + along * (lw * inch / 2.0), ld * inch, below * upf, z);
+            let mut x = with(
+                tag("ladder", &level.name, "Roof access ladder", &format!("Fixed ladder {lw} in")),
+                Made::Inferred,
+                &format!("{ACCESS_RULE}: {}", acc.ladder_basis),
+            );
+            x.push(RawTag { code: 1000, value: format!("lf:{}", r2((z - below * upf) / upf)) });
+            if add(d, x, m) {
+                ladders += 1;
+            }
+        }
+    }
+    json!({"scuppers": scuppers, "overflowScuppers": overflows, "conductorHeads": heads, "downspouts": downspouts, "roofHatches": hatches, "roofLadders": ladders})
 }
 
 /// Most pieces of parapet the build reports.
@@ -2308,7 +2469,43 @@ fn with_plan_roofs(d: &Drawing, sp: &BuildingSpec) -> (Exterior, Vec<String>, Ve
         ext.roofs = rest;
         ext.roofs.extend(mine);
     }
+    // Each roof plan's scuppers, hatches and hatched crickets (Q6731), unless the spec gives them:
+    // on the roofs as built (the parapet a scupper goes through stands round them).
+    for level in sp.levels.iter().filter(|l| l.sheet.is_none() && super::wallgen::roof_level(&sp.levels, &l.name)).take(100) {
+        let Some(region) = level.region.map(rect) else { continue };
+        let mine = |l: &str| l.eq_ignore_ascii_case(&level.name);
+        if ext.scuppers.iter().any(|x| mine(&x.level)) || ext.hatches.iter().any(|x| mine(&x.level)) {
+            continue;
+        }
+        let roofs: Vec<Vec<Vec2>> =
+            ext.roofs.iter().filter(|r| mine(&r.level)).map(|r| r.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect()).collect();
+        let known: Vec<Cricket> = ext.crickets.iter().filter(|c| mine(&c.level)).cloned().collect();
+        let items = roof_items(d, sp, &level.name, &region, &roofs, &known);
+        notes.extend(items.notes.into_iter().take(20));
+        ext.scuppers.extend(items.scuppers);
+        ext.hatches.extend(items.hatches);
+        ext.crickets.extend(items.crickets);
+    }
     (ext, notes, corrections)
+}
+
+/// A roof plan's drainage and access items ([`super::roofitems`]) for a level's roofs: read off
+/// its plan region, its keynote list and legend off the whole sheet the plan is on.
+fn roof_items(d: &Drawing, sp: &BuildingSpec, level: &str, region: &Bounds2, roofs: &[Vec<Vec2>], known: &[Cricket]) -> super::roofitems::Items {
+    let plan = objects_in(d, region);
+    let c = region.center();
+    let sheet_rect = sp
+        .sheets
+        .iter()
+        .filter_map(|s| s.rect)
+        .map(|r| Bounds2::new(Vec2::new(r[0].min(r[2]), r[1].min(r[3])), Vec2::new(r[0].max(r[2]), r[1].max(r[3]))))
+        .filter(|b| b.contains(c) && b.width() * b.height() >= region.width() * region.height())
+        .min_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())));
+    let sheet = match sheet_rect {
+        Some(b) => objects_in(d, &b),
+        None => plan.clone(),
+    };
+    super::roofitems::read(d, &super::roofitems::Plan { level, upf: units(sp), plan: &plan, sheet: &sheet, roofs, known })
 }
 
 /// The trade practice rule a roof short of its walls is corrected by.
