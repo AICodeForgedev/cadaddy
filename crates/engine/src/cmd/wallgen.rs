@@ -240,8 +240,12 @@ pub(crate) struct DoorFaces {
 
 /// [`DoorFaces`] of a built door; `None` for an element with neither an opening nor a swing.
 pub(crate) fn door_faces(e: &Entity) -> Option<DoorFaces> {
-    let swing = door_swing(e);
-    let (a, b) = match (door_opening(e), swing) {
+    // The opening and swing are recorded on the level's plan; a stacked level's mesh (and its
+    // rooms) moved by the stacking move it records.
+    let moved = super::bspec::stacked_by(e);
+    let moved = if moved.is_finite() { moved } else { Vec2::ZERO };
+    let swing = door_swing(e).map(|ps| ps.map(|p| p + moved));
+    let (a, b) = match (door_opening(e).map(|ps| ps.map(|p| p + moved)), swing) {
         (Some([a, b]), _) => (a, b),
         (None, Some([hinge, _, shut])) => (hinge, shut),
         _ => return None,
