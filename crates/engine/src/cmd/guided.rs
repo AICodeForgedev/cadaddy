@@ -30544,6 +30544,14 @@ fn feeder_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) -> crat
     }
     // A rerun: the feeders' earlier routes go (their 3D with them when the whole model rebuilds).
     sp.mep.runs.retain(|r| !super::ugplan::is_feeder_run(r));
+    // A feeder that is a branch circuit of its panel (to a load: a charger, a sign, a pole) is
+    // sized and routed as one (Q6749): the schedule's wire, never under its breaker's.
+    let branch = super::branchfeed::correct(&mut sp);
+    if !branch.is_empty() {
+        let fixed = branch.iter().filter(|r| r.get("corrected").is_some()).count();
+        s.echo(format!("  branch circuits laid as feeders: {} ({fixed} corrected to their schedule's wire and breaker)", branch.len()));
+        result["branch_feeders"] = json!(branch);
+    }
     let (runs, left) = super::gearbuild::feeder_runs(&sp);
     let routed: BTreeSet<String> = runs.iter().map(|r| r.source_sheet.clone()).collect();
     let feet: f64 = runs
