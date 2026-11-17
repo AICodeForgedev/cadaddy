@@ -1311,8 +1311,9 @@ const MIN_STOREY_GRID_PAIRS: usize = 4;
 /// intersections give onto the lowest storey with grids, where at least
 /// [`MIN_STOREY_GRID_PAIRS`] agree within 1" on a fit at the same scale, spread across both
 /// ways, moving it at most `max_move` (drawing units). The storeys moved (and by how much, in
-/// inches) and why the others weren't.
-pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -> (Vec<String>, Vec<String>) {
+/// inches), why the others weren't, and the storeys whose grids put them further off than
+/// `max_move` (their name and how far, inches: a stack the grids don't confirm, Q6735).
+pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -> (Vec<String>, Vec<String>, Vec<(String, f64)>) {
     let found = levels_grids(d, None, sp, PLAN_DISCIPLINE, false);
     // The storeys drawn here with a base and grids: name, elevation, base.
     let usable: Vec<(&LevelGrids, f64, Vec2)> = found
@@ -1324,9 +1325,9 @@ pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -
             Some((l, x.elevation_ft, Vec2::new(b[0], b[1])))
         })
         .collect();
-    let Some(&(reference, _, ref_base)) = usable.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else { return (Vec::new(), Vec::new()) };
+    let Some(&(reference, _, ref_base)) = usable.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else { return (Vec::new(), Vec::new(), Vec::new()) };
     let k = reference.k;
-    let (mut moved, mut not) = (Vec::new(), Vec::new());
+    let (mut moved, mut not, mut off) = (Vec::new(), Vec::new(), Vec::new());
     for &(l, _, old) in usable.iter().filter(|u| u.0.level != reference.level) {
         let (s, t, agree) = match consensus(&l.xs, &reference.xs, k) {
             Consensus::Found { s, t, agree, .. } => (s, t, agree),
@@ -1354,6 +1355,7 @@ pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -
         let by = base.dist(old);
         if by > max_move {
             not.push(format!("{}: its grids put it {:.1}\" off its base, more than {:.1}\"", l.level, by / k, max_move / k));
+            off.push((l.level.clone(), by / k));
             continue;
         }
         if by <= 1e-6 * k.max(1e-9) {
@@ -1371,7 +1373,7 @@ pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -
             ));
         }
     }
-    (moved, not)
+    (moved, not, off)
 }
 
 fn run_columns(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2811,14 +2813,16 @@ mod tests {
         for arch_links in [true, false] {
             let (s, mut sp) = two_storeys(arch_links);
             let d = s.doc().unwrap();
-            let (moved, not) = align_storeys(d, &mut sp, 36.0);
+            let (moved, not, off) = align_storeys(d, &mut sp, 36.0);
+            assert!(off.is_empty(), "{off:?}");
             assert_eq!(moved, vec!["L2 by (1.50\", 1.50\") onto L1 (9 grid intersections)".to_string()], "{arch_links}: {not:?}");
             assert_eq!(sp.level("L2").and_then(|l| l.base), Some([5005.0, -1.0]), "the grids' place, not the shell's corner");
             assert_eq!(sp.level("L1").and_then(|l| l.base), Some([-8.0, -8.0]), "the lowest storey stays");
             // A storey the grids would move further than a sheet is drawn off stays.
             let (_, mut sp) = two_storeys(arch_links);
-            let (moved, not) = align_storeys(d, &mut sp, 1.0);
+            let (moved, not, off) = align_storeys(d, &mut sp, 1.0);
             assert!(moved.is_empty() && not.len() == 1 && not[0].contains("more than"), "{not:?}");
+            assert!(off.len() == 1 && off[0].0 == "L2" && (off[0].1 - 1.5 * 2f64.sqrt()).abs() < 0.01, "{off:?}");
             assert_eq!(sp.level("L2").and_then(|l| l.base), Some([5003.5, -2.5]));
         }
     }
