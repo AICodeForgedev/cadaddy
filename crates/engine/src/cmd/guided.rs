@@ -32698,7 +32698,9 @@ fn shear_documents_step(
                 None => {
                     let whole = super::printmep::SheetRef { view: None, ..x.clone() };
                     let sub = super::printmep::sheet_drawing(d, &whole);
-                    let mut texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+                    // A tag the import made a symbol's attribute (a mark printed again and again)
+                    // is read with the sheet's own lettering.
+                    let mut texts = cadaddy_mepfix::sheet_facts::texts_with_tags(&sub);
                     texts.extend(block_texts(&sub));
                     pages.push((x.number.clone(), texts.clone()));
                     seen.push(key);
