@@ -45,6 +45,7 @@ mod conduitroute;
 mod dimreader;
 mod doccheck;
 mod door_in_solid_wall;
+mod door_rooms;
 mod doorside;
 mod drywall_views;
 mod duct3d_truth;

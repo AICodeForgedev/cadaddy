@@ -223,6 +223,84 @@ pub(crate) fn door_swing(e: &Entity) -> Option<[Vec2; 3]> {
     }
 }
 
+/// A built door's two faces on its level's plan (Q6765): the middle of its opening on its wall's
+/// line, the unit normal square to the wall (towards the side its leaf opens into, when that is
+/// known), half its wall's thickness and the opening's width. Taken from the opening's jambs
+/// (else the swing's hinge and shut end): its mesh's box holds the leaf standing open across the
+/// wall, so the box's short side says nothing of which way the wall runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DoorFaces {
+    pub mid: Vec2,
+    pub normal: Vec2,
+    pub half: f64,
+    pub width: f64,
+    /// `normal` points into the side the leaf opens into (its swing, else its leaves' side).
+    pub swing_known: bool,
+}
+
+/// [`DoorFaces`] of a built door; `None` for an element with neither an opening nor a swing.
+pub(crate) fn door_faces(e: &Entity) -> Option<DoorFaces> {
+    let swing = door_swing(e);
+    let (a, b) = match (door_opening(e), swing) {
+        (Some([a, b]), _) => (a, b),
+        (None, Some([hinge, _, shut])) => (hinge, shut),
+        _ => return None,
+    };
+    let width = a.dist(b);
+    if !(width.is_finite() && width > 1e-9) {
+        return None;
+    }
+    let mid = a.mid(b);
+    let mut normal = ((b - a) * (1.0 / width)).perp();
+    // Its mesh square to the wall: the frame stands half the wall out on each side, the open
+    // leaf further on the side it opens into.
+    let (lo, hi) = match &e.kind {
+        EntityKind::Mesh(m) => m
+            .vertices
+            .iter()
+            .take(100_000)
+            .map(|v| (Vec2::new(v.x, v.y) - mid).dot(normal))
+            .filter(|t| t.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), t| (l.min(t), h.max(t))),
+        _ => (f64::NAN, f64::NAN),
+    };
+    let measured = lo.is_finite() && hi.is_finite();
+    let swung = swing
+        .map(|[_, open, _]| (open - mid).dot(normal))
+        .filter(|t| t.is_finite() && t.abs() > 1e-9)
+        .or_else(|| (measured && (hi + lo).abs() > 0.25 * width).then_some(hi + lo));
+    if swung.is_some_and(|t| t < 0.0) {
+        normal = -normal;
+    }
+    // The side without the leaf is the frame's alone: half the wall.
+    let half = if measured { (-lo).min(hi).clamp(0.0, width) } else { 0.0 };
+    Some(DoorFaces { mid, normal, half, width, swing_known: swung.is_some() })
+}
+
+/// The points a door's rooms are looked up at (Q6765): for each face of its wall, square to the
+/// wall from the opening's middle, a few inches past the face, then further (18", and past the
+/// swing: a room traced round a drawn swing leaves its quarter circle out), nearest first. First
+/// the side the door opens from, then the side its leaf opens into. `upf`: units per foot.
+pub(crate) fn door_face_probes(f: &DoorFaces, upf: f64) -> [Vec<Vec2>; 2] {
+    let inch = if upf.is_finite() && upf > 0.0 { upf / 12.0 } else { 1.0 };
+    let steps = [3.0 * inch, 6.0 * inch, 18.0 * inch, 0.95 * f.width, 1.25 * f.width];
+    let side = |sign: f64| steps.iter().map(|t| f.mid + f.normal * (sign * (f.half + t))).filter(|p| p.is_finite()).collect::<Vec<_>>();
+    [side(-1.0), side(1.0)]
+}
+
+/// The rooms on a door's two sides from its [`door_face_probes`] (`at`: the room holding a
+/// point): the side it opens from by its nearest room; the side its leaf opens into by its
+/// nearest room other than that one, else that one (a cross-corridor door's). A room traced
+/// through the open doorway takes the swing's quarter circle from the room the door opens into;
+/// that lobe never makes the door open into the room it opens from.
+pub(crate) fn door_side_rooms<'a, R>(probes: &[Vec<Vec2>; 2], at: impl Fn(Vec2) -> Option<&'a R>) -> (Option<&'a R>, Option<&'a R>) {
+    let [behind, ahead] = probes;
+    let from = behind.iter().find_map(|p| at(*p));
+    let found: Vec<&R> = ahead.iter().filter_map(|p| at(*p)).collect();
+    let to = found.iter().copied().find(|r| from.is_none_or(|f| !std::ptr::eq(*r, f))).or_else(|| found.first().copied());
+    (from, to)
+}
+
 /// The rules: given, from a file, beside the drawing, from the last WALLGEN, else Walk mode's
 /// defaults.
 pub(crate) fn rules_for(s: &Session, p: &Value) -> Result<Rules> {
