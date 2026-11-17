@@ -375,15 +375,15 @@ fn holes_of(rects: &[(f64, f64, f64, f64)], s0: f64, s1: f64, zf: f64, zt: f64, 
 
 /// A layer of the wall: its assembly layer and where it sits across the wall (its centre's
 /// offset towards side 1 and its depth, sheet units).
-struct Placed<'a> {
-    layer: &'a AssemblyLayer,
-    off: f64,
-    depth: f64,
+pub(super) struct Placed<'a> {
+    pub layer: &'a AssemblyLayer,
+    pub off: f64,
+    pub depth: f64,
 }
 
 /// The assembly's layers placed across a wall `t` thick (side 1's face first), scaled so they
 /// fill it; cavity insulation shares its studs' place.
-fn place_layers<'a>(asm: &'a Assembly, t: f64, k: f64) -> Vec<Placed<'a>> {
+pub(super) fn place_layers<'a>(asm: &'a Assembly, t: f64, k: f64) -> Vec<Placed<'a>> {
     let total: f64 = asm.layers.iter().filter(|l| !l.in_cavity).map(|l| l.thickness_in.max(0.0)).sum::<f64>() * k;
     let scale = if total > 1e-9 { (t / total).clamp(0.25, 4.0) } else { 1.0 };
     let mut c = t / 2.0;
@@ -967,6 +967,13 @@ pub(crate) fn studs_of(wt: &cadaddy_walk3d::WallType, r: &Rules) -> Option<Studs
         }
     };
     Some(Studs { size, size_src, gauge, spacing_in, spacing_src })
+}
+
+/// The wood studs of a built wall's type (`2x6`); none when its type is not framed with wood
+/// studs or has no layers.
+pub(super) fn studs_of_wall(sp: &BuildingSpec, r: &Rules, w: &Wall) -> Option<String> {
+    let wt = sp.wall_types.iter().find(|t| !w.wall_type.is_empty() && t.name.eq_ignore_ascii_case(&w.wall_type))?;
+    studs_of(wt, r).map(|s| s.size).filter(|s| s.to_ascii_lowercase().starts_with("2x"))
 }
 
 /// The studs, plates or tracks, headers, sills and blocking of a framing layer; the studs'
@@ -1797,7 +1804,7 @@ fn batts(
 }
 
 /// Rectangles of `[s0, s1] x [z0, z1]` left when the holes are taken out (at most 16).
-fn minus_holes(s0: f64, s1: f64, z0: f64, z1: f64, holes: &[Hole]) -> Vec<(f64, f64, f64, f64)> {
+pub(super) fn minus_holes(s0: f64, s1: f64, z0: f64, z1: f64, holes: &[Hole]) -> Vec<(f64, f64, f64, f64)> {
     let mut rects = vec![(s0, s1, z0, z1)];
     for h in holes {
         let mut next = Vec::new();

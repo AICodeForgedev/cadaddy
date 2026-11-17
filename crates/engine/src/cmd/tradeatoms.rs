@@ -61,6 +61,7 @@ pub(crate) use floors::roof_spans;
 mod layout;
 mod openings;
 mod rooms;
+pub(crate) mod shear;
 mod walls;
 
 pub(crate) use docs::Fact;
@@ -109,6 +110,8 @@ pub(crate) struct Rules {
     pub stud_by_type: BTreeMap<String, (f64, String)>,
     /// The headers the structural documents give (Q6741): their schedule and the details.
     pub headers: headers::Docs,
+    /// The shear walls the structural documents give (Q6790): their schedule and the plans' tags.
+    pub shear: shear::Docs,
 }
 
 impl Default for Rules {
@@ -119,6 +122,7 @@ impl Default for Rules {
             facts: Vec::new(),
             stud_by_type: BTreeMap::new(),
             headers: headers::Docs::default(),
+            shear: shear::Docs::default(),
         }
     }
 }
@@ -131,7 +135,7 @@ fn rule_value(text: &str) -> Value {
 impl Rules {
     /// The rules for a drawing: the data, its spec's documents and its project rules.
     pub(crate) fn of(d: &Drawing, sp: &BuildingSpec) -> Rules {
-        let mut r = Rules { facts: docs::facts_of(sp), headers: headers::Docs::of(sp), ..Rules::default() };
+        let mut r = Rules { facts: docs::facts_of(sp), headers: headers::Docs::of(sp), shear: shear::Docs::of(sp), ..Rules::default() };
         let from_plans = docs::roof_plan_facts(sp, &r.facts);
         r.facts.extend(from_plans);
         let floors = docs::floor_plan_facts(sp, &r.facts);
@@ -718,6 +722,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     if want("framing") || want("drywall") || want("insulation") || want("masonry") || want("cladding") || want("finishes") {
         walls::lay_out(d, sp, &rules, &ctx, &mut batch, &want);
     }
+    // The shear walls over the walls' own framing (Q6790): their panels, packs, hold-downs.
+    let shear_walls = if want("framing") { shear::lay_out(d, sp, &rules, &ctx, &mut batch) } else { Value::Null };
     if want("concrete") || want("framing") {
         floors::lay_out(d, sp, &rules, &ctx, &mut batch, &want);
     }
@@ -737,6 +743,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
         "tradesMissing": batch.missing,
         "tradeIndexRows": rows,
         "tradeMs": (started.elapsed().as_secs_f64() * 1000.0).round(),
+        "shearWalls": shear_walls,
     })
 }
 
