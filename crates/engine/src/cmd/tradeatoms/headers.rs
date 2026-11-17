@@ -3,9 +3,9 @@
 //! - The structural header schedule: one column per stud wall (`2x4 STUD WALL`, `2x6 STUD WALL`),
 //!   each with its beam and its jack studs by span (`4'-0"  3-2x8  2`). An opening's header and
 //!   jacks are the row of its wall's column for its rough opening.
-//! - A typical opening detail that names a header for a kind of room (`TYPICAL OPENING @
-//!   GUESTROOM DETAIL`: `(3) 2X6 HEADER`, `(2) 2X6 JACK STUDS EA. SIDE`, `6'-1" MAX.`) overrides
-//!   the schedule for its openings ("schedule is for beams not specifically noted elsewhere").
+//! - A typical opening detail that names a header for a kind of room (`OPENING FRAMING @ GUEST
+//!   ROOM DETAIL`: `HEADER (3) 2X6`, `(2) 2X6 JACKS EACH SIDE`, `MAX. ROUGH OPENING 5'-11"`)
+//!   overrides the schedule for its openings (a schedule sizes the headers nothing else sizes).
 //!
 //! The words a schedule's title, columns and a detail's callouts are read by are rules data
 //! (`tradeatoms.json` `framing.header_docs`); nothing here names a job.
@@ -76,7 +76,7 @@ pub(crate) struct Schedule {
 pub(crate) struct Detail {
     /// The sheet and the detail's title.
     pub source: String,
-    /// The room words of its title (`GUESTROOM`).
+    /// The room words of its title (`GUEST ROOM`).
     pub rooms: String,
     /// Its rooms are guest rooms (or dwelling units): the typical units.
     pub guest: bool,
@@ -278,7 +278,7 @@ fn beam_of(text: &str, w: &Words) -> Option<Beam> {
     })
 }
 
-/// A feet-and-inches length in a text (`6'-1" MAX.`, `4'-0"`), inches.
+/// A feet-and-inches length in a text (`MAX. 5'-11"`, `4'-0"`), inches.
 fn length_in(text: &str) -> Option<f64> {
     let t = text.replace(['’', '′'], "'").replace(['”', '″'], "\"");
     let q = t.find('\'')?;
@@ -392,8 +392,8 @@ pub(crate) fn read_schedule(texts: &[TextItem], sheet: &str, r: &Rules) -> Optio
     Some(Schedule { source: format!("{sheet} {}", title.value.trim()), columns })
 }
 
-/// The typical opening details on a sheet's texts that name a header: each title (`TYPICAL
-/// OPENING @ GUESTROOM DETAIL`) and the callouts drawn over it, in its column of the sheet (to
+/// The typical opening details on a sheet's texts that name a header: each title (`OPENING
+/// FRAMING @ GUEST ROOM DETAIL`) and the callouts drawn over it, in its column of the sheet (to
 /// halfway to the next title of its row, up to the title over it).
 pub(crate) fn read_details(texts: &[TextItem], sheet: &str, r: &Rules, guest: &dyn Fn(&str) -> bool) -> Vec<Detail> {
     let w = Words::of(r);
@@ -558,7 +558,7 @@ pub(crate) mod tests {
         let b = beam_of("3-2x8", &w).unwrap();
         assert_eq!((b.plies, b.lumber.as_deref(), b.depth_in, b.width_in), (3, Some("2x8"), 7.25, 4.5));
         assert_eq!(b.item(), "2x8 header, 3 plies");
-        let b = beam_of("(3) 2X6 HEADER", &w).unwrap();
+        let b = beam_of("HEADER (3) 2X6", &w).unwrap();
         assert_eq!((b.plies, b.lumber.as_deref(), b.depth_in), (3, Some("2x6"), 5.5));
         let b = beam_of("2 - 2X12", &w).unwrap();
         assert_eq!((b.plies, b.depth_in), (2, 11.25));
@@ -568,7 +568,7 @@ pub(crate) mod tests {
         let b = beam_of("3 1/2\" x 11 7/8\" LVL", &w).unwrap();
         assert_eq!((b.width_in, b.depth_in), (3.5, 11.875));
         assert!(beam_of("WOOD HEADER", &w).is_none());
-        assert_eq!(length_in("6'-1\" MAX."), Some(73.0));
+        assert_eq!(length_in("MAX. ROUGH OPENING 5'-11\""), Some(71.0));
         assert_eq!(length_in("8' - 0\""), Some(96.0));
         assert_eq!(length_in("4'-6 1/2\""), Some(54.5));
     }
@@ -576,7 +576,7 @@ pub(crate) mod tests {
     /// A schedule as a structural sheet prints it: the title, the stud walls over their beam and
     /// jack columns, the span rows. `cols`: (wall heading, beam x, jack x) in any order.
     fn schedule_texts(cols: &[(&str, f64, f64)], rows: &[(&str, &[(&str, &str)])]) -> Vec<TextItem> {
-        let mut v = vec![t("WOOD HEADER SCHEDULE", 40.0, 200.0), t("SPAN", 0.0, 170.0)];
+        let mut v = vec![t("HEADER SCHEDULE - SAWN AND LVL", 40.0, 200.0), t("SPAN", 0.0, 170.0)];
         for (wall, bx, jx) in cols {
             v.push(t(wall, (bx + jx) / 2.0 - 20.0, 180.0));
             v.push(t("BEAM", *bx, 170.0));
@@ -591,7 +591,7 @@ pub(crate) mod tests {
             }
         }
         // A note under it, and unrelated text beside.
-        v.push(t("NOTE: SCHEDULE IS FOR BEAMS NOT SPECIFICALLY NOTED ELSEWHERE.", 0.0, 100.0));
+        v.push(t("NOTE: USE WHERE NO OTHER HEADER IS SHOWN.", 0.0, 100.0));
         v.push(t("4'-0\"", 900.0, 160.0));
         v
     }
@@ -613,7 +613,7 @@ pub(crate) mod tests {
         );
         let c4 = s.columns.iter().find(|c| c.wall.as_deref() == Some("2x4")).unwrap();
         assert_eq!(c4.rows.last().map(|r| r.jacks), Some(Some(3)));
-        assert!(s.source.starts_with("S-9 WOOD HEADER SCHEDULE"));
+        assert!(s.source.starts_with("S-9 HEADER SCHEDULE - SAWN AND LVL"));
         // The 2x6 column printed first: the same reading.
         let rows: Vec<(&str, &[(&str, &str)])> =
             vec![("4'-0\"", &[("3-2x8", "2"), ("2-2x10", "2")]), ("6'-0\"", &[("3-2x10", "2"), ("2-2x12", "2")])];
@@ -635,20 +635,20 @@ pub(crate) mod tests {
     /// Two details side by side as a typical details sheet draws them: callouts over each title.
     fn detail_texts() -> Vec<TextItem> {
         vec![
-            t("TYPICAL OPENING DETAIL @ LOAD BEARING WALLS", 0.0, 0.0),
-            t("WOOD HEADER", 60.0, 300.0),
-            t("JACK STUDS TO MATCH SCHED. STUD SIZE (2 MIN. @ EA. JAMB)", 50.0, 150.0),
-            t("ROUGH OPENING (DOOR, WINDOW OR LOUVER)", 50.0, 120.0),
-            t("TYPICAL OPENING @ GUESTROOM DETAIL", 500.0, 10.0),
-            t("(3) 2X6 HEADER", 600.0, 300.0),
-            t("(2) 2X6 FULL HEIGHT STUDS EA. SIDE OF OPENING", 560.0, 260.0),
-            t("(2) 2X6 JACK STUDS EA. SIDE", 560.0, 200.0),
-            t("6'-1\" MAX.", 600.0, 160.0),
-            t("PTAC OPENING FRAMING", 560.0, 100.0),
+            t("OPENING FRAMING DETAIL AT SHEAR WALLS", 0.0, 0.0),
+            t("HEADER PER SCHEDULE", 60.0, 300.0),
+            t("JACKS PER SCHEDULE, 2 MINIMUM", 50.0, 150.0),
+            t("R.O. - DOOR OR WINDOW", 50.0, 120.0),
+            t("OPENING FRAMING @ GUEST ROOM DETAIL", 500.0, 10.0),
+            t("HEADER (3) 2X6", 600.0, 300.0),
+            t("(2) 2X6 KING STUDS EACH SIDE", 560.0, 260.0),
+            t("(2) 2X6 JACKS EACH SIDE", 560.0, 200.0),
+            t("MAX. ROUGH OPENING 5'-11\"", 600.0, 160.0),
+            t("THROUGH-WALL UNIT SLEEVE", 560.0, 100.0),
             // The next detail's title up and to the right of it (beside its callouts).
-            t("TYPICAL BEAM BEARING ON WALL", 700.0, 50.0),
-            t("EXTEND BEAM TO FACE", 720.0, 200.0),
-            t("(3) 2X STUD PACK", 1050.0, 200.0),
+            t("BEAM POCKET DETAIL", 700.0, 50.0),
+            t("BEAM BEARING 3\" MIN.", 720.0, 200.0),
+            t("STUD PACK UNDER BEAM", 1050.0, 200.0),
         ]
     }
 
@@ -660,13 +660,13 @@ pub(crate) mod tests {
         // The load-bearing one names no header size: not an override.
         assert_eq!(d.len(), 1, "{d:?}");
         let g = &d[0];
-        assert_eq!(g.rooms, "GUESTROOM");
+        assert_eq!(g.rooms, "GUEST ROOM");
         assert!(g.guest);
         assert_eq!((g.beam.plies, g.beam.lumber.as_deref()), (3, Some("2x6")));
-        assert_eq!((g.max_span_in, g.jacks, g.kings, g.stud.as_deref()), (Some(73.0), Some(2), Some(2), Some("2x6")));
+        assert_eq!((g.max_span_in, g.jacks, g.kings, g.stud.as_deref()), (Some(71.0), Some(2), Some(2), Some("2x6")));
         // Its callouts name a through-wall unit's opening: it is for windows' openings.
         assert_eq!(g.kinds, vec!["window".to_string()]);
-        assert!(g.source.starts_with("S-9 TYPICAL OPENING @ GUESTROOM DETAIL"));
+        assert!(g.source.starts_with("S-9 OPENING FRAMING @ GUEST ROOM DETAIL"));
     }
 
     #[test]
@@ -688,7 +688,7 @@ pub(crate) mod tests {
         assert!(p.source.doc.as_deref().unwrap().contains("2x6 stud wall, span 4'-0\""), "{:?}", p.source);
         // The same in a 2x4 wall: its column.
         assert_eq!(pick(&docs, "2x4", 3.5, 38.25, Some("door"), &plain).unwrap().beam.text, "2-2x10");
-        // In a guest room's 2x6 wall up to 6'-1": the detail.
+        // In a guest room's 2x6 wall up to 5'-11": the detail.
         let p = pick(&docs, "2x6", 5.5, 60.5, Some("window"), &guest_side).unwrap();
         assert_eq!((p.by, p.beam.plies, p.beam.depth_in, p.kings), ("detail", 3, 5.5, Some(2)));
         // A door of a guest room: the detail is for its window openings, the door the schedule's.

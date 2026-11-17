@@ -2977,7 +2977,7 @@ mod tests {
         // Q6741: a 20' 2x6 wall with a 3'-0" x 7'-0" door (frame 60"-96", no frame named: the
         // usual hollow metal frame) and a 5' window (sill 3', head 7'); the structural sheet's
         // header schedule (2x4 and 2x6 stud wall columns) and its guest room opening detail
-        // ((3) 2X6 HEADER, (2) jacks and (2) full-height studs a side, 6'-1" max).
+        // (a (3) 2x6 header, (2) jacks and (2) king studs a side, 5'-11" max).
         let w = Wall { t: 6.5, ..wall(20.0, Vec::new()) };
         let units = || vec![unit("door", (60.0, 96.0), (-4.0, 4.0), (0.0, 84.0)), unit("window", (150.0, 210.0), (-4.0, 4.0), (36.0, 84.0))];
         let room = |name: &str, y0: f64, y1: f64, guest: bool| RoomEl {
@@ -3037,7 +3037,7 @@ mod tests {
         assert_eq!(at(&p, "king").len(), 4);
         // The cripples over the door stand on the header (86 + 7 1/4).
         assert!(studs(&p).iter().filter(|s| prop(s.4, "role") == Some("cripple") && s.0 > 60.0 && s.1 < 96.0).all(|s| (s.2 - 93.25).abs() < 1e-6));
-        // A guest room on one side: the detail's (3) 2x6 over the window (up to 6'-1", its
+        // A guest room on one side: the detail's (3) 2x6 over the window (up to 5'-11", its
         // callouts name a through-wall unit's opening), two jacks and two kings a side; the door
         // keeps the schedule's.
         let guest = vec![room("", 3.25, 120.0, true), room("CORRIDOR", -120.0, -3.25, false)];
@@ -3048,7 +3048,7 @@ mod tests {
         assert!((h[1].4 - h[1].3 - 5.5).abs() < 1e-6);
         assert_eq!(at(&p, "king").len(), 6);
         let det = p.iter().find(|x| x.kind == "header" && prop(x, "frames") == Some("window")).unwrap();
-        assert!(det.source.doc.as_deref().unwrap().contains("TYPICAL OPENING @ GUESTROOM DETAIL"));
+        assert!(det.source.doc.as_deref().unwrap().contains("OPENING FRAMING @ GUEST ROOM DETAIL"));
         // No documents: the rules' table (two plies), the door still framed for its frame.
         let p = frame_in(&w, wood_2x6(), Vec::new(), units(), &Rules::default(), Vec::new());
         let h = headers(&p);

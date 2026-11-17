@@ -50,7 +50,7 @@
     "header_docs_kind_window": ["WINDOW", "PTAC", "LOUVER", "THROUGH-WALL", "THRU-WALL", "SLEEVE", "STOREFRONT"],
     "header_docs_kind_door": ["DOOR"],
     "header_docs_kind_source": "drafting convention: an opening detail is for the openings its callouts name (a window's, a through-wall unit's or a louver's opening is framed as a window's; a door's as a door's); one naming none is for every opening",
-    "header_docs_source": "the structural drawings: the header schedule's column for the wall's stud (its beam and jack studs by span) and a typical opening detail naming a header for a kind of room, which overrides the schedule (\"schedule is for beams not specifically noted elsewhere\"); the rules' header table only where they give none",
+    "header_docs_source": "the structural drawings: the header schedule's column for the wall's stud (its beam and jack studs by span) and a typical opening detail naming a header for a kind of room, which overrides the schedule (a schedule sizes the headers no detail or note sizes); the rules' header table only where they give none",
     "door_frames": [
       {"words": ["HM", "H.M.", "HOLLOW METAL", "STEEL", "KD", "KNOCK DOWN", "KNOCKDOWN", "WELDED", "METAL"], "jamb_in": 1.125, "head_in": 2,
        "source": "trade practice: a hollow metal door frame in a stud wall stands on the studs with its 2\" face: the stud face 1 1/8\" past each leaf edge (rough opening = door + 2 1/4\"), the header 2\" over the leaf (the frame's head)"},
