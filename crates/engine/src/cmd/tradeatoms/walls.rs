@@ -170,7 +170,8 @@ pub(super) fn read_wall(e: &cadaddy_doc::Entity) -> Option<Wall> {
     Some(Wall {
         handle: e.handle,
         level: super::super::bspec::made_level(e).unwrap_or_default(),
-        wall_type: super::super::bimlook::made_tag(e, "type").unwrap_or_default().to_string(),
+        // Its type now: a retype set on it outranks the one it was built as (Q6782).
+        wall_type: super::wall_type_of(e),
         o,
         u,
         n,
@@ -626,12 +627,17 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     };
     let mut tops = Tops::default();
     let mut untyped = 0usize;
+    let mut unknown: BTreeMap<String, usize> = BTreeMap::new();
     let mut no_layers: BTreeSet<String> = BTreeSet::new();
     let mut framed_twice: BTreeMap<String, usize> = BTreeMap::new();
     let (mut turned, mut both) = (0usize, 0usize);
     for (i, w) in walls.iter().enumerate() {
         let Some(wt) = sp.wall_types.iter().find(|t| !w.wall_type.is_empty() && t.name.eq_ignore_ascii_case(&w.wall_type)) else {
-            untyped += 1;
+            if w.wall_type.is_empty() {
+                untyped += 1;
+            } else if unknown.len() < 64 || unknown.contains_key(&w.wall_type) {
+                *unknown.entry(w.wall_type.clone()).or_default() += 1;
+            }
             continue;
         };
         let Some(asm) = wt.assembly.as_ref().filter(|a| !a.layers.is_empty()) else {
@@ -701,6 +707,16 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     }
     if untyped > 0 {
         batch.missing.insert("walls with no wall type".into(), format!("{untyped} walls: no type mark or legend type, so no layers to lay out"));
+    }
+    if !unknown.is_empty() {
+        let n: usize = unknown.values().sum();
+        batch.missing.insert(
+            "walls of a type the legend lacks".into(),
+            format!(
+                "{n} walls typed {}: no wall type of that name in the partition legend, so no layers to lay out (set a type the legend has)",
+                unknown.keys().cloned().collect::<Vec<_>>().join(", ")
+            ),
+        );
     }
     if !framed_twice.is_empty() {
         let n: usize = framed_twice.values().sum();

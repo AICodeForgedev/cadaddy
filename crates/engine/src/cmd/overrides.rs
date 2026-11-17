@@ -612,6 +612,9 @@ pub(crate) fn after_build(s: &mut Session) {
         Ok(_) => {}
         Err(e) => s.echo(e),
     }
+    // A wall retyped by an override was laid out as the type it was built as: its layers are
+    // its type's now (Q6782).
+    let _ = super::tradeatoms::follow_wall_types(s, "model.build", None);
 }
 
 /// Set properties a person edited on generated elements, as overrides (one per element, merged
