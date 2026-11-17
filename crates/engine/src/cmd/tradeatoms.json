@@ -226,6 +226,13 @@
     "paint_coats": 2,
     "paint_coats_source": "company default: a primer and one finish coat where the documents give no coats",
     "paint_item": "interior paint",
+    "paint_substrates": [
+      {"name": "gypsum board", "words": ["GYPSUM", "DRYWALL", "WALLBOARD", "GYP. BD", "GYP BD"]},
+      {"name": "masonry", "words": ["MASONRY", "CMU", "CONCRETE BLOCK", "CONCRETE"]},
+      {"name": "metal", "words": ["METAL", "STEEL", "FERROUS", "GALVANIZED"]},
+      {"name": "wood", "words": ["WOOD", "TRIM", "CASEWORK"]}
+    ],
+    "paint_substrates_source": "trade practice: a painting section's schedule gives a paint system per substrate (gypsum board, masonry, metal, wood); a surface is painted with its substrate's system",
     "base_item": "wall base",
     "base_height_in": 4,
     "base_source": "company default: 4\" base where the finish schedule gives no height",
