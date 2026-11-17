@@ -59,6 +59,8 @@ const MAX_SEGS: usize = 300_000;
 const MAX_TEXTS: usize = 50_000;
 /// Tendons, footings, ribs and table rows one page gives at most.
 const MAX_ITEMS: usize = 20_000;
+/// Folder entries looked at for design files.
+const MAX_WALK: usize = 20_000;
 /// Dashed runs looked at for rib pairs (each against each).
 const MAX_PAIRED: usize = 4_000;
 /// Line groups (direction and offset) one page sorts its segments into.
@@ -119,6 +121,7 @@ struct Units {
     dash_gap: f64,
     dash_piece_max: f64,
     rib_min_length: f64,
+    rib_joined_min_length: f64,
     rib_pair_min: f64,
     rib_pair_max: f64,
     rib_join_gap: f64,
@@ -500,7 +503,9 @@ fn pour_of(v: &str, words: &[String]) -> Option<String> {
     for (i, t) in toks.iter().enumerate() {
         if words.iter().any(|w| w.eq_ignore_ascii_case(t)) {
             let next = toks.get(i + 1).map(|n| n.trim_start_matches('#')).unwrap_or_default();
-            if !next.is_empty() && next.len() <= 3 && next.chars().all(|c| c.is_ascii_alphanumeric()) {
+            let letters = next.chars().filter(|c| c.is_ascii_alphabetic()).count();
+            let digits = next.chars().filter(|c| c.is_ascii_digit()).count();
+            if !next.is_empty() && next.len() <= 3 && letters + digits == next.len() && (letters <= 1) && (digits > 0 || letters == 1) {
                 return Some(next.to_string());
             }
         }
@@ -527,6 +532,11 @@ struct Table {
     rows: Vec<(usize, BTreeMap<String, Vec<String>>)>,
     used: BTreeSet<usize>,
     header: usize,
+}
+
+/// A column heading: a word or two of letters (`QTY.`, `REINFORCEMENT`), no figures or brackets.
+fn heading(v: &str) -> bool {
+    v.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2 && !v.chars().any(|c| c.is_ascii_digit() || matches!(c, '(' | ')' | '"' | '\''))
 }
 
 fn same_turn(a: &Txt, b: &Txt) -> bool {
@@ -559,7 +569,7 @@ fn read_table(texts: &[Txt], hi: usize, h: f64, r: &Rules, is_mark: &dyn Fn(&str
     let mut cols: Vec<(String, f64, f64, usize)> = texts
         .iter()
         .enumerate()
-        .filter(|(_, t)| same_turn(t, hd) && v_of(t).abs() <= 0.8 * h && u_of(t).abs() <= 60.0 * h)
+        .filter(|(i, t)| *i == hi || (same_turn(t, hd) && v_of(t).abs() <= 1.2 * h && u_of(t).abs() <= 60.0 * h && heading(&t.v) && !is_mark(&t.v)))
         .map(|(i, t)| (column_name(&t.v, r), u_of(t), ul_of(t), i))
         .collect();
     cols.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -590,7 +600,13 @@ fn read_table(texts: &[Txt], hi: usize, h: f64, r: &Rules, is_mark: &dyn Fn(&str
     let mut kept: Vec<(usize, f64)> = Vec::new();
     for (i, v) in anchors {
         let last = kept.last().map_or(0.0, |k| k.1);
-        if last - v > 14.0 * h {
+        // The table ends where its rows stop: a gap well past its row spacing (plan marks in
+        // line with the column further down the page are not its rows).
+        let limit = match kept.as_slice() {
+            [.., a, b] => (2.5 * (a.1 - b.1)).max(1.5 * h),
+            _ => 14.0 * h,
+        };
+        if last - v > limit {
             break;
         }
         kept.push((i, v));
@@ -601,7 +617,12 @@ fn read_table(texts: &[Txt], hi: usize, h: f64, r: &Rules, is_mark: &dyn Fn(&str
     if kept.is_empty() {
         return None;
     }
-    let lowest = kept.last().map_or(0.0, |k| k.1) - 6.0 * h;
+    // Cells of several lines hang under the last row: down a row's spacing (at least 3 lines).
+    let spacing = match kept.as_slice() {
+        [a, b, ..] => a.1 - b.1,
+        _ => 0.0,
+    };
+    let lowest = kept.last().map_or(0.0, |k| k.1) - spacing.max(3.0 * h);
     let mut rows: Vec<(usize, BTreeMap<String, Vec<String>>)> =
         kept.iter().map(|(i, _)| (*i, BTreeMap::from([("MARK".to_string(), vec![texts.get(*i).map(|t| t.v.clone()).unwrap_or_default()])]))).collect();
     let mut used: BTreeSet<usize> = kept.iter().map(|k| k.0).chain(header_idx.iter().copied()).collect();
@@ -885,12 +906,17 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
             if ribs.len() >= MAX_ITEMS {
                 break;
             }
+            // Lettering drawn in strokes pairs up too: a rib runs a good part of a plan.
+            if c.len() < k.rib_joined_min_length * h {
+                continue;
+            }
             ribs.push(DesignRib { path: vec![c.a, c.b], width: width_at(&c) });
         }
     }
     // Pours: labels on the plan, and the page's own pour from its title.
     let mut pour_labels: Vec<DesignMark> = Vec::new();
-    let mut page_pour = String::new();
+    // The page's own pour: its title's (a title naming the tendons or the layout first).
+    let mut page_pour: Option<(bool, String)> = None;
     for t in &texts {
         let Some(p) = pour_of(&t.v, &r.pour_words) else { continue };
         let words = t.v.split_whitespace().count();
@@ -898,10 +924,14 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
             if pour_labels.len() < MAX_ITEMS && !pour_labels.iter().any(|l| l.mark == p) {
                 pour_labels.push(DesignMark { mark: p, at: t.c, on_symbol: false });
             }
-        } else if page_pour.is_empty() {
-            page_pour = p;
+        } else {
+            let titled = has_word(&t.v, "TENDON") || has_word(&t.v, "LAYOUT") || has_word(&t.v, "TENDONS");
+            if page_pour.as_ref().is_none_or(|(was, _)| titled && !*was) {
+                page_pour = Some((titled, p));
+            }
         }
     }
+    let page_pour = page_pour.map(|x| x.1).unwrap_or_default();
     // Footing marks on the plan, at the square each labels.
     let aliases: BTreeMap<String, usize> = schedules.iter().enumerate().flat_map(|(i, s)| s.marks.iter().map(move |m| (m.clone(), i))).collect();
     let mut footings: Vec<DesignMark> = Vec::new();
@@ -1008,6 +1038,11 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
         tendons.clear();
     }
     let kind = if tendons.is_empty() { "foundation_plan" } else { "tendon_layout" };
+    // A plan of the foundation marks its footings or its pours: ribs alone are a detail's or
+    // a section's lines.
+    if tendons.is_empty() && footings.is_empty() && pour_labels.is_empty() {
+        ribs.clear();
+    }
     if tendons.is_empty() && footings.is_empty() && ribs.is_empty() {
         // Nothing of a plan: a page of schedules or details may still give the sections.
         if schedules.is_empty() && slab.is_none() && rib.is_none() {
@@ -1097,31 +1132,50 @@ fn combine(reads: Vec<PageRead>) -> FoundationDesign {
 
 // ─── The command ────────────────────────────────────────────────────────────
 
-/// The files of `paths` that may hold the design: named (or in a folder named) for a slab, PT or
-/// foundation design, or given by name.
+/// Whether a file's name, or the folders it is in (two up), name a slab, PT or foundation design.
+fn named_for_design(path: &std::path::Path) -> bool {
+    let tail: String = path.components().rev().take(3).map(|c| c.as_os_str().to_string_lossy().to_ascii_uppercase()).collect::<Vec<_>>().join(" ");
+    let words: String = tail.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { ' ' }).collect();
+    rules().file_words.iter().any(|w| has_word(&words, w))
+}
+
+/// The PDFs below `dir` (a few folders deep: a project's export by package and revision) named
+/// for the design.
+fn walk(dir: &std::path::Path, depth: usize, out: &mut Vec<String>, seen: &mut usize) {
+    if depth > 5 || out.len() >= MAX_FILES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        *seen += 1;
+        if *seen > MAX_WALK || out.len() >= MAX_FILES {
+            return;
+        }
+        if p.is_dir() {
+            walk(&p, depth + 1, out, seen);
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) && named_for_design(&p) {
+            out.push(p.to_string_lossy().to_string());
+        }
+    }
+}
+
+/// The files of `paths` that may hold the design: those given by name (PDF or a DXF/DWG page),
+/// and the PDFs in the folders given that are named (or in folders named) for a slab, PT or
+/// foundation design.
 fn design_files(paths: &[String]) -> Vec<String> {
-    let r = rules();
     let mut out: Vec<String> = Vec::new();
+    let mut seen = 0usize;
     for p in paths {
         let path = std::path::Path::new(p.trim());
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        if path.is_file() && matches!(ext.as_str(), "pdf" | "dxf" | "dwg") {
+        if path.is_dir() {
+            walk(path, 0, &mut out, &mut seen);
+        } else if path.is_file() && matches!(ext.as_str(), "pdf" | "dxf" | "dwg") && !out.iter().any(|x| x == p.trim()) {
             out.push(p.trim().to_string());
         }
     }
-    let given: BTreeSet<String> = out.iter().cloned().collect();
-    for f in super::submittals::pdf_files(paths) {
-        if given.contains(&f) || !f.to_ascii_lowercase().ends_with(".pdf") {
-            continue;
-        }
-        let path = std::path::Path::new(&f);
-        let tail: String = path.components().rev().take(3).map(|c| c.as_os_str().to_string_lossy().to_ascii_uppercase()).collect::<Vec<_>>().join(" ");
-        let words: String = tail.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { ' ' }).collect();
-        if r.file_words.iter().any(|w| has_word(&words, w)) {
-            out.push(f);
-        }
-    }
-    out.dedup();
     out.truncate(MAX_FILES);
     out
 }
