@@ -9,6 +9,7 @@
 
 use cadaddy_doc::{Drawing, EntityKind};
 use cadaddy_geom::{Bounds2, Vec2};
+use cadaddy_mepfix::fixture_schedule::{FixtureSchedule, ScheduledFixture};
 use cadaddy_mepfix::printset::Lettering;
 use cadaddy_walk3d::{FixtureType, PanelSchedule};
 use serde_json::{Value, json};
@@ -32,6 +33,8 @@ const MAX_UNSURE_LISTED: usize = 40;
 const MAX_ANSWER_PANELS: usize = 200;
 const MAX_ANSWER_FIXTURES: usize = 500;
 const MAX_ANSWER_CIRCUITS: usize = 2_000;
+/// Connection sizes one answered plumbing fixture gives, at most.
+const MAX_CONNECTIONS: usize = 8;
 /// A table title is no longer than this (a note naming a schedule is).
 const MAX_TITLE_CHARS: usize = 60;
 /// An unsure reading belongs to the table whose title is above it within this many of the
@@ -165,6 +168,59 @@ fn tables_of(v: &Value, sheet: &str) -> (Vec<PanelSchedule>, Vec<FixtureType>) {
     (panels, fixtures)
 }
 
+/// An answer's plumbing fixture schedule rows (`{plumbing_fixtures: [{tag, fixture, description,
+/// manufacturer, model, remarks, connections: {cw, hw, waste, vent}}]}`), in the reader's own
+/// shape; a row with no tag is none.
+fn plumbing_of(v: &Value) -> Vec<ScheduledFixture> {
+    let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    v.get("plumbing_fixtures")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_ANSWER_FIXTURES)
+        .filter_map(|r| {
+            let tag = text(r, "tag").to_ascii_uppercase();
+            if tag.is_empty() {
+                return None;
+            }
+            let description = text(r, "description");
+            let fixture = Some(text(r, "fixture")).filter(|f| !f.is_empty()).unwrap_or_else(|| description.clone());
+            let connections = r
+                .get("connections")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .take(MAX_CONNECTIONS)
+                .filter_map(|(k, size)| Some((k.trim().to_ascii_lowercase(), size.as_str()?.trim().to_string())))
+                .filter(|(k, size)| !k.is_empty() && !size.is_empty())
+                .collect();
+            Some(ScheduledFixture {
+                tag,
+                fixture,
+                manufacturer: text(r, "manufacturer"),
+                model: text(r, "model"),
+                description,
+                remarks: text(r, "remarks"),
+                connections,
+                ..ScheduledFixture::default()
+            })
+        })
+        .collect()
+}
+
+/// The plumbing fixture schedule an answer gave (`tables:<SHEET>` rules with `plumbing_fixtures`),
+/// with its sheet: the first sheet's that gives one.
+pub(crate) fn answered_plumbing(job: &GuidedJob) -> Option<(FixtureSchedule, String)> {
+    job.rules.iter().filter(|r| r.key.starts_with(RULE)).find_map(|r| {
+        let v = serde_json::from_str::<Value>(&r.value).ok()?;
+        let rows = plumbing_of(&v);
+        (!rows.is_empty()).then(|| {
+            let sheet = r.key.get(RULE.len()..).unwrap_or("").to_string();
+            (FixtureSchedule { rows, extent: [0.0; 4], headers: vec![format!("source: {ANSWER_SOURCE}")] }, sheet)
+        })
+    })
+}
+
 /// Whether a table question's answer gives tables; what it does.
 pub(crate) fn answer_effect(q: &Question, answer: &Value) -> Option<String> {
     if !q.question.starts_with(TABLE_QUESTION) {
@@ -172,10 +228,15 @@ pub(crate) fn answer_effect(q: &Question, answer: &Value) -> Option<String> {
     }
     let sheet = q.evidence.as_ref().and_then(|e| e.sheet.clone()).unwrap_or_default();
     let (p, f) = tables_of(answer, &sheet);
-    Some(if p.is_empty() && f.is_empty() {
-        "recorded; no table in the answer: give {\"panels\": [{\"panel\", \"circuits\": [{\"number\", \"description\", \"breaker\", \"poles\"}]}]} or {\"fixtures\": [{\"tag\", \"description\", …}]}".into()
+    let plumbing = plumbing_of(answer).len();
+    Some(if p.is_empty() && f.is_empty() && plumbing == 0 {
+        "recorded; no table in the answer: give {\"panels\": [{\"panel\", \"circuits\": [{\"number\", \"description\", \"breaker\", \"poles\"}]}]}, {\"fixtures\": [{\"tag\", \"description\", …}]} or {\"plumbing_fixtures\": [{\"tag\", \"fixture\", …}]}".into()
     } else {
-        format!("the build takes {} panel schedule(s) and {} fixture type(s) from the answer for {sheet} ({ANSWER_SOURCE})", p.len(), f.len())
+        format!(
+            "the build takes {} panel schedule(s), {} fixture type(s) and {plumbing} plumbing fixture(s) from the answer for {sheet} ({ANSWER_SOURCE})",
+            p.len(),
+            f.len()
+        )
     })
 }
 
@@ -186,7 +247,38 @@ pub(crate) fn learned(q: &Question, answer: &Value) -> Option<(String, String)> 
     }
     let sheet = q.evidence.as_ref().and_then(|e| e.sheet.clone())?;
     let (p, f) = tables_of(answer, &sheet);
-    (!p.is_empty() || !f.is_empty()).then(|| (format!("{RULE}{}", sheet.to_ascii_uppercase()), answer.to_string()))
+    (!p.is_empty() || !f.is_empty() || !plumbing_of(answer).is_empty()).then(|| (format!("{RULE}{}", sheet.to_ascii_uppercase()), answer.to_string()))
+}
+
+/// Ask for a table no reader could read because its sheet prints it as a picture (`share`: the
+/// image's share of the sheet; `what`: the table, `plumbing fixture schedule`), at the agent
+/// checkpoint: the question names the sheet's file and page to read it off, and its answer (the
+/// table's rows) is learned as the sheet's tables. Asked once per sheet; the build goes on
+/// without it until answered.
+pub(crate) fn ask_picture_table(job: &mut GuidedJob, number: &str, what: &str, share: f64) {
+    if job.rules.iter().any(|r| r.key.eq_ignore_ascii_case(&format!("{RULE}{number}"))) {
+        return;
+    }
+    let sheets: Vec<Value> = job.sheets.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array).cloned().unwrap_or_default();
+    let sh = sheets.iter().find(|c| c.get("number").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(number)));
+    let (title, file, page) =
+        sh.map(|c| (text(c, "title").to_string(), text(c, "file").to_string(), c.get("page").and_then(Value::as_u64))).unwrap_or_default();
+    let at = match page {
+        Some(p) if !file.is_empty() => format!("{file} p.{p}"),
+        _ => "the sheet's page".to_string(),
+    };
+    ask(
+        job,
+        format!(
+            "{TABLE_QUESTION}{number} {title}: its {what} is a picture (an image {:.0}% of the sheet, no text to read). Read the table off {at} and answer its rows: {{\"plumbing_fixtures\": [{{\"tag\", \"fixture\", \"description\", \"manufacturer\", \"model\", \"connections\": {{\"cw\", \"hw\", \"waste\", \"vent\"}}}}]}}",
+            share * 100.0
+        ),
+        "A schedule printed as an image has no text for the readers; the fixtures its tags name are asked, not left out or guessed",
+        number,
+        None,
+        json!({"sheet": number, "title": title, "table": what, "image_share": (share * 1000.0).round() / 1000.0, "file": file, "page": page}),
+        false,
+    );
 }
 
 /// `read` with the panels answers gave: an answered panel replaces the one read under its tag.
@@ -315,7 +407,10 @@ fn answer_schema() -> Value {
                 "wire": {"type": "string"}, "load_va": {"type": "number"}}}}}}},
         "fixtures": {"type": "array", "items": {"type": "object", "properties": {
             "tag": {"type": "string"}, "description": {"type": "string"}, "manufacturer": {"type": "string"}, "model": {"type": "string"},
-            "lamp": {"type": "string"}, "voltage": {"type": "string"}, "installation": {"type": "string"}}}}}})
+            "lamp": {"type": "string"}, "voltage": {"type": "string"}, "installation": {"type": "string"}}}},
+        "plumbing_fixtures": {"type": "array", "items": {"type": "object", "properties": {
+            "tag": {"type": "string"}, "fixture": {"type": "string"}, "description": {"type": "string"}, "manufacturer": {"type": "string"},
+            "model": {"type": "string"}, "remarks": {"type": "string"}, "connections": {"type": "object"}}}}}})
 }
 
 /// The answer that leaves a table question's sheet as read.
@@ -449,6 +544,21 @@ pub(crate) fn table_questions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6705: a plumbing fixture schedule printed as a picture, answered as rows: each row with a
+    /// tag is a scheduled fixture (its name from its description when no fixture is given).
+    #[test]
+    fn an_answers_plumbing_rows_are_the_plumbing_schedules() {
+        let v = json!({"plumbing_fixtures": [
+            {"tag": " zz-1 ", "fixture": "WATER CLOSET", "model": "AB-1", "connections": {"CW": "1/2\"", "waste": " ", "vent": 2}},
+            {"description": "no tag"},
+            {"tag": "YY-2", "description": "FLOOR SINK"}]});
+        let rows = plumbing_of(&v);
+        let got: Vec<(&str, &str, &str)> = rows.iter().map(|r| (r.tag.as_str(), r.fixture.as_str(), r.model.as_str())).collect();
+        assert_eq!(got, [("ZZ-1", "WATER CLOSET", "AB-1"), ("YY-2", "FLOOR SINK", "")]);
+        assert_eq!(rows[0].connections.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("cw", "1/2\"")]);
+        assert!(plumbing_of(&json!({"panels": []})).is_empty());
+    }
 
     #[test]
     fn an_answers_tables_carry_the_answer_as_their_source() {
