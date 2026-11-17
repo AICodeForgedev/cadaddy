@@ -842,7 +842,7 @@ pub(super) fn lay_in(
             .filter(|d| d.masonry == is_masonry && d.exterior == outside)
             .filter_map(|d| {
                 let (wb, wh) = (d.blocking().is_some(), d.hung().is_some());
-                let ok = (!wb || beside) && (!wh || hung) && (!wb || !wh || (beside && hung));
+                let ok = (!wb || beside) && (!wh || hung);
                 ok.then_some((usize::from(wb) + usize::from(wh), d))
             })
             .max_by(|a, b| a.0.cmp(&b.0).then(std::cmp::Ordering::Greater));
