@@ -138,8 +138,11 @@ fn text(d: &mut Drawing, at: [f64; 2], t: &str, h: f64, rotation: f64) {
 
 /// A filled bar from building `a` to `b` (feet), `w_in` inches wide, in `colour`.
 fn member(d: &mut Drawing, colour: u8, a: [f64; 2], b: [f64; 2], w_in: f64) {
-    let (a, b) = (paper(a), paper(b));
-    let w = w_in / 12.0 * K;
+    bar(d, colour, paper(a), paper(b), w_in / 12.0 * K);
+}
+
+/// A filled bar on the sheet from `a` to `b`, `w` wide (paper inches).
+fn bar(d: &mut Drawing, colour: u8, a: [f64; 2], b: [f64; 2], w: f64) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let l = dx.hypot(dy);
     let (nx, ny) = (-dy / l * w / 2.0, dx / l * w / 2.0);
@@ -369,5 +372,232 @@ fn with_no_layout_the_rule_spans_the_joists_the_short_way_between_the_bearing_pa
     assert!(boxes.iter().all(|(lo, hi)| (hi[0] - lo[0]) / 12.0 <= BAY_FT + 0.5), "cut at each partition: {b}");
     let t = tags_of(&s, "joist");
     assert!(t.contains("status:inferred") && t.contains("S-FLOOR-JOIST-BEARING"), "a rule joist says so: {t}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ─── Q6740: a layout registered by the structure it bears on ─────────────────
+//
+// A made-up two-storey box, 90' x 40', bearing walls every 15' across the long axis and a
+// masonry stair tower (12' x 7') standing out of the north wall, which the floor's outline takes
+// in but the framing layout does not frame. The upper floor's layout (another scale, not turned,
+// its own origin, with a title block and grid bubbles of its own) draws I-joists at 16" o.c.
+// spanning 15' between the bearing lines, rim boards on every bearing line and on the two end
+// walls. Centred by its extents, the layout sat half the tower's depth north of the walls it
+// bears on; laid on by its rim boards and member ends over the walls, each joist is on its drawn
+// line.
+
+const TL_FT: f64 = 90.0;
+const TW_FT: f64 = 40.0;
+const TBAY_FT: f64 = 15.0;
+const TOWER_FT: [f64; 2] = [38.0, 50.0];
+const TOWER_DEEP_FT: f64 = 7.0;
+/// 3/16" = 1'-0", not turned, its own origin on the sheet.
+const TK: f64 = 0.1875;
+const TOX: f64 = 2000.0;
+
+fn tpaper(p: [f64; 2]) -> [f64; 2] {
+    [2.5 + p[0] * TK, 3.0 + p[1] * TK]
+}
+
+fn sheet_line(d: &mut Drawing, a: [f64; 2], b: [f64; 2]) {
+    let v = |p: [f64; 2]| cadaddy_engine::geom::Vec3::new(p[0], p[1], 0.0);
+    add(d, 7, EntityKind::Line(cadaddy_engine::doc::Line { a: v(a), b: v(b) }));
+}
+
+/// One storey at `ox`: the box with its tower, and the bearing walls across it.
+fn tower_storey(s: &mut Session, ox: f64) {
+    let (len, wid, deep) = (TL_FT * 12.0, TW_FT * 12.0, TOWER_DEEP_FT * 12.0);
+    let (t0, t1) = (ox + TOWER_FT[0] * 12.0, ox + TOWER_FT[1] * 12.0);
+    layer(s, "A-WALL");
+    let outer = json!([[ox, 0.0], [ox + len, 0.0], [ox + len, wid], [t1, wid], [t1, wid + deep], [t0, wid + deep], [t0, wid], [ox, wid]]);
+    s.execute("pline", &json!({"vertices": outer, "closed": true})).unwrap();
+    rect(s, [ox + T, T], [ox + len - T, wid - T]);
+    rect(s, [t0 + T, wid], [t1 - T, wid + deep - T]);
+    for x in (1..6).map(|i| ox + i as f64 * TBAY_FT * 12.0) {
+        for dx in [-C / 2.0, C / 2.0] {
+            line(s, [x + dx, T], [x + dx, wid - T]);
+        }
+    }
+}
+
+fn tower_building() -> Session {
+    let mut s = Session::new();
+    let mut levels = Vec::new();
+    for (i, name) in ["1", "2"].iter().enumerate() {
+        let ox = i as f64 * TOX;
+        tower_storey(&mut s, ox);
+        levels.push(
+            json!({"name": name, "elevation_ft": i as f64 * 10.0, "height_ft": 10, "ceiling_ft": 9, "region": [ox - 100.0, -100, ox + 1300.0, 800]}),
+        );
+    }
+    let spec = json!({
+        "version": 1, "units_per_foot": 12, "stack": true, "levels": levels,
+        "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "X1"}],
+        "wall_types": [{"name": "X1", "thickness_in": 7.25, "from": "pairs"}],
+    });
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    s.execute("model.build", &json!({})).unwrap();
+    s
+}
+
+/// The tower building's upper-floor layout with its bearing lines `bay_ft` apart: the PDF, each
+/// drawn joist (x from, x to, y: building inches) and each rim board's line (x, building inches).
+fn tower_layout_pdf(bay_ft: f64) -> (Vec<u8>, Vec<(f64, f64, f64)>, Vec<f64>) {
+    let mut d = Drawing::new_imperial();
+    let h = 0.045;
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let tm = |d: &mut Drawing, colour: u8, a: [f64; 2], b: [f64; 2], w_in: f64| bar(d, colour, tpaper(a), tpaper(b), w_in / 12.0 * TK);
+    let end = 6.0 * bay_ft;
+    let lines: Vec<f64> = (0..=6).map(|i| i as f64 * bay_ft).collect();
+    let mut joists = Vec::new();
+    for w in lines.windows(2) {
+        let mut y_in = 16.0;
+        let mut n = 0;
+        while y_in <= TW_FT * 12.0 - 16.0 {
+            tm(&mut d, JOIST, [w[0] + 0.05, y_in / 12.0], [w[1] - 0.05, y_in / 12.0], 2.5);
+            joists.push(((w[0] + 0.05) * 12.0, (w[1] - 0.05) * 12.0, y_in));
+            y_in += 16.0;
+            n += 1;
+        }
+        text(&mut d, tpaper([(w[0] + w[1]) / 2.0 - 2.0, 20.4]), &format!("JB1- {n} @ 16\""), h, 0.0);
+    }
+    // Rim boards: on every bearing line and on the end walls (flush with their outside faces).
+    let rim_w = 1.75;
+    let mut rims: Vec<f64> = lines.iter().copied().filter(|x| *x > 0.5 && *x < end - 0.5).collect();
+    rims.insert(0, rim_w / 2.0 / 12.0);
+    rims.push(end - rim_w / 2.0 / 12.0);
+    for x in &rims {
+        tm(&mut d, RIM, [*x, 0.0], [*x, TW_FT], rim_w);
+        text(&mut d, tpaper([*x + 0.4, TW_FT / 2.0 + 3.0]), "RB2", h, quarter);
+    }
+    // The sheet's own frame and title strip, and grid bubbles of its own (off the bearing lines).
+    for (a, b) in
+        [([0.5, 0.5], [35.5, 0.5]), ([35.5, 0.5], [35.5, 23.5]), ([35.5, 23.5], [0.5, 23.5]), ([0.5, 23.5], [0.5, 0.5]), ([33.0, 0.5], [33.0, 23.5])]
+    {
+        sheet_line(&mut d, a, b);
+    }
+    for (i, x) in lines.iter().enumerate() {
+        let c = [tpaper([*x, 0.0])[0] + 0.12, 12.2];
+        add(&mut d, 7, EntityKind::Circle(cadaddy_engine::doc::Circle { center: cadaddy_engine::geom::Vec3::new(c[0], c[1], 0.0), radius: 0.22 }));
+        text(&mut d, [c[0] - 0.04, c[1] - 0.05], &(i + 1).to_string(), 0.1, 0.0);
+    }
+    text(&mut d, [1.0, 20.5], "2ND FLOOR FRAMING", 0.27, 0.0);
+    text(&mut d, [18.5, 20.5], "Scale 3/16 inch : 1 ft.", 0.09, 0.0);
+    let rows: Vec<(&str, [String; 7])> = vec![
+        ("Floor I-Joists", ["JB1".into(), "XJ 60".into(), "2.5".into(), "11.875".into(), String::new(), joists.len().to_string(), "16-0-0".into()]),
+        (
+            "Rim Board",
+            ["RB2".into(), "1.75 LVL RIM".into(), "1.75".into(), "11.875".into(), String::new(), (rims.len() * 2).to_string(), "20-0-0".into()],
+        ),
+    ];
+    let cols = [0.0, 0.5, 2.6, 3.3, 4.0, 4.6, 5.3];
+    let heads = ["Label", "Description", "Width", "Depth", "Plies", "Pcs", "Length"];
+    let mut y = 19.5;
+    for (heading, r) in &rows {
+        text(&mut d, [26.0, y], heading, 0.08, 0.0);
+        y -= 0.13;
+        for (c, hd) in cols.iter().zip(heads) {
+            text(&mut d, [26.0 + c, y], hd, 0.075, 0.0);
+        }
+        y -= 0.13;
+        for (c, v) in cols.iter().zip(r.iter()) {
+            if !v.is_empty() {
+                text(&mut d, [26.02 + c, y], v, 0.067, 0.0);
+            }
+        }
+        y -= 0.4;
+    }
+    let opts = json!({"layers": false, "fit": false, "center": false, "scale": 1.0, "width": 2592, "height": 1728, "lineweights": true});
+    (cadaddy_io::pdf::plot(&d, &Space::Model, &opts).expect("plot"), joists, rims.iter().map(|x| x * 12.0).collect())
+}
+
+/// The level's `kind` pieces' plan boxes (drawing units).
+fn piece_boxes(s: &Session, kind: &str, level: &str) -> Vec<([f64; 2], [f64; 2])> {
+    let d = s.doc().unwrap();
+    let tag = format!("part:atom:{kind}");
+    d.model
+        .iter()
+        .filter(|e| e.common.xdata.iter().any(|t| t.value == tag))
+        .filter(|e| e.common.xdata.get(2).is_some_and(|t| t.value == level))
+        .filter_map(|e| {
+            let cadaddy_engine::doc::EntityKind::Mesh(m) = &e.kind else { return None };
+            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for v in &m.vertices {
+                lo = [lo[0].min(v.x), lo[1].min(v.y)];
+                hi = [hi[0].max(v.x), hi[1].max(v.y)];
+            }
+            lo[0].is_finite().then_some((lo, hi))
+        })
+        .collect()
+}
+
+/// The residuals (inches) the build's notes give for the layouts it laid on.
+fn residuals(notes: &str) -> Vec<f64> {
+    notes.match_indices("residual ").filter_map(|(i, w)| notes.get(i + w.len()..)?.split(" in").next()?.trim().parse::<f64>().ok()).collect()
+}
+
+#[test]
+fn a_layout_is_laid_on_by_the_walls_it_bears_on_not_by_its_extents() {
+    let _g = serial();
+    real_pdf_reader();
+    let mut s = tower_building();
+    let dir = folder("register");
+    let (pdf, drawn, rims) = tower_layout_pdf(TBAY_FT);
+    std::fs::write(dir.join("Submittal 061751-1 Sample Floor Joist Layout.pdf"), pdf).unwrap();
+    let r = s.execute("bim.atoms.docs", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    assert_eq!(r["files"][0]["layouts"].as_array().map(Vec::len), Some(1), "one layout page read: {r}");
+    assert_eq!(r["files"][0]["layouts"][0]["levels"], json!(["2"]), "{r}");
+    let b = s.execute("bim.atoms.build", &json!({"trades": ["framing"]})).unwrap();
+    let notes = b["notes"].to_string();
+    assert!(notes.contains("2: framed as its framing layout draws it"), "{notes}");
+    let joists = piece_boxes(&s, "joist", "2");
+    assert_eq!(joists.len(), drawn.len(), "every drawn joist: {notes}");
+    // Each joist on its drawn line: across the joists within 1" of the line, its ends within 1"
+    // (the levels stack: the upper floor is built over the lower one's origin).
+    let off: Vec<String> = joists
+        .iter()
+        .filter_map(|(lo, hi)| {
+            let (y, x0, x1) = ((lo[1] + hi[1]) / 2.0, lo[0], hi[0]);
+            let on = drawn.iter().any(|(a, b, dy)| (y - dy).abs() <= 1.0 && (x0 - a).abs() <= 1.0 && (x1 - b).abs() <= 1.0);
+            (!on).then(|| format!("{x0:.1}..{x1:.1} at y {y:.1}"))
+        })
+        .collect();
+    assert!(
+        off.is_empty(),
+        "{} of {} joists off their drawn lines (first drawn at y {:?}): {:?}; {notes}",
+        off.len(),
+        joists.len(),
+        drawn.first().map(|j| j.2),
+        off.iter().take(6).collect::<Vec<_>>()
+    );
+    // The rim boards on the bearing lines and end walls, inside the walls' width within 1".
+    let rim_boxes = piece_boxes(&s, "rim", "2");
+    assert!(!rim_boxes.is_empty(), "{notes}");
+    for (lo, hi) in &rim_boxes {
+        let x = (lo[0] + hi[0]) / 2.0;
+        assert!(rims.iter().any(|r| (x - r).abs() <= 1.0), "a rim board at x {x:.1} is on no drawn rim line {rims:?}: {notes}");
+        assert!(lo[1] >= -1.0 && hi[1] <= TW_FT * 12.0 + 1.0, "a rim board runs past the floor box across: {lo:?} {hi:?}: {notes}");
+    }
+    // How it was laid on is said, with its residual: within an inch.
+    let res = residuals(&notes);
+    assert!(!res.is_empty() && res.iter().all(|r| *r <= 1.0), "the fit's residual said and within 1\": {res:?}: {notes}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_layout_whose_bearing_lines_cannot_land_on_the_walls_is_refused_with_its_residual() {
+    let _g = serial();
+    real_pdf_reader();
+    let mut s = tower_building();
+    let dir = folder("refuse");
+    // Its bearing lines 15'-5" apart over walls 15' apart: no slide puts them all on the walls.
+    let (pdf, _, _) = tower_layout_pdf(TBAY_FT + 5.0 / 12.0);
+    std::fs::write(dir.join("Submittal 061751-2 Sample Floor Joist Layout.pdf"), pdf).unwrap();
+    let r = s.execute("bim.atoms.docs", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    assert_eq!(r["files"][0]["layouts"].as_array().map(Vec::len), Some(1), "one layout page read: {r}");
+    let b = s.execute("bim.atoms.build", &json!({"trades": ["framing"]})).unwrap();
+    let notes = b["notes"].to_string();
+    assert!(!notes.contains("2: framed as its framing layout draws it"), "a layout off its walls by inches is not laid on: {notes}");
+    assert!(notes.contains("was not laid on this floor") && notes.contains("residual"), "why, with the residual: {notes}");
     let _ = std::fs::remove_dir_all(&dir);
 }
