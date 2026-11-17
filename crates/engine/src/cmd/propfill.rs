@@ -4739,18 +4739,38 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                     put(&mut store, "height", Prop::new(round2((z1 - z0) / upf * 12.0), Source::computed()).with_unit("in"), tally);
                 }
                 let mut near: Vec<&RoomShape> = Vec::new();
-                for p in sides(&b, SIDE_FT * upf).into_iter().chain([b.center()]) {
-                    if let Some(r) = room_at(&rooms, lvl, p)
-                        && !near.iter().any(|x| std::ptr::eq(*x, r))
-                    {
-                        near.push(r);
+                if let Some(f) = super::wallgen::door_faces(e) {
+                    // A built door (Q6765): the rooms just past its wall's two faces, square to
+                    // the wall at the opening; the one its leaf opens into is its to_room and the
+                    // room it serves first. Never the rooms along the wall (its box holds the
+                    // open leaf, as deep as it is wide).
+                    let probes = super::wallgen::door_face_probes(&f, upf);
+                    let (from, to) = super::wallgen::door_side_rooms(&probes, |p| room_at(&rooms, lvl, p));
+                    if let Some(r) = from {
+                        put(&mut store, "from_room", Prop::new(r.label.clone(), Source::computed()), tally);
                     }
-                }
-                if let Some(r) = near.first() {
-                    put(&mut store, "from_room", Prop::new(r.label.clone(), Source::computed()), tally);
-                }
-                if let Some(r) = near.get(1) {
-                    put(&mut store, "to_room", Prop::new(r.label.clone(), Source::computed()), tally);
+                    if let Some(r) = to {
+                        put(&mut store, "to_room", Prop::new(r.label.clone(), Source::computed()), tally);
+                    }
+                    for r in [to, from].into_iter().flatten() {
+                        if !near.iter().any(|x| std::ptr::eq(*x, r)) {
+                            near.push(r);
+                        }
+                    }
+                } else {
+                    for p in sides(&b, SIDE_FT * upf).into_iter().chain([b.center()]) {
+                        if let Some(r) = room_at(&rooms, lvl, p)
+                            && !near.iter().any(|x| std::ptr::eq(*x, r))
+                        {
+                            near.push(r);
+                        }
+                    }
+                    if let Some(r) = near.first() {
+                        put(&mut store, "from_room", Prop::new(r.label.clone(), Source::computed()), tally);
+                    }
+                    if let Some(r) = near.get(1) {
+                        put(&mut store, "to_room", Prop::new(r.label.clone(), Source::computed()), tally);
+                    }
                 }
                 // The schedule's size over the opening's measured one.
                 if let Some((r, _)) = row {
