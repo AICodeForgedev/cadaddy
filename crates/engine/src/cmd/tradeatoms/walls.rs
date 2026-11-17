@@ -617,7 +617,7 @@ fn in_line(a: &Wall, b: &Wall, k: f64) -> Option<(f64, f64)> {
 /// Whether a door or window stands in the gap between `a` and `b` (pieces of one wall in line,
 /// `b` from `lo` to `hi` along `a`): its frame in the wall's body, its middle in the gap, its frame
 /// filling the gap to within `slack` a side.
-fn unit_in_gap(a: &Wall, lo: f64, hi: f64, units: &InWallIndex, k: f64, slack: f64) -> bool {
+fn unit_in_gap(a: &Wall, lo: f64, hi: f64, units: &InWallIndex, k: f64, slack: f64, owned: &dyn Fn(Vec2) -> bool) -> bool {
     let (g0, g1) = if lo >= a.s1 {
         (a.s1, lo)
     } else if hi <= a.s0 {
@@ -631,7 +631,18 @@ fn unit_in_gap(a: &Wall, lo: f64, hi: f64, units: &InWallIndex, k: f64, slack: f
     let span = Wall { s0: a.s0.min(lo), s1: a.s1.max(hi), holes: vec![Hole { s0: g0, s1: g1, z0: a.zf, z1: a.zt }], ..a.clone() };
     units_on(&span, units, k).iter().any(|x| {
         let mid = (x.h.s0 + x.h.s1) / 2.0;
-        x.hosted && mid > g0 && mid < g1 && x.h.s0 <= g0 + slack && x.h.s1 >= g1 - slack
+        x.hosted && mid > g0 && mid < g1 && x.h.s0 <= g0 + slack && x.h.s1 >= g1 - slack && !owned(a.at(mid, 0.0))
+    })
+}
+
+/// Whether the door or window at `p` (on `w`'s line) stands in the body of another wall of
+/// `level` (indices into `walls`, those of `skip` aside) along that wall's line: it is that
+/// wall's opening (a second reading of the wall, built apart from it), framed there.
+fn owned_elsewhere(p: Vec2, w: &Wall, walls: &[Wall], level: &[usize], skip: &[usize], k: f64) -> bool {
+    level.iter().filter(|i| !skip.contains(i)).filter_map(|i| walls.get(*i)).any(|o| {
+        let d = p - o.o;
+        let s = d.dot(o.u);
+        (w.u.x * o.u.y - w.u.y * o.u.x).abs() <= 0.02 && d.dot(o.n).abs() <= o.t / 2.0 + k && s > o.s0 && s < o.s1
     })
 }
 
@@ -648,6 +659,11 @@ pub(super) fn joined_walls(walls: &[Wall], units: &InWallIndex, r: &Rules, k: f6
     let slack = slack.min(24.0) * k;
     let ret = r.num("framing.unit_return_in", 6.0);
     let ret = if ret.is_finite() { ret.clamp(0.0, 24.0) * k } else { slack };
+    // The walls of each level (for what stops a wall, and what a door or window is another's).
+    let mut by_level: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, w) in walls.iter().enumerate() {
+        by_level.entry(w.level.to_ascii_uppercase()).or_default().push(i);
+    }
     let mut buckets: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     for (i, w) in walls.iter().enumerate() {
         if !w.wall_type.is_empty() && framed(w) {
@@ -681,7 +697,9 @@ pub(super) fn joined_walls(walls: &[Wall], units: &InWallIndex, r: &Rules, k: f6
                 if lo - a.s1 > MAX_JOIN_GAP_FT * 12.0 * k || a.s0 - hi > MAX_JOIN_GAP_FT * 12.0 * k {
                     continue;
                 }
-                if unit_in_gap(a, lo, hi, units, k, slack) {
+                let level = by_level.get(&a.level.to_ascii_uppercase()).map_or(&[][..], |v| v.as_slice());
+                let owned = |p: Vec2| owned_elsewhere(p, a, walls, level, &[i, j], k);
+                if unit_in_gap(a, lo, hi, units, k, slack, &owned) {
                     let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
                     if ri != rj
                         && let Some(slot) = parent.get_mut(ri.max(rj))
@@ -692,15 +710,11 @@ pub(super) fn joined_walls(walls: &[Wall], units: &InWallIndex, r: &Rules, k: f6
             }
         }
     }
-    // Every wall is a group (most of one piece); the walls of each level, for what stops a wall.
+    // Every wall is a group (most of one piece).
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut by_level: HashMap<String, Vec<usize>> = HashMap::new();
     for i in 0..walls.len() {
         let ri = root(&mut parent, i);
         groups.entry(ri).or_default().push(i);
-        if let Some(w) = walls.get(i) {
-            by_level.entry(w.level.to_ascii_uppercase()).or_default().push(i);
-        }
     }
     let mut out = Vec::new();
     // The doors and windows a run-on frames already (where they stand).
@@ -740,15 +754,11 @@ pub(super) fn joined_walls(walls: &[Wall], units: &InWallIndex, r: &Rules, k: f6
         let mut wall = Wall { s0, s1: reach, holes, ..l.clone() };
         // A door or window past either end, up to another wall at its far jamb: the wall runs
         // on across it to that wall (a door beside a corner).
-        let others: Vec<&Wall> = by_level
-            .get(&l.level.to_ascii_uppercase())
-            .into_iter()
-            .flatten()
-            .filter(|i| !members.contains(i))
-            .filter_map(|i| walls.get(*i))
-            .collect();
+        let level = by_level.get(&l.level.to_ascii_uppercase()).map_or(&[][..], |v| v.as_slice());
+        let others: Vec<&Wall> = level.iter().filter(|i| !members.contains(i)).filter_map(|i| walls.get(*i)).collect();
+        let owned = |p: Vec2| owned_elsewhere(p, l, walls, level, &members, k);
         for high in [false, true] {
-            if let Some(((a, b), at)) = run_on(&wall, high, &others, units, k, slack, ret.max(slack)) {
+            if let Some(((a, b), at)) = run_on(&wall, high, &others, units, k, slack, ret.max(slack), &owned) {
                 if claimed.iter().any(|c| c.dist(at) < slack.max(k)) {
                     continue;
                 }
@@ -794,9 +804,18 @@ fn ray_entry(o: Vec2, dir: Vec2, w: &Wall) -> Option<f64> {
 /// far jamb from `slack` short of to `ret` (the return a door is set off a wall it meets) short of
 /// another wall's body (one it meets at a corner or a tee, or one of another type in line),
 /// nothing in between. A wall entered inside the unit's own body (a leaf drawn open, read as a
-/// stub of wall) stops nothing. Along `w`, from, to; and where the unit stands.
+/// stub of wall) stops nothing; a unit standing in another wall's body (`owned`) is that wall's. Along `w`, from, to; and where the unit stands.
 #[allow(clippy::too_many_arguments)]
-fn run_on(w: &Wall, high: bool, others: &[&Wall], units: &InWallIndex, k: f64, slack: f64, ret: f64) -> Option<((f64, f64), Vec2)> {
+fn run_on(
+    w: &Wall,
+    high: bool,
+    others: &[&Wall],
+    units: &InWallIndex,
+    k: f64,
+    slack: f64,
+    ret: f64,
+    owned: &dyn Fn(Vec2) -> bool,
+) -> Option<((f64, f64), Vec2)> {
     let reach = MAX_JOIN_GAP_FT * 12.0 * k;
     let end = if high { w.s1 } else { w.s0 };
     let probe =
@@ -804,7 +823,7 @@ fn run_on(w: &Wall, high: bool, others: &[&Wall], units: &InWallIndex, k: f64, s
     // The door or window past the end: its near and far jambs, as distances from the end.
     let unit = units_on(&probe, units, k)
         .into_iter()
-        .filter(|x| x.hosted)
+        .filter(|x| x.hosted && !owned(w.at((x.h.s0 + x.h.s1) / 2.0, 0.0)))
         .map(|x| (if high { (x.h.s0 - end, x.h.s1 - end) } else { (end - x.h.s1, end - x.h.s0) }, x.plan))
         .filter(|((near, far), _)| near.abs() <= slack && *far > slack)
         .min_by(|a, b| a.0.0.abs().total_cmp(&b.0.0.abs()));
@@ -3483,6 +3502,27 @@ mod tests {
         assert_eq!((j.len(), j[0].members.clone()), (1, vec![1]), "{j:?}");
         let near = Wall { s0: 157.0, s1: 300.0, ..b.clone() };
         assert!(joined_walls(&[a.clone(), near.clone()], &InWallIndex::default(), &r, 1.0, &|_: &Wall| true).is_empty());
+        // A door standing in another wall's body along the line (a second reading of the wall,
+        // built apart, the door its opening): that wall frames it, the pieces are not joined.
+        let reading = Wall {
+            handle: Handle(0x47),
+            wall_type: "P5".into(),
+            s0: 60.0,
+            s1: 220.0,
+            holes: vec![Hole { s0: 121.5, s1: 155.5, z0: 0.0, z1: 84.0 }],
+            ..a.clone()
+        };
+        assert!(joined_walls(&[a.clone(), near.clone(), reading.clone()], &idx, &r, 1.0, &|_: &Wall| true).is_empty());
+        let corner = Wall {
+            handle: Handle(0x45),
+            o: Vec2::new(160.375, 0.0),
+            u: Vec2::new(0.0, 1.0),
+            n: Vec2::new(-1.0, 0.0),
+            s0: -60.0,
+            s1: 60.0,
+            ..a.clone()
+        };
+        assert!(joined_walls(&[a.clone(), corner, reading], &idx, &r, 1.0, &|_: &Wall| true).is_empty());
         // A chain: three pieces with a door in each gap are one wall.
         let c = Wall { handle: Handle(0x44), s0: 337.0, s1: 400.0, ..b.clone() };
         let door2 = unit("door", (301.5, 335.5), (-2.875, 2.875), (0.0, 84.0));
