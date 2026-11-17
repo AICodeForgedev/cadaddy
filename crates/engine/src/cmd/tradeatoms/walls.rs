@@ -3494,7 +3494,7 @@ mod tests {
         let top = |p: &Piece| p.blocks.iter().map(|b| b.z1).fold(f64::NEG_INFINITY, f64::max);
         let along = |p: &Piece| p.blocks.iter().map(|b| (b.a.x + b.b.x) / 2.0).sum::<f64>() / p.blocks.len().max(1) as f64;
         let tops = |p: &[Piece], face: &str, s0: f64, s1: f64| {
-            let mut v: Vec<f64> = p.iter().filter(|x| prop(x, "face") == face && (s0..s1).contains(&along(x))).map(|x| top(x)).collect();
+            let mut v: Vec<f64> = p.iter().filter(|x| prop(x, "face") == face && (s0..s1).contains(&along(x))).map(&top).collect();
             v.sort_by(f64::total_cmp);
             v.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
             v
