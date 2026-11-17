@@ -10062,6 +10062,15 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             progress_line(&format!("  drainage: {drains}; stacks through the floors: {stacks}"));
         }
+        // Each fixture connection's vertical leg to the run that serves it (after the stacks are
+        // joined: a fixture's leg is not a stack, though the fixtures stack).
+        if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
+            let legs = fixture_legs_step(job, &mut sp, &devices, schedule.as_ref(), &rough_in);
+            if legs.get("legs").and_then(Value::as_u64).unwrap_or(0) + legs.get("arms").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+            }
+            progress_line(&format!("  fixture legs (vertical pipe from each fixture's rough-in to its runs): {legs}"));
+        }
         // Each unit type: what its views show by kind against what each of its rooms holds.
         let unit_table = unit_type_table(job, &typical, &devices, &merged);
         if !unit_table.is_empty() {
@@ -20805,6 +20814,72 @@ fn fill_in_rest(
         "runs": n, "plumbing_runs": n_plumbing, "plumbing": by_system.iter().map(|(k, (n, s, ft))| (k.clone(), json!({"needs": n, "served": s, "ft": (ft * 10.0).round() / 10.0}))).collect::<serde_json::Map<_, _>>(),
         "by_floor": per_floor, "terminals": {"needs": t_needs, "served": t_served, "ft": (t_ft * 10.0).round() / 10.0, "plenum_return": t_plenum, "left": t_left.len()},
     })
+}
+
+/// Each built plumbing fixture's vertical legs to the runs that serve it
+/// ([`super::plumbing::fixture_legs`]): the fixtures the model builds (the spec's fixture tags and
+/// the read ones no tag stands for), their lines by their schedule row, each leg sized from the
+/// row's connection columns (water `cw`/`hw`; waste and vent as the fill-in sizes them: the row,
+/// else the rough-in table's row). A finding says what was laid, on what basis, and what no run
+/// of its line reaches. The counts.
+fn fixture_legs_step(
+    job: &mut GuidedJob,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    devices: &[super::readers::ReadDevice],
+    schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
+    rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
+) -> Value {
+    let (fill, products) = (super::waterfill::rules(), super::plumbproducts::rules());
+    let lowest = super::plumbing::lowest_storey(sp).map(|l| storey_key(&l));
+    let fixtures: Vec<super::plumbing::LegFixture> = super::fillin::built_fixtures(sp, devices)
+        .into_iter()
+        .take(100_000)
+        .map(|(level, tag, at)| {
+            let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
+            let words = row.map_or_else(|| tag.clone(), |r| format!("{tag} {} {}", r.fixture, r.description));
+            let (lines, _) = super::plumbing::fixture_lines(&words);
+            let mut sizes = fixture_doc_sizes(&fill, &products, row, rough_in, lowest.as_deref() == Some(storey_key(&level).as_str()));
+            if let Some(row) = row {
+                for (sys, col) in [("CW", "cw"), ("HW", "hw")] {
+                    if let Some(v) = row.connections.get(col).and_then(|c| super::propuse::codes::inches(c)).filter(|v| *v > 0.0 && *v <= 12.0) {
+                        sizes.insert(sys.to_string(), (v, format!("the fixture schedule's {} row, {col} column", row.tag.trim())));
+                    }
+                }
+            }
+            super::plumbing::LegFixture { level, at, what: tag, words, lines, sizes }
+        })
+        .collect();
+    if fixtures.is_empty() {
+        return json!({"legs": 0, "arms": 0});
+    }
+    let out = super::plumbing::fixture_legs(sp, &fixtures, &same_storey);
+    let n = |k: &str| out.get(k).and_then(Value::as_u64).unwrap_or(0);
+    if n("legs") + n("arms") + n("unserved") > 0 {
+        let ft = |k: &str| {
+            out.get(k)
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(s, v)| format!("{s} {:.0} ft", v.as_f64().unwrap_or(0.0))).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default()
+        };
+        let listed: Vec<&str> =
+            out.get("unserved_listed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(20).collect();
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("Fixture legs inferred: {} vertical legs ({}), {} arms to their runs ({})", n("legs"), ft("legs_ft"), n("arms"), ft("arms_ft")),
+            &format!(
+                "Each fixture line is carried vertically from the fixture's rough-in to the run that serves it, marked inferred, never reported as drawn ({} lines joined to a stack or riser, {} vented through their waste stack). Basis: {}.{}",
+                n("to_risers"),
+                n("stack_vented"),
+                out.get("basis").and_then(Value::as_str).unwrap_or(""),
+                if listed.is_empty() { String::new() } else { format!(" No run of the line within reach, still unconnected ({}): {}", n("unserved"), listed.join("; ")) }
+            ),
+            if n("unserved") == 0 { 1 } else { 2 },
+            vec!["Check the rough-in heights against the fixtures' cut sheets and the enlarged plans' details".into()],
+            None,
+            false,
+        );
+    }
+    out
 }
 
 /// The pipes of the guest rooms the plumbing plans show (an enlarged plan draws one or two rooms

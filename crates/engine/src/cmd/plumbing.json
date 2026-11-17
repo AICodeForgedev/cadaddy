@@ -21,6 +21,30 @@
     {"words": ["HOSE", "EYEWASH", "MIXING VALVE", "WATER VALVE", "BOOSTER", "EXPANSION TANK"], "systems": ["CW"]}
   ],
   "system_names": {"SAN": "waste", "V": "vent", "CW": "cold_water", "HW": "hot_water"},
+  "fixture_legs": {
+    "about": "Each fixture connection's vertical leg to the run that serves it (fix-plumbing-no-vertical-pipe): water from the main's height down the wet wall to the fixture's supply rough-in, waste from the trap arm down to the drain below, vent from the trap arm up to the vent run; where the run is not under or over the fixture, a level arm at the run's height (a drain's falling to it) joins the leg to it, and a riser in reach is joined by a level arm at the fixture's rough-in",
+    "water": ["CW", "HW"],
+    "waste": ["SAN"],
+    "vent": ["V"],
+    "rough_in": [
+      {"words": ["WATER CLOSET", "TOILET"], "supply_in": 8.0, "waste_in": 0.0},
+      {"words": ["URINAL"], "supply_in": 45.0, "waste_in": 21.0},
+      {"words": ["WASHING MACHINE", "CLOTHES WASHER", "WASHER BOX"], "supply_in": 42.0, "waste_in": 42.0},
+      {"words": ["TUB", "BATH"], "supply_in": 28.0, "waste_in": 0.0},
+      {"words": ["SHOWER"], "supply_in": 48.0, "waste_in": 0.0},
+      {"words": ["MOP", "SERVICE BASIN", "SERVICE SINK"], "supply_in": 36.0, "waste_in": 0.0},
+      {"words": ["FLOOR DRAIN", "FLOOR SINK", "CLEANOUT", "CLEAN OUT", "INTERCEPTOR", "SUMP"], "supply_in": 0.0, "waste_in": 0.0},
+      {"words": ["HOSE"], "supply_in": 24.0, "waste_in": 0.0},
+      {"words": ["DRINKING FOUNTAIN", "EWC", "BOTTLE FILLER"], "supply_in": 30.0, "waste_in": 18.0},
+      {"words": ["LAVATORY", "SINK", "LAUNDRY"], "supply_in": 21.0, "waste_in": 18.0},
+      {"words": [], "supply_in": 21.0, "waste_in": 18.0}
+    ],
+    "rough_in_basis": "trade practice: the usual rough-in heights above the finished floor where no fixture schedule, detail or cut sheet gives one (company default): water closet supply 8 in. with its outlet in the floor; lavatory and sink supply 21 in., trap arm 18 in.; tub valve 28 in. and shower valve 48 in. with the drain in the floor; urinal flush valve 45 in., trap arm 21 in.; clothes washer box 42 in.; service basin 36 in.; floor drains in the floor",
+    "leg_basis": "code and trade practice: every fixture connection has its vertical leg to the run that serves it: its water dropped from the main in the wet wall to the fixture's supply stop, its waste from the trap arm down to the drain (IPC 704.1), its vent from the trap arm up to the vent run above the flood rim (IPC 905.4); sized from the fixture schedule's connection sizes, else the code's fixture branch sizes (IPC Tables 604.5 and 709.1)",
+    "riser_basis": "trade practice: a fixture beside a stack or riser of its line is joined to it by a level arm at its rough-in (a waste arm falling to the stack), the stack carrying the line between storeys",
+    "min_leg_in": 3.0,
+    "joint_ft": 1.0
+  },
   "fixture_systems": ["CW", "HW", "SAN"],
   "fixture_systems_basis": "trade practice: domestic cold and hot water and sanitary branches on a floor are run to its fixtures; a floor whose plan draws them and has no fixture is a gap in what was read (vent, gas, storm and the risers through a floor serve no fixture of that floor)",
   "fill_in": {
