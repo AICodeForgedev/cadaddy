@@ -32620,6 +32620,8 @@ fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
     let t = web_time::Instant::now();
     let r = super::tradeatoms::Rules::default();
     let mut docs = super::tradeatoms::headers::Docs::default();
+    // The sections' typical framing details (Q6789), off the same sheets.
+    let mut sections = super::tradeatoms::sections::Docs::default();
     let mut read = 0usize;
     for disc in cadaddy_mepfix::wordrules::words("sheets.header_disciplines") {
         for (number, d) in non_plan_pages(job, disc) {
@@ -32629,6 +32631,7 @@ fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
                 docs.schedule = super::tradeatoms::headers::read_schedule(&texts, &number, &r);
             }
             docs.details.extend(super::tradeatoms::headers::read_details(&texts, &number, &r, &guest_room_name));
+            sections.details.extend(super::tradeatoms::sections::read_details(&texts, &number, &r));
         }
     }
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
@@ -32652,7 +32655,36 @@ fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
         },
         t.elapsed().as_secs_f64()
     ));
+    // The framing plans' notes naming a hanger at a beam (Q6789).
+    let mut plans_read = 0usize;
+    for disc in cadaddy_mepfix::wordrules::words("sheets.header_disciplines") {
+        let rank = |_: &str, d: &str, k: &str, _: &str| (d.eq_ignore_ascii_case(disc) && k.contains("plan")).then_some(0);
+        for (number, d) in sheet_pages_ranked(job, &rank, true, MAX_PAGES_READ_AGAIN, &BTreeSet::new()) {
+            plans_read += 1;
+            let texts = cadaddy_mepfix::sheet_facts::texts(&d);
+            sections.notes.extend(super::tradeatoms::sections::read_notes(&texts, &number, &r));
+        }
+    }
+    let laid: Vec<&super::tradeatoms::sections::Detail> = sections.by_condition().collect();
+    progress_line(&format!(
+        "  framing details from the structural sections: {} detail(s) with parts read; {} laid in by their condition{}; beam hanger {} ({plans_read} framing plan(s) read)",
+        sections.details.len(),
+        laid.len(),
+        if laid.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ": {}",
+                laid.iter()
+                    .map(|d| format!("{} ({})", d.source, d.parts.iter().map(|p| p.item()).collect::<Vec<_>>().join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        },
+        sections.beam_hanger().map_or_else(|| "named by no plan note".to_string(), |(p, src)| format!("{} ({src})", p.item()))
+    ));
     docs.store(&mut sp);
+    sections.store(&mut sp);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     Ok(())
 }

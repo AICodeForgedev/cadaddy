@@ -61,6 +61,7 @@ pub(crate) use floors::roof_spans;
 mod layout;
 mod openings;
 mod rooms;
+pub(crate) mod sections;
 mod walls;
 
 pub(crate) use docs::Fact;
@@ -70,7 +71,7 @@ pub(crate) use walls::{jambs_of, off_jambs, studs_of};
 const RULES: &str = include_str!("tradeatoms.json");
 /// The trades, in the order a report lists them.
 pub(crate) const TRADES: &[&str] =
-    &["concrete", "framing", "masonry", "drywall", "insulation", "cladding", "firestopping", "finishes", "openings", "specialties"];
+    &["concrete", "framing", "connectors", "masonry", "drywall", "insulation", "cladding", "firestopping", "finishes", "openings", "specialties"];
 /// Most pieces one build makes, elements looked at (hostile models).
 const MAX_PIECES: usize = 1_500_000;
 const MAX_ELEMENTS: usize = 2_000_000;
@@ -82,7 +83,7 @@ const LAYER_PREFIX: &str = "3D-Atoms-";
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("bim.atoms.build", "Lay Out Trade Pieces", run_build).long()
-            .params("{trades?: [concrete|framing|masonry|drywall|insulation|cladding|firestopping|finishes|openings|specialties] (default all)} → {pieces, byTrade: {trade: {kind: n}}, ms, notes, indexRows}: the built model's walls, floors, ceilings, rooms, doors and windows laid out again as their trades' pieces (model.build does this itself); the pieces of the trades named are replaced, the count index rebuilt"),
+            .params("{trades?: [concrete|framing|connectors|masonry|drywall|insulation|cladding|firestopping|finishes|openings|specialties] (default all; framing and connectors are built together)} → {pieces, byTrade: {trade: {kind: n}}, ms, notes, indexRows}: the built model's walls, floors, ceilings, rooms, doors and windows laid out again as their trades' pieces (model.build does this itself); the pieces of the trades named are replaced, the count index rebuilt"),
         CommandSpec::new("bim.atoms.report", "Trade Pieces Report", run_report)
             .params("{level?, trade?, group_by?: kind|item (default kind)} → {levels: [{level, trades: [{trade, rows: [{kind, item?, count, pieces?, length_ft, area_sf?, volume_cf?, volume_cy?, weight_lb?}], waste_factor?}]}], totals: {trade: {kind: {count, pieces?, length_ft, area_sf?, volume_cy?, weight_lb?, with_waste?: {pieces, area_sf?, volume_cy?}}}}, compare: [{what, documents, source, model, model_query, difference_pct?}], answer_ms: {query: ms}, rules_from: {documents, defaults, project}}: per level and trade the pieces and their totals from the count index, beside the quantities the documents give")
             .noundo(),
@@ -109,6 +110,8 @@ pub(crate) struct Rules {
     pub stud_by_type: BTreeMap<String, (f64, String)>,
     /// The headers the structural documents give (Q6741): their schedule and the details.
     pub headers: headers::Docs,
+    /// The structural sections' typical framing details (Q6789).
+    pub sections: sections::Docs,
 }
 
 impl Default for Rules {
@@ -119,6 +122,7 @@ impl Default for Rules {
             facts: Vec::new(),
             stud_by_type: BTreeMap::new(),
             headers: headers::Docs::default(),
+            sections: sections::Docs::default(),
         }
     }
 }
@@ -131,7 +135,7 @@ fn rule_value(text: &str) -> Value {
 impl Rules {
     /// The rules for a drawing: the data, its spec's documents and its project rules.
     pub(crate) fn of(d: &Drawing, sp: &BuildingSpec) -> Rules {
-        let mut r = Rules { facts: docs::facts_of(sp), headers: headers::Docs::of(sp), ..Rules::default() };
+        let mut r = Rules { facts: docs::facts_of(sp), headers: headers::Docs::of(sp), sections: sections::Docs::of(sp), ..Rules::default() };
         let from_plans = docs::roof_plan_facts(sp, &r.facts);
         r.facts.extend(from_plans);
         let floors = docs::floor_plan_facts(sp, &r.facts);
@@ -472,6 +476,7 @@ fn trade_color(trade: &str) -> u8 {
     match trade {
         "concrete" => 8,
         "framing" => 42,
+        "connectors" => 140,
         "masonry" => 22,
         "drywall" => 254,
         "insulation" => 50,
@@ -1071,6 +1076,11 @@ fn trades_param(cmd: &str, p: &Value) -> Result<Option<BTreeSet<String>>> {
             }
             None => return Err(bad(cmd, format!("`{t}` is not a trade: one of {}", TRADES.join(", ")))),
         }
+    }
+    // The framing's connectors are laid with its members (Q6789): the two are built together.
+    if out.contains("framing") || out.contains("connectors") {
+        out.insert("framing".into());
+        out.insert("connectors".into());
     }
     Ok(Some(out))
 }

@@ -119,6 +119,7 @@ mod routeunbuilt;
 mod rulemodel;
 mod schedule_doors;
 mod scopesplit;
+mod sectiondetails;
 mod shapes;
 mod short_jamb_walls;
 mod site_services;
