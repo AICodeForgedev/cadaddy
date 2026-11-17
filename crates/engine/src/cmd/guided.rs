@@ -10262,10 +10262,38 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             }
             progress_line(&format!("  waste and vent stacks as risers: {n} ({by:?})"));
         }
+        // Each fitted fixture's drain connection (Q6757): a tub's at its drain end, never its
+        // middle; one with nothing drawn in it to say which end, the end nearer its floor's
+        // drainage. The fill-in joins waste, vent (and a tub's water) there.
+        if fixture_fits.iter().any(|f| f.drain.is_some() || f.drain_ends.is_some())
+            && let Ok((sp, true)) = super::bspec::current(s, "bim_build")
+        {
+            let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+            let drains = super::plumbing::drainage_systems();
+            let fit_rules = super::fixturefit::rules();
+            let settled = super::fixturefit::settle_drain_ends(
+                &mut fixture_fits,
+                &sp.mep.runs,
+                &drains,
+                &|a, b| storey_key(a) == storey_key(b),
+                upf,
+                fit_rules,
+            );
+            let mut by: BTreeMap<(String, &str), usize> = BTreeMap::new();
+            for f in &fixture_fits {
+                if let Some(d) = &f.drain {
+                    *by.entry((f.family.clone(), d.provenance)).or_default() += 1;
+                }
+            }
+            let unsettled = fixture_fits.iter().filter(|f| f.drain.is_none() && f.drain_ends.is_some()).count();
+            progress_line(&format!(
+                "  fixture drain connections (family, drawn/derived/inferred): {by:?}; drain ends set by the floor's drainage {settled}, none to settle by {unsettled}"
+            ));
+        }
         // A floor with no water plan: the water its derived mains don't reach, inferred from its
         // fixtures and its rooms' branches.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let inferred = infer_missing_water(job, &mut sp, &no_water_levels, &fed_water, &devices, schedule.as_ref(), &rough_in);
+            let inferred = infer_missing_water(job, &mut sp, &no_water_levels, &fed_water, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if inferred.as_object().is_some_and(|o| !o.is_empty()) {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
@@ -10273,7 +10301,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         // The rest of the fill-in pass (Q6216): each fixture's waste and vent no drain or vent
         // line of its floor reaches, each air terminal no duct of its system reaches.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let filled = fill_in_rest(job, &mut sp, &devices, schedule.as_ref(), &rough_in);
+            let filled = fill_in_rest(job, &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if filled.get("runs").and_then(Value::as_u64).unwrap_or(0) > 0 {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
@@ -21038,13 +21066,16 @@ fn water_feed_learned(q: &Question, answer: &Value) -> Option<(String, String)> 
 /// vent size); on the floors with no water plan (`levels`, as the derive
 /// step found them, before other floors' room pipes were laid into their rooms) also each room's
 /// branches joined to no main, all of it from their mains and risers only. Each floor's result is
-/// a finding (what was inferred, on what basis, what is still unconnected). The counts by floor.
+/// a finding (what was inferred, on what basis, what is still unconnected). A fitted fixture's
+/// (`fits`) drainage and vent are joined at its drain connection ([`super::fixturefit::drain_at`]:
+/// a tub's drain end, its water too). The counts by floor.
 fn infer_missing_water(
     job: &mut GuidedJob,
     sp: &mut cadaddy_walk3d::BuildingSpec,
     levels: &[String],
     fed: &BTreeMap<String, (String, String)>,
     devices: &[super::readers::ReadDevice],
+    fits: &[super::fixturefit::Fit],
     schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
     rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
 ) -> Value {
@@ -21075,19 +21106,45 @@ fn infer_missing_water(
     }
     let mut out = serde_json::Map::new();
     for (key, (level, planless)) in &floors {
+        // A fixture with its drain connection apart from its point (a tub's drain end, Q6757):
+        // its waste and vent (a tub's water too) are joined there, its other lines at its point.
+        let mut drain_points: Vec<[f64; 2]> = Vec::new();
         let fixtures: Vec<super::waterfill::Fixture> = devices
             .iter()
             .filter(|d| d.kind == "plumbing fixture" && storey_key(&d.level) == *key)
-            .map(|d| {
+            .flat_map(|d| {
                 let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(d.tag.trim())));
                 let words = row.map_or_else(|| d.tag.clone(), |r| format!("{} {} {}", d.tag, r.fixture, r.description));
                 let (lines, _) = super::plumbing::fixture_lines(&words);
                 let sizes = fixture_doc_sizes(&fill, &products, row, rough_in, lowest.as_deref() == Some(key.as_str()));
-                super::waterfill::Fixture { at: d.at, what: d.tag.clone(), lines, words, sizes }
+                let drain = super::fixturefit::drain_at(fits, &d.level, d.at, 0.01 * upf, &|a, b| storey_key(a) == storey_key(b));
+                match drain {
+                    Some(dr) => {
+                        drain_points.push(dr.at);
+                        let (at_drain, at_point): (Vec<String>, Vec<String>) =
+                            lines.into_iter().partition(|l| fill.drainage.contains(l) || (dr.water_too && fill.water.contains(l)));
+                        [(dr.at, at_drain), (d.at, at_point)]
+                            .into_iter()
+                            .filter(|(_, l)| !l.is_empty())
+                            .map(|(at, lines)| super::waterfill::Fixture {
+                                at,
+                                what: d.tag.clone(),
+                                lines,
+                                words: words.clone(),
+                                sizes: sizes.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                    }
+                    None => vec![super::waterfill::Fixture { at: d.at, what: d.tag.clone(), lines, words, sizes }],
+                }
             })
             .collect();
         let on: Vec<&cadaddy_walk3d::MepRun> = sp.mep.runs.iter().filter(|r| storey_key(&r.level) == *key).collect();
         let mut needs = super::waterfill::needs(&on, &fixtures, reach_ft, upf, &fill, *planless);
+        // A line to a fixture's known drain connection is laid however short it is.
+        for n in &mut needs {
+            n.exact = n.pts.len() == 1 && n.pts.first().is_some_and(|p| drain_points.contains(p));
+        }
         // A floor another floor's service feeds (a note says so, Q6738): its water lines are
         // that service's, none laid on it.
         let fed_from = fed.get(key).filter(|_| *planless);
@@ -21333,12 +21390,15 @@ fn gear_space_finding(job: &mut GuidedJob, g: &Value, when: &str) {
 /// plumbing fixtures, each fixture's waste and vent line no drain or vent of its floor reaches
 /// (a vent: nor its waste stack), and each air terminal no duct of its system reaches, laid in
 /// by the trade practice rules (`P-BRANCH-WASTE`, `P-BRANCH-VENT`, `M-BRANCH-DUCT`) off the
-/// nearest run of the system, marked inferred with the rule's basis. A finding per trade: what
-/// was laid, on what basis, and what no run of its system reaches (still unconnected).
+/// nearest run of the system, marked inferred with the rule's basis; a fitted fixture's (`fits`)
+/// waste and vent at its drain connection ([`super::fixturefit::drain_at`]: a tub's drain end).
+/// A finding per trade: what was laid, on what basis, and what no run of its system reaches
+/// (still unconnected).
 fn fill_in_rest(
     job: &mut GuidedJob,
     sp: &mut cadaddy_walk3d::BuildingSpec,
     devices: &[super::readers::ReadDevice],
+    fits: &[super::fixturefit::Fit],
     schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
     rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
 ) -> Value {
@@ -21366,7 +21426,10 @@ fn fill_in_rest(
                 .map_or_else(|| level.clone(), Clone::clone)
         };
         let sizes = fixture_doc_sizes(&fill, &products, row, rough_in, lowest.as_deref() == Some(key.as_str()));
-        let at = super::fillin::FixtureAt { at, what: tag.clone(), words, lines, sizes };
+        // Its waste and vent are joined at its drain connection where it has one apart from its
+        // point (a tub's drain end, Q6757), never its middle.
+        let drain = super::fixturefit::drain_at(fits, &level, at, 0.01 * upf, &|a, b| storey_key(a) == storey_key(b));
+        let at = super::fillin::FixtureAt { at: drain.map_or(at, |d| d.at), what: tag.clone(), words, lines, sizes, at_drain: drain.is_some() };
         match floors.get_mut(&key) {
             Some(f) => f.1.push(at),
             None => {
@@ -48742,6 +48805,8 @@ mod tests {
             outline: None,
             level: level.into(),
             family: "water closet".into(),
+            drain: None,
+            drain_ends: None,
         };
         let devices = vec![dv("3", [0.0, 0.0]), dv("3", [50.0, 0.0]), dv("WC-1", [90.0, 0.0]), dv("3", [500.0, 0.0])];
         let fits = vec![
@@ -55600,5 +55665,155 @@ mod stage_cache_tests {
         assert!(classified, "the job read the set: {r:#}");
         assert!(!cadaddy_io::pdf_read::is_cached(&pdf), "the job's stages keep the parsed print file: {r:#}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A tub's waste arm, trap and vent at its drain end, never its middle (Q6757).
+#[cfg(test)]
+mod tub_drain_tests {
+    use super::*;
+    use crate::cmd::fixturefit::{self, Fit};
+    use crate::cmd::readers::ReadDevice;
+    use cadaddy_doc::{Circle, Common, Drawing, EntityKind, LwPolyline, Space};
+    use cadaddy_geom::{PolyVertex, Vec2, Vec3};
+    use cadaddy_mepfix::fixture_schedule::{FixtureSchedule, ScheduledFixture};
+    use cadaddy_walk3d::{BuildingSpec, MepRun};
+
+    /// The bath as its architectural plan draws it (inches): a 60 x 30 in tub along x, its back
+    /// against the wall at y 30, its drain drawn at its west end.
+    fn plan() -> Drawing {
+        let mut d = Drawing::default();
+        let common = || Common { layer: "A-FIXTURE".into(), ..Common::default() };
+        let v: Vec<PolyVertex> =
+            [[0.0, 0.0], [60.0, 0.0], [60.0, 30.0], [0.0, 30.0]].iter().map(|p| PolyVertex::new(Vec2::new(p[0], p[1]))).collect();
+        let _ = d.add(
+            &Space::Model,
+            common(),
+            EntityKind::LwPolyline(LwPolyline { vertices: v, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false }),
+        );
+        let _ = d.add(&Space::Model, common(), EntityKind::Circle(Circle { center: Vec3::new(5.0, 15.0, 0.0), radius: 0.9 }));
+        d
+    }
+
+    fn run(system: &str, points: Vec<[f64; 2]>, top: Option<f64>) -> MepRun {
+        serde_json::from_value(json!({
+            "system": system, "level": "Level 2", "points": points, "size_in": [3.0, 0.0],
+            "bottoms_ft": vec![-1.0; points.len().saturating_sub(1).max(1)], "top_ft": top,
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn schedule() -> FixtureSchedule {
+        FixtureSchedule {
+            rows: vec![ScheduledFixture { tag: "P-3".into(), fixture: "TUB SHOWER".into(), ..ScheduledFixture::default() }],
+            ..FixtureSchedule::default()
+        }
+    }
+
+    /// The tub read off the plumbing plan (its tag set beside it), fitted onto the drawn tub; the
+    /// spec holding its tag and `drains` (its floor's drainage); its drain end settled.
+    fn bath(drains: Vec<MepRun>) -> (BuildingSpec, Vec<ReadDevice>, Vec<Fit>) {
+        let d = plan();
+        let mut devices = vec![ReadDevice {
+            tag: "P-3".into(),
+            at: [30.0, 45.0],
+            kind: "plumbing fixture".into(),
+            level: "Level 2".into(),
+            handle: "7A".into(),
+            ..ReadDevice::default()
+        }];
+        let names: BTreeMap<String, String> = [("P-3".to_string(), "TUB SHOWER".to_string())].into();
+        let rep = fixturefit::fit_fixtures(&d, &[(0, u64::MAX, "A-201".into())], &names, &mut devices, 12.0, fixturefit::rules());
+        assert_eq!(devices[0].at, [30.0, 15.0], "the tub is built on its drawn outline, its point its middle");
+        let mut sp = BuildingSpec { units_per_foot: 12.0, ..BuildingSpec::default() };
+        let mut t = cadaddy_walk3d::tags::ElementTag {
+            id: "device:Level 2:2.5,1.25".into(),
+            kind: "plumbing_fixture".into(),
+            level: "Level 2".into(),
+            at_ft: [30.0 / 12.0, 15.0 / 12.0],
+            ..Default::default()
+        };
+        t.set("type", "P-3", "plan");
+        sp.tags.push(t);
+        sp.mep.runs = drains;
+        let mut fits = rep.fits;
+        fixturefit::settle_drain_ends(
+            &mut fits,
+            &sp.mep.runs,
+            &super::super::plumbing::drainage_systems(),
+            &|a, b| storey_key(a) == storey_key(b),
+            12.0,
+            fixturefit::rules(),
+        );
+        (sp, devices, fits)
+    }
+
+    /// The waste arms laid in (inferred, system SAN): each one's end nearest `p`, and its length.
+    fn arms(sp: &BuildingSpec, before: usize, p: [f64; 2]) -> Vec<(f64, f64)> {
+        sp.mep
+            .runs
+            .iter()
+            .skip(before)
+            .filter(|r| r.system == "SAN")
+            .map(|r| {
+                let near = r.points.iter().map(|q| (q[0] - p[0]).hypot(q[1] - p[1])).fold(f64::INFINITY, f64::min);
+                let len = r.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>();
+                (near, len)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tubs_waste_arm_runs_from_the_stack_behind_its_drain_end_to_its_drain() {
+        // The waste stack (and its vent) in the end wall behind the tub's west end.
+        let drains = || vec![run("SAN", vec![[-3.0, 15.0]], Some(9.0)), run("V", vec![[-3.0, 15.0]], Some(9.0))];
+        let sch = schedule();
+        // As it was: the stack is within the connect reach of the tub's middle, so nothing is
+        // laid: the tub has no arm and no trap.
+        let (mut sp, devices, _) = bath(drains());
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+        let n0 = sp.mep.runs.len();
+        let _ = fill_in_rest(&mut job, &mut sp, &devices, &[], Some(&sch), &[]);
+        assert!(arms(&sp, n0, [5.0, 15.0]).is_empty(), "the tub's arm was left out: {:?}", &sp.mep.runs[n0..]);
+        // Now: its drain is where the plan draws it, and its arm runs there from the stack.
+        let (mut sp, devices, fits) = bath(drains());
+        let dr = fixturefit::drain_at(&fits, "Level 2", [30.0, 15.0], 0.12, &|a, b| a == b).expect("its drain");
+        assert_eq!((dr.at, dr.provenance), ([5.0, 15.0], "drawn"));
+        let n0 = sp.mep.runs.len();
+        let _ = fill_in_rest(&mut job, &mut sp, &devices, &fits, Some(&sch), &[]);
+        let laid = arms(&sp, n0, [5.0, 15.0]);
+        assert_eq!(laid.len(), 1, "one arm: {:?}", &sp.mep.runs[n0..]);
+        let (end, len) = laid[0];
+        assert!(end <= 3.0, "the arm ends at the tub's drain end: {end:.1} in off");
+        assert!(len <= 12.0, "a few inches from the stack: {len:.1} in");
+        let arm = &sp.mep.runs[n0];
+        assert!(arm.made == cadaddy_walk3d::Made::Inferred && arm.basis.contains("SAN branch to fixture P-3"), "{arm:?}");
+        assert_eq!(arm.size_in[0], 1.5, "the tub's trap size, not the stack's: {arm:?}");
+    }
+
+    #[test]
+    fn a_tubs_arm_from_a_drain_line_out_of_reach_ends_at_its_drain_end_not_its_middle() {
+        // The floor's drain line runs along the corridor, 20 ft from the tub.
+        let drains = || vec![run("SAN", vec![[-120.0, -240.0], [600.0, -240.0]], None)];
+        let sch = schedule();
+        let none: BTreeMap<String, (String, String)> = BTreeMap::new();
+        // As it was: the arm to the tub's middle, 30 in along it (25 in from its drain).
+        let (mut sp, devices, _) = bath(drains());
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+        let n0 = sp.mep.runs.len();
+        let _ = infer_missing_water(&mut job, &mut sp, &[], &none, &devices, &[], Some(&sch), &[]);
+        let before = arms(&sp, n0, [30.0, 15.0]);
+        assert!(!before.is_empty() && before.iter().all(|(end, _)| *end <= 0.5), "the arm went to its middle: {before:?}");
+        // Now: to its drain end.
+        let (mut sp, devices, fits) = bath(drains());
+        let n0 = sp.mep.runs.len();
+        let _ = infer_missing_water(&mut job, &mut sp, &[], &none, &devices, &fits, Some(&sch), &[]);
+        let after = arms(&sp, n0, [5.0, 15.0]);
+        assert!(!after.is_empty() && after.iter().all(|(end, _)| *end <= 3.0), "every tub arm ends at its drain end: {after:?}");
+        // Its water is joined at that end too (its valve's wall); the fill-in leaves it no
+        // second waste arm.
+        let n1 = sp.mep.runs.len();
+        let _ = fill_in_rest(&mut job, &mut sp, &devices, &fits, Some(&sch), &[]);
+        assert!(arms(&sp, n1, [5.0, 15.0]).is_empty(), "{:?}", &sp.mep.runs[n1..]);
     }
 }

@@ -65,6 +65,8 @@
     "reach_ft": 150.0,
     "share_ft": 8.0,
     "joint_ft": 1.0,
+    "exact_joint_in": 1.0,
+    "_exact_joint_in": "A fixture's known drain connection (a tub's drain end, a water closet's outlet, Q6757) is a point, not about where the fixture is: the arm to it is laid however short it is (down to this), a 7 in arm from the stack behind a tub's drain end being its arm.",
     "room_margin_ft": 1.0,
     "sample_ft": 1.0,
     "min_piece_ft": 2.0,
