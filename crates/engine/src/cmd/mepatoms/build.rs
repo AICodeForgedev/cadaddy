@@ -3652,10 +3652,7 @@ fn support_atoms(
         if let Some(o) = &over {
             let (n, ext) = o.summary();
             let r0 = |v: f64| v.round();
-            framing_over.insert(
-                l.name.clone(),
-                json!({"members": n, "plan": ext.map(|(a, b)| json!([[r0(a.x), r0(a.y)], [r0(b.x), r0(b.y)]]))}),
-            );
+            framing_over.insert(l.name.clone(), json!({"members": n, "plan": ext.map(|(a, b)| json!([[r0(a.x), r0(a.y)], [r0(b.x), r0(b.y)]]))}));
         }
         floor_of.insert(l.name.to_ascii_lowercase(), (l.elevation_ft * upf, top, from, open, over));
     }
@@ -3734,7 +3731,7 @@ fn support_atoms(
     let off_member: Vec<Value> = made
         .iter()
         .filter(|(a, _)| a.kind == "rod")
-        .filter(|(a, _)| a.extra.iter().any(|x| x.0 == "hangs_from" && !x.1.ends_with(" over it")))
+        .filter(|(a, _)| a.extra.iter().any(|x| x.0 == "hangs_from" && !x.1.ends_with(" over it") && !x.1.contains("bridged")))
         .take(40)
         .map(|(a, c)| json!({"level": c.level, "at": [(a.a.x * 10.0).round() / 10.0, (a.a.y * 10.0).round() / 10.0, (a.a.z * 10.0).round() / 10.0]}))
         .collect();
@@ -3763,14 +3760,16 @@ fn support_atoms(
         "roofBases": planned.roof_bases,
         "strutFt": r1(planned.strut_ft),
         "rodFt": r1(planned.rod_ft),
-        // What the rods hang from (Q6747): a framing member over them, the framing's bottom with
-        // no member within reach, the structure where no member is built over the level.
+        // What the rods hang from (Q6747): a framing member over them, a strut bridged across two
+        // members' bottoms, the framing's bottom with no member within reach, the structure where
+        // no member is built over the level.
         "rodTops": {
             "onMember": planned.rods_on_member,
             "besideMember": planned.rods_beside_member,
             "onStructure": planned.rods_on_structure,
             "trapezesMoved": planned.trapezes_moved,
             "rodsSlid": planned.rods_slid,
+            "onBridge": planned.rods_on_bridge,
             "stretchesInFraming": planned.stretches_in_framing,
             "framingOverLevels": framing_over,
             "offMemberSample": off_member,
@@ -3791,10 +3790,12 @@ fn structure_top(
     l: &cadaddy_walk3d::Level,
     heights: &super::super::ceilheight::Rule,
 ) -> Option<(f64, &'static str)> {
-    if let Some((s, _)) = super::super::ceilheight::structure_over(sp, &l.name, heights) {
-        if s.is_finite() && s > l.elevation_ft && s <= l.elevation_ft + l.height_ft {
-            return Some((s, "the documented framing over it"));
-        }
+    if let Some((s, _)) = super::super::ceilheight::structure_over(sp, &l.name, heights)
+        && s.is_finite()
+        && s > l.elevation_ft
+        && s <= l.elevation_ft + l.height_ft
+    {
+        return Some((s, "the documented framing over it"));
     }
     if let Some(s) = assembly_under(floors, sp, l) {
         return Some((s, "the floor assembly over it"));
@@ -5089,8 +5090,9 @@ mod tests {
     fn a_drop_into_a_knockout_never_stands_in_a_framing_member() {
         // Q6631: an I-joist (1-3/4" wide, 90 to 110 sheet inches) runs square to the box's long
         // way over one of its knockouts; a run's drop there would go through the joist's depth.
-        let joist_at =
-            |x: f64| FrameCols { by_level: HashMap::from([("l1".to_string(), vec![(Vec2::new(x, -50.0), Vec2::new(x, 50.0), 0.875, 90.0, 110.0, "joist")])]) };
+        let joist_at = |x: f64| FrameCols {
+            by_level: HashMap::from([("l1".to_string(), vec![(Vec2::new(x, -50.0), Vec2::new(x, 50.0), 0.875, 90.0, 110.0, "joist")])]),
+        };
         let r = (1.5 - 0.5) / 2.0;
         let in_joist = |q: Vec3, x: f64| (q.x - x).abs() < 0.875 + r;
         // The column's own test: under the joist's bottom, or beside it, it is clear.

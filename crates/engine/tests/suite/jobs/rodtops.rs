@@ -49,15 +49,14 @@ fn building_of(framed: bool, storeys: i32, on: i32) -> (Session, Value) {
             layer(&mut s, "A-ANNO");
             s.execute("text", &json!({"at": [ox, -60.0], "text": text, "height": 6.0})).unwrap();
         }
-        levels.push(json!({"name": format!("{}", i + 1), "elevation_ft": f64::from(i) * STOREY / 12.0, "height_ft": STOREY / 12.0, "ceiling_ft": 8.5,
+        levels
+            .push(json!({"name": format!("{}", i + 1), "elevation_ft": f64::from(i) * STOREY / 12.0, "height_ft": STOREY / 12.0, "ceiling_ft": 8.5,
             "region": [ox - 100.0, -100, ox + 1000.0, 700]}));
     }
     // Bank A along x (across the joists, which span the plate's short way), bank B along y.
     let ox = f64::from(on) * STEP;
     let level = format!("{}", on + 1);
-    let run = |a: [f64; 2], b: [f64; 2]| {
-        json!({"system": "E-COND", "level": level, "points": [[a[0] + ox, a[1]], [b[0] + ox, b[1]]], "size_in": [1, 0], "bottoms_ft": [8], "size_source": "tag", "height_source": "tag"})
-    };
+    let run = |a: [f64; 2], b: [f64; 2]| json!({"system": "E-COND", "level": level, "points": [[a[0] + ox, a[1]], [b[0] + ox, b[1]]], "size_in": [1, 0], "bottoms_ft": [8], "size_source": "tag", "height_source": "tag"});
     let mut runs = Vec::new();
     for k in 0..3 {
         let d = f64::from(k) * 4.0;
@@ -171,11 +170,7 @@ fn with_no_framing_over_it_a_rod_hangs_from_the_structure() {
 /// Each element of atom kind `p` on `level`: its box.
 fn boxes_on(s: &Session, p: &str, level: &str) -> Vec<([f64; 3], [f64; 3])> {
     let d = s.doc().unwrap();
-    d.model
-        .iter()
-        .filter(|e| part(e, p) && cadaddy_engine::cmd::bspec::made_level(e).as_deref() == Some(level))
-        .filter_map(|e| bbox(e))
-        .collect()
+    d.model.iter().filter(|e| part(e, p) && cadaddy_engine::cmd::bspec::made_level(e).as_deref() == Some(level)).filter_map(|e| bbox(e)).collect()
 }
 
 /// Every rod of `level` tops out at the bottom of a joist of `above` over it.
