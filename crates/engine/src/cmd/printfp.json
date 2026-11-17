@@ -39,6 +39,8 @@
     "duplicate_head_ft": 0.5,
     "max_views": 6,
     "view_reach_ft": 60.0,
-    "source": "company default: up to 64 shop-drawing files of up to 200 pages each, four folders deep; a page is put onto its floor by at least three room numbers it shares with the floor's architectural plan (within 1.5 ft), drawn at a scale between 1/32 in and 1 in to the foot; a page drawing several floors' plans (up to six views) puts each view onto its own floor by its own room numbers, and a head or pipe piece belongs to the view whose room numbers are nearest it, within 60 ft (farther: a detail, legend or title block, not a plan); a head another page draws within 6 in is the same head"
+    "project_levels_up": 3,
+    "max_offered": 8,
+    "source": "company default: up to 64 shop-drawing files of up to 200 pages each, four folders deep; sprinkler shop drawings the job was not given are looked for in the submittals folders of the prints' folder and of up to 3 folders above it (a project folder holding drawings, specifications and submittals side by side), up to 8 offered (Q6739); a page is put onto its floor by at least three room numbers it shares with the floor's architectural plan (within 1.5 ft), drawn at a scale between 1/32 in and 1 in to the foot; a page drawing several floors' plans (up to six views) puts each view onto its own floor by its own room numbers, and a head or pipe piece belongs to the view whose room numbers are nearest it, within 60 ft (farther: a detail, legend or title block, not a plan); a head another page draws within 6 in is the same head"
   }
 }

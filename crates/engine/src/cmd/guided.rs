@@ -460,6 +460,10 @@ pub struct GuidedJob {
     /// Submittal PDFs (or folders of them) whose products go onto the built elements.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub submittals: Vec<String>,
+    /// Sprinkler shop drawings found in the project's folder that an answer took (Q6739): read
+    /// for fire protection with the submittals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sprinkler_files: Vec<String>,
     /// Specification section PDFs (or folders of them): what each kind of product must be.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub specs: Vec<String>,
@@ -1339,6 +1343,7 @@ impl GuidedJob {
             checkpoint: None,
             checkpoint_given: false,
             submittals: Vec::new(),
+            sprinkler_files: Vec::new(),
             specs: Vec::new(),
             specs_found: None,
             specs_how: Vec::new(),
@@ -3988,6 +3993,9 @@ fn carry_into(job: &mut GuidedJob, saved: &GuidedJob) {
     // The documents it was given, when not given again.
     if job.submittals.is_empty() {
         job.submittals.clone_from(&saved.submittals);
+    }
+    if job.sprinkler_files.is_empty() {
+        job.sprinkler_files.clone_from(&saved.sprinkler_files);
     }
     if job.specs.is_empty() && !job.specs_declined {
         job.specs.clone_from(&saved.specs);
@@ -7764,7 +7772,7 @@ fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     let fp = {
         let stored = super::bspec::current(s, "mep_read").ok().filter(|(_, stored)| *stored).map(|(sp, _)| sp);
         let ceiling = super::printfp::ceiling_lookup(stored.as_ref());
-        super::printfp::read(s.doc()?, &refs, upf, &job.submittals, &job.pdfs_path, &ceiling)
+        super::printfp::read(s.doc()?, &refs, upf, &fp_submittals(job), &job.pdfs_path, &ceiling)
     };
     read_sheets.extend(fp.source_names());
     let mut mep = read.mep.clone();
@@ -7843,7 +7851,14 @@ fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             fp.sources.iter().filter(|x| x.kind == "shop_drawing").count()
         ));
     }
-    fire_protection_findings(job, &fp);
+    // A sprinklered building with no FP source (Q6739): the input it needs, and the sprinkler shop
+    // drawings in the project's folder the job wasn't given, offered.
+    let (said, offered) = if fp.missing() {
+        (sprinklers_said(job), super::printfp::offered_shop_drawings(&job.pdfs_path, &fp.files))
+    } else {
+        (SprinklersSaid::Unknown, Vec::new())
+    };
+    fire_protection_findings(job, &fp, &said, &offered);
 
     // Per-trade summary question: present the summary and ask if anything was missed.
     if duct_runs + pipe_runs + cond.circuits.len() + cond.mep.runs.len() + fp.heads() > 0 {
@@ -7929,6 +7944,13 @@ fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     out["fittings"] = json!(0);
     out["conduit"] = cond.to_json();
     out["fire_protection"] = fp.to_json();
+    if fp.missing() {
+        out["fire_protection"]["sprinklers"] = said.to_json();
+        out["fire_protection"]["offered"] = json!(offered);
+        if let Some(m) = said.missing_input(&offered) {
+            out["fire_protection"]["missing_input"] = m;
+        }
+    }
     out["trade_summary"] = json!(trade_summary);
     // The requirements a device's own reading can meet, before the build (Q6619).
     out["requirements"] = super::requirements::documents_pass(&job.devices);
@@ -7989,7 +8011,7 @@ fn documents_step(s: &mut Session, job: &GuidedJob, result: &mut Value) {
     // The fire protection shop drawings among the submittals: the sprinkler design's own pages.
     let mut shop = 0usize;
     if let Some(read_pdf) = super::file::io().and_then(|h| h.read_pdf) {
-        for f in super::printfp::shop_drawing_files(&job.submittals, &job.pdfs_path) {
+        for f in super::printfp::shop_drawing_files(&fp_submittals(job), &job.pdfs_path) {
             if shop >= ra.max_shop_drawing_pages {
                 break;
             }
@@ -8028,30 +8050,181 @@ fn documents_step(s: &mut Session, job: &GuidedJob, result: &mut Value) {
     result["documents"] = v;
 }
 
+/// The files read for fire protection: the submittals and the sprinkler shop drawings an answer
+/// took from the project's folder (Q6739).
+fn fp_submittals(job: &GuidedJob) -> Vec<String> {
+    let mut v = job.submittals.clone();
+    v.extend(job.sprinkler_files.iter().filter(|f| !job.submittals.contains(f)).cloned());
+    v
+}
+
+/// What the documents say of the building's sprinklers (Q6739).
+enum SprinklersSaid {
+    /// Sprinklers required: by what (the code sheet's text, else the specification's section),
+    /// and the code sheet's note that they are a deferred submittal.
+    Required {
+        by: String,
+        deferred: Option<String>,
+    },
+    /// The code sheet says the building is not sprinklered.
+    NotSprinklered {
+        by: String,
+    },
+    Unknown,
+}
+
+/// The question that offers the sprinkler shop drawings found in the project's folder.
+const SPRINKLER_OFFER_QUESTION: &str = "Sprinkler shop drawings found in the project folder";
+const READ_OFFERED: &str = "Read them for the sprinklers";
+const LEAVE_FP_OUT: &str = "Leave fire protection out";
+
+impl SprinklersSaid {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Required { by, deferred } => json!({"required": true, "by": by, "deferred_submittal": deferred}),
+            Self::NotSprinklered { by } => json!({"required": false, "by": by}),
+            Self::Unknown => json!({"required": Value::Null, "by": "neither the code sheet nor the specification says"}),
+        }
+    }
+
+    /// The input the job is missing when sprinklers are required and nothing draws them.
+    fn missing_input(&self, offered: &[String]) -> Option<Value> {
+        let Self::Required { by, deferred } = self else { return None };
+        Some(json!({
+            "input": "sprinkler shop drawings",
+            "trade": "fire protection",
+            "required_by": by,
+            "deferred_submittal": deferred,
+            "offered": offered,
+        }))
+    }
+}
+
+/// Whether the documents require sprinklers (Q6739): the code-analysis sheet's word for it (the
+/// general sheets', else the architectural ones'), else a sprinkler section among the job's
+/// specifications.
+fn sprinklers_said(job: &GuidedJob) -> SprinklersSaid {
+    if let Some((number, words)) = code_sheet(job) {
+        match super::valueeng::sprinklered(&words) {
+            Some((false, text, _)) => return SprinklersSaid::NotSprinklered { by: format!("{number}: {text}") },
+            Some((true, text, standard)) => {
+                let by = match standard.filter(|st| !text.to_ascii_uppercase().contains(st.as_str())) {
+                    Some(st) => format!("{number}: {text} ({st})"),
+                    None => format!("{number}: {text}"),
+                };
+                let deferred = super::printfp::deferred_note(&words).map(|d| format!("{number}: {d}"));
+                return SprinklersSaid::Required { by, deferred };
+            }
+            None => {}
+        }
+    }
+    match super::printfp::spec_names_sprinklers(&job_specs(job)) {
+        Some(section) => SprinklersSaid::Required { by: format!("specification section {section}"), deferred: None },
+        None => SprinklersSaid::Unknown,
+    }
+}
+
 /// What the fire protection read leaves to say (Q6497): no source at all (the trade is missing,
-/// not silently empty), shop-drawing pages no floor plan could take, and head tables the heads
-/// counted on their page don't agree with.
-fn fire_protection_findings(job: &mut GuidedJob, fp: &super::printfp::FpRead) {
+/// not silently empty: for a sprinklered building the input it needs, Q6739), shop-drawing pages
+/// no floor plan could take, and head tables the heads counted on their page don't agree with.
+/// The sprinkler shop drawings found in the project's folder and not given are offered.
+fn fire_protection_findings(job: &mut GuidedJob, fp: &super::printfp::FpRead, said: &SprinklersSaid, offered: &[String]) {
     if fp.missing() {
         let looked = if fp.files.is_empty() {
             "no submittal file named for fire protection was given or found beside the prints".to_string()
         } else {
             format!("{} fire protection submittal file(s) were read and none holds a sprinkler plan page", fp.files.len())
         };
-        job.add_finding(
-            StageName::MepRead,
-            "No fire protection in the documents: no sprinkler heads or pipe are modelled",
-            &format!(
-                "the set has no fire protection (FP) plan and {looked}; a sprinklered building's fire protection is often a deferred submittal drawn only on the sprinkler shop drawings"
-            ),
-            2,
-            vec![
-                "Give the sprinkler shop drawings (job.start {submittals: [file or folder]})".into(),
-                "Or confirm the building is not sprinklered".into(),
-            ],
-            None,
-            false,
-        );
+        let others = if fp.other_trade_pages.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} page(s) naming fire protection are another trade's sheets and were not read as sprinkler plans ({})",
+                fp.other_trade_pages.len(),
+                fp.other_trade_pages.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            )
+        };
+        let name = |f: &String| std::path::Path::new(f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
+        let mut actions = vec!["Give the sprinkler shop drawings (job.start {submittals: [file or folder]})".to_string()];
+        if !offered.is_empty() {
+            actions.push(format!(
+                "Read the sprinkler shop drawings found in the project folder: {}",
+                offered.iter().map(name).collect::<Vec<_>>().join("; ")
+            ));
+        }
+        match said {
+            SprinklersSaid::Required { by, deferred } => {
+                let deferred = deferred.as_ref().map(|d| format!(" and a deferred submittal ({d})")).unwrap_or_default();
+                job.add_finding(
+                    StageName::MepRead,
+                    "Sprinkler shop drawings needed: the building is sprinklered and no fire protection drawing was given, so no sprinkler heads or pipe are modelled",
+                    &format!(
+                        "the documents require sprinklers ({by}){deferred}; the set has no fire protection (FP) plan and {looked}{others}. No head or pipe is built from another trade's drawings"
+                    ),
+                    3,
+                    actions,
+                    None,
+                    false,
+                );
+            }
+            SprinklersSaid::NotSprinklered { by } => {
+                job.add_finding(
+                    StageName::MepRead,
+                    "No fire protection modelled: the code sheet says the building is not sprinklered",
+                    &format!("{by}; the set has no fire protection (FP) plan and {looked}{others}"),
+                    1,
+                    Vec::new(),
+                    None,
+                    false,
+                );
+            }
+            SprinklersSaid::Unknown => {
+                actions.push("Or confirm the building is not sprinklered".into());
+                job.add_finding(
+                    StageName::MepRead,
+                    "No fire protection in the documents: no sprinkler heads or pipe are modelled",
+                    &format!(
+                        "the set has no fire protection (FP) plan and {looked}{others}; a sprinklered building's fire protection is often a deferred submittal drawn only on the sprinkler shop drawings"
+                    ),
+                    2,
+                    actions,
+                    None,
+                    false,
+                );
+            }
+        }
+        // The files the project's folder holds, offered: read only when the answer says so.
+        if !offered.is_empty() && !matches!(said, SprinklersSaid::NotSprinklered { .. }) {
+            let qid = job.next_qid(StageName::MepRead);
+            let q = Question {
+                id: qid,
+                stage: StageName::MepRead,
+                question: format!(
+                    "{SPRINKLER_OFFER_QUESTION} and not given to the job: {} — read them for the sprinkler heads and pipe?",
+                    offered.iter().map(name).collect::<Vec<_>>().join("; ")
+                ),
+                why: "no fire protection plan or sprinkler shop drawing was given; these files name fire protection".into(),
+                choices: vec![READ_OFFERED.into(), LEAVE_FP_OUT.into()],
+                evidence: Some(QuestionEvidence {
+                    crop_png_path: None,
+                    sheet: None,
+                    at: None,
+                    values: Some(json!({"offered": offered})),
+                    handles: Vec::new(),
+                    tiled_crops: None,
+                    leftovers: Vec::new(),
+                }),
+                default: Some(LEAVE_FP_OUT.into()),
+                answer_schema: None,
+                answer: None,
+                answered_by: None,
+                answered_at: None,
+                kind: QuestionKind::Completeness,
+            };
+            if let Some(st) = job.stage_mut(StageName::MepRead) {
+                st.questions.push(q);
+            }
+        }
     }
     if !fp.unplaced.is_empty() {
         let pages: Vec<String> = fp.unplaced.iter().take(20).map(|(p, why)| format!("{p}: {why}")).collect();
@@ -36205,6 +36378,38 @@ fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::Result<(Opti
         }
         return Ok((Some(StageName::Levels), effect));
     }
+    // The sprinkler shop drawings the project's folder holds (Q6739): read when the answer says
+    // so (the offered files, or a file or folder named), fire protection read again.
+    if q.stage == StageName::MepRead && q.question.starts_with(SPRINKLER_OFFER_QUESTION) {
+        if text.eq_ignore_ascii_case(LEAVE_FP_OUT) {
+            return Ok((None, "fire protection left out: the sprinkler shop drawings are still needed".into()));
+        }
+        let files: Vec<String> = if text.eq_ignore_ascii_case(READ_OFFERED) {
+            q.evidence
+                .as_ref()
+                .and_then(|e| e.values.as_ref())
+                .and_then(|v| v.get("offered"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        } else if !text.is_empty() && std::path::Path::new(text).exists() {
+            vec![text.to_string()]
+        } else {
+            Vec::new()
+        };
+        if files.is_empty() {
+            return unread(&format!("answer \"{READ_OFFERED}\", a file or folder of sprinkler shop drawings, or \"{LEAVE_FP_OUT}\""));
+        }
+        for f in &files {
+            if !job.sprinkler_files.contains(f) {
+                job.sprinkler_files.push(f.clone());
+            }
+        }
+        return Ok((Some(StageName::MepRead), format!("fire protection read again with the sprinkler shop drawings {}", files.join("; "))));
+    }
     // The project manual's path, or "none" (Q6168).
     if q.stage == StageName::Classify && q.question.starts_with(NO_SPEC_QUESTION) {
         if text.eq_ignore_ascii_case("none") {
@@ -37984,6 +38189,23 @@ fn job_warnings(job: &GuidedJob, stats: Option<&ModelStats>) -> Vec<Value> {
         w.push(json!({"warning": "plan scale differs from the set", "detail": format!("{} plan sheet(s): {}", off.len(), off_set_scale_list(&off))}));
     }
 
+    // Inputs a sprinklered building needs that the job wasn't given (Q6739).
+    for m in missing_inputs(job) {
+        let offered: Vec<&str> = m["offered"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let found = if offered.is_empty() { String::new() } else { format!("; found in the project folder, not given: {}", offered.join("; ")) };
+        let deferred = m["deferred_submittal"].as_str().map(|d| format!(", a deferred submittal ({d})")).unwrap_or_default();
+        w.push(json!({
+            "warning": "missing input",
+            "input": m["input"],
+            "detail": format!(
+                "{} needed: the documents require sprinklers ({}){deferred}, and no {} plan or shop drawing was given, so none is modelled{found}",
+                m["input"].as_str().unwrap_or(""),
+                m["required_by"].as_str().unwrap_or(""),
+                m["trade"].as_str().unwrap_or(""),
+            ),
+        }));
+    }
+
     // Auto-guard rejections (Q6021).
     let rejected: Vec<String> = job
         .stages
@@ -38019,6 +38241,18 @@ fn job_warnings(job: &GuidedJob, stats: Option<&ModelStats>) -> Vec<Value> {
         }
     }
     w
+}
+
+/// The inputs the job needs and wasn't given (Q6739): a sprinklered building's sprinkler shop
+/// drawings when no fire protection plan or shop drawing was read.
+fn missing_inputs(job: &GuidedJob) -> Vec<Value> {
+    job.stage(StageName::MepRead)
+        .and_then(|st| st.result.as_ref())
+        .and_then(|r| r.pointer("/fire_protection/missing_input"))
+        .filter(|v| v.is_object())
+        .cloned()
+        .into_iter()
+        .collect()
 }
 
 /// What the job found to ask before building (Q6619): the open RFIs of the model it built by the
@@ -38153,6 +38387,7 @@ fn cmd_report(s: &mut Session, _p: &Value) -> Result<Value> {
         "done": job.is_done(),
         "status": status,
         "warnings": warnings,
+        "missing_inputs": missing_inputs(&job),
         "progress": job.progress(),
         "stages": stages_summary,
         "totals": {
@@ -38826,7 +39061,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{} → {rules: [{key, value, from_question, stage, auto_applied}], count, word_lists: {file, lists, added: {list: [word]}, unknown: [list], problems, missing: [list]}} (word_lists: the readers' word lists (wordrules.json) with the words this job adds through `words:<list>` project rules)")
             .noundo(),
         CommandSpec::new("job.report", "Job Report", cmd_report)
-            .params("{} → {job_id, goal, done, progress, stages, totals, rules_learned, audit_entries, inventory: the print inventory's coverage once the BIM build took it — {coverage: {marks, classified, classified_pct, object_marks, objects, objects_built, built_pct, unexplained}, by_trade, by_sheet, sheets_not_read} (bim.inventory lists the marks)}")
+            .params("{} → {job_id, goal, done, progress, stages, totals, warnings, missing_inputs: the inputs the documents call for and the job wasn't given — [{input (sprinkler shop drawings), trade, required_by (the code sheet's text or the specification section), deferred_submittal, offered (such files found in the project folder, not read unasked)}], rules_learned, audit_entries, inventory: the print inventory's coverage once the BIM build took it — {coverage: {marks, classified, classified_pct, object_marks, objects, objects_built, built_pct, unexplained}, by_trade, by_sheet, sheets_not_read} (bim.inventory lists the marks)}")
             .noundo(),
         CommandSpec::new("job.worklist", "Job Worklist", cmd_worklist)
             .params("{status?: \"pending\"|\"resolved\"|\"info\", stage?: name} → {items, total, pending, resolved}")
