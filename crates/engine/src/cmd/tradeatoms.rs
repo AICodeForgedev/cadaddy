@@ -781,7 +781,14 @@ const MAX_MEMBERS: usize = 400_000;
 /// pieces are made.
 pub(crate) fn framing_members(d: &Drawing, sp: &BuildingSpec) -> Vec<Member> {
     let rules = Rules::of(d, sp);
-    let ctx = Ctx { upf: upf_of(sp), rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default(), ceilings: Vec::new() };
+    let ctx = Ctx {
+        upf: upf_of(sp),
+        rooms: Vec::new(),
+        devices: Vec::new(),
+        in_wall: InWallIndex::default(),
+        units: InWallIndex::default(),
+        ceilings: Vec::new(),
+    };
     let mut batch = Batch::default();
     floors::lay_out(d, sp, &rules, &ctx, &mut batch, &|t: &str| t == "framing");
     let mut out = Vec::new();
@@ -1111,11 +1118,7 @@ impl Ctx {
     /// The underside of the lowest ceiling or soffit of a level over a plan point, if one is
     /// over it.
     pub(crate) fn ceiling_at(&self, level: &str, p: Vec2) -> Option<f64> {
-        self.ceilings
-            .iter()
-            .filter(|c| c.covers(p) && c.level.eq_ignore_ascii_case(level))
-            .map(|c| c.z)
-            .reduce(f64::min)
+        self.ceilings.iter().filter(|c| c.covers(p) && c.level.eq_ignore_ascii_case(level)).map(|c| c.z).reduce(f64::min)
     }
 
     /// A room's label: its name and number.
