@@ -375,6 +375,9 @@
     "roof_support_item": "Rooftop support base",
     "roof_supports_per_trapeze": 2,
     "roof_support_block_in": 8.0,
-    "roof_support_source": "trade practice: on a roof, or over any level with nothing built over it, there is no structure to hang a rod from and the roofing is not pierced: raceway rests on non-penetrating rooftop supports set loose on the roof surface, two bases under the strut of raceways run side by side and one base under each strap of a raceway run alone, at the raceway's own support spacing (NEC 358.30, 344.30, 342.30, 352.30, 362.30; NEC 300.11(A)); alternative: strapping to a parapet or wall the raceway runs along, or a flashed support curb"
+    "roof_support_source": "trade practice: on a roof, or over any level with nothing built over it, there is no structure to hang a rod from and the roofing is not pierced: raceway rests on non-penetrating rooftop supports set loose on the roof surface, two bases under the strut of raceways run side by side and one base under each strap of a raceway run alone, at the raceway's own support spacing (NEC 358.30, 344.30, 342.30, 352.30, 362.30; NEC 300.11(A)); alternative: strapping to a parapet or wall the raceway runs along, or a flashed support curb",
+    "rod_member_reach_in": 24.0,
+    "member_anchor_item": "Rod hanger for framing member",
+    "member_source": "trade practice: over a framed floor or roof a trapeze rod hangs from the framing members, never from the deck or topping between them and never ending inside their depth: its top at the bottom of a joist (its bottom flange) or a truss's bottom chord over it, fixed by a rod hanger made for the member (a side-mount or bottom-flange hanger by what it is); the trapeze is set under a member running along its strut, or a rod moved along its strut to a member crossing it, the strut lengthened up to 2 ft to reach one; the supports stay at their code spacing (NEC 300.11(A); the raceway articles' securing rules: NEC 358.30, 344.30, 342.30, 352.30, 362.30); alternative: a strut fastened across the bottoms of two members with the rod hung from it"
   }
 }
