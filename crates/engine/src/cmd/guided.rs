@@ -4052,6 +4052,10 @@ struct DeviceCensus {
     fates: Vec<(u64, super::inventory::MarkFate)>,
 }
 
+/// Two air devices of one level closer than this (feet) are one device read twice (the plans'
+/// reading and the reading by the air device schedule's marks, Q6698).
+const AIR_DEVICE_SAME_FT: f64 = 2.0;
+
 /// An unlisted tag printed by fewer symbols than this is stray lettering, not a question.
 const MIN_REPEATED_TAG: usize = 3;
 /// Most crops drawn for unlisted tags.
@@ -4220,11 +4224,24 @@ fn device_census(
         sheet_numbers.extend(device_types::sheet_number_forms(n));
     }
     let mut legends = Vec::with_capacity(groups);
-    for t in &texts {
+    for (g, t) in texts.iter().enumerate() {
         if let Some(id) = sheet_facts::identify_sheet(t) {
             sheet_numbers.extend(device_types::sheet_number_forms(&id.number));
         }
-        let l = device_types::read_legend(t);
+        // A title block's lettering (the designer's copyright line, the project's name) is no
+        // legend's row (Q6683).
+        let number = spans.get(g).map_or("", |sp| sp.sheet.split('/').next().unwrap_or(&sp.sheet)).trim();
+        let blocks: Vec<[f64; 4]> =
+            job.sheet_regions.iter().filter(|r| r.number.eq_ignore_ascii_case(number)).filter_map(|r| r.title_block).collect();
+        let l = if blocks.is_empty() {
+            device_types::read_legend(t)
+        } else {
+            let inside = |p: cadaddy_geom::Vec2, b: &[f64; 4]| {
+                p.x >= b[0].min(b[2]) && p.x <= b[0].max(b[2]) && p.y >= b[1].min(b[3]) && p.y <= b[1].max(b[3])
+            };
+            let kept: Vec<TextItem> = t.iter().filter(|x| !blocks.iter().any(|b| inside(x.at, b))).cloned().collect();
+            device_types::read_legend(&kept)
+        };
         c.legend_tables += l.regions.len();
         c.legend_types.extend(l.types.iter().cloned());
         legends.push(l);
@@ -4290,6 +4307,27 @@ fn device_census(
             *k = keys;
         }
     }
+    // A sheet of a trade that draws no devices (architectural, structural, general) letters its
+    // doors, wall types, sections and details with the marks a device uses: its legends' rows
+    // type no device mark, anywhere, unless the row names a device or its table a device trade
+    // (Q6683). Their symbols are still samples.
+    for (g, l) in legends.iter_mut().enumerate() {
+        let sheet = spans.get(g).map_or("", |sp| sp.sheet.as_str());
+        if !sheet.is_empty() && !draws_devices(&sheet_discipline(job, sheet)) {
+            device_rows_only(l);
+        }
+    }
+    let unloaded: Vec<(String, Legend)> = unloaded
+        .iter()
+        .map(|(sheet, l)| {
+            let mut l = l.clone();
+            if !draws_devices(&sheet_discipline(job, sheet)) {
+                device_rows_only(&mut l);
+            }
+            (sheet.clone(), l)
+        })
+        .collect();
+    let unloaded = unloaded.as_slice();
     c.legend_types = legends.iter().flat_map(|l| l.types.iter().cloned()).collect();
     // The legends that speak for a sheet besides its own: on an electrical sheet every device
     // legend of the set (its legend sheet, the reflected ceiling plans' fixture legends); on
@@ -4334,7 +4372,11 @@ fn device_census(
                 .iter()
                 .map(|(k, v)| (k.trim().to_ascii_uppercase(), device_types::LegendRow { table: table.clone(), description: v.clone() }))
                 .collect();
-            (sheet, Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
+            let mut l = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows };
+            if !draws_devices(&sheet_discipline(job, &sheet)) {
+                device_rows_only(&mut l);
+            }
+            (sheet, l)
         })
         .collect();
     for (_, l) in unloaded.iter().chain(answered.iter()) {
@@ -4495,7 +4537,14 @@ fn device_census(
         // (an electrical site plan's does); another trade's sheet any legend of its own.
         let site_g = site.get(g).copied().unwrap_or(false);
         let keys = keyed.get(g);
-        let own_devices = if site_g { device_legend(legend) } else { !legend.regions.is_empty() };
+        // Another trade's sheet: a legend of its own that lists devices (Q6683).
+        let own_devices = if site_g {
+            device_legend(legend)
+        } else if device_trade(&sheet_of_g) {
+            !legend.regions.is_empty()
+        } else {
+            !legend.types.is_empty()
+        };
         if (site_g || !device_trade(&sheet_of_g)) && !fire_alarm_g && !own_devices {
             let why = if site_g { SITE_MARK_WHY } else { "on another trade's sheet (no device legend of its own)" };
             *c.not_device.entry(why).or_default() += syms.len();
@@ -8436,12 +8485,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             // (Its floor plan where one is titled so, not its finish or furniture plan.)
             let arch: Vec<&SheetRegion> =
                 job.sheet_regions.iter().filter(|r| r.kind == "plan" && r.not_built.is_empty() && r.discipline.eq_ignore_ascii_case("A")).collect();
-            // Each plan with whether it is titled as a floor plan and how many levels it draws.
-            let arch_plans: Vec<(String, [f64; 4], bool, usize)> = floor_plans_first(job, arch)
+            // Each plan with its place among its level's plans (titled as a floor plan, plainly,
+            // how many levels it draws): the one the draft read is the one built (Q6676).
+            let arch_plans: Vec<(String, [f64; 4], bool, bool, usize)> = floor_plans_first(job, arch)
                 .into_iter()
                 .map(|r| {
-                    let floor = cadaddy_mepfix::sheet_reader::names_floor_plan(&region_title(job, r));
-                    (r.level.clone(), r.plan_rect(), floor, r.all_levels().len().max(1))
+                    let (rect, floor, plain, levels) = plan_rank(job, r);
+                    (r.level.clone(), rect, floor, plain, levels)
                 })
                 .collect();
             if !arch_plans.is_empty()
@@ -8454,8 +8504,8 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 };
                 for level in &mut sp.levels {
                     let want = key(&level.name);
-                    let rects: Vec<([f64; 4], bool, usize)> =
-                        arch_plans.iter().filter(|(l, _, _, _)| !l.is_empty() && key(l) == want).map(|x| (x.1, x.2, x.3)).collect();
+                    let rects: Vec<([f64; 4], bool, bool, usize)> =
+                        arch_plans.iter().filter(|(l, ..)| !l.is_empty() && key(l) == want).map(|x| (x.1, x.2, x.3, x.4)).collect();
                     if let Some(r) = level_plan_rect(rects) {
                         progress_line(&format!("  level {}: region from its architectural plan {:?}", level.name, r.map(|v| v.round())));
                         level.region = Some(r);
@@ -8945,6 +8995,58 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                     ));
                     sp.mep.air_device_schedule = std::mem::take(&mut found.air_devices);
                 }
+                // The air devices the plans tag with the schedule's own marks (Q6698): a mark is
+                // an air device's by the schedule that lists it, whatever its letters (`S1`,
+                // `R1`), so each symbol a mechanical plan tags with one is that device, put onto
+                // its level's plan as the rest of its sheet was. One the plans' reading has
+                // already (the same place) is kept, given its mark if it had none.
+                if !sp.mep.air_device_schedule.is_empty() {
+                    let marks: Vec<String> = sp.mep.air_device_schedule.iter().map(|t| t.tag.clone()).collect();
+                    let bottom = sp.mep.band_bottom_ft("terminal").unwrap_or(8.5);
+                    let read = super::printmep::marked_air_devices(s.doc()?, &job_sheet_refs(job), job_units_per_foot(s), &marks, bottom);
+                    let upf_t = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+                    let (mut added, mut had, mut tagged, mut unplaced) = (0usize, 0usize, 0usize, 0usize);
+                    let mut by_mark: BTreeMap<String, usize> = BTreeMap::new();
+                    for mut t in read {
+                        let Some(m) = sim(t.at, &t.level) else {
+                            unplaced += 1;
+                            continue;
+                        };
+                        t.at = m.apply(t.at);
+                        let key = cadaddy_mepfix::duct_reader::mark_key(&t.tag);
+                        let reach = AIR_DEVICE_SAME_FT * upf_t;
+                        let same = sp.mep.terminals.iter_mut().find(|o| {
+                            o.level == t.level && (o.at[0] - t.at[0]).hypot(o.at[1] - t.at[1]) <= reach && !o.terminal_kind.starts_with("sprinkler")
+                        });
+                        if let Some(o) = same {
+                            had += 1;
+                            if o.tag.trim().is_empty() {
+                                o.tag.clone_from(&t.tag);
+                                o.cfm = o.cfm.or(t.cfm);
+                                tagged += 1;
+                            }
+                            continue;
+                        }
+                        if let Some((kind, sys)) = sp
+                            .mep
+                            .air_device_schedule
+                            .iter()
+                            .find(|r| cadaddy_mepfix::duct_reader::mark_key(&r.tag) == key)
+                            .and_then(super::printmep::air_device_duty)
+                        {
+                            t.terminal_kind = kind.to_string();
+                            t.system = sys.to_string();
+                        }
+                        *by_mark.entry(t.tag.trim().to_ascii_uppercase()).or_default() += 1;
+                        sp.mep.terminals.push(t);
+                        added += 1;
+                    }
+                    if added + had + unplaced > 0 {
+                        progress_line(&format!(
+                            "  air devices the plans tag with the air device schedule's marks: {added} added {by_mark:?}, {had} read already ({tagged} given their mark), {unplaced} on sheets not placeable"
+                        ));
+                    }
+                }
                 let read_n = found.candidates.len();
                 found.choose(|e| match sim(e.min, &e.level) {
                     Some(m) => {
@@ -9273,12 +9375,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             .take(80)
             .collect();
         progress_line(&format!(
-            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived) by kind {kinds:?}; copies of devices read already {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
+            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived; {} typed by a luminaire schedule's mark printed by them) by kind {kinds:?}; copies of devices read already {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
             found.entries,
             found.calibrated,
             found.sheets,
             if found.timed_out { " (time or sheet limit reached: the rest not searched)" } else { "" },
             found.added.len(),
+            found.by_schedule_mark,
             found.read_already,
             found.uncued,
             found.known_not_devices,
@@ -14562,6 +14665,9 @@ struct PlanSymbols {
     known_not_devices: usize,
     /// Copies of power or fire alarm drawings on a low-voltage plan: its background, not devices.
     other_trade: usize,
+    /// Copies of a shared-library drawing with a luminaire schedule's mark printed by them:
+    /// luminaires of that type, whatever the library calls the drawing (Q6701).
+    by_schedule_mark: usize,
     zero_rows: Vec<String>,
     asked: usize,
     calibrated: usize,
@@ -14602,6 +14708,159 @@ fn read_mark_for<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: 
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, m)| m)
 }
+
+/// A luminaire type a mark printed on a plan names: its kind (`luminaire`, `wall luminaire`) and
+/// the document that lists it.
+struct ScheduledMark {
+    kind: &'static str,
+    source: String,
+}
+
+/// The luminaire types the set lists, by mark (upper case) (Q6701): its fixture schedules' rows
+/// (on `pages`, the sheets its legends may be on) and its lighting submittals' types.
+fn scheduled_luminaire_marks(pages: &[(String, cadaddy_doc::Drawing)], job: &GuidedJob) -> BTreeMap<String, ScheduledMark> {
+    let (types, _) = fixture_schedule(pages, &|_| true, &plan_device_tags(job));
+    let wall = |m: &str| job.wall_luminaire_types.iter().any(|w| w.trim().eq_ignore_ascii_case(m));
+    let kind_of = |m: &str| if wall(m) { "wall luminaire" } else { "luminaire" };
+    let mut out: BTreeMap<String, ScheduledMark> = types
+        .iter()
+        .map(|t| t.tag.trim().to_ascii_uppercase())
+        .zip(types.iter().map(|t| format!("{}: {} {}", t.source, t.tag.trim(), t.description.trim()).trim().to_string()))
+        .filter(|(m, _)| !m.is_empty())
+        .map(|(m, source)| (m.clone(), ScheduledMark { kind: kind_of(&m), source }))
+        .collect();
+    for m in job.luminaire_types.iter().chain(&job.wall_luminaire_types).map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty()) {
+        let source = format!("lighting submittal: {m}");
+        out.entry(m.clone()).or_insert(ScheduledMark { kind: kind_of(&m), source });
+    }
+    out
+}
+
+/// The luminaire schedule's mark a symbol's import gave it (Q6701): the `TAG` of the block the
+/// PDF import made of its drawing, the mark printed by it.
+fn tagged_mark_of<'a>(
+    d: &cadaddy_doc::Drawing,
+    handles: &[u64],
+    scheduled: &'a BTreeMap<String, ScheduledMark>,
+) -> Option<(String, &'a ScheduledMark)> {
+    handles.iter().take(MAX_TAGGED_HANDLES).find_map(|h| {
+        let e = d.entity(cadaddy_doc::Handle(*h))?;
+        let cadaddy_doc::EntityKind::Insert(ins) = &e.kind else { return None };
+        ins.attribs.iter().filter(|a| a.tag.eq_ignore_ascii_case("TAG")).find_map(|a| {
+            let mark = a.text.value.trim().to_ascii_uppercase();
+            scheduled.get(&mark).map(|m| (mark, m))
+        })
+    })
+}
+
+/// The marks a sheet's symbol blocks carry as their `TAG` (the PDF import puts the mark printed by
+/// a repeated drawing there, sometimes into a neighbour's block): each a text where it is printed.
+fn tag_texts(d: &cadaddy_doc::Drawing) -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
+    d.model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            cadaddy_doc::EntityKind::Insert(ins) => Some(ins),
+            _ => None,
+        })
+        .flat_map(|ins| ins.attribs.iter().filter(|a| a.tag.eq_ignore_ascii_case("TAG") && !a.invisible))
+        .filter(|a| a.text.height.is_finite() && a.text.height > 0.0 && !a.text.value.trim().is_empty())
+        .take(MAX_SHEET_TEXTS)
+        .map(|a| cadaddy_mepfix::sheet_facts::TextItem {
+            value: a.text.value.trim().to_string(),
+            at: a.text.insert.xy(),
+            height: a.text.height,
+            rotation: a.text.rotation,
+        })
+        .collect()
+}
+
+/// A symbol's objects looked at for its import's tag, at most.
+const MAX_TAGGED_HANDLES: usize = 16;
+
+/// The luminaire schedule's mark each shared-library copy on a sheet is printed with (Q6701), by
+/// its place among `hits`: the mark its own symbol block carries (the import's `TAG`), else a
+/// scheduled mark whose lettering is within a tag's reach of it, one mark to one copy, the
+/// nearest pairs first (heads along a track each have their mark beside them, a neighbour's a
+/// little further off); a copy left with no mark of its own takes the nearest one (a mark
+/// printed once for a pair). An entry known by its lettering (a switch's `S`) is what its
+/// lettering says, and the set's own legend drawings are what their rows say: neither looks.
+fn library_copy_marks<'a>(
+    d: &cadaddy_doc::Drawing,
+    hits: &[super::symtable::Hit],
+    entries: &[super::symtable::Entry],
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    sheet: &cadaddy_doc::Drawing,
+    scheduled: &'a BTreeMap<String, ScheduledMark>,
+) -> BTreeMap<usize, (String, &'a ScheduledMark)> {
+    let mut out: BTreeMap<usize, (String, &'a ScheduledMark)> = BTreeMap::new();
+    if scheduled.is_empty() {
+        return out;
+    }
+    let eligible: Vec<usize> = (0..hits.len())
+        .filter(|i| {
+            hits.get(*i)
+                .and_then(|h| entries.get(h.entry))
+                .is_some_and(|e| e.status() == "derived" && e.kind != "not_device" && e.letters.is_empty() && !e.strokes.is_empty())
+        })
+        .collect();
+    let mut open: Vec<usize> = Vec::new();
+    for i in eligible {
+        match hits.get(i).and_then(|h| tagged_mark_of(d, &h.handles, scheduled)) {
+            Some(m) => {
+                out.insert(i, m);
+            }
+            None => open.push(i),
+        }
+    }
+    if open.is_empty() {
+        return out;
+    }
+    // The scheduled marks printed on the sheet: its lettering and its symbol blocks' tags.
+    let tags = tag_texts(sheet);
+    let marks: Vec<(String, (cadaddy_geom::Vec2, cadaddy_geom::Vec2), f64)> = texts
+        .iter()
+        .chain(&tags)
+        .take(MAX_SHEET_TEXTS)
+        .filter_map(|t| {
+            let mark = t.value.trim().to_ascii_uppercase();
+            scheduled.contains_key(&mark).then(|| (mark, text_box(t), t.height))
+        })
+        .collect();
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for &i in &open {
+        let Some(h) = hits.get(i) else { continue };
+        for (j, (_, b, height)) in marks.iter().enumerate() {
+            let gap = box_gap((h.at, h.at), *b);
+            if gap.is_finite() && gap <= super::symtable::TAG_REACH * h.size.max(1e-9).max(*height) && pairs.len() < MAX_MARK_PAIRS {
+                pairs.push((gap, i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut used: BTreeSet<usize> = BTreeSet::new();
+    let take = |i: usize, j: usize, out: &mut BTreeMap<usize, (String, &'a ScheduledMark)>| {
+        if let Some((mark, _, _)) = marks.get(j)
+            && let Some(m) = scheduled.get(mark)
+        {
+            out.insert(i, (mark.clone(), m));
+        }
+    };
+    for &(_, i, j) in &pairs {
+        if !out.contains_key(&i) && used.insert(j) {
+            take(i, j, &mut out);
+        }
+    }
+    // No mark of its own left: the nearest (pairs are nearest first).
+    for &(_, i, j) in &pairs {
+        if !out.contains_key(&i) {
+            take(i, j, &mut out);
+        }
+    }
+    out
+}
+
+/// Copy-and-mark pairs within reach weighed on one sheet, at most.
+const MAX_MARK_PAIRS: usize = 200_000;
 
 /// Plan sheets searched for the symbol table's drawings, at most, and for how long (the rest are
 /// said); questions about drawings nothing explains, at most, each repeating this often or more.
@@ -15054,6 +15313,8 @@ fn plan_symbols(
     }
     out.entries = table.entries.len();
     super::symtable::keep(s.doc_mut()?, &table).map_err(|e| bad("bim_build", format!("symbol table: {e}")))?;
+    // The luminaire types the set's fixture schedules and lighting submittals list, by mark.
+    let scheduled = scheduled_luminaire_marks(pages, job);
     // The plans.
     let d = s.doc()?;
     let disciplines = super::symtable::plan_disciplines();
@@ -15147,7 +15408,11 @@ fn plan_symbols(
         let counts = out.report.by_sheet.entry(number.clone()).or_default();
         counts[0] += found.hits.len();
         let mut circuits_taken: BTreeSet<usize> = BTreeSet::new();
-        for hit in &found.hits {
+        // The luminaire schedule's marks printed with the shared library's copies (a low-voltage
+        // plan draws low-voltage devices: a letter by its outlet is the outlet's).
+        let marked =
+            if low_voltage_plan { BTreeMap::new() } else { library_copy_marks(d, &found.hits, &table.entries, &scene.texts, &sub, &scheduled) };
+        for (hit_i, hit) in found.hits.iter().enumerate() {
             let Some(e) = table.entries.get(hit.entry) else { continue };
             *hits_by_entry.entry(hit.entry).or_default() += 1;
             *out.report.by_row.entry(e.id.clone()).or_default().entry(number.clone()).or_default() += 1;
@@ -15175,6 +15440,15 @@ fn plan_symbols(
                 continue;
             }
             read.entry(key.clone()).or_default().push(at);
+            // A shared-library drawing with a luminaire schedule's mark printed by it (Q6701): a
+            // luminaire of that type. The library only says what the drawing looks like; the
+            // printed mark and its schedule row say what it is (a track head drawn like the
+            // library's data outlet is the schedule's track head).
+            let typed = marked.get(&hit_i).cloned();
+            if typed.is_some() {
+                out.by_schedule_mark += 1;
+            }
+            let low_voltage = e.low_voltage && typed.is_none();
             // Its circuit: the nearest circuit label by it no other copy took.
             let circuit = scene
                 .texts
@@ -15182,7 +15456,7 @@ fn plan_symbols(
                 .enumerate()
                 .filter(|(i, t)| {
                     !circuits_taken.contains(i)
-                        && !e.low_voltage
+                        && !low_voltage
                         && t.at.dist(hit.at) <= 3.0 * reach.max(t.height)
                         && cadaddy_mepfix::sheet_facts::is_circuit_label(&t.value)
                         && !sheet_numbers.contains(&t.value.trim().to_ascii_uppercase())
@@ -15193,40 +15467,56 @@ fn plan_symbols(
                 t.value.trim().to_string()
             });
             let level = job.level_at(at).map_or_else(|| sh.level.clone(), |r| r.level.clone());
-            let drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
-            let derived = (e.status() == "derived").then(|| {
+            let mut drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
+            let derived = (e.status() == "derived" && typed.is_none()).then(|| {
                 format!("derived: the shared symbol library's {} drawing found on {number} ({}); no document of this set lists it", e.name, hit.cue)
             });
+            // What it is: the printed mark's type, else the table entry's kind.
+            let (tag, kind, kind_source, ifc, status, shown_as, cue) = match &typed {
+                Some((mark, m)) => {
+                    drawn_as = format!("{drawn_as}, its type by the mark {mark} printed by it");
+                    (
+                        mark.clone(),
+                        m.kind.to_string(),
+                        m.source.clone(),
+                        "IfcLightFixture".to_string(),
+                        "documented",
+                        String::new(),
+                        "a fixture schedule's mark by it",
+                    )
+                }
+                None => (e.kind.to_ascii_uppercase(), e.kind.clone(), e.source.clone(), e.ifc.clone(), e.status(), e.shown_as.clone(), hit.cue),
+            };
             let handle = hit.handles.first().map(|h| cadaddy_doc::Handle(*h).hex()).unwrap_or_default();
             // Its first stroke is the object; the others are strokes of that one symbol.
             for (i, h) in hit.handles.iter().enumerate() {
                 let f = if i == 0 {
-                    MarkFate::object(&e.kind, &format!("a copy of the symbol table's {} ({})", e.name, e.source))
+                    MarkFate::object(&kind, &format!("a copy of the symbol table's {} ({})", e.name, e.source))
                 } else {
-                    MarkFate::duplicate(&e.kind, &handle, &format!("a stroke of the symbol {handle} draws (the symbol table's {})", e.name))
+                    MarkFate::duplicate(&kind, &handle, &format!("a stroke of the symbol {handle} draws (the symbol table's {})", e.name))
                 };
                 fate(job, &cadaddy_doc::Handle(*h).hex(), f);
             }
             out.added.push(super::readers::ReadDevice {
-                tag: e.kind.to_ascii_uppercase(),
+                tag,
                 at,
                 sheet: number.clone(),
                 level,
                 circuit: circuit.unwrap_or_default(),
                 handle,
-                kind: e.kind.clone(),
-                kind_source: e.source.clone(),
-                ifc_class: e.ifc.clone(),
+                kind,
+                kind_source,
+                ifc_class: ifc,
                 derived: derived.unwrap_or_default(),
                 symbol: Some(super::readers::SymbolFacts {
                     entry: e.id.clone(),
-                    status: e.status().into(),
+                    status: status.into(),
                     as_drawn: super::symtable::signature(&hit.drawn),
                     drawn_as,
-                    shown_as: e.shown_as.clone(),
+                    shown_as,
                     drawn_at: at,
                     turn: hit.turn,
-                    cue: hit.cue.into(),
+                    cue: cue.into(),
                 }),
                 ..super::readers::ReadDevice::default()
             });
@@ -18512,8 +18802,9 @@ fn stamp_typical_mech(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpe
     out
 }
 
-/// The equipment the set's mechanical and plumbing schedules list and its mechanical and
-/// plumbing plans of the levels tag, not built yet ([`super::schedequip::read`]), on its sheets' places in the drawing.
+/// The equipment the set's mechanical and plumbing schedules list (on their schedule sheets and
+/// beside their plans) and its mechanical and plumbing plans of the levels tag, not built yet
+/// ([`super::schedequip::read`]), on its sheets' places in the drawing.
 fn scheduled_equipment(
     s: &Session,
     job: &GuidedJob,
@@ -18527,10 +18818,16 @@ fn scheduled_equipment(
     if refs.is_empty() {
         return Ok(super::schedequip::Read::default());
     }
-    if schedules.is_empty() {
-        return Ok(super::schedequip::Read::default());
-    }
     let d = s.doc()?;
+    // The mechanical and plumbing plans of no level yet: their schedules are read (a plan prints
+    // its set's schedules beside it, Q6702), their tags place nothing.
+    let unlevelled: Vec<(String, cadaddy_doc::Drawing)> = all
+        .iter()
+        .filter(|r| (r.discipline.eq_ignore_ascii_case("M") || r.discipline.eq_ignore_ascii_case("P")) && r.is_plan() && !r.builds())
+        .take(MAX_STAMP_SHEETS)
+        .map(|r| (r.number.clone(), super::printmep::sheet_drawing(d, r)))
+        .collect();
+    let pages: Vec<(&str, &cadaddy_doc::Drawing)> = schedules.iter().chain(unlevelled.iter()).map(|(n, page)| (n.as_str(), page)).collect();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let subs: Vec<(cadaddy_doc::Drawing, f64)> = refs
         .iter()
@@ -18542,7 +18839,7 @@ fn scheduled_equipment(
         .collect();
     let plans: Vec<super::schedequip::PlanIn> =
         refs.iter().zip(&subs).map(|(sheet, (drawing, su))| super::schedequip::PlanIn { sheet, drawing, sheet_upf: *su, upf }).collect();
-    Ok(super::schedequip::read(schedules, &plans, &sp.mep.equipment, &sp.levels))
+    Ok(super::schedequip::read(&pages, &plans, &sp.mep.equipment, &sp.levels))
 }
 
 /// The devices read off a mechanical plan whose mark names its equipment (a fan's `EF`): that
@@ -21386,10 +21683,11 @@ const NEAR_TEXTS: usize = 6;
 const NEAR_TEXT_LEN: usize = 160;
 
 /// What a legend or schedule row makes a device marked with its type: a plumbing fixture when
-/// its table is a plumbing fixture schedule; its description's kind ([`legend_kind`]); else a
-/// luminaire when the row or its table is a light fixture's (`LIGHT FIXTURE SCHEDULE`, `6" LED
-/// DOWNLIGHT`); else an equipment connection when its table schedules equipment. None: the row
-/// names no device.
+/// its table is a plumbing fixture schedule; a luminaire when its table is a light fixture
+/// schedule, whatever else its description names (only a lighting kind, an exit sign, is
+/// closer); else its description's kind ([`legend_kind`]); else a luminaire when the row is a
+/// light fixture's (`6" LED DOWNLIGHT`); else an equipment connection when its table schedules
+/// equipment. None: the row names no device.
 /// The kind a legend's or schedule's row names: a known kind ([`row_kind`]), else one minted from
 /// the row's text ([`super::inventory::legend_kind`]).
 pub(crate) fn kind_of_row(row: &cadaddy_mepfix::device_types::LegendRow, plumbing: bool) -> Option<String> {
@@ -21399,6 +21697,49 @@ pub(crate) fn kind_of_row(row: &cadaddy_mepfix::device_types::LegendRow, plumbin
 /// Why a mark on a civil or landscape sheet with no device legend of its own is no device
 /// (Q6596): the sheet letters its lines and keys its plants with marks a device shares.
 pub(crate) const SITE_MARK_WHY: &str = "a line label or plant key on a civil or landscape sheet (no device legend of its own)";
+
+/// Whether a sheet of `discipline` is a trade's that draws devices (`sheets.device_disciplines`;
+/// no discipline known: it may).
+fn draws_devices(discipline: &str) -> bool {
+    let d = discipline.trim().to_ascii_uppercase();
+    d.is_empty() || cadaddy_mepfix::wordrules::words("sheets.device_disciplines").contains(&d.as_str())
+}
+
+/// A sheet's discipline (`A-101`, or a view of it `A-101/2`): its region's, else the set
+/// index's, else its number's letters.
+fn sheet_discipline(job: &GuidedJob, sheet: &str) -> String {
+    let number = sheet.split('/').next().unwrap_or(sheet).trim();
+    if let Some(r) = job.sheet_regions.iter().find(|r| r.number.eq_ignore_ascii_case(number) && !r.discipline.trim().is_empty()) {
+        return r.discipline.trim().to_string();
+    }
+    let listed = job
+        .index
+        .as_ref()
+        .into_iter()
+        .chain(job.sheets.as_ref())
+        .filter_map(|i| i.get("sheets").and_then(Value::as_array))
+        .flatten()
+        .find(|sh| sh.get("number").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(number)))
+        .and_then(|sh| sh.get("discipline").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    listed.map_or_else(|| cadaddy_mepfix::sheet_facts::discipline_of(number), str::to_string)
+}
+
+/// A legend of a sheet that draws no devices (Q6683), kept to the rows that may type a device
+/// mark: a row naming a device kind ([`row_kind`]: a device's words, a fixture or equipment
+/// schedule's row) or one of a table that names a device trade (`devices.trade_table_words`,
+/// an `ELECTRICAL LEGEND` printed on an architectural sheet). A door, wall type, section or
+/// abbreviation row keeps its mark a mark of that sheet's trade.
+fn device_rows_only(l: &mut cadaddy_mepfix::device_types::Legend) {
+    let trade_words = cadaddy_mepfix::wordrules::words("devices.trade_table_words");
+    l.rows.retain(|_, r| {
+        let table = r.table.to_ascii_uppercase();
+        row_kind(r, false).is_some() || trade_words.iter().any(|w| table.contains(w))
+    });
+    let rows = &l.rows;
+    l.types.retain(|t| rows.contains_key(t));
+}
 
 /// Whether a legend row keys a line, not a device (Q6596): a utility, grading or boundary line's
 /// key (`S` SANITARY SEWER, `UGE` UNDERGROUND ELECTRIC LINE). Its description has a word of
@@ -21459,13 +21800,18 @@ fn row_kind(row: &cadaddy_mepfix::device_types::LegendRow, plumbing: bool) -> Op
     if table.contains("PLUMBING") || (plumbing && table.contains("FIXTURE")) {
         return Some(("plumbing fixture", "IfcSanitaryTerminal"));
     }
-    if let Some(k) = legend_kind(&row.description) {
-        return Some(k);
-    }
-    let desc = row.description.to_ascii_uppercase();
     let fixtures = !plumbing
         && !table.contains("PLUMBING")
         && cadaddy_mepfix::wordrules::words("schedules.luminaire_table_words").iter().any(|w| table.contains(w));
+    // A luminaire schedule's row is a luminaire (Q6701): the words of its description (`INSTALLED
+    // ONTO JUNCTION BOX`, `WITH RECEPTACLE`, `INTEGRAL OCCUPANCY SENSOR`) say how it is mounted or
+    // what it carries, never another kind. A lighting kind (an exit sign) still names it closer.
+    if let Some(k) = legend_kind(&row.description)
+        && (!fixtures || k.1 == "IfcLightFixture")
+    {
+        return Some(k);
+    }
+    let desc = row.description.to_ascii_uppercase();
     if fixtures || cadaddy_mepfix::wordrules::words("fixtures.luminaire_words").iter().any(|w| desc.contains(w)) {
         return Some(("luminaire", "IfcLightFixture"));
     }
@@ -24845,7 +25191,7 @@ fn dampers_step(
             })
             .collect()
     };
-    // The legends: each plan's own (taken first by [`dampers::meaning`]), then the mechanical
+    // The legends: each plan's own (taken first by [`dampers::meaning_in`]), then the mechanical
     // legend sheets', the other mechanical plans', then the electrical sheets' (a set printing the
     // mechanical abbreviations on an electrical sheet).
     let mut rows: Vec<dampers::LegendEntry> = Vec::new();
@@ -24877,7 +25223,7 @@ fn dampers_step(
     let mut read_on: BTreeMap<String, usize> = BTreeMap::new();
     let mut codes_by_sheet: Vec<Value> = Vec::new();
     for sh in &sheets {
-        let known = |c: &str| dampers::meaning(c, &sh.r.number, &rows).is_some();
+        let known = |c: &str| dampers::meaning_in(c, &sh.r.number, &rows, &sp.mep.air_device_schedule).is_some();
         let tags = dampers::tags(&sh.texts, &sh.segs, &sh.rounds, &rows, &known);
         let mut codes: BTreeMap<String, usize> = BTreeMap::new();
         for tg in &tags {
@@ -24911,7 +25257,7 @@ fn dampers_step(
             }
         }
         for tag in tags {
-            let Some(m) = dampers::meaning(&tag.code, &sh.r.number, &rows) else { continue };
+            let Some(m) = dampers::meaning_in(&tag.code, &sh.r.number, &rows, &sp.mep.air_device_schedule) else { continue };
             let Some(kind) = m.kind else {
                 let e = not_dampers.entry(tag.code.clone()).or_insert((0, m.source.clone()));
                 e.0 += 1;
@@ -25021,7 +25367,30 @@ fn dampers_step(
             .collect()
     };
     let tags_read = found.len();
-    let (mut placed, unplaced) = dampers::place(found, ducts.get(..n_drawn).unwrap_or(&ducts), &walls, upf);
+    let (mut placed, mut unplaced) = dampers::place(found, ducts.get(..n_drawn).unwrap_or(&ducts), &walls, upf);
+    // A code the trades also mark air devices with (`SD`), read by the rules data alone: a damper
+    // only in a duct at a rated wall; elsewhere the air device the plans tag (Q6698).
+    {
+        let why = format!("{} ({})", "rules data: an air device's letters too, and not in a duct at a rated wall", r.air_device_codes_source);
+        let mut not_here = |f: &Found| {
+            let e = not_dampers.entry(f.code.clone()).or_insert((0, why.clone()));
+            e.0 += 1;
+        };
+        placed.retain(|p| {
+            let keep = !dampers::air_device_code_by_rule(&p.found) || p.wall.and_then(|w| walls.get(w)).is_some_and(|w| w.rating.is_some());
+            if !keep {
+                not_here(&p.found);
+            }
+            keep
+        });
+        unplaced.retain(|(f, _)| {
+            let keep = !dampers::air_device_code_by_rule(f);
+            if !keep {
+                not_here(f);
+            }
+            keep
+        });
+    }
     let all_crossings = dampers::crossings(&ducts, &walls);
     // A rated damper with no wall in reach: the rated wall along its duct, else the architectural
     // plans' rated wall type tag there that the model has without its rating (or not at all).
@@ -34622,21 +34991,53 @@ fn region_title(job: &GuidedJob, r: &SheetRegion) -> String {
         .to_string()
 }
 
-/// A level's plan among its architectural plans `(rect, titled as a floor plan, levels it draws)`:
-/// one titled as its floor plan over its other plans, then one of this level alone over one that
-/// draws others too (one plan of an upper floor and a canopy is neither the floor's plan nor the
-/// roof plan), then the largest (a several-view sheet's floor plan, not its enlarged plans).
-/// Sheets come in at their plans' scales, so a 1/8" sheet is twice the size of a 1/4" one and its
-/// size alone says nothing of which plan is the level's (Q6396).
-fn level_plan_rect(mut rects: Vec<([f64; 4], bool, usize)>) -> Option<[f64; 4]> {
-    if rects.iter().any(|x| x.1) {
-        rects.retain(|x| x.1);
-    }
-    if let Some(fewest) = rects.iter().map(|x| x.2).min() {
-        rects.retain(|x| x.2 == fewest);
-    }
+/// A level's plan among its architectural plans `(rect, titled as a floor plan, its title names
+/// no part or other kind of plan, levels it draws)`: the index of the one [`level_plan_index`]
+/// takes, its rectangle.
+fn level_plan_rect(rects: Vec<([f64; 4], bool, bool, usize)>) -> Option<[f64; 4]> {
+    level_plan_index(&rects).and_then(|i| rects.get(i)).map(|x| x.0)
+}
+
+/// Which of a level's architectural plans `(rect, titled as a floor plan, its title names no part
+/// or other kind of plan, levels it draws)` is its floor plan: one titled as its floor plan over
+/// its other plans; then one whose title qualifies it as no part of the building or other kind of
+/// plan (`FIRST FLOOR PLAN` over `FIRST FLOOR PLAN - SHELL BUILDING AND SLAB`: rule data
+/// `sheets.part_floor_plan_title_words` and `sheets.not_floor_plan_title_words`, Q6676); then one
+/// of this level alone over one that draws others too (one plan of an upper floor and a canopy
+/// is neither the floor's plan nor the roof plan); then the largest (a several-view sheet's floor
+/// plan, not its enlarged plans); the first of plans alike. Sheets come in at their plans'
+/// scales, so a 1/8" sheet is twice the size of a 1/4" one and its size alone says nothing of
+/// which plan is the level's (Q6396). One choice for the level's draft (what its wall layers
+/// hold) and its region (what its walls are built from): two choices built one storey from one
+/// plan with the wall layers typed off another (Q6676).
+fn level_plan_index(rects: &[([f64; 4], bool, bool, usize)]) -> Option<usize> {
     let area = |a: &[f64; 4]| (a[2] - a[0]).abs() * (a[3] - a[1]).abs();
-    rects.into_iter().map(|x| x.0).max_by(|a, b| area(a).total_cmp(&area(b)))
+    let better = |a: &([f64; 4], bool, bool, usize), b: &([f64; 4], bool, bool, usize)| {
+        (a.1, a.2, std::cmp::Reverse(a.3)).cmp(&(b.1, b.2, std::cmp::Reverse(b.3))).then_with(|| area(&a.0).total_cmp(&area(&b.0))).is_gt()
+    };
+    let mut best: Option<usize> = None;
+    for (i, x) in rects.iter().enumerate() {
+        if best.and_then(|b| rects.get(b)).is_none_or(|b| better(x, b)) {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// Whether a plan's title names it no part of the building (its shell, its core, its slab) nor
+/// another kind of plan of the storey (a finish, furniture or code plan): rule data
+/// `sheets.part_floor_plan_title_words`, `sheets.not_floor_plan_title_words` (Q6676).
+fn plain_plan_title(title: &str) -> bool {
+    use cadaddy_mepfix::sheet_reader::title_names;
+    use cadaddy_mepfix::wordrules;
+    !title_names(title, wordrules::words("sheets.part_floor_plan_title_words"))
+        && !title_names(title, wordrules::words("sheets.not_floor_plan_title_words"))
+}
+
+/// A plan region's place among its level's plans for [`level_plan_index`].
+fn plan_rank(job: &GuidedJob, r: &SheetRegion) -> ([f64; 4], bool, bool, usize) {
+    let title = region_title(job, r);
+    (r.plan_rect(), cadaddy_mepfix::sheet_reader::names_floor_plan(&title), plain_plan_title(&title), r.all_levels().len().max(1))
 }
 
 /// Each level's floor plans among `plans`: where a level has a plan titled as its floor plan, its
@@ -35000,8 +35401,17 @@ fn building_levels(job: &GuidedJob) -> Vec<Value> {
     };
     let mut plans = floor_plans_first(job, plans);
     plans.sort_by_key(|r| rank(&r.level));
-    // Dedup by canonical level name so aliases (R/RF/ROOF/T.O.) merge into one level.
-    plans.dedup_by(|a, b| level_name(&a.level).eq_ignore_ascii_case(&level_name(&b.level)));
+    // One plan per level, by canonical level name so aliases (R/RF/ROOF/T.O.) merge into one
+    // level: the one its region will be (Q6676), so the draft reads the plan the level is built
+    // from.
+    let mut chosen: Vec<&SheetRegion> = Vec::new();
+    for group in plans.chunk_by(|a, b| level_name(&a.level).eq_ignore_ascii_case(&level_name(&b.level))) {
+        let ranks: Vec<_> = group.iter().map(|r| plan_rank(job, r)).collect();
+        if let Some(r) = level_plan_index(&ranks).and_then(|i| group.get(i)) {
+            chosen.push(*r);
+        }
+    }
+    let plans = chosen;
     let index_levels: Vec<Value> = job.index.as_ref().and_then(|i| i.get("levels")).and_then(Value::as_array).cloned().unwrap_or_default();
     let read = |level: &str, key: &str| {
         index_levels
@@ -40673,6 +41083,106 @@ mod tests {
         assert_eq!(schedule_legends_from(Some(&schedule_legends_json(&legends))), legends);
     }
 
+    /// Q6683: an electrical plan's one-letter marks (`A`, `C`) its own legend doesn't list. The
+    /// architectural legend sheet's SYMBOLS LEGEND letters `A` (a wall type) beside its
+    /// abbreviations; the structural sheet's MARKS AND SYMBOLS LEGEND has a `C` row with no words
+    /// of its own, the title block's copyright line on its line. Neither types a device mark:
+    /// the marks stay unlisted (a question, or stray lettering when printed once or twice), none
+    /// placed with a kind of those words. A row of that sheet that
+    /// names a device (`D` DUPLEX RECEPTACLE), and a general sheet's ELECTRICAL LEGEND (`Q`, a
+    /// kind of its own words), still type theirs; the plan's own legend's `J` is a junction box.
+    #[test]
+    fn another_trades_legend_types_no_device_mark() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [
+            {"number": "E-1", "discipline": "E", "sheet_type": "plan", "level": "1"},
+            {"number": "QA-0", "discipline": "A", "sheet_type": "schedule"},
+            {"number": "QS-0", "discipline": "S", "sheet_type": "schedule"},
+            {"number": "QG-0", "discipline": "G", "sheet_type": "schedule"}
+        ]}));
+        job.sheets_loaded = true;
+        let span = |s: &mut crate::Session, job: &mut GuidedJob, number: &str, texts: &[(&str, f64, f64, f64)], marks: &[(&str, f64, f64)]| {
+            let lo = s.doc().map_or(0, |d| d.handseed);
+            add_sheet(s, texts, marks);
+            let hi = s.doc().map_or(0, |d| d.handseed);
+            job.sheet_spans.push(SheetSpan { sheet: number.into(), lo, hi });
+        };
+        let mut marks: Vec<(&str, f64, f64)> = (0..3).map(|i| ("A", 100.0 + 40.0 * f64::from(i), 300.0)).collect();
+        marks.extend((0..2).map(|i| ("C", 100.0 + 40.0 * f64::from(i), 200.0)));
+        marks.extend((0..2).map(|i| ("D", 100.0 + 40.0 * f64::from(i), 100.0)));
+        marks.extend((0..2).map(|i| ("Q", 300.0 + 40.0 * f64::from(i), 100.0)));
+        marks.extend((0..2).map(|i| ("J", 300.0 + 40.0 * f64::from(i), 200.0)));
+        let plan = [
+            ("ELECTRICAL PLAN", 500.0, 900.0, 8.0),
+            ("SYMBOL LEGEND", 700.0, 800.0, 8.0),
+            ("J", 700.0, 772.0, 5.0),
+            ("JUNCTION BOX", 730.0, 772.0, 5.0),
+            ("TC", 700.0, 760.0, 5.0),
+            ("TIME CLOCK", 730.0, 760.0, 5.0),
+        ];
+        span(&mut s, &mut job, "E-1", &plan, &marks);
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-1", "1", "E", "plan", 0.0) });
+        // The architectural legend sheet: its symbols legend beside its abbreviations.
+        let arch = [
+            ("SYMBOLS LEGEND", 2100.0, 800.0, 8.0),
+            ("A", 2100.0, 780.0, 5.0),
+            ("WALL TYPE, SEE THE PARTITION TYPES", 2130.0, 780.0, 5.0),
+            ("1", 2100.0, 768.0, 5.0),
+            ("KEYED NOTE, SEE THE NOTES ON THE SHEET", 2130.0, 768.0, 5.0),
+            ("D", 2100.0, 756.0, 5.0),
+            ("DUPLEX RECEPTACLE", 2130.0, 756.0, 5.0),
+            ("ABBREVIATIONS", 2400.0, 800.0, 8.0),
+            ("DR - DOOR", 2400.0, 779.0, 5.0),
+            ("OD - OUTSIDE DIAMETER", 2400.0, 767.0, 5.0),
+        ];
+        span(&mut s, &mut job, "QA-0", &arch, &[]);
+        job.sheet_regions.push(SheetRegion { rect: [2000.0, 0.0, 3000.0, 1000.0], ..region("QA-0", "", "A", "schedule", 2000.0) });
+        // The structural sheet: a `C` row of no words, the title block's line on its line.
+        let structural = [
+            ("MARKS AND SYMBOLS LEGEND", 4100.0, 800.0, 8.0),
+            ("C", 4100.0, 780.0, 5.0),
+            ("B", 4100.0, 768.0, 5.0),
+            ("BEAM MARK, SEE THE FRAMING PLAN", 4130.0, 768.0, 5.0),
+            ("NO USE WITHOUT THE WRITTEN CONSENT OF THE DESIGNER", 4800.0, 780.0, 5.0),
+        ];
+        span(&mut s, &mut job, "QS-0", &structural, &[]);
+        job.sheet_regions.push(SheetRegion {
+            rect: [4000.0, 0.0, 5000.0, 1000.0],
+            title_block: Some([4780.0, 0.0, 5000.0, 1000.0]),
+            ..region("QS-0", "", "S", "schedule", 4000.0)
+        });
+        // A general sheet's electrical legend: its rows still type the plans' marks.
+        let general = [
+            ("ELECTRICAL LEGEND", 6100.0, 800.0, 8.0),
+            ("Q", 6100.0, 780.0, 5.0),
+            ("NIGHT GLOW MARKER, 24V", 6130.0, 780.0, 5.0),
+            ("TC2", 6100.0, 768.0, 5.0),
+            ("TIME CLOCK", 6130.0, 768.0, 5.0),
+        ];
+        span(&mut s, &mut job, "QG-0", &general, &[]);
+        job.sheet_regions.push(SheetRegion { rect: [6000.0, 0.0, 7000.0, 1000.0], ..region("QG-0", "", "G", "schedule", 6000.0) });
+        let census = device_census(&s, &job, &[], &[]);
+        let of = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).collect::<Vec<_>>();
+        let kinds: Vec<(String, String, String)> = census.placed.iter().map(|d| (d.tag.clone(), d.kind.clone(), d.kind_source.clone())).collect();
+        assert!(of("A").is_empty() && of("C").is_empty(), "marks typed by another trade's legend: {kinds:?} ({:?})", census.not_device);
+        assert!(
+            census.placed.iter().all(|d| !d.kind_source.starts_with("QA-0 SYMBOLS LEGEND: A") && !d.kind_source.starts_with("QS-0")),
+            "{kinds:?}"
+        );
+        // Unlisted: `A`, printed three times, a question; `C`, printed twice, stray lettering.
+        assert!(
+            census.unlisted.contains_key("A") && census.stray.contains("C"),
+            "{:?} {:?} ({:?})",
+            census.unlisted,
+            census.stray,
+            census.not_device
+        );
+        assert!(of("D").len() == 2 && of("D").iter().all(|d| d.kind == "receptacle"), "a row naming a device: {kinds:?}");
+        assert!(of("Q").len() == 2 && of("Q").iter().all(|d| d.kind == "legend:night glow marker 24v"), "an electrical legend: {kinds:?}");
+        assert!(of("J").len() == 2 && of("J").iter().all(|d| d.kind_source.is_empty() || d.kind_source.contains("JUNCTION")), "{kinds:?}");
+    }
+
     /// Q6638: the set's legend sheet, no plan the job loads, still speaks for the plans: its
     /// device schedule's rows of the marks the plans print are read off its page; the rows of
     /// marks no plan prints are not.
@@ -40702,6 +41212,35 @@ mod tests {
         assert!(l.regions.is_empty(), "another page's extents");
         assert!(l.rows.get("OS1").is_some_and(|r| r.description.contains("OCCUPANCY SENSOR")), "{l:?}");
         assert!(!l.rows.contains_key("XQ"), "a row no plan prints: {l:?}");
+    }
+
+    /// Q6701: a luminaire schedule's row is a luminaire, whatever its description says of how it
+    /// is mounted or what it carries (`INSTALLED ONTO JUNCTION BOX`, a receptacle, a sensor); only
+    /// a lighting kind (an exit sign) names it closer. The same words in a legend's row still name
+    /// their device, and a plumbing fixture schedule's row is a plumbing fixture.
+    #[test]
+    fn a_luminaire_schedules_row_is_a_luminaire_whatever_its_description_mentions() {
+        use cadaddy_mepfix::device_types::LegendRow;
+        let row = |table: &str, description: &str| LegendRow { table: table.into(), description: description.into() };
+        let lum = Some(("luminaire", "IfcLightFixture"));
+        for (table, description) in [
+            ("LIGHT FIXTURE SCHEDULE", "6\" LED DOWNLIGHT INSTALLED ONTO JUNCTION BOX"),
+            ("LIGHT FIXTURE SCHEDULE", "4\" CYLINDER, MOUNTED TO RECESSED JUNCTION BOX"),
+            ("LUMINAIRE SCHEDULE", "UNDERCABINET STRIP WITH INTEGRAL RECEPTACLE"),
+            ("LIGHTING FIXTURE SCHEDULE", "2X4 TROFFER WITH INTEGRAL OCCUPANCY SENSOR"),
+            ("FIXTURE SCHEDULE", "WALL PACK, PHOTOCELL AND SWITCH CONTROLLED"),
+        ] {
+            assert_eq!(row_kind(&row(table, description), false), lum, "{table}: {description}");
+            assert_eq!(kind_of_row(&row(table, description), false).as_deref(), Some("luminaire"), "{table}: {description}");
+        }
+        assert_eq!(row_kind(&row("LIGHT FIXTURE SCHEDULE", "EXIT SIGN, RED LETTERS"), false), Some(("exit_sign", "IfcLightFixture")));
+        assert_eq!(row_kind(&row("SYMBOL LEGEND", "JUNCTION BOX"), false), Some(("junction_box", "IfcJunctionBox")));
+        assert_eq!(row_kind(&row("ELECTRICAL LEGEND", "4\" SQUARE JUNCTION BOX, CEILING"), false), Some(("junction_box", "IfcJunctionBox")));
+        assert_eq!(
+            row_kind(&row("PLUMBING FIXTURE SCHEDULE", "SINK WITH GARBAGE DISPOSER JUNCTION BOX"), false),
+            Some(("plumbing fixture", "IfcSanitaryTerminal"))
+        );
+        assert_eq!(row_kind(&row("FIXTURE SCHEDULE", "MOP SINK"), true), Some(("plumbing fixture", "IfcSanitaryTerminal")), "a plumbing sheet's");
     }
 
     /// Q6165: what a mark resolves to. A row's description (`legend_kind`), else its table (a
@@ -50985,11 +51524,11 @@ mod tests {
         let small = [0.0, 0.0, 1500.0, 1000.0];
         let big = [5000.0, 0.0, 8000.0, 2000.0];
         // The mezzanine: its floor plan (titled, one level) over the bigger two-level sheet.
-        assert_eq!(level_plan_rect(vec![(big, false, 2), (small, true, 1)]), Some(small));
+        assert_eq!(level_plan_rect(vec![(big, false, true, 2), (small, true, true, 1)]), Some(small));
         // The roof: its own roof plan over the two-level sheet, however big.
-        assert_eq!(level_plan_rect(vec![(big, false, 2), (small, false, 1)]), Some(small));
+        assert_eq!(level_plan_rect(vec![(big, false, true, 2), (small, false, true, 1)]), Some(small));
         // Plans alike: the largest (a several-view sheet's plan, not its enlarged plans).
-        assert_eq!(level_plan_rect(vec![(small, true, 1), (big, true, 1)]), Some(big));
+        assert_eq!(level_plan_rect(vec![(small, true, true, 1), (big, true, true, 1)]), Some(big));
         assert_eq!(level_plan_rect(Vec::new()), None);
     }
 
@@ -51253,6 +51792,46 @@ mod tests {
         assert_eq!(x0, [400.0, 600.0], "{levels:?}");
         let kept: Vec<&str> = floor_plans_first(&job, job.sheet_regions.iter().collect()).iter().map(|r| r.number.as_str()).collect();
         assert_eq!(kept, ["A-12", "A-21", "A-22"]);
+    }
+
+    /// Q6676: a storey printed twice as a floor plan (the shell building and its slab on one sheet,
+    /// the tenant's floor plan on the next) is drafted and built from one plan: its floor plan
+    /// with no part of the building in its title. The draft took the first plan of the level, the
+    /// level's region the largest: the wall layers were typed off the shell plan (no face pairs
+    /// on its wall layer, so every line of it a centreline wall) and built on the floor plan's
+    /// revision clouds and slab lines.
+    #[test]
+    fn a_storey_is_drafted_and_built_from_one_plan_its_floor_plan_not_its_shell_plan() {
+        let viewed = |number: &str, x: f64, w: f64, title: &str| {
+            let mut r = region(number, "1", "A", "plan", x);
+            r.view = Some(SheetView { title: title.into(), rect: [x + 5.0, 5.0, x + 5.0 + w, 75.0] });
+            r
+        };
+        // What the region step chooses among the level's architectural plans.
+        let region_of = |job: &GuidedJob| {
+            let arch: Vec<&SheetRegion> = job.sheet_regions.iter().filter(|r| r.discipline == "A").collect();
+            level_plan_rect(floor_plans_first(job, arch).into_iter().map(|r| plan_rank(job, r)).collect())
+        };
+        let drafted = |job: &GuidedJob| building_levels(job).first().and_then(|l| l["region"][0].as_f64());
+        for (shell_w, plan_w) in [(60.0, 90.0), (90.0, 60.0)] {
+            let mut job = GuidedJob::new("/tmp/prints", JobGoal::Bim);
+            job.sheet_regions = vec![
+                viewed("A-201", 0.0, shell_w, "First Floor Plan- Shell Bldg. and Interior Slab"),
+                viewed("A-204", 200.0, plan_w, "First Floor Plan"),
+                viewed("A-207", 400.0, 95.0, "First Floor Plan - Finishes"),
+            ];
+            assert_eq!(drafted(&job), Some(205.0), "drafted from the floor plan (shell {shell_w} wide, plan {plan_w})");
+            assert_eq!(region_of(&job).map(|r| r[0]), Some(205.0), "built from the same plan (shell {shell_w} wide, plan {plan_w})");
+        }
+        // A level whose one floor plan is the shell's is still built from it.
+        let mut job = GuidedJob::new("/tmp/prints", JobGoal::Bim);
+        job.sheet_regions = vec![viewed("A-201", 0.0, 60.0, "First Floor Plan- Shell Bldg. and Interior Slab")];
+        assert_eq!(drafted(&job), Some(5.0));
+        assert_eq!(region_of(&job).map(|r| r[0]), Some(5.0));
+        // Plans alike: the first, for the draft and the region both.
+        let mut job = GuidedJob::new("/tmp/prints", JobGoal::Bim);
+        job.sheet_regions = vec![viewed("A-201", 0.0, 60.0, "First Floor Plan"), viewed("A-202", 200.0, 60.0, "First Floor Plan")];
+        assert_eq!((drafted(&job), region_of(&job).map(|r| r[0])), (Some(5.0), Some(5.0)));
     }
 
     #[test]

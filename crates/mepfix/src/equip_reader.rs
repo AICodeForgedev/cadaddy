@@ -40,6 +40,8 @@ const MAX_ROWS: usize = 2_000;
 const MAX_COLS: usize = 64;
 /// Longest cell text kept, characters.
 const MAX_CELL: usize = 200;
+/// Most texts joined into one cell's.
+const MAX_CELL_TEXTS: usize = 16;
 
 // ---- What the reader gives -------------------------------------------------------------------
 
@@ -341,6 +343,18 @@ pub fn read_tables(d: &Drawing, sheet: &str) -> Vec<Table> {
     read_tables_keyed(d, sheet, is_tag_column)
 }
 
+/// [`read_tables`] with where each table is drawn, `[x0, y0, x1, y1]` (its header and rows): a
+/// plan that prints a schedule beside its drawing (Q6702) has the schedule's tag cells to tell
+/// from the plan's tags.
+pub fn read_tables_placed(d: &Drawing, sheet: &str) -> Vec<(Table, [f64; 4])> {
+    read_tables_placed_keyed(d, sheet, is_tag_column)
+}
+
+/// A text over a table's header in a cell standing on its header cells and narrower than this
+/// share of the table is a group heading over some of its columns (`ELECTRICAL` over `VOLTS`,
+/// `MCA`), not its title (which spans the table, or stands in no cell).
+const GROUP_HEADING_SHARE: f64 = 0.95;
+
 /// Most work (line pairs looked at) spent finding the cells of line-drawn tables on one sheet.
 const MAX_GRID_WORK: usize = 5_000_000;
 
@@ -455,10 +469,29 @@ impl<'a> TextIndex<'a> {
         TextIndex { by_x }
     }
 
-    /// The text in a cell: of those whose point is inside it, the first drawn.
-    fn in_cell(&self, lo: Vec2, hi: Vec2) -> Option<&'a Txt> {
+    /// The text in a cell: those whose point is inside it, line by line from the top, joined by
+    /// a space (a header printed on two lines, `UNIT` over `TAG`, is `UNIT TAG`); a line printed
+    /// twice over itself (a PDF's bold) once.
+    fn in_cell(&self, lo: Vec2, hi: Vec2) -> Option<String> {
         let from = self.by_x.partition_point(|(_, t)| t.at.x < lo.x);
-        self.by_x.iter().skip(from).take_while(|(_, t)| t.at.x <= hi.x).filter(|(_, t)| inside(t.at, lo, hi)).min_by_key(|(i, _)| *i).map(|(_, t)| *t)
+        let mut inner: Vec<&(usize, &Txt)> =
+            self.by_x.iter().skip(from).take_while(|(_, t)| t.at.x <= hi.x).filter(|(_, t)| inside(t.at, lo, hi)).take(MAX_CELL_TEXTS).collect();
+        if inner.len() <= 1 {
+            return inner.first().map(|(_, t)| t.value.clone());
+        }
+        // One line: texts within half a text height of each other's baseline, left to right.
+        inner.sort_by(|a, b| {
+            let h = a.1.h.max(b.1.h) * 0.5;
+            if (a.1.at.y - b.1.at.y).abs() <= h { a.1.at.x.total_cmp(&b.1.at.x).then(a.0.cmp(&b.0)) } else { b.1.at.y.total_cmp(&a.1.at.y) }
+        });
+        let mut parts: Vec<&str> = Vec::new();
+        for (_, t) in inner {
+            if parts.last() != Some(&t.value.as_str()) {
+                parts.push(t.value.as_str());
+            }
+        }
+        let joined = parts.join(" ");
+        Some(joined.chars().take(MAX_CELL).collect())
     }
 }
 
@@ -485,6 +518,15 @@ pub fn table_cells(d: &Drawing) -> Vec<[f64; 4]> {
 /// schedules on `BORDER`, `M-ANNO-SCHD`, `G-ANNO-TABL`…); each table is found from its key
 /// cell, so a sheet's other boxes and lines cost little.
 pub fn read_tables_keyed(d: &Drawing, sheet: &str, is_key: fn(&str) -> bool) -> Vec<Table> {
+    read_tables_placed_keyed(d, sheet, is_key).into_iter().map(|(t, _)| t).collect()
+}
+
+/// [`read_tables_keyed`] with where each table is drawn (see [`read_tables_placed`]).
+///
+/// A header of two tiers (a group heading, `ELECTRICAL` over `VOLTS`, `MCA`, `MOCP`, beside a
+/// tag cell that spans both) is read by its lower tier: the header row's cells are those sharing
+/// its bottom edge, however tall. The group heading is no title: the title spans the table.
+pub fn read_tables_placed_keyed(d: &Drawing, sheet: &str, is_key: fn(&str) -> bool) -> Vec<(Table, [f64; 4])> {
     let txt = texts(d);
     let h = txt.iter().map(|t| t.h).fold(f64::INFINITY, f64::min);
     if !h.is_finite() {
@@ -509,9 +551,11 @@ pub fn read_tables_keyed(d: &Drawing, sheet: &str, is_key: fn(&str) -> bool) -> 
         let from = by_hi.partition_point(|i| all.get(*i).is_some_and(|c| c.1.x < x - eps));
         by_hi.iter().skip(from).filter_map(|i| all.get(*i)).take_while(move |c| c.1.x <= x + eps)
     };
-    let same_row = |a: &(Vec2, Vec2, String), lo: Vec2, hi: Vec2| near(a.0.y, lo.y, eps) && near(a.1.y, hi.y, eps);
+    // A header row's cells share its bottom edge (a two-tier header's lower cells beside a tag
+    // cell spanning both tiers).
+    let same_row = |a: &(Vec2, Vec2, String), lo: Vec2, _hi: Vec2| near(a.0.y, lo.y, eps) && a.1.y - a.0.y > eps;
     // A header cell: a cell in the row holding a text.
-    let header = |c: &(Vec2, Vec2, String)| index.in_cell(c.0, c.1).map(|t| (c.0, c.1, t.value.clone()));
+    let header = |c: &(Vec2, Vec2, String)| index.in_cell(c.0, c.1).map(|t| (c.0, c.1, t));
     // Key cells: the smallest cell around each key column's name, top to bottom.
     let mut keys: Vec<&(Vec2, Vec2, String)> = txt
         .iter()
@@ -550,13 +594,27 @@ pub fn read_tables_keyed(d: &Drawing, sheet: &str, is_key: fn(&str) -> bool) -> 
         if !names.iter().any(|n| is_key(n)) {
             continue;
         }
-        // The title: the lowest text just above the header row.
-        let row_h = first.1.y - first.0.y;
+        // The title: the lowest text just above the header row (its tallest cell's top), not a
+        // group heading over some of its columns (a text in a cell narrower than most of the
+        // table).
+        let top_of = cols.iter().map(|c| c.1.y).fold(first.1.y, f64::max);
+        let row_h = cols.iter().map(|c| c.1.y - c.0.y).fold(f64::INFINITY, f64::min);
+        let row_h = if row_h.is_finite() && row_h > 0.0 { row_h } else { first.1.y - first.0.y };
         let right = cols.last().map_or(first.1.x, |c| c.1.x);
+        let width = right - first.0.x;
+        let group_heading = |t: &&Txt| {
+            all.iter().filter(|(lo, hi, _)| inside(t.at, *lo, *hi) && hi.y - lo.y > eps).any(|(lo, hi, _)| {
+                hi.x - lo.x < width * GROUP_HEADING_SHARE
+                    && lo.x >= first.0.x - eps
+                    && hi.x <= right + eps
+                    && cols.iter().any(|c| near(lo.y, c.1.y, eps))
+            })
+        };
         let title = txt
             .iter()
-            .filter(|t| t.at.y > first.1.y - eps && t.at.y < first.1.y + row_h * 2.5 && t.at.x >= first.0.x - eps && t.at.x < right)
+            .filter(|t| t.at.y > first.0.y + eps && t.at.y < top_of + row_h * 2.5 && t.at.x >= first.0.x - eps && t.at.x < right)
             .filter(|t| !cols.iter().any(|c| inside(t.at, c.0, c.1)))
+            .filter(|t| !group_heading(t))
             .min_by(|a, b| a.at.y.total_cmp(&b.at.y))
             .map(|t| t.value.clone())
             .unwrap_or_default();
@@ -572,7 +630,7 @@ pub fn read_tables_keyed(d: &Drawing, sheet: &str, is_key: fn(&str) -> bool) -> 
                 if let Some((lo, hi, _)) = below(c)
                     && let Some(t) = index.in_cell(*lo, *hi)
                 {
-                    row.insert(c.2.clone(), t.value.clone());
+                    row.insert(c.2.clone(), t);
                 }
             }
             top = first_cell.0.y;
@@ -580,14 +638,30 @@ pub fn read_tables_keyed(d: &Drawing, sheet: &str, is_key: fn(&str) -> bool) -> 
                 rows.push(row);
             }
         }
-        out.push(Table { sheet: sheet.to_string(), title, columns: names, rows });
+        out.push((Table { sheet: sheet.to_string(), title, columns: names, rows }, [first.0.x, top, right, top_of]));
     }
     out
 }
 
-/// A schedule column holding each row's tag (`TAG`, `MARK`, `SYMBOL`).
+/// A schedule column holding each row's tag (`TAG`, `MARK`, `SYMBOL`), however qualified
+/// (`UNIT TAG`, `EQUIP. TAG`, `FAN MARK`, `TAG NO.`), or a unit's number or designation (`UNIT`,
+/// `UNIT NO.`, `DESIGNATION`): document format, the same on every set.
 pub fn is_tag_column(n: &str) -> bool {
-    matches!(n.trim().to_ascii_uppercase().as_str(), "TAG" | "MARK" | "UNIT TAG" | "EQUIPMENT TAG" | "SYMBOL")
+    let up = n.trim().to_ascii_uppercase();
+    let words: Vec<&str> = up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // A number word at the end (`TAG NO.`, `UNIT #`) says the same.
+    let core: &[&str] = match words.split_last() {
+        Some((last, rest)) if !rest.is_empty() && matches!(*last, "NO" | "NUMBER" | "ID") => rest,
+        _ => &words,
+    };
+    if core.is_empty() || core.len() > 3 {
+        return false;
+    }
+    let last = core.last().copied().unwrap_or_default();
+    matches!(last, "TAG" | "MARK" | "SYMBOL" | "DESIGNATION")
+        || (core.len() == 1 && last == "UNIT" && words.len() <= 2)
+        || (core.len() == 2 && core.first() == Some(&"UNIT") && last == "NAME")
+        || (words.len() == 2 && matches!(core, ["EQUIPMENT" | "EQUIP"]))
 }
 
 /// What a schedule's rows are, from its title; `Some("")` for tables that aren't equipment.
@@ -696,6 +770,9 @@ pub fn parse_size(column: &str, cell: &str) -> Option<([f64; 3], bool)> {
     }
 }
 
+/// The kind of a unit a mechanical equipment schedule lists that nothing names more closely.
+pub const MECHANICAL_EQUIPMENT: &str = "mechanical_equipment";
+
 /// Most tags one schedule row may name (`WH-4,5,6`).
 const MAX_ROW_TAGS: usize = 50;
 
@@ -747,15 +824,82 @@ pub fn row_tags(cell: &str) -> Vec<String> {
 /// plumbing fixture schedule's `GAS WATER HEATER`; rules data `equipment.kind_by_row_words`):
 /// the columns that name the item, else its description.
 fn kind_from_row(columns: &[String], row: &BTreeMap<String, String>) -> Option<&'static str> {
-    const NAME: [&str; 6] = ["FIXTURE", "EQUIPMENT", "ITEM", "NAME", "TYPE", "DESCRIPTION"];
     let pairs = crate::wordrules::pairs("equipment.kind_by_row_words");
-    let name_cols: Vec<&String> = columns.iter().filter(|c| NAME.iter().take(5).any(|n| c.trim().eq_ignore_ascii_case(n))).collect();
-    let cols: Vec<&String> =
-        if name_cols.is_empty() { columns.iter().filter(|c| c.trim().eq_ignore_ascii_case("DESCRIPTION")).collect() } else { name_cols };
-    cols.iter().filter_map(|c| row.get(*c)).find_map(|v| {
+    name_cells(columns, row).into_iter().find_map(|v| {
         let v = v.to_ascii_uppercase();
         pairs.iter().find(|(w, _)| v.contains(w)).map(|(_, k)| *k)
     })
+}
+
+/// The cells of a row that name its item: the columns that name it, else its description.
+fn name_cells<'a>(columns: &[String], row: &'a BTreeMap<String, String>) -> Vec<&'a String> {
+    const NAME: [&str; 6] = ["FIXTURE", "EQUIPMENT", "ITEM", "NAME", "TYPE", "DESCRIPTION"];
+    let name_cols: Vec<&String> = columns.iter().filter(|c| NAME.iter().take(5).any(|n| c.trim().eq_ignore_ascii_case(n))).collect();
+    let cols: Vec<&String> =
+        if name_cols.is_empty() { columns.iter().filter(|c| c.trim().eq_ignore_ascii_case("DESCRIPTION")).collect() } else { name_cols };
+    cols.iter().filter_map(|c| row.get(*c)).collect()
+}
+
+/// What a row of a schedule whose title names no kind (`MECHANICAL EQUIPMENT SCHEDULE`) is, by
+/// its name or description read as a title would be (`ROOFTOP UNIT`, `MAKE-UP AIR UNIT`).
+fn kind_from_row_name(columns: &[String], row: &BTreeMap<String, String>) -> Option<&'static str> {
+    name_cells(columns, row).into_iter().find_map(|v| kind_from_title(v).filter(|k| !k.is_empty()))
+}
+
+/// Whether a title names a schedule of mechanical equipment whose kinds it doesn't say
+/// (`MECHANICAL EQUIPMENT SCHEDULE`, `HVAC EQUIPMENT SCHEDULE`): a tagged row there is a unit
+/// even when neither its tag's letters nor its name say which kind.
+fn mechanical_equipment_title(title: &str) -> bool {
+    let t = title.to_ascii_uppercase();
+    (t.contains("MECHANICAL") || t.contains("HVAC")) && t.contains("EQUIPMENT")
+}
+
+/// A tag as schedules print one: letters, then a number (`RTU-1`, `EF1`, `AC-2A`).
+pub fn tag_shaped(s: &str) -> bool {
+    let t = s.trim().to_ascii_uppercase();
+    let letters: String = t.chars().take_while(char::is_ascii_alphabetic).collect();
+    let rest = t.get(letters.len()..).unwrap_or("").trim_start_matches(['-', ' ']);
+    (1..=5).contains(&letters.len())
+        && !rest.is_empty()
+        && rest.len() <= 4
+        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && rest.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// A schedule printed on its side (Q6702): its tag column's name over the units' tags across the
+/// top (`UNIT TAG | RTU-1 | RTU-2`), each row below a property (`TONS | 5 | 7.5`). Turned so
+/// each unit is a row of its properties; none for a table that isn't printed so (its header's
+/// other cells aren't all tags, or its tag column holds tags).
+pub fn transposed(t: &Table) -> Option<Table> {
+    let tag_col = t.columns.iter().find(|c| is_tag_column(c))?;
+    let units: Vec<&String> = t.columns.iter().filter(|c| *c != tag_col).collect();
+    if units.is_empty() || !units.iter().all(|c| row_tags(c).iter().all(|x| tag_shaped(x))) {
+        return None;
+    }
+    let names: Vec<&String> = t.rows.iter().filter_map(|r| r.get(tag_col)).collect();
+    if names.is_empty() || names.iter().filter(|n| tag_shaped(n)).count() * 2 > names.len() {
+        return None;
+    }
+    let mut columns = vec![tag_col.clone()];
+    for n in &names {
+        if !columns.contains(n) && columns.len() < MAX_ROWS {
+            columns.push((*n).clone());
+        }
+    }
+    let rows = units
+        .iter()
+        .map(|u| {
+            let mut row = BTreeMap::new();
+            row.insert(tag_col.clone(), (*u).clone());
+            for r in &t.rows {
+                if let (Some(n), Some(v)) = (r.get(tag_col), r.get(*u)) {
+                    row.entry(n.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            row
+        })
+        .collect();
+    Some(Table { sheet: t.sheet.clone(), title: t.title.clone(), columns, rows })
 }
 
 /// The scheduled equipment in the tables (one per tag; the first table naming a tag wins). A
@@ -763,6 +907,9 @@ fn kind_from_row(columns: &[String], row: &BTreeMap<String, String>) -> Option<&
 pub fn scheduled(tables: &[Table]) -> Vec<Scheduled> {
     let mut out: Vec<Scheduled> = Vec::new();
     for t in tables {
+        // A schedule printed on its side, a unit to a column: a unit to a row.
+        let turned = transposed(t);
+        let t = turned.as_ref().unwrap_or(t);
         let by_title = kind_from_title(&t.title);
         let title = t.title.to_ascii_uppercase();
         // A fixture schedule's equipment rows (a plumbing fixture schedule's water heaters);
@@ -781,7 +928,11 @@ pub fn scheduled(tables: &[Table]) -> Vec<Scheduled> {
                 // A fan schedule's exhaust fans.
                 (Some("fan"), Some("exhaust_fan")) => Some(("exhaust_fan", "title")),
                 (Some(k), _) => Some((k, "title")),
-                (None, by_tag) => by_row().map(|k| (k, "row")).or(by_tag.map(|k| (k, "tag"))),
+                (None, by_tag) => by_row()
+                    .map(|k| (k, "row"))
+                    .or(by_tag.map(|k| (k, "tag")))
+                    .or_else(|| kind_from_row_name(&t.columns, row).map(|k| (k, "row")))
+                    .or_else(|| (mechanical_equipment_title(&t.title) && tag_shaped(&cell)).then_some((MECHANICAL_EQUIPMENT, "title"))),
             }) else {
                 continue;
             };
@@ -847,6 +998,13 @@ pub fn rule_size_of(kind: &str) -> Option<[f64; 3]> {
         "water_heater" => [2.0, 2.0, 5.0],
         "condensing_unit" => [3.0, 3.0, 3.0],
         "gas_meter" => [1.5, 1.0, 3.0],
+        "make_up_air_unit" => [8.0, 5.0, 4.0],
+        "kitchen_hood" => [10.0, 4.0, 2.0],
+        "duct_heater" => [1.5, 1.5, 1.0],
+        "electric_heater" => [2.0, 0.5, 1.5],
+        "air_curtain" => [4.0, 1.0, 1.0],
+        "air_conditioning_unit" => [3.0, 3.0, 3.0],
+        MECHANICAL_EQUIPMENT => [3.0, 3.0, 3.0],
         _ => return None,
     })
 }

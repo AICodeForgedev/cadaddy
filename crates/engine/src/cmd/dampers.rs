@@ -3,7 +3,7 @@
 //! electrical and fire alarm work they bring.
 //!
 //! - A damper tag is a short text on a mechanical plan or enlarged plan whose code the set's own
-//!   legend or abbreviations define as a damper ([`legend`], [`meaning`]); a code the legend gives
+//!   legend or abbreviations define as a damper ([`legend`], [`meaning_in`]); a code the legend gives
 //!   another meaning (`SD` = duct smoke detector) is no damper. A code no legend defines takes the
 //!   rules data's meaning (`dampers.json`). Each reading says where its meaning came from.
 //! - Each tag is put on its level's plan (the job's placer) and into its duct ([`place`]): the
@@ -105,6 +105,10 @@ pub(crate) struct Rules {
     pub codes: Vec<CodeRule>,
     pub kinds: Vec<KindRule>,
     pub damper_word: String,
+    /// Codes the trades also mark air devices with (`SD`, `CD`): read by these rules alone, a
+    /// damper only in a duct at a rated wall ([`air_device_code_by_rule`]).
+    pub air_device_codes: Vec<String>,
+    pub air_device_codes_source: String,
     pub max_code_chars: usize,
     pub legend_column_rows: usize,
     pub duct_reach_ft: f64,
@@ -263,19 +267,36 @@ pub(crate) struct Meaning {
     pub source: String,
 }
 
+/// How a meaning the rules data alone gave starts its source (no legend of the set).
+const BY_RULE: &str = "rules data: ";
+
 /// What `code` means on `sheet`: its own legend's row, else another sheet's of the set (`set` in
-/// order of preference), else the rules data. None when no legend and no rule knows the code.
-pub(crate) fn meaning(code: &str, sheet: &str, set: &[LegendEntry]) -> Option<Meaning> {
+/// order of preference); then, in a set whose air device schedule lists `air_devices`, a code
+/// that is the letters of one of its marks (`SD` of `SD-2`) is that air device's, no damper
+/// (Q6698: a set's supply diffusers tagged `SD-2` were read as smoke dampers); else the rules
+/// data. None when no legend, schedule or rule knows the code.
+pub(crate) fn meaning_in(code: &str, sheet: &str, set: &[LegendEntry], air_devices: &[cadaddy_walk3d::AirDeviceType]) -> Option<Meaning> {
     let c = code.trim().to_ascii_uppercase();
     let row =
         set.iter().find(|e| e.sheet == sheet && e.code.eq_ignore_ascii_case(&c)).or_else(|| set.iter().find(|e| e.code.eq_ignore_ascii_case(&c)));
     if let Some(e) = row {
         return Some(Meaning { kind: kind_of_words(&e.meaning), source: format!("{} legend: {} = {}", e.sheet, e.code, e.meaning) });
     }
+    if let Some(t) = air_devices.iter().take(MAX_LEGEND).find(|t| split_tag(&t.tag).is_some_and(|(letters, _)| letters == c)) {
+        return Some(Meaning { kind: None, source: format!("{} air device schedule: {} is an air device's mark", t.source, t.tag) });
+    }
     let r = rules();
     let rule = r.codes.iter().find(|x| x.code.eq_ignore_ascii_case(&c))?;
     let kind = kind_rule(&rule.kind)?;
-    Some(Meaning { kind: Some(kind), source: format!("rules data: {c} = {} ({})", kind.name, r.source) })
+    Some(Meaning { kind: Some(kind), source: format!("{BY_RULE}{c} = {} ({})", kind.name, r.source) })
+}
+
+/// Whether the damper `f` was read by the rules data alone (no legend or schedule of the set
+/// names its code) from a code the trades also mark air devices with (`SD`, `CD`): such a tag is
+/// a damper only in a duct at a rated wall, where one is required; elsewhere it is the air device
+/// the plans tag (Q6698).
+pub(crate) fn air_device_code_by_rule(f: &Found) -> bool {
+    f.kind_source.starts_with(BY_RULE) && rules().air_device_codes.iter().any(|c| c.eq_ignore_ascii_case(f.code.trim()))
 }
 
 /// A tag's code and number (`FSD-2` → `FSD`, `2`; `FD` → `FD`, ``).
@@ -1198,25 +1219,25 @@ mod tests {
         );
         let rows = legend(&texts, "M-001");
         assert_eq!(rows.len(), 5, "{rows:?}");
-        let k = |c: &str, sheet: &str| meaning(c, sheet, &rows).and_then(|m| m.kind).map(|k| k.kind.clone());
+        let k = |c: &str, sheet: &str| meaning_in(c, sheet, &rows, &[]).and_then(|m| m.kind).map(|k| k.kind.clone());
         assert_eq!(k("FSD", "M-101").as_deref(), Some("fire_smoke"));
         assert_eq!(k("FD", "M-101").as_deref(), Some("fire"));
         assert_eq!(k("MD", "M-101").as_deref(), Some("motorized"));
         assert_eq!(k("OBD", "M-101").as_deref(), Some("volume"));
         // The legend says SD is a smoke detector: no damper, whatever the rules data say.
-        let sd = meaning("SD", "M-101", &rows);
+        let sd = meaning_in("SD", "M-101", &rows, &[]);
         assert!(sd.as_ref().is_some_and(|m| m.kind.is_none() && m.source.contains("M-001 legend")), "{sd:?}");
         // A code no legend gives: the rules data, with their source.
-        let bdd = meaning("BDD", "M-101", &[]);
+        let bdd = meaning_in("BDD", "M-101", &[], &[]);
         assert!(bdd.as_ref().is_some_and(|m| m.kind.is_some_and(|k| k.kind == "backdraft") && m.source.starts_with("rules data")), "{bdd:?}");
-        assert!(meaning("XYZ", "M-101", &[]).is_none());
+        assert!(meaning_in("XYZ", "M-101", &[], &[]).is_none());
         assert!(abbreviates("SD", "DUCT SMOKE DETECTOR") && abbreviates("BDD", "BACKDRAFT DAMPER") && abbreviates("FSD", "FIRE/SMOKE DAMPER"));
         assert!(!abbreviates("FIRE", "SMOKE DAMPERS") && !abbreviates("CD", "REV DESCRIPTION DATE") && !abbreviates("PTAC", "SINGLE ROOM"));
         // Rows printed as one text each, in a column.
         let one = vec![t("FSD    FIRE/SMOKE DAMPER", 0.0, 50.0), t("SD  DUCT SMOKE DETECTOR", 0.0, 46.0), t("VD VOLUME DAMPER", 0.0, 42.0)];
         let rows1 = legend(&one, "M-001");
         assert_eq!(rows1.len(), 3, "{rows1:?}");
-        assert!(meaning("SD", "M-001", &rows1).is_some_and(|m| m.kind.is_none()));
+        assert!(meaning_in("SD", "M-001", &rows1, &[]).is_some_and(|m| m.kind.is_none()));
         // A lone tag beside a room name on a plan is no legend row.
         let plan = vec![t("FSD", 0.0, 0.0), t("OFFICE", 10.0, 0.0)];
         assert!(legend(&plan, "M-101").is_empty());
@@ -1225,7 +1246,33 @@ mod tests {
             LegendEntry { code: "FD".into(), meaning: "FIRE DAMPER".into(), sheet: "M-001".into(), at: Vec2::ZERO },
             LegendEntry { code: "FD".into(), meaning: "FLOOR DRAIN DAMPER".into(), sheet: "M-102".into(), at: Vec2::ZERO },
         ];
-        assert!(meaning("FD", "M-102", &own).is_some_and(|m| m.source.starts_with("M-102")));
+        assert!(meaning_in("FD", "M-102", &own, &[]).is_some_and(|m| m.source.starts_with("M-102")));
+    }
+
+    /// A set whose air device schedule marks its supply diffusers `SD-2` (Q6698): `SD` is that
+    /// air device's code, no smoke damper, unless a legend of the set says it is a damper. With
+    /// no schedule and no legend, the rules data's `SD` is one of the codes the trades also mark
+    /// air devices with: a damper by it alone only in a duct at a rated wall.
+    #[test]
+    fn an_air_device_schedules_mark_is_no_damper_and_sd_by_rule_alone_is_ambiguous() {
+        let air = vec![cadaddy_walk3d::AirDeviceType { tag: "SD-2".into(), properties: BTreeMap::new(), source: "M-601".into() }];
+        let sd = meaning_in("SD", "M-101", &[], &air);
+        assert!(sd.as_ref().is_some_and(|m| m.kind.is_none() && m.source.contains("air device schedule") && m.source.contains("SD-2")), "{sd:?}");
+        // Another code of the same set is still the rules data's.
+        assert!(meaning_in("FSD", "M-101", &[], &air).is_some_and(|m| m.kind.is_some_and(|k| k.kind == "fire_smoke")));
+        // The set's legend first: SD = SMOKE DAMPER there is a damper whatever the schedule.
+        let rows = legend(&legend_sheet(0.0, 100.0, &[("SD", "SMOKE DAMPER"), ("FD", "FIRE DAMPER")]), "M-001");
+        assert!(meaning_in("SD", "M-101", &rows, &air).is_some_and(|m| m.kind.is_some_and(|k| k.kind == "smoke")));
+        // By the rules data alone: SD is ambiguous, FSD not; a legend's SD is not.
+        let by_rule = |code: &str, set: &[LegendEntry]| {
+            let m = meaning_in(code, "M-101", set, &[]).expect("known");
+            let f = Found { code: code.into(), kind_source: m.source, ..Found::default() };
+            air_device_code_by_rule(&f)
+        };
+        assert!(by_rule("SD", &[]));
+        assert!(by_rule("CD", &[]));
+        assert!(!by_rule("FSD", &[]));
+        assert!(!by_rule("SD", &rows));
     }
 
     #[test]
@@ -1248,7 +1295,7 @@ mod tests {
         let mut segs = hex;
         segs.push((Vec2::new(101.8, 96.5), Vec2::new(101.8, 80.0)));
         segs.push((Vec2::new(101.8, 80.0), Vec2::new(110.0, 70.0)));
-        let known = |c: &str| meaning(c, "M-101", &rows).is_some_and(|m| m.kind.is_some());
+        let known = |c: &str| meaning_in(c, "M-101", &rows, &[]).is_some_and(|m| m.kind.is_some());
         let tags = tags(&texts, &segs, &[], &rows, &known);
         assert_eq!(tags.len(), 2, "{tags:?}");
         let fsd = tags.iter().find(|t| t.code == "FSD").expect("fsd");

@@ -1419,9 +1419,58 @@
     }
    ]
   },
-  "equipment.air_device_system": {
-   "source": "trade practice: an air device mark's letters and the air system it serves (CD-1: supply) (moved from equip_reader.rs)",
+  "equipment.air_device_duty_words": {
+   "source": "drafting convention: the words an air device schedule row's type or description prints (`SUPPLY DIFFUSER`, `RETURN GRILLE`, `EXHAUST REGISTER`) and the air system the device serves; the first word the row prints, in this order, decides (Q6698)",
    "pairs": [
+    [
+     "EXHAUST",
+     "EA"
+    ],
+    [
+     "TRANSFER",
+     "RA"
+    ],
+    [
+     "RETURN",
+     "RA"
+    ],
+    [
+     "SUPPLY",
+     "SA"
+    ],
+    [
+     "DIFFUSER",
+     "SA"
+    ]
+   ]
+  },
+  "equipment.air_device_system": {
+   "source": "trade practice: an air device mark's letters and the air system it serves (CD-1: supply; S-1 supply, R-1 return, E-1 exhaust, the one-letter marks a mechanical plan tags its diffusers and grilles with, and SA1, RA1, EA1, types named by the air system they serve, Q6698; T- is left out: it marks thermostats too) (moved from equip_reader.rs)",
+   "pairs": [
+    [
+     "SA",
+     "SA"
+    ],
+    [
+     "RA",
+     "RA"
+    ],
+    [
+     "EA",
+     "EA"
+    ],
+    [
+     "S",
+     "SA"
+    ],
+    [
+     "R",
+     "RA"
+    ],
+    [
+     "E",
+     "EA"
+    ],
     [
      "CD",
      "SA"
@@ -1489,7 +1538,8 @@
     "furnace",
     "vav",
     "mixing_box",
-    "heat_pump"
+    "heat_pump",
+    "air_conditioning"
    ]
   },
   "equipment.control_marks": {
@@ -1715,11 +1765,63 @@
     [
      "EUH",
      "unit_heater"
+    ],
+    [
+     "CUH",
+     "unit_heater"
+    ],
+    [
+     "MAU",
+     "make_up_air_unit"
+    ],
+    [
+     "MUA",
+     "make_up_air_unit"
+    ],
+    [
+     "KEF",
+     "exhaust_fan"
+    ],
+    [
+     "TEF",
+     "exhaust_fan"
+    ],
+    [
+     "GEF",
+     "exhaust_fan"
+    ],
+    [
+     "KH",
+     "kitchen_hood"
+    ],
+    [
+     "DH",
+     "duct_heater"
+    ],
+    [
+     "EDH",
+     "duct_heater"
+    ],
+    [
+     "EH",
+     "electric_heater"
+    ],
+    [
+     "AC",
+     "air_conditioning_unit"
+    ],
+    [
+     "ACU",
+     "air_conditioning_unit"
+    ],
+    [
+     "ACC",
+     "condensing_unit"
     ]
    ]
   },
   "equipment.kind_by_title_words": {
-   "source": "trade practice: an equipment schedule's title words and the kind of what its rows are, the first pair whose words the title has (a heat pump is no pump, a fan coil unit no fan, a packaged terminal unit no rooftop unit); read before equip_reader.rs `kind_from_title`'s own words (Q6313)",
+   "source": "trade practice: an equipment schedule's title words and the kind of what its rows are, the first pair whose words the title has (a heat pump is no pump, a fan coil unit no fan, a packaged terminal unit no rooftop unit, a relief hood no kitchen hood, a water heater no space heater); read before equip_reader.rs `kind_from_title`'s own words (Q6313); make-up air units, kitchen hoods, air curtains, duct and electric heaters, air conditioning units (Q6702)",
    "pairs": [
     [
      "HEAT PUMP",
@@ -1764,6 +1866,82 @@
     [
      "ROOF HOOD",
      "relief_hood"
+    ],
+    [
+     "MAKE-UP AIR",
+     "make_up_air_unit"
+    ],
+    [
+     "MAKEUP AIR",
+     "make_up_air_unit"
+    ],
+    [
+     "MAKE UP AIR",
+     "make_up_air_unit"
+    ],
+    [
+     "EXHAUST FAN",
+     "exhaust_fan"
+    ],
+    [
+     "KITCHEN HOOD",
+     "kitchen_hood"
+    ],
+    [
+     "EXHAUST HOOD",
+     "kitchen_hood"
+    ],
+    [
+     "HOOD",
+     "kitchen_hood"
+    ],
+    [
+     "AIR CURTAIN",
+     "air_curtain"
+    ],
+    [
+     "DUCT HEATER",
+     "duct_heater"
+    ],
+    [
+     "WATER HEATER",
+     "water_heater"
+    ],
+    [
+     "ELECTRIC HEAT",
+     "electric_heater"
+    ],
+    [
+     "WALL HEATER",
+     "electric_heater"
+    ],
+    [
+     "HEATER",
+     "electric_heater"
+    ],
+    [
+     "ROOFTOP",
+     "rtu"
+    ],
+    [
+     "PACKAGED",
+     "rtu"
+    ],
+    [
+     "AIR CONDITIONING UNIT",
+     "air_conditioning_unit"
+    ],
+    [
+     "AIR CONDITIONER",
+     "air_conditioning_unit"
+    ],
+    [
+     "MINI-SPLIT",
+     "split_system"
+    ],
+    [
+     "MINI SPLIT",
+     "split_system"
     ]
    ]
   },
@@ -3698,6 +3876,25 @@
     "ID"
    ]
   },
+  "schedules.luminaire_quantity_headings": {
+   "source": "format vocabulary of luminaire schedules: the words a column of fixtures per type is headed by (Q6701)",
+   "words": [
+    "QUANTITY",
+    "QUANT",
+    "QTY",
+    "COUNT"
+   ]
+  },
+  "schedules.lamp_column_words": {
+   "source": "format vocabulary of luminaire schedules: words of a column heading about the lamps or light source; a QTY column headed by one, or beside such a column, counts lamps per fixture, not fixtures (Q6701)",
+   "words": [
+    "LAMP",
+    "LAMPS",
+    "SOURCE",
+    "BULB",
+    "BULBS"
+   ]
+  },
   "schedules.not_mark_heading_words": {
    "source": "format vocabulary of luminaire schedules: words of a column heading that name another field than the fixture's mark, so a TYPE under them is not the mark column (a lamp's TYPE under the LAMPS group heading, a MOUNTING TYPE, a VOLTAGE) (fix-lum-schedule-type-column-wrong)",
    "words": [
@@ -4094,6 +4291,15 @@
     "RCP",
     "ROOF PLAN",
     "FLOOR PATTERN"
+   ]
+  },
+  "sheets.part_floor_plan_title_words": {
+   "source": "A floor plan title that qualifies the plan as one part of the building (its shell, its core, its slab), drawn beside the storey's own floor plan: where a level has a floor plan with no such word (nor a word of sheets.not_floor_plan_title_words), the level is drafted and built from that one (Q6676). Ranking only: a level whose one floor plan is so titled is still built from it. (drafting convention: general, no job's title)",
+   "words": [
+    "SHELL",
+    "CORE",
+    "SLAB",
+    "UNDERSLAB"
    ]
   },
   "sheets.import_discipline_prefix": {
@@ -4558,6 +4764,26 @@
       "LOW VOLTAGE"
      ]
     }
+   ]
+  },
+  "devices.trade_table_words": {
+   "source": "drafting convention: words of a legend's or schedule's heading that name a trade that draws devices (`ELECTRICAL LEGEND`, `FIRE ALARM SYMBOLS`); such a table on an architectural, structural or general sheet still types device marks (Q6683)",
+   "words": [
+    "ELECTRICAL",
+    "LIGHTING",
+    "LUMINAIRE",
+    "POWER",
+    "FIRE ALARM",
+    "LOW VOLTAGE",
+    "TECHNOLOGY",
+    "TELECOM",
+    "SECURITY",
+    "PLUMBING",
+    "MECHANICAL",
+    "HVAC",
+    "FIRE PROTECTION",
+    "SPRINKLER",
+    "DEVICE"
    ]
   },
   "sheets.trade_heading_words": {
