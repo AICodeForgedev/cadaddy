@@ -3484,6 +3484,7 @@ mod tests {
                     ceiling(2, rect(144.0, 2.4375, 240.0, 120.0), 100.0, false),
                     ceiling(3, rect(0.0, -120.0, 240.0, -2.4375), 96.0, soffit),
                 ],
+                over: Default::default(),
             };
             let mut batch = Batch::default();
             let only = |t: &str| t == "drywall";

@@ -862,7 +862,15 @@ mod tests {
     }
 
     fn ctx(rooms: Vec<RoomEl>) -> Ctx {
-        Ctx { upf: 12.0, rooms, devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default() }
+        Ctx {
+            upf: 12.0,
+            rooms,
+            devices: Vec::new(),
+            in_wall: InWallIndex::default(),
+            units: InWallIndex::default(),
+            ceilings: Vec::new(),
+            over: Default::default(),
+        }
     }
 
     fn room(h: u64, x0: f64, x1: f64) -> RoomEl {
