@@ -21,6 +21,26 @@
     {"words": ["HOSE", "EYEWASH", "MIXING VALVE", "WATER VALVE", "BOOSTER", "EXPANSION TANK"], "systems": ["CW"]}
   ],
   "system_names": {"SAN": "waste", "V": "vent", "CW": "cold_water", "HW": "hot_water"},
+  "drain_stacks": {
+    "about": "Drainage above grade leaves its storey only by a stack (fix-plumbing-no-vertical-pipe): each connected set of a storey's drains (its waste mains and branches, drawn or filled in) that no stack or riser of their system serves is carried down by one to the building drain; a set within reach of a stack is joined to it by a level arm",
+    "systems": ["SAN"],
+    "reach_ft": 6.0,
+    "min_size_in": 3.0,
+    "basis": "code and trade practice: a horizontal drain above grade empties into a stack or the building drain (IPC chapter 7), so each storey's drains no stack serves are carried down by a stack at their point nearest the building drain, standing on the lowest floor and going on below the slab into it; the stack is not smaller than the largest branch it serves (IPC 710.1.2) nor 3 in. where it serves a water closet (IPC 710.1.4); drains within reach of a stack are joined to it by a level arm falling to it",
+    "arm_basis": "trade practice: a storey's drains beside a stack are joined to it by a level arm falling to it at the code's slope (IPC 704.1)"
+  },
+  "stack_tags": {
+    "about": "A stack or riser tag the plumbing plans letter: its size, its line and its direction (`4\" SAN UP`, `3\" VENT STACK`, `2\" CW UP`, `4\" W DN`) is a vertical run through the storeys it names",
+    "systems": [
+      {"words": ["WASTE", "SOIL", "SAN", "SANITARY", "W", "SS"], "system": "SAN"},
+      {"words": ["VENT", "V", "VTR"], "system": "V"},
+      {"words": ["HWR", "HWC"], "system": "HWR"},
+      {"words": ["HW", "DHW"], "system": "HW"},
+      {"words": ["CW", "DCW"], "system": "CW"}
+    ],
+    "up_words": ["UP", "STACK", "STACKS", "RISER", "VTR"],
+    "down_words": ["DN", "DOWN"]
+  },
   "fixture_legs": {
     "about": "Each fixture connection's vertical leg to the run that serves it (fix-plumbing-no-vertical-pipe): water from the main's height down the wet wall to the fixture's supply rough-in, waste from the trap arm down to the drain below, vent from the trap arm up to the vent run; where the run is not under or over the fixture, a level arm at the run's height (a drain's falling to it) joins the leg to it, and a riser in reach is joined by a level arm at the fixture's rough-in",
     "water": ["CW", "HW"],

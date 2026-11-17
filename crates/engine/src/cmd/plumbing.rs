@@ -41,6 +41,88 @@ struct Rules {
     fixture_systems: Vec<String>,
     /// Each fixture connection's vertical leg ([`fixture_legs`]).
     fixture_legs: LegRules,
+    /// The stacks a storey's drains no stack serves are carried down by ([`drain_stacks`]).
+    drain_stacks: DrainStackRules,
+    /// How a stack or riser tag is read ([`stack_tag`]).
+    stack_tags: StackTagRules,
+}
+
+/// The rules data of [`drain_stacks`] (`plumbing.json` `drain_stacks`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DrainStackRules {
+    systems: Vec<String>,
+    /// A storey's drains this close to a stack (feet) are joined to it by an arm.
+    reach_ft: f64,
+    min_size_in: f64,
+    basis: String,
+    arm_basis: String,
+}
+
+/// The rules data of [`stack_tag`] (`plumbing.json` `stack_tags`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StackTagRules {
+    systems: Vec<StackTagSystem>,
+    up_words: Vec<String>,
+    down_words: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StackTagSystem {
+    words: Vec<String>,
+    system: String,
+}
+
+/// A stack or riser tag read ([`stack_tag`]): its line, its size (inches), and whether it goes
+/// down from the storey it is lettered on (`DN`) rather than up through it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StackTag {
+    pub system: String,
+    pub size_in: f64,
+    pub down: bool,
+}
+
+/// A pipe size at the start of a label: `4"`, `1-1/2"`, `1 1/2"`, `4 IN`, `4IN` (inches; at most
+/// 12).
+fn leading_size(label: &str) -> Option<(f64, &str)> {
+    let t = label.trim_start();
+    let (num, rest) = if let Some((n, r)) = t.split_once('"') {
+        (n, r)
+    } else {
+        let digits_end = t.find(|c: char| !(c.is_ascii_digit() || c == '/' || c == '-' || c == ' ' || c == '.'))?;
+        let (n, r) = t.split_at(digits_end);
+        let r = r.strip_prefix("IN").filter(|r| r.is_empty() || r.starts_with(|c: char| !c.is_ascii_alphanumeric()))?;
+        (n, r)
+    };
+    let num = num.trim().replace('-', " ");
+    if num.is_empty() || num.len() > 12 {
+        return None;
+    }
+    let mut total = 0.0;
+    for part in num.split_whitespace().take(2) {
+        total += match part.split_once('/') {
+            Some((a, b)) => a.parse::<f64>().ok()? / b.parse::<f64>().ok().filter(|b| *b > 0.0)?,
+            None => part.parse::<f64>().ok()?,
+        };
+    }
+    (total > 0.0 && total <= 12.0).then_some((total, rest))
+}
+
+/// A stack or riser tag (`4" SAN UP`, `3" WASTE STACK VENT`, `2" CW UP`, `4 IN W DN`, any case):
+/// a size, then a word naming its line and a word naming its direction (rules data
+/// `stack_tags`). The first line word wins (`W&V` is a waste stack). `None`: not a stack tag.
+pub(crate) fn stack_tag(label: &str) -> Option<StackTag> {
+    let up = label.to_ascii_uppercase();
+    let (size_in, rest) = leading_size(&up)?;
+    let r = rules();
+    let st = &r.stack_tags;
+    let words: Vec<&str> = rest.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(12).collect();
+    let system = words.iter().find_map(|w| st.systems.iter().find(|s| s.words.iter().any(|x| x == w)).map(|s| s.system.clone()))?;
+    let down = words.iter().any(|w| st.down_words.iter().any(|x| x == w));
+    let upward = words.iter().any(|w| st.up_words.iter().any(|x| x == w));
+    (down || upward).then_some(StackTag { system, size_in, down: down && !upward })
 }
 
 /// The rules data of the fixtures' vertical legs (`plumbing.json` `fixture_legs`).
@@ -380,6 +462,54 @@ const MAX_LEG_FIXTURES: usize = 100_000;
 /// Most fixture lines listed by name as unserved.
 const MAX_UNSERVED_LISTED: usize = 40;
 
+/// The building's storeys lowest first: name, elevation (feet), and where its plan sits.
+fn storey_anchors(sp: &BuildingSpec) -> Vec<(String, f64, Vec2)> {
+    storeys(sp).into_iter().filter_map(|l| Some((l.name.clone(), l.elevation_ft, anchor(l)?))).collect()
+}
+
+/// How far under a storey's floor (feet: its floor/ceiling assembly) a riser from below may end
+/// and still serve the storey (a stack carried up to the storey's drains in its floor).
+const UNDER_FLOOR_FT: f64 = 3.0;
+
+/// The risers on `storey`: its own, and those from another storey reaching it (up into its floor
+/// assembly, [`UNDER_FLOOR_FT`]: a stack is one riser from the lowest storey it serves, [`continuous_risers`]),
+/// each at its place on the storey's plan (its `storey_points` there, else carried by the levels'
+/// anchors) with its height span over the storey's floor: (run, point, low, high).
+fn storey_risers(
+    sp: &BuildingSpec,
+    levels: &[(String, f64, Vec2)],
+    storey: &str,
+    same_floor: &dyn Fn(&str, &str) -> bool,
+) -> Vec<(usize, [f64; 2], f64, f64)> {
+    let here = levels.iter().find(|(n, ..)| same_floor(n, storey));
+    sp.mep
+        .runs
+        .iter()
+        .enumerate()
+        .take(MAX_ITEMS)
+        .filter_map(|(i, run)| {
+            let top = run.top_ft.filter(|t| t.is_finite())?;
+            let [p] = run.points.as_slice() else { return None };
+            let lo = run.bottoms_ft.first().copied().filter(|b| b.is_finite()).unwrap_or(0.0);
+            let (lo, hi) = (lo.min(top), lo.max(top));
+            if same_floor(&run.level, storey) {
+                return Some((i, *p, lo, hi));
+            }
+            let (name, e, a) = here?;
+            let (_, e0, a0) = levels.iter().find(|(n, ..)| *n == run.level)?;
+            let (lo, hi) = (e0 + lo - e, e0 + hi - e);
+            if hi < -UNDER_FLOOR_FT || lo > 0.0 {
+                return None;
+            }
+            let at = run.storey_points.get(name).copied().unwrap_or_else(|| {
+                let q = Vec2::new(p[0], p[1]) - *a0 + *a;
+                [q.x, q.y]
+            });
+            Some((i, at, lo, hi))
+        })
+        .collect()
+}
+
 /// A run laid in by [`fixture_legs`] on storey `level`: `template`'s system and sheet, the rest its own.
 fn leg_run(
     template: &cadaddy_walk3d::MepRun,
@@ -434,23 +564,7 @@ pub(crate) fn fixture_legs(sp: &mut BuildingSpec, fixtures: &[LegFixture], same_
         by_level.entry(run.level.as_str()).or_default().push(i);
     }
     let mut floor_runs: HashMap<String, Vec<usize>> = HashMap::new();
-    // The risers on each storey: its own, and those from another storey passing through it (a
-    // stack is one riser from the lowest storey it serves, `continuous_risers`), each at its place
-    // on the storey's plan, its height span over the storey's floor: (run, point, low, high).
-    let levels: Vec<(String, f64, Vec2)> = storeys(sp).into_iter().filter_map(|l| Some((l.name.clone(), l.elevation_ft, anchor(l)?))).collect();
-    let all_risers: Vec<(usize, &str, [f64; 2], f64, f64)> = sp
-        .mep
-        .runs
-        .iter()
-        .enumerate()
-        .take(MAX_ITEMS)
-        .filter_map(|(i, run)| {
-            let top = run.top_ft.filter(|t| t.is_finite())?;
-            let [p] = run.points.as_slice() else { return None };
-            let lo = run.bottoms_ft.first().copied().filter(|b| b.is_finite()).unwrap_or(0.0);
-            Some((i, run.level.as_str(), *p, lo.min(top), lo.max(top)))
-        })
-        .collect();
+    let levels = storey_anchors(sp);
     let mut floor_risers: HashMap<String, Vec<(usize, [f64; 2], f64, f64)>> = HashMap::new();
     let (mut legs, mut arms, mut to_risers, mut stack_vented, mut already) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut legs_ft: BTreeMap<String, f64> = BTreeMap::new();
@@ -465,29 +579,8 @@ pub(crate) fn fixture_legs(sp: &mut BuildingSpec, fixtures: &[LegFixture], same_
         let on: &Vec<usize> = floor_runs
             .entry(f.level.clone())
             .or_insert_with(|| by_level.iter().filter(|(l, _)| same_floor(l, &f.level)).flat_map(|(_, v)| v.iter().copied()).collect());
-        let risers_here: &Vec<(usize, [f64; 2], f64, f64)> = floor_risers.entry(f.level.clone()).or_insert_with(|| {
-            let here = levels.iter().find(|(n, ..)| same_floor(n, &f.level));
-            all_risers
-                .iter()
-                .filter_map(|&(i, level, p, lo, hi)| {
-                    if same_floor(level, &f.level) {
-                        return Some((i, p, lo, hi));
-                    }
-                    // Another storey's riser: through this one (more than a foot into it)?
-                    let (name, e, a) = here?;
-                    let (_, e0, a0) = levels.iter().find(|(n, ..)| n == level)?;
-                    let (lo, hi) = (e0 + lo - e, e0 + hi - e);
-                    if hi < 1.0 || lo > 0.0 {
-                        return None;
-                    }
-                    let at = sp.mep.runs.get(i).and_then(|r| r.storey_points.get(name).copied()).unwrap_or_else(|| {
-                        let q = Vec2::new(p[0], p[1]) - *a0 + *a;
-                        [q.x, q.y]
-                    });
-                    Some((i, at, lo, hi))
-                })
-                .collect()
-        });
+        let risers_here: &Vec<(usize, [f64; 2], f64, f64)> =
+            floor_risers.entry(f.level.clone()).or_insert_with(|| storey_risers(sp, &levels, &f.level, same_floor));
         // The storey's name as its runs give it (else the fixture's).
         let floor_name = on.iter().filter_map(|&i| sp.mep.runs.get(i)).map(|x| x.level.clone()).next().unwrap_or_else(|| f.level.clone());
         for sys in &f.lines {
@@ -668,6 +761,195 @@ pub(crate) fn fixture_legs(sp: &mut BuildingSpec, fixtures: &[LegFixture], same_
         "arms": arms, "arms_ft": round(arms_ft), "to_risers": to_risers, "stack_vented": stack_vented,
         "already": already, "unserved": n_unserved, "unserved_listed": unserved,
         "basis": format!("{} {}", lr.leg_basis, lr.rough_in_basis),
+    })
+}
+
+/// Most drains of one storey [`drain_stacks`] groups (each pair is compared).
+const MAX_STOREY_DRAINS: usize = 4_000;
+
+/// A drain's centre height at its `k`th vertex (feet over its floor): its bottom there (the
+/// segment's from that vertex, the last one's at the end, fallen along it) plus half its size.
+fn drain_centre_at(run: &cadaddy_walk3d::MepRun, k: usize, upf: f64) -> f64 {
+    let seg = k.min(run.points.len().saturating_sub(2));
+    let bottom = run.bottoms_ft.get(seg).or(run.bottoms_ft.last()).copied().unwrap_or(0.0);
+    let fall = if k > seg {
+        match (run.points.get(seg), run.points.get(seg + 1)) {
+            (Some(a), Some(b)) => run.slope_in_per_ft.max(0.0) / 12.0 * (b[0] - a[0]).hypot(b[1] - a[1]) / upf,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    bottom - fall + run.size_in[0].max(0.0) / 24.0
+}
+
+/// The stacks the storeys above the lowest drain down by: each connected set of a storey's drains
+/// (rules data `drain_stacks.systems`; runs whose ends touch another's path within `joint_ft`)
+/// that no stack or riser of their system on the storey (its own, or one passing through it)
+/// reaches is carried down by a stack at its point nearest the lowest storey's drains (the
+/// building drain; else at its lowest invert), standing on the lowest floor ([`STACK_GOES_BELOW`])
+/// up to the drain's height, as large as its largest drain and at least the rules data's
+/// `min_size_in`; a set within `reach_ft` of a stack is joined to it by a level arm falling to it.
+/// The storeys are taken from the top down, so a lower storey's drains under a stack already
+/// carried down are joined to it, not given a second one. Every run laid in is marked inferred
+/// with its basis. The counts.
+pub(crate) fn drain_stacks(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &str) -> bool) -> Value {
+    let r = rules();
+    let ds = &r.drain_stacks;
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let joint = r.fixture_legs.joint_ft.max(0.0) * upf;
+    let join = r.stack_join_ft.max(0.0) * upf;
+    let reach = ds.reach_ft.max(0.0) * upf;
+    let levels = storey_anchors(sp);
+    let Some((lowest, e_low, a_low)) = levels.first().cloned() else { return json!({"stacks": 0}) };
+    let drain = |run: &cadaddy_walk3d::MepRun| ds.systems.contains(&run.system) && run.top_ft.is_none() && run.points.len() >= 2;
+    // The building drain: the lowest storey's drains, on its plan.
+    let building: Vec<([f64; 2], [f64; 2])> = sp
+        .mep
+        .runs
+        .iter()
+        .take(MAX_ITEMS)
+        .filter(|x| drain(x) && same_floor(&x.level, &lowest))
+        .flat_map(|x| x.points.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>())
+        .collect();
+    let (mut stacks, mut joined, mut served) = (0usize, 0usize, 0usize);
+    let mut stack_ft = 0.0;
+    let mut by_storey: BTreeMap<String, usize> = BTreeMap::new();
+    for (storey, e, a) in levels.iter().skip(1).rev() {
+        let mine: Vec<usize> = sp
+            .mep
+            .runs
+            .iter()
+            .enumerate()
+            .take(MAX_ITEMS)
+            .filter(|(_, x)| drain(x) && same_floor(&x.level, storey))
+            .map(|(i, _)| i)
+            .take(MAX_STOREY_DRAINS)
+            .collect();
+        if mine.is_empty() {
+            continue;
+        }
+        // Group the storey's drains: two touch where an end of one is on the other's path.
+        let mut parent: Vec<usize> = (0..mine.len()).collect();
+        fn find(p: &mut [usize], mut i: usize) -> usize {
+            while let Some(&q) = p.get(i) {
+                if q == i {
+                    break;
+                }
+                let up = p.get(q).copied().unwrap_or(q);
+                if let Some(x) = p.get_mut(i) {
+                    *x = up;
+                }
+                i = q;
+            }
+            i
+        }
+        let touches = |x: &cadaddy_walk3d::MepRun, y: &cadaddy_walk3d::MepRun| {
+            let ends = |u: &cadaddy_walk3d::MepRun| [u.points.first().copied(), u.points.last().copied()];
+            ends(x).into_iter().flatten().any(|p| y.points.windows(2).any(|w| super::waterfill::to_segment(p, w[0], w[1]).0 <= joint))
+                || ends(y).into_iter().flatten().any(|p| x.points.windows(2).any(|w| super::waterfill::to_segment(p, w[0], w[1]).0 <= joint))
+        };
+        for (ia, &i) in mine.iter().enumerate() {
+            for (ib, &j) in mine.iter().enumerate().skip(ia + 1) {
+                let (Some(x), Some(y)) = (sp.mep.runs.get(i), sp.mep.runs.get(j)) else { continue };
+                if touches(x, y) {
+                    let (ra, rb) = (find(&mut parent, ia), find(&mut parent, ib));
+                    if let Some(v) = parent.get_mut(ra) {
+                        *v = rb;
+                    }
+                }
+            }
+        }
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (ia, &i) in mine.iter().enumerate() {
+            groups.entry(find(&mut parent, ia)).or_default().push(i);
+        }
+        let risers: Vec<(usize, [f64; 2], f64, f64)> = storey_risers(sp, &levels, storey, same_floor)
+            .into_iter()
+            .filter(|(i, ..)| sp.mep.runs.get(*i).is_some_and(|x| ds.systems.contains(&x.system)))
+            .collect();
+        let floor_name = mine.first().and_then(|&i| sp.mep.runs.get(i)).map_or_else(|| storey.clone(), |x| x.level.clone());
+        let mut laid: Vec<cadaddy_walk3d::MepRun> = Vec::new();
+        for group in groups.values() {
+            // The nearest stack or riser to the group: (distance, riser point, point on the
+            // group's path, the drain's centre there, the drain, the riser's span).
+            let mut near: Option<(f64, [f64; 2], [f64; 2], f64, usize, f64, f64)> = None;
+            for &i in group {
+                let Some(x) = sp.mep.runs.get(i) else { continue };
+                for (k, w) in x.points.windows(2).enumerate() {
+                    for &(_, p, lo, hi) in &risers {
+                        let (d, q, u) = super::waterfill::to_segment(p, w[0], w[1]);
+                        if near.is_none_or(|n| d < n.0) {
+                            let bottom = x.bottoms_ft.get(k).or(x.bottoms_ft.last()).copied().unwrap_or(0.0);
+                            let seg = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / upf;
+                            let z = bottom - x.slope_in_per_ft.max(0.0) / 12.0 * seg * u + x.size_in[0].max(0.0) / 24.0;
+                            near = Some((d, p, q, z, i, lo, hi));
+                        }
+                    }
+                }
+            }
+            match near {
+                Some((d, ..)) if d <= join => served += 1,
+                Some((d, p, q, z, i, lo, hi)) if d <= reach => {
+                    let Some(template) = sp.mep.runs.get(i) else { continue };
+                    let size = template.size_in[0].max(0.0);
+                    let slope = slope_for(&r, size).map_or(0.0, |s| s.0);
+                    let z = z.clamp(lo, hi);
+                    let mut arm = leg_run(template, &floor_name, vec![q, p], size, z - size / 24.0, None);
+                    arm.slope_in_per_ft = slope;
+                    arm.height_source = format!("{ARM_SOURCE} from {storey}'s drains to the stack beside them)");
+                    super::provenance::set_run(&mut arm, cadaddy_walk3d::Made::Inferred, ds.arm_basis.clone());
+                    laid.push(arm);
+                    joined += 1;
+                }
+                _ => {
+                    // The group's point nearest the building drain (on the lowest storey's plan),
+                    // else its lowest; its drain's centre there.
+                    let mut best: Option<(f64, [f64; 2], f64, usize)> = None;
+                    for &i in group {
+                        let Some(x) = sp.mep.runs.get(i) else { continue };
+                        for (k, v) in x.points.iter().enumerate() {
+                            let z = drain_centre_at(x, k, upf);
+                            let on_low = [v[0] - a.x + a_low.x, v[1] - a.y + a_low.y];
+                            let score = if building.is_empty() {
+                                z
+                            } else {
+                                building.iter().map(|(p, q)| super::waterfill::to_segment(on_low, *p, *q).0).fold(f64::INFINITY, f64::min)
+                            };
+                            if z.is_finite() && best.is_none_or(|b| score < b.0) {
+                                best = Some((score, *v, z, i));
+                            }
+                        }
+                    }
+                    let Some((_, v, z, i)) = best else { continue };
+                    let Some(template) = sp.mep.runs.get(i) else { continue };
+                    let top = e - e_low + z;
+                    if !(top.is_finite() && top > 0.0) {
+                        continue;
+                    }
+                    let size = group
+                        .iter()
+                        .filter_map(|&i| sp.mep.runs.get(i))
+                        .map(|x| x.size_in[0])
+                        .filter(|z| z.is_finite())
+                        .fold(ds.min_size_in.max(0.0), f64::max);
+                    let at = [v[0] - a.x + a_low.x, v[1] - a.y + a_low.y];
+                    let mut stack = leg_run(template, &lowest, vec![at], size, 0.0, Some(top));
+                    stack.height_source = format!("inferred (stack from {storey}'s drains down to the lowest floor; {STACK_GOES_BELOW})");
+                    super::provenance::set_run(&mut stack, cadaddy_walk3d::Made::Inferred, ds.basis.clone());
+                    laid.push(stack);
+                    stacks += 1;
+                    stack_ft += top;
+                    *by_storey.entry(storey.clone()).or_default() += 1;
+                }
+            }
+        }
+        // Laid now, so the storeys below see these stacks passing through them.
+        sp.mep.runs.extend(laid);
+    }
+    json!({
+        "stacks": stacks, "stacks_ft": (stack_ft * 10.0).round() / 10.0, "by_storey": by_storey,
+        "joined_by_arm": joined, "served_already": served, "basis": ds.basis,
     })
 }
 
@@ -1304,6 +1586,86 @@ mod tests {
         assert_eq!(out["stack_vented"], 4, "{out}");
         assert_eq!(out["unserved"], 2 + 4, "{out}");
         assert!(out["unserved_listed"].as_array().is_some_and(|a| a.iter().any(|s| s.as_str().is_some_and(|s| s.contains("L-9")))), "{out}");
+    }
+
+    #[test]
+    fn a_stack_or_riser_tag_is_its_size_line_and_direction() {
+        let t = |s: &str| stack_tag(s).map(|t| (t.system, t.size_in, t.down));
+        assert_eq!(t("4\" SAN UP"), Some(("SAN".into(), 4.0, false)));
+        assert_eq!(t("4 in SAN UP"), Some(("SAN".into(), 4.0, false)));
+        assert_eq!(t("3\" WASTE STACK VENT"), Some(("SAN".into(), 3.0, false)), "the first line word wins");
+        assert_eq!(t("2\" VENT STACK"), Some(("V".into(), 2.0, false)));
+        assert_eq!(t("2-1/2\"CW UP TO 2ND FLOOR"), Some(("CW".into(), 2.5, false)));
+        assert_eq!(t("4\" W&V DN"), Some(("SAN".into(), 4.0, true)));
+        assert_eq!(t("1 1/2\" HWR RISER"), Some(("HWR".into(), 1.5, false)));
+        // A size and a line with no direction, a direction with no size: not a stack.
+        assert_eq!(t("1 1/2\" CW SUPPLY TO HYDRANT"), None);
+        assert_eq!(t("SAN UP"), None);
+        assert_eq!(t("4\" STORM DN"), None, "a storm leader is the roof drainage's");
+        assert_eq!(t("24\" SAN UP"), None, "no pipe size");
+    }
+
+    /// Three storeys: the building drain under the ground floor's slab, and on each storey above
+    /// the waste main of its rooms in the floor, 30 ft from any stack (the plans letter none).
+    fn upper_drains() -> BuildingSpec {
+        let mut sp = spec();
+        sp.mep.systems.push(
+            serde_json::from_value(json!({"name": "SAN", "kind": "pipe", "layer": "SAN", "size_in": [3.0, 0.0], "bottom_ft": 0.0}))
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let mut building = run("SAN", "Level 1", vec![[100.0, 100.0], [100.0, 1300.0]], 4.0, None);
+        building.bottoms_ft = vec![-1.5];
+        sp.mep.runs.push(building);
+        for (k, level) in ["Level 2", "Level 3"].iter().enumerate() {
+            let x = 10_000.0 * (k + 1) as f64;
+            // A main and a branch teed into it: one set of drains.
+            let mut main = run("SAN", level, vec![[x + 1200.0, 500.0], [x + 460.0, 500.0]], 3.0, None);
+            main.bottoms_ft = vec![-0.5];
+            main.slope_in_per_ft = 0.125;
+            let mut branch = run("SAN", level, vec![[x + 800.0, 700.0], [x + 800.0, 500.0]], 2.0, None);
+            branch.bottoms_ft = vec![-0.4];
+            sp.mep.runs.push(main);
+            sp.mep.runs.push(branch);
+        }
+        sp
+    }
+
+    #[test]
+    fn a_storeys_drains_no_stack_serves_go_down_by_one_to_the_building_drain() {
+        let mut sp = upper_drains();
+        let mut second = run("SAN", "Level 2", vec![[10_410.0, 540.0], [10_410.0, 900.0]], 2.0, None);
+        second.bottoms_ft = vec![-0.4];
+        sp.mep.runs.push(second);
+        let same = |a: &str, b: &str| a == b;
+        let n = sp.mep.runs.len();
+        let out = drain_stacks(&mut sp, &same);
+        // One stack, laid for the top storey at its drains' end nearest the building drain; the
+        // storey under it, whose drains stack with them, joins the same stack; a drain of its own
+        // about 5 ft from that stack is joined to it by an arm.
+        assert_eq!(out["stacks"], 1, "{out}");
+        assert_eq!(out["served_already"], 1, "{out}");
+        assert_eq!(out["joined_by_arm"], 1, "{out}");
+        let new: Vec<&cadaddy_walk3d::MepRun> = sp.mep.runs.iter().skip(n).collect();
+        let stack = new.iter().find(|r| r.top_ft.is_some()).unwrap_or_else(|| panic!("{out}"));
+        assert_eq!(stack.level, "Level 1", "it stands on the lowest floor");
+        assert_eq!(stack.points, vec![[460.0, 500.0]], "at the drains' end nearest the building drain, on the lowest plan");
+        assert_eq!(stack.bottoms_ft, vec![0.0]);
+        assert!(stack.height_source.contains(STACK_GOES_BELOW), "{}", stack.height_source);
+        // Up to the top storey's drain, in its floor: 20 ft up, less the drain's depth there.
+        let top = stack.top_ft.unwrap_or(0.0);
+        assert!(top > 18.5 && top < 20.0, "{top}");
+        assert_eq!(stack.size_in[0], 3.0);
+        assert_eq!(stack.made, cadaddy_walk3d::Made::Inferred);
+        let arm = new.iter().find(|r| r.top_ft.is_none()).unwrap_or_else(|| panic!("{out}"));
+        assert_eq!((arm.level.as_str(), arm.points.last().copied()), ("Level 2", Some([10_460.0, 500.0])), "{arm:?}");
+        // A rerun lays nothing more.
+        let again = drain_stacks(&mut sp, &same);
+        assert_eq!((again["stacks"].as_u64(), again["joined_by_arm"].as_u64()), (Some(0), Some(0)), "{again}");
+        // A stack drawn at the drains already: nothing laid.
+        let mut drawn = upper_drains();
+        drawn.mep.runs.push(run("SAN", "Level 1", vec![[460.0, 500.0]], 3.0, Some(30.0)));
+        let out = drain_stacks(&mut drawn, &same);
+        assert_eq!((out["stacks"].as_u64(), out["served_already"].as_u64()), (Some(0), Some(2)), "{out}");
     }
 
     #[test]
