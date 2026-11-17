@@ -55,6 +55,7 @@ use super::*;
 use crate::{Result, Session};
 
 mod bearings;
+mod ceilboard;
 mod docs;
 mod floors;
 pub(crate) mod headers;
