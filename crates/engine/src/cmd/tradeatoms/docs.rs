@@ -45,7 +45,7 @@ pub(crate) struct Fact {
 }
 
 impl Fact {
-    fn new(key: &str, value: impl Into<String>, number: Option<f64>, source: &str, quote: &str) -> Fact {
+    pub(super) fn new(key: &str, value: impl Into<String>, number: Option<f64>, source: &str, quote: &str) -> Fact {
         Fact {
             trade: key.split('.').next().unwrap_or_default().to_string(),
             key: key.to_string(),
@@ -182,6 +182,8 @@ pub(crate) fn rule_path(key: &str) -> Option<&'static str> {
         "framing.joist_depth_in" => "framing.joist_depth_in",
         "framing.truss_spacing_in" => "framing.truss_spacing_in",
         "framing.roof_sheathing_in" => "framing.roof_sheathing_in",
+        "framing.girder_bearing_studs" => "framing.girder_bearing_studs",
+        "framing.girder_pack_continuous" => "framing.girder_pack_continuous",
         "finishes.paint_coats" => "finishes.paint_coats",
         _ => return None,
     })
@@ -764,6 +766,8 @@ fn wire_style(u: &str) -> Option<String> {
 fn framing_facts(lines: &[(usize, &str)], title: &str, src: &dyn Fn(usize) -> String, out: &mut Vec<Fact>) {
     let joist_doc = title.contains("JOIST") || title.contains("EWP");
     let truss_doc = title.contains("TRUSS");
+    // A girder's stud pack a framing section or truss document calls for (Q6754).
+    super::bearings::line_facts(lines, src, out);
     if joist_doc {
         let at = lines.first().map_or(0, |l| l.0);
         out.push(Fact::new("framing.floor_framing", "I-joists", None, &src(at), title.trim()));
