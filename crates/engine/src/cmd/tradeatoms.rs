@@ -54,6 +54,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{Result, Session};
 
+mod bearings;
 mod docs;
 mod floors;
 pub(crate) mod headers;
@@ -64,6 +65,7 @@ mod rooms;
 pub(crate) mod sections;
 mod walls;
 
+pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
 pub(crate) use docs::Fact;
 pub(crate) use walls::{jambs_of, off_jambs, studs_of};
 
@@ -404,6 +406,9 @@ pub(crate) struct Batch {
     pub missing: BTreeMap<String, String>,
     /// Counts a layout keeps for its notes (what it moved or framed, and why).
     pub tally: BTreeMap<String, usize>,
+    /// What the layouts checked, for the report (`wallTops`: the walls' framing under the floor
+    /// and roof framing, Q6768).
+    pub checks: BTreeMap<String, Value>,
 }
 
 impl Batch {
@@ -740,6 +745,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
         "tradePiecesByTrade": emitted.by_trade,
         "tradeNotes": batch.notes.iter().take(40).collect::<Vec<_>>(),
         "tradesMissing": batch.missing,
+        "tradeChecks": batch.checks,
         "tradeIndexRows": rows,
         "tradeMs": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })
@@ -1103,6 +1109,7 @@ fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
         "ms": r["tradeMs"],
         "notes": r["tradeNotes"],
         "missing": r["tradesMissing"],
+        "checks": r["tradeChecks"],
         "indexRows": r["tradeIndexRows"],
     }))
 }

@@ -42,6 +42,9 @@ pub(crate) struct FixtureAt {
     /// Its drainage branch sizes its documents give (schedule row, rough-in table), by system,
     /// with their source ([`FillRules::doc_sizes_of`]): they size its branch before the rule's.
     pub sizes: BTreeMap<String, (f64, String)>,
+    /// `at` is its drain connection ([`super::fixturefit::drain_at`]: a tub's drain end), not
+    /// only its point: a drain line joins it only within the rule's `join_at_drain_ft` of it.
+    pub at_drain: bool,
 }
 
 /// What one system's fill-in on one floor laid in.
@@ -88,7 +91,8 @@ fn reached(runs: &[&MepRun], sys: &str, also: &[String], p: [f64; 2], d: f64) ->
 }
 
 /// Each line of `rule`'s systems a floor's fixtures take with nothing of theirs within the rule's
-/// connect reach (a vent: nor a riser of `stack_vents`, the waste stack it is vented through), laid
+/// connect reach (a fixture at its known drain connection: its `join_at_drain_ft`; a vent: nor a
+/// riser of `stack_vents`, the waste stack it is vented through), laid
 /// in from the floor's runs of that system (`floor_runs`) by the rule: a branch the fixture's size
 /// by its schedule words, marked inferred with the rule's basis. Per system.
 pub(crate) fn fixture_lines(
@@ -104,12 +108,20 @@ pub(crate) fn fixture_lines(
         return out;
     }
     let reach = rule.connect_reach_ft.max(0.0) * upf;
+    // A fixture whose drain connection is known is joined only by a line that comes to it (a
+    // drain line a few feet off is not its arm, Q6757); one known by its point alone, within the
+    // connect reach (its point is only about where it is).
+    let at_drain = super::provenance::rule_data(&rule.id)
+        .get("join_at_drain_ft")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(reach, |v| (v * upf).min(reach));
     for sys in &rule.systems {
         let needs: Vec<Need> = fixtures
             .iter()
             .take(MAX_ITEMS)
             .filter(|f| f.lines.iter().any(|l| l == sys))
-            .filter(|f| !reached(floor_runs, sys, stack_vents, f.at, reach))
+            .filter(|f| !reached(floor_runs, sys, stack_vents, f.at, if f.at_drain { at_drain } else { reach }))
             .map(|f| Need {
                 system: sys.clone(),
                 pts: vec![f.at],
@@ -118,6 +130,7 @@ pub(crate) fn fixture_lines(
                 segs: Vec::new(),
                 size_basis: f.sizes.get(sys).map_or_else(|| rule.id.clone(), |z| z.1.clone()),
                 drawn: true,
+                exact: f.at_drain,
             })
             .collect();
         if needs.is_empty() {
@@ -201,6 +214,7 @@ pub(crate) fn terminal_ducts(sp: &BuildingSpec, rule: &PracticeRule, same_floor:
             segs: Vec::new(),
             size_basis: String::new(),
             drawn: t.made.is_drawn(),
+            exact: false,
         });
     }
     for ((level, sys), needs) in groups {
@@ -359,6 +373,7 @@ mod tests {
             words: words.into(),
             lines: vec!["SAN".into(), "V".into(), "CW".into()],
             sizes: BTreeMap::new(),
+            at_drain: false,
         }
     }
 
