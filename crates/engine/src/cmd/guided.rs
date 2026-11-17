@@ -8300,6 +8300,8 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // The levels whose plans draw their drainage but no water (found before other floors' room
     // pipes are laid into their rooms): the fixtures' water is inferred there.
     let mut no_water_levels: Vec<String> = Vec::new();
+    // Of them, those a note says another floor's service feeds (Q6738), by storey: that floor and why.
+    let mut fed_water: BTreeMap<String, (String, String)> = BTreeMap::new();
     // The trades' documents read before (a resumed job): the draft starts the spec again.
     let prev_trades = super::bspec::current(s, "bim_build").ok().map(|(sp, _)| sp).filter(super::tradeatoms::has_facts).map(|sp| sp.trades);
     let draft_result = s.execute("bspec.draft", &draft_params);
@@ -8703,12 +8705,58 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 let missing_water = levels_without_water(&sp.mep.runs, &floor_plan, &roof);
                 let layout_rooms = if missing_water.is_empty() { Vec::new() } else { job_rooms(job) };
                 let fill = super::waterfill::rules();
+                // What the plumbing plans' notes say feeds those floors (Q6738).
+                let feed_notes = if missing_water.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut n = plumbing_feed_notes(s.doc()?, &job.sheet_regions, &fill.feed);
+                    n.extend(general_feed_notes(job, &fill.feed));
+                    n
+                };
                 no_water_levels.clone_from(&missing_water);
                 for level in missing_water {
                     progress_line(&format!("  {level}: drainage drawn, no domestic water drawn"));
-                    let sources = water_sources(&sp, &layout_rooms, &level, &floor_plan, &fill);
-                    let mine = area_rooms(&layout_rooms, &storey_key(&level));
-                    let what = match super::waterfill::derive(&mine, &level, &sources, upf_runs, &fill) {
+                    let key = storey_key(&level);
+                    let learned = job.rules.iter().find(|r| r.key == format!("{WATER_FEED_RULE}{key}")).map(|r| r.value.clone());
+                    let derived = match planless_water(&sp, &layout_rooms, &level, &feed_notes, learned.as_deref(), &floor_plan, &fill) {
+                        PlanlessWater::Fed { from, basis } => {
+                            progress_line(&format!("  {level}: fed from {from}'s water service by the notes: no mains copied ({basis})"));
+                            fed_water.insert(key.clone(), (from.clone(), basis.clone()));
+                            job.add_finding(
+                                StageName::BimBuild,
+                                &format!("{level}'s water is fed from {from}"),
+                                &format!(
+                                    "The plumbing plans draw {level}'s sanitary and vent piping but no domestic water piping, and say {from}'s service feeds it: no water mains are copied onto {level}, and its fixtures' water lines are {from}'s (none inferred on {level}). Basis: {basis}"
+                                ),
+                                1,
+                                vec!["Check the fixtures' connections to the feeding floor's manifolds or riser".into()],
+                                None,
+                                false,
+                            );
+                            continue;
+                        }
+                        PlanlessWater::Asked { from } => {
+                            progress_line(&format!("  {level}: no plan or note says how its water is fed: asked, no mains copied"));
+                            water_feed_question(job, &level, from.as_deref(), &fill.feed.ask_basis);
+                            job.add_finding(
+                                StageName::BimBuild,
+                                &format!("No water plan for {level}: asked how it is fed"),
+                                &format!(
+                                    "The plumbing plans draw {level}'s sanitary and vent piping but no domestic water piping, and no plan or note says whether it repeats {} water mains or is fed from another floor's service. No mains are copied onto it until that is answered. Basis: {}",
+                                    from.as_deref().map_or_else(|| "another floor's".to_string(), |f| format!("{f}'s")),
+                                    fill.feed.ask_basis
+                                ),
+                                2,
+                                vec!["Answer the question: a typical floor of the one below, or fed from its service".into()],
+                                None,
+                                false,
+                            );
+                            continue;
+                        }
+                        PlanlessWater::Copied { derived, basis } => (derived, basis),
+                    };
+                    let (derived, typical_basis) = derived;
+                    let what = match derived {
                         Some(d) => {
                             let mut ft: BTreeMap<&str, f64> = BTreeMap::new();
                             for r in &d.runs {
@@ -8729,7 +8777,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                             format!(
                                 "{line}. Where the rooms don't stack ({}), the water is inferred from the level's own fixtures and its rooms' branches (see the inferred-water item). Basis: {}",
                                 if d.unstacked.is_empty() { "none".to_string() } else { d.unstacked.join(", ") },
-                                fill.stack_basis
+                                typical_basis
                             )
                         }
                         None => {
@@ -10040,7 +10088,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         // A floor with no water plan: the water its derived mains don't reach, inferred from its
         // fixtures and its rooms' branches.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let inferred = infer_missing_water(job, &mut sp, &no_water_levels, &devices, schedule.as_ref(), &rough_in);
+            let inferred = infer_missing_water(job, &mut sp, &no_water_levels, &fed_water, &devices, schedule.as_ref(), &rough_in);
             if inferred.as_object().is_some_and(|o| !o.is_empty()) {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
@@ -20384,6 +20432,259 @@ fn water_sources(
     out
 }
 
+/// What a water feed question begins with (the level follows), for its answer to be learned.
+const WATER_FEED_QUESTION: &str = "Water mains for ";
+/// The learned rule of a water feed answer: this and the storey key; its value `typical:<storey>`
+/// or `fed:<storey>`.
+const WATER_FEED_RULE: &str = "water_feed:";
+/// A water feed question's default: no mains derived until it is answered.
+const WATER_FEED_LEAVE: &str = "Leave its water mains out until the engineer says";
+
+/// The building's storeys ([`storey_key`]) lowest first, by their levels' elevations (else the
+/// number in their names); a roof is no storey. What a note's `FLOOR ABOVE` counts by.
+fn storeys_by_height(sp: &cadaddy_walk3d::BuildingSpec) -> Vec<String> {
+    let mut v: Vec<(f64, String)> = Vec::new();
+    let names = sp.levels.iter().map(|l| &l.name).chain(sp.mep.runs.iter().map(|r| &r.level));
+    for name in names.filter(|n| !super::wallgen::roof_level(&sp.levels, n)) {
+        let k = storey_key(name);
+        if v.iter().any(|(_, x)| *x == k) {
+            continue;
+        }
+        let h = sp
+            .levels
+            .iter()
+            .filter(|l| l.elevation_ft.is_finite() && storey_key(&l.name) == k)
+            .map(|l| l.elevation_ft)
+            .next()
+            .or_else(|| k.parse::<f64>().ok().filter(|h| h.is_finite()));
+        if let Some(h) = h {
+            v.push((h, k));
+        }
+        if v.len() >= MAX_STOREYS {
+            break;
+        }
+    }
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.into_iter().map(|(_, k)| k).collect()
+}
+
+/// Storeys counted at most.
+const MAX_STOREYS: usize = 500;
+/// Plumbing notes read for the water feed, at most.
+const MAX_FEED_NOTES_READ: usize = 2_000;
+
+/// The plumbing sheets' notes on the job's drawing that may say how a floor's water is fed
+/// ([`super::waterfill::feed_line`]), each joined whole ([`super::keynotes::notes_matching`]),
+/// with the storeys of the plan they are on: a note in one view of a sheet of several plans is
+/// that view's level's, one beside them every level's of the sheet; a sheet of no level (general
+/// notes) gives none (a note of every floor).
+fn plumbing_feed_notes(d: &cadaddy_doc::Drawing, regions: &[SheetRegion], fw: &super::waterfill::FeedWords) -> Vec<super::waterfill::FeedNote> {
+    let plumbing: Vec<&SheetRegion> = regions.iter().filter(|r| r.discipline.eq_ignore_ascii_case("P")).take(MAX_LEVELS_REPORTED * 8).collect();
+    if plumbing.is_empty() {
+        return Vec::new();
+    }
+    let storeys = |r: &SheetRegion| -> Vec<String> {
+        if r.not_built.is_empty() { r.all_levels().iter().map(|l| storey_key(&level_name(l))).collect() } else { Vec::new() }
+    };
+    // By sheet and view (none: off every view of the sheet): the storeys and the lines of text.
+    let mut groups: BTreeMap<(String, Option<usize>), (BTreeSet<String>, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> = BTreeMap::new();
+    for e in d.model.iter().take(MAX_ENTITIES_SCANNED) {
+        let (value, at, height, rotation) = match &e.kind {
+            cadaddy_doc::EntityKind::Text(t) => (&t.value, t.insert.xy(), t.height, t.rotation),
+            cadaddy_doc::EntityKind::MText(t) => (&t.contents, t.insert.xy(), t.height, t.rotation),
+            _ => continue,
+        };
+        let p = [at.x, at.y];
+        if value.trim().is_empty() || !at.is_finite() || !height.is_finite() || height <= 0.0 {
+            continue;
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for r in plumbing.iter().filter(|r| r.in_area(p)) {
+            if !seen.insert(r.number.as_str()) {
+                continue;
+            }
+            let same: Vec<(usize, &&SheetRegion)> = plumbing.iter().enumerate().filter(|(_, o)| o.number == r.number).collect();
+            let view = same.iter().find(|(_, o)| o.view.is_some() && o.in_view(p)).map(|(i, _)| *i);
+            let on: BTreeSet<String> = match view.and_then(|i| plumbing.get(i)) {
+                Some(v) => storeys(v).into_iter().collect(),
+                None => same.iter().flat_map(|(_, o)| storeys(o)).collect(),
+            };
+            let g = groups.entry((r.number.clone(), view)).or_insert_with(|| (on, Vec::new()));
+            if g.1.len() < MAX_FEED_SHEET_TEXTS {
+                g.1.push(cadaddy_mepfix::sheet_facts::TextItem {
+                    value: value.trim().to_string(),
+                    at,
+                    height,
+                    rotation: if rotation.is_finite() { rotation } else { 0.0 },
+                });
+            }
+        }
+    }
+    let mut out: Vec<super::waterfill::FeedNote> = Vec::new();
+    for ((sheet, _), (on, texts)) in groups {
+        for (_, text) in super::keynotes::notes_matching(&texts, |t| super::waterfill::feed_line(t, fw)) {
+            if out.len() < MAX_FEED_NOTES_READ && !out.iter().any(|n| n.sheet == sheet && n.text == text) {
+                out.push(super::waterfill::FeedNote { sheet: sheet.clone(), on: on.iter().cloned().collect(), text });
+            }
+        }
+    }
+    out
+}
+
+/// Entities of the job's drawing looked at for plumbing notes, at most.
+const MAX_ENTITIES_SCANNED: usize = 4_000_000;
+/// Lines of text of one sheet's view read for its notes, at most.
+const MAX_FEED_SHEET_TEXTS: usize = 50_000;
+
+/// The plumbing general-note sheets' notes on the water feed (sheets the job's drawing doesn't
+/// hold: read again from their files), each a note of every floor.
+fn general_feed_notes(job: &GuidedJob, fw: &super::waterfill::FeedWords) -> Vec<super::waterfill::FeedNote> {
+    let held: BTreeSet<&str> = job.sheet_regions.iter().map(|r| r.number.as_str()).collect();
+    let notes = |number: &str, discipline: &str, kind: &str, title: &str| {
+        discipline.eq_ignore_ascii_case("p") && !held.contains(number) && (kind.contains("note") || title.to_ascii_uppercase().contains("NOTES"))
+    };
+    let mut out = Vec::new();
+    for (sheet, page) in pages_where(job, &notes) {
+        let texts = cadaddy_mepfix::sheet_facts::texts(&page);
+        for (_, text) in super::keynotes::notes_matching(&texts, |t| super::waterfill::feed_line(t, fw)) {
+            if out.len() < MAX_FEED_NOTES_READ {
+                out.push(super::waterfill::FeedNote { sheet: sheet.clone(), on: Vec::new(), text });
+            }
+        }
+    }
+    out
+}
+
+/// How a floor whose plans draw no water gets it (Q6738).
+enum PlanlessWater {
+    /// Another floor's service feeds it (`from`: that floor, `basis`: the note and the rule): no
+    /// mains on it.
+    Fed { from: String, basis: String },
+    /// A typical floor of another: that floor's drawn mains copied where the rooms stack
+    /// ([`super::waterfill::derive`]; `None`: no like rooms to lay the plans over by).
+    Copied { derived: Option<super::waterfill::Derived>, basis: String },
+    /// No plan or note says: asked (`from`: the floor it would be piped like), nothing copied.
+    Asked { from: Option<String> },
+}
+
+/// How the floor `level`, whose plans draw no water, gets it: an answer the job learned
+/// (`learned`: `typical:<storey>` or `fed:<storey>`), else what the plumbing notes say
+/// ([`super::waterfill::feed_of`]): fed from another floor's service, no mains copied; a typical
+/// floor of another whose drawn mains are copied where the rooms stack; or, said by neither,
+/// asked, never copied by default.
+fn planless_water(
+    sp: &cadaddy_walk3d::BuildingSpec,
+    rooms: &[JobRoom],
+    level: &str,
+    notes: &[super::waterfill::FeedNote],
+    learned: Option<&str>,
+    floor_plan: &dyn Fn(&cadaddy_walk3d::MepRun) -> bool,
+    fill: &super::waterfill::FillRules,
+) -> PlanlessWater {
+    use super::waterfill::Feed;
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let key = storey_key(level);
+    let feed = match learned.and_then(|v| v.split_once(':')) {
+        Some(("fed", k)) => Feed::FedFrom { storey: k.to_string(), note: "the job's answer".into() },
+        Some(("typical", k)) => Feed::Typical { storey: k.to_string(), note: "the job's answer".into() },
+        _ => {
+            let drawn: BTreeSet<String> =
+                sp.mep.runs.iter().filter(|r| fill.water.contains(&r.system) && floor_plan(r)).map(|r| storey_key(&r.level)).collect();
+            super::waterfill::feed_of(&key, &storeys_by_height(sp), &drawn, notes, fill)
+        }
+    };
+    let sources = water_sources(sp, rooms, level, floor_plan, fill);
+    let name_of = |k: &str| {
+        sources
+            .iter()
+            .map(|s| &s.level)
+            .chain(sp.levels.iter().map(|l| &l.name))
+            .find(|n| storey_key(n) == k)
+            .map_or_else(|| k.to_string(), Clone::clone)
+    };
+    match feed {
+        Feed::FedFrom { storey, note } => PlanlessWater::Fed { from: name_of(&storey), basis: format!("{note}; {}", fill.feed.serve_basis) },
+        Feed::Typical { storey, note } => {
+            let basis = format!("{note}; {}", fill.feed.typical_basis);
+            let from: Vec<super::waterfill::Source> = sources.into_iter().filter(|s| storey_key(&s.level) == storey).collect();
+            let mut derived = super::waterfill::derive(&area_rooms(rooms, &key), level, &from, upf, fill);
+            for r in derived.iter_mut().flat_map(|d| d.runs.iter_mut()) {
+                let b = format!("{}; {note}", r.basis);
+                r.size_source.clone_from(&b);
+                super::provenance::set_run(r, r.made, b);
+            }
+            PlanlessWater::Copied { derived, basis: format!("{basis}; {}", fill.stack_basis) }
+        }
+        Feed::Unsaid => PlanlessWater::Asked { from: sources.first().map(|s| s.level.clone()) },
+    }
+}
+
+/// A question: how the floor `level`, whose plans draw no water and which no plan or note
+/// settles, is fed: a typical floor of `from` (its mains copied where the rooms stack) or fed
+/// from its service (no mains). Its default leaves the mains out, so a job running on its own
+/// copies nothing the documents don't say; answered, the build runs again with it.
+fn water_feed_question(job: &mut GuidedJob, level: &str, from: Option<&str>, why: &str) {
+    let text = format!("{WATER_FEED_QUESTION}{level}");
+    if job.stages.iter().flat_map(|st| &st.questions).any(|q| q.question.starts_with(&text)) {
+        return;
+    }
+    let mut choices: Vec<String> = Vec::new();
+    if let Some(f) = from {
+        choices.push(format!("Typical of {f}: repeat its drawn mains"));
+        choices.push(format!("Fed from {f}'s service: no mains on this floor"));
+    }
+    choices.push(WATER_FEED_LEAVE.into());
+    let qid = job.next_qid(StageName::BimBuild);
+    let q = Question {
+        id: qid,
+        stage: StageName::BimBuild,
+        question: format!(
+            "{text}: its plumbing plans draw its drainage but no domestic water, and no plan or note says whether it repeats another floor's water mains (a typical floor) or is fed from another floor's manifolds or riser. Which is it?"
+        ),
+        why: why.to_string(),
+        choices,
+        evidence: Some(QuestionEvidence {
+            crop_png_path: None,
+            sheet: None,
+            at: None,
+            values: Some(json!({"level": level, "storey": storey_key(level), "from": from, "from_storey": from.map(storey_key)})),
+            handles: Vec::new(),
+            tiled_crops: None,
+            leftovers: Vec::new(),
+        }),
+        default: Some(WATER_FEED_LEAVE.into()),
+        answer_schema: None,
+        answer: None,
+        answered_by: None,
+        answered_at: None,
+        kind: QuestionKind::Completeness,
+    };
+    job.add_question_to_worklist(&q);
+    if let Some(st) = job.stage_mut(StageName::BimBuild) {
+        st.questions.push(q);
+    }
+}
+
+/// The rule a water feed question's answer teaches (`water_feed:<storey>` → `typical:<from>` or
+/// `fed:<from>`); `None`: the answer leaves the mains out (or isn't one of its choices).
+fn water_feed_learned(q: &Question, answer: &Value) -> Option<(String, String)> {
+    if q.stage != StageName::BimBuild || !q.question.starts_with(WATER_FEED_QUESTION) {
+        return None;
+    }
+    let text = answer.as_str()?.trim();
+    let values = q.evidence.as_ref()?.values.as_ref()?;
+    let storey = values.get("storey").and_then(Value::as_str)?;
+    let from = values.get("from_storey").and_then(Value::as_str)?;
+    let how = if text.starts_with("Typical") {
+        "typical"
+    } else if text.starts_with("Fed from") {
+        "fed"
+    } else {
+        return None;
+    };
+    Some((format!("{WATER_FEED_RULE}{storey}"), format!("{how}:{from}")))
+}
+
 /// The water, waste and vent the drawings leave out, inferred ([`super::waterfill::infer`]) once
 /// the derived mains and the rooms' pipes are in: on every floor, each fixture (the plumbing
 /// plans' fixtures, its lines by its schedule row) with no pipe of a line it takes in reach, run
@@ -20396,6 +20697,7 @@ fn infer_missing_water(
     job: &mut GuidedJob,
     sp: &mut cadaddy_walk3d::BuildingSpec,
     levels: &[String],
+    fed: &BTreeMap<String, (String, String)>,
     devices: &[super::readers::ReadDevice],
     schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
     rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
@@ -20439,7 +20741,15 @@ fn infer_missing_water(
             })
             .collect();
         let on: Vec<&cadaddy_walk3d::MepRun> = sp.mep.runs.iter().filter(|r| storey_key(&r.level) == *key).collect();
-        let needs = super::waterfill::needs(&on, &fixtures, reach_ft, upf, &fill, *planless);
+        let mut needs = super::waterfill::needs(&on, &fixtures, reach_ft, upf, &fill, *planless);
+        // A floor another floor's service feeds (a note says so, Q6738): its water lines are
+        // that service's, none laid on it.
+        let fed_from = fed.get(key).filter(|_| *planless);
+        let all = needs.len();
+        if fed_from.is_some() {
+            needs.retain(|n| !fill.water.contains(&n.system));
+        }
+        let fed_lines = all - needs.len();
         let n_needs = needs.len();
         if n_needs == 0 {
             continue;
@@ -20509,7 +20819,7 @@ fn infer_missing_water(
         );
         out.insert(
             level.clone(),
-            json!({"needs": n_needs, "served": inf.served, "runs": inf.runs.len(), "ft": ft, "unserved": inf.unserved, "no_water_plan": planless}),
+            json!({"needs": n_needs, "served": inf.served, "runs": inf.runs.len(), "ft": ft, "unserved": inf.unserved, "no_water_plan": planless, "fed_from": fed_from.map(|f| &f.0), "fed_lines": fed_lines}),
         );
         sp.mep.runs.extend(inf.runs);
     }
@@ -35849,6 +36159,9 @@ fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::Result<(Opti
     if q.stage == StageName::BimBuild && q.question.starts_with(GEAR_QUESTION) && answer.get("height_in").is_some() {
         return Ok((Some(StageName::BimBuild), "the build lays the gear out with its size".into()));
     }
+    if water_feed_learned(q, answer).is_some() {
+        return Ok((Some(StageName::BimBuild), "the build pipes the floor's water as answered".into()));
+    }
     let values = q.evidence.as_ref().and_then(|e| e.values.clone()).unwrap_or(Value::Null);
     let value = |k: &str| values.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let other = !text.is_empty() && !q.choices.iter().any(|c| c == text);
@@ -38194,6 +38507,11 @@ pub fn learn_from_answer(job: &mut GuidedJob, q: &Question) {
     if q.stage == StageName::BimBuild
         && let Some((key, value)) = super::strokesheets::learned(q, answer)
     {
+        job.learn_rule(&key, &value, &q.id, q.stage);
+    }
+
+    // How a floor with no water plan is fed (Q6738).
+    if let Some((key, value)) = water_feed_learned(q, answer) {
         job.learn_rule(&key, &value, &q.id, q.stage);
     }
 
@@ -48778,6 +49096,136 @@ mod tests {
         assert!(water_sources(&sp, &[], "Mezzanine", &plan, &fill).is_empty(), "no height known: no order");
         assert_eq!(storey_key("Level 12"), "12");
         assert_eq!(storey_key(" roof "), "ROOF");
+    }
+
+    /// fix-water-mains-on-floor-fed-from-below (Q6738): four stacked floors of the same rooms,
+    /// their plumbing plans drawing the cold and hot water mains on floors 1 and 3 only, and the
+    /// drainage on all. Floors 1 and 3's plans note (on two lines) that their manifolds serve the
+    /// floor above too: floors 2 and 4 get no copied mains (the job copied floor 1's onto 2 and
+    /// floor 3's onto 4). A typical-floor note copies them; no note asks and copies nothing; an
+    /// answer is taken over the notes.
+    #[test]
+    fn a_floor_a_note_says_the_floor_below_feeds_gets_no_copied_water_mains() {
+        // Floor k's plan lies 600' east of floor k-1's: six 12' x 15' studios over a 5' corridor.
+        let floor_rooms = |k: usize| -> Vec<JobRoom> {
+            let x0 = 600.0 * (k - 1) as f64;
+            let rect = |x: f64, y: f64, w: f64, h: f64| {
+                [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].iter().map(|(a, b)| cadaddy_geom::Vec2::new(a * 12.0, b * 12.0)).collect::<Vec<_>>()
+            };
+            let mut v: Vec<JobRoom> = (0..6)
+                .map(|i| ("STUDIO".to_string(), format!("Level {k}"), rect(x0 + 12.0 * i as f64, 5.0, 12.0, 15.0), format!("{k}0{i}")))
+                .collect();
+            v.push(("CORRIDOR".into(), format!("Level {k}"), rect(x0, 0.0, 72.0, 5.0), format!("{k}99")));
+            v
+        };
+        let rooms: Vec<JobRoom> = (1..=4).flat_map(floor_rooms).collect();
+        let mut runs = Vec::new();
+        for k in 1..=4 {
+            let x0 = 600.0 * (k - 1) as f64 * 12.0;
+            runs.push(json!({"system": "SAN", "level": format!("Level {k}"), "points": [[x0 + 30.0, 120.0], [x0 + 800.0, 120.0]], "size_in": [4, 0], "bottoms_ft": [0]}));
+            if k % 2 == 1 {
+                for (sys, y) in [("CW", 24.0), ("HW", 36.0)] {
+                    runs.push(json!({"system": sys, "level": format!("Level {k}"), "points": [[x0 + 12.0, y], [x0 + 852.0, y]], "size_in": [1.5, 0], "bottoms_ft": [9]}));
+                }
+            }
+        }
+        let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "version": 1, "units_per_foot": 12,
+            "levels": (1..=4).map(|k| json!({"name": format!("Level {k}"), "elevation_ft": 10 * (k - 1), "height_ft": 10})).collect::<Vec<_>>(),
+            "mep": {"runs": runs},
+        }))
+        .expect("spec");
+        let fill = super::super::waterfill::rules();
+        let floor_plan = |r: &cadaddy_walk3d::MepRun| super::super::waterfill::provenance(r) == super::super::waterfill::DRAWN;
+        let plain = |s: &str| s.to_string();
+        assert_eq!(levels_without_water(&sp.mep.runs, &floor_plan, &|_: &str| false), ["Level 2", "Level 4"].map(plain));
+        // The plumbing plans (one sheet a floor, on the job's drawing), the notes off the plans.
+        let mut d = cadaddy_doc::Drawing::default();
+        let regions: Vec<SheetRegion> = (1..=4)
+            .map(|k| SheetRegion {
+                rect: [k as f64 * 10_000.0, 0.0, k as f64 * 10_000.0 + 3_000.0, 2_000.0],
+                ..region(&format!("P-10{k}"), &k.to_string(), "P", "plan", 0.0)
+            })
+            .collect();
+        let note = |d: &mut cadaddy_doc::Drawing, k: usize, y: f64, lines: &[&str]| {
+            for (i, l) in lines.iter().enumerate() {
+                let t = text(l, k as f64 * 10_000.0 + 2_000.0, y - 14.0 * i as f64, 9.0);
+                d.add(&Space::Model, Common { layer: "PDF".into(), ..Common::default() }, EntityKind::Text(t)).ok();
+            }
+        };
+        let ft = |runs: &[cadaddy_walk3d::MepRun]| {
+            runs.iter().map(|r| r.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>()).sum::<f64>() / 12.0
+        };
+        let water = |notes: &[super::super::waterfill::FeedNote], level: &str, learned: Option<&str>| -> (String, f64) {
+            match planless_water(&sp, &rooms, level, notes, learned, &floor_plan, &fill) {
+                PlanlessWater::Fed { from, basis } => {
+                    assert!(basis.contains("P-10") || basis.contains("answer"), "{basis}");
+                    (format!("fed from {from}"), 0.0)
+                }
+                PlanlessWater::Copied { derived, .. } => {
+                    let d = derived.expect("the rooms stack");
+                    (format!("copied from {}", d.from), ft(&d.runs))
+                }
+                PlanlessWater::Asked { from } => (format!("asked ({})", from.unwrap_or_default()), 0.0),
+            }
+        };
+        // The manifold floors' notes (wrapped onto two lines): fed from the floor below. CW + HW
+        // on floors 2 and 4: 0 ft (the job copied 140 ft onto each).
+        let mut manifolds = cadaddy_doc::Drawing::default();
+        for k in [1, 3] {
+            note(&mut manifolds, k, 1_500.0, &["1. MANIFOLDS ON THIS FLOOR SERVE THIS", "FLOOR AND THE FLOOR ABOVE."]);
+        }
+        let fed = plumbing_feed_notes(&manifolds, &regions, &fill.feed);
+        assert_eq!(fed.len(), 2, "{fed:?}");
+        assert_eq!(water(&fed, "Level 2", None), ("fed from Level 1".into(), 0.0));
+        assert_eq!(water(&fed, "Level 4", None), ("fed from Level 3".into(), 0.0));
+        // No note: asked, nothing copied.
+        let none = plumbing_feed_notes(&d, &regions, &fill.feed);
+        assert!(none.is_empty(), "{none:?}");
+        assert_eq!(water(&none, "Level 2", None), ("asked (Level 1)".into(), 0.0));
+        assert_eq!(water(&none, "Level 4", None), ("asked (Level 3)".into(), 0.0));
+        // An answer is taken: floor 2 typical of floor 1 (its two mains copied, 70' each where the
+        // rooms stack), or fed from it.
+        let (how, copied) = water(&none, "Level 2", Some("typical:1"));
+        assert_eq!(how, "copied from Level 1");
+        assert!(copied > 100.0, "{copied}");
+        assert_eq!(water(&none, "Level 2", Some("fed:1")).0, "fed from Level 1");
+        // A typical-floor note on floor 1's plan naming floor 2: copied there; floor 4 still asked.
+        note(&mut d, 1, 1_000.0, &["DOMESTIC WATER PIPING TYPICAL", "FOR LEVEL 2."]);
+        let typical = plumbing_feed_notes(&d, &regions, &fill.feed);
+        assert_eq!(typical.len(), 1, "{typical:?}");
+        assert_eq!(typical[0].on, ["1"]);
+        assert_eq!(water(&typical, "Level 2", None).0, "copied from Level 1");
+        assert_eq!(water(&typical, "Level 4", None).0, "asked (Level 3)");
+        // The manifold floors' notes beside the typical note: fed from the floor below wins.
+        note(&mut d, 1, 1_500.0, &["1. MANIFOLDS ON THIS FLOOR SERVE THIS", "FLOOR AND THE FLOOR ABOVE."]);
+        note(&mut d, 3, 1_500.0, &["1. MANIFOLDS ON THIS FLOOR SERVE THIS", "FLOOR AND THE FLOOR ABOVE."]);
+        let notes = plumbing_feed_notes(&d, &regions, &fill.feed);
+        assert!(notes.iter().any(|n| n.on == ["3"] && n.text.contains("FLOOR ABOVE")), "{notes:?}");
+        assert_eq!(water(&notes, "Level 2", None), ("fed from Level 1".into(), 0.0));
+        assert_eq!(water(&notes, "Level 4", None), ("fed from Level 3".into(), 0.0));
+        // The job's answer is taken over the notes.
+        assert_eq!(water(&notes, "Level 4", Some("typical:3")).0, "copied from Level 3");
+        // The storeys a note's ABOVE counts by.
+        assert_eq!(storeys_by_height(&sp), ["1", "2", "3", "4"].map(plain));
+    }
+
+    /// A water feed question's answer is learned as the floor's rule; its default leaves the
+    /// mains out and teaches nothing.
+    #[test]
+    fn a_water_feed_answer_is_learned_for_its_floor() {
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+        water_feed_question(&mut job, "Level 2", Some("Level 1"), "why");
+        water_feed_question(&mut job, "Level 2", Some("Level 1"), "why");
+        let qs: Vec<Question> =
+            job.stages.iter().flat_map(|st| st.questions.clone()).filter(|q| q.question.starts_with(WATER_FEED_QUESTION)).collect();
+        assert_eq!(qs.len(), 1, "asked once");
+        let q = &qs[0];
+        assert_eq!(q.default.as_deref(), Some(WATER_FEED_LEAVE));
+        assert_eq!(q.choices.len(), 3, "{:?}", q.choices);
+        assert_eq!(water_feed_learned(q, &json!(q.choices[0])), Some(("water_feed:2".to_string(), "typical:1".to_string())));
+        assert_eq!(water_feed_learned(q, &json!(q.choices[1])), Some(("water_feed:2".to_string(), "fed:1".to_string())));
+        assert_eq!(water_feed_learned(q, &json!(WATER_FEED_LEAVE)), None);
     }
 
     #[test]

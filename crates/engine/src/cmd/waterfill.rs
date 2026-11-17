@@ -116,6 +116,286 @@ pub(crate) struct FillRules {
     /// down to it, and why (Q6554: the duct fill-in, `M-BRANCH-DUCT` `branch_within_run_basis`).
     /// Empty: a branch takes its own size.
     pub branch_within_run_basis: String,
+    /// The words of the plumbing notes that say how a floor with no water plan of its own is
+    /// fed (Q6738): from another floor's service, or as a typical floor of one ([`feed_of`]).
+    pub feed: FeedWords,
+}
+
+/// The words a plumbing note says where a floor's water comes from in (`plumbing.json`
+/// `fill_in.feed`), and why each answer is taken.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct FeedWords {
+    /// The verbs of feeding (`SERVE`, `FEEDS`, `SUPPLIED`).
+    pub serve: Vec<String>,
+    /// A word right after such a verb that turns it round (`SERVED FROM`, `FED BY`): the floors
+    /// after it feed the ones before it.
+    pub passive: Vec<String>,
+    /// The words that make a note one about the water (`MANIFOLDS`, `RISER`, `DOMESTIC`).
+    pub water: Vec<String>,
+    /// The words that make a floor a repeat of another (`TYPICAL`, `SIMILAR`).
+    pub typical: Vec<String>,
+    /// The words naming a floor (`FLOOR`, `LEVELS`).
+    pub floor: Vec<String>,
+    /// The words after a floor word naming the one over it, the one under it, and before it the
+    /// floor the note is on (`THIS FLOOR`, `EACH FLOOR`).
+    pub above: Vec<String>,
+    pub below: Vec<String>,
+    pub this: Vec<String>,
+    /// The words between two floor numbers that take in the floors between (`2 THRU 4`), and
+    /// those that list them (`2 AND 4`).
+    pub range: Vec<String>,
+    pub and: Vec<String>,
+    /// Why a floor a note says is fed from another floor gets no mains of its own.
+    pub serve_basis: String,
+    /// Why a floor a note makes typical of another takes its mains.
+    pub typical_basis: String,
+    /// Why a floor no plan or note settles is asked about, not piped by default.
+    pub ask_basis: String,
+}
+
+/// A plumbing sheet's note: the sheet, the storeys ([`super::guided`] storey keys) of the plan it
+/// is on (none: a general note, of every floor) and its words, whole.
+#[derive(Clone, Debug)]
+pub(crate) struct FeedNote {
+    pub sheet: String,
+    pub on: Vec<String>,
+    pub text: String,
+}
+
+/// How a floor whose plans draw no water gets it, by the documents ([`feed_of`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Feed {
+    /// A note says another floor's service (its manifolds, riser or mains) feeds this floor: no
+    /// mains are copied onto it, its fixtures connect to that service. `storey`: the feeding
+    /// floor's storey key; `note`: the sheet and the note.
+    FedFrom { storey: String, note: String },
+    /// A note makes this floor a typical floor of `storey`, whose drawn mains it repeats.
+    Typical { storey: String, note: String },
+    /// No plan or note says: asked.
+    Unsaid,
+}
+
+/// A floor a note names: one counted from the floor the note is on (`THIS FLOOR` 0, `THE FLOOR
+/// ABOVE` +1), or by its number (`LEVEL 2`, `SECOND FLOOR`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FloorRef {
+    Rel(i32),
+    Named(u32),
+}
+
+/// What a note says of where floors' water comes from.
+#[derive(Clone, Debug, PartialEq)]
+enum Said {
+    /// The floors `from` names feed the floors `to` names.
+    Serves { from: Vec<FloorRef>, to: Vec<FloorRef> },
+    /// The floors named are alike.
+    Typical(Vec<FloorRef>),
+}
+
+/// Words of a note read, at most.
+const MAX_NOTE_WORDS: usize = 160;
+/// Notes looked at for one floor, at most.
+const MAX_FEED_NOTES: usize = 2_000;
+/// Floors a range of floor numbers takes in, at most (`2 THRU 9`).
+const MAX_FLOOR_RANGE: u32 = 200;
+
+/// A note's words, upper case: letters and digits, with `-`, `&` and `,` words of their own.
+fn note_words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars().take(MAX_NOTE_WORDS * 12) {
+        if c.is_alphanumeric() {
+            cur.extend(c.to_uppercase());
+            continue;
+        }
+        if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        if matches!(c, '-' | '&' | ',') {
+            out.push(c.to_string());
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out.truncate(MAX_NOTE_WORDS);
+    out
+}
+
+/// A floor's number as a note writes it: `2`, `02`, `2ND`, `SECOND` (`ordinal_only`: not a bare
+/// number, which before a floor word counts floors: `SERVES 2 FLOORS`).
+fn floor_number(w: &str, ordinal_only: bool) -> Option<u32> {
+    if w.is_empty() || (ordinal_only && w.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    let (name, kind) = cadaddy_walk3d::levels::canonical_level(&format!("LEVEL {w}"))?;
+    (kind == cadaddy_walk3d::levels::DatumKind::Floor).then_some(())?;
+    name.strip_prefix("LEVEL ")?.trim().parse().ok()
+}
+
+/// The floors a stretch of a note's words names ([`FloorRef`]), in order, each once.
+fn floor_refs(w: &[String], fw: &FeedWords) -> Vec<FloorRef> {
+    let is = |list: &[String], x: Option<&String>| x.is_some_and(|x| list.contains(x));
+    let mut out: Vec<FloorRef> = Vec::new();
+    let push = |r: FloorRef, out: &mut Vec<FloorRef>| {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    };
+    for (i, x) in w.iter().enumerate() {
+        if !fw.floor.contains(x) {
+            continue;
+        }
+        let next = w.get(i + 1);
+        if is(&fw.above, next) {
+            push(FloorRef::Rel(1), &mut out);
+        } else if is(&fw.below, next) {
+            push(FloorRef::Rel(-1), &mut out);
+        }
+        if i > 0 && is(&fw.this, w.get(i - 1)) {
+            push(FloorRef::Rel(0), &mut out);
+        }
+        // The numbers after it (`LEVELS 2, 3 AND 4`, `FLOORS 2 THRU 4`) and the ordinals before
+        // it (`2ND AND 4TH FLOORS`, `SECOND THROUGH FOURTH FLOORS`).
+        for (forward, ordinal) in [(true, false), (false, true)] {
+            let at = |k: usize| if forward { w.get(i + 1 + k) } else { i.checked_sub(1 + k).and_then(|j| w.get(j)) };
+            let mut k = 0usize;
+            let mut last: Option<u32> = None;
+            let mut found: Vec<u32> = Vec::new();
+            while k < MAX_NOTE_WORDS {
+                let Some(t) = at(k) else { break };
+                if let Some(n) = floor_number(t, ordinal) {
+                    found.push(n);
+                    last = Some(n);
+                    k += 1;
+                } else if last.is_some() && fw.and.contains(t) && at(k + 1).is_some_and(|u| floor_number(u, ordinal).is_some()) {
+                    k += 1;
+                } else if let (Some(a), true, Some(b)) = (last, fw.range.contains(t), at(k + 1).and_then(|u| floor_number(u, ordinal))) {
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    if hi - lo <= MAX_FLOOR_RANGE {
+                        found.extend(lo..=hi);
+                    }
+                    last = Some(b);
+                    k += 2;
+                } else {
+                    break;
+                }
+            }
+            if !forward {
+                found.reverse();
+            }
+            for n in found {
+                push(FloorRef::Named(n), &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a line of a sheet's text may be (or begin) a note on how floors' water is fed: it holds
+/// a verb of feeding or a word of repeating ([`read_feed_note`] reads the note it is joined into).
+pub(crate) fn feed_line(text: &str, fw: &FeedWords) -> bool {
+    note_words(text).iter().any(|w| fw.serve.contains(w) || fw.typical.contains(w))
+}
+
+/// What a plumbing note says of where floors' water comes from: a note about the water (one of
+/// [`FeedWords::water`]) with a verb of feeding says which floors feed which (`MANIFOLDS ON THIS
+/// FLOOR SERVE THIS FLOOR AND THE FLOOR ABOVE`; `FED FROM THE FLOOR BELOW`: the floors after a
+/// passive verb feed those before it, else the floor the note is on); one with a word of
+/// repeating and floors named makes them alike (`DOMESTIC WATER PIPING SIMILAR TO LEVEL 1`).
+/// `None`: it says neither.
+fn read_feed_note(text: &str, fw: &FeedWords) -> Option<Said> {
+    let w = note_words(text);
+    if !w.iter().any(|x| fw.water.contains(x)) {
+        return None;
+    }
+    if let Some(v) = w.iter().position(|x| fw.serve.contains(x)) {
+        let passive = w.iter().skip(v + 1).take(2).any(|x| fw.passive.contains(x));
+        let before = floor_refs(w.get(..v).unwrap_or_default(), fw);
+        let after = floor_refs(w.get(v + 1..).unwrap_or_default(), fw);
+        let or_here = |v: Vec<FloorRef>| if v.is_empty() { vec![FloorRef::Rel(0)] } else { v };
+        let (from, to) = if passive { (after, or_here(before)) } else { (or_here(before), after) };
+        if !from.is_empty() && !to.is_empty() {
+            return Some(Said::Serves { from, to });
+        }
+    }
+    if w.iter().any(|x| fw.typical.contains(x)) {
+        let refs = floor_refs(&w, fw);
+        if !refs.is_empty() {
+            return Some(Said::Typical(refs));
+        }
+    }
+    None
+}
+
+/// How the floor `storey` (a storey key), whose plans draw no water, is fed by the plumbing
+/// notes (Q6738): a note saying another floor's service feeds it wins ([`Feed::FedFrom`]; a
+/// general note's feeding floor must draw its water: `drawn`); else a note making it a typical
+/// floor of one whose water is drawn ([`Feed::Typical`]: on its own plan naming that floor, on
+/// that floor's plan naming this one, or a general note naming both); else [`Feed::Unsaid`].
+/// `storeys`: the building's storey keys, lowest first (what `ABOVE` and `BELOW` count by). Of
+/// several floors, the nearest in the rules' order (`stack_on`: below first).
+pub(crate) fn feed_of(storey: &str, storeys: &[String], drawn: &BTreeSet<String>, notes: &[FeedNote], ru: &FillRules) -> Feed {
+    let fw = &ru.feed;
+    let at = |k: &str| storeys.iter().position(|s| s == k);
+    let resolve = |home: usize, r: FloorRef| -> Option<&String> {
+        match r {
+            FloorRef::Rel(d) => {
+                let i = i64::try_from(home).ok()?.checked_add(i64::from(d))?;
+                storeys.get(usize::try_from(i).ok()?)
+            }
+            FloorRef::Named(n) => storeys.iter().find(|k| k.parse::<u32>().ok() == Some(n)),
+        }
+    };
+    let Some(me) = at(storey) else { return Feed::Unsaid };
+    let mut fed: Vec<(String, String)> = Vec::new();
+    let mut typical: Vec<(String, String)> = Vec::new();
+    for n in notes.iter().take(MAX_FEED_NOTES) {
+        let Some(said) = read_feed_note(&n.text, fw) else { continue };
+        let general = n.on.is_empty();
+        let homes: Vec<usize> = if general { (0..storeys.len()).collect() } else { n.on.iter().filter_map(|k| at(k)).collect() };
+        let words = format!("{}: {}", n.sheet, n.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>());
+        for h in homes {
+            match &said {
+                Said::Serves { from, to } => {
+                    if !to.iter().any(|r| resolve(h, *r).is_some_and(|k| k == storey)) {
+                        continue;
+                    }
+                    for f in from.iter().filter_map(|r| resolve(h, *r)) {
+                        if f != storey && (!general || drawn.contains(f)) {
+                            fed.push((f.clone(), words.clone()));
+                        }
+                    }
+                }
+                Said::Typical(refs) => {
+                    let named: Vec<&String> = refs.iter().filter_map(|r| resolve(h, *r)).collect();
+                    if h == me {
+                        typical.extend(named.into_iter().filter(|k| *k != storey && drawn.contains(*k)).map(|k| (k.clone(), words.clone())));
+                    } else if !general
+                        && named.iter().any(|k| *k == storey)
+                        && let Some(home) = storeys.get(h).filter(|k| drawn.contains(*k))
+                    {
+                        typical.push((home.clone(), words.clone()));
+                    }
+                }
+            }
+        }
+    }
+    // Nearest in the rules' order: the floors below first (nearest first), then above.
+    let rank = |k: &str| -> (usize, usize) {
+        let i = at(k).unwrap_or(me);
+        let side = if i < me { "below" } else { "above" };
+        (ru.stack_on.iter().position(|s| s == side).unwrap_or(usize::MAX), i.abs_diff(me))
+    };
+    let best = |v: Vec<(String, String)>| v.into_iter().min_by_key(|(k, _)| rank(k));
+    if let Some((storey, note)) = best(fed) {
+        return Feed::FedFrom { storey, note };
+    }
+    if let Some((storey, note)) = best(typical) {
+        return Feed::Typical { storey, note };
+    }
+    Feed::Unsaid
 }
 
 /// The dedicated space of a piece of electrical gear (NEC 110.26(E)(1)): its footprint (drawing
@@ -1606,6 +1886,89 @@ mod tests {
         assert!(n.iter().any(|x| x.system == "SAN" && (x.size_in - 1.25).abs() < 1e-9), "{n:?}");
     }
 
+    fn note(sheet: &str, on: &[&str], text: &str) -> FeedNote {
+        FeedNote { sheet: sheet.into(), on: on.iter().map(|s| s.to_string()).collect(), text: text.into() }
+    }
+
+    /// What [`feed_of`] says of `storey` on four stacked floors whose water plans draw floors 1
+    /// and 3 only: `fed 1`, `typical 3`, `unsaid`.
+    fn feed(storey: &str, notes: &[FeedNote]) -> String {
+        let storeys: Vec<String> = ["1", "2", "3", "4"].map(String::from).to_vec();
+        let drawn: BTreeSet<String> = ["1", "3"].map(String::from).into();
+        match feed_of(storey, &storeys, &drawn, notes, &ru()) {
+            Feed::FedFrom { storey, note } => {
+                assert!(!note.is_empty());
+                format!("fed {storey}")
+            }
+            Feed::Typical { storey, note } => {
+                assert!(!note.is_empty());
+                format!("typical {storey}")
+            }
+            Feed::Unsaid => "unsaid".into(),
+        }
+    }
+
+    #[test]
+    fn a_floor_a_note_says_another_floors_service_feeds_is_fed_from_it_a_typical_note_repeats_one_and_else_it_is_asked() {
+        // Each manifold floor's plan: it feeds the floor above too.
+        let serve = |on: &str| note("P-10", &[on], "MANIFOLDS ON THIS FLOOR SERVE THIS FLOOR AND THE FLOOR ABOVE");
+        let on_plans = [serve("1"), serve("3")];
+        assert_eq!(feed("2", &on_plans), "fed 1");
+        assert_eq!(feed("4", &on_plans), "fed 3");
+        // One general note of every floor: the floor under each one whose water is drawn.
+        let general = [note("P-001", &[], "Domestic water manifolds on each floor feed that floor and the floor above.")];
+        assert_eq!(feed("2", &general), "fed 1");
+        assert_eq!(feed("4", &general), "fed 3");
+        // Floors by number, a range, ordinals.
+        let named = [note("P-001", &[], "CW & HW RISERS ON LEVEL 1 SERVE LEVELS 1-2")];
+        assert_eq!(feed("2", &named), "fed 1");
+        assert_eq!(feed("4", &named), "unsaid");
+        let ordinals = [note("P-30", &["3"], "THE DOMESTIC WATER MAINS ON THIS FLOOR SUPPLY THE 3RD AND 4TH FLOORS")];
+        assert_eq!(feed("4", &ordinals), "fed 3");
+        // The floor's own plan says where it is fed from (the floors after `FED FROM`).
+        let own = [note("P-40", &["4"], "WATER FOR THIS FLOOR IS FED FROM THE MANIFOLDS ON THE FLOOR BELOW")];
+        assert_eq!(feed("4", &own), "fed 3");
+        assert_eq!(feed("2", &own), "unsaid");
+        // A typical-floor note: on the drawn floor's plan naming this one, or on this one's.
+        let typical = [note("P-10", &["1"], "DOMESTIC WATER PIPING TYPICAL FOR SECOND THROUGH FOURTH FLOORS")];
+        assert_eq!(feed("2", &typical), "typical 1");
+        assert_eq!(feed("4", &typical), "typical 1");
+        let similar = [note("P-20", &["2"], "PLUMBING SIMILAR TO LEVEL 3")];
+        assert_eq!(feed("2", &similar), "typical 3");
+        // A note saying which floor feeds it wins over one making it typical.
+        let both = [typical[0].clone(), on_plans[0].clone()];
+        assert_eq!(feed("2", &both), "fed 1");
+        // Nothing said, or said of something else: asked.
+        assert_eq!(feed("2", &[]), "unsaid");
+        for other in [
+            "PANELS ON THIS FLOOR SERVE THIS FLOOR AND THE FLOOR ABOVE",
+            "3/4 INCH CW TYP. AT EACH FIXTURE",
+            "MANIFOLD SERVES THIS FLOOR ONLY",
+            "MANIFOLDS SERVE 2 FLOORS",
+            "WASTE AND VENT SIMILAR TO LEVEL 1",
+        ] {
+            assert_eq!(feed("2", &[note("P-10", &["1"], other), note("P-20", &["2"], other)]), "unsaid", "{other}");
+        }
+        // A general note's feeding floor draws its water: the one under floor 1 is none.
+        assert_eq!(feed("1", &general), "unsaid");
+    }
+
+    #[test]
+    fn a_notes_floors_are_read_by_number_range_ordinal_and_from_the_floor_it_is_on() {
+        let fw = &ru().feed;
+        let refs = |t: &str| floor_refs(&note_words(t), fw);
+        use FloorRef::{Named, Rel};
+        assert_eq!(refs("THIS FLOOR AND THE FLOOR ABOVE"), [Rel(0), Rel(1)]);
+        assert_eq!(refs("the floor below"), [Rel(-1)]);
+        assert_eq!(refs("LEVELS 2, 3 AND 5"), [Named(2), Named(3), Named(5)]);
+        assert_eq!(refs("FLOORS 2 THRU 4"), [Named(2), Named(3), Named(4)]);
+        assert_eq!(refs("2ND AND 4TH FLOORS"), [Named(2), Named(4)]);
+        assert_eq!(refs("SECOND FLOOR"), [Named(2)]);
+        assert!(refs("SERVES 2 FLOORS").is_empty(), "a count of floors names none");
+        assert!(refs("ROOF LEVEL").is_empty());
+        assert_eq!(refs("LEVELS 1 - 999"), [Named(1)], "an outsized range takes nothing in");
+    }
+
     #[test]
     fn the_fill_in_rules_are_data_with_their_bases() {
         let r = ru();
@@ -1621,5 +1984,10 @@ mod tests {
         assert!(r.drain_basis.len() > 20 && r.vent_stack_basis.len() > 20);
         assert!(r.sizes.iter().all(|z| z.size_in > 0.0 && !z.source.is_empty()), "every size has its source");
         assert!(r.along_ft > 0.0 && r.along_ft < r.joint_ft && r.along_deg > 0.0 && r.along_deg < 45.0);
+        let f = &r.feed;
+        assert!(!f.serve.is_empty() && !f.water.is_empty() && !f.typical.is_empty() && !f.floor.is_empty());
+        for b in [&f.serve_basis, &f.typical_basis, &f.ask_basis] {
+            assert!(b.len() > 20, "{b}");
+        }
     }
 }
