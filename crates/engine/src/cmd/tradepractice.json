@@ -25,6 +25,18 @@
       "min_span_ft": 2.0
     },
     {
+      "id": "S-FLOOR-FRAMING-GAP",
+      "trade": "structural",
+      "fills": "a framed floor's area its framing layout (the joist supplier's shop drawing) draws no member over, Q6742: the floor is the union of the supplier's layout and the engineer's framing plans, so the area no layout member covers (a corridor between the joist bays, an area the layout marks by others) is framed with the members the floor's framing plans label over an area with size and spacing (2X8 @ 16 in o.c.), else the floor's joists, the short way across the area, flush with the layout's members (numbers: reach_in, a cell this near a laid member's side is covered by it, half a usual bay and a little; end_reach_in, past a member's end; cell_in, the grid's cell; min_width_ft and min_area_sf, an uncovered area narrower or smaller is no gap (a strip along a wall, a joist end's bay); min_length_ft, the shortest member laid; a stair or hoistway the model has through the floor stays open)",
+      "basis": "trade practice: an engineered-lumber supplier's layout covers only its own products; the members the engineer's framing plan draws or labels over an area elsewhere (sawn joists across a corridor, by-others ledgers and headers) are framed by the framer as the plan labels them, flush with the floor around them, so no part of a framed floor is left without members under its sheathing; a stair or shaft opening (its headers and trimmers on its sides) stays open",
+      "reach_in": 14.0,
+      "end_reach_in": 3.0,
+      "cell_in": 3.0,
+      "min_width_ft": 2.0,
+      "min_area_sf": 16.0,
+      "min_length_ft": 1.0
+    },
+    {
       "id": "S-FLOOR-JOIST-BEARING",
       "trade": "structural",
       "fills": "where a framed floor's joists bear between its outside walls: each joist line is cut at the bearing lines of the storey's walls under it that run across the joists, and each span is its own piece (numbers: line_fraction, the share of the floor's length a line of walls runs to be a bearing line; line_tol_in, walls this close are one line; angle_tol_deg, a wall this near square to the joists runs across them; min_span_ft, the shortest span kept; end_bearing_ft, a bearing line this near the floor's edge is the joists' end bearing, the joists running on over it to the edge in one piece (a cantilever); turn_span_share, where no framing layout draws the floor, its joists run the long way (between bearing lines across the floor's length) instead of across its shorter side when that way's longest span is at most this share of the other's (Q6688); words: bearing_words a wall type that carries the floor, non_bearing_words one that doesn't)",

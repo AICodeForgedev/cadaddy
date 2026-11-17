@@ -1217,6 +1217,7 @@ pub(crate) fn read_framing(d: &Drawing, regions: &[(String, Bounds2)], level: &s
         deck_status,
         source,
         layout: None,
+        area_members: Vec::new(),
     })
 }
 
@@ -1274,6 +1275,30 @@ fn floor_framing_note(rule: &FramingRule, t: &str) -> Option<(String, Option<f64
     (depth.is_some() || spacing.is_some()).then_some((member, depth, spacing, typical))
 }
 
+/// A member a framing plan's note labels over an area with its sawn size and spacing (`2X8 @ 16"
+/// O.C.`, `(2) 2X10 @ 24" OC`, Q6742), its source `sheet: note`. None for a note naming no sawn
+/// size with a depth, no on-centre spacing, or a piece that frames no floor area (blocking, studs,
+/// fastening: `framing.area_member_not_words`).
+pub(crate) fn area_member(t: &str, sheet: &str) -> Option<cadaddy_walk3d::AreaMember> {
+    let up = t.to_ascii_uppercase().replace(['”', '″'], "\"");
+    let words: Vec<&str> = up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(200).collect();
+    let oc = words.windows(2).any(|w| w == ["O", "C"]) || words.contains(&"OC");
+    if !oc || cadaddy_mepfix::wordrules::words("framing.area_member_not_words").iter().any(|w| words.contains(w)) {
+        return None;
+    }
+    let spacing = up.split_once('@').and_then(|(_, rest)| feet_inches(rest)).filter(|v| (4.0..=48.0).contains(v))?;
+    let (size, width_in, depth, plies) = super::tradeatoms::sawn(&up)?;
+    let depth_in = depth?;
+    Some(cadaddy_walk3d::AreaMember {
+        size,
+        width_in,
+        depth_in,
+        spacing_in: spacing,
+        plies,
+        source: format!("{sheet}: {}", t.chars().take(120).collect::<String>()),
+    })
+}
+
 /// A floor's framing as the notes in `regions` (its framing plans, `(sheet, area)` each) say: the
 /// floor's typical framing note (`TYP.`, `U.N.O.`) before the others, one giving the depth and
 /// spacing before one giving either; what that note leaves out from another note of the same
@@ -1282,6 +1307,8 @@ fn floor_framing_note(rule: &FramingRule, t: &str) -> Option<(String, Option<f64
 pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], level: &str) -> Option<RoofFraming> {
     let rule = framing_rule();
     let mut notes: Vec<(String, Option<f64>, Option<f64>, bool, String)> = Vec::new();
+    // The other members its notes label over areas (Q6742), with how often each is printed.
+    let mut areas: Vec<(cadaddy_walk3d::AreaMember, usize, usize)> = Vec::new();
     let mut looked = 0usize;
     for (sheet, b) in regions.iter().take(64) {
         let ents = objects_in(d, b);
@@ -1292,6 +1319,15 @@ pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], lev
             }
             if let Some((member, depth, spacing, typical)) = floor_framing_note(&rule, &t) {
                 notes.push((member, depth, spacing, typical, format!("{sheet}: {}", t.chars().take(120).collect::<String>())));
+            }
+            if let Some(m) = area_member(&t, sheet) {
+                let same = |x: &cadaddy_walk3d::AreaMember| x.size == m.size && x.spacing_in == m.spacing_in && x.plies == m.plies;
+                let k = areas.len();
+                if let Some(a) = areas.iter_mut().find(|a| same(&a.0)) {
+                    a.1 += 1;
+                } else if k < 64 {
+                    areas.push((m, 1, k));
+                }
             }
         }
     }
@@ -1313,6 +1349,10 @@ pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], lev
     };
     let (spacing_in, spacing_status) = read(spacing.map(|s| s.0), usual.num("framing.joist_spacing_in", 16.0));
     let (depth_in, depth_status) = read(depth.map(|d| d.0), usual.num("framing.joist_depth_in", 11.875));
+    // The floor's typical note is its framing, not an area's.
+    areas.retain(|a| a.0.source != best.4);
+    areas.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+    let area_members: Vec<cadaddy_walk3d::AreaMember> = areas.into_iter().take(16).map(|a| a.0).collect();
     Some(RoofFraming {
         level: level.to_string(),
         member: best.0,
@@ -1325,6 +1365,7 @@ pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], lev
         deck_status: None,
         source,
         layout: None,
+        area_members,
     })
 }
 
@@ -2809,6 +2850,23 @@ mod tests {
         let _ = note("\"\" JOIST 1/0\" JOIST /\" JOIST");
     }
 
+    /// Q6742: a framing plan's note labelling sawn members over an area with their spacing is an
+    /// area member (its dressed size from the lumber table, its plies); blocking, a member with no
+    /// spacing and an engineered joist's note are not.
+    #[test]
+    fn area_notes_give_sawn_members_and_their_spacing() {
+        let m = area_member("2X8 @ 16\" O.C.", "S-1").expect("a 2x8 area");
+        assert_eq!((m.size.as_str(), m.width_in, m.depth_in, m.spacing_in, m.plies), ("2X8", 1.5, 7.25, 16.0, 1.0));
+        assert_eq!(m.source, "S-1: 2X8 @ 16\" O.C.");
+        let m = area_member("(2) 2x10 JOISTS @ 2'-0\" OC", "S-2").expect("doubled 2x10");
+        assert_eq!((m.depth_in, m.spacing_in, m.plies), (9.25, 24.0, 2.0));
+        assert!(area_member("2X4 BLOCKING @ 48\" O.C.", "S-1").is_none());
+        assert!(area_member("2X8 LEDGER", "S-1").is_none());
+        assert!(area_member("16\" I-JOISTS @ 19.2\" O.C.", "S-1").is_none());
+        assert!(area_member("2X9 @ 16\" O.C.", "S-1").is_none(), "no such lumber");
+        let _ = area_member(&"2X8 @ ".repeat(10_000), "S-1");
+    }
+
     /// fix-roof-deck-thickness-fixed: a roof sheathing or deck note gives the deck's thickness,
     /// whatever its wording or where the number stands; another deck's note, a spacing or a
     /// fastening's numbers give none.
@@ -2863,6 +2921,7 @@ mod tests {
             deck_status: Some(status),
             source: "S-4: ROOF TRUSSES".into(),
             layout: None,
+            area_members: Vec::new(),
         };
         let mut f = framing(ValueStatus::Default, 1.5);
         deck_from_general_notes(&mut f, deck.as_ref());

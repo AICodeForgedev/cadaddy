@@ -173,6 +173,22 @@ fn norm(s: &str) -> String {
     s.to_ascii_lowercase().replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Nominal sawn lumber (`2x10`) as its dressed [across, deep] inches, by the rules' lumber table
+/// (Q6742: a framing plan's `2X8 @ 16" O.C.`, a layout's `2X12 BY OTHERS`).
+pub(crate) fn lumber_size(size: &str) -> Option<[f64; 2]> {
+    rules().lumber(size)
+}
+
+/// The dressed sizes the rules' lumber table lists for a nominal thickness (`2` for 2x), shallowest
+/// first: [across, deep] inches each.
+pub(crate) fn lumber_sizes(thick: u32) -> Vec<[f64; 2]> {
+    let r = rules();
+    let prefix = format!("{thick}x");
+    let mut out: Vec<[f64; 2]> = r.lumber.keys().filter(|k| k.starts_with(&prefix)).filter_map(|k| r.lumber(k)).collect();
+    out.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    out
+}
+
 /// Whether a host is a door or window: what is placed on it (an item of its hardware) stands at
 /// its family's height, not on the opening's top.
 fn on_opening(h: &Entity) -> bool {

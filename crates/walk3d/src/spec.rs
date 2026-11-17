@@ -1003,6 +1003,30 @@ pub struct RoofFraming {
     /// are the trusses it draws, not a spacing across the roof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<TrussLayout>,
+    /// The other members a floor's framing plans label over an area with their size and spacing
+    /// (Q6742: `2X8 @ 16" O.C.` across a corridor the joist supplier's layout leaves out), each
+    /// as its note gives it, most printed first. Where a framing layout frames the floor, the
+    /// floor's area no layout member covers is framed with these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_members: Vec<AreaMember>,
+}
+
+/// A member a framing plan labels over an area with its sawn size and spacing (`2X8 @ 16" O.C.`),
+/// other than the floor's typical framing (Q6742).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AreaMember {
+    /// The nominal size as printed (`2X8`).
+    pub size: String,
+    /// Its dressed width and depth, inches.
+    pub width_in: f64,
+    pub depth_in: f64,
+    /// On centres, inches.
+    pub spacing_in: f64,
+    /// Members side by side (`(2) 2X10`); 1 when the note gives none.
+    pub plies: f64,
+    /// The note and its sheet (`S-2: 2X8 @ 16" O.C.`).
+    pub source: String,
 }
 
 /// A truss layout shop drawing as read (Q6690): each drawn member line on its plan pages (page

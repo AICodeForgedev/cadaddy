@@ -66,6 +66,9 @@ pub(crate) struct Row {
     pub pcs: Option<f64>,
     /// The stock length (feet).
     pub length_ft: Option<f64>,
+    /// A member the layout draws but leaves to others (`(2) 2X12 BY OTHERS`, Q6742): its label
+    /// is the note printed by it, no row of the material table.
+    pub by_others: bool,
 }
 
 /// A member the page draws: its label, centreline and width (sheet units).
@@ -96,7 +99,8 @@ pub(crate) struct Layout {
 impl Row {
     fn to_json(&self) -> Value {
         json!({"label": self.label, "kind": self.kind, "section": self.section, "description": self.description,
-            "width_in": self.width_in, "depth_in": self.depth_in, "plies": self.plies, "pcs": self.pcs, "length_ft": self.length_ft})
+            "width_in": self.width_in, "depth_in": self.depth_in, "plies": self.plies, "pcs": self.pcs, "length_ft": self.length_ft,
+            "by_others": self.by_others})
     }
     fn from_json(v: &Value) -> Option<Row> {
         let t = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().chars().take(120).collect::<String>();
@@ -112,6 +116,7 @@ impl Row {
             plies: n("plies").unwrap_or(1.0).max(1.0),
             pcs: n("pcs"),
             length_ft: n("length_ft"),
+            by_others: v.get("by_others").and_then(Value::as_bool).unwrap_or(false),
         })
     }
     /// The member's drawn width as the table gives it (inches): its width times its plies.
@@ -212,6 +217,68 @@ fn kind_of(text: &str) -> Option<&'static str> {
 fn column_of(text: &str) -> Option<&'static str> {
     let u = text.trim().trim_end_matches(['.', ':']).to_ascii_uppercase();
     cadaddy_mepfix::wordrules::groups("framing.layout_table_columns").iter().find(|(_, ws)| ws.iter().any(|w| u == *w)).map(|(c, _)| *c)
+}
+
+/// Sawn lumber a label names (`2X12`, `(2) 2X10`, `2X`): the size as printed, its dressed width
+/// and depth (inches; no depth when it gives only the thickness, `2X`) and the plies.
+pub(crate) fn sawn(text: &str) -> Option<(String, f64, Option<f64>, f64)> {
+    let u = text.to_ascii_uppercase();
+    let toks: Vec<&str> = u.split_whitespace().take(40).collect();
+    for (i, tok) in toks.iter().enumerate() {
+        let w = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let Some((a, b)) = w.split_once('X') else { continue };
+        let Ok(thick) = a.parse::<u32>() else { continue };
+        if !(1..=8).contains(&thick) || !b.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let size = if b.is_empty() {
+            super::super::elementadd::lumber_sizes(thick).first().map(|s| (s[0], None))
+        } else {
+            super::super::elementadd::lumber_size(&format!("{thick}x{b}")).map(|s| (s[0], Some(s[1])))
+        };
+        let Some((width, depth)) = size else { continue };
+        // `(2) 2X10`: the plies printed before it.
+        let plies = i
+            .checked_sub(1)
+            .and_then(|k| toks.get(k))
+            .and_then(|t| t.strip_prefix('(')?.strip_suffix(')')?.parse::<f64>().ok())
+            .filter(|n| (1.0..=6.0).contains(n));
+        return Some((w.to_string(), width, depth, plies.unwrap_or(1.0)));
+    }
+    None
+}
+
+/// The row a label for members left to others makes (`(2) 2X12 BY OTHERS`, Q6742): its words
+/// (`framing.by_others_words`) and the sawn lumber it names; its kind from its words, else a beam
+/// (the ledgers and headers a supplier's layout leaves to the framer). None for any other text, a
+/// hardware note (`HANGERS BY OTHERS`) or a sentence.
+fn by_others_row(text: &str) -> Option<Row> {
+    let u = text.trim().to_ascii_uppercase().replace(['”', '″'], "\"");
+    if u.split_whitespace().count() > 8 {
+        return None;
+    }
+    let padded = format!(" {} ", u.split(|c: char| !c.is_ascii_alphanumeric() && c != '.').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+    if !cadaddy_mepfix::wordrules::words("framing.by_others_words").iter().any(|w| padded.contains(&format!(" {w} "))) {
+        return None;
+    }
+    let kind = kind_of(&u).unwrap_or("beam");
+    if kind == "hardware" {
+        return None;
+    }
+    let (size, width, depth, plies) = sawn(&u)?;
+    let label: String = u.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+    Some(Row {
+        label,
+        kind: kind.to_string(),
+        section: "by others".into(),
+        description: format!("{size} by others"),
+        width_in: width,
+        depth_in: depth.unwrap_or(0.0),
+        plies,
+        pcs: None,
+        length_ft: None,
+        by_others: true,
+    })
 }
 
 fn horizontal(t: &TextItem) -> bool {
@@ -335,6 +402,7 @@ fn table_rows(texts: &[TextItem]) -> (Vec<Row>, Vec<bool>) {
                 plies: number(cell("plies")).filter(|p| *p >= 1.0 && *p <= 12.0).unwrap_or(1.0),
                 pcs: number(cell("pcs")).or_else(|| number(cell("qty"))),
                 length_ft: length_ft(cell("length")),
+                by_others: false,
             });
             prev_y = l.0;
             j += 1;
@@ -447,11 +515,20 @@ fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// or too few labelled bars).
 pub(crate) fn read_page(d: &Drawing, source: &str) -> Option<Layout> {
     let texts = sheet_facts::texts(d);
-    let (rows, used) = table_rows(&texts);
-    let members_rows: Vec<&Row> = rows.iter().filter(|r| r.kind != "hardware").collect();
-    if members_rows.is_empty() {
+    let (mut rows, used) = table_rows(&texts);
+    if !rows.iter().any(|r| r.kind != "hardware") {
         return None;
     }
+    // The labels of members it leaves to others, each a row of its own (Q6742).
+    for (i, t) in texts.iter().enumerate() {
+        if used.get(i).copied().unwrap_or(true) || rows.len() >= MAX_ROWS {
+            continue;
+        }
+        if let Some(r) = by_others_row(&t.value).filter(|r| !rows.iter().any(|x| x.label == r.label)) {
+            rows.push(r);
+        }
+    }
+    let members_rows: Vec<&Row> = rows.iter().filter(|r| r.kind != "hardware").collect();
     // The bars, by colour.
     let mut bars: Vec<(String, Vec2, Vec2, f64)> = Vec::new();
     for e in d.model.iter().take(MAX_ENTITIES) {
@@ -472,9 +549,10 @@ pub(crate) fn read_page(d: &Drawing, source: &str) -> Option<Layout> {
             continue;
         }
         let u = t.value.trim().to_ascii_uppercase().replace(['”', '″'], "\"");
-        let mark = match docs::layout_labels(&u).into_iter().next() {
-            Some(l) => l.0,
-            None => u.split_whitespace().next().unwrap_or_default().trim_end_matches([',', ':', ';']).to_string(),
+        let mark = match (by_others_row(&u), docs::layout_labels(&u).into_iter().next()) {
+            (Some(r), _) => r.label,
+            (None, Some(l)) => l.0,
+            (None, None) => u.split_whitespace().next().unwrap_or_default().trim_end_matches([',', ':', ';']).to_string(),
         };
         let Some(row) = members_rows.iter().find(|r| r.label.eq_ignore_ascii_case(&mark)) else { continue };
         labels.push((row.label.clone(), text_mid(t), t.height));
@@ -503,8 +581,13 @@ pub(crate) fn read_page(d: &Drawing, source: &str) -> Option<Layout> {
         }
         votes
     };
+    // A colour's labels; a label for members left to others only takes a colour it is most of
+    // the votes of (a note by a joist doesn't take the joists).
     let colour_votes = |votes: &BTreeMap<(String, String), usize>, c: &str| -> Vec<(String, usize)> {
-        votes.iter().filter(|((vc, _), _)| vc == c).map(|((_, l), n)| (l.clone(), *n)).collect()
+        let all: Vec<(String, usize)> = votes.iter().filter(|((vc, _), _)| vc == c).map(|((_, l), n)| (l.clone(), *n)).collect();
+        let others = |l: &str| row_of(l).is_some_and(|r| r.by_others);
+        let (theirs, ours): (usize, usize) = all.iter().fold((0, 0), |(t, o), (l, n)| if others(l) { (t + n, o) } else { (t, o + n) });
+        if theirs > ours { all } else { all.into_iter().filter(|(l, _)| !others(l)).collect() }
     };
     // The scale: the note, else the bars' widths against their rows' (the colour's most voted).
     let note = note_scale(&texts);
@@ -976,6 +1059,24 @@ mod tests {
         text(&mut d, [3.0, 5.2], "JA1- 6 @ 24\"", 0.06, 0.0);
         let l = read_page(&d, "x").expect("layout");
         assert!((l.per_ft - 0.25).abs() < 1e-9, "1/4\" scale: {} ({})", l.per_ft, l.scale_from);
+    }
+
+    /// Q6742: sawn lumber a label names, with its plies; a label of members left to others is a
+    /// row of its own (its kind from its words, else a beam); a hardware note or a sentence is not.
+    #[test]
+    fn labels_by_others_are_rows_of_their_own() {
+        assert_eq!(sawn("(2) 2X12 BY OTHERS"), Some(("2X12".into(), 1.5, Some(11.25), 2.0)));
+        assert_eq!(sawn("2X BY OTHERS"), Some(("2X".into(), 1.5, None, 1.0)));
+        assert_eq!(sawn("JA1- 13 @ 24\""), None);
+        let r = by_others_row("(2) 2X12 BY OTHERS").expect("a row");
+        assert_eq!((r.kind.as_str(), r.width_in, r.depth_in, r.plies, r.by_others), ("beam", 1.5, 11.25, 2.0, true));
+        assert_eq!(r.drawn_in(), 3.0);
+        assert_eq!(by_others_row("2X10 RIM N.I.C.").map(|r| r.kind), Some("rim".to_string()));
+        assert!(by_others_row("HANGERS 2X BY OTHERS").is_none());
+        assert!(by_others_row("2X12 LEDGER").is_none(), "supplied: a row of its table");
+        assert!(by_others_row("ALL 2X BLOCKING AND BRIDGING SHALL BE FURNISHED AND INSTALLED BY OTHERS").is_none());
+        let back = Row::from_json(&r.to_json()).expect("back");
+        assert_eq!(back, r);
     }
 
     #[test]
