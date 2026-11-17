@@ -29,12 +29,17 @@ const STOREY: f64 = 120.0;
 const SLAB_NOTE: &str = "4\" THICK SLAB ON GRADE";
 const FRAMED_NOTE: &str = "3/4\" GYPSUM CONCRETE ON 3/4\" SHEATHING ON 16\" I-JOISTS @ 16\" O.C.";
 
-/// The building and the build's report. `framed`: the upper floor's note names its joists (else
-/// nothing says what the floor above is).
+/// The building and the build's report. `framed`: the upper floors' notes name their joists
+/// (else nothing says what the floor above is); `storeys` of them, the banks on storey `on` (from
+/// 0, drawn on its own plan).
 fn building(framed: bool) -> (Session, Value) {
+    building_of(framed, 2, 0)
+}
+
+fn building_of(framed: bool, storeys: i32, on: i32) -> (Session, Value) {
     let mut s = Session::new();
     let mut levels = Vec::new();
-    for i in 0..2 {
+    for i in 0..storeys {
         let ox = f64::from(i) * STEP;
         layer(&mut s, "A-WALL");
         rect(&mut s, [ox, 0.0], [ox + LEN, WID]);
@@ -48,8 +53,10 @@ fn building(framed: bool) -> (Session, Value) {
             "region": [ox - 100.0, -100, ox + 1000.0, 700]}));
     }
     // Bank A along x (across the joists, which span the plate's short way), bank B along y.
+    let ox = f64::from(on) * STEP;
+    let level = format!("{}", on + 1);
     let run = |a: [f64; 2], b: [f64; 2]| {
-        json!({"system": "E-COND", "level": "1", "points": [a, b], "size_in": [1, 0], "bottoms_ft": [8], "size_source": "tag", "height_source": "tag"})
+        json!({"system": "E-COND", "level": level, "points": [[a[0] + ox, a[1]], [b[0] + ox, b[1]]], "size_in": [1, 0], "bottoms_ft": [8], "size_source": "tag", "height_source": "tag"})
     };
     let mut runs = Vec::new();
     for k in 0..3 {
@@ -159,4 +166,42 @@ fn with_no_framing_over_it_a_rod_hangs_from_the_structure() {
     for (_, hi) in &rods {
         assert!(hi[2] < STOREY && hi[2] > 96.0, "under the floor above: {}", hi[2]);
     }
+}
+
+/// Each element of atom kind `p` on `level`: its box.
+fn boxes_on(s: &Session, p: &str, level: &str) -> Vec<([f64; 3], [f64; 3])> {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .filter(|e| part(e, p) && cadaddy_engine::cmd::bspec::made_level(e).as_deref() == Some(level))
+        .filter_map(|e| bbox(e))
+        .collect()
+}
+
+/// Every rod of `level` tops out at the bottom of a joist of `above` over it.
+fn rods_on_joists(s: &Session, level: &str, above: &str, what: &str) {
+    let joists = boxes_on(s, "joist", above);
+    assert!(joists.len() > 20, "{what}: the floor's joists over {level}: {}", joists.len());
+    let rods = boxes_on(s, "rod", level);
+    assert!(rods.len() >= 8, "{what}: {}", rods.len());
+    for (lo, hi) in &rods {
+        let (x, y, top) = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2]);
+        let on = joists.iter().any(|(a, b)| x >= a[0] - 0.5 && x <= b[0] + 0.5 && y >= a[1] - 0.5 && y <= b[1] + 0.5 && (top - a[2]).abs() <= 0.5);
+        assert!(on, "{what}: rod at ({x:.1}, {y:.1}) tops out at {top:.2}, not at the bottom of a joist over it");
+    }
+}
+
+/// Q6747: on a storey over another, in a stacked model, the rods hang from the joists over them
+/// as built and again after `conduit.reroute` cuts the pieces in the stacked building (the
+/// framing carried by the storey's stacking move, as the runs are).
+#[test]
+fn an_upper_storeys_rods_hang_from_its_joists_after_a_reroute() {
+    let (mut s, r) = building_of(true, 3, 1);
+    rods_on_joists(&s, "2", "3", "built");
+    assert_eq!(r["supports"]["rodTops"]["besideMember"].as_u64(), Some(0), "{}", r["supports"]);
+    let rr = s.execute("conduit.reroute", &json!({})).unwrap();
+    rods_on_joists(&s, "2", "3", "rerouted");
+    let tops = &rr["supports"]["rodTops"];
+    assert!(tops["onMember"].as_u64().unwrap_or(0) >= 8, "{rr}");
+    assert_eq!((tops["besideMember"].as_u64(), tops["onStructure"].as_u64()), (Some(0), Some(0)), "{rr}");
 }

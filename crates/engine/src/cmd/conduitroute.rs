@@ -7272,6 +7272,8 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
             "ganged_devices": cut.atoms["gangedDevices"], "ends_at_equipment": cut.atoms["endsAtEquipment"], "open_ends": cut.atoms["openEnds"]},
         // What the boxes did to clear each other, and the rated-wall remedy used (Q6488).
         "box_clearance": cut.atoms["boxClearance"],
+        // The raceways' supports beyond straps, and what each trapeze's rods hang from (Q6747).
+        "supports": cut.atoms["supports"],
         "feeders": feeders.json(),
         "equipment_connections": equipment_connections,
         "circuits": routed.report["routed_circuits"], "homeruns": routed.report["homeruns"], "routed_ft": routed.report["routed_ft"],
