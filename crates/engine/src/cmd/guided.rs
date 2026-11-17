@@ -7733,6 +7733,7 @@ pub(crate) fn job_sheet_refs(job: &GuidedJob) -> Vec<super::printmep::SheetRef> 
                 scale_text: entry.and_then(|c| c.get("scale")).and_then(Value::as_str).map(str::to_string),
                 levels: r.levels.clone(),
                 view: r.view.as_ref().map(|v| v.rect),
+                title: entry.map(|c| text(c, "title")).unwrap_or_default(),
             }
         })
         .collect()
