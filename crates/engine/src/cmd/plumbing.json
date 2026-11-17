@@ -67,6 +67,21 @@
     "joint_ft": 1.0,
     "room_margin_ft": 1.0,
     "sample_ft": 1.0,
-    "min_piece_ft": 2.0
+    "min_piece_ft": 2.0,
+    "feed": {
+      "serve": ["SERVE", "SERVES", "SERVED", "SERVING", "FEED", "FEEDS", "FED", "FEEDING", "SUPPLY", "SUPPLIES", "SUPPLIED", "SUPPLYING"],
+      "passive": ["FROM", "BY"],
+      "water": ["WATER", "DOMESTIC", "CW", "HW", "HWR", "DCW", "DHW", "DHWR", "MANIFOLD", "MANIFOLDS", "RISER", "RISERS", "MAIN", "MAINS", "PLUMBING"],
+      "typical": ["TYPICAL", "SIMILAR", "IDENTICAL", "REPEAT", "REPEATS", "REPEATED"],
+      "floor": ["FLOOR", "FLOORS", "FLR", "FLRS", "LEVEL", "LEVELS", "LVL", "STORY", "STORIES", "STOREY", "STOREYS"],
+      "above": ["ABOVE", "OVER", "UP"],
+      "below": ["BELOW", "UNDER", "BENEATH", "DOWN"],
+      "this": ["THIS", "THAT", "EACH", "EVERY", "SAME", "ITS", "OWN"],
+      "range": ["THRU", "THROUGH", "TO", "-"],
+      "and": ["AND", "&", ","],
+      "serve_basis": "the documents: a plumbing note that says which floor's service (manifold, riser or main) feeds a floor wins; that floor's fixtures connect to it, and no mains are copied onto a floor its plans leave without them",
+      "typical_basis": "the documents: a plumbing note makes the floor a typical floor of the one whose water plan is drawn, so that floor's drawn mains are repeated on it where the rooms stack",
+      "ask_basis": "no plan or note says whether the floor repeats another floor's water mains or is fed from another floor's service, and the two leave different piping on it: the choice is asked, never copied by default"
+    }
   }
 }
