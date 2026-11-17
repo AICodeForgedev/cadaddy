@@ -205,7 +205,7 @@ pub struct Form {
 impl Form {
     fn sane(&self) -> bool {
         let range = |v: [f64; 2]| v.iter().all(|x| x.is_finite()) && v[0] > 0.0 && v[0] <= v[1] && v[1] <= 100.0;
-        range(self.ring_in) && range(self.gap_r) && range(self.len_r) && (2..=MAX_FORM_BARS).contains(&self.bars) && self.bars % 2 == 0
+        range(self.ring_in) && range(self.gap_r) && range(self.len_r) && (2..=MAX_FORM_BARS).contains(&self.bars) && self.bars.is_multiple_of(2)
     }
 }
 
