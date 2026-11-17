@@ -773,9 +773,9 @@ fn slab_on_grade(
     let drawn_tendons = design.is_some_and(|d| d.pour.tendons.iter().any(|t| t.path.len() >= 2));
     let pt = r.fact("concrete.pt").is_some() || design.is_some_and(|d| d.pt);
     // A pour of a PT design with no layout of its own: its tendons are the rule's, said so.
-    let filled = design.filter(|_| !drawn_tendons).map(|d| {
-        format!("pour {}: no tendon layout of its own was read; its tendons are laid at the rule's spacing", d.pour.name)
-    });
+    let filled = design
+        .filter(|_| !drawn_tendons)
+        .map(|d| format!("pour {}: no tendon layout of its own was read; its tendons are laid at the rule's spacing", d.pour.name));
     // The design's thickness, as its pages print it, before the trade documents' fact.
     let design_thick = design.filter(|d| d.slab_in > 0.0).map(|d| Fact {
         trade: "concrete".into(),
@@ -878,7 +878,10 @@ fn slab_on_grade(
         for td in d.pour.tendons.iter().take(MAX_PER_ELEMENT) {
             let mut extra: Vec<(&'static str, String)> = vec![("tendon", td.number.to_string())];
             if td.derived {
-                extra.push(("line", "derived: its line wasn't found on the layout; laid along the nearest drawn tendon's through its identifier".into()));
+                extra.push((
+                    "line",
+                    "derived: its line wasn't found on the layout; laid along the nearest drawn tendon's through its identifier".into(),
+                ));
             }
             if !td.mark.is_empty() {
                 extra.push(("mark", td.mark.clone()));

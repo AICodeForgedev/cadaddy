@@ -50,8 +50,8 @@ pub use rfi::{Rfi, RfiKind, RfiSide, RfiStatus, Severity};
 pub use rules::{DeviceRules, LayerKind, LayerRule, Level, Mount, Openings, Rules};
 // A room of the building spec (`derive::Room` is a room found in the plan).
 pub use concrete::{
-    Concrete, ConcreteElement, Depression, DesignMark, DesignPage, DesignRib, DesignTendon, Embed, FootingType, FoundationDesign, MAX_CONCRETE, PadDecision,
-    Pour, Rebar, Signoff,
+    Concrete, ConcreteElement, Depression, DesignMark, DesignPage, DesignRib, DesignTendon, Embed, FootingType, FoundationDesign, MAX_CONCRETE,
+    PadDecision, Pour, Rebar, Signoff,
 };
 pub use spec::{
     AirDeviceType, ArcFlash, Assembly, AssemblyLayer, Band, BandKind, Bond, BuildingSpec, Buildings, Busbar, CeilingArea, CeilingGrid, CeilingItem,

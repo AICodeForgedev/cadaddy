@@ -219,7 +219,9 @@ fn the_slab_is_built_from_its_delegated_design_not_the_default() {
 #[test]
 fn hostile_params_are_refused_never_a_panic() {
     let mut s = building();
-    for p in [json!({}), json!({"files": 3}), json!({"files": [1, 2]}), json!({"files": "Z:/nowhere/at/all.pdf"}), json!({"files": ["x"], "apply": "yes"})] {
+    for p in
+        [json!({}), json!({"files": 3}), json!({"files": [1, 2]}), json!({"files": "Z:/nowhere/at/all.pdf"}), json!({"files": ["x"], "apply": "yes"})]
+    {
         let _ = s.execute("foundation.read", &p);
     }
     assert!(s.execute("foundation.read", &json!({"files": 3})).is_err());

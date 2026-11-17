@@ -22,14 +22,18 @@
 //!     `W x L x D`, reinforcement, the schedule's pour) and each mark printed on the plan, at
 //!     the square it labels;
 //!   - the slab's thickness as printed (`5" THICK SLAB`, `SLAB THICKNESS = 5"`).
+//!
 //!   Every distance the reader judges by is a multiple of the page's text height, so a reduced
 //!   print reads like a full-size one.
 //! - **Placement** ([`place`]) at build time, onto the lowest level's built floor: the page that
-//!   draws the whole slab is fitted to the floor's extent (a quarter turn at a time, the scale
-//!   from the extents, the turn whose marks and lines fall inside the outline); a pour's page at
-//!   the whole page's scale (else at the floor's width or length), into the corner of the floor
-//!   its lines fall inside, not over a pour already placed. The pours share the floor between
-//!   them, cut midway between their layouts (or at the joint the plan draws).
+//!   draws the whole slab (the forming plan) a quarter turn at a time, scaled by both its sides
+//!   when they agree with the floor's, else by the side that fits (the floor may hold more than
+//!   the slab: a canopy, a bump-out) and slid across the floor; the fit that puts the most of its
+//!   marks and ribs inside the floor's outline and covers the most of it. Each pour's layout onto
+//!   its pour of that plan (the slab split at the joint it draws); a layout shorter than its pour
+//!   at the scale its sibling layout took, slid within the pour; with no forming plan, into the
+//!   corner of the floor its tendons fall inside. The pours share the floor as the forming plan
+//!   splits it, else cut midway between their layouts.
 //! - **What is built**: each pour a pour piece over its part of the floor, at the design's
 //!   thickness, its tendons on their drawn lines with an anchor at each end and chairs; the ribs
 //!   as grade beams and the footings at their schedule size (`concrete` elements of the model).
@@ -634,8 +638,10 @@ fn read_table(texts: &[Txt], hi: usize, h: f64, r: &Rules, is_mark: &dyn Fn(&str
         _ => 0.0,
     };
     let lowest = kept.last().map_or(0.0, |k| k.1) - spacing.max(3.0 * h);
-    let mut rows: Vec<(usize, BTreeMap<String, Vec<String>>)> =
-        kept.iter().map(|(i, _)| (*i, BTreeMap::from([("MARK".to_string(), vec![texts.get(*i).map(|t| t.v.clone()).unwrap_or_default()])]))).collect();
+    let mut rows: Vec<(usize, BTreeMap<String, Vec<String>>)> = kept
+        .iter()
+        .map(|(i, _)| (*i, BTreeMap::from([("MARK".to_string(), vec![texts.get(*i).map(|t| t.v.clone()).unwrap_or_default()])])))
+        .collect();
     let mut used: BTreeSet<usize> = kept.iter().map(|k| k.0).chain(header_idx.iter().copied()).collect();
     for (i, t) in texts.iter().enumerate() {
         if used.contains(&i) || !same_turn(t, hd) {
@@ -775,15 +781,25 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
         }
         let numbers: BTreeSet<u32> = ids.iter().flat_map(|(_, n)| n.iter().copied()).collect();
         for num in numbers {
-            tendons.push(DesignTendon { number: num, mark: String::new(), kind: String::new(), path: paths.get(&num).cloned().unwrap_or_default(), derived: false });
+            tendons.push(DesignTendon {
+                number: num,
+                mark: String::new(),
+                kind: String::new(),
+                path: paths.get(&num).cloned().unwrap_or_default(),
+                derived: false,
+            });
         }
         // An identifier at the end of no line found: the tendon its neighbours show, along the
         // nearest drawn tendon's line moved across to the identifier (derived, said so).
-        let at_of: BTreeMap<u32, P> = ids.iter().filter_map(|(ti, nums)| texts.get(*ti).map(|t| nums.iter().map(move |n| (*n, t.c)))).flatten().collect();
-        let drawn_paths: Vec<(P, P)> = tendons.iter().filter_map(|t| match t.path.as_slice() {
-            [a, b] => Some((*a, *b)),
-            _ => None,
-        }).collect();
+        let at_of: BTreeMap<u32, P> =
+            ids.iter().filter_map(|(ti, nums)| texts.get(*ti).map(|t| nums.iter().map(move |n| (*n, t.c)))).flatten().collect();
+        let drawn_paths: Vec<(P, P)> = tendons
+            .iter()
+            .filter_map(|t| match t.path.as_slice() {
+                [a, b] => Some((*a, *b)),
+                _ => None,
+            })
+            .collect();
         let mut derived = 0usize;
         for td in tendons.iter_mut().filter(|t| t.path.is_empty()) {
             let Some(c) = at_of.get(&td.number).copied() else { continue };
@@ -1094,7 +1110,11 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
         }
         if rib.is_none() {
             let before = |words: &[String]| {
-                toks.iter().position(|x| words.iter().any(|w| x.trim_end_matches('.') == w.as_str())).and_then(|i| i.checked_sub(1)).and_then(|j| toks.get(j)).and_then(|x| length_in(x))
+                toks.iter()
+                    .position(|x| words.iter().any(|w| x.trim_end_matches('.') == w.as_str()))
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|j| toks.get(j))
+                    .and_then(|x| length_in(x))
             };
             if let (Some(w), Some(dd)) = (before(&r.rib_words.width), before(&r.rib_words.depth))
                 && (4.0..=48.0).contains(&w)
@@ -1190,7 +1210,9 @@ fn combine(reads: Vec<PageRead>) -> FoundationDesign {
         }
         let key = (p.kind.clone(), p.pour.clone());
         match by_key.get(&key) {
-            Some(old) if content(old) >= content(&p) => out.notes.push(format!("{}: the same {} as {} (kept the first)", p.source, p.kind.replace('_', " "), old.source)),
+            Some(old) if content(old) >= content(&p) => {
+                out.notes.push(format!("{}: the same {} as {} (kept the first)", p.source, p.kind.replace('_', " "), old.source))
+            }
             Some(old) => {
                 out.notes.push(format!("{}: the same {} as {} (kept this one: it draws more)", p.source, p.kind.replace('_', " "), old.source));
                 by_key.insert(key, p);
@@ -1535,7 +1557,9 @@ fn fit_whole(p: &DesignPage, polys: &[Vec<Vec2>], floor: [f64; 4], tol: f64) -> 
     }
     match best {
         Some((_, inside, fit)) if inside >= r.fit.min_inside => Ok((fit, inside)),
-        Some((_, inside, _)) => Err(format!("the plan doesn't fit the lowest floor ({:.0}% of what it draws falls inside at its best turn)", inside * 100.0)),
+        Some((_, inside, _)) => {
+            Err(format!("the plan doesn't fit the lowest floor ({:.0}% of what it draws falls inside at its best turn)", inside * 100.0))
+        }
         None => Err("the plan has no extent".into()),
     }
 }
@@ -1683,7 +1707,12 @@ pub(crate) fn place(design: &FoundationDesign, level: &str, polys: &[Vec<Vec2>],
                 if !(s.is_finite() && s > 0.0) || pw > fw * (1.0 + r.fit.size_tolerance) || ph > fh * (1.0 + r.fit.size_tolerance) {
                     continue;
                 }
-                for (cx, cy) in [(floor[0] + pw / 2.0, floor[1] + ph / 2.0), (floor[2] - pw / 2.0, floor[1] + ph / 2.0), (floor[2] - pw / 2.0, floor[3] - ph / 2.0), (floor[0] + pw / 2.0, floor[3] - ph / 2.0)] {
+                for (cx, cy) in [
+                    (floor[0] + pw / 2.0, floor[1] + ph / 2.0),
+                    (floor[2] - pw / 2.0, floor[1] + ph / 2.0),
+                    (floor[2] - pw / 2.0, floor[3] - ph / 2.0),
+                    (floor[0] + pw / 2.0, floor[3] - ph / 2.0),
+                ] {
                     let fit = Fit { k, s, c: mid([p.plan[0], p.plan[1]], [p.plan[2], p.plan[3]]), t: [cx, cy] };
                     let bx = fit.boxed(p.plan);
                     let inside = inside_share(&fit, &pts, polys, tol);
