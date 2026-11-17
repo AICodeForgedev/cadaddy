@@ -1513,3 +1513,164 @@ mod sheet_sections {
         assert_eq!(a, b);
     }
 }
+
+/// Q6774: a hand-corrected model's override store outgrew what the reader takes as one text part;
+/// every override was dropped at the next open, and the save after that kept only the new ones.
+mod override_store {
+    use cadaddy_doc::overrides::{Author, Change, ElementKey, Override, Overrides, Status};
+
+    use super::*;
+
+    /// A drawing whose override store holds `n` overrides of about `note` + 300 bytes each.
+    fn with_overrides(n: usize, note: usize) -> Drawing {
+        let mut o = Overrides::default();
+        let text = "m".repeat(note);
+        for k in 0..n {
+            let Some(id) = o.take_id() else { break };
+            o.items.push(Override {
+                id,
+                author: Author::User,
+                note: Some(text.clone()),
+                change: Change::Move { delta: [0.25, -0.5, 0.0] },
+                target: Some(ElementKey { part: "wall".into(), level: "Level 1".into(), source: format!("{k:X}"), at: [k as f64, 12.5] }),
+                area: [k as f64, 0.0, k as f64 + 1.0, 1.0],
+                area_sig: k as u64,
+                status: Status::Active,
+                applied: Some(Handle(k as u64 + 0x400)),
+            });
+        }
+        let mut d = Drawing::new_imperial();
+        d.overrides = o.to_json().ok().into();
+        d
+    }
+
+    fn count(d: &Drawing) -> usize {
+        d.overrides.as_deref().and_then(|t| Overrides::from_json(t).ok()).map_or(0, |o| o.items.len())
+    }
+
+    #[test]
+    fn a_store_past_one_text_parts_cap_saves_and_reopens_whole() {
+        // 40,000 overrides of about 2.3 KB: past 64 MiB as one text.
+        let d = with_overrides(40_000, 2000);
+        let size = d.overrides.as_deref().map_or(0, str::len);
+        assert!(size > 64 << 20, "{size} bytes");
+        let (bytes, _) = save::write_full(&d, None).unwrap();
+        let (back, rep) = model::read(&bytes).unwrap();
+        assert!(rep.notes.is_empty(), "{:?}", rep.notes);
+        assert_eq!(count(&back), 40_000);
+        assert_eq!(back.overrides, d.overrides);
+        // And again: the second save keeps them all.
+        let (again, _) = save::write_full(&back, None).unwrap();
+        assert_eq!(count(&model::read(&again).unwrap().0), 40_000);
+    }
+
+    #[test]
+    fn the_stated_cap_of_overrides_saves_and_reopens() {
+        let d = with_overrides(cadaddy_doc::overrides::MAX_OVERRIDES, 700);
+        assert!(d.overrides.as_deref().map_or(0, str::len) > 64 << 20);
+        let (bytes, state) = save::write_full(&d, None).unwrap();
+        let (back, rep) = model::read(&bytes).unwrap();
+        assert!(rep.notes.is_empty(), "{:?}", rep.notes);
+        assert_eq!(count(&back), cadaddy_doc::overrides::MAX_OVERRIDES);
+        // Saved again unchanged, incrementally: nothing of the store is rewritten.
+        let Ok((save::Output::Append { bytes: added, .. }, _)) = save::save(&back, Some(&state), &|| None) else { panic!("append") };
+        assert!(added.len() < 1 << 20, "{} bytes appended", added.len());
+    }
+}
+
+mod override_store_kept {
+    use cadaddy_doc::overrides::Overrides;
+
+    use super::*;
+
+    /// A file holding `chunks` as its OVRD parts and nothing else.
+    fn file(chunks: &[&str]) -> Vec<u8> {
+        let mut w = Writer::new();
+        for c in chunks {
+            w.chunk(*b"OVRD", 1, c.as_bytes(), true);
+        }
+        w.finish()
+    }
+
+    fn ovrd_chunks(bytes: &[u8]) -> Vec<String> {
+        container::index(bytes)
+            .unwrap()
+            .iter()
+            .filter(|e| &e.tag == b"OVRD")
+            .map(|e| {
+                let container::Read::Ok(c) = container::read_entry(bytes, e) else { panic!("OVRD") };
+                String::from_utf8(c.data).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_store_that_does_not_read_is_kept_as_it_was_and_saved_back() {
+        let newer = r#"{"version":99,"next_id":3,"items":[{"what":"a newer CADaddy's"}]}"#;
+        let (d, rep) = model::read(&file(&[newer])).unwrap();
+        assert!(rep.notes.iter().any(|n| n.contains("overrides couldn't be read") && n.contains("kept")), "{:?}", rep.notes);
+        // Not readable, so not changeable (the engine reads it the same way)…
+        assert!(Overrides::from_json(d.overrides.as_deref().unwrap_or_default()).is_err());
+        // …and the next save keeps it byte for byte instead of dropping it.
+        let (bytes, _) = save::write_full(&d, None).unwrap();
+        assert_eq!(ovrd_chunks(&bytes), [newer]);
+        let (again, _) = model::read(&bytes).unwrap();
+        assert_eq!(ovrd_chunks(&save::write_full(&again, None).unwrap().0), [newer]);
+    }
+
+    #[test]
+    fn a_split_store_with_a_damaged_part_keeps_every_part() {
+        let good = Overrides::default().to_json().unwrap();
+        let bad = r#"{"version":1,"next_id":"#;
+        let (d, rep) = model::read(&file(&[&good, bad])).unwrap();
+        assert!(rep.notes.iter().any(|n| n.contains("kept")), "{:?}", rep.notes);
+        let (bytes, _) = save::write_full(&d, None).unwrap();
+        assert_eq!(ovrd_chunks(&bytes), [good.as_str(), bad]);
+    }
+
+    #[test]
+    fn a_text_part_the_reader_would_refuse_fails_the_save() {
+        let mut d = Drawing::new_imperial();
+        d.agent = Some(format!(r#"{{"notes":["{}"]}}"#, "a".repeat(model::MAX_TEXT))).into();
+        let e = save::write_full(&d, None).err().unwrap_or_default();
+        assert!(e.contains("agent notes") && e.contains("not saved"), "{e}");
+        let mut state_d = Drawing::new_imperial();
+        let (_, state) = save::write_full(&state_d, None).unwrap();
+        state_d.agent = d.agent.clone();
+        assert!(save::save(&state_d, Some(&state), &|| None).is_err());
+        // At the cap it saves and reads.
+        d.agent = Some(format!(r#"{{"n":"{}"}}"#, "a".repeat(model::MAX_TEXT - 8))).into();
+        let (bytes, _) = save::write_full(&d, None).unwrap();
+        assert_eq!(model::read(&bytes).unwrap().0.agent, d.agent);
+    }
+
+    #[test]
+    fn one_long_store_an_earlier_writer_made_still_reads() {
+        // The earlier writer put any store in one part; one past the old 64 MiB cap reads now.
+        let mut o = Overrides::default();
+        let note = "q".repeat(1900);
+        for k in 0..36_000u64 {
+            let Some(id) = o.take_id() else { break };
+            o.items.push(cadaddy_doc::overrides::Override {
+                id,
+                author: cadaddy_doc::overrides::Author::User,
+                note: Some(note.clone()),
+                change: cadaddy_doc::overrides::Change::Verify,
+                target: None,
+                area: [0.0; 4],
+                area_sig: k,
+                status: cadaddy_doc::overrides::Status::Active,
+                applied: None,
+            });
+        }
+        let text = o.to_json().unwrap();
+        assert!(text.len() > 64 << 20);
+        let (d, rep) = model::read(&file(&[&text])).unwrap();
+        assert!(!rep.notes.iter().any(|n| n.contains("overrides")), "{:?}", rep.notes);
+        assert_eq!(Overrides::from_json(d.overrides.as_deref().unwrap_or_default()).map(|o| o.items.len()), Ok(36_000));
+        // Saved again: in parts, each within what the reader takes in one.
+        let (bytes, _) = save::write_full(&d, None).unwrap();
+        let parts = ovrd_chunks(&bytes);
+        assert!(parts.len() > 1 && parts.iter().all(|p| p.len() <= model::OVERRIDES_PART), "{:?}", parts.iter().map(String::len).collect::<Vec<_>>());
+    }
+}

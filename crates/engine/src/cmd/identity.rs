@@ -17,7 +17,10 @@
 //! 4. checks the doors against the door schedule and the rooms against the finish schedule.
 //!
 //! `rooms.graph` puts each door between the rooms on its two sides (`from_room`, `to_room`) and
-//! lists the rooms' connections.
+//! lists the rooms' connections. A door's two rooms are the rooms just past each face of its
+//! wall, square to the wall at the opening's middle, never the rooms along the wall; `to_room` is
+//! the side its leaf opens into (Q6765). A door with one room both sides that is no corridor, or
+//! a side with no room (a wall, or outside the building), is reported.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new(IDENTITY, "Element Identities (BIM)", run_identity)
             .params("{apply?: bool (default true: merge and write; false: report only), room_numbers?: [string] (the job's rooms, for the finish-schedule check; default the model's rooms)} → {sheets: [{sheet, level, reference, registered, method: reference|tags|frame, transform: {a, b, tx, ty}, matched, residual?}], elements: {kind: n}, numbered_doors, merged: n, by_kind: {kind: {before, after}}, merges: [{kind, level, key, kept, removed: [handle], sheets}], findings: [{kind: same_tag_apart|schedule_not_placed|not_in_schedule|doors_vs_schedule|room_not_on_plan, ...}]}"),
         CommandSpec::new(GRAPH, "Room Connections", run_graph)
-            .params("{set?: bool (default true: write from_room/to_room on the doors)} → {rooms: [{number?, name, level?}], doors: [{handle, number?, level?, from_room?, to_room?}], edges: [{door, from, to}], connected: n}"),
+            .params("{set?: bool (default true: write from_room/to_room on the doors)} → {rooms: [{number?, name, level?}], doors: [{handle, number?, level?, from_room?, to_room?}], edges: [{door, from, to}], connected: n, by_swing: n (to_room = the side the leaf opens into), reported: {count, first: [{handle, number?, level?, from_room?, to_room?, why}]} (one room both sides that is no corridor; a side with no room)}"),
     ]
 }
 
@@ -676,10 +679,18 @@ fn write_identities(
 
 // ─── rooms.graph ────────────────────────────────────────────────────────────
 
-/// A door's two sides: for each face of its wall (its plan box's short axis), points stepping
-/// away from it, nearest first (6", 18", then just past the swing: a room traced round a drawn
-/// swing leaves the swing's quarter circle out).
-fn door_sides(d: &Drawing, e: &Entity, upf: f64) -> Option<[Vec<Vec2>; 2]> {
+/// Doors `rooms.graph` reports, listed at most.
+const MAX_DOOR_REPORTS: usize = 40;
+
+/// A door's two sides: for each face of its wall, points stepping away from it, nearest first.
+/// A built door's wall is its opening's ([`super::wallgen::door_faces`], Q6765): first the side
+/// it opens from, then the side its leaf opens into (`true` when that is known). Another door
+/// (no opening recorded): its plan box's short axis (6", 18", then just past the swing: a room
+/// traced round a drawn swing leaves the swing's quarter circle out).
+fn door_sides(d: &Drawing, e: &Entity, upf: f64) -> Option<([Vec<Vec2>; 2], bool)> {
+    if let Some(f) = super::wallgen::door_faces(e) {
+        return Some((super::wallgen::door_face_probes(&f, upf), f.swing_known));
+    }
     let b = cadaddy_doc::entity_bounds(d, e, 0);
     if b.is_empty() {
         return None;
@@ -689,7 +700,7 @@ fn door_sides(d: &Drawing, e: &Entity, upf: f64) -> Option<[Vec<Vec2>; 2]> {
     let (half, width, axis) = if w <= h { (w / 2.0, h, Vec2::new(1.0, 0.0)) } else { (h / 2.0, w, Vec2::new(0.0, 1.0)) };
     let steps = [0.5 * upf, 1.5 * upf, 0.95 * width, 1.25 * width];
     let side = |sign: f64| steps.iter().map(|t| c + axis * (sign * (half + t))).filter(|p| p.is_finite()).collect::<Vec<_>>();
-    Some([side(-1.0), side(1.0)])
+    Some(([side(-1.0), side(1.0)], false))
 }
 
 fn run_graph(s: &mut Session, p: &Value) -> Result<Value> {
@@ -717,26 +728,50 @@ pub(crate) fn graph_with(s: &mut Session, set: bool, built_only: bool) -> Result
     let mut doors = Vec::new();
     let mut edges = Vec::new();
     let mut writes: Vec<(Handle, Option<String>, Option<String>)> = Vec::new();
+    let (mut reported, mut swung) = (0usize, 0usize);
+    let mut listed: Vec<Value> = Vec::new();
     for e in d.model.iter() {
         if super::elemprops::element_kind(e).as_deref() != Some("door") {
             continue;
         }
         let store = super::elemprops::effective(e, "door", upf);
         let level = prop_text(&store, "level");
-        let Some(sides) = door_sides(d, e, upf) else { continue };
-        let room_at = |probes: &[Vec2]| {
-            probes.iter().find_map(|p| {
-                rooms
-                    .iter()
-                    .filter(|r| level.is_none() || r.level.is_none() || r.level == level)
-                    .filter(|r| cadaddy_geom::point_in_polygon(&r.outline, *p))
-                    .min_by(|a, b| a.area.total_cmp(&b.area))
-                    .map(name_of)
-            })
+        let Some((sides, swing_known)) = door_sides(d, e, upf) else { continue };
+        let room_at = |p: Vec2| {
+            rooms
+                .iter()
+                .filter(|r| level.is_none() || r.level.is_none() || r.level == level)
+                .filter(|r| cadaddy_geom::point_in_polygon(&r.outline, p))
+                .min_by(|a, b| a.area.total_cmp(&b.area))
         };
-        let (from, to) = (room_at(&sides[0]), room_at(&sides[1]));
+        let (from_room, to_room) = super::wallgen::door_side_rooms(&sides, room_at);
+        let (from, to) = (from_room.map(name_of), to_room.map(name_of));
         if from.is_some() && to.is_some() && from != to {
             edges.push(json!({"door": e.handle.hex(), "from": from, "to": to}));
+        }
+        // What can't be right (Q6765): one room both sides that is no corridor (a cross-corridor
+        // door's is), or a side whose look-up found no room (a wall, or outside the building).
+        let why = match (from_room, to_room) {
+            (Some(a), Some(b))
+                if std::ptr::eq(a, b) && super::wallgen::circulation_label(&a.name) != Some(cadaddy_walk3d::CirculationKind::Corridor) =>
+            {
+                Some(format!("room {} on both sides, and it is no corridor", name_of(a)))
+            }
+            (None, None) => Some("no room on either side: the look-up fell in a wall or outside the building".to_string()),
+            (Some(_), None) | (None, Some(_)) => Some(format!(
+                "no room on its {} side: outside the building, or the look-up fell in a wall",
+                if from_room.is_none() { "from" } else { "to" }
+            )),
+            _ => None,
+        };
+        if let Some(why) = why {
+            reported += 1;
+            if listed.len() < MAX_DOOR_REPORTS {
+                listed.push(json!({"handle": e.handle.hex(), "number": prop_text(&store, "number"), "level": level, "from_room": from, "to_room": to, "why": why}));
+            }
+        }
+        if swing_known {
+            swung += 1;
         }
         if from.is_some() || to.is_some() {
             writes.push((e.handle, from.clone(), to.clone()));
@@ -769,7 +804,14 @@ pub(crate) fn graph_with(s: &mut Session, set: bool, built_only: bool) -> Result
         }
     }
     let rooms_json: Vec<Value> = rooms.iter().take(10_000).map(|r| json!({"number": r.number, "name": r.name, "level": r.level})).collect();
-    Ok(json!({"rooms": rooms_json, "doors": doors, "edges": edges, "connected": connected}))
+    Ok(json!({
+        "rooms": rooms_json,
+        "doors": doors,
+        "edges": edges,
+        "connected": connected,
+        "by_swing": swung,
+        "reported": {"count": reported, "first": listed},
+    }))
 }
 
 #[cfg(test)]

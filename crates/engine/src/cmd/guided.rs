@@ -13174,6 +13174,34 @@ fn identity_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) {
         }
     }
     let graph = super::identity::graph_with(s, true, true).ok();
+    // Doors whose two rooms can't be right (Q6765): one room both sides that is no corridor, or
+    // a side with no room.
+    let odd = graph.as_ref().and_then(|g| g.pointer("/reported/count")).and_then(Value::as_u64).unwrap_or(0);
+    if odd > 0 {
+        let first: Vec<String> = graph
+            .as_ref()
+            .and_then(|g| g.pointer("/reported/first"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .take(5)
+                    .map(|d| {
+                        let name = d.get("number").and_then(Value::as_str).or_else(|| d.get("handle").and_then(Value::as_str)).unwrap_or("?");
+                        format!("door {name}: {}", d.get("why").and_then(Value::as_str).unwrap_or(""))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{odd} doors have one room on both sides that is no corridor, or no room on a side ({})", first.join("; ")),
+            "a door's rooms are the rooms past its wall's two faces: one room both sides, or none, is a room not traced (a bath, a closet), a wall, or the outside",
+            1,
+            vec!["Check the doors listed by rooms.graph {set:false} (reported), and the rooms traced around them".into()],
+            None,
+            false,
+        );
+    }
     let findings: Vec<Value> = run.answer.get("findings").and_then(Value::as_array).cloned().unwrap_or_default();
     for f in findings.iter().take(MAX_QUESTIONS_PER_STAGE) {
         let msg = f.get("message").and_then(Value::as_str).unwrap_or("element identity finding");
@@ -13206,6 +13234,7 @@ fn identity_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) {
                 "findings": findings.len(),
                 "door_connections": graph.as_ref().and_then(|g| g.get("connected")),
                 "room_edges": graph.as_ref().and_then(|g| g.get("edges")).and_then(Value::as_array).map(Vec::len),
+                "doors_rooms_reported": odd,
             }),
         );
     }

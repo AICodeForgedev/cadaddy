@@ -121,7 +121,7 @@ fn sheet_list(d: &Drawing) -> Vec<SheetRect> {
     out
 }
 
-fn parts<'a>(d: &'a Drawing, sheets: &[SheetRect]) -> Vec<Part<'a>> {
+fn parts<'a>(d: &'a Drawing, sheets: &[SheetRect]) -> Result<Vec<Part<'a>>, String> {
     let mut out = vec![Part::Manifest, Part::Header, Part::Tables];
     out.extend(d.blocks.iter().map(|(n, b)| Part::Block(n, b)));
     // Model space in draw order: the parked sheets' chunks where they go back (their order among
@@ -148,12 +148,12 @@ fn parts<'a>(d: &'a Drawing, sheets: &[SheetRect]) -> Vec<Part<'a>> {
     if !d.foreign.is_empty() {
         out.push(Part::Foreign(&d.foreign));
     }
-    out.extend(model::TEXT_PARTS.iter().filter_map(|(tag, _)| model::text_of(d, tag).map(|t| Part::Text(**tag, t))));
+    out.extend(model::text_parts(d)?.into_iter().map(|(tag, t)| Part::Text(tag, t)));
     out.extend(d.embedded.iter().map(|(n, b)| Part::Embedded(n, b)));
     if !sheets.is_empty() {
         out.push(Part::SheetIndex);
     }
-    out
+    Ok(out)
 }
 
 /// The chunks of an earlier save, looked up by what they were written from.
@@ -256,7 +256,7 @@ fn file_chunks(d: &Drawing, parts: &[Part<'_>], sheets: &[SheetRect], earlier: &
 
 fn write_parts(d: &Drawing, w: &mut Writer, earlier: &Earlier<'_>, thumbnail: bool) -> Result<Written, String> {
     let sheet_list = sheet_list(d);
-    let parts = parts(d, &sheet_list);
+    let parts = parts(d, &sheet_list)?;
     let filed = file_chunks(d, &parts, &sheet_list, earlier);
     let reused_objects = |c: &ChunkRef| earlier.objects.get(&c.key()).filter(|(old, _)| old.same(c)).map(|(_, e)| *e);
     let reused_piece = |c: &ChunkRef, from: usize, to: usize| {
