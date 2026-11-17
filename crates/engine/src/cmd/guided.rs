@@ -40744,14 +40744,14 @@ mod tests {
         use cadaddy_mepfix::device_types::{Legend, LegendRow};
         let mut s = crate::Session::new();
         let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
-        job.sheets = Some(json!({"sheets": [{"number": "E-1", "discipline": "E", "sheet_type": "plan", "level": "1"}]}));
+        job.sheets = Some(json!({"sheets": [{"number": "E-901", "discipline": "E", "sheet_type": "plan", "level": "1"}]}));
         job.sheets_loaded = true;
         let lo = s.doc().map_or(0, |d| d.handseed);
         let marks: Vec<(&str, f64, f64)> = (0..3).map(|i| ("G", 100.0 + 60.0 * f64::from(i), 300.0)).collect();
         add_sheet(&mut s, &[("ELECTRICAL PLAN", 500.0, 900.0, 8.0)], &marks);
         let hi = s.doc().map_or(0, |d| d.handseed);
-        job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
-        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-1", "1", "E", "plan", 0.0) });
+        job.sheet_spans.push(SheetSpan { sheet: "E-901".into(), lo, hi });
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-901", "1", "E", "plan", 0.0) });
         let legend = |sheet: &str| {
             let rows: BTreeMap<String, LegendRow> =
                 [("G".to_string(), LegendRow { table: "PIPING LEGEND".into(), description: "NATURAL GAS".into() })].into_iter().collect();
