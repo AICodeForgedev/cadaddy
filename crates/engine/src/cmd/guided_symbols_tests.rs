@@ -865,14 +865,16 @@ fn a_receptacle_read_from_its_circuit_label_is_the_copy_found_by_its_form() {
     };
     let mut set = Set::new();
     form_plan(&mut set);
-    // By the `P1-12` label of the ring on the left wall (2.16, 8.0); and one of another circuit
-    // as far from the ring on the top wall (6.0, 19.82).
-    set.job.devices = vec![read("P1-12", [2.62, 8.1]), read("P1-9", [6.45, 19.6])];
+    // By the `P1-12` label of the ring on the left wall (2.16, 8.0); one of another circuit as far
+    // from the ring on the top wall (6.0, 19.82), whose own label (`N` over `41`) says otherwise;
+    // and one read from a label printed farther off by the ring on the bottom wall (12.0, 2.19),
+    // which has no label within its own reach.
+    set.job.devices = vec![read("P1-12", [2.62, 8.1]), read("P1-9", [6.45, 19.6]), read("P1-30", [12.0, 2.74])];
     let found = set.search(&shipped(), None);
-    assert_eq!(found.read_already, 1, "{:#?}", found.added);
-    assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", found.added);
+    assert_eq!(found.read_already, 2, "{:#?}", found.added);
+    assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01 || (dv.at[0] - 12.0).abs() < 0.01), "{:#?}", found.added);
     assert!(found.added.iter().any(|dv| (dv.at[0] - 6.0).abs() < 0.01), "{:#?}", found.added);
-    assert_eq!(found.added.len(), 3, "{:#?}", found.added);
+    assert_eq!(found.added.len(), 2, "{:#?}", found.added);
 }
 
 /// The import groups a symbol with the linework round it into one block: a receptacle drawn as

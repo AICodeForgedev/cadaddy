@@ -14609,15 +14609,27 @@ fn read_mark_for<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: 
         .map(|(_, m)| m)
 }
 
-/// The device read already from the circuit label `label` that a copy of `e` found at `at` takes
-/// (Q6707): the nearest one no other copy took within `reach`, of the entry's kind (a receptacle
-/// of any kind for a receptacle's copy), read with that label as its circuit.
-fn read_by_label<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: [f64; 2], label: &str, reach: f64) -> Option<&'a mut ReadMark> {
-    let label = label.trim().to_ascii_uppercase();
+/// The device read already from a circuit label that a copy of `e` found at `at` is (Q6707): the
+/// nearest one no other copy took within `reach`, of the entry's kind (a receptacle of any kind
+/// for a receptacle's copy), read with the label `label` the copy takes as its circuit; with
+/// none (its label is printed farther off than the copy's own reach), read with any label.
+fn read_by_label<'a>(
+    marks: &'a mut [ReadMark],
+    e: &super::symtable::Entry,
+    at: [f64; 2],
+    label: Option<&str>,
+    reach: f64,
+) -> Option<&'a mut ReadMark> {
+    let label = label.map(|l| l.trim().to_ascii_uppercase());
     let receptacle = |k: &str| k.contains("receptacle");
     marks
         .iter_mut()
-        .filter(|m| !m.taken && !label.is_empty() && m.circuit == label && (m.kind == e.kind || (receptacle(&m.kind) && receptacle(&e.kind))))
+        .filter(|m| {
+            !m.taken
+                && !m.circuit.is_empty()
+                && label.as_ref().is_none_or(|l| m.circuit == *l)
+                && (m.kind == e.kind || (receptacle(&m.kind) && receptacle(&e.kind)))
+        })
         .map(|m| ((m.at[0] - at[0]).hypot(m.at[1] - at[1]), m))
         .filter(|(d, _)| d.is_finite() && *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -15236,26 +15248,36 @@ fn plan_symbols(
                         && !sheet_numbers.contains(&t.value.trim().to_ascii_uppercase())
                 })
                 .min_by(|a, b| a.1.at.dist(hit.at).total_cmp(&b.1.at.dist(hit.at)));
-            // A receptacle the devices stage read from that circuit label (put by the label, farther
-            // off than the symbol's reach): this copy, once (Q6707).
-            if let Some((_, t)) = circuit
-                && let Some(m) = read_marks.get_mut(&key).and_then(|v| read_by_label(v, e, at, &t.value, LABEL_READ_REACH * reach.max(t.height)))
+            let stacked = if circuit.is_none() && !e.low_voltage {
+                stacked_circuit(&scene.texts, hit.at, 3.0 * reach, &circuits_taken, &sheet_numbers)
+            } else {
+                None
+            };
+            // A receptacle the devices stage read from the copy's circuit label (put by the label,
+            // farther off than the symbol's reach); with no label by the copy, one read from a label
+            // printed farther off: this copy, once (Q6707).
+            let label: Option<(String, f64)> =
+                circuit.map(|(_, t)| (t.value.trim().to_string(), t.height)).or_else(|| stacked.as_ref().map(|(_, _, c)| (c.clone(), 0.0)));
+            if !e.low_voltage
+                && let Some(m) = read_marks.get_mut(&key).and_then(|v| {
+                    read_by_label(v, e, at, label.as_ref().map(|l| l.0.as_str()), LABEL_READ_REACH * reach.max(label.as_ref().map_or(0.0, |l| l.1)))
+                })
             {
                 m.taken = true;
                 out.read_already += 1;
                 continue;
             }
             read.entry(key.clone()).or_default().push(at);
-            let circuit = match circuit {
-                Some((i, t)) => {
+            let circuit = match (circuit, stacked) {
+                (Some((i, t)), _) => {
                     circuits_taken.insert(i);
                     Some(t.value.trim().to_string())
                 }
-                None if !e.low_voltage => stacked_circuit(&scene.texts, hit.at, 3.0 * reach, &circuits_taken, &sheet_numbers).map(|(i, j, c)| {
+                (None, Some((i, j, c))) => {
                     circuits_taken.extend([i, j]);
-                    c
-                }),
-                None => None,
+                    Some(c)
+                }
+                (None, None) => None,
             };
             let level = job.level_at(at).map_or_else(|| sh.level.clone(), |r| r.level.clone());
             let drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
