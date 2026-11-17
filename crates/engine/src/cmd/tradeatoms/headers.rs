@@ -124,17 +124,21 @@ impl Docs {
         self.schedule.is_none() && self.details.is_empty()
     }
 
-    /// The most kings and jacks a side any of its headers calls for (0: none named).
-    pub fn most_studs(&self) -> (usize, usize) {
+    /// The most kings and jacks a side any of its headers for a wall of `stud` (`2x6`) calls for
+    /// (0: none named).
+    pub fn most_studs(&self, stud: &str) -> (usize, usize) {
+        let mine = |w: Option<&str>| w.is_none_or(|w| w.eq_ignore_ascii_case(stud));
+        let details = || self.details.iter().filter(|d| mine(d.stud.as_deref()));
         let jacks = self
             .schedule
             .iter()
             .flat_map(|s| &s.columns)
+            .filter(|c| mine(c.wall.as_deref()))
             .flat_map(|c| &c.rows)
             .filter_map(|r| r.jacks)
-            .chain(self.details.iter().filter_map(|d| d.jacks))
+            .chain(details().filter_map(|d| d.jacks))
             .max();
-        let kings = self.details.iter().filter_map(|d| d.kings).max();
+        let kings = details().filter_map(|d| d.kings).max();
         (kings.unwrap_or(0).min(4) as usize, jacks.unwrap_or(0).min(4) as usize)
     }
 }
@@ -698,6 +702,9 @@ pub(crate) mod tests {
         assert!(pick(&docs, "2x6", 5.5, 120.0, Some("window"), &plain).is_none());
         assert!(pick(&docs, "2x8", 7.25, 38.25, Some("door"), &plain).is_none());
         assert!(pick(&Docs::default(), "2x6", 5.5, 38.25, Some("door"), &plain).is_none());
+        // How far apart two openings' jamb studs must be: by the wall's own column and details.
+        assert_eq!(docs.most_studs("2x6"), (2, 2));
+        assert_eq!(docs.most_studs("2x4"), (0, 3));
     }
 
     /// A structural sheet's header schedule (2x4 and 2x6 stud walls) and its guest room detail,

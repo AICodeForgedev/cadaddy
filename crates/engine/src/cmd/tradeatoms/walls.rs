@@ -1005,8 +1005,8 @@ fn frame(
     // The openings it frames: each door's and window's rough opening as the unit stands (Q6727),
     // not the gap the wall was built with; each one's header and jamb studs as the documents give
     // them for its wall and rooms (Q6741).
-    let ros = rough_openings_of(w, &ctx.units, r, k, f, wood);
     let stud = named.clone().unwrap_or_else(|| lumber(depth_in));
+    let ros = rough_openings_of(w, &ctx.units, r, k, f, wood, &stud);
     let framed = Wall { holes: ros.iter().map(|o| o.h).collect(), ..w.clone() };
     let w = &framed;
     let heads: Vec<Head> = ros.iter().map(|o| head_of(w, o, r, Some(ctx), wood, &stud, depth_in, k, (jambs, jacks))).collect();
@@ -1387,7 +1387,7 @@ fn jamb_counts(r: &Rules, wood: bool) -> (usize, usize) {
 
 /// [`rough_openings`] of `w` with the rules' allowances (a door's by its frame: [`door_frame`]),
 /// for studs `f` wide (as many jamb studs a side as the documents or rules give any opening).
-fn rough_openings_of(w: &Wall, units: &InWallIndex, r: &Rules, k: f64, f: f64, wood: bool) -> Vec<Rough> {
+fn rough_openings_of(w: &Wall, units: &InWallIndex, r: &Rules, k: f64, f: f64, wood: bool, stud: &str) -> Vec<Rough> {
     let aw = r.num("framing.ro_width_in", 0.5).clamp(0.0, 12.0) * k;
     let ah = r.num("framing.ro_height_in", 0.5).clamp(0.0, 12.0) * k;
     let allow = |x: &AtWall| -> (f64, f64, Option<String>) {
@@ -1400,7 +1400,7 @@ fn rough_openings_of(w: &Wall, units: &InWallIndex, r: &Rules, k: f64, f: f64, w
         }
     };
     let (jambs, jacks) = jamb_counts(r, wood);
-    let (most_kings, most_jacks) = if wood { r.headers.most_studs() } else { (0, 0) };
+    let (most_kings, most_jacks) = if wood { r.headers.most_studs(stud) } else { (0, 0) };
     rough_openings(w, &units_on(w, units, k), &allow, 2.0 * f * (jambs.max(most_kings) + jacks.max(most_jacks)) as f64)
 }
 
@@ -1545,8 +1545,8 @@ pub(crate) fn jambs_of(d: &Drawing, sp: &BuildingSpec, walls: &BTreeSet<Handle>)
         let wood = is_wood(&r, &layer.material);
         let f = if wood { r.num("framing.wood_thickness_in", 1.5) } else { r.num("framing.steel_flange_in", 1.25) } * k;
         let counts = jamb_counts(&r, wood);
-        let ros = rough_openings_of(&w, &units, &r, k, f, wood);
         let stud = wood_name(&layer.material).unwrap_or_else(|| lumber(layer_depth(layer).max(1.5)));
+        let ros = rough_openings_of(&w, &units, &r, k, f, wood, &stud);
         let w = Wall { holes: ros.iter().map(|o| o.h).collect(), ..w };
         let heads: Vec<Head> = ros.iter().map(|o| head_of(&w, o, &r, ctx.as_ref(), wood, &stud, layer_depth(layer).max(1.5), k, counts)).collect();
         let list: Vec<Jamb> = jamb_studs(&w, f, &heads)
