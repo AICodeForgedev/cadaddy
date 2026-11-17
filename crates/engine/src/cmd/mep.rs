@@ -1769,8 +1769,8 @@ fn read_pipes_from_tags(
     let over_screen = {
         let (mut grey, mut all) = (0.0, 0.0);
         for e in ents.iter().filter(|e| matches!(&e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_)) && !leaders.contains(&e.handle)) {
-            let up = e.common.layer.to_ascii_uppercase();
-            if matches!(up.as_str(), "HATCH" | "TEXT" | "TITLEBLOCK" | "PDF-MASK" | "DEFPOINTS" | "PDF-SHX-SOURCE") {
+            // (Not the strokes the import took for lettering.)
+            if e.common.layer.eq_ignore_ascii_case("PDF-SHX-SOURCE") {
                 continue;
             }
             let l: f64 = super::perceive::geometry::segments(&[e]).iter().map(|g| g.a.dist(g.b)).filter(|l| l.is_finite()).sum();
