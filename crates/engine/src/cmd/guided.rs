@@ -10510,19 +10510,23 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
             let carried = super::plumbing::drain_stacks(&mut sp, &same_storey);
             let n = |k: &str| carried.get(k).and_then(Value::as_u64).unwrap_or(0);
-            if n("stacks") + n("joined_by_arm") > 0 {
+            if n("stacks") + n("joined_by_arm") + n("offsets") > 0 {
                 job.add_finding(
                     StageName::BimBuild,
                     &format!(
-                        "Stacks inferred: {} storeys' drains no stack serves carried down to the building drain ({} ft), {} joined to the stack beside them",
+                        "Stacks inferred: {} storeys' drains no stack serves carried down to the building drain ({} ft), {} joined to the stack beside them, {} offset in a floor space to the stack the floor below draws ({} ft)",
                         n("stacks"),
                         carried.get("stacks_ft").and_then(Value::as_f64).unwrap_or(0.0).round(),
-                        n("joined_by_arm")
+                        n("joined_by_arm"),
+                        n("offsets"),
+                        carried.get("offsets_ft").and_then(Value::as_f64).unwrap_or(0.0).round()
                     ),
                     &format!(
-                        "Each is marked inferred, never reported as drawn; by storey: {}. Basis: {}.",
+                        "Each is marked inferred, never reported as drawn; by storey: {}; stacks still passing a floor whose plan draws their line elsewhere only: {}. Basis: {}. Offsets: {}.",
                         carried.get("by_storey").map(Value::to_string).unwrap_or_default(),
-                        carried.get("basis").and_then(Value::as_str).unwrap_or("")
+                        n("through_undrawn"),
+                        carried.get("basis").and_then(Value::as_str).unwrap_or(""),
+                        carried.get("offset_basis").and_then(Value::as_str).unwrap_or("")
                     ),
                     1,
                     vec!["Check each inferred stack against the plumbing riser diagram and the wet walls of the floors below".into()],
@@ -10534,6 +10538,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             let legs = fixture_legs_step(job, &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if n("stacks")
                 + n("joined_by_arm")
+                + n("offsets")
                 + legs.get("legs").and_then(Value::as_u64).unwrap_or(0)
                 + legs.get("arms").and_then(Value::as_u64).unwrap_or(0)
                 > 0
