@@ -605,9 +605,12 @@ struct Line {
     /// The level whose plan tagged it (another than `level`: carried up from there).
     from: String,
     sheet: String,
+    /// Where along it its tags stand (each tags the segment between the hold-downs either side).
+    tags_s: Vec<f64>,
 }
 
 /// The hold-downs of a line: where along it, and from which tag (none: at its end by rule).
+#[derive(Clone)]
 struct HoldDown {
     s: f64,
     mark: Option<String>,
@@ -769,7 +772,11 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                 continue;
             };
             // A wall already on a line of this mark is that line (a tag printed twice).
-            if lines.iter().any(|l| l.walls.contains(&i)) {
+            if let Some(l) = lines.iter_mut().find(|l| l.walls.contains(&i)) {
+                let ts = (*p - l.o).dot(l.u);
+                if l.tags_s.len() < 64 {
+                    l.tags_s.push(ts);
+                }
                 continue;
             }
             let Some(w) = walls.get(i) else { continue };
@@ -801,6 +808,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                 b,
                 from: from.clone(),
                 sheet: sheet.clone(),
+                tags_s: vec![(*p - w.o).dot(w.u)],
             });
         }
         // The hold-downs tagged on each line (each tag on the line nearest it).
@@ -860,44 +868,73 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         let mut detail: Vec<Value> = Vec::new();
         for (li, l) in lines.iter().enumerate() {
             let mut hs = hds.get_mut(li).map(std::mem::take).unwrap_or_default();
-            // The segment the hold-downs bound (two or more apart), else the whole line.
-            let (sa, sb) = {
-                let lo = hs.iter().map(|h| h.s).fold(f64::INFINITY, f64::min);
-                let hi = hs.iter().map(|h| h.s).fold(f64::NEG_INFINITY, f64::max);
-                if hs.len() >= 2 && hi - lo > 2.0 * upf { (lo, hi) } else { (l.a, l.b) }
-            };
-            // A segment's end with no hold-down tagged gets one by the rule.
-            for end in [sa, sb] {
-                if !hs.iter().any(|h| (h.s - end).abs() < 0.5 * k) {
-                    hs.push(HoldDown { s: end, mark: None, sheet: String::new(), carried: None });
+            hs.sort_by(|a, b| a.s.total_cmp(&b.s));
+            // Each tag's segment: between the hold-downs either side of it, else to the line's end
+            // (two segments of one long wall each tagged keep the stretch between them unsheathed).
+            let mut segs: Vec<(f64, f64)> = Vec::new();
+            for t in &l.tags_s {
+                let t = t.clamp(l.a, l.b);
+                let lo = hs.iter().map(|h| h.s).filter(|s| *s <= t + 1e-6).fold(f64::NEG_INFINITY, f64::max);
+                let hi = hs.iter().map(|h| h.s).filter(|s| *s >= t - 1e-6).fold(f64::INFINITY, f64::min);
+                let (lo, hi) = (if lo.is_finite() { lo } else { l.a }, if hi.is_finite() { hi } else { l.b });
+                let (lo, hi) = if hi - lo > 2.0 * upf { (lo, hi) } else { (l.a, l.b) };
+                if !segs.iter().any(|(a, b)| (a - lo).abs() < 0.5 * k && (b - hi).abs() < 0.5 * k) {
+                    segs.push((lo, hi));
                 }
             }
-            hs.sort_by(|a, b| a.s.total_cmp(&b.s));
-            let rods = lay_line(l, &hs, sa, sb, &walls, sp, r, ctx, batch, &mut tally, *zf <= ground_z + upf, k);
-            if detail.len() < MAX_DETAIL {
-                let at = |s: f64| {
-                    let p = l.o + l.u * s;
-                    json!([(p.x * 10.0).round() / 10.0, (p.y * 10.0).round() / 10.0])
-                };
-                detail.push(json!({
-                    "mark": l.mark,
-                    "sheet": l.sheet,
-                    "from": at(sa),
-                    "to": at(sb),
-                    "length_ft": ((sb - sa) / upf * 10.0).round() / 10.0,
-                    "walls": l.walls.len(),
-                    "holdowns": hs
-                        .iter()
-                        .zip(&rods)
-                        .map(|(h, s)| json!({"at": at(*s), "by": h.mark.clone().unwrap_or_else(|| "rule".into())}))
-                        .collect::<Vec<_>>(),
-                }));
+            if segs.is_empty() {
+                segs.push((l.a, l.b));
+            }
+            segs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // A tagged hold-down on no tag's segment stretches the nearest segment to it (each
+            // symbol is built).
+            for h in &hs {
+                if segs.iter().any(|(a, b)| h.s >= a - 0.5 * k && h.s <= b + 0.5 * k) {
+                    continue;
+                }
+                if let Some(sg) = segs.iter_mut().min_by(|x, y| {
+                    let d = |g: &(f64, f64)| (h.s - h.s.clamp(g.0, g.1)).abs();
+                    d(x).total_cmp(&d(y))
+                }) {
+                    *sg = (sg.0.min(h.s), sg.1.max(h.s));
+                }
+            }
+            for (sa, sb) in segs {
+                let mut seg_hs: Vec<HoldDown> = hs.iter().filter(|h| h.s >= sa - 0.5 * k && h.s <= sb + 0.5 * k).cloned().collect();
+                // A segment's end with no hold-down tagged gets one by the rule.
+                for end in [sa, sb] {
+                    if !seg_hs.iter().any(|h| (h.s - end).abs() < 0.5 * k) {
+                        seg_hs.push(HoldDown { s: end, mark: None, sheet: String::new(), carried: None });
+                    }
+                }
+                seg_hs.sort_by(|a, b| a.s.total_cmp(&b.s));
+                let rods = lay_line(l, &seg_hs, sa, sb, &walls, sp, r, ctx, batch, &mut tally, *zf <= ground_z + upf, k);
+                if detail.len() < MAX_DETAIL {
+                    let at = |s: f64| {
+                        let p = l.o + l.u * s;
+                        json!([(p.x * 10.0).round() / 10.0, (p.y * 10.0).round() / 10.0])
+                    };
+                    detail.push(json!({
+                        "mark": l.mark,
+                        "sheet": l.sheet,
+                        "from": at(sa),
+                        "to": at(sb),
+                        "length_ft": ((sb - sa) / upf * 10.0).round() / 10.0,
+                        "walls": l.walls.len(),
+                        "holdowns": seg_hs
+                            .iter()
+                            .zip(&rods)
+                            .map(|(h, s)| json!({"at": at(*s), "by": h.mark.clone().unwrap_or_else(|| "rule".into())}))
+                            .collect::<Vec<_>>(),
+                    }));
+                }
             }
         }
         report.push(json!({
             "level": level,
             "from": if from == *level { Value::Null } else { json!(from) },
             "lines": lines.len(),
+            "segments": detail.len(),
             "tagged_ft": (tally.tagged / upf * 10.0).round() / 10.0,
             "sheathed_ft": (tally.sheathed / upf * 10.0).round() / 10.0,
             "panels": tally.panels,
@@ -1542,6 +1579,32 @@ mod tests {
         );
         // The cross wall is no shear wall.
         assert!(pieces(&d, "sheathing", "Level 1").iter().all(|e| prop(e, "shear_wall").is_some()));
+    }
+
+    /// Two shear wall segments of one long wall, each tagged, each with hold-downs at its ends: the
+    /// stretch of wall between them is no shear wall (its own tag says where each one is).
+    #[test]
+    fn two_tagged_segments_of_one_wall_leave_the_stretch_between_them() {
+        let r = Rules::default();
+        let (mut docs, _) = read_sheets(&[("S-7".into(), schedule_texts())], &r);
+        let tag = |mark: &str, x: f64, y: f64| Tag { level: "Level 1".into(), mark: mark.into(), at: [x, y], sheet: "S-2".into() };
+        docs.tags.extend([tag("SW2", 60.0, 20.0), tag("SW2", 420.0, 20.0)]);
+        docs.holdowns.extend([tag("Q-3", 4.0, -20.0), tag("Q-3", 120.0, -20.0), tag("Q-3", 360.0, -20.0), tag("Q-3", 476.0, -20.0)]);
+        let mut d = Drawing::default();
+        // One 40' wall in three pieces (split at crossing partitions).
+        for (a, b) in [(0.0, 160.0), (160.0, 320.0), (320.0, 480.0)] {
+            wall_el(&mut d, "Level 1", Vec2::new(a, 0.0), Vec2::new(b, 0.0), 0.0);
+        }
+        let mut sp = BuildingSpec { units_per_foot: 12.0, wall_types: vec![wood_2x6()], ..BuildingSpec::default() };
+        docs.store(&mut sp);
+        let only: BTreeSet<String> = ["framing".to_string()].into();
+        let out = build(&mut d, &sp, Some(&only));
+        let l1 = &out["shearWalls"][0];
+        assert_eq!((l1["lines"].as_u64(), l1["segments"].as_u64()), (Some(1), Some(2)), "{l1}");
+        assert_eq!(
+            (l1["tagged_ft"].as_f64(), l1["sheathed_ft"].as_f64(), l1["holdowns"].as_u64(), l1["holdowns_tagged"].as_u64()),
+            (Some(20.0), Some(20.0), Some(4), Some(4))
+        );
     }
 
     #[test]
