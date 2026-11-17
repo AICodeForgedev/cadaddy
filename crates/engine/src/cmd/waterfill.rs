@@ -228,7 +228,7 @@ fn note_words(text: &str) -> Vec<String> {
 
 /// A floor's number as a note writes it: `2`, `02`, `2ND`, `SECOND` (`ordinal_only`: not a bare
 /// number, which before a floor word counts floors: `SERVES 2 FLOORS`).
-fn floor_number(w: &str, ordinal_only: bool) -> Option<u32> {
+pub(crate) fn floor_number(w: &str, ordinal_only: bool) -> Option<u32> {
     if w.is_empty() || (ordinal_only && w.chars().all(|c| c.is_ascii_digit())) {
         return None;
     }

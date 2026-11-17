@@ -126,8 +126,30 @@ fn descend(
 #[serde(default)]
 struct StackTagRules {
     systems: Vec<StackTagSystem>,
+    /// A line written out in words (`HOT WATER RETURN`, `COLD WATER`), its line's name; the first
+    /// that reads wins (the longer before the shorter they begin).
+    phrases: Vec<StackTagPhrase>,
     up_words: Vec<String>,
     down_words: Vec<String>,
+    /// The words that lead the floors a riser reaches (`UP TO 5TH AND 6TH`) ...
+    to_words: Vec<String>,
+    /// ... and the floor it comes from (`UP FROM THE 2ND FLOOR`).
+    from_words: Vec<String>,
+    /// The words that join floors (`5TH AND 6TH`, `2ND, 3RD`).
+    and_words: Vec<String>,
+    /// The words naming a floor (`FLOOR`, `LEVEL`): `LEVEL 3`, `3RD FLOOR`.
+    floor_words: Vec<String>,
+    /// The words that put its end at a floor's ceiling (`UP TO 4TH FLOOR CEILING`).
+    ceiling_words: Vec<String>,
+    /// Words passed over among the floors (`UP TO THE 4TH FLOOR`).
+    skip_words: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StackTagPhrase {
+    phrase: String,
+    system: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -144,6 +166,14 @@ pub(crate) struct StackTag {
     pub system: String,
     pub size_in: f64,
     pub down: bool,
+    /// The floors (by number) the words say it goes to (`UP TO 5TH AND 6TH`): it ends at the
+    /// highest (the lowest going down). Empty: through its own storey.
+    pub to_floors: Vec<u32>,
+    /// The floor (by number) the words say it comes from (`UP FROM THE 2ND FLOOR`): the
+    /// storey it is lettered on is where it arrives.
+    pub from_floor: Option<u32>,
+    /// It ends (or starts, coming from a floor) at that floor's ceiling, as the words say.
+    pub at_ceiling: bool,
 }
 
 /// A pipe size at the start of a label: `4"`, `1-1/2"`, `1 1/2"`, `4 IN`, `4IN` (inches; at most
@@ -180,12 +210,76 @@ pub(crate) fn stack_tag(label: &str) -> Option<StackTag> {
     let (size_in, rest) = leading_size(&up)?;
     let r = rules();
     let st = &r.stack_tags;
-    let words: Vec<&str> = rest.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(12).collect();
-    let system = words.iter().find_map(|w| st.systems.iter().find(|s| s.words.iter().any(|x| x == w)).map(|s| s.system.clone()))?;
+    let words: Vec<&str> = rest.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(MAX_TAG_WORDS).collect();
+    // The line: a word naming it, else one written out (`3" HOT WATER UP`), whichever comes first.
+    let by_word =
+        words.iter().enumerate().find_map(|(i, w)| st.systems.iter().find(|s| s.words.iter().any(|x| x == w)).map(|s| (i, s.system.clone())));
+    let by_phrase = st
+        .phrases
+        .iter()
+        .filter_map(|p| {
+            let ph: Vec<&str> = p.phrase.split_whitespace().collect();
+            (!ph.is_empty()).then(|| words.windows(ph.len()).position(|w| w == ph.as_slice()).map(|i| (i, p.system.clone()))).flatten()
+        })
+        .min_by_key(|(i, _)| *i);
+    let system = match (by_word, by_phrase) {
+        (Some(w), Some(p)) => {
+            if p.0 <= w.0 {
+                p.1
+            } else {
+                w.1
+            }
+        }
+        (Some(w), None) => w.1,
+        (None, Some(p)) => p.1,
+        (None, None) => return None,
+    };
     let down = words.iter().any(|w| st.down_words.iter().any(|x| x == w));
     let upward = words.iter().any(|w| st.up_words.iter().any(|x| x == w));
-    (down || upward).then_some(StackTag { system, size_in, down: down && !upward })
+    if !(down || upward) {
+        return None;
+    }
+    let has = |list: &[String], w: &str| list.iter().any(|x| x == w);
+    // The floors after `TO` (`5TH AND 6TH`, `LEVEL 3`, `THE 4TH`) and the one after `FROM`.
+    let floors_after = |lead: &[String]| -> Vec<u32> {
+        let mut out = Vec::new();
+        let Some(i) = words.iter().position(|w| has(lead, w)) else { return out };
+        let mut k = i + 1;
+        while let Some(w) = words.get(k) {
+            if let Some(n) = super::waterfill::floor_number(w, true) {
+                out.push(n);
+            } else if has(&st.floor_words, w)
+                && let Some(n) = words.get(k + 1).and_then(|x| super::waterfill::floor_number(x, false))
+            {
+                // `LEVEL 3`, `FLOOR 4`.
+                out.push(n);
+                k += 1;
+            } else if !(has(&st.and_words, w) || has(&st.floor_words, w) || has(&st.skip_words, w)) {
+                break;
+            }
+            k += 1;
+            if out.len() >= MAX_TAG_WORDS {
+                break;
+            }
+        }
+        out
+    };
+    let to_floors = floors_after(&st.to_words);
+    let from_floor = floors_after(&st.from_words).first().copied();
+    let at_ceiling = words.iter().any(|w| has(&st.ceiling_words, w));
+    Some(StackTag { system, size_in, down: down && !upward, to_floors, from_floor, at_ceiling })
 }
+
+/// A storey's floor number by its name (`Level 3`, `3RD FLOOR`): `None` for a roof, a basement
+/// or a name with no number.
+pub(crate) fn storey_number(name: &str) -> Option<u32> {
+    let (n, kind) = cadaddy_walk3d::levels::canonical_level(name)?;
+    (kind == cadaddy_walk3d::levels::DatumKind::Floor).then_some(())?;
+    n.strip_prefix("LEVEL ")?.trim().parse().ok()
+}
+
+/// Words of a stack or riser tag looked at, at most.
+const MAX_TAG_WORDS: usize = 24;
 
 /// The rules data of the fixtures' vertical legs (`plumbing.json` `fixture_legs`).
 #[derive(Debug, Default, Deserialize)]
@@ -1847,6 +1941,22 @@ mod tests {
         assert_eq!(t("SAN UP"), None);
         assert_eq!(t("4\" STORM DN"), None, "a storm leader is the roof drainage's");
         assert_eq!(t("24\" SAN UP"), None, "no pipe size");
+    }
+
+    #[test]
+    fn a_riser_tag_reads_a_line_written_out_and_the_floors_it_goes_to_or_comes_from() {
+        let t = |s: &str| stack_tag(s).map(|t| (t.system, t.size_in, t.down, t.to_floors, t.from_floor, t.at_ceiling));
+        assert_eq!(t("3\" HOT WATER RISER UP TO THE 5TH FLOOR CEILING."), Some(("HW".into(), 3.0, false, vec![5], None, true)));
+        assert_eq!(t("3\" HOT WATER UP FROM 2ND FLOOR CEILING"), Some(("HW".into(), 3.0, false, vec![], Some(2), true)));
+        assert_eq!(t("1-1/4\"CW UP TO 5TH AND 6TH"), Some(("CW".into(), 1.25, false, vec![5, 6], None, false)));
+        assert_eq!(t("1 1/2\" HOT WATER RETURN UP TO LEVEL 4"), Some(("HWR".into(), 1.5, false, vec![4], None, false)));
+        assert_eq!(t("1\" DOMESTIC COLD WATER DN TO 1ST FLOOR"), Some(("CW".into(), 1.0, true, vec![1], None, false)));
+        // The first naming of its line wins, a code or words.
+        assert_eq!(t("2\" CW UP NEXT TO HOT WATER HEATER").map(|x| x.0), Some("CW".into()));
+        // Written out with no direction: no riser.
+        assert_eq!(t("3/4\" COLD WATER TO DRYER"), None);
+        assert_eq!(storey_number("Level 3"), Some(3));
+        assert_eq!(storey_number("Roof"), None);
     }
 
     /// Three storeys: the building drain under the ground floor's slab, and on each storey above
