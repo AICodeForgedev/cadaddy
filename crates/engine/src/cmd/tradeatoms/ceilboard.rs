@@ -731,4 +731,27 @@ mod tests {
             assert_eq!(groups.len() == 1, joined, "wall top {top}: {groups:?}");
         }
     }
+
+    #[test]
+    fn the_board_runs_across_the_joists_over_it_and_along_them_on_channel() {
+        // Joists 16" apart running north-south (along y) over a 25' x 12' ceiling at 108.
+        let mut batch = Batch::default();
+        let mut j = Piece::new("framing", "joist", "joist", "1", Source::computed());
+        for i in 0..19 {
+            let x = 16.0 * f64::from(i);
+            j.blocks.push(Block::new(Vec2::new(x, 0.0), Vec2::new(x, 144.0), 1.5, 109.0, 120.0));
+        }
+        batch.push(j);
+        let mut cs = ceiling(0.0, 300.0);
+        cs.polys = vec![vec![Vec2::new(0.0, 0.0), Vec2::new(300.0, 0.0), Vec2::new(300.0, 144.0), Vec2::new(0.0, 144.0)]];
+        cs.z = 108.0;
+        let polys: Vec<(usize, Vec<Vec2>)> = cs.polys.iter().map(|p| (0, p.clone())).collect();
+        let (u, why) = run_of(&batch, &[&cs], &polys, sz(), &Stock::default(), 12.0);
+        assert!(u.y.abs() < 1e-9 && u.x.abs() > 0.99, "across the joists: {u:?}");
+        assert!(why.contains("across the framing"), "{why}");
+        cs.channel = true;
+        let (u, why) = run_of(&batch, &[&cs], &polys, sz(), &Stock::default(), 12.0);
+        assert!(u.x.abs() < 1e-9 && u.y.abs() > 0.99, "along the joists on channel: {u:?}");
+        assert!(why.contains("channel"), "{why}");
+    }
 }
