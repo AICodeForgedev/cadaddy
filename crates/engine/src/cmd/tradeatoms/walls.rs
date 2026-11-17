@@ -490,19 +490,22 @@ pub(super) fn board_type(r: &Rules, material: &str) -> String {
     r.text("drywall.regular_type")
 }
 
-/// The R-value a material names (`R-13`, `R13`), else the rules' for the cavity depth.
-pub(super) fn r_value(r: &Rules, material: &str, depth_in: f64) -> (String, Source) {
+/// The R-value a material names (`R-13`, `R13`), if it names one.
+pub(super) fn named_r_value(material: &str) -> Option<String> {
     let up = material.to_ascii_uppercase();
-    if let Some(i) = up
+    let i = up
         .find("R-")
         .or_else(|| up.find("R "))
-        .or_else(|| up.find('R').filter(|i| up.get(i + 1..i + 2).is_some_and(|c| c.chars().all(|c| c.is_ascii_digit()))))
-    {
-        let num: String =
-            up.get(i + 1..).unwrap_or_default().trim_start_matches(['-', ' ']).chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-        if !num.is_empty() && num.parse::<f64>().is_ok_and(|v| v > 0.0 && v < 100.0) {
-            return (format!("R-{num}"), Source::computed());
-        }
+        .or_else(|| up.find('R').filter(|i| up.get(i + 1..i + 2).is_some_and(|c| c.chars().all(|c| c.is_ascii_digit()))))?;
+    let num: String =
+        up.get(i + 1..).unwrap_or_default().trim_start_matches(['-', ' ']).chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    (!num.is_empty() && num.parse::<f64>().is_ok_and(|v| v > 0.0 && v < 100.0)).then(|| format!("R-{num}"))
+}
+
+/// The R-value a material names (`R-13`, `R13`), else the rules' for the cavity depth.
+pub(super) fn r_value(r: &Rules, material: &str, depth_in: f64) -> (String, Source) {
+    if let Some(v) = named_r_value(material) {
+        return (v, Source::computed());
     }
     for row in r.list("insulation.r_by_cavity_in") {
         let Some(a) = row.as_array() else { continue };

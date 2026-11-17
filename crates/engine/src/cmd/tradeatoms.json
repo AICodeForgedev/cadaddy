@@ -398,6 +398,33 @@
     "public_room_words": ["TOILET", "RESTROOM", "REST ROOM", "WOMEN", "WOMENS", "MEN", "MENS", "BATH", "LOCKER", "RR", "WC"],
     "scope_source": "the submittal's title names the rooms its accessories go in: guest rooms are the rooms of a unit type, public toilets the rooms named as toilets"
   },
+  "layer_docs": {
+    "_doc": "Q6780: the layer values the set's legends and typical details state for a kind of layer or a condition (an R-value legend, the board behind a tub or shower, mineral wool in the blocking over demising walls, a floor/ceiling or roof/ceiling assembly's rating), read off the sheets that aren't plans and applied after the wall type's own layers: the type's layer, then these, then the specification, then a rule default marked as one.",
+    "source": "the set's legends and typical details (their sheet and words), after the wall or floor type's own layers",
+    "disciplines": ["A", "S"],
+    "sheet_kinds": ["section", "detail", "legend", "schedule", "notes", "general"],
+    "title_words": ["SECTION", "DETAIL", "ASSEMBL", "LEGEND", "TYPICAL", "INSULATION", "R-VALUE", "ENERGY"],
+    "max_pages": 40,
+    "r_value_scopes": [
+      {"scope": "walls", "phrases": ["WALL", "WALLS", "EXTERIOR WALL", "EXTERIOR WALLS", "EXT WALL", "EXT WALLS", "EXTERIOR STUD WALLS", "ABOVE GRADE WALLS", "ABOVE-GRADE WALLS", "WALL CAVITY", "WALL CAVITIES", "WOOD FRAMED WALLS", "FRAMED WALLS"]},
+      {"scope": "roof", "phrases": ["ROOF", "ROOFS", "ROOF/CEILING", "ROOF / CEILING", "ROOF-CEILING", "CEILING", "CEILINGS", "ATTIC", "ROOF DECK"]},
+      {"scope": "floor", "phrases": ["FLOOR", "FLOORS", "RAISED FLOOR", "FLOORS OVER UNCONDITIONED SPACE", "FLOOR OVER UNCONDITIONED SPACE"]}
+    ],
+    "r_value_scopes_source": "drafting convention: an R-value legend (an energy or insulation legend on the sections) lists each envelope assembly by name and its R-value; its walls are the exterior (thermal envelope) walls",
+    "conditions": [
+      {"condition": "wet_fixture", "words": ["BEHIND TUB", "BEHIND TUBS", "BEHIND SHOWER", "BEHIND SHOWERS", "BEHIND BATH", "TUB/SHOWER", "TUB / SHOWER", "TUB-SHOWER", "TUB SHOWER", "SHOWER ENCLOSURE", "TUB ENCLOSURE", "SHOWER SURROUND", "TUB SURROUND", "AT TUB", "AT TUBS", "AT SHOWER", "AT SHOWERS", "@ TUB", "@ SHOWER"], "product_words": ["MOISTURE", "WATER RESISTANT", "WATER-RESISTANT", "M.R.", "MR GYP", "MR GWB", "MR BD", "M/R", "CEMENT BOARD", "CEMENTITIOUS", "TILE BACKER", "GLASS MAT", "GLASS-MAT"], "fixture_words": ["TUB", "TUBS", "SHOWER", "SHOWERS", "BATH", "BATHTUB"], "reach_in": 6},
+      {"condition": "joist_blocking", "words": ["BLOCKING", "BLKG"], "product_words": ["MINERAL WOOL", "MINERAL FIBER", "MINERAL-WOOL", "ROCK WOOL", "ROCKWOOL", "SAFB", "SOUND ATTENUATION FIRE BLANKET"], "wall_words": ["DEMISING", "UNIT SEPARATION", "TENANT SEPARATION", "DWELLING UNIT SEPARATION", "PARTY WALL", "SEPARATION WALL"]}
+    ],
+    "conditions_source": "drafting convention: a typical detail's callout names the product a layer is at a condition (behind a tub or shower enclosure, in the blocking over a demising wall); the field builds it at every instance of that condition, on the face where the condition is",
+    "demising_source": "trade practice: a demising wall is the rated wall between two dwelling or guest units; one whose type names no demising words is known by its rating and the units on its two faces",
+    "rating_floor_words": ["FLOOR/CEILING", "FLOOR / CEILING", "FLOOR-CEILING", "FLOOR CEILING", "FLOOR ASSEMBLY", "FLOOR ASSEMBLIES", "FLOOR TYPE", "FLOOR TYPES", "FLOOR/CEILING ASSEMBLY", "HORIZONTAL ASSEMBLY", "HORIZONTAL ASSEMBLIES"],
+    "rating_roof_words": ["ROOF/CEILING", "ROOF / CEILING", "ROOF-CEILING", "ROOF CEILING", "ROOF ASSEMBLY", "ROOF ASSEMBLIES", "ROOF TYPE", "ROOF TYPES"],
+    "rating_not_words": ["WALL", "WALLS", "PARTITION", "PARTITIONS", "SHAFT", "DOOR", "DOORS"],
+    "rating_unit_words": ["HR", "HRS", "HOUR", "HOURS", "HR.", "HRS."],
+    "rating_number_words": ["ZERO", "ONE", "TWO", "THREE", "FOUR"],
+    "rating_reach_words": 5,
+    "rating_source": "IBC 714.5: a penetration firestop system through a fire-resistance-rated horizontal assembly has an F and T rating of at least the assembly's rating"
+  },
   "takeoff": {
     "_doc": "Q6527: how the trade pieces are takeoff and BOM lines. Each line is the pieces of one trade, kind, item (what they are bought as), size, type, level and provenance; its quantity is in the first measure they carry of volume (cu yd), area (sq ft), length (ft) and weight (lb), else their count (each, by the pieces they stand for); the kinds in `by_the_piece` are counted though they carry a length or area. Every line carries its pieces' count and other measures beside its quantity.",
     "by_the_piece": ["frame", "truss", "header"],

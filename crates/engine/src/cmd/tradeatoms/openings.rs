@@ -564,6 +564,10 @@ fn penetrant(e: &cadaddy_doc::Entity) -> Option<(Vec3, Vec3, String, String)> {
     Some((a, b, size, kind))
 }
 
+/// A floor firestop's type until the floor's rating is read ([`super::details`] rates it as its
+/// assembly).
+pub(super) const FLOOR_NOT_READ: &str = "floor (its rating not read)";
+
 /// Firestops at the penetrations of rated walls and of floors.
 fn firestops(d: &Drawing, sp: &BuildingSpec, r: &Rules, batch: &mut Batch, upf: f64, k: f64) {
     let rated: Vec<(super::walls::Wall, String)> = d
@@ -692,7 +696,7 @@ fn firestops(d: &Drawing, sp: &BuildingSpec, r: &Rules, batch: &mut Batch, upf: 
                     src.clone(),
                 );
                 p.size = size.clone();
-                p.ty = "floor (its rating not read)".into();
+                p.ty = FLOOR_NOT_READ.into();
                 p = p.computed("penetrant", kind.clone()).computed("riser_level", level.clone());
                 p.touches = vec![*h];
                 let at = on_floor(sp, level, name, Vec2::new(a.x, a.y));
