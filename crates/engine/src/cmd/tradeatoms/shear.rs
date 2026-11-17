@@ -873,7 +873,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                 }
             }
             hs.sort_by(|a, b| a.s.total_cmp(&b.s));
-            lay_line(l, &hs, sa, sb, &walls, sp, r, ctx, batch, &mut tally, *zf <= ground_z + upf, k);
+            let rods = lay_line(l, &hs, sa, sb, &walls, sp, r, ctx, batch, &mut tally, *zf <= ground_z + upf, k);
             if detail.len() < MAX_DETAIL {
                 let at = |s: f64| {
                     let p = l.o + l.u * s;
@@ -886,7 +886,11 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                     "to": at(sb),
                     "length_ft": ((sb - sa) / upf * 10.0).round() / 10.0,
                     "walls": l.walls.len(),
-                    "holdowns": hs.iter().map(|h| json!({"at": at(h.s), "by": h.mark.clone().unwrap_or_else(|| "rule".into())})).collect::<Vec<_>>(),
+                    "holdowns": hs
+                        .iter()
+                        .zip(&rods)
+                        .map(|(h, s)| json!({"at": at(*s), "by": h.mark.clone().unwrap_or_else(|| "rule".into())}))
+                        .collect::<Vec<_>>(),
                 }));
             }
         }
@@ -1001,7 +1005,7 @@ fn lay_line(
     tally: &mut Tally,
     ground: bool,
     k: f64,
-) {
+) -> Vec<f64> {
     let docs = &r.shear;
     let upf = ctx.upf;
     let row = docs.row(&l.mark, &l.level);
@@ -1136,8 +1140,13 @@ fn lay_line(
     let anchor = |m: &Option<String>| m.as_deref().and_then(|m| docs.anchors.iter().find(|a| a.mark.eq_ignore_ascii_case(m)));
     let plies = row.and_then(|r| r.posts).unwrap_or_else(|| r.num("framing.shear_pack_plies", 2.0).round().clamp(1.0, 8.0) as u32);
     let plies_src = if row.and_then(|r| r.posts).is_some() { sched_src("stud pack") } else { r.source("framing.shear_pack_plies") };
+    let mut rods = Vec::new();
     for h in hs {
-        let p = l.o + l.u * h.s;
+        // The rod at its pack's middle: the pack stands inside the segment, from its end.
+        let width = f64::from(plies) * 1.5 * k + r.num("framing.shear_rod_gap_in", 1.5) * k;
+        let s_rod = h.s.clamp(sa + width / 2.0, (sb - width / 2.0).max(sa + width / 2.0));
+        rods.push(s_rod);
+        let p = l.o + l.u * s_rod;
         // The wall it stands in: the line's wall holding the spot, else the nearest.
         let Some(w) = l.walls.iter().filter_map(|i| walls.get(*i)).min_by(|a, b| {
             let d = |w: &Wall| {
@@ -1235,13 +1244,13 @@ fn lay_line(
         }
     }
     // ── Sill plate fasteners ──
-    let Some(row) = row else { return };
-    let (Some(sill), Some(spacing)) = (row.sill.clone(), row.sill_spacing_in) else { return };
+    let Some(row) = row else { return rods };
+    let (Some(sill), Some(spacing)) = (row.sill.clone(), row.sill_spacing_in) else { return rods };
     let anchor_words = r.words("framing.shear_anchor_words");
     let is_anchor = anchor_words.iter().any(|x| up(&sill).contains(x.as_str()));
     // An anchor into the concrete only where the wall stands on it.
     if is_anchor && !ground {
-        return;
+        return rods;
     }
     let end = r.num("framing.shear_anchor_end_in", 12.0) * k;
     let sp_u = spacing * k;
@@ -1272,6 +1281,7 @@ fn lay_line(
         batch.push(pc);
         tally.fasteners += 1;
     }
+    rods
 }
 
 #[cfg(test)]
