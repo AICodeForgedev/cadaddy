@@ -10,6 +10,17 @@
     "except_words": ["DUCT", "SWITCH", "RECEPTACLE", "THERMOSTAT", "PULL", "OUTLET"],
     "why": "trade practice: a device the plan draws clear of every wall (no wall face within 2 ft of its symbol) cannot be on a wall; a luminaire, exit sign, sensor, detector, speaker or antenna there hangs from the ceiling over it (a switch, receptacle, thermostat, outlet, pull station or duct detector never does: it is on a wall or in its duct). One whose documents say wall goes on the ceiling only when its schedule, legend or type also allows a ceiling (CEILING/VARIES)"
   },
+  "exit_sign_over_door": {
+    "kinds": ["exit sign"],
+    "words": ["EXIT SIGN", "EXIT LIGHT", "EXIT/EMERGENCY", "EXIT-EMERGENCY", "EXIT COMBO", "EXIT/EM", "EDGE-LIT EXIT", "EDGE LIT EXIT"],
+    "above_head_in": 6,
+    "door_reach_ft": 4.0,
+    "head_min_ft": 6.0,
+    "head_max_ft": 12.0,
+    "usual_head_ft": 7.0,
+    "lowest_in": 80,
+    "why": "trade practice (NFPA 101 7.10: an exit sign marks the exit door it serves, readily visible over it): an exit sign no document gives a height is mounted over the head of its door, its bottom 6\" over the head (6\" to 12\" is usual), never below the head; with no door found near it, over the build's usual door head. One its documents hang from the ceiling (drawn clear of the walls, a ceiling mounting) is at the ceiling; a low sign (floor-level exit path marking) only where a document prints its height"
+  },
   "defaults": [
     {"kind": "switch", "inches": 48, "to": "centre", "why": "the usual height of a switch (48\" to its middle), no document gives one"},
     {"kind": "thermostat", "inches": 48, "to": "centre", "why": "the usual height of a thermostat (48\" to its middle), no document gives one"},
