@@ -311,6 +311,57 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
     }
 }
 
+/// What a built gypsum ceiling is fastened up with (Q6777): the depth of its layers under the
+/// framing it hangs from (channel and boards, inches), whether it is a rated membrane, and what
+/// says so. The same type the ceiling's boards are laid from: its own (the RCP's or the one given
+/// its room), else the rated assembly's membrane over its level, else the rules' ceiling.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Membrane {
+    pub depth_in: f64,
+    pub rated: bool,
+    pub what: String,
+}
+
+/// A built ceiling's membrane; None for a lay-in (grid) or open ceiling.
+pub(super) fn membrane_of(e: &cadaddy_doc::Entity, sp: &BuildingSpec, r: &Rules, ctx: &Ctx) -> Option<Membrane> {
+    let EntityKind::Mesh(m) = &e.kind else { return None };
+    let level = super::super::bspec::made_level(e).unwrap_or_default();
+    let polys: Vec<(Vec<Vec2>, f64)> = geo::flat_faces(m);
+    let z = polys.iter().map(|p| p.1).reduce(f64::min)?;
+    let c = polys.iter().find(|p| (p.1 - z).abs() < 1e-6).map(|p| centroid(&p.0))?;
+    let room = super::super::bimlook::made_tag(e, "room")
+        .map(str::to_string)
+        .filter(|x| !x.is_empty())
+        .or_else(|| ctx.room_at(&level, c).map(Ctx::room_label))
+        .unwrap_or_default();
+    let room_spec = super::super::ceilings::spec_room_of(sp, &level, &room);
+    let tagged = super::super::bimlook::made_tag(e, "type").unwrap_or_default().to_string();
+    let ty_name = if tagged.is_empty() { room_spec.and_then(|r| r.ceiling_type.clone()).unwrap_or_default() } else { tagged };
+    let ct = sp.ceiling_types.iter().find(|t| !ty_name.is_empty() && t.name.trim().eq_ignore_ascii_case(ty_name.trim()));
+    if matches!(ct.map(|t| t.kind), Some(cadaddy_walk3d::CeilingKind::Grid | cadaddy_walk3d::CeilingKind::Open)) {
+        return None;
+    }
+    // Its layers from the room's face up to the framing: boards and the channel they are on.
+    let depth = |t: &cadaddy_walk3d::CeilingType| -> f64 {
+        t.layers.iter().take(12).take_while(|l| l.category != "framing").map(|l| l.thickness_in.max(0.0)).filter(|v| v.is_finite()).sum()
+    };
+    let typed = ct.filter(|t| t.layers.iter().any(is_board));
+    if let Some(t) = typed {
+        return Some(Membrane { depth_in: depth(t), rated: rating_of(t).is_some(), what: format!("ceiling type {}", t.name) });
+    }
+    if ct.is_none()
+        && let Some((t, _)) = rated_membrane(sp, r, &level, room_spec)
+    {
+        return Some(Membrane { depth_in: depth(t), rated: true, what: format!("ceiling type {} (the rated assembly's membrane, assumed)", t.name) });
+    }
+    let (board, th, n) = default_ceiling(r);
+    Some(Membrane {
+        depth_in: th * n as f64,
+        rated: ct.and_then(rating_of).is_some(),
+        what: format!("{n} layer{} of {board} ({})", if n == 1 { "" } else { "s" }, r.source_text("drywall.ceiling_board")),
+    })
+}
+
 /// A board layer of a ceiling build-up.
 fn is_board(l: &cadaddy_walk3d::AssemblyLayer) -> bool {
     l.category == "board" || l.material.to_ascii_uppercase().contains("GYP")

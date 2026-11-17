@@ -83,12 +83,82 @@ impl Over {
         seen.into_iter().filter_map(|i| self.members.get(i)).collect()
     }
 
+    /// The lowest bottom of the members over plan box `lo`–`hi` (taken in by `inset` where it is
+    /// big enough) whose bottoms are from `z0` up to `z1`: the framing a ceiling there hangs from.
+    pub(super) fn lowest_over(&self, lo: Vec2, hi: Vec2, inset: f64, z0: f64, z1: f64) -> Option<f64> {
+        let (a, b) = (Vec2::new(lo.x + inset, lo.y + inset), Vec2::new(hi.x - inset, hi.y - inset));
+        let (a, b) = if a.x < b.x && a.y < b.y { (a, b) } else { (lo, hi) };
+        self.near(a, b)
+            .into_iter()
+            .filter(|m| m.z0 >= z0 && m.z0 <= z1)
+            .filter(|m| {
+                let r = m.t / 2.0;
+                m.a.x.max(m.b.x) + r > a.x && m.a.x.min(m.b.x) - r < b.x && m.a.y.max(m.b.y) + r > a.y && m.a.y.min(m.b.y) - r < b.y
+            })
+            .map(|m| m.z0)
+            .reduce(f64::min)
+    }
+
     /// The members whose body meets block `b` in plan (shrunk by `eps`) and in height.
     pub(super) fn hit(&self, b: &Block, eps: f64) -> Vec<&Member> {
         let r = b.t / 2.0;
         let lo = Vec2::new(b.a.x.min(b.b.x) - r, b.a.y.min(b.b.y) - r);
         let hi = Vec2::new(b.a.x.max(b.b.x) + r, b.a.y.max(b.b.y) + r);
         self.near(lo, hi).into_iter().filter(|m| b.z1 > m.z0 + eps && b.z0 < m.z1 - eps && overlap(b.a, b.b, b.t, m.a, m.b, m.t, eps)).collect()
+    }
+}
+
+/// The floors' and roof's framing over each storey, in that storey's plan (Q6777). `model.build`
+/// lays the trades out before it stacks the levels, while each level still stands over its own
+/// plan (plans drawn side by side): a floor's framing is then carried onto the plan of the storey
+/// it caps by the moves the stack will give the two levels. Once stacked (or not stacking), one
+/// set serves every storey.
+pub(super) struct Overs {
+    one: Over,
+    by_level: HashMap<String, Over>,
+}
+
+/// Most levels the framing is carried onto.
+const MAX_LEVELS: usize = 200;
+
+impl Overs {
+    pub(super) fn new(d: &Drawing, sp: &BuildingSpec, members: Vec<Member>, levels: &BTreeSet<String>, upf: f64) -> Overs {
+        let built = || d.model.iter().filter(|e| super::super::super::wallgen::made_as(e).is_some());
+        let stacked = built().any(|e| super::super::super::bspec::stacked_by(e).len() > 1e-9);
+        let offs: HashMap<String, Vec2> = if sp.stack && !stacked {
+            super::super::super::bspec::stack_offsets(d, sp)
+                .into_iter()
+                .filter(|(_, o)| o.is_finite())
+                .map(|(n, o)| (n.to_ascii_uppercase(), o))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        if offs.values().all(|o| o.len() < 1e-9) {
+            return Overs { one: Over::new(members, upf), by_level: HashMap::new() };
+        }
+        let off = |l: &str| offs.get(&l.to_ascii_uppercase()).copied().unwrap_or(Vec2::ZERO);
+        let mut by_level = HashMap::new();
+        for l in levels.iter().take(MAX_LEVELS) {
+            let here = off(l);
+            let moved: Vec<Member> = members
+                .iter()
+                .map(|m| {
+                    let by = off(&m.level) - here;
+                    Member { a: m.a + by, b: m.b + by, ..m.clone() }
+                })
+                .collect();
+            by_level.insert(l.to_ascii_uppercase(), Over::new(moved, upf));
+        }
+        Overs { one: Over::new(Vec::new(), upf), by_level }
+    }
+
+    /// The framing over level `level`'s storey, in its plan.
+    pub(super) fn of(&self, level: &str) -> &Over {
+        if self.by_level.is_empty() {
+            return &self.one;
+        }
+        self.by_level.get(&level.to_ascii_uppercase()).unwrap_or(&self.one)
     }
 }
 
