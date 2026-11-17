@@ -30537,6 +30537,9 @@ fn build_new_mep(
         }
     }
     sp.mep.runs.extend(runs.iter().cloned());
+    // Gravity drains laid now (the underground plan's, the site's) fall toward their outlets
+    // too (Q6760).
+    let runs = super::plumbing::settle_new_falls(&mut sp, runs.len(), &same_storey).unwrap_or(runs);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     build_runs(s, &sp, runs, new_equipment)
 }

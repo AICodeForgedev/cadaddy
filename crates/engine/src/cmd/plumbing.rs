@@ -1868,6 +1868,27 @@ pub(crate) fn settle_falls(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &str
     (shape(sp) != before, out)
 }
 
+/// The last `n_new` runs of `sp` (laid after the model was built: the underground plan's, the
+/// site's) settled with the rest of the spec ([`settle_falls`]), only their own falls taken (what
+/// is built already stays as built). `None`: none of them drains by gravity.
+pub(crate) fn settle_new_falls(sp: &mut BuildingSpec, n_new: usize, same_floor: &dyn Fn(&str, &str) -> bool) -> Option<Vec<cadaddy_walk3d::MepRun>> {
+    let r = rules();
+    let services = gravity_services(&r, sp);
+    let first = sp.mep.runs.len().checked_sub(n_new)?;
+    if !sp.mep.runs.get(first..)?.iter().any(|x| services.contains_key(&x.system) && x.top_ft.is_none()) {
+        return None;
+    }
+    let mut trial = sp.clone();
+    settle_falls(&mut trial, same_floor);
+    let settled: Vec<cadaddy_walk3d::MepRun> = trial.mep.runs.get(first..)?.to_vec();
+    if settled.len() != n_new {
+        return None;
+    }
+    sp.mep.runs.truncate(first);
+    sp.mep.runs.extend(settled.iter().cloned());
+    Some(settled)
+}
+
 /// The gravity pipes' falls against what they need (the CHECK of Q6760): each horizontal
 /// gravity run (by what it carries) whose fall per foot is under its documents' or code's
 /// ([`DrainSlopes::fall`]), and each that rises along its flow. Runs whose heights carry their
@@ -2893,5 +2914,17 @@ mod tests {
         // A rerun changes nothing.
         let (again, _) = settle_falls(&mut sp, &|a: &str, b: &str| a == b);
         assert!(!again);
+        // A storm line laid after the build: it alone takes its fall, what is built stays.
+        let built = sp.mep.runs.clone();
+        let mut late = run("P-UG-ST", "Level 1", vec![[600.0, 300.0], [900.0, 300.0]], 2.0, None);
+        late.bottoms_ft = vec![-2.0];
+        sp.mep.runs.push(late);
+        let got = settle_new_falls(&mut sp, 1, &|a: &str, b: &str| a == b).unwrap_or_else(|| panic!("settled"));
+        assert!(got.len() == 1 && got[0].slope_in_per_ft == 0.25 && got[0].height_source.contains(FALLS_MARK), "{got:?}");
+        assert_eq!(sp.mep.runs.get(..built.len()), Some(built.as_slice()));
+        assert_eq!(sp.mep.runs.last(), got.first());
+        // Water laid late: nothing to settle.
+        sp.mep.runs.push(run("CW", "Level 1", vec![[0.0, 0.0], [100.0, 0.0]], 1.0, None));
+        assert!(settle_new_falls(&mut sp, 1, &|a: &str, b: &str| a == b).is_none());
     }
 }
