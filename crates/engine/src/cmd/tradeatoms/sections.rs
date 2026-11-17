@@ -9,7 +9,7 @@
 //!
 //! - **Blocking to the first joist** (a detail with blocking and a tie at each block): at a wall
 //!   the joists run beside, blocking at its spacing from the wall over its top plate to the first
-//!   joist, each with its plies and lumber, and the tie the detail names at each one (`H2.5A @ EA.
+//!   joist, each with its plies and lumber, and the tie the detail names at each one (`T7 @ EA.
 //!   BLOCKING MEMBER TO DOUBLE TOP PL.`).
 //! - **Joists hung from a ledger** (a detail with a ledger and a hanger at each joist): at a
 //!   wall the joists end against, the ledger along its face (cut to its stock) and the detail's
@@ -56,7 +56,7 @@ pub(crate) struct Part {
     /// Its spacing (inches) where the callout gives one.
     #[serde(default)]
     pub spacing_in: Option<f64>,
-    /// A connector's maker and product as printed (`SIMPSON H2.5A`).
+    /// A connector's maker and product as printed (`SIMPSON T7`).
     #[serde(default)]
     pub product: Option<String>,
     /// What one goes at each of (`joist`, `blocking`, `stud`).
@@ -80,7 +80,7 @@ impl Part {
     fn is_connector(&self) -> bool {
         !matches!(self.kind.as_str(), "blocking" | "ledger" | "joist")
     }
-    /// What it is bought as: `2x4 blocking, 2 plies`, `SIMPSON H2.5A`.
+    /// What it is bought as: `2x4 blocking, 2 plies`, `SIMPSON T7`.
     pub fn item(&self) -> String {
         if self.is_connector() {
             return self.product.clone().unwrap_or_else(|| format!("{} (product not named)", self.kind));
@@ -335,7 +335,7 @@ fn spacing_in(u: &str) -> Option<f64> {
     None
 }
 
-/// The product named after a maker's word (`SIMPSON H2.5A`): the maker and its product; none
+/// The product named after a maker's word (`SIMPSON T7`): the maker and its product; none
 /// when the product is a fastener (screws, nails, bolts).
 fn product_of(u: &str, w: &Words) -> Option<(usize, String, bool)> {
     let toks = tokens(u);
@@ -510,7 +510,7 @@ pub(crate) fn read_details(texts: &[TextItem], sheet: &str, r: &Rules) -> Vec<De
 }
 
 /// The framing plans' notes naming the hanger for joists framed into a beam (`4. PROVIDE
-/// SIMPSON HB7.12X TOP FLANGE HANGER AT BEAM.`): a note with a maker's product, a hanger's word
+/// SIMPSON HB9 TOP FLANGE HANGER AT BEAM.`): a note with a maker's product, a hanger's word
 /// and the beam's words, not at a masonry wall.
 pub(crate) fn read_notes(texts: &[TextItem], sheet: &str, r: &Rules) -> Vec<Detail> {
     let w = Words::of(r);

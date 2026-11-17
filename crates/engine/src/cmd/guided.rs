@@ -32677,6 +32677,8 @@ fn legend_designations(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> BTreeMap<St
     cadaddy_mepfix::device_types::designations(&texts)
 }
 
+/// Most texts of one structural plan sheet looked at for its notes (Q6789).
+const MAX_SECTION_NOTE_TEXTS: usize = 50_000;
 /// Most `KEY=MEANING` texts looked at for the legends' designations.
 const MAX_LEGEND_TEXTS: usize = 5_000;
 /// Most electrical sheets read again for a legend the job's drawing doesn't hold.
@@ -32746,14 +32748,38 @@ fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
         },
         t.elapsed().as_secs_f64()
     ));
-    // The framing plans' notes naming a hanger at a beam (Q6789).
+    // The framing plans' notes naming a hanger at a beam (Q6789): off the job's drawing, which
+    // keeps the plans (their sheets' spans of it).
     let mut plans_read = 0usize;
     for disc in cadaddy_mepfix::wordrules::words("sheets.header_disciplines") {
-        let rank = |_: &str, d: &str, k: &str, _: &str| (d.eq_ignore_ascii_case(disc) && k.contains("plan")).then_some(0);
-        for (number, d) in sheet_pages_ranked(job, &rank, true, MAX_PAGES_READ_AGAIN, &BTreeSet::new()) {
+        let spans: Vec<&SheetSpan> = job
+            .sheet_spans
+            .iter()
+            .filter(|sp| cadaddy_mepfix::sheet_facts::discipline_of(&sheet_key(&sp.sheet)).eq_ignore_ascii_case(disc))
+            .collect();
+        let Ok(d) = s.doc() else { break };
+        for sp in spans.into_iter().take(MAX_PAGES_READ_AGAIN * 4) {
             plans_read += 1;
-            let texts = cadaddy_mepfix::sheet_facts::texts(&d);
-            sections.notes.extend(super::tradeatoms::sections::read_notes(&texts, &number, &r));
+            let texts: Vec<cadaddy_mepfix::sheet_facts::TextItem> = d
+                .model
+                .iter()
+                .filter(|e| (sp.lo..sp.hi).contains(&e.handle.0))
+                .filter_map(|e| {
+                    let (value, at, height, rotation) = match &e.kind {
+                        cadaddy_doc::EntityKind::Text(t) => (t.value.clone(), t.insert.xy(), t.height, t.rotation),
+                        cadaddy_doc::EntityKind::MText(t) => (t.contents.clone(), t.insert.xy(), t.height, t.rotation),
+                        _ => return None,
+                    };
+                    (at.is_finite() && height.is_finite() && height > 0.0).then(|| cadaddy_mepfix::sheet_facts::TextItem {
+                        value: value.trim().to_string(),
+                        at,
+                        height,
+                        rotation: if rotation.is_finite() { rotation } else { 0.0 },
+                    })
+                })
+                .take(MAX_SECTION_NOTE_TEXTS)
+                .collect();
+            sections.notes.extend(super::tradeatoms::sections::read_notes(&texts, &sp.sheet, &r));
         }
     }
     let laid: Vec<&super::tradeatoms::sections::Detail> = sections.by_condition().collect();
