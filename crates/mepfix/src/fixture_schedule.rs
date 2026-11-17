@@ -385,8 +385,16 @@ pub fn read_under_title(d: &Drawing) -> Option<FixtureSchedule> {
             })
             .cloned()
             .collect();
-        read_lettering_where(&under, &rules, &|s| s.extent[0] - 2.0 * h <= title.at.x && title.at.x <= s.extent[2])
+        read_lettering_where(&under, &rules, true, &|s| s.extent[0] - 2.0 * h <= title.at.x && title.at.x <= s.extent[2])
     })
+}
+
+/// The plumbing fixture schedule on a sheet titled as one (its title block's sheet title is a
+/// [`is_plumbing_title`] title): the whole sheet read as a fixture schedule's, so a table whose
+/// own title is missing, set apart from it or lettered as linework is still read with the headers
+/// a titled schedule may use (`TYPE`, a `DESCRIPTION` alone, a `FIXTURE` column holding the tags).
+pub fn read_titled(d: &Drawing) -> Option<FixtureSchedule> {
+    read_lettering_where(&crate::sheet_facts::texts(d), &rules_of(d), true, &|_| true)
 }
 
 /// The rough-in table on a sheet ([`read_connections`]).
@@ -410,7 +418,7 @@ pub fn read_lettering(texts: &[TextItem], verticals: &[(f64, f64, f64)]) -> Opti
 /// horizontal rules as well: the rules over and under its header row are its frame, and a column
 /// headed outside the frame (a legend or another table beside it on the same line) is none of its.
 pub fn read_ruled(texts: &[TextItem], rules: &Rules) -> Option<FixtureSchedule> {
-    read_lettering_where(texts, rules, &|_| true)
+    read_lettering_where(texts, rules, false, &|_| true)
 }
 
 /// A header's top and bottom rules lie within this many of its heights from its baseline.
@@ -515,18 +523,44 @@ fn heading_stack<'a>(texts: &'a [TextItem], low: &'a TextItem) -> Option<Vec<&'a
     Some(stack)
 }
 
+/// A heading's column holds tags when this many of the texts under it, top down, are shaped as
+/// tags.
+const TAGS_UNDER_HEAD: usize = 2;
+
 /// The first plumbing fixture schedule among a sheet's texts ([`read_lettering`]) that `accept`
-/// takes: a table it turns down is passed over for the next one.
-fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, accept: &dyn Fn(&FixtureSchedule) -> bool) -> Option<FixtureSchedule> {
+/// takes: a table it turns down is passed over for the next one. `titled`: the texts are a
+/// fixture schedule's (under its title, or its sheet's title names it), so every header is read
+/// as a titled schedule's however far the title is from it (a legend or notes set between).
+fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, accept: &dyn Fn(&FixtureSchedule) -> bool) -> Option<FixtureSchedule> {
     let middle = middle_of;
     let verticals = &sheet_rules.verticals;
     // A fixture schedule's title over a header at `head` (height `h`): a few heights above it.
     let titled_over = |head: &TextItem| {
         let h = head.height;
-        texts.iter().any(|t| {
-            let u = t.value.to_ascii_uppercase();
-            u.contains("FIXTURE") && u.contains("SCHEDULE") && t.at.y > head.at.y && t.at.y - head.at.y <= 8.0 * h.max(t.height)
-        })
+        titled
+            || texts.iter().any(|t| {
+                let u = t.value.to_ascii_uppercase();
+                u.contains("FIXTURE") && u.contains("SCHEDULE") && t.at.y > head.at.y && t.at.y - head.at.y <= 8.0 * h.max(t.height)
+            })
+    };
+    // Whether the texts in a header's column right under it are tags (`WC-1` under `FIXTURE`):
+    // the first [`TAGS_UNDER_HEAD`] of them, top down, past a second header line (`NO.`).
+    let tags_under = |head: &TextItem| {
+        let h = head.height;
+        let (x0, x1) = (head.at.x - h, head.at.x + CHAR_EM * h * head.value.trim().chars().count() as f64 + h);
+        let mut under: Vec<&TextItem> = texts
+            .iter()
+            .filter(|t| t.at.y < head.at.y - 0.5 * h && t.at.y > head.at.y - LAST_ROW_PARTS_H * h && middle(t) >= x0 && middle(t) <= x1)
+            .collect();
+        under.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
+        let first = under.iter().position(|t| is_fixture_tag(&t.value) || is_numbered_tag(&t.value)).unwrap_or(under.len());
+        // Only a header's own second line may come before the first tag.
+        if under.get(..first).is_some_and(|over| over.iter().any(|t| head.at.y - t.at.y > 2.0 * h)) {
+            return false;
+        }
+        let rows: Vec<&&TextItem> = under.iter().skip(first).take(TAGS_UNDER_HEAD).collect();
+        let numbered = rows.first().is_some_and(|t| is_numbered_tag(&t.value));
+        rows.len() == TAGS_UNDER_HEAD && rows.iter().all(|t| if numbered { is_numbered_tag(&t.value) } else { is_fixture_tag(&t.value) })
     };
     // The marks' column is headed TAG, MARK or SYMBOL; under a fixture schedule's title a column
     // headed TYPE holds them as well (`TYPE | DESCRIPTION | MANUFACTURER`), when no TAG header
@@ -535,15 +569,16 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, accept: &dyn Fn
         if !(t.height.is_finite() && t.height > 0.0) {
             return false;
         }
+        let h = t.height;
+        let no_tag_header = || {
+            !texts.iter().any(|o| (o.at.y - t.at.y).abs() <= 0.5 * h && (o.at.x - t.at.x).abs() <= MAX_WIDTH_H * h && col_of(&o.value) == Col::Tag)
+        };
         match col_of(&t.value) {
             Col::Tag => true,
-            Col::Fixture { strong: false } if header_words(&t.value) == "TYPE" => {
-                let h = t.height;
-                titled_over(t)
-                    && !texts
-                        .iter()
-                        .any(|o| (o.at.y - t.at.y).abs() <= 0.5 * h && (o.at.x - t.at.x).abs() <= MAX_WIDTH_H * h && col_of(&o.value) == Col::Tag)
-            }
+            Col::Fixture { strong: false } if header_words(&t.value) == "TYPE" => titled_over(t) && no_tag_header(),
+            // A titled schedule keyed by its FIXTURE column (`FIXTURE`, `FIXTURE NO.` over `WC-1`,
+            // `LAV-1`): the tags are under it, and no TAG header is on its row.
+            Col::Fixture { strong: true } => titled_over(t) && no_tag_header() && tags_under(t),
             _ => false,
         }
     };
@@ -671,7 +706,10 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, accept: &dyn Fn
             }
         }
         let headers: Vec<String> = bounds.iter().map(|b| b.0.clone()).collect();
-        let column = |want: &dyn Fn(Col) -> bool| bounds.iter().find(|b| want(col_of(&b.0))).map(|(_, lo, hi, ruled)| (*lo, *hi, *ruled));
+        // A column besides the tags' own (a FIXTURE column holding the tags names no fixture).
+        let column = |want: &dyn Fn(Col) -> bool| {
+            bounds.iter().filter(|b| (b.1, b.2, b.3) != tag_col).find(|b| want(col_of(&b.0))).map(|(_, lo, hi, ruled)| (*lo, *hi, *ruled))
+        };
         let (x_lo, x_hi) = (
             bounds.first().map_or(tag_head.at.x - h, |b| b.1.max(tag_head.at.x - 20.0 * h)),
             bounds.last().map_or(tag_head.at.x, |b| b.2.min(tag_head.at.x + MAX_WIDTH_H * h)),
@@ -682,14 +720,12 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, accept: &dyn Fn
             on.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
             on.iter().map(|t| t.value.trim()).collect::<Vec<_>>().join(" ")
         };
-        let not_tag = |b: &(f64, f64, bool)| *b != tag_col;
         let maker_col = column(&|c| c == Col::Maker);
         let model_col = column(&|c| c == Col::Model);
         let desc_col = column(&|c| c == Col::Description);
         // The fixture's name: its FIXTURE column, else its TYPE or ITEM one, else (a schedule that
         // names its fixtures only by description) the description.
-        let fixture_col =
-            column(&|c| c == Col::Fixture { strong: true }).or_else(|| column(&|c| matches!(c, Col::Fixture { .. })).filter(not_tag)).or(desc_col);
+        let fixture_col = column(&|c| c == Col::Fixture { strong: true }).or_else(|| column(&|c| matches!(c, Col::Fixture { .. }))).or(desc_col);
         let remarks_col = column(&|c| c == Col::Remarks);
         let keyed: Vec<(Col, (f64, f64, bool))> = bounds
             .iter()
@@ -1383,5 +1419,71 @@ mod tests {
         let bare = [t("PLAN", 0.0, 10.15), t("MARK", 0.0, 10.0), t("QTY", 2.0, 10.075), t("1", 0.0, 9.5), t("2", 0.0, 9.0)];
         assert!(read_lettering(&bare, &[]).is_none());
         assert!(is_numbered_tag("12") && !is_numbered_tag("1.") && !is_numbered_tag("1234") && !is_fixture_tag("1"));
+    }
+
+    /// Q6705: a schedule under its title whose key column is headed FIXTURE (or FIXTURE over NO.)
+    /// with the tags in it, an abbreviations list between the title and the header: read on a
+    /// sheet titled for it; untitled, such a column is no tag column.
+    #[test]
+    fn a_titled_schedule_keyed_by_its_fixture_column_is_read_past_a_legend() {
+        let rows = |head: &[TextItem]| {
+            let mut v = vec![
+                t("PLUMBING FIXTURE SCHEDULE", 2.0, 14.0),
+                // The abbreviations under the title: no rows of it, no header.
+                t("ABBREVIATIONS", 2.0, 13.6),
+                t("AFF - ABOVE FINISHED FLOOR", 2.0, 13.4),
+                t("CW - COLD WATER", 2.0, 13.25),
+                t("HW - HOT WATER", 2.0, 13.1),
+            ];
+            v.extend_from_slice(head);
+            v.extend([
+                t("DESCRIPTION", 2.0, 10.0),
+                t("MANUFACTURER", 6.0, 10.0),
+                t("MODEL", 8.5, 10.0),
+                t("CW", 10.0, 10.0),
+                t("ZZ-1", 0.0, 9.5),
+                t("WATER CLOSET, FLOOR MOUNTED", 2.0, 9.5),
+                t("MAKER ONE", 6.0, 9.5),
+                t("AB-1", 8.5, 9.5),
+                t("1/2\"", 10.0, 9.5),
+                t("YY-1", 0.0, 9.0),
+                t("LAVATORY, WALL HUNG", 2.0, 9.0),
+                // A description's second line between rows joins the row above.
+                t("WITH TRAP GUARD", 2.0, 8.85),
+                t("MAKER ONE", 6.0, 9.0),
+                t("AB-2", 8.5, 9.0),
+                t("XX-2", 0.0, 8.5),
+                t("FLOOR SINK", 2.0, 8.5),
+                t("MAKER TWO", 6.0, 8.5),
+                t("AB-3", 8.5, 8.5),
+            ]);
+            v
+        };
+        let one_line = rows(&[t("FIXTURE", 0.0, 10.0)]);
+        let stacked = rows(&[t("FIXTURE", 0.0, 10.14), t("NO.", 0.05, 10.0)]);
+        for (what, texts) in [("FIXTURE", &one_line), ("FIXTURE over NO.", &stacked)] {
+            let s = read_lettering_where(texts, &Rules::default(), true, &|_| true).unwrap_or_else(|| panic!("{what}: schedule"));
+            let got: Vec<(&str, &str, &str)> = s.rows.iter().map(|r| (r.tag.as_str(), r.fixture.as_str(), r.model.as_str())).collect();
+            assert_eq!(
+                got,
+                [("ZZ-1", "WATER CLOSET, FLOOR MOUNTED", "AB-1"), ("YY-1", "LAVATORY, WALL HUNG", "AB-2"), ("XX-2", "FLOOR SINK", "AB-3")],
+                "{what}"
+            );
+            assert_eq!(s.rows[0].connections.get("cw").map(String::as_str), Some("1/2\""), "{what}");
+            assert!(s.rows[1].description.ends_with("WITH TRAP GUARD"), "{what}: {:?}", s.rows[1].description);
+            // The title is set far above the header (the abbreviations between): read as an
+            // untitled sheet's lettering, a FIXTURE column holding the tags is none.
+            assert!(read_lettering(texts, &[]).is_none(), "{what}: untitled");
+        }
+        // A rough-in table's PLUMBING FIXTURE column names fixtures, never tags.
+        let rough = [
+            t("PLUMBING FIXTURE", 0.0, 10.0),
+            t("DESCRIPTION", 3.0, 10.0),
+            t("WATER CLOSET", 0.0, 9.5),
+            t("FLOOR MOUNTED", 3.0, 9.5),
+            t("LAVATORY", 0.0, 9.0),
+            t("WALL HUNG", 3.0, 9.0),
+        ];
+        assert!(read_lettering_where(&rough, &Rules::default(), true, &|_| true).is_none());
     }
 }
