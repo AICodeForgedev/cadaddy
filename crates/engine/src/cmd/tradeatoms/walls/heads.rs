@@ -107,7 +107,7 @@ fn overlap(a1: Vec2, b1: Vec2, t1: f64, a2: Vec2, b2: Vec2, t2: f64, eps: f64) -
     let axes = |c: &[Vec2; 4]| [c[1] - c[0], c[3] - c[0]];
     for ax in axes(&p).into_iter().chain(axes(&q)) {
         let l = ax.len();
-        if !(l > 1e-12) {
+        if l.is_nan() || l <= 1e-12 {
             continue;
         }
         let ax = ax * (1.0 / l);
@@ -163,7 +163,7 @@ fn plural(kind: &str) -> &'static str {
 /// beside it, or where it stays as drawn. `to_structure`: its type runs to the structure (not
 /// stopped at a ceiling). `k`: sheet units per inch.
 pub(super) fn framing_top(w: &Wall, to_structure: bool, over: &Over, rule: &HeadRule, k: f64) -> Option<Top> {
-    if !rule.on || over.is_empty() || !(w.zt > w.zf) {
+    if !rule.on || over.is_empty() || w.zt.is_nan() || w.zf.is_nan() || w.zt <= w.zf {
         return None;
     }
     let eps = 0.05 * k;
