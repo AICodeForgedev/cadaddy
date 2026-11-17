@@ -1474,7 +1474,13 @@ const MAX_DRAWN_BARS: usize = 400;
 pub(crate) fn build(d: &mut cadaddy_doc::Drawing, sp: &BuildingSpec) -> Value {
     use cadaddy_doc::{Common, EntityKind, Handle, RawTag, Space};
     use cadaddy_geom::Vec2;
-    let els = elements(sp, &d.bim_types);
+    let mut els = elements(sp, &d.bim_types);
+    // The delegated slab design's ribs and footings, put onto the lowest floor (Q6791).
+    let mut design = Value::Null;
+    if let Some(placed) = super::ptdesign::placed(d, sp) {
+        design = json!({"placed": placed.report, "notes": placed.notes});
+        els.extend(placed.elements.into_iter().map(|e| Element { e, derived: false, footprint: None }));
+    }
     let upf = upf(sp);
     let r = Rules::of(sp);
     let gear = super::gear::Rules::of(sp);
@@ -1707,7 +1713,11 @@ pub(crate) fn build(d: &mut cadaddy_doc::Drawing, sp: &BuildingSpec) -> Value {
             }
         }
     }
-    json!({ "concrete": solids, "rebarBars": bars, "concreteEmbeds": embeds })
+    let mut out = json!({ "concrete": solids, "rebarBars": bars, "concreteEmbeds": embeds });
+    if !design.is_null() {
+        out["foundationDesign"] = design;
+    }
+    out
 }
 
 // ---------------- commands ----------------

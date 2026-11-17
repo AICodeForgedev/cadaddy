@@ -1,0 +1,54 @@
+{
+  "ptdesign": {
+    "file_words": ["SLAB", "POST-TENSION", "POST TENSION", "POST-TENSIONED", "POST TENSIONED", "PT", "TENDON", "TENDONS", "FOUNDATION", "FOUNDATIONS", "FORMING"],
+    "tendon_mark_kinds": [
+      {"word": "SLAB", "kind": "slab"},
+      {"word": "BEAM", "kind": "beam"},
+      {"word": "BAND", "kind": "beam"},
+      {"word": "BANDED", "kind": "beam"}
+    ],
+    "footing_schedule_words": ["FOOTING SCHEDULE", "PIER SCHEDULE", "PAD SCHEDULE", "FOOTINGS SCHEDULE"],
+    "mark_headers": ["MARK", "TYPE", "ID"],
+    "qty_headers": ["QTY", "QTY.", "QUANTITY", "NO.", "COUNT"],
+    "size_headers": ["SIZE", "DIMENSIONS", "DIMENSION"],
+    "reinforcement_headers": ["REINFORCEMENT", "REINFORCING", "REINF.", "REINF"],
+    "pour_words": ["POUR", "PLACEMENT"],
+    "rib_words": {"width": ["WIDE", "WIDTH"], "depth": ["DEEP", "DEPTH"]},
+    "slab_words": ["SLAB"],
+    "thick_words": ["THICK", "THICKNESS"],
+    "text_height_units": {
+      "identifier_reach": 5.0,
+      "identifier_off_axis": 1.6,
+      "mark_off_axis": 1.6,
+      "tendon_min_length": 12.0,
+      "solid_gap": 0.4,
+      "dash_gap": 1.2,
+      "dash_piece_max": 1.6,
+      "rib_min_length": 4.0,
+      "rib_pair_min": 0.3,
+      "rib_pair_max": 3.0,
+      "rib_join_gap": 14.0,
+      "footing_reach": 6.0,
+      "table_rows": 120.0
+    },
+    "min_identifiers": 3,
+    "fit": {
+      "aspect_tolerance": 0.1,
+      "inside_tolerance_ft": 2.0,
+      "min_inside": 0.85,
+      "size_tolerance": 0.05
+    },
+    "rib_default": {
+      "width_in": 10.0,
+      "depth_in": 24.0,
+      "basis": "trade practice: a stiffened PT slab's ribs are about 10 in wide and 24 in deep below the slab's top (PTI DC10.5); no note gives their section"
+    },
+    "basis": {
+      "pours": "the delegated slab design's pour layouts: each pour where its tendon layout (or the forming plan's joint) puts it",
+      "tendons": "the PT tendon layout: each tendon on its drawn line, counted by its identifier, an anchor at each drawn end",
+      "ribs": "the forming plan's rib (grade beam) lines, at the section its note prints",
+      "footings": "the footing schedule's size at each mark the foundation plan prints",
+      "default_slab": "no slab or foundation design page was read: the slab on grade is laid out by the rules' default (thickness, tendons at their spacing)"
+    }
+  }
+}

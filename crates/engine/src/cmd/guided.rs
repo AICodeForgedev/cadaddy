@@ -10988,6 +10988,28 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             Err(e) => progress_line(&format!("  elevator submittals not read: {e}")),
         }
     }
+    // The delegated slab and foundation design among the submittals (Q6791): the PT tendon
+    // layouts, the forming plan's ribs and footings, which the build lays the slab out by instead
+    // of the default slab rule.
+    if !job.submittals.is_empty() {
+        let t = web_time::Instant::now();
+        match s.execute("foundation.read", &json!({"files": job.submittals})) {
+            Ok(r) if r["applied"].as_bool() == Some(true) => progress_line(&format!(
+                "  slab and foundation design read from the submittals in {:.1} s: {} page(s) {}; {} footing schedule row(s), slab {} in, ribs {:?} in",
+                t.elapsed().as_secs_f64(),
+                r["design_pages"].as_array().map_or(0, Vec::len),
+                r["design_pages"],
+                r["footing_types"].as_array().map_or(0, Vec::len),
+                r["slab_in"],
+                r["rib_in"]
+            )),
+            Ok(r) => progress_line(&format!(
+                "  slab and foundation design: no design page read ({} file(s) looked at): the slab is laid out by the default rule",
+                r["files"].as_array().map_or(0, Vec::len)
+            )),
+            Err(e) => progress_line(&format!("  slab and foundation design not read: {e}")),
+        }
+    }
     let mut result = s.execute("model.build", &json!({"budget_s": budget_s, "echo": false}))?;
     few_openings_findings(job, &result);
     result["scope"] = scope_summary;
