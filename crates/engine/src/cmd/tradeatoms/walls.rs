@@ -382,16 +382,17 @@ struct Placed<'a> {
     depth: f64,
 }
 
-/// The assembly's layers placed across a wall `t` thick (side 1's face first), scaled so they
-/// fill it; cavity insulation shares its studs' place.
-fn place_layers<'a>(asm: &'a Assembly, t: f64, k: f64) -> Vec<Placed<'a>> {
+/// The assembly's layers placed across a wall (side 1's face first), each its own thickness and
+/// the build-up centred on the wall's centreline; cavity insulation shares its studs' place. A
+/// layer is never scaled to fit the wall's body (Q6764: a 2x6 is 5½" and ⅝" board ⅝" in a body
+/// drawn thinner; the wall build sets a typed wall's body to its legend's thickness).
+fn place_layers<'a>(asm: &'a Assembly, k: f64) -> Vec<Placed<'a>> {
     let total: f64 = asm.layers.iter().filter(|l| !l.in_cavity).map(|l| l.thickness_in.max(0.0)).sum::<f64>() * k;
-    let scale = if total > 1e-9 { (t / total).clamp(0.25, 4.0) } else { 1.0 };
-    let mut c = t / 2.0;
+    let mut c = total / 2.0;
     let mut out = Vec::new();
     let mut last_core: Option<(f64, f64)> = None;
     for l in asm.layers.iter().take(cadaddy_walk3d::MAX_ASSEMBLY_LAYERS) {
-        let depth = l.thickness_in.max(0.0) * k * scale;
+        let depth = l.thickness_in.max(0.0) * k;
         if l.in_cavity {
             let (off, d) = last_core.unwrap_or((0.0, depth));
             out.push(Placed { layer: l, off, depth: d.min(depth.max(d)) });
@@ -868,7 +869,7 @@ fn lay_wall(
     let wf = framed_wall.as_ref().unwrap_or(w);
     let w = cut_wall.as_ref().unwrap_or(w);
     let src = type_source(wt, asm);
-    let placed = place_layers(asm, w.t, k);
+    let placed = place_layers(asm, k);
     let upf = ctx.upf;
     let rating = asm.fire_rating.clone().unwrap_or_default();
     let base = |p: Piece| -> Piece {
@@ -3355,5 +3356,28 @@ mod tests {
         let p = frame_in(&w, wood_2x6(), Vec::new(), wd, &Rules::default(), Vec::new());
         let door = p.iter().find(|x| x.kind == "header" && prop(x, "frames") == Some("door")).unwrap();
         assert_eq!((prop(door, "rough_opening_in"), prop(door, "rough_opening_head_in")), (Some("38"), Some("85.5")));
+    }
+
+    #[test]
+    fn a_types_layers_keep_their_own_sizes_whatever_the_walls_body() {
+        // Q6764: ⅝" board, ½" resilient channel, a 2x6 (batts in its cavity), ⅝" board: 7¼".
+        // A 2x6 is 5½" and ⅝" board is ⅝" in a body drawn thinner or thicker (they were scaled
+        // to fill it: a 2x6 laid 4.65" deep in a 6⅛" body), the build-up centred on the wall.
+        let asm = Assembly {
+            layers: vec![
+                layer("5/8\" gypsum board", 0.625, LayerSide::Side1, "board", false, None),
+                layer("1/2\" resilient channel", 0.5, LayerSide::Side1, "furring", false, Some(24.0)),
+                layer("2x6 wood studs", 5.5, LayerSide::Core, "framing", false, Some(16.0)),
+                layer("sound batts", 5.5, LayerSide::Core, "insulation", true, None),
+                layer("5/8\" gypsum board", 0.625, LayerSide::Side2, "board", false, None),
+            ],
+            ..Assembly::default()
+        };
+        let placed = place_layers(&asm, 1.0);
+        let depths: Vec<f64> = placed.iter().map(|p| p.depth).collect();
+        assert_eq!(depths, vec![0.625, 0.5, 5.5, 5.5, 0.625]);
+        let (first, last) = (&placed[0], &placed[4]);
+        assert!((first.off + first.depth / 2.0 - 3.625).abs() < 1e-9 && (last.off - last.depth / 2.0 + 3.625).abs() < 1e-9);
+        assert!((placed[2].off - placed[3].off).abs() < 1e-9, "the batts in the studs' place");
     }
 }
