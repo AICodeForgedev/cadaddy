@@ -144,6 +144,13 @@ fn the_runs_are_built_on_their_sheets_levels() {
     let levels: Vec<String> = sp["levels"].as_array().expect("levels").iter().map(|l| l["name"].as_str().unwrap_or("").to_string()).collect();
     for r in &runs {
         let sheet = r["source_sheet"].as_str().unwrap_or("");
+        // A stack the build lays for a storey's drains no stack serves stands on the lowest floor
+        // (fix-plumbing-no-vertical-pipe): not read from a sheet, marked inferred with its basis.
+        if r["made"] == "inferred" && r["top_ft"].is_number() && r["height_source"].as_str().is_some_and(|h| h.contains("stack from")) {
+            assert_eq!(r["level"], json!("Level 1"), "{r}");
+            assert!(r["basis"].as_str().is_some_and(|b| !b.is_empty()), "{r}");
+            continue;
+        }
         let want = if sheet.ends_with("01") { "Level 1" } else { "Level 2" };
         assert_eq!(r["level"], json!(want), "{r}");
         assert!(levels.iter().any(|l| l == want), "{levels:?}");
