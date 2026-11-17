@@ -32994,19 +32994,62 @@ fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::read
     let sheet_of = |h: u64| spans.iter().find(|(_, lo, hi)| (*lo..*hi).contains(&h)).map(|(s, _, _)| *s);
     let mut texts: Vec<(String, cadaddy_geom::Vec2, f64, &str)> = Vec::new();
     let mut segs: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2, &str)> = Vec::new();
+    // For the keynoted risers: each sheet's lettering as the keynote lists are read off it, its
+    // small round shapes (a riser's symbol, a keynote's bubble: middle, radius), the ends of its
+    // open lines (a leader's) and every point drawn (what touches a riser's symbol).
+    let mut items: BTreeMap<&str, Vec<cadaddy_mepfix::sheet_facts::TextItem>> = BTreeMap::new();
+    let mut rounds: Vec<(cadaddy_geom::Vec2, f64, &str, u64)> = Vec::new();
+    let mut open_ends: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2, &str)> = Vec::new();
+    let mut drawn: Vec<(cadaddy_geom::Vec2, &str, u64)> = Vec::new();
     for e in d.model.iter() {
         let Some(sheet) = sheet_of(e.handle.0) else { continue };
         match &e.kind {
             cadaddy_doc::EntityKind::Text(t) if t.height.is_finite() && t.height > 0.0 && t.insert.is_finite() && texts.len() < MAX_FIXTURES => {
                 texts.push((t.value.trim().to_ascii_uppercase(), t.insert.xy(), t.height, sheet));
+                items.entry(sheet).or_default().push(cadaddy_mepfix::sheet_facts::TextItem {
+                    value: t.value.trim().to_string(),
+                    at: t.insert.xy(),
+                    height: t.height,
+                    rotation: if t.rotation.is_finite() { t.rotation } else { 0.0 },
+                });
             }
-            cadaddy_doc::EntityKind::Line(l) if segs.len() < MAX_LEADER_PIECES => segs.push((l.a.xy(), l.b.xy(), sheet)),
-            cadaddy_doc::EntityKind::LwPolyline(pl) if !pl.closed && pl.vertices.len() <= 8 && segs.len() < MAX_LEADER_PIECES => {
-                segs.extend(pl.vertices.windows(2).filter_map(|w| Some((w.first()?.p, w.get(1)?.p, sheet))));
+            cadaddy_doc::EntityKind::Line(l) if segs.len() < MAX_LEADER_PIECES => {
+                segs.push((l.a.xy(), l.b.xy(), sheet));
+                open_ends.push((l.a.xy(), l.b.xy(), sheet));
+                drawn.extend([(l.a.xy(), sheet, e.handle.0), (l.b.xy(), sheet, e.handle.0)]);
+            }
+            cadaddy_doc::EntityKind::LwPolyline(pl) if segs.len() < MAX_LEADER_PIECES => {
+                if !pl.closed && pl.vertices.len() <= 8 {
+                    segs.extend(pl.vertices.windows(2).filter_map(|w| Some((w.first()?.p, w.get(1)?.p, sheet))));
+                    if let (Some(a), Some(b)) = (pl.vertices.first(), pl.vertices.last()) {
+                        open_ends.push((a.p, b.p, sheet));
+                    }
+                }
+                let pts: Vec<cadaddy_geom::Vec2> = pl.vertices.iter().take(MAX_ROUND_VERTICES).map(|v| v.p).collect();
+                if pl.closed
+                    && let Some((c, r)) = round_shape(&pts)
+                {
+                    rounds.push((c, r, sheet, e.handle.0));
+                }
+                drawn.extend(pts.into_iter().map(|p| (p, sheet, e.handle.0)));
+            }
+            cadaddy_doc::EntityKind::Circle(c) if c.radius.is_finite() && c.radius > 0.0 && c.center.is_finite() => {
+                rounds.push((c.center.xy(), c.radius, sheet, e.handle.0));
             }
             _ => {}
         }
     }
+    // The plumbing keynote lists (`PLUMBING KEY NOTES`): a riser's note's words are lettered
+    // there, not where the riser is, and no label of the plan reads them as one.
+    let lists: BTreeMap<&str, Vec<super::keynotes::List>> = items
+        .iter()
+        .map(|(sheet, t)| (*sheet, super::keynotes::lists_under(t, super::keynotes::keynote_heading)))
+        .filter(|(_, l)| !l.is_empty())
+        .collect();
+    let in_list = |sheet: &str, p: cadaddy_geom::Vec2| {
+        lists.get(sheet).is_some_and(|ls| ls.iter().any(|l| p.x >= l.area[0] && p.x <= l.area[2] && p.y >= l.area[1] && p.y <= l.area[3]))
+    };
+    texts.retain(|(_, at, _, sheet)| !in_list(sheet, *at));
     // `3"`, `1 1/2"`, `4"` at the start: the pipe size.
     let size_of = |t: &str| -> Option<f64> {
         let (num, _) = t.split_once('"')?;
@@ -33065,7 +33108,130 @@ fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::read
             break;
         }
     }
+    // The risers a keynote calls for (`3" HOT WATER RISER UP TO THE 5TH FLOOR CEILING`): at the riser
+    // symbol its tag marks on the plan.
+    for (sheet, ls) in &lists {
+        let Some(sheet_items) = items.get(sheet) else { continue };
+        for list in ls {
+            for note in &list.notes {
+                let Some(tag) = super::plumbing::stack_tag(&note.text) else { continue };
+                for at in keynote_bubbles(sheet_items, &rounds, sheet, list, &note.number) {
+                    let Some(symbol) = riser_symbol(at, list.number_h, sheet, &rounds, &open_ends, &drawn, sheet_items) else { continue };
+                    // A label of the plan already standing the riser there.
+                    if out.iter().any(|o| o.sheet == *sheet && o.leg == tag.system && (o.at[0] - symbol.x).hypot(o.at[1] - symbol.y) <= list.number_h)
+                    {
+                        continue;
+                    }
+                    out.push(super::readers::ReadDevice {
+                        tag: format!("{} ({}\")", note.text.trim().trim_end_matches('.').to_ascii_uppercase(), tag.size_in),
+                        at: [symbol.x, symbol.y],
+                        sheet: (*sheet).to_string(),
+                        level: job.level_at([symbol.x, symbol.y]).map_or_else(String::new, |r| r.level.clone()),
+                        kind: "plumbing stack".into(),
+                        leg: tag.system.clone(),
+                        ..Default::default()
+                    });
+                    if out.len() >= MAX_FIXTURES {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
     out
+}
+
+/// Vertices of a closed outline looked at for a round shape, at most.
+const MAX_ROUND_VERTICES: usize = 400;
+
+/// A closed outline that is a circle drawn as a polygon (a symbol's: a riser's, a keynote's
+/// bubble): six vertices or more, every one about as far from their middle. Its middle and radius.
+fn round_shape(pts: &[cadaddy_geom::Vec2]) -> Option<(cadaddy_geom::Vec2, f64)> {
+    if pts.len() < 6 || pts.iter().any(|p| !(p.x.is_finite() && p.y.is_finite())) {
+        return None;
+    }
+    let n = pts.len() as f64;
+    let c = pts.iter().fold(cadaddy_geom::Vec2::ZERO, |a, p| a + *p) * (1.0 / n);
+    let (lo, hi) = pts.iter().map(|p| p.dist(c)).fold((f64::INFINITY, 0.0f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
+    (lo > 1e-9 && hi <= 1.25 * lo).then_some((c, (lo + hi) / 2.0))
+}
+
+/// Where a keynote's number is tagged on its sheet in a bubble (a round shape about its middle,
+/// one to three of its heights across each way, no other lettering in it): the bubble's middle.
+/// Not the list's own number, nor a callout's (a sheet number under it in the bubble).
+fn keynote_bubbles(
+    items: &[cadaddy_mepfix::sheet_facts::TextItem],
+    rounds: &[(cadaddy_geom::Vec2, f64, &str, u64)],
+    sheet: &str,
+    list: &super::keynotes::List,
+    number: &str,
+) -> Vec<cadaddy_geom::Vec2> {
+    let [ax0, ay0, ax1, ay1] = list.area;
+    let mut out: Vec<cadaddy_geom::Vec2> = Vec::new();
+    for t in items.iter().filter(|t| t.rotation.abs() < 0.05 && t.value.trim() == number) {
+        let h = t.height;
+        if !(h >= 0.6 * list.number_h && h <= 1.6 * list.number_h) || (t.at.x >= ax0 && t.at.x <= ax1 && t.at.y >= ay0 && t.at.y <= ay1) {
+            continue;
+        }
+        let mid = cadaddy_geom::Vec2::new(t.at.x + 0.3 * h * number.len() as f64, t.at.y + 0.5 * h);
+        let Some(&(c, r, ..)) = rounds.iter().find(|(c, r, s, _)| *s == sheet && c.dist(mid) <= 0.7 * h && *r >= 0.8 * h && *r <= 2.5 * h) else {
+            continue;
+        };
+        // Its own number alone in it.
+        if items.iter().any(|o| o.at.dist(c) < r && o.value.trim() != number && o.value.trim().chars().any(|ch| ch.is_ascii_alphanumeric())) {
+            continue;
+        }
+        if !out.iter().any(|o| o.dist(c) < r) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// How far from its keynote's bubble (the bubble's number heights) a riser's symbol may be.
+const RISER_SYMBOL_REACH: f64 = 20.0;
+
+/// The riser symbol a keynote's bubble at `at` marks: a small round shape (under half the number's
+/// height `h` in radius) that something drawn touches (the pipe that turns up or down in it),
+/// within reach of the bubble: the one a leader from the lettering beside the bubble points at,
+/// else the nearest. Its middle.
+fn riser_symbol(
+    at: cadaddy_geom::Vec2,
+    h: f64,
+    sheet: &str,
+    rounds: &[(cadaddy_geom::Vec2, f64, &str, u64)],
+    open_ends: &[(cadaddy_geom::Vec2, cadaddy_geom::Vec2, &str)],
+    drawn: &[(cadaddy_geom::Vec2, &str, u64)],
+    items: &[cadaddy_mepfix::sheet_facts::TextItem],
+) -> Option<cadaddy_geom::Vec2> {
+    if !(h.is_finite() && h > 0.0) {
+        return None;
+    }
+    let reach = RISER_SYMBOL_REACH * h;
+    // The lettering beside the bubble (its label: `3" HW`), and the leaders from it.
+    let label: Vec<cadaddy_geom::Vec2> = items.iter().filter(|t| t.at.dist(at) <= 4.0 * h).map(|t| t.at).collect();
+    let near_label = |p: cadaddy_geom::Vec2| p.dist(at) <= 10.0 * h || label.iter().any(|l| l.dist(p) <= 12.0 * h);
+    let tips: Vec<cadaddy_geom::Vec2> = open_ends
+        .iter()
+        .filter(|(_, _, s)| *s == sheet)
+        .filter_map(|(a, b, _)| match (near_label(*a), near_label(*b)) {
+            (true, false) => Some(*b),
+            (false, true) => Some(*a),
+            _ => None,
+        })
+        .collect();
+    rounds
+        .iter()
+        .filter(|(c, r, s, _)| *s == sheet && *r <= 0.5 * h && *r >= 0.02 * h && c.dist(at) <= reach)
+        .filter(|(c, r, _, me)| drawn.iter().any(|(p, s, k)| *s == sheet && k != me && (p.dist(*c) - *r).abs() <= 0.3 * h))
+        // Nothing lettered in it (an outlet's or a fixture's mark).
+        .filter(|(c, r, ..)| !items.iter().any(|t| t.height >= 0.3 * h && t.at.dist(*c) <= *r))
+        .map(|(c, r, ..)| {
+            let pointed = tips.iter().any(|t| t.dist(*c) <= *r + h);
+            (*c, if pointed { 0u8 } else { 1u8 }, c.dist(at))
+        })
+        .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
+        .map(|(c, ..)| c)
 }
 
 /// The breaker labels the electrical plans letter for the feeders to a typical panel (`SB2-5`
@@ -33127,32 +33293,144 @@ fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[super::read
         sp.mep.systems.push(sys);
     }
     let digits = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    // A riser lettered as arriving from another floor goes last: the riser from that floor, its
+    // own note's, may stand by then.
+    let arrives =
+        |st: &&super::readers::ReadDevice| super::plumbing::stack_tag(&st.tag).is_some_and(|t| t.from_floor.is_some() && t.to_floors.is_empty());
+    let (late, early): (Vec<&super::readers::ReadDevice>, Vec<&super::readers::ReadDevice>) = stacks.iter().partition(arrives);
+    // (The storeys looked up while the runs change.)
+    let levels: Vec<cadaddy_walk3d::Level> = sp.levels.clone();
     let mut n = 0usize;
-    for st in stacks {
-        let Some(lv) =
-            sp.level(&st.level).or_else(|| sp.levels.iter().find(|l| !digits(&st.level).is_empty() && digits(&l.name) == digits(&st.level)))
+    for st in early.into_iter().chain(late) {
+        let Some(lv) = sp
+            .level_matching(&st.level)
+            .and_then(|i| levels.get(i))
+            .or_else(|| levels.iter().find(|l| !digits(&st.level).is_empty() && digits(&l.name) == digits(&st.level)))
         else {
             continue;
         };
         let (name, top, elevation) = (lv.name.clone(), lv.height_ft, lv.elevation_ft);
+        let here_anchor = level_anchor(lv);
         if !(sp.mep.systems.iter().any(|y| y.name == st.leg) && top.is_finite() && top > 0.0) {
             continue;
         }
         let size = st.tag.rsplit_once('(').and_then(|(_, r)| r.trim_end_matches(')').trim_end_matches('"').parse::<f64>().ok()).unwrap_or(3.0);
+        let tag = super::plumbing::stack_tag(&st.tag);
+        // The storeys (plans of their own) by the floor number their names give.
+        let named = |k: u32| {
+            levels.iter().filter(|l| l.sheet.is_none() && l.elevation_ft.is_finite()).find(|l| super::plumbing::storey_number(&l.name) == Some(k))
+        };
+        // Where a storey's water runs: over its ceiling.
+        let ceiling_of = |l: &cadaddy_walk3d::Level| {
+            if l.ceiling_ft.is_finite() && l.ceiling_ft > 0.0 && l.ceiling_ft < l.height_ft { l.ceiling_ft } else { l.height_ft }
+        };
         // A tag that says down (`DN`) is a riser down to the storey below; else up through its own.
-        let below = sp
-            .levels
+        let below = levels
             .iter()
             .filter(|l| l.sheet.is_none() && l.elevation_ft.is_finite() && l.elevation_ft < elevation)
             .map(|l| elevation - l.elevation_ft)
             .fold(f64::INFINITY, f64::min);
-        let (bottom, top, how) = if super::plumbing::stack_tag(&st.tag).is_some_and(|t| t.down) && below.is_finite() && below > 0.0 {
-            (-below, 0.0, "riser down to the storey below")
-        } else {
-            (0.0, top, "stack through the storey")
+        // The main it turns up or down from on its storey: a pipe of its system ending at it.
+        // A riser a note sends to other floors stands where that main is drawn into its symbol
+        // (the two are one sheet's: a registration of the symbol off the pipe's is not the riser's).
+        let names_floors = tag.as_ref().is_some_and(|t| !t.to_floors.is_empty() || t.from_floor.is_some());
+        let main_end = sp
+            .mep
+            .runs
+            .iter()
+            .filter(|r| r.level == name && r.system == st.leg && r.top_ft.is_none() && r.points.len() >= 2)
+            // A main, not a scrap (a fitting's or a label's few inches read as pipe).
+            .filter(|r| r.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>() >= RISER_MAIN_MIN_FT * upf)
+            .flat_map(|r| {
+                let first = r.points.first().map(|p| (*p, r.bottoms_ft.first().copied().unwrap_or(0.0)));
+                let last = r.points.last().map(|p| (*p, r.bottoms_ft.last().copied().unwrap_or(0.0)));
+                [first, last].into_iter().flatten()
+            })
+            .map(|(p, b)| ((p[0] - st.at[0]).hypot(p[1] - st.at[1]), p, b))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let snap = if names_floors { RISER_SNAP_FT } else { RISER_MAIN_REACH_FT } * upf;
+        let main_end = main_end.filter(|(d, ..)| *d <= snap);
+        let at = match main_end {
+            Some((_, p, _)) if names_floors => p,
+            _ => st.at,
         };
+        let main_height = main_end.map(|(.., b)| b).filter(|b| b.is_finite() && *b >= 0.0 && *b < top);
+        let snapped = if at == st.at { String::new() } else { format!(", at the end of the {} main drawn into its symbol", st.leg) };
+        let (bottom, top, how) = match &tag {
+            // Arriving from a floor below (`UP FROM THE 2ND FLOOR`): that floor's riser,
+            // standing here at this plan's symbol; else a riser up from that floor's ceiling.
+            Some(t) if !t.down && t.to_floors.is_empty() && t.from_floor.is_some() => {
+                let Some(from) = t.from_floor.and_then(named).filter(|f| f.elevation_ft < elevation - 1.0) else { continue };
+                let (from_name, from_elev, from_ceiling, from_anchor) = (from.name.clone(), from.elevation_ft, ceiling_of(from), level_anchor(from));
+                let here = cadaddy_geom::Vec2::new(at[0], at[1]) - here_anchor;
+                let rising = sp
+                    .mep
+                    .runs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.level == from_name && r.system == st.leg && r.points.len() == 1)
+                    .filter(|(_, r)| r.top_ft.is_some_and(|t| from_elev + t >= elevation - 0.5))
+                    .filter_map(|(i, r)| {
+                        let p = r.points.first()?;
+                        Some((i, (cadaddy_geom::Vec2::new(p[0], p[1]) - from_anchor).dist(here)))
+                    })
+                    .filter(|(_, d)| *d <= RISER_FROM_REACH_FT * upf)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(i, _)| i);
+                if let Some(r) = rising.and_then(|i| sp.mep.runs.get_mut(i)) {
+                    r.storey_points.insert(name.clone(), at);
+                    continue;
+                }
+                (
+                    from_elev - elevation + from_ceiling,
+                    ceiling_of(lv),
+                    format!("riser up from the {from_name} ceiling, as its note says ({}){snapped}", st.sheet),
+                )
+            }
+            // Up to the floors it names (`UP TO 5TH AND 6TH`): to the highest one's ceiling.
+            Some(t) if !t.down && !t.to_floors.is_empty() => {
+                match t
+                    .to_floors
+                    .iter()
+                    .filter_map(|k| named(*k))
+                    .filter(|l| l.elevation_ft > elevation + 1.0)
+                    .max_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft))
+                {
+                    Some(l) => (
+                        main_height.unwrap_or(0.0),
+                        l.elevation_ft - elevation + ceiling_of(l),
+                        format!("riser up to the {} ceiling, as its note says ({}){snapped}", l.name, st.sheet),
+                    ),
+                    None => (0.0, top, "stack through the storey".to_string()),
+                }
+            }
+            // Down to the floor it names: to that floor's ceiling.
+            Some(t) if t.down && !t.to_floors.is_empty() => {
+                match t
+                    .to_floors
+                    .iter()
+                    .filter_map(|k| named(*k))
+                    .filter(|l| l.elevation_ft < elevation - 1.0)
+                    .min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft))
+                {
+                    Some(l) => (
+                        l.elevation_ft - elevation + ceiling_of(l),
+                        main_height.unwrap_or(0.0).max(0.0),
+                        format!("riser down to the {} ceiling, as its note says ({}){snapped}", l.name, st.sheet),
+                    ),
+                    None if below.is_finite() && below > 0.0 => (-below, 0.0, "riser down to the storey below".to_string()),
+                    None => (0.0, top, "stack through the storey".to_string()),
+                }
+            }
+            Some(t) if t.down && below.is_finite() && below > 0.0 => (-below, 0.0, "riser down to the storey below".to_string()),
+            _ => (0.0, top, "stack through the storey".to_string()),
+        };
+        if !(top.is_finite() && bottom.is_finite() && top > bottom) {
+            continue;
+        }
         let Ok(run) = serde_json::from_value::<cadaddy_walk3d::MepRun>(json!({
-            "system": st.leg, "level": name, "points": [st.at], "size_in": [size, 0.0], "bottoms_ft": [bottom], "top_ft": top,
+            "system": st.leg, "level": name, "points": [at], "size_in": [size, 0.0], "bottoms_ft": [bottom], "top_ft": top,
             "height_source": how, "size_source": "tag", "source_sheet": st.sheet,
         })) else {
             continue;
@@ -33161,6 +33439,25 @@ fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[super::read
         n += 1;
     }
     n
+}
+
+/// How far (feet) from a riser the main it turns up or down from may end.
+const RISER_MAIN_REACH_FT: f64 = 3.0;
+/// How far (feet) from the symbol a riser a note sends to other floors is placed at the main of
+/// its system drawn into it (where the symbol and the pipe are registered apart).
+const RISER_SNAP_FT: f64 = 5.0;
+/// The shortest run (feet) a riser is placed at the end of: a main, not a scrap.
+const RISER_MAIN_MIN_FT: f64 = 4.0;
+/// How far apart (feet, on their plans) a riser lettered as arriving from a floor and that
+/// floor's riser up may stand and be one riser.
+const RISER_FROM_REACH_FT: f64 = 10.0;
+
+/// Where a level's plan sits in the drawing (its plan's base point, else its region's corner).
+fn level_anchor(l: &cadaddy_walk3d::Level) -> cadaddy_geom::Vec2 {
+    l.base
+        .map(|[x, y]| cadaddy_geom::Vec2::new(x, y))
+        .or_else(|| l.region.map(|[x0, y0, x1, y1]| cadaddy_geom::Vec2::new(x0.min(x1), y0.min(y1))))
+        .unwrap_or(cadaddy_geom::Vec2::ZERO)
 }
 
 /// The sheet of the set an object (by its handle) was imported for, among `spans`.
@@ -48336,6 +48633,123 @@ mod tests {
         assert!(sp.mep.systems.iter().any(|y| y.name == "SAN"));
         let r = sp.mep.runs.iter().find(|r| r.system == "SAN").unwrap();
         assert_eq!((r.points.len(), r.size_in[0], r.top_ft), (1, 3.0, Some(10.0)));
+        assert!(sp.check().iter().all(|i| !i.path.starts_with("mep.runs")), "{:?}", sp.check());
+    }
+
+    #[test]
+    fn a_keynoted_riser_stands_at_the_symbol_its_bubble_marks_and_reaches_the_floors_its_note_names() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let lo = s.doc().unwrap().handseed;
+        let t = |s: &mut crate::Session, at: [f64; 2], v: &str, h: f64| {
+            s.execute("text", &json!({"at": at, "text": v, "height": h})).unwrap();
+        };
+        let line = |s: &mut crate::Session, pts: &[[f64; 2]]| {
+            s.execute("pline", &json!({"points": pts})).unwrap();
+        };
+        // A circle drawn as a closed polygon of `n` sides (as a print's import makes it).
+        let round = |s: &mut crate::Session, c: [f64; 2], r: f64, n: usize| {
+            let pts: Vec<[f64; 2]> = (0..n)
+                .map(|k| {
+                    let a = std::f64::consts::TAU * k as f64 / n as f64;
+                    [c[0] + r * a.cos(), c[1] + r * a.sin()]
+                })
+                .collect();
+            s.execute("pline", &json!({"points": pts, "closed": true})).unwrap();
+        };
+        // The sheet's keynote list (its riser notes say where they go, not where they stand), a
+        // rule beside its lines (no leader of a label).
+        t(&mut s, [1500.0, 1300.0], "PLUMBING KEY NOTES", 15.0);
+        t(&mut s, [1500.0, 1280.0], "1.", 9.0);
+        t(&mut s, [1515.0, 1280.0], "2\" HOT WATER RISER UP TO THE 3RD FLOOR CEILING", 9.0);
+        t(&mut s, [1500.0, 1265.0], "2.", 9.0);
+        t(&mut s, [1515.0, 1265.0], "2\" HOT WATER RISER, UP FROM THE 1ST FLOOR", 9.0);
+        t(&mut s, [1500.0, 1250.0], "3.", 9.0);
+        t(&mut s, [1515.0, 1250.0], "PROVIDE AN ISOLATION VALVE AT EACH BRANCH.", 9.0);
+        line(&mut s, &[[1490.0, 1290.0], [1700.0, 1290.0]]);
+        // The first floor: bubble 1 by the main's label, whose leader points at the riser circle
+        // where the main ends; a fixture's small circle nearer the bubble, nothing pointing at it.
+        t(&mut s, [200.0, 300.0], "1", 9.0);
+        round(&mut s, [202.7, 304.5], 11.0, 33);
+        t(&mut s, [215.0, 301.0], "2\" HW", 9.0);
+        line(&mut s, &[[268.0, 304.0], [330.0, 280.0]]);
+        round(&mut s, [331.0, 271.0], 1.3, 8);
+        line(&mut s, &[[331.0, 272.3], [331.0, 290.0], [800.0, 290.0]]);
+        round(&mut s, [240.0, 280.0], 1.3, 8);
+        line(&mut s, &[[241.3, 280.0], [262.0, 280.0]]);
+        // The third floor: bubble 2, its label's leader to the main's corner; the riser circle
+        // where the main turns down to it, the nearest of the circles a pipe ends at.
+        t(&mut s, [200.0, 1000.0], "2", 9.0);
+        round(&mut s, [202.7, 1004.5], 11.0, 33);
+        t(&mut s, [215.0, 1012.0], "2\" HW", 9.0);
+        line(&mut s, &[[214.0, 1013.0], [250.0, 991.0]]);
+        round(&mut s, [230.0, 975.0], 1.3, 8);
+        line(&mut s, &[[230.0, 976.3], [230.0, 990.0], [600.0, 990.0]]);
+        round(&mut s, [370.0, 1004.0], 1.3, 8);
+        line(&mut s, &[[371.3, 1004.0], [390.0, 1004.0]]);
+        // A callout bubble numbered 1 (its sheet's number under it): no keynote's.
+        t(&mut s, [900.0, 300.0], "1", 9.0);
+        t(&mut s, [896.0, 288.0], "P-601", 9.0);
+        round(&mut s, [902.7, 300.0], 16.0, 33);
+        let hi = s.doc().unwrap().handseed;
+        let region = |level: &str, rect: [f64; 4]| SheetRegion {
+            number: "P-104".into(),
+            level: level.into(),
+            discipline: "P".into(),
+            kind: "plan".into(),
+            rect,
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        };
+        job.sheet_regions = vec![region("1", [0.0, 0.0, 1400.0, 690.0]), region("3", [0.0, 700.0, 1400.0, 1400.0])];
+        job.sheet_spans = vec![SheetSpan { sheet: "P-104".into(), lo, hi }];
+        let stacks = plumbing_stacks(s.doc().unwrap(), &job);
+        assert_eq!(stacks.len(), 2, "two risers, each at its symbol; the list's own lines no label's: {stacks:?}");
+        let first = stacks.iter().find(|st| st.level == "1").unwrap();
+        assert_eq!((first.leg.as_str(), first.at), ("HW", [331.0, 271.0]), "where the leader points, not the nearer circle: {first:?}");
+        assert!(first.tag.contains("UP TO THE 3RD FLOOR CEILING") && first.tag.ends_with("(2\")"), "{first:?}");
+        let third = stacks.iter().find(|st| st.level == "3").unwrap();
+        assert_eq!((third.leg.as_str(), third.at), ("HW", [230.0, 975.0]), "{third:?}");
+        assert!(third.tag.contains("UP FROM THE 1ST"), "{third:?}");
+        // As risers: up from the first floor's main to the third floor's ceiling, standing at the
+        // third floor plan's symbol there; the third floor's note is that riser, not another.
+        let mut sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "units_per_foot": 12.0,
+            "levels": [
+                {"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.5, "ceiling_ft": 8.5, "base": [0.0, 0.0]},
+                {"name": "Level 2", "elevation_ft": 10.5, "height_ft": 9.0, "ceiling_ft": 7.5, "base": [0.0, 350.0]},
+                {"name": "Level 3", "elevation_ft": 19.5, "height_ft": 9.0, "ceiling_ft": 7.5, "base": [0.0, 700.0]}
+            ],
+            "mep": {
+                "systems": [{"name": "HW", "kind": "pipe", "layer": "P-HW", "size_in": [1.0, 0.0], "bottom_ft": 9.0}],
+                "runs": [
+                    {"system": "HW", "level": "Level 1", "points": [[331.0, 271.0], [331.0, 290.0], [800.0, 290.0]], "size_in": [2.5, 0.0], "bottoms_ft": [9.0, 9.0]},
+                    {"system": "HW", "level": "Level 3", "points": [[226.0, 972.0], [226.0, 987.0], [600.0, 987.0]], "size_in": [2.5, 0.0], "bottoms_ft": [7.0, 7.0]},
+                    {"system": "HW", "level": "Level 3", "points": [[232.0, 978.0], [245.0, 978.0]], "size_in": [2.5, 0.0], "bottoms_ft": [7.0]}
+                ]
+            }
+        }))
+        .unwrap();
+        let placed: Vec<super::super::readers::ReadDevice> = stacks
+            .into_iter()
+            .map(|mut st| {
+                st.level = format!("Level {}", st.level);
+                st
+            })
+            .collect();
+        assert_eq!(stacks_as_risers(&mut sp, &placed), 1);
+        let risers: Vec<&cadaddy_walk3d::MepRun> = sp.mep.runs.iter().filter(|r| r.top_ft.is_some()).collect();
+        assert_eq!(risers.len(), 1, "{risers:?}");
+        let r = risers[0];
+        assert_eq!((r.level.as_str(), r.points.as_slice(), r.bottoms_ft.as_slice()), ("Level 1", &[[331.0, 271.0]][..], &[9.0][..]));
+        assert!(r.top_ft.is_some_and(|t| (t - 27.0).abs() < 1e-9), "to the third floor's ceiling (19.5 + 7.5): {r:?}");
+        assert!(r.height_source.contains("Level 3 ceiling"), "{r:?}");
+        // Placed 5 in off the third floor's main drawn into the symbol: at the main's end (not the
+        // nearer end of a scrap of pipe a foot long).
+        assert_eq!(r.storey_points.get("Level 3"), Some(&[226.0, 972.0]), "{r:?}");
         assert!(sp.check().iter().all(|i| !i.path.starts_with("mep.runs")), "{:?}", sp.check());
     }
 

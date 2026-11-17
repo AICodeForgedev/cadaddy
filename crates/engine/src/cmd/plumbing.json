@@ -39,7 +39,22 @@
       {"words": ["CW", "DCW"], "system": "CW"}
     ],
     "up_words": ["UP", "STACK", "STACKS", "RISER", "VTR"],
-    "down_words": ["DN", "DOWN"]
+    "down_words": ["DN", "DOWN"],
+    "phrases": [
+      {"phrase": "HOT WATER RETURN", "system": "HWR"},
+      {"phrase": "HOT WATER RECIRCULATION", "system": "HWR"},
+      {"phrase": "HOT WATER CIRCULATION", "system": "HWR"},
+      {"phrase": "DOMESTIC HOT WATER", "system": "HW"},
+      {"phrase": "HOT WATER", "system": "HW"},
+      {"phrase": "DOMESTIC COLD WATER", "system": "CW"},
+      {"phrase": "COLD WATER", "system": "CW"}
+    ],
+    "to_words": ["TO"],
+    "from_words": ["FROM"],
+    "and_words": ["AND", "&"],
+    "floor_words": ["FLOOR", "FLOORS", "FLR", "LEVEL", "LEVELS", "LVL"],
+    "ceiling_words": ["CEILING", "CEILINGS", "CLG"],
+    "skip_words": ["THE"]
   },
   "fixture_legs": {
     "about": "Each fixture connection's vertical leg to the run that serves it (fix-plumbing-no-vertical-pipe): water from the main's height down the wet wall to the fixture's supply rough-in, waste from the trap arm down to the drain below, vent from the trap arm up to the vent run; where the run is not under or over the fixture, a level arm at the run's height (a drain's falling to it) joins the leg to it, and a riser in reach is joined by a level arm at the fixture's rough-in",
