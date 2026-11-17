@@ -31,6 +31,8 @@ const MAX_TAGS: usize = 20_000;
 const MAX_WALLS: usize = 200_000;
 const MAX_LINES: usize = 2_000;
 const MAX_ANCHORS_PER_LINE: usize = 2_000;
+/// Most lines a level's report lists one by one.
+const MAX_DETAIL: usize = 200;
 /// How far (in heights of the title's lettering) a schedule's columns reach across from its
 /// title, and its rows down.
 const TABLE_REACH_H: f64 = 80.0;
@@ -610,6 +612,8 @@ struct HoldDown {
     s: f64,
     mark: Option<String>,
     sheet: String,
+    /// The level below whose tag it is (its rod runs up through this storey); none: this level's.
+    carried: Option<String>,
 }
 
 /// Each level's move from its plan to the model (how far `model.build` stacked its walls).
@@ -701,6 +705,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     let reach = r.num("framing.shear_tag_reach_ft", 4.0) * upf;
     let gap = r.num("framing.shear_line_gap_ft", 1.0) * upf;
     let snap = r.num("framing.shear_holdown_snap_ft", 3.0) * upf;
+    let min_len = r.num("framing.shear_min_ft", 2.5) * upf;
     // Each level's tags in the model (stacked) frame: its own plans', else the nearest level's
     // under it that has some (the lines and rods stack).
     let tags_on = |level: &str, list: &[Tag]| -> Vec<(String, Vec2, String)> {
@@ -711,6 +716,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     };
     let mut report: Vec<Value> = Vec::new();
     let mut src_level: Option<String> = None;
+    let mut hd_level: Option<String> = None;
     let mut unmatched = 0usize;
     for (level, zf) in &levels {
         let own = tags_on(level, &docs.tags);
@@ -724,13 +730,26 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             level.clone()
         };
         let tags = if own.is_empty() { tags_on(&from, &docs.tags) } else { own };
-        let hd_tags = tags_on(&from, &docs.holdowns);
+        // Its hold-down tags: its own plans', else the nearest level's under it that has some
+        // (a continuous rod tie-down runs up through the storeys over its tag).
+        let own_hd = tags_on(level, &docs.holdowns);
+        let (hd_tags, hd_carried) = if own_hd.is_empty() {
+            match hd_level.clone() {
+                Some(below) => (tags_on(&below, &docs.holdowns), Some(below)),
+                None => (Vec::new(), None),
+            }
+        } else {
+            hd_level = Some(from.clone());
+            (own_hd, None)
+        };
         let Some(mine) = by_level.get(level) else { continue };
         // Each tag's wall: the nearest of the level's walls it stands beside (within reach across
         // it, along its length).
         let mut lines: Vec<Line> = Vec::new();
         for (mark, p, sheet) in &tags {
-            let best = mine
+            // The walls beside it, nearest first; the first whose line is a shear wall's length
+            // (a stub crossing near the tag is none).
+            let mut near: Vec<(usize, f64)> = mine
                 .iter()
                 .copied()
                 .filter_map(|i| {
@@ -739,8 +758,13 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                     let off = ((*p - w.o).dot(w.n)).abs();
                     (s >= w.s0 - upf && s <= w.s1 + upf && off <= reach).then_some((i, off))
                 })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            let Some((i, _)) = best else {
+                .collect();
+            near.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let grown = near.iter().take(8).find_map(|(i, _)| {
+                let (members, a, b) = grow_line(&walls, mine, *i, gap);
+                (b - a >= min_len).then_some((*i, members, a, b))
+            });
+            let Some((i, members, a, b)) = grown else {
                 unmatched += 1;
                 continue;
             };
@@ -748,8 +772,21 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             if lines.iter().any(|l| l.walls.contains(&i)) {
                 continue;
             }
-            let (members, a, b) = grow_line(&walls, mine, i, gap);
             let Some(w) = walls.get(i) else { continue };
+            // Each end of the line butting a wall stops at that wall's face.
+            let inset = |end: Vec2| -> f64 {
+                mine.iter()
+                    .filter_map(|j| walls.get(*j))
+                    .filter(|o| (o.u.x * w.u.y - o.u.y * w.u.x).abs() > 0.97)
+                    .filter(|o| {
+                        let t = (end - o.o).dot(o.u);
+                        t >= o.s0 - o.t && t <= o.s1 + o.t && ((end - o.o).dot(o.n)).abs() <= o.t / 2.0 + k
+                    })
+                    .map(|o| o.t / 2.0)
+                    .fold(0.0, f64::max)
+            };
+            let (ia, ib) = (inset(w.at(a, 0.0)), inset(w.at(b, 0.0)));
+            let (a, b) = if b - a - ia - ib >= min_len { (a + ia, b - ib) } else { (a, b) };
             if lines.len() >= MAX_LINES {
                 break;
             }
@@ -768,33 +805,59 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         }
         // The hold-downs tagged on each line (each tag on the line nearest it).
         let mut hds: Vec<Vec<HoldDown>> = (0..lines.len()).map(|_| Vec::new()).collect();
-        for (mark, p, sheet) in &hd_tags {
-            let best = lines
+        // A hold-down is set at a shear wall's end: each tag takes the nearest line end no other
+        // tag has (two lines meeting at a corner each have their own), else the line it stands
+        // beside (across it, along its length), where it is along it.
+        let mut pairs: Vec<(usize, usize, usize, f64)> = Vec::new();
+        for (ti, (_, p, _)) in hd_tags.iter().enumerate() {
+            for (li, l) in lines.iter().enumerate() {
+                for (ei, s) in [l.a, l.b].into_iter().enumerate() {
+                    let d = (l.o + l.u * s - *p).len();
+                    if d <= reach {
+                        pairs.push((ti, li, ei, d));
+                    }
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.3.total_cmp(&b.3));
+        let mut taken_tag = vec![false; hd_tags.len()];
+        let mut taken_end: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for (ti, li, ei, _) in pairs {
+            if taken_tag.get(ti).copied().unwrap_or(true) || taken_end.contains(&(li, ei)) {
+                continue;
+            }
+            let (Some(l), Some((mark, _, sheet))) = (lines.get(li), hd_tags.get(ti)) else { continue };
+            let s = if ei == 0 { l.a } else { l.b };
+            if let Some(v) = hds.get_mut(li) {
+                v.push(HoldDown { s, mark: Some(mark.clone()), sheet: sheet.clone(), carried: hd_carried.clone() });
+            }
+            if let Some(t) = taken_tag.get_mut(ti) {
+                *t = true;
+            }
+            taken_end.insert((li, ei));
+        }
+        for (ti, (mark, p, sheet)) in hd_tags.iter().enumerate() {
+            if taken_tag.get(ti).copied().unwrap_or(true) {
+                continue;
+            }
+            let beside = lines
                 .iter()
                 .enumerate()
                 .filter_map(|(li, l)| {
                     let s = (*p - l.o).dot(l.u);
                     let off = ((*p - l.o).dot(l.n)).abs();
-                    (s >= l.a - snap && s <= l.b + snap && off <= reach).then_some((li, off, s))
+                    (s >= l.a - snap && s <= l.b + snap && off <= reach).then_some((li, s.clamp(l.a, l.b), off))
                 })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((li, _, s)) = best
-                && let (Some(l), Some(v)) = (lines.get(li), hds.get_mut(li))
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            if let Some((li, s, _)) = beside
+                && let Some(v) = hds.get_mut(li)
+                && !v.iter().any(|h| (h.s - s).abs() < snap)
             {
-                // At the line's end it stands beside, else where it is along the line.
-                let s = if (s - l.a).abs() <= snap {
-                    l.a
-                } else if (s - l.b).abs() <= snap {
-                    l.b
-                } else {
-                    s.clamp(l.a, l.b)
-                };
-                if !v.iter().any(|h| (h.s - s).abs() < 0.5 * k) {
-                    v.push(HoldDown { s, mark: Some(mark.clone()), sheet: sheet.clone() });
-                }
+                v.push(HoldDown { s, mark: Some(mark.clone()), sheet: sheet.clone(), carried: hd_carried.clone() });
             }
         }
         let mut tally = Tally::default();
+        let mut detail: Vec<Value> = Vec::new();
         for (li, l) in lines.iter().enumerate() {
             let mut hs = hds.get_mut(li).map(std::mem::take).unwrap_or_default();
             // The segment the hold-downs bound (two or more apart), else the whole line.
@@ -806,11 +869,26 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             // A segment's end with no hold-down tagged gets one by the rule.
             for end in [sa, sb] {
                 if !hs.iter().any(|h| (h.s - end).abs() < 0.5 * k) {
-                    hs.push(HoldDown { s: end, mark: None, sheet: String::new() });
+                    hs.push(HoldDown { s: end, mark: None, sheet: String::new(), carried: None });
                 }
             }
             hs.sort_by(|a, b| a.s.total_cmp(&b.s));
             lay_line(l, &hs, sa, sb, &walls, sp, r, ctx, batch, &mut tally, *zf <= ground_z + upf, k);
+            if detail.len() < MAX_DETAIL {
+                let at = |s: f64| {
+                    let p = l.o + l.u * s;
+                    json!([(p.x * 10.0).round() / 10.0, (p.y * 10.0).round() / 10.0])
+                };
+                detail.push(json!({
+                    "mark": l.mark,
+                    "sheet": l.sheet,
+                    "from": at(sa),
+                    "to": at(sb),
+                    "length_ft": ((sb - sa) / upf * 10.0).round() / 10.0,
+                    "walls": l.walls.len(),
+                    "holdowns": hs.iter().map(|h| json!({"at": at(h.s), "by": h.mark.clone().unwrap_or_else(|| "rule".into())})).collect::<Vec<_>>(),
+                }));
+            }
         }
         report.push(json!({
             "level": level,
@@ -822,9 +900,11 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             "panels_of_the_wall_type": tally.typed_panels,
             "holdowns": tally.holdowns,
             "holdowns_tagged": tally.holdowns_tagged,
+            "holdowns_carried_up": tally.holdowns_carried,
             "stud_packs": tally.packs,
             "pack_studs": tally.pack_studs,
             "sill_fasteners": tally.fasteners,
+            "lines_detail": detail,
         }));
         let carried = if from == *level { String::new() } else { format!(" (carried up from {from}: its plans tag none)") };
         batch.notes.push(format!(
@@ -853,6 +933,7 @@ struct Tally {
     typed_panels: usize,
     holdowns: usize,
     holdowns_tagged: usize,
+    holdowns_carried: usize,
     packs: usize,
     pack_studs: usize,
     fasteners: usize,
@@ -861,6 +942,13 @@ struct Tally {
 /// Two level names are one: the same, else the same digits.
 fn same_name(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim()) || same_level(a, b)
+}
+
+/// The count a text begins with in parentheses (`(2)0.162X3 1/2" NAILS` → 2).
+fn leading_count(t: &str) -> Option<u32> {
+    let rest = t.trim().strip_prefix('(')?;
+    let (n, _) = rest.split_once(')')?;
+    n.trim().parse::<u32>().ok().filter(|n| (1..=12).contains(n))
 }
 
 /// The parts of `a`..`b` none of the `covered` spans cover.
@@ -1074,6 +1162,18 @@ fn lay_line(
             Some(m) => Source::from_doc(SourceKind::Print, &format!("{}: hold-down {m}", h.sheet)),
             None => r.source("framing.shear_holdown_ends"),
         };
+        // What places a hold-down that no tag of this storey does: the rule's line end, the line
+        // carried up from the storey under it, or the rod of the hold-down tagged under it.
+        let basis = match (&h.mark, &h.carried, &inferred_from) {
+            (None, _, _) => Some(inferred_from.clone().unwrap_or_else(|| r.source_text("framing.shear_holdown_ends"))),
+            (Some(m), Some(below), _) => Some(format!(
+                "{}: hold-down {m} is tagged on {below} ({}); its continuous rod runs up through this storey over it",
+                r.text("framing.shear_stack_rule"),
+                h.sheet
+            )),
+            (Some(_), None, Some(b)) => Some(b.clone()),
+            (Some(_), None, None) => None,
+        };
         let left = plies / 2;
         let mut pack_idx = Vec::new();
         for i in 0..plies {
@@ -1084,8 +1184,8 @@ fn lay_line(
             pc.size = lumber.clone();
             pc.length_ft = (z1 - z0) / upf;
             pc = pc.with("shear_wall", l.mark.clone(), sched_src("")).computed("pack", format!("({plies}) {lumber} at the hold-down"));
-            if h.mark.is_none() || inferred_from.is_some() {
-                pc.inferred = Some(inferred_from.clone().unwrap_or_else(|| r.source_text("framing.shear_holdown_ends")));
+            if let Some(b) = &basis {
+                pc.inferred = Some(b.clone());
             }
             pc.blocks.push(Block::new(w.at(x - ply / 2.0, 0.0), w.at(x + ply / 2.0, 0.0), depth_in * k, z0, z1));
             pack_idx.push(batch.push(pc));
@@ -1094,11 +1194,14 @@ fn lay_line(
         tally.packs += 1;
         let a = anchor(&h.mark).or_else(|| anchor(&row.and_then(|r| r.holdown.clone())));
         let item = match (a, row.and_then(|r| r.holdown.clone())) {
+            // A storey over its anchor: the rod run through it, not the anchor again.
+            (Some(a), _) if h.carried.is_some() => format!("{} over hold-down {}", r.text("framing.shear_holdown_item"), a.mark),
             (Some(a), _) => format!("hold-down {}: {}", a.mark, if a.product.is_empty() { a.text.clone() } else { a.product.clone() }),
             (None, Some(hd)) => format!("hold-down {hd}"),
             (None, None) => r.text("framing.shear_holdown_item"),
         };
         let item_src = match a {
+            Some(_) if h.carried.is_some() => r.source("framing.shear_holdown_item"),
             Some(_) => Source::from_doc(SourceKind::Schedule, &format!("{}: {}", docs.anchor_source, a.map(|a| a.text.as_str()).unwrap_or_default())),
             None if row.and_then(|r| r.holdown.as_ref()).is_some() => sched_src("hold-down"),
             None => r.source("framing.shear_holdown_item"),
@@ -1114,8 +1217,8 @@ fn lay_line(
         if let Some(a) = a {
             hd = hd.with("anchor", a.text.clone(), Source::from_doc(SourceKind::Schedule, &docs.anchor_source));
         }
-        if h.mark.is_none() || inferred_from.is_some() {
-            hd.inferred = Some(inferred_from.clone().unwrap_or_else(|| r.source_text("framing.shear_holdown_ends")));
+        if let Some(b) = &basis {
+            hd.inferred = Some(b.clone());
         }
         let rod = r.num("framing.shear_rod_in", 1.0) * k;
         hd.blocks.push(Block::new(w.at(c - rod / 2.0, 0.0), w.at(c + rod / 2.0, 0.0), rod, w.zf, w.zt));
@@ -1124,8 +1227,11 @@ fn lay_line(
             batch.link(hi, pi);
         }
         tally.holdowns += 1;
-        if h.mark.is_some() {
+        if h.mark.is_some() && h.carried.is_none() {
             tally.holdowns_tagged += 1;
+        }
+        if h.carried.is_some() {
+            tally.holdowns_carried += 1;
         }
     }
     // ── Sill plate fasteners ──
@@ -1155,6 +1261,8 @@ fn lay_line(
         let mut pc =
             Piece::new("framing", if is_anchor { "anchor" } else { "sill_fastener" }, sill.clone(), &w.level, sched_src("sill plate fastener"));
         pc.host = Some(w.handle);
+        // `(2)0.162X3 1/2" NAILS`: two at each spot.
+        pc.qty = f64::from(leading_count(&sill).unwrap_or(1));
         pc = pc.with("shear_wall", l.mark.clone(), sched_src("")).with("spacing_in", num_text(spacing), sched_src("sill plate fastener spacing"));
         if let Some(b) = &inferred_from {
             pc.inferred = Some(b.clone());
@@ -1296,6 +1404,7 @@ mod tests {
         // The schedule gives no thickness: the general note's panel.
         assert_eq!(l3.thickness_in, None);
         assert_eq!(docs.panel.as_ref().map(|p| p.0), Some(0.5));
+        assert_eq!((leading_count("(2)0.162X3 1/2\" NAILS"), leading_count("1/2\" ANCHOR BOLT")), (Some(2), None));
     }
 
     /// A wall element as `model.build` makes it: a box along `a`-`b`, 6 3/4" thick, of type P9.
@@ -1412,6 +1521,15 @@ mod tests {
             "{l2}"
         );
         assert_eq!(l2["sill_fasteners"].as_u64(), Some(0));
+        // Its hold-downs over the tagged ones below are their rods carried up, inferred.
+        assert_eq!((l2["holdowns_tagged"].as_u64(), l2["holdowns_carried_up"].as_u64()), (Some(0), Some(2)), "{l2}");
+        let hds2 = pieces(&d, "holdown", "Level 2");
+        assert_eq!(hds2.iter().filter(|e| made(e, super::super::super::provenance::STATUS_TAG) == "inferred").count(), 4);
+        assert!(
+            hds2.iter().any(|e| made(e, "type").contains("over hold-down Q-3")),
+            "{:?}",
+            hds2.iter().map(|e| made(e, "type")).collect::<Vec<_>>()
+        );
         // The cross wall is no shear wall.
         assert!(pieces(&d, "sheathing", "Level 1").iter().all(|e| prop(e, "shear_wall").is_some()));
     }
@@ -1426,31 +1544,5 @@ mod tests {
         assert_eq!(Docs::of(&sp), docs);
         Docs::default().store(&mut sp);
         assert!(Docs::of(&sp).is_empty() && sp.trades.get("shear").is_none());
-    }
-}
-
-#[cfg(test)]
-mod probe_local {
-    use super::*;
-    #[test]
-    fn probe_dump() {
-        let Ok(s) = std::fs::read_to_string("/tmp/builder/work/q6790/s101.json") else { return };
-        let v: Vec<Value> = serde_json::from_str(&s).unwrap();
-        let texts: Vec<TextItem> = v
-            .iter()
-            .map(|t| TextItem {
-                value: t["v"].as_str().unwrap().into(),
-                at: Vec2::new(t["x"].as_f64().unwrap(), t["y"].as_f64().unwrap()),
-                height: t["h"].as_f64().unwrap(),
-                rotation: t["r"].as_f64().unwrap(),
-            })
-            .collect();
-        let r = Rules::default();
-        let (docs, boxes) = read_sheets(&[("S101".into(), texts.clone())], &r);
-        eprintln!("{}", serde_json::to_string_pretty(&docs).unwrap());
-        eprintln!("{boxes:?}");
-        let b: Vec<(Vec2, Vec2)> = boxes.iter().map(|x| (x.1, x.2)).collect();
-        let m = plan_marks(&texts, &docs, &b);
-        eprintln!("marks {} {:?}", m.len(), m.iter().take(5).collect::<Vec<_>>());
     }
 }

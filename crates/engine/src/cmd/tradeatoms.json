@@ -111,6 +111,8 @@
     "shear_tag_reach_source": "drafting convention: a shear wall's tag (and a hold-down's) is set beside its wall, within a few feet",
     "shear_line_gap_ft": 1,
     "shear_line_gap_source": "trade practice: a shear wall line runs on through its wall pieces end to end (pieces split at a crossing wall); a gap wider than a foot (a corridor, an opening) ends it",
+    "shear_min_ft": 2.5,
+    "shear_min_source": "SDPWS 4.3.4: a wood shear wall segment is at most 3.5 times as tall as it is long; a wall line shorter than 2'-6\" (a stub crossing near a tag) is no shear wall",
     "shear_holdown_snap_ft": 3,
     "shear_holdown_snap_source": "drafting convention: a hold-down's tag is set beside the end of the shear wall it holds",
     "shear_panel_in": 0.5,

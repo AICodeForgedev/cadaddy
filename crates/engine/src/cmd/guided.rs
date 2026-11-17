@@ -32716,22 +32716,30 @@ fn shear_documents_step(
     // What each structural plan gave (for the job's log).
     let mut read_on: Vec<String> = Vec::new();
     if docs.schedule.is_some() || !docs.anchors.is_empty() {
-        for (x, i) in &plans {
-            let Some(texts) = sheet_texts.get(*i) else { continue };
-            if !x.builds() {
-                read_on.push(format!("{} {} (level {:?}: not a building level's plan)", x.number, x.kind, x.level));
+        // Each sheet once, its marks put on every building level its views are of (a view the
+        // set misreads, such as a part of the plan taken for an enlarged view of no level, still
+        // lies on the sheet's plan: the placer says where).
+        for (i, texts) in sheet_texts.iter().enumerate() {
+            let views: Vec<&super::printmep::SheetRef> = plans.iter().filter(|p| p.1 == i).map(|p| &p.0).collect();
+            let Some(first) = views.first() else { continue };
+            let mut codes: Vec<String> = Vec::new();
+            for x in views.iter().filter(|x| x.builds()) {
+                for l in std::iter::once(&x.level).chain(&x.levels) {
+                    if super::printmep::building_level(l) && !codes.iter().any(|c| c.eq_ignore_ascii_case(l)) {
+                        codes.push(l.clone());
+                    }
+                }
+            }
+            if codes.is_empty() {
+                read_on.push(format!("{} {} (level {:?}: not a building level's plan)", first.number, first.kind, first.level));
                 continue;
             }
             let (mut found, mut in_view, mut put) = (0usize, 0usize, 0usize);
-            let mine: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)> = boxes.iter().filter(|b| b.0 == x.number).map(|b| (b.1, b.2)).collect();
-            let [x0, y0, x1, y1] = x.view.unwrap_or(x.rect);
-            let inside = |p: cadaddy_geom::Vec2| p.x >= x0.min(x1) && p.x <= x0.max(x1) && p.y >= y0.min(y1) && p.y <= y0.max(y1);
-            let mut codes = vec![x.level.clone()];
-            for l in &x.levels {
-                if !codes.iter().any(|c| c.eq_ignore_ascii_case(l)) {
-                    codes.push(l.clone());
-                }
-            }
+            let mine: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)> = boxes.iter().filter(|b| b.0 == first.number).map(|b| (b.1, b.2)).collect();
+            let rects: Vec<[f64; 4]> = views.iter().map(|x| x.view.unwrap_or(x.rect)).collect();
+            let inside = |p: cadaddy_geom::Vec2| {
+                rects.iter().any(|[x0, y0, x1, y1]| p.x >= x0.min(*x1) && p.x <= x0.max(*x1) && p.y >= y0.min(*y1) && p.y <= y0.max(*y1))
+            };
             for (mark, holdown, at) in shear::plan_marks(texts, &docs, &mine) {
                 found += 1;
                 if !inside(at) {
@@ -32753,7 +32761,7 @@ fn shear_documents_step(
                         off_plan += 1;
                         continue;
                     };
-                    let tag = shear::Tag { level: lv.name.clone(), mark: mark.clone(), at: on, sheet: x.number.clone() };
+                    let tag = shear::Tag { level: lv.name.clone(), mark: mark.clone(), at: on, sheet: first.number.clone() };
                     let list = if holdown { &mut docs.holdowns } else { &mut docs.tags };
                     if !list.iter().any(|o| o.level == tag.level && o.mark == tag.mark && (o.at[0] - on[0]).hypot(o.at[1] - on[1]) < 1.0) {
                         list.push(tag);
@@ -32761,7 +32769,7 @@ fn shear_documents_step(
                     }
                 }
             }
-            read_on.push(format!("{} {} on {}: {found} marks, {in_view} in its view, {put} placed", x.number, x.kind, codes.join("/")));
+            read_on.push(format!("{} {} on {}: {found} marks, {in_view} in its views, {put} placed", first.number, first.kind, codes.join("/")));
         }
     }
     let per_level = |list: &[shear::Tag]| -> String {
