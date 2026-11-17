@@ -8101,26 +8101,42 @@ impl SprinklersSaid {
 }
 
 /// Whether the documents require sprinklers (Q6739): the code-analysis sheet's word for it (the
-/// general sheets', else the architectural ones'), else a sprinkler section among the job's
-/// specifications.
+/// general sheets', else the architectural ones': the first that gives a construction type, as
+/// [`code_sheet`]), else a sprinkler section among the job's specifications; and a deferred-
+/// submittal note naming the sprinklers on any of the sheets read for it.
 fn sprinklers_said(job: &GuidedJob) -> SprinklersSaid {
-    if let Some((number, words)) = code_sheet(job) {
-        match super::valueeng::sprinklered(&words) {
-            Some((false, text, _)) => return SprinklersSaid::NotSprinklered { by: format!("{number}: {text}") },
-            Some((true, text, standard)) => {
-                let by = match standard.filter(|st| !text.to_ascii_uppercase().contains(st.as_str())) {
-                    Some(st) => format!("{number}: {text} ({st})"),
-                    None => format!("{number}: {text}"),
-                };
-                let deferred = super::printfp::deferred_note(&words).map(|d| format!("{number}: {d}"));
-                return SprinklersSaid::Required { by, deferred };
+    let mut code: Option<(String, Option<(bool, String, Option<String>)>)> = None;
+    let mut deferred: Option<String> = None;
+    for disc in ["G", "A"] {
+        for (number, sub) in non_plan_pages(job, disc) {
+            let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+            if deferred.is_none() {
+                deferred = super::printfp::deferred_note(&texts).map(|d| format!("{number}: {d}"));
             }
-            None => {}
+            if code.is_none() {
+                let words = super::valueeng::reading_order(texts);
+                if super::valueeng::construction_type(&words).is_some() {
+                    code = Some((number, super::valueeng::sprinklered(&words)));
+                }
+            }
+        }
+        if code.is_some() {
+            break;
         }
     }
-    match super::printfp::spec_names_sprinklers(&job_specs(job)) {
-        Some(section) => SprinklersSaid::Required { by: format!("specification section {section}"), deferred: None },
-        None => SprinklersSaid::Unknown,
+    match code {
+        Some((number, Some((false, text, _)))) => SprinklersSaid::NotSprinklered { by: format!("{number}: {text}") },
+        Some((number, Some((true, text, standard)))) => {
+            let by = match standard.filter(|st| !text.to_ascii_uppercase().contains(st.as_str())) {
+                Some(st) => format!("{number}: {text} ({st})"),
+                None => format!("{number}: {text}"),
+            };
+            SprinklersSaid::Required { by, deferred }
+        }
+        _ => match super::printfp::spec_names_sprinklers(&job_specs(job)) {
+            Some(section) => SprinklersSaid::Required { by: format!("specification section {section}"), deferred },
+            None => SprinklersSaid::Unknown,
+        },
     }
 }
 

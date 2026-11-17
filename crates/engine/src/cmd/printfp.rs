@@ -48,7 +48,7 @@ const MAX_SEGS: usize = 400_000;
 const MAX_SET_ITEMS: usize = 200_000;
 /// Most grid cells one bar is entered in.
 const MAX_CELLS_PER_BAR: usize = 4_000;
-/// Most code-sheet texts looked through for a deferred-submittal note (hostile input).
+/// Most texts of a sheet looked through for a deferred-submittal note (hostile input).
 const MAX_NOTE_TEXTS: usize = 20_000;
 /// The fewest points a polygon has to be read as a circle.
 const CIRCLE_POINTS: usize = 8;
@@ -129,6 +129,7 @@ struct Pages {
     view_reach_ft: f64,
     project_levels_up: usize,
     max_offered: usize,
+    deferred_list_lines: f64,
     source: String,
 }
 
@@ -1582,25 +1583,42 @@ pub(crate) fn spec_names_sprinklers(paths: &[String]) -> Option<String> {
     None
 }
 
-/// The code sheet's note that the sprinklers are a deferred submittal (`FIRE SPRINKLER: DEFERRED
-/// SUBMITTAL`): a text naming a deferral (rule data `fp.deferred_words`) with fire protection
-/// words (`fp.page_words`) in it or in the text before or after it (`texts` in reading order).
-pub(crate) fn deferred_note(texts: &[String]) -> Option<String> {
+/// A general sheet's note that the sprinklers are a deferred submittal: a text naming a deferral
+/// (rule data `fp.deferred_words`) that names fire protection itself (`fp.page_words`: `FIRE
+/// SPRINKLER SYSTEM: DEFERRED SUBMITTAL`), or with such a text on its line or the lines beside
+/// it, or a deferred-submittals heading whose list below it, flush with it, names one (`DEFERRED
+/// SUBMITTALS:` … `1. SPRINKLER SYSTEM`, within `pages.deferred_list_lines` lines).
+pub(crate) fn deferred_note(texts: &[cadaddy_mepfix::sheet_facts::TextItem]) -> Option<String> {
     let deferred = cadaddy_mepfix::wordrules::words("fp.deferred_words");
     let fp = cadaddy_mepfix::wordrules::words("fp.page_words");
     let up = |t: &str| t.to_ascii_uppercase().split_whitespace().collect::<Vec<_>>().join(" ");
     let names_fp = |t: &str| fp.iter().any(|w| up(t).contains(w));
-    for (i, t) in texts.iter().enumerate().take(MAX_NOTE_TEXTS) {
-        if !deferred.iter().any(|w| up(t).contains(w)) {
-            continue;
+    let clip = |t: String| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect::<String>();
+    let texts = texts.get(..texts.len().min(MAX_NOTE_TEXTS)).unwrap_or_default();
+    let lines = rules().pages.deferred_list_lines;
+    for t in texts.iter().filter(|t| deferred.iter().any(|w| up(&t.value).contains(w))) {
+        if names_fp(&t.value) {
+            return Some(clip(t.value.clone()));
         }
-        let near: Vec<&String> = texts.get(i.saturating_sub(1)..texts.len().min(i + 2)).unwrap_or_default().iter().collect();
-        if names_fp(t) {
-            return Some(t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect());
-        }
-        if near.iter().any(|n| names_fp(n)) {
-            let joined = near.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(" ");
-            return Some(joined.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect());
+        let h = if t.height.is_finite() && t.height > 0.0 { t.height } else { continue };
+        let width = 0.6 * h * t.value.chars().count() as f64;
+        // On its line or the lines beside it, near it.
+        let beside = texts
+            .iter()
+            .filter(|o| (o.at.y - t.at.y).abs() <= 1.6 * h && o.at.x >= t.at.x - 2.0 * width - 4.0 * h && o.at.x <= t.at.x + 2.0 * width + 4.0 * h)
+            .filter(|o| names_fp(&o.value))
+            .min_by(|a, b| a.at.dist(t.at).total_cmp(&b.at.dist(t.at)));
+        // Its list below it, flush with it.
+        let listed = || {
+            texts
+                .iter()
+                .filter(|o| (o.at.x - t.at.x).abs() <= 2.0 * h && o.at.y < t.at.y && o.at.y >= t.at.y - lines * h)
+                .filter(|o| names_fp(&o.value))
+                .max_by(|a, b| a.at.y.total_cmp(&b.at.y))
+        };
+        if let Some(o) = beside.or_else(listed) {
+            let (first, second) = if o.at.y > t.at.y + 0.5 * h || (o.at.y >= t.at.y - 0.5 * h && o.at.x < t.at.x) { (o, t) } else { (t, o) };
+            return Some(clip(format!("{} {}", first.value, second.value)));
         }
     }
     None
@@ -2110,21 +2128,33 @@ mod tests {
     }
 
     #[test]
-    fn the_code_sheets_deferred_note_is_read_beside_its_sprinkler_words() {
-        let v = |x: &[&str]| x.iter().map(|s| (*s).to_string()).collect::<Vec<String>>();
+    fn a_general_sheets_deferred_note_is_read_beside_its_sprinkler_words_or_from_its_list() {
+        let t = |v: &str, x: f64, y: f64| cadaddy_mepfix::sheet_facts::TextItem { value: v.into(), at: Vec2::new(x, y), height: 0.1, rotation: 0.0 };
         assert_eq!(
-            deferred_note(&v(&["CODE SUMMARY", "FIRE SPRINKLER SYSTEM: DEFERRED SUBMITTAL"])).as_deref(),
+            deferred_note(&[t("CODE SUMMARY", 1.0, 5.0), t("FIRE SPRINKLER SYSTEM: DEFERRED SUBMITTAL", 1.0, 4.8)]).as_deref(),
             Some("FIRE SPRINKLER SYSTEM: DEFERRED SUBMITTAL")
         );
         assert_eq!(
-            deferred_note(&v(&["AUTOMATIC SPRINKLER SYSTEM", "DEFERRED SUBMITTAL"])).as_deref(),
-            Some("AUTOMATIC SPRINKLER SYSTEM DEFERRED SUBMITTAL")
+            deferred_note(&[t("AUTOMATIC SPRINKLER SYSTEM:", 1.0, 4.8), t("DEFERRED SUBMITTAL", 3.0, 4.8)]).as_deref(),
+            Some("AUTOMATIC SPRINKLER SYSTEM: DEFERRED SUBMITTAL")
         );
-        assert_eq!(
-            deferred_note(&v(&["STOREFRONT GLAZING: DEFERRED SUBMITTAL", "OCCUPANCY R-1", "CONSTRUCTION TYPE V-A"])),
-            None,
-            "another system's deferral"
-        );
+        // A heading, its paragraph, then the list; another column's sprinkler words are not its.
+        let list = [
+            t("DEFERRED SUBMITTALS:", 1.0, 8.0),
+            t("DOCUMENTS FOR DEFERRED SUBMITTAL ITEMS LISTED BELOW SHALL BE", 1.0, 7.7),
+            t("SUBMITTED FOR REVIEW.", 1.0, 7.5),
+            t("1. SPRINKLER SYSTEM", 1.0, 7.1),
+            t("2. FIRE ALARM SYSTEM", 1.0, 6.9),
+            t("SPRINKLER HEAD", 9.0, 7.9),
+        ];
+        assert_eq!(deferred_note(&list).as_deref(), Some("DEFERRED SUBMITTALS: 1. SPRINKLER SYSTEM"));
+        let other = [
+            t("DEFERRED SUBMITTALS:", 1.0, 8.0),
+            t("1. STOREFRONT GLAZING", 1.0, 7.7),
+            t("SPRINKLER HEAD", 9.0, 7.9),
+            t("SPRINKLER RISER", 1.0, 2.0),
+        ];
+        assert_eq!(deferred_note(&other), None, "another system's deferral; sprinkler words far off");
     }
 
     #[test]
