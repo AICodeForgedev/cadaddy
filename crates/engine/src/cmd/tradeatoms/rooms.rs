@@ -15,7 +15,7 @@ fn perimeter(poly: &[Vec2]) -> f64 {
 }
 
 /// A thin plate over a polygon at `z` (`t` thick, up).
-fn plate(poly: &[Vec2], z: f64, t: f64) -> Mesh {
+pub(super) fn plate(poly: &[Vec2], z: f64, t: f64) -> Mesh {
     let mut m = super::super::wallgen::empty_mesh();
     let n = poly.len();
     if n < 3 || t.is_nan() || t <= 0.0 {
@@ -38,7 +38,7 @@ fn plate(poly: &[Vec2], z: f64, t: f64) -> Mesh {
 }
 
 /// A marker box at a point (an accessory, a bag of screws): `s` across, from `z` up `h`.
-fn marker(c: Vec2, s: f64, z: f64, h: f64) -> Block {
+pub(super) fn marker(c: Vec2, s: f64, z: f64, h: f64) -> Block {
     Block::new(c - Vec2::new(s / 2.0, 0.0), c + Vec2::new(s / 2.0, 0.0), s, z, z + h)
 }
 
@@ -160,6 +160,7 @@ fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// Each built ceiling as its boards (gypsum) or tiles and grid.
 #[allow(clippy::too_many_arguments)]
 fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, want: &dyn Fn(&str) -> bool, upf: f64, k: f64) {
+    let mut boards: Vec<super::ceilboard::BoardCeiling> = Vec::new();
     for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("ceiling")).take(MAX_ROOMS) {
         let EntityKind::Mesh(m) = &e.kind else { continue };
         let level = super::super::bspec::made_level(e).unwrap_or_default();
@@ -255,41 +256,26 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             }
         };
         if want("drywall") {
-            let lengths = r.nums("drywall.sheet_lengths_ft");
-            let sl = lengths.iter().copied().fold(8.0f64, f64::max);
-            let sw = r.num("drywall.sheet_width_ft", 4.0);
-            let mut sheets_n = 0usize;
-            for (li, (material, th, src)) in layers.iter().enumerate() {
-                let ty = super::walls::board_type(r, material);
-                let zl = z - th / 12.0 * upf * (li as f64 + 1.0);
-                // One layout over the whole ceiling: its faces (a triangulated panel) are one
-                // surface, never each its own.
-                sheets_n += ceiling_sheets(&polys, material, &ty, *th, src, &level, &room, e.handle, zl, sw, sl, upf, li + 1, r, batch);
-            }
-            // Its face's tape, compound and screws (the joints its layout makes: 4' and the
-            // sheet length apart).
-            let joints = area / sw + area / sl;
-            let mut tp = Piece::new("drywall", "tape", r.text("drywall.tape_item"), &level, r.source("drywall.tape_item"));
-            tp.host = Some(e.handle);
-            tp.room = room.clone();
-            tp.length_ft = joints + per;
-            tp = tp.computed("at", "the ceiling sheets' joints and its edges");
-            tp.blocks.push(marker(c0, 1.0 * k, z - 3.0 * k, 1.0 * k));
-            batch.push(tp);
-            let mut mud = Piece::new("drywall", "compound", r.text("drywall.compound_item"), &level, r.source("drywall.compound_lb_per_sf"));
-            mud.host = Some(e.handle);
-            mud.room = room.clone();
-            mud.weight_lb = area * r.num("drywall.compound_lb_per_sf", 0.14);
-            mud.extra.push(("finished_sf", num_text(area), Source::computed()));
-            mud.blocks.push(marker(c0 + Vec2::new(3.0 * k, 0.0), 1.0 * k, z - 3.0 * k, 1.0 * k));
-            batch.push(mud);
-            let mut sc = Piece::new("drywall", "screws", r.text("drywall.screw_item"), &level, r.source("drywall.screws_per_sf"));
-            sc.host = Some(e.handle);
-            sc.room = room.clone();
-            sc.qty = (area * layers.len() as f64 * r.num("drywall.screws_per_sf", 1.0)).round().max(1.0);
-            sc.blocks.push(marker(c0 - Vec2::new(3.0 * k, 0.0), 1.0 * k, z - 3.0 * k, 1.0 * k));
-            batch.push(sc);
-            let _ = sheets_n;
+            // Boarded once every ceiling is known: the ceilings of one plane share one layout.
+            let channel_words = r.words("drywall.ceiling_channel_words");
+            let channel = ct.is_some_and(|t| {
+                t.layers.iter().any(|l| {
+                    let m = l.material.to_ascii_uppercase();
+                    l.category.eq_ignore_ascii_case("furring") || channel_words.iter().any(|w| m.contains(w.as_str()))
+                })
+            });
+            boards.push(super::ceilboard::BoardCeiling {
+                host: e.handle,
+                level: level.clone(),
+                room: room.clone(),
+                z,
+                polys: polys.clone(),
+                area,
+                per,
+                c0,
+                layers: layers.clone(),
+                channel,
+            });
         }
         if want("finishes") && !room.is_empty() {
             let coats = r.num("finishes.paint_coats", 2.0).clamp(0.0, 6.0).round() as usize;
@@ -305,6 +291,7 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             }
         }
     }
+    super::ceilboard::board(d, &boards, r, batch, upf, k);
 }
 
 /// A board layer of a ceiling build-up.
@@ -398,66 +385,6 @@ pub(super) fn rated_membrane<'a>(
         if n == 1 { "" } else { "s" }
     ));
     Some((t, text))
-}
-
-/// A ceiling's sheets laid over all its faces at once (one grid from the corner of their
-/// extents, each sheet where it lands, its area what it covers of them, a sheet at an edge or
-/// round a corner cut): the count is the sheets bought. How many.
-#[allow(clippy::too_many_arguments)]
-fn ceiling_sheets(
-    polys: &[Vec<Vec2>],
-    material: &str,
-    ty: &str,
-    th: f64,
-    src: &Source,
-    level: &str,
-    room: &str,
-    host: Handle,
-    z: f64,
-    sw: f64,
-    sl: f64,
-    upf: f64,
-    layer: usize,
-    r: &Rules,
-    batch: &mut Batch,
-) -> usize {
-    let b = cadaddy_geom::Bounds2::from_points(polys.iter().flatten().copied());
-    if b.is_empty() || !(sw > 0.0 && sl > 0.0 && upf > 0.0) {
-        return 0;
-    }
-    let (lo, hi) = (b.min, b.max);
-    let long_x = hi.x - lo.x >= hi.y - lo.y;
-    let (dx, dy) = if long_x { (sl * upf, sw * upf) } else { (sw * upf, sl * upf) };
-    let mut n = 0usize;
-    let mut y = lo.y;
-    while y < hi.y - 1e-6 && n < 20_000 {
-        let mut x = lo.x;
-        while x < hi.x - 1e-6 && n < 20_000 {
-            let (a, c) = (Vec2::new(x, y), Vec2::new((x + dx).min(hi.x), (y + dy).min(hi.y)));
-            // Faces drawn twice cover the sheet once.
-            let land = polys.iter().map(|poly| cadaddy_geom::shoelace(&super::floors::clip_box(poly, a, c)).abs()).sum::<f64>().min(dx * dy);
-            if land > 0.01 * upf * upf {
-                let mut p = Piece::new("drywall", "sheet", format!("{material}, {}x{}", num_text(sw), num_text(sl)), level, src.clone());
-                p.host = Some(host);
-                p.room = room.to_string();
-                p.ty = ty.to_string();
-                p.size = inches_text(th);
-                p.area_sf = land / (upf * upf);
-                p = p
-                    .with("sheet_ft", format!("{}x{}", num_text(sw), num_text(sl)), r.source("drywall.sheet_lengths_ft"))
-                    .computed("cut", if land < dx * dy * 0.999 { "true" } else { "false" })
-                    .computed("face", "ceiling")
-                    .computed("layer", layer.to_string());
-                let cy = (a.y + c.y) / 2.0;
-                p.blocks.push(Block::new(Vec2::new(a.x, cy), Vec2::new(c.x, cy), c.y - a.y, z, z + th / 12.0 * upf));
-                batch.push(p);
-                n += 1;
-            }
-            x += dx;
-        }
-        y += dy;
-    }
-    n
 }
 
 /// The rooms of unit types (guest rooms): the room elements whose number a unit instance has.

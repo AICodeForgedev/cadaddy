@@ -54,6 +54,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{Result, Session};
 
+mod ceilboard;
 mod docs;
 mod floors;
 pub(crate) mod headers;
