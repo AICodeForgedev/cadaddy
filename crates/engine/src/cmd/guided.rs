@@ -15077,6 +15077,8 @@ fn plan_symbols(
             }
         }
         let mut pieces: Vec<(super::unitmarks::Piece, u64)> = Vec::new();
+        // Its rings (a circle, or a round outline of short sides), for the library's forms (Q6707).
+        let mut rings: Vec<(cadaddy_geom::Vec2, f64, u64)> = Vec::new();
         for e in sub.model.iter() {
             if pieces.len() >= MAX_SYMBOL_PIECES {
                 break;
@@ -15089,9 +15091,21 @@ fn plan_symbols(
                     }
                     for part in super::modify::explode_kind(&sub, e).unwrap_or_default().iter().take(MAX_TEMPLATE_PARTS) {
                         super::unitmarks::pieces(&part.kind, &mut mine);
+                        if let Some((c, r)) = super::symtable::ring_of(&part.kind)
+                            && rings.len() < MAX_SYMBOL_PIECES
+                        {
+                            rings.push((c, r, e.handle.0));
+                        }
                     }
                 }
-                k => super::unitmarks::pieces(k, &mut mine),
+                k => {
+                    super::unitmarks::pieces(k, &mut mine);
+                    if let Some((c, r)) = super::symtable::ring_of(k)
+                        && rings.len() < MAX_SYMBOL_PIECES
+                    {
+                        rings.push((c, r, e.handle.0));
+                    }
+                }
             }
             pieces.extend(mine.into_iter().map(|p| (p, e.handle.0)));
         }
@@ -15103,7 +15117,7 @@ fn plan_symbols(
             lettering_h: heights.get(heights.len() / 2).copied(),
             width: sh.rect[2] - sh.rect[0],
         };
-        let scene = super::symtable::SheetScene { pieces, texts, area, exclude, units, sheet_numbers: sheet_numbers.clone() };
+        let scene = super::symtable::SheetScene { pieces, rings, texts, area, exclude, units, sheet_numbers: sheet_numbers.clone() };
         let found = super::symtable::search(&table, &scene);
         out.uncued += found.uncued;
         let counts = out.report.by_sheet.entry(number.clone()).or_default();
@@ -15137,7 +15151,8 @@ fn plan_symbols(
                 continue;
             }
             read.entry(key.clone()).or_default().push(at);
-            // Its circuit: the nearest circuit label by it no other copy took.
+            // Its circuit: the nearest circuit label by it no other copy took (`A-22`, `P1-22`), or
+            // a panel's letter printed over its circuit's number (`A` over `22`, Q6707).
             let circuit = scene
                 .texts
                 .iter()
@@ -15146,14 +15161,21 @@ fn plan_symbols(
                     !circuits_taken.contains(i)
                         && !e.low_voltage
                         && t.at.dist(hit.at) <= 3.0 * reach.max(t.height)
-                        && cadaddy_mepfix::sheet_facts::is_circuit_label(&t.value)
+                        && circuit_text(&t.value, &sheet_numbers)
                         && !sheet_numbers.contains(&t.value.trim().to_ascii_uppercase())
                 })
                 .min_by(|a, b| a.1.at.dist(hit.at).total_cmp(&b.1.at.dist(hit.at)));
-            let circuit = circuit.map(|(i, t)| {
-                circuits_taken.insert(i);
-                t.value.trim().to_string()
-            });
+            let circuit = match circuit {
+                Some((i, t)) => {
+                    circuits_taken.insert(i);
+                    Some(t.value.trim().to_string())
+                }
+                None if !e.low_voltage => stacked_circuit(&scene.texts, hit.at, 3.0 * reach, &circuits_taken, &sheet_numbers).map(|(i, j, c)| {
+                    circuits_taken.extend([i, j]);
+                    c
+                }),
+                None => None,
+            };
             let level = job.level_at(at).map_or_else(|| sh.level.clone(), |r| r.level.clone());
             let drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
             let derived = (e.status() == "derived").then(|| {
@@ -15285,6 +15307,57 @@ fn plan_symbols(
     }
     Ok(out)
 }
+
+/// A circuit printed stacked by a symbol (Q6707): its panel's name (`A`, `LP1`) over its circuit's
+/// number (`22`), the number under the name within two lettering heights and about centred on it,
+/// the name's middle within `reach` of `at`, neither taken by another copy. The two texts and the
+/// circuit as a label (`A-22`).
+fn stacked_circuit(
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    at: cadaddy_geom::Vec2,
+    reach: f64,
+    taken: &BTreeSet<usize>,
+    sheet_numbers: &BTreeSet<String>,
+) -> Option<(usize, usize, String)> {
+    let panel = |v: &str| {
+        let v = v.trim();
+        (1..=4).contains(&v.len())
+            && v.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && v.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && !sheet_numbers.contains(v)
+    };
+    let number = |v: &str| {
+        let v = v.trim();
+        (1..=3).contains(&v.len()) && !v.starts_with('0') && v.chars().all(|c| c.is_ascii_digit())
+    };
+    let mid = |t: &cadaddy_mepfix::sheet_facts::TextItem| {
+        t.at + cadaddy_geom::Vec2::new(0.3 * t.height * t.value.trim().chars().count() as f64, 0.5 * t.height)
+    };
+    let mut best: Option<(f64, usize, usize, String)> = None;
+    for (i, p) in texts.iter().enumerate().take(MAX_STACKED_TEXTS) {
+        let h = p.height;
+        if taken.contains(&i) || !(h.is_finite() && h > 0.0) || p.rotation.abs() > 1e-3 || !panel(&p.value) || mid(p).dist(at) > reach.max(h) {
+            continue;
+        }
+        for (j, n) in texts.iter().enumerate().take(MAX_STACKED_TEXTS) {
+            if j == i || taken.contains(&j) || n.rotation.abs() > 1e-3 || !number(&n.value) {
+                continue;
+            }
+            let (a, b) = (mid(p), mid(n));
+            let below = a.y - b.y;
+            if below > 0.5 * h && below <= 2.0 * h && (a.x - b.x).abs() <= 1.0 * h {
+                let d = a.dist(at);
+                if best.as_ref().is_none_or(|x| d < x.0) {
+                    best = Some((d, i, j, format!("{}-{}", p.value.trim(), n.value.trim())));
+                }
+            }
+        }
+    }
+    best.map(|(_, i, j, c)| (i, j, c))
+}
+
+/// Texts of a sheet looked through for a stacked circuit, at most.
+const MAX_STACKED_TEXTS: usize = 50_000;
 
 /// The legends' description lines that carry on a note from the line over them (a note no
 /// device is: `LOWER CASE LETTERING INDICATES ... (I.E. CONNECT LIGHT` over `FIXTURE TO SWITCH

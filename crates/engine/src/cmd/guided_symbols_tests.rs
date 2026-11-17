@@ -706,3 +706,126 @@ fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view()
     // Numbered as landscape sheets: no plan is searched.
     assert!(run(false, "LOW VOLTAGE LEGEND AND NOTES").added.is_empty());
 }
+
+// ─── Q6707: receptacles by their form, whatever their bars' length ───────────
+
+impl Set {
+    /// A ring of `n` short sides (a print's circle), closed or open with its end on its start.
+    fn ring_outline(&mut self, c: [f64; 2], r: f64, n: usize, closed: bool) {
+        let pts: Vec<[f64; 2]> = (0..=n)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                [c[0] + r * a.cos(), c[1] + r * a.sin()]
+            })
+            .take(if closed { n } else { n + 1 })
+            .collect();
+        self.s.execute("pline", &json!({"vertices": pts, "closed": closed})).unwrap();
+    }
+
+    fn circle(&mut self, c: [f64; 2], r: f64) {
+        self.s.execute("circle", &json!({"center": c, "radius": r})).unwrap();
+    }
+
+    /// Bars `gap` apart along x (up the sheet when `up`), each from `from` to `to` off the middle.
+    fn bars(&mut self, c: [f64; 2], gap: f64, from: f64, to: f64, up: bool) {
+        for off in [-gap / 2.0, gap / 2.0] {
+            if up {
+                self.line([c[0] + off, c[1] + from], [c[0] + off, c[1] + to]);
+            } else {
+                self.line([c[0] + from, c[1] + off], [c[0] + to, c[1] + off]);
+            }
+        }
+    }
+}
+
+/// The receptacles of four sets as they draw them (Q6707): a circle with its bars from the wall
+/// through it to its far round; a round outline of short sides with its bars through it and out
+/// both sides; an open round outline (its end on its start) with its bars from outside to its far
+/// round; a quad's two pairs. None of them is the library's drawing bar for bar, so the drawing
+/// alone found none; the library's form finds each, and a set's look-alikes give nothing.
+fn form_plan(set: &mut Set) -> ([f64; 2], [f64; 2]) {
+    let mut room = ([0.0, 0.0], [0.0, 0.0]);
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let (lo, hi) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        room = (lo, hi);
+        let r = 0.055;
+        // On the top wall: its bars from the wall face down through the ring to its far round.
+        let a = [x0 + 6.0, hi[1] - 0.12];
+        set.circle(a, r);
+        set.bars(a, 0.035, 0.12, -0.052, true);
+        // Its circuit printed stacked under it: the panel's letter over the circuit's number.
+        set.text([a[0] - 0.03, a[1] - 0.25], "A");
+        set.text([a[0] - 0.06, a[1] - 0.39], "22");
+        // On the left wall: a 24-sided ring, its bars through it and out both sides.
+        let b = [lo[0] + 0.1, 8.0];
+        set.ring_outline(b, r, 24, true);
+        set.bars(b, 0.035, -0.1, 0.1, false);
+        set.text([b[0] + 0.15, b[1] + 0.05], "P1-12");
+        // On the bottom wall: an open 32-point ring whose end meets its start, its bars from the
+        // wall up to its far round.
+        let c = [x0 + 12.0, lo[1] + 0.13];
+        set.ring_outline(c, 0.05, 32, false);
+        set.bars(c, 0.032, -0.13, 0.048, true);
+        // On the right wall: a quad (two pairs from the wall through the ring to its far round).
+        let q = [hi[0] - 0.1, 14.0];
+        set.circle(q, 0.06);
+        set.bars(q, 0.035, -0.058, 0.1, false);
+        set.bars(q, 0.08, -0.044, 0.1, false);
+        // Look-alikes: a keynote bubble with `11` lettered as strokes in it (bars that reach no
+        // round), a can light (a circle and one stroke through its middle), a ring with both bars
+        // to one side of its middle, a column bubble with two grid lines through it (much too big).
+        set.circle([x0 + 16.0, 10.0], 0.06);
+        set.bars([x0 + 16.0, 10.0], 0.03, -0.025, 0.025, true);
+        set.circle([x0 + 18.0, 10.0], 0.055);
+        set.line([x0 + 17.94, 10.0], [x0 + 18.06, 10.0]);
+        set.circle([x0 + 20.0, 10.0], 0.055);
+        set.line([x0 + 19.9, 10.02], [x0 + 20.1, 10.02]);
+        set.line([x0 + 19.9, 10.04], [x0 + 20.1, 10.04]);
+        set.circle([x0 + 24.0, 21.0], 0.3);
+        set.bars([x0 + 24.0, 21.0], 0.2, -1.0, 1.0, true);
+    });
+    room
+}
+
+#[test]
+fn receptacles_drawn_with_bars_of_any_length_are_found_by_the_librarys_form() {
+    let mut set = Set::new();
+    form_plan(&mut set);
+    let found = set.search(&shipped(), None);
+    let mut got: Vec<String> = found.added.iter().map(|dv| format!("{} {}", dv.kind, dv.kind_source)).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "quad_receptacle symbol library: quadruplex receptacle",
+            "receptacle symbol library: duplex receptacle",
+            "receptacle symbol library: duplex receptacle",
+            "receptacle symbol library: duplex receptacle",
+        ],
+        "{:#?}",
+        found.added
+    );
+    // Derived from the shared library (no document of the set lists them), found by the form,
+    // at each ring's middle.
+    for dv in &found.added {
+        let y = dv.symbol.clone().unwrap_or_default();
+        assert!(dv.derived.starts_with("derived: ") && y.status == "derived" && y.cue.contains("form"), "{dv:#?}");
+    }
+    // Each at its ring's middle (the room's inner faces are at 2.06 and 29.94, 2.06 and 19.94).
+    for want in [[6.0, 19.82], [2.16, 8.0], [12.0, 2.19], [29.84, 14.0]] {
+        assert!(found.added.iter().any(|dv| (dv.at[0] - want[0]).hypot(dv.at[1] - want[1]) <= 0.005), "{want:?}: {:#?}", found.added);
+    }
+    // Their circuits: one printed stacked (`A` over `22`), one as a panel's name and number.
+    let circuit = |x: f64| found.added.iter().find(|dv| (dv.at[0] - x).abs() < 0.01).map(|dv| dv.circuit.clone()).unwrap_or_default();
+    assert_eq!((circuit(6.0).as_str(), circuit(2.16).as_str(), circuit(12.0).as_str()), ("A-22", "P1-12", ""), "{:#?}", found.added);
+    // Searched again with what it found: no more.
+    set.job.devices.extend(found.added.iter().cloned());
+    let again = set.search(&shipped(), None);
+    assert!(again.added.is_empty(), "{:#?}", again.added);
+    // Turned off by a person, the duplex's form finds nothing either.
+    set.job.devices.clear();
+    set.s.execute("bim.symbol.set", &json!({"action": "off", "id": "library:duplex-receptacle", "reason": "not receptacles here"})).unwrap();
+    let off = set.search(&shipped(), None);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle").count(), 0, "{:#?}", off.added);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind == "quad_receptacle").count(), 1);
+}

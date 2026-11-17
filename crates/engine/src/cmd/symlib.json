@@ -13,6 +13,8 @@
       "name": "duplex receptacle",
       "kind": "receptacle",
       "ifc": "IfcOutlet",
+      "form_source": "drafting convention: a duplex receptacle is a small circle with two parallel bars across it; each set draws the bars its own length (from the wall through the circle, through and out both sides, or to its round), so its copies are found by that form as well as by this drawing",
+      "form": {"ring_in": [0.025, 0.1], "bars": 2, "gap_r": [0.3, 1.2], "len_r": [1.0, 5.0]},
       "strokes": [
         {"round": [0.0, 0.0, 0.0625]},
         {"seg": [-0.09, 0.02, 0.09, 0.02]},
@@ -23,6 +25,8 @@
       "name": "quadruplex receptacle",
       "kind": "quad_receptacle",
       "ifc": "IfcOutlet",
+      "form_source": "drafting convention: a quadruplex receptacle is the duplex's circle with two pairs of parallel bars across it",
+      "form": {"ring_in": [0.025, 0.1], "bars": 4, "gap_r": [0.3, 1.7], "len_r": [1.0, 5.0]},
       "strokes": [
         {"round": [0.0, 0.0, 0.0625]},
         {"seg": [-0.09, 0.02, 0.09, 0.02]},
