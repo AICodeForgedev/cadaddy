@@ -10315,6 +10315,44 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             progress_line(&format!("  drainage: {drains}; stacks through the floors: {stacks}"));
         }
+        // The stacks the storeys' drains no stack serves go down by, then each fixture
+        // connection's vertical leg to the run that serves it (after the stacks are joined: a
+        // fixture's leg is not a stack, though the fixtures stack).
+        if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
+            let carried = super::plumbing::drain_stacks(&mut sp, &same_storey);
+            let n = |k: &str| carried.get(k).and_then(Value::as_u64).unwrap_or(0);
+            if n("stacks") + n("joined_by_arm") > 0 {
+                job.add_finding(
+                    StageName::BimBuild,
+                    &format!(
+                        "Stacks inferred: {} storeys' drains no stack serves carried down to the building drain ({} ft), {} joined to the stack beside them",
+                        n("stacks"),
+                        carried.get("stacks_ft").and_then(Value::as_f64).unwrap_or(0.0).round(),
+                        n("joined_by_arm")
+                    ),
+                    &format!(
+                        "Each is marked inferred, never reported as drawn; by storey: {}. Basis: {}.",
+                        carried.get("by_storey").map(Value::to_string).unwrap_or_default(),
+                        carried.get("basis").and_then(Value::as_str).unwrap_or("")
+                    ),
+                    1,
+                    vec!["Check each inferred stack against the plumbing riser diagram and the wet walls of the floors below".into()],
+                    None,
+                    false,
+                );
+            }
+            progress_line(&format!("  stacks for the storeys' drains no stack serves: {carried}"));
+            let legs = fixture_legs_step(job, &mut sp, &devices, schedule.as_ref(), &rough_in);
+            if n("stacks")
+                + n("joined_by_arm")
+                + legs.get("legs").and_then(Value::as_u64).unwrap_or(0)
+                + legs.get("arms").and_then(Value::as_u64).unwrap_or(0)
+                > 0
+            {
+                s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+            }
+            progress_line(&format!("  fixture legs (vertical pipe from each fixture's rough-in to its runs): {legs}"));
+        }
         // Each unit type: what its views show by kind against what each of its rooms holds.
         let unit_table = unit_type_table(job, &typical, &devices, &merged);
         if !unit_table.is_empty() {
@@ -21524,6 +21562,72 @@ fn fill_in_rest(
         "runs": n, "plumbing_runs": n_plumbing, "plumbing": by_system.iter().map(|(k, (n, s, ft))| (k.clone(), json!({"needs": n, "served": s, "ft": (ft * 10.0).round() / 10.0}))).collect::<serde_json::Map<_, _>>(),
         "by_floor": per_floor, "terminals": {"needs": t_needs, "served": t_served, "ft": (t_ft * 10.0).round() / 10.0, "plenum_return": t_plenum, "left": t_left.len()},
     })
+}
+
+/// Each built plumbing fixture's vertical legs to the runs that serve it
+/// ([`super::plumbing::fixture_legs`]): the fixtures the model builds (the spec's fixture tags and
+/// the read ones no tag stands for), their lines by their schedule row, each leg sized from the
+/// row's connection columns (water `cw`/`hw`; waste and vent as the fill-in sizes them: the row,
+/// else the rough-in table's row). A finding says what was laid, on what basis, and what no run
+/// of its line reaches. The counts.
+fn fixture_legs_step(
+    job: &mut GuidedJob,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    devices: &[super::readers::ReadDevice],
+    schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
+    rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
+) -> Value {
+    let (fill, products) = (super::waterfill::rules(), super::plumbproducts::rules());
+    let lowest = super::plumbing::lowest_storey(sp).map(|l| storey_key(&l));
+    let fixtures: Vec<super::plumbing::LegFixture> = super::fillin::built_fixtures(sp, devices)
+        .into_iter()
+        .take(100_000)
+        .map(|(level, tag, at)| {
+            let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
+            let words = row.map_or_else(|| tag.clone(), |r| format!("{tag} {} {}", r.fixture, r.description));
+            let (lines, _) = super::plumbing::fixture_lines(&words);
+            let mut sizes = fixture_doc_sizes(&fill, &products, row, rough_in, lowest.as_deref() == Some(storey_key(&level).as_str()));
+            if let Some(row) = row {
+                for (sys, col) in [("CW", "cw"), ("HW", "hw")] {
+                    if let Some(v) = row.connections.get(col).and_then(|c| super::propuse::codes::inches(c)).filter(|v| *v > 0.0 && *v <= 12.0) {
+                        sizes.insert(sys.to_string(), (v, format!("the fixture schedule's {} row, {col} column", row.tag.trim())));
+                    }
+                }
+            }
+            super::plumbing::LegFixture { level, at, what: tag, words, lines, sizes }
+        })
+        .collect();
+    if fixtures.is_empty() {
+        return json!({"legs": 0, "arms": 0});
+    }
+    let out = super::plumbing::fixture_legs(sp, &fixtures, &same_storey);
+    let n = |k: &str| out.get(k).and_then(Value::as_u64).unwrap_or(0);
+    if n("legs") + n("arms") + n("unserved") > 0 {
+        let ft = |k: &str| {
+            out.get(k)
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(s, v)| format!("{s} {:.0} ft", v.as_f64().unwrap_or(0.0))).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default()
+        };
+        let listed: Vec<&str> =
+            out.get("unserved_listed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(20).collect();
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("Fixture legs inferred: {} vertical legs ({}), {} arms to their runs ({})", n("legs"), ft("legs_ft"), n("arms"), ft("arms_ft")),
+            &format!(
+                "Each fixture line is carried vertically from the fixture's rough-in to the run that serves it, marked inferred, never reported as drawn ({} lines joined to a stack or riser, {} vented through their waste stack). Basis: {}.{}",
+                n("to_risers"),
+                n("stack_vented"),
+                out.get("basis").and_then(Value::as_str).unwrap_or(""),
+                if listed.is_empty() { String::new() } else { format!(" No run of the line within reach, still unconnected ({}): {}", n("unserved"), listed.join("; ")) }
+            ),
+            if n("unserved") == 0 { 1 } else { 2 },
+            vec!["Check the rough-in heights against the fixtures' cut sheets and the enlarged plans' details".into()],
+            None,
+            false,
+        );
+    }
+    out
 }
 
 /// The pipes of the guest rooms the plumbing plans show (an enlarged plan draws one or two rooms
@@ -32942,9 +33046,10 @@ fn numbered_marks_off_fixtures(devices: &[super::readers::ReadDevice], fits: &[s
         .collect()
 }
 
-/// The waste and vent stacks the plumbing plans letter (`3" WASTE` over `STACK VENT`, `2" VENT
-/// STACK`): each where its leader ends, as an item of kind `plumbing stack` (tag: its size and
-/// words, leg: its system, `SAN` or `V`), placed and laid into the rooms like the fixtures.
+/// The stacks and risers the plumbing plans letter (`3" WASTE` over `STACK VENT`, `2" VENT
+/// STACK`, `4" SAN UP`, `2" CW UP`: [`super::plumbing::stack_tag`]): each where its leader ends,
+/// as an item of kind `plumbing stack` (tag: its size and words, leg: its system), placed and laid
+/// into the rooms like the fixtures.
 fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::readers::ReadDevice> {
     let plumbing = plumbing_sheets(job);
     let spans: Vec<(&str, u64, u64)> =
@@ -32981,9 +33086,6 @@ fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::read
     let mut out = Vec::new();
     for (value, at, h, sheet) in &texts {
         let Some(size) = size_of(value) else { continue };
-        if !(value.contains("WASTE") || value.contains("VENT") || value.contains("SOIL")) {
-            continue;
-        }
         // Its second line (`STACK VENT` under `3" WASTE`).
         let under = texts.iter().find(|(v, p, _, s2)| {
             s2 == sheet && v.starts_with("STACK") && (p.x - at.x).abs() <= 2.0 * h && at.y - p.y > 0.0 && at.y - p.y <= 2.2 * h
@@ -32992,9 +33094,8 @@ fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::read
             Some((v, ..)) => format!("{value} {v}"),
             None => value.clone(),
         };
-        if !label.contains("STACK") {
-            continue;
-        }
+        // A size, its line and its direction (`3" WASTE` over `STACK VENT`, `4" SAN UP`, `2" CW UP`).
+        let Some(tag) = super::plumbing::stack_tag(&label) else { continue };
         let width = 0.8 * h * label.chars().count().min(24) as f64;
         let lo = cadaddy_geom::Vec2::new(at.x - 1.5 * h, under.map_or(at.y, |u| u.1.y) - 1.5 * h);
         let hi = cadaddy_geom::Vec2::new(at.x + width + 1.5 * h, at.y + 2.5 * h);
@@ -33013,14 +33114,14 @@ fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::read
         else {
             continue;
         };
-        let system = if label.contains("WASTE") || label.contains("SOIL") { "SAN" } else { "V" };
+        let system = tag.system;
         out.push(super::readers::ReadDevice {
             tag: format!("{label} ({size}\")"),
             at: [end.x, end.y],
             sheet: (*sheet).to_string(),
             level: job.level_at([end.x, end.y]).map_or_else(String::new, |r| r.level.clone()),
             kind: "plumbing stack".into(),
-            leg: system.into(),
+            leg: system,
             ..Default::default()
         });
         if out.len() >= MAX_FIXTURES {
@@ -33096,14 +33197,26 @@ fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[super::read
         else {
             continue;
         };
-        let (name, top) = (lv.name.clone(), lv.height_ft);
+        let (name, top, elevation) = (lv.name.clone(), lv.height_ft, lv.elevation_ft);
         if !(sp.mep.systems.iter().any(|y| y.name == st.leg) && top.is_finite() && top > 0.0) {
             continue;
         }
         let size = st.tag.rsplit_once('(').and_then(|(_, r)| r.trim_end_matches(')').trim_end_matches('"').parse::<f64>().ok()).unwrap_or(3.0);
+        // A tag that says down (`DN`) is a riser down to the storey below; else up through its own.
+        let below = sp
+            .levels
+            .iter()
+            .filter(|l| l.sheet.is_none() && l.elevation_ft.is_finite() && l.elevation_ft < elevation)
+            .map(|l| elevation - l.elevation_ft)
+            .fold(f64::INFINITY, f64::min);
+        let (bottom, top, how) = if super::plumbing::stack_tag(&st.tag).is_some_and(|t| t.down) && below.is_finite() && below > 0.0 {
+            (-below, 0.0, "riser down to the storey below")
+        } else {
+            (0.0, top, "stack through the storey")
+        };
         let Ok(run) = serde_json::from_value::<cadaddy_walk3d::MepRun>(json!({
-            "system": st.leg, "level": name, "points": [st.at], "size_in": [size, 0.0], "bottoms_ft": [0.0], "top_ft": top,
-            "height_source": "stack through the storey", "size_source": "tag", "source_sheet": st.sheet,
+            "system": st.leg, "level": name, "points": [st.at], "size_in": [size, 0.0], "bottoms_ft": [bottom], "top_ft": top,
+            "height_source": how, "size_source": "tag", "source_sheet": st.sheet,
         })) else {
             continue;
         };
