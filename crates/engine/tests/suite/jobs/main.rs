@@ -152,6 +152,7 @@ mod unittypes;
 mod wall_assemblies;
 mod wall_list_edits;
 mod wallgen;
+mod wallheads;
 mod walllayout;
 mod walltypedata;
 mod whip_shape;

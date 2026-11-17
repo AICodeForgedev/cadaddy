@@ -14,6 +14,7 @@ use super::*;
 use cadaddy_walk3d::{Assembly, AssemblyLayer, LayerSide};
 
 mod cladding;
+mod heads;
 
 /// Most walls laid out (hostile models).
 const MAX_WALLS: usize = 200_000;
@@ -601,6 +602,15 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         })
         .collect();
     let runs = cladding::runs(&walls, &clad);
+    // The floors' and roof's framing over the walls (Q6768): each wall's framing stops under it
+    // (the rule off: as drawn, and still checked against it).
+    let head_rule = heads::HeadRule::of(r, k);
+    let over = if want("framing") || want("insulation") || want("drywall") {
+        heads::Over::new(super::framing_members(d, sp), ctx.upf)
+    } else {
+        heads::Over::new(Vec::new(), ctx.upf)
+    };
+    let mut tops = Tops::default();
     let mut untyped = 0usize;
     let mut no_layers: BTreeSet<String> = BTreeSet::new();
     let mut framed_twice: BTreeMap<String, usize> = BTreeMap::new();
@@ -625,12 +635,17 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         };
         let ground = w.zf <= ground_z + ctx.upf;
         let run = runs.get(i).copied().unwrap_or_default();
-        match lay_wall(w, wt, asm, r, ctx, k, batch, want, jn, [corner_mine(0), corner_mine(1)], ground, run) {
+        let top = heads::framing_top(w, heads::to_structure(asm), &over, &head_rule, k);
+        tops.count(w, top.as_ref(), &over, k);
+        let first = batch.pieces.len();
+        match lay_wall(w, top.as_ref(), wt, asm, r, ctx, k, batch, want, jn, [corner_mine(0), corner_mine(1)], ground, run) {
             Facing::Turned => turned += 1,
             Facing::RoomsBothSides => both += 1,
             Facing::AsDrawn => {}
         }
+        tops.check(batch.pieces.get(first..).unwrap_or(&[]), &over, k);
     }
+    tops.report(r, batch);
     // What the stud layout set its studs beside or framed round (Q6623), and what it couldn't.
     let tallied = |pre: &str| -> String {
         batch.tally.iter().filter_map(|(k, n)| k.strip_prefix(pre).map(|w| format!("{n} {w}"))).collect::<Vec<_>>().join(", ")
@@ -690,9 +705,103 @@ fn type_source(wt: &cadaddy_walk3d::WallType, asm: &Assembly) -> Source {
     Source::from_doc(SourceKind::Legend, &doc)
 }
 
+/// What the walls' framing met over them (Q6768): walls cut down under the framing, walls taken
+/// up to it, walls drawn into it, and the studs and plates still in it (none, laid out right).
+#[derive(Default)]
+struct Tops {
+    walls: usize,
+    lowered: usize,
+    raised: usize,
+    bearing: usize,
+    under_sheathing: usize,
+    bodies_into: usize,
+    studs_into: usize,
+    plates_into: usize,
+    sample: Vec<Value>,
+}
+
+impl Tops {
+    fn count(&mut self, w: &Wall, top: Option<&heads::Top>, over: &heads::Over, k: f64) {
+        if over.is_empty() {
+            return;
+        }
+        self.walls += 1;
+        // The wall's body as drawn: into the framing over it.
+        let body = Block::new(w.at(w.s0, 0.0), w.at(w.s1, 0.0), w.t, w.zf, w.zt);
+        if !over.hit(&body, 0.05 * k).is_empty() {
+            self.bodies_into += 1;
+        }
+        let Some(t) = top else { return };
+        if t.z < w.zt {
+            self.lowered += 1;
+        } else {
+            self.raised += 1;
+        }
+        self.bearing += usize::from(t.bearing);
+        self.under_sheathing += usize::from(t.why.contains("sheathing"));
+        if self.sample.len() < 12 {
+            let r2 = |v: f64| (v / k * 100.0).round() / 100.0;
+            self.sample.push(json!({"level": w.level, "type": w.wall_type, "designTopIn": r2(w.zt), "topIn": r2(t.z), "why": t.why}));
+        }
+    }
+    /// The studs and plates of one wall's pieces that run into a member.
+    fn check(&mut self, pieces: &[Piece], over: &heads::Over, k: f64) {
+        if over.is_empty() {
+            return;
+        }
+        for p in pieces.iter().filter(|p| p.trade == "framing" && matches!(p.kind, "stud" | "plate" | "track")) {
+            if p.blocks.iter().any(|b| !over.hit(b, 0.05 * k).is_empty()) {
+                if p.kind == "stud" {
+                    self.studs_into += 1;
+                } else {
+                    self.plates_into += 1;
+                }
+            }
+        }
+    }
+    fn report(&self, r: &Rules, batch: &mut Batch) {
+        if self.walls == 0 {
+            return;
+        }
+        if self.lowered + self.raised > 0 {
+            batch.notes.push(format!(
+                "{} walls framed under the floor and roof framing over them: {} cut down out of it ({} under the floor sheathing between joists along them), {} taken up to it ({} carrying it): {}",
+                self.lowered + self.raised,
+                self.lowered,
+                self.under_sheathing,
+                self.raised,
+                self.bearing,
+                r.source_text("framing.plate_under_framing")
+            ));
+        }
+        if self.studs_into + self.plates_into > 0 {
+            batch.missing.insert(
+                "framing through framing".into(),
+                format!("{} studs and {} plates still run into the floor or roof framing over their walls", self.studs_into, self.plates_into),
+            );
+        }
+        batch.checks.insert(
+            "wallTops".into(),
+            json!({
+                "walls": self.walls,
+                "loweredUnderFraming": self.lowered,
+                "underSheathing": self.under_sheathing,
+                "raisedToFraming": self.raised,
+                "bearing": self.bearing,
+                "wallBodiesIntoFraming": self.bodies_into,
+                "studsIntoFraming": self.studs_into,
+                "platesIntoFraming": self.plates_into,
+                "sample": self.sample,
+                "source": r.source_text("framing.plate_under_framing"),
+            }),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lay_wall(
     w: &Wall,
+    top: Option<&heads::Top>,
     wt: &cadaddy_walk3d::WallType,
     asm: &Assembly,
     r: &Rules,
@@ -718,6 +827,13 @@ fn lay_wall(
     let turned = facing == Facing::Turned;
     let flipped = Wall { n: -w.n, ..w.clone() };
     let w = if turned { &flipped } else { w };
+    // Its framing stops under the floor or roof framing over it (Q6768), and nothing of it runs
+    // into that framing: the framing layers go to that top; the rest stop under it too.
+    let design_top = w.zt;
+    let framed_wall = top.map(|t| heads::with_top(w, t.z));
+    let cut_wall = top.filter(|t| t.z < w.zt).map(|t| heads::with_top(w, t.z));
+    let wf = framed_wall.as_ref().unwrap_or(w);
+    let w = cut_wall.as_ref().unwrap_or(w);
     let src = type_source(wt, asm);
     let placed = place_layers(asm, w.t, k);
     let upf = ctx.upf;
@@ -735,15 +851,28 @@ fn lay_wall(
     let mut studs: Vec<(f64, usize)> = Vec::new();
     let mut flange = 0.0;
     let mut plates_h = (0.0, 0.0);
+    let framing_from = batch.pieces.len();
     for pl in placed.iter().filter(|p| p.layer.category == "framing") {
         if !want("framing") && !want("insulation") {
             break;
         }
-        let (s, f, ph) = frame(w, wt, asm, pl, r, ctx, k, upf, batch, &base, &src, want("framing"));
+        let (s, f, ph) = frame(wf, wt, asm, pl, r, ctx, k, upf, batch, &base, &src, want("framing"));
         if studs.is_empty() {
             studs = s;
             flange = f;
             plates_h = ph;
+        }
+    }
+    // The top plates keep the head as drawn beside the one they are framed to, and why.
+    if let Some(t) = top {
+        let rule = r.source("framing.plate_under_framing");
+        let inches = |z: f64| num_text(((z - wf.zf) / k * 100.0).round() / 100.0);
+        for p in batch.pieces.iter_mut().skip(framing_from) {
+            if matches!(p.kind, "plate" | "track") && p.extra.iter().any(|x| x.0 == "role" && x.1 == "top") {
+                p.extra.push(("design_top_in", inches(design_top), Source::computed()));
+                p.extra.push(("top_in", inches(t.z), Source::computed()));
+                p.extra.push(("top_by", t.why.clone(), rule.clone()));
+            }
         }
     }
     if want("masonry") {
@@ -755,7 +884,7 @@ fn lay_wall(
     if want("insulation") {
         for pl in placed.iter().filter(|p| p.layer.category == "insulation") {
             if pl.layer.in_cavity && studs.len() >= 2 {
-                batts(w, pl, r, k, upf, batch, &base, &src, &studs, flange, plates_h);
+                batts(wf, pl, r, k, upf, batch, &base, &src, &studs, flange, plates_h);
             } else if !pl.layer.in_cavity {
                 let side = pl.layer.side;
                 sheets(w, pl, r, k, upf, batch, &base, &src, "insulation", "board", side, 1, ctx, 0);
@@ -865,7 +994,7 @@ fn lay_wall(
     }
     // ── Backing behind what hangs on the wall ──
     if want("framing") && flange > 0.0 {
-        backing(w, r, ctx, k, upf, batch, &base, &studs, flange);
+        backing(wf, r, ctx, k, upf, batch, &base, &studs, flange);
     }
     facing
 }
