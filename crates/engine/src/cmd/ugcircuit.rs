@@ -47,6 +47,8 @@ pub(crate) struct Rules {
     pub conductors_source: String,
     pub raceway_source: String,
     pub length_source: String,
+    pub branch_feeder_source: String,
+    pub site_bottom_source: String,
     pub kinds: BTreeMap<String, String>,
 }
 

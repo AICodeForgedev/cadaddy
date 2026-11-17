@@ -2666,6 +2666,21 @@
     "EXIT LIGHT"
    ]
   },
+  "fp.background_disciplines": {
+   "source": "Sheet-number discipline designators of the architectural background a sprinkler shop drawing is drawn over (US National CAD Standard: A architectural, I interiors, ID and IN as sets number them): a page may print the architect's own sheet number, which says nothing of the page's trade (Q6739).",
+   "words": [
+    "A",
+    "I",
+    "ID",
+    "IN"
+   ]
+  },
+  "fp.deferred_words": {
+   "source": "Words a code sheet says a system is a deferred submittal by (IBC 107.3.4.1: deferred submittals are designed and submitted by the installing contractor after the permit, so their drawings are not in the design set; Q6739).",
+   "words": [
+    "DEFERRED"
+   ]
+  },
   "fp.head_kinds": {
    "source": "Words of a sprinkler head legend or schedule row and the head kind they name, first match wins (NFPA 13 head orientations: sidewall, upright, pendent; concealed and recessed heads hang pendent; Q6497).",
    "pairs": [
@@ -2728,6 +2743,15 @@
     "TOTAL"
    ]
   },
+  "fp.sheet_disciplines": {
+   "source": "Sheet-number discipline designators of fire protection sheets (US National CAD Standard: F fire protection, FP, FS and FX the sprinkler and suppression sheets sets number by; FA is the fire alarm's). A shop-drawing page whose title block numbers it with another designator is another trade's sheet, whatever fire protection words it prints (a fire alarm contractor's name; Q6739).",
+   "words": [
+    "F",
+    "FP",
+    "FS",
+    "FX"
+   ]
+  },
   "fp.shop_drawing_path_words": {
    "source": "Words in a submittal file's or folder's name that make it a fire protection submittal whose pages are read for sprinkler shop drawings (trade vocabulary and the CSI MasterFormat 21 13 13 wet-pipe sprinkler section number; Q6497).",
    "words": [
@@ -2737,6 +2761,15 @@
     "211313",
     "21 13 13",
     "21-13-13"
+   ]
+  },
+  "fp.spec_section_words": {
+   "source": "Words in a specification section file's name that make it a sprinkler section (CSI MasterFormat 21 13: wet-pipe 21 13 13, dry-pipe 21 13 16, preaction 21 13 19): a specification with one requires sprinklers (Q6739).",
+   "words": [
+    "SPRINKLER",
+    "21 13 1",
+    "21-13-1",
+    "21131"
    ]
   },
   "fp.submittal_folder_words": {
@@ -4368,6 +4401,12 @@
    "words": [
     "MECH",
     "HVAC"
+   ]
+  },
+  "sheets.header_disciplines": {
+   "source": "The disciplines whose sheets that aren't plans print the wood header schedule and the typical opening details (drafting convention: the structural typical details and schedules).",
+   "words": [
+    "S"
    ]
   },
   "sheets.mount_note_disciplines": {
