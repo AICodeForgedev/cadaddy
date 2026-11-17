@@ -940,3 +940,30 @@ fn a_circuit_printed_as_a_whole_schedule_cell_is_the_schedules_circuit_on_its_pa
     assert_eq!((l["circuit"].clone(), l["panel"].clone()), (json!("LP1-2"), json!("LP1")), "{l:#}");
     assert_eq!(l["fed_from_handle"], json!(panel_handle(&mut s, "LP1")), "{l:#}");
 }
+
+/// Q6750: a multi-pole breaker is numbered by its first pole whichever row printed its text: a
+/// schedule kept with a three-pole row's middle number (`33` of `31,33,35`, as the plans name the
+/// circuit) still builds a breaker whose `circuit_number` is 31, its circuit `LP3-31,33,35`.
+#[test]
+fn a_multi_pole_breakers_number_is_its_first_pole() {
+    let spec = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "ceiling_ft": 9, "base": [0, 0]}],
+        "tags": [device("device:L1:1", "receptacle", 5.0, "LP3-1"), device("device:L1:2", "motor", 9.0, "LP3-31,33,35")],
+        "mep": {
+            "equipment": [{"tag": "LP3", "kind": "panel", "level": "L1", "min": [-24, 110], "max": [-4, 130], "height_ft": 4, "bottom_ft": 2}],
+            "panel_schedules": [{"panel": "LP3", "source": "X-2", "circuits": [
+                ckt("1", "RCPT", "20", 1, &[]),
+                ckt("33", "EXHAUST FAN", "15", 3, &[]),
+                ckt("43", "LIGHTS", "20", 1, &[])
+            ]}]
+        }
+    });
+    let mut s = built(spec, false);
+    let all = breakers_of(&mut s, "LP3");
+    let fan = all.iter().find(|b| val(b, "load") == "EXHAUST FAN").unwrap_or_else(|| panic!("{all:#?}"));
+    assert_eq!(val(fan, "circuit"), "LP3-31,33,35", "{fan:#}");
+    assert_eq!(val(fan, "circuit_number"), "31", "{fan:#}");
+    let one = all.iter().find(|b| val(b, "load") == "RCPT").unwrap_or_else(|| panic!("{all:#?}"));
+    assert_eq!(val(one, "circuit_number"), "1", "{one:#}");
+}
