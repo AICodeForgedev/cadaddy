@@ -10342,7 +10342,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 );
             }
             progress_line(&format!("  stacks for the storeys' drains no stack serves: {carried}"));
-            let legs = fixture_legs_step(job, &mut sp, &devices, schedule.as_ref(), &rough_in);
+            let legs = fixture_legs_step(job, &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if n("stacks")
                 + n("joined_by_arm")
                 + legs.get("legs").and_then(Value::as_u64).unwrap_or(0)
@@ -21568,21 +21568,24 @@ fn fill_in_rest(
 /// ([`super::plumbing::fixture_legs`]): the fixtures the model builds (the spec's fixture tags and
 /// the read ones no tag stands for), their lines by their schedule row, each leg sized from the
 /// row's connection columns (water `cw`/`hw`; waste and vent as the fill-in sizes them: the row,
-/// else the rough-in table's row). A finding says what was laid, on what basis, and what no run
-/// of its line reaches. The counts.
+/// else the rough-in table's row); a fitted fixture's (`fits`) waste and vent at its drain
+/// connection ([`super::fixturefit::drain_at`]: a tub's drain end). A finding says what was laid,
+/// on what basis, and what no run of its line reaches. The counts.
 fn fixture_legs_step(
     job: &mut GuidedJob,
     sp: &mut cadaddy_walk3d::BuildingSpec,
     devices: &[super::readers::ReadDevice],
+    fits: &[super::fixturefit::Fit],
     schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
     rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
 ) -> Value {
     let (fill, products) = (super::waterfill::rules(), super::plumbproducts::rules());
     let lowest = super::plumbing::lowest_storey(sp).map(|l| storey_key(&l));
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let fixtures: Vec<super::plumbing::LegFixture> = super::fillin::built_fixtures(sp, devices)
         .into_iter()
         .take(100_000)
-        .map(|(level, tag, at)| {
+        .flat_map(|(level, tag, at)| {
             let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
             let words = row.map_or_else(|| tag.clone(), |r| format!("{tag} {} {}", r.fixture, r.description));
             let (lines, _) = super::plumbing::fixture_lines(&words);
@@ -21594,7 +21597,27 @@ fn fixture_legs_step(
                     }
                 }
             }
-            super::plumbing::LegFixture { level, at, what: tag, words, lines, sizes }
+            // A fixture's drain connection apart from its point (a tub's drain end, Q6757): its
+            // waste and vent legs (a tub's water too) stand there, its other lines' at its point.
+            match super::fixturefit::drain_at(fits, &level, at, 0.01 * upf, &|a, b| storey_key(a) == storey_key(b)) {
+                Some(dr) => {
+                    let (at_drain, at_point): (Vec<String>, Vec<String>) =
+                        lines.into_iter().partition(|l| fill.drainage.contains(l) || (dr.water_too && fill.water.contains(l)));
+                    [(dr.at, at_drain), (at, at_point)]
+                        .into_iter()
+                        .filter(|(_, l)| !l.is_empty())
+                        .map(|(at, lines)| super::plumbing::LegFixture {
+                            level: level.clone(),
+                            at,
+                            what: tag.clone(),
+                            words: words.clone(),
+                            lines,
+                            sizes: sizes.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                }
+                None => vec![super::plumbing::LegFixture { level, at, what: tag, words, lines, sizes }],
+            }
         })
         .collect();
     if fixtures.is_empty() {
@@ -55923,10 +55946,17 @@ mod tub_drain_tests {
         let _ = infer_missing_water(&mut job, &mut sp, &[], &none, &devices, &fits, Some(&sch), &[]);
         let after = arms(&sp, n0, [5.0, 15.0]);
         assert!(!after.is_empty() && after.iter().all(|(end, _)| *end <= 3.0), "every tub arm ends at its drain end: {after:?}");
-        // Its water is joined at that end too (its valve's wall); the fill-in leaves it no
-        // second waste arm.
+        // The fill-in leaves it no second waste arm.
         let n1 = sp.mep.runs.len();
         let _ = fill_in_rest(&mut job, &mut sp, &devices, &fits, Some(&sch), &[]);
         assert!(arms(&sp, n1, [5.0, 15.0]).is_empty(), "{:?}", &sp.mep.runs[n1..]);
+        // Its trap's leg stands at its drain, and its water's (its valve on the drain end's wall)
+        // there too: none at its middle.
+        let n2 = sp.mep.runs.len();
+        let _ = fixture_legs_step(&mut job, &mut sp, &devices, &fits, Some(&sch), &[]);
+        let legs: Vec<&MepRun> = sp.mep.runs.iter().skip(n2).filter(|r| r.top_ft.is_some()).collect();
+        let at = |r: &MepRun, p: [f64; 2]| r.points.first().is_some_and(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= 1.0);
+        assert!(legs.iter().any(|r| r.system == "SAN" && at(r, [5.0, 15.0])), "the waste leg at the drain: {legs:?}");
+        assert!(!legs.iter().any(|r| at(r, [30.0, 15.0])), "no leg at the tub's middle: {legs:?}");
     }
 }
