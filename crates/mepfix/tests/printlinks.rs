@@ -698,10 +698,11 @@ fn a_bubble_made_a_symbol_still_links_its_enlarged_plan() {
     assert!(b.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.25), "boundary {b:?}, the drawn box {want:?}");
 }
 
-/// Two enlarged views on a sheet that names no level, a break line joining the core plan's block
-/// of linework on under the second view's title (Q6700): each view is its own block, its devices
-/// its own (none counted twice), and the core plan, pointed at by no callout, registers by the
-/// grid lines it shares with the floor's plan and takes that plan's level.
+/// Two enlarged views on a sheet that names no level, a break line drawn on under the second
+/// view's title (Q6700): each view is its own block, its devices its own (none counted twice);
+/// the core plan, pointed at by no callout, registers by the grid lines it shares with the floor's
+/// plan and takes that plan's level, and the second view, which nothing registers, takes the level
+/// its sheet's other view registered onto.
 #[test]
 fn two_enlarged_views_joined_by_a_break_line_are_each_their_own() {
     let e3 = linkset::enlarged_sheet_two_views();
