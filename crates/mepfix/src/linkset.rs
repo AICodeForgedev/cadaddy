@@ -385,9 +385,9 @@ pub fn enlarged_sheet_split() -> Drawing {
 
 /// E-3 with two enlarged views titled by their area alone (no level anywhere on the sheet): the
 /// core plan as view 1, and a storage room at its own scale to the right as view 2, its rooms'
-/// block standing right over its title with two devices in it. A break line drawn in short strokes
-/// runs from the core plan's foot on under view 2's title, so the core's block of linework takes
-/// in view 2's title too (Q6700).
+/// block standing right over its title with two devices in it, nothing on it to register it by
+/// (Q6700). A break line drawn in short strokes runs from under the core plan on under view 2's
+/// title.
 pub fn enlarged_sheet_two_views() -> Drawing {
     let mut s = Sheet::new();
     s.title_block("E-3", "ELECTRICAL ENLARGED PLANS");
