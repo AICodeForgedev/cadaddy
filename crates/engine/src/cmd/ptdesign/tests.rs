@@ -79,8 +79,8 @@ fn tendon_page(listed: (u32, u32)) -> Drawing {
             text(&mut d, [5.2, y + 0.02], "B-44", 0.0);
         }
     }
-    text(&mut d, [14.0, 10.0], "*S-XX = SLAB TENDON", 0.0);
-    text(&mut d, [14.0, 9.7], "*B-XX = BEAM TENDON", 0.0);
+    text(&mut d, [14.0, 10.0], "S-XX = SLAB TENDONS", 0.0);
+    text(&mut d, [14.0, 9.7], "B-XX = BANDED BEAM TENDONS", 0.0);
     // The strand list read up the page: QTY before MARK along the header.
     text(&mut d, [14.0, 2.0], "QTY.", 90.0);
     text(&mut d, [14.0, 3.0], "MARK", 90.0);
@@ -91,9 +91,9 @@ fn tendon_page(listed: (u32, u32)) -> Drawing {
         text(&mut d, [x, 3.0], m, 90.0);
         text(&mut d, [x, 4.0], "3 1/2\"", 90.0);
     }
-    text(&mut d, [1.0, -1.5], "POST-TENSION TENDON LAYOUT - BUILDING 1, POUR 1", 0.0);
+    text(&mut d, [1.0, -1.5], "TENDON PLACEMENT LAYOUT - POUR 1", 0.0);
     text(&mut d, [1.0, -1.8], "SCALE: 1/8\" = 1'-0\"", 0.0);
-    text(&mut d, [14.0, 8.0], "1) SLAB THICKNESS: T = 5\"", 0.0);
+    text(&mut d, [14.0, 8.0], "A. SLAB THICKNESS = 5\"", 0.0);
     d
 }
 
@@ -112,30 +112,30 @@ fn forming_page() -> Drawing {
     rib(&mut d, [6.0, 0.3], [6.0, 19.7], w, &[(9.5, 10.1)]);
     rib(&mut d, [0.3, 10.0], [11.7, 10.0], w, &[(5.5, 6.1)]);
     // Footings: 3'-0" squares (0.75) and a 4'-0" one (1.0), each mark inside its square.
-    for (c, s, m) in [([1.0, 1.0], 0.75, "F3.0A"), ([8.0, 15.0], 0.75, "F3.0A"), ([4.0, 7.0], 1.0, "P4.0")] {
+    for (c, s, m) in [([1.0, 1.0], 0.75, "F2A"), ([8.0, 15.0], 0.75, "F2A"), ([4.0, 7.0], 1.0, "P5.0")] {
         let h = s / 2.0;
         closed(&mut d, &[[c[0] - h, c[1] - h], [c[0] + h, c[1] - h], [c[0] + h, c[1] + h], [c[0] - h, c[1] + h]]);
         text(&mut d, [c[0] - 0.8 * H * m.len() as f64 / 2.0, c[1] - H / 2.0], m, 0.0);
     }
     // The schedule: QTY, MARK, SIZE, REINFORCEMENT (two lines in a row).
-    text(&mut d, [14.0, 18.0], "HOLD-DOWN FOOTING SCHEDULE (POUR 1)", 0.0);
+    text(&mut d, [14.0, 18.0], "FOOTING SCHEDULE - POUR 1", 0.0);
     for (x, t) in [(14.0, "QTY"), (14.6, "MARK"), (15.6, "SIZE"), (17.8, "REINFORCEMENT")] {
         text(&mut d, [x, 17.7], t, 0.0);
     }
-    for (y, q, m, s, r) in [(17.4, "2", "F3.0A", "3'-0\" X 3'-0\" X 1'-6\"", "2x3 #5 X 2'-6\" EW BOT."), (17.0, "1", "F4.0/P4.0", "4'-0\" X 4'-0\" X 2'-0\"", "2x4 #5 X 3'-6\" EW BOT.")] {
+    for (y, q, m, s, r) in [(17.4, "2", "F2A", "3'-0\" X 3'-0\" X 1'-6\"", "#5 @ 12\" EW BOT."), (17.0, "1", "F5.0/P5.0", "5'-0\" X 5'-0\" X 2'-0\"", "#6 @ 10\" EW BOT.")] {
         text(&mut d, [14.0, y], q, 0.0);
         text(&mut d, [14.6, y], m, 0.0);
         text(&mut d, [15.6, y], s, 0.0);
         text(&mut d, [17.8, y], r, 0.0);
-        text(&mut d, [17.8, y - 0.12], "2 #4 4A02 @48\" STANDEE", 0.0);
+        text(&mut d, [17.8, y - 0.12], "#4 CHAIRS @ 4'-0\" STANDEE", 0.0);
     }
     // A detail callout of the same footing is no footing on the plan.
-    text(&mut d, [14.0, 5.0], "(F3.0A)", 0.0);
+    text(&mut d, [14.0, 5.0], "(F2A)", 0.0);
     text(&mut d, [5.7, 5.0], "POUR 1", 0.0);
     text(&mut d, [5.7, 15.0], "POUR 2", 0.0);
     line(&mut d, [0.0, 11.0], [12.0, 11.0]);
-    text(&mut d, [2.0, 3.0], "4\" THICK PT SLAB ON GRADE", 0.0);
-    text(&mut d, [2.0, 12.0], "0'-10\" WIDEx2'-0\" DEEP (TYP.)", 0.0);
+    text(&mut d, [2.0, 3.0], "6\" THICK SLAB ON GRADE", 0.0);
+    text(&mut d, [2.0, 12.0], "12\" WIDE X 30\" DEEP RIBS", 0.0);
     text(&mut d, [1.0, -1.0], "FOUNDATION REINFORCEMENT PLAN", 0.0);
     text(&mut d, [1.0, -1.3], "SCALE - 1/8\"=1'-0\"", 0.0);
     d
@@ -159,22 +159,22 @@ fn rules_parse_with_working_tolerances() {
 
 #[test]
 fn printed_values_parse() {
-    assert_eq!(length_in("2'-2\""), Some(26.0));
-    assert_eq!(length_in("0'-10\""), Some(10.0));
+    assert_eq!(length_in("2'-6\""), Some(30.0));
+    assert_eq!(length_in("0'-11\""), Some(11.0));
     assert_eq!(length_in("3'-6 1/2\""), Some(42.5));
     assert_eq!(length_in("4'"), Some(48.0));
     assert_eq!(length_in("abc"), None);
     assert_eq!(size_of("3'-0\" X 3'-0\" X 1'-6\""), Some([36.0, 36.0, 18.0]));
     assert_eq!(identifiers("(62)(63)"), Some(vec![62, 63]));
     assert_eq!(identifiers("(TYP.)"), None);
-    assert!(tendon_mark("S-65") && tendon_mark("B-111") && !tendon_mark("F3.0A") && !tendon_mark("2-#4"));
-    assert_eq!(footing_marks("F3.0B/P3.0B"), Some(vec!["F3.0B".to_string(), "P3.0B".to_string()]));
+    assert!(tendon_mark("S-40") && tendon_mark("B-112A") && !tendon_mark("F2A") && !tendon_mark("2-#4"));
+    assert_eq!(footing_marks("F2B/P2B"), Some(vec!["F2B".to_string(), "P2B".to_string()]));
     assert_eq!(footing_marks("SECTION-3"), None);
     assert_eq!(scale_of("SCALE: 1/8\" = 1'-0\""), Some(0.125));
     assert_eq!(scale_of("SCALE - 1\"=1'-0\""), Some(1.0));
     let words = vec!["POUR".to_string()];
-    assert_eq!(pour_of("POST-TENSION TENDON LAYOUT - BUILDING 1 , POUR 1", &words).as_deref(), Some("1"));
-    assert_eq!(pour_of("ISOLATED FOOTING SCHEDULE (POUR 2)", &words).as_deref(), Some("2"));
+    assert_eq!(pour_of("TENDON LAYOUT, AREA A , POUR 1", &words).as_deref(), Some("1"));
+    assert_eq!(pour_of("FOOTING SCHEDULE: POUR 2", &words).as_deref(), Some("2"));
 }
 
 #[test]
@@ -218,20 +218,20 @@ fn a_forming_plan_reads_its_ribs_footings_schedule_pours_and_sections() {
     assert!((p.plan[0]).abs() < 0.02 && (p.plan[2] - 12.0).abs() < 0.02 && (p.plan[3] - 20.0).abs() < 0.02, "{:?}", p.plan);
     // The schedule, read in its own column order, rows of two lines.
     assert_eq!(rd.schedules.len(), 2, "{:?}", rd.schedules);
-    let a = rd.schedules.iter().find(|s| s.marks == ["F3.0A"]).expect("F3.0A");
+    let a = rd.schedules.iter().find(|s| s.marks == ["F2A"]).expect("F2A");
     assert_eq!((a.qty, a.size_in, a.pour.as_str()), (2, [36.0, 36.0, 18.0], "1"));
     assert!(a.reinforcement.contains("EW BOT") && a.reinforcement.contains("STANDEE"), "{}", a.reinforcement);
-    let b = rd.schedules.iter().find(|s| s.marks == ["F4.0", "P4.0"]).expect("F4.0/P4.0");
-    assert_eq!((b.qty, b.size_in), (1, [48.0, 48.0, 24.0]));
+    let b = rd.schedules.iter().find(|s| s.marks == ["F5.0", "P5.0"]).expect("F5.0/P5.0");
+    assert_eq!((b.qty, b.size_in), (1, [60.0, 60.0, 24.0]));
     // The plan's marks at their squares; the schedule's cells and the detail callout aren't.
     assert_eq!(p.footings.len(), 3, "{:?}", p.footings);
     assert!(p.footings.iter().all(|f| f.on_symbol), "{:?}", p.footings);
-    let p4 = p.footings.iter().find(|f| f.mark == "P4.0").expect("P4.0");
+    let p4 = p.footings.iter().find(|f| f.mark == "P5.0").expect("P5.0");
     assert!(dist(p4.at, [4.0, 7.0]) < 1e-6);
     assert_eq!(p.pour_labels.iter().map(|l| l.mark.as_str()).collect::<Vec<_>>(), ["1", "2"]);
     assert_eq!(p.joints.len(), 1);
-    assert_eq!(rd.slab.map(|s| s.0), Some(4.0));
-    assert_eq!(rd.rib.map(|r| (r.0, r.1)), Some((10.0, 24.0)));
+    assert_eq!(rd.slab.map(|s| s.0), Some(6.0));
+    assert_eq!(rd.rib.map(|r| (r.0, r.1)), Some((12.0, 30.0)));
 }
 
 #[test]
@@ -245,12 +245,12 @@ fn the_forming_plan_alone_is_turned_onto_the_floor_and_split_at_its_joint() {
     let c = [(first.min[0] + first.max[0]) / 2.0, (first.min[1] + first.max[1]) / 2.0];
     assert!(dist(c, [48.0, 528.0]) < 1.0, "{c:?}");
     assert!((first.max[0] - first.min[0] - 36.0).abs() < 1e-6 && first.depth_in == 18.0);
-    let p4 = f.iter().find(|e| e.id.contains("P4.0")).expect("P4.0");
-    assert!((p4.max[0] - p4.min[0] - 48.0).abs() < 1e-6 && p4.depth_in == 24.0, "{p4:?}");
+    let p4 = f.iter().find(|e| e.id.contains("P5.0")).expect("P5.0");
+    assert!((p4.max[0] - p4.min[0] - 60.0).abs() < 1e-6 && p4.depth_in == 24.0, "{p4:?}");
     // Ribs at the note's section, on their lines.
     let ribs: Vec<&ConcreteElement> = pl.elements.iter().filter(|e| e.kind == "grade_beam").collect();
     assert_eq!(ribs.len(), 6);
-    assert!(ribs.iter().all(|r| r.width_in == 10.0 && r.depth_in == 24.0));
+    assert!(ribs.iter().all(|r| r.width_in == 12.0 && r.depth_in == 30.0));
     // The interior rib across page y = 10 is the floor's x = 480.
     assert!(ribs.iter().any(|r| r.path.iter().all(|q| (q[0] - 480.0).abs() < 1.0)), "{ribs:?}");
     // Two pours, cut at the joint (page y = 11: the floor's x = 528).
@@ -297,4 +297,20 @@ fn nothing_to_read_or_place_is_none_never_a_panic() {
     design.pages.push(DesignPage { plan: [0.0, 0.0, 0.0, 0.0], ..DesignPage::default() });
     let _ = place(&design, "1", &floor(), 12.0);
     let _ = place(&design, "1", &[], f64::NAN);
+}
+
+#[test]
+fn an_identifier_with_no_line_found_takes_its_neighbours_line() {
+    let mut d = tendon_page((5, 3));
+    // Tendon 8's identifier past the slab's edge where no line was drawn (a broken line).
+    text(&mut d, [7.85, -0.35], "(8)", 0.0);
+    let rd = read_page(&d, "PT p.1").expect("a design page");
+    let p = &rd.page;
+    assert_eq!(p.tendons.len(), 8);
+    let t8 = p.tendons.iter().find(|t| t.number == 8).expect("tendon 8");
+    assert!(t8.derived, "{t8:?}");
+    assert!(t8.path.iter().all(|q| (q[0] - 7.97).abs() < 0.05), "{t8:?}");
+    assert_eq!(t8.mark, "S-48");
+    assert!(rd.notes.iter().any(|n| n.contains("derived")), "{:?}", rd.notes);
+    assert!(p.tendons.iter().filter(|t| t.number != 8).all(|t| !t.derived));
 }

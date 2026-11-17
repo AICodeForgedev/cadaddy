@@ -75,8 +75,8 @@ fn tendon_page() -> Drawing {
         text(&mut d, [10.15, y - 0.05], &format!("({})", i + 6), 0.0);
         text(&mut d, [4.2, y + 0.02], "B-40", 0.0);
     }
-    text(&mut d, [13.0, 10.0], "*S-XX = SLAB TENDON", 0.0);
-    text(&mut d, [13.0, 9.7], "*B-XX = BEAM TENDON", 0.0);
+    text(&mut d, [13.0, 10.0], "S-XX = SLAB TENDONS", 0.0);
+    text(&mut d, [13.0, 9.7], "B-XX = BANDED BEAM TENDONS", 0.0);
     for (x, t) in [(13.0, "MARK"), (13.8, "QTY.")] {
         text(&mut d, [x, 4.0], t, 0.0);
     }
@@ -103,20 +103,20 @@ fn forming_page() -> Drawing {
     for c in [[1.0, 1.0], [8.0, 15.0], [4.0, 7.0]] {
         let h = 0.375;
         closed(&mut d, &[[c[0] - h, c[1] - h], [c[0] + h, c[1] - h], [c[0] + h, c[1] + h], [c[0] - h, c[1] + h]]);
-        text(&mut d, [c[0] - 0.2, c[1] - 0.05], "F3.0A", 0.0);
+        text(&mut d, [c[0] - 0.2, c[1] - 0.05], "F2A", 0.0);
     }
-    text(&mut d, [14.0, 18.0], "HOLD-DOWN FOOTING SCHEDULE", 0.0);
+    text(&mut d, [14.0, 18.0], "FOOTING SCHEDULE", 0.0);
     for (x, t) in [(14.0, "MARK"), (14.8, "QTY"), (15.4, "SIZE"), (17.6, "REINFORCEMENT")] {
         text(&mut d, [x, 17.7], t, 0.0);
     }
-    for (x, t) in [(14.0, "F3.0A"), (14.8, "3"), (15.4, "3'-0\" X 3'-0\" X 1'-6\""), (17.6, "2x3 #5 X 2'-6\" EW BOT.")] {
+    for (x, t) in [(14.0, "F2A"), (14.8, "3"), (15.4, "3'-0\" X 3'-0\" X 1'-6\""), (17.6, "#5 @ 12\" EW BOT.")] {
         text(&mut d, [x, 17.4], t, 0.0);
     }
     text(&mut d, [5.7, 5.0], "POUR 1", 0.0);
     text(&mut d, [5.7, 15.0], "POUR 2", 0.0);
     line(&mut d, [0.0, 10.0], [12.0, 10.0]);
-    text(&mut d, [2.0, 3.0], "4\" THICK PT SLAB ON GRADE", 0.0);
-    text(&mut d, [2.0, 12.0], "0'-10\" WIDEx2'-2\" DEEP (TYP.)", 0.0);
+    text(&mut d, [2.0, 3.0], "SLAB THICKNESS = 5\"", 0.0);
+    text(&mut d, [2.0, 12.0], "1'-0\" WIDE x 2'-0\" DEEP (TYP.)", 0.0);
     d
 }
 
@@ -166,7 +166,7 @@ fn the_slab_is_built_from_its_delegated_design_not_the_default() {
     // The pages read: pour 1's layout and the forming plan.
     let dir = scratch("q6791");
     let mut files = Vec::new();
-    for (name, page) in [("PT-1 tendon layout.dxf", tendon_page()), ("F1 forming plan.dxf", forming_page())] {
+    for (name, page) in [("pour 1 tendons.dxf", tendon_page()), ("forming plan.dxf", forming_page())] {
         let path = dir.join(name);
         std::fs::write(&path, cadaddy_io::write_dxf(&page)).unwrap();
         files.push(path.to_string_lossy().to_string());
@@ -174,12 +174,12 @@ fn the_slab_is_built_from_its_delegated_design_not_the_default() {
     let read = run(&mut s, "foundation.read", json!({"files": files}));
     assert_eq!(read["applied"], json!(true), "{read}");
     assert_eq!(read["design_pages"].as_array().map(Vec::len), Some(2), "{read}");
-    assert_eq!(read["slab_in"], json!(4.0), "{read}");
-    assert_eq!(read["rib_in"], json!([10.0, 26.0]), "{read}");
+    assert_eq!(read["slab_in"], json!(5.0), "{read}");
+    assert_eq!(read["rib_in"], json!([12.0, 24.0]), "{read}");
 
     let r = run(&mut s, "model.build", json!({"force": true}));
     assert!(!r["foundationDesign"].is_null(), "{r}");
-    // Two pours split at the joint (40 ft of 80), each its share of the floor, 4" thick.
+    // Two pours split at the joint (40 ft of 80), each its share of the floor, 5" thick.
     let pours = count(&mut s, json!({"trade": "concrete", "kind": "pour", "group_by": "item"}));
     let slab: Vec<Value> = rows(&pours).into_iter().filter(|x| x["item"].as_str().is_some_and(|i| i.contains(", pour "))).collect();
     assert_eq!(slab.len(), 2, "{pours}");
@@ -187,7 +187,7 @@ fn the_slab_is_built_from_its_delegated_design_not_the_default() {
     assert!((total - 80.0 * 48.0).abs() < 40.0, "{pours}");
     for x in &slab {
         assert!((n(x, "area_sf") - 40.0 * 48.0).abs() < 40.0, "{x}");
-        assert!((n(x, "volume_cf") - n(x, "area_sf") * 4.0 / 12.0).abs() < 1.0, "{x}");
+        assert!((n(x, "volume_cf") - n(x, "area_sf") * 5.0 / 12.0).abs() < 1.0, "{x}");
     }
     // Pour 1's eight drawn tendons: five 48 ft slab tendons, three 40 ft beam tendons, an anchor
     // at each end; pour 2 has no layout of its own, so its tendons are the rule's and said.

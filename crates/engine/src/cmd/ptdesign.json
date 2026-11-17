@@ -19,6 +19,7 @@
     "text_height_units": {
       "identifier_reach": 5.0,
       "identifier_off_axis": 1.6,
+      "neighbour_reach": 100.0,
       "mark_off_axis": 1.6,
       "tendon_min_length": 12.0,
       "solid_gap": 0.4,
@@ -37,7 +38,8 @@
       "aspect_tolerance": 0.1,
       "inside_tolerance_ft": 2.0,
       "min_inside": 0.85,
-      "size_tolerance": 0.05
+      "size_tolerance": 0.05,
+      "same_scale_tolerance": 0.02
     },
     "rib_default": {
       "width_in": 10.0,

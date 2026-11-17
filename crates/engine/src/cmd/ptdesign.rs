@@ -9,19 +9,19 @@
 //!   foundation design; a DXF page too) and stores what they draw, in each page's own units, in
 //!   the building spec (`concrete.design`):
 //!   - **tendons**: each count identifier (`(37)`) at the end of a drawn line is one tendon along
-//!     that line; its mark (`S-65`) is the one printed along it (an unlabelled tendon takes the
+//!     that line; its mark (`S-40`) is the one printed along it (an unlabelled tendon takes the
 //!     mark of the labelled one beside it of its length), slab or beam (banded) by the page's
-//!     legend (`*B-XX = BEAM TENDON`); the strand list's quantities (any column order: the `QTY`
+//!     legend (`B-XX = BANDED BEAM TENDONS`); the strand list's quantities (any column order: the `QTY`
 //!     column's number on each mark's row) are the count it is checked against;
 //!   - **the pour** a tendon layout draws, from its title (`... POUR 1`); pour labels on a plan
 //!     and the joint drawn between them;
 //!   - **ribs**: pairs of parallel dashed lines a rib's width apart, joined across the crossings
 //!     and footings that interrupt them, at the section the plan's note prints
-//!     (`0'-10" WIDE x 2'-2" DEEP`);
+//!     (`12" WIDE X 30" DEEP`);
 //!   - **footings**: the footing schedules' rows (mark and its alternates, quantity, size
 //!     `W x L x D`, reinforcement, the schedule's pour) and each mark printed on the plan, at
 //!     the square it labels;
-//!   - the slab's thickness as printed (`4" THICK PT SLAB ON GRADE`, `SLAB THICKNESS: T = 4"`).
+//!   - the slab's thickness as printed (`5" THICK SLAB`, `SLAB THICKNESS = 5"`).
 //!   Every distance the reader judges by is a multiple of the page's text height, so a reduced
 //!   print reads like a full-size one.
 //! - **Placement** ([`place`]) at build time, onto the lowest level's built floor: the page that
@@ -59,6 +59,8 @@ const MAX_SEGS: usize = 300_000;
 const MAX_TEXTS: usize = 50_000;
 /// Tendons, footings, ribs and table rows one page gives at most.
 const MAX_ITEMS: usize = 20_000;
+/// Positions a page is slid through across the floor when it fits it by one side.
+const SLIDE_STEPS: u32 = 16;
 /// Folder entries looked at for design files.
 const MAX_WALK: usize = 20_000;
 /// Dashed runs looked at for rib pairs (each against each).
@@ -115,6 +117,7 @@ struct RibWords {
 struct Units {
     identifier_reach: f64,
     identifier_off_axis: f64,
+    neighbour_reach: f64,
     mark_off_axis: f64,
     tendon_min_length: f64,
     solid_gap: f64,
@@ -136,6 +139,7 @@ struct FitRules {
     inside_tolerance_ft: f64,
     min_inside: f64,
     size_tolerance: f64,
+    same_scale_tolerance: f64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -287,9 +291,10 @@ fn as_quad(pts: &[P]) -> Option<Quad> {
     (s0 > 0.0 && s1 > 0.0 && close(s0, s2) && close(s1, s3) && square).then(|| Quad { c: mid(p0, p2), a: s0, b: s1 })
 }
 
-fn primitives(d: &Drawing) -> (Vec<(P, P)>, Vec<Quad>) {
+fn primitives(d: &Drawing) -> (Vec<(P, P)>, Vec<Quad>, Vec<[f64; 4]>) {
     let mut segs: Vec<(P, P)> = Vec::new();
     let mut quads: Vec<Quad> = Vec::new();
+    let mut outlines: Vec<[f64; 4]> = Vec::new();
     let push = |a: P, b: P, segs: &mut Vec<(P, P)>| {
         if finite(a) && finite(b) && dist(a, b) > 1e-9 && segs.len() < MAX_SEGS {
             segs.push((a, b));
@@ -300,6 +305,12 @@ fn primitives(d: &Drawing) -> (Vec<(P, P)>, Vec<Quad>) {
             EntityKind::Line(l) => push([l.a.x, l.a.y], [l.b.x, l.b.y], &mut segs),
             EntityKind::LwPolyline(pl) => {
                 let pts: Vec<P> = pl.vertices.iter().take(10_000).map(|v| [v.p.x, v.p.y]).collect();
+                if pts.len() >= 4
+                    && outlines.len() < MAX_ITEMS
+                    && let Some(b) = bbox(pts.iter().copied())
+                {
+                    outlines.push(b);
+                }
                 if (pl.closed || pts.len() == 5)
                     && let Some(q) = as_quad(&pts)
                     && quads.len() < MAX_ITEMS
@@ -320,7 +331,7 @@ fn primitives(d: &Drawing) -> (Vec<(P, P)>, Vec<Quad>) {
             _ => {}
         }
     }
-    (segs, quads)
+    (segs, quads, outlines)
 }
 
 /// Collinear segments joined where the gap between them is at most `gap`: each run's ends, the
@@ -400,7 +411,7 @@ fn chains(segs: &[(P, P)], gap: f64, short: f64, off_tol: f64) -> Vec<Chain> {
 
 // ─── Words and numbers ──────────────────────────────────────────────────────
 
-/// A length as printed, in inches: `2'-2"`, `0'-10"`, `10"`, `3'-6 1/2"`, `4'`.
+/// A length as printed, in inches: `2'-6"`, `0'-11"`, `12"`, `3'-6 1/2"`, `4'`.
 fn length_in(s: &str) -> Option<f64> {
     let s = s.trim().trim_end_matches(['.', ',', ';']);
     let frac = |t: &str| -> Option<f64> {
@@ -467,7 +478,7 @@ fn identifiers(v: &str) -> Option<Vec<u32>> {
     nums.filter(|n| !n.is_empty() && n.len() <= 4)
 }
 
-/// A tendon mark: letters, a dash, a number (`S-65`, `B-111`, `ST-12A`).
+/// A tendon mark: letters, a dash, a number (`S-40`, `B-12`, `ST-12A`).
 fn tendon_mark(v: &str) -> bool {
     let Some((a, b)) = v.split_once('-') else { return false };
     let digits = b.trim_end_matches(|c: char| c.is_ascii_uppercase());
@@ -478,7 +489,7 @@ fn tendon_mark(v: &str) -> bool {
         && b.len() - digits.len() <= 1
 }
 
-/// A footing mark and its alternates: `F3.0A`, `F3.0B/P3.0B`, `F-1`, `PF2`.
+/// A footing mark and its alternates: `F2A`, `F2B/P2B`, `F-1`, `PF2`.
 fn footing_marks(v: &str) -> Option<Vec<String>> {
     let one = |m: &str| {
         let m = m.trim();
@@ -666,7 +677,7 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
     let k = &r.text_height_units;
     let texts = page_texts(d);
     let h = text_height(&texts)?;
-    let (segs, quads) = primitives(d);
+    let (segs, quads, outlines) = primitives(d);
     let mut notes = Vec::new();
     // Tables: a strand list (tendon marks and their quantities) and footing schedules.
     let mut used: BTreeSet<usize> = BTreeSet::new();
@@ -764,11 +775,36 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
         }
         let numbers: BTreeSet<u32> = ids.iter().flat_map(|(_, n)| n.iter().copied()).collect();
         for num in numbers {
-            tendons.push(DesignTendon { number: num, mark: String::new(), kind: String::new(), path: paths.get(&num).cloned().unwrap_or_default() });
+            tendons.push(DesignTendon { number: num, mark: String::new(), kind: String::new(), path: paths.get(&num).cloned().unwrap_or_default(), derived: false });
+        }
+        // An identifier at the end of no line found: the tendon its neighbours show, along the
+        // nearest drawn tendon's line moved across to the identifier (derived, said so).
+        let at_of: BTreeMap<u32, P> = ids.iter().filter_map(|(ti, nums)| texts.get(*ti).map(|t| nums.iter().map(move |n| (*n, t.c)))).flatten().collect();
+        let drawn_paths: Vec<(P, P)> = tendons.iter().filter_map(|t| match t.path.as_slice() {
+            [a, b] => Some((*a, *b)),
+            _ => None,
+        }).collect();
+        let mut derived = 0usize;
+        for td in tendons.iter_mut().filter(|t| t.path.is_empty()) {
+            let Some(c) = at_of.get(&td.number).copied() else { continue };
+            let near = drawn_paths.iter().map(|(a, b)| (dist(*a, c).min(dist(*b, c)), *a, *b)).min_by(|x, y| x.0.total_cmp(&y.0));
+            if let Some((_, a, b)) = near.filter(|n| n.0 <= k.neighbour_reach * h) {
+                let ch = Chain { a, b, pieces: 1, short: 0 };
+                let dir = ch.dir();
+                let e = if dist(a, c) <= dist(b, c) { a } else { b };
+                let w = sub(c, e);
+                let across = sub(w, mul(dir, dot(w, dir)));
+                td.path = vec![add(a, across), add(b, across)];
+                td.derived = true;
+                derived += 1;
+            }
         }
         let unplaced = tendons.iter().filter(|t| t.path.is_empty()).count();
+        if derived > 0 {
+            notes.push(format!("{source}: {derived} tendon identifier(s) are at the end of no drawn line found: laid along the nearest drawn tendon's line through the identifier (derived)"));
+        }
         if unplaced > 0 {
-            notes.push(format!("{source}: {unplaced} tendon identifier(s) are at the end of no drawn line found: counted, not drawn"));
+            notes.push(format!("{source}: {unplaced} tendon identifier(s) have no drawn tendon near them: counted, not drawn"));
         }
         // Marks along the tendons; an unlabelled tendon takes its labelled neighbour's.
         let mut cand: Vec<(f64, usize, usize)> = Vec::new();
@@ -825,7 +861,7 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
                 td.mark = best.3.clone();
             }
         }
-        // Slab or beam by the legend (`*S-XX = SLAB TENDON`).
+        // Slab or beam by the legend (`S-XX = SLAB TENDONS`).
         let mut legend: BTreeMap<String, String> = BTreeMap::new();
         for t in &texts {
             let v = t.v.trim_start_matches('*');
@@ -874,6 +910,12 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut in_pair: BTreeSet<usize> = BTreeSet::new();
     let mut pieces: Vec<(P, P, f64)> = Vec::new();
+    // An edge beam: the slab's solid edge and its inner face dashed a rib's width inside it.
+    let edges: Vec<Chain> = chains(&segs, k.solid_gap * h, 0.0, 0.25 * h)
+        .into_iter()
+        .filter(|c| !c.dashed() && c.len() >= k.rib_joined_min_length * h)
+        .take(MAX_PAIRED)
+        .collect();
     for (off, i, j) in pairs {
         if in_pair.contains(&i) || in_pair.contains(&j) {
             continue;
@@ -887,6 +929,28 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
         pieces.push((add(add(a.a, mul(d, s)), shift), add(add(a.a, mul(d, e)), shift), off));
         in_pair.insert(i);
         in_pair.insert(j);
+    }
+    for (i, a) in dashed.iter().enumerate() {
+        if in_pair.contains(&i) {
+            continue;
+        }
+        let edge = edges
+            .iter()
+            .filter(|e| dot(a.dir(), e.dir()).abs() >= 0.9995)
+            .filter_map(|e| {
+                let (off, t0) = e.locate(a.a);
+                let (_, t1) = e.locate(a.b);
+                let inside = t0.min(t1) >= -0.5 * h && t0.max(t1) <= e.len() + 0.5 * h;
+                (off >= k.rib_pair_min * h && off <= k.rib_pair_max * h && inside).then_some((off, e))
+            })
+            .min_by(|x, y| x.0.total_cmp(&y.0));
+        if let Some((off, e)) = edge {
+            let d = e.dir();
+            let foot = |p: P| add(e.a, mul(d, dot(sub(p, e.a), d)));
+            let half = |p: P| mid(p, foot(p));
+            pieces.push((half(a.a), half(a.b), off));
+            in_pair.insert(i);
+        }
     }
     let mut ribs: Vec<DesignRib> = Vec::new();
     {
@@ -966,7 +1030,18 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
     let plan = if tendons.iter().any(|t| !t.path.is_empty()) {
         bbox(tendons.iter().flat_map(|t| t.path.iter().copied()))
     } else if !ribs.is_empty() {
-        bbox(rib_pts)
+        // Out to the slab's edges: the outlines drawn round the ribs (the slab's or each pour's;
+        // not the sheet's border, much larger).
+        bbox(rib_pts).map(|rb| {
+            let (rw, rh) = (rb[2] - rb[0], rb[3] - rb[1]);
+            outlines
+                .iter()
+                .filter(|o| {
+                    let m = box_meet(**o, rb);
+                    box_area(m) >= 0.25 * box_area(rb) && o[2] - o[0] <= 1.3 * rw && o[3] - o[1] <= 1.3 * rh
+                })
+                .fold(rb, |a, o| [a[0].min(o[0]), a[1].min(o[1]), a[2].max(o[2]), a[3].max(o[3])])
+        })
     } else {
         bbox(footings.iter().map(|f| f.at).chain(pour_labels.iter().map(|l| l.at)))
     };
@@ -1033,7 +1108,7 @@ fn read_page(d: &Drawing, source: &str) -> Option<PageRead> {
     let scale_in_per_ft = if scale_in_per_ft.is_finite() { scale_in_per_ft } else { 0.0 };
     // A tendon layout draws most of its identifiers' tendons; a few bracketed numbers by lines
     // of another plan are not one.
-    let drawn = tendons.iter().filter(|t| !t.path.is_empty()).count();
+    let drawn = tendons.iter().filter(|t| !t.path.is_empty() && !t.derived).count();
     if drawn < r.min_identifiers.max(1) || drawn * 2 < tendons.len() {
         tendons.clear();
     }
@@ -1324,6 +1399,8 @@ pub(crate) struct PlacedPour {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PlacedTendon {
     pub number: u32,
+    /// Laid along a neighbour's line: its own wasn't found.
+    pub derived: bool,
     pub mark: String,
     pub kind: String,
     pub path: Vec<Vec2>,
@@ -1421,24 +1498,76 @@ fn fit_whole(p: &DesignPage, polys: &[Vec<Vec2>], floor: [f64; 4], tol: f64) -> 
     let (fw, fh) = (floor[2] - floor[0], floor[3] - floor[1]);
     let (w, h) = (p.plan[2] - p.plan[0], p.plan[3] - p.plan[1]);
     let pts = samples(p);
-    let mut best: Option<(f64, Fit)> = None;
+    let c = mid([p.plan[0], p.plan[1]], [p.plan[2], p.plan[3]]);
+    let floor_area = box_area(floor).max(1e-12);
+    let mut best: Option<(f64, f64, Fit)> = None;
     for k in 0..4u8 {
         let (w2, h2) = if k % 2 == 1 { (h, w) } else { (w, h) };
         let (sx, sy) = (fw / w2.max(1e-12), fh / h2.max(1e-12));
-        if !(sx.is_finite() && sy.is_finite()) || (sx / sy - 1.0).abs() > r.fit.aspect_tolerance {
+        if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
             continue;
         }
-        let fit = Fit { k, s: (sx + sy) / 2.0, c: mid([p.plan[0], p.plan[1]], [p.plan[2], p.plan[3]]), t: mid([floor[0], floor[1]], [floor[2], floor[3]]) };
-        let score = inside_share(&fit, &pts, polys, tol);
-        if best.as_ref().is_none_or(|(b, _)| score > *b + 1e-9) {
-            best = Some((score, fit));
+        // The floor may hold more than the slab (a canopy, a bump-out): the page fits it by one
+        // side, the other no longer than the floor's; then slid along that other side.
+        let scales = if (sx / sy - 1.0).abs() <= r.fit.same_scale_tolerance { vec![(sx + sy) / 2.0] } else { vec![sx.min(sy)] };
+        for s in scales {
+            let (pw, ph) = (w2 * s, h2 * s);
+            let slide = |lo: f64, span: f64, size: f64| -> Vec<f64> {
+                let room = (span - size).max(0.0);
+                let mut v = vec![lo + span / 2.0];
+                if room > 1e-9 {
+                    v.extend((0..=SLIDE_STEPS).map(|i| lo + size / 2.0 + room * f64::from(i) / f64::from(SLIDE_STEPS)));
+                }
+                v
+            };
+            for tx in slide(floor[0], fw, pw) {
+                for ty in slide(floor[1], fh, ph) {
+                    let fit = Fit { k, s, c, t: [tx, ty] };
+                    let inside = inside_share(&fit, &pts, polys, tol);
+                    let covered = box_area(box_meet(fit.boxed(p.plan), floor)) / floor_area;
+                    let score = inside + 0.3 * covered;
+                    if best.as_ref().is_none_or(|(b, _, _)| score > *b + 1e-9) {
+                        best = Some((score, inside, fit));
+                    }
+                }
+            }
         }
     }
     match best {
-        Some((score, fit)) if score >= r.fit.min_inside => Ok((fit, score)),
-        Some((score, _)) => Err(format!("the plan doesn't fit the lowest floor ({:.0}% of what it draws falls inside at its best turn)", score * 100.0)),
-        None => Err("the plan's proportions are not the lowest floor's".into()),
+        Some((_, inside, fit)) if inside >= r.fit.min_inside => Ok((fit, inside)),
+        Some((_, inside, _)) => Err(format!("the plan doesn't fit the lowest floor ({:.0}% of what it draws falls inside at its best turn)", inside * 100.0)),
+        None => Err("the plan has no extent".into()),
     }
+}
+
+/// The pours a whole slab's page marks, in model units: its slab (`slab`, the page's plan put
+/// onto the floor) split at the joint it draws between two pour labels, else midway between
+/// them; one label, or none, is one pour.
+fn split_pours(wp: &DesignPage, wf: &Fit, slab: [f64; 4]) -> Vec<(String, [f64; 4], &'static str)> {
+    let labels: Vec<(String, P)> = wp.pour_labels.iter().map(|l| (l.mark.clone(), wf.apply(l.at))).collect();
+    let [l0, l1] = labels.as_slice() else { return Vec::new() };
+    let along_x = (l1.1[0] - l0.1[0]).abs() >= (l1.1[1] - l0.1[1]).abs();
+    let ax = usize::from(!along_x);
+    let joint = wp.joints.first().map(|j| (wf.apply(j[0]), wf.apply(j[1])));
+    let (cut, how) = match joint {
+        Some((a, b)) => ((a[ax] + b[ax]) / 2.0, "the joint the plan draws"),
+        None => ((l0.1[ax] + l1.1[ax]) / 2.0, "midway between the pour labels (no joint line found: derived)"),
+    };
+    let mut ordered = [l0.clone(), l1.clone()];
+    ordered.sort_by(|a, b| a.1[ax].total_cmp(&b.1[ax]));
+    ordered
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            let mut region = slab;
+            if i == 0 {
+                region[ax + 2] = cut;
+            } else {
+                region[ax] = cut;
+            }
+            (name.clone(), region, how)
+        })
+        .collect()
 }
 
 /// Put the stored design onto the lowest level's built floor (`polys`, model units at `upf` per
@@ -1471,7 +1600,14 @@ pub(crate) fn place(design: &FoundationDesign, level: &str, polys: &[Vec<Vec2>],
     }
     let whole = wholes.first().map(|w| w.0);
     let whole_fit = wholes.first().map(|w| w.1);
-    // Each pour's page: into the corner of the floor its tendons fall inside.
+    // The pours the whole slab's page marks: its slab split at its joint (else midway between the
+    // pour labels), in model units.
+    let slab_pours: Vec<(String, [f64; 4], &'static str)> = match (whole, whole_fit) {
+        (Some(wp), Some(wf)) => split_pours(wp, &wf, wf.boxed(wp.plan)),
+        _ => Vec::new(),
+    };
+    // Each pour's page: onto its pour of the whole slab's page; else into the corner of the floor
+    // its tendons fall inside.
     let mut pour_pages: Vec<&DesignPage> = design.pages.iter().filter(|p| !p.pour.is_empty() && box_area(p.plan) > 0.0).collect();
     pour_pages.sort_by(|a, b| (a.pour.len(), &a.pour).cmp(&(b.pour.len(), &b.pour)));
     let mut placed: Vec<(String, [f64; 4], Fit, &DesignPage)> = Vec::new();
@@ -1480,6 +1616,59 @@ pub(crate) fn place(design: &FoundationDesign, level: &str, polys: &[Vec<Vec2>],
         let pts = samples(p);
         let label = whole.zip(whole_fit).and_then(|(wp, wf)| wp.pour_labels.iter().find(|l| l.mark == p.pour).map(|l| wf.apply(l.at)));
         let mut best: Option<(f64, f64, Fit, [f64; 4])> = None;
+        let c = mid([p.plan[0], p.plan[1]], [p.plan[2], p.plan[3]]);
+        if let Some((_, rb, _)) = slab_pours.iter().find(|x| x.0 == p.pour) {
+            let (rw, rh) = (rb[2] - rb[0], rb[3] - rb[1]);
+            for k in 0..4u8 {
+                let (w2, h2) = if k % 2 == 1 { (h, w) } else { (w, h) };
+                let (sx, sy) = (rw / w2.max(1e-12), rh / h2.max(1e-12));
+                if !(sx.is_finite() && sy.is_finite()) || (sx / sy - 1.0).abs() > r.fit.aspect_tolerance {
+                    continue;
+                }
+                let fit = Fit { k, s: (sx + sy) / 2.0, c, t: mid([rb[0], rb[1]], [rb[2], rb[3]]) };
+                let inside = inside_share(&fit, &pts, polys, tol);
+                if best.as_ref().is_none_or(|(b, _, _, _)| inside > *b + 1e-9) {
+                    best = Some((inside, inside, fit, fit.boxed(p.plan)));
+                }
+            }
+            if let Some((_, inside, fit, bx)) = best.filter(|b| b.1 >= r.fit.min_inside) {
+                report.push(json!({"page": p.source, "pour": p.pour, "fit": "its pour on the forming plan", "quarter_turns": fit.k, "units_per_page_unit": fit.s, "inside": (inside * 100.0).round() / 100.0}));
+                placed.push((p.pour.clone(), bx, fit, p));
+                continue;
+            }
+            best = None;
+            // A layout that doesn't run its pour's whole length: at the scale its sibling
+            // layout (the same print) took, slid within its pour.
+            let sibling = placed.iter().find(|x| x.3.scale_in_per_ft > 0.0 && (x.3.scale_in_per_ft - p.scale_in_per_ft).abs() < 1e-9).map(|x| x.2.s);
+            if let Some(s) = sibling {
+                for k in 0..4u8 {
+                    let (w2, h2) = if k % 2 == 1 { (h, w) } else { (w, h) };
+                    let (pw, ph) = (w2 * s, h2 * s);
+                    if pw > rw * (1.0 + r.fit.aspect_tolerance) || ph > rh * (1.0 + r.fit.aspect_tolerance) {
+                        continue;
+                    }
+                    let steps = |lo: f64, span: f64, size: f64| -> Vec<f64> {
+                        let room = (span - size).max(0.0);
+                        (0..=SLIDE_STEPS).map(|i| lo + size / 2.0 + room * f64::from(i) / f64::from(SLIDE_STEPS)).collect()
+                    };
+                    for tx in steps(rb[0], rw, pw) {
+                        for ty in steps(rb[1], rh, ph) {
+                            let fit = Fit { k, s, c, t: [tx, ty] };
+                            let inside = inside_share(&fit, &pts, polys, tol);
+                            if best.as_ref().is_none_or(|(b, _, _, _)| inside > *b + 1e-9) {
+                                best = Some((inside, inside, fit, fit.boxed(p.plan)));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, inside, fit, bx)) = best.filter(|b| b.1 >= r.fit.min_inside) {
+                    report.push(json!({"page": p.source, "pour": p.pour, "fit": "within its pour on the forming plan, at its sibling layout's scale", "quarter_turns": fit.k, "units_per_page_unit": fit.s, "inside": (inside * 100.0).round() / 100.0}));
+                    placed.push((p.pour.clone(), bx, fit, p));
+                    continue;
+                }
+                best = None;
+            }
+        }
         for k in 0..4u8 {
             let (w2, h2) = if k % 2 == 1 { (h, w) } else { (w, h) };
             let mut scales: Vec<f64> = Vec::new();
@@ -1518,12 +1707,26 @@ pub(crate) fn place(design: &FoundationDesign, level: &str, polys: &[Vec<Vec2>],
             _ => notes.push(format!("{}: pour {}'s layout fits no corner of the lowest floor: its tendons are not built from it", p.source, p.pour)),
         }
     }
-    // The pours share the floor: two or more placed layouts cut between neighbours along the
-    // axis they are strung on; else the plan's pour labels split at its joint; else one pour.
+    // The pours share the floor: as the whole slab's page splits them (at its joint); else two or
+    // more placed layouts cut between neighbours along the axis they are strung on; else one.
     let mut regions: Vec<(String, [f64; 4])> = Vec::new();
     let all = [floor[0] - upf, floor[1] - upf, floor[2] + upf, floor[3] + upf];
-    let labels: Vec<(String, P)> = whole.zip(whole_fit).map(|(wp, wf)| wp.pour_labels.iter().map(|l| (l.mark.clone(), wf.apply(l.at))).collect()).unwrap_or_default();
-    if placed.len() >= 2 {
+    if slab_pours.len() >= 2 {
+        // Out to the floor's edges past the slab's (the floor may reach past the slab).
+        for (name, b, _) in &slab_pours {
+            let mut region = *b;
+            for i in 0..2 {
+                if (b[i] - slab_pours.iter().map(|x| x.1[i]).fold(f64::INFINITY, f64::min)).abs() < 1e-9 {
+                    region[i] = all[i];
+                }
+                if (b[i + 2] - slab_pours.iter().map(|x| x.1[i + 2]).fold(f64::NEG_INFINITY, f64::max)).abs() < 1e-9 {
+                    region[i + 2] = all[i + 2];
+                }
+            }
+            regions.push((name.clone(), region));
+        }
+        report.push(json!({"pours": "split", "at": slab_pours.first().map_or("", |x| x.2)}));
+    } else if placed.len() >= 2 {
         let xs: Vec<f64> = placed.iter().map(|x| (x.1[0] + x.1[2]) / 2.0).collect();
         let ys: Vec<f64> = placed.iter().map(|x| (x.1[1] + x.1[3]) / 2.0).collect();
         let spread = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max) - v.iter().copied().fold(f64::INFINITY, f64::min);
@@ -1541,30 +1744,11 @@ pub(crate) fn place(design: &FoundationDesign, level: &str, polys: &[Vec<Vec2>],
             cut = next;
         }
         report.push(json!({"pours": "split", "at": "midway between the pours' layouts"}));
-    } else if let ([l0, l1], Some(wp), Some(wf)) = (labels.as_slice(), whole, whole_fit) {
-        let along_x = (l1.1[0] - l0.1[0]).abs() >= (l1.1[1] - l0.1[1]).abs();
-        let ax = usize::from(!along_x);
-        let joint = wp.joints.first().map(|j| (wf.apply(j[0]), wf.apply(j[1])));
-        let (cut, how) = match joint {
-            Some((a, b)) => ((a[ax] + b[ax]) / 2.0, "the joint the plan draws"),
-            None => ((l0.1[ax] + l1.1[ax]) / 2.0, "midway between the pour labels (no joint line found: derived)"),
-        };
-        let mut ordered = [l0.clone(), l1.clone()];
-        ordered.sort_by(|a, b| a.1[ax].total_cmp(&b.1[ax]));
-        for (i, (name, _)) in ordered.iter().enumerate() {
-            let mut region = all;
-            if i == 0 {
-                region[ax + 2] = cut;
-            } else {
-                region[ax] = cut;
-            }
-            regions.push((name.clone(), region));
-        }
-        report.push(json!({"pours": "split", "at": how}));
     } else if let Some((name, _, _, _)) = placed.first() {
         regions.push((name.clone(), all));
-    } else if whole.is_some() {
-        regions.push((labels.first().map_or_else(|| "1".to_string(), |l| l.0.clone()), all));
+    } else if let Some(wp) = whole {
+        let name = wp.pour_labels.first().map_or_else(|| "1".to_string(), |l| l.mark.clone());
+        regions.push((name, all));
     }
     if regions.is_empty() {
         notes.push("no page of the design fits the lowest floor: the slab is laid out by the rule".into());
@@ -1584,7 +1768,13 @@ pub(crate) fn place(design: &FoundationDesign, level: &str, polys: &[Vec<Vec2>],
             ..PlacedPour::default()
         })
         .collect();
-    let to_tendon = |t: &DesignTendon, fit: &Fit| PlacedTendon { number: t.number, mark: t.mark.clone(), kind: t.kind.clone(), path: t.path.iter().map(|p| v2(fit.apply(*p))).collect() };
+    let to_tendon = |t: &DesignTendon, fit: &Fit| PlacedTendon {
+        number: t.number,
+        derived: t.derived,
+        mark: t.mark.clone(),
+        kind: t.kind.clone(),
+        path: t.path.iter().map(|p| v2(fit.apply(*p))).collect(),
+    };
     for (name, _, fit, page) in &placed {
         if let Some(pp) = pours.iter_mut().find(|x| &x.name == name) {
             pp.tendons = page.tendons.iter().take(MAX_ELEMENTS).map(|t| to_tendon(t, fit)).collect();
@@ -1670,13 +1860,25 @@ pub(crate) fn place(design: &FoundationDesign, level: &str, polys: &[Vec<Vec2>],
             });
         }
         // The schedules' quantities against the marks the plan prints.
-        let mut differ: Vec<String> = Vec::new();
+        // A mark may be scheduled once per pour: its quantities together.
+        let mut by_marks: BTreeMap<String, (u32, Vec<String>)> = BTreeMap::new();
         for ty in &design.footing_types {
-            let on_plan = wp.footings.iter().filter(|f| ty.marks.contains(&f.mark)).count();
-            if ty.qty > 0 && on_plan != ty.qty as usize && differ.len() < 40 {
-                differ.push(format!("{} {}: scheduled {}, on the plan {on_plan}", ty.schedule, ty.marks.join("/"), ty.qty));
+            let e = by_marks.entry(ty.marks.join("/")).or_default();
+            e.0 = e.0.saturating_add(ty.qty);
+            e.1.push(ty.schedule.clone());
+        }
+        let mut differ: Vec<String> = Vec::new();
+        for (marks, (qty, schedules)) in &by_marks {
+            let list: Vec<&str> = marks.split('/').collect();
+            let on_plan = wp.footings.iter().filter(|f| list.contains(&f.mark.as_str())).count();
+            if *qty > 0 && on_plan != *qty as usize && differ.len() < 40 {
+                differ.push(format!("{marks} ({}): scheduled {qty}, on the plan {on_plan}", schedules.join(", ")));
             }
         }
+        report.push(json!({"footing_marks": by_marks.iter().map(|(m, (q, _))| {
+            let list: Vec<&str> = m.split('/').collect();
+            json!({"marks": m, "scheduled": q, "on_plan": wp.footings.iter().filter(|f| list.contains(&f.mark.as_str())).count()})
+        }).collect::<Vec<_>>()}));
         if !differ.is_empty() {
             notes.push(format!("footing schedules and the plan's marks differ (built as the plan marks them): {}", differ.join("; ")));
         }

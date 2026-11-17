@@ -98,7 +98,7 @@ pub struct DesignPage {
     pub joints: Vec<[[f64; 2]; 2]>,
 }
 
-/// A tendon as its layout draws it: its count identifier, its mark (`S-65`), whether a slab or
+/// A tendon as its layout draws it: its count identifier, its mark (`S-40`), whether a slab or
 /// a beam (banded) tendon, and its drawn line (page units).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -110,6 +110,10 @@ pub struct DesignTendon {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
     pub path: Vec<[f64; 2]>,
+    /// Its own line wasn't found: laid along the nearest drawn tendon's line through its
+    /// identifier.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub derived: bool,
 }
 
 /// A mark printed on a plan and the point it marks (page units).
@@ -134,14 +138,14 @@ pub struct DesignRib {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FootingType {
-    /// Its mark and the alternates printed with it (`F3.0B/P3.0B` → both).
+    /// Its mark and the alternates printed with it (`F2B/P2B` → both).
     pub marks: Vec<String>,
     pub qty: u32,
     /// Width × length × depth, inches.
     pub size_in: [f64; 3],
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reinforcement: String,
-    /// The schedule's title (`HOLD-DOWN FOOTING SCHEDULE (POUR 1)`) and pour.
+    /// The schedule's title (`FOOTING SCHEDULE - POUR 1`) and pour.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub schedule: String,
     #[serde(skip_serializing_if = "String::is_empty")]
