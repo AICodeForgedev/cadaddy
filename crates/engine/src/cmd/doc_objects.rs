@@ -120,6 +120,40 @@ pub(crate) struct Rules {
     pub room_generic_words: Vec<String>,
     /// The most words of a room type read after `ALL` / `EACH`.
     pub room_type_words: usize,
+    /// The words that put a class's object at another object, its host (`OVER`, `ABOVE`, `NEXT
+    /// TO`), each with where it goes there ([`HostRelation::place`]).
+    pub host_relations: Vec<HostRelation>,
+    /// Words that say where a class's object is put (`MOUNTED`, `LOCATED`): with a host and a
+    /// room type (`… MOUNTED OVER THE OUTLET IN GUEST ROOMS`) a note calls for one at each host.
+    pub host_place_words: Vec<String>,
+    /// Words before the rooms a host is looked for in (`IN EACH GUEST ROOM`).
+    pub host_room_words: Vec<String>,
+    /// Words after a host before what tells it from the others of its kind (`… OUTLET BEHIND
+    /// THE TV`, `… DOOR WITH A CARD READER`).
+    pub host_qualifier_words: Vec<String>,
+    /// Words of a host's phrase that name nothing of it (`THE`, `SINGLE GANG`, `LOCATION`).
+    pub host_filler_words: Vec<String>,
+    /// Words that end a host's phrase.
+    pub host_stop_words: Vec<String>,
+    /// Words starting another clause (`AND`): a relation word after one is not the class's.
+    pub host_clause_words: Vec<String>,
+    /// The most words between a class's words and its host relation word.
+    pub host_relation_words: usize,
+    /// A host's words standing for any of several (`LOW VOLTAGE`: a data, TV or telephone outlet).
+    pub host_families: Vec<HostFamily>,
+    /// Element kinds that are never a host (the building's parts: a wall, a room).
+    pub host_not_kinds: Vec<String>,
+    /// How far above, below or beside its host an object goes when the note gives no distance.
+    pub host_offset_in: f64,
+    pub host_offset_source: String,
+    /// How far from a host (feet) the object that tells it apart stands (the card reader at a door).
+    pub host_reach_ft: f64,
+    /// How far outside its room's outline (feet) a host is still the room's (a wall device
+    /// stands in its wall).
+    pub host_room_margin_ft: f64,
+    /// The most model elements read as hosts.
+    pub max_hosts: usize,
+    pub host_source: String,
     pub count_words: BTreeMap<String, u32>,
     /// Words a number after which is a circuit's, a panel's or a sheet's, no count.
     pub number_words: Vec<String>,
@@ -151,6 +185,58 @@ pub(crate) struct Rules {
     /// unit's (`RANGE CONNECTION (2,400VA/SUITE)`).
     pub per_unit_words: Vec<String>,
     pub load_calc_source: String,
+}
+
+/// A word (or words in a row) putting a class's object at its host, and where there: `on` (over
+/// it, at its place and height), `at`, `above`, `below`, `beside`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct HostRelation {
+    pub words: Vec<String>,
+    pub place: String,
+}
+
+/// Host words standing for any of several (`LOW VOLTAGE`: `DATA`, `TV`, `TELEPHONE` …).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct HostFamily {
+    pub words: String,
+    pub any: Vec<String>,
+}
+
+/// The objects a note puts its class's object at (`WIRELESS ACCESS POINT MOUNTED OVER THE LOW
+/// VOLTAGE OUTLET BEHIND THE TV IN EACH GUEST ROOM`): one at each of them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Host {
+    /// Where at its host (the relation's `place`): `on`, `at`, `above`, `below`, `beside`.
+    pub place: String,
+    /// The relation's words, as the note says them (`OVER`).
+    pub relation: String,
+    /// The host's words, filler left out (`LOW VOLTAGE OUTLET`).
+    pub words: Vec<String>,
+    /// What tells the host from the others of its kind, each a phrase (`TV`, `CARD READER`).
+    pub qualifiers: Vec<Vec<String>>,
+    /// The room type it is in (`IN EACH GUEST ROOM`: `GUEST ROOM`), empty when the note names none.
+    pub rooms: Vec<String>,
+    /// The distance off the host the note gives (`12" ABOVE`), inches.
+    pub offset_in: Option<f64>,
+    /// The note says where the object is put (`MOUNTED`, `LOCATED`).
+    pub placed: bool,
+    /// The note speaks of every such host (`OVER EACH OUTLET`, `OVER THE OUTLETS`), not of one
+    /// (`MOUNTED OVER OUTLET`: a keynote's, the outlet at its marker).
+    pub each: bool,
+}
+
+impl Host {
+    /// The host as the note says it (`LOW VOLTAGE OUTLET BEHIND TV`).
+    pub(crate) fn said(&self) -> String {
+        let mut out = self.words.join(" ");
+        for q in &self.qualifiers {
+            out.push_str(" / ");
+            out.push_str(&q.join(" "));
+        }
+        out
+    }
 }
 
 pub(crate) fn rules() -> &'static Rules {
@@ -489,6 +575,8 @@ pub(crate) struct Named {
     /// The note calls for objects of the class ([`calls_for`]); false: it only says how to wire
     /// or build the ones there are, and proposes none.
     pub calls: bool,
+    /// The objects the note puts it at, one at each ([`host_after`]); `None` when it names none.
+    pub host: Option<Host>,
 }
 
 /// Whether a note's sentence `w` calls for objects of the class whose words start at `class_at`
@@ -522,8 +610,15 @@ pub(crate) fn note_objects(text: &str) -> Vec<Named> {
         let all = w.get(first.saturating_sub(2)..first).unwrap_or(&[]).iter().any(|x| r.all_words.iter().any(|a| a.eq_ignore_ascii_case(x)));
         let rooms = if all { Vec::new() } else { room_type_after(&w, first) };
         let given = note_count_given(part, c);
-        let calls = calls_for(&w, first, given);
-        out.push(Named { class: c, count: given.unwrap_or(1), given, via: connection_via(part).unwrap_or(via), all, rooms, calls });
+        let mut host = if all { None } else { host_after(&w, class_end(c, &w, first)) };
+        // `IN EACH GUEST ROOM, PROVIDE A WAP OVER THE TV OUTLET`: the rooms named before it.
+        if let Some(h) = host.as_mut().filter(|h| h.rooms.is_empty() && rooms.first().is_some_and(|x| !h.words.contains(x))) {
+            h.rooms = rooms.clone();
+        }
+        // A note saying where it is put at a host in rooms of a type (`… MOUNTED OVER THE OUTLET
+        // IN GUEST ROOMS`) calls for one at each host there.
+        let calls = calls_for(&w, first, given) || host.as_ref().is_some_and(|h| h.placed && !h.rooms.is_empty());
+        out.push(Named { class: c, count: given.unwrap_or(1), given, via: connection_via(part).unwrap_or(via), all, rooms, calls, host });
     }
     out
 }
@@ -548,6 +643,129 @@ fn room_type_after(w: &[String], class_at: usize) -> Vec<String> {
         .take(r.room_type_words.max(1))
         .cloned()
         .collect()
+}
+
+/// Where the class's words end in a note's words `w` (they start at `first`): past the last word
+/// of the first of its word groups the note holds.
+fn class_end(class: &Class, w: &[String], first: usize) -> usize {
+    class
+        .words
+        .iter()
+        .find(|g| !g.is_empty() && g.iter().all(|x| w.iter().any(|y| y.eq_ignore_ascii_case(x))))
+        .and_then(|g| g.iter().filter_map(|x| w.iter().skip(first).position(|y| y.eq_ignore_ascii_case(x)).map(|p| p + first)).max())
+        .map_or(first + 1, |p| p + 1)
+}
+
+/// The host a note's words put its object at, read after the class's words (they end at `from`):
+/// the first host relation word (`OVER`, `ABOVE`, `NEXT TO`), the distance just before it (`12"
+/// ABOVE`, `6 IN. BELOW`), then the host's words up to a stop word; after them, what tells the
+/// host apart (`BEHIND THE TV`, `WITH A CARD READER`) and the rooms it is in (`IN EACH GUEST
+/// ROOM`), in either order. `None` without a relation word or a host word (`MOUNTED AT 48 IN`).
+pub(crate) fn host_after(w: &[String], from: usize) -> Option<Host> {
+    let r = rules();
+    let is = |list: &[String], x: &str| list.iter().any(|a| a.eq_ignore_ascii_case(x));
+    let starts = |at: usize, phrase: &[String]| {
+        !phrase.is_empty() && phrase.iter().enumerate().all(|(k, p)| w.get(at + k).is_some_and(|x| x.eq_ignore_ascii_case(p)))
+    };
+    let relation_at = |at: usize| r.host_relations.iter().find(|rel| starts(at, &rel.words));
+    // The relation within a few words of the class's (`… POINT WILL BE MOUNTED OVER …`), in its
+    // clause (`… DATA OUTLET AND A WAP ABOVE THE CEILING` is another's).
+    let reach = r.host_relation_words.max(1);
+    let (at, rel) = (from..w.len().min(from + reach + 1)).find_map(|i| relation_at(i).map(|rel| (i, rel)))?;
+    if w.get(from..at).is_some_and(|between| between.iter().any(|x| is(&r.host_clause_words, x))) {
+        return None;
+    }
+    let placed = w.get(..at).is_some_and(|before| before.iter().any(|x| is(&r.host_place_words, x)));
+    // `12" ABOVE` (`"` is no word: `12 ABOVE`), `6 IN ABOVE`, `2 FT ABOVE`.
+    let offset_in = {
+        let unit = at.checked_sub(1).and_then(|i| w.get(i)).map(String::as_str);
+        let (num_at, scale) = match unit {
+            Some("IN" | "INCH" | "INCHES") => (at.checked_sub(2), 1.0),
+            Some("FT" | "FOOT" | "FEET") => (at.checked_sub(2), 12.0),
+            _ => (at.checked_sub(1), 1.0),
+        };
+        num_at.and_then(|i| w.get(i)).and_then(|x| x.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v <= 120.0).map(|v| v * scale)
+    };
+    let ends = |x: &str| is(&r.host_stop_words, x) || is(&r.host_room_words, x) || is(&r.host_qualifier_words, x);
+    let filler = |x: &str| is(&r.host_filler_words, x) || x.chars().all(|c| c.is_ascii_digit());
+    // The words of one phrase from `i`: up to a stop, room or qualifier word or another relation.
+    let phrase = |i: usize| -> (Vec<String>, usize) {
+        let mut out = Vec::new();
+        let mut k = i;
+        while let Some(x) = w.get(k) {
+            if ends(x) || (k > i && relation_at(k).is_some()) {
+                break;
+            }
+            if !filler(x) {
+                out.push(x.clone());
+            }
+            k += 1;
+            if out.len() >= 6 {
+                break;
+            }
+        }
+        (out, k)
+    };
+    let (words, mut k) = phrase(at + rel.words.len());
+    if words.is_empty() || !words.iter().any(|x| x.chars().filter(char::is_ascii_alphabetic).count() >= 2) {
+        return None;
+    }
+    // `EACH` / `ALL` before the host's words, or its last word a plural.
+    let each = w.get(at + rel.words.len()..k).is_some_and(|ws| ws.iter().any(|x| is(&r.all_words, x)))
+        || words.last().is_some_and(|x| x.len() > 3 && x.ends_with('S') && !x.ends_with("SS"));
+    let mut host = Host { place: rel.place.clone(), relation: rel.words.join(" "), words, offset_in, placed, each, ..Host::default() };
+    // What follows: the host's qualifiers and its rooms, until a stop word.
+    while let Some(x) = w.get(k) {
+        if is(&r.host_qualifier_words, x) || relation_at(k).is_some() {
+            let skip = relation_at(k).map_or(1, |rel| rel.words.len());
+            let (q, next) = phrase(k + skip);
+            if !q.is_empty() && host.qualifiers.len() < 4 {
+                host.qualifiers.push(q);
+            }
+            k = next.max(k + 1);
+        } else if is(&r.host_room_words, x) {
+            let room: Vec<String> = w
+                .iter()
+                .skip(k + 1)
+                .skip_while(|x| is(&r.all_words, x) || filler(x))
+                .take_while(|x| !is(&r.room_stop_words, x) && !is(&r.all_words, x) && !ends(x))
+                .take(r.room_type_words.max(1))
+                .cloned()
+                .collect();
+            if host.rooms.is_empty() {
+                host.rooms = room;
+            }
+            k += 1;
+            while w.get(k).is_some_and(|x| !ends(x) && relation_at(k).is_none()) {
+                k += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    Some(host)
+}
+
+/// Whether an element's words (`have`: its kind's and its type's, upper case) name every word of
+/// a host phrase: each word in them (a plural the same), a family's words (`LOW VOLTAGE`) by any
+/// of the family's.
+pub(crate) fn names_host(phrase: &[String], have: &[String]) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    let r = rules();
+    let mut rest: Vec<String> = phrase.to_vec();
+    let mut families: Vec<(Vec<String>, &HostFamily)> = r.host_families.iter().map(|f| (words(&f.words), f)).filter(|(k, _)| !k.is_empty()).collect();
+    families.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    for (key, fam) in &families {
+        while let Some(i) = (0..rest.len()).find(|&i| rest.get(i..i + key.len()).is_some_and(|win| win == key.as_slice())) {
+            if !fam.any.iter().any(|a| holds(have, a)) {
+                return false;
+            }
+            rest.drain(i..i + key.len());
+        }
+    }
+    rest.iter().all(|x| have.iter().any(|y| y == x || y.strip_suffix('S') == Some(x.as_str()) || x.strip_suffix('S') == Some(y.as_str())))
 }
 
 /// The rooms `class` goes in by trade practice ([`Class::place_words`]), of `rooms` (level, name,
@@ -666,6 +884,9 @@ pub(crate) enum How {
     /// A note calling for it in every room of a type (`IN EACH GUEST SUITE`): one in each such
     /// room, its place in the room not drawn.
     Rooms,
+    /// A note putting it at each object of a kind (`MOUNTED OVER THE LOW VOLTAGE OUTLET IN EACH
+    /// GUEST ROOM`): one at each such object the model has, where it stands.
+    Host,
 }
 
 impl How {
@@ -675,6 +896,7 @@ impl How {
             How::Keynote => "keynote",
             How::Note => "note",
             How::Rooms => "note_rooms",
+            How::Host => "note_host",
         }
     }
 }
@@ -712,6 +934,12 @@ pub(crate) struct Found {
     pub typical: String,
     /// The room it was laid into (its number, else its name), for a typical room's object.
     pub room: String,
+    /// The object it is set at ([`How::Host`]): what it is (`low voltage outlet TV (1A2B)`).
+    pub host: String,
+    /// Its bottom above its floor (feet) where its host gives it, else its class's mounting.
+    pub bottom_ft: Option<f64>,
+    /// Its connection is its host's (a wireless access point over a data outlet).
+    pub host_connects: bool,
 }
 
 /// How many of `class` one load calculation line counts (`RANGE CONNECTION (2,400VA/SUITE):
@@ -1128,5 +1356,72 @@ mod tests {
         assert_eq!(count("RANGE CONNECTION (2,400VA/SUITE):", "KVA", &[f64::NAN]), None);
         assert_eq!(count("RANGE CONNECTION (0VA/SUITE):", "KVA", &[10.0]), None);
         assert_eq!(count("RANGE HOOD (300VA/SUITE):", "KVA", &[3.0]), None, "a hood is no range");
+    }
+
+    /// fix-note-device-per-instance: a note placing its class's object at each host of a kind
+    /// reads the host, what tells it apart, the rooms and the distance; one only naming how its
+    /// object is mounted, or a host in another clause, has none.
+    #[test]
+    fn a_note_putting_an_object_at_each_host_reads_the_host() {
+        let first = |t: &str| note_objects(t).into_iter().next().unwrap_or_else(|| panic!("no class in {t}"));
+        let w = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let n = first("WIRELESS ACCESS POINT MOUNTED OVER THE LOW VOLTAGE OUTLET BEHIND THE TV IN EACH GUEST ROOM.");
+        assert_eq!(n.class.kind, "wireless_access_point");
+        assert!(n.calls);
+        let h = n.host.unwrap_or_else(|| panic!("no host"));
+        assert_eq!((h.place.as_str(), h.relation.as_str(), h.offset_in, h.each), ("on", "OVER", None, false));
+        assert_eq!(
+            (h.words.clone(), h.qualifiers.clone(), h.rooms.clone()),
+            (w(&["LOW", "VOLTAGE", "OUTLET"]), vec![w(&["TV"])], w(&["GUEST", "ROOM"]))
+        );
+        // No call word and no EACH: where it is mounted in rooms of a type calls for one at each.
+        let n = first("THE WIRELESS ACCESS POINT WILL BE MOUNTED OVER THE SINGLE GANG LOW VOLTAGE OUTLET IN GUEST ROOMS BEHIND THE TV LOCATION.");
+        assert!(n.calls);
+        let h = n.host.unwrap_or_else(|| panic!("no host"));
+        assert_eq!(
+            (h.words.clone(), h.qualifiers.clone(), h.rooms.clone()),
+            (w(&["LOW", "VOLTAGE", "OUTLET"]), vec![w(&["TV"])], w(&["GUEST", "ROOMS"]))
+        );
+        // EACH before the host is no room type; a distance before the relation is its offset.
+        let n = first("PROVIDE A DOOR-AJAR JUNCTION BOX 6\" ABOVE EACH DOOR WITH A CARD READER.");
+        assert_eq!(n.class.kind, "door_ajar_box");
+        let h = n.host.unwrap_or_else(|| panic!("no host"));
+        assert_eq!((h.place.as_str(), h.offset_in, h.each), ("above", Some(6.0), true));
+        assert_eq!((h.words.clone(), h.qualifiers.clone(), h.rooms.clone()), (w(&["DOOR"]), vec![w(&["CARD", "READER"])], Vec::<String>::new()));
+        assert_eq!(first("PROVIDE A DOOR AJAR BOX 2 FT BELOW EACH CARD READER.").host.and_then(|h| h.offset_in), Some(24.0));
+        // The rooms named before the class.
+        let h = first("IN EACH GUEST SUITE PROVIDE A WIRELESS ACCESS POINT OVER THE TV OUTLET.").host.unwrap_or_else(|| panic!("no host"));
+        assert_eq!((h.words.clone(), h.rooms.clone()), (w(&["TV", "OUTLET"]), w(&["GUEST", "SUITE"])));
+        // No host: a mounting, a height, a relation in another clause.
+        for t in [
+            "ALL WIRELESS ACCESS POINTS SHALL BE CEILING MOUNTED.",
+            "WIRELESS ACCESS POINT MOUNTED AT 48 IN.",
+            "PROVIDE WIRELESS ACCESS POINT AND CONNECT TO THE SWITCH LOCATED ABOVE THE CEILING.",
+        ] {
+            assert_eq!(first(t).host, None, "{t}");
+        }
+        // Mounted over the outlet, without rooms or a call: how it is mounted, no call.
+        let n = first("WIRELESS ACCESS POINTS SHALL BE MOUNTED OVER THE DATA OUTLET.");
+        assert!(n.host.is_some() && !n.calls);
+        // One host (a keynote's, the outlet at its marker), or every one of a kind.
+        let h = first("PROVIDE DUAL DATA OUTLET WITH WIRELESS ACCESS POINT MOUNTED OVER OUTLET (REQUIRES 2\" CLEARANCE AROUND OUTLET).").host;
+        assert_eq!(h.map(|h| (h.words, h.each)), Some((w(&["OUTLET"]), false)));
+        assert_eq!(first("PROVIDE A WAP ABOVE THE CORRIDOR DATA OUTLETS.").host.map(|h| h.each), Some(true));
+    }
+
+    #[test]
+    fn a_host_phrase_names_an_element_by_its_words_and_their_families() {
+        let have = |t: &str| words(t);
+        let lv = words("LOW VOLTAGE OUTLET");
+        assert!(names_host(&lv, &have("low voltage outlet TV")));
+        assert!(names_host(&lv, &have("data outlet DATA_OUTLET")), "a data outlet is a low voltage outlet");
+        assert!(names_host(&lv, &have("telephone outlets")));
+        assert!(!names_host(&lv, &have("receptacle duplex receptacle")));
+        assert!(!names_host(&lv, &have("low voltage junction box")), "no outlet");
+        assert!(names_host(&words("TV"), &have("low voltage outlet TV")));
+        assert!(names_host(&words("TELEVISION"), &have("catv outlet")));
+        assert!(!names_host(&words("TV"), &have("data outlet")));
+        assert!(names_host(&words("DOORS"), &have("door")));
+        assert!(!names_host(&[], &have("door")));
     }
 }

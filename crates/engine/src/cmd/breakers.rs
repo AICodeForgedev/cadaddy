@@ -636,6 +636,12 @@ fn equipment_load(e: &Entity) -> Option<Dev> {
     if panel.is_empty() || circuit.is_empty() {
         return None;
     }
+    // A whole schedule cell (Q6733, `13,15 (ROOM HEAT PUMP, 20 A 2 P)`): its numbers only.
+    let (panel, circuit) =
+        match super::circuitcell::read(&circuit, Some(&panel), &super::circuitcell::Panels::default()).filter(super::circuitcell::Cell::says_more) {
+            Some(c) => (c.panel.clone(), c.circuit()),
+            None => (panel, circuit),
+        };
     let label = if circuit.to_ascii_uppercase().starts_with(&panel) { circuit.clone() } else { format!("{panel}-{circuit}") };
     let numbers = circuit_numbers(&label, &panel);
     let what = format!("{} {}", kind.trim(), super::bimlook::made_tag(e, "tag").unwrap_or_default());

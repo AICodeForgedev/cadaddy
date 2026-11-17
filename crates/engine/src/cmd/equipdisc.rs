@@ -155,8 +155,9 @@ pub(crate) fn circuit_key(label: &str) -> String {
 
 /// The circuit (`LP1-2,4`) and panel a piece of equipment carries: its element's properties
 /// (filled in or set), else its build record's (`prop:CIRCUIT`, `prop:PANEL`; a bare number with
-/// its panel beside it). None: no circuit a router can name.
-pub(crate) fn circuit_of(e: &Entity) -> Option<(String, String)> {
+/// its panel beside it; a whole schedule cell, Q6733, its schedule's circuit), and the typical
+/// panel copy it names (its unit's own panel, empty when none). None: no circuit a router can name.
+pub(crate) fn circuit_of(e: &Entity, cells: &super::circuitcell::Panels) -> Option<(String, String, String)> {
     let ps = props::read(&e.common.xdata);
     let text = |k: &str| ps.get(k).filter(|p| p.has_value()).map(|p| p.text().trim().to_string()).filter(|v| !v.is_empty());
     let made = |k: &str| super::bimlook::made_prop(e, k).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
@@ -164,6 +165,11 @@ pub(crate) fn circuit_of(e: &Entity) -> Option<(String, String)> {
         Some(c) => (c, text("panel")),
         None => (made("CIRCUIT")?, made("PANEL")),
     };
+    let unit = text(super::propfill::UNIT_PANEL).unwrap_or_default();
+    if let Some(cell) = super::circuitcell::read(&circuit, panel.as_deref(), cells).filter(super::circuitcell::Cell::says_more) {
+        let unit = if unit.is_empty() { cell.copy.clone().unwrap_or_default() } else { unit };
+        return Some((cell.circuit(), cell.panel, unit));
+    }
     let label = match super::printcond::parse_circuit(&circuit) {
         Some((p, n)) => format!("{p}-{n}"),
         None => {
@@ -173,7 +179,7 @@ pub(crate) fn circuit_of(e: &Entity) -> Option<(String, String)> {
         }
     };
     let panel = super::printcond::parse_circuit(&label).map(|(p, _)| p).or(panel).unwrap_or_default();
-    Some((label, panel))
+    Some((label, panel, unit))
 }
 
 /// A device of the model as this step sees it.
@@ -194,6 +200,8 @@ struct Load {
     words: String,
     circuit: String,
     panel: String,
+    /// The typical panel copy its circuit names (its unit's own panel); empty when none.
+    unit: String,
     lo: Vec3,
     hi: Vec3,
     off: Vec2,
@@ -236,6 +244,7 @@ pub(crate) fn placed_here(e: &Entity) -> bool {
 pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let rule = Rule::read();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let cells = super::circuitcell::Panels::of(sp);
     // An earlier pass's connections go; the drawn disconnects it gave a circuit keep theirs (set
     // again below, the same).
     // One placed or moved by hand stays as it stands (Q6722): its load is connected by it.
@@ -273,7 +282,7 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         if loads.len() >= MAX_LOADS || !super::bimlook::made_tag(e, "part").is_some_and(|p| p.to_ascii_lowercase().starts_with("equipment")) {
             continue;
         }
-        let Some((circuit, panel)) = circuit_of(e) else { continue };
+        let Some((circuit, panel, unit)) = circuit_of(e, &cells) else { continue };
         let Some((lo, hi)) = super::conduitroute::mesh_box(e) else { continue };
         let tag = super::bimlook::made_tag(e, "tag").unwrap_or_default().to_string();
         let level = super::bspec::made_level(e).unwrap_or_default();
@@ -294,7 +303,7 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         }
         let off = super::bspec::stacked_by(e);
         let off3 = Vec3::new(off.x, off.y, 0.0);
-        loads.push(Load { handle: e.handle, tag, level, words, circuit, panel, lo: lo - off3, hi: hi - off3, off });
+        loads.push(Load { handle: e.handle, tag, level, words, circuit, panel, unit, lo: lo - off3, hi: hi - off3, off });
     }
     if loads.is_empty() {
         return json!({"loads": 0, "removed": old.len(), "connection_boxes": boxes});
@@ -456,6 +465,12 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             store.set("panel", Prop::new(ld.panel.clone(), Source::computed()));
             store.set("fed_from", Prop::new(format!("panel {}, circuit {}", ld.panel, ld.circuit), Source::computed()));
         }
+        if !ld.unit.is_empty() {
+            store.set(
+                super::propfill::UNIT_PANEL,
+                Prop::new(ld.unit.clone(), Source::computed()).with_note(&format!("the unit panel {} is fed from", ld.tag)),
+            );
+        }
         store.set("serves", Prop::new(ld.tag.clone(), src.clone()));
         store.set(SERVES_HANDLE, Prop::new(ld.handle.hex(), src.clone()));
         store.set("mount_height", Prop::new(((mid - floor) / inch * 100.0).round() / 100.0, src.clone()).with_unit("in"));
@@ -479,6 +494,9 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             if !ld.panel.is_empty() {
                 ps.set("panel", Prop::new(ld.panel.clone(), src.clone()).with_note(&why));
                 ps.set("fed_from", Prop::new(format!("panel {}, circuit {}", ld.panel, ld.circuit), src.clone()));
+            }
+            if !ld.unit.is_empty() {
+                ps.set(super::propfill::UNIT_PANEL, Prop::new(ld.unit.clone(), src.clone()).with_note(&why));
             }
             ps.set("serves", Prop::new(ld.tag.clone(), src.clone()).with_note(&why));
             ps.set(SERVES_HANDLE, Prop::new(ld.handle.hex(), src.clone()));

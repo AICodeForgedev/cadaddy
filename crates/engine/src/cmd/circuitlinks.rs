@@ -26,9 +26,10 @@ pub(crate) const INPUTS: [&str; 2] = ["circuit", "panel"];
 /// The links derived from them: cleared and derived again when either changes.
 pub(crate) const DERIVED: [&str; 8] =
     ["fed_from", "fed_from_handle", "breaker_handle", "breaker", "breaker_type", "gfci_breaker", "poles", "circuit_description"];
-/// Where a built element is: its box, what it connects to and what feeds it. A copy's are its
-/// source's, so it keeps none of them.
-pub(crate) const PLACE: [&str; 3] = ["box", "connects", "fed_by"];
+/// Where a built element is: its box, what it connects to, what feeds it and the typical panel
+/// copy its circuit cell named (its unit's own panel, Q6733). A copy's are its source's, so it
+/// keeps none of them.
+pub(crate) const PLACE: [&str; 4] = ["box", "connects", "fed_by", super::propfill::UNIT_PANEL];
 /// Most elements one call relinks.
 const MAX_RELINK: usize = 200_000;
 /// Most model objects looked at for the panels and breakers.

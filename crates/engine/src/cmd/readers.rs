@@ -1509,7 +1509,9 @@ fn model_devices(
             None => keep.push(ReadDevice {
                 tag: tag.trim().to_string(),
                 at: [at.x, at.y],
-                circuit: circuit_beside(&circuits, *at),
+                // A device of another system (a thermostat, a fire alarm device) takes no branch
+                // circuit from a label beside it (Q6732).
+                circuit: if super::keynotes::unpowered_kind(device_kind(tag)) { String::new() } else { circuit_beside(&circuits, *at) },
                 handle: h.hex(),
                 ..ReadDevice::default()
             }),

@@ -2565,6 +2565,61 @@ fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     p.dist(a + d * t)
 }
 
+/// A stretch of a door's gap beside its door shorter than this (inches) is left as it is (the
+/// frame and the gap's jamb a hair apart).
+const DOOR_GAP_FILL_MIN_IN: f64 = 0.5;
+
+/// The stretches of the span `s0`–`s1` (along a gap) outside every door frame `frames` (from–to
+/// along the gap) that overlaps it, each longer than `min`. None when no frame overlaps the span:
+/// a gap with no door frame in it keeps its opening.
+fn beside_frames(s0: f64, s1: f64, frames: &[(f64, f64)], min: f64) -> Vec<(f64, f64)> {
+    let mut inside: Vec<(f64, f64)> =
+        frames.iter().map(|&(f0, f1)| (f0.max(s0), f1.min(s1))).filter(|(f0, f1)| f1 > f0 && f0.is_finite() && f1.is_finite()).collect();
+    if inside.is_empty() {
+        return Vec::new();
+    }
+    inside.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    let mut from = s0;
+    for (f0, f1) in inside {
+        if f0 - from > min {
+            out.push((from, f0));
+        }
+        from = from.max(f1);
+    }
+    if s1 - from > min {
+        out.push((from, s1));
+    }
+    out
+}
+
+/// Whether the box `e0`–`e1` (along a wall `t` thick) stands in a window's span: its middle on
+/// the window's line (through `mid`, along `u`) within `half` of the window's middle, and the box
+/// running along that line (a perpendicular wall's box at the corner is that wall's).
+fn in_window_span(e0: Vec2, e1: Vec2, mid: Vec2, u: Vec2, half: f64, t: f64) -> bool {
+    let m = (e0 + e1) * 0.5 - mid;
+    let len = e0.dist(e1);
+    let along = len <= 1e-9 || u.cross((e1 - e0) * (1.0 / len)).abs() <= DOOR_ALONG_SIN;
+    along && u.perp().dot(m).abs() <= t / 2.0 && u.dot(m).abs() < half
+}
+
+/// Whether the door `l` stands along the line through `g0` in the direction `u` (a wall's `t`
+/// thick): its frame on that line (else its closing direction along it). A door with neither
+/// (a pair's other leaf) is taken as along it.
+fn door_along(l: &Leaf, g0: Vec2, u: Vec2, t: f64) -> bool {
+    match (l.frame, l.along) {
+        (Some((f0, f1)), _) => {
+            let len = f0.dist(f1);
+            len > 1e-9 && u.cross((f1 - f0) * (1.0 / len)).abs() <= DOOR_ALONG_SIN && u.perp().dot((f0 + f1) * 0.5 - g0).abs() <= t
+        }
+        (None, Some(along)) => along.len() > 1e-9 && u.cross(along * (1.0 / along.len())).abs() <= DOOR_ALONG_SIN,
+        (None, None) => true,
+    }
+}
+
+/// A door's frame is along a wall line when it turns off it by at most this (the sine: ~6°).
+const DOOR_ALONG_SIN: f64 = 0.1;
+
 /// Whether a tag at `at` is in the gap `g0`–`g1`: its foot on the gap's line between the gap's
 /// ends, at most `reach` off the line.
 fn tag_in_gap(at: Vec2, g0: Vec2, g1: Vec2, reach: f64) -> bool {
@@ -3611,6 +3666,8 @@ fn plan_level_with(
     let mut corridor_gaps = 0usize;
     // Stretches of a door's gap past a wall parting it, with no door of their own, left open (Q6616).
     let mut parted_open = 0usize;
+    // Stretches of door gaps beside their doors built solid, and their length (Q6728).
+    let mut door_gap_fills = (0usize, 0.0f64);
     let mut crossing_gaps: Vec<(Vec2, Vec2)> = Vec::new();
     let n = pl.walls.len().min(10_000);
     let mut gaps = Vec::new();
@@ -3913,8 +3970,11 @@ fn plan_level_with(
             }
             leaves.extend(leaf);
         }
-        // Covered by a door found from its swing already.
-        let covered = pl.leaves.iter().any(|l| !l.window && (seg_dist(l.a, g0, g1) <= t || l.a.dist(g0) <= t || l.a.dist(g1) <= t));
+        // Covered by a door found from its swing already: hung at the gap, its frame along the
+        // gap's line. A door in a wall meeting the gap's end (its jamb by the gap) is that wall's,
+        // and makes no door opening of this gap (Q6728: a header was built over it, a hole below).
+        let covered =
+            pl.leaves.iter().any(|l| !l.window && (seg_dist(l.a, g0, g1) <= t || l.a.dist(g0) <= t || l.a.dist(g1) <= t) && door_along(l, g0, u, t));
         let Some(w) = pl.walls.get(wi) else { continue };
         let source = w.source;
         let (z0, top) = (pl.z0, w.top);
@@ -3957,12 +4017,35 @@ fn plan_level_with(
                         }
                     })
             };
+            // The doors' frames along the gap (from its start): the new leaves', and those of the
+            // doors found from their swings whose frames lie on its line.
+            let frames: Vec<(f64, f64)> = leaves
+                .iter()
+                .filter(|_| !covered)
+                .map(|(.., (j0, j1), _)| (*j0, *j1))
+                .chain(pl.leaves.iter().filter(|l| !l.window).filter_map(|l| l.frame))
+                .filter(|(f0, f1)| u.perp().dot(*f0 - g0).abs() <= t && u.perp().dot(*f1 - g0).abs() <= t)
+                .map(|(f0, f1)| (u.dot(f0 - g0).min(u.dot(f1 - g0)), u.dot(f0 - g0).max(u.dot(f1 - g0))))
+                .filter(|(f0, f1)| *f1 > 0.0 && *f0 < width)
+                .take(64)
+                .collect();
             for &(s0, s1) in &spans {
                 let (a, b) = (g0 + u * s0, g0 + u * s1);
-                if door_in(s0, s1) || (!no_header && s1 - s0 <= 8.0 * upf) {
+                let with_door = door_in(s0, s1);
+                if with_door || (!no_header && s1 - s0 <= 8.0 * upf) {
                     extra.push((a, b, z0 + pl.door_head, top));
                 } else {
                     parted_open += 1;
+                }
+                // A door's opening is its frame, not the plan's gap (Q6728): the span's stretches
+                // beside the doors in it (the gap drawn wider than the door, two doors in one gap)
+                // are wall, solid up to the header.
+                if with_door {
+                    for (f0, f1) in beside_frames(s0, s1, &frames, DOOR_GAP_FILL_MIN_IN * k) {
+                        extra.push((g0 + u * f0, g0 + u * f1, z0, z0 + pl.door_head));
+                        door_gap_fills.0 += 1;
+                        door_gap_fills.1 += f1 - f0;
+                    }
                 }
             }
             if !leaves.is_empty() {
@@ -4089,6 +4172,14 @@ fn plan_level_with(
         notes.push(format!(
             "{}: {parted_open} stretches of a door's gap past a wall crossing it (no door of their own) left open: the door's header stops at that wall.",
             level.name
+        ));
+    }
+    if door_gap_fills.0 > 0 {
+        notes.push(format!(
+            "{}: {} stretches ({:.1} ft) of door gaps beside their doors (the plan's gap wider than the door or doors in it) built solid up to the header: a wall's door opening is its door's frame (Q6728).",
+            level.name,
+            door_gap_fills.0,
+            door_gap_fills.1 / upf
         ));
     }
     if !crossing_gaps.is_empty() {
@@ -5310,13 +5401,11 @@ fn set_window(
             o.cuts.push(Cut { s0: *s0, s1: *s1, window: true, head, sill, lift: 0.0 });
         }
     }
-    // The slots it spans were built solid: the window stands there instead.
+    // The slots it spans were built solid: the window stands there instead. Only on its own
+    // line: a wall meeting it at a corner keeps what was built in it (Q6728).
     for o in pl.walls.iter_mut().take(MAX_OBJECTS) {
         let t = o.thickness;
-        o.extra.retain(|(e0, e1, ..)| {
-            let m = (*e0 + *e1) * 0.5 - host.mid;
-            !(host.u.perp().dot(m).abs() <= t / 2.0 && host.u.dot(m).abs() < half)
-        });
+        o.extra.retain(|(e0, e1, ..)| !in_window_span(*e0, *e1, host.mid, host.u, half, t));
     }
     pl.leaves.push(Leaf {
         a,
@@ -7666,6 +7755,100 @@ mod tests {
         let (pl, notes) = building(Vec::new(), door_at_a(), (10.0, 14.0));
         let heads = heads_on_line(&pl, 15.0);
         assert!(heads.iter().any(|(x0, x1)| (x0 - 10.0).abs() < 0.1 && (x1 - 14.0).abs() < 0.1), "{heads:?} {notes:?}");
+    }
+
+    /// Q6728: a wall's door openings are its doors', not the plan's gap: a gap wider than the
+    /// door(s) in it is solid wall beside them (below the header), and the wall between two doors
+    /// in one gap stays solid.
+    #[test]
+    fn a_gap_wider_than_its_doors_is_wall_beside_them() {
+        // A 40' x 30' building of 6" walls, an inside wall line on y = 15 broken at `gap`.
+        let building = |gap: (f64, f64), doors: Vec<(&'static str, EntityKind)>| {
+            let mut lines = Vec::new();
+            lines.extend(wall_x(0.25, 6.0, 0.0, 40.0, &[]));
+            lines.extend(wall_x(29.75, 6.0, 0.0, 40.0, &[]));
+            lines.extend(wall_y(0.25, 6.0, 0.0, 30.0, &[]));
+            lines.extend(wall_y(39.75, 6.0, 0.0, 30.0, &[]));
+            lines.extend(wall_x(15.0, 6.0, 0.5, 39.5, &[gap]));
+            lines.extend(doors);
+            plan_lines_level(lines)
+        };
+        // Whether the wall line on y = 15 is solid at `x` (feet), 40" above the floor.
+        let solid = |pl: &PlanLevel, x: f64| {
+            pl.meshes().iter().filter(|(p, ..)| *p == Part::Wall).any(|(_, m, ..)| solid_at(m, x * 12.0, 15.0 * 12.0, pl.z0 + 40.0))
+        };
+        // Doors' widths along the line (feet) and the gap's open width at 40".
+        let open_ft = |pl: &PlanLevel, gap: (f64, f64)| {
+            let n = ((gap.1 - gap.0) * 48.0).round() as usize;
+            (0..n).filter(|i| !solid(pl, gap.0 + (*i as f64 + 0.5) / 48.0)).count() as f64 / 48.0
+        };
+        // One 3' door hung at the west jamb of a 7'-6" gap (x 10–17.5): before Q6728 the 4'-6"
+        // past it was a hole from the floor to the header.
+        let (pl, notes) = building((10.0, 17.5), vec![swing_ft((10.0, 15.0), 3.0, 0.0, 90.0)]);
+        assert_eq!(pl.leaves.iter().filter(|l| !l.window).count(), 1, "{notes:?}");
+        assert!(!solid(&pl, 11.5), "the door's opening is open: {notes:?}");
+        for x in [13.5, 15.0, 17.0] {
+            assert!(solid(&pl, x), "a hole beside the door at x {x}: {notes:?}");
+        }
+        assert!((open_ft(&pl, (10.0, 17.5)) - 3.0).abs() < 0.1, "open {} ft for a 3' door: {notes:?}", open_ft(&pl, (10.0, 17.5)));
+        assert!(notes.iter().any(|n| n.contains("beside their doors") && n.contains("built solid")), "{notes:?}");
+        // Two 3' doors 15" apart in one gap (two rooms' entries off a corridor, x 10–17.25):
+        // each its own opening, the wall between them solid.
+        let gap = (10.0, 17.25);
+        let doors = vec![swing_ft((10.0, 15.0), 3.0, 0.0, 90.0), swing_ft((17.25, 15.0), 3.0, 90.0, 180.0)];
+        let (pl, notes) = building(gap, doors);
+        assert_eq!(pl.leaves.iter().filter(|l| !l.window).count(), 2, "{notes:?}");
+        assert!(!solid(&pl, 11.5) && !solid(&pl, 15.75), "the doors' openings: {notes:?}");
+        assert!(solid(&pl, 13.625), "a hole between the two doors: {notes:?}");
+        assert!((open_ft(&pl, gap) - 6.0).abs() < 0.1, "open {} ft for two 3' doors: {notes:?}", open_ft(&pl, gap));
+        // A door hung 6" in from its gap's jamb (its leaf drawn off the jamb line): wall on both
+        // sides of it.
+        let (pl, notes) = building((10.0, 14.0), vec![swing_ft((10.5, 15.0), 3.0, 0.0, 90.0)]);
+        assert!(solid(&pl, 10.2) && solid(&pl, 13.8) && !solid(&pl, 12.0), "{notes:?}");
+        // A door filling its gap: open across it, nothing filled.
+        let (pl, notes) = building((10.0, 13.0), vec![swing_ft((10.0, 15.0), 3.0, 0.0, 90.0)]);
+        assert!((open_ft(&pl, (10.0, 13.0)) - 3.0).abs() < 0.1, "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("beside their doors")), "{notes:?}");
+    }
+
+    /// Q6728: a window placed at its tag clears the solid slots of its own wall line only; a
+    /// wall meeting its line at a corner keeps its boxes.
+    #[test]
+    fn a_windows_span_takes_out_only_its_own_lines_slots() {
+        let (mid, u) = (Vec2::new(100.0, 0.0), Vec2::new(1.0, 0.0));
+        // A slot on the window's line within its span: cleared.
+        assert!(in_window_span(Vec2::new(98.0, 0.0), Vec2::new(102.0, 0.0), mid, u, 24.0, 6.0));
+        // Past its end: kept.
+        assert!(!in_window_span(Vec2::new(130.0, 0.0), Vec2::new(134.0, 0.0), mid, u, 24.0, 6.0));
+        // A perpendicular wall's box whose middle falls on the window's line: kept.
+        assert!(!in_window_span(Vec2::new(110.0, -2.0), Vec2::new(110.0, 2.0), mid, u, 24.0, 6.0));
+    }
+
+    /// Q6728: a door in a wall meeting a gap's end (its jamb at the gap) is that wall's: the gap is
+    /// no door opening of its own, and gets no door header over it.
+    #[test]
+    fn a_door_in_the_wall_at_a_gaps_end_makes_no_door_opening_of_the_gap() {
+        // A 40' x 30' building; an inside wall line on y = 15 broken from x = 10 to 20 (a room
+        // open to the hall beside it); a wall on x = 10.25 from the south wall up to y = 11.75,
+        // a 3' door hung above it (hinge at y = 14.75, by the gap's west end, its leaf drawn open
+        // to the west).
+        let mut lines = Vec::new();
+        lines.extend(wall_x(0.25, 6.0, 0.0, 40.0, &[]));
+        lines.extend(wall_x(29.75, 6.0, 0.0, 40.0, &[]));
+        lines.extend(wall_y(0.25, 6.0, 0.0, 30.0, &[]));
+        lines.extend(wall_y(39.75, 6.0, 0.0, 30.0, &[]));
+        lines.extend(wall_x(15.0, 6.0, 0.5, 39.5, &[(10.0, 20.0)]));
+        lines.extend(wall_y(10.25, 6.0, 0.5, 11.75, &[]));
+        lines.push(swing_ft((10.25, 14.75), 3.0, 180.0, 270.0));
+        lines.push(("A-DOOR", line_ft((10.25, 14.75), (7.25, 14.75))));
+        let (pl, notes) = plan_lines_level(lines);
+        let doors: Vec<&Leaf> = pl.leaves.iter().filter(|l| !l.window).collect();
+        assert_eq!(doors.len(), 1, "{notes:?}");
+        let frame = doors[0].frame.unwrap();
+        assert!((frame.0.x - frame.1.x).abs() < 1.0, "the door is the x = 10.25 wall's: {frame:?} {notes:?}");
+        // Before Q6728 a door header ran over the whole 10' gap, the hall open below it.
+        let heads: Vec<(f64, f64)> = heads_on_line(&pl, 15.0).into_iter().filter(|(x0, x1)| *x1 > 10.5 && *x0 < 19.5).collect();
+        assert!(heads.is_empty(), "a header over the gap: {heads:?} {notes:?}");
     }
 
     #[test]
