@@ -28679,8 +28679,13 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             .unwrap_or("")
             .to_string()
     };
+    // An existing-conditions or demolition site plan (its sheet's or view's title) draws what is
+    // there already: no new site work is read off it (Q6710).
+    let existing_plan =
+        |r: &SheetRegion| sitework::existing_sheet(&title_of(&r.number)) || r.view.as_ref().is_some_and(|v| sitework::existing_sheet(&v.title));
+    let mut existing_plans: Vec<String> = Vec::new();
     for r in job.sheet_regions.iter_mut() {
-        if r.not_built == "site/civil" && sitework::trade_site_sheet(&r.discipline, &title_of(&r.number)) {
+        if r.not_built == "site/civil" && sitework::trade_site_sheet(&r.discipline, &title_of(&r.number)) && !existing_plan(r) {
             r.not_built = sitework::SITE_WORK.to_string();
             r.level = sitework::SITE_LEVEL.to_string();
         }
@@ -28688,6 +28693,12 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     let mut picked: Vec<usize> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for (i, r) in job.sheet_regions.iter().enumerate() {
+        if matches!(r.not_built.as_str(), sitework::SITE_WORK | "site/civil") && existing_plan(r) {
+            if !existing_plans.contains(&r.number) {
+                existing_plans.push(r.number.clone());
+            }
+            continue;
+        }
         if r.not_built == sitework::SITE_WORK && seen.insert(r.number.to_ascii_uppercase()) {
             picked.push(i);
         }
@@ -28696,7 +28707,11 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     if picked.is_empty() {
         let d = s.doc()?;
         for (i, r) in job.sheet_regions.iter().enumerate() {
-            if r.not_built != "site/civil" || seen.contains(&r.number.to_ascii_uppercase()) || picked.len() >= rules.max_sheets.max(1) {
+            if r.not_built != "site/civil"
+                || seen.contains(&r.number.to_ascii_uppercase())
+                || picked.len() >= rules.max_sheets.max(1)
+                || existing_plan(r)
+            {
                 continue;
             }
             let Some(sh) = refs.get(i) else { continue };
@@ -28770,13 +28785,16 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
                 .sum::<f64>()
                 / upf;
             lines.push(format!(
-                "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans), {} pole(s) and base(s), {} site equipment ({} moved to where it is drawn), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
+                "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans, {} of the luminaires mounted on it), {} pole(s) and base(s) carrying {} head(s), {} existing left out, {} site equipment ({} moved to where it is drawn), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
                 r.number,
                 fit.method,
                 built.tags.len(),
                 built.lights_on_building,
                 built.equipment_on_building,
+                built.lights_mounted_on_building,
                 built.poles,
+                built.heads,
+                built.existing,
                 built.equipment.iter().filter(|e| e.kind != "pole").count() + built.moved.len(),
                 built.moved.len(),
                 built.drawn_runs,
@@ -28796,6 +28814,9 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
                 *all.circuits.entry(k).or_default() += v;
             }
             all.findings.extend(built.findings);
+            all.existing += built.existing;
+            all.lights_mounted_on_building += built.lights_mounted_on_building;
+            all.heads += built.heads;
         }
     }
     // The site loads the panel schedules name that no site plan carries: each out of its panel to
@@ -29035,6 +29056,9 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
         "unfitted": unfitted,
         "luminaires": all.tags.len(),
         "poles": all.equipment.iter().filter(|e| e.kind == "pole").count(),
+        "existing_plans": existing_plans,
+        "existing_left_out": all.existing,
+        "on_building_by_mount": all.lights_mounted_on_building,
         "equipment": all.equipment.iter().filter(|e| e.kind != "pole").count(),
         "moved": all.moved.iter().map(|m| m.0.clone()).collect::<Vec<_>>(),
         "runs": all.runs.iter().filter(|r| r.points.len() >= 2).count(),
