@@ -1070,8 +1070,7 @@ fn paint_systems(lines: &[(usize, &str)], primer: bool, src: &dyn Fn(usize) -> S
         .take(32)
         .filter_map(|v| {
             let name = v.get("name")?.as_str()?.trim().to_ascii_lowercase();
-            let words: Vec<String> =
-                v.get("words")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_ascii_uppercase).take(32).collect();
+            let words: Vec<String> = v.get("words")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_ascii_uppercase).take(32).collect();
             (!name.is_empty() && !words.is_empty()).then_some((name, words))
         })
         .collect();

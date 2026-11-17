@@ -1134,22 +1134,18 @@ fn finish_runs(w: &Wall, ctx: &Ctx, sign: f64) -> Vec<FinishRun> {
     // A face's end less than a foot past its ceiling's edge is its joint with the wall it meets
     // (the ceiling stops at that wall's face): it is finished as the run beside it.
     let short = |r: &FinishRun| !r.ceiling && r.s1 - r.s0 < 1.0 * upf;
-    if runs.len() >= 2 {
-        if let Some(first) = runs.first().copied().filter(short)
-            && let Some(next) = runs.get_mut(1).filter(|r| r.ceiling)
-        {
-            next.s0 = first.s0;
-            runs.remove(0);
-        }
+    if let Some(first) = runs.first().copied().filter(short)
+        && let Some(next) = runs.get_mut(1).filter(|r| r.ceiling)
+    {
+        next.s0 = first.s0;
+        runs.remove(0);
     }
-    if runs.len() >= 2 {
-        let n = runs.len();
-        if let Some(last) = runs.last().copied().filter(short)
-            && let Some(prev) = runs.get_mut(n - 2).filter(|r| r.ceiling)
-        {
-            prev.s1 = last.s1;
-            runs.pop();
-        }
+    let n = runs.len();
+    if let Some(last) = runs.last().copied().filter(|r| n >= 2 && short(r))
+        && let Some(prev) = runs.get_mut(n.saturating_sub(2)).filter(|r| r.ceiling)
+    {
+        prev.s1 = last.s1;
+        runs.pop();
     }
     runs
 }
@@ -2544,7 +2540,14 @@ mod tests {
             from: cadaddy_walk3d::WallFrom::Pairs,
             assembly: Some(asm.clone()),
         };
-        let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default(), ceilings: Vec::new() };
+        let ctx = Ctx {
+            upf: 12.0,
+            rooms: Vec::new(),
+            devices: Vec::new(),
+            in_wall: InWallIndex::default(),
+            units: InWallIndex::default(),
+            ceilings: Vec::new(),
+        };
         let mut batch = Batch::default();
         let all = |_: &str| true;
         lay_wall(w, None, &wt, &asm, r, &ctx, 1.0, &mut batch, &all, [EndJoin::default(); 2], [true, true], true, cladding::Run::default(), &[]);
@@ -2643,7 +2646,14 @@ mod tests {
             from: cadaddy_walk3d::WallFrom::Pairs,
             assembly: Some(asm.clone()),
         };
-        let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::new(things, 12.0), units: InWallIndex::default(), ceilings: Vec::new() };
+        let ctx = Ctx {
+            upf: 12.0,
+            rooms: Vec::new(),
+            devices: Vec::new(),
+            in_wall: InWallIndex::new(things, 12.0),
+            units: InWallIndex::default(),
+            ceilings: Vec::new(),
+        };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";
         lay_wall(w, None, &wt, &asm, r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], true, cladding::Run::default(), &[]);
@@ -2991,7 +3001,14 @@ mod tests {
             from: cadaddy_walk3d::WallFrom::Pairs,
             assembly: Some(stucco_wall()),
         };
-        let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default(), ceilings: Vec::new() };
+        let ctx = Ctx {
+            upf: 12.0,
+            rooms: Vec::new(),
+            devices: Vec::new(),
+            in_wall: InWallIndex::default(),
+            units: InWallIndex::default(),
+            ceilings: Vec::new(),
+        };
         let mut batch = Batch::default();
         let only = |t: &str| t == "cladding";
         lay_wall(
@@ -3069,7 +3086,22 @@ mod tests {
             };
             let mut batch = Batch::default();
             let only = |t: &str| t == "finishes" || t == "drywall";
-            lay_wall(&w, None, &wt, &asm, r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], true, cladding::Run::default(), &[]);
+            lay_wall(
+                &w,
+                None,
+                &wt,
+                &asm,
+                r,
+                &ctx,
+                1.0,
+                &mut batch,
+                &only,
+                [EndJoin::default(); 2],
+                [true, true],
+                true,
+                cladding::Run::default(),
+                &[],
+            );
             batch.pieces.into_iter().filter(|p| p.kind == "paint").collect()
         };
         let face = |p: &Piece| p.extra.iter().find(|x| x.0 == "face").map(|x| x.1.clone()).unwrap_or_default();
@@ -3103,14 +3135,13 @@ mod tests {
         // Side 1's ceiling built as two triangles, stopping 6" short of the wall's end (at the
         // wall it meets) and side 2's 30" short: the 6" is the joint, finished to the ceiling;
         // the 30" has no ceiling over it, finished to the wall's top.
-        let tris = |y0: f64, y1: f64, x1: f64| CeilingEl::new(
-            "L1".into(),
-            vec![
-                vec![Vec2::new(0.0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1)],
-                vec![Vec2::new(0.0, y0), Vec2::new(x1, y1), Vec2::new(0.0, y1)],
-            ],
-            96.0,
-        );
+        let tris = |y0: f64, y1: f64, x1: f64| {
+            CeilingEl::new(
+                "L1".into(),
+                vec![vec![Vec2::new(0.0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1)], vec![Vec2::new(0.0, y0), Vec2::new(x1, y1), Vec2::new(0.0, y1)]],
+                96.0,
+            )
+        };
         let p = paint(vec![tris(2.4375, 120.0, 234.0), tris(-120.0, -2.4375, 210.0)], &r);
         let top = |x: &Piece| x.blocks.iter().map(|b| b.z1).fold(f64::NEG_INFINITY, f64::max);
         for x in p.iter().filter(|x| face(x) == "side 1") {
@@ -3148,7 +3179,8 @@ mod tests {
         };
         let plaster_y = |rooms: Vec<RoomEl>, external: bool| -> (f64, bool) {
             let asm = Assembly { external, ..stucco_wall() };
-            let ctx = Ctx { upf: 12.0, rooms, devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default(), ceilings: Vec::new() };
+            let ctx =
+                Ctx { upf: 12.0, rooms, devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default(), ceilings: Vec::new() };
             let mut batch = Batch::default();
             let all = |_: &str| true;
             let turned = Facing::Turned
@@ -3205,7 +3237,14 @@ mod tests {
             from: cadaddy_walk3d::WallFrom::Pairs,
             assembly: None,
         };
-        let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default(), ceilings: Vec::new() };
+        let ctx = Ctx {
+            upf: 12.0,
+            rooms: Vec::new(),
+            devices: Vec::new(),
+            in_wall: InWallIndex::default(),
+            units: InWallIndex::default(),
+            ceilings: Vec::new(),
+        };
         let all = |_: &str| true;
         lay_wall(
             &walls[1],
@@ -3248,7 +3287,14 @@ mod tests {
             from: cadaddy_walk3d::WallFrom::Pairs,
             assembly: None,
         };
-        let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default(), ceilings: Vec::new() };
+        let ctx = Ctx {
+            upf: 12.0,
+            rooms: Vec::new(),
+            devices: Vec::new(),
+            in_wall: InWallIndex::default(),
+            units: InWallIndex::default(),
+            ceilings: Vec::new(),
+        };
         let all = |_: &str| true;
         let mut joints = Vec::new();
         let mut panels = Vec::new();
@@ -3335,7 +3381,14 @@ mod tests {
             from: cadaddy_walk3d::WallFrom::Pairs,
             assembly: Some(asm.clone()),
         };
-        let ctx = Ctx { upf: 12.0, rooms, devices: Vec::new(), in_wall: InWallIndex::new(things, 12.0), units: InWallIndex::new(units, 12.0), ceilings: Vec::new() };
+        let ctx = Ctx {
+            upf: 12.0,
+            rooms,
+            devices: Vec::new(),
+            in_wall: InWallIndex::new(things, 12.0),
+            units: InWallIndex::new(units, 12.0),
+            ceilings: Vec::new(),
+        };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";
         lay_wall(w, None, &wt, &asm, r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], true, cladding::Run::default(), &[]);
