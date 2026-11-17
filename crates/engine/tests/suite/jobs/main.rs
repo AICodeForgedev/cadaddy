@@ -106,6 +106,7 @@ mod requirements;
 mod reroutehand;
 mod rerouteone;
 mod riser_storeys;
+mod roof_drainage;
 mod roofframing;
 mod room_number_prop;
 mod rooms3d;

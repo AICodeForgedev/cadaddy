@@ -46,7 +46,7 @@
     { "trades": ["devices", "fixtures"], "tier": "room", "why": "devices and plumbing fixtures" },
     { "trades": ["fire"], "categories": ["sprinklers"], "tier": "room", "why": "sprinkler heads" },
     { "parts": ["grid"], "tier": "room", "why": "ceiling grid" },
-    { "parts": ["floor", "roof", "cricket", "parapet", "roof-drain", "curtainwall", "column", "beam", "footing", "brace", "ground", "site"], "tier": "building", "why": "slabs, roof, structure and site" },
+    { "parts": ["floor", "roof", "cricket", "parapet", "roof-drain", "scupper", "conductor_head", "downspout", "roof_hatch", "ladder", "curtainwall", "column", "beam", "footing", "brace", "ground", "site"], "tier": "building", "why": "slabs, roof, structure and site" },
     { "parts": ["wall"], "words": ["exterior", "ext", "shell", "facade"], "tier": "building", "why": "exterior walls: the shell" },
     { "trades": ["structure", "site"], "tier": "building", "why": "structure and site" },
     { "parts": ["wall", "door", "window", "glass", "ceiling", "soffit", "stair", "railing", "room"], "tier": "floor", "why": "walls, openings, ceilings, stairs, rooms" }

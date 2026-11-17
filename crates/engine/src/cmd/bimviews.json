@@ -2,7 +2,7 @@
   "version": 1,
   "source": "company default: CADaddy BIM views (bim.view.rules edits them per project)",
   "default_view": "systems",
-  "architectural_parts": ["wall", "door", "window", "glass", "curtainwall", "floor", "roof", "cricket", "parapet", "roof-drain", "stair", "railing", "room", "ceiling", "soffit"],
+  "architectural_parts": ["wall", "door", "window", "glass", "curtainwall", "floor", "roof", "cricket", "parapet", "roof-drain", "scupper", "conductor_head", "downspout", "roof_hatch", "ladder", "stair", "railing", "room", "ceiling", "soffit"],
   "context_parts": ["floor"],
   "level_context_parts": ["wall", "door", "window", "glass", "curtainwall", "floor", "ceiling", "soffit", "stair", "railing", "room", "column", "beam", "brace"],
   "cabinet_parts": ["casework"],
