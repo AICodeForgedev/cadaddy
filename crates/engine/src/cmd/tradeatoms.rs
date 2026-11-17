@@ -1116,12 +1116,6 @@ impl Ctx {
         self.rooms.iter().find(|r| r.level.eq_ignore_ascii_case(level) && cadaddy_geom::point_in_polygon(&r.outline, p))
     }
 
-    /// The underside of the lowest ceiling or soffit of a level over a plan point, if one is
-    /// over it.
-    pub(crate) fn ceiling_at(&self, level: &str, p: Vec2) -> Option<f64> {
-        self.ceiling_el_at(level, p).map(|c| c.z)
-    }
-
     /// The lowest ceiling or soffit of a level over a plan point, if one is over it.
     pub(crate) fn ceiling_el_at(&self, level: &str, p: Vec2) -> Option<&CeilingEl> {
         self.ceilings.iter().filter(|c| c.covers(p) && c.level.eq_ignore_ascii_case(level)).min_by(|a, b| a.z.total_cmp(&b.z))
