@@ -718,6 +718,8 @@ struct Tops {
     studs_into: usize,
     plates_into: usize,
     sample: Vec<Value>,
+    /// By level: walls, cut down, taken up, drawn into the framing, studs and plates into it.
+    by_level: BTreeMap<String, [usize; 6]>,
 }
 
 impl Tops {
@@ -726,16 +728,21 @@ impl Tops {
             return;
         }
         self.walls += 1;
+        let lv = self.by_level.entry(w.level.clone()).or_default();
+        lv[0] += 1;
         // The wall's body as drawn: into the framing over it.
         let body = Block::new(w.at(w.s0, 0.0), w.at(w.s1, 0.0), w.t, w.zf, w.zt);
         if !over.hit(&body, 0.05 * k).is_empty() {
             self.bodies_into += 1;
+            lv[3] += 1;
         }
         let Some(t) = top else { return };
         if t.z < w.zt {
             self.lowered += 1;
+            lv[1] += 1;
         } else {
             self.raised += 1;
+            lv[2] += 1;
         }
         self.bearing += usize::from(t.bearing);
         self.under_sheathing += usize::from(t.why.contains("sheathing"));
@@ -751,10 +758,14 @@ impl Tops {
         }
         for p in pieces.iter().filter(|p| p.trade == "framing" && matches!(p.kind, "stud" | "plate" | "track")) {
             if p.blocks.iter().any(|b| !over.hit(b, 0.05 * k).is_empty()) {
-                if p.kind == "stud" {
+                let stud = p.kind == "stud";
+                if stud {
                     self.studs_into += 1;
                 } else {
                     self.plates_into += 1;
+                }
+                if let Some(lv) = self.by_level.get_mut(&p.level) {
+                    lv[if stud { 4 } else { 5 }] += 1;
                 }
             }
         }
@@ -792,6 +803,9 @@ impl Tops {
                 "studsIntoFraming": self.studs_into,
                 "platesIntoFraming": self.plates_into,
                 "sample": self.sample,
+                "byLevel": self.by_level.iter().map(|(l, v)| (l.clone(), json!({
+                    "walls": v[0], "lowered": v[1], "raised": v[2], "bodiesInto": v[3], "studsInto": v[4], "platesInto": v[5],
+                }))).collect::<serde_json::Map<String, Value>>(),
                 "source": r.source_text("framing.plate_under_framing"),
             }),
         );
@@ -2198,7 +2212,7 @@ mod tests {
         let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default() };
         let mut batch = Batch::default();
         let all = |_: &str| true;
-        lay_wall(w, &wt, &asm, r, &ctx, 1.0, &mut batch, &all, [EndJoin::default(); 2], [true, true], true, cladding::Run::default());
+        lay_wall(w, None, &wt, &asm, r, &ctx, 1.0, &mut batch, &all, [EndJoin::default(); 2], [true, true], true, cladding::Run::default());
         batch.pieces
     }
 
@@ -2297,7 +2311,7 @@ mod tests {
         let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::new(things, 12.0), units: InWallIndex::default() };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";
-        lay_wall(w, &wt, &asm, r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], true, cladding::Run::default());
+        lay_wall(w, None, &wt, &asm, r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], true, cladding::Run::default());
         (batch.pieces.clone(), batch)
     }
 
@@ -2645,7 +2659,21 @@ mod tests {
         let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default() };
         let mut batch = Batch::default();
         let only = |t: &str| t == "cladding";
-        lay_wall(&w, &wt, &stucco_wall(), &r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], false, cladding::Run::default());
+        lay_wall(
+            &w,
+            None,
+            &wt,
+            &stucco_wall(),
+            &r,
+            &ctx,
+            1.0,
+            &mut batch,
+            &only,
+            [EndJoin::default(); 2],
+            [true, true],
+            false,
+            cladding::Run::default(),
+        );
         assert!(batch.pieces.iter().all(|x| x.trade == "cladding"));
         assert!(batch.pieces.iter().any(|x| x.kind == "screed" && has(x, "at", "the floor line")));
     }
@@ -2676,6 +2704,7 @@ mod tests {
             let turned = Facing::Turned
                 == lay_wall(
                     &wall(20.0, Vec::new()),
+                    None,
                     &wt,
                     &asm,
                     &Rules::default(),
@@ -2727,7 +2756,21 @@ mod tests {
         };
         let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default() };
         let all = |_: &str| true;
-        lay_wall(&walls[1], &wt, &stucco_wall(), &Rules::default(), &ctx, 1.0, &mut batch, &all, j[1], [true, true], true, cladding::Run::default());
+        lay_wall(
+            &walls[1],
+            None,
+            &wt,
+            &stucco_wall(),
+            &Rules::default(),
+            &ctx,
+            1.0,
+            &mut batch,
+            &all,
+            j[1],
+            [true, true],
+            true,
+            cladding::Run::default(),
+        );
         assert_eq!(count(&batch.pieces, "corner_aid"), 1);
         assert_eq!(count(&batch.pieces, "casing_bead"), 0, "no free end");
     }
@@ -2759,7 +2802,21 @@ mod tests {
         let mut panels = Vec::new();
         for (i, wl) in walls.iter().take(3).enumerate() {
             let mut batch = Batch::default();
-            lay_wall(wl, &wt, &stucco_wall(), &Rules::default(), &ctx, 1.0, &mut batch, &all, [EndJoin::default(); 2], [true, true], true, runs[i]);
+            lay_wall(
+                wl,
+                None,
+                &wt,
+                &stucco_wall(),
+                &Rules::default(),
+                &ctx,
+                1.0,
+                &mut batch,
+                &all,
+                [EndJoin::default(); 2],
+                [true, true],
+                true,
+                runs[i],
+            );
             joints.push(batch.pieces.iter().filter(|x| x.kind == "control_joint").map(|x| x.blocks[0].a.x).collect::<Vec<f64>>());
             panels.push(count(&batch.pieces, "plaster"));
         }
@@ -2770,6 +2827,7 @@ mod tests {
         let mut batch = Batch::default();
         lay_wall(
             &walls[1],
+            None,
             &wt,
             &stucco_wall(),
             &Rules::default(),
@@ -2824,6 +2882,7 @@ mod tests {
         let only = |t: &str| t == "framing";
         lay_wall(
             w,
+            None,
             &wt,
             &asm,
             &Rules::default(),
