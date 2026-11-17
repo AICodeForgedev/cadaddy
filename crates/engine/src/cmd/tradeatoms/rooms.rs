@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod membrane;
+
 /// Most rooms and ceilings laid out.
 const MAX_ROOMS: usize = 100_000;
 
@@ -246,15 +248,38 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             (t, src)
         });
         let membrane = if ct.is_none() { rated_membrane(sp, r, &level, room_spec) } else { None };
-        let layers: Vec<(String, f64, Source)> = match typed.or_else(|| membrane.map(|(t, why)| (t, Source::from_doc(SourceKind::Rule, &why)))) {
-            Some((t, src)) => {
-                t.layers.iter().filter(|l| is_board(l)).take(12).map(|l| (l.material.clone(), l.thickness_in.max(0.25), src.clone())).collect()
-            }
+        let rated = typed.as_ref().is_some_and(|(t, _)| rating_of(t).is_some()) || membrane.is_some();
+        let bu = match typed.or_else(|| membrane.map(|(t, why)| (t, Source::from_doc(SourceKind::Rule, &why)))) {
+            Some((t, src)) => membrane::BuildUp::of_type(t, &src, r),
             None => {
                 let (board, th, n) = default_ceiling(r);
-                (0..n).map(|_| (board.clone(), th, r.source("drywall.ceiling_board"))).collect()
+                membrane::BuildUp::of_boards(
+                    (0..n).map(|_| membrane::Board { material: board.clone(), th_in: th, src: r.source("drywall.ceiling_board") }).collect(),
+                )
             }
         };
+        // Where it hangs (Q6776): fastened to the framing over it, stacked from that framing's
+        // underside down (its channel, then layer 1, layer 2…); suspended or with no framing
+        // near: its last layer's underside at the room's ceiling height.
+        let floor = sp.level(&level).map(|l| l.elevation_ft * upf).filter(|v| v.is_finite()).unwrap_or(0.0);
+        let over = ctx.over(d, sp);
+        let hang = membrane::hang(&polys, z, floor, &bu, rated, over, r, k);
+        let face = hang.face();
+        let change_in = (face - z) / k;
+        let design_src = room_spec
+            .and_then(|x| x.ceiling_source.as_deref())
+            .map(super::super::mepatoms::rule_source)
+            .unwrap_or_else(|| Source::from_doc(SourceKind::Print, "the built ceiling's height (the room's ceiling height)"));
+        let mut extra: Vec<(&'static str, String, Source)> = vec![("hung_from", hang.why.clone(), hang.src.clone())];
+        if change_in.abs() > 1.0 / 32.0 {
+            extra.push(("ceiling_height_design", membrane::ft_in((z - floor) / k), design_src));
+            extra.push(("ceiling_height_built", membrane::ft_in((face - floor) / k), Source::computed()));
+            extra.push(("ceiling_height_change_in", num_text(change_in), Source::computed()));
+        }
+        tally_hang(batch, &hang, change_in, &level, &room, z, face, floor, k);
+        if want("framing") {
+            membrane::channel(&polys, &bu, &hang, r, &level, &room, e.handle, upf, batch);
+        }
         if want("drywall") {
             // Boarded once every ceiling is known: the ceilings of one plane share one layout.
             let channel_words = r.words("drywall.ceiling_channel_words");
@@ -268,13 +293,20 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
                 host: e.handle,
                 level: level.clone(),
                 room: room.clone(),
-                z,
+                // Layer 1's top (Q6776): under the framing over it less its channel, else its
+                // boards over the room's ceiling height; under framing, sheet by sheet.
+                z: face + bu.boards_in() * k,
                 polys: polys.clone(),
                 area,
                 per,
                 c0,
-                layers: layers.clone(),
+                layers: bu.boards.iter().map(|b| (b.material.clone(), b.th_in, b.src.clone())).collect(),
                 channel,
+                top: hang.under.is_some().then(|| {
+                    let (hang, polys) = (hang.clone(), polys.clone());
+                    Box::new(move |a: Vec2, c: Vec2| hang.top_at(over, &polys, a, c)) as Box<dyn Fn(Vec2, Vec2) -> f64>
+                }),
+                extra: extra.clone(),
             });
         }
         if want("finishes") && !room.is_empty() {
@@ -290,12 +322,73 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
                 p.ty = if coat == 1 && coats > 1 { "primer".into() } else { "finish coat".into() };
                 p.area_sf = area;
                 p = p.computed("coat", coat.to_string()).computed("face", "ceiling");
-                p.custom = Some(plate(polys.first().map(Vec::as_slice).unwrap_or(&[]), z - 0.02 * k * (coat as f64 + 1.0) - 1.25 * k, 0.02 * k));
+                p.custom = Some(plate(polys.first().map(Vec::as_slice).unwrap_or(&[]), face - 0.02 * k * (coat as f64 + 1.0), 0.02 * k));
                 batch.push(p);
             }
         }
     }
     super::ceilboard::board(d, &boards, r, batch, upf, k);
+}
+
+/// Most ceilings listed in the check whose ceiling height and stacked finish disagree.
+const MAX_LISTED: usize = 40;
+
+/// Count how a ceiling hangs for the build's check (`ceilingMembranes`): stacked under the
+/// framing or hung at its height, and where the room's ceiling height and the finish as stacked
+/// disagree (each listed with both).
+#[allow(clippy::too_many_arguments)]
+fn tally_hang(batch: &mut Batch, hang: &membrane::Hang, change_in: f64, level: &str, room: &str, z: f64, face: f64, floor: f64, k: f64) {
+    let c = batch.checks.entry("ceilingMembranes".to_string()).or_insert_with(|| {
+        json!({"rule": "drywall.ceiling_under_framing", "stackedUnderFraming": 0, "hungAtCeilingHeight": 0, "heightChanged": 0, "maxChangeIn": 0.0, "changed": []})
+    });
+    let bump = |c: &mut Value, key: &str| {
+        let n = c.get(key).and_then(Value::as_u64).unwrap_or(0);
+        c[key] = json!(n + 1);
+    };
+    bump(c, if hang.under.is_some() { "stackedUnderFraming" } else { "hungAtCeilingHeight" });
+    if change_in.abs() > 1.0 / 32.0 {
+        bump(c, "heightChanged");
+        let most = c.get("maxChangeIn").and_then(Value::as_f64).unwrap_or(0.0);
+        if change_in.abs() > most.abs() {
+            c["maxChangeIn"] = json!((change_in * 1000.0).round() / 1000.0);
+        }
+        if let Some(list) = c.get_mut("changed").and_then(Value::as_array_mut)
+            && list.len() < MAX_LISTED
+        {
+            list.push(json!({
+                "level": level,
+                "room": room,
+                "design": membrane::ft_in((z - floor) / k),
+                "built": membrane::ft_in((face - floor) / k),
+                "changeIn": (change_in * 1000.0).round() / 1000.0,
+                "why": hang.why,
+            }));
+        }
+    }
+}
+
+/// The ceiling fastened under the framing over a room (Q6776): its channel and boards, inches,
+/// and what it is: the room's ceiling type, else the membrane of the rated assembly over its
+/// level. None where that ceiling is suspended, tile or open, or no type is known. The trade
+/// rules' data (a project's own trade rules come in at the build).
+pub(super) fn under_framing_in(sp: &BuildingSpec, room: &cadaddy_walk3d::SpecRoom, level: &str) -> Option<(f64, String)> {
+    let r = Rules::default();
+    let named = room.ceiling_type.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let (t, why) = match named {
+        Some(n) => (sp.ceiling_types.iter().take(500).find(|t| t.name.trim().eq_ignore_ascii_case(n))?, "the room's ceiling type"),
+        None => (rated_membrane(sp, &r, level, Some(room))?.0, "the membrane of the rated assembly over it"),
+    };
+    if t.kind != cadaddy_walk3d::CeilingKind::Gypsum || !t.layers.iter().any(is_board) {
+        return None;
+    }
+    let bu = membrane::BuildUp::of_type(t, &Source::computed(), &r);
+    if bu.suspended.is_some() {
+        return None;
+    }
+    let total = bu.spacer_in() + bu.boards_in();
+    let channel = bu.spacer.as_ref().map(|s| format!("{} {} and ", inches_text(s.depth_in), s.material)).unwrap_or_default();
+    let n = bu.boards.len();
+    Some((total, format!("{why}, {}: {channel}{n} board layer{}", t.name, if n == 1 { "" } else { "s" })))
 }
 
 /// A board layer of a ceiling build-up.

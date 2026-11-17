@@ -752,6 +752,15 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     })
 }
 
+/// The ceiling fastened under the framing over a room: its channel and boards, inches, and what
+/// it is (the room's ceiling type, else the rated assembly's membrane over its level); None
+/// where that ceiling is suspended, tile or open or no type is known (Q6776). The derived
+/// ceiling height takes it off the underside of the framing, so the room's ceiling is the
+/// underside of the last layer as the trades stack it.
+pub(crate) fn ceiling_under_framing_in(sp: &BuildingSpec, room: &cadaddy_walk3d::SpecRoom, level: &str) -> Option<(f64, String)> {
+    rooms::under_framing_in(sp, room, level)
+}
+
 /// A framing member the floors' and roof's layout makes (a joist or a truss), for the conduit
 /// router (Q6152): the raceways keep to its bays and bore its web only where the hole rules allow.
 #[derive(Clone, Debug)]
@@ -788,6 +797,7 @@ pub(crate) fn framing_members(d: &Drawing, sp: &BuildingSpec) -> Vec<Member> {
         in_wall: InWallIndex::default(),
         units: InWallIndex::default(),
         ceilings: Vec::new(),
+        over: Default::default(),
     };
     let mut batch = Batch::default();
     floors::lay_out(d, sp, &rules, &ctx, &mut batch, &|t: &str| t == "framing");
@@ -834,6 +844,9 @@ pub(crate) struct Ctx {
     pub units: InWallIndex,
     /// The built ceilings and soffits: what a wall's face is finished up to (Q6775).
     pub ceilings: Vec<CeilingEl>,
+    /// The floors' and roof's framing members ([`framing_members`]), laid out once when a layout
+    /// first asks: the walls stop under them (Q6768), the ceilings hang from them (Q6776).
+    over: std::sync::OnceLock<walls::heads::Over>,
 }
 
 /// A built ceiling's or soffit's underside: its level, its plan outline(s) and its height
@@ -1107,7 +1120,13 @@ impl Ctx {
         }
         let in_wall = InWallIndex::new(in_wall, upf);
         let units = InWallIndex::new(units, upf);
-        Ctx { upf, rooms, devices, in_wall, units, ceilings }
+        Ctx { upf, rooms, devices, in_wall, units, ceilings, over: Default::default() }
+    }
+
+    /// The floors' and roof's framing members (joists, trusses, rims) as this build lays them
+    /// out, indexed in plan: laid out the first time a layout asks, then kept.
+    fn over(&self, d: &Drawing, sp: &BuildingSpec) -> &walls::heads::Over {
+        self.over.get_or_init(|| walls::heads::Over::new(framing_members(d, sp), self.upf))
     }
 
     /// The room of a level a plan point is in.

@@ -21,7 +21,7 @@ const SAME_Z_IN: f64 = 0.5;
 const WALL_PAST_IN: f64 = 1.0;
 
 /// A gypsum ceiling to board: the built ceiling element, its faces and its board layers.
-pub(super) struct BoardCeiling {
+pub(super) struct BoardCeiling<'a> {
     pub host: Handle,
     pub level: String,
     pub room: String,
@@ -37,9 +37,14 @@ pub(super) struct BoardCeiling {
     pub layers: Vec<(String, f64, Source)>,
     /// Its type hangs the board on channel or furring (which runs across the framing).
     pub channel: bool,
+    /// Layer 1's top over a plan box (sheet units) where it follows the framing over it
+    /// (Q6776); None: `z` everywhere.
+    pub top: Option<Box<dyn Fn(Vec2, Vec2) -> f64 + 'a>>,
+    /// What every sheet of it carries besides (how it hangs, its built height: Q6776).
+    pub extra: Vec<(&'static str, String, Source)>,
 }
 
-impl BoardCeiling {
+impl BoardCeiling<'_> {
     /// What makes two ceilings one plane besides meeting: level, board build-up.
     fn key(&self) -> String {
         let layers: Vec<String> = self.layers.iter().map(|(m, t, _)| format!("{}@{}", m.trim().to_ascii_uppercase(), num_text(*t))).collect();
@@ -502,6 +507,7 @@ struct Bought {
     cuts: usize,
     area: f64,
     basis: String,
+    extra: Vec<(&'static str, String, Source)>,
 }
 
 /// Board every gypsum ceiling: the planes' sheets, and each ceiling's tape, compound and screws
@@ -557,12 +563,22 @@ pub(super) fn board(d: &Drawing, cs: &[BoardCeiling], r: &Rules, batch: &mut Bat
                     cuts: 0,
                     area: 0.0,
                     basis: why.clone(),
+                    extra: owner.extra.clone(),
                 });
                 e.area += p.area;
                 e.cuts += 1;
                 for poly in p.polys.into_iter().take(64) {
                     if e.parts.len() < 512 {
-                        e.parts.push((poly.iter().map(|q| u * q.x + v * q.y).collect(), zl));
+                        let plan: Vec<Vec2> = poly.iter().map(|q| u * q.x + v * q.y).collect();
+                        // Under the framing over this part where its ceiling follows it (Q6776).
+                        let zp = match &owner.top {
+                            Some(top) => {
+                                let b = cadaddy_geom::Bounds2::from_points(plan.iter().copied());
+                                top(b.min, b.max) - th / 12.0 * upf * (li as f64 + 1.0)
+                            }
+                            None => zl,
+                        };
+                        e.parts.push((plan, zp));
                     }
                 }
             }
@@ -585,6 +601,9 @@ pub(super) fn board(d: &Drawing, cs: &[BoardCeiling], r: &Rules, batch: &mut Bat
             .computed("run", b.basis);
         if b.cuts > 1 {
             p = p.computed("parts", b.cuts.to_string());
+        }
+        for (key, v, src) in b.extra {
+            p = p.with(key, v, src);
         }
         let mut m = super::super::wallgen::empty_mesh();
         for (poly, z) in &b.parts {
@@ -689,6 +708,8 @@ mod tests {
             c0: Vec2::ZERO,
             layers: Vec::new(),
             channel: false,
+            top: None,
+            extra: Vec::new(),
         };
         let polys: Vec<(usize, Vec<Vec2>)> = cs.polys.iter().map(|p| (0, p.clone())).collect();
         let (u, why) = run_of(&Batch::default(), &[&cs], &polys, sz(), &Stock::default(), 12.0);
@@ -700,7 +721,7 @@ mod tests {
         assert!((parts.iter().map(|p| p.area).sum::<f64>() - 300.0 * 144.0).abs() < 1e-6);
     }
 
-    fn ceiling(x0: f64, x1: f64) -> BoardCeiling {
+    fn ceiling(x0: f64, x1: f64) -> BoardCeiling<'static> {
         let (a, b, c, d) = (Vec2::new(x0, 7.25), Vec2::new(x1, 7.25), Vec2::new(x1, 151.25), Vec2::new(x0, 151.25));
         BoardCeiling {
             host: Handle(1),
@@ -713,6 +734,8 @@ mod tests {
             c0: Vec2::ZERO,
             layers: Vec::new(),
             channel: false,
+            top: None,
+            extra: Vec::new(),
         }
     }
 

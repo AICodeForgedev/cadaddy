@@ -14,7 +14,7 @@ use super::*;
 use cadaddy_walk3d::{Assembly, AssemblyLayer, LayerSide};
 
 mod cladding;
-mod heads;
+pub(super) mod heads;
 
 /// Most walls laid out (hostile models).
 const MAX_WALLS: usize = 200_000;
@@ -619,11 +619,8 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     // The floors' and roof's framing over the walls (Q6768): each wall's framing stops under it
     // (the rule off: as drawn, and still checked against it).
     let head_rule = heads::HeadRule::of(r, k);
-    let over = if want("framing") || want("insulation") || want("drywall") {
-        heads::Over::new(super::framing_members(d, sp), ctx.upf)
-    } else {
-        heads::Over::new(Vec::new(), ctx.upf)
-    };
+    let no_over = heads::Over::new(Vec::new(), ctx.upf);
+    let over = if want("framing") || want("insulation") || want("drywall") { ctx.over(d, sp) } else { &no_over };
     let mut tops = Tops::default();
     let mut untyped = 0usize;
     let mut no_layers: BTreeSet<String> = BTreeSet::new();
@@ -650,15 +647,15 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         let ground = w.zf <= ground_z + ctx.upf;
         let run = runs.get(i).copied().unwrap_or_default();
         let pk = packs.get(i).map_or(&[][..], Vec::as_slice);
-        let top = heads::framing_top(w, heads::to_structure(asm), &over, &head_rule, k);
-        tops.count(w, top.as_ref(), &over, k);
+        let top = heads::framing_top(w, heads::to_structure(asm), over, &head_rule, k);
+        tops.count(w, top.as_ref(), over, k);
         let first = batch.pieces.len();
         match lay_wall(w, top.as_ref(), wt, asm, r, ctx, k, batch, want, jn, [corner_mine(0), corner_mine(1)], ground, run, pk) {
             Facing::Turned => turned += 1,
             Facing::RoomsBothSides => both += 1,
             Facing::AsDrawn => {}
         }
-        tops.check(batch.pieces.get(first..).unwrap_or(&[]), &over, k);
+        tops.check(batch.pieces.get(first..).unwrap_or(&[]), over, k);
     }
     tops.report(r, batch);
     // What the stud layout set its studs beside or framed round (Q6623), and what it couldn't.
@@ -2548,6 +2545,7 @@ mod tests {
             in_wall: InWallIndex::default(),
             units: InWallIndex::default(),
             ceilings: Vec::new(),
+            over: Default::default(),
         };
         let mut batch = Batch::default();
         let all = |_: &str| true;
@@ -2654,6 +2652,7 @@ mod tests {
             in_wall: InWallIndex::new(things, 12.0),
             units: InWallIndex::default(),
             ceilings: Vec::new(),
+            over: Default::default(),
         };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";
@@ -3009,6 +3008,7 @@ mod tests {
             in_wall: InWallIndex::default(),
             units: InWallIndex::default(),
             ceilings: Vec::new(),
+            over: Default::default(),
         };
         let mut batch = Batch::default();
         let only = |t: &str| t == "cladding";
@@ -3084,6 +3084,7 @@ mod tests {
                 in_wall: InWallIndex::default(),
                 units: InWallIndex::default(),
                 ceilings,
+                over: Default::default(),
             };
             let mut batch = Batch::default();
             let only = |t: &str| t == "finishes" || t == "drywall";
@@ -3180,8 +3181,15 @@ mod tests {
         };
         let plaster_y = |rooms: Vec<RoomEl>, external: bool| -> (f64, bool) {
             let asm = Assembly { external, ..stucco_wall() };
-            let ctx =
-                Ctx { upf: 12.0, rooms, devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default(), ceilings: Vec::new() };
+            let ctx = Ctx {
+                upf: 12.0,
+                rooms,
+                devices: Vec::new(),
+                in_wall: InWallIndex::default(),
+                units: InWallIndex::default(),
+                ceilings: Vec::new(),
+                over: Default::default(),
+            };
             let mut batch = Batch::default();
             let all = |_: &str| true;
             let turned = Facing::Turned
@@ -3245,6 +3253,7 @@ mod tests {
             in_wall: InWallIndex::default(),
             units: InWallIndex::default(),
             ceilings: Vec::new(),
+            over: Default::default(),
         };
         let all = |_: &str| true;
         lay_wall(
@@ -3295,6 +3304,7 @@ mod tests {
             in_wall: InWallIndex::default(),
             units: InWallIndex::default(),
             ceilings: Vec::new(),
+            over: Default::default(),
         };
         let all = |_: &str| true;
         let mut joints = Vec::new();
@@ -3389,6 +3399,7 @@ mod tests {
             in_wall: InWallIndex::new(things, 12.0),
             units: InWallIndex::new(units, 12.0),
             ceilings: Vec::new(),
+            over: Default::default(),
         };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";
