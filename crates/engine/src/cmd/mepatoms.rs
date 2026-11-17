@@ -167,6 +167,15 @@ pub(crate) struct GangRule {
     pub power_families: Vec<String>,
     /// Why a gang's devices stand at one height, and which (Q6335).
     pub height_source: String,
+    /// A device placed or moved by hand gangs only side by side (Q6746): at most this far between
+    /// its body and the next's along the wall, inches, and this far off its height.
+    pub placed_gap_in: f64,
+    pub placed_height_in: f64,
+    /// How far in front of their faces the line between two devices is looked along for a wall
+    /// between them (two rooms: no shared box), inches (Q6746).
+    pub room_probe_in: f64,
+    /// Why: one room's devices, a hand-placed device side by side only.
+    pub placed_source: String,
 }
 
 /// The box a kind of device takes, on raceway and on cable, and whether it takes a ring.
@@ -2732,10 +2741,10 @@ mod tests {
             spot("switch", 700.0, 48.0),
         ];
         let keys: Vec<String> = ["k1", "k1", "k1", "k1", "k2", "k2", "k3"].iter().map(|k| (*k).to_string()).collect();
-        let by_distance = gang_groups(&spots, 24.0, 6.0, 6.0, 4);
+        let by_distance = gang_groups(&spots, 24.0, 6.0, 6.0, 4, &|_, _| true);
         assert!(by_distance.is_empty(), "{by_distance:?}");
         let rules = rules();
-        let mut g = keyed_groups(&spots, &keys, by_distance.clone(), &rules.gang.power_families, 4);
+        let mut g = keyed_groups(&spots, &keys, by_distance.clone(), &rules.gang.power_families, 4, &|_, _| true);
         for (x, _) in g.iter_mut() {
             x.sort_unstable();
         }
@@ -2743,10 +2752,41 @@ mod tests {
         assert_eq!(g, vec![(vec![0, 1, 2], Some("k1".to_string())), (vec![4, 5], Some("k2".to_string()))], "{g:?}");
         // No keys: the distance's groups as they were; most 2 a box: cut along the wall.
         let none = vec![String::new(); spots.len()];
-        assert!(keyed_groups(&spots, &none, by_distance.clone(), &rules.gang.power_families, 4).is_empty());
-        let two = keyed_groups(&spots, &keys, by_distance, &rules.gang.power_families, 2);
+        assert!(keyed_groups(&spots, &none, by_distance.clone(), &rules.gang.power_families, 4, &|_, _| true).is_empty());
+        let two = keyed_groups(&spots, &keys, by_distance, &rules.gang.power_families, 2, &|_, _| true);
         assert!(two.iter().all(|(x, _)| x.len() == 2), "{two:?}");
         assert_eq!(rules.gang.power_families, ["switch", "receptacle"]);
+    }
+
+    #[test]
+    fn a_gang_keynote_in_every_room_gangs_each_rooms_devices_never_across_a_wall() {
+        use super::build::{GangSpot, gang_groups, keyed_groups};
+        use cadaddy_geom::Vec2;
+        let n = Vec2::new(0.0, 1.0);
+        let spot = |x: f64| GangSpot { level: "L1".into(), family: "receptacle".into(), normal: n, at: Vec2::new(x, 10.0), z: 18.0 };
+        // Three rooms 10 ft wide, two receptacles 30" apart in each, all under one key; and a
+        // pair 12" apart either side of a wall.
+        let spots = vec![spot(30.0), spot(60.0), spot(150.0), spot(180.0), spot(270.0), spot(300.0), spot(354.0), spot(366.0)];
+        let room = |i: usize| spots.get(i).map_or(-1, |s| (s.at.x / 120.0).floor() as i64);
+        let one_room = |i: usize, j: usize| room(i) == room(j);
+        let keys: Vec<String> = (0..6).map(|_| "k".to_string()).chain([String::new(), String::new()]).collect();
+        let by_distance = gang_groups(&spots, 24.0, 6.0, 6.0, 4, &one_room);
+        assert!(by_distance.is_empty(), "the pair 12 in apart stands either side of a wall: {by_distance:?}");
+        let mut free = gang_groups(&spots, 24.0, 6.0, 6.0, 4, &|_, _| true);
+        free.iter_mut().for_each(|g| g.sort_unstable());
+        assert_eq!(free, vec![vec![6, 7]], "with no wall between them they gang");
+        let rules = rules();
+        let mut g: Vec<Vec<usize>> = keyed_groups(&spots, &keys, by_distance, &rules.gang.power_families, 4, &one_room)
+            .into_iter()
+            .map(|mut x| {
+                x.0.sort_unstable();
+                x.0
+            })
+            .collect();
+        g.sort();
+        assert_eq!(g, vec![vec![0, 1], vec![2, 3], vec![4, 5]], "each room's own pair: {g:?}");
+        assert!(rules.gang.placed_gap_in > 0.0 && rules.gang.placed_height_in > 0.0 && rules.gang.room_probe_in > 0.0);
+        assert!(rules.gang.placed_source.contains("by hand"));
     }
 
     #[test]
@@ -2787,14 +2827,14 @@ mod tests {
                 })
                 .collect()
         };
-        let g = sorted(gang_groups(&spots, 24.0, 6.0, 6.0, 4));
+        let g = sorted(gang_groups(&spots, 24.0, 6.0, 6.0, 4, &|_, _| true));
         assert_eq!(g, vec![vec![0, 1, 2]], "{g:?}");
         // Most 2 a box: the row of three is a 2 gang (in order along the wall) and a lone one.
-        let two = gang_groups(&spots, 24.0, 6.0, 6.0, 2);
+        let two = gang_groups(&spots, 24.0, 6.0, 6.0, 2, &|_, _| true);
         assert_eq!(two.len(), 1, "{two:?}");
         assert!(two.first().is_some_and(|g| g.len() == 2 && g.contains(&1)), "two neighbours, the middle one in: {two:?}");
-        assert!(gang_groups(&spots, 24.0, 6.0, 6.0, 1).is_empty());
-        assert!(gang_groups(&spots, f64::NAN, 6.0, 6.0, 4).is_empty());
+        assert!(gang_groups(&spots, 24.0, 6.0, 6.0, 1, &|_, _| true).is_empty());
+        assert!(gang_groups(&spots, f64::NAN, 6.0, 6.0, 4, &|_, _| true).is_empty());
         // The rules: 2 gangs in a 4" square, 3 in a gang box, none past 4.
         let r = rules();
         assert_eq!(r.gang_box(2, false).map(|b| b.item.as_str()), Some("Box, 4\" square"));
