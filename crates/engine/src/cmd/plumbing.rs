@@ -454,6 +454,10 @@ pub(crate) struct LegFixture {
     pub sizes: BTreeMap<String, (f64, String)>,
 }
 
+/// How the height source of a fixture's vertical leg [`fixture_legs`] lays in begins: a leg is
+/// not a stack (the underground plan carries no stack base down from one).
+pub(crate) const LEG_SOURCE: &str = "inferred (fixture leg:";
+
 /// How the height source of a level arm [`fixture_legs`] lays in begins.
 const ARM_SOURCE: &str = "inferred (fixture arm";
 
@@ -678,8 +682,7 @@ pub(crate) fn fixture_legs(sp: &mut BuildingSpec, fixtures: &[LegFixture], same_
                         } else {
                             let mut leg = leg_run(template, &floor_name, vec![f.at], size_in, lo, Some(hi));
                             leg.size_source = size_source.clone();
-                            leg.height_source =
-                                format!("inferred (fixture leg: {what} {sys} from its rough-in {:.0} in, {rough_note})", rough_ft * 12.0);
+                            leg.height_source = format!("{LEG_SOURCE} {what} {sys} from its rough-in {:.0} in, {rough_note})", rough_ft * 12.0);
                             super::provenance::set_run(&mut leg, cadaddy_walk3d::Made::Inferred, lr.leg_basis.clone());
                             *legs_ft.entry(sys.clone()).or_default() += hi - lo;
                             *legs_by_level.entry(f.level.clone()).or_default() += 1;
@@ -726,8 +729,7 @@ pub(crate) fn fixture_legs(sp: &mut BuildingSpec, fixtures: &[LegFixture], same_
                     }
                     let mut leg = leg_run(template, &floor_name, vec![leg_at], size_in, lo, Some(hi));
                     leg.size_source = size_source.clone();
-                    leg.height_source =
-                        format!("inferred (fixture leg: {what} {sys} from its rough-in {:.0} in to its run, {rough_note})", rough_ft * 12.0);
+                    leg.height_source = format!("{LEG_SOURCE} {what} {sys} from its rough-in {:.0} in to its run, {rough_note})", rough_ft * 12.0);
                     super::provenance::set_run(&mut leg, cadaddy_walk3d::Made::Inferred, lr.leg_basis.clone());
                     *legs_ft.entry(sys.clone()).or_default() += hi - lo;
                     *legs_by_level.entry(f.level.clone()).or_default() += 1;
@@ -1563,6 +1565,9 @@ mod tests {
         let again = fixture_legs(&mut sp, &fixtures, &same);
         assert_eq!((again["legs"].as_u64(), again["arms"].as_u64()), (Some(0), Some(0)), "{again}");
         assert_eq!(sp.mep.runs.len(), n);
+        // The underground plan carries the stack on below the slab, never a fixture's vent leg
+        // standing on the ground floor (the water closet's and tub's).
+        assert_eq!(super::super::ugplan::stack_bases(&sp, true).len(), 1);
     }
 
     #[test]

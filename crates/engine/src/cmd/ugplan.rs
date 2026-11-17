@@ -1583,7 +1583,9 @@ pub(crate) fn stack_bases(sp: &BuildingSpec, vent_below: bool) -> Vec<MepRun> {
         }
         let sys = run.system.to_ascii_uppercase();
         let drainage = cadaddy_mepfix::wordrules::words("pipes.drain_systems").contains(&sys.as_str()) || (vent_below && sys == "V");
-        if !drainage || !run.level.eq_ignore_ascii_case(&slab) || ug_system(&run.system) {
+        // A fixture's vertical leg (its vent up from the floor) is not a stack.
+        if !drainage || !run.level.eq_ignore_ascii_case(&slab) || ug_system(&run.system) || run.height_source.starts_with(super::plumbing::LEG_SOURCE)
+        {
             continue;
         }
         let (Some(at), Some(_)) = (run.points.first(), run.top_ft) else { continue };
