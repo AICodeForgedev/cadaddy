@@ -210,7 +210,7 @@ pub(crate) fn lumber_depth(nominal: u32) -> f64 {
 }
 
 /// A `2xN` in a text (`2X6`, `2x10`): N.
-fn two_by(up: &str) -> Option<(usize, u32)> {
+pub(super) fn two_by(up: &str) -> Option<(usize, u32)> {
     let b = up.as_bytes();
     let mut i = 0;
     while i + 2 < b.len() {
@@ -229,7 +229,7 @@ fn two_by(up: &str) -> Option<(usize, u32)> {
 }
 
 /// A count printed before a thing: `(3)` anywhere, else `3-` / `3 -` / `3 ` just before `at`.
-fn count_before(up: &str, at: usize) -> Option<u32> {
+pub(super) fn count_before(up: &str, at: usize) -> Option<u32> {
     if let Some(i) = up.find('(')
         && let Some(j) = up.get(i + 1..).and_then(|r| r.find(')'))
         && let Ok(n) = up.get(i + 1..i + 1 + j).unwrap_or_default().trim().parse::<u32>()

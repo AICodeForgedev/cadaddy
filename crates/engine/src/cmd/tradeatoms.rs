@@ -12,7 +12,8 @@
 //! - **Framing** (`walls`, `floors`): studs at their spacing per wall type (king and jack studs
 //!   at openings, cripples over and under them), plates or tracks top and bottom cut to stock,
 //!   headers, fire blocking, backing behind the devices, casework and accessories that need it,
-//!   sheathing panels; floor joists, rim and subfloor panels and roof trusses where the
+//!   sheathing panels; the shear walls the framing plans tag (`shear`), with their schedule's
+//!   panels, stud packs, hold-downs and sill fasteners; floor joists, rim and subfloor panels and roof trusses where the
 //!   documents give the floor and roof framing.
 //! - **Masonry**: a wall type's block courses.
 //! - **Drywall**: each sheet of each layer on each face, laid out over the wall's face with the
@@ -64,6 +65,7 @@ mod layout;
 mod openings;
 mod rooms;
 pub(crate) mod sections;
+pub(crate) mod shear;
 mod walls;
 
 pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
@@ -86,7 +88,7 @@ const LAYER_PREFIX: &str = "3D-Atoms-";
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("bim.atoms.build", "Lay Out Trade Pieces", run_build).long()
-            .params("{trades?: [concrete|framing|connectors|masonry|drywall|insulation|cladding|firestopping|finishes|openings|specialties] (default all; framing and connectors are built together)} → {pieces, byTrade: {trade: {kind: n}}, ms, notes, indexRows}: the built model's walls, floors, ceilings, rooms, doors and windows laid out again as their trades' pieces (model.build does this itself); the pieces of the trades named are replaced, the count index rebuilt"),
+            .params("{trades?: [concrete|framing|connectors|masonry|drywall|insulation|cladding|firestopping|finishes|openings|specialties] (default all; framing and connectors are built together)} → {pieces, byTrade: {trade: {kind: n}}, ms, notes, indexRows, shear_walls: [{level, from (the level whose plans tagged the lines it carries up), lines, tagged_ft, sheathed_ft, panels, holdowns, holdowns_tagged, stud_packs, pack_studs, sill_fasteners, lines_detail: [{mark, sheet, from, to, length_ft, walls, holdowns: [{at, by (its tag's mark, or rule)}]}]}] (null: the documents tag no shear wall)}: the built model's walls, floors, ceilings, rooms, doors and windows laid out again as their trades' pieces (model.build does this itself); the pieces of the trades named are replaced, the count index rebuilt"),
         CommandSpec::new("bim.atoms.report", "Trade Pieces Report", run_report)
             .params("{level?, trade?, group_by?: kind|item (default kind)} → {levels: [{level, trades: [{trade, rows: [{kind, item?, count, pieces?, length_ft, area_sf?, volume_cf?, volume_cy?, weight_lb?}], waste_factor?}]}], totals: {trade: {kind: {count, pieces?, length_ft, area_sf?, volume_cy?, weight_lb?, with_waste?: {pieces, area_sf?, volume_cy?}}}}, compare: [{what, documents, source, model, model_query, difference_pct?}], answer_ms: {query: ms}, rules_from: {documents, defaults, project}}: per level and trade the pieces and their totals from the count index, beside the quantities the documents give")
             .noundo(),
@@ -115,6 +117,8 @@ pub(crate) struct Rules {
     pub headers: headers::Docs,
     /// The structural sections' typical framing details (Q6789).
     pub sections: sections::Docs,
+    /// The shear walls the structural documents give (Q6790): their schedule and the plans' tags.
+    pub shear: shear::Docs,
 }
 
 impl Default for Rules {
@@ -126,6 +130,7 @@ impl Default for Rules {
             stud_by_type: BTreeMap::new(),
             headers: headers::Docs::default(),
             sections: sections::Docs::default(),
+            shear: shear::Docs::default(),
         }
     }
 }
@@ -138,7 +143,7 @@ fn rule_value(text: &str) -> Value {
 impl Rules {
     /// The rules for a drawing: the data, its spec's documents and its project rules.
     pub(crate) fn of(d: &Drawing, sp: &BuildingSpec) -> Rules {
-        let mut r = Rules { facts: docs::facts_of(sp), headers: headers::Docs::of(sp), sections: sections::Docs::of(sp), ..Rules::default() };
+        let mut r = Rules { facts: docs::facts_of(sp), headers: headers::Docs::of(sp), sections: sections::Docs::of(sp), shear: shear::Docs::of(sp), ..Rules::default() };
         let from_plans = docs::roof_plan_facts(sp, &r.facts);
         r.facts.extend(from_plans);
         let floors = docs::floor_plan_facts(sp, &r.facts);
@@ -729,6 +734,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     if want("framing") || want("drywall") || want("insulation") || want("masonry") || want("cladding") || want("finishes") {
         walls::lay_out(d, sp, &rules, &ctx, &mut batch, &want);
     }
+    // The shear walls over the walls' own framing (Q6790): their panels, packs, hold-downs.
+    let shear_walls = if want("framing") { shear::lay_out(d, sp, &rules, &ctx, &mut batch) } else { Value::Null };
     if want("concrete") || want("framing") {
         floors::lay_out(d, sp, &rules, &ctx, &mut batch, &want);
     }
@@ -749,6 +756,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
         "tradeChecks": batch.checks,
         "tradeIndexRows": rows,
         "tradeMs": (started.elapsed().as_secs_f64() * 1000.0).round(),
+        "shearWalls": shear_walls,
     })
 }
 
@@ -1192,6 +1200,7 @@ fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
         "missing": r["tradesMissing"],
         "checks": r["tradeChecks"],
         "indexRows": r["tradeIndexRows"],
+        "shear_walls": r["shearWalls"],
     }))
 }
 

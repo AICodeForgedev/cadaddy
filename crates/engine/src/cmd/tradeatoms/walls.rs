@@ -376,17 +376,17 @@ fn holes_of(rects: &[(f64, f64, f64, f64)], s0: f64, s1: f64, zf: f64, zt: f64, 
 
 /// A layer of the wall: its assembly layer and where it sits across the wall (its centre's
 /// offset towards side 1 and its depth, sheet units).
-struct Placed<'a> {
-    layer: &'a AssemblyLayer,
-    off: f64,
-    depth: f64,
+pub(super) struct Placed<'a> {
+    pub layer: &'a AssemblyLayer,
+    pub off: f64,
+    pub depth: f64,
 }
 
 /// The assembly's layers placed across a wall (side 1's face first), each its own thickness and
 /// the build-up centred on the wall's centreline; cavity insulation shares its studs' place. A
 /// layer is never scaled to fit the wall's body (Q6764: a 2x6 is 5½" and ⅝" board ⅝" in a body
 /// drawn thinner; the wall build sets a typed wall's body to its legend's thickness).
-fn place_layers<'a>(asm: &'a Assembly, k: f64) -> Vec<Placed<'a>> {
+pub(super) fn place_layers<'a>(asm: &'a Assembly, k: f64) -> Vec<Placed<'a>> {
     let total: f64 = asm.layers.iter().filter(|l| !l.in_cavity).map(|l| l.thickness_in.max(0.0)).sum::<f64>() * k;
     let mut c = total / 2.0;
     let mut out = Vec::new();
@@ -1273,6 +1273,13 @@ pub(crate) fn studs_of(wt: &cadaddy_walk3d::WallType, r: &Rules) -> Option<Studs
     Some(Studs { size, size_src, gauge, spacing_in, spacing_src })
 }
 
+/// The wood studs of a built wall's type (`2x6`); none when its type is not framed with wood
+/// studs or has no layers.
+pub(super) fn studs_of_wall(sp: &BuildingSpec, r: &Rules, w: &Wall) -> Option<String> {
+    let wt = sp.wall_types.iter().find(|t| !w.wall_type.is_empty() && t.name.eq_ignore_ascii_case(&w.wall_type))?;
+    studs_of(wt, r).map(|s| s.size).filter(|s| s.to_ascii_lowercase().starts_with("2x"))
+}
+
 /// The studs, plates or tracks, headers, sills and blocking of a framing layer; the studs'
 /// positions (along the wall) and indices, the stud's width along the wall, the plates' heights
 /// (bottom, top).
@@ -2144,7 +2151,7 @@ fn batts(
 }
 
 /// Rectangles of `[s0, s1] x [z0, z1]` left when the holes are taken out (at most 16).
-fn minus_holes(s0: f64, s1: f64, z0: f64, z1: f64, holes: &[Hole]) -> Vec<(f64, f64, f64, f64)> {
+pub(super) fn minus_holes(s0: f64, s1: f64, z0: f64, z1: f64, holes: &[Hole]) -> Vec<(f64, f64, f64, f64)> {
     let mut rects = vec![(s0, s1, z0, z1)];
     for h in holes {
         let mut next = Vec::new();
