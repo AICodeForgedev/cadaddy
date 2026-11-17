@@ -25,6 +25,7 @@
       "dash_gap": 1.2,
       "dash_piece_max": 1.6,
       "rib_min_length": 4.0,
+      "rib_joined_min_length": 20.0,
       "rib_pair_min": 0.3,
       "rib_pair_max": 3.0,
       "rib_join_gap": 14.0,
