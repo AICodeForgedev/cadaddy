@@ -14561,6 +14561,8 @@ struct ReadMark {
     at: [f64; 2],
     tag: String,
     kind: String,
+    /// The circuit it was read with (a receptacle read from its circuit label: that label).
+    circuit: String,
     taken: bool,
 }
 
@@ -14588,6 +14590,25 @@ fn read_mark_for<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: 
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, m)| m)
 }
+
+/// The device read already from the circuit label `label` that a copy of `e` found at `at` takes
+/// (Q6707): the nearest one no other copy took within `reach`, of the entry's kind (a receptacle
+/// of any kind for a receptacle's copy), read with that label as its circuit.
+fn read_by_label<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: [f64; 2], label: &str, reach: f64) -> Option<&'a mut ReadMark> {
+    let label = label.trim().to_ascii_uppercase();
+    let receptacle = |k: &str| k.contains("receptacle");
+    marks
+        .iter_mut()
+        .filter(|m| !m.taken && !label.is_empty() && m.circuit == label && (m.kind == e.kind || (receptacle(&m.kind) && receptacle(&e.kind))))
+        .map(|m| ((m.at[0] - at[0]).hypot(m.at[1] - at[1]), m))
+        .filter(|(d, _)| d.is_finite() && *d <= reach)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, m)| m)
+}
+
+/// A device read from a circuit label is a copy's within this many of the copy's sizes (the label
+/// is within three of them, and the device is put by its label).
+const LABEL_READ_REACH: f64 = 4.0;
 
 /// Plan sheets searched for the symbol table's drawings, at most, and for how long (the rest are
 /// said); questions about drawings nothing explains, at most, each repeating this often or more.
@@ -15053,7 +15074,13 @@ fn plan_symbols(
     for dv in job.devices.iter().chain(typical.added.iter()) {
         read.entry(sheet_key(&dv.sheet)).or_default().push(dv.at);
         let kind = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.trim().to_string() };
-        read_marks.entry(sheet_key(&dv.sheet)).or_default().push(ReadMark { at: dv.at, tag: dv.tag.trim().to_ascii_uppercase(), kind, taken: false });
+        read_marks.entry(sheet_key(&dv.sheet)).or_default().push(ReadMark {
+            at: dv.at,
+            tag: dv.tag.trim().to_ascii_uppercase(),
+            kind,
+            circuit: dv.circuit.trim().to_ascii_uppercase(),
+            taken: false,
+        });
     }
     // Each drawing nothing explained: its copies (sheet, middle, size, handles, its pieces and
     // its sheet's units).
@@ -15174,7 +15201,6 @@ fn plan_symbols(
                 out.read_already += 1;
                 continue;
             }
-            read.entry(key.clone()).or_default().push(at);
             // Its circuit: the nearest circuit label by it no other copy took (`A-22`, `P1-22`), or
             // a panel's letter printed over its circuit's number (`A` over `22`, Q6707).
             let circuit = scene
@@ -15189,6 +15215,16 @@ fn plan_symbols(
                         && !sheet_numbers.contains(&t.value.trim().to_ascii_uppercase())
                 })
                 .min_by(|a, b| a.1.at.dist(hit.at).total_cmp(&b.1.at.dist(hit.at)));
+            // A receptacle the devices stage read from that circuit label (put by the label, farther
+            // off than the symbol's reach): this copy, once (Q6707).
+            if let Some((_, t)) = circuit
+                && let Some(m) = read_marks.get_mut(&key).and_then(|v| read_by_label(v, e, at, &t.value, LABEL_READ_REACH * reach.max(t.height)))
+            {
+                m.taken = true;
+                out.read_already += 1;
+                continue;
+            }
+            read.entry(key.clone()).or_default().push(at);
             let circuit = match circuit {
                 Some((i, t)) => {
                     circuits_taken.insert(i);

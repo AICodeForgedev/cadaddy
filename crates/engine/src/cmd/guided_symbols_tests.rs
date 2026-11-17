@@ -848,3 +848,29 @@ fn switch_marks_on_other_trades_plans_are_no_switches() {
     let kept: Vec<String> = devices.iter().map(|d| format!("{} {}", d.tag, d.sheet)).collect();
     assert_eq!(kept, ["S E-101", "S3 E-101", "J M-101", "S X-9"]);
 }
+
+/// A receptacle the devices stage read from its circuit label (put by the label, half an inch off
+/// the symbol) is the copy the form finds there, not a second receptacle (Q6707); a device read
+/// with another circuit is not.
+#[test]
+fn a_receptacle_read_from_its_circuit_label_is_the_copy_found_by_its_form() {
+    let read = |circuit: &str, at: [f64; 2]| super::super::readers::ReadDevice {
+        tag: "REC".into(),
+        at,
+        sheet: "E-101".into(),
+        level: "1".into(),
+        kind: "receptacle".into(),
+        circuit: circuit.into(),
+        ..super::super::readers::ReadDevice::default()
+    };
+    let mut set = Set::new();
+    form_plan(&mut set);
+    // By the `P1-12` label of the ring on the left wall (2.16, 8.0); and one of another circuit
+    // as far from the ring on the top wall (6.0, 19.82).
+    set.job.devices = vec![read("P1-12", [2.62, 8.1]), read("P1-9", [6.45, 19.6])];
+    let found = set.search(&shipped(), None);
+    assert_eq!(found.read_already, 1, "{:#?}", found.added);
+    assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", found.added);
+    assert!(found.added.iter().any(|dv| (dv.at[0] - 6.0).abs() < 0.01), "{:#?}", found.added);
+    assert_eq!(found.added.len(), 3, "{:#?}", found.added);
+}
