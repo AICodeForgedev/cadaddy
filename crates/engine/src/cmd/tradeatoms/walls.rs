@@ -3074,7 +3074,7 @@ mod tests {
             f
         };
         r.facts.push(system("metal", 3.0, "Steel Doors and Rails (Sample Enamel)"));
-        r.facts.push(system("gypsum board walls", 3.0, "Gypsum Board Walls (Sample Eggshell)"));
+        r.facts.push(system("gypsum board walls", 3.0, "Gypsum Board Walls (Sample Satin)"));
         let paint = |ceilings: Vec<CeilingEl>, r: &Rules| -> Vec<Piece> {
             let ctx = Ctx {
                 upf: 12.0,
