@@ -1987,11 +1987,15 @@ fn attach_tags(
         if all_layers { segs.iter().collect() } else { segs.iter().filter(|s| s.layer.eq_ignore_ascii_case("TEXT")).collect() };
     let mut detected_tags = Vec::new();
 
-    for (text, at, layer, text_h) in &texts {
+    for (ti, (text, at, layer, text_h)) in texts.iter().enumerate() {
         if !all_layers && !layer.eq_ignore_ascii_case("TEXT") {
             continue;
         }
         let size = parse_size_as(text, all_layers);
+        // A grille's, louver's or pipe's size label sizes no duct, however near one it is.
+        if size.is_some() && size_label_is_no_ducts(&texts, ti) {
+            continue;
+        }
         let system = extract_system(text, abbr_map);
         if size.is_none() && system.is_none() {
             // Check for height tag.
@@ -2103,6 +2107,87 @@ fn attach_tags(
     }
 
     detected_tags
+}
+
+/// Whether the size label `texts[i]` is no duct's (the rule a duct's size label belongs to the run
+/// along it, never to an air device, an opening or a pipe):
+/// - an air device's: stacked with its type mark (`EG-4` over `12x12` over `280 CFM`, an air device
+///   schedule's tag) or naming the device or opening it sizes, on its own line or one stacked with
+///   it (`30x20 OUTSIDE AIR LOUVER`: `ducts.device_size_words`), its neck or face size;
+/// - a pipe's: with a pipe service tag (`2" G`, `3/4"CW`, `4" SAN`: `pipes.system_letters`).
+///
+/// A label that says DUCT is a duct's whatever else it says.
+fn size_label_is_no_ducts(texts: &[(String, Vec2, String, f64)], i: usize) -> bool {
+    let Some((t0, at0, _, h0)) = texts.get(i) else { return false };
+    let up = t0.to_ascii_uppercase();
+    if up.contains("DUCT") {
+        return false;
+    }
+    let words = |t: &str| -> Vec<String> {
+        t.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(24).map(str::to_string).collect()
+    };
+    let device_words = crate::wordrules::words("ducts.device_size_words");
+    let names_a_device = |t: &str| words(t).iter().any(|w| device_words.contains(&w.as_str()));
+    // A pipe service tag: a word of letters only, two or more of them (`CW`, `SAN`, `GAS`), or
+    // the label's one word of letters (`2" G`; a lone letter among other words is plain English).
+    let own = words(t0);
+    let letters: Vec<&String> = own.iter().filter(|w| w.chars().all(|c| c.is_ascii_alphabetic())).collect();
+    let pipe_tag = letters
+        .iter()
+        .any(|w| (w.len() >= 2 || letters.len() == 1) && crate::wordrules::pairs("pipes.system_letters").iter().any(|(code, _)| *code == w.as_str()));
+    let marked = |t: &str| t.split_whitespace().any(|w| is_terminal_tag(w) && !w.to_ascii_uppercase().contains("CFM"));
+    if pipe_tag || names_a_device(t0) || marked(t0) {
+        return true;
+    }
+    // The lines stacked on it (as tall as it, in line with it, a line or two above or below, as
+    // an air device's tag stacks them): a device's name makes it the device's; so does a type
+    // mark, when the label is the size line nearest the tag's airflow (a tag prints its size and
+    // airflow together, the mark over, under or beside them): a duct's own size label printed
+    // right by a tag, the tag's own size between it and the airflow, stays the duct's.
+    let stacked = |at: Vec2, h: f64, me: usize| -> Vec<(f64, usize)> {
+        let mut v: Vec<(f64, usize)> = texts
+            .iter()
+            .enumerate()
+            .filter(|(j, (t, p, _, th))| {
+                *j != me
+                    && (p.x - at.x).abs() <= 3.0 * h
+                    && (p.y - at.y).abs() <= 3.6 * h
+                    && (p.y - at.y).abs() >= 0.5 * h
+                    && t.len() <= 40
+                    && (0.6..=1.6).contains(&(th / h))
+            })
+            .map(|(j, (_, p, ..))| ((p.y - at.y).abs(), j))
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.truncate(3);
+        v
+    };
+    let h = if h0.is_finite() && *h0 > 0.0 { *h0 } else { 1.0 };
+    let stack = stacked(*at0, h, i);
+    if stack.iter().filter_map(|(_, j)| texts.get(*j)).any(|(t, ..)| !t.to_ascii_uppercase().contains("DUCT") && names_a_device(t)) {
+        return true;
+    }
+    let Some((m, (_, m_at, _, m_h))) = stack.iter().filter_map(|(_, j)| texts.get(*j).map(|t| (*j, t))).find(|(_, (t, ..))| marked(t)) else {
+        return false;
+    };
+    let mh = if m_h.is_finite() && *m_h > 0.0 { *m_h } else { h };
+    if cfm_value(t0).is_some() {
+        return true;
+    }
+    let airflow = stacked(*m_at, mh, m)
+        .into_iter()
+        .filter(|(_, j)| *j != i)
+        .filter_map(|(_, j)| texts.get(j).map(|t| (j, t)))
+        .find(|(_, (t, ..))| cfm_value(t).or_else(|| bare_airflow(t)).is_some());
+    let Some((a, (_, a_at, _, a_h))) = airflow else { return true };
+    let ah = if a_h.is_finite() && *a_h > 0.0 { *a_h } else { h };
+    // The tag's size: the size line nearest its airflow (this label when no other is nearer).
+    let mine = a_at.dist(*at0);
+    !stacked(*a_at, ah, a)
+        .into_iter()
+        .filter(|(_, j)| *j != i)
+        .filter_map(|(_, j)| texts.get(j))
+        .any(|(t, p, ..)| parse_size(t).is_some() && p.dist(*a_at) < mine)
 }
 
 /// Whether a pair `drawn` inches apart is a duct of tag size `size` (`[w, h]`, or `[d, 0]`
@@ -2356,6 +2441,13 @@ fn is_equip_word(text: &str, word: &str) -> bool {
 /// from wall/grid/border lines.
 fn filter_runs_by_context(runs: &mut Vec<DuctRun>, equip: &[DetectedEquipment], terms: &[DetectedTerminal], scale: f64) {
     if runs.is_empty() {
+        return;
+    }
+    // A sheet that draws ductwork tags its sizes: with no run a size tag names (a roof plan of
+    // units and curbs, a sheet of equipment), the pairs its outlines and rails make are no duct,
+    // however they end at a unit.
+    if !runs.iter().any(|r| r.has_tag && r.confidence >= 0.85) {
+        runs.clear();
         return;
     }
     let tol = if scale < 0.5 { 2.0 * scale.max(0.001) } else { 5.0 };

@@ -159,6 +159,8 @@ pub(crate) struct SheetRef {
     /// The one view of a several-view sheet this is (`[x0, y0, x1, y1]`): only what lies in it
     /// is read. None: the whole sheet.
     pub view: Option<[f64; 4]>,
+    /// Its title as classify read it (empty when none).
+    pub title: String,
 }
 
 impl SheetRef {
@@ -386,10 +388,22 @@ fn path_ft(points: &[[f64; 2]], upf: f64) -> f64 {
 /// What kind of reference sheet `title` names (`detail`), none for a plan's title.
 fn reference_title(title: &str) -> Option<&'static str> {
     let up = title.to_ascii_uppercase();
+    if let Some(what) = product_title(title) {
+        return Some(what);
+    }
     if up.contains("PLAN") {
         return None;
     }
     cadaddy_mepfix::wordrules::pairs("sheets.reference_words").iter().find(|(w, _)| up.contains(w)).map(|(_, k)| *k)
+}
+
+/// What a title naming a view of one product (`PLAN VIEW - HOOD #4`, `SECTION VIEW - MODEL ...`)
+/// says its sheet is: a maker's or shop drawing (`sheets.product_view_titles`), not the building's
+/// plan; none for any other title. Whole words (`VIEW`, not `REVIEW`).
+fn product_title(title: &str) -> Option<&'static str> {
+    let up = title.to_ascii_uppercase();
+    let spaced = format!(" {} ", up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+    cadaddy_mepfix::wordrules::first_rule("sheets.product_view_titles", |w| spaced.contains(&format!(" {w} "))).map(|r| r.value)
 }
 
 /// Whether the cut-out sheet `sub` is a details/schedules/diagrams sheet by its own titles: its
@@ -479,7 +493,9 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
     }
     // A sheet classify took for a plan (or had no entry for) whose own title block or view
     // titles say details, schedules or diagrams: their linework is no ductwork or piping.
-    if let Some(what) = reference_sheet(&sub) {
+    // Its own titles say so, or the title classify read names a view of one product (a shop
+    // drawing whose title block the sheet's own reading misses).
+    if let Some(what) = reference_sheet(&sub).or_else(|| product_title(&sh.title)) {
         read.warnings.push(format!("{}: a {what} sheet, not a plan: no {} read", sh.number, if trade == MepKind::Duct { "ducts" } else { "pipes" }));
         return (Mep::default(), read);
     }
@@ -923,6 +939,7 @@ pub(crate) fn load_project_plans(
             scale_text: sh.scale_text.clone(),
             levels: sh.levels.clone(),
             view: None,
+            title: sh.title.clone(),
         };
         if !keep(&r) || sh.file.is_empty() || !seen.insert((sh.file.clone(), sh.page)) || pages.len() >= MAX_SHEETS {
             continue;
@@ -1017,6 +1034,7 @@ mod tests {
             scale_text: None,
             levels: Vec::new(),
             view: None,
+            title: String::new(),
         }
     }
 
@@ -1321,5 +1339,27 @@ mod tests {
         assert_eq!(reference_title("HVAC SCHEDULES"), Some("schedule"));
         assert_eq!(reference_title("ENLARGED MECHANICAL PLANS AND DETAILS"), None);
         assert_eq!(reference_title("SECOND FLOOR HVAC"), None);
+        // A maker's drawing of one product, its views named by side and product.
+        assert_eq!(reference_title("PLAN VIEW - HOOD #4 (KH-4) 9' LONG"), Some("product drawing"));
+        assert_eq!(reference_title("TOP VIEW - MODEL AB-12"), Some("product drawing"));
+        assert_eq!(reference_title("ENLARGED PLAN VIEW - KITCHEN"), None, "a view of the building");
+        assert_eq!(reference_title("PLAN REVIEW - HOOD EXHAUST PLAN"), None, "REVIEW is no VIEW");
+    }
+
+    #[test]
+    fn a_products_plan_view_reads_no_ducts() {
+        // A hood maker's shop drawing in the mechanical set (fix-phantom-duct-from-non-duct-lines):
+        // the hood's outline and its collars' sizes looked like ductwork. Before: 1 run read.
+        let sh = SheetRef { rect: [-10.0, -10.0, 700.0, 100.0], ..sheet("M-9", "M", "1", 0.0) };
+        let (mep, read) = read_sheet(&titled_sheet("PLAN VIEW - HOOD #3 (KH-3) 6' LONG"), &sh, MepKind::Duct, 12.0);
+        assert!(mep.runs.is_empty(), "{read:?}");
+        assert!(read.warnings.iter().any(|w| w.contains("product drawing sheet, not a plan")), "{read:?}");
+        // Its title block read as another title (a trade's sheet title), the title classify read
+        // off the sheet names the product's view: no ducts either. A plan so titled still reads.
+        let titled = |title: &str| SheetRef { title: title.into(), ..sh.clone() };
+        let (mep, read) = read_sheet(&titled_sheet("KITCHEN EQUIPMENT"), &titled("PLAN VIEW - HOOD #3 (KH-3) 6' LONG"), MepKind::Duct, 12.0);
+        assert!(mep.runs.is_empty(), "{read:?}");
+        let (mep, read) = read_sheet(&titled_sheet("KITCHEN EQUIPMENT"), &titled("MECHANICAL PLAN"), MepKind::Duct, 12.0);
+        assert!(!mep.runs.is_empty(), "{read:?}");
     }
 }

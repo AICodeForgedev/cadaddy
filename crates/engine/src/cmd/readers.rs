@@ -236,6 +236,7 @@ fn current_plan(s: &Session, level: Option<&str>) -> Result<Option<(super::print
         scale_text: None,
         levels: Vec::new(),
         view: None,
+        title: String::new(),
     };
     Ok(Some((sh, devices, upf)))
 }
