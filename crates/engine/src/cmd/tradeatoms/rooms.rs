@@ -321,7 +321,7 @@ fn default_ceiling(r: &Rules) -> (String, f64, usize) {
 }
 
 /// A rated ceiling type's fire rating, when it has one (`1 HR`; not `NR`, `0 HR`).
-fn rating_of(t: &cadaddy_walk3d::CeilingType) -> Option<&str> {
+pub(super) fn rating_of(t: &cadaddy_walk3d::CeilingType) -> Option<&str> {
     t.fire_rating.as_deref().map(str::trim).filter(|f| f.chars().any(|c| ('1'..='9').contains(&c)))
 }
 

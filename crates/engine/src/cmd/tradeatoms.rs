@@ -55,6 +55,7 @@ use super::*;
 use crate::{Result, Session};
 
 mod bearings;
+pub(crate) mod details;
 mod docs;
 mod floors;
 pub(crate) mod headers;
@@ -111,6 +112,8 @@ pub(crate) struct Rules {
     pub stud_by_type: BTreeMap<String, (f64, String)>,
     /// The headers the structural documents give (Q6741): their schedule and the details.
     pub headers: headers::Docs,
+    /// The layer values the legends and typical details state (Q6780).
+    pub layer_docs: details::LayerDocs,
 }
 
 impl Default for Rules {
@@ -121,6 +124,7 @@ impl Default for Rules {
             facts: Vec::new(),
             stud_by_type: BTreeMap::new(),
             headers: headers::Docs::default(),
+            layer_docs: details::LayerDocs::default(),
         }
     }
 }
@@ -133,7 +137,7 @@ fn rule_value(text: &str) -> Value {
 impl Rules {
     /// The rules for a drawing: the data, its spec's documents and its project rules.
     pub(crate) fn of(d: &Drawing, sp: &BuildingSpec) -> Rules {
-        let mut r = Rules { facts: docs::facts_of(sp), headers: headers::Docs::of(sp), ..Rules::default() };
+        let mut r = Rules { facts: docs::facts_of(sp), headers: headers::Docs::of(sp), layer_docs: details::LayerDocs::of(sp), ..Rules::default() };
         let from_plans = docs::roof_plan_facts(sp, &r.facts);
         r.facts.extend(from_plans);
         let floors = docs::floor_plan_facts(sp, &r.facts);
@@ -732,6 +736,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     if want("openings") || want("firestopping") {
         openings::lay_out(d, sp, &rules, &ctx, &mut batch, &want);
     }
+    // What the legends and typical details say of the layers, over the type's defaults (Q6780).
+    details::apply(d, sp, &rules, &ctx, &mut batch, &want);
     let emitted = emit(d, &batch);
     let rows = super::mepatoms::reindex(d);
     let total: usize = emitted.by_trade.values().flat_map(|m| m.values()).sum();

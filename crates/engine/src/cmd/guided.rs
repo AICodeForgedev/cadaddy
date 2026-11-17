@@ -10951,6 +10951,10 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // stud wall and the typical opening details naming a header for a kind of room. Read every
     // run (a resumed job's spec may predate the reader).
     header_documents_step(s, job)?;
+    // The layer values the legends and typical details state (Q6780): an R-value legend, the
+    // board behind a tub or shower, the blocking's mineral wool, the floor/ceiling rating. Read
+    // every run, before the build lays the trades' pieces out.
+    layer_documents_step(s, job)?;
     // Whose work each element is (Q6167): the notes, specifications and submittals read for who
     // furnishes and installs what another trade may own, the fire alarm devices given their kinds
     // by the legends. Before the build: its pieces leave out a box that isn't ours.
@@ -32770,6 +32774,39 @@ fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
         } else {
             format!(": {}", docs.details.iter().map(|d| format!("{} ({})", d.source, d.beam.text)).collect::<Vec<_>>().join("; "))
         },
+        t.elapsed().as_secs_f64()
+    ));
+    docs.store(&mut sp);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(())
+}
+
+/// The layer values the set's legends and typical details state (Q6780), read off the sections,
+/// details, legends and schedules of the disciplines the rules name and kept in the spec's trades
+/// (`trades.layer_docs`) for the trades' layout.
+fn layer_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
+    let t = web_time::Instant::now();
+    let r = super::tradeatoms::Rules::default();
+    let disciplines = r.words("layer_docs.disciplines");
+    let kinds: Vec<String> = r.words("layer_docs.sheet_kinds").iter().map(|k| k.to_ascii_lowercase()).collect();
+    let titles = r.words("layer_docs.title_words");
+    let cap = r.num("layer_docs.max_pages", 40.0).clamp(0.0, 200.0) as usize;
+    let rank = |_: &str, d: &str, kind: &str, title: &str| {
+        let up = title.to_ascii_uppercase();
+        (disciplines.iter().any(|x| x.eq_ignore_ascii_case(d))
+            && (kinds.iter().any(|k| kind.contains(k.as_str())) || titles.iter().any(|w| up.contains(w.as_str()))))
+        .then_some(0u8)
+    };
+    let mut docs = super::tradeatoms::details::LayerDocs::default();
+    let mut read = 0usize;
+    for (number, d) in sheet_pages_ranked(job, &rank, false, cap, &BTreeSet::new()) {
+        read += 1;
+        docs.extend(super::tradeatoms::details::read(&cadaddy_mepfix::sheet_facts::texts(&d), &number, &r));
+    }
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    progress_line(&format!(
+        "  layer values from the legends and typical details ({read} sheets read): {} ({:.1} s)",
+        docs.summary(),
         t.elapsed().as_secs_f64()
     ));
     docs.store(&mut sp);

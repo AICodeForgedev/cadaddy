@@ -63,6 +63,11 @@ fn layers(side1: Value, core: Value, side2: Value) -> Value {
 }
 
 fn building() -> Session {
+    building_with(|_| {})
+}
+
+/// [`building`] with its spec changed by `edit` before the build.
+fn building_with(edit: impl Fn(&mut Value)) -> Session {
     let mut s = Session::new();
     storey(&mut s, 0.0, true, 1);
     storey(&mut s, 2000.0, false, 2);
@@ -109,6 +114,8 @@ fn building() -> Session {
             {"number": "202", "level": "2", "type": "KING-ADA"}
         ]
     });
+    let mut spec = spec;
+    edit(&mut spec);
     s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
     let r = s.execute("model.build", &json!({})).unwrap();
     assert!(r["tradePieces"].as_u64().unwrap_or(0) > 0, "the build lays out trade pieces: {r}");
@@ -692,4 +699,143 @@ fn documents_read_later_add_to_the_kept_facts() {
     let cleared = kept(&mut s);
     assert!(cleared.iter().all(|f| f["trade"] == json!("framing")) && !cleared.is_empty(), "{cleared:?}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A box mesh element of the build: `tags` after the app id (made-as, level, index, more).
+fn add_box(s: &mut Session, lo: [f64; 3], hi: [f64; 3], tags: &[&str], props: &[(&str, &str)]) {
+    use cadaddy_engine::doc::props::{self, Prop, Props, Source};
+    let d = s.doc_mut().unwrap();
+    let mut m = cadaddy_doc::Mesh { vertices: Vec::new(), faces: Vec::new(), kind: cadaddy_doc::MeshKind::Polyface };
+    for (x, y, z) in [
+        (lo[0], lo[1], lo[2]),
+        (hi[0], lo[1], lo[2]),
+        (hi[0], hi[1], lo[2]),
+        (lo[0], hi[1], lo[2]),
+        (lo[0], lo[1], hi[2]),
+        (hi[0], lo[1], hi[2]),
+        (hi[0], hi[1], hi[2]),
+        (lo[0], hi[1], hi[2]),
+    ] {
+        m.vertices.push(cadaddy_geom::Vec3::new(x, y, z));
+    }
+    for f in [[3u32, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+        m.faces.push(cadaddy_doc::MeshFace { v: f.to_vec(), hidden: 0 });
+    }
+    let mut xdata = vec![cadaddy_doc::RawTag { code: 1001, value: "CADADDY_WALLGEN".into() }];
+    xdata.extend(tags.iter().map(|t| cadaddy_doc::RawTag { code: 1000, value: (*t).into() }));
+    let mut store = Props::default();
+    for (k, v) in props {
+        store.set(k, Prop::new(json!(v), Source::print("Sample Sheet P-201", None)));
+    }
+    let xdata = if props.is_empty() { xdata } else { props::write(&xdata, &store) };
+    d.add(
+        &cadaddy_doc::Space::Model,
+        cadaddy_doc::Common { layer: "0".into(), xdata: xdata.into(), ..Default::default() },
+        cadaddy_doc::EntityKind::Mesh(m),
+    )
+    .unwrap();
+}
+
+/// Q6780: the layer values the legends and typical details state are applied over the type's
+/// defaults: the exterior batts take the R-value legend's value (not the rules' R-19 for a 5½"
+/// cavity), the face board behind a tub is the detail's moisture resistant board on the face the
+/// tub stands against only, and a riser's floor firestop takes the floor/ceiling assembly's
+/// rating. Without the legends nothing changes (the defaults, as before).
+#[test]
+fn legend_and_detail_layer_values_replace_the_defaults() {
+    let unnamed_batt = |spec: &mut Value| {
+        for l in spec["wall_types"][0]["assembly"]["layers"].as_array_mut().unwrap() {
+            if l["category"] == json!("insulation") {
+                l["material"] = json!("5 1/2\" batt insulation");
+            }
+        }
+    };
+    let layer_docs = json!({
+        "r_values": [{"scope": "walls", "value": "R-20", "source": "X-501", "quote": "WALLS: R-20 (BATT INSULATION)"}],
+        "conditions": [{"scope": "wet_fixture", "value": "5/8\" TYPE X MOISTURE RESISTANT GYP. BD.", "product": "MOISTURE",
+            "source": "X-601", "quote": "5/8\" TYPE X MOISTURE RESISTANT GYP. BD. BEHIND TUB/SHOWER ENCLOSURE"}],
+        "ratings": [{"scope": "floor", "value": "1 HR", "source": "X-001", "quote": "FLOOR/CEILING ASSEMBLY: 1 HR"}]
+    });
+    let fixtures = |s: &mut Session| {
+        // A tub on level 2 against the partition's face towards room 202; a riser through level
+        // 2's floor.
+        add_box(
+            s,
+            [2240.0 + HALF + 0.5, 150.0, 120.0],
+            [2240.0 + HALF + 30.5, 210.0, 140.0],
+            &["device", "2", "0"],
+            &[("kind", "plumbing_fixture"), ("type", "BATHTUB")],
+        );
+        add_box(s, [100.0, 50.0, 100.0], [104.0, 54.0, 130.0], &["mep", "1", "0", "system:EA", "kind:duct", "part:segment", "size:4x4"], &[]);
+        s.execute("bim.atoms.build", &json!({})).unwrap();
+    };
+    // Without the legends and details: the rules' defaults.
+    let mut plain = building_with(unnamed_batt);
+    fixtures(&mut plain);
+    let batts = count(&mut plain, json!({"trade": "insulation", "kind": "batt", "group_by": "type"}));
+    let types: Vec<&str> = batts["rows"].as_array().unwrap().iter().filter_map(|r| r["type"].as_str()).collect();
+    assert!(types.contains(&"R-19") && !types.contains(&"R-20"), "{batts}");
+    assert_eq!(n(&count(&mut plain, json!({"trade": "drywall", "kind": "sheet", "type": "Moisture resistant"})), "count"), 0.0);
+    let fs = count(&mut plain, json!({"trade": "firestopping", "kind": "firestop", "group_by": "type"}));
+    assert!(fs["rows"].as_array().unwrap().iter().any(|r| r["type"] == json!("floor (its rating not read)")), "{fs}");
+    let type_c = n(&count(&mut plain, json!({"trade": "drywall", "kind": "sheet", "type": "Type C", "level": "2"})), "count");
+
+    // With them.
+    let mut s = building_with(|spec| {
+        unnamed_batt(spec);
+        spec["trades"] = json!({"layer_docs": layer_docs.clone()});
+    });
+    fixtures(&mut s);
+    let ext = count(&mut s, json!({"trade": "insulation", "kind": "batt", "group_by": "type"}));
+    let rows = ext["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["type"] == json!("R-20")), "{ext}");
+    assert!(!rows.iter().any(|r| r["type"] == json!("R-19")), "no exterior batt keeps the default: {ext}");
+    // The partition's sound batts (an interior type) are not the envelope's.
+    assert!(rows.iter().any(|r| r["type"] == json!("R-13")), "{ext}");
+    // A batt says where its R-value came from and what the default was.
+    let batt = piece_props(&s, "batt", "R-20");
+    assert_eq!(batt.get("r_value_default").map(|p| p.text()).as_deref(), Some("R-19"), "{batt:?}");
+    for k in ["r_value", "type"] {
+        assert!(batt.get(k).and_then(|p| p.source.doc.as_deref()).is_some_and(|d| d.contains("X-501")), "{k}: {batt:?}");
+    }
+    // The tub's face: moisture resistant sheets where the tub stands, on that face only.
+    let mr = count(&mut s, json!({"trade": "drywall", "kind": "sheet", "type": "Moisture resistant", "level": "2", "group_by": "item"}));
+    let mr_n = n(&mr, "count");
+    assert!((2.0..=3.0).contains(&mr_n), "the sheet columns behind the 60\" tub: {mr}");
+    assert!(mr["rows"][0]["item"].as_str().unwrap_or_default().starts_with("5/8\" TYPE X MOISTURE RESISTANT"), "{mr}");
+    let left = n(&count(&mut s, json!({"trade": "drywall", "kind": "sheet", "type": "Type C", "level": "2"})), "count");
+    assert_eq!(left + mr_n, type_c, "the other sheets stay the type's");
+    let sheet = piece_props(&s, "sheet", "Moisture resistant");
+    assert!(sheet.get("type_board").is_some_and(|p| p.text().starts_with("Type C")), "{sheet:?}");
+    assert!(sheet.get("type").and_then(|p| p.source.doc.as_deref()).is_some_and(|d| d.contains("X-601")), "{sheet:?}");
+    let faces: std::collections::BTreeSet<String> = {
+        let d = s.doc().unwrap();
+        d.model
+            .iter()
+            .filter(|e| e.common.xdata.iter().any(|t| t.value == "part:atom:sheet") && prop(e, "type") == "Moisture resistant")
+            .map(|e| prop(e, "face"))
+            .collect()
+    };
+    assert_eq!(faces.len(), 1, "one face: {faces:?}");
+    // The riser's floor firestop is rated as the floor/ceiling assembly.
+    let fs = count(&mut s, json!({"trade": "firestopping", "kind": "firestop", "group_by": "type"}));
+    let fsr = fs["rows"].as_array().unwrap();
+    assert!(fsr.iter().any(|r| r["type"] == json!("1 HR")), "{fs}");
+    assert!(!fsr.iter().any(|r| r["type"] == json!("floor (its rating not read)")), "{fs}");
+    eprintln!("layer values: without the legends {batts} / {type_c} Type C sheets on level 2; with them {ext} / {mr} / {fs}");
+}
+
+/// A property of an element as text (empty: none).
+fn prop(e: &cadaddy_doc::Entity, key: &str) -> String {
+    cadaddy_engine::doc::props::read(&e.common.xdata).get(key).map(|p| p.text()).unwrap_or_default()
+}
+
+/// The properties of a trade piece of `kind` whose type is `ty`.
+fn piece_props(s: &Session, kind: &str, ty: &str) -> cadaddy_engine::doc::props::Props {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .find(|e| e.common.xdata.iter().any(|t| t.value == format!("part:atom:{kind}")) && prop(e, "type") == ty)
+        .map(|e| cadaddy_engine::doc::props::read(&e.common.xdata))
+        .unwrap_or_else(|| panic!("a {kind} of type {ty}"))
 }
