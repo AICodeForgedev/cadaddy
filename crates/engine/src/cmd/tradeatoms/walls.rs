@@ -622,8 +622,12 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     // The floors' and roof's framing over the walls (Q6768): each wall's framing stops under it
     // (the rule off: as drawn, and still checked against it).
     let head_rule = heads::HeadRule::of(r, k);
-    let no_over = heads::Over::new(Vec::new(), ctx.upf);
-    let over = if want("framing") || want("insulation") || want("drywall") { ctx.over(d, sp) } else { &no_over };
+    let members =
+        if want("framing") || want("insulation") || want("drywall") || want("finishes") { super::framing_members(d, sp) } else { Vec::new() };
+    let levels: BTreeSet<String> = walls.iter().map(|w| w.level.clone()).chain(ctx.ceilings.iter().map(|c| c.level.clone())).collect();
+    let overs = heads::Overs::new(d, sp, members, &levels, ctx.upf);
+    // The ceilings over the walls' faces: where each face's board and paint stop (Q6777).
+    let look = if want("drywall") || want("finishes") { Look::of(d, sp, r, ctx, &overs, k) } else { Look::default() };
     let mut tops = Tops::default();
     let mut untyped = 0usize;
     let mut no_layers: BTreeSet<String> = BTreeSet::new();
@@ -650,10 +654,11 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         let ground = w.zf <= ground_z + ctx.upf;
         let run = runs.get(i).copied().unwrap_or_default();
         let pk = packs.get(i).map_or(&[][..], Vec::as_slice);
+        let over = overs.of(&w.level);
         let top = heads::framing_top(w, heads::to_structure(asm), over, &head_rule, k);
         tops.count(w, top.as_ref(), over, k);
         let first = batch.pieces.len();
-        match lay_wall(w, top.as_ref(), wt, asm, r, ctx, k, batch, want, jn, [corner_mine(0), corner_mine(1)], ground, run, pk) {
+        match lay_wall(w, top.as_ref(), wt, asm, r, ctx, k, batch, want, jn, [corner_mine(0), corner_mine(1)], ground, run, pk, &look) {
             Facing::Turned => turned += 1,
             Facing::RoomsBothSides => both += 1,
             Facing::AsDrawn => {}
@@ -661,6 +666,9 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         tops.check(batch.pieces.get(first..).unwrap_or(&[]), over, k);
     }
     tops.report(r, batch);
+    if want("drywall") && look.on {
+        board_tops_report(&look, batch);
+    }
     // What the stud layout set its studs beside or framed round (Q6623), and what it couldn't.
     let tallied = |pre: &str| -> String {
         batch.tally.iter().filter_map(|(k, n)| k.strip_prefix(pre).map(|w| format!("{n} {w}"))).collect::<Vec<_>>().join(", ")
@@ -719,6 +727,49 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             format!("{n} walls of {} : the partition legend gives these types no layers", no_layers.iter().cloned().collect::<Vec<_>>().join(", ")),
         );
     }
+}
+
+/// The wall board stopped under the ceilings over its faces (Q6777): sheets by what stopped them
+/// and by level, and the ceilings looked at.
+fn board_tops_report(look: &Look, batch: &mut Batch) {
+    let mut by_level: BTreeMap<String, [usize; 2]> = BTreeMap::new();
+    let (mut membrane, mut rated, mut lowered_in) = (0usize, 0usize, 0.0f64);
+    for p in batch.pieces.iter().filter(|p| p.trade == "drywall" && p.kind == "sheet") {
+        let Some(by) = p.extra.iter().find(|x| x.0 == "top_by").map(|x| x.1.as_str()) else { continue };
+        let i = usize::from(by == BoardTop::RatedCeiling.text());
+        if let Some(n) = by_level.entry(p.level.clone()).or_default().get_mut(i) {
+            *n += 1;
+        }
+        if i == 0 {
+            membrane += 1;
+        } else {
+            rated += 1;
+        }
+        let num = |key: &str| p.extra.iter().find(|x| x.0 == key).and_then(|x| x.1.parse::<f64>().ok());
+        if let (Some(d), Some(t)) = (num("design_top_in"), num("top_in")) {
+            lowered_in = lowered_in.max(d - t);
+        }
+    }
+    let fastened = look.ceilings.values().filter(|(_, u)| u.is_some()).count();
+    if membrane + rated > 0 {
+        batch.notes.push(format!(
+            "{} wall board sheets stop at the underside of the ceiling membrane over their face ({membrane} under a ceiling fastened to the framing, {rated} under a rated ceiling hung lower; up to {}\" under the wall's head): {}",
+            membrane + rated,
+            num_text((lowered_in * 100.0).round() / 100.0),
+            look.src.doc.as_deref().unwrap_or("trade practice")
+        ));
+    }
+    batch.checks.insert(
+        "wallBoardTops".into(),
+        json!({
+            "gypsumCeilings": look.ceilings.len(),
+            "withFramingOver": fastened,
+            "sheetsUnderMembrane": membrane,
+            "sheetsUnderRatedCeiling": rated,
+            "mostLoweredIn": (lowered_in * 100.0).round() / 100.0,
+            "byLevel": by_level.iter().map(|(l, v)| (l.clone(), json!({"membrane": v[0], "rated": v[1]}))).collect::<serde_json::Map<String, Value>>(),
+        }),
+    );
 }
 
 /// What a wall type is: its mark and legend, for every piece's source.
@@ -850,6 +901,7 @@ fn lay_wall(
     ground: bool,
     run: cladding::Run,
     packs: &[super::bearings::Pack],
+    look: &Look,
 ) -> Facing {
     // An exterior wall's side 1 is its outside: one drawn the other way round (side 1 towards a
     // room, side 2 towards none) is laid out turned, its exterior layers away from the rooms.
@@ -930,6 +982,7 @@ fn lay_wall(
     }
     // ── Sheathing, furring, boards ──
     let mut face_room = [String::new(), String::new()];
+    let mut face_runs: [Vec<FinishRun>; 2] = [Vec::new(), Vec::new()];
     for (si, side) in [LayerSide::Side1, LayerSide::Side2].into_iter().enumerate() {
         let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
         let probe = w.at((w.s0 + w.s1) / 2.0, sign * (w.t / 2.0 + 1.5 * upf));
@@ -945,11 +998,34 @@ fn lay_wall(
                 furring(w, pl, r, k, upf, batch, &base, &src, side, &face_room[si]);
             }
         }
+        if want("drywall") || want("finishes") {
+            face_runs[si] = finish_runs(w, ctx, sign, look);
+        }
         if want("drywall") {
+            // Each stretch of the face is boarded up to its top: the underside of the ceiling
+            // membrane over it, else the wall's head (Q6777).
             let boards = face_layers(&placed, side, &["board"]);
             let n_boards = boards.len();
-            for (li, pl) in boards.into_iter().enumerate() {
-                sheets(w, pl, r, k, upf, batch, &base, &src, "drywall", "sheet", side, li + 1, ctx, if li == 0 { n_boards } else { 0 });
+            for (s0, s1, top) in board_stretches(w, &face_runs[si]) {
+                let lowered = top < w.zt - 1e-6;
+                let part = if lowered || s0 > w.s0 + 1e-6 || s1 < w.s1 - 1e-6 { Some(stretch(w, s0, s1, top)) } else { None };
+                let wb = part.as_ref().unwrap_or(w);
+                let first = batch.pieces.len();
+                for (li, pl) in boards.iter().enumerate() {
+                    sheets(wb, pl, r, k, upf, batch, &base, &src, "drywall", "sheet", side, li + 1, ctx, if li == 0 { n_boards } else { 0 });
+                }
+                if lowered {
+                    let by = face_runs[si]
+                        .iter()
+                        .find(|x| x.s0 < s1 - 1e-6 && x.s1 > s0 + 1e-6 && (x.board - top).abs() < 1e-6)
+                        .map_or("", |x| x.by.text());
+                    let inches = |z: f64| num_text(((z - w.zf) / k * 100.0).round() / 100.0);
+                    for p in batch.pieces.iter_mut().skip(first).filter(|p| p.kind == "sheet") {
+                        p.extra.push(("design_top_in", inches(w.zt), Source::computed()));
+                        p.extra.push(("top_in", inches(top), Source::computed()));
+                        p.extra.push(("top_by", by.to_string(), look.src.clone()));
+                    }
+                }
             }
         }
     }
@@ -1010,7 +1086,7 @@ fn lay_wall(
             let room = face_room.get(si).cloned().unwrap_or_default();
             let Some(substrate) = face_substrate(&placed, side).filter(|_| !room.is_empty()) else { continue };
             let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
-            let runs = finish_runs(w, ctx, sign);
+            let runs = face_runs.get(si).cloned().unwrap_or_default();
             let area: f64 = runs
                 .iter()
                 .map(|r| {
@@ -1071,37 +1147,131 @@ fn lay_wall(
 /// The most blocks a face's paint piece draws (its runs, the openings cut out).
 const PAINT_BLOCKS: usize = 48;
 
-/// A stretch of a wall face finished to one height: along the wall from `s0` to `s1`, up to
-/// `top`; `ceiling` when a ceiling or soffit over the face sets that top.
-#[derive(Clone, Copy, Debug)]
+/// A stretch of a wall face finished to one height: along the wall from `s0` to `s1`, painted up
+/// to `top` and boarded up to `board`; `ceiling` when a ceiling or soffit over the face sets its
+/// top, `by` what sets the board's.
+#[derive(Clone, Copy, Debug, Default)]
 struct FinishRun {
     s0: f64,
     s1: f64,
     top: f64,
+    board: f64,
     ceiling: bool,
+    by: BoardTop,
 }
 
+/// What a face's board stops at (Q6777).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BoardTop {
+    /// The wall's head: no ceiling over the face, or one that does not stop the board (a lay-in
+    /// ceiling, a soffit, a gypsum ceiling hung lower that is not a rated membrane).
+    #[default]
+    Head,
+    /// The underside of the gypsum ceiling membrane fastened to the framing over the face.
+    Membrane,
+    /// The underside of a rated gypsum ceiling membrane hung under the framing.
+    RatedCeiling,
+}
+
+impl BoardTop {
+    fn text(self) -> &'static str {
+        match self {
+            BoardTop::Head => "the wall's head",
+            BoardTop::Membrane => "the underside of the ceiling membrane over the face (fastened to the framing over it)",
+            BoardTop::RatedCeiling => "the underside of the rated ceiling membrane over the face",
+        }
+    }
+}
+
+/// What the walls' faces meet over them (Q6777): each built gypsum ceiling's membrane and the
+/// underside of the framing over it, by the ceiling's handle, and the rule.
+#[derive(Default)]
+pub(super) struct Look {
+    /// The rule on: a face's board stops at the membrane over it.
+    on: bool,
+    /// How far (sheet units) a gypsum ceiling may be under its membrane's place on the framing and
+    /// still be fastened to it.
+    within: f64,
+    /// Sheet units per inch.
+    k: f64,
+    src: Source,
+    ceilings: HashMap<Handle, (super::rooms::Membrane, Option<f64>)>,
+}
+
+impl Look {
+    fn of(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, overs: &heads::Overs, k: f64) -> Look {
+        let on = r.get("drywall.board_to_ceiling_membrane").and_then(Value::as_bool) != Some(false);
+        let within = r.num("drywall.ceiling_on_framing_within_in", 3.0).clamp(0.0, 24.0) * k;
+        let mut look = Look { on, within, k, src: r.source("drywall.board_to_ceiling_membrane"), ceilings: HashMap::new() };
+        if !on || ctx.ceilings.iter().all(|c| c.soffit) {
+            return look;
+        }
+        let built: HashMap<Handle, &cadaddy_doc::Entity> = d
+            .model
+            .iter()
+            .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("ceiling"))
+            .take(MAX_CEILINGS_LOOKED)
+            .map(|e| (e.handle, &**e))
+            .collect();
+        for c in ctx.ceilings.iter().filter(|c| !c.soffit).take(MAX_CEILINGS_LOOKED) {
+            let Some(m) = built.get(&c.handle).and_then(|e| super::rooms::membrane_of(e, sp, r, ctx)) else { continue };
+            // The framing it hangs from: the lowest members over it, above it in its storey.
+            // A ceiling drawn up into the framing is still hung from it (its membrane then goes under it).
+            let under = overs.of(&c.level).lowest_over(c.lo, c.hi, 1.0 * k, c.z - within, c.z + 12.0 * 12.0 * k);
+            look.ceilings.insert(c.handle, (m, under));
+        }
+        look
+    }
+
+    /// Where a face's board stops under ceiling `c` over it, and why; None where `c` does not
+    /// stop it. A gypsum ceiling fastened to the framing over it (its height no further under its
+    /// membrane's place there than the rule allows, or drawn up into the framing): the lower of
+    /// the ceiling as built and the membrane stacked under the framing. A rated membrane hung
+    /// lower: the ceiling as built.
+    fn board_top(&self, c: &CeilingEl) -> Option<(f64, BoardTop)> {
+        if !self.on || c.soffit {
+            return None;
+        }
+        let (m, under) = self.ceilings.get(&c.handle)?;
+        let eps = 0.01 * self.k;
+        if let Some(u) = *under {
+            let stacked = u - m.depth_in * self.k;
+            if c.z >= stacked - self.within - eps {
+                return Some((c.z.min(stacked), BoardTop::Membrane));
+            }
+        }
+        m.rated.then_some((c.z, BoardTop::RatedCeiling))
+    }
+}
+
+/// Most ceilings the walls' look keeps.
+const MAX_CEILINGS_LOOKED: usize = 200_000;
+
 /// How high a wall face shows in its room along it: the underside of the ceiling or soffit over
-/// the face (the lowest, looked for just off the face), else the wall's top. Stretches of the
-/// same top are one run.
-fn finish_runs(w: &Wall, ctx: &Ctx, sign: f64) -> Vec<FinishRun> {
+/// the face (the lowest, looked for just off the face), else the wall's top; and how high it is
+/// boarded ([`Look::board_top`]). Stretches of the same tops are one run.
+fn finish_runs(w: &Wall, ctx: &Ctx, sign: f64, look: &Look) -> Vec<FinishRun> {
     let upf = ctx.upf;
     let len = w.s1 - w.s0;
     if !(len > 0.0 && len.is_finite()) {
         return Vec::new();
     }
-    // The face's top at a place along it, and whether a ceiling sets it.
-    let top_at = |s: f64| -> (f64, bool) {
+    // The face's tops at a place along it, and what sets them.
+    let top_at = |s: f64| -> FinishRun {
         let ceiling = [0.25, 0.75, 1.5]
             .iter()
-            .find_map(|off| ctx.ceiling_at(&w.level, w.at(s, sign * (w.t / 2.0 + off * upf))))
-            .filter(|z| *z > w.zf + 1.0 * upf && *z < w.zt);
+            .find_map(|off| ctx.ceiling_el_at(&w.level, w.at(s, sign * (w.t / 2.0 + off * upf))))
+            .filter(|c| c.z > w.zf + 1.0 * upf && c.z < w.zt);
         match ceiling {
-            Some(z) => (z, true),
-            None => (w.zt, false),
+            Some(c) => match look.board_top(c) {
+                Some((z, by)) => FinishRun { top: z, board: z, ceiling: true, by, ..FinishRun::default() },
+                None => FinishRun { top: c.z, board: w.zt, ceiling: true, ..FinishRun::default() },
+            },
+            None => FinishRun { top: w.zt, board: w.zt, ceiling: false, ..FinishRun::default() },
         }
     };
-    let same = |a: (f64, bool), b: (f64, bool)| (a.0 - b.0).abs() < 1e-6 && a.1 == b.1;
+    let same =
+        |a: &FinishRun, b: &FinishRun| (a.top - b.top).abs() < 1e-6 && (a.board - b.board).abs() < 1e-6 && a.ceiling == b.ceiling && a.by == b.by;
     // A foot a station: a soffit or a lower ceiling a foot or more along the face is found.
     let n = ((len / upf).ceil() as usize).clamp(1, 512);
     let mut runs: Vec<FinishRun> = Vec::new();
@@ -1111,14 +1281,14 @@ fn finish_runs(w: &Wall, ctx: &Ctx, sign: f64) -> Vec<FinishRun> {
         let mid = (a + b) / 2.0;
         let here = top_at(mid);
         match runs.last_mut() {
-            Some(last) if same((last.top, last.ceiling), here) => last.s1 = b,
+            Some(last) if same(last, &here) => last.s1 = b,
             Some(last) => {
                 // Where the top changes between the two stations: its ceiling's edge, found by
                 // halving (to 1/256 of the stations' spacing).
                 let (mut lo, mut hi) = (last_mid, mid);
                 for _ in 0..8 {
                     let m = (lo + hi) / 2.0;
-                    if same(top_at(m), (last.top, last.ceiling)) {
+                    if same(&top_at(m), last) {
                         lo = m;
                     } else {
                         hi = m;
@@ -1126,9 +1296,9 @@ fn finish_runs(w: &Wall, ctx: &Ctx, sign: f64) -> Vec<FinishRun> {
                 }
                 let edge = (lo + hi) / 2.0;
                 last.s1 = edge;
-                runs.push(FinishRun { s0: edge, s1: b, top: here.0, ceiling: here.1 });
+                runs.push(FinishRun { s0: edge, s1: b, ..here });
             }
-            None => runs.push(FinishRun { s0: a, s1: b, top: here.0, ceiling: here.1 }),
+            None => runs.push(FinishRun { s0: a, s1: b, ..here }),
         }
         last_mid = mid;
     }
@@ -1149,6 +1319,31 @@ fn finish_runs(w: &Wall, ctx: &Ctx, sign: f64) -> Vec<FinishRun> {
         runs.pop();
     }
     runs
+}
+
+/// A face's stretches boarded to one height (`s0`, `s1`, top): its runs with the same board top
+/// joined; the whole wall to its top when it has no runs.
+fn board_stretches(w: &Wall, runs: &[FinishRun]) -> Vec<(f64, f64, f64)> {
+    let mut out: Vec<(f64, f64, f64)> = Vec::new();
+    for r in runs {
+        let top = r.board.min(w.zt);
+        match out.last_mut() {
+            Some(last) if (last.2 - top).abs() < 1e-6 => last.1 = r.s1,
+            _ => out.push((r.s0, r.s1, top)),
+        }
+    }
+    if out.is_empty() {
+        out.push((w.s0, w.s1, w.zt));
+    }
+    out
+}
+
+/// Wall `w` from `s0` to `s1` along it, with its top at `top`: its openings there cut to that
+/// stretch.
+fn stretch(w: &Wall, s0: f64, s1: f64, top: f64) -> Wall {
+    let cut = heads::with_top(w, top);
+    let holes = cut.holes.iter().filter(|h| h.s1 > s0 && h.s0 < s1).map(|h| Hole { s0: h.s0.max(s0), s1: h.s1.min(s1), ..*h }).collect();
+    Wall { s0, s1, holes, ..cut }
 }
 
 /// What a wall face is painted on: its board (gypsum board), else the masonry of a wall with no
@@ -2559,7 +2754,23 @@ mod tests {
         };
         let mut batch = Batch::default();
         let all = |_: &str| true;
-        lay_wall(w, None, &wt, &asm, r, &ctx, 1.0, &mut batch, &all, [EndJoin::default(); 2], [true, true], true, cladding::Run::default(), &[]);
+        lay_wall(
+            w,
+            None,
+            &wt,
+            &asm,
+            r,
+            &ctx,
+            1.0,
+            &mut batch,
+            &all,
+            [EndJoin::default(); 2],
+            [true, true],
+            true,
+            cladding::Run::default(),
+            &[],
+            &Look::default(),
+        );
         batch.pieces
     }
 
@@ -2666,7 +2877,23 @@ mod tests {
         };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";
-        lay_wall(w, None, &wt, &asm, r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], true, cladding::Run::default(), &[]);
+        lay_wall(
+            w,
+            None,
+            &wt,
+            &asm,
+            r,
+            &ctx,
+            1.0,
+            &mut batch,
+            &only,
+            [EndJoin::default(); 2],
+            [true, true],
+            true,
+            cladding::Run::default(),
+            &[],
+            &Look::default(),
+        );
         (batch.pieces.clone(), batch)
     }
 
@@ -3037,6 +3264,7 @@ mod tests {
             false,
             cladding::Run::default(),
             &[],
+            &Look::default(),
         );
         assert!(batch.pieces.iter().all(|x| x.trade == "cladding"));
         assert!(batch.pieces.iter().any(|x| x.kind == "screed" && has(x, "at", "the floor line")));
@@ -3113,6 +3341,7 @@ mod tests {
                 true,
                 cladding::Run::default(),
                 &[],
+                &Look::default(),
             );
             batch.pieces.into_iter().filter(|p| p.kind == "paint").collect()
         };
@@ -3170,6 +3399,129 @@ mod tests {
         assert!(p.iter().all(|x| prop(x, "top_by").contains("no ceiling")));
     }
 
+    /// Q6777: each face's board stops at what is over that face. Side 1's room: a rated
+    /// membrane fastened under joists at 9'-0 1/2" along its first 12' (drawn at 8'-11", stacked
+    /// 1 3/4" under the joists at 8'-10 3/4"), then a plain gypsum ceiling hung at 8'-4" (not
+    /// fastened to the framing, not rated: the board runs past it to the head). Side 2's room: a
+    /// rated membrane hung at 8'-0" (its board stops there). A soffit, or the rule off: the head.
+    #[test]
+    fn board_stops_at_the_membrane_over_each_face() {
+        let asm = Assembly {
+            tag: "P9".into(),
+            source: "sample legend, mark P9".into(),
+            layers: vec![
+                layer("5/8\" Type X gypsum board", 0.625, LayerSide::Side1, "board", false, None),
+                layer("3 5/8\" 20 ga metal studs", 3.625, LayerSide::Core, "framing", false, Some(16.0)),
+                layer("5/8\" Type X gypsum board", 0.625, LayerSide::Side2, "board", false, None),
+            ],
+            ..Assembly::default()
+        };
+        // A 20' wall to the framing at 10'-4", a 3' x 7' door in it.
+        let w = Wall { zt: 124.0, ..wall(20.0, vec![Hole { s0: 60.0, s1: 96.0, z0: 0.0, z1: 84.0 }]) };
+        let wt = cadaddy_walk3d::WallType {
+            name: "P9".into(),
+            height_ft: None,
+            thickness_in: 4.875,
+            from: cadaddy_walk3d::WallFrom::Pairs,
+            assembly: Some(asm.clone()),
+        };
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
+        let room = |n: &str, y0: f64, y1: f64| RoomEl {
+            level: "L1".into(),
+            name: "ROOM".into(),
+            number: n.into(),
+            finish: String::new(),
+            outline: rect(0.0, y0, 240.0, y1),
+            z: 0.0,
+            handle: Handle(0x50),
+            guest: false,
+        };
+        let ceiling = |h: u64, o: Vec<Vec2>, z: f64, soffit: bool| {
+            let mut c = CeilingEl::new("L1".into(), vec![o], z);
+            c.handle = Handle(h);
+            c.soffit = soffit;
+            c
+        };
+        let membrane = |depth_in: f64, rated: bool| super::super::rooms::Membrane { depth_in, rated, what: "sample".into() };
+        let look = |on: bool| Look {
+            on,
+            within: 3.0,
+            k: 1.0,
+            src: Source::from_doc(SourceKind::Rule, "sample head detail"),
+            ceilings: [
+                (Handle(1), (membrane(1.75, true), Some(108.5))),
+                (Handle(2), (membrane(0.625, false), Some(108.5))),
+                (Handle(3), (membrane(1.25, true), None)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let lay = |soffit: bool, look: &Look| -> Vec<Piece> {
+            let ctx = Ctx {
+                upf: 12.0,
+                rooms: vec![room("R1", 2.4375, 120.0), room("R2", -120.0, -2.4375)],
+                devices: Vec::new(),
+                in_wall: InWallIndex::default(),
+                units: InWallIndex::default(),
+                ceilings: vec![
+                    ceiling(1, rect(0.0, 2.4375, 144.0, 120.0), 107.0, false),
+                    ceiling(2, rect(144.0, 2.4375, 240.0, 120.0), 100.0, false),
+                    ceiling(3, rect(0.0, -120.0, 240.0, -2.4375), 96.0, soffit),
+                ],
+            };
+            let mut batch = Batch::default();
+            let only = |t: &str| t == "drywall";
+            lay_wall(
+                &w,
+                None,
+                &wt,
+                &asm,
+                &Rules::default(),
+                &ctx,
+                1.0,
+                &mut batch,
+                &only,
+                [EndJoin::default(); 2],
+                [true, true],
+                true,
+                cladding::Run::default(),
+                &[],
+                look,
+            );
+            batch.pieces.into_iter().filter(|p| p.kind == "sheet").collect()
+        };
+        let prop = |p: &Piece, k: &str| p.extra.iter().find(|x| x.0 == k).map(|x| x.1.clone()).unwrap_or_default();
+        let top = |p: &Piece| p.blocks.iter().map(|b| b.z1).fold(f64::NEG_INFINITY, f64::max);
+        let along = |p: &Piece| p.blocks.iter().map(|b| (b.a.x + b.b.x) / 2.0).sum::<f64>() / p.blocks.len().max(1) as f64;
+        let tops = |p: &[Piece], face: &str, s0: f64, s1: f64| {
+            let mut v: Vec<f64> = p.iter().filter(|x| prop(x, "face") == face && (s0..s1).contains(&along(x))).map(|x| top(x)).collect();
+            v.sort_by(f64::total_cmp);
+            v.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+            v
+        };
+        let p = lay(false, &look(true));
+        // Side 1: the stacked membrane (108.5 - 1.75) over its first 12', past the plain ceiling
+        // to the head after; side 2: the rated membrane hung at 8'-0".
+        assert_eq!(tops(&p, "side 1", 0.0, 144.0), vec![106.75], "{p:#?}");
+        assert_eq!(tops(&p, "side 1", 144.0, 240.0), vec![124.0]);
+        assert_eq!(tops(&p, "side 2", 0.0, 240.0), vec![96.0]);
+        // The lowered sheets keep the head they were designed to beside the top built, and why.
+        let low = p.iter().find(|x| prop(x, "face") == "side 1" && along(x) < 144.0).unwrap();
+        assert_eq!((prop(low, "design_top_in").as_str(), prop(low, "top_in").as_str()), ("124", "106.75"));
+        assert!(prop(low, "top_by").contains("fastened to the framing"), "{low:#?}");
+        let rated = p.iter().find(|x| prop(x, "face") == "side 2").unwrap();
+        assert!(prop(rated, "top_by").contains("rated ceiling"), "{rated:#?}");
+        assert!(p.iter().filter(|x| top(x) > 123.0).all(|x| prop(x, "top_by").is_empty()));
+        // The board's area follows: side 2 is 20' x 8' less the door.
+        let area = |face: &str| p.iter().filter(|x| prop(x, "face") == face).map(|x| x.area_sf).sum::<f64>();
+        assert!((area("side 2") - (240.0 * 96.0 - 36.0 * 84.0) / 144.0).abs() < 0.01, "{}", area("side 2"));
+        // A soffit over side 2 does not stop its board; nor does anything with the rule off.
+        assert_eq!(tops(&lay(true, &look(true)), "side 2", 0.0, 240.0), vec![124.0]);
+        let off = lay(false, &look(false));
+        assert_eq!(tops(&off, "side 1", 0.0, 240.0), vec![124.0]);
+        assert_eq!(tops(&off, "side 2", 0.0, 240.0), vec![124.0]);
+    }
+
     #[test]
     fn an_exterior_wall_drawn_the_other_way_round_is_laid_out_turned() {
         let room = |y0: f64, y1: f64| RoomEl {
@@ -3218,6 +3570,7 @@ mod tests {
                     true,
                     cladding::Run::default(),
                     &[],
+                    &Look::default(),
                 );
             let p = batch.pieces.iter().find(|x| x.kind == "plaster").map(|x| x.blocks[0].a.y).unwrap_or(f64::NAN);
             (p, turned)
@@ -3281,6 +3634,7 @@ mod tests {
             true,
             cladding::Run::default(),
             &[],
+            &Look::default(),
         );
         assert_eq!(count(&batch.pieces, "corner_aid"), 1);
         assert_eq!(count(&batch.pieces, "casing_bead"), 0, "no free end");
@@ -3336,6 +3690,7 @@ mod tests {
                 true,
                 runs[i],
                 &[],
+                &Look::default(),
             );
             joints.push(batch.pieces.iter().filter(|x| x.kind == "control_joint").map(|x| x.blocks[0].a.x).collect::<Vec<f64>>());
             panels.push(count(&batch.pieces, "plaster"));
@@ -3360,6 +3715,7 @@ mod tests {
             true,
             cladding::Run::default(),
             &[],
+            &Look::default(),
         );
         assert_eq!(count(&batch.pieces, "control_joint"), 0);
     }
@@ -3413,7 +3769,23 @@ mod tests {
         };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";
-        lay_wall(w, None, &wt, &asm, r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], true, cladding::Run::default(), &[]);
+        lay_wall(
+            w,
+            None,
+            &wt,
+            &asm,
+            r,
+            &ctx,
+            1.0,
+            &mut batch,
+            &only,
+            [EndJoin::default(); 2],
+            [true, true],
+            true,
+            cladding::Run::default(),
+            &[],
+            &Look::default(),
+        );
         batch.pieces
     }
 

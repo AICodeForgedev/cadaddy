@@ -869,3 +869,133 @@ fn piece_props(s: &Session, kind: &str, ty: &str) -> cadaddy_engine::doc::props:
         .map(|e| cadaddy_engine::doc::props::read(&e.common.xdata))
         .unwrap_or_else(|| panic!("a {kind} of type {ty}"))
 }
+
+/// Q6777: a made-up two-storey building (two 40' x 24' storeys, 10' floor to floor, 11 7/8"
+/// joists under level 2): on level 1 a full-height partition at 20' between a guest room with a
+/// rated gypsum ceiling (two layers of 5/8" Type X on 1/2" resilient channel under the joists,
+/// drawn on the reflected ceiling plan at `room_ceiling_in`) and a corridor with a lay-in tile
+/// ceiling at 8'-0".
+fn membrane_building(room_ceiling_in: f64) -> Session {
+    let mut s = Session::new();
+    storey(&mut s, 0.0, false, 1);
+    storey(&mut s, 2000.0, false, 2);
+    let partition = json!({
+        "tag": "P1", "description": "RATED PARTITION", "fire_rating": "1 HR", "source": "sample legend, mark P1",
+        "layers": layers(
+            json!([{"material": "5/8\" Type X gypsum board", "thickness_in": 0.625, "category": "board"}]),
+            json!([{"material": "3 5/8\" 20 ga metal studs", "thickness_in": 3.625, "category": "framing", "spacing_in": 16.0}]),
+            json!([{"material": "5/8\" Type X gypsum board", "thickness_in": 0.625, "category": "board"}]))
+    });
+    let board = |m: &str| json!({"material": m, "thickness_in": 0.625, "category": "board"});
+    let sq = |x0: f64, y0: f64, x1: f64, y1: f64| json!([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
+    let spec = json!({
+        "version": 1,
+        "units_per_foot": 12,
+        "levels": [
+            {"name": "1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "region": [-100, -100, 1000, 1000]},
+            {"name": "2", "elevation_ft": 10, "height_ft": 10, "ceiling_ft": 9, "region": [1900, -100, 3000, 1000]}
+        ],
+        "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "P1"}],
+        "wall_types": [{"name": "P1", "thickness_in": 4.875, "from": "pairs", "assembly": partition}],
+        "stack": true,
+        "floor_framing": [{"level": "2", "member": "joist", "depth_in": 11.875, "spacing_in": 24.0, "source": "sample framing plan"}],
+        "ceiling_types": [
+            {"name": "R1", "description": "RATED GYPSUM CEILING", "kind": "gypsum", "fire_rating": "1 HR",
+             "layers": [board("5/8\" Type X gypsum board"), board("5/8\" Type X gypsum board"),
+                        {"material": "1/2\" resilient channel @ 16\" o.c.", "thickness_in": 0.5, "category": "furring", "spacing_in": 16}]},
+            {"name": "D", "description": "2X2 ACOUSTICAL TILE IN EXPOSED GRID", "kind": "grid", "grid_in": [24, 24],
+             "layers": [{"material": "5/8\" acoustical ceiling tile", "thickness_in": 0.625, "category": "tile"}]}
+        ],
+        "rooms": [
+            {"name": "GUEST", "number": "101", "level": "1"},
+            {"name": "CORRIDOR", "number": "102", "level": "1"},
+            {"name": "GUEST", "number": "201", "level": "2"},
+            {"name": "CORRIDOR", "number": "202", "level": "2"}
+        ],
+        "rcp": {"ceilings": [
+            {"level": "1", "room": "101", "outline": sq(T, T, 240.0 - HALF, 288.0 - T), "height_ft": room_ceiling_in / 12.0, "ceiling_type": "R1", "source": "sample RCP"},
+            {"level": "1", "room": "102", "outline": sq(240.0 + HALF, T, 480.0 - T, 288.0 - T), "height_ft": 8, "ceiling_type": "D", "source": "sample RCP"}
+        ]}
+    });
+    let r = s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    assert!(r["errors"].as_array().is_none_or(|e| e.is_empty()), "{r}");
+    s.execute("model.build", &json!({})).unwrap();
+    s
+}
+
+/// The level 1 wall board sheets (standing pieces from the floor) of the partition at 20': its
+/// face towards the guest room (x < 20') and towards the corridor, their tops; and the bottom of
+/// the joists over level 1.
+fn partition_board_tops(s: &Session) -> (Vec<f64>, Vec<f64>, f64) {
+    let joists = piece_boxes(s, "joist").into_iter().map(|(lo, _)| lo[2]).filter(|z| *z < 120.0).reduce(f64::min).expect("joists under level 2");
+    let (mut room, mut corridor) = (Vec::new(), Vec::new());
+    for (lo, hi) in piece_boxes(s, "sheet") {
+        if lo[2] > 1.0 || hi[2] - lo[2] < 24.0 || hi[0] - lo[0] > 1.0 {
+            continue;
+        }
+        let x = (lo[0] + hi[0]) / 2.0;
+        if (236.0..240.0).contains(&x) {
+            room.push(hi[2]);
+        } else if (240.0..244.0).contains(&x) {
+            corridor.push(hi[2]);
+        }
+    }
+    (room, corridor, joists)
+}
+
+/// Q6777: each face of a wall is boarded up to what is over that face. A full-height partition
+/// between a guest room with a rated gypsum ceiling under the joists and a corridor with a lay-in
+/// ceiling: the room's face stops at the underside of the membrane as it is built (stacked under
+/// the joists: their bottom less the 1/2" channel and two 5/8" layers), not at the 8'-10" the
+/// ceiling plan draws, and not at the framing; the corridor's face runs past the lay-in ceiling
+/// to the wall's head under the joists. The paint stops where the board does.
+#[test]
+fn wall_board_stops_at_the_ceiling_membrane_on_each_face() {
+    let s = membrane_building(106.0);
+    let (room, corridor, joists) = partition_board_tops(&s);
+    assert!((joists - 107.375).abs() < 0.01, "11 7/8\" joists under level 2's floor: {joists}");
+    let membrane = joists - 1.75;
+    assert!(room.len() >= 6 && corridor.len() >= 6, "{room:?} {corridor:?}");
+    for z in &room {
+        assert!((z - membrane).abs() < 0.01, "the room's face stops at the membrane's underside {membrane}: {room:?}");
+    }
+    for z in &corridor {
+        assert!((z - joists).abs() < 0.01, "the corridor's face runs past the lay-in ceiling to the joists {joists}: {corridor:?}");
+    }
+    // Every level 1 wall sheet facing the guest room stays under its membrane, and says why.
+    let d = s.doc().unwrap();
+    let mut lowered = 0;
+    for e in d.model.iter().filter(|e| e.common.xdata.iter().any(|t| t.value == "part:atom:sheet")) {
+        let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { continue };
+        let (x0, x1) = m.vertices.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(v.x), a.1.max(v.x)));
+        let z1 = m.vertices.iter().map(|v| v.z).fold(f64::NEG_INFINITY, f64::max);
+        let props = cadaddy_doc::props::read(&e.common.xdata);
+        let face_room = props.get("room").map(|p| p.text()).unwrap_or_default();
+        let wall_face = props.get("face").is_some_and(|f| f.text().starts_with("side"));
+        if wall_face && face_room.contains("101") && x1 < 240.0 && z1 < 120.0 && x0 > 1.0 {
+            assert!(z1 <= membrane + 0.01, "a sheet in the guest room above its membrane: top {z1}");
+            if props.get("top_by").is_some() {
+                lowered += 1;
+                assert!(props.get("design_top_in").is_some() && props.get("top_in").is_some());
+            }
+        }
+    }
+    assert!(lowered >= 6, "the lowered sheets keep their design top beside the one built: {lowered}");
+    // The wall paint on the guest room's side stops at the membrane too; the corridor's at its tile.
+    let paint: Vec<([f64; 3], [f64; 3])> = piece_boxes(&s, "paint").into_iter().filter(|(lo, hi)| lo[2] < 1.0 && hi[2] > 24.0).collect();
+    let tops =
+        |x0: f64, x1: f64| paint.iter().filter(|(lo, hi)| (x0..x1).contains(&((lo[0] + hi[0]) / 2.0))).map(|(_, hi)| hi[2]).collect::<Vec<_>>();
+    assert!(tops(236.0, 240.0).iter().all(|z| (z - membrane).abs() < 0.01) && !tops(236.0, 240.0).is_empty(), "{paint:?}");
+    assert!(tops(240.0, 244.0).iter().all(|z| (z - 96.0).abs() < 0.01) && !tops(240.0, 244.0).is_empty(), "{paint:?}");
+}
+
+/// Q6777: a gypsum ceiling the plan draws under the membrane's place on the framing (within the
+/// rule's 3") is still fastened to it: the board stops at the lower of the two, the ceiling as
+/// built.
+#[test]
+fn wall_board_stops_at_a_ceiling_drawn_under_its_membrane() {
+    let s = membrane_building(104.5);
+    let (room, corridor, joists) = partition_board_tops(&s);
+    assert!(!room.is_empty() && room.iter().all(|z| (z - 104.5).abs() < 0.01), "{room:?}");
+    assert!(!corridor.is_empty() && corridor.iter().all(|z| (z - joists).abs() < 0.01), "{corridor:?}");
+}

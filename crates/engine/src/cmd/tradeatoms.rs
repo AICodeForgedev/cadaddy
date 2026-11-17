@@ -873,6 +873,10 @@ pub(crate) struct CeilingEl {
     /// Its outlines' plan box (lowest, highest corner).
     pub lo: Vec2,
     pub hi: Vec2,
+    /// The built element (its type and room say what it is built of, Q6777).
+    pub handle: Handle,
+    /// A soffit (built after the walls are boarded; it does not stop their board).
+    pub soffit: bool,
 }
 
 impl CeilingEl {
@@ -880,7 +884,7 @@ impl CeilingEl {
         let pts = || outlines.iter().flatten();
         let lo = pts().fold(Vec2::new(f64::INFINITY, f64::INFINITY), |a, p| Vec2::new(a.x.min(p.x), a.y.min(p.y)));
         let hi = pts().fold(Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), |a, p| Vec2::new(a.x.max(p.x), a.y.max(p.y)));
-        CeilingEl { level, outlines, z, lo, hi }
+        CeilingEl { level, outlines, z, lo, hi, handle: Handle::default(), soffit: false }
     }
 
     /// Whether a plan point is under it. A ceiling built of triangles is one surface: a point on
@@ -1092,7 +1096,10 @@ impl Ctx {
                     let Some(z) = faces.iter().map(|f| f.1).reduce(f64::min) else { continue };
                     let outlines: Vec<Vec<Vec2>> = faces.into_iter().filter(|f| (f.1 - z).abs() < 1e-6).map(|f| f.0).take(4_096).collect();
                     if !outlines.is_empty() && z.is_finite() {
-                        ceilings.push(CeilingEl::new(level, outlines, z));
+                        let mut c = CeilingEl::new(level, outlines, z);
+                        c.handle = e.handle;
+                        c.soffit = part == "soffit";
+                        ceilings.push(c);
                     }
                 }
                 "room" => {
@@ -1151,7 +1158,12 @@ impl Ctx {
     /// The underside of the lowest ceiling or soffit of a level over a plan point, if one is
     /// over it.
     pub(crate) fn ceiling_at(&self, level: &str, p: Vec2) -> Option<f64> {
-        self.ceilings.iter().filter(|c| c.covers(p) && c.level.eq_ignore_ascii_case(level)).map(|c| c.z).reduce(f64::min)
+        self.ceiling_el_at(level, p).map(|c| c.z)
+    }
+
+    /// The lowest ceiling or soffit of a level over a plan point, if one is over it.
+    pub(crate) fn ceiling_el_at(&self, level: &str, p: Vec2) -> Option<&CeilingEl> {
+        self.ceilings.iter().filter(|c| c.covers(p) && c.level.eq_ignore_ascii_case(level)).min_by(|a, b| a.z.total_cmp(&b.z))
     }
 
     /// A room's label: its name and number.
