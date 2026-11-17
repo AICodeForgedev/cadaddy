@@ -411,10 +411,11 @@ fn reference_sheet(sub: &Drawing) -> Option<&'static str> {
     kinds.into_iter().flatten().next()
 }
 
-/// The one system a plumbing sheet's (or view's) titles give all its untagged piping
-/// ([`super::mep::plan_system`]): `SAN` for `PLUMBING LEVEL 1 - SANITARY`; none when its titles
-/// name no system, several, or water (whose cold, hot and return need their tags).
-fn untagged_system(sub: &Drawing) -> Option<&'static str> {
+/// What a plumbing sheet's (or view's) titles say of its piping ([`super::mep::PlanTitle`]): the
+/// one system they give all its untagged piping (`SAN` for `PLUMBING LEVEL 1 - SANITARY`; none
+/// when they name no system, several, or water, whose cold, hot and return need their tags), and
+/// whether it is a waste and vent plan (its dashed lines its vent).
+fn plan_title(sub: &Drawing) -> super::mep::PlanTitle {
     use cadaddy_mepfix::sheet_facts;
     let texts = sheet_facts::texts(sub);
     let mut titles: Vec<String> = sheet_facts::view_titles(sub, &texts).into_iter().map(|v| v.title).collect();
@@ -423,18 +424,25 @@ fn untagged_system(sub: &Drawing) -> Option<&'static str> {
     {
         titles.push(id.title);
     }
-    let named: Vec<Option<&'static str>> = titles
+    let named: Vec<&String> = titles
         .iter()
         .filter(|t| {
             let up = t.to_ascii_uppercase();
             cadaddy_mepfix::wordrules::words("pipes.plan_title_system_words").iter().any(|w| up.contains(w))
         })
-        .map(|t| super::mep::plan_system(t))
         .collect();
-    match named.first() {
-        Some(Some(first)) if named.iter().all(|n| *n == Some(*first)) => Some(*first),
+    let systems: Vec<Option<&'static str>> = named.iter().map(|t| super::mep::plan_system(t)).collect();
+    let system = match systems.first() {
+        Some(Some(first)) if systems.iter().all(|n| *n == Some(*first)) => Some(*first),
         _ => None,
-    }
+    };
+    // A waste and vent plan: a title naming the vent beside the waste (`WASTE AND VENT PLAN`).
+    let dashed_vent = named.iter().any(|t| {
+        let up = t.to_ascii_uppercase();
+        let has = |w: &str| up.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
+        has("VENT") && cadaddy_mepfix::wordrules::words("pipes.sanitary_title_words").iter().any(|w| has(w))
+    });
+    super::mep::PlanTitle { system, dashed_vent }
 }
 
 /// Read one sheet's trade into spec parts in `d`'s units (`upf` per foot).
@@ -493,12 +501,12 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             super::readers::duct_mep(&net, &level, &sh.number, &spec)
         }
         _ => {
-            let untagged = untagged_system(&sub);
+            let title = plan_title(&sub);
             // The inverts the sheet prints (`24" INVERT`): where its drains' depths come from.
             let invert_notes: Vec<InvertNote> = invert_notes(&sub);
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
-            match super::mep::read_with(&t, &spec, None, untagged) {
+            match super::mep::read_with(&t, &spec, None, title) {
                 Ok((systems, runs)) => {
                     let pipes: Vec<String> = systems.iter().filter(|s| s.kind == MepKind::Pipe).map(|s| s.name.clone()).collect();
                     let mut m = Mep {
