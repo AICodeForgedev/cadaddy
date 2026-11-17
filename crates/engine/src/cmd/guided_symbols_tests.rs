@@ -829,3 +829,22 @@ fn receptacles_drawn_with_bars_of_any_length_are_found_by_the_librarys_form() {
     assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle").count(), 0, "{:#?}", off.added);
     assert_eq!(off.added.iter().filter(|dv| dv.kind == "quad_receptacle").count(), 1);
 }
+
+/// A switch is a lighting or power plan's (Q6707): an `S` on a mechanical or plumbing plan (a
+/// supply's, a sensor's or a note's mark there) is no switch; the electrical plan's stay, and so
+/// do the other trades' devices that are no switches and a device on a sheet of no known trade.
+#[test]
+fn switch_marks_on_other_trades_plans_are_no_switches() {
+    let mut set = Set::new();
+    set.sheet("E-101", "plan", true, |_, _| {});
+    set.sheet("M-101", "plan", true, |_, _| {});
+    set.retag("M", &[]);
+    set.sheet("P-101", "plan", true, |_, _| {});
+    set.retag("P", &[]);
+    let dv =
+        |tag: &str, sheet: &str| super::super::readers::ReadDevice { tag: tag.into(), sheet: sheet.into(), level: "1".into(), ..Default::default() };
+    let mut devices = vec![dv("S", "E-101"), dv("S3", "E-101"), dv("S", "M-101"), dv("S", "P-101"), dv("J", "M-101"), dv("S", "X-9")];
+    assert_eq!(drop_other_trade_switches(&set.job, &mut devices), 2);
+    let kept: Vec<String> = devices.iter().map(|d| format!("{} {}", d.tag, d.sheet)).collect();
+    assert_eq!(kept, ["S E-101", "S3 E-101", "J M-101", "S X-9"]);
+}

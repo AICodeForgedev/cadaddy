@@ -7194,6 +7194,23 @@ fn receptacle_designations(texts: &[&str]) -> Vec<&'static str> {
 /// Run the devices stage: detect devices, symbols and counts (MUST 1, 4, 9-11).
 /// MUST 9: count then "anything not counted?" with leftover clusters.
 /// MUST 10: learn foreign symbols. MUST 11: recount after learning.
+/// Leave out of `devices` the switches read on plans of a trade whose plans draw no switches (a
+/// sheet whose discipline is not one of the electrical plans' disciplines, the shared symbol
+/// library's `plan_disciplines`): the switches only a lighting or power plan draws (Q6707). A
+/// device on a sheet of no known discipline stays. Returns how many were left out.
+fn drop_other_trade_switches(job: &GuidedJob, devices: &mut Vec<super::readers::ReadDevice>) -> usize {
+    let electrical = super::symtable::plan_disciplines();
+    let disciplines: BTreeMap<String, String> =
+        job_sheet_refs(job).iter().map(|r| (sheet_key(&r.number), r.discipline.trim().to_ascii_uppercase())).filter(|(_, d)| !d.is_empty()).collect();
+    let before = devices.len();
+    devices.retain(|dv| {
+        let kind = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.trim() };
+        let sheet = sheet_key(dv.sheet.split('/').next().unwrap_or(&dv.sheet));
+        kind != "switch" || disciplines.get(&sheet).or_else(|| disciplines.get(&sheet_key(&dv.sheet))).is_none_or(|d| electrical.contains(d))
+    });
+    before.saturating_sub(devices.len())
+}
+
 fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // Load sheets so the drawing has PDF-SYM block inserts from pdfnative symbol detection.
     ensure_sheets_loaded(s, job)?;
@@ -7323,6 +7340,13 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         });
     }
 
+    // A switch is a lighting or power plan's (Q6707): an `S` printed on another trade's plan (a
+    // mechanical or plumbing plan's supply, sensor or note mark) is no switch.
+    let other_trade_switches = drop_other_trade_switches(job, &mut census.placed);
+    if other_trade_switches > 0 {
+        results["switch_marks_on_other_trades_plans"] = json!(other_trade_switches);
+        progress_line(&format!("  switch marks on other trades' plans (not electrical plans: no switch there), left out: {other_trade_switches}"));
+    }
     // Every confirmed device goes in the model on its sheet's level (MUST 1): now when there is
     // a building model, and again by the bim_build stage after it drafts the spec.
     job.devices = census.placed.clone();
