@@ -81,7 +81,12 @@
     "leg_basis": "code and trade practice: every fixture connection has its vertical leg to the run that serves it: its water dropped from the main in the wet wall to the fixture's supply stop, its waste from the trap arm down to the drain (IPC 704.1), its vent from the trap arm up to the vent run above the flood rim (IPC 905.4); sized from the fixture schedule's connection sizes, else the code's fixture branch sizes (IPC Tables 604.5 and 709.1)",
     "riser_basis": "trade practice: a fixture beside a stack or riser of its line is joined to it by a level arm at its rough-in (a waste arm falling to the stack), the stack carrying the line between storeys",
     "min_leg_in": 3.0,
-    "joint_ft": 1.0
+    "joint_ft": 1.0,
+    "wall_reach_in": 30.0,
+    "floor_outlet_in": 0.0,
+    "end_clear_in": 2.0,
+    "spread_in": {"HW": -4.0, "CW": 4.0},
+    "wall_basis": "trade practice: a fixture's water drops and its vent rise in the wall behind it (the stud cavity or chase), at its supply and trap position projected onto that wall, each joined to the fixture by its horizontal stub-out (the trap arm for its waste); hot on the left and cold on the right as one faces the fixture; only a floor outlet (a water closet's, a tub's or shower's drain, a floor drain) drops through the floor at the fixture's outlet; a leg never stands free in a room"
   },
   "fixture_systems": ["CW", "HW", "SAN"],
   "fixture_systems_basis": "trade practice: domestic cold and hot water and sanitary branches on a floor are run to its fixtures; a floor whose plan draws them and has no fixture is a gap in what was read (vent, gas, storm and the risers through a floor serve no fixture of that floor)",
