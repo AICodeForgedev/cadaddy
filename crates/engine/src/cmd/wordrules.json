@@ -3119,6 +3119,10 @@
     "DWV"
    ]
   },
+  "ducts.device_size_words": {
+   "source": "drafting convention: a size label with one of these words (or on a line stacked with them) is the size of the air device or opening it names, its neck or face (`30x20 OUTSIDE AIR LOUVER`, `24x24 CURB`), never a duct's, unless it says DUCT (fix-phantom-duct-from-non-duct-lines)",
+   "words": ["LOUVER", "LOUVRE", "LVR", "GRILLE", "GRILL", "DIFFUSER", "REGISTER", "CURB", "NECK"]
+  },
   "pipes.system_letters": {
    "source": "Printed pipe system letters → our codes. (trade practice; moved from equip_reader.rs `PIPE_ABBR`)",
    "pairs": [
@@ -3604,6 +3608,18 @@
     "SIM",
     "DN",
     "SIZE"
+   ]
+  },
+  "rooms.no_fixture_rooms": {
+   "source": "trade practice and food code: the names (words or phrases, upper case) of refrigerated rooms where no plumbing fixture is set (a walk-in cooler or freezer drains to an indirect floor sink outside it), so a fixture set is never laid into one from the other rooms of its name; a name that also names a fixture (a fixturefit.json family's word: WALK-IN SHOWER) is not one (copy_room_fixtures, Q6705)",
+   "words": [
+    "COOLER",
+    "FREEZER",
+    "WALK IN",
+    "WALKIN",
+    "REFRIGERATED",
+    "COLD ROOM",
+    "COLD STORAGE"
    ]
   },
   "rooms.not_rooms": {
@@ -4649,6 +4665,10 @@
     "KEY PLAN",
     "VICINITY"
    ]
+  },
+  "sheets.product_view_titles": {
+   "source": "drafting convention: a maker's or shop drawing of one product names its views by the side they look at and the product (`PLAN VIEW - HOOD #4`, `SECTION VIEW - MODEL ...`): a sheet or view so titled draws the product, not the building, so no runs are read off it however much its outline looks like ductwork; a row matches when the title has all of `all` and one of `any` (fix-phantom-duct-from-non-duct-lines)",
+   "rules": [{"value": "product drawing", "all": ["VIEW"], "any": ["MODEL", "HOOD", "SHOP DRAWING", "SUBMITTAL", "CATALOG"]}]
   },
   "sheets.reference_words": {
    "source": "Words of a title that make a sheet or view a reference one (not a plan to read runs off). (drafting convention; moved from printmep.rs `REFERENCE_WORDS`)",

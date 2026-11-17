@@ -567,3 +567,147 @@ fn a_single_pen_print_reads_the_duct_not_the_walls_around_it() {
     assert_eq!(units.len(), 1, "one unit for its one tag: {units:?}");
     assert!(net.equipment.iter().all(|e| (e.max.x - e.min.x - 84.0).abs() < 0.5), "the unit's own box, not its room: {units:?}");
 }
+
+// ---- Linework and labels that are no duct (fix-phantom-duct-from-non-duct-lines) -------------
+//
+// A test of real print sets found duct read off what is not duct: a grille's or a louver's size
+// label taking a trunk's size, a gas pipe typed as round duct, a roof plan's units and curbs giving
+// rectangular duct. These sheets are drawn in one pen at building scale, as a flattened print reads.
+
+mod one_pen {
+    use cadaddy_doc::{Common, Drawing, EntityKind, HAlign, Line, LwPolyline, Space, Text, VAlign};
+    use cadaddy_geom::{PolyVertex, Vec2, Vec3};
+
+    pub fn line(d: &mut Drawing, a: [f64; 2], b: [f64; 2]) {
+        d.add(&Space::Model, Common::default(), EntityKind::Line(Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }))
+            .expect("line");
+    }
+
+    /// A level duct `w` wide along `y` from `x0` to `x1`: its two sides.
+    pub fn duct(d: &mut Drawing, y: f64, x0: f64, x1: f64, w: f64) {
+        line(d, [x0, y - w / 2.0], [x1, y - w / 2.0]);
+        line(d, [x0, y + w / 2.0], [x1, y + w / 2.0]);
+    }
+
+    pub fn boxed(d: &mut Drawing, lo: [f64; 2], hi: [f64; 2]) {
+        let vertices =
+            [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]].iter().map(|p| PolyVertex::new(Vec2::new(p[0], p[1]))).collect();
+        d.add(
+            &Space::Model,
+            Common::default(),
+            EntityKind::LwPolyline(LwPolyline { vertices, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false }),
+        )
+        .expect("box");
+    }
+
+    pub fn text(d: &mut Drawing, at: [f64; 2], v: &str) {
+        let t = Text {
+            insert: Vec3::new(at[0], at[1], 0.0),
+            align_pt: None,
+            height: 6.0,
+            value: v.into(),
+            rotation: 0.0,
+            width_factor: 1.0,
+            oblique: 0.0,
+            style: "Standard".into(),
+            halign: HAlign::Left,
+            valign: VAlign::Baseline,
+        };
+        d.add(&Space::Model, Common::default(), EntityKind::Text(t)).expect("text");
+    }
+}
+
+fn runs_said(net: &duct_reader::DuctNetwork) -> Vec<String> {
+    net.runs
+        .iter()
+        .map(|r| format!("{:.0}x{:.0} {} over {:.1} ft at y {:.0}", r.width_in, r.depth_in, r.shape, duct_ft_of(r, 12.0), r.points[0].y))
+        .collect()
+}
+
+#[test]
+fn a_grilles_or_louvers_size_label_sizes_no_duct() {
+    // A 12x10 exhaust main with an exhaust grille's tag stacked beside it (type mark over its neck
+    // size over its airflow, `EG-4` / `12x12` / `280 CFM`), and a 28x16 duct with a louver's label
+    // beside it (`30x20 OUTSIDE AIR LOUVER`). Each label is as wide as the duct it sits by; before
+    // the fix the main read 12x12 and the duct 30x20.
+    let mut d = cadaddy_doc::Drawing::new_imperial();
+    one_pen::duct(&mut d, 6.0, 0.0, 600.0, 12.0);
+    one_pen::text(&mut d, [100.0, 16.0], "12x10");
+    one_pen::text(&mut d, [400.0, 34.0], "EG-4");
+    one_pen::text(&mut d, [400.0, 26.0], "12x12");
+    one_pen::text(&mut d, [400.0, 18.0], "280 CFM");
+    one_pen::duct(&mut d, 217.0, 0.0, 600.0, 28.0);
+    one_pen::text(&mut d, [100.0, 238.0], "28x16");
+    one_pen::text(&mut d, [450.0, 238.0], "30x20 OUTSIDE AIR LOUVER");
+    // An 8x8 branch whose own label sits right by a diffuser's tag, on its mark's other side from
+    // the tag's size and airflow (`8x8`, then `SD-5` / `6"X6"` / `75 CFM`): the branch's label.
+    one_pen::duct(&mut d, 400.0, 0.0, 600.0, 8.0);
+    one_pen::text(&mut d, [300.0, 408.0], "8x8");
+    one_pen::text(&mut d, [300.0, 416.0], "SD-5");
+    one_pen::text(&mut d, [300.0, 424.0], "6\"X6\"");
+    one_pen::text(&mut d, [300.0, 432.0], "75 CFM");
+    // A 10x8 duct with a diffuser's tag by it printed size over airflow, its mark beside them
+    // (`10"ø` over `300`, `S-7` to their left): the diffuser's neck, not the duct.
+    one_pen::duct(&mut d, 600.0, 0.0, 600.0, 10.0);
+    one_pen::text(&mut d, [100.0, 610.0], "10x8");
+    one_pen::text(&mut d, [300.0, 620.0], "10\"\u{f8}");
+    one_pen::text(&mut d, [300.0, 613.0], "300");
+    one_pen::text(&mut d, [286.0, 616.4], "S-7");
+    let net = duct_reader::read_ducts_any_layer_at(&d, Some(12.0));
+    let runs = runs_said(&net);
+    assert_eq!(net.runs.len(), 4, "{runs:?}");
+    let at = |y: f64| net.runs.iter().find(|r| (r.points[0].y - y).abs() < 0.5);
+    let main = at(6.0).expect("the main");
+    assert!((main.width_in - 12.0).abs() < 0.5 && (main.depth_in - 10.0).abs() < 0.5, "the main keeps its own tag: {runs:?}");
+    let duct = at(217.0).expect("the duct");
+    assert!((duct.width_in - 28.0).abs() < 0.5 && (duct.depth_in - 16.0).abs() < 0.5, "the louver's size is not the duct's: {runs:?}");
+    let branch = at(400.0).expect("the branch");
+    assert!((branch.width_in - 8.0).abs() < 0.5 && (branch.depth_in - 8.0).abs() < 0.5, "the branch keeps its own label: {runs:?}");
+    let beside = at(600.0).expect("the 10x8 duct");
+    assert!(beside.shape == "rect" && (beside.width_in - 10.0).abs() < 0.5 && (beside.depth_in - 8.0).abs() < 0.5, "{runs:?}");
+    // The labels are read as what they are: the grille's tag is not a duct tag.
+    assert!(!net.tags.iter().any(|t| t.text == "12x12" || t.text == "6\"X6\"" || t.text.contains("LOUVER")), "{:?}", net.tags);
+    assert!(net.tags.iter().any(|t| t.text == "8x8"), "{:?}", net.tags);
+}
+
+#[test]
+fn a_pipe_with_its_service_tag_is_no_duct() {
+    // A 4" gas pipe drawn double-line beside a 12x10 duct, tagged `4" G`; a 6" cold water pipe
+    // tagged `6"CW`. Before the fix each read as round duct its tag's size.
+    let mut d = cadaddy_doc::Drawing::new_imperial();
+    one_pen::duct(&mut d, 6.0, 0.0, 600.0, 12.0);
+    one_pen::text(&mut d, [100.0, 16.0], "12x10");
+    one_pen::duct(&mut d, 302.0, 0.0, 480.0, 4.0);
+    one_pen::text(&mut d, [200.0, 308.0], "4\" G");
+    one_pen::duct(&mut d, 403.0, 0.0, 480.0, 6.0);
+    one_pen::text(&mut d, [200.0, 410.0], "6\"CW");
+    let net = duct_reader::read_ducts_any_layer_at(&d, Some(12.0));
+    let runs = runs_said(&net);
+    assert_eq!(net.runs.len(), 1, "only the duct: {runs:?}");
+    assert!(!net.runs.iter().any(|r| r.shape == "round"), "{runs:?}");
+}
+
+#[test]
+fn a_sheet_with_no_tagged_duct_gives_its_units_rails_no_duct() {
+    // A roof plan of units and curbs: a rooftop unit (its box, its tag inside) and two rails 32"
+    // apart running 8 ft from its side, nothing tagged with a duct size. Before the fix the rails
+    // read as a 32x12 duct "into the unit". The same rails on a sheet whose ductwork is tagged stay
+    // what they were (a run into a unit, the trade's own reading).
+    let roof = |tagged: bool| {
+        let mut d = cadaddy_doc::Drawing::new_imperial();
+        one_pen::boxed(&mut d, [0.0, 0.0], [96.0, 60.0]);
+        one_pen::text(&mut d, [10.0, 30.0], "RTU-1");
+        one_pen::line(&mut d, [96.0, 14.0], [192.0, 14.0]);
+        one_pen::line(&mut d, [96.0, 46.0], [192.0, 46.0]);
+        if tagged {
+            one_pen::duct(&mut d, 400.0, 0.0, 600.0, 24.0);
+            one_pen::text(&mut d, [100.0, 416.0], "24x12");
+        }
+        duct_reader::read_ducts_any_layer_at(&d, Some(12.0))
+    };
+    let net = roof(false);
+    assert!(net.runs.is_empty(), "{:?}", runs_said(&net));
+    assert!(net.equipment.iter().any(|e| e.tag == "RTU-1"), "the unit is still read: {:?}", net.equipment);
+    let net = roof(true);
+    assert!(net.runs.iter().any(|r| (r.width_in - 24.0).abs() < 0.5), "{:?}", runs_said(&net));
+}

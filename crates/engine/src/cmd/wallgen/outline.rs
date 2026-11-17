@@ -82,6 +82,190 @@ pub(super) fn building_whole(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, up
     building_with(walls, lo, hi, upf, true, &OpenBelow::default()).0
 }
 
+/// A group of joined wall pieces smaller than this share of the largest group (by its cells) is
+/// part of the loop only when it runs in line with it (Q6735): a canopy's posts, a symbol or a
+/// site note's lines outside the face are not.
+const STRAY_SHARE: f64 = 0.2;
+/// A wall piece in line with a wall of the loop, across a gap of at most this, feet (a window or
+/// a storefront between pieces of the face; [`CLOSE_FT`]'s widest closes twice its own), is the
+/// loop's.
+const IN_LINE_GAP_FT: f64 = 20.0;
+/// Pieces this many degrees apart or less run the same way.
+const IN_LINE_DEG: f64 = 3.0;
+/// Two pieces' centrelines this far apart across them, inches, past half the thicker's
+/// thickness, are on one line.
+const IN_LINE_OFF_IN: f64 = 3.0;
+/// Most piece pairs weighed for being in line (hostile drawings): past it, no more pieces join.
+const MAX_IN_LINE_TESTS: usize = 20_000_000;
+/// The plate the stray-free walls close round is used when it keeps at least this share of the
+/// plate all the walls close round (less: the pieces left out were the building's own).
+const LOOP_KEEPS: f64 = 0.9;
+/// Strips of the plate narrower than twice this, feet, are no part of the loop (a wall piece
+/// hung off the outside face).
+const LOOP_STRIP_FT: f64 = 1.0;
+
+/// The lower-left corner of the closed loop of exterior walls the building stands in, for
+/// stacking the storeys (Q6735): [`building_whole`]'s plate with the wall pieces not joined to
+/// the building's walls left out (a group of touching pieces much smaller than the largest,
+/// [`STRAY_SHARE`], that runs in line with none of the loop's walls: a face broken by windows
+/// is in line with itself, a canopy's pieces a few feet off it are not) and strips a wall thick
+/// hung off its faces trimmed ([`LOOP_STRIP_FT`]). A stray piece outside the face no longer
+/// pulls the corner out, and with it the whole storey off the ones above and below. None when
+/// the walls do not close round the building.
+pub(super) fn loop_corner(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64) -> Option<Vec2> {
+    let (w, h) = (hi.x - lo.x, hi.y - lo.y);
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() && upf.is_finite() && upf > 0.0) {
+        return None;
+    }
+    let max_close = CLOSE_FT.last().copied().unwrap_or(0.0) * upf;
+    let cell = (CELL_FT * upf).max(((w + 2.0 * max_close) * (h + 2.0 * max_close) / MAX_CELLS).sqrt());
+    let margin = (max_close / cell).ceil() as usize + 2;
+    let nx = (w / cell).ceil() as usize + 2 * margin;
+    let ny = (h / cell).ceil() as usize + 2 * margin;
+    if nx as f64 * ny as f64 > MAX_CELLS * 1.5 {
+        return None;
+    }
+    let origin = Vec2::new(lo.x - margin as f64 * cell, lo.y - margin as f64 * cell);
+    let wall = raster(walls, origin, cell, nx, ny)?;
+    let total = |g: &[bool]| g.iter().filter(|v| **v).count();
+    let r = (max_close / cell).ceil() as usize;
+    let full = enclosed(&wall, nx, ny, r);
+    let (filled, walls_only) = (total(&full), total(&wall));
+    // The same test as the shell's: the walls close round a building.
+    if filled == 0 || (filled as f64) < 0.25 * (w * h) / (cell * cell) || filled <= walls_only + walls_only / 2 {
+        return None;
+    }
+    let (group, sizes) = wall_groups(&wall, nx, ny);
+    let g = Grid { nx, ny, cell, origin };
+    let kept = loop_groups(walls, &group, &sizes, g, upf);
+    let joined: Vec<bool> = group.iter().map(|k| kept.get(*k).copied().unwrap_or(false)).collect();
+    let core = enclosed(&joined, nx, ny, r);
+    let plate = if total(&core) as f64 >= LOOP_KEEPS * filled as f64 { core } else { full };
+    // Strips a wall thick off the plate (opened: shrunk, then grown back).
+    let k = (LOOP_STRIP_FT * upf / cell).ceil() as usize;
+    let shrunk: Vec<bool> = grow(&plate.iter().map(|v| !v).collect::<Vec<bool>>(), nx, ny, k).into_iter().map(|v| !v).collect();
+    let opened = grow(&shrunk, nx, ny, k).into_iter().zip(&plate).map(|(o, p)| o && *p).collect::<Vec<bool>>();
+    let plate = if total(&opened) > 0 { opened } else { plate };
+    let (mut i0, mut j0) = (usize::MAX, usize::MAX);
+    for (n, _) in plate.iter().enumerate().filter(|(_, v)| **v) {
+        i0 = i0.min(n % nx);
+        j0 = j0.min(n / nx);
+    }
+    if i0 == usize::MAX {
+        return None;
+    }
+    Some(Vec2::new((origin.x + i0 as f64 * cell).clamp(lo.x, hi.x), (origin.y + j0 as f64 * cell).clamp(lo.y, hi.y)))
+}
+
+/// The groups of touching wall cells (8-connected: pieces joined at a corner or a tee): each
+/// cell's group (`usize::MAX` off the walls) and each group's size in cells.
+fn wall_groups(wall: &[bool], nx: usize, ny: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut group = vec![usize::MAX; wall.len()];
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for start in 0..wall.len() {
+        if !wall.get(start).copied().unwrap_or(false) || group.get(start).is_none_or(|g| *g != usize::MAX) {
+            continue;
+        }
+        let id = sizes.len();
+        let mut size = 0usize;
+        if let Some(g) = group.get_mut(start) {
+            *g = id;
+        }
+        queue.push_back(start);
+        while let Some(k) = queue.pop_front() {
+            size += 1;
+            let (i, j) = (k % nx, k / nx);
+            for dj in [-1i64, 0, 1] {
+                for di in [-1i64, 0, 1] {
+                    let (ii, jj) = (i as i64 + di, j as i64 + dj);
+                    if (di == 0 && dj == 0) || ii < 0 || jj < 0 || ii >= nx as i64 || jj >= ny as i64 {
+                        continue;
+                    }
+                    let q = jj as usize * nx + ii as usize;
+                    if wall.get(q).copied().unwrap_or(false)
+                        && let Some(g) = group.get_mut(q)
+                        && *g == usize::MAX
+                    {
+                        *g = id;
+                        queue.push_back(q);
+                    }
+                }
+            }
+        }
+        sizes.push(size);
+    }
+    (group, sizes)
+}
+
+/// Which wall groups ([`wall_groups`]) are the building's loop: those at least [`STRAY_SHARE`]
+/// of the largest, and, in turn, each smaller group a piece of which runs in line with a piece
+/// of the loop's across a gap of at most [`IN_LINE_GAP_FT`] (the face's pieces between its
+/// windows, one after another from its corners).
+fn loop_groups(walls: &[(Vec2, Vec2, f64)], group: &[usize], sizes: &[usize], g: Grid, upf: f64) -> Vec<bool> {
+    let largest = sizes.iter().copied().max().unwrap_or(0);
+    let mut kept: Vec<bool> = sizes.iter().map(|s| *s as f64 >= STRAY_SHARE * largest as f64).collect();
+    // Each piece's group: the cell of its middle.
+    let of: Vec<Option<usize>> = walls
+        .iter()
+        .map(|(a, b, _)| {
+            let m = a.mid(*b);
+            let (i, j) = (((m.x - g.origin.x) / g.cell).floor(), ((m.y - g.origin.y) / g.cell).floor());
+            if !(i >= 0.0 && j >= 0.0 && (i as usize) < g.nx && (j as usize) < g.ny) {
+                return None;
+            }
+            group.get(j as usize * g.nx + i as usize).copied().filter(|k| *k != usize::MAX)
+        })
+        .collect();
+    let (gap, k) = (IN_LINE_GAP_FT * upf, upf / 12.0);
+    let in_line = |(a, b, t): &(Vec2, Vec2, f64), (c, d, u): &(Vec2, Vec2, f64)| {
+        let (p, q) = (*b - *a, *d - *c);
+        let (lp, lq) = (p.len(), q.len());
+        if lp <= 1e-9 || lq <= 1e-9 || (p.cross(q) / (lp * lq)).abs() > IN_LINE_DEG.to_radians().sin() {
+            return false;
+        }
+        let dir = p * (1.0 / lp);
+        let off = t.max(*u) / 2.0 + IN_LINE_OFF_IN * k;
+        if (*c - *a).cross(dir).abs() > off || (*d - *a).cross(dir).abs() > off {
+            return false;
+        }
+        let (s0, s1) = ((*c - *a).dot(dir), (*d - *a).dot(dir));
+        let between = s0.min(s1).max(0.0) - s0.max(s1).min(lp);
+        between <= gap
+    };
+    let mut tests = 0usize;
+    for _ in 0..sizes.len().min(1_000) {
+        let mut grew = false;
+        for (wi, w) in walls.iter().enumerate() {
+            let Some(gw) = of.get(wi).copied().flatten() else { continue };
+            if kept.get(gw).copied().unwrap_or(true) {
+                continue;
+            }
+            for (oi, o) in walls.iter().enumerate() {
+                let Some(go) = of.get(oi).copied().flatten() else { continue };
+                if go == gw || !kept.get(go).copied().unwrap_or(false) {
+                    continue;
+                }
+                tests += 1;
+                if tests > MAX_IN_LINE_TESTS {
+                    return kept;
+                }
+                if in_line(o, w) {
+                    if let Some(x) = kept.get_mut(gw) {
+                        *x = true;
+                    }
+                    grew = true;
+                    break;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    kept
+}
+
 fn building_with(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64, whole: bool, open: &OpenBelow) -> (Option<Outline>, OpenTally) {
     let mut tally = OpenTally::default();
     let o = plate_with(walls, lo, hi, upf, whole, open, &mut tally);
@@ -1194,6 +1378,91 @@ mod tests {
     /// 6" walls on centrelines (feet, 12 units per foot).
     fn wall(a: (f64, f64), b: (f64, f64)) -> (Vec2, Vec2, f64) {
         (Vec2::new(a.0 * 12.0, a.1 * 12.0), Vec2::new(b.0 * 12.0, b.1 * 12.0), 6.0)
+    }
+
+    /// The lower-left of a plate's rectangles (what the storeys were stacked by before Q6735).
+    fn rect_corner(o: &Outline) -> Vec2 {
+        o.rects.iter().fold(Vec2::new(f64::INFINITY, f64::INFINITY), |c, [a, b]| Vec2::new(c.x.min(a.x).min(b.x), c.y.min(a.y).min(b.y)))
+    }
+
+    /// A 60' x 200' shell (6" walls, outside faces at 0 and 60' / 200') with a row of rooms along
+    /// its north side, its demising walls teed into the shell.
+    fn shell_60_by_200() -> Vec<(Vec2, Vec2, f64)> {
+        let mut walls = ring(&[(0.25, 0.25), (199.75, 0.25), (199.75, 59.75), (0.25, 59.75)]);
+        walls.push(wall((0.25, 35.0), (199.75, 35.0)));
+        for k in 1..10 {
+            let x = 20.0 * f64::from(k);
+            walls.push(wall((x, 35.0), (x, 59.75)));
+        }
+        walls
+    }
+
+    /// The extents of the walls' faces, sheet units.
+    fn faces(walls: &[(Vec2, Vec2, f64)]) -> (Vec2, Vec2) {
+        walls.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |(lo, hi), (a, b, t)| {
+            let r = t / 2.0;
+            (
+                Vec2::new(lo.x.min(a.x - r).min(b.x - r), lo.y.min(a.y - r).min(b.y - r)),
+                Vec2::new(hi.x.max(a.x + r).max(b.x + r), hi.y.max(a.y + r).max(b.y + r)),
+            )
+        })
+    }
+
+    #[test]
+    fn stray_pieces_outside_the_face_leave_the_stacking_corner_on_the_loop() {
+        let shell = shell_60_by_200();
+        let (lo, hi) = faces(&shell);
+        let c = loop_corner(&shell, lo, hi, 12.0).expect("a closed loop");
+        assert!(c.x.abs() < 3.1 && c.y.abs() < 3.1, "{c:?}");
+        // Q6735: three short 6 7/8" pieces 6' outside the south face (a canopy, a symbol), and
+        // one 2' piece 3' out: the whole plate's corner moves out with them, the loop's doesn't.
+        for stray in [
+            vec![
+                (Vec2::new(40.0 * 12.0, -6.0 * 12.0), Vec2::new(44.0 * 12.0, -6.0 * 12.0)),
+                (Vec2::new(50.0 * 12.0, -6.0 * 12.0), Vec2::new(54.0 * 12.0, -6.0 * 12.0)),
+                (Vec2::new(60.0 * 12.0, -6.0 * 12.0), Vec2::new(64.0 * 12.0, -6.0 * 12.0)),
+            ],
+            vec![(Vec2::new(-3.0 * 12.0, 20.0 * 12.0), Vec2::new(-3.0 * 12.0, 22.0 * 12.0))],
+        ] {
+            let mut walls = shell.clone();
+            walls.extend(stray.iter().map(|(a, b)| (*a, *b, 6.875)));
+            let (lo, hi) = faces(&walls);
+            let whole = building_whole(&walls, lo, hi, 12.0).expect("whole");
+            let old = rect_corner(&whole);
+            assert!(old.x < -24.0 || old.y < -24.0, "the stray pulls the plate's corner: {old:?}");
+            let c = loop_corner(&walls, lo, hi, 12.0).expect("a closed loop");
+            assert!(c.x.abs() < 3.1 && c.y.abs() < 3.1, "{c:?} (the plate's {old:?})");
+        }
+        // The south face broken by 3' openings into pieces no other wall touches: they are in
+        // line with the loop, so still its; the canopy's pieces still aren't.
+        let mut broken: Vec<(Vec2, Vec2, f64)> = shell.iter().skip(1).copied().collect();
+        let mut x0 = 0.25;
+        for x1 in [40.0, 80.0, 120.0, 160.0, 199.75] {
+            broken.push(wall((x0, 0.25), (x1, 0.25)));
+            x0 = x1 + 3.0;
+        }
+        let c = loop_corner(&broken, Vec2::new(0.0, 0.0), Vec2::new(2400.0, 720.0), 12.0).expect("a closed loop");
+        assert!(c.x.abs() < 3.1 && c.y.abs() < 3.1, "{c:?}");
+        broken.extend([50.0, 100.0, 150.0].map(|x| (Vec2::new(x * 12.0, -2.5 * 12.0), Vec2::new(x * 12.0, -6.5 * 12.0), 6.875)));
+        let (lo, hi) = faces(&broken);
+        assert!(rect_corner(&building_whole(&broken, lo, hi, 12.0).expect("whole")).y < -60.0);
+        let c = loop_corner(&broken, lo, hi, 12.0).expect("a closed loop");
+        assert!(c.x.abs() < 3.1 && c.y.abs() < 3.1, "{c:?}");
+        // A 4' piece hung off the south face by one end (a wing wall) is no part of the loop
+        // either.
+        let mut walls = shell.clone();
+        walls.push(wall((100.0, 0.25), (100.0, -4.0)));
+        let (lo, hi) = faces(&walls);
+        let c = loop_corner(&walls, lo, hi, 12.0).expect("a closed loop");
+        assert!(c.y.abs() < 3.1, "{c:?}");
+        // Two rows of rooms either side of a corridor open at both ends (two groups of walls of
+        // a size): both are the building.
+        let mut walls = ring(&[(0.25, 0.25), (199.75, 0.25), (199.75, 29.75), (0.25, 29.75)]);
+        walls.extend(ring(&[(0.25, 36.25), (199.75, 36.25), (199.75, 65.75), (0.25, 65.75)]));
+        let c = loop_corner(&walls, Vec2::new(0.0, 0.0), Vec2::new(2400.0, 792.0), 12.0).expect("whole");
+        assert!(c.x.abs() < 3.1 && c.y.abs() < 3.1, "{c:?}");
+        // Walls that don't close round anything: none.
+        assert!(loop_corner(&[wall((0.0, 0.0), (50.0, 0.0))], Vec2::new(0.0, -3.0), Vec2::new(600.0, 3.0), 12.0).is_none());
     }
 
     #[test]
