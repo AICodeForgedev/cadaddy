@@ -228,6 +228,8 @@ struct LibraryFile {
     legend_disciplines: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     line_type_rows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    piping_legend_disciplines: Vec<String>,
     #[serde(default)]
     symbols: Vec<LibSymbol>,
 }
@@ -257,6 +259,14 @@ pub(crate) fn line_type_row(row: &str) -> bool {
 pub(crate) fn legend_disciplines() -> Vec<String> {
     serde_json::from_str::<LibraryFile>(SHIPPED)
         .map(|f| f.legend_disciplines.iter().map(|d| d.trim().to_ascii_uppercase()).filter(|d| !d.is_empty()).take(32).collect())
+        .unwrap_or_default()
+}
+
+/// The sheet disciplines whose legends key their own trade's piping marks and never an electrical
+/// plan's (the shipped library's `piping_legend_disciplines`, Q6707): plumbing, fire protection.
+pub(crate) fn piping_legend_disciplines() -> Vec<String> {
+    serde_json::from_str::<LibraryFile>(SHIPPED)
+        .map(|f| f.piping_legend_disciplines.iter().map(|d| d.trim().to_ascii_uppercase()).filter(|d| !d.is_empty()).take(32).collect())
         .unwrap_or_default()
 }
 
@@ -1749,6 +1759,7 @@ pub(crate) fn promote(dir: &std::path::Path, e: &Entry) -> std::result::Result<(
         not_plan_views: Vec::new(),
         legend_disciplines: Vec::new(),
         line_type_rows: Vec::new(),
+        piping_legend_disciplines: Vec::new(),
         symbols: Vec::new(),
     });
     let sig = signature(&strokes);

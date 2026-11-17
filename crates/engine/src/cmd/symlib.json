@@ -4,6 +4,8 @@
   "plan_disciplines": ["E", "EL", "T", "TC", "LV", "MEP", "ME"],
   "legend_disciplines_source": "drafting convention: the electrical legend is on an electrical sheet, or on a combined MEP sheet in a small set; a low-voltage (technology) set's own legend is on its own sheets",
   "legend_disciplines": ["E", "EL", "MEP", "ME", "T", "TC", "LV"],
+  "piping_legend_disciplines_source": "drafting convention: a plumbing or fire protection sheet's legend keys its own trade's piping and fixture marks (its G is natural gas, its CW cold water); it never says what an electrical plan's mark is (a G by a receptacle there is GFCI)",
+  "piping_legend_disciplines": ["P", "PL", "FP", "FS"],
   "line_type_rows_source": "drafting convention: a legend row that begins with one of these words explains a line type (wiring, a switch leg, a home run, a conduit), not a device symbol",
   "line_type_rows": ["WIRING", "CONDUIT", "HOMERUN", "HOME RUN", "SWITCHLEG", "SWITCH LEG", "CIRCUIT"],
   "not_plan_views_source": "drafting convention: a plan sheet's views titled with these words draw a detail, a schedule, a diagram or a legend, not devices in the building",

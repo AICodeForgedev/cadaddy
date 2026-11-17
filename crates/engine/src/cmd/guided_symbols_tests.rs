@@ -754,8 +754,8 @@ fn form_plan(set: &mut Set) -> ([f64; 2], [f64; 2]) {
         set.circle(a, r);
         set.bars(a, 0.035, 0.12, -0.052, true);
         // Its circuit printed stacked under it: the panel's letter over the circuit's number.
-        set.text([a[0] - 0.03, a[1] - 0.25], "A");
-        set.text([a[0] - 0.06, a[1] - 0.39], "22");
+        set.text([a[0] - 0.03, a[1] - 0.25], "N");
+        set.text([a[0] - 0.06, a[1] - 0.39], "41");
         // On the left wall: a 24-sided ring, its bars through it and out both sides.
         let b = [lo[0] + 0.1, 8.0];
         set.ring_outline(b, r, 24, true);
@@ -815,9 +815,9 @@ fn receptacles_drawn_with_bars_of_any_length_are_found_by_the_librarys_form() {
     for want in [[6.0, 19.82], [2.16, 8.0], [12.0, 2.19], [29.84, 14.0]] {
         assert!(found.added.iter().any(|dv| (dv.at[0] - want[0]).hypot(dv.at[1] - want[1]) <= 0.005), "{want:?}: {:#?}", found.added);
     }
-    // Their circuits: one printed stacked (`A` over `22`), one as a panel's name and number.
+    // Their circuits: one printed stacked (`N` over `41`), one as a panel's name and number.
     let circuit = |x: f64| found.added.iter().find(|dv| (dv.at[0] - x).abs() < 0.01).map(|dv| dv.circuit.clone()).unwrap_or_default();
-    assert_eq!((circuit(6.0).as_str(), circuit(2.16).as_str(), circuit(12.0).as_str()), ("A-22", "P1-12", ""), "{:#?}", found.added);
+    assert_eq!((circuit(6.0).as_str(), circuit(2.16).as_str(), circuit(12.0).as_str()), ("N-41", "P1-12", ""), "{:#?}", found.added);
     // Searched again with what it found: no more.
     set.job.devices.extend(found.added.iter().cloned());
     let again = set.search(&shipped(), None);

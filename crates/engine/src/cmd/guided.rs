@@ -4337,7 +4337,21 @@ fn device_census(
             (sheet, Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
         })
         .collect();
-    for (_, l) in unloaded.iter().chain(answered.iter()) {
+    // A plumbing or fire protection sheet's legend keys its own trade's marks (its `G` is natural
+    // gas): on the electrical sheets only its luminaire schedule speaks (Q6707).
+    let piping = super::symtable::piping_legend_disciplines();
+    let for_electrical: Vec<(String, Legend)> = unloaded
+        .iter()
+        .map(|(sheet, l)| {
+            if !piping.contains(&trade_of(sheet)) {
+                return (sheet.clone(), l.clone());
+            }
+            let rows: BTreeMap<String, device_types::LegendRow> =
+                l.rows.iter().filter(|(_, r)| super::lightsched::is_luminaire_title(&r.table, true)).map(|(k, r)| (k.clone(), r.clone())).collect();
+            (sheet.clone(), Legend { types: rows.keys().cloned().collect(), regions: l.regions.clone(), rows })
+        })
+        .collect();
+    for (_, l) in for_electrical.iter().chain(answered.iter()) {
         c.legend_tables += 1;
         c.legend_types.extend(l.types.iter().cloned());
         every_legend.merge(l.clone());
@@ -4345,7 +4359,7 @@ fn device_census(
     // A row that names a device kind before one that names none (a misread table's `C CONDENSER
     // WATER` on a details sheet against the legend sheet's `C CLOCK OUTLET (RECEPTACLE)`, Q6638).
     for kinded in [true, false] {
-        for (sheet, l) in unloaded.iter().chain(answered.iter()) {
+        for (sheet, l) in for_electrical.iter().chain(answered.iter()) {
             for (k, row) in l.rows.iter().filter(|(_, r)| row_kind(r, false).is_some() == kinded) {
                 every_row.entry(k.clone()).or_insert_with(|| (sheet.clone(), row.clone()));
             }
@@ -7200,8 +7214,12 @@ fn receptacle_designations(texts: &[&str]) -> Vec<&'static str> {
 /// device on a sheet of no known discipline stays. Returns how many were left out.
 fn drop_other_trade_switches(job: &GuidedJob, devices: &mut Vec<super::readers::ReadDevice>) -> usize {
     let electrical = super::symtable::plan_disciplines();
-    let disciplines: BTreeMap<String, String> =
+    // A sheet's trade as the devices stage takes it: its region's discipline, else classify's.
+    let mut disciplines: BTreeMap<String, String> =
         job_sheet_refs(job).iter().map(|r| (sheet_key(&r.number), r.discipline.trim().to_ascii_uppercase())).filter(|(_, d)| !d.is_empty()).collect();
+    for r in job.sheet_regions.iter().filter(|r| !r.discipline.trim().is_empty()) {
+        disciplines.insert(sheet_key(&r.number), r.discipline.trim().to_ascii_uppercase());
+    }
     let before = devices.len();
     devices.retain(|dv| {
         let kind = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.trim() };
@@ -40691,6 +40709,36 @@ mod tests {
         assert_eq!(census.unlisted.keys().collect::<Vec<_>>(), ["ZZ"], "the mark listed nowhere is still a question");
         // Kept in the stage's result and read back: the same legends.
         assert_eq!(schedule_legends_from(Some(&schedule_legends_json(&legends))), legends);
+    }
+
+    /// Q6707: a plumbing sheet's legend the drawing doesn't hold keys its own trade's marks (its
+    /// `G` is natural gas): an electrical plan's `G` (a GFCI's, by its receptacle) is not typed
+    /// by it. The same row on an electrical sheet not loaded still speaks for the plan.
+    #[test]
+    fn a_plumbing_legend_not_loaded_does_not_type_an_electrical_plans_marks() {
+        use cadaddy_mepfix::device_types::{Legend, LegendRow};
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [{"number": "E-1", "discipline": "E", "sheet_type": "plan", "level": "1"}]}));
+        job.sheets_loaded = true;
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        let marks: Vec<(&str, f64, f64)> = (0..3).map(|i| ("G", 100.0 + 60.0 * f64::from(i), 300.0)).collect();
+        add_sheet(&mut s, &[("ELECTRICAL PLAN", 500.0, 900.0, 8.0)], &marks);
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-1", "1", "E", "plan", 0.0) });
+        let legend = |sheet: &str| {
+            let rows: BTreeMap<String, LegendRow> =
+                [("G".to_string(), LegendRow { table: "PIPING LEGEND".into(), description: "NATURAL GAS".into() })].into_iter().collect();
+            (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
+        };
+        let gas = |c: &DeviceCensus| {
+            c.placed.iter().filter(|d| d.tag == "G" && format!("{} {}", d.kind, d.kind_source).to_ascii_uppercase().contains("GAS")).count()
+        };
+        let plumbing = device_census(&s, &job, &[], &[legend("P-001")]);
+        assert_eq!(gas(&plumbing), 0, "{:?}", plumbing.placed);
+        let electrical = device_census(&s, &job, &[], &[legend("E-601")]);
+        assert_eq!(gas(&electrical), 3, "{:?}", electrical.placed);
     }
 
     /// Q6638: the set's legend sheet, no plan the job loads, still speaks for the plans: its
