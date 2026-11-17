@@ -1054,7 +1054,7 @@ pub(crate) fn fixture_legs(sp: &mut BuildingSpec, fixtures: &[LegFixture], same_
             // A gravity line's arm falls at its documents' or code's fall (Q6760).
             let fall = services.get(sys).and_then(|svc| slopes.fall(svc, size_in));
             let slope = fall.as_ref().map_or(0.0, |f| f.in_per_ft);
-            let falls = fall.as_ref().map_or_else(String::new, |f| format!("{FALLS_MARK}{slope}{FALLS_TOWARD}its run; {}", f.basis));
+            let falls = fall.as_ref().map_or_else(String::new, |f| format!("{FALLS_MARK}{slope}{FALLS_TOWARD}its run{FALLS_BASIS}{}", f.basis));
             let what = if f.what.trim().is_empty() { "fixture".to_string() } else { f.what.trim().to_string() };
             match (best, riser) {
                 // A stack or riser of the line nearer than any level run: a level arm at the
@@ -1356,8 +1356,10 @@ pub(crate) fn drain_stacks(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &str
     })
 }
 
-/// How [`fall_to_outlets`] says which way a run falls, after its fall per foot.
+/// How [`fall_to_outlets`] says which way a run falls, after its fall per foot, and then the
+/// fall's basis (the documents' note or the code).
 const FALLS_TOWARD: &str = " in/ft toward ";
+const FALLS_BASIS: &str = "; slope basis: ";
 
 /// Most drains of one storey and service [`fall_to_outlets`] joins into networks (each pair is
 /// compared), and the most fall constraints one run takes.
@@ -1772,7 +1774,15 @@ pub(crate) fn fall_to_outlets(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &
         // Back into the spec.
         for m in 0..n {
             let Some(&i) = members.get(m) else { continue };
-            let s_basis = sp.mep.runs.get(i).and_then(|x| slopes.fall(svc, x.size_in[0])).map(|f| f.basis).unwrap_or_default();
+            // The fall's basis: the documents' or the code's that gave this fall; else the one
+            // an earlier pass said (a later pass knows no notes).
+            let s_basis = sp.mep.runs.get(i).map_or_else(String::new, |x| {
+                let said = x.height_source.split_once(FALLS_BASIS).map(|(_, b)| b.to_string());
+                match slopes.fall(svc, x.size_in[0]) {
+                    Some(f) if (f.in_per_ft - x.slope_in_per_ft).abs() < 1e-9 && (said.is_none() || !slopes.notes.is_empty()) => f.basis,
+                    _ => said.unwrap_or_else(|| "the fall it was laid at".to_string()),
+                }
+            });
             let kind = kind_of.get(m).copied().unwrap_or("none found");
             let (Some(p), Some(b)) = (new_pts.get(m).cloned(), new_b.get(m).cloned()) else { continue };
             let Some(x) = sp.mep.runs.get_mut(i) else { continue };
@@ -1789,7 +1799,7 @@ pub(crate) fn fall_to_outlets(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &
                 "none found" => "its last drawn point (no outlet found)".to_string(),
                 k => format!("its outlet: a {k} ({})", g.outlet_basis),
             };
-            x.height_source = format!("{}{FALLS_MARK}{}{FALLS_TOWARD}{toward}; {s_basis}", x.height_source, x.slope_in_per_ft);
+            x.height_source = format!("{}{FALLS_MARK}{}{FALLS_TOWARD}{toward}{FALLS_BASIS}{s_basis}", x.height_source, x.slope_in_per_ft);
             runs_n += 1;
             *outlets.entry(kind).or_default() += 1;
             *by_service.entry(svc.clone()).or_default() += 1;
@@ -1817,6 +1827,45 @@ pub(crate) fn fall_to_outlets(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &
         "no_outlet": no_way, "under_the_ceiling_below": below_ceiling, "under_the_ceiling_below_listed": below_listed,
         "join_basis": g.join_basis,
     })
+}
+
+/// The last pass over the gravity drains before the model is built (Q6760): a gravity run no
+/// step has given a fall yet (one laid after the job's drainage step: the underground plan's)
+/// takes the code's least fall (the documents' falls were set by that step), then every network
+/// falls toward its outlet again ([`fall_to_outlets`]) after what later steps moved (the gear's
+/// dedicated space, re-routed arms); a rerun changes nothing. Whether a run changed, and what
+/// was done.
+pub(crate) fn settle_falls(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &str) -> bool) -> (bool, Value) {
+    let r = rules();
+    let services = gravity_services(&r, sp);
+    if services.is_empty() {
+        return (false, json!({"runs": 0}));
+    }
+    let slopes = DrainSlopes::default();
+    let shape = |sp: &BuildingSpec| -> Vec<(Vec<[f64; 2]>, Vec<f64>, f64, String)> {
+        sp.mep
+            .runs
+            .iter()
+            .take(MAX_ITEMS)
+            .filter(|x| services.contains_key(&x.system))
+            .map(|x| (x.points.clone(), x.bottoms_ft.clone(), x.slope_in_per_ft, x.height_source.clone()))
+            .collect()
+    };
+    let before = shape(sp);
+    let mut given = 0usize;
+    for run in sp.mep.runs.iter_mut().take(MAX_ITEMS) {
+        if run.top_ft.is_some() || (run.slope_in_per_ft.is_finite() && run.slope_in_per_ft > 0.0) {
+            continue;
+        }
+        if let Some(f) = services.get(&run.system).and_then(|svc| slopes.fall(svc, run.size_in[0]))
+            && set_fall(run, &f)
+        {
+            given += 1;
+        }
+    }
+    let mut out = fall_to_outlets(sp, same_floor, &slopes);
+    out["given_a_fall"] = json!(given);
+    (shape(sp) != before, out)
 }
 
 /// The gravity pipes' falls against what they need (the CHECK of Q6760): each horizontal
@@ -2796,5 +2845,53 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 2, "both pipes built with their fall");
+    }
+
+    /// Q6760: the model build's last pass: a run a later step laid with no fall (a storm line
+    /// the underground plan adds) takes the code's, and a sloped run a later step cut into a jog
+    /// with one height per piece falls along it again, never stepping back up; a rerun changes
+    /// nothing.
+    #[test]
+    fn the_last_pass_settles_what_later_steps_laid_or_moved() {
+        use cadaddy_walk3d::MepSystem;
+        let mut sp = spec();
+        let sys = |name: &str, layer: &str| -> MepSystem {
+            serde_json::from_value(json!({"name": name, "layer": layer, "kind": "pipe", "size_in": [2.0, 0.0], "bottom_ft": 0.0}))
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        sp.mep.systems = vec![sys("SAN", "P-SAN"), sys("P-UG-ST", "P-UG-ST")];
+        let l2 = |x: f64, y: f64| [x + 10_000.0, y];
+        let mut stack = run("SAN", "Level 1", vec![[200.0, 200.0]], 4.0, Some(20.0));
+        stack.height_source = format!("stack ({STACK_GOES_BELOW})");
+        // A sloped arm a later step cut into a jog, each piece at the arm's first height.
+        let mut arm =
+            run("SAN", "Level 2", vec![l2(400.0, 200.0), l2(300.0, 200.0), l2(300.0, 260.0), l2(200.0, 260.0), l2(200.0, 200.0)], 2.0, None);
+        arm.bottoms_ft = vec![-0.4; 4];
+        arm.slope_in_per_ft = 0.25;
+        arm.height_source =
+            format!("inferred (fixture arm to its SAN riser: LAV){FALLS_MARK}0.25{FALLS_TOWARD}its run{FALLS_BASIS}P-1 note \"SLOPE 1/4\"");
+        // A storm line laid after the drainage step: level, no fall, a stub up at one end.
+        let mut storm = run("P-UG-ST", "Level 1", vec![[900.0, 750.0], [900.0, 470.0]], 2.0, None);
+        storm.bottoms_ft = vec![-2.0];
+        let mut stub = run("P-UG-ST", "Level 1", vec![[900.0, 470.0]], 2.0, Some(0.5));
+        stub.bottoms_ft = vec![-2.0];
+        sp.mep.runs = vec![stack, arm, storm, stub];
+        assert_eq!(slope_check(&sp, &DrainSlopes::default())["rising_along_flow"].as_u64(), Some(1));
+        let (changed, out) = settle_falls(&mut sp, &|a: &str, b: &str| a == b);
+        assert!(changed, "{out}");
+        assert_eq!(out["given_a_fall"].as_u64(), Some(1), "{out}");
+        let check = slope_check(&sp, &DrainSlopes::default());
+        assert_eq!((check["flatter_than_required"].as_u64(), check["rising_along_flow"].as_u64()), (Some(0), Some(0)), "{check}");
+        // The arm falls on along its jog to the stack; its note's basis is kept.
+        let a = &sp.mep.runs[1];
+        assert_eq!(a.points.last(), Some(&l2(200.0, 200.0)));
+        assert!(a.bottoms_ft.windows(2).all(|w| w[1] < w[0]), "{:?}", a.bottoms_ft);
+        assert!(a.height_source.contains("P-1 note"), "{}", a.height_source);
+        // The storm line falls away from the stub standing on it, at the code's least fall.
+        let st = &sp.mep.runs[2];
+        assert_eq!((st.slope_in_per_ft, st.points.last()), (0.25, Some(&[900.0, 750.0])), "{st:?}");
+        // A rerun changes nothing.
+        let (again, _) = settle_falls(&mut sp, &|a: &str, b: &str| a == b);
+        assert!(!again);
     }
 }

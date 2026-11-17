@@ -3049,6 +3049,18 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
         d.building_spec = Some(stored.to_json()).into();
     }
     mark("air terminals in the ceilings");
+    // Every gravity drain falling toward its outlet (Q6760), after each step that lays or moves
+    // runs (the underground plan's, the gear's dedicated space); the drawing's spec takes the
+    // same falls.
+    let (fell, falls) = super::plumbing::settle_falls(&mut sp, &super::guided::same_storey);
+    if fell
+        && let Some(mut stored) = d.building_spec.as_deref().and_then(|t| BuildingSpec::from_json(t).ok())
+        && super::plumbing::settle_falls(&mut stored, &super::guided::same_storey).0
+    {
+        d.building_spec = Some(stored.to_json()).into();
+    }
+    r["gravity_falls"] = falls;
+    mark("gravity drains' falls");
     // Duct, pipe and conduit runs of the shown systems.
     let mep = super::mep::build_with(d, &sp, true);
     mark("MEP runs");
