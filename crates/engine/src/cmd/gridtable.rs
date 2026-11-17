@@ -104,19 +104,97 @@ pub(crate) fn read_titled(texts: &[TextItem], segs: &[(Vec2, Vec2)], title: &str
 /// border lines keeps its first and last column), and its last row down to where its column
 /// lines end (no rule under the last row).
 pub(crate) fn read_at(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, sheet: &str) -> Option<GridTable> {
+    read_headed(texts, segs, t, first_line_under(texts, t)?, sheet)
+}
+
+/// The first text line under the title `t`: of the texts printed under the title itself (a note
+/// beside the table, level with the title's foot, is no header line); of any text in the title's
+/// reach when none is (fix-luminaire-plan-mark-real-table-unread).
+fn first_line_under(texts: &[TextItem], t: &TextItem) -> Option<f64> {
     let h = t.height.max(1e-9);
-    // The header: the first text line under the title, of the texts printed under the title
-    // itself (a note beside the table, level with the title's foot, is no header line); of any
-    // text in the title's reach when none is (fix-luminaire-plan-mark-real-table-unread).
     let under =
         |x: &&TextItem| x.rotation.abs() < 0.05 && x.at.y < t.at.y - 0.2 * h && x.at.y > t.at.y - 6.0 * h && (x.at.x - t.at.x).abs() < 40.0 * h;
-    let header_y = texts
+    texts
         .iter()
         .filter(under)
         .filter(|x| under_title(t, x))
         .map(|x| x.at.y)
         .max_by(f64::total_cmp)
-        .or_else(|| texts.iter().filter(under).map(|x| x.at.y).max_by(f64::total_cmp))?;
+        .or_else(|| texts.iter().filter(under).map(|x| x.at.y).max_by(f64::total_cmp))
+}
+
+/// A legend printed between a schedule's title and its header (an ABBREVIATIONS table of
+/// `B - BASE` rows, a key of mounting codes) is a table of its own, its rows none of the
+/// schedule's: the schedule under the title `t` read at the first line further down that holds a
+/// key heading (`ID`, `TYPE`, `MARK`: [`key_heading`]) level with two other headings or more,
+/// within [`MAX_LEGEND_SKIP_H`] title heights, above any other table's title and nearer this
+/// title than any other over it (fix-fixture-schedule-id-header-staggered). None when there's
+/// no such line.
+pub(crate) fn read_past_legend(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, sheet: &str) -> Option<GridTable> {
+    let h = t.height.max(1e-9);
+    let first = first_line_under(texts, t)?;
+    let lowest = t.at.y - MAX_LEGEND_SKIP_H * h;
+    let reach = |x: &TextItem| (x.at.x - t.at.x).abs() < 40.0 * h && x.at.y < first - 0.5 * x.height.max(1e-9) && x.at.y > lowest;
+    // Another table's title ends the search: a few words naming a schedule, in any lettering (a
+    // sub-table's own title, `... SCHEDULE - INTERIOR`, read on its own), or title-sized lettering
+    // naming notes (a legend's `NOTES` column heading is no title).
+    let titled = |x: &TextItem| {
+        let u = x.value.trim().to_ascii_uppercase();
+        another_title(std::slice::from_ref(&x.value))
+            && (x.height >= TITLE_SIZED * h || (u.contains("SCHEDULE") && u.split_whitespace().count() <= MAX_TITLE_WORDS))
+    };
+    let floor = texts.iter().filter(|x| x.rotation.abs() < 0.05 && reach(x) && titled(x)).map(|x| x.at.y).max_by(f64::total_cmp).unwrap_or(lowest);
+    let headings_level_with = |k: &TextItem| {
+        let hk = k.height.max(1e-9);
+        texts
+            .iter()
+            .filter(|x| !std::ptr::eq(*x, k) && !x.value.trim().is_empty() && (x.at.x - t.at.x).abs() < 40.0 * h)
+            .filter(|x| {
+                // (a heading turned on its side starts on the header's line)
+                let level = if x.rotation.abs() < 0.05 { 0.5 } else { HEADING_START_H };
+                x.height.is_finite() && (x.at.y - k.at.y).abs() < level * hk
+            })
+            .count()
+    };
+    // A header nearer another table's title over it than this one (schedules printed side by
+    // side, `LIGHTING SCHEDULE` beside `PLUMBING SCHEDULE`) is that table's.
+    let gap = |x: &TextItem, at: f64| {
+        let (s, e) = printed_span(x);
+        (s - at).max(at - e).max(0.0)
+    };
+    let others: Vec<&TextItem> = texts
+        .iter()
+        .filter(|o| !std::ptr::eq(*o, t) && o.rotation.abs() < 0.05 && o.height >= TITLE_SIZED * h && another_title(std::slice::from_ref(&o.value)))
+        .take(MAX_OTHER_TITLES)
+        .collect();
+    let ours = |k: &TextItem| {
+        let d = gap(t, k.at.x);
+        !others.iter().any(|o| o.at.y > k.at.y && gap(o, k.at.x) < d)
+    };
+    let header_y = texts
+        .iter()
+        .filter(|k| k.rotation.abs() < 0.05 && reach(k) && k.at.y > floor && key_heading(&k.value) && headings_level_with(k) >= 2 && ours(k))
+        .map(|k| k.at.y)
+        .max_by(f64::total_cmp)?;
+    read_headed(texts, segs, t, header_y, sheet)
+}
+
+/// A text this far from level (the sine of its rotation) is turned on its side.
+const SIDEWAYS_SIN: f64 = 0.95;
+/// How far under its title a schedule's header may be printed past a legend, in title heights.
+const MAX_LEGEND_SKIP_H: f64 = 60.0;
+/// Other tables' titles on a sheet looked at, at most.
+const MAX_OTHER_TITLES: usize = 200;
+/// A table's title naming a schedule has at most this many words.
+const MAX_TITLE_WORDS: usize = 8;
+/// Another table's title is lettered at least this share of a title's height.
+const TITLE_SIZED: f64 = 0.6;
+/// A heading turned on its side starts within this many letter heights of its header's line.
+const HEADING_START_H: f64 = 1.0;
+
+/// The table under the title `t`, its header the text line at `header_y`.
+fn read_headed(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, header_y: f64, sheet: &str) -> Option<GridTable> {
+    let h = t.height.max(1e-9);
     let tol = 0.05 * h;
     // The header's lettering height: a rule is longer than a letter's stroke (a sheet lettered
     // in strokes keeps them as lines, and a letter's stem crosses the header's baseline).
@@ -211,9 +289,16 @@ pub(crate) fn read_at(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, s
     }
     ys.sort_by(|a, b| b.total_cmp(a));
     ys.dedup_by(|a, b| (*a - *b).abs() < 0.2 * h);
-    // The header's band: between the lines above and below it.
-    let above = ys.iter().copied().filter(|y| *y > header_y).fold(t.at.y, f64::min);
-    let mut below = ys.iter().copied().filter(|y| *y < header_y).fold(f64::NEG_INFINITY, f64::max);
+    // The header's band: between the lines above and below it. A rule over some columns only,
+    // not over the key column (a group heading's, `MANUFACTURER` over `OPTION 1 | OPTION 2`), is
+    // inside the band, however wide (fix-fixture-schedule-id-header-staggered).
+    let key_mid = xs.first().zip(xs.get(1)).map(|(a, b)| 0.5 * (a + b));
+    let over_key = |y: f64| key_mid.is_none_or(|m| pieces.iter().any(|p| (p.0 - y).abs() < 0.2 * h && p.1 <= m + tol && p.2 >= m - tol));
+    let above = ys.iter().copied().filter(|y| *y > header_y && over_key(*y)).fold(t.at.y, f64::min);
+    // Likewise under it: a rule under the group headings (`LUMINAIRE`, `LAMP`, `BALLAST` over
+    // their columns) but not under the key column leaves the header's words stacked under it in
+    // the header (`ID` / `TYPE`), not a row of the table.
+    let mut below = ys.iter().copied().filter(|y| *y < header_y && over_key(*y)).fold(f64::NEG_INFINITY, f64::max);
     // A key heading stacked in one cell (`PLAN` over `MARK`) under a rule that runs across most
     // of the header (a group heading's, `LUMINAIRE SOURCE` and `ELECTRICAL` side by side): the
     // band under that rule whose first cell is the heading's next line is the header's too, not
@@ -302,7 +387,35 @@ pub(crate) fn read_at(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, s
     if unruled && let Some((y, hk, _)) = key_lines.get(heading_lines) {
         header_lo = y + 0.7 * hk;
     }
-    let mut headers = gather(header_lo, above);
+    // A header's cells with the headings turned on their sides in them (`VOLTAGE`, `WATTS` read
+    // bottom to top in narrow columns), each in the column its letters stand in, after the level
+    // words (fix-fixture-schedule-id-header-staggered).
+    let gather_head = |lo: f64, hi: f64| -> Vec<String> {
+        let mut cells = gather(lo, hi);
+        let mut sideways: Vec<(f64, f64, &TextItem)> = texts
+            .iter()
+            .filter(|x| x.rotation.sin().abs() > SIDEWAYS_SIN && x.height.is_finite() && !x.value.trim().is_empty())
+            .filter_map(|x| {
+                // Its middle: half its length along it, half its height to its top's side.
+                let (s, c) = x.rotation.sin_cos();
+                let half = 0.5 * CAP_EM * x.height * x.value.trim().chars().count() as f64;
+                let (mx, my) = (x.at.x + c * half - s * 0.5 * x.height, x.at.y + s * half + c * 0.5 * x.height);
+                (my > lo && my < hi && mx >= x0 - tol && mx < x1).then_some((mx, my, x))
+            })
+            .collect();
+        // (lines read bottom to top follow each other left to right; top to bottom, right to left)
+        sideways.sort_by(|a, b| (a.0 * a.2.rotation.sin().signum()).total_cmp(&(b.0 * b.2.rotation.sin().signum())));
+        for (mx, _, x) in sideways {
+            if let Some(c) = col(mx).and_then(|i| cells.get_mut(i)) {
+                if !c.is_empty() {
+                    c.push(' ');
+                }
+                c.push_str(x.value.trim());
+            }
+        }
+        cells
+    };
+    let mut headers = gather_head(header_lo, above);
     // A group heading (`LAMPS` over `TYPE | COLOR | WATTS`): the text over a rule inside the
     // header's band that runs under some of the columns only. Each column under it is headed by
     // both (`LAMPS TYPE`), so a sub-column's `TYPE` is never the table's own `TYPE`.
@@ -320,7 +433,7 @@ pub(crate) fn read_at(texts: &[TextItem], segs: &[(Vec2, Vec2)], t: &TextItem, s
         if under.len() < 2 {
             continue;
         }
-        let (over, sub) = (gather(y, above), gather(header_lo, y));
+        let (over, sub) = (gather_head(y, above), gather_head(header_lo, y));
         let group = under.iter().filter_map(|c| over.get(*c)).filter(|v| !v.is_empty()).cloned().collect::<Vec<_>>().join(" ");
         if group.is_empty() {
             continue;

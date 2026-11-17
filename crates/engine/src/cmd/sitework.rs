@@ -104,6 +104,14 @@ pub(crate) struct Pole {
     pub base_source: String,
 }
 
+/// The heads a pole carries by its schedule row's words (`TWIN`, `QUAD`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Heads {
+    pub heads: usize,
+    pub words: Vec<String>,
+}
+
 /// The rules data (`sitework.json`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -138,6 +146,26 @@ pub(crate) struct Rules {
     pub utility_words: Vec<String>,
     pub action_words: Vec<String>,
     pub pole: Pole,
+    pub building_mount_words: Vec<String>,
+    pub building_mount_installs: Vec<String>,
+    pub building_mount_source: String,
+    pub pole_clear_ft: f64,
+    pub pole_clear_source: String,
+    pub heads: Vec<Heads>,
+    pub heads_source: String,
+    pub head_arm_ft: f64,
+    pub head_arm_source: String,
+    pub max_heads: usize,
+    pub existing_words: Vec<String>,
+    pub existing_phrases: Vec<String>,
+    pub existing_sheet_words: Vec<String>,
+    pub new_sheet_words: Vec<String>,
+    pub existing_source: String,
+    pub pattern_min: usize,
+    pub pattern_reach: f64,
+    pub pattern_source: String,
+    pub legend_row_chars: usize,
+    pub legend_source: String,
     pub ground_words: Vec<String>,
     pub box_marks: Vec<String>,
     pub site_light_words: Vec<String>,
@@ -209,7 +237,9 @@ pub(crate) fn trade_content(texts: &[TextItem], lum_types: &BTreeSet<String>) ->
         if v.is_empty() {
             continue;
         }
-        if lum_types.contains(&v) {
+        // A lone letter (`A`, `C`) is a grid's, a detail's or a room's mark as often as a type's:
+        // no evidence of a trade on its own (an architectural site plan stays civil by it).
+        if lum_types.contains(&v) && v.chars().count() > 1 {
             return Some(format!("luminaire type {v} (the fixture schedule's)"));
         }
         if let Some((tag, _, _)) = circuit_label(&v) {
@@ -220,6 +250,112 @@ pub(crate) fn trade_content(texts: &[TextItem], lum_types: &BTreeSet<String>) ->
         }
     }
     None
+}
+
+/// Whether a sheet or view title names an existing-conditions or demolition plan (`EXISTING
+/// SITE PLAN`, `DEMOLITION SITE PLAN`) and no new work (`EXISTING AND NEW`): what it draws is
+/// there already.
+pub(crate) fn existing_sheet(title: &str) -> bool {
+    let r = rules();
+    let up = title.to_ascii_uppercase();
+    let w = words_of(&up);
+    w.iter().any(|x| r.existing_sheet_words.iter().any(|e| e == x)) && !w.iter().any(|x| r.new_sheet_words.iter().any(|e| e == x))
+}
+
+/// Whether a label says what it names is existing (`EXISTING POLE`, `EX. LIGHT`, `(E)`, `TO
+/// REMAIN`).
+pub(crate) fn says_existing(up: &str) -> bool {
+    let r = rules();
+    words_of(up).iter().any(|x| r.existing_words.iter().any(|e| e == x)) || has_any(up, &r.existing_phrases)
+}
+
+/// Whether a text within `reach` of `bbox` labels it existing.
+fn labelled_existing(texts: &[&TextItem], bbox: &[f64; 4], reach: f64) -> bool {
+    texts.iter().any(|t| box_gap(bbox, &text_box(t)) <= reach && says_existing(&t.value.to_ascii_uppercase()))
+}
+
+/// The shapes that are a pattern's pieces, not symbols: each with at least `min` others on its
+/// layer about its size (half to twice) whose centres are within `reach` of its size (a hatch,
+/// a landscape bed's tufts, paving), and the pattern's edge pieces next to one of those. Only
+/// shapes up to `max` are weighed.
+fn patterned_shapes(shapes: &[Shape], min: usize, reach: f64, max: f64) -> BTreeSet<Handle> {
+    let mut out = BTreeSet::new();
+    if min == 0 || !(reach.is_finite() && reach > 0.0) {
+        return out;
+    }
+    let small: Vec<usize> = (0..shapes.len()).filter(|i| shapes.get(*i).is_some_and(|s| s.size() > 0.0 && s.size() <= max)).collect();
+    let mut sizes: Vec<f64> = small.iter().filter_map(|i| shapes.get(*i)).map(Shape::size).collect();
+    sizes.sort_by(f64::total_cmp);
+    let Some(cell) = sizes.get(sizes.len() / 2).map(|m| m * reach).filter(|c| c.is_finite() && *c > 0.0) else { return out };
+    let key = |p: [f64; 2]| ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for i in &small {
+        if let Some(sh) = shapes.get(*i) {
+            grid.entry(key(centre(&sh.bbox()))).or_default().push(*i);
+        }
+    }
+    // Its like neighbours, at most `cap`.
+    let like = |i: usize, cap: usize| -> Vec<usize> {
+        let mut found = Vec::new();
+        let Some(sh) = shapes.get(i) else { return found };
+        let (c, size) = (centre(&sh.bbox()), sh.size());
+        let rr = reach * size;
+        let span = ((rr / cell).ceil() as i64).clamp(0, 50);
+        let (kx, ky) = key(c);
+        for gx in kx - span..=kx + span {
+            for gy in ky - span..=ky + span {
+                for j in grid.get(&(gx, gy)).into_iter().flatten() {
+                    let Some(o) = shapes.get(*j) else { continue };
+                    if *j != i && o.layer == sh.layer && o.size() >= 0.5 * size && o.size() <= 2.0 * size && dist(centre(&o.bbox()), c) <= rr {
+                        found.push(*j);
+                        if found.len() >= cap {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+        found
+    };
+    let core: BTreeSet<usize> = small.iter().copied().filter(|i| like(*i, min).len() >= min).collect();
+    for i in &small {
+        if (core.contains(i) || like(*i, 4 * min).iter().any(|j| core.contains(j)))
+            && let Some(sh) = shapes.get(*i)
+        {
+            out.insert(sh.handle);
+        }
+    }
+    out
+}
+
+/// Whether a type mark is a legend's or a schedule's row: on its line, just right of it, a longer
+/// description (`SL1  LED AREA LIGHT ON 20' POLE`).
+fn legend_row(texts: &[&TextItem], t: &TextItem, min_chars: usize) -> bool {
+    let h = t.height.max(1e-9);
+    let tb = text_box(t);
+    min_chars > 0
+        && texts.iter().any(|o| {
+            o.value.trim().chars().count() >= min_chars
+                && (o.at.y - t.at.y).abs() < 0.5 * h
+                && o.at.x > tb[2] - 0.1 * h
+                && o.at.x - tb[2] < 6.0 * h
+                && (o.height - h).abs() < 0.5 * h
+        })
+}
+
+/// The heads a symbol draws round one pole: its same-size closed pieces (within a fifth of the
+/// largest) when it has another piece besides (the pole); else one.
+fn heads_drawn(shapes: &[Shape], members: &[Handle], max_heads: usize) -> usize {
+    let pieces: Vec<&Shape> = shapes.iter().filter(|s| members.contains(&s.handle)).collect();
+    let polys: Vec<f64> = pieces.iter().filter(|s| s.pts.len() >= 3).map(|s| s.size()).collect();
+    let Some(big) = polys.iter().copied().reduce(f64::max) else { return 1 };
+    let same = polys.iter().filter(|z| **z >= 0.8 * big).count();
+    if same >= 2 && pieces.len() > same { same.min(max_heads.max(1)) } else { 1 }
+}
+
+/// The heads one pole carries by its schedule row's words (`TWIN`, `QUAD`), if they say.
+pub(crate) fn row_heads(up: &str) -> Option<usize> {
+    rules().heads.iter().filter(|x| x.heads > 0 && has_any(up, &x.words)).map(|x| x.heads).max()
 }
 
 // ---------------- reading one sheet ----------------
@@ -261,6 +397,12 @@ pub(crate) struct Light {
     pub symbol: Option<Handle>,
     /// The circuit tag printed by it in place of a type mark (`LP-7`).
     pub circuit: Option<String>,
+    /// The heads its symbol draws round one pole (1 when it draws one, or can't tell).
+    pub heads_drawn: usize,
+    /// The type tags printed at this one symbol (a pole's two heads tagged one by one).
+    pub tags: usize,
+    /// Labelled existing (`EXISTING`, `(E)`): not new work.
+    pub existing: bool,
 }
 
 /// A panel circuit tag (`LP-7`) on the sheet.
@@ -310,6 +452,11 @@ pub(crate) struct SiteRead {
     pub layers: Vec<String>,
     /// Labels naming equipment with no symbol by them.
     pub unplaced_labels: Vec<String>,
+    /// Luminaires and site equipment labelled existing, left out (not new work).
+    pub existing: usize,
+    /// Type marks with no symbol by them (a legend's or schedule's row, a note's mention): no
+    /// luminaire.
+    pub unmarked: usize,
     /// The view area read (`[x0, y0, x1, y1]`).
     pub area: [f64; 4],
     /// The sheet's drawing units per foot its real-world limits were measured in, and how they
@@ -674,9 +821,13 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
     // The building outlines: those on a layer named for the building first, then the largest.
     outline_pool.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.total_cmp(&a.1)));
     out.outlines = outline_pool.into_iter().take(MAX_OUTLINES).map(|(p, _, named)| (p, named)).collect();
-    let big = |s: &Shape| out.outlines.iter().any(|(o, _)| o.len() == s.pts.len() && o.first() == s.pts.first());
-    // The luminaires: each type tag the fixture schedule lists, at the symbol by it.
     let symbol_max = r.symbol_max_ft * upf;
+    // A hatch's or a pattern's pieces are no symbols (a landscape bed read as pull boxes).
+    let patterned = patterned_shapes(&shapes, r.pattern_min, r.pattern_reach, symbol_max);
+    let big = |s: &Shape| out.outlines.iter().any(|(o, _)| o.len() == s.pts.len() && o.first() == s.pts.first()) || patterned.contains(&s.handle);
+    // The luminaires: each type tag the fixture schedule lists, at the symbol by it. A legend's
+    // or schedule's row, or a mark with no symbol by it, is no luminaire; a second tag at a
+    // symbol already found is another head on its pole.
     let (reach, join) = (r.symbol_reach_h * h, r.symbol_join_h * h);
     let mut used: BTreeSet<Handle> = BTreeSet::new();
     for t in &texts {
@@ -687,16 +838,30 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
         if !lum_types.contains(&mark) {
             continue;
         }
+        if legend_row(&texts, t, r.legend_row_chars) {
+            out.unmarked += 1;
+            continue;
+        }
         let tb = text_box(t);
-        let light = match cluster_near(&shapes, &used, &tb, reach, join, symbol_max, &big) {
+        if let Some(l) = out
+            .lights
+            .iter_mut()
+            .filter(|l| l.mark == mark && l.symbol.is_some() && box_gap(&tb, &l.bbox) <= 2.0 * join)
+            .min_by(|a, b| box_gap(&tb, &a.bbox).total_cmp(&box_gap(&tb, &b.bbox)))
+        {
+            l.tags += 1;
+            continue;
+        }
+        match cluster_near(&shapes, &used, &tb, reach, join, symbol_max, &big) {
             Some((bb, members)) => {
                 let symbol = members.first().copied();
+                let heads = heads_drawn(&shapes, &members, r.max_heads);
+                let existing = labelled_existing(&texts, &union(bb, tb), 3.0 * h);
                 used.extend(members);
-                Light { mark, at: centre(&bb), bbox: bb, symbol, circuit: None }
+                out.lights.push(Light { mark, at: centre(&bb), bbox: bb, symbol, circuit: None, heads_drawn: heads, tags: 1, existing });
             }
-            None => Light { mark, at: centre(&tb), bbox: tb, symbol: None, circuit: None },
-        };
-        out.lights.push(light);
+            None => out.unmarked += 1,
+        }
     }
     // The boxes in grade their marks name (`J`, `PB`), at the symbol by each.
     let pull_box = r.equipment.iter().find(|k| k.kind == "pull_box");
@@ -710,6 +875,10 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
             && let Some(symbol) = members.first().copied()
         {
             used.extend(members);
+            if labelled_existing(&texts, &union(bb, tb), 3.0 * h) {
+                out.existing += 1;
+                continue;
+            }
             out.equipment.push(Equip {
                 kind: "pull_box".into(),
                 label: mark,
@@ -740,6 +909,7 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
         if label.chars().count() > r.label_max_chars || has_any(&label_up, &r.action_words) {
             continue;
         }
+        let existing = says_existing(&label_up);
         let Some(kind) = r.equipment.iter().find(|k| has_any(&label_up, &k.words)) else { continue };
         let lb = lines.iter().filter_map(|j| texts.get(*j)).map(|x| text_box(x)).fold(text_box(t), union);
         let max_ft = if kind.max_ft > 0.0 { kind.max_ft.min(r.equipment_max_ft) } else { r.equipment_max_ft };
@@ -769,6 +939,10 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
                 .map(|(s, _)| s)
         });
         match symbol {
+            Some(s) if existing => {
+                used.insert(s.handle);
+                out.existing += 1;
+            }
             Some(s) => {
                 used.insert(s.handle);
                 out.equipment.push(Equip {
@@ -844,9 +1018,20 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
             && let Some((bb, parts)) = cluster_near(&shapes, &used, &gb, reach, join, symbol_max, &big)
         {
             let symbol = parts.first().copied();
+            let heads = heads_drawn(&shapes, &parts, r.max_heads);
             used.extend(parts);
             let circuit = labels.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join(" ");
-            out.lights.push(Light { mark: String::new(), at: centre(&bb), bbox: bb, symbol, circuit: Some(circuit) });
+            let existing = labelled_existing(&texts, &union(bb, gb), 3.0 * h);
+            out.lights.push(Light {
+                mark: String::new(),
+                at: centre(&bb),
+                bbox: bb,
+                symbol,
+                circuit: Some(circuit),
+                heads_drawn: heads,
+                tags: 1,
+                existing,
+            });
         }
         for (label, _) in labels {
             out.tags.push(CircuitTag { label, bbox: gb });
@@ -1416,8 +1601,15 @@ pub(crate) struct Built {
     /// What the job is told (each a finding line).
     pub findings: Vec<String>,
     pub lights_on_building: usize,
+    /// Of those, the ones the schedule mounts on the building (a wall pack, a canopy light) or
+    /// drawn against its wall with no pole in their row.
+    pub lights_mounted_on_building: usize,
     pub equipment_on_building: usize,
     pub poles: usize,
+    /// The luminaire heads on the poles (a twin pole's two).
+    pub heads: usize,
+    /// Luminaires and equipment labelled existing (or on an existing plan): left out.
+    pub existing: usize,
     pub drawn_runs: usize,
     pub inferred_runs: usize,
     pub called_runs: usize,
@@ -1531,8 +1723,16 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         .iter()
         .filter(|x| has_any(&format!("{} {}", x.description, x.installation).to_ascii_uppercase(), &r.site_type_words))
         .collect();
+    // The poles carrying more than one head: the head's tag index, its heads, its pole's centre.
+    let mut multi: Vec<(usize, usize, [f64; 2])> = Vec::new();
+    let mut mounted: Vec<String> = Vec::new();
+    out.existing = read.existing;
     for (i, l) in read.lights.iter().enumerate() {
         let m = to_model(l.at);
+        if l.existing {
+            out.existing += 1;
+            continue;
+        }
         if building.len() >= 3 && (inside(&building, m) || nearest_on(&building, m).is_some_and(|q| dist(q, m) <= upf)) {
             out.lights_on_building += 1;
             continue;
@@ -1636,17 +1836,38 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             out.tags.push(e);
             continue;
         }
+        // A pole only where the schedule names one, or a light no row mounts stands clear of the
+        // building in the lot: a wall pack or a canopy light is the building's.
+        let row_pole = pole_height_ft(&words).is_some() || has_any(&words, &r.pole.words);
+        let install_up = row.map(|x| x.installation.to_ascii_uppercase()).unwrap_or_default();
+        let row_building = !row_pole
+            && (has_any(&words, &r.building_mount_words) || words_of(&install_up).iter().any(|w| r.building_mount_installs.iter().any(|x| x == w)));
+        let clear_ft = if building.len() >= 3 { nearest_on(&building, m).map_or(f64::INFINITY, |q| dist(q, m) / upf) } else { f64::INFINITY };
+        if row_building || (!row_pole && clear_ft < r.pole_clear_ft) {
+            out.lights_on_building += 1;
+            out.lights_mounted_on_building += 1;
+            mounted.push(if row_building {
+                format!("{} ({row_cite} mounts it on the building)", l.mark)
+            } else {
+                format!("{} ({:.0} ft from the building, no pole in its row)", l.mark, clear_ft)
+            });
+            continue;
+        }
         let (pole_ft, height_from) = match pole_height_ft(&words) {
             Some(v) => (v, format!("schedule: {row_cite}")),
-            None if has_any(&words, &r.pole.words) => (r.pole.default_height_ft, format!("rule: {}", r.pole.height_source)),
+            None if row_pole => (r.pole.default_height_ft, format!("rule: {}", r.pole.height_source)),
             None => (
                 r.pole.default_height_ft,
                 format!(
-                    "rule: a luminaire standing alone on the site plan is on a pole (usual; alternative: mounted on a structure the site plan doesn't show); {}",
+                    "rule: a luminaire no schedule row mounts, standing {} ft clear of the building, is on a pole ({}); {}",
+                    ft(clear_ft.min(9_999.0)),
+                    r.pole_clear_source,
                     r.pole.height_source
                 ),
             ),
         };
+        // Its heads: the schedule's, else the symbol's, else the tags at it.
+        let heads = row_heads(&words).unwrap_or(1).max(l.heads_drawn).max(l.tags).clamp(1, r.max_heads.max(1));
         let base = base_for(pole_ft);
         let above_ft = base[3] / 12.0;
         let top_in = base[3] + pole_ft * 12.0;
@@ -1663,6 +1884,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         let half = r.pole.size_in / 24.0 * upf;
         let mut props = BTreeMap::new();
         props.insert("POLE HEIGHT".into(), format!("{} ft", ft(pole_ft)));
+        props.insert("HEADS".into(), heads.to_string());
         props.insert("FOR".into(), format!("luminaire {} at {:.1}, {:.1} ft", l.mark, at_ft[0], at_ft[1]));
         props.insert("PROVENANCE".into(), "derived".into());
         props.insert("TRADE".into(), "electrical".into());
@@ -1714,7 +1936,25 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         if let Some(x) = light_ids.get_mut(i) {
             *x = Some(out.tags.len());
         }
+        out.heads += heads;
+        if heads > 1 {
+            multi.push((out.tags.len(), heads, m));
+        }
         out.tags.push(e);
+    }
+    if !mounted.is_empty() {
+        out.findings.push(format!(
+            "{sheet}: {} luminaire(s) on the building, not on poles, left to the building's plans: {} ({})",
+            mounted.len(),
+            mounted.iter().take(12).cloned().collect::<Vec<_>>().join(", "),
+            r.building_mount_source
+        ));
+    }
+    if out.existing > 0 {
+        out.findings.push(format!("{sheet}: {} item(s) labelled existing left out ({})", out.existing, r.existing_source));
+    }
+    if read.unmarked > 0 {
+        out.findings.push(format!("{sheet}: {} type mark(s) with no symbol by them read as no luminaire ({})", read.unmarked, r.legend_source));
     }
     // (2) The site equipment: where the site plan draws it.
     let mut equip_at: Vec<Option<([f64; 2], [f64; 2], String)>> = vec![None; read.equipment.len()];
@@ -2429,6 +2669,32 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         };
         add_run(&mut out, pts, ends, Made::Inferred, Some(n), &why, false);
     }
+    // A pole's heads: one luminaire each round its top, on its arms, its circuit theirs.
+    let arm = r.head_arm_ft.max(0.0) * upf;
+    for (ix, k, m) in multi {
+        let Some(first) = out.tags.get(ix).cloned() else { continue };
+        let circuit = first.fields.get("circuit").map(|f| f.value.clone());
+        for j in 0..k {
+            let a = std::f64::consts::TAU * j as f64 / k as f64;
+            let p = [m[0] + arm * a.cos(), m[1] + arm * a.sin()];
+            let at_ft = [p[0] / upf, p[1] / upf];
+            let mut e = first.clone();
+            e.id = format!("device:{slab}:{:.1},{:.1}", at_ft[0], at_ft[1]);
+            e.at_ft = at_ft;
+            e.set("heads", format!("head {} of {k} on its pole ({})", j + 1, r.heads_source), "rule");
+            e.set("head_arm", format!("{} ft arm ({})", ft(r.head_arm_ft), r.head_arm_source), "rule");
+            if j == 0 {
+                if let Some(t) = out.tags.get_mut(ix) {
+                    *t = e;
+                }
+                continue;
+            }
+            for one in circuit.iter().flat_map(|c| c.split_whitespace()) {
+                *out.circuits.entry(one.to_string()).or_default() += 1;
+            }
+            out.tags.push(e);
+        }
+    }
     out
 }
 
@@ -3115,8 +3381,11 @@ mod tests {
         assert_eq!(sheet.equipment.len(), 1, "{:?} {:?}", sheet.equipment, sheet.unplaced_labels);
         assert!(sheet.equipment.first().is_some_and(|q| q.kind == "transformer"), "{:?}", sheet.equipment);
         assert!(sheet.unplaced_labels.is_empty(), "{:?}", sheet.unplaced_labels);
-        assert_eq!(sheet.lights.len(), 2, "{:?}", sheet.lights);
-        assert_eq!(sheet.lights.iter().filter(|l| l.symbol.is_some()).count(), 1, "the planter is no luminaire head: {:?}", sheet.lights);
+        // The planter is no luminaire head, and a mark with no symbol by it is no luminaire
+        // (Q6710: no pole where no symbol is drawn).
+        assert_eq!(sheet.lights.len(), 1, "{:?}", sheet.lights);
+        assert!(sheet.lights.iter().all(|l| l.symbol.is_some()), "the planter is no luminaire head: {:?}", sheet.lights);
+        assert_eq!(sheet.unmarked, 1);
         // Laid on the building at its size, and the transformer's pad 8 ft on the model.
         assert_eq!(fit.method, "building outline", "{}", fit.why);
         let pad = sheet.equipment.first().map_or(0.0, |q| (q.bbox[2] - q.bbox[0]) * fit.reg.scale() / 12.0);
@@ -3206,7 +3475,8 @@ mod tests {
         site_work_step(&mut s, &mut job, &mut result).unwrap_or_else(|e| panic!("{e}"));
         let w = &result["site_work"];
         assert_eq!(w["equipment"], serde_json::json!(1), "{w:#}");
-        assert_eq!(w["luminaires"], serde_json::json!(2), "{w:#}");
+        // The pole light its head is drawn for; the mark by the planter is none (Q6710).
+        assert_eq!(w["luminaires"], serde_json::json!(1), "{w:#}");
         assert!(w["sheets"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str().is_some_and(|t| t.contains("scale note")))), "{w:#}");
     }
 
@@ -3798,5 +4068,171 @@ mod tests {
         let built: BTreeSet<String> = ["LP-7".to_string()].into_iter().collect();
         let left = site_loads(&sp, &built);
         assert_eq!(left.iter().map(|l| l.number.as_str()).collect::<Vec<_>>(), ["9"]);
+    }
+
+    /// Q6710: a site light's pole comes from its schedule row (or, a row naming no mounting, from
+    /// standing clear of the building in the lot): a wall pack, a canopy light, a light drawn
+    /// against the wall stay the building's. One pole carries the heads its row, its symbol or
+    /// its tags give. A legend's row, a mark with no symbol and a light labelled existing build
+    /// nothing.
+    fn poles_sheet() -> (Drawing, [f64; 4]) {
+        let mut d = Drawing::default();
+        let h = 18.0;
+        pline(&mut d, "-BASEC-BUILD", &[[10_000.0, 2_000.0], [10_960.0, 2_000.0], [10_960.0, 2_600.0], [10_000.0, 2_600.0]], true);
+        let lamp = |d: &mut Drawing, c: [f64; 2], half: f64, mark: &str| {
+            pline(d, "E-SITE", &square(c, half), true);
+            text(d, mark, c[0] + half + 15.0, c[1] - 10.0, h);
+        };
+        // A pole light (its row names the pole).
+        lamp(&mut d, [10_200.0, 3_400.0], 25.0, "SL1");
+        // One pole drawn with two heads: its square between two same-size head boxes.
+        pline(&mut d, "E-SITE", &square([10_700.0, 3_400.0], 5.0), true);
+        for dx in [-25.0, 25.0] {
+            pline(&mut d, "E-SITE", &[[10_685.0 + dx, 3_392.0], [10_715.0 + dx, 3_392.0], [10_715.0 + dx, 3_408.0], [10_685.0 + dx, 3_408.0]], true);
+        }
+        text(&mut d, "SL1", 10_760.0, 3_390.0, h);
+        // One pole tagged twice (a head each).
+        lamp(&mut d, [11_200.0, 3_400.0], 25.0, "SL1");
+        text(&mut d, "SL1", 11_180.0, 3_435.0, h);
+        // A wall pack drawn just off the wall, a canopy light out on the lot.
+        lamp(&mut d, [10_500.0, 2_640.0], 15.0, "WP1");
+        lamp(&mut d, [12_000.0, 3_000.0], 15.0, "CN1");
+        // A type whose row names no mounting: on a pole out in the lot, on the wall by it.
+        lamp(&mut d, [11_800.0, 3_800.0], 25.0, "AL1");
+        lamp(&mut d, [10_900.0, 2_660.0], 15.0, "AL1");
+        // A twin-head type on one symbol.
+        lamp(&mut d, [12_400.0, 3_400.0], 25.0, "SL2");
+        // The legend's row: its symbol, its mark, its description.
+        lamp(&mut d, [13_000.0, 4_600.0], 25.0, "SL1");
+        text(&mut d, "LED AREA LIGHT ON 20' POLE", 13_120.0, 4_590.0, h);
+        // A mark with no symbol by it (a note's mention).
+        text(&mut d, "SL1", 13_000.0, 1_500.0, h);
+        // An existing pole light.
+        lamp(&mut d, [12_800.0, 3_000.0], 25.0, "SL1");
+        text(&mut d, "(E)", 12_840.0, 2_960.0, h);
+        (d, [9_000.0, 1_000.0, 14_000.0, 5_000.0])
+    }
+
+    fn poles_spec() -> BuildingSpec {
+        let mut sp = spec_with_slab();
+        let row = |tag: &str, description: &str, installation: &str| cadaddy_walk3d::FixtureType {
+            tag: tag.into(),
+            description: description.into(),
+            installation: installation.into(),
+            source: "E-501 LIGHT FIXTURE SCHEDULE".into(),
+            ..cadaddy_walk3d::FixtureType::default()
+        };
+        sp.mep.fixture_schedule.push(row("WP1", "LED WALL PACK", "WALL"));
+        sp.mep.fixture_schedule.push(row("CN1", "LED CANOPY DOWNLIGHT", "RECESSED"));
+        sp.mep.fixture_schedule.push(row("AL1", "LED AREA LIGHT, TYPE IV DISTRIBUTION", ""));
+        sp.mep.fixture_schedule.push(row("SL2", "TWIN HEAD LED AREA LIGHT ON 25' POLE", "POLE"));
+        sp
+    }
+
+    #[test]
+    fn site_lights_get_poles_only_where_the_schedule_or_the_lot_says() {
+        let (d, area) = poles_sheet();
+        let types: BTreeSet<String> = ["SL1", "SL2", "WP1", "CN1", "AL1"].iter().map(|t| t.to_string()).collect();
+        let read = read("E-001", &d, area, &types, 12.0);
+        let sp = poles_spec();
+        let fit = register(&read, &sp, "Level 1", true);
+        let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
+        let poles: Vec<&MepEquipment> = built.equipment.iter().filter(|e| e.kind == "pole").collect();
+        let heads: Vec<&ElementTag> = built.tags.iter().filter(|t| t.fields.get("device_kind").is_some_and(|f| f.value == "luminaire")).collect();
+        let marks = |m: &str| heads.iter().filter(|t| t.fields.get("type").is_some_and(|f| f.value == m)).count();
+        // SL1 x3 poles (one head, two drawn, two tagged), AL1 in the lot, SL2's twin: 5 poles.
+        assert_eq!(poles.len(), 5, "{poles:#?}\n{:#?}", read.lights);
+        assert_eq!(built.concrete.iter().filter(|c| c.kind == "pole_base").count(), 5);
+        assert_eq!(heads.len(), 8, "{heads:#?}");
+        assert_eq!((marks("SL1"), marks("SL2"), marks("AL1"), marks("WP1"), marks("CN1")), (5, 2, 1, 0, 0));
+        // Each head its own spot; the wall pack, the canopy light and the light by the wall are
+        // the building's.
+        let ids: BTreeSet<&str> = heads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids.len(), heads.len());
+        assert_eq!(built.lights_on_building, 3);
+    }
+
+    #[test]
+    fn a_hatchs_pieces_are_no_pull_boxes() {
+        let mut d = Drawing::default();
+        let h = 18.0;
+        pline(&mut d, "-BASEC-BUILD", &[[10_000.0, 2_000.0], [10_960.0, 2_000.0], [10_960.0, 2_600.0], [10_000.0, 2_600.0]], true);
+        // A planting bed's hatch: small squares close together, letters read among them.
+        for i in 0..10 {
+            for j in 0..8 {
+                pline(&mut d, "L-PLNT-HATCH", &square([11_500.0 + 20.0 * f64::from(i), 3_500.0 + 20.0 * f64::from(j)], 6.0), true);
+            }
+        }
+        for at in [[11_545.0, 3_555.0], [11_605.0, 3_595.0], [11_625.0, 3_515.0]] {
+            text(&mut d, "J", at[0], at[1], h);
+        }
+        // A pull box its mark names, on its own.
+        pline(&mut d, "E-SITE", &square([10_500.0, 3_200.0], 15.0), true);
+        text(&mut d, "PB", 10_530.0, 3_195.0, h);
+        let read = read("E-001", &d, [9_000.0, 1_000.0, 14_000.0, 5_000.0], &BTreeSet::new(), 12.0);
+        let boxes: Vec<&Equip> = read.equipment.iter().filter(|q| q.kind == "pull_box").collect();
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        let sp = spec_with_slab();
+        let fit = register(&read, &sp, "Level 1", true);
+        let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
+        assert_eq!(built.equipment.iter().filter(|e| e.kind == "pull_box").count(), 1);
+    }
+
+    #[test]
+    fn a_lone_letter_type_does_not_make_a_site_sheet_a_trades() {
+        let t = |v: &str| TextItem { value: v.into(), at: Vec2::ZERO, height: 1.0, rotation: 0.0 };
+        let types: BTreeSet<String> = ["A", "C", "SL1"].iter().map(|x| x.to_string()).collect();
+        // Grid letters, a detail's mark: the architectural site plan stays civil.
+        assert!(trade_content(&[t("A"), t("C"), t("PARKING")], &types).is_none());
+        assert!(trade_content(&[t("A"), t("SL1")], &types).is_some());
+    }
+
+    #[test]
+    fn the_job_builds_nothing_off_an_existing_site_plan() {
+        use super::super::guided::{GuidedJob, JobGoal, SheetRegion, site_work_step};
+        let mut s = crate::Session::new();
+        let (site, area) = site_sheet();
+        let sp = spec_with_slab();
+        if let Ok(d) = s.doc_mut() {
+            for e in site.model.iter() {
+                let _ = d.add(&Space::Model, e.common.clone(), e.kind.clone());
+            }
+            d.building_spec = Some(sp.to_json()).into();
+        }
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheet_regions = vec![SheetRegion {
+            number: "E-001".into(),
+            level: SITE_LEVEL.into(),
+            discipline: "E".into(),
+            kind: "plan".into(),
+            rect: area,
+            area: Some(area),
+            title_block: None,
+            not_built: "site/civil".into(),
+            levels: Vec::new(),
+            view: Some(cadaddy_walk3d::levels::SheetView { title: "EXISTING SITE PLAN".into(), rect: area }),
+        }];
+        let mut result = serde_json::json!({});
+        site_work_step(&mut s, &mut job, &mut result).unwrap_or_else(|e| panic!("{e}"));
+        let w = &result["site_work"];
+        assert_eq!(w["poles"].as_u64().unwrap_or(0), 0, "{w:#}");
+        assert_eq!(w["luminaires"].as_u64().unwrap_or(0), 0, "{w:#}");
+        let (sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sp.mep.equipment.iter().filter(|e| e.kind == "pole").count(), 0);
+    }
+
+    #[test]
+    fn existing_plans_labels_and_pole_heads_are_read_from_their_words() {
+        assert!(existing_sheet("EXISTING SITE PLAN"));
+        assert!(existing_sheet("SITE DEMOLITION PLAN"));
+        assert!(!existing_sheet("SITE PLAN - EXISTING AND NEW"));
+        assert!(!existing_sheet("ELECTRICAL SITE PLAN"));
+        assert!(says_existing("EX. POLE LIGHT"));
+        assert!(says_existing("(E) LIGHT TO REMAIN"));
+        assert!(!says_existing("NEW POLE LIGHT"));
+        assert!(!says_existing("EXIT SIGN"));
+        assert_eq!(row_heads("LED AREA LIGHT, BACK TO BACK, 25' POLE"), Some(2));
+        assert_eq!(row_heads("QUAD HEAD AREA LIGHT"), Some(4));
+        assert_eq!(row_heads("LED AREA LIGHT"), None);
     }
 }

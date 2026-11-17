@@ -51,6 +51,7 @@ mod elemprops;
 mod emtsize;
 mod equip_mounting;
 mod equipcircuit;
+mod exitsign;
 mod exterior;
 mod famatrix;
 mod fawiring;

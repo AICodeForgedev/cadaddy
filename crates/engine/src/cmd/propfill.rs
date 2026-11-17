@@ -96,7 +96,7 @@ pub(crate) const HOST_SNAP_FT: f64 = 3.0;
 
 /// Where a device's `mount_height_from` says its height came from, the documents first (the
 /// order the heights are taken in): a gang's devices take the one of them that stands first.
-pub(crate) const HEIGHT_FROM_ORDER: [&str; 12] = [
+pub(crate) const HEIGHT_FROM_ORDER: [&str; 13] = [
     "own_note",
     "elevation",
     "enlarged_plan_note",
@@ -108,8 +108,14 @@ pub(crate) const HEIGHT_FROM_ORDER: [&str; 12] = [
     "floor",
     "equipment",
     "wall_luminaire_rule",
+    "door_head_rule",
     "default",
 ];
+
+/// The first sources of [`HEIGHT_FROM_ORDER`] print a height for the device itself (its own note,
+/// its room's elevation, its typical plan's note, its schedule or legend row): the ones after them
+/// (general notes, project rules) may be another device's by it.
+const OWN_HEIGHT_SOURCES: usize = 5;
 
 /// A device box this low (inches over the floor) is in the floor, not on a wall.
 const FLOOR_BOX_IN: f64 = 2.0;
@@ -321,7 +327,7 @@ pub(crate) struct DeviceBuild {
     pub built: usize,
     /// How many took their height from each source (`own_note`, `elevation`,
     /// `enlarged_plan_note`, `legend`, `general_notes`, `project_rule`, `ceiling`, `floor`,
-    /// `equipment`, `wall_luminaire_rule`, `default`).
+    /// `equipment`, `wall_luminaire_rule`, `door_head_rule`, `default`).
     pub heights: BTreeMap<&'static str, usize>,
     /// The devices whose height no document gives, by kind.
     pub defaults: BTreeMap<String, usize>,
@@ -450,6 +456,131 @@ impl ClearOfWalls {
         let words = words.to_ascii_uppercase();
         self.ceiling_words.iter().any(|w| words.contains(w))
     }
+}
+
+/// Where an exit sign no document gives a height goes (Q6737, the rules data's
+/// `exit_sign_over_door`): over the head of the door it serves, never at a receptacle's height.
+struct ExitOverDoor {
+    /// Kinds (spaces, lower case) and words of its kind, type, legend or schedule row that make it
+    /// an exit sign.
+    kinds: Vec<String>,
+    words: Vec<String>,
+    /// Its bottom this far over the door's head, inches.
+    above_head_in: f64,
+    /// A door's head this far from where it was drawn (feet) is the one it serves.
+    reach_ft: f64,
+    /// A wall piece starting this high over its floor (feet) is a head over an opening.
+    head_min_ft: f64,
+    head_max_ft: f64,
+    /// The door head when the build gives none, feet.
+    usual_head_ft: f64,
+    /// A document's height lower than this (inches) is another device's by it, unless it is the
+    /// sign's own (its own note, its typical plan's note, its schedule or legend row).
+    lowest_in: f64,
+    why: String,
+}
+
+impl ExitOverDoor {
+    fn read() -> Self {
+        let data: Value = serde_json::from_str(MOUNT_RULES).unwrap_or_default();
+        let rule = &data["exit_sign_over_door"];
+        let list = |k: &str| -> Vec<String> { rule[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect() };
+        let num = |k: &str, or: f64| rule[k].as_f64().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(or);
+        Self {
+            kinds: list("kinds").iter().map(|k| k.to_ascii_lowercase()).collect(),
+            words: list("words").iter().map(|w| w.to_ascii_uppercase()).collect(),
+            above_head_in: num("above_head_in", 6.0),
+            reach_ft: num("door_reach_ft", 4.0),
+            head_min_ft: num("head_min_ft", 6.0),
+            head_max_ft: num("head_max_ft", 12.0),
+            usual_head_ft: num("usual_head_ft", 7.0),
+            lowest_in: num("lowest_in", 80.0),
+            why: rule["why"].as_str().unwrap_or("trade practice: an exit sign over the door it serves").to_string(),
+        }
+    }
+
+    /// Whether a device of these kinds (spaces or underscores) and words is an exit sign.
+    fn is_exit_sign(&self, kinds: &[&str], words: &str) -> bool {
+        let words = words.to_ascii_uppercase();
+        kinds.iter().any(|k| self.kinds.iter().any(|x| x.eq_ignore_ascii_case(k.replace('_', " ").trim())))
+            || self.words.iter().any(|w| words.contains(w))
+    }
+
+    /// Whether a document's height is the sign's: its own (by it, its typical plan, its schedule
+    /// or legend row, a note naming exit signs), or one no lower than a sign over a door stands.
+    fn takes(&self, c: &Chosen) -> bool {
+        HEIGHT_FROM_ORDER.iter().take(OWN_HEIGHT_SOURCES).any(|f| *f == c.from)
+            || c.inches >= self.lowest_in
+            || c.doc.to_ascii_uppercase().contains("EXIT")
+    }
+
+    /// Over the head of the door it serves: the head of the nearest door opening of `level`
+    /// within reach of `p` (sheet units), else the build's door head (`build_head_ft`, else the
+    /// usual one). Its bottom `above_head_in` over it.
+    fn over_door(&self, pieces: &[HostPiece], level: &str, p: Vec2, floor: f64, upf: f64, build_head_ft: f64) -> Chosen {
+        let found = door_head_near(pieces, level, p, floor, upf, (self.head_min_ft, self.head_max_ft), self.reach_ft * upf);
+        let (head_ft, whose) = match found {
+            Some(h) => (h, "the door it serves".to_string()),
+            None => {
+                let usual = if build_head_ft.is_finite() && (self.head_min_ft..=self.head_max_ft).contains(&build_head_ft) {
+                    build_head_ft
+                } else {
+                    self.usual_head_ft
+                };
+                (usual, format!("no door within {} ft of it: the build's door head", self.reach_ft))
+            }
+        };
+        let head = super::ceilheight::ft_in(head_ft);
+        Chosen {
+            inches: head_ft * 12.0 + self.above_head_in,
+            from: "door_head_rule",
+            source: SourceKind::Rule,
+            doc: format!(
+                "rule: over the door head ({whose}, its head at {head}): an exit sign's bottom {}\" over it; {}",
+                self.above_head_in, self.why
+            ),
+            datum: super::mountlist::Datum::Bottom,
+        }
+    }
+}
+
+/// The head over a door opening of `level` nearest `p` within `reach` (sheet units), feet over
+/// `floor` (drawing units): a wall piece that starts between `heads` (feet) over the floor, with
+/// no sill under it (a window's).
+fn door_head_near(pieces: &[HostPiece], level: &str, p: Vec2, floor: f64, upf: f64, heads: (f64, f64), reach: f64) -> Option<f64> {
+    let on_level = |w: &&HostPiece| w.level.as_deref().is_none_or(|l| l.eq_ignore_ascii_case(level));
+    // How far a point is from a piece's body (0 or less inside), and how far along it.
+    let off = |w: &HostPiece, q: Vec2| -> Option<(f64, f64, f64)> {
+        let ab = w.b - w.a;
+        let len = ab.len();
+        if !len.is_finite() || len <= 1e-9 {
+            return None;
+        }
+        let u = ab * (1.0 / len);
+        let t_raw = (q - w.a).x * u.x + (q - w.a).y * u.y;
+        let side = (q - w.a).x * -u.y + (q - w.a).y * u.x;
+        Some((off_body(t_raw, len, side, w.half), t_raw, len))
+    };
+    let slack = upf / 12.0;
+    let mut best: Option<(f64, f64)> = None;
+    for w in pieces.iter().filter(on_level) {
+        let head_ft = (w.z0 - floor) / upf;
+        if !head_ft.is_finite() || head_ft < heads.0 || head_ft > heads.1 {
+            continue;
+        }
+        let Some((gap, _, _)) = off(w, p).filter(|(g, _, _)| g.is_finite() && *g <= reach) else { continue };
+        // A window's head: a sill piece from the floor up under it.
+        let sill = pieces.iter().filter(on_level).any(|v| {
+            v.z0 <= floor + slack
+                && v.z1 < w.z0 - slack
+                && off(w, (v.a + v.b) * 0.5).is_some_and(|(g, t, len)| g <= v.half + slack && (0.0..=len).contains(&t))
+        });
+        if sill || best.is_some_and(|(g, _)| g <= gap) {
+            continue;
+        }
+        best = Some((gap, head_ft));
+    }
+    best.map(|(_, h)| h)
 }
 
 /// The size of a light's round symbol on a reflected ceiling plan, inches across: smallest and
@@ -1950,6 +2081,8 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
     // luminaire, a smoke detector. Their level, plan extent and underside.
     let ceilings = built_ceilings(d);
     let clear_rule = ClearOfWalls::read();
+    let exit_rule = ExitOverDoor::read();
+    let build_head_ft = sp.openings.door_head_ft;
     // A wall device's clearance under its room's ceiling (Q6520).
     let under_rule = super::underceiling::Rule::load();
     let conn_rule = super::equipconn::Numbers::read();
@@ -2108,6 +2241,8 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 .map(|r| (r.installation.clone(), r.description.clone()))
                 .unwrap_or_default()
         };
+        // An exit sign no document gives a height goes over its door's head (Q6737).
+        let exit_sign = exit_rule.is_exit_sign(&[kind, vkind.as_str()], &format!("{fixture_words} {legend_words} {described}"));
         let stated_wall = field(t, "mount").as_deref() == Some("wall");
         let gap_ft = wall_face_gap(&pieces, &level.name, Vec2::new(x, y), (level.elevation_ft + WALL_BOX_FT) * upf).map(|g| g / upf);
         let hung = (mount == Mount::Wall
@@ -2181,6 +2316,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                         doc: format!("{what}: at its level's ceiling"),
                         datum: Datum::Top,
                     },
+                    None if exit_sign => exit_rule.over_door(&pieces, &level.name, Vec2::new(x, y), floor, upf, build_head_ft),
                     None => {
                         let (inches, datum, why) = rules_default(kind, &fixture_words);
                         Chosen { inches, from: "default", source: SourceKind::Default, doc: format!("rules data: {why}"), datum }
@@ -2207,6 +2343,11 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 ),
                 datum: Datum::Bottom,
             }),
+            // An exit sign on a wall: its own document's height, else over its door's head
+            // (Q6737), never a receptacle's height or a lower one a note gives another device.
+            Mount::Wall if exit_sign => documented()
+                .filter(|c| exit_rule.takes(c))
+                .unwrap_or_else(|| exit_rule.over_door(&pieces, &level.name, Vec2::new(x, y), floor, upf, build_head_ft)),
             Mount::Wall => {
                 // A luminaire on a wall (an exit sign, a sconce, a wall pack): 7'-6" unless printed.
                 let wall_light = (field(t, "mount").as_deref() == Some("wall")).then(|| Chosen {
@@ -2272,12 +2413,17 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         let zc = (z0 + z1) / 2.0;
         // A wall device in its wall: the piece there at its height, its side.
         let wall_kind = matches!(kind, "device" | "switch" | "low voltage outlet" | "fire alarm device" | "thermostat" | "plumbing fixture")
-            || field(t, "mount").as_deref() == Some("wall");
+            || field(t, "mount").as_deref() == Some("wall")
+            || (exit_sign && mount == Mount::Wall);
         // A wall device up to 8' high; one a document puts higher (a wall pack at 8'-0", a high
         // sconce) up to its level's next floor.
         let documented_height = !matches!(height.source, SourceKind::Default | SourceKind::Rule);
         let storey_in = level.height_ft * 12.0 - BOX_IN[2];
-        let highest = if documented_height && storey_in.is_finite() { storey_in.max(WALL_BOX_FT * 12.0 + 12.0) } else { WALL_BOX_FT * 12.0 + 12.0 };
+        let highest = if (documented_height || height.from == "door_head_rule") && storey_in.is_finite() {
+            storey_in.max(WALL_BOX_FT * 12.0 + 12.0)
+        } else {
+            WALL_BOX_FT * 12.0 + 12.0
+        };
         // (A box its keynote puts low in the wall under a unit is still in the wall.)
         let low_in_wall = documented_height && field(t, "placement").is_some();
         // A connection set at its unit (a roof unit's: `connection to HP-7 at the unit`) is on
@@ -2538,7 +2684,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         store.set(
             "mount_height_from",
             Prop::new(height.from, Source::computed()).with_note(
-                "own_note, elevation, enlarged_plan_note, fixture_schedule, legend, general_notes, project_rule (the documents, in order), ceiling, floor, equipment, wall_luminaire_rule or default",
+                "own_note, elevation, enlarged_plan_note, fixture_schedule, legend, general_notes, project_rule (the documents, in order), ceiling, floor, equipment, wall_luminaire_rule, door_head_rule (an exit sign over its door's head) or default",
             ),
         );
         // How far under its room's ceiling its top must stay, where its documents say (an exit
