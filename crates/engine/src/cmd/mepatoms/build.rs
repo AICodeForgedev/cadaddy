@@ -3516,11 +3516,20 @@ fn support_atoms(
     type FloorOf = (f64, Option<f64>, &'static str, bool, Option<std::sync::Arc<Overhead>>);
     let mut floor_of: HashMap<String, FloorOf> = HashMap::new();
     let wants = atoms.iter().any(|(a, _)| a.kind == "conduit");
+    let mut framing_over: BTreeMap<String, Value> = BTreeMap::new();
     let floors = if wants { framed_floors(d) } else { HashMap::new() };
     for l in sp.levels.iter().take(MAX_LEVELS_LOOKED) {
         let open = open_above(&l.name);
         let (top, from) = if open { (None, "") } else { structure_top(&floors, sp, l, &heights).map_or((None, ""), |(h, w)| (Some(h * upf), w)) };
         let over = if open || !wants { None } else { framing(&l.name) };
+        if let Some(o) = &over {
+            let (n, ext) = o.summary();
+            let r0 = |v: f64| v.round();
+            framing_over.insert(
+                l.name.clone(),
+                json!({"members": n, "plan": ext.map(|(a, b)| json!([[r0(a.x), r0(a.y)], [r0(b.x), r0(b.y)]]))}),
+            );
+        }
         floor_of.insert(l.name.to_ascii_lowercase(), (l.elevation_ft * upf, top, from, open, over));
     }
     let mut floors: Vec<f64> = sp.levels.iter().take(MAX_LEVELS_LOOKED).map(|l| l.elevation_ft * upf).filter(|z| z.is_finite()).collect();
@@ -3594,6 +3603,14 @@ fn support_atoms(
         *by_kind.entry(p.atom.kind).or_default() += 1;
         made.push((p.atom, ctx));
     }
+    // The rods not on a member, where they are (level, plan point): for review (Q6747).
+    let off_member: Vec<Value> = made
+        .iter()
+        .filter(|(a, _)| a.kind == "rod")
+        .filter(|(a, _)| a.extra.iter().any(|x| x.0 == "hangs_from" && !x.1.ends_with(" over it")))
+        .take(40)
+        .map(|(a, c)| json!({"level": c.level, "at": [(a.a.x * 10.0).round() / 10.0, (a.a.y * 10.0).round() / 10.0, (a.a.z * 10.0).round() / 10.0]}))
+        .collect();
     let n = made.len();
     atoms.extend(made);
     for (old, new) in planned.back {
@@ -3627,6 +3644,9 @@ fn support_atoms(
             "onStructure": planned.rods_on_structure,
             "trapezesMoved": planned.trapezes_moved,
             "rodsSlid": planned.rods_slid,
+            "stretchesInFraming": planned.stretches_in_framing,
+            "framingOverLevels": framing_over,
+            "offMemberSample": off_member,
             "source": sr.member_source,
         },
         "source": sr.bank_source,
@@ -4268,9 +4288,17 @@ struct FrameCols {
 impl FrameCols {
     fn of(d: &Drawing, sp: &BuildingSpec, moves: &HashMap<String, Vec2>, upf: f64) -> FrameCols {
         let members = super::super::tradeatoms::framing_members(d, sp);
+        // The members come on each level's own plan; the pieces are cut where the level's built
+        // objects stand now: a stacked model's runs are moved by its stacking move before they
+        // are cut again (`conduit.reroute`), none before the build stacks. The same move onto the
+        // members (Q6747: an upper storey's rods found no joist over them).
+        let now = level_offsets(d);
         let by_level = super::super::conduitroute::framing_over_levels(d, sp, &members, moves, upf)
             .into_iter()
-            .map(|(k, v)| (k, v.into_iter().map(|(o, f)| (f.a, f.b, f.t / 2.0, o.lo.z, o.hi.z, frame_word(f.kind))).collect()))
+            .map(|(k, v)| {
+                let off = now.get(&k).copied().unwrap_or(Vec2::new(0.0, 0.0));
+                (k, v.into_iter().map(|(o, f)| (f.a + off, f.b + off, f.t / 2.0, o.lo.z, o.hi.z, frame_word(f.kind))).collect())
+            })
             .collect();
         FrameCols { by_level }
     }
@@ -4294,6 +4322,18 @@ impl FrameCols {
         let o = super::supports::Overhead::new(members, upf);
         (!o.is_empty()).then(|| std::sync::Arc::new(o))
     }
+}
+
+/// How far each level's built objects stand from its own plan now (lowercased level name): the
+/// stacking move a stacked model's objects took, none before the build stacks them.
+fn level_offsets(d: &Drawing) -> HashMap<String, Vec2> {
+    let mut out: HashMap<String, Vec2> = HashMap::new();
+    for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).is_some()) {
+        if let Some(l) = super::super::bspec::made_level(e) {
+            out.entry(l.to_ascii_lowercase()).or_insert_with(|| super::super::bspec::stacked_by(e));
+        }
+    }
+    out
 }
 
 /// A framing member's kind as a word.
