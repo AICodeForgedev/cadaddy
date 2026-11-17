@@ -5,6 +5,35 @@
     {"max_size_in": 6.0, "in_per_ft": 0.125, "source": "IPC 704.1: horizontal drainage 3 to 6 inches, 1/8 inch per foot"},
     {"max_size_in": 1000.0, "in_per_ft": 0.0625, "source": "IPC 704.1: horizontal drainage 8 inches or larger, 1/16 inch per foot"}
   ],
+  "gravity": {
+    "about": "Every gravity pipe falls toward its outlet (Q6760): the pipes that drain by gravity by what they carry (walk3d pipe_services.json), the least fall of each where the drainage table above doesn't set it, how the documents' slope notes are read (they govern where they ask at least the code's least fall), and how a pipe's outlet is found. A vent is not a gravity drain.",
+    "services": ["sanitary", "storm", "condensate"],
+    "service_slopes": [
+      {"service": "condensate", "in_per_ft": 0.125, "source": "IMC 307.2.2: horizontal condensate drain piping not less than 1/8 inch per foot (1 percent)"}
+    ],
+    "join_ft": 3.0,
+    "join_basis": "trade practice: a drain's end within 3 ft of another drain of its service joins it (the plans stop a branch short of the main at its fitting)",
+    "upstream_equipment_kinds": ["ptac", "vtac", "fan_coil_unit", "air_handling_unit", "ahu", "split_system", "mini_split", "heat_pump", "rtu", "rooftop_unit", "doas", "cassette", "unit_ventilator"],
+    "equipment_reach_ft": 3.0,
+    "outlet_basis": "IPC 704.1, IMC 307.2.2 and trade practice: a gravity pipe falls toward where it empties (a stack or riser that goes on below it, the drain it branches into); a condensate drain falls away from the unit it drains; with no outlet found, toward the free end of its largest pipe farthest from what flows into it (said so)",
+    "notes": {
+      "hit_words": ["SLOPE", "SLOPED", "PITCH", "PITCHED", "FALL", "GRADE"],
+      "per_foot": ["PER FOOT", "PER FT", "/FT", "/ FT", "/FOOT", "PER LF", "PER LINEAR FOOT", "PER 1'-0\"", "PER 12\"", "/1'-0\"", "/'"],
+      "percent": ["%", "PERCENT"],
+      "service_words": [
+        {"service": "condensate", "words": ["CONDENSATE", "PTAC", "VTAC", "FAN COIL", "FCU", "AHU", "DRAIN PAN", "INDIRECT", "CONDENSING"]},
+        {"service": "storm", "words": ["STORM", "RAIN", "ROOF DRAIN", "OVERFLOW", "RD", "OD"]},
+        {"service": "sanitary", "words": ["SANITARY", "WASTE", "SOIL", "SEWER", "DRAINAGE", "BUILDING DRAIN", "GREASE"]}
+      ],
+      "unnamed_services": ["sanitary", "storm"],
+      "not_words": ["ROOF SLOPE", "SLOPE ROOF", "SLOPED ROOF", "ROOF SLOPES", "RAMP", "TRUSS", "TRUSSES", "DUCT", "DUCTWORK", "PAVING", "PAVEMENT", "SIDEWALK", "GUTTER", "GUTTERS", "GRADING", "CURB", "SITE", "PARKING", "LANDSCAPE", "LANDSCAPING", "TOP CHORD"],
+      "unnamed_not_words": ["SLOPE TO DRAIN", "TO FLOOR DRAIN", "TO FLOOR DRAINS", "TO DRAIN", "FLOOR SLOPE", "SLOPE FLOOR", "SLOPED FLOOR", "SLAB SLOPE", "SLOPE SLAB", "SLOPED SLAB", "TOPPING", "DECK", "TRENCH", "TRENCHES"],
+      "larger_words": ["AND LARGER", "& LARGER", "OR LARGER", "AND ABOVE", "AND OVER", "OR MORE", "AND UP"],
+      "smaller_words": ["AND SMALLER", "& SMALLER", "OR SMALLER", "AND LESS", "OR LESS", "AND UNDER", "AND BELOW"],
+      "max_in_per_ft": 1.0,
+      "basis": "the documents' slope note governs where it asks at least the code's least fall; where it asks less, the code's least fall is built and the note kept beside it as the design value"
+    }
+  },
   "below_slab_invert_in": 18.0,
   "below_slab_why": "company default: the invert of drainage under a slab on grade where the plans print none",
   "vent_systems": ["V"],
