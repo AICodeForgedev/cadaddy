@@ -225,6 +225,8 @@ struct AtWall {
     h: Hole,
     what: String,
     hosted: bool,
+    /// Its body's extents in plan (low, high corners).
+    plan: (Vec2, Vec2),
 }
 
 /// The doors and windows at `w` (Q6727), sorted along it: those running along its line with
@@ -264,6 +266,7 @@ fn units_on(w: &Wall, units: &InWallIndex, k: f64) -> Vec<AtWall> {
             h: Hole { s0: a, s1: b, z0: it.lo.z.max(w.zf), z1: it.hi.z.min(w.zt) },
             what: it.what.clone(),
             hosted: d.abs() <= w.t / 2.0,
+            plan: (Vec2::new(it.lo.x, it.lo.y), Vec2::new(it.hi.x, it.hi.y)),
         });
     }
     out.sort_by(|x, y| x.h.s0.total_cmp(&y.h.s0));
@@ -559,9 +562,282 @@ fn joins(walls: &[Wall]) -> Vec<[EndJoin; 2]> {
     out
 }
 
+/// Most walls of one type on one level looked at for pieces of one wall (Q6753).
+const MAX_JOIN_BUCKET: usize = 4_000;
+/// Most pieces framed as one wall.
+const MAX_JOINED: usize = 64;
+/// The widest gap between two pieces of a wall a door or window joins, feet.
+const MAX_JOIN_GAP_FT: f64 = 40.0;
+
+/// Pieces of one wall framed as one (Q6753): the plan stops a partition at a door's or window's
+/// jambs, so the wall is built as pieces with the unit standing in the gap between them; the
+/// field frames through it as one wall with an opening. `members` the pieces (indices into the
+/// walls, the first the lead), `wall` the one wall along the lead's axis: from the first piece's
+/// start to the last one's end, each piece's openings and each gap a full-height opening, the
+/// door or window standing in it framed as in any wall. `spans` each member's extent along it,
+/// `gaps` the gaps.
+#[derive(Clone, Debug)]
+pub(super) struct Joined {
+    pub members: Vec<usize>,
+    pub wall: Wall,
+    pub spans: Vec<(f64, f64)>,
+    pub gaps: Vec<(f64, f64)>,
+}
+
+/// Whether `w`'s wall type has a framing layer (a stud layout of its own).
+fn has_framing(sp: &BuildingSpec, w: &Wall) -> bool {
+    sp.wall_types
+        .iter()
+        .find(|t| !w.wall_type.is_empty() && t.name.eq_ignore_ascii_case(&w.wall_type))
+        .and_then(|t| t.assembly.as_ref())
+        .is_some_and(|a| a.layers.iter().take(cadaddy_walk3d::MAX_ASSEMBLY_LAYERS).any(|l| l.category.trim().eq_ignore_ascii_case("framing")))
+}
+
+/// Where `b`'s centreline runs along `a`'s axis (from, to), when the two are pieces of one wall
+/// in line: the same level and type, parallel, on one line, of one thickness and height.
+fn in_line(a: &Wall, b: &Wall, k: f64) -> Option<(f64, f64)> {
+    if a.wall_type.is_empty() || !a.wall_type.eq_ignore_ascii_case(&b.wall_type) || !a.level.eq_ignore_ascii_case(&b.level) {
+        return None;
+    }
+    let t = a.t.min(b.t);
+    if (a.u.x * b.u.y - a.u.y * b.u.x).abs() > 0.02
+        || ((b.o - a.o).dot(a.n)).abs() > t / 2.0
+        || (a.t - b.t).abs() > 0.25 * a.t.max(b.t)
+        || (a.zf - b.zf).abs() > 2.0 * k
+        || (a.zt - b.zt).abs() > 2.0 * k
+    {
+        return None;
+    }
+    let [p, q] = b.ends();
+    let (x, y) = ((p - a.o).dot(a.u), (q - a.o).dot(a.u));
+    let (lo, hi) = (x.min(y), x.max(y));
+    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+}
+
+/// Whether a door or window stands in the gap between `a` and `b` (pieces of one wall in line,
+/// `b` from `lo` to `hi` along `a`): its frame in the wall's body, its middle in the gap, its frame
+/// filling the gap to within `slack` a side.
+fn unit_in_gap(a: &Wall, lo: f64, hi: f64, units: &InWallIndex, k: f64, slack: f64) -> bool {
+    let (g0, g1) = if lo >= a.s1 {
+        (a.s1, lo)
+    } else if hi <= a.s0 {
+        (hi, a.s0)
+    } else {
+        return false;
+    };
+    if !(g1 > g0 && g1 - g0 <= MAX_JOIN_GAP_FT * 12.0 * k) {
+        return false;
+    }
+    let span = Wall { s0: a.s0.min(lo), s1: a.s1.max(hi), holes: vec![Hole { s0: g0, s1: g1, z0: a.zf, z1: a.zt }], ..a.clone() };
+    units_on(&span, units, k).iter().any(|x| {
+        let mid = (x.h.s0 + x.h.s1) / 2.0;
+        x.hosted && mid > g0 && mid < g1 && x.h.s0 <= g0 + slack && x.h.s1 >= g1 - slack
+    })
+}
+
+/// The pieces of `walls` framed as one wall (Q6753): pieces in line with a door or window
+/// standing in the gap between them (filling it to the rules' `framing.unit_gap_in` a side),
+/// joined in chains; and a wall run on past its end across a door or window to the wall that
+/// stops it there. Only walls `framed` (a type with framing) join or run on, each door or window
+/// once.
+pub(super) fn joined_walls(walls: &[Wall], units: &InWallIndex, r: &Rules, k: f64, framed: &dyn Fn(&Wall) -> bool) -> Vec<Joined> {
+    let slack = r.num("framing.unit_gap_in", 3.0);
+    if !(slack.is_finite() && slack >= 0.0) {
+        return Vec::new();
+    }
+    let slack = slack.min(24.0) * k;
+    let ret = r.num("framing.unit_return_in", 6.0);
+    let ret = if ret.is_finite() { ret.clamp(0.0, 24.0) * k } else { slack };
+    let mut buckets: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (i, w) in walls.iter().enumerate() {
+        if !w.wall_type.is_empty() && framed(w) {
+            buckets.entry((w.level.to_ascii_uppercase(), w.wall_type.to_ascii_uppercase())).or_default().push(i);
+        }
+    }
+    // Union-find over the pairs joined.
+    let mut parent: Vec<usize> = (0..walls.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        for _ in 0..=parent.len() {
+            let p = parent.get(i).copied().unwrap_or(i);
+            if p == i {
+                break;
+            }
+            let gp = parent.get(p).copied().unwrap_or(p);
+            if let Some(slot) = parent.get_mut(i) {
+                *slot = gp;
+            }
+            i = gp;
+        }
+        i
+    }
+    for idx in buckets.values() {
+        let idx: Vec<usize> = idx.iter().copied().take(MAX_JOIN_BUCKET).collect();
+        for (n, &i) in idx.iter().enumerate() {
+            let Some(a) = walls.get(i) else { continue };
+            for &j in idx.iter().skip(n + 1) {
+                let Some(b) = walls.get(j) else { continue };
+                let Some((lo, hi)) = in_line(a, b, k) else { continue };
+                // Quick reject: further apart than any gap joined.
+                if lo - a.s1 > MAX_JOIN_GAP_FT * 12.0 * k || a.s0 - hi > MAX_JOIN_GAP_FT * 12.0 * k {
+                    continue;
+                }
+                if unit_in_gap(a, lo, hi, units, k, slack) {
+                    let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                    if ri != rj
+                        && let Some(slot) = parent.get_mut(ri.max(rj))
+                    {
+                        *slot = ri.min(rj);
+                    }
+                }
+            }
+        }
+    }
+    // Every wall is a group (most of one piece); the walls of each level, for what stops a wall.
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut by_level: HashMap<String, Vec<usize>> = HashMap::new();
+    for i in 0..walls.len() {
+        let ri = root(&mut parent, i);
+        groups.entry(ri).or_default().push(i);
+        if let Some(w) = walls.get(i) {
+            by_level.entry(w.level.to_ascii_uppercase()).or_default().push(i);
+        }
+    }
+    let mut out = Vec::new();
+    // The doors and windows a run-on frames already (where they stand).
+    let mut claimed: Vec<Vec2> = Vec::new();
+    for (lead, rest) in groups {
+        let mut members = vec![lead];
+        members.extend(rest.into_iter().filter(|m| *m != lead));
+        if members.len() > MAX_JOINED || !walls.get(lead).is_some_and(framed) {
+            continue;
+        }
+        let Some(l) = walls.get(lead) else { continue };
+        let along = |p: Vec2| (p - l.o).dot(l.u);
+        let mut spans = Vec::new();
+        let mut holes = Vec::new();
+        for m in &members {
+            let Some(w) = walls.get(*m) else { continue };
+            let [p, q] = w.ends();
+            let (x, y) = (along(p), along(q));
+            spans.push((x.min(y), x.max(y)));
+            for h in &w.holes {
+                let (x, y) = (along(w.at(h.s0, 0.0)), along(w.at(h.s1, 0.0)));
+                holes.push(Hole { s0: x.min(y), s1: x.max(y), z0: h.z0, z1: h.z1 });
+            }
+        }
+        let mut sorted = spans.clone();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut gaps = Vec::new();
+        let mut reach = f64::NEG_INFINITY;
+        for (a, b) in &sorted {
+            if reach.is_finite() && *a > reach {
+                gaps.push((reach, *a));
+                holes.push(Hole { s0: reach, s1: *a, z0: l.zf, z1: l.zt });
+            }
+            reach = reach.max(*b);
+        }
+        let (Some(s0), true) = (sorted.first().map(|x| x.0), reach.is_finite()) else { continue };
+        let mut wall = Wall { s0, s1: reach, holes, ..l.clone() };
+        // A door or window past either end, up to another wall at its far jamb: the wall runs
+        // on across it to that wall (a door beside a corner).
+        let others: Vec<&Wall> = by_level
+            .get(&l.level.to_ascii_uppercase())
+            .into_iter()
+            .flatten()
+            .filter(|i| !members.contains(i))
+            .filter_map(|i| walls.get(*i))
+            .collect();
+        for high in [false, true] {
+            if let Some(((a, b), at)) = run_on(&wall, high, &others, units, k, slack, ret.max(slack)) {
+                if claimed.iter().any(|c| c.dist(at) < slack.max(k)) {
+                    continue;
+                }
+                claimed.push(at);
+                wall.s0 = wall.s0.min(a);
+                wall.s1 = wall.s1.max(b);
+                wall.holes.push(Hole { s0: a, s1: b, z0: wall.zf, z1: wall.zt });
+                gaps.push((a, b));
+            }
+        }
+        if gaps.is_empty() {
+            continue;
+        }
+        wall.holes.sort_by(|a, b| a.s0.total_cmp(&b.s0));
+        gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.push(Joined { members, wall, spans, gaps });
+    }
+    out
+}
+
+/// Where a ray from `o` along `dir` (a unit vector) first enters `w`'s body (its centreline's
+/// length by its thickness), as a distance along the ray; none when it misses it.
+fn ray_entry(o: Vec2, dir: Vec2, w: &Wall) -> Option<f64> {
+    let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (axis, lo, hi) in [(w.u, w.s0, w.s1), (w.n, -w.t / 2.0, w.t / 2.0)] {
+        let x0 = (o - w.o).dot(axis);
+        let dx = dir.dot(axis);
+        if dx.abs() < 1e-12 {
+            if x0 < lo || x0 > hi {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = ((lo - x0) / dx, (hi - x0) / dx);
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+    }
+    (t0.is_finite() && t0 <= t1).then_some(t0)
+}
+
+/// The gap `w` runs on across past its end (`high`: past `s1`, else past `s0`) to stand a door or
+/// window in (Q6753): one standing in line past the end (its near jamb within `slack` of it), its
+/// far jamb from `slack` short of to `ret` (the return a door is set off a wall it meets) short of
+/// another wall's body (one it meets at a corner or a tee, or one of another type in line),
+/// nothing in between. A wall entered inside the unit's own body (a leaf drawn open, read as a
+/// stub of wall) stops nothing. Along `w`, from, to; and where the unit stands.
+#[allow(clippy::too_many_arguments)]
+fn run_on(w: &Wall, high: bool, others: &[&Wall], units: &InWallIndex, k: f64, slack: f64, ret: f64) -> Option<((f64, f64), Vec2)> {
+    let reach = MAX_JOIN_GAP_FT * 12.0 * k;
+    let end = if high { w.s1 } else { w.s0 };
+    let probe =
+        if high { Wall { s1: w.s1 + reach, holes: Vec::new(), ..w.clone() } } else { Wall { s0: w.s0 - reach, holes: Vec::new(), ..w.clone() } };
+    // The door or window past the end: its near and far jambs, as distances from the end.
+    let unit = units_on(&probe, units, k)
+        .into_iter()
+        .filter(|x| x.hosted)
+        .map(|x| (if high { (x.h.s0 - end, x.h.s1 - end) } else { (end - x.h.s1, end - x.h.s0) }, x.plan))
+        .filter(|((near, far), _)| near.abs() <= slack && *far > slack)
+        .min_by(|a, b| a.0.0.abs().total_cmp(&b.0.0.abs()));
+    let (unit, (plo, phi)) = unit?;
+    // A wall the band enters inside the unit's own body is part of it (its leaf drawn open).
+    let m = 0.5 * k;
+    let in_body = |p: Vec2| p.x > plo.x + m && p.x < phi.x - m && p.y > plo.y + m && p.y < phi.y - m;
+    // What stops the wall past the door: the nearest wall body its band runs into beyond the near
+    // jamb (rays along its centreline and just outside its faces, for a wall ending at the corner).
+    let dir = if high { w.u } else { w.u * -1.0 };
+    let side = w.t / 2.0 + slack;
+    let stop = others
+        .iter()
+        .flat_map(|o| {
+            // A wall alongside is no stop beside this one's faces, only in its line.
+            let crossing = (w.u.x * o.u.y - w.u.y * o.u.x).abs() > 0.26;
+            [-side, 0.0, side].map(|off| {
+                let from = w.at(end, off);
+                if off == 0.0 || crossing { ray_entry(from, dir, o).filter(|t| !in_body(from + dir * *t)) } else { None }
+            })
+        })
+        .flatten()
+        .filter(|t| *t > unit.0.max(0.0) + 1e-6 * k)
+        .fold(f64::INFINITY, f64::min);
+    if !(stop.is_finite() && stop >= unit.1 - slack && stop <= unit.1 + ret) {
+        return None;
+    }
+    let at = w.at(if high { end + (unit.0 + unit.1) / 2.0 } else { end - (unit.0 + unit.1) / 2.0 }, 0.0);
+    Some((if high { (end, end + stop) } else { (end - stop, end) }, at))
+}
+
 /// Lay out every built wall's pieces.
 pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, want: &dyn Fn(&str) -> bool) {
-    let k = ctx.upf / 12.0;
     let walls: Vec<Wall> = d
         .model
         .iter()
@@ -569,6 +845,12 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         .filter_map(|e| read_wall(e))
         .take(MAX_WALLS)
         .collect();
+    lay_walls(&walls, sp, r, ctx, batch, want);
+}
+
+/// Lay out the pieces of `walls` (built walls read back).
+fn lay_walls(walls: &[Wall], sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, want: &dyn Fn(&str) -> bool) {
+    let k = ctx.upf / 12.0;
     // The ends of each level's walls.
     let mut by_level: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, w) in walls.iter().enumerate() {
@@ -600,7 +882,18 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                 })
         })
         .collect();
-    let runs = cladding::runs(&walls, &clad);
+    let runs = cladding::runs(walls, &clad);
+    // Pieces of one wall with a door or window standing between them: framed as one wall (Q6753).
+    let joined =
+        if want("framing") || want("insulation") { joined_walls(walls, &ctx.units, r, k, &|w: &Wall| has_framing(sp, w)) } else { Vec::new() };
+    let mut joined_of: HashMap<usize, usize> = HashMap::new();
+    for (g, j) in joined.iter().enumerate() {
+        for m in &j.members {
+            joined_of.insert(*m, g);
+        }
+    }
+    let mut joined_framed: HashMap<usize, Framed> = HashMap::new();
+    let mut framed_through = 0usize;
     let mut untyped = 0usize;
     let mut no_layers: BTreeSet<String> = BTreeSet::new();
     let mut framed_twice: BTreeMap<String, usize> = BTreeMap::new();
@@ -625,7 +918,18 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         };
         let ground = w.zf <= ground_z + ctx.upf;
         let run = runs.get(i).copied().unwrap_or_default();
-        match lay_wall(w, wt, asm, r, ctx, k, batch, want, jn, [corner_mine(0), corner_mine(1)], ground, run) {
+        // A piece of a joined wall: the whole wall framed at its first piece.
+        let framed = match joined_of.get(&i).and_then(|g| joined.get(*g)) {
+            Some(j) => {
+                if j.members.first() == Some(&i) {
+                    joined_framed.extend(frame_joined(j, walls, wt, asm, r, ctx, k, batch, want));
+                    framed_through += j.gaps.len();
+                }
+                Some(joined_framed.remove(&i).unwrap_or_default())
+            }
+            None => None,
+        };
+        match lay_wall(w, wt, asm, r, ctx, k, batch, want, jn, [corner_mine(0), corner_mine(1)], ground, run, framed) {
             Facing::Turned => turned += 1,
             Facing::RoomsBothSides => both += 1,
             Facing::AsDrawn => {}
@@ -650,6 +954,12 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             "things in a stud".into(),
             format!("{stuck}: in an opening's jamb stud, or with no spot for a stud beside them; move them into the bay beside the stud"),
         );
+    }
+    if framed_through > 0 {
+        batch.notes.push(format!(
+            "{framed_through} doors and windows standing between two pieces of a wall framed as openings in one wall (plates across, kings, jacks, header, cripples): {}",
+            r.source_text("framing.unit_gap_in")
+        ));
     }
     if turned > 0 {
         batch
@@ -704,48 +1014,22 @@ fn lay_wall(
     corner_mine: [bool; 2],
     ground: bool,
     run: cladding::Run,
+    framed: Option<Framed>,
 ) -> Facing {
-    // An exterior wall's side 1 is its outside: one drawn the other way round (side 1 towards a
-    // room, side 2 towards none) is laid out turned, its exterior layers away from the rooms.
-    let faces_room = |sign: f64| {
-        [0.25, 0.5, 0.75].iter().any(|f| ctx.room_at(&w.level, w.at(w.s0 + (w.s1 - w.s0) * f, sign * (w.t / 2.0 + 1.5 * ctx.upf))).is_some())
-    };
-    let facing = match (asm.external, faces_room(1.0), faces_room(-1.0)) {
-        (true, true, false) => Facing::Turned,
-        (true, true, true) => Facing::RoomsBothSides,
-        _ => Facing::AsDrawn,
-    };
+    let facing = facing_of(w, asm, ctx);
     let turned = facing == Facing::Turned;
     let flipped = Wall { n: -w.n, ..w.clone() };
     let w = if turned { &flipped } else { w };
     let src = type_source(wt, asm);
     let placed = place_layers(asm, w.t, k);
     let upf = ctx.upf;
-    let rating = asm.fire_rating.clone().unwrap_or_default();
-    let base = |p: Piece| -> Piece {
-        let mut p = p;
-        p.host = Some(w.handle);
-        p.extra.push(("wall_type", wt.name.clone(), src.clone()));
-        if !rating.is_empty() {
-            p.extra.push(("fire_rating", rating.clone(), src.clone()));
-        }
-        p
+    let base = piece_base(w, wt, asm, &src);
+    // ── Framing and masonry ── (a piece of a wall framed as one through a door or window
+    // between its pieces has its framing laid with the others', Q6753)
+    let (studs, flange, plates_h) = match framed {
+        Some(x) => x,
+        None => frame_wall(w, wt, asm, &placed, r, ctx, k, batch, want, &base, &src),
     };
-    // ── Framing and masonry ──
-    let mut studs: Vec<(f64, usize)> = Vec::new();
-    let mut flange = 0.0;
-    let mut plates_h = (0.0, 0.0);
-    for pl in placed.iter().filter(|p| p.layer.category == "framing") {
-        if !want("framing") && !want("insulation") {
-            break;
-        }
-        let (s, f, ph) = frame(w, wt, asm, pl, r, ctx, k, upf, batch, &base, &src, want("framing"));
-        if studs.is_empty() {
-            studs = s;
-            flange = f;
-            plates_h = ph;
-        }
-    }
     if want("masonry") {
         for pl in placed.iter().filter(|p| p.layer.category == "masonry") {
             masonry(w, pl, r, k, upf, batch, &base, &src);
@@ -868,6 +1152,141 @@ fn lay_wall(
         backing(w, r, ctx, k, upf, batch, &base, &studs, flange);
     }
     facing
+}
+
+/// A wall's framing as laid: its studs (along the wall, their pieces), the stud's width along the
+/// wall and the plates' heights (bottom, top).
+pub(super) type Framed = (Vec<(f64, usize)>, f64, (f64, f64));
+
+/// Which way `w`'s layers are laid out: an exterior wall's side 1 is its outside, so one drawn the
+/// other way round (side 1 towards a room, side 2 towards none) is laid out turned, its exterior
+/// layers away from the rooms.
+fn facing_of(w: &Wall, asm: &Assembly, ctx: &Ctx) -> Facing {
+    let faces_room = |sign: f64| {
+        [0.25, 0.5, 0.75].iter().any(|f| ctx.room_at(&w.level, w.at(w.s0 + (w.s1 - w.s0) * f, sign * (w.t / 2.0 + 1.5 * ctx.upf))).is_some())
+    };
+    match (asm.external, faces_room(1.0), faces_room(-1.0)) {
+        (true, true, false) => Facing::Turned,
+        (true, true, true) => Facing::RoomsBothSides,
+        _ => Facing::AsDrawn,
+    }
+}
+
+/// What every piece of `w` carries: its wall (the host) and the wall's type and fire rating.
+fn piece_base<'a>(w: &'a Wall, wt: &'a cadaddy_walk3d::WallType, asm: &Assembly, src: &'a Source) -> impl Fn(Piece) -> Piece + 'a {
+    let rating = asm.fire_rating.clone().unwrap_or_default();
+    move |p: Piece| -> Piece {
+        let mut p = p;
+        p.host = Some(w.handle);
+        p.extra.push(("wall_type", wt.name.clone(), src.clone()));
+        if !rating.is_empty() {
+            p.extra.push(("fire_rating", rating.clone(), src.clone()));
+        }
+        p
+    }
+}
+
+/// The framing layers of `w` laid out (the studs, plates or tracks, headers, sills, blocking): the
+/// first one's studs, width and plate heights.
+#[allow(clippy::too_many_arguments)]
+fn frame_wall(
+    w: &Wall,
+    wt: &cadaddy_walk3d::WallType,
+    asm: &Assembly,
+    placed: &[Placed],
+    r: &Rules,
+    ctx: &Ctx,
+    k: f64,
+    batch: &mut Batch,
+    want: &dyn Fn(&str) -> bool,
+    base: &dyn Fn(Piece) -> Piece,
+    src: &Source,
+) -> Framed {
+    let mut studs: Vec<(f64, usize)> = Vec::new();
+    let mut flange = 0.0;
+    let mut plates_h = (0.0, 0.0);
+    for pl in placed.iter().filter(|p| p.layer.category == "framing") {
+        if !want("framing") && !want("insulation") {
+            break;
+        }
+        let (s, f, ph) = frame(w, wt, asm, pl, r, ctx, k, ctx.upf, batch, base, src, want("framing"));
+        if studs.is_empty() {
+            studs = s;
+            flange = f;
+            plates_h = ph;
+        }
+    }
+    (studs, flange, plates_h)
+}
+
+/// The framing of pieces of one wall framed as one (Q6753), laid once along the joined wall: each
+/// framing piece belongs to the wall piece it stands in (one in a gap to the nearer piece) and one
+/// in a gap says why it is there. Each member's framing, along that member.
+#[allow(clippy::too_many_arguments)]
+fn frame_joined(
+    j: &Joined,
+    walls: &[Wall],
+    wt: &cadaddy_walk3d::WallType,
+    asm: &Assembly,
+    r: &Rules,
+    ctx: &Ctx,
+    k: f64,
+    batch: &mut Batch,
+    want: &dyn Fn(&str) -> bool,
+) -> HashMap<usize, Framed> {
+    let facing = facing_of(&j.wall, asm, ctx);
+    let flipped = Wall { n: -j.wall.n, ..j.wall.clone() };
+    let w = if facing == Facing::Turned { &flipped } else { &j.wall };
+    let src = type_source(wt, asm);
+    let placed = place_layers(asm, w.t, k);
+    let base = piece_base(w, wt, asm, &src);
+    let first = batch.pieces.len();
+    let (studs, f, ph) = frame_wall(w, wt, asm, &placed, r, ctx, k, batch, want, &base, &src);
+    // Each piece to its wall piece, by where it stands along the joined wall.
+    let gap_src = r.source("framing.unit_gap_in");
+    let mut handles: Vec<(Handle, (f64, f64))> = Vec::new();
+    for (m, span) in j.members.iter().zip(&j.spans) {
+        if let Some(mw) = walls.get(*m) {
+            handles.push((mw.handle, *span));
+        }
+    }
+    let dist = |s: f64, (a, b): (f64, f64)| {
+        if s < a {
+            a - s
+        } else if s > b {
+            s - b
+        } else {
+            0.0
+        }
+    };
+    for p in batch.pieces.iter_mut().skip(first) {
+        let Some(b) = p.blocks.first() else { continue };
+        let s = ((b.a + b.b) * 0.5 - w.o).dot(w.u);
+        if let Some((h, _)) = handles.iter().min_by(|x, y| dist(s, x.1).total_cmp(&dist(s, y.1))) {
+            p.host = Some(*h);
+        }
+        let in_gap = j.gaps.iter().any(|(g0, g1)| {
+            let (x, y) = ((b.a - w.o).dot(w.u), (b.b - w.o).dot(w.u));
+            x.max(y) > *g0 + 1e-6 && x.min(y) < *g1 - 1e-6
+        });
+        if in_gap && p.extra.len() < 64 {
+            p.extra.push((
+                "framed_through",
+                "a door or window between two pieces of this wall: framed as one wall with an opening".into(),
+                gap_src.clone(),
+            ));
+        }
+    }
+    // Each member's studs along it.
+    let mut out = HashMap::new();
+    for m in &j.members {
+        let Some(mw) = walls.get(*m) else { continue };
+        let mut mine: Vec<(f64, usize)> =
+            studs.iter().map(|(s, i)| ((w.at(*s, 0.0) - mw.o).dot(mw.u), *i)).filter(|(s, _)| *s >= mw.s0 - f && *s <= mw.s1 + f).collect();
+        mine.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.insert(*m, (mine, f, ph));
+    }
+    out
 }
 
 /// Which way an exterior wall's layers were laid out.
@@ -1411,8 +1830,25 @@ pub(crate) fn jambs_of(d: &Drawing, sp: &BuildingSpec, walls: &BTreeSet<Handle>)
         .take(MAX_WALLS)
         .collect();
     let units = InWallIndex::new(units, upf);
+    // A piece of a wall framed as one through a door or window between its pieces (Q6753) has the
+    // whole wall's jambs.
+    let all: Vec<Wall> = d
+        .model
+        .iter()
+        .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("wall"))
+        .filter_map(|e| read_wall(e))
+        .take(MAX_WALLS)
+        .collect();
+    let mut joined_of: HashMap<Handle, Wall> = HashMap::new();
+    for j in joined_walls(&all, &units, &r, k, &|w: &Wall| has_framing(sp, w)) {
+        for m in &j.members {
+            if let Some(mw) = all.get(*m).filter(|mw| walls.contains(&mw.handle)) {
+                joined_of.insert(mw.handle, j.wall.clone());
+            }
+        }
+    }
     for h in walls.iter().take(MAX_WALLS) {
-        let Some(w) = d.entity(*h).and_then(|e| read_wall(e)) else { continue };
+        let Some(w) = joined_of.remove(h).or_else(|| d.entity(*h).and_then(|e| read_wall(e))) else { continue };
         let Some(asm) =
             sp.wall_types.iter().find(|t| !w.wall_type.is_empty() && t.name.eq_ignore_ascii_case(&w.wall_type)).and_then(|t| t.assembly.as_ref())
         else {
@@ -2069,7 +2505,7 @@ mod tests {
         let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default() };
         let mut batch = Batch::default();
         let all = |_: &str| true;
-        lay_wall(w, &wt, &asm, r, &ctx, 1.0, &mut batch, &all, [EndJoin::default(); 2], [true, true], true, cladding::Run::default());
+        lay_wall(w, &wt, &asm, r, &ctx, 1.0, &mut batch, &all, [EndJoin::default(); 2], [true, true], true, cladding::Run::default(), None);
         batch.pieces
     }
 
@@ -2168,7 +2604,7 @@ mod tests {
         let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::new(things, 12.0), units: InWallIndex::default() };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";
-        lay_wall(w, &wt, &asm, r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], true, cladding::Run::default());
+        lay_wall(w, &wt, &asm, r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], true, cladding::Run::default(), None);
         (batch.pieces.clone(), batch)
     }
 
@@ -2516,7 +2952,21 @@ mod tests {
         let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default() };
         let mut batch = Batch::default();
         let only = |t: &str| t == "cladding";
-        lay_wall(&w, &wt, &stucco_wall(), &r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], false, cladding::Run::default());
+        lay_wall(
+            &w,
+            &wt,
+            &stucco_wall(),
+            &r,
+            &ctx,
+            1.0,
+            &mut batch,
+            &only,
+            [EndJoin::default(); 2],
+            [true, true],
+            false,
+            cladding::Run::default(),
+            None,
+        );
         assert!(batch.pieces.iter().all(|x| x.trade == "cladding"));
         assert!(batch.pieces.iter().any(|x| x.kind == "screed" && has(x, "at", "the floor line")));
     }
@@ -2558,6 +3008,7 @@ mod tests {
                     [true, true],
                     true,
                     cladding::Run::default(),
+                    None,
                 );
             let p = batch.pieces.iter().find(|x| x.kind == "plaster").map(|x| x.blocks[0].a.y).unwrap_or(f64::NAN);
             (p, turned)
@@ -2598,7 +3049,21 @@ mod tests {
         };
         let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default() };
         let all = |_: &str| true;
-        lay_wall(&walls[1], &wt, &stucco_wall(), &Rules::default(), &ctx, 1.0, &mut batch, &all, j[1], [true, true], true, cladding::Run::default());
+        lay_wall(
+            &walls[1],
+            &wt,
+            &stucco_wall(),
+            &Rules::default(),
+            &ctx,
+            1.0,
+            &mut batch,
+            &all,
+            j[1],
+            [true, true],
+            true,
+            cladding::Run::default(),
+            None,
+        );
         assert_eq!(count(&batch.pieces, "corner_aid"), 1);
         assert_eq!(count(&batch.pieces, "casing_bead"), 0, "no free end");
     }
@@ -2630,7 +3095,21 @@ mod tests {
         let mut panels = Vec::new();
         for (i, wl) in walls.iter().take(3).enumerate() {
             let mut batch = Batch::default();
-            lay_wall(wl, &wt, &stucco_wall(), &Rules::default(), &ctx, 1.0, &mut batch, &all, [EndJoin::default(); 2], [true, true], true, runs[i]);
+            lay_wall(
+                wl,
+                &wt,
+                &stucco_wall(),
+                &Rules::default(),
+                &ctx,
+                1.0,
+                &mut batch,
+                &all,
+                [EndJoin::default(); 2],
+                [true, true],
+                true,
+                runs[i],
+                None,
+            );
             joints.push(batch.pieces.iter().filter(|x| x.kind == "control_joint").map(|x| x.blocks[0].a.x).collect::<Vec<f64>>());
             panels.push(count(&batch.pieces, "plaster"));
         }
@@ -2652,6 +3131,7 @@ mod tests {
             [true, true],
             true,
             cladding::Run::default(),
+            None,
         );
         assert_eq!(count(&batch.pieces, "control_joint"), 0);
     }
@@ -2706,6 +3186,7 @@ mod tests {
             [true, true],
             true,
             cladding::Run::default(),
+            None,
         );
         batch.pieces
     }
@@ -2853,5 +3334,223 @@ mod tests {
         // The same with the window as the wall's opening only (no window element): still once.
         let p = frame_with(&w, wood_2x6(), vec![sleeve], Vec::new());
         assert!(doubled(&p).is_empty(), "{:?}", doubled(&p));
+    }
+
+    fn wood_2x4() -> Assembly {
+        Assembly {
+            tag: "P9".into(),
+            source: "sample legend, mark P9".into(),
+            layers: vec![
+                layer("5/8\" gypsum board", 0.625, LayerSide::Side1, "board", false, None),
+                layer("2x4 wood studs @ 16\" o.c.", 3.5, LayerSide::Core, "framing", false, None),
+                layer("sound batt insulation", 3.5, LayerSide::Core, "insulation", true, None),
+                layer("5/8\" gypsum board", 0.625, LayerSide::Side2, "board", false, None),
+            ],
+            notes: vec!["door head detail: 2x wood header".into()],
+            ..Assembly::default()
+        }
+    }
+
+    /// Every wall of `walls` laid out as the build lays them (one wall type, P9), with the doors
+    /// and windows standing in them.
+    fn lay_all(walls: &[Wall], asm: Assembly, units: Vec<(String, InWall)>) -> Batch {
+        let wt = cadaddy_walk3d::WallType {
+            name: "P9".into(),
+            height_ft: None,
+            thickness_in: 4.75,
+            from: cadaddy_walk3d::WallFrom::Pairs,
+            assembly: Some(asm),
+        };
+        let sp = BuildingSpec { wall_types: vec![wt], ..Default::default() };
+        let ctx = Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::new(units, 12.0) };
+        let mut batch = Batch::default();
+        let only = |t: &str| t == "framing" || t == "insulation";
+        lay_walls(walls, &sp, &Rules::default(), &ctx, &mut batch, &only);
+        batch
+    }
+
+    /// The framing pieces of `kind` (and role) as their extents along x: (from, to, bottom, top).
+    fn along(p: &[Piece], kind: &str, role: Option<&str>) -> Vec<(f64, f64, f64, f64)> {
+        let mut v: Vec<(f64, f64, f64, f64)> = p
+            .iter()
+            .filter(|x| x.kind == kind && role.is_none_or(|r| prop(x, "role") == Some(r)))
+            .filter_map(|x| x.blocks.first().map(|b| (b.a.x.min(b.b.x), b.a.x.max(b.b.x), b.z0, b.z1)))
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.total_cmp(&b.2)));
+        v
+    }
+
+    #[test]
+    fn a_door_between_two_pieces_of_a_wall_is_framed_through() {
+        // Q6753: a 2x4 partition drawn stopping at a 34" door's jambs: two pieces in line, 0-120"
+        // and 157"-300" (the second drawn the other way), the door's frame from 121.5" to 155.5"
+        // in the 37" gap between them.
+        let a = Wall { t: 4.75, ..wall(10.0, Vec::new()) };
+        let b = Wall {
+            handle: Handle(0x43),
+            o: Vec2::new(300.0, 0.0),
+            u: Vec2::new(-1.0, 0.0),
+            n: Vec2::new(0.0, -1.0),
+            s0: 0.0,
+            s1: 143.0,
+            ..a.clone()
+        };
+        let door = unit("door", (121.5, 155.5), (-2.875, 2.875), (0.0, 84.0));
+        // Each piece framed alone: nothing over the door (the finding).
+        let alone: Vec<Piece> = [&a, &b].iter().flat_map(|w| frame_with(w, wood_2x4(), Vec::new(), vec![door.clone()])).collect();
+        assert_eq!(count(&alone, "header"), 0);
+        let batch = lay_all(&[a.clone(), b.clone()], wood_2x4(), vec![door.clone()]);
+        let p = &batch.pieces;
+        // One header over the door: its rough opening (the frame and 1/4" a side) and a jack each
+        // side, at the frame's head and 1/2" over it.
+        let headers = along(p, "header", None);
+        assert_eq!(headers.len(), 1, "{headers:?}");
+        let (h0, h1, hz, _) = headers[0];
+        assert!((h0 - 119.75).abs() < 1e-6 && (h1 - 157.25).abs() < 1e-6 && (hz - 84.5).abs() < 1e-6, "{headers:?}");
+        let hp = p.iter().find(|x| x.kind == "header").unwrap();
+        assert_eq!(prop(hp, "frames"), Some("door"));
+        assert!(prop(hp, "framed_through").is_some(), "the header says why it is in the gap");
+        // A jack and a king each side, at the rough opening's edges.
+        let mid = |v: Vec<(f64, f64, f64, f64)>| -> Vec<f64> { v.iter().map(|x| (x.0 + x.1) / 2.0).collect() };
+        assert_eq!(mid(along(p, "stud", Some("jack"))), vec![120.5, 156.5]);
+        assert_eq!(mid(along(p, "stud", Some("king"))), vec![119.0, 158.0]);
+        // Cripples over the header (a 2x8 for a 3' opening) on the 16" layout run on from the
+        // first piece's start, up to the double top plate.
+        let cripples: Vec<(f64, f64, f64, f64)> = along(p, "stud", Some("cripple")).into_iter().filter(|c| c.0 > 120.5 && c.1 < 156.5).collect();
+        assert_eq!(mid(cripples.clone()), vec![128.75, 144.75], "{cripples:?}");
+        assert!(cripples.iter().all(|c| (c.2 - (84.5 + 7.25)).abs() < 1e-6 && (c.3 - 117.0).abs() < 1e-6), "{cripples:?}");
+        // The double top plate runs continuous across the gap; the bottom plate stops at the
+        // rough opening.
+        let top = along(p, "plate", Some("top"));
+        for z in [117.0, 118.5] {
+            let mut at = 0.0;
+            for (x0, x1, _, _) in top.iter().filter(|t| (t.2 - z).abs() < 1e-6) {
+                assert!(*x0 <= at + 1e-6, "a hole in the top plate at {at}: {top:?}");
+                at = at.max(*x1);
+            }
+            assert!((at - 300.0).abs() < 1e-6, "{top:?}");
+        }
+        let bottom: f64 = along(p, "plate", Some("bottom")).iter().map(|x| x.1 - x.0).sum();
+        assert!((bottom - (300.0 - 34.5)).abs() < 1e-6, "{bottom}");
+        // One stud a place, no bay over 16" outside the rough opening.
+        assert!(doubled(p).is_empty(), "{:?}", doubled(p));
+        let whole = Wall { s1: 300.0, ..a.clone() };
+        assert!(wide_bays(p, &whole, 40.0, &[(121.25, 155.75)], 16.6).is_empty(), "{:?}", wide_bays(p, &whole, 40.0, &[(121.25, 155.75)], 16.6));
+        // Each piece belongs to the wall piece it stands in; the header and the jacks in the gap
+        // to the nearer one.
+        for x in p.iter().filter(|x| x.trade == "framing") {
+            let Some(bl) = x.blocks.first() else { continue };
+            let c = (bl.a.x + bl.b.x) / 2.0;
+            let want = if c <= 138.5 { Handle(0x42) } else { Handle(0x43) };
+            assert_eq!(x.host, Some(want), "{} {} at {c}", x.kind, prop(x, "role").unwrap_or(""));
+        }
+        // Each piece's batts fill its own bays (from its own studs), none in the gap.
+        let batts = along(p, "batt", None);
+        assert!(!batts.is_empty() && batts.iter().all(|x| x.1 <= 120.0 + 1e-6 || x.0 >= 157.0 - 1e-6), "{batts:?}");
+        assert!(batch.notes.iter().any(|n| n.starts_with("1 doors and windows standing between two pieces of a wall")), "{:?}", batch.notes);
+    }
+
+    #[test]
+    fn a_window_between_two_pieces_is_framed_and_a_wider_gap_or_other_type_is_not_joined() {
+        // A 48" window (sill 36", head 84") filling the gap between two pieces: header, sill and
+        // cripples under it.
+        let a = Wall { t: 4.75, ..wall(10.0, Vec::new()) };
+        let b = Wall { handle: Handle(0x43), s0: 168.0, s1: 288.0, ..a.clone() };
+        let window = unit("window", (120.0, 168.0), (-2.875, 2.875), (36.0, 84.0));
+        let p = lay_all(&[a.clone(), b.clone()], wood_2x4(), vec![window.clone()]).pieces;
+        assert_eq!(along(&p, "header", None).len(), 1);
+        assert_eq!(along(&p, "plate", Some("sill")).len(), 1);
+        let under: Vec<(f64, f64, f64, f64)> =
+            along(&p, "stud", Some("cripple")).into_iter().filter(|c| c.3 < 36.0 && c.0 > 120.0 && c.1 < 168.0).collect();
+        assert!(!under.is_empty(), "cripples under the window: {p:?}");
+        // The bottom plate runs under a window.
+        let bottom: f64 = along(&p, "plate", Some("bottom")).iter().map(|x| x.1 - x.0).sum();
+        assert!((bottom - 288.0).abs() < 1e-6, "{bottom}");
+        // A gap much wider than the door in it (a passage beside it): not one wall.
+        let door = unit("door", (121.5, 155.5), (-2.875, 2.875), (0.0, 84.0));
+        let far = Wall { s0: 190.0, s1: 300.0, ..b.clone() };
+        assert_eq!(count(&lay_all(&[a.clone(), far], wood_2x4(), vec![door.clone()]).pieces, "header"), 0);
+        // Pieces of two types are not one wall: the first runs on across the door to the other's
+        // end (each frames its own); with no door or window in the gap neither does.
+        let other = Wall { wall_type: "P8".into(), s0: 157.0, s1: 300.0, ..b.clone() };
+        let r = Rules::default();
+        let idx = InWallIndex::new(vec![door.clone()], 12.0);
+        let j = joined_walls(&[a.clone(), other.clone()], &idx, &r, 1.0, &|_: &Wall| true);
+        assert_eq!(j.len(), 1, "the door is framed once: {j:?}");
+        assert_eq!((j[0].members.clone(), j[0].gaps.clone()), (vec![0], vec![(120.0, 157.0)]));
+        // Where the first has no framing of its own (a type with no layers), the other runs on.
+        let j = joined_walls(&[a.clone(), other.clone()], &idx, &r, 1.0, &|w: &Wall| w.wall_type == "P8");
+        assert_eq!((j.len(), j[0].members.clone()), (1, vec![1]), "{j:?}");
+        let near = Wall { s0: 157.0, s1: 300.0, ..b.clone() };
+        assert!(joined_walls(&[a.clone(), near.clone()], &InWallIndex::default(), &r, 1.0, &|_: &Wall| true).is_empty());
+        // A chain: three pieces with a door in each gap are one wall.
+        let c = Wall { handle: Handle(0x44), s0: 337.0, s1: 400.0, ..b.clone() };
+        let door2 = unit("door", (301.5, 335.5), (-2.875, 2.875), (0.0, 84.0));
+        let j = joined_walls(&[a, near, c], &InWallIndex::new(vec![door, door2], 12.0), &r, 1.0, &|_: &Wall| true);
+        assert_eq!(j.len(), 1);
+        assert_eq!(j[0].members, vec![0, 1, 2]);
+        assert_eq!(j[0].gaps, vec![(120.0, 157.0), (300.0, 337.0)]);
+        assert!((j[0].wall.s0 - 0.0).abs() < 1e-9 && (j[0].wall.s1 - 400.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_door_between_a_wall_end_and_a_corner_is_framed_across() {
+        // Q6753: a 2x4 partition 0-120" along x stops at a 34" door's jamb (frame 121.5"-155.5");
+        // past the door a crossing wall (along y, its face at 158") stops the partition's line.
+        let a = Wall { t: 4.75, ..wall(10.0, Vec::new()) };
+        let cross = |x: f64, y0: f64, y1: f64| Wall {
+            handle: Handle(0x45),
+            wall_type: "P7".into(),
+            o: Vec2::new(x, 0.0),
+            u: Vec2::new(0.0, 1.0),
+            n: Vec2::new(-1.0, 0.0),
+            s0: y0,
+            s1: y1,
+            ..a.clone()
+        };
+        let c = cross(158.0 + 2.375, -60.0, 60.0);
+        let door = unit("door", (121.5, 155.5), (-2.875, 2.875), (0.0, 84.0));
+        let batch = lay_all(&[a.clone(), c.clone()], wood_2x4(), vec![door.clone()]);
+        let p: Vec<Piece> = batch.pieces.into_iter().filter(|x| x.host == Some(Handle(0x42))).collect();
+        let headers = along(&p, "header", None);
+        assert_eq!(headers.len(), 1, "{headers:?}");
+        assert!((headers[0].0 - 119.75).abs() < 1e-6 && (headers[0].1 - 157.25).abs() < 1e-6, "{headers:?}");
+        // The double top plate runs on to the crossing wall's face; the jacks stand each side, the
+        // corner's own studs stand for the king there.
+        let top: f64 = along(&p, "plate", Some("top")).iter().map(|x| x.1 - x.0).sum();
+        assert!((top - 2.0 * 158.0).abs() < 1e-6, "{top}");
+        let mid = |v: Vec<(f64, f64, f64, f64)>| -> Vec<f64> { v.iter().map(|x| (x.0 + x.1) / 2.0).collect() };
+        assert_eq!(mid(along(&p, "stud", Some("jack"))), vec![120.5, 156.5]);
+        assert_eq!(mid(along(&p, "stud", Some("king"))), vec![119.0]);
+        assert!(p.iter().any(|x| x.kind == "header" && prop(x, "framed_through").is_some()));
+        // The corner wall ends just short of the partition's line (its end 3/4" off the face): it
+        // still stops it.
+        let short = cross(158.0 + 2.375, -80.0, -3.125);
+        let p = lay_all(&[a.clone(), short], wood_2x4(), vec![door.clone()]).pieces;
+        assert_eq!(count(&p, "header"), 1);
+        // The door set 4" off the corner (its usual return), its leaf drawn open and read as a
+        // stub of wall at its far jamb: the partition runs on to the corner, not to the leaf.
+        let mut open = door.clone();
+        for (x, y) in [(153.75, -2.875), (155.5, -2.875), (153.75, -36.0), (155.5, -36.0)] {
+            for z in [0.0, 84.0] {
+                open.1.pts.push(Vec3::new(x, y, z));
+            }
+        }
+        open.1.lo.y = -36.0;
+        // (the stub read from the leaf runs on past it, so its middle is outside the door)
+        let leaf = Wall { handle: Handle(0x46), wall_type: String::new(), t: 1.75, ..cross(154.625, -90.0, -2.875) };
+        let corner = cross(159.5 + 2.375, -60.0, 60.0);
+        let p: Vec<Piece> =
+            lay_all(&[a.clone(), leaf, corner], wood_2x4(), vec![open]).pieces.into_iter().filter(|x| x.host == Some(Handle(0x42))).collect();
+        let top: f64 = along(&p, "plate", Some("top")).iter().map(|x| x.1 - x.0).sum();
+        assert!((top - 2.0 * 159.5).abs() < 1e-6, "{top}");
+        assert_eq!(count(&p, "header"), 1);
+        // A crossing wall well past the door (an open passage beside it), or none: no run-on.
+        let far = cross(175.0, -60.0, 60.0);
+        assert_eq!(count(&lay_all(&[a.clone(), far], wood_2x4(), vec![door.clone()]).pieces, "header"), 0);
+        assert_eq!(count(&lay_all(std::slice::from_ref(&a), wood_2x4(), vec![door.clone()]).pieces, "header"), 0);
+        // A wall in the way inside the door's span: no run-on.
+        let inside = cross(140.0, -60.0, 60.0);
+        assert_eq!(count(&lay_all(&[a, inside], wood_2x4(), vec![door]).pieces, "header"), 0);
     }
 }
