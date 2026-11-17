@@ -136,13 +136,15 @@
     {
       "id": "P-BRANCH-WASTE",
       "trade": "plumbing",
-      "fills": "a fixture's waste arm no plan joins to a drain line of its floor",
+      "fills": "a fixture's waste arm no plan joins to a drain line of its floor (numbers: reach_ft, the farthest drain line an arm is run from; connect_reach_ft, a fixture known only by its point with a drain line this close is joined; join_at_drain_ft, a fixture whose drain connection is known (a tub's drain end, a water closet's outlet, Q6757) is joined only by a drain line this close to it, else its arm is run to it)",
       "basis": "trade practice: a fixture's waste arm runs from its trap to the nearest drain line of its floor at right angles and falls to it at the code's slope (IPC 704.1); it is the fixture's trap size (IPC Table 709.1: water closet 3 in., shower and urinal 2 in., clothes washer 2 in., tub, sink and laundry tray 1-1/2 in., lavatory 1-1/4 in.)",
       "systems": ["SAN"],
       "reach_ft": 60.0,
       "connect_reach_ft": 15.0,
+      "join_at_drain_ft": 0.5,
       "sizes": [
         {"words": ["WATER CLOSET", "TOILET", "WC"], "size_in": 3.0},
+        {"words": ["TUB", "BATHTUB", "BATH TUB"], "size_in": 1.5},
         {"words": ["URINAL", "SHOWER", "FLOOR DRAIN", "FD", "MOP", "SERVICE BASIN", "SERVICE SINK", "WASHING MACHINE", "CLOTHES WASHER"], "size_in": 2.0},
         {"words": ["TUB", "BATH", "SINK", "LAUNDRY"], "size_in": 1.5},
         {"words": ["LAVATORY", "LAV", "DRINKING FOUNTAIN", "EWC"], "size_in": 1.25}
