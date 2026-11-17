@@ -781,7 +781,7 @@ const MAX_MEMBERS: usize = 400_000;
 /// pieces are made.
 pub(crate) fn framing_members(d: &Drawing, sp: &BuildingSpec) -> Vec<Member> {
     let rules = Rules::of(d, sp);
-    let ctx = Ctx { upf: upf_of(sp), rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default() };
+    let ctx = Ctx { upf: upf_of(sp), rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::default(), units: InWallIndex::default(), ceilings: Vec::new() };
     let mut batch = Batch::default();
     floors::lay_out(d, sp, &rules, &ctx, &mut batch, &|t: &str| t == "framing");
     let mut out = Vec::new();
@@ -825,7 +825,44 @@ pub(crate) struct Ctx {
     pub in_wall: InWallIndex,
     /// The doors and windows: the stud layout frames each one's rough opening (Q6727).
     pub units: InWallIndex,
+    /// The built ceilings and soffits: what a wall's face is finished up to (Q6775).
+    pub ceilings: Vec<CeilingEl>,
 }
+
+/// A built ceiling's or soffit's underside: its level, its plan outline(s) and its height
+/// (sheet units).
+#[derive(Clone, Debug)]
+pub(crate) struct CeilingEl {
+    pub level: String,
+    pub outlines: Vec<Vec<Vec2>>,
+    pub z: f64,
+    /// Its outlines' plan box (lowest, highest corner).
+    pub lo: Vec2,
+    pub hi: Vec2,
+}
+
+impl CeilingEl {
+    pub(crate) fn new(level: String, outlines: Vec<Vec<Vec2>>, z: f64) -> CeilingEl {
+        let pts = || outlines.iter().flatten();
+        let lo = pts().fold(Vec2::new(f64::INFINITY, f64::INFINITY), |a, p| Vec2::new(a.x.min(p.x), a.y.min(p.y)));
+        let hi = pts().fold(Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), |a, p| Vec2::new(a.x.max(p.x), a.y.max(p.y)));
+        CeilingEl { level, outlines, z, lo, hi }
+    }
+
+    /// Whether a plan point is under it. A ceiling built of triangles is one surface: a point on
+    /// an edge two of them share is under it too (tried a hair either side of the edge).
+    fn covers(&self, p: Vec2) -> bool {
+        let e = 1e-4 * (self.hi.x - self.lo.x).abs().max((self.hi.y - self.lo.y).abs()).max(1e-6);
+        if p.x < self.lo.x - e || p.x > self.hi.x + e || p.y < self.lo.y - e || p.y > self.hi.y + e {
+            return false;
+        }
+        let inside = |q: Vec2| self.outlines.iter().any(|o| cadaddy_geom::point_in_polygon(o, q));
+        inside(p) || [Vec2::new(e, e * 0.37), Vec2::new(-e, -e * 0.37)].iter().any(|d| inside(p + *d))
+    }
+}
+
+/// The most ceilings and soffits the context keeps.
+const MAX_CEILINGS: usize = 200_000;
 
 /// A thing another trade sets in a wall: what it is, its body's points and its box.
 #[derive(Clone, Debug)]
@@ -980,6 +1017,7 @@ impl Ctx {
         let mut devices = Vec::new();
         let mut in_wall: Vec<(String, InWall)> = Vec::new();
         let mut units: Vec<(String, InWall)> = Vec::new();
+        let mut ceilings: Vec<CeilingEl> = Vec::new();
         // The typical units' instances (a hotel's guest rooms, an apartment's units) by level and
         // number.
         let units_at: BTreeSet<(String, String)> = sp
@@ -1013,6 +1051,16 @@ impl Ctx {
                 units.push((level.clone(), u));
             }
             match part.as_str() {
+                "ceiling" | "soffit" if ceilings.len() < MAX_CEILINGS => {
+                    let EntityKind::Mesh(m) = &e.kind else { continue };
+                    // Its underside: its flat faces at its lowest height.
+                    let faces = geo::flat_faces(m);
+                    let Some(z) = faces.iter().map(|f| f.1).reduce(f64::min) else { continue };
+                    let outlines: Vec<Vec<Vec2>> = faces.into_iter().filter(|f| (f.1 - z).abs() < 1e-6).map(|f| f.0).take(4_096).collect();
+                    if !outlines.is_empty() && z.is_finite() {
+                        ceilings.push(CeilingEl::new(level, outlines, z));
+                    }
+                }
                 "room" => {
                     let EntityKind::Mesh(m) = &e.kind else { continue };
                     let outline: Vec<Vec2> = m.vertices.iter().take(10_000).map(|v| Vec2::new(v.x, v.y)).collect();
@@ -1052,12 +1100,22 @@ impl Ctx {
         }
         let in_wall = InWallIndex::new(in_wall, upf);
         let units = InWallIndex::new(units, upf);
-        Ctx { upf, rooms, devices, in_wall, units }
+        Ctx { upf, rooms, devices, in_wall, units, ceilings }
     }
 
     /// The room of a level a plan point is in.
     pub(crate) fn room_at(&self, level: &str, p: Vec2) -> Option<&RoomEl> {
         self.rooms.iter().find(|r| r.level.eq_ignore_ascii_case(level) && cadaddy_geom::point_in_polygon(&r.outline, p))
+    }
+
+    /// The underside of the lowest ceiling or soffit of a level over a plan point, if one is
+    /// over it.
+    pub(crate) fn ceiling_at(&self, level: &str, p: Vec2) -> Option<f64> {
+        self.ceilings
+            .iter()
+            .filter(|c| c.covers(p) && c.level.eq_ignore_ascii_case(level))
+            .map(|c| c.z)
+            .reduce(f64::min)
     }
 
     /// A room's label: its name and number.

@@ -278,9 +278,13 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             });
         }
         if want("finishes") && !room.is_empty() {
-            let coats = r.num("finishes.paint_coats", 2.0).clamp(0.0, 6.0).round() as usize;
+            // The paint system the specification gives gypsum board ceilings (Q6775).
+            let (coats, coats_src, system) = super::walls::paint_system(r, "gypsum board", "ceilings");
             for coat in 1..=coats {
-                let mut p = Piece::new("finishes", "paint", r.text("finishes.paint_item"), &level, r.source("finishes.paint_coats"));
+                let mut p = Piece::new("finishes", "paint", r.text("finishes.paint_item"), &level, coats_src.clone());
+                if !system.is_empty() {
+                    p = p.with("paint_system", system.clone(), coats_src.clone());
+                }
                 p.host = Some(e.handle);
                 p.room = room.clone();
                 p.ty = if coat == 1 && coats > 1 { "primer".into() } else { "finish coat".into() };
