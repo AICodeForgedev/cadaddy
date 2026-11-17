@@ -35881,8 +35881,41 @@ fn roof_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
     if out.is_empty() {
         return Ok(Value::Null);
     }
+    // A trussed roof's girders bear on stud packs (Q6754): the structural sheets' girder bearing
+    // detail, into the trades' facts the stud layout reads.
+    let mut girder_detail = Value::Null;
+    if sp.exterior.framing.iter().any(|f| f.member == "truss")
+        && let Some(d) = structural_girder_detail(job)
+    {
+        progress_line(&format!(
+            "  girder truss bearing: ({}) stud pack{} ({}: {})",
+            d.studs,
+            if d.continuous { ", continued down" } else { "" },
+            d.sheet,
+            d.quote
+        ));
+        girder_detail = json!({"studs": d.studs, "continuous": d.continuous, "sheet": d.sheet, "quote": d.quote});
+        super::tradeatoms::store_girder_bearing_detail(&mut sp, &d);
+    }
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-    Ok(json!({"roofs": out}))
+    Ok(json!({"roofs": out, "girder_bearing": girder_detail}))
+}
+
+/// The girder bearing detail the set's structural sheets give (Q6754): their notes, details and
+/// sections (not the plans), the details and typical-detail sheets first, read again from their
+/// files.
+fn structural_girder_detail(job: &GuidedJob) -> Option<super::tradeatoms::GirderDetail> {
+    let rank = |_: &str, discipline: &str, kind: &str, title: &str| {
+        if !discipline.eq_ignore_ascii_case("s") || kind.contains("plan") {
+            return None;
+        }
+        let t = title.to_ascii_uppercase();
+        Some(if kind.contains("detail") || t.contains("DETAIL") || t.contains("TYPICAL") { 0 } else { 1 })
+    };
+    let pages = sheet_pages_ranked(job, &rank, true, MAX_PAGES_READ_AGAIN, &BTreeSet::new());
+    let sheets: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
+        pages.iter().map(|(n, d)| (n.clone(), cadaddy_mepfix::sheet_facts::texts(d))).collect();
+    super::tradeatoms::girder_bearing_detail(&sheets)
 }
 
 /// The roof deck the set's structural general notes give (`ROOF SHEATHING: NOMINAL 5/8"…`): the

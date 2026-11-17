@@ -1675,7 +1675,7 @@ fn roof_members(d: &Drawing, upf: f64) -> Vec<RoofMember> {
 /// A member's body as a block: the box `wallgen::add_box` makes (its first four corners at the
 /// bottom, `a - n`, `b - n`, `b + n`, `a + n`, the next four over them), else its extents along
 /// their longer side.
-fn member_block(m: &Mesh) -> Option<Block> {
+pub(super) fn member_block(m: &Mesh) -> Option<Block> {
     if !m.vertices.iter().all(|v| v.is_finite()) {
         return None;
     }

@@ -67,6 +67,7 @@ mod furnish;
 mod gear;
 mod gearspace;
 mod gfciroute;
+mod girder_packs;
 mod grounding;
 mod grounding_hotel;
 mod guided;

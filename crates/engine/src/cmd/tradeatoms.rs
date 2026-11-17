@@ -54,6 +54,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{Result, Session};
 
+mod bearings;
 mod docs;
 mod floors;
 pub(crate) use floors::roof_spans;
@@ -62,6 +63,7 @@ mod openings;
 mod rooms;
 mod walls;
 
+pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
 pub(crate) use docs::Fact;
 pub(crate) use walls::{jambs_of, off_jambs, studs_of};
 
