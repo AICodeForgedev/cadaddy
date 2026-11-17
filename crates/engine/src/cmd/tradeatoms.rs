@@ -56,6 +56,7 @@ use crate::{Result, Session};
 
 mod docs;
 mod floors;
+pub(crate) mod headers;
 pub(crate) use floors::roof_spans;
 mod layout;
 mod openings;
@@ -106,11 +107,19 @@ pub(crate) struct Rules {
     pub facts: Vec<Fact>,
     /// The project's stud spacing per wall type (`stud_layout/<wall type>`), inches and why.
     pub stud_by_type: BTreeMap<String, (f64, String)>,
+    /// The headers the structural documents give (Q6741): their schedule and the details.
+    pub headers: headers::Docs,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { v: serde_json::from_str(RULES).unwrap_or(Value::Null), from: BTreeMap::new(), facts: Vec::new(), stud_by_type: BTreeMap::new() }
+        Rules {
+            v: serde_json::from_str(RULES).unwrap_or(Value::Null),
+            from: BTreeMap::new(),
+            facts: Vec::new(),
+            stud_by_type: BTreeMap::new(),
+            headers: headers::Docs::default(),
+        }
     }
 }
 
@@ -122,7 +131,7 @@ fn rule_value(text: &str) -> Value {
 impl Rules {
     /// The rules for a drawing: the data, its spec's documents and its project rules.
     pub(crate) fn of(d: &Drawing, sp: &BuildingSpec) -> Rules {
-        let mut r = Rules { facts: docs::facts_of(sp), ..Rules::default() };
+        let mut r = Rules { facts: docs::facts_of(sp), headers: headers::Docs::of(sp), ..Rules::default() };
         let from_plans = docs::roof_plan_facts(sp, &r.facts);
         r.facts.extend(from_plans);
         let floors = docs::floor_plan_facts(sp, &r.facts);
@@ -815,6 +824,8 @@ pub(crate) struct InWall {
     pub hi: Vec3,
     /// A door's or window's frame line; none for other things.
     pub line: Option<UnitLine>,
+    /// A door's frame as its properties name it (`HM`, `wood`): none when they name none.
+    pub frame: Option<String>,
 }
 
 /// A door's or window's frame in plan: a point on its centreline, its direction along its wall
@@ -932,7 +943,7 @@ fn in_wall_thing(e: &cadaddy_doc::Entity) -> Option<InWall> {
             pts.push(Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }));
         }
     }
-    Some(InWall { what, pts, lo, hi, line: None })
+    Some(InWall { what, pts, lo, hi, line: None, frame: None })
 }
 
 /// A built room element.
@@ -945,6 +956,8 @@ pub(crate) struct RoomEl {
     pub outline: Vec<Vec2>,
     pub z: f64,
     pub handle: Handle,
+    /// A guest room or dwelling unit: a typical unit's instance, or so named.
+    pub guest: bool,
 }
 
 impl Ctx {
@@ -955,6 +968,19 @@ impl Ctx {
         let mut devices = Vec::new();
         let mut in_wall: Vec<(String, InWall)> = Vec::new();
         let mut units: Vec<(String, InWall)> = Vec::new();
+        // The typical units' instances (a hotel's guest rooms, an apartment's units) by level and
+        // number.
+        let units_at: BTreeSet<(String, String)> = sp
+            .unit_instances
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(MAX_ELEMENTS)
+            .filter_map(|u| {
+                let t = |k: &str| u.get(k).and_then(Value::as_str).map(|v| v.trim().to_ascii_lowercase());
+                Some((t("level")?, t("number").filter(|n| !n.is_empty())?))
+            })
+            .collect();
         for e in d.model.iter().filter(|e| super::wallgen::made_as(e).is_some()).take(MAX_ELEMENTS) {
             let part = super::wallgen::made_as(e).unwrap_or_default();
             let level = super::bspec::made_level(e).unwrap_or_default();
@@ -969,8 +995,9 @@ impl Ctx {
             if framing
                 && matches!(part.as_str(), "door" | "window")
                 && units.len() < MAX_IN_WALL
-                && let Some(u) = walls::unit_of(e, &part)
+                && let Some(mut u) = walls::unit_of(e, &part)
             {
+                u.frame = props::read(&e.common.xdata).get("frame").map(Prop::text).map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
                 units.push((level.clone(), u));
             }
             match part.as_str() {
@@ -993,7 +1020,9 @@ impl Ctx {
                     // build labelled it (Q6593).
                     let name = super::bspec::room_value(e, "name").unwrap_or_default();
                     let number = super::bspec::room_value(e, "number").unwrap_or_default();
-                    rooms.push(RoomEl { level, name, number, finish, outline, z, handle: e.handle });
+                    let guest =
+                        units_at.contains(&(level.to_ascii_lowercase(), number.trim().to_ascii_lowercase())) || super::guided::guest_room_name(&name);
+                    rooms.push(RoomEl { level, name, number, finish, outline, z, handle: e.handle, guest });
                 }
                 "device" | "casework" => {
                     let Some((lo, hi)) = super::fieldview::mesh_box(e) else { continue };

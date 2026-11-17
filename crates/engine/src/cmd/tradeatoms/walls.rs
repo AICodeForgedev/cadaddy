@@ -213,7 +213,7 @@ pub(super) fn unit_of(e: &cadaddy_doc::Entity, part: &str) -> Option<InWall> {
     let (lo, hi) = pts.iter().fold((first, first), |(lo, hi), p| {
         (Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z)), Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)))
     });
-    Some(InWall { what: part.to_string(), pts, lo, hi, line: Some(UnitLine { p, u: dir * (1.0 / len), half }) })
+    Some(InWall { what: part.to_string(), pts, lo, hi, line: Some(UnitLine { p, u: dir * (1.0 / len), half }), frame: None })
 }
 
 /// A door or window at a wall ([`units_on`]): its frame's extent along the wall and up it, what it
@@ -225,6 +225,8 @@ struct AtWall {
     h: Hole,
     what: String,
     hosted: bool,
+    /// A door's frame as its properties name it.
+    frame: Option<String>,
 }
 
 /// The doors and windows at `w` (Q6727), sorted along it: those running along its line with
@@ -264,6 +266,7 @@ fn units_on(w: &Wall, units: &InWallIndex, k: f64) -> Vec<AtWall> {
             h: Hole { s0: a, s1: b, z0: it.lo.z.max(w.zf), z1: it.hi.z.min(w.zt) },
             what: it.what.clone(),
             hosted: d.abs() <= w.t / 2.0,
+            frame: it.frame.clone(),
         });
     }
     out.sort_by(|x, y| x.h.s0.total_cmp(&y.h.s0));
@@ -277,34 +280,39 @@ fn units_on(w: &Wall, units: &InWallIndex, k: f64) -> Vec<AtWall> {
 struct Rough {
     h: Hole,
     unit: Option<String>,
+    /// Why its rough opening is that much bigger than its unit (a door frame's rule).
+    basis: Option<String>,
 }
 
-/// The rough openings of `w` (Q6727): each door's and window's frame size plus the allowance
-/// (`aw` across its width, half each side; `ah` over its head), centred on it as it stands, a
+/// The rough openings of `w` (Q6727): each door's and window's frame size plus its allowance
+/// (`allow`: across its width, half each side; over its head; why), centred on it as it stands, a
 /// door's from the floor; the wall's own openings that hold no door or window as they are built.
 /// A wall opening that holds a unit is the unit's: the rest of it is framed as wall. Openings
 /// nearer than `join` (no room for their jamb studs between them) are one.
-fn rough_openings(w: &Wall, units: &[AtWall], aw: f64, ah: f64, join: f64) -> Vec<Rough> {
+fn rough_openings(w: &Wall, units: &[AtWall], allow: &dyn Fn(&AtWall) -> (f64, f64, Option<String>), join: f64) -> Vec<Rough> {
     let tol = (w.t * 0.05).max(1e-4);
     // A unit beside the wall frames only an opening the wall is built with.
-    let units: Vec<(&Hole, &String)> =
-        units.iter().filter(|x| x.hosted || w.holes.iter().any(|h| x.h.overlap(h.s0, h.s1, h.z0, h.z1) > 0.0)).map(|x| (&x.h, &x.what)).collect();
+    let units: Vec<&AtWall> = units.iter().filter(|x| x.hosted || w.holes.iter().any(|h| x.h.overlap(h.s0, h.s1, h.z0, h.z1) > 0.0)).collect();
     let mut out: Vec<Rough> = units
         .iter()
         .take(MAX_PER_WALL)
-        .map(|(u, what)| Rough {
-            h: Hole {
-                s0: (u.s0 - aw / 2.0).max(w.s0),
-                s1: (u.s1 + aw / 2.0).min(w.s1),
-                z0: if u.z0 <= w.zf + 2.0 * tol { w.zf } else { u.z0 },
-                z1: (u.z1 + ah).min(w.zt),
-            },
-            unit: Some((*what).clone()),
+        .map(|x| {
+            let (u, (aw, ah, basis)) = (&x.h, allow(x));
+            Rough {
+                h: Hole {
+                    s0: (u.s0 - aw / 2.0).max(w.s0),
+                    s1: (u.s1 + aw / 2.0).min(w.s1),
+                    z0: if u.z0 <= w.zf + 2.0 * tol { w.zf } else { u.z0 },
+                    z1: (u.z1 + ah).min(w.zt),
+                },
+                unit: Some(x.what.clone()),
+                basis,
+            }
         })
         .collect();
     for h in w.holes.iter().take(MAX_PER_WALL) {
-        if !units.iter().any(|(u, _)| u.overlap(h.s0, h.s1, h.z0, h.z1) > 0.0) {
-            out.push(Rough { h: *h, unit: None });
+        if !units.iter().any(|x| x.h.overlap(h.s0, h.s1, h.z0, h.z1) > 0.0) {
+            out.push(Rough { h: *h, unit: None, basis: None });
         }
     }
     out.retain(|o| o.h.s1 - o.h.s0 > tol && o.h.z1 - o.h.z0 > tol);
@@ -314,6 +322,9 @@ fn rough_openings(w: &Wall, units: &[AtWall], aw: f64, ah: f64, join: f64) -> Ve
         match merged.last_mut() {
             Some(l) if o.h.s0 < l.h.s1 + join => {
                 l.h = Hole { s0: l.h.s0, s1: l.h.s1.max(o.h.s1), z0: l.h.z0.min(o.h.z0), z1: l.h.z1.max(o.h.z1) };
+                if l.basis.is_none() {
+                    l.basis = o.basis.clone();
+                }
                 if l.unit != o.unit {
                     l.unit = match (&l.unit, &o.unit) {
                         (Some(a), Some(b)) => Some(format!("{a} and {b}")),
@@ -992,10 +1003,13 @@ fn frame(
     let f = if wood { r.num("framing.wood_thickness_in", 1.5) } else { r.num("framing.steel_flange_in", 1.25) } * k;
     let (jambs, jacks) = jamb_counts(r, wood);
     // The openings it frames: each door's and window's rough opening as the unit stands (Q6727),
-    // not the gap the wall was built with.
-    let ros = rough_openings_of(w, &ctx.units, r, k, f, jambs, jacks);
+    // not the gap the wall was built with; each one's header and jamb studs as the documents give
+    // them for its wall and rooms (Q6741).
+    let ros = rough_openings_of(w, &ctx.units, r, k, f, wood);
+    let stud = named.clone().unwrap_or_else(|| lumber(depth_in));
     let framed = Wall { holes: ros.iter().map(|o| o.h).collect(), ..w.clone() };
     let w = &framed;
+    let heads: Vec<Head> = ros.iter().map(|o| head_of(w, o, r, Some(ctx), wood, &stud, depth_in, k, (jambs, jacks))).collect();
     let plates = r.nums(if wood { "framing.wood_plates" } else { "framing.steel_plates" });
     let (n_bottom, n_top) = (
         plates.first().copied().unwrap_or(1.0).round().clamp(0.0, 4.0) as usize,
@@ -1030,7 +1044,7 @@ fn frame(
     let mut fixed: Vec<f64> = Vec::new();
     // Where studs stand already (along the wall, bottom, top): one stud a place (Q6727).
     let mut taken: Vec<(f64, f64, f64)> = Vec::new();
-    for js in jamb_studs(w, f, jambs, jacks) {
+    for js in jamb_studs(w, f, &heads) {
         let top = js.top.unwrap_or(z1);
         if taken.iter().any(|(x, a, b)| (x - js.s).abs() < f - STUD_EPS * k && *a < top && *b > z0) {
             continue;
@@ -1097,7 +1111,8 @@ fn frame(
                 if h.z0 - z0 > min_cripple {
                     v.push((z0, h.z0 - plate_t.max(f * 0.0)));
                 }
-                let top = h.z1 + if wood { header_depth(r, (h.s1 - h.s0) / upf) * k } else { 0.0 };
+                let depth = w.holes.iter().position(|x| std::ptr::eq(x, h)).and_then(|i| heads.get(i)).map_or(0.0, |hd| hd.depth_in);
+                let top = h.z1 + if wood { depth * k } else { 0.0 };
                 if z1 - top > min_cripple {
                     v.push((top, z1));
                 }
@@ -1243,33 +1258,35 @@ fn frame(
     // Headers over the openings and sills under windows. A wood header bears on its jacks (the
     // rough opening and a jack's width each side), a steel one laps past its kings; neither runs
     // past the wall's ends (Q6727).
-    for (h, o) in w.holes.iter().zip(&ros) {
+    for ((h, o), hd) in w.holes.iter().zip(&ros).zip(&heads) {
         let width_ft = (h.s1 - h.s0) / upf;
         let unit = o.unit.clone().unwrap_or_else(|| "cased opening".into());
         if h.z1 < w.zt - 1e-6 {
-            let (item, depth, bearing) = if wood {
-                let name = header_name(r, width_ft);
-                let plies = r.num("framing.header_plies", 2.0).round().clamp(1.0, 4.0);
-                let bearing = if jacks > 0 { f * jacks as f64 } else { r.num("framing.header_bearing_in", 3.0) * k };
-                (format!("{} header, {} plies", name, plies), header_depth(r, width_ft) * k, bearing)
+            let (item, depth, bearing, hsrc) = if wood {
+                let bearing = if hd.jacks > 0 { f * hd.jacks as f64 } else { r.num("framing.header_bearing_in", 3.0) * k };
+                (hd.item.clone(), hd.depth_in * k, bearing, hd.source.clone())
             } else {
-                (format!("{size} {gauge} track header"), 1.25 * k, r.num("framing.steel_header_bearing_in", 6.0) * k)
+                (
+                    format!("{size} {gauge} track header"),
+                    1.25 * k,
+                    r.num("framing.steel_header_bearing_in", 6.0) * k,
+                    r.source("framing.header_bearing_in"),
+                )
             };
             let (a, b) = ((h.s0 - bearing).max(w.s0), (h.s1 + bearing).min(w.s1));
-            let mut p = base(Piece::new(
-                "framing",
-                "header",
-                item,
-                &w.level,
-                r.source(if wood { "framing.wood_header_by_span" } else { "framing.header_bearing_in" }),
-            ));
+            let mut p = base(Piece::new("framing", "header", item, &w.level, hsrc.clone()));
             p.ty = ty.clone();
             p.size = size.clone();
             p.length_ft = (b - a) / upf;
+            let ro_src = o.basis.as_deref().map_or_else(|| r.source("framing.ro_width_in"), |b| Source::from_doc(SourceKind::Rule, b));
             p = p
                 .computed("opening_ft", num_text(width_ft))
                 .computed("rough_opening_in", num_text(((h.s1 - h.s0) / k * 100.0).round() / 100.0))
-                .with("frames", unit.clone(), r.source("framing.ro_width_in"));
+                .with("rough_opening_head_in", num_text(((h.z1 - w.zf) / k * 100.0).round() / 100.0), ro_src.clone())
+                .with("frames", unit.clone(), ro_src);
+            if wood {
+                p = p.with("plies", num_text(hd.plies), hsrc.clone()).computed("header_from", hd.by);
+            }
             p.blocks.push(w.block(a, b, pl.off, pl.depth, h.z1, (h.z1 + depth).min(w.zt)));
             let hi = batch.push(p);
             for (s, i) in &out {
@@ -1331,12 +1348,14 @@ struct JambStud {
     away: f64,
 }
 
-/// The jamb studs of `w`'s openings (their rough openings), `f` wide: `jacks` under each header
-/// at the opening's sides, `jambs` kings beyond them; one off the wall's end is none.
-fn jamb_studs(w: &Wall, f: f64, jambs: usize, jacks: usize) -> Vec<JambStud> {
+/// The jamb studs of `w`'s openings (their rough openings), `f` wide: each opening's `jacks`
+/// under its header at its sides, its `kings` beyond them (`heads`, one per opening); one off
+/// the wall's end is none.
+fn jamb_studs(w: &Wall, f: f64, heads: &[Head]) -> Vec<JambStud> {
     let mut out = Vec::new();
     let in_wall = |s: f64| s - f / 2.0 >= w.s0 - f * 0.05 && s + f / 2.0 <= w.s1 + f * 0.05;
-    for h in w.holes.iter().take(MAX_PER_WALL) {
+    for (h, hd) in w.holes.iter().zip(heads).take(MAX_PER_WALL) {
+        let (jambs, jacks) = (hd.kings, hd.jacks);
         let headed = h.z1 < w.zt - 1e-6;
         for side in [-1.0f64, 1.0] {
             let edge = if side < 0.0 { h.s0 } else { h.s1 };
@@ -1366,12 +1385,112 @@ fn jamb_counts(r: &Rules, wood: bool) -> (usize, usize) {
     (jambs, jacks)
 }
 
-/// [`rough_openings`] of `w` with the rules' allowances, for studs `f` wide (`jambs` kings and
-/// `jacks` jacks a side).
-fn rough_openings_of(w: &Wall, units: &InWallIndex, r: &Rules, k: f64, f: f64, jambs: usize, jacks: usize) -> Vec<Rough> {
+/// [`rough_openings`] of `w` with the rules' allowances (a door's by its frame: [`door_frame`]),
+/// for studs `f` wide (as many jamb studs a side as the documents or rules give any opening).
+fn rough_openings_of(w: &Wall, units: &InWallIndex, r: &Rules, k: f64, f: f64, wood: bool) -> Vec<Rough> {
     let aw = r.num("framing.ro_width_in", 0.5).clamp(0.0, 12.0) * k;
     let ah = r.num("framing.ro_height_in", 0.5).clamp(0.0, 12.0) * k;
-    rough_openings(w, &units_on(w, units, k), aw, ah, 2.0 * f * (jambs + jacks) as f64)
+    let allow = |x: &AtWall| -> (f64, f64, Option<String>) {
+        if x.what != "door" {
+            return (aw, ah, None);
+        }
+        match door_frame(r, x.frame.as_deref()) {
+            Some((jamb, head, why)) => (2.0 * jamb * k, head * k, Some(why)),
+            None => (aw, ah, None),
+        }
+    };
+    let (jambs, jacks) = jamb_counts(r, wood);
+    let (most_kings, most_jacks) = if wood { r.headers.most_studs() } else { (0, 0) };
+    rough_openings(w, &units_on(w, units, k), &allow, 2.0 * f * (jambs.max(most_kings) + jacks.max(most_jacks)) as f64)
+}
+
+/// A door frame's allowance (Q6741): how far the stud face stands past each leaf edge and the
+/// header over the leaf (inches), and why: the rules' row for the frame its properties name, else
+/// the assumed frame's (`framing.door_frame_assumed`). None: the rules give no door frames.
+fn door_frame(r: &Rules, frame: Option<&str>) -> Option<(f64, f64, String)> {
+    let rows = r.list("framing.door_frames");
+    let matches = |row: &Value, text: &str| {
+        let up = text.to_ascii_uppercase();
+        let tokens: Vec<&str> = up.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.')).filter(|t| !t.is_empty()).collect();
+        row.get("words").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).any(|w| {
+            let w = w.to_ascii_uppercase();
+            if w.contains(' ') { up.contains(&w) } else { tokens.iter().any(|t| *t == w || t.trim_end_matches('.') == w.trim_end_matches('.')) }
+        })
+    };
+    let of = |row: &Value, why: String| -> Option<(f64, f64, String)> {
+        let jamb = row.get("jamb_in").and_then(Value::as_f64).filter(|v| v.is_finite() && (0.0..=6.0).contains(v))?;
+        let head = row.get("head_in").and_then(Value::as_f64).filter(|v| v.is_finite() && (0.0..=12.0).contains(v))?;
+        Some((jamb, head, why))
+    };
+    if let Some(f) = frame
+        && let Some(row) = rows.iter().take(64).find(|row| matches(row, f))
+    {
+        let src = row.get("source").and_then(Value::as_str).unwrap_or("trade practice");
+        return of(row, format!("door frame {f}: {src}"));
+    }
+    let assumed = r.text("framing.door_frame_assumed");
+    let row = rows.iter().take(64).find(|row| !assumed.is_empty() && matches(row, &assumed))?;
+    let src = row.get("source").and_then(Value::as_str).unwrap_or("trade practice");
+    of(row, format!("{} ({assumed}); {src}", r.source_text("framing.door_frame_assumed")))
+}
+
+/// An opening's header and jamb studs (Q6741): what it is bought as, its plies and depth
+/// (inches), the jacks under it and kings beside it a side, where they come from.
+#[derive(Clone, Debug, PartialEq)]
+struct Head {
+    item: String,
+    plies: f64,
+    depth_in: f64,
+    jacks: usize,
+    kings: usize,
+    source: Source,
+    /// `schedule`, `detail` or `rules`.
+    by: &'static str,
+}
+
+/// [`Head`] of the rough opening `o` of `w` (its studs `stud`, `stud_in` deep): the documents'
+/// header for its wall and its rooms (`ctx`: the rooms either side), else the rules' table;
+/// `counts` the rules' (kings, jacks). A steel wall's openings get kings only.
+#[allow(clippy::too_many_arguments)]
+fn head_of(w: &Wall, o: &Rough, r: &Rules, ctx: Option<&Ctx>, wood: bool, stud: &str, stud_in: f64, k: f64, counts: (usize, usize)) -> Head {
+    let (jambs, jacks) = counts;
+    let width_ft = (o.h.s1 - o.h.s0) / (12.0 * k);
+    let rules = || Head {
+        item: format!("{} header, {} plies", header_name(r, width_ft), num_text(r.num("framing.header_plies", 2.0).round().clamp(1.0, 4.0))),
+        plies: r.num("framing.header_plies", 2.0).round().clamp(1.0, 4.0),
+        depth_in: header_depth(r, width_ft),
+        jacks,
+        kings: jambs,
+        source: r.source("framing.wood_header_by_span"),
+        by: "rules",
+    };
+    if !wood {
+        return Head { jacks: 0, ..rules() };
+    }
+    let mid = (o.h.s0 + o.h.s1) / 2.0;
+    let sides = headers::Sides {
+        rooms: ctx
+            .map(|c| {
+                [-1.0, 1.0]
+                    .iter()
+                    .filter_map(|side| c.room_at(&w.level, w.at(mid, side * (w.t / 2.0 + 12.0 * k))))
+                    .map(|rm| (rm.name.trim().to_ascii_uppercase(), rm.guest))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    match headers::pick(&r.headers, stud, stud_in, (o.h.s1 - o.h.s0) / k, o.unit.as_deref(), &sides) {
+        Some(p) => Head {
+            item: p.beam.item(),
+            plies: f64::from(p.beam.plies),
+            depth_in: p.beam.depth_in,
+            jacks: p.jacks.map_or(jacks, |n| n.min(4) as usize),
+            kings: p.kings.map_or(jambs, |n| n.min(4) as usize),
+            source: p.source,
+            by: p.by,
+        },
+        None => rules(),
+    }
 }
 
 /// Where an opening's jamb studs (its king studs, and the jacks under a wood header) stand in a
@@ -1406,11 +1525,15 @@ pub(crate) fn jambs_of(d: &Drawing, sp: &BuildingSpec, walls: &BTreeSet<Handle>)
         .iter()
         .filter_map(|e| {
             let part = super::super::wallgen::made_as(e).filter(|p| matches!(p.as_str(), "door" | "window"))?;
-            Some((super::super::bspec::made_level(e).unwrap_or_default(), unit_of(e, &part)?))
+            let mut u = unit_of(e, &part)?;
+            u.frame = props::read(&e.common.xdata).get("frame").map(Prop::text).map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+            Some((super::super::bspec::made_level(e).unwrap_or_default(), u))
         })
         .take(MAX_WALLS)
         .collect();
     let units = InWallIndex::new(units, upf);
+    // The rooms either side of an opening pick a detail's header (and its jamb studs).
+    let ctx = (!r.headers.details.is_empty()).then(|| Ctx::new(d, sp, false));
     for h in walls.iter().take(MAX_WALLS) {
         let Some(w) = d.entity(*h).and_then(|e| read_wall(e)) else { continue };
         let Some(asm) =
@@ -1421,10 +1544,12 @@ pub(crate) fn jambs_of(d: &Drawing, sp: &BuildingSpec, walls: &BTreeSet<Handle>)
         let Some(layer) = asm.layers.iter().take(cadaddy_walk3d::MAX_ASSEMBLY_LAYERS).find(|l| l.category == "framing") else { continue };
         let wood = is_wood(&r, &layer.material);
         let f = if wood { r.num("framing.wood_thickness_in", 1.5) } else { r.num("framing.steel_flange_in", 1.25) } * k;
-        let (jambs, jacks) = jamb_counts(&r, wood);
-        let ros = rough_openings_of(&w, &units, &r, k, f, jambs, jacks);
-        let w = Wall { holes: ros.into_iter().map(|o| o.h).collect(), ..w };
-        let list: Vec<Jamb> = jamb_studs(&w, f, jambs, jacks)
+        let counts = jamb_counts(&r, wood);
+        let ros = rough_openings_of(&w, &units, &r, k, f, wood);
+        let stud = wood_name(&layer.material).unwrap_or_else(|| lumber(layer_depth(layer).max(1.5)));
+        let w = Wall { holes: ros.iter().map(|o| o.h).collect(), ..w };
+        let heads: Vec<Head> = ros.iter().map(|o| head_of(&w, o, &r, ctx.as_ref(), wood, &stud, layer_depth(layer).max(1.5), k, counts)).collect();
+        let list: Vec<Jamb> = jamb_studs(&w, f, &heads)
             .into_iter()
             .map(|js| Jamb { o: w.o, u: w.u, s0: js.s - f / 2.0, s1: js.s + f / 2.0, z0: w.zf, z1: js.top.unwrap_or(w.zt), away: js.away })
             .filter(|j| j.s1 - j.s0 > 1e-9 && j.s0.is_finite() && j.s1.is_finite())
@@ -2154,7 +2279,7 @@ mod tests {
                 }
             }
         }
-        ("L1".into(), InWall { what: what.into(), pts, lo: Vec3::new(s.0, n.0, z.0), hi: Vec3::new(s.1, n.1, z.1), line: None })
+        ("L1".into(), InWall { what: what.into(), pts, lo: Vec3::new(s.0, n.0, z.0), hi: Vec3::new(s.1, n.1, z.1), line: None, frame: None })
     }
 
     fn lay_with(w: &Wall, asm: Assembly, r: &Rules, things: Vec<(String, InWall)>) -> (Vec<Piece>, Batch) {
@@ -2531,6 +2656,7 @@ mod tests {
             outline: vec![Vec2::new(0.0, y0), Vec2::new(240.0, y0), Vec2::new(240.0, y1), Vec2::new(0.0, y1)],
             z: 0.0,
             handle: Handle(0x50),
+            guest: false,
         };
         let wt = cadaddy_walk3d::WallType {
             name: "P9".into(),
@@ -2682,6 +2808,11 @@ mod tests {
 
     /// Only the framing of `w`, with things set in it and the doors and windows standing in it.
     fn frame_with(w: &Wall, asm: Assembly, things: Vec<(String, InWall)>, units: Vec<(String, InWall)>) -> Vec<Piece> {
+        frame_in(w, asm, things, units, &Rules::default(), Vec::new())
+    }
+
+    /// [`frame_with`] by the rules `r`, with rooms about the wall.
+    fn frame_in(w: &Wall, asm: Assembly, things: Vec<(String, InWall)>, units: Vec<(String, InWall)>, r: &Rules, rooms: Vec<RoomEl>) -> Vec<Piece> {
         let wt = cadaddy_walk3d::WallType {
             name: "P9".into(),
             height_ft: None,
@@ -2689,24 +2820,10 @@ mod tests {
             from: cadaddy_walk3d::WallFrom::Pairs,
             assembly: Some(asm.clone()),
         };
-        let ctx =
-            Ctx { upf: 12.0, rooms: Vec::new(), devices: Vec::new(), in_wall: InWallIndex::new(things, 12.0), units: InWallIndex::new(units, 12.0) };
+        let ctx = Ctx { upf: 12.0, rooms, devices: Vec::new(), in_wall: InWallIndex::new(things, 12.0), units: InWallIndex::new(units, 12.0) };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";
-        lay_wall(
-            w,
-            &wt,
-            &asm,
-            &Rules::default(),
-            &ctx,
-            1.0,
-            &mut batch,
-            &only,
-            [EndJoin::default(); 2],
-            [true, true],
-            true,
-            cladding::Run::default(),
-        );
+        lay_wall(w, &wt, &asm, r, &ctx, 1.0, &mut batch, &only, [EndJoin::default(); 2], [true, true], true, cladding::Run::default());
         batch.pieces
     }
 
@@ -2766,31 +2883,31 @@ mod tests {
         let headers: Vec<(f64, f64, &Piece)> =
             p.iter().filter(|x| x.kind == "header").filter_map(|x| x.blocks.first().map(|b| (b.a.x.min(b.b.x), b.a.x.max(b.b.x), x))).collect();
         assert_eq!(headers.len(), 2, "{:?}", headers.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>());
-        // Each over its door: the frame, 1/4" each side, and a jack each side (1 1/2"); the one
-        // at the wall's end stops there.
+        // Each over its door: the door, 1 1/8" each side (its hollow metal frame, Q6741), and a
+        // jack each side (1 1/2"); the one at the wall's end stops there.
         let (a, b, h) = headers[0];
-        assert!((a - 126.25).abs() < 1e-6 && (b - 165.75).abs() < 1e-6, "{a} {b}");
-        assert!((h.length_ft * 12.0 - 39.5).abs() < 1e-6);
+        assert!((a - 125.375).abs() < 1e-6 && (b - 166.625).abs() < 1e-6, "{a} {b}");
+        assert!((h.length_ft * 12.0 - 41.25).abs() < 1e-6);
         assert_eq!(prop(h, "frames"), Some("door"));
-        assert_eq!(prop(h, "rough_opening_in"), Some("36.5"));
+        assert_eq!(prop(h, "rough_opening_in"), Some("38.25"));
         let (a, b, _) = headers[1];
-        assert!((a - 177.25).abs() < 1e-6 && (b - 216.0).abs() < 1e-6, "{a} {b}");
+        assert!((a - 176.375).abs() < 1e-6 && (b - 216.0).abs() < 1e-6, "{a} {b}");
         // Jacks at the rough openings' sides, kings beyond them; none off the wall's end.
         let at = |r: &str| -> Vec<f64> {
             let mut v: Vec<f64> = studs(&p).into_iter().filter(|s| prop(s.4, "role") == Some(r)).map(|s| (s.0 + s.1) / 2.0).collect();
             v.sort_by(f64::total_cmp);
             v
         };
-        assert_eq!(at("jack"), vec![127.0, 165.0, 178.0]);
-        assert_eq!(at("king"), vec![125.5, 166.5, 176.5]);
+        assert_eq!(at("jack"), vec![126.125, 165.875, 177.125]);
+        assert_eq!(at("king"), vec![124.625, 167.375, 175.625]);
         // The gap beside the doors is framed as wall: the 16" layout runs on outside the rough
         // openings, one stud a place.
         assert!(doubled(&p).is_empty(), "{:?}", doubled(&p));
-        let bays = wide_bays(&p, &w, 40.0, &[(127.75, 164.25), (178.75, 215.25)], 16.6);
+        let bays = wide_bays(&p, &w, 40.0, &[(126.875, 165.125), (177.875, 216.0)], 16.6);
         assert!(bays.is_empty(), "{bays:?}");
         // The bottom plate stops only at the rough openings.
         let bottom: f64 = p.iter().filter(|x| x.kind == "plate" && prop(x, "role") == Some("bottom")).map(|x| x.length_ft * 12.0).sum();
-        assert!((bottom - (216.0 - 36.5 - 36.5)).abs() < 1e-6, "{bottom}");
+        assert!((bottom - (216.0 - 38.25 - 38.125)).abs() < 1e-6, "{bottom}");
     }
 
     #[test]
@@ -2801,8 +2918,8 @@ mod tests {
         let p = frame_with(&w, wood_2x6(), Vec::new(), vec![unit("door", (90.0, 126.0), (-4.0, 4.0), (0.0, 84.0))]);
         let headers: Vec<(f64, f64)> =
             p.iter().filter(|x| x.kind == "header").filter_map(|x| x.blocks.first()).map(|b| (b.a.x.min(b.b.x), b.a.x.max(b.b.x))).collect();
-        assert_eq!(headers, vec![(88.25, 127.75)]);
-        assert!(wide_bays(&p, &w, 40.0, &[(89.75, 126.25)], 16.6).is_empty());
+        assert_eq!(headers, vec![(87.375, 128.625)]);
+        assert!(wide_bays(&p, &w, 40.0, &[(88.875, 127.125)], 16.6).is_empty());
         // A wall opening with no door or window in it (a cased opening) is framed as built.
         let w = Wall { t: 6.5, ..wall(16.0, vec![Hole { s0: 60.0, s1: 96.0, z0: 0.0, z1: 84.0 }]) };
         let p = frame_with(&w, wood_2x6(), Vec::new(), Vec::new());
@@ -2829,7 +2946,7 @@ mod tests {
         let p = frame_with(&w, wood_2x6(), Vec::new(), vec![behind]);
         let headers: Vec<(f64, f64)> =
             p.iter().filter(|x| x.kind == "header").filter_map(|x| x.blocks.first()).map(|b| (b.a.x.min(b.b.x), b.a.x.max(b.b.x))).collect();
-        assert_eq!(headers, vec![(38.25, 77.75)]);
+        assert_eq!(headers, vec![(37.375, 78.625)]);
     }
 
     #[test]
@@ -2853,5 +2970,98 @@ mod tests {
         // The same with the window as the wall's opening only (no window element): still once.
         let p = frame_with(&w, wood_2x6(), vec![sleeve], Vec::new());
         assert!(doubled(&p).is_empty(), "{:?}", doubled(&p));
+    }
+
+    #[test]
+    fn headers_and_jacks_follow_the_schedule_column_and_the_room_detail_and_a_door_frame_fits() {
+        // Q6741: a 20' 2x6 wall with a 3'-0" x 7'-0" door (frame 60"-96", no frame named: the
+        // usual hollow metal frame) and a 5' window (sill 3', head 7'); the structural sheet's
+        // header schedule (2x4 and 2x6 stud wall columns) and its guest room opening detail
+        // ((3) 2X6 HEADER, (2) jacks and (2) full-height studs a side, 6'-1" max).
+        let w = Wall { t: 6.5, ..wall(20.0, Vec::new()) };
+        let units = || vec![unit("door", (60.0, 96.0), (-4.0, 4.0), (0.0, 84.0)), unit("window", (150.0, 210.0), (-4.0, 4.0), (36.0, 84.0))];
+        let room = |name: &str, y0: f64, y1: f64, guest: bool| RoomEl {
+            level: "L1".into(),
+            name: name.into(),
+            number: String::new(),
+            finish: String::new(),
+            outline: vec![Vec2::new(-10.0, y0), Vec2::new(250.0, y0), Vec2::new(250.0, y1), Vec2::new(-10.0, y1)],
+            z: 0.0,
+            handle: Handle(0x51),
+            guest,
+        };
+        let headers = |p: &[Piece]| -> Vec<(String, f64, f64, f64, f64, Option<String>)> {
+            let mut v: Vec<_> = p
+                .iter()
+                .filter(|x| x.kind == "header")
+                .filter_map(|x| {
+                    x.blocks
+                        .first()
+                        .map(|b| (x.item.clone(), b.a.x.min(b.b.x), b.a.x.max(b.b.x), b.z0, b.z1, prop(x, "header_from").map(str::to_string)))
+                })
+                .collect();
+            v.sort_by(|a, b| a.1.total_cmp(&b.1));
+            v
+        };
+        let at = |p: &[Piece], role: &str| -> Vec<(f64, f64)> {
+            let mut v: Vec<(f64, f64)> = studs(p).into_iter().filter(|s| prop(s.4, "role") == Some(role)).map(|s| ((s.0 + s.1) / 2.0, s.3)).collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            v
+        };
+        // The documents given, an office each side: the schedule's 2x6 column, three plies.
+        let r = Rules { headers: headers::tests::sample_docs(), ..Rules::default() };
+        let offices = vec![room("OFFICE", 3.25, 120.0, false), room("CORRIDOR", -120.0, -3.25, false)];
+        let p = frame_in(&w, wood_2x6(), Vec::new(), units(), &r, offices);
+        let h = headers(&p);
+        assert_eq!(h.len(), 2, "{h:?}");
+        // The door: rough opening 36" + 2 1/4" centred on it (57.875-98.125), its head the leaf's
+        // 84" + the frame's 2" head; the 4'-0" row: 3-2x8 on two jacks a side.
+        let (item, a, b, z0, z1, from) = &h[0];
+        assert_eq!((item.as_str(), from.as_deref()), ("2x8 header, 3 plies", Some("schedule")));
+        assert!((a - (58.875 - 3.0)).abs() < 1e-6 && (b - (97.125 + 3.0)).abs() < 1e-6, "{a} {b}");
+        assert!((z0 - 86.0).abs() < 1e-6 && (z1 - 93.25).abs() < 1e-6, "{z0} {z1}");
+        let door = p.iter().find(|x| x.kind == "header" && prop(x, "frames") == Some("door")).unwrap();
+        assert_eq!(prop(door, "rough_opening_in"), Some("38.25"));
+        assert_eq!(prop(door, "rough_opening_head_in"), Some("86"));
+        assert_eq!(prop(door, "plies"), Some("3"));
+        assert!(door.source.doc.as_deref().unwrap().contains("2x6 stud wall, span 4'-0\""), "{:?}", door.source);
+        // The window (rough opening 60.5"): the 6'-0" row, 3-2x10.
+        let (item, _, _, z0, _, _) = &h[1];
+        assert_eq!(item, "2x10 header, 3 plies");
+        assert!((z0 - 84.5).abs() < 1e-6);
+        // Two jacks a side of each, cut to the header's bottom; a king beyond them.
+        let jacks = at(&p, "jack");
+        assert_eq!(jacks.iter().filter(|j| j.0 < 120.0).map(|j| j.0).collect::<Vec<_>>(), vec![56.625, 58.125, 97.875, 99.375]);
+        assert!(jacks.iter().filter(|j| j.0 < 120.0).all(|j| (j.1 - 86.0).abs() < 1e-6), "{jacks:?}");
+        assert_eq!(jacks.len(), 8);
+        assert_eq!(at(&p, "king").len(), 4);
+        // The cripples over the door stand on the header (86 + 7 1/4).
+        assert!(studs(&p).iter().filter(|s| prop(s.4, "role") == Some("cripple") && s.0 > 60.0 && s.1 < 96.0).all(|s| (s.2 - 93.25).abs() < 1e-6));
+        // A guest room on one side: the detail's (3) 2x6 over the window (up to 6'-1", its
+        // callouts name a through-wall unit's opening), two jacks and two kings a side; the door
+        // keeps the schedule's.
+        let guest = vec![room("", 3.25, 120.0, true), room("CORRIDOR", -120.0, -3.25, false)];
+        let p = frame_in(&w, wood_2x6(), Vec::new(), units(), &r, guest);
+        let h = headers(&p);
+        assert_eq!((h[0].0.as_str(), h[0].5.as_deref()), ("2x8 header, 3 plies", Some("schedule")), "{h:?}");
+        assert_eq!((h[1].0.as_str(), h[1].5.as_deref()), ("2x6 header, 3 plies", Some("detail")), "{h:?}");
+        assert!((h[1].4 - h[1].3 - 5.5).abs() < 1e-6);
+        assert_eq!(at(&p, "king").len(), 6);
+        let det = p.iter().find(|x| x.kind == "header" && prop(x, "frames") == Some("window")).unwrap();
+        assert!(det.source.doc.as_deref().unwrap().contains("TYPICAL OPENING @ GUESTROOM DETAIL"));
+        // No documents: the rules' table (two plies), the door still framed for its frame.
+        let p = frame_in(&w, wood_2x6(), Vec::new(), units(), &Rules::default(), Vec::new());
+        let h = headers(&p);
+        assert_eq!((h[0].0.as_str(), h[0].5.as_deref()), ("2x8 header, 2 plies", Some("rules")));
+        assert!((h[0].3 - 86.0).abs() < 1e-6, "every door frame fits under its header: {h:?}");
+        assert_eq!(at(&p, "jack").len(), 4);
+        // A door whose frame is named wood: the wood frame's allowance.
+        let mut wd = units();
+        if let Some(d) = wd.first_mut() {
+            d.1.frame = Some("WD".into());
+        }
+        let p = frame_in(&w, wood_2x6(), Vec::new(), wd, &Rules::default(), Vec::new());
+        let door = p.iter().find(|x| x.kind == "header" && prop(x, "frames") == Some("door")).unwrap();
+        assert_eq!((prop(door, "rough_opening_in"), prop(door, "rough_opening_head_in")), (Some("38"), Some("85.5")));
     }
 }

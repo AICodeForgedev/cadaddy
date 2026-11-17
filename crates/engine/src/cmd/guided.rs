@@ -6533,7 +6533,7 @@ fn stated_keys(text: &str) -> Option<u32> {
 /// Whether a room's name names a guest room or dwelling unit (a key): a sleeping room's type
 /// ([`sleeping_room`]: QUEEN, KING, SUITE, UNIT…), GUEST only as GUEST ROOM or GUEST SUITE (a
 /// GUEST LAUNDRY is none), in a name of a few words (a note naming guest rooms is none).
-fn guest_room_name(name: &str) -> bool {
+pub(crate) fn guest_room_name(name: &str) -> bool {
     if name.split_whitespace().count() > MAX_ROOM_NAME_WORDS {
         return false;
     }
@@ -10603,6 +10603,10 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         progress_line(&format!("  trade documents: {line} ({:.1} s)", t_docs.elapsed().as_secs_f64()));
         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     }
+    // The opening headers the structural sheets give (Q6741): the header schedule's column per
+    // stud wall and the typical opening details naming a header for a kind of room. Read every
+    // run (a resumed job's spec may predate the reader).
+    header_documents_step(s, job)?;
     // Whose work each element is (Q6167): the notes, specifications and submittals read for who
     // furnishes and installs what another trade may own, the fire alarm devices given their kinds
     // by the legends. Before the build: its pieces leave out a box that isn't ours.
@@ -31923,6 +31927,50 @@ fn mount_notes(job: &GuidedJob) -> Vec<cadaddy_walk3d::MountNote> {
         }
     }
     out
+}
+
+/// The structural sheets' header schedule and opening details (Q6741), read off the set's
+/// structural sheets that aren't plans (their typical details and schedules) and kept in the
+/// spec's trades (`trades.headers`) for the framing layout.
+fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
+    let t = web_time::Instant::now();
+    let r = super::tradeatoms::Rules::default();
+    let mut docs = super::tradeatoms::headers::Docs::default();
+    let mut read = 0usize;
+    for disc in cadaddy_mepfix::wordrules::words("sheets.header_disciplines") {
+        for (number, d) in non_plan_pages(job, disc) {
+            read += 1;
+            let texts = cadaddy_mepfix::sheet_facts::texts(&d);
+            if docs.schedule.is_none() {
+                docs.schedule = super::tradeatoms::headers::read_schedule(&texts, &number, &r);
+            }
+            docs.details.extend(super::tradeatoms::headers::read_details(&texts, &number, &r, &guest_room_name));
+        }
+    }
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    let rows: usize = docs.schedule.iter().flat_map(|x| &x.columns).map(|c| c.rows.len()).sum();
+    progress_line(&format!(
+        "  opening headers from the structural sheets ({read} read): {}; {} detail(s) naming a header{} ({:.1} s)",
+        docs.schedule.as_ref().map_or_else(
+            || "no header schedule".to_string(),
+            |x| format!(
+                "{} ({} column(s): {}; {rows} rows)",
+                x.source,
+                x.columns.len(),
+                x.columns.iter().map(|c| c.wall.clone().unwrap_or_else(|| "every wall".into())).collect::<Vec<_>>().join(", ")
+            )
+        ),
+        docs.details.len(),
+        if docs.details.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", docs.details.iter().map(|d| format!("{} ({})", d.source, d.beam.text)).collect::<Vec<_>>().join("; "))
+        },
+        t.elapsed().as_secs_f64()
+    ));
+    docs.store(&mut sp);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(())
 }
 
 /// The designations on the set's electrical sheets that aren't plans (a legend on the one-line
