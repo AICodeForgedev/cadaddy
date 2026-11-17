@@ -1781,8 +1781,8 @@ mod tests {
         let p = "2.3 PREPARATORY COATS\n  A. Interior Primer: latex primer for the substrate indicated.\n\
 2.4 FINISH COATS\n  A.   Steel Doors and Rails (Sample Enamel). Shall receive one coat metal primer and\n       two coats of enamel.\n\
        1. Maker One - Product 10.\n  B.   Gypsum Board Ceilings (Sample Flat). All ceilings:\n       Two (2) coats: sample flat.\n\
-  C. Gypsum Board Walls (Sample Eggshell) at baths. All areas to receive two (2) coats as follows:\n     1. Maker One - Product 20.\n\
-  D. Gypsum Board Walls (Sample Eggshell) at an accent wall. All areas to receive three (3) coats.\n\
+  C. Gypsum Board Walls (Sample Satin) in wet rooms. Every face to receive two (2) coats as follows:\n     1. Maker One - Product 20.\n\
+  D. Gypsum Board Walls (Sample Satin) in feature rooms. Every face to receive three (3) coats.\n\
   E.   Concrete Masonry Units (Sample Block Filler). One coat block filler and 2 coats of latex.\nPART 3 - EXECUTION\n  A. Examine the substrates: two coats of nothing.";
         let f = facts(p, "Sample Interior Painting");
         let sys: Vec<(&str, f64, &str)> =
@@ -1792,7 +1792,7 @@ mod tests {
         assert!(get("metal").is_some_and(|s| s.1 == 3.0 && s.2.starts_with("Steel Doors")), "{sys:?}");
         assert!(get("gypsum board ceilings").is_some_and(|s| s.1 == 3.0 && s.2.starts_with("Gypsum Board Ceilings")), "{sys:?}");
         // The first walls paragraph gives the walls' system.
-        assert!(get("gypsum board walls").is_some_and(|s| s.1 == 3.0 && s.2.contains("at baths")), "{sys:?}");
+        assert!(get("gypsum board walls").is_some_and(|s| s.1 == 3.0 && s.2.contains("in wet rooms")), "{sys:?}");
         assert!(get("masonry").is_some_and(|s| s.1 == 3.0), "{sys:?}");
         // A text with no lettered schedule gives none.
         let f = facts("Interior Primer: latex\nWalls receive two (2) coats of latex", "Sample Interior Painting");
