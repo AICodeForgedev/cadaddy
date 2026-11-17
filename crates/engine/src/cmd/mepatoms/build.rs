@@ -1131,6 +1131,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         .get_key_value(rl.underground_raceway.as_str())
         .map(|(k, _)| (k.clone(), Source::from_doc(SourceKind::Default, &rl.underground_raceway_source)));
     let ve_feeders = super::super::valueeng::approved_feeders(d);
+    // The feeders that are branch circuits of their panel (Q6749): their pieces carry the circuit.
+    let branch_feeders = super::super::branchfeed::labels(sp);
     let mut paths: BTreeMap<GroupKey, (Method, Vec<Path3>)> = BTreeMap::new();
     let mut cable_circuits: BTreeSet<String> = BTreeSet::new();
     // The buried runs seen so far by their route: the next identical one is another conduit.
@@ -1284,6 +1286,10 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         let panel = match feeder.and_then(|fi| sp.mep.feeders.get(fi)) {
             Some(f) => f.from.clone(),
             None => panel,
+        };
+        let circuit = match feeder.and_then(|fi| branch_feeders.get(&fi)) {
+            Some(b) => b.label.clone(),
+            None => circuit,
         };
         let key = GroupKey { system: r.system.clone(), level: level.name.clone(), circuit_tag: ctag, cable, buried, steel, copy };
         let devices: Vec<Handle> = pathway
