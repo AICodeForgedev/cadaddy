@@ -9192,16 +9192,59 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // its tag (recorded on the model's fixtures once they are in it).
     let mut fixture_fits: Vec<super::fixturefit::Fit> = Vec::new();
     if let Some(sch) = &schedule {
-        let fixtures = plumbing_fixtures(s.doc()?, job, sch);
-        progress_line(&format!("  plumbing fixture schedule: {} tags; fixtures the plumbing plans tag: {}", sch.rows.len(), fixtures.len()));
+        let (fixtures, left) = plumbing_fixtures_in(s.doc()?, job, sch, &sheet_views);
+        progress_line(&format!(
+            "  plumbing fixture schedule: {} tags; fixtures the plumbing plans tag: {}; tags that are no fixture (in a riser, isometric, schedule or detail view; a keynote's marker): {}",
+            sch.rows.len(),
+            fixtures.len(),
+            left.len()
+        ));
         fixtures_read = format!("{fixtures_read}; the plumbing plans ({} sheets) tag {} of them", plumbing_sheets(job).len(), fixtures.len());
         for f in &fixtures {
             fate(job, &f.handle, MarkFate::object("plumbing fixture", &format!("a tag the plumbing fixture schedule lists ({})", f.tag)));
+        }
+        for (handle, why) in &left {
+            fate(job, handle, MarkFate::not_object(why));
+        }
+        // A mark the plumbing schedule lists, lettered on a plumbing plan (or the very text a
+        // fixture was read from), is the plumbing fixture's: never another trade's device read off
+        // a legend's letters (a floor sink's FS is no fire alarm flow switch, Q6705). Equipment, and
+        // a row with an electrical connection, keep their own device.
+        let fixture_handles: BTreeSet<String> = fixtures.iter().map(|f| f.handle.to_ascii_uppercase()).collect();
+        let plain_rows: BTreeSet<&str> = sch.rows.iter().filter(|r| r.electrical.is_empty()).map(|r| r.tag.trim()).collect();
+        let on_plumbing = plumbing_sheets(job);
+        let others_mark = |dv: &super::readers::ReadDevice| {
+            !dv.kind.starts_with("plumbing")
+                && !dv.kind.contains("equipment")
+                && (fixture_handles.contains(&dv.handle.to_ascii_uppercase())
+                    || (plain_rows.contains(dv.tag.trim()) && on_plumbing.contains(&sheet_key(&dv.sheet))))
+        };
+        let taken: Vec<(String, String, String)> =
+            all_devices.iter().filter(|dv| others_mark(dv)).map(|dv| (dv.handle.clone(), dv.tag.clone(), dv.kind.clone())).collect();
+        if !taken.is_empty() {
+            all_devices.retain(|dv| !others_mark(dv));
+            job.devices.retain(|dv| !others_mark(dv));
+            for (handle, tag, kind) in &taken {
+                fate(
+                    job,
+                    handle,
+                    MarkFate::not_object(&format!(
+                        "{tag} is a mark of the plumbing fixture schedule, on a plumbing plan: a plumbing fixture, not a {kind}"
+                    )),
+                );
+            }
+            progress_line(&format!("  marks of the plumbing fixture schedule read as other trades' devices, left to the plumbing: {}", taken.len()));
         }
         all_devices.extend(fixtures);
     }
     if schedule.is_none() {
         progress_line(&format!("  plumbing fixture schedule: none found on {schedule_pages} pages looked at"));
+        // A sheet titled for it that prints it as a picture: asked at the agent checkpoint.
+        let asked = picture_plumbing_schedules(job);
+        if !asked.is_empty() {
+            progress_line(&format!("  plumbing fixture schedule printed as a picture, asked to be read off it: {asked:?}"));
+            fixtures_read = format!("{fixtures_read}; printed as a picture on {}: asked", asked.join(", "));
+        }
     }
     if schedule.is_some() || !plumbing_sheets(job).is_empty() {
         let stacks = plumbing_stacks(s.doc()?, job);
@@ -9715,6 +9758,31 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                         ));
                     }
                     fixture_fits = rep.fits;
+                    // A bare number with no fixture drawn beside it, where its level's plans draw
+                    // them, is a note's number (Q6705).
+                    let notes = numbered_marks_off_fixtures(&out, &fixture_fits, rules.reach_ft);
+                    if !notes.is_empty() {
+                        let gone: BTreeSet<usize> = notes.iter().map(|(i, _)| *i).collect();
+                        for (i, why) in &notes {
+                            if let Some(dv) = out.get(*i) {
+                                let handle = dv.handle.clone();
+                                fate(job, &handle, MarkFate::not_object(why));
+                            }
+                        }
+                        progress_line(&format!(
+                            "  bare numbers with no fixture drawn beside them (notes' numbers, not fixture tags): {} left out",
+                            gone.len()
+                        ));
+                        let gone_at: Vec<(String, [f64; 2])> =
+                            gone.iter().filter_map(|i| out.get(*i)).map(|dv| (dv.handle.to_ascii_uppercase(), dv.at)).collect();
+                        fixture_fits.retain(|f| !gone_at.iter().any(|(h, at)| f.handle.eq_ignore_ascii_case(h) && f.at == *at));
+                        let mut k = 0usize;
+                        out.retain(|_| {
+                            let keep = !gone.contains(&k);
+                            k += 1;
+                            keep
+                        });
+                    }
                     // A receptacle read inside a drawn tub or shower is one of the fixture's own
                     // marks (its drain) that a circuit label printed over the fixture named: no
                     // receptacle symbol is drawn inside a tub (NEC 406.9(C)).
@@ -19708,7 +19776,9 @@ fn copy_room_fixtures(
     // The rooms each room stacks with on the other floors (rules data's order: below, then above).
     let stacking = room_stacking(&rooms, upf, &fill.stack_on);
     for words in &types {
-        let of_type: Vec<usize> = (0..rooms.len()).filter(|i| rooms.get(*i).is_some_and(|r| type_words(&r.0, None) == *words)).collect();
+        // A refrigerated room takes no fixture set (Q6705): it is no room of the type here.
+        let of_type: Vec<usize> =
+            (0..rooms.len()).filter(|i| rooms.get(*i).is_some_and(|r| type_words(&r.0, None) == *words && !no_fixture_room(&r.0))).collect();
         // A type no plan letters a fixture in, on any floor (a stair, a corridor): nothing to lay.
         if of_type.iter().all(|i| in_room.get(*i).is_none_or(Vec::is_empty)) {
             continue;
@@ -19881,6 +19951,17 @@ fn copy_room_fixtures(
         }
     }
     (out, report)
+}
+
+/// Whether a room's name says no plumbing fixture is set in it (`rooms.no_fixture_rooms`: a
+/// walk-in cooler or freezer), unless it names a fixture as well (a fixture family's word,
+/// [`super::fixturefit::rules`]: a WALK-IN SHOWER unit is a bath's).
+fn no_fixture_room(name: &str) -> bool {
+    let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let padded = format!(" {} ", words.join(" ").to_ascii_uppercase());
+    let has = |p: &str| padded.contains(&format!(" {} ", p.trim().to_ascii_uppercase()));
+    cadaddy_mepfix::wordrules::words("rooms.no_fixture_rooms").iter().any(|p| has(p))
+        && !super::fixturefit::rules().families.iter().flat_map(|f| f.words.iter()).any(|w| has(w))
 }
 
 /// The plumbing fixtures already in each room, for [`copy_room_fixtures`]: each fixture is the
@@ -31083,13 +31164,25 @@ fn plumbing_sheets(job: &GuidedJob) -> BTreeSet<String> {
 /// plumbing plan, else under a plumbing fixture schedule's title on any other trade's sheet
 /// (`schedules.plumbing_fixture_titles`: an architectural sheet's schedules, a combined schedules
 /// sheet, a plumbing sheet classify gave another trade's number), loaded or read again from its
-/// file. With the page it is on, its sheet and how many pages were looked at.
+/// file. A sheet whose own title names a plumbing fixture schedule is read whole as one, whatever
+/// its table's header (Q6705). A schedule an agent read off a sheet's picture (a schedule printed
+/// as an image: [`picture_plumbing_schedules`]) is taken first. With the page it is on, its sheet
+/// and how many pages were looked at.
 fn find_plumbing_schedule(
     d: &cadaddy_doc::Drawing,
     job: &GuidedJob,
 ) -> (Option<(cadaddy_mepfix::fixture_schedule::FixtureSchedule, cadaddy_doc::Drawing, String)>, usize) {
     use cadaddy_mepfix::fixture_schedule as fsch;
+    if let Some((s, sheet)) = super::strokesheets::answered_plumbing(job) {
+        return (Some((s, cadaddy_doc::Drawing::default(), sheet)), 0);
+    }
     let plumbing = plumbing_sheets(job);
+    let titled = plumbing_schedule_sheets(job);
+    // A page read as the set's lettering gives it; on a sheet titled for the schedule, read whole
+    // as a titled schedule's.
+    let read_page = |name: &str, page: &cadaddy_doc::Drawing| {
+        fsch::read(page).or_else(|| if titled.contains(&sheet_key(name)) { fsch::read_titled(page) } else { None })
+    };
     let mut looked = 0usize;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     // The plumbing sheets that aren't plans: the plumbing trade's, then the ones titled as
@@ -31101,7 +31194,7 @@ fn find_plumbing_schedule(
     for (name, page) in pages {
         looked += 1;
         seen.insert(sheet_key(&name));
-        if let Some(s) = fsch::read(&page) {
+        if let Some(s) = read_page(&name, &page) {
             return (Some((s, page, name)), looked);
         }
     }
@@ -31110,13 +31203,13 @@ fn find_plumbing_schedule(
     let mut loaded = |r: &&super::printmep::SheetRef| r.view.is_none() && seen.insert(sheet_key(&r.number));
     for r in refs
         .iter()
-        .filter(|r| r.discipline.eq_ignore_ascii_case("P") || plumbing.contains(&sheet_key(&r.number)))
+        .filter(|r| r.discipline.eq_ignore_ascii_case("P") || plumbing.contains(&sheet_key(&r.number)) || titled.contains(&sheet_key(&r.number)))
         .filter(|r| loaded(r))
         .take(MAX_LEGEND_SHEETS)
     {
         looked += 1;
         let sd = super::printmep::sheet_drawing(d, r);
-        if let Some(s) = fsch::read(&sd) {
+        if let Some(s) = read_page(&r.number, &sd) {
             return (Some((s, sd, r.number.clone())), looked);
         }
     }
@@ -31152,16 +31245,53 @@ fn find_plumbing_schedule(
         let key = sheet_key(number);
         !held.contains(&key)
             && !seen.contains(&key)
-            && !kind.contains("plan")
+            && (!kind.contains("plan") || fsch::is_plumbing_title(title))
             && (kind == "schedule" || title.to_ascii_uppercase().contains("SCHEDULE") || fsch::is_plumbing_title(title))
     });
     for (name, page) in others {
         looked += 1;
-        if let Some(s) = fsch::read_under_title(&page) {
+        let found = fsch::read_under_title(&page).or_else(|| if titled.contains(&sheet_key(&name)) { fsch::read_titled(&page) } else { None });
+        if let Some(s) = found {
             return (Some((s, page, name)), looked);
         }
     }
     (None, looked)
+}
+
+/// The set's sheets whose own title (as classify read it) names a plumbing fixture schedule
+/// ([`cadaddy_mepfix::fixture_schedule::is_plumbing_title`]): their numbers, as [`sheet_key`]
+/// gives them.
+fn plumbing_schedule_sheets(job: &GuidedJob) -> BTreeSet<String> {
+    job.sheets
+        .as_ref()
+        .and_then(|v| v.get("sheets"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|c| c.get("title").and_then(Value::as_str).is_some_and(cadaddy_mepfix::fixture_schedule::is_plumbing_title))
+        .filter_map(|c| c.get("number").and_then(Value::as_str).map(sheet_key))
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+/// No plumbing fixture schedule read off the set while a sheet is titled for one: each such sheet
+/// where a raster image covers a good part of it (a schedule printed as a picture: no text to
+/// read, [`raster_sheets`]) is asked at the agent checkpoint to be read off its picture
+/// ([`super::strokesheets::ask_picture_table`]); the answer is the schedule the next build takes
+/// ([`find_plumbing_schedule`]). The sheets asked for.
+fn picture_plumbing_schedules(job: &mut GuidedJob) -> Vec<String> {
+    let titled = plumbing_schedule_sheets(job);
+    if titled.is_empty() {
+        return Vec::new();
+    }
+    let numbers: Vec<&str> = titled.iter().map(String::as_str).collect();
+    let rasters = raster_sheets(job, &numbers);
+    let mut asked = Vec::new();
+    for (number, share) in rasters {
+        super::strokesheets::ask_picture_table(job, &number, "plumbing fixture schedule", share);
+        asked.push(number);
+    }
+    asked
 }
 
 /// The set's plumbing fixture schedule (as [`find_plumbing_schedule`] finds it), its sheet and the
@@ -31215,14 +31345,31 @@ const MAX_NUMBERED_BUBBLE_CHECKS: usize = 400;
 /// Rooms listed by name in a report where nothing furnishes them, at most.
 const MAX_ALONE_LISTED: usize = 20;
 
-/// The plumbing fixtures the plumbing plans tag: each tag the schedule lists, lettered on a
-/// plumbing sheet, as a device of kind `plumbing fixture` where it is printed. Not the sheet's own
-/// number in its title block (P-2 is a sheet and a lavatory), nor lettering larger than a tag's.
+/// [`plumbing_fixtures_in`] with the sheets' views read afresh: the fixtures only.
+#[cfg(test)]
 fn plumbing_fixtures(
     d: &cadaddy_doc::Drawing,
     job: &GuidedJob,
     schedule: &cadaddy_mepfix::fixture_schedule::FixtureSchedule,
 ) -> Vec<super::readers::ReadDevice> {
+    plumbing_fixtures_in(d, job, schedule, &SheetViews::default()).0
+}
+
+/// The plumbing fixtures the plumbing plans tag: each tag the schedule lists, lettered on a
+/// plumbing sheet, as a device of kind `plumbing fixture` where it is printed. Not the sheet's own
+/// number in its title block (P-2 is a sheet and a lavatory), nor lettering larger than a tag's.
+/// Not a tag in a view of its sheet that is no plan (a riser or isometric diagram, a schedule, a
+/// detail: `views`, the sheets' views read once for the build): that view draws the plan's
+/// fixtures again, never more of them (Q6705). Not a bare number the sheet's keynote list numbers
+/// that is printed as its keynote marker, where its schedule row's fixture is of no family the
+/// architectural plans draw (a drawn one is kept for the fit to judge: [`numbered_marks_off_fixtures`]).
+/// With the marks left out and why (handle, reason).
+fn plumbing_fixtures_in(
+    d: &cadaddy_doc::Drawing,
+    job: &GuidedJob,
+    schedule: &cadaddy_mepfix::fixture_schedule::FixtureSchedule,
+    views: &SheetViews,
+) -> (Vec<super::readers::ReadDevice>, Vec<(String, String)>) {
     let tags: BTreeSet<&str> = schedule.rows.iter().map(|r| r.tag.as_str()).collect();
     let plumbing = plumbing_sheets(job);
     let spans: Vec<(&str, u64, u64)> =
@@ -31306,10 +31453,74 @@ fn plumbing_fixtures(
             found = found.into_iter().enumerate().filter(|(i, _)| !grids.contains(i)).map(|(_, f)| f).collect();
         }
     }
+    let mut left: Vec<(String, String)> = Vec::new();
+    // Each plumbing sheet's rectangles (a several-view sheet's views share its sheet's).
+    let inside = |r: &[f64; 4], p: &[f64; 2]| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3];
+    let mut rects: BTreeMap<String, Vec<[f64; 4]>> = BTreeMap::new();
+    for r in job.sheet_regions.iter().filter(|r| plumbing.contains(&sheet_key(&r.number))) {
+        let list = rects.entry(sheet_key(&r.number)).or_default();
+        if !list.iter().any(|q| q.map(f64::to_bits) == r.rect.map(f64::to_bits)) && r.rect.iter().all(|v| v.is_finite()) {
+            list.push(r.rect);
+        }
+    }
+    // A tag in a view that isn't a plan is that view's (a riser diagram tags the plan's fixtures
+    // again); a point in a plan view's region stays the plan's.
+    let mut sheet_views: BTreeMap<[u64; 4], TitledViews> = BTreeMap::new();
+    found.retain(|(tag, at, _, sheet, handle)| {
+        let Some(rect) = rects.get(&sheet_key(sheet)).and_then(|rs| rs.iter().find(|r| inside(r, at))) else { return true };
+        let (plans, others) = sheet_views.entry(rect.map(f64::to_bits)).or_insert_with(|| own_views_titled(views, d, rect));
+        if plans.iter().any(|(r, _)| inside(r, at)) || !others.iter().any(|r| inside(r, at)) {
+            return true;
+        }
+        left.push((
+            handle.hex(),
+            format!("the {tag} tag is in a view of {sheet} that is no plan (a riser or isometric diagram, a schedule, a detail): it tags a fixture the plan shows, not another"),
+        ));
+        false
+    });
+    // A bare number its sheet's keynote list numbers, printed as its keynote marker, is a note:
+    // unless its row's fixture is one the architectural plans draw (the fit then says whether a
+    // fixture is drawn beside it).
+    let rules = super::fixturefit::rules();
+    let drawn_family =
+        |tag: &str| schedule.rows.iter().find(|r| r.tag.trim() == tag).is_some_and(|r| super::fixturefit::family_of(rules, &r.fixture).is_some());
+    let numbered_sheets: BTreeSet<String> = found
+        .iter()
+        .filter(|f| cadaddy_mepfix::fixture_schedule::is_numbered_tag(&f.0) && !drawn_family(&f.0))
+        .map(|f| sheet_key(&f.3))
+        .take(MAX_LEGEND_SHEETS)
+        .collect();
+    if !numbered_sheets.is_empty() {
+        let mut markers: Vec<(String, [f64; 2], String)> = Vec::new();
+        for r in job_sheet_refs(job).iter().filter(|r| r.view.is_none() && numbered_sheets.contains(&sheet_key(&r.number))) {
+            let sub = super::printmep::sheet_drawing(d, r);
+            let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+            let lists = super::keynotes::lists(&texts);
+            if lists.is_empty() {
+                continue;
+            }
+            let segs = super::keynotes::sheet_segments(&sub, r.rect);
+            for list in &lists {
+                markers.extend(super::keynotes::tags(&texts, &segs, &[], &[], &[], list).into_iter().map(|(n, c)| (n, c, sheet_key(&r.number))));
+            }
+        }
+        found.retain(|(tag, at, h, sheet, handle)| {
+            if !cadaddy_mepfix::fixture_schedule::is_numbered_tag(tag) || drawn_family(tag) {
+                return true;
+            }
+            // The marker's middle (a text anchors at its baseline's start).
+            let c = [at[0] + 0.3 * h * tag.len() as f64, at[1] + 0.5 * h];
+            let note = markers.iter().any(|(n, m, s)| n == tag && *s == sheet_key(sheet) && (m[0] - c[0]).hypot(m[1] - c[1]) <= 0.5 * h);
+            if note {
+                left.push((handle.hex(), format!("the {tag} on {sheet} is the sheet's keynote {tag}'s marker, not a fixture's tag")));
+            }
+            !note
+        });
+    }
     let mut heights: Vec<f64> = found.iter().map(|f| f.2).collect();
     heights.sort_by(f64::total_cmp);
     let usual = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
-    found
+    let fixtures = found
         .into_iter()
         .filter(|(_, _, h, _, _)| *h <= 2.0 * usual)
         .map(|(tag, at, _, sheet, handle)| super::readers::ReadDevice {
@@ -31320,6 +31531,34 @@ fn plumbing_fixtures(
             handle: handle.hex(),
             kind: "plumbing fixture".into(),
             ..Default::default()
+        })
+        .collect();
+    (fixtures, left)
+}
+
+/// The plumbing fixtures of `devices` tagged with a bare number (a numbered schedule's) that the
+/// fit left at their tags (`fits`: no fixture of their row's family drawn within reach) on a
+/// level where the fit did put others onto drawn fixtures, so the plans there draw them: a bare
+/// number with no fixture beside it is a note's number (a keynote's, a detail's), never a
+/// fixture's tag (Q6705). Their indexes in `devices`, each with why.
+fn numbered_marks_off_fixtures(devices: &[super::readers::ReadDevice], fits: &[super::fixturefit::Fit], reach_ft: f64) -> Vec<(usize, String)> {
+    let drawn_levels: BTreeSet<&str> = fits.iter().filter(|f| f.provenance == "drawn").map(|f| f.level.as_str()).collect();
+    let near = |a: &[f64; 2], b: &[f64; 2]| (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6;
+    devices
+        .iter()
+        .enumerate()
+        .filter(|(_, dv)| dv.kind == "plumbing fixture" && cadaddy_mepfix::fixture_schedule::is_numbered_tag(&dv.tag))
+        .filter_map(|(i, dv)| {
+            let fit = fits.iter().find(|f| f.handle.eq_ignore_ascii_case(&dv.handle) && near(&f.at, &dv.at))?;
+            (fit.provenance != "drawn" && drawn_levels.contains(fit.level.as_str())).then(|| {
+                (
+                    i,
+                    format!(
+                        "the bare number {} on {} has no {} drawn within {reach_ft} ft where the plans of its level draw the fixtures: a note's number, not a fixture's tag",
+                        dv.tag, dv.sheet, fit.family
+                    ),
+                )
+            })
         })
         .collect()
 }
@@ -46451,6 +46690,150 @@ mod tests {
         let mut tags: Vec<(&str, f64)> = found.iter().map(|f| (f.tag.as_str(), f.at[0])).collect();
         tags.sort_by(|a, b| a.1.total_cmp(&b.1));
         assert_eq!(tags, [("P-7", 100.0), ("P-1", 500.0)], "{found:?}");
+    }
+
+    /// Q6705: a plumbing sheet with a floor plan and a riser diagram beside it, and a keynote
+    /// list: the riser diagram's tags tag the plan's fixtures again (no more fixtures), and a bare
+    /// number printed as a keynote's marker is the note's, unless its row's fixture is one the
+    /// architectural plans draw (the fit judges those). Tags in the plan stay.
+    #[test]
+    fn riser_diagram_tags_and_keynote_markers_are_no_more_plumbing_fixtures() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let lo = s.doc().unwrap().handseed;
+        {
+            let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+            let common = || Common { layer: "PDF".into(), ..Common::default() };
+            let seg = |d: &mut cadaddy_doc::Drawing, a: [f64; 2], b: [f64; 2]| {
+                let (a, b) = (cadaddy_geom::Vec3::new(a[0], a[1], 0.0), cadaddy_geom::Vec3::new(b[0], b[1], 0.0));
+                d.add(&Space::Model, common(), EntityKind::Line(cadaddy_doc::Line { a, b })).ok();
+            };
+            for (a, b) in [([0.0, 0.0], [1000.0, 0.0]), ([1000.0, 0.0], [1000.0, 800.0]), ([1000.0, 800.0], [0.0, 800.0]), ([0.0, 800.0], [0.0, 0.0])]
+            {
+                seg(d, a, b);
+            }
+            for (v, title) in [([100.0, 120.0], "LEVEL 1 PLUMBING PLAN"), ([500.0, 120.0], "WASTE AND VENT RISER DIAGRAM")] {
+                for k in 0..4 {
+                    let y = v[1] + 40.0 + 60.0 * f64::from(k);
+                    seg(d, [v[0], y], [v[0] + 200.0, y]);
+                    seg(d, [v[0] + 50.0 * f64::from(k), v[1] + 40.0], [v[0] + 50.0 * f64::from(k), v[1] + 220.0]);
+                }
+                d.add(&Space::Model, common(), EntityKind::Text(text(title, v[0], v[1] - 19.0, 7.4))).ok();
+                d.add(&Space::Model, common(), EntityKind::Text(text("SCALE: 1/4\" = 1'-0\"", v[0], v[1] - 28.0, 4.6))).ok();
+            }
+            let mut put = |v: &str, x: f64, y: f64, h: f64| {
+                d.add(&Space::Model, common(), EntityKind::Text(text(v, x, y, h))).ok();
+            };
+            // The plan: a water closet's tag, a floor drain's 4, keynote 1's marker, a water
+            // closet numbered 2 (keynote 2's number as well).
+            put("ZZ-1", 125.0, 245.0, 4.6);
+            put("4", 175.0, 245.0, 4.6);
+            put("1", 135.0, 305.0, 4.6);
+            put("2", 225.0, 305.0, 4.6);
+            // The riser diagram tags the same water closet and the floor drain again.
+            put("ZZ-1", 525.0, 245.0, 4.6);
+            put("4", 575.0, 305.0, 4.6);
+            // The sheet's keynotes.
+            put("KEYNOTES:", 800.0, 600.0, 7.4);
+            put("1. CONNECT TO THE MAIN BELOW THE SLAB.", 800.0, 590.0, 4.6);
+            put("2. ROUTE THE VENT UP IN THE WALL.", 800.0, 582.0, 4.6);
+        }
+        let hi = s.doc().unwrap().handseed;
+        job.sheet_regions = vec![SheetRegion {
+            number: "P-101".into(),
+            level: "1".into(),
+            discipline: "P".into(),
+            kind: "plan".into(),
+            rect: [0.0, 0.0, 1000.0, 800.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        }];
+        job.sheet_spans = vec![SheetSpan { sheet: "P-101".into(), lo, hi }];
+        let row = |tag: &str, fixture: &str| cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+            tag: tag.into(),
+            fixture: fixture.into(),
+            ..Default::default()
+        };
+        let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
+            rows: vec![row("ZZ-1", "WATER CLOSET"), row("1", "FLOOR DRAIN"), row("2", "WATER CLOSET"), row("4", "FLOOR DRAIN")],
+            extent: [0.0; 4],
+            ..Default::default()
+        };
+        let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default());
+        let mut got: Vec<(&str, [i64; 2])> = found.iter().map(|f| (f.tag.as_str(), [f.at[0].round() as i64, f.at[1].round() as i64])).collect();
+        got.sort();
+        assert_eq!(got, [("2", [225, 305]), ("4", [175, 245]), ("ZZ-1", [125, 245])], "left out: {left:?}");
+        assert_eq!(left.len(), 3, "{left:?}");
+        assert_eq!(left.iter().filter(|(_, why)| why.contains("no plan")).count(), 2, "{left:?}");
+        assert!(left.iter().any(|(_, why)| why.contains("keynote 1")), "{left:?}");
+    }
+
+    /// Q6705: a bare number the fit leaves at its tag (no fixture of its family drawn within
+    /// reach) on a level whose plans draw the fixtures is a note's number; a lettered tag left so
+    /// stays, and so does a bare number on a level where nothing was fitted.
+    #[test]
+    fn a_bare_number_with_no_fixture_drawn_beside_it_is_a_notes_number() {
+        let dv = |tag: &str, at: [f64; 2]| super::super::readers::ReadDevice {
+            tag: tag.into(),
+            at,
+            handle: format!("H{tag}{}", at[0]),
+            sheet: "P-2".into(),
+            kind: "plumbing fixture".into(),
+            ..Default::default()
+        };
+        let fit = |d: &super::super::readers::ReadDevice, level: &str, drawn: bool| super::super::fixturefit::Fit {
+            handle: d.handle.clone(),
+            tag_at: d.at,
+            at: d.at,
+            provenance: if drawn { "drawn" } else { "inferred" },
+            basis: String::new(),
+            outline: None,
+            level: level.into(),
+            family: "water closet".into(),
+        };
+        let devices = vec![dv("3", [0.0, 0.0]), dv("3", [50.0, 0.0]), dv("WC-1", [90.0, 0.0]), dv("3", [500.0, 0.0])];
+        let fits = vec![
+            fit(&devices[0], "Level 1", true),
+            fit(&devices[1], "Level 1", false),
+            fit(&devices[2], "Level 1", false),
+            fit(&devices[3], "Level 2", false),
+        ];
+        let gone = numbered_marks_off_fixtures(&devices, &fits, 8.0);
+        assert_eq!(gone.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1], "{gone:?}");
+    }
+
+    /// Q6705: a walk-in cooler takes no plumbing fixture set from the other rooms of its name
+    /// (none is set in a refrigerated room); rooms of a unit type still do.
+    #[test]
+    fn no_fixture_set_goes_into_a_walk_in_cooler() {
+        let fixture = |tag: &str, level: &str, at: [f64; 2]| super::super::readers::ReadDevice {
+            tag: tag.into(),
+            at,
+            level: level.into(),
+            sheet: "P-201".into(),
+            kind: "plumbing fixture".into(),
+            handle: format!("{tag}{level}"),
+            ..Default::default()
+        };
+        let placed = vec![fixture("WC-1", "Level 4", [30_020.0, 40.0]), fixture("SK-1", "Level 4", [30_100.0, 200.0])];
+        let (s, job) = stacked_floors();
+        let (units, _) = copy_room_fixtures(s.doc().unwrap(), &job, &placed, &[], &BTreeMap::new());
+        assert!(!units.is_empty(), "the unit type's rooms take the set");
+        let (s, mut job) = stacked_floors();
+        if let Some(st) = job.stage_mut(StageName::Rooms)
+            && let Some(rooms) = st.result.as_mut().and_then(|r| r.get_mut("rooms")).and_then(Value::as_array_mut)
+        {
+            for r in rooms {
+                r["name"] = json!("WALK-IN COOLER");
+            }
+        }
+        let (copies, report) = copy_room_fixtures(s.doc().unwrap(), &job, &placed, &[], &BTreeMap::new());
+        assert!(copies.is_empty(), "{copies:?} {report:?}");
+        assert!(no_fixture_room("WALK-IN COOLER") && no_fixture_room("Walk-In") && no_fixture_room("FREEZER 2"));
+        assert!(!no_fixture_room("KING WALK-IN SHOWER") && !no_fixture_room("RESTROOM") && !no_fixture_room("TWIN SUITE"));
     }
 
     #[test]

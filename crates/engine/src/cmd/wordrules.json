@@ -3395,6 +3395,18 @@
     "SIZE"
    ]
   },
+  "rooms.no_fixture_rooms": {
+   "source": "trade practice and food code: the names (words or phrases, upper case) of refrigerated rooms where no plumbing fixture is set (a walk-in cooler or freezer drains to an indirect floor sink outside it), so a fixture set is never laid into one from the other rooms of its name; a name that also names a fixture (a fixturefit.json family's word: WALK-IN SHOWER) is not one (copy_room_fixtures, Q6705)",
+   "words": [
+    "COOLER",
+    "FREEZER",
+    "WALK IN",
+    "WALKIN",
+    "REFRIGERATED",
+    "COLD ROOM",
+    "COLD STORAGE"
+   ]
+  },
   "rooms.not_rooms": {
    "source": "(drafting convention: names that are clearly not rooms (building materials, notes, structural and finish labels); moved from guided.rs `NOT_ROOMS`)",
    "words": [
