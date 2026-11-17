@@ -32684,30 +32684,43 @@ fn shear_documents_step(
     let discs = cadaddy_mepfix::wordrules::words("sheets.header_disciplines");
     let refs: Vec<super::printmep::SheetRef> =
         job_sheet_refs(job).into_iter().filter(|x| discs.iter().any(|d| d.eq_ignore_ascii_case(&x.discipline)) && x.is_plan()).collect();
-    // Each structural plan's texts (its whole sheet: a schedule beside its plan view).
-    let mut plans: Vec<(super::printmep::SheetRef, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> = Vec::new();
+    // Each structural plan's texts (its whole sheet: a schedule beside its plan view), read once
+    // per sheet for all its views.
+    let mut plans: Vec<(super::printmep::SheetRef, usize)> = Vec::new();
+    let mut sheet_texts: Vec<Vec<cadaddy_mepfix::sheet_facts::TextItem>> = Vec::new();
     {
         let d = s.doc()?;
         let mut seen: Vec<(String, [i64; 4])> = Vec::new();
         for x in refs.into_iter().take(MAX_STRUCTURAL_PLANS) {
             let key = (x.number.clone(), x.rect.map(|v| v.round() as i64));
-            let sub = super::printmep::sheet_drawing(d, &x);
-            let mut texts = cadaddy_mepfix::sheet_facts::texts(&sub);
-            texts.extend(block_texts(&sub));
-            if !seen.contains(&key) {
-                seen.push(key);
-                pages.push((x.number.clone(), texts.clone()));
-            }
-            plans.push((x, texts));
+            let i = match seen.iter().position(|k| *k == key) {
+                Some(i) => i,
+                None => {
+                    let whole = super::printmep::SheetRef { view: None, ..x.clone() };
+                    let sub = super::printmep::sheet_drawing(d, &whole);
+                    let mut texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+                    texts.extend(block_texts(&sub));
+                    pages.push((x.number.clone(), texts.clone()));
+                    seen.push(key);
+                    sheet_texts.push(texts);
+                    sheet_texts.len() - 1
+                }
+            };
+            plans.push((x, i));
         }
     }
     let (mut docs, boxes) = shear::read_sheets(&pages, &r);
     let (mut unplaced, mut off_plan) = (0usize, 0usize);
+    // What each structural plan gave (for the job's log).
+    let mut read_on: Vec<String> = Vec::new();
     if docs.schedule.is_some() || !docs.anchors.is_empty() {
-        for (x, texts) in &plans {
+        for (x, i) in &plans {
+            let Some(texts) = sheet_texts.get(*i) else { continue };
             if !x.builds() {
+                read_on.push(format!("{} {} (level {:?}: not a building level's plan)", x.number, x.kind, x.level));
                 continue;
             }
+            let (mut found, mut in_view, mut put) = (0usize, 0usize, 0usize);
             let mine: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)> = boxes.iter().filter(|b| b.0 == x.number).map(|b| (b.1, b.2)).collect();
             let [x0, y0, x1, y1] = x.view.unwrap_or(x.rect);
             let inside = |p: cadaddy_geom::Vec2| p.x >= x0.min(x1) && p.x <= x0.max(x1) && p.y >= y0.min(y1) && p.y <= y0.max(y1);
@@ -32718,9 +32731,11 @@ fn shear_documents_step(
                 }
             }
             for (mark, holdown, at) in shear::plan_marks(texts, &docs, &mine) {
+                found += 1;
                 if !inside(at) {
                     continue;
                 }
+                in_view += 1;
                 for code in &codes {
                     let level = super::printmep::level_name(code);
                     let Some(sim) = place.and_then(|p| p([at.x, at.y], &level)) else {
@@ -32729,7 +32744,8 @@ fn shear_documents_step(
                     };
                     let on = sim.apply([at.x, at.y]);
                     let by_region = sp.levels.iter().find(|l| {
-                        l.region.is_some_and(|g| on[0] >= g[0].min(g[2]) && on[0] <= g[0].max(g[2]) && on[1] >= g[1].min(g[3]) && on[1] <= g[1].max(g[3]))
+                        l.region
+                            .is_some_and(|g| on[0] >= g[0].min(g[2]) && on[0] <= g[0].max(g[2]) && on[1] >= g[1].min(g[3]) && on[1] <= g[1].max(g[3]))
                     });
                     let Some(lv) = by_region.or_else(|| sp.levels.iter().find(|l| same_level_name(&l.name, &level))) else {
                         off_plan += 1;
@@ -32739,9 +32755,11 @@ fn shear_documents_step(
                     let list = if holdown { &mut docs.holdowns } else { &mut docs.tags };
                     if !list.iter().any(|o| o.level == tag.level && o.mark == tag.mark && (o.at[0] - on[0]).hypot(o.at[1] - on[1]) < 1.0) {
                         list.push(tag);
+                        put += 1;
                     }
                 }
             }
+            read_on.push(format!("{} {} on {}: {found} marks, {in_view} in its view, {put} placed", x.number, x.kind, codes.join("/")));
         }
     }
     let per_level = |list: &[shear::Tag]| -> String {
@@ -32752,14 +32770,19 @@ fn shear_documents_step(
         if m.is_empty() { "none".to_string() } else { m.iter().map(|(l, n)| format!("{l} {n}")).collect::<Vec<_>>().join(", ") }
     };
     progress_line(&format!(
-        "  shear walls from the structural sheets ({} read): {}; anchors {}; wall sheathing note {}; shear wall tags placed {}; hold-down tags placed {}{} ({:.1} s)",
+        "  shear walls from the structural sheets ({} read): {}; anchors {}; wall sheathing note {}; shear wall tags placed {}; hold-down tags placed {}{}{} ({:.1} s)",
         pages.len(),
         docs.schedule.as_ref().map_or_else(|| "no shear wall schedule".to_string(), |x| format!("{} ({} rows)", x.source, x.rows.len())),
         if docs.anchors.is_empty() { "none".to_string() } else { format!("{} ({} marks)", docs.anchor_source, docs.anchors.len()) },
         docs.panel.as_ref().map_or_else(|| "none".to_string(), |p| format!("{}\" ({})", p.0, p.1)),
         per_level(&docs.tags),
         per_level(&docs.holdowns),
-        if unplaced + off_plan > 0 { format!("; {unplaced} not put onto a level's plan (no registration), {off_plan} off every level's plan") } else { String::new() },
+        if unplaced + off_plan > 0 {
+            format!("; {unplaced} not put onto a level's plan (no registration), {off_plan} off every level's plan")
+        } else {
+            String::new()
+        },
+        if read_on.is_empty() { String::new() } else { format!(" [{}]", read_on.join("; ")) },
         t.elapsed().as_secs_f64()
     ));
     docs.store(&mut sp);

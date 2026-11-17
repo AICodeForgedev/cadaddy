@@ -12,7 +12,8 @@
 //! - **Framing** (`walls`, `floors`): studs at their spacing per wall type (king and jack studs
 //!   at openings, cripples over and under them), plates or tracks top and bottom cut to stock,
 //!   headers, fire blocking, backing behind the devices, casework and accessories that need it,
-//!   sheathing panels; floor joists, rim and subfloor panels and roof trusses where the
+//!   sheathing panels; the shear walls the framing plans tag (`shear`), with their schedule's
+//!   panels, stud packs, hold-downs and sill fasteners; floor joists, rim and subfloor panels and roof trusses where the
 //!   documents give the floor and roof framing.
 //! - **Masonry**: a wall type's block courses.
 //! - **Drywall**: each sheet of each layer on each face, laid out over the wall's face with the
@@ -83,7 +84,7 @@ const LAYER_PREFIX: &str = "3D-Atoms-";
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("bim.atoms.build", "Lay Out Trade Pieces", run_build).long()
-            .params("{trades?: [concrete|framing|masonry|drywall|insulation|cladding|firestopping|finishes|openings|specialties] (default all)} → {pieces, byTrade: {trade: {kind: n}}, ms, notes, indexRows}: the built model's walls, floors, ceilings, rooms, doors and windows laid out again as their trades' pieces (model.build does this itself); the pieces of the trades named are replaced, the count index rebuilt"),
+            .params("{trades?: [concrete|framing|masonry|drywall|insulation|cladding|firestopping|finishes|openings|specialties] (default all)} → {pieces, byTrade: {trade: {kind: n}}, ms, notes, indexRows, shear_walls: [{level, from (the level whose plans tagged the lines it carries up), lines, tagged_ft, sheathed_ft, panels, holdowns, holdowns_tagged, stud_packs, pack_studs, sill_fasteners}] (null: the documents tag no shear wall)}: the built model's walls, floors, ceilings, rooms, doors and windows laid out again as their trades' pieces (model.build does this itself); the pieces of the trades named are replaced, the count index rebuilt"),
         CommandSpec::new("bim.atoms.report", "Trade Pieces Report", run_report)
             .params("{level?, trade?, group_by?: kind|item (default kind)} → {levels: [{level, trades: [{trade, rows: [{kind, item?, count, pieces?, length_ft, area_sf?, volume_cf?, volume_cy?, weight_lb?}], waste_factor?}]}], totals: {trade: {kind: {count, pieces?, length_ft, area_sf?, volume_cy?, weight_lb?, with_waste?: {pieces, area_sf?, volume_cy?}}}}, compare: [{what, documents, source, model, model_query, difference_pct?}], answer_ms: {query: ms}, rules_from: {documents, defaults, project}}: per level and trade the pieces and their totals from the count index, beside the quantities the documents give")
             .noundo(),
@@ -1101,6 +1102,7 @@ fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
         "notes": r["tradeNotes"],
         "missing": r["tradesMissing"],
         "indexRows": r["tradeIndexRows"],
+        "shear_walls": r["shearWalls"],
     }))
 }
 

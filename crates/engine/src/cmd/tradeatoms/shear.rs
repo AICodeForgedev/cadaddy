@@ -37,6 +37,9 @@ const TABLE_REACH_H: f64 = 80.0;
 const TABLE_DEPTH_H: f64 = 120.0;
 /// The mark column's heading is at most this many title heights under the title.
 const HEAD_H: f64 = 10.0;
+/// A group heading names the columns under it it is nearest, at most this many of their
+/// lettering's heights past its own and their half widths (it is centred over them).
+const GROUP_REACH_H: f64 = 8.0;
 /// A text this long in a schedule's body is a note under it: the rows end there.
 const NOTE_CHARS: usize = 40;
 
@@ -252,7 +255,13 @@ fn read_table(texts: &[&TextItem], title: &TextItem, mark_words: &[String], tabl
     let cand: Vec<&TextItem> = texts
         .iter()
         .copied()
-        .filter(|t| !std::ptr::eq(*t, title) && cx(t) > tcx - TABLE_REACH_H * h && cx(t) < right && t.at.y < title.at.y - 0.3 * h && t.at.y > title.at.y - TABLE_DEPTH_H * h)
+        .filter(|t| {
+            !std::ptr::eq(*t, title)
+                && cx(t) > tcx - TABLE_REACH_H * h
+                && cx(t) < right
+                && t.at.y < title.at.y - 0.3 * h
+                && t.at.y > title.at.y - TABLE_DEPTH_H * h
+        })
         .collect();
     let words_of = |t: &TextItem| up(&t.value);
     let has = |u: &str, w: &str| u.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w) || (w.contains(' ') && u.contains(w));
@@ -267,8 +276,8 @@ fn read_table(texts: &[&TextItem], title: &TextItem, mark_words: &[String], tabl
     let mut heads: Vec<&TextItem> = cand.iter().copied().filter(|t| (t.at.y - mh.at.y).abs() <= 0.6 * th).collect();
     heads.sort_by(|a, b| cx(a).total_cmp(&cx(b)));
     let groups: Vec<&TextItem> = cand.iter().copied().filter(|t| t.at.y > mh.at.y + 0.6 * th).collect();
-    // Each heading's name: the group headings over it, top down (per line of them the nearest
-    // reaching it), then its own.
+    // Each heading's name: the group headings over it, top down (per line of them the nearest,
+    // when it reaches it), then its own.
     let mut lines: Vec<f64> = Vec::new();
     for g in &groups {
         if !lines.iter().any(|y| (y - g.at.y).abs() <= 0.6 * th) {
@@ -284,8 +293,8 @@ fn read_table(texts: &[&TextItem], title: &TextItem, mark_words: &[String], tabl
                 let over = groups
                     .iter()
                     .filter(|g| (g.at.y - y).abs() <= 0.6 * th)
-                    .filter(|g| (cx(g) - cx(hd)).abs() <= half_width(g) + half_width(hd) + 2.0 * th)
-                    .min_by(|a, b| (cx(a) - cx(hd)).abs().total_cmp(&(cx(b) - cx(hd)).abs()));
+                    .min_by(|a, b| (cx(a) - cx(hd)).abs().total_cmp(&(cx(b) - cx(hd)).abs()))
+                    .filter(|g| (cx(g) - cx(hd)).abs() <= half_width(g) + half_width(hd) + GROUP_REACH_H * th);
                 if let Some(g) = over {
                     parts.push(words_of(g));
                 }
@@ -326,11 +335,7 @@ fn read_table(texts: &[&TextItem], title: &TextItem, mark_words: &[String], tabl
         rows_t.truncate(i);
     }
     let col_of = |t: &TextItem| -> usize {
-        heads
-            .iter()
-            .enumerate()
-            .min_by(|a, b| (cx(a.1) - cx(t)).abs().total_cmp(&(cx(b.1) - cx(t)).abs()))
-            .map_or(0, |(i, _)| i)
+        heads.iter().enumerate().min_by(|a, b| (cx(a.1) - cx(t)).abs().total_cmp(&(cx(b.1) - cx(t)).abs())).map_or(0, |(i, _)| i)
     };
     // The marks printed in the mark column, where they stand.
     let marks: Vec<(String, f64)> =
@@ -420,7 +425,10 @@ impl Words {
     /// A heading's column kind (`level`, `sheathing`, `edge`…), by the first kind whose words it
     /// holds.
     fn kind(&self, heading: &str) -> Option<&str> {
-        self.columns.iter().find(|(_, groups)| groups.iter().any(|g| !g.is_empty() && g.iter().all(|w| heading.contains(w.as_str())))).map(|(k, _)| k.as_str())
+        self.columns
+            .iter()
+            .find(|(_, groups)| groups.iter().any(|g| !g.is_empty() && g.iter().all(|w| heading.contains(w.as_str()))))
+            .map(|(k, _)| k.as_str())
     }
 }
 
@@ -540,7 +548,10 @@ pub(crate) fn read_sheets(pages: &[(String, Vec<TextItem>)], r: &Rules) -> (Docs
             }
         }
         if docs.panel.is_none()
-            && let Some((t, v)) = texts.iter().filter(|t| titled(t, &w.panel_note)).find_map(|t| super::walls::text_inches(&t.value).filter(|v| *v > 0.0 && *v < 2.0).map(|v| (t, v)))
+            && let Some((t, v)) = texts
+                .iter()
+                .filter(|t| titled(t, &w.panel_note))
+                .find_map(|t| super::walls::text_inches(&t.value).filter(|v| *v > 0.0 && *v < 2.0).map(|v| (t, v)))
         {
             docs.panel = Some((v, format!("{sheet}: {}", t.value.trim().chars().take(120).collect::<String>())));
         }
@@ -693,7 +704,10 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     // Each level's tags in the model (stacked) frame: its own plans', else the nearest level's
     // under it that has some (the lines and rods stack).
     let tags_on = |level: &str, list: &[Tag]| -> Vec<(String, Vec2, String)> {
-        list.iter().filter(|t| same_name(&t.level, level)).map(|t| (t.mark.clone(), Vec2::new(t.at[0], t.at[1]) + mv(level), t.sheet.clone())).collect()
+        list.iter()
+            .filter(|t| same_name(&t.level, level))
+            .map(|t| (t.mark.clone(), Vec2::new(t.at[0], t.at[1]) + mv(level), t.sheet.clone()))
+            .collect()
     };
     let mut report: Vec<Value> = Vec::new();
     let mut src_level: Option<String> = None;
@@ -739,7 +753,18 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             if lines.len() >= MAX_LINES {
                 break;
             }
-            lines.push(Line { mark: mark.clone(), level: level.clone(), walls: members, o: w.o, u: w.u, n: w.n, a, b, from: from.clone(), sheet: sheet.clone() });
+            lines.push(Line {
+                mark: mark.clone(),
+                level: level.clone(),
+                walls: members,
+                o: w.o,
+                u: w.u,
+                n: w.n,
+                a,
+                b,
+                from: from.clone(),
+                sheet: sheet.clone(),
+            });
         }
         // The hold-downs tagged on each line (each tag on the line nearest it).
         let mut hds: Vec<Vec<HoldDown>> = (0..lines.len()).map(|_| Vec::new()).collect();
@@ -838,19 +863,57 @@ fn same_name(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim()) || same_level(a, b)
 }
 
+/// The parts of `a`..`b` none of the `covered` spans cover.
+fn free_parts(covered: &[(f64, f64)], a: f64, b: f64) -> Vec<(f64, f64)> {
+    let mut parts = vec![(a, b)];
+    for (c0, c1) in covered {
+        let mut next = Vec::new();
+        for (p0, p1) in parts {
+            if *c1 <= p0 || *c0 >= p1 {
+                next.push((p0, p1));
+                continue;
+            }
+            if *c0 > p0 {
+                next.push((p0, *c0));
+            }
+            if *c1 < p1 {
+                next.push((*c1, p1));
+            }
+        }
+        parts = next;
+    }
+    parts
+}
+
 /// The face of a wall's stud core on side `sign` (offset from its centreline), from its wall
 /// type's layers; the wall's face when it has none.
 fn core_face(w: &Wall, sp: &BuildingSpec, k: f64, sign: f64) -> f64 {
     let asm = sp.wall_types.iter().find(|t| !w.wall_type.is_empty() && t.name.eq_ignore_ascii_case(&w.wall_type)).and_then(|t| t.assembly.as_ref());
     asm.and_then(|a| {
-        place_layers(a, w.t, k).into_iter().find(|p| p.layer.category == "framing" && !p.layer.in_cavity).map(|p| sign * (p.off * sign + p.depth / 2.0))
+        place_layers(a, w.t, k)
+            .into_iter()
+            .find(|p| p.layer.category == "framing" && !p.layer.in_cavity)
+            .map(|p| sign * (p.off * sign + p.depth / 2.0))
     })
     .unwrap_or(sign * w.t / 2.0)
 }
 
 /// One shear wall line's pieces between `sa` and `sb` along it.
 #[allow(clippy::too_many_arguments)]
-fn lay_line(l: &Line, hs: &[HoldDown], sa: f64, sb: f64, walls: &[Wall], sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, tally: &mut Tally, ground: bool, k: f64) {
+fn lay_line(
+    l: &Line,
+    hs: &[HoldDown],
+    sa: f64,
+    sb: f64,
+    walls: &[Wall],
+    sp: &BuildingSpec,
+    r: &Rules,
+    ctx: &Ctx,
+    batch: &mut Batch,
+    tally: &mut Tally,
+    ground: bool,
+    k: f64,
+) {
     let docs = &r.shear;
     let upf = ctx.upf;
     let row = docs.row(&l.mark, &l.level);
@@ -859,7 +922,12 @@ fn lay_line(l: &Line, hs: &[HoldDown], sa: f64, sb: f64, walls: &[Wall], sp: &Bu
         Source::from_doc(SourceKind::Schedule, &format!("{s}: {} {what}", l.mark))
     };
     let inferred_from = (l.from != l.level).then(|| {
-        format!("{}: shear walls and their hold-down rods stack; this storey's plans tag none, so the line tagged on {} continues ({})", r.text("framing.shear_stack_rule"), l.from, l.sheet)
+        format!(
+            "{}: shear walls and their hold-down rods stack; this storey's plans tag none, so the line tagged on {} continues ({})",
+            r.text("framing.shear_stack_rule"),
+            l.from,
+            l.sheet
+        )
     });
     tally.tagged += sb - sa;
     // ── Sheathing ──
@@ -872,14 +940,27 @@ fn lay_line(l: &Line, hs: &[HoldDown], sa: f64, sb: f64, walls: &[Wall], sp: &Bu
     let sides_src = if row.and_then(|r| r.sides).is_some() { sched_src("sheathing") } else { r.source("framing.shear_sides") };
     let panel = r.nums("framing.panel_ft");
     let (pw, ph) = (panel.first().copied().unwrap_or(4.0) * upf, panel.get(1).copied().unwrap_or(8.0) * upf);
-    let edge = row.and_then(|r| r.edge_nail_in.map(|e| format!("{}{}", r.nail.as_deref().map(|n| format!("{n} @ ")).unwrap_or_default(), inches_text(e))));
-    for wi in &l.walls {
+    let edge =
+        row.and_then(|r| r.edge_nail_in.map(|e| format!("{}{}", r.nail.as_deref().map(|n| format!("{n} @ ")).unwrap_or_default(), inches_text(e))));
+    // The line's walls, the thickest first (a wall read twice stands a sliver beside the wall):
+    // each sheathes only the part of the segment no wall before it has.
+    let mut order: Vec<usize> = l.walls.clone();
+    order.sort_by(|a, b| walls.get(*b).map_or(0.0, |w| w.t).total_cmp(&walls.get(*a).map_or(0.0, |w| w.t)));
+    let mut covered: Vec<(f64, f64)> = Vec::new();
+    for wi in &order {
         let Some(w) = walls.get(*wi) else { continue };
-        // The wall's part of the segment, along its own axis.
         let to_w = |s: f64| (l.o + l.u * s - w.o).dot(w.u);
-        let (p, q) = (to_w(sa), to_w(sb));
-        let (s0, s1) = (p.min(q).max(w.s0), p.max(q).min(w.s1));
-        if s1 - s0 <= 0.5 * k {
+        let to_l = |s: f64| (w.o + w.u * s - l.o).dot(l.u);
+        let (la, lb) = {
+            let (p, q) = (to_l(w.s0), to_l(w.s1));
+            (p.min(q).max(sa), p.max(q).min(sb))
+        };
+        if lb - la <= 0.5 * k {
+            continue;
+        }
+        let parts: Vec<(f64, f64)> = free_parts(&covered, la, lb).into_iter().filter(|(a, b)| b - a > 0.5 * k).collect();
+        covered.push((la, lb));
+        if parts.is_empty() {
             continue;
         }
         // The faces its own type already sheathes are the shear wall's panels.
@@ -902,51 +983,64 @@ fn lay_line(l: &Line, hs: &[HoldDown], sa: f64, sb: f64, walls: &[Wall], sp: &Bu
             tally.typed_panels += 1;
         }
         let want_faces: Vec<f64> = if sides >= 2 { vec![1.0, -1.0] } else { vec![typed.first().copied().unwrap_or(1.0)] };
-        tally.sheathed += s1 - s0;
+        tally.sheathed += parts.iter().map(|(a, b)| b - a).sum::<f64>();
         for sign in want_faces {
             if typed.contains(&sign) {
                 continue;
             }
             let face = core_face(w, sp, k, sign);
             let off = face + sign * th_in * k / 2.0;
-            let mut s = s0;
-            let mut n = 0;
-            while s < s1 - 1e-6 && n < 5_000 {
-                let e = (s + pw).min(s1);
-                let mut z = w.zf;
-                while z < w.zt - 1e-6 && n < 5_000 {
-                    let zt = (z + ph).min(w.zt);
-                    let rects = minus_holes(s, e, z, zt, &w.holes);
-                    let net: f64 = rects.iter().map(|(a, b, c, d)| (b - a) * (d - c)).sum();
-                    if net > 1e-6 {
-                        let mut pc = Piece::new("framing", "sheathing", format!("{} structural panel, shear wall, {}x{}", inches_text(th_in), num_text(pw / upf), num_text(ph / upf)), &w.level, th_src.clone());
-                        pc.host = Some(w.handle);
-                        pc.size = inches_text(th_in);
-                        pc.area_sf = net / (upf * upf);
-                        pc = pc
-                            .with("shear_wall", l.mark.clone(), sched_src(""))
-                            .with("sides", sides.to_string(), sides_src.clone())
-                            .computed("face", if sign > 0.0 { "side 1" } else { "side 2" })
-                            .computed("cut", if (e - s) < pw - 1e-6 || (zt - z) < ph - 1e-6 { "true" } else { "false" });
-                        if let Some(e) = &edge {
-                            pc = pc.with("edge_nailing", e.clone(), sched_src("edge nailing"));
+            for (pa, pb) in &parts {
+                let (p, q) = (to_w(*pa), to_w(*pb));
+                let (s0, s1) = (p.min(q).max(w.s0), p.max(q).min(w.s1));
+                let mut s = s0;
+                let mut n = 0;
+                while s < s1 - 1e-6 && n < 5_000 {
+                    let e = (s + pw).min(s1);
+                    let mut z = w.zf;
+                    while z < w.zt - 1e-6 && n < 5_000 {
+                        let zt = (z + ph).min(w.zt);
+                        let rects = minus_holes(s, e, z, zt, &w.holes);
+                        let net: f64 = rects.iter().map(|(a, b, c, d)| (b - a) * (d - c)).sum();
+                        if net > 1e-6 {
+                            let mut pc = Piece::new(
+                                "framing",
+                                "sheathing",
+                                format!("{} structural panel, shear wall, {}x{}", inches_text(th_in), num_text(pw / upf), num_text(ph / upf)),
+                                &w.level,
+                                th_src.clone(),
+                            );
+                            pc.host = Some(w.handle);
+                            pc.size = inches_text(th_in);
+                            pc.area_sf = net / (upf * upf);
+                            pc = pc
+                                .with("shear_wall", l.mark.clone(), sched_src(""))
+                                .with("sides", sides.to_string(), sides_src.clone())
+                                .computed("face", if sign > 0.0 { "side 1" } else { "side 2" })
+                                .computed("cut", if (e - s) < pw - 1e-6 || (zt - z) < ph - 1e-6 { "true" } else { "false" });
+                            if let Some(e) = &edge {
+                                pc = pc.with("edge_nailing", e.clone(), sched_src("edge nailing"));
+                            }
+                            if sides < 2 && row.and_then(|r| r.sides).is_none() {
+                                pc = pc.computed(
+                                    "face_note",
+                                    "the schedule gives no face: laid on side 1 (either face carries the wall; check the details)",
+                                );
+                            }
+                            if let Some(b) = &inferred_from {
+                                pc.inferred = Some(b.clone());
+                            }
+                            for (ra, rb, rc, rd) in rects {
+                                pc.blocks.push(Block::new(w.at(ra, off), w.at(rb, off), th_in * k, rc, rd));
+                            }
+                            batch.push(pc);
+                            tally.panels += 1;
                         }
-                        if sides < 2 && row.and_then(|r| r.sides).is_none() {
-                            pc = pc.computed("face_note", "the schedule gives no face: laid on side 1 (either face carries the wall; check the details)");
-                        }
-                        if let Some(b) = &inferred_from {
-                            pc.inferred = Some(b.clone());
-                        }
-                        for (ra, rb, rc, rd) in rects {
-                            pc.blocks.push(Block::new(w.at(ra, off), w.at(rb, off), th_in * k, rc, rd));
-                        }
-                        batch.push(pc);
-                        tally.panels += 1;
+                        z = zt;
+                        n += 1;
                     }
-                    z = zt;
-                    n += 1;
+                    s = e;
                 }
-                s = e;
             }
         }
     }
@@ -957,23 +1051,19 @@ fn lay_line(l: &Line, hs: &[HoldDown], sa: f64, sb: f64, walls: &[Wall], sp: &Bu
     for h in hs {
         let p = l.o + l.u * h.s;
         // The wall it stands in: the line's wall holding the spot, else the nearest.
-        let Some(w) = l
-            .walls
-            .iter()
-            .filter_map(|i| walls.get(*i))
-            .min_by(|a, b| {
-                let d = |w: &Wall| {
-                    let s = (p - w.o).dot(w.u);
-                    (s - s.clamp(w.s0, w.s1)).abs()
-                };
-                d(a).total_cmp(&d(b))
-            })
-        else {
+        let Some(w) = l.walls.iter().filter_map(|i| walls.get(*i)).min_by(|a, b| {
+            let d = |w: &Wall| {
+                let s = (p - w.o).dot(w.u);
+                (s - s.clamp(w.s0, w.s1)).abs()
+            };
+            d(a).total_cmp(&d(b))
+        }) else {
             continue;
         };
         let s = (p - w.o).dot(w.u);
         let lumber = row.and_then(|r| r.post_lumber.clone()).unwrap_or_else(|| super::walls::studs_of_wall(sp, r, w).unwrap_or_else(|| "2x6".into()));
-        let depth_in = lumber.to_ascii_lowercase().strip_prefix("2x").and_then(|n| n.parse::<u32>().ok()).map_or(w.t / k, super::headers::lumber_depth);
+        let depth_in =
+            lumber.to_ascii_lowercase().strip_prefix("2x").and_then(|n| n.parse::<u32>().ok()).map_or(w.t / k, super::headers::lumber_depth);
         let ply = 1.5 * k;
         let rod_gap = r.num("framing.shear_rod_gap_in", 1.5) * k;
         let width = f64::from(plies) * ply + rod_gap;
@@ -987,7 +1077,8 @@ fn lay_line(l: &Line, hs: &[HoldDown], sa: f64, sb: f64, walls: &[Wall], sp: &Bu
         let left = plies / 2;
         let mut pack_idx = Vec::new();
         for i in 0..plies {
-            let x = if i < left { c - rod_gap / 2.0 - ply * (f64::from(left - i) - 0.5) } else { c + rod_gap / 2.0 + ply * (f64::from(i - left) + 0.5) };
+            let x =
+                if i < left { c - rod_gap / 2.0 - ply * (f64::from(left - i) - 0.5) } else { c + rod_gap / 2.0 + ply * (f64::from(i - left) + 0.5) };
             let mut pc = Piece::new("framing", "stud", format!("{lumber} stud, shear wall stud pack"), &w.level, plies_src.clone());
             pc.host = Some(w.handle);
             pc.size = lumber.clone();
@@ -1015,7 +1106,11 @@ fn lay_line(l: &Line, hs: &[HoldDown], sa: f64, sb: f64, walls: &[Wall], sp: &Bu
         let mut hd = Piece::new("framing", "holdown", item, &w.level, item_src);
         hd.host = Some(w.handle);
         hd.length_ft = (w.zt - w.zf) / upf;
-        hd = hd.with("shear_wall", l.mark.clone(), sched_src("")).with("located_by", h.mark.clone().unwrap_or_else(|| "the line's end".into()), src_hd.clone());
+        hd = hd.with("shear_wall", l.mark.clone(), sched_src("")).with(
+            "located_by",
+            h.mark.clone().unwrap_or_else(|| "the line's end".into()),
+            src_hd.clone(),
+        );
         if let Some(a) = a {
             hd = hd.with("anchor", a.text.clone(), Source::from_doc(SourceKind::Schedule, &docs.anchor_source));
         }
@@ -1057,7 +1152,8 @@ fn lay_line(l: &Line, hs: &[HoldDown], sa: f64, sb: f64, walls: &[Wall], sp: &Bu
             continue;
         };
         let t = (p - w.o).dot(w.u);
-        let mut pc = Piece::new("framing", if is_anchor { "anchor" } else { "sill_fastener" }, sill.clone(), &w.level, sched_src("sill plate fastener"));
+        let mut pc =
+            Piece::new("framing", if is_anchor { "anchor" } else { "sill_fastener" }, sill.clone(), &w.level, sched_src("sill plate fastener"));
         pc.host = Some(w.handle);
         pc = pc.with("shear_wall", l.mark.clone(), sched_src("")).with("spacing_in", num_text(spacing), sched_src("sill plate fastener spacing"));
         if let Some(b) = &inferred_from {
@@ -1174,7 +1270,15 @@ mod tests {
                 let y = y0 - 10.0 * lv as f64;
                 let pack = if lv < 2 { "(3) 2X6" } else { "(2) 2X6" };
                 let (fast, sp) = if lv == 0 { ("1/2\" ANCHOR BOLT", "16\"") } else { ("(2)0.162X3 1/2\" NAILS", "12\"") };
-                for (x, c) in [(62.0, (lv + 1).to_string()), (110.0, "-".to_string()), (165.0, ["6", "4", "3", "3"][lv].to_string()), (255.0, pack.into()), (305.0, "9".into()), (345.0, fast.into()), (402.0, sp.into())] {
+                for (x, c) in [
+                    (62.0, (lv + 1).to_string()),
+                    (110.0, "-".to_string()),
+                    (165.0, ["6", "4", "3", "3"][lv].to_string()),
+                    (255.0, pack.into()),
+                    (305.0, "9".into()),
+                    (345.0, fast.into()),
+                    (402.0, sp.into()),
+                ] {
                     v.push(t(&c, x, y));
                 }
             }
@@ -1196,8 +1300,12 @@ mod tests {
 
     /// A wall element as `model.build` makes it: a box along `a`-`b`, 6 3/4" thick, of type P9.
     fn wall_el(d: &mut Drawing, level: &str, a: Vec2, b: Vec2, z0: f64) -> Handle {
+        wall_t(d, level, a, b, z0, 6.5)
+    }
+
+    fn wall_t(d: &mut Drawing, level: &str, a: Vec2, b: Vec2, z0: f64, t: f64) -> Handle {
         let mut m = super::super::super::wallgen::empty_mesh();
-        super::super::super::wallgen::add_box(&mut m, a, b, 6.5, z0, z0 + 120.0);
+        super::super::super::wallgen::add_box(&mut m, a, b, t, z0, z0 + 120.0);
         let mut tags = super::super::super::wallgen::tag(cadaddy_walk3d::Part::Wall, level, Handle(0x77));
         tags.push(RawTag { code: 1000, value: "type:P9".into() });
         d.add(&Space::Model, Common { xdata: tags.into(), ..Common::default() }, EntityKind::Mesh(m)).unwrap_or_default()
@@ -1268,6 +1376,8 @@ mod tests {
             wall_el(&mut d, "Level 1", Vec2::new(a.0, a.1), Vec2::new(b.0, b.1), 0.0);
             wall_el(&mut d, "Level 2", Vec2::new(a.0, a.1), Vec2::new(b.0, b.1), 130.0);
         }
+        // The second wall read twice: a sliver on its line (its panels are the wall's, once).
+        wall_t(&mut d, "Level 1", Vec2::new(0.0, 151.0), Vec2::new(240.0, 151.0), 0.0, 2.9);
         let mut sp = BuildingSpec { units_per_foot: 12.0, wall_types: vec![wood_2x6()], ..BuildingSpec::default() };
         docs.store(&mut sp);
         let only: BTreeSet<String> = ["framing".to_string()].into();
@@ -1276,7 +1386,10 @@ mod tests {
         assert_eq!(rep.len(), 2, "{out}");
         let l1 = &rep[0];
         assert_eq!((l1["lines"].as_u64(), l1["tagged_ft"].as_f64(), l1["sheathed_ft"].as_f64()), (Some(2), Some(40.0), Some(40.0)), "{l1}");
-        assert_eq!((l1["holdowns"].as_u64(), l1["holdowns_tagged"].as_u64(), l1["stud_packs"].as_u64(), l1["pack_studs"].as_u64()), (Some(4), Some(2), Some(4), Some(12)));
+        assert_eq!(
+            (l1["holdowns"].as_u64(), l1["holdowns_tagged"].as_u64(), l1["stud_packs"].as_u64(), l1["pack_studs"].as_u64()),
+            (Some(4), Some(2), Some(4), Some(12))
+        );
         // (240 - 2 x 12) / 16 → 14 bolts a line, from 12" in.
         assert_eq!(l1["sill_fasteners"].as_u64(), Some(28));
         let sheets = pieces(&d, "sheathing", "Level 1");
@@ -1293,7 +1406,11 @@ mod tests {
         // The storey over: carried up, its hold-downs (rods) at the same ends; no anchor bolts off
         // the slab.
         let l2 = &rep[1];
-        assert_eq!((l2["from"].as_str(), l2["lines"].as_u64(), l2["sheathed_ft"].as_f64(), l2["holdowns"].as_u64()), (Some("Level 1"), Some(2), Some(40.0), Some(4)), "{l2}");
+        assert_eq!(
+            (l2["from"].as_str(), l2["lines"].as_u64(), l2["sheathed_ft"].as_f64(), l2["holdowns"].as_u64()),
+            (Some("Level 1"), Some(2), Some(40.0), Some(4)),
+            "{l2}"
+        );
         assert_eq!(l2["sill_fasteners"].as_u64(), Some(0));
         // The cross wall is no shear wall.
         assert!(pieces(&d, "sheathing", "Level 1").iter().all(|e| prop(e, "shear_wall").is_some()));
@@ -1309,5 +1426,31 @@ mod tests {
         assert_eq!(Docs::of(&sp), docs);
         Docs::default().store(&mut sp);
         assert!(Docs::of(&sp).is_empty() && sp.trades.get("shear").is_none());
+    }
+}
+
+#[cfg(test)]
+mod probe_local {
+    use super::*;
+    #[test]
+    fn probe_dump() {
+        let Ok(s) = std::fs::read_to_string("/tmp/builder/work/q6790/s101.json") else { return };
+        let v: Vec<Value> = serde_json::from_str(&s).unwrap();
+        let texts: Vec<TextItem> = v
+            .iter()
+            .map(|t| TextItem {
+                value: t["v"].as_str().unwrap().into(),
+                at: Vec2::new(t["x"].as_f64().unwrap(), t["y"].as_f64().unwrap()),
+                height: t["h"].as_f64().unwrap(),
+                rotation: t["r"].as_f64().unwrap(),
+            })
+            .collect();
+        let r = Rules::default();
+        let (docs, boxes) = read_sheets(&[("S101".into(), texts.clone())], &r);
+        eprintln!("{}", serde_json::to_string_pretty(&docs).unwrap());
+        eprintln!("{boxes:?}");
+        let b: Vec<(Vec2, Vec2)> = boxes.iter().map(|x| (x.1, x.2)).collect();
+        let m = plan_marks(&texts, &docs, &b);
+        eprintln!("marks {} {:?}", m.len(), m.iter().take(5).collect::<Vec<_>>());
     }
 }
