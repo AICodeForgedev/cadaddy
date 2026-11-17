@@ -1505,7 +1505,8 @@ fn built_model(s: &Session, lines: &mut Vec<Line>, pieces: &TradePieces) -> Resu
     // mark's lines list the walls of its type on its level.
     let mut walls_of: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for e in d.model.iter().filter(|e| super::wallgen::made_as(e).as_deref() == Some("wall")).take(MAX_LINES) {
-        let ty = super::bimlook::made_tag(e, "type").unwrap_or_default();
+        // Its type now: a retype set on it outranks the one it was built as (Q6782).
+        let ty = super::tradeatoms::wall_type_of(e);
         let key = (super::bspec::made_level(e).unwrap_or_default().trim().to_ascii_lowercase(), ty.trim().to_ascii_uppercase());
         let v = walls_of.entry(key).or_default();
         if v.len() < MAX_LINE_ELEMENTS {
@@ -1582,7 +1583,7 @@ fn built_model(s: &Session, lines: &mut Vec<Line>, pieces: &TradePieces) -> Resu
                 }
                 if level.is_empty() {
                     level = super::bspec::made_level(e).unwrap_or_default();
-                    ty = super::bimlook::made_tag(e, "type").unwrap_or_default().trim().to_string();
+                    ty = super::tradeatoms::wall_type_of(e);
                 }
             }
             if lf <= 0.0 {

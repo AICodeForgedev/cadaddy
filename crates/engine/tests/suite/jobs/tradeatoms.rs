@@ -999,3 +999,124 @@ fn wall_board_stops_at_a_ceiling_drawn_under_its_membrane() {
     assert!(!room.is_empty() && room.iter().all(|z| (z - 104.5).abs() < 0.01), "{room:?}");
     assert!(!corridor.is_empty() && corridor.iter().all(|z| (z - joists).abs() < 0.01), "{corridor:?}");
 }
+
+/// The trade pieces laid on a wall (their `host`): their handles and properties.
+fn on_wall(s: &Session, wall: &str) -> Vec<(cadaddy_doc::Handle, cadaddy_doc::props::Props)> {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("atom"))
+        .map(|e| (e.handle, cadaddy_doc::props::read(&e.common.xdata)))
+        .filter(|(_, ps)| ps.get("host").is_some_and(|h| h.text() == wall))
+        .collect()
+}
+
+fn text_of(ps: &cadaddy_doc::props::Props, key: &str) -> String {
+    ps.get(key).map(|p| p.text()).unwrap_or_default()
+}
+
+/// The built wall of a type tag on a level.
+fn wall_of(s: &Session, ty: &str, level: &str) -> String {
+    let d = s.doc().unwrap();
+    let tag = format!("type:{ty}");
+    d.model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("wall"))
+        .find(|e| {
+            let tags: Vec<String> = e.common.xdata.iter().map(|t| t.value.to_string()).collect();
+            tags.get(2).is_some_and(|l| l == level) && tags.iter().any(|x| x == &tag)
+        })
+        .map(|e| e.handle.hex())
+        .unwrap_or_else(|| panic!("a {ty} wall on level {level}"))
+}
+
+/// Every piece on a wall is its type's: laid out for it, none of the old type's materials left,
+/// no board on the stucco face; the new type's rigid insulation, faced batts and stucco are there.
+fn assert_laid_as_exterior(pieces: &[(cadaddy_doc::Handle, cadaddy_doc::props::Props)], what: &str) {
+    assert!(!pieces.is_empty(), "{what}: pieces on the wall");
+    let summary: Vec<String> = pieces
+        .iter()
+        .map(|(_, ps)| format!("{}/{}/{}/{}", text_of(ps, "trade"), text_of(ps, "item"), text_of(ps, "wall_type"), text_of(ps, "face")))
+        .collect();
+    for (_, ps) in pieces {
+        let wt = text_of(ps, "wall_type");
+        assert!(wt.is_empty() || wt == "X2", "{what}: a piece laid out for {wt}: {summary:?}");
+        assert!(!text_of(ps, "item").to_ascii_lowercase().contains("sound batt"), "{what}: the old acoustic batts stayed: {summary:?}");
+        assert!(!(text_of(ps, "trade") == "drywall" && text_of(ps, "face") == "side 1"), "{what}: gypsum board on the stucco face: {summary:?}");
+    }
+    let has = |trade: &str, word: &str| {
+        pieces.iter().any(|(_, ps)| text_of(ps, "trade") == trade && text_of(ps, "item").to_ascii_lowercase().contains(word))
+    };
+    assert!(has("insulation", "rigid"), "{what}: the continuous rigid insulation: {summary:?}");
+    assert!(has("insulation", "thermal batt"), "{what}: the faced thermal batts: {summary:?}");
+    assert!(pieces.iter().any(|(_, ps)| text_of(ps, "trade") == "cladding"), "{what}: the stucco: {summary:?}");
+    assert!(has("drywall", "type c"), "{what}: the inside face's board: {summary:?}");
+}
+
+/// Q6782: a wall's layers belong to its type. Setting its type (interior partition → exterior
+/// wall) re-lays its layer pieces from the new type on that wall only; a hand-edited piece the new
+/// type also has stays, one it hasn't goes; a rebuild keeps it so.
+#[test]
+fn a_wall_retyped_takes_its_new_types_layers() {
+    let mut s = building();
+    let exterior = json!({"tag": "X2", "description": "EXTERIOR WALL", "external": true, "source": "sample legend, mark X2", "layers": layers(
+        json!([{"material": "7/8\" portland cement stucco", "thickness_in": 0.875, "category": "finish"},
+               {"material": "1\" continuous rigid insulation", "thickness_in": 1.0, "category": "insulation"},
+               {"material": "1/2\" wood structural panel sheathing", "thickness_in": 0.5, "category": "sheathing"}]),
+        json!([{"material": "3 5/8\" 20 ga metal studs", "thickness_in": 3.625, "category": "framing", "spacing_in": 16.0},
+               {"material": "kraft-faced thermal batt insulation", "thickness_in": 3.5, "category": "insulation", "in_cavity": true}]),
+        json!([{"material": "5/8\" Type C gypsum board", "thickness_in": 0.625, "category": "board"}]))});
+    s.execute("bspec.set", &json!({"spec": {"wall_types": [{"name": "X2", "thickness_in": 4.875, "from": "pairs", "assembly": exterior}]}})).unwrap();
+    let wall = wall_of(&s, "P1", "1");
+    let other = wall_of(&s, "P1", "2");
+    let before = on_wall(&s, &wall);
+    let other_before = on_wall(&s, &other).len();
+    assert!(before.iter().any(|(_, ps)| text_of(ps, "item").to_ascii_lowercase().contains("sound batt")), "the partition's batts");
+    // Two pieces edited by hand: a stud (the new type has the same studs) and a board on side 1
+    // (the new type's side 1 is stucco).
+    let stud = before.iter().find(|(_, ps)| text_of(ps, "kind") == "stud" || text_of(ps, "atom") == "stud").map(|(h, _)| h.hex());
+    let stud = stud.unwrap_or_else(|| {
+        before.iter().find(|(_, ps)| text_of(ps, "item").contains("metal studs")).map(|(h, _)| h.hex()).expect("a stud on the partition")
+    });
+    let board1 = before
+        .iter()
+        .find(|(_, ps)| text_of(ps, "trade") == "drywall" && text_of(ps, "face") == "side 1" && text_of(ps, "item").contains("Type C"))
+        .map(|(h, _)| h.hex())
+        .expect("a side 1 board");
+    for h in [&stud, &board1] {
+        s.execute("bim.props.set", &json!({"handle": h, "key": "field_note", "value": "checked on site"})).unwrap();
+    }
+    // The retype.
+    let r = s.execute("bim.props.set", &json!({"handle": wall, "key": "type", "value": "X2"})).unwrap();
+    assert!(r["relaid"]["walls"] == 1, "the wall's pieces re-laid: {r}");
+    let after = on_wall(&s, &wall);
+    assert_laid_as_exterior(&after, "after the retype");
+    let kept: Vec<String> = after.iter().map(|(h, _)| h.hex()).collect();
+    assert!(kept.contains(&stud), "the hand-edited stud the new type also has stays");
+    assert!(!kept.contains(&board1), "the hand-edited board the new type hasn't on that face goes");
+    let stud_ps = after.iter().find(|(h, _)| h.hex() == stud).map(|(_, ps)| ps.clone()).unwrap();
+    assert_eq!(text_of(&stud_ps, "wall_type"), "X2");
+    assert_eq!(text_of(&stud_ps, "field_note"), "checked on site", "its edit stays");
+    assert!(stud_ps.get("fire_rating").is_none(), "the old type's rating goes: {stud_ps:?}");
+    // That wall only.
+    let o = on_wall(&s, &other);
+    assert_eq!(o.len(), other_before, "the other partition is untouched");
+    assert!(o.iter().all(|(_, ps)| {
+        let t = text_of(ps, "wall_type");
+        t.is_empty() || t == "P1"
+    }));
+    // Setting it again changes nothing more.
+    let again = s.execute("bim.props.set", &json!({"handle": wall, "key": "type", "value": "X2"})).unwrap();
+    assert!(again.get("relaid").is_none(), "laid out as its type already: {again}");
+    // A rebuild from the prints keeps the retype (an override) and its layers.
+    s.execute("model.build", &json!({"force": true})).unwrap();
+    let wall = wall_of(&s, "P1", "1");
+    let rebuilt = on_wall(&s, &wall);
+    assert_laid_as_exterior(&rebuilt, "after a rebuild");
+    let props = s.execute("bim.props.get", &json!({"handle": wall})).unwrap();
+    assert_eq!(props["elements"][0]["props"]["type"]["value"], "X2", "{props}");
+    // The takeoff counts the new type's layers.
+    let rep = s.execute("bim.atoms.report", &json!({"trade": "insulation"})).unwrap();
+    // (the rigid boards are the new type's: the partitions have none)
+    assert!(rep["levels"][0]["level"] == "1" && n(&rep["totals"]["insulation"]["board"], "count") > 0.0, "{rep}");
+}
