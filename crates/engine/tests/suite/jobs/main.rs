@@ -110,6 +110,7 @@ mod propuse;
 mod ptdesign;
 mod puttypads;
 mod racewaygeom;
+mod racewayplace;
 mod racewaysupports;
 mod readerwire;
 mod rebuild_hand_made;
