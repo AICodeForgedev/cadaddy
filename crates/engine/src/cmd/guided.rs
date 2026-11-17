@@ -28942,6 +28942,7 @@ fn route_methods_step(s: &mut Session, job: &GuidedJob, docs: &[super::scope::Do
             methods: a.methods,
         }));
         super::conduitroute::spec_limits(&text, &section, &mut m);
+        m.places.merge(super::mepatoms::place::spec_places(&text, &section, super::mepatoms::rules()));
     }
     for doc in docs.iter().take(10_000) {
         for p in doc.paras.iter().take(10_000) {
@@ -28969,6 +28970,17 @@ fn route_methods_step(s: &mut Session, job: &GuidedJob, docs: &[super::scope::Do
         } else {
             format!("{} ({})", m.rated_box_remedy, m.rated_box_remedy_source)
         }
+    ));
+    progress_line(&format!(
+        "  raceway by place: outdoors {}; whips {} dry, {} wet{}",
+        if m.places.outdoor.is_empty() {
+            "not said (the rules' default)".to_string()
+        } else {
+            format!("{} ({})", m.places.outdoor.join("/"), m.places.outdoor_source)
+        },
+        if m.places.whip_dry.is_empty() { "not said".to_string() } else { m.places.whip_dry.join("/") },
+        if m.places.whip_wet.is_empty() { "not said".to_string() } else { m.places.whip_wet.join("/") },
+        m.places.whip_max_ft.map_or_else(String::new, |v| format!("; longest whip {v} ft"))
     ));
     progress_line(&format!(
         "  wiring methods for routing: {} application(s) from {} spec file(s); minimum raceway {}; circuits per homerun {}",

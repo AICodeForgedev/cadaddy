@@ -261,6 +261,22 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     for h in &old {
         d.model.remove(*h);
     }
+    // The equipment an earlier pass found a device beside to be the connection of (Q6748): found
+    // again below, so it follows its equipment as it stands.
+    let found_before: Vec<Handle> = d
+        .model
+        .iter()
+        .take(MAX_ELEMENTS)
+        .filter(|e| props::read(&e.common.xdata).get(SERVES_HANDLE).is_some_and(|p| p.source.kind == SourceKind::Computed))
+        .map(|e| e.handle)
+        .collect();
+    for h in &found_before {
+        let _ = d.modify_entity(*h, |e| {
+            let mut ps = props::read(&e.common.xdata);
+            ps.remove(SERVES_HANDLE);
+            e.common.xdata = props::write(&e.common.xdata, &ps).into();
+        });
+    }
     let served_by_hand: std::collections::BTreeSet<Handle> = d
         .model
         .iter()
@@ -376,6 +392,9 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let mut built: Vec<Value> = Vec::new();
     let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut adopted: Vec<(Handle, &Load)> = Vec::new();
+    // The devices of a load's circuit beside its housing that are its connection (its
+    // disconnect): the circuit goes on from each to the load's terminal box (Q6748).
+    let mut beside: Vec<(Handle, &Load)> = Vec::new();
     // Connections built for loads whose circuit no document names.
     let mut no_circuit = 0usize;
     for ld in &loads {
@@ -389,6 +408,18 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
                 .any(|dv| ld.gap(dv.at) <= at_reach || (ld.gap(dv.at) <= reach && rule.is_connection(&dv.kind)));
         if have {
             connected += 1;
+            // Its connection standing apart from its housing: the whip goes on from it.
+            let conn = devices
+                .iter()
+                .filter(|dv| same(dv) && !ld.circuit.is_empty() && dv.circuit == ld.circuit && rule.is_connection(&dv.kind))
+                .map(|dv| (dv.handle, ld.gap(dv.at)))
+                .filter(|(_, g)| *g > upf / 96.0 && *g <= reach)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((h, _)) = conn
+                && !served_by_hand.contains(&ld.handle)
+            {
+                beside.push((h, ld));
+            }
             continue;
         }
         // A disconnect drawn beside it with no circuit: its disconnect.
@@ -531,9 +562,27 @@ pub(crate) fn place(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });
     }
+    // Each connection found beside its load: the equipment it serves, for the whip on to it.
+    let mut whips_from = 0usize;
+    for (h, ld) in &beside {
+        let why = format!("the connection of {} beside its housing: the circuit {} goes on from it to its terminal box", ld.tag, ld.circuit);
+        let _ = d.modify_entity(*h, |e| {
+            let mut ps = props::read(&e.common.xdata);
+            if ps.get(SERVES_HANDLE).is_some() {
+                return;
+            }
+            ps.set(SERVES_HANDLE, Prop::new(ld.handle.hex(), Source::computed()).with_note(&why));
+            if ps.get("serves").is_none_or(|p| p.text().trim().is_empty()) {
+                ps.set("serves", Prop::new(ld.tag.clone(), Source::computed()).with_note(&why));
+            }
+            e.common.xdata = props::write(&e.common.xdata, &ps).into();
+            whips_from += 1;
+        });
+    }
     json!({
         "loads": loads.len(),
         "connected": connected,
+        "connections_beside": whips_from,
         "drawn_disconnects": adopted.len(),
         "built": by_kind.values().sum::<usize>(),
         "built_by_kind": by_kind,
