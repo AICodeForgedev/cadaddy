@@ -4403,6 +4403,12 @@
     "HVAC"
    ]
   },
+  "sheets.header_disciplines": {
+   "source": "The disciplines whose sheets that aren't plans print the wood header schedule and the typical opening details (drafting convention: the structural typical details and schedules).",
+   "words": [
+    "S"
+   ]
+  },
   "sheets.mount_note_disciplines": {
    "source": "The disciplines whose sheets that aren't plans may list mounting heights in their notes: the general (accessibility) sheets, the architecture's, the trades'. (drafting convention; moved from guided.rs `MOUNT_NOTE_DISCIPLINES`)",
    "words": [
