@@ -147,7 +147,14 @@ fn rule_value(text: &str) -> Value {
 impl Rules {
     /// The rules for a drawing: the data, its spec's documents and its project rules.
     pub(crate) fn of(d: &Drawing, sp: &BuildingSpec) -> Rules {
-        let mut r = Rules { facts: docs::facts_of(sp), headers: headers::Docs::of(sp), sections: sections::Docs::of(sp), shear: shear::Docs::of(sp), layer_docs: details::LayerDocs::of(sp), ..Rules::default() };
+        let mut r = Rules {
+            facts: docs::facts_of(sp),
+            headers: headers::Docs::of(sp),
+            sections: sections::Docs::of(sp),
+            shear: shear::Docs::of(sp),
+            layer_docs: details::LayerDocs::of(sp),
+            ..Rules::default()
+        };
         let from_plans = docs::roof_plan_facts(sp, &r.facts);
         r.facts.extend(from_plans);
         let floors = docs::floor_plan_facts(sp, &r.facts);

@@ -1019,10 +1019,7 @@ fn free_parts(covered: &[(f64, f64)], a: f64, b: f64) -> Vec<(f64, f64)> {
 fn core_face(w: &Wall, sp: &BuildingSpec, k: f64, sign: f64) -> f64 {
     let asm = sp.wall_types.iter().find(|t| !w.wall_type.is_empty() && t.name.eq_ignore_ascii_case(&w.wall_type)).and_then(|t| t.assembly.as_ref());
     asm.and_then(|a| {
-        place_layers(a, k)
-            .into_iter()
-            .find(|p| p.layer.category == "framing" && !p.layer.in_cavity)
-            .map(|p| sign * (p.off * sign + p.depth / 2.0))
+        place_layers(a, k).into_iter().find(|p| p.layer.category == "framing" && !p.layer.in_cavity).map(|p| sign * (p.off * sign + p.depth / 2.0))
     })
     .unwrap_or(sign * w.t / 2.0)
 }
