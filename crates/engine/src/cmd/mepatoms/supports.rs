@@ -176,10 +176,7 @@ impl Overhead {
                 }
             }
         }
-        seen.into_iter()
-            .filter_map(|i| self.members.get(i))
-            .filter(|m| m.z0 > z && seg_dist(p, m.a, m.b) <= r + m.half)
-            .collect()
+        seen.into_iter().filter_map(|i| self.members.get(i)).filter(|m| m.z0 > z && seg_dist(p, m.a, m.b) <= r + m.half).collect()
     }
 }
 
@@ -189,6 +186,54 @@ fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let l2 = d.len2();
     let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
     p.dist(a + d * t)
+}
+
+/// Where a rod stands along its strut, its top (None: the leg's structure), what it hangs from,
+/// whether it slid along the strut to a member, and the bridge strut's ends (plan) when it hangs
+/// from one.
+#[derive(Clone, Copy, Debug)]
+struct RodSpot {
+    s: f64,
+    top: Option<f64>,
+    hang: Hang,
+    slid: bool,
+    bridge: Option<(Vec2, Vec2)>,
+}
+
+impl RodSpot {
+    fn new(s: f64, top: Option<f64>, hang: Hang, slid: bool) -> RodSpot {
+        RodSpot { s, top, hang, slid, bridge: None }
+    }
+}
+
+/// The plural of a member's kind (`joists`, `trusses`).
+fn plural(k: &str) -> String {
+    if k.ends_with('s') { format!("{k}es") } else { format!("{k}s") }
+}
+
+/// A strut across the bottoms of two members either side of plan point `p` (the first `m1`, the
+/// other the nearest running along it on the far side, its centreline within `2 reach` of `p`),
+/// square to them: its ends on their centrelines and the lower bottom of the two. None when no
+/// member is on the far side.
+fn bridge(o: &Overhead, p: Vec2, m1: &Member, reach: f64, z: f64) -> Option<(Vec2, Vec2, f64)> {
+    let mu = (m1.b - m1.a).normalized();
+    let nv = mu.perp();
+    let off1 = (m1.a - p).dot(nv);
+    let same = |m: &Member| m.a.dist(m1.a) <= 1e-9 && m.b.dist(m1.b) <= 1e-9;
+    let m2 = o
+        .near(p, 2.0 * reach, z)
+        .into_iter()
+        .filter(|m| !same(m) && runs_along(m, mu))
+        .filter_map(|m| {
+            let off2 = (m.a - p).dot(nv);
+            // On the far side, its centreline passing p's spot (not ending short of it).
+            let ok = off2 * off1 < 0.0 && seg_dist(p, m.a, m.b) <= off2.abs() + m.half + 1e-6;
+            ok.then_some((off2, m))
+        })
+        .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))?;
+    let (a, b) = (p + nv * off1, p + nv * m2.0);
+    let top = m1.z0.min(m2.1.z0);
+    (a.is_finite() && b.is_finite() && top.is_finite()).then_some((a, b, top))
 }
 
 /// Whether member `m` runs along plan direction `dir` (a unit vector).
@@ -202,6 +247,9 @@ fn runs_along(m: &Member, dir: Vec2) -> bool {
 enum Hang {
     /// The bottom of a framing member over it.
     Member(&'static str),
+    /// A strut fastened across the bottoms of the two members either side of it (the rod
+    /// between two members, none over its spot).
+    Bridge(&'static str),
     /// The bottom of the framing over the level, no member within reach (counted for review).
     BesideMember(&'static str),
     /// The level's structure without members: its documented framing or floor assembly, else
@@ -275,6 +323,8 @@ pub(crate) struct Planned {
     /// bottom with no member within reach; the structure where no member is built over the level.
     pub rods_on_member: usize,
     pub rods_beside_member: usize,
+    /// Rods hung from a strut bridged across the bottoms of two members (none over its spot).
+    pub rods_on_bridge: usize,
     pub rods_on_structure: usize,
     /// Trapezes moved along their bank to stand under a member, rods slid along a strut to one.
     pub trapezes_moved: usize,
@@ -552,7 +602,8 @@ fn banks(legs: &[Leg], placed: &[Placed], straps: &[Strap], r: &SupportRules, up
         let overhead: Option<Arc<Overhead>> =
             if bucket < 180 { members.iter().find_map(|p| legs.get(p.leg).and_then(|l| l.over.clone())).filter(|o| !o.is_empty()) } else { None };
         let reach = r.rod_member_reach_in.max(0.0) * inch;
-        let gap = overhead.as_ref().and_then(|o| members.first().and_then(|p| legs.get(p.leg)).and_then(|l| member_gap(o, l, u, reach))).unwrap_or(0.0);
+        let gap =
+            overhead.as_ref().and_then(|o| members.first().and_then(|p| legs.get(p.leg)).and_then(|l| member_gap(o, l, u, reach))).unwrap_or(0.0);
         let reach = reach.min(gap + 1e-6);
         // The stretches where the same raceways run side by side.
         let mut cuts: Vec<f64> = members.iter().flat_map(|p| [p.t0, p.t1]).collect();
@@ -791,23 +842,13 @@ fn trapeze_shift(o: &Overhead, held: &[(usize, Vec3)], u: Vec3, ranges: &[(f64, 
 /// within reach; else the structure the leg knows (None: the leg's top). Each spot: (along, top,
 /// what it hangs from, slid).
 #[allow(clippy::too_many_arguments)]
-fn rod_spots(
-    legs: &[Leg],
-    first: usize,
-    p0: Vec3,
-    across: Vec3,
-    lo: f64,
-    hi: f64,
-    strut_top: f64,
-    r: &SupportRules,
-    upf: f64,
-) -> Vec<(f64, Option<f64>, Hang, bool)> {
+fn rod_spots(legs: &[Leg], first: usize, p0: Vec3, across: Vec3, lo: f64, hi: f64, strut_top: f64, r: &SupportRules, upf: f64) -> Vec<RodSpot> {
     let inch = upf / 12.0;
     let over = r.strut_overhang_in.max(0.0) * inch;
     let n = r.rods_per_trapeze.min(8);
     let nominal = |k: usize| if n <= 1 { (lo + hi) / 2.0 } else { lo + over / 2.0 + (hi - lo - over) * k as f64 / (n - 1) as f64 };
     let Some(o) = legs.get(first).and_then(|l| l.over.as_deref()).filter(|o| !o.is_empty()) else {
-        return (0..n).map(|k| (nominal(k), None, Hang::Structure, false)).collect();
+        return (0..n).map(|k| RodSpot::new(nominal(k), None, Hang::Structure, false)).collect();
     };
     let reach = if r.rod_member_reach_in.is_finite() { r.rod_member_reach_in.max(0.0) * inch } else { 0.0 };
     let q0 = Vec2::new(p0.x, p0.y);
@@ -846,7 +887,7 @@ fn rod_spots(
         let on = o.near(p, 0.0, strut_top).into_iter().min_by(|a, b| a.z0.total_cmp(&b.z0));
         if let Some(m) = on {
             used.push(s0);
-            out.push((s0, Some(m.z0), Hang::Member(m.kind), false));
+            out.push(RodSpot::new(s0, Some(m.z0), Hang::Member(m.kind), false));
             continue;
         }
         let pick = crossings
@@ -855,13 +896,18 @@ fn rod_spots(
             .min_by(|a, b| (a.0 - s0).abs().total_cmp(&(b.0 - s0).abs()));
         if let Some((s, m)) = pick {
             used.push(*s);
-            out.push((*s, Some(m.z0), Hang::Member(m.kind), (s - s0).abs() > inch / 16.0));
+            out.push(RodSpot::new(*s, Some(m.z0), Hang::Member(m.kind), (s - s0).abs() > inch / 16.0));
             continue;
         }
         let beside = o.near(p, reach, strut_top).into_iter().min_by(|a, b| seg_dist(p, a.a, a.b).total_cmp(&seg_dist(p, b.a, b.b)));
+        // Between two members: a strut bridged across their bottoms holds it; one alone near it:
+        // its bottom, counted for review.
         match beside {
-            Some(m) => out.push((s0, Some(m.z0), Hang::BesideMember(m.kind), false)),
-            None => out.push((s0, None, Hang::Structure, false)),
+            Some(m) => match bridge(o, p, m, reach, strut_top) {
+                Some((a, b, top)) => out.push(RodSpot { s: s0, top: Some(top), hang: Hang::Bridge(m.kind), slid: false, bridge: Some((a, b)) }),
+                None => out.push(RodSpot::new(s0, Some(m.z0), Hang::BesideMember(m.kind), false)),
+            },
+            None => out.push(RodSpot::new(s0, None, Hang::Structure, false)),
         }
     }
     out
@@ -910,9 +956,9 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
     let floor = held.iter().filter_map(|(i, _)| legs.get(*i).and_then(surface)).reduce(f64::max).filter(|_| !r.roof_support_item.is_empty());
     // A hung trapeze's rods, each where its top is fixed (Q6747); the strut reaches past each.
     let rods = if vertical || floor.is_some() { Vec::new() } else { rod_spots(legs, first, p0, across, lo, hi, z + depth / 2.0, r, upf) };
-    for (s, ..) in &rods {
-        lo = lo.min(s - over / 2.0);
-        hi = hi.max(s + over / 2.0);
+    for x in &rods {
+        lo = lo.min(x.s - over / 2.0);
+        hi = hi.max(x.s + over / 2.0);
     }
     let (sa, sb) = (at(lo), at(hi));
     let strut_ft = (hi - lo) / upf;
@@ -975,8 +1021,9 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
     let structure = legs.get(first).and_then(|l| l.top_z).filter(|t| t.is_finite() && *t > z + inch);
     let top_from = legs.get(first).map_or("", |l| l.top_from);
     let fallback = structure.unwrap_or(z + r.rod_default_ft.max(0.0) * upf);
-    for &(s, top, hang, slid) in &rods {
-        let top = top.unwrap_or(fallback);
+    for spot in &rods {
+        let (s, hang, slid) = (spot.s, spot.hang, spot.slid);
+        let top = spot.top.unwrap_or(fallback);
         let foot = at(s);
         let head = Vec3::new(foot.x, foot.y, top);
         let rod_ft = (top - z) / upf;
@@ -992,9 +1039,13 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
                 out.rods_on_member += 1;
                 (format!("bottom of {k} over it"), &r.member_anchor_item, r.member_source.clone())
             }
+            Hang::Bridge(k) => {
+                out.rods_on_bridge += 1;
+                (format!("strut bridged across the bottoms of two {}", plural(k)), &r.member_anchor_item, r.member_source.clone())
+            }
             Hang::BesideMember(k) => {
                 out.rods_beside_member += 1;
-                (format!("bottom of the {k}s over the level (no {k} within reach)"), &r.member_anchor_item, r.member_source.clone())
+                (format!("bottom of the {} over the level (no {k} within reach)", plural(k)), &r.member_anchor_item, r.member_source.clone())
             }
             Hang::Structure => {
                 out.rods_on_structure += 1;
@@ -1012,15 +1063,65 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
         }
         out.rod_ft += rod_ft;
         out.pieces.push(NewPiece { atom: rod, ctx_of: shared, shared: true });
-        for _ in 0..r.anchors_per_rod.min(4) {
-            let ai = base + out.pieces.len();
-            let mut a = Atom::fitting("support_anchor", anchor_item.clone(), "anchor", &r.rod_size, head, Vec3::Z, 0.6, &r.anchor_source);
-            a.extra.push(("hangs_from", hangs.clone(), "computed".into()));
-            a.connects = vec![ri];
+        if let (Hang::Bridge(_), Some((ba, bb))) = (hang, spot.bridge) {
+            // The bridge: a strut square across the two members' bottoms, fixed to each by the
+            // member's hanger; the rod through it, a nut and washer under and over it.
+            let zc = top - depth / 2.0;
+            let (pa, pb) = (Vec3::new(ba.x, ba.y, zc), Vec3::new(bb.x, bb.y, zc));
+            let len_ft = (pb - pa).len() / upf;
+            let bi = base + out.pieces.len();
+            let mut br =
+                Atom::fitting("strut", r.strut_item.clone(), "strut", &r.strut_size, pa, pb - pa, r.strut_depth_in.max(0.5), &r.strut_source);
+            br.b = pb;
+            br.length_ft = len_ft;
+            br.extra.push(("support", "bridge strut".into(), r.member_source.clone()));
+            br.connects = vec![ri];
             if let Some(x) = out.pieces.get_mut(ri - base) {
-                x.atom.connects.push(ai);
+                x.atom.connects.push(bi);
             }
-            out.pieces.push(NewPiece { atom: a, ctx_of: shared, shared: true });
+            out.strut_ft += len_ft;
+            out.pieces.push(NewPiece { atom: br, ctx_of: shared, shared: true });
+            for end in [ba, bb] {
+                let ai = base + out.pieces.len();
+                let mut a = Atom::fitting(
+                    "support_anchor",
+                    anchor_item.clone(),
+                    "anchor",
+                    &r.rod_size,
+                    Vec3::new(end.x, end.y, top),
+                    Vec3::Z,
+                    0.6,
+                    &r.anchor_source,
+                );
+                a.extra.push(("hangs_from", hangs.clone(), "computed".into()));
+                a.connects = vec![bi];
+                if let Some(x) = out.pieces.get_mut(bi - base) {
+                    x.atom.connects.push(ai);
+                }
+                out.pieces.push(NewPiece { atom: a, ctx_of: shared, shared: true });
+            }
+            for n in 0..r.nuts_per_rod.min(8) {
+                let ni = base + out.pieces.len();
+                let dz = if n % 2 == 0 { -depth } else { 0.0 };
+                let mut a =
+                    Atom::fitting("strut_nut", r.nut_item.clone(), "nut", &r.rod_size, head + Vec3::new(0.0, 0.0, dz), Vec3::Z, 0.6, &r.nut_source);
+                a.connects = vec![ri];
+                if let Some(x) = out.pieces.get_mut(ri - base) {
+                    x.atom.connects.push(ni);
+                }
+                out.pieces.push(NewPiece { atom: a, ctx_of: shared, shared: true });
+            }
+        } else {
+            for _ in 0..r.anchors_per_rod.min(4) {
+                let ai = base + out.pieces.len();
+                let mut a = Atom::fitting("support_anchor", anchor_item.clone(), "anchor", &r.rod_size, head, Vec3::Z, 0.6, &r.anchor_source);
+                a.extra.push(("hangs_from", hangs.clone(), "computed".into()));
+                a.connects = vec![ri];
+                if let Some(x) = out.pieces.get_mut(ri - base) {
+                    x.atom.connects.push(ai);
+                }
+                out.pieces.push(NewPiece { atom: a, ctx_of: shared, shared: true });
+            }
         }
         for n in 0..r.nuts_per_rod.min(8) {
             let ni = base + out.pieces.len();
@@ -1388,11 +1489,14 @@ mod tests {
         }
     }
 
-    /// No member near: the rod keeps the structure the leg knows; members far apart: the bottom
-    /// of the nearest within reach, counted apart.
+    /// No member near: the rod keeps the structure the leg knows; one member near but none over
+    /// its spot: that member's bottom, counted apart for review.
     #[test]
     fn a_rod_with_no_member_near_keeps_the_structure() {
-        let far = Arc::new(Overhead::new(vec![Member { a: Vec2::new(5000.0, 0.0), b: Vec2::new(5000.0, 100.0), half: 1.0, z0: 100.0, z1: 116.0, kind: "joist" }], 12.0));
+        let far = Arc::new(Overhead::new(
+            vec![Member { a: Vec2::new(5000.0, 0.0), b: Vec2::new(5000.0, 100.0), half: 1.0, z0: 100.0, z1: 116.0, kind: "joist" }],
+            12.0,
+        ));
         let p = plan(&bank_under(&far), &[], &[], &rules(), 12.0, 0, usize::MAX);
         assert!(p.trapezes >= 5 && p.rods_on_structure == 2 * p.trapezes, "{p:?}");
         assert!(p.pieces.iter().filter(|x| x.atom.kind == "rod").all(|x| (x.atom.b.z - 114.0).abs() < 1e-9));
@@ -1437,6 +1541,40 @@ mod tests {
         }
         let p = plan(&legs, &[], &[], &rules(), 12.0, 0, usize::MAX);
         assert!(p.trapezes >= 5 && p.rods_on_structure == 2 * p.trapezes, "{p:?}");
+    }
+
+    /// Q6747: a rod between two members with none over its spot (members across a 4 ft bank 40"
+    /// apart, the bank's start between them, the nearer member off its end): it hangs from a
+    /// strut bridged square across the two members' bottoms, fixed to each, never from the air
+    /// between them. The trapeze at the bank's other end moves under the member it reaches.
+    #[test]
+    fn a_rod_between_two_members_hangs_from_a_bridge_across_them() {
+        let across = |x: f64| Member { a: Vec2::new(x, -240.0), b: Vec2::new(x, 240.0), half: 1.0, z0: 100.0, z1: 116.0, kind: "joist" };
+        let o = Arc::new(Overhead::new(vec![across(-10.0), across(30.0), across(70.0)], 12.0));
+        let mut legs = bank_under(&o);
+        for l in &mut legs {
+            l.b.x = 48.0;
+        }
+        let p = plan(&legs, &[], &[], &rules(), 12.0, 0, usize::MAX);
+        assert_eq!((p.trapezes, p.rods_on_bridge, p.rods_on_member, p.trapezes_moved), (2, 2, 2, 1), "{p:?}");
+        let bridges: Vec<&Atom> =
+            p.pieces.iter().map(|x| &x.atom).filter(|a| a.kind == "strut" && a.extra.iter().any(|e| e.1 == "bridge strut")).collect();
+        assert_eq!(bridges.len(), 2);
+        for b in &bridges {
+            // Square across the joists, from one's centreline to the other's, its top at their bottom.
+            let (x0, x1) = (b.a.x.min(b.b.x), b.a.x.max(b.b.x));
+            assert!((x0 + 10.0).abs() < 1e-6 && (x1 - 30.0).abs() < 1e-6 && (b.a.y - b.b.y).abs() < 1e-6, "{b:?}");
+            assert!((b.a.z + rules().strut_depth_in / 2.0 - 100.0).abs() < 1e-6, "{b:?}");
+            assert!((b.length_ft - 40.0 / 12.0).abs() < 1e-9);
+        }
+        for x in p.pieces.iter().filter(|x| x.atom.kind == "rod") {
+            assert!((x.atom.b.z - 100.0).abs() < 1e-9, "{:?}", x.atom);
+            let on = (x.atom.a.x - 30.0).abs() < 1e-6;
+            let bridged = x.atom.extra.iter().any(|e| e.1.contains("bridged across the bottoms of two joists"));
+            assert!(on != bridged, "under the member or on a bridge: {:?}", x.atom);
+        }
+        // Each bridge fixed to both members; each rod under a member by its own hanger.
+        assert_eq!(p.pieces.iter().filter(|x| x.atom.kind == "support_anchor").count(), 2 * 2 + 2);
     }
 
     #[test]
