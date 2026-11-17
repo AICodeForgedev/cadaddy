@@ -224,6 +224,7 @@ pub(crate) mod plumbproducts;
 pub(crate) mod powerpacks;
 pub(crate) mod printcond;
 pub(crate) mod printfp;
+pub(crate) mod ptdesign;
 pub(crate) mod printmep;
 pub mod printrev;
 pub mod printset;
@@ -965,6 +966,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(exterior::specs());
         v.extend(stairs::specs());
         v.extend(hoistway::specs());
+        v.extend(ptdesign::specs());
         v.extend(autospec::specs());
         v.extend(verify::specs());
         v.extend(imagetrace::specs());
