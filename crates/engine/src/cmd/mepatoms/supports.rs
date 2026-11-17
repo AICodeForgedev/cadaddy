@@ -9,10 +9,18 @@
 //! (Q6685), nothing is overhead to hang from: a bank's strut rests on rooftop bases standing on
 //! the roof surface and a raceway run alone has a base under each strap, never a rod up into
 //! the air. Rules: `supports` in `mepatoms.json`.
+//!
+//! A trapeze's rods hang from the underside of the structure over the level (Q6747): the bottom
+//! of the framing members built over it (a joist's bottom flange, a truss's bottom chord) where
+//! there are some, each rod landing on a member (the trapeze set under a member running along its
+//! strut, a rod slid along its strut to a member crossing it, the strut lengthened to reach),
+//! else the floor assembly over the level as its documents give it, else the slab. A rod never
+//! ends inside the members' depth.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
-use cadaddy_geom::Vec3;
+use cadaddy_geom::{Vec2, Vec3};
 use serde::Deserialize;
 
 use super::{Atom, support_stations};
@@ -68,6 +76,127 @@ pub(crate) struct SupportRules {
     pub roof_supports_per_trapeze: usize,
     pub roof_support_block_in: f64,
     pub roof_support_source: String,
+    /// How far (inches, in plan) a trapeze or one of its rods may move to land on a framing
+    /// member over it (Q6747), the anchor that fixes a rod to a member, and why.
+    pub rod_member_reach_in: f64,
+    pub member_anchor_item: String,
+    pub member_source: String,
+}
+
+/// A framing member over a level a rod may hang from (Q6747): its centreline in plan, half its
+/// width, its bottom and top (sheet units), and what it is (`joist`, `truss`, `rim`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Member {
+    pub a: Vec2,
+    pub b: Vec2,
+    pub half: f64,
+    pub z0: f64,
+    pub z1: f64,
+    pub kind: &'static str,
+}
+
+/// Most members of one level looked at, and most plan cells one member fills.
+const MAX_MEMBERS: usize = 400_000;
+const MAX_MEMBER_CELLS: i64 = 4096;
+/// The members' plan index cell, feet.
+const MEMBER_CELL_FT: f64 = 4.0;
+/// A member whose way is within this angle (degrees) of a strut's runs along it; else it
+/// crosses it.
+const ALONG_DEG: f64 = 30.0;
+
+/// The framing members over one level, bucketed in plan.
+#[derive(Debug, Default)]
+pub(crate) struct Overhead {
+    members: Vec<Member>,
+    cell: f64,
+    grid: HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl Overhead {
+    /// The level's members (sheet units; `upf` sheet units per foot). Members not finite are
+    /// left out.
+    pub(crate) fn new(members: Vec<Member>, upf: f64) -> Overhead {
+        let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+        let cell = MEMBER_CELL_FT * upf;
+        let mut out = Overhead { members: Vec::new(), cell, grid: HashMap::new() };
+        for m in members.into_iter().take(MAX_MEMBERS) {
+            let ok = m.a.is_finite() && m.b.is_finite() && m.half.is_finite() && m.half >= 0.0 && m.z0.is_finite() && m.z1.is_finite();
+            if !ok || m.a.dist(m.b) <= 1e-9 {
+                continue;
+            }
+            let lo = m.a.min(m.b) - Vec2::new(m.half, m.half);
+            let hi = m.a.max(m.b) + Vec2::new(m.half, m.half);
+            let (x0, y0, x1, y1) = (out.c(lo.x), out.c(lo.y), out.c(hi.x), out.c(hi.y));
+            let (w, h) = (x1.saturating_sub(x0).saturating_add(1), y1.saturating_sub(y0).saturating_add(1));
+            if w <= 0 || h <= 0 || w.saturating_mul(h) > MAX_MEMBER_CELLS {
+                continue;
+            }
+            let i = out.members.len();
+            out.members.push(m);
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    out.grid.entry((x, y)).or_default().push(i);
+                }
+            }
+        }
+        out
+    }
+
+    fn c(&self, v: f64) -> i64 {
+        let k = (v / self.cell).floor();
+        if k.is_finite() { k.clamp(-1e12, 1e12) as i64 } else { 0 }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// The members within `r` of plan point `p` whose bottom is over `z` (each once).
+    fn near(&self, p: Vec2, r: f64, z: f64) -> Vec<&Member> {
+        let r = if r.is_finite() { r.max(0.0) } else { 0.0 };
+        let (x0, y0, x1, y1) = (self.c(p.x - r), self.c(p.y - r), self.c(p.x + r), self.c(p.y + r));
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        if x1.saturating_sub(x0).saturating_mul(y1.saturating_sub(y0)) > MAX_MEMBER_CELLS {
+            return Vec::new();
+        }
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for &i in self.grid.get(&(x, y)).into_iter().flatten() {
+                    seen.insert(i);
+                }
+            }
+        }
+        seen.into_iter()
+            .filter_map(|i| self.members.get(i))
+            .filter(|m| m.z0 > z && seg_dist(p, m.a, m.b) <= r + m.half)
+            .collect()
+    }
+}
+
+/// The distance from `p` to the segment `a`–`b`.
+fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let d = b - a;
+    let l2 = d.len2();
+    let t = if l2 > 1e-18 { ((p - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    p.dist(a + d * t)
+}
+
+/// Whether member `m` runs along plan direction `dir` (a unit vector).
+fn runs_along(m: &Member, dir: Vec2) -> bool {
+    let u = (m.b - m.a).normalized();
+    u.dot(dir).abs() >= ALONG_DEG.to_radians().cos()
+}
+
+/// What a rod's top is fixed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hang {
+    /// The bottom of a framing member over it.
+    Member(&'static str),
+    /// The bottom of the framing over the level, no member within reach (counted for review).
+    BesideMember(&'static str),
+    /// The level's structure without members: its documented framing or floor assembly, else
+    /// the slab (as the leg's `top_from` says).
+    Structure,
 }
 
 /// One straight piece of a raceway stick (sheet units).
@@ -86,8 +215,12 @@ pub(crate) struct Leg {
     pub size: String,
     /// Its material (`EMT`).
     pub ty: String,
-    /// The underside of the structure over it (sheet units), when known.
+    /// The underside of the structure over it (sheet units), when known, and what gives it (the
+    /// documented framing, the floor assembly, the slab).
     pub top_z: Option<f64>,
+    pub top_from: &'static str,
+    /// The framing members built over its level (Q6747): its trapezes' rods hang from them.
+    pub over: Option<Arc<Overhead>>,
     /// The surface it runs over (sheet units) where nothing is built over it (a roof): its
     /// supports stand on that, never hang (Q6685).
     pub rests_on: Option<f64>,
@@ -128,6 +261,14 @@ pub(crate) struct Planned {
     pub banks: usize,
     pub strut_ft: f64,
     pub rod_ft: f64,
+    /// Rods by what their top is fixed to (Q6747): a framing member over them; the framing's
+    /// bottom with no member within reach; the structure where no member is built over the level.
+    pub rods_on_member: usize,
+    pub rods_beside_member: usize,
+    pub rods_on_structure: usize,
+    /// Trapezes moved along their bank to stand under a member, rods slid along a strut to one.
+    pub trapezes_moved: usize,
+    pub rods_slid: usize,
 }
 
 /// A leg as the bank search sees it: its axis bucket, along coordinates and lateral position.
@@ -391,6 +532,15 @@ fn banks(legs: &[Leg], placed: &[Placed], straps: &[Strap], r: &SupportRules, up
         let Some(bucket) = members.first().map(|p| p.bucket) else { continue };
         let (u, _) = axis(bucket);
         out.banks += 1;
+        // The framing members built over a horizontal bank (Q6747). Where they run along its
+        // struts, each trapeze moves to stand under the nearest one along the raceways (at most
+        // half the gap between them, a whole gap inward at a stretch's end): the stations close up
+        // by that gap so none stands farther apart than the code allows.
+        let overhead: Option<Arc<Overhead>> =
+            if bucket < 180 { members.iter().find_map(|p| legs.get(p.leg).and_then(|l| l.over.clone())).filter(|o| !o.is_empty()) } else { None };
+        let reach = r.rod_member_reach_in.max(0.0) * inch;
+        let gap = overhead.as_ref().and_then(|o| members.first().and_then(|p| legs.get(p.leg)).and_then(|l| member_gap(o, l, u, reach))).unwrap_or(0.0);
+        let reach = reach.min(gap + 1e-6);
         // The stretches where the same raceways run side by side.
         let mut cuts: Vec<f64> = members.iter().flat_map(|p| [p.t0, p.t1]).collect();
         cuts.sort_by(f64::total_cmp);
@@ -469,6 +619,7 @@ fn banks(legs: &[Leg], placed: &[Placed], straps: &[Strap], r: &SupportRules, up
             if !spacing.is_finite() {
                 continue;
             }
+            let spacing = if gap > 0.0 { (spacing - gap / upf).max(spacing / 2.0) } else { spacing };
             for st in support_stations(len_ft, 0.0, spacing) {
                 let t = s0 + st * upf;
                 let q = (t / eps).round();
@@ -503,10 +654,177 @@ fn banks(legs: &[Leg], placed: &[Placed], straps: &[Strap], r: &SupportRules, up
                 continue;
             }
             let t = q as f64 * eps;
-            let held: Vec<(usize, Vec3)> = on.values().take(MAX_ON_SUPPORT).filter_map(|i| legs.get(*i).map(|l| (*i, point_at(l, u, t)))).collect();
+            let at_t = |t: f64| -> Vec<(usize, Vec3)> {
+                on.values().take(MAX_ON_SUPPORT).filter_map(|i| legs.get(*i).map(|l| (*i, point_at(l, u, t)))).collect()
+            };
+            let mut held = at_t(t);
+            // Under members running along its strut, the trapeze stands under one (Q6747).
+            if let Some(o) = &overhead {
+                let ranges: Vec<(f64, f64)> = on
+                    .values()
+                    .filter_map(|i| legs.get(*i))
+                    .map(|l| {
+                        let (ta, tb) = (dot(l.a, u), dot(l.b, u));
+                        (ta.min(tb) - eps, ta.max(tb) + eps)
+                    })
+                    .collect();
+                if let Some(d) = trapeze_shift(o, &held, u, &ranges, t, reach) {
+                    held = at_t(t + d);
+                    out.trapezes_moved += 1;
+                }
+            }
             support(legs, &held, bucket, r, upf, base, out);
         }
     }
+}
+
+/// Along the bank's way `u` (a unit plan vector), the signed distance from plan point `c` to the
+/// centreline of member `m` running across it; None when `m` runs along `u`.
+fn offset_along(m: &Member, c: Vec2, u: Vec2) -> Option<f64> {
+    let mu = (m.b - m.a).normalized();
+    let den = u.cross(mu);
+    if den.abs() < 1e-9 {
+        return None;
+    }
+    let d = (m.a - c).cross(mu) / den;
+    d.is_finite().then_some(d)
+}
+
+/// The widest gap (sheet units) along a bank's way `u` between the framing members over leg `l`
+/// that run along its struts (across `u`), looked for within twice `reach` of its middle: the
+/// farthest a trapeze moves to stand under one is half of it. None: no member runs along its
+/// struts there.
+fn member_gap(o: &Overhead, l: &Leg, u: Vec3, reach: f64) -> Option<f64> {
+    if !(reach.is_finite() && reach > 0.0) {
+        return None;
+    }
+    let mid = (l.a + l.b) * 0.5;
+    let c = Vec2::new(mid.x, mid.y);
+    let u2 = Vec2::new(u.x, u.y);
+    let mut offs: Vec<f64> =
+        o.near(c, 2.0 * reach, l.a.z.min(l.b.z)).into_iter().filter(|m| runs_along(m, u2.perp())).filter_map(|m| offset_along(m, c, u2)).collect();
+    if offs.is_empty() {
+        return None;
+    }
+    offs.sort_by(f64::total_cmp);
+    offs.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    let widest = offs.windows(2).filter_map(|w| if let [a, b] = w { Some(b - a) } else { None }).reduce(f64::max);
+    Some(widest.unwrap_or(2.0 * reach).min(2.0 * reach))
+}
+
+/// How far (sheet units, along the bank's way `u`) a trapeze holding `held` at along-coordinate
+/// `t` moves to stand under a framing member running along its strut (Q6747): the nearest within
+/// `max` that keeps it on every raceway it holds (`ranges`). None: no move (one is over it
+/// already, a member crosses its strut there and its rods slide to it, or none is near).
+fn trapeze_shift(o: &Overhead, held: &[(usize, Vec3)], u: Vec3, ranges: &[(f64, f64)], t: f64, max: f64) -> Option<f64> {
+    if !(max.is_finite() && max > 0.0) || held.is_empty() {
+        return None;
+    }
+    let n = held.len() as f64;
+    let sum = held.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, h| a + h.1);
+    let c = Vec2::new(sum.x / n, sum.y / n);
+    let z = held.iter().map(|h| h.1.z).fold(f64::INFINITY, f64::min);
+    let u2 = Vec2::new(u.x, u.y);
+    let near = o.near(c, max, z);
+    if near.iter().any(|m| !runs_along(m, u2.perp())) {
+        return None;
+    }
+    let mut best: Option<f64> = None;
+    for m in near {
+        let Some(d) = offset_along(m, c, u2) else { continue };
+        if d.abs() > max || seg_dist(c + u2 * d, m.a, m.b) > m.half + 1e-6 {
+            continue;
+        }
+        if !ranges.iter().all(|(a, b)| t + d >= *a && t + d <= *b) {
+            continue;
+        }
+        if best.is_none_or(|b| d.abs() < b.abs()) {
+            best = Some(d);
+        }
+    }
+    best.filter(|d| d.abs() > 1e-9)
+}
+
+/// Where each rod of a hung trapeze stands along its strut (from `p0` along `across`, the strut
+/// from `lo` to `hi`, its top at `strut_top`) and what its top is fixed to (Q6747): a member
+/// crossing the strut, the rod slid along the strut to it (the outer rods kept outside the
+/// raceways, the strut lengthened to reach), at most the rule's reach; else the member over its
+/// spot (the trapeze set under a member running along it); else the bottom of the nearest member
+/// within reach; else the structure the leg knows (None: the leg's top). Each spot: (along, top,
+/// what it hangs from, slid).
+#[allow(clippy::too_many_arguments)]
+fn rod_spots(
+    legs: &[Leg],
+    first: usize,
+    p0: Vec3,
+    across: Vec3,
+    lo: f64,
+    hi: f64,
+    strut_top: f64,
+    r: &SupportRules,
+    upf: f64,
+) -> Vec<(f64, Option<f64>, Hang, bool)> {
+    let inch = upf / 12.0;
+    let over = r.strut_overhang_in.max(0.0) * inch;
+    let n = r.rods_per_trapeze.min(8);
+    let nominal = |k: usize| if n <= 1 { (lo + hi) / 2.0 } else { lo + over / 2.0 + (hi - lo - over) * k as f64 / (n - 1) as f64 };
+    let Some(o) = legs.get(first).and_then(|l| l.over.as_deref()).filter(|o| !o.is_empty()) else {
+        return (0..n).map(|k| (nominal(k), None, Hang::Structure, false)).collect();
+    };
+    let reach = if r.rod_member_reach_in.is_finite() { r.rod_member_reach_in.max(0.0) * inch } else { 0.0 };
+    let q0 = Vec2::new(p0.x, p0.y);
+    let a2 = Vec2::new(across.x, across.y).normalized();
+    let plan_at = |s: f64| q0 + a2 * s;
+    // The members crossing the strut over it, by where each crosses its line.
+    let mid = plan_at((lo + hi) / 2.0);
+    let mut crossings: Vec<(f64, Member)> = o
+        .near(mid, (hi - lo).abs() / 2.0 + reach, strut_top)
+        .into_iter()
+        .filter(|m| !runs_along(m, a2))
+        .filter_map(|m| {
+            let s = offset_along(m, q0, a2)?;
+            (seg_dist(plan_at(s), m.a, m.b) <= m.half + 1e-6).then_some((s, *m))
+        })
+        .collect();
+    crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The raceways lie between these on the strut: an outer rod stays outside them.
+    let rod_r = r.rod_diameter_in.max(0.0) / 2.0 * inch;
+    let band = (lo + over - rod_r, hi - over + rod_r);
+    let mut used: Vec<f64> = Vec::new();
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let s0 = nominal(k);
+        let (min_s, max_s) = if n <= 1 {
+            (s0 - reach, s0 + reach)
+        } else if k == 0 {
+            (s0 - reach, band.0.max(s0))
+        } else if k + 1 == n {
+            (band.1.min(s0), s0 + reach)
+        } else {
+            (s0 - reach, s0 + reach)
+        };
+        let pick = crossings
+            .iter()
+            .filter(|(s, _)| *s >= min_s && *s <= max_s && !used.iter().any(|u| (u - s).abs() < inch))
+            .min_by(|a, b| (a.0 - s0).abs().total_cmp(&(b.0 - s0).abs()));
+        if let Some((s, m)) = pick {
+            used.push(*s);
+            out.push((*s, Some(m.z0), Hang::Member(m.kind), (s - s0).abs() > inch / 16.0));
+            continue;
+        }
+        let p = plan_at(s0);
+        let on = o.near(p, 0.0, strut_top).into_iter().min_by(|a, b| a.z0.total_cmp(&b.z0));
+        if let Some(m) = on {
+            out.push((s0, Some(m.z0), Hang::Member(m.kind), false));
+            continue;
+        }
+        let beside = o.near(p, reach, strut_top).into_iter().min_by(|a, b| seg_dist(p, a.a, a.b).total_cmp(&seg_dist(p, b.a, b.b)));
+        match beside {
+            Some(m) => out.push((s0, Some(m.z0), Hang::BesideMember(m.kind), false)),
+            None => out.push((s0, None, Hang::Structure, false)),
+        }
+    }
+    out
 }
 
 /// One support across the raceways `held` (leg, point on it).
@@ -540,7 +858,7 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
     if !(lo.is_finite() && hi.is_finite()) {
         return;
     }
-    let (lo, hi) = (lo - over, hi + over);
+    let (mut lo, mut hi) = (lo - over, hi + over);
     let depth = r.strut_depth_in.max(0.5) * inch;
     // A trapeze under the bank; a wall strut at the riser stack's height, behind it.
     let z = if vertical { p0.z } else { bottom - depth / 2.0 };
@@ -548,6 +866,14 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
         let q = p0 + across * s;
         Vec3::new(q.x, q.y, z)
     };
+    // Nothing over it (a roof): the strut rests on bases standing on the surface (Q6685).
+    let floor = held.iter().filter_map(|(i, _)| legs.get(*i).and_then(surface)).reduce(f64::max).filter(|_| !r.roof_support_item.is_empty());
+    // A hung trapeze's rods, each where its top is fixed (Q6747); the strut reaches past each.
+    let rods = if vertical || floor.is_some() { Vec::new() } else { rod_spots(legs, first, p0, across, lo, hi, z + depth / 2.0, r, upf) };
+    for (s, ..) in &rods {
+        lo = lo.min(s - over / 2.0);
+        hi = hi.max(s + over / 2.0);
+    }
     let (sa, sb) = (at(lo), at(hi));
     let strut_ft = (hi - lo) / upf;
     let si = base + out.pieces.len();
@@ -589,8 +915,7 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
     }
     // Nothing over it (a roof): the strut rests on bases standing on the surface, never on rods
     // up into the air (Q6685).
-    let floor = held.iter().filter_map(|(i, _)| legs.get(*i).and_then(surface)).reduce(f64::max);
-    if let Some(floor) = floor.filter(|_| !r.roof_support_item.is_empty()) {
+    if let Some(floor) = floor {
         out.roof_trapezes += 1;
         let n = r.roof_supports_per_trapeze.clamp(1, 8);
         for k in 0..n {
@@ -607,11 +932,11 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
         return;
     }
     out.trapezes += 1;
-    let top = legs.get(first).and_then(|l| l.top_z).filter(|t| t.is_finite() && *t > z + inch);
-    let top = top.unwrap_or(z + r.rod_default_ft.max(0.0) * upf);
-    let rods = r.rods_per_trapeze.min(8);
-    for k in 0..rods {
-        let s = if rods <= 1 { (lo + hi) / 2.0 } else { lo + over / 2.0 + (hi - lo - over) * k as f64 / (rods - 1) as f64 };
+    let structure = legs.get(first).and_then(|l| l.top_z).filter(|t| t.is_finite() && *t > z + inch);
+    let top_from = legs.get(first).map_or("", |l| l.top_from);
+    let fallback = structure.unwrap_or(z + r.rod_default_ft.max(0.0) * upf);
+    for &(s, top, hang, slid) in &rods {
+        let top = top.unwrap_or(fallback);
         let foot = at(s);
         let head = Vec3::new(foot.x, foot.y, top);
         let rod_ft = (top - z) / upf;
@@ -621,6 +946,27 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
         rod.b = head;
         rod.length_ft = rod_ft;
         rod.connects = vec![si];
+        // What its top is fixed to, and why there (Q6747).
+        let (hangs, anchor_item, why) = match hang {
+            Hang::Member(k) => {
+                out.rods_on_member += 1;
+                (format!("bottom of {k} over it"), &r.member_anchor_item, r.member_source.clone())
+            }
+            Hang::BesideMember(k) => {
+                out.rods_beside_member += 1;
+                (format!("bottom of the {k}s over the level (no {k} within reach)"), &r.member_anchor_item, r.member_source.clone())
+            }
+            Hang::Structure => {
+                out.rods_on_structure += 1;
+                let what = if structure.is_some() && !top_from.is_empty() { top_from } else { "structure not known: the rule's rod length" };
+                (format!("underside of the structure ({what})"), &r.anchor_item, r.rod_source.clone())
+            }
+        };
+        let anchor_item = if anchor_item.is_empty() { r.anchor_item.clone() } else { anchor_item.clone() };
+        if slid {
+            out.rods_slid += 1;
+        }
+        rod.extra.push(("hangs_from", hangs.clone(), why));
         if let Some(x) = out.pieces.get_mut(si - base) {
             x.atom.connects.push(ri);
         }
@@ -628,7 +974,8 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
         out.pieces.push(NewPiece { atom: rod, ctx_of: shared, shared: true });
         for _ in 0..r.anchors_per_rod.min(4) {
             let ai = base + out.pieces.len();
-            let mut a = Atom::fitting("support_anchor", r.anchor_item.clone(), "anchor", &r.rod_size, head, Vec3::Z, 0.6, &r.anchor_source);
+            let mut a = Atom::fitting("support_anchor", anchor_item.clone(), "anchor", &r.rod_size, head, Vec3::Z, 0.6, &r.anchor_source);
+            a.extra.push(("hangs_from", hangs.clone(), "computed".into()));
             a.connects = vec![ri];
             if let Some(x) = out.pieces.get_mut(ri - base) {
                 x.atom.connects.push(ai);
@@ -711,7 +1058,9 @@ mod tests {
             size: "1\"".into(),
             ty: "EMT".into(),
             top_z: Some(12.0 * 12.0),
+            top_from: "documented framing",
             rests_on: None,
+            over: None,
         }
     }
 
@@ -926,6 +1275,111 @@ mod tests {
         let b = leg(1, 1, [4.0, 0.0, 18.0], [4.0, 0.0, 110.0], 0.75);
         let p = plan(&[a, b], &[], &[120.0], &rules(), 12.0, 0, usize::MAX);
         assert_eq!((p.wall_struts, p.riser_clamps), (0, 0), "{p:?}");
+    }
+
+    /// 16" I-joists at 16" with their bottom at 102.5 (sheet units, inches), along `dir` (x: along
+    /// the bank; y: across it), the first at `first`.
+    fn joists(along_x: bool, first: f64) -> Arc<Overhead> {
+        let ms = (0..40)
+            .map(|k| {
+                let c = first + 16.0 * k as f64;
+                let (a, b) = if along_x { (Vec2::new(-120.0, c), Vec2::new(600.0, c)) } else { (Vec2::new(c, -240.0), Vec2::new(c, 240.0)) };
+                Member { a, b, half: 1.25, z0: 102.5, z1: 118.5, kind: "joist" }
+            })
+            .collect();
+        Arc::new(Overhead::new(ms, 12.0))
+    }
+
+    fn bank_under(o: &Arc<Overhead>) -> Vec<Leg> {
+        (0..3)
+            .map(|k| {
+                let mut l = leg(k, k, [0.0, 4.0 * k as f64, 96.0], [480.0, 4.0 * k as f64, 96.0], 1.0);
+                l.top_z = Some(114.0);
+                l.top_from = "the slab over it";
+                l.over = Some(o.clone());
+                l
+            })
+            .collect()
+    }
+
+    /// Q6747: joists running across the bank (along its struts): each trapeze stands under one,
+    /// every rod's top at the joists' bottom, never 6" under the floor inside their depth; the
+    /// supports stay within the code's spacing.
+    #[test]
+    fn a_trapeze_under_joists_along_its_strut_moves_under_one() {
+        let o = joists(false, 5.0);
+        let p = plan(&bank_under(&o), &[], &[], &rules(), 12.0, 0, usize::MAX);
+        assert!(p.trapezes >= 5 && p.trapezes_moved > 0, "{p:?}");
+        let rods: Vec<&Atom> = p.pieces.iter().filter(|x| x.atom.kind == "rod").map(|x| &x.atom).collect();
+        assert_eq!(rods.len(), 2 * p.trapezes);
+        for a in &rods {
+            assert!((a.b.z - 102.5).abs() < 1e-9, "at the joist's bottom: {a:?}");
+            let off = (a.a.x - 5.0).rem_euclid(16.0);
+            assert!(off <= 1.25 + 1e-6 || off >= 16.0 - 1.25 - 1e-6, "under a joist: x {}", a.a.x);
+            assert!(a.extra.iter().any(|e| e.0 == "hangs_from" && e.1.contains("joist")), "{a:?}");
+        }
+        assert_eq!((p.rods_on_member, p.rods_beside_member, p.rods_on_structure), (rods.len(), 0, 0));
+        let mut xs: Vec<f64> = p.pieces.iter().filter(|x| x.atom.kind == "strut").map(|x| x.atom.a.x).collect();
+        xs.sort_by(f64::total_cmp);
+        assert!(xs.windows(2).all(|w| matches!(w, [a, b] if b - a <= 120.0 + 1e-6)), "within 10 ft: {xs:?}");
+        assert!(xs.first().is_some_and(|x| *x >= -1e-6) && xs.last().is_some_and(|x| *x <= 480.0 + 1e-6), "on the raceways: {xs:?}");
+        // Each rod's anchor is the member's hanger.
+        let anchors: Vec<&Atom> = p.pieces.iter().filter(|x| x.atom.kind == "support_anchor").map(|x| &x.atom).collect();
+        assert!(!anchors.is_empty() && anchors.iter().all(|a| a.item == rules().member_anchor_item), "{anchors:?}");
+    }
+
+    /// Q6747: joists running along the bank cross its struts: each outer rod slides along the
+    /// strut to the nearest joist outside the raceways, the strut lengthened to reach it.
+    #[test]
+    fn rods_slide_along_the_strut_to_joists_crossing_it() {
+        let o = joists(true, -12.0);
+        let p = plan(&bank_under(&o), &[], &[], &rules(), 12.0, 0, usize::MAX);
+        assert_eq!(p.trapezes_moved, 0);
+        assert!(p.trapezes >= 5 && p.rods_slid == 2 * p.trapezes, "{p:?}");
+        for x in p.pieces.iter().filter(|x| x.atom.kind == "rod") {
+            let y = x.atom.a.y;
+            assert!((y + 12.0).abs() < 1e-6 || (y - 20.0).abs() < 1e-6, "outside the raceways, on a joist: {y}");
+            assert!((x.atom.b.z - 102.5).abs() < 1e-9);
+        }
+        for x in p.pieces.iter().filter(|x| x.atom.kind == "strut") {
+            let (lo, hi) = (x.atom.a.y.min(x.atom.b.y), x.atom.a.y.max(x.atom.b.y));
+            assert!(lo <= -13.5 + 1e-6 && hi >= 21.5 - 1e-6, "reaches past both rods: {lo}..{hi}");
+            assert!((x.atom.length_ft - (hi - lo) / 12.0).abs() < 1e-9);
+        }
+    }
+
+    /// No member near: the rod keeps the structure the leg knows; members far apart: the bottom
+    /// of the nearest within reach, counted apart.
+    #[test]
+    fn a_rod_with_no_member_near_keeps_the_structure() {
+        let far = Arc::new(Overhead::new(vec![Member { a: Vec2::new(5000.0, 0.0), b: Vec2::new(5000.0, 100.0), half: 1.0, z0: 100.0, z1: 116.0, kind: "joist" }], 12.0));
+        let p = plan(&bank_under(&far), &[], &[], &rules(), 12.0, 0, usize::MAX);
+        assert!(p.trapezes >= 5 && p.rods_on_structure == 2 * p.trapezes, "{p:?}");
+        assert!(p.pieces.iter().filter(|x| x.atom.kind == "rod").all(|x| (x.atom.b.z - 114.0).abs() < 1e-9));
+        // One member along the bank, over its middle raceway: no rod may stand there, so the
+        // rods take its bottom beside it (a member within reach), counted apart for review.
+        let side = Arc::new(Overhead::new(
+            vec![Member { a: Vec2::new(-100.0, 4.0), b: Vec2::new(600.0, 4.0), half: 1.0, z0: 100.0, z1: 116.0, kind: "joist" }],
+            12.0,
+        ));
+        let p = plan(&bank_under(&side), &[], &[], &rules(), 12.0, 0, usize::MAX);
+        assert!(p.trapezes >= 5 && p.rods_beside_member == 2 * p.trapezes, "{p:?}");
+        assert!(p.pieces.iter().filter(|x| x.atom.kind == "rod").all(|x| (x.atom.b.z - 100.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn hostile_members_are_bounded() {
+        let bad = vec![
+            Member { a: Vec2::new(f64::NAN, 0.0), b: Vec2::new(1.0, 0.0), half: 1.0, z0: 0.0, z1: 1.0, kind: "joist" },
+            Member { a: Vec2::new(-1e300, -1e300), b: Vec2::new(1e300, 1e300), half: 1.0, z0: 0.0, z1: 1.0, kind: "joist" },
+            Member { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 0.0), half: f64::INFINITY, z0: 0.0, z1: 1.0, kind: "joist" },
+        ];
+        let o = Overhead::new(bad, f64::NAN);
+        assert!(o.is_empty());
+        assert!(o.near(Vec2::new(0.0, 0.0), 1e300, f64::NEG_INFINITY).is_empty());
+        let o = Arc::new(o);
+        let p = plan(&bank_under(&o), &[], &[], &rules(), 12.0, 0, usize::MAX);
+        assert!(p.trapezes >= 5);
     }
 
     #[test]

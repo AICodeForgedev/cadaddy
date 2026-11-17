@@ -22,6 +22,8 @@ const MAX_DEVICES: usize = 100_000;
 const MAX_ATOMS: usize = 1_500_000;
 /// Most levels the supports pass looks at.
 const MAX_LEVELS_LOOKED: usize = 500;
+/// Most floor elements read for the structure over a level (Q6747).
+const MAX_FLOORS_LOOKED: usize = 20_000;
 /// Sides of a stick's or a cable's tube.
 pub(crate) const SIDES: u32 = 8;
 
@@ -3229,7 +3231,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
 
     // -- The raceways' supports beyond their straps (Q6353): banks on strut, risers clamped at
     // each floor. --
-    let (support_report, dropped) = support_atoms(sp, &mut atoms, upf, tol);
+    let framing_over = |level: &str| frame_cols.get_or_init(|| FrameCols::of(dr, sp, &moves, upf)).overhead(level, upf);
+    let (support_report, dropped) = support_atoms(dr, sp, &mut atoms, upf, tol, &framing_over);
 
     // -- Into the model: each atom an element; then what it connects to, by handle. --
     let mut handles: Vec<Option<Handle>> = Vec::with_capacity(atoms.len());
@@ -3619,19 +3622,33 @@ fn open_above(level: &str) -> bool {
 
 /// The raceways' supports beyond straps (Q6353, [`super::supports`]): the legs of every raceway
 /// stick above its floor, the straps on them, the floors over the lowest; the new pieces join
-/// `atoms`, and the straps they replace are returned so the build leaves them out.
-fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, tol: f64) -> (Value, BTreeSet<usize>) {
-    use super::supports::{Leg, Strap, plan};
+/// `atoms`, and the straps they replace are returned so the build leaves them out. A trapeze's
+/// rods hang from the framing members `framing` gives over a level (Q6747), else from the
+/// structure over it ([`structure_top`]).
+fn support_atoms(
+    d: &Drawing,
+    sp: &BuildingSpec,
+    atoms: &mut Vec<(Atom, AtomCtx)>,
+    upf: f64,
+    tol: f64,
+    framing: &dyn Fn(&str) -> Option<std::sync::Arc<super::supports::Overhead>>,
+) -> (Value, BTreeSet<usize>) {
+    use super::supports::{Leg, Overhead, Strap, plan};
     let rl = rules();
     let sr = &rl.supports;
     let heights = super::super::ceilheight::Rule::load();
-    // Each level's floor, the structure over it, and whether nothing is built over it (a roof or
-    // a parapet's top: its raceways stand on the surface, Q6685).
-    let mut floor_of: HashMap<String, (f64, Option<f64>, bool)> = HashMap::new();
+    // Each level's floor, the structure over it and what gives it, whether nothing is built over
+    // it (a roof or a parapet's top: its raceways stand on the surface, Q6685), and the framing
+    // members over it (Q6747).
+    type FloorOf = (f64, Option<f64>, &'static str, bool, Option<std::sync::Arc<Overhead>>);
+    let mut floor_of: HashMap<String, FloorOf> = HashMap::new();
+    let wants = atoms.iter().any(|(a, _)| a.kind == "conduit");
+    let floors = if wants { framed_floors(d) } else { HashMap::new() };
     for l in sp.levels.iter().take(MAX_LEVELS_LOOKED) {
         let open = open_above(&l.name);
-        let top = if open { None } else { super::super::ceilingseat::structure_under(sp, &l.name, &heights).map(|h| (l.elevation_ft + h) * upf) };
-        floor_of.insert(l.name.to_ascii_lowercase(), (l.elevation_ft * upf, top, open));
+        let (top, from) = if open { (None, "") } else { structure_top(&floors, sp, l, &heights).map_or((None, ""), |(h, w)| (Some(h * upf), w)) };
+        let over = if open || !wants { None } else { framing(&l.name) };
+        floor_of.insert(l.name.to_ascii_lowercase(), (l.elevation_ft * upf, top, from, open, over));
     }
     let mut floors: Vec<f64> = sp.levels.iter().take(MAX_LEVELS_LOOKED).map(|l| l.elevation_ft * upf).filter(|z| z.is_finite()).collect();
     floors.sort_by(f64::total_cmp);
@@ -3645,7 +3662,8 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
         match a.kind {
             "conduit" => {
                 let Some(rw) = rl.raceways.get(&a.ty) else { continue };
-                let (floor, top, open) = floor_of.get(&ctx.level.to_ascii_lowercase()).copied().unwrap_or((f64::NEG_INFINITY, None, false));
+                let (floor, top, top_from, open, over) =
+                    floor_of.get(&ctx.level.to_ascii_lowercase()).cloned().unwrap_or((f64::NEG_INFINITY, None, "", false, None));
                 let n = run_ids.len();
                 let run = if ctx.run.is_empty() { usize::MAX - i } else { *run_ids.entry(ctx.run.clone()).or_insert(n) };
                 let pts: Vec<Vec3> = if a.path.len() >= 2 { a.path.clone() } else { vec![a.a, a.b] };
@@ -3665,7 +3683,9 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
                         size: a.size.clone(),
                         ty: a.ty.clone(),
                         top_z: top,
+                        top_from,
                         rests_on: (open && floor.is_finite()).then_some(floor),
+                        over: over.clone(),
                     });
                 }
             }
@@ -3726,9 +3746,72 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
         "roofBases": planned.roof_bases,
         "strutFt": r1(planned.strut_ft),
         "rodFt": r1(planned.rod_ft),
+        // What the rods hang from (Q6747): a framing member over them, the framing's bottom with
+        // no member within reach, the structure where no member is built over the level.
+        "rodTops": {
+            "onMember": planned.rods_on_member,
+            "besideMember": planned.rods_beside_member,
+            "onStructure": planned.rods_on_structure,
+            "trapezesMoved": planned.trapezes_moved,
+            "rodsSlid": planned.rods_slid,
+            "source": sr.member_source,
+        },
         "source": sr.bank_source,
     });
     (report, planned.dropped)
+}
+
+/// The underside of the structure over a level (feet above the datum) and what gives it, where
+/// no framing member is built over it (Q6747): its documented framing (the next storey's floor
+/// framing or the roof's, [`ceilheight::structure_over`]); else the floor over it as built from
+/// its documents (its topping, deck and the members its notes name under them); else the slab.
+fn structure_top(
+    floors: &HashMap<String, f64>,
+    sp: &BuildingSpec,
+    l: &cadaddy_walk3d::Level,
+    heights: &super::super::ceilheight::Rule,
+) -> Option<(f64, &'static str)> {
+    if let Some((s, _)) = super::super::ceilheight::structure_over(sp, &l.name, heights) {
+        if s.is_finite() && s > l.elevation_ft && s <= l.elevation_ft + l.height_ft {
+            return Some((s, "the documented framing over it"));
+        }
+    }
+    if let Some(s) = assembly_under(floors, sp, l) {
+        return Some((s, "the floor assembly over it"));
+    }
+    super::super::ceilingseat::structure_under(sp, &l.name, heights).map(|h| (l.elevation_ft + h, "the slab over it"))
+}
+
+/// Each level's framed floor as built (by its lowercased name): the deepest of its floor
+/// elements' build-ups whose documents name the members under the deck (Q6408), inches: topping,
+/// deck and members.
+fn framed_floors(d: &Drawing) -> HashMap<String, f64> {
+    let mut out: HashMap<String, f64> = HashMap::new();
+    for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("floor")).take(MAX_FLOORS_LOOKED) {
+        let Some(level) = super::super::bspec::made_level(e) else { continue };
+        let Some(b) = super::super::floorasm::of_element(e).filter(|b| b.framed) else { continue };
+        let Some((member, _)) = b.member else { continue };
+        let inches = member + b.topping_in.unwrap_or(0.0) + b.deck_in.unwrap_or(0.0);
+        if inches.is_finite() && inches > 0.0 {
+            let x = out.entry(level.to_ascii_lowercase()).or_insert(inches);
+            *x = x.max(inches);
+        }
+    }
+    out
+}
+
+/// The bottom of the floor built over a level (feet above the datum) where its documents name the
+/// members under its deck ([`framed_floors`]): the next storey's elevation less its topping, deck
+/// and members. None where no such floor is built.
+fn assembly_under(floors: &HashMap<String, f64>, sp: &BuildingSpec, l: &cadaddy_walk3d::Level) -> Option<f64> {
+    let top = l.elevation_ft + l.height_ft;
+    if !(top.is_finite() && l.height_ft > 0.0) {
+        return None;
+    }
+    let above = sp.storeys().into_iter().filter(|(_, e)| (*e - top).abs() < 0.5 && *e > l.elevation_ft).map(|(n, _)| n).next()?;
+    let at = sp.level(&above).map(|a| a.elevation_ft).filter(|e| e.is_finite())?;
+    let s = at - floors.get(&above.to_ascii_lowercase())? / 12.0;
+    (s.is_finite() && s > l.elevation_ft && s <= top).then_some(s)
 }
 
 /// The splices in every box and every luminaire's own junction box (Q6349): from the
@@ -4304,8 +4387,9 @@ fn drop_top(pts: &[Vec3], end: usize, upf: f64) -> f64 {
 /// the level's plan; Q6631): where a run's drop into a box may not stand.
 #[derive(Default)]
 struct FrameCols {
-    /// By level (lowercased): each member's centreline ends, half its thickness, its bottom and top.
-    by_level: HashMap<String, Vec<(Vec2, Vec2, f64, f64, f64)>>,
+    /// By level (lowercased): each member's centreline ends, half its thickness, its bottom and
+    /// top, and what it is (`joist`, `truss`, `rim`).
+    by_level: HashMap<String, Vec<(Vec2, Vec2, f64, f64, f64, &'static str)>>,
 }
 
 impl FrameCols {
@@ -4313,7 +4397,7 @@ impl FrameCols {
         let members = super::super::tradeatoms::framing_members(d, sp);
         let by_level = super::super::conduitroute::framing_over_levels(d, sp, &members, moves, upf)
             .into_iter()
-            .map(|(k, v)| (k, v.into_iter().map(|(o, f)| (f.a, f.b, f.t / 2.0, o.lo.z, o.hi.z)).collect()))
+            .map(|(k, v)| (k, v.into_iter().map(|(o, f)| (f.a, f.b, f.t / 2.0, o.lo.z, o.hi.z, frame_word(f.kind))).collect()))
             .collect();
         FrameCols { by_level }
     }
@@ -4327,7 +4411,25 @@ impl FrameCols {
         }
         let (lo, hi) = (at.z.min(top), at.z.max(top));
         let p = Vec2::new(at.x, at.y);
-        !list.iter().any(|(a, b, half, zb, zt)| hi > *zb && lo < *zt && super::super::conduitroute::seg_dist(p, *a, *b) < half + r)
+        !list.iter().any(|(a, b, half, zb, zt, _)| hi > *zb && lo < *zt && super::super::conduitroute::seg_dist(p, *a, *b) < half + r)
+    }
+
+    /// The members over `level` a trapeze's rods hang from (Q6747); None where none is built.
+    fn overhead(&self, level: &str, upf: f64) -> Option<std::sync::Arc<super::supports::Overhead>> {
+        let list = self.by_level.get(&level.to_ascii_lowercase()).filter(|l| !l.is_empty())?;
+        let members = list.iter().map(|&(a, b, half, z0, z1, kind)| super::supports::Member { a, b, half, z0, z1, kind }).collect();
+        let o = super::supports::Overhead::new(members, upf);
+        (!o.is_empty()).then(|| std::sync::Arc::new(o))
+    }
+}
+
+/// A framing member's kind as a word.
+fn frame_word(k: super::super::conduitroute::FrameKind) -> &'static str {
+    use super::super::conduitroute::FrameKind;
+    match k {
+        FrameKind::Truss => "truss",
+        FrameKind::Rim => "rim board",
+        FrameKind::IJoist | FrameKind::SawnJoist => "joist",
     }
 }
 
@@ -4948,7 +5050,7 @@ mod tests {
         // Q6631: an I-joist (1-3/4" wide, 90 to 110 sheet inches) runs square to the box's long
         // way over one of its knockouts; a run's drop there would go through the joist's depth.
         let joist_at =
-            |x: f64| FrameCols { by_level: HashMap::from([("l1".to_string(), vec![(Vec2::new(x, -50.0), Vec2::new(x, 50.0), 0.875, 90.0, 110.0)])]) };
+            |x: f64| FrameCols { by_level: HashMap::from([("l1".to_string(), vec![(Vec2::new(x, -50.0), Vec2::new(x, 50.0), 0.875, 90.0, 110.0, "joist")])]) };
         let r = (1.5 - 0.5) / 2.0;
         let in_joist = |q: Vec3, x: f64| (q.x - x).abs() < 0.875 + r;
         // The column's own test: under the joist's bottom, or beside it, it is clear.
