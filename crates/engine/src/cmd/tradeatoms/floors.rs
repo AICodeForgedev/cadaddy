@@ -880,6 +880,9 @@ fn slab_on_grade(
         };
         for td in d.pour.tendons.iter().take(MAX_PER_ELEMENT) {
             let mut extra: Vec<(&'static str, String)> = vec![("tendon", td.number.to_string())];
+            if td.derived {
+                extra.push(("line", "derived: its line wasn't found on the layout; laid along the nearest drawn tendon's through its identifier".into()));
+            }
             if !td.mark.is_empty() {
                 extra.push(("mark", td.mark.clone()));
             }
