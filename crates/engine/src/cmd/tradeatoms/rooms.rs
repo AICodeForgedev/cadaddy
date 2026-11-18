@@ -249,14 +249,28 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
         });
         let membrane = if ct.is_none() { rated_membrane(sp, r, &level, room_spec) } else { None };
         let rated = typed.as_ref().is_some_and(|(t, _)| rating_of(t).is_some()) || membrane.is_some();
+        // The assembly's channel is laid with its other layers (Q6779), not here.
+        let mut assembly_channel = false;
         let bu = match typed.or_else(|| membrane.map(|(t, why)| (t, Source::from_doc(SourceKind::Rule, &why)))) {
             Some((t, src)) => membrane::BuildUp::of_type(t, &src, r),
-            None => {
-                let (board, th, n) = default_ceiling(r);
-                membrane::BuildUp::of_boards(
-                    (0..n).map(|_| membrane::Board { material: board.clone(), th_in: th, src: r.source("drywall.ceiling_board") }).collect(),
-                )
-            }
+            // No ceiling type: the membrane of the legend's floor/ceiling or roof/ceiling assembly
+            // over it (Q6779), hung under its channel; else the rules' ceiling.
+            None => match super::assemblies::membrane(sp, ctx, &level, c0) {
+                Some(m) => {
+                    assembly_channel = m.channel.is_some();
+                    let mut bu = membrane::BuildUp::of_boards(
+                        m.boards.into_iter().map(|(material, th_in, src)| membrane::Board { material, th_in, src }).collect(),
+                    );
+                    bu.spacer = m.channel.map(|(material, depth_in, src)| membrane::Spacer { material, depth_in, spacing_in: None, src });
+                    bu
+                }
+                None => {
+                    let (board, th, n) = default_ceiling(r);
+                    membrane::BuildUp::of_boards(
+                        (0..n).map(|_| membrane::Board { material: board.clone(), th_in: th, src: r.source("drywall.ceiling_board") }).collect(),
+                    )
+                }
+            },
         };
         // Where it hangs (Q6776): fastened to the framing over it, stacked from that framing's
         // underside down (its channel, then layer 1, layer 2…); suspended or with no framing
@@ -277,18 +291,19 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             extra.push(("ceiling_height_change_in", num_text(change_in), Source::computed()));
         }
         tally_hang(batch, &hang, change_in, &level, &room, z, face, floor, k);
-        if want("framing") {
+        if want("framing") && !assembly_channel {
             membrane::channel(&polys, &bu, &hang, r, &level, &room, e.handle, upf, batch);
         }
         if want("drywall") {
             // Boarded once every ceiling is known: the ceilings of one plane share one layout.
             let channel_words = r.words("drywall.ceiling_channel_words");
-            let channel = ct.is_some_and(|t| {
-                t.layers.iter().any(|l| {
-                    let m = l.material.to_ascii_uppercase();
-                    l.category.eq_ignore_ascii_case("furring") || channel_words.iter().any(|w| m.contains(w.as_str()))
-                })
-            });
+            let channel = assembly_channel
+                || ct.is_some_and(|t| {
+                    t.layers.iter().any(|l| {
+                        let m = l.material.to_ascii_uppercase();
+                        l.category.eq_ignore_ascii_case("furring") || channel_words.iter().any(|w| m.contains(w.as_str()))
+                    })
+                });
             boards.push(super::ceilboard::BoardCeiling {
                 host: e.handle,
                 level: level.clone(),
