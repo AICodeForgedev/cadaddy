@@ -22,6 +22,8 @@ const ALONG_TOL_IN: f64 = 3.0;
 /// An edge is sampled at most this far apart, inches; at most this many samples per ceiling.
 const STEP_IN: f64 = 3.0;
 const MAX_SAMPLES: usize = 200_000;
+/// An edge runs along a wall within this angle (its sine, about 10°).
+const PARALLEL_SIN: f64 = 0.17;
 /// A zone over less than this of a ceiling (sq ft) takes nothing out of it (a shared edge).
 const MIN_CUT_SF: f64 = 0.25;
 
@@ -141,7 +143,8 @@ pub(super) fn zone_of(faces: &[Vec<Vec2>], handle: Handle, level: &str, ctx: &Ct
     z
 }
 
-/// How much of the zone's edges runs along `walls` (within [`ALONG_TOL_IN`]), sheet units.
+/// How much of the zone's edges runs along `walls` (within [`ALONG_TOL_IN`] of a wall line and
+/// parallel to it: an edge square to a wall only meets it), sheet units.
 pub(super) fn along(z: &Zone, walls: &[Vec<Vec2>], upf: f64) -> f64 {
     let tol = ALONG_TOL_IN / 12.0 * upf;
     let step = (STEP_IN / 12.0 * upf).max(1e-9);
@@ -156,6 +159,7 @@ pub(super) fn along(z: &Zone, walls: &[Vec<Vec2>], upf: f64) -> f64 {
             if !el.is_finite() || el <= 0.0 {
                 continue;
             }
+            let dir = (b - a) * (1.0 / el);
             let k = ((el / step).ceil() as usize).clamp(1, 10_000);
             for j in 0..k {
                 n += 1;
@@ -163,7 +167,11 @@ pub(super) fn along(z: &Zone, walls: &[Vec<Vec2>], upf: f64) -> f64 {
                     return len;
                 }
                 let p = a + (b - a) * ((j as f64 + 0.5) / k as f64);
-                if segs.iter().any(|(s, e)| super::seg_dist(p, *s, *e) <= tol) {
+                let parallel = |s: Vec2, e: Vec2| {
+                    let l = s.dist(e);
+                    l > 0.0 && (dir.cross((e - s) * (1.0 / l))).abs() <= PARALLEL_SIN
+                };
+                if segs.iter().any(|(s, e)| parallel(*s, *e) && super::seg_dist(p, *s, *e) <= tol) {
                     len += el / k as f64;
                 }
             }
@@ -199,6 +207,6 @@ mod tests {
         let z = Zone { loops: vec![sq(0.0, 0.0, 240.0, 72.0)], ..Zone::default() };
         let walls = vec![sq(0.0, 0.0, 288.0, 72.0)];
         let l = along(&z, &walls, 12.0);
-        assert!((l - (240.0 * 2.0 + 72.0)).abs() < 1.0, "{l}");
+        assert!((l - (240.0 * 2.0 + 72.0)).abs() < 1e-6, "{l}");
     }
 }
