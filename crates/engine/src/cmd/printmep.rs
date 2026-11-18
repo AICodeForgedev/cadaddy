@@ -527,7 +527,29 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             // scale (its printed plan scale when left at paper size), so a pair's gap is a duct
             // width its size tag can confirm.
             let net = if plain.runs.is_empty() { cadaddy_mepfix::duct_reader::read_ducts_any_layer_at(&sub, Some(sheet_upf)) } else { plain };
-            super::readers::duct_mep(&net, &level, &sh.number, &spec)
+            let mut m = super::readers::duct_mep(&net, &level, &sh.number, &spec);
+            // A fuel-burning appliance's vent and combustion-air intake the mechanical plan
+            // draws (Q6813): read by the pipe reader, kept as the appliance venting systems (its
+            // other piping is left to its own readers).
+            let mut t = Session::empty();
+            t.open_drawing(sub.clone(), &sh.number, None);
+            match super::mep::read_with(&t, &spec, None, super::mep::PlanTitle::default()) {
+                Ok((systems, runs)) => {
+                    let (vent_systems, mut vents) = super::appvent::mechanical_plan_runs(&systems, runs);
+                    for r in &mut vents {
+                        r.source_sheet.clone_from(&sh.number);
+                        r.objects.clear();
+                    }
+                    for sy in vent_systems {
+                        if !m.systems.iter().any(|x| x.name == sy.name) {
+                            m.systems.push(sy);
+                        }
+                    }
+                    m.runs.extend(super::runtidy::tidy_runs(vents, sheet_upf));
+                }
+                Err(e) => read.warnings.push(format!("{}: the appliance vent reader failed: {e}", sh.number)),
+            }
+            m
         }
         _ => {
             let title = plan_title(&sub);
@@ -615,8 +637,9 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
     read.length_ft = mep.runs.iter().map(|r| path_ft(&r.points, upf)).sum();
     read.terminals = mep.terminals.len();
     read.equipment = mep.equipment.len();
-    if trade != MepKind::Duct {
-        for r in &mep.runs {
+    let piped = |sys: &str| trade != MepKind::Duct || mep.systems.iter().any(|x| x.name == sys && x.kind == MepKind::Pipe);
+    {
+        for r in mep.runs.iter().filter(|r| piped(&r.system)) {
             let ft = path_ft(&r.points, upf);
             *read.by_system.entry(r.system.clone()).or_default().entry(size_label(r.size_in[0])).or_insert(0.0) += ft;
             if r.size_source.starts_with("followed from") {
