@@ -4393,7 +4393,21 @@ fn device_census(
             (sheet, l)
         })
         .collect();
-    for (_, l) in unloaded.iter().chain(answered.iter()) {
+    // A plumbing or fire protection sheet's legend keys its own trade's marks (its `G` is natural
+    // gas): on the electrical sheets only its luminaire schedule speaks (Q6707).
+    let piping = super::symtable::piping_legend_disciplines();
+    let for_electrical: Vec<(String, Legend)> = unloaded
+        .iter()
+        .map(|(sheet, l)| {
+            if !piping.contains(&trade_of(sheet)) {
+                return (sheet.clone(), l.clone());
+            }
+            let rows: BTreeMap<String, device_types::LegendRow> =
+                l.rows.iter().filter(|(_, r)| super::lightsched::is_luminaire_title(&r.table, true)).map(|(k, r)| (k.clone(), r.clone())).collect();
+            (sheet.clone(), Legend { types: rows.keys().cloned().collect(), regions: l.regions.clone(), rows })
+        })
+        .collect();
+    for (_, l) in for_electrical.iter().chain(answered.iter()) {
         c.legend_tables += 1;
         c.legend_types.extend(l.types.iter().cloned());
         every_legend.merge(l.clone());
@@ -4401,7 +4415,7 @@ fn device_census(
     // A row that names a device kind before one that names none (a misread table's `C CONDENSER
     // WATER` on a details sheet against the legend sheet's `C CLOCK OUTLET (RECEPTACLE)`, Q6638).
     for kinded in [true, false] {
-        for (sheet, l) in unloaded.iter().chain(answered.iter()) {
+        for (sheet, l) in for_electrical.iter().chain(answered.iter()) {
             for (k, row) in l.rows.iter().filter(|(_, r)| row_kind(r, false).is_some() == kinded) {
                 every_row.entry(k.clone()).or_insert_with(|| (sheet.clone(), row.clone()));
             }
@@ -5699,6 +5713,36 @@ fn enlarged_fits(job: &GuidedJob) -> Vec<EnlargedFit> {
 
 /// Registered enlarged views the placer takes at most.
 const MAX_ENLARGED_FITS: usize = 500;
+
+/// Where an enlarged plan is the authority on its overall plan (Q6767): the boundary (overall plan
+/// units) of each registered enlarged view that shows devices, with its overall plan's sheet
+/// (normalised), as the devices stage's [`enlarged_authority`] took them (not a typical room's or
+/// one room's view: those are stamped into their rooms). Its devices were moved there and the
+/// overall plan's own copies inside it left out, so anything found there on the overall plan
+/// later is a copy read already.
+fn enlarged_authority_boundaries(job: &GuidedJob) -> Vec<(String, [f64; 4])> {
+    let Some(enlarged) = job.links.as_ref().and_then(|l| l.get("enlarged")).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let rooms = job_rooms(job);
+    let (types, vocabulary) = room_types(&rooms);
+    let rect = |v: &Value| -> Option<[f64; 4]> {
+        let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
+        <[f64; 4]>::try_from(a).ok().filter(|r| r.iter().all(|x| x.is_finite()) && r[0] <= r[2] && r[1] <= r[3])
+    };
+    enlarged
+        .iter()
+        .filter(|e| e.get("registered").and_then(Value::as_bool) == Some(true))
+        .filter(|e| e.get("devices").and_then(Value::as_u64).is_some_and(|n| n > 0))
+        .filter(|e| !room_view(e.get("title").and_then(Value::as_str).unwrap_or(""), &types, &vocabulary))
+        .filter_map(|e| {
+            let overall =
+                e.get("target_sheet").or_else(|| e.get("overall_sheet")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+            Some((cadaddy_mepfix::printlinks::norm_sheet(overall), rect(e.get("boundary")?)?))
+        })
+        .take(MAX_ENLARGED_FITS)
+        .collect()
+}
 
 /// The enlarged views of a part of a floor the sheet map gave a level (Q6700): the level whose
 /// floor plan a view registered onto, else the one it gave a view that registered nowhere (its
@@ -7326,6 +7370,27 @@ fn receptacle_designations(texts: &[&str]) -> Vec<&'static str> {
 /// Run the devices stage: detect devices, symbols and counts (MUST 1, 4, 9-11).
 /// MUST 9: count then "anything not counted?" with leftover clusters.
 /// MUST 10: learn foreign symbols. MUST 11: recount after learning.
+/// Leave out of `devices` the switches read on plans of a trade whose plans draw no switches (a
+/// sheet whose discipline is not one of the electrical plans' disciplines, the shared symbol
+/// library's `plan_disciplines`): the switches only a lighting or power plan draws (Q6707). A
+/// device on a sheet of no known discipline stays. Returns how many were left out.
+fn drop_other_trade_switches(job: &GuidedJob, devices: &mut Vec<super::readers::ReadDevice>) -> usize {
+    let electrical = super::symtable::plan_disciplines();
+    // A sheet's trade as the devices stage takes it: its region's discipline, else classify's.
+    let mut disciplines: BTreeMap<String, String> =
+        job_sheet_refs(job).iter().map(|r| (sheet_key(&r.number), r.discipline.trim().to_ascii_uppercase())).filter(|(_, d)| !d.is_empty()).collect();
+    for r in job.sheet_regions.iter().filter(|r| !r.discipline.trim().is_empty()) {
+        disciplines.insert(sheet_key(&r.number), r.discipline.trim().to_ascii_uppercase());
+    }
+    let before = devices.len();
+    devices.retain(|dv| {
+        let kind = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.trim() };
+        let sheet = sheet_key(dv.sheet.split('/').next().unwrap_or(&dv.sheet));
+        kind != "switch" || disciplines.get(&sheet).or_else(|| disciplines.get(&sheet_key(&dv.sheet))).is_none_or(|d| electrical.contains(d))
+    });
+    before.saturating_sub(devices.len())
+}
+
 fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // Load sheets so the drawing has PDF-SYM block inserts from pdfnative symbol detection.
     ensure_sheets_loaded(s, job)?;
@@ -7459,6 +7524,13 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         });
     }
 
+    // A switch is a lighting or power plan's (Q6707): an `S` printed on another trade's plan (a
+    // mechanical or plumbing plan's supply, sensor or note mark) is no switch.
+    let other_trade_switches = drop_other_trade_switches(job, &mut census.placed);
+    if other_trade_switches > 0 {
+        results["switch_marks_on_other_trades_plans"] = json!(other_trade_switches);
+        progress_line(&format!("  switch marks on other trades' plans (not electrical plans: no switch there), left out: {other_trade_switches}"));
+    }
     // Every confirmed device goes in the model on its sheet's level (MUST 1): now when there is
     // a building model, and again by the bim_build stage after it drafts the spec.
     job.devices = census.placed.clone();
@@ -9706,7 +9778,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             .take(80)
             .collect();
         progress_line(&format!(
-            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived; {} typed by a luminaire schedule's mark printed by them) by kind {kinds:?}; copies of devices read already {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
+            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived; {} typed by a luminaire schedule's mark printed by them) by kind {kinds:?}; copies of devices read already {}; overall plan copies an enlarged plan shows {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
             found.entries,
             found.calibrated,
             found.sheets,
@@ -9714,6 +9786,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             found.added.len(),
             found.by_schedule_mark,
             found.read_already,
+            found.enlarged_authority,
             found.uncued,
             found.known_not_devices,
             found.other_trade,
@@ -9751,6 +9824,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             "derived": derived,
             "by_kind": kinds,
             "read_already": found.read_already,
+            "enlarged_plan_copies": found.enlarged_authority,
             "no_second_cue": found.uncued,
             "known_not_devices": found.known_not_devices,
             "questions": found.asked,
@@ -15190,6 +15264,9 @@ struct PlanSymbols {
     /// Copies of a shared-library drawing with a luminaire schedule's mark printed by them:
     /// luminaires of that type, whatever the library calls the drawing (Q6701).
     by_schedule_mark: usize,
+    /// Copies on an overall plan inside a registered enlarged plan's boundary: the enlarged plan
+    /// is the authority there, its devices counted already (Q6767).
+    enlarged_authority: usize,
     zero_rows: Vec<String>,
     asked: usize,
     calibrated: usize,
@@ -15203,6 +15280,8 @@ struct ReadMark {
     at: [f64; 2],
     tag: String,
     kind: String,
+    /// The circuit it was read with (a receptacle read from its circuit label: that label).
+    circuit: String,
     taken: bool,
 }
 
@@ -15230,6 +15309,37 @@ fn read_mark_for<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: 
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, m)| m)
 }
+
+/// The device read already from a circuit label that a copy of `e` found at `at` is (Q6707): the
+/// nearest one no other copy took within `reach`, of the entry's kind (a receptacle of any kind
+/// for a receptacle's copy), read with the label `label` the copy takes as its circuit; with
+/// none (its label is printed farther off than the copy's own reach), read with any label.
+fn read_by_label<'a>(
+    marks: &'a mut [ReadMark],
+    e: &super::symtable::Entry,
+    at: [f64; 2],
+    label: Option<&str>,
+    reach: f64,
+) -> Option<&'a mut ReadMark> {
+    let label = label.map(|l| l.trim().to_ascii_uppercase());
+    let receptacle = |k: &str| k.contains("receptacle");
+    marks
+        .iter_mut()
+        .filter(|m| {
+            !m.taken
+                && !m.circuit.is_empty()
+                && label.as_ref().is_none_or(|l| m.circuit == *l)
+                && (m.kind == e.kind || (receptacle(&m.kind) && receptacle(&e.kind)))
+        })
+        .map(|m| ((m.at[0] - at[0]).hypot(m.at[1] - at[1]), m))
+        .filter(|(d, _)| d.is_finite() && *d <= reach)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, m)| m)
+}
+
+/// A device read from a circuit label is a copy's within this many of the copy's sizes (the label
+/// is within three of them, and the device is put by its label).
+const LABEL_READ_REACH: f64 = 4.0;
 
 /// A luminaire type a mark printed on a plan names: its kind (`luminaire`, `wall luminaire`) and
 /// the document that lists it.
@@ -15390,8 +15500,9 @@ const MAX_SYMBOL_SHEETS: usize = 600;
 const SYMBOL_SEARCH_SECS: f64 = 300.0;
 const MAX_SYMBOL_QUESTIONS: usize = 8;
 const MIN_SYMBOL_REPEATS: usize = 3;
-/// Pieces of one sheet looked at, at most.
+/// Pieces of one sheet looked at, at most; parts of one symbol block of a plan, at most.
 const MAX_SYMBOL_PIECES: usize = 200_000;
+const MAX_SYMBOL_INSERT_PARTS: usize = 2_048;
 /// A view a plan sheet's detail or schedule takes up: less than this share of the sheet (more is
 /// the sheet's plan whatever its title says).
 const NOT_PLAN_VIEW_SHARE: f64 = 0.5;
@@ -15850,7 +15961,13 @@ fn plan_symbols(
     for dv in job.devices.iter().chain(typical.added.iter()) {
         read.entry(sheet_key(&dv.sheet)).or_default().push(dv.at);
         let kind = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.trim().to_string() };
-        read_marks.entry(sheet_key(&dv.sheet)).or_default().push(ReadMark { at: dv.at, tag: dv.tag.trim().to_ascii_uppercase(), kind, taken: false });
+        read_marks.entry(sheet_key(&dv.sheet)).or_default().push(ReadMark {
+            at: dv.at,
+            tag: dv.tag.trim().to_ascii_uppercase(),
+            kind,
+            circuit: dv.circuit.trim().to_ascii_uppercase(),
+            taken: false,
+        });
     }
     // Each drawing nothing explained: its copies (sheet, middle, size, handles, its pieces and
     // its sheet's units).
@@ -15859,6 +15976,7 @@ fn plan_symbols(
     let mut hits_by_entry: BTreeMap<usize, usize> = BTreeMap::new();
     let mut done: BTreeSet<String> = BTreeSet::new();
     let refs = job_sheet_refs(job);
+    let authority = enlarged_authority_boundaries(job);
     // Each sheet once, whole (a sheet of several views is a region per view).
     for sh in refs.iter().map(|r| super::printmep::SheetRef { view: None, ..r.clone() }) {
         let sh = &sh;
@@ -15878,6 +15996,9 @@ fn plan_symbols(
         }
         out.sheets += 1;
         let low_voltage_plan = super::doc_objects::trade_of_discipline(&discipline) == "low voltage";
+        // The enlarged plans' boundaries on this sheet, where it is their overall plan.
+        let here = cadaddy_mepfix::printlinks::norm_sheet(&number);
+        let enlarged_here: Vec<[f64; 4]> = authority.iter().filter(|(s, _)| *s == here).map(|(_, b)| *b).collect();
         let sub = super::printmep::sheet_drawing(d, sh);
         let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
         let region = job.sheet_regions.iter().find(|r| sheet_key(&r.number) == key);
@@ -15898,6 +16019,8 @@ fn plan_symbols(
             }
         }
         let mut pieces: Vec<(super::unitmarks::Piece, u64)> = Vec::new();
+        // Its rings (a circle, or a round outline of short sides), for the library's forms (Q6707).
+        let mut rings: Vec<(cadaddy_geom::Vec2, f64, u64)> = Vec::new();
         for e in sub.model.iter() {
             if pieces.len() >= MAX_SYMBOL_PIECES {
                 break;
@@ -15908,11 +16031,25 @@ fn plan_symbols(
                     if read_handles.contains(&e.handle.hex().to_ascii_uppercase()) {
                         continue;
                     }
-                    for part in super::modify::explode_kind(&sub, e).unwrap_or_default().iter().take(MAX_TEMPLATE_PARTS) {
+                    // Every part of a symbol block (the import groups a symbol with the linework round
+                    // it: a receptacle may be its 80th part, Q6707); the sheet's pieces stay capped.
+                    for part in super::modify::explode_kind(&sub, e).unwrap_or_default().iter().take(MAX_SYMBOL_INSERT_PARTS) {
                         super::unitmarks::pieces(&part.kind, &mut mine);
+                        if let Some((c, r)) = super::symtable::ring_of(&part.kind)
+                            && rings.len() < MAX_SYMBOL_PIECES
+                        {
+                            rings.push((c, r, e.handle.0));
+                        }
                     }
                 }
-                k => super::unitmarks::pieces(k, &mut mine),
+                k => {
+                    super::unitmarks::pieces(k, &mut mine);
+                    if let Some((c, r)) = super::symtable::ring_of(k)
+                        && rings.len() < MAX_SYMBOL_PIECES
+                    {
+                        rings.push((c, r, e.handle.0));
+                    }
+                }
             }
             pieces.extend(mine.into_iter().map(|p| (p, e.handle.0)));
         }
@@ -15924,7 +16061,7 @@ fn plan_symbols(
             lettering_h: heights.get(heights.len() / 2).copied(),
             width: sh.rect[2] - sh.rect[0],
         };
-        let scene = super::symtable::SheetScene { pieces, texts, area, exclude, units, sheet_numbers: sheet_numbers.clone() };
+        let scene = super::symtable::SheetScene { pieces, rings, texts, area, exclude, units, sheet_numbers: sheet_numbers.clone() };
         let found = super::symtable::search(&table, &scene);
         out.uncued += found.uncued;
         let counts = out.report.by_sheet.entry(number.clone()).or_default();
@@ -15949,6 +16086,13 @@ fn plan_symbols(
                 continue;
             }
             let at = [hit.at.x, hit.at.y];
+            // Inside an enlarged plan's boundary on its overall plan the enlarged plan is the
+            // authority: its devices were moved there and the overall plan's own copies left out
+            // (the devices stage), so a copy found there is one of those, read already (Q6767).
+            if enlarged_here.iter().any(|b| at[0] >= b[0] && at[0] <= b[2] && at[1] >= b[1] && at[1] <= b[3]) {
+                out.enlarged_authority += 1;
+                continue;
+            }
             let reach = hit.size.max(1e-9);
             if read.get(&key).is_some_and(|v| v.iter().any(|p| (p[0] - at[0]).hypot(p[1] - at[1]) <= reach)) {
                 out.read_already += 1;
@@ -15961,17 +16105,14 @@ fn plan_symbols(
                 out.read_already += 1;
                 continue;
             }
-            read.entry(key.clone()).or_default().push(at);
             // A shared-library drawing with a luminaire schedule's mark printed by it (Q6701): a
             // luminaire of that type. The library only says what the drawing looks like; the
             // printed mark and its schedule row say what it is (a track head drawn like the
             // library's data outlet is the schedule's track head).
             let typed = marked.get(&hit_i).cloned();
-            if typed.is_some() {
-                out.by_schedule_mark += 1;
-            }
             let low_voltage = e.low_voltage && typed.is_none();
-            // Its circuit: the nearest circuit label by it no other copy took.
+            // Its circuit: the nearest circuit label by it no other copy took (`A-22`, `P1-22`), or
+            // a panel's letter printed over its circuit's number (`A` over `22`, Q6707).
             let circuit = scene
                 .texts
                 .iter()
@@ -15980,14 +16121,44 @@ fn plan_symbols(
                     !circuits_taken.contains(i)
                         && !low_voltage
                         && t.at.dist(hit.at) <= 3.0 * reach.max(t.height)
-                        && cadaddy_mepfix::sheet_facts::is_circuit_label(&t.value)
+                        && circuit_text(&t.value, &sheet_numbers)
                         && !sheet_numbers.contains(&t.value.trim().to_ascii_uppercase())
                 })
                 .min_by(|a, b| a.1.at.dist(hit.at).total_cmp(&b.1.at.dist(hit.at)));
-            let circuit = circuit.map(|(i, t)| {
-                circuits_taken.insert(i);
-                t.value.trim().to_string()
-            });
+            let stacked = if circuit.is_none() && !low_voltage {
+                stacked_circuit(&scene.texts, hit.at, 3.0 * reach, &circuits_taken, &sheet_numbers)
+            } else {
+                None
+            };
+            // A receptacle the devices stage read from the copy's circuit label (put by the label,
+            // farther off than the symbol's reach); with no label by the copy, one read from a label
+            // printed farther off: this copy, once (Q6707).
+            let label: Option<(String, f64)> =
+                circuit.map(|(_, t)| (t.value.trim().to_string(), t.height)).or_else(|| stacked.as_ref().map(|(_, _, c)| (c.clone(), 0.0)));
+            if !low_voltage
+                && let Some(m) = read_marks.get_mut(&key).and_then(|v| {
+                    read_by_label(v, e, at, label.as_ref().map(|l| l.0.as_str()), LABEL_READ_REACH * reach.max(label.as_ref().map_or(0.0, |l| l.1)))
+                })
+            {
+                m.taken = true;
+                out.read_already += 1;
+                continue;
+            }
+            read.entry(key.clone()).or_default().push(at);
+            if typed.is_some() {
+                out.by_schedule_mark += 1;
+            }
+            let circuit = match (circuit, stacked) {
+                (Some((i, t)), _) => {
+                    circuits_taken.insert(i);
+                    Some(t.value.trim().to_string())
+                }
+                (None, Some((i, j, c))) => {
+                    circuits_taken.extend([i, j]);
+                    Some(c)
+                }
+                (None, None) => None,
+            };
             let level = job.level_at(at).map_or_else(|| sh.level.clone(), |r| r.level.clone());
             let mut drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
             let derived = (e.status() == "derived" && typed.is_none()).then(|| {
@@ -16135,6 +16306,57 @@ fn plan_symbols(
     }
     Ok(out)
 }
+
+/// A circuit printed stacked by a symbol (Q6707): its panel's name (`A`, `LP1`) over its circuit's
+/// number (`22`), the number under the name within two lettering heights and about centred on it,
+/// the name's middle within `reach` of `at`, neither taken by another copy. The two texts and the
+/// circuit as a label (`A-22`).
+fn stacked_circuit(
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    at: cadaddy_geom::Vec2,
+    reach: f64,
+    taken: &BTreeSet<usize>,
+    sheet_numbers: &BTreeSet<String>,
+) -> Option<(usize, usize, String)> {
+    let panel = |v: &str| {
+        let v = v.trim();
+        (1..=4).contains(&v.len())
+            && v.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && v.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && !sheet_numbers.contains(v)
+    };
+    let number = |v: &str| {
+        let v = v.trim();
+        (1..=3).contains(&v.len()) && !v.starts_with('0') && v.chars().all(|c| c.is_ascii_digit())
+    };
+    let mid = |t: &cadaddy_mepfix::sheet_facts::TextItem| {
+        t.at + cadaddy_geom::Vec2::new(0.3 * t.height * t.value.trim().chars().count() as f64, 0.5 * t.height)
+    };
+    let mut best: Option<(f64, usize, usize, String)> = None;
+    for (i, p) in texts.iter().enumerate().take(MAX_STACKED_TEXTS) {
+        let h = p.height;
+        if taken.contains(&i) || !(h.is_finite() && h > 0.0) || p.rotation.abs() > 1e-3 || !panel(&p.value) || mid(p).dist(at) > reach.max(h) {
+            continue;
+        }
+        for (j, n) in texts.iter().enumerate().take(MAX_STACKED_TEXTS) {
+            if j == i || taken.contains(&j) || n.rotation.abs() > 1e-3 || !number(&n.value) {
+                continue;
+            }
+            let (a, b) = (mid(p), mid(n));
+            let below = a.y - b.y;
+            if below > 0.5 * h && below <= 2.0 * h && (a.x - b.x).abs() <= 1.0 * h {
+                let d = a.dist(at);
+                if best.as_ref().is_none_or(|x| d < x.0) {
+                    best = Some((d, i, j, format!("{}-{}", p.value.trim(), n.value.trim())));
+                }
+            }
+        }
+    }
+    best.map(|(_, i, j, c)| (i, j, c))
+}
+
+/// Texts of a sheet looked through for a stacked circuit, at most.
+const MAX_STACKED_TEXTS: usize = 50_000;
 
 /// The legends' description lines that carry on a note from the line over them (a note no
 /// device is: `LOWER CASE LETTERING INDICATES ... (I.E. CONNECT LIGHT` over `FIXTURE TO SWITCH
@@ -43803,6 +44025,36 @@ mod tests {
         assert_eq!(census.unlisted.keys().collect::<Vec<_>>(), ["ZZ"], "the mark listed nowhere is still a question");
         // Kept in the stage's result and read back: the same legends.
         assert_eq!(schedule_legends_from(Some(&schedule_legends_json(&legends))), legends);
+    }
+
+    /// Q6707: a plumbing sheet's legend the drawing doesn't hold keys its own trade's marks (its
+    /// `G` is natural gas): an electrical plan's `G` (a GFCI's, by its receptacle) is not typed
+    /// by it. The same row on an electrical sheet not loaded still speaks for the plan.
+    #[test]
+    fn a_plumbing_legend_not_loaded_does_not_type_an_electrical_plans_marks() {
+        use cadaddy_mepfix::device_types::{Legend, LegendRow};
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [{"number": "E-901", "discipline": "E", "sheet_type": "plan", "level": "1"}]}));
+        job.sheets_loaded = true;
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        let marks: Vec<(&str, f64, f64)> = (0..3).map(|i| ("G", 100.0 + 60.0 * f64::from(i), 300.0)).collect();
+        add_sheet(&mut s, &[("ELECTRICAL PLAN", 500.0, 900.0, 8.0)], &marks);
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: "E-901".into(), lo, hi });
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-901", "1", "E", "plan", 0.0) });
+        let legend = |sheet: &str| {
+            let rows: BTreeMap<String, LegendRow> =
+                [("G".to_string(), LegendRow { table: "PIPING LEGEND".into(), description: "NATURAL GAS".into() })].into_iter().collect();
+            (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
+        };
+        let gas = |c: &DeviceCensus| {
+            c.placed.iter().filter(|d| d.tag == "G" && format!("{} {}", d.kind, d.kind_source).to_ascii_uppercase().contains("GAS")).count()
+        };
+        let plumbing = device_census(&s, &job, &[], &[legend("P-001")]);
+        assert_eq!(gas(&plumbing), 0, "{:?}", plumbing.placed);
+        let electrical = device_census(&s, &job, &[], &[legend("E-601")]);
+        assert_eq!(gas(&electrical), 3, "{:?}", electrical.placed);
     }
 
     /// Q6683: an electrical plan's one-letter marks (`A`, `C`) its own legend doesn't list. The
