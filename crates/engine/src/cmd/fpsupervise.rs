@@ -14,7 +14,7 @@
 //!   data (a control valve: a tamper switch; a floor control assembly or riser manifold: a
 //!   waterflow switch), each with its provenance (drawn / inferred) and basis.
 //! - **The inputs** ([`fa_inputs`], [`supervise`]): each addressed input the fire alarm documents
-//!   list for a tamper or waterflow switch (`L1.05.2 WET SYSTEM #2 TAMPER & WATERFLOW`), and the
+//!   list for a tamper or waterflow switch (`N2.12.1 SPRINKLER ZONE B TAMPER AND WATERFLOW`), and the
 //!   tamper / flow switch devices the fire alarm plans draw. Each switch takes one, the floor
 //!   systems' first; a switch the fire alarm documents give no input is a conflict between the
 //!   documents (an RFI, `FA-SUPERVISORY-INPUT`) and is built corrected: a monitor module the field
@@ -346,7 +346,7 @@ fn aff_of(up: &str) -> Option<f64> {
 
 /// The spec's level a callout's words name (`4TH FLOOR SYSTEM` → `Level 4`), if any.
 fn level_in(text: &str) -> String {
-    // Sizes, heights and addresses (`2" FLOOR CONTROL`, `L1.05.2`) name no floor.
+    // Sizes, heights and addresses (`2" FLOOR CONTROL`, `N2.12.1`) name no floor.
     let words: Vec<&str> = text.split_whitespace().filter(|w| !w.contains(['"', '\'']) && !is_address(w)).collect();
     let code = cadaddy_mepfix::printset::level_of_title(&words.join(" "));
     if code.is_empty() || !super::printmep::building_level(&code) { String::new() } else { super::printmep::level_name(&code) }
@@ -712,7 +712,7 @@ pub(crate) fn into_equipment(valves: &[Valve], mep: &mut Mep, levels: &[(String,
 /// One input the fire alarm documents give a sprinkler switch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FaInput {
-    /// Its address (`L1.05.2`), or the drawn device's tag.
+    /// Its address (`N2.12.1`), or the drawn device's tag.
     pub address: String,
     pub text: String,
     pub tamper: bool,
@@ -722,7 +722,7 @@ pub(crate) struct FaInput {
     pub source: String,
 }
 
-/// An addressable point (`L1.05.2`, `N1-M12`): two or three dotted parts of letters and digits,
+/// An addressable point (`N2.12.1`, `C3.M12`): two or three dotted parts of letters and digits,
 /// a letter in it, the first part starting with a letter.
 fn is_address(tok: &str) -> bool {
     let t = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')'));
@@ -868,13 +868,14 @@ pub(crate) fn supervise(sp: &mut BuildingSpec, inputs: &[FaInput], drawn: &[(Str
             o
         };
         let mut given: BTreeMap<bool, String> = BTreeMap::new();
-        if both && let Some(&k) = order.iter().find(|&&k| free.get(k).is_some_and(|f| f.0 && f.1)) {
-            if let (Some(f), Some(i)) = (free.get_mut(k), inputs.get(k)) {
-                *f = (false, false);
-                let label = format!("{} {} ({})", i.address, i.text, i.source);
-                given.insert(true, label.clone());
-                given.insert(false, label);
-            }
+        if both
+            && let Some(&k) = order.iter().find(|&&k| free.get(k).is_some_and(|f| f.0 && f.1))
+            && let (Some(f), Some(i)) = (free.get_mut(k), inputs.get(k))
+        {
+            *f = (false, false);
+            let label = format!("{} {} ({})", i.address, i.text, i.source);
+            given.insert(true, label.clone());
+            given.insert(false, label);
         }
         for &t in &needs {
             if given.contains_key(&t) {
@@ -1062,13 +1063,11 @@ mod tests {
         assert_eq!(size_of("2-1/2\" FLOOR CONTROL VALVE"), "2-1/2\"");
         assert_eq!(size_of("7'-0\" AFF (SEE DETAIL) 2\" FLOOR CONTROL VALVE"), "2\"");
         assert_eq!(size_of("FLOOR CONTROL ASSEMBLY"), "");
-        assert_eq!(aff_of("7'-0\" AFF (SEE FCV DETAIL)"), Some(7.0));
+        assert_eq!(aff_of("6'-0\" AFF (SEE DETAIL 3)"), Some(6.0));
         assert_eq!(aff_of("5'-6\" A.F.F."), Some(5.5));
         assert_eq!(aff_of("FLOOR CONTROL VALVE"), None);
-        assert!(is_address("L1.05.2") && is_address("N2.M14") && !is_address("1.5") && !is_address("3.") && !is_address("W/"));
-        assert!(
-            is_note("2. ALL CONTROL VALVES SHALL BE SUPERVISED") && is_note("PROVIDE MONITORING OF WATERFLOWS") && !is_note("4\" BUTTERFLY VALVE")
-        );
+        assert!(is_address("N2.12.1") && is_address("N2.M14") && !is_address("1.5") && !is_address("3.") && !is_address("W/"));
+        assert!(is_note("2. ALL CONTROL VALVES SHALL BE SUPERVISED") && is_note("PROVIDE A FLOW SWITCH") && !is_note("4\" BUTTERFLY VALVE"));
     }
 
     /// A riser diagram (no plan): its floor control valves under their floor's system name, the
@@ -1080,7 +1079,7 @@ mod tests {
             t("RISER DETAIL", 10.0, 95.0, 0.4),
             t("3RD FLOOR SYSTEM", 40.0, 80.0, 0.1),
             t("2\" FLOOR CONTROL VALVE", 40.0, 79.85, 0.1),
-            t("7'-0\" AFF (SEE DETAIL)", 40.0, 79.7, 0.1),
+            t("5'-6\" AFF", 40.0, 79.7, 0.1),
             t("2ND FLOOR SYSTEM", 40.0, 70.0, 0.1),
             t("2\" FLOOR CONTROL VALVE", 40.0, 69.85, 0.1),
             t("1ST FLOOR SYSTEM", 40.0, 60.0, 0.1),
@@ -1115,7 +1114,7 @@ mod tests {
         assert!(c.iter().any(|c| c.kind == "riser_manifold"));
         assert_eq!(c.len(), 6, "no check, hose or drain valve, note or legend row: {c:?}");
         let fcv3 = c.iter().find(|c| c.level == "Level 3").expect("L3");
-        assert_eq!(fcv3.bottom_ft, Some(7.0));
+        assert_eq!(fcv3.bottom_ft, Some(5.5));
     }
 
     #[test]
@@ -1164,13 +1163,13 @@ mod tests {
         let fa = vec![(
             "FA-1".to_string(),
             vec![
-                t("L1.04.2 WET SYSTEM #1 TAMPER & WATERFLOW", 10.0, 30.0, 0.1),
-                t("WET SYSTEM #2 TAMPER & WATERFLOW", 10.0, 28.0, 0.1),
-                t("L1.05.2", 9.0, 27.8, 0.1),
-                t("WET SYSTEM #3 TAMPER & WATERFLOW", 10.0, 26.0, 0.1),
-                t("L1.06.2", 9.0, 26.0, 0.1),
-                t("WET SYSTEM TAMPER 3", 40.0, 30.0, 0.1),
-                t("6. PROVIDE MONITORING OF WATERFLOWS AND TAMPER SWITCHES AT THE RISER.", 40.0, 10.0, 0.1),
+                t("N2.11.1 SPRINKLER ZONE A TAMPER AND WATERFLOW", 10.0, 30.0, 0.1),
+                t("SPRINKLER ZONE B TAMPER AND WATERFLOW", 10.0, 28.0, 0.1),
+                t("N2.12.1", 9.0, 27.8, 0.1),
+                t("SPRINKLER ZONE C TAMPER AND WATERFLOW", 10.0, 26.0, 0.1),
+                t("N2.13.1", 9.0, 26.0, 0.1),
+                t("SPRINKLER TAMPER ZONE 7", 40.0, 30.0, 0.1),
+                t("4. CONNECT ALL WATERFLOW AND TAMPER SWITCHES TO THE FACP.", 40.0, 10.0, 0.1),
             ],
         )];
         let inputs = fa_inputs(&fa);
@@ -1191,7 +1190,7 @@ mod tests {
         for s in &switches {
             let p = &s.properties;
             assert!(p.contains_key("FA_ADDRESS") || p.get("FA_CONFLICT").is_some_and(|v| v == "yes"), "each has an address or an RFI: {p:?}");
-            assert!(!p.get("BASIS").map_or(true, String::is_empty) && p.contains_key("PROVENANCE"));
+            assert!(p.get("BASIS").is_some_and(|b| !b.is_empty()) && p.contains_key("PROVENANCE"));
         }
         let fcv = switches.iter().filter(|s| s.properties.get("VALVE").is_some_and(|v| v.contains("floor control"))).count();
         assert_eq!(fcv, 6);
