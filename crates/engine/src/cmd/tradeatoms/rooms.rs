@@ -5,6 +5,7 @@
 
 use super::*;
 
+mod accessories;
 mod membrane;
 
 /// Most rooms and ceilings laid out.
@@ -148,7 +149,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         ceilings(d, sp, r, ctx, batch, want, upf, k);
     }
     if want("specialties") {
-        accessories(sp, r, ctx, batch, upf, k);
+        accessories(d, sp, r, ctx, batch, k);
     }
 }
 
@@ -513,9 +514,12 @@ fn unit_rooms<'a>(sp: &BuildingSpec, ctx: &'a Ctx) -> Vec<(&'a RoomEl, String)> 
 }
 
 /// The toilet accessories the submittals list, in the rooms their titles name: a unit's rooms
-/// (guest rooms) or the public toilets. Each room in scope takes its share of the listed
-/// quantity; a quantity smaller than the rooms goes to the accessible units first.
-fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: f64, k: f64) {
+/// (guest rooms) or the public toilets. A quantity of one or more each takes the rooms in scope
+/// a share each; a smaller one goes to the rooms of the class (accessible or not) whose number it
+/// matches best (`7` grab bars to the 7 accessible units, `117` shower rods to the 117 others).
+/// Each piece goes on a wall face of its room by its kind's rule ([`accessories`]): beside the
+/// fixture it is set by, at its mounting height; never at the room's centre (Q6795).
+fn accessories(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, k: f64) {
     let items: Vec<&Fact> = r.facts_of("specialties.accessory").collect();
     if items.is_empty() {
         batch.missing.insert("toilet accessories".into(), "no toilet accessory submittal read (bim.atoms.docs)".into());
@@ -533,17 +537,25 @@ fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: 
             public_words.iter().any(|w| if w.contains(' ') { name.contains(w.as_str()) } else { words.contains(&w.as_str()) })
         })
         .collect();
-    let accessible = |ty: &str| {
-        let u = ty.to_ascii_uppercase();
-        u.contains("ADA") || u.contains("ACCESSIBLE") || u.contains("HC")
+    let fixtures = accessories::fixtures(d, r);
+    let walls = accessories::walls(d);
+    let among = accessories::Among::new(r, &fixtures, &walls, &sp.mount_notes);
+    let kinds = accessories::kinds(r);
+    let acc_words = r.words("specialties.accessible_words");
+    // An accessible room: its unit type says so, or a fixture in it does.
+    let accessible = |ty: &str, rm: &RoomEl| {
+        let p = accessories::padded(ty);
+        acc_words.iter().any(|w| p.contains(&accessories::padded(w))) || among.in_room(rm).iter().any(|f| f.accessible)
     };
     let mut unplaced = 0.0;
+    let mut nth: BTreeMap<Handle, usize> = BTreeMap::new();
+    let (mut on_fixture, mut on_room_wall) = (0usize, 0usize);
     for f in items {
         let Some(n) = f.number.filter(|n| *n >= 1.0) else { continue };
         let scope: Vec<(&RoomEl, bool)> = if f.scope.contains("unit rooms") {
-            units.iter().map(|(rm, ty)| (*rm, accessible(ty))).collect()
+            units.iter().map(|(rm, ty)| (*rm, accessible(ty, rm))).collect()
         } else if f.scope.contains("public") {
-            public.iter().map(|rm| (*rm, false)).collect()
+            public.iter().map(|rm| (*rm, accessible("", rm))).collect()
         } else {
             Vec::new()
         };
@@ -551,14 +563,27 @@ fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: 
             unplaced += n;
             continue;
         }
-        let rooms: Vec<&RoomEl> = if n < scope.len() as f64 && scope.iter().any(|(_, a)| *a) {
-            scope.iter().filter(|(_, a)| *a).map(|(rm, _)| *rm).collect()
+        let rooms: Vec<(&RoomEl, bool)> = if n < scope.len() as f64 {
+            // The class whose rooms the quantity shares out best, then the one taking fewer
+            // each (one a room before two), then the accessible.
+            let class = |a: bool| scope.iter().copied().filter(|(_, x)| *x == a).collect::<Vec<_>>();
+            let fit = |c: &[(&RoomEl, bool)]| {
+                if c.is_empty() {
+                    return (f64::INFINITY, f64::INFINITY);
+                }
+                let per = (n / c.len() as f64).round().max(1.0);
+                ((per * c.len() as f64 - n).abs(), per)
+            };
+            let (acc, std) = (class(true), class(false));
+            let (fa, fs) = (fit(&acc), fit(&std));
+            if fa.0.total_cmp(&fs.0).then(fa.1.total_cmp(&fs.1)).is_le() { acc } else { std }
         } else {
-            scope.iter().map(|(rm, _)| *rm).collect()
+            scope
         };
-        let per = (n / rooms.len() as f64).round().max(1.0);
+        let per = (n / rooms.len().max(1) as f64).round().max(1.0);
+        let kind = accessories::kind_of(&kinds, &f.scope, &f.value);
         let mut left = n;
-        for rm in rooms.iter() {
+        for (rm, acc) in rooms.iter() {
             if left < 1.0 {
                 break;
             }
@@ -568,13 +593,37 @@ fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: 
             p.host = Some(rm.handle);
             p.room = Ctx::room_label(rm);
             p.qty = q;
-            p = p.computed("position", "the room's centre: the documents give no position").computed("rooms", f.scope.clone());
-            let c = centroid(&rm.outline);
-            p.blocks.push(marker(c, 4.0 * k, rm.z + 4.0 * upf, 4.0 * k));
+            p = p.computed("rooms", f.scope.clone());
+            match kind {
+                Some(kd) => {
+                    let i = nth.entry(rm.handle).or_insert(0);
+                    let at = among.place(kd, rm, *acc, *i, k);
+                    *i += 1;
+                    if at.by_fixture {
+                        on_fixture += 1;
+                    } else {
+                        on_room_wall += 1;
+                    }
+                    p.ty = kd.kind.clone();
+                    p = p.computed("position", at.position).computed("mount_height", at.height).computed("position_made", "inferred");
+                    if let Some(w) = at.wall {
+                        p.touches.push(w);
+                    }
+                    p.blocks.push(at.block);
+                }
+                None => {
+                    unplaced += q;
+                    continue;
+                }
+            }
             batch.push(p);
         }
         unplaced += left.max(0.0);
     }
+    batch.checks.insert(
+        "accessories".into(),
+        json!({"by_fixture": on_fixture, "on_room_wall": on_room_wall, "unit_rooms": units.len(), "public_rooms": public.len(), "fixtures": fixtures.len()}),
+    );
     if unplaced > 0.0 {
         batch.notes.push(format!("{unplaced} toilet accessories listed for rooms the model has none of (no unit rooms or public toilets matched)"));
     }

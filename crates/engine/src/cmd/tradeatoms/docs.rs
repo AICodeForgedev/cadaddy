@@ -1531,6 +1531,32 @@ fn openings_kind(r: &Rules, ty: &str, row: &str) -> Option<&'static str> {
     super::openings::hardware_kind(r, ty, row).map(|k| k.kind)
 }
 
+/// What kind of accessory a submittal page is about (`grab bar`, `tissue holder`): the first of
+/// the rules' kinds (`specialties.accessory_kinds`, in their order) whose words a line names,
+/// looked for from the tag's line to the end of its page, then from its page's start.
+fn accessory_kind_on_page(lines: &[(usize, &str)], i: usize, r: &Rules) -> Option<String> {
+    let kinds: Vec<(String, Vec<String>)> = r
+        .list("specialties.accessory_kinds")
+        .iter()
+        .filter_map(|k| {
+            let name = k.get("kind")?.as_str()?.to_string();
+            let words: Vec<String> = k.get("words")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_ascii_uppercase).take(32).collect();
+            Some((name, words))
+        })
+        .take(64)
+        .collect();
+    let page_break = |l: &str| l.trim_start().starts_with("--- page");
+    let named = |l: &str| {
+        let u = format!(
+            " {} ",
+            l.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+        );
+        kinds.iter().find(|(_, ws)| ws.iter().any(|w| u.contains(&format!(" {w} ")))).map(|(k, _)| k.clone())
+    };
+    let after = lines.iter().skip(i).take(400).enumerate().take_while(|(j, (_, l))| *j == 0 || !page_break(l)).find_map(|(_, (_, l))| named(l));
+    after.or_else(|| lines.iter().take(i).rev().take(400).take_while(|(_, l)| !page_break(l)).find_map(|(_, l)| named(l)))
+}
+
 fn accessory_facts(lines: &[(usize, &str)], title: &str, src: &dyn Fn(usize) -> String, out: &mut Vec<Fact>) {
     // The rooms its title names, by the rules' words.
     let r = Rules::default();
@@ -1545,8 +1571,19 @@ fn accessory_facts(lines: &[(usize, &str)], title: &str, src: &dyn Fn(usize) -> 
         let t = t.trim();
         t.len() <= 16 && t.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && t.contains('-') && t.chars().any(|c| c.is_ascii_digit())
     };
-    for (at, l) in lines {
-        let u = l.trim().to_ascii_uppercase();
+    // Its scope: the tag, the rooms and (when its page names it) the kind of accessory.
+    let scope = |tag: &str, kind: &Option<String>| match kind {
+        Some(k) => format!("{} for {rooms} ({k})", tag.trim()),
+        None => format!("{} for {rooms}", tag.trim()),
+    };
+    for (i, (at, l)) in lines.iter().enumerate() {
+        // Its words with single spaces (a PDF's text keeps the gaps of its layout: `1 EACH  -  `).
+        let u = l.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+        let has_each = u.contains(" EACH - ");
+        if !has_each && !u.contains("QTY") {
+            continue;
+        }
+        let kind = accessory_kind_on_page(lines, i, &r);
         // `7 EACH - TAG: MODEL / TAG: MODEL`: each tag that many.
         if let Some((n, rest)) = u.split_once(" EACH - ")
             && let Ok(n) = n.trim().parse::<f64>()
@@ -1557,29 +1594,24 @@ fn accessory_facts(lines: &[(usize, &str)], title: &str, src: &dyn Fn(usize) -> 
                 {
                     out.push(
                         Fact::new("specialties.accessory", format!("{} {}", tag.trim(), model.trim()), Some(n), &src(*at), l)
-                            .scoped(&format!("{} for {rooms}", tag.trim())),
+                            .scoped(&scope(tag, &kind)),
                     );
                 }
             }
             continue;
         }
         // `TAG: MODEL QTY-N` (several on a line split by `/`).
-        if u.contains("QTY") {
-            for part in u.split(" / ") {
-                let Some((tag, rest)) = part.split_once(':') else { continue };
-                if !tag_ok(tag) {
-                    continue;
-                }
-                let Some(qi) = rest.find("QTY") else { continue };
-                let model = rest.get(..qi).unwrap_or_default().trim().to_string();
-                let num: String =
-                    rest.get(qi + 3..).unwrap_or_default().trim_start_matches(['-', ':', ' ']).chars().take_while(char::is_ascii_digit).collect();
-                if let Ok(n) = num.parse::<f64>() {
-                    out.push(
-                        Fact::new("specialties.accessory", format!("{} {model}", tag.trim()), Some(n), &src(*at), part)
-                            .scoped(&format!("{} for {rooms}", tag.trim())),
-                    );
-                }
+        for part in u.split(" / ") {
+            let Some((tag, rest)) = part.split_once(':') else { continue };
+            if !tag_ok(tag) {
+                continue;
+            }
+            let Some(qi) = rest.find("QTY") else { continue };
+            let model = rest.get(..qi).unwrap_or_default().trim().to_string();
+            let num: String =
+                rest.get(qi + 3..).unwrap_or_default().trim_start_matches(['-', ':', ' ']).chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(n) = num.parse::<f64>() {
+                out.push(Fact::new("specialties.accessory", format!("{} {model}", tag.trim()), Some(n), &src(*at), part).scoped(&scope(tag, &kind)));
             }
         }
     }
