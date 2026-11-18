@@ -49,7 +49,7 @@ fn prism(polys: &[Vec<Vec2>], z0: f64, z1: f64) -> Mesh {
 }
 
 /// A plan polygon clipped to the box `lo`–`hi` (Sutherland–Hodgman: the box is convex).
-pub(super) fn clip_box(poly: &[Vec2], lo: Vec2, hi: Vec2) -> Vec<Vec2> {
+pub(crate) fn clip_box(poly: &[Vec2], lo: Vec2, hi: Vec2) -> Vec<Vec2> {
     let mut out: Vec<Vec2> = poly.to_vec();
     let edges: [(Vec2, f64); 4] =
         [(Vec2::new(1.0, 0.0), lo.x), (Vec2::new(-1.0, 0.0), -hi.x), (Vec2::new(0.0, 1.0), lo.y), (Vec2::new(0.0, -1.0), -hi.y)];
@@ -79,7 +79,7 @@ pub(super) fn clip_box(poly: &[Vec2], lo: Vec2, hi: Vec2) -> Vec<Vec2> {
 }
 
 /// A floor element's top: its highest flat faces as plan polygons, and their height.
-fn floor_top(m: &Mesh) -> Option<(Vec<Vec<Vec2>>, f64)> {
+pub(crate) fn floor_top(m: &Mesh) -> Option<(Vec<Vec<Vec2>>, f64)> {
     let mut faces: Vec<(Vec<Vec2>, f64)> = Vec::new();
     for f in m.faces.iter().take(200_000) {
         let pts: Vec<Vec3> = f.v.iter().filter_map(|i| m.vertices.get(*i as usize).copied()).collect();
@@ -338,10 +338,34 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         for x in ce.iter().take(cadaddy_walk3d::concrete::MAX_CONCRETE) {
             spec_pour(&x.e, sp, r, &cr, upf, batch);
         }
+        // The delegated slab and foundation design (Q6791): its ribs and footings, and its pours
+        // with their drawn tendons instead of the default slab.
+        let design = super::super::ptdesign::placed(d, sp);
+        if let Some(pl) = &design {
+            for e in pl.elements.iter().take(cadaddy_walk3d::concrete::MAX_CONCRETE) {
+                spec_pour(e, sp, r, &cr, upf, batch);
+            }
+            batch.notes.extend(pl.notes.iter().take(40).cloned());
+        }
+        let pours = design.as_ref().map(|p| p.pours.as_slice()).unwrap_or_default();
         let covered = ce.iter().any(|x| x.e.kind == "slab" && x.e.level.eq_ignore_ascii_case(&lowest));
         if !covered {
             match floors.iter().find(|f| f.0.eq_ignore_ascii_case(&lowest)) {
-                Some((level, h, polys, z)) => slab_on_grade(level, *h, polys, *z, slabs.get(h).cloned(), r, &cr, upf, batch, &crossers),
+                Some((level, h, _, z)) if !pours.is_empty() => {
+                    for pp in pours {
+                        let pd = design.as_ref().map(|pl| PourDesign {
+                            pour: pp,
+                            slab_in: pl.slab_in,
+                            slab_source: &pl.slab_source,
+                            pt: pl.pours.iter().any(|x| x.tendons.iter().any(|t| t.path.len() >= 2)),
+                        });
+                        slab_on_grade(level, *h, &pp.polys, *z, slabs.get(h).cloned(), r, &cr, upf, batch, &crossers, pd.as_ref());
+                    }
+                }
+                Some((level, h, polys, z)) => {
+                    slab_on_grade(level, *h, polys, *z, slabs.get(h).cloned(), r, &cr, upf, batch, &crossers, None);
+                    batch.notes.push(super::super::ptdesign::rules().basis.default_slab.clone());
+                }
                 None => {
                     batch.missing.insert("concrete".into(), "no slab: the spec has no concrete and the lowest level has no built floor".into());
                 }
@@ -722,9 +746,19 @@ fn mesh_sheets(polys: &[Vec<Vec2>], style: &str, src: Source, z: f64, level: &st
     }
 }
 
-/// The lowest level's slab on grade under its built floor: the pour, its reinforcement as the
-/// documents give it (post-tensioning tendons, welded wire), its vapor barrier, and the MEP
-/// pieces that cross it.
+/// A pour of the delegated slab design (Q6791): its part of the floor, its drawn tendons, the
+/// design's slab thickness.
+struct PourDesign<'a> {
+    pour: &'a super::super::ptdesign::PlacedPour,
+    slab_in: f64,
+    slab_source: &'a str,
+    /// The design post-tensions the slab (another pour's layout draws tendons).
+    pt: bool,
+}
+
+/// The lowest level's slab on grade under its built floor (or one pour of it, `design`): the
+/// pour, its reinforcement as the documents give it (post-tensioning tendons, welded wire), its
+/// vapor barrier, and the MEP pieces that cross it.
 #[allow(clippy::too_many_arguments)]
 fn slab_on_grade(
     level: &str,
@@ -737,9 +771,25 @@ fn slab_on_grade(
     upf: f64,
     batch: &mut Batch,
     crossers: &[(Handle, String, [f64; 3], [f64; 3])],
+    design: Option<&PourDesign>,
 ) {
-    let pt = r.fact("concrete.pt").is_some();
-    let thick_fact = r.fact("concrete.slab_thickness_in");
+    let drawn_tendons = design.is_some_and(|d| d.pour.tendons.iter().any(|t| t.path.len() >= 2));
+    let pt = r.fact("concrete.pt").is_some() || design.is_some_and(|d| d.pt);
+    // A pour of a PT design with no layout of its own: its tendons are the rule's, said so.
+    let filled = design
+        .filter(|_| !drawn_tendons)
+        .map(|d| format!("pour {}: no tendon layout of its own was read; its tendons are laid at the rule's spacing", d.pour.name));
+    // The design's thickness, as its pages print it, before the trade documents' fact.
+    let design_thick = design.filter(|d| d.slab_in > 0.0).map(|d| Fact {
+        trade: "concrete".into(),
+        key: "concrete.slab_thickness_in".into(),
+        value: num_text(d.slab_in),
+        number: Some(d.slab_in),
+        source: d.slab_source.chars().take(200).collect(),
+        quote: String::new(),
+        scope: String::new(),
+    });
+    let thick_fact = design_thick.as_ref().or(r.fact("concrete.slab_thickness_in"));
     // One slab, one thickness: the built floor's (its documents', else its default, as the
     // build resolved it). Only a floor built as a default where the trade documents read since
     // give the slab (its thickness, or post-tensioning) takes theirs, the floor's kept beside it;
@@ -767,6 +817,11 @@ fn slab_on_grade(
     p.area_sf = area / (upf * upf);
     p.volume_cf = p.area_sf * thick / 12.0;
     p = p.computed("placement", kind).with("thickness_in", num_text(thick), t_src.clone());
+    if let Some(d) = design {
+        let src = Source::from_doc(doc_kind(&d.pour.source), &d.pour.source);
+        p = p.with("pour", d.pour.name.clone(), src).computed("design", super::super::ptdesign::rules().basis.pours.clone());
+        p.item = format!("concrete {kind}, pour {}", d.pour.name);
+    }
     if from_floor {
         p = p.computed("thickness_of", "the built floor element");
     }
@@ -809,7 +864,41 @@ fn slab_on_grade(
     }
     let Some((lo, hi)) = bounds_of(polys) else { return };
     let long_x = hi.x - lo.x >= hi.y - lo.y;
-    if pt {
+    if let (Some(d), true) = (design, drawn_tendons) {
+        // The design's tendons on their drawn lines (Q6791).
+        let strand = r.fact("concrete.strand_in").and_then(|f| f.number).unwrap_or_else(|| r.num("concrete.tendon_strand_in", 0.5));
+        let tend = Tendons {
+            level,
+            host,
+            z: top - t / 2.0,
+            floor: top - t,
+            strand,
+            lb_ft: strand_lb_ft(r, strand),
+            chair: r.num("concrete.chair_spacing_ft", 4.0).max(0.5),
+            src: Source::from_doc(doc_kind(&d.pour.source), &format!("{} ({})", d.pour.source, super::super::ptdesign::rules().basis.tendons)),
+            pour: pi,
+        };
+        for td in d.pour.tendons.iter().take(MAX_PER_ELEMENT) {
+            let mut extra: Vec<(&'static str, String)> = vec![("tendon", td.number.to_string())];
+            if td.derived {
+                extra.push((
+                    "line",
+                    "derived: its line wasn't found on the layout; laid along the nearest drawn tendon's through its identifier".into(),
+                ));
+            }
+            if !td.mark.is_empty() {
+                extra.push(("mark", td.mark.clone()));
+            }
+            if !td.kind.is_empty() {
+                extra.push(("tendon_kind", td.kind.clone()));
+            }
+            for w in td.path.windows(2) {
+                if let [a, b] = w {
+                    tend.lay(*a, *b, "drawn", &extra, r, upf, batch);
+                }
+            }
+        }
+    } else if pt {
         // Tendons each way at their spacing, an anchor at each end, chairs under them.
         let strand = r.fact("concrete.strand_in").and_then(|f| f.number).unwrap_or_else(|| r.num("concrete.tendon_strand_in", 0.5));
         let spacing = r.num("concrete.tendon_spacing_ft", 5.0).clamp(1.0, 50.0) * upf;
@@ -842,6 +931,7 @@ fn slab_on_grade(
                         r.fact("concrete.strand_in").map_or_else(|| r.source("concrete.tendon_strand_in"), |f| f.source_of()),
                     );
                     q.blocks.push(Block::new(a, b, strand / 12.0 * upf, z - strand / 24.0 * upf, z + strand / 24.0 * upf));
+                    q.inferred.clone_from(&filled);
                     let ti = batch.push(q);
                     batch.link(ti, pi);
                     for (end, at) in [("live", a), ("dead", b)] {
@@ -929,6 +1019,80 @@ fn slab_on_grade(
         }
     }
     let _ = cr;
+}
+
+/// Tendons laid along drawn lines (Q6791): what every one of a pour's shares.
+struct Tendons<'a> {
+    level: &'a str,
+    host: Handle,
+    /// The strand's height, and the slab's underside (the chairs stand on it).
+    z: f64,
+    floor: f64,
+    strand: f64,
+    lb_ft: f64,
+    chair: f64,
+    src: Source,
+    pour: usize,
+}
+
+impl Tendons<'_> {
+    /// One tendon from `a` to `b`: the strand, an anchor at each end, its chairs.
+    #[allow(clippy::too_many_arguments)]
+    fn lay(&self, a: Vec2, b: Vec2, direction: &str, extra: &[(&'static str, String)], r: &Rules, upf: f64, batch: &mut Batch) {
+        let len = a.dist(b);
+        let len_ft = len / upf;
+        if !(len_ft >= 1.0 && len_ft.is_finite()) {
+            return;
+        }
+        let dir = (b - a) * (1.0 / len);
+        let item = format!("{} 7-wire strand tendon", inches_text(self.strand));
+        let mut q = Piece::new("concrete", "tendon", item, self.level, self.src.clone());
+        q.host = Some(self.host);
+        q.size = inches_text(self.strand);
+        q.ty = "unbonded 270 ksi".into();
+        q.length_ft = len_ft;
+        q.weight_lb = len_ft * self.lb_ft;
+        q = q.computed("direction", direction).with(
+            "strand",
+            inches_text(self.strand),
+            r.fact("concrete.strand_in").map_or_else(|| r.source("concrete.tendon_strand_in"), |f| f.source_of()),
+        );
+        for (k, v) in extra {
+            q = q.with(k, v.clone(), self.src.clone());
+        }
+        let s = self.strand / 24.0 * upf;
+        q.blocks.push(Block::new(a, b, self.strand / 12.0 * upf, self.z - s, self.z + s));
+        let ti = batch.push(q);
+        batch.link(ti, self.pour);
+        for (end, at, out) in [("live", a, dir * -1.0), ("dead", b, dir)] {
+            let mut an = Piece::new(
+                "concrete",
+                "anchor",
+                format!("tendon anchor, {end} end"),
+                self.level,
+                Source::from_doc(SourceKind::Rule, "PTI: an anchor at each end of a tendon (stressing and fixed)"),
+            );
+            an.host = Some(self.host);
+            an.size = inches_text(self.strand);
+            an.ty = end.into();
+            let s = 3.0 / 12.0 * upf;
+            an.blocks.push(Block::new(at - out * s, at, 4.0 / 12.0 * upf, self.z - s, self.z + s));
+            let ai = batch.push(an);
+            batch.link(ai, ti);
+        }
+        let mut ch = Piece::new(
+            "concrete",
+            "chair",
+            "tendon support chair",
+            self.level,
+            r.fact("concrete.chair_spacing_ft").map_or_else(|| r.source("concrete.chair_spacing_ft"), |f| f.source_of()),
+        );
+        ch.host = Some(self.host);
+        ch.qty = (len_ft / self.chair).ceil().max(1.0);
+        ch.blocks.push(Block::new(a, b, 1.0 / 12.0 * upf, self.floor, self.floor + 1.0 / 12.0 * upf));
+        let ci = batch.push(ch);
+        batch.link(ci, ti);
+    }
 }
 
 /// How one floor is framed: its members, their depth, spacing and series, each with where it came

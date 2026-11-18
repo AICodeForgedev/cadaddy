@@ -7368,13 +7368,17 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
     let before: BTreeSet<Handle> = d.model.handles().into_iter().collect();
     let atoms = super::mepatoms::build::build_named(d, &shifted, &names);
     let made: Vec<Handle> = d.model.handles().into_iter().filter(|h| !before.contains(h)).collect();
-    for h in made {
+    for &h in &made {
         let level = d.model.get(h).and_then(|e| super::bspec::made_level(e)).unwrap_or_default();
         let o = off_of(&level);
         if o.len() > 1e-9 {
             let _ = d.modify_entity(h, |e| e.common.xdata = super::bspec::with_stacked(&e.common.xdata, o).into());
         }
     }
+    // The firestops at the crossings of the pieces cut again, none left on the pieces that went
+    // (Q6781).
+    let gone: Vec<Handle> = old.iter().chain(&feeder_whole).copied().collect();
+    super::tradeatoms::firestops_follow_changed(d, &gone, &made, super::tradeatoms::FirestopLook::Whole);
     // The breakers again: the runs they feed were cut again (Q6166).
     super::breakers::build(d, sp);
     let mut report = report.clone();

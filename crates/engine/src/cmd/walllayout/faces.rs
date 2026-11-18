@@ -62,7 +62,7 @@ pub(crate) fn pieces(d: &Drawing, upf: f64) -> Vec<Piece> {
     for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("wall")) {
         let EntityKind::Mesh(m) = &e.kind else { continue };
         let level = super::super::bspec::made_level(e);
-        let wall_type = super::super::bimlook::made_tag(e, "type").map(str::to_string).filter(|t| !t.trim().is_empty());
+        let wall_type = Some(super::super::tradeatoms::wall_type_of(e)).filter(|t| !t.trim().is_empty());
         for p in super::super::validate::wall_pieces(m) {
             let ft: Vec<[f64; 2]> = p.outline.iter().map(|q| [q.x / upf, q.y / upf]).collect();
             let Ok(lines) = super::super::validate::footprint_centrelines(&ft) else { continue };
