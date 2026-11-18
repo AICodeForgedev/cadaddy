@@ -1215,7 +1215,13 @@ fn nearest_on_run(run: &cadaddy_walk3d::MepRun, p: [f64; 2], upf: f64) -> Option
 /// a leg or arm already there (a rerun) is not laid twice. `same_floor`: whether two level names
 /// are one storey. A gravity line's arm falls at its documents' or code's fall (`slopes`, Q6760).
 /// The counts.
-pub(crate) fn fixture_legs(sp: &mut BuildingSpec, fixtures: &[LegFixture], walls: &[PlanWall], same_floor: &dyn Fn(&str, &str) -> bool, slopes: &DrainSlopes) -> Value {
+pub(crate) fn fixture_legs(
+    sp: &mut BuildingSpec,
+    fixtures: &[LegFixture],
+    walls: &[PlanWall],
+    same_floor: &dyn Fn(&str, &str) -> bool,
+    slopes: &DrainSlopes,
+) -> Value {
     let r = rules();
     let services = gravity_services(&r, sp);
     let lr = &r.fixture_legs;
