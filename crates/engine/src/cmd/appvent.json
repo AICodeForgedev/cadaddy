@@ -37,6 +37,8 @@
   "termination_size_in": 6.0,
   "termination_basis": "manufacturers' installation instructions: a direct-vent appliance's vent and intake end at one concentric termination kit where its schedule names one, else each at its own listed wall terminal; the termination is an object, at the outside face of the wall",
   "roof_words": ["ROOF"],
+  "termination_min_above_grade_ft": 7.0,
+  "grade_basis": "IFGC 503.8(3): a mechanical draft vent's exit terminal is not less than 7 ft above finished ground level where it is beside a public walkway; every wall termination is laid so (company default), the lowest storey's floor taken as grade",
   "roof_clear_ft": 2.0,
   "roof_basis": "IFGC 503.6.4: a gas vent goes up through the roof and ends above it (2 ft, company default for a low-slope roof)",
   "reclass_rule": "IFGC 503 and IPC 901.2: an appliance's flue is never part of the sanitary drainage vent system; a vent run that ends at a fuel-burning appliance is its appliance vent"
