@@ -3748,6 +3748,9 @@ impl Session {
         // record of the command, which takes the drawing as this leaves it).
         cmd::relevel::after_command(self, before, uid);
         cmd::wallgen::after_command(self, before, uid);
+        // Wall devices follow their walls' faces and take the wall they were moved into (Q6794),
+        // before their boxes follow them.
+        cmd::hostfollow::after_command(self, before, uid);
         // After the live rebuild: the model's count index follows every change to its pieces.
         cmd::mepatoms::after_command(self, before, uid);
         script_tools::monitor_after(self);
