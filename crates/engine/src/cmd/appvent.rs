@@ -83,6 +83,8 @@ pub(crate) struct Rules {
     pub termination_size_in: f64,
     pub termination_basis: String,
     pub roof_words: Vec<String>,
+    pub termination_min_above_grade_ft: f64,
+    pub grade_basis: String,
     pub roof_clear_ft: f64,
     pub roof_basis: String,
     pub reclass_rule: String,
@@ -476,6 +478,10 @@ pub(crate) fn vent_appliances(sp: &mut BuildingSpec) -> Value {
             top.is_finite().then_some(top)
         }
     };
+    let grade = {
+        let g = sp.levels.iter().map(|l| l.elevation_ft).filter(|v| v.is_finite()).fold(f64::NAN, f64::min);
+        g.is_finite().then_some(g)
+    };
     let apps: Vec<(usize, Appliance)> = sp
         .mep
         .equipment
@@ -506,6 +512,10 @@ pub(crate) fn vent_appliances(sp: &mut BuildingSpec) -> Value {
         let height = if e.height_ft.is_finite() && e.height_ft > 0.0 { e.height_ft } else { FALLBACK_HEIGHT_FT };
         let z_top = e.bottom_ft.max(0.0) + height;
         let z_run = z_top + r.rise_ft.max(0.0);
+        // A wall termination no lower than the code's height over grade (the lowest storey's
+        // floor taken as grade): the run is laid high enough that its end reaches it.
+        let min_end = grade.map_or(f64::NEG_INFINITY, |g| g + r.termination_min_above_grade_ft.max(0.0) - level.elevation_ft);
+        let start_for = |pts: &[P], slope: f64| z_run.max(min_end - slope / 12.0 * path_len(pts) / upf);
         // The runs the plans draw that end at it (a sanitary vent among them is its flue).
         let mut mine: Vec<(usize, bool)> = Vec::new();
         for (ri, run) in sp.mep.runs.iter().enumerate().take(MAX_RUNS) {
@@ -567,8 +577,9 @@ pub(crate) fn vent_appliances(sp: &mut BuildingSpec) -> Value {
             let fixed_height = matches!(run.height_source.trim(), "tag" | "override");
             let run_slope = if is_vent { slope } else { 0.0 };
             if !fixed_height {
-                run.bottoms_ft = rising(&run.points, z_run, run_slope, upf);
-                run.height_source = format!("rule: {}", r.rise_basis);
+                let z0 = start_for(&run.points, run_slope);
+                run.bottoms_ft = rising(&run.points, z0, run_slope, upf);
+                run.height_source = if z0 > z_run { format!("rule: {}; {}", r.rise_basis, r.grade_basis) } else { format!("rule: {}", r.rise_basis) };
             }
             if run_slope > 0.0 {
                 run.slope_in_per_ft = run_slope;
@@ -634,12 +645,13 @@ pub(crate) fn vent_appliances(sp: &mut BuildingSpec) -> Value {
                 let mut lay = |sys: &SystemRule, off: f64, lift: f64, is_vent: bool, basis: String| {
                     let pts: Vec<P> = path.iter().map(|p| add(*p, mul(t, off))).collect();
                     let run_slope = if is_vent { slope } else { 0.0 };
-                    let z = z_run + lift;
+                    let z = start_for(&pts, run_slope) + lift;
                     let bottoms = rising(&pts, z, run_slope, upf);
                     let zend = ((z + run_slope / 12.0 * path_len(&pts) / upf) * 100.0).round() / 100.0;
                     let mut run = new_run(&sys.system, &level_name, pts.clone(), size_in, bottoms, None, Made::Inferred, basis.clone());
                     run.size_source.clone_from(&size_source);
-                    run.height_source = format!("rule: {}", r.rise_basis);
+                    run.height_source =
+                        if z > z_run + lift { format!("rule: {}; {}", r.rise_basis, r.grade_basis) } else { format!("rule: {}", r.rise_basis) };
                     run.slope_in_per_ft = run_slope;
                     added_ft += path_len(&pts) / upf;
                     let start = pts.first().copied().unwrap_or(center);
@@ -926,7 +938,11 @@ mod tests {
         assert!(v.basis.contains("outside wall"), "{}", v.basis);
         assert_eq!(v.slope_in_per_ft, 0.25);
         assert_eq!(v.size_in[0], 3.0);
-        assert!((v.bottoms_ft[0] - 6.0).abs() < 1e-9, "1 ft over the 5 ft heater: {:?}", v.bottoms_ft);
+        // Its end 7 ft over grade (the code's height), rising 1/4 in/ft from the heater over its
+        // 100 in: laid above the 6 ft (1 ft over the heater) it would otherwise turn level at.
+        let end = v.bottoms_ft[0] + 0.25 / 12.0 * 100.0 / 12.0;
+        assert!((end - 7.0).abs() < 0.01 && v.bottoms_ft[0] > 6.0, "{:?}", v.bottoms_ft);
+        assert!(v.height_source.contains("503.8"), "{}", v.height_source);
         let ca: Vec<&MepRun> = of(&sp, "CA").into_iter().filter(|r| r.top_ft.is_none()).collect();
         assert_eq!(ca.len(), 1);
         assert!((ca[0].points[1][0] - 600.0).abs() < 1e-9 && (ca[0].points[1][1] - 180.0).abs() > 5.0, "beside the vent: {:?}", ca[0].points);
