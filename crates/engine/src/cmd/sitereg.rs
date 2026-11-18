@@ -1005,13 +1005,14 @@ mod tests {
         assert!(plain.site.is_none() && !plain.why.contains("civil"), "{}", plain.why);
     }
 
-    /// A sheet laid by an outline of an older footprint shares that error: it defines no site
-    /// for another sheet to be laid by. Laid by an outline on every wall, it does.
+    /// A sheet laid by an outline of an older footprint (10 ft short: at paper size its scale is
+    /// solved to the footprint's size, so a side still lands feet off) shares that error: it
+    /// defines no site for another sheet to be laid by. Laid by an outline on every wall, it does.
     #[test]
     fn a_sheet_laid_by_a_stale_outline_defines_no_site() {
         let sp = spec();
         let site = Site { main: true, property: true };
-        for (east, defines) in [(96.0, false), (100.0, true)] {
+        for (east, defines) in [(90.0, false), (100.0, true)] {
             let mut d = Drawing::default();
             let area = electrical(&mut d, &site, east);
             let (read, fit) = laid(&d, "C-102", area, &sp);
