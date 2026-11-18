@@ -616,6 +616,8 @@ fn wall_face_gap(pieces: &[HostPiece], level: &str, p: Vec2, min_top: f64) -> Op
 /// and the plan triangles of its faces (what it covers: a room's outline, not its extent's box,
 /// which takes in a corner of the next room).
 pub(crate) struct BuiltCeiling {
+    /// The ceiling element.
+    handle: Handle,
     level: Option<String>,
     bounds: Bounds2,
     z: f64,
@@ -628,6 +630,11 @@ pub(crate) struct BuiltCeiling {
 }
 
 impl BuiltCeiling {
+    /// The ceiling element.
+    pub(crate) fn handle(&self) -> Handle {
+        self.handle
+    }
+
     /// The level it was built on (none: not known).
     pub(crate) fn level(&self) -> Option<&str> {
         self.level.as_deref()
@@ -722,6 +729,7 @@ fn built_ceilings_where(d: &Drawing, on_plans: bool, grids: bool) -> Vec<BuiltCe
                 let [a, c] = [bounds.min, bounds.max];
                 let (b, dd) = (Vec2::new(c.x, a.y), Vec2::new(a.x, c.y));
                 return Some(BuiltCeiling {
+                    handle: e.handle,
                     level: super::bspec::made_level(e),
                     bounds,
                     z,
@@ -744,7 +752,7 @@ fn built_ceilings_where(d: &Drawing, on_plans: bool, grids: bool) -> Vec<BuiltCe
                 }
             }
             let area = tris.iter().map(|[a, b, c]| ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / 2.0).sum::<f64>();
-            (area > 0.0).then(|| BuiltCeiling { level: super::bspec::made_level(e), bounds, z, tris, area, ty, grid })
+            (area > 0.0).then(|| BuiltCeiling { handle: e.handle, level: super::bspec::made_level(e), bounds, z, tris, area, ty, grid })
         })
         .take(MAX_ELEMENTS)
         .collect()
@@ -812,21 +820,58 @@ pub(crate) fn reseat_ceiling_devices(d: &mut Drawing, sp: &BuildingSpec) -> usiz
             store.set("offset", Prop::new(round2(inches / 12.0), src).with_unit("ft"));
         }
         store.set("location", location);
-        let x = props::write(&e.common.xdata, &store);
-        if d.modify_entity(h, |e| {
-            if let EntityKind::Mesh(m) = &mut e.kind {
-                for v in &mut m.vertices {
-                    v.z += dz;
-                }
-            }
-            e.common.xdata = x.into();
-        })
-        .is_ok()
-        {
+        if lift_with(d, h, dz, &store) {
             moved += 1;
         }
     }
     moved
+}
+
+/// Set device `h` `dz` up or down (drawing units) with its properties `store`.
+fn lift_with(d: &mut Drawing, h: Handle, dz: f64, store: &Props) -> bool {
+    let Some(e) = d.model.get(h) else { return false };
+    let x = props::write(&e.common.xdata, store);
+    d.modify_entity(h, |e| {
+        if let EntityKind::Mesh(m) = &mut e.kind {
+            for v in &mut m.vertices {
+                v.z += dz;
+            }
+        }
+        e.common.xdata = x.into();
+    })
+    .is_ok()
+}
+
+/// A device or light hung at a ceiling set `dz` up or down with that ceiling (Q6806): its body,
+/// its height (`inches` to its top over its floor), offset and location. The height it had is
+/// kept beside as `design:mount_height` (once: the documents' value, not an earlier move's), and
+/// the new one cites `why`. Whether it moved.
+pub(crate) fn lift_ceiling_device(d: &mut Drawing, h: Handle, dz: f64, inches: f64, upf: f64, why: &str) -> bool {
+    let Some(e) = d.model.get(h) else { return false };
+    let Some((b, z0, z1)) = extent(d, e) else { return false };
+    if !dz.is_finite() || !inches.is_finite() || !upf.is_finite() || upf <= 0.0 || (z1 - z0) < 0.0 {
+        return false;
+    }
+    let mut store = props::read(&e.common.xdata);
+    let src = Source::from_doc(SourceKind::Rule, why);
+    match store.get("mount_height").cloned() {
+        Some(old) => {
+            if store.get("design:mount_height").is_none() {
+                store.set("design:mount_height", old.clone());
+            }
+            let note = old.note.clone().unwrap_or_else(|| "measured to its top".into());
+            store.set("mount_height", Prop { value: json!(round2(inches)), source: src.clone(), note: Some(note), ..old });
+        }
+        None => {
+            store.set("mount_height", Prop::new(round2(inches), src.clone()).with_unit("in").with_note("measured to its top"));
+        }
+    }
+    if store.get("offset").is_some() {
+        store.set("offset", Prop::new(round2(inches / 12.0), src).with_unit("ft"));
+    }
+    let c = b.center() - super::bspec::stacked_by(e);
+    store.set("location", location_prop(c.x, c.y, (z0 + z1) / 2.0 + dz, upf));
+    lift_with(d, h, dz, &store)
 }
 
 /// A device element a note puts in the ceiling (a keynote's ceiling-mounted box that is the
