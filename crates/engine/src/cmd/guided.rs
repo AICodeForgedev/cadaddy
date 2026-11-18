@@ -9098,6 +9098,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                         false,
                     );
                 }
+                // A water manifold (and its valve) the floor plan and an enlarged plan both draw is
+                // one, the enlarged plan's kept as its pipe is (fix-manifolds-not-from-plan-symbols).
+                let manifolds_twice =
+                    super::manifolds::drop_drawn_twice(&mut sp.mep.equipment, upf_runs, &|sheet| u8::from(!enlarged.contains(&sheet_key(sheet))));
+                if manifolds_twice > 0 {
+                    progress_line(&format!("  water manifolds and their valves drawn on two sheets, one kept: {manifolds_twice} dropped"));
+                }
                 // A level whose plans draw its drainage but no water: the plumbers piped it all
                 // the same. Over the area where its rooms stack on the floor it is piped like
                 // (rules data: the one below, else above), that floor's drawn mains are copied,

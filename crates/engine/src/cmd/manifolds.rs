@@ -858,6 +858,54 @@ pub(crate) fn equipment(mut bars: Vec<Bar>, runs: &mut [MepRun], level: &str, sh
     out
 }
 
+/// A manifold (or its valve) two sheets draw at one place on a level is one (an enlarged plan
+/// and the floor plan both draw the station): of each such pair the one whose sheet ranks first
+/// (`rank`: lower first; the job ranks the enlarged plans first, as it does their pipe) stays,
+/// else the one read first. `upf`: the spec's units a foot, its items already on their levels'
+/// plans. How many were dropped.
+pub(crate) fn drop_drawn_twice(eq: &mut Vec<MepEquipment>, upf: f64, rank: &dyn Fn(&str) -> u8) -> usize {
+    let r = rules();
+    if !(upf.is_finite() && upf > 0.0) {
+        return 0;
+    }
+    let inch = upf / 12.0;
+    let mine = |e: &MepEquipment| e.kind == r.kind || e.kind == r.valve_kind;
+    let mid = |e: &MepEquipment| Vec2::new((e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0);
+    let reach = |e: &MepEquipment| {
+        let len = e.properties.get("LENGTH_IN").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+        (len.unwrap_or(r.valve_size_default_in) / 2.0 + r.valve_size_default_in) * inch
+    };
+    let sheet = |e: &MepEquipment| e.sources.get("sheet").cloned().unwrap_or_default();
+    let idx: Vec<usize> = eq.iter().enumerate().filter(|(_, e)| mine(e)).map(|(i, _)| i).take(MAX_BARS * 8).collect();
+    let mut gone = vec![false; eq.len()];
+    for (n, &i) in idx.iter().enumerate() {
+        for &j in idx.iter().skip(n + 1) {
+            let (Some(a), Some(b)) = (eq.get(i), eq.get(j)) else { continue };
+            if gone.get(i).copied().unwrap_or(true) || gone.get(j).copied().unwrap_or(true) {
+                continue;
+            }
+            if a.kind != b.kind || !a.level.eq_ignore_ascii_case(&b.level) || sheet(a).eq_ignore_ascii_case(&sheet(b)) {
+                continue;
+            }
+            if mid(a).dist(mid(b)) > reach(a).max(reach(b)) {
+                continue;
+            }
+            let drop = if rank(&sheet(b)) < rank(&sheet(a)) { i } else { j };
+            if let Some(g) = gone.get_mut(drop) {
+                *g = true;
+            }
+        }
+    }
+    let before = eq.len();
+    let mut k = 0;
+    eq.retain(|_| {
+        let keep = !gone.get(k).copied().unwrap_or(false);
+        k += 1;
+        keep
+    });
+    before - eq.len()
+}
+
 /// Whether `e` is a manifold or valve this reader built (its height to be seated over the
 /// ceiling where it is).
 pub(crate) fn seats_in_plenum(e: &MepEquipment) -> bool {
@@ -1063,6 +1111,37 @@ mod tests {
         assert_eq!(super::super::mep::seat_in_plenum(&mut sp), 1);
         let e = &sp.mep.equipment[0];
         assert!((e.bottom_ft - 8.25).abs() < 1e-9, "{e:#?}");
+    }
+
+    #[test]
+    fn a_station_two_sheets_draw_is_built_once() {
+        // The floor plan and an enlarged plan both draw a station (bar and valve), a few inches
+        // apart once each is on the level's plan; another station stands 10 ft off.
+        let mut d = Drawing::default();
+        poly(&mut d, &[[50.0, 50.0], [62.0, 50.0], [62.0, 51.0], [50.0, 51.0]], true);
+        text(&mut d, "MAN-CW", 50.0, 53.0, 1.5);
+        poly(&mut d, &[[55.0, 46.0], [57.0, 47.0], [57.0, 46.0], [55.0, 47.0]], true);
+        let floor = equipment(find(&d, 12.0, false), &mut [], "Level 1", "P-901", 12.0);
+        let mut enlarged = equipment(find(&d, 12.0, false), &mut [], "Level 1", "P-905", 12.0);
+        for e in &mut enlarged {
+            e.min = [e.min[0] + 2.0, e.min[1] + 1.0];
+            e.max = [e.max[0] + 2.0, e.max[1] + 1.0];
+        }
+        let mut other = equipment(find(&d, 12.0, false), &mut [], "Level 1", "P-901", 12.0);
+        for e in &mut other {
+            e.min = [e.min[0] + 120.0, e.min[1]];
+            e.max = [e.max[0] + 120.0, e.max[1]];
+        }
+        assert_eq!((floor.len(), enlarged.len()), (2, 2), "{floor:#?}");
+        let mut eq: Vec<MepEquipment> = floor.into_iter().chain(enlarged).chain(other).collect();
+        let dropped = drop_drawn_twice(&mut eq, 12.0, &|s| u8::from(s != "P-905"));
+        assert_eq!(dropped, 2);
+        let sheets: Vec<(&str, &str)> = eq.iter().map(|e| (e.kind.as_str(), e.sources.get("sheet").map_or("", String::as_str))).collect();
+        assert_eq!(
+            sheets,
+            [("water_manifold", "P-905"), ("isolation_valve", "P-905"), ("water_manifold", "P-901"), ("isolation_valve", "P-901")],
+            "the enlarged plan's stays; the station 10 ft off is its own"
+        );
     }
 
     #[test]
