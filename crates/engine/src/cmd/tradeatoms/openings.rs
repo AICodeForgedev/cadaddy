@@ -11,7 +11,7 @@ use super::*;
 
 /// Most doors, windows, penetrants and rated walls looked at.
 const MAX_OPENINGS: usize = 100_000;
-const MAX_PENETRANTS: usize = 1_000_000;
+pub(super) const MAX_PENETRANTS: usize = 1_000_000;
 
 /// A door's or window's opening from its mesh: centre, width (its longer plan side), height,
 /// bottom, the direction along its wall.
@@ -568,32 +568,54 @@ fn penetrant(e: &cadaddy_doc::Entity) -> Option<(Vec3, Vec3, String, String)> {
 /// assembly).
 pub(super) const FLOOR_NOT_READ: &str = "floor (its rating not read)";
 
+/// A fire-rated wall as built, and its rating.
+pub(super) type Rated = (super::walls::Wall, String);
+/// A penetrant: its element, level, ends, size and kind.
+pub(super) type Pen = (Handle, String, Vec3, Vec3, String, String);
+
+/// A built wall whose type has a fire rating, with it.
+pub(super) fn rated_wall(e: &cadaddy_doc::Entity, sp: &BuildingSpec) -> Option<Rated> {
+    if super::super::wallgen::made_as(e).as_deref() != Some("wall") {
+        return None;
+    }
+    let w = super::walls::read_wall(e)?;
+    let rating = sp.wall_types.iter().find(|t| t.name.eq_ignore_ascii_case(&w.wall_type))?.assembly.as_ref()?.fire_rating.clone()?;
+    (!rating.trim().is_empty()).then_some((w, rating))
+}
+
+/// Whether an element can pass through a wall or floor: a duct, pipe or conduit segment, or an
+/// electrical piece that runs (not its fittings and boxes).
+pub(super) fn is_penetrant(e: &cadaddy_doc::Entity) -> bool {
+    super::super::wallgen::made_as(e).as_deref() == Some("mep") && {
+        let p = super::super::bimlook::made_tag(e, "part").unwrap_or("segment");
+        p == "segment" || p == "atom:conduit" || p == "atom:cable" || p.is_empty()
+    }
+}
+
+/// A penetrant read back.
+pub(super) fn pen_of(e: &cadaddy_doc::Entity) -> Option<Pen> {
+    penetrant(e).map(|(a, b, s, kd)| (e.handle, super::super::bspec::made_level(e).unwrap_or_default(), a, b, s, kd))
+}
+
 /// Firestops at the penetrations of rated walls and of floors.
 fn firestops(d: &Drawing, sp: &BuildingSpec, r: &Rules, batch: &mut Batch, upf: f64, k: f64) {
-    let rated: Vec<(super::walls::Wall, String)> = d
-        .model
-        .iter()
-        .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("wall"))
-        .filter_map(|e| {
-            let w = super::walls::read_wall(e)?;
-            let rating = sp.wall_types.iter().find(|t| t.name.eq_ignore_ascii_case(&w.wall_type))?.assembly.as_ref()?.fire_rating.clone()?;
-            (!rating.trim().is_empty()).then_some((w, rating))
-        })
-        .take(200_000)
-        .collect();
-    // Penetrants: duct, pipe and conduit segments and the electrical pieces that run (not their
-    // fittings and boxes).
-    let pens: Vec<(Handle, String, Vec3, Vec3, String, String)> = d
-        .model
-        .iter()
-        .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("mep"))
-        .filter(|e| {
-            let p = super::super::bimlook::made_tag(e, "part").unwrap_or("segment");
-            p == "segment" || p == "atom:conduit" || p == "atom:cable" || p.is_empty()
-        })
-        .filter_map(|e| penetrant(e).map(|(a, b, s, kd)| (e.handle, super::super::bspec::made_level(e).unwrap_or_default(), a, b, s, kd)))
-        .take(MAX_PENETRANTS)
-        .collect();
+    let rated: Vec<Rated> = d.model.iter().filter_map(|e| rated_wall(e, sp)).take(200_000).collect();
+    let pens: Vec<Pen> = d.model.iter().filter(|e| is_penetrant(e)).filter_map(|e| pen_of(e)).take(MAX_PENETRANTS).collect();
+    for p in wall_firestops(&rated, &pens, r, upf, k, &|_, _| true) {
+        batch.push(p);
+    }
+    for p in floor_firestops(d, sp, &pens, r, k) {
+        batch.push(p);
+    }
+    if rated.is_empty() {
+        batch.missing.insert("firestopping (walls)".into(), "no fire-rated wall types (the partition legend gives no ratings)".into());
+    }
+}
+
+/// The firestop at each place a penetrant's plan line crosses a rated wall's centreline inside
+/// the wall (not through an opening), for the pairs `pair(penetrant, wall)` takes.
+pub(super) fn wall_firestops(rated: &[Rated], pens: &[Pen], r: &Rules, upf: f64, k: f64, pair: &dyn Fn(Handle, Handle) -> bool) -> Vec<Piece> {
+    let mut out = Vec::new();
     let src = r.source("firestopping.item");
     // A grid of the rated walls by level.
     let cell = 10.0 * upf;
@@ -611,8 +633,7 @@ fn firestops(d: &Drawing, sp: &BuildingSpec, r: &Rules, batch: &mut Batch, upf: 
             }
         }
     }
-    let mut made = 0usize;
-    for (h, level, a, b, size, kind) in &pens {
+    for (h, level, a, b, size, kind) in pens {
         let (pa, pb) = (Vec2::new(a.x, a.y), Vec2::new(b.x, b.y));
         if pa.dist(pb) < 1e-6 {
             continue;
@@ -629,6 +650,9 @@ fn firestops(d: &Drawing, sp: &BuildingSpec, r: &Rules, batch: &mut Batch, upf: 
                         continue;
                     }
                     let Some((w, rating)) = rated.get(wi) else { continue };
+                    if !pair(*h, w.handle) {
+                        continue;
+                    }
                     // Where the piece's plan line crosses the wall's centreline.
                     let (sa, sb) = ((pa - w.o).dot(w.n), (pb - w.o).dot(w.n));
                     if sa.signum() == sb.signum() || (sa - sb).abs() < 1e-9 {
@@ -663,16 +687,22 @@ fn firestops(d: &Drawing, sp: &BuildingSpec, r: &Rules, batch: &mut Batch, upf: 
                     p.touches = vec![*h, w.handle];
                     let r0 = 3.0 * k;
                     p.blocks.push(Block::new(at - w.n * (w.t / 2.0), at + w.n * (w.t / 2.0), r0 * 2.0, z - r0, z + r0));
-                    batch.push(p);
-                    made += 1;
+                    out.push(p);
                 }
             }
         }
     }
-    // Risers through the floors above the lowest.
+    out
+}
+
+/// The firestop at each floor above the lowest a riser (a penetrant standing up) passes.
+pub(super) fn floor_firestops(d: &Drawing, sp: &BuildingSpec, pens: &[Pen], r: &Rules, k: f64) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let src = r.source("firestopping.item");
+    let upf = upf_of(sp);
     let mut floors: Vec<(&str, f64)> = sp.levels.iter().filter(|l| l.sheet.is_none()).map(|l| (l.name.as_str(), l.elevation_ft * upf)).collect();
     floors.sort_by(|a, b| a.1.total_cmp(&b.1));
-    for (h, level, a, b, size, kind) in &pens {
+    for (h, level, a, b, size, kind) in pens {
         if (Vec2::new(a.x, a.y)).dist(Vec2::new(b.x, b.y)) > 1.0 * k {
             continue;
         }
@@ -702,15 +732,11 @@ fn firestops(d: &Drawing, sp: &BuildingSpec, r: &Rules, batch: &mut Batch, upf: 
                 let at = on_floor(sp, level, name, Vec2::new(a.x, a.y));
                 let r0 = 3.0 * k;
                 p.blocks.push(Block::new(at - Vec2::new(r0, 0.0), at + Vec2::new(r0, 0.0), 2.0 * r0, z - r0, z + r0));
-                batch.push(p);
-                made += 1;
+                out.push(p);
             }
         }
     }
-    if rated.is_empty() {
-        batch.missing.insert("firestopping (walls)".into(), "no fire-rated wall types (the partition legend gives no ratings)".into());
-    }
-    let _ = made;
+    out
 }
 
 /// A riser's spot on the plan of a floor it passes, where that floor's firestop goes: each

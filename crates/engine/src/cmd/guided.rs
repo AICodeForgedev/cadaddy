@@ -8560,6 +8560,9 @@ fn held_placer(place: impl Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::S
 
 fn bim_step(s: &mut Session, job: &GuidedJob, step: &str, started: web_time::Instant) {
     let secs = started.elapsed().as_secs_f64();
+    // The firestops at the crossings of the runs and walls the step added, moved or removed
+    // (Q6781): the steps after the build lay more runs and route the circuits again.
+    super::tradeatoms::firestops_after_step(s);
     // What the step changed in the built model goes into its record (Q6403).
     super::buildrec::step(s, step);
     // The caches the step made for the drawing as it was go: the next step makes what it uses
@@ -8675,6 +8678,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 Ok(v) if !v.is_null() => job.audit("floor_documents", "pipeline", None, Some(StageName::BimBuild), Some(v)),
                 Ok(_) => {}
                 Err(e) => progress_line(&format!("  floor framing not read: {e}")),
+            }
+            // The stud packs the structural typical details and notes give at wall
+            // intersections, corners and engineered headers' jambs, by storey (Q6792).
+            match wall_pack_documents(s, job) {
+                Ok(v) if !v.is_null() => job.audit("wall_pack_documents", "pipeline", None, Some(StageName::BimBuild), Some(v)),
+                Ok(_) => {}
+                Err(e) => progress_line(&format!("  wall stud packs not read: {e}")),
             }
             // A revision one discipline's sheet carries for an object must reach the other
             // sheets of its level that draw it (Q6650).
@@ -11475,6 +11485,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         result["underground_error"] = json!(e.to_string());
     }
     bim_step(s, job, "underground", t);
+    // The buried runs outside the building laid to finished grade (Q6786), now every one is
+    // built (the site work's, the services', the feeders routed to the site's gear).
+    let t = web_time::Instant::now();
+    if let Err(e) = grade_step(s, job, &mut result) {
+        result["finished_grade_error"] = json!(e.to_string());
+    }
+    bim_step(s, job, "finished grade", t);
     let t = web_time::Instant::now();
     // The build's rooms only: the rooms stage traced the plans sheet by sheet already.
     let fill = match &panel_top {
@@ -29946,6 +29963,75 @@ fn plan_scale(texts: &[cadaddy_mepfix::sheet_facts::TextItem]) -> Option<String>
 /// gets its generated sheet, registered to the slab level.
 /// Site loads listed at most in the site work's report.
 const MAX_SITE_RFIS: usize = 20;
+/// Civil sheets read for their site lines and services, at most.
+const MAX_CIVIL_SHEETS_READ: usize = 24;
+
+/// Each site plan laid by its site whose building outline is stale, asked: what the sheet's
+/// outline says against the building's walls and the civil sheets' site lines, and the placement
+/// kept (the site's). Returns each item's line.
+fn stale_outline_rfis(sp: &mut cadaddy_walk3d::BuildingSpec, slab: &str, stale: &[(String, super::sitework::Fit)], upf: f64) -> Vec<String> {
+    let mut out = Vec::new();
+    for (sheet, fit) in stale.iter().take(MAX_SITE_RFIS) {
+        let Some(c) = fit.site.as_ref() else { continue };
+        let off = c.outline_off_in.unwrap_or(0.0);
+        // Where the outline strays most from the footprint's edge.
+        let fp = super::ugplan::slab_box(sp, slab);
+        let edge_d = |p: [f64; 2]| fp.map_or(0.0, |b| super::sitework::dist(p, super::ugplan::nearest_edge(b, p).0));
+        let worst = fit.outline.iter().copied().max_by(|a, b| edge_d(*a).total_cmp(&edge_d(*b)));
+        let ob = super::sitework::bbox_of(&fit.outline);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in sheet.to_ascii_uppercase().bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let id = format!("RFI-SO{:08x}", h as u32);
+        let refs = c.refs.join(", ");
+        let shift = c
+            .outline_reg
+            .as_ref()
+            .map(|o| {
+                fit.sheet_outline.iter().map(|p| super::sitework::dist(o.to_project(*p), fit.reg.to_project(*p))).fold(0.0, f64::max) / upf * 12.0
+            })
+            .unwrap_or(0.0);
+        let issue = format!(
+            "{sheet} prints a building outline up to {off:.0} in off the building's walls, while the site lines it shares with {refs} ({} lines, {:.0} ft) agree with them within {:.1} in: its outline is an older footprint than the building's.",
+            c.features, c.matched_ft, c.residual_in
+        );
+        let assumed = format!(
+            "The site work on {sheet} is placed by its site lines (as {refs} lay it); its outline is not used. Laid by the outline alone ({}), it would stand up to {shift:.0} in away.",
+            c.outline_method
+        );
+        let mut rfi = cadaddy_walk3d::Rfi::new(
+            cadaddy_walk3d::RfiKind::Conflict,
+            slab,
+            worst.unwrap_or([0.0, 0.0]),
+            format!("site plan {sheet}: building outline"),
+            issue,
+            assumed,
+        );
+        rfi.id = id.clone();
+        rfi.topic = "site: building outline".into();
+        rfi.extent = Some([[ob[0], ob[1]], [ob[2], ob[3]]]).filter(|e| e.iter().flatten().all(|v| v.is_finite()));
+        rfi.sheets = std::iter::once(sheet.clone()).chain(c.refs.iter().cloned()).chain(std::iter::once(fit.reg.reference.clone())).collect();
+        rfi.sides = vec![
+            cadaddy_walk3d::RfiSide { document: sheet.clone(), says: format!("its building outline, up to {off:.0} in off the building's walls") },
+            cadaddy_walk3d::RfiSide { document: refs.clone(), says: format!("the site lines {sheet} shares, within {:.1} in", c.residual_in) },
+            cadaddy_walk3d::RfiSide { document: fit.reg.reference.clone(), says: "the building's walls".into() },
+        ];
+        rfi.proposed = Some(format!("Reissue {sheet} on the current building footprint; the site work stays where its site lines put it"));
+        let line = format!(
+            "{id}: {sheet} outline {off:.0} in off the walls, site lines within {:.1} in of {refs}; outline alone up to {shift:.0} in away",
+            c.residual_in
+        );
+        let room = sp.rfis.len() < cadaddy_walk3d::rfi::MAX_RFIS;
+        match sp.rfis.iter_mut().find(|r| r.id == id) {
+            Some(old) => *old = rfi,
+            None if room => sp.rfis.push(rfi),
+            None => continue,
+        }
+        out.push(line);
+    }
+    out
+}
 
 /// The trades' plans of the site built (Q6358): each site plan an electrical or MEP set issues (or,
 /// when the set has none, a site sheet carrying a trade's content), laid onto the slab level by
@@ -30057,10 +30143,63 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             d.model.remove(h);
         }
     }
+    // The civil sheets, each read once and laid on the slab level by the building it draws: their
+    // site lines (mains, property lines, curbs) lay the trades' site plans (Q6785), and their
+    // services are built below (Q6597).
+    let texts_in = |page: &cadaddy_doc::Drawing, area: [f64; 4]| -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
+        cadaddy_mepfix::sheet_facts::texts_with_tags(page)
+            .into_iter()
+            .filter(|t| {
+                t.at.x >= area[0].min(area[2]) && t.at.x <= area[0].max(area[2]) && t.at.y >= area[1].min(area[3]) && t.at.y <= area[1].max(area[3])
+            })
+            .collect()
+    };
+    type CivilRead = (sitework::SiteRead, Vec<cadaddy_mepfix::sheet_facts::TextItem>, sitework::Fit);
+    let mut civil_read: BTreeMap<usize, CivilRead> = BTreeMap::new();
+    let mut civil_lines: Vec<String> = Vec::new();
+    let mut site_refs: Vec<super::sitereg::SiteRef> = Vec::new();
+    {
+        let d = s.doc()?;
+        let mut civil_seen: BTreeSet<String> = BTreeSet::new();
+        for (i, r) in job.sheet_regions.iter().enumerate() {
+            if r.not_built != "site/civil" || picked.contains(&i) || !civil_seen.insert(r.number.to_ascii_uppercase()) {
+                continue;
+            }
+            if civil_read.len() >= MAX_CIVIL_SHEETS_READ {
+                break;
+            }
+            let Some(sh) = refs.get(i) else { continue };
+            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
+            let area = r.area.unwrap_or(r.rect);
+            let texts = texts_in(&page, area);
+            // Read whole only when a trade's site plan may be laid by it, or it labels services.
+            let services = super::civilsvc::is_utility_plan(&texts);
+            if picked.is_empty() && services == 0 {
+                civil_lines.push(format!("{}: {services} service label(s)", r.number));
+                continue;
+            }
+            let sheet_real = job
+                .sheet_scales
+                .iter()
+                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
+                .is_some_and(|x| x.scale > 1.0);
+            let read = sitework::read(&r.number, &page, area, &lum_types, upf);
+            let fit = sitework::register(&read, &sp, &slab, sheet_real);
+            // A building outline drawn in pieces (no closed line its size): by its linework.
+            let fit = if fit.fitted() { fit } else { super::civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
+            if site_refs.len() < super::sitereg::rules().max_ref_sheets.max(1)
+                && let Some(x) = super::sitereg::site_ref(&read, &fit, &sp, &slab)
+            {
+                site_refs.push(x);
+            }
+            civil_read.insert(i, (read, texts, fit));
+        }
+    }
     let mut seq = sitework::Seq::default();
     let mut all = sitework::Built::default();
     let mut lines: Vec<String> = Vec::new();
     let mut unfitted: Vec<String> = Vec::new();
+    let mut stale_outlines: Vec<(String, sitework::Fit)> = Vec::new();
     {
         let d = s.doc()?;
         for i in picked.iter().take(rules.max_sheets.max(1)) {
@@ -30068,10 +30207,13 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
             let area = r.area.unwrap_or(r.rect);
             let imported = job.sheet_scales.iter().find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number));
-            let (read, fit) = sitework::read_laid(&r.number, &page, area, &lum_types, &sp, &slab, imported);
+            let (read, fit) = sitework::read_laid(&r.number, &page, area, &lum_types, &sp, &slab, imported, &site_refs);
             let built = sitework::plan(&sp, &read, &fit, &slab, &mut seq);
             if !fit.fitted() {
                 unfitted.push(format!("{}: {}", r.number, fit.why));
+            }
+            if fit.site.as_ref().is_some_and(|c| c.stale) {
+                stale_outlines.push((r.number.clone(), fit.clone()));
             }
             let ug_ft: f64 = built
                 .runs
@@ -30168,6 +30310,10 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     // The site loads the panel schedules name that no site plan carries: the breakers' review
     // item for each row asks where it is (its feed runs underground once it is located).
     let asked: Vec<String> = loads.iter().take(MAX_SITE_RFIS).map(|l| format!("{}-{} {}", l.panel, l.number, l.description)).collect();
+    // A site plan whose building outline is an older footprint than the building's (its site
+    // lines agree with the civil sheets, its outline doesn't with the walls): asked, the site's
+    // placement kept (Q6785).
+    let stale_asked = stale_outline_rfis(&mut sp, &slab, &stale_outlines, upf);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     // Built: the luminaires, then the concrete and the gear and runs, moved as the build moved
     // the slab level to stack it; each element marked as site work. Only this step's own
@@ -30228,53 +30374,23 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     // draws; the services carried to the wall, joined to the building's entries and split at the
     // point of connection. The sheet labelling the most first: a line two sheets draw is built once.
     let mut civil_runs: Vec<cadaddy_walk3d::MepRun> = Vec::new();
-    let mut civil_lines: Vec<String> = Vec::new();
     let mut civil_findings: Vec<String> = Vec::new();
     let mut civil_feet: BTreeMap<String, f64> = BTreeMap::new();
     {
         use super::civilsvc;
-        let d = s.doc()?;
-        let texts_in = |page: &cadaddy_doc::Drawing, area: [f64; 4]| -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
-            cadaddy_mepfix::sheet_facts::texts_with_tags(page)
-                .into_iter()
-                .filter(|t| {
-                    t.at.x >= area[0].min(area[2])
-                        && t.at.x <= area[0].max(area[2])
-                        && t.at.y >= area[1].min(area[3])
-                        && t.at.y <= area[1].max(area[3])
-                })
-                .collect()
-        };
         let mut candidates: Vec<(usize, usize)> = Vec::new();
-        let mut civil_seen: BTreeSet<String> = BTreeSet::new();
-        for (i, r) in job.sheet_regions.iter().enumerate() {
-            if r.not_built != "site/civil" || picked.contains(&i) || !civil_seen.insert(r.number.to_ascii_uppercase()) {
-                continue;
-            }
-            let Some(sh) = refs.get(i) else { continue };
-            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
-            let n = civilsvc::is_utility_plan(&texts_in(&page, r.area.unwrap_or(r.rect)));
+        for (i, (_, texts, _)) in &civil_read {
+            let Some(r) = job.sheet_regions.get(*i) else { continue };
+            let n = civilsvc::is_utility_plan(texts);
             if n > 0 {
-                candidates.push((n, i));
+                candidates.push((n, *i));
             }
             civil_lines.push(format!("{}: {n} service label(s)", r.number));
         }
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         for (_, i) in candidates.into_iter().take(civilsvc::rules().max_sheets.max(1)) {
-            let (Some(r), Some(sh)) = (job.sheet_regions.get(i), refs.get(i)) else { continue };
-            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
-            let area = r.area.unwrap_or(r.rect);
-            let sheet_real = job
-                .sheet_scales
-                .iter()
-                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
-                .is_some_and(|x| x.scale > 1.0);
-            let read = sitework::read(&r.number, &page, area, &lum_types, upf);
-            let texts = texts_in(&page, area);
-            let fit = sitework::register(&read, &sp, &slab, sheet_real);
-            // A building outline drawn in pieces (no closed line its size): by its linework.
-            let fit = if fit.fitted() { fit } else { civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
-            let built = civilsvc::runs(&sp, &read, &texts, &fit, &slab);
+            let (Some(r), Some((read, texts, fit))) = (job.sheet_regions.get(i), civil_read.get(&i)) else { continue };
+            let built = civilsvc::runs(&sp, read, texts, fit, &slab);
             civil_lines.push(format!("{}: laid on {slab} by {} ({}); {} run(s)", r.number, fit.method, fit.why, built.runs.len()));
             // A line an earlier sheet built (the same service on two sheets) once.
             let earlier = civil_runs.len();
@@ -30340,6 +30456,18 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     if !asked.is_empty() {
         progress_line(&format!("  site work: site loads no site plan carries (the breakers' review asks where each is): {}", asked.join("; ")));
     }
+    if !stale_asked.is_empty() {
+        progress_line(&format!("  site work: site plans laid by their site, their building outlines stale (asked): {}", stale_asked.join("; ")));
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} site plan(s) print an older building outline", stale_asked.len()),
+            &stale_asked.join("; "),
+            2,
+            vec!["review.list {}".into()],
+            None,
+            false,
+        );
+    }
     for l in &civil_lines {
         progress_line(&format!("  site services: {l}"));
     }
@@ -30369,6 +30497,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
         "stub_ups": all.runs.iter().filter(|r| r.top_ft.is_some()).count(),
         "circuits": all.circuits,
         "site_loads_asked": asked,
+        "stale_outlines": stale_asked,
         "site_loads_proposed": load_lines,
         "buried_circuits": sized,
         "findings": all.findings,
@@ -30381,6 +30510,189 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             "basis": [super::civilsvc::rules().line_source.clone(), super::civilsvc::rules().scope_source.clone()],
         },
     });
+    Ok(())
+}
+
+/// The buried runs outside the building laid to finished grade (Q6786): the site's grades read
+/// off the civil and site sheets that print them (a grading plan's spot grades and contour
+/// labels), each sheet laid on the model by its own fit, the printed finished floor their datum;
+/// every buried run on the slab level re-laid at its cover below grade along the run, its stub-ups
+/// carried down to it, and its model objects built again. No grade read: the runs stay as laid
+/// from the floor, marked unsure, and the job says so.
+pub(crate) fn grade_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) -> crate::Result<()> {
+    use super::{civilsvc, sitegrade, sitework};
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    let Some(slab) = super::ugplan::slab_level(&sp) else { return Ok(()) };
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    // Nothing buried on the slab level: nothing to lay.
+    let buried = |r: &cadaddy_walk3d::MepRun| {
+        r.level.eq_ignore_ascii_case(&slab) && (r.system.eq_ignore_ascii_case(super::ugplan::E_UG) || civilsvc::is_service_system(&r.system))
+    };
+    if !sp.mep.runs.iter().any(buried) {
+        return Ok(());
+    }
+    let refs = job_sheet_refs(job);
+    let texts_in = |page: &cadaddy_doc::Drawing, area: [f64; 4]| -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
+        cadaddy_mepfix::sheet_facts::texts_with_tags(page)
+            .into_iter()
+            .filter(|t| {
+                t.at.x >= area[0].min(area[2]) && t.at.x <= area[0].max(area[2]) && t.at.y >= area[1].min(area[3]) && t.at.y <= area[1].max(area[3])
+            })
+            .collect()
+    };
+    // Each civil or site sheet: its finished floor, and on a grading sheet its grades laid on the
+    // model.
+    let mut lines: Vec<String> = Vec::new();
+    let mut floors: Vec<(String, f64, String)> = Vec::new();
+    let mut graded: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>, sitework::Fit, Option<(f64, String)>)> = Vec::new();
+    {
+        let d = s.doc()?;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (i, r) in job.sheet_regions.iter().enumerate() {
+            if !matches!(r.not_built.as_str(), sitework::SITE_WORK | "site/civil") || !seen.insert(r.number.to_ascii_uppercase()) {
+                continue;
+            }
+            // An existing-conditions plan's grades are not the finished ones.
+            if r.view.as_ref().is_some_and(|v| sitework::existing_sheet(&v.title)) {
+                continue;
+            }
+            let Some(sh) = refs.get(i) else { continue };
+            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
+            let area = r.area.unwrap_or(r.rect);
+            let texts = texts_in(&page, area);
+            if let Some((v, t)) = civilsvc::finished_floor(&texts, &[]) {
+                floors.push((r.number.clone(), v, t));
+            }
+            let words = sitegrade::grading_words(&texts);
+            if words.is_empty() {
+                continue;
+            }
+            let sheet_real = job
+                .sheet_scales
+                .iter()
+                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
+                .is_some_and(|x| x.scale > 1.0);
+            let read = sitework::read(&r.number, &page, area, &BTreeSet::new(), upf);
+            let fit = sitework::register(&read, &sp, &slab, sheet_real);
+            let fit = if fit.fitted() { fit } else { civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
+            if !(fit.fitted() || fit.method == "building linework") {
+                lines.push(format!(
+                    "{}: grading words ({}) but not laid on the building ({}): its grades not used",
+                    r.number,
+                    words.join(", "),
+                    fit.why
+                ));
+                continue;
+            }
+            let ff = civilsvc::finished_floor(&texts, &fit.sheet_outline);
+            // The grades are read once the datum is known (below).
+            graded.push((r.number.clone(), texts, fit, ff));
+        }
+    }
+    // The datum: the grading sheet's own finished floor (the one by its building), else another
+    // site sheet's.
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
+    let mut datum_text = String::new();
+    for (number, texts, fit, ff) in &graded {
+        let Some((datum, dt)) = ff.clone().or_else(|| floors.first().map(|(n, v, t)| (*v, format!("{t} ({n})")))) else {
+            lines.push(format!("{number}: grades printed but no finished floor on any site sheet to tie them to the building"));
+            continue;
+        };
+        let got = sitegrade::read(texts, datum);
+        if got.samples.len() < sitegrade::rules().min_samples.max(1) {
+            lines.push(format!("{number}: {} grade(s) read: too few for a surface", got.samples.len()));
+            continue;
+        }
+        let spots = got.samples.iter().filter(|x| x.kind == "spot").count();
+        lines.push(format!(
+            "{number} ({}): {} spot grade(s), {} contour label(s), datum {dt} = the floor of {slab}",
+            fit.method,
+            spots,
+            got.samples.len() - spots
+        ));
+        for x in &got.samples {
+            let p = fit.to_model(x.at);
+            pts.push([p[0], p[1], x.elevation_ft - datum]);
+        }
+        used.push(number.clone());
+        if datum_text.is_empty() {
+            datum_text = format!("finished floor {dt}");
+        }
+    }
+    let grade = (!pts.is_empty()).then(|| sitegrade::Grade::new(pts, upf, used.clone(), datum_text.clone()));
+    // The runs re-laid in the spec, and their model objects built again.
+    let done = sitegrade::regrade(&mut sp, &slab, grade.as_ref());
+    let changed: Vec<cadaddy_walk3d::MepRun> = done.changed.iter().filter_map(|i| sp.mep.runs.get(*i).cloned()).collect();
+    let bases: BTreeSet<String> = changed.iter().map(super::mep::run_base).collect();
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    if !bases.is_empty() {
+        let d = s.doc_mut()?;
+        let of_run = |id: &str| bases.iter().any(|b| id.strip_prefix(b.as_str()).is_some_and(|rest| rest.starts_with('/') || rest.starts_with('#')));
+        let old: Vec<cadaddy_doc::Handle> = d
+            .model
+            .iter()
+            .filter(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&slab)))
+            .filter(|e| super::bimlook::made_tag(e, "mepid").is_some_and(of_run))
+            .map(|e| e.handle)
+            .collect();
+        for h in old {
+            d.model.remove(h);
+        }
+        // Every run of the spec those objects were made for (two runs may share a name).
+        let again: Vec<cadaddy_walk3d::MepRun> =
+            sp.mep.runs.iter().filter(|r| r.level.eq_ignore_ascii_case(&slab) && bases.contains(&super::mep::run_base(r))).cloned().collect();
+        let _ = build_runs(s, &sp, again, &BTreeSet::new())?;
+    }
+    for l in &lines {
+        progress_line(&format!("  finished grade: {l}"));
+    }
+    progress_line(&format!(
+        "  buried runs to finished grade: {} run(s) re-laid, {} stub-up(s) carried down; outside the building {} segment(s) short of cover before, {} after; above grade {} before, {} after",
+        done.changed.len(),
+        done.risers,
+        done.before.short_segments,
+        done.after.short_segments,
+        done.before.above_segments,
+        done.after.above_segments
+    ));
+    if !done.after.short.is_empty() {
+        progress_line(&format!("  buried runs still short of cover: {}", Value::Array(done.after.short.clone())));
+    }
+    if grade.is_none() && done.unsure > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} buried run(s) outside the building at a depth from the floor, not finished grade", done.unsure),
+            &format!(
+                "No grading plan's grades (spot grades or contour labels with the finished floor) were read{}; their cover below finished grade is not known",
+                if lines.is_empty() { String::new() } else { format!(": {}", lines.join("; ")) }
+            ),
+            2,
+            vec!["Check the site's finished grade along the buried runs (the grading plan), or give it".into()],
+            None,
+            false,
+        );
+    } else if done.unsure > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} buried run(s) partly outside the grades read: their depth there is unsure", done.unsure),
+            &format!("Finished grade read from {}: no grade near part of each run", used.join(", ")),
+            1,
+            vec!["Check the finished grade along those runs".into()],
+            None,
+            false,
+        );
+    }
+    let mut report = done.json();
+    if let Some(o) = report.as_object_mut() {
+        o.insert("sheets".into(), json!(lines));
+        o.insert("grades".into(), json!(grade.as_ref().map_or(0, |g| g.pts.len())));
+        o.insert("grades_left_out".into(), json!(grade.as_ref().map_or(0, |g| g.dropped)));
+        o.insert("datum".into(), json!(datum_text));
+        o.insert("basis".into(), json!([sitegrade::rules().source.clone(), sitegrade::rules().spot_source.clone()]));
+    }
+    result["finished_grade"] = report;
+    s.touch();
     Ok(())
 }
 
@@ -37176,6 +37488,33 @@ fn structural_girder_detail(job: &GuidedJob) -> Option<super::tradeatoms::Girder
     super::tradeatoms::girder_bearing_detail(&sheets)
 }
 
+/// The stud packs the set's structural sheets give (Q6792): their notes, details and sections
+/// (not the plans), into the trades' facts the stud layout reads.
+fn wall_pack_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
+    let (mut sp, true) = super::bspec::current(s, "bim_build")? else { return Ok(Value::Null) };
+    let rank = |_: &str, discipline: &str, kind: &str, title: &str| {
+        if !discipline.eq_ignore_ascii_case("s") || kind.contains("plan") {
+            return None;
+        }
+        let t = title.to_ascii_uppercase();
+        Some(if kind.contains("detail") || t.contains("DETAIL") || t.contains("TYPICAL") { 0 } else { 1 })
+    };
+    let pages = sheet_pages_ranked(job, &rank, true, MAX_PAGES_READ_AGAIN, &BTreeSet::new());
+    let sheets: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
+        pages.iter().map(|(n, d)| (n.clone(), cadaddy_mepfix::sheet_facts::texts(d))).collect();
+    let facts = super::tradeatoms::wall_pack_facts(&sheets);
+    if facts.is_empty() {
+        return Ok(Value::Null);
+    }
+    for f in facts.iter().take(12) {
+        progress_line(&format!("  wall stud pack: {} [{}] ({}: {})", f.value, f.scope, f.source, f.quote));
+    }
+    let out = json!({"packs": facts.iter().map(super::tradeatoms::Fact::to_json).collect::<Vec<_>>()});
+    super::tradeatoms::store_wall_packs(&mut sp, facts);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(out)
+}
+
 /// The roof deck the set's structural general notes give (`ROOF SHEATHING: NOMINAL 5/8"…`): the
 /// structural sheets titled or typed as notes, read again from their files (the job's drawing
 /// keeps the plans).
@@ -38564,7 +38903,11 @@ fn set_sheet_fact(job: &mut GuidedJob, number: &str, key: &str, value: &str) {
 fn advance_pipeline(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
     let _running = Running::start();
     job.cancelled = None;
+    // The firestops follow each stage and each build step from the one before it (Q6781), within
+    // this run of the job only.
+    super::tradeatoms::firestops_steps_reset();
     let r = advance_stages(s, job);
+    super::tradeatoms::firestops_steps_reset();
     if job.is_done()
         && !job.checkpoint_given
         && let Some(path) = &job.checkpoint
@@ -38727,6 +39070,9 @@ fn advance_stages(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
         }
         super::perceive::geometry::settle_rooms(s, None);
         release_stage_caches();
+        // The firestops at the crossings of the runs and walls the stage added, moved or removed
+        // (Q6781), before its checkpoint.
+        super::tradeatoms::firestops_after_step(s);
         // The build has read the sheets: out of memory before its checkpoint is written, for
         // the rest of the job's command.
         if stage_name == StageName::BimBuild && result.is_ok() {
