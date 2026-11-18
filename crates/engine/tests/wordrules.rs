@@ -617,11 +617,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "our own output: the property keys a keynoted equipment receptacle carries (keynote, rating, configuration, poles, placement...), not words read off a document",
     ),
     (
-        "crates/engine/src/cmd/guided.rs",
-        "[carried_down joined_to_stack_below]",
-        "our own output: the report keys of the vent stack pass (carried down, joined, base kinds, through the roof; Q6810), summed to tell whether it changed anything, not words read off a document",
-    ),
-    (
         "crates/engine/src/cmd/mep.rs",
         "[BOT BOD]",
         "drafting notation: height, elevation and dimension abbreviations (EL, AFF, BOT, CL, INV, HR), the same on every set",
