@@ -11550,6 +11550,15 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 fixtureless_finding(job, &c, &fixtures_read);
                 result["plumbing"] = c;
             }
+            // The toilet accessories again, now every room is built (the rooms built from the
+            // trace above weren't there when model.build laid the trade pieces) and each fixture
+            // knows its room: each piece goes on a wall by the fixture its kind is set by, a
+            // submittal's quantity shared over all the units (Q6795: half the units had none,
+            // the rest two of each).
+            match s.execute("bim.atoms.build", &json!({"trades": ["specialties"]})) {
+                Ok(r) => progress_line(&format!("  toilet accessories laid again over the finished rooms: {}", r["checks"]["accessories"])),
+                Err(e) => progress_line(&format!("  toilet accessories not laid again over the finished rooms: {e}")),
+            }
         }
         Err(e) => job.add_finding(
             StageName::BimBuild,

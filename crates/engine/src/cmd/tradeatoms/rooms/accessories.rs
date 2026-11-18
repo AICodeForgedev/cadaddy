@@ -31,6 +31,8 @@ pub(super) struct Fixture {
     /// Its kind by the rules (`water closet`, `tub`), and its own words.
     pub kind: String,
     pub text: String,
+    /// The room it says it stands in (its `room` property: the room's number), if one.
+    pub room: String,
     pub lo: Vec2,
     pub hi: Vec2,
     pub accessible: bool,
@@ -223,6 +225,7 @@ pub(super) fn fixtures(d: &Drawing, r: &Rules) -> Vec<Fixture> {
             kind: k.kind.clone(),
             accessible: names(&p, &acc),
             text: text.chars().take(80).collect(),
+            room: ps.get("room").map(Prop::text).unwrap_or_default().trim().to_string(),
             lo: Vec2::new(lo[0], lo[1]),
             hi: Vec2::new(hi[0], hi[1]),
         });
@@ -411,10 +414,14 @@ fn spot(pl: &Place, fr: &Frame, walls: &[Wall], k: f64) -> Option<Spot> {
             // Off its middle away from the nearest side wall (a rear grab bar's long end to the
             // open side).
             let away = fr.sides.first().map_or(1.0, |f| if f.n.dot(fr.back.u) >= 0.0 { 1.0 } else { -1.0 });
-            let s = fr.centre_s + away * pl.along_in * k;
-            if !fr.back.covers(s, 0.0) {
-                return None;
-            }
+            // Off the end of its wall's face that way (a wall run on in another element), the
+            // other way; else as far as the face goes.
+            let off = pl.along_in * k;
+            let (b0, b1) = (fr.back.s0.min(fr.back.s1), fr.back.s0.max(fr.back.s1));
+            let s = [fr.centre_s + away * off, fr.centre_s - away * off]
+                .into_iter()
+                .find(|s| fr.back.covers(*s, 0.0))
+                .or_else(|| fr.back.covers(fr.centre_s, 0.0).then(|| (fr.centre_s + away * off).clamp(b0, b1)))?;
             let at = fr.back.o + fr.back.u * s;
             Some(Spot { face: fr.back, at, span: None, how: format!("on the wall behind the {}", pl.at) })
         }
@@ -436,14 +443,14 @@ fn spot(pl: &Place, fr: &Frame, walls: &[Wall], k: f64) -> Option<Spot> {
             let x = out_from_back();
             let mid = base + fr.back.n * x;
             let half = fr.width / 2.0;
-            // From end wall to end wall where they close its ends (within 6 in), else its width.
+            // From end wall to end wall where they close its ends (within 12 in), else its width.
             let end = |dir: f64| {
                 let p = mid + fr.back.u * (dir * half);
                 fr.sides
                     .iter()
                     .filter(|f| f.n.dot(fr.back.u) * dir < 0.0)
                     .map(|f| (f.out(p), f))
-                    .filter(|(d, _)| d.abs() <= 6.0 * k)
+                    .filter(|(d, _)| d.abs() <= 12.0 * k)
                     .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
                     .map_or(p, |(_, f)| f.foot(p))
             };
@@ -502,9 +509,17 @@ impl<'a> Among<'a> {
         Among { fixtures, walls, notes, fk: fixture_kinds(r), reach_in: r.num("specialties.fixture_reach_in", 30.0) }
     }
 
-    /// The fixtures of a room (on its level, inside its outline).
+    /// The fixtures of a room: on its level, inside its outline or saying they are in it (its
+    /// number: a unit's bath outside the outline the room was traced as).
     pub(super) fn in_room(&self, rm: &RoomEl) -> Vec<&'a Fixture> {
-        self.fixtures.iter().filter(|f| f.level.eq_ignore_ascii_case(&rm.level) && cadaddy_geom::point_in_polygon(&rm.outline, f.centre())).collect()
+        let number = rm.number.trim();
+        self.fixtures
+            .iter()
+            .filter(|f| {
+                f.level.eq_ignore_ascii_case(&rm.level)
+                    && ((!number.is_empty() && f.room.eq_ignore_ascii_case(number)) || cadaddy_geom::point_in_polygon(&rm.outline, f.centre()))
+            })
+            .collect()
     }
 
     /// Place one accessory of `kind` in a room; `nth` spreads a room's pieces with no fixture
@@ -564,31 +579,63 @@ impl<'a> Among<'a> {
                 };
             }
         }
-        // No fixture it is set by: on the room's longest wall, the room's pieces side by side.
-        let n = rm.outline.len();
-        let longest =
-            (0..n).filter_map(|i| Some((*rm.outline.get(i)?, *rm.outline.get((i + 1) % n)?))).max_by(|a, b| a.0.dist(a.1).total_cmp(&b.0.dist(b.1)));
-        let (a, b) = longest.unwrap_or((Vec2::ZERO, Vec2::new(1.0, 0.0)));
-        let l = a.dist(b).max(1e-9);
-        let u = (b - a) * (1.0 / l);
-        let mid = (a + b) * 0.5;
-        let inner = cadaddy_geom::point_in_polygon(&rm.outline, mid + u.perp() * (k * 1.0));
-        let nrm = if inner { u.perp() } else { u.perp() * -1.0 };
+        // No fixture it is set by (or no wall by it): on the room's longest wall face (a built
+        // wall's face whose room side is in the room), else its outline's longest side; the
+        // room's pieces side by side.
+        let inside = |p: Vec2| cadaddy_geom::point_in_polygon(&rm.outline, p);
+        let face = walls
+            .iter()
+            .filter_map(|w| {
+                let mid = w.a + w.u * (w.len / 2.0);
+                let f = [w.u.perp(), w.u.perp() * -1.0].into_iter().find(|n| inside(mid + *n * (6.0 * k)))?;
+                // The room's face of its wall: no face of the same wall line just in front of it.
+                let covered = walls.iter().any(|g| {
+                    let gm = g.a + g.u * (g.len / 2.0);
+                    let ahead = (gm - mid).dot(f);
+                    g.u.dot(w.u).abs() > 0.99
+                        && ahead > 0.1 * k
+                        && ahead < 12.0 * k
+                        && ((gm - w.a).dot(w.u) - w.len / 2.0).abs() < (w.len + g.len) / 2.0
+                });
+                if covered {
+                    return None;
+                }
+                Some((w.len, Face { o: w.a, u: w.u, n: f, s0: 0.0, s1: w.len, wall: Some(w.handle) }))
+            })
+            .max_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|x| x.1);
+        let face = face.unwrap_or_else(|| {
+            let n = rm.outline.len();
+            let longest = (0..n)
+                .filter_map(|i| Some((*rm.outline.get(i)?, *rm.outline.get((i + 1) % n)?)))
+                .max_by(|a, b| a.0.dist(a.1).total_cmp(&b.0.dist(b.1)));
+            let (a, b) = longest.unwrap_or((Vec2::ZERO, Vec2::new(1.0, 0.0)));
+            let l = a.dist(b).max(1e-9);
+            let u = (b - a) * (1.0 / l);
+            let nrm = if inside((a + b) * 0.5 + u.perp() * k) { u.perp() } else { u.perp() * -1.0 };
+            Face { o: a, u, n: nrm, s0: 0.0, s1: l, wall: None }
+        });
+        let l = face.s1 - face.s0;
+        let mid = face.o + face.u * ((face.s0 + face.s1) / 2.0);
         let step = len.max(6.0 * k) + 6.0 * k;
         let room = ((l - len) / 2.0).max(0.0);
         let s = (nth as f64 * step - room).min(room);
-        let at = mid + u * s;
-        let off = nrm * (depth / 2.0);
-        let half = u * (len / 2.0);
+        let at = mid + face.u * s;
+        let off = face.n * (depth / 2.0);
+        let half = face.u * (len / 2.0);
+        let mut ats: Vec<&str> = kind.places.iter().map(|p| p.at.as_str()).collect();
+        ats.dedup();
+        let what = ats.join(" or ");
+        let present = here.iter().any(|f| ats.contains(&f.kind.as_str()));
         Placed {
             block: Block::new(at + off - half, at + off + half, depth, z0, z0 + tall),
-            position: format!(
-                "on the room's longest wall: no {} of its kind in the room ({})",
-                kind.places.first().map_or("fixture", |p| p.at.as_str()),
-                kind.why
-            ),
+            position: if present {
+                format!("on the room's longest wall: no wall beside or behind its {what} in the model that its rule can use ({})", kind.why)
+            } else {
+                format!("on the room's longest wall: the model has no {what} in the room ({})", kind.why)
+            },
             height,
-            wall: None,
+            wall: face.wall,
             by_fixture: false,
         }
     }
