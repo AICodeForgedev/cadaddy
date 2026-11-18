@@ -11043,7 +11043,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     if job.sheet_regions.iter().any(|r| r.kind == "legend")
         && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
     {
-        for line in apply_wall_legend(s, &mut sp, job)? {
+        for line in apply_wall_legend(s, &mut sp, job, placer.as_deref())? {
             progress_line(&format!("  wall types {line}"));
         }
         // The floor/ceiling and roof/ceiling assemblies the legends list (Q6779).
@@ -26612,7 +26612,7 @@ fn dampers_step(
             };
             dampers::WallTypeTag { level: level.to_string(), mark: mark.to_string(), at, rating, rating_source, sheet }
         };
-        let stamped = if marks.is_empty() { BTreeMap::new() } else { typical_wall_tags(d, job, &marks) };
+        let stamped = if marks.is_empty() { BTreeMap::new() } else { typical_wall_tags(d, job, &marks, &|_| true) };
         let digits = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
         for l in sp.levels.iter().filter(|l| l.sheet.is_none() && !marks.is_empty()) {
             let Some(region) = l.region else { continue };
@@ -26627,7 +26627,7 @@ fn dampers_step(
                     out.push(tag(&l.name, &v, t.at, sheet.clone()));
                 }
             }
-            for (mark, at, view) in stamped.get(&digits(&l.name)).into_iter().flatten() {
+            for (mark, at, view, _) in stamped.get(&digits(&l.name)).into_iter().flatten() {
                 if out.len() < 100_000 {
                     out.push(tag(&l.name, mark, *at, format!("{view} (a typical room plan's tag, stamped into each room of its type)")));
                 }
@@ -35456,16 +35456,38 @@ fn room_of_view(title: &str, rooms: &[JobRoom]) -> Option<usize> {
     }
 }
 
+/// A legend mark as a plan prints it: the lettering without the marks a symbol's edge reads as at
+/// either end (`<P3>`, `P3.`), upper case (Q6812).
+fn wall_mark_text(v: &str) -> String {
+    v.trim().trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_ascii_uppercase()
+}
+
+/// A wall tag's lettering on a plan: its middle, and where its leader lands (Q6812).
+fn wall_tag_points(
+    t: &cadaddy_mepfix::sheet_facts::TextItem,
+    leaders: &super::walltypes::Leaders,
+) -> (cadaddy_geom::Vec2, Option<cadaddy_geom::Vec2>) {
+    let (centre, half_w) = super::walltypes::tag_centre(t.at, t.height, t.value.trim().chars().count(), t.rotation);
+    (centre, leaders.tip(centre, half_w, t.height))
+}
+
+/// The lookup cell for the leaders of tags printed `h` high: a few text heights.
+fn leader_cell(texts: &[&cadaddy_mepfix::sheet_facts::TextItem]) -> f64 {
+    3.0 * texts.iter().map(|t| t.height).filter(|h| h.is_finite() && *h > 0.0).fold(0.0, f64::max)
+}
+
 /// The wall tags of the typical-room plans (unit plans): each legend mark a typical-room view
 /// prints, put at the same place in every room of the type the view's title names (as the
-/// devices are stamped). By level (its digits): (mark, where on the level's plan, the sheet and
-/// view it was read on).
+/// devices are stamped), and where its leader lands put there too (Q6812). By level (its
+/// digits): (mark, where on the level's plan, the sheet and view it was read on, the leader's
+/// tip). `not_wall`: the layers a leader may be drawn on (not wall faces).
 fn typical_wall_tags(
     d: &cadaddy_doc::Drawing,
     job: &GuidedJob,
     marks: &BTreeSet<String>,
-) -> BTreeMap<String, Vec<(String, cadaddy_geom::Vec2, String)>> {
-    let mut out: BTreeMap<String, Vec<(String, cadaddy_geom::Vec2, String)>> = BTreeMap::new();
+    not_wall: &dyn Fn(&str) -> bool,
+) -> BTreeMap<String, Vec<(String, cadaddy_geom::Vec2, String, Option<cadaddy_geom::Vec2>)>> {
+    let mut out: BTreeMap<String, Vec<(String, cadaddy_geom::Vec2, String, Option<cadaddy_geom::Vec2>)>> = BTreeMap::new();
     let rooms: Vec<(String, String, Vec<cadaddy_geom::Vec2>)> = job
         .stage(StageName::Rooms)
         .and_then(|st| st.result.as_ref())
@@ -35515,12 +35537,15 @@ fn typical_wall_tags(
         if views.is_empty() {
             continue;
         }
-        for t in texts.iter() {
-            let mark = t.value.trim().to_ascii_uppercase();
-            if !marks.contains(&mark) {
-                continue;
-            }
-            let p = [t.at.x, t.at.y];
+        let mine: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = texts.iter().filter(|t| marks.contains(&wall_mark_text(&t.value))).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let leaders = super::walltypes::Leaders::of(&sub, None, not_wall, leader_cell(&mine));
+        for t in mine {
+            let mark = wall_mark_text(&t.value);
+            let (centre, tip) = wall_tag_points(t, &leaders);
+            let p = [centre.x, centre.y];
             let inside = |r: &[f64; 4]| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3];
             let area = |r: &[f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
             let Some((view, words, title)) = views.iter().filter(|(r, _, _)| inside(r)).min_by(|a, b| area(&a.0).total_cmp(&area(&b.0))) else {
@@ -35528,7 +35553,8 @@ fn typical_wall_tags(
             };
             for (_, level, outline) in rooms.iter().filter(|(n, _, _)| type_words(n, None) == *words) {
                 if let Some(q) = into_room(p, *view, bbox(outline)) {
-                    out.entry(key(level)).or_default().push((mark.clone(), cadaddy_geom::Vec2::new(q[0], q[1]), title.clone()));
+                    let tip = tip.and_then(|w| into_room([w.x, w.y], *view, bbox(outline))).map(|w| cadaddy_geom::Vec2::new(w[0], w[1]));
+                    out.entry(key(level)).or_default().push((mark.clone(), cadaddy_geom::Vec2::new(q[0], q[1]), title.clone(), tip));
                 }
             }
         }
@@ -37581,10 +37607,20 @@ fn wall_legend_title(title: &str) -> bool {
     t.contains("PARTITION") || (t.contains("WALL") && t.contains("TYPE"))
 }
 
-/// The partition legend sheets' wall types into the spec, and the walls each level's plan tags
-/// type with them (a tag that is a legend mark types the wall nearest it and the walls on its
-/// line): how every wall is built, so a box on it gets its mud ring. What was read.
-fn apply_wall_legend(s: &Session, sp: &mut cadaddy_walk3d::BuildingSpec, job: &GuidedJob) -> Result<Vec<String>> {
+/// The partition legend sheets' wall types into the spec, and the type of every wall of each level
+/// (Q6812), in order: the type tag on it or leadered to it, on its level's plan or on an enlarged
+/// plan of its part of the floor (`place`: the job's sheet placer, registering that plan onto
+/// the level's); a typical unit plan's tag, in every room of its type; else the type the tagged
+/// walls of its thickness and use carry, the legend type its drawn thickness matches, the nearest
+/// of its use ([`super::walltypes::fill_marks`]). Never a type made up from a measured thickness;
+/// the walls no legend type fits are counted. How every wall is built, so a box on it gets its mud
+/// ring. What was read.
+fn apply_wall_legend(
+    s: &Session,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    job: &GuidedJob,
+    place: Option<&dyn Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>>,
+) -> Result<Vec<String>> {
     let d = s.doc()?;
     let mut report = Vec::new();
     let mut types: Vec<cadaddy_walk3d::WallType> = Vec::new();
@@ -37630,7 +37666,7 @@ fn apply_wall_legend(s: &Session, sp: &mut cadaddy_walk3d::BuildingSpec, job: &G
     sp.wall_types.extend(types.iter().cloned());
     let marks: BTreeSet<String> = types.iter().map(|t| t.name.to_ascii_uppercase()).collect();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-    let texts = cadaddy_mepfix::sheet_facts::texts(d);
+    let texts = cadaddy_mepfix::sheet_facts::texts_with_tags(d);
     let inside =
         |r: &[f64; 4], p: cadaddy_geom::Vec2| p.x >= r[0].min(r[2]) && p.x <= r[0].max(r[2]) && p.y >= r[1].min(r[3]) && p.y <= r[1].max(r[3]);
     let levels: Vec<(String, [f64; 4])> = sp
@@ -37639,46 +37675,148 @@ fn apply_wall_legend(s: &Session, sp: &mut cadaddy_walk3d::BuildingSpec, job: &G
         .filter(|l| l.sheet.is_none() && !super::wallgen::roof_level(&sp.levels, &l.name))
         .filter_map(|l| Some((l.name.clone(), l.region?)))
         .collect();
+    // A leader is drawn on any layer but the walls' (a face line is no leader).
+    let wall_layers: BTreeSet<String> = sp
+        .layers
+        .iter()
+        .filter(|r| matches!(r.role, cadaddy_walk3d::Role::Wall | cadaddy_walk3d::Role::CurtainWall))
+        .map(|r| r.layer.to_ascii_uppercase())
+        .collect();
+    let not_wall = |l: &str| !wall_layers.contains(&l.to_ascii_uppercase());
     // The unit plans' tags, put into every room of their type.
-    let stamped = typical_wall_tags(d, job, &marks);
+    let stamped = typical_wall_tags(d, job, &marks, &not_wall);
+    // The enlarged plans' tags, put onto their levels' plans by their registration.
+    let level_names: Vec<(String, [f64; 4])> = levels.clone();
+    let enlarged = match place {
+        Some(place) => enlarged_wall_tags(d, job, &marks, &not_wall, &level_names, place),
+        None => BTreeMap::new(),
+    };
     let digits = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
+    let rules = super::wallcheck::rules();
     let mut typed = Vec::new();
+    let mut untyped_total = 0usize;
     for (level, region) in levels {
-        let mut tags: Vec<(String, cadaddy_geom::Vec2)> = texts
-            .iter()
-            .filter(|t| inside(&region, t.at))
-            .filter_map(|t| {
-                let v = t.value.trim().to_ascii_uppercase();
-                marks.contains(&v).then_some((v, t.at))
-            })
-            .collect();
-        let own = tags.len();
-        tags.extend(stamped.get(&digits(&level)).into_iter().flatten().map(|(m, p, _)| (m.clone(), *p)));
-        if tags.is_empty() {
-            continue;
-        }
-        let walls = super::wallgen::planned_walls(d, sp, &level);
         let sheet = job
             .sheet_regions
             .iter()
             .find(|r| r.kind == "plan" && r.rect.iter().zip(region).all(|(a, b)| (a - b).abs() < 1e-6 * upf.max(1.0)))
             .map_or_else(|| format!("{level} plan"), |r| r.number.clone());
-        let (new, lost) = super::walltypes::plan_marks(&tags, &walls, &level, upf, &sheet);
-        // The walls no tag reached: the type the tagged walls of their thickness carry (a guess).
-        let guessed = super::walltypes::guess_marks(&walls, &new, &level, upf, &sheet);
+        let own: Vec<&cadaddy_mepfix::sheet_facts::TextItem> =
+            texts.iter().filter(|t| inside(&region, t.at) && marks.contains(&wall_mark_text(&t.value))).collect();
+        let leaders = if own.is_empty() { None } else { Some(super::walltypes::Leaders::of(d, Some(region), &not_wall, leader_cell(&own))) };
+        let mut tags: Vec<super::walltypes::WallTag> = own
+            .iter()
+            .map(|t| {
+                let (at, tip) = leaders.as_ref().map_or((t.at, None), |l| wall_tag_points(t, l));
+                super::walltypes::WallTag { mark: wall_mark_text(&t.value), at, tip, source: sheet.clone() }
+            })
+            .collect();
+        let (n_own, n_leadered) = (tags.len(), tags.iter().filter(|t| t.tip.is_some()).count());
+        tags.extend(enlarged.get(&level).into_iter().flatten().cloned());
+        let n_enlarged = tags.len() - n_own;
+        tags.extend(stamped.get(&digits(&level)).into_iter().flatten().map(|(m, p, view, tip)| super::walltypes::WallTag {
+            mark: m.clone(),
+            at: *p,
+            tip: *tip,
+            source: format!("{view} (a typical unit plan's tag)"),
+        }));
+        let n_unit = tags.len() - n_own - n_enlarged;
+        let walls = super::wallgen::planned_walls(d, sp, &level);
+        if walls.is_empty() {
+            continue;
+        }
+        let (new, lost) = super::walltypes::plan_marks(&tags, &walls, &level, upf);
+        // The walls no tag reached: the tagged walls' type of their thickness and use, else the
+        // legend's by thickness (guesses that say why).
+        let outside = super::walltypes::outline_walls(&walls);
+        let filled = super::walltypes::fill_marks(&walls, &outside, &new, &types, &level, upf, &sheet, (rules.type_fit_in, rules.type_nearest_in));
+        untyped_total += filled.untyped.len();
         typed.push(format!(
-            "{level} {} walls from {own} plan tags + {} unit-plan tags, {} more guessed by thickness{}",
+            "{level} {} of {} walls from tags ({n_own} plan tags, {n_leadered} on leaders; {n_enlarged} enlarged-plan tags; {n_unit} unit-plan tags{}), {} like the tagged walls of their thickness and use, {} by the legend thickness their lines match, {} by the nearest legend thickness, {} untyped",
             new.len(),
-            tags.len() - own,
-            guessed.len(),
-            if lost > 0 { format!(" ({lost} tags near no wall)") } else { String::new() }
+            walls.len(),
+            if lost > 0 { format!("; {lost} near no wall") } else { String::new() },
+            filled.by_tagged,
+            filled.by_legend,
+            filled.by_nearest,
+            filled.untyped.len()
         ));
         sp.walls.retain(|m| !m.level.eq_ignore_ascii_case(&level));
         sp.walls.extend(new);
-        sp.walls.extend(guessed);
+        sp.walls.extend(filled.marks);
     }
-    report.push(format!("walls typed by the plans' tags: {}", if typed.is_empty() { "none".to_string() } else { typed.join(", ") }));
+    report.push(format!("walls typed: {}", if typed.is_empty() { "none".to_string() } else { typed.join(", ") }));
+    if untyped_total > 0 {
+        report.push(format!(
+            "{untyped_total} walls left untyped: no tag reaches them and no legend type of their use (outline or inside) is within {} of their drawn thickness; built at their drawn thickness, check them on the plans",
+            super::walltypes::frac(rules.type_nearest_in)
+        ));
+    }
     Ok(report)
+}
+
+/// The wall type tags of the architectural enlarged plans of a part of a floor (Q6812): each legend
+/// mark one prints (and where its leader lands) put onto its level's plan by the sheet's
+/// registration (`place`). A sheet naming its level goes onto that level; one naming none onto
+/// every level it registers onto. Typical unit plans are left out (their tags go into every room of
+/// their type: [`typical_wall_tags`]). By level name.
+fn enlarged_wall_tags(
+    d: &cadaddy_doc::Drawing,
+    job: &GuidedJob,
+    marks: &BTreeSet<String>,
+    not_wall: &dyn Fn(&str) -> bool,
+    levels: &[(String, [f64; 4])],
+    place: &dyn Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>,
+) -> BTreeMap<String, Vec<super::walltypes::WallTag>> {
+    let mut out: BTreeMap<String, Vec<super::walltypes::WallTag>> = BTreeMap::new();
+    let rooms = job_rooms(job);
+    let (types, vocabulary) = room_types(&rooms);
+    let digits = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
+    let inside = |r: &[f64; 4], p: [f64; 2]| p[0] >= r[0].min(r[2]) && p[0] <= r[0].max(r[2]) && p[1] >= r[1].min(r[3]) && p[1] <= r[1].max(r[3]);
+    let refs = job_sheet_refs(job);
+    let mut n = 0usize;
+    for sh in refs.iter().filter(|r| r.discipline.eq_ignore_ascii_case("A") && r.kind == "enlarged_plan").take(MAX_STAMP_SHEETS) {
+        let sub = super::printmep::sheet_drawing(d, sh);
+        let texts = cadaddy_mepfix::sheet_facts::texts_with_tags(&sub);
+        let mine: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = texts.iter().filter(|t| marks.contains(&wall_mark_text(&t.value))).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let rooms_views: Vec<[f64; 4]> = cadaddy_mepfix::sheet_facts::view_titles(&sub, &texts)
+            .into_iter()
+            .filter(|v| room_view(&v.title, &types, &vocabulary))
+            .filter_map(|v| v.region)
+            .collect();
+        let leaders = super::walltypes::Leaders::of(&sub, None, not_wall, leader_cell(&mine));
+        // Its level, when it names one of the building's.
+        let named: Vec<&(String, [f64; 4])> = levels
+            .iter()
+            .filter(|(l, _)| !digits(&sh.level).is_empty() && digits(l) == digits(&sh.level) && super::printmep::building_level(&sh.level))
+            .collect();
+        let onto: Vec<&(String, [f64; 4])> = if named.is_empty() { levels.iter().collect() } else { named };
+        for t in mine {
+            let (centre, tip) = wall_tag_points(t, &leaders);
+            if rooms_views.iter().any(|r| inside(r, [centre.x, centre.y])) {
+                continue;
+            }
+            for (level, region) in &onto {
+                let Some(m) = place([centre.x, centre.y], level) else { continue };
+                let at = m.apply([centre.x, centre.y]);
+                if !at.iter().all(|v| v.is_finite()) || !inside(region, at) || n >= MAX_STAMPED {
+                    continue;
+                }
+                let tip = tip.map(|w| m.apply([w.x, w.y])).filter(|w| w.iter().all(|v| v.is_finite())).map(|w| cadaddy_geom::Vec2::new(w[0], w[1]));
+                n += 1;
+                out.entry(level.clone()).or_default().push(super::walltypes::WallTag {
+                    mark: wall_mark_text(&t.value),
+                    at: cadaddy_geom::Vec2::new(at[0], at[1]),
+                    tip,
+                    source: format!("{} (enlarged plan, registered onto the {level} plan)", sh.number),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// How far inside a hoistway's walls (feet) a run must pass to go through it: one along the
@@ -58183,6 +58321,10 @@ mod tests {
 #[cfg(test)]
 #[path = "guided_symbols_tests.rs"]
 mod symbols_tests;
+
+#[cfg(test)]
+#[path = "guided_walltype_tests.rs"]
+mod walltype_tests;
 
 #[cfg(test)]
 mod checkpoint_append_tests {
