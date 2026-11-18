@@ -13081,6 +13081,32 @@ fn element_sheet(e: &cadaddy_doc::Entity) -> String {
 /// (fix-objects-far-outside-building). Never stops the job.
 fn misplaced_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) {
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return };
+    // Equipment no plan places, set at a stand-in place outside the building (or at none): not
+    // built, listed as unplaced with its schedule row and asked about
+    // (fix-unplaced-equipment-parked-outside).
+    let unplaced = match s.doc_mut() {
+        Ok(d) => super::unplacedequip::take_out(d, &mut sp),
+        Err(_) => Vec::new(),
+    };
+    if !unplaced.is_empty() {
+        let ids = super::unplacedequip::raise_rfis(&mut sp, &unplaced);
+        if let Ok(d) = s.doc_mut() {
+            d.building_spec = Some(sp.to_json()).into();
+        }
+        s.touch();
+        let first: Vec<String> = unplaced.iter().take(8).map(|u| format!("{} ({}, {})", u.tag, u.kind.replace('_', " "), u.level)).collect();
+        progress_line(&format!("  equipment no plan places, not built (listed as unplaced): {} {}", unplaced.len(), first.join(", ")));
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} pieces of equipment have no drawn position and are not built: {}", unplaced.len(), first.join("; ")),
+            "the documents call for them but no plan draws where they go; a build step had set them at a stand-in place outside the building (or at none). Each is listed with its schedule row and asked about, never left standing where the documents put nothing",
+            2,
+            vec!["Show where each goes on the plans (or confirm it is not in this work), then build again".into()],
+            None,
+            false,
+        );
+        result["unplaced_equipment"] = super::unplacedequip::report(&unplaced, &ids);
+    }
     let Ok(d) = s.doc() else { return };
     let (far, found): (Vec<_>, Vec<_>) = super::propfill::outside_floors(d, &sp).into_iter().partition(|o| o.far);
     // The far ones by the view (sheet) and level they were read on.
@@ -23770,10 +23796,10 @@ fn gear_step(
     if !oneline.review.is_empty() {
         job.add_finding(
             StageName::BimBuild,
-            &format!("One-line gear placed for review: {}", oneline.review.iter().take(8).cloned().collect::<Vec<_>>().join("; ")),
-            "the one-line calls for it but the model has no gear to set it beside; it is built at the lowest level's corner so the takeoff carries it",
+            &format!("One-line gear not placed: {}", oneline.review.iter().take(8).cloned().collect::<Vec<_>>().join("; ")),
+            "the one-line calls for it but no plan draws it and the model has no gear to set it beside: it is listed, not built at a stand-in place (fix-unplaced-equipment-parked-outside)",
             2,
-            vec!["Locate it on the plans, or move it in the model".into()],
+            vec!["Locate it on the plans (or add the gear it stands beside), then build again".into()],
             None,
             false,
         );
@@ -48160,6 +48186,106 @@ mod tests {
         assert!(v["nearest_ft"].as_f64().is_some_and(|f| f > 1_500.0), "{v:#}");
         let f = job.findings.iter().find(|f| f.description.contains("did not register")).unwrap_or_else(|| panic!("no finding: {:#?}", job.findings));
         assert!(f.why.contains("Z-9 for Level 1"), "{}", f.why);
+    }
+
+    /// fix-unplaced-equipment-parked-outside: scheduled equipment no plan draws, which build steps
+    /// had set at a stand-in place 176 in outside the building (a range a note proposed, a camera
+    /// set at a level's corner for review, the connection box beside the range) or at no place at
+    /// all, is taken out of the model and the spec and listed as unplaced with its schedule row and
+    /// an RFI each. Drawn equipment stays wherever it is drawn (one outside on its pad flagged as
+    /// before), so do proposed equipment inside the building and site gear a rule sets outside on
+    /// purpose. Before the fix the four stood in the model, only flagged `misplaced`.
+    #[test]
+    fn equipment_no_plan_places_is_listed_unplaced_not_parked_outside() {
+        let eq = |tag: &str, kind: &str, lo: [f64; 2], hi: [f64; 2], props: Value, sources: Value| {
+            json!({
+                "tag": tag, "kind": kind, "level": "Level 1", "min": lo, "max": hi, "bottom_ft": 0.0, "height_ft": 3.0,
+                "title": format!("{} SCHEDULE ROW", kind.to_ascii_uppercase()), "properties": props, "sources": sources,
+            })
+        };
+        // An 80 x 60 ft storey; the stand-in place 176 in past its east wall.
+        let x = 960.0 + 176.0;
+        let site = super::super::utilityxfmr::SITE_SOURCE;
+        let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "version": 1, "units_per_foot": 12.0,
+            "levels": [{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0}],
+            "shells": {"Level 1": [[0.0, 0.0, 960.0, 720.0]]},
+            "mep": {"equipment": [
+                eq("EQ-1", "fan", [100.0, 100.0], [124.0, 124.0], json!({"TAG_SHEET": "Z-1"}), json!({"position": "Z-1 tag EQ-1"})),
+                eq("WH-2", "condensing_unit", [1_000.0, 100.0], [1_036.0, 136.0], json!({"TAG_SHEET": "Z-1"}), json!({"position": "Z-1 tag WH-2"})),
+                eq("R-1", "range", [x, 300.0], [x + 30.0, 326.0],
+                   json!({"TAG_SHEET": "Z-2", "STATUS": "proposed", "PROVENANCE": "inferred", "VOLTS": "208"}),
+                   json!({"position": "proposed: a note names it but no plan draws where"})),
+                eq("CAM-1", "site_camera", [x, 330.0], [x + 6.0, 336.0],
+                   json!({"PLACEMENT": "review: no plan draws it; set at a level's corner"}), json!({"status": "proposed"})),
+                eq("POWER_BOX-1", "power_box", [x + 34.0, 300.0], [x + 38.0, 304.0],
+                   json!({"FOR": "R-1", "STATUS": "proposed"}), json!({"position": "beside R-1 (rules data)"})),
+                eq("Q-1", "pump", [0.0, 0.0], [0.0, 0.0], json!({}), json!({})),
+                eq("PNL-9", "panel", [500.0, 500.0], [520.0, 506.0], json!({"PLACEMENT": "proposed: along a wall of its room"}), json!({"status": "proposed"})),
+                eq("UX-1", "transformer", [1_300.0, 500.0], [1_360.0, 560.0], json!({"PLACEMENT": "proposed: clearance rule"}),
+                   json!({"status": "proposed", "site": "outside the building"})),
+            ]},
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut s = crate::Session::new();
+        s.doc_mut().unwrap_or_else(|e| panic!("{e}")).building_spec = Some(sp.to_json()).into();
+        let tags: BTreeSet<String> = sp.mep.equipment.iter().map(|e| e.tag.clone()).collect();
+        build_new_mep(&mut s, sp, Vec::new(), &tags).unwrap_or_else(|e| panic!("{e}"));
+        let built = |s: &crate::Session| -> BTreeMap<String, bool> {
+            let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
+            d.model
+                .iter()
+                .filter_map(|e| {
+                    let t = super::super::bimlook::made_tag(e, "tag")?.to_string();
+                    Some((t, cadaddy_doc::props::read(&e.common.xdata).get("misplaced").is_some()))
+                })
+                .collect()
+        };
+        let before = built(&s);
+        for t in ["R-1", "CAM-1", "POWER_BOX-1", "EQ-1", "WH-2"] {
+            assert!(before.contains_key(t), "{t} not built: {before:?}");
+        }
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let mut result = json!({});
+        misplaced_step(&mut s, &mut job, &mut result);
+        let now = built(&s);
+        let u = &result["unplaced_equipment"];
+        let (sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+        let left: BTreeSet<&str> = sp.mep.equipment.iter().map(|e| e.tag.as_str()).collect();
+        eprintln!("unplaced: {u:#}\nleft in the spec: {left:?}\nbuilt: {now:?}");
+        assert_eq!(left, ["EQ-1", "PNL-9", "UX-1", "WH-2"].into_iter().collect::<BTreeSet<_>>(), "{u:#}");
+        for t in ["R-1", "CAM-1", "POWER_BOX-1", "Q-1"] {
+            assert!(!now.contains_key(t), "{t} still stands in the model: {now:?}");
+        }
+        // Drawn equipment stays where it is drawn; the one outside on its pad flagged as before.
+        assert_eq!((now.get("EQ-1"), now.get("WH-2"), now.get("PNL-9")), (Some(&false), Some(&true), Some(&false)), "{now:?}");
+        assert!(now.contains_key("UX-1"), "site gear set outside on purpose stays: {now:?}");
+        // Listed with why, the schedule row and an RFI each.
+        assert_eq!(u["count"].as_u64(), Some(4), "{u:#}");
+        let item = |t: &str| u["items"].as_array().and_then(|a| a.iter().find(|i| i["tag"] == t)).cloned().unwrap_or_else(|| panic!("{t}: {u:#}"));
+        let r = item("R-1");
+        assert!(r["why"].as_str().is_some_and(|w| w.contains("no plan draws") && w.contains("outside")), "{r:#}");
+        assert!(r["outside_ft"].as_f64().is_some_and(|f| f > 14.0 && f < 17.0), "{r:#}");
+        assert_eq!((r["row"]["VOLTS"].as_str(), r["sheet"].as_str()), (Some("208"), Some("Z-2")), "{r:#}");
+        assert!(item("POWER_BOX-1")["why"].as_str().is_some_and(|w| w.starts_with("set beside R-1")), "{u:#}");
+        assert!(item("Q-1")["outside_ft"].is_null(), "{u:#}");
+        let asked: Vec<&cadaddy_walk3d::Rfi> = sp.rfis.iter().filter(|r| r.topic == super::super::unplacedequip::TOPIC).collect();
+        assert_eq!(asked.len(), 4, "{asked:#?}");
+        assert!(asked.iter().any(|q| q.about.contains("R-1") && q.issue.contains("no plan draws") && q.sheets == ["Z-2"]), "{asked:#?}");
+        assert!(job.findings.iter().any(|f| f.description.contains("no drawn position")), "{:#?}", job.findings);
+        // The check: no equipment element outside its footprint without a drawn place.
+        for e in &sp.mep.equipment {
+            let c = [(e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0];
+            let outside = c[0] < -24.0 || c[0] > 984.0 || c[1] < -24.0 || c[1] > 744.0;
+            let proposed = e.sources.get("status").is_some_and(|v| v == "proposed") || e.properties.get("STATUS").is_some_and(|v| v == "proposed");
+            assert!(!(outside && proposed) || e.sources.contains_key(site), "{} stands outside with no drawn place", e.tag);
+        }
+        // Run again: nothing more to take out, the RFIs not doubled.
+        let mut again = json!({});
+        misplaced_step(&mut s, &mut job, &mut again);
+        assert!(again.get("unplaced_equipment").is_none(), "{again:#}");
+        let (sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sp.rfis.iter().filter(|r| r.topic == super::super::unplacedequip::TOPIC).count(), 4);
     }
 
     #[test]
