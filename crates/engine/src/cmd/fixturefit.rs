@@ -413,6 +413,9 @@ struct Symbol {
     at: Vec2,
     parts: Vec<usize>,
     what: String,
+    /// Which way it faces (a unit plan direction from its back out into its room), where what is
+    /// drawn shows its back: a water closet's bowl out from its tank (Q6808).
+    facing: Option<Vec2>,
 }
 
 /// One fixture fitted (or not): its symbol's handle and where it was and is, model units.
@@ -436,6 +439,10 @@ pub(crate) struct Fit {
     /// A fixture with its drain at one end that nothing drawn in it settles: its drain point at
     /// each end, for [`settle_drain_ends`].
     pub drain_ends: Option<[[f64; 2]; 2]>,
+    /// Which way the drawn fixture faces (a unit plan direction from its back into its room),
+    /// where what is drawn shows its back (a water closet's tank): its body's back stays on the
+    /// drawn back (Q6808).
+    pub facing: Option<[f64; 2]>,
 }
 
 /// A fixture's drain connection: where (model units), what it is by the documents (`drawn`: a
@@ -543,7 +550,10 @@ fn symbols_near(rules: &Rules, outlines: &[Outline], grid: &Grid, wanted: &BTree
                 let hi = Vec2::new(o.hi.x.max(b.hi.x), o.hi.y.max(b.hi.y));
                 paired.insert(i);
                 paired.insert(j);
-                out.push(Symbol { family: fi, strong: !alt.weak, at: (lo + hi) * 0.5, parts: vec![i, j], what: alt.what.clone() });
+                // Its back is its tank's side: it faces from its tank across its bowl.
+                let to_bowl = o.centre - b.centre;
+                let facing = (to_bowl.len() > 1e-9 && to_bowl.is_finite()).then(|| to_bowl * (1.0 / to_bowl.len()));
+                out.push(Symbol { family: fi, strong: !alt.weak, at: (lo + hi) * 0.5, parts: vec![i, j], what: alt.what.clone(), facing });
             }
         }
     }
@@ -596,7 +606,7 @@ fn symbols_near(rules: &Rules, outlines: &[Outline], grid: &Grid, wanted: &BTree
                         }
                         parts.extend(drains);
                     }
-                    out.push(Symbol { family: fi, strong, at: o.centre, parts, what: alt.what.clone() });
+                    out.push(Symbol { family: fi, strong, at: o.centre, parts, what: alt.what.clone(), facing: None });
                 } else if let Some(counter) = alt.counter {
                     if o.circle || !o.fits(&counter, inch) {
                         continue;
@@ -604,7 +614,7 @@ fn symbols_near(rules: &Rules, outlines: &[Outline], grid: &Grid, wanted: &BTree
                     for j in inside(o) {
                         if outlines.get(j).is_some_and(|x| drain(x) && x.short >= DRAIN_ROUND * x.long) && !paired.contains(&j) {
                             let at = outlines.get(j).map_or(o.centre, |x| x.centre);
-                            out.push(Symbol { family: fi, strong: !alt.weak, at, parts: vec![j], what: alt.what.clone() });
+                            out.push(Symbol { family: fi, strong: !alt.weak, at, parts: vec![j], what: alt.what.clone(), facing: None });
                         }
                     }
                 }
@@ -921,6 +931,7 @@ pub(crate) fn fit_fixtures(
                 report.fits.push(Fit {
                     drain,
                     drain_ends,
+                    facing: s.facing.map(|f| [f.x, f.y]),
                     handle: dv.handle.clone(),
                     tag_at,
                     at: dv.at,
@@ -942,6 +953,7 @@ pub(crate) fn fit_fixtures(
                 report.fits.push(Fit {
                     drain: None,
                     drain_ends: None,
+                    facing: None,
                     handle: dv.handle.clone(),
                     tag_at,
                     at: tag_at,
@@ -1055,6 +1067,10 @@ pub(crate) fn record(sp: &mut cadaddy_walk3d::BuildingSpec, fits: &[Fit]) -> usi
             let (w, h) = ((x1 - x0).abs() / upf * 12.0, (y1 - y0).abs() / upf * 12.0);
             if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
                 t.set("drawn_size_in", format!("{w:.1}, {h:.1}"), "plan");
+            }
+            // Which way it faces, where its back is drawn (a water closet's tank, Q6808).
+            if let Some([fx, fy]) = f.facing.filter(|v| v.iter().all(|c| c.is_finite()) && v[0].hypot(v[1]) > 0.5) {
+                t.set("drawn_facing", format!("{fx:.3}, {fy:.3}"), "plan");
             }
         }
         // Where its waste, trap and vent are joined (a tub's drain end), and why.
@@ -1368,10 +1384,14 @@ mod tests {
             family: "water closet".into(),
             drain: Some(Drain { at: [22.0, 12.5], provenance: "derived", basis: "its outlet 12 in out from the wall".into(), water_too: false }),
             drain_ends: None,
+            facing: Some([0.0, 1.0]),
         };
         assert_eq!(record(&mut sp, &[fit]), 1);
         let drawn = sp.tags.first().and_then(|t| t.fields.get("drawn_size_in")).map(|f| f.value.clone());
         assert_eq!(drawn.as_deref(), Some("20.0, 28.5"), "the drawn outline's size, for its body");
+        // Which way it faces, from its tank across its bowl (Q6808).
+        let facing = sp.tags.first().and_then(|t| t.fields.get("drawn_facing")).map(|f| (f.value.clone(), f.source.clone()));
+        assert_eq!(facing, Some(("0.000, 1.000".to_string(), "plan".to_string())));
         let f = |k: &str| sp.tags.first().and_then(|t| t.fields.get(k)).map(|f| (f.value.clone(), f.source.clone()));
         assert_eq!(f("tag_at_ft"), Some(("2.00, 5.00".to_string(), "plan".to_string())));
         assert_eq!(f("position_provenance"), Some(("drawn".to_string(), "plan".to_string())));
@@ -1452,6 +1472,7 @@ mod tests {
             family: "tub".into(),
             drain: None,
             drain_ends: Some([[f64::NAN, 1e300], [-1e300, f64::INFINITY]]),
+            facing: Some([f64::NAN, 1e300]),
         });
         let _ = receptacles_inside(&fits, &devs, f64::NAN, rules());
         let mut runs = vec![san_run(&[[0.0, 0.0], [1.0, 1.0]]), san_run(&[[0.0, 0.0]])];
@@ -1554,5 +1575,8 @@ mod tests {
         let dr = f.drain.as_ref().expect("its outlet");
         assert_eq!((dr.at, dr.provenance, dr.water_too), ([22.0, 12.0], "derived", false));
         assert_eq!(drain_at(&rep.fits, "", [22.0, 14.5], 0.12, &|a, b| a == b).map(|d| d.at), Some([22.0, 12.0]));
+        // It faces from its tank across its bowl (Q6808): its back is drawn.
+        let [fx, fy] = f.facing.expect("its facing");
+        assert!(fx.abs() < 1e-9 && (fy - 1.0).abs() < 1e-9, "{:?}", f.facing);
     }
 }

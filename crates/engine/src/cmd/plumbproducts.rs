@@ -112,6 +112,169 @@ pub(crate) struct Rules {
     water_systems: Vec<String>,
     /// A maker name's business words (`CO`, `COMPANY`, `INC`): not part of who the maker is.
     maker_business_words: Vec<String>,
+    /// The labels a cut sheet prints its overall size after (Q6808).
+    dimension_labels: Vec<String>,
+    /// The words naming each side of that size.
+    dimension_axes: DimensionAxes,
+}
+
+/// The words a cut sheet names a size's sides by (`W`, `DEPTH`, `H`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct DimensionAxes {
+    width: Vec<String>,
+    depth: Vec<String>,
+    height: Vec<String>,
+}
+
+/// Characters of a cut sheet line read after its size label, at most.
+const MAX_DIMENSION_CHARS: usize = 160;
+/// A side of a fixture's size is taken in this range, inches.
+const SIDE_IN: [f64; 2] = [1.0, 120.0];
+
+/// One length as a cut sheet prints it, inches: `20-1/2"`, `20 1/2"`, `20.5 in`, `2'-6"`, `30`
+/// (bare: inches). `None`: no length leads the text.
+fn length_in(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let num = |x: &str| -> Option<f64> {
+        let x = x.trim();
+        match x.split_once('/') {
+            Some((a, b)) => {
+                let (a, b) = (a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?);
+                (b > 0.0).then(|| a / b)
+            }
+            None => x.parse::<f64>().ok(),
+        }
+    };
+    // The leading run of digits, dots, fraction bars, dashes and single spaces between digits.
+    let chars: Vec<char> = t.chars().take(40).collect();
+    let mut end = 0usize;
+    while let Some(c) = chars.get(end) {
+        let ok = c.is_ascii_digit()
+            || matches!(c, '.' | '/')
+            || ((*c == '-' || *c == ' ') && end > 0 && chars.get(end + 1).is_some_and(char::is_ascii_digit));
+        if !ok {
+            break;
+        }
+        end += 1;
+    }
+    let lead: String = chars.get(..end)?.iter().collect();
+    if lead.is_empty() {
+        return None;
+    }
+    let rest: String = chars.get(end..).map(|r| r.iter().collect()).unwrap_or_default();
+    let rest = rest.trim_start();
+    // A whole number and its fraction (`20-1/2`, `20 1/2`), else one number.
+    let value = match lead.split_once(['-', ' ']) {
+        Some((whole, frac)) if frac.contains('/') => num(whole)? + num(frac)?,
+        Some(_) => return None,
+        None => num(&lead)?,
+    };
+    // Feet, with inches after (`2'-6"`).
+    if let Some(after) = rest.strip_prefix('\'') {
+        let inches = length_in(after.trim_start_matches(['-', ' '])).unwrap_or(0.0);
+        return Some(value * 12.0 + inches);
+    }
+    let up = rest.to_ascii_uppercase();
+    if up.starts_with("MM") {
+        return None;
+    }
+    if up.starts_with("CM") {
+        return None;
+    }
+    value.is_finite().then_some(value)
+}
+
+/// The words of `text` (upper case, letters only).
+fn letter_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect()
+}
+
+/// The overall size a cut sheet's text prints (Q6808): after one of the rules' labels, two or
+/// three lengths joined by `x` (`20-1/2" W x 28-3/4" D x 30" H`), inches as `[width, depth,
+/// height]` (height 0: not printed). Sides the rules' axis words name go there; the others in
+/// order. Millimetres in brackets are left out.
+fn cut_sheet_size(r: &Rules, text: &str) -> Option<[f64; 3]> {
+    let mut labels: Vec<String> = r.dimension_labels.iter().map(|l| l.to_ascii_uppercase()).filter(|l| !l.is_empty()).collect();
+    labels.sort_by_key(|l| std::cmp::Reverse(l.len()));
+    let axes = [&r.dimension_axes.width, &r.dimension_axes.depth, &r.dimension_axes.height];
+    for line in text.lines().take(20_000) {
+        let up = line.to_ascii_uppercase();
+        let Some(end) = labels.iter().find_map(|l| {
+            let at = up.find(l.as_str())?;
+            let before = up.get(..at).and_then(|b| b.chars().last());
+            before.is_none_or(|ch| !ch.is_ascii_alphanumeric()).then_some(at + l.len())
+        }) else {
+            continue;
+        };
+        let rest: String = up.get(end..).unwrap_or_default().chars().take(MAX_DIMENSION_CHARS).collect();
+        // Brackets (the millimetres beside the inches) left out.
+        let mut plain = String::new();
+        let mut depth = 0usize;
+        for c in rest.chars() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => plain.push(if c == '×' { 'X' } else { c }),
+                _ => {}
+            }
+        }
+        let plain = plain.trim_start_matches([':', ' ', '-', '.']);
+        // Its sides: split at an `X` standing between two lengths.
+        let chars: Vec<char> = plain.chars().collect();
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for (i, c) in chars.iter().enumerate() {
+            // An `X` of its own (not a word's letter, `MAX`), after a length.
+            let joins = *c == 'X'
+                && i.checked_sub(1).and_then(|j| chars.get(j)).is_none_or(|p| !p.is_ascii_alphabetic())
+                && chars.get(i + 1).is_none_or(|n| !n.is_ascii_alphabetic())
+                && cur.chars().any(|x| x.is_ascii_digit());
+            if joins {
+                parts.push(std::mem::take(&mut cur));
+                if parts.len() > 3 {
+                    break;
+                }
+            } else {
+                cur.push(*c);
+            }
+        }
+        parts.push(cur);
+        let mut sides: Vec<(f64, Option<usize>)> = Vec::new();
+        for part in parts.iter().take(3) {
+            let words = letter_words(part);
+            let axis = axes.iter().position(|ws| {
+                ws.iter().any(|w| {
+                    let want = letter_words(w);
+                    !want.is_empty() && words.windows(want.len()).any(|x| x == want.as_slice())
+                })
+            });
+            // Its length: after any axis word that leads it (`W 20"`).
+            let start = part.find(|c: char| c.is_ascii_digit()).unwrap_or(part.len());
+            let Some(v) = part.get(start..).and_then(length_in).filter(|v| *v >= SIDE_IN[0] && *v <= SIDE_IN[1]) else { break };
+            sides.push((v, axis));
+        }
+        if sides.len() < 2 {
+            continue;
+        }
+        let mut out: [Option<f64>; 3] = [None; 3];
+        for (v, a) in &sides {
+            if let Some(slot) = a.and_then(|a| out.get_mut(a)).filter(|s| s.is_none()) {
+                *slot = Some(*v);
+            }
+        }
+        for (v, a) in &sides {
+            if a.is_some_and(|a| out.get(a).copied().flatten() == Some(*v)) {
+                continue;
+            }
+            if let Some(slot) = out.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(*v);
+            }
+        }
+        let [Some(w), Some(d), h] = out else { continue };
+        return Some([w, d, h.unwrap_or(0.0)]);
+    }
+    None
 }
 
 /// The rules data (empty lists when it can't be read: nothing classified, nothing powered).
@@ -336,6 +499,9 @@ pub(crate) struct SubItem {
     pub catalogs: Vec<(String, Option<u32>, bool)>,
     /// What its cut sheets say electrically (volts, phase, amps…), and the page.
     pub electrical: Option<(cadaddy_walk3d::EquipmentElectrical, Option<u32>)>,
+    /// The overall size its first product's cut sheet prints (inches: width, depth, height; 0:
+    /// no height), and the page (Q6808).
+    pub size_in: Option<([f64; 3], Option<u32>)>,
     /// Its cut sheets' text (the first product's pages), for the power words, and the same as one
     /// key (letters and digits) to find a catalog number in.
     pub sheet_text: String,
@@ -578,6 +744,7 @@ pub(crate) fn read_submittal(r: &Rules, text: &str, file: &str, path: &str, know
         if super::equipsub::has_data(&e) || e.volts.is_some() {
             it.electrical = Some((e, mine.first().and_then(|(p, _)| *p)));
         }
+        it.size_in = mine.iter().find_map(|(pg, text)| cut_sheet_size(r, text).map(|v| (v, *pg)));
         it.sheet_text = joined.chars().take(200_000).collect();
         it.sheet_key = catalog_key_long(&it.sheet_text);
     }
@@ -836,6 +1003,8 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
     let mut with_product = 0usize;
     let mut water_derived = 0usize;
     let mut powered: Vec<(Handle, String, String, [f64; 2], String, Option<(String, String)>, &'static str)> = Vec::new();
+    // The fixtures the approved product's cut sheet sizes (Q6808): element, tag, size, document.
+    let mut sized: Vec<(Handle, String, [f64; 3], String)> = Vec::new();
     for f in &found {
         let mut st = f.store.clone();
         let before = st.clone();
@@ -930,6 +1099,20 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
                 Prop::new(clean(sc), schedule_src(""))
                     .with_note("the schedule's model; the approved submittal is another maker's and its cut sheet prints no catalog number"),
             );
+        }
+        // Its size as bought (Q6808): the approved product's cut sheet; its body is built to it.
+        if let Some((sb, it)) = approved
+            && let Some((v, pg)) = it.size_in
+        {
+            let doc = sb.doc(pg);
+            put(
+                &mut st,
+                "product_size_in",
+                Prop::new(format!("{} x {} x {}", v[0], v[1], v[2]), Source::from_doc(SourceKind::Submittal, &doc))
+                    .with_unit("in")
+                    .with_note("its cut sheet's overall size: width along its wall, depth out from it, height (0: none printed)"),
+            );
+            sized.push((f.handle, f.tag.clone(), v, doc));
         }
         if let Some((sb, it)) = sub {
             let first = it.products.first();
@@ -1117,6 +1300,20 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
     for (h, st) in changes {
         if d.modify_entity(h, |e| e.common.xdata = props::write(&e.common.xdata, &st).into()).is_ok() {
             changed += 1;
+        }
+    }
+    // Each sized fixture's body made the product's size where it stands on its symbol (Q6808).
+    let mut resized = 0usize;
+    if !sized.is_empty() {
+        let upf = d
+            .building_spec
+            .as_deref()
+            .and_then(|t| cadaddy_walk3d::BuildingSpec::from_json(t).ok())
+            .map(|sp| sp.units_per_foot)
+            .filter(|u| u.is_finite() && *u > 0.0)
+            .unwrap_or(12.0);
+        for (h, _, v, doc) in &sized {
+            resized += usize::from(super::propfill::resize_body(d, *h, *v, doc, upf));
         }
     }
     // The type catalog: each tag's product as the documents give it (for Validate's checks).
@@ -1384,6 +1581,13 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
                 None => {}
             }
         }
+        // The size bought, on each fixture's tag, so every build builds it so (Q6808).
+        let by_size: BTreeMap<String, ([f64; 3], &str)> = sized.iter().map(|(_, t, v, doc)| (tag_key(t), (*v, doc.as_str()))).collect();
+        for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && t.kind == "plumbing_fixture") {
+            let Some((v, doc)) = t.fields.get("type").and_then(|ty| by_size.get(&tag_key(&ty.value))).copied() else { continue };
+            t.set("product_size_in", format!("{} x {} x {}", v[0], v[1], v[2]), "submittal");
+            t.set("product_size_doc", doc, "submittal");
+        }
         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
         by_basis.insert("review_items".into(), ids.len());
     }
@@ -1414,6 +1618,8 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
         "water_derived": water_derived,
         "water_proposed_levels": water_proposed_levels,
         "powered": powered.len(),
+        "sized_by_cut_sheet": sized.len(),
+        "bodies_resized": resized,
         "powered_list": powered.iter().take(MAX_LISTED).map(|(h, tag, level, _, basis, _, how)| json!({"handle": h.hex(), "tag": tag, "level": level, "how": how, "basis": clean(basis)})).collect::<Vec<_>>(),
         "elements_by_tag": by_tag.iter().map(|(t, hs)| (t.clone(), hs.len())).collect::<BTreeMap<_, _>>(),
         "connection_boxes": boxes,
@@ -1483,6 +1689,7 @@ mod tests {
             "Qty: 1",
             "PHYSICAL PROPERTIES",
             "Model: QX-77/A1",
+            "Overall Dimensions: 19-1/2\" W x 28-1/2\" D x 31\" H (495 x 724 x 787 mm)",
             "Rough-in: 12\"",
             "Page 3 of 8",
             "--- page 4 of 7 ---",
@@ -1494,6 +1701,7 @@ mod tests {
             "LV-1",
             "Qty: 1",
             "Catalog No.   LV-300-0",
+            "DIMENSIONS: 20 in x 17 in",
             "Page 5 of 8",
             "--- page 6 of 7 ---",
             "SK-1",
@@ -1533,6 +1741,10 @@ mod tests {
         assert_eq!(lv.products[0].description, "Round Lavatory With Overflow And Mounting Kit");
         assert_eq!(lv.products[0].page, Some(5));
         assert_eq!(lv.catalog.as_ref().map(|c| c.0.as_str()), Some("LV-300-0"));
+        // Each one's size as its cut sheet prints it (Q6808): the toilet's from its own page.
+        assert_eq!(wc.size_in, Some(([19.5, 28.5, 31.0], Some(3))));
+        assert_eq!(lv.size_in, Some(([20.0, 17.0, 0.0], Some(5))));
+        assert_eq!(sub.items.get("RP-1").and_then(|i| i.size_in), None);
         assert_eq!(sub.items.get("SK-1").map(|i| i.status), Some(Status::SentBack), "code 2: revise and resubmit");
         // Not in the letter, which returns unlisted items with no exception taken.
         let rp = sub.items.get("RP-1").expect("RP-1");
@@ -1543,6 +1755,42 @@ mod tests {
         // A file listing none of the schedule's tags is no plumbing submittal.
         assert!(read_submittal(&r, &package(), "x", "x.pdf", &known(&["ZZ-9"])).is_none());
         assert_eq!(sub.revision, (1, 0), "its revision from its folder");
+    }
+
+    /// Q6808: a cut sheet's overall size in the ways cut sheets print it; anything else is none.
+    #[test]
+    fn a_cut_sheets_overall_size_is_read() {
+        let r = rules();
+        let size = |t: &str| cut_sheet_size(&r, t);
+        assert_eq!(size("OVERALL DIMENSIONS: 20-1/2\" W x 28-3/4\" D x 30-1/8\" H"), Some([20.5, 28.75, 30.125]));
+        assert_eq!(size("Dimensions (W x D x H): 20 x 28 x 30"), Some([20.0, 28.0, 30.0]));
+        assert_eq!(size("Overall size: D 28\" x W 20\""), Some([20.0, 28.0, 0.0]));
+        assert_eq!(size("Overall size: 28\" deep x 20\" wide x 31\" high"), Some([20.0, 28.0, 31.0]));
+        assert_eq!(size("Product size: 2'-6\" x 20\""), Some([30.0, 20.0, 0.0]));
+        assert_eq!(size("Fixture Size: 20 1/2 x 17 1/4 in"), Some([20.5, 17.25, 0.0]));
+        assert_eq!(size("Model: QX-77\nDIMENSIONS: 19.5\" × 28.5\""), Some([19.5, 28.5, 0.0]));
+        for t in [
+            "DIMENSIONS: SEE DRAWING",
+            "MAXIMUM DIMENSION 12\"",
+            "Rough-in: 12\" x 10\"",
+            "DIMENSIONS: 500 x 700",
+            "DIMENSIONS: 0 x 0",
+            "SUBDIMENSIONS: 20 x 28",
+            "DIMENSIONS: 495 mm x 724 mm",
+            "",
+        ] {
+            assert_eq!(size(t), None, "{t}");
+        }
+        // Hostile text never panics.
+        for t in [
+            "DIMENSIONS: 1/0 x 2/0",
+            "DIMENSIONS: x x x",
+            "DIMENSIONS: 9999999999999999999999 x 1e400",
+            "DIMENSIONS:'''''",
+            &"DIMENSIONS: 1 x ".repeat(4000),
+        ] {
+            let _ = size(t);
+        }
     }
 
     #[test]
@@ -1680,6 +1928,11 @@ mod tests {
         assert_eq!(prop(&s, wc, "design_manufacturer").map(|p| p.text()).as_deref(), Some("MAKER TWO"));
         assert_eq!(prop(&s, wc, "catalog_number").map(|p| p.text()).as_deref(), Some("QX-77/A1"));
         assert_eq!(prop(&s, wc, "design_catalog").map(|p| p.text()).as_deref(), Some("PF-1"));
+        // Its size as bought, from its cut sheet (Q6808).
+        let size = prop(&s, wc, "product_size_in").expect("its size");
+        assert_eq!((size.text().as_str(), size.source.kind), ("19.5 x 28.5 x 31", SourceKind::Submittal));
+        assert!(size.source.doc.as_deref().is_some_and(|d| d.contains("p.3")), "{size:?}");
+        assert!(prop(&s, sk, "product_size_in").is_none(), "a sent-back submittal's size is no size");
         // Its rough-in from the table by its name; its water derived (its level's water is proposed).
         assert_eq!(prop(&s, wc, "waste_size").map(|p| p.text()).as_deref(), Some("3\""));
         let cw = prop(&s, wc, "cw_size").expect("cw");

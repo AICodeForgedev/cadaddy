@@ -3116,7 +3116,7 @@
    ]
   },
   "pipes.size_label_system_names": {
-   "source": "drafting convention: a pipe's size label may write its system out after the size (`8\" SANITARY MAIN`, `4\" STORM`); the name → our system code (mep.rs `system_name`, Q6716)",
+   "source": "drafting convention: a pipe's size label may write its system out after the size (`8\" SANITARY MAIN`, `4\" STORM`, `3\" PVC C.A. INTAKE`); the name → our system code (mep.rs `system_name`, Q6716; an appliance's flue and combustion-air intake, Q6813)",
    "pairs": [
     ["SANITARY", "SAN"],
     ["SOIL", "SAN"],
@@ -3128,7 +3128,10 @@
     ["RAINWATER", "ST"],
     ["CONDENSATE", "CD"],
     ["COLD", "CW"],
-    ["HOT", "HW"]
+    ["HOT", "HW"],
+    ["FLUE", "FLUE"],
+    ["INTAKE", "CA"],
+    ["COMBUSTION", "CA"]
    ]
   },
   "pipes.size_label_not_pipe_words": {

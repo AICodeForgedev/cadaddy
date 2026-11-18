@@ -45,6 +45,8 @@ struct Rules {
     drain_stacks: DrainStackRules,
     /// How a stack or riser tag is read ([`stack_tag`]).
     stack_tags: StackTagRules,
+    /// Each vent stack's base, top and storeys ([`vent_stacks`], [`vent_stack_bases`]).
+    vent_stacks: VentStackRules,
 }
 
 /// The rules data of [`drain_stacks`] (`plumbing.json` `drain_stacks`).
@@ -63,6 +65,34 @@ struct DrainStackRules {
     offset_reach_ft: f64,
     offset_basis: String,
 }
+
+/// The rules data of [`vent_stacks`] (`plumbing.json` `vent_stacks`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct VentStackRules {
+    /// The vent lines whose stacks are built.
+    systems: Vec<String>,
+    /// The drainage lines a vent stack vents (its base connects to their stack).
+    pair_systems: Vec<String>,
+    /// How far (feet, on the plan) from a vent stack the drainage stack it vents stands.
+    pair_reach_ft: f64,
+    /// How far (feet, on the plan) from a vent stack a storey's drains stand for it to be that
+    /// storey's wet wall (the stack goes on down through it).
+    wet_wall_reach_ft: f64,
+    /// How far over the roof (inches) a vent stack through it ends.
+    through_roof_in: f64,
+    base_basis: String,
+    down_basis: String,
+    branch_basis: String,
+    roof_basis: String,
+}
+
+/// What a vent stack's height source says once [`vent_stacks`] or [`vent_stack_bases`] has
+/// started it at its connection (a rerun leaves it).
+const VENT_BASE: &str = "vent stack base:";
+
+/// How the height source of the level arm joining a vent stack's base to its drain begins.
+const VENT_BASE_ARM: &str = "inferred (vent stack base";
 
 /// How the height source of a stack offset [`drain_stacks`] lays in begins.
 const OFFSET_SOURCE: &str = "inferred (stack offset";
@@ -431,9 +461,11 @@ pub(crate) fn drainage(sp: &mut BuildingSpec) -> Value {
         }
         // A vent no plan draws laid under its storey's ceiling (on the floor, through the room):
         // over the ceiling, above the fixtures' flood rims, as the field runs it.
+        // (Not a vent stack's base arm: it runs into the drain under the lowest branch.)
         if run.top_ft.is_none()
             && r.vent_systems.contains(&run.system)
             && run.points.len() >= 2
+            && !run.height_source.starts_with(VENT_BASE_ARM)
             && super::waterfill::provenance(run) != super::waterfill::DRAWN
             && let Some((ceiling, height)) = storey_space.get(&run.level.trim().to_ascii_uppercase())
             && run.bottoms_ft.iter().any(|b| *b < *ceiling)
@@ -912,7 +944,8 @@ pub(crate) fn fixture_legs(sp: &mut BuildingSpec, fixtures: &[LegFixture], walls
             }
             for &i in on {
                 let Some(run) = sp.mep.runs.get(i) else { continue };
-                if run.system != *sys || run.top_ft.is_some() || run.points.len() < 2 {
+                // (A vent stack's base arm, under its lowest branch, takes no fixture's line.)
+                if run.system != *sys || run.top_ft.is_some() || run.points.len() < 2 || run.height_source.starts_with(VENT_BASE_ARM) {
                     continue;
                 }
                 if let Some((d, q, z)) = nearest_on_run(run, f.at, upf)
@@ -1511,6 +1544,417 @@ pub(crate) fn drain_stacks(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &str
         "joined_by_arm": joined, "served_already": served, "basis": ds.basis,
         "offsets": offsets, "offsets_ft": (offset_ft * 10.0).round() / 10.0, "through_undrawn": through_undrawn,
         "offset_basis": ds.offset_basis,
+    })
+}
+
+/// A storey of [`vent_stacks`]: its name, elevation and height (feet), and where its plan sits.
+struct VentStorey {
+    name: String,
+    elevation: f64,
+    height: f64,
+    anchor: Vec2,
+}
+
+/// The building's storeys lowest first as [`vent_stacks`] walks them, and the roof's elevation
+/// (the level over the top storey, else the top storey's top).
+fn vent_storeys(sp: &BuildingSpec) -> (Vec<VentStorey>, Option<f64>) {
+    let list: Vec<VentStorey> = storeys(sp)
+        .into_iter()
+        .filter_map(|l| Some(VentStorey { name: l.name.clone(), elevation: l.elevation_ft, height: l.height_ft, anchor: anchor(l)? }))
+        .collect();
+    let roof = list.last().map(|top| {
+        sp.levels
+            .iter()
+            .filter(|l| l.sheet.is_none() && l.elevation_ft.is_finite() && l.elevation_ft > top.elevation + 0.5)
+            .map(|l| l.elevation_ft)
+            .fold(f64::INFINITY, f64::min)
+    });
+    let roof = roof.filter(|r| r.is_finite()).or_else(|| list.last().map(|t| t.elevation + t.height).filter(|r| r.is_finite()));
+    (list, roof)
+}
+
+/// Whether a run is a stack of one of `systems`: a vertical run (one plan point, a top) that is
+/// no fixture's leg.
+fn is_stack_of(systems: &[String], run: &cadaddy_walk3d::MepRun) -> bool {
+    systems.contains(&run.system)
+        && run.points.len() == 1
+        && run.top_ft.is_some_and(f64::is_finite)
+        && !run.height_source.starts_with(LEG_SOURCE)
+        && !run.height_source.starts_with(ARM_SOURCE)
+}
+
+/// The storey (index) whose floor an absolute height stands on or over: the highest one at or
+/// under it.
+fn storey_at(levels: &[VentStorey], z: f64) -> Option<usize> {
+    levels.iter().rposition(|l| l.elevation <= z + FLOOR_EPS_FT).or(if levels.is_empty() { None } else { Some(0) })
+}
+
+/// A vent stack's change against what was drawn, kept beside the design value with its reason
+/// (a drawn stack only: one the build laid has no design value).
+fn vent_correction(run: &mut cadaddy_walk3d::MepRun, key: &str, design: String, corrected: String, reason: String) {
+    if run.made.is_drawn() && design != corrected {
+        run.corrections.retain(|c| c.key != key);
+        run.corrections.push(cadaddy_walk3d::RunCorrection { key: key.into(), design, corrected, reason, rule: "P-VENT-STACK".into() });
+    }
+}
+
+/// The vent stacks as they are installed (fix-vent-stack-no-floor-branches): a vent stack of the
+/// rules data's vent lines (`vent_stacks`) that starts on a storey's floor
+///
+/// - goes on down through each storey under it where the drainage stack it vents (one of the
+///   `pair_systems` within `pair_reach_ft` on the plan) or that storey's own drains (within
+///   `wet_wall_reach_ft`: a wet wall) stand at its place, so every storey's fixture vents join it
+///   on their own storey ([`fixture_legs`] finds it there); a vent stack of the line it meets on
+///   the way (within `stack_join_ft`) is one stack with it;
+/// - starts at its connection: into the drainage stack it vents below that stack's lowest branch
+///   (on the slab storey under the slab, at the rules' invert; upstairs in the floor under the
+///   storey), else into the storey's drain at its place, by a level arm where the two stand
+///   apart; one with neither is started at its lowest vent branch afterwards
+///   ([`vent_stack_bases`]);
+/// - goes up through the roof (`through_roof_in` over it), but for one ending on a lower storey
+///   at a vent run there (it joins that run).
+///
+/// A stack that starts over its storey's floor (a riser from a run) keeps its base. A drawn
+/// stack keeps its design values beside the built ones (`corrections`); every arm laid in is
+/// inferred with its basis. `same_floor`: whether two level names are one storey. The counts.
+pub(crate) fn vent_stacks(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &str) -> bool) -> Value {
+    let r = rules();
+    let vs = &r.vent_stacks;
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let (levels, roof) = vent_storeys(sp);
+    if levels.is_empty() || vs.systems.is_empty() {
+        return json!({"stacks": 0});
+    }
+    let idx = |name: &str| levels.iter().position(|l| same_floor(&l.name, name));
+    let join = r.stack_join_ft.max(0.0) * upf;
+    let pair = vs.pair_reach_ft.max(0.0) * upf;
+    let wet = vs.wet_wall_reach_ft.max(0.0) * upf;
+    let inch = upf / 12.0;
+    let next_floor = |k: usize| levels.get(k + 1).map_or_else(|| roof.unwrap_or(f64::INFINITY), |l| l.elevation);
+    // A run's span (absolute feet) and its place on its storey's plan (off the storey's anchor).
+    let span = |run: &cadaddy_walk3d::MepRun| -> Option<(usize, Vec2, f64, f64)> {
+        let k = idx(&run.level)?;
+        let l = levels.get(k)?;
+        let p = run.points.first()?;
+        let top = run.top_ft.filter(|t| t.is_finite())?;
+        let lo = run.bottoms_ft.first().copied().filter(|b| b.is_finite()).unwrap_or(0.0);
+        Some((k, Vec2::new(p[0], p[1]) - l.anchor, l.elevation + lo.min(top), l.elevation + lo.max(top)))
+    };
+    // The drainage stacks a vent stack may vent: (place, low, high, size).
+    let drains_v: Vec<(Vec2, f64, f64, f64)> = sp
+        .mep
+        .runs
+        .iter()
+        .take(MAX_ITEMS)
+        .filter(|x| is_stack_of(&vs.pair_systems, x))
+        .filter_map(|x| span(x).map(|(_, p, lo, hi)| (p, lo, hi, x.size_in[0])))
+        .collect();
+    // Each storey's own drains (level runs of the drainage lines).
+    let mut drains_h: Vec<Vec<usize>> = vec![Vec::new(); levels.len()];
+    for (i, x) in sp.mep.runs.iter().enumerate().take(MAX_ITEMS) {
+        if vs.pair_systems.contains(&x.system)
+            && x.top_ft.is_none()
+            && x.points.len() >= 2
+            && let Some(v) = idx(&x.level).and_then(|k| drains_h.get_mut(k))
+        {
+            v.push(i);
+        }
+    }
+    // The drainage stack at a place passing storey `k`, nearest.
+    let pair_at = |k: usize, p: Vec2| {
+        let (e, e_next) = (levels.get(k).map_or(f64::INFINITY, |l| l.elevation), next_floor(k));
+        drains_v
+            .iter()
+            .filter(|(q, lo, hi, _)| q.dist(p) <= pair && *lo < e_next - FLOOR_EPS_FT && *hi > e + FLOOR_EPS_FT)
+            .min_by(|a, b| a.0.dist(p).total_cmp(&b.0.dist(p)))
+            .copied()
+    };
+    // Storey `k`'s drain at a place: the nearest point of one within reach, its centre's height.
+    let drain_at = |runs: &[cadaddy_walk3d::MepRun], k: usize, p: Vec2| {
+        let l = levels.get(k)?;
+        let at = [p.x + l.anchor.x, p.y + l.anchor.y];
+        drains_h.get(k)?.iter().filter_map(|&i| nearest_on_run(runs.get(i)?, at, upf)).filter(|(d, ..)| *d <= wet).min_by(|a, b| a.0.total_cmp(&b.0))
+    };
+    // The vent stacks, lowest first: (run, storey of its base, place, low, high).
+    let mut stacks: Vec<(usize, usize, Vec2, f64, f64)> = sp
+        .mep
+        .runs
+        .iter()
+        .enumerate()
+        .take(MAX_ITEMS)
+        .filter(|(_, x)| is_stack_of(&vs.systems, x))
+        .filter_map(|(i, x)| {
+            let (_, p, lo, hi) = span(x)?;
+            Some((i, storey_at(&levels, lo)?, p, lo, hi))
+        })
+        .collect();
+    stacks.sort_by(|a, b| a.3.total_cmp(&b.3));
+    let mut gone = vec![false; sp.mep.runs.len()];
+    let (mut down, mut down_ft, mut merged) = (0usize, 0.0, 0usize);
+    let (mut on_stack, mut on_drain, mut to_branch, mut kept) = (0usize, 0usize, 0usize, 0usize);
+    let (mut roofed, mut roof_ft, mut at_runs) = (0usize, 0.0, 0usize);
+    let mut laid: Vec<cadaddy_walk3d::MepRun> = Vec::new();
+    let mut by_storey: BTreeMap<String, usize> = BTreeMap::new();
+    for k in 0..stacks.len() {
+        let Some(&(i, bs, p, lo, hi)) = stacks.get(k) else { continue };
+        if gone.get(i).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(run) = sp.mep.runs.get(i) else { continue };
+        let (design_level, design_lo, design_hi) = (run.level.clone(), lo, hi);
+        let Some(base_storey) = levels.get(bs) else { continue };
+        // A riser from a run over its floor keeps its base.
+        let on_floor = lo - base_storey.elevation <= 1.0 && !run.height_source.contains(VENT_BASE);
+        // Down through the storeys under it.
+        let mut low = bs;
+        let mut into: Option<usize> = None;
+        if on_floor {
+            for l in (0..bs).rev() {
+                let floor_above = next_floor(l);
+                // A vent stack of the line at its place reaching up to it: one stack with it.
+                if let Some(&(j, ..)) = stacks.iter().find(|(j, js, q, _, jhi)| {
+                    *j != i && *js <= l && !gone.get(*j).copied().unwrap_or(true) && q.dist(p) <= join && *jhi >= floor_above - UNDER_FLOOR_FT
+                }) {
+                    into = Some(j);
+                    break;
+                }
+                if pair_at(l, p).is_some() || drain_at(&sp.mep.runs, l, p).is_some() {
+                    low = l;
+                } else {
+                    break;
+                }
+            }
+        }
+        if let Some(j) = into {
+            // Joined to the stack under it: that stack goes on up to this one's top.
+            let Some(l_j) = sp.mep.runs.get(j).and_then(|x| idx(&x.level)).and_then(|k| levels.get(k)) else { continue };
+            let e_j = l_j.elevation;
+            if let Some(x) = sp.mep.runs.get_mut(j)
+                && x.top_ft.is_some_and(|t| e_j + t < hi)
+            {
+                let design = x.top_ft.map(|t| format!("{:.2} ft", e_j + t)).unwrap_or_default();
+                x.top_ft = Some(hi - e_j);
+                vent_correction(
+                    x,
+                    "top",
+                    design,
+                    format!("{hi:.2} ft"),
+                    format!("one stack with the vent stack over it at its place on {design_level}"),
+                );
+            }
+            if let Some(g) = gone.get_mut(i) {
+                *g = true;
+            }
+            if let Some(s) = stacks.iter_mut().find(|s| s.0 == j) {
+                s.4 = s.4.max(hi);
+            }
+            merged += 1;
+            continue;
+        }
+        let Some(ls) = levels.get(low) else { continue };
+        let at = [p.x + ls.anchor.x, p.y + ls.anchor.y];
+        let mut new_lo = lo;
+        let mut how: Vec<String> = Vec::new();
+        if low < bs {
+            down += 1;
+            down_ft += lo - ls.elevation;
+            new_lo = ls.elevation;
+            how.push(format!("carried down to {} by the drainage it vents ({})", ls.name, vs.down_basis));
+        }
+        // Its base: the drainage stack it vents, else the storey's drain at its place.
+        let size = run.size_in[0].max(0.0);
+        let mut arm_to: Option<([f64; 2], f64, String)> = None;
+        if on_floor {
+            if let Some((q, d_lo, _, d_size)) = pair_at(low, p) {
+                let below = if low == 0 {
+                    ls.elevation - r.below_slab_invert_in.max(0.0) / 12.0
+                } else {
+                    ls.elevation - (r.in_floor_top_in.max(0.0) + d_size.max(0.0)) / 12.0
+                };
+                // Never under the foot of a drainage stack that ends in the floor (an offset's).
+                let z = if d_lo < ls.elevation - FLOOR_EPS_FT { below.max(d_lo) } else { below };
+                new_lo = z;
+                let where_ = if low == 0 { "under the slab" } else { "in the floor under it" };
+                how.push(format!("{VENT_BASE} into the drainage stack it vents below its lowest branch, {where_} ({})", vs.base_basis));
+                arm_to = Some(([q.x + ls.anchor.x, q.y + ls.anchor.y], z, "the drainage stack it vents".into()));
+                on_stack += 1;
+            } else if let Some((_, q, zc)) = drain_at(&sp.mep.runs, low, p) {
+                new_lo = ls.elevation + zc;
+                how.push(format!("{VENT_BASE} into the drain at its foot ({})", vs.base_basis));
+                arm_to = Some((q, new_lo, "the drain at its foot".into()));
+                on_drain += 1;
+            } else {
+                to_branch += 1;
+            }
+        } else {
+            kept += 1;
+        }
+        // Up through the roof, but for one ending on a lower storey at a vent run there.
+        let mut new_hi = hi;
+        if let Some(roof) = roof
+            && hi < roof - FLOOR_EPS_FT
+        {
+            let ts = storey_at(&levels, hi - FLOOR_EPS_FT).unwrap_or(bs);
+            let top_storey = ts + 1 >= levels.len();
+            let header = !top_storey
+                && levels.get(ts).is_some_and(|l| {
+                    let at_top = [p.x + l.anchor.x, p.y + l.anchor.y];
+                    sp.mep.runs.iter().take(MAX_ITEMS).any(|x| {
+                        vs.systems.contains(&x.system)
+                            && x.top_ft.is_none()
+                            && x.points.len() >= 2
+                            && same_floor(&x.level, &l.name)
+                            && nearest_on_run(x, at_top, upf).is_some_and(|(d, _, z)| d <= join && (l.elevation + z - hi).abs() <= 1.0)
+                    })
+                });
+            if header {
+                at_runs += 1;
+            } else {
+                new_hi = roof + vs.through_roof_in.max(0.0) / 12.0;
+                roofed += 1;
+                roof_ft += new_hi - hi;
+                how.push(format!("up through the roof ({})", vs.roof_basis));
+            }
+        }
+        let Some(run) = sp.mep.runs.get_mut(i) else { continue };
+        if low < bs || (new_lo - lo).abs() > FLOOR_EPS_FT || (new_hi - hi).abs() > FLOOR_EPS_FT {
+            // It stays filed under the storey whose plan draws it (its place there; the storeys
+            // it passes carry it onto theirs, as a riser down does), its span from it.
+            let e_own = idx(&run.level).and_then(|k| levels.get(k)).map_or(ls.elevation, |l| l.elevation);
+            run.bottoms_ft = vec![new_lo - e_own];
+            run.top_ft = Some(new_hi - e_own);
+            if !how.is_empty() {
+                run.height_source = format!("{} ({})", run.height_source, how.join("; "));
+            }
+            let reason = how.join("; ");
+            if (new_lo - design_lo).abs() > FLOOR_EPS_FT {
+                vent_correction(
+                    run,
+                    "bottom",
+                    format!("{design_lo:.2} ft (on the {design_level} floor)"),
+                    format!("{new_lo:.2} ft ({})", ls.name),
+                    reason.clone(),
+                );
+            }
+            if (new_hi - design_hi).abs() > FLOOR_EPS_FT {
+                vent_correction(run, "top", format!("{design_hi:.2} ft"), format!("{new_hi:.2} ft"), reason);
+            }
+            *by_storey.entry(ls.name.clone()).or_default() += 1;
+        }
+        if let Some(s) = stacks.get_mut(k) {
+            (s.3, s.4) = (new_lo, new_hi);
+        }
+        if let Some((q, z, what)) = arm_to
+            && (q[0] - at[0]).hypot(q[1] - at[1]) > inch
+        {
+            let template = run.clone();
+            let mut arm = leg_run(&template, &ls.name, vec![at, q], size, z - ls.elevation - size / 24.0, None);
+            arm.height_source = format!("{VENT_BASE_ARM}: into {what} below its lowest branch)");
+            arm.storey_points.clear();
+            arm.corrections.clear();
+            super::provenance::set_run(&mut arm, cadaddy_walk3d::Made::Inferred, vs.base_basis.clone());
+            laid.push(arm);
+        }
+    }
+    let mut k = 0;
+    sp.mep.runs.retain(|_| {
+        let keep = !gone.get(k).copied().unwrap_or(false);
+        k += 1;
+        keep
+    });
+    let arms = laid.len();
+    sp.mep.runs.extend(laid);
+    json!({
+        "stacks": stacks.len() - merged, "carried_down": down, "carried_down_ft": (down_ft * 10.0).round() / 10.0,
+        "joined_to_stack_below": merged, "base_on_drainage_stack": on_stack, "base_on_drain": on_drain,
+        "base_arms": arms, "base_at_branch_pending": to_branch, "riser_from_run_kept": kept,
+        "through_roof": roofed, "through_roof_ft": (roof_ft * 10.0).round() / 10.0, "ending_at_vent_run": at_runs,
+        "by_storey": by_storey,
+    })
+}
+
+/// After the fixture legs ([`fixture_legs`]): each vent stack [`vent_stacks`] could start at no
+/// drain starts at its lowest vent branch (a fixture's vent arm joining it), its design base kept
+/// beside it; one with no branch either is an open end, counted and listed (an error to correct).
+/// Every vent stack's branches by storey: how many fixture vents join it on each.
+pub(crate) fn vent_stack_bases(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &str) -> bool) -> Value {
+    let r = rules();
+    let vs = &r.vent_stacks;
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let (levels, _) = vent_storeys(sp);
+    let idx = |name: &str| levels.iter().position(|l| same_floor(&l.name, name));
+    let near = upf / 12.0;
+    // The vent arms laid to a riser: (storey, end on its plan, centre height absolute).
+    let arms: Vec<(usize, [f64; 2], f64)> = sp
+        .mep
+        .runs
+        .iter()
+        .take(MAX_ITEMS)
+        .filter(|x| vs.systems.contains(&x.system) && x.top_ft.is_none() && x.points.len() == 2 && x.height_source.starts_with(ARM_SOURCE))
+        .filter_map(|x| {
+            let k = idx(&x.level)?;
+            let e = levels.get(k)?.elevation;
+            Some((k, *x.points.last()?, e + x.bottoms_ft.first().copied().unwrap_or(0.0) + x.size_in[0].max(0.0) / 24.0))
+        })
+        .collect();
+    let (mut based, mut open) = (0usize, 0usize);
+    let mut open_listed: Vec<String> = Vec::new();
+    let mut branches: BTreeMap<String, usize> = BTreeMap::new();
+    let mut per_stack: Vec<usize> = Vec::new();
+    for x in sp.mep.runs.iter_mut().take(MAX_ITEMS) {
+        if !is_stack_of(&vs.systems, x) {
+            continue;
+        }
+        let Some(k) = idx(&x.level) else { continue };
+        let Some(l) = levels.get(k) else { continue };
+        let (Some(p), Some(top)) = (x.points.first().copied(), x.top_ft) else { continue };
+        let lo = x.bottoms_ft.first().copied().unwrap_or(0.0);
+        let (lo_abs, hi_abs) = (l.elevation + lo.min(top), l.elevation + lo.max(top));
+        // Its branches: the vent arms ending at it on each storey it passes.
+        let mut lowest: Option<f64> = None;
+        let mut n = 0usize;
+        for (s, end, z) in &arms {
+            let Some(ls) = levels.get(*s) else { continue };
+            let here = x.storey_points.get(&ls.name).copied().unwrap_or([p[0] - l.anchor.x + ls.anchor.x, p[1] - l.anchor.y + ls.anchor.y]);
+            if (end[0] - here[0]).hypot(end[1] - here[1]) <= near && *z >= lo_abs - 0.5 && *z <= hi_abs + 0.5 {
+                *branches.entry(ls.name.clone()).or_default() += 1;
+                n += 1;
+                lowest = Some(lowest.map_or(*z, |m: f64| m.min(*z)));
+            }
+        }
+        per_stack.push(n);
+        // Started at a drain already, or a riser from a run over its storey's floor.
+        let floor = storey_at(&levels, lo_abs).and_then(|s| levels.get(s)).map_or(l.elevation, |s| s.elevation);
+        if x.height_source.contains(VENT_BASE) || lo_abs - floor > 1.0 {
+            continue;
+        }
+        match lowest {
+            Some(z) => {
+                if (z - lo_abs).abs() > FLOOR_EPS_FT && z < hi_abs {
+                    let design = format!("{lo_abs:.2} ft (on the {} floor)", l.name);
+                    x.bottoms_ft = vec![z - l.elevation];
+                    vent_correction(x, "bottom", design, format!("{z:.2} ft"), format!("started at its lowest vent branch ({})", vs.branch_basis));
+                }
+                x.height_source = format!("{} ({VENT_BASE} at its lowest vent branch, {})", x.height_source, vs.branch_basis);
+                based += 1;
+            }
+            None => {
+                open += 1;
+                if open_listed.len() < MAX_UNSERVED_LISTED {
+                    open_listed.push(format!(
+                        "{} at {:.1},{:.1} ft: no drain at its foot and no vent branch joins it",
+                        l.name,
+                        p[0] / upf,
+                        p[1] / upf
+                    ));
+                }
+            }
+        }
+    }
+    json!({
+        "stacks": per_stack.len(), "base_at_branch": based, "open_ends": open, "open_listed": open_listed,
+        "branches_by_storey": branches, "stacks_with_no_branch": per_stack.iter().filter(|n| **n == 0).count(),
+        "basis": vs.branch_basis,
     })
 }
 
@@ -2508,5 +2952,173 @@ mod tests {
         assert!(sp.mep.runs.iter().skip(n0).any(|r| r.system == "V" && r.points.len() == 2 && r.points.first() == Some(&v)), "the vent's arm");
         // The drawn runs never move.
         assert_eq!(sp.mep.runs.get(..n0).map(<[MepRun]>::to_vec).unwrap_or_default(), drawn);
+    }
+
+    /// Three storeys and a roof over them; a 4 in waste stack from the lowest floor up (on below
+    /// the slab), the drains of each storey's wet wall beside it, and a water closet there on each
+    /// storey; the vent stack the riser diagram draws beside the waste stack, the plans marking
+    /// it on the top storey only (as a stack through that storey).
+    fn vent_stack_building() -> (BuildingSpec, Vec<LegFixture>) {
+        let mut sp = spec();
+        sp.levels.push(Level {
+            name: "Roof".into(),
+            elevation_ft: 32.0,
+            height_ft: 0.0,
+            ceiling_ft: 0.0,
+            region: Some([30_000.0, 0.0, 35_000.0, 5000.0]),
+            base: Some([30_100.0, 100.0]),
+            attr: None,
+            sheet: None,
+        });
+        for name in ["SAN", "V", "CW"] {
+            sp.mep.systems.push(
+                serde_json::from_value(json!({"name": name, "kind": "pipe", "layer": name, "size_in": [1.0, 0.0], "bottom_ft": 0.0}))
+                    .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        let mut waste = run("SAN", "Level 1", vec![[700.0, 700.0]], 4.0, Some(30.0));
+        waste.height_source = format!("stack from Level 1 through Level 3 ({STACK_GOES_BELOW})");
+        sp.mep.runs.push(waste);
+        let mut vent = run("V", "Level 3", vec![[20_712.0, 700.0]], 2.0, Some(10.0));
+        vent.height_source = "stack through the storey".into();
+        sp.mep.runs.push(vent);
+        let mut fixtures = Vec::new();
+        for (k, level) in ["Level 1", "Level 2", "Level 3"].iter().enumerate() {
+            let x = 10_000.0 * k as f64;
+            let mut drain = run("SAN", level, vec![[x + 400.0, 700.0], [x + 700.0, 700.0]], 3.0, None);
+            drain.bottoms_ft = vec![if k == 0 { -1.5 } else { -0.8 }];
+            sp.mep.runs.push(drain);
+            let (lines, _) = fixture_lines("WATER CLOSET");
+            fixtures.push(LegFixture {
+                level: (*level).into(),
+                at: [x + 760.0, 730.0],
+                what: "WATER CLOSET".into(),
+                words: "WATER CLOSET".into(),
+                lines,
+                sizes: BTreeMap::new(),
+            });
+        }
+        (sp, fixtures)
+    }
+
+    /// The vent arms joining a vent stack, by storey.
+    fn vent_branches(sp: &BuildingSpec) -> BTreeMap<String, usize> {
+        let mut m = BTreeMap::new();
+        for r in sp.mep.runs.iter().filter(|r| r.system == "V" && r.points.len() == 2 && r.height_source.contains("to its V riser")) {
+            *m.entry(r.level.clone()).or_default() += 1;
+        }
+        m
+    }
+
+    #[test]
+    fn a_vent_stack_runs_down_through_the_storeys_it_vents_from_its_drain_to_the_roof_and_takes_each_floors_vent() {
+        let same = |a: &str, b: &str| a == b;
+        // Before: the vent stack stands on the top storey's floor only, so the lower storeys'
+        // water closets have no vent stack to join (vented only through the waste stack).
+        let (mut before, fixtures) = vent_stack_building();
+        fixture_legs(&mut before, &fixtures, &[], &same);
+        assert_eq!(vent_branches(&before).len(), 1, "{:?}", vent_branches(&before));
+
+        let (mut sp, fixtures) = vent_stack_building();
+        let out = vent_stacks(&mut sp, &same);
+        assert_eq!(
+            (out["carried_down"].as_u64(), out["base_on_drainage_stack"].as_u64(), out["through_roof"].as_u64()),
+            (Some(1), Some(1), Some(1)),
+            "{out}"
+        );
+        let stacks: Vec<&MepRun> = sp.mep.runs.iter().filter(|r| r.system == "V" && r.points.len() == 1).collect();
+        assert_eq!(stacks.len(), 1);
+        let v = stacks[0];
+        // One stack from its connection into the waste stack under the lowest slab (the rule's
+        // invert) up through the roof (6 in over it).
+        // It stays filed under the storey whose plan draws it, at its place there.
+        assert_eq!(v.level, "Level 3");
+        assert_eq!(v.points, vec![[20_712.0, 700.0]]);
+        assert!((v.bottoms_ft[0] + 21.5).abs() < 1e-9, "{:?}", v.bottoms_ft);
+        assert!((v.top_ft.unwrap_or(0.0) - 12.5).abs() < 1e-9, "{:?}", v.top_ft);
+        assert!(v.height_source.contains(VENT_BASE) && v.height_source.contains("through the roof"), "{}", v.height_source);
+        // The drawn stack keeps its design base and top beside the built ones.
+        let keys: Vec<&str> = v.corrections.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, vec!["bottom", "top"]);
+        assert!(v.corrections[0].design.contains("20.00 ft") && v.corrections[1].design.contains("30.00 ft"), "{:?}", v.corrections);
+        // The level arm from its base into the waste stack, inferred.
+        let base: Vec<&MepRun> = sp.mep.runs.iter().filter(|r| r.height_source.starts_with(VENT_BASE_ARM)).collect();
+        assert_eq!(base.len(), 1);
+        assert_eq!(base[0].points, vec![[712.0, 700.0], [700.0, 700.0]]);
+        assert_eq!(base[0].made, cadaddy_walk3d::Made::Inferred);
+        // Each storey's water closet vent joins it on its own storey.
+        fixture_legs(&mut sp, &fixtures, &[], &same);
+        assert_eq!(vent_branches(&sp), BTreeMap::from([("Level 1".to_string(), 1), ("Level 2".to_string(), 1), ("Level 3".to_string(), 1)]));
+        let bases = vent_stack_bases(&mut sp, &same);
+        assert_eq!(bases["open_ends"], 0, "{bases}");
+        assert_eq!(bases["branches_by_storey"], json!({"Level 1": 1, "Level 2": 1, "Level 3": 1}));
+        // A rerun changes nothing.
+        let n = sp.mep.runs.len();
+        let again = vent_stacks(&mut sp, &same);
+        assert_eq!(
+            (again["carried_down"].as_u64(), again["through_roof"].as_u64(), again["base_arms"].as_u64()),
+            (Some(0), Some(0), Some(0)),
+            "{again}"
+        );
+        assert_eq!(sp.mep.runs.len(), n);
+    }
+
+    #[test]
+    fn a_vent_stack_drawn_on_every_floor_never_stands_open_on_the_slab() {
+        let same = |a: &str, b: &str| a == b;
+        let (mut sp, _) = vent_stack_building();
+        // The vent stack drawn on each floor's plan: one riser from the lowest floor.
+        sp.mep.runs.retain(|r| r.system != "V");
+        for k in 0..3 {
+            sp.mep.runs.push(run("V", &format!("Level {}", k + 1), vec![[10_000.0 * k as f64 + 712.0, 700.0]], 2.0, Some(10.0)));
+        }
+        continuous_risers(&mut sp);
+        let v = sp.mep.runs.iter().find(|r| r.system == "V").map(|r| r.bottoms_ft.clone());
+        assert_eq!(v, Some(vec![0.0]), "before: on the slab");
+        vent_stacks(&mut sp, &same);
+        let v: Vec<&MepRun> = sp.mep.runs.iter().filter(|r| r.system == "V" && r.points.len() == 1).collect();
+        assert_eq!(v.len(), 1);
+        assert!(v[0].bottoms_ft[0] < 0.0 && v[0].height_source.contains(VENT_BASE), "{:?} {}", v[0].bottoms_ft, v[0].height_source);
+    }
+
+    #[test]
+    fn a_vent_stack_with_no_drain_at_its_foot_starts_at_its_lowest_branch_and_one_with_none_is_an_open_end() {
+        let same = |a: &str, b: &str| a == b;
+        let mut sp = spec();
+        for name in ["SAN", "V", "CW", "HW"] {
+            sp.mep.systems.push(
+                serde_json::from_value(json!({"name": name, "kind": "pipe", "layer": name, "size_in": [1.0, 0.0], "bottom_ft": 0.0}))
+                    .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        // A vent stack on the two lower floors, a lavatory beside it on each; another far off with
+        // nothing near it.
+        sp.mep.runs.push(run("V", "Level 1", vec![[700.0, 700.0]], 2.0, Some(10.0)));
+        sp.mep.runs.push(run("V", "Level 2", vec![[10_700.0, 700.0]], 2.0, Some(10.0)));
+        sp.mep.runs.push(run("V", "Level 1", vec![[3000.0, 3000.0]], 2.0, Some(10.0)));
+        continuous_risers(&mut sp);
+        let out = vent_stacks(&mut sp, &same);
+        assert_eq!(out["base_at_branch_pending"], 2, "{out}");
+        let fixtures: Vec<LegFixture> = ["Level 1", "Level 2"]
+            .iter()
+            .enumerate()
+            .map(|(k, level)| LegFixture {
+                level: (*level).into(),
+                at: [10_000.0 * k as f64 + 740.0, 720.0],
+                what: "LAVATORY".into(),
+                words: "LAVATORY".into(),
+                lines: vec!["V".into()],
+                sizes: BTreeMap::new(),
+            })
+            .collect();
+        fixture_legs(&mut sp, &fixtures, &[], &same);
+        let bases = vent_stack_bases(&mut sp, &same);
+        assert_eq!((bases["base_at_branch"].as_u64(), bases["open_ends"].as_u64()), (Some(1), Some(1)), "{bases}");
+        assert_eq!(bases["open_listed"].as_array().map(Vec::len), Some(1));
+        // It starts at the lavatory vent joining it on the lowest floor (its trap's height).
+        let near = sp.mep.runs.iter().find(|r| r.system == "V" && r.points == vec![[700.0, 700.0]] && r.top_ft.is_some());
+        let lo = near.map(|r| r.bottoms_ft[0]).unwrap_or(f64::NAN);
+        assert!(lo > 1.0 && lo < 2.0, "{lo}");
+        assert!(near.is_some_and(|r| r.corrections.iter().any(|c| c.key == "bottom")));
     }
 }
