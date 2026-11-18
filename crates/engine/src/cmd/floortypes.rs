@@ -144,12 +144,15 @@ fn thicknesses(u: &str) -> Vec<f64> {
         }
         if let Some(v) = token_inches(t) {
             // A whole number then a fraction: one value (`1 1/2"`).
-            if !t.contains('/') && !t.contains('-') && next.contains('/') && !next.contains('-') {
-                if let Some(f) = token_inches(next).filter(|f| *f < 1.0) {
-                    out.push(v + f);
-                    i += 2;
-                    continue;
-                }
+            if !t.contains('/')
+                && !t.contains('-')
+                && next.contains('/')
+                && !next.contains('-')
+                && let Some(f) = token_inches(next).filter(|f| *f < 1.0)
+            {
+                out.push(v + f);
+                i += 2;
+                continue;
             }
             out.push(v);
         }
@@ -422,7 +425,7 @@ fn read_lines(lines: &[Line], sheet: &str, w: &Words) -> Read {
             let run_on = match callouts.last() {
                 // Lines of one callout are at most 1.8 text heights apart (when every callout is
                 // one line, the pitch is the callouts').
-                Some(c) => gap <= (1.12 * pitch).min(1.8 * l.h) && (goes_on || !(starts_with_size && !callout_layers(c, w).is_empty())),
+                Some(c) => gap <= (1.12 * pitch).min(1.8 * l.h) && (goes_on || !starts_with_size || callout_layers(c, w).is_empty()),
                 None => false,
             };
             match callouts.last_mut() {
