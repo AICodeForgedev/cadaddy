@@ -7,7 +7,10 @@
 //!   boards' depth is kept on it (`boards_in`) for the rings through it.
 //! - **Each device or light hung from it** (its top at the ceiling as it was built, or its
 //!   mounting the ceiling) is set with its top flush with the finished face; its height kept
-//!   beside as `design:mount_height`.
+//!   beside as `design:mount_height`. One whose height another element sets (a fan's connection
+//!   at its housing over the ceiling: trade practice `E-CEILING-HUNG`) keeps that height.
+//! - **A ceiling's own boards** are the parts of the sheets that hang on it: a sheet bought for
+//!   one ceiling has its offcuts hung on the next ceilings of its layer, each at its own height.
 //! - **Its outlet box follows**: the ring goes up through the boards (as deep as they are), its
 //!   face flush with the finished face; the box sits on the boards over it; the raceway's drop is
 //!   laid again to it (the box follow of Q6725).
@@ -33,6 +36,8 @@ use crate::Session;
 
 /// The rule every change here cites.
 pub(crate) const RULE: &str = "one finished ceiling per ceiling: the underside of its last board layer as laid; the ceiling, every device and light hung from it (top flush) and their boxes (the ring through the boards, its face flush) take that height and follow it (Q6806)";
+/// The trade practice that says which devices hang from a ceiling (rules data: `tradepractice.json`).
+pub(crate) const HUNG_RULE: &str = "E-CEILING-HUNG";
 /// The property a ceiling keeps its boards' depth in (inches).
 pub(crate) const BOARDS_KEY: &str = "boards_in";
 /// Most elements looked at, ceilings settled, devices set.
@@ -62,8 +67,8 @@ pub(crate) fn boards_in(e: &Entity) -> Option<f64> {
     p.value.as_f64().or_else(|| p.text().trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v < 12.0)
 }
 
-/// A board sheet laid on a ceiling: the ceiling, its layer (1 next to the framing), its underside
-/// and top, its plan area.
+/// One part of a board sheet laid on a ceiling: the ceiling it hangs on, its layer (1 next to the
+/// framing), its underside and top, its plan area.
 #[derive(Clone, Copy, Debug)]
 struct Sheet {
     host: Handle,
@@ -80,34 +85,130 @@ impl Sheet {
     fn covers(&self, p: cadaddy_geom::Vec2) -> bool {
         p.x >= self.min[0] && p.x <= self.max[0] && p.y >= self.min[1] && p.y <= self.max[1]
     }
+
+    fn center(&self) -> cadaddy_geom::Vec2 {
+        cadaddy_geom::Vec2::new((self.min[0] + self.max[0]) * 0.5, (self.min[1] + self.max[1]) * 0.5)
+    }
 }
 
-fn sheet_of(e: &Entity) -> Option<Sheet> {
+/// The parts of a board sheet laid on ceilings, each with the ceiling the sheet is laid for (its
+/// `host`). One sheet bought is one piece, and its offcuts are hung on the next ceilings of its
+/// layer (Q6778): each part is one plate of its body, at its own height.
+fn sheet_of(e: &Entity) -> Vec<Sheet> {
     if super::bimlook::made_tag(e, "part") != Some("atom:sheet") {
-        return None;
+        return Vec::new();
     }
-    let EntityKind::Mesh(m) = &e.kind else { return None };
+    let EntityKind::Mesh(m) = &e.kind else { return Vec::new() };
     let ps = props::read(&e.common.xdata);
     if !ps.get("face").map(Prop::text).is_some_and(|f| f.trim().eq_ignore_ascii_case("ceiling")) {
-        return None;
+        return Vec::new();
     }
-    let host = ps.get("host").and_then(|p| Handle::parse_hex(p.text().trim()))?;
+    let Some(host) = ps.get("host").and_then(|p| Handle::parse_hex(p.text().trim())) else { return Vec::new() };
     let layer = ps.get("layer").map(Prop::text).and_then(|t| t.trim().parse::<u32>().ok()).unwrap_or(1).min(64);
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for v in m.vertices.iter().take(100_000) {
-        if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+    let n = m.vertices.len().min(100_000);
+    // The plates: the vertices the faces join (a part's faces use only its own vertices).
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        let mut hops = 0;
+        while let Some(&p) = parent.get(i) {
+            if p == i || hops > 100_000 {
+                break;
+            }
+            if let Some(gp) = parent.get(p).copied()
+                && let Some(x) = parent.get_mut(i)
+            {
+                *x = gp;
+            }
+            i = p;
+            hops += 1;
+        }
+        i
+    }
+    for f in m.faces.iter().take(400_000) {
+        let mut vs = f.v.iter().filter_map(|v| usize::try_from(*v).ok()).filter(|v| *v < n);
+        let Some(a) = vs.next() else { continue };
+        for b in vs.take(64) {
+            let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+            if ra != rb
+                && let Some(x) = parent.get_mut(rb)
+            {
+                *x = ra;
+            }
+        }
+    }
+    let mut parts: BTreeMap<usize, Sheet> = BTreeMap::new();
+    for (i, v) in m.vertices.iter().take(n).enumerate() {
+        if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) || parts.len() >= 1_024 {
             continue;
         }
-        lo = lo.min(v.z);
-        hi = hi.max(v.z);
-        x0 = x0.min(v.x);
-        y0 = y0.min(v.y);
-        x1 = x1.max(v.x);
-        y1 = y1.max(v.y);
+        let r = root(&mut parent, i);
+        let s = parts.entry(r).or_insert(Sheet {
+            host,
+            layer,
+            lo: f64::INFINITY,
+            hi: f64::NEG_INFINITY,
+            area: 0.0,
+            min: [f64::INFINITY; 2],
+            max: [f64::NEG_INFINITY; 2],
+        });
+        s.lo = s.lo.min(v.z);
+        s.hi = s.hi.max(v.z);
+        s.min = [s.min[0].min(v.x), s.min[1].min(v.y)];
+        s.max = [s.max[0].max(v.x), s.max[1].max(v.y)];
     }
-    let area = ((x1 - x0) * (y1 - y0)).max(0.0);
-    (lo.is_finite() && hi >= lo && area.is_finite()).then_some(Sheet { host, layer, lo, hi, area, min: [x0, y0], max: [x1, y1] })
+    parts
+        .into_values()
+        .filter_map(|mut s| {
+            s.area = ((s.max[0] - s.min[0]) * (s.max[1] - s.min[1])).max(0.0);
+            (s.lo.is_finite() && s.hi >= s.lo && s.area.is_finite() && s.area > 0.0).then_some(s)
+        })
+        .collect()
+}
+
+/// The built ceilings (not their grids) by level, to find the one a board part hangs on.
+struct Ceilings {
+    built: Vec<super::propfill::BuiltCeiling>,
+    /// Their indices by level (upper case); the ones of no level under "".
+    by_level: HashMap<String, Vec<usize>>,
+}
+
+impl Ceilings {
+    fn of(d: &Drawing) -> Ceilings {
+        let built: Vec<super::propfill::BuiltCeiling> =
+            super::propfill::built_ceilings(d).into_iter().filter(|c| !c.is_grid()).take(MAX_CEILINGS).collect();
+        let mut by_level: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, c) in built.iter().enumerate() {
+            by_level.entry(c.level().unwrap_or_default().trim().to_ascii_uppercase()).or_default().push(i);
+        }
+        Ceilings { built, by_level }
+    }
+
+    /// The ceiling a part of a sheet laid for `host` on `level` hangs on: `host` where it is over
+    /// the part, else the built ceiling over the part whose underside is nearest it (an offcut hung
+    /// on the next ceiling of its layer, a zone's own ceiling); none where no ceiling is over it.
+    fn own(&self, level: Option<&str>, s: &Sheet) -> Option<Handle> {
+        let p = s.center();
+        let key = level.unwrap_or_default().trim().to_ascii_uppercase();
+        let over = self
+            .by_level
+            .get(&key)
+            .into_iter()
+            .chain(self.by_level.get("").filter(|_| !key.is_empty()))
+            .flatten()
+            .filter_map(|i| self.built.get(*i))
+            .filter(|c| c.covers_at(p));
+        let mut best: Option<(f64, Handle)> = None;
+        for c in over.take(1_000) {
+            if c.handle() == s.host {
+                return Some(s.host);
+            }
+            let off = (c.z_and_area().0 - s.lo).abs();
+            if best.is_none_or(|(b, _)| off < b) {
+                best = Some((off, c.handle()));
+            }
+        }
+        best.map(|b| b.1)
+    }
 }
 
 /// The usual value of `vals` (value, weight), to `step`: the group of values within a step of one
@@ -147,21 +248,33 @@ fn face_of(sheets: &[Sheet], k: f64) -> Option<(f64, f64)> {
     (top > face).then_some((face, top))
 }
 
-/// The ceiling sheets of the model, by the ceiling they are laid on (`only`: those ceilings).
+/// The ceiling sheets' parts of the model, by the ceiling each hangs on (`only`: those ceilings).
+/// A ceiling's face is taken from its own boards only, never from a part of a sheet bought for it
+/// that is hung on another ceiling.
 fn sheets_by_ceiling(d: &Drawing, only: Option<&BTreeSet<Handle>>) -> BTreeMap<Handle, Vec<Sheet>> {
     let mut out: BTreeMap<Handle, Vec<Sheet>> = BTreeMap::new();
+    let mut ceilings: Option<Ceilings> = None;
     for e in d.model.iter().take(MAX_ELEMENTS) {
         if !super::tradeatoms::is_trade_piece(e) {
             continue;
         }
-        let Some(s) = sheet_of(e) else { continue };
-        if only.is_some_and(|o| !o.contains(&s.host)) {
+        let parts = sheet_of(e);
+        if parts.is_empty() {
             continue;
         }
-        if out.len() >= MAX_CEILINGS && !out.contains_key(&s.host) {
-            continue;
+        let cs = ceilings.get_or_insert_with(|| Ceilings::of(d));
+        let level = super::bspec::made_level(e);
+        for mut s in parts {
+            let Some(host) = cs.own(level.as_deref(), &s) else { continue };
+            s.host = host;
+            if only.is_some_and(|o| !o.contains(&s.host)) {
+                continue;
+            }
+            if out.len() >= MAX_CEILINGS && !out.contains_key(&s.host) {
+                continue;
+            }
+            out.entry(s.host).or_default().push(s);
         }
-        out.entry(s.host).or_default().push(s);
     }
     out
 }
@@ -285,6 +398,25 @@ fn ceiling_mounted(ps: &Props) -> bool {
     says("mounting") || says("mount_height_from")
 }
 
+/// The height sources (`mount_height_from`) that set a device at another element: it keeps that
+/// element's height and is never hung from the ceiling ([`HUNG_RULE`]'s `placed_from`).
+fn placed_from() -> Vec<String> {
+    super::provenance::rule_data(HUNG_RULE)["placed_from"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .take(64)
+        .collect()
+}
+
+/// Whether a device's height is set by another element it is placed at (`placed`: those sources).
+fn placed_elsewhere(ps: &Props, placed: &[String]) -> bool {
+    ps.get("mount_height_from").map(Prop::text).is_some_and(|t| placed.iter().any(|p| p.eq_ignore_ascii_case(t.trim())))
+}
+
 /// Whether a device stands on a wall (its host wall, its wall mounting).
 fn on_wall(ps: &Props) -> bool {
     ps.get("host_wall").is_some_and(Prop::has_value) || ps.get("mounting").map(Prop::text).is_some_and(|t| t.to_ascii_lowercase().contains("wall"))
@@ -300,6 +432,7 @@ fn lift_devices(d: &mut Drawing, sp: &BuildingSpec, set: &[SetCeiling], skip: &H
     let k = upf / 12.0;
     let index: HashMap<Handle, usize> = set.iter().enumerate().map(|(i, c)| (c.handle, i)).collect();
     let built = super::propfill::built_ceilings(d);
+    let placed = placed_from();
     let mut todo: Vec<(Handle, f64, usize, f64, f64)> = Vec::new();
     for e in d.model.iter().take(MAX_ELEMENTS) {
         if todo.len() >= MAX_DEVICES {
@@ -319,7 +452,9 @@ fn lift_devices(d: &mut Drawing, sp: &BuildingSpec, set: &[SetCeiling], skip: &H
         let Some(i) = over.and_then(|c| index.get(&c.handle()).copied()) else { continue };
         let Some(c) = set.get(i) else { continue };
         let ps = props::read(&e.common.xdata);
-        if on_wall(&ps) {
+        // On a wall, or set at its equipment (a fan's connection at its housing over the ceiling):
+        // its height is not the ceiling's.
+        if on_wall(&ps) || placed_elsewhere(&ps, &placed) {
             continue;
         }
         let face = c.face_at(p);
@@ -494,13 +629,19 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
     let mut boards_moved: BTreeSet<Handle> = BTreeSet::new();
     let mut ceilings_moved: BTreeMap<Handle, f64> = BTreeMap::new();
     let mut was: HashMap<Handle, f64> = HashMap::new();
+    let mut ceilings: Option<Ceilings> = None;
     for h in modified.iter().take(MAX_ELEMENTS) {
         let (Some(a), Some(b)) = (before.model.get(*h), d.model.get(*h)) else { continue };
         if super::tradeatoms::is_trade_piece(b) {
-            if let (Some(sa), Some(sb)) = (sheet_of(a), sheet_of(b))
-                && ((sa.lo - sb.lo).abs() > slack || (sa.hi - sb.hi).abs() > slack)
-            {
-                boards_moved.insert(sb.host);
+            let (pa, pb) = (sheet_of(a), sheet_of(b));
+            // The ceilings its moved parts hang on.
+            for (sa, sb) in pa.iter().zip(pb.iter()) {
+                if (sa.lo - sb.lo).abs() > slack || (sa.hi - sb.hi).abs() > slack {
+                    let cs = ceilings.get_or_insert_with(|| Ceilings::of(&d));
+                    if let Some(h) = cs.own(super::bspec::made_level(b).as_deref(), sb) {
+                        boards_moved.insert(h);
+                    }
+                }
             }
             continue;
         }
@@ -588,5 +729,21 @@ mod tests {
         let (face, top) = face_of(&sheets, 1.0).unwrap();
         assert!((face - 99.375).abs() < 1e-9 && (top - 100.625).abs() < 1e-9);
         assert_eq!(face_of(&[], 1.0), None);
+    }
+
+    #[test]
+    fn a_device_set_at_its_equipment_keeps_its_height() {
+        let placed = placed_from();
+        assert!(placed.iter().any(|p| p == "equipment"), "the rule data names the equipment: {placed:?}");
+        assert!(!placed.iter().any(|p| p == "ceiling"), "a ceiling height is the ceiling's: {placed:?}");
+        let with = |from: &str| {
+            let mut ps = Props::default();
+            ps.set("mounting", Prop::new("ceiling", Source::computed()));
+            ps.set("mount_height_from", Prop::new(from, Source::computed()));
+            ps
+        };
+        assert!(placed_elsewhere(&with("equipment"), &placed));
+        assert!(!placed_elsewhere(&with("ceiling"), &placed));
+        assert!(ceiling_mounted(&with("equipment")), "its mounting alone says ceiling");
     }
 }

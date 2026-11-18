@@ -594,6 +594,13 @@
       "clear_in": 1.0
     },
     {
+      "id": "E-CEILING-HUNG",
+      "trade": "electrical",
+      "fills": "which devices and lights hang from a ceiling, so are set flush with its finished face (the underside of its last board layer as laid) and follow it, and which keep the height another element gives them (placed_from: the height sources, a device's mount_height_from, that set it at another element: at its equipment's housing, on a site pole, on the floor, in a hoistway)",
+      "basis": "trade practice: a device or light hung from a ceiling is installed with its face or trim flush with the finished ceiling (NEC 314.20: a box in the ceiling finish is flush with it or set back no more than 1/4 in); a device set at a piece of equipment (a ceiling fan's or an above-ceiling unit's connection at its housing in the plenum, NEC 314.29) stays at that equipment and is never pulled down to the board face",
+      "placed_from": ["equipment", "site_work", "floor", "hoistway"]
+    },
+    {
       "id": "A-DOOR-AT-SCHEDULE-TAG",
       "trade": "architectural",
       "fills": "a door the door schedule lists and a plan tags where the plan draws no opening (a counter shutter over a counter top, an overhead coiling or sliding door drawn as a dashed line, a door left out of a wall drawn through): the door built at its tag, cut into the wall that holds it there (else set on the nearest line drawn there, a counter's edge or the shutter's line), at the schedule's size, its sill and head and how it opens from the schedule's words, else from its size (numbers: reach_ft, how far from its tag a door's wall or line may be; connect_reach_ft, a door built this close to a tag is that tag's; passage_min_height_in, the lowest a door people walk through is (IBC 1010.1.1: door openings 80 in clear high): a scheduled door lower than that is an opening over a counter or sill; counter_sill_in, the counter top such an opening closes onto when the schedule gives no sill; max_leaf_in, the widest one swinging leaf is (IBC 1010.1.1: 48 in), a wider door is a pair, or a coiling shutter over a counter; default_width_in, a door row with no width; operation_words, the words of a door's type or frame that say how it opens; counter_words, the words that put it over a counter)",
