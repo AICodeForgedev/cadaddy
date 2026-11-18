@@ -197,3 +197,35 @@ fn hostile_door_rooms_never_panic() {
     let _ = s.execute("rooms.graph", &json!({"set": "yes"}));
     let _: Value = s.execute("rooms.graph", &json!({"set": false})).unwrap_or(Value::Null);
 }
+
+/// Q6783: the base round each room is its wall faces less every door in them, a door between two
+/// rooms in both, on a storey built one by one and on the storey stacked over it alike. The guest
+/// rooms' entry doors are drawn open square to their wall (as a typical unit's plan draws them):
+/// their element's box is 1 1/2' into the room, and the rooms are traced through the open doorway
+/// round the swing (the corridor's outline takes in each swing's quarter circle, the guest room's
+/// leaves it out). No base runs round a swing or across a doorway.
+#[test]
+fn the_base_round_a_room_is_its_faces_less_its_doors() {
+    let _g = serial();
+    let mut s = job();
+    let counted = s.execute("bim.count", &json!({"kind": "base", "group_by": "room"})).expect("count");
+    let base_of = |number: &str| -> f64 {
+        counted["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["room"].as_str().is_some_and(|l| l.ends_with(&format!(" {number}"))))
+            .filter_map(|r| r["length_ft"].as_f64())
+            .sum()
+    };
+    // The faces (feet): each guest room 19.5' x 13.5' with its 3' entry door; the corridor
+    // 39.5' x 5.5' with the two entry doors and the 3' outside door.
+    let guest = 2.0 * (19.5 + 13.5) - 3.0;
+    let corridor = 2.0 * (39.5 + 5.5) - 9.0;
+    for (level, n) in [("L1", 200u32), ("L2", 300)] {
+        for (number, want) in [(n, corridor), (n + 1, guest), (n + 2, guest)] {
+            let got = base_of(&number.to_string());
+            assert!((got - want).abs() <= 0.01 * want, "{level} room {number}: base {got:.2} ft, its faces less its doors {want:.2} ft: {counted:#}");
+        }
+    }
+}

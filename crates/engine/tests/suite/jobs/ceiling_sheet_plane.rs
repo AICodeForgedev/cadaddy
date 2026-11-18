@@ -225,5 +225,7 @@ fn an_area_the_rcp_draws_twice_is_boarded_once() {
         {"level": "1", "room": "102", "outline": bath, "height_ft": 9, "ceiling_type": "C1"}
     ]});
     let s = room(Some(9.0), Some(rcp));
-    check(&s, W * D / 144.0, "the bath drawn inside the room's area");
+    // The areas give the rooms their height and type; the ceilings are the rooms' own (Q6805),
+    // so the board covers what it covers with no RCP: the rooms, less the partition.
+    check(&s, ceiling_sf(), "the bath drawn inside the room's area");
 }

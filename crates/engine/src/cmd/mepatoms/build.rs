@@ -93,6 +93,8 @@ struct Gear {
     handle: Handle,
     level: String,
     tag: String,
+    /// Its kind (`panel`, `condensing unit`): distribution gear takes no whip (Q6748).
+    kind: String,
     plan: Bounds2,
     /// Its can's height, feet (a conductor's makeup down it to the breaker).
     height_ft: Option<f64>,
@@ -1423,6 +1425,10 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 handle: e.handle,
                 level: super::super::bspec::made_level(e).unwrap_or_default(),
                 tag: super::super::bimlook::made_tag(e, "tag").unwrap_or_default().to_string(),
+                kind: super::super::bimlook::made_tag(e, "part")
+                    .and_then(|p| p.split_once(':'))
+                    .map(|(_, k)| k.replace('_', " "))
+                    .unwrap_or_default(),
                 plan: Bounds2::from_points([b.min, b.max]),
                 height_ft,
                 z,
@@ -2533,6 +2539,53 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(bi, _, _)| bi)
     };
+    // -- The raceway by where it runs and each equipment's whip (Q6748). --
+    let place_rl = &rl.place;
+    let places = super::super::conduitroute::Methods::stored(d).places;
+    let wh = super::place::Where::of(d, sp, upf);
+    let in_room = |level: &str, p: Vec2| !rooms.at(level, p).is_empty();
+    let outdoor = super::place::pick(&places.outdoor, &places.outdoor_source, &place_rl.outdoor_raceway, &place_rl.outdoor_source, rl);
+    let whip_dry = super::place::pick(&places.whip_dry, &places.whip_source, &place_rl.whip.dry, &place_rl.whip.source, rl);
+    let whip_wet = super::place::pick(&places.whip_wet, &places.whip_source, &place_rl.whip.wet, &place_rl.whip.source, rl);
+    let whip_max = places.whip_max_ft.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(place_rl.whip.max_ft).max(0.0);
+    let whip_len = place_rl.whip.length_ft.max(0.0).min(whip_max);
+    let whip_len_src = if places.whip_max_ft.is_some() { places.whip_max_source.clone() } else { place_rl.whip.length_source.clone() };
+    // A raceway a run names that stays as named outdoors.
+    let outdoor_ok =
+        |name: &str| places.outdoor.iter().chain(&place_rl.outdoor_ok).any(|k| k == name) || outdoor.as_ref().is_some_and(|o| o.0 == name);
+    // Gear that distributes power (a panel, a switchboard, the source of a feeder): a run ending
+    // on it takes no whip; equipment a feeder ends at (a large unit) does.
+    let gear_words: Vec<String> = super::super::conduitroute::rules().gear.kinds.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let distribution = |g: &Gear| {
+        let k = g.kind.to_ascii_lowercase();
+        gear_words.iter().any(|w| k.contains(w.as_str()))
+            || sp.mep.panel_schedules.iter().any(|s| is_panel(&g.tag, &s.panel))
+            || sp.mep.feeders.iter().any(|f| f.from.trim().eq_ignore_ascii_case(g.tag.trim()))
+    };
+    // The devices that are a piece of equipment's connection (its disconnect, Q6624), by the
+    // equipment: where each stands (plan, middle height), and whether apart from its housing
+    // (the router's whip goes on from it to the housing; the run into it is rigid).
+    // One at the housing's face (within a foot) is at it: the run into it is the whip.
+    let mut serving: HashMap<Handle, Vec<(Handle, String, Vec3)>> = HashMap::new();
+    let mut served_apart: BTreeSet<Handle> = BTreeSet::new();
+    let mut serves_of: HashMap<Handle, Handle> = HashMap::new();
+    for (h, level, ps, _, plan, z0, z1) in &devices {
+        let Some(eq) = ps.get(super::super::equipdisc::SERVES_HANDLE).and_then(|p| Handle::parse_hex(p.text().trim())) else { continue };
+        let c = plan.center();
+        serving.entry(eq).or_default().push((*h, level.clone(), Vec3::new(c.x, c.y, (z0 + z1) / 2.0)));
+        serves_of.insert(*h, eq);
+        if gear.iter().find(|g| g.handle == eq).is_some_and(|g| !g.plan.expand(upf).contains(c)) {
+            served_apart.insert(*h);
+        }
+    }
+    let direct_devices: BTreeSet<Handle> = direct.iter().map(|x| x.device).collect();
+    // The equipment (its connection or itself) given its whip: one each; a circuit passing on
+    // through a connection to other loads is rigid on its way out.
+    let mut whipped: BTreeSet<Handle> = BTreeSet::new();
+    let (mut outdoor_pieces, mut outdoor_ft, mut whips_n, mut whip_ft) = (0usize, 0.0_f64, 0usize, 0.0_f64);
+    let mut outdoor_by: BTreeMap<String, f64> = BTreeMap::new();
+    let mut whip_by: BTreeMap<String, usize> = BTreeMap::new();
+    let mut place_joints = 0usize;
     for (key, (m, ps)) in &paths {
         // A run passing a box of its own circuit ends in it (and the next leaves it).
         // A run passing a box of its own circuit ends in it (and the next leaves it): one at its
@@ -2806,12 +2859,104 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             // A low-voltage pathway's end in no box (a stub into the ceiling space) takes a bushing.
             let lv_run = key.system == super::super::conduitroute::lv::LV_SYSTEM;
             let open = [lv_run && lands[0].is_none(), lv_run && lands[1].is_none()];
+            // Each stretch by where it runs, and each equipment end's whip (Q6748).
+            let stretches: Vec<super::place::Stretch> = if m.cable || m.buried || !rl.raceways.contains_key(&m.name) {
+                Vec::new()
+            } else {
+                let at = |p: Vec3| wh.at(&key.level, p, &in_room);
+                let mut st: Vec<super::place::Stretch> = super::place::by_place(&c.pts, &at)
+                    .into_iter()
+                    .map(|(pts, pl)| {
+                        let (name, source) = match (&outdoor, pl) {
+                            (Some(o), super::place::Place::Outdoors) if !outdoor_ok(&m.name) => o.clone(),
+                            _ => (m.name.clone(), m.source.clone()),
+                        };
+                        super::place::Stretch { pts, name, source, place: pl, whip: String::new(), at_device: false }
+                    })
+                    .collect();
+                // A branch circuit's end at a piece of equipment: its connection in its own
+                // compartment (not one the whip goes on from), or the equipment itself.
+                let whip_end = |end: usize| -> (String, Option<f64>) {
+                    // A low-voltage pathway takes none; a feeder only where it ends on equipment.
+                    if !m.devices.is_empty() {
+                        return (String::new(), None);
+                    }
+                    match lands.get(end) {
+                        Some(Some(Land::Device(dv) | Land::Gear(dv))) if whipped.contains(dv) => (String::new(), None),
+                        Some(Some(Land::Device(dv))) if m.feeder.is_none() && direct_devices.contains(dv) && !served_apart.contains(dv) => {
+                            let ps = devices.iter().find(|x| x.0 == *dv).map(|x| &x.2);
+                            let words = ps
+                                .map(|p| {
+                                    ["serves", "feeds", "kind", "type"].iter().filter_map(|k| p.get(k)).map(Prop::text).collect::<Vec<_>>().join(" ")
+                                })
+                                .unwrap_or_default();
+                            if place_rl.whip.none_for(&words) {
+                                return (String::new(), None);
+                            }
+                            let what = ps
+                                .and_then(|p| p.get("serves").or_else(|| p.get("feeds")).or_else(|| p.get("kind")))
+                                .map(|p| p.text().split_whitespace().next().unwrap_or_default().to_string())
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| dv.hex());
+                            (what, None)
+                        }
+                        Some(Some(Land::Gear(g))) => match gear
+                            .iter()
+                            .find(|x| x.handle == *g)
+                            .filter(|x| !distribution(x) && !place_rl.whip.none_for(&format!("{} {}", x.kind, x.tag)))
+                        {
+                            Some(x) => {
+                                let at = serving
+                                    .get(g)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|(_, l, _)| l.eq_ignore_ascii_case(&key.level))
+                                    .filter_map(|(_, _, q)| super::place::station_from_end(&c.pts, end, *q, routed_touch.max(upf / 2.0), upf))
+                                    .reduce(f64::min);
+                                (if x.tag.trim().is_empty() { g.hex() } else { x.tag.clone() }, at)
+                            }
+                            None => (String::new(), None),
+                        },
+                        _ => (String::new(), None),
+                    }
+                };
+                let mut ends = [whip_end(0), whip_end(1)];
+                // Both ends at one piece of equipment: one whip.
+                if let (Some(Some(Land::Device(a) | Land::Gear(a))), Some(Some(Land::Device(b) | Land::Gear(b)))) = (lands.first(), lands.get(1))
+                    && a == b
+                    && !ends[0].0.is_empty()
+                {
+                    ends[1] = (String::new(), None);
+                }
+                // The equipment and its connections at it: one whip among them.
+                for (e, (what, _)) in ends.iter().enumerate() {
+                    if let Some(Some(Land::Device(h) | Land::Gear(h))) = lands.get(e).filter(|_| !what.is_empty()) {
+                        whipped.insert(*h);
+                        whipped.extend(serves_of.get(h).copied());
+                        whipped.extend(serving.get(h).into_iter().flatten().filter(|x| !served_apart.contains(&x.0)).map(|x| x.0));
+                    }
+                }
+                if let (Some(dry), Some(wet)) = (&whip_dry, &whip_wet)
+                    && ends.iter().any(|e| !e.0.is_empty())
+                {
+                    let raceway = |pl: super::place::Place| if pl == super::place::Place::Outdoors { wet.clone() } else { dry.clone() };
+                    st = super::place::whips(st, &ends, upf, whip_len, whip_max, &raceway);
+                }
+                st
+            };
+            let plain = stretches.len() <= 1 && stretches.first().is_none_or(|s| s.name == m.name && s.whip.is_empty());
+            let mut stretch_of: Vec<usize> = Vec::new();
             let mut pieces: Pieces = if m.cable {
                 let Some(cr) = rl.cables.get(&m.name) else { continue };
                 cable_pieces(&c.pts, upf, &m.name, cr, &m.conductors, rl)
-            } else {
+            } else if plain {
                 let Some(rw) = rl.raceways.get(&m.name) else { continue };
                 raceway_pieces_ending(&c.pts, upf, size_in, &m.name, rw, large_conductors(&m.conductors, rl.bushing_min_awg), open, rl)
+            } else {
+                let (p, of) = super::place::lay(&stretches, upf, size_in, large_conductors(&m.conductors, rl.bushing_min_awg), open, rl);
+                stretch_of = of;
+                place_joints += stretches.windows(2).filter(|w| w.first().is_some_and(|s| !s.at_device)).count();
+                p
             };
             // Buried: no straps in the ground, the callout's steel elbows, and a transition where
             // it comes up into the raceway above the floor.
@@ -2867,7 +3012,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 .collect();
             // A buried run's steel elbows and risers are the callout's material, not the group's.
             let called = c.runs.first().and_then(|i| sp.mep.runs.get(*i)).map(|r| r.height_source.clone()).unwrap_or_default();
-            for mut a in pieces.atoms {
+            for (ai, mut a) in pieces.atoms.into_iter().enumerate() {
                 for x in &mut a.connects {
                     *x += base;
                 }
@@ -2878,7 +3023,39 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 if key.steel && !m.cable && a.ty != m.name {
                     actx.src = Source::from_doc(SourceKind::Print, &format!("{} ({called})", rl.steel_elbow_source));
                 }
+                // Its stretch's place and raceway, the reason with it (Q6748).
+                if let Some(st) = stretch_of.get(ai).and_then(|k| stretches.get(*k)) {
+                    let why = st.source.doc.clone().unwrap_or_default();
+                    if st.place == super::place::Place::Outdoors {
+                        a.extra.push(("location", "outdoors".into(), place_rl.roof_source.clone()));
+                        if a.kind == "conduit" && st.whip.is_empty() {
+                            outdoor_pieces += 1;
+                            outdoor_ft += a.length_ft;
+                            *outdoor_by.entry(st.name.clone()).or_default() += a.length_ft;
+                        }
+                    }
+                    if !st.whip.is_empty() {
+                        a.extra.push(("whip", st.whip.clone(), why.clone()));
+                        a.extra.push(("whip_length_basis", whip_len_src.clone(), whip_len_src.clone()));
+                        if a.kind == "conduit" {
+                            whip_ft += a.length_ft;
+                        }
+                    }
+                    if st.name != m.name {
+                        a.extra.push(("raceway_basis", why.clone(), why.clone()));
+                        // A raceway the documents named for the run is kept beside the one built.
+                        if m.source.kind == SourceKind::Print {
+                            a.extra.push(("design:type", m.name.clone(), m.source.doc.clone().unwrap_or_default()));
+                            a.extra.push(("correction:type", format!("{}: {why}", st.name), why.clone()));
+                        }
+                        actx.src = st.source.clone();
+                    }
+                }
                 atoms.push((a, actx));
+            }
+            for st in stretches.iter().filter(|s| !s.whip.is_empty() && !plain) {
+                whips_n += 1;
+                *whip_by.entry(st.name.clone()).or_default() += 1;
             }
             // Wires in a raceway with a circuit.
             if !m.cable && !m.circuit.is_empty() {
@@ -3592,6 +3769,21 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         "endsWithNoDrop": entry_gaps,
         "runsOverBendLimit": over_bends,
         "buriedTransitions": transitions,
+        // The raceway by where it runs (Q6748): outdoor sticks and their raceway, each
+        // equipment's flexible whip, the joints where the material changes.
+        "racewayByPlace": {
+            "outdoorSticks": outdoor_pieces,
+            "outdoorFt": (outdoor_ft * 10.0).round() / 10.0,
+            "outdoorFtByRaceway": outdoor_by.iter().map(|(k, v)| (k.clone(), json!((v * 10.0).round() / 10.0))).collect::<serde_json::Map<String, Value>>(),
+            "outdoorRaceway": outdoor.as_ref().map(|o| json!({"raceway": o.0, "source": o.1.doc})),
+            "whips": whips_n,
+            "whipsByRaceway": whip_by,
+            "whipFt": (whip_ft * 10.0).round() / 10.0,
+            "whipRaceways": json!({"dry": whip_dry.as_ref().map(|w| w.0.clone()), "wet": whip_wet.as_ref().map(|w| w.0.clone()), "source": whip_dry.as_ref().and_then(|w| w.1.doc.clone())}),
+            "whipLengthFt": whip_len,
+            "whipMaxFt": whip_max,
+            "joints": place_joints,
+        },
         "feederFloorJoints": floor_joints,
         "landingFt": (landing_ft * 10.0).round() / 10.0,
         "racewayLaidOnce": {"stretches": laid.stretches, "ft": (laid.removed / upf * 10.0).round() / 10.0, "tees": laid.tees, "source": rl.one_raceway_source},
