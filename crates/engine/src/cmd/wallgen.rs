@@ -2918,7 +2918,7 @@ const MAX_NOTE_TYPES: usize = 8;
 /// A wall type's total thickness by its legend, inches: its assembly's layers (cavity insulation
 /// shares the studs' place), else the type's thickness when the legend gives the type. None with
 /// no legend (a pair of lines gives the wall's thickness then).
-fn legend_thickness(t: &cadaddy_walk3d::WallType) -> Option<f64> {
+pub(crate) fn legend_thickness(t: &cadaddy_walk3d::WallType) -> Option<f64> {
     let a = t.assembly.as_ref()?;
     let sum: f64 = a.layers.iter().filter(|l| !l.in_cavity).map(|l| l.thickness_in).filter(|v| v.is_finite() && *v > 0.0).sum();
     let total = if sum > 0.0 { sum } else { t.thickness_in };

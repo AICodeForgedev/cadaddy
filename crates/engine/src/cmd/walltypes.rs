@@ -1065,28 +1065,41 @@ fn in_line(v: &(Vec2, Vec2, f64), w: &(Vec2, Vec2, f64), upf: f64) -> bool {
     gap <= RUN_GAP_FT * upf
 }
 
+/// A wall type tag read off a plan (Q6812): its mark, where its symbol stands and where its
+/// leader lands when it has one (both on the level's plan), and where it was read (the level's
+/// plan sheet, an enlarged plan registered onto it, a typical unit's plan).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WallTag {
+    pub mark: String,
+    pub at: Vec2,
+    pub tip: Option<Vec2>,
+    pub source: String,
+}
+
+/// How far (feet) past a wall's face a tag's leader may land and still point at it.
+const TIP_REACH_FT: f64 = 1.0;
+
 /// The wall marks a level's plan tags give: each tag that is a legend mark types the planned wall
-/// nearest it (within [`TAG_REACH_FT`]) and the walls carrying on its line (across door
-/// openings); a wall two tags reach takes the nearer tag's. `tags`: (mark, where); `walls`: the
-/// level's planned walls (centreline ends, thickness). The marks, and the tags no wall was near.
-pub(crate) fn plan_marks(
-    tags: &[(String, Vec2)],
-    walls: &[(Vec2, Vec2, f64)],
-    level: &str,
-    upf: f64,
-    source: &str,
-) -> (Vec<cadaddy_walk3d::WallMark>, usize) {
-    // Each wall's mark and how far its tag was.
-    let mut typed: Vec<Option<(String, f64)>> = vec![None; walls.len()];
+/// its leader lands on (within [`TIP_REACH_FT`] of its face), else the wall nearest the tag
+/// (within [`TAG_REACH_FT`]), and the walls carrying on its line (across door openings); a wall
+/// two tags reach takes the nearer tag's. `walls`: the level's planned walls (centreline ends,
+/// thickness). The marks (each with its tag's source), and the tags no wall was near.
+pub(crate) fn plan_marks(tags: &[WallTag], walls: &[(Vec2, Vec2, f64)], level: &str, upf: f64) -> (Vec<cadaddy_walk3d::WallMark>, usize) {
+    // Each wall's tag (index) and how far it was.
+    let mut typed: Vec<Option<(usize, f64)>> = vec![None; walls.len()];
     let mut lost = 0usize;
-    for (mark, p) in tags {
-        let Some((i, dist)) = walls
+    let nearest = |p: Vec2, reach: &dyn Fn(f64) -> f64| {
+        walls
             .iter()
             .enumerate()
-            .map(|(i, (a, b, _))| (i, seg_dist(*p, *a, *b)))
-            .filter(|(_, d)| *d <= TAG_REACH_FT * upf)
+            .map(|(i, (a, b, t))| (i, seg_dist(p, *a, *b), *t))
+            .filter(|(_, d, t)| d.is_finite() && *d <= reach(*t))
             .min_by(|x, y| x.1.total_cmp(&y.1))
-        else {
+            .map(|(i, d, _)| (i, d))
+    };
+    for (ti, tag) in tags.iter().enumerate() {
+        let by_tip = tag.tip.and_then(|p| nearest(p, &|t: f64| t / 2.0 + TIP_REACH_FT * upf));
+        let Some((i, dist)) = by_tip.or_else(|| nearest(tag.at, &|_| TAG_REACH_FT * upf)) else {
             lost += 1;
             continue;
         };
@@ -1108,7 +1121,7 @@ pub(crate) fn plan_marks(
             if let Some(slot) = typed.get_mut(j)
                 && slot.as_ref().is_none_or(|(_, d)| dist < *d)
             {
-                *slot = Some((mark.clone(), dist));
+                *slot = Some((ti, dist));
             }
         }
     }
@@ -1116,15 +1129,15 @@ pub(crate) fn plan_marks(
         .iter()
         .zip(typed)
         .filter_map(|((a, b, _), t)| {
-            let (mark, _) = t?;
+            let tag = tags.get(t?.0)?;
             Some(cadaddy_walk3d::WallMark {
                 level: level.to_string(),
                 a: [a.x, a.y],
                 b: [b.x, b.y],
-                wall_type: mark,
+                wall_type: tag.mark.clone(),
                 height_ft: None,
                 guess: None,
-                source: source.to_string(),
+                source: tag.source.clone(),
                 status: Some(cadaddy_walk3d::MarkStatus::Drawing),
                 height_source: String::new(),
             })
@@ -1136,52 +1149,304 @@ pub(crate) fn plan_marks(
 /// A drawn wall within this much (inches) of a tagged wall's thickness is of its thickness.
 const SAME_THICKNESS_IN: f64 = 0.5;
 
-/// The walls no tag typed, each given the type most tagged walls of its drawn thickness on its
-/// level carry: a guess that says why. `walls`: the level's planned walls; `tagged`: the level's
-/// marks from tags (on those walls).
-pub(crate) fn guess_marks(
+/// Most walls the outline test weighs on one level (each against every other).
+const MAX_OUTLINE_WALLS: usize = 5_000;
+
+/// Which of a level's planned walls lie on the building's outline (Q6812): straight out from
+/// either face (square to the wall, at a quarter, half and three quarters along) no other wall
+/// of the level is met at two of the three. An inside wall has walls past both faces.
+pub(crate) fn outline_walls(walls: &[(Vec2, Vec2, f64)]) -> Vec<bool> {
+    let n = walls.len().min(MAX_OUTLINE_WALLS);
+    // Whether the ray from `p` along `dir` crosses wall `j`'s centreline.
+    let hits = |p: Vec2, dir: Vec2, j: usize| {
+        let Some((a, b, _)) = walls.get(j) else { return false };
+        let e = *b - *a;
+        let den = dir.cross(e);
+        if den.abs() <= 1e-12 {
+            return false;
+        }
+        let t = (*a - p).cross(e) / den;
+        let u = (*a - p).cross(dir) / den;
+        t > 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&u)
+    };
+    walls
+        .iter()
+        .enumerate()
+        .map(|(i, (a, b, t))| {
+            let len = a.dist(*b);
+            if i >= n || !len.is_finite() || len <= 1e-9 {
+                return false;
+            }
+            let u = (*b - *a) * (1.0 / len);
+            [u.perp(), u.perp() * -1.0].into_iter().any(|dir| {
+                let clear = [0.25, 0.5, 0.75]
+                    .into_iter()
+                    .filter(|f| {
+                        let p = *a + (*b - *a) * *f + dir * (t / 2.0);
+                        !(0..n).any(|j| j != i && hits(p, dir, j))
+                    })
+                    .count();
+                clear >= 2
+            })
+        })
+        .collect()
+}
+
+/// Whether a legend's wall type is an exterior wall's: the legend says so (an exterior finish
+/// read, or its title).
+fn exterior_type(t: &WallType) -> bool {
+    t.assembly.as_ref().is_some_and(|a| a.external || a.description.to_ascii_uppercase().contains("EXTERIOR"))
+}
+
+/// The legend types whose use fits a wall (Q6812): an outline wall an exterior type, an inside
+/// wall any other. A legend with no exterior type says nothing of use: all its types fit.
+fn use_fits(types: &[WallType], outside: bool) -> Vec<&WallType> {
+    let legend: Vec<&WallType> = types.iter().filter(|t| super::wallgen::legend_thickness(t).is_some()).collect();
+    if !legend.iter().any(|t| exterior_type(t)) {
+        return legend;
+    }
+    legend.into_iter().filter(|t| exterior_type(t) == outside).collect()
+}
+
+/// What [`fill_marks`] did on a level: the walls given a type, and how many walls each way.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Filled {
+    pub marks: Vec<cadaddy_walk3d::WallMark>,
+    /// Typed like the tagged walls of their thickness and use.
+    pub by_tagged: usize,
+    /// Typed by the legend thickness their drawn line pair matches.
+    pub by_legend: usize,
+    /// No legend type within the match: the nearest one of their use.
+    pub by_nearest: usize,
+    /// Left untyped (no legend type of their use near their drawn thickness): the walls'
+    /// indices.
+    pub untyped: Vec<usize>,
+}
+
+/// The walls no tag typed (Q6812), each given a legend type, never a name made up from its
+/// thickness, in order: the type most tagged walls of its drawn thickness and its use (outline
+/// or inside) on its level carry; the legend type of its use whose total thickness matches its
+/// drawn line pair within `match_in` (several: the one its level's tags use most, else the
+/// legend's first, the others said); the nearest one of its use within `nearest_in`. Else it is
+/// left untyped and counted. Each is a guess that says why. `walls`: the level's planned walls;
+/// `outside`: which lie on the outline ([`outline_walls`]); `tagged`: the level's marks from tags;
+/// `types`: the legend's types.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_marks(
     walls: &[(Vec2, Vec2, f64)],
+    outside: &[bool],
     tagged: &[cadaddy_walk3d::WallMark],
+    types: &[WallType],
     level: &str,
     upf: f64,
     source: &str,
-) -> Vec<cadaddy_walk3d::WallMark> {
+    (match_in, nearest_in): (f64, f64),
+) -> Filled {
     let same = |w: &(Vec2, Vec2, f64), m: &cadaddy_walk3d::WallMark| {
         let tol = upf / 12.0;
         (w.0.dist(Vec2::new(m.a[0], m.a[1])) <= tol && w.1.dist(Vec2::new(m.b[0], m.b[1])) <= tol)
             || (w.0.dist(Vec2::new(m.b[0], m.b[1])) <= tol && w.1.dist(Vec2::new(m.a[0], m.a[1])) <= tol)
     };
-    // The tagged walls' drawn thickness (inches) and type.
-    let known: Vec<(f64, &str)> =
-        walls.iter().filter_map(|w| tagged.iter().find(|m| same(w, m)).map(|m| (w.2 / upf * 12.0, m.wall_type.as_str()))).collect();
-    if known.is_empty() {
-        return Vec::new();
-    }
-    walls
+    let on_outline = |i: usize| outside.get(i).copied().unwrap_or(false);
+    let side = |o: bool| if o { "outline" } else { "inside" };
+    // The tagged walls' drawn thickness (inches), use and type.
+    let known: Vec<(f64, bool, &str)> = walls
         .iter()
-        .filter(|w| !tagged.iter().any(|m| same(w, m)))
-        .filter_map(|w| {
-            let t = w.2 / upf * 12.0;
-            let mut count: BTreeMap<&str, usize> = BTreeMap::new();
-            for (k, name) in &known {
-                if (k - t).abs() <= SAME_THICKNESS_IN {
-                    *count.entry(name).or_default() += 1;
+        .enumerate()
+        .filter_map(|(i, w)| tagged.iter().find(|m| same(w, m)).map(|m| (w.2 / upf * 12.0, on_outline(i), m.wall_type.as_str())))
+        .collect();
+    // How often the level's tags use each type.
+    let mut used: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, _, n) in &known {
+        *used.entry(n.to_ascii_uppercase()).or_default() += 1;
+    }
+    let uses = |t: &WallType| used.get(&t.name.to_ascii_uppercase()).copied().unwrap_or(0);
+    let mut out = Filled::default();
+    for (i, w) in walls.iter().enumerate() {
+        if tagged.iter().any(|m| same(w, m)) {
+            continue;
+        }
+        let t = w.2 / upf * 12.0;
+        if !t.is_finite() {
+            out.untyped.push(i);
+            continue;
+        }
+        let o = on_outline(i);
+        let fits = use_fits(types, o);
+        let fits_named = |n: &str| fits.iter().any(|f| f.name.eq_ignore_ascii_case(n));
+        // The tagged walls of its thickness and use.
+        let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+        for (k, ko, name) in &known {
+            if (k - t).abs() <= SAME_THICKNESS_IN && *ko == o && (fits.is_empty() || fits_named(name)) {
+                *count.entry(name).or_default() += 1;
+            }
+        }
+        let from_tags = count.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)));
+        let thick = |x: &WallType| super::wallgen::legend_thickness(x).map_or(f64::INFINITY, |l| (l - t).abs());
+        let (name, why) = if let Some((name, n)) = from_tags {
+            out.by_tagged += 1;
+            (name.to_string(), format!("no tag: {n} tagged {} walls {} thick on its level are {name}", side(o), frac(t)))
+        } else {
+            let mut matching: Vec<&WallType> = fits.iter().copied().filter(|x| thick(x) <= match_in).collect();
+            // The one the level's tags use most (a stable sort keeps the legend's order).
+            matching.sort_by_key(|x| std::cmp::Reverse(uses(x)));
+            if let Some(first) = matching.first() {
+                out.by_legend += 1;
+                let others: Vec<&str> = matching.iter().skip(1).map(|x| x.name.as_str()).collect();
+                let lt = super::wallgen::legend_thickness(first).unwrap_or(t);
+                (
+                    first.name.clone(),
+                    format!(
+                        "no tag: its drawn {} matches type {}'s legend {} (within {}){}{}",
+                        frac(t),
+                        first.name,
+                        frac(lt),
+                        frac(match_in),
+                        if o { ", an outline wall" } else { "" },
+                        if others.is_empty() { String::new() } else { format!("; {} fit too", others.join(", ")) }
+                    ),
+                )
+            } else if let Some(near) = fits.iter().copied().filter(|x| thick(x) <= nearest_in).min_by(|a, b| thick(a).total_cmp(&thick(b))) {
+                out.by_nearest += 1;
+                let lt = super::wallgen::legend_thickness(near).unwrap_or(t);
+                (
+                    near.name.clone(),
+                    format!(
+                        "no tag, and no legend type of an {} wall within {} of its drawn {}: the nearest, {} ({})",
+                        side(o),
+                        frac(match_in),
+                        frac(t),
+                        near.name,
+                        frac(lt)
+                    ),
+                )
+            } else {
+                out.untyped.push(i);
+                continue;
+            }
+        };
+        out.marks.push(cadaddy_walk3d::WallMark {
+            level: level.to_string(),
+            a: [w.0.x, w.0.y],
+            b: [w.1.x, w.1.y],
+            wall_type: name,
+            height_ft: None,
+            guess: Some(why),
+            source: format!("{source} (no tag)"),
+            status: Some(cadaddy_walk3d::MarkStatus::Guess),
+            height_source: String::new(),
+        });
+    }
+    out
+}
+
+/// Most lines one leader is followed along.
+const MAX_LEADER_LINES: usize = 6;
+
+/// The lines a plan's tags' leaders may be drawn with (not wall faces), kept by their ends for
+/// finding the leader of a tag (Q6812).
+pub(crate) struct Leaders {
+    segs: Vec<(Vec2, Vec2)>,
+    cell: f64,
+    by_cell: std::collections::HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl Leaders {
+    /// The straight lines of `d` (lines, open polylines' edges) whose layer `keep` keeps and that
+    /// have an end in `region`. `cell`: the lookup's cell (a few text heights).
+    pub(crate) fn of(d: &Drawing, region: Option<[f64; 4]>, keep: &dyn Fn(&str) -> bool, cell: f64) -> Leaders {
+        let inside = |p: Vec2| region.is_none_or(|[x0, y0, x1, y1]| p.x >= x0.min(x1) && p.x <= x0.max(x1) && p.y >= y0.min(y1) && p.y <= y0.max(y1));
+        let mut segs = Vec::new();
+        for e in d.model.iter() {
+            if segs.len() >= MAX_SEGS {
+                break;
+            }
+            if !keep(&e.common.layer) {
+                continue;
+            }
+            let mut push = |a: Vec2, b: Vec2| {
+                if a.is_finite() && b.is_finite() && a.dist(b) > 1e-9 && (inside(a) || inside(b)) {
+                    segs.push((a, b));
+                }
+            };
+            match &e.kind {
+                EntityKind::Line(l) => push(l.a.xy(), l.b.xy()),
+                EntityKind::LwPolyline(p) if !p.closed => {
+                    for w in p.vertices.windows(2) {
+                        push(w[0].p, w[1].p);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cell = if cell.is_finite() && cell > 0.0 { cell } else { 1.0 };
+        let mut by_cell: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        for (i, (a, b)) in segs.iter().enumerate() {
+            for p in [a, b] {
+                by_cell.entry(((p.x / cell).floor() as i64, (p.y / cell).floor() as i64)).or_default().push(i);
+            }
+        }
+        Leaders { segs, cell, by_cell }
+    }
+
+    /// The lines with an end within `r` of `p`: (line, that end, its other end).
+    fn ends_near(&self, p: Vec2, r: f64) -> Vec<(usize, Vec2, Vec2)> {
+        let c = |v: f64| (v / self.cell).floor() as i64;
+        let n = (r / self.cell).ceil().clamp(0.0, 8.0) as i64;
+        let (cx, cy) = (c(p.x), c(p.y));
+        let mut out = Vec::new();
+        for gx in cx - n..=cx + n {
+            for gy in cy - n..=cy + n {
+                for &i in self.by_cell.get(&(gx, gy)).into_iter().flatten() {
+                    let Some((a, b)) = self.segs.get(i) else { continue };
+                    for (near, far) in [(*a, *b), (*b, *a)] {
+                        if near.dist(p) <= r && !out.iter().any(|(j, n, _): &(usize, Vec2, Vec2)| *j == i && *n == near) {
+                            out.push((i, near, far));
+                        }
+                    }
                 }
             }
-            let (name, n) = count.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))?;
-            Some(cadaddy_walk3d::WallMark {
-                level: level.to_string(),
-                a: [w.0.x, w.0.y],
-                b: [w.1.x, w.1.y],
-                wall_type: name.to_string(),
-                height_ft: None,
-                guess: Some(format!("no tag: {n} tagged walls {} thick on its level are {name}", frac(t))),
-                source: format!("{source} (no tag)"),
-                status: Some(cadaddy_walk3d::MarkStatus::Guess),
-                height_source: String::new(),
+        }
+        out
+    }
+
+    /// Where the leader of a tag printed at `centre` (its lettering `half_w` wide each side,
+    /// `h` high) lands: a line starting just outside its symbol (within a few text heights of
+    /// its lettering) and running away from it, followed along the lines joined end to end to the
+    /// last end. None when no line leaves the tag (a tag on its wall).
+    pub(crate) fn tip(&self, centre: Vec2, half_w: f64, h: f64) -> Option<Vec2> {
+        let h = if h.is_finite() && h > 0.0 { h } else { return None };
+        let reach = half_w.max(0.5 * h) + 2.5 * h;
+        let (mut used, mut end) = self
+            .ends_near(centre, reach)
+            .into_iter()
+            .filter(|(_, near, far)| {
+                let (dn, df) = (near.dist(centre), far.dist(centre));
+                df >= reach && df >= dn + h
             })
-        })
-        .collect()
+            .min_by(|x, y| x.1.dist(centre).total_cmp(&y.1.dist(centre)))
+            .map(|(i, _, far)| (vec![i], far))?;
+        for _ in 0..MAX_LEADER_LINES {
+            let next = self
+                .ends_near(end, 0.2 * h)
+                .into_iter()
+                .filter(|(i, _, far)| !used.contains(i) && far.dist(centre) > end.dist(centre))
+                .min_by(|x, y| x.1.dist(end).total_cmp(&y.1.dist(end)));
+            let Some((i, _, far)) = next else { break };
+            used.push(i);
+            end = far;
+        }
+        Some(end)
+    }
+}
+
+/// A tag's lettering's middle and half width from its insertion point (the baseline's start of
+/// a line of text, its height `h` and characters `n`, turned `rotation`).
+pub(crate) fn tag_centre(at: Vec2, h: f64, n: usize, rotation: f64) -> (Vec2, f64) {
+    let half_w = 0.35 * h * n as f64;
+    let (s, c) = rotation.sin_cos();
+    let (along, up) = (Vec2::new(c, s), Vec2::new(-s, c));
+    (at + along * half_w + up * (0.5 * h), half_w)
 }
 
 /// The face of a wall type a box on it is on, and that face's finish: by the face the legend
@@ -1427,6 +1692,10 @@ mod tests {
         assert_eq!(face_depth(w4, LayerSide::Side2).map(|f| f.0), Some(1.25));
     }
 
+    fn tag(mark: &str, x: f64, y: f64, source: &str) -> WallTag {
+        WallTag { mark: mark.into(), at: Vec2::new(x, y), tip: None, source: source.into() }
+    }
+
     #[test]
     fn a_plan_tag_types_its_wall_and_the_wall_carrying_on_past_a_door_but_not_a_crossing_wall() {
         let v = |x: f64, y: f64| Vec2::new(x, y);
@@ -1439,8 +1708,8 @@ mod tests {
             (v(0.0, 300.0), v(600.0, 300.0), 6.0),
         ];
         // The tag beside the first piece; a second tag of another mark beside the far wall.
-        let tags = vec![("Q4B".to_string(), v(60.0, -18.0)), ("W6A".to_string(), v(300.0, 318.0)), ("W6A".to_string(), v(900.0, 900.0))];
-        let (marks, lost) = plan_marks(&tags, &walls, "Level 2", 12.0, "A-102");
+        let tags = vec![tag("Q4B", 60.0, -18.0, "A-102"), tag("W6A", 300.0, 318.0, "A-102"), tag("W6A", 900.0, 900.0, "A-102")];
+        let (marks, lost) = plan_marks(&tags, &walls, "Level 2", 12.0);
         assert_eq!(lost, 1, "the tag near no wall");
         let typed: Vec<(f64, f64, &str)> = marks.iter().map(|m| (m.a[0], m.a[1], m.wall_type.as_str())).collect();
         assert_eq!(typed, vec![(0.0, 0.0, "Q4B"), (276.0, 0.0, "Q4B"), (0.0, 300.0, "W6A")]);
@@ -1451,7 +1720,7 @@ mod tests {
     fn an_untagged_wall_takes_the_type_of_the_tagged_walls_of_its_thickness_and_says_so() {
         let v = |x: f64, y: f64| Vec2::new(x, y);
         // Inches: two 7" walls tagged Q4B, one 5" wall tagged W6A; untagged: a 7" wall, a 5" one
-        // and a 12" one (no tagged wall that thick).
+        // and a 12" one (no tagged wall that thick, and a legend of no types: nothing to go by).
         let walls = vec![
             (v(0.0, 0.0), v(100.0, 0.0), 7.0),
             (v(0.0, 50.0), v(100.0, 50.0), 7.0),
@@ -1460,16 +1729,100 @@ mod tests {
             (v(0.0, 200.0), v(100.0, 200.0), 5.0),
             (v(0.0, 250.0), v(100.0, 250.0), 12.0),
         ];
-        let tags = vec![("Q4B".to_string(), v(50.0, -10.0)), ("Q4B".to_string(), v(50.0, 40.0)), ("W6A".to_string(), v(50.0, 90.0))];
+        let tags = vec![tag("Q4B", 50.0, -10.0, "A-101"), tag("Q4B", 50.0, 40.0, "A-101"), tag("W6A", 50.0, 90.0, "A-101")];
         // (Tags reach 4': only the nearest wall each, no runs: the walls are not in line.)
-        let (tagged, _) = plan_marks(&tags, &walls, "L1", 12.0, "A-101");
+        let (tagged, _) = plan_marks(&tags, &walls, "L1", 12.0);
         assert_eq!(tagged.len(), 3);
-        let guessed = guess_marks(&walls, &tagged, "L1", 12.0, "A-101");
-        let got: Vec<(f64, &str)> = guessed.iter().map(|m| (m.a[1], m.wall_type.as_str())).collect();
+        let filled = fill_marks(&walls, &[false; 6], &tagged, &[], "L1", 12.0, "A-101", (0.25, 1.5));
+        let got: Vec<(f64, &str)> = filled.marks.iter().map(|m| (m.a[1], m.wall_type.as_str())).collect();
         assert_eq!(got, vec![(150.0, "Q4B"), (200.0, "W6A")]);
+        assert_eq!((filled.by_tagged, filled.untyped.clone()), (2, vec![5]), "the 12\" wall is left untyped and counted");
         assert!(
-            guessed.iter().all(|m| m.status() == cadaddy_walk3d::MarkStatus::Guess && m.guess.as_deref().is_some_and(|g| g.starts_with("no tag")))
+            filled
+                .marks
+                .iter()
+                .all(|m| m.status() == cadaddy_walk3d::MarkStatus::Guess && m.guess.as_deref().is_some_and(|g| g.starts_with("no tag")))
         );
+    }
+
+    /// A made-up legend type `name` of total thickness `t` inches (studs and one board each
+    /// face), exterior when `external`.
+    fn legend_type(name: &str, t: f64, external: bool) -> WallType {
+        let board = |side| AssemblyLayer { side, ..layer("5/8\" gyp. bd.".into(), 0.625, "board") };
+        let studs = AssemblyLayer { side: LayerSide::Core, ..layer("studs".into(), t - 1.25, "framing") };
+        WallType {
+            name: name.into(),
+            height_ft: None,
+            thickness_in: t,
+            from: WallFrom::Pairs,
+            assembly: Some(Assembly {
+                tag: name.into(),
+                layers: vec![board(LayerSide::Side1), studs, board(LayerSide::Side2)],
+                external,
+                ..Assembly::default()
+            }),
+        }
+    }
+
+    /// Q6812: a wall no tag reaches is typed from the legend by its drawn thickness and its use
+    /// (outline walls an exterior type), never by a name made up from its thickness, and walls no
+    /// legend type fits are counted.
+    #[test]
+    fn untagged_walls_take_the_legend_type_of_their_drawn_thickness_and_use() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let types = vec![legend_type("PA", 4.75, false), legend_type("PB", 6.75, false), legend_type("XA", 7.25, true)];
+        // Inches: a 40' x 30' box of 7 1/4" outside walls, inside it a 4 3/4" wall, a 6 7/8" wall
+        // and a 7 1/4" one (an inside wall as thick as the outside's), and a 10" inside wall.
+        let walls = vec![
+            (v(0.0, 0.0), v(480.0, 0.0), 7.25),
+            (v(480.0, 0.0), v(480.0, 360.0), 7.25),
+            (v(480.0, 360.0), v(0.0, 360.0), 7.25),
+            (v(0.0, 360.0), v(0.0, 0.0), 7.25),
+            (v(100.0, 0.0), v(100.0, 360.0), 4.75),
+            (v(200.0, 0.0), v(200.0, 360.0), 6.875),
+            (v(300.0, 0.0), v(300.0, 360.0), 7.25),
+            (v(400.0, 0.0), v(400.0, 360.0), 10.0),
+        ];
+        let outside = outline_walls(&walls);
+        assert_eq!(outside, vec![true, true, true, true, false, false, false, false]);
+        let filled = fill_marks(&walls, &outside, &[], &types, "L1", 12.0, "A-101", (0.25, 1.5));
+        let got: Vec<(usize, &str)> = filled
+            .marks
+            .iter()
+            .map(|m| (walls.iter().position(|w| w.0.x == m.a[0] && w.0.y == m.a[1]).unwrap_or(99), m.wall_type.as_str()))
+            .collect();
+        assert_eq!(got, vec![(0, "XA"), (1, "XA"), (2, "XA"), (3, "XA"), (4, "PA"), (5, "PB"), (6, "PB")]);
+        // The inside 7 1/4" wall: no inside type within 1/4"; the nearest inside type (PB, 1/2" off).
+        assert_eq!((filled.by_legend, filled.by_nearest, filled.untyped.clone()), (6, 1, vec![7]));
+        assert!(filled.marks.iter().all(|m| types.iter().any(|t| t.name == m.wall_type)), "no type outside the legend");
+        let why = filled.marks.iter().find(|m| m.a == [200.0, 0.0]).and_then(|m| m.guess.clone()).unwrap_or_default();
+        assert!(why.contains("matches type PB's legend 6 3/4\""), "{why}");
+    }
+
+    /// Q6812: a tag standing off its wall on a leader types the wall the leader lands on, not the
+    /// wall nearest the tag.
+    #[test]
+    fn a_tag_on_a_leader_types_the_wall_its_leader_lands_on() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        // Inches: two parallel walls 8' apart; the tag stands 2' off the upper one, its leader
+        // running down past it to the lower one.
+        let walls = vec![(v(0.0, 0.0), v(240.0, 0.0), 6.0), (v(0.0, 96.0), v(240.0, 96.0), 6.0)];
+        let mut d = Drawing::default();
+        // The leader in two pieces (a dogleg) from just below the tag to the lower wall's face.
+        line(&mut d, (120.0, 115.0), (120.0, 60.0));
+        line(&mut d, (120.0, 60.0), (110.0, 3.5));
+        let leaders = Leaders::of(&d, None, &|_| true, 12.0);
+        let (centre, half_w) = tag_centre(v(114.0, 118.0), 4.0, 3, 0.0);
+        let tip = leaders.tip(centre, half_w, 4.0);
+        assert_eq!(tip, Some(v(110.0, 3.5)));
+        let tags = vec![WallTag { mark: "PB".into(), at: centre, tip, source: "A-101".into() }];
+        let (marks, lost) = plan_marks(&tags, &walls, "L1", 12.0);
+        assert_eq!(lost, 0);
+        assert_eq!(marks.iter().map(|m| (m.a[1], m.wall_type.as_str())).collect::<Vec<_>>(), vec![(0.0, "PB")]);
+        // With no leader the tag types the wall beside it.
+        let tags = vec![WallTag { mark: "PB".into(), at: centre, tip: None, source: "A-101".into() }];
+        let (marks, _) = plan_marks(&tags, &walls, "L1", 12.0);
+        assert_eq!(marks.iter().map(|m| m.a[1]).collect::<Vec<_>>(), vec![96.0]);
     }
 
     #[test]

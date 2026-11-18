@@ -18,11 +18,19 @@
 //! 3. **inferred**: its kind's usual size (rules data, trade practice), by the words of its
 //!    kind, name and schedule row (`TROFFER`, `WATER CLOSET`).
 //!
+//! A plumbing fixture is what was bought (Q6808): its size is the approved submittal's cut sheet
+//! first (`product_size_in`, **derived**), else its schedule's printed size, else its drawn
+//! symbol's extents, else its kind's usual size. Where it stands stays its drawn symbol's
+//! ([`on_symbol`]): its centre on the symbol's centre, or, where the symbol draws its back (a
+//! water closet's tank), its back where the symbol's back is drawn and its centre line on the
+//! symbol's, so a larger or smaller product keeps the drawn clearances.
+//!
 //! A plumbing fixture of no known kind keeps its rough-in box: no one size fits a hose bibb and a
 //! washer box, so none is guessed (its basis says so).
 
 use std::sync::OnceLock;
 
+use cadaddy_geom::Vec2;
 use serde::Deserialize;
 
 const RULES: &str = include_str!("fixturebody.json");
@@ -238,10 +246,15 @@ pub(crate) struct Ask<'a> {
     /// What its schedule row prints (a luminaire's description and model; a plumbing fixture's
     /// name).
     pub schedule: &'a str,
-    /// Its drawn outline's plan size (inches, along plan x and y), the fixture fit's.
+    /// Its drawn outline's plan size (inches, along plan x and y), the fixture fit's. A plumbing
+    /// fixture's is given along its wall and out from it ([`drawn_along_out`]).
     pub drawn_in: Option<[f64; 2]>,
     /// Set in a wall's face.
     pub on_wall: bool,
+    /// The approved product's size its cut sheet prints (inches: width, depth, height; a
+    /// height of 0 is none printed) and the document it is read from: a plumbing fixture's
+    /// first size (Q6808).
+    pub product: Option<([f64; 3], &'a str)>,
 }
 
 /// The drawn size a fixture fit recorded (`21, 30`: inches along plan x and y).
@@ -267,6 +280,27 @@ pub(crate) fn body(ask: &Ask) -> Option<Body> {
     };
     let kind = family.or(fallback);
     let height = kind.map_or(6.0, |f| f.size_in[2]);
+    // A plumbing fixture is what was bought: the approved product's size first, then its
+    // schedule's, then its drawn symbol's extents (Q6808).
+    if ask.class == Class::Plumbing {
+        let [lo, hi] = rules().size_limits_in;
+        let ok = |v: f64| v.is_finite() && v >= lo && v <= hi;
+        if let Some(([w, d, h], doc)) = ask.product.filter(|(v, _)| ok(v[0]) && ok(v[1])) {
+            let (h, said) = if ok(h) {
+                (h, String::new())
+            } else {
+                (height, kind.map(|f| format!("; its height a {}'s ({})", f.name, f.basis)).unwrap_or_default())
+            };
+            return Some(Body {
+                size_in: [w, d, h],
+                provenance: "derived",
+                basis: format!("the approved product's size its cut sheet prints, {w:.1} by {d:.1} in ({doc}){said}"),
+            });
+        }
+        if let Some(b) = printed(ask, kind, height) {
+            return Some(b);
+        }
+    }
     if let Some([x, y]) = ask.drawn_in {
         return Some(Body {
             size_in: [x, y, height],
@@ -277,20 +311,8 @@ pub(crate) fn body(ask: &Ask) -> Option<Body> {
             ),
         });
     }
-    if let Some(([a, b], said, how)) = printed_size(ask.schedule, kind) {
-        // A wall fixture's longer side runs along its wall, unless its kind's usual body is
-        // deeper than wide (a tub is long along its wall; a water closet deep).
-        let deep = kind.is_some_and(|f| f.size_in[1] > f.size_in[0]);
-        let (w, d) = if deep == (a > b) { (b, a) } else { (a, b) };
-        let (w, d) = if !ask.on_wall && ask.class == Class::Light { (a.min(b), a.max(b)) } else { (w, d) };
-        return Some(Body {
-            size_in: [w, d, height],
-            provenance: "derived",
-            basis: format!(
-                "the size its schedule prints, {said} ({how}){}",
-                kind.map(|f| format!("; its height a {}'s ({})", f.name, f.basis)).unwrap_or_default()
-            ),
-        });
+    if let Some(b) = printed(ask, kind, height) {
+        return Some(b);
     }
     let f = kind?;
     (f.size_in.iter().all(|v| v.is_finite() && *v > 0.0)).then(|| Body {
@@ -298,6 +320,51 @@ pub(crate) fn body(ask: &Ask) -> Option<Body> {
         provenance: "inferred",
         basis: format!("no size drawn or printed: a {}'s usual size, {}", f.name, f.basis),
     })
+}
+
+/// The body its schedule's printed size makes (`60X32`), if it prints one.
+fn printed(ask: &Ask, kind: Option<&Family>, height: f64) -> Option<Body> {
+    let ([a, b], said, how) = printed_size(ask.schedule, kind)?;
+    // A wall fixture's longer side runs along its wall, unless its kind's usual body is deeper
+    // than wide (a tub is long along its wall; a water closet deep).
+    let deep = kind.is_some_and(|f| f.size_in[1] > f.size_in[0]);
+    let (w, d) = if deep == (a > b) { (b, a) } else { (a, b) };
+    let (w, d) = if !ask.on_wall && ask.class == Class::Light { (a.min(b), a.max(b)) } else { (w, d) };
+    Some(Body {
+        size_in: [w, d, height],
+        provenance: "derived",
+        basis: format!(
+            "the size its schedule prints, {said} ({how}){}",
+            kind.map(|f| format!("; its height a {}'s ({})", f.name, f.basis)).unwrap_or_default()
+        ),
+    })
+}
+
+/// Whether a kind of plumbing fixture is deeper than wide (a water closet: its long side runs
+/// out from its wall), by its usual size (rules data).
+pub(crate) fn deep(words: &str) -> Option<bool> {
+    let f = family_of(Class::Plumbing, words)?;
+    Some(f.size_in[1] > f.size_in[0])
+}
+
+/// A drawn outline's plan size (`[x, y]`, inches) as its width along its wall and its depth out
+/// from it, for a fixture facing `facing` (a unit plan direction, out into its room).
+pub(crate) fn drawn_along_out(drawn_in: [f64; 2], facing: Vec2) -> [f64; 2] {
+    let (fx, fy) = (facing.x.abs(), facing.y.abs());
+    [fy * drawn_in[0] + fx * drawn_in[1], fx * drawn_in[0] + fy * drawn_in[1]]
+}
+
+/// Where a plumbing fixture's body stands on its drawn symbol (Q6808), sheet units: the symbol's
+/// centre `at`; `facing` the unit direction out from its back into its room; `drawn_depth` the
+/// symbol's extent along `facing`; `depth` the body's. Where the symbol draws its back (a water
+/// closet's tank: `back_drawn`) the body's back stays on the drawn back and its centre line on the
+/// symbol's, so a product deeper or shallower than drawn keeps its drawn clearance to the wall
+/// and to the side walls; else its centre is the symbol's (a basin's bowl, a drain).
+pub(crate) fn on_symbol(at: Vec2, facing: Vec2, drawn_depth: Option<f64>, depth: f64, back_drawn: bool) -> Vec2 {
+    match drawn_depth.filter(|d| back_drawn && d.is_finite() && *d > 0.0 && depth.is_finite() && depth > 0.0) {
+        Some(dd) => at + facing * ((depth - dd) / 2.0),
+        None => at,
+    }
 }
 
 /// Why a plumbing fixture of no known kind keeps its rough-in box.
@@ -348,7 +415,7 @@ mod tests {
 
     #[test]
     fn bodies_drawn_then_printed_then_usual() {
-        let ask = |class, words, schedule, drawn_in, on_wall| Ask { class, words, schedule, drawn_in, on_wall };
+        let ask = |class, words, schedule, drawn_in, on_wall| Ask { class, words, schedule, drawn_in, on_wall, product: None };
         let b = body(&ask(Class::Plumbing, "WATER CLOSET", "", Some([21.0, 30.0]), true)).unwrap();
         assert_eq!((b.size_in, b.provenance), ([21.0, 30.0, 30.0], "drawn"));
         let b = body(&ask(Class::Plumbing, "", "BATHTUB 60X32", None, true)).unwrap();
@@ -365,6 +432,52 @@ mod tests {
         assert_eq!((b.size_in, b.provenance), ([12.0, 12.0, 6.0], "inferred"));
         let b = body(&ask(Class::Light, "wall luminaire", "", None, true)).unwrap();
         assert_eq!(b.size_in, [6.0, 6.0, 10.0]);
+    }
+
+    /// Q6808: a plumbing fixture is the approved product's size, else its schedule's, else its
+    /// drawn symbol's; a luminaire keeps its drawn outline first.
+    #[test]
+    fn plumbing_bodies_product_then_schedule_then_drawn() {
+        let ask = |words, schedule, drawn_in, product| Ask { class: Class::Plumbing, words, schedule, drawn_in, on_wall: true, product };
+        let sheet = "submittal Sample p.4";
+        let b = body(&ask("WATER CLOSET", "", Some([21.0, 30.0]), Some(([19.5, 29.25, 31.0], sheet)))).unwrap();
+        assert_eq!((b.size_in, b.provenance), ([19.5, 29.25, 31.0], "derived"));
+        assert!(b.basis.contains("cut sheet") && b.basis.contains(sheet), "{}", b.basis);
+        // No height printed: its kind's.
+        let b = body(&ask("LAVATORY", "", None, Some(([20.0, 17.0, 0.0], sheet)))).unwrap();
+        assert_eq!(b.size_in, [20.0, 17.0, 8.0]);
+        // The schedule's size before the drawn extents.
+        let b = body(&ask("", "BATHTUB 60X32", Some([58.0, 30.0]), None)).unwrap();
+        assert_eq!((b.size_in, b.provenance), ([60.0, 32.0, 20.0], "derived"));
+        let b = body(&ask("WATER CLOSET", "", Some([20.0, 30.0]), None)).unwrap();
+        assert_eq!((b.size_in, b.provenance), ([20.0, 30.0, 30.0], "drawn"));
+        // A product size out of the rules' limits is none.
+        let b = body(&ask("WATER CLOSET", "", Some([20.0, 30.0]), Some(([0.0, f64::NAN, 1e9], sheet)))).unwrap();
+        assert_eq!(b.provenance, "drawn");
+        let light =
+            Ask { class: Class::Light, words: "luminaire", schedule: "2X4 TROFFER", drawn_in: Some([24.0, 24.0]), on_wall: false, product: None };
+        assert_eq!(body(&light).unwrap().provenance, "drawn");
+    }
+
+    /// Q6808: the body stands on its symbol: a drawn back stays put, else the centre does.
+    #[test]
+    fn bodies_stand_on_their_symbols() {
+        let up = Vec2::new(0.0, 1.0);
+        let at = Vec2::new(18.0, 18.0);
+        // A water closet drawn 30 in deep, its tank's back 3 in off the wall (y = 0): a 28 in deep
+        // product keeps its back at 3 in and its centre line at x = 18.
+        let c = on_symbol(at, up, Some(30.0), 28.0, true);
+        assert!((c.x - 18.0).abs() < 1e-9 && (c.y - 14.0 - 3.0).abs() < 1e-9, "{c:?}");
+        // A basin: its centre stays the bowl's.
+        assert_eq!(on_symbol(at, up, Some(14.0), 18.0, false), at);
+        assert_eq!(on_symbol(at, up, None, 18.0, true), at);
+        assert_eq!(on_symbol(at, up, Some(f64::NAN), 18.0, true), at);
+        // A plan size along and out from the wall.
+        assert_eq!(drawn_along_out([20.0, 30.0], up), [20.0, 30.0]);
+        assert_eq!(drawn_along_out([30.0, 20.0], Vec2::new(-1.0, 0.0)), [20.0, 30.0]);
+        assert_eq!(deep("WATER CLOSET"), Some(true));
+        assert_eq!(deep("LAVATORY"), Some(false));
+        assert_eq!(deep("HOSE BIBB"), None);
     }
 
     #[test]
@@ -384,7 +497,7 @@ mod tests {
     #[test]
     fn bare_small_numbers_read_by_the_fixture_family() {
         let size = |class, words: &str, schedule: &str, on_wall| {
-            body(&Ask { class, words, schedule, drawn_in: None, on_wall }).map(|b| (b.size_in, b.provenance))
+            body(&Ask { class, words, schedule, drawn_in: None, on_wall, product: None }).map(|b| (b.size_in, b.provenance))
         };
         let light = |schedule: &str| size(Class::Light, "luminaire", schedule, false);
         // Inch-size luminaires printed without marks are inches, not feet.
@@ -407,7 +520,8 @@ mod tests {
         assert_eq!(size(Class::Plumbing, "", "SHOWER 3X3", true), Some(([36.0, 36.0, 4.0], "derived")));
         assert_eq!(size(Class::Plumbing, "", "WASHER BOX 4X6", true), Some(([6.0, 4.0, 6.0], "derived")));
         // How the numbers were read is in its basis.
-        let b = body(&Ask { class: Class::Light, words: "luminaire", schedule: "6X6 DOWNLIGHT", drawn_in: None, on_wall: false }).unwrap();
+        let b =
+            body(&Ask { class: Class::Light, words: "luminaire", schedule: "6X6 DOWNLIGHT", drawn_in: None, on_wall: false, product: None }).unwrap();
         assert!(b.basis.contains("inches"), "{}", b.basis);
     }
 }
