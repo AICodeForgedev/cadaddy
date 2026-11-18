@@ -53,16 +53,12 @@ fn centroid(poly: &[Vec2]) -> Vec2 {
 pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, want: &dyn Fn(&str) -> bool) {
     let upf = ctx.upf;
     let k = upf / 12.0;
-    // Doors by level: their plan centre and width (their leaves' extents).
-    let doors: Vec<(String, Vec2, f64)> = d
+    // Doors by level: each one's opening in its wall and its swing (Q6783).
+    let doors: Vec<(String, DoorZone)> = d
         .model
         .iter()
         .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("door"))
-        .filter_map(|e| {
-            let (lo, hi) = super::super::fieldview::mesh_box(e)?;
-            let w = (hi[0] - lo[0]).max(hi[1] - lo[1]);
-            Some((super::super::bspec::made_level(e).unwrap_or_default(), Vec2::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0), w))
-        })
+        .filter_map(|e| Some((super::super::bspec::made_level(e).unwrap_or_default(), DoorZone::of(e)?)))
         .take(MAX_ELEMENTS)
         .collect();
     if want("finishes") {
@@ -104,21 +100,11 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             }
             p.custom = Some(plate(&rm.outline, rm.z, 0.25 * k));
             batch.push(p);
-            // Base round the room, less its doors.
+            // Base round the room on its wall faces: its outline less what is in its doors'
+            // openings and swings (a door between two rooms comes off both).
             let per = perimeter(&rm.outline);
-            let mut cut = 0.0;
-            for (lv, c, w) in &doors {
-                if !lv.eq_ignore_ascii_case(&rm.level) {
-                    continue;
-                }
-                let near = rm.outline.iter().enumerate().any(|(i, a)| {
-                    let b = rm.outline.get((i + 1) % rm.outline.len()).copied().unwrap_or(*a);
-                    seg_dist(*c, *a, b) < 1.0 * upf
-                });
-                if near {
-                    cut += w;
-                }
-            }
+            let here: Vec<&DoorZone> = doors.iter().filter(|(lv, _)| lv.eq_ignore_ascii_case(&rm.level)).map(|(_, z)| z).collect();
+            let cut = base_cut(&rm.outline, &here, upf).min(per);
             let len = ((per - cut) / upf).max(0.0);
             if len > 0.5 {
                 let base_item = sp
@@ -150,6 +136,161 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     if want("specialties") {
         accessories(sp, r, ctx, batch, upf, k);
     }
+}
+
+/// How far past its wall's half thickness a room's outline may lie in a door's opening and still
+/// cross it, inches: a room is traced on its walls' faces (or their lines), a little off.
+const DOOR_FACE_REACH_IN: f64 = 2.0;
+/// The slack past a door's jambs and its swing's radius, inches: an outline traced on them.
+const DOOR_ZONE_SLACK_IN: f64 = 0.5;
+/// The slack round its swing's arc and leaf lines, inches: a room is traced on the swing drawn
+/// at the jamb, a little off the hinge the frame sets the built swing at.
+const DOOR_LEAF_SLACK_IN: f64 = 1.25;
+/// A room's outline is looked at in steps this long, inches, for the part of it in a door's zone.
+const BASE_STEP_IN: f64 = 0.25;
+/// Steps looked at round one room, at most (a room's outline longer than this many steps is
+/// looked at in longer ones).
+const MAX_BASE_STEPS: usize = 400_000;
+
+/// A built door where the base round a room stops (Q6783): its opening through its wall (its
+/// jambs on the wall's line, half the wall's thickness each side) and its swing's arc and open
+/// leaf. None is a wall face: a room's outline crosses the opening where the door shuts, or is
+/// traced through the open doorway round the swing (leaving the quarter circle out of the room
+/// the leaf opens into and giving it to the room it opens from), and no base runs on any of it.
+/// Only a side of the outline wholly within the swing's circle is the swing's: a wall face
+/// inside it or running past it (the wall the door stands open against) keeps its base.
+/// Taken from the opening and swing the build recorded ([`super::super::wallgen::door_faces`]):
+/// the door's mesh box also holds its leaf standing open across the wall, so the box's middle is
+/// off the wall by up to half the leaf (a door drawn open square to its wall, as a typical unit's
+/// plan draws its doors, is 1 1/2' off for a 3' leaf). A door with neither is its mesh box's
+/// middle and longer side, its width taken off a room with a side within a foot, as before.
+#[derive(Clone, Copy, Debug)]
+struct DoorZone {
+    /// The opening's middle on the wall's line, the unit vector along the wall, its width (jamb to
+    /// jamb) and half its wall's thickness; none for a door with no recorded opening or swing.
+    opening: Option<(Vec2, Vec2, f64, f64)>,
+    /// Its swing: hinge, open end, shut end.
+    swing: Option<[Vec2; 3]>,
+    /// Its middle and width as its mesh box gives them (the fallback).
+    boxed: (Vec2, f64),
+}
+
+impl DoorZone {
+    fn of(e: &cadaddy_doc::Entity) -> Option<DoorZone> {
+        let (lo, hi) = super::super::fieldview::mesh_box(e)?;
+        let boxed = (Vec2::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0), (hi[0] - lo[0]).max(hi[1] - lo[1]));
+        let opening =
+            super::super::wallgen::door_faces(e).and_then(|f| {
+                let along = f.normal.perp();
+                (f.mid.is_finite() && along.is_finite() && along.len() > 0.5 && f.width.is_finite() && f.width > 0.0 && f.half.is_finite())
+                    .then_some((f.mid, along, f.width, f.half.max(0.0)))
+            });
+        let moved = super::super::bspec::stacked_by(e);
+        let moved = if moved.is_finite() { moved } else { Vec2::ZERO };
+        let swing = super::super::wallgen::door_swing(e)
+            .map(|ps| ps.map(|p| p + moved))
+            .filter(|[h, o, s]| h.is_finite() && o.is_finite() && s.is_finite() && h.dist(*o) > 1e-9 && h.dist(*s) > 1e-9);
+        (boxed.0.is_finite() && boxed.1.is_finite()).then_some(DoorZone { opening, swing, boxed })
+    }
+
+    /// Whether the door's opening or swing was recorded (else only its box is known).
+    fn recorded(&self) -> bool {
+        self.opening.is_some() || self.swing.is_some()
+    }
+
+    /// Whether a plan point of a side `a`-`b` of a room's outline is in the door's opening, or on
+    /// its swing's arc or open leaf with the side wholly within the swing's circle (`upf`: units
+    /// per foot).
+    fn holds(&self, p: Vec2, (a, b): (Vec2, Vec2), upf: f64) -> bool {
+        let slack = DOOR_ZONE_SLACK_IN * upf / 12.0;
+        let leaf = DOOR_LEAF_SLACK_IN * upf / 12.0;
+        let in_opening = self.opening.is_some_and(|(mid, along, width, half)| {
+            let v = p - mid;
+            v.dot(along).abs() <= width / 2.0 + slack && v.cross(along).abs() <= half + DOOR_FACE_REACH_IN * upf / 12.0
+        });
+        in_opening
+            || self.swing.is_some_and(|[h, open, shut]| {
+                let (v, o, s) = (p - h, open - h, shut - h);
+                let r = o.len().max(s.len());
+                // In the quarter circle: on the open leaf's side of the shut leaf's line and on
+                // the shut leaf's side of the open leaf's line (the open leaf's slack only off
+                // the door's wall: past the hinge's jamb is the wall's face) ...
+                let turn = s.cross(o).signum();
+                let past_open = if v.dot(o) / o.len() > leaf { leaf } else { slack };
+                let inside = v.len() <= r + leaf && turn * s.cross(v) / s.len() >= -leaf && turn * v.cross(o) / o.len() >= -past_open;
+                // ... on its arc or its open leaf, on a side traced round the swing (no further
+                // from the hinge than the leaf is long).
+                let traced = a.dist(h) <= r + leaf && b.dist(h) <= r + leaf;
+                inside && traced && ((v.len() - r).abs() <= leaf || seg_dist(p, h, open) <= leaf)
+            })
+    }
+
+    /// The fallback for a door with no recorded opening or swing: its width, when its box's middle
+    /// is within a foot of a side of the room's `outline`.
+    fn boxed_cut(&self, outline: &[Vec2], upf: f64) -> f64 {
+        let n = outline.len();
+        let near = (0..n).filter_map(|i| Some((*outline.get(i)?, *outline.get((i + 1) % n)?))).any(|(a, b)| seg_dist(self.boxed.0, a, b) < 1.0 * upf);
+        if near { self.boxed.1 } else { 0.0 }
+    }
+
+    /// A box round the door's zone: `[x0, y0, x1, y1]`.
+    fn extent(&self, upf: f64) -> [f64; 4] {
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut add = |p: Vec2, r: f64| {
+            b = [b[0].min(p.x - r), b[1].min(p.y - r), b[2].max(p.x + r), b[3].max(p.y + r)];
+        };
+        if let Some((mid, _, width, half)) = self.opening {
+            add(mid, width / 2.0 + half + DOOR_FACE_REACH_IN * upf / 12.0);
+        }
+        if let Some([h, o, s]) = self.swing {
+            add(h, o.dist(h).max(s.dist(h)) + upf);
+        }
+        b
+    }
+}
+
+/// The length of a room's `outline` in the zones of its level's `doors` (`upf`: units per foot),
+/// and the widths of the doors with no recorded zone whose box is by it: what the base round the
+/// room leaves out.
+fn base_cut(outline: &[Vec2], doors: &[&DoorZone], upf: f64) -> f64 {
+    let n = outline.len();
+    let sides: Vec<(Vec2, Vec2)> = (0..n).filter_map(|i| Some((*outline.get(i)?, *outline.get((i + 1) % n)?))).collect();
+    let fallback: f64 = doors.iter().filter(|z| !z.recorded()).map(|z| z.boxed_cut(outline, upf)).sum();
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in outline {
+        (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
+    }
+    let zones: Vec<(&DoorZone, [f64; 4])> = doors
+        .iter()
+        .filter(|z| z.recorded())
+        .map(|z| (*z, z.extent(upf)))
+        .filter(|(_, e)| e[0] <= x1 && e[2] >= x0 && e[1] <= y1 && e[3] >= y0)
+        .collect();
+    if zones.is_empty() {
+        return fallback;
+    }
+    let total: f64 = sides.iter().map(|(a, b)| a.dist(*b)).filter(|l| l.is_finite()).sum();
+    let step = (BASE_STEP_IN * upf / 12.0).max(total / MAX_BASE_STEPS as f64);
+    if !(step.is_finite() && step > 0.0) {
+        return fallback;
+    }
+    let mut cut = 0.0;
+    for (a, b) in sides {
+        let l = a.dist(b);
+        if !(l.is_finite() && l > 1e-12) {
+            continue;
+        }
+        let (sx0, sy0, sx1, sy1) = (a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
+        let near: Vec<&DoorZone> = zones.iter().filter(|(_, e)| e[0] <= sx1 && e[2] >= sx0 && e[1] <= sy1 && e[3] >= sy0).map(|(z, _)| *z).collect();
+        if near.is_empty() {
+            continue;
+        }
+        // Each step's middle in a zone: the step is the door's, not a wall face's.
+        let k = (l / step).ceil().clamp(1.0, MAX_BASE_STEPS as f64) as usize;
+        let piece = l / k as f64;
+        cut += (0..k).filter(|i| near.iter().any(|z| z.holds(a.lerp(b, (*i as f64 + 0.5) / k as f64), (a, b), upf))).count() as f64 * piece;
+    }
+    cut + fallback
 }
 
 fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -642,5 +783,74 @@ mod tests {
         assert_eq!(plate(&sq, 0.0, 1.0).faces.len(), 6);
         assert!(plate(&sq[..2], 0.0, 1.0).faces.is_empty());
         assert!((seg_dist(Vec2::new(5.0, 3.0), Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)) - 3.0).abs() < 1e-9);
+    }
+
+    /// Q6783: the base round a room runs on its wall faces only: a door's opening and its swing's
+    /// arc and open leaf come off every room whose outline runs there, however the room was traced
+    /// (across the shut door, or through the open doorway round the swing), never by where the
+    /// open leaf puts the door's box.
+    #[test]
+    fn the_base_leaves_out_each_doors_opening_and_swing() {
+        let upf = 12.0;
+        let base = |outline: &[Vec2], doors: &[&DoorZone]| perimeter(outline) - base_cut(outline, doors, upf);
+        let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1.5, "{what}: {got:.2} in, want {want:.2} in");
+        // A 20' x 14' room (inches) north of a 6" corridor wall (its line y = -3", faces 0 and
+        // -6"); its 3' entry door's jambs at x = 182" and 218", hinged at the east jamb on the
+        // room's face, its leaf open north square to the wall.
+        let door = DoorZone {
+            opening: Some((Vec2::new(200.0, -3.0), Vec2::new(1.0, 0.0), 36.0, 3.0)),
+            swing: Some([Vec2::new(218.0, 0.0), Vec2::new(218.0, 36.0), Vec2::new(182.0, 0.0)]),
+            boxed: (Vec2::new(200.0, 16.5), 39.0),
+        };
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
+        // Traced across the shut door: its faces less the door, 816 - 36.
+        near(base(&rect(0.0, 0.0, 240.0, 168.0), &[&door]), 780.0, "room traced across the door");
+        // The corridor south of it, traced across too: the door comes off it as well.
+        near(base(&rect(-60.0, -78.0, 300.0, -6.0), &[&door]), 864.0 - 36.0, "corridor traced across the door");
+        // Traced through the open doorway: the room without the swing's quarter circle, the
+        // corridor with it (up through the opening and round the swing).
+        let arc: Vec<Vec2> = (0..=12)
+            .map(|i| Vec2::polar(Vec2::new(218.0, 0.0), 36.0, std::f64::consts::PI - std::f64::consts::FRAC_PI_2 * i as f64 / 12.0))
+            .collect();
+        let mut notched = vec![Vec2::new(0.0, 0.0)];
+        notched.extend(arc.iter().copied());
+        notched.extend([Vec2::new(218.0, 0.0), Vec2::new(240.0, 0.0), Vec2::new(240.0, 168.0), Vec2::new(0.0, 168.0)]);
+        near(base(&notched, &[&door]), 780.0, "room with the swing left out");
+        let mut lobed = vec![Vec2::new(-60.0, -78.0), Vec2::new(300.0, -78.0), Vec2::new(300.0, -6.0), Vec2::new(218.0, -6.0), Vec2::new(218.0, 0.0)];
+        lobed.extend(arc.iter().rev().copied());
+        lobed.extend([Vec2::new(182.0, -6.0), Vec2::new(-60.0, -6.0)]);
+        near(base(&lobed, &[&door]), 828.0, "corridor with the swing in it");
+        // A wall face inside the swing (a closet's) or along it (the wall the door stands open
+        // against, 1" off its leaf) keeps its base; the swing's arc, its leaf and the opening, as a
+        // room is traced round them, are the door's.
+        let on = |p: Vec2, a: Vec2, b: Vec2| door.holds(p, (a, b), upf);
+        assert!(!on(Vec2::new(200.0, 20.0), Vec2::new(190.0, 20.0), Vec2::new(210.0, 20.0)), "a face inside the quarter circle");
+        assert!(!on(Vec2::new(214.0, 18.0), Vec2::new(214.0, 6.0), Vec2::new(214.0, 30.0)), "a face 4\" inside the open leaf");
+        assert!(!on(Vec2::new(219.0, 18.0), Vec2::new(219.0, 0.0), Vec2::new(219.0, 120.0)), "the wall the door stands open against");
+        let (a0, a1) = (Vec2::polar(Vec2::new(218.0, 0.0), 36.5, 1.9), Vec2::polar(Vec2::new(218.0, 0.0), 36.5, 2.1));
+        assert!(on(Vec2::polar(Vec2::new(218.0, 0.0), 36.5, 2.0), a0, a1), "the arc, traced 1/2\" out");
+        assert!(on(Vec2::new(219.0, 18.0), Vec2::new(219.0, 0.0), Vec2::new(219.0, 36.0)), "the open leaf, traced at the jamb");
+        assert!(on(Vec2::new(200.0, -5.0), Vec2::new(0.0, -6.0), Vec2::new(240.0, -6.0)), "the opening");
+        assert!(!on(Vec2::new(222.0, 0.0), Vec2::new(218.0, 0.0), Vec2::new(240.0, 0.0)), "the face past the hinge's jamb");
+        // The wall it stands open against, as a room's side: all its base.
+        let against = vec![Vec2::new(0.0, 0.0), Vec2::new(219.0, 0.0), Vec2::new(219.0, 120.0), Vec2::new(0.0, 120.0)];
+        near(base(&against, &[&door]), perimeter(&against) - 37.0, "a room whose side the open door stands against");
+        // The room east of it (beyond a 6" wall) and a door a corridor's length away: nothing off.
+        let beyond = rect(246.0, 0.0, 400.0, 168.0);
+        near(base(&beyond, &[&door]), perimeter(&beyond), "the neighbour keeps its base");
+        let far =
+            DoorZone { opening: Some((Vec2::new(600.0, -3.0), Vec2::new(1.0, 0.0), 36.0, 3.0)), swing: None, boxed: (Vec2::new(600.0, -3.0), 36.0) };
+        near(base(&rect(0.0, 0.0, 240.0, 168.0), &[&far]), 816.0, "a door elsewhere");
+        // A door with no recorded opening or swing: its box's width, when its middle is within a
+        // foot of a side; its open leaf's box 16 1/2" into the room is not.
+        let boxed = |y: f64| DoorZone { opening: None, swing: None, boxed: (Vec2::new(200.0, y), 36.0) };
+        near(base(&rect(0.0, 0.0, 240.0, 168.0), &[&boxed(6.0)]), 780.0, "an unrecorded door by the face");
+        near(base(&rect(0.0, 0.0, 240.0, 168.0), &[&boxed(16.5)]), 816.0, "an unrecorded door's box 16 1/2\" in");
+        // Hostile: no outline, a degenerate one, a NaN door, no doors.
+        assert_eq!(base_cut(&[], &[&door], upf), 0.0);
+        assert_eq!(base_cut(&[Vec2::new(0.0, 0.0), Vec2::new(0.0, 0.0)], &[&door], upf), 0.0);
+        let nan = DoorZone { opening: Some((Vec2::new(f64::NAN, 0.0), Vec2::new(1.0, 0.0), 36.0, 3.0)), swing: None, boxed: (Vec2::ZERO, 36.0) };
+        assert_eq!(base_cut(&rect(0.0, 0.0, 240.0, 168.0), &[&nan], upf), 0.0);
+        assert_eq!(base_cut(&rect(0.0, 0.0, 240.0, 168.0), &[], upf), 0.0);
     }
 }
