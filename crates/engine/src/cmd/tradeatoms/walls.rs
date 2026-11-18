@@ -5182,6 +5182,7 @@ mod tests {
             units: InWallIndex::new(units, 12.0),
             ceilings: Vec::new(),
             over: Default::default(),
+            focus: None,
         };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing" || t == "insulation";
