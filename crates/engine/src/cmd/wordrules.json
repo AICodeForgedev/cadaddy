@@ -2780,7 +2780,7 @@
   },
   "framing.layout_member_kinds": {
    "source": "(drafting convention: the heading of each table of a framing or engineered-lumber layout's material list names the kind of member its rows are, `I-Joists`, `LVL Beams`, `Blocking`, `Rim Board`, `Columns`, `Hangers`; else a row's description does; the first pair whose word the heading has decides, so the narrower words come first; Q6688)",
-   "pairs": [["BLOCKING", "blocking"], ["BLOCK", "blocking"], ["RIM", "rim"], ["COLUMN", "column"], ["POST", "column"], ["HANGER", "hardware"], ["CONNECTOR", "hardware"], ["STRAP", "hardware"], ["FASTENER", "hardware"], ["JOIST", "joist"], ["TRUSS", "joist"], ["LVL", "beam"], ["LSL", "beam"], ["PSL", "beam"], ["GLULAM", "beam"], ["GLU-LAM", "beam"], ["BEAM", "beam"], ["HEADER", "beam"], ["GIRDER", "beam"]]
+   "pairs": [["BLOCKING", "blocking"], ["BLOCK", "blocking"], ["RIM", "rim"], ["COLUMN", "column"], ["POST", "column"], ["HANGER", "hardware"], ["CONNECTOR", "hardware"], ["STRAP", "hardware"], ["FASTENER", "hardware"], ["JOIST", "joist"], ["TRUSS", "joist"], ["LVL", "beam"], ["LSL", "beam"], ["PSL", "beam"], ["GLULAM", "beam"], ["GLU-LAM", "beam"], ["BEAM", "beam"], ["HEADER", "beam"], ["GIRDER", "beam"], ["LEDGER", "beam"]]
   },
   "framing.layout_table_columns": {
    "source": "(drafting convention: the column headings of a framing or engineered-lumber layout's material list, each with the words a supplier heads it with; Q6688)",
@@ -2802,6 +2802,44 @@
     "LAYOUT",
     "JOIST",
     "FLOOR SYSTEM"
+   ]
+  },
+  "framing.area_member_not_words": {
+   "source": "(drafting convention: words that make a framing plan's note with a sawn size and an on-centre spacing a piece that frames no floor area, blocking, bridging, studs, plates, sheathing or fastening, not the members over an area such as `2X8 @ 16\" O.C.`; matched as whole words; Q6742)",
+   "words": [
+    "BLOCKING",
+    "BLOCK",
+    "BRIDGING",
+    "STUD",
+    "STUDS",
+    "PLATE",
+    "PLATES",
+    "SHEATHING",
+    "FURRING",
+    "NAIL",
+    "NAILS",
+    "SCREW",
+    "SCREWS",
+    "BOLT",
+    "BOLTS",
+    "STRAP",
+    "HANGER",
+    "HANGERS",
+    "WALL",
+    "WALLS"
+   ]
+  },
+  "framing.by_others_words": {
+   "source": "(drafting convention: the words a framing or engineered-lumber layout prints by a member it draws but does not supply, `2X BY OTHERS`, `(2) 2X12 LEDGER BY OTHERS`; matched as whole words; Q6742)",
+   "words": [
+    "BY OTHERS",
+    "BY OTHER",
+    "N.I.C.",
+    "NIC",
+    "NOT IN CONTRACT",
+    "BY FRAMER",
+    "BY G.C.",
+    "BY GC"
    ]
   },
   "framing.typical_note_words": {
