@@ -159,7 +159,10 @@ fn a_box_takes_its_submittals_size_and_its_curb_and_keeps_the_schedules_beside_i
     let before = basis_counts(&eq);
     assert_eq!((before.get("rule"), before.get("schedule")), (Some(&1), Some(&1)));
     let mut got = BTreeMap::new();
-    got.insert("HP-9".to_string(), Submitted { size_in: Some([31.89, 37.24, 16.14]), curb: None, source: "submittal a.pdf p.2".into(), conn: None });
+    got.insert(
+        "HP-9".to_string(),
+        Submitted { size_in: Some([31.89, 37.24, 16.14]), curb: None, source: "submittal a.pdf p.2".into(), conn: None, row: String::new() },
+    );
     got.insert(
         "MAU-4".to_string(),
         Submitted {
@@ -167,6 +170,7 @@ fn a_box_takes_its_submittals_size_and_its_curb_and_keeps_the_schedules_beside_i
             curb: Some(Curb { height_in: 30.0, plan_in: None }),
             source: "submittal b.pdf p.3 (no exceptions taken)".into(),
             conn: None,
+            row: String::new(),
         },
     );
     let a = apply(&mut eq, &got, 12.0);
@@ -329,7 +333,10 @@ fn a_size_far_off_the_box_is_another_products_and_not_taken() {
     // A page naming the tag gives a part's size (a breaker's, 7 in tall) for a 30 x 26 x 36 in unit.
     let mut eq = vec![equipment("QR-1", "range", [0.0, 0.0], [30.0, 26.0], 3.0, "rules data: its kind's usual box", "rules data")];
     let mut got = BTreeMap::new();
-    got.insert("QR-1".to_string(), Submitted { size_in: Some([7.39, 4.18, 3.86]), curb: None, source: "submittal x.pdf p.67".into(), conn: None });
+    got.insert(
+        "QR-1".to_string(),
+        Submitted { size_in: Some([7.39, 4.18, 3.86]), curb: None, source: "submittal x.pdf p.67".into(), conn: None, row: String::new() },
+    );
     let a = apply(&mut eq, &got, 12.0);
     assert_eq!((a.resized.len(), a.refused.len(), a.changed.len()), (0, 1, 0), "{a:?}");
     assert!(a.refused[0].source.contains("not taken"), "{a:?}");
@@ -428,4 +435,135 @@ fn a_units_power_circuit_does_not_make_it_electrical_equipment() {
     assert_eq!(own_trade(&sp, &on("QS-1", "split_system", &["E-CIRCUIT"])), super::super::elemtrade::MECHANICAL);
     assert_eq!(own_trade(&sp, &on("PNL-1", "panelboard", &["E-CIRCUIT"])), super::super::elemtrade::ELECTRICAL);
     assert_eq!(own_trade(&sp, &on("QW-1", "tank", &["DOMESTIC HOT WATER", "E-CIRCUIT"])), super::super::elemtrade::PLUMBING);
+}
+
+/// A unit as the spec's equipment gives it (its kind, its schedule's title, its row).
+fn spec_unit(tag: &str, kind: &str, title: &str, props: &[(&str, &str)]) -> MepEquipment {
+    let mut e = MepEquipment { tag: tag.into(), kind: kind.into(), title: title.into(), ..MepEquipment::default() };
+    for (k, v) in props {
+        e.properties.insert((*k).into(), (*v).into());
+    }
+    e
+}
+
+/// Q6814: a through-wall unit's data table gives its wall sleeve's size and the unit's own. The
+/// sleeve's row is the sleeve's, even where the words round it tie it to the unit (here the
+/// schedule's `THROUGH WALL` meets the row's `WALL SLEEVE`): the unit takes its own row, and
+/// says which. A unit that is itself a sleeve takes the sleeve's row.
+#[test]
+fn a_sleeve_or_grille_row_is_the_parts_size_not_the_units() {
+    let v = vocab();
+    let ptac = spec_unit("QT-1", "ptac", "PACKAGED TERMINAL AIR CONDITIONER SCHEDULE", &[("TYPE", "THROUGH WALL")]);
+    let us = units(&[ptac], &v);
+    for (table, row) in [
+        // Each row labelled, the unit's first.
+        (
+            "Net Weight (lbs.)   96\nUnit Dimensions (H x W x D)   15\u{201D} x 40\u{201D} x 20\u{201D}\nWall Sleeve Dimensions (H x W x D)   15\u{201D} x 40\u{201D} x 12 1/2\u{201D}",
+            "UNIT DIMENSIONS (H X W X D)",
+        ),
+        // The sleeve's first, then the unit's with its front, then the outdoor grille's.
+        (
+            "Net Weight (lbs.)   96\nWall Sleeve Dimensions (H x W x D)   15\" x 40\" x 12 1/2\"\nDimensions with Front (H x W x D)   15\" x 40\" x 20\"\nOutdoor Grille Size (H x W x D)   15 x 40 x 28",
+            "DIMENSIONS WITH FRONT (H X W X D)",
+        ),
+    ] {
+        let text = format!("--- page 1 of 1 ---\nPLAN DESIGNATION   QT-1\nPHYSICAL DATA\n{table}");
+        let got = from_text(&text, "Made-up PTACs.pdf", &us, &v);
+        let s = got.get("QT-1").unwrap_or_else(|| panic!("{got:?}"));
+        assert_eq!(s.size_in, Some([15.0, 40.0, 20.0]), "the unit's row, not the sleeve's or the grille's: {table}");
+        assert_eq!(s.row, row);
+    }
+    // A sleeve scheduled as its own piece takes the sleeve's row.
+    let sleeve = units(&[spec_unit("WS-1", "wall_sleeve", "WALL SLEEVE SCHEDULE", &[])], &v);
+    let text = "--- page 1 of 1 ---\nTAG: WS-1\nUnit Dimensions (H x W x D)   15 x 40 x 20\nWall Sleeve Dimensions (H x W x D)   15 x 40 x 12.5";
+    assert_eq!(from_text(text, "a.pdf", &sleeve, &v).get("WS-1").and_then(|s| s.size_in), Some([15.0, 40.0, 12.5]));
+    // The row it was sized from is on the box and in the listing.
+    let mut eq = vec![MepEquipment {
+        tag: "QT-1".into(),
+        kind: "ptac".into(),
+        level: "L1".into(),
+        min: [0.0, 0.0],
+        max: [40.0, 12.5],
+        height_ft: 15.0 / 12.0,
+        ..MepEquipment::default()
+    }];
+    let got = from_text("--- page 1 of 1 ---\nTAG: QT-1\nDimensions with Front (H x W x D)   15 x 40 x 20", "Made-up PTACs.pdf", &us, &v);
+    let a = apply(&mut eq, &got, 12.0);
+    assert_eq!(a.resized.first().map(|r| r.row.as_str()), Some("DIMENSIONS WITH FRONT (H X W X D)"), "{a:?}");
+    assert_eq!(eq[0].properties.get("SIZE_ROW").map(String::as_str), Some("DIMENSIONS WITH FRONT (H X W X D)"));
+    assert_eq!(listed(&a)[0]["row"], "DIMENSIONS WITH FRONT (H X W X D)");
+}
+
+/// Q6814: a louver's tag (`L-5`) read off a split system's dimension table (its `L5` column) is
+/// not the louver's: the file is about other products (its name ties it to the heat pumps) and its
+/// pages don't name a louver. It is listed as refused; the heat pump keeps its size, and the
+/// louver takes its own submittal's.
+#[test]
+fn a_tag_in_another_products_submittal_does_not_size_the_unit() {
+    let v = vocab();
+    let us = units(
+        &[
+            spec_unit("QH-1", "heat_pump", "HEAT PUMP SCHEDULE", &[]),
+            spec_unit("L-5", "louver", "LOUVER SCHEDULE", &[("SIZE", "12 x 8")]),
+            spec_unit("L-6", "louver", "LOUVER SCHEDULE", &[]),
+        ],
+        &v,
+    );
+    let split = [
+        "--- page 1 of 2 ---\nSUBMITTAL COVER - PROJECT A\nX NO EXCEPTIONS TAKEN\nUnit Tags: QH-1",
+        "--- page 2 of 2 ---\nTag: QH-1\nOUTDOOR UNIT DIMENSIONS\nW   D   H   L5   L6\nHeight 22.5 Width 33.5 Depth 13.25",
+    ]
+    .join(PAGE);
+    // Its folder ties it to the heat pumps; the file's own name says nothing.
+    let (got, refused) = read_text(&split, "Submittal 0101.pdf", "/subs/Split Systems/Rev 1-0/Submittal 0101.pdf", &us, &v);
+    assert_eq!(got.get("QH-1").and_then(|s| s.size_in), Some([22.5, 33.5, 13.25]), "{got:?}");
+    assert!(!got.contains_key("L-5") && !got.contains_key("L-6"), "{got:?}");
+    let why: Vec<&str> = refused.iter().map(|r| r.tag.as_str()).collect();
+    assert_eq!(why, ["L-5", "L-6"], "{refused:?}");
+    assert!(refused[0].source.contains("another product's") && refused[0].source.contains("p.2"), "{refused:?}");
+    // The same page naming a louver is the louver's (a combined submittal).
+    let named = split.replace("OUTDOOR UNIT DIMENSIONS", "LOUVER L-5 DIMENSIONS");
+    let (got, _) = read_text(&named, "Submittal 0101.pdf", "/subs/Split Systems/Rev 1-0/Submittal 0101.pdf", &us, &v);
+    assert!(got.contains_key("L-5"), "{got:?}");
+    // The louvers' own submittal sizes them.
+    let louvers = "--- page 1 of 1 ---\nX NO EXCEPTIONS TAKEN\nMark: L-5\nHeight 8 Width 12 Depth 4";
+    let (got, refused) = read_text(louvers, "Submittal 0102.pdf", "/subs/Louvers/Rev 1-0/Submittal 0102.pdf", &us, &v);
+    assert_eq!((got.get("L-5").and_then(|s| s.size_in), refused.len()), (Some([8.0, 12.0, 4.0]), 0), "{got:?}");
+    // A file whose name ties it to no unit (a light fixtures submittal whose fixture type is
+    // `L-5`): the tag alone doesn't make its size the louver's, the page naming it must name a
+    // louver; a heat pump its page calls one is still sized from it.
+    let fixtures = "--- page 1 of 1 ---\nX NO EXCEPTIONS TAKEN\nTYPE L-5   LINEAR PENDANT\nHeight 3 Width 48 Depth 2";
+    let (got, refused) = read_text(fixtures, "Submittal 0103.pdf", "/subs/Submittal 0103.pdf", &us, &v);
+    assert!(got.is_empty() && refused.first().is_some_and(|r| r.tag == "L-5" && r.source.contains("no unit's product")), "{got:?} {refused:?}");
+    let generic = "--- page 1 of 1 ---\nX NO EXCEPTIONS TAKEN\nUnit Tags: QH-1   HEAT PUMP\nHeight 22.5 Width 33.5 Depth 13.25";
+    let (got, _) = read_text(generic, "Submittal 0104.pdf", "/subs/Submittal 0104.pdf", &us, &v);
+    assert!(got.contains_key("QH-1"), "{got:?}");
+}
+
+/// Q6814: what the build wrote on a unit (where its size and line sizes came from, the size it
+/// had) is not its schedule's row: a built model's louver whose basis names a split systems
+/// submittal is not tied by it to every split systems (or `Submittal`) file.
+#[test]
+fn the_builds_own_notes_are_not_the_units_words() {
+    let v = vocab();
+    let built = spec_unit(
+        "L-5",
+        "louver",
+        "LOUVER SCHEDULE",
+        &[
+            ("SIZE_BASIS", "submittal Made-up Split Systems.pdf p.8"),
+            ("LINE_SIZES_FROM", "submittal Made-up Split Systems.pdf p.8"),
+            ("SIZE_WAS", "30 W x 4 D x 18 H in (schedule)"),
+            ("SIZE_ROW", "OUTDOOR UNIT DIMENSIONS"),
+            ("BOX", "18 H x 30 W x 4 D in"),
+            ("FINISH", "ANODIZED"),
+        ],
+    );
+    let us = units(&[built], &v);
+    let words = &us[0].words;
+    assert!(words.contains("LOUVER") && words.contains("ANODIZED"), "{words:?}");
+    for w in ["SUBMITTAL", "SPLIT", "OUTDOOR", "SCHEDULE"] {
+        assert!(!words.contains(w), "{w} in {words:?}");
+    }
+    assert!(!relevant("/subs/Split Systems/Rev 1-0/Submittal 0101.pdf", &us));
 }
