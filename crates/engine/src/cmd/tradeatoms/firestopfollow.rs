@@ -16,8 +16,7 @@
 //!   gone, is removed.
 //! - A model laid out before this (firestops on elements no longer in it) has every crossing found
 //!   again the first time.
-//! - A firestop placed by hand is never touched, and a command that laid firestops itself (a
-//!   build) is left as it left them.
+//! - A firestop a person placed, moved or changed is never touched.
 //!
 //! The model's firestops and walls are kept as last looked at, with the drawing they were looked
 //! at in: an edit after that takes only what it changed (a look at every element of a whole
@@ -73,7 +72,6 @@ impl Seen {
         self.forget(e.handle);
         if e.common.layer.eq_ignore_ascii_case(layer) {
             if is_firestop(e)
-                && !super::super::overrides::hand_made(e)
                 && let Some(h) = have_of(e)
             {
                 self.firestops.insert(e.handle, h);
@@ -164,10 +162,11 @@ fn is_firestop(e: &cadaddy_doc::Entity) -> bool {
 }
 
 /// A firestop in the model: its element, its level, what it is, what it connects to, its body's
-/// middle.
+/// middle, and whether a person placed, moved or changed it.
 #[derive(Clone)]
 struct Have {
     handle: Handle,
+    hand: bool,
     level: String,
     item: String,
     touches: Vec<Handle>,
@@ -180,6 +179,7 @@ fn have_of(e: &cadaddy_doc::Entity) -> Option<Have> {
     touches.sort_unstable();
     Some(Have {
         handle: e.handle,
+        hand: super::super::overrides::hand_edited(e),
         level: super::super::bspec::made_level(e).unwrap_or_default(),
         item: super::super::bimlook::made_tag(e, "type").unwrap_or_default().to_string(),
         touches,
@@ -220,18 +220,14 @@ fn apply(d: &mut Drawing, plan: Plan) -> Followed {
 }
 
 /// The firestops of `d` to bring to the crossings of what changed from `before`; `look`: whether
-/// the kept look at the model is the one of `before`. `None`: nothing that a firestop follows
-/// changed, or the command laid firestops itself.
+/// the kept look at the model is the one of `before`. A command that laid firestops itself (a
+/// build) has its own checked the same way: a step that removes walls with their firestops and
+/// lays new runs, a build that moves runs after its trades' layout. `None`: nothing that a
+/// firestop follows changed.
 fn follow(before: &cadaddy_doc::EntityStore, d: &Drawing, look_is_before: bool) -> Option<Plan> {
     let (added, modified, erased) = before.changes(&d.model);
     let changed: Vec<Handle> = added.iter().chain(&modified).copied().collect();
     let look = if look_is_before { Look::Changed(&changed, &erased) } else { Look::Whole };
-    // A command that made, moved or removed firestops itself (a build, a person's own edit).
-    let own = |h: &Handle, m: &cadaddy_doc::EntityStore| m.get(*h).is_some_and(|e| is_firestop(e));
-    if added.iter().chain(&modified).any(|h| own(h, &d.model)) || erased.iter().chain(&modified).any(|h| own(h, before)) {
-        SEEN.with(|c| c.borrow_mut().look(d, look));
-        return None;
-    }
     // What was erased counts when it was a penetrant or a wall.
     let gone: Vec<Handle> = erased
         .iter()
@@ -297,7 +293,7 @@ fn plan_changed(d: &Drawing, gone: &[Handle], changed: &[Handle], look: Look) ->
     };
     // A firestop on an element no longer in the model: the model's firestops were laid out before
     // its runs were made again, and every crossing is found again.
-    let stale = firestops.iter().any(|h| h.touches.iter().any(|t| !touched.contains(t) && d.model.get(*t).is_none()));
+    let stale = firestops.iter().any(|h| !h.hand && h.touches.iter().any(|t| !touched.contains(t) && d.model.get(*t).is_none()));
     let have: Vec<Have> = if stale { firestops } else { firestops.into_iter().filter(|h| h.touches.iter().any(|t| touched.contains(t))).collect() };
     // The rated walls of the levels of what changed (only the rated types' walls read back); the
     // penetrants that changed, and those of a changed wall's level; on a stale model all.
@@ -335,10 +331,18 @@ fn plan_changed(d: &Drawing, gone: &[Handle], changed: &[Handle], look: Look) ->
         let mut touches = p.touches.clone();
         touches.sort_unstable();
         let item: String = p.item.chars().take(250 - "type:".len()).collect();
+        // The same system where it stands, else one a person placed or moved for this penetrant
+        // and wall (theirs stays as they left it).
         let same = middle(&p).and_then(|at| {
-            by_touches.get(touches.as_slice())?.iter().copied().find(|i| {
-                have.get(*i).is_some_and(|h| !kept.contains(i) && h.level.eq_ignore_ascii_case(&p.level) && h.item == item && (h.at - at).len() <= k)
-            })
+            let mine = by_touches.get(touches.as_slice())?;
+            mine.iter()
+                .copied()
+                .find(|i| {
+                    have.get(*i).is_some_and(|h| {
+                        !h.hand && !kept.contains(i) && h.level.eq_ignore_ascii_case(&p.level) && h.item == item && (h.at - at).len() <= k
+                    })
+                })
+                .or_else(|| mine.iter().copied().find(|i| have.get(*i).is_some_and(|h| h.hand && !kept.contains(i))))
         });
         if let Some(i) = same {
             kept.insert(i);
@@ -347,7 +351,7 @@ fn plan_changed(d: &Drawing, gone: &[Handle], changed: &[Handle], look: Look) ->
         p = p.computed("followed", RULE);
         batch.push(p);
     }
-    let remove: Vec<Handle> = have.iter().enumerate().filter(|(i, _)| !kept.contains(i)).map(|(_, h)| h.handle).collect();
+    let remove: Vec<Handle> = have.iter().enumerate().filter(|(i, h)| !h.hand && !kept.contains(i)).map(|(_, h)| h.handle).collect();
     Some(Plan { remove, add: batch, kept: kept.len() })
 }
 
@@ -409,8 +413,7 @@ pub(crate) fn steps_reset() {
     STEP.with(|c| *c.borrow_mut() = None);
 }
 
-/// After a job's build step: the firestops follow what the step changed since the step before
-/// it (a step that laid the firestops itself, the build, is left as it left them).
+/// After a job's build step or stage: the firestops follow what it changed since the one before.
 pub(crate) fn after_step(s: &mut Session) {
     let Ok(st) = s.state() else { return };
     let uid = st.uid;
@@ -594,8 +597,7 @@ pub(crate) mod tests {
         let fp = floor_firestops(d, &sp, &pens, &r, k);
         let mut want: Vec<(Vec3, bool)> = wp.iter().filter_map(middle).map(|m| (m, true)).collect();
         want.extend(fp.iter().filter_map(middle).map(|m| (m, false)));
-        let have: Vec<Have> =
-            d.model.iter().filter(|e| is_firestop(e) && !super::super::super::overrides::hand_made(e)).filter_map(|e| have_of(e)).collect();
+        let have: Vec<Have> = d.model.iter().filter(|e| is_firestop(e)).filter_map(|e| have_of(e)).filter(|h| !h.hand).collect();
         let cell = 2.0 * k;
         let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
         let near = |pts: &[Vec3]| {

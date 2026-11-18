@@ -741,7 +741,7 @@ fn firestops_follow_their_crossings_after_edits() {
     let mut s = building();
     let a = add_run(&mut s, 100.0, 400.0, 50.0);
     let b = add_run(&mut s, 100.0, 400.0, 180.0);
-    let _c = add_run(&mut s, 100.0, 400.0, 240.0);
+    let c = add_run(&mut s, 100.0, 400.0, 240.0);
     s.execute("bim.atoms.build", &json!({"trades": ["firestopping"]})).unwrap();
     let spots = firestop_spots(&s);
     assert_eq!(spots.len(), 3, "{spots:?}");
@@ -780,6 +780,14 @@ fn firestops_follow_their_crossings_after_edits() {
     // Undo puts back the firestops with the wall.
     s.execute("undo", &json!({})).unwrap();
     assert!(firestop_spots(&s).iter().all(|p| (p[0] - 240.0).abs() < 1.0));
+    // A firestop a person moved stays where they put it, and still stands for its crossing: the
+    // run edited again gets no second one.
+    let c_stop = firestop_at(&s, 240.0).unwrap();
+    s.execute("move", &json!({"handles": [c_stop.hex()], "delta": [0.0, 6.0]})).unwrap();
+    s.execute("move", &json!({"handles": [c.hex()], "delta": [10.0, 0.0]})).unwrap();
+    let spots = firestop_spots(&s);
+    assert_eq!(spots.len(), 2, "{spots:?}");
+    assert!((spots[1][1] - 246.0).abs() < 1.0, "the person's spot kept: {spots:?}");
     // A riser through level 2's floor: its floor firestop (on level 2's plan) moves with it.
     let riser = {
         let d = s.doc_mut().unwrap();
