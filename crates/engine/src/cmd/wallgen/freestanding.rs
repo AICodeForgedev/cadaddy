@@ -646,6 +646,8 @@ mod tests {
             head: None,
             basis: None,
             edit: None,
+            faces: [0, 0],
+            fit: None,
         }
     }
 

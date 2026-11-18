@@ -17,7 +17,12 @@
 //! The build ([`place`]) lays the page onto its floor by the floor's outline and the walls under
 //! it (the layout's joists end on the bearing walls the plans draw): of the four turns, the one
 //! whose extents match the floor's, slid onto the wall lines its joist ends vote for, kept when
-//! enough of its joist ends land on a wall under it or the floor's edge. Nothing here names a job.
+//! enough of its joist ends land on a wall under it or the floor's edge. The extents and votes
+//! are only a first guess (Q6740): each way, the layout is then laid on by the structure it bears
+//! on, its rim and beam lines over the walls under it and its members' ends and columns on them,
+//! at the slide most of them land at; the fit's residual is said, and a layout whose bearing
+//! structure stays more than [`MAX_RESIDUAL_IN`] off the walls is refused. Nothing here names a
+//! job.
 
 use super::*;
 use cadaddy_mepfix::sheet_facts::{self, TextItem};
@@ -45,6 +50,15 @@ const SLIDE_FT: f64 = 6.0;
 const LAND_FT: f64 = 0.75;
 /// The share of its joist ends that must land on a wall, beam or rim for a layout to be kept.
 const MIN_LANDED: f64 = 0.5;
+/// Registering a layout by the structure it bears on (Q6740): how far (inches) past a wall's
+/// width a rim or beam line, member end or column still lands on it; the most (inches) the
+/// layout's bearing structure may stay off the walls at its best fit (its weighted median gap
+/// over the pieces with a wall within [`SLIDE_FT`]); the least weight (feet of line, one an end)
+/// that fixes a way; the most pieces of structure weighed.
+const BEAR_TOL_IN: f64 = 1.0;
+pub(crate) const MAX_RESIDUAL_IN: f64 = 2.0;
+const BEAR_LEAST: f64 = 2.0;
+const MAX_BEARING: usize = 3000;
 /// Most times a colour's label is dropped for drawing far more pieces than the table lists.
 const MAX_DROPS: usize = 64;
 /// The usual drawing scales (sheet inches a foot) a scale from widths snaps to.
@@ -668,6 +682,224 @@ pub(crate) struct Placed {
     pub how: String,
     pub landed: usize,
     pub ends: usize,
+    /// How far (inches) its bearing structure stays off the walls under it, the worse way; None
+    /// when nothing it draws bears on a wall.
+    pub residual_in: Option<f64>,
+}
+
+/// A piece of a layout's structure that bears on the walls under it (Q6740).
+#[derive(Clone, Copy, Debug)]
+enum Bearing {
+    /// A rim board or beam: its centreline and half width; it lands on a wall parallel to it.
+    Line { a: Vec2, b: Vec2, hw: f64 },
+    /// A member's end (it fixes the way the member runs) or a column (both ways): it lands on a
+    /// wall across that way.
+    Point { p: Vec2, ways: [bool; 2] },
+}
+
+/// The bearing structure of a layout's members (turned and scaled, `kinds` their rows' kinds):
+/// rim and beam lines, joist, rim and beam ends, columns.
+fn bearings(pts: &[(Vec2, Vec2, f64)], kinds: &[Option<&str>], upf: f64) -> Vec<Bearing> {
+    let mut lines = Vec::new();
+    let mut points = Vec::new();
+    for ((a, b, w), k) in pts.iter().zip(kinds) {
+        let Some(k) = k else { continue };
+        let len = (*b - *a).len();
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        let d = (*b - *a) * (1.0 / len);
+        let ways = [d.x.abs() > 0.9, d.y.abs() > 0.9];
+        match *k {
+            "column" => points.push(Bearing::Point { p: (*a + *b) * 0.5, ways: [true, true] }),
+            "rim" | "beam" | "joist" => {
+                if *k != "joist" && len >= 2.0 * upf && len >= 2.0 * w {
+                    lines.push(Bearing::Line { a: *a, b: *b, hw: w / 2.0 });
+                }
+                if len >= upf && (ways[0] || ways[1]) {
+                    points.push(Bearing::Point { p: *a, ways });
+                    points.push(Bearing::Point { p: *b, ways });
+                }
+            }
+            _ => {}
+        }
+    }
+    // The lines first (fewest, longest); the ends spread evenly when there are too many.
+    let room = MAX_BEARING.saturating_sub(lines.len().min(MAX_BEARING));
+    let step = points.len().div_ceil(room.max(1)).max(1);
+    lines.truncate(MAX_BEARING);
+    lines.extend(points.into_iter().step_by(step).take(room));
+    lines
+}
+
+/// A way's unit vector (0: x, 1: y).
+fn way_dir(way: usize) -> Vec2 {
+    if way == 0 { Vec2::new(1.0, 0.0) } else { Vec2::new(0.0, 1.0) }
+}
+
+/// Where a piece of bearing structure, slid by `t`, lands on the walls across `way`: for each wall
+/// it may land on, the slides along `way` (from `t`) that put it on that wall (`tol` past its
+/// width), its gap to the wall now (past its width), and its weight (feet of line along the wall;
+/// one for an end or column).
+fn landings(b: &Bearing, t: Vec2, way: usize, walls: &[&super::walls::Wall], tol: f64, upf: f64) -> Vec<(f64, f64, f64, f64)> {
+    let e = way_dir(way);
+    let mut out = Vec::new();
+    for w in walls {
+        let sigma = w.n.dot(e);
+        if sigma.abs() <= 0.9 {
+            continue;
+        }
+        let sigma = sigma.signum();
+        let (dist, r, weight) = match *b {
+            Bearing::Point { p, ways } => {
+                if !ways.get(way).copied().unwrap_or(false) {
+                    return Vec::new();
+                }
+                let p = p + t;
+                let s = (p - w.o).dot(w.u);
+                if s < w.s0 - LAND_FT * upf || s > w.s1 + LAND_FT * upf {
+                    continue;
+                }
+                ((p - w.o).dot(w.n), w.t / 2.0, 1.0)
+            }
+            Bearing::Line { a, b: bb, hw } => {
+                let len = (bb - a).len();
+                if len <= 0.0 || ((bb - a) * (1.0 / len)).dot(e).abs() >= 0.1 {
+                    return Vec::new();
+                }
+                let (pa, pb) = (a + t, bb + t);
+                let (sa, sb) = ((pa - w.o).dot(w.u), (pb - w.o).dot(w.u));
+                let ov = sa.max(sb).min(w.s1) - sa.min(sb).max(w.s0);
+                if ov < upf || ov < 0.5 * len.min(w.s1 - w.s0) {
+                    continue;
+                }
+                (((pa + pb) * 0.5 - w.o).dot(w.n), (w.t / 2.0 - hw).max(0.0), ov / upf)
+            }
+        };
+        if !dist.is_finite() {
+            continue;
+        }
+        // |dist + s·sigma| <= r + tol.
+        let (lo, hi) = ((-dist - r - tol) * sigma, (-dist + r + tol) * sigma);
+        out.push((lo.min(hi), lo.max(hi), (dist.abs() - r).max(0.0), weight));
+    }
+    out
+}
+
+/// The slide (within `lo..=hi`) most of the weight lands at: the middle of the most weighed run
+/// of slides, the one nearest no slide when two weigh alike; None under `least`.
+fn best_slide(spans: &[(f64, f64, f64)], lo: f64, hi: f64, least: f64) -> Option<f64> {
+    let mut events: Vec<(f64, f64)> = Vec::new();
+    for (a, b, w) in spans {
+        if !(a.is_finite() && b.is_finite()) {
+            continue;
+        }
+        let (a, b) = (a.max(lo), b.min(hi));
+        if a <= b && w.is_finite() && *w > 0.0 {
+            events.push((a, *w));
+            events.push((b, -*w));
+        }
+    }
+    // Opening before closing at one place: spans that only touch still meet.
+    events.sort_by(|x, y| x.0.total_cmp(&y.0).then(y.1.total_cmp(&x.1)));
+    let mut runs: Vec<(f64, f64, f64)> = Vec::new();
+    let mut sum = 0.0;
+    for (i, (x, dw)) in events.iter().enumerate() {
+        sum += dw;
+        if let Some((nx, _)) = events.get(i + 1) {
+            runs.push((*x, *nx, sum));
+        }
+    }
+    let top = runs.iter().map(|r| r.2).fold(0.0, f64::max);
+    if top < least {
+        return None;
+    }
+    let eps = 1e-6 * top.max(1.0);
+    // The most weighed runs, joined where they meet.
+    let mut best: Vec<(f64, f64)> = Vec::new();
+    for (a, b, _) in runs.iter().filter(|r| r.2 >= top - eps) {
+        match best.last_mut() {
+            Some(last) if (*a - last.1).abs() <= 1e-9 => last.1 = *b,
+            _ => best.push((*a, *b)),
+        }
+    }
+    best.iter().map(|(a, b)| (a + b) * 0.5).min_by(|x, y| x.abs().total_cmp(&y.abs()))
+}
+
+/// The weighted median of `(value, weight)`.
+fn weighted_median(mut v: Vec<(f64, f64)>) -> Option<f64> {
+    v.retain(|(x, w)| x.is_finite() && w.is_finite() && *w > 0.0);
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: f64 = v.iter().map(|x| x.1).sum();
+    let mut acc = 0.0;
+    for (x, w) in &v {
+        acc += w;
+        if acc >= total / 2.0 {
+            return Some(*x);
+        }
+    }
+    None
+}
+
+/// How a layout was registered one way: the pieces of its bearing structure with a wall within
+/// [`SLIDE_FT`], how many land (within [`BEAR_TOL_IN`]), and their weighted median gap (inches).
+#[derive(Clone, Copy, Debug, Default)]
+struct WayFit {
+    near: usize,
+    landed: usize,
+    residual_in: Option<f64>,
+}
+
+/// Lays a layout's bearing structure onto the walls under it (Q6740): from the first guess `t`,
+/// each way in turn (twice, as each way's slide moves what lands the other way) slid to where most
+/// of it lands, never more than [`SLIDE_FT`] from `guess` (where its extents put it). Returns the
+/// slide and each way's fit.
+fn register(bs: &[Bearing], walls: &[&super::walls::Wall], mut t: Vec2, guess: Vec2, upf: f64) -> (Vec2, [WayFit; 2]) {
+    let tol = BEAR_TOL_IN / 12.0 * upf;
+    let reach = SLIDE_FT * upf;
+    for _ in 0..2 {
+        for way in 0..2 {
+            let e = way_dir(way);
+            let mut spans = Vec::new();
+            for b in bs {
+                let ls = landings(b, t, way, walls, tol, upf);
+                if let Bearing::Point { .. } = b {
+                    // An end or column counts once, however many walls it could land on.
+                    let mut iv: Vec<(f64, f64)> = ls.iter().map(|l| (l.0, l.1)).collect();
+                    iv.sort_by(|x, y| x.0.total_cmp(&y.0));
+                    let mut merged: Vec<(f64, f64)> = Vec::new();
+                    for (a, z) in iv {
+                        match merged.last_mut() {
+                            Some(m) if a <= m.1 => m.1 = m.1.max(z),
+                            _ => merged.push((a, z)),
+                        }
+                    }
+                    spans.extend(merged.into_iter().map(|(a, z)| (a, z, 1.0)));
+                } else {
+                    spans.extend(ls.iter().map(|l| (l.0, l.1, l.3)));
+                }
+            }
+            let now = (t - guess).dot(e);
+            if let Some(s) = best_slide(&spans, -reach - now, reach - now, BEAR_LEAST) {
+                t += e * s;
+            }
+        }
+    }
+    let mut fits = [WayFit::default(); 2];
+    for (way, fit) in fits.iter_mut().enumerate() {
+        let mut gaps = Vec::new();
+        for b in bs {
+            let ls = landings(b, t, way, walls, tol, upf);
+            let Some(best) = ls.iter().min_by(|x, y| x.2.total_cmp(&y.2)) else { continue };
+            if best.2 <= reach {
+                gaps.push((best.2 / upf * 12.0, best.3));
+            }
+        }
+        fit.near = gaps.len();
+        fit.landed = gaps.iter().filter(|g| g.0 <= BEAR_TOL_IN).count();
+        fit.residual_in = weighted_median(gaps);
+    }
+    (t, fits)
 }
 
 fn rot(p: Vec2, k: usize) -> Vec2 {
@@ -766,6 +998,11 @@ pub(crate) fn place(l: &Layout, polys: &[Vec<Vec2>], walls: &[&super::walls::Wal
             let (dx, dy) = (mode(&vx, 0.25 * upf, 5).unwrap_or(0.0), mode(&vy, 0.25 * upf, 5).unwrap_or(0.0));
             t += Vec2::new(dx, dy);
         }
+        // The votes and the extents are only a first guess (Q6740): laid on by the structure it
+        // bears on, each way.
+        let kinds: Vec<Option<&str>> = rows.iter().map(|r| r.and_then(|r| l.rows.get(r)).map(|r| r.kind.as_str())).collect();
+        let bs = bearings(&pts, &kinds, upf);
+        let (t, fits) = if walls.is_empty() { (t, [WayFit::default(); 2]) } else { register(&bs, &walls, t, fc - (lo + hi) * 0.5, upf) };
         let placed: Vec<(Vec2, Vec2, f64)> = pts.iter().map(|(a, b, w)| (*a + t, *b + t, *w)).collect();
         // Each joist end's gap to the nearest bearing the model has (a wall's face under the floor,
         // the floor's edge; never the layout's own beams and rims, which move with it): landed
@@ -808,7 +1045,17 @@ pub(crate) fn place(l: &Layout, polys: &[Vec<Vec2>], walls: &[&super::walls::Wal
             ft(hi.x + t.x),
             ft(hi.y + t.y)
         );
-        let cand = Placed { members, how, landed, ends: n_ends };
+        let ways: Vec<String> = fits
+            .iter()
+            .zip(["x", "y"])
+            .map(|(f, w)| match f.residual_in {
+                Some(r) => format!("{w} by {} of the {} rim and beam lines, member ends and columns near a wall under it landing within {BEAR_TOL_IN} in (residual {r:.1} in)", f.landed, f.near),
+                None => format!("{w} by its extents only (nothing it draws bears on a wall across {w})"),
+            })
+            .collect();
+        let how = format!("{how}; registered by the structure it bears on: {}", ways.join(", "));
+        let residual_in = fits.iter().filter_map(|f| f.residual_in).reduce(f64::max);
+        let cand = Placed { members, how, landed, ends: n_ends, residual_in };
         let moved = slide.len() + err * upf;
         // More ends landed (by more than one in a hundred), else the closer, else the shorter slide.
         let better = |(s, g, m): (f64, f64, f64)| {
@@ -834,6 +1081,12 @@ pub(crate) fn place(l: &Layout, polys: &[Vec<Vec2>], walls: &[&super::walls::Wal
     };
     if !walls.is_empty() && p.ends > 0 && share < MIN_LANDED {
         return Err(format!("only {} of its {} joist ends land on a wall under it or the floor's edge at the best fit", p.landed, p.ends));
+    }
+    // Its rims, beams and bearing ends must sit on the walls under it (Q6740).
+    if let Some(r) = p.residual_in.filter(|r| *r > MAX_RESIDUAL_IN) {
+        return Err(format!(
+            "its rim and beam lines and bearing ends stay off the walls under it: a residual of {r:.1} in at its best fit, over the {MAX_RESIDUAL_IN} in a layout may be off"
+        ));
     }
     Ok(p)
 }
@@ -1046,6 +1299,125 @@ mod tests {
         d.add(&Space::Model, Common::default(), EntityKind::Hatch(Box::new(h2))).ok();
         let r = d.model.iter().find_map(|e| rectangle(e)).expect("two triangles make a rectangle");
         assert!((r.0.dist(r.1) - 2.0).abs() < 1e-9 && (r.2 - 0.1).abs() < 1e-9, "{r:?}");
+    }
+
+    #[test]
+    fn the_slide_most_weight_lands_at_is_the_middle_of_its_run() {
+        // Two spans meet on 1..2; a lighter one elsewhere.
+        assert_eq!(best_slide(&[(0.0, 2.0, 1.0), (1.0, 3.0, 1.0), (5.0, 6.0, 1.5)], -10.0, 10.0, 1.0), Some(1.5));
+        // Two runs weigh alike: the one nearer no slide.
+        assert_eq!(best_slide(&[(-4.0, -2.0, 1.0), (1.0, 3.0, 1.0)], -10.0, 10.0, 0.5), Some(2.0));
+        // Spans that only touch still meet.
+        assert_eq!(best_slide(&[(0.0, 1.0, 1.0), (1.0, 2.0, 1.0)], -10.0, 10.0, 1.0), Some(1.0));
+        // Never past the reach; too little weight fixes nothing.
+        assert_eq!(best_slide(&[(5.0, 9.0, 3.0)], -2.0, 6.0, 1.0), Some(5.5));
+        assert_eq!(best_slide(&[(0.0, 1.0, 1.0)], -2.0, 2.0, 2.0), None);
+        assert_eq!(best_slide(&[(f64::NAN, 1.0, 1.0), (0.0, 1.0, f64::INFINITY)], -2.0, 2.0, 0.5), None);
+        assert_eq!(weighted_median(vec![(0.0, 3.0), (9.0, 1.0), (4.0, 1.0)]), Some(0.0));
+        assert_eq!(weighted_median(vec![(0.0, 1.0), (9.0, 2.0), (4.0, 1.0)]), Some(4.0));
+        assert_eq!(weighted_median(Vec::new()), None);
+    }
+
+    /// A wall under the floor from `a` to `b` (inches), `t` thick.
+    fn wall(a: [f64; 2], b: [f64; 2], t: f64) -> super::super::walls::Wall {
+        let (a, b) = (Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]));
+        let u = (b - a).normalized();
+        super::super::walls::Wall {
+            handle: cadaddy_doc::Handle(1),
+            level: "1".into(),
+            wall_type: String::new(),
+            o: a,
+            u,
+            n: Vec2::new(-u.y, u.x),
+            s0: 0.0,
+            s1: (b - a).len(),
+            t,
+            zf: 0.0,
+            zt: 120.0,
+            holes: Vec::new(),
+        }
+    }
+
+    /// A 30' x 20' box (inches) with a bearing wall at 15', and a layout (feet on its sheet) of
+    /// two bays `bay_ft` long: I-joists at 16" o.c. from the south, rim boards on the bearing line
+    /// and flush with the end walls. The floor's outline takes in a 5' x 6' tower out of the north
+    /// wall that the layout does not frame.
+    fn boxed(bay_ft: f64) -> (Layout, Vec<Vec<Vec2>>, Vec<super::super::walls::Wall>, Vec<f64>) {
+        let row = |label: &str, kind: &str, w: f64| Row {
+            label: label.into(),
+            kind: kind.into(),
+            width_in: w,
+            depth_in: 11.875,
+            plies: 1.0,
+            ..Row::default()
+        };
+        let mut members = Vec::new();
+        let mut ys = Vec::new();
+        for x in [0.0, bay_ft] {
+            let mut y = 16.0;
+            while y <= 240.0 - 16.0 {
+                members.push(Member {
+                    label: "JB1".into(),
+                    a: Vec2::new(x + 0.05, y / 12.0),
+                    b: Vec2::new(x + bay_ft - 0.05, y / 12.0),
+                    w: 2.5 / 12.0,
+                });
+                ys.push(y);
+                y += 16.0;
+            }
+        }
+        for x in [0.875 / 12.0, bay_ft, 2.0 * bay_ft - 0.875 / 12.0] {
+            members.push(Member { label: "RB2".into(), a: Vec2::new(x, 0.0), b: Vec2::new(x, 20.0), w: 1.75 / 12.0 });
+        }
+        let l = Layout { per_ft: 1.0, rows: vec![row("JB1", "joist", 2.5), row("RB2", "rim", 1.75)], members, ..Layout::default() };
+        let outline = [[0.0, 0.0], [360.0, 0.0], [360.0, 240.0], [210.0, 240.0], [210.0, 312.0], [150.0, 312.0], [150.0, 240.0], [0.0, 240.0]];
+        let polys = vec![outline.iter().map(|p| Vec2::new(p[0], p[1])).collect()];
+        let (t, h) = (7.25, 3.625);
+        let walls = vec![
+            wall([0.0, h], [360.0, h], t),
+            wall([0.0, 240.0 - h], [360.0, 240.0 - h], t),
+            wall([h, 0.0], [h, 240.0], t),
+            wall([360.0 - h, 0.0], [360.0 - h, 240.0], t),
+            wall([180.0, t], [180.0, 240.0 - t], 5.5),
+        ];
+        (l, polys, walls, ys)
+    }
+
+    #[test]
+    fn a_layout_is_laid_on_by_the_structure_it_bears_on_not_by_its_extents() {
+        let (l, polys, walls, ys) = boxed(15.0);
+        let under: Vec<&super::super::walls::Wall> = walls.iter().collect();
+        let p = place(&l, &polys, &under, 12.0).expect("laid on");
+        let joists: Vec<&PlacedMember> = p.members.iter().filter(|m| m.row == 0).collect();
+        assert_eq!(joists.len(), ys.len());
+        // Centred by its extents it sat 3' north (half the tower); laid on by its rims and joist
+        // ends, each joist is on its drawn line.
+        for m in &joists {
+            let y = (m.a.y + m.b.y) / 2.0;
+            assert!(ys.iter().any(|d| (y - d).abs() <= 1.0), "a joist at y {y:.2} is on no drawn line: {}", p.how);
+            let (x0, x1) = (m.a.x.min(m.b.x), m.a.x.max(m.b.x));
+            assert!(
+                [0.6, 180.6].iter().any(|d| (x0 - d).abs() <= 1.0) && [179.4, 359.4].iter().any(|d| (x1 - d).abs() <= 1.0),
+                "{x0} {x1}: {}",
+                p.how
+            );
+        }
+        assert!(p.residual_in.is_some_and(|r| r <= 1.0), "{:?}: {}", p.residual_in, p.how);
+        assert!(p.how.contains("registered by the structure it bears on") && p.how.contains("residual"), "{}", p.how);
+        // With no walls under it, its extents are all it has (as before).
+        let q = place(&l, &polys, &[], 12.0).expect("laid on by its extents");
+        assert!(q.residual_in.is_none() && q.how.contains("by its extents only"), "{}", q.how);
+    }
+
+    #[test]
+    fn a_layout_whose_bearing_lines_miss_the_walls_by_inches_is_refused_with_its_residual() {
+        // Its bays drawn 15'-6" over walls 15' apart: its joist ends still land within the old
+        // 9" (so the extents and votes alone kept it), but no slide puts its end rims and its
+        // middle on the walls together.
+        let (l, polys, walls, _) = boxed(15.5);
+        let under: Vec<&super::super::walls::Wall> = walls.iter().collect();
+        let why = place(&l, &polys, &under, 12.0).expect_err("refused");
+        assert!(why.contains("residual"), "{why}");
     }
 
     #[test]

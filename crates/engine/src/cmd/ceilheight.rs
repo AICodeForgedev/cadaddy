@@ -306,7 +306,11 @@ pub(crate) fn structure_over(sp: &BuildingSpec, level: &str, rule: &Rule) -> Opt
 /// storey's floor (its framing's members, deck and the ceiling membrane under them) or roof (its
 /// members' bearing, else their depth and deck) over the floor to floor, else the rule's usual
 /// depth; never under the rule's least ceiling height, never at the next floor.
-pub(crate) fn derived_height(sp: &BuildingSpec, level: &str, rule: &Rule) -> Option<(f64, String)> {
+///
+/// `ceiling`: the ceiling under the framing (its channel and boards, inches, and what it is),
+/// where its type is known (Q6776): the room's ceiling is the underside of its last layer. None:
+/// the rule's usual membrane.
+pub(crate) fn derived_height(sp: &BuildingSpec, level: &str, rule: &Rule, ceiling: Option<(f64, String)>) -> Option<(f64, String)> {
     let lv = sp.level(level)?;
     if !(lv.elevation_ft.is_finite() && lv.height_ft.is_finite() && lv.height_ft > 0.0) {
         return None;
@@ -314,7 +318,11 @@ pub(crate) fn derived_height(sp: &BuildingSpec, level: &str, rule: &Rule) -> Opt
     let top = lv.elevation_ft + lv.height_ft;
     // The storey over it: the one at its top.
     let above = sp.storeys().into_iter().filter(|(_, e)| (*e - top).abs() < 0.5 && *e > lv.elevation_ft).map(|(n, _)| n).next();
-    let m = rule.membrane_in / 12.0;
+    let (m_in, m_said) = match ceiling.filter(|(t, _)| t.is_finite() && *t >= 0.0 && *t <= 24.0) {
+        Some((t, what)) => (t, format!("{}\" ceiling under the framing ({what})", super::tradeatoms::num_text(t))),
+        None => (rule.membrane_in, format!("{}\" membrane", rule.membrane_in)),
+    };
+    let m = m_in / 12.0;
     let (underside, why) = match (structure_over(sp, level, rule), above.as_deref()) {
         (Some((s, why)), _) => (s - m, why),
         (None, Some(a)) if sp.exterior.level_framing(a).is_some() => {
@@ -339,10 +347,9 @@ pub(crate) fn derived_height(sp: &BuildingSpec, level: &str, rule: &Rule) -> Opt
     Some((
         ft,
         format!(
-            "inferred: no RCP, unit RCP, legend or section gives one; the underside of the assembly over the room, {} floor to floor less {}, {}\" membrane{clamp}; {}",
+            "inferred: no RCP, unit RCP, legend or section gives one; the underside of the assembly over the room, {} floor to floor less {}, {m_said}{clamp}; {}",
             ft_in(lv.height_ft),
             why,
-            rule.membrane_in,
             rule.basis
         ),
     ))
@@ -405,7 +412,8 @@ pub(crate) fn settle(sp: &mut BuildingSpec, cands: &[Candidate], rule: &Rule, le
             out.unset += 1;
             continue;
         };
-        let Some((ft, why)) = derived_height(sp, &level, rule) else {
+        let ceiling = sp.rooms.get(i).and_then(|r| super::tradeatoms::ceiling_under_framing_in(sp, r, &level));
+        let Some((ft, why)) = derived_height(sp, &level, rule, ceiling) else {
             out.unset += 1;
             continue;
         };
@@ -489,6 +497,45 @@ mod tests {
         // Settled again: the derived rooms are derived again, not kept as documented.
         let again = settle(&mut sp, &[], &rule, &[]);
         assert_eq!(again.derived.len(), 3);
+    }
+
+    /// Q6776: a room under a rated floor/ceiling assembly whose membrane the ceiling legend gives
+    /// (1/2" resilient channel and two layers of 5/8" Type X): its derived ceiling is the
+    /// underside of that membrane's last layer, not the rule's usual membrane under the joists.
+    #[test]
+    fn a_derived_height_is_the_underside_of_the_ceiling_the_legend_stacks_under_the_framing() {
+        let rule = Rule::load();
+        let mut sp = spec();
+        let l = |m: &str, t: f64, cat: &str| cadaddy_walk3d::AssemblyLayer {
+            material: m.into(),
+            thickness_in: t,
+            category: cat.into(),
+            ..cadaddy_walk3d::AssemblyLayer::default()
+        };
+        sp.ceiling_types.push(cadaddy_walk3d::CeilingType {
+            name: "FC-9".into(),
+            description: "1 HR FLOOR/CEILING ASSEMBLY".into(),
+            fire_rating: Some("1 HR".into()),
+            layers: vec![l("5/8\" Type X", 0.625, "board"), l("5/8\" Type X", 0.625, "board"), l("1/2\" resilient channel", 0.5, "furring")],
+            ..cadaddy_walk3d::CeilingType::default()
+        });
+        // A suspended type for one room: the usual membrane stays for it.
+        sp.ceiling_types.push(cadaddy_walk3d::CeilingType {
+            name: "SUS-1".into(),
+            description: "SUSPENDED GYPSUM BOARD CEILING".into(),
+            layers: vec![l("5/8\" gypsum board", 0.625, "board")],
+            ..cadaddy_walk3d::CeilingType::default()
+        });
+        sp.rooms[2].ceiling_type = Some("SUS-1".into());
+        settle(&mut sp, &[], &rule, &[]);
+        // 10' less 14" joists, 1.5" deck, then 1/2" channel and 1 1/4" of board: 8'-4 3/4".
+        let r = &sp.rooms[0];
+        let ft = r.ceiling_ft.unwrap_or_default();
+        assert!((ft - (10.0 - (14.0 + 1.5 + 0.5 + 1.25) / 12.0)).abs() < 1e-9, "{ft}");
+        let src = r.ceiling_source.clone().unwrap_or_default();
+        assert!(src.contains("1.75\" ceiling under the framing") && src.contains("FC-9") && src.contains("resilient channel"), "{src}");
+        let ft = sp.rooms[2].ceiling_ft.unwrap_or_default();
+        assert!((ft - (10.0 - 17.0 / 12.0)).abs() < 1e-9, "suspended: the rule's membrane: {ft}");
     }
 
     /// Q6408: the floor over the room as its notes build it: its topping and deck over the joists.

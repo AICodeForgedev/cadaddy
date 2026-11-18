@@ -48,6 +48,8 @@ const MAX_SEGS: usize = 400_000;
 const MAX_SET_ITEMS: usize = 200_000;
 /// Most grid cells one bar is entered in.
 const MAX_CELLS_PER_BAR: usize = 4_000;
+/// Most texts of a sheet looked through for a deferred-submittal note (hostile input).
+const MAX_NOTE_TEXTS: usize = 20_000;
 /// The fewest points a polygon has to be read as a circle.
 const CIRCLE_POINTS: usize = 8;
 /// How far a polygon's points may stray from its radius and be a circle (a fraction of it).
@@ -125,6 +127,9 @@ struct Pages {
     duplicate_head_ft: f64,
     max_views: usize,
     view_reach_ft: f64,
+    project_levels_up: usize,
+    max_offered: usize,
+    deferred_list_lines: f64,
     source: String,
 }
 
@@ -1044,6 +1049,9 @@ pub(crate) struct FpRead {
     pub files: Vec<String>,
     /// FP plans of the set.
     pub fp_sheets: usize,
+    /// Pages of the files read that print fire protection words but are another trade's sheet
+    /// (a fire alarm shop drawing whose contractor's name says fire protection), with the number.
+    pub other_trade_pages: Vec<String>,
     pub duplicates: usize,
     pub warnings: Vec<String>,
 }
@@ -1073,6 +1081,7 @@ impl FpRead {
         json!({
             "heads": self.heads(), "heads_by_type": by_type, "pipe_ft": printmep::r1(self.pipe_ft()), "pipe_runs": self.mep.runs.len(),
             "fp_sheets": self.fp_sheets, "shop_drawing_files": self.files, "duplicate_heads_dropped": self.duplicates,
+            "other_trade_pages": self.other_trade_pages,
             "sources": self.sources.iter().map(SourceRead::to_json).collect::<Vec<_>>(),
             "unplaced": self.unplaced.iter().map(|(p, w)| json!({"page": p, "why": w})).collect::<Vec<_>>(),
             "missing": self.missing(), "warnings": self.warnings,
@@ -1438,17 +1447,73 @@ fn table_check(page: &PageRead) -> (Vec<(String, usize, usize)>, bool) {
     (rows, differs)
 }
 
+/// Whether a path names fire protection (rule data `fp.shop_drawing_path_words`).
+fn names_fp(p: &std::path::Path) -> bool {
+    let up = p.to_string_lossy().to_ascii_uppercase();
+    cadaddy_mepfix::wordrules::words("fp.shop_drawing_path_words").iter().any(|w| up.contains(w))
+}
+
+fn is_pdf(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf"))
+}
+
+/// Every file below `dir`, `max_depth` folders deep, at most `cap`, in name order.
+fn walk(dir: &std::path::Path, depth: usize, max_depth: usize, found: &mut Vec<std::path::PathBuf>, cap: usize) {
+    if depth > max_depth || found.len() >= cap {
+        return;
+    }
+    let mut items: Vec<std::path::PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    items.sort();
+    for p in items.into_iter().take(10_000) {
+        if p.is_dir() {
+            walk(&p, depth + 1, max_depth, found, cap);
+        } else if found.len() < cap {
+            found.push(p);
+        }
+    }
+}
+
+/// The PDFs below each of `roots` whose path below it names fire protection (all of them below a
+/// root that names it itself).
+fn fp_files_below(roots: &[std::path::PathBuf]) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in roots {
+        let mut found = Vec::new();
+        walk(r, 0, rules().pages.max_depth, &mut found, 20_000);
+        let all_fp = names_fp(r);
+        out.extend(
+            found.into_iter().filter(|p| is_pdf(p) && (all_fp || names_fp(p.strip_prefix(r).unwrap_or(p)))).map(|p| p.to_string_lossy().to_string()),
+        );
+    }
+    out
+}
+
+/// The folders named like submittals (rule data `fp.submittal_folder_words`) in the prints'
+/// folder and in each folder above it, `levels_up` at most.
+fn submittal_folders(prints: &str, levels_up: usize) -> Vec<std::path::PathBuf> {
+    let prints = std::path::Path::new(prints);
+    let words = cadaddy_mepfix::wordrules::words("fp.submittal_folder_words");
+    let named = |p: &std::path::Path| {
+        let up = p.file_name().map(|n| n.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+        words.iter().any(|w| up.contains(w))
+    };
+    let mut out = Vec::new();
+    let mut dir = if prints.is_file() { prints.parent().map(std::path::Path::to_path_buf) } else { Some(prints.to_path_buf()) };
+    for _ in 0..=levels_up {
+        let Some(d) = dir else { break };
+        let mut kids: Vec<std::path::PathBuf> =
+            std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && named(p)).collect();
+        kids.sort();
+        out.extend(kids.into_iter().take(16));
+        dir = d.parent().map(std::path::Path::to_path_buf);
+    }
+    out
+}
+
 /// The submittal files that may hold sprinkler shop drawings: the given files, and the files below
 /// the given folders (or, none given, below the folders beside the prints named like submittals)
 /// whose path names fire protection.
 pub(crate) fn shop_drawing_files(given: &[String], prints: &str) -> Vec<String> {
-    let rp = &rules().pages;
-    let fp_words = cadaddy_mepfix::wordrules::words("fp.shop_drawing_path_words");
-    let is_pdf = |p: &std::path::Path| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf"));
-    let names_fp = |p: &std::path::Path| {
-        let up = p.to_string_lossy().to_ascii_uppercase();
-        fp_words.iter().any(|w| up.contains(w))
-    };
     let mut out: Vec<String> = Vec::new();
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     for g in given {
@@ -1460,47 +1525,117 @@ pub(crate) fn shop_drawing_files(given: &[String], prints: &str) -> Vec<String> 
         }
     }
     if given.is_empty() {
-        let prints = std::path::Path::new(prints);
-        let folder = if prints.is_file() { prints.parent().map(std::path::Path::to_path_buf) } else { Some(prints.to_path_buf()) };
-        let words = cadaddy_mepfix::wordrules::words("fp.submittal_folder_words");
-        let named = |p: &std::path::Path| {
-            let up = p.file_name().map(|n| n.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
-            words.iter().any(|w| up.contains(w))
-        };
         // Folders inside the prints folder and beside it named like submittals.
-        for dir in folder.iter().cloned().chain(folder.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf)) {
-            let mut kids: Vec<std::path::PathBuf> =
-                std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && named(p)).collect();
-            kids.sort();
-            roots.extend(kids.into_iter().take(16));
-        }
+        roots.extend(submittal_folders(prints, 1));
     }
-    fn walk(dir: &std::path::Path, depth: usize, max_depth: usize, found: &mut Vec<std::path::PathBuf>, cap: usize) {
-        if depth > max_depth || found.len() >= cap {
-            return;
-        }
-        let mut items: Vec<std::path::PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        items.sort();
-        for p in items.into_iter().take(10_000) {
-            if p.is_dir() {
-                walk(&p, depth + 1, max_depth, found, cap);
-            } else if found.len() < cap {
-                found.push(p);
-            }
-        }
-    }
-    for r in roots {
-        let mut found = Vec::new();
-        walk(&r, 0, rp.max_depth, &mut found, 20_000);
-        let all_fp = names_fp(&r);
-        out.extend(
-            found.into_iter().filter(|p| is_pdf(p) && (all_fp || names_fp(p.strip_prefix(&r).unwrap_or(p)))).map(|p| p.to_string_lossy().to_string()),
-        );
-    }
+    out.extend(fp_files_below(&roots));
     let mut seen = BTreeSet::new();
     out.retain(|f| seen.insert(f.clone()));
-    out.truncate(rp.max_files);
+    out.truncate(rules().pages.max_files);
     out
+}
+
+/// The sprinkler shop drawings in the project's folder the job was not given (Q6739): the files
+/// naming fire protection in the submittals folders of the prints' folder and of the folders
+/// above it (rule data `pages.project_levels_up`), none of `taken`; offered, never read unasked.
+pub(crate) fn offered_shop_drawings(prints: &str, taken: &[String]) -> Vec<String> {
+    if prints.trim().is_empty() {
+        return Vec::new();
+    }
+    let rp = &rules().pages;
+    let same = |a: &str, b: &str| {
+        let canon = |x: &str| std::fs::canonicalize(x).map_or_else(|_| x.trim().to_string(), |p| p.to_string_lossy().to_string());
+        canon(a) == canon(b)
+    };
+    let mut out: Vec<String> = Vec::new();
+    for f in fp_files_below(&submittal_folders(prints, rp.project_levels_up)) {
+        if out.len() >= rp.max_offered {
+            break;
+        }
+        if !taken.iter().any(|t| same(t, &f)) && !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// A specification section among `paths` (files, or folders of them) that names sprinklers
+/// (rule data `fp.spec_section_words`: the wet-pipe and dry-pipe sprinkler sections): its file
+/// name. A building whose specification has one is sprinklered (Q6739).
+pub(crate) fn spec_names_sprinklers(paths: &[String]) -> Option<String> {
+    let words = cadaddy_mepfix::wordrules::words("fp.spec_section_words");
+    let names = |p: &std::path::Path| {
+        let up = p.file_name().map(|n| n.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+        words.iter().any(|w| up.contains(w))
+    };
+    for g in paths {
+        let p = std::path::Path::new(g.trim());
+        let mut found = Vec::new();
+        if p.is_dir() {
+            walk(p, 0, rules().pages.max_depth, &mut found, 20_000);
+        } else {
+            found.push(p.to_path_buf());
+        }
+        if let Some(f) = found.iter().find(|f| is_pdf(f) && names(f)) {
+            return f.file_name().map(|n| n.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// A general sheet's note that the sprinklers are a deferred submittal: a text naming a deferral
+/// (rule data `fp.deferred_words`) that names fire protection itself (`fp.page_words`: `FIRE
+/// SPRINKLER SYSTEM: DEFERRED SUBMITTAL`), or with such a text on its line or the lines beside
+/// it, or a deferred-submittals heading whose list below it, flush with it, names one (`DEFERRED
+/// SUBMITTALS:` … `1. SPRINKLER SYSTEM`, within `pages.deferred_list_lines` lines).
+pub(crate) fn deferred_note(texts: &[cadaddy_mepfix::sheet_facts::TextItem]) -> Option<String> {
+    let deferred = cadaddy_mepfix::wordrules::words("fp.deferred_words");
+    let fp = cadaddy_mepfix::wordrules::words("fp.page_words");
+    let up = |t: &str| t.to_ascii_uppercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let names_fp = |t: &str| fp.iter().any(|w| up(t).contains(w));
+    let clip = |t: String| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect::<String>();
+    let texts = texts.get(..texts.len().min(MAX_NOTE_TEXTS)).unwrap_or_default();
+    let lines = rules().pages.deferred_list_lines;
+    for t in texts.iter().filter(|t| deferred.iter().any(|w| up(&t.value).contains(w))) {
+        if names_fp(&t.value) {
+            return Some(clip(t.value.clone()));
+        }
+        let h = if t.height.is_finite() && t.height > 0.0 { t.height } else { continue };
+        let width = 0.6 * h * t.value.chars().count() as f64;
+        // On its line or the lines beside it, near it.
+        let beside = texts
+            .iter()
+            .filter(|o| (o.at.y - t.at.y).abs() <= 1.6 * h && o.at.x >= t.at.x - 2.0 * width - 4.0 * h && o.at.x <= t.at.x + 2.0 * width + 4.0 * h)
+            .filter(|o| names_fp(&o.value))
+            .min_by(|a, b| a.at.dist(t.at).total_cmp(&b.at.dist(t.at)));
+        // Its list below it, flush with it.
+        let listed = || {
+            texts
+                .iter()
+                .filter(|o| (o.at.x - t.at.x).abs() <= 2.0 * h && o.at.y < t.at.y && o.at.y >= t.at.y - lines * h)
+                .filter(|o| names_fp(&o.value))
+                .max_by(|a, b| a.at.y.total_cmp(&b.at.y))
+        };
+        if let Some(o) = beside.or_else(listed) {
+            let (first, second) = if o.at.y > t.at.y + 0.5 * h || (o.at.y >= t.at.y - 0.5 * h && o.at.x < t.at.x) { (o, t) } else { (t, o) };
+            return Some(clip(format!("{} {}", first.value, second.value)));
+        }
+    }
+    None
+}
+
+/// Whether a page is another trade's sheet (Q6739): its title block's sheet number has a
+/// discipline designator that is neither fire protection's (rule data `fp.sheet_disciplines`)
+/// nor the architectural background's a shop drawing is drawn over (`fp.background_disciplines`:
+/// the page may print the architect's own sheet number). A fire alarm shop drawing prints its
+/// contractor's "fire protection" name and the sprinkler system's switches, and is still no
+/// sprinkler plan. Its number when it is.
+fn other_trade_sheet(texts: &[cadaddy_mepfix::sheet_facts::TextItem]) -> Option<String> {
+    let id = cadaddy_mepfix::sheet_facts::identify_sheet(texts)?;
+    let d = id.discipline.as_str();
+    let fp = cadaddy_mepfix::wordrules::words("fp.sheet_disciplines");
+    let background = cadaddy_mepfix::wordrules::words("fp.background_disciplines");
+    (cadaddy_mepfix::sheet_facts::designator_prefix(&id.number) && !fp.contains(&d) && !background.contains(&d)).then_some(id.number)
 }
 
 /// The sprinkler shop-drawing pages among `files`, each put onto its floor's architectural plan.
@@ -1548,6 +1683,10 @@ fn read_shop_drawings(out: &mut FpRead, d: &Drawing, sheets: &[SheetRef], upf: f
                 let up = t.value.to_ascii_uppercase();
                 page_words.iter().any(|w| up.contains(w))
             }) {
+                continue;
+            }
+            if let Some(number) = other_trade_sheet(&texts) {
+                out.other_trade_pages.push(format!("{source} (sheet {number})"));
                 continue;
             }
             let fp = read_page(&page, 1.0);
@@ -1960,5 +2099,89 @@ mod tests {
         assert!((head_height("sprinkler_sidewall", 9.0) - (9.0 - 4.0 / 12.0)).abs() < 1e-9);
         assert!((head_height("sprinkler_pendent", 9.0) - 9.0).abs() < 1e-9);
         assert!((head_height("sprinkler_upright", 10.0) - 9.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn another_trades_title_block_makes_a_page_no_sprinkler_plan_but_the_architects_background_number_does_not() {
+        let t = |v: &str, x: f64, y: f64, h: f64| cadaddy_mepfix::sheet_facts::TextItem {
+            value: v.into(),
+            at: Vec2::new(x, y),
+            height: h,
+            rotation: 0.0,
+        };
+        let page = |number: &str| {
+            vec![
+                t("ACME FIRE PROTECTION", 30.0, 3.0, 0.12),
+                t("DRAWING TITLE", 30.0, 2.6, 0.12),
+                t("SECOND FLOOR PLAN", 30.0, 2.3, 0.14),
+                t(number, 30.0, 1.0, 0.4),
+                t("101", 5.0, 10.0, 0.1),
+                t("102", 9.0, 10.0, 0.1),
+            ]
+        };
+        assert_eq!(other_trade_sheet(&page("FA-1")).as_deref(), Some("FA-1"), "a fire alarm sheet");
+        assert_eq!(other_trade_sheet(&page("E-201")).as_deref(), Some("E-201"));
+        for own in ["FP-3", "F-101", "FS-2", "A-102", "ID-201"] {
+            assert_eq!(other_trade_sheet(&page(own)), None, "{own}: fire protection's own, or the architect's background");
+        }
+        assert_eq!(other_trade_sheet(&[t("SPRINKLER LEGEND", 1.0, 1.0, 0.1)]), None, "no title block: nothing said");
+    }
+
+    #[test]
+    fn a_general_sheets_deferred_note_is_read_beside_its_sprinkler_words_or_from_its_list() {
+        let t = |v: &str, x: f64, y: f64| cadaddy_mepfix::sheet_facts::TextItem { value: v.into(), at: Vec2::new(x, y), height: 0.1, rotation: 0.0 };
+        assert_eq!(
+            deferred_note(&[t("CODE SUMMARY", 1.0, 5.0), t("FIRE SPRINKLER SYSTEM: DEFERRED SUBMITTAL", 1.0, 4.8)]).as_deref(),
+            Some("FIRE SPRINKLER SYSTEM: DEFERRED SUBMITTAL")
+        );
+        assert_eq!(
+            deferred_note(&[t("AUTOMATIC SPRINKLER SYSTEM:", 1.0, 4.8), t("DEFERRED SUBMITTAL", 3.0, 4.8)]).as_deref(),
+            Some("AUTOMATIC SPRINKLER SYSTEM: DEFERRED SUBMITTAL")
+        );
+        // A heading, its paragraph, then the list; another column's sprinkler words are not its.
+        let list = [
+            t("DEFERRED SUBMITTALS:", 1.0, 8.0),
+            t("DOCUMENTS FOR DEFERRED SUBMITTAL ITEMS LISTED BELOW SHALL BE", 1.0, 7.7),
+            t("SUBMITTED FOR REVIEW.", 1.0, 7.5),
+            t("1. SPRINKLER SYSTEM", 1.0, 7.1),
+            t("2. FIRE ALARM SYSTEM", 1.0, 6.9),
+            t("SPRINKLER HEAD", 9.0, 7.9),
+        ];
+        assert_eq!(deferred_note(&list).as_deref(), Some("DEFERRED SUBMITTALS: 1. SPRINKLER SYSTEM"));
+        let other = [
+            t("DEFERRED SUBMITTALS:", 1.0, 8.0),
+            t("1. STOREFRONT GLAZING", 1.0, 7.7),
+            t("SPRINKLER HEAD", 9.0, 7.9),
+            t("SPRINKLER RISER", 1.0, 2.0),
+        ];
+        assert_eq!(deferred_note(&other), None, "another system's deferral; sprinkler words far off");
+    }
+
+    #[test]
+    fn sprinkler_drawings_in_the_project_folder_are_offered_and_a_sprinkler_section_names_the_requirement() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("cadaddy_fpoffer_{}_{nanos}", std::process::id()));
+        let prints = root.join("Sample Job").join("Drawings").join("Issued");
+        let fp = root.join("Sample Job Submittals").join("Fire Sprinkler").join("Rev 1");
+        let fa = root.join("Sample Job Submittals").join("Fire Alarm");
+        let specs = root.join("Specifications").join("Division 21");
+        for d in [&prints, &fp, &fa, &specs] {
+            std::fs::create_dir_all(d).expect("folder");
+        }
+        let shop = fp.join("Shop Drawings.pdf");
+        for f in [shop.clone(), fa.join("Device Layout.pdf"), prints.join("Set.pdf"), specs.join("21 13 13 Wet-Pipe Sprinkler Systems.pdf")] {
+            std::fs::write(&f, b"%PDF-1.4").expect("file");
+        }
+        let at = prints.to_string_lossy().to_string();
+        let shop_s = shop.to_string_lossy().to_string();
+        // Three folders up from the prints: the submittals folder beside the job's.
+        assert_eq!(offered_shop_drawings(&at, &[]), vec![shop_s.clone()]);
+        assert!(offered_shop_drawings(&at, std::slice::from_ref(&shop_s)).is_empty(), "given already: not offered");
+        assert!(offered_shop_drawings("", &[]).is_empty());
+        // Given none, only the prints' own folder and the one above are looked in: not read unasked.
+        assert!(shop_drawing_files(&[], &at).is_empty());
+        assert_eq!(spec_names_sprinklers(&[specs.to_string_lossy().to_string()]).as_deref(), Some("21 13 13 Wet-Pipe Sprinkler Systems.pdf"));
+        assert_eq!(spec_names_sprinklers(&[fa.to_string_lossy().to_string()]), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

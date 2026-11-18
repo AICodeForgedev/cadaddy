@@ -43,6 +43,9 @@ pub(crate) struct Seg {
     pub outline_width: f64,
     /// A wall's face drawn unit by unit, joined into one ([`join_unit_runs`]): masonry.
     pub unit_run: bool,
+    /// The pen it is drawn with, hundredths of a millimetre (0: not known). A wall's outline is
+    /// drawn heavy and the layers inside it thin (Q6764).
+    pub weight: u16,
 }
 
 /// The mean width of a closed outline: twice its area over its perimeter (a `w × l` rectangle
@@ -56,17 +59,42 @@ pub(crate) fn outline_width(pts: &[Vec2]) -> f64 {
     if perimeter.is_finite() && perimeter > 1e-12 && area.is_finite() { 2.0 * area / perimeter } else { f64::INFINITY }
 }
 
-/// The straight segments of the space's lines and polylines.
+/// The straight segments of the space's lines and polylines, each with its own pen (a weight
+/// set on the object; 0 for its layer's).
 pub(crate) fn segments(ents: &[&std::sync::Arc<Entity>]) -> Vec<Seg> {
+    segments_weighed(ents, &|e| match e.common.lineweight {
+        cadaddy_doc::Lineweight::Mm100(v) => v,
+        _ => 0,
+    })
+}
+
+/// [`segments`] with the pens of `d`: an object's own weight, else its layer's, else the default
+/// pen (a print's wall outlines heavy, the layer lines inside them thin: Q6764).
+pub(crate) fn segments_in(d: &Drawing, ents: &[&std::sync::Arc<Entity>]) -> Vec<Seg> {
+    segments_weighed(ents, &|e| match crate::cmd::pdfplans::weight(d, e) {
+        0 => DEFAULT_PEN,
+        w => w,
+    })
+}
+
+/// The default pen, hundredths of a millimetre (a line given none: AutoCAD's `LWDEFAULT`).
+const DEFAULT_PEN: u16 = 25;
+
+fn segments_weighed(ents: &[&std::sync::Arc<Entity>], weigh: &dyn Fn(&Entity) -> u16) -> Vec<Seg> {
     let mut out = Vec::new();
     for e in ents {
         if out.len() >= MAX_SEGS {
             break;
         }
         match &e.kind {
-            EntityKind::Line(l) => {
-                out.push(Seg { a: l.a.xy(), b: l.b.xy(), layer: e.common.layer.to_string(), outline_width: f64::INFINITY, unit_run: false })
-            }
+            EntityKind::Line(l) => out.push(Seg {
+                a: l.a.xy(),
+                b: l.b.xy(),
+                layer: e.common.layer.to_string(),
+                outline_width: f64::INFINITY,
+                unit_run: false,
+                weight: weigh(e),
+            }),
             EntityKind::LwPolyline(p) => {
                 // A closed outline (flagged closed, or ending where it starts): how wide it is.
                 let pts: Vec<Vec2> = p.vertices.iter().map(|v| v.p).collect();
@@ -79,7 +107,7 @@ pub(crate) fn segments(ents: &[&std::sync::Arc<Entity>]) -> Vec<Seg> {
                 };
                 for sg in (Polyline { vertices: p.vertices.clone(), closed: p.closed }).segments() {
                     if let Segment::Line(l) = sg {
-                        out.push(Seg { a: l.a, b: l.b, layer: e.common.layer.to_string(), outline_width: width, unit_run: false });
+                        out.push(Seg { a: l.a, b: l.b, layer: e.common.layer.to_string(), outline_width: width, unit_run: false, weight: weigh(e) });
                     }
                 }
             }
@@ -114,6 +142,18 @@ pub(crate) struct Pair {
     pub confidence: f64,
     /// The two faces (indices into the segments).
     pub faces: [usize; 2],
+    /// The pens of its faces (hundredths of a millimetre, 0: not known): the face on the left of
+    /// `c0`→`c1` first, then the one on its right.
+    pub weights: [u16; 2],
+}
+
+impl Pair {
+    /// How heavy its lighter face is, then its heavier one: of two readings of one wall, the
+    /// heavier is its outline (Q6764: thin lines inside are its layers).
+    pub(crate) fn heaviness(&self) -> (u16, u16) {
+        let [a, b] = self.weights;
+        (a.min(b), a.max(b))
+    }
 }
 
 /// Direction buckets: half a degree each over 180°.
@@ -205,7 +245,11 @@ pub(crate) fn pairs_and_squat(segs: &[Seg], lim: &Limits, squat_min: Option<f64>
                     + 0.25 * (p.length / shorter).min(1.0)
                     + 0.15 * f64::from(u8::from(s1.layer == s2.layer)))
                 .min(1.0);
-                let pair = Pair { layer: s1.layer.clone(), c0: p.c0, c1: p.c1, thickness: p.gap, length: p.length, confidence, faces: [i, j] };
+                // Which face is on the left of the centreline as it runs.
+                let left = (p.c1 - p.c0).perp().dot(s1.a.mid(s1.b) - p.c0) >= 0.0;
+                let weights = if left { [s1.weight, s2.weight] } else { [s2.weight, s1.weight] };
+                let pair =
+                    Pair { layer: s1.layer.clone(), c0: p.c0, c1: p.c1, thickness: p.gap, length: p.length, confidence, faces: [i, j], weights };
                 if !full {
                     squat.push(pair);
                     continue;
@@ -249,9 +293,19 @@ pub(crate) const JOINT_MAX_IN: f64 = 1.5;
 /// by other walls (pieces much longer) or by doors and windows (gaps wider) is kept. `k` is drawing units per inch. Returns
 /// how many pieces were taken out.
 pub(crate) fn drop_dashes(segs: &mut Vec<Seg>, k: f64) -> usize {
+    let dash = dash_flags(segs, k);
+    let before = segs.len();
+    let mut it = dash.iter();
+    segs.retain(|_| !it.next().copied().unwrap_or(false));
+    before - segs.len()
+}
+
+/// Which of `segs` are dashes of dashed lines ([`drop_dashes`]), one flag each.
+pub(crate) fn dash_flags(segs: &[Seg], k: f64) -> Vec<bool> {
     use std::f64::consts::PI;
+    let mut dash = vec![false; segs.len()];
     if !(k.is_finite() && k > 0.0) {
-        return 0;
+        return dash;
     }
     let (max_len, max_gap, line_tol) = (DASH_MAX_IN * k, DASH_GAP_MAX_IN * k, 0.5 * k);
     // Short pieces grouped by line: direction (half-degree buckets) and offset across it.
@@ -272,7 +326,6 @@ pub(crate) fn drop_dashes(segs: &mut Vec<Seg>, k: f64) -> usize {
             lines.entry((bucket, off)).or_default().push((s0, s1, i));
         }
     }
-    let mut dash = vec![false; segs.len()];
     let close = |a: f64, b: f64, share: f64, slack: f64| (a - b).abs() <= share * a.max(b) + slack;
     for run in lines.values_mut() {
         if run.len() < DASH_RUN {
@@ -314,10 +367,128 @@ pub(crate) fn drop_dashes(segs: &mut Vec<Seg>, k: f64) -> usize {
             mark(start, rows.len() - 1, &mut dash);
         }
     }
-    let before = segs.len();
+    dash
+}
+
+/// A revision cloud's scallop turns at least this much along its pieces, degrees.
+const SCALLOP_TURN_MIN_DEG: f64 = 30.0;
+/// Cells of the grid lone pieces are looked up in, inches.
+const LONE_CELL_IN: f64 = 24.0;
+/// Grid cells one segment is filed in, at most (hostile drawings: a long line is looked up by
+/// its ends' cells only past this).
+const LONE_CELLS_MAX: i64 = 400;
+
+/// What [`centreline_pieces`] left out of a centreline wall layer.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct CentrelineLeftOut {
+    /// Revision clouds' scallops and other short arcs drawn in pieces.
+    pub scallops: usize,
+    /// Dashes of dashed, dash-dot and phantom lines (slab edges, areas, match lines).
+    pub dashes: usize,
+    /// Pieces shorter than the narrowest opening that touch no other piece.
+    pub lone: usize,
+}
+
+/// The pieces of a layer drawn as wall centrelines (each line a wall) that are walls, each with
+/// the index of its object in `ents` (Q6676). Never a revision cloud (a run of short arcs
+/// bulging one way: each object shorter than `min_opening` whose pieces all turn one way), a
+/// dashed, dash-dot or phantom line's pieces ([`dash_flags`]: slab edges, areas, match lines),
+/// nor a single piece shorter than `min_opening` (drawing units) that meets no other piece (its
+/// wall's body: `thickness` of each object's wall, drawing units) nor any of the walls `others`
+/// (`(a, b, thickness)`, the walls read off the other layers): a wall shorter than a door stands
+/// only against another. `k` is drawing units per inch.
+pub(crate) fn centreline_pieces(
+    ents: &[&std::sync::Arc<Entity>],
+    thickness: &dyn Fn(usize) -> f64,
+    k: f64,
+    min_opening: f64,
+    others: &[(Vec2, Vec2, f64)],
+) -> (Vec<(usize, Seg)>, CentrelineLeftOut) {
+    let mut out = CentrelineLeftOut::default();
+    let mut pieces: Vec<(usize, Seg)> = Vec::new();
+    for (i, e) in ents.iter().enumerate() {
+        let segs = segments(std::slice::from_ref(e));
+        let length: f64 = segs.iter().map(|s| s.a.dist(s.b)).sum();
+        if length < min_opening && turns_one_way(&segs) {
+            out.scallops += 1;
+            continue;
+        }
+        pieces.extend(segs.into_iter().map(|s| (i, s)));
+    }
+    let segs: Vec<Seg> = pieces.iter().map(|(_, s)| s.clone()).collect();
+    let dash = dash_flags(&segs, k);
     let mut it = dash.iter();
-    segs.retain(|_| !it.next().copied().unwrap_or(false));
-    before - segs.len()
+    let before = pieces.len();
+    pieces.retain(|_| !it.next().copied().unwrap_or(false));
+    out.dashes = before - pieces.len();
+    // Each object's pieces' length, and a grid of the pieces to find what an end meets.
+    let mut of_object: std::collections::HashMap<usize, (f64, Vec<usize>)> = std::collections::HashMap::new();
+    for (j, (i, s)) in pieces.iter().enumerate() {
+        let o = of_object.entry(*i).or_default();
+        o.0 += s.a.dist(s.b);
+        o.1.push(j);
+    }
+    let cell = (LONE_CELL_IN * k).max(1e-9);
+    let at = |v: f64| (v / cell).floor().clamp(-1.0e12, 1.0e12) as i64;
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+    for (j, (_, s)) in pieces.iter().enumerate() {
+        let (x0, x1) = (at(s.a.x).min(at(s.b.x)), at(s.a.x).max(at(s.b.x)));
+        let (y0, y1) = (at(s.a.y).min(at(s.b.y)), at(s.a.y).max(at(s.b.y)));
+        if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > LONE_CELLS_MAX {
+            for p in [s.a, s.b] {
+                grid.entry((at(p.x), at(p.y))).or_default().push(j);
+            }
+            continue;
+        }
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                grid.entry((x, y)).or_default().push(j);
+            }
+        }
+    }
+    let reach = 0.75 * k;
+    let meets_another = |i: usize, p: Vec2| {
+        let (cx, cy) = (at(p.x), at(p.y));
+        (cx - 1..=cx + 1).any(|x| {
+            (cy - 1..=cy + 1).any(|y| {
+                grid.get(&(x, y)).is_some_and(|js| {
+                    js.iter().any(|&j| pieces.get(j).is_some_and(|(o, s)| *o != i && seg_point_dist(p, s.a, s.b) <= 0.5 * thickness(*o) + reach))
+                })
+            })
+        })
+    };
+    let meets_wall = |p: Vec2| others.iter().any(|(a, b, t)| seg_point_dist(p, *a, *b) <= 0.5 * t + reach);
+    let meets_another = |i: usize, p: Vec2| meets_another(i, p) || meets_wall(p);
+    let lone: std::collections::HashSet<usize> = of_object
+        .iter()
+        .filter(|(i, (l, js))| {
+            *l < min_opening && js.iter().filter_map(|&j| pieces.get(j)).all(|(_, s)| !meets_another(**i, s.a) && !meets_another(**i, s.b))
+        })
+        .map(|(i, _)| *i)
+        .collect();
+    out.lone = lone.len();
+    pieces.retain(|(i, _)| !lone.contains(i));
+    (pieces, out)
+}
+
+/// Whether a run of pieces bends one way along its length (an arc drawn in pieces: a revision
+/// cloud's scallop), turning at least [`SCALLOP_TURN_MIN_DEG`] in all.
+fn turns_one_way(segs: &[Seg]) -> bool {
+    if segs.len() < 2 {
+        return false;
+    }
+    let (mut left, mut right) = (0.0f64, 0.0f64);
+    for w in segs.windows(2) {
+        let [p, q] = w else { continue };
+        let (u, v) = (p.b - p.a, q.b - q.a);
+        let turn = (u.x * v.y - u.y * v.x).atan2(u.x * v.x + u.y * v.y);
+        if !turn.is_finite() {
+            return false;
+        }
+        if turn > 0.0 { left += turn } else { right -= turn }
+    }
+    let (most, least) = if left >= right { (left, right) } else { (right, left) };
+    most.to_degrees() >= SCALLOP_TURN_MIN_DEG && least <= 0.05 * most
 }
 
 /// A grid drawn over a plan's floor (a reflected ceiling's 2' x 2' or 2' x 4' grid on a plan
@@ -4126,7 +4297,7 @@ mod tests {
     use super::*;
 
     fn seg(a: (f64, f64), b: (f64, f64), w: f64) -> Seg {
-        Seg { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1), layer: "A-WALL".into(), outline_width: w, unit_run: false }
+        Seg { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1), layer: "A-WALL".into(), outline_width: w, unit_run: false, weight: 0 }
     }
 
     fn rect_sides(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Seg> {

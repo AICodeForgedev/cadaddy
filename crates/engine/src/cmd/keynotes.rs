@@ -870,6 +870,12 @@ pub(crate) fn lists(texts: &[TextItem]) -> Vec<List> {
     lists_under(texts, |u| u.contains("KEYNOTES") || u.contains("KEYED NOTES"))
 }
 
+/// Whether a heading (upper case) is a keynote list's, however the set spells it: `KEYNOTES`,
+/// `KEYED NOTES`, `KEY NOTES` (`PLUMBING KEY NOTES`).
+pub(crate) fn keynote_heading(upper: &str) -> bool {
+    upper.contains("KEYNOTES") || upper.contains("KEYED NOTES") || upper.contains("KEY NOTES")
+}
+
 /// The numbered lists under the headings `heading` takes (its upper-case text): a sheet's
 /// general notes as well as its keynotes.
 pub(crate) fn lists_under(texts: &[TextItem], heading: impl Fn(&str) -> bool) -> Vec<List> {

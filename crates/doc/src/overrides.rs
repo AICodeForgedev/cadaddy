@@ -260,6 +260,62 @@ impl Overrides {
         o.next_id = o.next_id.max(top.saturating_add(1)).max(1);
         Ok(o)
     }
+
+    /// The store as one or more texts of about `budget` bytes each, for a file that caps how long
+    /// one text may be (Q6774: a large hand-corrected model's store outgrew the reader's cap and
+    /// every override was dropped at the next open). Each text is a whole store in the
+    /// [`Overrides::to_json`] form holding a run of the items; a store that fits in `budget` is
+    /// one text, exactly [`Overrides::to_json`]. An item longer than `max` on its own is an
+    /// error: it couldn't be read back. [`Overrides::from_parts`] puts them together again.
+    pub fn to_parts(&self, budget: usize, max: usize) -> Result<Vec<String>, String> {
+        let head = |items: &str| format!(r#"{{"version":{},"next_id":{},"hidden":{},"items":[{items}]}}"#, self.version, self.next_id, self.hidden);
+        // What a part costs besides its items.
+        let fixed = head("").len();
+        let mut parts = Vec::new();
+        let mut run = String::new();
+        for item in &self.items {
+            let one = serde_json::to_string(item).map_err(|e| format!("overrides: {e}"))?;
+            if fixed.saturating_add(one.len()) > max {
+                return Err(format!(
+                    "override {} is {} bytes, more than a file can hold ({max} bytes); it would be lost at the next open",
+                    item.label(),
+                    one.len()
+                ));
+            }
+            if !run.is_empty() && fixed.saturating_add(run.len()).saturating_add(one.len()).saturating_add(1) > budget {
+                parts.push(head(&run));
+                run.clear();
+            }
+            if !run.is_empty() {
+                run.push(',');
+            }
+            run.push_str(&one);
+        }
+        if !run.is_empty() || parts.is_empty() {
+            parts.push(head(&run));
+        }
+        Ok(parts)
+    }
+
+    /// The store [`Overrides::to_parts`] wrote as `parts`, each read as [`Overrides::from_json`]
+    /// reads it and their items put together in order (at most [`MAX_OVERRIDES`]). One part that
+    /// doesn't read makes the whole store unreadable: half a store applied would look complete.
+    pub fn from_parts<S: AsRef<str>>(parts: &[S]) -> Result<Self, String> {
+        let mut all: Option<Overrides> = None;
+        for p in parts {
+            let o = Overrides::from_json(p.as_ref())?;
+            match &mut all {
+                None => all = Some(o),
+                Some(a) => {
+                    a.next_id = a.next_id.max(o.next_id);
+                    a.hidden |= o.hidden;
+                    let room = MAX_OVERRIDES.saturating_sub(a.items.len());
+                    a.items.extend(o.items.into_iter().take(room));
+                }
+            }
+        }
+        all.ok_or_else(|| "overrides: no parts".to_string())
+    }
 }
 
 /// The override ids applied to an element (from its XDATA).
@@ -365,6 +421,78 @@ mod tests {
         assert_eq!(back.items.first().and_then(|i| i.note.as_ref()).map(|n| n.chars().count()), Some(MAX_NOTE));
         // Ids are never reused even when the file's counter is stale.
         assert_eq!(back.next_id, 6);
+    }
+
+    /// A store of `n` overrides, each carrying a note of `note` characters.
+    fn many(n: usize, note: usize) -> Overrides {
+        let mut o = Overrides::default();
+        for k in 0..n {
+            let id = o.take_id().unwrap_or_default();
+            o.items.push(Override {
+                id,
+                author: Author::User,
+                note: Some(format!("{k}:{}", "n".repeat(note))),
+                change: Change::Move { delta: [k as f64 * 0.5, 1.0, 0.0] },
+                target: Some(ElementKey { part: "wall".into(), level: "Level 2".into(), source: format!("{k:X}"), at: [k as f64, 3.25] }),
+                area: [0.0, 0.0, 1.0, 1.0],
+                area_sig: k as u64,
+                status: Status::Active,
+                applied: Some(Handle(k as u64 + 0x100)),
+            });
+        }
+        o
+    }
+
+    #[test]
+    fn a_store_that_fits_is_one_part_exactly_as_its_json() {
+        for o in [Overrides::default(), sample(), Overrides { hidden: true, ..sample() }] {
+            let parts = o.to_parts(1 << 20, 1 << 20).unwrap_or_default();
+            assert_eq!(parts, [o.to_json().unwrap_or_default()]);
+            assert_eq!(Overrides::from_parts(&parts).ok(), Some(o));
+        }
+    }
+
+    #[test]
+    fn a_large_store_splits_under_the_budget_and_reads_back_whole() {
+        let o = many(500, 300);
+        let whole = o.to_json().unwrap_or_default().len();
+        let budget = 16 * 1024;
+        let parts = o.to_parts(budget, 4 * budget).unwrap_or_default();
+        assert!(parts.len() > 1 && parts.len() >= whole / budget, "{} parts for {whole} bytes", parts.len());
+        assert!(parts.iter().all(|p| p.len() <= budget), "{:?}", parts.iter().map(String::len).max());
+        // Each part is a store of its own, read the usual way.
+        assert!(parts.iter().all(|p| Overrides::from_json(p).is_ok_and(|s| !s.items.is_empty())));
+        let back = Overrides::from_parts(&parts).unwrap_or_default();
+        assert_eq!(back, o);
+        // The same store splits the same way every time (an unchanged part is the same bytes).
+        assert_eq!(back.to_parts(budget, 4 * budget).unwrap_or_default(), parts);
+    }
+
+    #[test]
+    fn an_item_too_long_for_one_part_is_refused_and_a_bad_part_spoils_the_store() {
+        let o = many(3, 5000);
+        // Longer than the budget: a part of its own.
+        assert_eq!(o.to_parts(1000, 10_000).map(|p| p.len()), Ok(3));
+        // Longer than a part may be at all: an error, not a part the reader would refuse.
+        let e = o.to_parts(1000, 2000).err().unwrap_or_default();
+        assert!(e.contains("OV-0001") && e.contains("lost"), "{e}");
+        let mut parts = o.to_parts(1000, 10_000).unwrap_or_default();
+        if let Some(p) = parts.get_mut(1) {
+            p.truncate(p.len() / 2);
+        }
+        assert!(Overrides::from_parts(&parts).is_err());
+        assert!(Overrides::from_parts::<String>(&[]).is_err());
+    }
+
+    #[test]
+    fn merged_parts_keep_the_highest_counter_and_the_cap() {
+        let a = many(2, 1);
+        let mut b = many(4, 1);
+        b.items.drain(..2);
+        b.next_id = 40;
+        let both = Overrides::from_parts(&[a.to_json().unwrap_or_default(), b.to_json().unwrap_or_default()]).unwrap_or_default();
+        assert_eq!(both.items.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(both.next_id, 40);
     }
 
     #[test]

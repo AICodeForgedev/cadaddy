@@ -22,6 +22,8 @@ const MAX_DEVICES: usize = 100_000;
 const MAX_ATOMS: usize = 1_500_000;
 /// Most levels the supports pass looks at.
 const MAX_LEVELS_LOOKED: usize = 500;
+/// Most floor elements read for the structure over a level (Q6747).
+const MAX_FLOORS_LOOKED: usize = 20_000;
 /// Sides of a stick's or a cable's tube.
 pub(crate) const SIDES: u32 = 8;
 
@@ -185,6 +187,9 @@ pub(crate) struct GangSpot {
 
 /// Most neighbour pairs looked at when ganging (hostile specs).
 const MAX_GANG_PAIRS: usize = 4_000_000;
+/// Most devices one gang keynote joins on a level, and most sets (rooms) each looks through.
+const MAX_KEYED: usize = 20_000;
+const MAX_HEADS: usize = 64;
 
 /// The union-find root of `i` (path halving, bounded).
 fn gang_root(parent: &mut [usize], mut i: usize) -> usize {
@@ -204,9 +209,17 @@ fn gang_root(parent: &mut [usize], mut i: usize) -> usize {
 
 /// The devices that share a box: groups (indices into `spots`) of two or more of one family on
 /// one level and one wall face, each within `reach` along the wall of a neighbour, `height` of
-/// its mounting height and `face` across the face; a group longer than `max` is cut into boxes
-/// of `max` in order along the wall.
-pub(crate) fn gang_groups(spots: &[GangSpot], reach: f64, height: f64, face: f64, max: usize) -> Vec<Vec<usize>> {
+/// its mounting height and `face` across the face, and that `may_share` lets share one (Q6746:
+/// not across a wall between them, a device placed by hand only side by side); a group longer
+/// than `max` is cut into boxes of `max` in order along the wall.
+pub(crate) fn gang_groups(
+    spots: &[GangSpot],
+    reach: f64,
+    height: f64,
+    face: f64,
+    max: usize,
+    may_share: &dyn Fn(usize, usize) -> bool,
+) -> Vec<Vec<usize>> {
     if max < 2 || !(reach.is_finite() && reach > 0.0) {
         return Vec::new();
     }
@@ -231,7 +244,7 @@ pub(crate) fn gang_groups(spots: &[GangSpot], reach: f64, height: f64, face: f64
                 pairs += 1;
                 let (na, nb) = (a.normal * (1.0 / a.normal.len()), b.normal * (1.0 / b.normal.len()));
                 let d = b.at - a.at;
-                if na.dot(nb) > 0.9 && (b.z - a.z).abs() <= height && d.dot(na.perp()).abs() <= reach && d.dot(na).abs() <= face {
+                if na.dot(nb) > 0.9 && (b.z - a.z).abs() <= height && d.dot(na.perp()).abs() <= reach && d.dot(na).abs() <= face && may_share(i, j) {
                     let (ra, rb) = (gang_root(&mut parent, i), gang_root(&mut parent, j));
                     if ra != rb
                         && let Some(x) = parent.get_mut(ra.max(rb))
@@ -260,14 +273,16 @@ pub(crate) fn gang_groups(spots: &[GangSpot], reach: f64, height: f64, face: f64
 /// The groups of [`gang_groups`] joined by the keynotes that say to gang devices: devices of one
 /// level sharing a key (`keys`, parallel to `spots`; empty: none) are one box however far apart,
 /// when their families may share one (the same family, or both of `power`: power and low voltage
-/// never share one); cut into boxes of `max` along the wall as before. Each group with the key
-/// that joined it (none: ganged by distance alone).
+/// never share one) and `may_share` lets them (Q6746: never across a wall between them, so one
+/// key in every room of a level gangs each room's own devices); cut into boxes of `max` along
+/// the wall as before. Each group with the key that joined it (none: ganged by distance alone).
 pub(crate) fn keyed_groups(
     spots: &[GangSpot],
     keys: &[String],
     groups: Vec<Vec<usize>>,
     power: &[String],
     max: usize,
+    may_share: &dyn Fn(usize, usize) -> bool,
 ) -> Vec<(Vec<usize>, Option<String>)> {
     let keyed = |i: usize| keys.get(i).filter(|k| !k.trim().is_empty());
     if max < 2 || !(0..spots.len()).any(|i| keyed(i).is_some()) {
@@ -297,13 +312,23 @@ pub(crate) fn keyed_groups(
         }
     }
     let mut joined_by: BTreeMap<usize, String> = BTreeMap::new();
+    let mut looked = 0usize;
     for ((_, k), list) in by_key.iter().take(MAX_GANG_PAIRS) {
-        let Some(&first) = list.first() else { continue };
-        for &j in list.iter().skip(1).take(max * 4) {
-            let (Some(a), Some(b)) = (spots.get(first), spots.get(j)) else { continue };
-            if mixes(&a.family, &b.family) {
-                join(&mut parent, first, j);
-                joined_by.insert(first, k.clone());
+        // The first device of each set the key joins (one a room); each next device joins the
+        // first set it may share a box with, else starts one.
+        let mut heads: Vec<usize> = Vec::new();
+        for &j in list.iter().take(MAX_KEYED) {
+            let Some(b) = spots.get(j) else { continue };
+            let head = heads.iter().take(MAX_HEADS).copied().find(|&h| {
+                looked += 1;
+                looked <= MAX_GANG_PAIRS && spots.get(h).is_some_and(|a| mixes(&a.family, &b.family)) && may_share(h, j)
+            });
+            match head {
+                Some(h) => {
+                    join(&mut parent, h, j);
+                    joined_by.insert(h, k.clone());
+                }
+                None => heads.push(j),
             }
         }
     }
@@ -333,6 +358,41 @@ fn face_of(ps: &Props) -> Option<Vec2> {
             _ => None,
         }
     })
+}
+
+/// Whether segment `p`-`q` runs into the polygon `poly` (crosses or touches an edge, or lies
+/// inside it).
+fn segment_crosses(poly: &[Vec2], p: Vec2, q: Vec2) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let cross = |o: Vec2, a: Vec2, b: Vec2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let on = |a: Vec2, b: Vec2, c: Vec2| c.x >= a.x.min(b.x) && c.x <= a.x.max(b.x) && c.y >= a.y.min(b.y) && c.y <= a.y.max(b.y);
+    let meets = |a: Vec2, b: Vec2| {
+        let (d1, d2, d3, d4) = (cross(a, b, p), cross(a, b, q), cross(p, q, a), cross(p, q, b));
+        ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+            || (d1 == 0.0 && on(a, b, p))
+            || (d2 == 0.0 && on(a, b, q))
+            || (d3 == 0.0 && on(p, q, a))
+            || (d4 == 0.0 && on(p, q, b))
+    };
+    if (0..n).any(|i| match (poly.get(i), poly.get((i + 1) % n)) {
+        (Some(a), Some(b)) => meets(*a, *b),
+        _ => false,
+    }) {
+        return true;
+    }
+    // Wholly inside: its middle is (even-odd).
+    let m = (p + q) * 0.5;
+    let mut inside = false;
+    for i in 0..n {
+        let (Some(a), Some(b)) = (poly.get(i), poly.get((i + n - 1) % n)) else { continue };
+        if (a.y > m.y) != (b.y > m.y) && m.x < (b.x - a.x) * (m.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 /// The 3D path of a run: its plan points at their segments' heights (a change of height is a
@@ -1131,6 +1191,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         .get_key_value(rl.underground_raceway.as_str())
         .map(|(k, _)| (k.clone(), Source::from_doc(SourceKind::Default, &rl.underground_raceway_source)));
     let ve_feeders = super::super::valueeng::approved_feeders(d);
+    // The feeders that are branch circuits of their panel (Q6749): their pieces carry the circuit.
+    let branch_feeders = super::super::branchfeed::labels(sp);
     let mut paths: BTreeMap<GroupKey, (Method, Vec<Path3>)> = BTreeMap::new();
     let mut cable_circuits: BTreeSet<String> = BTreeSet::new();
     // The buried runs seen so far by their route: the next identical one is another conduit.
@@ -1284,6 +1346,10 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         let panel = match feeder.and_then(|fi| sp.mep.feeders.get(fi)) {
             Some(f) => f.from.clone(),
             None => panel,
+        };
+        let circuit = match feeder.and_then(|fi| branch_feeders.get(&fi)) {
+            Some(b) => b.label.clone(),
+            None => circuit,
         };
         let key = GroupKey { system: r.system.clone(), level: level.name.clone(), circuit_tag: ctag, cable, buried, steel, copy };
         let devices: Vec<Handle> = pathway
@@ -1470,6 +1536,19 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
     } else {
         Vec::new()
     };
+    // The face each wall device stands on (Q6746): its recorded face, unless it stands on the
+    // wall's other face (moved across its wall by hand: a move keeps the face it was given). Its
+    // box is built on the face it stands on, and the device records that face.
+    let face_now: HashMap<Handle, Vec2> = devices
+        .iter()
+        .filter_map(|(h, level, ps, _, plan, z0, z1)| {
+            let o = face_of(ps)?;
+            let c = plan.center();
+            let f = super::super::propfill::wall_face(&walls, level, c, super::super::propfill::HOST_SNAP_FT * upf, Some((z0 + z1) / 2.0))?;
+            (f.out.dot(o) < -0.5 && (c - f.at).dot(f.out) > -f.thick / 2.0).then_some((*h, f.out))
+        })
+        .collect();
+    let face_at = |h: &Handle, ps: &Props| face_now.get(h).copied().or_else(|| face_of(ps));
     // Another trade's devices (Q6167): a box and ring only where the documents make them ours.
     let scope = super::super::scope::decisions(d);
     let sr = super::super::scope::rules();
@@ -1498,6 +1577,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
     let mut spots: Vec<GangSpot> = Vec::new();
     // The key a keynote saying to gang them gives the devices it points at.
     let mut spot_keys: Vec<String> = Vec::new();
+    // Each spot's device's width along its wall.
+    let mut spot_width: Vec<f64> = Vec::new();
     for (h, level, ps, layer, plan, z0, z1) in &devices {
         let kind = ps.get("kind").map(Prop::text).unwrap_or_default();
         let Some(family) = box_kind(&kind, layer).and_then(|bk| rl.gang_family(bk)) else { continue };
@@ -1507,10 +1588,13 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 !x.ours_for(&kind, &fa).iter().any(|i| i.item == "box")
             });
         let at_ceiling = ceiling_of(level).is_some_and(|c| *z1 >= c - upf);
-        let wall = face_of(ps).filter(|_| !theirs_no_box && !at_ceiling && ps.get("misplaced").is_none() && !brackets.contains_key(h));
+        let wall = face_at(h, ps).filter(|_| !theirs_no_box && !at_ceiling && ps.get("misplaced").is_none() && !brackets.contains_key(h));
         let Some(normal) = wall else { continue };
         spot_devs.push(*h);
-        spot_keys.push(ps.get("gang_with").map(Prop::text).unwrap_or_default());
+        // A device placed by hand stands where it was put: a keynote never gangs it with others
+        // away from it (Q6746); side by side it still gangs.
+        spot_keys.push(if pinned.contains(h) { String::new() } else { ps.get("gang_with").map(Prop::text).unwrap_or_default() });
+        spot_width.push((plan.max - plan.min).dot(Vec2::new(normal.y.abs(), normal.x.abs())));
         // A device the build moved for the field (Q6252) gangs as where the documents draw it:
         // symbols drawn together gang, a device moved beside another doesn't.
         // One placed by hand gangs where it stands (its earlier correction is not its spot now).
@@ -1522,8 +1606,43 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
     let mut gangs: Vec<Vec<Handle>> = Vec::new();
     // The keynote that ganged a group, by group (none: its devices' distance did).
     let mut gang_note: HashMap<usize, String> = HashMap::new();
-    let by_distance = gang_groups(&spots, rl.gang.reach_in * inch, rl.gang.height_in * inch, rl.gang.face_in * inch, rl.gang.max);
-    for (g, key) in keyed_groups(&spots, &spot_keys, by_distance, &rl.gang.power_families, rl.gang.max) {
+    // Devices share a box only in one room (Q6746): no wall stands between them in front of their
+    // faces. A device placed by hand shares one only side by side with the next (at most the
+    // rules' gap between them, at one height): a person set it where it is.
+    let room_walls: Vec<(&str, Bounds2, &[Vec2], [f64; 2])> = walls
+        .iter()
+        .filter_map(|(l, _, poly, zr)| {
+            let bb = Bounds2::from_points(poly.iter().copied());
+            (!bb.is_empty() && poly.len() >= 3).then_some((l.as_deref().unwrap_or(""), bb, poly.as_slice(), *zr))
+        })
+        .collect();
+    let probe = rl.gang.room_probe_in.max(0.0) * inch;
+    let may_share = |i: usize, j: usize| -> bool {
+        let (Some(a), Some(b)) = (spots.get(i), spots.get(j)) else { return false };
+        let hand = [i, j].iter().any(|k| spot_devs.get(*k).is_some_and(|h| pinned.contains(h)));
+        if hand {
+            let along = a.normal.perp() * (1.0 / a.normal.len().max(1e-9));
+            let widths = spot_width.get(i).copied().unwrap_or(0.0) + spot_width.get(j).copied().unwrap_or(0.0);
+            let gap = (b.at - a.at).dot(along).abs() - widths / 2.0;
+            if gap > rl.gang.placed_gap_in * inch + 1e-9 || (a.z - b.z).abs() > rl.gang.placed_height_in * inch + 1e-9 {
+                return false;
+            }
+        }
+        let unit = |n: Vec2| n * (1.0 / n.len().max(1e-9));
+        let (p, q) = (a.at + unit(a.normal) * probe, b.at + unit(b.normal) * probe);
+        let z = (a.z + b.z) / 2.0;
+        !room_walls.iter().any(|(l, bb, poly, zr)| {
+            (l.is_empty() || l.eq_ignore_ascii_case(&a.level))
+                && (!zr[0].is_finite() || (zr[0] <= z && z <= zr[1]))
+                && p.x.max(q.x) >= bb.min.x
+                && p.x.min(q.x) <= bb.max.x
+                && p.y.max(q.y) >= bb.min.y
+                && p.y.min(q.y) <= bb.max.y
+                && segment_crosses(poly, p, q)
+        })
+    };
+    let by_distance = gang_groups(&spots, rl.gang.reach_in * inch, rl.gang.height_in * inch, rl.gang.face_in * inch, rl.gang.max, &may_share);
+    for (g, key) in keyed_groups(&spots, &spot_keys, by_distance, &rl.gang.power_families, rl.gang.max, &may_share) {
         let hs: Vec<Handle> = g.iter().filter_map(|i| spot_devs.get(*i).copied()).collect();
         if let Some(k) = key {
             // The keynote by the devices (their `keynotes`), else the key's own words.
@@ -1759,7 +1878,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         } else {
             (plan.center(), (z0 + z1) / 2.0)
         };
-        let out = face_of(ps);
+        let out = face_at(h, ps);
         let [bw, bh, bd] = br.dims_in.map(|v| v.max(0.5) / 12.0 * upf);
         let floor = sp.level(level).map_or(0.0, |l| l.elevation_ft * upf);
         let mut wall_of_box: Option<Handle> = None;
@@ -1821,8 +1940,10 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             a.extra.push(("box_needed", why_box(dec), dec.source.clone()));
         }
         if n_gang > 1 {
-            let why =
-                keynoted.map_or_else(|| rl.gang.source.clone(), |note| format!("{note}: {}", super::super::keynotes::device_rules().gang_source));
+            let why = keynoted.map_or_else(
+                || format!("{} — {}", rl.gang.source, rl.gang.placed_source),
+                |note| format!("{note}: {} — {}", super::super::keynotes::device_rules().gang_source, rl.gang.placed_source),
+            );
             a.extra.push(("gang", n_gang.to_string(), why));
             a.extra.push(("devices", members.iter().map(|m| m.hex()).collect::<Vec<_>>().join(","), "computed".into()));
         }
@@ -3110,7 +3231,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
 
     // -- The raceways' supports beyond their straps (Q6353): banks on strut, risers clamped at
     // each floor. --
-    let (support_report, dropped) = support_atoms(sp, &mut atoms, upf, tol);
+    let framing_over = |level: &str| frame_cols.get_or_init(|| FrameCols::of(dr, sp, &moves, upf)).overhead(level, upf);
+    let (support_report, dropped) = support_atoms(dr, sp, &mut atoms, upf, tol, &framing_over);
 
     // -- Into the model: each atom an element; then what it connects to, by handle. --
     let mut handles: Vec<Option<Handle>> = Vec::with_capacity(atoms.len());
@@ -3318,6 +3440,14 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                     super::super::provenance::correct(&mut ps, &c, old.source.clone());
                 }
             }
+            // It stands on its wall's other face (moved across by hand): the face it is on now.
+            if let Some(n) = face_now.get(&dev) {
+                ps.set(
+                    "face_normal",
+                    Prop::new(format!("{:.3},{:.3}", n.x, n.y), Source::computed())
+                        .with_note("the face it stands on (moved across its wall): its box is on this face"),
+                );
+            }
             ps.set("box", Prop::new(bx.hex(), Source::computed()).with_note("the box it is set in"));
             ps.set("connects", Prop::new(bx.hex(), Source::computed()));
             if fed.is_empty() {
@@ -3492,19 +3622,39 @@ fn open_above(level: &str) -> bool {
 
 /// The raceways' supports beyond straps (Q6353, [`super::supports`]): the legs of every raceway
 /// stick above its floor, the straps on them, the floors over the lowest; the new pieces join
-/// `atoms`, and the straps they replace are returned so the build leaves them out.
-fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, tol: f64) -> (Value, BTreeSet<usize>) {
-    use super::supports::{Leg, Strap, plan};
+/// `atoms`, and the straps they replace are returned so the build leaves them out. A trapeze's
+/// rods hang from the framing members `framing` gives over a level (Q6747), else from the
+/// structure over it ([`structure_top`]).
+fn support_atoms(
+    d: &Drawing,
+    sp: &BuildingSpec,
+    atoms: &mut Vec<(Atom, AtomCtx)>,
+    upf: f64,
+    tol: f64,
+    framing: &dyn Fn(&str) -> Option<std::sync::Arc<super::supports::Overhead>>,
+) -> (Value, BTreeSet<usize>) {
+    use super::supports::{Leg, Overhead, Strap, plan};
     let rl = rules();
     let sr = &rl.supports;
     let heights = super::super::ceilheight::Rule::load();
-    // Each level's floor, the structure over it, and whether nothing is built over it (a roof or
-    // a parapet's top: its raceways stand on the surface, Q6685).
-    let mut floor_of: HashMap<String, (f64, Option<f64>, bool)> = HashMap::new();
+    // Each level's floor, the structure over it and what gives it, whether nothing is built over
+    // it (a roof or a parapet's top: its raceways stand on the surface, Q6685), and the framing
+    // members over it (Q6747).
+    type FloorOf = (f64, Option<f64>, &'static str, bool, Option<std::sync::Arc<Overhead>>);
+    let mut floor_of: HashMap<String, FloorOf> = HashMap::new();
+    let wants = atoms.iter().any(|(a, _)| a.kind == "conduit");
+    let mut framing_over: BTreeMap<String, Value> = BTreeMap::new();
+    let floors = if wants { framed_floors(d) } else { HashMap::new() };
     for l in sp.levels.iter().take(MAX_LEVELS_LOOKED) {
         let open = open_above(&l.name);
-        let top = if open { None } else { super::super::ceilingseat::structure_under(sp, &l.name, &heights).map(|h| (l.elevation_ft + h) * upf) };
-        floor_of.insert(l.name.to_ascii_lowercase(), (l.elevation_ft * upf, top, open));
+        let (top, from) = if open { (None, "") } else { structure_top(&floors, sp, l, &heights).map_or((None, ""), |(h, w)| (Some(h * upf), w)) };
+        let over = if open || !wants { None } else { framing(&l.name) };
+        if let Some(o) = &over {
+            let (n, ext) = o.summary();
+            let r0 = |v: f64| v.round();
+            framing_over.insert(l.name.clone(), json!({"members": n, "plan": ext.map(|(a, b)| json!([[r0(a.x), r0(a.y)], [r0(b.x), r0(b.y)]]))}));
+        }
+        floor_of.insert(l.name.to_ascii_lowercase(), (l.elevation_ft * upf, top, from, open, over));
     }
     let mut floors: Vec<f64> = sp.levels.iter().take(MAX_LEVELS_LOOKED).map(|l| l.elevation_ft * upf).filter(|z| z.is_finite()).collect();
     floors.sort_by(f64::total_cmp);
@@ -3518,7 +3668,8 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
         match a.kind {
             "conduit" => {
                 let Some(rw) = rl.raceways.get(&a.ty) else { continue };
-                let (floor, top, open) = floor_of.get(&ctx.level.to_ascii_lowercase()).copied().unwrap_or((f64::NEG_INFINITY, None, false));
+                let (floor, top, top_from, open, over) =
+                    floor_of.get(&ctx.level.to_ascii_lowercase()).cloned().unwrap_or((f64::NEG_INFINITY, None, "", false, None));
                 let n = run_ids.len();
                 let run = if ctx.run.is_empty() { usize::MAX - i } else { *run_ids.entry(ctx.run.clone()).or_insert(n) };
                 let pts: Vec<Vec3> = if a.path.len() >= 2 { a.path.clone() } else { vec![a.a, a.b] };
@@ -3538,7 +3689,9 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
                         size: a.size.clone(),
                         ty: a.ty.clone(),
                         top_z: top,
+                        top_from,
                         rests_on: (open && floor.is_finite()).then_some(floor),
+                        over: over.clone(),
                     });
                 }
             }
@@ -3574,6 +3727,14 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
         *by_kind.entry(p.atom.kind).or_default() += 1;
         made.push((p.atom, ctx));
     }
+    // The rods not on a member, where they are (level, plan point): for review (Q6747).
+    let off_member: Vec<Value> = made
+        .iter()
+        .filter(|(a, _)| a.kind == "rod")
+        .filter(|(a, _)| a.extra.iter().any(|x| x.0 == "hangs_from" && !x.1.ends_with(" over it") && !x.1.contains("bridged")))
+        .take(40)
+        .map(|(a, c)| json!({"level": c.level, "at": [(a.a.x * 10.0).round() / 10.0, (a.a.y * 10.0).round() / 10.0, (a.a.z * 10.0).round() / 10.0]}))
+        .collect();
     let n = made.len();
     atoms.extend(made);
     for (old, new) in planned.back {
@@ -3599,9 +3760,79 @@ fn support_atoms(sp: &BuildingSpec, atoms: &mut Vec<(Atom, AtomCtx)>, upf: f64, 
         "roofBases": planned.roof_bases,
         "strutFt": r1(planned.strut_ft),
         "rodFt": r1(planned.rod_ft),
+        // What the rods hang from (Q6747): a framing member over them, a strut bridged across two
+        // members' bottoms, the framing's bottom with no member within reach, the structure where
+        // no member is built over the level.
+        "rodTops": {
+            "onMember": planned.rods_on_member,
+            "besideMember": planned.rods_beside_member,
+            "onStructure": planned.rods_on_structure,
+            "trapezesMoved": planned.trapezes_moved,
+            "rodsSlid": planned.rods_slid,
+            "onBridge": planned.rods_on_bridge,
+            "stretchesInFraming": planned.stretches_in_framing,
+            "framingOverLevels": framing_over,
+            "offMemberSample": off_member,
+            "source": sr.member_source,
+        },
         "source": sr.bank_source,
     });
     (report, planned.dropped)
+}
+
+/// The underside of the structure over a level (feet above the datum) and what gives it, where
+/// no framing member is built over it (Q6747): its documented framing (the next storey's floor
+/// framing or the roof's, [`ceilheight::structure_over`]); else the floor over it as built from
+/// its documents (its topping, deck and the members its notes name under them); else the slab.
+fn structure_top(
+    floors: &HashMap<String, f64>,
+    sp: &BuildingSpec,
+    l: &cadaddy_walk3d::Level,
+    heights: &super::super::ceilheight::Rule,
+) -> Option<(f64, &'static str)> {
+    if let Some((s, _)) = super::super::ceilheight::structure_over(sp, &l.name, heights)
+        && s.is_finite()
+        && s > l.elevation_ft
+        && s <= l.elevation_ft + l.height_ft
+    {
+        return Some((s, "the documented framing over it"));
+    }
+    if let Some(s) = assembly_under(floors, sp, l) {
+        return Some((s, "the floor assembly over it"));
+    }
+    super::super::ceilingseat::structure_under(sp, &l.name, heights).map(|h| (l.elevation_ft + h, "the slab over it"))
+}
+
+/// Each level's framed floor as built (by its lowercased name): the deepest of its floor
+/// elements' build-ups whose documents name the members under the deck (Q6408), inches: topping,
+/// deck and members.
+fn framed_floors(d: &Drawing) -> HashMap<String, f64> {
+    let mut out: HashMap<String, f64> = HashMap::new();
+    for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("floor")).take(MAX_FLOORS_LOOKED) {
+        let Some(level) = super::super::bspec::made_level(e) else { continue };
+        let Some(b) = super::super::floorasm::of_element(e).filter(|b| b.framed) else { continue };
+        let Some((member, _)) = b.member else { continue };
+        let inches = member + b.topping_in.unwrap_or(0.0) + b.deck_in.unwrap_or(0.0);
+        if inches.is_finite() && inches > 0.0 {
+            let x = out.entry(level.to_ascii_lowercase()).or_insert(inches);
+            *x = x.max(inches);
+        }
+    }
+    out
+}
+
+/// The bottom of the floor built over a level (feet above the datum) where its documents name the
+/// members under its deck ([`framed_floors`]): the next storey's elevation less its topping, deck
+/// and members. None where no such floor is built.
+fn assembly_under(floors: &HashMap<String, f64>, sp: &BuildingSpec, l: &cadaddy_walk3d::Level) -> Option<f64> {
+    let top = l.elevation_ft + l.height_ft;
+    if !(top.is_finite() && l.height_ft > 0.0) {
+        return None;
+    }
+    let above = sp.storeys().into_iter().filter(|(_, e)| (*e - top).abs() < 0.5 && *e > l.elevation_ft).map(|(n, _)| n).next()?;
+    let at = sp.level(&above).map(|a| a.elevation_ft).filter(|e| e.is_finite())?;
+    let s = at - floors.get(&above.to_ascii_lowercase())? / 12.0;
+    (s.is_finite() && s > l.elevation_ft && s <= top).then_some(s)
 }
 
 /// The splices in every box and every luminaire's own junction box (Q6349): from the
@@ -4177,16 +4408,25 @@ fn drop_top(pts: &[Vec3], end: usize, upf: f64) -> f64 {
 /// the level's plan; Q6631): where a run's drop into a box may not stand.
 #[derive(Default)]
 struct FrameCols {
-    /// By level (lowercased): each member's centreline ends, half its thickness, its bottom and top.
-    by_level: HashMap<String, Vec<(Vec2, Vec2, f64, f64, f64)>>,
+    /// By level (lowercased): each member's centreline ends, half its thickness, its bottom and
+    /// top, and what it is (`joist`, `truss`, `rim`).
+    by_level: HashMap<String, Vec<(Vec2, Vec2, f64, f64, f64, &'static str)>>,
 }
 
 impl FrameCols {
     fn of(d: &Drawing, sp: &BuildingSpec, moves: &HashMap<String, Vec2>, upf: f64) -> FrameCols {
         let members = super::super::tradeatoms::framing_members(d, sp);
+        // The members come on each level's own plan; the pieces are cut where the level's built
+        // objects stand now: a stacked model's runs are moved by its stacking move before they
+        // are cut again (`conduit.reroute`), none before the build stacks. The same move onto the
+        // members (Q6747: an upper storey's rods found no joist over them).
+        let now = level_offsets(d);
         let by_level = super::super::conduitroute::framing_over_levels(d, sp, &members, moves, upf)
             .into_iter()
-            .map(|(k, v)| (k, v.into_iter().map(|(o, f)| (f.a, f.b, f.t / 2.0, o.lo.z, o.hi.z)).collect()))
+            .map(|(k, v)| {
+                let off = now.get(&k).copied().unwrap_or(Vec2::new(0.0, 0.0));
+                (k, v.into_iter().map(|(o, f)| (f.a + off, f.b + off, f.t / 2.0, o.lo.z, o.hi.z, frame_word(f.kind))).collect())
+            })
             .collect();
         FrameCols { by_level }
     }
@@ -4200,7 +4440,37 @@ impl FrameCols {
         }
         let (lo, hi) = (at.z.min(top), at.z.max(top));
         let p = Vec2::new(at.x, at.y);
-        !list.iter().any(|(a, b, half, zb, zt)| hi > *zb && lo < *zt && super::super::conduitroute::seg_dist(p, *a, *b) < half + r)
+        !list.iter().any(|(a, b, half, zb, zt, _)| hi > *zb && lo < *zt && super::super::conduitroute::seg_dist(p, *a, *b) < half + r)
+    }
+
+    /// The members over `level` a trapeze's rods hang from (Q6747); None where none is built.
+    fn overhead(&self, level: &str, upf: f64) -> Option<std::sync::Arc<super::supports::Overhead>> {
+        let list = self.by_level.get(&level.to_ascii_lowercase()).filter(|l| !l.is_empty())?;
+        let members = list.iter().map(|&(a, b, half, z0, z1, kind)| super::supports::Member { a, b, half, z0, z1, kind }).collect();
+        let o = super::supports::Overhead::new(members, upf);
+        (!o.is_empty()).then(|| std::sync::Arc::new(o))
+    }
+}
+
+/// How far each level's built objects stand from its own plan now (lowercased level name): the
+/// stacking move a stacked model's objects took, none before the build stacks them.
+fn level_offsets(d: &Drawing) -> HashMap<String, Vec2> {
+    let mut out: HashMap<String, Vec2> = HashMap::new();
+    for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).is_some()) {
+        if let Some(l) = super::super::bspec::made_level(e) {
+            out.entry(l.to_ascii_lowercase()).or_insert_with(|| super::super::bspec::stacked_by(e));
+        }
+    }
+    out
+}
+
+/// A framing member's kind as a word.
+fn frame_word(k: super::super::conduitroute::FrameKind) -> &'static str {
+    use super::super::conduitroute::FrameKind;
+    match k {
+        FrameKind::Truss => "truss",
+        FrameKind::Rim => "rim board",
+        FrameKind::IJoist | FrameKind::SawnJoist => "joist",
     }
 }
 
@@ -4750,6 +5020,22 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_runs_into_a_wall_footprint_when_it_crosses_touches_or_lies_in_it() {
+        let wall = [Vec2::new(117.0, 6.0), Vec2::new(123.0, 6.0), Vec2::new(123.0, 138.0), Vec2::new(117.0, 138.0)];
+        // Across the partition in front of the south wall: two rooms.
+        assert!(segment_crosses(&wall, Vec2::new(110.0, 11.0), Vec2::new(130.0, 11.0)));
+        // Both in one room beside it, or past its end.
+        assert!(!segment_crosses(&wall, Vec2::new(100.0, 11.0), Vec2::new(116.0, 11.0)));
+        assert!(!segment_crosses(&wall, Vec2::new(110.0, 2.0), Vec2::new(130.0, 2.0)));
+        // Wholly inside it; touching its face.
+        assert!(segment_crosses(&wall, Vec2::new(118.0, 20.0), Vec2::new(122.0, 30.0)));
+        assert!(segment_crosses(&wall, Vec2::new(110.0, 20.0), Vec2::new(117.0, 20.0)));
+        // Hostile: too few points, not numbers.
+        assert!(!segment_crosses(&wall[..2], Vec2::new(110.0, 11.0), Vec2::new(130.0, 11.0)));
+        assert!(!segment_crosses(&wall, Vec2::new(f64::NAN, 11.0), Vec2::new(130.0, f64::NAN)));
+    }
+
+    #[test]
     fn a_run_turns_down_at_its_knockout_on_its_way_in_never_past_it_and_back() {
         // Q6552: from the west at 100 to the box's centre; its knockout is 1-1/2" short of it.
         let mut pts = vec![Vec3::new(0.0, 0.0, 100.0), Vec3::new(48.0, 0.0, 100.0), Vec3::new(48.0, 0.0, 20.0)];
@@ -4804,8 +5090,9 @@ mod tests {
     fn a_drop_into_a_knockout_never_stands_in_a_framing_member() {
         // Q6631: an I-joist (1-3/4" wide, 90 to 110 sheet inches) runs square to the box's long
         // way over one of its knockouts; a run's drop there would go through the joist's depth.
-        let joist_at =
-            |x: f64| FrameCols { by_level: HashMap::from([("l1".to_string(), vec![(Vec2::new(x, -50.0), Vec2::new(x, 50.0), 0.875, 90.0, 110.0)])]) };
+        let joist_at = |x: f64| FrameCols {
+            by_level: HashMap::from([("l1".to_string(), vec![(Vec2::new(x, -50.0), Vec2::new(x, 50.0), 0.875, 90.0, 110.0, "joist")])]),
+        };
         let r = (1.5 - 0.5) / 2.0;
         let in_joist = |q: Vec3, x: f64| (q.x - x).abs() < 0.875 + r;
         // The column's own test: under the joist's bottom, or beside it, it is clear.

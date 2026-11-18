@@ -42,8 +42,14 @@ use super::tokens;
 pub const ENTITY_CHUNK: usize = 1024;
 /// The schema version of each chunk type this reader and writer know.
 const V1: u16 = 1;
-/// Longest building spec or tours text kept (hostile files).
-const MAX_TEXT: usize = 64 << 20;
+/// Longest text part read (hostile files), and so the longest one written: a save never writes a
+/// part this reader would refuse.
+pub(super) const MAX_TEXT: usize = 64 << 20;
+/// Longest overrides part read. The override store is written in parts of [`OVERRIDES_PART`]
+/// bytes; this also takes the one long part an earlier writer made of a large store (Q6774).
+pub(super) const MAX_OVERRIDES_TEXT: usize = 1 << 30;
+/// About how long each part of a large override store is written.
+pub(super) const OVERRIDES_PART: usize = 32 << 20;
 /// The chunk types that are not text: structure, the embedded files and the preview.
 const BINARY_PARTS: [&[u8; 4]; 10] = [b"MANI", b"HEAD", b"TABL", b"BLKS", b"ENTS", b"LAYO", b"FRGN", b"EMBD", b"THMB", b"SHTI"];
 /// The text parts (JSON or plain text, one chunk each, rewritten when their bytes change) and what
@@ -91,6 +97,92 @@ pub(super) fn text_of<'a>(d: &'a Drawing, tag: &[u8; 4]) -> Option<std::borrow::
     }
 }
 
+/// The text parts of `d` as written, in [`TEXT_PARTS`] order, each one chunk: the override store in
+/// as many as it takes ([`overrides_parts`]). A part the reader would refuse is an error: the save
+/// fails rather than write what the next open drops (Q6774).
+pub(super) fn text_parts(d: &Drawing) -> Result<Vec<([u8; 4], std::borrow::Cow<'_, str>)>, String> {
+    let mut out = Vec::new();
+    for (tag, what) in TEXT_PARTS {
+        let Some(t) = text_of(d, tag) else { continue };
+        if tag == b"OVRD" {
+            out.extend(overrides_parts(t)?.into_iter().map(|p| (*tag, p)));
+            continue;
+        }
+        if t.len() > MAX_TEXT {
+            return Err(too_long(what, t.len(), MAX_TEXT));
+        }
+        out.push((*tag, t));
+    }
+    Ok(out)
+}
+
+fn too_long(what: &str, len: usize, max: usize) -> String {
+    format!(
+        "the {what} take {} MB, more than a .cdy file holds in one part ({} MB): not saved, so nothing is lost at the next open",
+        len >> 20,
+        max >> 20
+    )
+}
+
+/// The override store's text as the parts written: as it is when it fits in one part; else split
+/// into stores of a run of items each ([`cadaddy_doc::overrides::Overrides::to_parts`]). A store
+/// the reader couldn't read (kept as it was, [`read_overrides`]) is written back as it was read.
+fn overrides_parts(t: std::borrow::Cow<'_, str>) -> Result<Vec<std::borrow::Cow<'_, str>>, String> {
+    use std::borrow::Cow;
+    // Unread parts kept side by side: each written back as it was.
+    if t.starts_with('[')
+        && let Ok(kept) = serde_json::from_str::<Vec<String>>(&t)
+    {
+        if let Some(long) = kept.iter().find(|p| p.len() > MAX_OVERRIDES_TEXT) {
+            return Err(too_long("overrides", long.len(), MAX_OVERRIDES_TEXT));
+        }
+        return Ok(kept.into_iter().map(Cow::Owned).collect());
+    }
+    if t.len() <= OVERRIDES_PART {
+        return Ok(vec![t]);
+    }
+    match cadaddy_doc::overrides::Overrides::from_json(&t) {
+        Ok(o) => Ok(o.to_parts(OVERRIDES_PART, MAX_OVERRIDES_TEXT)?.into_iter().map(Cow::Owned).collect()),
+        Err(_) if t.len() <= MAX_OVERRIDES_TEXT => Ok(vec![t]),
+        Err(_) => Err(too_long("overrides", t.len(), MAX_OVERRIDES_TEXT)),
+    }
+}
+
+/// Put the override store's parts (`parts`, in file order) into `d`: read and put together. When
+/// they don't read (damaged, or a newer CADaddy's), they are kept as they were and noted: the
+/// next save writes them back unchanged, and the engine refuses to change a store it can't read,
+/// so they are never saved over (Q6774: they were dropped, and the next save kept only the
+/// overrides made since).
+fn read_overrides(d: &mut Drawing, parts: Vec<Vec<u8>>, notes: &mut Vec<String>) {
+    if parts.is_empty() {
+        return;
+    }
+    let mut texts = Vec::with_capacity(parts.len());
+    for p in parts {
+        match String::from_utf8(p).ok().filter(|t| t.len() <= MAX_OVERRIDES_TEXT) {
+            Some(t) => texts.push(t),
+            None => notes.push("a part of the overrides couldn't be read and was left out".into()),
+        }
+    }
+    if texts.is_empty() {
+        notes.push("the overrides couldn't be read".into());
+        return;
+    }
+    match cadaddy_doc::overrides::Overrides::from_parts(&texts).and_then(|o| o.to_json().map_err(|e| format!("overrides: {e}"))) {
+        Ok(t) => d.overrides = Some(t).into(),
+        Err(e) => {
+            notes.push(format!(
+                "the overrides couldn't be read ({e}); they are kept as they are: saving keeps them, and they can't be changed until they read"
+            ));
+            let kept = match texts.len() {
+                1 => texts.pop(),
+                _ => serde_json::to_string(&texts).ok(),
+            };
+            d.overrides = kept.into();
+        }
+    }
+}
+
 /// Put the text of the part `tag` into `d`, checked as the DXF reader checks it; what doesn't read
 /// is noted and left out.
 fn set_text(d: &mut Drawing, tag: &[u8; 4], data: Vec<u8>, notes: &mut Vec<String>) {
@@ -107,10 +199,6 @@ fn set_text(d: &mut Drawing, tag: &[u8; 4], data: Vec<u8>, notes: &mut Vec<Strin
         b"PRTS" => d.parts = Some(text).into(),
         b"SCH4" => match cadaddy_walk3d::fourd::Schedule4d::from_json(Some(&text)) {
             Ok(s) => d.schedule4d = s.to_json().into(),
-            Err(e) => notes.push(format!("the {what} couldn't be read: {e}")),
-        },
-        b"OVRD" => match cadaddy_doc::overrides::Overrides::from_json(&text) {
-            Ok(o) => d.overrides = o.to_json().ok().into(),
             Err(e) => notes.push(format!("the {what} couldn't be read: {e}")),
         },
         // Any JSON object (the engine checks it when it reads it).
@@ -199,7 +287,12 @@ impl Meter {
     }
     /// `n` inflated bytes let go.
     fn release(&self, n: usize) {
-        let _ = self.held.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |h| Some(h.saturating_sub(n as u64)));
+        // A compare-and-swap loop: `fetch_update` is deprecated on newer toolchains, and its new
+        // name is missing on older ones.
+        let mut h = self.held.load(Ordering::Relaxed);
+        while let Err(now) = self.held.compare_exchange_weak(h, h.saturating_sub(n as u64), Ordering::Relaxed, Ordering::Relaxed) {
+            h = now;
+        }
     }
     fn nanos(counter: &AtomicU64) -> Duration {
         Duration::from_nanos(counter.load(Ordering::Relaxed))
@@ -757,6 +850,8 @@ pub fn read_with(bytes: &[u8], park: bool) -> Result<(Drawing, ReadReport), Stri
     d.layouts.clear();
     let mut model = EntityStore::new();
     let mut have_tables = false;
+    // The override store's parts, put together after the loop.
+    let mut overrides: Vec<Vec<u8>> = Vec::new();
     for c in prepared {
         let c = match c {
             Prepared::Objects(objects) => {
@@ -828,6 +923,10 @@ pub fn read_with(bytes: &[u8], park: bool) -> Result<(Drawing, ReadReport), Stri
         }
         if c.tag == super::sheets::TAG {
             // Used before the chunks were read (`read_with`).
+            continue;
+        }
+        if &c.tag == b"OVRD" {
+            overrides.push(c.data);
             continue;
         }
         if is_text(&c.tag) {
@@ -952,6 +1051,7 @@ pub fn read_with(bytes: &[u8], park: bool) -> Result<(Drawing, ReadReport), Stri
             _ => {}
         }
     }
+    read_overrides(&mut d, overrides, &mut rep.notes);
     if !have_tables {
         rep.notes.push("the tables were missing; the standard ones are used".into());
     }

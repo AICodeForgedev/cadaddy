@@ -223,6 +223,88 @@ pub(crate) fn door_swing(e: &Entity) -> Option<[Vec2; 3]> {
     }
 }
 
+/// A built door's two faces on its level's plan (Q6765): the middle of its opening on its wall's
+/// line, the unit normal square to the wall (towards the side its leaf opens into, when that is
+/// known), half its wall's thickness and the opening's width. Taken from the opening's jambs
+/// (else the swing's hinge and shut end): its mesh's box holds the leaf standing open across the
+/// wall, so the box's short side says nothing of which way the wall runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DoorFaces {
+    pub mid: Vec2,
+    pub normal: Vec2,
+    pub half: f64,
+    pub width: f64,
+    /// `normal` points into the side the leaf opens into (its swing, else its leaves' side).
+    pub swing_known: bool,
+}
+
+/// [`DoorFaces`] of a built door; `None` for an element with neither an opening nor a swing.
+pub(crate) fn door_faces(e: &Entity) -> Option<DoorFaces> {
+    // The opening and swing are recorded on the level's plan; a stacked level's mesh (and its
+    // rooms) moved by the stacking move it records.
+    let moved = super::bspec::stacked_by(e);
+    let moved = if moved.is_finite() { moved } else { Vec2::ZERO };
+    let swing = door_swing(e).map(|ps| ps.map(|p| p + moved));
+    let (a, b) = match (door_opening(e).map(|ps| ps.map(|p| p + moved)), swing) {
+        (Some([a, b]), _) => (a, b),
+        (None, Some([hinge, _, shut])) => (hinge, shut),
+        _ => return None,
+    };
+    let width = a.dist(b);
+    if !(width.is_finite() && width > 1e-9) {
+        return None;
+    }
+    let mid = a.mid(b);
+    let mut normal = ((b - a) * (1.0 / width)).perp();
+    // Its mesh square to the wall: the frame stands half the wall out on each side, the open
+    // leaf further on the side it opens into.
+    let (lo, hi) = match &e.kind {
+        EntityKind::Mesh(m) => m
+            .vertices
+            .iter()
+            .take(100_000)
+            .map(|v| (Vec2::new(v.x, v.y) - mid).dot(normal))
+            .filter(|t| t.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), t| (l.min(t), h.max(t))),
+        _ => (f64::NAN, f64::NAN),
+    };
+    let measured = lo.is_finite() && hi.is_finite();
+    let swung = swing
+        .map(|[_, open, _]| (open - mid).dot(normal))
+        .filter(|t| t.is_finite() && t.abs() > 1e-9)
+        .or_else(|| (measured && (hi + lo).abs() > 0.25 * width).then_some(hi + lo));
+    if swung.is_some_and(|t| t < 0.0) {
+        normal = -normal;
+    }
+    // The side without the leaf is the frame's alone: half the wall.
+    let half = if measured { (-lo).min(hi).clamp(0.0, width) } else { 0.0 };
+    Some(DoorFaces { mid, normal, half, width, swing_known: swung.is_some() })
+}
+
+/// The points a door's rooms are looked up at (Q6765): for each face of its wall, square to the
+/// wall from the opening's middle, a few inches past the face, then further (18", and past the
+/// swing: a room traced round a drawn swing leaves its quarter circle out), nearest first. First
+/// the side the door opens from, then the side its leaf opens into. `upf`: units per foot.
+pub(crate) fn door_face_probes(f: &DoorFaces, upf: f64) -> [Vec<Vec2>; 2] {
+    let inch = if upf.is_finite() && upf > 0.0 { upf / 12.0 } else { 1.0 };
+    let steps = [3.0 * inch, 6.0 * inch, 18.0 * inch, 0.95 * f.width, 1.25 * f.width];
+    let side = |sign: f64| steps.iter().map(|t| f.mid + f.normal * (sign * (f.half + t))).filter(|p| p.is_finite()).collect::<Vec<_>>();
+    [side(-1.0), side(1.0)]
+}
+
+/// The rooms on a door's two sides from its [`door_face_probes`] (`at`: the room holding a
+/// point): the side it opens from by its nearest room; the side its leaf opens into by its
+/// nearest room other than that one, else that one (a cross-corridor door's). A room traced
+/// through the open doorway takes the swing's quarter circle from the room the door opens into;
+/// that lobe never makes the door open into the room it opens from.
+pub(crate) fn door_side_rooms<'a, R>(probes: &[Vec<Vec2>; 2], at: impl Fn(Vec2) -> Option<&'a R>) -> (Option<&'a R>, Option<&'a R>) {
+    let [behind, ahead] = probes;
+    let from = behind.iter().find_map(|p| at(*p));
+    let found: Vec<&R> = ahead.iter().filter_map(|p| at(*p)).collect();
+    let to = found.iter().copied().find(|r| from.is_none_or(|f| !std::ptr::eq(*r, f))).or_else(|| found.first().copied());
+    (from, to)
+}
+
 /// The rules: given, from a file, beside the drawing, from the last WALLGEN, else Walk mode's
 /// defaults.
 pub(crate) fn rules_for(s: &Session, p: &Value) -> Result<Rules> {
@@ -646,9 +728,12 @@ pub(crate) fn build_with_progress(s: &mut Session, g: &WallGen, deadline: &web_t
     }
     for (si, pl) in &planned {
         let Some(level) = scene.levels.get(*si) else { continue };
-        for (part, m, source, extra) in pl.meshes() {
+        for (part, m, source, extra, fit) in pl.meshes() {
             let mut xdata = tag(part, &level.name, source);
             xdata.extend(extra.into_iter().map(|value| RawTag { code: 1000, value }));
+            if let Some(c) = fit {
+                xdata = super::provenance::with_corrections(xdata, &[c]);
+            }
             let common = Common { layer: layer_of(part).into(), xdata: xdata.into(), ..Common::default() };
             if d.add(&cadaddy_doc::Space::Model, common, EntityKind::Mesh(m)).is_ok() {
                 *counts.entry(part_name(part)).or_insert(0) += 1;
@@ -745,6 +830,9 @@ pub(crate) fn build_with_progress(s: &mut Session, g: &WallGen, deadline: &web_t
 pub(crate) struct Storey {
     pub level: String,
     pub shell: Vec<[Vec2; 2]>,
+    /// The lower-left corner of its closed loop of exterior walls, stray pieces outside it left
+    /// out ([`outline::loop_corner`]): what the storeys are stacked by (Q6735).
+    pub corner: Option<Vec2>,
     pub circulation: Vec<cadaddy_walk3d::Circulation>,
     /// The circulation labels of its plan not traced, and why.
     pub missed: Vec<String>,
@@ -762,11 +850,13 @@ pub(crate) fn shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Vec<Stor
     let mut notes = Vec::new();
     // Each storey: its walls, its shell and its circulation labels (kind, text, middle).
     let mut plans: Vec<(String, Vec<(Vec2, Vec2, f64)>, Vec<[Vec2; 2]>, Vec<(CirculationKind, String, Vec2)>)> = Vec::new();
+    let mut corners: Vec<Option<Vec2>> = Vec::new();
     for level in g.rules.levels.iter().filter(|l| l.sheet.is_none() && !roof_level(&g.rules.levels, &l.name)) {
         let pl = plan_level(d, &g, level, upf, &mut notes);
         let Some((lo, hi)) = pl.footprint() else { continue };
         let walls: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
         let Some(o) = outline::building_whole(&walls, lo, hi, upf) else { continue };
+        corners.push(outline::loop_corner(&walls, lo, hi, upf));
         plans.push((level.name.clone(), walls, o.rects, circulation_labels(d, level)));
     }
     let trace = |walls: &[(Vec2, Vec2, f64)], shell: &[[Vec2; 2]], labels: &[(CirculationKind, String, Vec2)]| {
@@ -804,7 +894,7 @@ pub(crate) fn shells(d: &Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Vec<Stor
                 Err(why) => missed.push(format!("'{name}' at {:?}: {why}", [at.x.round(), at.y.round()])),
             }
         }
-        out.push(Storey { level: level.clone(), shell: shell.clone(), circulation, missed });
+        out.push(Storey { level: level.clone(), shell: shell.clone(), corner: corners.get(b).copied().flatten(), circulation, missed });
     }
     out
 }
@@ -1863,6 +1953,20 @@ struct PlanWall {
     basis: Option<&'static str>,
     /// The wall edit that put it here (Q6613): built to its ends as the edit gives them.
     edit: Option<Box<EditedWall>>,
+    /// The pens its faces are drawn with (hundredths of a millimetre; 0: not read from a pair of
+    /// lines): the face on the left of `a`→`b` first (Q6764).
+    faces: [u16; 2],
+    /// Its body set to its type's thickness where the drawn faces disagree with the legend
+    /// (Q6764): the design value kept beside the built one.
+    fit: Option<Box<ThicknessFit>>,
+}
+
+/// A wall built to its type's thickness, not the thickness its drawn lines give (Q6764): the
+/// drawn thickness (sheet units) and why.
+#[derive(Clone, Debug, PartialEq)]
+struct ThicknessFit {
+    drawn: f64,
+    reason: String,
 }
 
 /// What a wall edit's wall carries: the edit's id, its basis (its provenance), and where the
@@ -2066,6 +2170,8 @@ pub(crate) fn wall_with_window(a: Vec2, b: Vec2, t: f64, top: f64, cut: (f64, f6
         head: None,
         basis: None,
         edit: None,
+        faces: [0, 0],
+        fit: None,
     };
     let leaf = Leaf {
         a: at(s0),
@@ -2123,8 +2229,9 @@ impl PlanLevel {
 
     /// The level's meshes: one per wall (its pieces, headers and sills, with its wall type), one
     /// per door leaf (with its swing and its frame's opening) and window pane (with its mark, why
-    /// it is there, its sill and head): each with its extra tags.
-    fn meshes(&self) -> Vec<(Part, Mesh, Handle, Vec<String>)> {
+    /// it is there, its sill and head): each with its extra tags, and a wall built to its type's
+    /// thickness its drawn thickness as the design value (Q6764).
+    fn meshes(&self) -> Vec<(Part, Mesh, Handle, Vec<String>, Option<cadaddy_walk3d::RunCorrection>)> {
         let mut out = Vec::new();
         for w in &self.walls {
             let len = w.a.dist(w.b);
@@ -2182,7 +2289,14 @@ impl PlanLevel {
                     .chain(w.basis.into_iter().flat_map(|b| super::provenance::tags(cadaddy_walk3d::Made::Inferred, b)).map(|t| t.value))
                     .chain(w.edit.iter().flat_map(|x| edited_tags(x)))
                     .collect();
-                out.push((Part::Wall, m, w.source, extra));
+                let fit = w.fit.as_ref().map(|f| cadaddy_walk3d::RunCorrection {
+                    key: "thickness".into(),
+                    design: format!("{:.3}", f.drawn / self.k.max(1e-9)),
+                    corrected: format!("{:.3}", w.thickness / self.k.max(1e-9)),
+                    reason: f.reason.clone(),
+                    rule: TYPE_FIT_RULE.into(),
+                });
+                out.push((Part::Wall, m, w.source, extra, fit));
             }
         }
         for l in &self.leaves {
@@ -2234,7 +2348,7 @@ impl PlanLevel {
                 extra.push(format!("{SILL_TAG}{}", lo - self.z0 - l.lift));
                 extra.push(format!("{HEAD_TAG}{}", hi - self.z0 - l.lift));
             }
-            out.push((if l.window { Part::Glass } else { Part::Door }, m, l.source, extra));
+            out.push((if l.window { Part::Glass } else { Part::Door }, m, l.source, extra, None));
         }
         out
     }
@@ -2724,6 +2838,8 @@ fn edit_walls(sp: &cadaddy_walk3d::BuildingSpec, level: &str, pl: &mut PlanLevel
                 head: None,
                 basis: None,
                 edit: Some(Box::new(EditedWall { id: e.id.clone(), basis: e.basis(), design })),
+                faces: [0, 0],
+                fit: None,
             });
         }
         if e.from.is_some() && taken.is_empty() {
@@ -2791,6 +2907,126 @@ fn mark_walls(sp: &cadaddy_walk3d::BuildingSpec, level: &str, z0: f64, upf: f64,
             w.top = z0 + h * upf;
             w.fixed_top = true;
         }
+    }
+}
+
+/// The rule a wall built to its type's legend thickness, not its drawn lines', carries (Q6764).
+const TYPE_FIT_RULE: &str = "a wall's faces are its heavy outline lines and its body its type's legend thickness (layer lines inside are no faces)";
+/// Wall types named in one note, at most.
+const MAX_NOTE_TYPES: usize = 8;
+
+/// A wall type's total thickness by its legend, inches: its assembly's layers (cavity insulation
+/// shares the studs' place), else the type's thickness when the legend gives the type. None with
+/// no legend (a pair of lines gives the wall's thickness then).
+fn legend_thickness(t: &cadaddy_walk3d::WallType) -> Option<f64> {
+    let a = t.assembly.as_ref()?;
+    let sum: f64 = a.layers.iter().filter(|l| !l.in_cavity).map(|l| l.thickness_in).filter(|v| v.is_finite() && *v > 0.0).sum();
+    let total = if sum > 0.0 { sum } else { t.thickness_in };
+    (total.is_finite() && total > 0.0).then_some(total)
+}
+
+/// The pen a plan draws its walls' outlines with (Q6764): the lightest pen drawing at least
+/// `share` of the faces of `walls` read from pairs of lines, by length. A face drawn
+/// lighter is a layer line inside a wall (a stud's face, a channel) read as its face. None when
+/// the faces are all in one pen (nothing tells a layer line).
+fn wall_pen(walls: &[PlanWall], share: f64) -> Option<u16> {
+    let mut by: std::collections::BTreeMap<u16, f64> = std::collections::BTreeMap::new();
+    for w in walls {
+        let len = w.a.dist(w.b);
+        if !len.is_finite() {
+            continue;
+        }
+        for p in w.faces.into_iter().filter(|p| *p > 0) {
+            *by.entry(p).or_default() += len;
+        }
+    }
+    if by.len() < 2 {
+        return None;
+    }
+    let total: f64 = by.values().sum();
+    by.iter().find(|(_, l)| **l >= share * total).map(|(p, _)| *p)
+}
+
+/// Each typed wall read from a pair of lines, checked against its type's legend thickness
+/// (Q6764). Within the wall rules' `type_fit_in` it stands as drawn. Otherwise: both faces in the plan's wall
+/// pen ([`wall_pen`]) stay as drawn (the plan's choice, reported); one face in it stays where it
+/// is drawn and the type's thickness is laid from it (the other line is a layer line inside the
+/// wall); neither, the type's thickness centred on the drawn centre. A wall built to its type
+/// keeps the drawn thickness beside it as the design value. `k` is sheet units per inch.
+fn fit_type_thickness(sp: &cadaddy_walk3d::BuildingSpec, level: &str, k: f64, walls: &mut [PlanWall], notes: &mut Vec<String>) {
+    let rules = super::wallcheck::rules();
+    let pen = wall_pen(walls, rules.wall_pen_share);
+    let heavy = |p: u16| pen.is_none_or(|w| p >= w);
+    let (mut kept, mut from_face, mut centred) = (0usize, 0usize, 0usize);
+    let mut kept_types: Vec<String> = Vec::new();
+    for w in walls.iter_mut() {
+        // Walls not read from a pair of lines (centrelines, edits, walls the build infers) are
+        // built to their type already.
+        if w.faces == [0, 0] || w.edit.is_some() || w.basis.is_some() {
+            continue;
+        }
+        let Some(t) = w.wall_type.as_deref().and_then(|n| sp.wall_types.iter().find(|t| t.name.eq_ignore_ascii_case(n))) else { continue };
+        let Some(total) = legend_thickness(t) else { continue };
+        let (drawn, want, len) = (w.thickness, total * k, w.a.dist(w.b));
+        if !(drawn.is_finite() && want.is_finite() && len > 1e-9) || (drawn - want).abs() <= rules.type_fit_in * k {
+            continue;
+        }
+        let n = ((w.b - w.a) * (1.0 / len)).perp();
+        let (drawn_in, type_in) = (cadaddy_walk3d::inches(drawn / k), cadaddy_walk3d::inches(total));
+        let (shift, reason) = match (heavy(w.faces[0]), heavy(w.faces[1])) {
+            (true, true) => {
+                kept += 1;
+                if kept_types.len() < MAX_NOTE_TYPES && !kept_types.contains(&t.name) {
+                    kept_types.push(t.name.clone());
+                }
+                continue;
+            }
+            // The face on the left stays: the centre moves right.
+            (true, false) => (
+                n * (-(want - drawn) / 2.0),
+                format!(
+                    "drawn {drawn_in} between its heavy outline line and a thin layer line inside it; built to type {}'s {type_in} from the heavy face",
+                    t.name
+                ),
+            ),
+            (false, true) => (
+                n * ((want - drawn) / 2.0),
+                format!(
+                    "drawn {drawn_in} between its heavy outline line and a thin layer line inside it; built to type {}'s {type_in} from the heavy face",
+                    t.name
+                ),
+            ),
+            (false, false) => (
+                Vec2::ZERO,
+                format!("drawn {drawn_in} between two thin lines (no heavy outline line); built to type {}'s {type_in} centred on them", t.name),
+            ),
+        };
+        if shift == Vec2::ZERO {
+            centred += 1;
+        } else {
+            from_face += 1;
+        }
+        w.a += shift;
+        w.b += shift;
+        w.thickness = want;
+        w.fit = Some(Box::new(ThicknessFit { drawn, reason }));
+    }
+    if from_face > 0 {
+        notes.push(format!(
+            "{level}: {from_face} walls with one face on a heavy outline line and the other on a thin layer line inside the wall: built to their type's legend thickness from the heavy face (the drawn thickness kept as the design value)."
+        ));
+    }
+    if centred > 0 {
+        notes.push(format!(
+            "{level}: {centred} walls drawn between thin lines only, thicker or thinner than their type's legend: built to its thickness centred on the drawn centre (the drawn thickness kept as the design value); check them on the plan."
+        ));
+    }
+    if kept > 0 {
+        notes.push(format!(
+            "{level}: {kept} walls drawn with both faces heavy outline lines, thicker or thinner than their type's legend by over {}: the drawn faces kept; check the type or the plan (types {}).",
+            cadaddy_walk3d::inches(rules.type_fit_in),
+            kept_types.join(", ")
+        ));
     }
 }
 
@@ -2970,7 +3206,7 @@ fn plan_level_with(
     notes: &mut Vec<String>,
     ceilings: &[RoomCeiling],
 ) -> PlanLevel {
-    use super::perceive::geometry::{Limits, openings, pairs, pairs_and_squat, segments};
+    use super::perceive::geometry::{Limits, openings, pairs, pairs_and_squat, segments, segments_in};
     let k = upf / 12.0;
     let oz = &g.rules.openings;
     // A spec gives each wall layer its type's height (see `top_of`); the rules, one for all.
@@ -3080,7 +3316,7 @@ fn plan_level_with(
         ));
     }
     let (alone_ents, pair_ents): (Vec<&Arc<Entity>>, Vec<&Arc<Entity>>) = pair_ents.into_iter().partition(|e| alone.contains(&e.handle));
-    let mut segs = segments(&pair_ents);
+    let mut segs = segments_in(d, &pair_ents);
     // A dashed line (an overhead or hidden line drawn in pieces) is no wall's face.
     let dashes = super::perceive::geometry::drop_dashes(&mut segs, k);
     if dashes > 0 {
@@ -3103,7 +3339,7 @@ fn plan_level_with(
     // outline is one (left out, the outline's edge paired with the wall face beside it as a wall).
     // Their pairs go after that.
     let own_segs = segs.len();
-    segs.extend(segments(&alone_ents));
+    segs.extend(segments_in(d, &alone_ents));
     // Pairs too short for a wall come too: a jamb between an opening and a crossing wall is a
     // wall however short (Q6614), kept below once the walls it stands between are known.
     let (mut found, mut squat) = pairs_and_squat(&segs, &lim, Some(JAMB_MIN_IN * k));
@@ -3184,7 +3420,7 @@ fn plan_level_with(
         Vec::new()
     };
     if !leftover_ents.is_empty() {
-        let leftover_segs = segments(&leftover_ents);
+        let leftover_segs = segments_in(d, &leftover_ents);
         let mut runs = outside_runs(pairs(d, &leftover_segs, &lim), &found, k);
         let frames = frames_in_gaps(&runs, &leftover_segs, &found, false, &all_segs, range, k);
         let mut it = frames.iter();
@@ -3202,7 +3438,7 @@ fn plan_level_with(
     // A screened pair in line with a solid wall and meeting its end fills a gap in the wall (a
     // storefront's glazing drawn lighter): it is wall too, unless it is a window's across the gap.
     if !screened_ents.is_empty() && !found.is_empty() {
-        let screened_segs = segments(&screened_ents);
+        let screened_segs = segments_in(d, &screened_ents);
         let mut fills: Vec<_> = pairs(d, &screened_segs, &lim).into_iter().filter(|p| fills_a_wall(p.c0, p.c1, p.thickness, &found, k)).collect();
         let frames = frames_in_gaps(&fills, &screened_segs, &found, false, &all_segs, range, k);
         let mut it = frames.iter();
@@ -3226,7 +3462,10 @@ fn plan_level_with(
     }
     let kept: std::collections::HashSet<[usize; 2]> = found.iter().map(|p| p.faces).collect();
     let set_aside: Vec<(Vec2, Vec2, f64)> = read_as.iter().filter(|r| !kept.contains(&r.0)).map(|r| (r.1, r.2, r.3)).collect();
-    // Each wall once: the most confident, longest pair of each.
+    // Each wall once: of the readings of one wall, the heaviest (Q6764: its heavy outline; the
+    // thin lines inside it are its layers, a stud's face or a channel, never a face), then the
+    // most confident and longest. On a print in one pen the order stays.
+    found.sort_by_key(|p| std::cmp::Reverse(p.heaviness()));
     let source = wall_ents.first().map_or(Handle(0), |e| e.handle);
     let level_top = pl.top;
     let top_of = |layer: &str| wall_type(g, layer).and_then(|t| t.height_ft).map_or(level_top, |h| z0 + h * upf);
@@ -3246,6 +3485,8 @@ fn plan_level_with(
             head: None,
             basis: None,
             edit: None,
+            faces: p.weights,
+            fit: None,
         };
         if pl.walls.iter().any(|x| same_wall(x, &w, k)) {
             overlapping += 1;
@@ -3285,26 +3526,38 @@ fn plan_level_with(
             w.source = *h;
         }
     }
-    for e in &centre_ents {
-        let t = wall_type(g, &e.common.layer).map_or(6.0, |t| t.thickness_in) * k;
-        for sg in segments(&[*e]) {
-            if pl.walls.len() < MAX_OBJECTS {
-                pl.walls.push(PlanWall {
-                    a: sg.a,
-                    b: sg.b,
-                    thickness: t,
-                    top: top_of(&sg.layer),
-                    source: e.handle,
-                    cuts: Vec::new(),
-                    extra: Vec::new(),
-                    wall_type: wall_type(g, &sg.layer).map(|t| t.name.clone()),
-                    fixed_top: fixed_of(&sg.layer),
-                    head: None,
-                    basis: None,
-                    edit: None,
-                });
-            }
+    // Each line of a centreline layer is a wall, but never a revision cloud's scallops, a dashed
+    // or dash-dot line's pieces, nor a lone piece shorter than the narrowest opening (Q6676).
+    let others: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
+    let centre_thickness = |i: usize| centre_ents.get(i).and_then(|e| wall_type(g, &e.common.layer)).map_or(6.0, |t| t.thickness_in) * k;
+    let (centre_pieces, left_out) = super::perceive::geometry::centreline_pieces(&centre_ents, &centre_thickness, k, oz.min_ft * upf, &others);
+    if left_out != super::perceive::geometry::CentrelineLeftOut::default() {
+        notes.push(format!(
+            "{}: on the centreline wall layers, {} revision cloud scallops, {} dashes of dashed or dash-dot lines and {} lone pieces shorter than an opening not taken for walls.",
+            level.name, left_out.scallops, left_out.dashes, left_out.lone
+        ));
+    }
+    for (i, sg) in centre_pieces {
+        let Some(e) = centre_ents.get(i) else { continue };
+        if pl.walls.len() >= MAX_OBJECTS {
+            break;
         }
+        pl.walls.push(PlanWall {
+            a: sg.a,
+            b: sg.b,
+            thickness: centre_thickness(i),
+            top: top_of(&sg.layer),
+            source: e.handle,
+            cuts: Vec::new(),
+            extra: Vec::new(),
+            wall_type: wall_type(g, &sg.layer).map(|t| t.name.clone()),
+            fixed_top: fixed_of(&sg.layer),
+            head: None,
+            basis: None,
+            edit: None,
+            faces: [0, 0],
+            fit: None,
+        });
     }
     // A pair of faces too short for a wall standing between an opening and a crossing wall is a
     // jamb: a wall however short (Q6614). The minimum length is for lone fragments.
@@ -3325,6 +3578,8 @@ fn plan_level_with(
             head: None,
             basis: None,
             edit: None,
+            faces: p.weights,
+            fit: None,
         };
         if pl.walls.len() < MAX_OBJECTS && !pl.walls.iter().any(|x| same_wall(x, &w, k)) {
             pl.walls.push(w);
@@ -3396,6 +3651,8 @@ fn plan_level_with(
     if let Some(sp) = &g.spec {
         edit_walls(sp, &level.name, &mut pl, upf, notes);
         mark_walls(sp, &level.name, z0, upf, &mut pl.walls);
+        // Each typed wall's body as its legend gives it, checked against its drawn faces (Q6764).
+        fit_type_thickness(sp, &level.name, k, &mut pl.walls, notes);
         // Then each typed wall's top by its type's head rule (to the ceiling beside it).
         heads::head_walls(sp, level, ceilings, z0, level_top, upf, &mut pl.walls, notes);
     }
@@ -4320,6 +4577,8 @@ fn plan_level_with(
                     head: like.head.clone(),
                     basis: Some(OPEN_END_WALL_WHY),
                     edit: None,
+                    faces: [0, 0],
+                    fit: None,
                 };
                 let source = wall.source;
                 pl.walls.push(wall);
@@ -6716,7 +6975,16 @@ mod tests {
 
     fn line_pair(a: [f64; 2], b: [f64; 2], thickness: f64) -> crate::cmd::perceive::geometry::Pair {
         let (c0, c1) = (Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]));
-        crate::cmd::perceive::geometry::Pair { layer: "0".into(), c0, c1, thickness, length: c0.dist(c1), confidence: 1.0, faces: [0, 1] }
+        crate::cmd::perceive::geometry::Pair {
+            layer: "0".into(),
+            c0,
+            c1,
+            thickness,
+            length: c0.dist(c1),
+            confidence: 1.0,
+            faces: [0, 1],
+            weights: [0, 0],
+        }
     }
 
     #[test]
@@ -6783,6 +7051,79 @@ mod tests {
         let level = rules.levels[0].clone();
         let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
         plan_level(&d, &g, &level, 12.0, &mut Vec::new()).walls.len()
+    }
+
+    /// Q6676: on a layer drawn as wall centrelines each line is a wall, but a revision cloud (a
+    /// run of short arcs bulging one way), a dash-dot line's pieces (a slab edge) and a lone
+    /// piece shorter than a door are none; a short stub against a wall still is.
+    #[test]
+    fn centreline_walls_are_never_clouds_dash_dot_lines_or_lone_short_pieces() {
+        let mut d = Drawing::new_imperial();
+        let mut add = |kind: EntityKind| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(h, kind);
+            e.common.layer = "A-WALL".into();
+            d.model.push(e);
+        };
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        // A 20' x 10' room's centrelines (inches), and a 10" stub off its south wall.
+        for (a, b) in [((0.0, 0.0), (240.0, 0.0)), ((240.0, 0.0), (240.0, 120.0)), ((240.0, 120.0), (0.0, 120.0)), ((0.0, 120.0), (0.0, 0.0))] {
+            add(line(a, b));
+        }
+        add(line((120.0, 0.0), (120.0, 10.0)));
+        // A 10" piece standing alone in the room.
+        add(line((60.0, 60.0), (70.0, 60.0)));
+        // A revision cloud over the room: fifteen 8" scallops, each a half circle in pieces.
+        for i in 0..15 {
+            let cx = 4.0 + 8.0 * f64::from(i);
+            add(EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: (0..=6)
+                    .map(|j| {
+                        let t = std::f64::consts::PI * (1.0 - f64::from(j) / 6.0);
+                        cadaddy_geom::PolyVertex {
+                            p: Vec2::new(cx + 4.0 * t.cos(), 200.0 + 4.0 * t.sin()),
+                            bulge: 0.0,
+                            start_width: 0.0,
+                            end_width: 0.0,
+                        }
+                    })
+                    .collect(),
+                closed: false,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }));
+        }
+        // A slab edge under the room drawn dash-dot: 24" dashes, 1" dots, 4" spaces.
+        let mut x = 0.0;
+        while x < 240.0 {
+            add(line((x, -60.0), (x + 24.0, -60.0)));
+            add(line((x + 28.0, -60.0), (x + 29.0, -60.0)));
+            x += 33.0;
+        }
+        let spec: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "units_per_foot": 12.0,
+            "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "Centreline walls"}],
+            "wall_types": [{"name": "Centreline walls", "thickness_in": 4.875, "from": "centerline"}]
+        }))
+        .unwrap();
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 9.5, "ceiling_ft": 8, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: Some(spec) };
+        let mut notes = Vec::new();
+        let walls = plan_level(&d, &g, &level, 12.0, &mut notes).walls;
+        let ends: Vec<[[i64; 2]; 2]> =
+            walls.iter().map(|w| [[w.a.x.round() as i64, w.a.y.round() as i64], [w.b.x.round() as i64, w.b.y.round() as i64]]).collect();
+        assert_eq!(walls.len(), 5, "the room's four walls and the stub: {ends:?} {notes:#?}");
+        assert!(ends.iter().any(|e| e[0][0] == 120 && e[1] == [120, 10]), "the stub against the wall stays: {ends:?}");
+        assert!(walls.iter().all(|w| w.a.y > -5.0 && w.a.y < 125.0 && w.b.y > -5.0 && w.b.y < 125.0), "no cloud, no slab edge: {ends:?}");
+        assert!(notes.iter().any(|n| n.contains("15 revision cloud scallops") && n.contains("1 lone pieces")), "{notes:#?}");
     }
 
     #[test]
@@ -6902,6 +7243,8 @@ mod tests {
             head: None,
             basis: None,
             edit: None,
+            faces: [0, 0],
+            fit: None,
         }
     }
 
@@ -6918,11 +7261,20 @@ mod tests {
             layer: "A-WALL".into(),
             outline_width: f64::INFINITY,
             unit_run: false,
+            weight: 0,
         };
         let thick = |a: (f64, f64), b: (f64, f64)| PlanWall { thickness: 9.0, ..plan_wall(a, b) };
         // A 6" piece of a 9" wall from a crossing wall's face (x 9) to its jamb line (x 15).
-        let squat =
-            vec![Pair { layer: "A-WALL".into(), c0: v(9.0, 4.5), c1: v(15.0, 4.5), thickness: 9.0, length: 6.0, confidence: 1.0, faces: [0, 1] }];
+        let squat = vec![Pair {
+            layer: "A-WALL".into(),
+            c0: v(9.0, 4.5),
+            c1: v(15.0, 4.5),
+            thickness: 9.0,
+            length: 6.0,
+            confidence: 1.0,
+            faces: [0, 1],
+            weights: [0, 0],
+        }];
         let faces = vec![seg((9.0, 0.0), (15.0, 0.0)), seg((9.0, 9.0), (15.0, 9.0))];
         let mut capped = faces.clone();
         capped.push(seg((15.0, 0.0), (15.0, 9.0)));
@@ -8003,15 +8355,15 @@ mod tests {
         let (pl, _) = plan_level((21.0, 11.0));
         let parts = pl.meshes();
         let inferred = |part: Part| {
-            parts.iter().filter(|(p, ..)| *p == part).any(|(.., tags)| {
+            parts.iter().filter(|(p, ..)| *p == part).any(|(_, _, _, tags, _)| {
                 tags.iter().any(|t| t == "status:inferred") && tags.iter().any(|t| t.starts_with("basis:") && t.contains("open end"))
             })
         };
         assert!(inferred(Part::Wall), "no inferred end wall");
         assert!(inferred(Part::Glass), "no inferred window");
-        assert!(parts.iter().any(|(p, .., tags)| *p == Part::Glass && tags.iter().any(|t| t == "found:tag_open_end")));
+        assert!(parts.iter().any(|(p, _, _, tags, _)| *p == Part::Glass && tags.iter().any(|t| t == "found:tag_open_end")));
         assert_eq!(
-            parts.iter().filter(|(p, .., tags)| *p == Part::Wall && tags.iter().any(|t| t == "status:inferred")).count(),
+            parts.iter().filter(|(p, _, _, tags, _)| *p == Part::Wall && tags.iter().any(|t| t == "status:inferred")).count(),
             1,
             "only the end wall is inferred"
         );
@@ -8059,6 +8411,8 @@ mod tests {
             head: None,
             basis: None,
             edit: None,
+            faces: [0, 0],
+            fit: None,
         };
         let (p, nrm) = (Vec2::new(50.0, 10.0), Vec2::new(0.0, 1.0));
         // Alone: outside both ways.
@@ -8091,6 +8445,8 @@ mod tests {
             head: None,
             basis: None,
             edit: None,
+            faces: [0, 0],
+            fit: None,
         };
         // Pieces 0 and 1 on x = 0 (y -100..-3 and 63..160); corridor walls on y = 0 and y = 60.
         let corridor =
@@ -8595,6 +8951,8 @@ mod tests {
             head: None,
             basis: None,
             edit: None,
+            faces: [0, 0],
+            fit: None,
         };
         let stub = w((100.0, 300.0), (100.0, 246.0), 4.0);
         let own = [(Vec2::new(98.0, 246.0), Vec2::new(102.0, 300.0))];
@@ -8815,6 +9173,8 @@ mod tests {
             head: None,
             basis: None,
             edit: None,
+            faces: [0, 0],
+            fit: None,
         };
         assert!(!same_wall(&w((0.0, 3.0), (100.0, 3.0), 6.0), &w((0.0, 8.0), (100.0, 8.0), 4.0), 1.0));
         // Two readings whose bodies overlap: one.
@@ -8834,7 +9194,14 @@ mod tests {
         let segs: Vec<crate::cmd::perceive::geometry::Seg> = pts
             .iter()
             .zip(pts.iter().cycle().skip(1))
-            .map(|(a, b)| crate::cmd::perceive::geometry::Seg { a: *a, b: *b, layer: "A-WALL".into(), outline_width: 4.0, unit_run: false })
+            .map(|(a, b)| crate::cmd::perceive::geometry::Seg {
+                a: *a,
+                b: *b,
+                layer: "A-WALL".into(),
+                outline_width: 4.0,
+                unit_run: false,
+                weight: 0,
+            })
             .collect();
         let lim = crate::cmd::perceive::geometry::Limits { min_thick: 2.5, max_thick: 20.0, min_len: 12.0 };
         let mut found = crate::cmd::perceive::geometry::pairs(&Drawing::new_imperial(), &segs, &lim);
@@ -8859,6 +9226,8 @@ mod tests {
             head: None,
             basis: None,
             edit: None,
+            faces: [0, 0],
+            fit: None,
         };
         // Rooms 10' square in a 3 x 2 grid (inches), on a 1,000" sheet region.
         let mut walls = Vec::new();
@@ -8915,6 +9284,8 @@ mod tests {
             head: None,
             basis: None,
             edit: None,
+            faces: [0, 0],
+            fit: None,
         }
     }
 
@@ -9028,5 +9399,99 @@ mod tests {
             assert_eq!(!solid_at(wall, x, 0.0, z), open, "at x {x}, z {z}");
         }
         assert!(solid_at(wall, 100.0, 0.0, 170.0) && solid_at(wall, 500.0, 0.0, 50.0), "the wall beside them");
+    }
+
+    /// Q6764: a 30' × 20' room of 6" walls (heavy outlines, 0.50 mm) cut in two by a partition
+    /// drawn as `lines` (x in inches, pen in hundredths of a millimetre) from the room's south
+    /// face to its north face.
+    fn room_with_partition(lines: &[(f64, u16)]) -> Drawing {
+        let mut d = Drawing::new_imperial();
+        let mut add = |a: (f64, f64), b: (f64, f64), pen: u16| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let line = cadaddy_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) };
+            let mut e = Entity::new(h, EntityKind::Line(line));
+            e.common.layer = "A-WALL".into();
+            e.common.lineweight = cadaddy_doc::Lineweight::Mm100(pen);
+            d.model.push(e);
+        };
+        for (x0, y0, x1, y1) in [(0.0, 0.0, 360.0, 240.0), (6.0, 6.0, 354.0, 234.0)] {
+            add((x0, y0), (x1, y0), 50);
+            add((x1, y0), (x1, y1), 50);
+            add((x1, y1), (x0, y1), 50);
+            add((x0, y1), (x0, y0), 50);
+        }
+        for &(x, pen) in lines {
+            add((x, 6.0), (x, 234.0), pen);
+        }
+        d
+    }
+
+    /// The partition's wall as [`room_with_partition`]'s plan builds it (its centre's x and its
+    /// thickness, inches), tagged with the 7¼" type `P7` (⅝" board, ½" resilient channel, a 2x6,
+    /// ⅝" board) when `typed`, and the build's notes.
+    fn partition_built(lines: &[(f64, u16)], typed: bool) -> (Option<(f64, f64)>, Vec<String>) {
+        let d = room_with_partition(lines);
+        let layer = |m: &str, t: f64, side: &str, cat: &str| json!({"material": m, "thickness_in": t, "side": side, "category": cat});
+        let marks = if typed { json!([{"level": "L1", "a": [183.5, 6.0], "b": [183.5, 234.0], "wall_type": "P7"}]) } else { json!([]) };
+        let spec: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "units_per_foot": 12.0,
+            "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "X"}],
+            "wall_types": [
+                {"name": "X", "thickness_in": 6, "from": "pairs"},
+                {"name": "P7", "thickness_in": 7.25, "from": "pairs", "assembly": {"tag": "P7", "layers": [
+                    layer("5/8\" gypsum board", 0.625, "side1", "board"),
+                    layer("1/2\" resilient channel", 0.5, "side1", "furring"),
+                    layer("2x6 wood studs", 5.5, "core", "framing"),
+                    layer("5/8\" gypsum board", 0.625, "side2", "board")
+                ]}}
+            ],
+            "walls": marks
+        }))
+        .unwrap();
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 9.5, "ceiling_ft": 8, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: Some(spec) };
+        let mut notes = Vec::new();
+        let walls = plan_level(&d, &g, &level, 12.0, &mut notes).walls;
+        let part = walls.iter().find(|w| (w.a.x - w.b.x).abs() < 1.0 && w.a.x > 170.0 && w.a.x < 200.0).map(|w| ((w.a.x + w.b.x) / 2.0, w.thickness));
+        (part, notes)
+    }
+
+    #[test]
+    fn a_walls_faces_are_its_heavy_outline_and_thin_lines_inside_are_its_layers() {
+        // Q6764: two heavy lines 7¼" apart (the type's total), a thin resilient channel line ⅝"
+        // in from one and a thin stud face 1⅛" in from the other. The wall is 7¼" with its faces
+        // on the heavy lines (it was 6⅛", one face on the thin stud line), typed or not.
+        let drawn = [(180.0, 50), (180.625, 18), (186.125, 18), (187.25, 50)];
+        for typed in [false, true] {
+            let (w, notes) = partition_built(&drawn, typed);
+            let (x, t) = w.unwrap_or_else(|| panic!("typed {typed}: no partition {notes:#?}"));
+            assert!((t - 7.25).abs() < 0.01 && (x - 183.625).abs() < 0.01, "typed {typed}: centre {x}, {t}\" thick {notes:#?}");
+        }
+        // One heavy line left out of the print (its face not drawn): the heavy face stays where
+        // it is drawn and the type's 7¼" is laid from it, the wall reported.
+        let (w, notes) = partition_built(&drawn[..3], true);
+        let (x, t) = w.unwrap_or_else(|| panic!("no partition {notes:#?}"));
+        assert!((t - 7.25).abs() < 0.01 && (x - 183.625).abs() < 0.01, "centre {x}, {t}\" thick {notes:#?}");
+        assert!(notes.iter().any(|n| n.contains("one face on a heavy outline line") && n.contains("1 walls")), "{notes:#?}");
+        // Only the thin layer lines drawn: no face known, the type's 7¼" centred on them.
+        let (w, notes) = partition_built(&drawn[1..3], true);
+        let (x, t) = w.unwrap_or_else(|| panic!("no partition {notes:#?}"));
+        assert!((t - 7.25).abs() < 0.01 && (x - 183.375).abs() < 0.01, "centre {x}, {t}\" thick {notes:#?}");
+        assert!(notes.iter().any(|n| n.contains("centred on the drawn centre") && n.contains("1 walls")), "{notes:#?}");
+        // Two heavy lines 6⅛" apart under a 7¼" type: the drawn faces stay, the wall reported.
+        let (w, notes) = partition_built(&[(180.0, 50), (186.125, 50)], true);
+        let (x, t) = w.unwrap_or_else(|| panic!("no partition {notes:#?}"));
+        assert!((t - 6.125).abs() < 0.01 && (x - 183.0625).abs() < 0.01, "centre {x}, {t}\" thick {notes:#?}");
+        assert!(notes.iter().any(|n| n.contains("both faces heavy outline lines") && n.contains("1 walls")), "{notes:#?}");
+        // A print in one pen (no weights to tell a layer line by): read as before.
+        let (w, notes) = partition_built(&[(180.0, 50), (180.625, 50), (186.125, 50), (187.25, 50)], false);
+        assert!(w.is_some(), "{notes:#?}");
     }
 }

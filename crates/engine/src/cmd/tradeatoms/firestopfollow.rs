@@ -1,0 +1,728 @@
+//! Firestops follow their crossings (Q6781).
+//!
+//! The firestopping layout puts one system where a penetrant (a pipe, duct, conduit or cable
+//! piece) crosses a rated wall, and where a riser passes a floor. A run moved, cut back or laid
+//! again, or a rated wall moved or retyped afterwards, used to leave those systems where they were
+//! made: on a whole hotel the job's own routing pass after the build left 1,864 firestops on runs
+//! that were no longer there and 2,136 crossings with none. Now, after every command, every job
+//! step after the build and every routing pass that cuts the runs again:
+//!
+//! - **The crossings of what changed are found again**: each changed penetrant against every
+//!   rated wall of its level (and the floors it passes), each changed wall against every
+//!   penetrant of its level, by the same rule the layout uses.
+//! - **A firestop stays where its crossing still is**, the same system (its element kept); a
+//!   crossing that moved, or is new, gets its firestop (sized to the penetrant, rated as the wall,
+//!   marked `followed` with the rule); a firestop whose penetrant or wall no longer crosses, or is
+//!   gone, is removed.
+//! - A model laid out before this (firestops on elements no longer in it) has every crossing found
+//!   again the first time.
+//! - A firestop a person placed, moved or changed is never touched.
+//!
+//! The model's firestops and walls are kept as last looked at, with the drawing they were looked
+//! at in: an edit after that takes only what it changed (a look at every element of a whole
+//! building per edit cost more than the edit).
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, Weak};
+
+use super::openings::{Pen, Rated, floor_firestops, is_penetrant, pen_of, rated_wall, wall_firestops};
+use super::*;
+
+/// Most changed elements followed in one command, firestops looked at.
+const MAX_CHANGED: usize = 400_000;
+const MAX_FIRESTOPS: usize = 400_000;
+/// The rule every change here cites.
+pub(crate) const RULE: &str = "a firestop exists exactly where a penetrant crosses a rated wall or floor and follows that crossing (Q6781)";
+
+thread_local! {
+    /// The firestops and walls as last looked at.
+    static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::new(Seen::default());
+    /// The model as a job's last build step left it (its drawing's id) and the look at it: the
+    /// next step's changes are taken against it.
+    static STEP: std::cell::RefCell<Option<(u64, cadaddy_doc::EntityStore, Option<u64>)>> = const { std::cell::RefCell::new(None) };
+    /// The model as a command's follow left it, until the command's passes are done.
+    static PENDING: std::cell::RefCell<Option<cadaddy_doc::EntityStore>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The model's firestops (not placed by hand, as read) and built walls, and what they were read
+/// from: the drawing (held weakly: a drawing changed or gone is never taken for it) or a job
+/// step's look (its number).
+#[derive(Default)]
+struct Seen {
+    drawing: Option<Weak<Drawing>>,
+    look: u64,
+    firestops: HashMap<Handle, Have>,
+    walls: HashSet<Handle>,
+}
+
+/// What the look at the model starts from.
+pub(crate) enum Look<'a> {
+    /// Every element.
+    Whole,
+    /// The look kept, brought up to date by these changes: (added or changed, erased).
+    Changed(&'a [Handle], &'a [Handle]),
+}
+
+impl Seen {
+    fn forget(&mut self, h: Handle) {
+        self.firestops.remove(&h);
+        self.walls.remove(&h);
+    }
+    fn file(&mut self, e: &cadaddy_doc::Entity, layer: &str) {
+        self.forget(e.handle);
+        if e.common.layer.eq_ignore_ascii_case(layer) {
+            if is_firestop(e)
+                && let Some(h) = have_of(e)
+            {
+                self.firestops.insert(e.handle, h);
+            }
+        } else if matches!(e.kind, EntityKind::Mesh(_))
+            && !e.common.layer.starts_with(LAYER_PREFIX)
+            && super::super::wallgen::made_as(e).as_deref() == Some("wall")
+        {
+            self.walls.insert(e.handle);
+        }
+    }
+    /// The look at `d`, from `from`.
+    fn look(&mut self, d: &Drawing, from: Look) {
+        let layer = layer_of("firestopping");
+        match from {
+            Look::Changed(changed, erased) => {
+                for h in erased {
+                    self.forget(*h);
+                }
+                for h in changed {
+                    match d.model.get(*h) {
+                        Some(e) => self.file(e, &layer),
+                        None => self.forget(*h),
+                    }
+                }
+            }
+            Look::Whole => {
+                self.firestops.clear();
+                self.walls.clear();
+                for e in d.model.iter() {
+                    self.file(e, &layer);
+                }
+            }
+        }
+        // A new look: neither the drawing nor a job step's look it was.
+        self.drawing = None;
+        self.look = self.look.wrapping_add(1);
+    }
+}
+
+/// The parts of a building spec the firestops are found by.
+#[derive(serde::Deserialize)]
+struct Lite {
+    #[serde(default)]
+    version: Value,
+    #[serde(default)]
+    units_per_foot: Value,
+    #[serde(default)]
+    levels: Value,
+    #[serde(default)]
+    wall_types: Value,
+    #[serde(default)]
+    trades: Value,
+}
+
+/// `d`'s building spec as the firestops need it: its units, levels, wall types and trade rules,
+/// the rest left unread (a whole hotel's spec, its runs and devices, is tens of megabytes, and an
+/// edit stores it again).
+fn spec_of(d: &Drawing) -> Option<BuildingSpec> {
+    let text = d.building_spec.as_deref()?;
+    let lite: Lite = serde_json::from_str(text).ok()?;
+    let mut o = serde_json::Map::new();
+    for (k, v) in [
+        ("version", lite.version),
+        ("units_per_foot", lite.units_per_foot),
+        ("levels", lite.levels),
+        ("wall_types", lite.wall_types),
+        ("trades", lite.trades),
+    ] {
+        if !v.is_null() {
+            o.insert(k.into(), v);
+        }
+    }
+    BuildingSpec::from_json(&Value::Object(o).to_string()).ok().or_else(|| BuildingSpec::from_json(text).ok())
+}
+
+/// What one follow did.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Followed {
+    pub added: usize,
+    pub removed: usize,
+    pub kept: usize,
+}
+
+/// Whether an element is a firestop piece.
+fn is_firestop(e: &cadaddy_doc::Entity) -> bool {
+    is_trade_piece(e) && super::super::bimlook::made_tag(e, "part") == Some("atom:firestop")
+}
+
+/// A firestop in the model: its element, its level, what it is, what it connects to, its body's
+/// middle, and whether a person placed, moved or changed it.
+#[derive(Clone)]
+struct Have {
+    handle: Handle,
+    hand: bool,
+    level: String,
+    item: String,
+    touches: Vec<Handle>,
+    at: Vec3,
+}
+
+fn have_of(e: &cadaddy_doc::Entity) -> Option<Have> {
+    let (lo, hi) = super::super::fieldview::mesh_box(e)?;
+    let mut touches = super::super::mepatoms::connects_of(e);
+    touches.sort_unstable();
+    Some(Have {
+        handle: e.handle,
+        hand: super::super::overrides::hand_edited(e),
+        level: super::super::bspec::made_level(e).unwrap_or_default(),
+        item: super::super::bimlook::made_tag(e, "type").unwrap_or_default().to_string(),
+        touches,
+        at: Vec3::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0),
+    })
+}
+
+/// A piece's body middle (its first block's).
+fn middle(p: &Piece) -> Option<Vec3> {
+    let b = p.blocks.first()?;
+    let c = (b.a + b.b) * 0.5;
+    Some(Vec3::new(c.x, c.y, (b.z0 + b.z1) / 2.0))
+}
+
+/// What bringing the firestops to their crossings changes: the firestops that go, the ones that
+/// come, how many stay.
+pub(crate) struct Plan {
+    remove: Vec<Handle>,
+    add: Batch,
+    kept: usize,
+}
+
+impl Plan {
+    fn is_empty(&self) -> bool {
+        self.remove.is_empty() && self.add.pieces.is_empty()
+    }
+}
+
+/// The plan's changes made in `d`.
+fn apply(d: &mut Drawing, plan: Plan) -> Followed {
+    for h in &plan.remove {
+        d.model.remove(*h);
+    }
+    let made = emit(d, &plan.add).made;
+    // The look takes what this changed.
+    SEEN.with(|c| c.borrow_mut().look(d, Look::Changed(&made, &plan.remove)));
+    Followed { added: made.len(), removed: plan.remove.len(), kept: plan.kept }
+}
+
+/// The firestops of `d` to bring to the crossings of what changed from `before`; `look`: whether
+/// the kept look at the model is the one of `before`. A command that laid firestops itself (a
+/// build) has its own checked the same way: a step that removes walls with their firestops and
+/// lays new runs, a build that moves runs after its trades' layout. `None`: nothing that a
+/// firestop follows changed.
+fn follow(before: &cadaddy_doc::EntityStore, d: &Drawing, look_is_before: bool) -> Option<Plan> {
+    let (added, modified, erased) = before.changes(&d.model);
+    let changed: Vec<Handle> = added.iter().chain(&modified).copied().collect();
+    let look = if look_is_before { Look::Changed(&changed, &erased) } else { Look::Whole };
+    // What was erased counts when it was a penetrant or a wall.
+    let gone: Vec<Handle> = erased
+        .iter()
+        .copied()
+        .filter(|h| before.get(*h).is_some_and(|e| is_penetrant(e) || super::super::wallgen::made_as(e).as_deref() == Some("wall")))
+        .collect();
+    plan_changed(d, &gone, &changed, look)
+}
+
+/// The firestops of `d` brought to the crossings of the elements `changed` (added or changed:
+/// the penetrants and walls among them) with `gone` erased: the routing that cuts the runs into
+/// pieces again calls it, a person's edit through [`after_command`], a job's step through
+/// [`after_step`]. `look`: where the look at the model's firestops and walls starts. A model
+/// whose firestops stand on elements no longer in it (laid out before the runs were made again)
+/// has every crossing found again. `None`: no penetrant or wall among them, or no trade pieces
+/// laid out.
+pub(crate) fn follow_changed(d: &mut Drawing, gone: &[Handle], changed: &[Handle], look: Look) -> Option<Followed> {
+    let plan = plan_changed(d, gone, changed, look)?;
+    Some(apply(d, plan))
+}
+
+/// [`follow_changed`]'s changes, `d` left as it is.
+fn plan_changed(d: &Drawing, gone: &[Handle], changed: &[Handle], look: Look) -> Option<Plan> {
+    let mut pens_changed: HashSet<Handle> = HashSet::new();
+    let mut walls_changed: HashSet<Handle> = HashSet::new();
+    for h in changed.iter().take(MAX_CHANGED) {
+        let Some(e) = d.model.get(*h) else { continue };
+        if is_penetrant(e) {
+            pens_changed.insert(*h);
+        } else if super::super::wallgen::made_as(e).as_deref() == Some("wall") {
+            walls_changed.insert(*h);
+        }
+    }
+    // The look kept up to date first, whatever follows.
+    let (firestops, built_walls) = SEEN.with(|c| {
+        let mut c = c.borrow_mut();
+        c.look(d, look);
+        (c.firestops.values().take(MAX_FIRESTOPS).cloned().collect::<Vec<_>>(), c.walls.iter().copied().collect::<Vec<_>>())
+    });
+    if pens_changed.is_empty() && walls_changed.is_empty() && gone.is_empty() {
+        return None;
+    }
+    // No trade layer at all: the model's trades were never laid out.
+    if !d.layers.iter().any(|l| l.name.starts_with(LAYER_PREFIX)) {
+        return None;
+    }
+    let sp = spec_of(d)?;
+    let r = Rules::of(d, &sp);
+    let upf = upf_of(&sp);
+    let k = upf / 12.0;
+    let touched: HashSet<Handle> = pens_changed.iter().chain(&walls_changed).chain(gone.iter().take(MAX_CHANGED)).copied().collect();
+    let level_of = |h: &Handle| d.model.get(*h).and_then(|e| super::super::bspec::made_level(e)).map(|l| l.to_ascii_uppercase());
+    let levels: BTreeSet<String> = pens_changed.iter().chain(&walls_changed).filter_map(level_of).collect();
+    let wall_levels: BTreeSet<String> = walls_changed.iter().filter_map(level_of).collect();
+    let rated_types: BTreeSet<String> = sp
+        .wall_types
+        .iter()
+        .filter(|t| t.assembly.as_ref().and_then(|a| a.fire_rating.as_deref()).is_some_and(|r| !r.trim().is_empty()))
+        .map(|t| t.name.to_ascii_uppercase())
+        .collect();
+    let on = |e: &cadaddy_doc::Entity, among: &BTreeSet<String>| {
+        super::super::bspec::made_level(e).is_some_and(|l| among.contains(&l.to_ascii_uppercase()))
+    };
+    // A firestop on an element no longer in the model: the model's firestops were laid out before
+    // its runs were made again, and every crossing is found again.
+    let stale = firestops.iter().any(|h| !h.hand && h.touches.iter().any(|t| !touched.contains(t) && d.model.get(*t).is_none()));
+    let have: Vec<Have> = if stale { firestops } else { firestops.into_iter().filter(|h| h.touches.iter().any(|t| touched.contains(t))).collect() };
+    // The rated walls of the levels of what changed (only the rated types' walls read back); the
+    // penetrants that changed, and those of a changed wall's level; on a stale model all.
+    let rated: Vec<Rated> = built_walls
+        .iter()
+        .filter_map(|h| d.model.get(*h))
+        .filter(|e| super::super::bimlook::made_tag(e, "type").is_some_and(|t| rated_types.contains(&t.to_ascii_uppercase())))
+        .filter(|e| stale || on(e, &levels))
+        .filter_map(|e| rated_wall(e, &sp))
+        .take(200_000)
+        .collect();
+    let pens: Vec<Pen> = if stale || !wall_levels.is_empty() {
+        d.model
+            .iter()
+            .filter(|e| is_penetrant(e))
+            .filter(|e| stale || pens_changed.contains(&e.handle) || on(e, &wall_levels))
+            .filter_map(|e| pen_of(e))
+            .take(super::openings::MAX_PENETRANTS)
+            .collect()
+    } else {
+        pens_changed.iter().filter_map(|h| d.model.get(*h)).filter_map(|e| pen_of(e)).collect()
+    };
+    let pair = |p: Handle, w: Handle| stale || pens_changed.contains(&p) || walls_changed.contains(&w);
+    let mut want = wall_firestops(&rated, &pens, &r, upf, k, &pair);
+    let risers: Vec<Pen> = pens.iter().filter(|p| stale || pens_changed.contains(&p.0)).cloned().collect();
+    want.extend(floor_firestops(d, &sp, &risers, &r, k));
+    // Keep each firestop whose crossing is still there; the rest go, the new ones come.
+    let mut by_touches: HashMap<&[Handle], Vec<usize>> = HashMap::new();
+    for (i, h) in have.iter().enumerate() {
+        by_touches.entry(h.touches.as_slice()).or_default().push(i);
+    }
+    let mut kept: HashSet<usize> = HashSet::new();
+    let mut batch = Batch::default();
+    for mut p in want {
+        let mut touches = p.touches.clone();
+        touches.sort_unstable();
+        let item: String = p.item.chars().take(250 - "type:".len()).collect();
+        // The same system where it stands, else one a person placed or moved for this penetrant
+        // and wall (theirs stays as they left it).
+        let same = middle(&p).and_then(|at| {
+            let mine = by_touches.get(touches.as_slice())?;
+            mine.iter()
+                .copied()
+                .find(|i| {
+                    have.get(*i).is_some_and(|h| {
+                        !h.hand && !kept.contains(i) && h.level.eq_ignore_ascii_case(&p.level) && h.item == item && (h.at - at).len() <= k
+                    })
+                })
+                .or_else(|| mine.iter().copied().find(|i| have.get(*i).is_some_and(|h| h.hand && !kept.contains(i))))
+        });
+        if let Some(i) = same {
+            kept.insert(i);
+            continue;
+        }
+        p = p.computed("followed", RULE);
+        batch.push(p);
+    }
+    let remove: Vec<Handle> = have.iter().enumerate().filter(|(i, h)| !h.hand && !kept.contains(i)).map(|(_, h)| h.handle).collect();
+    Some(Plan { remove, add: batch, kept: kept.len() })
+}
+
+/// After a command: the firestops follow the penetrants and rated walls it changed.
+pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid: Option<u64>) {
+    if !s.journal.at_top() {
+        return;
+    }
+    #[cfg(test)]
+    if tests::OFF.with(std::cell::Cell::get) {
+        return;
+    }
+    let Some(before) = before else { return };
+    let Ok(st) = s.state() else { return };
+    if uid.is_some_and(|u| u != st.uid) || Arc::ptr_eq(before, &st.doc) || st.doc.model.unchanged_from(&before.model) {
+        return;
+    }
+    // A drawing whose trades were never laid out has no firestops to follow.
+    if !st.doc.layers.iter().any(|l| l.name.starts_with(LAYER_PREFIX)) {
+        return;
+    }
+    // The kept look is the one of the drawing as the command found it.
+    let look_is_before = SEEN.with(|c| c.borrow().drawing.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(before))));
+    // The drawing is taken to change only when a firestop does (a state is known by its identity:
+    // the model's being behind its plan, undo).
+    let plan = follow(&before.model, &st.doc, look_is_before);
+    let done = match plan {
+        Some(p) if !p.is_empty() => s.doc_mut().ok().map(|d| apply(d, p)),
+        _ => None,
+    };
+    // The look is the model's as it is now: the drawing is marked with it once the command's last
+    // pass is done ([`seen_after_command`]).
+    if let Ok(st) = s.state() {
+        let held = st.doc.model.clone();
+        PENDING.with(|c| *c.borrow_mut() = Some(held));
+    }
+    let Some(done) = done else { return };
+    if done.added > 0 || done.removed > 0 {
+        s.echo(format!(
+            "{} firestop(s) laid at the crossings that moved or are new, {} removed where nothing crosses any more",
+            done.added, done.removed
+        ));
+    }
+}
+
+/// At the very end of a command's passes: the kept look is marked as the drawing's when the
+/// model is still the one it was taken of (the next command starts from it).
+pub(crate) fn seen_after_command(s: &Session) {
+    let Some(held) = PENDING.with(|c| c.borrow_mut().take()) else { return };
+    let Ok(st) = s.state() else { return };
+    if st.doc.model.unchanged_from(&held) {
+        let now = Arc::downgrade(&st.doc);
+        SEEN.with(|c| c.borrow_mut().drawing = Some(now));
+    }
+}
+
+/// A job's build stage starts or ends: no step to compare with.
+pub(crate) fn steps_reset() {
+    STEP.with(|c| *c.borrow_mut() = None);
+}
+
+/// After a job's build step or stage: the firestops follow what it changed since the one before.
+pub(crate) fn after_step(s: &mut Session) {
+    let Ok(st) = s.state() else { return };
+    let uid = st.uid;
+    let traded = st.doc.layers.iter().any(|l| l.name.starts_with(LAYER_PREFIX));
+    let prev = STEP.with(|c| c.borrow_mut().take()).filter(|(u, _, _)| *u == uid);
+    let seen = SEEN.with(|c| c.borrow().look);
+    // The look this step leaves: the last step's when nothing changed, a new one when it followed.
+    let mut look = None;
+    if let Some((_, prev, prev_look)) = prev {
+        if st.doc.model.unchanged_from(&prev) {
+            look = prev_look.filter(|n| *n == seen);
+        } else if traded {
+            let plan = follow(&prev, &st.doc, prev_look == Some(seen));
+            let done = match plan {
+                Some(p) if !p.is_empty() => s.doc_mut().ok().map(|d| apply(d, p)),
+                _ => None,
+            };
+            look = Some(SEEN.with(|c| c.borrow().look));
+            if let Some(done) = done
+                && (done.added > 0 || done.removed > 0)
+            {
+                s.echo(format!(
+                    "{} firestop(s) laid at the crossings the step made or moved, {} removed where nothing crosses any more",
+                    done.added, done.removed
+                ));
+            }
+        }
+    }
+    let Ok(st) = s.state() else { return };
+    STEP.with(|c| *c.borrow_mut() = Some((st.uid, st.doc.model.clone(), look)));
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    thread_local! {
+        /// Following switched off (the probe's "before").
+        pub(crate) static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// One storey 40' x 24': exterior walls and a rated partition at x = 240 (type P1, 1 HR), built
+    /// with its trades; a conduit piece across the partition at each `ys`.
+    fn built(ys: &[f64]) -> (Session, Vec<Handle>) {
+        use serde_json::json;
+        let mut s = Session::new();
+        s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap_or_default();
+        let rect = |s: &mut Session, a: [f64; 2], b: [f64; 2]| {
+            s.execute("pline", &json!({"vertices": [a, [b[0], a[1]], b, [a[0], b[1]]], "closed": true})).unwrap_or_default();
+        };
+        rect(&mut s, [0.0, 0.0], [480.0, 288.0]);
+        rect(&mut s, [7.25, 7.25], [472.75, 280.75]);
+        for x in [237.5625, 242.4375] {
+            s.execute("line", &json!({"points": [[x, 7.25], [x, 280.75]]})).unwrap_or_default();
+        }
+        let spec = json!({
+            "version": 1, "units_per_foot": 12,
+            "levels": [{"name": "1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "region": [-100, -100, 1000, 1000]}],
+            "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "X1"}],
+            "wall_types": [
+                {"name": "X1", "thickness_in": 7.25, "from": "pairs"},
+                {"name": "P1", "thickness_in": 4.875, "from": "pairs", "assembly": {"tag": "P1", "fire_rating": "1 HR", "layers": [
+                    {"material": "5/8\" Type X gypsum board", "thickness_in": 0.625, "category": "board", "side": "side1"},
+                    {"material": "3 5/8\" 20 ga metal studs", "thickness_in": 3.625, "category": "framing", "side": "core"},
+                    {"material": "5/8\" Type X gypsum board", "thickness_in": 0.625, "category": "board", "side": "side2"}]}}
+            ],
+            "walls": [{"level": "1", "a": [240.0, 7.25], "b": [240.0, 280.75], "wall_type": "P1"}]
+        });
+        s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap_or_default();
+        s.execute("model.build", &json!({})).unwrap_or_default();
+        let runs = ys.iter().filter_map(|y| s.doc_mut().ok().and_then(|d| add_run(d, 100.0, 400.0, *y))).collect();
+        s.execute("bim.atoms.build", &json!({"trades": ["firestopping"]})).unwrap_or_default();
+        (s, runs)
+    }
+
+    /// A conduit piece as a box body from `x0` to `x1` at `y`, 8'6" up, on level 1.
+    fn add_run(d: &mut Drawing, x0: f64, x1: f64, y: f64) -> Option<Handle> {
+        let mut m = Mesh { vertices: Vec::new(), faces: Vec::new(), kind: cadaddy_doc::MeshKind::Polyface };
+        for (x, y, z) in [(x0, y - 1.0, 101.0), (x1, y - 1.0, 101.0), (x1, y + 1.0, 101.0), (x0, y + 1.0, 101.0)].into_iter().chain([
+            (x0, y - 1.0, 103.0),
+            (x1, y - 1.0, 103.0),
+            (x1, y + 1.0, 103.0),
+            (x0, y + 1.0, 103.0),
+        ]) {
+            m.vertices.push(Vec3::new(x, y, z));
+        }
+        for f in [[3u32, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+            m.faces.push(cadaddy_doc::MeshFace { v: f.to_vec(), hidden: 0 });
+        }
+        let t = |v: &str| RawTag { code: 1000, value: v.into() };
+        let xdata = vec![
+            RawTag { code: 1001, value: super::super::super::wallgen::APP.into() },
+            t("mep"),
+            t("1"),
+            t("0"),
+            t("kind:conduit"),
+            t("part:segment"),
+            t("size:1\""),
+        ];
+        d.add(&Space::Model, Common { layer: "E-CONDUIT".into(), xdata: xdata.into(), ..Common::default() }, EntityKind::Mesh(m)).ok()
+    }
+
+    /// The firestops' plan spots, by y.
+    fn spots(d: &Drawing) -> Vec<[f64; 2]> {
+        let mut v: Vec<[f64; 2]> = d
+            .model
+            .iter()
+            .filter(|e| is_firestop(e))
+            .filter_map(|e| super::super::super::fieldview::mesh_box(e))
+            .map(|(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0])
+            .collect();
+        v.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        v
+    }
+
+    /// A job's step after the build that makes a run again (a new element, no command): the next
+    /// step boundary puts its firestop at its crossing and takes the old one away; a step that
+    /// changes nothing leaves them.
+    #[test]
+    fn a_job_step_that_makes_runs_again_takes_their_firestops_along() {
+        let (mut s, runs) = built(&[60.0, 200.0]);
+        assert_eq!(spots(s.doc().unwrap_or(&Drawing::default())).len(), 2);
+        steps_reset();
+        after_step(&mut s);
+        // The step: the run at y = 60 cut again 2 ft over, as a routing pass makes its pieces anew.
+        if let Ok(d) = s.doc_mut() {
+            d.model.remove(runs[0]);
+            add_run(d, 100.0, 400.0, 84.0);
+        }
+        after_step(&mut s);
+        let got = spots(s.doc().unwrap_or(&Drawing::default()));
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!((got[0][0] - 240.0).abs() < 1.0 && (got[0][1] - 84.0).abs() < 1.0, "{got:?}");
+        assert!((got[1][1] - 200.0).abs() < 1.0, "{got:?}");
+        // Nothing changed: nothing moves.
+        let ids: Vec<Handle> = s.doc().map(|d| d.model.iter().filter(|e| is_firestop(e)).map(|e| e.handle).collect()).unwrap_or_default();
+        after_step(&mut s);
+        let again: Vec<Handle> = s.doc().map(|d| d.model.iter().filter(|e| is_firestop(e)).map(|e| e.handle).collect()).unwrap_or_default();
+        assert_eq!(ids, again);
+        steps_reset();
+    }
+
+    /// The routing's cut calls it with what it removed and made: the removed pieces' firestops go,
+    /// the new pieces get theirs; a model whose firestops stand on runs no longer in it has every
+    /// crossing found again.
+    #[test]
+    fn the_cut_again_and_a_stale_model_are_brought_to_their_crossings() {
+        let (mut s, runs) = built(&[60.0, 200.0, 250.0]);
+        let Ok(d) = s.doc_mut() else { return };
+        d.model.remove(runs[0]);
+        let made: Vec<Handle> = add_run(d, 100.0, 400.0, 30.0).into_iter().collect();
+        let done = follow_changed(d, &runs[..1], &made, Look::Whole);
+        assert_eq!(done, Some(Followed { added: 1, removed: 1, kept: 0 }));
+        let got = spots(d);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!((got[0][1] - 30.0).abs() < 1.0, "{got:?}");
+        // Runs made again with nothing said (a model laid out before this): the next edit finds
+        // every crossing again.
+        d.model.remove(runs[1]);
+        d.model.remove(runs[2]);
+        let other = add_run(d, 100.0, 400.0, 150.0);
+        let edited = add_run(d, 100.0, 300.0, 270.0);
+        let done = follow_changed(d, &[], &edited.into_iter().collect::<Vec<_>>(), Look::Whole);
+        assert_eq!(done.map(|f| (f.added, f.removed)), Some((2, 2)));
+        let got = spots(d);
+        let ys: Vec<i64> = got.iter().map(|p| p[1].round() as i64).collect();
+        assert_eq!(ys, vec![30, 150, 270], "{got:?}");
+        assert!(other.is_some());
+    }
+
+    /// The rule's check over a whole model: every crossing of a rated wall or floor with one
+    /// firestop within 1 in, no firestop without a crossing within 1 in.
+    fn census(d: &Drawing) -> Value {
+        let Some(sp) = d.building_spec.as_deref().and_then(|j| cadaddy_walk3d::BuildingSpec::from_json(j).ok()) else { return Value::Null };
+        let r = Rules::of(d, &sp);
+        let upf = upf_of(&sp);
+        let k = upf / 12.0;
+        let rated: Vec<Rated> = d.model.iter().filter_map(|e| rated_wall(e, &sp)).collect();
+        let pens: Vec<Pen> = d.model.iter().filter(|e| is_penetrant(e)).filter_map(|e| pen_of(e)).collect();
+        let wp = wall_firestops(&rated, &pens, &r, upf, k, &|_, _| true);
+        let fp = floor_firestops(d, &sp, &pens, &r, k);
+        let mut want: Vec<(Vec3, bool)> = wp.iter().filter_map(middle).map(|m| (m, true)).collect();
+        want.extend(fp.iter().filter_map(middle).map(|m| (m, false)));
+        let have: Vec<Have> = d.model.iter().filter(|e| is_firestop(e)).filter_map(|e| have_of(e)).filter(|h| !h.hand).collect();
+        let cell = 2.0 * k;
+        let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
+        let near = |pts: &[Vec3]| {
+            let mut g: HashMap<(i64, i64, i64), Vec<Vec3>> = HashMap::new();
+            for p in pts {
+                g.entry(key(*p)).or_default().push(*p);
+            }
+            g
+        };
+        let any_within = |g: &HashMap<(i64, i64, i64), Vec<Vec3>>, p: Vec3| {
+            let (x, y, z) = key(p);
+            (-1..=1).any(|i| (-1..=1).any(|j| (-1..=1).any(|l| g.get(&(x + i, y + j, z + l)).is_some_and(|v| v.iter().any(|q| (*q - p).len() <= k)))))
+        };
+        let hg = near(&have.iter().map(|h| h.at).collect::<Vec<_>>());
+        let wg = near(&want.iter().map(|w| w.0).collect::<Vec<_>>());
+        let without_wall = want.iter().filter(|w| w.1 && !any_within(&hg, w.0)).count();
+        // The crossings without one, by what the penetrant is and whether a firestop names it.
+        let mut missing: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for p in wp.iter().chain(&fp).filter(|p| middle(p).is_some_and(|m| !any_within(&hg, m))) {
+            let pen = p.touches.first().and_then(|h| d.model.get(*h));
+            let named = have.iter().any(|h| p.touches.first().is_some_and(|t| h.touches.contains(t)));
+            let part = pen.and_then(|e| super::super::super::bimlook::made_tag(e, "part")).unwrap_or("-").to_string();
+            let sys = pen.and_then(|e| super::super::super::bimlook::made_tag(e, "system")).unwrap_or("-").to_string();
+            let c = format!(
+                "{} {} {} {}",
+                if p.host.is_some() { "wall" } else { "floor" },
+                part,
+                sys,
+                if named { "named elsewhere" } else { "never named" }
+            );
+            *missing.entry(c).or_default() += 1;
+        }
+        let without_floor = want.iter().filter(|w| !w.1 && !any_within(&hg, w.0)).count();
+        let orphans: Vec<&Have> = have.iter().filter(|h| !any_within(&wg, h.at)).collect();
+        // Why: what it touches gone, or still there and crossing elsewhere (how far), or no
+        // crossing of the two any more.
+        let mut why: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let wantp = wall_firestops(&rated, &pens, &r, upf, k, &|_, _| true);
+        for h in &orphans {
+            let gone = h.touches.iter().filter(|t| d.model.get(**t).is_none()).count();
+            let c = if gone > 0 {
+                format!("touches gone: {gone} of {}", h.touches.len())
+            } else if let Some(w) = wantp.iter().find(|w| {
+                let mut t = w.touches.clone();
+                t.sort_unstable();
+                t == h.touches
+            }) {
+                let dd = middle(w).map(|m| (m - h.at).len() / k).unwrap_or(-1.0);
+                format!(
+                    "same pair crossing {} in away",
+                    if dd < 12.0 {
+                        format!("{:.0}", dd)
+                    } else if dd < 120.0 {
+                        "1-10 ft".into()
+                    } else {
+                        ">10 ft".into()
+                    }
+                )
+            } else if h.touches.len() == 1 {
+                "floor: riser no longer passes".into()
+            } else {
+                "pair no longer crosses".into()
+            };
+            *why.entry(c).or_default() += 1;
+        }
+        let orphans = orphans.len();
+        serde_json::json!({
+            "rated_walls": rated.len(), "penetrants": pens.len(), "crossings_wall": want.iter().filter(|w| w.1).count(),
+            "crossings_floor": want.iter().filter(|w| !w.1).count(), "firestops": have.len(),
+            "crossings_without_firestop": {"wall": without_wall, "floor": without_floor}, "firestops_without_crossing": orphans, "why": why, "missing": missing,
+        })
+    }
+
+    /// The hotel probe: `Q6781_CDY=<built .cdy>` (and `Q6781_OFF=1` for the model as it was before
+    /// the follow): the check as built, after every run is routed again, after some runs moved.
+    #[test]
+    #[ignore]
+    fn probe_built_model() {
+        let Ok(path) = std::env::var("Q6781_CDY") else { return };
+        OFF.with(|c| c.set(std::env::var("Q6781_OFF").is_ok()));
+        crate::cmd::file::set_io(crate::cmd::file::IoHooks {
+            read: |b, n| cadaddy_io::read(b, n).map_err(|e| e.to_string()),
+            write: |d, n| cadaddy_io::write(d, n).map_err(|e| e.to_string()),
+            plot: None,
+            read_pdf: None,
+            read_dwf: None,
+            write_dwfx: None,
+        });
+        let mut s = Session::new();
+        let o = s.execute("open", &serde_json::json!({"path": path}));
+        eprintln!("open: {}", o.map(|v| v.to_string().chars().take(200).collect::<String>()).unwrap_or_else(|e| e.to_string()));
+        let t = web_time::Instant::now();
+        eprintln!("as built: {}", census(s.doc().unwrap_or(&Drawing::default())));
+        eprintln!("census {:.1} s", t.elapsed().as_secs_f64());
+        if std::env::var("Q6781_NOREROUTE").is_err() {
+            let t = web_time::Instant::now();
+            let r = s.execute("conduit.reroute", &serde_json::json!({}));
+            eprintln!(
+                "reroute {:.1} s: {}",
+                t.elapsed().as_secs_f64(),
+                r.map(|v| v.to_string().chars().take(300).collect::<String>()).unwrap_or_else(|e| e.to_string())
+            );
+            eprintln!("after reroute: {}", census(s.doc().unwrap_or(&Drawing::default())));
+        }
+        // Every 40th conduit piece that crosses a rated wall moved 3 ft along its wall, one command each.
+        let d = s.doc().cloned().unwrap_or_default();
+        let Some(sp) = d.building_spec.as_deref().and_then(|j| cadaddy_walk3d::BuildingSpec::from_json(j).ok()) else { return };
+        let r = Rules::of(&d, &sp);
+        let upf = upf_of(&sp);
+        let rated: Vec<Rated> = d.model.iter().filter_map(|e| rated_wall(e, &sp)).collect();
+        let pens: Vec<Pen> = d.model.iter().filter(|e| is_penetrant(e)).filter_map(|e| pen_of(e)).collect();
+        let crossing = wall_firestops(&rated, &pens, &r, upf, upf / 12.0, &|_, _| true);
+        let mut moved = 0;
+        let mut ms = Vec::new();
+        for p in crossing.iter().step_by(40).take(25) {
+            let (Some(pen), Some(w)) = (p.touches.first(), p.host.and_then(|h| rated.iter().find(|w| w.0.handle == h))) else { continue };
+            let dv = w.0.u * (3.0 * upf);
+            let t = web_time::Instant::now();
+            if s.execute("move", &serde_json::json!({"handles": [pen.hex()], "delta": [dv.x, dv.y]})).is_ok() {
+                moved += 1;
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!("moved {moved} runs, ms per move median {:?} max {:?}", ms.get(ms.len() / 2), ms.last());
+        eprintln!("after moves: {}", census(s.doc().unwrap_or(&Drawing::default())));
+    }
+}

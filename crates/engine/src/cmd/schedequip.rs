@@ -223,6 +223,14 @@ fn find_tag(texts: &[Txt], tag: &str) -> Option<([f64; 2], f64)> {
 /// number by them).
 pub(crate) fn find_tags(texts: &[Txt], tag: &str) -> Vec<([f64; 2], f64)> {
     let mut out: Vec<([f64; 2], f64)> = texts.iter().filter(|t| t.value == tag).map(|t| (t.at, t.h)).collect();
+    // Then written with its separator another way (`RTU1`, `RTU 1` for the schedule's `RTU-1`,
+    // and back, Q6702).
+    let flat = squash(tag);
+    if flat.chars().any(|c| c.is_ascii_alphabetic()) && flat.chars().any(|c| c.is_ascii_digit()) {
+        out.extend(
+            texts.iter().filter(|t| t.value != tag && t.value.split_whitespace().count() <= 2 && squash(&t.value) == flat).map(|t| (t.at, t.h)),
+        );
+    }
     let Some((letters, number)) = split_tag(tag) else { return out };
     out.extend(texts.iter().filter(|t| t.value == letters).filter_map(|t| {
         let reach = NUMBER_REACH_H * t.h;
@@ -417,16 +425,28 @@ fn roof_support(x: &Scheduled, tag: &str, notes: &[Txt]) -> (&'static str, f64, 
 }
 
 /// The scheduled equipment the plans tag, built where they tag it (see the module doc).
-/// `schedules`: the mechanical sheets that aren't plans (number, objects); `plans`: the
-/// mechanical plans of the levels; `have`: what is built already; `levels`: the spec's.
-pub(crate) fn read(schedules: &[(String, Drawing)], plans: &[PlanIn], have: &[MepEquipment], levels: &[cadaddy_walk3d::Level]) -> Read {
+/// `schedules`: the mechanical sheets that aren't plans, and the plans of no level (number,
+/// objects); `plans`: the mechanical plans of the levels; `have`: what is built already;
+/// `levels`: the spec's.
+///
+/// A plan's own schedules are read too (Q6702: a small set prints its rooftop unit and fan
+/// schedules beside the plan, on the same sheet), after the schedule sheets' (a tag both list
+/// is the schedule sheet's); the tags in a plan's schedule cells are its rows, never the units'
+/// places on the plan.
+pub(crate) fn read(schedules: &[(&str, &Drawing)], plans: &[PlanIn], have: &[MepEquipment], levels: &[cadaddy_walk3d::Level]) -> Read {
     let mut tables = Vec::new();
     for (number, page) in schedules {
         tables.extend(equip_reader::read_tables(page, number));
     }
+    let mut areas: Vec<Vec<[f64; 4]>> = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let own = equip_reader::read_tables_placed(plan.drawing, &plan.sheet.number);
+        areas.push(own.iter().map(|(_, b)| *b).collect());
+        tables.extend(own.into_iter().map(|(t, _)| t));
+    }
     let mut sched: Vec<Scheduled> = equip_reader::scheduled(&tables).into_iter().take(MAX_SCHEDULED).collect();
     qualify_numbers(&mut sched, plans, have);
-    let mut out = place(&sched, plans, have, levels);
+    let mut out = place_off(&sched, plans, have, levels, &areas);
     out.tables = tables.len();
     out.air_devices = air_device_types(&tables);
     out.unscheduled = unscheduled_tags(&sched, plans);
@@ -936,7 +956,15 @@ pub(crate) fn read_scheduled(sched: &[Scheduled], plans: &[PlanIn], have: &[MepE
 }
 
 /// [`read`] once the schedules are read: each scheduled row's tags found on the plans and built.
+#[cfg(test)]
 fn place(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], levels: &[cadaddy_walk3d::Level]) -> Read {
+    place_off(sched, plans, have, levels, &[])
+}
+
+/// [`read`] once the schedules are read: each scheduled row's tags found on the plans and built,
+/// the texts in each plan's `off` areas (`[x0, y0, x1, y1]`, by plan: the schedules it prints)
+/// not looked at for tags.
+fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], levels: &[cadaddy_walk3d::Level], off: &[Vec<[f64; 4]>]) -> Read {
     let mut out = Read { scheduled: sched.len(), ..Read::default() };
     let built: BTreeSet<String> = have.iter().map(|e| e.tag.trim().to_ascii_uppercase()).collect();
     let all_tags: BTreeSet<String> = sched.iter().flat_map(|x| tag_variants(&x.tag)).chain(built.iter().cloned()).collect();
@@ -964,7 +992,10 @@ fn place(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], levels: &
     // The kinds built at every tag that some plan prints.
     let mut typed_found: BTreeSet<usize> = BTreeSet::new();
     for (plan_i, plan) in plans.iter().enumerate() {
-        let texts = plan_texts(plan.drawing);
+        let mut texts = plan_texts(plan.drawing);
+        if let Some(areas) = off.get(plan_i).filter(|a| !a.is_empty()) {
+            texts.retain(|t| !areas.iter().any(|b| t.at[0] >= b[0] && t.at[0] <= b[2] && t.at[1] >= b[1] && t.at[1] <= b[3]));
+        }
         let outlines = plan_outlines(plan.drawing);
         let su = if plan.sheet_upf.is_finite() && plan.sheet_upf > 0.0 { plan.sheet_upf } else { 12.0 };
         let k = if plan.upf.is_finite() && plan.upf > 0.0 { plan.upf / su } else { 1.0 };
@@ -1493,6 +1524,46 @@ mod tests {
         let mid = (unit.bottom_ft + unit.height_ft / 2.0) * 12.0;
         assert!(dv.aff_in.is_some_and(|h| (h - mid).abs() < 1e-6), "{:?} vs {mid}", dv.aff_in);
         assert!(dv.aff_note.starts_with("connection to HP-7 at the unit"));
+    }
+
+    /// Q6702: a plan that prints its set's schedule beside its drawing (a small set's roof
+    /// plan) is read for that schedule: each unit is built where the plan tags it (RTU-1 by its
+    /// outline, its tag written `RTU1`), never at the schedule's own tag cell.
+    #[test]
+    fn a_plans_own_schedule_is_read_and_its_tag_cells_are_no_units() {
+        let mut d = Drawing::default();
+        // The schedule at the sheet's right, cells 10 ft x 2.5 ft at the plan's scale.
+        let (x0, y0, w, h) = (2000.0, 900.0, 120.0, 30.0);
+        text(&mut d, "ROOFTOP UNIT SCHEDULE", x0 + 10.0, y0 + 10.0);
+        for (r, row) in [["TAG", "TONS", "MCA"], ["RTU-1", "5", "32"], ["RTU-2", "3", "21"]].iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                let (x, y) = (x0 + w * c as f64, y0 - h * r as f64);
+                rect(&mut d, [x, y - h], [x + w, y]);
+                text(&mut d, v, x + 10.0, y - h + 10.0);
+            }
+        }
+        // The plan: RTU-1's 10 x 6 ft outline with its tag written RTU1 by it; RTU-2 tagged alone.
+        rect(&mut d, [100.0, 100.0], [220.0, 172.0]);
+        text(&mut d, "RTU1", 120.0, 190.0);
+        text(&mut d, "RTU-2", 600.0, 300.0);
+        let sheet = SheetRef {
+            number: "M-2".into(),
+            level: "R".into(),
+            discipline: "M".into(),
+            kind: "plan".into(),
+            rect: [0.0, -500.0, 3000.0, 1500.0],
+            ..Default::default()
+        };
+        let plan = PlanIn { sheet: &sheet, drawing: &d, sheet_upf: 12.0, upf: 12.0 };
+        let r = chosen(read(&[], std::slice::from_ref(&plan), &[], &[]));
+        assert_eq!((r.tables, r.scheduled), (1, 2), "the plan's own schedule is read");
+        let unit = |t: &str| r.equipment.iter().find(|e| e.tag == t).unwrap_or_else(|| panic!("{t} built: {:?}", r.unplaced));
+        let one = unit("RTU-1");
+        assert_eq!((one.kind.as_str(), one.min, one.max), ("rtu", [100.0, 100.0], [220.0, 172.0]), "RTU-1 at its outline by its tag");
+        assert_eq!(one.properties.get("MCA").map(String::as_str), Some("32"), "its electrical data on it");
+        let two = unit("RTU-2");
+        assert!(two.min[0] < 600.0 && two.max[0] > 600.0 && two.min[1] < 300.0 && two.max[1] > 300.0, "RTU-2 at its tag: {two:?}");
+        assert!(r.equipment.iter().all(|e| e.max[0] < x0), "nothing built on the schedule: {:?}", r.equipment);
     }
 
     #[test]
