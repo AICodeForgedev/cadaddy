@@ -921,3 +921,86 @@ fn a_receptacle_deep_in_a_symbol_block_is_found() {
     assert_eq!(recs.len(), 1, "{:#?}", found.added);
     assert!(recs.iter().all(|a| (a[0] - 2.18).abs() < 0.005 && (a[1] - 9.0).abs() < 0.005), "{recs:?}");
 }
+
+/// A page holding a LIGHT FIXTURE SCHEDULE drawn with its grid (MARK | DESCRIPTION | QUANTITY).
+fn fixture_schedule_page(rows: &[(&str, &str, &str)]) -> cadaddy_doc::Drawing {
+    let marks: Vec<&str> = rows.iter().map(|r| r.0).collect();
+    let words: Vec<&str> = rows.iter().map(|r| r.1).collect();
+    let counts: Vec<&str> = rows.iter().map(|r| r.2).collect();
+    let cols: [(&str, &str, &[&str]); 3] = [("", "MARK", &marks), ("", "DESCRIPTION", &words), ("", "QUANTITY", &counts)];
+    let (mut texts, segs) = super::super::lightsched::drawn_schedule(0.2, &cols);
+    if let Some(t) = texts.first_mut() {
+        t.value = "LIGHT FIXTURE SCHEDULE".into();
+    }
+    let mut s = crate::Session::new();
+    for t in &texts {
+        s.execute("text", &json!({"at": [t.at.x, t.at.y], "text": t.value, "height": t.height})).unwrap();
+    }
+    for (a, b) in &segs {
+        s.execute("line", &json!({"points": [[a.x, a.y], [b.x, b.y]]})).unwrap();
+    }
+    s.doc().unwrap().clone()
+}
+
+/// Q6701: a lighting plan's track heads drawn like the shared library's data outlet, each with
+/// its luminaire schedule mark printed by it, are luminaires of that type (documented by the
+/// schedule row, shown with their own drawing), never data outlets; the library's drawing with
+/// no scheduled mark by it stays the library's derived device. Before the fix every head was a
+/// data outlet.
+#[test]
+fn a_library_drawing_with_a_scheduled_luminaire_mark_by_it_is_that_luminaire() {
+    let mut set = Set::new();
+    let outlet = lib_strokes("data outlet");
+    assert!(!outlet.is_empty());
+    let heads = [6.0, 8.0, 10.0, 12.0];
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let (lo, hi) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        for y in heads {
+            set.draw(&outlet, [lo[0] + 0.09, y], 1);
+            set.text([lo[0] + 0.2, y - 0.05], "K1B");
+        }
+        // The library's drawing with no mark by it, and one with a mark no schedule lists.
+        set.draw(&outlet, [hi[0] - 0.09, 9.0], 3);
+        set.draw(&outlet, [hi[0] - 0.09, 14.0], 3);
+        set.text([hi[0] - 0.5, 13.95], "ZQ9");
+        // Two heads close together on another wall, each with its own mark: the lower head's
+        // `K1B` is also the upper head's nearest mark, its own `K2` a little further: one mark
+        // to one head.
+        set.draw(&outlet, [lo[0] + 0.09, 4.0], 1);
+        set.text([lo[0] + 0.1 + 0.09, 3.98], "K1B");
+        set.draw(&outlet, [lo[0] + 0.09, 4.3], 1);
+        set.text([lo[0] + 0.1 + 0.09, 4.55], "K2");
+        // A switch known by its lettering, a scheduled mark printed beside it: still a switch.
+        set.text([lo[0] + 0.03, 16.0], "S");
+        set.text([lo[0] + 0.2, 16.0], "A1");
+    });
+    // A low-voltage plan's data outlet with a scheduled mark printed by it: its outlet's letter.
+    set.sheet("T-101", "plan", true, |set, x0| {
+        let (lo, _) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        set.draw(&outlet, [lo[0] + 0.09, 7.0], 1);
+        set.text([lo[0] + 0.2, 6.95], "A1");
+    });
+    set.retag("T", &[]);
+    let mut pages = legend_pages(set.s.doc().unwrap(), &set.job);
+    pages.push(("E-601".into(), fixture_schedule_page(&[("K1B", "TRACK HEAD", "4"), ("K2", "TRACK HEAD, WIDE", "1"), ("A1", "2X4 TROFFER", "6")])));
+    let found = plan_symbols(&mut set.s, &mut set.job, &pages, &TypicalMarks::default(), &shipped(), None).unwrap();
+    let lum: Vec<&super::super::readers::ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire").collect();
+    assert_eq!(lum.len(), heads.len() + 2, "{:#?}", found.added);
+    let at = |y: f64| lum.iter().find(|dv| (dv.at[1] - y).abs() < 0.05).map(|dv| dv.tag.as_str());
+    assert_eq!((at(4.0), at(4.3)), (Some("K1B"), Some("K2")), "{lum:#?}");
+    for dv in &lum {
+        assert_eq!(dv.ifc_class, "IfcLightFixture", "{dv:#?}");
+        assert!(dv.kind_source.contains("LIGHT FIXTURE SCHEDULE") && dv.kind_source.contains(&format!("{} TRACK HEAD", dv.tag)), "{dv:#?}");
+        assert!(dv.derived.is_empty(), "{dv:#?}");
+        let y = dv.symbol.as_ref().unwrap_or_else(|| panic!("{dv:#?}"));
+        assert_eq!((y.status.as_str(), y.shown_as.as_str()), ("documented", ""), "{dv:#?}");
+        assert!(job_fate_is_object(&set.job, &dv.handle, "luminaire"), "{:?}", set.job.mark_fates);
+    }
+    assert_eq!(lum.iter().filter(|dv| dv.tag == "K1B").count(), heads.len() + 1);
+    assert_eq!(found.by_schedule_mark, heads.len() + 2);
+    let mut others: Vec<&str> = found.added.iter().filter(|dv| dv.kind != "luminaire").map(|dv| dv.kind.as_str()).collect();
+    others.sort_unstable();
+    assert_eq!(others, ["data_outlet", "data_outlet", "data_outlet", "switch"], "{:#?}", found.added);
+    assert!(found.added.iter().any(|dv| dv.sheet == "T-101" && dv.kind == "data_outlet"), "{:#?}", found.added);
+    assert!(found.added.iter().filter(|dv| dv.kind == "data_outlet").all(|dv| dv.derived.starts_with("derived: ")));
+}

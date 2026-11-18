@@ -325,8 +325,11 @@ fn model_build_follows_the_spec_and_is_deterministic() {
     s.execute("model.update", &json!({})).unwrap();
     let moved = made(&s, "wall");
     assert!(moved.iter().any(|(m, _)| (x_range(m).0 - (17.0 * 12.0 - 2.4375)).abs() < 1e-6), "partition not rebuilt");
+    // (The moved partition changes the rooms, so their ceilings' sheets: count what stands now.)
+    let standing = model(&s).len();
     let n = s.execute("model.build", &json!({"clear": true})).unwrap()["removed"].as_u64().unwrap();
-    assert_eq!(n as usize, first.len());
+    assert_eq!(n as usize, standing);
+    assert!(model(&s).is_empty());
     eprintln!("model.build: {} objects in {:?}", first.len(), took);
 }
 

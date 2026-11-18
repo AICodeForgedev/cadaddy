@@ -96,7 +96,7 @@ pub(crate) const HOST_SNAP_FT: f64 = 3.0;
 
 /// Where a device's `mount_height_from` says its height came from, the documents first (the
 /// order the heights are taken in): a gang's devices take the one of them that stands first.
-pub(crate) const HEIGHT_FROM_ORDER: [&str; 12] = [
+pub(crate) const HEIGHT_FROM_ORDER: [&str; 13] = [
     "own_note",
     "elevation",
     "enlarged_plan_note",
@@ -108,8 +108,14 @@ pub(crate) const HEIGHT_FROM_ORDER: [&str; 12] = [
     "floor",
     "equipment",
     "wall_luminaire_rule",
+    "door_head_rule",
     "default",
 ];
+
+/// The first sources of [`HEIGHT_FROM_ORDER`] print a height for the device itself (its own note,
+/// its room's elevation, its typical plan's note, its schedule or legend row): the ones after them
+/// (general notes, project rules) may be another device's by it.
+const OWN_HEIGHT_SOURCES: usize = 5;
 
 /// A device box this low (inches over the floor) is in the floor, not on a wall.
 const FLOOR_BOX_IN: f64 = 2.0;
@@ -321,7 +327,7 @@ pub(crate) struct DeviceBuild {
     pub built: usize,
     /// How many took their height from each source (`own_note`, `elevation`,
     /// `enlarged_plan_note`, `legend`, `general_notes`, `project_rule`, `ceiling`, `floor`,
-    /// `equipment`, `wall_luminaire_rule`, `default`).
+    /// `equipment`, `wall_luminaire_rule`, `door_head_rule`, `default`).
     pub heights: BTreeMap<&'static str, usize>,
     /// The devices whose height no document gives, by kind.
     pub defaults: BTreeMap<String, usize>,
@@ -450,6 +456,131 @@ impl ClearOfWalls {
         let words = words.to_ascii_uppercase();
         self.ceiling_words.iter().any(|w| words.contains(w))
     }
+}
+
+/// Where an exit sign no document gives a height goes (Q6737, the rules data's
+/// `exit_sign_over_door`): over the head of the door it serves, never at a receptacle's height.
+struct ExitOverDoor {
+    /// Kinds (spaces, lower case) and words of its kind, type, legend or schedule row that make it
+    /// an exit sign.
+    kinds: Vec<String>,
+    words: Vec<String>,
+    /// Its bottom this far over the door's head, inches.
+    above_head_in: f64,
+    /// A door's head this far from where it was drawn (feet) is the one it serves.
+    reach_ft: f64,
+    /// A wall piece starting this high over its floor (feet) is a head over an opening.
+    head_min_ft: f64,
+    head_max_ft: f64,
+    /// The door head when the build gives none, feet.
+    usual_head_ft: f64,
+    /// A document's height lower than this (inches) is another device's by it, unless it is the
+    /// sign's own (its own note, its typical plan's note, its schedule or legend row).
+    lowest_in: f64,
+    why: String,
+}
+
+impl ExitOverDoor {
+    fn read() -> Self {
+        let data: Value = serde_json::from_str(MOUNT_RULES).unwrap_or_default();
+        let rule = &data["exit_sign_over_door"];
+        let list = |k: &str| -> Vec<String> { rule[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect() };
+        let num = |k: &str, or: f64| rule[k].as_f64().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(or);
+        Self {
+            kinds: list("kinds").iter().map(|k| k.to_ascii_lowercase()).collect(),
+            words: list("words").iter().map(|w| w.to_ascii_uppercase()).collect(),
+            above_head_in: num("above_head_in", 6.0),
+            reach_ft: num("door_reach_ft", 4.0),
+            head_min_ft: num("head_min_ft", 6.0),
+            head_max_ft: num("head_max_ft", 12.0),
+            usual_head_ft: num("usual_head_ft", 7.0),
+            lowest_in: num("lowest_in", 80.0),
+            why: rule["why"].as_str().unwrap_or("trade practice: an exit sign over the door it serves").to_string(),
+        }
+    }
+
+    /// Whether a device of these kinds (spaces or underscores) and words is an exit sign.
+    fn is_exit_sign(&self, kinds: &[&str], words: &str) -> bool {
+        let words = words.to_ascii_uppercase();
+        kinds.iter().any(|k| self.kinds.iter().any(|x| x.eq_ignore_ascii_case(k.replace('_', " ").trim())))
+            || self.words.iter().any(|w| words.contains(w))
+    }
+
+    /// Whether a document's height is the sign's: its own (by it, its typical plan, its schedule
+    /// or legend row, a note naming exit signs), or one no lower than a sign over a door stands.
+    fn takes(&self, c: &Chosen) -> bool {
+        HEIGHT_FROM_ORDER.iter().take(OWN_HEIGHT_SOURCES).any(|f| *f == c.from)
+            || c.inches >= self.lowest_in
+            || c.doc.to_ascii_uppercase().contains("EXIT")
+    }
+
+    /// Over the head of the door it serves: the head of the nearest door opening of `level`
+    /// within reach of `p` (sheet units), else the build's door head (`build_head_ft`, else the
+    /// usual one). Its bottom `above_head_in` over it.
+    fn over_door(&self, pieces: &[HostPiece], level: &str, p: Vec2, floor: f64, upf: f64, build_head_ft: f64) -> Chosen {
+        let found = door_head_near(pieces, level, p, floor, upf, (self.head_min_ft, self.head_max_ft), self.reach_ft * upf);
+        let (head_ft, whose) = match found {
+            Some(h) => (h, "the door it serves".to_string()),
+            None => {
+                let usual = if build_head_ft.is_finite() && (self.head_min_ft..=self.head_max_ft).contains(&build_head_ft) {
+                    build_head_ft
+                } else {
+                    self.usual_head_ft
+                };
+                (usual, format!("no door within {} ft of it: the build's door head", self.reach_ft))
+            }
+        };
+        let head = super::ceilheight::ft_in(head_ft);
+        Chosen {
+            inches: head_ft * 12.0 + self.above_head_in,
+            from: "door_head_rule",
+            source: SourceKind::Rule,
+            doc: format!(
+                "rule: over the door head ({whose}, its head at {head}): an exit sign's bottom {}\" over it; {}",
+                self.above_head_in, self.why
+            ),
+            datum: super::mountlist::Datum::Bottom,
+        }
+    }
+}
+
+/// The head over a door opening of `level` nearest `p` within `reach` (sheet units), feet over
+/// `floor` (drawing units): a wall piece that starts between `heads` (feet) over the floor, with
+/// no sill under it (a window's).
+fn door_head_near(pieces: &[HostPiece], level: &str, p: Vec2, floor: f64, upf: f64, heads: (f64, f64), reach: f64) -> Option<f64> {
+    let on_level = |w: &&HostPiece| w.level.as_deref().is_none_or(|l| l.eq_ignore_ascii_case(level));
+    // How far a point is from a piece's body (0 or less inside), and how far along it.
+    let off = |w: &HostPiece, q: Vec2| -> Option<(f64, f64, f64)> {
+        let ab = w.b - w.a;
+        let len = ab.len();
+        if !len.is_finite() || len <= 1e-9 {
+            return None;
+        }
+        let u = ab * (1.0 / len);
+        let t_raw = (q - w.a).x * u.x + (q - w.a).y * u.y;
+        let side = (q - w.a).x * -u.y + (q - w.a).y * u.x;
+        Some((off_body(t_raw, len, side, w.half), t_raw, len))
+    };
+    let slack = upf / 12.0;
+    let mut best: Option<(f64, f64)> = None;
+    for w in pieces.iter().filter(on_level) {
+        let head_ft = (w.z0 - floor) / upf;
+        if !head_ft.is_finite() || head_ft < heads.0 || head_ft > heads.1 {
+            continue;
+        }
+        let Some((gap, _, _)) = off(w, p).filter(|(g, _, _)| g.is_finite() && *g <= reach) else { continue };
+        // A window's head: a sill piece from the floor up under it.
+        let sill = pieces.iter().filter(on_level).any(|v| {
+            v.z0 <= floor + slack
+                && v.z1 < w.z0 - slack
+                && off(w, (v.a + v.b) * 0.5).is_some_and(|(g, t, len)| g <= v.half + slack && (0.0..=len).contains(&t))
+        });
+        if sill || best.is_some_and(|(g, _)| g <= gap) {
+            continue;
+        }
+        best = Some((gap, head_ft));
+    }
+    best.map(|(_, h)| h)
 }
 
 /// The size of a light's round symbol on a reflected ceiling plan, inches across: smallest and
@@ -825,6 +956,7 @@ fn host_pieces(d: &Drawing, upf: f64) -> Vec<HostPiece> {
 /// Where a wall device goes: its wall piece, how far along it the point across from it is, the
 /// wall's direction, the left-hand normal, and how far the read point is left of the centreline
 /// (negative: right).
+#[derive(Clone, Copy)]
 struct Across<'a> {
     piece: &'a HostPiece,
     t: f64,
@@ -843,11 +975,39 @@ fn off_body(t_raw: f64, len: f64, side_off: f64, half: f64) -> f64 {
     if past_end <= 0.0 { out } else { out.max(0.0).hypot(past_end) }
 }
 
-/// The wall pieces of `level` there at height `z` (drawing units) within `reach` of `p`'s
-/// nearer face, nearest first: a point inside a wall's thickness is that wall's. Distances are to
-/// each piece's square-ended body ([`off_body`]).
-fn across<'a>(pieces: &'a [HostPiece], level: &str, p: Vec2, z: f64, reach: f64, slack: f64) -> Option<Across<'a>> {
-    let mut best: Option<((u8, f64), Across<'a>)> = None;
+/// The room a wall device's symbol was read in (a traced room's outline holds it), for the wall it
+/// is drawn against: the face that wall shows the symbol borders this room.
+struct InRoom<'s> {
+    sides: &'s Sides,
+    room: &'s str,
+    /// How far past a face its room is looked for (sheet units).
+    probe: f64,
+}
+
+/// A symbol whose foot falls past a wall's end by more than this (inches) hangs off that wall's
+/// end: it is not drawn against that wall's face.
+const PAST_END_IN: f64 = 0.5;
+/// How far from a wall's face (inches) a symbol drawn against it stands, at most: a plan symbol's
+/// size at the usual plan scales (an eighth-inch plan's 3/16" circle is 18" across).
+const SYMBOL_TOUCH_IN: f64 = 12.0;
+/// A wall device's box comes no nearer than this (inches) to a wall other than its host (Q6762).
+const OTHER_WALL_CLEAR_IN: f64 = 1.0;
+
+/// The wall piece of `level` there at height `z` (drawing units) within `reach` of `p`'s nearer
+/// face that a symbol read at `p` is drawn against (Q6762): a point inside a wall's thickness is
+/// that wall's (the one whose centreline is nearest); else the nearest face, but never a wall
+/// whose face on the symbol's side borders another room than the one `room` says the symbol is in
+/// (while one bordering it is in reach), and never a wall whose end the symbol hangs past (its
+/// foot off the wall's run by more than [`PAST_END_IN`]) while it stands square in front of
+/// another wall's face within [`SYMBOL_TOUCH_IN`]: the line the symbol is drawn on, not the
+/// nearest corner of a stub wall beside it. Distances are to each piece's square-ended body
+/// ([`off_body`]).
+#[allow(clippy::too_many_arguments)]
+fn across<'a>(pieces: &'a [HostPiece], level: &str, p: Vec2, z: f64, reach: f64, slack: f64, inch: f64, room: Option<&InRoom>) -> Option<Across<'a>> {
+    // Each piece in reach: how far off its body, how far past its run, whether its face on the
+    // symbol's side borders another room.
+    let mut inside: Option<(f64, Across<'a>)> = None;
+    let mut near: Vec<(f64, f64, bool, Across<'a>)> = Vec::new();
     for w in pieces.iter().filter(|w| w.level.as_deref().is_none_or(|l| l.eq_ignore_ascii_case(level))) {
         if z < w.z0 - slack || z > w.z1 + slack {
             continue;
@@ -866,14 +1026,32 @@ fn across<'a>(pieces: &'a [HostPiece], level: &str, p: Vec2, z: f64, reach: f64,
         if !off_face.is_finite() || off_face > reach {
             continue;
         }
-        // Inside a wall first (the one whose centreline is nearest), then the nearest face.
-        let key = if off_face <= 0.0 { (0u8, side_off.abs()) } else { (1u8, off_face) };
-        if best.as_ref().is_some_and(|(k, _)| (k.0, k.1) <= (key.0, key.1)) {
+        let a = Across { piece: w, t, u, n, side_off };
+        if off_face <= 0.0 {
+            // Inside a wall: the one whose centreline is nearest.
+            if inside.as_ref().is_none_or(|(k, _)| side_off.abs() < *k) {
+                inside = Some((side_off.abs(), a));
+            }
             continue;
         }
-        best = Some((key, Across { piece: w, t, u, n, side_off }));
+        let past_end = (-t_raw).max(t_raw - len).max(0.0);
+        let other_room = room.is_some_and(|r| {
+            let probe = w.a + u * t + n * (side_off.signum() * (w.half + r.probe));
+            r.sides.at(level, probe).is_some_and(|x| !x.trim().eq_ignore_ascii_case(r.room.trim()))
+        });
+        near.push((off_face, past_end, other_room, a));
     }
-    best.map(|(_, a)| a)
+    if let Some((_, a)) = inside {
+        return Some(a);
+    }
+    // A face toward the symbol's own room first (any, when none is).
+    let fair = near.iter().any(|c| !c.2);
+    let pick = |c: &&(f64, f64, bool, Across<'a>)| !fair || !c.2;
+    let nearest = near.iter().filter(pick).min_by(|x, y| x.0.total_cmp(&y.0))?;
+    let hangs = nearest.1 > PAST_END_IN * inch;
+    let square =
+        near.iter().filter(pick).filter(|c| hangs && c.1 <= PAST_END_IN * inch && c.0 <= SYMBOL_TOUCH_IN * inch).min_by(|x, y| x.0.total_cmp(&y.0));
+    Some(square.unwrap_or(nearest).3)
 }
 
 /// Where a wall device sits: in `wall`, its box's middle (sheet units), the wall's direction, the
@@ -904,6 +1082,7 @@ impl Seat {
         let side_said = match self.side_why {
             "circuit" => "the side its circuit's other devices are on",
             "left" => "its symbol on the wall's centreline, nothing else said a side",
+            "lean" => "the side its symbol leans to off the wall's centreline, nothing else said a side",
             "room" => "the side of the room its documents put it in; past its symbol's side is no room",
             "occupied" => "the side a room or corridor is on; nothing stands past its other face",
             _ => "the side its symbol is drawn on",
@@ -970,12 +1149,15 @@ impl Sides {
 const FAR_SNAP_FT: f64 = 6.0;
 
 /// Seat a wall device read at `p` (sheet units), its box's middle `zc` high (drawing units), in
-/// the wall piece of `level` there at that height nearest it ([`across`]): along the wall where
-/// it was read (its box within the piece), its face flush with the face of the side it serves —
-/// its symbol's side; on the centreline, the side most of `others` (its circuit's other devices)
-/// are on; else the wall's left. A wall within [`HOST_SNAP_FT`] first, else within
-/// [`FAR_SNAP_FT`] (marked) when `far_ok` (a kind that is always on a wall: a receptacle, a
-/// switch; not a device of no known kind, which may stand in the room); none: not seated.
+/// the wall piece of `level` there at that height its symbol is drawn against ([`across`]): along
+/// the wall where it was read (its box within the piece, clear of every other wall), its face
+/// flush with the face of the side it serves — its symbol's side; on the centreline, the side
+/// most of `others` (its circuit's other devices) are on, else the side its symbol leans to (a
+/// mirrored unit's lean is mirrored with it), else the wall's left. A wall within
+/// [`HOST_SNAP_FT`] first, else within [`FAR_SNAP_FT`] (marked) when `far_ok` (a kind that is
+/// always on a wall: a receptacle, a switch; not a device of no known kind, which may stand in
+/// the room); none: not seated.
+#[allow(clippy::too_many_arguments)]
 fn seat(
     pieces: &[HostPiece],
     level: &str,
@@ -987,9 +1169,14 @@ fn seat(
     serves: Option<(&Sides, Option<&str>)>,
 ) -> Option<Seat> {
     let slack = PIECE_SLACK_IN / 12.0 * upf;
-    let (a, far) = match across(pieces, level, p, zc, HOST_SNAP_FT * upf, slack) {
+    let inch = upf / 12.0;
+    // The room its symbol was read in (Q6762): the wall it is drawn against borders it, and the
+    // face it serves looks into it.
+    let symbol_room = serves.and_then(|(sides, _)| sides.at(level, p));
+    let in_room = serves.zip(symbol_room).map(|((sides, _), room)| InRoom { sides, room, probe: FACE_PROBE_FT * upf });
+    let (a, far) = match across(pieces, level, p, zc, HOST_SNAP_FT * upf, slack, inch, in_room.as_ref()) {
         Some(a) => (a, false),
-        None if far_ok => (across(pieces, level, p, zc, FAR_SNAP_FT * upf, slack)?, true),
+        None if far_ok => (across(pieces, level, p, zc, FAR_SNAP_FT * upf, slack, inch, in_room.as_ref())?, true),
         None => return None,
     };
     let (w, l) = (BOX_IN[0] * upf / 12.0, BOX_IN[1] * upf / 12.0);
@@ -1004,7 +1191,15 @@ fn seat(
                 if s.abs() > a.piece.half { s.signum() } else { 0.0 }
             })
             .sum();
-        if votes != 0.0 { (votes.signum(), "circuit") } else { (1.0, "left") }
+        if votes != 0.0 {
+            (votes.signum(), "circuit")
+        } else if a.side_off.abs() > LEAN_EPS_IN * inch {
+            // The wall's left is whichever way its centreline happens to run, the other face in a
+            // mirrored unit: the side the symbol leans to is mirrored with it.
+            (a.side_off.signum(), "lean")
+        } else {
+            (1.0, "left")
+        }
     };
     // The room the documents put it in (a typical room's plan it was stamped from) is past the
     // other face, and nothing is past this one (its symbol fell outside the room, or on the line):
@@ -1013,10 +1208,12 @@ fn seat(
     // thickness, or only its circuit's other devices said) and nothing stands past that face (the
     // outside, a shaft) while a room, corridor or stair is past the other one (Q6387): it faces
     // that space, as the field sets a box to serve the room it is in.
+    // Its symbol drawn in a traced room on that side: that room is past this face (Q6762), it
+    // never turns away from it.
     let (side, side_why) = match serves {
         Some((sides, room)) => {
             let probe = |s: f64| a.piece.a + a.u * a.t + a.n * (s * (a.piece.half + FACE_PROBE_FT * upf));
-            let here = sides.at(level, probe(side));
+            let here = sides.at(level, probe(side)).or(symbol_room.filter(|_| side_why == "symbol"));
             let there = sides.at(level, probe(-side));
             let documented = room.map(str::trim).filter(|r| !r.is_empty());
             let is_room = |x: Option<&str>| x.zip(documented).is_some_and(|(x, r)| x.trim().eq_ignore_ascii_case(r));
@@ -1036,7 +1233,13 @@ fn seat(
     // face another wall is built into (a wall that dies into this one at a corner or a tee).
     let t_along = if len >= l {
         let lines = [side * (a.piece.half - w * 0.05), side * (a.piece.half - w * 0.95)];
-        let blocked = buried(pieces, a.piece, level, zc, slack, &lines, BURIED_EPS_IN / 12.0 * upf);
+        let mut blocked = buried(pieces, a.piece, level, zc, slack, &lines, BURIED_EPS_IN / 12.0 * upf);
+        // No nearer than [`OTHER_WALL_CLEAR_IN`] to another wall (Q6762): one standing just off
+        // the face (a stub that ends short of it, one meeting it within the noise) blocks too,
+        // and every blocked stretch is that much wider.
+        let clear = OTHER_WALL_CLEAR_IN * inch;
+        blocked.extend(buried(pieces, a.piece, level, zc, slack, &[side * (a.piece.half + clear)], 0.0));
+        let blocked: Vec<(f64, f64)> = blocked.into_iter().map(|(x, y)| (x - clear, y + clear)).collect();
         free_spot(a.t, len, l, &blocked)
     } else {
         len / 2.0
@@ -1884,6 +2087,8 @@ const PIECE_SLACK_IN: f64 = 1.0;
 /// A symbol this close to its wall's centreline (a fraction of half the wall's thickness) says
 /// nothing of the side it is on.
 const CENTRE_BAND: f64 = 0.25;
+/// A symbol in [`CENTRE_BAND`] further than this (inches) off the centreline leans to that side.
+const LEAN_EPS_IN: f64 = 0.01;
 /// Other devices of its circuit this near (feet) say which side of a wall a device serves.
 const CIRCUIT_NEAR_FT: f64 = 25.0;
 
@@ -1950,6 +2155,8 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
     // luminaire, a smoke detector. Their level, plan extent and underside.
     let ceilings = built_ceilings(d);
     let clear_rule = ClearOfWalls::read();
+    let exit_rule = ExitOverDoor::read();
+    let build_head_ft = sp.openings.door_head_ft;
     // A wall device's clearance under its room's ceiling (Q6520).
     let under_rule = super::underceiling::Rule::load();
     let conn_rule = super::equipconn::Numbers::read();
@@ -2108,6 +2315,8 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 .map(|r| (r.installation.clone(), r.description.clone()))
                 .unwrap_or_default()
         };
+        // An exit sign no document gives a height goes over its door's head (Q6737).
+        let exit_sign = exit_rule.is_exit_sign(&[kind, vkind.as_str()], &format!("{fixture_words} {legend_words} {described}"));
         let stated_wall = field(t, "mount").as_deref() == Some("wall");
         let gap_ft = wall_face_gap(&pieces, &level.name, Vec2::new(x, y), (level.elevation_ft + WALL_BOX_FT) * upf).map(|g| g / upf);
         let hung = (mount == Mount::Wall
@@ -2181,6 +2390,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                         doc: format!("{what}: at its level's ceiling"),
                         datum: Datum::Top,
                     },
+                    None if exit_sign => exit_rule.over_door(&pieces, &level.name, Vec2::new(x, y), floor, upf, build_head_ft),
                     None => {
                         let (inches, datum, why) = rules_default(kind, &fixture_words);
                         Chosen { inches, from: "default", source: SourceKind::Default, doc: format!("rules data: {why}"), datum }
@@ -2207,6 +2417,11 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 ),
                 datum: Datum::Bottom,
             }),
+            // An exit sign on a wall: its own document's height, else over its door's head
+            // (Q6737), never a receptacle's height or a lower one a note gives another device.
+            Mount::Wall if exit_sign => documented()
+                .filter(|c| exit_rule.takes(c))
+                .unwrap_or_else(|| exit_rule.over_door(&pieces, &level.name, Vec2::new(x, y), floor, upf, build_head_ft)),
             Mount::Wall => {
                 // A luminaire on a wall (an exit sign, a sconce, a wall pack): 7'-6" unless printed.
                 let wall_light = (field(t, "mount").as_deref() == Some("wall")).then(|| Chosen {
@@ -2272,12 +2487,17 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         let zc = (z0 + z1) / 2.0;
         // A wall device in its wall: the piece there at its height, its side.
         let wall_kind = matches!(kind, "device" | "switch" | "low voltage outlet" | "fire alarm device" | "thermostat" | "plumbing fixture")
-            || field(t, "mount").as_deref() == Some("wall");
+            || field(t, "mount").as_deref() == Some("wall")
+            || (exit_sign && mount == Mount::Wall);
         // A wall device up to 8' high; one a document puts higher (a wall pack at 8'-0", a high
         // sconce) up to its level's next floor.
         let documented_height = !matches!(height.source, SourceKind::Default | SourceKind::Rule);
         let storey_in = level.height_ft * 12.0 - BOX_IN[2];
-        let highest = if documented_height && storey_in.is_finite() { storey_in.max(WALL_BOX_FT * 12.0 + 12.0) } else { WALL_BOX_FT * 12.0 + 12.0 };
+        let highest = if (documented_height || height.from == "door_head_rule") && storey_in.is_finite() {
+            storey_in.max(WALL_BOX_FT * 12.0 + 12.0)
+        } else {
+            WALL_BOX_FT * 12.0 + 12.0
+        };
         // (A box its keynote puts low in the wall under a unit is still in the wall.)
         let low_in_wall = documented_height && field(t, "placement").is_some();
         // A connection set at its unit (a roof unit's: `connection to HP-7 at the unit`) is on
@@ -2538,7 +2758,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         store.set(
             "mount_height_from",
             Prop::new(height.from, Source::computed()).with_note(
-                "own_note, elevation, enlarged_plan_note, fixture_schedule, legend, general_notes, project_rule (the documents, in order), ceiling, floor, equipment, wall_luminaire_rule or default",
+                "own_note, elevation, enlarged_plan_note, fixture_schedule, legend, general_notes, project_rule (the documents, in order), ceiling, floor, equipment, wall_luminaire_rule, door_head_rule (an exit sign over its door's head) or default",
             ),
         );
         // How far under its room's ceiling its top must stay, where its documents say (an exit
@@ -4593,18 +4813,38 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                     put(&mut store, "height", Prop::new(round2((z1 - z0) / upf * 12.0), Source::computed()).with_unit("in"), tally);
                 }
                 let mut near: Vec<&RoomShape> = Vec::new();
-                for p in sides(&b, SIDE_FT * upf).into_iter().chain([b.center()]) {
-                    if let Some(r) = room_at(&rooms, lvl, p)
-                        && !near.iter().any(|x| std::ptr::eq(*x, r))
-                    {
-                        near.push(r);
+                if let Some(f) = super::wallgen::door_faces(e) {
+                    // A built door (Q6765): the rooms just past its wall's two faces, square to
+                    // the wall at the opening; the one its leaf opens into is its to_room and the
+                    // room it serves first. Never the rooms along the wall (its box holds the
+                    // open leaf, as deep as it is wide).
+                    let probes = super::wallgen::door_face_probes(&f, upf);
+                    let (from, to) = super::wallgen::door_side_rooms(&probes, |p| room_at(&rooms, lvl, p));
+                    if let Some(r) = from {
+                        put(&mut store, "from_room", Prop::new(r.label.clone(), Source::computed()), tally);
                     }
-                }
-                if let Some(r) = near.first() {
-                    put(&mut store, "from_room", Prop::new(r.label.clone(), Source::computed()), tally);
-                }
-                if let Some(r) = near.get(1) {
-                    put(&mut store, "to_room", Prop::new(r.label.clone(), Source::computed()), tally);
+                    if let Some(r) = to {
+                        put(&mut store, "to_room", Prop::new(r.label.clone(), Source::computed()), tally);
+                    }
+                    for r in [to, from].into_iter().flatten() {
+                        if !near.iter().any(|x| std::ptr::eq(*x, r)) {
+                            near.push(r);
+                        }
+                    }
+                } else {
+                    for p in sides(&b, SIDE_FT * upf).into_iter().chain([b.center()]) {
+                        if let Some(r) = room_at(&rooms, lvl, p)
+                            && !near.iter().any(|x| std::ptr::eq(*x, r))
+                        {
+                            near.push(r);
+                        }
+                    }
+                    if let Some(r) = near.first() {
+                        put(&mut store, "from_room", Prop::new(r.label.clone(), Source::computed()), tally);
+                    }
+                    if let Some(r) = near.get(1) {
+                        put(&mut store, "to_room", Prop::new(r.label.clone(), Source::computed()), tally);
+                    }
                 }
                 // The schedule's size over the opening's measured one.
                 if let Some((r, _)) = row {
@@ -6195,7 +6435,8 @@ mod tests {
         assert_eq!(st.wall, Handle(2));
         assert!(st.out.y > 0.99, "{:?}", st.out);
         let eps = BURIED_EPS_IN;
-        assert!(st.centre.x >= 3.0 - eps + 2.0 - 1e-9 && st.centre.x <= 5.0 + 1e-9, "clear of wall 1, as near as it allows: {:?}", st.centre);
+        // Its box's end 1" off wall 1's face (Q6762: no nearer to a wall other than its host).
+        assert!((st.centre.x - (3.0 + OTHER_WALL_CLEAR_IN + 2.0)).abs() < 1e-9, "clear of wall 1, as near as it allows: {:?}", st.centre);
         // Read further along, nothing moves it.
         let st = seat(&pieces, "L1", Vec2::new(40.0, 4.0), 18.0, &[], 12.0, false, None).expect("seated");
         assert!((st.centre.x - 40.0).abs() < 1e-9, "{:?}", st.centre);
@@ -6208,6 +6449,151 @@ mod tests {
         let touching = vec![thick(1, (0.0, 0.0), (120.0, 0.0), 3.0), thick(3, (60.0, 3.0 + 0.2), (60.0, 60.0), 3.0)];
         let host = touching.first().expect("host");
         assert!(buried(&touching, host, "L1", 18.0, 1.0, &[2.9, 1.1], eps).is_empty());
+    }
+
+    /// A traced room of level L1 for [`Sides`]: the box `[x0, y0, x1, y1]` (inches).
+    fn side_room(name: &str, r: [f64; 4]) -> (String, String, Vec<Vec2>, Bounds2) {
+        let o = vec![Vec2::new(r[0], r[1]), Vec2::new(r[2], r[1]), Vec2::new(r[2], r[3]), Vec2::new(r[0], r[3])];
+        ("l1".into(), name.into(), o.clone(), Bounds2::from_points(o))
+    }
+
+    /// Q6762: a receptacle drawn against a 2x4 partition's east face, in the 4" gap between that
+    /// face and the end of a closet stub wall, 2" off the stub's line, is the partition's: its
+    /// symbol hangs past the stub's end (nearer the stub's corner than the partition's face), so
+    /// the stub is no wall it is drawn on.
+    #[test]
+    fn a_symbol_hanging_past_a_stub_walls_end_is_set_on_the_wall_it_is_drawn_against() {
+        // Inches. Partition on x = 0, 4 3/4" (faces at +-2 3/8); the stub runs east on y = 0 from
+        // 4" east of the partition's face, 4 3/4" thick. The symbol: 3" off the partition's face,
+        // 1" short of the stub's end and 1 5/8" off its south face line (1.9" from its corner).
+        let half = 2.375;
+        let pieces = vec![thick(1, (0.0, -120.0), (0.0, 120.0), half), thick(2, (half + 4.0, 0.0), (100.0, 0.0), half)];
+        let p = Vec2::new(half + 3.0, -4.0);
+        let st = seat(&pieces, "L1", p, 18.0, &[], 12.0, true, None).expect("seated");
+        assert_eq!(st.wall, Handle(1), "the partition, not the stub");
+        assert!(st.out.x > 0.99, "its east face, toward the room it is drawn in: {:?}", st.out);
+        assert!((st.centre.x - (half - 1.0)).abs() < 1e-9 && (st.centre.y + 4.0).abs() < 1e-9, "where it was drawn: {:?}", st.centre);
+        // Square in front of the stub's face (its foot on the stub's run), the stub is its wall.
+        let st = seat(&pieces, "L1", Vec2::new(30.0, -5.0), 18.0, &[], 12.0, true, None).expect("seated");
+        assert_eq!(st.wall, Handle(2));
+        // Hanging past a wall's end with no wall square in front of it within a symbol's reach:
+        // the nearest, as before.
+        let lone = vec![thick(2, (half + 4.0, 0.0), (100.0, 0.0), half), thick(3, (-12.0, -120.0), (-12.0, 120.0), half)];
+        assert_eq!(seat(&lone, "L1", p, 18.0, &[], 12.0, true, None).map(|s| s.wall), Some(Handle(2)));
+        // A stub that ends 1/2" off the partition's face: the box keeps 1" clear of it (no device
+        // nearer than 1" to a wall other than its host).
+        let tight = vec![thick(1, (0.0, -120.0), (0.0, 120.0), half), thick(2, (half + 0.5, 0.0), (100.0, 0.0), half)];
+        let st = seat(&tight, "L1", Vec2::new(half + 0.25, -3.0), 18.0, &[], 12.0, true, None).expect("seated");
+        assert_eq!(st.wall, Handle(1));
+        assert!(st.centre.y + BOX_IN[1] / 2.0 <= -half - OTHER_WALL_CLEAR_IN + 1e-9, "1\" clear of the stub: {:?}", st.centre);
+    }
+
+    /// Q6762: a symbol read in one room is not set on a wall whose face toward it borders another
+    /// room (the next room's stub past an open boundary), though that wall is nearer: on the
+    /// wall of its own room in reach.
+    #[test]
+    fn a_wall_whose_face_borders_another_room_is_no_host_for_a_symbol_in_this_one() {
+        // Inches. Room L (x < 100) and room N (x > 100) meet at an open boundary; L's wall runs
+        // east on y = 0 (faces +-2 3/8); N's stub runs north on x = 112. The coffee-bar receptacle
+        // is drawn in L at (95, 20): 14.6" from the stub's face, 17.6" from L's wall.
+        let half = 2.375;
+        let pieces = vec![thick(1, (-100.0, 0.0), (200.0, 0.0), half), thick(2, (112.0, 0.0), (112.0, 60.0), half)];
+        let sides = Sides {
+            rooms: vec![side_room("L", [-100.0, half, 100.0, 200.0]), side_room("N", [100.0, half, 112.0 - half, 200.0])],
+            circulation: Vec::new(),
+        };
+        let p = Vec2::new(95.0, 20.0);
+        assert_eq!(seat(&pieces, "L1", p, 18.0, &[], 12.0, true, None).map(|s| s.wall), Some(Handle(2)), "with no rooms: the nearest");
+        let st = seat(&pieces, "L1", p, 18.0, &[], 12.0, true, Some((&sides, None))).expect("seated");
+        assert_eq!(st.wall, Handle(1), "its own room's wall");
+        assert!(st.out.y > 0.99 && (st.centre.x - 95.0).abs() < 1e-9, "{:?} {:?}", st.centre, st.out);
+        // No wall of its own room in reach: the other room's, as before.
+        let only = vec![thick(2, (112.0, 0.0), (112.0, 60.0), half)];
+        assert_eq!(seat(&only, "L1", p, 18.0, &[], 12.0, true, Some((&sides, None))).map(|s| s.wall), Some(Handle(2)));
+    }
+
+    /// Q6762: a mirrored unit's device drawn on its partition's centreline, a hair toward its
+    /// room, faces its room as the unit it was mirrored from does, whichever way the built wall
+    /// runs (the wall's left is the other face in one of them).
+    #[test]
+    fn a_symbol_on_the_centreline_faces_the_side_it_leans_to_in_a_mirrored_unit_too() {
+        let half = 2.375;
+        // Unit A's partition on x = 50, unit B's (its mirror) on x = -50, both run north.
+        let pieces = vec![thick(1, (50.0, -120.0), (50.0, 120.0), half), thick(2, (-50.0, -120.0), (-50.0, 120.0), half)];
+        // A room past each face of both partitions.
+        let sides = Sides {
+            rooms: vec![
+                side_room("A", [50.0 + half, -120.0, 200.0, 120.0]),
+                side_room("C", [-50.0 + half, -120.0, 50.0 - half, 120.0]),
+                side_room("B", [-200.0, -120.0, -50.0 - half, 120.0]),
+            ],
+            circulation: Vec::new(),
+        };
+        let a = seat(&pieces, "L1", Vec2::new(50.3, -40.0), 48.0, &[], 12.0, true, Some((&sides, None))).expect("A");
+        let b = seat(&pieces, "L1", Vec2::new(-50.3, -40.0), 48.0, &[], 12.0, true, Some((&sides, None))).expect("B");
+        assert_eq!((a.wall, b.wall), (Handle(1), Handle(2)));
+        assert!(a.out.x > 0.99 && b.out.x < -0.99, "mirrored faces: {:?} {:?}", a.out, b.out);
+        assert!((a.centre.x + b.centre.x).abs() < 1e-9 && (a.centre.y - b.centre.y).abs() < 1e-9, "mirrored spots: {:?} {:?}", a.centre, b.centre);
+        assert_eq!((a.side_why, b.side_why), ("lean", "lean"));
+    }
+
+    /// A traced room element of level L1 over the box `[x0, y0, x1, y1]` (inches), numbered `n`.
+    fn built_room(d: &mut Drawing, n: &str, r: [f64; 4]) {
+        let t = |v: &str| RawTag { code: 1000, value: v.into() };
+        let x = vec![RawTag { code: 1001, value: super::super::wallgen::APP.into() }, t("room"), t("L1"), t("0"), t(&format!("number:{n}"))];
+        let mut m = super::super::wallgen::empty_mesh();
+        let ym = (r[1] + r[3]) / 2.0;
+        super::super::wallgen::add_box(&mut m, Vec2::new(r[0], ym), Vec2::new(r[2], ym), r[3] - r[1], 0.0, 0.0);
+        d.add(&Space::Model, Common { xdata: x.into(), ..Common::default() }, EntityKind::Mesh(m)).expect("room");
+    }
+
+    /// Q6762, the build: a unit and its mirror image, each with a receptacle drawn against its
+    /// partition's room face beside a closet stub's end and a switch drawn on the partition's
+    /// line a hair toward the room. Every device is on its partition's room face where it was
+    /// drawn, facing the room its symbol is in, the mirrored unit's mirrored; none nearer than 1"
+    /// to a wall other than its host.
+    #[test]
+    fn a_mirrored_units_devices_stand_on_the_wall_and_face_their_symbols_are_drawn_on() {
+        let v = |x: &str| json!({"value": x, "source": "print"});
+        let dev = |id: &str, kind: &str, mark: &str, at: (f64, f64)| json!({"id": id, "kind": kind, "level": "L1", "at_ft": [at.0 / 12.0, at.1 / 12.0], "fields": {"symbol": v("1"), "type": v(mark), "sheet": v("X-9")}});
+        let half = 2.375;
+        let sp: BuildingSpec = serde_json::from_value(json!({
+            "version": 1, "units_per_foot": 12.0,
+            "levels": [{"name": "L1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0}],
+            "tags": [
+                dev("device:L1:ra", "receptacle", "RA", (50.0 + half + 3.0, -4.0)),
+                dev("device:L1:rb", "receptacle", "RB", (-50.0 - half - 3.0, -4.0)),
+                dev("device:L1:sa", "switch", "S", (50.3, -40.0)),
+                dev("device:L1:sb", "switch", "S3", (-50.3, -40.0)),
+            ],
+        }))
+        .unwrap();
+        let mut d = Drawing::new_imperial();
+        // Both partitions run north; each closet stub runs from 4" off its partition's room face
+        // away from it.
+        let pa = built_wall(&mut d, (50.0, -120.0), (50.0, 120.0), 2.0 * half);
+        let pb = built_wall(&mut d, (-50.0, -120.0), (-50.0, 120.0), 2.0 * half);
+        built_wall(&mut d, (50.0 + half + 4.0, 0.0), (150.0, 0.0), 2.0 * half);
+        built_wall(&mut d, (-50.0 - half - 4.0, 0.0), (-150.0, 0.0), 2.0 * half);
+        built_room(&mut d, "A", [50.0 + half, -120.0, 200.0, -half]);
+        built_room(&mut d, "AC", [50.0 + half, half, 150.0, 120.0]);
+        built_room(&mut d, "B", [-200.0, -120.0, -50.0 - half, -half]);
+        built_room(&mut d, "BC", [-150.0, half, -50.0 - half, 120.0]);
+        built_room(&mut d, "C", [-50.0 + half, -120.0, 50.0 - half, 120.0]);
+        let r = build_devices(&mut d, &sp);
+        assert_eq!((r.built, r.in_wall), (4, 4), "{:#}", r.to_json());
+        let sw = switches(&d);
+        let get = |m: &str| sw.get(m).unwrap_or_else(|| panic!("{m} built: {sw:#?}"));
+        let (ra, rb, sa, sb) = (get("RA"), get("RB"), get("S"), get("S3"));
+        for (dv, wall, normal, at) in [
+            (ra, pa, "1.000,0.000", Vec2::new(50.0 + half - 1.0, -4.0)),
+            (rb, pb, "-1.000,0.000", Vec2::new(-50.0 - half + 1.0, -4.0)),
+            (sa, pa, "1.000,0.000", Vec2::new(50.0 + half - 1.0, -40.0)),
+            (sb, pb, "-1.000,0.000", Vec2::new(-50.0 - half + 1.0, -40.0)),
+        ] {
+            assert_eq!((dv.0.as_str(), dv.1.as_str()), (wall.hex().as_str(), normal), "{sw:#?}");
+            assert!(dv.2.dist(at) < 1e-6, "where it was drawn: {:?} vs {at:?}", dv.2);
+        }
     }
 
     /// A built wall for the device tests (inches): a box from `a` to `b`, `thick` wide, floor to
@@ -6387,13 +6773,17 @@ mod tests {
         assert_eq!(at(Vec2::new(100.0, 0.2), &[Vec2::new(90.0, 30.0)], &sides).map(|s| s.side_why), Some("occupied"));
         // Its symbol drawn past the north face, in the open (an outside device): the plan's side.
         assert_eq!(at(Vec2::new(100.0, 8.0), &[], &sides).map(|s| (s.side_why, s.out.y > 0.99)), Some(("symbol", true)));
-        // A space past each face: the left, as before.
+        // A space past each face: the side its symbol leans to (Q6762), the wall's left only for
+        // a symbol right on the centreline.
         let mut both = Sides { rooms: sides.rooms.clone(), circulation: Vec::new() };
         both.circulation.push(("l1".into(), "CORRIDOR".into(), vec![[[0.0, 3.0], [240.0, 60.0]]]));
-        assert_eq!(at(Vec2::new(100.0, 0.2), &[], &both).map(|s| (s.side_why, s.out.y > 0.99)), Some(("left", true)));
-        // Nothing past either face: the left, as before.
+        assert_eq!(at(Vec2::new(100.0, 0.2), &[], &both).map(|s| (s.side_why, s.out.y > 0.99)), Some(("lean", true)));
+        assert_eq!(at(Vec2::new(100.0, -0.2), &[], &both).map(|s| (s.side_why, s.out.y < -0.99)), Some(("lean", true)));
+        assert_eq!(at(Vec2::new(100.0, 0.0), &[], &both).map(|s| (s.side_why, s.out.y > 0.99)), Some(("left", true)));
+        // Nothing past either face: its lean, else the left.
         let none = Sides::default();
-        assert_eq!(at(Vec2::new(100.0, 0.2), &[], &none).map(|s| s.side_why), Some("left"));
+        assert_eq!(at(Vec2::new(100.0, 0.2), &[], &none).map(|s| s.side_why), Some("lean"));
+        assert_eq!(at(Vec2::new(100.0, 0.0), &[], &none).map(|s| s.side_why), Some("left"));
     }
 
     #[test]

@@ -20,6 +20,14 @@
 //! tank beside its bowl, the depth of the counter a basin sits in) and how far a tag may be from
 //! its fixture are rules data (`fixturefit.json`), with the drafting practice they come from.
 //!
+//! A fitted fixture's drain connection (Q6757) is where its family's rule puts it (`drain`), not
+//! the middle of what is drawn: a tub drains at one end, at the drain drawn in it, else at the end
+//! its own small marks (spout, overflow) are drawn at, else (nothing drawn to say) at the end
+//! nearer its floor's drainage ([`settle_drain_ends`]); a water closet at its outlet, the rough-in
+//! out from the wall behind its drawn tank; a shower at the drain drawn in it. The fill-in joins
+//! the fixture's waste arm, trap and vent there ([`drain_at`]), and the fixture says where and why
+//! (`drain_at_ft`, `drain_provenance`, `drain_basis`).
+//!
 //! A fixture the rules say holds no receptacle (a tub, a shower: NEC 406.9(C) keeps receptacles
 //! out of the tub and shower space) is drawn with marks of its own inside it, a drain, an
 //! overflow, whose small round shape reads like a device symbol. Where a circuit label printed
@@ -103,6 +111,30 @@ pub(crate) struct Family {
     pub holds_no_receptacle: bool,
     /// The code or practice that says so, for the basis.
     pub holds_no_receptacle_rule: String,
+    /// Where its drain connection is, when not at the middle of what is drawn (a tub's at one
+    /// end, a water closet's outlet out from the wall behind its tank).
+    pub drain: Option<DrainRule>,
+}
+
+/// Where a kind of fixture's drain connection is ([`Fit::drain`]): its waste arm, trap and vent
+/// are joined there, never at the middle of its body.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct DrainRule {
+    /// `end`: at one end of its long side (a tub); `tank`: out from the wall behind its tank (a
+    /// water closet); `mark`: only at a drain drawn in it (a shower: else its middle).
+    pub at: String,
+    /// `end`: the drain's centre this far in from the end, on the centre line, inches.
+    pub end_inset_in: f64,
+    /// `end`: marks drawn in it no longer than this (its drain, spout, overflow) say which end is
+    /// its drain end, inches.
+    pub mark_max_in: f64,
+    /// `tank`: the outlet's centre this far out from the wall behind the tank, inches.
+    pub rough_in_in: f64,
+    /// Its water is joined at its drain end too (a tub's valve is on its drain end's wall).
+    pub water_at_drain: bool,
+    /// The practice it comes from, for the basis.
+    pub basis: String,
 }
 
 /// One way a kind of fixture is drawn. Sizes are `[short min, short max, long min, long max]`,
@@ -397,6 +429,24 @@ pub(crate) struct Fit {
     /// Its level (as the device reading gave it) and its family's name (`tub`).
     pub level: String,
     pub family: String,
+    /// Where its drain connection is, when its family's rules put it somewhere other than its
+    /// point ([`DrainRule`]): set from what is drawn in it at the fit, else by
+    /// [`settle_drain_ends`] from the drainage of its floor.
+    pub drain: Option<Drain>,
+    /// A fixture with its drain at one end that nothing drawn in it settles: its drain point at
+    /// each end, for [`settle_drain_ends`].
+    pub drain_ends: Option<[[f64; 2]; 2]>,
+}
+
+/// A fixture's drain connection: where (model units), what it is by the documents (`drawn`: a
+/// drain drawn in it; `derived`: its end or outlet placed from what is drawn; `inferred`: by a
+/// rule alone), why, and whether its water is joined there too.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Drain {
+    pub at: [f64; 2],
+    pub provenance: &'static str,
+    pub basis: String,
+    pub water_too: bool,
 }
 
 /// What [`fit_fixtures`] did: by family, how many went onto a drawn fixture and how many stayed at
@@ -571,6 +621,218 @@ fn symbols_near(rules: &Rules, outlines: &[Outline], grid: &Grid, wanted: &BTree
     out
 }
 
+/// Where a drawn fixture's drain connection is by its family's rule ([`DrainRule`]), from what is
+/// drawn: a drain drawn in it (a small round mark; for a fixture drained at one end, in an end's
+/// quarter); for one drained at an end, else the end its own small marks are drawn at (its spout,
+/// overflow), the drain the rule's inset in from it on its centre line; a water closet's outlet
+/// the rule's rough-in out from the wall behind its drawn tank. A fixture drained at an end with
+/// nothing drawn to say which: its drain point at each end, for the drainage of its floor to
+/// settle ([`settle_drain_ends`]). `sheet`: the sheet it is drawn on, for the basis.
+fn drain_of(
+    rules: &Rules,
+    fam: &Family,
+    s: &Symbol,
+    outlines: &[Outline],
+    grid: &Grid,
+    inch: f64,
+    sheet: &str,
+) -> (Option<Drain>, Option<[[f64; 2]; 2]>) {
+    let Some(rule) = &fam.drain else { return (None, None) };
+    let parts: Vec<&Outline> = s.parts.iter().filter_map(|p| outlines.get(*p)).collect();
+    let Some(main) = parts.first() else { return (None, None) };
+    let hex = |o: &Outline| cadaddy_doc::Handle(o.handle).hex();
+    let at = |p: Vec2| [p.x, p.y];
+    let basis = |what: String| format!("{what} ({})", rule.basis);
+    match rule.at.as_str() {
+        "tank" => {
+            // The bowl and its tank: the outlet out from the tank's far side (the wall), on the
+            // line from the tank through the bowl.
+            let (Some(bowl), Some(tank)) = (parts.first(), parts.get(1)) else { return (None, None) };
+            let d = bowl.centre - tank.centre;
+            let r = rule.rough_in_in * inch;
+            if !(r.is_finite() && r > 0.0) {
+                return (None, None);
+            }
+            let p = if d.x.abs() >= d.y.abs() {
+                let wall = if d.x >= 0.0 { tank.lo.x } else { tank.hi.x };
+                Vec2::new(wall + r * d.x.signum(), bowl.centre.y)
+            } else {
+                let wall = if d.y >= 0.0 { tank.lo.y } else { tank.hi.y };
+                Vec2::new(bowl.centre.x, wall + r * d.y.signum())
+            };
+            let drain = Drain {
+                at: at(p),
+                provenance: "derived",
+                basis: basis(format!("its outlet {} in out from the wall behind the tank {sheet} draws (outline {})", rule.rough_in_in, hex(tank))),
+                water_too: rule.water_at_drain,
+            };
+            (Some(drain), None)
+        }
+        "end" | "mark" => {
+            let (lo, hi) = parts.iter().fold((main.lo, main.hi), |(lo, hi), o| {
+                (Vec2::new(lo.x.min(o.lo.x), lo.y.min(o.lo.y)), Vec2::new(hi.x.max(o.hi.x), hi.y.max(o.hi.y)))
+            });
+            let eps = 0.25 * inch;
+            let size = hi - lo;
+            let along_x = size.x >= size.y;
+            let long = size.x.max(size.y);
+            let mid = (lo + hi) * 0.5;
+            // How far along its long side a point is from its middle (- toward its low end).
+            let along = |p: Vec2| if along_x { p.x - mid.x } else { p.y - mid.y };
+            // Which end's quarter a point is in: 0 the low end's, 1 the high end's.
+            let end_of = |p: Vec2| {
+                let t = along(p);
+                if t <= -long / 4.0 {
+                    Some(0usize)
+                } else if t >= long / 4.0 {
+                    Some(1)
+                } else {
+                    None
+                }
+            };
+            let max = rule.mark_max_in.max(0.0) * inch;
+            let marks: Vec<&Outline> = grid
+                .near(lo, hi, 0.0)
+                .into_iter()
+                .filter(|j| !s.parts.contains(j))
+                .filter_map(|j| outlines.get(j))
+                .filter(|o| {
+                    o.lo.x >= lo.x - eps
+                        && o.lo.y >= lo.y - eps
+                        && o.hi.x <= hi.x + eps
+                        && o.hi.y <= hi.y + eps
+                        && o.long <= max.max(rules.drain_in[1] * inch)
+                })
+                .collect();
+            let round = |o: &Outline| {
+                o.closed && o.short >= rules.drain_in[0] * inch && o.long <= rules.drain_in[1] * inch && o.short >= DRAIN_ROUND * o.long
+            };
+            let end_rule = rule.at == "end";
+            // A drain drawn in it (at an end, for one drained at an end): the drain nearest its end.
+            let drawn = marks
+                .iter()
+                .filter(|o| round(o) && (!end_rule || end_of(o.centre).is_some()))
+                .max_by(|a, b| along(a.centre).abs().total_cmp(&along(b.centre).abs()));
+            if let Some(o) = drawn {
+                let drain = Drain {
+                    at: at(o.centre),
+                    provenance: "drawn",
+                    basis: basis(format!("at the drain {sheet} draws in it (outline {})", hex(o))),
+                    water_too: rule.water_at_drain,
+                };
+                return (Some(drain), None);
+            }
+            if !end_rule {
+                return (None, None);
+            }
+            let inset = rule.end_inset_in.max(0.0) * inch;
+            if !(inset.is_finite() && 2.0 * inset < long) {
+                return (None, None);
+            }
+            let end_point = |k: usize| {
+                let sign = if k == 0 { -1.0 } else { 1.0 };
+                let t = sign * (long / 2.0 - inset);
+                if along_x { [mid.x + t, mid.y] } else { [mid.x, mid.y + t] }
+            };
+            let ends = [end_point(0), end_point(1)];
+            // Its own small marks (its spout, its overflow) drawn at one end only: its drain end.
+            let mut at_end = [Vec::new(), Vec::new()];
+            for o in marks.iter().filter(|o| o.long <= max) {
+                if let Some(k) = end_of(o.centre)
+                    && let Some(v) = at_end.get_mut(k)
+                {
+                    v.push(hex(o));
+                }
+            }
+            let k = match (at_end[0].is_empty(), at_end[1].is_empty()) {
+                (false, true) => 0usize,
+                (true, false) => 1,
+                _ => return (None, Some(ends)),
+            };
+            let side = match (along_x, k) {
+                (true, 0) => "west",
+                (true, _) => "east",
+                (false, 0) => "south",
+                (false, _) => "north",
+            };
+            let drain = Drain {
+                at: ends[k],
+                provenance: "derived",
+                basis: basis(format!(
+                    "{} in in from its {side} end, where {sheet} draws its fittings (outlines {})",
+                    rule.end_inset_in,
+                    at_end[k].iter().take(6).cloned().collect::<Vec<_>>().join("+")
+                )),
+                water_too: rule.water_at_drain,
+            };
+            (Some(drain), None)
+        }
+        _ => (None, None),
+    }
+}
+
+/// Settle the drain end of each fitted fixture drained at an end that nothing drawn in it settled
+/// ([`Fit::drain_ends`]): the end nearer the drainage of its floor (`runs` of the `systems` on
+/// a floor `same_floor` says is its own: a drain line or stack it is piped to), as a plumber sets
+/// a tub with its drain end at the wet wall. With no such run on its floor it keeps its point.
+/// `upf`: drawing units per foot. How many were settled.
+pub(crate) fn settle_drain_ends(
+    fits: &mut [Fit],
+    runs: &[cadaddy_walk3d::MepRun],
+    systems: &[String],
+    same_floor: &dyn Fn(&str, &str) -> bool,
+    upf: f64,
+    rules: &Rules,
+) -> usize {
+    let inch = if upf.is_finite() && upf > 0.0 { upf / 12.0 } else { 1.0 };
+    let mut n = 0usize;
+    for f in fits.iter_mut().take(MAX_FIXTURES).filter(|f| f.drain.is_none()) {
+        let Some(ends) = f.drain_ends else { continue };
+        let floor: Vec<&cadaddy_walk3d::MepRun> =
+            runs.iter().filter(|r| systems.contains(&r.system) && same_floor(&r.level, &f.level)).take(MAX_PAIRS).collect();
+        let dist = |p: [f64; 2]| {
+            floor
+                .iter()
+                .flat_map(|r| match r.points.as_slice() {
+                    [q] => vec![(q[0] - p[0]).hypot(q[1] - p[1])],
+                    pts => pts.windows(2).map(|w| super::waterfill::to_segment(p, w[0], w[1]).0).collect(),
+                })
+                .filter(|d| d.is_finite())
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (d0, d1) = (dist(ends[0]), dist(ends[1]));
+        if !(d0.is_finite() && d1.is_finite()) {
+            continue;
+        }
+        let k = usize::from(d1 < d0);
+        let Some(rule) = rules.families.iter().find(|x| x.fixture == f.family).and_then(|x| x.drain.as_ref()) else { continue };
+        let Some(at) = ends.get(k).copied() else { continue };
+        f.drain = Some(Drain {
+            at,
+            provenance: "inferred",
+            basis: format!(
+                "{} in in from its end nearer the drainage of its floor ({:.1} against {:.1} in): nothing drawn in it shows its drain end ({})",
+                rule.end_inset_in,
+                d0.min(d1) / inch,
+                d0.max(d1) / inch,
+                rule.basis
+            ),
+            water_too: rule.water_at_drain,
+        });
+        n += 1;
+    }
+    n
+}
+
+/// The drain connection of the fitted fixture at `at` on `level` (within `tol`, model units), when
+/// it has one apart from its point.
+pub(crate) fn drain_at<'a>(fits: &'a [Fit], level: &str, at: [f64; 2], tol: f64, same_floor: &dyn Fn(&str, &str) -> bool) -> Option<&'a Drain> {
+    fits.iter()
+        .take(MAX_FIXTURES)
+        .filter(|f| (f.at[0] - at[0]).hypot(f.at[1] - at[1]) <= tol && same_floor(&f.level, level))
+        .find_map(|f| f.drain.as_ref())
+}
+
 /// Put each plumbing fixture of `devices` (kind `plumbing fixture`, model units, on its level's
 /// architectural plan) whose schedule row (`fixtures`: tag → fixture) is of a drawn family onto the
 /// drawn fixture of that family nearest it within reach, one drawn fixture per fixture, nearest
@@ -655,7 +917,10 @@ pub(crate) fn fit_fixtures(
                 let outline = s.parts.iter().filter_map(|p| outlines.get(*p)).fold(None::<[f64; 4]>, |acc, o| {
                     Some(acc.map_or([o.lo.x, o.lo.y, o.hi.x, o.hi.y], |b| [b[0].min(o.lo.x), b[1].min(o.lo.y), b[2].max(o.hi.x), b[3].max(o.hi.y)]))
                 });
+                let (drain, drain_ends) = rules.families.get(*fam).map_or((None, None), |f| drain_of(rules, f, s, &outlines, &grid, inch, sheet));
                 report.fits.push(Fit {
+                    drain,
+                    drain_ends,
                     handle: dv.handle.clone(),
                     tag_at,
                     at: dv.at,
@@ -675,6 +940,8 @@ pub(crate) fn fit_fixtures(
             }
             None => {
                 report.fits.push(Fit {
+                    drain: None,
+                    drain_ends: None,
                     handle: dv.handle.clone(),
                     tag_at,
                     at: tag_at,
@@ -762,8 +1029,9 @@ pub(crate) fn receptacles_inside(fits: &[Fit], devices: &[ReadDevice], upf: f64,
 
 /// Each fit onto the model's plumbing fixture it is (its symbol, where it is): where its tag put
 /// it (`tag_at_ft`), what it sits on (`position_provenance`: `drawn`, or `inferred` at its tag)
-/// and why (`position_basis`); a drawn one's outline size (`drawn_size_in`, its body). The
-/// fixtures written.
+/// and why (`position_basis`); a drawn one's outline size (`drawn_size_in`, its body); where its
+/// drain connection is when not at its point (`drain_at_ft`, `drain_provenance`, `drain_basis`).
+/// The fixtures written.
 pub(crate) fn record(sp: &mut cadaddy_walk3d::BuildingSpec, fits: &[Fit]) -> usize {
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let mut by: BTreeMap<&str, Vec<&Fit>> = BTreeMap::new();
@@ -788,6 +1056,13 @@ pub(crate) fn record(sp: &mut cadaddy_walk3d::BuildingSpec, fits: &[Fit]) -> usi
             if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
                 t.set("drawn_size_in", format!("{w:.1}, {h:.1}"), "plan");
             }
+        }
+        // Where its waste, trap and vent are joined (a tub's drain end), and why.
+        if let Some(dr) = &f.drain {
+            let source = if dr.provenance == "inferred" { "rule" } else { "plan" };
+            t.set("drain_at_ft", format!("{:.2}, {:.2}", dr.at[0] / upf, dr.at[1] / upf), source);
+            t.set("drain_provenance", dr.provenance, source);
+            t.set("drain_basis", dr.basis.clone(), source);
         }
         n += 1;
     }
@@ -1091,6 +1366,8 @@ mod tests {
             outline: Some([12.0, 0.5, 32.0, 29.0]),
             level: String::new(),
             family: "water closet".into(),
+            drain: Some(Drain { at: [22.0, 12.5], provenance: "derived", basis: "its outlet 12 in out from the wall".into(), water_too: false }),
+            drain_ends: None,
         };
         assert_eq!(record(&mut sp, &[fit]), 1);
         let drawn = sp.tags.first().and_then(|t| t.fields.get("drawn_size_in")).map(|f| f.value.clone());
@@ -1099,6 +1376,10 @@ mod tests {
         assert_eq!(f("tag_at_ft"), Some(("2.00, 5.00".to_string(), "plan".to_string())));
         assert_eq!(f("position_provenance"), Some(("drawn".to_string(), "plan".to_string())));
         assert_eq!(f("position_basis").map(|v| v.0), Some("on the water closet A-1 draws".to_string()));
+        // Where its waste and vent are joined, and why (Q6757).
+        assert_eq!(f("drain_at_ft"), Some(("1.83, 1.04".to_string(), "plan".to_string())));
+        assert_eq!(f("drain_provenance").map(|v| v.0).as_deref(), Some("derived"));
+        assert_eq!(f("drain_basis").map(|v| v.0).as_deref(), Some("its outlet 12 in out from the wall"));
     }
 
     fn receptacle(circuit: &str, x: f64, y: f64, level: &str) -> ReadDevice {
@@ -1169,7 +1450,109 @@ mod tests {
             outline: Some([f64::NAN, -1e300, 1e300, f64::INFINITY]),
             level: String::new(),
             family: "tub".into(),
+            drain: None,
+            drain_ends: Some([[f64::NAN, 1e300], [-1e300, f64::INFINITY]]),
         });
         let _ = receptacles_inside(&fits, &devs, f64::NAN, rules());
+        let mut runs = vec![san_run(&[[0.0, 0.0], [1.0, 1.0]]), san_run(&[[0.0, 0.0]])];
+        runs[0].points = vec![[f64::NAN, 0.0], [1e300, -1e300]];
+        runs[1].points = vec![[f64::INFINITY, 0.0]];
+        let _ = settle_drain_ends(&mut fits, &runs, &["SAN".to_string()], &|a, b| a == b, f64::NAN, rules());
+        let _ = drain_at(&fits, "", [f64::NAN, 0.0], f64::INFINITY, &|a, b| a == b);
+    }
+
+    fn san_run(pts: &[[f64; 2]]) -> cadaddy_walk3d::MepRun {
+        let n = pts.len().saturating_sub(1).max(1);
+        serde_json::from_value(serde_json::json!({
+            "system": "SAN", "level": "", "points": pts, "size_in": [3.0, 0.0], "bottoms_ft": vec![-1.0; n],
+        }))
+        .expect("run")
+    }
+
+    /// A 60 x 30 in tub along plan x, its lower left at `o` (inches).
+    fn tub(d: &mut Drawing, o: [f64; 2]) -> u64 {
+        rect(d, o[0], o[1], o[0] + 60.0, o[1] + 30.0, true)
+    }
+
+    fn tub_fit(d: &Drawing) -> Fit {
+        let mut devs = vec![dev("T-3", 30.0, 45.0)];
+        let rep = fit_fixtures(d, &spans_all(d), &schedule(), &mut devs, 12.0, rules());
+        let f = rep.fits.into_iter().next().expect("fit");
+        assert_eq!((f.provenance, f.at), ("drawn", [30.0, 15.0]), "on the tub, at its middle: {f:?}");
+        f
+    }
+
+    #[test]
+    fn a_tubs_drain_is_the_drain_drawn_in_it_else_the_end_its_fittings_are_drawn_at() {
+        // Its drain drawn at its west end: there.
+        let mut d = Drawing::default();
+        tub(&mut d, [0.0, 0.0]);
+        circle(&mut d, 5.0, 15.0, 0.9);
+        let f = tub_fit(&d);
+        let dr = f.drain.as_ref().expect("its drain");
+        assert_eq!((dr.at, dr.provenance), ([5.0, 15.0], "drawn"));
+        assert!(dr.water_too, "a tub's valve is on its drain end's wall");
+        assert!(dr.basis.contains("at the drain A-1 draws in it"), "{}", dr.basis);
+        // No round drain: its spout drawn at its east end (and a grab bar along its back, its
+        // inner line: no fittings of an end); its drain 6 in in from that end on its centre line.
+        let mut d = Drawing::default();
+        tub(&mut d, [0.0, 0.0]);
+        rect(&mut d, 3.0, 2.5, 57.0, 27.5, true);
+        rect(&mut d, 53.0, 14.0, 59.4, 16.0, true);
+        rect(&mut d, 2.0, 0.5, 26.0, 4.5, true);
+        let f = tub_fit(&d);
+        let dr = f.drain.as_ref().expect("its drain");
+        assert_eq!((dr.at, dr.provenance), ([54.0, 15.0], "derived"));
+        assert!(dr.basis.contains("6 in in from its east end, where A-1 draws its fittings"), "{}", dr.basis);
+        // Mirrored (the next unit): the west end.
+        let mut d = Drawing::default();
+        tub(&mut d, [0.0, 0.0]);
+        rect(&mut d, 0.6, 14.0, 7.0, 16.0, true);
+        assert_eq!(tub_fit(&d).drain.map(|d| d.at), Some([6.0, 15.0]));
+        // Nothing drawn in it: its drain end is left for its floor's drainage to settle.
+        let mut d = Drawing::default();
+        tub(&mut d, [0.0, 0.0]);
+        let f = tub_fit(&d);
+        assert_eq!((f.drain, f.drain_ends), (None, Some([[6.0, 15.0], [54.0, 15.0]])));
+    }
+
+    #[test]
+    fn a_tub_nothing_drawn_in_drains_at_the_end_nearer_its_floors_drainage() {
+        let mut d = Drawing::default();
+        tub(&mut d, [0.0, 0.0]);
+        let plain = tub_fit(&d);
+        let same = |a: &str, b: &str| a == b;
+        let san = ["SAN".to_string()];
+        // The waste stack in the wall behind its west end.
+        let mut fits = vec![plain.clone()];
+        assert_eq!(settle_drain_ends(&mut fits, &[san_run(&[[-3.0, 34.0]])], &san, &same, 12.0, rules()), 1);
+        let dr = fits[0].drain.clone().expect("settled");
+        assert_eq!((dr.at, dr.provenance), ([6.0, 15.0], "inferred"));
+        assert!(dr.basis.contains("its end nearer the drainage of its floor") && dr.basis.contains("wet wall"), "{}", dr.basis);
+        // A drain line past its east end.
+        let mut fits = vec![plain.clone()];
+        settle_drain_ends(&mut fits, &[san_run(&[[70.0, -20.0], [70.0, 80.0]])], &san, &same, 12.0, rules());
+        assert_eq!(fits[0].drain.as_ref().map(|d| d.at), Some([54.0, 15.0]));
+        // None on its floor: it keeps its point.
+        let mut fits = vec![plain];
+        let mut other = san_run(&[[-3.0, 34.0]]);
+        other.level = "Level 9".into();
+        assert_eq!(settle_drain_ends(&mut fits, &[other], &san, &same, 12.0, rules()), 0);
+        assert!(fits[0].drain.is_none());
+        assert_eq!(drain_at(&fits, "", [30.0, 15.0], 0.12, &same), None);
+    }
+
+    #[test]
+    fn a_water_closets_outlet_is_its_rough_in_out_from_the_wall_behind_its_tank() {
+        let mut d = Drawing::default();
+        bath(&mut d, 0.0, 0.0);
+        let mut devs = vec![dev("T-1", 22.0, 50.0)];
+        let rep = fit_fixtures(&d, &spans_all(&d), &schedule(), &mut devs, 12.0, rules());
+        let f = rep.fits.first().expect("fit");
+        assert_eq!(f.at, [22.0, 14.5], "on its bowl and tank's middle");
+        // The tank's back (the wall) at y 0: the outlet 12 in out, on the bowl's centre line.
+        let dr = f.drain.as_ref().expect("its outlet");
+        assert_eq!((dr.at, dr.provenance, dr.water_too), ([22.0, 12.0], "derived", false));
+        assert_eq!(drain_at(&rep.fits, "", [22.0, 14.5], 0.12, &|a, b| a == b).map(|d| d.at), Some([22.0, 12.0]));
     }
 }

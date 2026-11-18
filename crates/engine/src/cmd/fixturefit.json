@@ -23,7 +23,9 @@
         {"part": [12.0, 19.0, 14.0, 25.0], "beside": [5.0, 12.0, 15.0, 27.0], "what": "its bowl and tank"},
         {"part": [12.0, 19.0, 14.0, 25.0], "rounded": true, "weak": true, "what": "its bowl, no tank drawn as an outline"}
       ],
-      "_drawn": "An elongated or round bowl (14-15 in wide, 16-22 in deep) with its tank (about 20 in by 8-10 in) against it; where the tank isn't drawn as an outline, the curved bowl alone (a weaker likeness, taken only when no bowl and tank is near)."
+      "_drawn": "An elongated or round bowl (14-15 in wide, 16-22 in deep) with its tank (about 20 in by 8-10 in) against it; where the tank isn't drawn as an outline, the curved bowl alone (a weaker likeness, taken only when no bowl and tank is near).",
+      "drain": {"at": "tank", "rough_in_in": 12.0, "basis": "trade practice: a water closet's outlet (its closet flange) is roughed in 12 in out from the finished wall behind its tank, on its centre line"},
+      "_drain": "Its waste arm, trap and vent are joined at its outlet, not the middle of its bowl and tank; where only its bowl is drawn (no tank to say where the wall is), at its point."
     },
     {
       "fixture": "urinal",
@@ -39,6 +41,8 @@
       ],
       "holds_no_receptacle": true,
       "holds_no_receptacle_rule": "NEC 406.9(C): no receptacle within or above the tub space",
+      "drain": {"at": "end", "end_inset_in": 6.0, "mark_max_in": 8.0, "water_at_drain": true, "basis": "trade practice: a bathtub drains at one end, its drain about 6 in in from that end on its centre line under its waste and overflow, its valve and spout on that end's wall; the plumber sets the drain end at the wet wall"},
+      "_drain": "A tub's waste arm, trap, vent and water are joined at its drain end, never at its middle (Q6757). Which end: a drain drawn in an end's quarter (a small round mark: its centre is the drain); else the end its own small marks are drawn at (spout, overflow: up to mark_max_in long), the drain end_inset_in in from it; else, nothing drawn, the end nearer the drainage of its floor (inferred).",
       "_drawn": "A bathtub: 30-36 in by 60 in (54-72 in); where only its basin is drawn, that inner line (about 26 by 55 in). The outer line wins where both are drawn. A tub set into its alcove (an accessible tub with its seat at the end, its apron drawn as a line of its own) is often drawn as its rounded basin left open where those lines close it: a weaker likeness, taken only where no closed tub outline is near, never where a closed outline of a tub's size overlaps it (the same tub drawn twice), and only when its line runs along more than half its box's sides (an L of a counter's two edges runs along half).",
       "_holds_no_receptacle": "A tub or shower holds no receptacle (NEC 406.9(C)); what is drawn inside it (a drain, an overflow, a grab bar's ends) are its own marks. A circuit label printed over it (a luminaire's tag set on the tub with its leader to the light) never makes one of them a receptacle."
     },
@@ -51,6 +55,8 @@
       ],
       "holds_no_receptacle": true,
       "holds_no_receptacle_rule": "NEC 406.9(C): no receptacle within or above the shower stall",
+      "drain": {"at": "mark", "basis": "trade practice: a shower drains where its pan's drain is; drawn, it is the small round mark in it"},
+      "_drain": "Its waste arm, trap and vent are joined at the drain drawn in it; with none drawn, at its point.",
       "_drawn": "A shower base or roll-in shower: 32-36 in square up to 36 by 60 in, a roll-in pan up to 60 by 72 in. Listed after the tub: a tub shower is its tub. Drawn as its rounded outline left open where its wall or a curb line drawn apart closes it: a weaker likeness, as for the tub."
     },
     {

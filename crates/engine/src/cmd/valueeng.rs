@@ -311,6 +311,13 @@ pub(crate) fn construction_type(texts: &[String]) -> Option<String> {
     facts::construction(texts, &rules()).map(|f| f.value)
 }
 
+/// Whether a code sheet says the building is sprinklered (`AUTOMATIC SPRINKLER SYSTEM PROVIDED`,
+/// `SPRINKLERED: NO`), with the text it was read from and the standard when named (`NFPA 13`).
+pub(crate) fn sprinklered(texts: &[String]) -> Option<(bool, String, Option<String>)> {
+    let (f, standard) = facts::sprinklers(texts.get(..texts.len().min(facts::MAX_TEXTS)).unwrap_or_default(), &rules());
+    f.map(|f| (f.value, f.source, standard))
+}
+
 /// The occupancy groups a code sheet names (`R-1`, `B`), each with the text it was read from.
 pub(crate) fn occupancies(texts: &[String]) -> Vec<(String, String)> {
     facts::read(texts, &rules()).occupancies.into_iter().map(|f| (f.value, f.source)).collect()

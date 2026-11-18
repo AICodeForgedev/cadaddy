@@ -69,7 +69,7 @@ fn kind_of(type_text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// A design's field (`label`, `type`, `qty`, `ply`, `height`) a header word names, longest words
+/// A design's field (`label`, `type`, `qty`, `ply`, `height`, `bearing`, `reaction`) a header word names, longest words
 /// first (`TRUSS TYPE` before `TRUSS`).
 fn fields() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
@@ -105,8 +105,52 @@ fn value_of(field: &str, rest: &str) -> Option<String> {
             (!m.is_empty() && m.len() <= 12 && m.chars().any(|c| c.is_ascii_digit())).then_some(m)
         }
         "height" => super::perceive::feet_inches(rest).map(|v| v.to_string()),
+        "bearing" => bearing_inches(rest).map(|v| v.to_string()),
+        "reaction" => {
+            let n: String = first.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+            n.parse::<f64>().ok().filter(|v| v.is_finite() && (1.0..=1_000_000.0).contains(v)).map(|v| v.to_string())
+        }
         _ => Some(rest.chars().take(60).collect()),
     }
+}
+
+/// A bearing width as truss designs print it, inches: `0-5-8` (feet, inches and sixteenths),
+/// `5.50"`, `5 1/2"`, `3-1/2"`; none past 4' (no bearing is that wide).
+fn bearing_inches(rest: &str) -> Option<f64> {
+    let first = rest.split_whitespace().next().unwrap_or_default().trim_end_matches([',', ';']);
+    let parts: Vec<&str> = first.split('-').collect();
+    let num = |t: &str| t.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    let v = match parts.as_slice() {
+        [f, i, x] if [f, i, x].iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) => num(f)? * 12.0 + num(i)? + num(x)? / 16.0,
+        _ => {
+            // `5 1/2"`, `3-1/2"`, `5.5"` (the inch mark, else a bare number).
+            let t = rest.trim().replace('-', " ");
+            let t = t.split('"').next().unwrap_or_default().trim();
+            let mut v = 0.0;
+            let mut any = false;
+            for w in t.split_whitespace().take(2) {
+                if let Some((a, b)) = w.split_once('/') {
+                    let (a, b) = (num(a)?, num(b)?);
+                    if b <= 0.0 {
+                        return None;
+                    }
+                    v += a / b;
+                } else {
+                    let Some(x) = num(w) else { break };
+                    if any {
+                        break;
+                    }
+                    v += x;
+                }
+                any = true;
+            }
+            if !any {
+                return None;
+            }
+            v
+        }
+    };
+    (v > 0.0 && v <= 48.0).then_some(v)
 }
 
 /// One page's designs: header cells with the values under (or beside) them, one design a row;
@@ -212,6 +256,8 @@ fn set(d: &mut TrussDesign, field: &str, v: &str) {
             d.kind = kind_of(v);
         }
         "height" if d.height_in.is_none() => d.height_in = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0 && *x < 240.0),
+        "bearing" if d.bearing_in.is_none() => d.bearing_in = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
+        "reaction" if d.reaction_lb.is_none() => d.reaction_lb = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
         _ => {}
     }
 }
@@ -685,6 +731,9 @@ pub(crate) struct LaidTruss {
     pub kind: String,
     pub ply: u32,
     pub height_in: Option<f64>,
+    /// The bearing width and largest reaction its design gives (inches, pounds).
+    pub bearing_in: Option<f64>,
+    pub reaction_lb: Option<f64>,
     pub a: Vec2,
     pub b: Vec2,
     pub basis: String,
@@ -752,6 +801,8 @@ pub(crate) fn lay(layout: &TrussLayout, grids: &[(String, Vec2, Vec2)], outline:
                     kind: d.map(|d| d.kind.clone()).filter(|k| !k.is_empty()).unwrap_or_default(),
                     ply: d.and_then(|d| d.ply).unwrap_or(1).clamp(1, 8),
                     height_in: d.and_then(|d| d.height_in),
+                    bearing_in: d.and_then(|d| d.bearing_in),
+                    reaction_lb: d.and_then(|d| d.reaction_lb),
                     a,
                     b,
                     basis,
@@ -1070,6 +1121,21 @@ mod tests {
         assert!(laid.trusses.iter().all(|t| (t.a.dist(t.b) - 300.0).abs() < 1.0), "{:?}", laid.trusses.first());
         let c = check(&l, &laid, &outline, &[], 12.0);
         assert_eq!(c["qty_off"], json!([]), "{c}");
+    }
+
+    #[test]
+    fn a_designs_bearing_width_and_reaction_read() {
+        // As a design page prints them: feet-inches-sixteenths, inches with a fraction, a bare number.
+        assert_eq!(bearing_inches("0-4-8"), Some(4.5));
+        assert_eq!(bearing_inches("5 1/2\""), Some(5.5));
+        assert_eq!(bearing_inches("3-1/2\""), Some(3.5));
+        assert_eq!(bearing_inches("5.50\""), Some(5.5));
+        assert_eq!(bearing_inches("SEE NOTE"), None);
+        assert_eq!(bearing_inches("12-0-0"), None);
+        let t = |v: &str, y: f64| TextItem { value: v.into(), at: Vec2::new(1.0, y), height: 0.1, rotation: 0.0 };
+        let d = designs_of(3, &[t("Truss: G1 Qty: 2 Ply: 2 Req'd Bearing: 0-4-8 Max Reaction: 6250 lb", 5.0)]);
+        let g = d.iter().find(|d| d.label == "G1").unwrap_or_else(|| panic!("{d:?}"));
+        assert_eq!((g.ply, g.bearing_in, g.reaction_lb), (Some(2), Some(4.5), Some(6250.0)), "{d:?}");
     }
 
     #[test]

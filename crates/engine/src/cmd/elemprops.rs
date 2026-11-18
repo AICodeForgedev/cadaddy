@@ -806,6 +806,13 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         super::bspec::ask_unnumbered_rooms(d);
     }
     let label = |h: Handle| labels.iter().find(|(x, _)| *x == h).map(|(_, l)| l.clone());
+    // A wall retyped: its layers are its new type's (Q6782), re-laid on that wall only.
+    let retyped: BTreeSet<Handle> = if entries.iter().any(|en| super::tradeatoms::sets_wall_type(&en.key)) {
+        hs.iter().filter(|(h, k)| k == "wall" && (label(*h).is_some() || touched.contains(h))).map(|(h, _)| *h).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let relaid = if retyped.is_empty() { None } else { super::tradeatoms::follow_wall_types(s, SET, Some(&retyped)) };
     let done: Vec<Value> = hs
         .iter()
         .filter(|(h, _)| label(*h).is_some() || touched.contains(h))
@@ -827,6 +834,9 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(n) = level_note {
         out["notes"] = json!([n]);
+    }
+    if let Some(r) = relaid {
+        out["relaid"] = r;
     }
     Ok(out)
 }
