@@ -397,7 +397,10 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                         None
                     }
                 });
+                let first = batch.pieces.len();
                 framed_floor(lv, *h, polys, *z, built.get(h), &under, sp, r, upf, drawn.as_ref().map(|(l, p, b)| (*l, p, *b)), batch);
+                // The sections' typical details along the walls of their condition (Q6789).
+                super::sections::lay_in(lv, *h, polys, &under, &ctx.rooms, r, first, upf, batch);
                 framed += 1;
             }
         }
