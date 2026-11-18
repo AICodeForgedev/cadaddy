@@ -20,6 +20,11 @@
 //!
 //! An accessory's size (a controller, a wireless module) is not the unit's, and neither is a
 //! shipping size, an opening or a piping length (the rules data's words).
+//! A row whose own label names a part that goes with the unit (`Sleeve Dimensions`, an outdoor
+//! grille, a sub-base: `part_words`) is that part's size, never the unit's, and a tag a submittal
+//! about other products names (a louver's `L-5` in a split system's dimension table) is not
+//! sized from it unless its pages name the unit's kind or model (Q6814). Each size says the row
+//! it came from (`SIZE_ROW`).
 //!
 //! The job sizes the units this way while it builds them. On a built model,
 //! `bim.equipment_sizes` resizes the units in place: same elements, same properties. Rebuilding
@@ -70,7 +75,7 @@ const SAME_IN: f64 = 0.25;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new(CMD, "Equipment Sizes from Submittals", run)
-            .params("{paths?: [path] (submittal PDFs or folders; default: the job's submittals), dry_run?: bool} → {files_read, sent_back, unread, units, sized: {submittal, schedule, drawn, rule, other} (before and after), resized: [{tag, was, now, source, curb_in?}], confirmed, curbs, connections, line_sets, elements_updated}: each piece of equipment takes the height, width and depth its approved submittal gives (a substitution's too), and a roof unit its curb's height; the schedule's or the plan's size is kept beside it as the design value (M-EQUIP-SUBMITTAL-SIZE); built elements are resized in place. A split system takes its refrigerant connections' sizes from the same submittal (`connections`) and its line sets are laid again at them (`line_sets`, M-REFRIG-LINESET; model.build rebuilds their pipes)")
+            .params("{paths?: [path] (submittal PDFs or folders; default: the job's submittals), dry_run?: bool} → {files_read, sent_back, unread, units, sized: {submittal, schedule, drawn, rule, other} (before and after), resized: [{tag, was, now, source, curb_in?, row?}], refused: [{tag, was, now, why, row}], confirmed, curbs, connections, line_sets, elements_updated}: each piece of equipment takes the height, width and depth its approved submittal gives (a substitution's too), from the row naming the unit itself (a sleeve's, grille's or accessory's row is not the unit's; `row` is the row's label), and only from a submittal about its product (a tag named in another product's submittal is refused), and a roof unit its curb's height; the schedule's or the plan's size is kept beside it as the design value (M-EQUIP-SUBMITTAL-SIZE); built elements are resized in place. A split system takes its refrigerant connections' sizes from the same submittal (`connections`) and its line sets are laid again at them (`line_sets`, M-REFRIG-LINESET; model.build rebuilds their pipes)")
     ]
 }
 
@@ -123,6 +128,9 @@ enum Tok {
 pub(crate) struct Vocab {
     not_unit: BTreeSet<String>,
     accessory: Vec<String>,
+    /// Words in a size row's own label that make it a part's that goes with the unit (a wall
+    /// sleeve, an outdoor grille), not the unit's.
+    part: Vec<String>,
     generic: BTreeSet<String>,
     /// Per equipment kind, the words a submittal's file name may call it by (`heat_pump`:
     /// `SPLIT`, `DUCTLESS`).
@@ -171,6 +179,7 @@ impl Vocab {
         Vocab {
             not_unit: list("not_unit_words").into_iter().collect(),
             accessory: list("accessory_words"),
+            part: list("part_words"),
             generic: list("generic_words").into_iter().collect(),
             kind_words,
             outdoor_kinds: list("outdoor_kinds").into_iter().map(|k| k.to_ascii_lowercase()).collect(),
@@ -836,6 +845,8 @@ pub(crate) struct Unit {
     pub partners: BTreeSet<String>,
     /// Its section of a split system, when it is one: `Some(true)` outdoor, `Some(false)` indoor.
     pub outdoor: Option<bool>,
+    /// Its kind as spaced words (` WALL SLEEVE `), blank when it has none.
+    pub kind: String,
 }
 
 /// A word without its plural `S`, for matching names (`FANS` → `FAN`).
@@ -853,6 +864,9 @@ pub(crate) fn units(eq: &[MepEquipment], vocab: &Vocab) -> Vec<Unit> {
     for e in eq.iter().take(MAX_UNITS).filter(|e| !support(e)) {
         let Some(tag) = canon(&e.tag) else { continue };
         let u = by.entry(tag.clone()).or_insert_with(|| Unit { tag, ..Unit::default() });
+        if u.kind.trim().is_empty() {
+            u.kind = spaced(&e.kind.replace('_', " "));
+        }
         for w in vocab.kind_words.get(&e.kind.to_ascii_lowercase()).into_iter().flatten() {
             if u.file_words.len() < 50 {
                 u.file_words.insert(spaced(w));
@@ -874,7 +888,10 @@ pub(crate) fn units(eq: &[MepEquipment], vocab: &Vocab) -> Vec<Unit> {
                 }
                 continue;
             }
-            if ["STATUS", "BASIS", "SUPPORT"].contains(&key.as_str()) {
+            // What the build itself wrote on it (its basis, where a size came from, the size it
+            // had) is not its schedule's row: a submittal's file name there would tie every
+            // file of that name to it.
+            if ["STATUS", "BASIS", "SUPPORT", "BOX"].contains(&key.as_str()) || ["BASIS", "_FROM", "_WAS", "_ROW"].iter().any(|x| key.ends_with(x)) {
                 continue;
             }
             text.push(' ');
@@ -920,6 +937,8 @@ pub(crate) struct Submitted {
     pub source: String,
     /// Its refrigerant connections' sizes (Q6751) and where they came from, when its pages give them.
     pub conn: Option<(super::refrigsize::Conn, String)>,
+    /// The label of the row its size is from (`DIMENSIONS WITH FRONT (H X W X D)`), when it has one.
+    pub row: String,
 }
 
 /// Whether a stamp sends the submittal back.
@@ -935,6 +954,45 @@ fn has_word(ctx: &str, w: &str) -> bool {
         let after = ctx.as_bytes().get(i + w.len()).is_none_or(|c| !c.is_ascii_alphanumeric());
         before && after
     })
+}
+
+/// The standing a row gains when its own label names the unit's kind.
+const KIND_ROW: i64 = 5;
+
+/// Words a size row's label may hold that say only that it is a size (`Dimensions`, `Size`).
+const PLAIN_ROW_WORDS: &[&str] = &["DIMENSION", "DIMENSIONS", "DIM", "DIMS", "SIZE", "SIZES"];
+
+/// A size row's own label (upper case): the words before its first number on its first line;
+/// when those only say it is a size (`Height 31 Width 37`, `Dimensions 4.7 x 3.4 x 1.1`) or there
+/// are none (a value row under its header), the nearest line above that holds no number (its
+/// heading). Blank when there is none: a line above with numbers is another row, not its label.
+pub(crate) fn row_label(d: &Dims) -> String {
+    for (k, line) in d.lead.iter().take(CONTEXT_LINES + 1).enumerate() {
+        if k > 0 && line.chars().any(|c| c.is_ascii_digit()) {
+            break;
+        }
+        let head = line.split(|c: char| c.is_ascii_digit()).next().unwrap_or_default();
+        let own = head
+            .split(|c: char| !c.is_ascii_alphabetic() && c != '-')
+            .filter(|w| w.len() >= 2)
+            .any(|w| label(w).is_none() && unit_word(w).is_none() && !PLAIN_ROW_WORDS.contains(&w));
+        if own {
+            return head.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+        }
+    }
+    String::new()
+}
+
+/// The part (or accessory) a size row's own label names (`SLEEVE DIMENSIONS`, `WIRELESS
+/// CONTROLLER`) when the unit is not of that kind: the row is that part's size, not the unit's.
+fn part_named<'a>(row: &str, u: &Unit, vocab: &'a Vocab) -> Option<&'a str> {
+    vocab.part.iter().chain(&vocab.accessory).map(String::as_str).find(|w| has_word(row, w) && !has_word(&u.kind, w))
+}
+
+/// Whether a page names the unit's product family: its kind (` LOUVER `) or the words the rules
+/// data call its kind by. `spaced_page`: the page as [`spaced`] gives it.
+fn names_family(spaced_page: &str, u: &Unit) -> bool {
+    (!u.kind.trim().is_empty() && spaced_page.contains(u.kind.as_str())) || u.file_words.iter().any(|w| spaced_page.contains(w.as_str()))
 }
 
 /// A size's standing for a unit: its tag next to it, the unit's words around it; none for an
@@ -968,14 +1026,32 @@ fn score(d: &Dims, u: &Unit, known: &BTreeSet<&str>, heading: &str, vocab: &Voca
     Some(if tag_hit { 10 } else { 0 } + 2 * word_hits + side)
 }
 
-/// What one submittal's text gives each unit it is about (see the module doc). `file`: its name.
-/// Nothing from a submittal sent back.
+/// What one submittal's text gives each unit it is about (see the module doc). `file`: its name
+/// (what its name ties it to as well). Nothing from a submittal sent back.
+#[cfg(test)]
 pub(crate) fn from_text(text: &str, file: &str, units: &[Unit], vocab: &Vocab) -> BTreeMap<String, Submitted> {
+    read_text(text, file, file, units, vocab).0
+}
+
+/// What one submittal's text gives each unit it is about (see the module doc), for the submittal
+/// at `path` (its name and folders say what products it is
+/// about), with the sizes not taken from it and why. A size row whose own label names a part (a
+/// wall sleeve, a grille, a controller) is that part's, not the unit's. A file whose name doesn't
+/// tie it to a unit's product (a split systems submittal, a light fixtures one) doesn't size a unit
+/// that only its tag names (a louver `L-5` in a dimension table's `L5` column, a fixture type
+/// `L-5`): the page naming the tag must name the unit's kind, or its model number.
+pub(crate) fn read_text(text: &str, file: &str, path: &str, units: &[Unit], vocab: &Vocab) -> (BTreeMap<String, Submitted>, Vec<Resized>) {
     let mut out = BTreeMap::new();
+    let mut refused: Vec<Resized> = Vec::new();
     let status = super::equipsub::review_status(text);
     if sent_back(&status) || units.is_empty() {
-        return out;
+        return (out, refused);
     }
+    // The units the file's name ties it to; a unit by its model number; a unit whose pages name
+    // its product family.
+    let tied: BTreeSet<&str> = units.iter().filter(|u| relevant(path, std::slice::from_ref(*u))).map(|u| u.tag.as_str()).collect();
+    let mut by_model: BTreeSet<&str> = BTreeSet::new();
+    let mut family: BTreeSet<&str> = BTreeSet::new();
     let known: BTreeSet<&str> = units.iter().map(|u| u.tag.as_str()).collect();
     let models: Vec<(&str, &str)> = units.iter().flat_map(|u| u.models.iter().map(move |m| (m.as_str(), u.tag.as_str()))).collect();
     // (page number, its text): `--- page N of M ---` between pages.
@@ -988,8 +1064,8 @@ pub(crate) fn from_text(text: &str, file: &str, units: &[Unit], vocab: &Vocab) -
     } else {
         pages.push((1, text));
     }
-    // Per unit: (score, volume, size, page, curb of its pages).
-    let mut cands: BTreeMap<&str, Vec<(i64, f64, [f64; 3], u32)>> = BTreeMap::new();
+    // Per unit: (score, volume, size, page, the row's label).
+    let mut cands: BTreeMap<&str, Vec<(i64, f64, [f64; 3], u32, String)>> = BTreeMap::new();
     let mut curbs: BTreeMap<&str, (u32, Curb)> = BTreeMap::new();
     // Per unit and line set line: (inherited page, page number, size), the best page's.
     let words = super::refrigsize::Words::load();
@@ -1007,6 +1083,7 @@ pub(crate) fn from_text(text: &str, file: &str, units: &[Unit], vocab: &Vocab) -
         for (m, t) in &models {
             if squeezed.contains(*m) {
                 tags.insert(*t);
+                by_model.insert(*t);
             }
         }
         // A unit's partner is on its page too (a split system's two sections on one sheet).
@@ -1043,12 +1120,26 @@ pub(crate) fn from_text(text: &str, file: &str, units: &[Unit], vocab: &Vocab) -
         }
         let sets = dims_in(page, vocab);
         let curb = curb_in(page, vocab);
+        let spaced_page = spaced(page);
         let heading = page.lines().filter(|l| !l.trim().is_empty()).take(HEADING_LINES).collect::<Vec<_>>().join(" \n ").to_ascii_uppercase();
         for t in &tags {
             let Some(u) = units.iter().find(|u| u.tag == *t) else { continue };
+            // On a page naming it, not one it carries on to (a split system's later page mentioning
+            // a louver control is not a louver's page).
+            if !inherited && names_family(&spaced_page, u) {
+                family.insert(*t);
+            }
             for d in &sets {
                 let (Some(sz), Some(sc)) = (d.size_in(), score(d, u, &known, &heading, vocab)) else { continue };
-                cands.entry(*t).or_default().push((sc, d.volume(), sz, n));
+                // A part's row (`Sleeve Dimensions`) is the part's size, not the unit's.
+                let row = row_label(d);
+                if part_named(&row, u, vocab).is_some() {
+                    continue;
+                }
+                // A row its label gives as the unit's kind's (`WALL SLEEVE DIMENSIONS` for a sleeve).
+                let kind = u.kind.trim();
+                let sc = if !kind.is_empty() && has_word(&row, kind) { sc + KIND_ROW } else { sc };
+                cands.entry(*t).or_default().push((sc, d.volume(), sz, n, row));
             }
             if let Some(c) = curb {
                 curbs.entry(*t).or_insert((n, c));
@@ -1056,31 +1147,76 @@ pub(crate) fn from_text(text: &str, file: &str, units: &[Unit], vocab: &Vocab) -
         }
     }
     let stamp = if status.is_empty() { String::new() } else { format!(" ({status})") };
+    // Another product's submittal: its name doesn't tie it to this unit, and the pages naming the
+    // unit's tag name neither its family nor its model (a light fixture's type `L-5`, a split
+    // system's `L5` column, are not the louver `L-5`). A unit of no known family is not judged.
+    let other_products = |t: &str| -> bool {
+        let Some(u) = units.iter().find(|u| u.tag == t) else { return false };
+        let known_family = !u.kind.trim().is_empty() || !u.file_words.is_empty();
+        known_family && !tied.contains(t) && !by_model.contains(t) && !family.contains(t)
+    };
+    let theirs = if tied.is_empty() {
+        "no unit's product".to_string()
+    } else {
+        let mut l = tied.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+        if tied.len() > 4 {
+            l.push_str(", …");
+        }
+        l
+    };
     for (t, list) in &cands {
         // The best standing; among equals the largest (an accessory is smaller than its unit).
         let Some(best) = list.iter().max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(b.3.cmp(&a.3))) else { continue };
+        if other_products(t) {
+            if refused.len() < MAX_LISTED {
+                let [h, w, d] = best.2;
+                refused.push(Resized {
+                    tag: t.to_string(),
+                    now: size_text(w, d, h),
+                    source: format!(
+                        "submittal {file} p.{}{stamp} names {t} but is another product's (its name ties it to {theirs}; its pages name neither {t}'s kind nor its model), not taken",
+                        best.3
+                    ),
+                    row: best.4.clone(),
+                    ..Resized::default()
+                });
+            }
+            continue;
+        }
         out.insert(
             t.to_string(),
-            Submitted { size_in: Some(best.2), curb: curbs.get(t).map(|c| c.1), source: format!("submittal {file} p.{}{stamp}", best.3), conn: None },
+            Submitted {
+                size_in: Some(best.2),
+                curb: curbs.get(t).map(|c| c.1),
+                source: format!("submittal {file} p.{}{stamp}", best.3),
+                conn: None,
+                row: best.4.clone(),
+            },
         );
     }
     // A unit whose submittal gives its curb and no size: the curb.
     for (t, (n, c)) in curbs {
-        if !cands.contains_key(t) {
-            out.insert(t.to_string(), Submitted { size_in: None, curb: Some(c), source: format!("submittal {file} p.{n}{stamp}"), conn: None });
+        if !cands.contains_key(t) && !other_products(t) {
+            out.insert(
+                t.to_string(),
+                Submitted { size_in: None, curb: Some(c), source: format!("submittal {file} p.{n}{stamp}"), ..Submitted::default() },
+            );
         }
     }
     // Its refrigerant connections, with the pages they are on.
     for (t, [liquid, suction]) in conns {
+        if other_products(t) {
+            continue;
+        }
         let mut pages: Vec<u32> = [liquid, suction].iter().flatten().map(|(_, n, _)| *n).collect();
         pages.dedup();
         let at = pages.iter().map(|n| format!("p.{n}")).collect::<Vec<_>>().join(", ");
         let c = super::refrigsize::Conn { liquid_in: liquid.map(|x| x.2), suction_in: suction.map(|x| x.2) };
         let from = format!("submittal {file} {at}{stamp}");
-        let unit = out.entry(t.to_string()).or_insert_with(|| Submitted { size_in: None, curb: None, source: from.clone(), conn: None });
+        let unit = out.entry(t.to_string()).or_insert_with(|| Submitted { source: from.clone(), ..Submitted::default() });
         unit.conn = Some((c, from));
     }
-    out
+    (out, refused)
 }
 
 /// Words as one spaced, singular phrase (`Split Systems` → ` SPLIT SYSTEM `), for matching a
@@ -1142,6 +1278,8 @@ pub(crate) struct Reading {
     pub read: Vec<String>,
     pub sent_back: Vec<String>,
     pub unread: Vec<String>,
+    /// Sizes a submittal gave that were not taken (another product's that names the tag), with why.
+    pub refused: Vec<Resized>,
 }
 
 /// Every PDF under `roots` (folders, any depth to 6), sorted.
@@ -1227,7 +1365,13 @@ pub(crate) fn read(files: &[String], units: &[Unit], vocab: &Vocab) -> Reading {
             r.sent_back.push(name);
             continue;
         }
-        for (t, s) in from_text(&text, &name, units, vocab) {
+        let (got, refused) = read_text(&text, &name, f, units, vocab);
+        for x in refused {
+            if r.refused.len() < MAX_LISTED {
+                r.refused.push(x);
+            }
+        }
+        for (t, s) in got {
             // A later file gives what an earlier one didn't (the size where it gave only the curb).
             match r.got.get_mut(&t) {
                 None => {
@@ -1240,6 +1384,7 @@ pub(crate) fn read(files: &[String], units: &[Unit], vocab: &Vocab) -> Reading {
                     if have.size_in.is_none() && s.size_in.is_some() {
                         have.size_in = s.size_in;
                         have.source = s.source;
+                        have.row = s.row;
                     } else if have.curb.is_none() {
                         have.curb = s.curb;
                     }
@@ -1296,6 +1441,8 @@ pub(crate) struct Resized {
     pub now: String,
     pub source: String,
     pub curb_in: Option<f64>,
+    /// The label of the submittal's row the size is from, when it has one.
+    pub row: String,
 }
 
 /// What sizing the boxes did.
@@ -1360,6 +1507,7 @@ pub(crate) fn apply(eq: &mut [MepEquipment], got: &BTreeMap<String, Submitted>, 
                     now: size_text(w, dp, h),
                     source: format!("{}: more than {max_ratio} times off the box's volume, not taken", sub.source),
                     curb_in: None,
+                    row: sub.row.clone(),
                 });
             }
             continue;
@@ -1405,6 +1553,9 @@ pub(crate) fn apply(eq: &mut [MepEquipment], got: &BTreeMap<String, Submitted>, 
         e.properties.insert("BOX".into(), format!("{} H x {} W x {} D in", fmt_in(h), fmt_in(w), fmt_in(dp)));
         e.properties.insert("SIZE".into(), now_text.clone());
         e.properties.insert("SIZE_BASIS".into(), sub.source.clone());
+        if !sub.row.is_empty() {
+            e.properties.insert("SIZE_ROW".into(), sub.row.clone());
+        }
         e.sources.insert("size".into(), sub.source.clone());
         e.sources.insert("height".into(), sub.source.clone());
         let at = if basis == "drawn" { "the plan's outline" } else { "where it was placed" };
@@ -1427,6 +1578,7 @@ pub(crate) fn apply(eq: &mut [MepEquipment], got: &BTreeMap<String, Submitted>, 
                 now: now_text,
                 source: sub.source.clone(),
                 curb_in: sub.curb.map(|c| c.height_in),
+                row: sub.row.clone(),
             });
         }
     }
@@ -1532,6 +1684,9 @@ fn listed(a: &Applied) -> Vec<Value> {
             if let Some(c) = r.curb_in {
                 v["curb_in"] = json!(c);
             }
+            if !r.row.is_empty() {
+                v["row"] = json!(r.row);
+            }
             v
         })
         .collect()
@@ -1542,7 +1697,7 @@ pub(crate) fn report(a: &Applied, r: &Reading, before: &BTreeMap<&'static str, u
     json!({
         "files_read": r.read.len(), "sent_back": r.sent_back, "unread": r.unread.iter().take(MAX_LISTED).collect::<Vec<_>>(),
         "units": r.got.len(), "resized": listed(a), "resized_count": a.resized.len(), "confirmed": a.confirmed, "curbs": a.curbs, "connections": a.connections,
-        "refused": a.refused.iter().take(MAX_LISTED).map(|x| json!({"tag": x.tag, "was": x.was, "now": x.now, "why": x.source})).collect::<Vec<_>>(),
+        "refused": a.refused.iter().chain(&r.refused).take(MAX_LISTED).map(|x| json!({"tag": x.tag, "was": x.was, "now": x.now, "why": x.source, "row": x.row})).collect::<Vec<_>>(),
         "sized_before": before, "sized_after": after,
     })
 }

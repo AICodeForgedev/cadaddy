@@ -9552,8 +9552,18 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                             before,
                             after
                         ));
-                        let diffs: Vec<String> =
-                            sized.resized.iter().take(20).map(|r| format!("{}: {} → {} ({})", r.tag, r.was, r.now, r.source)).collect();
+                        let diffs: Vec<String> = sized
+                            .resized
+                            .iter()
+                            .take(20)
+                            .map(|r| {
+                                if r.row.is_empty() {
+                                    format!("{}: {} → {} ({})", r.tag, r.was, r.now, r.source)
+                                } else {
+                                    format!("{}: {} → {} ({}, row \"{}\")", r.tag, r.was, r.now, r.source, r.row)
+                                }
+                            })
+                            .collect();
                         if !diffs.is_empty() {
                             job.add_finding(
                                 StageName::BimBuild,
