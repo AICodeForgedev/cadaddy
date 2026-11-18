@@ -251,12 +251,19 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
         let rated = typed.as_ref().is_some_and(|(t, _)| rating_of(t).is_some()) || membrane.is_some();
         let bu = match typed.or_else(|| membrane.map(|(t, why)| (t, Source::from_doc(SourceKind::Rule, &why)))) {
             Some((t, src)) => membrane::BuildUp::of_type(t, &src, r),
-            None => {
-                let (board, th, n) = default_ceiling(r);
-                membrane::BuildUp::of_boards(
-                    (0..n).map(|_| membrane::Board { material: board.clone(), th_in: th, src: r.source("drywall.ceiling_board") }).collect(),
-                )
-            }
+            // No ceiling type: the membrane of the legend's floor/ceiling or roof/ceiling assembly
+            // over it (Q6779), else the rules' ceiling.
+            None => match super::assemblies::membrane(sp, ctx, &level, c0) {
+                Some(boards) => membrane::BuildUp::of_boards(
+                    boards.into_iter().map(|(material, th_in, src)| membrane::Board { material, th_in, src }).collect(),
+                ),
+                None => {
+                    let (board, th, n) = default_ceiling(r);
+                    membrane::BuildUp::of_boards(
+                        (0..n).map(|_| membrane::Board { material: board.clone(), th_in: th, src: r.source("drywall.ceiling_board") }).collect(),
+                    )
+                }
+            },
         };
         // Where it hangs (Q6776): fastened to the framing over it, stacked from that framing's
         // underside down (its channel, then layer 1, layer 2…); suspended or with no framing
