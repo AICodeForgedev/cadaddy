@@ -943,7 +943,7 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
     let rules = Rules::of(d, sp);
     let (batch, _) = lay(d, sp, &rules, None);
     let hosts: HashMap<String, Handle> = walls.keys().map(|h| (h.hex(), *h)).collect();
-    let r = replace_on(d, &batch, &hosts, None);
+    let r = replace_on(d, &batch, &hosts, None, true);
     // A kept piece is the new type's now.
     for (h, i) in &r.kept {
         let Some(p) = batch.pieces.get(*i) else { continue };
@@ -990,7 +990,7 @@ struct Replaced {
 /// piece edited or placed by hand stays where the new layout has the same piece (same trade,
 /// kind, item and face: its nearest one is left out for it), else it goes; the new pieces go in,
 /// linked among themselves as laid out, and the index follows.
-fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, trade: Option<&str>) -> Replaced {
+fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, trade: Option<&str>, reindex: bool) -> Replaced {
     let host_set: std::collections::HashSet<Handle> = hosts.values().copied().collect();
     let mine: Vec<usize> = (0..batch.pieces.len())
         .filter(|i| batch.pieces.get(*i).is_some_and(|p| p.host.is_some_and(|h| host_set.contains(&h)) && trade.is_none_or(|t| p.trade == t)))
@@ -1050,14 +1050,18 @@ fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, t
         sub.pieces.push(p);
     }
     let emitted = emit(d, &sub);
-    super::mepatoms::reindex(d);
+    if reindex {
+        super::mepatoms::reindex(d);
+    }
     Replaced { gone: gone.len(), kept, hand_gone, emitted }
 }
 
 /// Lay the finishes of the focus's walls, rooms and ceilings again (Q6816): their flooring,
 /// base, wall and ceiling paint, tiles and grid from the walls, doors and ceilings as they are
-/// now; the ones laid before on them replaced ([`replace_on`]). What it did.
-pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus) -> Value {
+/// now; the ones laid before on them replaced ([`replace_on`]). `reindex`: the count index built
+/// again (outside a command; after one, its own pass updates the index by what changed). What it
+/// did.
+pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus, reindex: bool) -> Value {
     let started = web_time::Instant::now();
     let hosts: HashMap<String, Handle> = focus.hosts().into_iter().map(|h| (h.hex(), h)).collect();
     if hosts.is_empty() {
@@ -1067,7 +1071,7 @@ pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus) -
     let only: BTreeSet<String> = ["finishes".to_string()].into_iter().collect();
     let (walls, rooms, ceilings) = (focus.walls.len(), focus.rooms.len(), focus.ceilings.len());
     let (batch, _) = lay_focused(d, sp, &rules, Some(&only), Some(focus));
-    let r = replace_on(d, &batch, &hosts, Some("finishes"));
+    let r = replace_on(d, &batch, &hosts, Some("finishes"), reindex);
     let laid: usize = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
     json!({
         "walls": walls,

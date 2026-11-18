@@ -159,7 +159,7 @@ pub(crate) struct Followed {
 }
 
 /// `d`'s rooms and finishes after the changes `ch` (module doc).
-fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed) -> Followed {
+fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed, reindex: bool) -> Followed {
     let mut out = Followed::default();
     let upf = upf_of(sp);
     let inch = upf / 12.0;
@@ -228,12 +228,6 @@ fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed) -> Followed 
                 focus.walls.insert(*h);
             }
         }
-        // The ceilings over those rooms.
-        for (h, b) in ceilings.get(level).into_iter().flatten() {
-            if room_boxes.iter().any(|g| roomfit::overlaps(b, g)) {
-                focus.ceilings.insert(*h);
-            }
-        }
     }
     // The rooms on their faces, and the ceilings on their outlines with them.
     for (level, r, f) in &fits {
@@ -267,9 +261,11 @@ fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed) -> Followed 
             let Some(e) = d.model.get(h) else { continue };
             let Some(m) = mesh_of(e) else { continue };
             let mut m2 = m.clone();
-            let mut n = 0usize;
+            let (mut n, mut on) = (0usize, 0usize);
             for v in m2.vertices.iter_mut().take(1 << 16) {
-                if let Some(q) = f.displace(v.xy(), tol).filter(|q| q.dist(v.xy()) > 1e-9) {
+                let Some(q) = f.displace(v.xy(), tol) else { continue };
+                on += 1;
+                if q.dist(v.xy()) > 1e-9 {
                     v.x = q.x;
                     v.y = q.y;
                     n += 1;
@@ -277,6 +273,16 @@ fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed) -> Followed 
             }
             if n == 0 {
                 continue;
+            }
+            // The room's own ceiling (flat, every point on the room's outline): the fitted outline,
+            // its steps too; a ceiling over part of the room follows it point by point.
+            let z0 = m.vertices.iter().map(|v| v.z).fold(f64::INFINITY, f64::min);
+            let flat = m.vertices.iter().all(|v| (v.z - z0).abs() < 1e-6);
+            if flat
+                && on == m.vertices.len()
+                && let Some(whole) = super::super::bspec::flat(&f.outline, z0)
+            {
+                m2 = whole;
             }
             let z = m2.vertices.iter().map(|v| v.z).fold(f64::INFINITY, f64::min);
             let sf: f64 =
@@ -307,7 +313,7 @@ fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed) -> Followed 
     focus.walls.retain(|h| d.model.get(*h).is_some());
     focus.rooms.retain(|h| d.model.get(*h).is_some());
     focus.ceilings.retain(|h| d.model.get(*h).is_some());
-    out.relaid = relay_finishes(d, sp, focus);
+    out.relaid = relay_finishes(d, sp, focus, reindex);
     out
 }
 
@@ -319,6 +325,10 @@ fn spec_of(d: &Drawing) -> Option<BuildingSpec> {
 /// After a command: the rooms it bounds and their finishes follow the walls, doors and ceilings
 /// it changed (module doc).
 pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid: Option<u64>) {
+    #[cfg(test)]
+    if roomfit::OFF.with(std::cell::Cell::get) {
+        return;
+    }
     if !s.journal.at_top() {
         return;
     }
@@ -335,7 +345,8 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
     let Some(ch) = changed(before, &st.doc) else { return };
     let Some(sp) = spec_of(&st.doc) else { return };
     let Ok(d) = s.doc_mut() else { return };
-    let f = follow_changes(d, &sp, &ch);
+    // The count index follows the pieces in the command's own pass after this one.
+    let f = follow_changes(d, &sp, &ch, false);
     if f.rooms_fitted > 0 || f.relaid.get("laid").and_then(Value::as_u64).unwrap_or(0) > 0 {
         s.echo(format!(
             "{} room(s) fitted to their walls' faces, {} ceiling(s) followed them, {} finish piece(s) laid again.",
@@ -351,5 +362,292 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
 pub(crate) fn follow(before: &Drawing, d: &mut Drawing) -> Option<Followed> {
     let ch = changed(before, d)?;
     let sp = spec_of(d)?;
-    Some(follow_changes(d, &sp, &ch))
+    Some(follow_changes(d, &sp, &ch, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The model's rooms and finishes against what they are derived from: rooms more than 1/2"
+    /// (and 6") off the faces round them, flooring not its room's area, base not its room's
+    /// perimeter less its doors, wall paint over the ceiling of its room, ceiling paint off its
+    /// ceiling's underside.
+    fn census(d: &Drawing) -> Value {
+        let Some(sp) = spec_of(d) else { return json!("no spec") };
+        let upf = upf_of(&sp);
+        let inch = upf / 12.0;
+        let reach = REACH_IN * inch;
+        let mut faces: HashMap<String, Faces> = HashMap::new();
+        let mut rooms: HashMap<Handle, (f64, f64)> = HashMap::new();
+        let (mut off_half, mut off_six, mut n_rooms) = (0usize, 0usize, 0usize);
+        let on = roomfit::OFF.with(std::cell::Cell::get);
+        roomfit::OFF.with(|c| c.set(false));
+        for e in d.model.iter().filter(|e| super::super::super::wallgen::made_as(e).as_deref() == Some("room")) {
+            let Some(m) = mesh_of(e) else { continue };
+            let level = super::super::super::bspec::made_level(e).unwrap_or_default();
+            let outline: Vec<Vec2> = m.vertices.iter().map(|v| v.xy()).collect();
+            n_rooms += 1;
+            let f = faces.entry(level_key(&level)).or_insert_with(|| Faces::of_level(d, &level, None, reach));
+            if let Some(fit) = roomfit::fit(&outline, f, reach, upf) {
+                if std::env::var("Q6816_SHOW").is_ok() && off_half < 4 {
+                    let r = |v: &[Vec2]| v.iter().map(|p| format!("({:.1},{:.1})", p.x / inch, p.y / inch)).collect::<Vec<_>>().join(" ");
+                    eprintln!(
+                        "room {} lvl {level} moved {:.2} in\n  old {}\n  new {}",
+                        e.handle.hex(),
+                        fit.moved / inch,
+                        r(&outline),
+                        r(&fit.outline)
+                    );
+                }
+                if fit.moved > 0.5 * inch {
+                    off_half += 1;
+                }
+                if fit.moved > 6.0 * inch {
+                    off_six += 1;
+                }
+            }
+            let ring: Vec<Vec2> = outline.clone();
+            let per: f64 = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| a.dist(*b)).sum();
+            rooms.insert(e.handle, (cadaddy_geom::shoelace(&outline).abs() / (upf * upf), per / upf));
+        }
+        roomfit::OFF.with(|c| c.set(on));
+        // Independent of the fit: the share of each room's perimeter within 1/2" of an edge of a
+        // built wall, door or window footprint on its level (any side, any way).
+        let mut edges: HashMap<String, Vec<(Vec2, Vec2)>> = HashMap::new();
+        for e in d.model.iter() {
+            let Some(part) = super::super::super::wallgen::made_as(e) else { continue };
+            if !matches!(part.as_str(), "wall" | "curtainwall" | "column" | "door" | "window" | "glass") {
+                continue;
+            }
+            let Some(m) = mesh_of(e) else { continue };
+            let lv = level_key(&super::super::super::bspec::made_level(e).unwrap_or_default());
+            for p in super::super::super::validate::wall_pieces(m) {
+                let o = &p.outline;
+                edges.entry(lv.clone()).or_default().extend(o.iter().zip(o.iter().cycle().skip(1)).map(|(a, b)| (*a, *b)));
+            }
+        }
+        let seg = |p: Vec2, a: Vec2, b: Vec2| {
+            let ab = b - a;
+            let l = ab.dot(ab);
+            let t = if l > 0.0 { ((p - a).dot(ab) / l).clamp(0.0, 1.0) } else { 0.0 };
+            p.dist(a + ab * t)
+        };
+        let mut shares: Vec<f64> = Vec::new();
+        for e in d.model.iter().filter(|e| super::super::super::wallgen::made_as(e).as_deref() == Some("room")) {
+            let Some(m) = mesh_of(e) else { continue };
+            let lv = level_key(&super::super::super::bspec::made_level(e).unwrap_or_default());
+            let es = edges.get(&lv).map(Vec::as_slice).unwrap_or(&[]);
+            let o: Vec<Vec2> = m.vertices.iter().map(|v| v.xy()).collect();
+            let (mut on_n, mut all) = (0usize, 0usize);
+            for (a, b) in o.iter().zip(o.iter().cycle().skip(1)) {
+                let k = ((a.dist(*b) / inch).ceil() as usize).clamp(1, 2_000);
+                for j in 0..k {
+                    let p = *a + (*b - *a) * ((j as f64 + 0.5) / k as f64);
+                    all += 1;
+                    let bx = Bounds2 { min: p - Vec2::new(inch, inch), max: p + Vec2::new(inch, inch) };
+                    if es.iter().any(|(x, y)| roomfit::overlaps(&Bounds2::from_points([*x, *y]), &bx) && seg(p, *x, *y) <= 0.5 * inch) {
+                        on_n += 1;
+                    }
+                }
+            }
+            if all > 0 {
+                shares.push(on_n as f64 / all as f64);
+            }
+        }
+        shares.sort_by(f64::total_cmp);
+        let walled_median = shares.get(shares.len() / 2).copied().unwrap_or(0.0);
+        let walled_under_80 = shares.iter().filter(|x| **x < 0.8).count();
+        let ctx = Ctx::new(d, &sp, false);
+        let ceil_z: HashMap<Handle, f64> = ctx.ceilings.iter().map(|c| (c.handle, c.z)).collect();
+        let (mut floor_n, mut floor_bad, mut base_n, mut base_bad) = (0usize, 0usize, 0usize, 0usize);
+        let (mut wp_n, mut wp_over, mut cp_n, mut cp_off) = (0usize, 0usize, 0usize, 0usize);
+        for e in d.model.iter().filter(|e| is_trade_piece(e) && trade_of(e).as_deref() == Some("finishes")) {
+            let ps = props::read(&e.common.xdata);
+            let num = |k: &str| ps.get(k).and_then(|p| p.text().trim().parse::<f64>().ok());
+            let host = ps.get("host").and_then(|p| Handle::parse_hex(p.text().trim()));
+            let kind = ps.get(super::super::super::mepatoms::ATOM_KEY).map(|p| p.text()).unwrap_or_default();
+            let Some(m) = mesh_of(e) else { continue };
+            let top = m.vertices.iter().map(|v| v.z).fold(f64::NEG_INFINITY, f64::max);
+            match kind.as_str() {
+                "flooring" => {
+                    let Some((area, _)) = host.and_then(|h| rooms.get(&h)) else { continue };
+                    floor_n += 1;
+                    if (num("area_sf").unwrap_or(0.0) - area).abs() > 0.005 * area + 0.1 {
+                        floor_bad += 1;
+                    }
+                }
+                "base" => {
+                    let Some((_, per)) = host.and_then(|h| rooms.get(&h)) else { continue };
+                    base_n += 1;
+                    if (num("length_ft").unwrap_or(0.0) + num("doors_less_ft").unwrap_or(0.0) - per).abs() > 0.05 {
+                        base_bad += 1;
+                    }
+                }
+                "paint" if ps.get("face").is_some_and(|f| f.text() == "ceiling") => {
+                    let Some(z) = host.and_then(|h| ceil_z.get(&h)) else { continue };
+                    cp_n += 1;
+                    if (top - z).abs() > 0.25 * inch {
+                        cp_off += 1;
+                    }
+                }
+                "paint" => {
+                    // A face the layout painted to the ceiling over it all along (not partly to the
+                    // wall's top), checked 1" into the room it faces from its wall's middle.
+                    if ps.get("top_by").map(|p| p.text()).as_deref() != Some("the ceiling over the face") {
+                        continue;
+                    }
+                    let Some(b) = roomfit::mesh_box(m) else { continue };
+                    let Some(wc) = host.and_then(|h| d.model.get(h)).and_then(|w| mesh_of(w)).and_then(roomfit::mesh_box).map(|w| w.center()) else {
+                        continue;
+                    };
+                    let pc = b.center();
+                    let thin_x = b.max.x - b.min.x < b.max.y - b.min.y;
+                    let dir = if thin_x { Vec2::new((pc.x - wc.x).signum(), 0.0) } else { Vec2::new(0.0, (pc.y - wc.y).signum()) };
+                    let level = super::super::super::bspec::made_level(e).unwrap_or_default();
+                    let Some(c) = ctx.ceiling_el_at(&level, pc + dir * inch) else { continue };
+                    wp_n += 1;
+                    if top > c.z + 0.25 * inch {
+                        wp_over += 1;
+                        if std::env::var("Q6816_SHOW").is_ok() && wp_over <= 8 {
+                            eprintln!(
+                                "OVER paint room {:?} by {:.2} in over ceiling {}",
+                                ps.get("room").map(|p| p.text()),
+                                (top - c.z) / inch,
+                                c.handle.hex()
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ceil_paint_all = d
+            .model
+            .iter()
+            .filter(|e| is_trade_piece(e) && trade_of(e).as_deref() == Some("finishes"))
+            .filter(|e| {
+                let ps = props::read(&e.common.xdata);
+                ps.get("face").is_some_and(|f| f.text() == "ceiling")
+            })
+            .count();
+        let painted: HashSet<String> = d
+            .model
+            .iter()
+            .filter(|e| is_trade_piece(e) && trade_of(e).as_deref() == Some("finishes"))
+            .filter_map(|e| {
+                let ps = props::read(&e.common.xdata);
+                ps.get("face").filter(|f| f.text() == "ceiling").and(ps.get("host")).map(|h| h.text())
+            })
+            .collect();
+        let unpainted: Vec<String> = ctx
+            .ceilings
+            .iter()
+            .filter(|c| !c.soffit && !painted.contains(&c.handle.hex()))
+            .take(12)
+            .map(|c| {
+                let a: f64 = c.outlines.iter().map(|o| cadaddy_geom::shoelace(o).abs()).sum::<f64>() / (upf * upf);
+                let e = d.model.get(c.handle);
+                format!(
+                    "{} {:.1}sf room:{:?} fb:{:?}",
+                    c.handle.hex(),
+                    a,
+                    e.and_then(|e| super::super::super::bimlook::made_tag(e, "room").map(str::to_string)),
+                    e.map(|e| props::read(&e.common.xdata).get("outline_by").is_some())
+                )
+            })
+            .collect();
+        json!({
+            "perimeter_on_walls_median": (walled_median * 1000.0).round() / 1000.0, "rooms_under_80pct_on_walls": walled_under_80,
+            "ceiling_paint_all": ceil_paint_all, "ceilings": ctx.ceilings.len(), "unpainted_ceilings": unpainted,
+            "rooms": n_rooms, "rooms_off_half_in": off_half, "rooms_off_6_in": off_six,
+            "flooring": floor_n, "flooring_not_room_area": floor_bad, "base": base_n, "base_not_perimeter": base_bad,
+            "wall_paint_to_its_ceiling": wp_n, "wall_paint_over_its_ceiling": wp_over, "ceiling_paint": cp_n, "ceiling_paint_off_board": cp_off,
+        })
+    }
+
+    /// The hotel probe: `Q6816_CDY=<built .cdy>` (`Q6816_OFF=1`: the model as before the fix;
+    /// `Q6816_BUILD=1`: built again first): the census as opened (and built), then every 4th
+    /// straight wall thickened 1" about its middle and every 4th ceiling lowered 0.72", one
+    /// command each, and the census again.
+    #[test]
+    #[ignore]
+    fn probe_built_model() {
+        let Ok(path) = std::env::var("Q6816_CDY") else { return };
+        roomfit::OFF.with(|c| c.set(std::env::var("Q6816_OFF").is_ok()));
+        crate::cmd::file::set_io(crate::cmd::file::IoHooks {
+            read: |b, n| cadaddy_io::read(b, n).map_err(|e| e.to_string()),
+            write: |d, n| cadaddy_io::write(d, n).map_err(|e| e.to_string()),
+            plot: None,
+            read_pdf: None,
+            read_dwf: None,
+            write_dwfx: None,
+        });
+        let mut s = Session::new();
+        let t = web_time::Instant::now();
+        let o = s.execute("open", &json!({"path": path}));
+        eprintln!(
+            "open {:.1} s: {}",
+            t.elapsed().as_secs_f64(),
+            o.map(|v| v.to_string().chars().take(200).collect::<String>()).unwrap_or_else(|e| e.to_string())
+        );
+        eprintln!("as opened: {}", census(s.doc().unwrap_or(&Drawing::default())));
+        if std::env::var("Q6816_BUILD").is_ok() {
+            let t = web_time::Instant::now();
+            let r = s.execute("model.build", &json!({"force": true}));
+            eprintln!(
+                "model.build {:.1} s: {}",
+                t.elapsed().as_secs_f64(),
+                r.map(|v| v.get("notes").map(|n| n.to_string()).unwrap_or_default().chars().take(400).collect::<String>())
+                    .unwrap_or_else(|e| e.to_string())
+            );
+            eprintln!("as built: {}", census(s.doc().unwrap_or(&Drawing::default())));
+        }
+        let d = s.doc().cloned().unwrap_or_default();
+        let inch = spec_of(&d).map_or(1.0, |sp| upf_of(&sp) / 12.0);
+        // Straight walls along x or y: thickened 1" about their middle across their length.
+        let mut walls: Vec<(Handle, &str, f64, Bounds2)> = Vec::new();
+        for e in d.model.iter().filter(|e| super::super::super::wallgen::made_as(e).as_deref() == Some("wall")) {
+            let Some(b) = mesh_of(e).and_then(roomfit::mesh_box) else { continue };
+            let (w, h) = (b.max.x - b.min.x, b.max.y - b.min.y);
+            if w > 4.0 * h && h > 2.0 * inch && h < 14.0 * inch {
+                walls.push((e.handle, "y", h, b));
+            } else if h > 4.0 * w && w > 2.0 * inch && w < 14.0 * inch {
+                walls.push((e.handle, "x", w, b));
+            }
+        }
+        let mut ms = Vec::new();
+        let n_edit: usize = std::env::var("Q6816_EDITS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        for (h, axis, t, b) in walls.iter().step_by(4).take(n_edit) {
+            let c = b.center();
+            let t0 = web_time::Instant::now();
+            if s.execute("3dscale", &json!({"handles": [h.hex()], "base": [c.x, c.y, 0.0], "factor": (t + inch) / t, "axis": axis})).is_ok() {
+                ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        let ceilings: Vec<Handle> = d
+            .model
+            .iter()
+            .filter(|e| super::super::super::wallgen::made_as(e).as_deref() == Some("ceiling"))
+            .map(|e| e.handle)
+            .step_by(4)
+            .take(n_edit / 2)
+            .collect();
+        for h in &ceilings {
+            let t0 = web_time::Instant::now();
+            if s.execute("3dmove", &json!({"handles": [h.hex()], "delta": [0.0, 0.0, -0.72 * inch]})).is_ok() {
+                ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        let n = ms.len();
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "edits {n} ({} walls, {} ceilings), ms per edit median {:?} max {:?}",
+            walls.iter().step_by(4).take(120).count(),
+            ceilings.len(),
+            ms.get(n / 2),
+            ms.last()
+        );
+        eprintln!("after edits: {}", census(s.doc().unwrap_or(&Drawing::default())));
+    }
 }

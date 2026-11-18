@@ -41,6 +41,11 @@ const CORNER_SIN: f64 = 0.1;
 /// The least run (inches) of an edge on one face position that keeps its own place; shorter runs
 /// go with the run beside them.
 const LEAST_RUN_IN: f64 = 3.0;
+/// Along one edge, a stretch on a face more than this (inches) from the edge's main face is no
+/// wall of the room's: the edge crosses an opening there and the face is another's (an alcove's
+/// back, the next wall over). The main face: the nearest covering a quarter of the edge.
+const MAX_STEP_IN: f64 = 3.0;
+const MAIN_SHARE: f64 = 0.25;
 /// Two face positions closer than this (inches) along one edge are one.
 const SAME_IN: f64 = 1.0 / 32.0;
 /// A fitted outline's area against the old one's: outside these, the fit is refused.
@@ -358,11 +363,25 @@ fn stretches(offs: &[Option<f64>], inch: f64, len: f64) -> Vec<(f64, f64, f64)> 
             t.2.extend(r.2);
         }
     }
+    // Each run's position, and the edge's main one; a run too far from it takes it.
+    let pos: Vec<(usize, usize, f64)> = runs
+        .into_iter()
+        .map(|(a, b, mut vs)| {
+            vs.sort_by(f64::total_cmp);
+            (a, b, vs.get(vs.len() / 2).copied().unwrap_or(0.0))
+        })
+        .collect();
+    let main = pos
+        .iter()
+        .filter(|(a, b, _)| (b - a) as f64 >= MAIN_SHARE * n as f64)
+        .map(|r| r.2)
+        .min_by(|x, y| x.abs().total_cmp(&y.abs()))
+        .or_else(|| pos.iter().max_by_key(|(a, b, _)| b - a).map(|r| r.2))
+        .unwrap_or(0.0);
     // Neighbouring runs on one position are one.
     let mut out: Vec<(usize, usize, f64)> = Vec::new();
-    for (a, b, mut vs) in runs {
-        vs.sort_by(f64::total_cmp);
-        let v = vs.get(vs.len() / 2).copied().unwrap_or(0.0);
+    for (a, b, v) in pos {
+        let v = if (v - main).abs() > MAX_STEP_IN * inch { main } else { v };
         match out.last_mut() {
             Some(l) if (l.2 - v).abs() <= same => l.1 = b,
             _ => out.push((a, b, v)),
@@ -399,10 +418,20 @@ fn self_crossing(ring: &[Vec2]) -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Off (a probe's "before"): no outline is fitted, nothing follows.
+    pub(crate) static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `outline` fitted to `faces`: each edge onto the face along it on the room's side within
 /// `reach` (sheet units; `upf` per foot). None when nothing moves, or when the fit is no room
 /// (crosses itself, or its area is far from the old one's).
 pub(crate) fn fit(outline: &[Vec2], faces: &Faces, reach: f64, upf: f64) -> Option<Fit> {
+    #[cfg(test)]
+    if OFF.with(std::cell::Cell::get) {
+        return None;
+    }
     if faces.is_empty() || !(reach.is_finite() && reach > 0.0 && upf.is_finite() && upf > 0.0) {
         return None;
     }

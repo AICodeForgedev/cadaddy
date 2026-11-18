@@ -1811,7 +1811,7 @@ const MAX_ROOM_SF: f64 = 50_000.0;
 const MAX_RETRACE: usize = 5_000;
 
 /// How far (inches) a traced room's edge looks for the face of its wall as built.
-const FIT_REACH_IN: f64 = 6.0;
+const FIT_REACH_IN: f64 = 12.0;
 
 /// Fit each traced room to the room-side faces of the walls built round it
 /// ([`super::roomfit::fit`]); how many moved.
@@ -3495,7 +3495,7 @@ pub(crate) fn ear_clip(poly: &[Vec2]) -> Vec<[usize; 3]> {
 }
 
 /// A flat polygon at height `z`, facing down (a ceiling seen from the room).
-fn flat(poly: &[Vec2], z: f64) -> Option<Mesh> {
+pub(crate) fn flat(poly: &[Vec2], z: f64) -> Option<Mesh> {
     let tris = ear_clip(poly);
     if tris.is_empty() {
         return None;
