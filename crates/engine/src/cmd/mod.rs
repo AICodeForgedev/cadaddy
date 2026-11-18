@@ -230,6 +230,7 @@ pub mod printset;
 pub mod projrules;
 mod props;
 pub(crate) mod provenance;
+pub(crate) mod ptdesign;
 pub mod pulllist;
 pub(crate) mod reach;
 pub mod readers;
@@ -965,6 +966,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(exterior::specs());
         v.extend(stairs::specs());
         v.extend(hoistway::specs());
+        v.extend(ptdesign::specs());
         v.extend(autospec::specs());
         v.extend(verify::specs());
         v.extend(imagetrace::specs());

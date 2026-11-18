@@ -1124,7 +1124,8 @@ pub fn read_page(d: &Drawing, own: &str) -> PageRead {
     let enlarged_page = texts.iter().any(|t| t.value.to_ascii_uppercase().contains("ENLARGED"));
     // Grid lines are read for enlarged plans only (they register by them): on a whole set,
     // cropping every view of every plan costs more than the rest of the reading.
-    let view_of = |region: Option<[f64; 4]>, grids: bool| -> PageView {
+    // `exclude`: other views inside this one's block (their grid lines are theirs, at their scale).
+    let view_of = |region: Option<[f64; 4]>, grids: bool, exclude: &[[f64; 4]]| -> PageView {
         let mut pv = PageView { region, ..PageView::default() };
         if let Some(rg) = region {
             pv.mounting_ft = texts.iter().filter(|t| inside(&rg, [t.at.x, t.at.y])).filter_map(|t| mounting_height(&t.value)).take(16).collect();
@@ -1133,7 +1134,7 @@ pub fn read_page(d: &Drawing, own: &str) -> PageRead {
             // Grid bubbles stand outside the walls: look a little past the view for them.
             let m = 0.15 * (rg[2] - rg[0]).max(rg[3] - rg[1]);
             let wide = [rg[0] - m, rg[1] - m, rg[2] + m, rg[3] + m];
-            let sub = sheet_reader::crop(d, &|p: [f64; 2]| inside(&wide, p));
+            let sub = sheet_reader::crop(d, &|p: [f64; 2]| inside(&wide, p) && !exclude.iter().any(|x| inside(x, p)));
             let rec = sheet_reader::recognise_dxf(&sub);
             pv.grid_x = rec.grid_x.iter().map(|g| (g.label.clone(), g.at_in)).collect();
             pv.grid_y = rec.grid_y.iter().map(|g| (g.label.clone(), g.at_in)).collect();
@@ -1148,7 +1149,7 @@ pub fn read_page(d: &Drawing, own: &str) -> PageRead {
         // The view's number: its own bubble's (a print's lettering may come back in pieces).
         let mark = view_marks.iter().filter(|(_, c)| c[0] <= at[0] && dist(*c, at) < 12.0 * h).min_by(|a, b| dist(a.1, at).total_cmp(&dist(b.1, at)));
         let others: Vec<[f64; 2]> = spots.iter().copied().filter(|o| *o != at).collect();
-        let mut pv = view_of(view_block(&blocks, at, h, &others).or(region), enlarged_page);
+        let mut pv = view_of(view_block(&blocks, at, h, &others).or(region), enlarged_page, &[]);
         pv.number = mark.map(|m| m.0.clone()).or(number).unwrap_or_default();
         pv.title = title;
         pv.scale_text = scale_text;
@@ -1161,12 +1162,39 @@ pub fn read_page(d: &Drawing, own: &str) -> PageRead {
     // Lettering a title's size (a view's title this reader may not have taken as one).
     let lettering: Vec<[f64; 2]> = texts.iter().filter(|t| t.height >= 1.4 * median_h && t.rotation.sin().abs() < 0.05).map(text_middle).collect();
     if join_split_views(&mut regions, &marks_at, &blocks, &lettering) {
-        for (v, r) in out.views.iter_mut().zip(regions) {
+        for (v, r) in out.views.iter_mut().zip(regions.iter().copied()) {
             if r != v.region {
                 let (number, title, scale_text) = (std::mem::take(&mut v.number), std::mem::take(&mut v.title), v.scale_text.take());
-                *v = view_of(r, enlarged_page);
+                *v = view_of(r, enlarged_page, &[]);
                 (v.number, v.title, v.scale_text) = (number, title, scale_text);
             }
+        }
+    }
+    // Two views' titles that took one block (Q6700): the view with a block of its own over its
+    // title takes it, the other keeps the shared one, read without the first's linework.
+    let split = split_shared_views(&mut regions, &marks_at, &blocks);
+    if !split.is_empty() {
+        let all: Vec<Option<[f64; 4]>> = regions.clone();
+        for (i, (v, r)) in out.views.iter_mut().zip(regions).enumerate() {
+            let area = |b: &[f64; 4]| (b[2] - b[0]) * (b[3] - b[1]);
+            // The views inside this one's block, smaller than it: theirs, not its.
+            let exclude: Vec<[f64; 4]> = match r {
+                Some(own)
+                    if split.contains(&i)
+                        || all.iter().enumerate().any(|(k, o)| k != i && split.contains(&k) && o.is_some_and(|o| overlap_ratio(&o, &own) > 0.0)) =>
+                {
+                    all.iter()
+                        .enumerate()
+                        .filter(|(k, _)| *k != i)
+                        .filter_map(|(_, o)| *o)
+                        .filter(|o| area(o) < area(&own) && overlap_ratio(o, &own) > 0.0)
+                        .collect()
+                }
+                _ => continue,
+            };
+            let (number, title, scale_text) = (std::mem::take(&mut v.number), std::mem::take(&mut v.title), v.scale_text.take());
+            *v = view_of(r, enlarged_page, &exclude);
+            (v.number, v.title, v.scale_text) = (number, title, scale_text);
         }
     }
     if enlarged_page {
@@ -1181,7 +1209,7 @@ pub fn read_page(d: &Drawing, own: &str) -> PageRead {
         if let Some(r) = main {
             let mid = [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
             out.whole_free = !out.views.iter().filter_map(|v| v.region).any(|g| overlap_ratio(&g, &r) >= 0.3 || inside(&g, mid));
-            let mut w = view_of(Some(r), true);
+            let mut w = view_of(Some(r), true, &[]);
             // Under the plan: its number bubble (a bubble naming this sheet) and its title.
             let (bw, bh) = (r[2] - r[0], r[3] - r[1]);
             let under = |p: [f64; 2], rad: f64| {
@@ -1372,18 +1400,23 @@ fn view_block(blocks: &[([f64; 4], usize)], at: [f64; 2], h: f64, others: &[[f64
             .min_by(|a, b| (a.0[1] - at[1]).total_cmp(&(b.0[1] - at[1])))
             .copied()
     };
-    let (mut b, _) = match near {
+    let (b, _) = match near {
         Some(nb) if big(nb.1) => nb,
         _ => far().or(near)?,
     };
-    let pad = 2.0 * h;
+    Some(grow_by_small(blocks, b, 2.0 * h, &holds))
+}
+
+/// A view's block grown by the small blocks touching it (grid bubbles, tags just outside its
+/// lines), within `pad`; never by a block `skip` names.
+fn grow_by_small(blocks: &[([f64; 4], usize)], mut b: [f64; 4], pad: f64, skip: &dyn Fn(&[f64; 4]) -> bool) -> [f64; 4] {
     for _ in 0..4 {
         let mut grew = false;
         for (r, _) in blocks {
             let touches = r[0] <= b[2] + pad && r[2] >= b[0] - pad && r[1] <= b[3] + pad && r[3] >= b[1] - pad;
             let small = (r[2] - r[0]) * (r[3] - r[1]) < 0.1 * (b[2] - b[0]) * (b[3] - b[1]);
             let grows = r[0] < b[0] || r[1] < b[1] || r[2] > b[2] || r[3] > b[3];
-            if touches && small && grows && !holds(r) {
+            if touches && small && grows && !skip(r) {
                 b = [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])];
                 grew = true;
             }
@@ -1392,7 +1425,42 @@ fn view_block(blocks: &[([f64; 4], usize)], at: [f64; 2], h: f64, others: &[[f64
             break;
         }
     }
-    Some(b)
+    b
+}
+
+/// Views whose titles took the same block of linework (Q6700: a break line drawn from one view on
+/// under the other joins them into one block): a title with a big block of its own standing right
+/// over it (spanning its start, holding no other view's title) takes that block, grown by the
+/// small blocks touching it; the shared block stays with the others. `titles`: each view's title
+/// spot and lettering height. Returns the views given a block of their own.
+fn split_shared_views(regions: &mut [Option<[f64; 4]>], titles: &[([f64; 2], f64)], blocks: &[([f64; 4], usize)]) -> Vec<usize> {
+    let most = blocks.iter().map(|(_, n)| *n).max().unwrap_or(0);
+    let mut split = Vec::new();
+    for i in 0..regions.len().min(titles.len()) {
+        let (Some(Some(shared)), Some(&(at, h))) = (regions.get(i).copied(), titles.get(i)) else { continue };
+        let sharing = regions.iter().enumerate().any(|(k, o)| k != i && !split.contains(&k) && o.is_some_and(|o| overlap_ratio(&o, &shared) >= 0.95));
+        if !sharing {
+            continue;
+        }
+        let others_in = |r: &[f64; 4]| titles.iter().enumerate().any(|(k, (o, _))| k != i && inside(r, *o));
+        let own = blocks
+            .iter()
+            .filter(|(r, n)| {
+                let drawn = r[3] - r[1] > 8.0 * h && r[2] - r[0] > 8.0 * h;
+                let over = r[1] >= at[1] - h && r[1] - at[1] <= 12.0 * h && r[0] <= at[0] + 4.0 * h && at[0] <= r[2];
+                drawn && over && n.saturating_mul(10) >= most && overlap_ratio(r, &shared) < 0.95 && !others_in(r)
+            })
+            .min_by(|a, b| (a.0[1] - at[1]).total_cmp(&(b.0[1] - at[1])))
+            .map(|(r, _)| *r);
+        let Some(own) = own else { continue };
+        let grown = grow_by_small(blocks, own, 2.0 * h, &|r| overlap_ratio(r, &shared) >= 0.95 || others_in(r));
+        let mine = if others_in(&grown) { own } else { grown };
+        if let Some(slot) = regions.get_mut(i) {
+            *slot = Some(mine);
+            split.push(i);
+        }
+    }
+    split
 }
 
 /// Views split in blocks: a plan a corridor, a break line or a white strip cuts in two is
@@ -1769,8 +1837,13 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
         // same ones (any discipline's plan: the architectural background carries them).
         // A sheet number printed in a bubble is a link, not a tag.
         let not_sheet = |t: &&(String, [f64; 2])| !numbers.contains(&norm_sheet(&t.0));
-        let view_tags: Vec<(String, [f64; 2])> =
-            e.view.region.map(|rg| e.page.read.tags.iter().filter(|(_, p)| inside(&rg, *p)).filter(not_sheet).cloned().collect()).unwrap_or_default();
+        // (A smaller view inside its block prints its own, at its own scale: Q6700.)
+        let in_inner = |p: [f64; 2]| entry.inner.iter().any(|r| inside(r, p));
+        let view_tags: Vec<(String, [f64; 2])> = e
+            .view
+            .region
+            .map(|rg| e.page.read.tags.iter().filter(|(_, p)| inside(&rg, *p) && !in_inner(*p)).filter(not_sheet).cloned().collect())
+            .unwrap_or_default();
         let tag_tol = e.view.region.map_or(0.0, |rg| 0.03 * (rg[2] - rg[0]).hypot(rg[3] - rg[1]));
         let by_tags = |h: &LinkPage| -> Option<tagid::TagFit> {
             if view_tags.len() < 3 || h.read.tags.len() < 3 {
@@ -1825,8 +1898,11 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
         // The view's linework, laid on a plan's: one to one (both sheets read at their scale
         // notes) or the printed scales' ratio; inside the callout's box, or by the callout, when
         // the plan has one.
-        let view_lines: Vec<AxisSeg> =
-            e.view.region.map(|rg| e.page.read.lines.iter().filter(|l| inside(&rg, l.mid())).copied().collect()).unwrap_or_default();
+        let view_lines: Vec<AxisSeg> = e
+            .view
+            .region
+            .map(|rg| e.page.read.lines.iter().filter(|l| inside(&rg, l.mid()) && !in_inner(l.mid())).copied().collect())
+            .unwrap_or_default();
         let by_lines = |h: &LinkPage| -> Option<LineFit> {
             let rg = e.view.region?;
             let tol = 0.004 * (rg[2] - rg[0]).hypot(rg[3] - rg[1]);
@@ -1991,6 +2067,20 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
         out.enlarged.push(entry);
     }
     out.enlarged_registered = out.enlarged.iter().filter(|e| e.registered).count();
+    // An enlarged plan that names no level and registered nowhere, on a sheet that names none: the
+    // level its sheet's other views registered onto, when they agree (Q6700: an enlarged plan
+    // titled by its area alone is of the floor its sheet's views show). Its devices go onto that
+    // level's plans by the sheet's own fits. A view not titled as an enlarged plan (a typical
+    // unit's plan, of every floor of its type) takes none.
+    let mut sheet_level: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for e in out.enlarged.iter().filter(|e| e.registered && !e.level.is_empty()) {
+        sheet_level.entry(norm_sheet(&e.sheet)).or_default().insert(e.level.clone());
+    }
+    for e in out.enlarged.iter_mut().filter(|e| !e.registered && e.level.is_empty() && e.title.to_ascii_uppercase().contains("ENLARGED")) {
+        if let Some(l) = sheet_level.get(&norm_sheet(&e.sheet)).filter(|l| l.len() == 1).and_then(|l| l.first()) {
+            e.level.clone_from(l);
+        }
+    }
 
     // Per level: the overall plans' devices outside the boundaries, plus the enlarged plans'.
     let mut levels: BTreeMap<String, LevelLinks> = BTreeMap::new();

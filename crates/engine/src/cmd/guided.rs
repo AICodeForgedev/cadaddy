@@ -4084,6 +4084,12 @@ fn device_census(
     let mut c = DeviceCensus::default();
     let Ok(d) = s.doc() else { return c };
     let Some(store) = d.space(&s.space()) else { return c };
+    // A sheet of no level is no floor's, but an enlarged view on it the sheet map gave a level is
+    // that floor's (Q6700).
+    let enlarged_levels = EnlargedLevels::of(job);
+    let building_at = |sheet: &str, at: [f64; 2]| {
+        job.level_at(at).is_none_or(|r| super::printmep::building_level(&r.level)) || enlarged_levels.at(sheet, at).is_some()
+    };
     // Group objects by the sheet whose import made them; anything else is one more group.
     let mut spans = job.sheet_spans.clone();
     spans.sort_by_key(|sp| sp.lo);
@@ -4682,7 +4688,7 @@ fn device_census(
             } else {
                 None
             };
-            if let Some(t) = marked.filter(|_| job.level_at([at.x, at.y]).is_none_or(|r| super::printmep::building_level(&r.level))) {
+            if let Some(t) = marked.filter(|_| building_at(&sheet, [at.x, at.y])) {
                 let (lum, source) = luminaire_of(&t);
                 // A junction box lettered at the symbol (`J` in its circle): the luminaire's
                 // connection, the luminaire built into casework or millwork.
@@ -4718,7 +4724,7 @@ fn device_census(
                 c.circuit += 1;
                 // On an electrical plan a symbol only its circuit labels is a receptacle on that
                 // circuit (a GFCI one when GFCI is printed by it): receptacles carry no type mark.
-                let building = job.level_at([at.x, at.y]).is_none_or(|r| super::printmep::building_level(&r.level));
+                let building = building_at(&sheet, [at.x, at.y]);
                 // A bubble the import made a symbol of: the sheet it points at is the symbol's tag.
                 // (A "bubble" whose number is a device's type mark, `E` over `A-1`, is that
                 // device's mark over its circuit.)
@@ -4897,7 +4903,7 @@ fn device_census(
                 match verdict {
                     // A sheet of no level (uncertain, not answered) or on the site datum is a
                     // reference sheet: nothing on it is a model element.
-                    TagVerdict::Device(t) if job.level_at([at.x, at.y]).is_some_and(|r| !super::printmep::building_level(&r.level)) => {
+                    TagVerdict::Device(t) if !building_at(&sheet, [at.x, at.y]) => {
                         *c.not_device.entry("on a sheet of no building level").or_default() += 1;
                         let k = kind_of_tag(&t);
                         let k = if k.is_empty() { super::readers::device_kind(&t).to_string() } else { k };
@@ -5693,6 +5699,75 @@ fn enlarged_fits(job: &GuidedJob) -> Vec<EnlargedFit> {
 
 /// Registered enlarged views the placer takes at most.
 const MAX_ENLARGED_FITS: usize = 500;
+
+/// The enlarged views of a part of a floor the sheet map gave a level (Q6700): the level whose
+/// floor plan a view registered onto, else the one it gave a view that registered nowhere (its
+/// title's, or the level its sheet's other views registered onto). Not a typical room's view (its
+/// devices are stamped into the rooms of its type).
+struct EnlargedLevels {
+    /// (sheet, reach, the smaller views inside it, level): the registered views first.
+    views: Vec<(String, [f64; 4], Vec<[f64; 4]>, String)>,
+}
+
+impl EnlargedLevels {
+    fn of(job: &GuidedJob) -> Self {
+        let Some(enlarged) = job.links.as_ref().and_then(|l| l.get("enlarged")).and_then(Value::as_array) else {
+            return Self { views: Vec::new() };
+        };
+        let rooms = job_rooms(job);
+        let (types, vocabulary) = room_types(&rooms);
+        let rect = |v: &Value| -> Option<[f64; 4]> {
+            let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
+            <[f64; 4]>::try_from(a).ok().filter(|r| r.iter().all(|x| x.is_finite()))
+        };
+        let mut listed: Vec<&Value> = enlarged.iter().collect();
+        listed.sort_by_key(|e| e.get("registered").and_then(Value::as_bool) != Some(true));
+        let views = listed
+            .into_iter()
+            .filter(|e| !room_view(e.get("title").and_then(Value::as_str).unwrap_or(""), &types, &vocabulary))
+            .filter_map(|e| {
+                let level = e.get("level").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty())?.to_string();
+                let sheet = cadaddy_mepfix::printlinks::norm_sheet(e.get("on_sheet").and_then(Value::as_str)?);
+                let inner = e.get("inner").and_then(Value::as_array).map(|v| v.iter().filter_map(rect).collect()).unwrap_or_default();
+                Some((sheet, rect(e.get("reach")?)?, inner, level))
+            })
+            .take(MAX_ENLARGED_FITS)
+            .collect();
+        Self { views }
+    }
+
+    /// The level of the view holding a point of a sheet (its number, `E-9/2` read as `E-9`).
+    fn at(&self, sheet: &str, at: [f64; 2]) -> Option<&str> {
+        if self.views.is_empty() {
+            return None;
+        }
+        let inside = |r: &[f64; 4], p: [f64; 2]| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3];
+        let sheet = cadaddy_mepfix::printlinks::norm_sheet(sheet.split('/').next().unwrap_or(sheet));
+        self.views
+            .iter()
+            .find(|(s, reach, inner, _)| *s == sheet && inside(reach, at) && !inner.iter().any(|r| inside(r, at)))
+            .map(|(_, _, _, level)| level.as_str())
+    }
+}
+
+/// Devices read off a sheet that names no level (an enlarged plan titled by its area alone:
+/// `ENLARGED CORE POWER PLAN`) take the level of the enlarged view holding them
+/// ([`EnlargedLevels`], Q6700). The placer puts each device onto its level's plan, so one of no
+/// level is placed nowhere. How many took a level.
+fn levels_from_enlarged(job: &GuidedJob, devices: &mut [super::readers::ReadDevice]) -> usize {
+    if !devices.iter().any(|dv| dv.level.trim().is_empty()) {
+        return 0;
+    }
+    let views = EnlargedLevels::of(job);
+    let mut n = 0usize;
+    for dv in devices.iter_mut().filter(|dv| dv.level.trim().is_empty()) {
+        if let Some(level) = views.at(&dv.sheet, dv.at) {
+            dv.level = level.to_string();
+            n += 1;
+        }
+    }
+    n
+}
 
 /// The enlarged sheets are the authority inside their boundaries (one count per device): each
 /// registered enlarged plan's devices are moved to where they sit on its overall plan (and take
@@ -7278,6 +7353,10 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // The sheet map: what the sheets' callouts point at, where the enlarged plans sit. Its bubbles
     // are no devices (a bubble's sheet reference reads like a circuit).
     let links = job_links(s, job);
+    // The census reads which enlarged views have a level off the job's sheet map (Q6700).
+    if let Some(l) = &links {
+        job.links = Some(super::printset::links_summary(l));
+    }
     let bubbles: Vec<([f64; 2], f64, String, String)> =
         links.iter().flat_map(|l| l.callouts.iter()).map(|c| (c.at, c.radius, c.detail.clone(), c.target_sheet.clone())).collect();
     let mut census = device_census(s, job, &bubbles, &[]);
@@ -9671,6 +9750,14 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         });
         job.devices.extend(found.added);
     }
+    // An enlarged plan's sheet that names no level: its devices are on the level its view
+    // registered onto (Q6700).
+    let mut devices_now = std::mem::take(&mut job.devices);
+    let leveled = levels_from_enlarged(job, &mut devices_now);
+    job.devices = devices_now;
+    if leveled > 0 {
+        progress_line(&format!("  devices on enlarged views of no level, given the level their view registered onto: {leveled}"));
+    }
     let mut all_devices = job.devices.clone();
     // Where each plumbing fixture went: onto the fixture the architectural plan draws, or left at
     // its tag (recorded on the model's fixtures once they are in it).
@@ -10950,7 +11037,14 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // The opening headers the structural sheets give (Q6741): the header schedule's column per
     // stud wall and the typical opening details naming a header for a kind of room. Read every
     // run (a resumed job's spec may predate the reader).
-    header_documents_step(s, job)?;
+    let structural_texts = header_documents_step(s, job)?;
+    // The shear walls (Q6790): the shear wall and anchor schedules, the wall sheathing note and the
+    // framing plans' shear wall and hold-down tags put onto their levels' plans.
+    shear_documents_step(s, job, placer.as_deref(), structural_texts)?;
+    // The layer values the legends and typical details state (Q6780): an R-value legend, the
+    // board behind a tub or shower, the blocking's mineral wool, the floor/ceiling rating. Read
+    // every run, before the build lays the trades' pieces out.
+    layer_documents_step(s, job)?;
     // Whose work each element is (Q6167): the notes, specifications and submittals read for who
     // furnishes and installs what another trade may own, the fire alarm devices given their kinds
     // by the legends. Before the build: its pieces leave out a box that isn't ours.
@@ -11019,6 +11113,28 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             )),
             Ok(r) => progress_line(&format!("  elevator submittals: no hoistway size, pit or overhead read ({:?})", r["files"])),
             Err(e) => progress_line(&format!("  elevator submittals not read: {e}")),
+        }
+    }
+    // The delegated slab and foundation design among the submittals (Q6791): the PT tendon
+    // layouts, the forming plan's ribs and footings, which the build lays the slab out by instead
+    // of the default slab rule.
+    if !job.submittals.is_empty() {
+        let t = web_time::Instant::now();
+        match s.execute("foundation.read", &json!({"files": job.submittals})) {
+            Ok(r) if r["applied"].as_bool() == Some(true) => progress_line(&format!(
+                "  slab and foundation design read from the submittals in {:.1} s: {} page(s) {}; {} footing schedule row(s), slab {} in, ribs {:?} in",
+                t.elapsed().as_secs_f64(),
+                r["design_pages"].as_array().map_or(0, Vec::len),
+                r["design_pages"],
+                r["footing_types"].as_array().map_or(0, Vec::len),
+                r["slab_in"],
+                r["rib_in"]
+            )),
+            Ok(r) => progress_line(&format!(
+                "  slab and foundation design: no design page read ({} file(s) looked at): the slab is laid out by the default rule",
+                r["files"].as_array().map_or(0, Vec::len)
+            )),
+            Err(e) => progress_line(&format!("  slab and foundation design not read: {e}")),
         }
     }
     let mut result = s.execute("model.build", &json!({"budget_s": budget_s, "echo": false}))?;
@@ -32805,13 +32921,15 @@ fn mount_notes(job: &GuidedJob) -> Vec<cadaddy_walk3d::MountNote> {
 /// The structural sheets' header schedule and opening details (Q6741), read off the set's
 /// structural sheets that aren't plans (their typical details and schedules) and kept in the
 /// spec's trades (`trades.headers`) for the framing layout.
-fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
+/// The structural sheets' texts it read are handed on (the shear walls' schedules are on them too).
+fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)>> {
     let t = web_time::Instant::now();
     let r = super::tradeatoms::Rules::default();
     let mut docs = super::tradeatoms::headers::Docs::default();
     // The sections' typical framing details (Q6789), off the same sheets.
     let mut sections = super::tradeatoms::sections::Docs::default();
     let mut read = 0usize;
+    let mut pages = Vec::new();
     for disc in cadaddy_mepfix::wordrules::words("sheets.header_disciplines") {
         for (number, d) in non_plan_pages(job, disc) {
             read += 1;
@@ -32821,9 +32939,10 @@ fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
             }
             docs.details.extend(super::tradeatoms::headers::read_details(&texts, &number, &r, &guest_room_name));
             sections.details.extend(super::tradeatoms::sections::read_details(&texts, &number, &r));
+            pages.push((number, texts));
         }
     }
-    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(pages) };
     let rows: usize = docs.schedule.iter().flat_map(|x| &x.columns).map(|c| c.rows.len()).sum();
     progress_line(&format!(
         "  opening headers from the structural sheets ({read} read): {}; {} detail(s) naming a header{} ({:.1} s)",
@@ -32898,6 +33017,176 @@ fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
     ));
     docs.store(&mut sp);
     sections.store(&mut sp);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(pages)
+}
+
+/// The shear walls the structural sheets give (Q6790): the shear wall schedule, the anchor
+/// schedule and the wall sheathing note off the structural sheets (`pages`: those that aren't
+/// plans, as read for the headers; the plans' own texts too), and each framing plan's shear wall
+/// and hold-down tags (texts that are the schedules' marks) put onto its levels' plans by `place`;
+/// kept in the spec (`trades.shear`) for the framing layout.
+/// Most structural plan views the shear walls' step reads.
+const MAX_STRUCTURAL_PLANS: usize = 40;
+
+fn shear_documents_step(
+    s: &mut Session,
+    job: &GuidedJob,
+    place: Option<&dyn Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>>,
+    mut pages: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)>,
+) -> Result<()> {
+    use super::tradeatoms::shear;
+    let t = web_time::Instant::now();
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    let r = super::tradeatoms::Rules::default();
+    let discs = cadaddy_mepfix::wordrules::words("sheets.header_disciplines");
+    let refs: Vec<super::printmep::SheetRef> =
+        job_sheet_refs(job).into_iter().filter(|x| discs.iter().any(|d| d.eq_ignore_ascii_case(&x.discipline)) && x.is_plan()).collect();
+    // Each structural plan's texts (its whole sheet: a schedule beside its plan view), read once
+    // per sheet for all its views.
+    let mut plans: Vec<(super::printmep::SheetRef, usize)> = Vec::new();
+    let mut sheet_texts: Vec<Vec<cadaddy_mepfix::sheet_facts::TextItem>> = Vec::new();
+    {
+        let d = s.doc()?;
+        let mut seen: Vec<(String, [i64; 4])> = Vec::new();
+        for x in refs.into_iter().take(MAX_STRUCTURAL_PLANS) {
+            let key = (x.number.clone(), x.rect.map(|v| v.round() as i64));
+            let i = match seen.iter().position(|k| *k == key) {
+                Some(i) => i,
+                None => {
+                    let whole = super::printmep::SheetRef { view: None, ..x.clone() };
+                    let sub = super::printmep::sheet_drawing(d, &whole);
+                    // A tag the import made a symbol's attribute (a mark printed again and again)
+                    // is read with the sheet's own lettering.
+                    let mut texts = cadaddy_mepfix::sheet_facts::texts_with_tags(&sub);
+                    texts.extend(block_texts(&sub));
+                    pages.push((x.number.clone(), texts.clone()));
+                    seen.push(key);
+                    sheet_texts.push(texts);
+                    sheet_texts.len() - 1
+                }
+            };
+            plans.push((x, i));
+        }
+    }
+    let (mut docs, boxes) = shear::read_sheets(&pages, &r);
+    let (mut unplaced, mut off_plan) = (0usize, 0usize);
+    // What each structural plan gave (for the job's log).
+    let mut read_on: Vec<String> = Vec::new();
+    if docs.schedule.is_some() || !docs.anchors.is_empty() {
+        // Each sheet once, its marks put on every building level its views are of (a view the
+        // set misreads, such as a part of the plan taken for an enlarged view of no level, still
+        // lies on the sheet's plan: the placer says where).
+        for (i, texts) in sheet_texts.iter().enumerate() {
+            let views: Vec<&super::printmep::SheetRef> = plans.iter().filter(|p| p.1 == i).map(|p| &p.0).collect();
+            let Some(first) = views.first() else { continue };
+            let mut codes: Vec<String> = Vec::new();
+            for x in views.iter().filter(|x| x.builds()) {
+                for l in std::iter::once(&x.level).chain(&x.levels) {
+                    if super::printmep::building_level(l) && !codes.iter().any(|c| c.eq_ignore_ascii_case(l)) {
+                        codes.push(l.clone());
+                    }
+                }
+            }
+            if codes.is_empty() {
+                read_on.push(format!("{} {} (level {:?}: not a building level's plan)", first.number, first.kind, first.level));
+                continue;
+            }
+            let (mut found, mut in_view, mut put) = (0usize, 0usize, 0usize);
+            let mine: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)> = boxes.iter().filter(|b| b.0 == first.number).map(|b| (b.1, b.2)).collect();
+            let rects: Vec<[f64; 4]> = views.iter().map(|x| x.view.unwrap_or(x.rect)).collect();
+            let inside = |p: cadaddy_geom::Vec2| {
+                rects.iter().any(|[x0, y0, x1, y1]| p.x >= x0.min(*x1) && p.x <= x0.max(*x1) && p.y >= y0.min(*y1) && p.y <= y0.max(*y1))
+            };
+            for (mark, holdown, at) in shear::plan_marks(texts, &docs, &mine) {
+                found += 1;
+                if !inside(at) {
+                    continue;
+                }
+                in_view += 1;
+                for code in &codes {
+                    let level = super::printmep::level_name(code);
+                    let Some(sim) = place.and_then(|p| p([at.x, at.y], &level)) else {
+                        unplaced += 1;
+                        continue;
+                    };
+                    let on = sim.apply([at.x, at.y]);
+                    let by_region = sp.levels.iter().find(|l| {
+                        l.region
+                            .is_some_and(|g| on[0] >= g[0].min(g[2]) && on[0] <= g[0].max(g[2]) && on[1] >= g[1].min(g[3]) && on[1] <= g[1].max(g[3]))
+                    });
+                    let Some(lv) = by_region.or_else(|| sp.levels.iter().find(|l| same_level_name(&l.name, &level))) else {
+                        off_plan += 1;
+                        continue;
+                    };
+                    let tag = shear::Tag { level: lv.name.clone(), mark: mark.clone(), at: on, sheet: first.number.clone() };
+                    let list = if holdown { &mut docs.holdowns } else { &mut docs.tags };
+                    if !list.iter().any(|o| o.level == tag.level && o.mark == tag.mark && (o.at[0] - on[0]).hypot(o.at[1] - on[1]) < 1.0) {
+                        list.push(tag);
+                        put += 1;
+                    }
+                }
+            }
+            read_on.push(format!("{} {} on {}: {found} marks, {in_view} in its views, {put} placed", first.number, first.kind, codes.join("/")));
+        }
+    }
+    let per_level = |list: &[shear::Tag]| -> String {
+        let mut m: BTreeMap<&str, usize> = BTreeMap::new();
+        for x in list {
+            *m.entry(x.level.as_str()).or_default() += 1;
+        }
+        if m.is_empty() { "none".to_string() } else { m.iter().map(|(l, n)| format!("{l} {n}")).collect::<Vec<_>>().join(", ") }
+    };
+    progress_line(&format!(
+        "  shear walls from the structural sheets ({} read): {}; anchors {}; wall sheathing note {}; shear wall tags placed {}; hold-down tags placed {}{}{} ({:.1} s)",
+        pages.len(),
+        docs.schedule.as_ref().map_or_else(|| "no shear wall schedule".to_string(), |x| format!("{} ({} rows)", x.source, x.rows.len())),
+        if docs.anchors.is_empty() { "none".to_string() } else { format!("{} ({} marks)", docs.anchor_source, docs.anchors.len()) },
+        docs.panel.as_ref().map_or_else(|| "none".to_string(), |p| format!("{}\" ({})", p.0, p.1)),
+        per_level(&docs.tags),
+        per_level(&docs.holdowns),
+        if unplaced + off_plan > 0 {
+            format!("; {unplaced} not put onto a level's plan (no registration), {off_plan} off every level's plan")
+        } else {
+            String::new()
+        },
+        if read_on.is_empty() { String::new() } else { format!(" [{}]", read_on.join("; ")) },
+        t.elapsed().as_secs_f64()
+    ));
+    docs.store(&mut sp);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(())
+}
+
+/// The layer values the set's legends and typical details state (Q6780), read off the sections,
+/// details, legends and schedules of the disciplines the rules name and kept in the spec's trades
+/// (`trades.layer_docs`) for the trades' layout.
+fn layer_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
+    let t = web_time::Instant::now();
+    let r = super::tradeatoms::Rules::default();
+    let disciplines = r.words("layer_docs.disciplines");
+    let kinds: Vec<String> = r.words("layer_docs.sheet_kinds").iter().map(|k| k.to_ascii_lowercase()).collect();
+    let titles = r.words("layer_docs.title_words");
+    let cap = r.num("layer_docs.max_pages", 40.0).clamp(0.0, 200.0) as usize;
+    let rank = |_: &str, d: &str, kind: &str, title: &str| {
+        let up = title.to_ascii_uppercase();
+        (disciplines.iter().any(|x| x.eq_ignore_ascii_case(d))
+            && (kinds.iter().any(|k| kind.contains(k.as_str())) || titles.iter().any(|w| up.contains(w.as_str()))))
+        .then_some(0u8)
+    };
+    let mut docs = super::tradeatoms::details::LayerDocs::default();
+    let mut read = 0usize;
+    for (number, d) in sheet_pages_ranked(job, &rank, false, cap, &BTreeSet::new()) {
+        read += 1;
+        docs.extend(super::tradeatoms::details::read(&cadaddy_mepfix::sheet_facts::texts(&d), &number, &r));
+    }
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    progress_line(&format!(
+        "  layer values from the legends and typical details ({read} sheets read): {} ({:.1} s)",
+        docs.summary(),
+        t.elapsed().as_secs_f64()
+    ));
+    docs.store(&mut sp);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     Ok(())
 }
@@ -44187,6 +44476,58 @@ mod tests {
         assert_eq!(moved, 1);
         let at = |h: &str| census.placed.iter().find(|d| d.handle == h).map(|d| d.at);
         assert_eq!((at("A1"), at("B2")), (Some([10.0, 10.0]), Some([1010.0, 10.0])));
+    }
+
+    /// Q6700: the devices of an enlarged view on a sheet that names no level take the level its
+    /// view registered onto, or the level the sheet map gave a view that registered nowhere; a
+    /// smaller view's inside it (registered nowhere, no level), a device that has a level and one
+    /// of another sheet keep theirs.
+    #[test]
+    fn devices_of_an_enlarged_view_of_no_level_take_the_level_it_registered_onto() {
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let view = |detail: &str, registered: bool, reach: [f64; 4]| cadaddy_mepfix::printlinks::Enlarged {
+            sheet: "E-9".into(),
+            overall_sheet: "E-1".into(),
+            detail: detail.into(),
+            title: "ENLARGED CORE POWER PLAN".into(),
+            level: if registered { "1".into() } else { String::new() },
+            registered,
+            devices: 2,
+            fit: Some(cadaddy_mepfix::tagid::Sim { tx: 1000.0, ..cadaddy_mepfix::tagid::Sim::IDENTITY }),
+            reach: Some(reach),
+            inner: if registered { vec![[60.0, 60.0, 90.0, 90.0]] } else { Vec::new() },
+            ..Default::default()
+        };
+        // A view of another sheet that registered nowhere, its level its sheet's other views'.
+        let elsewhere = cadaddy_mepfix::printlinks::Enlarged {
+            sheet: "E-7".into(),
+            level: "1".into(),
+            reach: Some([0.0, 0.0, 50.0, 50.0]),
+            ..Default::default()
+        };
+        let links = cadaddy_mepfix::printlinks::SheetLinks {
+            enlarged: vec![view("1", true, [0.0, 0.0, 100.0, 100.0]), view("2", false, [60.0, 60.0, 90.0, 90.0]), elsewhere],
+            ..Default::default()
+        };
+        job.links = Some(super::super::printset::links_summary(&links));
+        let dev = |h: &str, sheet: &str, at: [f64; 2], level: &str| super::super::readers::ReadDevice {
+            tag: "A".into(),
+            at,
+            sheet: sheet.into(),
+            level: level.into(),
+            handle: h.into(),
+            ..Default::default()
+        };
+        let mut devices = vec![
+            dev("1", "E-9", [10.0, 10.0], ""),
+            dev("2", "E-9", [70.0, 70.0], ""),
+            dev("3", "E-9", [20.0, 20.0], "2"),
+            dev("4", "E-8", [10.0, 10.0], ""),
+            dev("5", "E-7", [10.0, 10.0], ""),
+        ];
+        assert_eq!(levels_from_enlarged(&job, &mut devices), 2);
+        let levels: Vec<&str> = devices.iter().map(|d| d.level.as_str()).collect();
+        assert_eq!(levels, ["1", "", "2", "", "1"]);
     }
 
     /// Q6615: an elevator pit plan's and a hoistway (shaft) plan's devices are marked for the
