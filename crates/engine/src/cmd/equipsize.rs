@@ -1483,6 +1483,23 @@ pub(crate) fn apply(eq: &mut [MepEquipment], got: &BTreeMap<String, Submitted>, 
     out
 }
 
+/// A unit's own trade: its kind's, else its pipe and duct systems'. The circuit that powers it (a
+/// conduit, cable or tray system, Q6751) doesn't make a heat pump electrical equipment.
+fn own_trade(sp: &BuildingSpec, e: &MepEquipment) -> &'static str {
+    use cadaddy_walk3d::MepKind;
+    let on: Vec<Option<&'static str>> = e
+        .systems
+        .iter()
+        .take(32)
+        .filter_map(|x| match sp.mep.systems.iter().find(|y| y.name == *x) {
+            Some(y) if matches!(y.kind, MepKind::Conduit | MepKind::Cable | MepKind::Tray) => None,
+            Some(y) => Some(super::elemtrade::of_system(super::mep::kind_str(y.kind), x)),
+            None => Some(None),
+        })
+        .collect();
+    super::elemtrade::of_equipment(&e.kind, e.properties.get("TRADE").map_or("", String::as_str), &on)
+}
+
 /// The job's step: the units sized by the job's submittals before they are built. A line for the
 /// job's progress, and the report.
 pub(crate) fn size_spec(sp: &mut BuildingSpec, submittals: &[String]) -> Option<(Applied, Reading)> {
@@ -1491,13 +1508,8 @@ pub(crate) fn size_spec(sp: &mut BuildingSpec, submittals: &[String]) -> Option<
     }
     let vocab = Vocab::load();
     // The mechanical and plumbing equipment (the gear takes its submittal's box in its own step).
-    let theirs: Vec<MepEquipment> = sp
-        .mep
-        .equipment
-        .iter()
-        .filter(|e| matches!(super::mep::equipment_trade(sp, e), super::elemtrade::MECHANICAL | super::elemtrade::PLUMBING))
-        .cloned()
-        .collect();
+    let theirs: Vec<MepEquipment> =
+        sp.mep.equipment.iter().filter(|e| matches!(own_trade(sp, e), super::elemtrade::MECHANICAL | super::elemtrade::PLUMBING)).cloned().collect();
     let units = units(&theirs, &vocab);
     let files = pdfs_under(submittals);
     let reading = read(&files, &units, &vocab);

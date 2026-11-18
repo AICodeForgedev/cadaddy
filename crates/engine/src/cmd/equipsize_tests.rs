@@ -159,7 +159,7 @@ fn a_box_takes_its_submittals_size_and_its_curb_and_keeps_the_schedules_beside_i
     let before = basis_counts(&eq);
     assert_eq!((before.get("rule"), before.get("schedule")), (Some(&1), Some(&1)));
     let mut got = BTreeMap::new();
-    got.insert("HP-9".to_string(), Submitted { size_in: Some([31.89, 37.24, 16.14]), curb: None, source: "submittal a.pdf p.2".into() , conn: None });
+    got.insert("HP-9".to_string(), Submitted { size_in: Some([31.89, 37.24, 16.14]), curb: None, source: "submittal a.pdf p.2".into(), conn: None });
     got.insert(
         "MAU-4".to_string(),
         Submitted {
@@ -329,7 +329,7 @@ fn a_size_far_off_the_box_is_another_products_and_not_taken() {
     // A page naming the tag gives a part's size (a breaker's, 7 in tall) for a 30 x 26 x 36 in unit.
     let mut eq = vec![equipment("QR-1", "range", [0.0, 0.0], [30.0, 26.0], 3.0, "rules data: its kind's usual box", "rules data")];
     let mut got = BTreeMap::new();
-    got.insert("QR-1".to_string(), Submitted { size_in: Some([7.39, 4.18, 3.86]), curb: None, source: "submittal x.pdf p.67".into() , conn: None });
+    got.insert("QR-1".to_string(), Submitted { size_in: Some([7.39, 4.18, 3.86]), curb: None, source: "submittal x.pdf p.67".into(), conn: None });
     let a = apply(&mut eq, &got, 12.0);
     assert_eq!((a.resized.len(), a.refused.len(), a.changed.len()), (0, 1, 0), "{a:?}");
     assert!(a.refused[0].source.contains("not taken"), "{a:?}");
@@ -397,4 +397,35 @@ Indoor features
     // Sent back: nothing.
     let back = text.replace("X NO EXCEPTIONS TAKEN", "X REVISE AND RESUBMIT");
     assert!(from_text(&back, "a.pdf", &us, &vocab()).is_empty());
+}
+
+/// Q6751: a heat pump the build has put on an estimated power circuit (a conduit system) is
+/// still mechanical equipment, so its submittal sizes it; a panel stays electrical, and a unit on
+/// a pipe system keeps that system's trade.
+#[test]
+fn a_units_power_circuit_does_not_make_it_electrical_equipment() {
+    use cadaddy_walk3d::{MepKind, MepSystem};
+    let system = |name: &str, kind: MepKind| MepSystem {
+        name: name.into(),
+        layer: String::new(),
+        kind,
+        size_in: [1.0, 0.0],
+        bottom_ft: 0.0,
+        show: true,
+        duct_type: None,
+        color_index: 0,
+    };
+    let mut sp = BuildingSpec::default();
+    sp.mep.systems.push(system("E-CIRCUIT", MepKind::Conduit));
+    sp.mep.systems.push(system("DOMESTIC HOT WATER", MepKind::Pipe));
+    let on = |tag: &str, kind: &str, systems: &[&str]| MepEquipment {
+        tag: tag.into(),
+        kind: kind.into(),
+        systems: systems.iter().map(|s| s.to_string()).collect(),
+        ..MepEquipment::default()
+    };
+    assert_eq!(own_trade(&sp, &on("QH-4", "heat_pump", &["E-CIRCUIT"])), super::super::elemtrade::MECHANICAL);
+    assert_eq!(own_trade(&sp, &on("QS-1", "split_system", &["E-CIRCUIT"])), super::super::elemtrade::MECHANICAL);
+    assert_eq!(own_trade(&sp, &on("PNL-1", "panelboard", &["E-CIRCUIT"])), super::super::elemtrade::ELECTRICAL);
+    assert_eq!(own_trade(&sp, &on("QW-1", "tank", &["DOMESTIC HOT WATER", "E-CIRCUIT"])), super::super::elemtrade::PLUMBING);
 }
