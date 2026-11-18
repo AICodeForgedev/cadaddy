@@ -861,7 +861,8 @@ pub(crate) fn equipment(mut bars: Vec<Bar>, runs: &mut [MepRun], level: &str, sh
 /// A manifold (or its valve) two sheets draw at one place on a level is one (an enlarged plan
 /// and the floor plan both draw the station): of each such pair the one whose sheet ranks first
 /// (`rank`: lower first; the job ranks the enlarged plans first, as it does their pipe) stays,
-/// else the one read first. `upf`: the spec's units a foot, its items already on their levels'
+/// else the one read first. Two of one sheet's bars that overlap are one bar read twice: the
+/// longer stays. `upf`: the spec's units a foot, its items already on their levels'
 /// plans. How many were dropped.
 pub(crate) fn drop_drawn_twice(eq: &mut Vec<MepEquipment>, upf: f64, rank: &dyn Fn(&str) -> u8) -> usize {
     let r = rules();
@@ -871,10 +872,13 @@ pub(crate) fn drop_drawn_twice(eq: &mut Vec<MepEquipment>, upf: f64, rank: &dyn 
     let inch = upf / 12.0;
     let mine = |e: &MepEquipment| e.kind == r.kind || e.kind == r.valve_kind;
     let mid = |e: &MepEquipment| Vec2::new((e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0);
-    let reach = |e: &MepEquipment| {
+    // Its drawn length (a valve: the rules' valve size), and how far off another sheet's reading
+    // of it may lie.
+    let length = |e: &MepEquipment| {
         let len = e.properties.get("LENGTH_IN").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
-        (len.unwrap_or(r.valve_size_default_in) / 2.0 + r.valve_size_default_in) * inch
+        len.unwrap_or(r.valve_size_default_in) * inch
     };
+    let reach = |e: &MepEquipment| length(e) / 2.0 + r.valve_size_default_in * inch;
     let sheet = |e: &MepEquipment| e.sources.get("sheet").cloned().unwrap_or_default();
     let idx: Vec<usize> = eq.iter().enumerate().filter(|(_, e)| mine(e)).map(|(i, _)| i).take(MAX_BARS * 8).collect();
     let mut gone = vec![false; eq.len()];
@@ -884,13 +888,25 @@ pub(crate) fn drop_drawn_twice(eq: &mut Vec<MepEquipment>, upf: f64, rank: &dyn 
             if gone.get(i).copied().unwrap_or(true) || gone.get(j).copied().unwrap_or(true) {
                 continue;
             }
-            if a.kind != b.kind || !a.level.eq_ignore_ascii_case(&b.level) || sheet(a).eq_ignore_ascii_case(&sheet(b)) {
+            if a.kind != b.kind || !a.level.eq_ignore_ascii_case(&b.level) {
                 continue;
             }
-            if mid(a).dist(mid(b)) > reach(a).max(reach(b)) {
+            // One sheet's bar read twice (its sides and its outlet row's both taken for a bar):
+            // the two overlap, and the longer is the bar. Two sheets' readings of one bar lie a
+            // little apart once each is placed by its own sheet's registration.
+            let same = sheet(a).eq_ignore_ascii_case(&sheet(b));
+            let (la, lb) = (length(a), length(b));
+            let near = if same { la.max(lb) / 2.0 } else { reach(a).max(reach(b)) };
+            if mid(a).dist(mid(b)) > near {
                 continue;
             }
-            let drop = if rank(&sheet(b)) < rank(&sheet(a)) { i } else { j };
+            let drop = if same {
+                if lb > la { i } else { j }
+            } else if rank(&sheet(b)) < rank(&sheet(a)) {
+                i
+            } else {
+                j
+            };
             if let Some(g) = gone.get_mut(drop) {
                 *g = true;
             }
@@ -1133,9 +1149,16 @@ mod tests {
             e.max = [e.max[0] + 120.0, e.max[1]];
         }
         assert_eq!((floor.len(), enlarged.len()), (2, 2), "{floor:#?}");
-        let mut eq: Vec<MepEquipment> = floor.into_iter().chain(enlarged).chain(other).collect();
+        // The enlarged plan's bar read a second time, 2" across and shorter: one bar.
+        let mut twice = enlarged.iter().find(|e| e.kind == "water_manifold").cloned().into_iter().collect::<Vec<_>>();
+        for e in &mut twice {
+            e.min = [e.min[0] + 2.0, e.min[1] + 2.0];
+            e.max = [e.max[0] - 2.0, e.max[1] + 2.0];
+            e.properties.insert("LENGTH_IN".into(), "8".into());
+        }
+        let mut eq: Vec<MepEquipment> = floor.into_iter().chain(enlarged).chain(twice).chain(other).collect();
         let dropped = drop_drawn_twice(&mut eq, 12.0, &|s| u8::from(s != "P-905"));
-        assert_eq!(dropped, 2);
+        assert_eq!(dropped, 3);
         let sheets: Vec<(&str, &str)> = eq.iter().map(|e| (e.kind.as_str(), e.sources.get("sheet").map_or("", String::as_str))).collect();
         assert_eq!(
             sheets,
