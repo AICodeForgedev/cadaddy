@@ -2921,6 +2921,8 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     }
     let mut room_of: Vec<(Handle, usize)> = Vec::new();
     let mut ceilings = 0;
+    // The rooms ceiled, what the reflected ceiling plans' areas are cut at (Q6805).
+    let mut spaces: Vec<super::ceilings::RoomSpace> = Vec::new();
     for t in &rooms {
         let Some(level) = sp.level(&t.level) else { continue };
         let room = t.room.and_then(|i| sp.rooms.get(i));
@@ -2940,12 +2942,16 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
         xdata.extend(super::ceilings::type_detail_tags(&sp, room.and_then(|r| r.ceiling_type.as_deref()), false));
         xdata.extend(super::ceilings::area_tag(&t.outline, upf));
         let common = Common { layer: wallgen::layer_of(Part::Ceiling).into(), xdata: xdata.into(), ..Common::default() };
+        let label = if name.trim().is_empty() { t.name.clone().unwrap_or_default() } else { name };
+        let mut space = super::ceilings::RoomSpace { level: level.name.clone(), outline: t.outline.clone(), room: t.room, label, ceiling: None };
         if let Ok(h) = d.add(&Space::Model, common, EntityKind::Mesh(m)) {
             ceilings += 1;
+            space.ceiling = Some(h);
             if let Some(i) = t.room {
                 room_of.push((h, i));
             }
         }
+        spaces.push(space);
     }
     // Each room as a model element of its level (a space: its floor outline, name, number,
     // area, ceiling and floor finish), what bim.tree, the takeoff and the room commands list.
@@ -3023,9 +3029,9 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     r["casework"] = casework;
     r["furniture"] = furniture;
     mark("casework and furniture");
-    // The reflected ceiling plans' ceilings (replacing the level's and rooms'), grids, soffits,
-    // lights and diffusers.
-    let rcp = super::ceilings::build(d, &sp);
+    // The reflected ceiling plans' ceilings (replacing the level's, and each room's an area
+    // covers: a ceiling per room at its area's height), grids, soffits, lights and diffusers.
+    let rcp = super::ceilings::build(d, &sp, &spaces);
     mark("reflected ceilings");
     // Foreign pipe and duct out of electrical gear's dedicated space (NEC 110.26(E)(1)), the gear
     // where it is built (a panel on its wall's face): offset past its side, the drawn route kept

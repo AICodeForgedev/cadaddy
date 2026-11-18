@@ -189,6 +189,8 @@ pub(super) struct Run {
     pub start: f64,
     pub len: f64,
     pub reversed: bool,
+    /// Which run it is (1 + the index of its first wall; 0: a wall on its own).
+    pub group: usize,
 }
 
 /// Most walls of one level put in runs (hostile models; the rest are runs of their own).
@@ -256,12 +258,13 @@ pub(super) fn runs(walls: &[Wall], want: &[bool]) -> Vec<Run> {
             if !(lo.is_finite() && hi > lo) {
                 continue;
             }
+            let group = members.first().and_then(|a| idx.get(*a)).map_or(0, |i| i + 1);
             for a in members {
                 let Some(i) = idx.get(*a).copied() else { continue };
                 let Some(w) = walls.get(i) else { continue };
                 let (p0, p1) = (pos(w, w.s0), pos(w, w.s1));
                 if let Some(slot) = out.get_mut(i) {
-                    *slot = Run { start: p0 - lo, len: hi - lo, reversed: p1 < p0 };
+                    *slot = Run { start: p0 - lo, len: hi - lo, reversed: p1 < p0, group };
                 }
             }
         }

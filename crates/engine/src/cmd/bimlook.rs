@@ -1488,6 +1488,10 @@ pub(crate) fn quantity(c: &Class, e: &Entity, upf: f64) -> Value {
         "Floors" | "Ceilings" | "Soffits" | "Roofs" | "Site" | "Ceiling Grid" | "Rooms" => {
             json!({ "count": 1, "area_sf": r2(up_area() / (upf * upf)) })
         }
+        // A run's segment: along its body's straight pieces, as the takeoff counts it (Q6804).
+        "Duct" | "Pipe" | "Conduit" | "Cable Tray" if made_tag(e, "part").is_some_and(|p| p.eq_ignore_ascii_case("segment")) => {
+            json!({ "count": 1, "length_ft": r2(super::mepqty::run_body_length(m) / upf) })
+        }
         "Duct" | "Pipe" | "Conduit" | "Cable Tray" | "Cable" | "Grounding" => json!({ "count": 1, "length_ft": r2(span(&pts, false) / upf) }),
         _ => json!({ "count": 1, "height_ft": r2(height / upf) }),
     }

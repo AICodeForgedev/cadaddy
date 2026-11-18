@@ -15,7 +15,8 @@
 //!   is fed from the next piece above that tag. A tag the feeder schedule leaves unsized (`XX`, a
 //!   row with no conductors) is a review question, never a silent zero.
 //! - [`layout`]: each piece proposed beside the gear it feeds, in the one-line's order, its box
-//!   from its label or from rules data by its rating; the electrodes at the service.
+//!   from its label or from rules data by its rating; the electrodes at the service. A piece with
+//!   no gear of the model to stand beside is listed, not built.
 //!
 //! The alternative reading (a one-line drawn left to right) isn't taken: the top-down reading is
 //! the one the panel tags already use. Every value says where it came from; nothing is known
@@ -868,8 +869,11 @@ pub(crate) fn gec_size(service_conductor: &str, electrode: &str) -> Option<Strin
 
 /// Each labelled piece proposed beside the gear it feeds (following `links` down to gear the
 /// model has), in the one-line's order along that gear's wall; the electrodes at the service
-/// gear (`service`). `tags`: each label's tags ([`tags_for`]). Gear with nothing to stand beside
-/// goes at the corner of the lowest level's plan, flagged for review.
+/// gear (`service`). `tags`: each label's tags ([`tags_for`]). A piece feeding no gear of the
+/// model stands beside the service gear, else beside the gear of the model feeding it. Gear with
+/// nothing to stand beside is not built: no plan draws it and no gear of the model says where it goes, so it is listed for
+/// review with its label, never set at a stand-in place such as the corner of a level's plan
+/// (fix-unplaced-equipment-parked-outside).
 pub(crate) fn layout(sp: &BuildingSpec, gear: &[Labelled], tags: &[Vec<String>], links: &[Link], service_conductor: &str) -> Laid {
     let r = rules();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
@@ -892,6 +896,23 @@ pub(crate) fn layout(sp: &BuildingSpec, gear: &[Labelled], tags: &[Vec<String>],
         }
         None
     };
+    // The gear feeding a piece, link by link up, until one the model has: what a piece feeding no
+    // gear of the model stands beside when no service gear is there either.
+    let upstream = |tag: &str| -> Option<String> {
+        let mut at = tag.to_string();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for _ in 0..MAX_HOPS {
+            if !seen.insert(at.to_ascii_uppercase()) {
+                break;
+            }
+            let prev = links.iter().find(|l| l.to.eq_ignore_ascii_case(&at))?;
+            if placed(&prev.from).is_some() {
+                return Some(prev.from.clone());
+            }
+            at = prev.from.clone();
+        }
+        None
+    };
     let slab = super::ugplan::slab_level(sp).unwrap_or_default();
     let fallback_anchor = super::ugplan::service_gear(sp, &slab)
         .or_else(|| {
@@ -907,7 +928,7 @@ pub(crate) fn layout(sp: &BuildingSpec, gear: &[Labelled], tags: &[Vec<String>],
             continue;
         }
         for (j, tag) in tags.get(i).into_iter().flatten().enumerate() {
-            match downstream(tag).or_else(|| fallback_anchor.clone()) {
+            match downstream(tag).or_else(|| fallback_anchor.clone()).or_else(|| upstream(tag)) {
                 Some(a) => rows.entry(a).or_default().push((i, j)),
                 None => loose.push((i, j)),
             }
@@ -918,7 +939,7 @@ pub(crate) fn layout(sp: &BuildingSpec, gear: &[Labelled], tags: &[Vec<String>],
         v.sort_by(|a, b| at(b.0).y.total_cmp(&at(a.0).y).then(at(a.0).x.total_cmp(&at(b.0).x)).then(a.1.cmp(&b.1)));
     };
     let gap = r.gap_in.max(0.0) * inch;
-    let piece = |g: &Labelled, tag: &str, level: &str, lo: [f64; 2], along_x: bool, cursor: &mut f64, beside: Option<&str>| -> Option<MepEquipment> {
+    let piece = |g: &Labelled, tag: &str, level: &str, lo: [f64; 2], along_x: bool, cursor: &mut f64, beside: &str| -> Option<MepEquipment> {
         let k = r.kinds.iter().find(|k| k.kind == g.kind)?;
         let ([h, w, dp], size_src) = box_of(g, k);
         let (min, max) = if along_x {
@@ -959,10 +980,7 @@ pub(crate) fn layout(sp: &BuildingSpec, gear: &[Labelled], tags: &[Vec<String>],
         put("VOLTAGE", g.volts.clone());
         put("POSITIONS", g.positions.map(|p| p.to_string()).unwrap_or_default());
         put("BOX", format!("{h} H x {w} W x {dp} D in ({size_src})"));
-        let position = match beside {
-            Some(b) => format!("proposed: beside {b}, the gear it feeds ({})", r.layout_source),
-            None => "review: the model has no gear for it to stand beside; set at the lowest level's corner, its place to confirm".to_string(),
-        };
+        let position = format!("proposed: beside {beside}, the gear it feeds ({})", r.layout_source);
         put("PLACEMENT", position.clone());
         let mut sources = BTreeMap::new();
         sources.insert("size".into(), size_src);
@@ -996,23 +1014,25 @@ pub(crate) fn layout(sp: &BuildingSpec, gear: &[Labelled], tags: &[Vec<String>],
         let mut cursor = if along_x { a.min[0].max(a.max[0]) } else { a.min[1].max(a.max[1]) } + gap;
         for (i, j) in list {
             let (Some(g), Some(tag)) = (gear.get(i), tags.get(i).and_then(|t| t.get(j))) else { continue };
-            if let Some(e) = piece(g, tag, &a.level, lo, along_x, &mut cursor, Some(&anchor)) {
+            if let Some(e) = piece(g, tag, &a.level, lo, along_x, &mut cursor, &anchor) {
                 out.beside.insert(e.tag.clone(), anchor.clone());
                 out.equipment.push(e);
             }
         }
     }
+    // Nothing of the model to stand beside and no plan drawing it: not built (a stand-in place, the
+    // corner of a level's plan, would put it outside the building), each listed with its label
+    // (fix-unplaced-equipment-parked-outside).
     if !loose.is_empty() {
         order(&mut loose);
-        let level = sp.levels.iter().find(|l| l.name == slab).or_else(|| sp.levels.first());
-        let lo = level.and_then(|l| l.region).map_or([0.0, 0.0], |rg| [rg[0].min(rg[2]), rg[1].min(rg[3])]);
-        let name = level.map(|l| l.name.clone()).unwrap_or_default();
-        let mut cursor = lo[0];
         for (i, j) in loose {
             let (Some(g), Some(tag)) = (gear.get(i), tags.get(i).and_then(|t| t.get(j))) else { continue };
-            if let Some(e) = piece(g, tag, &name, lo, true, &mut cursor, None) {
-                out.review.push(format!("{} ({}): no gear in the model to stand beside", e.tag, g.label()));
-                out.equipment.push(e);
+            if r.kinds.iter().any(|k| k.kind == g.kind) {
+                out.review.push(format!(
+                    "{tag} ({}, {}): not built, no plan draws it and the model has no gear for it to stand beside",
+                    g.label(),
+                    g.sheet
+                ));
             }
         }
     }
@@ -1790,6 +1810,29 @@ mod tests {
         assert_eq!(kept, [(0.0, 0.0), (6.0, 3.0), (40.0, 0.0)]);
         let skip: BTreeSet<String> = ["PX".to_string(), "FDR-A".into(), "XX".into(), "EXTERIOR LIGHTING PHOTOCELL".into()].into_iter().collect();
         assert_eq!(read(&d, "EX-5", &skip).len(), 3);
+    }
+
+    /// fix-unplaced-equipment-parked-outside: one-line gear with no gear of the model to stand
+    /// beside (no panel, no switchboard) and no plan drawing it is listed, not built. Before the
+    /// fix both pieces were built side by side at the corner of the lowest level's plan, outside
+    /// the building.
+    #[test]
+    fn one_line_gear_with_nothing_to_stand_beside_is_listed_not_set_at_a_corner() {
+        let texts = oneline();
+        let skip: BTreeSet<String> = ["PX".to_string(), "FDR-A".into(), "XX".into(), "EXTERIOR LIGHTING PHOTOCELL".into()].into_iter().collect();
+        let g = read(&texts, "EX-5", &skip);
+        let mut sp = BuildingSpec { units_per_foot: 12.0, ..BuildingSpec::default() };
+        sp.levels = serde_json::from_value(
+            serde_json::json!([{"name": "L1", "elevation_ft": 0.0, "height_ft": 10.0, "region": [-400.0, -300.0, 1400.0, 1100.0]}]),
+        )
+        .unwrap_or_default();
+        let tags = tags_for(&g, &sp);
+        let l = vec![Link { from: "MTR-1".into(), to: "DISC-1".into(), tag: Some("FDR-A".into()), no_size: false }];
+        let laid = layout(&sp, &g, &tags, &l, "3/0");
+        assert!(laid.equipment.is_empty(), "built at a stand-in place: {:?}", laid.equipment.iter().map(|e| (&e.tag, e.min)).collect::<Vec<_>>());
+        for t in ["MTR-1", "DISC-1"] {
+            assert!(laid.review.iter().any(|r| r.starts_with(t) && r.contains("not built")), "{t}: {:?}", laid.review);
+        }
     }
 
     #[test]

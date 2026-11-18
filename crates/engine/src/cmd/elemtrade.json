@@ -27,6 +27,11 @@
       "trade": "electrical",
       "words": ["panel", "panelboard", "load center", "switchboard", "switchgear", "transformer", "xfmr", "disconnect", "safety switch", "pull box", "pullbox", "handhole", "hand hole", "splice box", "junction box", "power box", "wireway", "gutter", "pole", "light pole", "ev charger", "ev charging station", "charging station", "evse", "bda", "das", "antenna", "meter", "meter socket", "meter center", "ct cabinet", "generator", "transfer switch", "ats", "ups", "inverter", "busway", "bus duct", "motor control center", "mcc", "contactor", "lighting control", "relay panel", "breaker", "facp", "fire alarm"],
       "source": "NEC chapters 2-8; CSI divisions 26-28 (electrical, communications, fire alarm): installed by the electrical contractor"
+    },
+    {
+      "trade": "mechanical",
+      "words": ["heat pump", "split system", "condensing unit", "air conditioning unit", "air handler", "air handling unit", "ahu", "rtu", "rooftop unit", "outdoor air unit", "energy recovery unit", "make up air unit", "fan coil unit", "unit heater", "ptac", "vav", "exhaust fan", "relief hood", "kitchen hood", "duct heater", "air curtain"],
+      "source": "IMC; CSI division 23 (HVAC): set by the mechanical contractor; the branch circuit feeding the unit is the electrical trade's, never the unit (Q6752: a heat pump on its circuit only is still mechanical equipment)"
     }
   ],
   "default_equipment": "mechanical",

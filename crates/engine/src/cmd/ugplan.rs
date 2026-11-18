@@ -1613,6 +1613,11 @@ pub(crate) fn stack_bases(sp: &BuildingSpec, vent_below: bool) -> Vec<MepRun> {
             Some(d) => format!("stack base to the building drain, {d:.2} ft below the floor there ({SLOPED_MARK})"),
             None => format!("rule: stack base to the building drain ({}); the plans give no invert", r.depths.drain_invert_ft),
         };
+        // No plan draws the base: it is laid by rule under its stack, so it is never drawn work.
+        // Under a stack the build inferred it is inferred too; under a drawn stack it is derived.
+        b.made = if run.made == cadaddy_walk3d::Made::Inferred { cadaddy_walk3d::Made::Inferred } else { cadaddy_walk3d::Made::Derived };
+        b.basis =
+            format!("{}, under the {sys} stack from {}", b.height_source, if run.source_sheet.is_empty() { "the build" } else { &run.source_sheet });
         out.push(b);
     }
     out
@@ -2413,6 +2418,27 @@ mod tests {
         assert_eq!(bases.len(), 1);
         assert_eq!((bases[0].system.as_str(), bases[0].top_ft, bases[0].bottoms_ft[0]), ("P-UG-SAN", Some(0.0), -2.0));
         assert!(ug_system(&bases[0].system) && ug_system("E-UG") && !ug_system("E-FEEDER"));
+    }
+
+    #[test]
+    fn a_stack_base_is_never_drawn_work() {
+        // No plan draws the base: it is laid by rule under the stack. Under a drawn stack it is
+        // derived; under a stack the build inferred (a storey's drains no drawn stack serves) it
+        // is inferred too. Either way it says why, and the drawn quantities never count it.
+        let sp = spec();
+        let drawn = stack_bases(&sp, false);
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(drawn[0].made, cadaddy_walk3d::Made::Derived);
+        assert!(drawn[0].basis.contains("stack base") && drawn[0].basis.contains("SAN stack"), "{}", drawn[0].basis);
+        let mut inferred = sp.clone();
+        for r in inferred.mep.runs.iter_mut().filter(|r| r.top_ft.is_some()) {
+            r.made = cadaddy_walk3d::Made::Inferred;
+        }
+        let bases = stack_bases(&inferred, false);
+        assert_eq!(bases.len(), 1);
+        assert_eq!(bases[0].made, cadaddy_walk3d::Made::Inferred);
+        assert_eq!(super::super::provenance::of_run(&bases[0]).0, cadaddy_walk3d::Made::Inferred);
+        assert!(!bases[0].basis.is_empty());
     }
 
     #[test]

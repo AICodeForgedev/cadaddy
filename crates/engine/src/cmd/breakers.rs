@@ -1365,7 +1365,9 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
             ps.set("features", Prop::new(m.kind.features.join(","), Source::from_doc(SourceKind::Schedule, &m.kind.source)));
         }
         ps.set("circuit", Prop::new(m.label.clone(), row_src.clone()));
-        ps.set("circuit_number", Prop::new(c.number.trim().to_string(), row_src.clone()));
+        // Its first pole's number (`1` for `1,3,5`), whichever row of its poles carries its text.
+        let first = m.numbers.iter().min().map_or_else(|| c.number.trim().to_string(), u32::to_string);
+        ps.set("circuit_number", Prop::new(first, row_src.clone()));
         ps.set("load", Prop::new(c.description.trim().to_string(), row_src.clone()));
         if m.spare {
             ps.set("spare", Prop::new("true", row_src.clone()));

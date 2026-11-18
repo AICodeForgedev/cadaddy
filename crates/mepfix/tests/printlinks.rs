@@ -697,3 +697,33 @@ fn a_bubble_made_a_symbol_still_links_its_enlarged_plan() {
     let want = [7.5, 3.5, 16.5, 12.5];
     assert!(b.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.25), "boundary {b:?}, the drawn box {want:?}");
 }
+
+/// Two enlarged views on a sheet that names no level, a break line drawn on under the second
+/// view's title (Q6700): each view is its own block, its devices its own (none counted twice);
+/// the core plan, pointed at by no callout, registers by the grid lines it shares with the floor's
+/// plan and takes that plan's level, and the second view, which nothing registers, takes the level
+/// its sheet's other view registered onto.
+#[test]
+fn two_enlarged_views_joined_by_a_break_line_are_each_their_own() {
+    let e3 = linkset::enlarged_sheet_two_views();
+    let read = printlinks::read_page(&e3, "E-3");
+    let region = |n: &str| read.views.iter().find(|v| v.number == n).and_then(|v| v.region);
+    let (core, storage) = (region("1").expect("view 1"), region("2").expect("view 2"));
+    assert_ne!(core, storage, "{:#?}", read.views);
+    assert!(storage[0] >= 23.0 && storage[1] >= 3.0 && storage[3] <= 12.0, "{storage:?}");
+    // The core plan's grid lines are read off it alone.
+    let v1 = read.views.iter().find(|v| v.number == "1").expect("view 1");
+    assert_eq!(v1.grid_x.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["2", "3", "4"], "{v1:#?}");
+    let (sheets, mut pages) = with_e3(e3);
+    for p in pages.iter_mut().filter(|p| p.sheet.number == "E-1") {
+        p.read.callouts.retain(|c| c.target_sheet != "E-3");
+    }
+    let l = printlinks::link_set(&sheets, &pages);
+    assert_eq!((devices_of(&l, "E-3", "1"), devices_of(&l, "E-3", "2")), (5, 2), "{:#?}", l.enlarged);
+    let e = l.enlarged.iter().find(|e| e.detail == "1").expect("view 1");
+    assert!(e.registered, "{e:#?}");
+    assert_eq!((e.overall_sheet.as_str(), e.level.as_str(), e.method.as_str(), e.scale), ("E-1", "1", "grids", Some(2.0)), "{e:#?}");
+    // The storage room's view, which nothing places: its sheet's other view's level.
+    let storage = l.enlarged.iter().find(|e| e.detail == "2").expect("view 2");
+    assert_eq!(storage.level, "1", "{storage:#?}");
+}

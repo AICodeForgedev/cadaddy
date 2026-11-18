@@ -71,6 +71,9 @@ pub(crate) struct FillRules {
     pub share_ft: f64,
     /// Two pipe ends this close are joined (feet).
     pub joint_ft: f64,
+    /// A leg to a fixture's known drain connection ([`Need::exact`]: a tub's drain end) is laid
+    /// down to this length (inches): an arm of a few inches from the stack behind it is its arm.
+    pub exact_joint_in: f64,
     /// A point this close to a room's outline is in it (feet: the walls).
     pub room_margin_ft: f64,
     /// A main is tested for stacking every this many feet along it.
@@ -225,7 +228,7 @@ fn note_words(text: &str) -> Vec<String> {
 
 /// A floor's number as a note writes it: `2`, `02`, `2ND`, `SECOND` (`ordinal_only`: not a bare
 /// number, which before a floor word counts floors: `SERVES 2 FLOORS`).
-fn floor_number(w: &str, ordinal_only: bool) -> Option<u32> {
+pub(crate) fn floor_number(w: &str, ordinal_only: bool) -> Option<u32> {
     if w.is_empty() || (ordinal_only && w.chars().all(|c| c.is_ascii_digit())) {
         return None;
     }
@@ -484,18 +487,32 @@ impl FillRules {
             .map(|z| (z.size_in, z.source.as_str()))
     }
 
+    /// [`Self::doc_sizes_ranked`] without the ranks (the tests' view of one document's sizes).
+    #[cfg(test)]
+    pub(crate) fn doc_sizes_of(&self, cells: &BTreeMap<String, String>, below_grade: bool, source: &str) -> BTreeMap<String, (f64, String)> {
+        self.doc_sizes_ranked(cells, below_grade, source).into_iter().map(|(sys, (_, v, why))| (sys, (v, why))).collect()
+    }
+
     /// A fixture's drainage branch sizes from its documents' size cells (`cells`: a schedule row's
     /// connection columns or the rough-in table row's, keyed `waste`, `vent`, `trap`,
     /// `waste_below`), by system: the first column of the rules' list for the system (below grade:
     /// [`Self::doc_sizes_below_grade`]) with a size in it, and where it is from (`source` and the
-    /// column). A blank cell (`--`) sizes nothing.
-    pub(crate) fn doc_sizes_of(&self, cells: &BTreeMap<String, String>, below_grade: bool, source: &str) -> BTreeMap<String, (f64, String)> {
+    /// column). A blank cell (`--`) sizes nothing. Each size comes with its column's place in the
+    /// rules' list (0: the column the rules try first, below grade the below-grade one), so sizes
+    /// from two documents can be weighed column by column (Q6761: the rough-in table's
+    /// below-grade waste outranks a schedule row's plain waste for a fixture below grade).
+    pub(crate) fn doc_sizes_ranked(
+        &self,
+        cells: &BTreeMap<String, String>,
+        below_grade: bool,
+        source: &str,
+    ) -> BTreeMap<String, (usize, f64, String)> {
         let keys = if below_grade && !self.doc_sizes_below_grade.is_empty() { &self.doc_sizes_below_grade } else { &self.doc_sizes };
         keys.iter()
             .filter_map(|(sys, cols)| {
-                cols.iter().find_map(|c| {
+                cols.iter().enumerate().find_map(|(rank, c)| {
                     let v = super::propuse::codes::inches(cells.get(c)?)?;
-                    (v > 0.0 && v <= MAX_DOC_SIZE_IN).then(|| (sys.clone(), (v, format!("{source}, {c} column: {}", self.doc_size_basis))))
+                    (v > 0.0 && v <= MAX_DOC_SIZE_IN).then(|| (sys.clone(), (rank, v, format!("{source}, {c} column: {}", self.doc_size_basis))))
                 })
             })
             .collect()
@@ -973,6 +990,9 @@ pub(crate) struct Need {
     pub size_basis: String,
     /// Whether a document draws what it serves ([`FillRules::main_to_drawn_only`]).
     pub drawn: bool,
+    /// Its point is a fixture's known drain connection (Q6757: a tub's drain end), not about
+    /// where the fixture is: the leg to it is laid down to [`FillRules::exact_joint_in`].
+    pub exact: bool,
 }
 
 /// A fixture of a floor: its point, what to call it and the lines it takes.
@@ -1072,6 +1092,7 @@ pub(crate) fn needs(runs: &[&MepRun], fixtures: &[Fixture], reach_ft: f64, upf: 
                 segs: Vec::new(),
                 size_basis,
                 drawn: true,
+                exact: false,
             });
         }
     }
@@ -1123,6 +1144,7 @@ pub(crate) fn needs(runs: &[&MepRun], fixtures: &[Fixture], reach_ft: f64, upf: 
                 segs,
                 size_basis: String::new(),
                 drawn: true,
+                exact: false,
             });
         }
     }
@@ -1277,7 +1299,10 @@ pub(crate) fn infer_clear(
                 c.size_source = basis;
                 c
             };
-            let gap = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]) > joint;
+            // A leg to a known drain connection is laid however short (down to the rules' exact
+            // joint): it is the fixture's arm.
+            let tie = if need.exact { (ru.exact_joint_in.max(0.0) / 12.0 * upf).min(joint) } else { joint };
+            let gap = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]) > tie;
             let size = if need.size_in > 0.0 { need.size_in } else { ru.branch_size_in };
             // Never larger than the run it leaves (its largest side), where the rules say so.
             let leaves = t.size_in[0].max(t.size_in[1]);
@@ -1300,8 +1325,9 @@ pub(crate) fn infer_clear(
             // (Each run, and whether it is a main: off a branch, both legs are the branch.)
             let mut laid: Vec<(MepRun, bool)> = Vec::new();
             if gap(q, corner) {
-                // A main is carried on only to what a document draws, where the rules say so.
-                laid.push(if off_main && !squared && (need.drawn || !ru.main_to_drawn_only) {
+                // A main is carried on only to what a document draws, where the rules say so; off
+                // a riser to a fixture's drain connection, the leg is the fixture's arm.
+                laid.push(if off_main && !squared && (need.drawn || !ru.main_to_drawn_only) && !(need.exact && l <= 1e-9) {
                     (lay(vec![q, corner], t.size_in, format!("inferred: {} ({sys} main carried on to {})", ru.main_basis, need.what)), true)
                 } else {
                     (lay(vec![q, corner], [size, 0.0], branch(&need.what)), false)
@@ -1331,7 +1357,7 @@ pub(crate) fn infer_clear(
                     templates.push(r.clone());
                 }
                 // Only the stretches no pipe of its system already runs along.
-                for (pts, bottoms) in clip_off(&r.points, &r.bottoms_ft, &there, ru, upf, joint.max(1e-9)) {
+                for (pts, bottoms) in clip_off(&r.points, &r.bottoms_ft, &there, ru, upf, tie.max(1e-9)) {
                     let mut c = r.clone();
                     c.points = pts;
                     c.bottoms_ft = bottoms;

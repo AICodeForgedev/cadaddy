@@ -139,7 +139,24 @@ fn the_runs_are_built_on_their_sheets_levels() {
     let build = stage(&job, "bim_build")["result"].clone();
     let sp = spec(&mut s);
     let runs = sp["mep"]["runs"].as_array().expect("runs").clone();
-    assert_eq!(build["mepRuns"].as_u64(), Some(runs.len() as u64), "every run read is built: {build}");
+    // Every run there is when the model is built is built: a riser a piece per storey it passes
+    // (Q6493). The underground plan's runs (a stack's base below the slab, `P-UG-`) come after the
+    // model's runs are counted, built by the build's underground step, which counts them itself.
+    let elevations: Vec<(String, f64)> = sp["levels"]
+        .as_array()
+        .expect("levels")
+        .iter()
+        .map(|l| (l["name"].as_str().unwrap_or("").to_string(), l["elevation_ft"].as_f64().unwrap_or(0.0)))
+        .collect();
+    let pieces = |r: &Value| -> u64 {
+        let (Some(top), Some(bottom)) = (r["top_ft"].as_f64(), r["bottoms_ft"][0].as_f64()) else { return 1 };
+        let own = elevations.iter().find(|(n, _)| r["level"] == json!(n)).map_or(0.0, |(_, e)| *e);
+        1 + elevations.iter().filter(|(_, e)| *e > own + bottom + 0.01 && *e < own + top - 0.01).count() as u64
+    };
+    let at_build: u64 = runs.iter().filter(|r| !r["system"].as_str().unwrap_or("").starts_with("P-UG-")).map(pieces).sum();
+    assert_eq!(build["mepRuns"].as_u64(), Some(at_build), "every run read is built: {build}");
+    let bases = runs.iter().filter(|r| r["system"].as_str().unwrap_or("").starts_with("P-UG-")).count();
+    assert_eq!(build["underground"]["stack_bases"].as_u64(), Some(bases as u64), "{}", build["underground"]);
     // Each run on its sheet's level (101: level 1, 102: level 2), and that level exists.
     let levels: Vec<String> = sp["levels"].as_array().expect("levels").iter().map(|l| l["name"].as_str().unwrap_or("").to_string()).collect();
     for r in &runs {

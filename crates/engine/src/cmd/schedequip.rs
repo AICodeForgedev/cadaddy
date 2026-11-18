@@ -42,6 +42,10 @@ const SIZE_RATIO: f64 = 2.0;
 const BUBBLE_H: f64 = 8.0;
 /// The system a line set is put on.
 pub(crate) const REFRIGERANT: &str = "REFRIGERANT";
+/// A line set's liquid line, beside its suction line (`REFRIGERANT`) (Q6751).
+pub(crate) const REFRIGERANT_LIQUID: &str = "REFRIGERANT LIQUID";
+/// The clear gap between a line set's two lines, inches.
+const LINE_GAP_IN: f64 = 1.0;
 
 /// One plan of a level to look for tags on: its sheet and its objects.
 pub(crate) struct PlanIn<'a> {
@@ -62,7 +66,8 @@ pub(crate) struct Read {
     pub equipment: Vec<MepEquipment>,
     /// Each scheduled tag the plans print, with every place they print it, best first: a place
     /// with a unit's outline by the tag before one without (a duct's unit label on a floor
-    /// plan is no unit), then in plan order. Each place: the unit and its support.
+    /// plan is no unit), one whose outline agrees with the unit's size before one only a narrow
+    /// unit's loose size allows (Q6752), then in plan order. Each place: the unit and its support.
     pub candidates: Vec<(String, Vec<Vec<MepEquipment>>)>,
     /// A kind built at every place its tag is printed (`equipment.every_tag_kinds`): each place's
     /// pieces, on its sheet's place in the drawing; [`Read::choose`] keeps those that fit.
@@ -260,6 +265,75 @@ fn size_error(w: f64, h: f64, want: [f64; 2]) -> Option<f64> {
     let err = |a: f64, b: f64| (a / b).ln().abs();
     let e = err(w, want[0]).max(err(h, want[1])).min(err(w, want[1]).max(err(h, want[0])));
     (e.is_finite() && e <= SIZE_RATIO.ln()).then_some(e)
+}
+
+/// How far an outline's short side may be from its kind's usual short side, either way, measured
+/// against only that usual size.
+const USUAL_SHORT_RATIO: f64 = 4.0;
+
+/// [`size_error`] against a kind's usual size (rules data), which says how big a unit of that kind
+/// runs more than its shape: its long side against the usual long side (within [`SIZE_RATIO`]),
+/// its short side within [`USUAL_SHORT_RATIO`] of the usual short one and counted at half (a
+/// side-discharge heat pump is a third as deep as it is wide where a top-discharge one is square,
+/// Q6752); a sliver (a pipe's, a label's box) is still no unit.
+fn usual_size_error(w: f64, h: f64, usual: [f64; 2]) -> Option<f64> {
+    let (long, short) = (w.max(h), w.min(h));
+    let (want_long, want_short) = (usual[0].max(usual[1]), usual[0].min(usual[1]));
+    if !(short > 0.0 && want_short > 0.0) {
+        return None;
+    }
+    let (el, es) = ((long / want_long).ln().abs(), (short / want_short).ln().abs());
+    (el.is_finite() && es.is_finite() && el <= SIZE_RATIO.ln() && es <= USUAL_SHORT_RATIO.ln()).then_some(el.max(es / 2.0))
+}
+
+/// A unit's box of `size` (its two plan sides, drawing units) at the centre of its drawn outline,
+/// its long side along the outline's long side (a square outline: the first side along x).
+fn laid_in(lo: [f64; 2], hi: [f64; 2], size: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let (long, short) = (size[0].max(size[1]), size[0].min(size[1]));
+    let (wx, wy) = if hi[0] - lo[0] >= hi[1] - lo[1] { (long, short) } else { (short, long) };
+    ([c[0] - wx / 2.0, c[1] - wy / 2.0], [c[0] + wx / 2.0, c[1] + wy / 2.0])
+}
+
+/// Passes of [`swap_for_unmatched`], at most.
+const SWAP_PASSES: usize = 4;
+
+/// Two units side by side, each tag about as near the other's outline (Q6752): the best pairs
+/// first leave one tag no outline when the other took its unit's. A tag left without one takes
+/// an outline another tag holds when that tag has another free one (one it may take, overlapping
+/// no other taken), so every unit drawn by its tag gets its outline. `cands` are (score, tag,
+/// outline), best first; `outline_of` tag → outline and `taken` are the pairs so far.
+fn swap_for_unmatched(
+    cands: &[(f64, usize, usize)],
+    outline_of: &mut BTreeMap<usize, usize>,
+    taken: &mut BTreeSet<usize>,
+    overlaps: &dyn Fn(usize, usize) -> bool,
+) {
+    let mut of_tag: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (_, fi, oi) in cands {
+        of_tag.entry(*fi).or_default().push(*oi);
+    }
+    for _ in 0..SWAP_PASSES {
+        let mut moved = false;
+        for (fi, mine) in &of_tag {
+            if outline_of.contains_key(fi) {
+                continue;
+            }
+            for oi in mine {
+                let Some(fj) = outline_of.iter().find(|(_, o)| *o == oi).map(|(f, _)| *f) else { continue };
+                let free = |o: usize| o != *oi && !taken.contains(&o) && !overlaps(o, *oi) && !taken.iter().any(|t| t != oi && overlaps(*t, o));
+                let Some(alt) = of_tag.get(&fj).and_then(|theirs| theirs.iter().copied().find(|o| free(*o))) else { continue };
+                outline_of.insert(fj, alt);
+                taken.insert(alt);
+                outline_of.insert(*fi, *oi);
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
 }
 
 fn box_dist(p: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> f64 {
@@ -968,6 +1042,9 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
     let mut out = Read { scheduled: sched.len(), ..Read::default() };
     let built: BTreeSet<String> = have.iter().map(|e| e.tag.trim().to_ascii_uppercase()).collect();
     let all_tags: BTreeSet<String> = sched.iter().flat_map(|x| tag_variants(&x.tag)).chain(built.iter().cloned()).collect();
+    // A mark's texts: a tag, a tag's letters, a bare number (a keynote's, a tag's number).
+    let tag_letters: BTreeSet<String> = all_tags.iter().map(|t| letters_of(t)).filter(|l| !l.is_empty()).collect();
+    let is_mark = |v: &str| bare_number(v) || all_tags.contains(v) || tag_letters.contains(v);
     let every_kinds = cadaddy_mepfix::wordrules::words("equipment.every_tag_kinds");
     let every = |x: &Scheduled| every_kinds.iter().any(|k| x.kind.eq_ignore_ascii_case(k));
     // (tag, its row) still to place.
@@ -987,8 +1064,8 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
             }
         }
     }
-    // Each todo tag's places: (has the unit's outline, plan order, its pieces).
-    let mut places: BTreeMap<usize, Vec<(bool, usize, Vec<MepEquipment>)>> = BTreeMap::new();
+    // Each todo tag's places: (0 its outline agrees, 1 only loosely, 2 none; plan order; its pieces).
+    let mut places: BTreeMap<usize, Vec<(u8, usize, Vec<MepEquipment>)>> = BTreeMap::new();
     // The kinds built at every tag that some plan prints.
     let mut typed_found: BTreeSet<usize> = BTreeSet::new();
     for (plan_i, plan) in plans.iter().enumerate() {
@@ -997,6 +1074,7 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
             texts.retain(|t| !areas.iter().any(|b| t.at[0] >= b[0] && t.at[0] <= b[2] && t.at[1] >= b[1] && t.at[1] <= b[3]));
         }
         let outlines = plan_outlines(plan.drawing);
+        let marks: Vec<([f64; 2], f64)> = texts.iter().filter(|t| is_mark(&t.value)).map(|t| (t.at, t.h)).collect();
         let su = if plan.sheet_upf.is_finite() && plan.sheet_upf > 0.0 { plan.sheet_upf } else { 12.0 };
         let k = if plan.upf.is_finite() && plan.upf > 0.0 { plan.upf / su } else { 1.0 };
         let corner = plan.sheet.view.unwrap_or(plan.sheet.rect);
@@ -1018,10 +1096,14 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
             .collect();
         // Candidate outlines, scored: nearness to the tag (as a share of the reach) plus how far
         // its size is from the expected one; the best pairs first, each outline and tag once.
+        // `loose`: outlines only a kind's usual size by its long side allows (a narrow unit,
+        // [`usual_size_error`]), a second choice for a tag no outline agrees with otherwise.
         let mut cands: Vec<(f64, usize, usize)> = Vec::new();
+        let mut loose: Vec<(f64, usize, usize)> = Vec::new();
         for (fi, (ti, at, h)) in found.iter().enumerate() {
             let Some((_, x)) = todo.get(*ti) else { continue };
-            let want = x.size_ft.filter(|s| s[0] > 0.0 && s[1] > 0.0).unwrap_or_else(|| equip_reader::rule_size(&x.kind));
+            let documented = x.size_ft.filter(|s| s[0] > 0.0 && s[1] > 0.0);
+            let usual = equip_reader::rule_size(&x.kind);
             let reach = OUTLINE_REACH_H * h + OUTLINE_REACH_FT * su;
             for (oi, (lo, hi)) in outlines.iter().enumerate() {
                 let d = box_dist(*at, *lo, *hi);
@@ -1033,19 +1115,33 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
                 if d <= 0.0 && w.max(ht) <= BUBBLE_H * h {
                     continue;
                 }
-                if let Some(e) = size_error(w / su, ht / su, [want[0], want[1]]) {
-                    cands.push((d / reach.max(1e-9) + e, fi, oi));
+                // Another mark's bubble (a keynote's hexagon with its leader, the next unit's tag
+                // box): holds a mark's text, a few of its text heights across (Q6752).
+                if marks.iter().any(|(m, mh)| m[0] >= lo[0] && m[0] <= hi[0] && m[1] >= lo[1] && m[1] <= hi[1] && w.max(ht) <= BUBBLE_H * mh) {
+                    continue;
+                }
+                let near = d / reach.max(1e-9);
+                let want = documented.map_or([usual[0], usual[1]], |s| [s[0], s[1]]);
+                let e = size_error(w / su, ht / su, want);
+                if let Some(e) = e {
+                    cands.push((near + e, fi, oi));
+                } else if documented.is_none()
+                    && let Some(e) = usual_size_error(w / su, ht / su, want)
+                {
+                    loose.push((near + e, fi, oi));
                 }
             }
         }
         cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        loose.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut outline_of: BTreeMap<usize, usize> = BTreeMap::new();
         let mut taken: BTreeSet<usize> = BTreeSet::new();
         let overlaps = |a: usize, b: usize| match (outlines.get(a), outlines.get(b)) {
             (Some((alo, ahi)), Some((blo, bhi))) => alo[0] < bhi[0] && blo[0] < ahi[0] && alo[1] < bhi[1] && blo[1] < ahi[1],
             _ => false,
         };
-        for (_, fi, oi) in &cands {
+        // The agreeing outlines first, then the loose ones for the tags left.
+        for (_, fi, oi) in cands.iter().chain(&loose) {
             // One outline per unit, and no two units in one place.
             if outline_of.contains_key(fi) || taken.contains(oi) || taken.iter().any(|t| overlaps(*t, *oi)) {
                 continue;
@@ -1053,6 +1149,10 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
             outline_of.insert(*fi, *oi);
             taken.insert(*oi);
         }
+        let all: Vec<(f64, usize, usize)> = cands.iter().chain(&loose).copied().collect();
+        swap_for_unmatched(&all, &mut outline_of, &mut taken, &overlaps);
+        // The tags whose outline only the loose size allows.
+        let loosely = |fi: usize| outline_of.get(&fi).is_some_and(|oi| !cands.iter().any(|c| c.1 == fi && c.2 == *oi));
         for (fi, (ti, at, _)) in found.iter().enumerate() {
             let Some((tag, x)) = todo.get(*ti) else { continue };
             let size = x.size_ft.filter(|s| s[0] > 0.0 && s[1] > 0.0);
@@ -1060,9 +1160,18 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
             let outlined = outline_of.get(&fi).and_then(|oi| outlines.get(*oi));
             let mut pieces: Vec<MepEquipment> = Vec::new();
             let (lo, hi, footprint, made) = match outlined {
-                Some((lo, hi)) => {
-                    (*lo, *hi, "outline: the plan's outline by its tag, its size the schedule's (or its kind's usual)".to_string(), Made::Drawn)
-                }
+                // The documents' size, laid the way the plan draws the unit, at its centre.
+                Some((lo, hi)) => match size {
+                    Some(s) => {
+                        let (dw, dd) = ((hi[0] - lo[0]) / su * 12.0, (hi[1] - lo[1]) / su * 12.0);
+                        let (lo, hi) = laid_in(*lo, *hi, [s[0] * su, s[1] * su]);
+                        let basis = format!(
+                            "the schedule's size laid along the long side of the plan's outline by its tag ({dw:.1} x {dd:.1} in drawn), at its centre"
+                        );
+                        (lo, hi, basis, Made::Drawn)
+                    }
+                    None => (*lo, *hi, "outline: the plan's outline by its tag, its size as drawn".to_string(), Made::Drawn),
+                },
                 None => {
                     let s = size.unwrap_or(rule);
                     let (w, d) = (s[0] * su / 2.0, s[1] * su / 2.0);
@@ -1175,13 +1284,19 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
                 out.every.push(pieces);
                 typed_found.insert(*ti);
             } else {
-                places.entry(*ti).or_default().push((outlined.is_some(), plan_i, pieces));
+                // An agreeing outline before a loose one before none.
+                let rank = match outlined {
+                    Some(_) if loosely(fi) => 1u8,
+                    Some(_) => 0,
+                    None => 2,
+                };
+                places.entry(*ti).or_default().push((rank, plan_i, pieces));
             }
         }
     }
     for (ti, (tag, _)) in todo.iter().enumerate() {
         if let Some(mut p) = places.remove(&ti) {
-            p.sort_by_key(|(outlined, plan_i, _)| (!*outlined, *plan_i));
+            p.sort_by_key(|(rank, plan_i, _)| (*rank, *plan_i));
             out.candidates.push((tag.clone(), p.into_iter().map(|(_, _, pieces)| pieces).collect()));
         }
     }
@@ -1237,11 +1352,16 @@ fn centre(e: &MepEquipment) -> [f64; 2] {
 
 /// Each built roof unit's refrigerant line set to the unit its schedule row pairs it with
 /// (`SERVES`, or the other unit of a shared row: `PAIRED`), when that unit is built: over the roof from the unit to above it, then down to it
-/// (`M-REFRIG-LINESET`, inferred). Units on the plans already (`have`): none twice. How many.
+/// (`M-REFRIG-LINESET`, inferred): its suction line (`REFRIGERANT`) and its liquid line beside it
+/// (`REFRIGERANT LIQUID`), each at the size the drawings print, else the approved submittal's
+/// connection size, else the capacity table's, marked as assumed ([`super::refrigsize`]); each
+/// line names its size's basis. Units on the plans already (`have`): none twice. How many sets.
 pub(crate) fn line_sets(sp: &mut BuildingSpec) -> usize {
-    let rule = super::provenance::rule("M-REFRIG-LINESET");
-    let size = if rule.default_size_in.is_finite() && rule.default_size_in > 0.0 { rule.default_size_in } else { 0.875 };
+    let rule = super::provenance::rule(super::refrigsize::RULE);
+    let words = super::refrigsize::Words::load();
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let mut runs: Vec<MepRun> = Vec::new();
+    let mut first_sizes: Option<(f64, f64)> = None;
     for e in sp.mep.equipment.iter().filter(|e| is_roof(&e.level)) {
         let Some(serves) = e.properties.get("SERVES").or_else(|| e.properties.get("PAIRED")) else { continue };
         let Some(to) =
@@ -1259,44 +1379,143 @@ pub(crate) fn line_sets(sp: &mut BuildingSpec) -> usize {
         let at_to = centre(to);
         // The served unit's spot on the roof's plan, by the two plans' origins.
         let over = [at_to[0] - b_to[0] + b_roof[0], at_to[1] - b_to[1] + b_roof[1]];
-        let basis = rule.basis_for(&format!("{} to {}", e.tag, to.tag));
+        let (suction, liquid) = super::refrigsize::line_sizes(e, to, &words);
+        first_sizes.get_or_insert((suction.size_in, liquid.size_in));
         let id = format!("{}>{}", e.tag, to.tag);
         let up = roof.elevation_ft - below.elevation_ft + e.bottom_ft;
         let top_of_to = to.bottom_ft + to.height_ft;
+        let sheet = e.sources.get("sheet").cloned().unwrap_or_default();
         let mut pieces: Vec<serde_json::Value> = vec![json!({
-            "system": REFRIGERANT, "level": e.level, "points": [from, over], "size_in": [size, 0.0], "bottoms_ft": [e.bottom_ft],
-            "size_source": "rule", "height_source": "rule: at the unit's connections, on its support", "source_sheet": e.sources.get("sheet").cloned().unwrap_or_default(), "id": id,
+            "system": REFRIGERANT, "level": e.level, "points": [from, over], "size_in": [suction.size_in, 0.0], "bottoms_ft": [e.bottom_ft],
+            "height_source": "rule: at the unit's connections, on its support", "source_sheet": sheet, "id": id,
         })];
         if (roof.name != below.name) && up.is_finite() && up > top_of_to {
             pieces.push(json!({
-                "system": REFRIGERANT, "level": to.level, "points": [at_to], "size_in": [size, 0.0], "bottoms_ft": [top_of_to], "top_ft": up,
-                "size_source": "rule", "height_source": "rule: down to the unit it serves", "source_sheet": e.sources.get("sheet").cloned().unwrap_or_default(), "id": id,
+                "system": REFRIGERANT, "level": to.level, "points": [at_to], "size_in": [suction.size_in, 0.0], "bottoms_ft": [top_of_to], "top_ft": up,
+                "height_source": "rule: down to the unit it serves", "source_sheet": sheet, "id": id,
             }));
         }
-        for p in pieces {
-            if let Ok(mut r) = serde_json::from_value::<MepRun>(p) {
-                super::provenance::set_run(&mut r, Made::Inferred, basis.clone());
-                runs.push(r);
-            }
+        let mut set: Vec<MepRun> = pieces.into_iter().filter_map(|p| serde_json::from_value::<MepRun>(p).ok()).collect();
+        for r in &mut set {
+            sized(r, &suction, &rule, &e.tag, &to.tag);
         }
+        let mut beside = liquid_beside(&set, &liquid, upf);
+        for r in &mut beside {
+            sized(r, &liquid, &rule, &e.tag, &to.tag);
+        }
+        runs.extend(set);
+        runs.extend(beside);
     }
     if runs.is_empty() {
         return 0;
     }
-    if !sp.mep.systems.iter().any(|s| s.name == REFRIGERANT) {
-        sp.mep.systems.push(cadaddy_walk3d::MepSystem {
-            name: REFRIGERANT.into(),
-            layer: "M-REFR".into(),
-            kind: cadaddy_walk3d::MepKind::Pipe,
-            size_in: [size, 0.0],
-            bottom_ft: 0.0,
-            show: true,
-            duct_type: None,
-            color_index: 0,
-        });
-    }
-    let n = runs.iter().filter(|r| r.top_ft.is_none()).count();
+    add_line_systems(sp, first_sizes.unwrap_or((rule.default_size_in, rule.default_size_in)));
+    let n = runs.iter().filter(|r| r.system == REFRIGERANT && r.top_ft.is_none()).count();
     sp.mep.runs.extend(runs);
+    n
+}
+
+/// A line set's piece at a line's size, named by what that size is by (inferred, `M-REFRIG-LINESET`).
+fn sized(r: &mut MepRun, line: &super::refrigsize::Sized, rule: &super::provenance::PracticeRule, from: &str, to: &str) {
+    r.size_in = [line.size_in, 0.0];
+    r.size_source = line.source.to_string();
+    super::provenance::set_run(r, Made::Inferred, rule.basis_for(&format!("{from} to {to}; {}", line.basis)));
+}
+
+/// The liquid line's pieces beside a set's suction pieces (`REFRIGERANT LIQUID`, id `<set> liquid`):
+/// the same route moved clear of the suction line, on the roof run's right.
+fn liquid_beside(suction: &[MepRun], liquid: &super::refrigsize::Sized, upf: f64) -> Vec<MepRun> {
+    let dir = suction.iter().find(|r| r.top_ft.is_none() && r.points.len() >= 2).and_then(|r| {
+        let (a, b) = (r.points.first()?, r.points.last()?);
+        Some([b[0] - a[0], b[1] - a[1]])
+    });
+    let side = match dir.map(|[dx, dy]| (dx, dy, dx.hypot(dy))) {
+        Some((dx, dy, len)) if len.is_finite() && len > 1e-9 => [dy / len, -dx / len],
+        _ => [1.0, 0.0],
+    };
+    suction
+        .iter()
+        .map(|r| {
+            let apart = ((r.size_in[0] + liquid.size_in) / 2.0 + LINE_GAP_IN) * upf / 12.0;
+            let mut l = r.clone();
+            l.system = REFRIGERANT_LIQUID.into();
+            l.id = format!("{} liquid", r.id);
+            l.points = r.points.iter().map(|p| [p[0] + side[0] * apart, p[1] + side[1] * apart]).collect();
+            l.storey_points.clear();
+            l.objects.clear();
+            l.corrections.clear();
+            l
+        })
+        .collect()
+}
+
+/// The line set systems, when the spec has none yet: the suction line's and the liquid line's.
+fn add_line_systems(sp: &mut BuildingSpec, (suction, liquid): (f64, f64)) {
+    for (name, size) in [(REFRIGERANT, suction), (REFRIGERANT_LIQUID, liquid)] {
+        if !sp.mep.systems.iter().any(|s| s.name == name) {
+            sp.mep.systems.push(cadaddy_walk3d::MepSystem {
+                name: name.into(),
+                layer: "M-REFR".into(),
+                kind: cadaddy_walk3d::MepKind::Pipe,
+                size_in: [size, 0.0],
+                bottom_ft: 0.0,
+                show: true,
+                duct_type: None,
+                color_index: 0,
+            });
+        }
+    }
+}
+
+/// The line sets sized again (Q6751: after the units took their submittals' connection sizes):
+/// each set [`line_sets`] laid that no one has edited since keeps its route and takes the sizes
+/// the units now give; its liquid line is laid beside it again (added where an older build laid
+/// none). A set one of whose pieces someone edited stays as it is. How many sets.
+pub(crate) fn relay_line_sets(sp: &mut BuildingSpec) -> usize {
+    let rule = super::provenance::rule(super::refrigsize::RULE);
+    let words = super::refrigsize::Words::load();
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let ours = |r: &MepRun| r.made == Made::Inferred && r.basis.starts_with(super::refrigsize::RULE) && r.edited_by.trim().is_empty() && !r.reviewed;
+    let set_of = |r: &MepRun| r.id.trim_end_matches(" liquid").to_string();
+    // Each set: whether every piece of it is ours.
+    let mut sets: BTreeMap<String, bool> = BTreeMap::new();
+    for r in sp.mep.runs.iter().filter(|r| r.system == REFRIGERANT || r.system == REFRIGERANT_LIQUID) {
+        let all = sets.entry(set_of(r)).or_insert(true);
+        *all = *all && ours(r);
+    }
+    let unit =
+        |tag: &str| sp.mep.equipment.iter().find(|e| e.tag.eq_ignore_ascii_case(tag) && !matches!(e.kind.as_str(), "roof_curb" | "equipment_stand"));
+    let mut todo: Vec<(String, String, String, super::refrigsize::Sized, super::refrigsize::Sized)> = Vec::new();
+    for (id, all) in &sets {
+        let Some((a, b)) = id.split_once('>') else { continue };
+        if let (true, Some(e), Some(to)) = (*all, unit(a), unit(b)) {
+            let (s, l) = super::refrigsize::line_sizes(e, to, &words);
+            todo.push((id.clone(), e.tag.clone(), to.tag.clone(), s, l));
+        }
+    }
+    let mut n = 0usize;
+    let mut first: Option<(f64, f64)> = None;
+    for (id, from, to, s, l) in todo {
+        let mut suction: Vec<MepRun> = Vec::new();
+        for r in sp.mep.runs.iter_mut().filter(|r| r.system == REFRIGERANT && r.id == id) {
+            sized(r, &s, &rule, &from, &to);
+            suction.push(r.clone());
+        }
+        if suction.is_empty() {
+            continue;
+        }
+        sp.mep.runs.retain(|r| !(r.system == REFRIGERANT_LIQUID && set_of(r) == id));
+        let mut beside = liquid_beside(&suction, &l, upf);
+        for r in &mut beside {
+            sized(r, &l, &rule, &from, &to);
+        }
+        sp.mep.runs.extend(beside);
+        first.get_or_insert((s.size_in, l.size_in));
+        n += 1;
+    }
+    if let Some(f) = first {
+        add_line_systems(sp, f);
+    }
     n
 }
 
@@ -1524,6 +1743,123 @@ mod tests {
         let mid = (unit.bottom_ft + unit.height_ft / 2.0) * 12.0;
         assert!(dv.aff_in.is_some_and(|h| (h - mid).abs() < 1e-6), "{:?} vs {mid}", dv.aff_in);
         assert!(dv.aff_note.starts_with("connection to HP-7 at the unit"));
+    }
+
+    fn pline(d: &mut Drawing, pts: &[[f64; 2]], closed: bool) {
+        let vertices = pts.iter().map(|p| cadaddy_geom::PolyVertex::with_bulge(cadaddy_geom::Vec2::new(p[0], p[1]), 0.0)).collect();
+        let pl = cadaddy_doc::LwPolyline { vertices, closed, const_width: 0.0, elevation: 0.0, plinegen: false };
+        let _ = d.add(&Space::Model, Common::default(), EntityKind::LwPolyline(pl));
+    }
+
+    fn roof_sheet() -> SheetRef {
+        SheetRef {
+            number: "M-9".into(),
+            level: "R".into(),
+            discipline: "M".into(),
+            kind: "plan".into(),
+            rect: [0.0, -500.0, 1000.0, 500.0],
+            ..Default::default()
+        }
+    }
+
+    fn roof_unit(tag: &str, kind: &str, size_ft: Option<[f64; 3]>) -> Scheduled {
+        Scheduled {
+            tag: tag.into(),
+            kind: kind.into(),
+            kind_from: "title".into(),
+            sheet: "M-0".into(),
+            title: "HEAT PUMP SCHEDULE".into(),
+            size_ft,
+            ..Default::default()
+        }
+    }
+
+    /// Share of `a`'s area inside `b`.
+    fn overlap(a: &MepEquipment, lo: [f64; 2], hi: [f64; 2]) -> f64 {
+        let w = (a.max[0].min(hi[0]) - a.min[0].max(lo[0])).max(0.0);
+        let h = (a.max[1].min(hi[1]) - a.min[1].max(lo[1])).max(0.0);
+        w * h / ((a.max[0] - a.min[0]) * (a.max[1] - a.min[1]))
+    }
+
+    /// Q6752: a unit drawn with its long side north-south is built that way, at the drawn
+    /// outline's centre, its plan size the schedule's (W 33 D 13 in) whichever way the schedule
+    /// lists it, never the schedule's width laid along x.
+    #[test]
+    fn a_unit_drawn_long_side_north_south_is_built_that_way_at_its_outline() {
+        let mut d = Drawing::default();
+        text(&mut d, "HP", 160.0, 120.0);
+        text(&mut d, "3", 163.0, 102.0);
+        // Drawn a little over its size (14 x 34 in), long side vertical.
+        rect(&mut d, [200.0, 100.0], [214.0, 134.0]);
+        let sheet = roof_sheet();
+        let x = roof_unit("HP-3", "heat_pump", Some([33.0 / 12.0, 13.0 / 12.0, 2.5]));
+        let plan = PlanIn { sheet: &sheet, drawing: &d, sheet_upf: 12.0, upf: 12.0 };
+        let r = chosen(place(std::slice::from_ref(&x), std::slice::from_ref(&plan), &[], &[]));
+        let unit = r.equipment.iter().find(|e| e.tag == "HP-3").unwrap_or_else(|| panic!("no unit: {:?}", r.unplaced));
+        let (w, dp) = (unit.max[0] - unit.min[0], unit.max[1] - unit.min[1]);
+        assert!((w - 13.0).abs() < 1e-6 && (dp - 33.0).abs() < 1e-6, "13 (x) by 33 (y): {:?} {:?}", unit.min, unit.max);
+        let c = [(unit.min[0] + unit.max[0]) / 2.0, (unit.min[1] + unit.max[1]) / 2.0];
+        assert!((c[0] - 207.0).abs() < 1e-6 && (c[1] - 117.0).abs() < 1e-6, "at the outline's centre: {c:?}");
+        assert!(overlap(unit, [200.0, 100.0], [214.0, 134.0]) >= 0.9);
+        assert_eq!(unit.properties.get("STATUS").map(String::as_str), Some("drawn"));
+        assert!(unit.sources.get("outline").is_some_and(|o| o.contains("14.0 x 34.0 in drawn")), "{:?}", unit.sources);
+    }
+
+    /// Q6752: two roof units side by side with no schedule size, each tag about as near the
+    /// other's unit (a square heat pump with its tag left of it, a narrow split-system unit
+    /// with its tag below between them) and a keynote's hexagon with its leader by the first
+    /// tag: each unit takes its own drawn outline, the narrow one north-south, and the keynote's
+    /// bubble is no unit.
+    #[test]
+    fn side_by_side_units_each_take_their_own_outline_not_a_keynote_bubble() {
+        let mut d = Drawing::default();
+        text(&mut d, "HP", 161.0, 494.0);
+        text(&mut d, "9", 166.0, 475.0);
+        text(&mut d, "AHP", 271.0, 424.0);
+        text(&mut d, "2", 281.0, 405.0);
+        // The heat pump: a 35 in square right of its tag.
+        rect(&mut d, [216.0, 459.0], [251.0, 494.0]);
+        // The split system's outdoor unit: 10 x 30 in, drawn open (three sides).
+        pline(&mut d, &[[303.0, 459.0], [313.0, 459.0], [313.0, 489.0], [303.0, 489.0]], false);
+        // Keynote 2: its hexagon and leader in one stroke, its number inside.
+        pline(
+            &mut d,
+            &[
+                [174.0, 402.0],
+                [157.0, 429.0],
+                [150.0, 429.0],
+                [144.0, 418.0],
+                [132.0, 418.0],
+                [126.0, 429.0],
+                [132.0, 439.0],
+                [144.0, 439.0],
+                [150.0, 429.0],
+            ],
+            false,
+        );
+        text(&mut d, "2", 135.0, 425.0);
+        let sheet = roof_sheet();
+        let rows = [roof_unit("HP-9", "heat_pump", None), roof_unit("AHP-2", "split_system", None)];
+        let plan = PlanIn { sheet: &sheet, drawing: &d, sheet_upf: 12.0, upf: 12.0 };
+        let r = chosen(place(&rows, std::slice::from_ref(&plan), &[], &[]));
+        let unit = |t: &str| r.equipment.iter().find(|e| e.tag == t).unwrap_or_else(|| panic!("{t}: {:?}", r.unplaced));
+        let hp = unit("HP-9");
+        assert_eq!((hp.min, hp.max), ([216.0, 459.0], [251.0, 494.0]), "the heat pump at its square");
+        let ahp = unit("AHP-2");
+        assert_eq!((ahp.min, ahp.max), ([303.0, 459.0], [313.0, 489.0]), "the narrow unit as drawn, north-south");
+        assert!(r.equipment.iter().all(|e| e.min[0] >= 200.0), "nothing at the keynote's bubble: {:?}", r.equipment);
+    }
+
+    #[test]
+    fn a_kinds_usual_size_takes_a_narrow_unit_never_a_sliver() {
+        // A 3 ft square usual size: a side-discharge unit 10 x 30 in is one, a 12 x 3.8 in box
+        // (a pipe's, a label's) or a 9 ft box is not.
+        assert!(usual_size_error(10.0 / 12.0, 30.0 / 12.0, [3.0, 3.0]).is_some());
+        assert!(usual_size_error(35.0 / 12.0, 35.0 / 12.0, [3.0, 3.0]).is_some_and(|e| e < 0.05));
+        assert!(usual_size_error(12.0 / 12.0, 3.8 / 12.0, [2.0, 2.0]).is_none());
+        assert!(usual_size_error(9.0, 7.0, [3.0, 3.0]).is_none());
+        // The square fits its usual size better than the narrow unit does.
+        assert!(usual_size_error(35.0 / 12.0, 35.0 / 12.0, [3.0, 3.0]) < usual_size_error(10.0 / 12.0, 30.0 / 12.0, [3.0, 3.0]));
     }
 
     /// Q6702: a plan that prints its set's schedule beside its drawing (a small set's roof
@@ -1842,6 +2178,112 @@ mod tests {
         assert_eq!(line_sets(&mut sp2), 1);
         let roof2 = sp2.mep.runs.iter().find(|r| r.level == "Roof").unwrap_or_else(|| panic!("roof run"));
         assert_eq!(roof2.points.last(), Some(&[1224.0, 112.0]));
+    }
+
+    /// Q6751: a line set's two lines take the approved submittal's connection sizes (the unit
+    /// bought, a substitution's), not a capacity rule of thumb for the scheduled unit; with no
+    /// submittal they take the capacity table's, marked as assumed. Laid again when the units
+    /// take their sizes later, a line set someone edited stays.
+    #[test]
+    fn a_line_sets_lines_take_the_approved_submittals_connection_sizes() {
+        use super::super::refrigsize::{FROM_KEY, LIQUID_KEY, SUCTION_KEY};
+        let lv = |name: &str, el: f64| cadaddy_walk3d::Level {
+            name: name.into(),
+            elevation_ft: el,
+            height_ft: 10.0,
+            ceiling_ft: 8.0,
+            region: None,
+            base: Some([0.0, 0.0]),
+            attr: None,
+            sheet: None,
+        };
+        let unit = |tag: &str, kind: &str, level: &str, at: [f64; 2], props: &[(&str, &str)]| MepEquipment {
+            tag: tag.into(),
+            kind: kind.into(),
+            level: level.into(),
+            min: at,
+            max: [at[0] + 36.0, at[1] + 36.0],
+            bottom_ft: 1.5,
+            height_ft: 3.0,
+            properties: props.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        let mut sp = BuildingSpec { units_per_foot: 12.0, levels: vec![lv("Level 1", 0.0), lv("Roof", 12.0)], ..Default::default() };
+        // A 3-ton unit scheduled "per manufacturer"; its approved substitute's sheet gives 3/4 and 3/8.
+        sp.mep.equipment.push(unit(
+            "CU-1",
+            "heat_pump",
+            "Roof",
+            [0.0, 0.0],
+            &[
+                ("SERVES", "AHU-1"),
+                ("NOMINAL", "3"),
+                ("REFRIGERANT PIPING", "PER MANUFACTURER"),
+                (SUCTION_KEY, "0.75"),
+                (LIQUID_KEY, "0.375"),
+                (FROM_KEY, "submittal made-up.pdf p.4"),
+            ],
+        ));
+        sp.mep.equipment.push(unit("AHU-1", "fan_coil_unit", "Level 1", [600.0, 0.0], &[]));
+        // A 1-ton unit no submittal sizes: the capacity table's, assumed.
+        sp.mep.equipment.push(unit("CU-2", "heat_pump", "Roof", [0.0, 300.0], &[("SERVES", "AHU-2"), ("NOMINAL", "1")]));
+        sp.mep.equipment.push(unit("AHU-2", "fan_coil_unit", "Level 1", [600.0, 300.0], &[]));
+        assert_eq!(line_sets(&mut sp), 2);
+        let pieces = |sp: &BuildingSpec, set: &str, system: &str| -> Vec<MepRun> {
+            sp.mep.runs.iter().filter(|r| r.system == system && r.id.trim_end_matches(" liquid") == set).cloned().collect()
+        };
+        let suction = pieces(&sp, "CU-1>AHU-1", REFRIGERANT);
+        let liquid = pieces(&sp, "CU-1>AHU-1", REFRIGERANT_LIQUID);
+        assert_eq!((suction.len(), liquid.len()), (2, 2), "each line over the roof and down");
+        for r in &suction {
+            assert_eq!((r.size_in[0], r.size_source.as_str()), (0.75, "submittal"), "{r:?}");
+            assert!(r.basis.contains("made-up.pdf p.4") && r.basis.contains("suction 3/4"), "{}", r.basis);
+        }
+        for r in &liquid {
+            assert_eq!((r.size_in[0], r.size_source.as_str()), (0.375, "submittal"), "{r:?}");
+            assert!(r.basis.contains("liquid 3/8"), "{}", r.basis);
+        }
+        // The liquid line runs beside the suction line, clear of it.
+        let (s0, l0) = (suction.iter().find(|r| r.top_ft.is_none()), liquid.iter().find(|r| r.top_ft.is_none()));
+        let (Some(s0), Some(l0)) = (s0, l0) else { panic!("roof runs") };
+        let apart = (s0.points[0][1] - l0.points[0][1]).abs();
+        assert!((apart - (0.75 + 0.375) / 2.0 - LINE_GAP_IN).abs() < 1e-9, "{apart}");
+        for r in pieces(&sp, "CU-2>AHU-2", REFRIGERANT).iter().chain(pieces(&sp, "CU-2>AHU-2", REFRIGERANT_LIQUID).iter()) {
+            assert_eq!(r.size_source, "rule", "{r:?}");
+            assert!(r.basis.contains("assumed") && r.basis.contains("12000 Btu/h"), "{}", r.basis);
+        }
+        assert_eq!(pieces(&sp, "CU-2>AHU-2", REFRIGERANT)[0].size_in[0], 0.375);
+        assert_eq!(pieces(&sp, "CU-2>AHU-2", REFRIGERANT_LIQUID)[0].size_in[0], 0.25);
+        assert!(sp.mep.systems.iter().any(|s| s.name == REFRIGERANT_LIQUID));
+        // CU-2's submittal read later: its set is laid again at its sizes; CU-1's set, edited by
+        // hand, stays as it is.
+        if let Some(e) = sp.mep.equipment.iter_mut().find(|e| e.tag == "CU-2") {
+            e.properties.insert(SUCTION_KEY.into(), "0.5".into());
+            e.properties.insert(LIQUID_KEY.into(), "0.25".into());
+            e.properties.insert(FROM_KEY.into(), "submittal other.pdf p.2".into());
+        }
+        if let Some(r) = sp.mep.runs.iter_mut().find(|r| r.id == "CU-1>AHU-1 liquid") {
+            r.edited_by = "a reviewer".into();
+        }
+        // An older build laid CU-2's set with no liquid line, and its route was moved since.
+        let before = sp.mep.runs.len();
+        sp.mep.runs.retain(|r| r.id != "CU-2>AHU-2 liquid");
+        for r in sp.mep.runs.iter_mut().filter(|r| r.id == "CU-2>AHU-2") {
+            for p in &mut r.points {
+                p[1] += 100.0;
+            }
+        }
+        let route: Vec<Vec<[f64; 2]>> = pieces(&sp, "CU-2>AHU-2", REFRIGERANT).iter().map(|r| r.points.clone()).collect();
+        assert_eq!(relay_line_sets(&mut sp), 1);
+        assert_eq!(sp.mep.runs.len(), before, "its liquid line laid beside it again");
+        let now = pieces(&sp, "CU-2>AHU-2", REFRIGERANT);
+        assert!(now.iter().all(|r| r.size_in[0] == 0.5 && r.size_source == "submittal" && r.basis.contains("other.pdf p.2")), "{now:?}");
+        assert_eq!(now.iter().map(|r| r.points.clone()).collect::<Vec<_>>(), route, "its route kept");
+        let liq = pieces(&sp, "CU-2>AHU-2", REFRIGERANT_LIQUID);
+        assert_eq!(liq.len(), 2);
+        assert!(liq.iter().all(|r| r.size_in[0] == 0.25 && r.points[0][1] < route[0][0][1]), "{liq:?}");
+        assert_eq!(pieces(&sp, "CU-1>AHU-1", REFRIGERANT).len(), 2);
+        assert_eq!(pieces(&sp, "CU-1>AHU-1", REFRIGERANT_LIQUID).len(), 2);
     }
 
     /// A floor plan's duct label naming the unit (`S OAU-2`, no unit by it) is no place for it:
