@@ -164,6 +164,7 @@ pub(crate) mod fixturefit;
 pub(crate) mod floorasm;
 pub(crate) mod floortypes;
 pub mod fourd;
+pub(crate) mod fpsupervise;
 pub mod framing;
 pub mod furnish;
 pub(crate) mod furniture;

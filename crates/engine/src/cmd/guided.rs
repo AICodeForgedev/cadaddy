@@ -7936,6 +7936,8 @@ fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     mep.runs.extend(cond.mep.runs.iter().cloned());
     mep.runs.extend(fp.mep.runs.iter().cloned());
     mep.terminals.extend(fp.mep.terminals.iter().cloned());
+    // The supervised valves the FP documents call out (Q6811): their switches go on in the build.
+    mep.equipment.extend(fp.mep.equipment.iter().cloned());
     // A spec already stored (a re-run) takes the reading now; the BIM build puts it into the
     // spec it drafts in any case.
     if let Ok((mut sp, true)) = super::bspec::current(s, "mep_read") {
@@ -8002,6 +8004,9 @@ fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             fp.fp_sheets,
             fp.sources.iter().filter(|x| x.kind == "shop_drawing").count()
         ));
+    }
+    if fp.valves > 0 {
+        trade_summary.push_str(&format!("; {} supervised sprinkler valve(s) and flow point(s) called out", fp.valves));
     }
     // A sprinklered building with no FP source (Q6739): the input it needs, and the sprinkler shop
     // drawings in the project's folder the job wasn't given, offered.
@@ -8657,6 +8662,8 @@ fn bim_step(s: &mut Session, job: &GuidedJob, step: &str, started: web_time::Ins
 
 fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     job.mark_fates.clear();
+    // The fire alarm shop drawings' inputs for the sprinkler switches (Q6811).
+    let mut fa_shop_inputs = SprinklerFa::default();
     // A general note's panelboard height to top (`PANELBOARDS 6'-6" AFF TO TOP`), for the panels
     // once their properties are filled.
     let mut panel_top: Option<(f64, String)> = None;
@@ -10610,7 +10617,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         // The approved fire alarm shop drawings among the submittals supersede the design
         // plans' notification appliances on the levels they lay onto (Q6495).
         if !job.submittals.is_empty() {
-            fa_shop_step(s, job, &mut devices);
+            fa_shop_inputs = fa_shop_step(s, job, &mut devices);
         }
         let report = designation_report(&devices);
         if !report.is_empty() {
@@ -11609,6 +11616,12 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         result["fa_outputs_error"] = json!(e.to_string());
     }
     bim_step(s, job, "fire alarm outputs", t);
+    // The sprinkler valves' tamper and waterflow switches, each on its fire alarm input (Q6811).
+    let t = web_time::Instant::now();
+    if let Err(e) = fa_supervisory_step(s, job, &fa_shop_inputs, &mut result) {
+        result["fa_supervisory_error"] = json!(e.to_string());
+    }
+    bim_step(s, job, "sprinkler supervisory switches", t);
     // Everything the sheets place is placed: the placer and the sheet linework it fits go.
     drop(placer);
     // The feeders' conduit, gear to gear (proposed).
@@ -12391,14 +12404,40 @@ fn fate(job: &mut GuidedJob, handle: &str, f: MarkFate) {
 /// each plan laid onto its level by its room numbers, its appliances in the place of the design
 /// plans' notification devices there; the design devices it shows nothing near left out as
 /// review items; the legend's quantities checked. Said in the job's log and findings.
-fn fa_shop_step(s: &Session, job: &mut GuidedJob, devices: &mut Vec<super::readers::ReadDevice>) {
+fn fa_shop_step(s: &Session, job: &mut GuidedJob, devices: &mut Vec<super::readers::ReadDevice>) -> SprinklerFa {
     let clock = web_time::Instant::now();
     let (shops, unread) = super::fashop::read_files(&job.submittals);
     for (f, e) in &unread {
         progress_line(&format!("  fire alarm shop drawings: {f} not read: {e}"));
     }
     if shops.is_empty() {
-        return;
+        return SprinklerFa::default();
+    }
+    // The inputs its points lists give the sprinkler switches, and the switches its plans draw
+    // (each an input too, by its address), for the supervision step (Q6811).
+    let mut sprinkler = SprinklerFa { inputs: shops.iter().flat_map(|x| x.sprinkler_inputs.iter().cloned()).collect(), drawn: Vec::new() };
+    for shop in &shops {
+        for plan in &shop.plans {
+            for dv in &plan.devices {
+                let Some((kind, _)) = dv.row.and_then(|r| shop.legend.get(r)).and_then(super::fashop::LegendRow::kind) else { continue };
+                if !matches!(kind, "tamper_switch" | "flow_switch") {
+                    continue;
+                }
+                let level = if plan.level.is_empty() { String::new() } else { super::printmep::level_name(&plan.level) };
+                let address = if dv.address.is_empty() { format!("{} p{} {kind}", shop.doc, plan.page) } else { dv.address.to_ascii_uppercase() };
+                sprinkler.drawn.push((kind.to_string(), level.clone(), address.clone()));
+                if !sprinkler.inputs.iter().any(|i| i.address == address) {
+                    sprinkler.inputs.push(super::fpsupervise::FaInput {
+                        address,
+                        text: kind.replace('_', " "),
+                        tamper: kind == "tamper_switch",
+                        flow: kind == "flow_switch",
+                        level,
+                        source: format!("{} p{}", shop.doc, plan.page),
+                    });
+                }
+            }
+        }
     }
     let upf = super::bspec::current(s, "bim_build").ok().map(|(sp, _)| sp.units_per_foot).filter(|u| u.is_finite() && *u > 0.0).unwrap_or(12.0);
     let rooms: Vec<super::fashop::ModelRoom> = job_rooms(job)
@@ -12489,6 +12528,15 @@ fn fa_shop_step(s: &Session, job: &mut GuidedJob, devices: &mut Vec<super::reade
             false,
         );
     }
+    sprinkler
+}
+
+/// What the fire alarm shop drawings give the sprinkler switches (Q6811): their addressed inputs,
+/// and the switches their plans draw (kind, level, address).
+#[derive(Clone, Debug, Default)]
+struct SprinklerFa {
+    inputs: Vec<super::fpsupervise::FaInput>,
+    drawn: Vec<(String, String, String)>,
 }
 
 /// What a read device is: its sheet's or legend's kind, else its mark's.
@@ -26446,6 +26494,88 @@ fn scoped_keynotes_step(s: &mut Session, pages: &[(String, cadaddy_doc::Drawing)
 /// branch conduit) and fire alarm modules (per the sequence of operations), and the code check of
 /// the ducts through rated walls with no damper. Review findings and RFIs for what the documents
 /// leave open. After the build: `place` puts a sheet point onto its level's plan.
+/// The sprinkler valves the fire protection documents call out (read with the FP, as elements:
+/// [`super::fpsupervise`]) each given its tamper and waterflow switches as fire alarm initiating
+/// devices at the valve, each on the input the fire alarm documents give it (the addressed points
+/// of its sheets and shop drawings, the switches their plans draw), the floor systems' first. A
+/// switch they give none is a conflict between the documents: built as the field would install it
+/// (a monitor module beside it, inferred, the design kept beside) and raised as an RFI by the
+/// requirements (`FA-SUPERVISORY-INPUT`); said in the job's findings.
+fn fa_supervisory_step(s: &mut Session, job: &mut GuidedJob, shop: &SprinklerFa, result: &mut Value) -> crate::Result<()> {
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    if !sp.mep.equipment.iter().any(|e| e.kind == super::fpsupervise::VALVE_KIND) {
+        return Ok(());
+    }
+    // The fire alarm sheets of the set: their points lists and risers.
+    let mut pages: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> = Vec::new();
+    {
+        let d = s.doc()?;
+        for r in job_sheet_refs(job).into_iter().filter(|r| r.discipline.eq_ignore_ascii_case("FA")).take(MAX_PAGES_READ_AGAIN) {
+            pages.push((r.number.clone(), cadaddy_mepfix::sheet_facts::texts(&super::printmep::sheet_drawing(d, &r))));
+        }
+    }
+    let mut inputs = super::fpsupervise::fa_inputs(&pages);
+    drop(pages);
+    for i in &shop.inputs {
+        if !inputs.iter().any(|x| x.address == i.address) {
+            inputs.push(i.clone());
+        }
+    }
+    // The switches the design's fire alarm plans draw (when no shop drawing plan draws any).
+    let mut drawn = shop.drawn.clone();
+    if drawn.is_empty() {
+        for dv in &job.devices {
+            let kind = device_kind_of(dv);
+            if matches!(kind, "tamper_switch" | "flow_switch") {
+                let level = if dv.level.is_empty() { String::new() } else { super::printmep::level_name(&dv.level) };
+                let address = format!("{} {}", if dv.tag.is_empty() { kind } else { dv.tag.as_str() }, dv.sheet);
+                drawn.push((kind.to_string(), level.clone(), address.clone()));
+                inputs.push(super::fpsupervise::FaInput {
+                    address,
+                    text: kind.replace('_', " "),
+                    tamper: kind == "tamper_switch",
+                    flow: kind == "flow_switch",
+                    level,
+                    source: dv.sheet.clone(),
+                });
+            }
+        }
+    }
+    let done = super::fpsupervise::supervise(&mut sp, &inputs, &drawn);
+    let new: BTreeSet<String> = done.new.iter().map(|t| t.to_ascii_uppercase()).collect();
+    let made = build_new_mep(s, sp, Vec::new(), &new)?;
+    progress_line(&format!(
+        "  sprinkler supervision: {} valves and flow points; {} tamper and {} waterflow switches ({} drawn by the fire alarm plans); {} of {} fire alarm inputs taken; {} switches with no fire alarm input (RFIs), {} monitor modules set (inferred)",
+        done.valves,
+        done.tamper_switches,
+        done.flow_switches,
+        done.drawn_by_fa,
+        done.addressed,
+        done.inputs,
+        done.no_input.len(),
+        done.modules.len()
+    ));
+    if !done.no_input.is_empty() {
+        job.add_finding(
+            StageName::BimBuild,
+            "Sprinkler switches with no fire alarm input",
+            &format!(
+                "{} tamper or waterflow switches the fire protection documents call for have no input on the fire alarm drawings (a conflict between the documents): each is built with a monitor module beside it (inferred) and raised as an RFI ({})",
+                done.no_input.len(),
+                done.no_input.iter().take(12).map(|(s, v)| format!("{s} on {v}")).collect::<Vec<_>>().join("; ")
+            ),
+            2,
+            vec!["Ask the fire alarm designer to add inputs for these switches".into()],
+            None,
+            false,
+        );
+    }
+    let mut v = done.to_json();
+    v["elements"] = json!(made.len());
+    result["fa_supervisory"] = v;
+    Ok(())
+}
+
 /// The fire alarm's outputs (read by [`dampers_step`] off the sequence pages) and the schedule
 /// notes tying equipment to the fire alarm, against the model as built (Q6647): a fire alarm
 /// control (relay) module set beside each object with none on the drawings, inferred with its

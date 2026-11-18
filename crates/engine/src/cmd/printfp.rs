@@ -1054,6 +1054,11 @@ pub(crate) struct FpRead {
     pub other_trade_pages: Vec<String>,
     pub duplicates: usize,
     pub warnings: Vec<String>,
+    /// The supervised valves' callouts read on every page (Q6811, [`super::fpsupervise`]).
+    pub callouts: Vec<super::fpsupervise::Callout>,
+    /// The valves built (in `mep.equipment`) and those no place could be found for.
+    pub valves: usize,
+    pub valves_unplaced: Vec<super::fpsupervise::Valve>,
 }
 
 impl FpRead {
@@ -1069,7 +1074,15 @@ impl FpRead {
     }
     /// The `source_sheet` names of what was read (for a re-read to replace).
     pub fn source_names(&self) -> Vec<String> {
-        self.sources.iter().map(|s| s.source.clone()).collect()
+        let mut v: Vec<String> = self.sources.iter().map(|s| s.source.clone()).collect();
+        for e in self.mep.equipment.iter().filter(|e| e.kind == super::fpsupervise::VALVE_KIND) {
+            if let Some(sh) = e.sources.get("sheet")
+                && !v.contains(sh)
+            {
+                v.push(sh.clone());
+            }
+        }
+        v
     }
     pub fn to_json(&self) -> Value {
         let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
@@ -1085,6 +1098,10 @@ impl FpRead {
             "sources": self.sources.iter().map(SourceRead::to_json).collect::<Vec<_>>(),
             "unplaced": self.unplaced.iter().map(|(p, w)| json!({"page": p, "why": w})).collect::<Vec<_>>(),
             "missing": self.missing(), "warnings": self.warnings,
+            "supervised_valves": {"callouts": self.callouts.len(), "built": self.valves,
+                "by_kind": self.mep.equipment.iter().filter(|e| e.kind == super::fpsupervise::VALVE_KIND)
+                    .fold(BTreeMap::<String, usize>::new(), |mut m, e| { *m.entry(e.properties.get("VALVE_TYPE").cloned().unwrap_or_default()).or_default() += 1; m }),
+                "unplaced": self.valves_unplaced.iter().map(|v| json!({"kind": v.kind, "text": v.text, "sources": v.sources})).collect::<Vec<_>>()},
             "rules": {"symbols": rules().symbols.source, "bars": rules().bars.source, "heights": rules().heights.source, "pages": rules().pages.source},
         })
     }
@@ -1259,6 +1276,11 @@ fn read_set_sheets(out: &mut FpRead, d: &Drawing, sheets: &[SheetRef], upf: f64,
         let page = read_page(&sub, u);
         let k = if paper.is_some() { upf / sheet_upf } else { 1.0 };
         let at = printmep::placement(sh, k);
+        // The supervised valves its callouts name, on each level it covers (Q6811).
+        let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+        for level in levels_of(sh) {
+            out.callouts.extend(super::fpsupervise::callouts(&texts, &sh.number, Some((&level, &|p| at.apply(p)))));
+        }
         if page.heads.is_empty() && page.pipes.is_empty() {
             out.warnings.push(format!("{}: no sprinkler heads or pipe read on this fire protection plan", sh.number));
         }
@@ -1391,6 +1413,20 @@ fn place_views<'a>(page: &Drawing, floors: &'a [Floor<'a>], title_level: Option<
         }
     }
     Ok(views)
+}
+
+/// The plan view whose room numbers are nearest a page point, within the reach.
+fn view_index(views: &[View], p: P) -> Option<usize> {
+    let reach_ft = rules().pages.view_reach_ft;
+    views
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            let d = v.tags_at.iter().map(|t| dist(*t, p)).fold(f64::INFINITY, f64::min);
+            (d <= reach_ft * v.page_upf).then_some((i, d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 /// A page's reading split by its plan views: each head and pipe piece goes to the view whose
@@ -1690,7 +1726,11 @@ fn read_shop_drawings(out: &mut FpRead, d: &Drawing, sheets: &[SheetRef], upf: f
                 continue;
             }
             let fp = read_page(&page, 1.0);
+            // The supervised valves its callouts name (Q6811): where the page has plan views, those
+            // in a view on its floor at their place; the others (a riser diagram) by their words.
+            let page_calls = super::fpsupervise::callouts(&texts, &source, Some(("", &|p| p)));
             if fp.heads.is_empty() {
+                out.callouts.extend(page_calls.into_iter().map(super::fpsupervise::Callout::unplaced));
                 continue;
             }
             let title_level = cadaddy_mepfix::sheet_facts::identify_sheet(&texts)
@@ -1723,8 +1763,21 @@ fn read_shop_drawings(out: &mut FpRead, d: &Drawing, sheets: &[SheetRef], upf: f
                         let levels = levels_of(view.floor.sh);
                         add_source(out, part, &*view.to, upf, &levels, &source, "shop_drawing", how, ceiling_of, (i == 0).then_some(&table));
                     }
+                    for c in &page_calls {
+                        match c.at.and_then(|p| view_index(&views, p)).and_then(|i| views.get(i)) {
+                            Some(view) => {
+                                for level in levels_of(view.floor.sh) {
+                                    out.callouts.push(c.on_plan(&level, &*view.to));
+                                }
+                            }
+                            None => out.callouts.push(c.clone().unplaced()),
+                        }
+                    }
                 }
-                Err(why) => out.unplaced.push((source, why)),
+                Err(why) => {
+                    out.callouts.extend(page_calls.into_iter().map(super::fpsupervise::Callout::unplaced));
+                    out.unplaced.push((source, why));
+                }
             }
         }
     }
@@ -1736,9 +1789,29 @@ pub(crate) fn read(d: &Drawing, sheets: &[SheetRef], upf: f64, submittals: &[Str
     let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
     let mut out = FpRead::default();
     read_set_sheets(&mut out, d, sheets, upf, ceiling_of);
+    // The FP sheets that are no plan (riser diagrams, details): their valve callouts (Q6811).
+    for sh in sheets.iter().filter(|s| s.discipline.eq_ignore_ascii_case("FP") && !s.builds()) {
+        if out.callouts.len() >= MAX_SET_ITEMS {
+            break;
+        }
+        let texts = cadaddy_mepfix::sheet_facts::texts(&printmep::sheet_drawing(d, sh));
+        out.callouts.extend(super::fpsupervise::callouts(&texts, &sh.number, None));
+    }
     let files = shop_drawing_files(submittals, prints);
     read_shop_drawings(&mut out, d, sheets, upf, &files, ceiling_of);
-    if !out.mep.runs.is_empty() || !out.mep.terminals.is_empty() {
+    // The supervised valves (Q6811): one per valve however many pages print it, each at its place.
+    let valves = super::fpsupervise::merge(&out.callouts, upf);
+    let before = out.mep.equipment.len();
+    out.valves_unplaced = super::fpsupervise::into_equipment(&valves, &mut out.mep, &[], upf);
+    out.valves = out.mep.equipment.len().saturating_sub(before);
+    for v in &out.valves_unplaced {
+        out.warnings.push(format!(
+            "{} ({}): a supervised valve with no floor or place to stand on (no fire protection read on any floor); not built",
+            v.text,
+            v.sources.join(", ")
+        ));
+    }
+    if !out.mep.runs.is_empty() || !out.mep.terminals.is_empty() || out.valves > 0 {
         ensure_system(&mut out.mep);
     }
     out

@@ -2841,7 +2841,9 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
             );
             continue;
         }
-        if kind.ends_with("_damper") || matches!(kind.as_str(), "damper_power_box" | "fa_control_module" | "fa_monitor_module") {
+        if kind.ends_with("_damper")
+            || matches!(kind.as_str(), "damper_power_box" | "fa_control_module" | "fa_monitor_module" | "fa_tamper_switch" | "fa_flow_switch")
+        {
             let damper = kind.ends_with("_damper");
             let ours = prop("SCOPE").starts_with("ours");
             add(
@@ -2865,7 +2867,8 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                     size: if damper { prop("DUCT_SIZE") } else { prop("SIZE") },
                     unit: "each",
                     net: 1.0,
-                    status: if damper { "firm" } else { "rule" },
+                    // A sprinkler switch the documents name is firm (Q6811).
+                    status: if damper || prop("PROVENANCE") == "drawn" { "firm" } else { "rule" },
                     rule: (!damper).then(|| if prop("RULE").is_empty() { prop("BASIS") } else { prop("RULE") }).filter(|r| !r.is_empty()),
                     // A module the drawings show none of, set by the build (Q6647): inferred work.
                     made: if !damper && prop("STATUS") == "inferred" { "inferred" } else { "" },

@@ -1,0 +1,57 @@
+{
+  "source": "IBC 903.4 (valves controlling the water supply of an automatic sprinkler system, and its waterflow switches, are electrically supervised by a listed fire alarm control unit) and NFPA 72 (waterflow and valve supervisory initiating devices, each on its own monitored input); trade practice for the valves of a riser",
+  "valves": [
+    {"kind": "floor_control", "name": "floor control valve assembly", "any": ["FLOOR CONTROL", "FCV", "FCA", "ZONE CONTROL", "SECTIONAL CONTROL", "CONTROL VALVE ASSEMBLY"], "none": [], "tamper": true, "flow": true,
+     "basis": "trade practice and IBC 903.4: a floor (zone) control valve assembly is a supervised indicating control valve with the waterflow switch of the floor's system"},
+    {"kind": "alarm_valve", "name": "alarm check valve", "any": ["ALARM CHECK", "ALARM VALVE"], "none": [], "tamper": false, "flow": true,
+     "basis": "NFPA 72 and IBC 903.4: an alarm valve's waterflow (pressure) switch is a monitored waterflow initiating device"},
+    {"kind": "dry_pipe_valve", "name": "dry pipe / preaction / deluge valve", "any": ["DRY PIPE VALVE", "DRY-PIPE VALVE", "DRYPIPE VALVE", "PREACTION VALVE", "PRE-ACTION VALVE", "DELUGE VALVE"], "none": [], "tamper": false, "flow": true,
+     "basis": "NFPA 72 and IBC 903.4: the valve's waterflow (alarm pressure) switch is a monitored waterflow initiating device"},
+    {"kind": "riser_manifold", "name": "sprinkler riser manifold", "any": ["RISER MANIFOLD", "RISER ASSEMBLY", "SYSTEM RISER", "RISER CHECK"], "none": [], "tamper": false, "flow": true,
+     "basis": "trade practice and IBC 903.4: a sprinkler system's riser manifold carries the system's waterflow switch"},
+    {"kind": "post_indicator", "name": "post indicator valve", "any": ["POST INDICATOR", "PIV", "WALL INDICATOR", "WIV"], "none": [], "tamper": true, "flow": false,
+     "basis": "IBC 903.4: a valve controlling the water supply of a sprinkler system is electrically supervised (a tamper switch)"},
+    {"kind": "os_and_y", "name": "OS&Y gate valve", "any": ["OS&Y", "OS & Y", "OS+Y", "OSY", "OUTSIDE STEM", "OUTSIDE SCREW"], "none": [], "tamper": true, "flow": false,
+     "basis": "IBC 903.4: a valve controlling the water supply of a sprinkler system is electrically supervised (a tamper switch)"},
+    {"kind": "butterfly", "name": "butterfly control valve", "any": ["BUTTERFLY"], "none": ["DRAIN", "TEST"], "tamper": true, "flow": false,
+     "basis": "IBC 903.4: a valve controlling the water supply of a sprinkler system is electrically supervised (a tamper switch)"},
+    {"kind": "control_valve", "name": "sprinkler control valve", "any": ["CONTROL VALVE", "INDICATING VALVE", "SHUTOFF VALVE", "SHUT-OFF VALVE", "SHUT OFF VALVE", "SUPERVISED VALVE"], "none": ["HOSE", "DRAIN", "TEST", "RELIEF", "CHECK", "PRESSURE REDUCING", "PRV", "TEMPERATURE", "BALANCING", "MIXING"], "tamper": true, "flow": false,
+     "basis": "IBC 903.4: a valve controlling the water supply of a sprinkler system is electrically supervised (a tamper switch)"}
+  ],
+  "match_order": ["floor_control", "alarm_valve", "dry_pipe_valve", "riser_manifold", "post_indicator", "os_and_y", "butterfly", "control_valve"],
+  "tamper_words": ["TAMPER", "SUPERVISORY SWITCH", "VALVE SUPERVISORY", "SUPERVISORY"],
+  "flow_words": ["FLOW SWITCH", "WATERFLOW", "WATER FLOW", "FLOWSWITCH"],
+  "note_words": ["SHALL", "PROVIDE", "REQUIRE", "ALL ", "CONTRACTOR", "PER NFPA", "IN ACCORDANCE"],
+  "legend_words": ["LEGEND", "SYMBOLS", "ABBREVIATIONS", "SYMBOL LIST"],
+  "group_gap_h": 1.9,
+  "group_join_h": 1.5,
+  "attach_reach_h": 10.0,
+  "legend_reach_h": 60.0,
+  "max_callout_chars": 140,
+  "max_switch_label_chars": 40,
+  "same_valve_ft": 3.0,
+  "valve_box_in": 12.0,
+  "default_bottom_ft": 6.0,
+  "heights_source": "trade practice: a riser's control valves are set where they can be reached, about 5-7 ft above the floor, unless the documents print a height",
+  "riser_source": "trade practice: a sprinkler system's control valves and flow switches are at its riser; a valve the documents give no plan place stands beside the riser's valve on its level, else at the start of the level's largest sprinkler main",
+  "level_source": "trade practice: a riser valve whose floor the documents don't give is at the riser's base, on the lowest floor the fire protection reaches",
+  "switch": {
+    "tamper_kind": "fa_tamper_switch",
+    "tamper_name": "valve supervisory (tamper) switch",
+    "flow_kind": "fa_flow_switch",
+    "flow_name": "waterflow switch",
+    "box_in": [4.0, 4.0, 4.0]
+  },
+  "module": {
+    "kind": "fa_monitor_module",
+    "name": "fire alarm addressable monitor module (sprinkler supervisory / waterflow)",
+    "box_in": [4.0, 4.0, 2.5],
+    "source": "NFPA 72 and IBC 903.4: each waterflow and valve supervisory switch reports to the fire alarm control unit on a monitored input; one addressable monitor module (a dual one for two switches) at the valve, the usual way a field crew connects a switch the fire alarm drawings left off"
+  },
+  "inputs": {
+    "max_chars": 70,
+    "reach_x_h": 14.0,
+    "reach_y_h": 3.5,
+    "source": "a fire alarm drawing's addressed input (its points list or riser: an address beside text that names a tamper, supervisory or waterflow switch)"
+  }
+}

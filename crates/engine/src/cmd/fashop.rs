@@ -192,6 +192,8 @@ pub(crate) struct FaShop {
     /// The loop addresses (`L1.04`: loop and device) the pages that are no plan list (the riser
     /// diagram), and the plans' (Q6691).
     pub riser_loop: BTreeSet<String>,
+    /// The addressed inputs its pages list for sprinkler tamper and waterflow switches (Q6811).
+    pub sprinkler_inputs: Vec<super::fpsupervise::FaInput>,
 }
 
 impl FaShop {
@@ -437,6 +439,10 @@ pub(crate) fn read_pages(doc: &str, pages: &[(u32, Drawing)]) -> Option<FaShop> 
     let mut legend_shapes: BTreeMap<Shape, Vec<usize>> = BTreeMap::new();
     let mut legend_box: Option<[f64; 4]> = None;
     let page_texts: Vec<Vec<TextItem>> = pages.iter().map(|(_, d)| sheet_facts::texts(d)).collect();
+    // The sprinkler switches' inputs its points lists and riser give (Q6811).
+    let named: Vec<(String, Vec<TextItem>)> = pages.iter().zip(&page_texts).map(|((p, _), t)| (format!("{doc} p{p}"), t.clone())).collect();
+    shop.sprinkler_inputs = super::fpsupervise::fa_inputs(&named);
+    drop(named);
     // The device legend: a QTY | DESCRIPTION table naming fire alarm devices, the one whose rows
     // draw the most symbols (a bill of materials lists the same words, drawing none).
     let mut best = 0usize;

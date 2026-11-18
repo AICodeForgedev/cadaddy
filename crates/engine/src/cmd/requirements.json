@@ -234,6 +234,21 @@
       "propose": "none"
     },
     {
+      "id": "FA-SUPERVISORY-INPUT",
+      "object": "sprinkler tamper or waterflow switch",
+      "trade": "fire alarm",
+      "kinds": ["equipment"],
+      "needs": ["fa_input"],
+      "from_build": "fa_supervisory",
+      "build_kinds": ["device"],
+      "what": "an input on the fire alarm drawings (a monitor module and its address)",
+      "basis": "IBC 903.4: valves controlling the water supply of a sprinkler system and its waterflow switches are electrically supervised by the fire alarm control unit; NFPA 72: each waterflow and valve supervisory switch is a monitored initiating device",
+      "ask": "Which fire alarm input monitors this switch?",
+      "step": "rough_in",
+      "severity": "medium",
+      "propose": "none"
+    },
+    {
       "id": "E-FEEDER-ROW-LOAD",
       "object": "feeder row",
       "trade": "electrical",
