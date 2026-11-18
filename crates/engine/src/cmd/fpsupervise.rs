@@ -661,40 +661,68 @@ pub(crate) fn into_equipment(valves: &[Valve], mep: &mut Mep, levels: &[(String,
             v.position_basis = format!("on the sprinkler pipe nearest its callout ({:.0} ft off), {}", d / upf, v.position_basis);
         }
     }
-    let placed: Vec<(String, P)> = done.iter().filter_map(|v| v.at.map(|p| (v.level.clone(), p))).collect();
+    // Each valve's tag, in order (a valve set beside another names it).
+    let mut tags: BTreeSet<String> = mep.equipment.iter().map(|e| e.tag.to_ascii_uppercase()).collect();
+    let mut n = 0usize;
+    let names: Vec<String> = done
+        .iter()
+        .map(|_| {
+            loop {
+                n += 1;
+                let t = format!("FPV-{n}");
+                if !tags.contains(&t) || n > 100_000 {
+                    tags.insert(t.clone());
+                    break t;
+                }
+            }
+        })
+        .collect();
+    // The riser's other valves stand beside its placed valve, stepping toward the floor's
+    // sprinklers (into the building, never out past its wall).
+    let toward = |level: &str, p: P| -> P {
+        let pts: Vec<P> = mep
+            .terminals
+            .iter()
+            .filter(|t| t.system == super::printfp::SYSTEM && t.level == level)
+            .map(|t| t.at)
+            .chain(mep.runs.iter().filter(|x| x.system == super::printfp::SYSTEM && x.level == level).flat_map(|x| x.points.iter().copied()))
+            .filter(|q| q.iter().all(|c| c.is_finite()))
+            .take(200_000)
+            .collect();
+        let m = pts.len().max(1) as f64;
+        let c = [pts.iter().map(|q| q[0]).sum::<f64>() / m, pts.iter().map(|q| q[1]).sum::<f64>() / m];
+        let d = dist(c, p);
+        if pts.is_empty() || !(d.is_finite() && d > 1e-9) { [1.0, 0.0] } else { [(c[0] - p[0]) / d, (c[1] - p[1]) / d] }
+    };
+    let placed: Vec<(String, P, String)> = done.iter().zip(&names).filter_map(|(v, t)| v.at.map(|p| (v.level.clone(), p, t.clone()))).collect();
     let mut beside: BTreeMap<String, usize> = BTreeMap::new();
     for v in done.iter_mut().filter(|v| v.at.is_none() && !v.level.is_empty()) {
         let k = beside.entry(v.level.clone()).or_insert(0);
         *k += 1;
         let step = r.beside_ft * upf * *k as f64;
-        let on_level = placed.iter().find(|(l, _)| *l == v.level).map(|(_, p)| *p);
-        let other = placed.first().map(|(_, p)| *p);
-        if let Some(p) = on_level {
-            v.at = Some([p[0] + step, p[1]]);
-            v.position_basis = format!("beside the riser's valve on its floor: {}", r.riser_source);
-        } else if let Some(p) = other {
-            v.at = Some([p[0] + step, p[1]]);
-            v.position_basis = format!("at the riser's plan point (another floor's valve): {}", r.riser_source);
+        let on_level = placed.iter().find(|(l, _, _)| *l == v.level);
+        let other = placed.first();
+        let mut put = |p: P, why: String| {
+            let dir = toward(&v.level, p);
+            v.at = Some([p[0] + step * dir[0], p[1] + step * dir[1]]);
+            v.position_basis = why;
+        };
+        if let Some((_, p, t)) = on_level {
+            put(*p, format!("beside {t} (the riser's valve on its floor): {}", r.riser_source));
+        } else if let Some((_, p, t)) = other {
+            put(*p, format!("at the riser's plan point (another floor's valve {t}): {}", r.riser_source));
         } else if let Some(p) = main_start(&v.level) {
-            v.at = Some([p[0] + step, p[1]]);
-            v.position_basis = format!("at the start of the floor's largest sprinkler main: {}", r.riser_source);
+            put(p, format!("at the start of the floor's largest sprinkler main: {}", r.riser_source));
         }
     }
-    let (built, unplaced): (Vec<Valve>, Vec<Valve>) = done.into_iter().partition(|v| v.at.is_some() && !v.level.is_empty());
-    let mut tags: BTreeSet<String> = mep.equipment.iter().map(|e| e.tag.to_ascii_uppercase()).collect();
+    let (built, unplaced): (Vec<(Valve, String)>, Vec<(Valve, String)>) =
+        done.into_iter().zip(names).partition(|(v, _)| v.at.is_some() && !v.level.is_empty());
+    let unplaced: Vec<Valve> = unplaced.into_iter().map(|(v, _)| v).collect();
     let hw = r.valve_box_in / 24.0 * upf;
-    let mut n = 0usize;
-    for v in &built {
+    for (v, tag) in &built {
         let Some(at) = v.at else { continue };
         let Some(rule) = r.valve(&v.kind) else { continue };
-        let tag = loop {
-            n += 1;
-            let t = format!("FPV-{n}");
-            if !tags.contains(&t) || n > 100_000 {
-                break t;
-            }
-        };
-        tags.insert(tag.clone());
+        let tag = tag.clone();
         let mut p = BTreeMap::new();
         p.insert("VALVE_TYPE".to_string(), v.kind.clone());
         p.insert("NAME".to_string(), rule.name.clone());
@@ -998,7 +1026,8 @@ pub(crate) fn supervise(sp: &mut BuildingSpec, inputs: &[FaInput], drawn: &[(Str
                 }
             }
             let mut s = BTreeMap::new();
-            s.insert("position".to_string(), format!("at its valve {} ({})", v.tag, v.sources.get("position").cloned().unwrap_or_default()));
+            // Set beside its valve: it stands or goes with it.
+            s.insert("position".to_string(), format!("beside {} (its valve: {})", v.tag, v.sources.get("position").cloned().unwrap_or_default()));
             s.insert("rule".to_string(), r.source.clone());
             new.push(MepEquipment {
                 tag: tag.clone(),
@@ -1039,7 +1068,7 @@ pub(crate) fn supervise(sp: &mut BuildingSpec, inputs: &[FaInput], drawn: &[(Str
             p.insert("BASIS".to_string(), format!("inferred: the fire alarm drawings give {} no input; {}", unmonitored.join(", "), r.module.source));
             p.insert("DESIGN".to_string(), "no input on the fire alarm drawings".to_string());
             let mut s = BTreeMap::new();
-            s.insert("position".to_string(), format!("at the valve {} (rules data)", v.tag));
+            s.insert("position".to_string(), format!("beside {} (its valve; rules data)", v.tag));
             new.push(MepEquipment {
                 tag: tag.clone(),
                 kind: r.module.kind.clone(),
@@ -1245,6 +1274,19 @@ mod tests {
         assert_eq!(mf.properties.get("PROVENANCE").map(String::as_str), Some("inferred"));
         assert!(mf.properties.get("CORRECTION").is_some_and(|c| c.contains("monitor module")));
         assert_eq!(done.modules.len(), 3);
+        // Each switch and module stands (or goes) with its valve: set beside it, by its tag; the
+        // riser's other valves beside the placed one.
+        for e in sp.mep.equipment.iter().filter(|e| mine(e)) {
+            let pos = e.sources.get("position").cloned().unwrap_or_default();
+            let valve = e.properties.get("SUPERVISES_VALVE").cloned().unwrap_or_default();
+            assert!(pos.starts_with(&format!("beside {valve} ")), "{pos}");
+        }
+        let unplaced_valves =
+            sp.mep.equipment.iter().filter(|e| e.kind == VALVE_KIND && !e.sources.get("position").is_some_and(|p| p.starts_with("at its callout")));
+        for e in unplaced_valves {
+            let pos = e.sources.get("position").cloned().unwrap_or_default();
+            assert!(pos.starts_with("beside FPV-") || pos.starts_with("at the riser's plan point (another floor's valve FPV-"), "{pos}");
+        }
         // The requirements raise one RFI per switch with no input, none for the addressed ones.
         let d = cadaddy_doc::Drawing::new_imperial();
         let ev = super::super::requirements::evaluate(&d, Some(&sp));
