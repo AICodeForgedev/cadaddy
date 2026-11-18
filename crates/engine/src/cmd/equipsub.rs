@@ -617,7 +617,9 @@ pub(crate) fn lacking(
         let here: Vec<&cadaddy_walk3d::tags::ElementTag> = sp.tags.iter().filter(|t| t.level.eq_ignore_ascii_case(&u.level)).collect();
         let at = |t: &cadaddy_walk3d::tags::ElementTag| [t.at_ft[0] * upf, t.at_ft[1] * upf];
         let lack = |check: &'static str| Lack { check, level: u.level.clone(), lo: u.min, hi: u.max, cord };
-        if !e.unit_disconnect {
+        // Its schedule row, panel schedule line or a note read into its record saying its
+        // disconnect comes with it is the same word as its submittal's (Q6763).
+        if !e.unit_disconnect && super::equipdisc::record_says_integral(disc, sp, u).is_none() {
             // Each connection drawn on its level is its owner's: the equipment it names, else the
             // nearest; this unit is met by one of its own within sight.
             let met = here.iter().any(|t| {

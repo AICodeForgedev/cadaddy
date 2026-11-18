@@ -234,3 +234,206 @@ fn a_unit_with_electrical_data_and_no_circuit_gets_its_connection() {
     let s = building(Via::Neither, AtUnit::Nothing);
     assert!(serving(&s).is_empty(), "no electrical data, no circuit: no connection");
 }
+
+/// Q6763 (test finding fix-factory-disconnect-duplicated): a made-up roof with panel QP on L1
+/// and the units given (each a record), the roof plan's circuit tag by the first, the panel's
+/// schedule listing the circuit; `more` changes the spec before it is built. Built and routed.
+fn roof_job(units: Vec<Value>, more_tags: Vec<Value>, more: impl FnOnce(&mut Value)) -> Session {
+    let mut s = Session::empty();
+    s.open_drawing(Drawing::new_imperial(), "Sample Floor Plan", None);
+    let row = |n: &str, d: &str, a: &str, p: u32| json!({"number": n, "description": d, "breaker": a, "poles": p, "protection": [], "source": "X-2"});
+    let mut tags = vec![
+        json!({"id": "device:L1:5.0,30.0", "kind": "receptacle", "level": "L1", "at_ft": [5.0, 30.0], "fields": {
+            "symbol": {"value": "R-sym", "source": "plan"}, "sheet": {"value": "X-101", "source": "plan"}, "circuit": {"value": "QP-1", "source": "plan"}}}),
+        json!({"id": format!("circuit:Roof:X-301:{CIRCUIT}"), "kind": "circuit", "level": "Roof", "at_ft": [44.0, 21.0], "fields": {
+            "circuit": {"value": CIRCUIT, "source": "plan"}, "panel": {"value": "QP", "source": "plan"}, "sheet": {"value": "X-301", "source": "plan"}}}),
+    ];
+    tags.extend(more_tags);
+    let mut equipment =
+        vec![json!({"tag": "QP", "kind": "panel", "level": "L1", "min": [-24, 110], "max": [-4, 130], "height_ft": 4, "bottom_ft": 2})];
+    equipment.extend(units);
+    let mut spec = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [
+            {"name": "L1", "elevation_ft": 0, "height_ft": 12, "ceiling_ft": 9, "base": [0, 0]},
+            {"name": "Roof", "elevation_ft": 12, "height_ft": 10, "ceiling_ft": 8, "base": [0, 0]}
+        ],
+        "tags": tags,
+        "mep": {
+            "equipment": equipment,
+            "panel_schedules": [{"panel": "QP", "source": "X-2", "circuits": [row("1", "RCPT", "20", 1), row("12", "ROOF UNIT", "30", 2)]}]
+        }
+    });
+    more(&mut spec);
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).expect("spec");
+    s.execute("model.build", &json!({"route": true})).expect("build");
+    s.execute("conduit.reroute", &json!({})).expect("reroute");
+    s
+}
+
+/// A roof unit's record: its tag, kind, schedule, box (sheet units) and schedule columns (its
+/// circuit QP-12,14 with them).
+fn roof_unit(tag: &str, kind: &str, title: &str, min: [f64; 2], max: [f64; 2], columns: Value) -> Value {
+    let mut props = json!({"CIRCUIT": CIRCUIT, "PANEL": "QP"});
+    if let (Some(p), Some(c)) = (props.as_object_mut(), columns.as_object()) {
+        for (k, v) in c {
+            p.insert(k.clone(), v.clone());
+        }
+    }
+    json!({"tag": tag, "kind": kind, "level": "Roof", "min": min, "max": max, "height_ft": 3, "bottom_ft": 1, "title": title, "properties": props})
+}
+
+/// The devices of the unit's circuit or serving `tag`: (kind, placed by the rule, status,
+/// `disconnect` property, basis tag, circuit).
+fn connections_of(s: &Session, tag: &str) -> Vec<(String, bool, String, String, String, String)> {
+    let d = s.doc().expect("doc");
+    d.model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("device"))
+        .filter_map(|e| {
+            let ps = props::read(&e.common.xdata);
+            let text = |k: &str| ps.get(k).map(|p| p.text()).unwrap_or_default();
+            (text("circuit") == CIRCUIT || text("serves") == tag).then(|| {
+                (
+                    text("kind"),
+                    text("placed_by") == "E-EQUIP-DISCONNECT",
+                    made_tag(e, "status").unwrap_or_default().to_string(),
+                    text("disconnect"),
+                    made_tag(e, "basis").unwrap_or_default().to_string(),
+                    text("circuit"),
+                )
+            })
+        })
+        .collect()
+}
+
+const INTEGRAL: &str = "integral with the unit (factory or unit mounted)";
+
+/// A unit whose documents say its disconnect comes with it (a plan keynote by its tag read into
+/// its record, its schedule row's remarks, a keynote on the plan tag at it, its panel schedule
+/// line, its submittal) gets its equipment connection only, the disconnect stored as integral
+/// with the document that says so; no separate safety switch beside it. A note that says the
+/// disconnect is field installed, not factory mounted, still gets the rule's disconnect.
+#[test]
+fn a_unit_whose_documents_say_its_disconnect_is_integral_gets_no_field_disconnect() {
+    let (lo, hi) = (UNIT_MIN, UNIT_MAX);
+    type More = Box<dyn FnOnce(&mut Value)>;
+    let keynote = "X-301 keynote 3: PROVIDE POWER TO FACTORY MOUNTED DISCONNECT SWITCH";
+    let cases: Vec<(&str, Value, Vec<Value>, More, &str)> = vec![
+        (
+            "plan keynote in its record",
+            roof_unit("EF-9", "exhaust_fan", "FAN SCHEDULE", lo, hi, json!({"PLAN KEYNOTE": keynote})),
+            vec![],
+            Box::new(|_| {}),
+            "FACTORY MOUNTED",
+        ),
+        (
+            "schedule remarks",
+            roof_unit("DOAS-2", "outdoor_air_unit", "OUTDOOR AIR UNIT SCHEDULE", lo, hi, json!({"REMARKS": "UNIT-MOUNTED DISCONNECT, SEE SPEC"})),
+            vec![],
+            Box::new(|_| {}),
+            "UNIT-MOUNTED",
+        ),
+        (
+            "keynote on the plan tag by it",
+            roof_unit("EF-9", "exhaust_fan", "FAN SCHEDULE", lo, hi, json!({})),
+            vec![json!({"id": "device:Roof:40.0,19.0", "kind": "equipment_tag", "level": "Roof", "at_ft": [40.0, 19.0], "fields": {
+                "keynote": {"value": "X-301 keynote 7: CONNECT TO FACTORY-MOUNTED DISCONNECT", "source": "note"}, "sheet": {"value": "X-301", "source": "plan"}}})],
+            Box::new(|_| {}),
+            "keynote 7",
+        ),
+        (
+            "panel schedule line",
+            roof_unit("EF-9", "exhaust_fan", "FAN SCHEDULE", lo, hi, json!({})),
+            vec![],
+            Box::new(|sp: &mut Value| {
+                sp["mep"]["panel_schedules"][0]["circuits"][1]["description"] = json!("EF-9 W/ INTEGRAL DISCONNECT");
+            }),
+            "panel QP circuit 12",
+        ),
+        (
+            "submittal",
+            roof_unit("CU-7", "condensing_unit", "CONDENSING UNIT SCHEDULE", lo, hi, json!({})),
+            vec![],
+            Box::new(|sp: &mut Value| {
+                sp["mep"]["equipment_electrical"] =
+                    json!([{"tag": "CU-7", "description": "CONDENSING UNIT", "unit_disconnect": true, "source": "Sample Submittal.pdf p.2"}]);
+            }),
+            "Sample Submittal.pdf",
+        ),
+    ];
+    for (case, unit, more_tags, more, said) in cases {
+        let tag = unit["tag"].as_str().unwrap_or_default().to_string();
+        let mut s = roof_job(vec![unit], more_tags, more);
+        let r: Value = s.execute("conduit.reroute", &json!({})).expect("reroute");
+        let ec = &r["equipment_connections"];
+        let devs = connections_of(&s, &tag);
+        assert_eq!(devs.len(), 1, "{case}: one connection, no field disconnect beside it: {devs:?} {ec:#}");
+        let (kind, placed, status, disconnect, basis, circuit) = &devs[0];
+        assert_eq!((kind.as_str(), *placed, status.as_str()), ("equipment_connection", true, "inferred"), "{case}: {devs:?}");
+        assert_eq!(disconnect, INTEGRAL, "{case}: the disconnect is stored as the unit's own: {devs:?}");
+        assert!(basis.contains("E-EQUIP-DISCONNECT"), "{case}: {basis}");
+        let said_by = ec["integral_list"][0]["said_by"].as_str().unwrap_or_default();
+        assert!(said_by.contains(said), "{case}: the document that says so: {ec:#}");
+        let why = ec["built_list"][0]["basis"].as_str().unwrap_or_default();
+        assert!(why.contains(said) && why.contains("no field disconnect"), "{case}: the document that says so is its basis: {why}");
+        assert_eq!(circuit, CIRCUIT, "{case}");
+        assert_eq!(ec["integral_disconnect"], json!(1), "{case}: {ec:#}");
+        assert_eq!(ec["built_by_kind"]["disconnect"], Value::Null, "{case}: {ec:#}");
+        assert!(!unrouted_circuits(&mut s).iter().any(|c| c == CIRCUIT), "{case}: the circuit still routes to the connection");
+    }
+    // Field installed, not factory mounted: the rule's disconnect.
+    let unit = roof_unit("EF-9", "exhaust_fan", "FAN SCHEDULE", lo, hi, json!({"REMARKS": "DISCONNECT FIELD INSTALLED, NOT FACTORY MOUNTED"}));
+    let s = roof_job(vec![unit], vec![], |_| {});
+    let devs = connections_of(&s, "EF-9");
+    assert_eq!(devs.len(), 1, "{devs:?}");
+    assert_eq!((devs[0].0.as_str(), devs[0].3.as_str()), ("disconnect", ""), "a field disconnect where the note says not factory mounted: {devs:?}");
+}
+
+/// A connection the plan draws beside the unit with no circuit of its own (only the connection
+/// drawn) takes the unit's circuit: no disconnect is built beside it as well.
+#[test]
+fn a_connection_drawn_beside_the_unit_with_no_circuit_takes_its_circuit() {
+    let unit = roof_unit(UNIT, "condensing_unit", "CONDENSING UNIT SCHEDULE", UNIT_MIN, UNIT_MAX, json!({}));
+    let drawn = json!({"id": "device:Roof:38.0,21.5", "kind": "equipment_connection", "level": "Roof", "at_ft": [38.0, 21.5], "fields": {
+        "type": {"value": "EC", "source": "plan"}, "symbol": {"value": "EC-sym", "source": "plan"}, "sheet": {"value": "X-301", "source": "plan"}}});
+    let mut s = roof_job(vec![unit], vec![drawn], |_| {});
+    let devs = connections_of(&s, UNIT);
+    assert_eq!(devs.len(), 1, "the drawn connection only: {devs:?}");
+    assert_eq!((devs[0].0.as_str(), devs[0].1, devs[0].5.as_str()), ("equipment_connection", false, CIRCUIT), "{devs:?}");
+    assert_ne!(devs[0].2, "inferred", "it stays drawn: {devs:?}");
+    assert!(!unrouted_circuits(&mut s).iter().any(|c| c == CIRCUIT));
+}
+
+/// A device that names the unit it serves is its connection, even where it stands farther off
+/// than a drawn connection is looked for: none is built beside the unit.
+#[test]
+fn a_device_naming_the_unit_it_serves_is_its_connection() {
+    let unit = roof_unit(UNIT, "condensing_unit", "CONDENSING UNIT SCHEDULE", UNIT_MIN, UNIT_MAX, json!({}));
+    let named = json!({"id": "device:Roof:70.0,21.5", "kind": "disconnect", "level": "Roof", "at_ft": [70.0, 21.5], "fields": {
+        "type": {"value": "DS", "source": "plan"}, "symbol": {"value": "DS-sym", "source": "plan"}, "sheet": {"value": "X-301", "source": "plan"},
+        "equipment": {"value": UNIT, "source": "plan"}}});
+    let s = roof_job(vec![unit], vec![named], |_| {});
+    let devs = connections_of(&s, UNIT);
+    assert_eq!(devs.len(), 1, "the named disconnect only: {devs:?}");
+    assert_eq!((devs[0].0.as_str(), devs[0].1, devs[0].5.as_str()), ("disconnect", false, CIRCUIT), "{devs:?}");
+}
+
+/// The same unit read from two sheets (an electrical detail's copy a foot off the mechanical
+/// plan's) gets one connection; units of one tag far apart (a typical unit) each get theirs.
+#[test]
+fn the_same_unit_read_from_two_sheets_gets_one_connection() {
+    let a = roof_unit(UNIT, "condensing_unit", "CONDENSING UNIT SCHEDULE", UNIT_MIN, UNIT_MAX, json!({}));
+    let b = roof_unit(UNIT, "condensing_unit", "CONDENSING UNIT SCHEDULE", [528.0, 240.0], [564.0, 276.0], json!({}));
+    let mut s = roof_job(vec![a, b], vec![], |_| {});
+    let r: Value = s.execute("conduit.reroute", &json!({})).expect("reroute");
+    let ec = &r["equipment_connections"];
+    let devs = connections_of(&s, UNIT);
+    assert_eq!(devs.len(), 1, "one connection for the one unit: {devs:?} {ec:#}");
+    assert_eq!(ec["same_unit_twice"], json!(1), "{ec:#}");
+    // 40 ft apart: two units.
+    let a = roof_unit(UNIT, "condensing_unit", "CONDENSING UNIT SCHEDULE", UNIT_MIN, UNIT_MAX, json!({}));
+    let far = roof_unit(UNIT, "condensing_unit", "CONDENSING UNIT SCHEDULE", [1032.0, 240.0], [1068.0, 276.0], json!({}));
+    let s = roof_job(vec![a, far], vec![], |_| {});
+    assert_eq!(connections_of(&s, UNIT).len(), 2, "two units of one tag far apart: two connections");
+}
