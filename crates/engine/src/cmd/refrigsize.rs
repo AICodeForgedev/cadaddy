@@ -380,7 +380,10 @@ pub(crate) fn line_sizes(out: &MepEquipment, to: &MepEquipment, words: &Words) -
             (Some(&(_, s, l)), Some(c)) => {
                 (if line == Line::Suction { s } else { l }, format!("assumed, the usual size for {:.0} Btu/h (capacity table)", c))
             }
-            _ => (if line == Line::Suction { words.default_suction } else { words.default_liquid }, "assumed, the rule's default (no capacity known)".to_string()),
+            _ => (
+                if line == Line::Suction { words.default_suction } else { words.default_liquid },
+                "assumed, the rule's default (no capacity known)".to_string(),
+            ),
         };
         Sized { size_in: v, source: "rule", basis: format!("{name} {} in: {why}; the approved unit's data governs", frac(v)) }
     };
@@ -463,7 +466,16 @@ mod tests {
             ..Default::default()
         };
         // A 3-ton unit, per manufacturer, its approved substitute's sheet giving the sizes.
-        let out = unit("CU-9", &[("NOMINAL", "3"), ("SUCTION LINE", "PER MANUFACTURER"), (SUCTION_KEY, "0.75"), (LIQUID_KEY, "0.375"), (FROM_KEY, "submittal s.pdf p.4")]);
+        let out = unit(
+            "CU-9",
+            &[
+                ("NOMINAL", "3"),
+                ("SUCTION LINE", "PER MANUFACTURER"),
+                (SUCTION_KEY, "0.75"),
+                (LIQUID_KEY, "0.375"),
+                (FROM_KEY, "submittal s.pdf p.4"),
+            ],
+        );
         let to = unit("AHU-9", &[]);
         let (s, l) = line_sizes(&out, &to, &w);
         assert_eq!((s.size_in, s.source, l.size_in, l.source), (0.75, "submittal", 0.375, "submittal"));
