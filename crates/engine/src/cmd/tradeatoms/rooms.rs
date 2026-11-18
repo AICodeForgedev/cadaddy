@@ -516,7 +516,7 @@ fn unit_rooms<'a>(sp: &BuildingSpec, ctx: &'a Ctx) -> Vec<(&'a RoomEl, String)> 
 /// The toilet accessories the submittals list, in the rooms their titles name: a unit's rooms
 /// (guest rooms) or the public toilets. A quantity of one or more each takes the rooms in scope
 /// a share each; a smaller one goes to the rooms of the class (accessible or not) whose number it
-/// matches best (`7` grab bars to the 7 accessible units, `117` shower rods to the 117 others).
+/// matches best (`4` grab bars to the 4 accessible units, `40` shower rods to the 40 others).
 /// Each piece goes on a wall face of its room by its kind's rule ([`accessories`]): beside the
 /// fixture it is set by, at its mounting height; never at the room's centre (Q6795).
 fn accessories(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, k: f64) {
@@ -565,18 +565,26 @@ fn accessories(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut
         }
         let rooms: Vec<(&RoomEl, bool)> = if n < scope.len() as f64 {
             // The class whose rooms the quantity shares out best, then the one taking fewer
-            // each (one a room before two), then the accessible.
+            // each (one a room before two), then the accessible; a class it would give more
+            // than a room takes (`specialties.max_per_room`) is not its.
+            let most = r.num("specialties.max_per_room", 4.0);
             let class = |a: bool| scope.iter().copied().filter(|(_, x)| *x == a).collect::<Vec<_>>();
             let fit = |c: &[(&RoomEl, bool)]| {
-                if c.is_empty() {
+                let per = (n / c.len().max(1) as f64).round().max(1.0);
+                if c.is_empty() || per > most {
                     return (f64::INFINITY, f64::INFINITY);
                 }
-                let per = (n / c.len() as f64).round().max(1.0);
                 ((per * c.len() as f64 - n).abs(), per)
             };
             let (acc, std) = (class(true), class(false));
             let (fa, fs) = (fit(&acc), fit(&std));
-            if fa.0.total_cmp(&fs.0).then(fa.1.total_cmp(&fs.1)).is_le() { acc } else { std }
+            if fa.0.is_infinite() && fs.0.is_infinite() {
+                scope
+            } else if fa.0.total_cmp(&fs.0).then(fa.1.total_cmp(&fs.1)).is_le() {
+                acc
+            } else {
+                std
+            }
         } else {
             scope
         };

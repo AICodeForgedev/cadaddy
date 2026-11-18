@@ -384,6 +384,8 @@
       {"kind": "shelf", "words": ["UTILITY SHELF", "SHELF", "MOP HOLDER", "BROOM HOLDER"], "places": [{"at": "service sink", "wall": "back", "along_in": 0}, {"at": "lavatory", "wall": "side"}], "height_in": 60, "ada_height_in": 48, "datum": "centre", "note_words": ["SHELF", "SHELVES"], "size_in": [36, 8, 4], "why": "trade practice: over the service sink; ADA 603.4: 48 in max where it is reached"},
       {"kind": "accessory", "words": [], "places": [{"at": "lavatory", "wall": "side"}, {"at": "water closet", "wall": "side", "from_back_in": 24}, {"at": "tub", "wall": "side", "front_in": 8}], "height_in": 48, "ada_height_in": 48, "datum": "centre", "note_words": [], "size_in": [6, 4, 6], "why": "trade practice: on a wall by the room's fixtures, within the 48 in reach"}
     ],
+    "max_per_room": 4,
+    "max_per_room_source": "trade practice: a room takes a few of one accessory at most (a pair of rod flanges, the grab bars of one stall); a quantity that would give a room more is another class of rooms'",
     "accessory_kinds_source": "code (ADA 2010 Standards 603-609 and ANSI A117.1 for the accessible rooms' heights and offsets) and trade practice; the sheets' mounting-height notes win over these heights",
     "scope_source": "the submittal's title names the rooms its accessories go in: guest rooms are the rooms of a unit type, public toilets the rooms named as toilets"
   },
