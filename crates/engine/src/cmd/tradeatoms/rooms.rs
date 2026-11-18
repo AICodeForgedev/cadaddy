@@ -254,9 +254,9 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             // No ceiling type: the membrane of the legend's floor/ceiling or roof/ceiling assembly
             // over it (Q6779), else the rules' ceiling.
             None => match super::assemblies::membrane(sp, ctx, &level, c0) {
-                Some(boards) => membrane::BuildUp::of_boards(
-                    boards.into_iter().map(|(material, th_in, src)| membrane::Board { material, th_in, src }).collect(),
-                ),
+                Some(boards) => {
+                    membrane::BuildUp::of_boards(boards.into_iter().map(|(material, th_in, src)| membrane::Board { material, th_in, src }).collect())
+                }
                 None => {
                     let (board, th, n) = default_ceiling(r);
                     membrane::BuildUp::of_boards(
