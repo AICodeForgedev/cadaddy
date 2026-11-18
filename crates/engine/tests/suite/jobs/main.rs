@@ -33,6 +33,7 @@ mod callout_walls;
 mod casework_furniture;
 mod casework_read;
 mod ceil_assemblies;
+mod ceiling_finish;
 mod ceiling_membrane;
 mod ceiling_props;
 mod ceiling_room_type;

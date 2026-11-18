@@ -763,6 +763,9 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     let rules = Rules::of(d, sp);
     let (batch, shear_walls) = lay(d, sp, &rules, only);
     let emitted = emit(d, &batch);
+    // Each ceiling at the underside of its last board layer as laid, what hangs from it flush
+    // with it, their boxes on the boards (Q6806).
+    let finish = super::ceilfinish::settle(d, sp);
     let rows = super::mepatoms::reindex(d);
     let total: usize = emitted.by_trade.values().flat_map(|m| m.values()).sum();
     let mut checks = batch.checks;
@@ -775,6 +778,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
         }
     }
     json!({
+        "ceilingFinish": finish,
         "tradePieces": total,
         "tradePiecesByTrade": emitted.by_trade,
         "tradeNotes": batch.notes.iter().take(40).collect::<Vec<_>>(),
@@ -1499,6 +1503,7 @@ fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
         "checks": r["tradeChecks"],
         "indexRows": r["tradeIndexRows"],
         "shear_walls": r["shearWalls"],
+        "ceiling_finish": r["ceilingFinish"],
     }))
 }
 

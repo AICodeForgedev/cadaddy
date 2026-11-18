@@ -26,6 +26,7 @@ pub mod buildings;
 pub(crate) mod buildrec;
 pub mod calibrate;
 mod cam;
+pub(crate) mod ceilfinish;
 pub(crate) mod ceilheight;
 pub mod ceilings;
 pub(crate) mod ceilingseat;

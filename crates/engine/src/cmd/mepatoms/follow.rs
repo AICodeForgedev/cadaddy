@@ -49,6 +49,20 @@ pub(crate) const RULE: &str =
 /// The note on a piece whose end was laid again.
 const RELAID: &str = "its end laid again to its box: the device was moved by hand";
 
+/// Why the boxes followed their devices: the words their notes carry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Why {
+    /// A box whose device moved.
+    pub moved: &'static str,
+    /// A gang box whose devices moved apart.
+    pub apart: &'static str,
+    /// A raceway's end laid again to its box.
+    pub relaid: &'static str,
+}
+
+/// A person moved the devices.
+pub(crate) const BY_HAND: Why = Why { moved: "its device was moved by hand", apart: "the devices it held were moved apart by hand", relaid: RELAID };
+
 /// A device's move: a turn about the vertical through `pivot` (cos, sin) then a shift.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Motion {
@@ -61,6 +75,10 @@ pub(crate) struct Motion {
 impl Motion {
     const fn still() -> Self {
         Motion { pivot: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, cos: 1.0, sin: 0.0, shift: Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    }
+    /// Straight up (or down) by `dz`.
+    pub(crate) const fn lift(dz: f64) -> Self {
+        Motion { pivot: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, cos: 1.0, sin: 0.0, shift: Vec3 { x: 0.0, y: 0.0, z: dz } }
     }
     fn apply(&self, p: Vec3) -> Vec3 {
         let (qx, qy) = (p.x - self.pivot.x, p.y - self.pivot.y);
@@ -421,7 +439,7 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
     if moved.is_empty() {
         return;
     }
-    let (changes, done) = plan(before, &d, &moved, &touched, upf);
+    let (changes, done) = plan(before, &d, &moved, &touched, upf, BY_HAND);
     if changes.is_empty() {
         return;
     }
@@ -436,6 +454,19 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
             if done.relaid > 0 { format!(", {} raceway end(s) laid again", done.relaid) } else { String::new() }
         ));
     }
+}
+
+/// Outside a command (a build step that moved devices it did not make, Q6806): the boxes, rings
+/// and raceway ends of the devices in `moved` follow them, each device's box moved by its
+/// motion, as after a command; `before` is the drawing before the devices moved. What it did.
+pub(crate) fn follow_moved(before: &Drawing, d: &mut Drawing, moved: &HashMap<Handle, Motion>, why: Why) -> Followed {
+    if moved.is_empty() {
+        return Followed::default();
+    }
+    let upf = upf_of(d);
+    let (changes, done) = plan(before, d, moved, &HashSet::new(), upf, why);
+    apply(d, changes);
+    done
 }
 
 fn upf_of(d: &Drawing) -> f64 {
@@ -522,7 +553,7 @@ fn moved_note(ps: &mut Props, from: Vec3, to: Vec3, upf: f64, why: &str) {
 }
 
 /// The changes for every box of the moved devices.
-fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched: &HashSet<Handle>, upf: f64) -> (Vec<Change>, Followed) {
+fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched: &HashSet<Handle>, upf: f64, words: Why) -> (Vec<Change>, Followed) {
     let mut out = Vec::new();
     let mut done = Followed::default();
     let eps = upf / 12.0 / 32.0;
@@ -621,7 +652,7 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
             let at = Vec3 { x: c_new.x + along.x * slide, y: c_new.y + along.y * slide, z: c_new.z };
             (Xform { mo: *gm, c: Vec2::new(c_new.x, c_new.y), along, k, slide }, at)
         };
-        let why = if split { "the devices it held were moved apart by hand" } else { "its device was moved by hand" };
+        let why = if split { words.apart } else { words.moved };
         // The kept box.
         let rule0 = if split && !keep_size { new_rule } else { None };
         let (x0, at0) = place(first, &keep_mo, rule0);
@@ -671,7 +702,7 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
                 ring0 = Some((*h, ps.clone(), m));
             }
         }
-        let cx = Cx { d, touched, upf, eps, reach };
+        let cx = Cx { d, touched, upf, eps, reach, relaid: words.relaid };
         let runs_in = follow_pieces(&cx, bh, &bf, &x0, x0_still, &near, &mut seen_pieces, &mut out, &mut done);
         if !split {
             continue;
@@ -786,7 +817,7 @@ fn plan(before: &Drawing, d: &Drawing, moved: &HashMap<Handle, Motion>, touched:
         if near.is_empty() {
             continue;
         }
-        let cx = Cx { d, touched, upf, eps, reach: upf / 12.0 * 2.0 };
+        let cx = Cx { d, touched, upf, eps, reach: upf / 12.0 * 2.0, relaid: words.relaid };
         let before_n = out.len();
         let _ = follow_pieces(&cx, *dh, &bf, &Xform::rigid(*m), false, &near, &mut seen_pieces, &mut out, &mut done);
         done.devices += usize::from(out.len() > before_n);
@@ -801,6 +832,8 @@ struct Cx<'a> {
     upf: f64,
     eps: f64,
     reach: f64,
+    /// The note on a raceway end laid again.
+    relaid: &'static str,
 }
 
 /// A piece landing in a holder: its handle, props, path, radius and sides.
@@ -914,7 +947,7 @@ fn follow_pieces<'a>(
                         Prop::new(format!("{ft:.4}").trim_end_matches('0').trim_end_matches('.').to_string(), Source::computed()).with_unit("ft"),
                     );
                 }
-                p.set("relaid", Prop::new(format!("{RELAID} ({:.1} in added)", rl.added / upf * 12.0), super::rule_source(RULE)));
+                p.set("relaid", Prop::new(format!("{} ({:.1} in added)", cx.relaid, rl.added / upf * 12.0), super::rule_source(RULE)));
                 out.push(Change::Body(*h, tubes(&rl.segs, r, sides), p));
                 done.relaid += 1;
                 // The fittings on the drop go with it (in plan; their heights kept); a coupling

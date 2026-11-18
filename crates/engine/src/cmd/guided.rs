@@ -49675,9 +49675,10 @@ mod tests {
         let get = |item: &str| lines.iter().find(|l| l["item"] == item).copied().unwrap_or(&Value::Null);
         let conduit = get("EMT conduit");
         // The route's 91.67', each end landing on its fixture's box (Q6157 mepatoms: an inch or
-        // so down to the box's top at each).
+        // so to the box's top at each; Q6806: a ceiling box stands on its ring over the fixture,
+        // its top a little higher than the box that hung through the ceiling did).
         let ft = conduit["net"].as_f64().unwrap_or(0.0);
-        assert!((1100.0 / 12.0 - 0.01..1100.0 / 12.0 + 0.5).contains(&ft), "{lines:#?}");
+        assert!((1100.0 / 12.0 - 0.2..1100.0 / 12.0 + 0.5).contains(&ft), "{lines:#?}");
         assert_eq!(conduit["status"], json!("rule"));
         assert!(conduit["rule"].as_str().unwrap_or_default().contains("estimated route"));
         // 2#12 + 1#12G (the default) over the conduit plus the box makeup (rules data: 300.14's
@@ -49694,11 +49695,12 @@ mod tests {
         let t = run_takeoff(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
         let d9 = t["circuits"].as_array().into_iter().flatten().find(|c| c["circuit"] == "D-9").unwrap_or(&Value::Null);
         assert_eq!(d9["level"], json!("Level 1"), "{t:#}");
-        // The routes' feet, plus the landings on the boxes (Q6157 mepatoms).
-        assert!((1400.0 / 12.0 - 0.1..1400.0 / 12.0 + 0.5).contains(&d9["conduit_ft"].as_f64().unwrap_or(0.0)), "{d9:#}");
+        // The routes' feet, plus the landings on the boxes (Q6157 mepatoms; Q6806: on the top of
+        // a ceiling box standing on its ring).
+        assert!((1400.0 / 12.0 - 0.3..1400.0 / 12.0 + 0.5).contains(&d9["conduit_ft"].as_f64().unwrap_or(0.0)), "{d9:#}");
         // Its two fixtures' boxes and their round rings (the boxes category; on EMT a 4" square).
         assert!(d9["wire_ft"]["#12"].as_f64().unwrap_or(0.0) > 0.0 && d9["boxes"] == json!(4.0), "{d9:#}");
-        assert!((2500.0 / 12.0 - 0.1..2500.0 / 12.0 + 1.0).contains(&t["summary"]["conduit_ft"].as_f64().unwrap_or(0.0)), "{:#}", t["summary"]);
+        assert!((2500.0 / 12.0 - 0.4..2500.0 / 12.0 + 1.0).contains(&t["summary"]["conduit_ft"].as_f64().unwrap_or(0.0)), "{:#}", t["summary"]);
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("cadaddy-{}", job.id)));
     }
 
