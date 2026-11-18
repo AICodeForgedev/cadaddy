@@ -805,14 +805,16 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, a
     None
 }
 
-/// The connection a rough-in header's words name (`COLD WATER` → `cw`, `WASTE BELOW GRADE` →
-/// `waste_below`), if one.
+/// The connection a rough-in header's words name (`COLD WATER` → `cw`, `WASTE BELOW GRADE`,
+/// `WASTE BELOW SLAB`, `WASTE UNDERGROUND`, `WASTE B.G.` → `waste_below`), if one.
 fn connection_key(label: &str) -> Option<&'static str> {
     let w: Vec<String> = header_words(label).split(' ').map(str::to_string).collect();
     let has = |x: &str| w.iter().any(|y| y == x);
     Some(if has("TRAP") {
         "trap"
-    } else if (has("WASTE") || has("SANITARY") || has("SOIL") || has("SAN")) && has("BELOW") {
+    } else if (has("WASTE") || has("SANITARY") || has("SOIL") || has("SAN"))
+        && (has("BELOW") || has("UNDERGROUND") || has("BG") || w.windows(2).any(|p| p == ["B", "G"]))
+    {
         "waste_below"
     } else if has("WASTE") || has("SANITARY") || has("SOIL") || has("DRAIN") || has("SAN") || w == ["W"] {
         "waste"
@@ -1191,6 +1193,11 @@ mod tests {
         assert_eq!(lav.sizes.get("trap").map(String::as_str), Some("1-1/2\""));
         assert_eq!(lav.sizes.get("waste_below").map(String::as_str), Some("2\""));
         assert_eq!(lav.sizes.get("hw").map(String::as_str), Some("1/2\""));
+        // Q6761: the below-grade column under any of its usual names.
+        for below in ["WASTE BELOW SLAB", "WASTE UNDERGROUND", "SAN B.G."] {
+            assert_eq!(connection_key(below), Some("waste_below"), "{below}");
+        }
+        assert_eq!(connection_key("WASTE ABOVE GRADE"), Some("waste"));
         // Another layout: one header line, the water columns first, abbreviated.
         let texts = [
             t("FIXTURE", 0.0, 10.0),

@@ -33827,9 +33827,12 @@ fn rough_in_table(job: &GuidedJob, page: &cadaddy_doc::Drawing) -> Vec<cadaddy_m
     non_plan_pages(job, "P").iter().map(|(_, page)| fsch::read_connections_on(page)).find(|c| !c.is_empty()).unwrap_or_default()
 }
 
-/// A fixture's waste and vent sizes its documents give, by system ([`super::waterfill::FillRules::doc_sizes_of`]):
+/// A fixture's waste and vent sizes its documents give, by system ([`super::waterfill::FillRules::doc_sizes_ranked`]):
 /// its schedule row's own size columns, else (system by system) the rough-in table's row for its
-/// name; below grade (`below_grade`: on the lowest storey) the below-grade waste column first.
+/// name; below grade (`below_grade`: on the lowest storey) the below-grade waste column first,
+/// whichever document prints it: a below-grade size in the rough-in table outranks the
+/// schedule row's plain waste size, which is the size above grade (Q6761: a lavatory's waste
+/// stub under the slab at the table's 2 in below grade, not the row's 1-1/2 in).
 pub(crate) fn fixture_doc_sizes(
     fill: &super::waterfill::FillRules,
     products: &super::plumbproducts::Rules,
@@ -33838,13 +33841,20 @@ pub(crate) fn fixture_doc_sizes(
     below_grade: bool,
 ) -> BTreeMap<String, (f64, String)> {
     let Some(row) = row else { return BTreeMap::new() };
-    let mut out = fill.doc_sizes_of(&row.connections, below_grade, &format!("the fixture schedule's {} row", row.tag.trim()));
+    let mut out = fill.doc_sizes_ranked(&row.connections, below_grade, &format!("the fixture schedule's {} row", row.tag.trim()));
     if let Some((cr, _)) = super::plumbproducts::connection_row(products, rough_in, &row.fixture, &row.description) {
-        for (k, v) in fill.doc_sizes_of(&cr.sizes, below_grade, &format!("the rough-in table's {} row", cr.fixture.trim())) {
-            out.entry(k).or_insert(v);
+        for (k, v) in fill.doc_sizes_ranked(&cr.sizes, below_grade, &format!("the rough-in table's {} row", cr.fixture.trim())) {
+            match out.get(&k) {
+                // Above grade the row's own sizes stand; below grade the column the rules try
+                // first (the below-grade one) wins, the row's on a tie.
+                Some(have) if !below_grade || have.0 <= v.0 => {}
+                _ => {
+                    out.insert(k, v);
+                }
+            }
         }
     }
-    out
+    out.into_iter().map(|(k, (_, v, why))| (k, (v, why))).collect()
 }
 
 /// Most plumbing fixtures read from a set's plans.
@@ -34028,6 +34038,9 @@ fn plumbing_fixtures_in(
             !note
         });
     }
+    // One tag with a leader to each of several fixtures (two washer boxes drawn, one tag between
+    // them) names every one (Q6761).
+    let found = fixtures_on_leaders(d, &spans, found);
     let mut heights: Vec<f64> = found.iter().map(|f| f.2).collect();
     heights.sort_by(f64::total_cmp);
     let usual = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
@@ -34045,6 +34058,69 @@ fn plumbing_fixtures_in(
         })
         .collect();
     (fixtures, left)
+}
+
+/// A plumbing fixture tag as [`plumbing_fixtures_in`] finds it: its mark, where it is lettered,
+/// its height, its sheet and the object it was read from.
+type FixtureTag = (String, [f64; 2], f64, String, cadaddy_doc::Handle);
+
+/// Plumbing sheets whose objects are opened for fixture tags' leaders, at most.
+const MAX_LEADER_SHEETS: usize = 400;
+
+/// The fixture tags with every tag drawn with leaders to two fixtures or more made one fixture
+/// of its mark at each leader's end (Q6761: a `P-8` tag between two washer boxes, a leader to
+/// each, is two washers). It is the drafting convention, not one set's: a tag names what its
+/// leaders point at, each leader one fixture. A tag with one leader, or none, stays where it is
+/// lettered: the fit carries it onto the drawn fixture beside it. Leaders are followed as
+/// [`super::labelspot::Leaders`] follows a device tag's (slanted, not a wall's face, not ending on
+/// other lettering), a symbol block the import made round the tag opened for its leader pieces.
+fn fixtures_on_leaders(d: &cadaddy_doc::Drawing, spans: &[(&str, u64, u64)], found: Vec<FixtureTag>) -> Vec<FixtureTag> {
+    use cadaddy_mepfix::sheet_facts::TextItem;
+    let sheets: BTreeSet<&str> = found.iter().map(|f| f.3.as_str()).take(MAX_LEADER_SHEETS).collect();
+    if sheets.is_empty() {
+        return found;
+    }
+    let drawn = super::labelspot::drawn_copies(d);
+    // Each sheet's leader pieces and lettering, in one pass over the model.
+    let mut pieces: BTreeMap<&str, Vec<cadaddy_doc::EntityKind>> = BTreeMap::new();
+    let mut lettering: BTreeMap<&str, Vec<TextItem>> = BTreeMap::new();
+    for e in d.model.iter() {
+        let Some((sheet, _, _)) = spans.iter().find(|(_, lo, hi)| (*lo..*hi).contains(&e.handle.0)) else { continue };
+        if !sheets.contains(sheet) {
+            continue;
+        }
+        let item = match &e.kind {
+            cadaddy_doc::EntityKind::Text(t) => Some((t.value.clone(), t.insert, t.height, t.rotation)),
+            cadaddy_doc::EntityKind::MText(t) => Some((t.contents.clone(), t.insert, t.height, t.rotation)),
+            _ => None,
+        };
+        match item {
+            Some((value, at, height, rotation)) => {
+                if !value.trim().is_empty() && at.is_finite() && height.is_finite() && height > 0.0 {
+                    let rotation = if rotation.is_finite() { rotation } else { 0.0 };
+                    lettering.entry(sheet).or_default().push(TextItem { value, at: at.xy(), height, rotation });
+                }
+            }
+            None => super::labelspot::leader_pieces(d, e, &drawn, pieces.entry(sheet).or_default()),
+        }
+    }
+    let mut out: Vec<FixtureTag> = Vec::with_capacity(found.len());
+    let mut leaders: BTreeMap<&str, super::labelspot::Leaders> = BTreeMap::new();
+    for f in &found {
+        let (tag, at, h, sheet, _) = f;
+        let label = TextItem { value: tag.clone(), at: cadaddy_geom::Vec2::new(at[0], at[1]), height: *h, rotation: 0.0 };
+        let ls = leaders.entry(sheet.as_str()).or_insert_with(|| {
+            let page: Vec<&TextItem> = lettering.get(sheet.as_str()).into_iter().flatten().collect();
+            super::labelspot::Leaders::of(pieces.get(sheet.as_str()).into_iter().flatten(), 4.0 * h.max(1e-6)).with_lettering(&page)
+        });
+        let ends = ls.leader_ends(&label, &[]);
+        if ends.len() < 2 || out.len().saturating_add(ends.len()) > MAX_FIXTURES {
+            out.push(f.clone());
+            continue;
+        }
+        out.extend(ends.into_iter().map(|p| (tag.clone(), [p.x, p.y], *h, sheet.clone(), f.4)));
+    }
+    out
 }
 
 /// The plumbing fixtures of `devices` tagged with a bare number (a numbered schedule's) that the
@@ -50438,6 +50514,105 @@ mod tests {
         let mut tags: Vec<(&str, f64)> = found.iter().map(|f| (f.tag.as_str(), f.at[0])).collect();
         tags.sort_by(|a, b| a.1.total_cmp(&b.1));
         assert_eq!(tags, [("P-7", 100.0), ("P-1", 500.0)], "{found:?}");
+    }
+
+    /// Q6761: a lavatory's schedule row prints its waste (1-1/2 in, the size above grade) and the
+    /// rough-in table prints the same fixture's waste above grade 1-1/2 in and below grade 2 in.
+    /// Below the slab its waste stub is the table's below-grade 2 in; above grade the row's
+    /// 1-1/2 in stands. Before: the row's plain waste was taken first and the table's below-grade
+    /// column never looked at (every below-slab lavatory stub at 1-1/2 in).
+    #[test]
+    fn below_grade_the_rough_in_tables_below_grade_column_outranks_the_rows_plain_waste() {
+        use cadaddy_mepfix::fixture_schedule::{ConnectionRow, ScheduledFixture};
+        let cells = |v: &[(&str, &str)]| v.iter().map(|(k, x)| ((*k).to_string(), (*x).to_string())).collect::<BTreeMap<String, String>>();
+        let row = ScheduledFixture {
+            tag: "P-3".into(),
+            fixture: "LAVATORY".into(),
+            description: "WALL HUNG".into(),
+            connections: cells(&[("waste", "1-1/2\""), ("vent", "1-1/4\"")]),
+            ..Default::default()
+        };
+        let table =
+            vec![ConnectionRow { fixture: "LAVATORY".into(), sizes: cells(&[("waste", "1-1/2\""), ("waste_below", "2\""), ("vent", "1-1/2\"")]) }];
+        let fill = super::super::waterfill::rules();
+        let products = super::super::plumbproducts::rules();
+        let below = fixture_doc_sizes(&fill, &products, Some(&row), &table, true);
+        let san = below.get("SAN").unwrap_or_else(|| panic!("{below:?}"));
+        assert!((san.0 - 2.0).abs() < 1e-9, "below grade: the table's below-grade 2 in: {below:?}");
+        assert!(san.1.contains("rough-in table") && san.1.contains("waste_below"), "{below:?}");
+        // The vent has no below-grade column: the row's own size stands.
+        assert!(below.get("V").is_some_and(|v| (v.0 - 1.25).abs() < 1e-9 && v.1.contains("schedule")), "{below:?}");
+        let above = fixture_doc_sizes(&fill, &products, Some(&row), &table, false);
+        assert!(above.get("SAN").is_some_and(|v| (v.0 - 1.5).abs() < 1e-9 && v.1.contains("schedule")), "{above:?}");
+        // A row that prints its own below-grade size keeps it.
+        let own = ScheduledFixture { connections: cells(&[("waste", "1-1/2\""), ("waste_below", "3\"")]), ..row.clone() };
+        let z = fixture_doc_sizes(&fill, &products, Some(&own), &table, true);
+        assert!(z.get("SAN").is_some_and(|v| (v.0 - 3.0).abs() < 1e-9 && v.1.contains("schedule")), "{z:?}");
+    }
+
+    /// Q6761: one tag lettered between two washer boxes with a leader to each names two
+    /// fixtures, one at each leader's end; a tag with one leader, and one with none, stay one
+    /// fixture where they are lettered (the fit carries them onto the drawn fixture). Before: the
+    /// two-leader tag made one fixture.
+    #[test]
+    fn a_fixture_tag_with_two_leaders_is_two_fixtures_at_their_ends() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let lo = s.doc().unwrap().handseed;
+        {
+            let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+            let common = || Common { layer: "PDF".into(), ..Common::default() };
+            let seg = |d: &mut cadaddy_doc::Drawing, a: [f64; 2], b: [f64; 2]| {
+                let (a, b) = (cadaddy_geom::Vec3::new(a[0], a[1], 0.0), cadaddy_geom::Vec3::new(b[0], b[1], 0.0));
+                d.add(&Space::Model, common(), EntityKind::Line(cadaddy_doc::Line { a, b })).ok();
+            };
+            // A box's symbol (drawn round: no piece of it reads as a leader).
+            let square = |d: &mut cadaddy_doc::Drawing, c: [f64; 2], r: f64| {
+                let center = cadaddy_geom::Vec3::new(c[0], c[1], 0.0);
+                d.add(&Space::Model, common(), EntityKind::Circle(cadaddy_doc::Circle { center, radius: r })).ok();
+            };
+            // The sheet's border.
+            for (a, b) in [([0.0, 0.0], [1000.0, 0.0]), ([1000.0, 0.0], [1000.0, 800.0]), ([1000.0, 800.0], [0.0, 800.0]), ([0.0, 800.0], [0.0, 0.0])]
+            {
+                seg(d, a, b);
+            }
+            // Two washer boxes, the tag between and above them, a slanted leader to each.
+            square(d, [262.0, 258.0], 4.0);
+            square(d, [352.0, 258.0], 4.0);
+            d.add(&Space::Model, common(), EntityKind::Text(text("ZZ-8", 300.0, 300.0, 4.6))).ok();
+            seg(d, [299.0, 299.0], [264.0, 262.0]);
+            seg(d, [316.0, 299.0], [350.0, 262.0]);
+            // A tag with one leader to its box, and a tag with none beside its box.
+            square(d, [560.0, 258.0], 4.0);
+            d.add(&Space::Model, common(), EntityKind::Text(text("ZZ-8", 600.0, 300.0, 4.6))).ok();
+            seg(d, [599.0, 299.0], [562.0, 262.0]);
+            d.add(&Space::Model, common(), EntityKind::Text(text("ZZ-8", 800.0, 300.0, 4.6))).ok();
+            square(d, [810.0, 290.0], 4.0);
+        }
+        let hi = s.doc().unwrap().handseed;
+        job.sheet_regions = vec![SheetRegion {
+            number: "P-102".into(),
+            level: "1".into(),
+            discipline: "P".into(),
+            kind: "plan".into(),
+            rect: [0.0, 0.0, 1000.0, 800.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        }];
+        job.sheet_spans = vec![SheetSpan { sheet: "P-102".into(), lo, hi }];
+        let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
+            rows: vec![cadaddy_mepfix::fixture_schedule::ScheduledFixture { tag: "ZZ-8".into(), fixture: "WASHER BOX".into(), ..Default::default() }],
+            extent: [0.0; 4],
+            ..Default::default()
+        };
+        let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default());
+        let mut got: Vec<[i64; 2]> = found.iter().map(|f| [f.at[0].round() as i64, f.at[1].round() as i64]).collect();
+        got.sort();
+        assert_eq!(got, [[264, 262], [350, 262], [600, 300], [800, 300]], "left out: {left:?}");
+        assert!(found.iter().all(|f| f.tag == "ZZ-8" && f.kind == "plumbing fixture"), "{found:?}");
     }
 
     /// Q6705: a plumbing sheet with a floor plan and a riser diagram beside it, and a keynote
