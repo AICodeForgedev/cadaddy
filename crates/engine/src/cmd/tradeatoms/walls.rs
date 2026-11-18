@@ -1399,16 +1399,16 @@ fn lay_walls(
                 })
         })
         .collect();
-    let runs = cladding::runs(&walls, &clad);
+    let runs = cladding::runs(walls, &clad);
     // The stud layout's lines (Q6792): the walls on one line (the pieces a crossing wall parts a
     // wall into) share one stud module from the line's start; the walls meeting each one's face
     // take an intersection pack in it; the storeys, lowest first, for the packs' storey bands.
-    let lines = cladding::runs(&walls, &vec![true; walls.len()]);
+    let lines = cladding::runs(walls, &vec![true; walls.len()]);
     let storeys = wallpacks::storeys(&walls.iter().map(|w| (w.level.clone(), w.zf)).collect::<Vec<_>>());
     let mut wall_meets: Vec<Vec<Meet>> = vec![Vec::new(); walls.len()];
     let mut tee_ends: Vec<[bool; 2]> = vec![[false; 2]; walls.len()];
     for idx in by_level.values() {
-        for (i, m, (b, end)) in meets(&walls, idx, &lines, 1.5 * k) {
+        for (i, m, (b, end)) in meets(walls, idx, &lines, 1.5 * k) {
             if let Some(v) = wall_meets.get_mut(i).filter(|v| v.len() < MAX_PER_WALL) {
                 v.push(m);
             }
