@@ -4256,7 +4256,7 @@ mod tests {
         // Before: the vent stack stands on the top storey's floor only, so the lower storeys'
         // water closets have no vent stack to join (vented only through the waste stack).
         let (mut before, fixtures) = vent_stack_building();
-        fixture_legs(&mut before, &fixtures, &[], &same);
+        fixture_legs(&mut before, &fixtures, &[], &same, &DrainSlopes::default());
         assert_eq!(vent_branches(&before).len(), 1, "{:?}", vent_branches(&before));
 
         let (mut sp, fixtures) = vent_stack_building();
@@ -4287,7 +4287,7 @@ mod tests {
         assert_eq!(base[0].points, vec![[712.0, 700.0], [700.0, 700.0]]);
         assert_eq!(base[0].made, cadaddy_walk3d::Made::Inferred);
         // Each storey's water closet vent joins it on its own storey.
-        fixture_legs(&mut sp, &fixtures, &[], &same);
+        fixture_legs(&mut sp, &fixtures, &[], &same, &DrainSlopes::default());
         assert_eq!(vent_branches(&sp), BTreeMap::from([("Level 1".to_string(), 1), ("Level 2".to_string(), 1), ("Level 3".to_string(), 1)]));
         let bases = vent_stack_bases(&mut sp, &same);
         assert_eq!(bases["open_ends"], 0, "{bases}");
@@ -4351,7 +4351,7 @@ mod tests {
                 sizes: BTreeMap::new(),
             })
             .collect();
-        fixture_legs(&mut sp, &fixtures, &[], &same);
+        fixture_legs(&mut sp, &fixtures, &[], &same, &DrainSlopes::default());
         let bases = vent_stack_bases(&mut sp, &same);
         assert_eq!((bases["base_at_branch"].as_u64(), bases["open_ends"].as_u64()), (Some(1), Some(1)), "{bases}");
         assert_eq!(bases["open_listed"].as_array().map(Vec::len), Some(1));
