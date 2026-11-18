@@ -22,6 +22,7 @@ mod bimux_rw1;
 mod bimwork;
 mod bimwork_levels;
 mod bomtrades;
+mod boxcircuit;
 mod boxfollow;
 mod boxondevice;
 mod branchfeeder;
