@@ -50792,6 +50792,7 @@ mod tests {
             family: "water closet".into(),
             drain: None,
             drain_ends: None,
+            facing: None,
         };
         let devices = vec![dv("3", [0.0, 0.0]), dv("3", [50.0, 0.0]), dv("WC-1", [90.0, 0.0]), dv("3", [500.0, 0.0])];
         let fits = vec![

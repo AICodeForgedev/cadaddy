@@ -64,6 +64,7 @@ mod feederfollow;
 mod feederwire;
 mod fittings_across_systems;
 mod fixturekinds;
+mod fixtureonsymbol;
 mod floor_assembly_layers;
 mod floorassembly;
 mod floorboxfeed;
