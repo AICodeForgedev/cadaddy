@@ -201,16 +201,21 @@ fn every_layer_of_the_assembly_over_a_ceiling_is_laid_over_it() {
     assert!(of(&ps, "batt", "102").iter().all(|p| p.get("face") != "ceiling cavity"), "the corridor assembly has no batt");
 
     // The top storey: the roof assembly's loose fill, as deep as the framing, over each ceiling.
+    // The two rooms' ceilings are one plane with one sheet layout (a sheet across the line between
+    // them is booked to one room), so the fill is checked against their boards together.
+    let (mut boards_sf, mut fill_sf) = (0.0, 0.0);
     for room in ["201", "202"] {
-        let area = ceiling_sf(&ps, room);
+        boards_sf += ceiling_sf(&ps, room);
         let fill = of(&ps, "fill", room);
         assert!(!fill.is_empty() && fill.iter().all(|p| p.get("assembly") == "RC-4"), "{room}: {fill:?}");
-        assert!(near(sum(&fill, "area_sf"), area, 3.0), "{room}: fill {} sf over {area} sf", sum(&fill, "area_sf"));
+        let area = sum(&fill, "area_sf");
+        fill_sf += area;
         let depth = fill.first().map_or(0.0, |p| p.num("depth_in"));
         assert!(depth >= 3.0, "{room}: the fill is as deep as the framing: {depth}");
         assert!(near(sum(&fill, "volume_cf"), area * depth / 12.0, 1.0), "{room}: {} cf", sum(&fill, "volume_cf"));
         assert!(of(&ps, "sheet", room).iter().filter(|p| p.get("face") == "ceiling").all(|p| p.get("item").contains("Type X")));
     }
+    assert!(near(fill_sf, boards_sf, 3.0), "fill {fill_sf} sf over {boards_sf} sf of ceiling boards");
     // The report: each assembly's extent and what was laid over it.
     let check = &r["tradeChecks"]["floorTypes"]["byType"];
     for name in ["FC-2", "FC-3", "RC-4"] {

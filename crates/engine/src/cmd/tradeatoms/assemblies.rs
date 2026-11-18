@@ -44,16 +44,24 @@ struct Tally {
     laid: BTreeMap<String, f64>,
 }
 
-/// The board layers of the assembly over a gypsum ceiling of `level` at `at` (its membrane:
-/// that ceiling's boards, top first), with their source; None where no legend assembly is over
-/// it.
-pub(super) fn membrane(sp: &BuildingSpec, ctx: &Ctx, level: &str, at: Vec2) -> Option<Vec<(String, f64, Source)>> {
+/// The assembly's membrane over a gypsum ceiling: its boards (top first) and the channel they
+/// are fastened through (material, depth in inches), each with its source.
+pub(super) struct Membrane {
+    pub boards: Vec<(String, f64, Source)>,
+    pub channel: Option<(String, f64, Source)>,
+}
+
+/// The membrane of the assembly over a gypsum ceiling of `level` at `at` (that ceiling's boards
+/// and the channel they hang from: [`lay_out`] lays the channel); None where no legend assembly
+/// is over it.
+pub(super) fn membrane(sp: &BuildingSpec, ctx: &Ctx, level: &str, at: Vec2) -> Option<Membrane> {
     let rm = ctx.room_at(level, at);
     let p = super::super::floortypes::pick(sp, level, rm.map_or("", |r| r.name.as_str()), rm.is_some_and(|r| r.guest))?;
     let src = source_of(&p);
     let boards: Vec<(String, f64, Source)> =
         p.t.layers.iter().filter(|l| l.category == "board").take(12).map(|l| (l.material.clone(), l.thickness_in.max(0.25), src.clone())).collect();
-    (!boards.is_empty()).then_some(boards)
+    let channel = p.t.layers.iter().find(|l| l.category == "furring").map(|l| (l.material.clone(), l.thickness_in.clamp(0.25, 4.0), src.clone()));
+    (!boards.is_empty()).then_some(Membrane { boards, channel })
 }
 
 fn source_of(p: &super::super::floortypes::Pick) -> Source {
@@ -219,6 +227,18 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                 .or_insert(0.0) += p.area_sf;
         }
     }
+    // The top of each gypsum ceiling's boards as the rooms' layout hung them (Q6776: under the
+    // framing over it, less the channel): the assembly's channel and cavity go on them.
+    let mut board_top: HashMap<Handle, f64> = HashMap::new();
+    for p in batch.pieces.iter().filter(|p| p.kind == "sheet") {
+        let extra = |k: &str| p.extra.iter().find(|(x, _, _)| *x == k).map(|(_, v, _)| v.as_str());
+        if let (Some(h), Some("ceiling"), Some("1"), Some(m)) = (p.host, extra("face"), extra("layer"), p.custom.as_ref()) {
+            if let Some(top) = m.vertices.iter().map(|v| v.z).filter(|z| z.is_finite()).reduce(f64::max) {
+                let t = board_top.entry(h).or_insert(top);
+                *t = t.max(top);
+            }
+        }
+    }
     let heights = super::super::ceilheight::Rule::load();
     let mut tally: BTreeMap<String, Tally> = BTreeMap::new();
     let mut unassigned = 0usize;
@@ -238,14 +258,16 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         let documented = super::super::ceilheight::structure_over(sp, &a.level, &heights)
             .map(|(s, why)| (s * upf, why))
             .filter(|(u, _)| u.is_finite() && *u >= a.z - 0.5 * k && *u <= a.z + 8.0 * upf);
-        let (under, under_why) = match (documented, over) {
-            (Some((u, why)), _) => (u, why),
-            (None, Some((_, bottom, _))) => (bottom, "the framing members laid over it".to_string()),
-            (None, None) if a.grid => {
+        let laid = if a.grid { None } else { board_top.get(&a.handle).copied() };
+        let (under, under_why) = match (laid, documented, over) {
+            (Some(top), _, _) => (top + channel_in * k, "the ceiling's boards as hung (their top, plus the channel)".to_string()),
+            (None, Some((u, why)), _) => (u, why),
+            (None, None, Some((_, bottom, _))) => (bottom, "the framing members laid over it".to_string()),
+            (None, None, None) if a.grid => {
                 (a.z + r.num("drywall.membrane_over_grid_in", 12.0).clamp(0.0, 96.0) * k, r.source_text("drywall.membrane_over_grid_in"))
             }
             // The ceiling's boards hang from its top: the channel on them, the cavity over it.
-            (None, None) => (a.z + channel_in * k, "the ceiling's top (no framing over it read)".to_string()),
+            (None, None, None) => (a.z + channel_in * k, "the ceiling's top (no framing over it read)".to_string()),
         };
         let dir = over.map_or_else(|| short_way(&a), |o| o.0);
         let frame = Frame::new(dir);
