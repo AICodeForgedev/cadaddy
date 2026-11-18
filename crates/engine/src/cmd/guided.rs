@@ -26337,7 +26337,7 @@ fn fa_supervisory_step(s: &mut Session, job: &mut GuidedJob, shop: &SprinklerFa,
     let new: BTreeSet<String> = done.new.iter().map(|t| t.to_ascii_uppercase()).collect();
     let made = build_new_mep(s, sp, Vec::new(), &new)?;
     progress_line(&format!(
-        "  sprinkler supervision: {} valves and flow points; {} tamper and {} waterflow switches ({} drawn by the fire alarm plans); {} of {} fire alarm inputs taken; {} switches with no fire alarm input (RFIs), {} monitor modules set (inferred)",
+        "  sprinkler supervision: {} valves and flow points; {} tamper and {} waterflow switches ({} drawn by the fire alarm plans); {} switches on {} fire alarm inputs (a dual input takes two); {} switches with no fire alarm input (RFIs), {} monitor modules set (inferred)",
         done.valves,
         done.tamper_switches,
         done.flow_switches,
