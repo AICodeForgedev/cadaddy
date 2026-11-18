@@ -117,7 +117,7 @@ fn place(s: Session, devs: &[([f64; 2], &str, &str)]) -> (Session, Vec<String>) 
         };
         let h = d.new_handle();
         let mut e = Entity::new(h, EntityKind::Insert(ins));
-        e.common.layer = lay.to_string();
+        e.common.layer = lay.to_string().into();
         d.model.push(e);
         hs.push(h.hex());
     }
