@@ -4880,7 +4880,12 @@ mod tests {
         assert!((centre_ft - (-5.0 + 4.0 / 12.0)).abs() < 1e-6, "centreline = invert + half the 8 in bore: {centre_ft}");
         assert!((flat.1 / 12.0 - -5.0).abs() < 1e-6, "the bore's bottom at the invert: {}", flat.1 / 12.0);
         assert_eq!(num(&sloped.0, "invert"), Some(-5.0));
-        assert_eq!(num(&sloped.0, "invert_end"), Some(-5.25));
+        // Each bottom is its segment's upstream invert and the segment falls along its slope
+        // (Q6760), so the downstream invert is where the last segment ends, as built: -5.25 less
+        // 20 ft at 1/8 in/ft (Q6800 merge of Q6761 with Q6760).
+        let end = -5.25 - 0.125 / 12.0 * 20.0;
+        assert!(num(&sloped.0, "invert_end").is_some_and(|v| (v - end).abs() < 1e-3), "{:?} vs {end}", num(&sloped.0, "invert_end"));
+        assert!((sloped.1 / 12.0 - end).abs() < 1e-6, "the body ends at it: {}", sloped.1 / 12.0);
         assert_eq!(num(&water.0, "invert"), None, "a pressure pipe has no invert");
         let src = cadaddy_doc::props::read(&flat.0).get("invert").map(|p| p.source.clone());
         assert!(src.is_some_and(|s| !matches!(s.kind, cadaddy_doc::props::SourceKind::Default)), "where the printed invert came from");
