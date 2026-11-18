@@ -460,6 +460,10 @@ pub struct GuidedJob {
     /// Submittal PDFs (or folders of them) whose products go onto the built elements.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub submittals: Vec<String>,
+    /// Sprinkler shop drawings found in the project's folder that an answer took (Q6739): read
+    /// for fire protection with the submittals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sprinkler_files: Vec<String>,
     /// Specification section PDFs (or folders of them): what each kind of product must be.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub specs: Vec<String>,
@@ -1339,6 +1343,7 @@ impl GuidedJob {
             checkpoint: None,
             checkpoint_given: false,
             submittals: Vec::new(),
+            sprinkler_files: Vec::new(),
             specs: Vec::new(),
             specs_found: None,
             specs_how: Vec::new(),
@@ -3989,6 +3994,9 @@ fn carry_into(job: &mut GuidedJob, saved: &GuidedJob) {
     if job.submittals.is_empty() {
         job.submittals.clone_from(&saved.submittals);
     }
+    if job.sprinkler_files.is_empty() {
+        job.sprinkler_files.clone_from(&saved.sprinkler_files);
+    }
     if job.specs.is_empty() && !job.specs_declined {
         job.specs.clone_from(&saved.specs);
         job.specs_declined = saved.specs_declined;
@@ -4076,6 +4084,12 @@ fn device_census(
     let mut c = DeviceCensus::default();
     let Ok(d) = s.doc() else { return c };
     let Some(store) = d.space(&s.space()) else { return c };
+    // A sheet of no level is no floor's, but an enlarged view on it the sheet map gave a level is
+    // that floor's (Q6700).
+    let enlarged_levels = EnlargedLevels::of(job);
+    let building_at = |sheet: &str, at: [f64; 2]| {
+        job.level_at(at).is_none_or(|r| super::printmep::building_level(&r.level)) || enlarged_levels.at(sheet, at).is_some()
+    };
     // Group objects by the sheet whose import made them; anything else is one more group.
     let mut spans = job.sheet_spans.clone();
     spans.sort_by_key(|sp| sp.lo);
@@ -4674,7 +4688,7 @@ fn device_census(
             } else {
                 None
             };
-            if let Some(t) = marked.filter(|_| job.level_at([at.x, at.y]).is_none_or(|r| super::printmep::building_level(&r.level))) {
+            if let Some(t) = marked.filter(|_| building_at(&sheet, [at.x, at.y])) {
                 let (lum, source) = luminaire_of(&t);
                 // A junction box lettered at the symbol (`J` in its circle): the luminaire's
                 // connection, the luminaire built into casework or millwork.
@@ -4710,7 +4724,7 @@ fn device_census(
                 c.circuit += 1;
                 // On an electrical plan a symbol only its circuit labels is a receptacle on that
                 // circuit (a GFCI one when GFCI is printed by it): receptacles carry no type mark.
-                let building = job.level_at([at.x, at.y]).is_none_or(|r| super::printmep::building_level(&r.level));
+                let building = building_at(&sheet, [at.x, at.y]);
                 // A bubble the import made a symbol of: the sheet it points at is the symbol's tag.
                 // (A "bubble" whose number is a device's type mark, `E` over `A-1`, is that
                 // device's mark over its circuit.)
@@ -4889,7 +4903,7 @@ fn device_census(
                 match verdict {
                     // A sheet of no level (uncertain, not answered) or on the site datum is a
                     // reference sheet: nothing on it is a model element.
-                    TagVerdict::Device(t) if job.level_at([at.x, at.y]).is_some_and(|r| !super::printmep::building_level(&r.level)) => {
+                    TagVerdict::Device(t) if !building_at(&sheet, [at.x, at.y]) => {
                         *c.not_device.entry("on a sheet of no building level").or_default() += 1;
                         let k = kind_of_tag(&t);
                         let k = if k.is_empty() { super::readers::device_kind(&t).to_string() } else { k };
@@ -5685,6 +5699,75 @@ fn enlarged_fits(job: &GuidedJob) -> Vec<EnlargedFit> {
 
 /// Registered enlarged views the placer takes at most.
 const MAX_ENLARGED_FITS: usize = 500;
+
+/// The enlarged views of a part of a floor the sheet map gave a level (Q6700): the level whose
+/// floor plan a view registered onto, else the one it gave a view that registered nowhere (its
+/// title's, or the level its sheet's other views registered onto). Not a typical room's view (its
+/// devices are stamped into the rooms of its type).
+struct EnlargedLevels {
+    /// (sheet, reach, the smaller views inside it, level): the registered views first.
+    views: Vec<(String, [f64; 4], Vec<[f64; 4]>, String)>,
+}
+
+impl EnlargedLevels {
+    fn of(job: &GuidedJob) -> Self {
+        let Some(enlarged) = job.links.as_ref().and_then(|l| l.get("enlarged")).and_then(Value::as_array) else {
+            return Self { views: Vec::new() };
+        };
+        let rooms = job_rooms(job);
+        let (types, vocabulary) = room_types(&rooms);
+        let rect = |v: &Value| -> Option<[f64; 4]> {
+            let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
+            <[f64; 4]>::try_from(a).ok().filter(|r| r.iter().all(|x| x.is_finite()))
+        };
+        let mut listed: Vec<&Value> = enlarged.iter().collect();
+        listed.sort_by_key(|e| e.get("registered").and_then(Value::as_bool) != Some(true));
+        let views = listed
+            .into_iter()
+            .filter(|e| !room_view(e.get("title").and_then(Value::as_str).unwrap_or(""), &types, &vocabulary))
+            .filter_map(|e| {
+                let level = e.get("level").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty())?.to_string();
+                let sheet = cadaddy_mepfix::printlinks::norm_sheet(e.get("on_sheet").and_then(Value::as_str)?);
+                let inner = e.get("inner").and_then(Value::as_array).map(|v| v.iter().filter_map(rect).collect()).unwrap_or_default();
+                Some((sheet, rect(e.get("reach")?)?, inner, level))
+            })
+            .take(MAX_ENLARGED_FITS)
+            .collect();
+        Self { views }
+    }
+
+    /// The level of the view holding a point of a sheet (its number, `E-9/2` read as `E-9`).
+    fn at(&self, sheet: &str, at: [f64; 2]) -> Option<&str> {
+        if self.views.is_empty() {
+            return None;
+        }
+        let inside = |r: &[f64; 4], p: [f64; 2]| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3];
+        let sheet = cadaddy_mepfix::printlinks::norm_sheet(sheet.split('/').next().unwrap_or(sheet));
+        self.views
+            .iter()
+            .find(|(s, reach, inner, _)| *s == sheet && inside(reach, at) && !inner.iter().any(|r| inside(r, at)))
+            .map(|(_, _, _, level)| level.as_str())
+    }
+}
+
+/// Devices read off a sheet that names no level (an enlarged plan titled by its area alone:
+/// `ENLARGED CORE POWER PLAN`) take the level of the enlarged view holding them
+/// ([`EnlargedLevels`], Q6700). The placer puts each device onto its level's plan, so one of no
+/// level is placed nowhere. How many took a level.
+fn levels_from_enlarged(job: &GuidedJob, devices: &mut [super::readers::ReadDevice]) -> usize {
+    if !devices.iter().any(|dv| dv.level.trim().is_empty()) {
+        return 0;
+    }
+    let views = EnlargedLevels::of(job);
+    let mut n = 0usize;
+    for dv in devices.iter_mut().filter(|dv| dv.level.trim().is_empty()) {
+        if let Some(level) = views.at(&dv.sheet, dv.at) {
+            dv.level = level.to_string();
+            n += 1;
+        }
+    }
+    n
+}
 
 /// The enlarged sheets are the authority inside their boundaries (one count per device): each
 /// registered enlarged plan's devices are moved to where they sit on its overall plan (and take
@@ -6533,7 +6616,7 @@ fn stated_keys(text: &str) -> Option<u32> {
 /// Whether a room's name names a guest room or dwelling unit (a key): a sleeping room's type
 /// ([`sleeping_room`]: QUEEN, KING, SUITE, UNIT…), GUEST only as GUEST ROOM or GUEST SUITE (a
 /// GUEST LAUNDRY is none), in a name of a few words (a note naming guest rooms is none).
-fn guest_room_name(name: &str) -> bool {
+pub(crate) fn guest_room_name(name: &str) -> bool {
     if name.split_whitespace().count() > MAX_ROOM_NAME_WORDS {
         return false;
     }
@@ -7270,6 +7353,10 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // The sheet map: what the sheets' callouts point at, where the enlarged plans sit. Its bubbles
     // are no devices (a bubble's sheet reference reads like a circuit).
     let links = job_links(s, job);
+    // The census reads which enlarged views have a level off the job's sheet map (Q6700).
+    if let Some(l) = &links {
+        job.links = Some(super::printset::links_summary(l));
+    }
     let bubbles: Vec<([f64; 2], f64, String, String)> =
         links.iter().flat_map(|l| l.callouts.iter()).map(|c| (c.at, c.radius, c.detail.clone(), c.target_sheet.clone())).collect();
     let mut census = device_census(s, job, &bubbles, &[]);
@@ -7765,7 +7852,7 @@ fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     let fp = {
         let stored = super::bspec::current(s, "mep_read").ok().filter(|(_, stored)| *stored).map(|(sp, _)| sp);
         let ceiling = super::printfp::ceiling_lookup(stored.as_ref());
-        super::printfp::read(s.doc()?, &refs, upf, &job.submittals, &job.pdfs_path, &ceiling)
+        super::printfp::read(s.doc()?, &refs, upf, &fp_submittals(job), &job.pdfs_path, &ceiling)
     };
     read_sheets.extend(fp.source_names());
     let mut mep = read.mep.clone();
@@ -7844,7 +7931,14 @@ fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             fp.sources.iter().filter(|x| x.kind == "shop_drawing").count()
         ));
     }
-    fire_protection_findings(job, &fp);
+    // A sprinklered building with no FP source (Q6739): the input it needs, and the sprinkler shop
+    // drawings in the project's folder the job wasn't given, offered.
+    let (said, offered) = if fp.missing() {
+        (sprinklers_said(job), super::printfp::offered_shop_drawings(&job.pdfs_path, &fp.files))
+    } else {
+        (SprinklersSaid::Unknown, Vec::new())
+    };
+    fire_protection_findings(job, &fp, &said, &offered);
 
     // Per-trade summary question: present the summary and ask if anything was missed.
     if duct_runs + pipe_runs + cond.circuits.len() + cond.mep.runs.len() + fp.heads() > 0 {
@@ -7930,6 +8024,13 @@ fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     out["fittings"] = json!(0);
     out["conduit"] = cond.to_json();
     out["fire_protection"] = fp.to_json();
+    if fp.missing() {
+        out["fire_protection"]["sprinklers"] = said.to_json();
+        out["fire_protection"]["offered"] = json!(offered);
+        if let Some(m) = said.missing_input(&offered) {
+            out["fire_protection"]["missing_input"] = m;
+        }
+    }
     out["trade_summary"] = json!(trade_summary);
     // The requirements a device's own reading can meet, before the build (Q6619).
     out["requirements"] = super::requirements::documents_pass(&job.devices);
@@ -7990,7 +8091,7 @@ fn documents_step(s: &mut Session, job: &GuidedJob, result: &mut Value) {
     // The fire protection shop drawings among the submittals: the sprinkler design's own pages.
     let mut shop = 0usize;
     if let Some(read_pdf) = super::file::io().and_then(|h| h.read_pdf) {
-        for f in super::printfp::shop_drawing_files(&job.submittals, &job.pdfs_path) {
+        for f in super::printfp::shop_drawing_files(&fp_submittals(job), &job.pdfs_path) {
             if shop >= ra.max_shop_drawing_pages {
                 break;
             }
@@ -8029,30 +8130,197 @@ fn documents_step(s: &mut Session, job: &GuidedJob, result: &mut Value) {
     result["documents"] = v;
 }
 
+/// The files read for fire protection: the submittals and the sprinkler shop drawings an answer
+/// took from the project's folder (Q6739).
+fn fp_submittals(job: &GuidedJob) -> Vec<String> {
+    let mut v = job.submittals.clone();
+    v.extend(job.sprinkler_files.iter().filter(|f| !job.submittals.contains(f)).cloned());
+    v
+}
+
+/// What the documents say of the building's sprinklers (Q6739).
+enum SprinklersSaid {
+    /// Sprinklers required: by what (the code sheet's text, else the specification's section),
+    /// and the code sheet's note that they are a deferred submittal.
+    Required {
+        by: String,
+        deferred: Option<String>,
+    },
+    /// The code sheet says the building is not sprinklered.
+    NotSprinklered {
+        by: String,
+    },
+    Unknown,
+}
+
+/// The question that offers the sprinkler shop drawings found in the project's folder.
+const SPRINKLER_OFFER_QUESTION: &str = "Sprinkler shop drawings found in the project folder";
+const READ_OFFERED: &str = "Read them for the sprinklers";
+const LEAVE_FP_OUT: &str = "Leave fire protection out";
+
+impl SprinklersSaid {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Required { by, deferred } => json!({"required": true, "by": by, "deferred_submittal": deferred}),
+            Self::NotSprinklered { by } => json!({"required": false, "by": by}),
+            Self::Unknown => json!({"required": Value::Null, "by": "neither the code sheet nor the specification says"}),
+        }
+    }
+
+    /// The input the job is missing when sprinklers are required and nothing draws them.
+    fn missing_input(&self, offered: &[String]) -> Option<Value> {
+        let Self::Required { by, deferred } = self else { return None };
+        Some(json!({
+            "input": "sprinkler shop drawings",
+            "trade": "fire protection",
+            "required_by": by,
+            "deferred_submittal": deferred,
+            "offered": offered,
+        }))
+    }
+}
+
+/// Whether the documents require sprinklers (Q6739): the code-analysis sheet's word for it (the
+/// general sheets', else the architectural ones': the first that gives a construction type, as
+/// [`code_sheet`]), else a sprinkler section among the job's specifications; and a deferred-
+/// submittal note naming the sprinklers on any of the sheets read for it.
+fn sprinklers_said(job: &GuidedJob) -> SprinklersSaid {
+    let mut code: Option<(String, Option<(bool, String, Option<String>)>)> = None;
+    let mut deferred: Option<String> = None;
+    for disc in ["G", "A"] {
+        for (number, sub) in non_plan_pages(job, disc) {
+            let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+            if deferred.is_none() {
+                deferred = super::printfp::deferred_note(&texts).map(|d| format!("{number}: {d}"));
+            }
+            if code.is_none() {
+                let words = super::valueeng::reading_order(texts);
+                if super::valueeng::construction_type(&words).is_some() {
+                    code = Some((number, super::valueeng::sprinklered(&words)));
+                }
+            }
+        }
+        if code.is_some() {
+            break;
+        }
+    }
+    match code {
+        Some((number, Some((false, text, _)))) => SprinklersSaid::NotSprinklered { by: format!("{number}: {text}") },
+        Some((number, Some((true, text, standard)))) => {
+            let by = match standard.filter(|st| !text.to_ascii_uppercase().contains(st.as_str())) {
+                Some(st) => format!("{number}: {text} ({st})"),
+                None => format!("{number}: {text}"),
+            };
+            SprinklersSaid::Required { by, deferred }
+        }
+        _ => match super::printfp::spec_names_sprinklers(&job_specs(job)) {
+            Some(section) => SprinklersSaid::Required { by: format!("specification section {section}"), deferred },
+            None => SprinklersSaid::Unknown,
+        },
+    }
+}
+
 /// What the fire protection read leaves to say (Q6497): no source at all (the trade is missing,
-/// not silently empty), shop-drawing pages no floor plan could take, and head tables the heads
-/// counted on their page don't agree with.
-fn fire_protection_findings(job: &mut GuidedJob, fp: &super::printfp::FpRead) {
+/// not silently empty: for a sprinklered building the input it needs, Q6739), shop-drawing pages
+/// no floor plan could take, and head tables the heads counted on their page don't agree with.
+/// The sprinkler shop drawings found in the project's folder and not given are offered.
+fn fire_protection_findings(job: &mut GuidedJob, fp: &super::printfp::FpRead, said: &SprinklersSaid, offered: &[String]) {
     if fp.missing() {
         let looked = if fp.files.is_empty() {
             "no submittal file named for fire protection was given or found beside the prints".to_string()
         } else {
             format!("{} fire protection submittal file(s) were read and none holds a sprinkler plan page", fp.files.len())
         };
-        job.add_finding(
-            StageName::MepRead,
-            "No fire protection in the documents: no sprinkler heads or pipe are modelled",
-            &format!(
-                "the set has no fire protection (FP) plan and {looked}; a sprinklered building's fire protection is often a deferred submittal drawn only on the sprinkler shop drawings"
-            ),
-            2,
-            vec![
-                "Give the sprinkler shop drawings (job.start {submittals: [file or folder]})".into(),
-                "Or confirm the building is not sprinklered".into(),
-            ],
-            None,
-            false,
-        );
+        let others = if fp.other_trade_pages.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} page(s) naming fire protection are another trade's sheets and were not read as sprinkler plans ({})",
+                fp.other_trade_pages.len(),
+                fp.other_trade_pages.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            )
+        };
+        let name = |f: &String| std::path::Path::new(f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
+        let mut actions = vec!["Give the sprinkler shop drawings (job.start {submittals: [file or folder]})".to_string()];
+        if !offered.is_empty() {
+            actions.push(format!(
+                "Read the sprinkler shop drawings found in the project folder: {}",
+                offered.iter().map(name).collect::<Vec<_>>().join("; ")
+            ));
+        }
+        match said {
+            SprinklersSaid::Required { by, deferred } => {
+                let deferred = deferred.as_ref().map(|d| format!(" and a deferred submittal ({d})")).unwrap_or_default();
+                job.add_finding(
+                    StageName::MepRead,
+                    "Sprinkler shop drawings needed: the building is sprinklered and no fire protection drawing was given, so no sprinkler heads or pipe are modelled",
+                    &format!(
+                        "the documents require sprinklers ({by}){deferred}; the set has no fire protection (FP) plan and {looked}{others}. No head or pipe is built from another trade's drawings"
+                    ),
+                    3,
+                    actions,
+                    None,
+                    false,
+                );
+            }
+            SprinklersSaid::NotSprinklered { by } => {
+                job.add_finding(
+                    StageName::MepRead,
+                    "No fire protection modelled: the code sheet says the building is not sprinklered",
+                    &format!("{by}; the set has no fire protection (FP) plan and {looked}{others}"),
+                    1,
+                    Vec::new(),
+                    None,
+                    false,
+                );
+            }
+            SprinklersSaid::Unknown => {
+                actions.push("Or confirm the building is not sprinklered".into());
+                job.add_finding(
+                    StageName::MepRead,
+                    "No fire protection in the documents: no sprinkler heads or pipe are modelled",
+                    &format!(
+                        "the set has no fire protection (FP) plan and {looked}{others}; a sprinklered building's fire protection is often a deferred submittal drawn only on the sprinkler shop drawings"
+                    ),
+                    2,
+                    actions,
+                    None,
+                    false,
+                );
+            }
+        }
+        // The files the project's folder holds, offered: read only when the answer says so.
+        if !offered.is_empty() && !matches!(said, SprinklersSaid::NotSprinklered { .. }) {
+            let qid = job.next_qid(StageName::MepRead);
+            let q = Question {
+                id: qid,
+                stage: StageName::MepRead,
+                question: format!(
+                    "{SPRINKLER_OFFER_QUESTION} and not given to the job: {} — read them for the sprinkler heads and pipe?",
+                    offered.iter().map(name).collect::<Vec<_>>().join("; ")
+                ),
+                why: "no fire protection plan or sprinkler shop drawing was given; these files name fire protection".into(),
+                choices: vec![READ_OFFERED.into(), LEAVE_FP_OUT.into()],
+                evidence: Some(QuestionEvidence {
+                    crop_png_path: None,
+                    sheet: None,
+                    at: None,
+                    values: Some(json!({"offered": offered})),
+                    handles: Vec::new(),
+                    tiled_crops: None,
+                    leftovers: Vec::new(),
+                }),
+                default: Some(LEAVE_FP_OUT.into()),
+                answer_schema: None,
+                answer: None,
+                answered_by: None,
+                answered_at: None,
+                kind: QuestionKind::Completeness,
+            };
+            if let Some(st) = job.stage_mut(StageName::MepRead) {
+                st.questions.push(q);
+            }
+        }
     }
     if !fp.unplaced.is_empty() {
         let pages: Vec<String> = fp.unplaced.iter().take(20).map(|(p, why)| format!("{p}: {why}")).collect();
@@ -8292,6 +8560,9 @@ fn held_placer(place: impl Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::S
 
 fn bim_step(s: &mut Session, job: &GuidedJob, step: &str, started: web_time::Instant) {
     let secs = started.elapsed().as_secs_f64();
+    // The firestops at the crossings of the runs and walls the step added, moved or removed
+    // (Q6781): the steps after the build lay more runs and route the circuits again.
+    super::tradeatoms::firestops_after_step(s);
     // What the step changed in the built model goes into its record (Q6403).
     super::buildrec::step(s, step);
     // The caches the step made for the drawing as it was go: the next step makes what it uses
@@ -8407,6 +8678,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 Ok(v) if !v.is_null() => job.audit("floor_documents", "pipeline", None, Some(StageName::BimBuild), Some(v)),
                 Ok(_) => {}
                 Err(e) => progress_line(&format!("  floor framing not read: {e}")),
+            }
+            // The stud packs the structural typical details and notes give at wall
+            // intersections, corners and engineered headers' jambs, by storey (Q6792).
+            match wall_pack_documents(s, job) {
+                Ok(v) if !v.is_null() => job.audit("wall_pack_documents", "pipeline", None, Some(StageName::BimBuild), Some(v)),
+                Ok(_) => {}
+                Err(e) => progress_line(&format!("  wall stud packs not read: {e}")),
             }
             // A revision one discipline's sheet carries for an object must reach the other
             // sheets of its level that draw it (Q6650).
@@ -9482,6 +9760,14 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         });
         job.devices.extend(found.added);
     }
+    // An enlarged plan's sheet that names no level: its devices are on the level its view
+    // registered onto (Q6700).
+    let mut devices_now = std::mem::take(&mut job.devices);
+    let leveled = levels_from_enlarged(job, &mut devices_now);
+    job.devices = devices_now;
+    if leveled > 0 {
+        progress_line(&format!("  devices on enlarged views of no level, given the level their view registered onto: {leveled}"));
+    }
     let mut all_devices = job.devices.clone();
     // Where each plumbing fixture went: onto the fixture the architectural plan draws, or left at
     // its tag (recorded on the model's fixtures once they are in it).
@@ -10262,10 +10548,38 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             }
             progress_line(&format!("  waste and vent stacks as risers: {n} ({by:?})"));
         }
+        // Each fitted fixture's drain connection (Q6757): a tub's at its drain end, never its
+        // middle; one with nothing drawn in it to say which end, the end nearer its floor's
+        // drainage. The fill-in joins waste, vent (and a tub's water) there.
+        if fixture_fits.iter().any(|f| f.drain.is_some() || f.drain_ends.is_some())
+            && let Ok((sp, true)) = super::bspec::current(s, "bim_build")
+        {
+            let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+            let drains = super::plumbing::drainage_systems();
+            let fit_rules = super::fixturefit::rules();
+            let settled = super::fixturefit::settle_drain_ends(
+                &mut fixture_fits,
+                &sp.mep.runs,
+                &drains,
+                &|a, b| storey_key(a) == storey_key(b),
+                upf,
+                fit_rules,
+            );
+            let mut by: BTreeMap<(String, &str), usize> = BTreeMap::new();
+            for f in &fixture_fits {
+                if let Some(d) = &f.drain {
+                    *by.entry((f.family.clone(), d.provenance)).or_default() += 1;
+                }
+            }
+            let unsettled = fixture_fits.iter().filter(|f| f.drain.is_none() && f.drain_ends.is_some()).count();
+            progress_line(&format!(
+                "  fixture drain connections (family, drawn/derived/inferred): {by:?}; drain ends set by the floor's drainage {settled}, none to settle by {unsettled}"
+            ));
+        }
         // A floor with no water plan: the water its derived mains don't reach, inferred from its
         // fixtures and its rooms' branches.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let inferred = infer_missing_water(job, &mut sp, &no_water_levels, &fed_water, &devices, schedule.as_ref(), &rough_in);
+            let inferred = infer_missing_water(job, &mut sp, &no_water_levels, &fed_water, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if inferred.as_object().is_some_and(|o| !o.is_empty()) {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
@@ -10273,7 +10587,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         // The rest of the fill-in pass (Q6216): each fixture's waste and vent no drain or vent
         // line of its floor reaches, each air terminal no duct of its system reaches.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let filled = fill_in_rest(job, &mut sp, &devices, schedule.as_ref(), &rough_in);
+            let filled = fill_in_rest(job, &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if filled.get("runs").and_then(Value::as_u64).unwrap_or(0) > 0 {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
@@ -10286,6 +10600,49 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             let stacks = super::plumbing::continuous_risers(&mut sp);
             s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             progress_line(&format!("  drainage: {drains}; stacks through the floors: {stacks}"));
+        }
+        // The stacks the storeys' drains no stack serves go down by, then each fixture
+        // connection's vertical leg to the run that serves it (after the stacks are joined: a
+        // fixture's leg is not a stack, though the fixtures stack).
+        if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
+            let carried = super::plumbing::drain_stacks(&mut sp, &same_storey);
+            let n = |k: &str| carried.get(k).and_then(Value::as_u64).unwrap_or(0);
+            if n("stacks") + n("joined_by_arm") + n("offsets") > 0 {
+                job.add_finding(
+                    StageName::BimBuild,
+                    &format!(
+                        "Stacks inferred: {} storeys' drains no stack serves carried down to the building drain ({} ft), {} joined to the stack beside them, {} offset in a floor space to the stack the floor below draws ({} ft)",
+                        n("stacks"),
+                        carried.get("stacks_ft").and_then(Value::as_f64).unwrap_or(0.0).round(),
+                        n("joined_by_arm"),
+                        n("offsets"),
+                        carried.get("offsets_ft").and_then(Value::as_f64).unwrap_or(0.0).round()
+                    ),
+                    &format!(
+                        "Each is marked inferred, never reported as drawn; by storey: {}; stacks still passing a floor whose plan draws their line elsewhere only: {}. Basis: {}. Offsets: {}.",
+                        carried.get("by_storey").map(Value::to_string).unwrap_or_default(),
+                        n("through_undrawn"),
+                        carried.get("basis").and_then(Value::as_str).unwrap_or(""),
+                        carried.get("offset_basis").and_then(Value::as_str).unwrap_or("")
+                    ),
+                    1,
+                    vec!["Check each inferred stack against the plumbing riser diagram and the wet walls of the floors below".into()],
+                    None,
+                    false,
+                );
+            }
+            progress_line(&format!("  stacks for the storeys' drains no stack serves: {carried}"));
+            let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
+            if n("stacks")
+                + n("joined_by_arm")
+                + n("offsets")
+                + legs.get("legs").and_then(Value::as_u64).unwrap_or(0)
+                + legs.get("arms").and_then(Value::as_u64).unwrap_or(0)
+                > 0
+            {
+                s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+            }
+            progress_line(&format!("  fixture legs (vertical pipe from each fixture's rough-in to its runs): {legs}"));
         }
         // Each unit type: what its views show by kind against what each of its rooms holds.
         let unit_table = unit_type_table(job, &typical, &devices, &merged);
@@ -10687,6 +11044,17 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         progress_line(&format!("  trade documents: {line} ({:.1} s)", t_docs.elapsed().as_secs_f64()));
         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     }
+    // The opening headers the structural sheets give (Q6741): the header schedule's column per
+    // stud wall and the typical opening details naming a header for a kind of room. Read every
+    // run (a resumed job's spec may predate the reader).
+    let structural_texts = header_documents_step(s, job)?;
+    // The shear walls (Q6790): the shear wall and anchor schedules, the wall sheathing note and the
+    // framing plans' shear wall and hold-down tags put onto their levels' plans.
+    shear_documents_step(s, job, placer.as_deref(), structural_texts)?;
+    // The layer values the legends and typical details state (Q6780): an R-value legend, the
+    // board behind a tub or shower, the blocking's mineral wool, the floor/ceiling rating. Read
+    // every run, before the build lays the trades' pieces out.
+    layer_documents_step(s, job)?;
     // Whose work each element is (Q6167): the notes, specifications and submittals read for who
     // furnishes and installs what another trade may own, the fire alarm devices given their kinds
     // by the legends. Before the build: its pieces leave out a box that isn't ours.
@@ -10755,6 +11123,28 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             )),
             Ok(r) => progress_line(&format!("  elevator submittals: no hoistway size, pit or overhead read ({:?})", r["files"])),
             Err(e) => progress_line(&format!("  elevator submittals not read: {e}")),
+        }
+    }
+    // The delegated slab and foundation design among the submittals (Q6791): the PT tendon
+    // layouts, the forming plan's ribs and footings, which the build lays the slab out by instead
+    // of the default slab rule.
+    if !job.submittals.is_empty() {
+        let t = web_time::Instant::now();
+        match s.execute("foundation.read", &json!({"files": job.submittals})) {
+            Ok(r) if r["applied"].as_bool() == Some(true) => progress_line(&format!(
+                "  slab and foundation design read from the submittals in {:.1} s: {} page(s) {}; {} footing schedule row(s), slab {} in, ribs {:?} in",
+                t.elapsed().as_secs_f64(),
+                r["design_pages"].as_array().map_or(0, Vec::len),
+                r["design_pages"],
+                r["footing_types"].as_array().map_or(0, Vec::len),
+                r["slab_in"],
+                r["rib_in"]
+            )),
+            Ok(r) => progress_line(&format!(
+                "  slab and foundation design: no design page read ({} file(s) looked at): the slab is laid out by the default rule",
+                r["files"].as_array().map_or(0, Vec::len)
+            )),
+            Err(e) => progress_line(&format!("  slab and foundation design not read: {e}")),
         }
     }
     let mut result = s.execute("model.build", &json!({"budget_s": budget_s, "echo": false}))?;
@@ -11085,6 +11475,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         result["underground_error"] = json!(e.to_string());
     }
     bim_step(s, job, "underground", t);
+    // The buried runs outside the building laid to finished grade (Q6786), now every one is
+    // built (the site work's, the services', the feeders routed to the site's gear).
+    let t = web_time::Instant::now();
+    if let Err(e) = grade_step(s, job, &mut result) {
+        result["finished_grade_error"] = json!(e.to_string());
+    }
+    bim_step(s, job, "finished grade", t);
     let t = web_time::Instant::now();
     // The build's rooms only: the rooms stage traced the plans sheet by sheet already.
     let fill = match &panel_top {
@@ -12910,6 +13307,34 @@ fn identity_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) {
         }
     }
     let graph = super::identity::graph_with(s, true, true).ok();
+    // Doors whose two rooms can't be right (Q6765): one room both sides that is no corridor, or
+    // a side with no room.
+    let odd = graph.as_ref().and_then(|g| g.pointer("/reported/count")).and_then(Value::as_u64).unwrap_or(0);
+    if odd > 0 {
+        let first: Vec<String> = graph
+            .as_ref()
+            .and_then(|g| g.pointer("/reported/first"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .take(5)
+                    .map(|d| {
+                        let name = d.get("number").and_then(Value::as_str).or_else(|| d.get("handle").and_then(Value::as_str)).unwrap_or("?");
+                        format!("door {name}: {}", d.get("why").and_then(Value::as_str).unwrap_or(""))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{odd} doors have one room on both sides that is no corridor, or no room on a side ({})", first.join("; ")),
+            "a door's rooms are the rooms past its wall's two faces: one room both sides, or none, is a room not traced (a bath, a closet), a wall, or the outside",
+            1,
+            vec!["Check the doors listed by rooms.graph {set:false} (reported), and the rooms traced around them".into()],
+            None,
+            false,
+        );
+    }
     let findings: Vec<Value> = run.answer.get("findings").and_then(Value::as_array).cloned().unwrap_or_default();
     for f in findings.iter().take(MAX_QUESTIONS_PER_STAGE) {
         let msg = f.get("message").and_then(Value::as_str).unwrap_or("element identity finding");
@@ -12942,6 +13367,7 @@ fn identity_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) {
                 "findings": findings.len(),
                 "door_connections": graph.as_ref().and_then(|g| g.get("connected")),
                 "room_edges": graph.as_ref().and_then(|g| g.get("edges")).and_then(Value::as_array).map(Vec::len),
+                "doors_rooms_reported": odd,
             }),
         );
     }
@@ -21038,13 +21464,16 @@ fn water_feed_learned(q: &Question, answer: &Value) -> Option<(String, String)> 
 /// vent size); on the floors with no water plan (`levels`, as the derive
 /// step found them, before other floors' room pipes were laid into their rooms) also each room's
 /// branches joined to no main, all of it from their mains and risers only. Each floor's result is
-/// a finding (what was inferred, on what basis, what is still unconnected). The counts by floor.
+/// a finding (what was inferred, on what basis, what is still unconnected). A fitted fixture's
+/// (`fits`) drainage and vent are joined at its drain connection ([`super::fixturefit::drain_at`]:
+/// a tub's drain end, its water too). The counts by floor.
 fn infer_missing_water(
     job: &mut GuidedJob,
     sp: &mut cadaddy_walk3d::BuildingSpec,
     levels: &[String],
     fed: &BTreeMap<String, (String, String)>,
     devices: &[super::readers::ReadDevice],
+    fits: &[super::fixturefit::Fit],
     schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
     rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
 ) -> Value {
@@ -21075,19 +21504,45 @@ fn infer_missing_water(
     }
     let mut out = serde_json::Map::new();
     for (key, (level, planless)) in &floors {
+        // A fixture with its drain connection apart from its point (a tub's drain end, Q6757):
+        // its waste and vent (a tub's water too) are joined there, its other lines at its point.
+        let mut drain_points: Vec<[f64; 2]> = Vec::new();
         let fixtures: Vec<super::waterfill::Fixture> = devices
             .iter()
             .filter(|d| d.kind == "plumbing fixture" && storey_key(&d.level) == *key)
-            .map(|d| {
+            .flat_map(|d| {
                 let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(d.tag.trim())));
                 let words = row.map_or_else(|| d.tag.clone(), |r| format!("{} {} {}", d.tag, r.fixture, r.description));
                 let (lines, _) = super::plumbing::fixture_lines(&words);
                 let sizes = fixture_doc_sizes(&fill, &products, row, rough_in, lowest.as_deref() == Some(key.as_str()));
-                super::waterfill::Fixture { at: d.at, what: d.tag.clone(), lines, words, sizes }
+                let drain = super::fixturefit::drain_at(fits, &d.level, d.at, 0.01 * upf, &|a, b| storey_key(a) == storey_key(b));
+                match drain {
+                    Some(dr) => {
+                        drain_points.push(dr.at);
+                        let (at_drain, at_point): (Vec<String>, Vec<String>) =
+                            lines.into_iter().partition(|l| fill.drainage.contains(l) || (dr.water_too && fill.water.contains(l)));
+                        [(dr.at, at_drain), (d.at, at_point)]
+                            .into_iter()
+                            .filter(|(_, l)| !l.is_empty())
+                            .map(|(at, lines)| super::waterfill::Fixture {
+                                at,
+                                what: d.tag.clone(),
+                                lines,
+                                words: words.clone(),
+                                sizes: sizes.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                    }
+                    None => vec![super::waterfill::Fixture { at: d.at, what: d.tag.clone(), lines, words, sizes }],
+                }
             })
             .collect();
         let on: Vec<&cadaddy_walk3d::MepRun> = sp.mep.runs.iter().filter(|r| storey_key(&r.level) == *key).collect();
         let mut needs = super::waterfill::needs(&on, &fixtures, reach_ft, upf, &fill, *planless);
+        // A line to a fixture's known drain connection is laid however short it is.
+        for n in &mut needs {
+            n.exact = n.pts.len() == 1 && n.pts.first().is_some_and(|p| drain_points.contains(p));
+        }
         // A floor another floor's service feeds (a note says so, Q6738): its water lines are
         // that service's, none laid on it.
         let fed_from = fed.get(key).filter(|_| *planless);
@@ -21333,12 +21788,15 @@ fn gear_space_finding(job: &mut GuidedJob, g: &Value, when: &str) {
 /// plumbing fixtures, each fixture's waste and vent line no drain or vent of its floor reaches
 /// (a vent: nor its waste stack), and each air terminal no duct of its system reaches, laid in
 /// by the trade practice rules (`P-BRANCH-WASTE`, `P-BRANCH-VENT`, `M-BRANCH-DUCT`) off the
-/// nearest run of the system, marked inferred with the rule's basis. A finding per trade: what
-/// was laid, on what basis, and what no run of its system reaches (still unconnected).
+/// nearest run of the system, marked inferred with the rule's basis; a fitted fixture's (`fits`)
+/// waste and vent at its drain connection ([`super::fixturefit::drain_at`]: a tub's drain end).
+/// A finding per trade: what was laid, on what basis, and what no run of its system reaches
+/// (still unconnected).
 fn fill_in_rest(
     job: &mut GuidedJob,
     sp: &mut cadaddy_walk3d::BuildingSpec,
     devices: &[super::readers::ReadDevice],
+    fits: &[super::fixturefit::Fit],
     schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
     rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
 ) -> Value {
@@ -21366,7 +21824,10 @@ fn fill_in_rest(
                 .map_or_else(|| level.clone(), Clone::clone)
         };
         let sizes = fixture_doc_sizes(&fill, &products, row, rough_in, lowest.as_deref() == Some(key.as_str()));
-        let at = super::fillin::FixtureAt { at, what: tag.clone(), words, lines, sizes };
+        // Its waste and vent are joined at its drain connection where it has one apart from its
+        // point (a tub's drain end, Q6757), never its middle.
+        let drain = super::fixturefit::drain_at(fits, &level, at, 0.01 * upf, &|a, b| storey_key(a) == storey_key(b));
+        let at = super::fillin::FixtureAt { at: drain.map_or(at, |d| d.at), what: tag.clone(), words, lines, sizes, at_drain: drain.is_some() };
         match floors.get_mut(&key) {
             Some(f) => f.1.push(at),
             None => {
@@ -21461,6 +21922,124 @@ fn fill_in_rest(
         "runs": n, "plumbing_runs": n_plumbing, "plumbing": by_system.iter().map(|(k, (n, s, ft))| (k.clone(), json!({"needs": n, "served": s, "ft": (ft * 10.0).round() / 10.0}))).collect::<serde_json::Map<_, _>>(),
         "by_floor": per_floor, "terminals": {"needs": t_needs, "served": t_served, "ft": (t_ft * 10.0).round() / 10.0, "plenum_return": t_plenum, "left": t_left.len()},
     })
+}
+
+/// Each built plumbing fixture's vertical legs to the runs that serve it
+/// ([`super::plumbing::fixture_legs`]): the fixtures the model builds (the spec's fixture tags and
+/// the read ones no tag stands for), their lines by their schedule row, each leg sized from the
+/// row's connection columns (water `cw`/`hw`; waste and vent as the fill-in sizes them: the row,
+/// else the rough-in table's row); a fitted fixture's (`fits`) waste and vent at its drain
+/// connection ([`super::fixturefit::drain_at`]: a tub's drain end). Each leg stands in the wall
+/// behind its fixture: the walls of `d`'s plans ([`fixture_walls`]; none without a drawing). A
+/// finding says what was laid, on what basis, and what no run of its line reaches. The counts.
+fn fixture_legs_step(
+    job: &mut GuidedJob,
+    d: Option<&cadaddy_doc::Drawing>,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    devices: &[super::readers::ReadDevice],
+    fits: &[super::fixturefit::Fit],
+    schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
+    rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
+) -> Value {
+    let (fill, products) = (super::waterfill::rules(), super::plumbproducts::rules());
+    let lowest = super::plumbing::lowest_storey(sp).map(|l| storey_key(&l));
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let fixtures: Vec<super::plumbing::LegFixture> = super::fillin::built_fixtures(sp, devices)
+        .into_iter()
+        .take(100_000)
+        .flat_map(|(level, tag, at)| {
+            let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
+            let words = row.map_or_else(|| tag.clone(), |r| format!("{tag} {} {}", r.fixture, r.description));
+            let (lines, _) = super::plumbing::fixture_lines(&words);
+            let mut sizes = fixture_doc_sizes(&fill, &products, row, rough_in, lowest.as_deref() == Some(storey_key(&level).as_str()));
+            if let Some(row) = row {
+                for (sys, col) in [("CW", "cw"), ("HW", "hw")] {
+                    if let Some(v) = row.connections.get(col).and_then(|c| super::propuse::codes::inches(c)).filter(|v| *v > 0.0 && *v <= 12.0) {
+                        sizes.insert(sys.to_string(), (v, format!("the fixture schedule's {} row, {col} column", row.tag.trim())));
+                    }
+                }
+            }
+            // A fixture's drain connection apart from its point (a tub's drain end, Q6757): its
+            // waste and vent legs (a tub's water too) stand there, its other lines' at its point.
+            match super::fixturefit::drain_at(fits, &level, at, 0.01 * upf, &|a, b| storey_key(a) == storey_key(b)) {
+                Some(dr) => {
+                    let (at_drain, at_point): (Vec<String>, Vec<String>) =
+                        lines.into_iter().partition(|l| fill.drainage.contains(l) || (dr.water_too && fill.water.contains(l)));
+                    [(dr.at, at_drain), (at, at_point)]
+                        .into_iter()
+                        .filter(|(_, l)| !l.is_empty())
+                        .map(|(at, lines)| super::plumbing::LegFixture {
+                            level: level.clone(),
+                            at,
+                            what: tag.clone(),
+                            words: words.clone(),
+                            lines,
+                            sizes: sizes.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                }
+                None => vec![super::plumbing::LegFixture { level, at, what: tag, words, lines, sizes }],
+            }
+        })
+        .collect();
+    if fixtures.is_empty() {
+        return json!({"legs": 0, "arms": 0});
+    }
+    let walls = d.map(|d| fixture_walls(d, sp, &fixtures)).unwrap_or_default();
+    let out = super::plumbing::fixture_legs(sp, &fixtures, &walls, &same_storey);
+    let n = |k: &str| out.get(k).and_then(Value::as_u64).unwrap_or(0);
+    if n("legs") + n("arms") + n("unserved") > 0 {
+        let ft = |k: &str| {
+            out.get(k)
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(s, v)| format!("{s} {:.0} ft", v.as_f64().unwrap_or(0.0))).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default()
+        };
+        let listed: Vec<&str> =
+            out.get("unserved_listed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(20).collect();
+        let free: Vec<&str> = out.get("free_listed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(20).collect();
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("Fixture legs inferred: {} vertical legs ({}), {} arms to their runs ({})", n("legs"), ft("legs_ft"), n("arms"), ft("arms_ft")),
+            &format!(
+                "Each fixture line is carried vertically from the fixture's rough-in to the run that serves it, marked inferred, never reported as drawn ({} lines joined to a stack or riser, {} vented through their waste stack). {} legs stand in the wall behind their fixture, joined to it by {} stub-outs ({}). Basis: {}.{}{}",
+                n("to_risers"),
+                n("stack_vented"),
+                n("in_wall"),
+                n("stub_outs"),
+                ft("stub_outs_ft"),
+                out.get("basis").and_then(Value::as_str).unwrap_or(""),
+                if listed.is_empty() { String::new() } else { format!(" No run of the line within reach, still unconnected ({}): {}", n("unserved"), listed.join("; ")) },
+                if free.is_empty() { String::new() } else { format!(" No wall behind the fixture, the leg stands at it ({}): {}", n("free_standing"), free.join("; ")) }
+            ),
+            if n("unserved") + n("free_standing") == 0 { 1 } else { 2 },
+            vec!["Check the rough-in heights against the fixtures' cut sheets and the enlarged plans' details".into()],
+            None,
+            false,
+        );
+    }
+    out
+}
+
+/// The walls of the fixtures' storeys as `model.build` reads them off the plans
+/// ([`super::wallgen::planned_walls`]): centrelines and thicknesses, each under its fixtures'
+/// storey name (the storey's own name in the levels when the fixtures write it another way).
+fn fixture_walls(
+    d: &cadaddy_doc::Drawing,
+    sp: &cadaddy_walk3d::BuildingSpec,
+    fixtures: &[super::plumbing::LegFixture],
+) -> Vec<super::plumbing::PlanWall> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for f in fixtures {
+        if !seen.insert(storey_key(&f.level)) {
+            continue;
+        }
+        let names = std::iter::once(f.level.clone()).chain(sp.levels.iter().filter(|l| same_storey(&l.name, &f.level)).map(|l| l.name.clone()));
+        let read = names.map(|n| super::wallgen::planned_walls(d, sp, &n)).find(|w| !w.is_empty()).unwrap_or_default();
+        out.extend(read.into_iter().map(|(a, b, thick)| super::plumbing::PlanWall { level: f.level.clone(), a: [a.x, a.y], b: [b.x, b.y], thick }));
+    }
+    out
 }
 
 /// The pipes of the guest rooms the plumbing plans show (an enlarged plan draws one or two rooms
@@ -22994,10 +23573,14 @@ fn gear_step(
     }
     // A panel only lettered or proposed, with no working space where that puts it, takes a face
     // in its room that has it.
-    let refaced = panels_onto_clear_faces(s.doc()?, &mut sp, &rooms);
+    let (refaced, legs_moved) = panels_onto_clear_faces(s.doc()?, &mut sp, &rooms);
     if !refaced.is_empty() {
         let tags: Vec<String> = refaced.iter().take(12).cloned().collect();
         s.echo(format!("  panels moved to a wall face with their working space: {} ({})", refaced.len(), tags.join(", ")));
+    }
+    if legs_moved > 0 {
+        s.echo(format!("  inferred fixture legs moved out of the equipment boxes they stood in: {legs_moved}"));
+        result["fixture_legs_moved_off_gear"] = json!(legs_moved);
     }
     slid.extend(refaced.iter().cloned());
     new_tags.extend(refaced);
@@ -29382,6 +29965,75 @@ fn plan_scale(texts: &[cadaddy_mepfix::sheet_facts::TextItem]) -> Option<String>
 /// gets its generated sheet, registered to the slab level.
 /// Site loads listed at most in the site work's report.
 const MAX_SITE_RFIS: usize = 20;
+/// Civil sheets read for their site lines and services, at most.
+const MAX_CIVIL_SHEETS_READ: usize = 24;
+
+/// Each site plan laid by its site whose building outline is stale, asked: what the sheet's
+/// outline says against the building's walls and the civil sheets' site lines, and the placement
+/// kept (the site's). Returns each item's line.
+fn stale_outline_rfis(sp: &mut cadaddy_walk3d::BuildingSpec, slab: &str, stale: &[(String, super::sitework::Fit)], upf: f64) -> Vec<String> {
+    let mut out = Vec::new();
+    for (sheet, fit) in stale.iter().take(MAX_SITE_RFIS) {
+        let Some(c) = fit.site.as_ref() else { continue };
+        let off = c.outline_off_in.unwrap_or(0.0);
+        // Where the outline strays most from the footprint's edge.
+        let fp = super::ugplan::slab_box(sp, slab);
+        let edge_d = |p: [f64; 2]| fp.map_or(0.0, |b| super::sitework::dist(p, super::ugplan::nearest_edge(b, p).0));
+        let worst = fit.outline.iter().copied().max_by(|a, b| edge_d(*a).total_cmp(&edge_d(*b)));
+        let ob = super::sitework::bbox_of(&fit.outline);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in sheet.to_ascii_uppercase().bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let id = format!("RFI-SO{:08x}", h as u32);
+        let refs = c.refs.join(", ");
+        let shift = c
+            .outline_reg
+            .as_ref()
+            .map(|o| {
+                fit.sheet_outline.iter().map(|p| super::sitework::dist(o.to_project(*p), fit.reg.to_project(*p))).fold(0.0, f64::max) / upf * 12.0
+            })
+            .unwrap_or(0.0);
+        let issue = format!(
+            "{sheet} prints a building outline up to {off:.0} in off the building's walls, while the site lines it shares with {refs} ({} lines, {:.0} ft) agree with them within {:.1} in: its outline is an older footprint than the building's.",
+            c.features, c.matched_ft, c.residual_in
+        );
+        let assumed = format!(
+            "The site work on {sheet} is placed by its site lines (as {refs} lay it); its outline is not used. Laid by the outline alone ({}), it would stand up to {shift:.0} in away.",
+            c.outline_method
+        );
+        let mut rfi = cadaddy_walk3d::Rfi::new(
+            cadaddy_walk3d::RfiKind::Conflict,
+            slab,
+            worst.unwrap_or([0.0, 0.0]),
+            format!("site plan {sheet}: building outline"),
+            issue,
+            assumed,
+        );
+        rfi.id = id.clone();
+        rfi.topic = "site: building outline".into();
+        rfi.extent = Some([[ob[0], ob[1]], [ob[2], ob[3]]]).filter(|e| e.iter().flatten().all(|v| v.is_finite()));
+        rfi.sheets = std::iter::once(sheet.clone()).chain(c.refs.iter().cloned()).chain(std::iter::once(fit.reg.reference.clone())).collect();
+        rfi.sides = vec![
+            cadaddy_walk3d::RfiSide { document: sheet.clone(), says: format!("its building outline, up to {off:.0} in off the building's walls") },
+            cadaddy_walk3d::RfiSide { document: refs.clone(), says: format!("the site lines {sheet} shares, within {:.1} in", c.residual_in) },
+            cadaddy_walk3d::RfiSide { document: fit.reg.reference.clone(), says: "the building's walls".into() },
+        ];
+        rfi.proposed = Some(format!("Reissue {sheet} on the current building footprint; the site work stays where its site lines put it"));
+        let line = format!(
+            "{id}: {sheet} outline {off:.0} in off the walls, site lines within {:.1} in of {refs}; outline alone up to {shift:.0} in away",
+            c.residual_in
+        );
+        let room = sp.rfis.len() < cadaddy_walk3d::rfi::MAX_RFIS;
+        match sp.rfis.iter_mut().find(|r| r.id == id) {
+            Some(old) => *old = rfi,
+            None if room => sp.rfis.push(rfi),
+            None => continue,
+        }
+        out.push(line);
+    }
+    out
+}
 
 /// The trades' plans of the site built (Q6358): each site plan an electrical or MEP set issues (or,
 /// when the set has none, a site sheet carrying a trade's content), laid onto the slab level by
@@ -29493,10 +30145,63 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             d.model.remove(h);
         }
     }
+    // The civil sheets, each read once and laid on the slab level by the building it draws: their
+    // site lines (mains, property lines, curbs) lay the trades' site plans (Q6785), and their
+    // services are built below (Q6597).
+    let texts_in = |page: &cadaddy_doc::Drawing, area: [f64; 4]| -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
+        cadaddy_mepfix::sheet_facts::texts_with_tags(page)
+            .into_iter()
+            .filter(|t| {
+                t.at.x >= area[0].min(area[2]) && t.at.x <= area[0].max(area[2]) && t.at.y >= area[1].min(area[3]) && t.at.y <= area[1].max(area[3])
+            })
+            .collect()
+    };
+    type CivilRead = (sitework::SiteRead, Vec<cadaddy_mepfix::sheet_facts::TextItem>, sitework::Fit);
+    let mut civil_read: BTreeMap<usize, CivilRead> = BTreeMap::new();
+    let mut civil_lines: Vec<String> = Vec::new();
+    let mut site_refs: Vec<super::sitereg::SiteRef> = Vec::new();
+    {
+        let d = s.doc()?;
+        let mut civil_seen: BTreeSet<String> = BTreeSet::new();
+        for (i, r) in job.sheet_regions.iter().enumerate() {
+            if r.not_built != "site/civil" || picked.contains(&i) || !civil_seen.insert(r.number.to_ascii_uppercase()) {
+                continue;
+            }
+            if civil_read.len() >= MAX_CIVIL_SHEETS_READ {
+                break;
+            }
+            let Some(sh) = refs.get(i) else { continue };
+            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
+            let area = r.area.unwrap_or(r.rect);
+            let texts = texts_in(&page, area);
+            // Read whole only when a trade's site plan may be laid by it, or it labels services.
+            let services = super::civilsvc::is_utility_plan(&texts);
+            if picked.is_empty() && services == 0 {
+                civil_lines.push(format!("{}: {services} service label(s)", r.number));
+                continue;
+            }
+            let sheet_real = job
+                .sheet_scales
+                .iter()
+                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
+                .is_some_and(|x| x.scale > 1.0);
+            let read = sitework::read(&r.number, &page, area, &lum_types, upf);
+            let fit = sitework::register(&read, &sp, &slab, sheet_real);
+            // A building outline drawn in pieces (no closed line its size): by its linework.
+            let fit = if fit.fitted() { fit } else { super::civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
+            if site_refs.len() < super::sitereg::rules().max_ref_sheets.max(1)
+                && let Some(x) = super::sitereg::site_ref(&read, &fit, &sp, &slab)
+            {
+                site_refs.push(x);
+            }
+            civil_read.insert(i, (read, texts, fit));
+        }
+    }
     let mut seq = sitework::Seq::default();
     let mut all = sitework::Built::default();
     let mut lines: Vec<String> = Vec::new();
     let mut unfitted: Vec<String> = Vec::new();
+    let mut stale_outlines: Vec<(String, sitework::Fit)> = Vec::new();
     {
         let d = s.doc()?;
         for i in picked.iter().take(rules.max_sheets.max(1)) {
@@ -29504,10 +30209,13 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
             let area = r.area.unwrap_or(r.rect);
             let imported = job.sheet_scales.iter().find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number));
-            let (read, fit) = sitework::read_laid(&r.number, &page, area, &lum_types, &sp, &slab, imported);
+            let (read, fit) = sitework::read_laid(&r.number, &page, area, &lum_types, &sp, &slab, imported, &site_refs);
             let built = sitework::plan(&sp, &read, &fit, &slab, &mut seq);
             if !fit.fitted() {
                 unfitted.push(format!("{}: {}", r.number, fit.why));
+            }
+            if fit.site.as_ref().is_some_and(|c| c.stale) {
+                stale_outlines.push((r.number.clone(), fit.clone()));
             }
             let ug_ft: f64 = built
                 .runs
@@ -29604,6 +30312,10 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     // The site loads the panel schedules name that no site plan carries: the breakers' review
     // item for each row asks where it is (its feed runs underground once it is located).
     let asked: Vec<String> = loads.iter().take(MAX_SITE_RFIS).map(|l| format!("{}-{} {}", l.panel, l.number, l.description)).collect();
+    // A site plan whose building outline is an older footprint than the building's (its site
+    // lines agree with the civil sheets, its outline doesn't with the walls): asked, the site's
+    // placement kept (Q6785).
+    let stale_asked = stale_outline_rfis(&mut sp, &slab, &stale_outlines, upf);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     // Built: the luminaires, then the concrete and the gear and runs, moved as the build moved
     // the slab level to stack it; each element marked as site work. Only this step's own
@@ -29664,53 +30376,23 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     // draws; the services carried to the wall, joined to the building's entries and split at the
     // point of connection. The sheet labelling the most first: a line two sheets draw is built once.
     let mut civil_runs: Vec<cadaddy_walk3d::MepRun> = Vec::new();
-    let mut civil_lines: Vec<String> = Vec::new();
     let mut civil_findings: Vec<String> = Vec::new();
     let mut civil_feet: BTreeMap<String, f64> = BTreeMap::new();
     {
         use super::civilsvc;
-        let d = s.doc()?;
-        let texts_in = |page: &cadaddy_doc::Drawing, area: [f64; 4]| -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
-            cadaddy_mepfix::sheet_facts::texts_with_tags(page)
-                .into_iter()
-                .filter(|t| {
-                    t.at.x >= area[0].min(area[2])
-                        && t.at.x <= area[0].max(area[2])
-                        && t.at.y >= area[1].min(area[3])
-                        && t.at.y <= area[1].max(area[3])
-                })
-                .collect()
-        };
         let mut candidates: Vec<(usize, usize)> = Vec::new();
-        let mut civil_seen: BTreeSet<String> = BTreeSet::new();
-        for (i, r) in job.sheet_regions.iter().enumerate() {
-            if r.not_built != "site/civil" || picked.contains(&i) || !civil_seen.insert(r.number.to_ascii_uppercase()) {
-                continue;
-            }
-            let Some(sh) = refs.get(i) else { continue };
-            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
-            let n = civilsvc::is_utility_plan(&texts_in(&page, r.area.unwrap_or(r.rect)));
+        for (i, (_, texts, _)) in &civil_read {
+            let Some(r) = job.sheet_regions.get(*i) else { continue };
+            let n = civilsvc::is_utility_plan(texts);
             if n > 0 {
-                candidates.push((n, i));
+                candidates.push((n, *i));
             }
             civil_lines.push(format!("{}: {n} service label(s)", r.number));
         }
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         for (_, i) in candidates.into_iter().take(civilsvc::rules().max_sheets.max(1)) {
-            let (Some(r), Some(sh)) = (job.sheet_regions.get(i), refs.get(i)) else { continue };
-            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
-            let area = r.area.unwrap_or(r.rect);
-            let sheet_real = job
-                .sheet_scales
-                .iter()
-                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
-                .is_some_and(|x| x.scale > 1.0);
-            let read = sitework::read(&r.number, &page, area, &lum_types, upf);
-            let texts = texts_in(&page, area);
-            let fit = sitework::register(&read, &sp, &slab, sheet_real);
-            // A building outline drawn in pieces (no closed line its size): by its linework.
-            let fit = if fit.fitted() { fit } else { civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
-            let built = civilsvc::runs(&sp, &read, &texts, &fit, &slab);
+            let (Some(r), Some((read, texts, fit))) = (job.sheet_regions.get(i), civil_read.get(&i)) else { continue };
+            let built = civilsvc::runs(&sp, read, texts, fit, &slab);
             civil_lines.push(format!("{}: laid on {slab} by {} ({}); {} run(s)", r.number, fit.method, fit.why, built.runs.len()));
             // A line an earlier sheet built (the same service on two sheets) once.
             let earlier = civil_runs.len();
@@ -29776,6 +30458,18 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     if !asked.is_empty() {
         progress_line(&format!("  site work: site loads no site plan carries (the breakers' review asks where each is): {}", asked.join("; ")));
     }
+    if !stale_asked.is_empty() {
+        progress_line(&format!("  site work: site plans laid by their site, their building outlines stale (asked): {}", stale_asked.join("; ")));
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} site plan(s) print an older building outline", stale_asked.len()),
+            &stale_asked.join("; "),
+            2,
+            vec!["review.list {}".into()],
+            None,
+            false,
+        );
+    }
     for l in &civil_lines {
         progress_line(&format!("  site services: {l}"));
     }
@@ -29805,6 +30499,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
         "stub_ups": all.runs.iter().filter(|r| r.top_ft.is_some()).count(),
         "circuits": all.circuits,
         "site_loads_asked": asked,
+        "stale_outlines": stale_asked,
         "site_loads_proposed": load_lines,
         "buried_circuits": sized,
         "findings": all.findings,
@@ -29817,6 +30512,189 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             "basis": [super::civilsvc::rules().line_source.clone(), super::civilsvc::rules().scope_source.clone()],
         },
     });
+    Ok(())
+}
+
+/// The buried runs outside the building laid to finished grade (Q6786): the site's grades read
+/// off the civil and site sheets that print them (a grading plan's spot grades and contour
+/// labels), each sheet laid on the model by its own fit, the printed finished floor their datum;
+/// every buried run on the slab level re-laid at its cover below grade along the run, its stub-ups
+/// carried down to it, and its model objects built again. No grade read: the runs stay as laid
+/// from the floor, marked unsure, and the job says so.
+pub(crate) fn grade_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) -> crate::Result<()> {
+    use super::{civilsvc, sitegrade, sitework};
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    let Some(slab) = super::ugplan::slab_level(&sp) else { return Ok(()) };
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    // Nothing buried on the slab level: nothing to lay.
+    let buried = |r: &cadaddy_walk3d::MepRun| {
+        r.level.eq_ignore_ascii_case(&slab) && (r.system.eq_ignore_ascii_case(super::ugplan::E_UG) || civilsvc::is_service_system(&r.system))
+    };
+    if !sp.mep.runs.iter().any(buried) {
+        return Ok(());
+    }
+    let refs = job_sheet_refs(job);
+    let texts_in = |page: &cadaddy_doc::Drawing, area: [f64; 4]| -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
+        cadaddy_mepfix::sheet_facts::texts_with_tags(page)
+            .into_iter()
+            .filter(|t| {
+                t.at.x >= area[0].min(area[2]) && t.at.x <= area[0].max(area[2]) && t.at.y >= area[1].min(area[3]) && t.at.y <= area[1].max(area[3])
+            })
+            .collect()
+    };
+    // Each civil or site sheet: its finished floor, and on a grading sheet its grades laid on the
+    // model.
+    let mut lines: Vec<String> = Vec::new();
+    let mut floors: Vec<(String, f64, String)> = Vec::new();
+    let mut graded: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>, sitework::Fit, Option<(f64, String)>)> = Vec::new();
+    {
+        let d = s.doc()?;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (i, r) in job.sheet_regions.iter().enumerate() {
+            if !matches!(r.not_built.as_str(), sitework::SITE_WORK | "site/civil") || !seen.insert(r.number.to_ascii_uppercase()) {
+                continue;
+            }
+            // An existing-conditions plan's grades are not the finished ones.
+            if r.view.as_ref().is_some_and(|v| sitework::existing_sheet(&v.title)) {
+                continue;
+            }
+            let Some(sh) = refs.get(i) else { continue };
+            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
+            let area = r.area.unwrap_or(r.rect);
+            let texts = texts_in(&page, area);
+            if let Some((v, t)) = civilsvc::finished_floor(&texts, &[]) {
+                floors.push((r.number.clone(), v, t));
+            }
+            let words = sitegrade::grading_words(&texts);
+            if words.is_empty() {
+                continue;
+            }
+            let sheet_real = job
+                .sheet_scales
+                .iter()
+                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
+                .is_some_and(|x| x.scale > 1.0);
+            let read = sitework::read(&r.number, &page, area, &BTreeSet::new(), upf);
+            let fit = sitework::register(&read, &sp, &slab, sheet_real);
+            let fit = if fit.fitted() { fit } else { civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
+            if !(fit.fitted() || fit.method == "building linework") {
+                lines.push(format!(
+                    "{}: grading words ({}) but not laid on the building ({}): its grades not used",
+                    r.number,
+                    words.join(", "),
+                    fit.why
+                ));
+                continue;
+            }
+            let ff = civilsvc::finished_floor(&texts, &fit.sheet_outline);
+            // The grades are read once the datum is known (below).
+            graded.push((r.number.clone(), texts, fit, ff));
+        }
+    }
+    // The datum: the grading sheet's own finished floor (the one by its building), else another
+    // site sheet's.
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
+    let mut datum_text = String::new();
+    for (number, texts, fit, ff) in &graded {
+        let Some((datum, dt)) = ff.clone().or_else(|| floors.first().map(|(n, v, t)| (*v, format!("{t} ({n})")))) else {
+            lines.push(format!("{number}: grades printed but no finished floor on any site sheet to tie them to the building"));
+            continue;
+        };
+        let got = sitegrade::read(texts, datum);
+        if got.samples.len() < sitegrade::rules().min_samples.max(1) {
+            lines.push(format!("{number}: {} grade(s) read: too few for a surface", got.samples.len()));
+            continue;
+        }
+        let spots = got.samples.iter().filter(|x| x.kind == "spot").count();
+        lines.push(format!(
+            "{number} ({}): {} spot grade(s), {} contour label(s), datum {dt} = the floor of {slab}",
+            fit.method,
+            spots,
+            got.samples.len() - spots
+        ));
+        for x in &got.samples {
+            let p = fit.to_model(x.at);
+            pts.push([p[0], p[1], x.elevation_ft - datum]);
+        }
+        used.push(number.clone());
+        if datum_text.is_empty() {
+            datum_text = format!("finished floor {dt}");
+        }
+    }
+    let grade = (!pts.is_empty()).then(|| sitegrade::Grade::new(pts, upf, used.clone(), datum_text.clone()));
+    // The runs re-laid in the spec, and their model objects built again.
+    let done = sitegrade::regrade(&mut sp, &slab, grade.as_ref());
+    let changed: Vec<cadaddy_walk3d::MepRun> = done.changed.iter().filter_map(|i| sp.mep.runs.get(*i).cloned()).collect();
+    let bases: BTreeSet<String> = changed.iter().map(super::mep::run_base).collect();
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    if !bases.is_empty() {
+        let d = s.doc_mut()?;
+        let of_run = |id: &str| bases.iter().any(|b| id.strip_prefix(b.as_str()).is_some_and(|rest| rest.starts_with('/') || rest.starts_with('#')));
+        let old: Vec<cadaddy_doc::Handle> = d
+            .model
+            .iter()
+            .filter(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&slab)))
+            .filter(|e| super::bimlook::made_tag(e, "mepid").is_some_and(of_run))
+            .map(|e| e.handle)
+            .collect();
+        for h in old {
+            d.model.remove(h);
+        }
+        // Every run of the spec those objects were made for (two runs may share a name).
+        let again: Vec<cadaddy_walk3d::MepRun> =
+            sp.mep.runs.iter().filter(|r| r.level.eq_ignore_ascii_case(&slab) && bases.contains(&super::mep::run_base(r))).cloned().collect();
+        let _ = build_runs(s, &sp, again, &BTreeSet::new())?;
+    }
+    for l in &lines {
+        progress_line(&format!("  finished grade: {l}"));
+    }
+    progress_line(&format!(
+        "  buried runs to finished grade: {} run(s) re-laid, {} stub-up(s) carried down; outside the building {} segment(s) short of cover before, {} after; above grade {} before, {} after",
+        done.changed.len(),
+        done.risers,
+        done.before.short_segments,
+        done.after.short_segments,
+        done.before.above_segments,
+        done.after.above_segments
+    ));
+    if !done.after.short.is_empty() {
+        progress_line(&format!("  buried runs still short of cover: {}", Value::Array(done.after.short.clone())));
+    }
+    if grade.is_none() && done.unsure > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} buried run(s) outside the building at a depth from the floor, not finished grade", done.unsure),
+            &format!(
+                "No grading plan's grades (spot grades or contour labels with the finished floor) were read{}; their cover below finished grade is not known",
+                if lines.is_empty() { String::new() } else { format!(": {}", lines.join("; ")) }
+            ),
+            2,
+            vec!["Check the site's finished grade along the buried runs (the grading plan), or give it".into()],
+            None,
+            false,
+        );
+    } else if done.unsure > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} buried run(s) partly outside the grades read: their depth there is unsure", done.unsure),
+            &format!("Finished grade read from {}: no grade near part of each run", used.join(", ")),
+            1,
+            vec!["Check the finished grade along those runs".into()],
+            None,
+            false,
+        );
+    }
+    let mut report = done.json();
+    if let Some(o) = report.as_object_mut() {
+        o.insert("sheets".into(), json!(lines));
+        o.insert("grades".into(), json!(grade.as_ref().map_or(0, |g| g.pts.len())));
+        o.insert("grades_left_out".into(), json!(grade.as_ref().map_or(0, |g| g.dropped)));
+        o.insert("datum".into(), json!(datum_text));
+        o.insert("basis".into(), json!([sitegrade::rules().source.clone(), sitegrade::rules().spot_source.clone()]));
+    }
+    result["finished_grade"] = report;
+    s.touch();
     Ok(())
 }
 
@@ -30259,6 +31137,14 @@ fn feeder_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) -> crat
     }
     // A rerun: the feeders' earlier routes go (their 3D with them when the whole model rebuilds).
     sp.mep.runs.retain(|r| !super::ugplan::is_feeder_run(r));
+    // A feeder that is a branch circuit of its panel (to a load: a charger, a sign, a pole) is
+    // sized and routed as one (Q6749): the schedule's wire, never under its breaker's.
+    let branch = super::branchfeed::correct(&mut sp);
+    if !branch.is_empty() {
+        let fixed = branch.iter().filter(|r| r.get("corrected").is_some()).count();
+        s.echo(format!("  branch circuits laid as feeders: {} ({fixed} corrected to their schedule's wire and breaker)", branch.len()));
+        result["branch_feeders"] = json!(branch);
+    }
     let (runs, left) = super::gearbuild::feeder_runs(&sp);
     let routed: BTreeSet<String> = runs.iter().map(|r| r.source_sheet.clone()).collect();
     let feet: f64 = runs
@@ -30393,8 +31279,15 @@ fn build_runs(
 const EQUIP_QUESTION: &str = "Equipment electrical data: ";
 
 /// The panels only lettered, or laid out by the build (located or proposed), whose place fails its
-/// working space (or stands on no wall, or under a duct), each moved to the nearest face in its room that has it ([`super::validate_gear::clear_face`]). Their tags.
-fn panels_onto_clear_faces(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::BuildingSpec, rooms: &[super::gearbuild::RoomBox]) -> Vec<String> {
+/// working space (or stands on no wall, or under a duct), each moved to the nearest face in its room that has it ([`super::validate_gear::clear_face`]).
+/// A pipe the build inferred (a fixture's leg, a stack) never moves a panel (Q6793): the inferred
+/// fixture legs in a box of equipment move clear of it instead
+/// ([`super::plumbing::legs_clear_of_boxes`]). The panels' tags, and how many legs moved.
+fn panels_onto_clear_faces(
+    d: &cadaddy_doc::Drawing,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    rooms: &[super::gearbuild::RoomBox],
+) -> (Vec<String>, usize) {
     use super::validate_gear::{FaceNeed, Obstacle, built_doors, clear_face, gear_need};
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let code = super::coderules::rules().into_iter().find(|r| r.id == "E-WORKSPACE").unwrap_or_default();
@@ -30403,8 +31296,10 @@ fn panels_onto_clear_faces(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::Bu
             && !e.round
             && (e.sources.get("position").map(String::as_str) == Some(super::printcond::ROOM_PANEL_POSITION) || super::gearbuild::laid_out(e))
     };
-    if !sp.mep.equipment.iter().any(movable) {
-        return Vec::new();
+    let legs = sp.mep.runs.iter().any(|r| r.height_source.starts_with(super::plumbing::LEG_SOURCE));
+    let any_movable = sp.mep.equipment.iter().any(movable);
+    if sp.mep.equipment.is_empty() || !(any_movable || legs) {
+        return (Vec::new(), 0);
     }
     let pieces = super::propfill::wall_footprints_on_plans(d);
     let cav = super::recess::Cavities::of(d, sp);
@@ -30423,18 +31318,8 @@ fn panels_onto_clear_faces(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::Bu
         .collect();
     // The ducts and pipes of a level (feet) whose bottoms are under 6 ft over a panel's top (and
     // the level's height): what passes through its dedicated space (NEC 110.26(E)).
-    let systems: BTreeMap<String, cadaddy_walk3d::MepKind> = sp.mep.systems.iter().map(|s| (s.name.to_ascii_lowercase(), s.kind)).collect();
     let heights: BTreeMap<String, f64> = sp.levels.iter().map(|l| (l.name.to_ascii_lowercase(), l.height_ft * 12.0)).collect();
-    let mut low: BTreeMap<String, Vec<(f64, Vec<[f64; 2]>)>> = BTreeMap::new();
-    for r in &sp.mep.runs {
-        if !matches!(systems.get(&r.system.to_ascii_lowercase()), Some(cadaddy_walk3d::MepKind::Duct | cadaddy_walk3d::MepKind::Pipe)) {
-            continue;
-        }
-        let Some(bottom) = r.bottoms_ft.iter().copied().filter(|b| b.is_finite()).reduce(f64::min) else { continue };
-        low.entry(r.level.to_ascii_lowercase())
-            .or_default()
-            .push((bottom * 12.0, r.points.iter().take(10_000).map(|p| [p[0] / upf, p[1] / upf]).collect()));
-    }
+    let low = dedicated_space_runs(sp, upf);
     let overhead = |lv: &str, top_in: f64| -> Vec<Vec<[f64; 2]>> {
         let top = heights.get(lv).copied().filter(|h| h.is_finite() && *h > 0.0).map_or(top_in + 72.0, |h| h.min(top_in + 72.0));
         low.get(lv).into_iter().flatten().filter(|(b, _)| *b < top).map(|(_, p)| p.clone()).collect()
@@ -30471,7 +31356,42 @@ fn panels_onto_clear_faces(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::Bu
             moved.push(e.tag.to_ascii_uppercase());
         }
     }
-    moved
+    // Every box where the build sets it now, at its height: the inferred legs in one move clear.
+    let boxes: Vec<super::plumbing::GearBox> = sp
+        .mep
+        .equipment
+        .iter()
+        .map(|e| {
+            let floor = levels.iter().find(|(n, _)| n.eq_ignore_ascii_case(&e.level)).map_or(0.0, |(_, f)| *f) * upf;
+            let (lo, hi) = super::validate_gear::as_the_build_sets_it(e, &pieces, floor, upf, &cav);
+            (e.level.clone(), [lo[0].min(hi[0]), lo[1].min(hi[1])], [lo[0].max(hi[0]), lo[1].max(hi[1])], [e.bottom_ft, e.bottom_ft + e.height_ft])
+        })
+        .collect();
+    let legs_moved = if legs { super::plumbing::legs_clear_of_boxes(sp, &boxes, &same_storey) } else { 0 };
+    (moved, legs_moved)
+}
+
+/// The ducts and pipes that may pass through a panel's dedicated space, by level (lower case):
+/// each one's lowest bottom (inches over its floor) and its path (feet). A pipe the build
+/// inferred (a fixture's leg, arm or stub-out, a stack carried down: [`super::waterfill::INFERRED`])
+/// is not one (Q6793): it moves for the panel, never the panel for it.
+fn dedicated_space_runs(sp: &cadaddy_walk3d::BuildingSpec, upf: f64) -> BTreeMap<String, Vec<(f64, Vec<[f64; 2]>)>> {
+    let systems: BTreeMap<String, cadaddy_walk3d::MepKind> = sp.mep.systems.iter().map(|s| (s.name.to_ascii_lowercase(), s.kind)).collect();
+    let mut low: BTreeMap<String, Vec<(f64, Vec<[f64; 2]>)>> = BTreeMap::new();
+    for r in &sp.mep.runs {
+        let kind = systems.get(&r.system.to_ascii_lowercase());
+        if !matches!(kind, Some(cadaddy_walk3d::MepKind::Duct | cadaddy_walk3d::MepKind::Pipe)) {
+            continue;
+        }
+        if matches!(kind, Some(cadaddy_walk3d::MepKind::Pipe)) && super::waterfill::provenance(r) == super::waterfill::INFERRED {
+            continue;
+        }
+        let Some(bottom) = r.bottoms_ft.iter().copied().filter(|b| b.is_finite()).reduce(f64::min) else { continue };
+        low.entry(r.level.to_ascii_lowercase())
+            .or_default()
+            .push((bottom * 12.0, r.points.iter().take(10_000).map(|p| [p[0] / upf, p[1] / upf]).collect()));
+    }
+    low
 }
 
 /// The loads the one-line feeds (not panels) against their submittals ([`super::equipsub`]):
@@ -32293,6 +33213,8 @@ fn legend_designations(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> BTreeMap<St
     cadaddy_mepfix::device_types::designations(&texts)
 }
 
+/// Most texts of one structural plan sheet looked at for its notes (Q6789).
+const MAX_SECTION_NOTE_TEXTS: usize = 50_000;
 /// Most `KEY=MEANING` texts looked at for the legends' designations.
 const MAX_LEGEND_TEXTS: usize = 5_000;
 /// Most electrical sheets read again for a legend the job's drawing doesn't hold.
@@ -32318,6 +33240,279 @@ fn mount_notes(job: &GuidedJob) -> Vec<cadaddy_walk3d::MountNote> {
         }
     }
     out
+}
+
+/// The structural sheets' header schedule and opening details (Q6741), read off the set's
+/// structural sheets that aren't plans (their typical details and schedules) and kept in the
+/// spec's trades (`trades.headers`) for the framing layout.
+/// The structural sheets' texts it read are handed on (the shear walls' schedules are on them too).
+fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)>> {
+    let t = web_time::Instant::now();
+    let r = super::tradeatoms::Rules::default();
+    let mut docs = super::tradeatoms::headers::Docs::default();
+    // The sections' typical framing details (Q6789), off the same sheets.
+    let mut sections = super::tradeatoms::sections::Docs::default();
+    let mut read = 0usize;
+    let mut pages = Vec::new();
+    for disc in cadaddy_mepfix::wordrules::words("sheets.header_disciplines") {
+        for (number, d) in non_plan_pages(job, disc) {
+            read += 1;
+            let texts = cadaddy_mepfix::sheet_facts::texts(&d);
+            if docs.schedule.is_none() {
+                docs.schedule = super::tradeatoms::headers::read_schedule(&texts, &number, &r);
+            }
+            docs.details.extend(super::tradeatoms::headers::read_details(&texts, &number, &r, &guest_room_name));
+            sections.details.extend(super::tradeatoms::sections::read_details(&texts, &number, &r));
+            pages.push((number, texts));
+        }
+    }
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(pages) };
+    let rows: usize = docs.schedule.iter().flat_map(|x| &x.columns).map(|c| c.rows.len()).sum();
+    progress_line(&format!(
+        "  opening headers from the structural sheets ({read} read): {}; {} detail(s) naming a header{} ({:.1} s)",
+        docs.schedule.as_ref().map_or_else(
+            || "no header schedule".to_string(),
+            |x| format!(
+                "{} ({} column(s): {}; {rows} rows)",
+                x.source,
+                x.columns.len(),
+                x.columns.iter().map(|c| c.wall.clone().unwrap_or_else(|| "every wall".into())).collect::<Vec<_>>().join(", ")
+            )
+        ),
+        docs.details.len(),
+        if docs.details.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", docs.details.iter().map(|d| format!("{} ({})", d.source, d.beam.text)).collect::<Vec<_>>().join("; "))
+        },
+        t.elapsed().as_secs_f64()
+    ));
+    // The framing plans' notes naming a hanger at a beam (Q6789): off the job's drawing, which
+    // keeps the plans (their sheets' spans of it).
+    let mut plans_read = 0usize;
+    for disc in cadaddy_mepfix::wordrules::words("sheets.header_disciplines") {
+        let spans: Vec<&SheetSpan> = job
+            .sheet_spans
+            .iter()
+            .filter(|sp| cadaddy_mepfix::sheet_facts::discipline_of(&sheet_key(&sp.sheet)).eq_ignore_ascii_case(disc))
+            .collect();
+        let Ok(d) = s.doc() else { break };
+        for sp in spans.into_iter().take(MAX_PAGES_READ_AGAIN * 4) {
+            plans_read += 1;
+            let texts: Vec<cadaddy_mepfix::sheet_facts::TextItem> = d
+                .model
+                .iter()
+                .filter(|e| (sp.lo..sp.hi).contains(&e.handle.0))
+                .filter_map(|e| {
+                    let (value, at, height, rotation) = match &e.kind {
+                        cadaddy_doc::EntityKind::Text(t) => (t.value.clone(), t.insert.xy(), t.height, t.rotation),
+                        cadaddy_doc::EntityKind::MText(t) => (t.contents.clone(), t.insert.xy(), t.height, t.rotation),
+                        _ => return None,
+                    };
+                    (at.is_finite() && height.is_finite() && height > 0.0).then(|| cadaddy_mepfix::sheet_facts::TextItem {
+                        value: value.trim().to_string(),
+                        at,
+                        height,
+                        rotation: if rotation.is_finite() { rotation } else { 0.0 },
+                    })
+                })
+                .take(MAX_SECTION_NOTE_TEXTS)
+                .collect();
+            sections.notes.extend(super::tradeatoms::sections::read_notes(&texts, &sp.sheet, &r));
+        }
+    }
+    let laid: Vec<&super::tradeatoms::sections::Detail> = sections.by_condition().collect();
+    progress_line(&format!(
+        "  framing details from the structural sections: {} detail(s) with parts read; {} laid in by their condition{}; beam hanger {} ({plans_read} framing plan(s) read)",
+        sections.details.len(),
+        laid.len(),
+        if laid.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ": {}",
+                laid.iter()
+                    .map(|d| format!("{} ({})", d.source, d.parts.iter().map(|p| p.item()).collect::<Vec<_>>().join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        },
+        sections.beam_hanger().map_or_else(|| "named by no plan note".to_string(), |(p, src)| format!("{} ({src})", p.item()))
+    ));
+    docs.store(&mut sp);
+    sections.store(&mut sp);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(pages)
+}
+
+/// The shear walls the structural sheets give (Q6790): the shear wall schedule, the anchor
+/// schedule and the wall sheathing note off the structural sheets (`pages`: those that aren't
+/// plans, as read for the headers; the plans' own texts too), and each framing plan's shear wall
+/// and hold-down tags (texts that are the schedules' marks) put onto its levels' plans by `place`;
+/// kept in the spec (`trades.shear`) for the framing layout.
+/// Most structural plan views the shear walls' step reads.
+const MAX_STRUCTURAL_PLANS: usize = 40;
+
+fn shear_documents_step(
+    s: &mut Session,
+    job: &GuidedJob,
+    place: Option<&dyn Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim>>,
+    mut pages: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)>,
+) -> Result<()> {
+    use super::tradeatoms::shear;
+    let t = web_time::Instant::now();
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    let r = super::tradeatoms::Rules::default();
+    let discs = cadaddy_mepfix::wordrules::words("sheets.header_disciplines");
+    let refs: Vec<super::printmep::SheetRef> =
+        job_sheet_refs(job).into_iter().filter(|x| discs.iter().any(|d| d.eq_ignore_ascii_case(&x.discipline)) && x.is_plan()).collect();
+    // Each structural plan's texts (its whole sheet: a schedule beside its plan view), read once
+    // per sheet for all its views.
+    let mut plans: Vec<(super::printmep::SheetRef, usize)> = Vec::new();
+    let mut sheet_texts: Vec<Vec<cadaddy_mepfix::sheet_facts::TextItem>> = Vec::new();
+    {
+        let d = s.doc()?;
+        let mut seen: Vec<(String, [i64; 4])> = Vec::new();
+        for x in refs.into_iter().take(MAX_STRUCTURAL_PLANS) {
+            let key = (x.number.clone(), x.rect.map(|v| v.round() as i64));
+            let i = match seen.iter().position(|k| *k == key) {
+                Some(i) => i,
+                None => {
+                    let whole = super::printmep::SheetRef { view: None, ..x.clone() };
+                    let sub = super::printmep::sheet_drawing(d, &whole);
+                    // A tag the import made a symbol's attribute (a mark printed again and again)
+                    // is read with the sheet's own lettering.
+                    let mut texts = cadaddy_mepfix::sheet_facts::texts_with_tags(&sub);
+                    texts.extend(block_texts(&sub));
+                    pages.push((x.number.clone(), texts.clone()));
+                    seen.push(key);
+                    sheet_texts.push(texts);
+                    sheet_texts.len() - 1
+                }
+            };
+            plans.push((x, i));
+        }
+    }
+    let (mut docs, boxes) = shear::read_sheets(&pages, &r);
+    let (mut unplaced, mut off_plan) = (0usize, 0usize);
+    // What each structural plan gave (for the job's log).
+    let mut read_on: Vec<String> = Vec::new();
+    if docs.schedule.is_some() || !docs.anchors.is_empty() {
+        // Each sheet once, its marks put on every building level its views are of (a view the
+        // set misreads, such as a part of the plan taken for an enlarged view of no level, still
+        // lies on the sheet's plan: the placer says where).
+        for (i, texts) in sheet_texts.iter().enumerate() {
+            let views: Vec<&super::printmep::SheetRef> = plans.iter().filter(|p| p.1 == i).map(|p| &p.0).collect();
+            let Some(first) = views.first() else { continue };
+            let mut codes: Vec<String> = Vec::new();
+            for x in views.iter().filter(|x| x.builds()) {
+                for l in std::iter::once(&x.level).chain(&x.levels) {
+                    if super::printmep::building_level(l) && !codes.iter().any(|c| c.eq_ignore_ascii_case(l)) {
+                        codes.push(l.clone());
+                    }
+                }
+            }
+            if codes.is_empty() {
+                read_on.push(format!("{} {} (level {:?}: not a building level's plan)", first.number, first.kind, first.level));
+                continue;
+            }
+            let (mut found, mut in_view, mut put) = (0usize, 0usize, 0usize);
+            let mine: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)> = boxes.iter().filter(|b| b.0 == first.number).map(|b| (b.1, b.2)).collect();
+            let rects: Vec<[f64; 4]> = views.iter().map(|x| x.view.unwrap_or(x.rect)).collect();
+            let inside = |p: cadaddy_geom::Vec2| {
+                rects.iter().any(|[x0, y0, x1, y1]| p.x >= x0.min(*x1) && p.x <= x0.max(*x1) && p.y >= y0.min(*y1) && p.y <= y0.max(*y1))
+            };
+            for (mark, holdown, at) in shear::plan_marks(texts, &docs, &mine) {
+                found += 1;
+                if !inside(at) {
+                    continue;
+                }
+                in_view += 1;
+                for code in &codes {
+                    let level = super::printmep::level_name(code);
+                    let Some(sim) = place.and_then(|p| p([at.x, at.y], &level)) else {
+                        unplaced += 1;
+                        continue;
+                    };
+                    let on = sim.apply([at.x, at.y]);
+                    let by_region = sp.levels.iter().find(|l| {
+                        l.region
+                            .is_some_and(|g| on[0] >= g[0].min(g[2]) && on[0] <= g[0].max(g[2]) && on[1] >= g[1].min(g[3]) && on[1] <= g[1].max(g[3]))
+                    });
+                    let Some(lv) = by_region.or_else(|| sp.levels.iter().find(|l| same_level_name(&l.name, &level))) else {
+                        off_plan += 1;
+                        continue;
+                    };
+                    let tag = shear::Tag { level: lv.name.clone(), mark: mark.clone(), at: on, sheet: first.number.clone() };
+                    let list = if holdown { &mut docs.holdowns } else { &mut docs.tags };
+                    if !list.iter().any(|o| o.level == tag.level && o.mark == tag.mark && (o.at[0] - on[0]).hypot(o.at[1] - on[1]) < 1.0) {
+                        list.push(tag);
+                        put += 1;
+                    }
+                }
+            }
+            read_on.push(format!("{} {} on {}: {found} marks, {in_view} in its views, {put} placed", first.number, first.kind, codes.join("/")));
+        }
+    }
+    let per_level = |list: &[shear::Tag]| -> String {
+        let mut m: BTreeMap<&str, usize> = BTreeMap::new();
+        for x in list {
+            *m.entry(x.level.as_str()).or_default() += 1;
+        }
+        if m.is_empty() { "none".to_string() } else { m.iter().map(|(l, n)| format!("{l} {n}")).collect::<Vec<_>>().join(", ") }
+    };
+    progress_line(&format!(
+        "  shear walls from the structural sheets ({} read): {}; anchors {}; wall sheathing note {}; shear wall tags placed {}; hold-down tags placed {}{}{} ({:.1} s)",
+        pages.len(),
+        docs.schedule.as_ref().map_or_else(|| "no shear wall schedule".to_string(), |x| format!("{} ({} rows)", x.source, x.rows.len())),
+        if docs.anchors.is_empty() { "none".to_string() } else { format!("{} ({} marks)", docs.anchor_source, docs.anchors.len()) },
+        docs.panel.as_ref().map_or_else(|| "none".to_string(), |p| format!("{}\" ({})", p.0, p.1)),
+        per_level(&docs.tags),
+        per_level(&docs.holdowns),
+        if unplaced + off_plan > 0 {
+            format!("; {unplaced} not put onto a level's plan (no registration), {off_plan} off every level's plan")
+        } else {
+            String::new()
+        },
+        if read_on.is_empty() { String::new() } else { format!(" [{}]", read_on.join("; ")) },
+        t.elapsed().as_secs_f64()
+    ));
+    docs.store(&mut sp);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(())
+}
+
+/// The layer values the set's legends and typical details state (Q6780), read off the sections,
+/// details, legends and schedules of the disciplines the rules name and kept in the spec's trades
+/// (`trades.layer_docs`) for the trades' layout.
+fn layer_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
+    let t = web_time::Instant::now();
+    let r = super::tradeatoms::Rules::default();
+    let disciplines = r.words("layer_docs.disciplines");
+    let kinds: Vec<String> = r.words("layer_docs.sheet_kinds").iter().map(|k| k.to_ascii_lowercase()).collect();
+    let titles = r.words("layer_docs.title_words");
+    let cap = r.num("layer_docs.max_pages", 40.0).clamp(0.0, 200.0) as usize;
+    let rank = |_: &str, d: &str, kind: &str, title: &str| {
+        let up = title.to_ascii_uppercase();
+        (disciplines.iter().any(|x| x.eq_ignore_ascii_case(d))
+            && (kinds.iter().any(|k| kind.contains(k.as_str())) || titles.iter().any(|w| up.contains(w.as_str()))))
+        .then_some(0u8)
+    };
+    let mut docs = super::tradeatoms::details::LayerDocs::default();
+    let mut read = 0usize;
+    for (number, d) in sheet_pages_ranked(job, &rank, false, cap, &BTreeSet::new()) {
+        read += 1;
+        docs.extend(super::tradeatoms::details::read(&cadaddy_mepfix::sheet_facts::texts(&d), &number, &r));
+    }
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    progress_line(&format!(
+        "  layer values from the legends and typical details ({read} sheets read): {} ({:.1} s)",
+        docs.summary(),
+        t.elapsed().as_secs_f64()
+    ));
+    docs.store(&mut sp);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(())
 }
 
 /// The designations on the set's electrical sheets that aren't plans (a legend on the one-line
@@ -32891,9 +34086,10 @@ fn numbered_marks_off_fixtures(devices: &[super::readers::ReadDevice], fits: &[s
         .collect()
 }
 
-/// The waste and vent stacks the plumbing plans letter (`3" WASTE` over `STACK VENT`, `2" VENT
-/// STACK`): each where its leader ends, as an item of kind `plumbing stack` (tag: its size and
-/// words, leg: its system, `SAN` or `V`), placed and laid into the rooms like the fixtures.
+/// The stacks and risers the plumbing plans letter (`3" WASTE` over `STACK VENT`, `2" VENT
+/// STACK`, `4" SAN UP`, `2" CW UP`: [`super::plumbing::stack_tag`]): each where its leader ends,
+/// as an item of kind `plumbing stack` (tag: its size and words, leg: its system), placed and laid
+/// into the rooms like the fixtures.
 fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::readers::ReadDevice> {
     let plumbing = plumbing_sheets(job);
     let spans: Vec<(&str, u64, u64)> =
@@ -32901,19 +34097,62 @@ fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::read
     let sheet_of = |h: u64| spans.iter().find(|(_, lo, hi)| (*lo..*hi).contains(&h)).map(|(s, _, _)| *s);
     let mut texts: Vec<(String, cadaddy_geom::Vec2, f64, &str)> = Vec::new();
     let mut segs: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2, &str)> = Vec::new();
+    // For the keynoted risers: each sheet's lettering as the keynote lists are read off it, its
+    // small round shapes (a riser's symbol, a keynote's bubble: middle, radius), the ends of its
+    // open lines (a leader's) and every point drawn (what touches a riser's symbol).
+    let mut items: BTreeMap<&str, Vec<cadaddy_mepfix::sheet_facts::TextItem>> = BTreeMap::new();
+    let mut rounds: Vec<(cadaddy_geom::Vec2, f64, &str, u64)> = Vec::new();
+    let mut open_ends: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2, &str)> = Vec::new();
+    let mut drawn: Vec<(cadaddy_geom::Vec2, &str, u64)> = Vec::new();
     for e in d.model.iter() {
         let Some(sheet) = sheet_of(e.handle.0) else { continue };
         match &e.kind {
             cadaddy_doc::EntityKind::Text(t) if t.height.is_finite() && t.height > 0.0 && t.insert.is_finite() && texts.len() < MAX_FIXTURES => {
                 texts.push((t.value.trim().to_ascii_uppercase(), t.insert.xy(), t.height, sheet));
+                items.entry(sheet).or_default().push(cadaddy_mepfix::sheet_facts::TextItem {
+                    value: t.value.trim().to_string(),
+                    at: t.insert.xy(),
+                    height: t.height,
+                    rotation: if t.rotation.is_finite() { t.rotation } else { 0.0 },
+                });
             }
-            cadaddy_doc::EntityKind::Line(l) if segs.len() < MAX_LEADER_PIECES => segs.push((l.a.xy(), l.b.xy(), sheet)),
-            cadaddy_doc::EntityKind::LwPolyline(pl) if !pl.closed && pl.vertices.len() <= 8 && segs.len() < MAX_LEADER_PIECES => {
-                segs.extend(pl.vertices.windows(2).filter_map(|w| Some((w.first()?.p, w.get(1)?.p, sheet))));
+            cadaddy_doc::EntityKind::Line(l) if segs.len() < MAX_LEADER_PIECES => {
+                segs.push((l.a.xy(), l.b.xy(), sheet));
+                open_ends.push((l.a.xy(), l.b.xy(), sheet));
+                drawn.extend([(l.a.xy(), sheet, e.handle.0), (l.b.xy(), sheet, e.handle.0)]);
+            }
+            cadaddy_doc::EntityKind::LwPolyline(pl) if segs.len() < MAX_LEADER_PIECES => {
+                if !pl.closed && pl.vertices.len() <= 8 {
+                    segs.extend(pl.vertices.windows(2).filter_map(|w| Some((w.first()?.p, w.get(1)?.p, sheet))));
+                    if let (Some(a), Some(b)) = (pl.vertices.first(), pl.vertices.last()) {
+                        open_ends.push((a.p, b.p, sheet));
+                    }
+                }
+                let pts: Vec<cadaddy_geom::Vec2> = pl.vertices.iter().take(MAX_ROUND_VERTICES).map(|v| v.p).collect();
+                if pl.closed
+                    && let Some((c, r)) = round_shape(&pts)
+                {
+                    rounds.push((c, r, sheet, e.handle.0));
+                }
+                drawn.extend(pts.into_iter().map(|p| (p, sheet, e.handle.0)));
+            }
+            cadaddy_doc::EntityKind::Circle(c) if c.radius.is_finite() && c.radius > 0.0 && c.center.is_finite() => {
+                rounds.push((c.center.xy(), c.radius, sheet, e.handle.0));
             }
             _ => {}
         }
     }
+    // The plumbing keynote lists (`PLUMBING KEY NOTES`): a riser's note's words are lettered
+    // there, not where the riser is, and no label of the plan reads them as one.
+    let lists: BTreeMap<&str, Vec<super::keynotes::List>> = items
+        .iter()
+        .map(|(sheet, t)| (*sheet, super::keynotes::lists_under(t, super::keynotes::keynote_heading)))
+        .filter(|(_, l)| !l.is_empty())
+        .collect();
+    let in_list = |sheet: &str, p: cadaddy_geom::Vec2| {
+        lists.get(sheet).is_some_and(|ls| ls.iter().any(|l| p.x >= l.area[0] && p.x <= l.area[2] && p.y >= l.area[1] && p.y <= l.area[3]))
+    };
+    texts.retain(|(_, at, _, sheet)| !in_list(sheet, *at));
     // `3"`, `1 1/2"`, `4"` at the start: the pipe size.
     let size_of = |t: &str| -> Option<f64> {
         let (num, _) = t.split_once('"')?;
@@ -32930,9 +34169,6 @@ fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::read
     let mut out = Vec::new();
     for (value, at, h, sheet) in &texts {
         let Some(size) = size_of(value) else { continue };
-        if !(value.contains("WASTE") || value.contains("VENT") || value.contains("SOIL")) {
-            continue;
-        }
         // Its second line (`STACK VENT` under `3" WASTE`).
         let under = texts.iter().find(|(v, p, _, s2)| {
             s2 == sheet && v.starts_with("STACK") && (p.x - at.x).abs() <= 2.0 * h && at.y - p.y > 0.0 && at.y - p.y <= 2.2 * h
@@ -32941,9 +34177,8 @@ fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::read
             Some((v, ..)) => format!("{value} {v}"),
             None => value.clone(),
         };
-        if !label.contains("STACK") {
-            continue;
-        }
+        // A size, its line and its direction (`3" WASTE` over `STACK VENT`, `4" SAN UP`, `2" CW UP`).
+        let Some(tag) = super::plumbing::stack_tag(&label) else { continue };
         let width = 0.8 * h * label.chars().count().min(24) as f64;
         let lo = cadaddy_geom::Vec2::new(at.x - 1.5 * h, under.map_or(at.y, |u| u.1.y) - 1.5 * h);
         let hi = cadaddy_geom::Vec2::new(at.x + width + 1.5 * h, at.y + 2.5 * h);
@@ -32962,21 +34197,144 @@ fn plumbing_stacks(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<super::read
         else {
             continue;
         };
-        let system = if label.contains("WASTE") || label.contains("SOIL") { "SAN" } else { "V" };
+        let system = tag.system;
         out.push(super::readers::ReadDevice {
             tag: format!("{label} ({size}\")"),
             at: [end.x, end.y],
             sheet: (*sheet).to_string(),
             level: job.level_at([end.x, end.y]).map_or_else(String::new, |r| r.level.clone()),
             kind: "plumbing stack".into(),
-            leg: system.into(),
+            leg: system,
             ..Default::default()
         });
         if out.len() >= MAX_FIXTURES {
             break;
         }
     }
+    // The risers a keynote calls for (`3" HOT WATER RISER UP TO THE 5TH FLOOR CEILING`): at the riser
+    // symbol its tag marks on the plan.
+    for (sheet, ls) in &lists {
+        let Some(sheet_items) = items.get(sheet) else { continue };
+        for list in ls {
+            for note in &list.notes {
+                let Some(tag) = super::plumbing::stack_tag(&note.text) else { continue };
+                for at in keynote_bubbles(sheet_items, &rounds, sheet, list, &note.number) {
+                    let Some(symbol) = riser_symbol(at, list.number_h, sheet, &rounds, &open_ends, &drawn, sheet_items) else { continue };
+                    // A label of the plan already standing the riser there.
+                    if out.iter().any(|o| o.sheet == *sheet && o.leg == tag.system && (o.at[0] - symbol.x).hypot(o.at[1] - symbol.y) <= list.number_h)
+                    {
+                        continue;
+                    }
+                    out.push(super::readers::ReadDevice {
+                        tag: format!("{} ({}\")", note.text.trim().trim_end_matches('.').to_ascii_uppercase(), tag.size_in),
+                        at: [symbol.x, symbol.y],
+                        sheet: (*sheet).to_string(),
+                        level: job.level_at([symbol.x, symbol.y]).map_or_else(String::new, |r| r.level.clone()),
+                        kind: "plumbing stack".into(),
+                        leg: tag.system.clone(),
+                        ..Default::default()
+                    });
+                    if out.len() >= MAX_FIXTURES {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
     out
+}
+
+/// Vertices of a closed outline looked at for a round shape, at most.
+const MAX_ROUND_VERTICES: usize = 400;
+
+/// A closed outline that is a circle drawn as a polygon (a symbol's: a riser's, a keynote's
+/// bubble): six vertices or more, every one about as far from their middle. Its middle and radius.
+fn round_shape(pts: &[cadaddy_geom::Vec2]) -> Option<(cadaddy_geom::Vec2, f64)> {
+    if pts.len() < 6 || pts.iter().any(|p| !(p.x.is_finite() && p.y.is_finite())) {
+        return None;
+    }
+    let n = pts.len() as f64;
+    let c = pts.iter().fold(cadaddy_geom::Vec2::ZERO, |a, p| a + *p) * (1.0 / n);
+    let (lo, hi) = pts.iter().map(|p| p.dist(c)).fold((f64::INFINITY, 0.0f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
+    (lo > 1e-9 && hi <= 1.25 * lo).then_some((c, (lo + hi) / 2.0))
+}
+
+/// Where a keynote's number is tagged on its sheet in a bubble (a round shape about its middle,
+/// one to three of its heights across each way, no other lettering in it): the bubble's middle.
+/// Not the list's own number, nor a callout's (a sheet number under it in the bubble).
+fn keynote_bubbles(
+    items: &[cadaddy_mepfix::sheet_facts::TextItem],
+    rounds: &[(cadaddy_geom::Vec2, f64, &str, u64)],
+    sheet: &str,
+    list: &super::keynotes::List,
+    number: &str,
+) -> Vec<cadaddy_geom::Vec2> {
+    let [ax0, ay0, ax1, ay1] = list.area;
+    let mut out: Vec<cadaddy_geom::Vec2> = Vec::new();
+    for t in items.iter().filter(|t| t.rotation.abs() < 0.05 && t.value.trim() == number) {
+        let h = t.height;
+        if !(h >= 0.6 * list.number_h && h <= 1.6 * list.number_h) || (t.at.x >= ax0 && t.at.x <= ax1 && t.at.y >= ay0 && t.at.y <= ay1) {
+            continue;
+        }
+        let mid = cadaddy_geom::Vec2::new(t.at.x + 0.3 * h * number.len() as f64, t.at.y + 0.5 * h);
+        let Some(&(c, r, ..)) = rounds.iter().find(|(c, r, s, _)| *s == sheet && c.dist(mid) <= 0.7 * h && *r >= 0.8 * h && *r <= 2.5 * h) else {
+            continue;
+        };
+        // Its own number alone in it.
+        if items.iter().any(|o| o.at.dist(c) < r && o.value.trim() != number && o.value.trim().chars().any(|ch| ch.is_ascii_alphanumeric())) {
+            continue;
+        }
+        if !out.iter().any(|o| o.dist(c) < r) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// How far from its keynote's bubble (the bubble's number heights) a riser's symbol may be.
+const RISER_SYMBOL_REACH: f64 = 20.0;
+
+/// The riser symbol a keynote's bubble at `at` marks: a small round shape (under half the number's
+/// height `h` in radius) that something drawn touches (the pipe that turns up or down in it),
+/// within reach of the bubble: the one a leader from the lettering beside the bubble points at,
+/// else the nearest. Its middle.
+fn riser_symbol(
+    at: cadaddy_geom::Vec2,
+    h: f64,
+    sheet: &str,
+    rounds: &[(cadaddy_geom::Vec2, f64, &str, u64)],
+    open_ends: &[(cadaddy_geom::Vec2, cadaddy_geom::Vec2, &str)],
+    drawn: &[(cadaddy_geom::Vec2, &str, u64)],
+    items: &[cadaddy_mepfix::sheet_facts::TextItem],
+) -> Option<cadaddy_geom::Vec2> {
+    if !(h.is_finite() && h > 0.0) {
+        return None;
+    }
+    let reach = RISER_SYMBOL_REACH * h;
+    // The lettering beside the bubble (its label: `3" HW`), and the leaders from it.
+    let label: Vec<cadaddy_geom::Vec2> = items.iter().filter(|t| t.at.dist(at) <= 4.0 * h).map(|t| t.at).collect();
+    let near_label = |p: cadaddy_geom::Vec2| p.dist(at) <= 10.0 * h || label.iter().any(|l| l.dist(p) <= 12.0 * h);
+    let tips: Vec<cadaddy_geom::Vec2> = open_ends
+        .iter()
+        .filter(|(_, _, s)| *s == sheet)
+        .filter_map(|(a, b, _)| match (near_label(*a), near_label(*b)) {
+            (true, false) => Some(*b),
+            (false, true) => Some(*a),
+            _ => None,
+        })
+        .collect();
+    rounds
+        .iter()
+        .filter(|(c, r, s, _)| *s == sheet && *r <= 0.5 * h && *r >= 0.02 * h && c.dist(at) <= reach)
+        .filter(|(c, r, _, me)| drawn.iter().any(|(p, s, k)| *s == sheet && k != me && (p.dist(*c) - *r).abs() <= 0.3 * h))
+        // Nothing lettered in it (an outlet's or a fixture's mark).
+        .filter(|(c, r, ..)| !items.iter().any(|t| t.height >= 0.3 * h && t.at.dist(*c) <= *r))
+        .map(|(c, r, ..)| {
+            let pointed = tips.iter().any(|t| t.dist(*c) <= *r + h);
+            (*c, if pointed { 0u8 } else { 1u8 }, c.dist(at))
+        })
+        .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
+        .map(|(c, ..)| c)
 }
 
 /// The breaker labels the electrical plans letter for the feeders to a typical panel (`SB2-5`
@@ -33038,21 +34396,145 @@ fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[super::read
         sp.mep.systems.push(sys);
     }
     let digits = |l: &str| l.chars().filter(char::is_ascii_digit).collect::<String>();
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    // A riser lettered as arriving from another floor goes last: the riser from that floor, its
+    // own note's, may stand by then.
+    let arrives =
+        |st: &&super::readers::ReadDevice| super::plumbing::stack_tag(&st.tag).is_some_and(|t| t.from_floor.is_some() && t.to_floors.is_empty());
+    let (late, early): (Vec<&super::readers::ReadDevice>, Vec<&super::readers::ReadDevice>) = stacks.iter().partition(arrives);
+    // (The storeys looked up while the runs change.)
+    let levels: Vec<cadaddy_walk3d::Level> = sp.levels.clone();
     let mut n = 0usize;
-    for st in stacks {
-        let Some(lv) =
-            sp.level(&st.level).or_else(|| sp.levels.iter().find(|l| !digits(&st.level).is_empty() && digits(&l.name) == digits(&st.level)))
+    for st in early.into_iter().chain(late) {
+        let Some(lv) = sp
+            .level_matching(&st.level)
+            .and_then(|i| levels.get(i))
+            .or_else(|| levels.iter().find(|l| !digits(&st.level).is_empty() && digits(&l.name) == digits(&st.level)))
         else {
             continue;
         };
-        let (name, top) = (lv.name.clone(), lv.height_ft);
+        let (name, top, elevation) = (lv.name.clone(), lv.height_ft, lv.elevation_ft);
+        let here_anchor = level_anchor(lv);
         if !(sp.mep.systems.iter().any(|y| y.name == st.leg) && top.is_finite() && top > 0.0) {
             continue;
         }
         let size = st.tag.rsplit_once('(').and_then(|(_, r)| r.trim_end_matches(')').trim_end_matches('"').parse::<f64>().ok()).unwrap_or(3.0);
+        let tag = super::plumbing::stack_tag(&st.tag);
+        // The storeys (plans of their own) by the floor number their names give.
+        let named = |k: u32| {
+            levels.iter().filter(|l| l.sheet.is_none() && l.elevation_ft.is_finite()).find(|l| super::plumbing::storey_number(&l.name) == Some(k))
+        };
+        // Where a storey's water runs: over its ceiling.
+        let ceiling_of = |l: &cadaddy_walk3d::Level| {
+            if l.ceiling_ft.is_finite() && l.ceiling_ft > 0.0 && l.ceiling_ft < l.height_ft { l.ceiling_ft } else { l.height_ft }
+        };
+        // A tag that says down (`DN`) is a riser down to the storey below; else up through its own.
+        let below = levels
+            .iter()
+            .filter(|l| l.sheet.is_none() && l.elevation_ft.is_finite() && l.elevation_ft < elevation)
+            .map(|l| elevation - l.elevation_ft)
+            .fold(f64::INFINITY, f64::min);
+        // The main it turns up or down from on its storey: a pipe of its system ending at it.
+        // A riser a note sends to other floors stands where that main is drawn into its symbol
+        // (the two are one sheet's: a registration of the symbol off the pipe's is not the riser's).
+        let names_floors = tag.as_ref().is_some_and(|t| !t.to_floors.is_empty() || t.from_floor.is_some());
+        let main_end = sp
+            .mep
+            .runs
+            .iter()
+            .filter(|r| r.level == name && r.system == st.leg && r.top_ft.is_none() && r.points.len() >= 2)
+            // A main, not a scrap (a fitting's or a label's few inches read as pipe).
+            .filter(|r| r.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>() >= RISER_MAIN_MIN_FT * upf)
+            .flat_map(|r| {
+                let first = r.points.first().map(|p| (*p, r.bottoms_ft.first().copied().unwrap_or(0.0)));
+                let last = r.points.last().map(|p| (*p, r.bottoms_ft.last().copied().unwrap_or(0.0)));
+                [first, last].into_iter().flatten()
+            })
+            .map(|(p, b)| ((p[0] - st.at[0]).hypot(p[1] - st.at[1]), p, b))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let snap = if names_floors { RISER_SNAP_FT } else { RISER_MAIN_REACH_FT } * upf;
+        let main_end = main_end.filter(|(d, ..)| *d <= snap);
+        let at = match main_end {
+            Some((_, p, _)) if names_floors => p,
+            _ => st.at,
+        };
+        let main_height = main_end.map(|(.., b)| b).filter(|b| b.is_finite() && *b >= 0.0 && *b < top);
+        let snapped = if at == st.at { String::new() } else { format!(", at the end of the {} main drawn into its symbol", st.leg) };
+        let (bottom, top, how) = match &tag {
+            // Arriving from a floor below (`UP FROM THE 2ND FLOOR`): that floor's riser,
+            // standing here at this plan's symbol; else a riser up from that floor's ceiling.
+            Some(t) if !t.down && t.to_floors.is_empty() && t.from_floor.is_some() => {
+                let Some(from) = t.from_floor.and_then(named).filter(|f| f.elevation_ft < elevation - 1.0) else { continue };
+                let (from_name, from_elev, from_ceiling, from_anchor) = (from.name.clone(), from.elevation_ft, ceiling_of(from), level_anchor(from));
+                let here = cadaddy_geom::Vec2::new(at[0], at[1]) - here_anchor;
+                let rising = sp
+                    .mep
+                    .runs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.level == from_name && r.system == st.leg && r.points.len() == 1)
+                    .filter(|(_, r)| r.top_ft.is_some_and(|t| from_elev + t >= elevation - 0.5))
+                    .filter_map(|(i, r)| {
+                        let p = r.points.first()?;
+                        Some((i, (cadaddy_geom::Vec2::new(p[0], p[1]) - from_anchor).dist(here)))
+                    })
+                    .filter(|(_, d)| *d <= RISER_FROM_REACH_FT * upf)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(i, _)| i);
+                if let Some(r) = rising.and_then(|i| sp.mep.runs.get_mut(i)) {
+                    r.storey_points.insert(name.clone(), at);
+                    continue;
+                }
+                (
+                    from_elev - elevation + from_ceiling,
+                    ceiling_of(lv),
+                    format!("riser up from the {from_name} ceiling, as its note says ({}){snapped}", st.sheet),
+                )
+            }
+            // Up to the floors it names (`UP TO 5TH AND 6TH`): to the highest one's ceiling.
+            Some(t) if !t.down && !t.to_floors.is_empty() => {
+                match t
+                    .to_floors
+                    .iter()
+                    .filter_map(|k| named(*k))
+                    .filter(|l| l.elevation_ft > elevation + 1.0)
+                    .max_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft))
+                {
+                    Some(l) => (
+                        main_height.unwrap_or(0.0),
+                        l.elevation_ft - elevation + ceiling_of(l),
+                        format!("riser up to the {} ceiling, as its note says ({}){snapped}", l.name, st.sheet),
+                    ),
+                    None => (0.0, top, "stack through the storey".to_string()),
+                }
+            }
+            // Down to the floor it names: to that floor's ceiling.
+            Some(t) if t.down && !t.to_floors.is_empty() => {
+                match t
+                    .to_floors
+                    .iter()
+                    .filter_map(|k| named(*k))
+                    .filter(|l| l.elevation_ft < elevation - 1.0)
+                    .min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft))
+                {
+                    Some(l) => (
+                        l.elevation_ft - elevation + ceiling_of(l),
+                        main_height.unwrap_or(0.0).max(0.0),
+                        format!("riser down to the {} ceiling, as its note says ({}){snapped}", l.name, st.sheet),
+                    ),
+                    None if below.is_finite() && below > 0.0 => (-below, 0.0, "riser down to the storey below".to_string()),
+                    None => (0.0, top, "stack through the storey".to_string()),
+                }
+            }
+            Some(t) if t.down && below.is_finite() && below > 0.0 => (-below, 0.0, "riser down to the storey below".to_string()),
+            _ => (0.0, top, "stack through the storey".to_string()),
+        };
+        if !(top.is_finite() && bottom.is_finite() && top > bottom) {
+            continue;
+        }
         let Ok(run) = serde_json::from_value::<cadaddy_walk3d::MepRun>(json!({
-            "system": st.leg, "level": name, "points": [st.at], "size_in": [size, 0.0], "bottoms_ft": [0.0], "top_ft": top,
-            "height_source": "stack through the storey", "size_source": "tag", "source_sheet": st.sheet,
+            "system": st.leg, "level": name, "points": [at], "size_in": [size, 0.0], "bottoms_ft": [bottom], "top_ft": top,
+            "height_source": how, "size_source": "tag", "source_sheet": st.sheet,
         })) else {
             continue;
         };
@@ -33060,6 +34542,25 @@ fn stacks_as_risers(sp: &mut cadaddy_walk3d::BuildingSpec, stacks: &[super::read
         n += 1;
     }
     n
+}
+
+/// How far (feet) from a riser the main it turns up or down from may end.
+const RISER_MAIN_REACH_FT: f64 = 3.0;
+/// How far (feet) from the symbol a riser a note sends to other floors is placed at the main of
+/// its system drawn into it (where the symbol and the pipe are registered apart).
+const RISER_SNAP_FT: f64 = 5.0;
+/// The shortest run (feet) a riser is placed at the end of: a main, not a scrap.
+const RISER_MAIN_MIN_FT: f64 = 4.0;
+/// How far apart (feet, on their plans) a riser lettered as arriving from a floor and that
+/// floor's riser up may stand and be one riser.
+const RISER_FROM_REACH_FT: f64 = 10.0;
+
+/// Where a level's plan sits in the drawing (its plan's base point, else its region's corner).
+fn level_anchor(l: &cadaddy_walk3d::Level) -> cadaddy_geom::Vec2 {
+    l.base
+        .map(|[x, y]| cadaddy_geom::Vec2::new(x, y))
+        .or_else(|| l.region.map(|[x0, y0, x1, y1]| cadaddy_geom::Vec2::new(x0.min(x1), y0.min(y1))))
+        .unwrap_or(cadaddy_geom::Vec2::ZERO)
 }
 
 /// The sheet of the set an object (by its handle) was imported for, among `spans`.
@@ -35893,8 +37394,68 @@ fn roof_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
     if out.is_empty() {
         return Ok(Value::Null);
     }
+    // A trussed roof's girders bear on stud packs (Q6754): the structural sheets' girder bearing
+    // detail, into the trades' facts the stud layout reads.
+    let mut girder_detail = Value::Null;
+    if sp.exterior.framing.iter().any(|f| f.member == "truss")
+        && let Some(d) = structural_girder_detail(job)
+    {
+        progress_line(&format!(
+            "  girder truss bearing: ({}) stud pack{} ({}: {})",
+            d.studs,
+            if d.continuous { ", continued down" } else { "" },
+            d.sheet,
+            d.quote
+        ));
+        girder_detail = json!({"studs": d.studs, "continuous": d.continuous, "sheet": d.sheet, "quote": d.quote});
+        super::tradeatoms::store_girder_bearing_detail(&mut sp, &d);
+    }
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-    Ok(json!({"roofs": out}))
+    Ok(json!({"roofs": out, "girder_bearing": girder_detail}))
+}
+
+/// The girder bearing detail the set's structural sheets give (Q6754): their notes, details and
+/// sections (not the plans), the details and typical-detail sheets first, read again from their
+/// files.
+fn structural_girder_detail(job: &GuidedJob) -> Option<super::tradeatoms::GirderDetail> {
+    let rank = |_: &str, discipline: &str, kind: &str, title: &str| {
+        if !discipline.eq_ignore_ascii_case("s") || kind.contains("plan") {
+            return None;
+        }
+        let t = title.to_ascii_uppercase();
+        Some(if kind.contains("detail") || t.contains("DETAIL") || t.contains("TYPICAL") { 0 } else { 1 })
+    };
+    let pages = sheet_pages_ranked(job, &rank, true, MAX_PAGES_READ_AGAIN, &BTreeSet::new());
+    let sheets: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
+        pages.iter().map(|(n, d)| (n.clone(), cadaddy_mepfix::sheet_facts::texts(d))).collect();
+    super::tradeatoms::girder_bearing_detail(&sheets)
+}
+
+/// The stud packs the set's structural sheets give (Q6792): their notes, details and sections
+/// (not the plans), into the trades' facts the stud layout reads.
+fn wall_pack_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
+    let (mut sp, true) = super::bspec::current(s, "bim_build")? else { return Ok(Value::Null) };
+    let rank = |_: &str, discipline: &str, kind: &str, title: &str| {
+        if !discipline.eq_ignore_ascii_case("s") || kind.contains("plan") {
+            return None;
+        }
+        let t = title.to_ascii_uppercase();
+        Some(if kind.contains("detail") || t.contains("DETAIL") || t.contains("TYPICAL") { 0 } else { 1 })
+    };
+    let pages = sheet_pages_ranked(job, &rank, true, MAX_PAGES_READ_AGAIN, &BTreeSet::new());
+    let sheets: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
+        pages.iter().map(|(n, d)| (n.clone(), cadaddy_mepfix::sheet_facts::texts(d))).collect();
+    let facts = super::tradeatoms::wall_pack_facts(&sheets);
+    if facts.is_empty() {
+        return Ok(Value::Null);
+    }
+    for f in facts.iter().take(12) {
+        progress_line(&format!("  wall stud pack: {} [{}] ({}: {})", f.value, f.scope, f.source, f.quote));
+    }
+    let out = json!({"packs": facts.iter().map(super::tradeatoms::Fact::to_json).collect::<Vec<_>>()});
+    super::tradeatoms::store_wall_packs(&mut sp, facts);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(out)
 }
 
 /// The roof deck the set's structural general notes give (`ROOF SHEATHING: NOMINAL 5/8"…`): the
@@ -36924,6 +38485,38 @@ fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::Result<(Opti
         }
         return Ok((Some(StageName::Levels), effect));
     }
+    // The sprinkler shop drawings the project's folder holds (Q6739): read when the answer says
+    // so (the offered files, or a file or folder named), fire protection read again.
+    if q.stage == StageName::MepRead && q.question.starts_with(SPRINKLER_OFFER_QUESTION) {
+        if text.eq_ignore_ascii_case(LEAVE_FP_OUT) {
+            return Ok((None, "fire protection left out: the sprinkler shop drawings are still needed".into()));
+        }
+        let files: Vec<String> = if text.eq_ignore_ascii_case(READ_OFFERED) {
+            q.evidence
+                .as_ref()
+                .and_then(|e| e.values.as_ref())
+                .and_then(|v| v.get("offered"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        } else if !text.is_empty() && std::path::Path::new(text).exists() {
+            vec![text.to_string()]
+        } else {
+            Vec::new()
+        };
+        if files.is_empty() {
+            return unread(&format!("answer \"{READ_OFFERED}\", a file or folder of sprinkler shop drawings, or \"{LEAVE_FP_OUT}\""));
+        }
+        for f in &files {
+            if !job.sprinkler_files.contains(f) {
+                job.sprinkler_files.push(f.clone());
+            }
+        }
+        return Ok((Some(StageName::MepRead), format!("fire protection read again with the sprinkler shop drawings {}", files.join("; "))));
+    }
     // The project manual's path, or "none" (Q6168).
     if q.stage == StageName::Classify && q.question.starts_with(NO_SPEC_QUESTION) {
         if text.eq_ignore_ascii_case("none") {
@@ -37253,7 +38846,11 @@ fn set_sheet_fact(job: &mut GuidedJob, number: &str, key: &str, value: &str) {
 fn advance_pipeline(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
     let _running = Running::start();
     job.cancelled = None;
+    // The firestops follow each stage and each build step from the one before it (Q6781), within
+    // this run of the job only.
+    super::tradeatoms::firestops_steps_reset();
     let r = advance_stages(s, job);
+    super::tradeatoms::firestops_steps_reset();
     if job.is_done()
         && !job.checkpoint_given
         && let Some(path) = &job.checkpoint
@@ -37416,6 +39013,9 @@ fn advance_stages(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
         }
         super::perceive::geometry::settle_rooms(s, None);
         release_stage_caches();
+        // The firestops at the crossings of the runs and walls the stage added, moved or removed
+        // (Q6781), before its checkpoint.
+        super::tradeatoms::firestops_after_step(s);
         // The build has read the sheets: out of memory before its checkpoint is written, for
         // the rest of the job's command.
         if stage_name == StageName::BimBuild && result.is_ok() {
@@ -38706,6 +40306,23 @@ fn job_warnings(job: &GuidedJob, stats: Option<&ModelStats>) -> Vec<Value> {
         w.push(json!({"warning": "plan scale differs from the set", "detail": format!("{} plan sheet(s): {}", off.len(), off_set_scale_list(&off))}));
     }
 
+    // Inputs a sprinklered building needs that the job wasn't given (Q6739).
+    for m in missing_inputs(job) {
+        let offered: Vec<&str> = m["offered"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let found = if offered.is_empty() { String::new() } else { format!("; found in the project folder, not given: {}", offered.join("; ")) };
+        let deferred = m["deferred_submittal"].as_str().map(|d| format!(", a deferred submittal ({d})")).unwrap_or_default();
+        w.push(json!({
+            "warning": "missing input",
+            "input": m["input"],
+            "detail": format!(
+                "{} needed: the documents require sprinklers ({}){deferred}, and no {} plan or shop drawing was given, so none is modelled{found}",
+                m["input"].as_str().unwrap_or(""),
+                m["required_by"].as_str().unwrap_or(""),
+                m["trade"].as_str().unwrap_or(""),
+            ),
+        }));
+    }
+
     // Auto-guard rejections (Q6021).
     let rejected: Vec<String> = job
         .stages
@@ -38741,6 +40358,18 @@ fn job_warnings(job: &GuidedJob, stats: Option<&ModelStats>) -> Vec<Value> {
         }
     }
     w
+}
+
+/// The inputs the job needs and wasn't given (Q6739): a sprinklered building's sprinkler shop
+/// drawings when no fire protection plan or shop drawing was read.
+fn missing_inputs(job: &GuidedJob) -> Vec<Value> {
+    job.stage(StageName::MepRead)
+        .and_then(|st| st.result.as_ref())
+        .and_then(|r| r.pointer("/fire_protection/missing_input"))
+        .filter(|v| v.is_object())
+        .cloned()
+        .into_iter()
+        .collect()
 }
 
 /// What the job found to ask before building (Q6619): the open RFIs of the model it built by the
@@ -38875,6 +40504,7 @@ fn cmd_report(s: &mut Session, _p: &Value) -> Result<Value> {
         "done": job.is_done(),
         "status": status,
         "warnings": warnings,
+        "missing_inputs": missing_inputs(&job),
         "progress": job.progress(),
         "stages": stages_summary,
         "totals": {
@@ -39553,7 +41183,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{} → {rules: [{key, value, from_question, stage, auto_applied}], count, word_lists: {file, lists, added: {list: [word]}, unknown: [list], problems, missing: [list]}} (word_lists: the readers' word lists (wordrules.json) with the words this job adds through `words:<list>` project rules)")
             .noundo(),
         CommandSpec::new("job.report", "Job Report", cmd_report)
-            .params("{} → {job_id, goal, done, progress, stages, totals, rules_learned, audit_entries, inventory: the print inventory's coverage once the BIM build took it — {coverage: {marks, classified, classified_pct, object_marks, objects, objects_built, built_pct, unexplained}, by_trade, by_sheet, sheets_not_read} (bim.inventory lists the marks)}")
+            .params("{} → {job_id, goal, done, progress, stages, totals, warnings, missing_inputs: the inputs the documents call for and the job wasn't given — [{input (sprinkler shop drawings), trade, required_by (the code sheet's text or the specification section), deferred_submittal, offered (such files found in the project folder, not read unasked)}], rules_learned, audit_entries, inventory: the print inventory's coverage once the BIM build took it — {coverage: {marks, classified, classified_pct, object_marks, objects, objects_built, built_pct, unexplained}, by_trade, by_sheet, sheets_not_read} (bim.inventory lists the marks)}")
             .noundo(),
         CommandSpec::new("job.worklist", "Job Worklist", cmd_worklist)
             .params("{status?: \"pending\"|\"resolved\"|\"info\", stage?: name} → {items, total, pending, resolved}")
@@ -43128,6 +44758,58 @@ mod tests {
         assert_eq!(moved, 1);
         let at = |h: &str| census.placed.iter().find(|d| d.handle == h).map(|d| d.at);
         assert_eq!((at("A1"), at("B2")), (Some([10.0, 10.0]), Some([1010.0, 10.0])));
+    }
+
+    /// Q6700: the devices of an enlarged view on a sheet that names no level take the level its
+    /// view registered onto, or the level the sheet map gave a view that registered nowhere; a
+    /// smaller view's inside it (registered nowhere, no level), a device that has a level and one
+    /// of another sheet keep theirs.
+    #[test]
+    fn devices_of_an_enlarged_view_of_no_level_take_the_level_it_registered_onto() {
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let view = |detail: &str, registered: bool, reach: [f64; 4]| cadaddy_mepfix::printlinks::Enlarged {
+            sheet: "E-9".into(),
+            overall_sheet: "E-1".into(),
+            detail: detail.into(),
+            title: "ENLARGED CORE POWER PLAN".into(),
+            level: if registered { "1".into() } else { String::new() },
+            registered,
+            devices: 2,
+            fit: Some(cadaddy_mepfix::tagid::Sim { tx: 1000.0, ..cadaddy_mepfix::tagid::Sim::IDENTITY }),
+            reach: Some(reach),
+            inner: if registered { vec![[60.0, 60.0, 90.0, 90.0]] } else { Vec::new() },
+            ..Default::default()
+        };
+        // A view of another sheet that registered nowhere, its level its sheet's other views'.
+        let elsewhere = cadaddy_mepfix::printlinks::Enlarged {
+            sheet: "E-7".into(),
+            level: "1".into(),
+            reach: Some([0.0, 0.0, 50.0, 50.0]),
+            ..Default::default()
+        };
+        let links = cadaddy_mepfix::printlinks::SheetLinks {
+            enlarged: vec![view("1", true, [0.0, 0.0, 100.0, 100.0]), view("2", false, [60.0, 60.0, 90.0, 90.0]), elsewhere],
+            ..Default::default()
+        };
+        job.links = Some(super::super::printset::links_summary(&links));
+        let dev = |h: &str, sheet: &str, at: [f64; 2], level: &str| super::super::readers::ReadDevice {
+            tag: "A".into(),
+            at,
+            sheet: sheet.into(),
+            level: level.into(),
+            handle: h.into(),
+            ..Default::default()
+        };
+        let mut devices = vec![
+            dev("1", "E-9", [10.0, 10.0], ""),
+            dev("2", "E-9", [70.0, 70.0], ""),
+            dev("3", "E-9", [20.0, 20.0], "2"),
+            dev("4", "E-8", [10.0, 10.0], ""),
+            dev("5", "E-7", [10.0, 10.0], ""),
+        ];
+        assert_eq!(levels_from_enlarged(&job, &mut devices), 2);
+        let levels: Vec<&str> = devices.iter().map(|d| d.level.as_str()).collect();
+        assert_eq!(levels, ["1", "", "2", "", "1"]);
     }
 
     /// Q6615: an elevator pit plan's and a hoistway (shaft) plan's devices are marked for the
@@ -48239,6 +49921,123 @@ mod tests {
     }
 
     #[test]
+    fn a_keynoted_riser_stands_at_the_symbol_its_bubble_marks_and_reaches_the_floors_its_note_names() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let lo = s.doc().unwrap().handseed;
+        let t = |s: &mut crate::Session, at: [f64; 2], v: &str, h: f64| {
+            s.execute("text", &json!({"at": at, "text": v, "height": h})).unwrap();
+        };
+        let line = |s: &mut crate::Session, pts: &[[f64; 2]]| {
+            s.execute("pline", &json!({"points": pts})).unwrap();
+        };
+        // A circle drawn as a closed polygon of `n` sides (as a print's import makes it).
+        let round = |s: &mut crate::Session, c: [f64; 2], r: f64, n: usize| {
+            let pts: Vec<[f64; 2]> = (0..n)
+                .map(|k| {
+                    let a = std::f64::consts::TAU * k as f64 / n as f64;
+                    [c[0] + r * a.cos(), c[1] + r * a.sin()]
+                })
+                .collect();
+            s.execute("pline", &json!({"points": pts, "closed": true})).unwrap();
+        };
+        // The sheet's keynote list (its riser notes say where they go, not where they stand), a
+        // rule beside its lines (no leader of a label).
+        t(&mut s, [1500.0, 1300.0], "PLUMBING KEY NOTES", 15.0);
+        t(&mut s, [1500.0, 1280.0], "1.", 9.0);
+        t(&mut s, [1515.0, 1280.0], "2\" HOT WATER RISER UP TO THE 3RD FLOOR CEILING", 9.0);
+        t(&mut s, [1500.0, 1265.0], "2.", 9.0);
+        t(&mut s, [1515.0, 1265.0], "2\" HOT WATER RISER, UP FROM THE 1ST FLOOR", 9.0);
+        t(&mut s, [1500.0, 1250.0], "3.", 9.0);
+        t(&mut s, [1515.0, 1250.0], "PROVIDE AN ISOLATION VALVE AT EACH BRANCH.", 9.0);
+        line(&mut s, &[[1490.0, 1290.0], [1700.0, 1290.0]]);
+        // The first floor: bubble 1 by the main's label, whose leader points at the riser circle
+        // where the main ends; a fixture's small circle nearer the bubble, nothing pointing at it.
+        t(&mut s, [200.0, 300.0], "1", 9.0);
+        round(&mut s, [202.7, 304.5], 11.0, 33);
+        t(&mut s, [215.0, 301.0], "2\" HW", 9.0);
+        line(&mut s, &[[268.0, 304.0], [330.0, 280.0]]);
+        round(&mut s, [331.0, 271.0], 1.3, 8);
+        line(&mut s, &[[331.0, 272.3], [331.0, 290.0], [800.0, 290.0]]);
+        round(&mut s, [240.0, 280.0], 1.3, 8);
+        line(&mut s, &[[241.3, 280.0], [262.0, 280.0]]);
+        // The third floor: bubble 2, its label's leader to the main's corner; the riser circle
+        // where the main turns down to it, the nearest of the circles a pipe ends at.
+        t(&mut s, [200.0, 1000.0], "2", 9.0);
+        round(&mut s, [202.7, 1004.5], 11.0, 33);
+        t(&mut s, [215.0, 1012.0], "2\" HW", 9.0);
+        line(&mut s, &[[214.0, 1013.0], [250.0, 991.0]]);
+        round(&mut s, [230.0, 975.0], 1.3, 8);
+        line(&mut s, &[[230.0, 976.3], [230.0, 990.0], [600.0, 990.0]]);
+        round(&mut s, [370.0, 1004.0], 1.3, 8);
+        line(&mut s, &[[371.3, 1004.0], [390.0, 1004.0]]);
+        // A callout bubble numbered 1 (its sheet's number under it): no keynote's.
+        t(&mut s, [900.0, 300.0], "1", 9.0);
+        t(&mut s, [896.0, 288.0], "P-601", 9.0);
+        round(&mut s, [902.7, 300.0], 16.0, 33);
+        let hi = s.doc().unwrap().handseed;
+        let region = |level: &str, rect: [f64; 4]| SheetRegion {
+            number: "P-104".into(),
+            level: level.into(),
+            discipline: "P".into(),
+            kind: "plan".into(),
+            rect,
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        };
+        job.sheet_regions = vec![region("1", [0.0, 0.0, 1400.0, 690.0]), region("3", [0.0, 700.0, 1400.0, 1400.0])];
+        job.sheet_spans = vec![SheetSpan { sheet: "P-104".into(), lo, hi }];
+        let stacks = plumbing_stacks(s.doc().unwrap(), &job);
+        assert_eq!(stacks.len(), 2, "two risers, each at its symbol; the list's own lines no label's: {stacks:?}");
+        let first = stacks.iter().find(|st| st.level == "1").unwrap();
+        assert_eq!((first.leg.as_str(), first.at), ("HW", [331.0, 271.0]), "where the leader points, not the nearer circle: {first:?}");
+        assert!(first.tag.contains("UP TO THE 3RD FLOOR CEILING") && first.tag.ends_with("(2\")"), "{first:?}");
+        let third = stacks.iter().find(|st| st.level == "3").unwrap();
+        assert_eq!((third.leg.as_str(), third.at), ("HW", [230.0, 975.0]), "{third:?}");
+        assert!(third.tag.contains("UP FROM THE 1ST"), "{third:?}");
+        // As risers: up from the first floor's main to the third floor's ceiling, standing at the
+        // third floor plan's symbol there; the third floor's note is that riser, not another.
+        let mut sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "units_per_foot": 12.0,
+            "levels": [
+                {"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.5, "ceiling_ft": 8.5, "base": [0.0, 0.0]},
+                {"name": "Level 2", "elevation_ft": 10.5, "height_ft": 9.0, "ceiling_ft": 7.5, "base": [0.0, 350.0]},
+                {"name": "Level 3", "elevation_ft": 19.5, "height_ft": 9.0, "ceiling_ft": 7.5, "base": [0.0, 700.0]}
+            ],
+            "mep": {
+                "systems": [{"name": "HW", "kind": "pipe", "layer": "P-HW", "size_in": [1.0, 0.0], "bottom_ft": 9.0}],
+                "runs": [
+                    {"system": "HW", "level": "Level 1", "points": [[331.0, 271.0], [331.0, 290.0], [800.0, 290.0]], "size_in": [2.5, 0.0], "bottoms_ft": [9.0, 9.0]},
+                    {"system": "HW", "level": "Level 3", "points": [[226.0, 972.0], [226.0, 987.0], [600.0, 987.0]], "size_in": [2.5, 0.0], "bottoms_ft": [7.0, 7.0]},
+                    {"system": "HW", "level": "Level 3", "points": [[232.0, 978.0], [245.0, 978.0]], "size_in": [2.5, 0.0], "bottoms_ft": [7.0]}
+                ]
+            }
+        }))
+        .unwrap();
+        let placed: Vec<super::super::readers::ReadDevice> = stacks
+            .into_iter()
+            .map(|mut st| {
+                st.level = format!("Level {}", st.level);
+                st
+            })
+            .collect();
+        assert_eq!(stacks_as_risers(&mut sp, &placed), 1);
+        let risers: Vec<&cadaddy_walk3d::MepRun> = sp.mep.runs.iter().filter(|r| r.top_ft.is_some()).collect();
+        assert_eq!(risers.len(), 1, "{risers:?}");
+        let r = risers[0];
+        assert_eq!((r.level.as_str(), r.points.as_slice(), r.bottoms_ft.as_slice()), ("Level 1", &[[331.0, 271.0]][..], &[9.0][..]));
+        assert!(r.top_ft.is_some_and(|t| (t - 27.0).abs() < 1e-9), "to the third floor's ceiling (19.5 + 7.5): {r:?}");
+        assert!(r.height_source.contains("Level 3 ceiling"), "{r:?}");
+        // Placed 5 in off the third floor's main drawn into the symbol: at the main's end (not the
+        // nearer end of a scrap of pipe a foot long).
+        assert_eq!(r.storey_points.get("Level 3"), Some(&[226.0, 972.0]), "{r:?}");
+        assert!(sp.check().iter().all(|i| !i.path.starts_with("mep.runs")), "{:?}", sp.check());
+    }
+
+    #[test]
     fn the_typical_rooms_become_unit_types_with_their_views_and_each_rooms_hand() {
         let mut s = crate::Session::new();
         let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
@@ -48754,6 +50553,8 @@ mod tests {
             outline: None,
             level: level.into(),
             family: "water closet".into(),
+            drain: None,
+            drain_ends: None,
         };
         let devices = vec![dv("3", [0.0, 0.0]), dv("3", [50.0, 0.0]), dv("WC-1", [90.0, 0.0]), dv("3", [500.0, 0.0])];
         let fits = vec![
@@ -55612,5 +57413,280 @@ mod stage_cache_tests {
         assert!(classified, "the job read the set: {r:#}");
         assert!(!cadaddy_io::pdf_read::is_cached(&pdf), "the job's stages keep the parsed print file: {r:#}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A tub's waste arm, trap and vent at its drain end, never its middle (Q6757).
+#[cfg(test)]
+mod tub_drain_tests {
+    use super::*;
+    use crate::cmd::fixturefit::{self, Fit};
+    use crate::cmd::readers::ReadDevice;
+    use cadaddy_doc::{Circle, Common, Drawing, EntityKind, LwPolyline, Space};
+    use cadaddy_geom::{PolyVertex, Vec2, Vec3};
+    use cadaddy_mepfix::fixture_schedule::{FixtureSchedule, ScheduledFixture};
+    use cadaddy_walk3d::{BuildingSpec, MepRun};
+
+    /// The bath as its architectural plan draws it (inches): a 60 x 30 in tub along x, its back
+    /// against the wall at y 30, its drain drawn at its west end.
+    fn plan() -> Drawing {
+        let mut d = Drawing::default();
+        let common = || Common { layer: "A-FIXTURE".into(), ..Common::default() };
+        let v: Vec<PolyVertex> =
+            [[0.0, 0.0], [60.0, 0.0], [60.0, 30.0], [0.0, 30.0]].iter().map(|p| PolyVertex::new(Vec2::new(p[0], p[1]))).collect();
+        let _ = d.add(
+            &Space::Model,
+            common(),
+            EntityKind::LwPolyline(LwPolyline { vertices: v, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false }),
+        );
+        let _ = d.add(&Space::Model, common(), EntityKind::Circle(Circle { center: Vec3::new(5.0, 15.0, 0.0), radius: 0.9 }));
+        d
+    }
+
+    fn run(system: &str, points: Vec<[f64; 2]>, top: Option<f64>) -> MepRun {
+        serde_json::from_value(json!({
+            "system": system, "level": "Level 2", "points": points, "size_in": [3.0, 0.0],
+            "bottoms_ft": vec![-1.0; points.len().saturating_sub(1).max(1)], "top_ft": top,
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn schedule() -> FixtureSchedule {
+        FixtureSchedule {
+            rows: vec![ScheduledFixture { tag: "P-3".into(), fixture: "TUB SHOWER".into(), ..ScheduledFixture::default() }],
+            ..FixtureSchedule::default()
+        }
+    }
+
+    /// The tub read off the plumbing plan (its tag set beside it), fitted onto the drawn tub; the
+    /// spec holding its tag and `drains` (its floor's drainage); its drain end settled.
+    fn bath(drains: Vec<MepRun>) -> (BuildingSpec, Vec<ReadDevice>, Vec<Fit>) {
+        let d = plan();
+        let mut devices = vec![ReadDevice {
+            tag: "P-3".into(),
+            at: [30.0, 45.0],
+            kind: "plumbing fixture".into(),
+            level: "Level 2".into(),
+            handle: "7A".into(),
+            ..ReadDevice::default()
+        }];
+        let names: BTreeMap<String, String> = [("P-3".to_string(), "TUB SHOWER".to_string())].into();
+        let rep = fixturefit::fit_fixtures(&d, &[(0, u64::MAX, "A-201".into())], &names, &mut devices, 12.0, fixturefit::rules());
+        assert_eq!(devices[0].at, [30.0, 15.0], "the tub is built on its drawn outline, its point its middle");
+        let mut sp = BuildingSpec { units_per_foot: 12.0, ..BuildingSpec::default() };
+        let mut t = cadaddy_walk3d::tags::ElementTag {
+            id: "device:Level 2:2.5,1.25".into(),
+            kind: "plumbing_fixture".into(),
+            level: "Level 2".into(),
+            at_ft: [30.0 / 12.0, 15.0 / 12.0],
+            ..Default::default()
+        };
+        t.set("type", "P-3", "plan");
+        sp.tags.push(t);
+        sp.mep.runs = drains;
+        let mut fits = rep.fits;
+        fixturefit::settle_drain_ends(
+            &mut fits,
+            &sp.mep.runs,
+            &super::super::plumbing::drainage_systems(),
+            &|a, b| storey_key(a) == storey_key(b),
+            12.0,
+            fixturefit::rules(),
+        );
+        (sp, devices, fits)
+    }
+
+    /// The waste arms laid in (inferred, system SAN): each one's end nearest `p`, and its length.
+    fn arms(sp: &BuildingSpec, before: usize, p: [f64; 2]) -> Vec<(f64, f64)> {
+        sp.mep
+            .runs
+            .iter()
+            .skip(before)
+            .filter(|r| r.system == "SAN")
+            .map(|r| {
+                let near = r.points.iter().map(|q| (q[0] - p[0]).hypot(q[1] - p[1])).fold(f64::INFINITY, f64::min);
+                let len = r.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>();
+                (near, len)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tubs_waste_arm_runs_from_the_stack_behind_its_drain_end_to_its_drain() {
+        // The waste stack (and its vent) in the end wall behind the tub's west end.
+        let drains = || vec![run("SAN", vec![[-3.0, 15.0]], Some(9.0)), run("V", vec![[-3.0, 15.0]], Some(9.0))];
+        let sch = schedule();
+        // As it was: the stack is within the connect reach of the tub's middle, so nothing is
+        // laid: the tub has no arm and no trap.
+        let (mut sp, devices, _) = bath(drains());
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+        let n0 = sp.mep.runs.len();
+        let _ = fill_in_rest(&mut job, &mut sp, &devices, &[], Some(&sch), &[]);
+        assert!(arms(&sp, n0, [5.0, 15.0]).is_empty(), "the tub's arm was left out: {:?}", &sp.mep.runs[n0..]);
+        // Now: its drain is where the plan draws it, and its arm runs there from the stack.
+        let (mut sp, devices, fits) = bath(drains());
+        let dr = fixturefit::drain_at(&fits, "Level 2", [30.0, 15.0], 0.12, &|a, b| a == b).expect("its drain");
+        assert_eq!((dr.at, dr.provenance), ([5.0, 15.0], "drawn"));
+        let n0 = sp.mep.runs.len();
+        let _ = fill_in_rest(&mut job, &mut sp, &devices, &fits, Some(&sch), &[]);
+        let laid = arms(&sp, n0, [5.0, 15.0]);
+        assert_eq!(laid.len(), 1, "one arm: {:?}", &sp.mep.runs[n0..]);
+        let (end, len) = laid[0];
+        assert!(end <= 3.0, "the arm ends at the tub's drain end: {end:.1} in off");
+        assert!(len <= 12.0, "a few inches from the stack: {len:.1} in");
+        let arm = &sp.mep.runs[n0];
+        assert!(arm.made == cadaddy_walk3d::Made::Inferred && arm.basis.contains("SAN branch to fixture P-3"), "{arm:?}");
+        assert_eq!(arm.size_in[0], 1.5, "the tub's trap size, not the stack's: {arm:?}");
+    }
+
+    #[test]
+    fn a_tubs_arm_from_a_drain_line_out_of_reach_ends_at_its_drain_end_not_its_middle() {
+        // The floor's drain line runs along the corridor, 20 ft from the tub.
+        let drains = || vec![run("SAN", vec![[-120.0, -240.0], [600.0, -240.0]], None)];
+        let sch = schedule();
+        let none: BTreeMap<String, (String, String)> = BTreeMap::new();
+        // As it was: the arm to the tub's middle, 30 in along it (25 in from its drain).
+        let (mut sp, devices, _) = bath(drains());
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+        let n0 = sp.mep.runs.len();
+        let _ = infer_missing_water(&mut job, &mut sp, &[], &none, &devices, &[], Some(&sch), &[]);
+        let before = arms(&sp, n0, [30.0, 15.0]);
+        assert!(!before.is_empty() && before.iter().all(|(end, _)| *end <= 0.5), "the arm went to its middle: {before:?}");
+        // Now: to its drain end.
+        let (mut sp, devices, fits) = bath(drains());
+        let n0 = sp.mep.runs.len();
+        let _ = infer_missing_water(&mut job, &mut sp, &[], &none, &devices, &fits, Some(&sch), &[]);
+        let after = arms(&sp, n0, [5.0, 15.0]);
+        assert!(!after.is_empty() && after.iter().all(|(end, _)| *end <= 3.0), "every tub arm ends at its drain end: {after:?}");
+        // The fill-in leaves it no second waste arm.
+        let n1 = sp.mep.runs.len();
+        let _ = fill_in_rest(&mut job, &mut sp, &devices, &fits, Some(&sch), &[]);
+        assert!(arms(&sp, n1, [5.0, 15.0]).is_empty(), "{:?}", &sp.mep.runs[n1..]);
+        // Its trap's leg stands at its drain, and its water's (its valve on the drain end's wall)
+        // there too: none at its middle.
+        let n2 = sp.mep.runs.len();
+        let _ = fixture_legs_step(&mut job, None, &mut sp, &devices, &fits, Some(&sch), &[]);
+        let legs: Vec<&MepRun> = sp.mep.runs.iter().skip(n2).filter(|r| r.top_ft.is_some()).collect();
+        let at = |r: &MepRun, p: [f64; 2]| r.points.first().is_some_and(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= 1.0);
+        assert!(legs.iter().any(|r| r.system == "SAN" && at(r, [5.0, 15.0])), "the waste leg at the drain: {legs:?}");
+        assert!(!legs.iter().any(|r| at(r, [30.0, 15.0])), "no leg at the tub's middle: {legs:?}");
+    }
+}
+
+#[cfg(test)]
+mod wet_wall_leg_tests {
+    use super::*;
+    use crate::cmd::readers::ReadDevice;
+    use cadaddy_doc::{Drawing, Entity, EntityKind, Line};
+    use cadaddy_geom::Vec3;
+    use cadaddy_mepfix::fixture_schedule::{FixtureSchedule, ScheduledFixture};
+    use cadaddy_walk3d::MepRun;
+
+    /// One room (inches) walled by 2x4 partitions (4.5 in with their board) drawn as line pairs on
+    /// the wall layer: inside 0..200 x 0..150. A lavatory (20 in deep) against the south wall,
+    /// cold and hot water and the vent over the ceiling 5 ft into the room, the waste main under
+    /// the floor.
+    fn lavatory_room() -> (crate::Session, cadaddy_walk3d::BuildingSpec, Vec<ReadDevice>, FixtureSchedule) {
+        let mut d = Drawing::default();
+        let mut rect = |(x0, y0): (f64, f64), (x1, y1): (f64, f64)| {
+            for (a, b) in [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))] {
+                let h = cadaddy_doc::Handle(d.handseed.max(0x100));
+                d.handseed = h.0 + 1;
+                let mut e = Entity::new(h, EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) }));
+                e.common.layer = "A-WALL".into();
+                d.model.push(e);
+            }
+        };
+        rect((-4.5, -4.5), (204.5, 154.5));
+        rect((0.0, 0.0), (200.0, 150.0));
+        let mut s = crate::Session::empty();
+        s.open_drawing(d, "Sample Floor Plan", None);
+        let spec = json!({
+            "version": 1, "units_per_foot": 12,
+            "levels": [{"name": "Level 2", "elevation_ft": 10, "height_ft": 10, "region": [-300, -300, 600, 600]}],
+            "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "P-1"}],
+            "wall_types": [{"name": "P-1", "thickness_in": 4.5}],
+        });
+        s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap_or_else(|e| panic!("{e}"));
+        let (mut sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+        for name in ["CW", "HW", "SAN", "V"] {
+            sp.mep.systems.push(
+                serde_json::from_value(json!({"name": name, "kind": "pipe", "layer": name, "size_in": [1.0, 0.0], "bottom_ft": 0.0}))
+                    .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        for (system, y, size, bottom) in [("CW", 60.0, 1.0, 9.3), ("HW", 66.0, 0.75, 9.3), ("V", 54.0, 2.0, 9.2), ("SAN", 40.0, 3.0, -0.8)] {
+            sp.mep.runs.push(
+                serde_json::from_value::<MepRun>(json!({
+                    "system": system, "level": "Level 2", "points": [[10.0, y], [190.0, y]], "size_in": [size, 0.0], "bottoms_ft": [bottom],
+                }))
+                .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        let devices = vec![ReadDevice {
+            tag: "L-1".into(),
+            at: [60.0, 10.0],
+            kind: "plumbing fixture".into(),
+            level: "Level 2".into(),
+            handle: "7B".into(),
+            ..ReadDevice::default()
+        }];
+        let sch = FixtureSchedule {
+            rows: vec![ScheduledFixture { tag: "L-1".into(), fixture: "LAVATORY".into(), ..ScheduledFixture::default() }],
+            ..FixtureSchedule::default()
+        };
+        (s, sp, devices, sch)
+    }
+
+    #[test]
+    fn a_lavatorys_legs_stand_in_the_partition_its_plan_draws_not_at_its_middle() {
+        let (s, mut sp, devices, sch) = lavatory_room();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+        let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
+        let n0 = sp.mep.runs.len();
+        let out = fixture_legs_step(&mut job, Some(d), &mut sp, &devices, &[], Some(&sch), &[]);
+        let legs: Vec<&MepRun> = sp.mep.runs.iter().skip(n0).filter(|r| r.top_ft.is_some() && r.points.len() == 1).collect();
+        assert_eq!(legs.len(), 4, "{out} {legs:?}");
+        // CHECK: every vertical leg stands in the south partition (its middle line at y -2.25),
+        // none at the lavatory's middle 10 in into the room.
+        for r in &legs {
+            let p = r.points[0];
+            assert!((-4.5..=0.0).contains(&p[1]) && (55.0..=65.0).contains(&p[0]), "{} leg at {p:?}, not in the wall: {out}", r.system);
+        }
+        assert_eq!(out["in_wall"], 4, "{out}");
+        assert_eq!(out["free_standing"], 0, "{out}");
+        // The finding says where they stand and why.
+        let findings: Vec<&str> = job.findings.iter().map(|f| f.why.as_str()).collect();
+        assert!(findings.iter().any(|f| f.contains("in the wall behind their fixture") && f.contains("stud cavity")), "{findings:?}");
+    }
+
+    #[test]
+    fn a_pipe_the_build_inferred_passes_no_panels_dedicated_space() {
+        let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+        for (name, kind) in [("CW", "pipe"), ("SA", "duct")] {
+            sp.mep.systems.push(
+                serde_json::from_value(json!({"name": name, "kind": kind, "layer": name, "size_in": [1.0, 0.0], "bottom_ft": 0.0}))
+                    .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        let run = |system: &str, points: Vec<[f64; 2]>, top: Option<f64>| -> MepRun {
+            serde_json::from_value(
+                json!({"system": system, "level": "Level 2", "points": points, "size_in": [1.0, 0.0], "bottoms_ft": [1.75], "top_ft": top}),
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        // A drawn cold water line, a fixture's inferred leg, an inferred duct.
+        sp.mep.runs.push(run("CW", vec![[0.0, 0.0], [120.0, 0.0]], None));
+        let mut leg = run("CW", vec![[24.0, 0.0]], Some(9.0));
+        leg.height_source = format!("{} L-1 CW from its rough-in 21 in to its run)", super::super::plumbing::LEG_SOURCE);
+        super::super::provenance::set_run(&mut leg, cadaddy_walk3d::Made::Inferred, "trade practice");
+        sp.mep.runs.push(leg);
+        let mut duct = run("SA", vec![[0.0, 24.0], [120.0, 24.0]], None);
+        super::super::provenance::set_run(&mut duct, cadaddy_walk3d::Made::Inferred, "trade practice");
+        sp.mep.runs.push(duct);
+        let low = dedicated_space_runs(&sp, 12.0);
+        let paths: Vec<usize> = low.get("level 2").into_iter().flatten().map(|(_, p)| p.len()).collect();
+        // The drawn pipe and the duct count; the inferred leg moves for a panel, never the panel.
+        assert_eq!(paths, [2, 2], "{low:?}");
     }
 }

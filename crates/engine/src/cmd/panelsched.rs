@@ -1364,15 +1364,34 @@ fn rows_below<'a>(flat: &[&'a TextItem], head_bottom: f64, x0: f64, x1: f64, row
     (lines, last_y, step)
 }
 
-/// Each side's rows made circuits. A breaker of several poles spans as many rows, its number on
-/// the first or the middle one; its load is each pole's row's (a row of its own with no
-/// description is one of its poles).
+/// Each side's rows made circuits. A breaker of several poles spans as many rows, its text on
+/// the first, the middle or the last one; its load is each pole's row's (a row of its own with no
+/// description is one of its poles), and its number its first pole's: the lowest number its rows
+/// print (`1,3,5` is circuit 1 whichever row carries its text). A line with nothing in the
+/// table's cells (a revision mark or a note's text between two rows) is no pole: the pole is the
+/// numbered row past it.
 fn circuits_of(side_rows: &[Vec<Cells>], sheet: &str) -> Vec<PanelCircuit> {
     let mut circuits: Vec<PanelCircuit> = Vec::new();
     let load = |c: &Cells| c.load.parse::<f64>().ok().filter(|v| v.is_finite());
     for rows in side_rows {
         let rows = &breaker_lines_joined(rows);
         let starts = |c: &Cells| number(&c.number).is_some() && !(c.description.is_empty() && c.amps.is_empty());
+        let blank = |c: &Cells| {
+            c.number.is_empty() && c.description.is_empty() && c.amps.is_empty() && c.poles.is_empty() && c.wire.is_empty() && c.load.is_empty()
+        };
+        // The pole row at or past `j` going one way: blank lines passed over when a numbered
+        // row stands past them.
+        let pole_at = |mut j: usize, up: bool| -> Option<usize> {
+            let mut passed = false;
+            loop {
+                let r = rows.get(j)?;
+                if !blank(r) {
+                    return (!passed || number(&r.number).is_some()).then_some(j);
+                }
+                passed = true;
+                j = if up { j.checked_sub(1)? } else { j + 1 };
+            }
+        };
         let mut taken = vec![false; rows.len()];
         for (i, c) in rows.iter().enumerate() {
             let Some(n) = number(&c.number).filter(|_| starts(c)) else { continue };
@@ -1381,16 +1400,21 @@ fn circuits_of(side_rows: &[Vec<Cells>], sheet: &str) -> Vec<PanelCircuit> {
             let mut mine = vec![i];
             let mut j = i;
             while mine.len() < poles as usize && j > 0 {
-                j -= 1;
-                if rows.get(j).is_none_or(starts) || taken.get(j).copied().unwrap_or(true) {
+                let Some(k) = pole_at(j - 1, true) else { break };
+                if rows.get(k).is_none_or(starts) || taken.get(k).copied().unwrap_or(true) {
                     break;
                 }
-                mine.push(j);
+                mine.push(k);
+                j = k;
             }
             let mut j = i + 1;
-            while mine.len() < poles as usize && rows.get(j).is_some_and(|r| !starts(r)) {
-                mine.push(j);
-                j += 1;
+            while mine.len() < poles as usize {
+                let Some(k) = pole_at(j, false) else { break };
+                if rows.get(k).is_none_or(starts) {
+                    break;
+                }
+                mine.push(k);
+                j = k + 1;
             }
             for k in &mine {
                 if let Some(t) = taken.get_mut(*k) {
@@ -1398,9 +1422,15 @@ fn circuits_of(side_rows: &[Vec<Cells>], sheet: &str) -> Vec<PanelCircuit> {
                 }
             }
             let loads: Vec<f64> = mine.iter().filter_map(|k| rows.get(*k)).filter_map(load).collect();
+            let first = mine
+                .iter()
+                .filter_map(|k| rows.get(*k))
+                .filter_map(|r| number(&r.number).and_then(|v| v.parse::<u32>().ok()))
+                .min()
+                .map_or_else(|| n.to_string(), |f| f.to_string());
             circuits.push(PanelCircuit {
                 design_breaker: String::new(),
-                number: n.to_string(),
+                number: first,
                 description: c.description.join(" "),
                 room: String::new(),
                 breaker: c.amps.clone(),
@@ -2036,6 +2066,78 @@ mod tests {
         assert_eq!(protection(c("5"), &g.legend), (false, true));
         // The totals and the legend aren't circuits.
         assert!(g.circuits.iter().all(|c| !c.description.contains("TOTAL") && !c.description.contains("GROUND")), "{:#?}", g.circuits);
+    }
+
+    /// A two-sided schedule numbered by poles: a three-pole breaker printed on its middle row
+    /// (1, 3, 5) and one more (9, 11, 13), two-pole loads printed on both their rows (2, 4 and
+    /// 8, 10), and a revision mark in a larger hand between two rows beside the circuit numbers.
+    fn multipole_rows() -> Vec<TextItem> {
+        let mut v = vec![t(244.0, 418.0, "PANEL LP2", 10.0)];
+        for (x, s) in [(15.0, "CKT"), (37.0, "CIRCUIT"), (193.0, "BREAKER"), (247.0, "WIRE"), (284.0, "LOAD")] {
+            v.push(t(x, 400.0, s, 6.3));
+        }
+        for (x, s) in [(465.0, "LOAD"), (504.0, "WIRE"), (530.0, "BREAKER"), (579.0, "CIRCUIT"), (739.0, "CKT")] {
+            v.push(t(x, 400.0, s, 6.3));
+        }
+        for (x, s) in [(20.0, "#"), (37.0, "DESCRIPTION"), (198.0, "AMPS"), (229.0, "P"), (248.0, "SIZE"), (287.0, "(VA)")] {
+            v.push(t(x, 389.0, s, 6.3));
+        }
+        for (x, s) in [(468.0, "(VA)"), (505.0, "SIZE"), (534.0, "P"), (552.0, "AMPS"), (579.0, "DESCRIPTION"), (744.0, "#")] {
+            v.push(t(x, 389.0, s, 6.3));
+        }
+        // Per row: left (number, description, amps, poles, load), right (the same).
+        type Side<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
+        let rows: [(Side, Side); 7] = [
+            (("1", "", "", "", "1,200"), ("2", "CHARGER STATION", "40", "2", "5,000")),
+            (("3", "AIR HANDLER", "30", "3", "1,200"), ("4", "", "", "", "5,000")),
+            (("5", "", "", "", "1,200"), ("6", "SPARE", "20", "1", "0")),
+            (("7", "LIGHTING", "20", "1", "500"), ("8", "CHARGER STATION", "40", "2", "5,000")),
+            (("9", "", "", "", "900"), ("10", "", "", "", "5,000")),
+            (("11", "CIRCULATING PUMP", "20", "3", "900"), ("12", "SPACE ONLY", "", "", "0")),
+            (("13", "", "", "", "900"), ("14", "SPACE ONLY", "", "", "0")),
+        ];
+        for (i, ((ln, ld, la, lp, ll), (rn, rd, ra, rp, rl))) in rows.iter().enumerate() {
+            let y = 377.0 - 10.0 * i as f64;
+            v.push(t(20.0, y, ln, 6.3));
+            v.push(t(742.0, y, rn, 6.3));
+            for (x, s) in [(37.0, ld), (203.0, la), (229.0, lp), (284.0, ll), (465.0, rl), (534.0, rp), (552.0, ra), (579.0, rd)] {
+                if !s.is_empty() {
+                    v.push(t(x, y, s, 7.1));
+                }
+            }
+            if !ld.is_empty() && !la.is_empty() {
+                v.push(t(251.0, y, "12", 7.1));
+            }
+            if !rd.is_empty() && !ra.is_empty() {
+                v.push(t(509.0, y, "8", 7.1));
+            }
+        }
+        // A revision mark beside the right side's numbers, between rows 6 and 8.
+        v.push(t(768.0, 351.5, "1", 9.0));
+        v.push(t(157.0, 300.0, "PER PHASE SUB-TOTALS", 7.1));
+        v
+    }
+
+    #[test]
+    fn a_multi_pole_breaker_is_its_first_pole_and_carries_all_its_rows_loads() {
+        let s = read(&multipole_rows(), "E-9");
+        let p = s.iter().find(|p| p.panel == "LP2").unwrap_or_else(|| panic!("{s:#?}"));
+        let got: Vec<(&str, &str, u32, Option<f64>)> =
+            p.circuits.iter().map(|c| (c.number.as_str(), c.description.as_str(), c.poles, c.load_va)).collect();
+        assert_eq!(
+            got,
+            [
+                ("1", "AIR HANDLER", 3, Some(3600.0)),
+                ("2", "CHARGER STATION", 2, Some(10000.0)),
+                ("6", "SPARE", 1, Some(0.0)),
+                ("7", "LIGHTING", 1, Some(500.0)),
+                ("8", "CHARGER STATION", 2, Some(10000.0)),
+                ("9", "CIRCULATING PUMP", 3, Some(2700.0)),
+                ("12", "SPACE ONLY", 1, Some(0.0)),
+                ("14", "SPACE ONLY", 1, Some(0.0)),
+            ],
+            "{p:#?}"
+        );
     }
 
     /// The same schedule as the PDF importer gives it (inches; a text's height its capitals').

@@ -43,6 +43,9 @@ pub(crate) struct Seg {
     pub outline_width: f64,
     /// A wall's face drawn unit by unit, joined into one ([`join_unit_runs`]): masonry.
     pub unit_run: bool,
+    /// The pen it is drawn with, hundredths of a millimetre (0: not known). A wall's outline is
+    /// drawn heavy and the layers inside it thin (Q6764).
+    pub weight: u16,
 }
 
 /// The mean width of a closed outline: twice its area over its perimeter (a `w × l` rectangle
@@ -56,17 +59,42 @@ pub(crate) fn outline_width(pts: &[Vec2]) -> f64 {
     if perimeter.is_finite() && perimeter > 1e-12 && area.is_finite() { 2.0 * area / perimeter } else { f64::INFINITY }
 }
 
-/// The straight segments of the space's lines and polylines.
+/// The straight segments of the space's lines and polylines, each with its own pen (a weight
+/// set on the object; 0 for its layer's).
 pub(crate) fn segments(ents: &[&std::sync::Arc<Entity>]) -> Vec<Seg> {
+    segments_weighed(ents, &|e| match e.common.lineweight {
+        cadaddy_doc::Lineweight::Mm100(v) => v,
+        _ => 0,
+    })
+}
+
+/// [`segments`] with the pens of `d`: an object's own weight, else its layer's, else the default
+/// pen (a print's wall outlines heavy, the layer lines inside them thin: Q6764).
+pub(crate) fn segments_in(d: &Drawing, ents: &[&std::sync::Arc<Entity>]) -> Vec<Seg> {
+    segments_weighed(ents, &|e| match crate::cmd::pdfplans::weight(d, e) {
+        0 => DEFAULT_PEN,
+        w => w,
+    })
+}
+
+/// The default pen, hundredths of a millimetre (a line given none: AutoCAD's `LWDEFAULT`).
+const DEFAULT_PEN: u16 = 25;
+
+fn segments_weighed(ents: &[&std::sync::Arc<Entity>], weigh: &dyn Fn(&Entity) -> u16) -> Vec<Seg> {
     let mut out = Vec::new();
     for e in ents {
         if out.len() >= MAX_SEGS {
             break;
         }
         match &e.kind {
-            EntityKind::Line(l) => {
-                out.push(Seg { a: l.a.xy(), b: l.b.xy(), layer: e.common.layer.to_string(), outline_width: f64::INFINITY, unit_run: false })
-            }
+            EntityKind::Line(l) => out.push(Seg {
+                a: l.a.xy(),
+                b: l.b.xy(),
+                layer: e.common.layer.to_string(),
+                outline_width: f64::INFINITY,
+                unit_run: false,
+                weight: weigh(e),
+            }),
             EntityKind::LwPolyline(p) => {
                 // A closed outline (flagged closed, or ending where it starts): how wide it is.
                 let pts: Vec<Vec2> = p.vertices.iter().map(|v| v.p).collect();
@@ -79,7 +107,7 @@ pub(crate) fn segments(ents: &[&std::sync::Arc<Entity>]) -> Vec<Seg> {
                 };
                 for sg in (Polyline { vertices: p.vertices.clone(), closed: p.closed }).segments() {
                     if let Segment::Line(l) = sg {
-                        out.push(Seg { a: l.a, b: l.b, layer: e.common.layer.to_string(), outline_width: width, unit_run: false });
+                        out.push(Seg { a: l.a, b: l.b, layer: e.common.layer.to_string(), outline_width: width, unit_run: false, weight: weigh(e) });
                     }
                 }
             }
@@ -114,6 +142,18 @@ pub(crate) struct Pair {
     pub confidence: f64,
     /// The two faces (indices into the segments).
     pub faces: [usize; 2],
+    /// The pens of its faces (hundredths of a millimetre, 0: not known): the face on the left of
+    /// `c0`→`c1` first, then the one on its right.
+    pub weights: [u16; 2],
+}
+
+impl Pair {
+    /// How heavy its lighter face is, then its heavier one: of two readings of one wall, the
+    /// heavier is its outline (Q6764: thin lines inside are its layers).
+    pub(crate) fn heaviness(&self) -> (u16, u16) {
+        let [a, b] = self.weights;
+        (a.min(b), a.max(b))
+    }
 }
 
 /// Direction buckets: half a degree each over 180°.
@@ -205,7 +245,11 @@ pub(crate) fn pairs_and_squat(segs: &[Seg], lim: &Limits, squat_min: Option<f64>
                     + 0.25 * (p.length / shorter).min(1.0)
                     + 0.15 * f64::from(u8::from(s1.layer == s2.layer)))
                 .min(1.0);
-                let pair = Pair { layer: s1.layer.clone(), c0: p.c0, c1: p.c1, thickness: p.gap, length: p.length, confidence, faces: [i, j] };
+                // Which face is on the left of the centreline as it runs.
+                let left = (p.c1 - p.c0).perp().dot(s1.a.mid(s1.b) - p.c0) >= 0.0;
+                let weights = if left { [s1.weight, s2.weight] } else { [s2.weight, s1.weight] };
+                let pair =
+                    Pair { layer: s1.layer.clone(), c0: p.c0, c1: p.c1, thickness: p.gap, length: p.length, confidence, faces: [i, j], weights };
                 if !full {
                     squat.push(pair);
                     continue;
@@ -4253,7 +4297,7 @@ mod tests {
     use super::*;
 
     fn seg(a: (f64, f64), b: (f64, f64), w: f64) -> Seg {
-        Seg { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1), layer: "A-WALL".into(), outline_width: w, unit_run: false }
+        Seg { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1), layer: "A-WALL".into(), outline_width: w, unit_run: false, weight: 0 }
     }
 
     fn rect_sides(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Seg> {

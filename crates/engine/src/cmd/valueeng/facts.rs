@@ -111,7 +111,7 @@ pub(crate) fn construction(texts: &[String], rules: &Rules) -> Option<Fact<Strin
 }
 
 /// Whether the building is sprinklered, and the standard when named.
-fn sprinklers(texts: &[String], rules: &Rules) -> (Option<Fact<bool>>, Option<String>) {
+pub(crate) fn sprinklers(texts: &[String], rules: &Rules) -> (Option<Fact<bool>>, Option<String>) {
     let cs = &rules.code_sheet;
     let mut found: Option<Fact<bool>> = None;
     let mut standard: Option<String> = None;

@@ -730,8 +730,16 @@ mod tests {
             length: 180.0,
             confidence: 1.0,
             faces: [0, 1],
+            weights: [0, 0],
         };
-        let seg = |x: f64| Seg { a: Vec2::new(x, 0.0), b: Vec2::new(x, 180.0), layer: "W".into(), outline_width: f64::INFINITY, unit_run: false };
+        let seg = |x: f64| Seg {
+            a: Vec2::new(x, 0.0),
+            b: Vec2::new(x, 180.0),
+            layer: "W".into(),
+            outline_width: f64::INFINITY,
+            unit_run: false,
+            weight: 0,
+        };
         let (p100, p200) = (pair(100.0), pair(200.0));
         let found = [&p100, &p200];
         // Three numbers in a row, a partition between each two.

@@ -7275,6 +7275,8 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
             "ganged_devices": cut.atoms["gangedDevices"], "ends_at_equipment": cut.atoms["endsAtEquipment"], "open_ends": cut.atoms["openEnds"]},
         // What the boxes did to clear each other, and the rated-wall remedy used (Q6488).
         "box_clearance": cut.atoms["boxClearance"],
+        // The raceways' supports beyond straps, and what each trapeze's rods hang from (Q6747).
+        "supports": cut.atoms["supports"],
         "feeders": feeders.json(),
         "equipment_connections": equipment_connections,
         // The raceway by where it runs and each equipment's whip (Q6748).
@@ -7371,13 +7373,17 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
     let before: BTreeSet<Handle> = d.model.handles().into_iter().collect();
     let atoms = super::mepatoms::build::build_named(d, &shifted, &names);
     let made: Vec<Handle> = d.model.handles().into_iter().filter(|h| !before.contains(h)).collect();
-    for h in made {
+    for &h in &made {
         let level = d.model.get(h).and_then(|e| super::bspec::made_level(e)).unwrap_or_default();
         let o = off_of(&level);
         if o.len() > 1e-9 {
             let _ = d.modify_entity(h, |e| e.common.xdata = super::bspec::with_stacked(&e.common.xdata, o).into());
         }
     }
+    // The firestops at the crossings of the pieces cut again, none left on the pieces that went
+    // (Q6781).
+    let gone: Vec<Handle> = old.iter().chain(&feeder_whole).copied().collect();
+    super::tradeatoms::firestops_follow_changed(d, &gone, &made, super::tradeatoms::FirestopLook::Whole);
     // The breakers again: the runs they feed were cut again (Q6166).
     super::breakers::build(d, sp);
     let mut report = report.clone();

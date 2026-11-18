@@ -1070,6 +1070,13 @@ pub struct TrussDesign {
     /// Its overall height, inches, when the design gives it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height_in: Option<f64>,
+    /// The bearing width it needs at its supports, inches (`REQ'D BEARING 4.5"`), when the
+    /// design gives it: a girder's stud pack under it is at least this wide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearing_in: Option<f64>,
+    /// Its largest reaction at a support, pounds, when the design gives it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reaction_lb: Option<f64>,
     /// The page it was read from.
     pub page: u32,
 }

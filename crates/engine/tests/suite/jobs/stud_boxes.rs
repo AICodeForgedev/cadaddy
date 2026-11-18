@@ -200,8 +200,9 @@ fn the_stud_layout_stands_its_studs_beside_the_boxes_in_the_wall() {
 #[test]
 fn a_box_drawn_in_a_doors_jamb_studs_moves_off_them_into_the_bay() {
     // A switch drawn 3" past the door's opening (48" AFF, on the partition's east face): its box
-    // would stand in the door's king stud (the jack beside the opening under the header, the king
-    // beyond it: 137 1/2" to 139").
+    // would stand in the door's king stud (the jack beside the rough opening under the header,
+    // the king beyond it: 138 3/8" to 139 7/8"; the rough opening is the door's hollow metal
+    // frame's, 1 1/8" past the door each side, Q6741).
     let tags = vec![device(1, "switch", (240.0 + HALF + 0.25) / 12.0, 139.0 / 12.0, 48)];
     let (mut s, built) = building_with(tags, true);
     let boxes: Vec<(Bx, _)> = atoms(&s, "box", "L1").into_iter().filter(|((lo, hi), _)| lo[0] > 230.0 && hi[0] < 250.0).collect();
@@ -211,8 +212,8 @@ fn a_box_drawn_in_a_doors_jamb_studs_moves_off_them_into_the_bay() {
     let inside: Vec<Bx> = studs.iter().filter(|(st, _)| overlap(&b, st).is_some()).map(|(st, _)| *st).collect();
     assert!(inside.is_empty(), "the box {b:?} stands in studs: {inside:?}");
     // Moved off the jambs, away from the door, with the design spot and the reason kept.
-    assert!(b.0[1] >= 139.0 - 0.05, "north of the king stud: {b:?}");
-    assert!(b.0[1] <= 139.0 + 0.5, "just clear of it: {b:?}");
+    assert!(b.0[1] >= 139.875 - 0.05, "north of the king stud: {b:?}");
+    assert!(b.0[1] <= 139.875 + 0.5, "just clear of it: {b:?}");
     let d = s.doc().unwrap();
     let ps = cadaddy_engine::doc::props::read(&d.entity(h).unwrap().common.xdata);
     let corr = ps.get("correction:location").map(cadaddy_engine::doc::props::Prop::text).unwrap_or_default();
