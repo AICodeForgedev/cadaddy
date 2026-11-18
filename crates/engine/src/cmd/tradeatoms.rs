@@ -73,11 +73,11 @@ mod walls;
 
 pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
 pub(crate) use docs::Fact;
-pub(crate) use wallpacks::{sheet_facts as wall_pack_facts, store as store_wall_packs};
 pub(crate) use firestopfollow::{
     Look as FirestopLook, after_command as firestops_after_command, after_step as firestops_after_step, follow_changed as firestops_follow_changed,
     seen_after_command as firestops_seen_after_command, steps_reset as firestops_steps_reset,
 };
+pub(crate) use wallpacks::{sheet_facts as wall_pack_facts, store as store_wall_packs};
 pub(crate) use walls::{jambs_of, off_jambs, studs_of};
 
 /// The rules data.
