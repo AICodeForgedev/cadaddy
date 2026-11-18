@@ -32,6 +32,18 @@
     "offset_reach_ft": 40.0,
     "offset_basis": "riser practice (fix-stack-offset-ignored): a stack exists on a floor only where that floor's plan draws one; where a floor whose plan draws a stack of the line elsewhere (and has no drains of its own at the upper stack's place) lies under a stack, the stack is offset in the floor space above it to the nearest stack that floor draws (within 40 ft, company default), falling at the code's slope (IPC 704.1; a drainage offset above the lowest branch is sized as a building drain, IPC 711.2), never carried down through its rooms; check the offset against the riser diagram"
   },
+  "vent_stacks": {
+    "about": "A vent stack as it is installed (fix-vent-stack-no-floor-branches): carried down through every storey where the drainage stack it vents, or a wet wall's drains, stand at its place, starting at its lowest connection (into the drainage stack below its lowest branch, or into a drain), never at a fixed height or open on a floor; carried up through the roof; each fixture vent of a storey it passes joined to it on that storey",
+    "systems": ["V"],
+    "pair_systems": ["SAN"],
+    "pair_reach_ft": 6.0,
+    "wet_wall_reach_ft": 6.0,
+    "through_roof_in": 6.0,
+    "base_basis": "code and trade practice: a vent stack starts at its connection to the drainage system, never open; its base connects to the drainage stack it vents at or below that stack's lowest horizontal branch (on the slab storey, below the slab where those branches run), or to the building drain or the drain under it (IPC chapter 9, vent stacks and stack vents)",
+    "down_basis": "trade practice: a vent stack runs the full height of the drainage stack or the stacked wet walls it vents, so each storey's fixture vents join it on their own storey (the riser diagram's vent branch per floor)",
+    "branch_basis": "code and trade practice: with no drain at its foot, a vent stack starts at its lowest vent branch (the fixture vent joining it there); a vent stack with neither is an open end, an error to correct",
+    "roof_basis": "IPC 903.1: an open vent through a roof terminates not less than 6 in above it (a vent stack is carried up through the roof, VTR); one ending on a lower storey at a vent run there joins that run instead"
+  },
   "stack_tags": {
     "about": "A stack or riser tag the plumbing plans letter: its size, its line and its direction (`4\" SAN UP`, `3\" VENT STACK`, `2\" CW UP`, `4\" W DN`) is a vertical run through the storeys it names",
     "systems": [
