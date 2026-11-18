@@ -147,6 +147,9 @@ mod tests {
         assert_eq!(of_equipment("unit", "", &[Some(ELECTRICAL), Some(MECHANICAL)]), MECHANICAL, "systems that disagree decide nothing");
         assert_eq!(of_equipment("unit", "", &[Some(ELECTRICAL), None]), MECHANICAL, "an unknown system decides nothing");
         assert_eq!(of_equipment("ahu", "Electrical", &[]), ELECTRICAL, "its own trade wins");
+        // Q6752: a mechanical unit on its power circuit only is still mechanical equipment.
+        assert_eq!(of_equipment("heat_pump", "", &[Some(ELECTRICAL)]), MECHANICAL, "its feed is no trade of its own");
+        assert_eq!(of_equipment("split_system", "", &[Some(ELECTRICAL), Some(ELECTRICAL)]), MECHANICAL);
         assert_eq!(of_equipment("", "", &[]), MECHANICAL);
     }
 
