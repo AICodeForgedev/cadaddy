@@ -532,12 +532,18 @@ fn tower_layout_pdf(bay_ft: f64) -> (Vec<u8>, Vec<(f64, f64, f64)>, Vec<f64>) {
 
 /// The level's `kind` pieces' plan boxes (drawing units).
 fn piece_boxes(s: &Session, kind: &str, level: &str) -> Vec<([f64; 2], [f64; 2])> {
+    piece_boxes_where(s, kind, level, |_| true)
+}
+
+/// The plan boxes of the level's `kind` pieces whose tags (joined) pass `keep`.
+fn piece_boxes_where(s: &Session, kind: &str, level: &str, keep: impl Fn(&str) -> bool) -> Vec<([f64; 2], [f64; 2])> {
     let d = s.doc().unwrap();
     let tag = format!("part:atom:{kind}");
     d.model
         .iter()
         .filter(|e| e.common.xdata.iter().any(|t| t.value == tag))
         .filter(|e| e.common.xdata.get(2).is_some_and(|t| t.value == level))
+        .filter(|e| keep(&e.common.xdata.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" | ")))
         .filter_map(|e| {
             let cadaddy_engine::doc::EntityKind::Mesh(m) = &e.kind else { return None };
             let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
@@ -569,8 +575,19 @@ fn a_layout_is_laid_on_by_the_walls_it_bears_on_not_by_its_extents() {
     let b = s.execute("bim.atoms.build", &json!({"trades": ["framing"]})).unwrap();
     let notes = b["notes"].to_string();
     assert!(notes.contains("2: framed as its framing layout draws it"), "{notes}");
-    let joists = piece_boxes(&s, "joist", "2");
+    // The layout's own joists: the tower it leaves out is floor (the floor's outline takes it in
+    // and the model has no stair or hoistway there), so the gap fill frames it by its rule (Q6742).
+    let gap = |t: &str| t.contains("S-FLOOR-FRAMING-GAP");
+    let joists = piece_boxes_where(&s, "joist", "2", |t| !gap(t));
     assert_eq!(joists.len(), drawn.len(), "every drawn joist: {notes}");
+    let tower = piece_boxes_where(&s, "joist", "2", gap);
+    let (t0, t1, wid) = (TOWER_FT[0] * 12.0, TOWER_FT[1] * 12.0, TW_FT * 12.0);
+    assert!(!tower.is_empty(), "the tower the layout leaves out is framed: {notes}");
+    assert!(
+        tower.iter().all(|(lo, hi)| lo[0] >= t0 - 1.0 && hi[0] <= t1 + 1.0 && lo[1] >= wid - 1.0 && hi[1] <= wid + TOWER_DEEP_FT * 12.0 + 1.0),
+        "the gap's members all in the tower ({t0}..{t1} x {wid}..): {tower:?}; {notes}"
+    );
+    assert!(notes.contains(&format!("2: {} members framed where its framing layout draws none (1 areas", tower.len())), "{notes}");
     // Each joist on its drawn line: across the joists within 1" of the line, its ends within 1"
     // (the levels stack: the upper floor is built over the lower one's origin).
     let off: Vec<String> = joists
