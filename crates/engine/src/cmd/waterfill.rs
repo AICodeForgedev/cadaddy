@@ -487,18 +487,32 @@ impl FillRules {
             .map(|z| (z.size_in, z.source.as_str()))
     }
 
+    /// [`Self::doc_sizes_ranked`] without the ranks (the tests' view of one document's sizes).
+    #[cfg(test)]
+    pub(crate) fn doc_sizes_of(&self, cells: &BTreeMap<String, String>, below_grade: bool, source: &str) -> BTreeMap<String, (f64, String)> {
+        self.doc_sizes_ranked(cells, below_grade, source).into_iter().map(|(sys, (_, v, why))| (sys, (v, why))).collect()
+    }
+
     /// A fixture's drainage branch sizes from its documents' size cells (`cells`: a schedule row's
     /// connection columns or the rough-in table row's, keyed `waste`, `vent`, `trap`,
     /// `waste_below`), by system: the first column of the rules' list for the system (below grade:
     /// [`Self::doc_sizes_below_grade`]) with a size in it, and where it is from (`source` and the
-    /// column). A blank cell (`--`) sizes nothing.
-    pub(crate) fn doc_sizes_of(&self, cells: &BTreeMap<String, String>, below_grade: bool, source: &str) -> BTreeMap<String, (f64, String)> {
+    /// column). A blank cell (`--`) sizes nothing. Each size comes with its column's place in the
+    /// rules' list (0: the column the rules try first, below grade the below-grade one), so sizes
+    /// from two documents can be weighed column by column (Q6761: the rough-in table's
+    /// below-grade waste outranks a schedule row's plain waste for a fixture below grade).
+    pub(crate) fn doc_sizes_ranked(
+        &self,
+        cells: &BTreeMap<String, String>,
+        below_grade: bool,
+        source: &str,
+    ) -> BTreeMap<String, (usize, f64, String)> {
         let keys = if below_grade && !self.doc_sizes_below_grade.is_empty() { &self.doc_sizes_below_grade } else { &self.doc_sizes };
         keys.iter()
             .filter_map(|(sys, cols)| {
-                cols.iter().find_map(|c| {
+                cols.iter().enumerate().find_map(|(rank, c)| {
                     let v = super::propuse::codes::inches(cells.get(c)?)?;
-                    (v > 0.0 && v <= MAX_DOC_SIZE_IN).then(|| (sys.clone(), (v, format!("{source}, {c} column: {}", self.doc_size_basis))))
+                    (v > 0.0 && v <= MAX_DOC_SIZE_IN).then(|| (sys.clone(), (rank, v, format!("{source}, {c} column: {}", self.doc_size_basis))))
                 })
             })
             .collect()
