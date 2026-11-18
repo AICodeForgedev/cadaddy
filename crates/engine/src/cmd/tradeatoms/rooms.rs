@@ -5,7 +5,9 @@
 
 use super::*;
 
+mod accessories;
 mod membrane;
+mod zones;
 
 /// Most rooms and ceilings laid out.
 const MAX_ROOMS: usize = 100_000;
@@ -53,16 +55,12 @@ fn centroid(poly: &[Vec2]) -> Vec2 {
 pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, want: &dyn Fn(&str) -> bool) {
     let upf = ctx.upf;
     let k = upf / 12.0;
-    // Doors by level: their plan centre and width (their leaves' extents).
-    let doors: Vec<(String, Vec2, f64)> = d
+    // Doors by level: each one's opening in its wall and its swing (Q6783).
+    let doors: Vec<(String, DoorZone)> = d
         .model
         .iter()
         .filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("door"))
-        .filter_map(|e| {
-            let (lo, hi) = super::super::fieldview::mesh_box(e)?;
-            let w = (hi[0] - lo[0]).max(hi[1] - lo[1]);
-            Some((super::super::bspec::made_level(e).unwrap_or_default(), Vec2::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0), w))
-        })
+        .filter_map(|e| Some((super::super::bspec::made_level(e).unwrap_or_default(), DoorZone::of(e)?)))
         .take(MAX_ELEMENTS)
         .collect();
     if want("finishes") {
@@ -104,21 +102,11 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             }
             p.custom = Some(plate(&rm.outline, rm.z, 0.25 * k));
             batch.push(p);
-            // Base round the room, less its doors.
+            // Base round the room on its wall faces: its outline less what is in its doors'
+            // openings and swings (a door between two rooms comes off both).
             let per = perimeter(&rm.outline);
-            let mut cut = 0.0;
-            for (lv, c, w) in &doors {
-                if !lv.eq_ignore_ascii_case(&rm.level) {
-                    continue;
-                }
-                let near = rm.outline.iter().enumerate().any(|(i, a)| {
-                    let b = rm.outline.get((i + 1) % rm.outline.len()).copied().unwrap_or(*a);
-                    seg_dist(*c, *a, b) < 1.0 * upf
-                });
-                if near {
-                    cut += w;
-                }
-            }
+            let here: Vec<&DoorZone> = doors.iter().filter(|(lv, _)| lv.eq_ignore_ascii_case(&rm.level)).map(|(_, z)| z).collect();
+            let cut = base_cut(&rm.outline, &here, upf).min(per);
             let len = ((per - cut) / upf).max(0.0);
             if len > 0.5 {
                 let base_item = sp
@@ -148,8 +136,163 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         ceilings(d, sp, r, ctx, batch, want, upf, k);
     }
     if want("specialties") {
-        accessories(sp, r, ctx, batch, upf, k);
+        accessories(d, sp, r, ctx, batch, k);
     }
+}
+
+/// How far past its wall's half thickness a room's outline may lie in a door's opening and still
+/// cross it, inches: a room is traced on its walls' faces (or their lines), a little off.
+const DOOR_FACE_REACH_IN: f64 = 2.0;
+/// The slack past a door's jambs and its swing's radius, inches: an outline traced on them.
+const DOOR_ZONE_SLACK_IN: f64 = 0.5;
+/// The slack round its swing's arc and leaf lines, inches: a room is traced on the swing drawn
+/// at the jamb, a little off the hinge the frame sets the built swing at.
+const DOOR_LEAF_SLACK_IN: f64 = 1.25;
+/// A room's outline is looked at in steps this long, inches, for the part of it in a door's zone.
+const BASE_STEP_IN: f64 = 0.25;
+/// Steps looked at round one room, at most (a room's outline longer than this many steps is
+/// looked at in longer ones).
+const MAX_BASE_STEPS: usize = 400_000;
+
+/// A built door where the base round a room stops (Q6783): its opening through its wall (its
+/// jambs on the wall's line, half the wall's thickness each side) and its swing's arc and open
+/// leaf. None is a wall face: a room's outline crosses the opening where the door shuts, or is
+/// traced through the open doorway round the swing (leaving the quarter circle out of the room
+/// the leaf opens into and giving it to the room it opens from), and no base runs on any of it.
+/// Only a side of the outline wholly within the swing's circle is the swing's: a wall face
+/// inside it or running past it (the wall the door stands open against) keeps its base.
+/// Taken from the opening and swing the build recorded ([`super::super::wallgen::door_faces`]):
+/// the door's mesh box also holds its leaf standing open across the wall, so the box's middle is
+/// off the wall by up to half the leaf (a door drawn open square to its wall, as a typical unit's
+/// plan draws its doors, is 1 1/2' off for a 3' leaf). A door with neither is its mesh box's
+/// middle and longer side, its width taken off a room with a side within a foot, as before.
+#[derive(Clone, Copy, Debug)]
+struct DoorZone {
+    /// The opening's middle on the wall's line, the unit vector along the wall, its width (jamb to
+    /// jamb) and half its wall's thickness; none for a door with no recorded opening or swing.
+    opening: Option<(Vec2, Vec2, f64, f64)>,
+    /// Its swing: hinge, open end, shut end.
+    swing: Option<[Vec2; 3]>,
+    /// Its middle and width as its mesh box gives them (the fallback).
+    boxed: (Vec2, f64),
+}
+
+impl DoorZone {
+    fn of(e: &cadaddy_doc::Entity) -> Option<DoorZone> {
+        let (lo, hi) = super::super::fieldview::mesh_box(e)?;
+        let boxed = (Vec2::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0), (hi[0] - lo[0]).max(hi[1] - lo[1]));
+        let opening =
+            super::super::wallgen::door_faces(e).and_then(|f| {
+                let along = f.normal.perp();
+                (f.mid.is_finite() && along.is_finite() && along.len() > 0.5 && f.width.is_finite() && f.width > 0.0 && f.half.is_finite())
+                    .then_some((f.mid, along, f.width, f.half.max(0.0)))
+            });
+        let moved = super::super::bspec::stacked_by(e);
+        let moved = if moved.is_finite() { moved } else { Vec2::ZERO };
+        let swing = super::super::wallgen::door_swing(e)
+            .map(|ps| ps.map(|p| p + moved))
+            .filter(|[h, o, s]| h.is_finite() && o.is_finite() && s.is_finite() && h.dist(*o) > 1e-9 && h.dist(*s) > 1e-9);
+        (boxed.0.is_finite() && boxed.1.is_finite()).then_some(DoorZone { opening, swing, boxed })
+    }
+
+    /// Whether the door's opening or swing was recorded (else only its box is known).
+    fn recorded(&self) -> bool {
+        self.opening.is_some() || self.swing.is_some()
+    }
+
+    /// Whether a plan point of a side `a`-`b` of a room's outline is in the door's opening, or on
+    /// its swing's arc or open leaf with the side wholly within the swing's circle (`upf`: units
+    /// per foot).
+    fn holds(&self, p: Vec2, (a, b): (Vec2, Vec2), upf: f64) -> bool {
+        let slack = DOOR_ZONE_SLACK_IN * upf / 12.0;
+        let leaf = DOOR_LEAF_SLACK_IN * upf / 12.0;
+        let in_opening = self.opening.is_some_and(|(mid, along, width, half)| {
+            let v = p - mid;
+            v.dot(along).abs() <= width / 2.0 + slack && v.cross(along).abs() <= half + DOOR_FACE_REACH_IN * upf / 12.0
+        });
+        in_opening
+            || self.swing.is_some_and(|[h, open, shut]| {
+                let (v, o, s) = (p - h, open - h, shut - h);
+                let r = o.len().max(s.len());
+                // In the quarter circle: on the open leaf's side of the shut leaf's line and on
+                // the shut leaf's side of the open leaf's line (the open leaf's slack only off
+                // the door's wall: past the hinge's jamb is the wall's face) ...
+                let turn = s.cross(o).signum();
+                let past_open = if v.dot(o) / o.len() > leaf { leaf } else { slack };
+                let inside = v.len() <= r + leaf && turn * s.cross(v) / s.len() >= -leaf && turn * v.cross(o) / o.len() >= -past_open;
+                // ... on its arc or its open leaf, on a side traced round the swing (no further
+                // from the hinge than the leaf is long).
+                let traced = a.dist(h) <= r + leaf && b.dist(h) <= r + leaf;
+                inside && traced && ((v.len() - r).abs() <= leaf || seg_dist(p, h, open) <= leaf)
+            })
+    }
+
+    /// The fallback for a door with no recorded opening or swing: its width, when its box's middle
+    /// is within a foot of a side of the room's `outline`.
+    fn boxed_cut(&self, outline: &[Vec2], upf: f64) -> f64 {
+        let n = outline.len();
+        let near = (0..n).filter_map(|i| Some((*outline.get(i)?, *outline.get((i + 1) % n)?))).any(|(a, b)| seg_dist(self.boxed.0, a, b) < 1.0 * upf);
+        if near { self.boxed.1 } else { 0.0 }
+    }
+
+    /// A box round the door's zone: `[x0, y0, x1, y1]`.
+    fn extent(&self, upf: f64) -> [f64; 4] {
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut add = |p: Vec2, r: f64| {
+            b = [b[0].min(p.x - r), b[1].min(p.y - r), b[2].max(p.x + r), b[3].max(p.y + r)];
+        };
+        if let Some((mid, _, width, half)) = self.opening {
+            add(mid, width / 2.0 + half + DOOR_FACE_REACH_IN * upf / 12.0);
+        }
+        if let Some([h, o, s]) = self.swing {
+            add(h, o.dist(h).max(s.dist(h)) + upf);
+        }
+        b
+    }
+}
+
+/// The length of a room's `outline` in the zones of its level's `doors` (`upf`: units per foot),
+/// and the widths of the doors with no recorded zone whose box is by it: what the base round the
+/// room leaves out.
+fn base_cut(outline: &[Vec2], doors: &[&DoorZone], upf: f64) -> f64 {
+    let n = outline.len();
+    let sides: Vec<(Vec2, Vec2)> = (0..n).filter_map(|i| Some((*outline.get(i)?, *outline.get((i + 1) % n)?))).collect();
+    let fallback: f64 = doors.iter().filter(|z| !z.recorded()).map(|z| z.boxed_cut(outline, upf)).sum();
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in outline {
+        (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
+    }
+    let zones: Vec<(&DoorZone, [f64; 4])> = doors
+        .iter()
+        .filter(|z| z.recorded())
+        .map(|z| (*z, z.extent(upf)))
+        .filter(|(_, e)| e[0] <= x1 && e[2] >= x0 && e[1] <= y1 && e[3] >= y0)
+        .collect();
+    if zones.is_empty() {
+        return fallback;
+    }
+    let total: f64 = sides.iter().map(|(a, b)| a.dist(*b)).filter(|l| l.is_finite()).sum();
+    let step = (BASE_STEP_IN * upf / 12.0).max(total / MAX_BASE_STEPS as f64);
+    if !(step.is_finite() && step > 0.0) {
+        return fallback;
+    }
+    let mut cut = 0.0;
+    for (a, b) in sides {
+        let l = a.dist(b);
+        if !(l.is_finite() && l > 1e-12) {
+            continue;
+        }
+        let (sx0, sy0, sx1, sy1) = (a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
+        let near: Vec<&DoorZone> = zones.iter().filter(|(_, e)| e[0] <= sx1 && e[2] >= sx0 && e[1] <= sy1 && e[3] >= sy0).map(|(z, _)| *z).collect();
+        if near.is_empty() {
+            continue;
+        }
+        // Each step's middle in a zone: the step is the door's, not a wall face's.
+        let k = (l / step).ceil().clamp(1.0, MAX_BASE_STEPS as f64) as usize;
+        let piece = l / k as f64;
+        cut += (0..k).filter(|i| near.iter().any(|z| z.holds(a.lerp(b, (*i as f64 + 0.5) / k as f64), (a, b), upf))).count() as f64 * piece;
+    }
+    cut + fallback
 }
 
 fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -169,10 +312,14 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
         let polys: Vec<(Vec<Vec2>, f64)> = geo::flat_faces(m);
         let Some(z) = polys.iter().map(|p| p.1).reduce(f64::min) else { continue };
         let polys: Vec<Vec<Vec2>> = polys.into_iter().filter(|p| (p.1 - z).abs() < 1e-6).map(|p| p.0).collect();
-        let area = polys.iter().map(|p| cadaddy_geom::shoelace(p).abs()).sum::<f64>() / (upf * upf);
-        if area < 1.0 {
+        let own_area = polys.iter().map(|p| cadaddy_geom::shoelace(p).abs()).sum::<f64>() / (upf * upf);
+        if own_area < 1.0 {
             continue;
         }
+        // Its own zone (Q6784): its outline less the zones of the reflected ceiling plan in it
+        // (a ceiling split out of it, a soffit, one drawn twice): its quantities are the zone's.
+        let zone = zones::zone_of(&polys, e.handle, &level, ctx);
+        let area = zone.area / (upf * upf);
         let room = super::super::bimlook::made_tag(e, "room").map(str::to_string).filter(|x| !x.is_empty()).or_else(|| {
             let c = polys.first().map(|p| centroid(p))?;
             ctx.room_at(&level, c).map(Ctx::room_label)
@@ -195,12 +342,26 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
         if matches!(ct.map(|t| t.kind), Some(cadaddy_walk3d::CeilingKind::Open)) {
             continue;
         }
-        let per: f64 = polys.iter().map(|p| perimeter(p)).sum::<f64>() / upf;
-        let c0 = polys.first().map(|p| centroid(p)).unwrap_or(Vec2::ZERO);
+        // Its perimeter: its zone's outline (a built ceiling is triangles: never theirs).
+        let per: f64 = zone.perimeter() / upf;
+        let c0 = if zone.main_loop().len() >= 3 { centroid(zone.main_loop()) } else { polys.first().map(|p| centroid(p)).unwrap_or(Vec2::ZERO) };
+        let room_el = ctx.room_at(&level, c0);
+        tally_zone(batch, room_el, &zone, area, upf);
+        if area < 1.0 {
+            // Wholly another zone's (drawn twice, or every part split out of it): nothing of its own.
+            continue;
+        }
         if grid {
             if !want("finishes") {
                 continue;
             }
+            // The wall angle runs where the lay-in zone meets the walls (its room's outline, else
+            // its own outline), not along the edge it shares with another zone.
+            let walls: &[Vec<Vec2>] = match room_el {
+                Some(r) => std::slice::from_ref(&r.outline),
+                None => &zone.own,
+            };
+            let wall_angle = zones::along(&zone, walls, upf) / upf;
             let tile = ct.and_then(|t| t.grid_in).unwrap_or_else(|| {
                 let v = r.nums("finishes.act_tile_in");
                 [v.first().copied().unwrap_or(24.0), v.get(1).copied().unwrap_or(24.0)]
@@ -218,7 +379,8 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             p.area_sf = area;
             p.qty = (area / tile_sf).ceil();
             p.ty = ty_name.clone();
-            p.custom = Some(plate(polys.first().map(Vec::as_slice).unwrap_or(&[]), z - 0.75 * k, 0.75 * k));
+            p = zone_props(p, &zone, area, upf);
+            p.custom = Some(plate(zone.main_loop(), z - 0.75 * k, 0.75 * k));
             let ti = batch.push(p);
             let mains = area / r.num("finishes.grid_main_spacing_ft", 4.0).max(1.0);
             let short = tile[0].min(tile[1]) / 12.0;
@@ -226,12 +388,20 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             for (kind, item, len) in [
                 ("grid_main", "ceiling grid main runner", mains),
                 ("grid_tee", "ceiling grid cross tee", tees),
-                ("wall_angle", "ceiling wall angle", per),
+                ("wall_angle", "ceiling wall angle", wall_angle),
             ] {
                 let mut g = Piece::new("finishes", kind, item, &level, r.source("finishes.grid_main_spacing_ft"));
                 g.host = Some(e.handle);
                 g.room = room.clone();
                 g.length_ft = len;
+                if kind == "wall_angle" {
+                    g = g
+                        .computed("zone_perimeter_ft", num_text((per * 100.0).round() / 100.0))
+                        .computed("along_walls_ft", num_text((wall_angle * 100.0).round() / 100.0))
+                        .computed("walls_from", if room_el.is_some() { "its room's outline" } else { "its own outline (no room)" });
+                } else {
+                    g = zone_props(g, &zone, area, upf);
+                }
                 g.blocks.push(marker(c0, 1.0 * k, z - 2.0 * k, 1.0 * k));
                 let gi = batch.push(g);
                 batch.link(gi, ti);
@@ -336,6 +506,7 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
                 p.room = room.clone();
                 p.ty = if coat == 1 && coats > 1 { "primer".into() } else { "finish coat".into() };
                 p.area_sf = area;
+                p = zone_props(p, &zone, area, upf);
                 p = p.computed("coat", coat.to_string()).computed("face", "ceiling");
                 p.custom = Some(plate(polys.first().map(Vec::as_slice).unwrap_or(&[]), face - 0.02 * k * (coat as f64 + 1.0), 0.02 * k));
                 batch.push(p);
@@ -343,10 +514,86 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
         }
     }
     super::ceilboard::board(d, &boards, r, batch, upf, k);
+    close_zones(batch, ctx);
 }
 
 /// Most ceilings listed in the check whose ceiling height and stacked finish disagree.
 const MAX_LISTED: usize = 40;
+
+/// A ceiling piece's zone (Q6784): its area, and what the zones in it took out of its outline.
+fn zone_props(p: Piece, zone: &zones::Zone, area_sf: f64, upf: f64) -> Piece {
+    let r2 = |v: f64| num_text((v * 100.0).round() / 100.0);
+    let mut p = p.computed("zone_area_sf", r2(area_sf));
+    if !zone.by.is_empty() {
+        p = p
+            .computed("zone_cut_sf", r2(zone.cut() / (upf * upf)))
+            .computed("zone_cut_by", zone.by.iter().take(16).map(|h| h.hex()).collect::<Vec<_>>().join(" "));
+    }
+    if zone.too_complex {
+        p = p.computed("zone_note", "outline too complex to cut: its own outline kept");
+    }
+    p
+}
+
+/// Count each ceiling's zone for the build's check (`ceilingZones`, Q6784): every ceiling of the
+/// reflected ceiling plan its own, with its own area; the zones taken out of another; and per room
+/// the ceilings' zone areas summed (checked against each room's area once all are in).
+fn tally_zone(batch: &mut Batch, room: Option<&RoomEl>, zone: &zones::Zone, area_sf: f64, upf: f64) {
+    let c = batch.checks.entry("ceilingZones".to_string()).or_insert_with(|| {
+        json!({"rule": "each ceiling zone of the reflected ceiling plan is its own ceiling: its quantities from its own area and edges", "ceilings": 0, "cut": 0, "cutSf": 0.0, "wholeInAnother": 0, "tooComplex": 0, "byRoom": {}})
+    });
+    let bump = |c: &mut Value, key: &str, by: f64| {
+        let n = c.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        c[key] = json!(((n + by) * 100.0).round() / 100.0);
+    };
+    bump(c, "ceilings", 1.0);
+    if !zone.by.is_empty() {
+        bump(c, "cut", 1.0);
+        bump(c, "cutSf", zone.cut() / (upf * upf));
+    }
+    if area_sf < 1.0 {
+        bump(c, "wholeInAnother", 1.0);
+    }
+    if zone.too_complex {
+        bump(c, "tooComplex", 1.0);
+    }
+    if let Some(k) = room.map(|r| r.handle.hex())
+        && let Some(by) = c.get_mut("byRoom").and_then(Value::as_object_mut)
+        && (by.len() < MAX_ROOMS || by.contains_key(&k))
+    {
+        let n = by.get(&k).and_then(Value::as_f64).unwrap_or(0.0);
+        by.insert(k, json!(n + area_sf));
+    }
+}
+
+/// The check over the rooms once every ceiling is counted (Q6784): per room the sum of its
+/// ceilings' zone areas against its area; the rooms over it (an area counted twice) listed.
+fn close_zones(batch: &mut Batch, ctx: &Ctx) {
+    let Some(c) = batch.checks.get_mut("ceilingZones") else { return };
+    let by = c.get("byRoom").and_then(Value::as_object).cloned().unwrap_or_default();
+    let upf = ctx.upf;
+    let (mut checked, mut over, mut listed) = (0usize, 0usize, Vec::new());
+    for rm in ctx.rooms.iter().take(MAX_ROOMS) {
+        let label = Ctx::room_label(rm);
+        let Some(sum) = by.get(&rm.handle.hex()).and_then(Value::as_f64) else { continue };
+        let room_sf = cadaddy_geom::shoelace(&rm.outline).abs() / (upf * upf);
+        checked += 1;
+        if sum > room_sf * 1.01 + 1.0 {
+            over += 1;
+            if listed.len() < MAX_LISTED {
+                listed.push(
+                    json!({"level": rm.level, "room": label, "roomSf": (room_sf * 10.0).round() / 10.0, "ceilingsSf": (sum * 10.0).round() / 10.0}),
+                );
+            }
+        }
+    }
+    if let Some(o) = c.as_object_mut() {
+        o.remove("byRoom");
+        o.insert("roomsChecked".into(), json!(checked));
+        o.insert("roomsOverCounted".into(), json!(over));
+        o.insert("overCounted".into(), json!(listed));
+    }
+}
 
 /// Count how a ceiling hangs for the build's check (`ceilingMembranes`): stacked under the
 /// framing or hung at its height, and where the room's ceiling height and the finish as stacked
@@ -579,9 +826,12 @@ fn unit_rooms<'a>(sp: &BuildingSpec, ctx: &'a Ctx) -> Vec<(&'a RoomEl, String)> 
 }
 
 /// The toilet accessories the submittals list, in the rooms their titles name: a unit's rooms
-/// (guest rooms) or the public toilets. Each room in scope takes its share of the listed
-/// quantity; a quantity smaller than the rooms goes to the accessible units first.
-fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: f64, k: f64) {
+/// (guest rooms) or the public toilets. A quantity of one or more each takes the rooms in scope
+/// a share each; a smaller one goes to the rooms of the class (accessible or not) whose number it
+/// matches best (`4` grab bars to the 4 accessible units, `40` shower rods to the 40 others).
+/// Each piece goes on a wall face of its room by its kind's rule ([`accessories`]): beside the
+/// fixture it is set by, at its mounting height; never at the room's centre (Q6795).
+fn accessories(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, k: f64) {
     let items: Vec<&Fact> = r.facts_of("specialties.accessory").collect();
     if items.is_empty() {
         batch.missing.insert("toilet accessories".into(), "no toilet accessory submittal read (bim.atoms.docs)".into());
@@ -599,17 +849,25 @@ fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: 
             public_words.iter().any(|w| if w.contains(' ') { name.contains(w.as_str()) } else { words.contains(&w.as_str()) })
         })
         .collect();
-    let accessible = |ty: &str| {
-        let u = ty.to_ascii_uppercase();
-        u.contains("ADA") || u.contains("ACCESSIBLE") || u.contains("HC")
+    let fixtures = accessories::fixtures(d, r);
+    let walls = accessories::walls(d);
+    let among = accessories::Among::new(r, &fixtures, &walls, &sp.mount_notes);
+    let kinds = accessories::kinds(r);
+    let acc_words = r.words("specialties.accessible_words");
+    // An accessible room: its unit type says so, or a fixture in it does.
+    let accessible = |ty: &str, rm: &RoomEl| {
+        let p = accessories::padded(ty);
+        acc_words.iter().any(|w| p.contains(&accessories::padded(w))) || among.in_room(rm).iter().any(|f| f.accessible)
     };
     let mut unplaced = 0.0;
+    let mut nth: BTreeMap<Handle, usize> = BTreeMap::new();
+    let (mut on_fixture, mut on_room_wall) = (0usize, 0usize);
     for f in items {
         let Some(n) = f.number.filter(|n| *n >= 1.0) else { continue };
         let scope: Vec<(&RoomEl, bool)> = if f.scope.contains("unit rooms") {
-            units.iter().map(|(rm, ty)| (*rm, accessible(ty))).collect()
+            units.iter().map(|(rm, ty)| (*rm, accessible(ty, rm))).collect()
         } else if f.scope.contains("public") {
-            public.iter().map(|rm| (*rm, false)).collect()
+            public.iter().map(|rm| (*rm, accessible("", rm))).collect()
         } else {
             Vec::new()
         };
@@ -617,14 +875,35 @@ fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: 
             unplaced += n;
             continue;
         }
-        let rooms: Vec<&RoomEl> = if n < scope.len() as f64 && scope.iter().any(|(_, a)| *a) {
-            scope.iter().filter(|(_, a)| *a).map(|(rm, _)| *rm).collect()
+        let rooms: Vec<(&RoomEl, bool)> = if n < scope.len() as f64 {
+            // The class whose rooms the quantity shares out best, then the one taking fewer
+            // each (one a room before two), then the accessible; a class it would give more
+            // than a room takes (`specialties.max_per_room`) is not its.
+            let most = r.num("specialties.max_per_room", 4.0);
+            let class = |a: bool| scope.iter().copied().filter(|(_, x)| *x == a).collect::<Vec<_>>();
+            let fit = |c: &[(&RoomEl, bool)]| {
+                let per = (n / c.len().max(1) as f64).round().max(1.0);
+                if c.is_empty() || per > most {
+                    return (f64::INFINITY, f64::INFINITY);
+                }
+                ((per * c.len() as f64 - n).abs(), per)
+            };
+            let (acc, std) = (class(true), class(false));
+            let (fa, fs) = (fit(&acc), fit(&std));
+            if fa.0.is_infinite() && fs.0.is_infinite() {
+                scope
+            } else if fa.0.total_cmp(&fs.0).then(fa.1.total_cmp(&fs.1)).is_le() {
+                acc
+            } else {
+                std
+            }
         } else {
-            scope.iter().map(|(rm, _)| *rm).collect()
+            scope
         };
-        let per = (n / rooms.len() as f64).round().max(1.0);
+        let per = (n / rooms.len().max(1) as f64).round().max(1.0);
+        let kind = accessories::kind_of(&kinds, &f.scope, &f.value);
         let mut left = n;
-        for rm in rooms.iter() {
+        for (rm, acc) in rooms.iter() {
             if left < 1.0 {
                 break;
             }
@@ -634,13 +913,37 @@ fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: 
             p.host = Some(rm.handle);
             p.room = Ctx::room_label(rm);
             p.qty = q;
-            p = p.computed("position", "the room's centre: the documents give no position").computed("rooms", f.scope.clone());
-            let c = centroid(&rm.outline);
-            p.blocks.push(marker(c, 4.0 * k, rm.z + 4.0 * upf, 4.0 * k));
+            p = p.computed("rooms", f.scope.clone());
+            match kind {
+                Some(kd) => {
+                    let i = nth.entry(rm.handle).or_insert(0);
+                    let at = among.place(kd, rm, *acc, *i, k);
+                    *i += 1;
+                    if at.by_fixture {
+                        on_fixture += 1;
+                    } else {
+                        on_room_wall += 1;
+                    }
+                    p.ty = kd.kind.clone();
+                    p = p.computed("position", at.position).computed("mount_height", at.height).computed("position_made", "inferred");
+                    if let Some(w) = at.wall {
+                        p.touches.push(w);
+                    }
+                    p.blocks.push(at.block);
+                }
+                None => {
+                    unplaced += q;
+                    continue;
+                }
+            }
             batch.push(p);
         }
         unplaced += left.max(0.0);
     }
+    batch.checks.insert(
+        "accessories".into(),
+        json!({"by_fixture": on_fixture, "on_room_wall": on_room_wall, "unit_rooms": units.len(), "public_rooms": public.len(), "fixtures": fixtures.len()}),
+    );
     if unplaced > 0.0 {
         batch.notes.push(format!("{unplaced} toilet accessories listed for rooms the model has none of (no unit rooms or public toilets matched)"));
     }
@@ -657,5 +960,74 @@ mod tests {
         assert_eq!(plate(&sq, 0.0, 1.0).faces.len(), 6);
         assert!(plate(&sq[..2], 0.0, 1.0).faces.is_empty());
         assert!((seg_dist(Vec2::new(5.0, 3.0), Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)) - 3.0).abs() < 1e-9);
+    }
+
+    /// Q6783: the base round a room runs on its wall faces only: a door's opening and its swing's
+    /// arc and open leaf come off every room whose outline runs there, however the room was traced
+    /// (across the shut door, or through the open doorway round the swing), never by where the
+    /// open leaf puts the door's box.
+    #[test]
+    fn the_base_leaves_out_each_doors_opening_and_swing() {
+        let upf = 12.0;
+        let base = |outline: &[Vec2], doors: &[&DoorZone]| perimeter(outline) - base_cut(outline, doors, upf);
+        let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1.5, "{what}: {got:.2} in, want {want:.2} in");
+        // A 20' x 14' room (inches) north of a 6" corridor wall (its line y = -3", faces 0 and
+        // -6"); its 3' entry door's jambs at x = 182" and 218", hinged at the east jamb on the
+        // room's face, its leaf open north square to the wall.
+        let door = DoorZone {
+            opening: Some((Vec2::new(200.0, -3.0), Vec2::new(1.0, 0.0), 36.0, 3.0)),
+            swing: Some([Vec2::new(218.0, 0.0), Vec2::new(218.0, 36.0), Vec2::new(182.0, 0.0)]),
+            boxed: (Vec2::new(200.0, 16.5), 39.0),
+        };
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
+        // Traced across the shut door: its faces less the door, 816 - 36.
+        near(base(&rect(0.0, 0.0, 240.0, 168.0), &[&door]), 780.0, "room traced across the door");
+        // The corridor south of it, traced across too: the door comes off it as well.
+        near(base(&rect(-60.0, -78.0, 300.0, -6.0), &[&door]), 864.0 - 36.0, "corridor traced across the door");
+        // Traced through the open doorway: the room without the swing's quarter circle, the
+        // corridor with it (up through the opening and round the swing).
+        let arc: Vec<Vec2> = (0..=12)
+            .map(|i| Vec2::polar(Vec2::new(218.0, 0.0), 36.0, std::f64::consts::PI - std::f64::consts::FRAC_PI_2 * i as f64 / 12.0))
+            .collect();
+        let mut notched = vec![Vec2::new(0.0, 0.0)];
+        notched.extend(arc.iter().copied());
+        notched.extend([Vec2::new(218.0, 0.0), Vec2::new(240.0, 0.0), Vec2::new(240.0, 168.0), Vec2::new(0.0, 168.0)]);
+        near(base(&notched, &[&door]), 780.0, "room with the swing left out");
+        let mut lobed = vec![Vec2::new(-60.0, -78.0), Vec2::new(300.0, -78.0), Vec2::new(300.0, -6.0), Vec2::new(218.0, -6.0), Vec2::new(218.0, 0.0)];
+        lobed.extend(arc.iter().rev().copied());
+        lobed.extend([Vec2::new(182.0, -6.0), Vec2::new(-60.0, -6.0)]);
+        near(base(&lobed, &[&door]), 828.0, "corridor with the swing in it");
+        // A wall face inside the swing (a closet's) or along it (the wall the door stands open
+        // against, 1" off its leaf) keeps its base; the swing's arc, its leaf and the opening, as a
+        // room is traced round them, are the door's.
+        let on = |p: Vec2, a: Vec2, b: Vec2| door.holds(p, (a, b), upf);
+        assert!(!on(Vec2::new(200.0, 20.0), Vec2::new(190.0, 20.0), Vec2::new(210.0, 20.0)), "a face inside the quarter circle");
+        assert!(!on(Vec2::new(214.0, 18.0), Vec2::new(214.0, 6.0), Vec2::new(214.0, 30.0)), "a face 4\" inside the open leaf");
+        assert!(!on(Vec2::new(219.0, 18.0), Vec2::new(219.0, 0.0), Vec2::new(219.0, 120.0)), "the wall the door stands open against");
+        let (a0, a1) = (Vec2::polar(Vec2::new(218.0, 0.0), 36.5, 1.9), Vec2::polar(Vec2::new(218.0, 0.0), 36.5, 2.1));
+        assert!(on(Vec2::polar(Vec2::new(218.0, 0.0), 36.5, 2.0), a0, a1), "the arc, traced 1/2\" out");
+        assert!(on(Vec2::new(219.0, 18.0), Vec2::new(219.0, 0.0), Vec2::new(219.0, 36.0)), "the open leaf, traced at the jamb");
+        assert!(on(Vec2::new(200.0, -5.0), Vec2::new(0.0, -6.0), Vec2::new(240.0, -6.0)), "the opening");
+        assert!(!on(Vec2::new(222.0, 0.0), Vec2::new(218.0, 0.0), Vec2::new(240.0, 0.0)), "the face past the hinge's jamb");
+        // The wall it stands open against, as a room's side: all its base.
+        let against = vec![Vec2::new(0.0, 0.0), Vec2::new(219.0, 0.0), Vec2::new(219.0, 120.0), Vec2::new(0.0, 120.0)];
+        near(base(&against, &[&door]), perimeter(&against) - 37.0, "a room whose side the open door stands against");
+        // The room east of it (beyond a 6" wall) and a door a corridor's length away: nothing off.
+        let beyond = rect(246.0, 0.0, 400.0, 168.0);
+        near(base(&beyond, &[&door]), perimeter(&beyond), "the neighbour keeps its base");
+        let far =
+            DoorZone { opening: Some((Vec2::new(600.0, -3.0), Vec2::new(1.0, 0.0), 36.0, 3.0)), swing: None, boxed: (Vec2::new(600.0, -3.0), 36.0) };
+        near(base(&rect(0.0, 0.0, 240.0, 168.0), &[&far]), 816.0, "a door elsewhere");
+        // A door with no recorded opening or swing: its box's width, when its middle is within a
+        // foot of a side; its open leaf's box 16 1/2" into the room is not.
+        let boxed = |y: f64| DoorZone { opening: None, swing: None, boxed: (Vec2::new(200.0, y), 36.0) };
+        near(base(&rect(0.0, 0.0, 240.0, 168.0), &[&boxed(6.0)]), 780.0, "an unrecorded door by the face");
+        near(base(&rect(0.0, 0.0, 240.0, 168.0), &[&boxed(16.5)]), 816.0, "an unrecorded door's box 16 1/2\" in");
+        // Hostile: no outline, a degenerate one, a NaN door, no doors.
+        assert_eq!(base_cut(&[], &[&door], upf), 0.0);
+        assert_eq!(base_cut(&[Vec2::new(0.0, 0.0), Vec2::new(0.0, 0.0)], &[&door], upf), 0.0);
+        let nan = DoorZone { opening: Some((Vec2::new(f64::NAN, 0.0), Vec2::new(1.0, 0.0), 36.0, 3.0)), swing: None, boxed: (Vec2::ZERO, 36.0) };
+        assert_eq!(base_cut(&rect(0.0, 0.0, 240.0, 168.0), &[&nan], upf), 0.0);
+        assert_eq!(base_cut(&rect(0.0, 0.0, 240.0, 168.0), &[], upf), 0.0);
     }
 }

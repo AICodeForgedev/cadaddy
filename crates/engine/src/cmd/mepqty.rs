@@ -23,6 +23,8 @@ use super::bspec::current;
 use super::*;
 use crate::{Result, Session};
 
+mod built;
+
 /// The xdata application of a linked takeoff table.
 pub const APP: &str = "CADADDY_MEPQTY";
 /// Runs, terminals and equipment counted, at most (hostile drawings).
@@ -535,7 +537,93 @@ fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 }
 
 /// The takeoff of the spec's MEP model.
-fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTypes) -> Takeoff {
+/// The built runs' lengths, by level, system (with what no plan draws apart) and size, and the
+/// hangers along their straight pieces (Q6804).
+fn laid_runs(sp: &BuildingSpec, st: &Settings, ps: &[built::Piece], upf: f64, t: &mut Takeoff) {
+    // The spec's runs each piece was built from (by its id and system): the rows name them.
+    let mut runs_of: std::collections::HashMap<(String, &str), Vec<usize>> = std::collections::HashMap::new();
+    for (i, r) in sp.mep.runs.iter().enumerate().take(MAX_ITEMS) {
+        runs_of.entry((super::mep::run_base(r), r.system.as_str())).or_default().push(i);
+    }
+    let push_runs = |to: &mut Vec<usize>, p: &built::Piece| {
+        for i in runs_of.get(&(p.run.clone(), p.system.as_str())).into_iter().flatten() {
+            if !to.contains(i) && to.len() < MAX_ITEMS {
+                to.push(*i);
+            }
+        }
+    };
+    for p in ps {
+        if !st.wants(&p.level, &p.system) {
+            continue;
+        }
+        let lk = st.key_level(&p.level);
+        let mut sk = st.key_system(&p.system);
+        if let Some(m) = &p.made {
+            sk = format!("{sk} ({m})");
+        }
+        let size = size_label(p.kind, p.size_in);
+        match p.kind {
+            MepKind::Duct => {
+                let round = p.size_in[1] <= 0.0;
+                let perim_ft = if round { std::f64::consts::PI * p.size_in[0] / 12.0 } else { 2.0 * (p.size_in[0] + p.size_in[1]) / 12.0 };
+                let area = perim_ft * p.length_ft * (1.0 + st.allowance);
+                let g = st.gauge(p.size_in);
+                let row = t.ducts.entry((lk.clone(), sk.clone(), size.clone())).or_default();
+                row.shape = if round { "round" } else { "rectangular" };
+                row.gauge = g.map_or(0, |g| g.gauge);
+                row.length_ft += p.length_ft;
+                row.area_sqft += area;
+                row.weight_lb += area * g.map_or(0.0, |g| g.lb_per_sqft);
+                push_runs(&mut row.runs, p);
+            }
+            MepKind::Pipe | MepKind::Conduit | MepKind::Tray | MepKind::Cable => {
+                let row = t.pipes.entry((lk.clone(), sk.clone(), kind_str(p.kind), size.clone())).or_default();
+                row.length_ft += p.length_ft;
+                push_runs(&mut row.runs, p);
+            }
+        }
+        if p.hung.is_empty() {
+            continue;
+        }
+        // Hangers along each straight piece on the floor; the rod from its top to the floor above
+        // (none for a piece in the ground).
+        let level = sp.level(&p.level);
+        let floor = level.map_or(0.0, |l| l.elevation_ft) * upf;
+        let height = level.map_or(0.0, |l| l.height_ft).max(0.0);
+        let spacing = st.spacing(p.kind, p.size_in);
+        let row = t.hangers.entry((lk, sk, kind_str(p.kind), size)).or_default();
+        row.spacing_ft = spacing;
+        for (plan_ft, top) in &p.hung {
+            let top_ft = (top - floor) / upf;
+            if !plan_ft.is_finite() || *plan_ft <= 1e-9 || !top_ft.is_finite() || top_ft < -1e-6 {
+                continue;
+            }
+            let nf = (plan_ft / spacing).ceil().max(1.0);
+            let n = if nf.is_finite() { (nf as usize).min(MAX_ITEMS) } else { 0 };
+            row.count = row.count.saturating_add(n);
+            row.rod_ft += n as f64 * (height - top_ft).max(0.0);
+        }
+    }
+}
+
+/// A built run segment's length along its body (sheet units): the centrelines of its straight
+/// pieces (Q6804), what the takeoff counts it as.
+pub(crate) fn run_body_length(m: &cadaddy_doc::Mesh) -> f64 {
+    built::legs(m).iter().map(built::Leg::len).sum()
+}
+
+/// The model's built runs (Q6804): `None` before `model.build` has laid any.
+fn built_pieces(d: &Drawing, sp: &BuildingSpec) -> Option<Vec<built::Piece>> {
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    built::pieces(d, upf)
+}
+
+/// The takeoff of `sp`; with the model's built runs (`built`), their lengths (and the hangers
+/// along them) are the elements' own, from their bodies (Q6804): what a copy, a scale, a stretch,
+/// a move or an erase made of them, a piece of a system the spec no longer names under its own.
+/// A run the build never lays (its system not shown, on a level the model doesn't have) stays
+/// counted from the spec.
+fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTypes, laid_pieces: Option<&[built::Piece]>) -> Takeoff {
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let mut t = Takeoff::default();
     // A riser through several storeys is counted a piece per storey, each on its own level
@@ -572,8 +660,12 @@ fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTy
         let size = size_label(sy.kind, r.size_in);
         let goes_on = piece.cut.as_ref().map_or([false, false], |c| [c.index > 0, c.index + 1 < c.count]);
         counted.push((id, r, sy, goes_on));
+        // Laid in the model: its length and hangers are its elements' (below). A run the build
+        // never lays (its system not shown, a level the model doesn't have) stays the spec's.
+        let laid = laid_pieces.is_some() && sy.show && level.is_some();
 
         match sy.kind {
+            _ if laid => {}
             MepKind::Duct => {
                 let round = r.size_in[1] <= 0.0;
                 let perim_ft = if round { std::f64::consts::PI * r.size_in[0] / 12.0 } else { 2.0 * (r.size_in[0] + r.size_in[1]) / 12.0 };
@@ -602,6 +694,9 @@ fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTy
             *t.fittings.entry((lk.clone(), sk.clone(), what, size.clone())).or_default() += 1;
         }
 
+        if laid {
+            continue;
+        }
         // Hangers along each straight plan segment; the rod from the top of the run to the
         // floor above.
         let spacing = st.spacing(sy.kind, r.size_in);
@@ -626,6 +721,9 @@ fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTy
         }
     }
     joints(&counted, upf, st, &mut t);
+    if let Some(ps) = laid_pieces {
+        laid_runs(sp, st, ps, upf, &mut t);
+    }
 
     for term in sp.mep.terminals.iter().take(MAX_ITEMS) {
         if !st.wants(&term.level, &term.system) {
@@ -1072,9 +1170,12 @@ pub(crate) fn refresh(d: &mut Drawing, sp: &BuildingSpec) -> usize {
         .take(MAX_TABLES)
         .collect();
     let mut n = 0;
+    // The built runs, measured once for every table (Q6804).
+    let mut measured: Option<Option<Vec<built::Piece>>> = None;
     for (h, p, part, at) in linked {
         let Ok(st) = settings("mep.qty", &p) else { continue };
-        let mut tk = takeoff(sp, &st, &d.bim_types);
+        let laid = measured.get_or_insert_with(|| built_pieces(d, sp)).as_deref();
+        let mut tk = takeoff(sp, &st, &d.bim_types, laid);
         if st.system.is_none() {
             tk.labels = super::labels::bom(sp, d);
             tk.grounding = super::grounding::takeoff(sp, d);
@@ -1114,7 +1215,8 @@ fn run_qty(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad("mep.qty", format!("there is no level named {l}")));
     }
-    let mut t = takeoff(&sp, &st, &s.doc()?.bim_types);
+    let laid = built_pieces(s.doc()?, &sp);
+    let mut t = takeoff(&sp, &st, &s.doc()?.bim_types, laid.as_deref());
     if st.system.is_none() {
         t.labels = super::labels::bom(&sp, s.doc()?);
         t.grounding = super::grounding::takeoff(&sp, s.doc()?);
@@ -1235,10 +1337,10 @@ mod tests {
         let run = |bottom: f64| super::super::printcond::run("E-UG", "L1", "", vec![[0.0, 0.0], [600.0, 0.0]], 1.0, bottom);
         sp.mep.runs = vec![run(-2.0)];
         let types = cadaddy_doc::bimspec::BimTypes::default();
-        let buried = takeoff(&sp, &Settings::default(), &types);
+        let buried = takeoff(&sp, &Settings::default(), &types, None);
         assert_eq!(buried.hangers.values().map(|r| r.count).sum::<usize>(), 0);
         sp.mep.runs = vec![run(9.0)];
-        let overhead = takeoff(&sp, &Settings::default(), &types);
+        let overhead = takeoff(&sp, &Settings::default(), &types, None);
         assert!(overhead.hangers.values().map(|r| r.count).sum::<usize>() > 0);
     }
 
@@ -1256,7 +1358,7 @@ mod tests {
             }
         }))
         .unwrap_or_else(|e| panic!("{e}"));
-        let t = takeoff(&sp, &Settings::default(), &cadaddy_doc::bimspec::BimTypes::default());
+        let t = takeoff(&sp, &Settings::default(), &cadaddy_doc::bimspec::BimTypes::default(), None);
         let ft: f64 = t.ducts.values().map(|r| r.length_ft).sum();
         assert!((ft - 30.0).abs() < 1e-9, "10 ft across and 20 ft up: {ft}");
     }

@@ -9,6 +9,7 @@
 #[path = "../helper.rs"]
 mod helper;
 
+mod accessory_walls;
 mod accessreach;
 mod agentready_hotel;
 mod arch_read;
@@ -21,6 +22,7 @@ mod bimux_rw1;
 mod bimwork;
 mod bimwork_levels;
 mod bomtrades;
+mod boxcircuit;
 mod boxfollow;
 mod boxondevice;
 mod branchfeeder;
@@ -36,6 +38,7 @@ mod ceiling_membrane;
 mod ceiling_props;
 mod ceiling_room_type;
 mod ceiling_sheet_plane;
+mod ceiling_zones;
 mod ceilings;
 mod clash_fix_persists;
 mod clash_framing;
@@ -109,6 +112,7 @@ mod propuse;
 mod ptdesign;
 mod puttypads;
 mod racewaygeom;
+mod racewayplace;
 mod racewaysupports;
 mod readerwire;
 mod rebuild_hand_made;

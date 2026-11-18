@@ -21,5 +21,7 @@
   "bubble_text_max_chars": 3,
   "never_layers": ["ANNO", "DIM", "TEXT", "SHX", "GRID", "LEADER", "NOTE", "SYMB", "TITLE", "DEFPOINTS", "MASK", "HATCH", "WALL"],
   "grid_linetypes": ["CENTER", "DASHDOT", "PHANTOM"],
+  "trade_pen_layers": ["A-WALL", "ANNO"],
+  "trade_pen_source": "a print's import puts linework on a layer by its look (a heavy line on the walls', a short one on annotation's): on a trade's plan over its screened architecture, the trade's dark pen on these layers is the trade's (Q6706); lettering strokes and the rest of never_layers stay out",
   "max_followed": 20000
 }

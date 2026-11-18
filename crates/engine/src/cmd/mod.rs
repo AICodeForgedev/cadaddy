@@ -273,6 +273,7 @@ pub(crate) mod underceiling;
 pub(crate) mod underlay;
 mod unitmarks;
 mod unittypes;
+mod unplacedequip;
 pub(crate) mod utilityxfmr;
 pub mod validate;
 pub(crate) mod validate_basis;

@@ -26,6 +26,7 @@ mod pulllist;
 mod schedarith;
 mod schedules3d;
 mod takeoff_device_lines;
+mod takeoff_follows_elements;
 mod takeoff_mep_handles;
 mod valueeng;
 mod xlsx_link;
