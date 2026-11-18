@@ -9,6 +9,7 @@
 #[path = "../helper.rs"]
 mod helper;
 
+mod accessory_walls;
 mod accessreach;
 mod agentready_hotel;
 mod arch_read;
@@ -35,6 +36,7 @@ mod ceiling_membrane;
 mod ceiling_props;
 mod ceiling_room_type;
 mod ceiling_sheet_plane;
+mod ceiling_zones;
 mod ceilings;
 mod clash_fix_persists;
 mod clash_framing;
@@ -64,6 +66,7 @@ mod feederfollow;
 mod feederwire;
 mod fittings_across_systems;
 mod fixturekinds;
+mod floor_assembly_layers;
 mod floorassembly;
 mod floorboxfeed;
 mod floorjoists;

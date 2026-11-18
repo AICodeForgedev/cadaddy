@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use cadaddy_walk3d::FixtureType;
+use cadaddy_walk3d::{FixtureType, PoleLightType};
 
 use super::gridtable::GridTable;
 
@@ -257,6 +257,128 @@ pub(crate) fn fixture_types(t: &GridTable, plan_tags: &BTreeSet<String>) -> (Vec
     }
     (out, no_subs)
 }
+
+/// The site pole lights a luminaire table gives (Q6787): a table with an arrangement or a pole
+/// column (a site lighting schedule, a lighting calculation's table), each row by the label its
+/// plan prints (`SA 2@180`, spaces and all): its heads and their angle
+/// ([`super::sitework::arrangement`]: its arrangement cell, else its label), the heads' mounting
+/// height above grade, its pole, each head's watts. `page`: the texts of its sheet, where a note
+/// may give the pole's and base's heights (`(20' POLE + 2' BASE)`), for the rows on a pole whose
+/// mounting height they make.
+pub(crate) fn pole_lights(t: &GridTable, page: &[cadaddy_mepfix::sheet_facts::TextItem]) -> Vec<PoleLightType> {
+    use super::sitework;
+    let arrangement = t.column(&["ARRANG"]);
+    let pole = t.column(&["POLE"]);
+    if arrangement.is_none() && pole.is_none() {
+        return Vec::new();
+    }
+    let label = t.column(&["LABEL"]).or_else(|| mark_column(t, &BTreeSet::new()));
+    let height = t
+        .column(&["MTG"])
+        .or_else(|| t.column(&["MOUNTING", "HEIGHT"]))
+        .or_else(|| t.column(&["MOUNTING", "HT"]))
+        .or_else(|| t.headers.iter().position(|h| h.trim().eq_ignore_ascii_case("MH")));
+    let watts = t.column(&["WATT"]);
+    let desc = t.column(&["DESCRIPTION"]).filter(|c| Some(*c) != label);
+    let qty = quantity_column(t);
+    let note = page.iter().take(MAX_SHEET_TEXTS).filter(|x| x.value.to_ascii_uppercase().contains("POLE")).find_map(|x| {
+        let line = line_of(page, x);
+
+        sitework::pole_and_base_ft(&line.to_ascii_uppercase()).map(|(p, b)| (p, b, line))
+    });
+    let source = format!("{} {}", t.sheet, t.title.trim());
+    let mut out: Vec<PoleLightType> = Vec::new();
+    for r in t.rows.iter().take(MAX_TYPES) {
+        let lb = t.cell(r, label).split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+        if lb.is_empty() || lb.chars().count() > MAX_POLE_LABEL || !lb.chars().any(|c| c.is_ascii_alphabetic()) || out.iter().any(|p| p.label == lb) {
+            continue;
+        }
+        let arr = t.cell(r, arrangement).to_string();
+        let pole_text = t.cell(r, pole).to_ascii_uppercase();
+        // A row its pole column leaves blank (`-`, `N/A`) with no arrangement is no pole light (a
+        // wall pack in a site lighting schedule).
+        let blank = |v: &str| {
+            v.trim().is_empty() || v.chars().all(|c| !c.is_ascii_alphanumeric()) || NOT_GIVEN.contains(&v.trim().to_ascii_uppercase().as_str())
+        };
+        if pole.is_some() && blank(&pole_text) && blank(&arr) {
+            continue;
+        }
+        let (heads, spread) = sitework::arrangement(&format!("{arr} {lb}"));
+        let mounting = sitework::feet_cell(t.cell(r, height));
+        let fixture = lb.split(' ').next().unwrap_or("").split('@').next().unwrap_or("").to_string();
+        let mut p = PoleLightType {
+            fixture: if fixture.is_empty() { lb.clone() } else { fixture },
+            label: lb,
+            arrangement: arr,
+            heads: heads.unwrap_or(1).try_into().unwrap_or(1),
+            spread_deg: spread,
+            mounting_height_ft: mounting,
+            pole_ft: sitework::pole_height_ft(&pole_text),
+            pole: pole_text,
+            watts: t.cell(r, watts).split_whitespace().next().and_then(|w| w.parse::<f64>().ok()).filter(|w| w.is_finite() && *w > 0.0),
+            description: t.cell(r, desc).to_string(),
+            quantity: qty.and_then(|_| t.cell(r, qty).trim().parse::<u32>().ok()).filter(|q| *q > 0 && *q < 100_000),
+            source: source.clone(),
+            ..PoleLightType::default()
+        };
+        // The note's pole and base, where they make this row's mounting height (or it gives none).
+        if let Some((pf, bf, text)) = &note
+            && !sitework::mounts_on_building(&p.pole)
+            && p.mounting_height_ft.is_none_or(|m| (m - pf - bf).abs() <= POLE_NOTE_TOLERANCE_FT)
+        {
+            p.pole_ft = Some(*pf);
+            p.base_ft = Some(*bf);
+            p.pole_source = format!("{} note \"{text}\"", t.sheet);
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// The line a text is a word of: the texts of its height on its baseline either side of it,
+/// left to right, a few heights apart at most (a PDF prints a note word by word).
+fn line_of(page: &[cadaddy_mepfix::sheet_facts::TextItem], t: &cadaddy_mepfix::sheet_facts::TextItem) -> String {
+    let h = if t.height.is_finite() && t.height > 0.0 { t.height } else { return t.value.trim().to_string() };
+    let mut on: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = page
+        .iter()
+        .take(MAX_SHEET_TEXTS)
+        .filter(|x| (x.at.y - t.at.y).abs() <= LINE_BASELINE_H * h && (x.height - h).abs() <= LINE_HEIGHT_RATIO * h && x.rotation.abs() < 0.05)
+        .collect();
+    on.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+    // The run of words through `t`: each next one starts within a few heights of the last's end.
+    let width = |x: &cadaddy_mepfix::sheet_facts::TextItem| x.value.chars().count() as f64 * x.height * LINE_CHAR_W;
+    let Some(at) = on.iter().position(|x| std::ptr::eq(*x, t)) else { return t.value.trim().to_string() };
+    let (mut lo, mut hi) = (at, at);
+    while let (Some(k), Some(cur)) = (lo.checked_sub(1), on.get(lo)) {
+        match on.get(k) {
+            Some(prev) if cur.at.x - (prev.at.x + width(prev)) <= LINE_GAP_H * h => lo = k,
+            _ => break,
+        }
+    }
+    while let (Some(cur), Some(next)) = (on.get(hi), on.get(hi + 1)) {
+        if next.at.x - (cur.at.x + width(cur)) <= LINE_GAP_H * h {
+            hi += 1;
+        } else {
+            break;
+        }
+    }
+    on.get(lo..=hi).unwrap_or_default().iter().map(|x| x.value.trim()).filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Words of one line: baselines this many heights apart at most, heights this share apart, gaps
+/// this many heights at most; a character about this share of its height wide.
+const LINE_BASELINE_H: f64 = 0.3;
+const LINE_HEIGHT_RATIO: f64 = 0.2;
+const LINE_GAP_H: f64 = 3.0;
+const LINE_CHAR_W: f64 = 0.6;
+
+/// A table cell that gives nothing.
+const NOT_GIVEN: [&str; 3] = ["N/A", "NA", "NONE"];
+
+/// A pole light's label, at most (characters): `SA 2@180`, never a note row.
+const MAX_POLE_LABEL: usize = 24;
+/// A note's pole and base make a row's mounting height within this (ft).
+const POLE_NOTE_TOLERANCE_FT: f64 = 0.5;
 
 /// A numbered type mark's most digits (`12`; a three-digit number there is a voltage).
 const MAX_NUMBERED_MARK: usize = 2;
@@ -1045,5 +1167,65 @@ mod tests {
             |v: &str| cadaddy_mepfix::sheet_facts::TextItem { value: v.into(), at: cadaddy_geom::Vec2::new(0.0, 0.0), height: 0.1, rotation: 0.0 };
         assert!(prints_calculation(&[t("PARKING LOT"), t("Max / Min")]));
         assert!(!prints_calculation(&[t("LIGHTING PLAN"), t("MINIMUM 1 FC AT EGRESS")]));
+    }
+
+    /// Q6787: a lighting calculation's luminaire table (SYMBOL | QTY | LABEL | ARRANGEMENT | LLF |
+    /// DESCRIPTION | LUM. WATTS | EPA | MTG HEIGHT | POLE TYPE) gives the site pole lights by the
+    /// labels its plan prints (a label with its arrangement in it, spaces and all): each one's
+    /// heads and their angle, the heads' height above grade, the pole, each head's watts. The
+    /// sheet's note gives the pole and the base where they make a row's mounting height; a light
+    /// on the building takes none.
+    #[test]
+    fn a_calculation_tables_arrangement_and_mounting_height_are_its_pole_lights() {
+        let row = |c: &[&str]| c.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let tb = GridTable {
+            headers: row(&["Symbol", "Qty", "Label", "Arrangement", "LLF", "Description", "Lum. Watts", "EPA", "Mtg Height", "Pole Type"]),
+            rows: vec![
+                row(&["", "4", "SA 2@180", "BACK-BACK", "0.850", "AREA LIGHT TYPE 4", "110", "0.555", "22", "SQ-20-STEEL"]),
+                row(&["", "1", "SA", "SINGLE", "0.850", "AREA LIGHT TYPE 4", "110", "1.110", "22", "SQ-20-STEEL"]),
+                row(&["", "1", "SA@90", "2 @ 90 degrees", "0.850", "AREA LIGHT TYPE 4", "110", "1.110", "22", "SQ-20-STEEL"]),
+                row(&["", "2", "WB", "SINGLE", "0.850", "WALL LIGHT", "40", "0.555", "14", "on building"]),
+                row(&["", "3", "WP", "", "0.850", "WALL PACK", "20", "0.555", "", "N/A"]),
+            ],
+            sheet: "E-7".into(),
+            title: "Luminaire Schedule".into(),
+            ..GridTable::default()
+        };
+        // The sheet's note, printed word by word (as a PDF may), and another line under it.
+        let word = |v: &str, x: f64, y: f64| cadaddy_mepfix::sheet_facts::TextItem {
+            value: v.into(),
+            at: cadaddy_geom::Vec2::new(x, y),
+            height: 0.1,
+            rotation: 0.0,
+        };
+        let note = [
+            word("(20'", 1.0, 1.0),
+            word("Pole", 1.4, 1.0),
+            word("+", 1.8, 1.0),
+            word("2'", 1.95, 1.0),
+            word("Base)", 2.2, 1.0),
+            word("Pole Fixtures Are Full Cutoff", 1.0, 0.8),
+        ];
+        let poles = pole_lights(&tb, &note);
+        let got: Vec<(&str, &str, u32, Option<f64>, Option<f64>)> =
+            poles.iter().map(|p| (p.label.as_str(), p.fixture.as_str(), p.heads, p.spread_deg, p.mounting_height_ft)).collect();
+        assert_eq!(
+            got,
+            [
+                ("SA 2@180", "SA", 2, Some(180.0), Some(22.0)),
+                ("SA", "SA", 1, None, Some(22.0)),
+                ("SA@90", "SA", 2, Some(90.0), Some(22.0)),
+                ("WB", "WB", 1, None, Some(14.0))
+            ],
+            "{poles:#?}"
+        );
+        let sa = poles.first().unwrap_or_else(|| panic!("{poles:#?}"));
+        assert_eq!((sa.pole_ft, sa.base_ft, sa.watts, sa.quantity), (Some(20.0), Some(2.0), Some(110.0), Some(4)));
+        assert_eq!((sa.pole.as_str(), sa.description.as_str(), sa.source.as_str()), ("SQ-20-STEEL", "AREA LIGHT TYPE 4", "E-7 Luminaire Schedule"));
+        assert!(sa.pole_source.contains("(20' Pole + 2' Base)"), "{sa:?}");
+        let wb = poles.last().unwrap_or_else(|| panic!("{poles:#?}"));
+        assert_eq!((wb.pole.as_str(), wb.pole_ft, wb.base_ft), ("ON BUILDING", None, None));
+        // A schedule with neither an arrangement nor a pole column gives none.
+        assert!(pole_lights(&table(), &[]).is_empty());
     }
 }

@@ -675,6 +675,68 @@ pub(crate) fn regrade(sp: &mut BuildingSpec, slab: &str, grade: Option<&Grade>) 
     out
 }
 
+/// The site poles laid on finished grade (Q6787): what moved.
+#[derive(Debug, Default)]
+pub(crate) struct PolesGraded {
+    /// The poles whose grade changed (their tags, upper case).
+    pub moved: BTreeSet<String>,
+    /// Poles laid on a grade read, and those with no grade near (left on the floor, unsure).
+    pub laid: usize,
+    pub unsure: usize,
+}
+
+/// The electrical site poles (`pole` site equipment on the slab level), each with its base and
+/// its heads, laid on finished grade at the pole (Q6787): the base stands on grade, its top its
+/// height above grade; the pole on the base; the heads at their mounting height above grade.
+/// Each pole remembers the grade it was laid on (its `GRADE FT` property, feet from the slab
+/// level's floor), so laying it again moves it only by the difference. No grade near a pole: it
+/// stays on the floor as if grade were there, and says so.
+pub(crate) fn poles_on_grade(sp: &mut BuildingSpec, slab: &str, grade: Option<&Grade>) -> PolesGraded {
+    let mut out = PolesGraded::default();
+    let datum = grade.map(|g| format!("{} ({}; {} grade(s))", g.datum, g.sheets.join(", "), g.pts.len())).unwrap_or_default();
+    let mut shifts: Vec<(String, f64, String)> = Vec::new();
+    for e in sp.mep.equipment.iter_mut().take(MAX_RUNS) {
+        if e.kind != "pole" || !e.level.eq_ignore_ascii_case(slab) || !super::utilityxfmr::is_site(e) {
+            continue;
+        }
+        let c = [(e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0];
+        let Some(z) = grade.and_then(|g| g.at(c)).filter(|z| z.is_finite()) else {
+            out.unsure += 1;
+            continue;
+        };
+        let was = e.properties.get(GRADE_FT).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0);
+        let delta = z - was;
+        let note = format!("finished grade {z:+.2} ft from the floor of {slab} at the pole, read from {datum}");
+        e.bottom_ft += delta;
+        e.properties.insert(GRADE_FT.into(), format!("{z:.3}"));
+        e.properties.insert("GRADE".into(), note.clone());
+        e.sources.insert("grade".into(), format!("{note}; {}", rules().source));
+        out.laid += 1;
+        if delta.abs() > 1e-6 {
+            out.moved.insert(e.tag.to_ascii_uppercase());
+        }
+        shifts.push((e.tag.to_ascii_uppercase(), delta, note));
+    }
+    for (tag, delta, note) in &shifts {
+        for c in sp.concrete.elements.iter_mut().filter(|c| c.kind == "pole_base" && c.equipment.eq_ignore_ascii_case(tag)) {
+            c.top_ft += delta;
+        }
+        for t in sp.tags.iter_mut().filter(|t| t.fields.get("pole").is_some_and(|v| v.value.eq_ignore_ascii_case(tag))) {
+            let at = t.fields.get("mount_height_in").and_then(|v| v.value.parse::<f64>().ok()).filter(|v| v.is_finite());
+            if let Some(h) = at {
+                let v = h + delta * 12.0;
+                let r = (v * 10.0).round() / 10.0;
+                t.set("mount_height_in", if (r - r.round()).abs() < 1e-9 { format!("{r:.0}") } else { format!("{r:.1}") }, "rule");
+            }
+            t.set("grade", note.clone(), "rule");
+        }
+    }
+    out
+}
+
+/// The grade a pole was laid on, feet from its level's floor (its property).
+const GRADE_FT: &str = "GRADE FT";
+
 impl Regraded {
     pub(crate) fn json(&self) -> Value {
         json!({
@@ -869,5 +931,59 @@ mod tests {
         // Beyond the surface: the grades within reach; far from any, none.
         assert!(g.at([-60.0, 240.0]).is_some_and(|z| (z + 1.0).abs() < 1e-9));
         assert!(g.at([-5_000.0, 240.0]).is_none());
+    }
+
+    /// Q6787: a site pole laid on finished grade 1.5 ft below the floor: its base's top, the pole
+    /// on it and its heads all come down by that, each saying the grade it stands on; laid again
+    /// it stays. A pole with no grade near stays on the floor, unsure.
+    #[test]
+    fn a_site_pole_its_base_and_its_heads_stand_on_finished_grade() {
+        use cadaddy_walk3d::tags::ElementTag;
+        let mut sp = BuildingSpec { units_per_foot: 12.0, ..BuildingSpec::default() };
+        let pole = |tag: &str, at: [f64; 2]| {
+            let mut e = cadaddy_walk3d::MepEquipment {
+                tag: tag.into(),
+                kind: "pole".into(),
+                level: "Level 1".into(),
+                min: [at[0] - 2.5, at[1] - 2.5],
+                max: [at[0] + 2.5, at[1] + 2.5],
+                bottom_ft: 2.0,
+                height_ft: 20.0,
+                ..cadaddy_walk3d::MepEquipment::default()
+            };
+            e.sources.insert(super::super::utilityxfmr::SITE_SOURCE.into(), "outside the building".into());
+            e
+        };
+        sp.mep.equipment = vec![pole("POLE-1", [120.0, 120.0]), pole("POLE-2", [90_000.0, 90_000.0])];
+        sp.concrete.elements.push(cadaddy_walk3d::ConcreteElement {
+            id: "SITE-POLE-BASE-1".into(),
+            kind: "pole_base".into(),
+            level: "Level 1".into(),
+            top_ft: 2.0,
+            equipment: "POLE-1".into(),
+            ..cadaddy_walk3d::ConcreteElement::default()
+        });
+        for k in 0..2 {
+            let mut t = ElementTag { id: format!("device:Level 1:{k}"), kind: "device".into(), level: "Level 1".into(), ..ElementTag::default() };
+            t.set("pole", "POLE-1", "rule");
+            t.set("mount_height_in", "264", "rule");
+            sp.tags.push(t);
+        }
+        // Flat grade 1.5 ft under the floor round the first pole.
+        let pts: Vec<[f64; 3]> = [[0.0, 0.0], [480.0, 0.0], [480.0, 480.0], [0.0, 480.0]].iter().map(|p| [p[0], p[1], -1.5]).collect();
+        let g = Grade::new(pts, 12.0, vec!["C-101".into()], "finished floor 600.00".into());
+        let done = poles_on_grade(&mut sp, "Level 1", Some(&g));
+        assert_eq!((done.laid, done.unsure, done.moved.len()), (1, 1, 1));
+        let p1 = sp.mep.equipment.first().unwrap_or_else(|| panic!("{sp:?}"));
+        assert!((p1.bottom_ft - 0.5).abs() < 1e-9, "{p1:?}");
+        assert!(p1.properties.get("GRADE").is_some_and(|v| v.contains("-1.50 ft")), "{p1:?}");
+        assert!(sp.concrete.elements.iter().all(|c| (c.top_ft - 0.5).abs() < 1e-9));
+        assert!(sp.tags.iter().all(|t| t.fields.get("mount_height_in").is_some_and(|f| f.value == "246")), "{:?}", sp.tags);
+        assert!(sp.tags.iter().all(|t| t.fields.get("grade").is_some_and(|f| f.value.contains("C-101"))));
+        assert!(sp.mep.equipment.get(1).is_some_and(|e| (e.bottom_ft - 2.0).abs() < 1e-9));
+        // Laid again: nothing moves.
+        let again = poles_on_grade(&mut sp, "Level 1", Some(&g));
+        assert!(again.moved.is_empty() && again.laid == 1);
+        assert!(sp.mep.equipment.first().is_some_and(|e| (e.bottom_ft - 0.5).abs() < 1e-9));
     }
 }
