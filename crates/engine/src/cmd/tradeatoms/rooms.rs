@@ -5,7 +5,9 @@
 
 use super::*;
 
+mod accessories;
 mod membrane;
+mod zones;
 
 /// Most rooms and ceilings laid out.
 const MAX_ROOMS: usize = 100_000;
@@ -148,7 +150,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         ceilings(d, sp, r, ctx, batch, want, upf, k);
     }
     if want("specialties") {
-        accessories(sp, r, ctx, batch, upf, k);
+        accessories(d, sp, r, ctx, batch, k);
     }
 }
 
@@ -169,10 +171,14 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
         let polys: Vec<(Vec<Vec2>, f64)> = geo::flat_faces(m);
         let Some(z) = polys.iter().map(|p| p.1).reduce(f64::min) else { continue };
         let polys: Vec<Vec<Vec2>> = polys.into_iter().filter(|p| (p.1 - z).abs() < 1e-6).map(|p| p.0).collect();
-        let area = polys.iter().map(|p| cadaddy_geom::shoelace(p).abs()).sum::<f64>() / (upf * upf);
-        if area < 1.0 {
+        let own_area = polys.iter().map(|p| cadaddy_geom::shoelace(p).abs()).sum::<f64>() / (upf * upf);
+        if own_area < 1.0 {
             continue;
         }
+        // Its own zone (Q6784): its outline less the zones of the reflected ceiling plan in it
+        // (a ceiling split out of it, a soffit, one drawn twice): its quantities are the zone's.
+        let zone = zones::zone_of(&polys, e.handle, &level, ctx);
+        let area = zone.area / (upf * upf);
         let room = super::super::bimlook::made_tag(e, "room").map(str::to_string).filter(|x| !x.is_empty()).or_else(|| {
             let c = polys.first().map(|p| centroid(p))?;
             ctx.room_at(&level, c).map(Ctx::room_label)
@@ -195,12 +201,26 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
         if matches!(ct.map(|t| t.kind), Some(cadaddy_walk3d::CeilingKind::Open)) {
             continue;
         }
-        let per: f64 = polys.iter().map(|p| perimeter(p)).sum::<f64>() / upf;
-        let c0 = polys.first().map(|p| centroid(p)).unwrap_or(Vec2::ZERO);
+        // Its perimeter: its zone's outline (a built ceiling is triangles: never theirs).
+        let per: f64 = zone.perimeter() / upf;
+        let c0 = if zone.main_loop().len() >= 3 { centroid(zone.main_loop()) } else { polys.first().map(|p| centroid(p)).unwrap_or(Vec2::ZERO) };
+        let room_el = ctx.room_at(&level, c0);
+        tally_zone(batch, room_el, &zone, area, upf);
+        if area < 1.0 {
+            // Wholly another zone's (drawn twice, or every part split out of it): nothing of its own.
+            continue;
+        }
         if grid {
             if !want("finishes") {
                 continue;
             }
+            // The wall angle runs where the lay-in zone meets the walls (its room's outline, else
+            // its own outline), not along the edge it shares with another zone.
+            let walls: &[Vec<Vec2>] = match room_el {
+                Some(r) => std::slice::from_ref(&r.outline),
+                None => &zone.own,
+            };
+            let wall_angle = zones::along(&zone, walls, upf) / upf;
             let tile = ct.and_then(|t| t.grid_in).unwrap_or_else(|| {
                 let v = r.nums("finishes.act_tile_in");
                 [v.first().copied().unwrap_or(24.0), v.get(1).copied().unwrap_or(24.0)]
@@ -218,7 +238,8 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             p.area_sf = area;
             p.qty = (area / tile_sf).ceil();
             p.ty = ty_name.clone();
-            p.custom = Some(plate(polys.first().map(Vec::as_slice).unwrap_or(&[]), z - 0.75 * k, 0.75 * k));
+            p = zone_props(p, &zone, area, upf);
+            p.custom = Some(plate(zone.main_loop(), z - 0.75 * k, 0.75 * k));
             let ti = batch.push(p);
             let mains = area / r.num("finishes.grid_main_spacing_ft", 4.0).max(1.0);
             let short = tile[0].min(tile[1]) / 12.0;
@@ -226,12 +247,20 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             for (kind, item, len) in [
                 ("grid_main", "ceiling grid main runner", mains),
                 ("grid_tee", "ceiling grid cross tee", tees),
-                ("wall_angle", "ceiling wall angle", per),
+                ("wall_angle", "ceiling wall angle", wall_angle),
             ] {
                 let mut g = Piece::new("finishes", kind, item, &level, r.source("finishes.grid_main_spacing_ft"));
                 g.host = Some(e.handle);
                 g.room = room.clone();
                 g.length_ft = len;
+                if kind == "wall_angle" {
+                    g = g
+                        .computed("zone_perimeter_ft", num_text((per * 100.0).round() / 100.0))
+                        .computed("along_walls_ft", num_text((wall_angle * 100.0).round() / 100.0))
+                        .computed("walls_from", if room_el.is_some() { "its room's outline" } else { "its own outline (no room)" });
+                } else {
+                    g = zone_props(g, &zone, area, upf);
+                }
                 g.blocks.push(marker(c0, 1.0 * k, z - 2.0 * k, 1.0 * k));
                 let gi = batch.push(g);
                 batch.link(gi, ti);
@@ -336,6 +365,7 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
                 p.room = room.clone();
                 p.ty = if coat == 1 && coats > 1 { "primer".into() } else { "finish coat".into() };
                 p.area_sf = area;
+                p = zone_props(p, &zone, area, upf);
                 p = p.computed("coat", coat.to_string()).computed("face", "ceiling");
                 p.custom = Some(plate(polys.first().map(Vec::as_slice).unwrap_or(&[]), face - 0.02 * k * (coat as f64 + 1.0), 0.02 * k));
                 batch.push(p);
@@ -343,10 +373,86 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
         }
     }
     super::ceilboard::board(d, &boards, r, batch, upf, k);
+    close_zones(batch, ctx);
 }
 
 /// Most ceilings listed in the check whose ceiling height and stacked finish disagree.
 const MAX_LISTED: usize = 40;
+
+/// A ceiling piece's zone (Q6784): its area, and what the zones in it took out of its outline.
+fn zone_props(p: Piece, zone: &zones::Zone, area_sf: f64, upf: f64) -> Piece {
+    let r2 = |v: f64| num_text((v * 100.0).round() / 100.0);
+    let mut p = p.computed("zone_area_sf", r2(area_sf));
+    if !zone.by.is_empty() {
+        p = p
+            .computed("zone_cut_sf", r2(zone.cut() / (upf * upf)))
+            .computed("zone_cut_by", zone.by.iter().take(16).map(|h| h.hex()).collect::<Vec<_>>().join(" "));
+    }
+    if zone.too_complex {
+        p = p.computed("zone_note", "outline too complex to cut: its own outline kept");
+    }
+    p
+}
+
+/// Count each ceiling's zone for the build's check (`ceilingZones`, Q6784): every ceiling of the
+/// reflected ceiling plan its own, with its own area; the zones taken out of another; and per room
+/// the ceilings' zone areas summed (checked against each room's area once all are in).
+fn tally_zone(batch: &mut Batch, room: Option<&RoomEl>, zone: &zones::Zone, area_sf: f64, upf: f64) {
+    let c = batch.checks.entry("ceilingZones".to_string()).or_insert_with(|| {
+        json!({"rule": "each ceiling zone of the reflected ceiling plan is its own ceiling: its quantities from its own area and edges", "ceilings": 0, "cut": 0, "cutSf": 0.0, "wholeInAnother": 0, "tooComplex": 0, "byRoom": {}})
+    });
+    let bump = |c: &mut Value, key: &str, by: f64| {
+        let n = c.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        c[key] = json!(((n + by) * 100.0).round() / 100.0);
+    };
+    bump(c, "ceilings", 1.0);
+    if !zone.by.is_empty() {
+        bump(c, "cut", 1.0);
+        bump(c, "cutSf", zone.cut() / (upf * upf));
+    }
+    if area_sf < 1.0 {
+        bump(c, "wholeInAnother", 1.0);
+    }
+    if zone.too_complex {
+        bump(c, "tooComplex", 1.0);
+    }
+    if let Some(k) = room.map(|r| r.handle.hex())
+        && let Some(by) = c.get_mut("byRoom").and_then(Value::as_object_mut)
+        && (by.len() < MAX_ROOMS || by.contains_key(&k))
+    {
+        let n = by.get(&k).and_then(Value::as_f64).unwrap_or(0.0);
+        by.insert(k, json!(n + area_sf));
+    }
+}
+
+/// The check over the rooms once every ceiling is counted (Q6784): per room the sum of its
+/// ceilings' zone areas against its area; the rooms over it (an area counted twice) listed.
+fn close_zones(batch: &mut Batch, ctx: &Ctx) {
+    let Some(c) = batch.checks.get_mut("ceilingZones") else { return };
+    let by = c.get("byRoom").and_then(Value::as_object).cloned().unwrap_or_default();
+    let upf = ctx.upf;
+    let (mut checked, mut over, mut listed) = (0usize, 0usize, Vec::new());
+    for rm in ctx.rooms.iter().take(MAX_ROOMS) {
+        let label = Ctx::room_label(rm);
+        let Some(sum) = by.get(&rm.handle.hex()).and_then(Value::as_f64) else { continue };
+        let room_sf = cadaddy_geom::shoelace(&rm.outline).abs() / (upf * upf);
+        checked += 1;
+        if sum > room_sf * 1.01 + 1.0 {
+            over += 1;
+            if listed.len() < MAX_LISTED {
+                listed.push(
+                    json!({"level": rm.level, "room": label, "roomSf": (room_sf * 10.0).round() / 10.0, "ceilingsSf": (sum * 10.0).round() / 10.0}),
+                );
+            }
+        }
+    }
+    if let Some(o) = c.as_object_mut() {
+        o.remove("byRoom");
+        o.insert("roomsChecked".into(), json!(checked));
+        o.insert("roomsOverCounted".into(), json!(over));
+        o.insert("overCounted".into(), json!(listed));
+    }
+}
 
 /// Count how a ceiling hangs for the build's check (`ceilingMembranes`): stacked under the
 /// framing or hung at its height, and where the room's ceiling height and the finish as stacked
@@ -579,9 +685,12 @@ fn unit_rooms<'a>(sp: &BuildingSpec, ctx: &'a Ctx) -> Vec<(&'a RoomEl, String)> 
 }
 
 /// The toilet accessories the submittals list, in the rooms their titles name: a unit's rooms
-/// (guest rooms) or the public toilets. Each room in scope takes its share of the listed
-/// quantity; a quantity smaller than the rooms goes to the accessible units first.
-fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: f64, k: f64) {
+/// (guest rooms) or the public toilets. A quantity of one or more each takes the rooms in scope
+/// a share each; a smaller one goes to the rooms of the class (accessible or not) whose number it
+/// matches best (`4` grab bars to the 4 accessible units, `40` shower rods to the 40 others).
+/// Each piece goes on a wall face of its room by its kind's rule ([`accessories`]): beside the
+/// fixture it is set by, at its mounting height; never at the room's centre (Q6795).
+fn accessories(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, k: f64) {
     let items: Vec<&Fact> = r.facts_of("specialties.accessory").collect();
     if items.is_empty() {
         batch.missing.insert("toilet accessories".into(), "no toilet accessory submittal read (bim.atoms.docs)".into());
@@ -599,17 +708,25 @@ fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: 
             public_words.iter().any(|w| if w.contains(' ') { name.contains(w.as_str()) } else { words.contains(&w.as_str()) })
         })
         .collect();
-    let accessible = |ty: &str| {
-        let u = ty.to_ascii_uppercase();
-        u.contains("ADA") || u.contains("ACCESSIBLE") || u.contains("HC")
+    let fixtures = accessories::fixtures(d, r);
+    let walls = accessories::walls(d);
+    let among = accessories::Among::new(r, &fixtures, &walls, &sp.mount_notes);
+    let kinds = accessories::kinds(r);
+    let acc_words = r.words("specialties.accessible_words");
+    // An accessible room: its unit type says so, or a fixture in it does.
+    let accessible = |ty: &str, rm: &RoomEl| {
+        let p = accessories::padded(ty);
+        acc_words.iter().any(|w| p.contains(&accessories::padded(w))) || among.in_room(rm).iter().any(|f| f.accessible)
     };
     let mut unplaced = 0.0;
+    let mut nth: BTreeMap<Handle, usize> = BTreeMap::new();
+    let (mut on_fixture, mut on_room_wall) = (0usize, 0usize);
     for f in items {
         let Some(n) = f.number.filter(|n| *n >= 1.0) else { continue };
         let scope: Vec<(&RoomEl, bool)> = if f.scope.contains("unit rooms") {
-            units.iter().map(|(rm, ty)| (*rm, accessible(ty))).collect()
+            units.iter().map(|(rm, ty)| (*rm, accessible(ty, rm))).collect()
         } else if f.scope.contains("public") {
-            public.iter().map(|rm| (*rm, false)).collect()
+            public.iter().map(|rm| (*rm, accessible("", rm))).collect()
         } else {
             Vec::new()
         };
@@ -617,14 +734,35 @@ fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: 
             unplaced += n;
             continue;
         }
-        let rooms: Vec<&RoomEl> = if n < scope.len() as f64 && scope.iter().any(|(_, a)| *a) {
-            scope.iter().filter(|(_, a)| *a).map(|(rm, _)| *rm).collect()
+        let rooms: Vec<(&RoomEl, bool)> = if n < scope.len() as f64 {
+            // The class whose rooms the quantity shares out best, then the one taking fewer
+            // each (one a room before two), then the accessible; a class it would give more
+            // than a room takes (`specialties.max_per_room`) is not its.
+            let most = r.num("specialties.max_per_room", 4.0);
+            let class = |a: bool| scope.iter().copied().filter(|(_, x)| *x == a).collect::<Vec<_>>();
+            let fit = |c: &[(&RoomEl, bool)]| {
+                let per = (n / c.len().max(1) as f64).round().max(1.0);
+                if c.is_empty() || per > most {
+                    return (f64::INFINITY, f64::INFINITY);
+                }
+                ((per * c.len() as f64 - n).abs(), per)
+            };
+            let (acc, std) = (class(true), class(false));
+            let (fa, fs) = (fit(&acc), fit(&std));
+            if fa.0.is_infinite() && fs.0.is_infinite() {
+                scope
+            } else if fa.0.total_cmp(&fs.0).then(fa.1.total_cmp(&fs.1)).is_le() {
+                acc
+            } else {
+                std
+            }
         } else {
-            scope.iter().map(|(rm, _)| *rm).collect()
+            scope
         };
-        let per = (n / rooms.len() as f64).round().max(1.0);
+        let per = (n / rooms.len().max(1) as f64).round().max(1.0);
+        let kind = accessories::kind_of(&kinds, &f.scope, &f.value);
         let mut left = n;
-        for rm in rooms.iter() {
+        for (rm, acc) in rooms.iter() {
             if left < 1.0 {
                 break;
             }
@@ -634,13 +772,37 @@ fn accessories(sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, upf: 
             p.host = Some(rm.handle);
             p.room = Ctx::room_label(rm);
             p.qty = q;
-            p = p.computed("position", "the room's centre: the documents give no position").computed("rooms", f.scope.clone());
-            let c = centroid(&rm.outline);
-            p.blocks.push(marker(c, 4.0 * k, rm.z + 4.0 * upf, 4.0 * k));
+            p = p.computed("rooms", f.scope.clone());
+            match kind {
+                Some(kd) => {
+                    let i = nth.entry(rm.handle).or_insert(0);
+                    let at = among.place(kd, rm, *acc, *i, k);
+                    *i += 1;
+                    if at.by_fixture {
+                        on_fixture += 1;
+                    } else {
+                        on_room_wall += 1;
+                    }
+                    p.ty = kd.kind.clone();
+                    p = p.computed("position", at.position).computed("mount_height", at.height).computed("position_made", "inferred");
+                    if let Some(w) = at.wall {
+                        p.touches.push(w);
+                    }
+                    p.blocks.push(at.block);
+                }
+                None => {
+                    unplaced += q;
+                    continue;
+                }
+            }
             batch.push(p);
         }
         unplaced += left.max(0.0);
     }
+    batch.checks.insert(
+        "accessories".into(),
+        json!({"by_fixture": on_fixture, "on_room_wall": on_room_wall, "unit_rooms": units.len(), "public_rooms": public.len(), "fixtures": fixtures.len()}),
+    );
     if unplaced > 0.0 {
         batch.notes.push(format!("{unplaced} toilet accessories listed for rooms the model has none of (no unit rooms or public toilets matched)"));
     }

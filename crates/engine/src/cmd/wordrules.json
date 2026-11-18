@@ -3161,8 +3161,17 @@
     ["WASTE", "SAN"],
     ["STORM", "ST"],
     ["VENT", "V"],
-    ["GAS", "G"]
+    ["GAS", "G"],
+    ["GREASE", "SAN"],
+    ["RAINWATER", "ST"],
+    ["CONDENSATE", "CD"],
+    ["COLD", "CW"],
+    ["HOT", "HW"]
    ]
+  },
+  "pipes.size_label_not_pipe_words": {
+   "source": "drafting convention: a size printed alone with one of these words after it is a clearance, a height, an opening or an equipment's size, not a pipe's (`24\" CLEAR`, `18\" AFF`, `36\" MIN`); a size label read alone names its line otherwise (mep.rs `parse_size_label`, Q6706)",
+   "words": ["CLEAR", "CLEARANCE", "AFF", "AFG", "ABOVE", "MIN", "MAX", "MINIMUM", "MAXIMUM", "OC", "WIDE", "HIGH", "DEEP", "THICK", "TALL", "INVERT", "INV", "SERVICE", "SLEEVE", "CURB", "PAD", "SQ", "X", "DIA", "BOLLARD", "DOOR", "LOUVER", "GRILLE"]
   },
   "pipes.sanitary_title_words": {
    "source": "drafting convention: a plan title with one of these words draws the sanitary system (moved from mep.rs)",
@@ -3173,13 +3182,28 @@
     "DWV"
    ]
   },
+  "pipes.size_only_letters": {
+   "source": "drafting convention: printed pipe system codes that name a system only after a size (`1\" G`, `4\"GW`), being too short or too like a word of their own to be a tag alone (a grid label, a note's word); moved from mep.rs `SHORT_ABBR` (Q6706)",
+   "words": ["G", "W", "F", "V", "S", "SW", "GW", "RW", "FW", "CD", "IF", "OD"]
+  },
   "ducts.device_size_words": {
    "source": "drafting convention: a size label with one of these words (or on a line stacked with them) is the size of the air device or opening it names, its neck or face (`30x20 OUTSIDE AIR LOUVER`, `24x24 CURB`), never a duct's, unless it says DUCT (fix-phantom-duct-from-non-duct-lines)",
    "words": ["LOUVER", "LOUVRE", "LVR", "GRILLE", "GRILL", "DIFFUSER", "REGISTER", "CURB", "NECK"]
   },
   "pipes.system_letters": {
-   "source": "Printed pipe system letters → our codes. (trade practice; moved from equip_reader.rs `PIPE_ABBR`)",
+   "source": "Printed pipe system letters → our codes. (trade practice; moved from equip_reader.rs `PIPE_ABBR`; Q6706: the codes plumbing piping legends give domestic water's variants (service hot, soft and filtered cold, ice-maker water), grease and soil waste, rainwater and its overflow, vent through the roof, and condensate)",
    "pairs": [
+    ["SHW", "HW"],
+    ["SCW", "CW"],
+    ["FW", "CW"],
+    ["IF", "CW"],
+    ["SW", "SAN"],
+    ["GW", "SAN"],
+    ["RW", "ST"],
+    ["SRW", "ST"],
+    ["OD", "ST"],
+    ["VTR", "V"],
+    ["CD", "CD"],
     [
      "CW",
      "CW"

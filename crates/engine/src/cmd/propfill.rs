@@ -2076,7 +2076,7 @@ pub(crate) fn outside_floors(d: &Drawing, sp: &BuildingSpec) -> Vec<Outlier> {
 
 /// A device this far outside its level's footprint (feet) is no part of the building as placed: it is
 /// built where it was read and flagged `misplaced`, and the job lists it.
-const OUTSIDE_FLOOR_FT: f64 = 2.0;
+pub(crate) const OUTSIDE_FLOOR_FT: f64 = 2.0;
 
 /// At most this many devices outside the building are checked for a grid bubble under them; the
 /// rest are built and flagged.

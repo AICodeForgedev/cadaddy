@@ -33,6 +33,14 @@ use crate::{Result, Session};
 
 /// Items and lines looked at, at most (hostile drawings).
 const MAX_ITEMS: usize = 20_000;
+/// Two height tags this close (feet) are one ceiling height.
+const ZONE_SAME_FT: f64 = 1.0 / 24.0;
+/// Most height tags read off one plan (they are grouped by area pairwise).
+const MAX_TAGS: usize = 2_000;
+/// A zone of an area is at least this big (sq ft: more than a few tiles round a tag) and at most
+/// this share of the area.
+const ZONE_MIN_SF: f64 = 16.0;
+const ZONE_MAX_SHARE: f64 = 0.95;
 const MAX_LINES: usize = 100_000;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -785,6 +793,8 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
         ents.iter().filter(|e| !is_wall(e)).flat_map(|e| super::perceive::geometry::segments(&[*e]).into_iter().map(|sg| (sg.a, sg.b))).collect();
     let mut ceilings: Vec<(CeilingArea, Vec<Vec2>)> = Vec::new();
     let mut outline_cache = None;
+    // Each height tag's area, traced on the walls.
+    let mut tagged: Vec<(f64, Vec2, Vec<Vec2>)> = Vec::new();
     for (_, t, at, _) in &notes {
         let Some(h) = height_tag(t) else { continue };
         if in_soffit(*at) {
@@ -793,11 +803,80 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
         let Ok(loops) = super::hatch::loops_at_lazy(&walls_only, *at, &mut outline_cache) else { continue };
         let Some(outer) = loops.iter().find(|l| l.outer).or(loops.first()) else { continue };
         let q = cadaddy_geom::Polyline { vertices: outer.vertices.clone(), closed: true }.tessellate(1e-3);
-        if q.len() < 3
-            || ceilings.iter().any(|(_, o)| o.len() == q.len() && Bounds2::from_points(o.iter().copied()) == Bounds2::from_points(q.iter().copied()))
-        {
+        if q.len() >= 3 && tagged.len() < MAX_TAGS {
+            tagged.push((h, *at, q));
+        }
+    }
+    // Two heights in one area the walls close (a lay-in corridor with a gypsum ceiling over its
+    // landing, Q6784): each ceiling zone of the plan is its own. A tag whose height differs from
+    // the area's takes the zone its linework closes round it (the walls and the plan's ceiling
+    // lines; a lay-in zone's grid closes only a tile round its tag, so that tag keeps the area),
+    // when that is a real part of the area; the build takes the zones out of the area's ceiling.
+    let same_outline =
+        |o: &[Vec2], q: &[Vec2]| o.len() == q.len() && Bounds2::from_points(o.iter().copied()) == Bounds2::from_points(q.iter().copied());
+    let mixed = tagged.iter().any(|(h, _, q)| tagged.iter().any(|(h2, _, q2)| (h - h2).abs() > ZONE_SAME_FT && same_outline(q, q2)));
+    let ceiling_lines = mixed.then(|| {
+        let mut wd = (*d).clone();
+        let keep: std::collections::HashSet<Handle> = ents
+            .iter()
+            .filter(|e| {
+                is_wall(e) || matches!(e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_) | EntityKind::Polyline3d(_) | EntityKind::Arc(_))
+            })
+            .map(|e| e.handle)
+            .collect();
+        let drop: Vec<Handle> = wd.model.iter().filter(|e| !keep.contains(&e.handle)).map(|e| e.handle).collect();
+        for h in drop {
+            wd.model.remove(h);
+        }
+        let mut t = Session::empty();
+        t.open_drawing(wd, "RCP ceiling lines", None);
+        t
+    });
+    let mut zone_cache = None;
+    let mut zone_at = |at: Vec2, q: &[Vec2]| -> Option<Vec<Vec2>> {
+        let s = ceiling_lines.as_ref()?;
+        let loops = super::hatch::loops_at_lazy(s, at, &mut zone_cache).ok()?;
+        let outer = loops.iter().find(|l| l.outer).or(loops.first())?;
+        let z = cadaddy_geom::Polyline { vertices: outer.vertices.clone(), closed: true }.tessellate(1e-3);
+        let (za, qa) = (cadaddy_geom::shoelace(&z).abs(), cadaddy_geom::shoelace(q).abs());
+        let c = z.iter().fold(Vec2::ZERO, |a, p| a + *p) * (1.0 / z.len().max(1) as f64);
+        (z.len() >= 3 && za >= ZONE_MIN_SF * upf * upf && za <= qa * ZONE_MAX_SHARE && cadaddy_geom::point_in_polygon(q, c)).then_some(z)
+    };
+    // (tag height, its outline, the area it is a zone of)
+    let mut areas: Vec<(f64, Vec<Vec2>, Option<usize>)> = Vec::new();
+    let mut zones: Vec<(f64, Vec<Vec2>, Vec<Vec2>)> = Vec::new();
+    for (i, (h, _, q)) in tagged.iter().enumerate() {
+        let group: Vec<usize> = (0..tagged.len()).filter(|j| tagged.get(*j).is_some_and(|(_, _, o)| same_outline(o, q))).collect();
+        let heights = |js: &[usize]| js.iter().filter_map(|j| tagged.get(*j).map(|t| t.0)).collect::<Vec<f64>>();
+        let first = group.first().copied() == Some(i);
+        if group.len() < 2 || heights(&group).iter().all(|g| (g - h).abs() <= ZONE_SAME_FT) {
+            if first {
+                areas.push((*h, q.clone(), None));
+            }
             continue;
         }
+        // The area's own tag: the first whose linework closes no zone of its own round it.
+        let zoned: Vec<(usize, Option<Vec<Vec2>>)> = group.iter().map(|j| (*j, tagged.get(*j).and_then(|t| zone_at(t.1, q)))).collect();
+        let owner = zoned.iter().find(|(_, z)| z.is_none()).or(zoned.first()).map(|(j, _)| *j);
+        if owner == Some(i) {
+            areas.push((*h, q.clone(), None));
+            continue;
+        }
+        let owner_h = owner.and_then(|o| tagged.get(o)).map_or(*h, |t| t.0);
+        let Some(z) = zoned.iter().find(|(j, _)| *j == i).and_then(|(_, z)| z.clone()) else { continue };
+        // A second tag of the area's own height in a closed part of it: one ceiling still.
+        if (owner_h - h).abs() <= ZONE_SAME_FT {
+            continue;
+        }
+        zones.push((*h, z, q.clone()));
+    }
+    // Each zone after the areas, in the area it is a zone of.
+    for (h, z, q) in zones {
+        let parent = areas.iter().position(|a| a.2.is_none() && same_outline(&a.1, &q));
+        areas.push((h, z, parent));
+    }
+    for (h, q, zone_of) in areas {
+        let h = &h;
         // The grid: two families of evenly spaced lines inside the area.
         let inside: Vec<(Vec2, Vec2)> = lines.iter().copied().filter(|(a, b)| cadaddy_geom::point_in_polygon(&q, (*a + *b) * 0.5)).collect();
         let fams: Vec<(f64, f64, f64)> =
@@ -817,8 +896,10 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
             }
             _ => None,
         };
-        // The room: named inside the area on the RCP, else on the floor plan under it.
+        // The room: named inside the area on the RCP, else on the floor plan under it; a zone of
+        // an area with none named inside it is in the area's room.
         let on_plan: Vec<Vec2> = q.iter().map(|p| *p + offset).collect();
+        let parent_room = zone_of.and_then(|i| ceilings.get(i)).and_then(|(c, _)| c.room.clone());
         let room = sp
             .rooms
             .iter()
@@ -833,8 +914,14 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(n) => n.to_string(),
                 None => r.name.clone(),
             });
+        let (room, source) = match zone_of {
+            Some(_) => {
+                (room.or(parent_room), Some("a zone of the reflected ceiling plan inside the area round it, at its own height tag".to_string()))
+            }
+            None => (room, None),
+        };
         ceilings.push((
-            CeilingArea { level: level.name.clone(), room, outline: moved(&q), height_ft: h, grid, ceiling_type: None, guess: None, source: None },
+            CeilingArea { level: level.name.clone(), room, outline: moved(&q), height_ft: *h, grid, ceiling_type: None, guess: None, source },
             q,
         ));
     }
@@ -965,6 +1052,35 @@ fn panel(poly: &[Vec2], z: f64) -> Option<Mesh> {
     Some(super::bspec::seamless(Mesh { vertices, faces, kind: MeshKind::Polyface }))
 }
 
+/// An RCP area less the other areas of its level that lie inside it (its zones, Q6784), where
+/// that leaves one outline with no hole (a zone against its walls); else the area as drawn (the
+/// trade pieces take the zones out of its quantities either way).
+fn without_zones<'a>(poly: &[Vec2], others: impl Iterator<Item = &'a CeilingArea>, upf: f64) -> Vec<Vec2> {
+    use cadaddy_geom::PolyVertex;
+    use cadaddy_geom::boolean::{BoolOp, boolean};
+    let area = cadaddy_geom::shoelace(poly).abs();
+    if poly.len() < 3 || area <= 0.0 {
+        return poly.to_vec();
+    }
+    let ring = |p: &[Vec2]| p.iter().map(|q| PolyVertex { p: *q, ..PolyVertex::default() }).collect::<Vec<_>>();
+    let tol = 1e-3 * upf / 12.0;
+    let mut left = vec![ring(poly)];
+    for o in others.take(64) {
+        let z: Vec<Vec2> = o.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        let za = cadaddy_geom::shoelace(&z).abs();
+        let c = z.iter().fold(Vec2::ZERO, |a, p| a + *p) * (1.0 / z.len().max(1) as f64);
+        if z.len() < 3 || za >= area * ZONE_MAX_SHARE || !cadaddy_geom::point_in_polygon(poly, c) {
+            continue;
+        }
+        let Ok(next) = boolean(&left, &[ring(&z)], BoolOp::Difference, tol) else { return poly.to_vec() };
+        left = next;
+    }
+    match left.as_slice() {
+        [one] if one.len() >= 3 && cadaddy_geom::shoelace(&one.iter().map(|v| v.p).collect::<Vec<_>>()) > 0.0 => one.iter().map(|v| v.p).collect(),
+        _ => poly.to_vec(),
+    }
+}
+
 /// The RCP's ceilings, grids, soffits and items into model space (sheet units). On a level with
 /// RCP ceilings they replace the level's and the rooms' ceilings. The counts.
 pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
@@ -1003,6 +1119,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         let Some(level) = sp.level(&c.level) else { continue };
         let z = (level.elevation_ft + c.height_ft) * upf;
         let poly: Vec<Vec2> = c.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        // The zones of the plan inside it are their own ceilings (Q6784): taken out of it.
+        let poly = without_zones(&poly, sp.rcp.ceilings.iter().filter(|o| o.level == c.level && !std::ptr::eq(*o, c)), upf);
         let mut extra: Vec<String> = c.room.iter().map(|r| format!("room:{r}")).collect();
         extra.extend(c.ceiling_type.iter().map(|t| format!("type:{t}")));
         let spec_room = c.room.as_deref().and_then(|room| spec_room_of(sp, &level.name, room));

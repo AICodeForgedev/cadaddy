@@ -4393,7 +4393,21 @@ fn device_census(
             (sheet, l)
         })
         .collect();
-    for (_, l) in unloaded.iter().chain(answered.iter()) {
+    // A plumbing or fire protection sheet's legend keys its own trade's marks (its `G` is natural
+    // gas): on the electrical sheets only its luminaire schedule speaks (Q6707).
+    let piping = super::symtable::piping_legend_disciplines();
+    let for_electrical: Vec<(String, Legend)> = unloaded
+        .iter()
+        .map(|(sheet, l)| {
+            if !piping.contains(&trade_of(sheet)) {
+                return (sheet.clone(), l.clone());
+            }
+            let rows: BTreeMap<String, device_types::LegendRow> =
+                l.rows.iter().filter(|(_, r)| super::lightsched::is_luminaire_title(&r.table, true)).map(|(k, r)| (k.clone(), r.clone())).collect();
+            (sheet.clone(), Legend { types: rows.keys().cloned().collect(), regions: l.regions.clone(), rows })
+        })
+        .collect();
+    for (_, l) in for_electrical.iter().chain(answered.iter()) {
         c.legend_tables += 1;
         c.legend_types.extend(l.types.iter().cloned());
         every_legend.merge(l.clone());
@@ -4401,7 +4415,7 @@ fn device_census(
     // A row that names a device kind before one that names none (a misread table's `C CONDENSER
     // WATER` on a details sheet against the legend sheet's `C CLOCK OUTLET (RECEPTACLE)`, Q6638).
     for kinded in [true, false] {
-        for (sheet, l) in unloaded.iter().chain(answered.iter()) {
+        for (sheet, l) in for_electrical.iter().chain(answered.iter()) {
             for (k, row) in l.rows.iter().filter(|(_, r)| row_kind(r, false).is_some() == kinded) {
                 every_row.entry(k.clone()).or_insert_with(|| (sheet.clone(), row.clone()));
             }
@@ -5699,6 +5713,36 @@ fn enlarged_fits(job: &GuidedJob) -> Vec<EnlargedFit> {
 
 /// Registered enlarged views the placer takes at most.
 const MAX_ENLARGED_FITS: usize = 500;
+
+/// Where an enlarged plan is the authority on its overall plan (Q6767): the boundary (overall plan
+/// units) of each registered enlarged view that shows devices, with its overall plan's sheet
+/// (normalised), as the devices stage's [`enlarged_authority`] took them (not a typical room's or
+/// one room's view: those are stamped into their rooms). Its devices were moved there and the
+/// overall plan's own copies inside it left out, so anything found there on the overall plan
+/// later is a copy read already.
+fn enlarged_authority_boundaries(job: &GuidedJob) -> Vec<(String, [f64; 4])> {
+    let Some(enlarged) = job.links.as_ref().and_then(|l| l.get("enlarged")).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let rooms = job_rooms(job);
+    let (types, vocabulary) = room_types(&rooms);
+    let rect = |v: &Value| -> Option<[f64; 4]> {
+        let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
+        <[f64; 4]>::try_from(a).ok().filter(|r| r.iter().all(|x| x.is_finite()) && r[0] <= r[2] && r[1] <= r[3])
+    };
+    enlarged
+        .iter()
+        .filter(|e| e.get("registered").and_then(Value::as_bool) == Some(true))
+        .filter(|e| e.get("devices").and_then(Value::as_u64).is_some_and(|n| n > 0))
+        .filter(|e| !room_view(e.get("title").and_then(Value::as_str).unwrap_or(""), &types, &vocabulary))
+        .filter_map(|e| {
+            let overall =
+                e.get("target_sheet").or_else(|| e.get("overall_sheet")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+            Some((cadaddy_mepfix::printlinks::norm_sheet(overall), rect(e.get("boundary")?)?))
+        })
+        .take(MAX_ENLARGED_FITS)
+        .collect()
+}
 
 /// The enlarged views of a part of a floor the sheet map gave a level (Q6700): the level whose
 /// floor plan a view registered onto, else the one it gave a view that registered nowhere (its
@@ -7326,6 +7370,27 @@ fn receptacle_designations(texts: &[&str]) -> Vec<&'static str> {
 /// Run the devices stage: detect devices, symbols and counts (MUST 1, 4, 9-11).
 /// MUST 9: count then "anything not counted?" with leftover clusters.
 /// MUST 10: learn foreign symbols. MUST 11: recount after learning.
+/// Leave out of `devices` the switches read on plans of a trade whose plans draw no switches (a
+/// sheet whose discipline is not one of the electrical plans' disciplines, the shared symbol
+/// library's `plan_disciplines`): the switches only a lighting or power plan draws (Q6707). A
+/// device on a sheet of no known discipline stays. Returns how many were left out.
+fn drop_other_trade_switches(job: &GuidedJob, devices: &mut Vec<super::readers::ReadDevice>) -> usize {
+    let electrical = super::symtable::plan_disciplines();
+    // A sheet's trade as the devices stage takes it: its region's discipline, else classify's.
+    let mut disciplines: BTreeMap<String, String> =
+        job_sheet_refs(job).iter().map(|r| (sheet_key(&r.number), r.discipline.trim().to_ascii_uppercase())).filter(|(_, d)| !d.is_empty()).collect();
+    for r in job.sheet_regions.iter().filter(|r| !r.discipline.trim().is_empty()) {
+        disciplines.insert(sheet_key(&r.number), r.discipline.trim().to_ascii_uppercase());
+    }
+    let before = devices.len();
+    devices.retain(|dv| {
+        let kind = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.trim() };
+        let sheet = sheet_key(dv.sheet.split('/').next().unwrap_or(&dv.sheet));
+        kind != "switch" || disciplines.get(&sheet).or_else(|| disciplines.get(&sheet_key(&dv.sheet))).is_none_or(|d| electrical.contains(d))
+    });
+    before.saturating_sub(devices.len())
+}
+
 fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // Load sheets so the drawing has PDF-SYM block inserts from pdfnative symbol detection.
     ensure_sheets_loaded(s, job)?;
@@ -7459,6 +7524,13 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         });
     }
 
+    // A switch is a lighting or power plan's (Q6707): an `S` printed on another trade's plan (a
+    // mechanical or plumbing plan's supply, sensor or note mark) is no switch.
+    let other_trade_switches = drop_other_trade_switches(job, &mut census.placed);
+    if other_trade_switches > 0 {
+        results["switch_marks_on_other_trades_plans"] = json!(other_trade_switches);
+        progress_line(&format!("  switch marks on other trades' plans (not electrical plans: no switch there), left out: {other_trade_switches}"));
+    }
     // Every confirmed device goes in the model on its sheet's level (MUST 1): now when there is
     // a building model, and again by the bim_build stage after it drafts the spec.
     job.devices = census.placed.clone();
@@ -9706,7 +9778,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             .take(80)
             .collect();
         progress_line(&format!(
-            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived; {} typed by a luminaire schedule's mark printed by them) by kind {kinds:?}; copies of devices read already {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
+            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived; {} typed by a luminaire schedule's mark printed by them) by kind {kinds:?}; copies of devices read already {}; overall plan copies an enlarged plan shows {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
             found.entries,
             found.calibrated,
             found.sheets,
@@ -9714,6 +9786,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             found.added.len(),
             found.by_schedule_mark,
             found.read_already,
+            found.enlarged_authority,
             found.uncued,
             found.known_not_devices,
             found.other_trade,
@@ -9751,6 +9824,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             "derived": derived,
             "by_kind": kinds,
             "read_already": found.read_already,
+            "enlarged_plan_copies": found.enlarged_authority,
             "no_second_cue": found.uncued,
             "known_not_devices": found.known_not_devices,
             "questions": found.asked,
@@ -11550,6 +11624,15 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 fixtureless_finding(job, &c, &fixtures_read);
                 result["plumbing"] = c;
             }
+            // The toilet accessories again, now every room is built (the rooms built from the
+            // trace above weren't there when model.build laid the trade pieces) and each fixture
+            // knows its room: each piece goes on a wall by the fixture its kind is set by, a
+            // submittal's quantity shared over all the units (Q6795: half the units had none,
+            // the rest two of each).
+            match s.execute("bim.atoms.build", &json!({"trades": ["specialties"]})) {
+                Ok(r) => progress_line(&format!("  toilet accessories laid again over the finished rooms: {}", r["checks"]["accessories"])),
+                Err(e) => progress_line(&format!("  toilet accessories not laid again over the finished rooms: {e}")),
+            }
         }
         Err(e) => job.add_finding(
             StageName::BimBuild,
@@ -13072,6 +13155,32 @@ fn element_sheet(e: &cadaddy_doc::Entity) -> String {
 /// (fix-objects-far-outside-building). Never stops the job.
 fn misplaced_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) {
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return };
+    // Equipment no plan places, set at a stand-in place outside the building (or at none): not
+    // built, listed as unplaced with its schedule row and asked about
+    // (fix-unplaced-equipment-parked-outside).
+    let unplaced = match s.doc_mut() {
+        Ok(d) => super::unplacedequip::take_out(d, &mut sp),
+        Err(_) => Vec::new(),
+    };
+    if !unplaced.is_empty() {
+        let ids = super::unplacedequip::raise_rfis(&mut sp, &unplaced);
+        if let Ok(d) = s.doc_mut() {
+            d.building_spec = Some(sp.to_json()).into();
+        }
+        s.touch();
+        let first: Vec<String> = unplaced.iter().take(8).map(|u| format!("{} ({}, {})", u.tag, u.kind.replace('_', " "), u.level)).collect();
+        progress_line(&format!("  equipment no plan places, not built (listed as unplaced): {} {}", unplaced.len(), first.join(", ")));
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} pieces of equipment have no drawn position and are not built: {}", unplaced.len(), first.join("; ")),
+            "the documents call for them but no plan draws where they go; a build step had set them at a stand-in place outside the building (or at none). Each is listed with its schedule row and asked about, never left standing where the documents put nothing",
+            2,
+            vec!["Show where each goes on the plans (or confirm it is not in this work), then build again".into()],
+            None,
+            false,
+        );
+        result["unplaced_equipment"] = super::unplacedequip::report(&unplaced, &ids);
+    }
     let Ok(d) = s.doc() else { return };
     let (far, found): (Vec<_>, Vec<_>) = super::propfill::outside_floors(d, &sp).into_iter().partition(|o| o.far);
     // The far ones by the view (sheet) and level they were read on.
@@ -15155,6 +15264,9 @@ struct PlanSymbols {
     /// Copies of a shared-library drawing with a luminaire schedule's mark printed by them:
     /// luminaires of that type, whatever the library calls the drawing (Q6701).
     by_schedule_mark: usize,
+    /// Copies on an overall plan inside a registered enlarged plan's boundary: the enlarged plan
+    /// is the authority there, its devices counted already (Q6767).
+    enlarged_authority: usize,
     zero_rows: Vec<String>,
     asked: usize,
     calibrated: usize,
@@ -15168,6 +15280,8 @@ struct ReadMark {
     at: [f64; 2],
     tag: String,
     kind: String,
+    /// The circuit it was read with (a receptacle read from its circuit label: that label).
+    circuit: String,
     taken: bool,
 }
 
@@ -15195,6 +15309,37 @@ fn read_mark_for<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: 
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, m)| m)
 }
+
+/// The device read already from a circuit label that a copy of `e` found at `at` is (Q6707): the
+/// nearest one no other copy took within `reach`, of the entry's kind (a receptacle of any kind
+/// for a receptacle's copy), read with the label `label` the copy takes as its circuit; with
+/// none (its label is printed farther off than the copy's own reach), read with any label.
+fn read_by_label<'a>(
+    marks: &'a mut [ReadMark],
+    e: &super::symtable::Entry,
+    at: [f64; 2],
+    label: Option<&str>,
+    reach: f64,
+) -> Option<&'a mut ReadMark> {
+    let label = label.map(|l| l.trim().to_ascii_uppercase());
+    let receptacle = |k: &str| k.contains("receptacle");
+    marks
+        .iter_mut()
+        .filter(|m| {
+            !m.taken
+                && !m.circuit.is_empty()
+                && label.as_ref().is_none_or(|l| m.circuit == *l)
+                && (m.kind == e.kind || (receptacle(&m.kind) && receptacle(&e.kind)))
+        })
+        .map(|m| ((m.at[0] - at[0]).hypot(m.at[1] - at[1]), m))
+        .filter(|(d, _)| d.is_finite() && *d <= reach)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, m)| m)
+}
+
+/// A device read from a circuit label is a copy's within this many of the copy's sizes (the label
+/// is within three of them, and the device is put by its label).
+const LABEL_READ_REACH: f64 = 4.0;
 
 /// A luminaire type a mark printed on a plan names: its kind (`luminaire`, `wall luminaire`) and
 /// the document that lists it.
@@ -15355,8 +15500,9 @@ const MAX_SYMBOL_SHEETS: usize = 600;
 const SYMBOL_SEARCH_SECS: f64 = 300.0;
 const MAX_SYMBOL_QUESTIONS: usize = 8;
 const MIN_SYMBOL_REPEATS: usize = 3;
-/// Pieces of one sheet looked at, at most.
+/// Pieces of one sheet looked at, at most; parts of one symbol block of a plan, at most.
 const MAX_SYMBOL_PIECES: usize = 200_000;
+const MAX_SYMBOL_INSERT_PARTS: usize = 2_048;
 /// A view a plan sheet's detail or schedule takes up: less than this share of the sheet (more is
 /// the sheet's plan whatever its title says).
 const NOT_PLAN_VIEW_SHARE: f64 = 0.5;
@@ -15815,7 +15961,13 @@ fn plan_symbols(
     for dv in job.devices.iter().chain(typical.added.iter()) {
         read.entry(sheet_key(&dv.sheet)).or_default().push(dv.at);
         let kind = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.trim().to_string() };
-        read_marks.entry(sheet_key(&dv.sheet)).or_default().push(ReadMark { at: dv.at, tag: dv.tag.trim().to_ascii_uppercase(), kind, taken: false });
+        read_marks.entry(sheet_key(&dv.sheet)).or_default().push(ReadMark {
+            at: dv.at,
+            tag: dv.tag.trim().to_ascii_uppercase(),
+            kind,
+            circuit: dv.circuit.trim().to_ascii_uppercase(),
+            taken: false,
+        });
     }
     // Each drawing nothing explained: its copies (sheet, middle, size, handles, its pieces and
     // its sheet's units).
@@ -15824,6 +15976,7 @@ fn plan_symbols(
     let mut hits_by_entry: BTreeMap<usize, usize> = BTreeMap::new();
     let mut done: BTreeSet<String> = BTreeSet::new();
     let refs = job_sheet_refs(job);
+    let authority = enlarged_authority_boundaries(job);
     // Each sheet once, whole (a sheet of several views is a region per view).
     for sh in refs.iter().map(|r| super::printmep::SheetRef { view: None, ..r.clone() }) {
         let sh = &sh;
@@ -15843,6 +15996,9 @@ fn plan_symbols(
         }
         out.sheets += 1;
         let low_voltage_plan = super::doc_objects::trade_of_discipline(&discipline) == "low voltage";
+        // The enlarged plans' boundaries on this sheet, where it is their overall plan.
+        let here = cadaddy_mepfix::printlinks::norm_sheet(&number);
+        let enlarged_here: Vec<[f64; 4]> = authority.iter().filter(|(s, _)| *s == here).map(|(_, b)| *b).collect();
         let sub = super::printmep::sheet_drawing(d, sh);
         let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
         let region = job.sheet_regions.iter().find(|r| sheet_key(&r.number) == key);
@@ -15863,6 +16019,8 @@ fn plan_symbols(
             }
         }
         let mut pieces: Vec<(super::unitmarks::Piece, u64)> = Vec::new();
+        // Its rings (a circle, or a round outline of short sides), for the library's forms (Q6707).
+        let mut rings: Vec<(cadaddy_geom::Vec2, f64, u64)> = Vec::new();
         for e in sub.model.iter() {
             if pieces.len() >= MAX_SYMBOL_PIECES {
                 break;
@@ -15873,11 +16031,25 @@ fn plan_symbols(
                     if read_handles.contains(&e.handle.hex().to_ascii_uppercase()) {
                         continue;
                     }
-                    for part in super::modify::explode_kind(&sub, e).unwrap_or_default().iter().take(MAX_TEMPLATE_PARTS) {
+                    // Every part of a symbol block (the import groups a symbol with the linework round
+                    // it: a receptacle may be its 80th part, Q6707); the sheet's pieces stay capped.
+                    for part in super::modify::explode_kind(&sub, e).unwrap_or_default().iter().take(MAX_SYMBOL_INSERT_PARTS) {
                         super::unitmarks::pieces(&part.kind, &mut mine);
+                        if let Some((c, r)) = super::symtable::ring_of(&part.kind)
+                            && rings.len() < MAX_SYMBOL_PIECES
+                        {
+                            rings.push((c, r, e.handle.0));
+                        }
                     }
                 }
-                k => super::unitmarks::pieces(k, &mut mine),
+                k => {
+                    super::unitmarks::pieces(k, &mut mine);
+                    if let Some((c, r)) = super::symtable::ring_of(k)
+                        && rings.len() < MAX_SYMBOL_PIECES
+                    {
+                        rings.push((c, r, e.handle.0));
+                    }
+                }
             }
             pieces.extend(mine.into_iter().map(|p| (p, e.handle.0)));
         }
@@ -15889,7 +16061,7 @@ fn plan_symbols(
             lettering_h: heights.get(heights.len() / 2).copied(),
             width: sh.rect[2] - sh.rect[0],
         };
-        let scene = super::symtable::SheetScene { pieces, texts, area, exclude, units, sheet_numbers: sheet_numbers.clone() };
+        let scene = super::symtable::SheetScene { pieces, rings, texts, area, exclude, units, sheet_numbers: sheet_numbers.clone() };
         let found = super::symtable::search(&table, &scene);
         out.uncued += found.uncued;
         let counts = out.report.by_sheet.entry(number.clone()).or_default();
@@ -15914,6 +16086,13 @@ fn plan_symbols(
                 continue;
             }
             let at = [hit.at.x, hit.at.y];
+            // Inside an enlarged plan's boundary on its overall plan the enlarged plan is the
+            // authority: its devices were moved there and the overall plan's own copies left out
+            // (the devices stage), so a copy found there is one of those, read already (Q6767).
+            if enlarged_here.iter().any(|b| at[0] >= b[0] && at[0] <= b[2] && at[1] >= b[1] && at[1] <= b[3]) {
+                out.enlarged_authority += 1;
+                continue;
+            }
             let reach = hit.size.max(1e-9);
             if read.get(&key).is_some_and(|v| v.iter().any(|p| (p[0] - at[0]).hypot(p[1] - at[1]) <= reach)) {
                 out.read_already += 1;
@@ -15926,17 +16105,14 @@ fn plan_symbols(
                 out.read_already += 1;
                 continue;
             }
-            read.entry(key.clone()).or_default().push(at);
             // A shared-library drawing with a luminaire schedule's mark printed by it (Q6701): a
             // luminaire of that type. The library only says what the drawing looks like; the
             // printed mark and its schedule row say what it is (a track head drawn like the
             // library's data outlet is the schedule's track head).
             let typed = marked.get(&hit_i).cloned();
-            if typed.is_some() {
-                out.by_schedule_mark += 1;
-            }
             let low_voltage = e.low_voltage && typed.is_none();
-            // Its circuit: the nearest circuit label by it no other copy took.
+            // Its circuit: the nearest circuit label by it no other copy took (`A-22`, `P1-22`), or
+            // a panel's letter printed over its circuit's number (`A` over `22`, Q6707).
             let circuit = scene
                 .texts
                 .iter()
@@ -15945,14 +16121,44 @@ fn plan_symbols(
                     !circuits_taken.contains(i)
                         && !low_voltage
                         && t.at.dist(hit.at) <= 3.0 * reach.max(t.height)
-                        && cadaddy_mepfix::sheet_facts::is_circuit_label(&t.value)
+                        && circuit_text(&t.value, &sheet_numbers)
                         && !sheet_numbers.contains(&t.value.trim().to_ascii_uppercase())
                 })
                 .min_by(|a, b| a.1.at.dist(hit.at).total_cmp(&b.1.at.dist(hit.at)));
-            let circuit = circuit.map(|(i, t)| {
-                circuits_taken.insert(i);
-                t.value.trim().to_string()
-            });
+            let stacked = if circuit.is_none() && !low_voltage {
+                stacked_circuit(&scene.texts, hit.at, 3.0 * reach, &circuits_taken, &sheet_numbers)
+            } else {
+                None
+            };
+            // A receptacle the devices stage read from the copy's circuit label (put by the label,
+            // farther off than the symbol's reach); with no label by the copy, one read from a label
+            // printed farther off: this copy, once (Q6707).
+            let label: Option<(String, f64)> =
+                circuit.map(|(_, t)| (t.value.trim().to_string(), t.height)).or_else(|| stacked.as_ref().map(|(_, _, c)| (c.clone(), 0.0)));
+            if !low_voltage
+                && let Some(m) = read_marks.get_mut(&key).and_then(|v| {
+                    read_by_label(v, e, at, label.as_ref().map(|l| l.0.as_str()), LABEL_READ_REACH * reach.max(label.as_ref().map_or(0.0, |l| l.1)))
+                })
+            {
+                m.taken = true;
+                out.read_already += 1;
+                continue;
+            }
+            read.entry(key.clone()).or_default().push(at);
+            if typed.is_some() {
+                out.by_schedule_mark += 1;
+            }
+            let circuit = match (circuit, stacked) {
+                (Some((i, t)), _) => {
+                    circuits_taken.insert(i);
+                    Some(t.value.trim().to_string())
+                }
+                (None, Some((i, j, c))) => {
+                    circuits_taken.extend([i, j]);
+                    Some(c)
+                }
+                (None, None) => None,
+            };
             let level = job.level_at(at).map_or_else(|| sh.level.clone(), |r| r.level.clone());
             let mut drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
             let derived = (e.status() == "derived" && typed.is_none()).then(|| {
@@ -16100,6 +16306,57 @@ fn plan_symbols(
     }
     Ok(out)
 }
+
+/// A circuit printed stacked by a symbol (Q6707): its panel's name (`A`, `LP1`) over its circuit's
+/// number (`22`), the number under the name within two lettering heights and about centred on it,
+/// the name's middle within `reach` of `at`, neither taken by another copy. The two texts and the
+/// circuit as a label (`A-22`).
+fn stacked_circuit(
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    at: cadaddy_geom::Vec2,
+    reach: f64,
+    taken: &BTreeSet<usize>,
+    sheet_numbers: &BTreeSet<String>,
+) -> Option<(usize, usize, String)> {
+    let panel = |v: &str| {
+        let v = v.trim();
+        (1..=4).contains(&v.len())
+            && v.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && v.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && !sheet_numbers.contains(v)
+    };
+    let number = |v: &str| {
+        let v = v.trim();
+        (1..=3).contains(&v.len()) && !v.starts_with('0') && v.chars().all(|c| c.is_ascii_digit())
+    };
+    let mid = |t: &cadaddy_mepfix::sheet_facts::TextItem| {
+        t.at + cadaddy_geom::Vec2::new(0.3 * t.height * t.value.trim().chars().count() as f64, 0.5 * t.height)
+    };
+    let mut best: Option<(f64, usize, usize, String)> = None;
+    for (i, p) in texts.iter().enumerate().take(MAX_STACKED_TEXTS) {
+        let h = p.height;
+        if taken.contains(&i) || !(h.is_finite() && h > 0.0) || p.rotation.abs() > 1e-3 || !panel(&p.value) || mid(p).dist(at) > reach.max(h) {
+            continue;
+        }
+        for (j, n) in texts.iter().enumerate().take(MAX_STACKED_TEXTS) {
+            if j == i || taken.contains(&j) || n.rotation.abs() > 1e-3 || !number(&n.value) {
+                continue;
+            }
+            let (a, b) = (mid(p), mid(n));
+            let below = a.y - b.y;
+            if below > 0.5 * h && below <= 2.0 * h && (a.x - b.x).abs() <= 1.0 * h {
+                let d = a.dist(at);
+                if best.as_ref().is_none_or(|x| d < x.0) {
+                    best = Some((d, i, j, format!("{}-{}", p.value.trim(), n.value.trim())));
+                }
+            }
+        }
+    }
+    best.map(|(_, i, j, c)| (i, j, c))
+}
+
+/// Texts of a sheet looked through for a stacked circuit, at most.
+const MAX_STACKED_TEXTS: usize = 50_000;
 
 /// The legends' description lines that carry on a note from the line over them (a note no
 /// device is: `LOWER CASE LETTERING INDICATES ... (I.E. CONNECT LIGHT` over `FIXTURE TO SWITCH
@@ -23761,10 +24018,10 @@ fn gear_step(
     if !oneline.review.is_empty() {
         job.add_finding(
             StageName::BimBuild,
-            &format!("One-line gear placed for review: {}", oneline.review.iter().take(8).cloned().collect::<Vec<_>>().join("; ")),
-            "the one-line calls for it but the model has no gear to set it beside; it is built at the lowest level's corner so the takeoff carries it",
+            &format!("One-line gear not placed: {}", oneline.review.iter().take(8).cloned().collect::<Vec<_>>().join("; ")),
+            "the one-line calls for it but no plan draws it and the model has no gear to set it beside: it is listed, not built at a stand-in place (fix-unplaced-equipment-parked-outside)",
             2,
-            vec!["Locate it on the plans, or move it in the model".into()],
+            vec!["Locate it on the plans (or add the gear it stands beside), then build again".into()],
             None,
             false,
         );
@@ -24025,15 +24282,33 @@ pub(crate) fn fixture_schedule(
     electrical: &dyn Fn(&str) -> bool,
     plan_tags: &BTreeSet<String>,
 ) -> (Vec<cadaddy_walk3d::FixtureType>, bool) {
+    let (types, no_subs, _) = fixture_and_pole_schedules(pages, electrical, plan_tags);
+    (types, no_subs)
+}
+
+/// [`fixture_schedule`], and the site pole lights every luminaire table gives by its labels, the
+/// designer's or a calculation's ([`super::lightsched::pole_lights`], Q6787: a calculation's
+/// labels are no fixture types, but its arrangement and mounting height are the poles').
+pub(crate) fn fixture_and_pole_schedules(
+    pages: &[(String, cadaddy_doc::Drawing)],
+    electrical: &dyn Fn(&str) -> bool,
+    plan_tags: &BTreeSet<String>,
+) -> (Vec<cadaddy_walk3d::FixtureType>, bool, Vec<cadaddy_walk3d::PoleLightType>) {
     use super::lightsched as ls;
     // Each table's rows and whether its notes forbid substitutions: the designer's, the calculations'.
     let mut designed: Vec<(Vec<cadaddy_walk3d::FixtureType>, bool)> = Vec::new();
     let mut calculated: Vec<(Vec<cadaddy_walk3d::FixtureType>, bool)> = Vec::new();
+    let mut poles: Vec<cadaddy_walk3d::PoleLightType> = Vec::new();
     for (number, d) in pages {
         let texts = cadaddy_mepfix::sheet_facts::texts(d);
         let tables = luminaire_schedules(&texts, || super::gridtable::segments(d), number, electrical(number));
         let calc_sheet = !tables.is_empty() && ls::prints_calculation(&texts);
         for tb in tables {
+            for p in ls::pole_lights(&tb, &texts) {
+                if !poles.iter().any(|x| x.label == p.label) {
+                    poles.push(p);
+                }
+            }
             let (mut rows, ns) = ls::fixture_types(&tb, plan_tags);
             if ls::is_calculation_table(&tb, calc_sheet) {
                 for r in &mut rows {
@@ -24065,7 +24340,7 @@ pub(crate) fn fixture_schedule(
             }
         }
     }
-    (types, no_subs)
+    (types, no_subs, poles)
 }
 
 /// Luminaire schedules read from one sheet, at most.
@@ -24288,7 +24563,7 @@ fn plan_device_tags(job: &GuidedJob) -> BTreeSet<String> {
 /// Whether its notes forbid substitutions. The schedule may be on any trade's sheet.
 fn fixture_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::Result<bool> {
     let (pages, electrical) = fixture_schedule_pages(s.doc()?, job);
-    let (types, no_subs) = fixture_schedule(&pages, &|n| electrical.contains(n), &plan_device_tags(job));
+    let (types, no_subs, poles) = fixture_and_pole_schedules(&pages, &|n| electrical.contains(n), &plan_device_tags(job));
     // (the types the sheet-index answers gave, Q6517, and those an answer gave off a sheet lettered
     // in strokes, Q6516)
     let types = super::strokesheets::with_answered_fixtures(with_answered_fixtures(job, types), super::strokesheets::answered_tables(job).1);
@@ -24300,11 +24575,31 @@ fn fixture_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::Result<bool
         sheets,
         pages.len()
     ));
-    if types.is_empty() {
+    if !poles.is_empty() {
+        progress_line(&format!(
+            "  site pole lights by their labels: {}",
+            poles
+                .iter()
+                .map(|p| format!(
+                    "{} ({} head(s){}{}; {})",
+                    p.label,
+                    p.heads,
+                    p.spread_deg.map(|d| format!(" {d:.0} deg apart")).unwrap_or_default(),
+                    p.mounting_height_ft.map(|h| format!(", {h:.1} ft above grade")).unwrap_or_default(),
+                    p.source
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if types.is_empty() && poles.is_empty() {
         return Ok(false);
     }
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(no_subs) };
-    sp.mep.fixture_schedule = types;
+    if !types.is_empty() {
+        sp.mep.fixture_schedule = types;
+    }
+    sp.mep.pole_lights = poles;
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     Ok(no_subs)
 }
@@ -30044,14 +30339,117 @@ fn stale_outline_rfis(sp: &mut cadaddy_walk3d::BuildingSpec, slab: &str, stale: 
 /// where it is drawn (the gear step's transformer moved there), the runs drawn or called between
 /// them, buried, and each site circuit's home run. The panel schedules' site loads no site plan
 /// carries are asked about. A rerun replaces what an earlier one built.
+/// The pole lights a sheet's labels mark (`labels`: label → heads), at its heads
+/// ([`super::sitework::photometric_poles`]; `upf` the sheet's units a foot), none in its luminaire
+/// table (the table's own sample symbols).
+fn pole_lights_drawn(
+    page: &cadaddy_doc::Drawing,
+    number: &str,
+    area: [f64; 4],
+    labels: &BTreeMap<String, usize>,
+    upf: f64,
+) -> Vec<super::sitework::Light> {
+    let texts = cadaddy_mepfix::sheet_facts::texts(page);
+    let tables: Vec<[f64; 4]> = luminaire_schedules(&texts, || super::gridtable::segments(page), number, true).iter().map(|t| t.extent).collect();
+    let in_table =
+        |p: [f64; 2]| tables.iter().any(|t| p[0] >= t[0].min(t[2]) && p[0] <= t[0].max(t[2]) && p[1] >= t[1].min(t[3]) && p[1] <= t[1].max(t[3]));
+    super::sitework::photometric_poles(page, area, labels, upf, &in_table)
+}
+
+/// Photometric plans of the site read for their pole lights, at most.
+const MAX_PHOTOMETRIC_SHEETS: usize = 4;
+/// A page scaled to its printed scale by at most this (1" = 100' in inches is 1,200).
+const MAX_PAGE_FACTOR: f64 = 100_000.0;
+
+/// The photometric plans of the site (Q6787): each sheet a luminaire table labelling site pole
+/// lights was read from (`sp.mep.pole_lights`' sources) that is none of the site sheets read
+/// (`done`, upper case), read again off its file, scaled from paper size to its printed scale (its
+/// scale note) and laid on the slab level by the building it draws (the civil sheets' site lines,
+/// `site_refs`). Only the pole
+/// lights its labels mark are taken: the table's own sample symbols left out, its other linework
+/// the site's base drawing (no runs, no equipment). Not laid on the building: its labels are not
+/// used, and said so (`lines`).
+fn photometric_site_reads(
+    job: &GuidedJob,
+    sp: &cadaddy_walk3d::BuildingSpec,
+    slab: &str,
+    lum_types: &BTreeSet<String>,
+    done: &BTreeSet<String>,
+    site_refs: &[super::sitereg::SiteRef],
+    lines: &mut Vec<String>,
+) -> Vec<(String, super::sitework::SiteRead, super::sitework::Fit)> {
+    use super::sitework;
+    let labels: BTreeMap<String, usize> =
+        sp.mep.pole_lights.iter().filter(|p| !p.label.is_empty()).map(|p| (p.label.clone(), usize::try_from(p.heads).unwrap_or(1))).collect();
+    let sources: BTreeSet<String> = sp
+        .mep
+        .pole_lights
+        .iter()
+        .filter_map(|p| p.source.split_whitespace().next())
+        .map(|n| n.trim().to_ascii_uppercase())
+        .filter(|n| !n.is_empty() && !done.contains(n))
+        .collect();
+    if sources.is_empty() || labels.is_empty() {
+        return Vec::new();
+    }
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let pages = pages_where(job, &|number, _, _, _| sources.contains(&number.trim().to_ascii_uppercase()));
+    let mut out = Vec::new();
+    for (number, mut page) in pages.into_iter().take(MAX_PHOTOMETRIC_SHEETS) {
+        // Read at its printed scale (its scale note): its building outline is then laid by its
+        // size, its site lines by the civil sheets'. The page comes in at paper size.
+        let printed = cadaddy_mepfix::sheet_facts::sheet_plan_print_scale(&page)
+            .map(|(k, _)| (k, "its plan view's scale note".to_string()))
+            .or_else(|| cadaddy_mepfix::sheet_reader::scale_note(&page).map(|(t, k)| (k, format!("its scale note {t}"))));
+        let per_foot = printed.as_ref().map(|(k, _)| k * super::perceive::units_per_inch(&page)).filter(|u| u.is_finite() && *u > 0.0);
+        let Some((per_foot, how)) = per_foot.zip(printed.map(|(_, how)| how)) else {
+            lines.push(format!("{number} (photometric plan): no scale note to read it at its printed scale: its pole light labels are not used"));
+            continue;
+        };
+        let factor = upf / per_foot;
+        if !(factor.is_finite() && factor > 1.0 && factor <= MAX_PAGE_FACTOR) {
+            continue;
+        }
+        let m = cadaddy_geom::Mat3::scale(factor, factor);
+        for h in page.model.handles() {
+            let _ = page.modify_entity(h, |e| e.kind.transform(&m));
+        }
+        let b = page.extents(&cadaddy_doc::Space::Model);
+        if b.is_empty() {
+            continue;
+        }
+        let area = [b.min.x, b.min.y, b.max.x, b.max.y];
+        let imported = SheetScale { sheet: number.clone(), kind: String::new(), scale: factor, source: how, plan_scale: None, paper: None };
+        let (mut read, fit) = sitework::read_laid(&number, &page, area, lum_types, sp, slab, Some(&imported), site_refs);
+        // Its pole lights where its labels mark their heads.
+        read.lights = pole_lights_drawn(&page, &number, area, &labels, upf);
+        read.equipment.clear();
+        read.tags.clear();
+        read.notes.clear();
+        read.segs.clear();
+        if !fit.fitted() {
+            lines.push(format!("{number} (photometric plan): not laid on the building ({}): its pole light labels are not used", fit.why));
+            continue;
+        }
+        if read.lights.is_empty() {
+            lines.push(format!("{number} (photometric plan, {}): no pole light its table labels is drawn on it", fit.method));
+            continue;
+        }
+        lines.push(format!("{number} (photometric plan, {}; {}): {} pole light(s) labelled", fit.method, fit.why, read.lights.len()));
+        out.push((number, read, fit));
+    }
+    out
+}
+
 pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) -> crate::Result<()> {
     use super::sitework;
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
     let Some(slab) = super::ugplan::slab_level(&sp) else { return Ok(()) };
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let rules = sitework::rules();
-    // The luminaire types the set's fixture schedule lists (a number alone is no type).
-    let lum_types: BTreeSet<String> = sp
+    // The luminaire types the set's fixture schedule lists (a number alone is no type), and the
+    // labels its luminaire tables give its site pole lights (`SA 2@180`, Q6787).
+    let mut lum_types: BTreeSet<String> = sp
         .mep
         .fixture_schedule
         .iter()
@@ -30060,6 +30458,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
         .map(|t| super::lightsched::type_of(&t))
         .filter(|t| !t.is_empty() && t.len() <= 8 && t.chars().any(|c| c.is_ascii_alphabetic()))
         .collect();
+    lum_types.extend(sp.mep.pole_lights.iter().map(|p| p.label.clone()).filter(|l| !l.is_empty()));
     // The site sheets: a trade's by its number or title; when the set has none, a site sheet its
     // content makes a trade's.
     let refs = job_sheet_refs(job);
@@ -30205,6 +30604,11 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     let mut lines: Vec<String> = Vec::new();
     let mut unfitted: Vec<String> = Vec::new();
     let mut stale_outlines: Vec<(String, sitework::Fit)> = Vec::new();
+    let mut reads: Vec<(String, sitework::SiteRead, sitework::Fit)> = Vec::new();
+    let pole_labels: BTreeMap<String, usize> =
+        sp.mep.pole_lights.iter().filter(|p| !p.label.is_empty()).map(|p| (p.label.clone(), usize::try_from(p.heads).unwrap_or(1))).collect();
+    let pole_sources: BTreeSet<String> =
+        sp.mep.pole_lights.iter().filter_map(|p| p.source.split_whitespace().next()).map(|n| n.trim().to_ascii_uppercase()).collect();
     {
         let d = s.doc()?;
         for i in picked.iter().take(rules.max_sheets.max(1)) {
@@ -30212,13 +30616,41 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
             let area = r.area.unwrap_or(r.rect);
             let imported = job.sheet_scales.iter().find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number));
-            let (read, fit) = sitework::read_laid(&r.number, &page, area, &lum_types, &sp, &slab, imported, &site_refs);
-            let built = sitework::plan(&sp, &read, &fit, &slab, &mut seq);
+            let (mut read, fit) = sitework::read_laid(&r.number, &page, area, &lum_types, &sp, &slab, imported, &site_refs);
+            // A site plan that is a luminaire table's photometric plan: its pole lights at the
+            // heads its labels mark (Q6787).
+            if pole_sources.contains(&r.number.split('/').next().unwrap_or(&r.number).trim().to_ascii_uppercase()) {
+                let drawn = pole_lights_drawn(&page, &r.number, area, &pole_labels, read.upf);
+                if !drawn.is_empty() {
+                    read.lights.retain(|l| !pole_labels.contains_key(&l.mark));
+                    read.lights.extend(drawn);
+                }
+            }
+            reads.push((r.number.clone(), read, fit));
+        }
+    }
+    // The photometric plans of the site (Q6787): the sheet of a luminaire table labelling its
+    // pole lights, read for where it labels them. A site plan's pole there is that pole light (its
+    // type, heads and heights); one no site plan draws is built where the photometric plan puts it.
+    let site_numbers: BTreeSet<String> = reads.iter().map(|(n, ..)| n.to_ascii_uppercase()).collect();
+    let photometric = photometric_site_reads(job, &sp, &slab, &lum_types, &site_numbers, &site_refs, &mut lines);
+    let mut spots: Vec<([f64; 2], String, String)> = Vec::new();
+    for (number, read, fit) in &photometric {
+        seq.photometric.insert(number.clone());
+        for l in read.lights.iter().filter(|l| !l.existing && !l.mark.is_empty()).take(sitework::MAX_ITEMS) {
+            spots.push((fit.to_model(l.at), l.mark.clone(), number.clone()));
+        }
+    }
+    seq.assigned = sitework::assign_labels(&sp, &reads, &spots);
+    seq.claimed = seq.assigned.values().filter_map(|(.., si)| spots.get(*si).map(|x| x.0)).collect();
+    {
+        for (number, read, fit) in reads.iter().chain(photometric.iter()) {
+            let built = sitework::plan(&sp, read, fit, &slab, &mut seq);
             if !fit.fitted() {
-                unfitted.push(format!("{}: {}", r.number, fit.why));
+                unfitted.push(format!("{number}: {}", fit.why));
             }
             if fit.site.as_ref().is_some_and(|c| c.stale) {
-                stale_outlines.push((r.number.clone(), fit.clone()));
+                stale_outlines.push((number.clone(), fit.clone()));
             }
             let ug_ft: f64 = built
                 .runs
@@ -30237,7 +30669,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
                 / upf;
             lines.push(format!(
                 "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans, {} of the luminaires mounted on it), {} pole(s) and base(s) carrying {} head(s), {} existing left out, {} site equipment ({} moved to where it is drawn), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
-                r.number,
+                number,
                 fit.method,
                 built.tags.len(),
                 built.lights_on_building,
@@ -30533,7 +30965,9 @@ pub(crate) fn grade_step(s: &mut Session, job: &mut GuidedJob, result: &mut Valu
     let buried = |r: &cadaddy_walk3d::MepRun| {
         r.level.eq_ignore_ascii_case(&slab) && (r.system.eq_ignore_ascii_case(super::ugplan::E_UG) || civilsvc::is_service_system(&r.system))
     };
-    if !sp.mep.runs.iter().any(buried) {
+    // Nor a site pole to stand on grade (Q6787).
+    let poles = sp.mep.equipment.iter().any(|e| e.kind == "pole" && e.level.eq_ignore_ascii_case(&slab) && super::utilityxfmr::is_site(e));
+    if !sp.mep.runs.iter().any(buried) && !poles {
         return Ok(());
     }
     let refs = job_sheet_refs(job);
@@ -30628,9 +31062,14 @@ pub(crate) fn grade_step(s: &mut Session, job: &mut GuidedJob, result: &mut Valu
     let grade = (!pts.is_empty()).then(|| sitegrade::Grade::new(pts, upf, used.clone(), datum_text.clone()));
     // The runs re-laid in the spec, and their model objects built again.
     let done = sitegrade::regrade(&mut sp, &slab, grade.as_ref());
+    // The site poles, their bases and heads on grade (Q6787).
+    let poles = sitegrade::poles_on_grade(&mut sp, &slab, grade.as_ref());
     let changed: Vec<cadaddy_walk3d::MepRun> = done.changed.iter().filter_map(|i| sp.mep.runs.get(*i).cloned()).collect();
     let bases: BTreeSet<String> = changed.iter().map(super::mep::run_base).collect();
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    if !poles.moved.is_empty() {
+        rebuild_site_poles(s, &sp, &slab, &poles.moved)?;
+    }
     if !bases.is_empty() {
         let d = s.doc_mut()?;
         let of_run = |id: &str| bases.iter().any(|b| id.strip_prefix(b.as_str()).is_some_and(|rest| rest.starts_with('/') || rest.starts_with('#')));
@@ -30664,6 +31103,14 @@ pub(crate) fn grade_step(s: &mut Session, job: &mut GuidedJob, result: &mut Valu
     if !done.after.short.is_empty() {
         progress_line(&format!("  buried runs still short of cover: {}", Value::Array(done.after.short.clone())));
     }
+    if poles.laid + poles.unsure > 0 {
+        progress_line(&format!(
+            "  site poles on finished grade: {} laid on the grade read ({} moved), {} with no grade near (on the floor of {slab}, unsure)",
+            poles.laid,
+            poles.moved.len(),
+            poles.unsure
+        ));
+    }
     if grade.is_none() && done.unsure > 0 {
         job.add_finding(
             StageName::BimBuild,
@@ -30695,8 +31142,85 @@ pub(crate) fn grade_step(s: &mut Session, job: &mut GuidedJob, result: &mut Valu
         o.insert("grades_left_out".into(), json!(grade.as_ref().map_or(0, |g| g.dropped)));
         o.insert("datum".into(), json!(datum_text));
         o.insert("basis".into(), json!([sitegrade::rules().source.clone(), sitegrade::rules().spot_source.clone()]));
+        o.insert("poles".into(), json!({"laid": poles.laid, "moved": poles.moved.len(), "unsure": poles.unsure}));
     }
     result["finished_grade"] = report;
+    s.touch();
+    Ok(())
+}
+
+/// The site poles `tags` names (upper case) built again from `sp` after they were laid on
+/// grade (Q6787): their heads (devices), their bases (concrete) and the poles, each moved as the
+/// build moved the slab level to stack it and marked as site work.
+fn rebuild_site_poles(s: &mut Session, sp: &cadaddy_walk3d::BuildingSpec, slab: &str, tags: &BTreeSet<String>) -> crate::Result<()> {
+    use super::sitework;
+    let heads = |t: &cadaddy_walk3d::tags::ElementTag| {
+        t.fields.contains_key(sitework::MARK) && t.fields.get("pole").is_some_and(|v| tags.contains(&v.value.trim().to_ascii_uppercase()))
+    };
+    super::propfill::rebuild_devices_where(s, "bim_build", Some(&heads))?;
+    let bases: Vec<cadaddy_walk3d::ConcreteElement> =
+        sp.concrete.elements.iter().filter(|c| c.kind == "pole_base" && tags.contains(&c.equipment.trim().to_ascii_uppercase())).cloned().collect();
+    let ids: BTreeSet<String> = bases.iter().map(|c| c.id.trim().to_ascii_uppercase()).collect();
+    let before: BTreeSet<cadaddy_doc::Handle> = s.doc()?.model.handles().into_iter().collect();
+    {
+        let d = s.doc_mut()?;
+        let old: Vec<cadaddy_doc::Handle> = d
+            .model
+            .iter()
+            .filter(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(slab)))
+            .filter(|e| super::wallgen::made_as(e).as_deref() != Some("device"))
+            .filter(|e| {
+                super::bimlook::made_tag(e, "tag").is_some_and(|t| {
+                    let t = t.trim().to_ascii_uppercase();
+                    tags.contains(&t) || ids.contains(&t)
+                })
+            })
+            .map(|e| e.handle)
+            .collect();
+        for h in old {
+            d.model.remove(h);
+        }
+        let off = d
+            .model
+            .iter()
+            .filter(|e| super::wallgen::made_as(e).as_deref() == Some("room"))
+            .find(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(slab)))
+            .map(|e| super::bspec::stacked_by(e))
+            .unwrap_or(cadaddy_geom::Vec2::ZERO);
+        let part = cadaddy_walk3d::BuildingSpec {
+            units_per_foot: sp.units_per_foot,
+            levels: sp.levels.clone(),
+            concrete: cadaddy_walk3d::Concrete { elements: bases, ..cadaddy_walk3d::Concrete::default() },
+            ..cadaddy_walk3d::BuildingSpec::default()
+        };
+        let top = d.model.iter().map(|e| e.handle.0).max().unwrap_or(0);
+        if !part.concrete.elements.is_empty() {
+            let _ = super::concrete::build(d, &part);
+        }
+        if off.len() > 1e-9 {
+            let m = cadaddy_geom::Mat3::translate(off);
+            let made: Vec<cadaddy_doc::Handle> = d.model.iter().filter(|e| e.handle.0 > top).map(|e| e.handle).collect();
+            for h in made {
+                let _ = d.modify_entity(h, |e| {
+                    e.kind.transform(&m);
+                    e.common.xdata = super::bspec::with_stacked(&e.common.xdata, off).into();
+                });
+            }
+        }
+    }
+    let _ = build_runs(s, sp, Vec::new(), tags)?;
+    let d = s.doc_mut()?;
+    let fresh: Vec<cadaddy_doc::Handle> = d.model.handles().into_iter().filter(|h| !before.contains(h)).collect();
+    for h in fresh {
+        let _ = d.modify_entity(h, |e| {
+            if super::wallgen::made_as(e).as_deref() == Some("device") {
+                return;
+            }
+            let mut store = cadaddy_doc::props::read(&e.common.xdata);
+            store.set(sitework::MARK, cadaddy_doc::props::Prop::new("site plan", cadaddy_doc::props::Source::computed()));
+            e.common.xdata = cadaddy_doc::props::write(&e.common.xdata, &store).into();
+        });
+    }
     s.touch();
     Ok(())
 }
@@ -43379,6 +43903,44 @@ mod tests {
         assert_eq!(tags(&types), ["A", "AE", "B", "F2", "F2E"], "{types:#?}");
     }
 
+    /// Q6787: a photometric plan's luminaire table with an arrangement, a mounting height and a
+    /// pole column, beside the set's LIGHT FIXTURE SCHEDULE: its labels add no fixture types, but
+    /// they are the site's pole lights (heads, angle, height above grade, pole and base from the
+    /// plan's note), read by the same step.
+    #[test]
+    fn a_photometric_tables_arrangement_gives_the_sites_pole_lights_not_types() {
+        let schedule: [(&str, &str, &[&str]); 4] = [
+            ("", "MARK", &["A", "B"]),
+            ("", "MANUFACTURER", &["MAKER ONE", "MAKER TWO"]),
+            ("", "MODEL", &["DL6-LED", "SC-20"]),
+            ("", "MOUNTING", &["RECESSED", "WALL"]),
+        ];
+        let calc: [(&str, &str, &[&str]); 7] = [
+            ("", "QTY", &["3", "1"]),
+            ("", "LABEL", &["SA 2@180", "SA"]),
+            ("", "ARRANGEMENT", &["BACK-BACK", "SINGLE"]),
+            ("", "DESCRIPTION", &["AREA LIGHT TYPE 4", "AREA LIGHT TYPE 4"]),
+            ("", "LUM. WATTS", &["110", "110"]),
+            ("", "MTG HEIGHT", &["22", "22"]),
+            ("", "POLE TYPE", &["SQ-20", "SQ-20"]),
+        ];
+        let stats = [("CALCULATION SUMMARY", 30.0, 10.0), ("Avg / Min", 30.0, 9.5), ("(20' Pole + 2' Base)", 30.0, 12.0)];
+        let pages = [
+            ("E-7".to_string(), schedule_page("LUMINAIRE SCHEDULE", &calc, &stats)),
+            ("E-2".to_string(), schedule_page("LIGHT FIXTURE SCHEDULE", &schedule, &[])),
+        ];
+        let (types, _, poles) = fixture_and_pole_schedules(&pages, &|_| true, &BTreeSet::new());
+        assert_eq!(types.iter().map(|t| t.tag.as_str()).collect::<Vec<_>>(), ["A", "B"], "{types:#?}");
+        let got: Vec<(&str, u32, Option<f64>, Option<f64>, Option<f64>, Option<f64>)> =
+            poles.iter().map(|p| (p.label.as_str(), p.heads, p.spread_deg, p.mounting_height_ft, p.pole_ft, p.base_ft)).collect();
+        assert_eq!(
+            got,
+            [("SA 2@180", 2, Some(180.0), Some(22.0), Some(20.0), Some(2.0)), ("SA", 1, None, Some(22.0), Some(20.0), Some(2.0))],
+            "{poles:#?}"
+        );
+        assert!(poles.iter().all(|p| p.source == "E-7 LUMINAIRE SCHEDULE" && p.watts == Some(110.0)), "{poles:#?}");
+    }
+
     /// fix-lum-schedule-type-column-wrong: the set's luminaire schedule is only on a sheet the
     /// job's drawing doesn't hold (its electrical schedules sheet, read again off its file), headed
     /// TYPE | QTY | DESCRIPTION | MANUFACTURER | LAMPS (TYPE | COLOR) | VOLTAGE with voltages MVOLT,
@@ -43464,6 +44026,36 @@ mod tests {
         assert_eq!(census.unlisted.keys().collect::<Vec<_>>(), ["ZZ"], "the mark listed nowhere is still a question");
         // Kept in the stage's result and read back: the same legends.
         assert_eq!(schedule_legends_from(Some(&schedule_legends_json(&legends))), legends);
+    }
+
+    /// Q6707: a plumbing sheet's legend the drawing doesn't hold keys its own trade's marks (its
+    /// `G` is natural gas): an electrical plan's `G` (a GFCI's, by its receptacle) is not typed
+    /// by it. The same row on an electrical sheet not loaded still speaks for the plan.
+    #[test]
+    fn a_plumbing_legend_not_loaded_does_not_type_an_electrical_plans_marks() {
+        use cadaddy_mepfix::device_types::{Legend, LegendRow};
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [{"number": "E-901", "discipline": "E", "sheet_type": "plan", "level": "1"}]}));
+        job.sheets_loaded = true;
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        let marks: Vec<(&str, f64, f64)> = (0..3).map(|i| ("G", 100.0 + 60.0 * f64::from(i), 300.0)).collect();
+        add_sheet(&mut s, &[("ELECTRICAL PLAN", 500.0, 900.0, 8.0)], &marks);
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: "E-901".into(), lo, hi });
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-901", "1", "E", "plan", 0.0) });
+        let legend = |sheet: &str| {
+            let rows: BTreeMap<String, LegendRow> =
+                [("G".to_string(), LegendRow { table: "PIPING LEGEND".into(), description: "NATURAL GAS".into() })].into_iter().collect();
+            (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
+        };
+        let gas = |c: &DeviceCensus| {
+            c.placed.iter().filter(|d| d.tag == "G" && format!("{} {}", d.kind, d.kind_source).to_ascii_uppercase().contains("GAS")).count()
+        };
+        let plumbing = device_census(&s, &job, &[], &[legend("P-001")]);
+        assert_eq!(gas(&plumbing), 0, "{:?}", plumbing.placed);
+        let electrical = device_census(&s, &job, &[], &[legend("E-601")]);
+        assert_eq!(gas(&electrical), 3, "{:?}", electrical.placed);
     }
 
     /// Q6683: an electrical plan's one-letter marks (`A`, `C`) its own legend doesn't list. The
@@ -48152,6 +48744,106 @@ mod tests {
         assert!(v["nearest_ft"].as_f64().is_some_and(|f| f > 1_500.0), "{v:#}");
         let f = job.findings.iter().find(|f| f.description.contains("did not register")).unwrap_or_else(|| panic!("no finding: {:#?}", job.findings));
         assert!(f.why.contains("Z-9 for Level 1"), "{}", f.why);
+    }
+
+    /// fix-unplaced-equipment-parked-outside: scheduled equipment no plan draws, which build steps
+    /// had set at a stand-in place 176 in outside the building (a range a note proposed, a camera
+    /// set at a level's corner for review, the connection box beside the range) or at no place at
+    /// all, is taken out of the model and the spec and listed as unplaced with its schedule row and
+    /// an RFI each. Drawn equipment stays wherever it is drawn (one outside on its pad flagged as
+    /// before), so do proposed equipment inside the building and site gear a rule sets outside on
+    /// purpose. Before the fix the four stood in the model, only flagged `misplaced`.
+    #[test]
+    fn equipment_no_plan_places_is_listed_unplaced_not_parked_outside() {
+        let eq = |tag: &str, kind: &str, lo: [f64; 2], hi: [f64; 2], props: Value, sources: Value| {
+            json!({
+                "tag": tag, "kind": kind, "level": "Level 1", "min": lo, "max": hi, "bottom_ft": 0.0, "height_ft": 3.0,
+                "title": format!("{} SCHEDULE ROW", kind.to_ascii_uppercase()), "properties": props, "sources": sources,
+            })
+        };
+        // An 80 x 60 ft storey; the stand-in place 176 in past its east wall.
+        let x = 960.0 + 176.0;
+        let site = super::super::utilityxfmr::SITE_SOURCE;
+        let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "version": 1, "units_per_foot": 12.0,
+            "levels": [{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0}],
+            "shells": {"Level 1": [[0.0, 0.0, 960.0, 720.0]]},
+            "mep": {"equipment": [
+                eq("EQ-1", "fan", [100.0, 100.0], [124.0, 124.0], json!({"TAG_SHEET": "Z-1"}), json!({"position": "Z-1 tag EQ-1"})),
+                eq("WH-2", "condensing_unit", [1_000.0, 100.0], [1_036.0, 136.0], json!({"TAG_SHEET": "Z-1"}), json!({"position": "Z-1 tag WH-2"})),
+                eq("R-1", "range", [x, 300.0], [x + 30.0, 326.0],
+                   json!({"TAG_SHEET": "Z-2", "STATUS": "proposed", "PROVENANCE": "inferred", "VOLTS": "208"}),
+                   json!({"position": "proposed: a note names it but no plan draws where"})),
+                eq("CAM-1", "site_camera", [x, 330.0], [x + 6.0, 336.0],
+                   json!({"PLACEMENT": "review: no plan draws it; set at a level's corner"}), json!({"status": "proposed"})),
+                eq("POWER_BOX-1", "power_box", [x + 34.0, 300.0], [x + 38.0, 304.0],
+                   json!({"FOR": "R-1", "STATUS": "proposed"}), json!({"position": "beside R-1 (rules data)"})),
+                eq("Q-1", "pump", [0.0, 0.0], [0.0, 0.0], json!({}), json!({})),
+                eq("PNL-9", "panel", [500.0, 500.0], [520.0, 506.0], json!({"PLACEMENT": "proposed: along a wall of its room"}), json!({"status": "proposed"})),
+                eq("UX-1", "transformer", [1_300.0, 500.0], [1_360.0, 560.0], json!({"PLACEMENT": "proposed: clearance rule"}),
+                   json!({"status": "proposed", "site": "outside the building"})),
+            ]},
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut s = crate::Session::new();
+        s.doc_mut().unwrap_or_else(|e| panic!("{e}")).building_spec = Some(sp.to_json()).into();
+        let tags: BTreeSet<String> = sp.mep.equipment.iter().map(|e| e.tag.clone()).collect();
+        build_new_mep(&mut s, sp, Vec::new(), &tags).unwrap_or_else(|e| panic!("{e}"));
+        let built = |s: &crate::Session| -> BTreeMap<String, bool> {
+            let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
+            d.model
+                .iter()
+                .filter_map(|e| {
+                    let t = super::super::bimlook::made_tag(e, "tag")?.to_string();
+                    Some((t, cadaddy_doc::props::read(&e.common.xdata).get("misplaced").is_some()))
+                })
+                .collect()
+        };
+        let before = built(&s);
+        for t in ["R-1", "CAM-1", "POWER_BOX-1", "EQ-1", "WH-2"] {
+            assert!(before.contains_key(t), "{t} not built: {before:?}");
+        }
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let mut result = json!({});
+        misplaced_step(&mut s, &mut job, &mut result);
+        let now = built(&s);
+        let u = &result["unplaced_equipment"];
+        let (sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+        let left: BTreeSet<&str> = sp.mep.equipment.iter().map(|e| e.tag.as_str()).collect();
+        eprintln!("unplaced: {u:#}\nleft in the spec: {left:?}\nbuilt: {now:?}");
+        assert_eq!(left, ["EQ-1", "PNL-9", "UX-1", "WH-2"].into_iter().collect::<BTreeSet<_>>(), "{u:#}");
+        for t in ["R-1", "CAM-1", "POWER_BOX-1", "Q-1"] {
+            assert!(!now.contains_key(t), "{t} still stands in the model: {now:?}");
+        }
+        // Drawn equipment stays where it is drawn; the one outside on its pad flagged as before.
+        assert_eq!((now.get("EQ-1"), now.get("WH-2"), now.get("PNL-9")), (Some(&false), Some(&true), Some(&false)), "{now:?}");
+        assert!(now.contains_key("UX-1"), "site gear set outside on purpose stays: {now:?}");
+        // Listed with why, the schedule row and an RFI each.
+        assert_eq!(u["count"].as_u64(), Some(4), "{u:#}");
+        let item = |t: &str| u["items"].as_array().and_then(|a| a.iter().find(|i| i["tag"] == t)).cloned().unwrap_or_else(|| panic!("{t}: {u:#}"));
+        let r = item("R-1");
+        assert!(r["why"].as_str().is_some_and(|w| w.contains("no plan draws") && w.contains("outside")), "{r:#}");
+        assert!(r["outside_ft"].as_f64().is_some_and(|f| f > 14.0 && f < 17.0), "{r:#}");
+        assert_eq!((r["row"]["VOLTS"].as_str(), r["sheet"].as_str()), (Some("208"), Some("Z-2")), "{r:#}");
+        assert!(item("POWER_BOX-1")["why"].as_str().is_some_and(|w| w.starts_with("set beside R-1")), "{u:#}");
+        assert!(item("Q-1")["outside_ft"].is_null(), "{u:#}");
+        let asked: Vec<&cadaddy_walk3d::Rfi> = sp.rfis.iter().filter(|r| r.topic == super::super::unplacedequip::TOPIC).collect();
+        assert_eq!(asked.len(), 4, "{asked:#?}");
+        assert!(asked.iter().any(|q| q.about.contains("R-1") && q.issue.contains("no plan draws") && q.sheets == ["Z-2"]), "{asked:#?}");
+        assert!(job.findings.iter().any(|f| f.description.contains("no drawn position")), "{:#?}", job.findings);
+        // The check: no equipment element outside its footprint without a drawn place.
+        for e in &sp.mep.equipment {
+            let c = [(e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0];
+            let outside = c[0] < -24.0 || c[0] > 984.0 || c[1] < -24.0 || c[1] > 744.0;
+            let proposed = e.sources.get("status").is_some_and(|v| v == "proposed") || e.properties.get("STATUS").is_some_and(|v| v == "proposed");
+            assert!(!(outside && proposed) || e.sources.contains_key(site), "{} stands outside with no drawn place", e.tag);
+        }
+        // Run again: nothing more to take out, the RFIs not doubled.
+        let mut again = json!({});
+        misplaced_step(&mut s, &mut job, &mut again);
+        assert!(again.get("unplaced_equipment").is_none(), "{again:#}");
+        let (sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sp.rfis.iter().filter(|r| r.topic == super::super::unplacedequip::TOPIC).count(), 4);
     }
 
     #[test]

@@ -641,11 +641,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "const PIPE_SYSTEMS",
         "rows with numbers or extra fields (sizes, defaults, flags, exclusion words): a table, not a word list; a later item can give it a table shape",
     ),
-    (
-        "crates/engine/src/cmd/mep.rs",
-        "const SHORT_ABBR",
-        "drafting notation: height, elevation and dimension abbreviations (EL, AFF, BOT, CL, INV, HR), the same on every set",
-    ),
     ("crates/engine/src/cmd/mep.rs", "& | AND", "grammar: ordinal, number, joining and markup words of the language"),
     (
         "crates/engine/src/cmd/mep.rs",

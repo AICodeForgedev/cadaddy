@@ -1652,6 +1652,11 @@ pub struct Mep {
     /// The light fixture schedule as printed: each type's basis of design and data.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fixture_schedule: Vec<FixtureType>,
+    /// The site pole lights the luminaire tables give by their plan labels (an arrangement, a
+    /// mounting height or a pole column: a site lighting schedule's or a lighting calculation's
+    /// table): the heads each pole carries and how high (Q6787).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pole_lights: Vec<PoleLightType>,
     /// The air device schedule as printed: each diffuser, register and grille type by its mark.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub air_device_schedule: Vec<AirDeviceType>,
@@ -2026,6 +2031,7 @@ impl Mep {
             && self.occupancy.is_empty()
             && self.equipment_electrical.is_empty()
             && self.fixture_schedule.is_empty()
+            && self.pole_lights.is_empty()
             && self.air_device_schedule.is_empty()
             && self.gear_rules.is_none()
             && self.devices.is_empty()
@@ -2354,6 +2360,51 @@ pub struct PanelCircuit {
     /// The sheet it was read from (`E-601`), empty when entered by hand.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub source: String,
+}
+
+/// A site pole light as a luminaire table gives it by the label its plan prints (`SA 2@180`):
+/// the heads one pole carries and the angle between them (its arrangement: `2@180`,
+/// `BACK-BACK`, `2 @ 90 degrees`, `SINGLE`), their mounting height above finished grade, the
+/// pole and its base, each head's watts and product (Q6787).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoleLightType {
+    /// The label as printed on the plan and in the table, upper case.
+    pub label: String,
+    /// The luminaire type it is (its label without the arrangement: `SA`).
+    pub fixture: String,
+    /// The arrangement as printed.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub arrangement: String,
+    /// Heads on one pole (1 when the table says none).
+    pub heads: u32,
+    /// Degrees between neighbouring heads round the pole (`2@180`: 180), when the arrangement says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spread_deg: Option<f64>,
+    /// The heads' mounting height above finished grade (ft), when the table gives it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mounting_height_ft: Option<f64>,
+    /// The pole as the table names it (`SQ-20-STEEL`), or where it mounts (`ON BUILDING`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pole: String,
+    /// The pole's height (ft) and its base's height above grade (ft), when a document gives them
+    /// (`(20' POLE + 2' BASE)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pole_ft: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_ft: Option<f64>,
+    /// Each head's watts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watts: Option<f64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The poles of it the table counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<u32>,
+    /// Where it was read (`E-7 Luminaire Schedule`), and where its pole and base heights were.
+    pub source: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pole_source: String,
 }
 
 /// A light fixture schedule's row: the type and its basis of design.
