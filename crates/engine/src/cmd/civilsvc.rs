@@ -208,7 +208,7 @@ impl Cells {
 /// Points along the building's outline on the model, each with its edge's direction, every
 /// `step`: the boundary of its shells' boxes taken together (wall boxes or the floor's strips
 /// alike), else the footprint's sides.
-fn wall_samples(sp: &BuildingSpec, slab: &str, fp: [f64; 4], step: f64, eps: f64) -> Vec<([f64; 2], [f64; 2])> {
+pub(crate) fn wall_samples(sp: &BuildingSpec, slab: &str, fp: [f64; 4], step: f64, eps: f64) -> Vec<([f64; 2], [f64; 2])> {
     let boxes: Vec<[f64; 4]> = sp
         .shells
         .iter()
@@ -410,7 +410,7 @@ pub(crate) fn register_by_linework(read: &SiteRead, texts: &[TextItem], sp: &Bui
         phi.to_degrees(),
         r.fit_source
     );
-    Some(Fit { reg, method: "building linework", why, outline, sheet_outline })
+    Some(Fit { reg, method: "building linework", why, outline, sheet_outline, site: None })
 }
 
 // ---------------- the labels ----------------
@@ -1115,7 +1115,7 @@ fn poc_note(texts: &[TextItem], at: [f64; 2], reach: f64) -> Option<(f64, String
 }
 
 /// The finished floor the plan prints for the building (`FF= 100.50`): the one nearest it.
-fn finished_floor(texts: &[TextItem], outline: &[[f64; 2]]) -> Option<(f64, String)> {
+pub(crate) fn finished_floor(texts: &[TextItem], outline: &[[f64; 2]]) -> Option<(f64, String)> {
     let r = rules();
     texts
         .iter()

@@ -1065,7 +1065,9 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
 /// still at paper size, they are the scale its plans print (the import's, else its own scale
 /// note), else what laying its building outline on the footprint makes them. Not known (a
 /// checkpoint keeps no sheet scales): the laid outline's, else the model's. With none of these,
-/// the model's, and said so.
+/// the model's, and said so. `site`: the civil sheets' site lines; when they fix it the sheet is laid
+/// by them, its outline only confirming it (Q6785).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_laid(
     sheet: &str,
     page: &Drawing,
@@ -1074,6 +1076,7 @@ pub(crate) fn read_laid(
     sp: &BuildingSpec,
     slab: &str,
     imported: Option<&super::guided::SheetScale>,
+    site: &[super::sitereg::SiteRef],
 ) -> (SiteRead, Fit) {
     let model_upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let positive = |v: &f64| v.is_finite() && *v > 0.0;
@@ -1099,6 +1102,16 @@ pub(crate) fn read_laid(
     let mut out = read(sheet, page, area, lum_types, first);
     // Laying the sheet takes only its outlines and view, which no limit touches.
     let fit = register(&out, sp, slab, sheet_real);
+    // Laid by the site it shares with the civil sheets when they fix it; its outline then only
+    // confirms it (Q6785).
+    let fit = if site.is_empty() {
+        fit
+    } else {
+        match super::sitereg::by_site(&out, &fit, site, sp, slab) {
+            Ok(f) => f,
+            Err(why) => Fit { why: format!("{}; not laid by the civil sheets' site lines: {why}", fit.why), ..fit },
+        }
+    };
     let laid = Some(fit.reg.scale()).filter(|s| fit.fitted() && positive(s)).map(|s| model_upf / s);
     let tolerance = rules().register.scale_tolerance;
     out.feet = if full_size {
@@ -1144,6 +1157,9 @@ pub(crate) struct Fit {
     pub outline: Vec<[f64; 2]>,
     /// The same outline as the sheet draws it (sheet units; empty: none read).
     pub sheet_outline: Vec<[f64; 2]>,
+    /// Laid by the features it shares with the civil sheets (Q6785): how, and where its outline
+    /// alone put it.
+    pub site: Option<Box<super::sitereg::SiteCheck>>,
 }
 
 impl Fit {
@@ -1152,7 +1168,7 @@ impl Fit {
     }
     /// Laid by the building it draws, at the footprint's size.
     pub(crate) fn fitted(&self) -> bool {
-        self.method == "building outline"
+        self.method == "building outline" || self.method == super::sitereg::METHOD
     }
 }
 
@@ -1192,6 +1208,7 @@ pub(crate) fn register(read: &SiteRead, sp: &BuildingSpec, slab: &str, sheet_rea
         why,
         outline: Vec::new(),
         sheet_outline: Vec::new(),
+        site: None,
     };
     let Some(fp) = super::ugplan::slab_box(sp, slab) else { return none(format!("{slab} has no outline or region to lay the site plan on")) };
     let shells: Vec<[f64; 4]> = sp
@@ -1242,6 +1259,7 @@ pub(crate) fn register(read: &SiteRead, sp: &BuildingSpec, slab: &str, sheet_rea
             why: "no building outline read on the site plan: its view's centre put on the building's (verify where the site work stands)".into(),
             outline: Vec::new(),
             sheet_outline: Vec::new(),
+            site: None,
         };
     };
     let theta = wall_angle(poly);
@@ -1331,7 +1349,7 @@ pub(crate) fn register(read: &SiteRead, sp: &BuildingSpec, slab: &str, sheet_rea
             ),
         )
     };
-    Fit { reg: SheetRegistration { method: method.into(), ..reg }, method, why, outline, sheet_outline: poly.clone() }
+    Fit { reg: SheetRegistration { method: method.into(), ..reg }, method, why, outline, sheet_outline: poly.clone(), site: None }
 }
 
 // ---------------- the drawn lines ----------------
@@ -2695,6 +2713,21 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             out.tags.push(e);
         }
     }
+    // How the sheet was laid, on everything it placed: the residual, and where its building
+    // outline alone would have put each thing when the site's features laid it (Q6785).
+    let note = |m: [f64; 2]| super::sitereg::note(fit, fit.reg.to_sheet(m), upf);
+    for t in &mut out.tags {
+        let v = note([t.at_ft[0] * upf, t.at_ft[1] * upf]);
+        t.set("registration", v, "plan");
+    }
+    for e in &mut out.equipment {
+        let v = note([(e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0]);
+        e.properties.insert("REGISTRATION".into(), v);
+    }
+    for m in &mut out.moved {
+        let v = note([(m.1[0] + m.2[0]) / 2.0, (m.1[1] + m.2[1]) / 2.0]);
+        m.3 = format!("{}; registration: {v}", m.3);
+    }
     out
 }
 
@@ -3375,7 +3408,7 @@ mod tests {
         assert!(model.lights.iter().all(|l| l.symbol.is_some()), "{:?}", model.lights);
         // The sheet's own feet: its scale note.
         let paper = paper_size();
-        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper));
+        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper), &[]);
         assert!((sheet.upf - 1.0 / 30.0).abs() < 1e-9, "{} {}", sheet.upf, sheet.feet);
         assert!(sheet.feet.contains("scale note") && !sheet.feet.contains("verify"), "{}", sheet.feet);
         assert_eq!(sheet.equipment.len(), 1, "{:?} {:?}", sheet.equipment, sheet.unplaced_labels);
@@ -3401,7 +3434,7 @@ mod tests {
         let sp = spec_with_slab();
         let paper = paper_size();
         let (d, area) = paper_site_sheet_at_30(false, true);
-        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper));
+        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper), &[]);
         assert_eq!(fit.method, "building outline", "{}", fit.why);
         assert!((sheet.upf - 1.0 / 30.0).abs() < 1e-3, "{} {}", sheet.upf, sheet.feet);
         assert!(sheet.feet.contains("building outline"), "{}", sheet.feet);
@@ -3409,12 +3442,12 @@ mod tests {
         assert_eq!(sheet.lights.iter().filter(|l| l.symbol.is_some()).count(), 1, "{:?}", sheet.lights);
         // Nothing to measure it by: the model's feet, and said so.
         let (d, area) = paper_site_sheet_at_30(false, false);
-        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper));
+        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper), &[]);
         assert!(!fit.fitted(), "{}", fit.why);
         assert!((sheet.upf - 12.0).abs() < 1e-9 && sheet.feet.contains("verify"), "{} {}", sheet.upf, sheet.feet);
         // A scale note alone never says a sheet of unknown import is at paper size.
         let (d, area) = paper_site_sheet_at_30(true, false);
-        let (sheet, _) = read_laid("E-001", &d, area, &types, &sp, "Level 1", None);
+        let (sheet, _) = read_laid("E-001", &d, area, &types, &sp, "Level 1", None, &[]);
         assert!((sheet.upf - 12.0).abs() < 1e-9 && sheet.feet.contains("not known"), "{} {}", sheet.upf, sheet.feet);
     }
 
@@ -3424,7 +3457,7 @@ mod tests {
         let sp = spec_with_slab();
         let (d, area) = site_sheet();
         let real = super::super::guided::SheetScale { scale: 240.0, source: "scale note 1\" = 20'-0\"".into(), ..paper_size() };
-        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&real));
+        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&real), &[]);
         assert!((sheet.upf - 12.0).abs() < 1e-9 && sheet.feet.contains("printed scale"), "{}", sheet.feet);
         assert_eq!(fit.method, "building outline", "{}", fit.why);
         assert_eq!((sheet.lights.len(), sheet.equipment.len()), (2, 1), "{:?} {:?}", sheet.lights, sheet.equipment);
@@ -3436,11 +3469,11 @@ mod tests {
         };
         let mut noted = d.clone();
         text(&mut noted, "SCALE: 1\" = 20'-0\"", 9_100.0, 1_100.0, 18.0);
-        let (sheet, _) = read_laid("E-001", &noted, area, &types, &sp, "Level 1", Some(&drawing));
+        let (sheet, _) = read_laid("E-001", &noted, area, &types, &sp, "Level 1", Some(&drawing), &[]);
         assert!((sheet.upf - 12.0).abs() < 1e-9 && sheet.feet.contains("full size"), "{}", sheet.feet);
         assert_eq!((sheet.lights.len(), sheet.equipment.len()), (2, 1), "{:?} {:?}", sheet.lights, sheet.equipment);
         // Unknown to the import (a checkpoint's), the laid outline gives the same feet.
-        let (sheet, _) = read_laid("E-001", &d, area, &types, &sp, "Level 1", None);
+        let (sheet, _) = read_laid("E-001", &d, area, &types, &sp, "Level 1", None, &[]);
         assert!((sheet.upf - 12.0).abs() < 0.2 && sheet.feet.contains("building outline"), "{} {}", sheet.upf, sheet.feet);
         assert_eq!((sheet.lights.len(), sheet.equipment.len()), (2, 1), "{:?} {:?}", sheet.lights, sheet.equipment);
     }
@@ -4176,6 +4209,131 @@ mod tests {
         let fit = register(&read, &sp, "Level 1", true);
         let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
         assert_eq!(built.equipment.iter().filter(|e| e.kind == "pull_box").count(), 1);
+    }
+
+    /// Q6786: a civil grading plan at 1" = 20' beside the trade's site plan: the building's
+    /// outline with its finished floor (`FF= 100.00`), the finished grade falling from 6 in under
+    /// the floor at the walls to 3 ft under it 100 ft out, printed as spot grades (some with the
+    /// hundreds left off, some in full, a top of curb) and contour labels. The site plan's
+    /// buried runs (the poles' circuit, its home run, the secondary, the primary its note calls)
+    /// were laid at their cover below the floor: short of it out there, at or above grade at the
+    /// far pole. Laid to grade, every station outside the building keeps its cover, nothing is
+    /// above grade, the stub-ups go down to their runs, and a rerun changes nothing.
+    #[test]
+    fn the_site_plans_buried_runs_are_laid_to_finished_grade() {
+        use super::super::guided::{GuidedJob, JobGoal, SheetRegion, SheetScale, grade_step, site_work_step};
+        let mut s = crate::Session::new();
+        let (site, area) = site_sheet();
+        // The grading plan: the building square to the sheet at (20 000, 5 000), 80 x 50 ft.
+        let mut grading = Drawing::default();
+        let (ox, oy) = (20_000.0, 5_000.0);
+        pline(&mut grading, "C-BLDG", &[[ox, oy], [ox + 960.0, oy], [ox + 960.0, oy + 600.0], [ox, oy + 600.0]], true);
+        text(&mut grading, "FF= 100.00", ox + 400.0, oy + 300.0, 12.0);
+        text(&mut grading, "GRADING PLAN", ox + 200.0, oy - 2_500.0, 24.0);
+        // The grade at a point, by its distance from the building (sheet inches).
+        let grade_at = |x: f64, y: f64| {
+            let dx = (ox - x).max(x - (ox + 960.0)).max(0.0);
+            let dy = (oy - y).max(y - (oy + 600.0)).max(0.0);
+            99.5 - 2.5 * (dx.hypot(dy) / 1_200.0).min(1.0)
+        };
+        let mut k = 0usize;
+        for i in -8..=14 {
+            for j in -8..=14 {
+                let (x, y) = (ox + 120.0 * f64::from(i), oy + 120.0 * f64::from(j));
+                if x > ox && x < ox + 960.0 && y > oy && y < oy + 600.0 {
+                    continue;
+                }
+                k += 1;
+                let z = grade_at(x, y);
+                let v = match k % 4 {
+                    0 => format!("{:.2}", z - 90.0),
+                    1 => format!("{z:.2}"),
+                    2 => format!("T/C = {:.2}", z + 0.5 - 90.0),
+                    _ => format!("{:.2}", z - 90.0),
+                };
+                text(&mut grading, &v, x, y, 8.0);
+            }
+        }
+        // Contour labels where the grade is a whole foot (out where it has fallen 1.5 and 2.5 ft).
+        text(&mut grading, "98", ox + 960.0 + 480.0, oy + 300.0, 8.0);
+        text(&mut grading, "97", ox + 960.0 + 1_500.0, oy + 300.0, 8.0);
+        if let Ok(d) = s.doc_mut() {
+            for e in site.model.iter().chain(grading.model.iter()) {
+                let _ = d.add(&Space::Model, e.common.clone(), e.kind.clone());
+            }
+            d.building_spec = Some(spec_with_slab().to_json()).into();
+        }
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let region = |number: &str, discipline: &str, rect: [f64; 4]| SheetRegion {
+            number: number.into(),
+            level: SITE_LEVEL.into(),
+            discipline: discipline.into(),
+            kind: "plan".into(),
+            rect,
+            area: Some(rect),
+            title_block: None,
+            not_built: "site/civil".into(),
+            levels: Vec::new(),
+            view: None,
+        };
+        let grading_area = [ox - 1_200.0, oy - 2_600.0, ox + 2_200.0, oy + 2_000.0];
+        job.sheet_regions = vec![region("E-001", "E", area), region("C-301", "C", grading_area)];
+        for sheet in ["E-001", "C-301"] {
+            let scale: SheetScale = serde_json::from_value(serde_json::json!({"sheet": sheet, "scale": 240.0, "source": "scale note 1\"=20'"}))
+                .unwrap_or_else(|e| panic!("{e}"));
+            job.sheet_scales.push(scale);
+        }
+        let mut result = serde_json::json!({});
+        site_work_step(&mut s, &mut job, &mut result).unwrap_or_else(|e| panic!("{e}"));
+        // The model's buried conduit objects (each run's, at its lowest).
+        let objects = |s: &crate::Session| {
+            let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
+            let ug: Vec<&cadaddy_doc::Entity> =
+                d.model.iter().map(|e| &**e).filter(|e| super::super::bimlook::made_tag(e, "system") == Some(super::super::ugplan::E_UG)).collect();
+            let low = ug
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    EntityKind::Mesh(m) => Some(m.vertices.iter().map(|v| v.z).fold(f64::INFINITY, f64::min)),
+                    _ => None,
+                })
+                .fold(f64::INFINITY, f64::min);
+            (ug.len(), low)
+        };
+        let mut seen = vec![objects(&s)];
+        let mut graded = Vec::new();
+        for _ in 0..2 {
+            let mut result = serde_json::json!({});
+            grade_step(&mut s, &mut job, &mut result).unwrap_or_else(|e| panic!("{e}"));
+            graded.push(result["finished_grade"].clone());
+            seen.push(objects(&s));
+        }
+        let g = graded.first().cloned().unwrap_or_default();
+        eprintln!("{g:#}");
+        // Read: the grading plan's grades, its floor the datum.
+        assert!(g["grades"].as_u64().is_some_and(|n| n > 100), "{g:#}");
+        assert!(g["datum"].as_str().is_some_and(|d| d.contains("FF= 100.00")), "{g:#}");
+        // Before: laid from the floor, short of cover out there and out of the ground at the end.
+        assert!(g["before"]["segments_short_of_cover"].as_u64().is_some_and(|n| n > 0), "{g:#}");
+        assert!(g["before"]["min_cover_in"].as_f64().is_some_and(|c| c < 6.0), "{g:#}");
+        // After: every station outside keeps its cover (24 in to the top), none above grade.
+        assert_eq!(g["after"]["segments_short_of_cover"], serde_json::json!(0), "{g:#}");
+        assert_eq!(g["after"]["segments_above_grade"], serde_json::json!(0), "{g:#}");
+        assert_eq!(g["after"]["stations_without_grade"], serde_json::json!(0), "{g:#}");
+        assert!(g["after"]["min_cover_in"].as_f64().is_some_and(|c| c >= 23.5), "{g:#}");
+        assert!(g["runs_regraded"].as_u64().is_some_and(|n| n >= 3) && g["stub_ups_lowered"].as_u64().is_some_and(|n| n >= 1), "{g:#}");
+        // Each says so, and a rerun has nothing to do.
+        let (sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+        let site_runs: Vec<&MepRun> = sp.mep.runs.iter().filter(|r| r.source_sheet.starts_with(SOURCE_PREFIX)).collect();
+        assert!(site_runs.iter().filter(|r| r.top_ft.is_none()).all(|r| r.height_source.contains("laid to finished grade")), "{site_runs:#?}");
+        let again = graded.get(1).cloned().unwrap_or_default();
+        assert_eq!(again["runs_regraded"], serde_json::json!(0), "{again:#}");
+        assert_eq!(again["after"], g["after"], "{again:#}");
+        // The model's buried conduit built again, deeper, once: none left behind or doubled.
+        eprintln!("buried conduit objects (count, lowest z) after site work, then each grade pass: {seen:?}");
+        let (first, after, rerun) = (seen[0], seen[1], seen[2]);
+        assert!(first.0 > 0 && after.0 >= first.0 && after.0 <= 3 * first.0, "{seen:?}");
+        assert!(after.1 < first.1 - 6.0, "deeper: {seen:?}");
+        assert_eq!(after, rerun, "{seen:?}");
     }
 
     #[test]

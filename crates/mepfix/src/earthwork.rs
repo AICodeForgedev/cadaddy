@@ -358,6 +358,32 @@ pub fn earthwork(contours: &[Contour], spots: &[Spot]) -> std::result::Result<Ea
     })
 }
 
+/// A surface triangulated through points of known elevation (a finished grade's spot grades and
+/// contour labels): its elevation where the points enclose it (Q6786).
+pub struct PointSurface(Tin);
+
+impl PointSurface {
+    /// `pts`: x, y and z; at most the surface's point budget is kept, a point on another's
+    /// spot once. `None`: fewer than three points not in one line.
+    pub fn new(pts: &[[f64; 3]]) -> Option<PointSurface> {
+        let mut kept: Vec<([f64; 3], usize)> = Vec::new();
+        for (i, p) in pts.iter().enumerate().filter(|(_, p)| p.iter().all(|v| v.is_finite())) {
+            if kept.len() >= MAX_TIN_POINTS {
+                break;
+            }
+            if !kept.iter().any(|(q, _)| (q[0] - p[0]).abs() < 1e-6 && (q[1] - p[1]).abs() < 1e-6) {
+                kept.push((*p, i));
+            }
+        }
+        Tin::new(kept).map(PointSurface)
+    }
+
+    /// The elevation at `p`, where the surface's triangles cover it.
+    pub fn z_at(&self, p: [f64; 2]) -> Option<f64> {
+        self.0.at(p).map(|(z, _)| z).filter(|z| z.is_finite())
+    }
+}
+
 pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }

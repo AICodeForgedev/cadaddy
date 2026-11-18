@@ -2395,6 +2395,13 @@ fn frame_roof(d: &mut Drawing, j: &FrameJob, f: &RoofFraming, rule: &FramingRule
                 x.push(t(1000, format!("ply:{}", tr.ply)));
                 x.push(t(1000, format!("lf:{}", (a.dist(b) / j.upf * 100.0).round() / 100.0)));
                 x.push(t(1000, format!("depth_in:{}", (depth / j.upf * 12.0 * 100.0).round() / 100.0)));
+                // What its design says it needs at its bearings (Q6754): the stud pack under it.
+                if let Some(v) = tr.bearing_in {
+                    x.push(t(1000, format!("bearing_in:{}", (v * 100.0).round() / 100.0)));
+                }
+                if let Some(v) = tr.reaction_lb {
+                    x.push(t(1000, format!("reaction_lb:{}", v.round())));
+                }
                 // Drawn (on the truss layout): where, kept beside the mark.
                 x.extend(super::provenance::tags(cadaddy_walk3d::Made::Drawn, ""));
                 x.push(t(1000, format!("{DRAWN_ON}:{}", tr.basis.chars().take(400).collect::<String>())));

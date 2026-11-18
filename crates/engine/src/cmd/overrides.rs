@@ -597,12 +597,20 @@ pub fn reapply(d: &mut Drawing, fresh: bool, touched: &mut Vec<Handle>) -> std::
 /// After a build or rebuild: apply the overrides to the regenerated model and report what
 /// needs a look.
 pub(crate) fn after_build(s: &mut Session) {
-    let Ok(d) = s.doc_mut() else { return };
-    if d.overrides.is_none() {
+    if !s.doc().is_ok_and(|d| d.overrides.is_some()) {
         return;
     }
+    // The model as built, for the devices to follow the walls the overrides move (Q6794).
+    let built = s.state().ok().map(|st| std::sync::Arc::clone(&st.doc));
+    let Ok(d) = s.doc_mut() else { return };
     let mut touched = Vec::new();
-    match reapply(d, true, &mut touched) {
+    let done = reapply(d, true, &mut touched);
+    if !touched.is_empty()
+        && let Some(built) = &built
+    {
+        super::hostfollow::follow(built, d);
+    }
+    match done {
         Ok(o) if !o.review.is_empty() || !o.orphaned.is_empty() => s.echo(format!(
             "Overrides: {} kept, {} to review (the drawing changed there), {} orphaned (their element is gone).",
             o.active,
@@ -612,6 +620,9 @@ pub(crate) fn after_build(s: &mut Session) {
         Ok(_) => {}
         Err(e) => s.echo(e),
     }
+    // A wall retyped by an override was laid out as the type it was built as: its layers are
+    // its type's now (Q6782).
+    let _ = super::tradeatoms::follow_wall_types(s, "model.build", None);
 }
 
 /// Set properties a person edited on generated elements, as overrides (one per element, merged
