@@ -622,8 +622,8 @@ pub struct FloorType {
     #[serde(default)]
     pub kind: FloorTypeKind,
     /// Top to bottom: finish, topping, deck, framing, cavity fill, channel, membrane boards.
-    /// A cavity layer (`in_cavity`) of no thickness fills the framing's depth (`LOOSE FILL,
-    /// FILL DEPTH OF TRUSS`).
+    /// A cavity layer (`in_cavity`) of no thickness fills the framing's depth (`BLOWN LOOSE
+    /// FILL TO FULL DEPTH OF TRUSSES`).
     #[serde(default)]
     pub layers: Vec<AssemblyLayer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
