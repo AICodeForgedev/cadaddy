@@ -1,0 +1,31 @@
+{
+  "sheet_words": ["GRADING", "GRADE", "CONTOUR", "SPOT ELEVATION", "SPOT GRADE", "DRAINAGE"],
+  "sheet_source": "drafting convention: a civil grading (or paving and drainage) plan prints the finished surface as contour lines labelled with their elevation and spot grades at points; it names itself by those words in its title, legend or notes",
+  "spots": [
+    {"words": ["FG", "F/G", "FIN GRADE", "FINISHED GRADE", "FINISH GRADE", "TG", "T/G", "GRADE", "GR"], "offset_ft": 0.0},
+    {"words": ["TP", "T/P", "TOP OF PAVEMENT", "TOP PAVEMENT", "PAVEMENT", "EP", "E/P", "EDGE OF PAVEMENT", "FL", "F/L", "FLOWLINE", "FLOW LINE", "GUTTER", "G/L", "LP", "LOW POINT", "HP", "HIGH POINT", "SW", "S/W", "TOP OF WALK", "WALK", "ME", "MATCH", "MATCH EXIST", "MATCH EXISTING"], "offset_ft": 0.0},
+    {"words": ["BW", "B/W", "BOTTOM OF WALL", "BOT OF WALL", "BG", "B/G"], "offset_ft": 0.0},
+    {"words": ["TC", "T/C", "TOP OF CURB", "TOP CURB", "TOC"], "offset_ft": -0.5}
+  ],
+  "spot_source": "drafting convention: a civil plan's spot grade is the finished surface at its point (a flowline, a top of pavement, a bottom of a retaining wall, a low or high point, an unlabelled number on a grading plan); a top of curb stands about 6 in over the pavement and ground beside it (a standard 6 in curb), so the ground is taken half a foot under it",
+  "not_words": ["TW", "T/W", "TOP OF WALL", "TOS", "T/S", "TOF", "TOP OF FOOTING", "BOF", "TOP", "INV", "IE", "I/E", "INVERT", "RIM", "TOR", "FF", "FFE", "F/F", "FIN FLOOR", "FINISHED FLOOR", "FINISH FLOOR", "SLAB", "EX", "EXIST", "EXISTING", "EG", "E/G", "BM", "BENCH MARK", "BENCHMARK", "ELEV", "ELEVATION", "STA", "STATION"],
+  "not_source": "a top of wall or footing, a structure's rim or a pipe's invert, a finished floor, a benchmark or a station is no ground; an existing grade is not the finished one",
+  "spot_decimals": 2,
+  "decimals_source": "drafting convention: civil plans print spot grades to the hundredth of a foot, often with the leading digits left off (1.80 for 511.80 on a site near 510); a contour label is a whole foot",
+  "band_ft": 15.0,
+  "band_source": "a site's finished grades lie within a few feet of the building's finished floor: a number further off than this is no elevation of the site (a dimension, a count, a station)",
+  "outlier_radius_ft": 40.0,
+  "outlier_ft": 4.0,
+  "outlier_min_neighbours": 3,
+  "outlier_source": "a grade differing from the median of its neighbours within 40 ft by more than 4 ft (with at least three) is misread, not the ground",
+  "min_samples": 3,
+  "reach_ft": 40.0,
+  "reach_source": "beyond the surface its grades enclose, the grade of the grades within 40 ft (weighted by nearness); further from any grade the depth is not known",
+  "step_ft": 5.0,
+  "sample_ft": 1.0,
+  "step_source": "the grade is looked at every 5 ft along a buried run (each stretch's lowest grade every foot along it)",
+  "tolerance_in": 6.0,
+  "tolerance_source": "trade practice: a trench's bottom follows the finished grade, its pipe laid flat where the grade changes by less than 6 in over the stretch (deeper by at most that), a new depth where it changes more",
+  "connect_ft": 1.0,
+  "source": "NEC 300.5 / Table 300.5 and the documents' burial notes: a buried raceway's cover is measured from finished grade to the top of the raceway; the buried runs take their depth from finished grade along the run (the grading plan's spot grades and contours, interpolated), at the cover the documents print or the code minimum; where no grade is read the depth stays as laid from the floor and is marked unsure"
+}

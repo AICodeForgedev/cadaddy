@@ -246,6 +246,7 @@ pub(crate) mod runtidy;
 pub mod sheetcheck;
 pub mod sheetfacts;
 pub mod sheetsout;
+pub(crate) mod sitegrade;
 pub mod sitetakeoff;
 pub(crate) mod sitework;
 pub mod spell;
