@@ -232,11 +232,11 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     let mut board_top: HashMap<Handle, f64> = HashMap::new();
     for p in batch.pieces.iter().filter(|p| p.kind == "sheet") {
         let extra = |k: &str| p.extra.iter().find(|(x, _, _)| *x == k).map(|(_, v, _)| v.as_str());
-        if let (Some(h), Some("ceiling"), Some("1"), Some(m)) = (p.host, extra("face"), extra("layer"), p.custom.as_ref()) {
-            if let Some(top) = m.vertices.iter().map(|v| v.z).filter(|z| z.is_finite()).reduce(f64::max) {
-                let t = board_top.entry(h).or_insert(top);
-                *t = t.max(top);
-            }
+        if let (Some(h), Some("ceiling"), Some("1"), Some(m)) = (p.host, extra("face"), extra("layer"), p.custom.as_ref())
+            && let Some(top) = m.vertices.iter().map(|v| v.z).filter(|z| z.is_finite()).reduce(f64::max)
+        {
+            let t = board_top.entry(h).or_insert(top);
+            *t = t.max(top);
         }
     }
     let heights = super::super::ceilheight::Rule::load();
