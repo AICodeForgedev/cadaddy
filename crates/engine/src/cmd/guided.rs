@@ -11472,6 +11472,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         result["underground_error"] = json!(e.to_string());
     }
     bim_step(s, job, "underground", t);
+    // The buried runs outside the building laid to finished grade (Q6786), now every one is
+    // built (the site work's, the services', the feeders routed to the site's gear).
+    let t = web_time::Instant::now();
+    if let Err(e) = grade_step(s, job, &mut result) {
+        result["finished_grade_error"] = json!(e.to_string());
+    }
+    bim_step(s, job, "finished grade", t);
     let t = web_time::Instant::now();
     // The build's rooms only: the rooms stage traced the plans sheet by sheet already.
     let fill = match &panel_top {
@@ -30378,6 +30385,189 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             "basis": [super::civilsvc::rules().line_source.clone(), super::civilsvc::rules().scope_source.clone()],
         },
     });
+    Ok(())
+}
+
+/// The buried runs outside the building laid to finished grade (Q6786): the site's grades read
+/// off the civil and site sheets that print them (a grading plan's spot grades and contour
+/// labels), each sheet laid on the model by its own fit, the printed finished floor their datum;
+/// every buried run on the slab level re-laid at its cover below grade along the run, its stub-ups
+/// carried down to it, and its model objects built again. No grade read: the runs stay as laid
+/// from the floor, marked unsure, and the job says so.
+pub(crate) fn grade_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) -> crate::Result<()> {
+    use super::{civilsvc, sitegrade, sitework};
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    let Some(slab) = super::ugplan::slab_level(&sp) else { return Ok(()) };
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    // Nothing buried on the slab level: nothing to lay.
+    let buried = |r: &cadaddy_walk3d::MepRun| {
+        r.level.eq_ignore_ascii_case(&slab) && (r.system.eq_ignore_ascii_case(super::ugplan::E_UG) || civilsvc::is_service_system(&r.system))
+    };
+    if !sp.mep.runs.iter().any(buried) {
+        return Ok(());
+    }
+    let refs = job_sheet_refs(job);
+    let texts_in = |page: &cadaddy_doc::Drawing, area: [f64; 4]| -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
+        cadaddy_mepfix::sheet_facts::texts_with_tags(page)
+            .into_iter()
+            .filter(|t| {
+                t.at.x >= area[0].min(area[2]) && t.at.x <= area[0].max(area[2]) && t.at.y >= area[1].min(area[3]) && t.at.y <= area[1].max(area[3])
+            })
+            .collect()
+    };
+    // Each civil or site sheet: its finished floor, and on a grading sheet its grades laid on the
+    // model.
+    let mut lines: Vec<String> = Vec::new();
+    let mut floors: Vec<(String, f64, String)> = Vec::new();
+    let mut graded: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>, sitework::Fit, Option<(f64, String)>)> = Vec::new();
+    {
+        let d = s.doc()?;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (i, r) in job.sheet_regions.iter().enumerate() {
+            if !matches!(r.not_built.as_str(), sitework::SITE_WORK | "site/civil") || !seen.insert(r.number.to_ascii_uppercase()) {
+                continue;
+            }
+            // An existing-conditions plan's grades are not the finished ones.
+            if r.view.as_ref().is_some_and(|v| sitework::existing_sheet(&v.title)) {
+                continue;
+            }
+            let Some(sh) = refs.get(i) else { continue };
+            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
+            let area = r.area.unwrap_or(r.rect);
+            let texts = texts_in(&page, area);
+            if let Some((v, t)) = civilsvc::finished_floor(&texts, &[]) {
+                floors.push((r.number.clone(), v, t));
+            }
+            let words = sitegrade::grading_words(&texts);
+            if words.is_empty() {
+                continue;
+            }
+            let sheet_real = job
+                .sheet_scales
+                .iter()
+                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
+                .is_some_and(|x| x.scale > 1.0);
+            let read = sitework::read(&r.number, &page, area, &BTreeSet::new(), upf);
+            let fit = sitework::register(&read, &sp, &slab, sheet_real);
+            let fit = if fit.fitted() { fit } else { civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
+            if !(fit.fitted() || fit.method == "building linework") {
+                lines.push(format!(
+                    "{}: grading words ({}) but not laid on the building ({}): its grades not used",
+                    r.number,
+                    words.join(", "),
+                    fit.why
+                ));
+                continue;
+            }
+            let ff = civilsvc::finished_floor(&texts, &fit.sheet_outline);
+            // The grades are read once the datum is known (below).
+            graded.push((r.number.clone(), texts, fit, ff));
+        }
+    }
+    // The datum: the grading sheet's own finished floor (the one by its building), else another
+    // site sheet's.
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
+    let mut datum_text = String::new();
+    for (number, texts, fit, ff) in &graded {
+        let Some((datum, dt)) = ff.clone().or_else(|| floors.first().map(|(n, v, t)| (*v, format!("{t} ({n})")))) else {
+            lines.push(format!("{number}: grades printed but no finished floor on any site sheet to tie them to the building"));
+            continue;
+        };
+        let got = sitegrade::read(texts, datum);
+        if got.samples.len() < sitegrade::rules().min_samples.max(1) {
+            lines.push(format!("{number}: {} grade(s) read: too few for a surface", got.samples.len()));
+            continue;
+        }
+        let spots = got.samples.iter().filter(|x| x.kind == "spot").count();
+        lines.push(format!(
+            "{number} ({}): {} spot grade(s), {} contour label(s), datum {dt} = the floor of {slab}",
+            fit.method,
+            spots,
+            got.samples.len() - spots
+        ));
+        for x in &got.samples {
+            let p = fit.to_model(x.at);
+            pts.push([p[0], p[1], x.elevation_ft - datum]);
+        }
+        used.push(number.clone());
+        if datum_text.is_empty() {
+            datum_text = format!("finished floor {dt}");
+        }
+    }
+    let grade = (!pts.is_empty()).then(|| sitegrade::Grade::new(pts, upf, used.clone(), datum_text.clone()));
+    // The runs re-laid in the spec, and their model objects built again.
+    let done = sitegrade::regrade(&mut sp, &slab, grade.as_ref());
+    let changed: Vec<cadaddy_walk3d::MepRun> = done.changed.iter().filter_map(|i| sp.mep.runs.get(*i).cloned()).collect();
+    let bases: BTreeSet<String> = changed.iter().map(super::mep::run_base).collect();
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    if !bases.is_empty() {
+        let d = s.doc_mut()?;
+        let of_run = |id: &str| bases.iter().any(|b| id.strip_prefix(b.as_str()).is_some_and(|rest| rest.starts_with('/') || rest.starts_with('#')));
+        let old: Vec<cadaddy_doc::Handle> = d
+            .model
+            .iter()
+            .filter(|e| super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&slab)))
+            .filter(|e| super::bimlook::made_tag(e, "mepid").is_some_and(of_run))
+            .map(|e| e.handle)
+            .collect();
+        for h in old {
+            d.model.remove(h);
+        }
+        // Every run of the spec those objects were made for (two runs may share a name).
+        let again: Vec<cadaddy_walk3d::MepRun> =
+            sp.mep.runs.iter().filter(|r| r.level.eq_ignore_ascii_case(&slab) && bases.contains(&super::mep::run_base(r))).cloned().collect();
+        let _ = build_runs(s, &sp, again, &BTreeSet::new())?;
+    }
+    for l in &lines {
+        progress_line(&format!("  finished grade: {l}"));
+    }
+    progress_line(&format!(
+        "  buried runs to finished grade: {} run(s) re-laid, {} stub-up(s) carried down; outside the building {} segment(s) short of cover before, {} after; above grade {} before, {} after",
+        done.changed.len(),
+        done.risers,
+        done.before.short_segments,
+        done.after.short_segments,
+        done.before.above_segments,
+        done.after.above_segments
+    ));
+    if !done.after.short.is_empty() {
+        progress_line(&format!("  buried runs still short of cover: {}", Value::Array(done.after.short.clone())));
+    }
+    if grade.is_none() && done.unsure > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} buried run(s) outside the building at a depth from the floor, not finished grade", done.unsure),
+            &format!(
+                "No grading plan's grades (spot grades or contour labels with the finished floor) were read{}; their cover below finished grade is not known",
+                if lines.is_empty() { String::new() } else { format!(": {}", lines.join("; ")) }
+            ),
+            2,
+            vec!["Check the site's finished grade along the buried runs (the grading plan), or give it".into()],
+            None,
+            false,
+        );
+    } else if done.unsure > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} buried run(s) partly outside the grades read: their depth there is unsure", done.unsure),
+            &format!("Finished grade read from {}: no grade near part of each run", used.join(", ")),
+            1,
+            vec!["Check the finished grade along those runs".into()],
+            None,
+            false,
+        );
+    }
+    let mut report = done.json();
+    if let Some(o) = report.as_object_mut() {
+        o.insert("sheets".into(), json!(lines));
+        o.insert("grades".into(), json!(grade.as_ref().map_or(0, |g| g.pts.len())));
+        o.insert("grades_left_out".into(), json!(grade.as_ref().map_or(0, |g| g.dropped)));
+        o.insert("datum".into(), json!(datum_text));
+        o.insert("basis".into(), json!([sitegrade::rules().source.clone(), sitegrade::rules().spot_source.clone()]));
+    }
+    result["finished_grade"] = report;
+    s.touch();
     Ok(())
 }
 

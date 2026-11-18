@@ -1115,7 +1115,7 @@ fn poc_note(texts: &[TextItem], at: [f64; 2], reach: f64) -> Option<(f64, String
 }
 
 /// The finished floor the plan prints for the building (`FF= 100.50`): the one nearest it.
-fn finished_floor(texts: &[TextItem], outline: &[[f64; 2]]) -> Option<(f64, String)> {
+pub(crate) fn finished_floor(texts: &[TextItem], outline: &[[f64; 2]]) -> Option<(f64, String)> {
     let r = rules();
     texts
         .iter()
