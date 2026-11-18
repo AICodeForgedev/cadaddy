@@ -67,10 +67,12 @@ mod openings;
 mod rooms;
 pub(crate) mod sections;
 pub(crate) mod shear;
+mod wallpacks;
 mod walls;
 
 pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
 pub(crate) use docs::Fact;
+pub(crate) use wallpacks::{sheet_facts as wall_pack_facts, store as store_wall_packs};
 pub(crate) use walls::{jambs_of, off_jambs, studs_of};
 
 /// The rules data.

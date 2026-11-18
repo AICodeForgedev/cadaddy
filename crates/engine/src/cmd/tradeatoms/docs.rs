@@ -56,7 +56,7 @@ impl Fact {
             scope: String::new(),
         }
     }
-    fn scoped(mut self, scope: &str) -> Fact {
+    pub(super) fn scoped(mut self, scope: &str) -> Fact {
         self.scope = scope.chars().take(120).collect();
         self
     }
@@ -768,6 +768,8 @@ fn framing_facts(lines: &[(usize, &str)], title: &str, src: &dyn Fn(usize) -> St
     let truss_doc = title.contains("TRUSS");
     // A girder's stud pack a framing section or truss document calls for (Q6754).
     super::bearings::line_facts(lines, src, out);
+    // The stud packs at wall intersections, corners and engineered headers' jambs (Q6792).
+    super::wallpacks::line_facts(lines, src, out);
     if joist_doc {
         let at = lines.first().map_or(0, |l| l.0);
         out.push(Fact::new("framing.floor_framing", "I-joists", None, &src(at), title.trim()));
