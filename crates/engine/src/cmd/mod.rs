@@ -109,6 +109,7 @@ pub mod propuse;
 mod rasterout;
 pub mod rfi;
 mod roofitems;
+pub(crate) mod refrigsize;
 pub mod schedequip;
 pub mod schedules;
 pub mod scope;

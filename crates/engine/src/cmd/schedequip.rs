@@ -42,6 +42,10 @@ const SIZE_RATIO: f64 = 2.0;
 const BUBBLE_H: f64 = 8.0;
 /// The system a line set is put on.
 pub(crate) const REFRIGERANT: &str = "REFRIGERANT";
+/// A line set's liquid line, beside its suction line (`REFRIGERANT`) (Q6751).
+pub(crate) const REFRIGERANT_LIQUID: &str = "REFRIGERANT LIQUID";
+/// The clear gap between a line set's two lines, inches.
+const LINE_GAP_IN: f64 = 1.0;
 
 /// One plan of a level to look for tags on: its sheet and its objects.
 pub(crate) struct PlanIn<'a> {
@@ -1237,11 +1241,16 @@ fn centre(e: &MepEquipment) -> [f64; 2] {
 
 /// Each built roof unit's refrigerant line set to the unit its schedule row pairs it with
 /// (`SERVES`, or the other unit of a shared row: `PAIRED`), when that unit is built: over the roof from the unit to above it, then down to it
-/// (`M-REFRIG-LINESET`, inferred). Units on the plans already (`have`): none twice. How many.
+/// (`M-REFRIG-LINESET`, inferred): its suction line (`REFRIGERANT`) and its liquid line beside it
+/// (`REFRIGERANT LIQUID`), each at the size the drawings print, else the approved submittal's
+/// connection size, else the capacity table's, marked as assumed ([`super::refrigsize`]); each
+/// line names its size's basis. Units on the plans already (`have`): none twice. How many sets.
 pub(crate) fn line_sets(sp: &mut BuildingSpec) -> usize {
-    let rule = super::provenance::rule("M-REFRIG-LINESET");
-    let size = if rule.default_size_in.is_finite() && rule.default_size_in > 0.0 { rule.default_size_in } else { 0.875 };
+    let rule = super::provenance::rule(super::refrigsize::RULE);
+    let words = super::refrigsize::Words::load();
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let mut runs: Vec<MepRun> = Vec::new();
+    let mut first_sizes: Option<(f64, f64)> = None;
     for e in sp.mep.equipment.iter().filter(|e| is_roof(&e.level)) {
         let Some(serves) = e.properties.get("SERVES").or_else(|| e.properties.get("PAIRED")) else { continue };
         let Some(to) =
@@ -1259,45 +1268,79 @@ pub(crate) fn line_sets(sp: &mut BuildingSpec) -> usize {
         let at_to = centre(to);
         // The served unit's spot on the roof's plan, by the two plans' origins.
         let over = [at_to[0] - b_to[0] + b_roof[0], at_to[1] - b_to[1] + b_roof[1]];
-        let basis = rule.basis_for(&format!("{} to {}", e.tag, to.tag));
+        let (suction, liquid) = super::refrigsize::line_sizes(e, to, &words);
+        first_sizes.get_or_insert((suction.size_in, liquid.size_in));
+        // The liquid line beside the suction line, clear of it, on the roof run's right.
+        let (dx, dy) = (over[0] - from[0], over[1] - from[1]);
+        let len = dx.hypot(dy);
+        let apart = (suction.size_in + liquid.size_in) / 2.0 + LINE_GAP_IN;
+        let side = if len.is_finite() && len > 1e-9 { [dy / len, -dx / len] } else { [1.0, 0.0] };
+        let shift = |p: [f64; 2]| [p[0] + side[0] * apart * upf / 12.0, p[1] + side[1] * apart * upf / 12.0];
         let id = format!("{}>{}", e.tag, to.tag);
         let up = roof.elevation_ft - below.elevation_ft + e.bottom_ft;
         let top_of_to = to.bottom_ft + to.height_ft;
-        let mut pieces: Vec<serde_json::Value> = vec![json!({
-            "system": REFRIGERANT, "level": e.level, "points": [from, over], "size_in": [size, 0.0], "bottoms_ft": [e.bottom_ft],
-            "size_source": "rule", "height_source": "rule: at the unit's connections, on its support", "source_sheet": e.sources.get("sheet").cloned().unwrap_or_default(), "id": id,
-        })];
-        if (roof.name != below.name) && up.is_finite() && up > top_of_to {
-            pieces.push(json!({
-                "system": REFRIGERANT, "level": to.level, "points": [at_to], "size_in": [size, 0.0], "bottoms_ft": [top_of_to], "top_ft": up,
-                "size_source": "rule", "height_source": "rule: down to the unit it serves", "source_sheet": e.sources.get("sheet").cloned().unwrap_or_default(), "id": id,
-            }));
-        }
-        for p in pieces {
-            if let Ok(mut r) = serde_json::from_value::<MepRun>(p) {
-                super::provenance::set_run(&mut r, Made::Inferred, basis.clone());
-                runs.push(r);
+        let sheet = e.sources.get("sheet").cloned().unwrap_or_default();
+        for (system, line, run_id, at) in [(REFRIGERANT, &suction, id.clone(), None), (REFRIGERANT_LIQUID, &liquid, format!("{id} liquid"), Some(&shift))] {
+            let place = |p: [f64; 2]| at.map_or(p, |f| f(p));
+            let basis = rule.basis_for(&format!("{} to {}; {}", e.tag, to.tag, line.basis));
+            let mut pieces: Vec<serde_json::Value> = vec![json!({
+                "system": system, "level": e.level, "points": [place(from), place(over)], "size_in": [line.size_in, 0.0], "bottoms_ft": [e.bottom_ft],
+                "size_source": line.source, "height_source": "rule: at the unit's connections, on its support", "source_sheet": sheet, "id": run_id,
+            })];
+            if (roof.name != below.name) && up.is_finite() && up > top_of_to {
+                pieces.push(json!({
+                    "system": system, "level": to.level, "points": [place(at_to)], "size_in": [line.size_in, 0.0], "bottoms_ft": [top_of_to], "top_ft": up,
+                    "size_source": line.source, "height_source": "rule: down to the unit it serves", "source_sheet": sheet, "id": run_id,
+                }));
+            }
+            for p in pieces {
+                if let Ok(mut r) = serde_json::from_value::<MepRun>(p) {
+                    super::provenance::set_run(&mut r, Made::Inferred, basis.clone());
+                    runs.push(r);
+                }
             }
         }
     }
     if runs.is_empty() {
         return 0;
     }
-    if !sp.mep.systems.iter().any(|s| s.name == REFRIGERANT) {
-        sp.mep.systems.push(cadaddy_walk3d::MepSystem {
-            name: REFRIGERANT.into(),
-            layer: "M-REFR".into(),
-            kind: cadaddy_walk3d::MepKind::Pipe,
-            size_in: [size, 0.0],
-            bottom_ft: 0.0,
-            show: true,
-            duct_type: None,
-            color_index: 0,
-        });
+    let (suction, liquid) = first_sizes.unwrap_or((rule.default_size_in, rule.default_size_in));
+    for (name, size) in [(REFRIGERANT, suction), (REFRIGERANT_LIQUID, liquid)] {
+        if !sp.mep.systems.iter().any(|s| s.name == name) {
+            sp.mep.systems.push(cadaddy_walk3d::MepSystem {
+                name: name.into(),
+                layer: "M-REFR".into(),
+                kind: cadaddy_walk3d::MepKind::Pipe,
+                size_in: [size, 0.0],
+                bottom_ft: 0.0,
+                show: true,
+                duct_type: None,
+                color_index: 0,
+            });
+        }
     }
-    let n = runs.iter().filter(|r| r.top_ft.is_none()).count();
+    let n = runs.iter().filter(|r| r.system == REFRIGERANT && r.top_ft.is_none()).count();
     sp.mep.runs.extend(runs);
     n
+}
+
+/// The line sets laid again (Q6751: after the units took their submittals' connection sizes):
+/// every line set [`line_sets`] laid that no one has edited since goes, then each is laid anew at
+/// the sizes the units now give. How many sets.
+pub(crate) fn relay_line_sets(sp: &mut BuildingSpec) -> usize {
+    let ours = |r: &MepRun| {
+        (r.system == REFRIGERANT || r.system == REFRIGERANT_LIQUID)
+            && r.made == Made::Inferred
+            && r.basis.starts_with(super::refrigsize::RULE)
+            && r.edited_by.trim().is_empty()
+            && !r.reviewed
+    };
+    // A set one of whose pieces someone edited stays as it is, every piece of it.
+    let set = |r: &MepRun| r.id.trim_end_matches(" liquid").to_string();
+    let kept: BTreeSet<String> =
+        sp.mep.runs.iter().filter(|r| (r.system == REFRIGERANT || r.system == REFRIGERANT_LIQUID) && !ours(r)).map(set).collect();
+    sp.mep.runs.retain(|r| !ours(r) || kept.contains(&set(r)));
+    line_sets(sp)
 }
 
 /// Each device whose mark names a built unit (`HP` over `3` on an electrical plan: heat pump 3)
@@ -1842,6 +1885,92 @@ mod tests {
         assert_eq!(line_sets(&mut sp2), 1);
         let roof2 = sp2.mep.runs.iter().find(|r| r.level == "Roof").unwrap_or_else(|| panic!("roof run"));
         assert_eq!(roof2.points.last(), Some(&[1224.0, 112.0]));
+    }
+
+    /// Q6751: a line set's two lines take the approved submittal's connection sizes (the unit
+    /// bought, a substitution's), not a capacity rule of thumb for the scheduled unit; with no
+    /// submittal they take the capacity table's, marked as assumed. Laid again when the units
+    /// take their sizes later, a line set someone edited stays.
+    #[test]
+    fn a_line_sets_lines_take_the_approved_submittals_connection_sizes() {
+        use super::super::refrigsize::{FROM_KEY, LIQUID_KEY, SUCTION_KEY};
+        let lv = |name: &str, el: f64| cadaddy_walk3d::Level {
+            name: name.into(),
+            elevation_ft: el,
+            height_ft: 10.0,
+            ceiling_ft: 8.0,
+            region: None,
+            base: Some([0.0, 0.0]),
+            attr: None,
+            sheet: None,
+        };
+        let unit = |tag: &str, kind: &str, level: &str, at: [f64; 2], props: &[(&str, &str)]| MepEquipment {
+            tag: tag.into(),
+            kind: kind.into(),
+            level: level.into(),
+            min: at,
+            max: [at[0] + 36.0, at[1] + 36.0],
+            bottom_ft: 1.5,
+            height_ft: 3.0,
+            properties: props.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        let mut sp = BuildingSpec { units_per_foot: 12.0, levels: vec![lv("Level 1", 0.0), lv("Roof", 12.0)], ..Default::default() };
+        // A 3-ton unit scheduled "per manufacturer"; its approved substitute's sheet gives 3/4 and 3/8.
+        sp.mep.equipment.push(unit(
+            "CU-1",
+            "heat_pump",
+            "Roof",
+            [0.0, 0.0],
+            &[("SERVES", "AHU-1"), ("NOMINAL", "3"), ("REFRIGERANT PIPING", "PER MANUFACTURER"), (SUCTION_KEY, "0.75"), (LIQUID_KEY, "0.375"), (FROM_KEY, "submittal made-up.pdf p.4")],
+        ));
+        sp.mep.equipment.push(unit("AHU-1", "fan_coil_unit", "Level 1", [600.0, 0.0], &[]));
+        // A 1-ton unit no submittal sizes: the capacity table's, assumed.
+        sp.mep.equipment.push(unit("CU-2", "heat_pump", "Roof", [0.0, 300.0], &[("SERVES", "AHU-2"), ("NOMINAL", "1")]));
+        sp.mep.equipment.push(unit("AHU-2", "fan_coil_unit", "Level 1", [600.0, 300.0], &[]));
+        assert_eq!(line_sets(&mut sp), 2);
+        let pieces = |sp: &BuildingSpec, set: &str, system: &str| -> Vec<MepRun> {
+            sp.mep.runs.iter().filter(|r| r.system == system && r.id.trim_end_matches(" liquid") == set).cloned().collect()
+        };
+        let suction = pieces(&sp, "CU-1>AHU-1", REFRIGERANT);
+        let liquid = pieces(&sp, "CU-1>AHU-1", REFRIGERANT_LIQUID);
+        assert_eq!((suction.len(), liquid.len()), (2, 2), "each line over the roof and down");
+        for r in &suction {
+            assert_eq!((r.size_in[0], r.size_source.as_str()), (0.75, "submittal"), "{r:?}");
+            assert!(r.basis.contains("made-up.pdf p.4") && r.basis.contains("suction 3/4"), "{}", r.basis);
+        }
+        for r in &liquid {
+            assert_eq!((r.size_in[0], r.size_source.as_str()), (0.375, "submittal"), "{r:?}");
+            assert!(r.basis.contains("liquid 3/8"), "{}", r.basis);
+        }
+        // The liquid line runs beside the suction line, clear of it.
+        let (s0, l0) = (suction.iter().find(|r| r.top_ft.is_none()), liquid.iter().find(|r| r.top_ft.is_none()));
+        let (Some(s0), Some(l0)) = (s0, l0) else { panic!("roof runs") };
+        let apart = (s0.points[0][1] - l0.points[0][1]).abs();
+        assert!((apart - (0.75 + 0.375) / 2.0 - LINE_GAP_IN).abs() < 1e-9, "{apart}");
+        for r in pieces(&sp, "CU-2>AHU-2", REFRIGERANT).iter().chain(pieces(&sp, "CU-2>AHU-2", REFRIGERANT_LIQUID).iter()) {
+            assert_eq!(r.size_source, "rule", "{r:?}");
+            assert!(r.basis.contains("assumed") && r.basis.contains("12000 Btu/h"), "{}", r.basis);
+        }
+        assert_eq!(pieces(&sp, "CU-2>AHU-2", REFRIGERANT)[0].size_in[0], 0.375);
+        assert_eq!(pieces(&sp, "CU-2>AHU-2", REFRIGERANT_LIQUID)[0].size_in[0], 0.25);
+        assert!(sp.mep.systems.iter().any(|s| s.name == REFRIGERANT_LIQUID));
+        // CU-2's submittal read later: its set is laid again at its sizes; CU-1's set, edited by
+        // hand, stays as it is.
+        if let Some(e) = sp.mep.equipment.iter_mut().find(|e| e.tag == "CU-2") {
+            e.properties.insert(SUCTION_KEY.into(), "0.5".into());
+            e.properties.insert(LIQUID_KEY.into(), "0.25".into());
+            e.properties.insert(FROM_KEY.into(), "submittal other.pdf p.2".into());
+        }
+        if let Some(r) = sp.mep.runs.iter_mut().find(|r| r.id == "CU-1>AHU-1 liquid") {
+            r.edited_by = "a reviewer".into();
+        }
+        let before = sp.mep.runs.len();
+        assert_eq!(relay_line_sets(&mut sp), 1);
+        assert_eq!(sp.mep.runs.len(), before);
+        assert!(pieces(&sp, "CU-2>AHU-2", REFRIGERANT).iter().all(|r| r.size_in[0] == 0.5 && r.size_source == "submittal"));
+        assert_eq!(pieces(&sp, "CU-1>AHU-1", REFRIGERANT).len(), 2);
+        assert_eq!(pieces(&sp, "CU-1>AHU-1", REFRIGERANT_LIQUID).len(), 2);
     }
 
     /// A floor plan's duct label naming the unit (`S OAU-2`, no unit by it) is no place for it:

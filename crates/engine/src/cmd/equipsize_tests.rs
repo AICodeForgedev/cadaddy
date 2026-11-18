@@ -159,13 +159,14 @@ fn a_box_takes_its_submittals_size_and_its_curb_and_keeps_the_schedules_beside_i
     let before = basis_counts(&eq);
     assert_eq!((before.get("rule"), before.get("schedule")), (Some(&1), Some(&1)));
     let mut got = BTreeMap::new();
-    got.insert("HP-9".to_string(), Submitted { size_in: Some([31.89, 37.24, 16.14]), curb: None, source: "submittal a.pdf p.2".into() });
+    got.insert("HP-9".to_string(), Submitted { size_in: Some([31.89, 37.24, 16.14]), curb: None, source: "submittal a.pdf p.2".into() , conn: None });
     got.insert(
         "MAU-4".to_string(),
         Submitted {
             size_in: Some([48.0, 81.75, 54.0]),
             curb: Some(Curb { height_in: 30.0, plan_in: None }),
             source: "submittal b.pdf p.3 (no exceptions taken)".into(),
+            conn: None,
         },
     );
     let a = apply(&mut eq, &got, 12.0);
@@ -328,7 +329,7 @@ fn a_size_far_off_the_box_is_another_products_and_not_taken() {
     // A page naming the tag gives a part's size (a breaker's, 7 in tall) for a 30 x 26 x 36 in unit.
     let mut eq = vec![equipment("QR-1", "range", [0.0, 0.0], [30.0, 26.0], 3.0, "rules data: its kind's usual box", "rules data")];
     let mut got = BTreeMap::new();
-    got.insert("QR-1".to_string(), Submitted { size_in: Some([7.39, 4.18, 3.86]), curb: None, source: "submittal x.pdf p.67".into() });
+    got.insert("QR-1".to_string(), Submitted { size_in: Some([7.39, 4.18, 3.86]), curb: None, source: "submittal x.pdf p.67".into() , conn: None });
     let a = apply(&mut eq, &got, 12.0);
     assert_eq!((a.resized.len(), a.refused.len(), a.changed.len()), (0, 1, 0), "{a:?}");
     assert!(a.refused[0].source.contains("not taken"), "{a:?}");
@@ -349,4 +350,51 @@ fn a_page_labelled_for_other_units_is_not_the_unit_befores() {
     let l = labelled_tags("Job: Project A\nMark: RV-1, 2\nTag #:", &vocab().not_tag).unwrap();
     assert!(l.contains("RV-1") && l.contains("RV-2") && l.len() == 2, "{l:?}");
     assert_eq!(labelled_tags("Tag #:\nMarket data 12", &vocab().not_tag), None);
+}
+
+/// Q6751: a split system's approved submittal gives its refrigerant connections' sizes to both
+/// sections (the sheet names one, its pair is on it too); a page that only follows the unit's
+/// (an indoor sheet with a misprinted size) doesn't override the page naming it. A submittal
+/// sent back gives nothing.
+#[test]
+fn a_split_systems_submittal_gives_its_line_sets_connection_sizes() {
+    let mut cu = MepEquipment { tag: "CU-7".into(), kind: "heat_pump".into(), ..MepEquipment::default() };
+    cu.properties.insert("SERVES".into(), "FC-7".into());
+    cu.properties.insert("NOMINAL".into(), "3".into());
+    let fc = MepEquipment { tag: "FC-7".into(), kind: "fan_coil_unit".into(), ..MepEquipment::default() };
+    let us = units(&[cu.clone(), fc.clone()], &vocab());
+    let text = "--- page 1 of 3 ---
+SUBMITTAL COVER - PROJECT A
+X NO EXCEPTIONS TAKEN
+--- page 2 of 3 ---
+Outdoor - Heat Pump   CU-7
+Piping Lift   ft (m)   98.42(30)   Number of Fan Speeds   4
+Pipe Connection Size - Liquid   in (mm)   3/8in(9.52mm)   Indoor Unit   Airflow   CFM   1100~800
+Pipe Connection Size - Suction   in (mm)   3/4in(19mm)   Sound Pressure   dB(A)   25
+--- page 3 of 3 ---
+Indoor features
+•Pipe Connection Size - Liquid: 1/4in (6.35mm)
+•Pipe Connection Size - Suction: 1/2in (9.52mm)";
+    let got = from_text(text, "Made-up Split Systems.pdf", &us, &vocab());
+    for tag in ["CU-7", "FC-7"] {
+        let c = got.get(tag).and_then(|s| s.conn.clone());
+        let Some((c, from)) = c else { panic!("{tag}: {got:?}") };
+        assert_eq!((c.liquid_in, c.suction_in), (Some(0.375), Some(0.75)), "{tag}");
+        assert!(from.contains("Made-up Split Systems.pdf p.2") && from.contains("no exceptions taken"), "{from}");
+        assert_eq!(got.get(tag).and_then(|s| s.size_in), None, "no box size on these pages");
+    }
+    // Onto the units, then the line set's sizes: the submittal's, not the capacity table's.
+    let mut eq = vec![cu, fc];
+    let conns: BTreeMap<String, (super::super::refrigsize::Conn, String)> =
+        got.iter().filter_map(|(t, s)| s.conn.clone().map(|c| (t.clone(), c))).collect();
+    assert_eq!(super::super::refrigsize::apply(&mut eq, &conns), 2);
+    // Nothing to resize: the boxes stay as they are.
+    let a = apply(&mut eq, &got, 12.0);
+    assert_eq!((a.resized.len(), a.changed.len()), (0, 0), "{a:?}");
+    let words = super::super::refrigsize::Words::load();
+    let (s, l) = super::super::refrigsize::line_sizes(&eq[0], &eq[1], &words);
+    assert_eq!((s.size_in, s.source, l.size_in, l.source), (0.75, "submittal", 0.375, "submittal"));
+    // Sent back: nothing.
+    let back = text.replace("X NO EXCEPTIONS TAKEN", "X REVISE AND RESUBMIT");
+    assert!(from_text(&back, "a.pdf", &us, &vocab()).is_empty());
 }

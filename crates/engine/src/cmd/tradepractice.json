@@ -372,9 +372,23 @@
     {
       "id": "M-REFRIG-LINESET",
       "trade": "mechanical",
-      "fills": "the refrigerant line set between a split system's outdoor unit and the indoor unit its schedule row pairs it with, where no plan draws its route (numbers: default_size_in, the suction line's size)",
-      "basis": "trade practice: the outdoor unit's suction and liquid lines run to the indoor unit its schedule pairs it with, laid over the roof to above that unit, then down to it; where the plans' notes give a route (a chase, a sleeve) that route governs and this one is for review",
-      "default_size_in": 0.875
+      "fills": "the refrigerant line set between a split system's outdoor unit and the indoor unit its schedule row pairs it with, where no plan draws its route: its suction line and its liquid line beside it, each sized by, in order, a size the drawings print for the unit (its schedule row's suction or liquid column), the connection sizes on the approved submittal of the unit actually bought (the outdoor section's, else the indoor's; substitutions included), else the usual size for the unit's capacity (capacity_sizes: the first row whose up_to_btuh holds it), marked as assumed; with no capacity known default_size_in (suction) and default_liquid_in. A submittal's size is read after liquid_words / suction_words on its line (or under a header row naming them); gas_words name the suction line only on a page that gives a liquid line too, and never after not_after_words (hot gas, a fuel connection)",
+      "basis": "trade practice: the outdoor unit's suction and liquid lines run to the indoor unit its schedule pairs it with, laid over the roof to above that unit, then down to it, at the sizes of the approved unit's connections (the manufacturer's data governs where the schedule says sized per manufacturer); where the plans' notes give a route (a chase, a sleeve) that route governs and this one is for review",
+      "default_size_in": 0.875,
+      "default_liquid_in": 0.375,
+      "liquid_words": ["LIQUID", "LIQ"],
+      "suction_words": ["SUCTION", "SUCT", "VAPOR", "VAPOUR"],
+      "gas_words": ["GAS"],
+      "not_after_words": ["HOT", "NATURAL", "FUEL", "LP", "PROPANE", "FLUE"],
+      "capacity_sizes": [
+        {"up_to_btuh": 12000, "suction_in": 0.375, "liquid_in": 0.25},
+        {"up_to_btuh": 18000, "suction_in": 0.5, "liquid_in": 0.25},
+        {"up_to_btuh": 24000, "suction_in": 0.625, "liquid_in": 0.375},
+        {"up_to_btuh": 36000, "suction_in": 0.75, "liquid_in": 0.375},
+        {"up_to_btuh": 60000, "suction_in": 0.875, "liquid_in": 0.375},
+        {"up_to_btuh": 120000, "suction_in": 1.125, "liquid_in": 0.5},
+        {"up_to_btuh": 240000, "suction_in": 1.375, "liquid_in": 0.625}
+      ]
     },
     {
       "id": "M-EQUIP-MOUNT",
