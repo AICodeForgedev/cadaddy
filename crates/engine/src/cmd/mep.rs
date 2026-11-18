@@ -283,9 +283,14 @@ pub(crate) fn size_tag(t: &str) -> Option<[f64; 2]> {
         if !(round || inch) || w.contains('\'') {
             continue;
         }
-        let digits: String = w.chars().take_while(|c| c.is_ascii_digit() || *c == '/' || *c == '.').collect();
+        let digits: String = w.chars().take_while(|c| c.is_ascii_digit() || matches!(*c, '/' | '.' | '-')).collect();
+        // `1-1/2"`: a whole number and its fraction joined by a hyphen.
+        let joined = match digits.split_once('-') {
+            Some((whole, f)) => whole.parse::<f64>().ok().zip(num(f)).map(|(w, f)| w + f),
+            None => num(&digits),
+        };
         // `1 1/2"`
-        let value = match (words.get(i.wrapping_sub(1)).and_then(|p| p.parse::<f64>().ok()).filter(|_| i > 0 && digits.contains('/')), num(&digits)) {
+        let value = match (words.get(i.wrapping_sub(1)).and_then(|p| p.parse::<f64>().ok()).filter(|_| i > 0 && digits.contains('/')), joined) {
             (Some(whole), Some(f)) => Some(whole + f),
             (_, v) => v,
         };
@@ -408,6 +413,391 @@ fn chains(ents: &[&Arc<Entity>]) -> Vec<(Vec<Vec2>, Vec<Handle>)> {
         }
     }
     out
+}
+
+/// Chains whose dashes run on in line across short gaps joined into one line: a dashed pipe (a
+/// vent, a line below the floor) is one run as long as it is drawn, not a dash per piece too
+/// short to be a pipe. Only chains of one pen join (`pen`: the pen of a chain's first object),
+/// only end to end, only where at least one of the two is a dash ([`DASH_MAX_FT`]), and only
+/// where the gap carries straight on from both ([`DASH_TURN_DEG`]) and is no wider than
+/// [`DASH_GAP_FT`] and [`DASH_GAP_PER_DASH`] times the longer dash. With each line: whether it
+/// is drawn dashed (its dashes joined across their gaps).
+#[allow(clippy::type_complexity)]
+fn join_dashes(
+    chains: Vec<(Vec<Vec2>, Vec<Handle>)>,
+    pen: &dyn Fn(&Handle) -> Option<String>,
+    upf: f64,
+) -> (Vec<(Vec<Vec2>, Vec<Handle>)>, Vec<bool>) {
+    let n = chains.len();
+    if n < 2 || !(upf.is_finite() && upf > 0.0) {
+        return (chains, vec![false; n]);
+    }
+    let length = |pts: &[Vec2]| pts.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+    let (gap_max, dash_max) = (DASH_GAP_FT * upf, DASH_MAX_FT * upf);
+    let cos_tol = DASH_TURN_DEG.to_radians().cos();
+    let unit = |a: Vec2, b: Vec2| {
+        let d = a.dist(b);
+        (d > 1e-12).then(|| (b - a) * (1.0 / d))
+    };
+    // Each chain's end (`2i` its start, `2i + 1` its end): where it is and the way it heads out.
+    let end = |i: usize, e: usize| -> Option<(Vec2, Vec2)> {
+        let pts = &chains.get(i)?.0;
+        let (p, q) = if e == 0 {
+            let p = *pts.first()?;
+            (p, *pts.iter().find(|q| q.dist(p) > 1e-12)?)
+        } else {
+            let p = *pts.last()?;
+            (p, *pts.iter().rev().find(|q| q.dist(p) > 1e-12)?)
+        };
+        Some((p, unit(q, p)?))
+    };
+    let pens: Vec<Option<String>> = chains.iter().map(|(_, hs)| hs.first().and_then(pen)).collect();
+    let lens: Vec<f64> = chains.iter().map(|(pts, _)| length(pts)).collect();
+    let cell = gap_max.max(1e-9);
+    let key = |p: Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+    for i in 0..n {
+        for e in 0..2 {
+            if let Some((p, _)) = end(i, e) {
+                grid.entry(key(p)).or_default().push(2 * i + e);
+            }
+        }
+    }
+    let mut links: Vec<(f64, usize, usize)> = Vec::new();
+    for i in 0..n {
+        let Some(pi) = pens.get(i).cloned().flatten() else { continue };
+        let li = lens.get(i).copied().unwrap_or(0.0);
+        for e in 0..2 {
+            let Some((p, out)) = end(i, e) else { continue };
+            let (kx, ky) = key(p);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for &node in grid.get(&(kx + dx, ky + dy)).map(Vec::as_slice).unwrap_or_default() {
+                        let j = node / 2;
+                        if j <= i || pens.get(j).is_none_or(|pj| pj.as_deref() != Some(pi.as_str())) {
+                            continue;
+                        }
+                        let lj = lens.get(j).copied().unwrap_or(0.0);
+                        if li.min(lj) > dash_max {
+                            continue;
+                        }
+                        let Some((q, out_q)) = end(j, node % 2) else { continue };
+                        let d = p.dist(q);
+                        if d > gap_max || d > DASH_GAP_PER_DASH * li.max(lj) {
+                            continue;
+                        }
+                        // Both carry straight on: across the gap, and into each other.
+                        let in_line =
+                            out.dot(out_q * -1.0) >= cos_tol && unit(p, q).is_none_or(|g| out.dot(g) >= cos_tol && g.dot(out_q * -1.0) >= cos_tol);
+                        if in_line {
+                            links.push((d, 2 * i + e, node));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if links.is_empty() {
+        return (chains, vec![false; n]);
+    }
+    links.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Each end joins once, nearest first, never round into a loop.
+    let mut partner: Vec<Option<usize>> = vec![None; 2 * n];
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while let Some(&p) = parent.get(i) {
+            if p == i {
+                break;
+            }
+            let gp = parent.get(p).copied().unwrap_or(p);
+            if let Some(x) = parent.get_mut(i) {
+                *x = gp;
+            }
+            i = p;
+        }
+        i
+    }
+    for (_, a, b) in links {
+        if partner.get(a).is_none_or(Option::is_some) || partner.get(b).is_none_or(Option::is_some) {
+            continue;
+        }
+        let (ra, rb) = (root(&mut parent, a / 2), root(&mut parent, b / 2));
+        if ra == rb {
+            continue;
+        }
+        if let Some(x) = parent.get_mut(ra) {
+            *x = rb;
+        }
+        if let Some(x) = partner.get_mut(a) {
+            *x = Some(b);
+        }
+        if let Some(x) = partner.get_mut(b) {
+            *x = Some(a);
+        }
+    }
+    // Walk each joined line from an end that joins nothing.
+    let mut slots: Vec<Option<(Vec<Vec2>, Vec<Handle>)>> = chains.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(n);
+    let mut dashed = Vec::with_capacity(n);
+    for start in 0..n {
+        let free_end = (0..2).find(|e| partner.get(2 * start + e).is_some_and(Option::is_none));
+        let Some(e0) = free_end.filter(|_| slots.get(start).is_some_and(Option::is_some)) else { continue };
+        let (mut i, mut from) = (start, e0);
+        let mut line: (Vec<Vec2>, Vec<Handle>) = (Vec::new(), Vec::new());
+        let (mut pieces, mut drawn) = (0usize, 0.0);
+        while let Some((mut pts, hs)) = slots.get_mut(i).and_then(Option::take) {
+            pieces += 1;
+            drawn += lens.get(i).copied().unwrap_or(0.0);
+            if from == 1 {
+                pts.reverse();
+            }
+            line.0.extend(pts);
+            line.1.extend(hs);
+            match partner.get(2 * i + (1 - from)).copied().flatten() {
+                Some(next) => {
+                    i = next / 2;
+                    from = next % 2;
+                }
+                None => break,
+            }
+        }
+        out.push(line);
+        // Dashed: dashes, not a solid line broken at a fitting or two.
+        dashed.push(pieces >= DASHED_MIN_PIECES && drawn <= dash_max * pieces as f64);
+    }
+    // (A loop can't form; anything left is kept as it was.)
+    for c in slots.into_iter().flatten() {
+        out.push(c);
+        dashed.push(false);
+    }
+    (out, dashed)
+}
+
+/// Whether a chain closes round on itself (it ends within [`LOOP_CLOSE_IN`] of where it
+/// started) inside a box no more than [`OPEN_BOX_MAX_FT`] across: a tag's oval, a fixture's or a
+/// unit's outline.
+fn small_loop(pts: &[Vec2], upf: f64) -> bool {
+    let (Some(a), Some(b)) = (pts.first(), pts.last()) else { return false };
+    if pts.len() < 4 || a.dist(*b) > LOOP_CLOSE_IN / 12.0 * upf {
+        return false;
+    }
+    let (mut lo, mut hi) = (*a, *a);
+    for p in pts {
+        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+    }
+    (hi.x - lo.x).max(hi.y - lo.y) <= OPEN_BOX_MAX_FT * upf
+}
+
+/// Which chains are a ruled table's (a schedule printed on the plan's sheet): its rules are at
+/// least [`TABLE_MIN_RULES`] lines along x or y of one extent (ends within [`TABLE_END_IN`]),
+/// each the next no more than [`TABLE_ROW_FT`] on, closed at both ends by a rule across them all
+/// (its frame: parallel mains of one extent are no table), and its chains are whatever lies wholly in
+/// the box of those rules and a row past them (the frame, the column rules). A rule is the
+/// pieces of the chains on one line joined where they meet: a table's row is drawn in pieces
+/// between its columns, often traced into one zigzag with them. A table's sizes (`4"` in a
+/// column) name no pipe.
+fn table_rules(chains: &[(Vec<Vec2>, Vec<Handle>)], upf: f64) -> Vec<bool> {
+    let boxes = table_boxes(chains, upf);
+    chains.iter().map(|(pts, _)| !pts.is_empty() && pts.iter().all(|p| in_table(*p, &boxes, upf))).collect()
+}
+
+/// Whether `p` lies in one of the tables' `boxes` ([`table_boxes`]).
+fn in_table(p: Vec2, boxes: &[[f64; 4]], upf: f64) -> bool {
+    let tol = TABLE_END_IN / 12.0 * upf;
+    boxes.iter().any(|b| p.x >= b[0] - tol && p.x <= b[2] + tol && p.y >= b[1] - tol && p.y <= b[3] + tol)
+}
+
+/// The boxes of the ruled tables among `chains` (see [`table_rules`]): `[x0, y0, x1, y1]`.
+fn table_boxes(chains: &[(Vec<Vec2>, Vec<Handle>)], upf: f64) -> Vec<[f64; 4]> {
+    let tol = TABLE_END_IN / 12.0 * upf;
+    let step = TABLE_ROW_FT * upf;
+    // (along x?, across, start along, end along) of each axis piece, then of each rule.
+    let mut pieces: Vec<(bool, f64, f64, f64)> = Vec::new();
+    'all: for (pts, _) in chains {
+        for w in pts.windows(2) {
+            let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+            if (a.y - b.y).abs() <= tol && (a.x - b.x).abs() > tol {
+                pieces.push((true, (a.y + b.y) / 2.0, a.x.min(b.x), a.x.max(b.x)));
+            } else if (a.x - b.x).abs() <= tol && (a.y - b.y).abs() > tol {
+                pieces.push((false, (a.x + b.x) / 2.0, a.y.min(b.y), a.y.max(b.y)));
+            }
+            if pieces.len() >= MAX_SEGS {
+                break 'all;
+            }
+        }
+    }
+    pieces.sort_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)).then(p.2.total_cmp(&q.2)));
+    let mut rules: Vec<(bool, f64, f64, f64)> = Vec::new();
+    for (along, at, lo, hi) in pieces {
+        match rules.last_mut() {
+            Some(l) if l.0 == along && (at - l.1).abs() <= tol && lo <= l.3 + tol => l.3 = l.3.max(hi),
+            _ => rules.push((along, at, lo, hi)),
+        }
+    }
+    // (Any rule may close a table's end; its rows are the long ones.)
+    let ends = rules.clone();
+    rules.retain(|l| l.3 - l.2 >= 2.0 * step.max(tol));
+    // Rules of one extent, in order across, a row apart: a table's box.
+    rules.sort_by(|p, q| p.0.cmp(&q.0).then(p.2.total_cmp(&q.2)).then(p.1.total_cmp(&q.1)));
+    let mut boxes: Vec<[f64; 4]> = Vec::new();
+    let mut used = vec![false; rules.len()];
+    for i in 0..rules.len() {
+        let Some(&(along, _, lo, hi)) = rules.get(i).filter(|_| !used.get(i).copied().unwrap_or(true)) else { continue };
+        let mut same: Vec<usize> = (i..rules.len())
+            .take_while(|j| rules.get(*j).is_some_and(|l| l.0 == along && l.2 - lo <= tol))
+            .filter(|j| rules.get(*j).is_some_and(|l| (l.3 - hi).abs() <= tol))
+            .collect();
+        same.sort_by(|p, q| rules.get(*p).map_or(0.0, |l| l.1).total_cmp(&rules.get(*q).map_or(0.0, |l| l.1)));
+        let mut group: Vec<usize> = Vec::new();
+        for j in same.into_iter().chain(std::iter::once(usize::MAX)) {
+            let at = rules.get(j).map(|l| l.1);
+            let breaks = at.is_none_or(|at| group.last().and_then(|g| rules.get(*g)).is_some_and(|l| at - l.1 > step));
+            let across: Vec<f64> = group.iter().filter_map(|g| rules.get(*g).map(|l| l.1)).collect();
+            let (a0, a1) = (across.iter().copied().fold(f64::INFINITY, f64::min), across.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            // Closed at both ends by a rule across every row (its frame): parallel mains of one
+            // extent are no table.
+            let closed = |at: f64| ends.iter().any(|r| r.0 != along && (r.1 - at).abs() <= tol && r.2 <= a0 + tol && r.3 >= a1 - tol);
+            if breaks && group.len() >= TABLE_MIN_RULES && closed(lo) && closed(hi) {
+                // (A row on past its outer rules: the frame's.)
+                let row = (a1 - a0) / (across.len().max(2) - 1) as f64;
+                let (a0, a1) = (a0 - row, a1 + row);
+                boxes.push(if along { [lo, a0, hi, a1] } else { [a0, lo, a1, hi] });
+                for g in &group {
+                    if let Some(u) = used.get_mut(*g) {
+                        *u = true;
+                    }
+                }
+            }
+            if breaks {
+                group.clear();
+            }
+            if at.is_some() {
+                group.push(j);
+            }
+        }
+    }
+    boxes
+}
+
+/// Whether most of the length of `segs` (those at least [`WALL_FACE_MIN_FT`] long) lies along
+/// another of them parallel and a wall's thickness off ([`WALL_FACES_IN`]): walls drawn by their
+/// two faces, not single lines.
+fn faced(segs: &[super::perceive::geometry::Seg], upf: f64) -> bool {
+    let long: Vec<&super::perceive::geometry::Seg> = segs.iter().filter(|g| g.a.dist(g.b) >= WALL_FACE_MIN_FT * upf).take(MAX_FACE_SEGS).collect();
+    let (lo, hi) = (WALL_FACES_IN[0] / 12.0 * upf, WALL_FACES_IN[1] / 12.0 * upf);
+    let (mut all, mut paired) = (0.0, 0.0);
+    for (i, g) in long.iter().enumerate() {
+        let len = g.a.dist(g.b);
+        let u = (g.b - g.a) * (1.0 / len);
+        all += len;
+        let partnered = long.iter().enumerate().any(|(j, h)| {
+            let hl = h.a.dist(h.b);
+            if j == i || hl <= 1e-9 || ((h.b - h.a) * (1.0 / hl)).cross(u).abs() > LABEL_PARALLEL_SIN {
+                return false;
+            }
+            let off = (h.a - g.a).cross(u).abs();
+            let (s0, s1) = ((h.a - g.a).dot(u), (h.b - g.a).dot(u));
+            let overlap = s0.max(s1).min(len) - s0.min(s1).max(0.0);
+            (lo..=hi).contains(&off) && overlap >= 0.5 * len.min(hl)
+        });
+        if partnered {
+            paired += len;
+        }
+    }
+    all > 0.0 && paired >= 0.5 * all
+}
+
+/// Which of `chains` (those `grey`: the screened background's) are a wall's face: most of their
+/// length (pieces at least [`WALL_FACE_MIN_FT`] long) runs along another grey piece parallel and
+/// a wall's thickness off ([`WALL_FACES_IN`]). Read off all of a plan's linework, a wall by a tag
+/// is no pipe.
+fn wall_faces(chains: &[(Vec<Vec2>, Vec<Handle>)], grey: &[bool], upf: f64) -> Vec<bool> {
+    let (lo, hi) = (WALL_FACES_IN[0] / 12.0 * upf, WALL_FACES_IN[1] / 12.0 * upf);
+    let min = WALL_FACE_MIN_FT * upf;
+    let cell = (2.0 * min).max(hi).max(1e-9);
+    let key = |p: Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+    let mut pieces: Vec<(Vec2, Vec2)> = Vec::new();
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+    for (k, (pts, _)) in chains.iter().enumerate() {
+        if !grey.get(k).copied().unwrap_or(false) {
+            continue;
+        }
+        for w in pts.windows(2) {
+            let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+            if a.dist(*b) < min || pieces.len() >= MAX_SEGS {
+                continue;
+            }
+            let i = pieces.len();
+            pieces.push((*a, *b));
+            // Indexed at its points every cell along it.
+            let n = (a.dist(*b) / cell).ceil().min(MAX_FACE_SEGS as f64) as usize;
+            for t in 0..=n {
+                let p = *a + (*b - *a) * (t as f64 / n.max(1) as f64);
+                let list = grid.entry(key(p)).or_default();
+                if list.last() != Some(&i) {
+                    list.push(i);
+                }
+            }
+        }
+    }
+    let partnered = |a: Vec2, b: Vec2| {
+        let len = a.dist(b);
+        let u = (b - a) * (1.0 / len);
+        let (kx, ky) = key((a + b) * 0.5);
+        let mut seen = std::collections::HashSet::new();
+        for dx in -2..=2 {
+            for dy in -2..=2 {
+                for &j in grid.get(&(kx + dx, ky + dy)).map(Vec::as_slice).unwrap_or_default() {
+                    let Some(&(c, d)) = pieces.get(j).filter(|_| seen.insert(j)) else { continue };
+                    let hl = c.dist(d);
+                    if hl <= 1e-9 || ((d - c) * (1.0 / hl)).cross(u).abs() > LABEL_PARALLEL_SIN {
+                        continue;
+                    }
+                    let off = (c - a).cross(u).abs();
+                    let (s0, s1) = ((c - a).dot(u), (d - a).dot(u));
+                    if (lo..=hi).contains(&off) && s0.max(s1).min(len) - s0.min(s1).max(0.0) >= 0.5 * len.min(hl) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    chains
+        .iter()
+        .enumerate()
+        .map(|(k, (pts, _))| {
+            if !grey.get(k).copied().unwrap_or(false) {
+                return false;
+            }
+            let (mut all, mut faced) = (0.0, 0.0);
+            for w in pts.windows(2) {
+                let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+                let l = a.dist(*b);
+                all += l;
+                if l >= min && partnered(*a, *b) {
+                    faced += l;
+                }
+            }
+            all > 0.0 && faced >= 0.5 * all
+        })
+        .collect()
+}
+
+/// Whether a plan draws its pipes double (its `twin` middles) by its labels (`at`): unless more
+/// of them are lettered on (within `on` of) its single lines (`single`, at least `reach` long, none
+/// of them a double line's edge) than lie within `reach` of its double lines (a riser diagram or a
+/// fixture drawn double beside single-line piping).
+fn twin_by_labels(twin: &[(Vec<Vec2>, Vec<Handle>)], single: &[(Vec<Vec2>, Vec<Handle>)], at: &[Vec2], reach: f64, on: f64) -> bool {
+    let edges: std::collections::HashSet<Handle> = twin.iter().flat_map(|(_, hs)| hs.iter().copied()).collect();
+    let near = |p: Vec2, pts: &[Vec2], d: f64| pts.windows(2).any(|w| matches!(w, [a, b] if seg_dist(p, *a, *b) <= d));
+    let long = |pts: &[Vec2]| pts.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>() >= reach;
+    let singles: Vec<&[Vec2]> =
+        single.iter().filter(|(pts, hs)| long(pts) && !hs.iter().all(|h| edges.contains(h))).map(|(pts, _)| pts.as_slice()).collect();
+    let on_twin = at.iter().filter(|p| twin.iter().any(|(pts, _)| near(**p, pts, reach))).count();
+    let on_single = at.iter().filter(|p| !twin.iter().any(|(pts, _)| near(**p, pts, reach)) && singles.iter().any(|pts| near(**p, pts, on))).count();
+    on_single <= on_twin
 }
 
 fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -546,12 +936,22 @@ fn label_line(e: Option<&Entity>, at: Vec2, h: f64, chars: usize) -> [Vec2; 2] {
 
 /// The runs of the plan: systems (the spec's, else drafted from layer names) and their runs.
 pub(crate) fn read(s: &Session, sp: &BuildingSpec, only: Option<&str>) -> Result<(Vec<MepSystem>, Vec<MepRun>)> {
-    read_with(s, sp, only, None)
+    read_with(s, sp, only, PlanTitle::default())
 }
 
-/// [`read`], with the system of a plan's untagged piping when the plan is of one system (a
-/// sanitary plan's: `SAN`; see [`plan_system`]).
-pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, untagged: Option<&'static str>) -> Result<(Vec<MepSystem>, Vec<MepRun>)> {
+/// What a plumbing plan's titles say of its piping ([`plan_system`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PlanTitle {
+    /// The one system of all its untagged piping: a sanitary plan's `SAN`.
+    pub system: Option<&'static str>,
+    /// A waste and vent plan: its dashed piping is the vent (drafting convention), where its
+    /// tags give that pen no system of its own.
+    pub dashed_vent: bool,
+}
+
+/// [`read`], with what the plan's titles say of its piping: the system of its untagged piping
+/// when the plan is of one system (a sanitary plan's: `SAN`; see [`plan_system`]).
+pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, title: PlanTitle) -> Result<(Vec<MepSystem>, Vec<MepRun>)> {
     let plan = super::verify::plan_session(s)?;
     let d: &Drawing = plan.doc()?;
     let ents = plan_objects(d);
@@ -573,7 +973,7 @@ pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, unta
         // For PDF imports, the model units are paper inches. Detect this and use the right
         // units_per_foot for length computation and tag reach.
         let effective_upf = detect_paper_upf(d, upf);
-        let (tag_systems, tag_runs) = read_pipes_from_tags(&ents, &notes, sp, effective_upf, only, untagged);
+        let (tag_systems, tag_runs) = read_pipes_from_tags(&ents, &notes, sp, effective_upf, only, title);
         if !tag_systems.is_empty() {
             systems = tag_systems;
             runs = tag_runs;
@@ -699,11 +1099,68 @@ const PIPE_SYSTEMS: &[(&str, &str, &str, f64, f64)] = &[
     ("CHW", "CHW", "Chilled Water", 2.0, 10.0),
     ("CHWR", "CHWR", "Chilled Water Return", 2.0, 10.0),
     ("FCU", "FCU", "Fan Coil Unit", 1.0, 10.0),
+    ("CD", "CD", "Condensate", 0.75, 10.0),
 ];
 
-/// Abbreviations that require a size prefix (like `1" G`) because they are too short to be
-/// reliable as standalone tags on a plumbing drawing (could be grid labels, notes, etc.).
-const SHORT_ABBR: &[&str] = &["G", "W", "F", "V", "S"];
+/// The system a printed code names: ours ([`PIPE_SYSTEMS`]), else the rules data's printed
+/// letters (`pipes.system_letters`: `DCW` → `CW`, `GW` → `SAN`), when the code they give is ours.
+fn system_code(w: &str) -> Option<&'static str> {
+    let s = w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    if let Some(c) = PIPE_SYSTEMS.iter().find(|(abbr, ..)| abbr.eq_ignore_ascii_case(s)).map(|(_, code, ..)| *code) {
+        return Some(c);
+    }
+    let code = cadaddy_mepfix::wordrules::pairs("pipes.system_letters").iter().find(|(a, _)| a.eq_ignore_ascii_case(s)).map(|(_, c)| *c)?;
+    PIPE_SYSTEMS.iter().find(|(_, c, ..)| c.eq_ignore_ascii_case(code)).map(|(_, c, ..)| *c)
+}
+
+/// Whether a code names a system only after a size (`1" G`, `4"GW`): too short, or a word of
+/// its own, to be a tag alone (a grid label, a note's word); the rules data's
+/// `pipes.size_only_letters`.
+fn size_only_code(w: &str) -> bool {
+    cadaddy_mepfix::wordrules::words("pipes.size_only_letters").iter().any(|a| a.eq_ignore_ascii_case(w))
+}
+
+/// A label's text as the tag readers compare it: upper case, the inch mark as a print's lettering
+/// may set it (a double prime, a closing or opening double quote, two single quotes: `6” S`,
+/// `6'' S`) made `"`, and the diameter sign a size may carry (`4"ø SS`, `1/2"øCW`) dropped.
+fn tag_text(t: &str) -> String {
+    t.to_ascii_uppercase()
+        .replace(['\u{2033}', '\u{201D}', '\u{201C}'], "\"")
+        .replace("''", "\"")
+        .replace(['\u{00F8}', '\u{00D8}', '\u{2300}', '\u{2205}'], "")
+}
+
+/// A size printed alone (`4"`, `3/4"`, `1 1/2"`, `0.75"`, `2" BELOW GRADE`): its inches. Never a
+/// dimension (`4'-6"`), a size among other figures (`41"W x 20"D`), a note (more than
+/// [`SIZE_LABEL_MAX_WORDS`] words) or a size the rules data says is no pipe's
+/// (`pipes.size_label_not_pipe_words`: `24" CLEAR`, `18" AFF`).
+fn parse_size_label(t: &str) -> Option<f64> {
+    let up = tag_text(t);
+    let words: Vec<&str> = up.split_whitespace().collect();
+    if words.is_empty() || words.len() > SIZE_LABEL_MAX_WORDS || up.contains('\'') {
+        return None;
+    }
+    // `1 1/2"`: a whole number, then the fraction with the mark.
+    let (size, rest) = match words.as_slice() {
+        [w, rest @ ..] if w.ends_with('"') => (w.trim_end_matches('"').to_string(), rest),
+        [whole, f, rest @ ..] if whole.chars().all(|c| c.is_ascii_digit()) && f.ends_with('"') && f.contains('/') => {
+            (format!("{whole} {}", f.trim_end_matches('"')), rest)
+        }
+        _ => return None,
+    };
+    if size.chars().any(|c| !(c.is_ascii_digit() || matches!(c, '/' | '.' | ' ' | '-'))) {
+        return None;
+    }
+    let not_pipe = cadaddy_mepfix::wordrules::words("pipes.size_label_not_pipe_words");
+    if rest.iter().any(|w| {
+        w.chars().any(|c| c.is_ascii_digit() || c == '"')
+            || not_pipe.iter().any(|n| n.eq_ignore_ascii_case(w.trim_matches(|c: char| !c.is_ascii_alphanumeric())))
+    }) {
+        return None;
+    }
+    // `1-1/2"`: the hyphen a whole number and its fraction may be joined by.
+    parse_pipe_size_str(&size.replacen('-', " ", 1)).filter(|v| v.is_finite() && *v > 0.0 && *v <= 24.0)
+}
 
 /// Parse a pipe system code from a text tag. Returns (size_in, system_code, second system) if
 /// found: a tag can name two systems run side by side (`1/2" HW & CW TO LAVATORY`, `HW/CW`), and
@@ -711,16 +1168,13 @@ const SHORT_ABBR: &[&str] = &["G", "W", "F", "V", "S"];
 fn parse_pipe_tag(t: &str) -> Option<(Option<f64>, &'static str, Option<&'static str>)> {
     // The inch mark as a print's lettering may set it: a double prime, a closing or opening
     // double quote, two single quotes (`6” S`, `6'' S`).
-    let up = t.to_ascii_uppercase().replace(['\u{2033}', '\u{201D}', '\u{201C}'], "\"").replace("''", "\"");
+    let up = tag_text(t);
     let words: Vec<&str> = up.split_whitespace().collect();
     // Skip texts that are too long to be pipe tags (schedules, notes, titles).
     if words.len() > 8 {
         return None;
     }
-    let code = |w: &str| {
-        let s = w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
-        PIPE_SYSTEMS.iter().find(|(abbr, ..)| abbr.eq_ignore_ascii_case(s)).map(|(_, code, ..)| *code)
-    };
+    let code = system_code;
     // A system, or two joined (`HW/CW`, `HW&CW`), then perhaps `& CW` / `AND CW` after it.
     let systems = |w: &str, rest: &[&str]| -> Option<(&'static str, Option<&'static str>)> {
         if let Some((a, b)) = w.split_once(['/', '&', '+'])
@@ -740,8 +1194,9 @@ fn parse_pipe_tag(t: &str) -> Option<(Option<f64>, &'static str, Option<&'static
         if !w.contains('"') || w.contains('\'') {
             continue;
         }
-        let digits: String = w.chars().take_while(|c| c.is_ascii_digit() || *c == '/' || *c == '.').collect();
-        let value = parse_pipe_size_str(&digits);
+        // (`1-1/2"`: a whole number and its fraction joined by a hyphen.)
+        let digits: String = w.chars().take_while(|c| c.is_ascii_digit() || matches!(*c, '/' | '.' | '-')).collect();
+        let value = parse_pipe_size_str(&digits.replacen('-', " ", 1));
         // Check for whole-number prefix: `1 1/2"`
         let value = match (i > 0 && digits.contains('/'), value) {
             (true, Some(frac)) => words.get(i.wrapping_sub(1)).and_then(|p| p.parse::<f64>().ok()).map(|w| w + frac).or(Some(frac)),
@@ -758,9 +1213,13 @@ fn parse_pipe_tag(t: &str) -> Option<(Option<f64>, &'static str, Option<&'static
             if let Some((a, b)) = sys.and_then(|sys| systems(sys, rest)) {
                 return Some((Some(v), a, b));
             }
-            // The system written out after its size (`8" SANITARY MAIN`, `4" STORM`): the
-            // names of the rules data.
-            if let Some(a) = sys.and_then(system_name) {
+            // The system written out after its size (`8" SANITARY MAIN`, `4" STORM`, `2"
+            // CIRCUIT VENT`): the names of the rules data, the next word, or among the next few
+            // of a label that starts with its size (not a note's: `TO 7" WC. REF GAS LOAD`).
+            let starts = i == 0 || (i == 1 && digits.contains('/') && words.first().is_some_and(|w| w.parse::<f64>().is_ok()));
+            let after = words.get(i + 1..).unwrap_or_default();
+            let named = || after.iter().take(SIZE_NAME_WORDS).find_map(|w| system_name(w)).filter(|_| starts);
+            if let Some(a) = sys.and_then(system_name).or_else(named) {
                 return Some((Some(v), a, None));
             }
             // Size without a system: skip (could be any dimension on the drawing).
@@ -771,8 +1230,8 @@ fn parse_pipe_tag(t: &str) -> Option<(Option<f64>, &'static str, Option<&'static
     // abbreviations to avoid matching grid labels, room numbers, etc.
     for (i, w) in words.iter().enumerate() {
         let s = w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
-        if SHORT_ABBR.iter().any(|a| a.eq_ignore_ascii_case(s)) {
-            // Single-letter abbreviations need a size to be valid.
+        if size_only_code(s) || s.split(['/', '&', '+']).any(size_only_code) {
+            // Codes too short (or too like a word) to be a tag alone need a size.
             continue;
         }
         if let Some((a, b)) = systems(s, words.get(i + 1..).unwrap_or_default()) {
@@ -864,6 +1323,45 @@ pub(crate) fn open_box(pts: &[[f64; 2]], upf: f64) -> bool {
 const OPEN_BOX_TURN_DEG: f64 = 170.0;
 const OPEN_BOX_MIN_FT: f64 = 0.5;
 const OPEN_BOX_MAX_FT: f64 = 6.0;
+/// A plan whose linework is at least this share (by length) screened is a trade's plan over its
+/// screened architecture: its dark linework is the trade's pen, whatever layer the import put it
+/// on (a heavy line on the walls' layer, a short one on annotation's).
+const TRADE_OVER_SCREEN_SHARE: f64 = 0.5;
+/// A dash of a dashed pipe line is at most this long (feet, on the plan) ...
+const DASH_MAX_FT: f64 = 2.0;
+/// ... and the next dash carries on in line with it across a gap no wider than this (feet) ...
+const DASH_GAP_FT: f64 = 1.0;
+/// ... nor wider than this many times the longer dash.
+const DASH_GAP_PER_DASH: f64 = 1.5;
+/// A line joined across gaps is drawn dashed when it is at least this many pieces, as long as
+/// a dash ([`DASH_MAX_FT`]) on average: a solid line broken at its fittings is not.
+const DASHED_MIN_PIECES: usize = 3;
+/// How far (degrees) a dash and the gap to the next may turn from each other.
+const DASH_TURN_DEG: f64 = 10.0;
+/// A size printed alone names the line it is lettered on (or its leader points at) this near
+/// (feet, on the plan).
+const SIZE_LABEL_REACH_FT: f64 = 1.0;
+/// A ruled table is at least this many rules of one extent ...
+const TABLE_MIN_RULES: usize = 4;
+/// ... their ends this near (inches) ...
+const TABLE_END_IN: f64 = 3.0;
+/// ... each the next no more than this far on (feet, on the plan).
+const TABLE_ROW_FT: f64 = 3.0;
+/// Walls drawn by their two faces: lines at least this long (feet) ...
+const WALL_FACE_MIN_FT: f64 = 2.0;
+/// ... with another parallel this far off (inches, the thickness of a wall) ...
+const WALL_FACES_IN: [f64; 2] = [2.0, 14.0];
+/// ... looked at, at most this many lines.
+const MAX_FACE_SEGS: usize = 4_000;
+/// A tag's leader ends on a line this near it (feet, on the plan).
+const LEADER_ON_FT: f64 = 0.25;
+/// A chain ending this near (inches) where it started is closed.
+const LOOP_CLOSE_IN: f64 = 1.0;
+/// A size printed alone is at most this many words (`2" BELOW GRADE`): more is a note.
+const SIZE_LABEL_MAX_WORDS: usize = 4;
+/// The words after a size that say what else it can be named by (`2" CIRCUIT VENT`): at most
+/// this many are looked at.
+const SIZE_NAME_WORDS: usize = 3;
 
 /// How near (feet) a branch's end comes to the line of the pipe it comes off (its tee drawn between).
 const TEE_REACH_FT: f64 = 1.0;
@@ -1075,15 +1573,21 @@ fn follow_tagged(
     chains: &[(Vec<Vec2>, Vec<Handle>)],
     run_of: &[Option<usize>],
     tag_of_run: &[Option<usize>],
-    tags: &[(Vec2, String)],
+    tags: &[(Vec2, String, Option<usize>)],
     runs: &[MepRun],
     reach: f64,
     upf: f64,
+    over_screen: bool,
+    blocked: &[bool],
 ) -> Vec<(usize, usize, Option<Vec2>)> {
     use super::pipefollow::{Line, Pen, Seed, follow};
     let by: BTreeMap<Handle, &Arc<Entity>> = ents.iter().map(|e| (e.handle, *e)).collect();
-    let near_tags = |pts: &[Vec2]| -> Vec<String> {
-        tags.iter().filter(|(at, _)| pts.windows(2).any(|w| matches!(w, [a, b] if seg_dist(*at, *a, *b) < reach))).map(|(_, k)| k.clone()).collect()
+    // (A tag lettered on another line names that line: it stops no following here.)
+    let near_tags = |ci: usize, pts: &[Vec2]| -> Vec<String> {
+        tags.iter()
+            .filter(|(at, _, host)| host.is_none_or(|h| h == ci) && pts.windows(2).any(|w| matches!(w, [a, b] if seg_dist(*at, *a, *b) < reach)))
+            .map(|(_, k, _)| k.clone())
+            .collect()
     };
     let lines: Vec<Line> = chains
         .iter()
@@ -1091,15 +1595,19 @@ fn follow_tagged(
         .map(|(ci, (pts, hs))| Line {
             pts,
             pen: hs.first().and_then(|h| by.get(h)).map(|e| Pen::of(e)),
-            run: run_of.get(ci).copied().flatten().is_some(),
-            near_tags: near_tags(pts),
+            run: run_of.get(ci).copied().flatten().is_some() || blocked.get(ci).copied().unwrap_or(false),
+            near_tags: near_tags(ci, pts),
+            trade_pen: over_screen
+                && hs.first().and_then(|h| by.get(h)).is_some_and(|e| {
+                    !screened(&e.common.color) && super::pipefollow::rules().trade_pen_layers.iter().any(|l| l.eq_ignore_ascii_case(&e.common.layer))
+                }),
         })
         .collect();
     // Each tag's nearest chain among those it gave a run.
     let mut nearest: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
     for (ci, ri) in run_of.iter().enumerate().filter_map(|(ci, r)| r.map(|r| (ci, r))) {
         let (Some(ti), Some((pts, _))) = (tag_of_run.get(ri).copied().flatten(), chains.get(ci)) else { continue };
-        let Some((at, _)) = tags.get(ti) else { continue };
+        let Some((at, _, _)) = tags.get(ti) else { continue };
         let d = pts.windows(2).filter_map(|w| if let [a, b] = w { Some(seg_dist(*at, *a, *b)) } else { None }).fold(f64::INFINITY, f64::min);
         if nearest.get(&ti).is_none_or(|(bd, _)| d < *bd) {
             nearest.insert(ti, (d, ci));
@@ -1111,12 +1619,12 @@ fn follow_tagged(
         .map(|(ti, (_, ci))| (*ti, *ci))
         .filter(|(_, ci)| {
             let Some(l) = lines.get(*ci) else { return false };
-            let layer_ok =
-                l.pen.as_ref().is_some_and(|p| !rules.never_layers.iter().any(|w| !w.is_empty() && p.layer.contains(&w.to_ascii_uppercase())));
+            let layer_ok = l.trade_pen
+                || l.pen.as_ref().is_some_and(|p| !rules.never_layers.iter().any(|w| !w.is_empty() && p.layer.contains(&w.to_ascii_uppercase())));
             layer_ok && !is_outline(l.pts, upf)
         })
         .map(|(ti, chain)| {
-            let kind = tags.get(ti).map(|(_, k)| k.clone()).unwrap_or_default();
+            let kind = tags.get(ti).map(|(_, k, _)| k.clone()).unwrap_or_default();
             let size_in = kind.split_whitespace().nth(1).and_then(|z| z.parse::<f64>().ok()).filter(|z| z.is_finite()).unwrap_or(0.0);
             Seed { chain, kind, size_in }
         })
@@ -1136,8 +1644,9 @@ fn read_pipes_from_tags(
     sp: &BuildingSpec,
     upf: f64,
     only: Option<&str>,
-    untagged: Option<&'static str>,
+    title: PlanTitle,
 ) -> (Vec<MepSystem>, Vec<MepRun>) {
+    let untagged = title.system;
     // Step 1: find all pipe-system text tags and their positions.
     struct PipeTag {
         at: Vec2,
@@ -1160,6 +1669,32 @@ fn read_pipes_from_tags(
             let line = if sz.is_some() { label_line(by_handle.get(hd).copied(), *at, *h, t.chars().count()) } else { [*at, *at] };
             pipe_tags.push(PipeTag { at: *at, line, system: sys, also, size_in: sz, text: t.clone() });
             lettering.push((*h, t.chars().count()));
+        }
+    }
+    // Sizes printed alone (`4"`, `3/4"`, `1 1/2"`): a pipe's when lettered on a line (or its leader
+    // points at one) whose pen the plan's tags, or its title, give a system (step 2b).
+    let mut size_tags: Vec<PipeTag> = Vec::new();
+    let mut size_lettering: Vec<(f64, usize)> = Vec::new();
+    for (hd, t, at, h) in notes {
+        if let Some(z) = parse_size_label(t)
+            && parse_pipe_tag(t).is_none()
+        {
+            let line = label_line(by_handle.get(hd).copied(), *at, *h, t.chars().count());
+            size_tags.push(PipeTag { at: *at, line, system: "", also: None, size_in: Some(z), text: t.clone() });
+            size_lettering.push((*h, t.chars().count()));
+        }
+    }
+    // A code too short to be a tag alone (`V`, `G`, `GW`): its line's when lettered in a break of
+    // it (`—V—`, step 2b). (Not fire protection's `F`: the sprinkler reader's, and a lone letter.)
+    let mut letter_tags: Vec<(PipeTag, (f64, usize))> = Vec::new();
+    for (hd, t, at, h) in notes {
+        let code = t.trim();
+        if parse_pipe_tag(t).is_none()
+            && size_only_code(code)
+            && let Some(system) = system_code(code).filter(|s| *s != "FP")
+        {
+            let line = label_line(by_handle.get(hd).copied(), *at, *h, code.chars().count());
+            letter_tags.push((PipeTag { at: *at, line, system, also: None, size_in: None, text: t.clone() }, (*h, code.chars().count())));
         }
     }
     // Lettering far taller than the plan's pipe labels (a mis-sized copy the import made): where
@@ -1189,7 +1724,19 @@ fn read_pipes_from_tags(
             }
         }
     }
-    if pipe_tags.is_empty() && untagged.is_none() {
+    if !size_tags.is_empty() {
+        let (strokes, arrows) = (&marks.strokes, &marks.arrows);
+        let tips: Vec<Vec<Vec2>> =
+            size_tags.iter().zip(&size_lettering).map(|(tag, (h, chars))| homerun::leader_tips(tag.at, *h, *chars, strokes, arrows)).collect();
+        let heights: Vec<f64> = size_lettering.iter().map(|(h, _)| *h).collect();
+        for (tag, tip) in size_tags.iter_mut().zip(homerun::sure_tips(&tips, &heights)) {
+            if let Some(tip) = tip {
+                tag.at = tip;
+                tag.line = [tip, tip];
+            }
+        }
+    }
+    if pipe_tags.is_empty() && size_tags.is_empty() && letter_tags.is_empty() && untagged.is_none() {
         return (Vec::new(), Vec::new());
     }
 
@@ -1217,6 +1764,30 @@ fn read_pipes_from_tags(
     // Step 2: collect line chains, excluding layers that are known to carry non-pipe geometry
     // (architecture walls, fills, title-block borders, masks) on content-mode PDF imports, and the
     // leaders.
+    // A trade's plan printed over its screened architecture: its dark linework is the trade's
+    // pen, a heavy pipe line the import put on the walls' layer included.
+    let over_screen = {
+        let (mut grey, mut all) = (0.0, 0.0);
+        for e in ents.iter().filter(|e| matches!(&e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_)) && !leaders.contains(&e.handle)) {
+            // (Not what the import found is no drawing: lettering and its strokes, the title
+            // block, fills, masks. A title block's frame or a hatch weighed in tips the share.)
+            if cadaddy_io::pdf_read::is_non_drawing_layer(&e.common.layer) {
+                continue;
+            }
+            let l: f64 = super::perceive::geometry::segments(&[e]).iter().map(|g| g.a.dist(g.b)).filter(|l| l.is_finite()).sum();
+            all += l;
+            if screened(&e.common.color) {
+                grey += l;
+            }
+        }
+        // ... and its dark lines on the walls' layer are not walls drawn dark (their two faces).
+        let dark_walls: Vec<&Arc<Entity>> = ents
+            .iter()
+            .copied()
+            .filter(|e| e.common.layer.eq_ignore_ascii_case("A-WALL") && !screened(&e.common.color) && !leaders.contains(&e.handle))
+            .collect();
+        all > 0.0 && grey >= TRADE_OVER_SCREEN_SHARE * all && !faced(&super::perceive::geometry::segments(&dark_walls), upf)
+    };
     let linework: Vec<&Arc<Entity>> = ents
         .iter()
         .copied()
@@ -1225,36 +1796,140 @@ fn read_pipes_from_tags(
                 return false;
             }
             let up = e.common.layer.to_ascii_uppercase();
+            if up == "A-WALL" && over_screen && !screened(&e.common.color) {
+                return true;
+            }
             !matches!(up.as_str(), "A-WALL" | "HATCH" | "TEXT" | "TITLEBLOCK" | "PDF-MASK" | "DEFPOINTS" | "E-DEVICE")
         })
         .collect();
+    let pen_of =
+        |h: &Handle| by_handle.get(h).map(|e| format!("{}|{:?}|{}|{:?}", e.common.layer, e.common.lineweight, e.common.linetype, e.common.color));
+    // The pen a dash is joined by: none for the strokes the import took for lettering (a word's
+    // strokes in line are no dashed pipe).
+    let dash_pen = |h: &Handle| by_handle.get(h).filter(|e| !e.common.layer.eq_ignore_ascii_case("PDF-SHX-SOURCE")).and_then(|_| pen_of(h));
     // A plan that draws its pipes as two lines, in the trade's pen over the screened background
     // (the architecture printed grey under it): each pipe's middle line, as wide as it is drawn.
     // Not the strokes the import took for lettering (their pairs are letters' sides).
     let dark: Vec<&Arc<Entity>> =
         linework.iter().copied().filter(|e| !screened(&e.common.color) && !e.common.layer.eq_ignore_ascii_case("PDF-SHX-SOURCE")).collect();
-    let (all_chains, widths) = twin_chains(&dark, upf).unwrap_or_else(|| {
+    // Drawn double only when the plan's labels are on its double lines (a riser diagram or a
+    // fixture's outline drawn double beside single-line piping is not the plan's way).
+    // (Not the sizes and tags in a schedule on the sheet: a table's are no pipe's.)
+    let tables = table_boxes(&chains(&dark), upf);
+    let tag_points: Vec<Vec2> = pipe_tags.iter().chain(&size_tags).map(|t| t.at).filter(|at| !in_table(*at, &tables, upf)).collect();
+    // (Pipes drawn double are read off the plan's own linework: the walls' layer stays out, as a
+    // single-line trade pen on it is no pipe's two lines.)
+    let twin_lines: Vec<&Arc<Entity>> = dark.iter().copied().filter(|e| !e.common.layer.eq_ignore_ascii_case("A-WALL")).collect();
+    // Read off all its linework (its tags off its dark pen): the screened walls' faces stay out.
+    let mut all_lines = false;
+    let twin_read = twin_chains(&twin_lines, upf)
+        .filter(|(c, _)| twin_by_labels(c, &join_dashes(chains(&dark), &dash_pen, upf).0, &tag_points, 2.0 * upf, SIZE_LABEL_REACH_FT * upf))
+        .map(|(c, w)| {
+            let n = c.len();
+            (c, w, vec![false; n])
+        });
+    let (all_chains, widths, dashed) = twin_read.unwrap_or_else(|| {
         // Single lines: the trade's pen, not the grey background, when most of the plan's tags
         // have its lines near them (a pipe printed dark over the screened architecture); else
         // every line, as a plan printed all in one pen has to be read.
         let pen: Vec<&Arc<Entity>> = linework.iter().copied().filter(|e| !screened(&e.common.color)).collect();
-        let pen_chains = chains(&pen);
+        let (pen_chains, pen_dashed) = join_dashes(chains(&pen), &dash_pen, upf);
         let reach = 2.0 * upf;
+        // (Its labels: tags and sizes printed alone.)
+        let labels = pipe_tags.len() + size_tags.len();
         let near = pipe_tags
             .iter()
+            .chain(&size_tags)
             .filter(|t| {
                 pen_chains.iter().any(|(pts, _)| {
                     pts.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>() >= reach && pts.windows(2).any(|w| seg_dist(t.at, w[0], w[1]) <= reach)
                 })
             })
             .count();
-        let c = if !pipe_tags.is_empty() && 2 * near >= pipe_tags.len() && pen.len() < linework.len() { pen_chains } else { chains(&linework) };
+        let (c, d) = if labels > 0 && 2 * near >= labels && pen.len() < linework.len() {
+            (pen_chains, pen_dashed)
+        } else {
+            all_lines = true;
+            // (A screened background's pieces stay as drawn: a wall's run on past a door is no dash.)
+            let dark_pen = |h: &Handle| by_handle.get(h).filter(|e| !screened(&e.common.color)).and_then(|_| dash_pen(h));
+            join_dashes(chains(&linework), &dark_pen, upf)
+        };
         // A run drawn in a pattern (a tube's zigzag) is its middle line.
         let c: Vec<(Vec<Vec2>, Vec<Handle>)> = c.into_iter().map(|(pts, hs)| (homerun::centreline(&pts, upf).unwrap_or(pts), hs)).collect();
         let n = c.len();
-        (c, vec![None; n])
+        (c, vec![None; n], d)
     });
     let twin = widths.iter().any(Option::is_some);
+
+    // Step 2b: the plan's pens. A single-line plan draws each system in a pen of its own (its
+    // legend's line type): a pen is of the system most of the tags lettered on its lines (or
+    // pointing at them) name. A size printed alone names its line: of its pen's system, else the
+    // one the plan's title gives (a waste and vent plan's dashed lines are its vent, its solid
+    // ones its waste).
+    let label_reach = SIZE_LABEL_REACH_FT * upf;
+    // A ruled table's rules (a schedule on the plan's sheet) are no pipe: no tag names them.
+    let table = table_rules(&all_chains, upf);
+    let walls = if all_lines {
+        let grey: Vec<bool> =
+            all_chains.iter().map(|(_, hs)| hs.first().and_then(|h| by_handle.get(h)).is_some_and(|e| screened(&e.common.color))).collect();
+        wall_faces(&all_chains, &grey, upf)
+    } else {
+        Vec::new()
+    };
+    let chain_dist = |line: [Vec2; 2], ci: usize| {
+        all_chains.get(ci).filter(|_| !table.get(ci).copied().unwrap_or(false)).map_or(f64::INFINITY, |(pts, _)| {
+            pts.windows(2).filter_map(|w| Some(label_dist(line, *w.first()?, *w.get(1)?))).fold(f64::INFINITY, f64::min)
+        })
+    };
+    let nearest = |line: [Vec2; 2]| {
+        (0..all_chains.len())
+            .map(|ci| (ci, chain_dist(line, ci)))
+            .filter(|(_, d)| *d <= label_reach)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(ci, _)| ci)
+    };
+    let pen_key = |ci: usize| -> Option<(String, bool)> {
+        let first = all_chains.get(ci)?.1.first()?;
+        let patterned = by_handle.get(first).is_some_and(|e| {
+            let lt = e.common.linetype.to_ascii_uppercase();
+            lt.contains("DASH") || lt.contains("HIDDEN")
+        });
+        let dash = dashed.get(ci).copied().unwrap_or(false) || patterned;
+        Some((format!("{}|{dash}", pen_of(first)?), dash))
+    };
+    // The short codes lettered in a break of a line (it runs on past both ends of them).
+    {
+        let paths: Vec<&[Vec2]> = all_chains.iter().map(|(pts, _)| pts.as_slice()).collect();
+        for (t, l) in std::mem::take(&mut letter_tags) {
+            if label_host(t.line, l.0, &paths).is_some() {
+                pipe_tags.push(t);
+                lettering.push(l);
+            }
+        }
+    }
+    let mut pen_system: std::collections::HashMap<String, &'static str> = std::collections::HashMap::new();
+    if !twin {
+        let mut votes: std::collections::HashMap<String, BTreeMap<&'static str, usize>> = std::collections::HashMap::new();
+        for t in &pipe_tags {
+            if let Some((k, _)) = nearest(t.line).and_then(pen_key) {
+                *votes.entry(k).or_default().entry(t.system).or_default() += 1;
+            }
+        }
+        for (k, v) in votes {
+            let n: usize = v.values().sum();
+            if let Some((sys, _)) = v.into_iter().max_by_key(|(_, c)| *c).filter(|(_, c)| 2 * *c > n) {
+                pen_system.insert(k, sys);
+            }
+        }
+        for (t, l) in std::mem::take(&mut size_tags).into_iter().zip(std::mem::take(&mut size_lettering)) {
+            let Some((k, dash)) = nearest(t.line).and_then(pen_key) else { continue };
+            let Some(system) = pen_system.get(&k).copied().or(if dash && title.dashed_vent { Some("V") } else { untagged }) else { continue };
+            pipe_tags.push(PipeTag { system, ..t });
+            lettering.push(l);
+        }
+    }
+    let chain_pen_system: Vec<Option<&'static str>> =
+        (0..all_chains.len()).map(|ci| pen_key(ci).and_then(|(k, _)| pen_system.get(&k).copied())).collect();
 
     // The numbered tag bubbles: a sheet-number-shaped tag (`P-7`, `P-2`: a callout's, a fixture's;
     // lettered or a symbol's attribute) with a number (one or two digits) just over it.
@@ -1355,185 +2030,247 @@ fn read_pipes_from_tags(
     // Which run each chain became, and which tag gave it (a run of the plan's own system, untagged: none).
     let mut run_of: Vec<Option<usize>> = vec![None; all_chains.len()];
     let mut tag_of_run: Vec<Option<usize>> = Vec::new();
-    for (ci, ((pts, handles), width)) in all_chains.iter().zip(&widths).enumerate() {
-        if pts.len() < 2 {
-            continue;
-        }
-        // Skip chains shorter than the minimum (filters out annotation/symbol segments on
-        // content-mode imports where pipe and non-pipe geometry share generic layers).
-        if min_chain_len > 0.0 {
-            let chain_len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
-            if chain_len < min_chain_len {
+    // Two passes: first the lines a tag names for certain (lettered on them, its leader at them,
+    // their pen's) or the plan's own evidence does (pairs, the branches of mains drawn double,
+    // its title), followed on past their tags; then a line only near a tag takes that tag, when
+    // no tagged line was followed onto it (the main a vent's tag stands beside is the waste's).
+    for pass in 0..2 {
+        for (ci, ((pts, handles), width)) in all_chains.iter().zip(&widths).enumerate() {
+            if pts.len() < 2 || run_of.get(ci).is_some_and(Option::is_some) {
                 continue;
             }
-        }
-        let Some(first) = pts.first() else { continue };
-        let Some(level) = level_at(&sp.levels, first.x, first.y) else { continue };
-        if only.is_some_and(|o| !o.eq_ignore_ascii_case(&level.name)) {
-            continue;
-        }
-        // Linework that comes back round on itself through a tagged area (a detail callout's box
-        // and leader, the fixtures of a bath pair round their tag bubbles): an outline, not a pipe.
-        if !bubbles.is_empty() && pts.iter().any(|p| bubbles.iter().any(|b| b.dist(*p) <= CALLOUT_REACH_FT * upf)) && is_outline(pts, upf) {
-            continue;
-        }
+            // Skip chains shorter than the minimum (filters out annotation/symbol segments on
+            // content-mode imports where pipe and non-pipe geometry share generic layers).
+            if min_chain_len > 0.0 {
+                let chain_len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+                if chain_len < min_chain_len {
+                    continue;
+                }
+            }
+            let Some(first) = pts.first() else { continue };
+            let Some(level) = level_at(&sp.levels, first.x, first.y) else { continue };
+            if only.is_some_and(|o| !o.eq_ignore_ascii_case(&level.name)) {
+                continue;
+            }
+            // Linework that comes back round on itself through a tagged area (a detail callout's box
+            // and leader, the fixtures of a bath pair round their tag bubbles): an outline, not a pipe.
+            if !bubbles.is_empty() && pts.iter().any(|p| bubbles.iter().any(|b| b.dist(*p) <= CALLOUT_REACH_FT * upf)) && is_outline(pts, upf) {
+                continue;
+            }
 
-        let segs: Vec<(Vec2, Vec2)> = pts
-            .windows(2)
-            .filter_map(|w| match w {
-                [a, b] => Some((*a, *b)),
-                _ => None,
-            })
-            .collect();
-        if segs.is_empty() {
-            continue;
-        }
+            // A small closed shape (a tag's oval, a fixture's or a unit's outline) is no pipe: a pipe
+            // never comes back round to where it started.
+            if small_loop(pts, upf) || table.get(ci).copied().unwrap_or(false) || walls.get(ci).copied().unwrap_or(false) {
+                continue;
+            }
+            let segs: Vec<(Vec2, Vec2)> = pts
+                .windows(2)
+                .filter_map(|w| match w {
+                    [a, b] => Some((*a, *b)),
+                    _ => None,
+                })
+                .collect();
+            if segs.is_empty() {
+                continue;
+            }
 
-        // The nearest pipe tag to this chain (one lettered on another line only when the chain
-        // takes none from the run it comes off).
-        let (own, any) = own_tags.get(ci).copied().unwrap_or((None, None));
-        let spread_tag = spread.get(ci).copied().flatten();
-        let tag_index = own.or(any.filter(|_| spread_tag.is_none()));
-        let best_tag = tag_index.and_then(|k| pipe_tags.get(k));
-        // Untagged: the tag of the run it comes off, else the plan's own system (a sanitary
-        // plan's piping), else not a pipe.
-        let pair = paired.get(ci).copied().flatten();
-        // A tube from a manifold, tagged by the manifold's tag, is not the manifold's size.
-        let own_tag = best_tag.filter(|t| t.also.is_some() || !pair.is_some_and(|(_, from)| from));
-        let best_tag = best_tag.or_else(|| spread_tag.and_then(|k| pipe_tags.get(k)));
-        // (Only a plan that draws its pipes to scale says which of its untagged lines are pipes.)
-        let Some(sys_code) = pair.map(|(s, _)| s).or(best_tag.map(|t| t.system)).or(untagged.filter(|_| twin)) else { continue };
-        // The tag it was read from, when the run is that tag's system.
-        let tag_index = tag_index.filter(|k| pipe_tags.get(*k).is_some_and(|t| t.system == sys_code));
-        systems_seen.insert(sys_code, true);
+            // The nearest pipe tag to this chain (one lettered on another line only when the chain
+            // takes none from the run it comes off).
+            let (own, any) = own_tags.get(ci).copied().unwrap_or((None, None));
+            let spread_tag = spread.get(ci).copied().flatten();
+            let tag_index = own.or(any.filter(|_| spread_tag.is_none()));
+            let best_tag = tag_index.and_then(|k| pipe_tags.get(k));
+            // Untagged: the tag of the run it comes off, else the plan's own system (a sanitary
+            // plan's piping), else not a pipe.
+            let pair = paired.get(ci).copied().flatten();
+            // A tube from a manifold, tagged by the manifold's tag, is not the manifold's size.
+            let own_tag = best_tag.filter(|t| t.also.is_some() || !pair.is_some_and(|(_, from)| from));
+            let best_tag = best_tag.or_else(|| spread_tag.and_then(|k| pipe_tags.get(k)));
+            // A line in a pen the plan's tags give a system is that system's, whatever tag lies
+            // nearest it: a tag of another system not lettered on it (nor its leader ending on it) labels the
+            // line beside (a vent's tag over the waste main it runs along). Its size: the nearest
+            // tag of its own system within reach.
+            let on_line = |k: usize| {
+                hosts.get(k).copied().flatten() == Some(ci)
+                    || pipe_tags.get(k).is_some_and(|t| t.line[0].dist(t.line[1]) <= 1e-9 && chain_dist(t.line, ci) <= LEADER_ON_FT * upf)
+            };
+            let pen_sys =
+                chain_pen_system.get(ci).copied().flatten().filter(|ps| {
+                    pair.is_none() && best_tag.is_some_and(|t| t.system != *ps && t.also != Some(*ps)) && !tag_index.is_some_and(on_line)
+                });
+            let (tag_index, best_tag, own_tag) = match pen_sys {
+                Some(ps) => {
+                    let k = pipe_tags
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.system == ps)
+                        .map(|(k, t)| (k, chain_dist(t.line, ci)))
+                        .filter(|(_, d)| *d < reach)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(k, _)| k);
+                    (k, k.and_then(|k| pipe_tags.get(k)), k.and_then(|k| pipe_tags.get(k)))
+                }
+                None => (tag_index, best_tag, own_tag),
+            };
+            // (Only a plan that draws its pipes to scale says which of its untagged lines are pipes.)
+            let Some(sys_code) = pen_sys.or(pair.map(|(s, _)| s)).or(best_tag.map(|t| t.system)).or(untagged.filter(|_| twin)) else { continue };
+            // (A line its pen names, with no tag of that system in reach: the size of the pipe
+            // followed onto it, else its system's.)
+            let loose = !twin
+                && pair.is_none()
+                && match pen_sys {
+                    Some(_) => tag_index.is_none(),
+                    None => tag_index.and_then(|k| pipe_tags.get(k)).is_some_and(|t| chain_dist(t.line, ci) > label_reach),
+                };
+            // (A dashed line takes only a tag lettered on it: its own letters name it.)
+            if loose && dashed.get(ci).copied().unwrap_or(false) {
+                continue;
+            }
+            if pass == 0 && loose {
+                continue;
+            }
+            // The tag it was read from, when the run is that tag's system.
+            let tag_index = tag_index.filter(|k| pipe_tags.get(*k).is_some_and(|t| t.system == sys_code));
+            systems_seen.insert(sys_code, true);
 
-        let (_, _, _, default_size, default_bottom) =
-            PIPE_SYSTEMS.iter().find(|(_, code, ..)| *code == sys_code).copied().unwrap_or(("", sys_code, "", 2.0, 10.0));
+            let (_, _, _, default_size, default_bottom) =
+                PIPE_SYSTEMS.iter().find(|(_, code, ..)| *code == sys_code).copied().unwrap_or(("", sys_code, "", 2.0, 10.0));
 
-        // Its own tag's size (a branch is not the size of the main whose tag it took).
-        let tag_size = own_tag.and_then(|t| t.size_in);
-        // A pipe drawn to scale is its size: its outside diameter, as wide as it is drawn.
-        let drawn = width.and_then(|w| twinline::nominal_from_width(w / upf * 12.0));
-        let size_in = tag_size.or(drawn).unwrap_or(default_size);
-        let size_source = if tag_size.is_some() {
-            "tag"
-        } else if drawn.is_some() {
-            "drawn width"
-        } else {
-            "default"
-        };
-        let section_ft = size_in / 12.0;
+            // Its own tag's size (a branch is not the size of the main whose tag it took).
+            let tag_size = own_tag.and_then(|t| t.size_in);
+            // A pipe drawn to scale is its size: its outside diameter, as wide as it is drawn.
+            let drawn = width.and_then(|w| twinline::nominal_from_width(w / upf * 12.0));
+            let size_in = tag_size.or(drawn).unwrap_or(default_size);
+            let size_source = if tag_size.is_some() {
+                "tag"
+            } else if drawn.is_some() {
+                "drawn width"
+            } else {
+                "default"
+            };
+            let section_ft = size_in / 12.0;
 
-        // Check for height tags near this run.
-        let mut heights: Vec<Option<f64>> = vec![None; segs.len()];
-        for (_, t, at, _) in notes {
-            let near = segs.iter().enumerate().map(|(i, (a, b))| (i, seg_dist(*at, *a, *b))).min_by(|x, y| x.1.total_cmp(&y.1));
-            if let Some((i, dist)) = near.filter(|(_, dd)| *dd <= reach)
-                && heights.get(i).is_some_and(|h| h.is_none())
-                && let Some(h) = height_tag(t, section_ft)
-                && let Some(slot) = heights.get_mut(i)
-                && dist < reach
-            {
-                *slot = Some(h);
+            // Check for height tags near this run.
+            let mut heights: Vec<Option<f64>> = vec![None; segs.len()];
+            for (_, t, at, _) in notes {
+                let near = segs.iter().enumerate().map(|(i, (a, b))| (i, seg_dist(*at, *a, *b))).min_by(|x, y| x.1.total_cmp(&y.1));
+                if let Some((i, dist)) = near.filter(|(_, dd)| *dd <= reach)
+                    && heights.get(i).is_some_and(|h| h.is_none())
+                    && let Some(h) = height_tag(t, section_ft)
+                    && let Some(slot) = heights.get_mut(i)
+                    && dist < reach
+                {
+                    *slot = Some(h);
+                }
+            }
+            let has_height_tag = heights.iter().any(|h| h.is_some());
+            // Fill gaps forward then back.
+            let mut last = None;
+            for b in heights.iter_mut() {
+                match b {
+                    Some(v) => last = Some(*v),
+                    None => *b = last,
+                }
+            }
+            let mut next = None;
+            for b in heights.iter_mut().rev() {
+                match b {
+                    Some(v) => next = Some(*v),
+                    None => *b = next,
+                }
+            }
+
+            let round = |v: f64| (v * 9600.0).round() / 9600.0;
+            runs.push(MepRun {
+                system: sys_code.to_string(),
+                level: level.name.clone(),
+                points: pts.iter().map(|p| [p.x, p.y]).collect(),
+                size_in: [size_in, 0.0],
+                bottoms_ft: heights.into_iter().map(|b| round(b.unwrap_or(default_bottom))).collect(),
+                objects: handles.iter().map(|h| h.hex()).collect(),
+                id: String::new(),
+                encased: false,
+                size_source: size_source.to_string(),
+                height_source: if has_height_tag { "tag" } else { "default" }.to_string(),
+                reviewed: false,
+                edited_by: String::new(),
+                top_ft: None,
+                source_sheet: String::new(),
+                slope_in_per_ft: 0.0,
+                made: Default::default(),
+                basis: String::new(),
+                corrections: Vec::new(),
+                storey_points: Default::default(),
+            });
+            if let Some(slot) = run_of.get_mut(ci) {
+                *slot = Some(runs.len() - 1);
+            }
+            tag_of_run.push(tag_index);
+            if runs.len() >= MAX_RUNS {
+                break;
             }
         }
-        let has_height_tag = heights.iter().any(|h| h.is_some());
-        // Fill gaps forward then back.
-        let mut last = None;
-        for b in heights.iter_mut() {
-            match b {
-                Some(v) => last = Some(*v),
-                None => *b = last,
+
+        // Step 4 (Q6181): the drawn pipe past its tag's reach. Each tag's own line (the tagged
+        // chain nearest it) is followed on along untagged linework of its pen.
+        let followed = follow_tagged(
+            ents,
+            notes,
+            &all_chains,
+            &run_of,
+            &tag_of_run,
+            &pipe_tags
+                .iter()
+                .zip(&hosts)
+                .map(|(t, h)| (t.at, format!("{} {}", t.system, t.size_in.map_or_else(String::new, |z| z.to_string())), h.filter(|_| !twin)))
+                .collect::<Vec<_>>(),
+            &runs,
+            reach,
+            upf,
+            over_screen && !twin,
+            &table,
+        );
+        let fr = super::pipefollow::rules();
+        let bridge = (fr.gap_ft + fr.join_in / 12.0) * upf;
+        for (ci, ri, from) in followed {
+            let (Some((pts, handles)), Some(seed), Some(tag)) =
+                (all_chains.get(ci), runs.get(ri), tag_of_run.get(ri).copied().flatten().and_then(|t| pipe_tags.get(t)))
+            else {
+                continue;
+            };
+            if runs.len() >= MAX_RUNS {
+                break;
+            }
+            let source = format!("followed from {}", tag.text.trim());
+            let bottom = seed.bottoms_ft.first().copied().unwrap_or(0.0);
+            let points = bridged(pts, from, bridge);
+            let bottoms_ft = vec![bottom; points.len().saturating_sub(1).max(1)];
+            runs.push(MepRun {
+                system: seed.system.clone(),
+                level: seed.level.clone(),
+                points,
+                size_in: seed.size_in,
+                bottoms_ft,
+                objects: handles.iter().map(|h| h.hex()).collect(),
+                id: String::new(),
+                encased: false,
+                size_source: source.clone(),
+                height_source: if seed.height_source == "tag" { source } else { seed.height_source.clone() },
+                reviewed: false,
+                edited_by: String::new(),
+                top_ft: None,
+                source_sheet: String::new(),
+                slope_in_per_ft: seed.slope_in_per_ft,
+                made: Default::default(),
+                basis: String::new(),
+                corrections: Vec::new(),
+                storey_points: Default::default(),
+            });
+            tag_of_run.push(None);
+            if let Some(slot) = run_of.get_mut(ci) {
+                *slot = Some(runs.len() - 1);
             }
         }
-        let mut next = None;
-        for b in heights.iter_mut().rev() {
-            match b {
-                Some(v) => next = Some(*v),
-                None => *b = next,
-            }
-        }
-
-        let round = |v: f64| (v * 9600.0).round() / 9600.0;
-        runs.push(MepRun {
-            system: sys_code.to_string(),
-            level: level.name.clone(),
-            points: pts.iter().map(|p| [p.x, p.y]).collect(),
-            size_in: [size_in, 0.0],
-            bottoms_ft: heights.into_iter().map(|b| round(b.unwrap_or(default_bottom))).collect(),
-            objects: handles.iter().map(|h| h.hex()).collect(),
-            id: String::new(),
-            encased: false,
-            size_source: size_source.to_string(),
-            height_source: if has_height_tag { "tag" } else { "default" }.to_string(),
-            reviewed: false,
-            edited_by: String::new(),
-            top_ft: None,
-            source_sheet: String::new(),
-            slope_in_per_ft: 0.0,
-            made: Default::default(),
-            basis: String::new(),
-            corrections: Vec::new(),
-            storey_points: Default::default(),
-        });
-        if let Some(slot) = run_of.get_mut(ci) {
-            *slot = Some(runs.len() - 1);
-        }
-        tag_of_run.push(tag_index);
-        if runs.len() >= MAX_RUNS {
-            break;
-        }
-    }
-
-    // Step 4 (Q6181): the drawn pipe past its tag's reach. Each tag's own line (the tagged
-    // chain nearest it) is followed on along untagged linework of its pen.
-    let followed = follow_tagged(
-        ents,
-        notes,
-        &all_chains,
-        &run_of,
-        &tag_of_run,
-        &pipe_tags.iter().map(|t| (t.at, format!("{} {}", t.system, t.size_in.map_or_else(String::new, |z| z.to_string())))).collect::<Vec<_>>(),
-        &runs,
-        reach,
-        upf,
-    );
-    let fr = super::pipefollow::rules();
-    let bridge = (fr.gap_ft + fr.join_in / 12.0) * upf;
-    for (ci, ri, from) in followed {
-        let (Some((pts, handles)), Some(seed), Some(tag)) =
-            (all_chains.get(ci), runs.get(ri), tag_of_run.get(ri).copied().flatten().and_then(|t| pipe_tags.get(t)))
-        else {
-            continue;
-        };
-        if runs.len() >= MAX_RUNS {
-            break;
-        }
-        let source = format!("followed from {}", tag.text.trim());
-        let bottom = seed.bottoms_ft.first().copied().unwrap_or(0.0);
-        let points = bridged(pts, from, bridge);
-        let bottoms_ft = vec![bottom; points.len().saturating_sub(1).max(1)];
-        runs.push(MepRun {
-            system: seed.system.clone(),
-            level: seed.level.clone(),
-            points,
-            size_in: seed.size_in,
-            bottoms_ft,
-            objects: handles.iter().map(|h| h.hex()).collect(),
-            id: String::new(),
-            encased: false,
-            size_source: source.clone(),
-            height_source: if seed.height_source == "tag" { source } else { seed.height_source.clone() },
-            reviewed: false,
-            edited_by: String::new(),
-            top_ft: None,
-            source_sheet: String::new(),
-            slope_in_per_ft: seed.slope_in_per_ft,
-            made: Default::default(),
-            basis: String::new(),
-            corrections: Vec::new(),
-            storey_points: Default::default(),
-        });
     }
 
     // A run that turns one way only round three sides of a small box, meeting no other pipe at
@@ -4240,7 +4977,7 @@ mod tests {
             }],
             ..BuildingSpec::default()
         };
-        let (_, runs) = read_pipes_from_tags(&refs, &notes, &sp, 12.0, None, None);
+        let (_, runs) = read_pipes_from_tags(&refs, &notes, &sp, 12.0, None, PlanTitle::default());
         // Every length of each main, and the branch, is its own pipe's system.
         let along = |y: f64| -> Vec<&str> {
             runs.iter()
@@ -4321,7 +5058,7 @@ mod tests {
             }],
             ..BuildingSpec::default()
         };
-        let (_, runs) = read_pipes_from_tags(&refs, &notes, &sp, 12.0, None, None);
+        let (_, runs) = read_pipes_from_tags(&refs, &notes, &sp, 12.0, None, PlanTitle::default());
         assert!(!runs.iter().any(|r| r.points.iter().any(|p| (p[1] - 78.0).abs() < 1e-6)), "{runs:?}");
         assert!(runs.iter().any(|r| r.points.iter().any(|p| (p[0] - 480.0).abs() < 1e-6 && (p[1] - 24.0).abs() < 1e-6)), "{runs:?}");
         assert!(open_box(&[[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [0.0, 30.0]], 12.0));
@@ -4517,5 +5254,343 @@ mod tests {
         assert_eq!(invert_tag("SUPPLIES IE -2'-0\""), Some(2.0));
         // An invert note is no height tag, no pipe tag.
         assert_eq!(height_tag("24\" INVERT", 0.5), None);
+    }
+}
+
+/// Q6706: piping read off printed plumbing plans (PDF imports): a legend's codes and a size's
+/// diameter sign, sizes printed alone, a trade's dark pen over the screened architecture, dashed
+/// lines, pens typed by their tags, drawn-double pieces beside single-line piping, tag ovals.
+#[cfg(test)]
+mod printed_plan_tests {
+    use super::*;
+    use cadaddy_doc::color::{Color, Rgb};
+    use cadaddy_doc::{HAlign, Line, LwPolyline, Text, VAlign};
+    use cadaddy_geom::PolyVertex;
+
+    const GREY: Color = Color::True(Rgb(163, 163, 163));
+    const BLACK: Color = Color::Index(7);
+
+    /// A printed plan in inches (1 unit = 1" of building).
+    struct Plan {
+        ents: Vec<Arc<Entity>>,
+        n: u64,
+    }
+
+    impl Plan {
+        fn new() -> Self {
+            Plan { ents: Vec::new(), n: 0x400 }
+        }
+        fn put(&mut self, kind: EntityKind, layer: &str, color: Color) -> &mut Self {
+            self.n += 1;
+            let mut e = Entity::new(Handle(self.n), kind);
+            e.common.layer = layer.into();
+            e.common.color = color;
+            self.ents.push(Arc::new(e));
+            self
+        }
+        fn line(&mut self, a: (f64, f64), b: (f64, f64), layer: &str, color: Color) -> &mut Self {
+            self.put(EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) }), layer, color)
+        }
+        /// A dashed line along x at `y`, from `x0` to `x1`: dashes `dash` long, `gap` apart, each
+        /// its own line (as a print's import leaves them).
+        fn dashed(&mut self, y: f64, x0: f64, x1: f64, dash: f64, gap: f64, layer: &str) -> &mut Self {
+            let mut x = x0;
+            while x < x1 {
+                let e = (x + dash).min(x1);
+                self.line((x, y), (e, y), layer, BLACK);
+                x = e + gap;
+            }
+            self
+        }
+        fn closed(&mut self, pts: &[(f64, f64)], layer: &str) -> &mut Self {
+            let vertices = pts.iter().map(|(x, y)| PolyVertex { p: Vec2::new(*x, *y), bulge: 0.0, start_width: 0.0, end_width: 0.0 }).collect();
+            self.put(EntityKind::LwPolyline(LwPolyline { vertices, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false }), layer, BLACK)
+        }
+        fn text(&mut self, at: (f64, f64), value: &str) -> &mut Self {
+            let t = Text {
+                insert: Vec3::new(at.0, at.1, 0.0),
+                align_pt: None,
+                height: 6.0,
+                value: value.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: HAlign::Left,
+                valign: VAlign::Baseline,
+            };
+            self.put(EntityKind::Text(t), "TEXT", BLACK)
+        }
+        /// The architecture printed grey under the trade's pen: ten 30' walls.
+        fn screened_background(&mut self) -> &mut Self {
+            for k in 0..10 {
+                let y = -600.0 - 40.0 * k as f64;
+                self.line((0.0, y), (360.0, y), "A-WALL", GREY);
+            }
+            self
+        }
+        fn read(&self, title: PlanTitle) -> Vec<MepRun> {
+            let refs: Vec<&Arc<Entity>> = self.ents.iter().collect();
+            let notes = texts(&refs);
+            let sp = BuildingSpec {
+                units_per_foot: 12.0,
+                levels: vec![cadaddy_walk3d::Level {
+                    name: "L1".into(),
+                    elevation_ft: 0.0,
+                    height_ft: 10.0,
+                    ceiling_ft: 8.0,
+                    region: None,
+                    base: None,
+                    attr: None,
+                    sheet: None,
+                }],
+                ..BuildingSpec::default()
+            };
+            read_pipes_from_tags(&refs, &notes, &sp, 12.0, None, title).1
+        }
+    }
+
+    /// Feet of `system` among `runs`, and their sizes.
+    fn feet(runs: &[MepRun], system: &str) -> (f64, Vec<f64>) {
+        let mine: Vec<&MepRun> = runs.iter().filter(|r| r.system == system).collect();
+        let ft = mine
+            .iter()
+            .map(|r| r.points.windows(2).map(|w| ((w[0][0] - w[1][0]).powi(2) + (w[0][1] - w[1][1]).powi(2)).sqrt()).sum::<f64>())
+            .sum::<f64>()
+            / 12.0;
+        let mut sizes: Vec<f64> = mine.iter().map(|r| r.size_in[0]).collect();
+        sizes.sort_by(f64::total_cmp);
+        sizes.dedup();
+        (ft, sizes)
+    }
+
+    #[test]
+    fn a_legends_codes_and_a_sizes_diameter_sign_are_read() {
+        assert_eq!(parse_pipe_tag("1 1/4\"\u{f8} DCW"), Some((Some(1.25), "CW", None)));
+        assert_eq!(parse_pipe_tag("4\"\u{f8}GW"), Some((Some(4.0), "SAN", None)));
+        assert_eq!(parse_pipe_tag("3\"\u{f8} V"), Some((Some(3.0), "V", None)));
+        assert_eq!(parse_pipe_tag("1/2\"\u{f8} SHW"), Some((Some(0.5), "HW", None)));
+        assert_eq!(parse_pipe_tag("4\"\u{f8} SRW"), Some((Some(4.0), "ST", None)));
+        assert_eq!(parse_pipe_tag("3/4\"\u{f8}CD"), Some((Some(0.75), "CD", None)));
+        assert_eq!(parse_pipe_tag("1-1/2\" DCW"), Some((Some(1.5), "CW", None)), "a hyphen between the whole inch and its fraction");
+        assert_eq!(parse_pipe_tag("2\" CIRCUIT VENT"), Some((Some(2.0), "V", None)), "the system written out a word on");
+        assert_eq!(parse_pipe_tag("DCW"), Some((None, "CW", None)));
+        assert_eq!(parse_pipe_tag("0.75\" NATURAL GAS DOWN FROM"), Some((Some(0.75), "G", None)));
+        assert_eq!(parse_pipe_tag("TO 7\" WC. REF GAS LOAD TABLE ON"), None, "a note's figure, not a size label");
+        // Codes that are words (or too short) name a system only after a size.
+        assert_eq!(parse_pipe_tag("GW"), None);
+        assert_eq!(parse_pipe_tag("IF REQUIRED"), None);
+    }
+
+    #[test]
+    fn a_size_printed_alone_is_read_and_a_dimension_is_not() {
+        assert_eq!(parse_size_label("4\""), Some(4.0));
+        assert_eq!(parse_size_label("1 1/2\""), Some(1.5));
+        assert_eq!(parse_size_label("1-1/2\""), Some(1.5));
+        assert_eq!(parse_size_label("0.75\""), Some(0.75));
+        assert_eq!(parse_size_label("2\" BELOW GRADE"), Some(2.0));
+        assert_eq!(parse_size_label("3/4\u{2033}"), Some(0.75));
+        for not in
+            ["4'-6\"", "41\"W x 20\"D x 72\"H", "24\" CLEAR", "18\" AFF", "6\" X 6\"", "30\"", "PROVIDE 2\" SLEEVE THROUGH THE FOOTING", "4\"W"]
+        {
+            assert_eq!(parse_size_label(not), None, "{not}");
+        }
+    }
+
+    /// The trade's pen over its screened architecture is read whatever layer the import put it
+    /// on (a heavy line on the walls'); with no screened background the walls' layer stays out.
+    #[test]
+    fn a_trade_plans_dark_pipe_on_the_walls_layer_is_read_over_a_screened_plan() {
+        let mut p = Plan::new();
+        p.screened_background().line((0.0, 0.0), (480.0, 0.0), "A-WALL", BLACK).text((100.0, 2.0), "4\"\u{f8}SW");
+        let (ft, sizes) = feet(&p.read(PlanTitle::default()), "SAN");
+        assert!((ft - 40.0).abs() < 0.5, "{ft}");
+        assert_eq!(sizes, [4.0]);
+        // Over a screened background, walls drawn dark by their two faces stay walls: a gas tag
+        // by one names no wall.
+        let mut w = Plan::new();
+        w.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "A-WALL", BLACK)
+            .line((0.0, 6.0), (480.0, 6.0), "A-WALL", BLACK)
+            .line((0.0, 120.0), (480.0, 120.0), "A-WALL", BLACK)
+            .line((0.0, 126.0), (480.0, 126.0), "A-WALL", BLACK)
+            .text((100.0, 8.0), "1\" G");
+        assert!(w.read(PlanTitle::default()).is_empty(), "{:?}", w.read(PlanTitle::default()));
+        // A plan all in one pen: a wall by a tag is no pipe.
+        let mut q = Plan::new();
+        q.line((0.0, 0.0), (480.0, 0.0), "A-WALL", BLACK).text((100.0, 2.0), "4\"\u{f8}SW");
+        assert!(q.read(PlanTitle::default()).is_empty());
+    }
+
+    /// Whether a plan is a trade's pen over screened architecture is weighed on its drawing only:
+    /// what the import found is no drawing (the title block's frame, hatching, masks) never tips
+    /// the share either way.
+    #[test]
+    fn a_title_block_or_hatching_never_decides_whether_a_plan_is_screened() {
+        // A screened plan in a heavy dark title-block frame is still read off its trade's pen.
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "A-WALL", BLACK)
+            .text((100.0, 2.0), "4\"\u{f8}SW")
+            .closed(&[(-1000.0, -2000.0), (3000.0, -2000.0), (3000.0, 1000.0), (-1000.0, 1000.0)], "TITLEBLOCK");
+        let (ft, sizes) = feet(&p.read(PlanTitle::default()), "SAN");
+        assert!((ft - 40.0).abs() < 0.5, "{ft}");
+        assert_eq!(sizes, [4.0]);
+        // A plan all in one pen, its fills hatched grey: still one pen, a wall by a tag no pipe.
+        let mut q = Plan::new();
+        q.line((0.0, 0.0), (480.0, 0.0), "A-WALL", BLACK).text((100.0, 2.0), "4\"\u{f8}SW");
+        for k in 0..20 {
+            let y = 200.0 + 12.0 * f64::from(k);
+            q.line((0.0, y), (480.0, y), "HATCH", GREY);
+        }
+        assert!(q.read(PlanTitle::default()).is_empty(), "{:?}", q.read(PlanTitle::default()));
+    }
+
+    /// A dashed vent tagged once is one run as long as its dashes are drawn, not dashes too
+    /// short to be pipe.
+    #[test]
+    fn a_dashed_vent_is_read_as_long_as_it_is_drawn() {
+        let mut p = Plan::new();
+        p.screened_background().dashed(60.0, 0.0, 480.0, 9.0, 6.0, "PDF-GEOMETRY").text((100.0, 62.0), "2\" V");
+        let (ft, sizes) = feet(&p.read(PlanTitle::default()), "V");
+        assert!(ft > 38.0, "the whole dashed line: {ft}");
+        assert_eq!(sizes, [2.0]);
+    }
+
+    /// A waste and vent plan that prints only sizes: its solid line is the waste, its dashed
+    /// line the vent, each of the size lettered on it.
+    #[test]
+    fn a_waste_and_vent_plans_sizes_name_their_lines_by_the_lines_pen() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((200.0, 2.0), "4\"")
+            .dashed(48.0, 0.0, 480.0, 9.0, 6.0, "PDF-GEOMETRY")
+            .text((200.0, 50.0), "2\"");
+        let runs = p.read(PlanTitle { system: Some("SAN"), dashed_vent: true });
+        let (san, san_sizes) = feet(&runs, "SAN");
+        let (vent, vent_sizes) = feet(&runs, "V");
+        assert!((san - 40.0).abs() < 0.5 && san_sizes == [4.0], "{runs:?}");
+        assert!(vent > 38.0 && vent_sizes == [2.0], "{runs:?}");
+        // A plan whose title gives no system: a size alone names nothing.
+        assert!(p.read(PlanTitle::default()).is_empty());
+    }
+
+    /// A riser diagram drawn double (to scale, capped at its ends: 60' of it) beside a
+    /// single-line plan: the plan's tags are on its single lines, so it is read single-line, not
+    /// as a plan that draws its pipes double (whose single lines are no pipes).
+    #[test]
+    fn a_piece_drawn_double_beside_single_line_piping_leaves_the_plan_single_line() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 2.0), "4\" SAN")
+            .line((0.0, 240.0), (720.0, 240.0), "PDF-GEOMETRY", BLACK)
+            .line((0.0, 244.5), (720.0, 244.5), "PDF-GEOMETRY", BLACK)
+            .line((0.0, 240.0), (0.0, 244.5), "PDF-GEOMETRY", BLACK)
+            .line((720.0, 240.0), (720.0, 244.5), "PDF-GEOMETRY", BLACK);
+        let (ft, _) = feet(&p.read(PlanTitle::default()), "SAN");
+        assert!((ft - 40.0).abs() < 0.5, "{ft}");
+    }
+
+    /// A fixture tag's oval (closed, small) by a pipe's tag is no pipe.
+    #[test]
+    fn a_tags_oval_is_no_pipe() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 2.0), "4\" SAN")
+            .closed(&[(96.0, 12.0), (126.0, 12.0), (130.0, 16.0), (126.0, 20.0), (96.0, 20.0), (92.0, 16.0)], "PDF-GEOMETRY");
+        let runs = p.read(PlanTitle::default());
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let (ft, _) = feet(&runs, "SAN");
+        assert!((ft - 40.0).abs() < 0.5, "{ft}");
+    }
+
+    /// A waste main in its own pen (two tags lettered on it), broken at a cleanout, a vent in
+    /// another pen a foot beside it (its tags lettered on it), and a third vent tag between the
+    /// two lines, on neither but nearer the main's second piece: that piece is the waste's (its
+    /// pen's), not the vent's.
+    #[test]
+    fn a_lines_pen_names_its_system_over_a_tag_beside_it() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (228.0, 0.0), "A-WALL", BLACK)
+            .line((240.0, 0.0), (480.0, 0.0), "A-WALL", BLACK)
+            .text((40.0, 1.0), "4\" SAN")
+            .text((150.0, 1.0), "4\" SAN")
+            .dashed(12.0, 0.0, 480.0, 9.0, 6.0, "PDF-GEOMETRY")
+            .text((120.0, 13.0), "2\" V")
+            .text((300.0, 13.0), "2\" V")
+            .text((330.0, 2.0), "2\" V");
+        let runs = p.read(PlanTitle::default());
+        let (san, _) = feet(&runs, "SAN");
+        assert!(san > 38.0, "both pieces of the main: {runs:?}");
+        let (vent, _) = feet(&runs, "V");
+        assert!(vent > 38.0 && vent < 42.0, "the vent only: {runs:?}");
+    }
+
+    /// A schedule printed on a sanitary plan's sheet: its ruled rows and columns are no pipe,
+    /// though its cells print sizes (and a tag), and the plan's own pipe still is.
+    #[test]
+    fn a_ruled_tables_sizes_name_no_pipe() {
+        let mut p = Plan::new();
+        p.screened_background().line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK).text((100.0, 2.0), "4\"");
+        for k in 0..6 {
+            let y = 600.0 + 12.0 * k as f64;
+            p.line((1000.0, y), (1240.0, y), "PDF-GEOMETRY", BLACK);
+        }
+        for x in [1000.0, 1080.0, 1160.0, 1240.0] {
+            p.line((x, 600.0), (x, 660.0), "PDF-GEOMETRY", BLACK);
+        }
+        p.text((1090.0, 602.0), "4\"").text((1090.0, 614.0), "3\"").text((1170.0, 626.0), "4\" SAN");
+        let runs = p.read(PlanTitle { system: Some("SAN"), dashed_vent: false });
+        let (ft, _) = feet(&runs, "SAN");
+        assert!((ft - 40.0).abs() < 0.5, "the plan's pipe only: {runs:?}");
+        assert!(table_rules(&[(vec![Vec2::new(0.0, 0.0), Vec2::new(240.0, 0.0)], vec![])], 12.0) == [false]);
+    }
+
+    /// A plan whose tags are off its dark pen is read off all its linework: a screened wall's two
+    /// faces by a tag are no pipe; a grey pipe by its tag still is.
+    #[test]
+    fn read_off_all_its_linework_a_plans_walls_are_no_pipe() {
+        let mut p = Plan::new();
+        p.line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", GREY)
+            .line((0.0, 6.0), (480.0, 6.0), "PDF-GEOMETRY", GREY)
+            .text((100.0, 8.0), "1\" G")
+            .line((0.0, 240.0), (480.0, 240.0), "PDF-GEOMETRY", GREY)
+            .text((100.0, 242.0), "2\" CW");
+        let runs = p.read(PlanTitle::default());
+        assert!(feet(&runs, "G").0 < 0.5, "{runs:?}");
+        assert!((feet(&runs, "CW").0 - 40.0).abs() < 0.5, "{runs:?}");
+    }
+
+    /// Four mains run side by side from one end to the other (one extent, a foot apart) are no
+    /// table: no frame closes them.
+    #[test]
+    fn parallel_mains_of_one_extent_are_no_table() {
+        let mains: Vec<(Vec<Vec2>, Vec<Handle>)> =
+            (0..4).map(|k| (vec![Vec2::new(0.0, 12.0 * k as f64), Vec2::new(480.0, 12.0 * k as f64)], vec![])).collect();
+        assert!(table_rules(&mains, 12.0).iter().all(|t| !t));
+        let mut framed = mains.clone();
+        framed.push((vec![Vec2::new(0.0, -12.0), Vec2::new(0.0, 48.0)], vec![]));
+        framed.push((vec![Vec2::new(480.0, -12.0), Vec2::new(480.0, 48.0)], vec![]));
+        assert!(table_rules(&framed, 12.0).iter().all(|t| *t));
+    }
+
+    /// A code too short to be a tag alone names the line it is lettered in a break of (`—V—`),
+    /// and nothing standing apart from a line.
+    #[test]
+    fn a_code_lettered_in_a_break_of_its_line_names_it() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (228.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .line((240.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((231.9, -3.0), "V")
+            .line((0.0, 240.0), (480.0, 240.0), "PDF-GEOMETRY", BLACK)
+            .text((235.0, 300.0), "V");
+        let runs = p.read(PlanTitle::default());
+        let (ft, _) = feet(&runs, "V");
+        assert!((ft - 39.0).abs() < 1.5, "the broken line only: {runs:?}");
     }
 }
