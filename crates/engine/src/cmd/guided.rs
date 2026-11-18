@@ -10861,6 +10861,11 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         for line in apply_wall_legend(s, &mut sp, job)? {
             progress_line(&format!("  wall types {line}"));
         }
+        // The floor/ceiling and roof/ceiling assemblies the legends list (Q6779).
+        let legends: Vec<([f64; 4], String)> = job.sheet_regions.iter().filter(|r| r.kind == "legend").map(|r| (r.rect, r.number.clone())).collect();
+        for line in super::floortypes::apply(s.doc()?, &mut sp, &legends) {
+            progress_line(&format!("  floor/roof types {line}"));
+        }
         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     }
     // The stairs in the circulation's stair spaces, found from their treads on any layer: the

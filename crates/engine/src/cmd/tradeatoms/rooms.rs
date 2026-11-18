@@ -15,7 +15,7 @@ fn perimeter(poly: &[Vec2]) -> f64 {
 }
 
 /// A thin plate over a polygon at `z` (`t` thick, up).
-fn plate(poly: &[Vec2], z: f64, t: f64) -> Mesh {
+pub(super) fn plate(poly: &[Vec2], z: f64, t: f64) -> Mesh {
     let mut m = super::super::wallgen::empty_mesh();
     let n = poly.len();
     if n < 3 || t.is_nan() || t <= 0.0 {
@@ -249,10 +249,15 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             Some((t, src)) => {
                 t.layers.iter().filter(|l| is_board(l)).take(12).map(|l| (l.material.clone(), l.thickness_in.max(0.25), src.clone())).collect()
             }
-            None => {
-                let (board, th, n) = default_ceiling(r);
-                (0..n).map(|_| (board.clone(), th, r.source("drywall.ceiling_board"))).collect()
-            }
+            // No ceiling type: the membrane of the legend's floor/ceiling or roof/ceiling assembly
+            // over it (Q6779), else the rules' ceiling.
+            None => match super::assemblies::membrane(sp, ctx, &level, c0) {
+                Some(boards) => boards,
+                None => {
+                    let (board, th, n) = default_ceiling(r);
+                    (0..n).map(|_| (board.clone(), th, r.source("drywall.ceiling_board"))).collect()
+                }
+            },
         };
         if want("drywall") {
             let lengths = r.nums("drywall.sheet_lengths_ft");

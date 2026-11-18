@@ -144,6 +144,11 @@ pub struct BuildingSpec {
     /// Ceiling build-ups from the ceiling legend: what an RCP ceiling of each type is made of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ceiling_types: Vec<CeilingType>,
+    /// Floor/ceiling and roof/ceiling assemblies from the type legend (Q6779): each one's
+    /// layers top to bottom (finish, topping, deck, framing, what fills its cavity, channel,
+    /// the ceiling membrane) and the spaces its title names it for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floor_types: Vec<FloorType>,
     /// Soffit build-ups from their details.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub soffit_types: Vec<SoffitType>,
@@ -605,6 +610,40 @@ pub struct CeilingType {
     /// of this type whose own RCP and unit RCP print none takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_ft: Option<f64>,
+}
+
+/// A floor/ceiling or roof/ceiling assembly from the type legend (Q6779): its tag (`L1`), its
+/// title, and its layers top to bottom as the legend lists them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FloorType {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub kind: FloorTypeKind,
+    /// Top to bottom: finish, topping, deck, framing, cavity fill, channel, membrane boards.
+    /// A cavity layer (`in_cavity`) of no thickness fills the framing's depth (`LOOSE FILL,
+    /// FILL DEPTH OF TRUSS`).
+    #[serde(default)]
+    pub layers: Vec<AssemblyLayer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fire_rating: Option<String>,
+    /// The words of its title naming the spaces it is for (`UNIT`, `CORRIDOR`); none: any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
+    /// Where it was read (its sheet).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+
+/// What a [`FloorType`] is over: a storey under another (a floor/ceiling assembly) or the top
+/// storey (a roof/ceiling assembly).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FloorTypeKind {
+    #[default]
+    Floor,
+    Roof,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3349,6 +3388,23 @@ impl BuildingSpec {
             }
             put("ceiling_types", format!("ceiling_types/{}", c.name), text, named(&["ceiling_types"], "name", &c.name));
         }
+        for t in &self.floor_types {
+            let kind = match t.kind {
+                FloorTypeKind::Floor => "floor/ceiling",
+                FloorTypeKind::Roof => "roof/ceiling",
+            };
+            let mut text = format!("{}: {kind} assembly", t.name);
+            if !t.description.is_empty() {
+                let _ = write!(text, " ({})", t.description);
+            }
+            if !t.layers.is_empty() {
+                let _ = write!(text, "; {}", words(&t.layers));
+            }
+            if let Some(r) = &t.fire_rating {
+                let _ = write!(text, "; {r}");
+            }
+            put("floor_types", format!("floor_types/{}", t.name), text, named(&["floor_types"], "name", &t.name));
+        }
         for t in &self.soffit_types {
             let hang = match t.hangs_from {
                 Hang::Ceiling => "built under the ceiling".to_string(),
@@ -3548,6 +3604,7 @@ impl BuildingSpec {
             prints: None,
             mount_notes: Vec::new(),
             ceiling_types: Vec::new(),
+            floor_types: Vec::new(),
             soffit_types: Vec::new(),
             devices: r.devices.clone(),
             device_sheets: r.device_sheets.clone(),
@@ -4122,6 +4179,22 @@ impl BuildingSpec {
                 out.push(Issue::error(format!("ceiling_types[{i}].height_ft"), "a ceiling is 6' to 60' above the floor"));
             }
         }
+        for (i, t) in self.floor_types.iter().enumerate().take(MAX_ITEMS) {
+            let at = format!("floor_types[{i}].layers");
+            if t.layers.len() > MAX_ASSEMBLY_LAYERS {
+                out.push(Issue::error(at.clone(), format!("at most {MAX_ASSEMBLY_LAYERS} layers")));
+            }
+            for (j, l) in t.layers.iter().enumerate().take(MAX_ASSEMBLY_LAYERS) {
+                // 0: the legend prints no thickness (the framing per its documents; a cavity fill
+                // as deep as the framing).
+                if !(fin(l.thickness_in) && l.thickness_in >= 0.0 && l.thickness_in <= 48.0) {
+                    out.push(Issue::error(format!("{at}[{j}].thickness_in"), "a layer is 0 (not given) to 48 inches thick"));
+                }
+                if l.spacing_in.is_some_and(|v| !(fin(v) && (1.0..=240.0).contains(&v))) {
+                    out.push(Issue::error(format!("{at}[{j}].spacing_in"), "framing is 1\" to 240\" apart"));
+                }
+            }
+        }
         for (i, t) in self.soffit_types.iter().enumerate().take(MAX_ITEMS) {
             layers_ok(format!("soffit_types[{i}].bottom"), &t.bottom, &mut out);
             layers_ok(format!("soffit_types[{i}].sides"), &t.sides, &mut out);
@@ -4348,9 +4421,8 @@ pub fn merge(base: &mut serde_json::Value, patch: &serde_json::Value) {
                 }
                 let key = match k.as_str() {
                     "layers" => Some("layer"),
-                    "levels" | "wall_types" | "rooms" | "families" | "stairs" | "elevators" | "systems" | "ceiling_types" | "soffit_types" => {
-                        Some("name")
-                    }
+                    "levels" | "wall_types" | "rooms" | "families" | "stairs" | "elevators" | "systems" | "ceiling_types" | "floor_types"
+                    | "soffit_types" => Some("name"),
                     _ => None,
                 };
                 match (b.get_mut(k), key, v) {

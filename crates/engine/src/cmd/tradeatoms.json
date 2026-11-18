@@ -87,6 +87,10 @@
       {"kinds": ["casework", "cabinet", "upper_cabinet", "wall_cabinet", "millwork"], "item": "cabinet backing", "width_in": 0, "height_in": 6, "source": "company default: a backing strip along the top and bottom of wall-hung casework"},
       {"kinds": ["accessory"], "item": "accessory backing", "width_in": 16, "height_in": 6, "source": "company default: backing behind a toilet accessory"}
     ],
+    "ceiling_channel_spacing_in": 16,
+    "ceiling_channel_spacing_source": "trade practice: resilient or furring channel under a rated floor/ceiling or roof/ceiling assembly runs across the framing at 16\" o.c. where the assembly gives no spacing (the usual spacing of the listed designs; 24\" only where a design allows it)",
+    "channel_stock_ft": 12,
+    "channel_stock_source": "trade stock: channel comes in 12' lengths",
     "joist_spacing_in": 16,
     "joist_spacing_source": "company default: 16\" o.c. where the documents give no joist spacing",
     "truss_spacing_in": 24,
@@ -135,7 +139,9 @@
     "finish_level": "Level 4",
     "finish_source": "company default: GA-214 Level 4 where the documents give no finish level",
     "waste_factor": 0.10,
-    "waste_source": "company default: 10% board waste (a factor, not pieces)"
+    "waste_source": "company default: 10% board waste (a factor, not pieces)",
+    "membrane_over_grid_in": 12,
+    "membrane_over_grid_source": "company default: a rated membrane over a suspended ceiling with no framing read over it is 12\" over the grid (it is fastened to the framing; the grid hangs below it)"
   },
   "insulation": {
     "r_by_cavity_in": [[3.5, "R-13"], [5.5, "R-19"], [7.25, "R-30"], [9.25, "R-30"], [11.25, "R-38"]],
