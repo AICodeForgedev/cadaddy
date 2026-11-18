@@ -185,3 +185,75 @@ fn model_build_hangs_the_ceilings() {
     assert_eq!(x, (96.0, 120.0));
     assert_eq!(z(&made(&s, "soffit")[0]), (84.0, 108.0));
 }
+
+/// The plan area of a built ceiling mesh: its lowest faces (sq in).
+fn plan_area(m: &Mesh) -> f64 {
+    let lo = z(m).0;
+    m.faces
+        .iter()
+        .filter_map(|f| {
+            let p: Vec<_> = f.v.iter().filter_map(|i| m.vertices.get(*i as usize)).collect();
+            (p.len() >= 3 && p.iter().all(|v| (v.z - lo).abs() < 1e-6)).then(|| {
+                let n = p.len();
+                (0..n).map(|i| p[i].x * p[(i + 1) % n].y - p[(i + 1) % n].x * p[i].y).sum::<f64>().abs() / 2.0
+            })
+        })
+        .sum()
+}
+
+/// Q6784: a ceiling zone the plan draws inside an area its walls close is its own ceiling. The
+/// corridor's plan draws a 2x2 grid up to a line 6'-6" short of its end and a gypsum ceiling
+/// beyond it, each with its height tag: two ceilings, the gypsum zone at its own height in the
+/// corridor's room, the lay-in ceiling built less the gypsum zone.
+#[test]
+fn a_zone_drawn_inside_a_walled_area_is_its_own_ceiling() {
+    let mut s = Session::new();
+    walls(&mut s, 0.0);
+    layer(&mut s, "A-AREA-IDEN");
+    text(&mut s, [100.0, 120.0], "OFFICE");
+    text(&mut s, [340.0, 120.0], "CORRIDOR");
+    walls(&mut s, R);
+    layer(&mut s, "A-CLNG-GRID");
+    for i in 0..6 {
+        let x = 256.0 + 24.0 * f64::from(i);
+        line(&mut s, [x, R + 6.0], [x, R + 234.0]);
+    }
+    for j in 0..9 {
+        let y = R + 18.0 + 24.0 * f64::from(j);
+        line(&mut s, [246.0, y], [400.0, y]);
+    }
+    // Where the lay-in ceiling stops and the gypsum starts.
+    line(&mut s, [400.0, R + 6.0], [400.0, R + 234.0]);
+    layer(&mut s, "A-CLNG-NOTE");
+    text(&mut s, [60.0, R + 120.0], "9'-0\" A.F.F.");
+    text(&mut s, [292.0, R + 128.0], "8'-0\" A.F.F.");
+    text(&mut s, [420.0, R + 120.0], "CLG 9'-6\" GYP");
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "ceiling_ft": 9, "region": [-100, -100, 1000, 1000], "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "role": "wall"}, {"layer": "A-AREA-IDEN", "role": "room_tag"}],
+            "rooms": [{"name": "Office"}, {"name": "Corridor"}]
+        }}),
+    )
+    .unwrap();
+    let r = s.execute("rcp.read", &json!({"region": REGION, "level": "L1", "apply": true})).unwrap();
+    let ceilings = r["ceilings"].as_array().unwrap();
+    assert_eq!(ceilings.len(), 3, "the office, the corridor's lay-in and its gypsum zone: {r}");
+    let at = |h: f64| ceilings.iter().find(|c| c["height_ft"] == json!(h)).unwrap_or_else(|| panic!("a ceiling at {h}: {r}"));
+    let xs = |c: &serde_json::Value| {
+        let v: Vec<f64> = c["outline"].as_array().unwrap().iter().map(|p| p[0].as_f64().unwrap()).collect();
+        (v.iter().cloned().fold(f64::INFINITY, f64::min), v.iter().cloned().fold(f64::NEG_INFINITY, f64::max))
+    };
+    let (lay_in, gyp) = (at(8.0), at(9.5));
+    assert_eq!(xs(lay_in), (246.0, 474.0), "the area the walls close: {lay_in}");
+    assert!(lay_in["grid"]["spacing_in"] == json!([24.0, 24.0]), "2x2: {lay_in}");
+    assert_eq!(xs(gyp), (400.0, 474.0), "the gypsum zone the plan's line closes: {gyp}");
+    assert_eq!(gyp["room"], lay_in["room"], "in the corridor's room: {gyp}");
+    // Built: the lay-in ceiling less the gypsum zone, the zone at its own height.
+    s.execute("model.build", &json!({})).unwrap();
+    let built = made(&s, "ceiling");
+    let of_height = |h: f64| built.iter().filter(|m| (z(m).0 - h).abs() < 1e-6).map(plan_area).sum::<f64>();
+    assert!((of_height(96.0) - (400.0 - 246.0) * 228.0).abs() < 1.0, "the lay-in ceiling less the zone: {}", of_height(96.0));
+    assert!((of_height(114.0) - (474.0 - 400.0) * 228.0).abs() < 1.0, "the gypsum zone: {}", of_height(114.0));
+}
