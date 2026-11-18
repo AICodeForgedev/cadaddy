@@ -585,8 +585,10 @@ pub(crate) fn emit(d: &mut Drawing, batch: &Batch) -> Emitted {
         let mut tags = tags;
         // Laid out over its host as built (stacked): the host's stacking move with it, so a view
         // or export that stacks the levels never moves the piece twice (Q6689).
-        let stacked =
-            p.stacked.or_else(|| p.host.and_then(|h| d.model.get(h)).map(|e| super::bspec::stacked_by(e))).filter(|o| o.is_finite() && o.len() > 1e-9);
+        let stacked = p
+            .stacked
+            .or_else(|| p.host.and_then(|h| d.model.get(h)).map(|e| super::bspec::stacked_by(e)))
+            .filter(|o| o.is_finite() && o.len() > 1e-9);
         if let Some(o) = stacked {
             tags.push(t(1000, format!("{}:{},{}", super::bspec::STACKED, o.x, o.y)));
         }
