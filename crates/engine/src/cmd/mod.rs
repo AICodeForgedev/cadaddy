@@ -184,6 +184,7 @@ pub mod lights;
 pub mod lightsched;
 mod lisp;
 pub mod loadcalc;
+pub(crate) mod manifolds;
 pub mod materials;
 mod measuregeom;
 pub(crate) mod memstat;

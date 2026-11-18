@@ -533,6 +533,11 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             let title = plan_title(&sub);
             // The inverts the sheet prints (`24" INVERT`): where its drains' depths come from.
             let invert_notes: Vec<InvertNote> = invert_notes(&sub);
+            // The manifold bars it draws (fix-manifolds-not-from-plan-symbols).
+            // A view of a sheet sees its plan only: whether the sheet's notes speak of manifolds is
+            // read off the whole sheet.
+            let notes_speak = sh.view.is_some() && super::manifolds::speaks_of_manifolds(&sheet_drawing(d, &SheetRef { view: None, ..sh.clone() }));
+            let bars = super::manifolds::find(&sub, sheet_upf, notes_speak);
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
             match super::mep::read_with(&t, &spec, None, title) {
@@ -548,6 +553,8 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
                         r.objects.clear();
                     }
                     m.runs = super::runtidy::tidy_runs(std::mem::take(&mut m.runs), sheet_upf);
+                    // Each drawn manifold bar and its valve, the pipe feeding it joined to it.
+                    m.equipment.extend(super::manifolds::equipment(bars, &mut m.runs, &level, &sh.number, sheet_upf));
                     // An invert is a drain's: one by a drainage run (within reach of its text or
                     // of its leader's end) is kept, at its point nearest the drain.
                     let reach = INVERT_REACH_FT * sheet_upf;
@@ -1482,6 +1489,87 @@ mod tests {
         // A duct read takes none.
         let (ducts, _) = read_sheet(&d, &sh, MepKind::Duct, 12.0);
         assert!(ducts.inverts.is_empty());
+    }
+
+    /// Two manifold stations on a water plan (fix-manifolds-not-from-plan-symbols): each an HW bar
+    /// and a CW bar, tagged `MAN-HW` / `MAN-CW`, and a short untagged extension bar on the CW
+    /// bar's line; a valve drawn at each, and a tagged branch feeding the HW and the CW bar.
+    fn manifold_stations(s: &mut Session, stations: &[f64]) {
+        let mut bar = |x: f64, len: f64, outlets: usize| {
+            for k in 0..3 {
+                let (a, b) = (x + len * f64::from(k) / 3.0, x + len * f64::from(k + 1) / 3.0);
+                s.execute("line", &json!({"points": [[a, 200.0], [b, 200.0]]})).expect("side");
+                s.execute("line", &json!({"points": [[a, 201.0], [b, 201.0]]})).expect("side");
+            }
+            s.execute("line", &json!({"points": [[x, 200.0], [x, 201.0]]})).expect("end");
+            s.execute("line", &json!({"points": [[x + len, 200.0], [x + len, 201.0]]})).expect("end");
+            for i in 0..outlets {
+                let ox = x + len * (i as f64 + 0.5) / outlets as f64;
+                s.execute("line", &json!({"points": [[ox, 201.0], [ox, 202.0]]})).expect("outlet");
+            }
+        };
+        for x0 in stations {
+            bar(*x0, 13.4, 8);
+            bar(x0 + 20.0, 13.4, 8);
+            bar(x0 + 37.0, 4.5, 3);
+        }
+        for x0 in stations {
+            // A valve (a bowtie) on each bar's feed.
+            for cx in [x0 + 6.7, x0 + 26.7, x0 + 39.25] {
+                s.execute(
+                    "pline",
+                    &json!({"vertices": [[cx - 1.0, 195.4], [cx + 1.0, 196.6], [cx + 1.0, 195.4], [cx - 1.0, 196.6]], "closed": true}),
+                )
+                .expect("valve");
+            }
+            s.execute("text", &json!({"at": [*x0, 205.0], "text": "MAN-HW", "height": 2})).expect("tag");
+            s.execute("text", &json!({"at": [x0 + 20.0, 205.0], "text": "MAN-CW", "height": 2})).expect("tag");
+            s.execute("pline", &json!({"vertices": [[x0 - 40.0, 175.0], [x0 + 6.7, 175.0], [x0 + 6.7, 199.0]]})).expect("hw feed");
+            s.execute("text", &json!({"at": [x0 - 30.0, 176.5], "text": "1\" HW", "height": 2})).expect("hw tag");
+            s.execute("pline", &json!({"vertices": [[x0 - 40.0, 190.0], [x0 + 26.7, 190.0], [x0 + 26.7, 199.0]]})).expect("cw feed");
+            s.execute("text", &json!({"at": [x0 - 30.0, 191.5], "text": "1\" CW", "height": 2})).expect("cw tag");
+        }
+    }
+
+    #[test]
+    fn a_water_plans_manifolds_are_built_from_their_drawn_bars() {
+        let mut s = Session::new();
+        let stations = [100.0, 300.0];
+        manifold_stations(&mut s, &stations);
+        let d = s.doc().expect("doc").clone();
+        let sh = SheetRef { rect: [0.0, 100.0, 500.0, 300.0], ..sheet("P-101", "P", "1", 0.0) };
+        let (mep, read) = read_sheet(&d, &sh, MepKind::Pipe, 12.0);
+        let kind = super::super::manifolds::rules().kind.clone();
+        let bars: Vec<&cadaddy_walk3d::MepEquipment> = mep.equipment.iter().filter(|e| e.kind == kind).collect();
+        // Every drawn bar is built (3 a station), at its drawn place and length.
+        assert_eq!(bars.len(), 6, "{read:?} {:#?}", mep.equipment);
+        for x0 in stations {
+            for (x, len, system) in [(x0, 13.4, "HW"), (x0 + 20.0, 13.4, "CW"), (x0 + 37.0, 4.5, "CW")] {
+                let mid = [x + len / 2.0, 200.5];
+                let b = bars
+                    .iter()
+                    .find(|e| ((e.min[0] + e.max[0]) / 2.0 - mid[0]).abs() <= 1.0 && ((e.min[1] + e.max[1]) / 2.0 - mid[1]).abs() <= 1.0)
+                    .unwrap_or_else(|| panic!("no manifold at {mid:?}: {bars:#?}"));
+                let got: f64 = b.properties.get("LENGTH_IN").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                assert!((got - len).abs() <= 0.1, "length {got} for {len}: {b:#?}");
+                assert_eq!(b.systems, vec![system.to_string()], "{b:#?}");
+                assert_eq!(b.properties.get("VALVE").map(String::as_str), Some("drawn"), "{b:#?}");
+                assert_eq!(b.level, "Level 1");
+            }
+        }
+        // Each with its own valve.
+        let valves = mep.equipment.iter().filter(|e| e.kind == super::super::manifolds::rules().valve_kind).count();
+        assert_eq!(valves, 6, "{:#?}", mep.equipment);
+        // The HW and CW branches end on the bars they feed.
+        for x0 in stations {
+            for (sys, x) in [("HW", x0 + 6.7), ("CW", x0 + 26.7)] {
+                let joined = mep.runs.iter().any(|r| {
+                    r.system == sys
+                        && [r.points.first(), r.points.last()].into_iter().flatten().any(|p| (p[0] - x).abs() < 0.5 && (p[1] - 200.0).abs() < 0.05)
+                });
+                assert!(joined, "{sys} at {x}: {:#?}", mep.runs);
+            }
+        }
     }
 
     #[test]
