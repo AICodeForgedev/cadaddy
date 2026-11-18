@@ -8560,6 +8560,9 @@ fn held_placer(place: impl Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::S
 
 fn bim_step(s: &mut Session, job: &GuidedJob, step: &str, started: web_time::Instant) {
     let secs = started.elapsed().as_secs_f64();
+    // The firestops at the crossings of the runs and walls the step added, moved or removed
+    // (Q6781): the steps after the build lay more runs and route the circuits again.
+    super::tradeatoms::firestops_after_step(s);
     // What the step changed in the built model goes into its record (Q6403).
     super::buildrec::step(s, step);
     // The caches the step made for the drawing as it was go: the next step makes what it uses
@@ -38831,7 +38834,11 @@ fn set_sheet_fact(job: &mut GuidedJob, number: &str, key: &str, value: &str) {
 fn advance_pipeline(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
     let _running = Running::start();
     job.cancelled = None;
+    // The firestops follow each stage and each build step from the one before it (Q6781), within
+    // this run of the job only.
+    super::tradeatoms::firestops_steps_reset();
     let r = advance_stages(s, job);
+    super::tradeatoms::firestops_steps_reset();
     if job.is_done()
         && !job.checkpoint_given
         && let Some(path) = &job.checkpoint
@@ -38994,6 +39001,9 @@ fn advance_stages(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
         }
         super::perceive::geometry::settle_rooms(s, None);
         release_stage_caches();
+        // The firestops at the crossings of the runs and walls the stage added, moved or removed
+        // (Q6781), before its checkpoint.
+        super::tradeatoms::firestops_after_step(s);
         // The build has read the sheets: out of memory before its checkpoint is written, for
         // the rest of the job's command.
         if stage_name == StageName::BimBuild && result.is_ok() {

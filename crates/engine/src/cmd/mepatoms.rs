@@ -1640,6 +1640,8 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
     {
         bodyfollow::write_followed(d, edits);
     }
+    // The firestops follow the crossings of the runs and rated walls it changed (Q6781).
+    super::tradeatoms::firestops_after_command(s, Some(before), uid);
     let Ok(st) = s.state() else { return };
     let (Some(old), Some(now)) = (before.embedded.get(INDEX_FILE), st.doc.embedded.get(INDEX_FILE)) else { return };
     if !std::sync::Arc::ptr_eq(old, now) {
