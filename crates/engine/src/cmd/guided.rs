@@ -38221,6 +38221,7 @@ fn roof_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
                         deck_status: None,
                         source: format!("truss layout {}", layout.doc.chars().take(120).collect::<String>()),
                         layout: Some(layout),
+                        area_members: Vec::new(),
                     });
                 }
             }
@@ -55390,6 +55391,10 @@ mod tests {
         t(&mut s, [1010.0, 20.0], "FLOOR DECK ON 16\" DEEP PREFABRICATED WOOD JOISTS @ 24\" OC, U.N.O.");
         t(&mut s, [1010.0, 40.0], "DBL. 16\" LVL @ 24\" OC.");
         t(&mut s, [1010.0, 50.0], "2X8 JOISTS");
+        // Q6742: members labelled over an area (a corridor's), twice; blocking is none.
+        t(&mut s, [1010.0, 60.0], "2X8 @ 16\" O.C.");
+        t(&mut s, [1050.0, 60.0], "2X8 @ 16\" O.C.");
+        t(&mut s, [1010.0, 70.0], "2X4 BLOCKING @ 48\" O.C.");
         // S-3 (levels 3 and 4, x 2000–2100).
         t(&mut s, [2010.0, 20.0], "11 7/8\" I-JOISTS @ 19.2\" OC TYP.");
         // A mechanical sheet of level 2 (x 3000–3100) names other joists: not the floor's.
@@ -55418,10 +55423,14 @@ mod tests {
         let f2 = sp.floor_framing_of("Level 2").expect("level 2 framed");
         assert_eq!((f2.member.as_str(), f2.depth_in, f2.spacing_in), ("joist", 16.0, 24.0), "{out}");
         assert!(f2.source.starts_with("S-2: FLOOR DECK"), "{}", f2.source);
+        let areas: Vec<(&str, f64, f64)> = f2.area_members.iter().map(|m| (m.size.as_str(), m.depth_in, m.spacing_in)).collect();
+        assert_eq!(areas, vec![("2X8", 7.25, 16.0)], "{out}");
+        assert!(f2.area_members.first().is_some_and(|m| m.source == "S-2: 2X8 @ 16\" O.C."), "{:?}", f2.area_members);
         for l in ["Level 3", "Level 4"] {
             let f = sp.floor_framing_of(l).expect("framed");
             assert_eq!((f.depth_in, f.spacing_in), (11.875, 19.2), "{l}");
             assert_eq!(f.depth_status, Some(cadaddy_walk3d::ValueStatus::Read));
+            assert!(f.area_members.is_empty(), "{l}");
         }
         assert!(sp.floor_framing_of("Level 1").is_none() && sp.floor_framing_of("Level 5").is_none() && sp.floor_framing_of("Roof").is_none());
         assert_eq!(out["floors"].as_array().map(Vec::len), Some(3), "{out}");

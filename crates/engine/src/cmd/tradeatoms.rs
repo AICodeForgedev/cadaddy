@@ -64,6 +64,7 @@ mod firestopfollow;
 mod floors;
 pub(crate) mod headers;
 pub(crate) use floors::{clip_box, floor_top, roof_spans};
+pub(crate) use layout::sawn;
 mod layout;
 mod openings;
 mod rooms;
@@ -405,6 +406,9 @@ pub(crate) struct Piece {
     pub touches: Vec<Handle>,
     /// Laid in by a rule where no document lists it: the rule (its provenance is inferred).
     pub inferred: Option<String>,
+    /// Laid out from a document's note by a rule (a framing plan's `2X8 @ 16" O.C.` over an
+    /// area): the note and the rule (its provenance is derived). `inferred` wins when both are set.
+    pub derived: Option<String>,
     /// A body that is not boxes (a slab's outline, a room's floor).
     pub custom: Option<Mesh>,
 }
@@ -584,6 +588,8 @@ pub(crate) fn emit(d: &mut Drawing, batch: &Batch) -> Emitted {
         }
         if let Some(basis) = &p.inferred {
             tags.extend(super::provenance::tags(cadaddy_walk3d::Made::Inferred, basis));
+        } else if let Some(basis) = &p.derived {
+            tags.extend(super::provenance::tags(cadaddy_walk3d::Made::Derived, basis));
         }
         let ps = piece_props(p);
         let xdata = props::write(&tags, &ps);
