@@ -1769,8 +1769,9 @@ fn read_pipes_from_tags(
     let over_screen = {
         let (mut grey, mut all) = (0.0, 0.0);
         for e in ents.iter().filter(|e| matches!(&e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_)) && !leaders.contains(&e.handle)) {
-            // (Not the strokes the import took for lettering.)
-            if e.common.layer.eq_ignore_ascii_case("PDF-SHX-SOURCE") {
+            // (Not what the import found is no drawing: lettering and its strokes, the title
+            // block, fills, masks. A title block's frame or a hatch weighed in tips the share.)
+            if cadaddy_io::pdf_read::is_non_drawing_layer(&e.common.layer) {
                 continue;
             }
             let l: f64 = super::perceive::geometry::segments(&[e]).iter().map(|g| g.a.dist(g.b)).filter(|l| l.is_finite()).sum();
@@ -5334,6 +5335,30 @@ mod printed_plan_tests {
         let mut q = Plan::new();
         q.line((0.0, 0.0), (480.0, 0.0), "A-WALL", BLACK).text((100.0, 2.0), "4\"\u{f8}SW");
         assert!(q.read(PlanTitle::default()).is_empty());
+    }
+
+    /// Whether a plan is a trade's pen over screened architecture is weighed on its drawing only:
+    /// what the import found is no drawing (the title block's frame, hatching, masks) never tips
+    /// the share either way.
+    #[test]
+    fn a_title_block_or_hatching_never_decides_whether_a_plan_is_screened() {
+        // A screened plan in a heavy dark title-block frame is still read off its trade's pen.
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "A-WALL", BLACK)
+            .text((100.0, 2.0), "4\"\u{f8}SW")
+            .closed(&[(-1000.0, -2000.0), (3000.0, -2000.0), (3000.0, 1000.0), (-1000.0, 1000.0)], "TITLEBLOCK");
+        let (ft, sizes) = feet(&p.read(PlanTitle::default()), "SAN");
+        assert!((ft - 40.0).abs() < 0.5, "{ft}");
+        assert_eq!(sizes, [4.0]);
+        // A plan all in one pen, its fills hatched grey: still one pen, a wall by a tag no pipe.
+        let mut q = Plan::new();
+        q.line((0.0, 0.0), (480.0, 0.0), "A-WALL", BLACK).text((100.0, 2.0), "4\"\u{f8}SW");
+        for k in 0..20 {
+            let y = 200.0 + 12.0 * f64::from(k);
+            q.line((0.0, y), (480.0, y), "HATCH", GREY);
+        }
+        assert!(q.read(PlanTitle::default()).is_empty(), "{:?}", q.read(PlanTitle::default()));
     }
 
     /// A dashed vent tagged once is one run as long as its dashes are drawn, not dashes too
