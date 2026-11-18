@@ -62,7 +62,8 @@ pub(crate) struct Read {
     pub equipment: Vec<MepEquipment>,
     /// Each scheduled tag the plans print, with every place they print it, best first: a place
     /// with a unit's outline by the tag before one without (a duct's unit label on a floor
-    /// plan is no unit), then in plan order. Each place: the unit and its support.
+    /// plan is no unit), one whose outline agrees with the unit's size before one only a narrow
+    /// unit's loose size allows (Q6752), then in plan order. Each place: the unit and its support.
     pub candidates: Vec<(String, Vec<Vec<MepEquipment>>)>,
     /// A kind built at every place its tag is printed (`equipment.every_tag_kinds`): each place's
     /// pieces, on its sheet's place in the drawing; [`Read::choose`] keeps those that fit.
@@ -260,6 +261,75 @@ fn size_error(w: f64, h: f64, want: [f64; 2]) -> Option<f64> {
     let err = |a: f64, b: f64| (a / b).ln().abs();
     let e = err(w, want[0]).max(err(h, want[1])).min(err(w, want[1]).max(err(h, want[0])));
     (e.is_finite() && e <= SIZE_RATIO.ln()).then_some(e)
+}
+
+/// How far an outline's short side may be from its kind's usual short side, either way, measured
+/// against only that usual size.
+const USUAL_SHORT_RATIO: f64 = 4.0;
+
+/// [`size_error`] against a kind's usual size (rules data), which says how big a unit of that kind
+/// runs more than its shape: its long side against the usual long side (within [`SIZE_RATIO`]),
+/// its short side within [`USUAL_SHORT_RATIO`] of the usual short one and counted at half (a
+/// side-discharge heat pump is a third as deep as it is wide where a top-discharge one is square,
+/// Q6752); a sliver (a pipe's, a label's box) is still no unit.
+fn usual_size_error(w: f64, h: f64, usual: [f64; 2]) -> Option<f64> {
+    let (long, short) = (w.max(h), w.min(h));
+    let (want_long, want_short) = (usual[0].max(usual[1]), usual[0].min(usual[1]));
+    if !(short > 0.0 && want_short > 0.0) {
+        return None;
+    }
+    let (el, es) = ((long / want_long).ln().abs(), (short / want_short).ln().abs());
+    (el.is_finite() && es.is_finite() && el <= SIZE_RATIO.ln() && es <= USUAL_SHORT_RATIO.ln()).then_some(el.max(es / 2.0))
+}
+
+/// A unit's box of `size` (its two plan sides, drawing units) at the centre of its drawn outline,
+/// its long side along the outline's long side (a square outline: the first side along x).
+fn laid_in(lo: [f64; 2], hi: [f64; 2], size: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let (long, short) = (size[0].max(size[1]), size[0].min(size[1]));
+    let (wx, wy) = if hi[0] - lo[0] >= hi[1] - lo[1] { (long, short) } else { (short, long) };
+    ([c[0] - wx / 2.0, c[1] - wy / 2.0], [c[0] + wx / 2.0, c[1] + wy / 2.0])
+}
+
+/// Passes of [`swap_for_unmatched`], at most.
+const SWAP_PASSES: usize = 4;
+
+/// Two units side by side, each tag about as near the other's outline (Q6752): the best pairs
+/// first leave one tag no outline when the other took its unit's. A tag left without one takes
+/// an outline another tag holds when that tag has another free one (one it may take, overlapping
+/// no other taken), so every unit drawn by its tag gets its outline. `cands` are (score, tag,
+/// outline), best first; `outline_of` tag → outline and `taken` are the pairs so far.
+fn swap_for_unmatched(
+    cands: &[(f64, usize, usize)],
+    outline_of: &mut BTreeMap<usize, usize>,
+    taken: &mut BTreeSet<usize>,
+    overlaps: &dyn Fn(usize, usize) -> bool,
+) {
+    let mut of_tag: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (_, fi, oi) in cands {
+        of_tag.entry(*fi).or_default().push(*oi);
+    }
+    for _ in 0..SWAP_PASSES {
+        let mut moved = false;
+        for (fi, mine) in &of_tag {
+            if outline_of.contains_key(fi) {
+                continue;
+            }
+            for oi in mine {
+                let Some(fj) = outline_of.iter().find(|(_, o)| *o == oi).map(|(f, _)| *f) else { continue };
+                let free = |o: usize| o != *oi && !taken.contains(&o) && !overlaps(o, *oi) && !taken.iter().any(|t| t != oi && overlaps(*t, o));
+                let Some(alt) = of_tag.get(&fj).and_then(|theirs| theirs.iter().copied().find(|o| free(*o))) else { continue };
+                outline_of.insert(fj, alt);
+                taken.insert(alt);
+                outline_of.insert(*fi, *oi);
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
 }
 
 fn box_dist(p: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> f64 {
@@ -968,6 +1038,9 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
     let mut out = Read { scheduled: sched.len(), ..Read::default() };
     let built: BTreeSet<String> = have.iter().map(|e| e.tag.trim().to_ascii_uppercase()).collect();
     let all_tags: BTreeSet<String> = sched.iter().flat_map(|x| tag_variants(&x.tag)).chain(built.iter().cloned()).collect();
+    // A mark's texts: a tag, a tag's letters, a bare number (a keynote's, a tag's number).
+    let tag_letters: BTreeSet<String> = all_tags.iter().map(|t| letters_of(t)).filter(|l| !l.is_empty()).collect();
+    let is_mark = |v: &str| bare_number(v) || all_tags.contains(v) || tag_letters.contains(v);
     let every_kinds = cadaddy_mepfix::wordrules::words("equipment.every_tag_kinds");
     let every = |x: &Scheduled| every_kinds.iter().any(|k| x.kind.eq_ignore_ascii_case(k));
     // (tag, its row) still to place.
@@ -987,8 +1060,8 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
             }
         }
     }
-    // Each todo tag's places: (has the unit's outline, plan order, its pieces).
-    let mut places: BTreeMap<usize, Vec<(bool, usize, Vec<MepEquipment>)>> = BTreeMap::new();
+    // Each todo tag's places: (0 its outline agrees, 1 only loosely, 2 none; plan order; its pieces).
+    let mut places: BTreeMap<usize, Vec<(u8, usize, Vec<MepEquipment>)>> = BTreeMap::new();
     // The kinds built at every tag that some plan prints.
     let mut typed_found: BTreeSet<usize> = BTreeSet::new();
     for (plan_i, plan) in plans.iter().enumerate() {
@@ -997,6 +1070,7 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
             texts.retain(|t| !areas.iter().any(|b| t.at[0] >= b[0] && t.at[0] <= b[2] && t.at[1] >= b[1] && t.at[1] <= b[3]));
         }
         let outlines = plan_outlines(plan.drawing);
+        let marks: Vec<([f64; 2], f64)> = texts.iter().filter(|t| is_mark(&t.value)).map(|t| (t.at, t.h)).collect();
         let su = if plan.sheet_upf.is_finite() && plan.sheet_upf > 0.0 { plan.sheet_upf } else { 12.0 };
         let k = if plan.upf.is_finite() && plan.upf > 0.0 { plan.upf / su } else { 1.0 };
         let corner = plan.sheet.view.unwrap_or(plan.sheet.rect);
@@ -1018,10 +1092,14 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
             .collect();
         // Candidate outlines, scored: nearness to the tag (as a share of the reach) plus how far
         // its size is from the expected one; the best pairs first, each outline and tag once.
+        // `loose`: outlines only a kind's usual size by its long side allows (a narrow unit,
+        // [`usual_size_error`]), a second choice for a tag no outline agrees with otherwise.
         let mut cands: Vec<(f64, usize, usize)> = Vec::new();
+        let mut loose: Vec<(f64, usize, usize)> = Vec::new();
         for (fi, (ti, at, h)) in found.iter().enumerate() {
             let Some((_, x)) = todo.get(*ti) else { continue };
-            let want = x.size_ft.filter(|s| s[0] > 0.0 && s[1] > 0.0).unwrap_or_else(|| equip_reader::rule_size(&x.kind));
+            let documented = x.size_ft.filter(|s| s[0] > 0.0 && s[1] > 0.0);
+            let usual = equip_reader::rule_size(&x.kind);
             let reach = OUTLINE_REACH_H * h + OUTLINE_REACH_FT * su;
             for (oi, (lo, hi)) in outlines.iter().enumerate() {
                 let d = box_dist(*at, *lo, *hi);
@@ -1033,19 +1111,33 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
                 if d <= 0.0 && w.max(ht) <= BUBBLE_H * h {
                     continue;
                 }
-                if let Some(e) = size_error(w / su, ht / su, [want[0], want[1]]) {
-                    cands.push((d / reach.max(1e-9) + e, fi, oi));
+                // Another mark's bubble (a keynote's hexagon with its leader, the next unit's tag
+                // box): holds a mark's text, a few of its text heights across (Q6752).
+                if marks.iter().any(|(m, mh)| m[0] >= lo[0] && m[0] <= hi[0] && m[1] >= lo[1] && m[1] <= hi[1] && w.max(ht) <= BUBBLE_H * mh) {
+                    continue;
+                }
+                let near = d / reach.max(1e-9);
+                let want = documented.map_or([usual[0], usual[1]], |s| [s[0], s[1]]);
+                let e = size_error(w / su, ht / su, want);
+                if let Some(e) = e {
+                    cands.push((near + e, fi, oi));
+                } else if documented.is_none()
+                    && let Some(e) = usual_size_error(w / su, ht / su, want)
+                {
+                    loose.push((near + e, fi, oi));
                 }
             }
         }
         cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        loose.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut outline_of: BTreeMap<usize, usize> = BTreeMap::new();
         let mut taken: BTreeSet<usize> = BTreeSet::new();
         let overlaps = |a: usize, b: usize| match (outlines.get(a), outlines.get(b)) {
             (Some((alo, ahi)), Some((blo, bhi))) => alo[0] < bhi[0] && blo[0] < ahi[0] && alo[1] < bhi[1] && blo[1] < ahi[1],
             _ => false,
         };
-        for (_, fi, oi) in &cands {
+        // The agreeing outlines first, then the loose ones for the tags left.
+        for (_, fi, oi) in cands.iter().chain(&loose) {
             // One outline per unit, and no two units in one place.
             if outline_of.contains_key(fi) || taken.contains(oi) || taken.iter().any(|t| overlaps(*t, *oi)) {
                 continue;
@@ -1053,6 +1145,10 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
             outline_of.insert(*fi, *oi);
             taken.insert(*oi);
         }
+        let all: Vec<(f64, usize, usize)> = cands.iter().chain(&loose).copied().collect();
+        swap_for_unmatched(&all, &mut outline_of, &mut taken, &overlaps);
+        // The tags whose outline only the loose size allows.
+        let loosely = |fi: usize| outline_of.get(&fi).is_some_and(|oi| !cands.iter().any(|c| c.1 == fi && c.2 == *oi));
         for (fi, (ti, at, _)) in found.iter().enumerate() {
             let Some((tag, x)) = todo.get(*ti) else { continue };
             let size = x.size_ft.filter(|s| s[0] > 0.0 && s[1] > 0.0);
@@ -1060,9 +1156,18 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
             let outlined = outline_of.get(&fi).and_then(|oi| outlines.get(*oi));
             let mut pieces: Vec<MepEquipment> = Vec::new();
             let (lo, hi, footprint, made) = match outlined {
-                Some((lo, hi)) => {
-                    (*lo, *hi, "outline: the plan's outline by its tag, its size the schedule's (or its kind's usual)".to_string(), Made::Drawn)
-                }
+                // The documents' size, laid the way the plan draws the unit, at its centre.
+                Some((lo, hi)) => match size {
+                    Some(s) => {
+                        let (dw, dd) = ((hi[0] - lo[0]) / su * 12.0, (hi[1] - lo[1]) / su * 12.0);
+                        let (lo, hi) = laid_in(*lo, *hi, [s[0] * su, s[1] * su]);
+                        let basis = format!(
+                            "the schedule's size laid along the long side of the plan's outline by its tag ({dw:.1} x {dd:.1} in drawn), at its centre"
+                        );
+                        (lo, hi, basis, Made::Drawn)
+                    }
+                    None => (*lo, *hi, "outline: the plan's outline by its tag, its size as drawn".to_string(), Made::Drawn),
+                },
                 None => {
                     let s = size.unwrap_or(rule);
                     let (w, d) = (s[0] * su / 2.0, s[1] * su / 2.0);
@@ -1175,13 +1280,19 @@ fn place_off(sched: &[Scheduled], plans: &[PlanIn], have: &[MepEquipment], level
                 out.every.push(pieces);
                 typed_found.insert(*ti);
             } else {
-                places.entry(*ti).or_default().push((outlined.is_some(), plan_i, pieces));
+                // An agreeing outline before a loose one before none.
+                let rank = match outlined {
+                    Some(_) if loosely(fi) => 1u8,
+                    Some(_) => 0,
+                    None => 2,
+                };
+                places.entry(*ti).or_default().push((rank, plan_i, pieces));
             }
         }
     }
     for (ti, (tag, _)) in todo.iter().enumerate() {
         if let Some(mut p) = places.remove(&ti) {
-            p.sort_by_key(|(outlined, plan_i, _)| (!*outlined, *plan_i));
+            p.sort_by_key(|(rank, plan_i, _)| (*rank, *plan_i));
             out.candidates.push((tag.clone(), p.into_iter().map(|(_, _, pieces)| pieces).collect()));
         }
     }
@@ -1524,6 +1635,123 @@ mod tests {
         let mid = (unit.bottom_ft + unit.height_ft / 2.0) * 12.0;
         assert!(dv.aff_in.is_some_and(|h| (h - mid).abs() < 1e-6), "{:?} vs {mid}", dv.aff_in);
         assert!(dv.aff_note.starts_with("connection to HP-7 at the unit"));
+    }
+
+    fn pline(d: &mut Drawing, pts: &[[f64; 2]], closed: bool) {
+        let vertices = pts.iter().map(|p| cadaddy_geom::PolyVertex::with_bulge(cadaddy_geom::Vec2::new(p[0], p[1]), 0.0)).collect();
+        let pl = cadaddy_doc::LwPolyline { vertices, closed, const_width: 0.0, elevation: 0.0, plinegen: false };
+        let _ = d.add(&Space::Model, Common::default(), EntityKind::LwPolyline(pl));
+    }
+
+    fn roof_sheet() -> SheetRef {
+        SheetRef {
+            number: "M-9".into(),
+            level: "R".into(),
+            discipline: "M".into(),
+            kind: "plan".into(),
+            rect: [0.0, -500.0, 1000.0, 500.0],
+            ..Default::default()
+        }
+    }
+
+    fn roof_unit(tag: &str, kind: &str, size_ft: Option<[f64; 3]>) -> Scheduled {
+        Scheduled {
+            tag: tag.into(),
+            kind: kind.into(),
+            kind_from: "title".into(),
+            sheet: "M-0".into(),
+            title: "HEAT PUMP SCHEDULE".into(),
+            size_ft,
+            ..Default::default()
+        }
+    }
+
+    /// Share of `a`'s area inside `b`.
+    fn overlap(a: &MepEquipment, lo: [f64; 2], hi: [f64; 2]) -> f64 {
+        let w = (a.max[0].min(hi[0]) - a.min[0].max(lo[0])).max(0.0);
+        let h = (a.max[1].min(hi[1]) - a.min[1].max(lo[1])).max(0.0);
+        w * h / ((a.max[0] - a.min[0]) * (a.max[1] - a.min[1]))
+    }
+
+    /// Q6752: a unit drawn with its long side north-south is built that way, at the drawn
+    /// outline's centre, its plan size the schedule's (W 33 D 13 in) whichever way the schedule
+    /// lists it, never the schedule's width laid along x.
+    #[test]
+    fn a_unit_drawn_long_side_north_south_is_built_that_way_at_its_outline() {
+        let mut d = Drawing::default();
+        text(&mut d, "HP", 160.0, 120.0);
+        text(&mut d, "3", 163.0, 102.0);
+        // Drawn a little over its size (14 x 34 in), long side vertical.
+        rect(&mut d, [200.0, 100.0], [214.0, 134.0]);
+        let sheet = roof_sheet();
+        let x = roof_unit("HP-3", "heat_pump", Some([33.0 / 12.0, 13.0 / 12.0, 2.5]));
+        let plan = PlanIn { sheet: &sheet, drawing: &d, sheet_upf: 12.0, upf: 12.0 };
+        let r = chosen(place(std::slice::from_ref(&x), std::slice::from_ref(&plan), &[], &[]));
+        let unit = r.equipment.iter().find(|e| e.tag == "HP-3").unwrap_or_else(|| panic!("no unit: {:?}", r.unplaced));
+        let (w, dp) = (unit.max[0] - unit.min[0], unit.max[1] - unit.min[1]);
+        assert!((w - 13.0).abs() < 1e-6 && (dp - 33.0).abs() < 1e-6, "13 (x) by 33 (y): {:?} {:?}", unit.min, unit.max);
+        let c = [(unit.min[0] + unit.max[0]) / 2.0, (unit.min[1] + unit.max[1]) / 2.0];
+        assert!((c[0] - 207.0).abs() < 1e-6 && (c[1] - 117.0).abs() < 1e-6, "at the outline's centre: {c:?}");
+        assert!(overlap(unit, [200.0, 100.0], [214.0, 134.0]) >= 0.9);
+        assert_eq!(unit.properties.get("STATUS").map(String::as_str), Some("drawn"));
+        assert!(unit.sources.get("outline").is_some_and(|o| o.contains("14.0 x 34.0 in drawn")), "{:?}", unit.sources);
+    }
+
+    /// Q6752: two roof units side by side with no schedule size, each tag about as near the
+    /// other's unit (a square heat pump with its tag left of it, a narrow split-system unit
+    /// with its tag below between them) and a keynote's hexagon with its leader by the first
+    /// tag: each unit takes its own drawn outline, the narrow one north-south, and the keynote's
+    /// bubble is no unit.
+    #[test]
+    fn side_by_side_units_each_take_their_own_outline_not_a_keynote_bubble() {
+        let mut d = Drawing::default();
+        text(&mut d, "HP", 161.0, 494.0);
+        text(&mut d, "9", 166.0, 475.0);
+        text(&mut d, "AHP", 271.0, 424.0);
+        text(&mut d, "2", 281.0, 405.0);
+        // The heat pump: a 35 in square right of its tag.
+        rect(&mut d, [216.0, 459.0], [251.0, 494.0]);
+        // The split system's outdoor unit: 10 x 30 in, drawn open (three sides).
+        pline(&mut d, &[[303.0, 459.0], [313.0, 459.0], [313.0, 489.0], [303.0, 489.0]], false);
+        // Keynote 2: its hexagon and leader in one stroke, its number inside.
+        pline(
+            &mut d,
+            &[
+                [174.0, 402.0],
+                [157.0, 429.0],
+                [150.0, 429.0],
+                [144.0, 418.0],
+                [132.0, 418.0],
+                [126.0, 429.0],
+                [132.0, 439.0],
+                [144.0, 439.0],
+                [150.0, 429.0],
+            ],
+            false,
+        );
+        text(&mut d, "2", 135.0, 425.0);
+        let sheet = roof_sheet();
+        let rows = [roof_unit("HP-9", "heat_pump", None), roof_unit("AHP-2", "split_system", None)];
+        let plan = PlanIn { sheet: &sheet, drawing: &d, sheet_upf: 12.0, upf: 12.0 };
+        let r = chosen(place(&rows, std::slice::from_ref(&plan), &[], &[]));
+        let unit = |t: &str| r.equipment.iter().find(|e| e.tag == t).unwrap_or_else(|| panic!("{t}: {:?}", r.unplaced));
+        let hp = unit("HP-9");
+        assert_eq!((hp.min, hp.max), ([216.0, 459.0], [251.0, 494.0]), "the heat pump at its square");
+        let ahp = unit("AHP-2");
+        assert_eq!((ahp.min, ahp.max), ([303.0, 459.0], [313.0, 489.0]), "the narrow unit as drawn, north-south");
+        assert!(r.equipment.iter().all(|e| e.min[0] >= 200.0), "nothing at the keynote's bubble: {:?}", r.equipment);
+    }
+
+    #[test]
+    fn a_kinds_usual_size_takes_a_narrow_unit_never_a_sliver() {
+        // A 3 ft square usual size: a side-discharge unit 10 x 30 in is one, a 12 x 3.8 in box
+        // (a pipe's, a label's) or a 9 ft box is not.
+        assert!(usual_size_error(10.0 / 12.0, 30.0 / 12.0, [3.0, 3.0]).is_some());
+        assert!(usual_size_error(35.0 / 12.0, 35.0 / 12.0, [3.0, 3.0]).is_some_and(|e| e < 0.05));
+        assert!(usual_size_error(12.0 / 12.0, 3.8 / 12.0, [2.0, 2.0]).is_none());
+        assert!(usual_size_error(9.0, 7.0, [3.0, 3.0]).is_none());
+        // The square fits its usual size better than the narrow unit does.
+        assert!(usual_size_error(35.0 / 12.0, 35.0 / 12.0, [3.0, 3.0]) < usual_size_error(10.0 / 12.0, 30.0 / 12.0, [3.0, 3.0]));
     }
 
     /// Q6702: a plan that prints its set's schedule beside its drawing (a small set's roof
