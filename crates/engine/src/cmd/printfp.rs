@@ -1101,7 +1101,12 @@ impl FpRead {
             "supervised_valves": {"callouts": self.callouts.len(), "built": self.valves,
                 "by_kind": self.mep.equipment.iter().filter(|e| e.kind == super::fpsupervise::VALVE_KIND)
                     .fold(BTreeMap::<String, usize>::new(), |mut m, e| { *m.entry(e.properties.get("VALVE_TYPE").cloned().unwrap_or_default()).or_default() += 1; m }),
-                "unplaced": self.valves_unplaced.iter().map(|v| json!({"kind": v.kind, "text": v.text, "sources": v.sources})).collect::<Vec<_>>()},
+                "unplaced": self.valves_unplaced.iter().map(|v| json!({"kind": v.kind, "text": v.text, "sources": v.sources})).collect::<Vec<_>>(),
+                "valves": self.mep.equipment.iter().filter(|e| e.kind == super::fpsupervise::VALVE_KIND).take(200)
+                    .map(|e| json!({"tag": e.tag, "type": e.properties.get("VALVE_TYPE"), "level": e.level,
+                        "at": [printmep::r1((e.min[0] + e.max[0]) / 2.0), printmep::r1((e.min[1] + e.max[1]) / 2.0)],
+                        "position": e.sources.get("position"), "level_from": e.sources.get("level")}))
+                    .collect::<Vec<_>>()},
             "rules": {"symbols": rules().symbols.source, "bars": rules().bars.source, "heights": rules().heights.source, "pages": rules().pages.source},
         })
     }

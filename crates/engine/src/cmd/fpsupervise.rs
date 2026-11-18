@@ -102,6 +102,8 @@ pub(crate) struct Rules {
     pub max_callout_chars: usize,
     pub max_switch_label_chars: usize,
     pub same_valve_ft: f64,
+    pub snap_ft: f64,
+    pub beside_ft: f64,
     pub valve_box_in: f64,
     pub default_bottom_ft: f64,
     pub heights_source: String,
@@ -571,6 +573,17 @@ fn most(pages: &BTreeMap<String, Vec<&Callout>>) -> Vec<Callout> {
     best.into_iter().cloned().collect()
 }
 
+/// The point of segment `a`-`b` nearest `p`.
+fn on_segment(p: P, a: P, b: P) -> P {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = dx * dx + dy * dy;
+    if !(l2.is_finite() && l2 > 0.0) {
+        return a;
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
+    [a[0] + t * dx, a[1] + t * dy]
+}
+
 /// The order of the levels named, lowest first: the spec's elevations, else their numbers.
 fn level_rank(levels: &[(String, f64)], name: &str) -> f64 {
     if let Some((_, e)) = levels.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
@@ -623,12 +636,37 @@ pub(crate) fn into_equipment(valves: &[Valve], mep: &mut Mep, levels: &[(String,
             v.level_basis = r.level_source.clone();
         }
     }
+    // A callout's lettering stands beside its valve (often outside the plan, on a leader): the
+    // valve is on the sprinkler pipe of its floor nearest the callout, within the rules' reach.
+    let snap = r.snap_ft * upf;
+    for v in done.iter_mut() {
+        let Some(at) = v.at else { continue };
+        let best = mep
+            .runs
+            .iter()
+            .filter(|x| x.system == super::printfp::SYSTEM && x.level == v.level)
+            .flat_map(|x| {
+                x.points.windows(2).filter_map(|w| match w {
+                    [a, b] => Some(on_segment(at, *a, *b)),
+                    _ => None,
+                })
+            })
+            .filter(|q| q.iter().all(|c| c.is_finite()))
+            .map(|q| (q, dist(q, at)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((q, d)) = best
+            && d <= snap
+        {
+            v.at = Some(q);
+            v.position_basis = format!("on the sprinkler pipe nearest its callout ({:.0} ft off), {}", d / upf, v.position_basis);
+        }
+    }
     let placed: Vec<(String, P)> = done.iter().filter_map(|v| v.at.map(|p| (v.level.clone(), p))).collect();
     let mut beside: BTreeMap<String, usize> = BTreeMap::new();
     for v in done.iter_mut().filter(|v| v.at.is_none() && !v.level.is_empty()) {
         let k = beside.entry(v.level.clone()).or_insert(0);
         *k += 1;
-        let step = 1.5 * upf * *k as f64;
+        let step = r.beside_ft * upf * *k as f64;
         let on_level = placed.iter().find(|(l, _)| *l == v.level).map(|(_, p)| *p);
         let other = placed.first().map(|(_, p)| *p);
         if let Some(p) = on_level {
@@ -1219,6 +1257,59 @@ mod tests {
         let again = supervise(&mut sp, &inputs, &[]);
         assert_eq!(again.new.len(), done.new.len());
         assert_eq!(sp.mep.equipment.iter().filter(|e| mine(e)).count(), done.new.len());
+    }
+
+    /// A floor plan's callout lettered outside the building on a leader: the valve is on the floor's
+    /// sprinkler pipe nearest it (inside the plan, where the build can place it), and the riser's
+    /// other valves stand beside it; a callout with no pipe in reach keeps its own place.
+    #[test]
+    fn a_plan_callouts_valve_is_on_the_pipe_nearest_it_and_the_risers_valves_beside_it() {
+        let mut mep = Mep::default();
+        mep.runs.push(cadaddy_walk3d::MepRun {
+            system: super::super::printfp::SYSTEM.into(),
+            level: "Level 2".into(),
+            points: vec![[0.0, 0.0], [1200.0, 0.0]],
+            size_in: [2.0, 0.0],
+            bottoms_ft: vec![9.0],
+            objects: Vec::new(),
+            id: String::new(),
+            encased: false,
+            size_source: String::new(),
+            height_source: String::new(),
+            reviewed: false,
+            edited_by: String::new(),
+            top_ft: None,
+            source_sheet: "FP-102".into(),
+            slope_in_per_ft: 0.0,
+            made: cadaddy_walk3d::Made::Drawn,
+            basis: String::new(),
+            corrections: Vec::new(),
+            storey_points: Default::default(),
+        });
+        let to = |p: P| [p[0] * 12.0, p[1] * 12.0];
+        // 8 ft above the main (in sheet inches), and one 60 ft off any pipe.
+        let mut calls = callouts(&[t("FLOOR CONTROL ASSEMBLY", 10.0, 8.0, 0.1)], "FP-102", Some(("Level 2", &to)));
+        calls.extend(callouts(&[t("ZONE CONTROL VALVE", 10.0, 60.0, 0.1)], "FP-103", Some(("Level 2", &to))));
+        calls.extend(callouts(&riser_page(), "FP-3", None).into_iter().filter(|c| c.kind == "butterfly"));
+        let valves = merge(&calls, 12.0);
+        assert_eq!(valves.len(), 3, "{valves:?}");
+        let left = into_equipment(&valves, &mut mep, &[], 12.0);
+        assert!(left.is_empty());
+        let at = |k: &str| {
+            mep.equipment
+                .iter()
+                .filter(|e| e.properties.get("CALLOUT").is_some_and(|c| c.contains(k)))
+                .map(|e| ((e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0, e.sources.get("position").cloned().unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        let fca = at("ASSEMBLY");
+        assert!(fca.first().is_some_and(|(_, y, why)| y.abs() < 1e-6 && why.starts_with("on the sprinkler pipe")), "{fca:?}");
+        let far = at("ZONE");
+        assert!(far.first().is_some_and(|(_, y, why)| *y > 700.0 && why.starts_with("at its callout")), "{far:?}");
+        // The butterfly (no floor, no place) on the lowest floor, beside the riser's valve on it.
+        let bf = mep.equipment.iter().find(|e| e.properties.get("VALVE_TYPE").is_some_and(|k| k == "butterfly")).expect("butterfly");
+        assert_eq!(bf.level, "Level 2");
+        assert!(((bf.min[1] + bf.max[1]) / 2.0).abs() < 1e-6, "{bf:?}");
     }
 
     #[test]
