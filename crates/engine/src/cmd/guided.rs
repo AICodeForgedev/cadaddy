@@ -29950,6 +29950,75 @@ fn plan_scale(texts: &[cadaddy_mepfix::sheet_facts::TextItem]) -> Option<String>
 /// gets its generated sheet, registered to the slab level.
 /// Site loads listed at most in the site work's report.
 const MAX_SITE_RFIS: usize = 20;
+/// Civil sheets read for their site lines and services, at most.
+const MAX_CIVIL_SHEETS_READ: usize = 24;
+
+/// Each site plan laid by its site whose building outline is stale, asked: what the sheet's
+/// outline says against the building's walls and the civil sheets' site lines, and the placement
+/// kept (the site's). Returns each item's line.
+fn stale_outline_rfis(sp: &mut cadaddy_walk3d::BuildingSpec, slab: &str, stale: &[(String, super::sitework::Fit)], upf: f64) -> Vec<String> {
+    let mut out = Vec::new();
+    for (sheet, fit) in stale.iter().take(MAX_SITE_RFIS) {
+        let Some(c) = fit.site.as_ref() else { continue };
+        let off = c.outline_off_in.unwrap_or(0.0);
+        // Where the outline strays most from the footprint's edge.
+        let fp = super::ugplan::slab_box(sp, slab);
+        let edge_d = |p: [f64; 2]| fp.map_or(0.0, |b| super::sitework::dist(p, super::ugplan::nearest_edge(b, p).0));
+        let worst = fit.outline.iter().copied().max_by(|a, b| edge_d(*a).total_cmp(&edge_d(*b)));
+        let ob = super::sitework::bbox_of(&fit.outline);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in sheet.to_ascii_uppercase().bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let id = format!("RFI-SO{:08x}", h as u32);
+        let refs = c.refs.join(", ");
+        let shift = c
+            .outline_reg
+            .as_ref()
+            .map(|o| {
+                fit.sheet_outline.iter().map(|p| super::sitework::dist(o.to_project(*p), fit.reg.to_project(*p))).fold(0.0, f64::max) / upf * 12.0
+            })
+            .unwrap_or(0.0);
+        let issue = format!(
+            "{sheet} prints a building outline up to {off:.0} in off the building's walls, while the site lines it shares with {refs} ({} lines, {:.0} ft) agree with them within {:.1} in: its outline is an older footprint than the building's.",
+            c.features, c.matched_ft, c.residual_in
+        );
+        let assumed = format!(
+            "The site work on {sheet} is placed by its site lines (as {refs} lay it); its outline is not used. Laid by the outline alone ({}), it would stand up to {shift:.0} in away.",
+            c.outline_method
+        );
+        let mut rfi = cadaddy_walk3d::Rfi::new(
+            cadaddy_walk3d::RfiKind::Conflict,
+            slab,
+            worst.unwrap_or([0.0, 0.0]),
+            format!("site plan {sheet}: building outline"),
+            issue,
+            assumed,
+        );
+        rfi.id = id.clone();
+        rfi.topic = "site: building outline".into();
+        rfi.extent = Some([[ob[0], ob[1]], [ob[2], ob[3]]]).filter(|e| e.iter().flatten().all(|v| v.is_finite()));
+        rfi.sheets = std::iter::once(sheet.clone()).chain(c.refs.iter().cloned()).chain(std::iter::once(fit.reg.reference.clone())).collect();
+        rfi.sides = vec![
+            cadaddy_walk3d::RfiSide { document: sheet.clone(), says: format!("its building outline, up to {off:.0} in off the building's walls") },
+            cadaddy_walk3d::RfiSide { document: refs.clone(), says: format!("the site lines {sheet} shares, within {:.1} in", c.residual_in) },
+            cadaddy_walk3d::RfiSide { document: fit.reg.reference.clone(), says: "the building's walls".into() },
+        ];
+        rfi.proposed = Some(format!("Reissue {sheet} on the current building footprint; the site work stays where its site lines put it"));
+        let line = format!(
+            "{id}: {sheet} outline {off:.0} in off the walls, site lines within {:.1} in of {refs}; outline alone up to {shift:.0} in away",
+            c.residual_in
+        );
+        let room = sp.rfis.len() < cadaddy_walk3d::rfi::MAX_RFIS;
+        match sp.rfis.iter_mut().find(|r| r.id == id) {
+            Some(old) => *old = rfi,
+            None if room => sp.rfis.push(rfi),
+            None => continue,
+        }
+        out.push(line);
+    }
+    out
+}
 
 /// The trades' plans of the site built (Q6358): each site plan an electrical or MEP set issues (or,
 /// when the set has none, a site sheet carrying a trade's content), laid onto the slab level by
@@ -30061,10 +30130,63 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             d.model.remove(h);
         }
     }
+    // The civil sheets, each read once and laid on the slab level by the building it draws: their
+    // site lines (mains, property lines, curbs) lay the trades' site plans (Q6785), and their
+    // services are built below (Q6597).
+    let texts_in = |page: &cadaddy_doc::Drawing, area: [f64; 4]| -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
+        cadaddy_mepfix::sheet_facts::texts_with_tags(page)
+            .into_iter()
+            .filter(|t| {
+                t.at.x >= area[0].min(area[2]) && t.at.x <= area[0].max(area[2]) && t.at.y >= area[1].min(area[3]) && t.at.y <= area[1].max(area[3])
+            })
+            .collect()
+    };
+    type CivilRead = (sitework::SiteRead, Vec<cadaddy_mepfix::sheet_facts::TextItem>, sitework::Fit);
+    let mut civil_read: BTreeMap<usize, CivilRead> = BTreeMap::new();
+    let mut civil_lines: Vec<String> = Vec::new();
+    let mut site_refs: Vec<super::sitereg::SiteRef> = Vec::new();
+    {
+        let d = s.doc()?;
+        let mut civil_seen: BTreeSet<String> = BTreeSet::new();
+        for (i, r) in job.sheet_regions.iter().enumerate() {
+            if r.not_built != "site/civil" || picked.contains(&i) || !civil_seen.insert(r.number.to_ascii_uppercase()) {
+                continue;
+            }
+            if civil_read.len() >= MAX_CIVIL_SHEETS_READ {
+                break;
+            }
+            let Some(sh) = refs.get(i) else { continue };
+            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
+            let area = r.area.unwrap_or(r.rect);
+            let texts = texts_in(&page, area);
+            // Read whole only when a trade's site plan may be laid by it, or it labels services.
+            let services = super::civilsvc::is_utility_plan(&texts);
+            if picked.is_empty() && services == 0 {
+                civil_lines.push(format!("{}: {services} service label(s)", r.number));
+                continue;
+            }
+            let sheet_real = job
+                .sheet_scales
+                .iter()
+                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
+                .is_some_and(|x| x.scale > 1.0);
+            let read = sitework::read(&r.number, &page, area, &lum_types, upf);
+            let fit = sitework::register(&read, &sp, &slab, sheet_real);
+            // A building outline drawn in pieces (no closed line its size): by its linework.
+            let fit = if fit.fitted() { fit } else { super::civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
+            if site_refs.len() < super::sitereg::rules().max_ref_sheets.max(1)
+                && let Some(x) = super::sitereg::site_ref(&read, &fit, &sp, &slab)
+            {
+                site_refs.push(x);
+            }
+            civil_read.insert(i, (read, texts, fit));
+        }
+    }
     let mut seq = sitework::Seq::default();
     let mut all = sitework::Built::default();
     let mut lines: Vec<String> = Vec::new();
     let mut unfitted: Vec<String> = Vec::new();
+    let mut stale_outlines: Vec<(String, sitework::Fit)> = Vec::new();
     {
         let d = s.doc()?;
         for i in picked.iter().take(rules.max_sheets.max(1)) {
@@ -30072,10 +30194,13 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
             let area = r.area.unwrap_or(r.rect);
             let imported = job.sheet_scales.iter().find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number));
-            let (read, fit) = sitework::read_laid(&r.number, &page, area, &lum_types, &sp, &slab, imported);
+            let (read, fit) = sitework::read_laid(&r.number, &page, area, &lum_types, &sp, &slab, imported, &site_refs);
             let built = sitework::plan(&sp, &read, &fit, &slab, &mut seq);
             if !fit.fitted() {
                 unfitted.push(format!("{}: {}", r.number, fit.why));
+            }
+            if fit.site.as_ref().is_some_and(|c| c.stale) {
+                stale_outlines.push((r.number.clone(), fit.clone()));
             }
             let ug_ft: f64 = built
                 .runs
@@ -30172,6 +30297,10 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     // The site loads the panel schedules name that no site plan carries: the breakers' review
     // item for each row asks where it is (its feed runs underground once it is located).
     let asked: Vec<String> = loads.iter().take(MAX_SITE_RFIS).map(|l| format!("{}-{} {}", l.panel, l.number, l.description)).collect();
+    // A site plan whose building outline is an older footprint than the building's (its site
+    // lines agree with the civil sheets, its outline doesn't with the walls): asked, the site's
+    // placement kept (Q6785).
+    let stale_asked = stale_outline_rfis(&mut sp, &slab, &stale_outlines, upf);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     // Built: the luminaires, then the concrete and the gear and runs, moved as the build moved
     // the slab level to stack it; each element marked as site work. Only this step's own
@@ -30232,53 +30361,23 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     // draws; the services carried to the wall, joined to the building's entries and split at the
     // point of connection. The sheet labelling the most first: a line two sheets draw is built once.
     let mut civil_runs: Vec<cadaddy_walk3d::MepRun> = Vec::new();
-    let mut civil_lines: Vec<String> = Vec::new();
     let mut civil_findings: Vec<String> = Vec::new();
     let mut civil_feet: BTreeMap<String, f64> = BTreeMap::new();
     {
         use super::civilsvc;
-        let d = s.doc()?;
-        let texts_in = |page: &cadaddy_doc::Drawing, area: [f64; 4]| -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
-            cadaddy_mepfix::sheet_facts::texts_with_tags(page)
-                .into_iter()
-                .filter(|t| {
-                    t.at.x >= area[0].min(area[2])
-                        && t.at.x <= area[0].max(area[2])
-                        && t.at.y >= area[1].min(area[3])
-                        && t.at.y <= area[1].max(area[3])
-                })
-                .collect()
-        };
         let mut candidates: Vec<(usize, usize)> = Vec::new();
-        let mut civil_seen: BTreeSet<String> = BTreeSet::new();
-        for (i, r) in job.sheet_regions.iter().enumerate() {
-            if r.not_built != "site/civil" || picked.contains(&i) || !civil_seen.insert(r.number.to_ascii_uppercase()) {
-                continue;
-            }
-            let Some(sh) = refs.get(i) else { continue };
-            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
-            let n = civilsvc::is_utility_plan(&texts_in(&page, r.area.unwrap_or(r.rect)));
+        for (i, (_, texts, _)) in &civil_read {
+            let Some(r) = job.sheet_regions.get(*i) else { continue };
+            let n = civilsvc::is_utility_plan(texts);
             if n > 0 {
-                candidates.push((n, i));
+                candidates.push((n, *i));
             }
             civil_lines.push(format!("{}: {n} service label(s)", r.number));
         }
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         for (_, i) in candidates.into_iter().take(civilsvc::rules().max_sheets.max(1)) {
-            let (Some(r), Some(sh)) = (job.sheet_regions.get(i), refs.get(i)) else { continue };
-            let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
-            let area = r.area.unwrap_or(r.rect);
-            let sheet_real = job
-                .sheet_scales
-                .iter()
-                .find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number))
-                .is_some_and(|x| x.scale > 1.0);
-            let read = sitework::read(&r.number, &page, area, &lum_types, upf);
-            let texts = texts_in(&page, area);
-            let fit = sitework::register(&read, &sp, &slab, sheet_real);
-            // A building outline drawn in pieces (no closed line its size): by its linework.
-            let fit = if fit.fitted() { fit } else { civilsvc::register_by_linework(&read, &texts, &sp, &slab, sheet_real).unwrap_or(fit) };
-            let built = civilsvc::runs(&sp, &read, &texts, &fit, &slab);
+            let (Some(r), Some((read, texts, fit))) = (job.sheet_regions.get(i), civil_read.get(&i)) else { continue };
+            let built = civilsvc::runs(&sp, read, texts, fit, &slab);
             civil_lines.push(format!("{}: laid on {slab} by {} ({}); {} run(s)", r.number, fit.method, fit.why, built.runs.len()));
             // A line an earlier sheet built (the same service on two sheets) once.
             let earlier = civil_runs.len();
@@ -30344,6 +30443,18 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
     if !asked.is_empty() {
         progress_line(&format!("  site work: site loads no site plan carries (the breakers' review asks where each is): {}", asked.join("; ")));
     }
+    if !stale_asked.is_empty() {
+        progress_line(&format!("  site work: site plans laid by their site, their building outlines stale (asked): {}", stale_asked.join("; ")));
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} site plan(s) print an older building outline", stale_asked.len()),
+            &stale_asked.join("; "),
+            2,
+            vec!["review.list {}".into()],
+            None,
+            false,
+        );
+    }
     for l in &civil_lines {
         progress_line(&format!("  site services: {l}"));
     }
@@ -30373,6 +30484,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
         "stub_ups": all.runs.iter().filter(|r| r.top_ft.is_some()).count(),
         "circuits": all.circuits,
         "site_loads_asked": asked,
+        "stale_outlines": stale_asked,
         "site_loads_proposed": load_lines,
         "buried_circuits": sized,
         "findings": all.findings,
