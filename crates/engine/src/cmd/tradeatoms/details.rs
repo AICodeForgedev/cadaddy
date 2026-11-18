@@ -870,6 +870,7 @@ mod tests {
             units: InWallIndex::default(),
             ceilings: Vec::new(),
             over: Default::default(),
+            focus: None,
         }
     }
 

@@ -60,6 +60,7 @@ mod bearings;
 mod ceilboard;
 pub(crate) mod details;
 mod docs;
+mod finishfollow;
 mod firestopfollow;
 mod floors;
 pub(crate) mod headers;
@@ -75,6 +76,7 @@ mod walls;
 
 pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
 pub(crate) use docs::Fact;
+pub(crate) use finishfollow::{after_command as finishes_after_command, follow as finishes_follow};
 pub(crate) use firestopfollow::{
     Look as FirestopLook, after_command as firestops_after_command, after_step as firestops_after_step, follow_changed as firestops_follow_changed,
     seen_after_command as firestops_seen_after_command, steps_reset as firestops_steps_reset,
@@ -803,9 +805,15 @@ pub(crate) fn ceiling_under_framing_in(sp: &BuildingSpec, room: &cadaddy_walk3d:
 /// frame the openings layout gives them), and the shear walls' report (null: none laid).
 /// `only`: the trades (none: all).
 fn lay(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&BTreeSet<String>>) -> (Batch, Value) {
+    lay_focused(d, sp, rules, only, None)
+}
+
+/// [`lay`], of the focus's walls, rooms and ceilings only (none: all).
+fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&BTreeSet<String>>, focus: Option<Focus>) -> (Batch, Value) {
     let want = |t: &str| only.is_none_or(|o| o.contains(t));
     let mut batch = Batch::default();
-    let ctx = Ctx::new(d, sp, want("framing"));
+    let mut ctx = Ctx::new(d, sp, want("framing"));
+    ctx.focus = focus;
     if want("framing") || want("drywall") || want("insulation") || want("masonry") || want("cladding") || want("finishes") {
         walls::lay_out(d, sp, rules, &ctx, &mut batch, &want);
     }
@@ -959,15 +967,67 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
     let started = web_time::Instant::now();
     let rules = Rules::of(d, sp);
     let (batch, _) = lay(d, sp, &rules, None);
-    let mine: Vec<usize> =
-        (0..batch.pieces.len()).filter(|i| batch.pieces.get(*i).and_then(|p| p.host).is_some_and(|h| walls.contains_key(&h))).collect();
     let hosts: HashMap<String, Handle> = walls.keys().map(|h| (h.hex(), *h)).collect();
-    // The pieces on those walls now.
+    let r = replace_on(d, &batch, &hosts, None, true);
+    // A kept piece is the new type's now.
+    for (h, i) in &r.kept {
+        let Some(p) = batch.pieces.get(*i) else { continue };
+        let _ = d.modify_entity(*h, |e| {
+            let mut ps = props::read(&e.common.xdata);
+            for key in ["wall_type", "fire_rating"] {
+                match p.extra.iter().find(|(k, ..)| *k == key) {
+                    Some((_, v, src)) => {
+                        ps.set(key, Prop::new(v.clone(), src.clone()));
+                    }
+                    None => {
+                        ps.remove(key);
+                    }
+                }
+            }
+            e.common.xdata = props::write(&e.common.xdata, &ps).into();
+        });
+    }
+    let laid: usize = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
+    let types: BTreeSet<&str> = walls.values().map(String::as_str).collect();
+    json!({
+        "walls": walls.len(),
+        "types": types,
+        "removed": r.gone,
+        "laid": laid,
+        "keptHandEdited": r.kept.len(),
+        "handEditedRemoved": r.hand_gone,
+        "byTrade": r.emitted.by_trade,
+        "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
+    })
+}
+
+/// What [`replace_on`] did.
+struct Replaced {
+    /// Pieces removed (laid by a layout, or edited by hand with no like piece in the new one).
+    gone: usize,
+    /// Hand-edited pieces kept, and the new piece each stands for (left out).
+    kept: Vec<(Handle, usize)>,
+    hand_gone: usize,
+    emitted: Emitted,
+}
+
+/// The pieces on `hosts` (of `trade`, or any) replaced by the new layout's on them in `batch`: a
+/// piece edited or placed by hand stays where the new layout has the same piece (same trade,
+/// kind, item and face: its nearest one is left out for it), else it goes; the new pieces go in,
+/// linked among themselves as laid out, and the index follows.
+fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, trade: Option<&str>, reindex: bool) -> Replaced {
+    let host_set: std::collections::HashSet<Handle> = hosts.values().copied().collect();
+    let mine: Vec<usize> = (0..batch.pieces.len())
+        .filter(|i| batch.pieces.get(*i).is_some_and(|p| p.host.is_some_and(|h| host_set.contains(&h)) && trade.is_none_or(|t| p.trade == t)))
+        .collect();
     let mut gone: Vec<Handle> = Vec::new();
     let mut kept: Vec<(Handle, usize)> = Vec::new();
     let mut left_out: BTreeSet<usize> = BTreeSet::new();
     let mut hand_gone = 0usize;
     for e in d.model.iter().filter(|e| is_trade_piece(e)).take(MAX_ELEMENTS) {
+        if trade.is_some_and(|t| trade_of(e).as_deref() != Some(t)) {
+            continue;
+        }
         let ps = props::read(&e.common.xdata);
         let Some(host) = ps.get("host").and_then(|p| hosts.get(p.text().trim()).copied()) else { continue };
         if !super::overrides::hand_edited(e) {
@@ -1005,25 +1065,6 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
     for h in &gone {
         d.model.remove(*h);
     }
-    // A kept piece is the new type's now.
-    for (h, i) in &kept {
-        let Some(p) = batch.pieces.get(*i) else { continue };
-        let _ = d.modify_entity(*h, |e| {
-            let mut ps = props::read(&e.common.xdata);
-            for key in ["wall_type", "fire_rating"] {
-                match p.extra.iter().find(|(k, ..)| *k == key) {
-                    Some((_, v, src)) => {
-                        ps.set(key, Prop::new(v.clone(), src.clone()));
-                    }
-                    None => {
-                        ps.remove(key);
-                    }
-                }
-            }
-            e.common.xdata = props::write(&e.common.xdata, &ps).into();
-        });
-    }
-    // The new type's pieces, linked among themselves as laid out.
     let take: Vec<usize> = mine.into_iter().filter(|i| !left_out.contains(i)).collect();
     let at: HashMap<usize, usize> = take.iter().enumerate().map(|(n, i)| (*i, n)).collect();
     let mut sub = Batch::default();
@@ -1034,17 +1075,36 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
         sub.pieces.push(p);
     }
     let emitted = emit(d, &sub);
-    super::mepatoms::reindex(d);
-    let laid: usize = emitted.by_trade.values().flat_map(|m| m.values()).sum();
-    let types: BTreeSet<&str> = walls.values().map(String::as_str).collect();
+    if reindex {
+        super::mepatoms::reindex(d);
+    }
+    Replaced { gone: gone.len(), kept, hand_gone, emitted }
+}
+
+/// Lay the finishes of the focus's walls, rooms and ceilings again (Q6816): their flooring,
+/// base, wall and ceiling paint, tiles and grid from the walls, doors and ceilings as they are
+/// now; the ones laid before on them replaced ([`replace_on`]). `reindex`: the count index built
+/// again (outside a command; after one, its own pass updates the index by what changed). What it
+/// did.
+pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus, reindex: bool) -> Value {
+    let started = web_time::Instant::now();
+    let hosts: HashMap<String, Handle> = focus.hosts().into_iter().map(|h| (h.hex(), h)).collect();
+    if hosts.is_empty() {
+        return json!({"removed": 0, "laid": 0});
+    }
+    let rules = Rules::of(d, sp);
+    let only: BTreeSet<String> = ["finishes".to_string()].into_iter().collect();
+    let (walls, rooms, ceilings) = (focus.walls.len(), focus.rooms.len(), focus.ceilings.len());
+    let (batch, _) = lay_focused(d, sp, &rules, Some(&only), Some(focus));
+    let r = replace_on(d, &batch, &hosts, Some("finishes"), reindex);
+    let laid: usize = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
     json!({
-        "walls": walls.len(),
-        "types": types,
-        "removed": gone.len(),
+        "walls": walls,
+        "rooms": rooms,
+        "ceilings": ceilings,
+        "removed": r.gone,
         "laid": laid,
-        "keptHandEdited": kept.len(),
-        "handEditedRemoved": hand_gone,
-        "byTrade": emitted.by_trade,
+        "keptHandEdited": r.kept.len(),
         "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })
 }
@@ -1102,6 +1162,7 @@ pub(crate) fn framing_members(d: &Drawing, sp: &BuildingSpec) -> Vec<Member> {
         units: InWallIndex::default(),
         ceilings: Vec::new(),
         over: Default::default(),
+        focus: None,
     };
     let mut batch = Batch::default();
     floors::lay_out(d, sp, &rules, &ctx, &mut batch, &|t: &str| t == "framing");
@@ -1151,6 +1212,24 @@ pub(crate) struct Ctx {
     /// The floors' and roof's framing members ([`framing_members`]), laid out once when a layout
     /// first asks: the walls stop under them (Q6768), the ceilings hang from them (Q6776).
     over: std::sync::OnceLock<walls::heads::Over>,
+    /// The walls, rooms and ceilings a layout lays out (Q6816: what an edit changed); none:
+    /// every one.
+    pub focus: Option<Focus>,
+}
+
+/// The elements a layout lays out when it follows an edit (Q6816): the walls whose faces, the
+/// rooms whose floors and the ceilings whose undersides are finished again.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Focus {
+    pub walls: std::collections::HashSet<Handle>,
+    pub rooms: std::collections::HashSet<Handle>,
+    pub ceilings: std::collections::HashSet<Handle>,
+}
+
+impl Focus {
+    fn hosts(&self) -> std::collections::HashSet<Handle> {
+        self.walls.iter().chain(&self.rooms).chain(&self.ceilings).copied().collect()
+    }
 }
 
 /// A built ceiling's or soffit's underside: its level, its plan outline(s) and its height
@@ -1431,13 +1510,24 @@ impl Ctx {
         }
         let in_wall = InWallIndex::new(in_wall, upf);
         let units = InWallIndex::new(units, upf);
-        Ctx { upf, rooms, devices, in_wall, units, ceilings, over: Default::default() }
+        Ctx { upf, rooms, devices, in_wall, units, ceilings, over: Default::default(), focus: None }
     }
 
     /// The floors' and roof's framing members (joists, trusses, rims) as this build lays them
     /// out, indexed in plan: laid out the first time a layout asks, then kept.
     fn over(&self, d: &Drawing, sp: &BuildingSpec) -> &walls::heads::Over {
         self.over.get_or_init(|| walls::heads::Over::new(framing_members(d, sp), self.upf))
+    }
+
+    /// Whether a layout lays out this wall (room, ceiling): every one, or the focus's.
+    pub(crate) fn lays_wall(&self, h: Handle) -> bool {
+        self.focus.as_ref().is_none_or(|f| f.walls.contains(&h))
+    }
+    pub(crate) fn lays_room(&self, h: Handle) -> bool {
+        self.focus.as_ref().is_none_or(|f| f.rooms.contains(&h))
+    }
+    pub(crate) fn lays_ceiling(&self, h: Handle) -> bool {
+        self.focus.as_ref().is_none_or(|f| f.ceilings.contains(&h))
     }
 
     /// The room of a level a plan point is in.

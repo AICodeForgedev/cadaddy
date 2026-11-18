@@ -113,6 +113,7 @@ mod rasterout;
 pub(crate) mod refrigsize;
 pub mod rfi;
 mod roofitems;
+pub(crate) mod roomfit;
 pub mod schedequip;
 pub mod schedules;
 pub mod scope;

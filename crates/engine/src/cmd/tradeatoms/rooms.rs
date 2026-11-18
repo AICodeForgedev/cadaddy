@@ -65,7 +65,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         .collect();
     if want("finishes") {
         let piece_sf = r.facts_of("finishes.flooring_piece_sf").filter_map(|f| f.number.map(|n| (f.clone(), n))).collect::<Vec<_>>();
-        for rm in ctx.rooms.iter().take(MAX_ROOMS) {
+        for rm in ctx.rooms.iter().take(MAX_ROOMS).filter(|rm| ctx.lays_room(rm.handle)) {
             let label = Ctx::room_label(rm);
             let area_sf = cadaddy_geom::shoelace(&rm.outline).abs() / (upf * upf);
             if area_sf < 1.0 {
@@ -307,6 +307,10 @@ fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, want: &dyn Fn(&str) -> bool, upf: f64, k: f64) {
     let mut boards: Vec<super::ceilboard::BoardCeiling> = Vec::new();
     for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("ceiling")).take(MAX_ROOMS) {
+        // Following an edit: only the ceilings it touched (Q6816).
+        if !ctx.lays_ceiling(e.handle) {
+            continue;
+        }
         let EntityKind::Mesh(m) = &e.kind else { continue };
         let level = super::super::bspec::made_level(e).unwrap_or_default();
         let polys: Vec<(Vec<Vec2>, f64)> = geo::flat_faces(m);

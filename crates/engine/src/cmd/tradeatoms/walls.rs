@@ -1451,6 +1451,10 @@ fn lay_walls(
     let mut framed_twice: BTreeMap<String, usize> = BTreeMap::new();
     let (mut turned, mut both) = (0usize, 0usize);
     for (i, w) in walls.iter().enumerate() {
+        // Following an edit: only the walls it touched (Q6816).
+        if !ctx.lays_wall(w.handle) {
+            continue;
+        }
         let Some(wt) = sp.wall_types.iter().find(|t| !w.wall_type.is_empty() && t.name.eq_ignore_ascii_case(&w.wall_type)) else {
             if w.wall_type.is_empty() {
                 untyped += 1;
@@ -3835,6 +3839,7 @@ mod tests {
             units: InWallIndex::default(),
             ceilings: Vec::new(),
             over: Default::default(),
+            focus: None,
         };
         let mut batch = Batch::default();
         let all = |_: &str| true;
@@ -3958,6 +3963,7 @@ mod tests {
             units: InWallIndex::default(),
             ceilings: Vec::new(),
             over: Default::default(),
+            focus: None,
         };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";
@@ -4330,6 +4336,7 @@ mod tests {
             units: InWallIndex::default(),
             ceilings: Vec::new(),
             over: Default::default(),
+            focus: None,
         };
         let mut batch = Batch::default();
         let only = |t: &str| t == "cladding";
@@ -4407,6 +4414,7 @@ mod tests {
                 units: InWallIndex::default(),
                 ceilings,
                 over: Default::default(),
+                focus: None,
             };
             let mut batch = Batch::default();
             let only = |t: &str| t == "finishes" || t == "drywall";
@@ -4553,6 +4561,7 @@ mod tests {
                     ceiling(3, rect(0.0, -120.0, 240.0, -2.4375), 96.0, soffit),
                 ],
                 over: Default::default(),
+                focus: None,
             };
             let mut batch = Batch::default();
             let only = |t: &str| t == "drywall";
@@ -4636,6 +4645,7 @@ mod tests {
                 units: InWallIndex::default(),
                 ceilings: Vec::new(),
                 over: Default::default(),
+                focus: None,
             };
             let mut batch = Batch::default();
             let all = |_: &str| true;
@@ -4702,6 +4712,7 @@ mod tests {
             units: InWallIndex::default(),
             ceilings: Vec::new(),
             over: Default::default(),
+            focus: None,
         };
         let all = |_: &str| true;
         lay_wall(
@@ -4754,6 +4765,7 @@ mod tests {
             units: InWallIndex::default(),
             ceilings: Vec::new(),
             over: Default::default(),
+            focus: None,
         };
         let all = |_: &str| true;
         let mut joints = Vec::new();
@@ -4851,6 +4863,7 @@ mod tests {
             units: InWallIndex::new(units, 12.0),
             ceilings: Vec::new(),
             over: Default::default(),
+            focus: None,
         };
         let mut batch = Batch::default();
         let only = |t: &str| t == "framing";

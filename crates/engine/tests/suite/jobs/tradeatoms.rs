@@ -1263,3 +1263,139 @@ fn a_wall_retyped_takes_its_new_types_layers() {
     // (the rigid boards are the new type's: the partitions have none)
     assert!(rep["levels"][0]["level"] == "1" && n(&rep["totals"]["insulation"]["board"], "count") > 0.0, "{rep}");
 }
+
+/// A room element's floor outline (plan, sheet units) by its number.
+fn room_outline(s: &Session, number: &str) -> Vec<[f64; 2]> {
+    let d = s.doc().unwrap();
+    let e = d
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("room"))
+        .find(|e| e.common.xdata.iter().any(|t| t.value == format!("number:{number}")))
+        .unwrap_or_else(|| panic!("room {number}"));
+    let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { panic!("room {number} is a mesh") };
+    m.vertices.iter().map(|v| [v.x, v.y]).collect()
+}
+
+fn span(pts: &[[f64; 2]], i: usize) -> (f64, f64) {
+    pts.iter().map(|p| p[i]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
+}
+
+/// The finishes pieces of `kind` whose room property names `number`: their properties and plan
+/// boxes.
+fn finishes_of(s: &Session, kind: &str, number: &str) -> Vec<(cadaddy_doc::props::Props, [f64; 3], [f64; 3])> {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .filter(|e| e.common.xdata.iter().any(|t| t.value == format!("part:atom:{kind}")))
+        .filter(|e| prop(e, "room").contains(number))
+        .filter_map(|e| {
+            let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { return None };
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for v in &m.vertices {
+                for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+                    lo[i] = lo[i].min(c);
+                    hi[i] = hi[i].max(c);
+                }
+            }
+            Some((cadaddy_doc::props::read(&e.common.xdata), lo, hi))
+        })
+        .collect()
+}
+
+/// The ceiling element of a room (its `room:` tag names the number): handle, plan box, underside.
+fn ceiling_of(s: &Session, number: &str) -> (cadaddy_doc::Handle, [f64; 2], [f64; 2], f64) {
+    let d = s.doc().unwrap();
+    let e = d
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("ceiling"))
+        .find(|e| e.common.xdata.iter().any(|t| t.value.starts_with("room:") && t.value.contains(number)))
+        .unwrap_or_else(|| panic!("the ceiling of room {number}"));
+    let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { panic!("a mesh ceiling") };
+    let pts: Vec<[f64; 2]> = m.vertices.iter().map(|v| [v.x, v.y]).collect();
+    let (x, y) = (span(&pts, 0), span(&pts, 1));
+    let z = m.vertices.iter().map(|v| v.z).fold(f64::INFINITY, f64::min);
+    (e.handle, [x.0, y.0], [x.1, y.1], z)
+}
+
+/// Q6816: rooms, flooring, base, paint and ceilings are derived from the walls and ceilings and
+/// follow them. Level 2's two rooms either side of a 4 7/8" partition at 20', gypsum ceilings at
+/// 9'. The partition moved 1" and thickened to 5 1/2", the first room's ceiling lowered 3/4":
+/// both room outlines lie on the partition's new faces, their flooring is the new outline, their
+/// base its perimeter, the wall paint on each face stops at the finished ceiling of the room it
+/// faces, the lowered ceiling's outline is on the new face and its paint on its underside. Undo
+/// puts it all back.
+#[test]
+fn rooms_and_finishes_follow_their_walls_and_ceilings() {
+    let mut s = building();
+    let (lo, hi) = (T, 288.0 - T);
+    let before_a = room_outline(&s, "201");
+    let before_b = room_outline(&s, "202");
+    assert!((span(&before_a, 0).1 - (2240.0 - HALF)).abs() < 0.05, "{before_a:?}");
+    assert!((span(&before_b, 0).0 - (2240.0 + HALF)).abs() < 0.05, "{before_b:?}");
+    let wall = cadaddy_doc::Handle::parse_hex(&wall_of(&s, "P1", "2")).unwrap();
+    let (ceil_a, ..) = ceiling_of(&s, "201");
+    // Moved 1" and thickened to 5 1/2" about its new centreline, the ceiling lowered 3/4".
+    s.execute("3dmove", &json!({"handles": [wall.hex()], "delta": [1.0, 0.0, 0.0]})).unwrap();
+    s.execute("3dscale", &json!({"handles": [wall.hex()], "base": [2241.0, 0.0, 0.0], "factor": 5.5 / 4.875, "axis": "x"})).unwrap();
+    s.execute("3dmove", &json!({"handles": [ceil_a.hex()], "delta": [0.0, 0.0, -0.75]})).unwrap();
+    let (face_a, face_b) = (2241.0 - 2.75, 2241.0 + 2.75);
+    let tol = 1.0 / 16.0;
+    // The room outlines on the partition's faces now.
+    let a = room_outline(&s, "201");
+    let b = room_outline(&s, "202");
+    assert!((span(&a, 0).1 - face_a).abs() < tol, "room 201 to the partition's new face {face_a}: {a:?}");
+    assert!((span(&b, 0).0 - face_b).abs() < tol, "room 202 from the partition's new face {face_b}: {b:?}");
+    assert!((span(&a, 0).0 - (2000.0 + T)).abs() < tol && (span(&a, 1).0 - lo).abs() < tol && (span(&a, 1).1 - hi).abs() < tol, "{a:?}");
+    // Flooring = the outline; base = its perimeter (no doors on level 2).
+    let (wa, wb) = (face_a - (2000.0 + T), (2480.0 - T) - face_b);
+    for (number, w) in [("201", wa), ("202", wb)] {
+        let floor = finishes_of(&s, "flooring", number);
+        assert_eq!(floor.len(), 1, "one flooring piece in {number}");
+        let area: f64 = text_of(&floor[0].0, "area_sf").parse().unwrap();
+        assert!((area - w * (hi - lo) / 144.0).abs() < 0.05, "{number} flooring {area} sf");
+        let base = finishes_of(&s, "base", number);
+        assert_eq!(base.len(), 1, "one base piece in {number}");
+        let len: f64 = text_of(&base[0].0, "length_ft").parse().unwrap();
+        assert!((len - 2.0 * (w + hi - lo) / 12.0).abs() < 0.05, "{number} base {len} ft");
+    }
+    // The partition's paint: on each new face, up to the ceiling of the room it faces.
+    let (_, c_lo, c_hi, c_z) = ceiling_of(&s, "201");
+    assert!((c_z - (228.0 - 0.75)).abs() < 1e-6, "{c_z}");
+    assert!((c_hi[0] - face_a).abs() < tol && (c_lo[0] - (2000.0 + T)).abs() < tol, "ceiling 201 outline on the new face: {c_lo:?} {c_hi:?}");
+    let paint: Vec<(cadaddy_doc::props::Props, [f64; 3], [f64; 3])> =
+        finishes_of(&s, "paint", "20").into_iter().filter(|(ps, ..)| text_of(ps, "host") == wall.hex()).collect();
+    assert_eq!(paint.len(), 4, "two coats a face: {:?}", paint.iter().map(|p| (p.1, p.2)).collect::<Vec<_>>());
+    for (ps, plo, phi) in &paint {
+        let x = (plo[0] + phi[0]) / 2.0;
+        let (face, top) = if x < 2241.0 { (face_a, 228.0 - 0.75) } else { (face_b, 228.0) };
+        assert!((x - face).abs() < 0.2, "paint on the face {face}: {plo:?} {phi:?}");
+        assert!((phi[2] - top).abs() < tol, "paint top {} at the ceiling {top} ({})", phi[2], text_of(ps, "room"));
+    }
+    // The ceiling's paint under the lowered board, the whole new outline.
+    let cpaint: Vec<_> = finishes_of(&s, "paint", "201").into_iter().filter(|(ps, ..)| text_of(ps, "face") == "ceiling").collect();
+    assert!(!cpaint.is_empty());
+    for (_, plo, phi) in &cpaint {
+        assert!(phi[2] <= 228.0 - 0.75 + 1e-6 && phi[2] > 228.0 - 1.0, "ceiling paint on the board: {plo:?} {phi:?}");
+        assert!((phi[0] - face_a).abs() < tol, "ceiling paint to the new face: {plo:?} {phi:?}");
+    }
+    // Undo: the walls, rooms and finishes as before.
+    for _ in 0..3 {
+        s.execute("undo", &json!({})).unwrap();
+    }
+    assert_eq!(room_outline(&s, "201"), before_a);
+    assert_eq!(room_outline(&s, "202"), before_b);
+    // Rebuilt with the partition 7 1/4" thick (retyped by an edit the spec keeps): the rooms are traced on
+    // the plan's lines and fitted to the wall as built, their flooring the fitted outline.
+    let r =
+        s.execute("wall.edit", &json!({"op": "resize", "handle": wall.hex(), "to": [[2240.0, T], [2240.0, 288.0 - T]], "wall_type": "X1"})).unwrap();
+    assert_eq!(r["rebuilt"], json!(true), "{r}");
+    let a = room_outline(&s, "201");
+    let b = room_outline(&s, "202");
+    assert!((span(&a, 0).1 - (2240.0 - T / 2.0)).abs() < tol, "{a:?}");
+    assert!((span(&b, 0).0 - (2240.0 + T / 2.0)).abs() < tol, "{b:?}");
+    let floor = finishes_of(&s, "flooring", "201");
+    let area: f64 = text_of(&floor[0].0, "area_sf").parse().unwrap();
+    assert!((area - (2240.0 - T / 2.0 - 2000.0 - T) * (hi - lo) / 144.0).abs() < 0.05, "{area}");
+}
