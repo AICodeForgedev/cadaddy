@@ -191,3 +191,61 @@ fn a_gang_split_by_a_move_has_its_joining_raceway_strapped() {
     let held = atoms(d, "strap").iter().filter(|st| handles(&text(&ps(st), "connects")).contains(&join.handle)).count();
     assert!(held >= 1, "the joining raceway is strapped: {}", text(&ps(join), "connects"));
 }
+
+/// A tube of a ceiling stick (over 8 ft up, not `not`) running along `axis` (0: x, 1: y), at
+/// least `min` inches long (`first`: its stick's first tube): the stick, the tube's ends.
+fn ceiling_tube(d: &Drawing, axis: usize, min: f64, not: Option<Handle>, first: bool) -> Option<(Handle, Vec3, Vec3)> {
+    atoms(d, "conduit").into_iter().filter(|e| Some(e.handle) != not).find_map(|e| {
+        centreline(e).into_iter().take(if first { 1 } else { usize::MAX }).find_map(|(a, b)| {
+            let v = b - a;
+            let along = if axis == 0 { v.x.abs() } else { v.y.abs() };
+            (a.z > 96.0 && (b.z - a.z).abs() < 0.5 && along >= min && along > 0.99 * v.len()).then_some((e.handle, a, b))
+        })
+    })
+}
+
+#[test]
+fn a_branch_laid_into_a_runs_stick_is_joined_by_a_junction_box() {
+    let mut s = two_receptacles();
+    let d = s.doc().expect("doc");
+    let (run, a, b) = ceiling_tube(d, 0, 36.0, None, false).expect("a ceiling stick along x");
+    let (branch, p, _) = ceiling_tube(d, 1, 24.0, Some(run), true).expect("another ceiling stick starting along y");
+    let run_len: f64 = text(&ps(d.model.get(run).expect("run")), "length_ft").parse().expect("length");
+    let boxes = atoms(d, "box").len();
+    // A copy of the stick along y laid so its end is in the middle of the run's stick: a branch
+    // drawn into the run with no box or fitting there.
+    let m = (a + b) * 0.5;
+    let delta = m - p;
+    let copy = s.execute("copy", &json!({"handles": [branch.hex()], "delta": [delta.x, delta.y, delta.z]})).expect("copy")["handles"][0]
+        .as_str()
+        .and_then(Handle::parse_hex)
+        .expect("the copy");
+    let c = check(&s);
+    assert_eq!(c["joinsInStick"], json!(0), "the branch is joined at a box, not inside the run's stick: {c}");
+    let d = s.doc().expect("doc");
+    let jb: Vec<&Entity> = atoms(d, "box").into_iter().filter(|e| text(&ps(e), "junction") == "3").collect();
+    assert_eq!(atoms(d, "box").len(), boxes + 1, "one junction box made");
+    let jb = jb.first().expect("a junction box joining the three");
+    let jp = ps(jb);
+    assert!(text(&jp, "item").contains("4\" square"), "{jp:?}");
+    assert!(!text(&jp, "design:join").is_empty(), "what was drawn is kept beside the correction: {jp:?}");
+    assert!(jb.common.xdata.iter().any(|t| t.value == "status:inferred"), "the box is inferred, never passing for drawn");
+    assert!((centre(jb) - m).len() <= 3.0, "the box stands where the branch met the run: {:?} vs {m:?}", centre(jb));
+    // The run is cut at the box: its stick ends there, the rest a stick of its own; the box holds
+    // a connector from each of the three.
+    let now: f64 = text(&ps(d.model.get(run).expect("run")), "length_ft").parse().expect("length");
+    assert!(now < run_len - 0.5, "the run's stick cut back to the box: {run_len} -> {now}");
+    let conns: Vec<Handle> = handles(&text(&jp, "connects"));
+    let joined: Vec<Handle> = conns
+        .iter()
+        .filter_map(|c| d.model.get(*c))
+        .filter(|c| text(&ps(c), "atom") == "connector")
+        .flat_map(|c| handles(&text(&ps(c), "connects")))
+        .filter(|h| d.model.get(*h).is_some_and(|e| text(&ps(e), "atom") == "conduit"))
+        .collect();
+    assert_eq!(joined.len(), 3, "three raceways into the box: {joined:?}");
+    assert!(joined.contains(&run) && joined.contains(&copy), "{joined:?}");
+    // The cut pieces and the branch keep their supports on them.
+    let off: Vec<f64> = strap_offsets(d).into_iter().filter(|x| *x > 0.5).collect();
+    assert!(off.is_empty(), "straps off their sticks (in): {off:?}");
+}

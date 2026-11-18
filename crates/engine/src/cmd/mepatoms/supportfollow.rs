@@ -1235,7 +1235,7 @@ fn apply(d: &mut Drawing, plan: Plan) {
                 e.kind = EntityKind::Mesh(m);
                 let kind = text(&ps, ATOM_KEY);
                 let item = text(&ps, "item");
-                let x = retag(props::write(&e.common.xdata, &ps), &kind, &item);
+                let x = retag_piece(props::write(&e.common.xdata, &ps), &kind, &item);
                 e.common.xdata = super::follow::inferred(x, h, RULE).into();
                 d.model.push(e);
                 d.handseed = d.handseed.max(h.0.saturating_add(1));
@@ -1263,7 +1263,7 @@ fn apply(d: &mut Drawing, plan: Plan) {
 }
 
 /// Build tags `x` made a piece of kind `kind` bought as `item` (a strap copied from a stick).
-fn retag(x: Vec<cadaddy_doc::RawTag>, kind: &str, item: &str) -> Vec<cadaddy_doc::RawTag> {
+pub(crate) fn retag_piece(x: Vec<cadaddy_doc::RawTag>, kind: &str, item: &str) -> Vec<cadaddy_doc::RawTag> {
     x.into_iter()
         .map(|mut t| {
             if t.code == 1000 && t.value.starts_with("part:atom:") {
@@ -1322,14 +1322,103 @@ fn plan_ways(d: &Drawing, net: &Net, ways: &[Vec<Handle>], hand: &HashSet<Handle
 
 /// Every raceway of `d` whose supports fail the check, laid again (a model laid out before the
 /// supports followed their sticks).
-pub(crate) fn relay_all(d: &mut Drawing) -> Relaid {
+pub(crate) fn relay_all(d: &mut Drawing) -> (Relaid, super::joinfix::Joined) {
     let net = Net::of(d);
+    let found = inside_all(&net, None);
+    let (joined, _) = super::joinfix::fix(d, &found, net.upf);
+    let net = if joined.any() { Net::of(d) } else { net };
     let ways = net.raceways();
     let plan = plan_ways(d, &net, &ways, &HashSet::new(), &HashSet::new(), true);
     let done = plan.done.clone();
     apply(d, plan);
     d.embedded.insert(MARK_FILE.into(), std::sync::Arc::new(b"1".to_vec()));
-    done
+    (done, joined)
+}
+
+/// The raceway ends of `net` (of the raceways holding `only`, else all) inside another raceway's
+/// stick, the hosts found among every stick of `net`.
+fn inside_all(net: &Net, only: Option<&HashSet<Handle>>) -> Vec<super::joinfix::Inside> {
+    let all = net.raceways();
+    let mut index = SegIndex::new(net.upf * 4.0);
+    for (wi, w) in all.iter().enumerate() {
+        for h in w {
+            if let Some(p) = net.pieces.get(h) {
+                for (a, b) in &p.segs {
+                    index.add(*a, *b, (wi, *h));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (wi, w) in all.iter().enumerate() {
+        if only.is_some_and(|o| !w.iter().any(|h| o.contains(h))) {
+            continue;
+        }
+        let walk = Walk::of(net, w);
+        for (e, sh) in walk.loose_ends(net) {
+            if let Some(host) = inside_other(net, &index, e, wi) {
+                out.push(super::joinfix::Inside { stick: sh, at: e, host });
+            }
+        }
+    }
+    out
+}
+
+/// The loose ends of the raceways holding `seeds` (read around them) inside a stick of another
+/// raceway anywhere in `d`.
+fn inside_around(d: &Drawing, seeds: &[Handle], upf: f64) -> Vec<super::joinfix::Inside> {
+    let net = Net::around(d, seeds, upf);
+    let mut seen: HashSet<Handle> = HashSet::new();
+    let mut ends: Vec<(Vec3, Handle, HashSet<Handle>)> = Vec::new();
+    for h in seeds {
+        if seen.contains(h) || net.kind(*h) != "conduit" {
+            continue;
+        }
+        let w = net.raceway_of(*h, &mut seen);
+        let walk = Walk::of(&net, &w);
+        let mine: HashSet<Handle> = w.iter().copied().collect();
+        for (e, sh) in walk.loose_ends(&net) {
+            ends.push((e, sh, mine.clone()));
+        }
+    }
+    if ends.is_empty() {
+        return Vec::new();
+    }
+    // The model's sticks whose bodies reach an end: one look at every stick.
+    let grow = upf / 12.0;
+    let mut out = Vec::new();
+    for e in d.model.iter().take(MAX_PIECES) {
+        let Some(m) = mesh_of(e) else { continue };
+        if super::super::bimlook::made_tag(e, "part") != Some("atom:conduit") {
+            continue;
+        }
+        let (mut lo, mut hi) = (
+            Vec3 { x: f64::INFINITY, y: f64::INFINITY, z: f64::INFINITY },
+            Vec3 { x: f64::NEG_INFINITY, y: f64::NEG_INFINITY, z: f64::NEG_INFINITY },
+        );
+        for v in &m.vertices {
+            lo = Vec3 { x: lo.x.min(v.x), y: lo.y.min(v.y), z: lo.z.min(v.z) };
+            hi = Vec3 { x: hi.x.max(v.x), y: hi.y.max(v.y), z: hi.z.max(v.z) };
+        }
+        for (p, sh, mine) in &ends {
+            let inb =
+                p.x >= lo.x - grow && p.x <= hi.x + grow && p.y >= lo.y - grow && p.y <= hi.y + grow && p.z >= lo.z - grow && p.z <= hi.z + grow;
+            if !inb || mine.contains(&e.handle) {
+                continue;
+            }
+            let Some(host) = piece_of(e) else { continue };
+            let quarter = upf / 48.0;
+            let hit = host.segs.iter().any(|(a, b)| {
+                let (dd, t) = to_segment(*p, *a, *b);
+                let len = (*b - *a).len();
+                dd <= host.r + quarter && t * len > host.r * 2.0 + quarter && (1.0 - t) * len > host.r * 2.0 + quarter
+            });
+            if hit && !out.iter().any(|x: &super::joinfix::Inside| x.stick == *sh && (x.at - *p).len() < 1e-6) {
+                out.push(super::joinfix::Inside { stick: *sh, at: *p, host: e.handle });
+            }
+        }
+    }
+    out
 }
 
 /// Where a drawing records that its supports follow their sticks (its whole model was looked at
@@ -1396,6 +1485,25 @@ pub(crate) fn after_command(s: &mut crate::Session, before: &Drawing, hand: &Has
         return;
     }
     let upf = super::follow::upf_of(&d);
+    // First the joins: a raceway end the command left inside another's stick (module doc of
+    // [`super::joinfix`]); the sticks that changed join the seeds.
+    let found = if first {
+        let net = Net::of(&d);
+        inside_all(&net, None)
+    } else {
+        inside_around(&d, &seeds, upf)
+    };
+    let mut joined = super::joinfix::Joined::default();
+    let d = if found.is_empty() {
+        d
+    } else {
+        let Ok(dm) = s.doc_mut() else { return };
+        let (j, changed) = super::joinfix::fix(dm, &found, upf);
+        joined = j;
+        seeds.extend(changed);
+        let Ok(st) = s.state() else { return };
+        st.doc.clone()
+    };
     let seeded: HashSet<Handle> = seeds.iter().copied().collect();
     let plan = if first {
         // A model laid out before the supports followed: every raceway looked at once.
@@ -1433,7 +1541,7 @@ pub(crate) fn after_command(s: &mut crate::Session, before: &Drawing, hand: &Has
     }
     plan.done.erased += gone;
     let done = plan.done.clone();
-    if !done.any() && !first {
+    if !done.any() && !first && !joined.any() {
         return;
     }
     let Ok(dm) = s.doc_mut() else { return };
@@ -1445,6 +1553,14 @@ pub(crate) fn after_command(s: &mut crate::Session, before: &Drawing, hand: &Has
         s.echo(format!(
             "{} raceway(s)' supports laid again on their sticks: {} moved, {} added, {} removed",
             done.raceways, done.moved, done.added, done.erased
+        ));
+    }
+    if joined.any() {
+        s.echo(format!(
+            "{} raceway end(s) inside another's stick: {} laid back to their own fitting, {} joined by a junction box",
+            joined.ends_relaid + joined.junctions + joined.junctions_joined,
+            joined.ends_relaid,
+            joined.junctions + joined.junctions_joined
         ));
     }
 }
@@ -1508,8 +1624,8 @@ mod tests {
         if std::env::var("Q6819_RELAY").is_ok() {
             let mut d = s.doc().cloned().unwrap_or_default();
             let t = web_time::Instant::now();
-            let r = relay_all(&mut d);
-            eprintln!("relay {:.1} s: {}", t.elapsed().as_secs_f64(), r.json());
+            let (r, j) = relay_all(&mut d);
+            eprintln!("relay {:.1} s: {} joins {}", t.elapsed().as_secs_f64(), r.json(), j.json());
             let c = check(&d);
             eprintln!("after relay: {}", c.json());
             if let Ok(hs) = std::env::var("Q6819_H2") {

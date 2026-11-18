@@ -265,7 +265,7 @@ pub(crate) fn segments(m: &Mesh) -> Option<(Vec<(Vec3, Vec3)>, f64, u32)> {
     (r > 0.0 && r.is_finite()).then_some((out, r, u32::try_from(sides).unwrap_or(8)))
 }
 
-fn tubes(segs: &[(Vec3, Vec3)], r: f64, sides: u32) -> Mesh {
+pub(crate) fn tubes(segs: &[(Vec3, Vec3)], r: f64, sides: u32) -> Mesh {
     let mut m = super::super::wallgen::empty_mesh();
     for (a, b) in segs {
         tube(&mut m, *a, *b, r, sides);
@@ -273,13 +273,13 @@ fn tubes(segs: &[(Vec3, Vec3)], r: f64, sides: u32) -> Mesh {
     m
 }
 
-fn path_len(segs: &[(Vec3, Vec3)]) -> f64 {
+pub(crate) fn path_len(segs: &[(Vec3, Vec3)]) -> f64 {
     segs.iter().map(|(a, b)| (*b - *a).len()).sum()
 }
 
 /// The square leg from `p` to `q` (along x, then y, then up or down), the pieces of it longer
 /// than `eps`.
-fn square_leg(p: Vec3, q: Vec3, eps: f64) -> Vec<(Vec3, Vec3)> {
+pub(crate) fn square_leg(p: Vec3, q: Vec3, eps: f64) -> Vec<(Vec3, Vec3)> {
     let c1 = Vec3 { x: q.x, y: p.y, z: p.z };
     let c2 = Vec3 { x: q.x, y: q.y, z: p.z };
     [(p, c1), (c1, c2), (c2, q)].into_iter().filter(|(a, b)| (*b - *a).len() > eps).collect()
@@ -1050,7 +1050,7 @@ fn fittings<'a>(d: &'a Drawing, e: &Entity) -> Vec<(Handle, Props, &'a Mesh)> {
 }
 
 /// A conduit's `start` and `end` as its path now runs.
-fn restate_ends(ps: &mut Props, segs: &[(Vec3, Vec3)], _upf: f64) {
+pub(crate) fn restate_ends(ps: &mut Props, segs: &[(Vec3, Vec3)], _upf: f64) {
     if ps.get("start").is_none() {
         return;
     }

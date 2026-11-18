@@ -37,6 +37,7 @@ pub(crate) mod boxclear;
 pub(crate) mod build;
 pub(crate) mod follow;
 pub(crate) mod jboxaccess;
+pub(crate) mod joinfix;
 pub(crate) mod place;
 pub(crate) mod splices;
 pub(crate) mod supportfollow;
