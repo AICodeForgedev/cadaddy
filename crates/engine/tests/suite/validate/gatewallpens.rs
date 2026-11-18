@@ -9,6 +9,13 @@
 //! E-SWITCH-LEG problems and elements outside the building. Measured with `validate.measure`
 //! (the gate's own numbers), every device drawn on a wall is on a wall face, every switch
 //! controls the lights of its own room, and nothing is outside the building.
+//!
+//! The job builds its devices from the plan's tags and seats each in the wall it is drawn on.
+//! With that wall dropped, a device was seated in another wall, often in another room (a switch
+//! of one room on the far side of a tee, a receptacle of the room west of the partition in the
+//! room east of it), where Gate A sees a switch controlling another room's lights, or a device
+//! outside the building when the next wall is an outside one. Each built device stays in the
+//! room it is drawn in, at its drawn spot.
 
 use std::sync::Arc;
 
@@ -242,4 +249,76 @@ fn gate_a_devices_drawn_on_a_lighter_partition_beside_a_heavy_wall_stay_hosted_i
     // Nothing outside the building, and the three rooms traced.
     assert_eq!(metric(&r, "gate_a.outside_building"), 0.0, "{gate:?} {m}");
     assert_eq!(metric(&r, "rooms.found"), 3.0, "{gate:?} {m}");
+}
+
+/// The plan's devices for the job to build (tags read off the plan): spot (inches), kind, type
+/// mark, mounting height (inches) and the room it is drawn in.
+const TAGGED: [([f64; 2], &str, &str, &str, &str); 10] = [
+    ([PART.1 + 1.0, 96.0], "receptacle", "R1", "18", "902"),
+    ([PART.1 + 1.0, 240.0], "receptacle", "R1", "18", "903"),
+    ([PART.0 - 1.0, 240.0], "receptacle", "R1", "18", "901"),
+    ([HEAVY.0 - 1.0, 72.0], "receptacle", "R1", "18", "901"),
+    ([PART.1 + 1.0, 180.0], "switch", "S", "48", "902"),
+    ([PART.1 + 1.0, 262.0], "switch", "S", "48", "903"),
+    ([PART.0 - 1.0, 200.0], "switch", "S", "48", "901"),
+    ([450.0, 110.0], "luminaire", "A", "108", "902"),
+    ([450.0, 255.0], "luminaire", "A", "108", "903"),
+    ([150.0, 150.0], "luminaire", "A", "108", "901"),
+];
+
+/// The same plan with its devices as tags, built by the job's device build.
+fn build_tagged() -> Session {
+    let mut s = Session::new();
+    walls(&mut s);
+    pen(&mut s, 0.25);
+    layer(&mut s, "A-ROOM-TAG");
+    text(&mut s, [150.0, 60.0], "901");
+    text(&mut s, [450.0, 60.0], "902");
+    text(&mut s, [450.0, 240.0], "903");
+    let tags: Vec<Value> = TAGGED
+        .iter()
+        .map(|(p, k, sym, h, _)| {
+            let q = at(*p);
+            let a = [q[0] / 12.0, q[1] / 12.0];
+            json!({"id": format!("device:1:{},{}", a[0], a[1]), "kind": k, "level": "L1", "at_ft": a, "fields": {
+                "symbol": {"value": sym, "source": "plan"}, "sheet": {"value": "E-1", "source": "plan"},
+                "circuit": {"value": "A-1", "source": "plan"}, "switch_leg": {"value": "a", "source": "plan"},
+                "mount_height_in": {"value": h, "source": "note"}
+            }})
+        })
+        .collect();
+    let mut sp = spec();
+    sp["tags"] = json!(tags);
+    s.execute("bspec.set", &json!({"spec": sp, "replace": true})).unwrap();
+    s.execute("model.build", &json!({})).unwrap();
+    s
+}
+
+#[test]
+fn gate_a_job_built_devices_stay_in_the_room_and_wall_they_are_drawn_on() {
+    let mut s = build_tagged();
+    let r = s.execute("validate.prescreen", &json!({"level": "L1", "all": true, "limit": 80, "rules": ["G-HOST", "E-SWITCH-LEG"]})).unwrap();
+    let fs: Vec<Value> = r["findings"].as_array().cloned().unwrap_or_default();
+    let brief: Vec<String> = fs.iter().map(|f| format!("{} {} {} at {} in {}", f["rule"], f["verdict"], f["handle"], f["at"], f["area"])).collect();
+    // Every wall device drawn on the plan: one G-HOST pass in its own room, within a foot of
+    // its drawn spot (seated in the wall it is drawn 1" in front of).
+    for (p, kind, _, _, room) in TAGGED.iter().filter(|t| t.1 != "luminaire") {
+        let q = [(at(*p)[0] - OX) / 12.0, (at(*p)[1] - OY) / 12.0];
+        let here = fs.iter().filter(|f| f["rule"] == "G-HOST" && f["verdict"] == "pass").find(|f| {
+            let a = f["at"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
+            a.len() == 2 && (a[0] - q[0]).hypot(a[1] - q[1]) <= 1.0 && f["area"] == format!("L1/{room}")
+        });
+        assert!(here.is_some(), "the {kind} drawn at {q:?} ft in {room}: none on a wall there in its room: {brief:#?}");
+    }
+    // The gate's own numbers on the job-built model.
+    let m = s.execute("validate.measure", &json!({"commit": "made-up", "rooms": ["901", "902", "903"]})).unwrap();
+    let g = |k: &str| m["metrics"][k].as_f64().unwrap_or(f64::NAN);
+    let gate = [
+        ("gate_a.host_pass_pct", g("gate_a.host_pass_pct")),
+        ("gate_a.outside_building", g("gate_a.outside_building")),
+        ("building.E-SWITCH-LEG.pass", g("building.E-SWITCH-LEG.pass")),
+        ("building.E-SWITCH-LEG.problems", g("building.E-SWITCH-LEG.problems")),
+    ];
+    eprintln!("GATE-JOB {gate:?}");
+    assert_eq!(gate.map(|x| x.1), [100.0, 0.0, 3.0, 0.0], "{gate:?} {brief:#?}");
 }
