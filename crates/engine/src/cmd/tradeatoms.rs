@@ -55,6 +55,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{Result, Session};
 
+mod assemblies;
 mod bearings;
 mod ceilboard;
 pub(crate) mod details;
@@ -790,6 +791,11 @@ fn lay(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&BTreeSet
     }
     if want("finishes") || want("drywall") || want("specialties") || want("framing") {
         rooms::lay_out(d, sp, rules, &ctx, &mut batch, &want);
+    }
+    // The floor/ceiling and roof/ceiling assemblies' own layers over the ceilings (Q6779), after
+    // the framing they hang from and the ceilings' boards.
+    if want("framing") || want("drywall") || want("insulation") {
+        assemblies::lay_out(d, sp, rules, &ctx, &mut batch, &want);
     }
     if want("openings") || want("firestopping") {
         openings::lay_out(d, sp, rules, &ctx, &mut batch, &want);

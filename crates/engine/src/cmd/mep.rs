@@ -2018,6 +2018,37 @@ fn with_elevation(x: Vec<RawTag>, m: &Mesh, floor: f64, upf: f64, vertical: bool
     cadaddy_doc::props::write(&x, &ps)
 }
 
+/// A drainage pipe's invert on its built segment (Q6761): `invert` the inside bottom of the bore
+/// at its upstream end, `invert_end` at its downstream end where that is lower, feet above its
+/// level's floor, where its height came from. A run's bottom is its bore's bottom, so a printed
+/// invert (`IE`, `INV`) is the run's bottom as printed and the pipe's centreline is the invert
+/// plus half the bore, never the invert itself. A pressure pipe has no invert.
+fn with_invert(x: Vec<RawTag>, r: &MepRun) -> Vec<RawTag> {
+    let drainage =
+        r.slope_in_per_ft > 0.0 || super::ugplan::is_drainage(&r.system) || r.system.rsplit('-').next().is_some_and(super::ugplan::is_drainage);
+    let (Some(first), Some(last)) = (r.bottoms_ft.first().copied(), r.bottoms_ft.last().copied()) else { return x };
+    if !drainage || r.top_ft.is_some() || !first.is_finite() || !last.is_finite() {
+        return x;
+    }
+    use super::propfill::WithNote;
+    let src = super::propfill::source_said(&r.height_source, &r.source_sheet);
+    let ft = |v: f64| (v * 100.0).round() / 100.0;
+    let mut ps = cadaddy_doc::props::read(&x);
+    ps.set(
+        "invert",
+        cadaddy_doc::props::Prop::new(ft(first), src.clone())
+            .with_unit("ft")
+            .with_note("inside bottom of the bore at its upstream end; its centreline the invert plus half its bore"),
+    );
+    if ft(last) < ft(first) {
+        ps.set(
+            "invert_end",
+            cadaddy_doc::props::Prop::new(ft(last), src).with_unit("ft").with_note("inside bottom of the bore at its downstream end"),
+        );
+    }
+    cadaddy_doc::props::write(&x, &ps)
+}
+
 fn pieces(run: &MepRun, base_z: f64, upf: f64, skip: &[Vec2]) -> (Vec<Piece>, PieceCounts) {
     let h = depth_in(run.size_in) / 12.0 * upf;
     let pts: Vec<Vec2> = run.points.iter().take(MAX_SEGS).map(|p| Vec2::new(p[0], p[1])).collect();
@@ -3248,6 +3279,7 @@ pub(crate) fn build_with(d: &mut Drawing, sp: &BuildingSpec, atoms: bool) -> Val
                 r,
             );
             let x = with_elevation(x, &seg_mesh, s.base_z, upf, false, Some(r));
+            let x = if matches!(sy.kind, MepKind::Pipe) { with_invert(x, r) } else { x };
             if let Ok(h) =
                 d.add(&Space::Model, Common { layer: layer.as_str().into(), xdata: x.into(), ..Common::default() }, EntityKind::Mesh(seg_mesh))
             {
@@ -3993,6 +4025,59 @@ mod outline_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6761: an 8 in sewer whose plans print `IE -5.00` at both ends is built with its bore's
+    /// inside bottom at the invert: each built segment carries `invert` -5.00 (the printed value)
+    /// and its centreline sits half its bore above it (-4.67 ft), never at the invert. A sloped
+    /// one carries its downstream invert too. A pressure pipe has none. Before: no invert on the
+    /// pieces, so nothing said which height of the pipe the printed invert was.
+    #[test]
+    fn a_sewers_printed_invert_is_its_bores_bottom_and_its_centreline_half_a_bore_above() {
+        let mut sp = BuildingSpec {
+            units_per_foot: 12.0,
+            levels: serde_json::from_value(json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0}])).unwrap(),
+            ..Default::default()
+        };
+        sp.mep.systems = serde_json::from_value(json!([
+            {"name": "P-UG-SAN", "layer": "P-UG-SAN", "kind": "pipe", "size_in": [4, 0], "bottom_ft": -2.0},
+            {"name": "CW", "layer": "P-CW", "kind": "pipe", "size_in": [1, 0], "bottom_ft": 9.0}
+        ]))
+        .unwrap();
+        let run = |system: &str, y: f64, bottoms: &[f64], slope: f64| -> MepRun {
+            serde_json::from_value(json!({"system": system, "level": "Level 1", "points": [[0, y], [240, y], [480, y]], "size_in": [8, 0],
+                "bottoms_ft": bottoms, "height_source": "drawn: invert \"IE -5.00\" (C-1)", "slope_in_per_ft": slope}))
+            .unwrap()
+        };
+        sp.mep.runs =
+            vec![run("P-UG-SAN", 0.0, &[-5.0, -5.0], 0.0), run("P-UG-SAN", 600.0, &[-5.0, -5.25], 0.125), run("CW", 1200.0, &[9.0, 9.0], 0.0)];
+        let mut d = Drawing::default();
+        build(&mut d, &sp);
+        let segs: Vec<(Vec<RawTag>, f64, f64)> = d
+            .model
+            .iter()
+            .filter(|e| e.common.xdata.iter().any(|t| t.value == "part:segment"))
+            .filter_map(|e| match &e.kind {
+                EntityKind::Mesh(m) => super::super::mepatoms::build::z_range(m).map(|(z0, z1)| (e.common.xdata.to_vec(), z0, z1)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(segs.len(), 3, "one segment object per run");
+        let num = |x: &[RawTag], k: &str| cadaddy_doc::props::read(x).get(k).and_then(|p| p.value.as_f64());
+        // Ordered by height: the sloped sewer's lowest piece first.
+        let mut segs = segs;
+        segs.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (sloped, flat, water) = (&segs[0], &segs[1], &segs[2]);
+        assert_eq!(num(&flat.0, "invert"), Some(-5.0), "the printed invert");
+        assert_eq!(num(&flat.0, "invert_end"), None, "a flat run: one invert");
+        let centre_ft = (flat.1 + flat.2) / 2.0 / 12.0;
+        assert!((centre_ft - (-5.0 + 4.0 / 12.0)).abs() < 1e-6, "centreline = invert + half the 8 in bore: {centre_ft}");
+        assert!((flat.1 / 12.0 - -5.0).abs() < 1e-6, "the bore's bottom at the invert: {}", flat.1 / 12.0);
+        assert_eq!(num(&sloped.0, "invert"), Some(-5.0));
+        assert_eq!(num(&sloped.0, "invert_end"), Some(-5.25));
+        assert_eq!(num(&water.0, "invert"), None, "a pressure pipe has no invert");
+        let src = cadaddy_doc::props::read(&flat.0).get("invert").map(|p| p.source.clone());
+        assert!(src.is_some_and(|s| !matches!(s.kind, cadaddy_doc::props::SourceKind::Default)), "where the printed invert came from");
+    }
 
     /// Q6410: a round pipe or duct segment draws its two rims and its sides, not the fan of
     /// triangles its flat end caps are made of.
