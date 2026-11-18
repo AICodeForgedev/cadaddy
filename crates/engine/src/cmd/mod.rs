@@ -114,6 +114,7 @@ pub mod rfi;
 mod roofitems;
 pub mod schedequip;
 pub mod schedules;
+pub mod windowtypes;
 pub mod scope;
 mod setbylayer;
 pub(crate) mod sheetreg;
