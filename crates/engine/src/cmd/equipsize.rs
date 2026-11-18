@@ -70,7 +70,7 @@ const SAME_IN: f64 = 0.25;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new(CMD, "Equipment Sizes from Submittals", run)
-            .params("{paths?: [path] (submittal PDFs or folders; default: the job's submittals), dry_run?: bool} → {files_read, sent_back, unread, units, sized: {submittal, schedule, drawn, rule, other} (before and after), resized: [{tag, was, now, source, curb_in?}], confirmed, curbs, elements_updated}: each piece of equipment takes the height, width and depth its approved submittal gives (a substitution's too), and a roof unit its curb's height; the schedule's or the plan's size is kept beside it as the design value (M-EQUIP-SUBMITTAL-SIZE); built elements are resized in place")
+            .params("{paths?: [path] (submittal PDFs or folders; default: the job's submittals), dry_run?: bool} → {files_read, sent_back, unread, units, sized: {submittal, schedule, drawn, rule, other} (before and after), resized: [{tag, was, now, source, curb_in?}], confirmed, curbs, connections, line_sets, elements_updated}: each piece of equipment takes the height, width and depth its approved submittal gives (a substitution's too), and a roof unit its curb's height; the schedule's or the plan's size is kept beside it as the design value (M-EQUIP-SUBMITTAL-SIZE); built elements are resized in place. A split system takes its refrigerant connections' sizes from the same submittal (`connections`) and its line sets are laid again at them (`line_sets`, M-REFRIG-LINESET; model.build rebuilds their pipes)")
     ]
 }
 
@@ -918,6 +918,8 @@ pub(crate) struct Submitted {
     pub curb: Option<Curb>,
     /// `submittal <file> p.<n> (<stamp>)`.
     pub source: String,
+    /// Its refrigerant connections' sizes (Q6751) and where they came from, when its pages give them.
+    pub conn: Option<(super::refrigsize::Conn, String)>,
 }
 
 /// Whether a stamp sends the submittal back.
@@ -989,6 +991,9 @@ pub(crate) fn from_text(text: &str, file: &str, units: &[Unit], vocab: &Vocab) -
     // Per unit: (score, volume, size, page, curb of its pages).
     let mut cands: BTreeMap<&str, Vec<(i64, f64, [f64; 3], u32)>> = BTreeMap::new();
     let mut curbs: BTreeMap<&str, (u32, Curb)> = BTreeMap::new();
+    // Per unit and line set line: (inherited page, page number, size), the best page's.
+    let words = super::refrigsize::Words::load();
+    let mut conns: BTreeMap<&str, [Option<(bool, u32, f64)>; 2]> = BTreeMap::new();
     let mut prev: BTreeSet<&str> = BTreeSet::new();
     for (n, page) in pages {
         let squeezed: String = page.to_ascii_uppercase().chars().filter(|c| !c.is_whitespace()).collect();
@@ -1015,13 +1020,26 @@ pub(crate) fn from_text(text: &str, file: &str, units: &[Unit], vocab: &Vocab) -
             prev.clear();
             continue;
         }
-        if tags.is_empty() {
+        let inherited = tags.is_empty();
+        if inherited {
             tags = prev.clone();
         } else {
             prev = tags.clone();
         }
         if tags.is_empty() {
             continue;
+        }
+        // Its refrigerant connections: a page naming the unit over one it follows.
+        let c = super::refrigsize::connections_in(page, &words);
+        for t in tags.iter().filter(|_| c.any()) {
+            let best = conns.entry(*t).or_default();
+            for (slot, v) in best.iter_mut().zip([c.liquid_in, c.suction_in]) {
+                if let Some(v) = v
+                    && slot.is_none_or(|(inh, _, _)| inh && !inherited)
+                {
+                    *slot = Some((inherited, n, v));
+                }
+            }
         }
         let sets = dims_in(page, vocab);
         let curb = curb_in(page, vocab);
@@ -1043,14 +1061,24 @@ pub(crate) fn from_text(text: &str, file: &str, units: &[Unit], vocab: &Vocab) -
         let Some(best) = list.iter().max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(b.3.cmp(&a.3))) else { continue };
         out.insert(
             t.to_string(),
-            Submitted { size_in: Some(best.2), curb: curbs.get(t).map(|c| c.1), source: format!("submittal {file} p.{}{stamp}", best.3) },
+            Submitted { size_in: Some(best.2), curb: curbs.get(t).map(|c| c.1), source: format!("submittal {file} p.{}{stamp}", best.3), conn: None },
         );
     }
     // A unit whose submittal gives its curb and no size: the curb.
     for (t, (n, c)) in curbs {
         if !cands.contains_key(t) {
-            out.insert(t.to_string(), Submitted { size_in: None, curb: Some(c), source: format!("submittal {file} p.{n}{stamp}") });
+            out.insert(t.to_string(), Submitted { size_in: None, curb: Some(c), source: format!("submittal {file} p.{n}{stamp}"), conn: None });
         }
+    }
+    // Its refrigerant connections, with the pages they are on.
+    for (t, [liquid, suction]) in conns {
+        let mut pages: Vec<u32> = [liquid, suction].iter().flatten().map(|(_, n, _)| *n).collect();
+        pages.dedup();
+        let at = pages.iter().map(|n| format!("p.{n}")).collect::<Vec<_>>().join(", ");
+        let c = super::refrigsize::Conn { liquid_in: liquid.map(|x| x.2), suction_in: suction.map(|x| x.2) };
+        let from = format!("submittal {file} {at}{stamp}");
+        let unit = out.entry(t.to_string()).or_insert_with(|| Submitted { size_in: None, curb: None, source: from.clone(), conn: None });
+        unit.conn = Some((c, from));
     }
     out
 }
@@ -1206,6 +1234,9 @@ pub(crate) fn read(files: &[String], units: &[Unit], vocab: &Vocab) -> Reading {
                     r.got.insert(t, s);
                 }
                 Some(have) => {
+                    if have.conn.is_none() {
+                        have.conn.clone_from(&s.conn);
+                    }
                     if have.size_in.is_none() && s.size_in.is_some() {
                         have.size_in = s.size_in;
                         have.source = s.source;
@@ -1278,6 +1309,8 @@ pub(crate) struct Applied {
     pub changed: Vec<usize>,
     /// Sizes not taken: far off the box's (another product's on a page naming the tag), with why.
     pub refused: Vec<Resized>,
+    /// Units that took their refrigerant connections' sizes from their submittal (Q6751).
+    pub connections: usize,
 }
 
 /// Each unit an approved submittal sizes takes that size: its centre stays (a box drawn against
@@ -1302,6 +1335,10 @@ pub(crate) fn apply(eq: &mut [MepEquipment], got: &BTreeMap<String, Submitted>, 
         }
         let Some(sub) = canon(&e.tag).and_then(|t| got.get(&t)) else { continue };
         let Some([h, w, dp]) = sub.size_in else {
+            // Only its refrigerant connections (Q6751): nothing to resize.
+            if sub.curb.is_none() {
+                continue;
+            }
             // Only its curb: the unit stays as it is, on that curb.
             out.changed.push(k);
             placed.insert((e.level.to_ascii_lowercase(), e.tag.trim().to_ascii_uppercase()), (e.min, e.max, sub.curb, sub.source.clone()));
@@ -1465,7 +1502,11 @@ pub(crate) fn size_spec(sp: &mut BuildingSpec, submittals: &[String]) -> Option<
     let files = pdfs_under(submittals);
     let reading = read(&files, &units, &vocab);
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
-    let applied = apply(&mut sp.mep.equipment, &reading.got, upf);
+    let mut applied = apply(&mut sp.mep.equipment, &reading.got, upf);
+    // The refrigerant connections' sizes the line sets are laid at (Q6751).
+    let conns: BTreeMap<String, (super::refrigsize::Conn, String)> =
+        reading.got.iter().filter_map(|(t, s)| s.conn.clone().map(|c| (t.clone(), c))).collect();
+    applied.connections = super::refrigsize::apply(&mut sp.mep.equipment, &conns);
     Some((applied, reading))
 }
 
@@ -1488,7 +1529,7 @@ fn listed(a: &Applied) -> Vec<Value> {
 pub(crate) fn report(a: &Applied, r: &Reading, before: &BTreeMap<&'static str, usize>, after: &BTreeMap<&'static str, usize>) -> Value {
     json!({
         "files_read": r.read.len(), "sent_back": r.sent_back, "unread": r.unread.iter().take(MAX_LISTED).collect::<Vec<_>>(),
-        "units": r.got.len(), "resized": listed(a), "resized_count": a.resized.len(), "confirmed": a.confirmed, "curbs": a.curbs,
+        "units": r.got.len(), "resized": listed(a), "resized_count": a.resized.len(), "confirmed": a.confirmed, "curbs": a.curbs, "connections": a.connections,
         "refused": a.refused.iter().take(MAX_LISTED).map(|x| json!({"tag": x.tag, "was": x.was, "now": x.now, "why": x.source})).collect::<Vec<_>>(),
         "sized_before": before, "sized_after": after,
     })
@@ -1623,8 +1664,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let after = basis_counts(&sp.mep.equipment);
     let mut out = report(&applied, &reading, &before, &after);
+    // The line sets laid again at the connection sizes the units now give (Q6751).
+    let line_sets = if applied.connections > 0 { super::schedequip::relay_line_sets(&mut sp) } else { 0 };
+    out["line_sets"] = json!(line_sets);
     out["dry_run"] = json!(dry_run);
-    if dry_run || applied.changed.is_empty() {
+    if line_sets > 0 && !dry_run {
+        out["line_sets_note"] = json!("the spec's line sets are laid again at the units' connection sizes; model.build rebuilds their pipes");
+    }
+    if dry_run || (applied.changed.is_empty() && line_sets == 0) {
         out["elements_updated"] = json!(0);
         return Ok(out);
     }
