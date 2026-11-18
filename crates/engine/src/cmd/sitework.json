@@ -60,11 +60,19 @@
   "pole_clear_ft": 10.0,
   "pole_clear_source": "trade practice: a luminaire whose schedule row names no mounting, drawn standing clear of the building in the lot, is an area light on a pole; one drawn within this distance of the building is on its wall (alternative: a pole beside the wall; the schedule or a pole detail governs)",
   "heads": [
-    {"heads": 2, "words": ["TWIN", "DOUBLE HEAD", "DUAL HEAD", "2 HEAD", "(2) HEAD", "TWO HEAD", "BACK TO BACK", "BACK-TO-BACK", "2@180", "D180"]},
-    {"heads": 3, "words": ["TRIPLE HEAD", "3 HEAD", "(3) HEAD", "THREE HEAD", "3@120"]},
-    {"heads": 4, "words": ["QUAD", "4 HEAD", "(4) HEAD", "FOUR HEAD", "4@90"]}
+    {"heads": 1, "words": ["SINGLE", "ONE HEAD", "1 HEAD", "(1) HEAD"]},
+    {"heads": 2, "words": ["TWIN", "DOUBLE HEAD", "DUAL HEAD", "2 HEAD", "(2) HEAD", "TWO HEAD", "BACK TO BACK", "BACK-TO-BACK", "BACK-BACK", "2@180", "D180"], "spread_deg": 180.0},
+    {"heads": 3, "words": ["TRIPLE HEAD", "3 HEAD", "(3) HEAD", "THREE HEAD", "3@120"], "spread_deg": 120.0},
+    {"heads": 4, "words": ["QUAD", "4 HEAD", "(4) HEAD", "FOUR HEAD", "4@90"], "spread_deg": 90.0}
   ],
-  "heads_source": "the heads one pole carries: the schedule row's (twin, back to back, quad), else the heads its symbol draws (one, two, four same-size heads round the pole), else the type tags printed at that one symbol; one pole for them all",
+  "heads_source": "the heads one pole carries: its pole light's arrangement in the luminaire table (2@180, back to back, 2 @ 90 degrees, single), else the schedule row's (twin, back to back, quad), else the heads its symbol draws (one, two, four same-size heads round the pole), else the type tags printed at that one symbol; one pole for them all",
+  "angle_heads": 2,
+  "arrangement_source": "a lighting calculation's or site lighting schedule's arrangement: N@D is N heads on one pole D degrees apart (2@180 back to back, 2 @ 90 degrees at a corner); an angle with no count (a label like SA@90) is two heads that far apart; SINGLE one head",
+  "same_pole_ft": 20.0,
+  "same_pole_source": "drafting convention: the electrical site plan and the photometric plan draw one site, each its own layout of it (a few feet apart, more where one was drawn on an older base); a pole light the photometric plan labels within 20 ft of a pole the site plan draws (poles in a lot stand 60 to 120 ft apart) is that pole, the nearest pairs first and each once: its label the pole's type, arrangement and height, its place and circuit the site plan's; a photometric pole no site plan draws is built where the photometric plan puts it",
+  "aim_source": "trade practice: an area light's lone head faces the lot, away from the building; a pole's other heads are set round it at its arrangement's angle from that one (the photometric plan's aiming and the submittal govern)",
+  "mounting_source": "the luminaire table's mounting height is the heads' height above finished grade at the pole; the pole is that less its base's height above grade (a document's pole and base heights govern, else the base rule's)",
+  "grade_unread": "no finished grade read on the site sheets: the base stands on the floor of the slab level as if grade were there (unsure; the grading plan governs)",
   "head_arm_ft": 1.5,
   "head_arm_source": "trade practice: a pole's heads on 1 to 2 ft arms round its top (the submittal governs)",
   "max_heads": 4,
