@@ -11039,6 +11039,51 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     if let Some(sh) = shells.as_ref() {
         stack_storeys(s, job, sh, &loop_corners)?;
     }
+    // Each fuel-burning appliance's vent and combustion-air intake (Q6813): what the plans draw
+    // joined to it and ended at its termination, what they don't built as the field runs it
+    // (inferred, with its basis); an appliance left unvented is a finding. After the shells are
+    // in the spec: a vent ends at the nearest outside face of its storey's shell.
+    if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
+        let vented = super::appvent::vent_appliances(&mut sp);
+        let n = |k: &str| vented.get(k).and_then(Value::as_u64).unwrap_or(0);
+        if n("appliances") > 0 || n("mechanical_plan_vents_at_no_appliance") > 0 {
+            s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+        }
+        progress_line(&format!("  appliance vents and combustion air: {vented}"));
+        if n("vents_inferred") + n("intakes_inferred") > 0 {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!(
+                    "Appliance venting inferred: {} vent(s) and {} combustion-air intake(s) no plan draws ({} ft), {} termination(s)",
+                    n("vents_inferred"),
+                    n("intakes_inferred"),
+                    vented.get("inferred_ft").and_then(Value::as_f64).unwrap_or(0.0).round(),
+                    n("terminations")
+                ),
+                "Each fuel-burning appliance's flue and, for a direct-vent one, its intake are built from its connection to the nearest outside wall (a condensing appliance's, sloped back to it) or up through the roof (an atmospheric one's); each is marked inferred with its basis, never reported as drawn",
+                1,
+                vec!["Check each inferred vent, intake and termination against the mechanical plans, the appliance's installation instructions and the clearances to openings".into()],
+                None,
+                false,
+            );
+        }
+        let unvented: Vec<String> = vented
+            .get("unvented")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        if !unvented.is_empty() {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!("{} fuel-burning appliance(s) left unvented", unvented.len()),
+                &unvented.join("; "),
+                2,
+                vec!["Route each one's vent on the mechanical plans, or confirm it is a vent-free appliance".into()],
+                None,
+                false,
+            );
+        }
+    }
     // How every wall is built: the partition legend's types, the walls the plans' tags type.
     if job.sheet_regions.iter().any(|r| r.kind == "legend")
         && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")

@@ -1,0 +1,43 @@
+{
+  "about": "Fuel-burning appliance venting (Q6813, fix-appliance-vent-not-built): a gas water heater's, boiler's, furnace's or unit heater's flue (vent) and combustion-air (intake) piping are their own systems, joined to the appliance's flue and intake connections and ended at a termination; where no plan draws them they are built as the field runs them, marked inferred with their basis.",
+  "vent": {"system": "FLUE", "name": "Appliance Vent", "layer": "P-FLUE", "color_index": 8},
+  "air": {"system": "CA", "name": "Combustion Air", "layer": "P-CA", "color_index": 9},
+  "mechanical_plan_vent_systems": ["V"],
+  "mechanical_plan_basis": "drafting convention: a vent a mechanical plan draws is an appliance's flue (the plumbing plans draw the sanitary vents), so it is read as the appliance vent system, never as plumbing vent or domestic water",
+  "fuel_systems": ["G"],
+  "fuel_words": ["GAS", "NATURAL GAS", "PROPANE", "LP", "LPG", "FUEL OIL", "OIL FIRED", "OIL-FIRED", "GAS FIRED", "GAS-FIRED"],
+  "appliance_kinds": ["water_heater", "boiler", "furnace", "unit_heater"],
+  "appliance_words": ["WATER HEATER", "BOILER", "FURNACE", "UNIT HEATER", "HEATER"],
+  "unvented_words": ["UNVENTED", "VENT FREE", "VENT-FREE", "VENTLESS"],
+  "direct_vent_words": ["DIRECT VENT", "DIRECT-VENT", "CONCENTRIC", "SEALED COMBUSTION", "TWO PIPE", "TWO-PIPE", "2-PIPE", "COMBUSTION AIR", "INTAKE"],
+  "concentric_words": ["CONCENTRIC"],
+  "condensing_words": ["CONDENSING", "HIGH EFFICIENCY", "HIGH-EFFICIENCY", "PVC", "CPVC", "POLYPROPYLENE"],
+  "condensing_efficiency_pct": 90.0,
+  "efficiency_words": ["EFF", "EFFICIENCY", "AFUE", "THERMAL EFFICIENCY"],
+  "size_material_words": ["PVC", "CPVC", "VENT", "FLUE", "POLYPROPYLENE", "SS", "STAINLESS"],
+  "condensing": {
+    "material": "PVC",
+    "size_in": 3.0,
+    "slope_in_per_ft": 0.25,
+    "basis": "manufacturers' installation instructions and IFGC 503.4.1.1: a condensing (category IV) appliance is vented in the plastic pipe its maker lists, through the nearest outside wall, its vent sloped 1/4 in per ft back to the appliance so its condensate drains to it; 3 in is the usual size up to 200 MBH where no schedule or label sizes it (company default)"
+  },
+  "atmospheric": {
+    "material": "TYPE B VENT",
+    "size_in": 4.0,
+    "basis": "IFGC 503.6 and 503.5.4: a category I (atmospheric) gas appliance's vent is listed type B vent run up through the roof, never through a side wall; 4 in where no schedule or label sizes it (company default)"
+  },
+  "connect_reach_in": 24.0,
+  "connect_basis": "trade practice: a vent or intake run a plan draws ending at (within 2 ft of) an appliance is that appliance's, joined to its flue or intake connection on its top",
+  "rise_ft": 1.0,
+  "rise_basis": "trade practice: the vent and intake rise from the connections on the appliance's top and turn level 1 ft above it (company default), clear of its service space, under the ceiling",
+  "wall_reach_ft": 40.0,
+  "wall_basis": "manufacturers' installation instructions: a direct-vent or condensing appliance is vented straight to the nearest outside wall within its listed vent length (40 ft, company default), terminating in the outside wall",
+  "pipe_spacing_in": 6.0,
+  "spacing_basis": "trade practice: the intake runs beside the vent, 6 in apart (company default), to the same termination",
+  "termination_size_in": 6.0,
+  "termination_basis": "manufacturers' installation instructions: a direct-vent appliance's vent and intake end at one concentric termination kit where its schedule names one, else each at its own listed wall terminal; the termination is an object, at the outside face of the wall",
+  "roof_words": ["ROOF"],
+  "roof_clear_ft": 2.0,
+  "roof_basis": "IFGC 503.6.4: a gas vent goes up through the roof and ends above it (2 ft, company default for a low-slope roof)",
+  "reclass_rule": "IFGC 503 and IPC 901.2: an appliance's flue is never part of the sanitary drainage vent system; a vent run that ends at a fuel-burning appliance is its appliance vent"
+}

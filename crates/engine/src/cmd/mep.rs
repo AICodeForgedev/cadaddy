@@ -1100,6 +1100,11 @@ const PIPE_SYSTEMS: &[(&str, &str, &str, f64, f64)] = &[
     ("CHWR", "CHWR", "Chilled Water Return", 2.0, 10.0),
     ("FCU", "FCU", "Fan Coil Unit", 1.0, 10.0),
     ("CD", "CD", "Condensate", 0.75, 10.0),
+    // A fuel-burning appliance's flue and combustion-air intake (Q6813, rule data
+    // `appvent.json`): their own systems, never the sanitary vent or domestic water.
+    ("FLUE", "FLUE", "Appliance Vent", 3.0, 7.0),
+    // (Printed `C.A.`; never a bare `CA`, which a plumbing legend gives compressed air.)
+    ("C.A", "CA", "Combustion Air", 3.0, 7.0),
 ];
 
 /// The system a printed code names: ours ([`PIPE_SYSTEMS`]), else the rules data's printed
@@ -2347,7 +2352,9 @@ fn pipe_system_color(code: &str) -> i16 {
         "ST" => 150, // purple
         "CHW" => 4,  // cyan
         "CHWR" => 140,
-        _ => 7, // white
+        "FLUE" => 8, // grey
+        "CA" => 9,   // light grey
+        _ => 7,      // white
     }
 }
 
@@ -5444,6 +5451,37 @@ mod printed_plan_tests {
             q.line((0.0, y), (480.0, y), "HATCH", GREY);
         }
         assert!(q.read(PlanTitle::default()).is_empty(), "{:?}", q.read(PlanTitle::default()));
+    }
+
+    /// A gas appliance's vent and combustion-air intake as a mechanical plan labels them (Q6813):
+    /// read as runs of their own (the vent as a vent, which the mechanical plan's reading files
+    /// as the appliance's flue; the intake as combustion air), never dropped or filed as water.
+    #[test]
+    fn an_appliances_vent_and_combustion_air_intake_are_read() {
+        assert_eq!(parse_pipe_tag("3\" PVC VENT"), Some((Some(3.0), "V", None)));
+        assert_eq!(parse_pipe_tag("3\" PVC C.A. INTAKE"), Some((Some(3.0), "CA", None)));
+        assert_eq!(parse_pipe_tag("3\" COMBUSTION AIR"), Some((Some(3.0), "CA", None)));
+        assert_eq!(parse_pipe_tag("4\" FLUE"), Some((Some(4.0), "FLUE", None)));
+        assert_eq!(parse_pipe_tag("3/4\" C.A."), Some((Some(0.75), "CA", None)));
+        // A bare `CA` (a legend's compressed air) names no combustion air.
+        assert_eq!(parse_pipe_tag("1\" CA"), None);
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (240.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((60.0, 2.0), "3\" PVC VENT")
+            .line((0.0, 48.0), (240.0, 48.0), "PDF-GEOMETRY", BLACK)
+            .text((60.0, 50.0), "3\" PVC C.A. INTAKE");
+        let runs = p.read(PlanTitle::default());
+        let (vent, vent_sizes) = feet(&runs, "V");
+        let (air, air_sizes) = feet(&runs, "CA");
+        assert!((vent - 20.0).abs() < 0.5 && vent_sizes == [3.0], "{runs:?}");
+        assert!((air - 20.0).abs() < 0.5 && air_sizes == [3.0], "{runs:?}");
+        assert!(runs.iter().all(|r| !matches!(r.system.as_str(), "CW" | "HW")), "{runs:?}");
+        // On a mechanical plan the vent is the appliance's flue.
+        let (systems, kept) = super::super::appvent::mechanical_plan_runs(&[], runs);
+        assert_eq!(feet(&kept, "FLUE").1, [3.0]);
+        assert_eq!(feet(&kept, "CA").1, [3.0]);
+        assert!(systems.iter().any(|s| s.name == "FLUE") && systems.iter().any(|s| s.name == "CA"));
     }
 
     /// A dashed vent tagged once is one run as long as its dashes are drawn, not dashes too
