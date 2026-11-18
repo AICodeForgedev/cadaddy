@@ -830,6 +830,41 @@ fn receptacles_drawn_with_bars_of_any_length_are_found_by_the_librarys_form() {
     assert_eq!(off.added.iter().filter(|dv| dv.kind == "quad_receptacle").count(), 1);
 }
 
+/// Inside a registered enlarged plan's boundary on its overall plan the enlarged plan is the
+/// authority (Q6767): the devices stage moved its devices there and left the overall plan's own
+/// copies out, so the form search takes a copy it finds there for one read already, not a new
+/// device. A boundary of an enlarged plan that shows no devices, one that registered nowhere, and
+/// one on another overall plan leave the copies under them alone.
+#[test]
+fn a_copy_inside_an_enlarged_plans_boundary_on_its_overall_plan_is_read_already() {
+    let mut set = Set::new();
+    form_plan(&mut set);
+    let view = |overall: &str, registered: bool, devices: usize, boundary: [f64; 4]| {
+        json!({"on_sheet": "E-501", "target_sheet": overall, "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
+               "registered": registered, "devices": devices, "boundary": boundary})
+    };
+    set.job.links = Some(json!({"enlarged": [
+        // Round the ring on the left wall (2.16, 8.0): the enlarged plan shows its devices.
+        view("E-101", true, 2, [1.0, 6.0, 4.0, 10.0]),
+        // Round the ring on the top wall (6.0, 19.82): an enlarged plan that shows no devices.
+        view("E-101", true, 0, [5.0, 18.0, 7.0, 21.0]),
+        // Round the ring on the bottom wall (12.0, 2.19): registered onto another overall plan.
+        view("E-102", true, 2, [11.0, 1.0, 13.0, 4.0]),
+        // Round the quad on the right wall (29.84, 14.0): registered nowhere.
+        view("E-101", false, 2, [28.0, 12.0, 31.0, 16.0]),
+    ]}));
+    let found = set.search(&shipped(), None);
+    assert_eq!(found.enlarged_authority, 1, "{:#?}", found.added);
+    assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", found.added);
+    let mut at: Vec<[i64; 2]> = found.added.iter().map(|dv| [(dv.at[0] * 100.0).round() as i64, (dv.at[1] * 100.0).round() as i64]).collect();
+    at.sort_unstable();
+    assert_eq!(at, [[600, 1982], [1200, 219], [2984, 1400]], "{:#?}", found.added);
+    // With no sheet map, all four as before.
+    set.job.links = None;
+    let all = set.search(&shipped(), None);
+    assert_eq!((all.added.len(), all.enlarged_authority), (4, 0), "{:#?}", all.added);
+}
+
 /// A switch is a lighting or power plan's (Q6707): an `S` on a mechanical or plumbing plan (a
 /// supply's, a sensor's or a note's mark there) is no switch; the electrical plan's stay, and so
 /// do the other trades' devices that are no switches and a device on a sheet of no known trade.

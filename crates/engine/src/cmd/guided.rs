@@ -5714,6 +5714,36 @@ fn enlarged_fits(job: &GuidedJob) -> Vec<EnlargedFit> {
 /// Registered enlarged views the placer takes at most.
 const MAX_ENLARGED_FITS: usize = 500;
 
+/// Where an enlarged plan is the authority on its overall plan (Q6767): the boundary (overall plan
+/// units) of each registered enlarged view that shows devices, with its overall plan's sheet
+/// (normalised), as the devices stage's [`enlarged_authority`] took them (not a typical room's or
+/// one room's view: those are stamped into their rooms). Its devices were moved there and the
+/// overall plan's own copies inside it left out, so anything found there on the overall plan
+/// later is a copy read already.
+fn enlarged_authority_boundaries(job: &GuidedJob) -> Vec<(String, [f64; 4])> {
+    let Some(enlarged) = job.links.as_ref().and_then(|l| l.get("enlarged")).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let rooms = job_rooms(job);
+    let (types, vocabulary) = room_types(&rooms);
+    let rect = |v: &Value| -> Option<[f64; 4]> {
+        let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
+        <[f64; 4]>::try_from(a).ok().filter(|r| r.iter().all(|x| x.is_finite()) && r[0] <= r[2] && r[1] <= r[3])
+    };
+    enlarged
+        .iter()
+        .filter(|e| e.get("registered").and_then(Value::as_bool) == Some(true))
+        .filter(|e| e.get("devices").and_then(Value::as_u64).is_some_and(|n| n > 0))
+        .filter(|e| !room_view(e.get("title").and_then(Value::as_str).unwrap_or(""), &types, &vocabulary))
+        .filter_map(|e| {
+            let overall =
+                e.get("target_sheet").or_else(|| e.get("overall_sheet")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+            Some((cadaddy_mepfix::printlinks::norm_sheet(overall), rect(e.get("boundary")?)?))
+        })
+        .take(MAX_ENLARGED_FITS)
+        .collect()
+}
+
 /// The enlarged views of a part of a floor the sheet map gave a level (Q6700): the level whose
 /// floor plan a view registered onto, else the one it gave a view that registered nowhere (its
 /// title's, or the level its sheet's other views registered onto). Not a typical room's view (its
@@ -9748,7 +9778,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             .take(80)
             .collect();
         progress_line(&format!(
-            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived; {} typed by a luminaire schedule's mark printed by them) by kind {kinds:?}; copies of devices read already {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
+            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived; {} typed by a luminaire schedule's mark printed by them) by kind {kinds:?}; copies of devices read already {}; overall plan copies an enlarged plan shows {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
             found.entries,
             found.calibrated,
             found.sheets,
@@ -9756,6 +9786,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             found.added.len(),
             found.by_schedule_mark,
             found.read_already,
+            found.enlarged_authority,
             found.uncued,
             found.known_not_devices,
             found.other_trade,
@@ -9793,6 +9824,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             "derived": derived,
             "by_kind": kinds,
             "read_already": found.read_already,
+            "enlarged_plan_copies": found.enlarged_authority,
             "no_second_cue": found.uncued,
             "known_not_devices": found.known_not_devices,
             "questions": found.asked,
@@ -15182,6 +15214,9 @@ struct PlanSymbols {
     /// Copies of a shared-library drawing with a luminaire schedule's mark printed by them:
     /// luminaires of that type, whatever the library calls the drawing (Q6701).
     by_schedule_mark: usize,
+    /// Copies on an overall plan inside a registered enlarged plan's boundary: the enlarged plan
+    /// is the authority there, its devices counted already (Q6767).
+    enlarged_authority: usize,
     zero_rows: Vec<String>,
     asked: usize,
     calibrated: usize,
@@ -15891,6 +15926,7 @@ fn plan_symbols(
     let mut hits_by_entry: BTreeMap<usize, usize> = BTreeMap::new();
     let mut done: BTreeSet<String> = BTreeSet::new();
     let refs = job_sheet_refs(job);
+    let authority = enlarged_authority_boundaries(job);
     // Each sheet once, whole (a sheet of several views is a region per view).
     for sh in refs.iter().map(|r| super::printmep::SheetRef { view: None, ..r.clone() }) {
         let sh = &sh;
@@ -15910,6 +15946,9 @@ fn plan_symbols(
         }
         out.sheets += 1;
         let low_voltage_plan = super::doc_objects::trade_of_discipline(&discipline) == "low voltage";
+        // The enlarged plans' boundaries on this sheet, where it is their overall plan.
+        let here = cadaddy_mepfix::printlinks::norm_sheet(&number);
+        let enlarged_here: Vec<[f64; 4]> = authority.iter().filter(|(s, _)| *s == here).map(|(_, b)| *b).collect();
         let sub = super::printmep::sheet_drawing(d, sh);
         let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
         let region = job.sheet_regions.iter().find(|r| sheet_key(&r.number) == key);
@@ -15997,6 +16036,13 @@ fn plan_symbols(
                 continue;
             }
             let at = [hit.at.x, hit.at.y];
+            // Inside an enlarged plan's boundary on its overall plan the enlarged plan is the
+            // authority: its devices were moved there and the overall plan's own copies left out
+            // (the devices stage), so a copy found there is one of those, read already (Q6767).
+            if enlarged_here.iter().any(|b| at[0] >= b[0] && at[0] <= b[2] && at[1] >= b[1] && at[1] <= b[3]) {
+                out.enlarged_authority += 1;
+                continue;
+            }
             let reach = hit.size.max(1e-9);
             if read.get(&key).is_some_and(|v| v.iter().any(|p| (p[0] - at[0]).hypot(p[1] - at[1]) <= reach)) {
                 out.read_already += 1;
