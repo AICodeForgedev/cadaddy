@@ -167,6 +167,7 @@ mod unittypes;
 mod wall_assemblies;
 mod wall_layer_lines;
 mod wall_list_edits;
+mod wall_pen_neighbours;
 mod wallgen;
 mod wallheads;
 mod walllayout;
