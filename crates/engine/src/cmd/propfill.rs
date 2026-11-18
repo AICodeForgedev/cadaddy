@@ -6404,6 +6404,7 @@ mod tests {
             let tris: Vec<[Vec2; 3]> = super::super::bspec::ear_clip(&pts).iter().map(|t| [pts[t[0]], pts[t[1]], pts[t[2]]]).collect();
             let area = cadaddy_geom::shoelace(&pts).abs();
             BuiltCeiling {
+                handle: Handle(0),
                 level: Some("L1".into()),
                 bounds: Bounds2::from_points(pts.iter().copied()),
                 z: z_ft * 12.0,

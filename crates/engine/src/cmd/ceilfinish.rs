@@ -71,6 +71,15 @@ struct Sheet {
     lo: f64,
     hi: f64,
     area: f64,
+    /// Its plan extent.
+    min: [f64; 2],
+    max: [f64; 2],
+}
+
+impl Sheet {
+    fn covers(&self, p: cadaddy_geom::Vec2) -> bool {
+        p.x >= self.min[0] && p.x <= self.max[0] && p.y >= self.min[1] && p.y <= self.max[1]
+    }
 }
 
 fn sheet_of(e: &Entity) -> Option<Sheet> {
@@ -98,7 +107,7 @@ fn sheet_of(e: &Entity) -> Option<Sheet> {
         y1 = y1.max(v.y);
     }
     let area = ((x1 - x0) * (y1 - y0)).max(0.0);
-    (lo.is_finite() && hi >= lo && area.is_finite()).then_some(Sheet { host, layer, lo, hi, area })
+    (lo.is_finite() && hi >= lo && area.is_finite()).then_some(Sheet { host, layer, lo, hi, area, min: [x0, y0], max: [x1, y1] })
 }
 
 /// The usual value of `vals` (value, weight), to `step`: the group of values within a step of one
@@ -188,6 +197,17 @@ struct SetCeiling {
     was: f64,
     face: f64,
     boards_in: f64,
+    /// Its last layer's sheets: the face over a point is the one over it (a ceiling stepped
+    /// under a beam or a lower member).
+    last: Vec<Sheet>,
+}
+
+impl SetCeiling {
+    /// The finished face over plan point `p`: the underside of the last layer's sheet over it,
+    /// else the ceiling's.
+    fn face_at(&self, p: cadaddy_geom::Vec2) -> f64 {
+        self.last.iter().filter(|s| s.covers(p)).map(|s| s.lo).reduce(f64::min).unwrap_or(self.face)
+    }
 }
 
 /// The ceilings with boards laid (`only`: those) set at the underside of their last layer; `was`:
@@ -240,7 +260,9 @@ fn set_ceilings(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handl
                 moved += 1;
             }
         }
-        out.push(SetCeiling { handle: host, was: was.get(&host).copied().unwrap_or(z), face, boards_in: boards });
+        let last_layer = sheets.iter().map(|s| s.layer).max().unwrap_or(1);
+        let last: Vec<Sheet> = sheets.iter().filter(|s| s.layer == last_layer).copied().collect();
+        out.push(SetCeiling { handle: host, was: was.get(&host).copied().unwrap_or(z), face, boards_in: boards, last });
     }
     (out, moved)
 }
@@ -251,6 +273,8 @@ struct Lifted {
     device: Handle,
     dz: f64,
     ceiling: usize,
+    /// The finished face over it.
+    face: f64,
     /// Whether it moved (a device already flush is listed too: its box is seated all the same).
     moved: bool,
 }
@@ -276,7 +300,7 @@ fn lift_devices(d: &mut Drawing, sp: &BuildingSpec, set: &[SetCeiling], skip: &H
     let k = upf / 12.0;
     let index: HashMap<Handle, usize> = set.iter().enumerate().map(|(i, c)| (c.handle, i)).collect();
     let built = super::propfill::built_ceilings(d);
-    let mut todo: Vec<(Handle, f64, usize, f64)> = Vec::new();
+    let mut todo: Vec<(Handle, f64, usize, f64, f64)> = Vec::new();
     for e in d.model.iter().take(MAX_ELEMENTS) {
         if todo.len() >= MAX_DEVICES {
             break;
@@ -298,26 +322,27 @@ fn lift_devices(d: &mut Drawing, sp: &BuildingSpec, set: &[SetCeiling], skip: &H
         if on_wall(&ps) {
             continue;
         }
-        let off = (z1 - c.was).abs();
+        let face = c.face_at(p);
+        let off = (z1 - c.was).abs().min((z1 - face).abs());
         let hung = off <= AT_CEILING_IN * k + 1e-9 || (ceiling_mounted(&ps) && off <= MOUNTED_IN * k);
         if !hung {
             continue;
         }
-        let dz = c.face - z1;
+        let dz = face - z1;
         if !dz.is_finite() {
             continue;
         }
         let dz = if dz.abs() <= SLACK_IN * k { 0.0 } else { dz };
         let floor = floor_of(sp, e, upf);
-        todo.push((e.handle, dz, i, (c.face - floor) / upf * 12.0));
+        todo.push((e.handle, dz, i, face, (face - floor) / upf * 12.0));
     }
     let why = format!("its top flush with the finished ceiling over it: {RULE}");
     let mut out = Vec::new();
-    for (h, dz, i, inches) in todo {
+    for (h, dz, i, face, inches) in todo {
         if dz == 0.0 {
-            out.push(Lifted { device: h, dz, ceiling: i, moved: false });
+            out.push(Lifted { device: h, dz, ceiling: i, face, moved: false });
         } else if super::propfill::lift_ceiling_device(d, h, dz, inches, upf, &why) {
-            out.push(Lifted { device: h, dz, ceiling: i, moved: true });
+            out.push(Lifted { device: h, dz, ceiling: i, face, moved: true });
         }
     }
     out
@@ -366,9 +391,9 @@ fn seat_boxes(before: &Drawing, d: &mut Drawing, set: &[SetCeiling], lifted: &[L
             let rs = rings_of(d, bx);
             let ring_in = if rs.is_empty() { 0.0 } else { c.boards_in };
             for r in rs {
-                rings.insert(r, (c.face, c.boards_in));
+                rings.insert(r, (l.face, c.boards_in));
             }
-            c.face + ring_in * k - bz0
+            l.face + ring_in * k - bz0
         });
         if dz.abs() > SLACK_IN * k {
             moved.insert(l.device, Motion::lift(dz));
@@ -558,7 +583,7 @@ mod tests {
 
     #[test]
     fn the_face_is_the_last_layers_underside_and_the_boards_go_up_to_the_firsts_top() {
-        let s = |layer: u32, lo: f64, hi: f64| Sheet { host: Handle(1), layer, lo, hi, area: 10.0 };
+        let s = |layer: u32, lo: f64, hi: f64| Sheet { host: Handle(1), layer, lo, hi, area: 10.0, min: [0.0; 2], max: [1.0; 2] };
         let sheets = [s(1, 100.0, 100.625), s(2, 99.375, 100.0), s(2, 99.375, 100.0), s(1, 100.0, 100.625)];
         let (face, top) = face_of(&sheets, 1.0).unwrap();
         assert!((face - 99.375).abs() < 1e-9 && (top - 100.625).abs() < 1e-9);
