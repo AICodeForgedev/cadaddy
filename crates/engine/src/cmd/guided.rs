@@ -10535,7 +10535,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 );
             }
             progress_line(&format!("  stacks for the storeys' drains no stack serves: {carried}"));
-            let legs = fixture_legs_step(job, &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
+            let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if n("stacks")
                 + n("joined_by_arm")
                 + n("offsets")
@@ -21803,10 +21803,12 @@ fn fill_in_rest(
 /// the read ones no tag stands for), their lines by their schedule row, each leg sized from the
 /// row's connection columns (water `cw`/`hw`; waste and vent as the fill-in sizes them: the row,
 /// else the rough-in table's row); a fitted fixture's (`fits`) waste and vent at its drain
-/// connection ([`super::fixturefit::drain_at`]: a tub's drain end). A finding says what was laid,
-/// on what basis, and what no run of its line reaches. The counts.
+/// connection ([`super::fixturefit::drain_at`]: a tub's drain end). Each leg stands in the wall
+/// behind its fixture: the walls of `d`'s plans ([`fixture_walls`]; none without a drawing). A
+/// finding says what was laid, on what basis, and what no run of its line reaches. The counts.
 fn fixture_legs_step(
     job: &mut GuidedJob,
+    d: Option<&cadaddy_doc::Drawing>,
     sp: &mut cadaddy_walk3d::BuildingSpec,
     devices: &[super::readers::ReadDevice],
     fits: &[super::fixturefit::Fit],
@@ -21857,7 +21859,8 @@ fn fixture_legs_step(
     if fixtures.is_empty() {
         return json!({"legs": 0, "arms": 0});
     }
-    let out = super::plumbing::fixture_legs(sp, &fixtures, &same_storey);
+    let walls = d.map(|d| fixture_walls(d, sp, &fixtures)).unwrap_or_default();
+    let out = super::plumbing::fixture_legs(sp, &fixtures, &walls, &same_storey);
     let n = |k: &str| out.get(k).and_then(Value::as_u64).unwrap_or(0);
     if n("legs") + n("arms") + n("unserved") > 0 {
         let ft = |k: &str| {
@@ -21868,21 +21871,47 @@ fn fixture_legs_step(
         };
         let listed: Vec<&str> =
             out.get("unserved_listed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(20).collect();
+        let free: Vec<&str> = out.get("free_listed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(20).collect();
         job.add_finding(
             StageName::BimBuild,
             &format!("Fixture legs inferred: {} vertical legs ({}), {} arms to their runs ({})", n("legs"), ft("legs_ft"), n("arms"), ft("arms_ft")),
             &format!(
-                "Each fixture line is carried vertically from the fixture's rough-in to the run that serves it, marked inferred, never reported as drawn ({} lines joined to a stack or riser, {} vented through their waste stack). Basis: {}.{}",
+                "Each fixture line is carried vertically from the fixture's rough-in to the run that serves it, marked inferred, never reported as drawn ({} lines joined to a stack or riser, {} vented through their waste stack). {} legs stand in the wall behind their fixture, joined to it by {} stub-outs ({}). Basis: {}.{}{}",
                 n("to_risers"),
                 n("stack_vented"),
+                n("in_wall"),
+                n("stub_outs"),
+                ft("stub_outs_ft"),
                 out.get("basis").and_then(Value::as_str).unwrap_or(""),
-                if listed.is_empty() { String::new() } else { format!(" No run of the line within reach, still unconnected ({}): {}", n("unserved"), listed.join("; ")) }
+                if listed.is_empty() { String::new() } else { format!(" No run of the line within reach, still unconnected ({}): {}", n("unserved"), listed.join("; ")) },
+                if free.is_empty() { String::new() } else { format!(" No wall behind the fixture, the leg stands at it ({}): {}", n("free_standing"), free.join("; ")) }
             ),
-            if n("unserved") == 0 { 1 } else { 2 },
+            if n("unserved") + n("free_standing") == 0 { 1 } else { 2 },
             vec!["Check the rough-in heights against the fixtures' cut sheets and the enlarged plans' details".into()],
             None,
             false,
         );
+    }
+    out
+}
+
+/// The walls of the fixtures' storeys as `model.build` reads them off the plans
+/// ([`super::wallgen::planned_walls`]): centrelines and thicknesses, each under its fixtures'
+/// storey name (the storey's own name in the levels when the fixtures write it another way).
+fn fixture_walls(
+    d: &cadaddy_doc::Drawing,
+    sp: &cadaddy_walk3d::BuildingSpec,
+    fixtures: &[super::plumbing::LegFixture],
+) -> Vec<super::plumbing::PlanWall> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for f in fixtures {
+        if !seen.insert(storey_key(&f.level)) {
+            continue;
+        }
+        let names = std::iter::once(f.level.clone()).chain(sp.levels.iter().filter(|l| same_storey(&l.name, &f.level)).map(|l| l.name.clone()));
+        let read = names.map(|n| super::wallgen::planned_walls(d, sp, &n)).find(|w| !w.is_empty()).unwrap_or_default();
+        out.extend(read.into_iter().map(|(a, b, thick)| super::plumbing::PlanWall { level: f.level.clone(), a: [a.x, a.y], b: [b.x, b.y], thick }));
     }
     out
 }
@@ -23418,10 +23447,14 @@ fn gear_step(
     }
     // A panel only lettered or proposed, with no working space where that puts it, takes a face
     // in its room that has it.
-    let refaced = panels_onto_clear_faces(s.doc()?, &mut sp, &rooms);
+    let (refaced, legs_moved) = panels_onto_clear_faces(s.doc()?, &mut sp, &rooms);
     if !refaced.is_empty() {
         let tags: Vec<String> = refaced.iter().take(12).cloned().collect();
         s.echo(format!("  panels moved to a wall face with their working space: {} ({})", refaced.len(), tags.join(", ")));
+    }
+    if legs_moved > 0 {
+        s.echo(format!("  inferred fixture legs moved out of the equipment boxes they stood in: {legs_moved}"));
+        result["fixture_legs_moved_off_gear"] = json!(legs_moved);
     }
     slid.extend(refaced.iter().cloned());
     new_tags.extend(refaced);
@@ -30996,8 +31029,15 @@ fn build_runs(
 const EQUIP_QUESTION: &str = "Equipment electrical data: ";
 
 /// The panels only lettered, or laid out by the build (located or proposed), whose place fails its
-/// working space (or stands on no wall, or under a duct), each moved to the nearest face in its room that has it ([`super::validate_gear::clear_face`]). Their tags.
-fn panels_onto_clear_faces(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::BuildingSpec, rooms: &[super::gearbuild::RoomBox]) -> Vec<String> {
+/// working space (or stands on no wall, or under a duct), each moved to the nearest face in its room that has it ([`super::validate_gear::clear_face`]).
+/// A pipe the build inferred (a fixture's leg, a stack) never moves a panel (Q6793): the inferred
+/// fixture legs in a box of equipment move clear of it instead
+/// ([`super::plumbing::legs_clear_of_boxes`]). The panels' tags, and how many legs moved.
+fn panels_onto_clear_faces(
+    d: &cadaddy_doc::Drawing,
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    rooms: &[super::gearbuild::RoomBox],
+) -> (Vec<String>, usize) {
     use super::validate_gear::{FaceNeed, Obstacle, built_doors, clear_face, gear_need};
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let code = super::coderules::rules().into_iter().find(|r| r.id == "E-WORKSPACE").unwrap_or_default();
@@ -31006,8 +31046,10 @@ fn panels_onto_clear_faces(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::Bu
             && !e.round
             && (e.sources.get("position").map(String::as_str) == Some(super::printcond::ROOM_PANEL_POSITION) || super::gearbuild::laid_out(e))
     };
-    if !sp.mep.equipment.iter().any(movable) {
-        return Vec::new();
+    let legs = sp.mep.runs.iter().any(|r| r.height_source.starts_with(super::plumbing::LEG_SOURCE));
+    let any_movable = sp.mep.equipment.iter().any(movable);
+    if sp.mep.equipment.is_empty() || !(any_movable || legs) {
+        return (Vec::new(), 0);
     }
     let pieces = super::propfill::wall_footprints_on_plans(d);
     let cav = super::recess::Cavities::of(d, sp);
@@ -31026,18 +31068,8 @@ fn panels_onto_clear_faces(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::Bu
         .collect();
     // The ducts and pipes of a level (feet) whose bottoms are under 6 ft over a panel's top (and
     // the level's height): what passes through its dedicated space (NEC 110.26(E)).
-    let systems: BTreeMap<String, cadaddy_walk3d::MepKind> = sp.mep.systems.iter().map(|s| (s.name.to_ascii_lowercase(), s.kind)).collect();
     let heights: BTreeMap<String, f64> = sp.levels.iter().map(|l| (l.name.to_ascii_lowercase(), l.height_ft * 12.0)).collect();
-    let mut low: BTreeMap<String, Vec<(f64, Vec<[f64; 2]>)>> = BTreeMap::new();
-    for r in &sp.mep.runs {
-        if !matches!(systems.get(&r.system.to_ascii_lowercase()), Some(cadaddy_walk3d::MepKind::Duct | cadaddy_walk3d::MepKind::Pipe)) {
-            continue;
-        }
-        let Some(bottom) = r.bottoms_ft.iter().copied().filter(|b| b.is_finite()).reduce(f64::min) else { continue };
-        low.entry(r.level.to_ascii_lowercase())
-            .or_default()
-            .push((bottom * 12.0, r.points.iter().take(10_000).map(|p| [p[0] / upf, p[1] / upf]).collect()));
-    }
+    let low = dedicated_space_runs(sp, upf);
     let overhead = |lv: &str, top_in: f64| -> Vec<Vec<[f64; 2]>> {
         let top = heights.get(lv).copied().filter(|h| h.is_finite() && *h > 0.0).map_or(top_in + 72.0, |h| h.min(top_in + 72.0));
         low.get(lv).into_iter().flatten().filter(|(b, _)| *b < top).map(|(_, p)| p.clone()).collect()
@@ -31074,7 +31106,42 @@ fn panels_onto_clear_faces(d: &cadaddy_doc::Drawing, sp: &mut cadaddy_walk3d::Bu
             moved.push(e.tag.to_ascii_uppercase());
         }
     }
-    moved
+    // Every box where the build sets it now, at its height: the inferred legs in one move clear.
+    let boxes: Vec<super::plumbing::GearBox> = sp
+        .mep
+        .equipment
+        .iter()
+        .map(|e| {
+            let floor = levels.iter().find(|(n, _)| n.eq_ignore_ascii_case(&e.level)).map_or(0.0, |(_, f)| *f) * upf;
+            let (lo, hi) = super::validate_gear::as_the_build_sets_it(e, &pieces, floor, upf, &cav);
+            (e.level.clone(), [lo[0].min(hi[0]), lo[1].min(hi[1])], [lo[0].max(hi[0]), lo[1].max(hi[1])], [e.bottom_ft, e.bottom_ft + e.height_ft])
+        })
+        .collect();
+    let legs_moved = if legs { super::plumbing::legs_clear_of_boxes(sp, &boxes, &same_storey) } else { 0 };
+    (moved, legs_moved)
+}
+
+/// The ducts and pipes that may pass through a panel's dedicated space, by level (lower case):
+/// each one's lowest bottom (inches over its floor) and its path (feet). A pipe the build
+/// inferred (a fixture's leg, arm or stub-out, a stack carried down: [`super::waterfill::INFERRED`])
+/// is not one (Q6793): it moves for the panel, never the panel for it.
+fn dedicated_space_runs(sp: &cadaddy_walk3d::BuildingSpec, upf: f64) -> BTreeMap<String, Vec<(f64, Vec<[f64; 2]>)>> {
+    let systems: BTreeMap<String, cadaddy_walk3d::MepKind> = sp.mep.systems.iter().map(|s| (s.name.to_ascii_lowercase(), s.kind)).collect();
+    let mut low: BTreeMap<String, Vec<(f64, Vec<[f64; 2]>)>> = BTreeMap::new();
+    for r in &sp.mep.runs {
+        let kind = systems.get(&r.system.to_ascii_lowercase());
+        if !matches!(kind, Some(cadaddy_walk3d::MepKind::Duct | cadaddy_walk3d::MepKind::Pipe)) {
+            continue;
+        }
+        if matches!(kind, Some(cadaddy_walk3d::MepKind::Pipe)) && super::waterfill::provenance(r) == super::waterfill::INFERRED {
+            continue;
+        }
+        let Some(bottom) = r.bottoms_ft.iter().copied().filter(|b| b.is_finite()).reduce(f64::min) else { continue };
+        low.entry(r.level.to_ascii_lowercase())
+            .or_default()
+            .push((bottom * 12.0, r.points.iter().take(10_000).map(|p| [p[0] / upf, p[1] / upf]).collect()));
+    }
+    low
 }
 
 /// The loads the one-line feeds (not panels) against their submittals ([`super::equipsub`]):
@@ -32896,6 +32963,8 @@ fn legend_designations(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> BTreeMap<St
     cadaddy_mepfix::device_types::designations(&texts)
 }
 
+/// Most texts of one structural plan sheet looked at for its notes (Q6789).
+const MAX_SECTION_NOTE_TEXTS: usize = 50_000;
 /// Most `KEY=MEANING` texts looked at for the legends' designations.
 const MAX_LEGEND_TEXTS: usize = 5_000;
 /// Most electrical sheets read again for a legend the job's drawing doesn't hold.
@@ -32930,6 +32999,8 @@ fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
     let t = web_time::Instant::now();
     let r = super::tradeatoms::Rules::default();
     let mut docs = super::tradeatoms::headers::Docs::default();
+    // The sections' typical framing details (Q6789), off the same sheets.
+    let mut sections = super::tradeatoms::sections::Docs::default();
     let mut read = 0usize;
     for disc in cadaddy_mepfix::wordrules::words("sheets.header_disciplines") {
         for (number, d) in non_plan_pages(job, disc) {
@@ -32939,6 +33010,7 @@ fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
                 docs.schedule = super::tradeatoms::headers::read_schedule(&texts, &number, &r);
             }
             docs.details.extend(super::tradeatoms::headers::read_details(&texts, &number, &r, &guest_room_name));
+            sections.details.extend(super::tradeatoms::sections::read_details(&texts, &number, &r));
         }
     }
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
@@ -32962,7 +33034,60 @@ fn header_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
         },
         t.elapsed().as_secs_f64()
     ));
+    // The framing plans' notes naming a hanger at a beam (Q6789): off the job's drawing, which
+    // keeps the plans (their sheets' spans of it).
+    let mut plans_read = 0usize;
+    for disc in cadaddy_mepfix::wordrules::words("sheets.header_disciplines") {
+        let spans: Vec<&SheetSpan> = job
+            .sheet_spans
+            .iter()
+            .filter(|sp| cadaddy_mepfix::sheet_facts::discipline_of(&sheet_key(&sp.sheet)).eq_ignore_ascii_case(disc))
+            .collect();
+        let Ok(d) = s.doc() else { break };
+        for sp in spans.into_iter().take(MAX_PAGES_READ_AGAIN * 4) {
+            plans_read += 1;
+            let texts: Vec<cadaddy_mepfix::sheet_facts::TextItem> = d
+                .model
+                .iter()
+                .filter(|e| (sp.lo..sp.hi).contains(&e.handle.0))
+                .filter_map(|e| {
+                    let (value, at, height, rotation) = match &e.kind {
+                        cadaddy_doc::EntityKind::Text(t) => (t.value.clone(), t.insert.xy(), t.height, t.rotation),
+                        cadaddy_doc::EntityKind::MText(t) => (t.contents.clone(), t.insert.xy(), t.height, t.rotation),
+                        _ => return None,
+                    };
+                    (at.is_finite() && height.is_finite() && height > 0.0).then(|| cadaddy_mepfix::sheet_facts::TextItem {
+                        value: value.trim().to_string(),
+                        at,
+                        height,
+                        rotation: if rotation.is_finite() { rotation } else { 0.0 },
+                    })
+                })
+                .take(MAX_SECTION_NOTE_TEXTS)
+                .collect();
+            sections.notes.extend(super::tradeatoms::sections::read_notes(&texts, &sp.sheet, &r));
+        }
+    }
+    let laid: Vec<&super::tradeatoms::sections::Detail> = sections.by_condition().collect();
+    progress_line(&format!(
+        "  framing details from the structural sections: {} detail(s) with parts read; {} laid in by their condition{}; beam hanger {} ({plans_read} framing plan(s) read)",
+        sections.details.len(),
+        laid.len(),
+        if laid.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ": {}",
+                laid.iter()
+                    .map(|d| format!("{} ({})", d.source, d.parts.iter().map(|p| p.item()).collect::<Vec<_>>().join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        },
+        sections.beam_hanger().map_or_else(|| "named by no plan note".to_string(), |(p, src)| format!("{} ({src})", p.item()))
+    ));
     docs.store(&mut sp);
+    sections.store(&mut sp);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     Ok(())
 }
@@ -56931,10 +57056,128 @@ mod tub_drain_tests {
         // Its trap's leg stands at its drain, and its water's (its valve on the drain end's wall)
         // there too: none at its middle.
         let n2 = sp.mep.runs.len();
-        let _ = fixture_legs_step(&mut job, &mut sp, &devices, &fits, Some(&sch), &[]);
+        let _ = fixture_legs_step(&mut job, None, &mut sp, &devices, &fits, Some(&sch), &[]);
         let legs: Vec<&MepRun> = sp.mep.runs.iter().skip(n2).filter(|r| r.top_ft.is_some()).collect();
         let at = |r: &MepRun, p: [f64; 2]| r.points.first().is_some_and(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= 1.0);
         assert!(legs.iter().any(|r| r.system == "SAN" && at(r, [5.0, 15.0])), "the waste leg at the drain: {legs:?}");
         assert!(!legs.iter().any(|r| at(r, [30.0, 15.0])), "no leg at the tub's middle: {legs:?}");
+    }
+}
+
+#[cfg(test)]
+mod wet_wall_leg_tests {
+    use super::*;
+    use crate::cmd::readers::ReadDevice;
+    use cadaddy_doc::{Drawing, Entity, EntityKind, Line};
+    use cadaddy_geom::Vec3;
+    use cadaddy_mepfix::fixture_schedule::{FixtureSchedule, ScheduledFixture};
+    use cadaddy_walk3d::MepRun;
+
+    /// One room (inches) walled by 2x4 partitions (4.5 in with their board) drawn as line pairs on
+    /// the wall layer: inside 0..200 x 0..150. A lavatory (20 in deep) against the south wall,
+    /// cold and hot water and the vent over the ceiling 5 ft into the room, the waste main under
+    /// the floor.
+    fn lavatory_room() -> (crate::Session, cadaddy_walk3d::BuildingSpec, Vec<ReadDevice>, FixtureSchedule) {
+        let mut d = Drawing::default();
+        let mut rect = |(x0, y0): (f64, f64), (x1, y1): (f64, f64)| {
+            for (a, b) in [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))] {
+                let h = cadaddy_doc::Handle(d.handseed.max(0x100));
+                d.handseed = h.0 + 1;
+                let mut e = Entity::new(h, EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) }));
+                e.common.layer = "A-WALL".into();
+                d.model.push(e);
+            }
+        };
+        rect((-4.5, -4.5), (204.5, 154.5));
+        rect((0.0, 0.0), (200.0, 150.0));
+        let mut s = crate::Session::empty();
+        s.open_drawing(d, "Sample Floor Plan", None);
+        let spec = json!({
+            "version": 1, "units_per_foot": 12,
+            "levels": [{"name": "Level 2", "elevation_ft": 10, "height_ft": 10, "region": [-300, -300, 600, 600]}],
+            "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "P-1"}],
+            "wall_types": [{"name": "P-1", "thickness_in": 4.5}],
+        });
+        s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap_or_else(|e| panic!("{e}"));
+        let (mut sp, _) = super::super::bspec::current(&s, "test").unwrap_or_else(|e| panic!("{e}"));
+        for name in ["CW", "HW", "SAN", "V"] {
+            sp.mep.systems.push(
+                serde_json::from_value(json!({"name": name, "kind": "pipe", "layer": name, "size_in": [1.0, 0.0], "bottom_ft": 0.0}))
+                    .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        for (system, y, size, bottom) in [("CW", 60.0, 1.0, 9.3), ("HW", 66.0, 0.75, 9.3), ("V", 54.0, 2.0, 9.2), ("SAN", 40.0, 3.0, -0.8)] {
+            sp.mep.runs.push(
+                serde_json::from_value::<MepRun>(json!({
+                    "system": system, "level": "Level 2", "points": [[10.0, y], [190.0, y]], "size_in": [size, 0.0], "bottoms_ft": [bottom],
+                }))
+                .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        let devices = vec![ReadDevice {
+            tag: "L-1".into(),
+            at: [60.0, 10.0],
+            kind: "plumbing fixture".into(),
+            level: "Level 2".into(),
+            handle: "7B".into(),
+            ..ReadDevice::default()
+        }];
+        let sch = FixtureSchedule {
+            rows: vec![ScheduledFixture { tag: "L-1".into(), fixture: "LAVATORY".into(), ..ScheduledFixture::default() }],
+            ..FixtureSchedule::default()
+        };
+        (s, sp, devices, sch)
+    }
+
+    #[test]
+    fn a_lavatorys_legs_stand_in_the_partition_its_plan_draws_not_at_its_middle() {
+        let (s, mut sp, devices, sch) = lavatory_room();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+        let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
+        let n0 = sp.mep.runs.len();
+        let out = fixture_legs_step(&mut job, Some(d), &mut sp, &devices, &[], Some(&sch), &[]);
+        let legs: Vec<&MepRun> = sp.mep.runs.iter().skip(n0).filter(|r| r.top_ft.is_some() && r.points.len() == 1).collect();
+        assert_eq!(legs.len(), 4, "{out} {legs:?}");
+        // CHECK: every vertical leg stands in the south partition (its middle line at y -2.25),
+        // none at the lavatory's middle 10 in into the room.
+        for r in &legs {
+            let p = r.points[0];
+            assert!((-4.5..=0.0).contains(&p[1]) && (55.0..=65.0).contains(&p[0]), "{} leg at {p:?}, not in the wall: {out}", r.system);
+        }
+        assert_eq!(out["in_wall"], 4, "{out}");
+        assert_eq!(out["free_standing"], 0, "{out}");
+        // The finding says where they stand and why.
+        let findings: Vec<&str> = job.findings.iter().map(|f| f.why.as_str()).collect();
+        assert!(findings.iter().any(|f| f.contains("in the wall behind their fixture") && f.contains("stud cavity")), "{findings:?}");
+    }
+
+    #[test]
+    fn a_pipe_the_build_inferred_passes_no_panels_dedicated_space() {
+        let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+        for (name, kind) in [("CW", "pipe"), ("SA", "duct")] {
+            sp.mep.systems.push(
+                serde_json::from_value(json!({"name": name, "kind": kind, "layer": name, "size_in": [1.0, 0.0], "bottom_ft": 0.0}))
+                    .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        let run = |system: &str, points: Vec<[f64; 2]>, top: Option<f64>| -> MepRun {
+            serde_json::from_value(
+                json!({"system": system, "level": "Level 2", "points": points, "size_in": [1.0, 0.0], "bottoms_ft": [1.75], "top_ft": top}),
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        // A drawn cold water line, a fixture's inferred leg, an inferred duct.
+        sp.mep.runs.push(run("CW", vec![[0.0, 0.0], [120.0, 0.0]], None));
+        let mut leg = run("CW", vec![[24.0, 0.0]], Some(9.0));
+        leg.height_source = format!("{} L-1 CW from its rough-in 21 in to its run)", super::super::plumbing::LEG_SOURCE);
+        super::super::provenance::set_run(&mut leg, cadaddy_walk3d::Made::Inferred, "trade practice");
+        sp.mep.runs.push(leg);
+        let mut duct = run("SA", vec![[0.0, 24.0], [120.0, 24.0]], None);
+        super::super::provenance::set_run(&mut duct, cadaddy_walk3d::Made::Inferred, "trade practice");
+        sp.mep.runs.push(duct);
+        let low = dedicated_space_runs(&sp, 12.0);
+        let paths: Vec<usize> = low.get("level 2").into_iter().flatten().map(|(_, p)| p.len()).collect();
+        // The drawn pipe and the duct count; the inferred leg moves for a panel, never the panel.
+        assert_eq!(paths, [2, 2], "{low:?}");
     }
 }

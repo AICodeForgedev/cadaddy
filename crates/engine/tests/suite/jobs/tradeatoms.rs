@@ -693,3 +693,33 @@ fn documents_read_later_add_to_the_kept_facts() {
     assert!(cleared.iter().all(|f| f["trade"] == json!("framing")) && !cleared.is_empty(), "{cleared:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Q6775: wall paint is laid to the room's finished ceiling, not the wall's top. Level 2's walls
+/// stand 10' (to the floor over them), its rooms' ceilings are at 9': every wall paint piece
+/// stands from the floor to the ceiling, never above it.
+#[test]
+fn wall_paint_stops_at_the_rooms_ceiling() {
+    let s = building();
+    let ceilings: Vec<f64> = {
+        let d = s.doc().unwrap();
+        d.model
+            .iter()
+            .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("ceiling"))
+            .filter_map(|e| match &e.kind {
+                cadaddy_doc::EntityKind::Mesh(m) => m.vertices.iter().map(|v| v.z).reduce(f64::min),
+                _ => None,
+            })
+            .collect()
+    };
+    // Level 2 (its floor at 10'): its rooms' ceilings at 9' over it.
+    let l2 = ceilings.iter().copied().filter(|z| *z > 120.0).reduce(f64::min).expect("level 2 has a ceiling");
+    assert!((l2 - 228.0).abs() < 1.0, "{ceilings:?}");
+    // The wall paint (standing pieces; a ceiling's paint is a flat plate) on level 2.
+    let paint: Vec<([f64; 3], [f64; 3])> =
+        piece_boxes(&s, "paint").into_iter().filter(|(lo, hi)| lo[2] >= 120.0 - 1e-6 && hi[2] - lo[2] > 12.0).collect();
+    assert!(paint.len() >= 4, "{paint:?}");
+    for (lo, hi) in &paint {
+        assert!(hi[2] <= l2 + 0.5, "a wall paint piece above the ceiling: {lo:?} {hi:?} (ceiling at {l2})");
+        assert!((lo[2] - 120.0).abs() < 0.5 && (hi[2] - l2).abs() < 0.5, "floor to ceiling: {lo:?} {hi:?}");
+    }
+}

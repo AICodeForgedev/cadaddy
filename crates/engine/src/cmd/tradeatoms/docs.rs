@@ -1035,6 +1035,89 @@ fn material_row(line: &str) -> Option<(String, String, f64, f64)> {
     ((4.0..=48.0).contains(&depth) && (1.0..=100_000.0).contains(&pieces)).then_some((mark, product, depth, pieces))
 }
 
+/// The coats a paint text names (`two (2) coats`, `3 finish coats`), if it names them.
+fn coats_named(upper: &str) -> Option<f64> {
+    for (w, n) in [("ONE", 1.0), ("TWO", 2.0), ("THREE", 3.0), ("1", 1.0), ("2", 2.0), ("3", 3.0)] {
+        for pat in [format!("{w} COATS"), format!("{w} (2) COATS"), format!("{w} FINISH COATS"), format!("({w}) COATS")] {
+            if upper.contains(&pat) && !(w == "TWO" && pat.contains("(2)") && n != 2.0) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// A lettered paragraph's label (`A.`, `C. `): the text after it, when the line starts one.
+fn lettered(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    let mut c = t.chars();
+    let (a, dot) = (c.next()?, c.next()?);
+    let rest = t.get(2..)?;
+    (a.is_ascii_uppercase() && dot == '.' && rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// The paint systems of a painting section's schedule (Q6775): each lettered paragraph whose
+/// title names a substrate (`Interior Gypsum Board Walls (...)`, `Interior Metals`, the
+/// substrates' words in the rules' `finishes.paint_substrates`) and its coats, as a
+/// `finishes.paint_system` fact scoped to the substrate and the surface it names (`walls`,
+/// `ceilings`); the first paragraph of a scope gives it. A primer the section calls for counts
+/// as a coat, as for the section's coats.
+fn paint_systems(lines: &[(usize, &str)], primer: bool, src: &dyn Fn(usize) -> String, out: &mut Vec<Fact>) {
+    let rules = super::Rules::default();
+    let substrates: Vec<(String, Vec<String>)> = rules
+        .list("finishes.paint_substrates")
+        .iter()
+        .take(32)
+        .filter_map(|v| {
+            let name = v.get("name")?.as_str()?.trim().to_ascii_lowercase();
+            let words: Vec<String> = v.get("words")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_ascii_uppercase).take(32).collect();
+            (!name.is_empty() && !words.is_empty()).then_some((name, words))
+        })
+        .collect();
+    if substrates.is_empty() {
+        return;
+    }
+    // The paragraphs: a lettered line to the next lettered line or article heading.
+    let mut paras: Vec<(usize, String, String)> = Vec::new(); // at, title line, all its text
+    for (at, l) in lines.iter().take(400_000) {
+        let t = l.trim();
+        let article = t.split_whitespace().next().is_some_and(|w| w.contains('.') && w.chars().all(|c| c.is_ascii_digit() || c == '.'))
+            || t.to_ascii_uppercase().starts_with("PART ");
+        if let Some(rest) = lettered(l) {
+            if paras.len() >= 2_000 {
+                break;
+            }
+            paras.push((*at, rest.to_string(), rest.to_ascii_uppercase()));
+        } else if article {
+            paras.push((*at, String::new(), String::new()));
+        } else if let Some(p) = paras.last_mut().filter(|p| !p.1.is_empty() && p.2.len() < 4_000) {
+            p.2.push(' ');
+            p.2.push_str(&t.to_ascii_uppercase());
+        }
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (at, title, text) in paras.iter().filter(|p| !p.1.is_empty()) {
+        // Its title: the words before the product in brackets or the sentence's end.
+        let head = title.split(['(', '.', ':']).next().unwrap_or_default().trim().to_ascii_uppercase();
+        let Some((name, _)) = substrates.iter().find(|(_, words)| words.iter().any(|w| head.contains(w.as_str()))) else { continue };
+        let Some(n) = coats_named(text) else { continue };
+        let surface = if head.contains("WALL") {
+            " walls"
+        } else if head.contains("CEILING") {
+            " ceilings"
+        } else {
+            ""
+        };
+        let scope = format!("{name}{surface}");
+        if !seen.insert(scope.clone()) {
+            continue;
+        }
+        let total = n + if primer { 1.0 } else { 0.0 };
+        let value = format!("{} coats on {scope}{}", num_text(total), if primer { " (a primer and the finish coats)" } else { "" });
+        out.push(Fact::new("finishes.paint_system", value, Some(total), &src(*at), title).scoped(&scope));
+    }
+}
+
 fn finish_facts(lines: &[(usize, &str)], title: &str, src: &dyn Fn(usize) -> String, out: &mut Vec<Fact>) {
     if title.contains("PAINT") || title.contains("COATING") {
         let mut coats: Vec<(f64, String)> = Vec::new();
@@ -1061,6 +1144,7 @@ fn finish_facts(lines: &[(usize, &str)], title: &str, src: &dyn Fn(usize) -> Str
                 quote,
             ));
         }
+        paint_systems(lines, primer, src, out);
     }
     if title.contains("FLOOR") || title.contains("RESILIENT") || title.contains("CARPET") {
         for (at, l) in lines {
@@ -1688,6 +1772,31 @@ mod tests {
         assert_eq!(heading_levels("J1- 30 @ 16\""), None);
         assert_eq!(heading_levels("FLOOR JOIST LAYOUT"), None);
         assert!(same_level("2", "Level 2") && same_level("LEVEL 2", "2") && !same_level("2", "3"));
+    }
+
+    #[test]
+    fn a_painting_schedule_gives_a_paint_system_per_substrate() {
+        // Q6775: the metals' paragraph comes first and names a primer; the walls' paint is the
+        // gypsum board walls' system, not the section's most-quoted line.
+        let p = "2.3 PREPARATORY COATS\n  A. Interior Primer: latex primer for the substrate indicated.\n\
+2.4 FINISH COATS\n  A.   Steel Doors and Rails (Sample Enamel). Shall receive one coat metal primer and\n       two coats of enamel.\n\
+       1. Maker One - Product 10.\n  B.   Gypsum Board Ceilings (Sample Flat). All ceilings:\n       Two (2) coats: sample flat.\n\
+  C. Gypsum Board Walls (Sample Satin) in wet rooms. Every face to receive two (2) coats as follows:\n     1. Maker One - Product 20.\n\
+  D. Gypsum Board Walls (Sample Satin) in feature rooms. Every face to receive three (3) coats.\n\
+  E.   Concrete Masonry Units (Sample Block Filler). One coat block filler and 2 coats of latex.\nPART 3 - EXECUTION\n  A. Examine the substrates: two coats of nothing.";
+        let f = facts(p, "Sample Interior Painting");
+        let sys: Vec<(&str, f64, &str)> =
+            f.iter().filter(|x| x.key == "finishes.paint_system").map(|x| (x.scope.as_str(), x.number.unwrap_or(0.0), x.quote.as_str())).collect();
+        let get = |scope: &str| sys.iter().find(|s| s.0 == scope).copied();
+        assert_eq!(sys.len(), 4, "{sys:?}");
+        assert!(get("metal").is_some_and(|s| s.1 == 3.0 && s.2.starts_with("Steel Doors")), "{sys:?}");
+        assert!(get("gypsum board ceilings").is_some_and(|s| s.1 == 3.0 && s.2.starts_with("Gypsum Board Ceilings")), "{sys:?}");
+        // The first walls paragraph gives the walls' system.
+        assert!(get("gypsum board walls").is_some_and(|s| s.1 == 3.0 && s.2.contains("in wet rooms")), "{sys:?}");
+        assert!(get("masonry").is_some_and(|s| s.1 == 3.0), "{sys:?}");
+        // A text with no lettered schedule gives none.
+        let f = facts("Interior Primer: latex\nWalls receive two (2) coats of latex", "Sample Interior Painting");
+        assert!(f.iter().all(|x| x.key != "finishes.paint_system"));
     }
 
     #[test]
