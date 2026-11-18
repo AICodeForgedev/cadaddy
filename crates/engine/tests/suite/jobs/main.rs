@@ -36,6 +36,7 @@ mod ceiling_membrane;
 mod ceiling_props;
 mod ceiling_room_type;
 mod ceiling_sheet_plane;
+mod ceiling_zones;
 mod ceilings;
 mod clash_fix_persists;
 mod clash_framing;
