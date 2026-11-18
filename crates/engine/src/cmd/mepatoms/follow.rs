@@ -241,7 +241,7 @@ fn moved_mesh_plan(m: &Mesh, x: &Xform) -> Mesh {
 
 /// A piece's path as the tubes its body was made of: each segment's two ends, its radius and
 /// the sides of its tubes. `None`: not a body of tubes.
-fn segments(m: &Mesh) -> Option<(Vec<(Vec3, Vec3)>, f64, u32)> {
+pub(crate) fn segments(m: &Mesh) -> Option<(Vec<(Vec3, Vec3)>, f64, u32)> {
     let (v, f) = (m.vertices.len(), m.faces.len());
     // Each tube: 2 x sides vertices, sides + 2 faces.
     let den = (2 * f).checked_sub(v).filter(|d| *d > 0)?;
@@ -438,7 +438,7 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
     }
 }
 
-fn upf_of(d: &Drawing) -> f64 {
+pub(crate) fn upf_of(d: &Drawing) -> f64 {
     d.building_spec
         .as_deref()
         .and_then(|j| cadaddy_walk3d::BuildingSpec::from_json(j).ok())
@@ -1062,7 +1062,7 @@ fn restate_ends(ps: &mut Props, segs: &[(Vec3, Vec3)], _upf: f64) {
 
 /// Build tags `x` of a piece made here (handle `h`): its own build id (the source's with its
 /// handle: the count index keys pieces by it) and its provenance, inferred on `basis`.
-fn inferred(mut x: Vec<cadaddy_doc::RawTag>, h: Handle, basis: &str) -> Vec<cadaddy_doc::RawTag> {
+pub(crate) fn inferred(mut x: Vec<cadaddy_doc::RawTag>, h: Handle, basis: &str) -> Vec<cadaddy_doc::RawTag> {
     use super::super::provenance::{BASIS_TAG, STATUS_TAG};
     let app = super::super::wallgen::APP;
     let Some(at) = x.iter().position(|t| t.code == 1001 && t.value.trim().eq_ignore_ascii_case(app)) else { return x };

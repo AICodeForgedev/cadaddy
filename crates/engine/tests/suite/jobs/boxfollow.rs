@@ -164,7 +164,7 @@ fn a_device_moved_and_turned_onto_another_wall_turns_its_box_to_that_face() {
 
 /// A 20' x 10' room of 6" walls, panel LP1 in it, the devices given (kind, x ft, y ft, height in)
 /// on its circuit LP1-1, routed by the build.
-fn routed_room(devs: &[(&str, f64, f64, f64)]) -> Session {
+pub(crate) fn routed_room(devs: &[(&str, f64, f64, f64)]) -> Session {
     let mut d = Drawing::new_imperial();
     let o = [((0., 0.), (20., 0.)), ((20., 0.), (20., 10.)), ((20., 10.), (0., 10.)), ((0., 10.), (0., 0.))];
     let i = [((0.5, 0.5), (19.5, 0.5)), ((19.5, 0.5), (19.5, 9.5)), ((19.5, 9.5), (0.5, 9.5)), ((0.5, 9.5), (0.5, 0.5))];

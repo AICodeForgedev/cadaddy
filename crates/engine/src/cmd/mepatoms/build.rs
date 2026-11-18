@@ -3721,6 +3721,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
     let b2b_forbidden = forbid.as_ref().map_or(Value::Null, |(src, rated_only)| {
         json!({"source": src, "ratedOnly": rated_only, "movedFarther": cleared.moved_farther, "unseparated": cleared.unseparated.len(), "padsLeft": left_pads.len()})
     });
+    // Its supports stand where its sticks are (Q6819): the follow looks only at what changes.
+    super::supportfollow::mark_built(d);
     json!({
         "atoms": total,
         "atomsByKind": by_kind,
