@@ -695,13 +695,16 @@ pub(super) fn wall_firestops(rated: &[Rated], pens: &[Pen], r: &Rules, upf: f64,
     out
 }
 
-/// The firestop at each floor above the lowest a riser (a penetrant standing up) passes.
+/// The firestop at each floor above the lowest a riser (a penetrant standing up) passes: where
+/// the riser's centreline meets the floor, in the riser's own frame ([`Frames`]).
 pub(super) fn floor_firestops(d: &Drawing, sp: &BuildingSpec, pens: &[Pen], r: &Rules, k: f64) -> Vec<Piece> {
     let mut out = Vec::new();
     let src = r.source("firestopping.item");
     let upf = upf_of(sp);
     let mut floors: Vec<(&str, f64)> = sp.levels.iter().filter(|l| l.sheet.is_none()).map(|l| (l.name.as_str(), l.elevation_ft * upf)).collect();
     floors.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // Read once, when the first floor firestop is laid (a look at every built object).
+    let mut frames: Option<Frames> = None;
     for (h, level, a, b, size, kind) in pens {
         if (Vec2::new(a.x, a.y)).dist(Vec2::new(b.x, b.y)) > 1.0 * k {
             continue;
@@ -729,7 +732,11 @@ pub(super) fn floor_firestops(d: &Drawing, sp: &BuildingSpec, pens: &[Pen], r: &
                 p.ty = FLOOR_NOT_READ.into();
                 p = p.computed("penetrant", kind.clone()).computed("riser_level", level.clone());
                 p.touches = vec![*h];
-                let at = on_floor(sp, level, name, Vec2::new(a.x, a.y));
+                // Where the centreline is at the floor's height (a riser leaning a little moves).
+                let t = if (b.z - a.z).abs() > 1e-9 { ((*z - a.z) / (b.z - a.z)).clamp(0.0, 1.0) } else { 0.0 };
+                let spot = Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+                let (at, stacked) = frames.get_or_insert_with(|| Frames::of(d, sp)).on_floor(level, name, spot);
+                p.stacked = stacked;
                 let r0 = 3.0 * k;
                 p.blocks.push(Block::new(at - Vec2::new(r0, 0.0), at + Vec2::new(r0, 0.0), 2.0 * r0, z - r0, z + r0));
                 out.push(p);
@@ -739,16 +746,68 @@ pub(super) fn floor_firestops(d: &Drawing, sp: &BuildingSpec, pens: &[Pen], r: &
     out
 }
 
-/// A riser's spot on the plan of a floor it passes, where that floor's firestop goes: each
-/// level's plan is drawn in its own place, so the riser's spot moves from its own level's plan
-/// origin to the floor's (their base points, else their plan regions' corners; a roof with no
-/// plan of its own takes the storey's under it). Levels with no such origin share one plan: the
-/// spot stays (Q6313: a roof unit's line set dropping to a unit below put its floors' firestops
-/// thousands of feet off the building).
-fn on_floor(sp: &BuildingSpec, riser_level: &str, floor: &str, at: Vec2) -> Vec2 {
-    match super::super::schedequip::origins(sp, riser_level, floor) {
-        Some((from, to)) if from.iter().chain(to.iter()).all(|v| v.is_finite()) => Vec2::new(at.x - from[0] + to[0], at.y - from[1] + to[1]),
-        _ => at,
+/// Where the levels' built objects stand, to carry a riser's spot from its level to a floor it
+/// passes (Q6815). The firestop goes where the riser's centreline meets the floor, in the frame
+/// the riser itself is in, never a sheet's or a view's:
+/// - **A stacked model** (`model.build` moved every level's objects onto the lowest's plan, each
+///   with its move recorded) has the riser and the floor in one building: the spot stays, and the
+///   firestop records the floor's move as that floor's own objects do (a later pass laying it
+///   used to add the two levels' plan origins again: on a 4-storey building, floor firestops
+///   64,000-92,000 in east of their risers).
+/// - **A model not stacked** (the build before its stacking step, or levels kept side by side)
+///   has each level on its own plan: the spot moves by the two levels' stacking moves
+///   ([`super::super::bspec::stack_offsets`]), the very move the stacking step takes back from
+///   the floor's objects. A level with no move found (one plan for every level) keeps the spot.
+pub(super) struct Frames {
+    stacked: bool,
+    /// Uppercased level name → stacked: the move its objects took; else the one stacking gives them.
+    moves: HashMap<String, Vec2>,
+}
+
+impl Frames {
+    pub(super) fn of(d: &Drawing, sp: &BuildingSpec) -> Frames {
+        let levels = sp.levels.iter().filter(|l| l.sheet.is_none()).count();
+        let mut moves: HashMap<String, Vec2> = HashMap::new();
+        for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).is_some()) {
+            // Every level but the lowest (which never moves) found.
+            if moves.len() + 1 >= levels.max(1) && !moves.is_empty() {
+                break;
+            }
+            let off = super::super::bspec::stacked_by(e);
+            if !(off.is_finite() && off.len() > 1e-9) {
+                continue;
+            }
+            if let Some(l) = super::super::bspec::made_level(e) {
+                moves.entry(l.to_ascii_uppercase()).or_insert(off);
+            }
+        }
+        if !moves.is_empty() {
+            return Frames { stacked: true, moves };
+        }
+        let moves = super::super::bspec::stack_offsets(d, sp).into_iter().map(|(n, o)| (n.to_ascii_uppercase(), o)).collect();
+        Frames { stacked: false, moves }
+    }
+
+    /// A point of `level`'s objects in the building's frame (as the levels stand stacked).
+    pub(super) fn world(&self, level: &str, p: Vec3) -> Vec3 {
+        match self.moves.get(&level.to_ascii_uppercase()).filter(|m| !self.stacked && m.is_finite()) {
+            Some(m) => Vec3::new(p.x + m.x, p.y + m.y, p.z),
+            None => p,
+        }
+    }
+
+    /// A riser's spot `at` (its frame: `riser_level`'s objects') carried onto the floor of
+    /// `floor`: the spot in that floor's frame, and the stacking move to record on what is laid
+    /// there (none where the model is not stacked: the stacking step records it).
+    pub(super) fn on_floor(&self, riser_level: &str, floor: &str, at: Vec2) -> (Vec2, Option<Vec2>) {
+        let mv = |l: &str| self.moves.get(&l.to_ascii_uppercase()).copied().filter(|v| v.is_finite());
+        if self.stacked {
+            return (at, mv(floor));
+        }
+        match (mv(riser_level), mv(floor)) {
+            (Some(r), Some(f)) => (at + r - f, None),
+            _ => (at, None),
+        }
     }
 }
 
@@ -756,11 +815,12 @@ fn on_floor(sp: &BuildingSpec, riser_level: &str, floor: &str, at: Vec2) -> Vec2
 mod tests {
     use super::*;
 
-    /// A riser drawn on the first floor's plan, through the floors drawn beside it: each floor's
-    /// firestop is on that floor's plan at the riser's spot, the roof's (no plan of its own) on
-    /// the top storey's; levels sharing one plan leave it where it is.
+    /// Levels' plans drawn side by side, not stacked yet (the build before its stacking step):
+    /// a riser's spot on each floor it passes moves onto that floor's plan by exactly the move
+    /// the stacking step then gives the floor's objects, so it lands on the riser; one plan for
+    /// every level leaves the spot.
     #[test]
-    fn a_risers_floor_firestop_is_on_the_floors_own_plan() {
+    fn a_risers_floor_spot_before_the_stack_is_taken_back_by_it() {
         let lv = |name: &str, el: f64, x0: f64, base: Option<[f64; 2]>| cadaddy_walk3d::Level {
             name: name.into(),
             elevation_ft: el,
@@ -774,26 +834,33 @@ mod tests {
         let sp = BuildingSpec {
             levels: vec![
                 lv("Level 1", 0.0, 0.0, Some([100.0, 50.0])),
-                lv("Level 2", 10.0, 5000.0, Some([5100.0, 60.0])),
-                lv("Roof", 20.0, 5000.0, None),
+                lv("Level 2", 10.0, 60_000.0, Some([60_100.0, 88.0])),
+                lv("Roof", 20.0, 90_000.0, None),
             ],
+            stack: true,
             ..Default::default()
         };
+        let d = Drawing::default();
+        let f = Frames::of(&d, &sp);
+        assert!(!f.stacked);
+        let moves: HashMap<String, Vec2> = super::super::super::bspec::stack_offsets(&d, &sp).into_iter().collect();
         let at = Vec2::new(400.0, 300.0);
-        let l2 = on_floor(&sp, "Level 1", "Level 2", at);
-        assert!((l2.x - 5400.0).abs() < 1e-9 && (l2.y - 310.0).abs() < 1e-9, "{l2:?}");
-        let roof = on_floor(&sp, "Level 1", "Roof", at);
-        assert!((roof.x - 5400.0).abs() < 1e-9 && (roof.y - 310.0).abs() < 1e-9, "{roof:?}");
-        assert_eq!(on_floor(&sp, "Level 1", "Level 1", at), at);
+        for floor in ["Level 2", "Roof"] {
+            let (spot, tag) = f.on_floor("Level 1", floor, at);
+            assert!(tag.is_none());
+            let landed = spot + moves.get(floor).copied().unwrap_or(Vec2::ZERO);
+            assert!(landed.dist(at) < 1e-9, "{floor}: {spot:?} lands at {landed:?}");
+        }
+        assert_eq!(f.on_floor("Level 1", "Level 1", at).0, at);
+        // A riser of no known level: where it is.
+        assert_eq!(f.on_floor("", "Level 2", at).0, at);
         // One plan for every level (no regions, no base points): where it is.
         let mut one = sp.clone();
         for l in &mut one.levels {
             l.region = None;
             l.base = None;
         }
-        assert_eq!(on_floor(&one, "Level 1", "Level 2", at), at);
-        // A riser of no known level: where it is.
-        assert_eq!(on_floor(&sp, "", "Level 2", at), at);
+        assert_eq!(Frames::of(&d, &one).on_floor("Level 1", "Level 2", at).0, at);
     }
 
     #[test]
