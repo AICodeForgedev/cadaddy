@@ -11404,6 +11404,16 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // The electrical gear the plans don't place, from the schedules, the one-line and the gear
     // submittals, in its rooms; the feeders between; the gear checked (entry, lugs) and reviewed.
     let t = web_time::Instant::now();
+    // Q6763: a plan keynote by a unit's tag that says its disconnect comes with it (`CONNECT TO
+    // FACTORY MOUNTED DISCONNECT`) onto the unit's record: no field disconnect is added for it.
+    match equipment_keynotes(s, job, &pages) {
+        Ok(n) if n > 0 => {
+            progress_line(&format!("  equipment keynotes saying the unit brings its own disconnect: {n}"));
+            result["equipment_integral_disconnects"] = json!(n);
+        }
+        Ok(_) => {}
+        Err(e) => result["equipment_keynotes_error"] = json!(e.to_string()),
+    }
     if let Err(e) = gear_step(s, job, &pages, placer.as_deref(), &mut result) {
         result["gear_error"] = json!(e.to_string());
     }
@@ -31402,6 +31412,65 @@ fn equipment_step(
         crate::readfile::read(f).map_err(|e| e.to_string()).and_then(|b| super::spec_import::pdf_text(&b, f).map_err(|e| e.to_string())).ok()
     };
     equipment_step_reading(s, job, pages, types, panels, result, &read)
+}
+
+/// The plans' keynotes that say a unit brings its own disconnect (factory or unit mounted,
+/// integral: rule `E-EQUIP-DISCONNECT`'s words), each onto the record of the unit whose tag its
+/// marker stands by ([`super::equipdisc::keyed_units`]), on the electrical pages and the
+/// mechanical ones, as the record's plan keynote. How many units took one.
+fn equipment_keynotes(s: &mut Session, job: &GuidedJob, pages: &[(String, cadaddy_doc::Drawing)]) -> crate::Result<usize> {
+    use super::keynotes;
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(0) };
+    let mut tags: Vec<String> = sp.mep.equipment.iter().map(|q| q.tag.trim().to_ascii_uppercase()).filter(|t| !t.is_empty()).collect();
+    tags.sort();
+    tags.dedup();
+    if tags.is_empty() {
+        return Ok(0);
+    }
+    let rule = super::equipdisc::Rule::read();
+    let mech = discipline_pages(s.doc()?, job, "M");
+    let mut keyed: Vec<(String, String)> = Vec::new();
+    for (number, sub) in pages.iter().chain(mech.iter()).take(MAX_LEGEND_SHEETS * 4) {
+        let texts = cadaddy_mepfix::sheet_facts::texts(sub);
+        let lists = keynotes::lists(&texts);
+        if !lists.iter().any(|l| l.notes.iter().any(|n| rule.says_integral(&n.text))) {
+            continue;
+        }
+        let (segs, boxes, rounds) = keynote_marker_shapes(sub, &texts);
+        let mut markers: Vec<(String, [f64; 2], f64)> = Vec::new();
+        for (li, list) in lists.iter().enumerate() {
+            if !list.notes.iter().any(|n| rule.says_integral(&n.text)) {
+                continue;
+            }
+            for (num, at) in keynotes::owned_tags(&texts, &segs, &boxes, &rounds, &lists, li) {
+                let Some(n) = list.notes.iter().find(|n| n.number == num && rule.says_integral(&n.text)) else { continue };
+                let cite = format!("{number} keynote {num}: {}", n.text.chars().take(KEYNOTE_TEXT_CHARS).collect::<String>());
+                markers.push((cite, at, 2.0 * KEYNOTE_REACH * list.number_h));
+            }
+        }
+        for k in super::equipdisc::keyed_units(&texts, &markers, &tags) {
+            if !keyed.contains(&k) {
+                keyed.push(k);
+            }
+        }
+    }
+    let mut units: BTreeSet<String> = BTreeSet::new();
+    for (tag, cite) in &keyed {
+        for q in sp.mep.equipment.iter_mut().filter(|q| q.tag.trim().eq_ignore_ascii_case(tag)) {
+            let v = q.properties.entry(super::equipdisc::PLAN_KEYNOTE.to_string()).or_default();
+            if !v.contains(cite.as_str()) {
+                if !v.is_empty() {
+                    v.push_str(" | ");
+                }
+                v.push_str(cite);
+            }
+            units.insert(tag.clone());
+        }
+    }
+    if !units.is_empty() {
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    }
+    Ok(units.len())
 }
 
 /// [`equipment_step`] with the submittals' text read by `read` (a file's path → its text, or
