@@ -542,16 +542,27 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
     }
 }
 
-/// A piece of a run as a segment: its two ends (a stick's stored ends, else its box's long
-/// axis), its size and what it is.
+/// A piece of a run as a segment: its two ends (a stick's stored ends where they lie in its
+/// body, else its body's long axis), its size and what it is. A body moved without its stored
+/// ends (an edit that moves the mesh only) is where the piece is (Q6815: its firestops were laid
+/// at the ends it had left).
 fn penetrant(e: &cadaddy_doc::Entity) -> Option<(Vec3, Vec3, String, String)> {
     let ps = props::read(&e.common.xdata);
     let size = super::super::bimlook::made_tag(e, "size").unwrap_or_default().to_string();
     let kind = super::super::bimlook::made_tag(e, "kind").unwrap_or("pipe").to_string();
+    let body = super::super::fieldview::mesh_box(e).filter(|(lo, hi)| lo.iter().chain(hi.iter()).all(|v| v.is_finite()));
     if let Some((a, b)) = super::super::mepatoms::build::stick_ends(&ps) {
-        return Some((a, b, size, kind));
+        let Some((lo, hi)) = body else { return Some((a, b, size, kind)) };
+        // Within the body by its thickness (its second-largest side).
+        let mut sides = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        sides.sort_by(f64::total_cmp);
+        let within = sides[1].max(1e-6);
+        let inside = |p: Vec3| [p.x, p.y, p.z].iter().zip(lo.iter().zip(hi.iter())).all(|(v, (l, h))| *v >= l - within && *v <= h + within);
+        if inside(a) && inside(b) {
+            return Some((a, b, size, kind));
+        }
     }
-    let (lo, hi) = super::super::fieldview::mesh_box(e)?;
+    let (lo, hi) = body?;
     let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
     let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
     let (a, b) = if d[2] >= d[0] && d[2] >= d[1] {
@@ -759,9 +770,9 @@ pub(super) fn floor_firestops(d: &Drawing, sp: &BuildingSpec, pens: &[Pen], r: &
 ///   ([`super::super::bspec::stack_offsets`]), the very move the stacking step takes back from
 ///   the floor's objects. A level with no move found (one plan for every level) keeps the spot.
 pub(super) struct Frames {
-    stacked: bool,
+    pub(super) stacked: bool,
     /// Uppercased level name → stacked: the move its objects took; else the one stacking gives them.
-    moves: HashMap<String, Vec2>,
+    pub(super) moves: HashMap<String, Vec2>,
 }
 
 impl Frames {
