@@ -708,6 +708,132 @@ FMC 45° elbow,"4""",each,79.56,,electrical,starter — replace with your own
 FMC 30° elbow,"4""",each,74.88,,electrical,starter — replace with your own
 FMC 22.5° elbow,"4""",each,70.20,,electrical,starter — replace with your own
 FMC 11.25° elbow,"4""",each,70.20,,electrical,starter — replace with your own
+LFMC,"1/2""",ft,0.44,,electrical,starter — replace with your own
+LFMC coupling,"1/2""",each,1.08,,electrical,starter — replace with your own
+LFMC connector (liquidtight),"1/2""",each,1.26,,electrical,starter — replace with your own
+LFMC offset,"1/2""",each,5.19,,electrical,starter — replace with your own
+LFMC 90° elbow,"1/2""",each,6.48,,electrical,starter — replace with your own
+LFMC 45° elbow,"1/2""",each,5.52,,electrical,starter — replace with your own
+LFMC 30° elbow,"1/2""",each,5.19,,electrical,starter — replace with your own
+LFMC 22.5° elbow,"1/2""",each,4.86,,electrical,starter — replace with your own
+LFMC 11.25° elbow,"1/2""",each,4.86,,electrical,starter — replace with your own
+LFMC bend 90°,"1/2""",each,0.00,0.09,electrical,starter — replace with your own
+LFMC bend 45°,"1/2""",each,0.00,0.09,electrical,starter — replace with your own
+LFMC bend 30°,"1/2""",each,0.00,0.09,electrical,starter — replace with your own
+LFMC bend 22.5°,"1/2""",each,0.00,0.09,electrical,starter — replace with your own
+LFMC bend 11.25°,"1/2""",each,0.00,0.09,electrical,starter — replace with your own
+LFMC offset (by hand),"1/2""",each,0.00,0.135,electrical,starter — replace with your own
+LFMC,"3/4""",ft,0.65,,electrical,starter — replace with your own
+LFMC coupling,"3/4""",each,1.26,,electrical,starter — replace with your own
+LFMC connector (liquidtight),"3/4""",each,1.62,,electrical,starter — replace with your own
+LFMC offset,"3/4""",each,6.90,,electrical,starter — replace with your own
+LFMC 90° elbow,"3/4""",each,8.64,,electrical,starter — replace with your own
+LFMC 45° elbow,"3/4""",each,7.35,,electrical,starter — replace with your own
+LFMC 30° elbow,"3/4""",each,6.90,,electrical,starter — replace with your own
+LFMC 22.5° elbow,"3/4""",each,6.48,,electrical,starter — replace with your own
+LFMC 11.25° elbow,"3/4""",each,6.48,,electrical,starter — replace with your own
+LFMC bend 90°,"3/4""",each,0.00,0.108,electrical,starter — replace with your own
+LFMC bend 45°,"3/4""",each,0.00,0.108,electrical,starter — replace with your own
+LFMC bend 30°,"3/4""",each,0.00,0.108,electrical,starter — replace with your own
+LFMC bend 22.5°,"3/4""",each,0.00,0.108,electrical,starter — replace with your own
+LFMC bend 11.25°,"3/4""",each,0.00,0.108,electrical,starter — replace with your own
+LFMC offset (by hand),"3/4""",each,0.00,0.162,electrical,starter — replace with your own
+LFMC,"1""",ft,1.06,,electrical,starter — replace with your own
+LFMC coupling,"1""",each,1.98,,electrical,starter — replace with your own
+LFMC connector (liquidtight),"1""",each,2.34,,electrical,starter — replace with your own
+LFMC offset,"1""",each,12.96,,electrical,starter — replace with your own
+LFMC 90° elbow,"1""",each,16.20,,electrical,starter — replace with your own
+LFMC 45° elbow,"1""",each,13.77,,electrical,starter — replace with your own
+LFMC 30° elbow,"1""",each,12.96,,electrical,starter — replace with your own
+LFMC 22.5° elbow,"1""",each,12.15,,electrical,starter — replace with your own
+LFMC 11.25° elbow,"1""",each,12.15,,electrical,starter — replace with your own
+LFMC bend 90°,"1""",each,0.00,0.135,electrical,starter — replace with your own
+LFMC bend 45°,"1""",each,0.00,0.135,electrical,starter — replace with your own
+LFMC bend 30°,"1""",each,0.00,0.135,electrical,starter — replace with your own
+LFMC bend 22.5°,"1""",each,0.00,0.135,electrical,starter — replace with your own
+LFMC bend 11.25°,"1""",each,0.00,0.135,electrical,starter — replace with your own
+LFMC offset (by hand),"1""",each,0.00,0.203,electrical,starter — replace with your own
+LFMC,"1-1/4""",ft,1.62,,electrical,starter — replace with your own
+LFMC coupling,"1-1/4""",each,3.42,,electrical,starter — replace with your own
+LFMC connector (liquidtight),"1-1/4""",each,4.32,,electrical,starter — replace with your own
+LFMC offset,"1-1/4""",each,20.16,,electrical,starter — replace with your own
+LFMC 90° elbow,"1-1/4""",each,25.20,,electrical,starter — replace with your own
+LFMC 45° elbow,"1-1/4""",each,21.42,,electrical,starter — replace with your own
+LFMC 30° elbow,"1-1/4""",each,20.16,,electrical,starter — replace with your own
+LFMC 22.5° elbow,"1-1/4""",each,18.90,,electrical,starter — replace with your own
+LFMC 11.25° elbow,"1-1/4""",each,18.90,,electrical,starter — replace with your own
+LFMC bend 90°,"1-1/4""",each,0.00,0.18,electrical,starter — replace with your own
+LFMC bend 45°,"1-1/4""",each,0.00,0.18,electrical,starter — replace with your own
+LFMC bend 30°,"1-1/4""",each,0.00,0.18,electrical,starter — replace with your own
+LFMC bend 22.5°,"1-1/4""",each,0.00,0.18,electrical,starter — replace with your own
+LFMC bend 11.25°,"1-1/4""",each,0.00,0.18,electrical,starter — replace with your own
+LFMC offset (by hand),"1-1/4""",each,0.00,0.27,electrical,starter — replace with your own
+LFMC,"1-1/2""",ft,1.96,,electrical,starter — replace with your own
+LFMC coupling,"1-1/2""",each,4.50,,electrical,starter — replace with your own
+LFMC connector (liquidtight),"1-1/2""",each,5.76,,electrical,starter — replace with your own
+LFMC offset,"1-1/2""",each,25.92,,electrical,starter — replace with your own
+LFMC 90° elbow,"1-1/2""",each,32.40,,electrical,starter — replace with your own
+LFMC 45° elbow,"1-1/2""",each,27.54,,electrical,starter — replace with your own
+LFMC 30° elbow,"1-1/2""",each,25.92,,electrical,starter — replace with your own
+LFMC 22.5° elbow,"1-1/2""",each,24.30,,electrical,starter — replace with your own
+LFMC 11.25° elbow,"1-1/2""",each,24.30,,electrical,starter — replace with your own
+LFMC bend 90°,"1-1/2""",each,0.00,0.225,electrical,starter — replace with your own
+LFMC bend 45°,"1-1/2""",each,0.00,0.225,electrical,starter — replace with your own
+LFMC bend 30°,"1-1/2""",each,0.00,0.225,electrical,starter — replace with your own
+LFMC bend 22.5°,"1-1/2""",each,0.00,0.225,electrical,starter — replace with your own
+LFMC bend 11.25°,"1-1/2""",each,0.00,0.225,electrical,starter — replace with your own
+LFMC offset (by hand),"1-1/2""",each,0.00,0.338,electrical,starter — replace with your own
+LFMC,"2""",ft,2.53,,electrical,starter — replace with your own
+LFMC coupling,"2""",each,6.66,,electrical,starter — replace with your own
+LFMC connector (liquidtight),"2""",each,8.64,,electrical,starter — replace with your own
+LFMC offset,"2""",each,40.32,,electrical,starter — replace with your own
+LFMC 90° elbow,"2""",each,50.40,,electrical,starter — replace with your own
+LFMC 45° elbow,"2""",each,42.84,,electrical,starter — replace with your own
+LFMC 30° elbow,"2""",each,40.32,,electrical,starter — replace with your own
+LFMC 22.5° elbow,"2""",each,37.80,,electrical,starter — replace with your own
+LFMC 11.25° elbow,"2""",each,37.80,,electrical,starter — replace with your own
+LFMC bend 90°,"2""",each,0.00,0.315,electrical,starter — replace with your own
+LFMC bend 45°,"2""",each,0.00,0.315,electrical,starter — replace with your own
+LFMC bend 30°,"2""",each,0.00,0.315,electrical,starter — replace with your own
+LFMC bend 22.5°,"2""",each,0.00,0.315,electrical,starter — replace with your own
+LFMC bend 11.25°,"2""",each,0.00,0.315,electrical,starter — replace with your own
+LFMC offset (by hand),"2""",each,0.00,0.473,electrical,starter — replace with your own
+LFMC,"2-1/2""",ft,4.91,,electrical,starter — replace with your own
+LFMC coupling,"2-1/2""",each,16.20,,electrical,starter — replace with your own
+LFMC connector (liquidtight),"2-1/2""",each,21.60,,electrical,starter — replace with your own
+LFMC offset,"2-1/2""",each,92.16,,electrical,starter — replace with your own
+LFMC 90° elbow,"2-1/2""",each,115.20,,electrical,starter — replace with your own
+LFMC 45° elbow,"2-1/2""",each,97.92,,electrical,starter — replace with your own
+LFMC 30° elbow,"2-1/2""",each,92.16,,electrical,starter — replace with your own
+LFMC 22.5° elbow,"2-1/2""",each,86.40,,electrical,starter — replace with your own
+LFMC 11.25° elbow,"2-1/2""",each,86.40,,electrical,starter — replace with your own
+LFMC,"3""",ft,5.92,,electrical,starter — replace with your own
+LFMC coupling,"3""",each,19.80,,electrical,starter — replace with your own
+LFMC connector (liquidtight),"3""",each,27.00,,electrical,starter — replace with your own
+LFMC offset,"3""",each,129.60,,electrical,starter — replace with your own
+LFMC 90° elbow,"3""",each,162.00,,electrical,starter — replace with your own
+LFMC 45° elbow,"3""",each,137.70,,electrical,starter — replace with your own
+LFMC 30° elbow,"3""",each,129.60,,electrical,starter — replace with your own
+LFMC 22.5° elbow,"3""",each,121.50,,electrical,starter — replace with your own
+LFMC 11.25° elbow,"3""",each,121.50,,electrical,starter — replace with your own
+LFMC,"3-1/2""",ft,7.69,,electrical,starter — replace with your own
+LFMC coupling,"3-1/2""",each,27.00,,electrical,starter — replace with your own
+LFMC connector (liquidtight),"3-1/2""",each,36.00,,electrical,starter — replace with your own
+LFMC offset,"3-1/2""",each,178.56,,electrical,starter — replace with your own
+LFMC 90° elbow,"3-1/2""",each,223.20,,electrical,starter — replace with your own
+LFMC 45° elbow,"3-1/2""",each,189.72,,electrical,starter — replace with your own
+LFMC 30° elbow,"3-1/2""",each,178.56,,electrical,starter — replace with your own
+LFMC 22.5° elbow,"3-1/2""",each,167.40,,electrical,starter — replace with your own
+LFMC 11.25° elbow,"3-1/2""",each,167.40,,electrical,starter — replace with your own
+LFMC,"4""",ft,8.57,,electrical,starter — replace with your own
+LFMC coupling,"4""",each,30.60,,electrical,starter — replace with your own
+LFMC connector (liquidtight),"4""",each,41.40,,electrical,starter — replace with your own
+LFMC offset,"4""",each,224.64,,electrical,starter — replace with your own
+LFMC 90° elbow,"4""",each,280.80,,electrical,starter — replace with your own
+LFMC 45° elbow,"4""",each,238.68,,electrical,starter — replace with your own
+LFMC 30° elbow,"4""",each,224.64,,electrical,starter — replace with your own
+LFMC 22.5° elbow,"4""",each,210.60,,electrical,starter — replace with your own
+LFMC 11.25° elbow,"4""",each,210.60,,electrical,starter — replace with your own
 PVC conduit,"1/2""",ft,0.28,,electrical,starter — replace with your own
 PVC coupling,"1/2""",each,0.24,,electrical,starter — replace with your own
 PVC terminal adapter,"1/2""",each,0.28,,electrical,starter — replace with your own

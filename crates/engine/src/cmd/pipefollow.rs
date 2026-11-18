@@ -85,6 +85,12 @@ pub(crate) struct Rules {
     pub grid_linetypes: Vec<String>,
     /// Pieces followed per sheet, at most.
     pub max_followed: usize,
+    /// Layers a print's import puts linework on by its look (walls for a heavy line, annotation
+    /// for a short one): on a trade's plan over its screened architecture its dark pen there is
+    /// the trade's, whatever `never_layers` says.
+    pub trade_pen_layers: Vec<String>,
+    /// Where `trade_pen_layers` comes from.
+    pub trade_pen_source: String,
 }
 
 impl Default for Rules {
@@ -113,6 +119,8 @@ impl Default for Rules {
             never_layers: Vec::new(),
             grid_linetypes: Vec::new(),
             max_followed: 20_000,
+            trade_pen_layers: Vec::new(),
+            trade_pen_source: String::new(),
         }
     }
 }
@@ -159,6 +167,10 @@ pub(crate) struct Line<'a> {
     /// The system and size of each tag that reaches it: one of another kind stops the
     /// following there.
     pub near_tags: Vec<String>,
+    /// Drawn in the trade's dark pen over a screened architectural background, on a layer the
+    /// import guessed by its look (`trade_pen_layers`: walls for a heavy line, annotation for a
+    /// short one): that layer says nothing.
+    pub trade_pen: bool,
 }
 
 /// Whether two tags name the same pipe: the same system, and the same size where both give one
@@ -427,7 +439,7 @@ impl Sheet<'_> {
     fn never(&self, line: usize) -> Option<&'static str> {
         let l = self.lines.get(line)?;
         let pen = l.pen.as_ref()?;
-        if self.rules.never_layers.iter().any(|w| !w.is_empty() && pen.layer.contains(&w.to_ascii_uppercase())) {
+        if !l.trade_pen && self.rules.never_layers.iter().any(|w| !w.is_empty() && pen.layer.contains(&w.to_ascii_uppercase())) {
             return Some("an annotation or architectural layer");
         }
         if self.rules.grid_linetypes.iter().any(|w| !w.is_empty() && pen.pattern.contains(&w.to_ascii_uppercase())) {

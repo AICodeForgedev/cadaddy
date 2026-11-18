@@ -27,7 +27,10 @@
     "reach_ft": 6.0,
     "min_size_in": 3.0,
     "basis": "code and trade practice: a horizontal drain above grade empties into a stack or the building drain (IPC chapter 7), so each storey's drains no stack serves are carried down by a stack at their point nearest the building drain, standing on the lowest floor and going on below the slab into it; the stack is not smaller than the largest branch it serves (IPC 710.1.2) nor 3 in. where it serves a water closet (IPC 710.1.4); drains within reach of a stack are joined to it by a level arm falling to it",
-    "arm_basis": "trade practice: a storey's drains beside a stack are joined to it by a level arm falling to it at the code's slope (IPC 704.1)"
+    "arm_basis": "trade practice: a storey's drains beside a stack are joined to it by a level arm falling to it at the code's slope (IPC 704.1)",
+    "offset_systems": ["SAN", "V"],
+    "offset_reach_ft": 40.0,
+    "offset_basis": "riser practice (fix-stack-offset-ignored): a stack exists on a floor only where that floor's plan draws one; where a floor whose plan draws a stack of the line elsewhere (and has no drains of its own at the upper stack's place) lies under a stack, the stack is offset in the floor space above it to the nearest stack that floor draws (within 40 ft, company default), falling at the code's slope (IPC 704.1; a drainage offset above the lowest branch is sized as a building drain, IPC 711.2), never carried down through its rooms; check the offset against the riser diagram"
   },
   "stack_tags": {
     "about": "A stack or riser tag the plumbing plans letter: its size, its line and its direction (`4\" SAN UP`, `3\" VENT STACK`, `2\" CW UP`, `4\" W DN`) is a vertical run through the storeys it names",
@@ -39,7 +42,22 @@
       {"words": ["CW", "DCW"], "system": "CW"}
     ],
     "up_words": ["UP", "STACK", "STACKS", "RISER", "VTR"],
-    "down_words": ["DN", "DOWN"]
+    "down_words": ["DN", "DOWN"],
+    "phrases": [
+      {"phrase": "HOT WATER RETURN", "system": "HWR"},
+      {"phrase": "HOT WATER RECIRCULATION", "system": "HWR"},
+      {"phrase": "HOT WATER CIRCULATION", "system": "HWR"},
+      {"phrase": "DOMESTIC HOT WATER", "system": "HW"},
+      {"phrase": "HOT WATER", "system": "HW"},
+      {"phrase": "DOMESTIC COLD WATER", "system": "CW"},
+      {"phrase": "COLD WATER", "system": "CW"}
+    ],
+    "to_words": ["TO"],
+    "from_words": ["FROM"],
+    "and_words": ["AND", "&"],
+    "floor_words": ["FLOOR", "FLOORS", "FLR", "LEVEL", "LEVELS", "LVL"],
+    "ceiling_words": ["CEILING", "CEILINGS", "CLG"],
+    "skip_words": ["THE"]
   },
   "fixture_legs": {
     "about": "Each fixture connection's vertical leg to the run that serves it (fix-plumbing-no-vertical-pipe): water from the main's height down the wet wall to the fixture's supply rough-in, waste from the trap arm down to the drain below, vent from the trap arm up to the vent run; where the run is not under or over the fixture, a level arm at the run's height (a drain's falling to it) joins the leg to it, and a riser in reach is joined by a level arm at the fixture's rough-in",
@@ -63,7 +81,12 @@
     "leg_basis": "code and trade practice: every fixture connection has its vertical leg to the run that serves it: its water dropped from the main in the wet wall to the fixture's supply stop, its waste from the trap arm down to the drain (IPC 704.1), its vent from the trap arm up to the vent run above the flood rim (IPC 905.4); sized from the fixture schedule's connection sizes, else the code's fixture branch sizes (IPC Tables 604.5 and 709.1)",
     "riser_basis": "trade practice: a fixture beside a stack or riser of its line is joined to it by a level arm at its rough-in (a waste arm falling to the stack), the stack carrying the line between storeys",
     "min_leg_in": 3.0,
-    "joint_ft": 1.0
+    "joint_ft": 1.0,
+    "wall_reach_in": 30.0,
+    "floor_outlet_in": 0.0,
+    "end_clear_in": 2.0,
+    "spread_in": {"HW": -4.0, "CW": 4.0},
+    "wall_basis": "trade practice: a fixture's water drops and its vent rise in the wall behind it (the stud cavity or chase), at its supply and trap position projected onto that wall, each joined to the fixture by its horizontal stub-out (the trap arm for its waste); hot on the left and cold on the right as one faces the fixture; only a floor outlet (a water closet's, a tub's or shower's drain, a floor drain) drops through the floor at the fixture's outlet; a leg never stands free in a room"
   },
   "fixture_systems": ["CW", "HW", "SAN"],
   "fixture_systems_basis": "trade practice: domestic cold and hot water and sanitary branches on a floor are run to its fixtures; a floor whose plan draws them and has no fixture is a gap in what was read (vent, gas, storm and the risers through a floor serve no fixture of that floor)",
@@ -109,6 +132,8 @@
     "reach_ft": 150.0,
     "share_ft": 8.0,
     "joint_ft": 1.0,
+    "exact_joint_in": 1.0,
+    "_exact_joint_in": "A fixture's known drain connection (a tub's drain end, a water closet's outlet, Q6757) is a point, not about where the fixture is: the arm to it is laid however short it is (down to this), a 7 in arm from the stack behind a tub's drain end being its arm.",
     "room_margin_ft": 1.0,
     "sample_ft": 1.0,
     "min_piece_ft": 2.0,

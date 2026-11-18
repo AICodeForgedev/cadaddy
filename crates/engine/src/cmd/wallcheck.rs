@@ -81,6 +81,22 @@ pub struct Rules {
     /// there, it is equipment or casework standing against the wall (Q6670).
     #[serde(default = "hung_free_end_clear_ft")]
     pub hung_free_end_clear_ft: f64,
+    /// A wall read off a plan agrees with its type's legend thickness within this (inches);
+    /// farther apart, its drawn faces are weighed against the plan's wall pen (Q6764).
+    #[serde(default = "type_fit_in")]
+    pub type_fit_in: f64,
+    /// A plan's wall pen is the lightest pen drawing at least this share of its walls' faces (by
+    /// length): a face drawn lighter is a layer line inside a wall read as its face (Q6764).
+    #[serde(default = "wall_pen_share")]
+    pub wall_pen_share: f64,
+}
+
+fn type_fit_in() -> f64 {
+    0.25
+}
+
+fn wall_pen_share() -> f64 {
+    0.25
 }
 
 fn hung_free_end_clear_ft() -> f64 {
@@ -113,6 +129,8 @@ impl Default for Rules {
             free_standing_shell_clear_ft: free_standing_shell_clear_ft(),
             free_standing_room_min_ft: free_standing_room_min_ft(),
             hung_free_end_clear_ft: hung_free_end_clear_ft(),
+            type_fit_in: type_fit_in(),
+            wall_pen_share: wall_pen_share(),
         }
     }
 }

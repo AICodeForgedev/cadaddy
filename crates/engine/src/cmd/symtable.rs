@@ -180,7 +180,37 @@ pub struct LibSymbol {
     pub universal: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub sets: u32,
+    /// Its form, when its copies are known by it whatever their bars' length (Q6707).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Form>,
 }
+
+/// A drawing known by its form, not its exact strokes (Q6707): a ring of a size on paper with
+/// parallel bars across it in pairs, each pair either side of the ring's middle, the bars of any
+/// length in a range. A duplex receptacle's bars run from the wall it is on through its ring, or
+/// through it and out both sides, or stop at its round, as each set draws it; its ring is a
+/// circle, or a round outline of many short sides.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Form {
+    /// The ring's radius on paper, inches: least and most.
+    pub ring_in: [f64; 2],
+    /// Bars across it: two (a pair) or four (two pairs).
+    pub bars: usize,
+    /// The two bars of a pair apart, shares of the ring's radius: least and most.
+    pub gap_r: [f64; 2],
+    /// A bar's length, shares of the ring's radius: least and most.
+    pub len_r: [f64; 2],
+}
+
+impl Form {
+    fn sane(&self) -> bool {
+        let range = |v: [f64; 2]| v.iter().all(|x| x.is_finite()) && v[0] > 0.0 && v[0] <= v[1] && v[1] <= 100.0;
+        range(self.ring_in) && range(self.gap_r) && range(self.len_r) && (2..=MAX_FORM_BARS).contains(&self.bars) && self.bars.is_multiple_of(2)
+    }
+}
+
+/// Bars a form asks for, at most.
+const MAX_FORM_BARS: usize = 8;
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
@@ -198,6 +228,8 @@ struct LibraryFile {
     legend_disciplines: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     line_type_rows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    piping_legend_disciplines: Vec<String>,
     #[serde(default)]
     symbols: Vec<LibSymbol>,
 }
@@ -230,6 +262,14 @@ pub(crate) fn legend_disciplines() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The sheet disciplines whose legends key their own trade's piping marks and never an electrical
+/// plan's (the shipped library's `piping_legend_disciplines`, Q6707): plumbing, fire protection.
+pub(crate) fn piping_legend_disciplines() -> Vec<String> {
+    serde_json::from_str::<LibraryFile>(SHIPPED)
+        .map(|f| f.piping_legend_disciplines.iter().map(|d| d.trim().to_ascii_uppercase()).filter(|d| !d.is_empty()).take(32).collect())
+        .unwrap_or_default()
+}
+
 /// The sheet disciplines whose plans the set's electrical legends and the library speak for
 /// (the shipped library's `plan_disciplines`).
 pub(crate) fn plan_disciplines() -> Vec<String> {
@@ -249,6 +289,9 @@ fn parse_library(text: &str, learned: bool) -> Vec<(LibSymbol, bool)> {
             s.strokes.retain(|st| st.piece().is_some());
             s.strokes.truncate(MAX_STROKES);
             s.letters = clean_letters(&s.letters);
+            if s.form.is_some_and(|f| !f.sane()) {
+                s.form = None;
+            }
             let drawn = !s.strokes.is_empty() || !s.letters.is_empty();
             (!s.name.is_empty() && !s.kind.is_empty() && drawn).then_some((s, learned))
         })
@@ -396,6 +439,9 @@ pub struct Entry {
     /// Written into the shared library already (an answer's drawing).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub promoted: bool,
+    /// Its form (the library's): its copies are found by it too, whatever their bars' length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Form>,
 }
 
 impl Entry {
@@ -422,6 +468,7 @@ impl Entry {
             "off_reason": if self.off_reason.is_empty() { Value::Null } else { json!(self.off_reason) },
             "shown_as": if self.shown_as.is_empty() { Value::Null } else { json!(self.shown_as) },
             "strokes": self.strokes.len(), "letters": self.letters,
+            "form": self.form.map_or(Value::Null, |f| json!({"ring_in": f.ring_in, "bars": f.bars, "gap_r": f.gap_r, "len_r": f.len_r})),
         })
     }
 }
@@ -579,6 +626,7 @@ fn library_entry(s: &LibSymbol, learned: bool) -> Entry {
         source: format!("symbol library: {}", s.name),
         confirmed: "library".into(),
         shown_as: if s.universal && !s.strokes.is_empty() { s.name.clone() } else { String::new() },
+        form: s.form,
         ..Entry::default()
     }
 }
@@ -595,10 +643,11 @@ pub(crate) fn calibrate(t: &mut Table, lib: &[(LibSymbol, bool)], legend: &[Lege
         if t.get(&e.id).is_none() {
             n += usize::from(t.add(e, JOB, "the shared symbol library"));
         } else if !t.touched(&e.id) {
-            let (strokes, letters) = (e.strokes.clone(), e.letters.clone());
+            let (strokes, letters, form) = (e.strokes.clone(), e.letters.clone(), e.form);
             n += usize::from(t.change(&e.id, JOB, "the shared symbol library's drawing changed", "drawing", |x| {
                 x.strokes = strokes;
                 x.letters = letters;
+                x.form = form;
             }));
         }
     }
@@ -631,20 +680,28 @@ pub(crate) fn calibrate(t: &mut Table, lib: &[(LibSymbol, bool)], legend: &[Lege
     }
     // The set's legend speaks for its kinds and drawings: the library's drawing of a kind the
     // legend draws its own way, or the library drawing it gives another meaning, is off here.
-    let legend_rows: Vec<(String, String, String)> =
-        t.entries.iter().filter(|e| e.origin == "legend" && !e.off).map(|e| (e.kind.clone(), signature(&e.strokes), e.source.clone())).collect();
-    let library_ids: Vec<(String, String, String)> =
-        t.entries.iter().filter(|e| e.on_paper() && !e.off).map(|e| (e.id.clone(), e.kind.clone(), signature(&e.strokes))).collect();
-    for (id, kind, sig) in library_ids {
+    // A row that draws the kind in the library's form (a duplex's ring and bars, its bars its own
+    // length) draws it the library's way (Q6707): the form's copies are that row's.
+    let legend_rows: Vec<(String, String, String, Vec<Stroke>)> = t
+        .entries
+        .iter()
+        .filter(|e| e.origin == "legend" && !e.off)
+        .map(|e| (e.kind.clone(), signature(&e.strokes), e.source.clone(), e.strokes.clone()))
+        .collect();
+    let library_ids: Vec<(String, String, String, Option<Form>)> =
+        t.entries.iter().filter(|e| e.on_paper() && !e.off).map(|e| (e.id.clone(), e.kind.clone(), signature(&e.strokes), e.form)).collect();
+    for (id, kind, sig, form) in library_ids {
         if t.touched(&id) {
             continue;
         }
-        let other = legend_rows.iter().find(|(k, s, _)| !sig.is_empty() && *s == sig && !k.eq_ignore_ascii_case(&kind));
-        let same_kind: Vec<&(String, String, String)> = legend_rows.iter().filter(|(k, _, _)| k.eq_ignore_ascii_case(&kind)).collect();
+        let other = legend_rows.iter().find(|(k, s, _, _)| !sig.is_empty() && *s == sig && !k.eq_ignore_ascii_case(&kind));
+        let same_kind: Vec<&(String, String, String, Vec<Stroke>)> =
+            legend_rows.iter().filter(|(k, _, _, _)| k.eq_ignore_ascii_case(&kind)).collect();
+        let in_form = |st: &[Stroke]| form.is_some_and(|f| form_fit(&f, st).is_some());
         let why = match other {
-            Some((_, _, src)) => Some(format!("the set's legend gives this drawing another meaning ({src})")),
-            None if !same_kind.is_empty() && same_kind.iter().all(|(_, s, _)| *s != sig) => {
-                same_kind.first().map(|(_, _, src)| format!("the set's legend draws {kind} its own way ({src})"))
+            Some((_, _, src, _)) => Some(format!("the set's legend gives this drawing another meaning ({src})")),
+            None if !same_kind.is_empty() && same_kind.iter().all(|(_, s, _, st)| *s != sig && !in_form(st)) => {
+                same_kind.first().map(|(_, _, src, _)| format!("the set's legend draws {kind} its own way ({src})"))
             }
             None => None,
         };
@@ -719,6 +776,8 @@ pub(crate) fn unit_for(e: &Entry, sh: &SheetUnits) -> Option<f64> {
 /// schedule tables, its title block, its typical-room views), its units.
 pub(crate) struct SheetScene {
     pub pieces: Vec<(Piece, u64)>,
+    /// Its rings ([`ring_of`]): middle, radius and the handle of the object drawing each.
+    pub rings: Vec<(Vec2, f64, u64)>,
     pub texts: Vec<TextItem>,
     pub area: [f64; 4],
     pub exclude: Vec<[f64; 4]>,
@@ -988,6 +1047,66 @@ pub(crate) fn search(t: &Table, sc: &SheetScene) -> SheetFound {
             out.hits.push(Hit { entry: ei, at: f.at, size: f.size, turn: f.turn, cue, handles, drawn });
         }
     }
+    // The forms (Q6707): each ring of a form's size with its bars across it, whatever their
+    // length, where no drawing was found already. A form with more bars first (a quad's two
+    // pairs before a duplex's one). A copy is the entry's, or the set's legend row of its kind
+    // that draws it in that form (the set's own words for it).
+    if let Some(paper) = sc.units.paper() {
+        let mut forms: Vec<(usize, Form)> =
+            t.entries.iter().enumerate().filter(|(_, e)| !e.off).filter_map(|(i, e)| e.form.map(|f| (i, f))).collect();
+        forms.sort_by(|a, b| b.1.bars.cmp(&a.1.bars).then(a.0.cmp(&b.0)));
+        let target: Vec<usize> = forms.iter().map(|(i, f)| form_row(t, *i, f)).collect();
+        let reach = forms.iter().map(|(_, f)| f.len_r[1]).fold(0.0, f64::max);
+        let mut taken: Vec<(Vec2, f64)> = Vec::new();
+        for (c, r, h) in sc.rings.iter().filter(|(c, r, _)| keep(*c) && r.is_finite() && *r > 0.0) {
+            if out.hits.len() >= MAX_SHEET_HITS {
+                break;
+            }
+            // A drawing found there already, or a ring of this copy (a circle drawn twice).
+            if out.hits.iter().any(|x| x.at.dist(*c) <= 0.6 * x.size.max(2.0 * r)) || taken.iter().any(|(p, rr)| p.dist(*c) <= rr.max(*r)) {
+                continue;
+            }
+            let near: Vec<(usize, Vec2, Vec2)> = piece_grid
+                .near(*c, reach * r)
+                .into_iter()
+                .filter_map(|k| match pieces.get(k) {
+                    Some((Piece::Seg(a, b), _)) => Some((k, *a, *b)),
+                    _ => None,
+                })
+                .collect();
+            for ((_, f), &ei) in forms.iter().zip(target.iter()) {
+                let r_in = r / paper;
+                if !(f.ring_in[0]..=f.ring_in[1]).contains(&r_in) {
+                    continue;
+                }
+                let (pairs, bars, turn) = bars_across(f, *c, *r, &near);
+                if pairs * 2 < f.bars {
+                    continue;
+                }
+                let mut handles: Vec<u64> = vec![*h];
+                let mut drawn: Vec<Stroke> = vec![Stroke::Round([0.0, 0.0, *r])];
+                for k in &bars {
+                    let Some((p, hk)) = pieces.get(*k) else { continue };
+                    used.insert(*k);
+                    if handles.len() < MAX_HIT_HANDLES && !handles.contains(hk) {
+                        handles.push(*hk);
+                    }
+                    if let Piece::Seg(a, b) = *p {
+                        drawn.push(Stroke::Seg([a.x - c.x, a.y - c.y, b.x - c.x, b.y - c.y]));
+                    }
+                }
+                // The ring's own sides (a round outline of short pieces) are this copy's too.
+                for k in piece_grid.near(*c, 1.2 * r) {
+                    if pieces.get(k).is_some_and(|(p, hk)| hk == h && middle(p).dist(*c) <= 1.2 * r) {
+                        used.insert(k);
+                    }
+                }
+                out.hits.push(Hit { entry: ei, at: *c, size: FORM_SIZE_R * r, turn, cue: "its form (a ring with bars across it)", handles, drawn });
+                taken.push((*c, *r));
+                break;
+            }
+        }
+    }
     // The lettering-only entries (a switch's `S`): each such lettering on the wall it is by.
     for (i, e) in t.entries.iter().enumerate().filter(|(_, e)| !e.off && e.strokes.is_empty() && !e.letters.is_empty()) {
         for tx in &texts {
@@ -1151,6 +1270,255 @@ fn clusters(pieces: &[(Piece, u64)], used: &BTreeSet<usize>, max: f64, hits: &[H
         out.push(Cluster { at, size, signature: signature(&strokes), strokes, handles });
     }
     out
+}
+
+// ─── Forms: a ring with bars across it (Q6707) ───────────────────────────────
+
+/// A form's copy is this many of its ring's radii across (a duplex's ring and the bars by it).
+const FORM_SIZE_R: f64 = 3.0;
+/// A round outline: this many corners at least, each this near its mean distance from the
+/// outline's middle (a share of it), no wider turn round the middle than this between two
+/// corners; and an open one ends this near its start (a share of its radius).
+const MIN_RING_CORNERS: usize = 8;
+const MAX_RING_CORNERS: usize = 256;
+const RING_ROUND: f64 = 0.12;
+const RING_TURN_DEG: f64 = 70.0;
+const RING_OPEN_END: f64 = 0.2;
+/// An arc this long (degrees) at least is a ring.
+const RING_ARC_DEG: f64 = 300.0;
+/// A bar covers this share of its chord either side of the ring's middle, and reaches the round
+/// on one side to within this share of the radius at least.
+const BAR_COVER: f64 = 0.5;
+const BAR_REACH: f64 = 0.25;
+/// Two bars this far off one line (a share of the radius) are one; a pair's two bars this far
+/// from even either side of the middle at most.
+const BAR_SAME: f64 = 0.06;
+const BAR_EVEN: f64 = 0.2;
+/// Bars this far from parallel (radians) are not along one direction.
+const BAR_PARALLEL: f64 = 0.08;
+
+/// The middle and radius of a round outline through `points` (closed, or open with its ends
+/// near each other): many corners, each about as far from the middle, all the way round it.
+pub(crate) fn round_outline(points: &[Vec2], closed: bool) -> Option<(Vec2, f64)> {
+    let mut pts: Vec<Vec2> = points.iter().take(MAX_RING_CORNERS + 1).copied().filter(|p| p.is_finite()).collect();
+    if pts.len() > MAX_RING_CORNERS {
+        return None;
+    }
+    let (first, last) = (*pts.first()?, *pts.last()?);
+    let span = pts.iter().map(|p| p.dist(first)).fold(0.0, f64::max);
+    if pts.len() > 1 && first.dist(last) <= 1e-6 * span.max(1e-12) {
+        pts.pop();
+    }
+    if pts.len() < MIN_RING_CORNERS {
+        return None;
+    }
+    let n = pts.len() as f64;
+    let c = pts.iter().fold(Vec2::new(0.0, 0.0), |a, p| a + *p) * (1.0 / n);
+    let ds: Vec<f64> = pts.iter().map(|p| p.dist(c)).collect();
+    let m = ds.iter().sum::<f64>() / n;
+    if !(m.is_finite() && m > 0.0) || ds.iter().any(|d| (d - m).abs() > RING_ROUND * m) {
+        return None;
+    }
+    if !closed && first.dist(last) > RING_OPEN_END * m {
+        return None;
+    }
+    let mut angles: Vec<f64> = pts.iter().map(|p| (p.y - c.y).atan2(p.x - c.x)).collect();
+    angles.sort_by(f64::total_cmp);
+    let wrap = match (angles.first(), angles.last()) {
+        (Some(a), Some(b)) => a + std::f64::consts::TAU - b,
+        _ => return None,
+    };
+    let widest = angles.windows(2).filter_map(|w| if let [a, b] = w { Some(b - a) } else { None }).fold(wrap, f64::max);
+    (widest <= RING_TURN_DEG.to_radians()).then_some((c, m))
+}
+
+/// The ring an object draws, if it is one: a circle, an arc nearly all the way round, or a
+/// polyline that is a round outline (a print's circle drawn as short sides), or two half circles.
+pub(crate) fn ring_of(kind: &cadaddy_doc::EntityKind) -> Option<(Vec2, f64)> {
+    use cadaddy_doc::EntityKind as K;
+    let ok = |c: Vec2, r: f64| (c.is_finite() && r.is_finite() && r > 0.0).then_some((c, r));
+    match kind {
+        K::Circle(c) => ok(Vec2::new(c.center.x, c.center.y), c.radius),
+        K::Arc(a) => {
+            let sweep = (a.end - a.start).rem_euclid(std::f64::consts::TAU);
+            if sweep.is_finite() && sweep.to_degrees() >= RING_ARC_DEG { ok(Vec2::new(a.center.x, a.center.y), a.radius) } else { None }
+        }
+        K::LwPolyline(pl) => {
+            if pl.vertices.iter().take(MAX_RING_CORNERS).any(|v| v.bulge.abs() > 1e-6) {
+                // Two half circles (each side bulging a half turn).
+                return match pl.vertices.as_slice() {
+                    [a, b] | [a, b, _] if (a.bulge.abs() - 1.0).abs() <= 0.05 && (b.bulge.abs() - 1.0).abs() <= 0.05 && a.bulge * b.bulge > 0.0 => {
+                        ok((a.p + b.p) * 0.5, a.p.dist(b.p) / 2.0)
+                    }
+                    _ => None,
+                };
+            }
+            let pts: Vec<Vec2> = pl.vertices.iter().take(MAX_RING_CORNERS + 1).map(|v| v.p).collect();
+            round_outline(&pts, pl.closed)
+        }
+        _ => None,
+    }
+}
+
+/// The rings a drawing's strokes make, each with the strokes that draw it: its circles, and its
+/// straight pieces joined end to end into a round outline.
+fn stroke_rings(strokes: &[Stroke]) -> Vec<(Vec2, f64, Vec<usize>)> {
+    let mut out: Vec<(Vec2, f64, Vec<usize>)> = Vec::new();
+    let segs: Vec<(usize, Vec2, Vec2)> = strokes
+        .iter()
+        .take(MAX_STROKES)
+        .enumerate()
+        .filter_map(|(i, s)| match s.piece() {
+            Some(Piece::Round(c, r)) => {
+                out.push((c, r, vec![i]));
+                None
+            }
+            Some(Piece::Seg(a, b)) => Some((i, a, b)),
+            None => None,
+        })
+        .collect();
+    let size = segs.iter().flat_map(|(_, a, b)| [*a, *b]).fold(0.0, |m: f64, p| m.max(p.x.abs()).max(p.y.abs()));
+    let tol = 1e-3 * size.max(1e-12);
+    // Join pieces that share an end.
+    let mut parent: Vec<usize> = (0..segs.len()).collect();
+    fn root(parent: &[usize], mut i: usize) -> usize {
+        for _ in 0..parent.len() {
+            match parent.get(i) {
+                Some(&p) if p != i => i = p,
+                _ => break,
+            }
+        }
+        i
+    }
+    for i in 0..segs.len() {
+        for j in (i + 1)..segs.len() {
+            let (Some((_, a, b)), Some((_, c, d))) = (segs.get(i), segs.get(j)) else { continue };
+            if [a, b].iter().any(|p| p.dist(*c) <= tol || p.dist(*d) <= tol) {
+                let (ra, rb) = (root(&parent, i), root(&parent, j));
+                if let Some(slot) = parent.get_mut(ra)
+                    && ra != rb
+                {
+                    *slot = rb;
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for k in 0..segs.len() {
+        groups.entry(root(&parent, k)).or_default().push(k);
+    }
+    for members in groups.values().filter(|m| m.len() >= MIN_RING_CORNERS) {
+        let mut corners: Vec<Vec2> = Vec::new();
+        for (_, a, b) in members.iter().filter_map(|k| segs.get(*k)) {
+            for p in [*a, *b] {
+                if !corners.iter().any(|q| q.dist(p) <= tol) {
+                    corners.push(p);
+                }
+            }
+        }
+        if let Some((c, r)) = round_outline(&corners, true) {
+            out.push((c, r, members.iter().filter_map(|k| segs.get(*k).map(|s| s.0)).collect()));
+        }
+    }
+    out
+}
+
+/// The bars of `f` across the ring (middle `c`, radius `r`) among the straight pieces `segs`
+/// (each its index and ends): pieces of the form's length that cross the ring's middle part, a
+/// pair's half gap or so off its middle, reaching the round on one side at least, paired evenly
+/// either side of the middle along one direction. The most pairs along any direction, their
+/// pieces, and the quarter turn of their direction (0: across, 1: up).
+fn bars_across(f: &Form, c: Vec2, r: f64, segs: &[(usize, Vec2, Vec2)]) -> (usize, Vec<usize>, u8) {
+    // Each candidate: its piece, direction and offset off the middle (signed along that direction).
+    let mut groups: Vec<(Vec2, Vec<(usize, f64)>)> = Vec::new();
+    for (k, a, b) in segs.iter().take(MAX_SHEET_HITS) {
+        let len = a.dist(*b);
+        if !(len.is_finite() && len >= f.len_r[0] * r && len <= f.len_r[1] * r) {
+            continue;
+        }
+        let mut u = (*b - *a) * (1.0 / len);
+        let mut a = *a;
+        if u.x < -1e-12 || (u.x.abs() <= 1e-12 && u.y < 0.0) {
+            u = u * -1.0;
+            a = *b;
+        }
+        let d = u.cross(c - a);
+        if !(d.abs() >= f.gap_r[0] / 2.0 * r && d.abs() <= f.gap_r[1] / 2.0 * r) {
+            continue;
+        }
+        let t = (c - a).dot(u);
+        let (lo, hi) = (-t, len - t);
+        let h = (r * r - d * d).max(0.0).sqrt();
+        if !(lo <= -BAR_COVER * h && hi >= BAR_COVER * h && (lo <= -h + BAR_REACH * r || hi >= h - BAR_REACH * r)) {
+            continue;
+        }
+        match groups.iter_mut().find(|(v, _)| v.cross(u).abs() <= BAR_PARALLEL.sin()) {
+            Some((_, list)) => list.push((*k, d)),
+            None => groups.push((u, vec![(*k, d)])),
+        }
+    }
+    let mut best: (usize, Vec<usize>, u8) = (0, Vec::new(), 0);
+    for (u, list) in &groups {
+        // One line drawn twice is one bar.
+        let mut lines: Vec<(usize, f64)> = Vec::new();
+        for (k, d) in list {
+            if !lines.iter().any(|(_, e)| (e - d).abs() <= BAR_SAME * r) {
+                lines.push((*k, *d));
+            }
+        }
+        let mut neg: Vec<(usize, f64)> = lines.iter().copied().filter(|(_, d)| *d < 0.0).collect();
+        let mut pairs = 0usize;
+        let mut bars: Vec<usize> = Vec::new();
+        for (k, d) in lines.iter().filter(|(_, d)| *d > 0.0) {
+            if let Some(j) = neg.iter().position(|(_, e)| (d + e).abs() <= BAR_EVEN * r) {
+                let (m, _) = neg.swap_remove(j);
+                pairs += 1;
+                bars.extend([*k, m]);
+            }
+        }
+        if pairs > best.0 {
+            best = (pairs, bars, u8::from(u.y.abs() > u.x.abs()));
+        }
+    }
+    best
+}
+
+/// Whether a drawing's strokes are in the form `f` (its ring and bars, whatever their units):
+/// how many of its strokes are neither, the fewest over its rings. None: not in the form.
+pub(crate) fn form_fit(f: &Form, strokes: &[Stroke]) -> Option<usize> {
+    let rings = stroke_rings(strokes);
+    let mut best: Option<usize> = None;
+    for (c, r, ring) in &rings {
+        let segs: Vec<(usize, Vec2, Vec2)> = strokes
+            .iter()
+            .take(MAX_STROKES)
+            .enumerate()
+            .filter(|(i, _)| !ring.contains(i))
+            .filter_map(|(i, s)| match s.piece() {
+                Some(Piece::Seg(a, b)) => Some((i, a, b)),
+                _ => None,
+            })
+            .collect();
+        let (pairs, bars, _) = bars_across(f, *c, *r, &segs);
+        if pairs * 2 >= f.bars {
+            let extra = strokes.len().min(MAX_STROKES).saturating_sub(ring.len() + bars.len());
+            best = Some(best.map_or(extra, |b| b.min(extra)));
+        }
+    }
+    best
+}
+
+/// The entry a form's copies are: the set's legend row of its kind that draws it in the form
+/// (the plainest such row: the fewest other strokes), else the form's own entry `i`.
+fn form_row(t: &Table, i: usize, f: &Form) -> usize {
+    let Some(kind) = t.entries.get(i).map(|e| e.kind.clone()) else { return i };
+    t.entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.origin == "legend" && !e.off && e.kind.eq_ignore_ascii_case(&kind))
+        .filter_map(|(j, e)| form_fit(f, &e.strokes).map(|extra| (extra, e.name.len(), j)))
+        .min()
+        .map_or(i, |(_, _, j)| j)
 }
 
 // ─── Commands ────────────────────────────────────────────────────────────────
@@ -1391,6 +1759,7 @@ pub(crate) fn promote(dir: &std::path::Path, e: &Entry) -> std::result::Result<(
         not_plan_views: Vec::new(),
         legend_disciplines: Vec::new(),
         line_type_rows: Vec::new(),
+        piping_legend_disciplines: Vec::new(),
         symbols: Vec::new(),
     });
     let sig = signature(&strokes);
@@ -1414,7 +1783,16 @@ pub(crate) fn promote(dir: &std::path::Path, e: &Entry) -> std::result::Result<(
         // A promoted drawing of a kind the library draws already is how some sets draw it, not
         // its universal symbol.
         let universal = parse_library(SHIPPED, false).iter().all(|(s, _)| !s.kind.eq_ignore_ascii_case(&e.kind));
-        file.symbols.push(LibSymbol { name, kind: e.kind.clone(), ifc: e.ifc.clone(), strokes, letters: e.letters.clone(), universal, sets: 1 });
+        file.symbols.push(LibSymbol {
+            name,
+            kind: e.kind.clone(),
+            ifc: e.ifc.clone(),
+            strokes,
+            letters: e.letters.clone(),
+            universal,
+            sets: 1,
+            form: None,
+        });
     }
     crate::writefile::check(&path).map_err(|x| format!("{}: {x}", path.display()))?;
     std::fs::create_dir_all(dir).map_err(|x| format!("{}: {x}", dir.display()))?;

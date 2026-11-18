@@ -32,10 +32,12 @@ use super::*;
 use crate::{Result, Session};
 
 pub(crate) mod bodyfollow;
+pub(crate) mod boxcircuit;
 pub(crate) mod boxclear;
 pub(crate) mod build;
 pub(crate) mod follow;
 pub(crate) mod jboxaccess;
+pub(crate) mod place;
 pub(crate) mod splices;
 pub(crate) mod supports;
 
@@ -97,6 +99,10 @@ pub(crate) struct Raceway {
     /// Its connectors take no locknut (they snap into the knockout).
     pub no_locknut: bool,
     pub no_locknut_source: String,
+    /// A run this short or shorter (feet) takes no strap: a flexible whip at its termination
+    /// (Q6748); 0: every run is strapped.
+    pub unsupported_max_ft: f64,
+    pub unsupported_source: String,
 }
 
 impl Raceway {
@@ -296,6 +302,8 @@ pub(crate) struct AtomRules {
     /// The raceway below the slab or in the earth where the documents name no underground method.
     pub underground_raceway: String,
     pub underground_raceway_source: String,
+    /// The raceway by where it runs and each equipment's whip (Q6748).
+    pub place: place::PlaceRules,
     /// Whether a buried raceway takes straps below the floor.
     pub underground_strapped: bool,
     pub underground_strap_source: String,
@@ -380,9 +388,15 @@ pub(crate) fn rules() -> &'static AtomRules {
 
 impl AtomRules {
     /// The raceway a name (a system, a tag, a wiring method) says, by its words.
+    /// The longest word decides (`LIQUIDTIGHT FLEXIBLE METAL CONDUIT` is LFMC, not FMC).
     pub(crate) fn raceway_named(&self, text: &str) -> Option<(&str, &Raceway)> {
         let up = text.to_ascii_uppercase();
-        self.raceways.iter().find(|(_, r)| r.words.iter().any(|w| has_word(&up, w))).map(|(k, r)| (k.as_str(), r))
+        self.raceways
+            .iter()
+            .filter_map(|(k, r)| r.words.iter().filter(|w| has_word(&up, w)).map(String::len).max().map(|n| (n, k, r)))
+            // The first of the longest (a tie keeps the rules' order).
+            .fold(None, |best: Option<(usize, &String, &Raceway)>, x| if best.is_some_and(|b| b.0 >= x.0) { best } else { Some(x) })
+            .map(|(_, k, r)| (k.as_str(), r))
     }
     /// The cable type a name says, by its words.
     pub(crate) fn cable_named(&self, text: &str) -> Option<(&str, &CableRule)> {
@@ -922,8 +936,10 @@ pub(crate) fn raceway_pieces_ending(
             }
         }
     }
-    // Straps.
-    for s in support_stations(out.length_ft, rw.strap_from_end_ft, rw.strap_spacing(size_in)) {
+    // Straps (none on a whip short enough to hang free at its termination).
+    let free = rw.unsupported_max_ft > 0.0 && out.length_ft <= rw.unsupported_max_ft + 1e-9;
+    let stations = if free { Vec::new() } else { support_stations(out.length_ft, rw.strap_from_end_ft, rw.strap_spacing(size_in)) };
+    for s in stations {
         if out.atoms.len() >= MAX_PIECES {
             break;
         }
@@ -1627,6 +1643,8 @@ pub(crate) fn reindex(d: &mut Drawing) -> usize {
 pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Drawing>>, uid: Option<u64>) {
     // First the boxes follow the devices the command moved (Q6725): the index takes them in.
     follow::after_command(s, before, uid);
+    // Then each box the command could have changed takes its devices' circuits (Q6807).
+    boxcircuit::after_command(s, before, uid);
     let Some(before) = before else { return };
     let Ok(st) = s.state() else { return };
     if uid.is_some_and(|u| u != st.uid) || std::sync::Arc::ptr_eq(before, &st.doc) || st.doc.model.unchanged_from(&before.model) {
@@ -1640,6 +1658,8 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
     {
         bodyfollow::write_followed(d, edits);
     }
+    // The firestops follow the crossings of the runs and rated walls it changed (Q6781).
+    super::tradeatoms::firestops_after_command(s, Some(before), uid);
     let Ok(st) = s.state() else { return };
     let (Some(old), Some(now)) = (before.embedded.get(INDEX_FILE), st.doc.embedded.get(INDEX_FILE)) else { return };
     if !std::sync::Arc::ptr_eq(old, now) {

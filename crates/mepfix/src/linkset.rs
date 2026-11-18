@@ -383,6 +383,40 @@ pub fn enlarged_sheet_split() -> Drawing {
     s.d
 }
 
+/// E-3 with two enlarged views titled by their area alone (no level anywhere on the sheet): the
+/// core plan as view 1, and a storage room at its own scale to the right as view 2, its rooms'
+/// block standing right over its title with two devices in it, nothing on it to register it by
+/// (Q6700). A break line drawn in short strokes runs from under the core plan on under view 2's
+/// title.
+pub fn enlarged_sheet_two_views() -> Drawing {
+    let mut s = Sheet::new();
+    s.title_block("E-3", "ELECTRICAL ENLARGED PLANS");
+    s.grid(&[("2", 4.0), ("3", 12.0), ("4", 20.0)], &[("A", 4.0), ("B", 12.0), ("C", 20.0)], [2.5, 21.5], [2.5, 21.5]);
+    for r in [[4.0, 4.0, 12.0, 12.0], [12.0, 4.0, 20.0, 12.0], [4.0, 12.0, 12.0, 20.0], [12.0, 12.0, 20.0, 20.0]] {
+        s.rect(r);
+    }
+    for p in [[6.0, 6.0], [10.0, 14.0], [14.0, 10.0], [18.0, 19.0], [20.5, 8.0]] {
+        s.device("A", p);
+    }
+    s.view_title("1", "E-3", "ENLARGED CORE POWER PLAN", "SCALE: 1/4\" = 1'-0\"", [4.0, 0.9]);
+    // The break line: short strokes from the core plan's grid bubbles on to x 30.
+    let mut x = 2.0;
+    while x < 30.0 {
+        s.line([x, 1.9], [x + 0.25, 2.1]);
+        s.line([x + 0.25, 2.1], [x + 0.5, 1.9]);
+        x += 0.5;
+    }
+    s.line([2.0, 1.9], [2.0, 2.6]);
+    // View 2: a storage room with a closet, its title under it, over the break line.
+    s.rect([24.0, 5.0, 30.0, 11.0]);
+    s.line([24.0, 8.0], [27.5, 8.0]);
+    s.line([27.5, 8.0], [27.5, 11.0]);
+    s.device("A", [25.0, 6.0]);
+    s.device("A", [29.0, 10.0]);
+    s.view_title("2", "E-3", "ENLARGED STORAGE POWER PLAN", "SCALE: 1/2\" = 1'-0\"", [24.8, 3.6]);
+    s.d
+}
+
 /// E-4: details; detail 2 prints the receptacle's mounting height.
 fn e4() -> Drawing {
     let mut s = Sheet::new();

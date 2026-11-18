@@ -63,6 +63,11 @@ fn layers(side1: Value, core: Value, side2: Value) -> Value {
 }
 
 fn building() -> Session {
+    building_with(|_| {})
+}
+
+/// [`building`] with its spec changed by `edit` before the build.
+fn building_with(edit: impl Fn(&mut Value)) -> Session {
     let mut s = Session::new();
     storey(&mut s, 0.0, true, 1);
     storey(&mut s, 2000.0, false, 2);
@@ -109,6 +114,8 @@ fn building() -> Session {
             {"number": "202", "level": "2", "type": "KING-ADA"}
         ]
     });
+    let mut spec = spec;
+    edit(&mut spec);
     s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
     let r = s.execute("model.build", &json!({})).unwrap();
     assert!(r["tradePieces"].as_u64().unwrap_or(0) > 0, "the build lays out trade pieces: {r}");
@@ -692,4 +699,567 @@ fn documents_read_later_add_to_the_kept_facts() {
     let cleared = kept(&mut s);
     assert!(cleared.iter().all(|f| f["trade"] == json!("framing")) && !cleared.is_empty(), "{cleared:?}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A built MEP run piece as a box body: from `x0` to `x1` at `y`, 2" square, 8'6" up, on level 1.
+fn add_run(s: &mut Session, x0: f64, x1: f64, y: f64) -> cadaddy_doc::Handle {
+    let d = s.doc_mut().unwrap();
+    let mut m = cadaddy_doc::Mesh { vertices: Vec::new(), faces: Vec::new(), kind: cadaddy_doc::MeshKind::Polyface };
+    let (y0, y1, z0, z1) = (y - 1.0, y + 1.0, 101.0, 103.0);
+    for (x, y, z) in [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)] {
+        m.vertices.push(cadaddy_geom::Vec3::new(x, y, z));
+    }
+    for f in [[3u32, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+        m.faces.push(cadaddy_doc::MeshFace { v: f.to_vec(), hidden: 0 });
+    }
+    let t = |v: &str| cadaddy_doc::RawTag { code: 1000, value: v.into() };
+    let xdata = vec![
+        cadaddy_doc::RawTag { code: 1001, value: "CADADDY_WALLGEN".into() },
+        t("mep"),
+        t("1"),
+        t("0"),
+        t("system:E-POWER"),
+        t("kind:conduit"),
+        t("part:segment"),
+        t("size:1\""),
+    ];
+    d.add(
+        &cadaddy_doc::Space::Model,
+        cadaddy_doc::Common { layer: "E-CONDUIT".into(), xdata: xdata.into(), ..Default::default() },
+        cadaddy_doc::EntityKind::Mesh(m),
+    )
+    .unwrap()
+}
+
+/// The firestops' plan centres (sheet units), sorted by y.
+fn firestop_spots(s: &Session) -> Vec<[f64; 2]> {
+    let mut v: Vec<[f64; 2]> = piece_boxes(s, "firestop").iter().map(|(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0]).collect();
+    v.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    v
+}
+
+/// Q6781: a firestop exists exactly where a penetrant crosses a rated wall and follows that
+/// crossing. Three conduits through the rated partition get three firestops; one moved 3 ft
+/// along the wall takes its firestop to the new crossing, one cut back short of the wall loses
+/// its firestop, and the partition moved over takes the remaining firestops with it. The index
+/// counts what is there.
+#[test]
+fn firestops_follow_their_crossings_after_edits() {
+    let mut s = building();
+    let a = add_run(&mut s, 100.0, 400.0, 50.0);
+    let b = add_run(&mut s, 100.0, 400.0, 180.0);
+    let c = add_run(&mut s, 100.0, 400.0, 240.0);
+    s.execute("bim.atoms.build", &json!({"trades": ["firestopping"]})).unwrap();
+    let spots = firestop_spots(&s);
+    assert_eq!(spots.len(), 3, "{spots:?}");
+    for (p, y) in spots.iter().zip([50.0, 180.0, 240.0]) {
+        assert!((p[0] - 240.0).abs() < 1.0 && (p[1] - y).abs() < 1.0, "{p:?} at the crossing (240, {y})");
+    }
+    let untouched = firestop_at(&s, 240.0);
+    // One conduit moved 3 ft along the wall: its firestop goes to the new crossing.
+    s.execute("move", &json!({"handles": [a.hex()], "delta": [0.0, 36.0]})).unwrap();
+    // Another cut back short of the wall (it now ends at x = 190).
+    s.execute("scale", &json!({"handles": [b.hex()], "base": [100.0, 180.0], "factor": 0.3})).unwrap();
+    let spots = firestop_spots(&s);
+    assert_eq!(spots.len(), 2, "one firestop per crossing, none where no run passes: {spots:?}");
+    assert!((spots[0][0] - 240.0).abs() < 1.0 && (spots[0][1] - 86.0).abs() < 1.0, "the moved run's firestop: {spots:?}");
+    assert!((spots[1][0] - 240.0).abs() < 1.0 && (spots[1][1] - 240.0).abs() < 1.0, "the untouched run's firestop: {spots:?}");
+    assert_eq!(firestop_at(&s, 240.0), untouched, "the crossing nothing moved keeps its firestop");
+    let fs = count(&mut s, json!({"trade": "firestopping", "kind": "firestop", "verify": true}));
+    assert_eq!(n(&fs, "count"), 2.0, "{fs}");
+    assert_eq!(fs["verify"]["matches"], json!(true), "{fs}");
+    // The rated partition (its two pieces either side of the door) moved 2 ft over: its
+    // firestops stand at the runs' new crossings.
+    let walls = s
+        .doc()
+        .unwrap()
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("wall"))
+        .filter(|e| e.common.xdata.iter().any(|t| t.value == "type:P1") && e.common.xdata.get(2).is_some_and(|t| t.value == "1"))
+        .map(|e| e.handle)
+        .collect::<Vec<_>>();
+    assert_eq!(walls.len(), 2, "{walls:?}");
+    s.execute("move", &json!({"handles": walls.iter().map(|h| h.hex()).collect::<Vec<_>>(), "delta": [24.0, 0.0]})).unwrap();
+    let spots = firestop_spots(&s);
+    assert_eq!(spots.len(), 2, "{spots:?}");
+    assert!(spots.iter().all(|p| (p[0] - 264.0).abs() < 1.0), "at the moved wall: {spots:?}");
+    // Undo puts back the firestops with the wall.
+    s.execute("undo", &json!({})).unwrap();
+    assert!(firestop_spots(&s).iter().all(|p| (p[0] - 240.0).abs() < 1.0));
+    // A firestop a person moved stays where they put it, and still stands for its crossing: the
+    // run edited again gets no second one.
+    let c_stop = firestop_at(&s, 240.0).unwrap();
+    s.execute("move", &json!({"handles": [c_stop.hex()], "delta": [0.0, 6.0]})).unwrap();
+    s.execute("move", &json!({"handles": [c.hex()], "delta": [10.0, 0.0]})).unwrap();
+    let spots = firestop_spots(&s);
+    assert_eq!(spots.len(), 2, "{spots:?}");
+    assert!((spots[1][1] - 246.0).abs() < 1.0, "the person's spot kept: {spots:?}");
+    // A riser through level 2's floor: its floor firestop (on level 2's plan) moves with it.
+    let riser = {
+        let d = s.doc_mut().unwrap();
+        let mut m = cadaddy_doc::Mesh { vertices: Vec::new(), faces: Vec::new(), kind: cadaddy_doc::MeshKind::Polyface };
+        for (x, y, z) in [(59.0, 59.0, 60.0), (61.0, 59.0, 60.0), (61.0, 61.0, 60.0), (59.0, 61.0, 60.0)].into_iter().chain([
+            (59.0, 59.0, 180.0),
+            (61.0, 59.0, 180.0),
+            (61.0, 61.0, 180.0),
+            (59.0, 61.0, 180.0),
+        ]) {
+            m.vertices.push(cadaddy_geom::Vec3::new(x, y, z));
+        }
+        for f in [[3u32, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+            m.faces.push(cadaddy_doc::MeshFace { v: f.to_vec(), hidden: 0 });
+        }
+        let t = |v: &str| cadaddy_doc::RawTag { code: 1000, value: v.into() };
+        let xdata = vec![
+            cadaddy_doc::RawTag { code: 1001, value: "CADADDY_WALLGEN".into() },
+            t("mep"),
+            t("1"),
+            t("0"),
+            t("kind:pipe"),
+            t("part:segment"),
+            t("size:2\""),
+        ];
+        let c = cadaddy_doc::Common { layer: "P-PIPE".into(), xdata: xdata.into(), ..Default::default() };
+        d.add(&cadaddy_doc::Space::Model, c, cadaddy_doc::EntityKind::Mesh(m)).unwrap()
+    };
+    s.execute("bim.atoms.build", &json!({"trades": ["firestopping"]})).unwrap();
+    let floor = |s: &Session| piece_boxes(s, "firestop").into_iter().filter(|(lo, _)| lo[0] > 1000.0).collect::<Vec<_>>();
+    let was = floor(&s);
+    assert_eq!(was.len(), 1, "{was:?}");
+    s.execute("move", &json!({"handles": [riser.hex()], "delta": [24.0, 12.0]})).unwrap();
+    let now = floor(&s);
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert!((now[0].0[0] - was[0].0[0] - 24.0).abs() < 0.5 && (now[0].0[1] - was[0].0[1] - 12.0).abs() < 0.5, "{was:?} → {now:?}");
+}
+
+/// The firestop element at the crossing at `y`.
+fn firestop_at(s: &Session, y: f64) -> Option<cadaddy_doc::Handle> {
+    let tag = "part:atom:firestop";
+    s.doc().unwrap().model.iter().filter(|e| e.common.xdata.iter().any(|t| t.value == tag)).find_map(|e| {
+        let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { return None };
+        let n = m.vertices.len().max(1) as f64;
+        let cy = m.vertices.iter().map(|v| v.y).sum::<f64>() / n;
+        ((cy - y).abs() < 1.0).then_some(e.handle)
+    })
+}
+
+/// Q6775: wall paint is laid to the room's finished ceiling, not the wall's top. Level 2's walls
+/// stand 10' (to the floor over them), its rooms' ceilings are at 9': every wall paint piece
+/// stands from the floor to the ceiling, never above it.
+#[test]
+fn wall_paint_stops_at_the_rooms_ceiling() {
+    let s = building();
+    let ceilings: Vec<f64> = {
+        let d = s.doc().unwrap();
+        d.model
+            .iter()
+            .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("ceiling"))
+            .filter_map(|e| match &e.kind {
+                cadaddy_doc::EntityKind::Mesh(m) => m.vertices.iter().map(|v| v.z).reduce(f64::min),
+                _ => None,
+            })
+            .collect()
+    };
+    // Level 2 (its floor at 10'): its rooms' ceilings at 9' over it.
+    let l2 = ceilings.iter().copied().filter(|z| *z > 120.0).reduce(f64::min).expect("level 2 has a ceiling");
+    assert!((l2 - 228.0).abs() < 1.0, "{ceilings:?}");
+    // The wall paint (standing pieces; a ceiling's paint is a flat plate) on level 2.
+    let paint: Vec<([f64; 3], [f64; 3])> =
+        piece_boxes(&s, "paint").into_iter().filter(|(lo, hi)| lo[2] >= 120.0 - 1e-6 && hi[2] - lo[2] > 12.0).collect();
+    assert!(paint.len() >= 4, "{paint:?}");
+    for (lo, hi) in &paint {
+        assert!(hi[2] <= l2 + 0.5, "a wall paint piece above the ceiling: {lo:?} {hi:?} (ceiling at {l2})");
+        assert!((lo[2] - 120.0).abs() < 0.5 && (hi[2] - l2).abs() < 0.5, "floor to ceiling: {lo:?} {hi:?}");
+    }
+}
+
+/// A box mesh element of the build: `tags` after the app id (made-as, level, index, more).
+fn add_box(s: &mut Session, lo: [f64; 3], hi: [f64; 3], tags: &[&str], props: &[(&str, &str)]) {
+    use cadaddy_engine::doc::props::{self, Prop, Props, Source};
+    let d = s.doc_mut().unwrap();
+    let mut m = cadaddy_doc::Mesh { vertices: Vec::new(), faces: Vec::new(), kind: cadaddy_doc::MeshKind::Polyface };
+    for (x, y, z) in [
+        (lo[0], lo[1], lo[2]),
+        (hi[0], lo[1], lo[2]),
+        (hi[0], hi[1], lo[2]),
+        (lo[0], hi[1], lo[2]),
+        (lo[0], lo[1], hi[2]),
+        (hi[0], lo[1], hi[2]),
+        (hi[0], hi[1], hi[2]),
+        (lo[0], hi[1], hi[2]),
+    ] {
+        m.vertices.push(cadaddy_geom::Vec3::new(x, y, z));
+    }
+    for f in [[3u32, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+        m.faces.push(cadaddy_doc::MeshFace { v: f.to_vec(), hidden: 0 });
+    }
+    let mut xdata = vec![cadaddy_doc::RawTag { code: 1001, value: "CADADDY_WALLGEN".into() }];
+    xdata.extend(tags.iter().map(|t| cadaddy_doc::RawTag { code: 1000, value: (*t).into() }));
+    let mut store = Props::default();
+    for (k, v) in props {
+        store.set(k, Prop::new(json!(v), Source::print("Sample Sheet P-201", None)));
+    }
+    let xdata = if props.is_empty() { xdata } else { props::write(&xdata, &store) };
+    d.add(
+        &cadaddy_doc::Space::Model,
+        cadaddy_doc::Common { layer: "0".into(), xdata: xdata.into(), ..Default::default() },
+        cadaddy_doc::EntityKind::Mesh(m),
+    )
+    .unwrap();
+}
+
+/// Q6780: the layer values the legends and typical details state are applied over the type's
+/// defaults: the exterior batts take the R-value legend's value (not the rules' R-19 for a 5½"
+/// cavity), the face board behind a tub is the detail's moisture resistant board on the face the
+/// tub stands against only, and a riser's floor firestop takes the floor/ceiling assembly's
+/// rating. Without the legends nothing changes (the defaults, as before).
+#[test]
+fn legend_and_detail_layer_values_replace_the_defaults() {
+    let unnamed_batt = |spec: &mut Value| {
+        for l in spec["wall_types"][0]["assembly"]["layers"].as_array_mut().unwrap() {
+            if l["category"] == json!("insulation") {
+                l["material"] = json!("5 1/2\" batt insulation");
+            }
+        }
+    };
+    let layer_docs = json!({
+        "r_values": [{"scope": "walls", "value": "R-20", "source": "X-501", "quote": "WALLS: R-20 (BATT INSULATION)"}],
+        "conditions": [{"scope": "wet_fixture", "value": "5/8\" TYPE X MOISTURE RESISTANT GYP. BD.", "product": "MOISTURE",
+            "source": "X-601", "quote": "5/8\" TYPE X MOISTURE RESISTANT GYP. BD. BEHIND TUB/SHOWER ENCLOSURE"}],
+        "ratings": [{"scope": "floor", "value": "1 HR", "source": "X-001", "quote": "FLOOR/CEILING ASSEMBLY: 1 HR"}]
+    });
+    let fixtures = |s: &mut Session| {
+        // A tub on level 2 against the partition's face towards room 202; a riser through level
+        // 2's floor.
+        add_box(
+            s,
+            [2240.0 + HALF + 0.5, 150.0, 120.0],
+            [2240.0 + HALF + 30.5, 210.0, 140.0],
+            &["device", "2", "0"],
+            &[("kind", "plumbing_fixture"), ("type", "BATHTUB")],
+        );
+        add_box(s, [100.0, 50.0, 100.0], [104.0, 54.0, 130.0], &["mep", "1", "0", "system:EA", "kind:duct", "part:segment", "size:4x4"], &[]);
+        s.execute("bim.atoms.build", &json!({})).unwrap();
+    };
+    // Without the legends and details: the rules' defaults.
+    let mut plain = building_with(unnamed_batt);
+    fixtures(&mut plain);
+    let batts = count(&mut plain, json!({"trade": "insulation", "kind": "batt", "group_by": "type"}));
+    let types: Vec<&str> = batts["rows"].as_array().unwrap().iter().filter_map(|r| r["type"].as_str()).collect();
+    assert!(types.contains(&"R-19") && !types.contains(&"R-20"), "{batts}");
+    assert_eq!(n(&count(&mut plain, json!({"trade": "drywall", "kind": "sheet", "type": "Moisture resistant"})), "count"), 0.0);
+    let fs = count(&mut plain, json!({"trade": "firestopping", "kind": "firestop", "group_by": "type"}));
+    assert!(fs["rows"].as_array().unwrap().iter().any(|r| r["type"] == json!("floor (its rating not read)")), "{fs}");
+    let type_c = n(&count(&mut plain, json!({"trade": "drywall", "kind": "sheet", "type": "Type C", "level": "2"})), "count");
+
+    // With them.
+    let mut s = building_with(|spec| {
+        unnamed_batt(spec);
+        spec["trades"] = json!({"layer_docs": layer_docs.clone()});
+    });
+    fixtures(&mut s);
+    let ext = count(&mut s, json!({"trade": "insulation", "kind": "batt", "group_by": "type"}));
+    let rows = ext["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["type"] == json!("R-20")), "{ext}");
+    assert!(!rows.iter().any(|r| r["type"] == json!("R-19")), "no exterior batt keeps the default: {ext}");
+    // The partition's sound batts (an interior type) are not the envelope's.
+    assert!(rows.iter().any(|r| r["type"] == json!("R-13")), "{ext}");
+    // A batt says where its R-value came from and what the default was.
+    let batt = piece_props(&s, "batt", "R-20");
+    assert_eq!(batt.get("r_value_default").map(|p| p.text()).as_deref(), Some("R-19"), "{batt:?}");
+    for k in ["r_value", "type"] {
+        assert!(batt.get(k).and_then(|p| p.source.doc.as_deref()).is_some_and(|d| d.contains("X-501")), "{k}: {batt:?}");
+    }
+    // The tub's face: moisture resistant sheets where the tub stands, on that face only.
+    let mr = count(&mut s, json!({"trade": "drywall", "kind": "sheet", "type": "Moisture resistant", "level": "2", "group_by": "item"}));
+    let mr_n = n(&mr, "count");
+    assert!((2.0..=3.0).contains(&mr_n), "the sheet columns behind the 60\" tub: {mr}");
+    assert!(mr["rows"][0]["item"].as_str().unwrap_or_default().starts_with("5/8\" TYPE X MOISTURE RESISTANT"), "{mr}");
+    let left = n(&count(&mut s, json!({"trade": "drywall", "kind": "sheet", "type": "Type C", "level": "2"})), "count");
+    assert_eq!(left + mr_n, type_c, "the other sheets stay the type's");
+    let sheet = piece_props(&s, "sheet", "Moisture resistant");
+    assert!(sheet.get("type_board").is_some_and(|p| p.text().starts_with("Type C")), "{sheet:?}");
+    assert!(sheet.get("type").and_then(|p| p.source.doc.as_deref()).is_some_and(|d| d.contains("X-601")), "{sheet:?}");
+    let faces: std::collections::BTreeSet<String> = {
+        let d = s.doc().unwrap();
+        d.model
+            .iter()
+            .filter(|e| e.common.xdata.iter().any(|t| t.value == "part:atom:sheet") && prop(e, "type") == "Moisture resistant")
+            .map(|e| prop(e, "face"))
+            .collect()
+    };
+    assert_eq!(faces.len(), 1, "one face: {faces:?}");
+    // The riser's floor firestop is rated as the floor/ceiling assembly.
+    let fs = count(&mut s, json!({"trade": "firestopping", "kind": "firestop", "group_by": "type"}));
+    let fsr = fs["rows"].as_array().unwrap();
+    assert!(fsr.iter().any(|r| r["type"] == json!("1 HR")), "{fs}");
+    assert!(!fsr.iter().any(|r| r["type"] == json!("floor (its rating not read)")), "{fs}");
+    eprintln!("layer values: without the legends {batts} / {type_c} Type C sheets on level 2; with them {ext} / {mr} / {fs}");
+}
+
+/// A property of an element as text (empty: none).
+fn prop(e: &cadaddy_doc::Entity, key: &str) -> String {
+    cadaddy_engine::doc::props::read(&e.common.xdata).get(key).map(|p| p.text()).unwrap_or_default()
+}
+
+/// The properties of a trade piece of `kind` whose type is `ty`.
+fn piece_props(s: &Session, kind: &str, ty: &str) -> cadaddy_engine::doc::props::Props {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .find(|e| e.common.xdata.iter().any(|t| t.value == format!("part:atom:{kind}")) && prop(e, "type") == ty)
+        .map(|e| cadaddy_engine::doc::props::read(&e.common.xdata))
+        .unwrap_or_else(|| panic!("a {kind} of type {ty}"))
+}
+
+/// Q6777: a made-up two-storey building (two 40' x 24' storeys, 10' floor to floor, 11 7/8"
+/// joists under level 2): on level 1 a full-height partition at 20' between a guest room with a
+/// rated gypsum ceiling (two layers of 5/8" Type X on 1/2" resilient channel under the joists,
+/// drawn on the reflected ceiling plan at `room_ceiling_in`) and a corridor with a lay-in tile
+/// ceiling at 8'-0".
+fn membrane_building(room_ceiling_in: f64) -> Session {
+    let mut s = Session::new();
+    storey(&mut s, 0.0, false, 1);
+    storey(&mut s, 2000.0, false, 2);
+    let partition = json!({
+        "tag": "P1", "description": "RATED PARTITION", "fire_rating": "1 HR", "source": "sample legend, mark P1",
+        "layers": layers(
+            json!([{"material": "5/8\" Type X gypsum board", "thickness_in": 0.625, "category": "board"}]),
+            json!([{"material": "3 5/8\" 20 ga metal studs", "thickness_in": 3.625, "category": "framing", "spacing_in": 16.0}]),
+            json!([{"material": "5/8\" Type X gypsum board", "thickness_in": 0.625, "category": "board"}]))
+    });
+    let board = |m: &str| json!({"material": m, "thickness_in": 0.625, "category": "board"});
+    let sq = |x0: f64, y0: f64, x1: f64, y1: f64| json!([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
+    let spec = json!({
+        "version": 1,
+        "units_per_foot": 12,
+        "levels": [
+            {"name": "1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "region": [-100, -100, 1000, 1000]},
+            {"name": "2", "elevation_ft": 10, "height_ft": 10, "ceiling_ft": 9, "region": [1900, -100, 3000, 1000]}
+        ],
+        "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "P1"}],
+        "wall_types": [{"name": "P1", "thickness_in": 4.875, "from": "pairs", "assembly": partition}],
+        "stack": true,
+        "floor_framing": [{"level": "2", "member": "joist", "depth_in": 11.875, "spacing_in": 24.0, "source": "sample framing plan"}],
+        "ceiling_types": [
+            {"name": "R1", "description": "RATED GYPSUM CEILING", "kind": "gypsum", "fire_rating": "1 HR",
+             "layers": [board("5/8\" Type X gypsum board"), board("5/8\" Type X gypsum board"),
+                        {"material": "1/2\" resilient channel @ 16\" o.c.", "thickness_in": 0.5, "category": "furring", "spacing_in": 16}]},
+            {"name": "D", "description": "2X2 ACOUSTICAL TILE IN EXPOSED GRID", "kind": "grid", "grid_in": [24, 24],
+             "layers": [{"material": "5/8\" acoustical ceiling tile", "thickness_in": 0.625, "category": "tile"}]}
+        ],
+        "rooms": [
+            {"name": "GUEST", "number": "101", "level": "1"},
+            {"name": "CORRIDOR", "number": "102", "level": "1"},
+            {"name": "GUEST", "number": "201", "level": "2"},
+            {"name": "CORRIDOR", "number": "202", "level": "2"}
+        ],
+        "rcp": {"ceilings": [
+            {"level": "1", "room": "101", "outline": sq(T, T, 240.0 - HALF, 288.0 - T), "height_ft": room_ceiling_in / 12.0, "ceiling_type": "R1", "source": "sample RCP"},
+            {"level": "1", "room": "102", "outline": sq(240.0 + HALF, T, 480.0 - T, 288.0 - T), "height_ft": 8, "ceiling_type": "D", "source": "sample RCP"}
+        ]}
+    });
+    let r = s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    assert!(r["errors"].as_array().is_none_or(|e| e.is_empty()), "{r}");
+    s.execute("model.build", &json!({})).unwrap();
+    s
+}
+
+/// The level 1 wall board sheets (standing pieces from the floor) of the partition at 20': its
+/// face towards the guest room (x < 20') and towards the corridor, their tops; and the bottom of
+/// the joists over level 1.
+fn partition_board_tops(s: &Session) -> (Vec<f64>, Vec<f64>, f64) {
+    let joists = piece_boxes(s, "joist").into_iter().map(|(lo, _)| lo[2]).filter(|z| *z < 120.0).reduce(f64::min).expect("joists under level 2");
+    let (mut room, mut corridor) = (Vec::new(), Vec::new());
+    for (lo, hi) in piece_boxes(s, "sheet") {
+        if lo[2] > 1.0 || hi[2] - lo[2] < 24.0 || hi[0] - lo[0] > 1.0 {
+            continue;
+        }
+        let x = (lo[0] + hi[0]) / 2.0;
+        if (236.0..240.0).contains(&x) {
+            room.push(hi[2]);
+        } else if (240.0..244.0).contains(&x) {
+            corridor.push(hi[2]);
+        }
+    }
+    (room, corridor, joists)
+}
+
+/// Q6777: each face of a wall is boarded up to what is over that face. A full-height partition
+/// between a guest room with a rated gypsum ceiling under the joists and a corridor with a lay-in
+/// ceiling: the room's face stops at the underside of the membrane as it is built (stacked under
+/// the joists: their bottom less the 1/2" channel and two 5/8" layers), not at the 8'-10" the
+/// ceiling plan draws, and not at the framing; the corridor's face runs past the lay-in ceiling
+/// to the wall's head under the joists. The paint stops where the board does.
+#[test]
+fn wall_board_stops_at_the_ceiling_membrane_on_each_face() {
+    let s = membrane_building(106.0);
+    let (room, corridor, joists) = partition_board_tops(&s);
+    assert!((joists - 107.375).abs() < 0.01, "11 7/8\" joists under level 2's floor: {joists}");
+    let membrane = joists - 1.75;
+    assert!(room.len() >= 6 && corridor.len() >= 6, "{room:?} {corridor:?}");
+    for z in &room {
+        assert!((z - membrane).abs() < 0.01, "the room's face stops at the membrane's underside {membrane}: {room:?}");
+    }
+    for z in &corridor {
+        assert!((z - joists).abs() < 0.01, "the corridor's face runs past the lay-in ceiling to the joists {joists}: {corridor:?}");
+    }
+    // Every level 1 wall sheet facing the guest room stays under its membrane, and says why.
+    let d = s.doc().unwrap();
+    let mut lowered = 0;
+    for e in d.model.iter().filter(|e| e.common.xdata.iter().any(|t| t.value == "part:atom:sheet")) {
+        let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { continue };
+        let (x0, x1) = m.vertices.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(v.x), a.1.max(v.x)));
+        let z1 = m.vertices.iter().map(|v| v.z).fold(f64::NEG_INFINITY, f64::max);
+        let props = cadaddy_doc::props::read(&e.common.xdata);
+        let face_room = props.get("room").map(|p| p.text()).unwrap_or_default();
+        let wall_face = props.get("face").is_some_and(|f| f.text().starts_with("side"));
+        if wall_face && face_room.contains("101") && x1 < 240.0 && z1 < 120.0 && x0 > 1.0 {
+            assert!(z1 <= membrane + 0.01, "a sheet in the guest room above its membrane: top {z1}");
+            if props.get("top_by").is_some() {
+                lowered += 1;
+                assert!(props.get("design_top_in").is_some() && props.get("top_in").is_some());
+            }
+        }
+    }
+    assert!(lowered >= 6, "the lowered sheets keep their design top beside the one built: {lowered}");
+    // The wall paint on the guest room's side stops at the membrane too; the corridor's at its tile.
+    let paint: Vec<([f64; 3], [f64; 3])> = piece_boxes(&s, "paint").into_iter().filter(|(lo, hi)| lo[2] < 1.0 && hi[2] > 24.0).collect();
+    let tops =
+        |x0: f64, x1: f64| paint.iter().filter(|(lo, hi)| (x0..x1).contains(&((lo[0] + hi[0]) / 2.0))).map(|(_, hi)| hi[2]).collect::<Vec<_>>();
+    assert!(tops(236.0, 240.0).iter().all(|z| (z - membrane).abs() < 0.01) && !tops(236.0, 240.0).is_empty(), "{paint:?}");
+    assert!(tops(240.0, 244.0).iter().all(|z| (z - 96.0).abs() < 0.01) && !tops(240.0, 244.0).is_empty(), "{paint:?}");
+}
+
+/// Q6777: a gypsum ceiling the plan draws under the membrane's place on the framing (within the
+/// rule's 3") is still fastened to it: the board stops at the lower of the two, the ceiling as
+/// built.
+#[test]
+fn wall_board_stops_at_a_ceiling_drawn_under_its_membrane() {
+    let s = membrane_building(104.5);
+    let (room, corridor, joists) = partition_board_tops(&s);
+    assert!(!room.is_empty() && room.iter().all(|z| (z - 104.5).abs() < 0.01), "{room:?}");
+    assert!(!corridor.is_empty() && corridor.iter().all(|z| (z - joists).abs() < 0.01), "{corridor:?}");
+}
+
+/// The trade pieces laid on a wall (their `host`): their handles and properties.
+fn on_wall(s: &Session, wall: &str) -> Vec<(cadaddy_doc::Handle, cadaddy_doc::props::Props)> {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("atom"))
+        .map(|e| (e.handle, cadaddy_doc::props::read(&e.common.xdata)))
+        .filter(|(_, ps)| ps.get("host").is_some_and(|h| h.text() == wall))
+        .collect()
+}
+
+fn text_of(ps: &cadaddy_doc::props::Props, key: &str) -> String {
+    ps.get(key).map(|p| p.text()).unwrap_or_default()
+}
+
+/// The built wall of a type tag on a level.
+fn wall_of(s: &Session, ty: &str, level: &str) -> String {
+    let d = s.doc().unwrap();
+    let tag = format!("type:{ty}");
+    d.model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("wall"))
+        .find(|e| {
+            let tags: Vec<String> = e.common.xdata.iter().map(|t| t.value.to_string()).collect();
+            tags.get(2).is_some_and(|l| l == level) && tags.iter().any(|x| x == &tag)
+        })
+        .map(|e| e.handle.hex())
+        .unwrap_or_else(|| panic!("a {ty} wall on level {level}"))
+}
+
+/// Every piece on a wall is its type's: laid out for it, none of the old type's materials left,
+/// no board on the stucco face; the new type's rigid insulation, faced batts and stucco are there.
+fn assert_laid_as_exterior(pieces: &[(cadaddy_doc::Handle, cadaddy_doc::props::Props)], what: &str) {
+    assert!(!pieces.is_empty(), "{what}: pieces on the wall");
+    let summary: Vec<String> = pieces
+        .iter()
+        .map(|(_, ps)| format!("{}/{}/{}/{}", text_of(ps, "trade"), text_of(ps, "item"), text_of(ps, "wall_type"), text_of(ps, "face")))
+        .collect();
+    for (_, ps) in pieces {
+        let wt = text_of(ps, "wall_type");
+        assert!(wt.is_empty() || wt == "X2", "{what}: a piece laid out for {wt}: {summary:?}");
+        assert!(!text_of(ps, "item").to_ascii_lowercase().contains("sound batt"), "{what}: the old acoustic batts stayed: {summary:?}");
+        assert!(!(text_of(ps, "trade") == "drywall" && text_of(ps, "face") == "side 1"), "{what}: gypsum board on the stucco face: {summary:?}");
+    }
+    let has = |trade: &str, word: &str| {
+        pieces.iter().any(|(_, ps)| text_of(ps, "trade") == trade && text_of(ps, "item").to_ascii_lowercase().contains(word))
+    };
+    assert!(has("insulation", "rigid"), "{what}: the continuous rigid insulation: {summary:?}");
+    assert!(has("insulation", "thermal batt"), "{what}: the faced thermal batts: {summary:?}");
+    assert!(pieces.iter().any(|(_, ps)| text_of(ps, "trade") == "cladding"), "{what}: the stucco: {summary:?}");
+    assert!(has("drywall", "type c"), "{what}: the inside face's board: {summary:?}");
+}
+
+/// Q6782: a wall's layers belong to its type. Setting its type (interior partition → exterior
+/// wall) re-lays its layer pieces from the new type on that wall only; a hand-edited piece the new
+/// type also has stays, one it hasn't goes; a rebuild keeps it so.
+#[test]
+fn a_wall_retyped_takes_its_new_types_layers() {
+    let mut s = building();
+    let exterior = json!({"tag": "X2", "description": "EXTERIOR WALL", "external": true, "source": "sample legend, mark X2", "layers": layers(
+        json!([{"material": "7/8\" portland cement stucco", "thickness_in": 0.875, "category": "finish"},
+               {"material": "1\" continuous rigid insulation", "thickness_in": 1.0, "category": "insulation"},
+               {"material": "1/2\" wood structural panel sheathing", "thickness_in": 0.5, "category": "sheathing"}]),
+        json!([{"material": "3 5/8\" 20 ga metal studs", "thickness_in": 3.625, "category": "framing", "spacing_in": 16.0},
+               {"material": "kraft-faced thermal batt insulation", "thickness_in": 3.5, "category": "insulation", "in_cavity": true}]),
+        json!([{"material": "5/8\" Type C gypsum board", "thickness_in": 0.625, "category": "board"}]))});
+    s.execute("bspec.set", &json!({"spec": {"wall_types": [{"name": "X2", "thickness_in": 4.875, "from": "pairs", "assembly": exterior}]}})).unwrap();
+    let wall = wall_of(&s, "P1", "1");
+    let other = wall_of(&s, "P1", "2");
+    let before = on_wall(&s, &wall);
+    let other_before = on_wall(&s, &other).len();
+    assert!(before.iter().any(|(_, ps)| text_of(ps, "item").to_ascii_lowercase().contains("sound batt")), "the partition's batts");
+    // Two pieces edited by hand: a stud (the new type has the same studs) and a board on side 1
+    // (the new type's side 1 is stucco).
+    let stud = before.iter().find(|(_, ps)| text_of(ps, "kind") == "stud" || text_of(ps, "atom") == "stud").map(|(h, _)| h.hex());
+    let stud = stud.unwrap_or_else(|| {
+        before.iter().find(|(_, ps)| text_of(ps, "item").contains("metal studs")).map(|(h, _)| h.hex()).expect("a stud on the partition")
+    });
+    let board1 = before
+        .iter()
+        .find(|(_, ps)| text_of(ps, "trade") == "drywall" && text_of(ps, "face") == "side 1" && text_of(ps, "item").contains("Type C"))
+        .map(|(h, _)| h.hex())
+        .expect("a side 1 board");
+    for h in [&stud, &board1] {
+        s.execute("bim.props.set", &json!({"handle": h, "key": "field_note", "value": "checked on site"})).unwrap();
+    }
+    // The retype.
+    let r = s.execute("bim.props.set", &json!({"handle": wall, "key": "type", "value": "X2"})).unwrap();
+    assert!(r["relaid"]["walls"] == 1, "the wall's pieces re-laid: {r}");
+    let after = on_wall(&s, &wall);
+    assert_laid_as_exterior(&after, "after the retype");
+    let kept: Vec<String> = after.iter().map(|(h, _)| h.hex()).collect();
+    assert!(kept.contains(&stud), "the hand-edited stud the new type also has stays");
+    assert!(!kept.contains(&board1), "the hand-edited board the new type hasn't on that face goes");
+    let stud_ps = after.iter().find(|(h, _)| h.hex() == stud).map(|(_, ps)| ps.clone()).unwrap();
+    assert_eq!(text_of(&stud_ps, "wall_type"), "X2");
+    assert_eq!(text_of(&stud_ps, "field_note"), "checked on site", "its edit stays");
+    assert!(stud_ps.get("fire_rating").is_none(), "the old type's rating goes: {stud_ps:?}");
+    // That wall only.
+    let o = on_wall(&s, &other);
+    assert_eq!(o.len(), other_before, "the other partition is untouched");
+    assert!(o.iter().all(|(_, ps)| {
+        let t = text_of(ps, "wall_type");
+        t.is_empty() || t == "P1"
+    }));
+    // Setting it again changes nothing more.
+    let again = s.execute("bim.props.set", &json!({"handle": wall, "key": "type", "value": "X2"})).unwrap();
+    assert!(again.get("relaid").is_none(), "laid out as its type already: {again}");
+    // A rebuild from the prints keeps the retype (an override) and its layers.
+    s.execute("model.build", &json!({"force": true})).unwrap();
+    let wall = wall_of(&s, "P1", "1");
+    let rebuilt = on_wall(&s, &wall);
+    assert_laid_as_exterior(&rebuilt, "after a rebuild");
+    let props = s.execute("bim.props.get", &json!({"handle": wall})).unwrap();
+    assert_eq!(props["elements"][0]["props"]["type"]["value"], "X2", "{props}");
+    // The takeoff counts the new type's layers.
+    let rep = s.execute("bim.atoms.report", &json!({"trade": "insulation"})).unwrap();
+    // (the rigid boards are the new type's: the partitions have none)
+    assert!(rep["levels"][0]["level"] == "1" && n(&rep["totals"]["insulation"]["board"], "count") > 0.0, "{rep}");
 }

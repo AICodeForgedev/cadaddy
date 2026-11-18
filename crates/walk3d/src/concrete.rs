@@ -29,12 +29,128 @@ pub struct Concrete {
     /// they differ from the defaults; see the engine's `concrete.rules`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<serde_json::Value>,
+    /// The delegated slab and foundation design as its pages draw it (Q6791): the PT tendon
+    /// layouts and the forming/foundation plan, in each page's own units. The build fits each
+    /// page onto the lowest level's floor and builds the pours, tendons, ribs and footings from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub design: Option<FoundationDesign>,
 }
 
 impl Concrete {
     pub fn is_empty(&self) -> bool {
-        self.elements.is_empty() && self.pads.is_empty() && self.pours.is_empty() && self.rules.is_none()
+        self.elements.is_empty() && self.pads.is_empty() && self.pours.is_empty() && self.rules.is_none() && self.design.is_none()
     }
+}
+
+/// A delegated slab and foundation design read off its pages (a PT supplier's tendon layouts,
+/// forming plan, footing schedules and details).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FoundationDesign {
+    pub pages: Vec<DesignPage>,
+    /// The footing schedules' rows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub footing_types: Vec<FootingType>,
+    /// The slab's thickness as the design prints it, inches (0: not read), and where.
+    pub slab_in: f64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub slab_source: String,
+    /// The ribs' (grade beams') section as its note prints it, inches (0: not read), and where.
+    pub rib_width_in: f64,
+    pub rib_depth_in: f64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub rib_source: String,
+    /// What the read found worth saying (a page left out, a table that disagrees with the plan).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// One page of the design: a tendon layout (one pour's, or the whole slab's) or a forming /
+/// foundation plan, in the page's own units.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesignPage {
+    /// `file p.N`.
+    pub source: String,
+    /// `tendon_layout` or `foundation_plan`.
+    pub kind: String,
+    /// The pour the page draws (`1`), from its title; empty: the whole slab.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pour: String,
+    /// The plan's extent on the page: `[x0, y0, x1, y1]` (the slab's edges as drawn).
+    pub plan: [f64; 4],
+    /// The page's printed plan scale, inches per foot (0: none printed).
+    pub scale_in_per_ft: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tendons: Vec<DesignTendon>,
+    /// The strand list's total (its rows' quantities, else its TOTAL line; 0: no list).
+    pub listed_tendons: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub footings: Vec<DesignMark>,
+    /// Ribs (grade beams) as their centrelines, with the width the page draws them (page units).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ribs: Vec<DesignRib>,
+    /// Pour labels (`POUR 1`) where the plan prints them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pour_labels: Vec<DesignMark>,
+    /// A pour joint drawn across the plan: its two ends.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<[[f64; 2]; 2]>,
+}
+
+/// A tendon as its layout draws it: its count identifier, its mark (`S-40`), whether a slab or
+/// a beam (banded) tendon, and its drawn line (page units).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesignTendon {
+    pub number: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mark: String,
+    /// `slab` or `beam`, by the page's legend for the mark's prefix (empty: not said).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    pub path: Vec<[f64; 2]>,
+    /// Its own line wasn't found: laid along the nearest drawn tendon's line through its
+    /// identifier.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub derived: bool,
+}
+
+/// A mark printed on a plan and the point it marks (page units).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesignMark {
+    pub mark: String,
+    pub at: [f64; 2],
+    /// The symbol it labels was found (a footing's square); else `at` is the label's own point.
+    pub on_symbol: bool,
+}
+
+/// A rib or grade beam drawn on the plan: its centreline and drawn width (page units).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesignRib {
+    pub path: Vec<[f64; 2]>,
+    pub width: f64,
+}
+
+/// A footing schedule row.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FootingType {
+    /// Its mark and the alternates printed with it (`F2B/P2B` → both).
+    pub marks: Vec<String>,
+    pub qty: u32,
+    /// Width × length × depth, inches.
+    pub size_in: [f64; 3],
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reinforcement: String,
+    /// The schedule's title (`FOOTING SCHEDULE - POUR 1`) and pour.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub schedule: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pour: String,
+    pub source: String,
 }
 
 /// One piece of concrete.

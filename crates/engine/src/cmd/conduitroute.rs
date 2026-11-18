@@ -517,6 +517,9 @@ pub(crate) struct Methods {
     /// Where the documents route the slab level's branch homeruns below the slab (a note's cite
     /// and words; empty: overhead), as the underground plan read it (Q6348).
     pub below_slab_homeruns: String,
+    /// The raceway by place: outdoors and each equipment's whip (Q6748: the specification's
+    /// raceway-applications table, MasterFormat 26 05 33 Part 3).
+    pub places: super::mepatoms::place::Places,
 }
 
 impl Methods {
@@ -7272,8 +7275,12 @@ pub(crate) fn reroute_feeders(s: &mut Session, all_feeders: bool, ask: Ask) -> R
             "ganged_devices": cut.atoms["gangedDevices"], "ends_at_equipment": cut.atoms["endsAtEquipment"], "open_ends": cut.atoms["openEnds"]},
         // What the boxes did to clear each other, and the rated-wall remedy used (Q6488).
         "box_clearance": cut.atoms["boxClearance"],
+        // The raceways' supports beyond straps, and what each trapeze's rods hang from (Q6747).
+        "supports": cut.atoms["supports"],
         "feeders": feeders.json(),
         "equipment_connections": equipment_connections,
+        // The raceway by where it runs and each equipment's whip (Q6748).
+        "raceway_by_place": cut.atoms["racewayByPlace"],
         "circuits": routed.report["routed_circuits"], "homeruns": routed.report["homeruns"], "routed_ft": routed.report["routed_ft"],
         "clashes": routed.report["clashes"].as_array().map_or(0, Vec::len), "unrouted": routed.report["unrouted"].as_array().map_or(0, Vec::len),
         "fire_alarm": {"equipment": fa_equipment, "circuits": routed.report["fire_alarm"]["circuits"], "routed_devices": routed.report["fire_alarm"]["routed_devices"],
@@ -7366,13 +7373,17 @@ pub(crate) fn cut_pieces(d: &mut Drawing, sp: &BuildingSpec, report: &Value) -> 
     let before: BTreeSet<Handle> = d.model.handles().into_iter().collect();
     let atoms = super::mepatoms::build::build_named(d, &shifted, &names);
     let made: Vec<Handle> = d.model.handles().into_iter().filter(|h| !before.contains(h)).collect();
-    for h in made {
+    for &h in &made {
         let level = d.model.get(h).and_then(|e| super::bspec::made_level(e)).unwrap_or_default();
         let o = off_of(&level);
         if o.len() > 1e-9 {
             let _ = d.modify_entity(h, |e| e.common.xdata = super::bspec::with_stacked(&e.common.xdata, o).into());
         }
     }
+    // The firestops at the crossings of the pieces cut again, none left on the pieces that went
+    // (Q6781).
+    let gone: Vec<Handle> = old.iter().chain(&feeder_whole).copied().collect();
+    super::tradeatoms::firestops_follow_changed(d, &gone, &made, super::tradeatoms::FirestopLook::Whole);
     // The breakers again: the runs they feed were cut again (Q6166).
     super::breakers::build(d, sp);
     let mut report = report.clone();
@@ -7465,7 +7476,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .noundo(),
         CommandSpec::new("conduit.reroute", "Reroute Conduit", run_reroute)
             .menu(&["Draw", "BIM", "Reroute Conduit"])
-            .params("{feeders?: \"moved\"|\"all\" (default moved: the feeders whose gear moved, went to another floor or was placed since their route was made are routed again; all: every feeder with placed gear, routed on demand). Asked for by name it routes even when a model.build {route: false} switched routing off, and turns routing on again (Q6657). Devices and equipment placed or moved by hand (a move, copy or add override, override.list) are never moved, erased or replaced: the raceway is laid to them where they stand, and the fire alarm rule places no power supply on a storey where one placed by hand stands (Q6722)} → {routed, routing_switched_on? (true: routing had been switched off by a build and is on again), removed, atoms, seconds, feeders: {rerouted, kept, dropped, off_gear_before, off_gear_after, unrouted_before, unrouted_after, off_feed_before, off_feed_after (Q6664: routes whose chains differ from the panels' recorded feeds), disagree, rerouted_list: [{feeder, why}], dropped_list, disagree_list (routes kept as given that the feed data disagrees with; feeders not laid beside them)}, boxes: {made, by_reason, no_box, gang_boxes, ganged_devices, ends_at_equipment, open_ends}, box_clearance: {movedOffOverlap, movedOffBackToBack, devicesMoved, puttyPads, ratedWallRemedy: separate|putty pads, ratedWallRemedySource, devicesPutBack, handPlaced, handPlacedReview, handPlacedList: [{device, why}] (Q6722: devices placed or moved by hand are never moved: the clearance, jamb or gang-height conflicts they stand in are listed as reviews), ...}, equipment_connections: {loads, connected, drawn_disconnects, built, built_by_kind, removed, connection_boxes, took_circuit, built_list} (Q6624: each piece of equipment that carries its circuit, its connection), circuits, homeruns, routed_ft, clashes, unrouted}: the circuits routed again over the model as it stands (gear and feeders placed since the build; each feeder routed again from its source to its gear where it moved), the pieces cut again, the report and the spec's routed runs stored"),
+            .params("{feeders?: \"moved\"|\"all\" (default moved: the feeders whose gear moved, went to another floor or was placed since their route was made are routed again; all: every feeder with placed gear, routed on demand). Asked for by name it routes even when a model.build {route: false} switched routing off, and turns routing on again (Q6657). Devices and equipment placed or moved by hand (a move, copy or add override, override.list) are never moved, erased or replaced: the raceway is laid to them where they stand, and the fire alarm rule places no power supply on a storey where one placed by hand stands (Q6722)} → {routed, routing_switched_on? (true: routing had been switched off by a build and is on again), removed, atoms, seconds, feeders: {rerouted, kept, dropped, off_gear_before, off_gear_after, unrouted_before, unrouted_after, off_feed_before, off_feed_after (Q6664: routes whose chains differ from the panels' recorded feeds), disagree, rerouted_list: [{feeder, why}], dropped_list, disagree_list (routes kept as given that the feed data disagrees with; feeders not laid beside them)}, boxes: {made, by_reason, no_box, gang_boxes, ganged_devices, ends_at_equipment, open_ends}, box_clearance: {movedOffOverlap, movedOffBackToBack, devicesMoved, puttyPads, ratedWallRemedy: separate|putty pads, ratedWallRemedySource, devicesPutBack, handPlaced, handPlacedReview, handPlacedList: [{device, why}] (Q6722: devices placed or moved by hand are never moved: the clearance, jamb or gang-height conflicts they stand in are listed as reviews), ...}, equipment_connections: {loads, connected, drawn_disconnects, built, built_by_kind, removed, connection_boxes, took_circuit, built_list} (Q6624: each piece of equipment that carries its circuit, its connection), raceway_by_place: {outdoorSticks, outdoorFt, outdoorFtByRaceway, outdoorRaceway, whips, whipsByRaceway, whipFt, whipRaceways, whipLengthFt, whipMaxFt, joints} (Q6748: outdoors above grade the spec's outdoor raceway, else rigid steel; each piece of equipment's final connection a flexible whip, liquidtight outdoors), circuits, homeruns, routed_ft, clashes, unrouted}: the circuits routed again over the model as it stands (gear and feeders placed since the build; each feeder routed again from its source to its gear where it moved), the pieces cut again, the report and the spec's routed runs stored"),
         CommandSpec::new("conduit.takeoff", "Conduit Takeoff", run_takeoff)
             .menu(&["Draw", "BIM", "Conduit Takeoff"])
             .params("{group_by?: [\"level\",\"area\",\"circuit\"] (any of them; default level), file?: path (.csv; the table, each line with its elements' handles), force?: bool (replace an existing file), cost_db?: path (.csv: item, size?, unit, material_unit, labor_unit — labor_unit in DOLLARS per unit), labor_rate?: $/hour (turns labor dollars into hours; default the cost DB's manpower rate, else the estimate's rate), price?: bool (default true), scenario?: a value engineering scenario id (ve.scenario: its pieces in place of the design's it replaces)} → {lines: [{level?, area?, circuit?, kind, item, size, type, qty, unit, material, labor_dollars, labor_hours, labor_basis, via, handles, elements}], totals: {material, labor_dollars, labor_hours, cost}, firestop, unpriced, file}")

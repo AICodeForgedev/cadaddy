@@ -161,6 +161,18 @@ pub fn is_content_leftover_layer(layer: &str) -> bool {
     [ContentClass::Anno, ContentClass::Geometry].into_iter().any(|c| layer.eq_ignore_ascii_case(content_class_layer(c)))
 }
 
+/// The layer the import puts a page's white masks on (they hide what is under them).
+pub const MASK_LAYER: &str = "PDF-MASK";
+
+/// Whether a layer holds what the import found is not the sheet's drawing: lettering (and the
+/// strokes it was read from, and the readings kept for review), the title block, fills and
+/// hatching, the white masks, or the DXF layer that never plots (`Defpoints`). A reader that
+/// weighs a plan's linework (how much of it is screened, say) leaves these out.
+pub fn is_non_drawing_layer(layer: &str) -> bool {
+    [ContentClass::Text, ContentClass::TitleBlock, ContentClass::Hatch].into_iter().any(|c| layer.eq_ignore_ascii_case(content_class_layer(c)))
+        || [MASK_LAYER, SHX_SOURCE_LAYER, OCR_REVIEW_LAYER, "Defpoints"].iter().any(|l| layer.eq_ignore_ascii_case(l))
+}
+
 impl Default for PdfOptions {
     fn default() -> Self {
         PdfOptions {
@@ -7425,8 +7437,8 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
             }
             LayerMode::Pen => {
                 if kind == "mask" {
-                    layer_set.entry("PDF-MASK".into()).or_insert((Color::Index(7), Lineweight::Default));
-                    return ("PDF-MASK".into(), Color::ByLayer, Lineweight::ByLayer);
+                    layer_set.entry(MASK_LAYER.into()).or_insert((Color::Index(7), Lineweight::Default));
+                    return (MASK_LAYER.into(), Color::ByLayer, Lineweight::ByLayer);
                 }
                 if kind == "image" {
                     layer_set.entry("PDF-IMAGES".into()).or_insert((Color::Index(7), Lineweight::Default));
@@ -7442,7 +7454,7 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
             }
             LayerMode::Content => {
                 let name = match kind {
-                    "mask" => "PDF-MASK",
+                    "mask" => MASK_LAYER,
                     "image" => "PDF-IMAGES",
                     "text" | "shx_text" => content_class_layer(ContentClass::Text),
                     "fill" => content_class_layer(ContentClass::Hatch),
@@ -8695,6 +8707,20 @@ pub fn read_json(bytes: &[u8], p: &serde_json::Value) -> std::result::Result<(Dr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_layers_the_import_puts_no_drawing_on() {
+        use super::{ContentClass, MASK_LAYER, OCR_REVIEW_LAYER, SHX_SOURCE_LAYER, content_class_layer, is_non_drawing_layer};
+        for c in [ContentClass::Text, ContentClass::TitleBlock, ContentClass::Hatch] {
+            assert!(is_non_drawing_layer(content_class_layer(c)), "{c:?}");
+        }
+        for l in [MASK_LAYER, SHX_SOURCE_LAYER, OCR_REVIEW_LAYER, "defpoints"] {
+            assert!(is_non_drawing_layer(l), "{l}");
+        }
+        for c in [ContentClass::Wall, ContentClass::Geometry, ContentClass::Anno, ContentClass::Grid, ContentClass::Symbol] {
+            assert!(!is_non_drawing_layer(content_class_layer(c)), "{c:?}");
+        }
+    }
+
     #[test]
     fn a_numbers_look_alikes_after_its_letters_are_digits() {
         let g = |ch: char, alt: Option<char>| MatchedGlyph {

@@ -72,11 +72,19 @@ pub(crate) struct Followed {
     /// Routes kept as given that the feed data disagrees with, and feeders not routed because
     /// their copies already take a route kept as given (route and feed data disagree).
     pub disagree: Vec<(String, String)>,
+    /// Feeders that are branch circuits of their panel ([`super::branchfeed::correct`]): one
+    /// line each, kept or corrected.
+    pub branch: Vec<Value>,
 }
 
 impl Followed {
     pub(crate) fn changed(&self) -> bool {
-        !self.rerouted.is_empty() || !self.dropped.is_empty()
+        !self.rerouted.is_empty() || !self.dropped.is_empty() || self.branch_corrected() > 0
+    }
+
+    /// The branch-circuit feeders whose conductors or route were corrected.
+    pub(crate) fn branch_corrected(&self) -> usize {
+        self.branch.iter().filter(|r| r.get("corrected").is_some()).count()
     }
 
     /// Whether there is anything to say: a change, or a route and the feed data disagreeing.
@@ -93,6 +101,8 @@ impl Followed {
             "off_feed_before": self.off_feed_before, "off_feed_after": self.off_feed_after,
             "disagree": self.disagree.len(), "disagree_list": list(&self.disagree),
             "rerouted_list": list(&self.rerouted), "dropped_list": list(&self.dropped),
+            "branch_circuits": self.branch.len(), "branch_corrected": self.branch_corrected(),
+            "branch_list": self.branch.iter().take(MAX_LISTED).cloned().collect::<Vec<_>>(),
         })
     }
 
@@ -226,6 +236,11 @@ pub(crate) fn follow(sp: &mut BuildingSpec, mode: Mode) -> Followed {
     let mut out = Followed::default();
     if sp.mep.feeders.is_empty() {
         return out;
+    }
+    // A feeder that is a branch circuit of its panel (to a load) is sized and routed as one
+    // before it is routed (Q6749); a move alone corrects nothing.
+    if mode != Mode::Moved {
+        out.branch = super::branchfeed::correct(sp);
     }
     // Routed at all: a listed feeder has a route (a raceway drawn on a feeder layer alone is not
     // a route; the build makes each unrouted feeder's raceway into its gear).

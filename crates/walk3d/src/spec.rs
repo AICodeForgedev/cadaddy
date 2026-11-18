@@ -144,6 +144,11 @@ pub struct BuildingSpec {
     /// Ceiling build-ups from the ceiling legend: what an RCP ceiling of each type is made of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ceiling_types: Vec<CeilingType>,
+    /// Floor/ceiling and roof/ceiling assemblies from the type legend (Q6779): each one's
+    /// layers top to bottom (finish, topping, deck, framing, what fills its cavity, channel,
+    /// the ceiling membrane) and the spaces its title names it for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floor_types: Vec<FloorType>,
     /// Soffit build-ups from their details.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub soffit_types: Vec<SoffitType>,
@@ -605,6 +610,40 @@ pub struct CeilingType {
     /// of this type whose own RCP and unit RCP print none takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_ft: Option<f64>,
+}
+
+/// A floor/ceiling or roof/ceiling assembly from the type legend (Q6779): its tag (`L1`), its
+/// title, and its layers top to bottom as the legend lists them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FloorType {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub kind: FloorTypeKind,
+    /// Top to bottom: finish, topping, deck, framing, cavity fill, channel, membrane boards.
+    /// A cavity layer (`in_cavity`) of no thickness fills the framing's depth (`BLOWN LOOSE
+    /// FILL TO FULL DEPTH OF TRUSSES`).
+    #[serde(default)]
+    pub layers: Vec<AssemblyLayer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fire_rating: Option<String>,
+    /// The words of its title naming the spaces it is for (`UNIT`, `CORRIDOR`); none: any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
+    /// Where it was read (its sheet).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+
+/// What a [`FloorType`] is over: a storey under another (a floor/ceiling assembly) or the top
+/// storey (a roof/ceiling assembly).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FloorTypeKind {
+    #[default]
+    Floor,
+    Roof,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1070,6 +1109,13 @@ pub struct TrussDesign {
     /// Its overall height, inches, when the design gives it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height_in: Option<f64>,
+    /// The bearing width it needs at its supports, inches (`REQ'D BEARING 4.5"`), when the
+    /// design gives it: a girder's stud pack under it is at least this wide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearing_in: Option<f64>,
+    /// Its largest reaction at a support, pounds, when the design gives it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reaction_lb: Option<f64>,
     /// The page it was read from.
     pub page: u32,
 }
@@ -1582,6 +1628,11 @@ pub struct Mep {
     /// The light fixture schedule as printed: each type's basis of design and data.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fixture_schedule: Vec<FixtureType>,
+    /// The site pole lights the luminaire tables give by their plan labels (an arrangement, a
+    /// mounting height or a pole column: a site lighting schedule's or a lighting calculation's
+    /// table): the heads each pole carries and how high (Q6787).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pole_lights: Vec<PoleLightType>,
     /// The air device schedule as printed: each diffuser, register and grille type by its mark.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub air_device_schedule: Vec<AirDeviceType>,
@@ -1956,6 +2007,7 @@ impl Mep {
             && self.occupancy.is_empty()
             && self.equipment_electrical.is_empty()
             && self.fixture_schedule.is_empty()
+            && self.pole_lights.is_empty()
             && self.air_device_schedule.is_empty()
             && self.gear_rules.is_none()
             && self.devices.is_empty()
@@ -2284,6 +2336,51 @@ pub struct PanelCircuit {
     /// The sheet it was read from (`E-601`), empty when entered by hand.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub source: String,
+}
+
+/// A site pole light as a luminaire table gives it by the label its plan prints (`SA 2@180`):
+/// the heads one pole carries and the angle between them (its arrangement: `2@180`,
+/// `BACK-BACK`, `2 @ 90 degrees`, `SINGLE`), their mounting height above finished grade, the
+/// pole and its base, each head's watts and product (Q6787).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoleLightType {
+    /// The label as printed on the plan and in the table, upper case.
+    pub label: String,
+    /// The luminaire type it is (its label without the arrangement: `SA`).
+    pub fixture: String,
+    /// The arrangement as printed.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub arrangement: String,
+    /// Heads on one pole (1 when the table says none).
+    pub heads: u32,
+    /// Degrees between neighbouring heads round the pole (`2@180`: 180), when the arrangement says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spread_deg: Option<f64>,
+    /// The heads' mounting height above finished grade (ft), when the table gives it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mounting_height_ft: Option<f64>,
+    /// The pole as the table names it (`SQ-20-STEEL`), or where it mounts (`ON BUILDING`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pole: String,
+    /// The pole's height (ft) and its base's height above grade (ft), when a document gives them
+    /// (`(20' POLE + 2' BASE)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pole_ft: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_ft: Option<f64>,
+    /// Each head's watts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watts: Option<f64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The poles of it the table counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<u32>,
+    /// Where it was read (`E-7 Luminaire Schedule`), and where its pole and base heights were.
+    pub source: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pole_source: String,
 }
 
 /// A light fixture schedule's row: the type and its basis of design.
@@ -3342,6 +3439,23 @@ impl BuildingSpec {
             }
             put("ceiling_types", format!("ceiling_types/{}", c.name), text, named(&["ceiling_types"], "name", &c.name));
         }
+        for t in &self.floor_types {
+            let kind = match t.kind {
+                FloorTypeKind::Floor => "floor/ceiling",
+                FloorTypeKind::Roof => "roof/ceiling",
+            };
+            let mut text = format!("{}: {kind} assembly", t.name);
+            if !t.description.is_empty() {
+                let _ = write!(text, " ({})", t.description);
+            }
+            if !t.layers.is_empty() {
+                let _ = write!(text, "; {}", words(&t.layers));
+            }
+            if let Some(r) = &t.fire_rating {
+                let _ = write!(text, "; {r}");
+            }
+            put("floor_types", format!("floor_types/{}", t.name), text, named(&["floor_types"], "name", &t.name));
+        }
         for t in &self.soffit_types {
             let hang = match t.hangs_from {
                 Hang::Ceiling => "built under the ceiling".to_string(),
@@ -3541,6 +3655,7 @@ impl BuildingSpec {
             prints: None,
             mount_notes: Vec::new(),
             ceiling_types: Vec::new(),
+            floor_types: Vec::new(),
             soffit_types: Vec::new(),
             devices: r.devices.clone(),
             device_sheets: r.device_sheets.clone(),
@@ -4115,6 +4230,22 @@ impl BuildingSpec {
                 out.push(Issue::error(format!("ceiling_types[{i}].height_ft"), "a ceiling is 6' to 60' above the floor"));
             }
         }
+        for (i, t) in self.floor_types.iter().enumerate().take(MAX_ITEMS) {
+            let at = format!("floor_types[{i}].layers");
+            if t.layers.len() > MAX_ASSEMBLY_LAYERS {
+                out.push(Issue::error(at.clone(), format!("at most {MAX_ASSEMBLY_LAYERS} layers")));
+            }
+            for (j, l) in t.layers.iter().enumerate().take(MAX_ASSEMBLY_LAYERS) {
+                // 0: the legend prints no thickness (the framing per its documents; a cavity fill
+                // as deep as the framing).
+                if !(fin(l.thickness_in) && l.thickness_in >= 0.0 && l.thickness_in <= 48.0) {
+                    out.push(Issue::error(format!("{at}[{j}].thickness_in"), "a layer is 0 (not given) to 48 inches thick"));
+                }
+                if l.spacing_in.is_some_and(|v| !(fin(v) && (1.0..=240.0).contains(&v))) {
+                    out.push(Issue::error(format!("{at}[{j}].spacing_in"), "framing is 1\" to 240\" apart"));
+                }
+            }
+        }
         for (i, t) in self.soffit_types.iter().enumerate().take(MAX_ITEMS) {
             layers_ok(format!("soffit_types[{i}].bottom"), &t.bottom, &mut out);
             layers_ok(format!("soffit_types[{i}].sides"), &t.sides, &mut out);
@@ -4341,9 +4472,8 @@ pub fn merge(base: &mut serde_json::Value, patch: &serde_json::Value) {
                 }
                 let key = match k.as_str() {
                     "layers" => Some("layer"),
-                    "levels" | "wall_types" | "rooms" | "families" | "stairs" | "elevators" | "systems" | "ceiling_types" | "soffit_types" => {
-                        Some("name")
-                    }
+                    "levels" | "wall_types" | "rooms" | "families" | "stairs" | "elevators" | "systems" | "ceiling_types" | "floor_types"
+                    | "soffit_types" => Some("name"),
                     _ => None,
                 };
                 match (b.get_mut(k), key, v) {

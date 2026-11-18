@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// The lineweight an object draws with (its own, else its layer's), hundredths of a millimetre.
-fn weight(d: &Drawing, e: &Entity) -> u16 {
+pub(crate) fn weight(d: &Drawing, e: &Entity) -> u16 {
     match e.common.lineweight {
         Lineweight::Mm100(w) => w,
         _ => match d.layer(&e.common.layer).map(|l| l.lineweight) {
@@ -645,8 +645,16 @@ mod tests {
             seed ^= seed << 17;
             (seed % 10_000) as f64 / 10.0
         };
-        let pair =
-            |a: Vec2, b: Vec2, t: f64| Pair { layer: String::new(), c0: a, c1: b, thickness: t, length: a.dist(b), confidence: 1.0, faces: [0, 0] };
+        let pair = |a: Vec2, b: Vec2, t: f64| Pair {
+            layer: String::new(),
+            c0: a,
+            c1: b,
+            thickness: t,
+            length: a.dist(b),
+            confidence: 1.0,
+            faces: [0, 0],
+            weights: [0, 0],
+        };
         let pairs: Vec<Pair> = (0..400).map(|_| pair(Vec2::new(rnd(), rnd()), Vec2::new(rnd(), rnd()), 2.0 + rnd() / 100.0)).collect();
         let slack = 0.25;
         let grid = PairGrid::new(&pairs, slack);
@@ -658,7 +666,7 @@ mod tests {
         for _ in 0..2_000 {
             let a = Vec2::new(rnd(), rnd());
             let b = if rnd() < 500.0 { a + Vec2::new(rnd() / 50.0, rnd() / 50.0) } else { Vec2::new(rnd(), rnd()) };
-            let sg = Seg { a, b, layer: String::new(), outline_width: f64::INFINITY, unit_run: false };
+            let sg = Seg { a, b, layer: String::new(), outline_width: f64::INFINITY, unit_run: false, weight: 0 };
             let cand: Vec<usize> = grid.near(a, b).collect();
             for (i, pr) in pairs.iter().enumerate() {
                 if near(&sg, pr) {
