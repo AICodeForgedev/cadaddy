@@ -56,7 +56,7 @@ const MAX_TEXTS: usize = 200_000;
 const MAX_SHAPES: usize = 100_000;
 const MAX_SEGS: usize = 200_000;
 /// Luminaires, tags, equipment and notes kept per sheet, at most.
-const MAX_ITEMS: usize = 2_000;
+pub(crate) const MAX_ITEMS: usize = 2_000;
 /// Segments of one drawn line followed, at most (a civil layer's linework is no run).
 const MAX_COMPONENT: usize = 4_000;
 /// Building outlines weighed per sheet, at most.
@@ -110,6 +110,9 @@ pub(crate) struct Pole {
 pub(crate) struct Heads {
     pub heads: usize,
     pub words: Vec<String>,
+    /// The angle between neighbouring heads round the pole (`BACK TO BACK`: 180), when the
+    /// words say it.
+    pub spread_deg: Option<f64>,
 }
 
 /// The rules data (`sitework.json`).
@@ -156,6 +159,13 @@ pub(crate) struct Rules {
     pub head_arm_ft: f64,
     pub head_arm_source: String,
     pub max_heads: usize,
+    pub angle_heads: usize,
+    pub arrangement_source: String,
+    pub same_pole_ft: f64,
+    pub same_pole_source: String,
+    pub aim_source: String,
+    pub mounting_source: String,
+    pub grade_unread: String,
     pub existing_words: Vec<String>,
     pub existing_phrases: Vec<String>,
     pub existing_sheet_words: Vec<String>,
@@ -356,6 +366,115 @@ fn heads_drawn(shapes: &[Shape], members: &[Handle], max_heads: usize) -> usize 
 /// The heads one pole carries by its schedule row's words (`TWIN`, `QUAD`), if they say.
 pub(crate) fn row_heads(up: &str) -> Option<usize> {
     rules().heads.iter().filter(|x| x.heads > 0 && has_any(up, &x.words)).map(|x| x.heads).max()
+}
+
+/// The heads one pole carries and the angle between neighbouring heads, as far as an
+/// arrangement's words say (`2@180`, `2 @ 90 DEGREES`, `SA@90`, `BACK-BACK`, `SINGLE`, `TWIN`):
+/// a count and an angle printed (`N@D`) first, the first printed; else the words' (`heads`); an
+/// angle printed with no count sets two heads apart (`angle_heads`). Only an arrangement's cell
+/// or a pole light's label: a sentence's `@` (`MOUNTED @ 20'`) is no arrangement.
+pub(crate) fn arrangement(text: &str) -> (Option<usize>, Option<f64>) {
+    let r = rules();
+    let max = r.max_heads.max(1);
+    let up = text.to_ascii_uppercase().split_whitespace().take(40).collect::<Vec<_>>().join(" ").replace(" @", "@").replace("@ ", "@");
+    let (mut heads, mut spread) = (None, None);
+    for tok in up.split(' ') {
+        let Some((count, rest)) = tok.split_once('@') else { continue };
+        let deg: String = rest.chars().take_while(char::is_ascii_digit).take(3).collect();
+        if spread.is_none() {
+            spread = deg.parse::<f64>().ok().filter(|d| *d > 0.0 && *d <= 360.0);
+        }
+        if heads.is_none() && !count.is_empty() && count.chars().all(|c| c.is_ascii_digit()) {
+            heads = count.parse::<usize>().ok().filter(|n| (1..=max).contains(n));
+        }
+    }
+    if heads.is_none()
+        && let Some(x) = r.heads.iter().filter(|x| x.heads > 0 && has_any(&up, &x.words)).max_by_key(|x| x.heads)
+    {
+        heads = Some(x.heads.min(max));
+        spread = spread.or(x.spread_deg);
+    }
+    if heads.is_none() && spread.is_some() {
+        heads = Some(r.angle_heads.clamp(1, max));
+    }
+    (heads, spread)
+}
+
+/// Whether words say a luminaire mounts on the building (`WALL PACK`, `ON BUILDING`,
+/// `CANOPY`), never on a pole of its own.
+pub(crate) fn mounts_on_building(up: &str) -> bool {
+    let r = rules();
+    has_any(up, &r.building_mount_words) || words_of(up).iter().any(|w| r.building_mount_installs.iter().any(|x| x == w))
+}
+
+/// A length in feet one token prints (`22'`, `(20'`, `25FT`), 3 to 120 ft.
+fn feet_token(t: &str) -> Option<f64> {
+    let t = t.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | '(' | ')'));
+    let (num, rest) = match t.find('\'') {
+        Some(i) => (t.get(..i)?, t.get(i..)?),
+        None => {
+            let digits: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            (t.get(..digits.len())?, t.get(digits.len()..)?)
+        }
+    };
+    let v: f64 = num.parse().ok()?;
+    let unit_ok = rest.starts_with('\'') || rest.starts_with("FT") || rest.starts_with("FOOT") || rest.starts_with("FEET");
+    (unit_ok && v.is_finite() && v > 3.0 && v <= 120.0).then_some(v)
+}
+
+/// Text with its typeset foot and inch marks (`’`, `′`, `”`, `″`) as plain ones.
+fn foot_marks(v: &str) -> String {
+    v.replace(['\u{2019}', '\u{2032}'], "'").replace(['\u{201D}', '\u{2033}'], "\"")
+}
+
+/// A height in feet a table's cell gives (`22`, `22'`, `22'-6"`, `22 FT`): a bare number in a
+/// height column is feet. 3 to 120 ft.
+pub(crate) fn feet_cell(v: &str) -> Option<f64> {
+    let up = foot_marks(v.trim()).to_ascii_uppercase();
+    let first = up.split_whitespace().next()?;
+    let digits: String = first.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let ft: f64 = digits.parse().ok()?;
+    let rest = first.get(digits.len()..).unwrap_or("");
+    // Inches after the feet (`22'-6"`).
+    let inches = rest
+        .trim_start_matches('\'')
+        .trim_start_matches('-')
+        .trim_end_matches('"')
+        .parse::<f64>()
+        .ok()
+        .filter(|i| (0.0..12.0).contains(i))
+        .unwrap_or(0.0);
+    let v = ft + inches / 12.0;
+    (v.is_finite() && v > 3.0 && v <= 120.0).then_some(v)
+}
+
+/// A pole's height and its base's height above grade (ft) a note prints (`(20' POLE + 2'
+/// BASE)`, `20 FT POLE ON 2 FT BASE`): the length before each word.
+pub(crate) fn pole_and_base_ft(up: &str) -> Option<(f64, f64)> {
+    let up = foot_marks(up);
+    let toks: Vec<&str> = up.split_whitespace().take(60).collect();
+    let before = |word: &str| -> Option<f64> {
+        let i = toks.iter().position(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()).starts_with(word))?;
+        let k = i.checked_sub(1)?;
+        let prev = toks.get(k)?;
+        feet_token(prev).or_else(|| {
+            // `20 FT POLE`: the number before its unit.
+            (matches!(*prev, "FT" | "FT." | "FOOT" | "FEET"))
+                .then(|| k.checked_sub(1).and_then(|j| toks.get(j)).and_then(|n| n.parse::<f64>().ok()))
+                .flatten()
+                .filter(|v| *v > 0.0 && *v <= 120.0)
+        })
+    };
+    // The base is short: a few feet at most.
+    let base = |word: &str| -> Option<f64> {
+        let i = toks.iter().position(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()).starts_with(word))?;
+        let prev = toks.get(i.checked_sub(1)?)?.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '+'));
+        let n: String = prev.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let rest = prev.get(n.len()..).unwrap_or("");
+        let v: f64 = n.parse().ok()?;
+        (rest.starts_with('\'') || rest.starts_with("FT")).then_some(v).filter(|v| *v > 0.0 && *v <= 6.0)
+    };
+    Some((before("POLE")?, base("BASE")?))
 }
 
 // ---------------- reading one sheet ----------------
@@ -1057,6 +1176,154 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
     out
 }
 
+/// The pole lights a photometric plan labels (Q6787), at its printed scale (`upf` its drawing
+/// units a foot): each label of `labels` (upper case, with the heads its arrangement gives) at the
+/// heads drawn by it. A calculation program draws each head its own outline (often several
+/// nested), the pole between them, the label beside: the nearest outline a luminaire's size within
+/// reach of the label and its kind (same size) round it, as far as the arrangement's heads; the
+/// pole at their centre. `skip`: where no pole is read (the table's sample symbols). Each a light
+/// of its label, the heads it found drawn.
+pub(crate) fn photometric_poles(
+    page: &Drawing,
+    area: [f64; 4],
+    labels: &BTreeMap<String, usize>,
+    upf: f64,
+    skip: &dyn Fn([f64; 2]) -> bool,
+) -> Vec<Light> {
+    let r = rules();
+    let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+    let text_layer = |l: &str| r.text_layers.iter().any(|x| x.eq_ignore_ascii_case(l)) || l.eq_ignore_ascii_case(&r.glyph_layer);
+    // The outlines a luminaire's size: (centre, size, box, handle).
+    let (least, most) = (r.equipment_min_ft.max(0.0) * upf / 3.0, r.symbol_max_ft.max(0.0) * upf);
+    let mut heads: Vec<([f64; 2], f64, [f64; 4], Handle)> = Vec::new();
+    for e in page.model.iter().take(MAX_SHAPES * 4) {
+        if heads.len() >= MAX_SHAPES || text_layer(&e.common.layer) {
+            continue;
+        }
+        let closed = match &e.kind {
+            EntityKind::LwPolyline(p) => {
+                p.vertices.len() >= 3
+                    && (p.closed || matches!((p.vertices.first(), p.vertices.last()), (Some(a), Some(z)) if (a.p - z.p).len() <= 1e-6 * upf))
+            }
+            EntityKind::Circle(_) => true,
+            _ => false,
+        };
+        if !closed {
+            continue;
+        }
+        let b = cadaddy_doc::entity_bounds(page, e, 0);
+        if b.is_empty() {
+            continue;
+        }
+        let bb = [b.min.x, b.min.y, b.max.x, b.max.y];
+        let size = (bb[2] - bb[0]).max(bb[3] - bb[1]);
+        let c = centre(&bb);
+        if bb.iter().all(|v| v.is_finite()) && size >= least && size <= most && in_area(&area, c) && !skip(c) {
+            heads.push((c, size, bb, e.handle));
+        }
+    }
+    let texts = cadaddy_mepfix::sheet_facts::texts_with_tags(page);
+    let mut used: BTreeSet<Handle> = BTreeSet::new();
+    let mut out: Vec<Light> = Vec::new();
+    for t in texts.iter().take(MAX_TEXTS) {
+        if out.len() >= MAX_ITEMS {
+            break;
+        }
+        let label = t.value.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+        let Some(k) = labels.get(&label).copied() else { continue };
+        let tb = text_box(t);
+        if !in_area(&area, centre(&tb)) || skip(centre(&tb)) {
+            continue;
+        }
+        let h = if t.height.is_finite() && t.height > 0.0 { t.height } else { continue };
+        // The nearest head outline by the label.
+        let Some(first) = heads
+            .iter()
+            .filter(|x| !used.contains(&x.3))
+            .map(|x| (x, box_gap(&tb, &x.2)))
+            .filter(|(_, g)| *g <= r.symbol_reach_h * h)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(x, _)| *x)
+        else {
+            continue;
+        };
+        // Its kind round it (within its arrangement's reach), nested outlines one head.
+        let k = k.clamp(1, r.max_heads.max(1));
+        let reach = first.1 * (k as f64 + 1.0);
+        let mut kind: Vec<&([f64; 2], f64, [f64; 4], Handle)> =
+            heads.iter().filter(|x| !used.contains(&x.3) && dist(x.0, first.0) <= reach && (x.1 - first.1).abs() <= SAME_HEAD * first.1).collect();
+        kind.sort_by(|a, b| dist(a.0, first.0).total_cmp(&dist(b.0, first.0)));
+        let mut drawn: Vec<([f64; 2], [f64; 4])> = Vec::new();
+        for x in &kind {
+            if drawn.len() >= k {
+                break;
+            }
+            if !drawn.iter().any(|(c, _)| dist(*c, x.0) <= SAME_HEAD * first.1) {
+                drawn.push((x.0, x.2));
+            }
+        }
+        let n = drawn.len().max(1) as f64;
+        let at = [drawn.iter().map(|(c, _)| c[0]).sum::<f64>() / n, drawn.iter().map(|(c, _)| c[1]).sum::<f64>() / n];
+        let bbox = drawn.iter().map(|(_, b)| *b).reduce(union).unwrap_or(first.2);
+        // Every outline of its heads is this pole's.
+        used.extend(heads.iter().filter(|x| drawn.iter().any(|(c, _)| dist(*c, x.0) <= SAME_HEAD * first.1)).map(|x| x.3));
+        out.push(Light { mark: label, at, bbox, symbol: Some(first.3), circuit: None, heads_drawn: drawn.len(), tags: 1, existing: false });
+    }
+    out
+}
+
+/// Two outlines are one kind of head within this share of a head's size; nested outlines of one
+/// head are this share of its size apart at most.
+const SAME_HEAD: f64 = 0.25;
+
+/// The site plans' untyped pole lights each matched to the pole light a photometric plan labels
+/// there (Q6787): `reads` the site plans, `spots` the photometric plans' poles (model point,
+/// label, sheet). Nearest pairs first, each pole and each label once, within `same_pole_ft`; a
+/// light its circuit makes site equipment (a sign) is none. Each `(sheet, light index) → (label,
+/// sheet it is from, feet apart, spot index)`.
+pub(crate) fn assign_labels(
+    sp: &BuildingSpec,
+    reads: &[(String, SiteRead, Fit)],
+    spots: &[([f64; 2], String, String)],
+) -> BTreeMap<(String, usize), (String, String, f64, usize)> {
+    let r = rules();
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let reach = r.same_pole_ft.max(0.0) * upf;
+    let mut pairs: Vec<(f64, usize, usize, usize)> = Vec::new();
+    for (ri, (_, read, fit)) in reads.iter().enumerate() {
+        for (li, l) in read.lights.iter().enumerate().take(MAX_ITEMS) {
+            if !l.mark.is_empty() || l.existing {
+                continue;
+            }
+            let load_up = l.circuit.as_deref().and_then(|c| circuit_load(sp, c)).map(|(d, _)| d.to_ascii_uppercase()).unwrap_or_default();
+            if !has_any(&load_up, &r.site_light_words) && r.equipment.iter().any(|k| has_any(&load_up, &k.words)) {
+                continue;
+            }
+            let m = fit.to_model(l.at);
+            for (si, (p, ..)) in spots.iter().enumerate().take(MAX_ITEMS) {
+                let d = dist(*p, m);
+                if d <= reach {
+                    pairs.push((d, ri, li, si));
+                }
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = BTreeMap::new();
+    let mut taken: BTreeSet<usize> = BTreeSet::new();
+    for (d, ri, li, si) in pairs {
+        let Some((sheet, ..)) = reads.get(ri) else { continue };
+        let key = (sheet.clone(), li);
+        if taken.contains(&si) || out.contains_key(&key) {
+            continue;
+        }
+        let Some((_, label, from)) = spots.get(si) else { continue };
+        taken.insert(si);
+        out.insert(key, (label.clone(), from.clone(), d / upf, si));
+    }
+    out
+}
+
 /// One site sheet read and laid on the slab level's plan, its real-world limits (a luminaire
 /// symbol's largest size, a piece of equipment's least and largest) measured in the sheet's own
 /// feet, never the model's (Q6443: a sheet still at paper size read in model inches found no
@@ -1601,6 +1868,29 @@ pub(crate) struct Seq {
     pub equipment: usize,
     /// Luminaires already built (model point, mark): a second site plan's same light is the same.
     pub lights: Vec<([f64; 2], String)>,
+    /// The site plans' untyped pole lights the photometric plans label ([`assign_labels`],
+    /// Q6787): (sheet, light index) → (label, its sheet, feet apart, spot).
+    pub assigned: BTreeMap<(String, usize), (String, String, f64, usize)>,
+    /// The photometric plans' poles a site plan draws (model points): built there, not again.
+    pub claimed: Vec<[f64; 2]>,
+    /// The photometric plans read.
+    pub photometric: BTreeSet<String>,
+}
+
+/// The pole light a luminaire table gives for a mark (Q6787): its label (`SA 2@180`), else the
+/// one pole light of that luminaire type.
+pub(crate) fn pole_light<'a>(sp: &'a BuildingSpec, mark: &str) -> Option<&'a cadaddy_walk3d::PoleLightType> {
+    let up = mark.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    let ty = super::lightsched::type_of(&up);
+    if ty.is_empty() {
+        return None;
+    }
+    sp.mep.pole_lights.iter().find(|p| p.label == ty).or_else(|| {
+        match sp.mep.pole_lights.iter().filter(|p| p.fixture == ty).collect::<Vec<_>>().as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        }
+    })
 }
 
 /// What one site sheet builds.
@@ -1642,19 +1932,7 @@ pub(crate) fn ft(v: f64) -> String {
 /// HEIGHT 20'-0"`).
 pub(crate) fn pole_height_ft(up: &str) -> Option<f64> {
     let toks: Vec<&str> = up.split_whitespace().take(400).collect();
-    let feet = |t: &str| -> Option<f64> {
-        let t = t.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | '(' | ')'));
-        let (num, rest) = match t.find('\'') {
-            Some(i) => (t.get(..i)?, t.get(i..)?),
-            None => {
-                let digits: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-                (t.get(..digits.len())?, t.get(digits.len()..)?)
-            }
-        };
-        let v: f64 = num.parse().ok()?;
-        let unit_ok = rest.starts_with('\'') || rest.starts_with("FT") || rest.starts_with("FOOT") || rest.starts_with("FEET");
-        (unit_ok && v.is_finite() && v > 3.0 && v <= 120.0).then_some(v)
-    };
+    let feet = feet_token;
     for (i, t) in toks.iter().enumerate() {
         if !t.starts_with("POLE") {
             continue;
@@ -1741,8 +2019,9 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         .iter()
         .filter(|x| has_any(&format!("{} {}", x.description, x.installation).to_ascii_uppercase(), &r.site_type_words))
         .collect();
-    // The poles carrying more than one head: the head's tag index, its heads, its pole's centre.
-    let mut multi: Vec<(usize, usize, [f64; 2])> = Vec::new();
+    // The poles: the first head's tag index, its heads, its pole's centre, the angle between its
+    // heads and the first's aim (radians).
+    let mut multi: Vec<(usize, usize, [f64; 2], f64, f64)> = Vec::new();
     let mut mounted: Vec<String> = Vec::new();
     out.existing = read.existing;
     for (i, l) in read.lights.iter().enumerate() {
@@ -1798,11 +2077,18 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             });
             continue;
         }
-        // An untyped site light: the schedule's one site type, else asked.
+        // An untyped site light: the photometric plan's pole there (Q6787), else the schedule's one
+        // site type, else the luminaire tables' one pole light, else asked.
+        let labelled = seq.assigned.get(&(sheet.to_string(), i)).cloned();
+        let on_poles: Vec<&cadaddy_walk3d::PoleLightType> = sp.mep.pole_lights.iter().filter(|p| !mounts_on_building(&p.pole)).collect();
         let (mark, mark_from) = if !l.mark.is_empty() {
             (l.mark.clone(), "plan".to_string())
+        } else if let Some((label, from, d, _)) = labelled {
+            (label.clone(), format!("derived: the photometric plan {from} labels a pole light {label} {} ft from it ({})", ft(d), r.same_pole_source))
         } else if let [only] = site_types.as_slice() {
             (only.tag.clone(), format!("derived: the fixture schedule's one pole or site type ({}; {})", only.source, r.site_type_source))
+        } else if let [only] = on_poles.as_slice() {
+            (only.label.clone(), format!("derived: the luminaire tables' one site pole light ({}; {})", only.source, r.site_type_source))
         } else {
             out.findings.push(format!(
                 "{sheet}: a site luminaire on {} marks no type and the fixture schedule has {} pole or site types: built untyped (which type is it?)",
@@ -1811,14 +2097,26 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             ));
             (String::new(), String::new())
         };
-        if seq.lights.iter().any(|(p, k)| *k == mark && dist(*p, m) <= 3.0 * upf) {
+        // The same light on another site plan (within a few feet), or a pole the photometric plan
+        // places where a site plan draws that pole light.
+        if seq.lights.iter().any(|(p, k)| *k == mark && dist(*p, m) <= 3.0 * upf)
+            || (seq.photometric.contains(sheet) && seq.claimed.iter().any(|p| dist(*p, m) <= 0.1 * upf))
+        {
             continue;
         }
         seq.lights.push((m, mark.clone()));
         let l = &Light { mark: mark.clone(), ..l.clone() };
+        // Its pole light by its label (an arrangement, a mounting height: Q6787), and its type's
+        // schedule row (by its mark, else its pole light's luminaire type).
+        let pl = pole_light(sp, &l.mark);
         let row = {
             let ty = super::lightsched::type_of(&l.mark);
-            sp.mep.fixture_schedule.iter().find(|x| !ty.is_empty() && x.tag == ty)
+            let fixture = pl.map(|p| p.fixture.as_str()).unwrap_or("");
+            sp.mep
+                .fixture_schedule
+                .iter()
+                .find(|x| !ty.is_empty() && x.tag == ty)
+                .or_else(|| sp.mep.fixture_schedule.iter().find(|x| !fixture.is_empty() && x.tag == fixture))
         };
         let words = row.map(|x| format!("{} {} {} {}", x.description, x.installation, x.notes, x.model).to_ascii_uppercase()).unwrap_or_default();
         let row_cite = row.map(|x| format!("{} type {}", x.source, x.tag)).unwrap_or_else(|| format!("type {}", l.mark));
@@ -1856,37 +2154,81 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         }
         // A pole only where the schedule names one, or a light no row mounts stands clear of the
         // building in the lot: a wall pack or a canopy light is the building's.
-        let row_pole = pole_height_ft(&words).is_some() || has_any(&words, &r.pole.words);
+        let pl_building = pl.is_some_and(|p| mounts_on_building(&p.pole));
+        let row_pole = (pl.is_some() && !pl_building) || pole_height_ft(&words).is_some() || has_any(&words, &r.pole.words);
         let install_up = row.map(|x| x.installation.to_ascii_uppercase()).unwrap_or_default();
-        let row_building = !row_pole
-            && (has_any(&words, &r.building_mount_words) || words_of(&install_up).iter().any(|w| r.building_mount_installs.iter().any(|x| x == w)));
+        let row_building = pl_building
+            || (!row_pole
+                && (has_any(&words, &r.building_mount_words)
+                    || words_of(&install_up).iter().any(|w| r.building_mount_installs.iter().any(|x| x == w))));
         let clear_ft = if building.len() >= 3 { nearest_on(&building, m).map_or(f64::INFINITY, |q| dist(q, m) / upf) } else { f64::INFINITY };
         if row_building || (!row_pole && clear_ft < r.pole_clear_ft) {
             out.lights_on_building += 1;
             out.lights_mounted_on_building += 1;
-            mounted.push(if row_building {
+            mounted.push(if let Some(p) = pl.filter(|_| pl_building) {
+                format!("{} ({} mounts it {})", l.mark, p.source, p.pole.to_ascii_lowercase())
+            } else if row_building {
                 format!("{} ({row_cite} mounts it on the building)", l.mark)
             } else {
                 format!("{} ({:.0} ft from the building, no pole in its row)", l.mark, clear_ft)
             });
             continue;
         }
-        let (pole_ft, height_from) = match pole_height_ft(&words) {
-            Some(v) => (v, format!("schedule: {row_cite}")),
-            None if row_pole => (r.pole.default_height_ft, format!("rule: {}", r.pole.height_source)),
-            None => (
-                r.pole.default_height_ft,
+        // Its pole light's heights (Q6787): the heads at the table's mounting height above grade,
+        // the pole that less its base (the documents' pole and base, else the base rule's).
+        let from_table = pl.and_then(|p| match (p.pole_ft, p.base_ft, p.mounting_height_ft) {
+            (Some(pf), Some(bf), m) => Some((
+                pf,
+                bf * 12.0,
                 format!(
-                    "rule: a luminaire no schedule row mounts, standing {} ft clear of the building, is on a pole ({}); {}",
-                    ft(clear_ft.min(9_999.0)),
-                    r.pole_clear_source,
-                    r.pole.height_source
+                    "schedule: {} ft pole on a {} ft base ({}{})",
+                    ft(pf),
+                    ft(bf),
+                    p.pole_source,
+                    m.map(|m| format!("; heads {} ft above grade, {}", ft(m), p.source)).unwrap_or_default()
                 ),
-            ),
+            )),
+            (_, _, Some(m)) => {
+                let base_in = base_for((m - base_for(m)[3] / 12.0).max(1.0))[3];
+                let pf = (m - base_in / 12.0).max(1.0);
+                Some((
+                    pf,
+                    base_in,
+                    format!("schedule: heads {} ft above grade ({}) less its base {} in ({})", ft(m), p.source, ft(base_in), r.mounting_source),
+                ))
+            }
+            (Some(pf), None, None) => Some((pf, base_for(pf)[3], format!("schedule: {} ft pole ({})", ft(pf), p.source))),
+            _ => None,
+        });
+        let (pole_ft, height_from) =
+            match from_table.as_ref().map(|(pf, _, why)| (*pf, why.clone())).or_else(|| pole_height_ft(&words).map(|v| (v, String::new()))) {
+                Some((v, why)) if !why.is_empty() => (v, why),
+                Some((v, _)) => (v, format!("schedule: {row_cite}")),
+                None if row_pole => (r.pole.default_height_ft, format!("rule: {}", r.pole.height_source)),
+                None => (
+                    r.pole.default_height_ft,
+                    format!(
+                        "rule: a luminaire no schedule row mounts, standing {} ft clear of the building, is on a pole ({}); {}",
+                        ft(clear_ft.min(9_999.0)),
+                        r.pole_clear_source,
+                        r.pole.height_source
+                    ),
+                ),
+            };
+        // Its heads: its pole light's arrangement, else the schedule's, else the symbol's, else
+        // the tags at it.
+        let heads = match pl {
+            Some(p) => (p.heads as usize).clamp(1, r.max_heads.max(1)),
+            None => row_heads(&words).unwrap_or(1).max(l.heads_drawn).max(l.tags).clamp(1, r.max_heads.max(1)),
         };
-        // Its heads: the schedule's, else the symbol's, else the tags at it.
-        let heads = row_heads(&words).unwrap_or(1).max(l.heads_drawn).max(l.tags).clamp(1, r.max_heads.max(1));
-        let base = base_for(pole_ft);
+        let spread = pl
+            .and_then(|p| p.spread_deg)
+            .or_else(|| r.heads.iter().find(|x| x.heads == heads).and_then(|x| x.spread_deg))
+            .unwrap_or(360.0 / heads as f64);
+        let mut base = base_for(pole_ft);
+        if let Some((_, base_in, _)) = &from_table {
+            base[3] = *base_in;
+        }
         let above_ft = base[3] / 12.0;
         let top_in = base[3] + pole_ft * 12.0;
         if let Some(t) = light_top.get_mut(i) {
@@ -1895,14 +2237,54 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         e.set("mount", "pole", "schedule");
         e.set("mount_height_in", ft(top_in), if height_from.starts_with("schedule") { "schedule" } else { "rule" });
         e.set("mount_height_note", format!("on its {} ft pole ({height_from}) on its base {} in above grade", ft(pole_ft), ft(base[3])), "rule");
+        e.set("above_grade_in", ft(top_in), if height_from.starts_with("schedule") { "schedule" } else { "rule" });
+        e.set("grade", r.grade_unread.clone(), "rule");
         seq.poles += 1;
         out.poles += 1;
         let n = seq.poles;
         let pole_tag = format!("POLE-{n}");
+        e.set("pole", pole_tag.clone(), "rule");
+        // Each head's product and watts: its pole light's, else its type's row.
+        if let Some(w) = pl
+            .and_then(|p| p.watts)
+            .map(|w| (w, pl.map(|p| p.source.clone()).unwrap_or_default()))
+            .or_else(|| row.and_then(|x| x.va.map(|v| (v, row_cite.clone()))))
+        {
+            e.set("watts", ft(w.0), "schedule");
+            e.set("watts_source", w.1, "schedule");
+        }
+        if let Some(p) = pl {
+            e.set("pole_light", p.label.clone(), "schedule");
+            if !p.description.is_empty() {
+                e.set("product", p.description.clone(), "schedule");
+            }
+            e.set(
+                "arrangement",
+                format!(
+                    "{} head(s){} ({}; {})",
+                    p.heads,
+                    if p.arrangement.is_empty() { String::new() } else { format!(", {}", p.arrangement) },
+                    p.source,
+                    r.arrangement_source
+                ),
+                "schedule",
+            );
+        }
+        // The heads' aim: the first away from the building, the others round the pole.
+        let away = nearest_on(&building, m).filter(|q| dist(*q, m) > 1e-9).map_or(0.0, |q| (m[1] - q[1]).atan2(m[0] - q[0]));
         let half = r.pole.size_in / 24.0 * upf;
         let mut props = BTreeMap::new();
         props.insert("POLE HEIGHT".into(), format!("{} ft", ft(pole_ft)));
         props.insert("HEADS".into(), heads.to_string());
+        props.insert("BASE ABOVE GRADE".into(), format!("{} in", ft(base[3])));
+        props.insert("MOUNTING HEIGHT".into(), format!("{} ft above grade", ft(top_in / 12.0)));
+        props.insert("GRADE".into(), r.grade_unread.clone());
+        if let Some(p) = pl {
+            props.insert("TYPE".into(), p.label.clone());
+            if !p.pole.is_empty() {
+                props.insert("POLE TYPE".into(), p.pole.clone());
+            }
+        }
         props.insert("FOR".into(), format!("luminaire {} at {:.1}, {:.1} ft", l.mark, at_ft[0], at_ft[1]));
         props.insert("PROVENANCE".into(), "derived".into());
         props.insert("TRADE".into(), "electrical".into());
@@ -1955,9 +2337,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             *x = Some(out.tags.len());
         }
         out.heads += heads;
-        if heads > 1 {
-            multi.push((out.tags.len(), heads, m));
-        }
+        multi.push((out.tags.len(), heads, m, spread.to_radians(), away));
         out.tags.push(e);
     }
     if !mounted.is_empty() {
@@ -2687,13 +3067,22 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         };
         add_run(&mut out, pts, ends, Made::Inferred, Some(n), &why, false);
     }
-    // A pole's heads: one luminaire each round its top, on its arms, its circuit theirs.
+    // A pole's heads: one luminaire each round its top, on its arms, its circuit theirs, each
+    // aimed out along its arm (Q6787: a lone head too).
     let arm = r.head_arm_ft.max(0.0) * upf;
-    for (ix, k, m) in multi {
+    for (ix, k, m, spread, away) in multi {
         let Some(first) = out.tags.get(ix).cloned() else { continue };
         let circuit = first.fields.get("circuit").map(|f| f.value.clone());
         for j in 0..k {
-            let a = std::f64::consts::TAU * j as f64 / k as f64;
+            let a = away + spread * j as f64;
+            let aim = a.to_degrees().rem_euclid(360.0);
+            if k == 1 {
+                if let Some(t) = out.tags.get_mut(ix) {
+                    t.set("aim_deg", format!("{aim:.0}"), "rule");
+                    t.set("aim", r.aim_source.clone(), "rule");
+                }
+                continue;
+            }
             let p = [m[0] + arm * a.cos(), m[1] + arm * a.sin()];
             let at_ft = [p[0] / upf, p[1] / upf];
             let mut e = first.clone();
@@ -2701,6 +3090,8 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             e.at_ft = at_ft;
             e.set("heads", format!("head {} of {k} on its pole ({})", j + 1, r.heads_source), "rule");
             e.set("head_arm", format!("{} ft arm ({})", ft(r.head_arm_ft), r.head_arm_source), "rule");
+            e.set("aim_deg", format!("{aim:.0}"), "rule");
+            e.set("aim", r.aim_source.clone(), "rule");
             if j == 0 {
                 if let Some(t) = out.tags.get_mut(ix) {
                     *t = e;
@@ -4392,5 +4783,195 @@ mod tests {
         assert_eq!(row_heads("LED AREA LIGHT, BACK TO BACK, 25' POLE"), Some(2));
         assert_eq!(row_heads("QUAD HEAD AREA LIGHT"), Some(4));
         assert_eq!(row_heads("LED AREA LIGHT"), None);
+    }
+
+    /// A site plan of the lot at 1" = 20' (drawing units inches, full size): the building's
+    /// outline (80 x 50 ft, `-BASEC-BUILD`) and a pole light's symbol at each of `poles`, its tag
+    /// (a type mark, or a panel circuit) beside it.
+    fn pole_sheet(poles: &[([f64; 2], &str)]) -> (Drawing, [f64; 4]) {
+        let mut d = Drawing::default();
+        let outline = vec![[10_000.0, 2_000.0], [10_960.0, 2_000.0], [10_960.0, 2_600.0], [10_000.0, 2_600.0]];
+        pline(&mut d, "-BASEC-BUILD", &outline, true);
+        for (p, tag) in poles {
+            pline(&mut d, "E-LGHT", &square(*p, 25.0), true);
+            text(&mut d, tag, p[0] + 40.0, p[1] - 10.0, 18.0);
+        }
+        (d, [9_000.0, 1_000.0, 14_000.0, 5_000.0])
+    }
+
+    /// A site pole light as a site lighting schedule gives it: its heads 22 ft above grade on a
+    /// 20 ft pole on a 2 ft base, each head 110 W.
+    fn scheduled_pole(label: &str, heads: u32, spread: Option<f64>) -> cadaddy_walk3d::PoleLightType {
+        cadaddy_walk3d::PoleLightType {
+            label: label.into(),
+            fixture: label.split('@').next().unwrap_or(label).into(),
+            heads,
+            spread_deg: spread,
+            mounting_height_ft: Some(22.0),
+            pole: "SQUARE STEEL".into(),
+            pole_ft: Some(20.0),
+            base_ft: Some(2.0),
+            watts: Some(110.0),
+            description: "AREA LIGHT TYPE 4".into(),
+            source: "E-7 SITE LIGHTING SCHEDULE".into(),
+            pole_source: "E-7 note (20' POLE + 2' BASE)".into(),
+            ..cadaddy_walk3d::PoleLightType::default()
+        }
+    }
+
+    fn field(t: &ElementTag, k: &str) -> String {
+        t.fields.get(k).map(|f| f.value.clone()).unwrap_or_default()
+    }
+
+    fn luminaires(built: &Built) -> Vec<&ElementTag> {
+        built.tags.iter().filter(|t| field(t, "device_kind") == "luminaire").collect()
+    }
+
+    /// Q6787: a site lighting schedule's pole types (P1 one head; P2 two heads 180 degrees apart;
+    /// both 22 ft above grade, a 20 ft pole on a 2 ft base) and two pole symbols on the site plan.
+    /// Each pole carries its arrangement's heads, every head a luminaire of its type with its
+    /// watts, its pole and its aim, at the scheduled height above grade; the pole stands on its
+    /// base and the base on grade (the floor of the slab level until grade is read, and said so).
+    #[test]
+    fn a_site_poles_heads_are_its_schedules_arrangement_at_its_mounting_height() {
+        let (d, area) = pole_sheet(&[([10_200.0, 3_400.0], "P1"), ([11_100.0, 3_400.0], "P2")]);
+        let mut sp = spec_with_slab();
+        sp.mep.pole_lights = vec![scheduled_pole("P1", 1, None), scheduled_pole("P2", 2, Some(180.0))];
+        let types: BTreeSet<String> = ["P1".to_string(), "P2".to_string()].into_iter().collect();
+        let read = read("E-001", &d, area, &types, 12.0);
+        assert_eq!(read.lights.len(), 2, "{:?}", read.lights);
+        let fit = register(&read, &sp, "Level 1", true);
+        assert!(fit.fitted(), "{}", fit.why);
+        let mut seq = Seq::default();
+        let built = plan(&sp, &read, &fit, "Level 1", &mut seq);
+        let lights = luminaires(&built);
+        // CHECK: the luminaires on the poles are the heads their arrangements give (1 + 2).
+        assert_eq!((built.poles, built.heads, lights.len()), (2, 3, 3), "{lights:#?}");
+        // CHECK: each head at the scheduled mounting height above grade (22 ft), with its type,
+        // watts, pole and aim.
+        for t in &lights {
+            assert_eq!(
+                (field(t, "mount_height_in"), field(t, "above_grade_in"), field(t, "watts")),
+                ("264".into(), "264".into(), "110".into()),
+                "{t:#?}"
+            );
+            assert!(field(t, "pole").starts_with("POLE-") && !field(t, "aim_deg").is_empty(), "{t:#?}");
+            assert!(field(t, "grade").contains("no finished grade"), "{t:#?}");
+            assert_eq!(field(t, "product"), "AREA LIGHT TYPE 4");
+        }
+        let twin: Vec<&&ElementTag> = lights.iter().filter(|t| field(t, "type") == "P2").collect();
+        assert_eq!(twin.len(), 2, "{lights:#?}");
+        assert_eq!(field(twin[0], "pole"), field(twin[1], "pole"));
+        let aims: Vec<f64> = twin.iter().filter_map(|t| field(t, "aim_deg").parse::<f64>().ok()).collect();
+        assert!(aims.len() == 2 && ((aims[0] - aims[1]).abs() - 180.0).abs() < 1.0, "{aims:?}");
+        assert!(field(twin[0], "arrangement").starts_with("2 head(s)"), "{twin:#?}");
+        // The lone head faces the lot, away from the building (north of it: 90 degrees).
+        let lone = lights.iter().find(|t| field(t, "type") == "P1").unwrap_or_else(|| panic!("{lights:#?}"));
+        assert_eq!(field(lone, "aim_deg"), "90");
+        // The poles: 20 ft on bases standing 2 ft above grade.
+        let poles: Vec<&MepEquipment> = built.equipment.iter().filter(|e| e.kind == "pole").collect();
+        assert!(poles.iter().all(|e| (e.height_ft - 20.0).abs() < 1e-9 && (e.bottom_ft - 2.0).abs() < 1e-9), "{poles:#?}");
+        let bases: Vec<&ConcreteElement> = built.concrete.iter().filter(|c| c.kind == "pole_base").collect();
+        assert!(bases.len() == 2 && bases.iter().all(|c| (c.top_ft - 2.0).abs() < 1e-9), "{bases:#?}");
+    }
+
+    /// Q6787: the electrical site plan draws a pole tagged only by its circuit, and the photometric
+    /// plan of the same site labels its pole light there (`P2`, two heads) and one more (`P1`) the
+    /// site plan does not draw. The site plan's pole is that pole light (its heads, its circuit);
+    /// the photometric plan's other pole is built where it puts it; none twice.
+    #[test]
+    fn a_photometric_plans_labels_type_the_site_plans_poles_and_add_the_ones_it_misses() {
+        let mut sp = spec_with_slab();
+        sp.mep.pole_lights = vec![scheduled_pole("P1", 1, None), scheduled_pole("P2", 2, Some(180.0))];
+        let none: BTreeSet<String> = BTreeSet::new();
+        let labels: BTreeSet<String> = ["P1".to_string(), "P2".to_string()].into_iter().collect();
+        let (site, area) = pole_sheet(&[([10_200.0, 3_400.0], "LP-7")]);
+        let site = read("E-001", &site, area, &none, 12.0);
+        assert!(site.lights.first().is_some_and(|l| l.mark.is_empty() && l.circuit.as_deref() == Some("LP-7")), "{:?}", site.lights);
+        // The photometric plan's pole 2 ft off the site plan's.
+        let (photo, area) = pole_sheet(&[([10_224.0, 3_400.0], "P2"), ([11_100.0, 3_400.0], "P1")]);
+        let photo = read("E-009", &photo, area, &labels, 12.0);
+        let (site_fit, photo_fit) = (register(&site, &sp, "Level 1", true), register(&photo, &sp, "Level 1", true));
+        assert!(site_fit.fitted() && photo_fit.fitted());
+        let spots: Vec<([f64; 2], String, String)> =
+            photo.lights.iter().map(|l| (photo_fit.to_model(l.at), l.mark.clone(), "E-009".to_string())).collect();
+        let reads = vec![("E-001".to_string(), site, site_fit)];
+        let mut seq =
+            Seq { assigned: assign_labels(&sp, &reads, &spots), photometric: ["E-009".to_string()].into_iter().collect(), ..Seq::default() };
+        seq.claimed = seq.assigned.values().filter_map(|(.., si)| spots.get(*si).map(|x| x.0)).collect();
+        assert_eq!(seq.claimed.len(), 1, "{:?}", seq.assigned);
+        let a = plan(&sp, &reads[0].1, &reads[0].2, "Level 1", &mut seq);
+        let b = plan(&sp, &photo, &photo_fit, "Level 1", &mut seq);
+        let (la, lb) = (luminaires(&a), luminaires(&b));
+        assert_eq!((a.poles, la.len()), (1, 2), "{la:#?}");
+        assert!(la.iter().all(|t| field(t, "type") == "P2" && field(t, "circuit") == "LP-7"), "{la:#?}");
+        assert!(field(la[0], "type_basis").contains("photometric plan E-009"), "{la:#?}");
+        assert_eq!((b.poles, lb.len()), (1, 1), "{lb:#?}");
+        assert_eq!(field(lb[0], "type"), "P1");
+        // A light the table mounts on the building is never on a pole.
+        sp.mep.pole_lights.push(cadaddy_walk3d::PoleLightType {
+            label: "WB".into(),
+            fixture: "WB".into(),
+            heads: 1,
+            pole: "ON BUILDING".into(),
+            ..Default::default()
+        });
+        let (wall, area) = pole_sheet(&[([10_200.0, 3_400.0], "WB")]);
+        let wb: BTreeSet<String> = ["WB".to_string()].into_iter().collect();
+        let wall = read("E-001", &wall, area, &wb, 12.0);
+        let fit = register(&wall, &sp, "Level 1", true);
+        let c = plan(&sp, &wall, &fit, "Level 1", &mut Seq::default());
+        assert_eq!((c.poles, c.lights_mounted_on_building), (0, 1), "{:?}", c.findings);
+    }
+
+    #[test]
+    fn an_arrangement_gives_a_poles_heads_and_the_angle_between_them() {
+        assert_eq!(arrangement("BACK-BACK SA 2@180"), (Some(2), Some(180.0)));
+        assert_eq!(arrangement("2 @ 90 degrees SA@90"), (Some(2), Some(90.0)));
+        assert_eq!(arrangement("SINGLE SA"), (Some(1), None));
+        assert_eq!(arrangement("SA@90"), (Some(2), Some(90.0)));
+        assert_eq!(arrangement("QUAD"), (Some(4), Some(90.0)));
+        assert_eq!(arrangement("3@120"), (Some(3), Some(120.0)));
+        assert_eq!(arrangement("SA"), (None, None));
+        assert_eq!(feet_cell("22"), Some(22.0));
+        assert_eq!(feet_cell("22'-6\""), Some(22.5));
+        assert_eq!(feet_cell("0.555"), None);
+        assert_eq!(feet_cell(""), None);
+        assert_eq!(pole_and_base_ft("(20' POLE + 2' BASE)"), Some((20.0, 2.0)));
+        assert_eq!(pole_and_base_ft("25 FT POLE ON 3' BASE"), Some((25.0, 3.0)));
+        assert_eq!(pole_and_base_ft("POLE LIGHT MOUNTING HEIGHT=22FT"), None);
+        assert_eq!(pole_and_base_ft("(20\u{2019} POLE + 2\u{2019} BASE)"), Some((20.0, 2.0)));
+    }
+
+    /// Q6787: a photometric plan draws a twin pole light as its two heads, each outlined twice
+    /// (nested), the pole between them and its label beside the lower head; a single head beside
+    /// its label; the table's sample symbol beside the label in the table. Each pole stands at the
+    /// centre of the heads its arrangement gives, the table's sample is no pole, and a stacked
+    /// pattern of outlines (each head drawn twice) is still its heads.
+    #[test]
+    fn a_photometric_plans_pole_is_at_the_centre_of_its_labelled_heads() {
+        let mut d = Drawing::default();
+        let head = |d: &mut Drawing, c: [f64; 2]| {
+            pline(d, "0", &[[c[0] - 24.0, c[1] - 36.0], [c[0] + 24.0, c[1] - 36.0], [c[0] + 24.0, c[1] + 36.0], [c[0] - 24.0, c[1] + 36.0]], true);
+            pline(d, "0", &[[c[0] - 21.0, c[1] - 32.0], [c[0] + 21.0, c[1] - 32.0], [c[0] + 21.0, c[1] + 32.0], [c[0] - 21.0, c[1] + 32.0]], true);
+        };
+        // A twin pole at (1000, 1000): heads 72 in above and below it, its arm between.
+        head(&mut d, [1_000.0, 928.0]);
+        head(&mut d, [1_000.0, 1_072.0]);
+        line(&mut d, "0", [1_000.0, 892.0], [1_000.0, 1_108.0]);
+        text(&mut d, "SA 2@180", 1_036.0, 890.0, 27.0);
+        text(&mut d, "MH: 22", 1_036.0, 850.0, 27.0);
+        // A single head at (3000, 1000).
+        head(&mut d, [3_000.0, 1_000.0]);
+        text(&mut d, "SA", 3_036.0, 960.0, 27.0);
+        // The table's sample symbol and label.
+        head(&mut d, [5_000.0, 5_000.0]);
+        text(&mut d, "SA 2@180", 5_036.0, 4_990.0, 27.0);
+        let labels: BTreeMap<String, usize> = [("SA 2@180".to_string(), 2), ("SA".to_string(), 1)].into_iter().collect();
+        let table = |p: [f64; 2]| p[0] > 4_500.0 && p[1] > 4_500.0;
+        let got = photometric_poles(&d, [0.0, 0.0, 6_000.0, 6_000.0], &labels, 12.0, &table);
+        let poles: Vec<(&str, [i64; 2], usize)> =
+            got.iter().map(|l| (l.mark.as_str(), [l.at[0].round() as i64, l.at[1].round() as i64], l.heads_drawn)).collect();
+        assert_eq!(poles, [("SA 2@180", [1_000, 1_000], 2), ("SA", [3_000, 1_000], 1)], "{got:#?}");
     }
 }

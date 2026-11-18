@@ -707,6 +707,256 @@ fn a_low_voltage_sets_own_legend_finds_its_unmarked_symbols_on_each_floor_view()
     assert!(run(false, "LOW VOLTAGE LEGEND AND NOTES").added.is_empty());
 }
 
+// ─── Q6707: receptacles by their form, whatever their bars' length ───────────
+
+impl Set {
+    /// A ring of `n` short sides (a print's circle), closed or open with its end on its start.
+    fn ring_outline(&mut self, c: [f64; 2], r: f64, n: usize, closed: bool) {
+        let pts: Vec<[f64; 2]> = (0..=n)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                [c[0] + r * a.cos(), c[1] + r * a.sin()]
+            })
+            .take(if closed { n } else { n + 1 })
+            .collect();
+        self.s.execute("pline", &json!({"vertices": pts, "closed": closed})).unwrap();
+    }
+
+    fn circle(&mut self, c: [f64; 2], r: f64) {
+        self.s.execute("circle", &json!({"center": c, "radius": r})).unwrap();
+    }
+
+    /// Bars `gap` apart along x (up the sheet when `up`), each from `from` to `to` off the middle.
+    fn bars(&mut self, c: [f64; 2], gap: f64, from: f64, to: f64, up: bool) {
+        for off in [-gap / 2.0, gap / 2.0] {
+            if up {
+                self.line([c[0] + off, c[1] + from], [c[0] + off, c[1] + to]);
+            } else {
+                self.line([c[0] + from, c[1] + off], [c[0] + to, c[1] + off]);
+            }
+        }
+    }
+}
+
+/// The receptacles of four sets as they draw them (Q6707): a circle with its bars from the wall
+/// through it to its far round; a round outline of short sides with its bars through it and out
+/// both sides; an open round outline (its end on its start) with its bars from outside to its far
+/// round; a quad's two pairs. None of them is the library's drawing bar for bar, so the drawing
+/// alone found none; the library's form finds each, and a set's look-alikes give nothing.
+fn form_plan(set: &mut Set) -> ([f64; 2], [f64; 2]) {
+    let mut room = ([0.0, 0.0], [0.0, 0.0]);
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let (lo, hi) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        room = (lo, hi);
+        let r = 0.055;
+        // On the top wall: its bars from the wall face down through the ring to its far round.
+        let a = [x0 + 6.0, hi[1] - 0.12];
+        set.circle(a, r);
+        set.bars(a, 0.035, 0.12, -0.052, true);
+        // Its circuit printed stacked under it: the panel's letter over the circuit's number.
+        set.text([a[0] - 0.03, a[1] - 0.25], "N");
+        set.text([a[0] - 0.06, a[1] - 0.39], "41");
+        // On the left wall: a 24-sided ring, its bars through it and out both sides.
+        let b = [lo[0] + 0.1, 8.0];
+        set.ring_outline(b, r, 24, true);
+        set.bars(b, 0.035, -0.1, 0.1, false);
+        set.text([b[0] + 0.15, b[1] + 0.05], "P1-12");
+        // On the bottom wall: an open 32-point ring whose end meets its start, its bars from the
+        // wall up to its far round.
+        let c = [x0 + 12.0, lo[1] + 0.13];
+        set.ring_outline(c, 0.05, 32, false);
+        set.bars(c, 0.032, -0.13, 0.048, true);
+        // On the right wall: a quad (two pairs from the wall through the ring to its far round).
+        let q = [hi[0] - 0.1, 14.0];
+        set.circle(q, 0.06);
+        set.bars(q, 0.035, -0.058, 0.1, false);
+        set.bars(q, 0.08, -0.044, 0.1, false);
+        // Look-alikes: a keynote bubble with `11` lettered as strokes in it (bars that reach no
+        // round), a can light (a circle and one stroke through its middle), a ring with both bars
+        // to one side of its middle, a column bubble with two grid lines through it (much too big).
+        set.circle([x0 + 16.0, 10.0], 0.06);
+        set.bars([x0 + 16.0, 10.0], 0.03, -0.025, 0.025, true);
+        set.circle([x0 + 18.0, 10.0], 0.055);
+        set.line([x0 + 17.94, 10.0], [x0 + 18.06, 10.0]);
+        set.circle([x0 + 20.0, 10.0], 0.055);
+        set.line([x0 + 19.9, 10.02], [x0 + 20.1, 10.02]);
+        set.line([x0 + 19.9, 10.04], [x0 + 20.1, 10.04]);
+        set.circle([x0 + 24.0, 21.0], 0.3);
+        set.bars([x0 + 24.0, 21.0], 0.2, -1.0, 1.0, true);
+    });
+    room
+}
+
+#[test]
+fn receptacles_drawn_with_bars_of_any_length_are_found_by_the_librarys_form() {
+    let mut set = Set::new();
+    form_plan(&mut set);
+    let found = set.search(&shipped(), None);
+    let mut got: Vec<String> = found.added.iter().map(|dv| format!("{} {}", dv.kind, dv.kind_source)).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "quad_receptacle symbol library: quadruplex receptacle",
+            "receptacle symbol library: duplex receptacle",
+            "receptacle symbol library: duplex receptacle",
+            "receptacle symbol library: duplex receptacle",
+        ],
+        "{:#?}",
+        found.added
+    );
+    // Derived from the shared library (no document of the set lists them), found by the form,
+    // at each ring's middle.
+    for dv in &found.added {
+        let y = dv.symbol.clone().unwrap_or_default();
+        assert!(dv.derived.starts_with("derived: ") && y.status == "derived" && y.cue.contains("form"), "{dv:#?}");
+    }
+    // Each at its ring's middle (the room's inner faces are at 2.06 and 29.94, 2.06 and 19.94).
+    for want in [[6.0, 19.82], [2.16, 8.0], [12.0, 2.19], [29.84, 14.0]] {
+        assert!(found.added.iter().any(|dv| (dv.at[0] - want[0]).hypot(dv.at[1] - want[1]) <= 0.005), "{want:?}: {:#?}", found.added);
+    }
+    // Their circuits: one printed stacked (`N` over `41`), one as a panel's name and number.
+    let circuit = |x: f64| found.added.iter().find(|dv| (dv.at[0] - x).abs() < 0.01).map(|dv| dv.circuit.clone()).unwrap_or_default();
+    assert_eq!((circuit(6.0).as_str(), circuit(2.16).as_str(), circuit(12.0).as_str()), ("N-41", "P1-12", ""), "{:#?}", found.added);
+    // Searched again with what it found: no more.
+    set.job.devices.extend(found.added.iter().cloned());
+    let again = set.search(&shipped(), None);
+    assert!(again.added.is_empty(), "{:#?}", again.added);
+    // Turned off by a person, the duplex's form finds nothing either.
+    set.job.devices.clear();
+    set.s.execute("bim.symbol.set", &json!({"action": "off", "id": "library:duplex-receptacle", "reason": "not receptacles here"})).unwrap();
+    let off = set.search(&shipped(), None);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind == "receptacle").count(), 0, "{:#?}", off.added);
+    assert_eq!(off.added.iter().filter(|dv| dv.kind == "quad_receptacle").count(), 1);
+}
+
+/// Inside a registered enlarged plan's boundary on its overall plan the enlarged plan is the
+/// authority (Q6767): the devices stage moved its devices there and left the overall plan's own
+/// copies out, so the form search takes a copy it finds there for one read already, not a new
+/// device. A boundary of an enlarged plan that shows no devices, one that registered nowhere, and
+/// one on another overall plan leave the copies under them alone.
+#[test]
+fn a_copy_inside_an_enlarged_plans_boundary_on_its_overall_plan_is_read_already() {
+    let mut set = Set::new();
+    form_plan(&mut set);
+    let view = |overall: &str, registered: bool, devices: usize, boundary: [f64; 4]| {
+        json!({"on_sheet": "E-501", "target_sheet": overall, "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
+               "registered": registered, "devices": devices, "boundary": boundary})
+    };
+    set.job.links = Some(json!({"enlarged": [
+        // Round the ring on the left wall (2.16, 8.0): the enlarged plan shows its devices.
+        view("E-101", true, 2, [1.0, 6.0, 4.0, 10.0]),
+        // Round the ring on the top wall (6.0, 19.82): an enlarged plan that shows no devices.
+        view("E-101", true, 0, [5.0, 18.0, 7.0, 21.0]),
+        // Round the ring on the bottom wall (12.0, 2.19): registered onto another overall plan.
+        view("E-102", true, 2, [11.0, 1.0, 13.0, 4.0]),
+        // Round the quad on the right wall (29.84, 14.0): registered nowhere.
+        view("E-101", false, 2, [28.0, 12.0, 31.0, 16.0]),
+    ]}));
+    let found = set.search(&shipped(), None);
+    assert_eq!(found.enlarged_authority, 1, "{:#?}", found.added);
+    assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", found.added);
+    let mut at: Vec<[i64; 2]> = found.added.iter().map(|dv| [(dv.at[0] * 100.0).round() as i64, (dv.at[1] * 100.0).round() as i64]).collect();
+    at.sort_unstable();
+    assert_eq!(at, [[600, 1982], [1200, 219], [2984, 1400]], "{:#?}", found.added);
+    // With no sheet map, all four as before.
+    set.job.links = None;
+    let all = set.search(&shipped(), None);
+    assert_eq!((all.added.len(), all.enlarged_authority), (4, 0), "{:#?}", all.added);
+}
+
+/// A switch is a lighting or power plan's (Q6707): an `S` on a mechanical or plumbing plan (a
+/// supply's, a sensor's or a note's mark there) is no switch; the electrical plan's stay, and so
+/// do the other trades' devices that are no switches and a device on a sheet of no known trade.
+#[test]
+fn switch_marks_on_other_trades_plans_are_no_switches() {
+    let mut set = Set::new();
+    set.sheet("E-101", "plan", true, |_, _| {});
+    set.sheet("M-101", "plan", true, |_, _| {});
+    set.retag("M", &[]);
+    set.sheet("P-101", "plan", true, |_, _| {});
+    set.retag("P", &[]);
+    let dv =
+        |tag: &str, sheet: &str| super::super::readers::ReadDevice { tag: tag.into(), sheet: sheet.into(), level: "1".into(), ..Default::default() };
+    let mut devices = vec![dv("S", "E-101"), dv("S3", "E-101"), dv("S", "M-101"), dv("S", "P-101"), dv("J", "M-101"), dv("S", "X-9")];
+    assert_eq!(drop_other_trade_switches(&set.job, &mut devices), 2);
+    let kept: Vec<String> = devices.iter().map(|d| format!("{} {}", d.tag, d.sheet)).collect();
+    assert_eq!(kept, ["S E-101", "S3 E-101", "J M-101", "S X-9"]);
+}
+
+/// A receptacle the devices stage read from its circuit label (put by the label, half an inch off
+/// the symbol) is the copy the form finds there, not a second receptacle (Q6707); a device read
+/// with another circuit is not.
+#[test]
+fn a_receptacle_read_from_its_circuit_label_is_the_copy_found_by_its_form() {
+    let read = |circuit: &str, at: [f64; 2]| super::super::readers::ReadDevice {
+        tag: "REC".into(),
+        at,
+        sheet: "E-101".into(),
+        level: "1".into(),
+        kind: "receptacle".into(),
+        circuit: circuit.into(),
+        ..super::super::readers::ReadDevice::default()
+    };
+    let mut set = Set::new();
+    form_plan(&mut set);
+    // By the `P1-12` label of the ring on the left wall (2.16, 8.0); one of another circuit as far
+    // from the ring on the top wall (6.0, 19.82), whose own label (`N` over `41`) says otherwise;
+    // and one read from a label printed farther off by the ring on the bottom wall (12.0, 2.19),
+    // which has no label within its own reach.
+    set.job.devices = vec![read("P1-12", [2.62, 8.1]), read("P1-9", [6.45, 19.6]), read("P1-30", [12.0, 2.74])];
+    let found = set.search(&shipped(), None);
+    assert_eq!(found.read_already, 2, "{:#?}", found.added);
+    assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01 || (dv.at[0] - 12.0).abs() < 0.01), "{:#?}", found.added);
+    assert!(found.added.iter().any(|dv| (dv.at[0] - 6.0).abs() < 0.01), "{:#?}", found.added);
+    assert_eq!(found.added.len(), 2, "{:#?}", found.added);
+}
+
+/// The import groups a symbol with the linework round it into one block: a receptacle drawn as
+/// that block's 101st part is found by its form like a loose one (Q6707).
+#[test]
+fn a_receptacle_deep_in_a_symbol_block_is_found() {
+    use cadaddy_doc::{Block, Common, EntityKind, Space};
+    use cadaddy_geom::Vec3;
+    let mut set = Set::new();
+    set.sheet("E-101", "plan", true, |set, x0| {
+        set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        let Ok(d) = set.s.doc_mut() else { panic!("no drawing") };
+        let mut b = Block::new("PDF-SYM-7");
+        let mut add = |kind: EntityKind| {
+            let handle = d.new_handle();
+            b.entities.push(cadaddy_doc::Entity { handle, common: Common::default(), kind });
+        };
+        let line = |a: [f64; 2], c: [f64; 2]| EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(c[0], c[1], 0.0) });
+        // A hundred short dashes of a wall's hatch beside it, then the receptacle.
+        for i in 0..100 {
+            let x = -1.0 + 0.004 * f64::from(i);
+            add(line([x, 0.5], [x + 0.002, 0.52]));
+        }
+        add(EntityKind::Circle(cadaddy_doc::Circle { center: Vec3::ZERO, radius: 0.055 }));
+        add(line([-0.12, -0.0175], [0.052, -0.0175]));
+        add(line([-0.12, 0.0175], [0.052, 0.0175]));
+        d.blocks.insert("PDF-SYM-7".into(), std::sync::Arc::new(b));
+        let ins = cadaddy_doc::Insert {
+            block: "PDF-SYM-7".into(),
+            insert: Vec3::new(x0 + 2.18, 9.0, 0.0),
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            rotation: 0.0,
+            attribs: Vec::new(),
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            clip: None,
+        };
+        d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).ok();
+    });
+    let found = set.search(&shipped(), None);
+    let recs: Vec<[f64; 2]> = found.added.iter().filter(|dv| dv.kind == "receptacle").map(|dv| dv.at).collect();
+    assert_eq!(recs.len(), 1, "{:#?}", found.added);
+    assert!(recs.iter().all(|a| (a[0] - 2.18).abs() < 0.005 && (a[1] - 9.0).abs() < 0.005), "{recs:?}");
+}
+
 /// A page holding a LIGHT FIXTURE SCHEDULE drawn with its grid (MARK | DESCRIPTION | QUANTITY).
 fn fixture_schedule_page(rows: &[(&str, &str, &str)]) -> cadaddy_doc::Drawing {
     let marks: Vec<&str> = rows.iter().map(|r| r.0).collect();
