@@ -52,6 +52,8 @@ pub(crate) struct Rules {
     pub outlet_touch_in: f64,
     pub outlet_merge_in: f64,
     pub min_outlets: usize,
+    pub comb_span_share: f64,
+    pub comb_other_side_max: usize,
     pub outlets_basis: String,
     pub tag_reach_in: f64,
     pub feed_reach_in: f64,
@@ -160,39 +162,57 @@ const MAX_DEPTH: usize = 3;
 
 /// The plan's linework a bar or a valve may be drawn with (lines, polylines, circles, solids),
 /// with what block references draw (a PDF import makes each repeated symbol a block: a
-/// station drawn alike on every floor is one) in the plan's own place.
+/// station drawn alike on every floor is one) in the plan's own place. Hidden objects and those
+/// on layers turned off are left out. (A PDF import's masks are not: it adds them after the page's
+/// linework whatever order the page painted them in.)
 fn linework(d: &Drawing) -> Vec<EntityKind> {
-    fn add(d: &Drawing, kind: &EntityKind, m: Option<&cadaddy_geom::Mat3>, depth: usize, out: &mut Vec<EntityKind>) {
-        if out.len() >= MAX_SEGS {
+    struct Walk<'a> {
+        d: &'a Drawing,
+        out: Vec<EntityKind>,
+    }
+    fn add(w: &mut Walk, e: &cadaddy_doc::Entity, outer: Option<(&cadaddy_geom::Mat3, &cadaddy_doc::color::Color)>, depth: usize) {
+        if w.out.len() >= MAX_SEGS || !e.common.visible || w.d.layer(&e.common.layer).is_some_and(|l| !l.visible()) {
             return;
         }
+        // Screened (grey) linework is the background the trade draws over, never its work.
+        let color = match (&e.common.color, outer) {
+            (cadaddy_doc::color::Color::ByBlock, Some((_, c))) => c,
+            (c, _) => c,
+        };
+        if super::mep::screened(color) {
+            return;
+        }
+        let (kind, m) = (&e.kind, outer.map(|(m, _)| m));
         match kind {
             EntityKind::Line(_) | EntityKind::LwPolyline(_) | EntityKind::Circle(_) | EntityKind::Solid(_) => {
                 let mut k = kind.clone();
                 if let Some(m) = m {
                     k.transform(m);
                 }
-                out.push(k);
+                w.out.push(k);
             }
             EntityKind::Insert(ins) if depth < MAX_DEPTH => {
-                let Some(blk) = d.block(&ins.block) else { return };
+                let Some(blk) = w.d.block(&ins.block) else { return };
                 let own = ins.transform(blk.base.xy());
                 let m = m.map_or(own, |outer| outer.then_before(own));
                 for be in blk.entities.iter() {
-                    add(d, &be.kind, Some(&m), depth + 1, out);
+                    add(w, be, Some((&m, color)), depth + 1);
                 }
             }
             _ => {}
         }
     }
-    let mut out = Vec::new();
+    let mut w = Walk { d, out: Vec::new() };
     for e in d.model.iter() {
-        add(d, &e.kind, None, 0, &mut out);
-        if out.len() >= MAX_SEGS {
+        if d.is_hidden_object(e.handle) {
+            continue;
+        }
+        add(&mut w, e, None, 0);
+        if w.out.len() >= MAX_SEGS {
             break;
         }
     }
-    out
+    w.out
 }
 
 /// The plan's straight linework as segments: lines, and polylines' straight sides.
@@ -412,7 +432,7 @@ fn outlets(bar: &Bar, grid: &Grid, r: &Rules, inch: f64) -> (usize, Option<usize
         }
     }
     let merge = r.outlet_merge_in * inch;
-    let count = |v: &mut Vec<f64>| -> (usize, Option<usize>) {
+    let count = |v: &mut Vec<f64>| -> (usize, Option<usize>, f64) {
         v.sort_by(f64::total_cmp);
         let mut at: Vec<f64> = Vec::new();
         for t in v.iter() {
@@ -431,11 +451,18 @@ fn outlets(bar: &Bar, grid: &Grid, r: &Rules, inch: f64) -> (usize, Option<usize
         let steps: Vec<f64> = places.windows(2).filter_map(|w| Some(w.get(1)? - w.first()?)).collect();
         let mean = steps.iter().sum::<f64>() / steps.len().max(1) as f64;
         let even = !steps.is_empty() && mean > 0.0 && steps.iter().all(|g| (g - mean).abs() <= 0.2 * mean);
-        (n, (even || n == 1).then_some(n))
+        let span = at.last().zip(at.first()).map_or(0.0, |(z, a)| z - a);
+        (n, (even || n == 1).then_some(n), span)
     };
     let [a, b] = &mut sides;
     let (x, y) = (count(a), count(b));
-    if y.0 > x.0 { y } else { x }
+    let (row, other) = if y.0 > x.0 { (y, x) } else { (x, y) };
+    // A row of outlets: along one side only, over much of the bar (a grille's slots or a
+    // fixture's outline have strokes on both sides, or a few by one end).
+    if other.0 > r.comb_other_side_max || row.2 < r.comb_span_share * l {
+        return (0, None);
+    }
+    (row.0, row.1)
 }
 
 /// Of bars that overlap (one drawn bar paired more than one way), the one with the most outlets,
@@ -922,6 +949,25 @@ mod tests {
         line(&mut d, [0.0, 50.0], [300.0, 50.0]);
         line(&mut d, [0.0, 54.5], [300.0, 54.5]);
         text(&mut d, "RUN PEX FROM THE MANIFOLD TO EACH FIXTURE", 0.0, 0.0, 3.0);
+        // The same bar drawn screened (the background another trade's plan shows): no manifold.
+        let mut grey = Drawing::default();
+        bar(&mut grey, [400.0, 100.0], 10.0, 1.0, 6);
+        for e in grey.model.iter() {
+            let c = Common { color: cadaddy_doc::color::Color::Index(8), ..Common::default() };
+            let _ = d.add(&Space::Model, c, e.kind.clone());
+        }
+        // And one drawn hidden.
+        let mut hidden = Drawing::default();
+        bar(&mut hidden, [600.0, 100.0], 10.0, 1.0, 6);
+        for e in hidden.model.iter() {
+            let c = Common { visible: false, ..Common::default() };
+            let _ = d.add(&Space::Model, c, e.kind.clone());
+        }
+        // A bar with outlet-like strokes by one end only (a fixture's outline, a valve's handle).
+        bar(&mut d, [200.0, 400.0], 10.0, 1.0, 0);
+        for x in [200.2, 200.6, 201.0] {
+            line(&mut d, [x, 401.0], [x, 401.8]);
+        }
         let bars = find(&d, 12.0, false);
         assert_eq!(bars.len(), 1, "{bars:#?}");
         let b = &bars[0];

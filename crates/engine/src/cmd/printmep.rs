@@ -533,11 +533,16 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             let title = plan_title(&sub);
             // The inverts the sheet prints (`24" INVERT`): where its drains' depths come from.
             let invert_notes: Vec<InvertNote> = invert_notes(&sub);
-            // The manifold bars it draws (fix-manifolds-not-from-plan-symbols).
-            // A view of a sheet sees its plan only: whether the sheet's notes speak of manifolds is
-            // read off the whole sheet.
-            let notes_speak = sh.view.is_some() && super::manifolds::speaks_of_manifolds(&sheet_drawing(d, &SheetRef { view: None, ..sh.clone() }));
-            let bars = super::manifolds::find(&sub, sheet_upf, notes_speak);
+            // The manifold bars it draws (fix-manifolds-not-from-plan-symbols): a plan of one
+            // drainage or gas system (a sanitary plan) draws none. A view of a sheet sees its plan
+            // only: whether the sheet's notes speak of manifolds is read off the whole sheet.
+            let bars = if title.system.is_some() {
+                Vec::new()
+            } else {
+                let notes_speak =
+                    sh.view.is_some() && super::manifolds::speaks_of_manifolds(&sheet_drawing(d, &SheetRef { view: None, ..sh.clone() }));
+                super::manifolds::find(&sub, sheet_upf, notes_speak)
+            };
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
             match super::mep::read_with(&t, &spec, None, title) {
@@ -1570,6 +1575,22 @@ mod tests {
                 assert!(joined, "{sys} at {x}: {:#?}", mep.runs);
             }
         }
+    }
+
+    #[test]
+    fn a_sanitary_plan_reads_no_manifolds() {
+        // The same stations under a sanitary plan's title: a drainage plan draws no water
+        // manifolds, whatever its symbols look like.
+        let mut s = Session::new();
+        manifold_stations(&mut s, &[100.0]);
+        s.execute("text", &json!({"at": [100.0, 120.0], "text": "PLUMBING 2ND FLOOR - SANITARY", "height": 6})).expect("title");
+        s.execute("text", &json!({"at": [100.0, 112.0], "text": "SCALE: 1/8\" = 1'-0\"", "height": 3})).expect("scale");
+        let d = s.doc().expect("doc").clone();
+        assert_eq!(plan_title(&d).system, Some("SAN"));
+        let sh = SheetRef { rect: [0.0, 100.0, 500.0, 300.0], ..sheet("P-102", "P", "2", 0.0) };
+        let (mep, _) = read_sheet(&d, &sh, MepKind::Pipe, 12.0);
+        let kind = super::super::manifolds::rules().kind.clone();
+        assert!(!mep.equipment.iter().any(|e| e.kind == kind), "{:#?}", mep.equipment);
     }
 
     #[test]
