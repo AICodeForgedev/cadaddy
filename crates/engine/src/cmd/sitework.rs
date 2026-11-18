@@ -1065,7 +1065,9 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
 /// still at paper size, they are the scale its plans print (the import's, else its own scale
 /// note), else what laying its building outline on the footprint makes them. Not known (a
 /// checkpoint keeps no sheet scales): the laid outline's, else the model's. With none of these,
-/// the model's, and said so.
+/// the model's, and said so. `site`: the civil sheets' site lines; when they fix it the sheet is laid
+/// by them, its outline only confirming it (Q6785).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_laid(
     sheet: &str,
     page: &Drawing,
@@ -1074,6 +1076,7 @@ pub(crate) fn read_laid(
     sp: &BuildingSpec,
     slab: &str,
     imported: Option<&super::guided::SheetScale>,
+    site: &[super::sitereg::SiteRef],
 ) -> (SiteRead, Fit) {
     let model_upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let positive = |v: &f64| v.is_finite() && *v > 0.0;
@@ -1099,6 +1102,16 @@ pub(crate) fn read_laid(
     let mut out = read(sheet, page, area, lum_types, first);
     // Laying the sheet takes only its outlines and view, which no limit touches.
     let fit = register(&out, sp, slab, sheet_real);
+    // Laid by the site it shares with the civil sheets when they fix it; its outline then only
+    // confirms it (Q6785).
+    let fit = if site.is_empty() {
+        fit
+    } else {
+        match super::sitereg::by_site(&out, &fit, site, sp, slab) {
+            Ok(f) => f,
+            Err(why) => Fit { why: format!("{}; not laid by the civil sheets' site lines: {why}", fit.why), ..fit },
+        }
+    };
     let laid = Some(fit.reg.scale()).filter(|s| fit.fitted() && positive(s)).map(|s| model_upf / s);
     let tolerance = rules().register.scale_tolerance;
     out.feet = if full_size {
@@ -1144,6 +1157,9 @@ pub(crate) struct Fit {
     pub outline: Vec<[f64; 2]>,
     /// The same outline as the sheet draws it (sheet units; empty: none read).
     pub sheet_outline: Vec<[f64; 2]>,
+    /// Laid by the features it shares with the civil sheets (Q6785): how, and where its outline
+    /// alone put it.
+    pub site: Option<Box<super::sitereg::SiteCheck>>,
 }
 
 impl Fit {
@@ -1152,7 +1168,7 @@ impl Fit {
     }
     /// Laid by the building it draws, at the footprint's size.
     pub(crate) fn fitted(&self) -> bool {
-        self.method == "building outline"
+        self.method == "building outline" || self.method == super::sitereg::METHOD
     }
 }
 
@@ -1192,6 +1208,7 @@ pub(crate) fn register(read: &SiteRead, sp: &BuildingSpec, slab: &str, sheet_rea
         why,
         outline: Vec::new(),
         sheet_outline: Vec::new(),
+        site: None,
     };
     let Some(fp) = super::ugplan::slab_box(sp, slab) else { return none(format!("{slab} has no outline or region to lay the site plan on")) };
     let shells: Vec<[f64; 4]> = sp
@@ -1242,6 +1259,7 @@ pub(crate) fn register(read: &SiteRead, sp: &BuildingSpec, slab: &str, sheet_rea
             why: "no building outline read on the site plan: its view's centre put on the building's (verify where the site work stands)".into(),
             outline: Vec::new(),
             sheet_outline: Vec::new(),
+            site: None,
         };
     };
     let theta = wall_angle(poly);
@@ -1331,7 +1349,7 @@ pub(crate) fn register(read: &SiteRead, sp: &BuildingSpec, slab: &str, sheet_rea
             ),
         )
     };
-    Fit { reg: SheetRegistration { method: method.into(), ..reg }, method, why, outline, sheet_outline: poly.clone() }
+    Fit { reg: SheetRegistration { method: method.into(), ..reg }, method, why, outline, sheet_outline: poly.clone(), site: None }
 }
 
 // ---------------- the drawn lines ----------------
@@ -2695,6 +2713,21 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             out.tags.push(e);
         }
     }
+    // How the sheet was laid, on everything it placed: the residual, and where its building
+    // outline alone would have put each thing when the site's features laid it (Q6785).
+    let note = |m: [f64; 2]| super::sitereg::note(fit, fit.reg.to_sheet(m), upf);
+    for t in &mut out.tags {
+        let v = note([t.at_ft[0] * upf, t.at_ft[1] * upf]);
+        t.set("registration", v, "plan");
+    }
+    for e in &mut out.equipment {
+        let v = note([(e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0]);
+        e.properties.insert("REGISTRATION".into(), v);
+    }
+    for m in &mut out.moved {
+        let v = note([(m.1[0] + m.2[0]) / 2.0, (m.1[1] + m.2[1]) / 2.0]);
+        m.3 = format!("{}; registration: {v}", m.3);
+    }
     out
 }
 
@@ -3375,7 +3408,7 @@ mod tests {
         assert!(model.lights.iter().all(|l| l.symbol.is_some()), "{:?}", model.lights);
         // The sheet's own feet: its scale note.
         let paper = paper_size();
-        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper));
+        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper), &[]);
         assert!((sheet.upf - 1.0 / 30.0).abs() < 1e-9, "{} {}", sheet.upf, sheet.feet);
         assert!(sheet.feet.contains("scale note") && !sheet.feet.contains("verify"), "{}", sheet.feet);
         assert_eq!(sheet.equipment.len(), 1, "{:?} {:?}", sheet.equipment, sheet.unplaced_labels);
@@ -3401,7 +3434,7 @@ mod tests {
         let sp = spec_with_slab();
         let paper = paper_size();
         let (d, area) = paper_site_sheet_at_30(false, true);
-        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper));
+        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper), &[]);
         assert_eq!(fit.method, "building outline", "{}", fit.why);
         assert!((sheet.upf - 1.0 / 30.0).abs() < 1e-3, "{} {}", sheet.upf, sheet.feet);
         assert!(sheet.feet.contains("building outline"), "{}", sheet.feet);
@@ -3409,12 +3442,12 @@ mod tests {
         assert_eq!(sheet.lights.iter().filter(|l| l.symbol.is_some()).count(), 1, "{:?}", sheet.lights);
         // Nothing to measure it by: the model's feet, and said so.
         let (d, area) = paper_site_sheet_at_30(false, false);
-        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper));
+        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&paper), &[]);
         assert!(!fit.fitted(), "{}", fit.why);
         assert!((sheet.upf - 12.0).abs() < 1e-9 && sheet.feet.contains("verify"), "{} {}", sheet.upf, sheet.feet);
         // A scale note alone never says a sheet of unknown import is at paper size.
         let (d, area) = paper_site_sheet_at_30(true, false);
-        let (sheet, _) = read_laid("E-001", &d, area, &types, &sp, "Level 1", None);
+        let (sheet, _) = read_laid("E-001", &d, area, &types, &sp, "Level 1", None, &[]);
         assert!((sheet.upf - 12.0).abs() < 1e-9 && sheet.feet.contains("not known"), "{} {}", sheet.upf, sheet.feet);
     }
 
@@ -3424,7 +3457,7 @@ mod tests {
         let sp = spec_with_slab();
         let (d, area) = site_sheet();
         let real = super::super::guided::SheetScale { scale: 240.0, source: "scale note 1\" = 20'-0\"".into(), ..paper_size() };
-        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&real));
+        let (sheet, fit) = read_laid("E-001", &d, area, &types, &sp, "Level 1", Some(&real), &[]);
         assert!((sheet.upf - 12.0).abs() < 1e-9 && sheet.feet.contains("printed scale"), "{}", sheet.feet);
         assert_eq!(fit.method, "building outline", "{}", fit.why);
         assert_eq!((sheet.lights.len(), sheet.equipment.len()), (2, 1), "{:?} {:?}", sheet.lights, sheet.equipment);
@@ -3436,11 +3469,11 @@ mod tests {
         };
         let mut noted = d.clone();
         text(&mut noted, "SCALE: 1\" = 20'-0\"", 9_100.0, 1_100.0, 18.0);
-        let (sheet, _) = read_laid("E-001", &noted, area, &types, &sp, "Level 1", Some(&drawing));
+        let (sheet, _) = read_laid("E-001", &noted, area, &types, &sp, "Level 1", Some(&drawing), &[]);
         assert!((sheet.upf - 12.0).abs() < 1e-9 && sheet.feet.contains("full size"), "{}", sheet.feet);
         assert_eq!((sheet.lights.len(), sheet.equipment.len()), (2, 1), "{:?} {:?}", sheet.lights, sheet.equipment);
         // Unknown to the import (a checkpoint's), the laid outline gives the same feet.
-        let (sheet, _) = read_laid("E-001", &d, area, &types, &sp, "Level 1", None);
+        let (sheet, _) = read_laid("E-001", &d, area, &types, &sp, "Level 1", None, &[]);
         assert!((sheet.upf - 12.0).abs() < 0.2 && sheet.feet.contains("building outline"), "{} {}", sheet.upf, sheet.feet);
         assert_eq!((sheet.lights.len(), sheet.equipment.len()), (2, 1), "{:?} {:?}", sheet.lights, sheet.equipment);
     }

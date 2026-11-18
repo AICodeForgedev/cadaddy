@@ -247,6 +247,7 @@ pub mod sheetcheck;
 pub mod sheetfacts;
 pub mod sheetsout;
 pub mod sitetakeoff;
+pub(crate) mod sitereg;
 pub(crate) mod sitework;
 pub mod spell;
 pub mod stairs;
