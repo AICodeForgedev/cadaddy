@@ -10706,8 +10706,22 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 );
             }
             progress_line(&format!("  stacks for the storeys' drains no stack serves: {carried}"));
+            // The vent stacks down through the storeys whose drainage they vent, from their
+            // connection, and up through the roof, before the fixtures' vents look for them.
+            let vents = super::plumbing::vent_stacks(&mut sp, &same_storey);
+            progress_line(&format!("  vent stacks: {vents}"));
             let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
+            let bases = super::plumbing::vent_stack_bases(&mut sp, &same_storey);
+            progress_line(&format!("  vent stack branches and bases: {bases}"));
+            vent_stack_finding(job, &vents, &bases);
+            let vn = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let vents_changed = ["carried_down", "joined_to_stack_below", "base_on_drainage_stack", "base_on_drain", "through_roof"]
+                .iter()
+                .map(|k| vn(&vents, k))
+                .sum::<u64>()
+                + vn(&bases, "base_at_branch");
             if n("stacks")
+                + vents_changed
                 + n("joined_by_arm")
                 + n("offsets")
                 + legs.get("legs").and_then(Value::as_u64).unwrap_or(0)
@@ -22194,6 +22208,48 @@ fn fill_in_rest(
         "runs": n, "plumbing_runs": n_plumbing, "plumbing": by_system.iter().map(|(k, (n, s, ft))| (k.clone(), json!({"needs": n, "served": s, "ft": (ft * 10.0).round() / 10.0}))).collect::<serde_json::Map<_, _>>(),
         "by_floor": per_floor, "terminals": {"needs": t_needs, "served": t_served, "ft": (t_ft * 10.0).round() / 10.0, "plenum_return": t_plenum, "left": t_left.len()},
     })
+}
+
+/// The vent stacks' finding ([`super::plumbing::vent_stacks`], [`super::plumbing::vent_stack_bases`]):
+/// what was carried down, where each starts and ends, the fixture vents joining them by storey,
+/// and every open end left (an error to correct).
+fn vent_stack_finding(job: &mut GuidedJob, vents: &Value, bases: &Value) {
+    let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let f = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    if n(vents, "stacks") == 0 {
+        return;
+    }
+    let open = n(bases, "open_ends");
+    let listed: Vec<&str> = bases.get("open_listed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(20).collect();
+    job.add_finding(
+        StageName::BimBuild,
+        &format!(
+            "Vent stacks built: {} stacks, {} carried down through the storeys whose drainage they vent ({:.0} ft), {} carried up through the roof ({:.0} ft); {} open vent ends",
+            n(vents, "stacks"),
+            n(vents, "carried_down"),
+            f(vents, "carried_down_ft"),
+            n(vents, "through_roof"),
+            f(vents, "through_roof_ft"),
+            open
+        ),
+        &format!(
+            "Each starts at its connection: {} into the drainage stack they vent below its lowest branch, {} into the drain at their foot, {} at their lowest vent branch; {} joined to the vent stack under them; {} risers from a vent run kept; {} ending at a vent run on a lower storey. Fixture vents joining a vent stack, by storey: {}; stacks no fixture vent joins: {}. A drawn stack keeps its design base and top beside the built ones. Basis: {}{}",
+            n(vents, "base_on_drainage_stack"),
+            n(vents, "base_on_drain"),
+            n(bases, "base_at_branch"),
+            n(vents, "joined_to_stack_below"),
+            n(vents, "riser_from_run_kept"),
+            n(vents, "ending_at_vent_run"),
+            bases.get("branches_by_storey").map(Value::to_string).unwrap_or_default(),
+            n(bases, "stacks_with_no_branch"),
+            bases.get("basis").and_then(Value::as_str).unwrap_or(""),
+            if listed.is_empty() { String::new() } else { format!(". Open vent ends ({open}): {}", listed.join("; ")) }
+        ),
+        if open == 0 { 1 } else { 2 },
+        vec!["Check each vent stack's base and roof termination against the plumbing riser diagram".into()],
+        None,
+        false,
+    );
 }
 
 /// Each built plumbing fixture's vertical legs to the runs that serve it
