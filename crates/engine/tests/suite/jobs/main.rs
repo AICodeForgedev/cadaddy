@@ -17,6 +17,7 @@ mod archbuild;
 mod arexport;
 mod arexport_set;
 mod asbuilt;
+mod atoms_scope;
 mod autospec;
 mod bimux_rw1;
 mod bimwork;

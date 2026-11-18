@@ -69,6 +69,7 @@ pub(crate) use layout::sawn;
 mod layout;
 mod openings;
 mod rooms;
+mod scope;
 pub(crate) mod sections;
 pub(crate) mod shear;
 mod wallpacks;
@@ -100,7 +101,7 @@ const LAYER_PREFIX: &str = "3D-Atoms-";
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("bim.atoms.build", "Lay Out Trade Pieces", run_build).long()
-            .params("{trades?: [concrete|framing|connectors|masonry|drywall|insulation|cladding|firestopping|finishes|openings|specialties] (default all; framing and connectors are built together)} → {pieces, byTrade: {trade: {kind: n}}, ms, notes, indexRows, shear_walls: [{level, from (the level whose plans tagged the lines it carries up), lines, tagged_ft, sheathed_ft, panels, holdowns, holdowns_tagged, stud_packs, pack_studs, sill_fasteners, lines_detail: [{mark, sheet, from, to, length_ft, walls, holdowns: [{at, by (its tag's mark, or rule)}]}]}] (null: the documents tag no shear wall)}: the built model's walls, floors, ceilings, rooms, doors and windows laid out again as their trades' pieces (model.build does this itself); the pieces of the trades named are replaced, the count index rebuilt"),
+            .params("{trades?: [concrete|framing|connectors|masonry|drywall|insulation|cladding|firestopping|finishes|openings|specialties] (default all; framing and connectors are built together), elements?: [handle] (the walls, ceilings, floors, rooms, doors whose pieces to lay out), rooms?: [number, name or room handle], levels?: [level], surface?: walls|ceilings|floors|roofs|openings (wall faces: walls)} → {pieces, byTrade: {trade: {kind: n}}, ms, notes, indexRows, shear_walls: [{level, from (the level whose plans tagged the lines it carries up), lines, tagged_ft, sheathed_ft, panels, holdowns, holdowns_tagged, stud_packs, pack_studs, sill_fasteners, lines_detail: [{mark, sheet, from, to, length_ft, walls, holdowns: [{at, by (its tag's mark, or rule)}]}]}] (null: the documents tag no shear wall)}: the built model's walls, floors, ceilings, rooms, doors and windows laid out again as their trades' pieces (model.build does this itself); the pieces of the trades named are replaced, the count index rebuilt. With a scope (elements, rooms, levels, surface; each narrows the others) only the pieces in it are replaced and every other piece and its edits stay: the answer adds {scope, laid, removed, kept (the trades' pieces outside the scope, untouched), keptHandMade, removedByTrade, bySurface: {surface: {removed, laid}}, byLevel: {level: {removed, laid}}, reconnected (links to kept pieces)}"),
         CommandSpec::new("bim.atoms.report", "Trade Pieces Report", run_report)
             .params("{level?, trade?, group_by?: kind|item (default kind)} → {levels: [{level, trades: [{trade, rows: [{kind, item?, count, pieces?, length_ft, area_sf?, volume_cf?, volume_cy?, weight_lb?}], waste_factor?}]}], totals: {trade: {kind: {count, pieces?, length_ft, area_sf?, volume_cy?, weight_lb?, with_waste?: {pieces, area_sf?, volume_cy?}}}}, compare: [{what, documents, source, model, model_query, difference_pct?}], answer_ms: {query: ms}, rules_from: {documents, defaults, project}}: per level and trade the pieces and their totals from the count index, beside the quantities the documents give")
             .noundo(),
@@ -548,6 +549,8 @@ pub(crate) struct Emitted {
     pub by_trade: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
     /// The elements made, in the batch's order.
     pub made: Vec<Handle>,
+    /// Each piece's element, by its index in the batch (None: it made none).
+    pub each: Vec<Option<Handle>>,
 }
 
 /// The batch's pieces into the model, each an element on its trade's layer (created off) with
@@ -630,7 +633,7 @@ pub(crate) fn emit(d: &mut Drawing, batch: &Batch) -> Emitted {
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });
     }
-    Emitted { by_trade, made: handles.into_iter().flatten().collect() }
+    Emitted { by_trade, made: handles.iter().copied().flatten().collect(), each: handles }
 }
 
 /// A piece's properties.
@@ -1575,10 +1578,17 @@ fn trades_param(cmd: &str, p: &Value) -> Result<Option<BTreeSet<String>>> {
 fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "bim.atoms.build";
     let only = trades_param(CMD, p)?;
+    let scope = scope::Scope::param(CMD, p)?;
     let (sp, _) = super::bspec::current(s, CMD)?;
     let d = s.doc_mut()?;
     if !d.model.iter().any(|e| super::wallgen::made_as(e).as_deref() == Some("wall")) {
         return Err(bad(CMD, "the model has no built walls: build it first (model.build)"));
+    }
+    // A scope (Q6820): only its pieces are replaced.
+    if let Some(sc) = scope {
+        let out = scope::build(d, &sp, only.as_ref(), &sc);
+        s.touch();
+        return Ok(out);
     }
     let removed = remove(d, only.as_ref());
     let r = build(d, &sp, only.as_ref());
