@@ -79,6 +79,7 @@ pub mod groups;
 pub(crate) mod hatch;
 pub mod help_texts;
 pub mod history;
+pub(crate) mod hostfollow;
 pub mod hyperlink;
 pub mod identity;
 mod imageattach;
