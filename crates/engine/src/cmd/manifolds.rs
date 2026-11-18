@@ -443,7 +443,7 @@ fn outlets(bar: &Bar, grid: &Grid, r: &Rules, inch: f64) -> (usize, Option<usize
         // Drawn in pairs (a small box an outlet): gaps short, long, short… count once a pair.
         let gaps: Vec<f64> = at.windows(2).filter_map(|w| Some(w.get(1)? - w.first()?)).collect();
         let paired = at.len() >= 4
-            && at.len() % 2 == 0
+            && at.len().is_multiple_of(2)
             && gaps.iter().step_by(2).zip(gaps.iter().skip(1).step_by(2)).all(|(inner, between)| *inner < 0.75 * *between);
         let n = if paired { at.len() / 2 } else { at.len() };
         // Evenly drawn: each outlet's place (a pair's middle) the same step from the next.
@@ -993,7 +993,7 @@ mod tests {
         text(&mut d, "MAN-CW", 204.0, 212.0, 1.5);
         let bars = find(&d, 12.0, false);
         assert_eq!(bars.len(), 2, "{bars:#?}");
-        let mut eq = equipment(bars, &mut [], "Level 1", "P-1", 12.0);
+        let mut eq = equipment(bars, &mut [], "Level 1", "P-901", 12.0);
         eq.sort_by(|a, b| a.min[0].total_cmp(&b.min[0]));
         let axis: Vec<(f64, f64, f64)> = eq.iter().filter_map(|e| drawn_axis(e, 12.0)).collect();
         assert_eq!(axis.len(), 2, "{eq:#?}");
@@ -1051,7 +1051,7 @@ mod tests {
         let mut d = Drawing::default();
         poly(&mut d, &[[50.0, 50.0], [62.0, 50.0], [62.0, 51.0], [50.0, 51.0]], true);
         text(&mut d, "MAN-CW", 50.0, 53.0, 1.5);
-        let eq = equipment(find(&d, 12.0, false), &mut [], "Level 1", "P-1", 12.0);
+        let eq = equipment(find(&d, 12.0, false), &mut [], "Level 1", "P-901", 12.0);
         assert_eq!(eq.len(), 1, "{eq:#?}");
         let level = serde_json::json!({"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 8.0});
         let mut sp = cadaddy_walk3d::BuildingSpec {
@@ -1075,6 +1075,6 @@ mod tests {
         assert!(find(&d, 12.0, false).is_empty());
         assert!(find(&d, f64::NAN, false).is_empty());
         assert!(find(&d, 0.0, false).is_empty());
-        assert!(equipment(Vec::new(), &mut [], "Level 1", "P-1", 12.0).is_empty());
+        assert!(equipment(Vec::new(), &mut [], "Level 1", "P-901", 12.0).is_empty());
     }
 }
