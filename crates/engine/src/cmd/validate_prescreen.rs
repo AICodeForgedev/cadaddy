@@ -777,7 +777,7 @@ fn items(d: &Drawing, sp: &BuildingSpec, model: &Model, frame: &Frame, kinds: &K
         }
         let at = frame.built_on(&level, e, b.center());
         let (floor, ceiling) = sp.level(&level).map_or((0.0, 9.0), |l| (l.elevation_ft, if l.ceiling_ft > 0.0 { l.ceiling_ft } else { l.height_ft }));
-        let (z_in, z_span_in, mounting) = match &e.kind {
+        let (z_in, z_span_in, height_mounting) = match &e.kind {
             EntityKind::Mesh(m) if !m.vertices.is_empty() => {
                 let (z0, z1) = m.vertices.iter().take(1_000_000).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.z), b.max(p.z)));
                 let (lo, hi) = ((z0 / upf - floor) * 12.0, (z1 / upf - floor) * 12.0);
@@ -793,6 +793,8 @@ fn items(d: &Drawing, sp: &BuildingSpec, model: &Model, frame: &Frame, kinds: &K
             }
             _ => (None, None, Mounting::Other),
         };
+        // A part mounted on another element (`MOUNTED_ON`) is on it, whatever its height.
+        let mounting = if mounted_on(e).is_some() { Mounting::Other } else { height_mounting };
         // A built part's height record is its own, else the plan element's it was built from.
         let record = vh::record_of(e).or_else(|| super::bimlook::made_source(e).and_then(|h| d.model.get(h)).and_then(|x| vh::record_of(x)));
         // A ceiling-band part its documents mount lower on a wall, and a device its documents
@@ -841,6 +843,14 @@ fn items(d: &Drawing, sp: &BuildingSpec, model: &Model, frame: &Frame, kinds: &K
         it.z_span_in = twin_span.get(&key).copied();
     }
     out
+}
+
+/// The property naming the element a built part is mounted on (a valve's switch: the valve).
+const MOUNTED_ON: &str = "MOUNTED_ON";
+
+/// The element a built part says it is mounted on (`MOUNTED_ON`), if any.
+fn mounted_on(e: &cadaddy_doc::Entity) -> Option<&str> {
+    super::bimlook::made_prop(e, MOUNTED_ON).filter(|t| !t.trim().is_empty())
 }
 
 /// Whether the build filled an element in by a rule, no document drawing it (Q6216: the model's
@@ -1189,6 +1199,22 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
                 .collect()
         };
         let on_site = |it: &Item| !site_handles.is_empty() && site_handles.contains(&it.handle.to_ascii_uppercase());
+        // A part mounted on another element (a valve's tamper switch, Q6811: `MOUNTED_ON`) hangs
+        // on it, not on a wall.
+        let on_element: BTreeSet<String> = if sc.sp.mep.equipment.iter().any(|e| e.properties.contains_key(MOUNTED_ON)) {
+            sc.d.model.iter().filter(|e| mounted_on(e).is_some()).map(|e| e.handle.hex().to_ascii_uppercase()).collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mounted = |it: &Item| !on_element.is_empty() && on_element.contains(&it.handle.to_ascii_uppercase());
+        let carried = mine.iter().filter(|(it, _)| mounted(it) && applies(r, it)).count() as u64;
+        if carried > 0 {
+            *unmeasured
+                .entry(r.rule.id.clone())
+                .or_default()
+                .entry("mounted on another element (a valve, a piece of equipment): no wall hosts it".into())
+                .or_default() += carried;
+        }
         let outdoors = mine.iter().filter(|(it, _)| on_site(it) && applies(r, it)).count() as u64;
         if outdoors > 0 {
             *unmeasured
@@ -1199,7 +1225,7 @@ pub(crate) fn screen(sc: &Scope) -> Screened {
         }
         // A kind whose mounting nothing says (a fire alarm device: a wall horn or a ceiling
         // detector) is not measured against a wall; the judge checks its host.
-        let unknown = mine.iter().filter(|(it, _)| it.mounting == Mounting::Other && applies(r, it)).count() as u64;
+        let unknown = mine.iter().filter(|(it, _)| it.mounting == Mounting::Other && !mounted(it) && applies(r, it)).count() as u64;
         if unknown > 0 {
             *unmeasured
                 .entry(r.rule.id.clone())
