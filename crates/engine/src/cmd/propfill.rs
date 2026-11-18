@@ -1252,6 +1252,144 @@ fn seat(
     Some(Seat { wall: a.piece.wall, centre, along: a.u, out, moved: face_at.dist(p), side_why, far })
 }
 
+/// A wall's face is behind a fixture when it is this square to the way the fixture faces (the
+/// cosine between the fixture's facing and the face's normal), Q6808.
+const SQUARE_BEHIND: f64 = 0.8;
+/// How far behind a plumbing fixture's symbol (feet) the wall it backs onto may be.
+const BEHIND_FT: f64 = 6.0;
+
+/// The face of `level`'s wall piece at height `z` met first going from `p` the way `back` points
+/// (a unit plan direction), square to it ([`SQUARE_BEHIND`]), within `reach`: the piece and how
+/// far.
+fn wall_behind<'a>(pieces: &'a [HostPiece], level: &str, p: Vec2, back: Vec2, z: f64, reach: f64, slack: f64) -> Option<(&'a HostPiece, f64)> {
+    let mut best: Option<(&HostPiece, f64)> = None;
+    for w in pieces.iter().filter(|w| w.level.as_deref().is_none_or(|l| l.eq_ignore_ascii_case(level))) {
+        if z < w.z0 - slack || z > w.z1 + slack {
+            continue;
+        }
+        let ab = w.b - w.a;
+        let len = ab.len();
+        if !(len.is_finite() && len > 1e-9) {
+            continue;
+        }
+        let u = ab * (1.0 / len);
+        let n = u.perp();
+        let dn = back.x * n.x + back.y * n.y;
+        if dn.is_nan() || dn.abs() < SQUARE_BEHIND {
+            continue;
+        }
+        let off = (p - w.a).x * n.x + (p - w.a).y * n.y;
+        if off.is_nan() || off.abs() <= w.half {
+            continue;
+        }
+        let s = (off.signum() * w.half - off) / dn;
+        if !(s.is_finite() && s >= 0.0 && s <= reach) {
+            continue;
+        }
+        let q = p + back * s;
+        let t = (q - w.a).x * u.x + (q - w.a).y * u.y;
+        if t < -slack || t > len + slack {
+            continue;
+        }
+        if best.is_none_or(|(_, b)| s < b) {
+            best = Some((w, s));
+        }
+    }
+    best
+}
+
+/// How a plumbing fixture stands on its drawn symbol (Q6808): the way it faces (a unit plan
+/// direction from its back into its room), whether the drawing says so, why, and its seat in the
+/// wall behind it (none: no wall is).
+struct SymbolFace {
+    facing: Vec2,
+    drawn: bool,
+    why: String,
+    seat: Option<Seat>,
+}
+
+/// A unit plan direction written `x, y`.
+fn unit_of(text: &str) -> Option<Vec2> {
+    let (x, y) = text.split_once(',')?;
+    let v = Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?);
+    let l = v.len();
+    (v.is_finite() && l.is_finite() && l > 0.5).then(|| v * (1.0 / l))
+}
+
+/// A size written `w x d x h` (or with commas), inches; a missing height is 0.
+fn size3(text: &str) -> Option<[f64; 3]> {
+    let v: Vec<f64> = text.split(['x', 'X', ',']).filter_map(|x| x.trim().parse::<f64>().ok()).collect();
+    let ok = |a: &f64| a.is_finite() && *a >= 0.0;
+    match v.as_slice() {
+        [a, b] if ok(a) && ok(b) => Some([*a, *b, 0.0]),
+        [a, b, c] if ok(a) && ok(b) && ok(c) => Some([*a, *b, *c]),
+        _ => None,
+    }
+}
+
+/// The way a plumbing fixture drawn at `p` faces (Q6808): as its symbol draws it (`drawn`: a
+/// water closet's tank behind its bowl); else away from the wall its symbol backs onto, looked for
+/// along its symbol's own axis that runs out from a wall (`drawn_in`, inches along plan x and y:
+/// the long side for a kind deeper than wide, a water closet; else the short side) or, with no
+/// shape to go by, either plan axis; the nearest wall face behind wins, not the nearest wall (a
+/// corner water closet is as near its side wall). With none behind it, the face its seat found
+/// (`seat_out`), else plan y. Its seat is in the wall behind it.
+#[allow(clippy::too_many_arguments)]
+fn symbol_facing(
+    pieces: &[HostPiece],
+    level: &str,
+    p: Vec2,
+    z: f64,
+    drawn_in: Option<[f64; 2]>,
+    drawn: Option<Vec2>,
+    deep: Option<bool>,
+    seat_out: Option<Vec2>,
+    upf: f64,
+) -> SymbolFace {
+    let inch = upf / 12.0;
+    let slack = PIECE_SLACK_IN * inch;
+    let reach = BEHIND_FT * upf;
+    let (x, y) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
+    let seat_of = |f: Vec2| {
+        wall_behind(pieces, level, p, f * -1.0, z, reach, slack).map(|(w, s)| {
+            let face_at = p - f * s;
+            Seat { wall: w.wall, centre: face_at - f * (BOX_IN[0] * inch / 2.0), along: f.perp(), out: f, moved: s, side_why: "symbol", far: false }
+        })
+    };
+    if let Some(f) = drawn {
+        return SymbolFace { facing: f, drawn: true, why: "as its symbol draws it: its back (its tank) behind its bowl".into(), seat: seat_of(f) };
+    }
+    let axes: Vec<Vec2> = match drawn_in {
+        Some([sx, sy]) if (sx - sy).abs() > 1.0 => {
+            let long_x = sx > sy;
+            let along_x = if deep == Some(true) { long_x } else { !long_x };
+            vec![if along_x { x } else { y }]
+        }
+        _ => vec![x, y],
+    };
+    let best = axes
+        .iter()
+        .flat_map(|a| [*a, *a * -1.0])
+        .filter_map(|f| wall_behind(pieces, level, p, f * -1.0, z, reach, slack).map(|(_, s)| (f, s)))
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    match best {
+        Some((f, s)) => SymbolFace {
+            facing: f,
+            drawn: false,
+            why: format!(
+                "away from the wall its symbol backs onto, {:.1} in behind its symbol along its {} (never turned by the nearest wall)",
+                s / inch,
+                if axes.len() == 1 { "drawn depth" } else { "plan axes" }
+            ),
+            seat: seat_of(f),
+        },
+        None => {
+            let f = seat_out.filter(|v| v.is_finite() && v.len() > 0.5).unwrap_or(y);
+            SymbolFace { facing: f, drawn: false, why: "no wall face behind its symbol: the face nearest it, else plan y".into(), seat: None }
+        }
+    }
+}
+
 /// A wall device set in a wall face, as [`gang_on_one_face`] sees it: its element, level, gang
 /// family (rules `gang.families`), where its symbol was read (sheet units, on its level's plan),
 /// its box's bottom, middle and top (drawing units), its seat, the space its face serves and the
@@ -1687,6 +1825,74 @@ fn body_size(store: &Props) -> Option<[f64; 3]> {
     }
 }
 
+/// A plumbing fixture's built body made `size` (the approved product's, inches: width, depth,
+/// height; `doc` its cut sheet), Q6808: facing the way it was built (`body_facing`, else its wall
+/// face's `face_normal`, else plan y), its back kept where it stood back to a wall or on its
+/// symbol's drawn back, else its centre kept; its height stays its mounting's. Whether it changed.
+pub(crate) fn resize_body(d: &mut Drawing, h: Handle, size: [f64; 3], doc: &str, upf: f64) -> bool {
+    let Some(e) = d.model.get(h) else { return false };
+    let EntityKind::Mesh(m) = &e.kind else { return false };
+    let mut store = props::read(&e.common.xdata);
+    let Some([ow, od, oh]) = body_size(&store) else { return false };
+    if store.get("body_size_in").is_some_and(|p| p.source.kind == SourceKind::User) {
+        return false;
+    }
+    let [nw, nd, _] = size;
+    let ok = |v: f64| v.is_finite() && (1.0..=120.0).contains(&v);
+    if !ok(nw) || !ok(nd) || ((nw - ow).abs() < 0.05 && (nd - od).abs() < 0.05) || m.vertices.is_empty() {
+        return false;
+    }
+    let dir = |k: &str| store.get(k).and_then(|p| unit_of(&p.text()));
+    let anchored = store.get("body_anchor").map(Prop::text);
+    let (facing, back) = match (dir("body_facing"), dir("face_normal")) {
+        (Some(f), _) => (f, anchored.as_deref().is_some_and(|a| a.starts_with("back"))),
+        (None, Some(f)) => (f, true),
+        (None, None) => (Vec2::new(0.0, 1.0), false),
+    };
+    let n = m.vertices.len() as f64;
+    let c = m.vertices.iter().fold(Vec2::new(0.0, 0.0), |acc, v| acc + Vec2::new(v.x, v.y)) * (1.0 / n);
+    let (z0, z1) = m.vertices.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v.z), b.max(v.z)));
+    if !(c.is_finite() && z0.is_finite() && z1.is_finite()) {
+        return false;
+    }
+    let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+    let inch = upf / 12.0;
+    let off = super::bspec::stacked_by(e);
+    let c = if back { c + facing * ((nd - od) * inch / 2.0) } else { c };
+    let half = facing.perp() * (nw * inch / 2.0);
+    let mut mesh = super::wallgen::empty_mesh();
+    super::wallgen::add_box(&mut mesh, c - half, c + half, nd * inch, z0, z1);
+    if mesh.faces.is_empty() {
+        return false;
+    }
+    let src = Source::from_doc(SourceKind::Submittal, doc);
+    store.set(
+        "body_size_in",
+        Prop::new(format!("{} x {} x {}", round2(nw), round2(nd), round2(oh)), src.clone())
+            .with_unit("in")
+            .with_note("width along its wall (plan x where it is on none), depth out from it, height"),
+    );
+    store.set("body_provenance", Prop::new("derived", src.clone()));
+    store.set(
+        "body_basis",
+        Prop::new(
+            format!(
+                "the approved product's size its cut sheet prints, {nw:.1} by {nd:.1} in ({doc}); {} kept; its height its mounting's",
+                if back { "its back" } else { "its centre" }
+            ),
+            src,
+        ),
+    );
+    let at = c - off;
+    store.set("location", location_prop(at.x, at.y, (z0 + z1) / 2.0, upf));
+    let xdata = props::write(&e.common.xdata, &store);
+    d.modify_entity(h, |x| {
+        x.kind = EntityKind::Mesh(mesh);
+        x.common.xdata = xdata.into();
+    })
+    .is_ok()
+}
+
 /// The other devices of `circuit` on `level` near `p` (not at it).
 fn circuit_near(by: &HashMap<String, Vec<(String, Vec2)>>, circuit: Option<&str>, level: &str, p: Vec2, upf: f64) -> Vec<Vec2> {
     circuit
@@ -1754,7 +1960,8 @@ pub(crate) fn rehost_devices(d: &mut Drawing, sp: &BuildingSpec) -> usize {
                 let c = st.centre + off;
                 // A fixture's body (Q6315) against the wall there now, out into its room; one where
                 // the architectural plan draws it stays there. Any other device its box.
-                let drawn = store.get("body_provenance").is_some_and(|p| p.text() == "drawn");
+                // (One standing on its symbol, Q6808, stays there too.)
+                let drawn = store.get("body_provenance").is_some_and(|p| p.text() == "drawn") || store.get("body_anchor").is_some();
                 match body_size(&store) {
                     _ if drawn => {
                         if let EntityKind::Mesh(m) = &e.kind {
@@ -2545,14 +2752,37 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         };
         let words = format!("{what} {fixture_words} {legend_words}");
         let drawn_in = field(t, "drawn_size_in").and_then(|v| super::fixturebody::drawn_size(&v));
+        // A plumbing fixture whose place is its drawn symbol (the fixture fit's) stands on that
+        // symbol (Q6808): facing the way it is drawn (a water closet's tank behind its bowl), else
+        // away from the wall the symbol backs onto, never turned by the nearest wall or slid
+        // along it as a box in a wall face is.
+        let on_symbol =
+            class == Some(super::fixturebody::Class::Plumbing) && (drawn_in.is_some() || field(t, "position_provenance").as_deref() == Some("drawn"));
+        let drawn_facing = field(t, "drawn_facing").and_then(|v| unit_of(&v));
+        let symbol_face = on_symbol.then(|| {
+            let deep = super::fixturebody::deep(&format!("{words} {schedule_words}"));
+            symbol_facing(&pieces, &level.name, p, zc, drawn_in, drawn_facing, deep, placed_on.map(|st| st.out), upf)
+        });
+        let product = field(t, "product_size_in").and_then(|v| size3(&v));
+        let product_doc = field(t, "product_size_doc").unwrap_or_else(|| "the approved submittal".to_string());
+        let drawn_ao = match &symbol_face {
+            Some(sf) => drawn_in.map(|d| super::fixturebody::drawn_along_out(d, sf.facing)),
+            None => drawn_in,
+        };
         let fixture_body = class.and_then(|c| {
             super::fixturebody::body(&super::fixturebody::Ask {
                 class: c,
                 words: &words,
                 schedule: &schedule_words,
-                drawn_in,
-                on_wall: placed_on.is_some(),
+                drawn_in: drawn_ao,
+                on_wall: placed_on.is_some() || symbol_face.is_some(),
+                product: product.map(|v| (v, product_doc.as_str())),
             })
+        });
+        // Where its body's middle stands on its symbol (Q6808).
+        let symbol_centre = symbol_face.as_ref().zip(fixture_body.as_ref()).map(|(sf, b)| {
+            let inch = upf / 12.0;
+            super::fixturebody::on_symbol(p, sf.facing, drawn_ao.map(|d| d[1] * inch), b.size_in[1] * inch, drawn_facing.is_some())
         });
         let mut m = super::wallgen::empty_mesh();
         match &fixture_body {
@@ -2570,6 +2800,14 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                     (_, Datum::Centre) => (at_z - bh / 2.0, at_z + bh / 2.0),
                 };
                 match (drawn_in, &placed_on) {
+                    // On its drawn symbol (Q6808): its back on the drawn back where the symbol
+                    // draws one, else its centre on the symbol's; facing the symbol's way.
+                    _ if symbol_face.is_some() && symbol_centre.is_some() => {
+                        if let Some((sf, c)) = symbol_face.as_ref().zip(symbol_centre) {
+                            let half = sf.facing.perp() * (b.size_in[0] * inch / 2.0);
+                            super::wallgen::add_box(&mut m, c - half, c + half, b.size_in[1] * inch, b0, b1);
+                        }
+                    }
                     // Where the architectural plan draws it, its drawn outline.
                     (Some(_), _) => {
                         let half = Vec2::new(b.size_in[0] * inch / 2.0, 0.0);
@@ -2593,6 +2831,12 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         if m.faces.is_empty() {
             continue;
         }
+        // A plumbing fixture on its symbol is where its body stands, hosted by the wall behind
+        // it (none: it stands free, an island sink, and that is no review item).
+        let (placed_on, on_wall, x, y) = match (&symbol_face, symbol_centre) {
+            (Some(sf), Some(c)) => (sf.seat, false, c.x, c.y),
+            _ => (placed_on, on_wall, x, y),
+        };
         let symbol = Handle::parse_hex(&symbol_hex).unwrap_or(Handle(0));
         let mut xdata = super::wallgen::tag(cadaddy_walk3d::Part::Device, &level.name, symbol);
         xdata.push(RawTag { code: 1000, value: format!("{DEVID}:{}", t.id.chars().take(MAX_DEVID).collect::<String>()) });
@@ -2819,6 +3063,23 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 );
                 store.set("body_provenance", Prop::new(b.provenance, src.clone()));
                 store.set("body_basis", Prop::new(b.basis.clone(), src));
+                // How it stands on its drawn symbol (Q6808): which way it faces and why, and what
+                // of it keeps the symbol's place.
+                if let Some(sf) = &symbol_face {
+                    let src = if sf.drawn { Source::print(&sheet, at) } else { Source::computed() };
+                    store.set(
+                        "body_facing",
+                        Prop::new(format!("{:.3},{:.3}", sf.facing.x, sf.facing.y), src.clone())
+                            .with_note("plan direction from its back out into its room"),
+                    );
+                    store.set("body_facing_basis", Prop::new(sf.why.clone(), src.clone()));
+                    let anchor = if drawn_facing.is_some() && drawn_in.is_some() {
+                        "back: its back where its symbol draws it, its centre line on the symbol's (the drawn clearances kept)"
+                    } else {
+                        "centre: its centre on its symbol's"
+                    };
+                    store.set("body_anchor", Prop::new(anchor, src));
+                }
             }
             None if class.is_some() => {
                 store.set("body_basis", Prop::new(super::fixturebody::NO_BODY, Source::from_doc(SourceKind::Rule, "fixture body rules")));
@@ -5760,6 +6021,99 @@ fn run_fill(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6808: a body made the product's size keeps its back where it stood back to its wall (or
+    /// on its symbol's drawn back), else its centre; a person's size stays.
+    #[test]
+    fn a_body_takes_the_products_size_where_it_stands() {
+        let mut d = Drawing::default();
+        let mut add = |c: Vec2, facing: Vec2, size: [f64; 2], extra: &[(&str, &str)]| {
+            let mut m = super::super::wallgen::empty_mesh();
+            let half = facing.perp() * (size[0] / 2.0);
+            super::super::wallgen::add_box(&mut m, c - half, c + half, size[1], 0.0, 30.0);
+            let mut store = Props::default();
+            store.set("body_size_in", Prop::new(format!("{} x {} x 30", size[0], size[1]), Source::computed()));
+            for (k, v) in extra {
+                store.set(k, Prop::new(*v, Source::computed()));
+            }
+            let common = Common { xdata: props::write(&[], &store).into(), ..Common::default() };
+            d.add(&Space::Model, common, EntityKind::Mesh(m)).expect("element")
+        };
+        // A water closet on its drawn back, facing +y: back at y 9.
+        let wc = add(Vec2::new(24.0, 24.0), Vec2::new(0.0, 1.0), [20.0, 30.0], &[("body_facing", "0.000,1.000"), ("body_anchor", "back: …")]);
+        // A lavatory on its bowl, facing -x.
+        let lav = add(Vec2::new(100.0, 50.0), Vec2::new(-1.0, 0.0), [17.0, 14.0], &[("body_facing", "-1.000,0.000"), ("body_anchor", "centre: …")]);
+        // One seated back to its wall's face (its face normal only).
+        let seated = add(Vec2::new(200.0, 15.0), Vec2::new(0.0, 1.0), [20.0, 18.0], &[("face_normal", "0.000,1.000")]);
+        let mine = add(Vec2::new(300.0, 50.0), Vec2::new(0.0, 1.0), [20.0, 18.0], &[]);
+        if let Some(e) = d.model.get(mine) {
+            let mut store = props::read(&e.common.xdata);
+            store.set("body_size_in", Prop::new("20 x 18 x 30", Source::user()));
+            let x = props::write(&e.common.xdata, &store);
+            let _ = d.modify_entity(mine, |e| e.common.xdata = x.into());
+        }
+        let bounds = |d: &Drawing, h: Handle| {
+            let Some(EntityKind::Mesh(m)) = d.model.get(h).map(|e| &e.kind) else { panic!("mesh") };
+            m.vertices.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, v| {
+                [b[0].min(v.x), b[1].min(v.y), b[2].max(v.x), b[3].max(v.y)]
+            })
+        };
+        let close = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+        assert!(resize_body(&mut d, wc, [19.5, 28.5, 31.0], "submittal S p.3", 12.0));
+        assert!(close(bounds(&d, wc), [14.25, 9.0, 33.75, 37.5]), "{:?}", bounds(&d, wc));
+        let p = props::read(&d.model.get(wc).expect("wc").common.xdata);
+        assert_eq!(p.get("body_size_in").map(Prop::text).as_deref(), Some("19.5 x 28.5 x 30"));
+        assert_eq!(p.get("body_provenance").map(Prop::text).as_deref(), Some("derived"));
+        assert!(p.get("body_basis").is_some_and(|b| b.text().contains("submittal S p.3")));
+        assert!(resize_body(&mut d, lav, [20.0, 17.0, 0.0], "submittal S p.5", 12.0));
+        assert!(close(bounds(&d, lav), [91.5, 40.0, 108.5, 60.0]), "{:?}", bounds(&d, lav));
+        assert!(resize_body(&mut d, seated, [20.0, 22.0, 0.0], "submittal S p.6", 12.0));
+        assert!(close(bounds(&d, seated), [190.0, 6.0, 210.0, 28.0]), "{:?}", bounds(&d, seated));
+        // The same size, a person's size, nonsense: unchanged.
+        assert!(!resize_body(&mut d, wc, [19.5, 28.5, 31.0], "submittal S p.3", 12.0));
+        assert!(!resize_body(&mut d, mine, [19.0, 20.0, 0.0], "submittal S", 12.0));
+        assert!(!resize_body(&mut d, lav, [f64::NAN, 1e300, 0.0], "submittal S", f64::NAN));
+        assert!(!resize_body(&mut d, Handle(0xFFFF_FFFF), [20.0, 20.0, 0.0], "submittal S", 12.0));
+    }
+
+    /// Q6808: the wall a symbol backs onto is the face behind it along the way it faces, square to
+    /// it, not merely the nearest wall.
+    #[test]
+    fn a_symbol_faces_away_from_the_wall_behind_it() {
+        let piece = |a: (f64, f64), b: (f64, f64)| HostPiece {
+            wall: Handle(1),
+            level: None,
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+            half: 3.0,
+            z0: 0.0,
+            z1: 120.0,
+        };
+        // A corner: the back wall's face at y 6, the side wall's at x 6.
+        let pieces = vec![piece((0.0, 3.0), (240.0, 3.0)), piece((3.0, 0.0), (3.0, 240.0))];
+        let p = Vec2::new(24.0, 24.0);
+        // A water closet's bowl drawn 20 wide by 30 deep: it backs onto the back wall, though
+        // the side wall is as near.
+        let f = symbol_facing(&pieces, "L1", p, 15.0, Some([20.0, 30.0]), None, Some(true), Some(Vec2::new(1.0, 0.0)), 12.0);
+        assert_eq!((f.facing, f.drawn), (Vec2::new(0.0, 1.0), false), "{}", f.why);
+        assert!(f.seat.is_some_and(|st| (st.moved - 18.0).abs() < 1e-9 && st.out == Vec2::new(0.0, 1.0)));
+        // Drawn facing wins.
+        let f = symbol_facing(&pieces, "L1", p, 15.0, Some([20.0, 30.0]), Some(Vec2::new(1.0, 0.0)), Some(true), None, 12.0);
+        assert!(f.drawn && f.facing == Vec2::new(1.0, 0.0));
+        // A lavatory's bowl drawn 17 wide by 14 deep, 11 in off the back wall.
+        let f = symbol_facing(&pieces, "L1", Vec2::new(120.0, 17.0), 30.0, Some([17.0, 14.0]), None, Some(false), None, 12.0);
+        assert_eq!(f.facing, Vec2::new(0.0, 1.0), "{}", f.why);
+        // No wall behind within reach: the seat's face, else plan y.
+        let f = symbol_facing(&pieces, "L1", Vec2::new(200.0, 200.0), 30.0, None, None, None, Some(Vec2::new(-1.0, 0.0)), 12.0);
+        assert!(f.seat.is_none() && f.facing == Vec2::new(-1.0, 0.0));
+        let f = symbol_facing(&[], "L1", Vec2::new(f64::NAN, 0.0), f64::NAN, Some([f64::NAN, 1.0]), None, None, None, f64::NAN);
+        assert!(f.facing.is_finite());
+        assert_eq!(unit_of("0, 2"), Some(Vec2::new(0.0, 1.0)));
+        assert_eq!(unit_of("NaN, 1"), None);
+        assert_eq!(size3("19.5 x 28.5 x 31"), Some([19.5, 28.5, 31.0]));
+        assert_eq!(size3("20, 17"), Some([20.0, 17.0, 0.0]));
+        assert_eq!(size3("-1 x 2"), None);
+    }
 
     /// Q6560: a fill never takes back a value the build corrected for the field (a recessed
     /// panel's mounting moved to the face): the schedule's value is its design value already.
