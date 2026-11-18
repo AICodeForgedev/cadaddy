@@ -56,6 +56,7 @@ use crate::{Result, Session};
 
 mod bearings;
 mod docs;
+mod firestopfollow;
 mod floors;
 pub(crate) mod headers;
 pub(crate) use floors::roof_spans;
@@ -66,6 +67,10 @@ mod walls;
 
 pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
 pub(crate) use docs::Fact;
+pub(crate) use firestopfollow::{
+    Look as FirestopLook, after_command as firestops_after_command, after_step as firestops_after_step, follow_changed as firestops_follow_changed,
+    seen_after_command as firestops_seen_after_command, steps_reset as firestops_steps_reset,
+};
 pub(crate) use walls::{jambs_of, off_jambs, studs_of};
 
 /// The rules data.
@@ -507,6 +512,8 @@ fn body(p: &Piece) -> Mesh {
 /// What `emit` made: elements by trade and kind.
 pub(crate) struct Emitted {
     pub by_trade: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
+    /// The elements made, in the batch's order.
+    pub made: Vec<Handle>,
 }
 
 /// The batch's pieces into the model, each an element on its trade's layer (created off) with
@@ -584,7 +591,7 @@ pub(crate) fn emit(d: &mut Drawing, batch: &Batch) -> Emitted {
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });
     }
-    Emitted { by_trade }
+    Emitted { by_trade, made: handles.into_iter().flatten().collect() }
 }
 
 /// A piece's properties.

@@ -3751,6 +3751,8 @@ impl Session {
         // After the live rebuild: the model's count index follows every change to its pieces.
         cmd::mepatoms::after_command(self, before, uid);
         script_tools::monitor_after(self);
+        // Last: the firestops' look at the model is marked as the drawing's (Q6781).
+        cmd::tradeatoms::firestops_seen_after_command(self);
     }
 
     fn resume_suspended(&mut self) {

@@ -693,3 +693,138 @@ fn documents_read_later_add_to_the_kept_facts() {
     assert!(cleared.iter().all(|f| f["trade"] == json!("framing")) && !cleared.is_empty(), "{cleared:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A built MEP run piece as a box body: from `x0` to `x1` at `y`, 2" square, 8'6" up, on level 1.
+fn add_run(s: &mut Session, x0: f64, x1: f64, y: f64) -> cadaddy_doc::Handle {
+    let d = s.doc_mut().unwrap();
+    let mut m = cadaddy_doc::Mesh { vertices: Vec::new(), faces: Vec::new(), kind: cadaddy_doc::MeshKind::Polyface };
+    let (y0, y1, z0, z1) = (y - 1.0, y + 1.0, 101.0, 103.0);
+    for (x, y, z) in [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)] {
+        m.vertices.push(cadaddy_geom::Vec3::new(x, y, z));
+    }
+    for f in [[3u32, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+        m.faces.push(cadaddy_doc::MeshFace { v: f.to_vec(), hidden: 0 });
+    }
+    let t = |v: &str| cadaddy_doc::RawTag { code: 1000, value: v.into() };
+    let xdata = vec![
+        cadaddy_doc::RawTag { code: 1001, value: "CADADDY_WALLGEN".into() },
+        t("mep"),
+        t("1"),
+        t("0"),
+        t("system:E-POWER"),
+        t("kind:conduit"),
+        t("part:segment"),
+        t("size:1\""),
+    ];
+    d.add(
+        &cadaddy_doc::Space::Model,
+        cadaddy_doc::Common { layer: "E-CONDUIT".into(), xdata: xdata.into(), ..Default::default() },
+        cadaddy_doc::EntityKind::Mesh(m),
+    )
+    .unwrap()
+}
+
+/// The firestops' plan centres (sheet units), sorted by y.
+fn firestop_spots(s: &Session) -> Vec<[f64; 2]> {
+    let mut v: Vec<[f64; 2]> = piece_boxes(s, "firestop").iter().map(|(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0]).collect();
+    v.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    v
+}
+
+/// Q6781: a firestop exists exactly where a penetrant crosses a rated wall and follows that
+/// crossing. Three conduits through the rated partition get three firestops; one moved 3 ft
+/// along the wall takes its firestop to the new crossing, one cut back short of the wall loses
+/// its firestop, and the partition moved over takes the remaining firestops with it. The index
+/// counts what is there.
+#[test]
+fn firestops_follow_their_crossings_after_edits() {
+    let mut s = building();
+    let a = add_run(&mut s, 100.0, 400.0, 50.0);
+    let b = add_run(&mut s, 100.0, 400.0, 180.0);
+    let _c = add_run(&mut s, 100.0, 400.0, 240.0);
+    s.execute("bim.atoms.build", &json!({"trades": ["firestopping"]})).unwrap();
+    let spots = firestop_spots(&s);
+    assert_eq!(spots.len(), 3, "{spots:?}");
+    for (p, y) in spots.iter().zip([50.0, 180.0, 240.0]) {
+        assert!((p[0] - 240.0).abs() < 1.0 && (p[1] - y).abs() < 1.0, "{p:?} at the crossing (240, {y})");
+    }
+    let untouched = firestop_at(&s, 240.0);
+    // One conduit moved 3 ft along the wall: its firestop goes to the new crossing.
+    s.execute("move", &json!({"handles": [a.hex()], "delta": [0.0, 36.0]})).unwrap();
+    // Another cut back short of the wall (it now ends at x = 190).
+    s.execute("scale", &json!({"handles": [b.hex()], "base": [100.0, 180.0], "factor": 0.3})).unwrap();
+    let spots = firestop_spots(&s);
+    assert_eq!(spots.len(), 2, "one firestop per crossing, none where no run passes: {spots:?}");
+    assert!((spots[0][0] - 240.0).abs() < 1.0 && (spots[0][1] - 86.0).abs() < 1.0, "the moved run's firestop: {spots:?}");
+    assert!((spots[1][0] - 240.0).abs() < 1.0 && (spots[1][1] - 240.0).abs() < 1.0, "the untouched run's firestop: {spots:?}");
+    assert_eq!(firestop_at(&s, 240.0), untouched, "the crossing nothing moved keeps its firestop");
+    let fs = count(&mut s, json!({"trade": "firestopping", "kind": "firestop", "verify": true}));
+    assert_eq!(n(&fs, "count"), 2.0, "{fs}");
+    assert_eq!(fs["verify"]["matches"], json!(true), "{fs}");
+    // The rated partition (its two pieces either side of the door) moved 2 ft over: its
+    // firestops stand at the runs' new crossings.
+    let walls = s
+        .doc()
+        .unwrap()
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("wall"))
+        .filter(|e| e.common.xdata.iter().any(|t| t.value == "type:P1") && e.common.xdata.get(2).is_some_and(|t| t.value == "1"))
+        .map(|e| e.handle)
+        .collect::<Vec<_>>();
+    assert_eq!(walls.len(), 2, "{walls:?}");
+    s.execute("move", &json!({"handles": walls.iter().map(|h| h.hex()).collect::<Vec<_>>(), "delta": [24.0, 0.0]})).unwrap();
+    let spots = firestop_spots(&s);
+    assert_eq!(spots.len(), 2, "{spots:?}");
+    assert!(spots.iter().all(|p| (p[0] - 264.0).abs() < 1.0), "at the moved wall: {spots:?}");
+    // Undo puts back the firestops with the wall.
+    s.execute("undo", &json!({})).unwrap();
+    assert!(firestop_spots(&s).iter().all(|p| (p[0] - 240.0).abs() < 1.0));
+    // A riser through level 2's floor: its floor firestop (on level 2's plan) moves with it.
+    let riser = {
+        let d = s.doc_mut().unwrap();
+        let mut m = cadaddy_doc::Mesh { vertices: Vec::new(), faces: Vec::new(), kind: cadaddy_doc::MeshKind::Polyface };
+        for (x, y, z) in [(59.0, 59.0, 60.0), (61.0, 59.0, 60.0), (61.0, 61.0, 60.0), (59.0, 61.0, 60.0)].into_iter().chain([
+            (59.0, 59.0, 180.0),
+            (61.0, 59.0, 180.0),
+            (61.0, 61.0, 180.0),
+            (59.0, 61.0, 180.0),
+        ]) {
+            m.vertices.push(cadaddy_geom::Vec3::new(x, y, z));
+        }
+        for f in [[3u32, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+            m.faces.push(cadaddy_doc::MeshFace { v: f.to_vec(), hidden: 0 });
+        }
+        let t = |v: &str| cadaddy_doc::RawTag { code: 1000, value: v.into() };
+        let xdata = vec![
+            cadaddy_doc::RawTag { code: 1001, value: "CADADDY_WALLGEN".into() },
+            t("mep"),
+            t("1"),
+            t("0"),
+            t("kind:pipe"),
+            t("part:segment"),
+            t("size:2\""),
+        ];
+        let c = cadaddy_doc::Common { layer: "P-PIPE".into(), xdata: xdata.into(), ..Default::default() };
+        d.add(&cadaddy_doc::Space::Model, c, cadaddy_doc::EntityKind::Mesh(m)).unwrap()
+    };
+    s.execute("bim.atoms.build", &json!({"trades": ["firestopping"]})).unwrap();
+    let floor = |s: &Session| piece_boxes(s, "firestop").into_iter().filter(|(lo, _)| lo[0] > 1000.0).collect::<Vec<_>>();
+    let was = floor(&s);
+    assert_eq!(was.len(), 1, "{was:?}");
+    s.execute("move", &json!({"handles": [riser.hex()], "delta": [24.0, 12.0]})).unwrap();
+    let now = floor(&s);
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert!((now[0].0[0] - was[0].0[0] - 24.0).abs() < 0.5 && (now[0].0[1] - was[0].0[1] - 12.0).abs() < 0.5, "{was:?} → {now:?}");
+}
+
+/// The firestop element at the crossing at `y`.
+fn firestop_at(s: &Session, y: f64) -> Option<cadaddy_doc::Handle> {
+    let tag = "part:atom:firestop";
+    s.doc().unwrap().model.iter().filter(|e| e.common.xdata.iter().any(|t| t.value == tag)).find_map(|e| {
+        let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { return None };
+        let n = m.vertices.len().max(1) as f64;
+        let cy = m.vertices.iter().map(|v| v.y).sum::<f64>() / n;
+        ((cy - y).abs() < 1.0).then_some(e.handle)
+    })
+}
