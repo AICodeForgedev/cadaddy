@@ -185,3 +185,105 @@ fn model_build_hangs_the_ceilings() {
     assert_eq!(x, (96.0, 120.0));
     assert_eq!(z(&made(&s, "soffit")[0]), (84.0, 108.0));
 }
+
+/// Three rooms side by side between 12" full-height partitions (101, 102, 103 west to east, each
+/// 228" × 228" inside), the RCP drawn above with its outside walls only, and the level's spec.
+fn three_rooms(rcp_tag: Option<&str>) -> Session {
+    let mut s = Session::new();
+    layer(&mut s, "A-WALL");
+    rect(&mut s, [0.0, 0.0], [720.0, 240.0]);
+    for x in [6.0, 246.0, 486.0] {
+        rect(&mut s, [x, 6.0], [x + 228.0, 234.0]);
+    }
+    layer(&mut s, "A-AREA-IDEN");
+    for (x, n) in [(120.0, "101"), (360.0, "102"), (600.0, "103")] {
+        text(&mut s, [x, 120.0], n);
+    }
+    if let Some(tag) = rcp_tag {
+        layer(&mut s, "A-WALL");
+        rect(&mut s, [0.0, R], [720.0, R + 240.0]);
+        rect(&mut s, [6.0, R + 6.0], [714.0, R + 234.0]);
+        layer(&mut s, "A-CLNG-NOTE");
+        text(&mut s, [300.0, R + 120.0], tag);
+    }
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "ceiling_ft": 9, "region": [-100, -100, 1000, 1000], "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "role": "wall"}, {"layer": "A-AREA-IDEN", "role": "room_tag"}],
+            "rooms": [{"name": "", "number": "101"}, {"name": "", "number": "102"}, {"name": "", "number": "103"}]
+        }}),
+    )
+    .unwrap();
+    s
+}
+
+/// Each built ceiling: its plan x extent, its height (z) and its room tag, west to east.
+fn ceilings_built(s: &Session) -> Vec<((f64, f64), f64, String)> {
+    let mut v: Vec<((f64, f64), f64, String)> = s
+        .doc()
+        .unwrap()
+        .model
+        .iter()
+        .filter(|e| made_as(e).as_deref() == Some("ceiling"))
+        .filter_map(|e| {
+            let EntityKind::Mesh(m) = &e.kind else { return None };
+            let x = m.vertices.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v.x), hi.max(v.x)));
+            let room = e.common.xdata.iter().find_map(|t| t.value.strip_prefix("room:")).unwrap_or_default().to_string();
+            Some(((x.0.round(), x.1.round()), (z(m).0 * 100.0).round() / 100.0, room))
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.0.total_cmp(&b.0.0));
+    v
+}
+
+/// One RCP height area over three rooms (its partitions not drawn on the RCP's wall layer): the
+/// area gives every room in it its height, and each room is its own ceiling, bounded by its own
+/// wall faces at that height, none across a partition (Q6805).
+#[test]
+fn an_rcp_area_over_three_rooms_is_a_ceiling_per_room() {
+    let mut s = three_rooms(Some("GYP. BD. 7'-10\" A.F.F."));
+    let read = s.execute("rcp.read", &json!({"region": REGION, "level": "L1", "apply": true})).unwrap();
+    assert_eq!(read["ceilings"].as_array().unwrap().len(), 1, "one area on the RCP: {read}");
+    let r = s.execute("model.build", &json!({})).unwrap();
+    let got = ceilings_built(&s);
+    assert_eq!(
+        got,
+        vec![((6.0, 234.0), 94.0, "101".to_string()), ((246.0, 474.0), 94.0, "102".to_string()), ((486.0, 714.0), 94.0, "103".to_string())],
+        "a ceiling per room at 7'-10\""
+    );
+    assert_eq!((&r["rcpCeilings"], &r["replacedCeilings"]), (&json!(3), &json!(3)));
+    let sp = s.execute("bspec.get", &json!({})).unwrap();
+    let heights: Vec<serde_json::Value> = sp["spec"]["rooms"].as_array().unwrap().iter().map(|r| r["ceiling_ft"].clone()).collect();
+    let h = json!(94.0 / 12.0);
+    assert_eq!(heights, vec![h.clone(), h.clone(), h], "every room in the area takes its height");
+}
+
+/// An area set in the spec over 101, 102 and the west half of 103: 101 and 102 at its height, 103
+/// in two (its west part at the area's height, the rest at the room's own), never across the
+/// partitions; a room no area covers keeps its own ceiling.
+#[test]
+fn an_area_splits_at_the_rooms_it_covers_and_leaves_the_rest_of_a_room_its_own() {
+    let mut s = three_rooms(None);
+    let mut sp = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+    sp["rcp"] = json!({"ceilings": [{"level": "L1", "outline": [[6, 6], [600, 6], [600, 234], [6, 234]], "height_ft": 7.5}]});
+    s.execute("bspec.set", &json!({"replace": true, "spec": sp})).unwrap();
+    s.execute("model.build", &json!({})).unwrap();
+    let got = ceilings_built(&s);
+    assert_eq!(
+        got,
+        vec![
+            ((6.0, 234.0), 90.0, "101".to_string()),
+            ((246.0, 474.0), 90.0, "102".to_string()),
+            ((486.0, 600.0), 90.0, "103".to_string()),
+            ((600.0, 714.0), 108.0, "103".to_string())
+        ]
+    );
+    // Without the area: the three rooms' own ceilings at the level's 9'.
+    sp["rcp"] = json!({"ceilings": [{"level": "L1", "outline": [[6, 6], [234, 6], [234, 234], [6, 234]], "height_ft": 8.0}]});
+    s.execute("bspec.set", &json!({"replace": true, "spec": sp})).unwrap();
+    s.execute("model.build", &json!({})).unwrap();
+    let got = ceilings_built(&s);
+    let zs: Vec<f64> = got.iter().map(|c| c.1).collect();
+    assert_eq!(zs, vec![96.0, 108.0, 108.0], "the rooms the area misses keep theirs: {got:?}");
+}

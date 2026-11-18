@@ -784,6 +784,9 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
     let lines: Vec<(Vec2, Vec2)> =
         ents.iter().filter(|e| !is_wall(e)).flat_map(|e| super::perceive::geometry::segments(&[*e]).into_iter().map(|sg| (sg.a, sg.b))).collect();
     let mut ceilings: Vec<(CeilingArea, Vec<Vec2>)> = Vec::new();
+    // Every spec room each area holds a tag of (on the RCP, or on the floor plan under it): the
+    // area gives each its height (Q6805), not only the room it is named for.
+    let mut rooms_in: Vec<Vec<usize>> = Vec::new();
     let mut outline_cache = None;
     for (_, t, at, _) in &notes {
         let Some(h) = height_tag(t) else { continue };
@@ -833,6 +836,22 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(n) => n.to_string(),
                 None => r.name.clone(),
             });
+        let held: Vec<&str> = notes
+            .iter()
+            .filter(|(_, _, nat, _)| cadaddy_geom::point_in_polygon(&q, *nat))
+            .chain(plan_notes.iter().filter(|(_, _, nat, _)| cadaddy_geom::point_in_polygon(&on_plan, *nat)))
+            .map(|(_, n, _, _)| n.as_str())
+            .take(MAX_ITEMS)
+            .collect();
+        rooms_in.push(
+            sp.rooms
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.level.as_deref().is_none_or(|l| l.trim().eq_ignore_ascii_case(&level.name)))
+                .filter(|(_, r)| held.iter().any(|n| super::bspec::names_room(r, n)))
+                .map(|(i, _)| i)
+                .collect(),
+        );
         ceilings.push((
             CeilingArea { level: level.name.clone(), room, outline: moved(&q), height_ft: h, grid, ceiling_type: None, guess: None, source: None },
             q,
@@ -911,6 +930,13 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
         sp.rcp.ceilings.retain(|c| c.level != lv);
         sp.rcp.soffits.retain(|c| c.level != lv);
         sp.rcp.items.retain(|c| c.level != lv);
+        for ((c, _), held) in ceilings.iter().zip(&rooms_in) {
+            for i in held {
+                if let Some(r) = sp.rooms.get_mut(*i) {
+                    r.ceiling_ft = Some(c.height_ft);
+                }
+            }
+        }
         for (c, _) in &ceilings {
             let named = |r: &cadaddy_walk3d::SpecRoom, n: &str| {
                 if r.name.trim().is_empty() { r.number.as_deref().is_some_and(|m| m.trim() == n) } else { r.name == n }
@@ -930,18 +956,27 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------------- building ----------------
 
 /// The pieces of the line through `p` along `u` that lie inside the polygon (even-odd).
+#[cfg(test)]
 fn clip_line(poly: &[Vec2], p: Vec2, u: Vec2) -> Vec<(Vec2, Vec2)> {
+    clip_line_loops(&[poly.to_vec()], p, u)
+}
+
+/// The pieces of the line through `p` along `u` that lie inside the loops (even-odd: a hole's
+/// stretch is out).
+fn clip_line_loops(loops: &[Vec<Vec2>], p: Vec2, u: Vec2) -> Vec<(Vec2, Vec2)> {
     let mut ts: Vec<f64> = Vec::new();
-    for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
-        let e = *b - *a;
-        let den = u.cross(e);
-        if den.abs() < 1e-12 {
-            continue;
-        }
-        let t = (*a - p).cross(e) / den;
-        let s = (*a - p).cross(u) / den;
-        if (0.0..1.0).contains(&s) {
-            ts.push(t);
+    for poly in loops {
+        for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+            let e = *b - *a;
+            let den = u.cross(e);
+            if den.abs() < 1e-12 {
+                continue;
+            }
+            let t = (*a - p).cross(e) / den;
+            let s = (*a - p).cross(u) / den;
+            if (0.0..1.0).contains(&s) {
+                ts.push(t);
+            }
         }
     }
     ts.sort_by(f64::total_cmp);
@@ -965,17 +1000,200 @@ fn panel(poly: &[Vec2], z: f64) -> Option<Mesh> {
     Some(super::bspec::seamless(Mesh { vertices, faces, kind: MeshKind::Polyface }))
 }
 
+// ---------------- a ceiling per room (Q6805) ----------------
+//
+// A reflected ceiling plan's height area gives a height (and a type) to every room inside it; the
+// ceilings are still built per room, each bounded by its room's wall faces: an area drawn over
+// several rooms (its partitions not on the RCP, or a tag whose area runs on through them) is never
+// one ceiling across the walls between them. What of an area no traced room holds (a space the
+// trace missed) is built as the area's own; what of a room no area covers keeps the room's ceiling.
+
+/// A room (or corridor, stair) `model.build` traced on a level and built a ceiling over: its
+/// outline (its walls' faces, plan units), the spec room it is, the label its ceiling is tagged
+/// with, and that ceiling.
+pub(crate) struct RoomSpace {
+    pub(crate) level: String,
+    pub(crate) outline: Vec<Vec2>,
+    pub(crate) room: Option<usize>,
+    pub(crate) label: String,
+    pub(crate) ceiling: Option<Handle>,
+}
+
+/// A ceiling piece: its outer loop, then its holes (plan units).
+type Piece = Vec<Vec<Vec2>>;
+
+/// The least of a room's part under an area that is a ceiling (square feet, mean width feet): less
+/// is the area's outline grazing past the room's wall face.
+const ROOM_PART: (f64, f64) = (1.0, 0.5);
+/// The least of an area no room holds, or of a room no area covers, that is a ceiling of its own
+/// (a closet's floor; the strips under the walls between rooms are less).
+const LEFTOVER: (f64, f64) = (16.0, 1.5);
+
+/// `a` op `b` (each even-odd loops of straight sides), as loops; None when too complex to do.
+fn boolean_loops(a: &[Vec<Vec2>], b: &[Vec<Vec2>], op: cadaddy_geom::boolean::BoolOp, tol: f64) -> Option<Vec<Vec<Vec2>>> {
+    let pv = |q: &Vec<Vec2>| q.iter().map(|p| cadaddy_geom::PolyVertex { p: *p, bulge: 0.0, start_width: 0.0, end_width: 0.0 }).collect::<Vec<_>>();
+    let (a, b): (Vec<_>, Vec<_>) = (a.iter().map(pv).collect(), b.iter().map(pv).collect());
+    let out = cadaddy_geom::boolean::boolean(&a, &b, op, tol).ok()?;
+    Some(out.into_iter().map(|l| l.into_iter().map(|v| v.p).collect::<Vec<_>>()).filter(|l| l.len() >= 3).collect())
+}
+
+/// Loops (outer counter-clockwise, holes clockwise) grouped as pieces: each outer loop with the
+/// holes inside it.
+fn pieces_of(loops: Vec<Vec<Vec2>>) -> Vec<Piece> {
+    let (outer, holes): (Vec<Vec<Vec2>>, Vec<Vec<Vec2>>) = loops.into_iter().partition(|l| cadaddy_geom::shoelace(l) > 0.0);
+    let mut out: Vec<Piece> = outer.into_iter().map(|o| vec![o]).collect();
+    for h in holes {
+        let Some(at) = h.first().copied() else { continue };
+        // The smallest outer loop round it.
+        let host = out
+            .iter_mut()
+            .filter(|p| p.first().is_some_and(|o| cadaddy_geom::point_in_polygon(o, at)))
+            .min_by(|x, y| piece_area(x).total_cmp(&piece_area(y)));
+        if let Some(p) = host {
+            p.push(h);
+        }
+    }
+    out
+}
+
+/// A piece's area (plan units²): its outer loop's less its holes'.
+fn piece_area(p: &Piece) -> f64 {
+    p.iter().map(|l| cadaddy_geom::shoelace(l).abs()).enumerate().map(|(i, a)| if i == 0 { a } else { -a }).sum::<f64>().max(0.0)
+}
+
+/// Whether a piece is at least `least` (square feet, mean width feet: twice its area over its
+/// perimeter, a strip's width).
+fn piece_kept(p: &Piece, upf: f64, least: (f64, f64)) -> bool {
+    let a = piece_area(p);
+    let perimeter: f64 = p.iter().map(|l| l.iter().zip(l.iter().cycle().skip(1)).map(|(x, y)| x.dist(*y)).sum::<f64>()).sum();
+    perimeter > 0.0 && a / (upf * upf) >= least.0 && 2.0 * a / perimeter >= least.1 * upf
+}
+
+/// A piece as a flat mesh at `z`, facing down.
+fn piece_panel(p: &Piece, z: f64) -> Option<Mesh> {
+    match p.as_slice() {
+        [outer] => panel(outer, z),
+        _ => {
+            let tris = cadaddy_doc::triangulate(p);
+            if tris.is_empty() {
+                return None;
+            }
+            let vertices = p.iter().flatten().map(|q| Vec3::new(q.x, q.y, z)).collect();
+            let id = |i: usize| u32::try_from(i).unwrap_or(0);
+            let faces = tris.iter().map(|t| MeshFace { v: vec![id(t[0]), id(t[2]), id(t[1])], hidden: 0 }).collect();
+            Some(super::bspec::seamless(Mesh { vertices, faces, kind: MeshKind::Polyface }))
+        }
+    }
+}
+
+/// The tag of a piece's plan area, square feet.
+fn piece_area_tag(p: &Piece, upf: f64) -> Option<RawTag> {
+    let sf = piece_area(p) / (upf * upf);
+    (sf.is_finite() && sf > 0.0 && upf.is_finite() && upf > 0.0).then(|| tag_of("area_sf", &format!("{}", (sf * 100.0).round() / 100.0)))
+}
+
+/// Each RCP area cut at the rooms on its level: per area, its pieces with the room space each is
+/// in (None: no traced room holds it; an area on a level with no traced rooms is one piece);
+/// and per room space, whether an area covers part of it.
+fn area_pieces(sp: &BuildingSpec, spaces: &[RoomSpace], upf: f64) -> (Vec<Vec<(Option<usize>, Piece)>>, Vec<bool>) {
+    use cadaddy_geom::boolean::BoolOp;
+    let tol = upf / 12.0 * 0.05;
+    let mut covered = vec![false; spaces.len()];
+    let mut out = Vec::new();
+    for c in sp.rcp.ceilings.iter().take(MAX_ITEMS) {
+        let poly: Vec<Vec2> = c.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        let level = sp.level(&c.level).map_or(c.level.as_str(), |l| l.name.as_str());
+        let bounds = Bounds2::from_points(poly.iter().copied());
+        let mine: Vec<(usize, &RoomSpace)> = spaces
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.outline.len() >= 3 && s.level.trim().eq_ignore_ascii_case(level.trim()))
+            .take(MAX_ITEMS)
+            .collect();
+        if poly.len() < 3 || mine.is_empty() || bounds.is_empty() {
+            out.push(vec![(None, vec![poly])]);
+            continue;
+        }
+        let mut pieces: Vec<(Option<usize>, Piece)> = Vec::new();
+        let mut rest = Some(vec![poly.clone()]);
+        for (si, s) in mine {
+            if !bounds.intersects(&Bounds2::from_points(s.outline.iter().copied())) {
+                continue;
+            }
+            let room = std::slice::from_ref(&s.outline);
+            let Some(inside) = boolean_loops(room, std::slice::from_ref(&poly), BoolOp::Intersection, tol) else { continue };
+            let parts: Vec<Piece> = pieces_of(inside).into_iter().filter(|p| piece_kept(p, upf, ROOM_PART)).collect();
+            if parts.is_empty() {
+                continue;
+            }
+            if let Some(c) = covered.get_mut(si) {
+                *c = true;
+            }
+            pieces.extend(parts.into_iter().map(|p| (Some(si), p)));
+            rest = rest.and_then(|r| boolean_loops(&r, room, BoolOp::Difference, tol));
+        }
+        // What no room holds: the area's own when room-sized (a space the trace missed), never the
+        // strips under the walls between the rooms. Cut too complex: the area whole, as before.
+        match rest {
+            Some(r) => pieces.extend(pieces_of(r).into_iter().filter(|p| piece_kept(p, upf, LEFTOVER)).map(|p| (None, p))),
+            None if pieces.is_empty() => pieces.push((None, vec![poly])),
+            None => {}
+        }
+        out.push(pieces);
+    }
+    (out, covered)
+}
+
+/// What of a room space no RCP area on its level covers, room-sized.
+fn uncovered(sp: &BuildingSpec, s: &RoomSpace, upf: f64) -> Vec<Piece> {
+    use cadaddy_geom::boolean::BoolOp;
+    let tol = upf / 12.0 * 0.05;
+    let bounds = Bounds2::from_points(s.outline.iter().copied());
+    let mut rest = vec![s.outline.clone()];
+    for c in sp.rcp.ceilings.iter().take(MAX_ITEMS) {
+        let level = sp.level(&c.level).map_or(c.level.as_str(), |l| l.name.as_str());
+        let poly: Vec<Vec2> = c.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        if poly.len() < 3 || !level.trim().eq_ignore_ascii_case(s.level.trim()) || !bounds.intersects(&Bounds2::from_points(poly.iter().copied())) {
+            continue;
+        }
+        match boolean_loops(&rest, &[poly], BoolOp::Difference, tol) {
+            Some(r) => rest = r,
+            None => return Vec::new(),
+        }
+    }
+    pieces_of(rest).into_iter().filter(|p| piece_kept(p, upf, LEFTOVER)).collect()
+}
+
 /// The RCP's ceilings, grids, soffits and items into model space (sheet units). On a level with
-/// RCP ceilings they replace the level's and the rooms' ceilings. The counts.
-pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
+/// RCP ceilings they replace the level's ceiling and the ceilings of the rooms (`spaces`, the rooms
+/// the build traced and ceiled) an area covers: each area cut at those rooms' outlines, a ceiling
+/// per room at the area's height; the rest of a room an area covers part of keeps its own. The
+/// counts.
+pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, spaces: &[RoomSpace]) -> Value {
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let k = upf / 12.0;
     let levels: Vec<&str> = sp.rcp.ceilings.iter().map(|c| c.level.as_str()).collect();
+    let (cut, covered) = area_pieces(sp, spaces, upf);
+    // A room no area covers keeps its ceiling; one an area covers part of keeps the rest of it
+    // (its own tags and height).
+    let kept: std::collections::HashSet<Handle> = spaces.iter().zip(&covered).filter(|(_, c)| !**c).filter_map(|(s, _)| s.ceiling).collect();
+    let mut rest_of_rooms: Vec<(Vec<RawTag>, f64, Vec<Piece>)> = Vec::new();
+    for (s, _) in spaces.iter().zip(&covered).filter(|(_, c)| **c) {
+        let Some(e) = s.ceiling.and_then(|h| d.model.get(h)) else { continue };
+        let EntityKind::Mesh(m) = &e.kind else { continue };
+        let Some(z) = m.vertices.first().map(|v| v.z) else { continue };
+        let left = uncovered(sp, s, upf);
+        if !left.is_empty() {
+            let tags: Vec<RawTag> = e.common.xdata.iter().filter(|t| !t.value.starts_with("area_sf:")).cloned().collect();
+            rest_of_rooms.push((tags, z, left));
+        }
+    }
     let replaced: Vec<Handle> = d
         .model
         .iter()
         .filter(|e| super::wallgen::made_as(e).as_deref() == Some("ceiling") && !super::overrides::hand_made(e))
         .filter(|e| super::bspec::made_level(e).is_some_and(|l| levels.iter().any(|x| x.eq_ignore_ascii_case(&l))))
+        .filter(|e| !kept.contains(&e.handle))
         .map(|e| e.handle)
         .collect();
     for h in &replaced {
@@ -999,63 +1217,85 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             && d.add(&Space::Model, Common { layer: layer.into(), xdata: xdata.into(), ..Common::default() }, EntityKind::Mesh(m)).is_ok()
     };
     let (mut ceilings, mut grids, mut soffits, mut lights, mut diffusers) = (0, 0, 0, 0, 0);
-    for c in sp.rcp.ceilings.iter().take(MAX_ITEMS) {
+    for (c, pieces) in sp.rcp.ceilings.iter().take(MAX_ITEMS).zip(&cut) {
         let Some(level) = sp.level(&c.level) else { continue };
         let z = (level.elevation_ft + c.height_ft) * upf;
-        let poly: Vec<Vec2> = c.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect();
-        let mut extra: Vec<String> = c.room.iter().map(|r| format!("room:{r}")).collect();
-        extra.extend(c.ceiling_type.iter().map(|t| format!("type:{t}")));
-        let spec_room = c.room.as_deref().and_then(|room| spec_room_of(sp, &level.name, room));
-        // An area the plan doesn't type takes its room's (`rcp.type`).
-        let typed = c.ceiling_type.as_deref().is_some_and(|t| !t.trim().is_empty());
-        if typed {
-            extra.extend(c.guess.as_deref().map(str::trim).filter(|g| !g.is_empty()).map(|g| tag_of("type_guess", g).value));
-        } else if let Some(r) = spec_room {
-            extra.extend(room_type_tags(r).into_iter().map(|t| t.value));
-        }
-        // What the build knew of it, its properties (Q6595): its room's number, name and finish,
-        // the RCP's height and where it was read, its type's assembly and finish, its area.
-        let ty = if typed { c.ceiling_type.clone() } else { spec_room.and_then(|r| r.ceiling_type.clone()) };
-        let mut known: Vec<RawTag> = spec_room.map(room_tags).unwrap_or_default();
-        let from = c.source.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("the reflected ceiling plan's height tag");
-        known.extend(height_tags(c.height_ft, cadaddy_doc::props::SourceKind::Print, from));
-        known.extend(type_detail_tags(sp, ty.as_deref(), false));
-        known.extend(area_tag(&poly, upf));
-        extra.extend(known.into_iter().map(|t| t.value));
-        if let Some(m) = panel(&poly, z)
-            && add(d, "3D-Ceilings", tag("ceiling", &level.name, extra.clone()), m)
-        {
-            ceilings += 1;
-        }
-        if let Some(g) = c.grid {
-            // Tees 1" wide and 1½" deep hanging from the ceiling, both ways across the area.
-            let u = Vec2::from_angle(g.angle_deg.to_radians());
-            let n = Vec2::new(-u.y, u.x);
-            let o = Vec2::new(g.origin[0], g.origin[1]);
-            let mut m = super::wallgen::empty_mesh();
-            for (dir, across, step) in [(u, n, g.spacing_in[1] * k), (n, u, g.spacing_in[0] * k)] {
-                let offs: Vec<f64> = poly.iter().map(|p| (*p - o).dot(across)).collect();
-                let (lo, hi) = offs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
-                if step.is_nan() || step <= 1e-9 || !lo.is_finite() || (hi - lo) / step > 2_000.0 {
-                    continue;
-                }
-                let mut i = (lo / step).ceil();
-                while i * step <= hi {
-                    for (a, b) in clip_line(&poly, o + across * (i * step), dir) {
-                        super::wallgen::add_box(&mut m, a, b, k, z - 1.5 * k, z);
+        // A piece no traced room holds is the area's room's, unless the area's pieces in rooms
+        // already name the rooms it covers.
+        let in_rooms = pieces.iter().any(|(s, _)| s.is_some());
+        for (space, piece) in pieces {
+            let (label, spec_room) = match space.and_then(|i| spaces.get(i)) {
+                Some(s) => (Some(s.label.clone()).filter(|l| !l.trim().is_empty()), s.room.and_then(|i| sp.rooms.get(i))),
+                None if in_rooms => (None, None),
+                None => (c.room.clone(), c.room.as_deref().and_then(|room| spec_room_of(sp, &level.name, room))),
+            };
+            let mut extra: Vec<String> = label.iter().map(|r| format!("room:{r}")).collect();
+            extra.extend(c.ceiling_type.iter().map(|t| format!("type:{t}")));
+            // An area the plan doesn't type takes its room's (`rcp.type`).
+            let typed = c.ceiling_type.as_deref().is_some_and(|t| !t.trim().is_empty());
+            if typed {
+                extra.extend(c.guess.as_deref().map(str::trim).filter(|g| !g.is_empty()).map(|g| tag_of("type_guess", g).value));
+            } else if let Some(r) = spec_room {
+                extra.extend(room_type_tags(r).into_iter().map(|t| t.value));
+            }
+            // What the build knew of it, its properties (Q6595): its room's number, name and
+            // finish, the RCP's height and where it was read, its type's assembly and finish, its
+            // area.
+            let ty = if typed { c.ceiling_type.clone() } else { spec_room.and_then(|r| r.ceiling_type.clone()) };
+            let mut known: Vec<RawTag> = spec_room.map(room_tags).unwrap_or_default();
+            let from = c.source.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("the reflected ceiling plan's height tag");
+            known.extend(height_tags(c.height_ft, cadaddy_doc::props::SourceKind::Print, from));
+            known.extend(type_detail_tags(sp, ty.as_deref(), false));
+            known.extend(piece_area_tag(piece, upf));
+            extra.extend(known.into_iter().map(|t| t.value));
+            if let Some(m) = piece_panel(piece, z)
+                && add(d, "3D-Ceilings", tag("ceiling", &level.name, extra.clone()), m)
+            {
+                ceilings += 1;
+            }
+            if let Some(g) = c.grid {
+                // Tees 1" wide and 1½" deep hanging from the ceiling, both ways across the piece.
+                let u = Vec2::from_angle(g.angle_deg.to_radians());
+                let n = Vec2::new(-u.y, u.x);
+                let o = Vec2::new(g.origin[0], g.origin[1]);
+                let mut m = super::wallgen::empty_mesh();
+                for (dir, across, step) in [(u, n, g.spacing_in[1] * k), (n, u, g.spacing_in[0] * k)] {
+                    let offs: Vec<f64> = piece.iter().flatten().map(|p| (*p - o).dot(across)).collect();
+                    let (lo, hi) = offs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
+                    if step.is_nan() || step <= 1e-9 || !lo.is_finite() || (hi - lo) / step > 2_000.0 {
+                        continue;
                     }
-                    i += 1.0;
+                    let mut i = (lo / step).ceil();
+                    while i * step <= hi {
+                        for (a, b) in clip_line_loops(piece, o + across * (i * step), dir) {
+                            super::wallgen::add_box(&mut m, a, b, k, z - 1.5 * k, z);
+                        }
+                        i += 1.0;
+                    }
+                }
+                // The grid hangs in the piece's ceiling: it is that ceiling's (its room, height,
+                // type as `ceiling_type:`: a `type:` tag would make the grid a covering of its own).
+                let of_ceiling: Vec<String> = extra
+                    .iter()
+                    .filter(|v| !v.starts_with("area_sf:") && !v.starts_with("type_source:") && !v.starts_with("type_guess:"))
+                    .map(|v| v.strip_prefix("type:").map_or_else(|| v.clone(), |t| format!("ceiling_type:{t}")))
+                    .collect();
+                if add(d, "3D-Ceiling-Grid", tag("grid", &level.name, of_ceiling), m) {
+                    grids += 1;
                 }
             }
-            // The grid hangs in the area's ceiling: it is that ceiling's (its room, height, type as
-            // `ceiling_type:`: a `type:` tag would make the grid a covering of its own).
-            let of_ceiling: Vec<String> = extra
-                .iter()
-                .filter(|v| !v.starts_with("area_sf:") && !v.starts_with("type_source:") && !v.starts_with("type_guess:"))
-                .map(|v| v.strip_prefix("type:").map_or_else(|| v.clone(), |t| format!("ceiling_type:{t}")))
-                .collect();
-            if add(d, "3D-Ceiling-Grid", tag("grid", &level.name, of_ceiling), m) {
-                grids += 1;
+        }
+    }
+    // The rest of each room an area covers part of: the room's own ceiling there.
+    let mut room_parts = 0;
+    for (tags, z, left) in rest_of_rooms {
+        for piece in &left {
+            let mut xdata = tags.clone();
+            xdata.extend(piece_area_tag(piece, upf));
+            if let Some(m) = piece_panel(piece, z)
+                && add(d, super::wallgen::layer_of(cadaddy_walk3d::Part::Ceiling), xdata, m)
+            {
+                room_parts += 1;
             }
         }
     }
@@ -1123,7 +1363,10 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             }
         }
     }
-    json!({ "rcpCeilings": ceilings, "grids": grids, "soffits": soffits, "lights": lights, "diffusers": diffusers, "replacedCeilings": replaced.len() })
+    json!({
+        "rcpCeilings": ceilings, "grids": grids, "soffits": soffits, "lights": lights, "diffusers": diffusers,
+        "replacedCeilings": replaced.len(), "roomCeilingsKept": kept.len(), "roomCeilingParts": room_parts
+    })
 }
 
 #[cfg(test)]
@@ -1145,5 +1388,50 @@ mod tests {
         let pieces = clip_line(&poly, Vec2::new(-5.0, 4.0), Vec2::new(1.0, 0.0));
         assert_eq!(pieces.len(), 1);
         assert!((pieces[0].0.x - 0.0).abs() < 1e-9 && (pieces[0].1.x - 10.0).abs() < 1e-9);
+    }
+
+    /// An RCP area round a room wholly inside it (Q6805): the room's part, and the rest of the
+    /// area a ring round it (a piece with a hole) built as the area's own, its mesh and grid
+    /// lines leaving the room out; a room past the area untouched; a sliver dropped.
+    #[test]
+    fn an_area_is_cut_at_the_rooms_inside_it() {
+        let sq = |x0: f64, y0: f64, x1: f64, y1: f64| vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
+        let sp: BuildingSpec = serde_json::from_value(json!({
+            "units_per_foot": 12.0,
+            "levels": [{"name": "L1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0}],
+            "rcp": {"ceilings": [{"level": "L1", "outline": [[0, 0], [480, 0], [480, 480], [0, 480]], "height_ft": 8.0}]}
+        }))
+        .unwrap();
+        let space = |outline: Vec<Vec2>| RoomSpace { level: "L1".into(), outline, room: None, label: String::new(), ceiling: None };
+        // Inside; past the area's east side; grazing it by ½".
+        let spaces = [space(sq(120.0, 120.0, 240.0, 240.0)), space(sq(600.0, 0.0, 700.0, 100.0)), space(sq(479.5, 300.0, 600.0, 400.0))];
+        let (cut, covered) = area_pieces(&sp, &spaces, 12.0);
+        assert_eq!(covered, vec![true, false, false]);
+        let pieces = &cut[0];
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        let (room, ring) = (&pieces[0], &pieces[1]);
+        assert_eq!(room.0, Some(0));
+        assert!((piece_area(&room.1) - 120.0 * 120.0).abs() < 1e-6);
+        assert_eq!((ring.0, ring.1.len()), (None, 2), "the area less the room: an outer loop and a hole");
+        assert!((piece_area(&ring.1) - (480.0 * 480.0 - 120.0 * 120.0)).abs() < 1e-6, "a grazed room takes nothing of it");
+        let m = piece_panel(&ring.1, 96.0).unwrap();
+        let tri_area: f64 = m
+            .faces
+            .iter()
+            .map(|f| {
+                let p = |i: usize| m.vertices[f.v[i] as usize];
+                let (a, b, c) = (p(0), p(1), p(2));
+                ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs() / 2.0
+            })
+            .sum();
+        assert!((tri_area - piece_area(&ring.1)).abs() < 1e-6, "the mesh covers the ring only: {tri_area}");
+        // A grid line across the middle stops at the room.
+        let runs = clip_line_loops(&ring.1, Vec2::new(-10.0, 180.0), Vec2::new(1.0, 0.0));
+        let xs: Vec<(f64, f64)> = runs.iter().map(|(a, b)| (a.x.round(), b.x.round())).collect();
+        assert_eq!(xs, vec![(0.0, 120.0), (240.0, 480.0)]);
+        // What of the room past the area isn't under it: nothing (it's all outside); the inside
+        // room's rest: nothing.
+        assert!(uncovered(&sp, &spaces[0], 12.0).is_empty());
+        assert_eq!(uncovered(&sp, &spaces[1], 12.0).len(), 1);
     }
 }
