@@ -25,7 +25,7 @@ const MAX_CELLS: i64 = 4_096;
 const ALONG_DEG: f64 = 30.0;
 
 /// The floors' and roof's framing members, bucketed in plan.
-pub(super) struct Over {
+pub(in crate::cmd::tradeatoms) struct Over {
     members: Vec<Member>,
     cells: HashMap<(i64, i64), Vec<usize>>,
     cell: f64,
@@ -33,7 +33,7 @@ pub(super) struct Over {
 
 impl Over {
     /// The members (sheet units; `upf` sheet units per foot); members not finite are left out.
-    pub(super) fn new(members: Vec<Member>, upf: f64) -> Over {
+    pub(in crate::cmd::tradeatoms) fn new(members: Vec<Member>, upf: f64) -> Over {
         let cell = (CELL_FT * upf).max(1e-6);
         let mut o = Over { members: Vec::new(), cells: HashMap::new(), cell };
         for m in members.into_iter().take(MAX_OVER) {
@@ -84,7 +84,7 @@ impl Over {
     }
 
     /// The members whose body meets block `b` in plan (shrunk by `eps`) and in height.
-    pub(super) fn hit(&self, b: &Block, eps: f64) -> Vec<&Member> {
+    pub(in crate::cmd::tradeatoms) fn hit(&self, b: &Block, eps: f64) -> Vec<&Member> {
         let r = b.t / 2.0;
         let lo = Vec2::new(b.a.x.min(b.b.x) - r, b.a.y.min(b.b.y) - r);
         let hi = Vec2::new(b.a.x.max(b.b.x) + r, b.a.y.max(b.b.y) + r);
