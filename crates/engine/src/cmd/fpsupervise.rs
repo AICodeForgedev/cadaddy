@@ -1004,6 +1004,8 @@ pub(crate) fn supervise(sp: &mut BuildingSpec, inputs: &[FaInput], drawn: &[(Str
             let at = [v.max[0] + hw * (1.0 + 2.5 * n as f64), cy];
             let mut p = BTreeMap::new();
             p.insert("SUPERVISES_VALVE".to_string(), v.tag.clone());
+            // On its valve, not on a wall.
+            p.insert("MOUNTED_ON".to_string(), v.tag.clone());
             p.insert("VALVE".to_string(), v.title.clone());
             p.insert("SWITCH".to_string(), if t { "tamper" } else { "flow" }.to_string());
             let drawn_text = said.starts_with("drawn");
@@ -1060,6 +1062,7 @@ pub(crate) fn supervise(sp: &mut BuildingSpec, inputs: &[FaInput], drawn: &[(Str
             let at = [cx, v.max[1] + hw * 2.0];
             let mut p = BTreeMap::new();
             p.insert("SUPERVISES_VALVE".to_string(), v.tag.clone());
+            p.insert("MOUNTED_ON".to_string(), v.tag.clone());
             p.insert("FOR".to_string(), unmonitored.join(", "));
             p.insert("MODULE_KIND".to_string(), if unmonitored.len() > 1 { "dual monitor" } else { "monitor" }.to_string());
             p.insert("STATUS".to_string(), "inferred".to_string());
@@ -1280,6 +1283,7 @@ mod tests {
             let pos = e.sources.get("position").cloned().unwrap_or_default();
             let valve = e.properties.get("SUPERVISES_VALVE").cloned().unwrap_or_default();
             assert!(pos.starts_with(&format!("beside {valve} ")), "{pos}");
+            assert_eq!(e.properties.get("MOUNTED_ON"), Some(&valve), "on its valve, not a wall");
         }
         let unplaced_valves =
             sp.mep.equipment.iter().filter(|e| e.kind == VALVE_KIND && !e.sources.get("position").is_some_and(|p| p.starts_with("at its callout")));
