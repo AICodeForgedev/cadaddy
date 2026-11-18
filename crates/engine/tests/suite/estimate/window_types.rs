@@ -1,0 +1,142 @@
+//! Q6711: window types read the way sets print them. A window schedule whose title sits over a
+//! two-line header, with a row shared by two types (`1 & 2`), a SILL HEIGHT column and a comment
+//! wrapping onto a line of its own; and window types drawn as elevations (a graphical schedule,
+//! storefront elevations): each mark's overall width and height read off its dimensions, its sill
+//! at the floor when it stands on a level mark. Before, the schedule was read as a door schedule
+//! cut after its first row, and the elevations gave nothing (every window took 5'-0").
+
+use cadaddy_engine::Session;
+use serde_json::{Value, json};
+
+fn text(s: &mut Session, at: [f64; 2], t: &str, h: f64) {
+    s.execute("text", &json!({"at": at, "text": t, "height": h})).unwrap();
+}
+
+fn turned(s: &mut Session, at: [f64; 2], t: &str, h: f64) {
+    s.execute("text", &json!({"at": at, "text": t, "height": h, "rotation": 90})).unwrap();
+}
+
+fn line(s: &mut Session, a: [f64; 2], b: [f64; 2]) {
+    s.execute("line", &json!({"points": [a, b]})).unwrap();
+}
+
+fn rect(s: &mut Session, a: [f64; 2], b: [f64; 2]) {
+    s.execute("pline", &json!({"vertices": [a, [b[0], a[1]], b, [a[0], b[1]]], "closed": true})).unwrap();
+}
+
+fn window_rows(r: &Value) -> Vec<Value> {
+    r["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["kind"] == "window")
+        .flat_map(|x| x["rows"].as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
+fn row<'a>(rows: &'a [Value], mark: &str) -> &'a Value {
+    rows.iter().find(|r| r["mark"] == mark).unwrap_or_else(|| panic!("{mark}: {rows:#?}"))
+}
+
+#[test]
+fn a_window_schedule_under_a_two_line_header_with_wrapped_rows_is_read_whole() {
+    let mut s = Session::new();
+    let h = 6.0;
+    // The title seven lines over the header (a two-line header and a gap under the title).
+    text(&mut s, [760.0, 343.0], "WINDOW SCHEDULE", 8.0);
+    text(&mut s, [700.0, 311.0], "WINDOW", h);
+    for (x, t) in [(700.0, "MARK"), (760.0, "WIDTH"), (820.0, "HEIGHT"), (880.0, "SILL HEIGHT"), (960.0, "COMMENTS")] {
+        text(&mut s, [x, 300.0], t, h);
+    }
+    // A row shared by two types, its comment wrapping onto a second line just under it.
+    for (x, t) in [(700.0, "1 & 2"), (760.0, "4'-0\""), (820.0, "3'-8\""), (880.0, "2'-8\""), (960.0, "PROVIDE A SERVICE WINDOW")] {
+        text(&mut s, [x, 276.0], t, h);
+    }
+    text(&mut s, [960.0, 271.2], "WITH A SELF CLOSER", h);
+    for (x, t) in [(700.0, "3"), (760.0, "8'-0\""), (820.0, "2'-0\""), (880.0, "5'-0\""), (960.0, "FIXED")] {
+        text(&mut s, [x, 252.0], t, h);
+    }
+    for (x, t) in [(700.0, "4"), (760.0, "16'-0\""), (820.0, "4'-0\""), (880.0, "8'-0\"")] {
+        text(&mut s, [x, 228.0], t, h);
+    }
+    let r = s.execute("schedules.read", &json!({})).unwrap();
+    let rows = window_rows(&r);
+    let got: Vec<(String, f64, f64, f64)> = rows
+        .iter()
+        .map(|r| {
+            let f = |k: &str| r[k].as_f64().unwrap_or(-1.0);
+            (r["mark"].as_str().unwrap_or("").to_string(), f("width_in"), f("height_in"), (f("sill_ft") * 12.0).round())
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [("1".into(), 48.0, 44.0, 32.0), ("2".into(), 48.0, 44.0, 32.0), ("3".into(), 96.0, 24.0, 60.0), ("4".into(), 192.0, 48.0, 96.0)],
+        "{r:#}"
+    );
+    assert!(r["schedules"].as_array().unwrap().iter().all(|x| x["kind"] != "door"), "no door schedule: {r:#}");
+}
+
+/// A type drawn as an elevation: its outline (`x0`,`y0` – `x1`,`y1`), its overall width
+/// dimensioned above it and its height beside it (figures on their dimension lines, ticks at
+/// the ends).
+fn elevation(s: &mut Session, x0: f64, y0: f64, x1: f64, y1: f64, width: &str, height: &str) {
+    rect(s, [x0, y0], [x1, y1]);
+    let (dy, dx) = (y1 + 26.0, x0 - 25.0);
+    line(s, [x0, dy], [x1, dy]);
+    for x in [x0, x1] {
+        line(s, [x, y1 + 4.0], [x, dy + 4.0]);
+    }
+    text(s, [x0 + 0.3 * (x1 - x0), dy + 2.0], width, 4.0);
+    line(s, [dx, y0], [dx, y1]);
+    for y in [y0, y1] {
+        line(s, [x0 - 4.0, y], [dx - 4.0, y]);
+    }
+    turned(s, [dx - 4.0, y0 + 0.3 * (y1 - y0)], height, 4.0);
+}
+
+#[test]
+fn window_types_drawn_as_elevations_give_their_marks_sizes() {
+    let mut s = Session::new();
+    // W-1: a 10' x 12' storefront standing on the floor's level mark; W-2: 4' x 6' up the wall.
+    elevation(&mut s, 0.0, 0.0, 120.0, 144.0, "10'-0\" R.O.", "12'-0\" R.O.");
+    text(&mut s, [130.0, -2.0], "LEVEL 1", 4.0);
+    text(&mut s, [40.0, -20.0], "W-1", 6.0);
+    text(&mut s, [36.0, -30.0], "STOREFRONT", 4.0);
+    text(&mut s, [50.0, 70.0], "GL-1", 4.0);
+    elevation(&mut s, 300.0, 36.0, 348.0, 108.0, "4'-0\"", "6'-0\"");
+    text(&mut s, [312.0, 16.0], "W-2", 6.0);
+    // A note's figure on no dimension line, and a dimension at another scale, are no sizes.
+    text(&mut s, [500.0, 300.0], "12'-0\" CLG", 4.0);
+    line(&mut s, [500.0, 200.0], [520.0, 200.0]);
+    text(&mut s, [505.0, 202.0], "9'-0\"", 4.0);
+    let r = s.execute("schedules.read", &json!({"elevations": true})).unwrap();
+    let rows = window_rows(&r);
+    assert_eq!(rows.len(), 2, "{r:#}");
+    let w1 = row(&rows, "W-1");
+    assert_eq!((w1["width_in"].clone(), w1["height_in"].clone(), w1["sill_ft"].clone()), (json!(120.0), json!(144.0), json!(0.0)), "{w1}");
+    assert_eq!(w1["frame"], json!("STOREFRONT"), "{w1}");
+    let w2 = row(&rows, "W-2");
+    assert_eq!((w2["width_in"].clone(), w2["height_in"].clone()), (json!(48.0), json!(72.0)), "{w2}");
+    assert!(w2.get("sill_ft").is_none(), "no floor mark under W-2: {w2}");
+    // Not asked: the elevations are not read.
+    let r = s.execute("schedules.read", &json!({})).unwrap();
+    assert!(window_rows(&r).is_empty(), "{r:#}");
+}
+
+#[test]
+fn a_storefront_elevation_sheet_types_by_its_tags_not_its_callouts() {
+    let mut s = Session::new();
+    // A storefront elevation tagged 01 in a circle; a detail callout bubble (its number over a
+    // sheet number) inside the same elevation is no type.
+    elevation(&mut s, 0.0, 0.0, 180.0, 124.0, "15'-0\"", "10'-4\"");
+    s.execute("circle", &json!({"center": [60.0, 62.0], "radius": 7.0})).unwrap();
+    text(&mut s, [55.0, 60.0], "01", 4.0);
+    s.execute("circle", &json!({"center": [140.0, 40.0], "radius": 9.0})).unwrap();
+    text(&mut s, [138.0, 42.0], "3", 4.0);
+    text(&mut s, [132.0, 34.0], "A501", 4.0);
+    let r = s.execute("schedules.read", &json!({"elevations": true, "title": "STOREFRONT ELEVATIONS"})).unwrap();
+    let rows = window_rows(&r);
+    assert_eq!(rows.iter().map(|r| r["mark"].as_str().unwrap_or("")).collect::<Vec<_>>(), ["01"], "{r:#}");
+    let t = row(&rows, "01");
+    assert_eq!((t["width_in"].clone(), t["height_in"].clone(), t["frame"].clone()), (json!(180.0), json!(124.0), json!("STOREFRONT")), "{t}");
+}

@@ -7560,6 +7560,34 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             reader_errors.push(format!("schedules.read: {e}"));
         }
     }
+    // The window types on the sheets the drawing doesn't hold (Q6711): a window schedule sheet,
+    // a graphical schedule or storefront elevations are no plans, so the job never loaded them
+    // and every window took the default 5'-0" height. Each is read again off its file; its window
+    // rows go after the plans' own (a mark a plan sheet's schedule types keeps that row).
+    let typed = window_types_off_sheets(job);
+    if !typed.is_empty() {
+        let rows: usize = typed.iter().map(|t| t.get("rows").and_then(Value::as_array).map_or(0, Vec::len)).sum();
+        let list: Vec<String> = typed
+            .iter()
+            .map(|t| {
+                format!(
+                    "{} ({}, {} rows)",
+                    t.get("title").and_then(Value::as_str).unwrap_or(""),
+                    t.get("from").and_then(Value::as_str).unwrap_or(""),
+                    t.get("rows").and_then(Value::as_array).map_or(0, Vec::len)
+                )
+            })
+            .collect();
+        progress_line(&format!("  window types read off sheets the drawing doesn't hold: {rows} rows: {}", list.join("; ")));
+        if !results.get("schedules").is_some_and(Value::is_object) {
+            results["schedules"] = json!({"schedules": [], "tags": []});
+        }
+        if let Some(a) = results.get_mut("schedules").and_then(|v| v.get_mut("schedules")).and_then(Value::as_array_mut) {
+            a.extend(typed);
+        } else {
+            results["schedules"]["schedules"] = Value::Array(typed);
+        }
+    }
 
     // ── Tertiary: existing readers (may be stubs but call them for completeness) ──
     for (cmd, key) in [("mep.read_devices", "mep_devices"), ("conduit.read", "conduit"), ("gear.read", "gear")] {
@@ -24658,6 +24686,78 @@ pub(crate) fn fixture_and_pole_schedules(
         }
     }
     (types, no_subs, poles)
+}
+
+/// Sheets read again for the set's window types, at most.
+const MAX_WINDOW_TYPE_SHEETS: usize = 6;
+
+/// The window types printed on the set's sheets the job's drawing doesn't hold (Q6711): its
+/// sheets titled for windows, storefront or glazing (`openings.type_sheet_words`: a window
+/// schedule, a graphical schedule, storefront elevations) first, then its other architectural
+/// schedule sheets, each read again off its file: the window rows of its tables
+/// ([`super::schedules::sheet_schedules`]), then the types it draws as elevations
+/// ([`super::windowtypes::elevation_types`]) whose marks no table gave. Each sheet's rows as a
+/// `schedules.read` schedule (`kind`, `title`, `from`, `rows`).
+fn window_types_off_sheets(job: &GuidedJob) -> Vec<Value> {
+    let loaded: BTreeSet<String> = job_sheet_refs(job).iter().map(|r| r.number.split('/').next().unwrap_or("").trim().to_ascii_uppercase()).collect();
+    let rank = |number: &str, discipline: &str, kind: &str, title: &str| window_type_sheet_rank(&loaded, number, discipline, kind, title);
+    let pages = sheet_pages_ranked(job, &rank, false, MAX_WINDOW_TYPE_SHEETS, &BTreeSet::new());
+    let title_of = |number: &str| -> String {
+        job.sheets
+            .as_ref()
+            .and_then(|v| v.get("sheets"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.iter().find(|c| c.get("number").and_then(Value::as_str).is_some_and(|n| n.trim() == number.trim())))
+            .and_then(|c| c.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let titled: Vec<(String, String, &cadaddy_doc::Drawing)> = pages.iter().map(|(n, d)| (n.clone(), title_of(n), d)).collect();
+    window_types_on(&titled)
+}
+
+/// Whether a sheet of the set may print its window types, and how soon to read it (lower
+/// first): one the job's drawing doesn't hold (`loaded`) and that is no plan, titled for windows,
+/// storefront or glazing (`openings.type_sheet_words`) first, else an architectural schedule
+/// sheet (`discipline`, `kind` lower case, as the classify stage files them).
+fn window_type_sheet_rank(loaded: &BTreeSet<String>, number: &str, discipline: &str, kind: &str, title: &str) -> Option<u8> {
+    if loaded.contains(&number.trim().to_ascii_uppercase()) || kind.contains("plan") {
+        return None;
+    }
+    let u = title.to_ascii_uppercase();
+    if cadaddy_mepfix::wordrules::words("openings.type_sheet_words").iter().any(|w| u.contains(&w.to_ascii_uppercase())) {
+        Some(0)
+    } else if kind == "schedule" && discipline.eq_ignore_ascii_case("a") {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// The window types on sheets read again off their files (`pages`: number, title, drawing), as
+/// `schedules.read` schedules: each sheet's window tables, then the types it draws as
+/// elevations whose marks no table (of this or an earlier sheet) gave.
+fn window_types_on(pages: &[(String, String, &cadaddy_doc::Drawing)]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut marks: BTreeSet<String> = BTreeSet::new();
+    for (number, title, d) in pages {
+        for (kind, table_title, from, rows) in super::schedules::sheet_schedules(d) {
+            if kind != cadaddy_walk3d::FamilyKind::Window {
+                continue;
+            }
+            let rows: Vec<cadaddy_walk3d::ScheduleRow> = rows.into_iter().filter(|r| marks.insert(r.mark.trim().to_ascii_uppercase())).collect();
+            if !rows.is_empty() {
+                out.push(json!({"kind": "window", "title": format!("{number}: {table_title}"), "from": from, "rows": rows}));
+            }
+        }
+        let drawn: Vec<cadaddy_walk3d::ScheduleRow> =
+            super::windowtypes::elevation_types(d, title).into_iter().filter(|r| marks.insert(r.mark.trim().to_ascii_uppercase())).collect();
+        if !drawn.is_empty() {
+            out.push(json!({"kind": "window", "title": format!("{number}: window types drawn as elevations"), "from": "elevations", "rows": drawn}));
+        }
+    }
+    out
 }
 
 /// Luminaire schedules read from one sheet, at most.
@@ -47903,6 +48003,54 @@ mod tests {
         let got: Vec<(&str, f64)> = typical_mounting_heights(&[("E-1".into(), d)]).iter().map(|t| (t.kind, t.inches)).collect();
         // The next note's thermostat and what follows it are not this note's.
         assert_eq!(got, vec![("panel", 75.75), ("switch", 45.75), ("receptacle", 18.0)]);
+    }
+
+    /// Q6711: a window schedule sheet the job's drawing doesn't hold (it is no plan) is read
+    /// again, before the set's other architectural schedule sheets, and its window table's rows
+    /// come back as a schedule the build types the windows from; a plan, a loaded sheet or
+    /// another trade's schedule sheet is not read for window types.
+    #[test]
+    fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
+        let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
+        assert_eq!(window_type_sheet_rank(&loaded, "QA-601", "a", "schedule", "WINDOW SCHEDULE"), Some(0));
+        assert_eq!(window_type_sheet_rank(&loaded, "QA-602", "a", "elevation", "STOREFRONT ELEVATIONS"), Some(0));
+        assert_eq!(window_type_sheet_rank(&loaded, "QA-603", "a", "schedule", "SCHEDULES"), Some(1));
+        assert_eq!(window_type_sheet_rank(&loaded, "QA-101", "a", "schedule", "WINDOW SCHEDULE"), None);
+        assert_eq!(window_type_sheet_rank(&loaded, "QA-102", "a", "plan", "WINDOW PLAN"), None);
+        assert_eq!(window_type_sheet_rank(&loaded, "QM-601", "m", "schedule", "SCHEDULES"), None);
+        let mut d = cadaddy_doc::Drawing::default();
+        let mut put = |v: &str, x: f64, y: f64| {
+            let t = cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(x, y, 0.0),
+                align_pt: None,
+                height: 0.1,
+                value: v.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(t)).ok();
+        };
+        put("WINDOW SCHEDULE", 21.5, 19.0);
+        for (v, x) in [("MARK", 21.0), ("WIDTH", 22.0), ("HEIGHT", 23.0), ("SILL", 24.0)] {
+            put(v, x, 18.3);
+        }
+        for (i, row) in
+            [["W1", "4'-0\"", "5'-0\"", "3'-0\""], ["W2", "6'-0\"", "3'-0\"", "4'-0\""], ["W3", "12'-0\"", "10'-0\"", "0'-0\""]].iter().enumerate()
+        {
+            for (v, x) in row.iter().zip([21.0, 22.0, 23.0, 24.0]) {
+                put(v, x, 18.0 - 0.3 * i as f64);
+            }
+        }
+        let typed = window_types_on(&[("QA-601".into(), "WINDOW SCHEDULE".into(), &d)]);
+        assert_eq!(typed.len(), 1, "{typed:#?}");
+        let sc = super::super::schedules::read_back(&json!({"schedules": typed, "tags": []})).unwrap_or_default();
+        let got: Vec<(&str, Option<f64>, Option<f64>)> = sc.rows.iter().map(|r| (r.mark.as_str(), r.width_in, r.height_in)).collect();
+        assert_eq!(got, [("W1", Some(48.0), Some(60.0)), ("W2", Some(72.0), Some(36.0)), ("W3", Some(144.0), Some(120.0))]);
+        assert!(sc.rows.iter().all(|r| r.kind == cadaddy_walk3d::FamilyKind::Window));
     }
 
     /// A detector's subscript `R` the import hung on no symbol (a lone letter among the sheet's
