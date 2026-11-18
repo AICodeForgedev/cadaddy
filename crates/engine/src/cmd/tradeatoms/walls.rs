@@ -290,7 +290,7 @@ struct Rough {
 /// door's from the floor; the wall's own openings that hold no door or window as they are built.
 /// A wall opening that holds a unit is the unit's: the rest of it is framed as wall. Openings
 /// nearer than `join` (no room for their jamb studs between them) are one.
-fn rough_openings(w: &Wall, units: &[AtWall], allow: &dyn Fn(&AtWall) -> (f64, f64, Option<String>), join: f64) -> Vec<Rough> {
+fn rough_openings(w: &Wall, units: &[AtWall], allow: &dyn Fn(&AtWall) -> (f64, f64, Option<String>), join: f64, bounds: (f64, f64)) -> Vec<Rough> {
     let tol = (w.t * 0.05).max(1e-4);
     // A unit beside the wall frames only an opening the wall is built with.
     let units: Vec<&AtWall> = units.iter().filter(|x| x.hosted || w.holes.iter().any(|h| x.h.overlap(h.s0, h.s1, h.z0, h.z1) > 0.0)).collect();
@@ -301,8 +301,8 @@ fn rough_openings(w: &Wall, units: &[AtWall], allow: &dyn Fn(&AtWall) -> (f64, f
             let (u, (aw, ah, basis)) = (&x.h, allow(x));
             Rough {
                 h: Hole {
-                    s0: (u.s0 - aw / 2.0).max(w.s0),
-                    s1: (u.s1 + aw / 2.0).min(w.s1),
+                    s0: (u.s0 - aw / 2.0).max(bounds.0),
+                    s1: (u.s1 + aw / 2.0).min(bounds.1),
                     z0: if u.z0 <= w.zf + 2.0 * tol { w.zf } else { u.z0 },
                     z1: (u.z1 + ah).min(w.zt),
                 },
@@ -572,6 +572,147 @@ fn joins(walls: &[Wall]) -> Vec<[EndJoin; 2]> {
     out
 }
 
+/// Where another wall meets a wall's face (a tee, or a crossing the wall reader parted into
+/// pieces), as the met wall's stud layout sees it: along it (`s`), the meeting wall's thickness.
+#[derive(Clone, Copy, Debug)]
+struct Meet {
+    s: f64,
+    width: f64,
+}
+
+/// How a wall's studs are laid (Q6792): the line it stands on (the walls on one line share one
+/// stud module from the line's start), whether another piece of its line runs on past each end,
+/// the walls meeting its face, what meets its ends, and the kind of wall it is for the packs.
+pub(super) struct StudPlan<'a> {
+    /// Where the wall's start stands along its line, the line's length, whether the wall runs
+    /// against the line's direction; its line (0: the wall alone).
+    line_start: f64,
+    line_len: f64,
+    reversed: bool,
+    group: usize,
+    runs_on: [bool; 2],
+    meets: Vec<Meet>,
+    /// What meets its ends (its faces' bead and tape go by it), and as its studs go by it (an end
+    /// against another wall's face is a tee there, never a corner).
+    jn: [EndJoin; 2],
+    stud_jn: [EndJoin; 2],
+    corner_mine: [bool; 2],
+    kind: wallpacks::WallKind<'a>,
+}
+
+impl<'a> StudPlan<'a> {
+    /// A wall on its own: its own line, nothing meeting its face.
+    fn alone(w: &'a Wall, jn: [EndJoin; 2], corner_mine: [bool; 2]) -> StudPlan<'a> {
+        StudPlan {
+            line_start: 0.0,
+            line_len: w.len(),
+            reversed: false,
+            group: 0,
+            runs_on: [false; 2],
+            meets: Vec::new(),
+            jn,
+            stud_jn: jn,
+            corner_mine,
+            kind: wallpacks::WallKind { level: &w.level, storey: 1, storeys: &[], words: String::new() },
+        }
+    }
+    /// A point `s` along the wall as a place along its line.
+    fn line_p(&self, w: &Wall, s: f64) -> f64 {
+        if self.reversed { self.line_start - (s - w.s0) } else { self.line_start + (s - w.s0) }
+    }
+    /// A place along its line as a point along the wall.
+    fn line_s(&self, w: &Wall, p: f64) -> f64 {
+        if self.reversed { w.s0 + (self.line_start - p) } else { w.s0 + (p - self.line_start) }
+    }
+}
+
+/// Most cells one wall is put in when the walls meeting it are looked for (hostile models).
+const MAX_MEET_CELLS: i64 = 4_000;
+
+/// The walls meeting each wall's face (walls of one level): another wall's end at its face or in
+/// it, away from its line's ends (an end there is a corner), on the piece of its line holding it
+/// most inside. `lines`: the walls' lines ([`cladding::runs`]); `edge` the least way from a
+/// line's end a meeting is a tee (sheet units, past the two walls' half thicknesses).
+/// Each meeting comes with the meeting wall's end (its wall index and which end): a tee, not a
+/// corner, for that wall.
+fn meets(walls: &[Wall], idx: &[usize], lines: &[cladding::Run], edge: f64) -> Vec<(usize, Meet, (usize, usize))> {
+    let get = |i: usize| idx.get(i).and_then(|x| walls.get(*x));
+    let cell = idx.iter().filter_map(|i| walls.get(*i)).map(|w| w.t).fold(0.0f64, f64::max).max(1.0) * 4.0;
+    let key = |p: Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for i in 0..idx.len() {
+        let Some(w) = get(i) else { continue };
+        let [a, b] = w.ends();
+        let (k0, k1) = (key(Vec2::new(a.x.min(b.x), a.y.min(b.y))), key(Vec2::new(a.x.max(b.x), a.y.max(b.y))));
+        if (k1.0 - k0.0 + 1).saturating_mul(k1.1 - k0.1 + 1) > MAX_MEET_CELLS {
+            continue;
+        }
+        for x in k0.0 - 1..=k1.0 + 1 {
+            for y in k0.1 - 1..=k1.1 + 1 {
+                grid.entry((x, y)).or_default().push(i);
+            }
+        }
+    }
+    let line_len = |gi: usize, w: &Wall| lines.get(gi).filter(|l| l.group != 0).map_or(w.len(), |l| l.len);
+    let line_p = |gi: usize, w: &Wall, s: f64| match lines.get(gi).filter(|l| l.group != 0) {
+        Some(l) if l.reversed => l.start - (s - w.s0),
+        Some(l) => l.start + (s - w.s0),
+        None => s - w.s0,
+    };
+    let mut out = Vec::new();
+    for bi in 0..idx.len() {
+        let Some(b) = get(bi) else { continue };
+        for (end, p) in b.ends().into_iter().enumerate() {
+            // The piece holding the meeting most inside: (wall index, along it, margin).
+            let mut best: Option<(usize, f64, f64)> = None;
+            for &ai in grid.get(&key(p)).into_iter().flatten() {
+                let Some(a) = get(ai).filter(|_| ai != bi) else { continue };
+                if (a.u.x * b.u.y - a.u.y * b.u.x).abs() <= 0.26 {
+                    continue;
+                }
+                if (p - a.o).dot(a.n).abs() > (a.t + b.t) / 2.0 {
+                    continue;
+                }
+                let s = (p - a.o).dot(a.u);
+                if s < a.s0 || s > a.s1 {
+                    continue;
+                }
+                let Some(&gi) = idx.get(ai) else { continue };
+                let lp = line_p(gi, a, s);
+                let reach = edge + (a.t + b.t) / 2.0;
+                if lp < reach || lp > line_len(gi, a) - reach {
+                    continue;
+                }
+                let margin = (s - a.s0).min(a.s1 - s);
+                if best.is_none_or(|x| margin > x.2 + 1e-9) {
+                    best = Some((gi, s, margin));
+                }
+            }
+            if let Some((gi, s, _)) = best {
+                out.push((gi, Meet { s, width: b.t }, (idx.get(bi).copied().unwrap_or(usize::MAX), end)));
+            }
+        }
+    }
+    out
+}
+
+/// The words of a wall type the packs are matched by: its mark, legend description and notes, and
+/// `EXTERIOR` for an exterior type.
+fn type_words(wt: &cadaddy_walk3d::WallType) -> String {
+    let mut t = vec![wt.name.clone()];
+    if let Some(a) = wt.assembly.as_ref() {
+        t.push(a.tag.clone());
+        t.push(a.description.clone());
+        t.extend(a.notes.iter().take(16).cloned());
+        if a.external {
+            t.push("EXTERIOR".into());
+        }
+    }
+    let up = t.join(" ").chars().take(2_000).collect::<String>().to_ascii_uppercase();
+    let words: Vec<&str> = up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    format!(" {} ", words.join(" "))
+}
+
 /// Lay out every built wall's pieces.
 pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, want: &dyn Fn(&str) -> bool) {
     let k = ctx.upf / 12.0;
@@ -614,6 +755,33 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         })
         .collect();
     let runs = cladding::runs(&walls, &clad);
+    // The stud layout's lines (Q6792): the walls on one line (the pieces a crossing wall parts a
+    // wall into) share one stud module from the line's start; the walls meeting each one's face
+    // take an intersection pack in it; the storeys, lowest first, for the packs' storey bands.
+    let lines = cladding::runs(&walls, &vec![true; walls.len()]);
+    let storeys = wallpacks::storeys(&walls.iter().map(|w| (w.level.clone(), w.zf)).collect::<Vec<_>>());
+    let mut wall_meets: Vec<Vec<Meet>> = vec![Vec::new(); walls.len()];
+    let mut tee_ends: Vec<[bool; 2]> = vec![[false; 2]; walls.len()];
+    for idx in by_level.values() {
+        for (i, m, (b, end)) in meets(&walls, idx, &lines, 1.5 * k) {
+            if let Some(v) = wall_meets.get_mut(i).filter(|v| v.len() < MAX_PER_WALL) {
+                v.push(m);
+            }
+            if let Some(slot) = tee_ends.get_mut(b).and_then(|t| t.get_mut(end)) {
+                *slot = true;
+            }
+        }
+    }
+    // Each line's walls: where each stands along it, for the ends another piece runs on past.
+    let mut on_line: HashMap<usize, Vec<(usize, f64, f64)>> = HashMap::new();
+    for (i, (w, l)) in walls.iter().zip(&lines).enumerate() {
+        if l.group != 0 {
+            let (a, b) = (l.start, if l.reversed { l.start - w.len() } else { l.start + w.len() });
+            on_line.entry(l.group).or_default().push((i, a.min(b), a.max(b)));
+        }
+    }
+    // The studs each line's walls stood, along the line, by framing layer: one stud a place.
+    let mut laid: HashMap<(usize, i64), Vec<(f64, f64, f64)>> = HashMap::new();
     // The stud packs under the girders bearing on the walls (Q6754).
     let packs = if want("framing") || want("insulation") { super::bearings::packs(d, sp, r, ctx.upf, &walls, batch) } else { Vec::new() };
     // The floors' and roof's framing over the walls (Q6768): each wall's framing stops under it
@@ -653,7 +821,46 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         let top = heads::framing_top(w, heads::to_structure(asm), &over, &head_rule, k);
         tops.count(w, top.as_ref(), &over, k);
         let first = batch.pieces.len();
-        match lay_wall(w, top.as_ref(), wt, asm, r, ctx, k, batch, want, jn, [corner_mine(0), corner_mine(1)], ground, run, pk) {
+        let line = lines.get(i).copied().unwrap_or_default();
+        // An end standing against another wall's face is a tee there, not a corner (the met
+        // wall's pieces may end there too).
+        let mut stud_jn = jn;
+        for (end, j) in stud_jn.iter_mut().enumerate() {
+            if tee_ends.get(i).and_then(|t| t.get(end)).copied().unwrap_or(false) {
+                j.corner = false;
+                j.bent = false;
+                j.tee = true;
+            }
+        }
+        let mut plan = StudPlan::alone(w, jn, [corner_mine(0), corner_mine(1)]);
+        plan.stud_jn = stud_jn;
+        if line.group != 0 {
+            plan.line_start = line.start;
+            plan.line_len = line.len;
+            plan.reversed = line.reversed;
+            plan.group = line.group;
+            let f = 1.5 * k;
+            for (end, s) in [w.s0, w.s1].into_iter().enumerate() {
+                // Another piece of the line reaches this end (overlapping or butting it) and runs
+                // on past it, the way off the wall.
+                let p = plan.line_p(w, s);
+                let out_dir = (plan.line_p(w, s + if end == 0 { -1.0 } else { 1.0 }) - p).signum();
+                let on = on_line.get(&line.group).is_some_and(|v| {
+                    v.iter().any(|(j, a, b)| *j != i && if out_dir < 0.0 { *a < p - f && *b >= p - f } else { *b > p + f && *a <= p + f })
+                });
+                if let Some(slot) = plan.runs_on.get_mut(end) {
+                    *slot = on;
+                }
+            }
+        }
+        plan.meets = wall_meets.get(i).cloned().unwrap_or_default();
+        plan.kind = wallpacks::WallKind {
+            level: &w.level,
+            storey: storeys.iter().position(|l| l.eq_ignore_ascii_case(&w.level)).map_or(1, |p| p + 1),
+            storeys: &storeys,
+            words: type_words(wt),
+        };
+        match lay_wall_planned(w, top.as_ref(), wt, asm, r, ctx, k, batch, want, &plan, ground, run, pk, &mut laid) {
             Facing::Turned => turned += 1,
             Facing::RoomsBothSides => both += 1,
             Facing::AsDrawn => {}
@@ -834,6 +1041,8 @@ impl Tops {
     }
 }
 
+/// [`lay_wall_planned`] of a wall on its own line, nothing meeting its face.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn lay_wall(
     w: &Wall,
@@ -851,6 +1060,28 @@ fn lay_wall(
     run: cladding::Run,
     packs: &[super::bearings::Pack],
 ) -> Facing {
+    let plan = StudPlan::alone(w, jn, corner_mine);
+    lay_wall_planned(w, top, wt, asm, r, ctx, k, batch, want, &plan, ground, run, packs, &mut HashMap::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lay_wall_planned(
+    w: &Wall,
+    top: Option<&heads::Top>,
+    wt: &cadaddy_walk3d::WallType,
+    asm: &Assembly,
+    r: &Rules,
+    ctx: &Ctx,
+    k: f64,
+    batch: &mut Batch,
+    want: &dyn Fn(&str) -> bool,
+    plan: &StudPlan,
+    ground: bool,
+    run: cladding::Run,
+    packs: &[super::bearings::Pack],
+    laid: &mut HashMap<(usize, i64), Vec<(f64, f64, f64)>>,
+) -> Facing {
+    let (jn, corner_mine) = (plan.jn, plan.corner_mine);
     // An exterior wall's side 1 is its outside: one drawn the other way round (side 1 towards a
     // room, side 2 towards none) is laid out turned, its exterior layers away from the rooms.
     let faces_room = |sign: f64| {
@@ -893,7 +1124,9 @@ fn lay_wall(
         if !want("framing") && !want("insulation") {
             break;
         }
-        let (s, f, ph) = frame(wf, wt, asm, pl, r, ctx, k, upf, batch, &base, &src, want("framing"), packs);
+        let mut alone = Vec::new();
+        let on_line = if plan.group == 0 { &mut alone } else { laid.entry((plan.group, (pl.off / k * 8.0).round() as i64)).or_default() };
+        let (s, f, ph) = frame(wf, wt, asm, pl, r, ctx, k, upf, batch, &base, &src, want("framing"), packs, plan, on_line);
         if studs.is_empty() {
             studs = s;
             flange = f;
@@ -1142,6 +1375,8 @@ fn frame(
     src: &Source,
     emit: bool,
     packs: &[super::bearings::Pack],
+    plan: &StudPlan,
+    laid: &mut Vec<(f64, f64, f64)>,
 ) -> (Vec<(f64, usize)>, f64, (f64, f64)) {
     let material = pl.layer.material.clone();
     let wood = is_wood(r, &material);
@@ -1162,10 +1397,13 @@ fn frame(
     // not the gap the wall was built with; each one's header and jamb studs as the documents give
     // them for its wall and rooms (Q6741).
     let stud = named.clone().unwrap_or_else(|| lumber(depth_in));
-    let ros = rough_openings_of(w, &ctx.units, r, k, f, wood, &stud);
+    // A rough opening at the wall's end runs on into the next piece of its line (Q6792).
+    let line_ends = (plan.line_s(w, 0.0), plan.line_s(w, plan.line_len));
+    let line_bounds = (line_ends.0.min(line_ends.1).min(w.s0), line_ends.0.max(line_ends.1).max(w.s1));
+    let ros = rough_openings_of(w, &ctx.units, r, k, f, wood, &stud, line_bounds);
     let framed = Wall { holes: ros.iter().map(|o| o.h).collect(), ..w.clone() };
     let w = &framed;
-    let heads: Vec<Head> = ros.iter().map(|o| head_of(w, o, r, Some(ctx), wood, &stud, depth_in, k, (jambs, jacks))).collect();
+    let heads: Vec<Head> = ros.iter().map(|o| head_of(w, o, r, Some(ctx), wood, &stud, depth_in, k, (jambs, jacks), Some(&plan.kind))).collect();
     let plates = r.nums(if wood { "framing.wood_plates" } else { "framing.steel_plates" });
     let (n_bottom, n_top) = (
         plates.first().copied().unwrap_or(1.0).round().clamp(0.0, 4.0) as usize,
@@ -1198,14 +1436,33 @@ fn frame(
     let in_hole = |s: f64| w.holes.iter().find(|h| s > h.s0 - f * 0.5 && s < h.s1 + f * 0.5);
     // Kings and jacks either side of each opening.
     let mut fixed: Vec<f64> = Vec::new();
-    // Where studs stand already (along the wall, bottom, top): one stud a place (Q6727).
-    let mut taken: Vec<(f64, f64, f64)> = Vec::new();
-    for js in jamb_studs(w, f, &heads) {
+    // Where studs stand already (along the wall, bottom, top): one stud a place (Q6727); the
+    // studs the other pieces of its line stood there too (Q6792).
+    let mut taken: Vec<(f64, f64, f64)> = laid
+        .iter()
+        .map(|(p, a, b)| (plan.line_s(w, *p), *a, *b))
+        .filter(|(x, _, _)| *x > w.s0 - 2.0 * f && *x < w.s1 + 2.0 * f)
+        .take(MAX_PER_WALL)
+        .collect();
+    let seeded = taken.len();
+    for js in jamb_studs(w, f, &heads, line_bounds) {
         let top = js.top.unwrap_or(z1);
         if taken.iter().any(|(x, a, b)| (x - js.s).abs() < f - STUD_EPS * k && *a < top && *b > z0) {
             continue;
         }
-        let i = mk_stud(batch, js.s, z0, top, js.role);
+        // Jacks the documents' note gives an engineered header's ends (Q6792): why so many.
+        let note = heads.get(js.head).and_then(|h| h.jacks_by.as_ref()).filter(|_| js.role == "jack");
+        let i = match note {
+            Some((n, src, why)) => mk_stud_with(
+                batch,
+                js.s,
+                z0,
+                top,
+                js.role,
+                vec![("pack_studs", n.to_string(), src.clone()), ("pack_basis", why.chars().take(300).collect::<String>(), src.clone())],
+            ),
+            None => mk_stud(batch, js.s, z0, top, js.role),
+        };
         out.push((js.s, i));
         fixed.push(js.s);
         taken.push((js.s, z0, top));
@@ -1252,18 +1509,82 @@ fn frame(
             taken.push((x, z0, z1));
         }
     }
-    // The layout from the wall's start, the last stud at its end.
-    let mut s = w.s0 + f / 2.0;
-    let mut n = 0usize;
+    // The packs at the walls meeting its face and at its corners, and its end studs (Q6792):
+    // studs added to the layout, standing for its layout studs where they fall; none at an end
+    // another piece of its line runs on past (the layout runs on there).
+    let (line_a, line_b) = (plan.line_s(w, f / 2.0), plan.line_s(w, plan.line_len - f / 2.0));
+    let (line_lo, line_hi) = (line_a.min(line_b), line_a.max(line_b));
+    let mut conds: Vec<(f64, &'static str, Option<(usize, Source, String)>)> = Vec::new();
+    for m in plan.meets.iter().take(MAX_PER_WALL) {
+        let (n, psrc, why) = wallpacks::studs_for(r, wallpacks::INTERSECTION, &plan.kind);
+        let nf = n as f64;
+        // A pack as wide as the meeting wall stands centred on it; a narrower one each side of it.
+        let xs: Vec<f64> = if nf * f >= m.width - f * 0.5 {
+            (0..n).map(|j| m.s - f * (nf - 1.0) / 2.0 + f * j as f64).collect()
+        } else {
+            let left = n / 2;
+            (0..left)
+                .map(|j| m.s - m.width / 2.0 - f / 2.0 - f * j as f64)
+                .chain((0..n - left).map(|j| m.s + m.width / 2.0 + f / 2.0 + f * j as f64))
+                .collect()
+        };
+        for x in xs {
+            conds.push((x, "intersection", Some((n, psrc.clone(), why.clone()))));
+        }
+    }
+    for end in 0..2usize {
+        if plan.runs_on.get(end).copied().unwrap_or(false) {
+            continue;
+        }
+        let (at, inward) = if end == 0 { (w.s0 + f / 2.0, 1.0) } else { (w.s1 - f / 2.0, -1.0) };
+        let j = plan.stud_jn.get(end).copied().unwrap_or_default();
+        if j.corner && j.bent {
+            let (n, psrc, why) = wallpacks::studs_for(r, wallpacks::CORNER, &plan.kind);
+            // The corner's pack: the wall laying its corner first stands all but the other wall's
+            // end stud.
+            let here = if plan.corner_mine.get(end).copied().unwrap_or(true) { n.saturating_sub(1).max(1) } else { 1 };
+            for i in 0..here {
+                conds.push((at + inward * f * i as f64, "corner", Some((n, psrc.clone(), why.clone()))));
+            }
+        } else {
+            conds.push((at, "common", None));
+        }
+    }
+    for (x, role, pack) in conds {
+        if x < line_lo - f * 0.05 || x > line_hi + f * 0.05 || in_hole(x).is_some() {
+            if pack.is_some() {
+                *batch.tally.entry(format!("condition:{role} pack stud over an opening or past the wall")).or_default() += 1;
+            }
+            continue;
+        }
+        if taken.iter().any(|(t, a, b)| (t - x).abs() < f - STUD_EPS * k && *a < z1 && *b > z0) {
+            continue;
+        }
+        let extra = match &pack {
+            Some((n, psrc, why)) => {
+                vec![("pack_studs", n.to_string(), psrc.clone()), ("pack_basis", why.chars().take(300).collect::<String>(), psrc.clone())]
+            }
+            None => Vec::new(),
+        };
+        let i = mk_stud_with(batch, x, z0, z1, role, extra);
+        out.push((x, i));
+        fixed.push(x);
+        taken.push((x, z0, z1));
+    }
+    // The layout on its line's module: every mark from the line's start (Q6792), so the pieces of
+    // one line keep one layout through the walls crossing it.
+    let (pa, pb) = (plan.line_p(w, w.s0 + f / 2.0), plan.line_p(w, w.s1 - f / 2.0));
+    let (p_lo, p_hi) = (pa.min(pb), pa.max(pb));
+    let first = ((p_lo - f / 2.0) / sp - 1e-9).ceil().max(0.0);
     let mut layout: Vec<f64> = Vec::new();
-    while s < w.s1 - f / 2.0 + 1e-6 && n < MAX_PER_WALL {
-        layout.push(s);
-        s += sp;
+    let mut n = 0usize;
+    let mut p = f / 2.0 + first * sp;
+    while p <= p_hi + 1e-6 && n < MAX_PER_WALL && first.is_finite() && sp > 0.0 {
+        layout.push(plan.line_s(w, p));
+        p += sp;
         n += 1;
     }
-    if layout.last().is_none_or(|l| w.s1 - f / 2.0 - l > f) {
-        layout.push(w.s1 - f / 2.0);
-    }
+    layout.sort_by(f64::total_cmp);
     let min_cripple = r.num("framing.min_cripple_in", 4.0) * k;
     // What the other trades set in this wall (boxes, devices, equipment): no stud stands in one
     // (Q6623). A stud the layout puts through one stands at its side instead (the box fastened to
@@ -1400,6 +1721,7 @@ fn frame(
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
     if !emit {
+        remember(laid, &taken, seeded, plan, w);
         return (out, f, (bottom_h, top_h));
     }
     let stud_idx: Vec<usize> = out.iter().map(|x| x.1).collect();
@@ -1471,7 +1793,7 @@ fn frame(
                     r.source("framing.header_bearing_in"),
                 )
             };
-            let (a, b) = ((h.s0 - bearing).max(w.s0), (h.s1 + bearing).min(w.s1));
+            let (a, b) = ((h.s0 - bearing).max(line_bounds.0), (h.s1 + bearing).min(line_bounds.1));
             let mut p = base(Piece::new("framing", "header", item, &w.level, hsrc.clone()));
             p.ty = ty.clone();
             p.size = size.clone();
@@ -1533,7 +1855,22 @@ fn frame(
     }
     let _ = stud_idx;
     let _ = stud_len_ft;
+    remember(laid, &taken, seeded, plan, w);
     (out, f, (bottom_h, top_h))
+}
+
+/// Keep the studs a wall stood (`taken` past the `seeded` its line's other pieces stood) along its
+/// line, for the next piece of the line.
+fn remember(laid: &mut Vec<(f64, f64, f64)>, taken: &[(f64, f64, f64)], seeded: usize, plan: &StudPlan, w: &Wall) {
+    if plan.group == 0 {
+        return;
+    }
+    for (x, a, b) in taken.iter().skip(seeded).take(MAX_PER_WALL) {
+        if laid.len() >= 50 * MAX_PER_WALL {
+            break;
+        }
+        laid.push((plan.line_p(w, *x), *a, *b));
+    }
 }
 
 /// A jamb stud of an opening: where along the wall, its top (a jack: the opening's head; a king:
@@ -1544,15 +1881,18 @@ struct JambStud {
     top: Option<f64>,
     role: &'static str,
     away: f64,
+    /// Its opening's (the index of its head).
+    head: usize,
 }
 
 /// The jamb studs of `w`'s openings (their rough openings), `f` wide: each opening's `jacks`
 /// under its header at its sides, its `kings` beyond them (`heads`, one per opening); one off
 /// the wall's end is none.
-fn jamb_studs(w: &Wall, f: f64, heads: &[Head]) -> Vec<JambStud> {
+fn jamb_studs(w: &Wall, f: f64, heads: &[Head], bounds: (f64, f64)) -> Vec<JambStud> {
     let mut out = Vec::new();
-    let in_wall = |s: f64| s - f / 2.0 >= w.s0 - f * 0.05 && s + f / 2.0 <= w.s1 + f * 0.05;
-    for (h, hd) in w.holes.iter().zip(heads).take(MAX_PER_WALL) {
+    // Within its line (Q6792): an opening at a piece's end has its far jambs in the next piece.
+    let in_wall = |s: f64| s - f / 2.0 >= bounds.0 - f * 0.05 && s + f / 2.0 <= bounds.1 + f * 0.05;
+    for (hi, (h, hd)) in w.holes.iter().zip(heads).take(MAX_PER_WALL).enumerate() {
         let (jambs, jacks) = (hd.kings, hd.jacks);
         let headed = h.z1 < w.zt - 1e-6;
         for side in [-1.0f64, 1.0] {
@@ -1562,14 +1902,14 @@ fn jamb_studs(w: &Wall, f: f64, heads: &[Head]) -> Vec<JambStud> {
                 if !in_wall(s) {
                     continue;
                 }
-                out.push(JambStud { s, top: Some(h.z1), role: "jack", away: side });
+                out.push(JambStud { s, top: Some(h.z1), role: "jack", away: side, head: hi });
             }
             for j in 0..jambs {
                 let s = edge + side * (f * ((j + if headed { jacks } else { 0 }) as f64 + 0.5));
                 if !in_wall(s) {
                     continue;
                 }
-                out.push(JambStud { s, top: None, role: "king", away: side });
+                out.push(JambStud { s, top: None, role: "king", away: side, head: hi });
             }
         }
     }
@@ -1585,7 +1925,8 @@ fn jamb_counts(r: &Rules, wood: bool) -> (usize, usize) {
 
 /// [`rough_openings`] of `w` with the rules' allowances (a door's by its frame: [`door_frame`]),
 /// for studs `f` wide (as many jamb studs a side as the documents or rules give any opening).
-fn rough_openings_of(w: &Wall, units: &InWallIndex, r: &Rules, k: f64, f: f64, wood: bool, stud: &str) -> Vec<Rough> {
+#[allow(clippy::too_many_arguments)]
+fn rough_openings_of(w: &Wall, units: &InWallIndex, r: &Rules, k: f64, f: f64, wood: bool, stud: &str, bounds: (f64, f64)) -> Vec<Rough> {
     let aw = r.num("framing.ro_width_in", 0.5).clamp(0.0, 12.0) * k;
     let ah = r.num("framing.ro_height_in", 0.5).clamp(0.0, 12.0) * k;
     let allow = |x: &AtWall| -> (f64, f64, Option<String>) {
@@ -1599,7 +1940,14 @@ fn rough_openings_of(w: &Wall, units: &InWallIndex, r: &Rules, k: f64, f: f64, w
     };
     let (jambs, jacks) = jamb_counts(r, wood);
     let (most_kings, most_jacks) = if wood { r.headers.most_studs(stud) } else { (0, 0) };
-    rough_openings(w, &units_on(w, units, k), &allow, 2.0 * f * (jambs.max(most_kings) + jacks.max(most_jacks)) as f64)
+    // The jacks a note gives engineered headers (Q6792).
+    let noted = if wood {
+        r.facts_of(wallpacks::ENGINEERED_JACKS).filter_map(|f| f.number).fold(0.0f64, f64::max).round().clamp(0.0, 4.0) as usize
+    } else {
+        0
+    };
+    let most_jacks = most_jacks.max(noted);
+    rough_openings(w, &units_on(w, units, k), &allow, 2.0 * f * (jambs.max(most_kings) + jacks.max(most_jacks)) as f64, bounds)
 }
 
 /// A door frame's allowance (Q6741): how far the stud face stands past each leaf edge and the
@@ -1644,13 +1992,59 @@ struct Head {
     source: Source,
     /// `schedule`, `detail` or `rules`.
     by: &'static str,
+    /// The jacks a note gives an engineered header's ends (Q6792): its pack, source and words.
+    jacks_by: Option<(usize, Source, String)>,
 }
 
 /// [`Head`] of the rough opening `o` of `w` (its studs `stud`, `stud_in` deep): the documents'
 /// header for its wall and its rooms (`ctx`: the rooms either side), else the rules' table;
 /// `counts` the rules' (kings, jacks). A steel wall's openings get kings only.
 #[allow(clippy::too_many_arguments)]
-fn head_of(w: &Wall, o: &Rough, r: &Rules, ctx: Option<&Ctx>, wood: bool, stud: &str, stud_in: f64, k: f64, counts: (usize, usize)) -> Head {
+fn head_of(
+    w: &Wall,
+    o: &Rough,
+    r: &Rules,
+    ctx: Option<&Ctx>,
+    wood: bool,
+    stud: &str,
+    stud_in: f64,
+    k: f64,
+    counts: (usize, usize),
+    kind: Option<&wallpacks::WallKind>,
+) -> Head {
+    let mut h = documented_head(w, o, r, ctx, wood, stud, stud_in, k, counts);
+    // An engineered header (`LVL`) whose jacks the schedule or detail doesn't give: the jacks a
+    // note gives its ends (`(3) 2X JACK STUDS EACH END OF LVL HEADERS`).
+    let up = h.head.item.to_ascii_uppercase();
+    let engineered = r.words("framing.header_docs_engineered").iter().any(|e| up.contains(e.as_str()));
+    if wood && engineered && !h.jacks_given {
+        let alone = wallpacks::WallKind { level: &w.level, storey: 1, storeys: &[], words: String::new() };
+        if let Some((n, src, why)) = wallpacks::pick(r, wallpacks::ENGINEERED_JACKS, kind.unwrap_or(&alone), Some(&h.head.item)) {
+            h.head.jacks = n.min(4);
+            h.head.jacks_by = Some((n.min(4), src, why));
+        }
+    }
+    h.head
+}
+
+/// A head as the documents or the rules give it, and whether the documents gave its jacks.
+struct Documented {
+    head: Head,
+    jacks_given: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn documented_head(
+    w: &Wall,
+    o: &Rough,
+    r: &Rules,
+    ctx: Option<&Ctx>,
+    wood: bool,
+    stud: &str,
+    stud_in: f64,
+    k: f64,
+    counts: (usize, usize),
+) -> Documented {
     let (jambs, jacks) = counts;
     let width_ft = (o.h.s1 - o.h.s0) / (12.0 * k);
     let rules = || Head {
@@ -1661,9 +2055,10 @@ fn head_of(w: &Wall, o: &Rough, r: &Rules, ctx: Option<&Ctx>, wood: bool, stud: 
         kings: jambs,
         source: r.source("framing.wood_header_by_span"),
         by: "rules",
+        jacks_by: None,
     };
     if !wood {
-        return Head { jacks: 0, ..rules() };
+        return Documented { head: Head { jacks: 0, ..rules() }, jacks_given: false };
     }
     let mid = (o.h.s0 + o.h.s1) / 2.0;
     let sides = headers::Sides {
@@ -1678,16 +2073,20 @@ fn head_of(w: &Wall, o: &Rough, r: &Rules, ctx: Option<&Ctx>, wood: bool, stud: 
             .unwrap_or_default(),
     };
     match headers::pick(&r.headers, stud, stud_in, (o.h.s1 - o.h.s0) / k, o.unit.as_deref(), &sides) {
-        Some(p) => Head {
-            item: p.beam.item(),
-            plies: f64::from(p.beam.plies),
-            depth_in: p.beam.depth_in,
-            jacks: p.jacks.map_or(jacks, |n| n.min(4) as usize),
-            kings: p.kings.map_or(jambs, |n| n.min(4) as usize),
-            source: p.source,
-            by: p.by,
+        Some(p) => Documented {
+            jacks_given: p.jacks.is_some(),
+            head: Head {
+                item: p.beam.item(),
+                plies: f64::from(p.beam.plies),
+                depth_in: p.beam.depth_in,
+                jacks: p.jacks.map_or(jacks, |n| n.min(4) as usize),
+                kings: p.kings.map_or(jambs, |n| n.min(4) as usize),
+                source: p.source,
+                by: p.by,
+                jacks_by: None,
+            },
         },
-        None => rules(),
+        None => Documented { head: rules(), jacks_given: false },
     }
 }
 
@@ -1744,10 +2143,11 @@ pub(crate) fn jambs_of(d: &Drawing, sp: &BuildingSpec, walls: &BTreeSet<Handle>)
         let f = if wood { r.num("framing.wood_thickness_in", 1.5) } else { r.num("framing.steel_flange_in", 1.25) } * k;
         let counts = jamb_counts(&r, wood);
         let stud = wood_name(&layer.material).unwrap_or_else(|| lumber(layer_depth(layer).max(1.5)));
-        let ros = rough_openings_of(&w, &units, &r, k, f, wood, &stud);
+        let ros = rough_openings_of(&w, &units, &r, k, f, wood, &stud, (w.s0, w.s1));
         let w = Wall { holes: ros.iter().map(|o| o.h).collect(), ..w };
-        let heads: Vec<Head> = ros.iter().map(|o| head_of(&w, o, &r, ctx.as_ref(), wood, &stud, layer_depth(layer).max(1.5), k, counts)).collect();
-        let list: Vec<Jamb> = jamb_studs(&w, f, &heads)
+        let heads: Vec<Head> =
+            ros.iter().map(|o| head_of(&w, o, &r, ctx.as_ref(), wood, &stud, layer_depth(layer).max(1.5), k, counts, None)).collect();
+        let list: Vec<Jamb> = jamb_studs(&w, f, &heads, (w.s0, w.s1))
             .into_iter()
             .map(|js| Jamb { o: w.o, u: w.u, s0: js.s - f / 2.0, s1: js.s + f / 2.0, z0: w.zf, z1: js.top.unwrap_or(w.zt), away: js.away })
             .filter(|j| j.s1 - j.s0 > 1e-9 && j.s0.is_finite() && j.s1.is_finite())

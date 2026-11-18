@@ -8597,6 +8597,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 Ok(_) => {}
                 Err(e) => progress_line(&format!("  floor framing not read: {e}")),
             }
+            // The stud packs the structural typical details and notes give at wall
+            // intersections, corners and engineered headers' jambs, by storey (Q6792).
+            match wall_pack_documents(s, job) {
+                Ok(v) if !v.is_null() => job.audit("wall_pack_documents", "pipeline", None, Some(StageName::BimBuild), Some(v)),
+                Ok(_) => {}
+                Err(e) => progress_line(&format!("  wall stud packs not read: {e}")),
+            }
             // A revision one discipline's sheet carries for an object must reach the other
             // sheets of its level that draw it (Q6650).
             match revision_currency(s, job) {
@@ -36691,6 +36698,33 @@ fn structural_girder_detail(job: &GuidedJob) -> Option<super::tradeatoms::Girder
     let sheets: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
         pages.iter().map(|(n, d)| (n.clone(), cadaddy_mepfix::sheet_facts::texts(d))).collect();
     super::tradeatoms::girder_bearing_detail(&sheets)
+}
+
+/// The stud packs the set's structural sheets give (Q6792): their notes, details and sections
+/// (not the plans), into the trades' facts the stud layout reads.
+fn wall_pack_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
+    let (mut sp, true) = super::bspec::current(s, "bim_build")? else { return Ok(Value::Null) };
+    let rank = |_: &str, discipline: &str, kind: &str, title: &str| {
+        if !discipline.eq_ignore_ascii_case("s") || kind.contains("plan") {
+            return None;
+        }
+        let t = title.to_ascii_uppercase();
+        Some(if kind.contains("detail") || t.contains("DETAIL") || t.contains("TYPICAL") { 0 } else { 1 })
+    };
+    let pages = sheet_pages_ranked(job, &rank, true, MAX_PAGES_READ_AGAIN, &BTreeSet::new());
+    let sheets: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
+        pages.iter().map(|(n, d)| (n.clone(), cadaddy_mepfix::sheet_facts::texts(d))).collect();
+    let facts = super::tradeatoms::wall_pack_facts(&sheets);
+    if facts.is_empty() {
+        return Ok(Value::Null);
+    }
+    for f in facts.iter().take(12) {
+        progress_line(&format!("  wall stud pack: {} [{}] ({}: {})", f.value, f.scope, f.source, f.quote));
+    }
+    let out = json!({"packs": facts.iter().map(super::tradeatoms::Fact::to_json).collect::<Vec<_>>()});
+    super::tradeatoms::store_wall_packs(&mut sp, facts);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(out)
 }
 
 /// The roof deck the set's structural general notes give (`ROOF SHEATHING: NOMINAL 5/8"…`): the
