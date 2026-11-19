@@ -50,15 +50,31 @@ struct Words {
     deck_words: Vec<String>,
     member_words: Vec<String>,
     skip_words: Vec<String>,
+    /// A note naming one of these is about a wall (or another host), never a floor's layer.
+    not_floor_words: Vec<String>,
+    /// A word right after a slab's mark that makes its number a dimension (`21'-5" SLAB WIDTH`).
+    dimension_words: Vec<String>,
+    /// A slab note naming one of these is another slab's (a patio, a pad), not the storey's floor.
+    other_slab_words: Vec<String>,
+    /// The words that put a slab on grade.
+    grade_words: Vec<String>,
+    /// The granular base under a slab on grade (`6" CRUSHED STONE BASE`), and the words that give
+    /// its thickness after the number (`6-INCH THICK LAYER OF ...`).
+    base_words: Vec<String>,
+    base_lead: Vec<String>,
+    base_name_stop: Vec<String>,
     slab_in: Vec<f64>,
+    base_in: Vec<f64>,
     topping_in: Vec<f64>,
     deck_in: Vec<f64>,
     member_in: Vec<f64>,
     max_notes: usize,
 }
 
-fn words() -> Words {
-    serde_json::from_value(super::provenance::rule_data(RULE)).unwrap_or_default()
+/// The rule's words, read once (the rule data is built in).
+fn words() -> &'static Words {
+    static WORDS: std::sync::OnceLock<Words> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| serde_json::from_value(super::provenance::rule_data(RULE)).unwrap_or_default())
 }
 
 /// Whether `v` is inside the rule's `[least, most]` inches.
@@ -131,6 +147,9 @@ pub(crate) struct NoteRead {
     pub deck: Option<Said>,
     /// The joists or trusses a layered note names under the deck.
     pub member: Option<Said>,
+    /// Whether a note giving a layer names the floor's joists or trusses (`... ON 2X10 JOISTS`),
+    /// with or without their depth: the floor's framing is documented.
+    pub framing_named: bool,
 }
 
 impl NoteRead {
@@ -149,6 +168,7 @@ impl NoteRead {
         self.topping = self.topping.take().or(other.topping);
         self.deck = self.deck.take().or(other.deck);
         self.member = self.member.take().or(other.member);
+        self.framing_named |= other.framing_named;
     }
 }
 
@@ -178,6 +198,13 @@ fn tail_inches(s: &str) -> Option<f64> {
     let start = s.char_indices().rev().take_while(|(_, c)| keep(*c)).last().map_or(s.len(), |(i, _)| i);
     let tail = s.get(start..)?.trim_start_matches(|c: char| !c.is_ascii_digit()).trim();
     inches_of(tail).or_else(|| tail.rsplit([' ', '-']).next().and_then(inches_of))
+}
+
+/// Whether the number at the end of `head` is a feet-and-inches dimension's inches (`21' - 5`).
+fn after_feet(head: &str) -> bool {
+    let keep = |c: char| c.is_ascii_digit() || matches!(c, '/' | ' ' | '-' | '.');
+    let rest = head.trim_end_matches(keep);
+    rest.ends_with(['\'', '\u{2019}', '\u{2032}'])
 }
 
 /// A layer as written: its thickness first (`3/4" SHEATHING`), then what it is.
@@ -216,13 +243,55 @@ fn name_of(w: &Words, material: &str) -> String {
 
 /// Whether a note gives a slab's thickness.
 pub(crate) fn is_slab_note(text: &str) -> bool {
-    read_with(&words(), text).slab.is_some()
+    read_with(words(), text).slab.is_some()
+}
+
+/// The granular base a note puts under a slab on grade (`6" CRUSHED STONE BASE`, `A 6-INCH THICK
+/// COMPACTED LAYER OF 3/4" CLEAN STONE`, `A GRANULAR LAYER AT LEAST 6" THICK`): its inches and what
+/// it is.
+pub(crate) fn base_of(text: &str) -> Option<(f64, String)> {
+    base_with(words(), text)
+}
+
+fn base_with(w: &Words, text: &str) -> Option<(f64, String)> {
+    let raw: String = text.chars().take(MAX_TEXT).map(|c| if matches!(c, '\u{201d}' | '\u{2033}' | '\u{201c}') { '"' } else { c }).collect();
+    let u = raw.to_ascii_uppercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    if has(&u, &w.not_floor_words) || has(&u, &w.other_slab_words) {
+        return None;
+    }
+    let (j, _) =
+        w.base_words.iter().filter(|b| !b.is_empty()).filter_map(|b| u.find(&b.to_ascii_uppercase()).map(|j| (j, b))).min_by_key(|(j, _)| *j)?;
+    let tail = u.get(j..).unwrap_or_default();
+    let end = w.base_name_stop.iter().filter(|s| !s.is_empty()).filter_map(|s| tail.find(&s.to_ascii_uppercase())).min().unwrap_or(tail.len());
+    let name: String = tail.get(..end).unwrap_or_default().trim().to_ascii_lowercase().chars().take(48).collect();
+    let ok = |head: &str| tail_inches(head).filter(|v| !after_feet(head) && within(&w.base_in, *v));
+    // Its thickness just before it (`6" CRUSHED STONE`, `6" CLEAN GRAVEL`: two words between at
+    // most).
+    let head = u.get(..j).unwrap_or_default().trim_end();
+    if let Some(q) = head.rfind('"')
+        && head.get(q + 1..).is_some_and(|between| between.split_whitespace().count() <= 2 && !between.contains(|c: char| c.is_ascii_digit()))
+        && let Some(v) = head.get(..q).and_then(ok)
+    {
+        return Some((v, name));
+    }
+    // Else a layer's thickness a note gives with the words after it (`6-INCH THICK`, `6" LAYER`),
+    // in a note that gives no slab's (whose thickness those words would be).
+    if read_with(w, text).slab.is_some() {
+        return None;
+    }
+    w.base_lead
+        .iter()
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| u.find(&l.to_ascii_uppercase()))
+        .filter_map(|k| u.get(..k).and_then(ok).map(|v| (k, v)))
+        .min_by_key(|(k, _)| *k)
+        .map(|(_, v)| (v, name))
 }
 
 /// What a note says a floor is built of.
 #[cfg(test)]
 pub(crate) fn read_note(text: &str) -> NoteRead {
-    read_with(&words(), text)
+    read_with(words(), text)
 }
 
 fn read_with(w: &Words, text: &str) -> NoteRead {
@@ -230,7 +299,8 @@ fn read_with(w: &Words, text: &str) -> NoteRead {
     let u = raw.to_ascii_uppercase().split_whitespace().collect::<Vec<_>>().join(" ");
     let note = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = NoteRead::default();
-    if !u.contains('"') {
+    // A note about a wall (`3/4" PLYWOOD BACKING IN WALL`) gives no floor its layers.
+    if !u.contains('"') || has(&u, &w.not_floor_words) {
         return out;
     }
     // A layered note: its layers top to bottom between the separators.
@@ -267,24 +337,39 @@ fn read_with(w: &Words, text: &str) -> NoteRead {
             out.deck = Some(said(v));
         }
     }
-    // A slab: `4" THICK SLAB`, `SLAB THICKNESS = 5"` (not a framed floor's note).
-    if !out.framed() && !has(&u, &w.member_words) {
+    out.framing_named = out.member.is_some() || (out.framed() && has(&u, &w.member_words));
+    // A slab: `4" THICK SLAB`, `SLAB THICKNESS = 5"` (not a framed floor's note, nor another
+    // slab's: a patio, a pad). A feet-and-inches number (`21' - 5" SLAB WIDTH`) or one a
+    // dimension word follows is a dimension, not a thickness.
+    if !out.framed() && !has(&u, &w.member_words) && !has(&u, &w.other_slab_words) {
         let mut slab = None;
         for mark in w.slab_marks.iter().filter(|m| !m.is_empty()) {
-            if let Some(i) = u.find(&mark.to_ascii_uppercase())
-                && let Some(v) = u.get(..i).and_then(tail_inches).filter(|v| within(&w.slab_in, *v))
-            {
+            let mark = mark.to_ascii_uppercase();
+            let Some(i) = u.find(&mark) else { continue };
+            let head = u.get(..i).unwrap_or_default();
+            let next = u.get(i + mark.len()..).unwrap_or_default().trim_start_matches([' ', '-', ',']);
+            if after_feet(head) || w.dimension_words.iter().any(|d| !d.is_empty() && next.starts_with(&d.to_ascii_uppercase())) {
+                continue;
+            }
+            if let Some(v) = tail_inches(head).filter(|v| within(&w.slab_in, *v)) {
                 slab = Some(v);
                 break;
             }
         }
         if slab.is_none() {
             for lead in w.slab_lead.iter().filter(|m| !m.is_empty()) {
-                let Some(i) = u.find(&lead.to_ascii_uppercase()) else { continue };
-                let rest = u.get(i + lead.len()..).unwrap_or_default();
-                let Some(q) = rest.find('"') else { continue };
-                let head = rest.get(..q).unwrap_or_default().trim_start_matches(|c: char| !c.is_ascii_digit()).trim();
-                if let Some(v) = inches_of(head).filter(|v| within(&w.slab_in, *v)) {
+                let lead = lead.to_ascii_uppercase();
+                let Some(i) = u.find(&lead) else { continue };
+                // The thickness right after it (`SLAB ON GRADE SHALL BE 6" THICK`, `SLAB
+                // THICKNESS = MIN. 5"`), not a number further on.
+                let mut rest = u.get(i + lead.len()..).unwrap_or_default().trim_start_matches([' ', '=', ':', '.']);
+                for _ in 0..4 {
+                    match w.lead_words.iter().filter(|l| !l.is_empty()).find_map(|l| rest.strip_prefix(l.to_ascii_uppercase().as_str())) {
+                        Some(r) => rest = r.trim_start(),
+                        None => break,
+                    }
+                }
+                if let Some((v, _)) = lead_inches(rest).filter(|(v, _)| within(&w.slab_in, *v)) {
                     slab = Some(v);
                     break;
                 }
@@ -292,7 +377,7 @@ fn read_with(w: &Words, text: &str) -> NoteRead {
         }
         if let Some(v) = slab {
             let pt = ["POST-TENSIONED", "POST TENSIONED", "PT SLAB", "P.T."].iter().any(|k| u.contains(k));
-            let grade = u.contains("GRADE") || u.contains("S.O.G");
+            let grade = has(&u, &w.grade_words);
             let name = match (pt, grade) {
                 (true, true) => "post-tensioned slab on grade",
                 (true, false) => "post-tensioned slab",
@@ -303,6 +388,78 @@ fn read_with(w: &Words, text: &str) -> NoteRead {
         }
     }
     out
+}
+
+/// A slab note read for a level: what it gives, the sheet it is on, that sheet's rank
+/// ([`sheet_rank`]) and whether it puts the slab on grade.
+struct SlabSaid {
+    said: Said,
+    from: String,
+    rank: u8,
+    grade: bool,
+}
+
+/// How a note's sheet ranks when notes disagree: a structural sheet's first, then an
+/// architectural one's (or the level's own plan, `""`), then any other's.
+fn sheet_rank(sheet: &str) -> u8 {
+    let number = sheet.trim();
+    if number.is_empty() || !cadaddy_mepfix::sheet_facts::is_sheet_number(number) {
+        return 1;
+    }
+    match cadaddy_mepfix::sheet_facts::discipline_of(number).as_str() {
+        "S" => 0,
+        "A" => 1,
+        _ => 2,
+    }
+}
+
+/// The slab the notes give a level, and what is noted when they disagree: the storey on grade a
+/// note putting its slab on grade first, then the structural sheets over the architectural, then
+/// the thickness the most notes give (the first of a tie).
+fn pick_slab(slabs: &[SlabSaid], lowest: bool) -> (Option<Said>, Option<String>) {
+    let key = |s: &SlabSaid| (u8::from(lowest && !s.grade), s.rank);
+    let Some(best) = slabs.iter().map(key).min() else { return (None, None) };
+    let group: Vec<&SlabSaid> = slabs.iter().filter(|s| key(s) == best).collect();
+    let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let mut pick: Option<&SlabSaid> = None;
+    let mut most = 0;
+    for s in &group {
+        let n = group.iter().filter(|o| same(o.said.0, s.said.0)).count();
+        if n > most {
+            most = n;
+            pick = Some(s);
+        }
+    }
+    let Some(pick) = pick else { return (None, None) };
+    let mut values: Vec<f64> = Vec::new();
+    for s in slabs {
+        if !values.iter().any(|v| same(*v, s.said.0)) {
+            values.push(s.said.0);
+        }
+    }
+    let disagree = (values.len() > 1).then(|| {
+        let each: Vec<String> = values
+            .iter()
+            .take(6)
+            .map(|v| {
+                let mut on: Vec<&str> = Vec::new();
+                for s in slabs.iter().filter(|s| same(s.said.0, *v)) {
+                    if !on.contains(&s.from.as_str()) && on.len() < 4 {
+                        on.push(&s.from);
+                    }
+                }
+                let n = slabs.iter().filter(|s| same(s.said.0, *v)).count();
+                format!("{} ({} note{} on {})", cadaddy_walk3d::inches(*v), n, if n == 1 { "" } else { "s" }, on.join(", "))
+            })
+            .collect();
+        format!(
+            "for review: the slab notes disagree: {}; used {} from {} (a slab-on-grade note over a plain slab's on the storey on grade, a structural sheet over an architectural one, then the most notes)",
+            each.join("; "),
+            cadaddy_walk3d::inches(pick.said.0),
+            pick.from
+        )
+    });
+    (Some(pick.said.clone()), disagree)
 }
 
 /// A floor's assembly: its element's layers (top to bottom) and what is under them.
@@ -515,11 +672,96 @@ pub(crate) fn plan_notes(d: &Drawing) -> Vec<(String, Vec2)> {
         if out.len() >= max {
             break;
         }
-        if t.contains('"') && read_with(&w, &t).is_assembly() {
+        if t.contains('"') && read_with(w, &t).is_assembly() {
             out.push((t, at));
         }
     }
     out
+}
+
+/// Most lines a stacked note is joined from, most texts a page is read for its notes.
+const MAX_NOTE_LINES: usize = 5;
+const MAX_PAGE_TEXTS: usize = 40_000;
+
+/// Whether a line starts a note of its own (`1.`, `12)`, `A.`, `SG4.`).
+fn starts_note(s: &str) -> bool {
+    let t = s.trim_start();
+    let letters = t.chars().take_while(char::is_ascii_uppercase).count();
+    let digits = t.chars().skip(letters).take_while(char::is_ascii_digit).count();
+    let mark = t.chars().nth(letters + digits).is_some_and(|c| c == '.' || c == ')');
+    mark && letters <= 4 && digits <= 3 && (digits > 0 || letters == 1)
+}
+
+/// Whether a line may start a note about a floor or its slab: it has a thickness, a mil or the
+/// word SLAB.
+fn may_start(u: &str) -> bool {
+    u.contains('"') || u.contains('\u{201d}') || u.contains("INCH") || u.contains("MIL") || u.contains("SLAB")
+}
+
+/// A page's notes about a floor or its slab, each with its lines joined (a note printed one text
+/// per line, numbered or stacked in a callout, left-aligned or centred): from a line that may
+/// start one, each next line just under the one before, as tall, across the same width, until a
+/// line that starts another numbered note. Kept: what gives a floor's layers or a slab, or the
+/// slab on grade's vapor barrier, welded wire or base (`keep`).
+pub(crate) fn page_notes(texts: &[cadaddy_mepfix::sheet_facts::TextItem], keep: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let w = words();
+    let flat = |t: &&cadaddy_mepfix::sheet_facts::TextItem| t.rotation.sin().abs() < 0.05 && t.rotation.cos() > 0.0;
+    let mut lines: Vec<&cadaddy_mepfix::sheet_facts::TextItem> =
+        texts.iter().take(MAX_PAGE_TEXTS).filter(flat).filter(|t| t.height > 0.0 && t.height.is_finite() && t.at.is_finite()).collect();
+    // Top to bottom.
+    lines.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
+    let span = |t: &cadaddy_mepfix::sheet_facts::TextItem| (t.at.x, t.at.x + t.value.chars().count() as f64 * 0.6 * t.height);
+    let mut out: Vec<String> = Vec::new();
+    for (i, first) in lines.iter().enumerate() {
+        if out.len() >= w.max_notes.clamp(1, 10_000) {
+            break;
+        }
+        if !may_start(&first.value.to_ascii_uppercase()) {
+            continue;
+        }
+        let h = first.height;
+        let mut text = vec![first.value.trim()];
+        let mut cur = *first;
+        for _ in 1..MAX_NOTE_LINES {
+            let (c0, c1) = span(cur);
+            // The lines just under the current one (the list is sorted top to bottom).
+            let next = lines
+                .iter()
+                .skip(i + 1)
+                .take_while(|l| cur.at.y - l.at.y <= 1.8 * h.max(l.height))
+                .filter(|l| {
+                    let dy = cur.at.y - l.at.y;
+                    let (l0, l1) = span(l);
+                    let overlap = c1.min(l1) - c0.max(l0);
+                    dy > 0.5 * h && (l.height - h).abs() <= 0.25 * h && overlap >= 0.3 * (c1 - c0).min(l1 - l0).max(h)
+                })
+                .min_by(|a, b| (cur.at.y - a.at.y).total_cmp(&(cur.at.y - b.at.y)));
+            let Some(next) = next else { break };
+            if starts_note(&next.value) {
+                break;
+            }
+            text.push(next.value.trim());
+            cur = next;
+        }
+        let joined: String = text.join(" ").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_TEXT).collect();
+        if keep(&joined) && !out.contains(&joined) {
+            out.push(joined);
+        }
+    }
+    out
+}
+
+/// Whether a note is about the slab on grade, wherever it is printed: a slab note that puts it on
+/// grade, its granular base, or its vapor barrier.
+pub(crate) fn on_grade_note(text: &str) -> bool {
+    let w = words();
+    let u = text.to_ascii_uppercase();
+    (has(&u, &w.grade_words) && read_with(w, text).slab.is_some()) || base_with(w, text).is_some() || (u.contains("VAPOR") && u.contains("MIL"))
+}
+
+/// Whether a note says what a floor is built of (a slab, a topping, a deck).
+pub(crate) fn is_floor_note(text: &str) -> bool {
+    read_with(words(), text).is_assembly()
 }
 
 /// Whether sheet point `p` is in `level`'s plan region (`whole`: a level without one holds the
@@ -587,8 +829,10 @@ pub(crate) fn resolve(level: &Level, lowest: bool, plan: &[(String, String)], cx
     let w = words();
     let name = level.name.clone();
     let mut read = NoteRead::default();
-    let mut add = |text: &str, from: &str| {
-        let mut r = read_with(&w, text);
+    // Every slab note read (not only the first): the floor's is picked from them by rank.
+    let mut slabs: Vec<SlabSaid> = Vec::new();
+    let mut add = |text: &str, from: &str, rank: u8| {
+        let mut r = read_with(w, text);
         let tag = |s: &mut Option<Said>| {
             if let Some(x) = s.as_mut() {
                 x.2 = format!("{from}: {}", x.2.chars().take(120).collect::<String>());
@@ -597,15 +841,19 @@ pub(crate) fn resolve(level: &Level, lowest: bool, plan: &[(String, String)], cx
         for s in [&mut r.slab, &mut r.topping, &mut r.deck, &mut r.member] {
             tag(s);
         }
+        if let Some(said) = r.slab.take() {
+            let grade = has(&text.to_ascii_uppercase(), &w.grade_words);
+            slabs.push(SlabSaid { said, from: from.chars().take(40).collect(), rank, grade });
+        }
         read.add(r);
     };
     for (t, from) in plan.iter().take(MAX_LEVEL_NOTES) {
-        add(t, from);
+        add(t, from, sheet_rank(""));
     }
     let framing = cx.spec.and_then(|sp| sp.floor_framing_of(&name));
     if let Some(sp) = cx.spec {
         for n in sp.floor_notes_of(&name).into_iter().take(MAX_LEVEL_NOTES) {
-            add(&n.text, if n.source.is_empty() { "the level's sheets" } else { n.source.as_str() });
+            add(&n.text, if n.source.is_empty() { "the level's sheets" } else { n.source.as_str() }, sheet_rank(&n.source));
         }
     }
     if let Some(f) = framing
@@ -614,11 +862,25 @@ pub(crate) fn resolve(level: &Level, lowest: bool, plan: &[(String, String)], cx
         // The framing note itself may give the deck and topping (`... ON 3/4" SHEATHING ON 16"
         // JOISTS`); its sheet is its prefix.
         let (from, text) = f.source.split_once(": ").unwrap_or(("the framing notes", f.source.as_str()));
-        add(text, from);
+        add(text, from, sheet_rank(from));
     }
     let mut notes = Vec::new();
+    let (slab, disagree) = pick_slab(&slabs, lowest);
+    read.slab = slab;
+    notes.extend(disagree);
     let mut layers = Vec::new();
-    let framed = read.framed() || framing.is_some();
+    // A storey on grade is framed only where its framing is documented (a framing plan's notes,
+    // or joists or trusses a floor note names): a lone sheathing or plywood note there is some
+    // other piece's (a wall's, a detail's), not its floor.
+    let framed = if lowest { framing.is_some() || read.framing_named } else { read.framed() || framing.is_some() };
+    if !framed {
+        for (v, what, src) in [read.topping.take(), read.deck.take()].into_iter().flatten() {
+            notes.push(format!(
+                "a {} {what} note is not the floor of a storey on grade with no framing documented ({src})",
+                cadaddy_walk3d::inches(v)
+            ));
+        }
+    }
     let mut member = read.member.clone();
     if framed {
         if let Some((v, what, src)) = read.slab.take() {
@@ -800,6 +1062,140 @@ mod tests {
         assert_eq!(resolve(&l1, true, &[], &given).thickness_in(), 6.0);
         // A note still wins.
         assert_eq!(resolve(&l1, true, &[("5\" SLAB ON GRADE".into(), "1 plan".into())], &cx).thickness_in(), 5.0);
+    }
+
+    #[test]
+    fn wall_notes_and_dimensions_give_no_floor() {
+        // A wall's backing or sheathing note is no floor layer (Q6771).
+        assert!(!read_note("3/4\" PLYWOOD BACKING IN WALL AT TV MOUNT").is_assembly());
+        assert!(!read_note("5/8\" ROOF SHEATHING").is_assembly());
+        // A feet-and-inches number, or one a dimension word follows, is no thickness.
+        let t = |s: &str| read_note(s).slab.map(|x| x.0);
+        assert_eq!(t("21' - 5\" SLAB WIDTH"), None);
+        assert_eq!(t("32' - 3 1/2\" SLAB WIDTH"), None);
+        assert_eq!(t("7\" SLAB WIDTH"), None);
+        assert_eq!(t("4\" SLAB EDGE"), None);
+        // Another slab's note (a dumpster pad, a patio) is not the storey's floor.
+        assert_eq!(t("6\" CONCRETE SLAB AT DUMPSTER ENCLOSURE"), None);
+        assert_eq!(t("4\" CONC. SLAB AT PATIO"), None);
+    }
+
+    #[test]
+    fn slab_on_grade_notes_in_their_usual_forms() {
+        let t = |s: &str| read_note(s).slab.map(|x| (x.0, x.1));
+        let sog = |v: f64| Some((v, "slab on grade".to_string()));
+        assert_eq!(t("SLABS ON GRADE SHALL BE 6\" THICK, REINFORCED WITH 6x6 W2.9xW2.9 WWR, OVER 10-MIL VAPOR BARRIER."), sog(6.0));
+        assert_eq!(t("6\" THICK CONC SLAB-ON-GRADE"), sog(6.0));
+        assert_eq!(t("5\" conc. slab on grade over vapor retarder, see struct."), sog(5.0));
+        assert_eq!(t("5\" CONCRETE SLAB ON GRADE WITH 15 MIL VAPOR RETARDER OVER 6\" CRUSHED STONE BASE."), sog(5.0));
+        assert_eq!(t("SLAB THICKNESS = MIN. 5\""), Some((5.0, "concrete slab".into())));
+        assert_eq!(t("MIN. 4\" CONC. SLAB,"), Some((4.0, "concrete slab".into())));
+        // A number further on is not the lead's.
+        assert_eq!(t("SLAB ON GRADE SHALL BE PLACED OVER 4\" GRAVEL"), None);
+    }
+
+    #[test]
+    fn the_base_under_a_slab_on_grade() {
+        let b = |s: &str| base_of(s);
+        assert_eq!(b("5\" CONCRETE SLAB ON GRADE WITH 15 MIL VAPOR RETARDER OVER 6\" CRUSHED STONE BASE."), Some((6.0, "crushed stone base".into())));
+        assert_eq!(b("S4. SLABS TO BEAR ON A 6-INCH THICK COMPACTED LAYER OF 3/4\" CLEAN LIMESTONE"), Some((6.0, "clean limestone".into())));
+        assert_eq!(b("5. Provide a granular layer at least 6\" thick under all floor slabs."), Some((6.0, "granular layer".into())));
+        assert_eq!(b("SLAB SUPPORT: MINIMUM 5\u{201d} LAYER OF GRANULAR BASE CONSISTING OF WASHED STONE"), Some((5.0, "granular base".into())));
+        assert_eq!(b("(6\" gravel by others)"), Some((6.0, "gravel by others".into())));
+        // An aggregate's size, a structural fill's depth, no base word: none.
+        assert_eq!(b("3/4\" CLEAN LIMESTONE"), None);
+        assert_eq!(b("SLAB SUPPORTED ON 30 INCHES OF ENGINEERED STRUCTURAL FILL"), None);
+        assert_eq!(b("4\" CONC. SLAB ON GRADE"), None);
+        for s in ["\"\"\"", "GRAVEL\"", "-INCH GRAVEL", &"4\" GRAVEL ".repeat(400)] {
+            let _ = base_of(s);
+        }
+    }
+
+    #[test]
+    fn a_note_about_the_slab_on_grade_wherever_printed() {
+        assert!(on_grade_note("1. 5\" CONCRETE SLAB ON GRADE OVER 6\" CRUSHED STONE BASE"));
+        assert!(on_grade_note("15 MIL VAPOR RETARDER UNDER ALL SLABS"));
+        assert!(on_grade_note("MINIMUM 6\" LAYER OF GRANULAR BASE"));
+        // A slab not on grade (a roof framing plan's), a note of no slab.
+        assert!(!on_grade_note("6\" CONCRETE SLAB AT MECH. PLATFORM"));
+        assert!(!on_grade_note("2X10 RAFTERS @ 16\" O.C."));
+    }
+
+    #[test]
+    fn a_storey_on_grade_is_framed_only_where_its_framing_is_documented() {
+        let rules = super::super::tradeatoms::Rules::default();
+        let cx = Context { spec: None, rules: &rules, default_in: 6.0, slab_everywhere: false };
+        let l1 = level("1", 0.0, None);
+        // A lone sheathing note: the storey on grade stays a slab (the trade's, a default), the
+        // note listed as not its floor.
+        let a = resolve(&l1, true, &[("1/2\" SHEATHING,".into(), "1 plan".into())], &cx);
+        assert!(!a.framed, "{a:?}");
+        assert_eq!((a.thickness_in(), a.status()), (4.0, Status::Default));
+        assert!(a.notes.iter().any(|n| n.contains("not the floor of a storey on grade")), "{:?}", a.notes);
+        // Its joists named: a framed floor over a crawl space.
+        let a = resolve(&l1, true, &[("3/4\" T&G PLYWOOD SUBFLOOR ON 2X10 JOISTS @ 16\" O.C.".into(), "1 plan".into())], &cx);
+        assert!(a.framed, "{a:?}");
+        assert_eq!(a.deck_in(), Some(0.75));
+        // A storey above framed by a sheathing note as before.
+        let a = resolve(&level("2", 10.0, None), false, &[("3/4\" SHEATHING".into(), "2 plan".into())], &cx);
+        assert!(a.framed);
+    }
+
+    #[test]
+    fn disagreeing_slab_notes_take_the_structural_slab_on_grade_and_say_so() {
+        let rules = super::super::tradeatoms::Rules::default();
+        let sp: BuildingSpec = serde_json::from_value(json!({
+            "version": 1, "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10}],
+            "floor_notes": [
+                {"level": "L1", "text": "4\" CONC. SLAB ON GRADE", "source": "A-720"},
+                {"level": "L1", "text": "4\" CONC. SLAB ON GRADE, SEE STRUCT.", "source": "A-720"},
+                {"level": "L1", "text": "8\" THICK CONC SLAB REINF", "source": "S-930"},
+                {"level": "L1", "text": "5\" THICK CONC SLAB-ON-GRADE", "source": "S-920"}
+            ]
+        }))
+        .unwrap();
+        let cx = Context { spec: Some(&sp), rules: &rules, default_in: 6.0, slab_everywhere: false };
+        let a = resolve(&level("L1", 0.0, None), true, &[], &cx);
+        assert_eq!((a.framed, a.thickness_in(), a.status()), (false, 5.0, Status::Documented), "{a:?}");
+        assert!(a.basis().contains("S-920"), "{}", a.basis());
+        let why = a.notes.iter().find(|n| n.contains("disagree")).cloned().unwrap_or_default();
+        assert!(why.contains("4\"") && why.contains("A-720") && why.contains("8\"") && why.contains("used 5\""), "{why}");
+        // Among one sheet's notes, the thickness the most give.
+        assert_eq!(sheet_rank("S-920"), 0);
+        assert_eq!(sheet_rank("A-720"), 1);
+        assert_eq!(sheet_rank("M-1"), 2);
+        assert_eq!(sheet_rank(""), 1);
+    }
+
+    #[test]
+    fn a_pages_stacked_and_numbered_notes_are_joined() {
+        use cadaddy_mepfix::sheet_facts::TextItem;
+        let t = |v: &str, x: f64, y: f64, h: f64| TextItem { value: v.into(), at: Vec2::new(x, y), height: h, rotation: 0.0 };
+        let texts = vec![
+            // A section's callout, centred one line under another.
+            t("5\" conc. slab on", 750.0, 500.0, 9.5),
+            t("grade over vapor", 746.0, 489.0, 9.5),
+            t("retarder and base,", 740.0, 478.0, 9.5),
+            t("see struct.", 772.0, 467.0, 9.5),
+            // Another callout beside it, not under it.
+            t("4\" CMU WALL", 1200.0, 489.0, 9.5),
+            // General notes: a numbered note's next line joined, the next note its own.
+            t("1. SLABS ON GRADE SHALL BE 6\" THICK, REINFORCED WITH 6x6 W2.9xW2.9 WWR,", 10.0, 900.0, 10.0),
+            t("OVER 10-MIL VAPOR BARRIER.", 30.0, 887.0, 10.0),
+            t("2. SLAB SUPPORT: MINIMUM 5\" LAYER OF GRANULAR BASE", 10.0, 874.0, 10.0),
+            t("CONSISTING OF WASHED STONE.", 30.0, 861.0, 10.0),
+        ];
+        let keep = |s: &str| is_slab_note(s) || base_of(s).is_some() || s.to_ascii_uppercase().contains("VAPOR");
+        let notes = page_notes(&texts, &keep);
+        assert!(notes.contains(&"5\" conc. slab on grade over vapor retarder and base, see struct.".to_string()), "{notes:?}");
+        assert!(
+            notes.contains(&"1. SLABS ON GRADE SHALL BE 6\" THICK, REINFORCED WITH 6x6 W2.9xW2.9 WWR, OVER 10-MIL VAPOR BARRIER.".to_string()),
+            "{notes:?}"
+        );
+        assert!(notes.iter().any(|n| n.starts_with("2. SLAB SUPPORT") && !n.contains("1.")), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("CMU")), "{notes:?}");
+        assert!(starts_note("SG4. THE SLAB") && starts_note("A. SLABS") && starts_note("12) X") && !starts_note("4\" SLAB"));
     }
 
     #[test]

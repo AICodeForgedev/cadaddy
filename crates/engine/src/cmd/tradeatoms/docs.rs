@@ -664,27 +664,8 @@ fn concrete_facts(text: &str, up: &str, lines: &[(usize, &str)], title: &str, sr
             out.push(Fact::new("concrete.tendon_spacing_ft", format!("{}' o.c.", num_text(v)), Some(v), &src(*at), l));
         }
         // Vapor barrier: `15 MIL` beside VAPOR.
-        if u.contains("VAPOR")
-            && u.contains("MIL")
-            && let Some(i) = u.find("MIL")
-        {
-            let num: String = u
-                .get(..i)
-                .unwrap_or_default()
-                .trim_end()
-                .trim_end_matches('-')
-                .chars()
-                .rev()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            if let Ok(v) = num.parse::<f64>()
-                && (4.0..=40.0).contains(&v)
-            {
-                out.push(Fact::new("concrete.vapor_mil", format!("{} mil", num_text(v)), Some(v), &src(*at), l));
-            }
+        if let Some(v) = vapor_mil(&u) {
+            out.push(Fact::new("concrete.vapor_mil", format!("{} mil", num_text(v)), Some(v), &src(*at), l));
         }
         // Slab thickness: `5" SLAB`, `5" THICK SLAB`, `SLAB THICKNESS = 5"`.
         if u.contains("SLAB")
@@ -706,6 +687,59 @@ fn concrete_facts(text: &str, up: &str, lines: &[(usize, &str)], title: &str, sr
             out.push(Fact::new("concrete.underlayment_in", format!("{}\" underlayment", num_text(v)), Some(v), &src(*at), l));
         }
     }
+}
+
+/// A vapor barrier's mils in a line (upper case): `15 MIL` beside VAPOR (`10-MIL VAPOR
+/// RETARDER`).
+fn vapor_mil(u: &str) -> Option<f64> {
+    if !u.contains("VAPOR") {
+        return None;
+    }
+    let i = u.find("MIL")?;
+    let num: String =
+        u.get(..i)?.trim_end().trim_end_matches('-').chars().rev().take_while(char::is_ascii_digit).collect::<String>().chars().rev().collect();
+    num.parse::<f64>().ok().filter(|v| (4.0..=40.0).contains(v))
+}
+
+/// What one of the drawings' notes says of the slab on grade under the lowest storey: its vapor
+/// barrier (`15 MIL VAPOR BARRIER`), its welded wire (`6x6 W2.9xW2.9 WWR`) and its granular base
+/// (`6" CRUSHED STONE BASE`), each from `source` (the sheet).
+pub(crate) fn slab_note_facts(text: &str, source: &str) -> Vec<Fact> {
+    let u = text.to_ascii_uppercase().replace(['\u{201d}', '\u{2033}'], "\"").split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = Vec::new();
+    if let Some(v) = vapor_mil(&u) {
+        out.push(Fact::new("concrete.vapor_mil", format!("{} mil", num_text(v)), Some(v), source, text));
+    }
+    if let Some(st) = wire_style(&u) {
+        out.push(Fact::new("concrete.mesh", st, None, source, text));
+    }
+    if let Some((v, what)) = super::super::floorasm::base_of(text) {
+        out.push(Fact::new("concrete.base_in", format!("{}\" {what}", num_text(v)), Some(v), source, text));
+    }
+    out
+}
+
+/// The slab on grade's facts the drawings' notes give it (the spec's floor notes for the lowest
+/// storey, structural sheets first): its vapor barrier, welded wire and granular base, the first
+/// note to give each. A key the trades' documents already give is theirs (a submittal or a
+/// specification section beats a drawing's note).
+pub(crate) fn slab_notes_facts(sp: &BuildingSpec, have: &[Fact]) -> Vec<Fact> {
+    let lowest = sp
+        .levels
+        .iter()
+        .filter(|l| l.sheet.is_none() && l.elevation_ft.is_finite() && !super::super::wallgen::roof_level(&sp.levels, &l.name))
+        .min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft));
+    let Some(lowest) = lowest else { return Vec::new() };
+    let mut out: Vec<Fact> = Vec::new();
+    for n in sp.floor_notes_of(&lowest.name).into_iter().take(64) {
+        let src = if n.source.is_empty() { format!("{} floor notes", lowest.name) } else { n.source.clone() };
+        for f in slab_note_facts(&n.text, &src) {
+            if !have.iter().chain(out.iter()).any(|h| h.key == f.key) {
+                out.push(f);
+            }
+        }
+    }
+    out
 }
 
 /// The spacing printed after one of `leads` (`4'-0"`, `48"`), feet.
@@ -1714,6 +1748,19 @@ pub(crate) fn compare(facts: &[Fact], ix: &super::super::mepatoms::Index, level:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drawing_notes_slab_on_grade_facts() {
+        let f = slab_note_facts("5\" CONCRETE SLAB ON GRADE WITH 10 MIL VAPOR RETARDER OVER 6\" CRUSHED STONE BASE.", "S-1");
+        let get = |k: &str| f.iter().find(|x| x.key == k).map(|x| (x.number, x.value.clone(), x.source.clone()));
+        assert_eq!(get("concrete.vapor_mil"), Some((Some(10.0), "10 mil".into(), "S-1".into())));
+        assert_eq!(get("concrete.base_in").map(|x| x.0), Some(Some(6.0)));
+        let f = slab_note_facts("SLABS ON GRADE SHALL BE 6\" THICK, REINFORCED WITH 6x6 W2.9xW2.9 WWR, OVER 10-MIL VAPOR BARRIER.", "S-1");
+        assert!(f.iter().any(|x| x.key == "concrete.mesh" && x.value == "6x6-W2.9xW2.9"), "{f:?}");
+        assert!(f.iter().any(|x| x.key == "concrete.vapor_mil" && x.number == Some(10.0)), "{f:?}");
+        assert!(slab_note_facts("TYPE C2 FLOOR: W.W.F. AND 15 MIL VAPOR BARRIER, POLISHED", "A-0").iter().any(|x| x.number == Some(15.0)));
+        assert!(slab_note_facts("VAPOR PROOF FIXTURE", "E-1").is_empty());
+    }
 
     fn facts(text: &str, title: &str) -> Vec<Fact> {
         let mut out = Vec::new();

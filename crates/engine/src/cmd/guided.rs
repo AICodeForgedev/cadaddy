@@ -35039,6 +35039,23 @@ fn pages_where(job: &GuidedJob, want: &dyn Fn(&str, &str, &str, &str) -> bool) -
     sheet_pages_ranked(job, &rank, true, MAX_PAGES_READ_AGAIN, &BTreeSet::new())
 }
 
+/// Whether the number the job gave a sheet is a sheet number (not a page known only by its
+/// file): `E-6`, `A122`, `FP-1.1`, and a designator dotted to its number as some sets print
+/// them (`S.0`, `S.1`, Q6771).
+fn set_sheet_number(number: &str) -> bool {
+    if cadaddy_mepfix::sheet_facts::is_sheet_number(number) {
+        return true;
+    }
+    let t = number.trim();
+    let letters = t.chars().take_while(char::is_ascii_uppercase).count();
+    let rest = t.get(letters..).and_then(|r| r.strip_prefix('.')).unwrap_or("");
+    (1..=3).contains(&letters)
+        && !rest.is_empty()
+        && rest.len() <= 5
+        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
 /// The set's sheets `rank` keeps (by number, discipline, type and title; lower ranks first, then
 /// by number), read again from the PDFs: those that aren't plans (`plans`: plans too), at most
 /// `cap`, none of `skip`.
@@ -35063,7 +35080,7 @@ fn sheet_pages_ranked(
             let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
             let kind = if text("type").is_empty() { text("sheet_type") } else { text("type") };
             let number = c.get("number").and_then(Value::as_str).unwrap_or("").trim().to_string();
-            if (kind.contains("plan") && !plans) || !cadaddy_mepfix::sheet_facts::is_sheet_number(&number) || skip.contains(&number) {
+            if (kind.contains("plan") && !plans) || !set_sheet_number(&number) || skip.contains(&number) {
                 return None;
             }
             let title = c.get("title").and_then(Value::as_str).unwrap_or("");
@@ -39406,34 +39423,91 @@ fn floor_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
     let notes = super::floorasm::plan_notes(s.doc()?);
     let lowest = storeys.first().map(|l| l.0.clone());
     let no_level = |r: &SheetRegion| r.level.trim().is_empty() && r.levels.iter().all(|l| l.trim().is_empty());
+    // The storey on grade's slab is read from every sheet that prints it, not only the first
+    // discipline's (the notes disagreeing are picked between by rank when its floor is built,
+    // Q6771), with the notes giving its vapor barrier, welded wire or base.
+    let grade_texts: Vec<(String, cadaddy_geom::Vec2)> = match lowest {
+        Some(_) => {
+            let ents: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = s
+                .doc()?
+                .model
+                .iter()
+                .filter(|e| {
+                    super::wallgen::made_as(e).is_none() && matches!(e.kind, cadaddy_doc::EntityKind::Text(_) | cadaddy_doc::EntityKind::MText(_))
+                })
+                .take(2_000_000)
+                .collect();
+            super::perceive::texts(&ents)
+                .into_iter()
+                .filter(|(_, t, _, _)| !super::tradeatoms::slab_note_facts(t, "").is_empty() && !super::floorasm::is_floor_note(t))
+                .take(400)
+                .map(|(_, t, at, _)| (t, at))
+                .collect()
+        }
+        None => Vec::new(),
+    };
     for (floor, _) in storeys.iter().take(200) {
         let of_level =
             |r: &SheetRegion| std::iter::once(&r.level).chain(r.levels.iter()).any(|l| !l.is_empty() && level_name(l).eq_ignore_ascii_case(floor));
         let general = lowest.as_deref() == Some(floor.as_str());
-        for (discipline, unlevelled) in [("S", false), ("A", false), ("S", true)] {
-            if unlevelled && !general {
+        let mut all: Vec<cadaddy_walk3d::FloorNote> = Vec::new();
+        // The level's own S and A sheets; for the storey on grade, the S sheets that name no level
+        // (their slab notes), then those of another level (a foundation plan shared with the roof
+        // framing: their slab-on-grade notes).
+        for (discipline, pass) in [("S", 0u8), ("A", 0), ("S", 1), ("S", 2)] {
+            if pass > 0 && !general {
                 continue;
             }
             let mut found: Vec<cadaddy_walk3d::FloorNote> = Vec::new();
             for r in job.sheet_regions.iter().filter(|r| {
-                r.not_built.is_empty() && r.discipline.eq_ignore_ascii_case(discipline) && if unlevelled { no_level(r) } else { of_level(r) }
+                r.not_built.is_empty()
+                    && r.discipline.eq_ignore_ascii_case(discipline)
+                    && match pass {
+                        0 => of_level(r),
+                        1 => no_level(r),
+                        _ => !no_level(r) && !of_level(r),
+                    }
             }) {
                 let b = rect(r.area.unwrap_or(r.rect));
-                for (t, _) in notes.iter().filter(|(_, at)| b.contains(*at)).filter(|(t, _)| !unlevelled || super::floorasm::is_slab_note(t)) {
+                let mine = notes.iter().filter(|(_, at)| b.contains(*at)).filter(|(t, _)| match pass {
+                    0 => true,
+                    1 => super::floorasm::is_slab_note(t),
+                    _ => super::floorasm::on_grade_note(t),
+                });
+                let facts = grade_texts
+                    .iter()
+                    .filter(|_| general)
+                    .filter(|(_, at)| b.contains(*at))
+                    .filter(|(t, _)| pass < 2 || super::floorasm::on_grade_note(t));
+                for (t, _) in mine.chain(facts) {
                     let text: String = t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
-                    if found.len() < 16 && !found.iter().any(|n| n.text == text) {
+                    if found.len() < 16 && !found.iter().chain(all.iter()).any(|n| n.text == text && n.source == r.number) {
                         found.push(cadaddy_walk3d::FloorNote { level: floor.clone(), text, source: r.number.clone() });
                     }
                 }
             }
-            if !found.is_empty() {
-                sp.floor_notes.retain(|x| !x.level.eq_ignore_ascii_case(floor));
-                out.push(
-                    json!({"level": floor, "floor_notes": found.iter().map(|n| json!({"text": n.text, "sheet": n.source})).collect::<Vec<_>>()}),
-                );
-                sp.floor_notes.extend(found);
+            all.extend(found);
+            if !general && !all.is_empty() {
                 break;
             }
+        }
+        if general {
+            // The notes, sections, details and cover sheets that print the slab on grade, read
+            // again from their files (the job's drawing keeps the plans).
+            for (number, text) in slab_documents(job) {
+                if all.len() < MAX_GRADE_NOTES && !all.iter().any(|n| n.text == text && n.source == number) {
+                    all.push(cadaddy_walk3d::FloorNote { level: floor.clone(), text, source: number });
+                }
+            }
+            // Structural sheets first (a fact the first note gives wins).
+            all.sort_by_key(|n| u8::from(!cadaddy_mepfix::sheet_facts::discipline_of(&n.source).eq_ignore_ascii_case("S")));
+        }
+        if !all.is_empty() {
+            sp.floor_notes.retain(|x| !x.level.eq_ignore_ascii_case(floor));
+            let shown: Vec<String> = all.iter().take(8).map(|n| format!("{} ({})", n.text.chars().take(80).collect::<String>(), n.source)).collect();
+            progress_line(&format!("  floor notes: {floor}: {} read: {}", all.len(), shown.join("; ")));
+            out.push(json!({"level": floor, "floor_notes": all.iter().map(|n| json!({"text": n.text, "sheet": n.source})).collect::<Vec<_>>()}));
+            sp.floor_notes.extend(all);
         }
     }
     if out.is_empty() {
@@ -39441,6 +39515,45 @@ fn floor_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
     }
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     Ok(json!({"floors": out}))
+}
+
+/// Most notes kept for the storey on grade's floor, most sheets read again for them.
+const MAX_GRADE_NOTES: usize = 48;
+const MAX_SLAB_PAGES: usize = 24;
+
+/// The notes about the slab on grade the set prints off its plans (Q6771): the structural
+/// sheets' general notes, sections and details, the architectural sections and details, and the
+/// cover and general sheets' scope notes, each read again from its file: (sheet, note). Each
+/// note's lines are joined ([`super::floorasm::page_notes`]); kept are those giving a slab, or
+/// its vapor barrier, welded wire or base.
+fn slab_documents(job: &GuidedJob) -> Vec<(String, String)> {
+    let rank = |_: &str, discipline: &str, kind: &str, title: &str| {
+        let t = title.to_ascii_uppercase();
+        let notes = kind.contains("schedule") || kind.contains("specification") || t.contains("NOTES");
+        let cut = ["detail", "section"].iter().any(|k| kind.contains(k)) || t.contains("SECTION") || t.contains("DETAIL");
+        match discipline {
+            "s" if notes => Some(0),
+            "s" if cut => Some(1),
+            "s" => Some(2),
+            "a" if cut => Some(3),
+            "a" | "g" if kind.contains("cover") || notes => Some(4),
+            "g" | "t" => Some(5),
+            _ if kind.contains("cover") => Some(5),
+            _ => None,
+        }
+    };
+    let pages = sheet_pages_ranked(job, &rank, false, MAX_SLAB_PAGES, &BTreeSet::new());
+    let keep = |t: &str| super::floorasm::is_slab_note(t) || !super::tradeatoms::slab_note_facts(t, "").is_empty();
+    let mut out = Vec::new();
+    for (number, d) in &pages {
+        for note in super::floorasm::page_notes(&cadaddy_mepfix::sheet_facts::texts(d), &keep) {
+            if out.len() >= MAX_GRADE_NOTES {
+                return out;
+            }
+            out.push((number.clone(), note.chars().take(240).collect()));
+        }
+    }
+    out
 }
 
 fn building_levels(job: &GuidedJob) -> Vec<Value> {
@@ -56561,8 +56674,19 @@ mod tests {
         assert_eq!(back.floor_framing, sp.floor_framing);
     }
 
+    #[test]
+    fn a_designator_dotted_to_its_number_is_a_sheet_number() {
+        for n in ["S.0", "S.1", "A.2.1", "E-6", "A122", "FP-1.1"] {
+            assert!(set_sheet_number(n), "{n}");
+        }
+        for n in ["", "S.", ".1", "S.X", "drawings.pdf#8", "ABCD.1", "S.123456"] {
+            assert!(!set_sheet_number(n), "{n}");
+        }
+    }
+
     /// Q6408: each storey's notes that say what its floor is built of (the lowest's slab among
-    /// them) come from its structural sheets, else its architectural ones, never another trade's.
+    /// them) come from its structural sheets, else its architectural ones, never another trade's;
+    /// the storey on grade's slab notes from every structural sheet that prints one (Q6771).
     #[test]
     fn floor_documents_read_each_storeys_floor_notes_from_its_own_sheets() {
         let mut s = Session::new();
@@ -56571,8 +56695,8 @@ mod tests {
         };
         t(&mut s, [10.0, 20.0], "4\" POST-TENSIONED SLAB ON GRADE");
         t(&mut s, [10.0, 40.0], "SEE ARCHITECTURAL FOR FINISHES");
-        // A structural general notes sheet (no level): only for a lowest storey its own sheets
-        // say nothing of; here they do.
+        // A structural general notes sheet (no level): its slab notes are the storey on grade's
+        // too (the floor picks between them when it is built, Q6771), not its topping note.
         t(&mut s, [7010.0, 20.0], "5\" CONCRETE SLAB ON GRADE");
         t(&mut s, [7010.0, 40.0], "3/4\" GYPSUM CONCRETE TOPPING AT CORRIDORS");
         t(&mut s, [1010.0, 20.0], "3/4\" GYPSUM CONCRETE ON 3/4\" SHEATHING ON 11 7/8\" I-JOISTS");
@@ -56604,7 +56728,11 @@ mod tests {
         let out = floor_documents(&mut s, &job).unwrap();
         let (sp, _) = super::super::bspec::current(&s, "test").unwrap();
         let notes = |l: &str| sp.floor_notes_of(l).iter().map(|n| (n.source.clone(), n.text.clone())).collect::<Vec<_>>();
-        assert_eq!(notes("Level 1"), vec![("S-1".to_string(), "4\" POST-TENSIONED SLAB ON GRADE".to_string())], "{out}");
+        assert_eq!(
+            notes("Level 1"),
+            vec![("S-1".to_string(), "4\" POST-TENSIONED SLAB ON GRADE".to_string()), ("S-0".to_string(), "5\" CONCRETE SLAB ON GRADE".to_string())],
+            "{out}"
+        );
         assert_eq!(notes("Level 2"), vec![("S-2".to_string(), "3/4\" GYPSUM CONCRETE ON 3/4\" SHEATHING ON 11 7/8\" I-JOISTS".to_string())]);
         assert_eq!(notes("Level 3"), vec![("A-3".to_string(), "3/4\" GYPSUM CONCRETE TOPPING".to_string())]);
         assert!(notes("Roof").is_empty());

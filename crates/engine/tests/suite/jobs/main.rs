@@ -72,6 +72,7 @@ mod fixturekinds;
 mod fixtureonsymbol;
 mod floor_assembly_layers;
 mod floorassembly;
+mod floornotes;
 mod floorboxfeed;
 mod floorjoists;
 mod followups_626;
