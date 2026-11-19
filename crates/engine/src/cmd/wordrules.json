@@ -5512,6 +5512,18 @@
     "DWGS"
    ]
   },
+  "specs.other_documents": {
+   "source": "The words a file name in a project's specifications folder says it is another kind of document by (calculations, a geotechnical or soils report, energy-code compliance), matched at a word's start (`calc` = Calcs, Calculations); such a file is not read as the specification (Q6681). (construction document practice)",
+   "words": [
+    "calc",
+    "geotech",
+    "soils report",
+    "subsurface",
+    "comcheck",
+    "energy compliance",
+    "energy code compliance"
+   ]
+  },
   "specs.product_divisions": {
    "source": "The CSI divisions whose sections speak for the model's devices, fixtures and equipment. (MasterFormat divisions; moved from products.rs `PRODUCT_DIVISIONS`)",
    "words": [

@@ -442,11 +442,67 @@ pub(crate) fn names_a_spec(name: &str) -> bool {
 }
 
 /// A file name's section number when it starts with one (`26 27 26 - Wiring Devices.pdf`,
-/// `262726.pdf` → `26 27 26`).
+/// `262726.pdf`, `26-27-26`, `26 2726` → `26 27 26`): six digits in a section number's own
+/// grouping (2+2+2, 2+4, 4+2 or 6, one space, dash, dot or underscore between groups), not run on
+/// into more digits. A date or a project number before a name (`20210412_…`, `736-24-0502-…`)
+/// is no section number (Q6681: such a project manual was taken for a section of Division 20 or
+/// 73 and never read).
 fn section_of_name(name: &str) -> Option<String> {
-    let digits: String = name.chars().take(12).filter(char::is_ascii_digit).take(6).collect();
-    (digits.len() == 6 && name.chars().next().is_some_and(|c| c.is_ascii_digit()))
-        .then(|| format!("{} {} {}", &digits[..2], &digits[2..4], &digits[4..6]))
+    let chars: Vec<char> = name.chars().take(16).collect();
+    let mut groups: Vec<usize> = Vec::new();
+    let mut digits = String::new();
+    let mut i = 0usize;
+    loop {
+        let run: String = chars.get(i..).unwrap_or_default().iter().take_while(|c| c.is_ascii_digit()).collect();
+        if run.is_empty() {
+            return None;
+        }
+        i += run.len();
+        groups.push(run.len());
+        digits.push_str(&run);
+        if digits.len() >= 6 {
+            break;
+        }
+        // One separator, then the next group.
+        match chars.get(i) {
+            Some(' ' | '-' | '.' | '_') if chars.get(i + 1).is_some_and(char::is_ascii_digit) => i += 1,
+            _ => return None,
+        }
+    }
+    let grouped = matches!(groups.as_slice(), [6] | [2, 2, 2] | [2, 4] | [4, 2]);
+    (grouped && digits.len() == 6).then(|| format!("{} {} {}", &digits[..2], &digits[2..4], &digits[4..6]))
+}
+
+/// The kind of document a file's name says it is when that is not a specification
+/// (calculations, a geotechnical report, energy compliance: `specs.other_documents`), the word
+/// that says so.
+fn names_other_document(name: &str) -> Option<&'static str> {
+    let up = name.to_uppercase();
+    cadaddy_mepfix::wordrules::words("specs.other_documents").iter().copied().find(|w| {
+        let w = w.to_uppercase();
+        up.match_indices(&w).any(|(at, _)| up.get(..at).and_then(|b| b.chars().next_back()).is_none_or(|c| !c.is_alphabetic()))
+    })
+}
+
+/// A file's first pages as text, to tell whether it reads as a specification: a PDF's first
+/// [`SNIFF_PAGES`] (none for a PDF whose first page is a drawing sheet's size), a text file's
+/// first 256 KiB. None: too big or unreadable.
+fn sniff_text(c: &std::path::Path) -> Option<String> {
+    if std::fs::metadata(c).map_or(true, |m| m.len() > MAX_SNIFF_BYTES) {
+        return None;
+    }
+    let bytes = crate::readfile::read(c).ok()?;
+    if c.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) {
+        // A drawing sheet is no page of a book: a PDF whose first page is bigger than one
+        // (another print set beside the prints) is not imported page by page to be read
+        // (Q6329: 40 such sheets took 5 s of a job that built nothing).
+        if !book_sized(&bytes) {
+            return Some(String::new());
+        }
+        Some(super::spec_import::pdf_text_pages(&bytes, &c.to_string_lossy(), SNIFF_PAGES).unwrap_or_default())
+    } else {
+        Some(String::from_utf8_lossy(bytes.get(..bytes.len().min(256 * 1024)).unwrap_or_default()).to_string())
+    }
 }
 
 /// Whether a text reads as a specification: a CSI section header (`SECTION 26 05 19 - …`) with
@@ -566,22 +622,8 @@ pub(crate) fn find_project_specs(prints: &str, submittals: &[String], sniff: boo
         if opened >= MAX_SNIFFED {
             break;
         }
-        if std::fs::metadata(&c).map_or(true, |m| m.len() > MAX_SNIFF_BYTES) {
-            continue;
-        }
+        let Some(text) = sniff_text(&c) else { continue };
         opened += 1;
-        let Ok(bytes) = crate::readfile::read(&c) else { continue };
-        let text = if c.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) {
-            // A drawing sheet is no page of a book: a PDF whose first page is bigger than one
-            // (another print set beside the prints) is not imported page by page to be read
-            // (Q6329: 40 such sheets took 5 s of a job that built nothing).
-            if !book_sized(&bytes) {
-                continue;
-            }
-            super::spec_import::pdf_text_pages(&bytes, &c.to_string_lossy(), SNIFF_PAGES).unwrap_or_default()
-        } else {
-            String::from_utf8_lossy(bytes.get(..bytes.len().min(256 * 1024)).unwrap_or_default()).to_string()
-        };
         if reads_as_spec(&text) {
             out.paths.push(c.to_string_lossy().to_string());
             out.how.push(format!("{}: its pages carry CSI section headers", c.to_string_lossy()));
@@ -804,22 +846,28 @@ pub(crate) fn read_spec_section(text: &str, file: &str) -> Vec<Requirement> {
 
 /// The specification files under `paths` (files or folders, searched below): in a folder, the
 /// files whose name starts with a section number of the product divisions (`26 27 26 - Wiring
-/// Devices.pdf`); a folder with no section files gives its own PDF and text files and those below
-/// named like a specification (a project manual, read section by section); any PDF/text file
-/// given by name.
+/// Devices.pdf`); a folder with no section files is a set of documents ([`spec_choice`]); any
+/// PDF/text file given by name.
 pub(crate) fn spec_files(paths: &[String], only: &[String]) -> Vec<String> {
-    spec_files_by(paths, only, cadaddy_mepfix::wordrules::words("specs.product_divisions"))
+    spec_choice(paths, only, cadaddy_mepfix::wordrules::words("specs.product_divisions")).0
 }
 
 /// The specification section files of `divisions` (`23`, `28`…) among paths and folders.
 pub(crate) fn spec_files_in(paths: &[String], divisions: &[String]) -> Vec<String> {
     let d: Vec<&str> = divisions.iter().map(String::as_str).collect();
-    spec_files_by(paths, &[], &d)
+    spec_choice(paths, &[], &d).0
 }
 
-fn spec_files_by(paths: &[String], only: &[String], divisions: &[&str]) -> Vec<String> {
+/// The specification files under `paths` ([`spec_files`]) and the documents of a specs folder
+/// left out, each with why. A folder with no section files is a set of documents (Q6681): every
+/// one named like a specification or project manual (its own or below) is read as a book; one
+/// named as another kind of document (calculations, a geotechnical report:
+/// `specs.other_documents`) is not; any other of its own files is read when none is named like a
+/// specification, else only when its first pages carry CSI section headers.
+pub(crate) fn spec_choice(paths: &[String], only: &[String], divisions: &[&str]) -> (Vec<String>, Vec<(String, String)>) {
     let is_doc = |p: &std::path::Path| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf") || x.eq_ignore_ascii_case("txt"));
     let mut out = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
     for given in paths {
         let path = std::path::Path::new(given.trim());
         if path.is_dir() {
@@ -829,9 +877,33 @@ fn spec_files_by(paths: &[String], only: &[String], divisions: &[&str]) -> Vec<S
             let name_of = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let numbered: Vec<(&std::path::PathBuf, String)> = docs.iter().filter_map(|p| section_of_name(&name_of(p)).map(|s| (p, s))).collect();
             if numbered.is_empty() {
-                // A manual: the folder's own files, and the ones below named like one.
+                // A set of documents: the ones named like a specification, then the folder's
+                // own others by what they are.
+                let named: Vec<&std::path::PathBuf> = docs.iter().filter(|p| names_a_spec(&name_of(p))).collect();
+                let mut sniffed = 0usize;
                 for p in docs.iter().filter(|p| p.parent() == Some(path) || names_a_spec(&name_of(p))) {
-                    out.push(p.to_string_lossy().to_string());
+                    let name = name_of(p);
+                    let keep = if names_a_spec(&name) {
+                        Ok(())
+                    } else if let Some(word) = names_other_document(&name) {
+                        Err(format!("named as another kind of document ({word}), not a specification"))
+                    } else if named.is_empty() {
+                        Ok(())
+                    } else if sniffed < MAX_SNIFFED {
+                        sniffed += 1;
+                        if sniff_text(p).is_some_and(|t| reads_as_spec(&t)) {
+                            Ok(())
+                        } else {
+                            Err("beside a file named like the specification, and its first pages carry no CSI section headers".to_string())
+                        }
+                    } else {
+                        Err("beside a file named like the specification; more files than are looked into".to_string())
+                    };
+                    match keep {
+                        Ok(()) => out.push(p.to_string_lossy().to_string()),
+                        Err(why) if skipped.len() < MAX_SPEC_FILES => skipped.push((p.to_string_lossy().to_string(), why)),
+                        Err(_) => {}
+                    }
                 }
                 continue;
             }
@@ -847,7 +919,7 @@ fn spec_files_by(paths: &[String], only: &[String], divisions: &[&str]) -> Vec<S
     }
     out.dedup();
     out.truncate(MAX_SPEC_FILES);
-    out
+    (out, skipped)
 }
 
 /// A switch's configuration and whether it dims, two fields apart (a 3-way dimmer is both): its
@@ -988,7 +1060,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let only: Vec<String> =
         p.get("sections").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).take(200).collect();
-    let files = spec_files(&given, &only);
+    let (files, skipped) = spec_choice(&given, &only, cadaddy_mepfix::wordrules::words("specs.product_divisions"));
+    // Each file read and the sections it gave.
+    let mut files_read: Vec<Value> = Vec::new();
     // Every section's requirements.
     let mut reqs: Vec<Requirement> = Vec::new();
     let mut sections = Vec::new();
@@ -1009,7 +1083,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     for f in &files {
         let name = std::path::Path::new(f).file_stem().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
         // A file not named for one section may hold many (a project manual): all its pages.
-        let book = section_of_name(&name).is_none();
+        let book = section_of_name(&name).is_none() || names_a_spec(&name);
+        let before = read.len();
         let pages = if book { MAX_BOOK_PAGES } else { 200 };
         let text = match spec_text(f, pages) {
             Ok(t) => t,
@@ -1035,6 +1110,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+            files_read.push(json!({"file": name, "sections": read.len().saturating_sub(before)}));
             continue;
         }
         // A manual: every section is read (in any division); the product divisions' (or those
@@ -1060,6 +1136,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             }
             reqs.extend(got);
         }
+        files_read.push(json!({"file": name, "sections": read.len().saturating_sub(before)}));
     }
     // The sheets the manual points to: each is its division's specification, read as its text
     // (`sheets`: where each sheet's page is, the job's print set gives it).
@@ -1240,6 +1317,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         "product_sections": product_sections,
         "division_sheets": pointed,
         "files": files.len(),
+        "files_read": files_read,
+        "files_skipped": skipped.iter().map(|(f, why)| {
+            let name = std::path::Path::new(f).file_stem().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
+            json!({"file": name, "why": why})
+        }).collect::<Vec<_>>(),
         "requirements": reqs.len(),
         "kinds_specified": kinds,
         "elements": changed,
@@ -1577,6 +1659,62 @@ PART 1 - GENERAL
         let files = spec_files(&[r.join("Specs").to_string_lossy().to_string()], &[]);
         assert_eq!(files.len(), 1, "{files:?}");
         assert!(files[0].ends_with("26 27 26 - Wiring Devices.txt"));
+    }
+
+    /// Q6681: a file name's leading date or project number is no section number: only six
+    /// digits in a section's own grouping (`26 27 26`, `26-27-26`, `262726`, `26 2726`) are.
+    #[test]
+    fn a_date_or_project_number_is_no_section_number() {
+        for (name, want) in [
+            ("26 27 26 - Wiring Devices", Some("26 27 26")),
+            ("262726", Some("26 27 26")),
+            ("26-27-26 Wiring Devices", Some("26 27 26")),
+            ("26_27_26", Some("26 27 26")),
+            ("26 2726 Wiring Devices", Some("26 27 26")),
+            ("262726.01 - Sample Devices", Some("26 27 26")),
+            ("20210412_Sample Job_Project Manual", None),
+            ("123-45-6789-ABC SAMPLE PROJECT MANUAL", None),
+            ("2024 Sample Spec Book", None),
+            ("2627261 Sample", None),
+        ] {
+            assert_eq!(section_of_name(name).as_deref(), want, "{name}");
+        }
+    }
+
+    /// Q6681: a specs folder is a set of documents: its project manual is read whatever number
+    /// or date starts its name, as a whole book; a calculations packet beside it is not taken as
+    /// the specification; the result names each file read and the sections it gave.
+    #[test]
+    fn a_specs_folder_reads_its_manual_not_its_calcs() {
+        let calcs = "STRUCTURAL CALCULATIONS\nSAMPLE OFFICE BUILDING\nLOAD CASE 1: DEAD + LIVE\nSECTION A-A: 2X8 @ 16 IN. O.C.\n";
+        for (tag, manual, others) in [
+            ("dated", "20210412_Sample Job_Project Manual.txt", vec!["20210412_Sample Job_Struct Calcs.txt"]),
+            ("projno", "123-45-6789-ABC SAMPLE JOB PROJECT MANUAL.txt", vec!["123-45-6789-ABC SAMPLE JOB Structural Calculations.txt"]),
+            ("combined", "Sample Job - Specification Combined.txt", vec!["Sample Job - Structural Calculations.txt", "A1234 Sample Truss Calc.txt"]),
+        ] {
+            let dir = std::env::temp_dir().join(format!("cadaddy-specfolder-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(manual), MANUAL).unwrap();
+            for o in &others {
+                std::fs::write(dir.join(o), calcs).unwrap();
+            }
+            let folder = dir.to_string_lossy().to_string();
+            let files = spec_files(std::slice::from_ref(&folder), &[]);
+            assert_eq!(files.len(), 1, "{tag}: {files:?}");
+            assert!(files[0].ends_with(manual), "{tag}: {files:?}");
+            let mut s = Session::new();
+            let v = s.execute(CMD, &json!({"specs": [folder], "plumbing": false})).expect("bim.products");
+            let alone = s.execute(CMD, &json!({"specs": [dir.join(manual).to_string_lossy()], "plumbing": false})).expect("bim.products");
+            let want = alone["sections_read"].as_array().map_or(0, Vec::len);
+            assert_eq!(want, 3, "{tag}: the manual alone reads all its sections: {}", alone["sections_read"]);
+            assert_eq!(v["sections_read"], alone["sections_read"], "{tag}: the folder reads as the manual passed alone does");
+            assert_eq!(v["files_read"][0]["file"], json!(manual.trim_end_matches(".txt")), "{tag}: {}", v["files_read"]);
+            assert_eq!(v["files_read"][0]["sections"], json!(want), "{tag}: {}", v["files_read"]);
+            let skipped: Vec<&str> = v["files_skipped"].as_array().into_iter().flatten().filter_map(|f| f["file"].as_str()).collect();
+            assert_eq!(skipped.len(), others.len(), "{tag}: the calcs are named as left out: {}", v["files_skipped"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A switch device on Level 1 at `x` (inches): its kind, its mark as the plan reads it and
