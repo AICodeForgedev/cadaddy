@@ -970,7 +970,7 @@ mod tests {
         let walls = vec![partition.clone(), inner.clone(), next.clone()];
         assert_eq!(host_wall(&walls, "L1", &window).map(|w| w.handle), Some(Handle(3)), "the nearest along it across, not the inner layer");
         // With no wall along it, none: its box's long side gives its width.
-        assert!(host_wall(&[partition.clone()], "L1", &window).is_none());
+        assert!(host_wall(std::slice::from_ref(&partition), "L1", &window).is_none());
         // On another level, none.
         assert!(host_wall(&walls, "L2", &window).is_none());
         // A door's box with its leaf open (not lined): the nearest wall whose length passes its
