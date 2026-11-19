@@ -824,6 +824,52 @@ pub(crate) fn place_toward(
     out
 }
 
+/// Gear a room has no wall run long enough for (its box and working space don't fit beside the
+/// doors, Q6703) still stands in it: on its longest square wall, its back on the wall and the box
+/// into the room, the spot nearest the wall's middle clear of the boxes `taken` (else the middle).
+/// The working space in front is what the room gives, for review. `None` only when the outline
+/// has no square wall.
+pub(crate) fn on_longest_wall(outline: &[Vec2], w: f64, d: f64, space_d: f64, gap: f64, taken: &[([f64; 2], [f64; 2])]) -> Option<Placed> {
+    let n = outline.len();
+    let (a, b) = (0..n.min(MAX_SHEET_ITEMS))
+        .filter_map(|i| Some((*outline.get(i)?, *outline.get((i + 1) % n)?)))
+        .filter(|(a, b)| {
+            let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+            a.dist(*b) > 1e-9 && (dx <= 1e-6 * a.dist(*b) || dy <= 1e-6 * a.dist(*b))
+        })
+        // (the first of the longest, in the outline's order)
+        .fold(None, |best: Option<(Vec2, Vec2)>, e| if best.is_none_or(|b| e.0.dist(e.1) > b.0.dist(b.1) + 1e-9) { Some(e) } else { best })?;
+    let len = a.dist(b);
+    let dir = Vec2::new((b.x - a.x) / len, (b.y - a.y) / len);
+    let mid = Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+    let left = Vec2::new(-dir.y, dir.x);
+    let probe = (d.min(len) * 0.5).max(1e-3);
+    let inward = if inside(outline, mid + left * probe) { left } else { left * -1.0 };
+    let at = |start: f64| {
+        let p0 = a + dir * start;
+        let corners = |off0: f64, off1: f64| {
+            let q0 = p0 + inward * off0;
+            let q1 = p0 + dir * w + inward * off1;
+            ([q0.x.min(q1.x), q0.y.min(q1.y)], [q0.x.max(q1.x), q0.y.max(q1.y)])
+        };
+        let (min, max) = corners(0.0, d);
+        let (space_min, space_max) = corners(d, d + space_d);
+        Placed { min, max, space_min, space_max }
+    };
+    let clear = |p: &Placed| taken.iter().all(|(lo, hi)| p.max[0] <= lo[0] + 1e-9 || p.min[0] >= hi[0] - 1e-9 || p.max[1] <= lo[1] + 1e-9 || p.min[1] >= hi[1] - 1e-9);
+    let centre = ((len - w) / 2.0).max(0.0);
+    let step = gap.max(len / 200.0).max(1e-3);
+    // From the middle out, either way along the wall, at most a few hundred spots.
+    let spots = ((len / step).ceil() as usize).min(400);
+    let best = (0..=2 * spots)
+        .map(|k| centre + step * k.div_ceil(2) as f64 * if k % 2 == 0 { 1.0 } else { -1.0 })
+        .filter(|start| *start >= -1e-9 && *start + w <= len.max(w) + 1e-9)
+        .map(at)
+        .find(|p| clear(p))
+        .unwrap_or_else(|| at(centre));
+    [best.min, best.max, best.space_min, best.space_max].iter().flatten().all(|v| v.is_finite()).then_some(best)
+}
+
 /// A room as built: its level, number and name, and its outline on its level's plan (sheet units:
 /// the built outline less the level's stacking move).
 #[derive(Clone, Debug, Default)]
@@ -1623,6 +1669,17 @@ pub(crate) fn plan(
         if sp.mep.equipment.iter().any(|e| e.tag.eq_ignore_ascii_case(&p.panel)) {
             continue;
         }
+        // A bid alternate's panel is kept with its schedule, not built as base bid (Q6703).
+        if super::panelsched::is_alternate(p) {
+            out.unplaced.push((
+                p.panel.clone(),
+                format!(
+                    "a bid alternate's ({}): kept with its schedule, not built as base bid",
+                    p.header.get(super::panelsched::BID_BASIS).map_or("", String::as_str)
+                ),
+            ));
+            continue;
+        }
         let Some(g) = gear.get(&p.panel).filter(|g| g.size_in.iter().all(|v| *v > 0.0)) else {
             out.unplaced.push((p.panel.clone(), "no box size in a gear submittal".into()));
             continue;
@@ -1743,6 +1800,9 @@ pub(crate) fn plan(
         let corner = outline.iter().fold([f64::INFINITY, f64::INFINITY], |m, p| [m[0].min(p.x), m[1].min(p.y)]);
         let mut cursor = corner[0] + 12.0 * inch;
         let mut review_place = BTreeSet::new();
+        // (gear set on the room's longest wall for want of a run long enough, Q6703)
+        let mut short_wall: BTreeSet<String> = BTreeSet::new();
+        let mut boxes: Vec<([f64; 2], [f64; 2])> = placed.iter().flatten().map(|p| (p.min, p.max)).collect();
         for (((tag, g, call), at), feed) in list.iter().zip(placed).zip(&fed_from) {
             let at = match at {
                 Some(at) => at,
@@ -1753,9 +1813,18 @@ pub(crate) fn plan(
                     review_place.insert(tag.clone());
                     Placed { min, max: [min[0] + w, min[1] + dp], space_min: [min[0], min[1] + dp], space_max: [min[0] + w, min[1] + dp + sd] }
                 }
+                // A room with no wall run long enough: on its longest wall, for review; a read
+                // panel is never left out (Q6703).
                 None => {
-                    out.unplaced.push((tag.clone(), format!("{place} has no wall run long enough for it and its working space")));
-                    continue;
+                    let (w, dp) = (g.size_in[1] * inch, g.size_in[2] * inch);
+                    let Some(p) = on_longest_wall(&outline, w, dp, sd, gap, &boxes) else {
+                        out.unplaced.push((tag.clone(), format!("{place} has no square wall to set it on")));
+                        continue;
+                    };
+                    boxes.push((p.min, p.max));
+                    review_place.insert(tag.clone());
+                    short_wall.insert(tag.clone());
+                    p
                 }
             };
             let [h, w, dp] = g.size_in;
@@ -1793,6 +1862,12 @@ pub(crate) fn plan(
             properties.insert(
                 "PLACEMENT".into(),
                 match (&called_basis, review_place.contains(tag)) {
+                    (Some(b), true) if short_wall.contains(tag) => format!(
+                        "review: {place}, {b}, has no wall run long enough for it and its working space; set surface on its longest wall, its working space to confirm"
+                    ),
+                    (None, true) if short_wall.contains(tag) => format!(
+                        "review: {place} has no wall run long enough for it and its working space; set surface on its longest wall, its working space to confirm"
+                    ),
                     (Some(b), true) => format!(
                         "review: {place}, {b}, has no wall run long enough for it and its working space; set at its corner, its place to confirm"
                     ),
@@ -2595,6 +2670,83 @@ mod tests {
         assert!(made[0].1.starts_with("location called in prints: EX-4 panel schedule LOCATION (ELEC 1120)"), "{made:?}");
         assert_eq!(made[1].0, cadaddy_walk3d::Made::Inferred, "{made:?}");
         assert!(made[1].1.starts_with("proposed: no print locates it"), "{made:?}");
+    }
+
+    /// Q6703: a read panel whose room has no wall run long enough for it and its working space
+    /// (a small utility room, a door in its long wall) is still built: surface on the room's
+    /// longest wall beside the others, for review, never left out. A bid alternate's schedule is
+    /// kept, not built as base bid.
+    #[test]
+    fn a_panel_its_room_has_no_wall_run_for_is_set_on_the_longest_wall_for_review() {
+        use cadaddy_walk3d::{BuildingSpec, PanelSchedule};
+        let mut sp = BuildingSpec { units_per_foot: 12.0, ..BuildingSpec::default() };
+        sp.levels = serde_json::from_value(serde_json::json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 10.0}]))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let sched = |tag: &str| {
+            let header: BTreeMap<String, String> =
+                [("volts/phase".to_string(), "208Y/120V, 3PH, 4W".to_string()), ("location".to_string(), "UTILITY 104".to_string())]
+                    .into_iter()
+                    .collect();
+            PanelSchedule { panel: tag.into(), source: "EX-4".into(), header, ..PanelSchedule::default() }
+        };
+        let mut alt = sched("QP9");
+        alt.header.insert(crate::cmd::panelsched::BID.into(), crate::cmd::panelsched::BID_ALTERNATE.into());
+        alt.header.insert(crate::cmd::panelsched::BID_BASIS.into(), "EX-4: \"ADD ALTERNATE 1\"".into());
+        sp.mep.panel_schedules = vec![sched("QP1"), sched("QP2"), sched("QP3"), alt];
+        let gear: BTreeMap<String, SubmittedGear> = ["QP1", "QP2", "QP3", "QP9"]
+            .iter()
+            .map(|t| ((*t).to_string(), SubmittedGear { size_in: [48.0, 20.0, 6.0], source: "sub".into(), ..SubmittedGear::default() }))
+            .collect();
+        // Room 104: 7 x 4 ft, its door in the middle of its long south wall.
+        let mut room = located_room("Level 1", "104", "UTILITY", [0.0, 0.0], [84.0, 48.0]);
+        room.doors = vec![(Vec2::new(42.0, 0.0), 36.0)];
+        let p = plan(&sp, &[], &BTreeMap::new(), &gear, &[room], &BTreeMap::new());
+        let tags: Vec<&str> = p.equipment.iter().map(|e| e.tag.as_str()).collect();
+        assert_eq!(tags.len(), 3, "every read panel built: {tags:?} {:?}", p.unplaced);
+        for t in ["QP1", "QP2", "QP3"] {
+            assert!(tags.contains(&t), "{t}: {tags:?} {:?}", p.unplaced);
+        }
+        for e in &p.equipment {
+            assert!(e.min[0] >= -1e-6 && e.min[1] >= -1e-6 && e.max[0] <= 84.0 + 1e-6 && e.max[1] <= 48.0 + 1e-6, "inside its room: {e:?}");
+        }
+        // No two boxes in one place.
+        for (i, a) in p.equipment.iter().enumerate() {
+            for b in p.equipment.iter().skip(i + 1) {
+                let apart = a.max[0] <= b.min[0] + 1e-6 || b.max[0] <= a.min[0] + 1e-6 || a.max[1] <= b.min[1] + 1e-6 || b.max[1] <= a.min[1] + 1e-6;
+                assert!(apart, "{} and {} overlap: {a:?} {b:?}", a.tag, b.tag);
+            }
+        }
+        // Those on the longest wall say so, for review; still located in the room the prints call.
+        let short: Vec<&cadaddy_walk3d::MepEquipment> =
+            p.equipment.iter().filter(|e| e.properties.get("PLACEMENT").is_some_and(|v| v.contains("longest wall"))).collect();
+        assert!(!short.is_empty(), "{:?}", p.equipment.iter().map(|e| &e.properties["PLACEMENT"]).collect::<Vec<_>>());
+        for e in &short {
+            let at = &e.properties["PLACEMENT"];
+            assert!(at.starts_with("review: room 104") && at.contains("UTILITY 104") && at.contains("working space to confirm"), "{at}");
+            assert!(e.max[1] - 48.0 > -1e-6 || e.min[1] < 1e-6, "its back on a long wall: {e:?}");
+        }
+        // Nothing left out but the alternate, which says why.
+        assert_eq!(p.unplaced.len(), 1, "{:?}", p.unplaced);
+        assert!(p.unplaced[0].0 == "QP9" && p.unplaced[0].1.contains("bid alternate") && p.unplaced[0].1.contains("ADD ALTERNATE 1"), "{:?}", p.unplaced);
+    }
+
+    /// Q6703: the longest square wall takes the box beside those already on it, else its middle.
+    #[test]
+    fn on_the_longest_wall_beside_the_boxes_already_there() {
+        let room = [Vec2::new(0.0, 0.0), Vec2::new(84.0, 0.0), Vec2::new(84.0, 48.0), Vec2::new(0.0, 48.0)];
+        let first = on_longest_wall(&room, 20.0, 6.0, 36.0, 6.0, &[]).unwrap_or_else(|| panic!("placed"));
+        // The middle of the south (first longest) wall, its box into the room, its space in front.
+        assert!((first.min[0] - 32.0).abs() < 1e-6 && first.min[1].abs() < 1e-6 && (first.max[1] - 6.0).abs() < 1e-6, "{first:?}");
+        assert!((first.space_min[1] - 6.0).abs() < 1e-6 && (first.space_max[1] - 42.0).abs() < 1e-6, "{first:?}");
+        let second = on_longest_wall(&room, 20.0, 6.0, 36.0, 6.0, &[(first.min, first.max)]).unwrap_or_else(|| panic!("placed"));
+        assert!(second.max[0] <= first.min[0] + 1e-6 || second.min[0] >= first.max[0] - 1e-6, "{second:?}");
+        assert!(second.min[0] >= -1e-6 && second.max[0] <= 84.0 + 1e-6, "{second:?}");
+        // A wall run full of boxes: its middle still (for review), never nothing.
+        let full = on_longest_wall(&room, 20.0, 6.0, 36.0, 6.0, &[([0.0, 0.0], [84.0, 6.0])]).unwrap_or_else(|| panic!("placed"));
+        assert!((full.min[0] - 32.0).abs() < 1e-6, "{full:?}");
+        // No square wall (a triangle on the slant): none.
+        let slant = [Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0), Vec2::new(-30.0, 40.0)];
+        assert!(on_longest_wall(&slant, 20.0, 6.0, 36.0, 6.0, &[]).is_none());
     }
 
     /// Q6513: a panel in a room only partly under the floors above goes on a wall under them

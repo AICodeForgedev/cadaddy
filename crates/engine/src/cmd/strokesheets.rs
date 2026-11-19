@@ -471,11 +471,18 @@ pub(crate) fn table_questions(
         if asked.len() >= MAX_TABLE_QUESTIONS {
             break;
         }
-        let Some(l) = lettering_of(sh) else { continue };
+        let lettering = lettering_of(sh);
         let number = text(sh, "number").to_string();
-        if !l.in_strokes() || job.rules.iter().any(|r| r.key.eq_ignore_ascii_case(&format!("{RULE}{number}"))) {
+        if job.rules.iter().any(|r| r.key.eq_ignore_ascii_case(&format!("{RULE}{number}"))) {
             continue;
         }
+        let in_strokes = lettering.as_ref().is_some_and(Lettering::in_strokes);
+        // (Q6703: a sheet lettered in text whose tables are not, glyph outlines or linework, is
+        // looked at too: its panel schedules' titles read and none of their tables)
+        if !in_strokes && !electrical_tables(sh) {
+            continue;
+        }
+        let l = lettering.unwrap_or_default();
         let page = pages.iter().find(|(n, _)| n.eq_ignore_ascii_case(&number)).map(|(_, d)| d);
         let texts = page.map(sheet_texts).unwrap_or_default();
         let read_panels: Vec<&str> = panels.iter().filter(|p| p.source.eq_ignore_ascii_case(&number)).map(|p| p.panel.as_str()).collect();
@@ -486,26 +493,53 @@ pub(crate) fn table_questions(
             .collect();
         let none_read = read_panels.is_empty() && read_types.is_empty();
         let title = text(sh, "title");
+        // The panel schedules its titles name with none of them read, and whether it has words
+        // enough to hold a table at all.
+        let mut titled: Vec<String> = texts
+            .iter()
+            .filter(|t| !t.unsure && t.value.to_ascii_uppercase().contains("SCHEDULE"))
+            // (a view's number before its title: `1 PANEL L1 SCHEDULE`)
+            .filter_map(|t| {
+                let v = t.value.trim();
+                let titled = v.split_once(' ').filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map_or(v, |(_, r)| r);
+                super::panelsched::title_panel(titled).map(|(p, _)| p)
+            })
+            .take(MAX_UNSURE_LISTED)
+            .collect();
+        titled.dedup();
+        let unread_titles = !titled.is_empty() && read_panels.is_empty();
+        let no_table_text = texts.len() < MIN_TABLE_CELLS;
+        if !in_strokes && !(page.is_some() && electrical_tables(sh) && (unread_titles || (none_read && no_table_text))) {
+            continue;
+        }
         let lettering = json!({"stroke_share": l.stroke_share, "ocr_share": l.ocr_share, "words": l.words, "confidence": l.confidence,
                                "cells": l.cells, "cells_unsure": l.cells_unsure});
-        if (carries_tables(sh, &l) && l.unsure()) || (electrical_tables(sh) && none_read) {
+        if (carries_tables(sh, &l) && l.unsure()) || (electrical_tables(sh) && none_read) || unread_titles {
             let crop = page.and_then(|d| picture(d, None, &dir, &number));
             let read = if none_read {
                 "no table on it was read".to_string()
             } else {
                 format!("read {} panel schedule(s) and {} fixture type(s) from it, unsure", read_panels.len(), read_types.len())
             };
+            let how = if in_strokes {
+                format!("its lettering is strokes ({:.0}% of it, {:.0}% sure; {read})", l.ocr_share * 100.0, l.confidence * 100.0)
+            } else if unread_titles {
+                format!(
+                    "its tables have no text to read (drawn as glyph outlines or linework): it titles the panel schedule(s) {} and none of them read",
+                    titled.join(", ")
+                )
+            } else {
+                format!("its tables have no text to read (drawn as glyph outlines, linework or an image; {read})")
+            };
             ask(
                 job,
                 format!(
-                    "{TABLE_QUESTION}{number} {title} could not be read: its lettering is strokes ({:.0}% of it, {:.0}% sure; {read}). Read its tables from this picture and answer them as rows: {{\"panels\": [{{\"panel\", \"circuits\": [{{\"number\", \"description\", \"breaker\", \"poles\"}}]}}], \"fixtures\": [{{\"tag\", \"description\", \"manufacturer\", \"model\", \"lamp\", \"voltage\", \"installation\"}}]}}",
-                    l.ocr_share * 100.0,
-                    l.confidence * 100.0
+                    "{TABLE_QUESTION}{number} {title} could not be read: {how}. Read its tables from this picture and answer them as rows: {{\"panels\": [{{\"panel\", \"circuits\": [{{\"number\", \"description\", \"breaker\", \"poles\"}}]}}], \"fixtures\": [{{\"tag\", \"description\", \"manufacturer\", \"model\", \"lamp\", \"voltage\", \"installation\"}}]}}"
                 ),
                 "Panels, circuits and fixture types come from this sheet's tables; plotted lettering the stroke OCR can't read surely is asked, not built on a guess",
                 &number,
                 crop.clone(),
-                json!({"sheet": number, "title": title, "lettering": lettering, "read": {"panels": read_panels, "fixture_types": read_types},
+                json!({"sheet": number, "title": title, "lettering": lettering, "read": {"panels": read_panels, "fixture_types": read_types}, "titled_unread": if unread_titles { titled.clone() } else { Vec::new() },
                        "unsure": texts.iter().filter(|t| t.unsure).take(MAX_UNSURE_LISTED).map(|t| t.value.as_str()).collect::<Vec<_>>()}),
                 true,
             );
@@ -558,6 +592,77 @@ mod tests {
         assert_eq!(got, [("ZZ-1", "WATER CLOSET", "AB-1"), ("YY-2", "FLOOR SINK", "")]);
         assert_eq!(rows[0].connections.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("cw", "1/2\"")]);
         assert!(plumbing_of(&json!({"panels": []})).is_empty());
+    }
+
+    fn sheet_of(lines: &[(&str, f64, f64)]) -> Drawing {
+        let mut d = Drawing::default();
+        for (v, x, y) in lines {
+            let t = cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(*x, *y, 0.0),
+                align_pt: None,
+                height: 0.15,
+                value: (*v).into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::Left,
+                valign: cadaddy_doc::VAlign::Baseline,
+            };
+            let _ = d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), EntityKind::Text(t));
+        }
+        d
+    }
+
+    fn asked(job: &GuidedJob) -> Vec<&Question> {
+        job.stages.iter().flat_map(|st| &st.questions).filter(|q| q.question.starts_with(TABLE_QUESTION)).collect()
+    }
+
+    /// Q6703: a sheet lettered in text whose panel schedules' tables have no text to read (drawn as
+    /// glyph outlines or linework): its titles read, none of its tables. It is asked for them with
+    /// its picture at the agent checkpoint, never left a silent zero; a sheet whose schedules
+    /// read, or another trade's, is not.
+    #[test]
+    fn a_text_sheet_whose_panel_tables_dont_read_is_asked_for_them() {
+        let index = |discipline: &str, title: &str| {
+            json!({"sheets": [{"number": "EX-6", "title": title, "discipline": discipline, "type": "schedule"}]})
+        };
+        let page = sheet_of(&[
+            ("1 PANEL QB (NORTH & SOUTH) SCHEDULE", 1.0, 2.0),
+            ("2 PANEL QBL (SOUTH*) SCHEDULE", 12.0, 2.0),
+            ("KEYED NOTES", 20.0, 10.0),
+            ("ELECTRICAL SCHEDULES", 25.0, 3.0),
+            ("EX-6", 25.0, 1.0),
+        ]);
+        let pages = vec![("EX-6".to_string(), page)];
+        let mut job = GuidedJob::new("/nonexistent/prints", super::super::guided::JobGoal::Bim);
+        job.index = Some(index("E", "ELECTRICAL SCHEDULES"));
+        let mut result = json!({});
+        table_questions(&mut job, &pages, &[], &[], &mut result);
+        let qs = asked(&job);
+        assert_eq!(qs.len(), 1, "{result}");
+        let q = qs[0];
+        assert!(q.question.contains("QB, QBL") && q.question.contains("no text to read"), "{}", q.question);
+        assert!(job.always_ask.contains(&q.id), "blocking: the build doesn't go on as if there were none");
+        let v = q.evidence.as_ref().and_then(|e| e.values.clone()).unwrap_or_default();
+        assert_eq!(v["titled_unread"], json!(["QB", "QBL"]), "{v}");
+        assert_eq!(result["stroke_tables_asked"][0]["sheet"], "EX-6", "{result}");
+        // Its schedules read: nothing asked.
+        let mut read = GuidedJob::new("/nonexistent/prints", super::super::guided::JobGoal::Bim);
+        read.index = Some(index("E", "ELECTRICAL SCHEDULES"));
+        let qb = PanelSchedule { panel: "QB".into(), source: "EX-6".into(), ..PanelSchedule::default() };
+        table_questions(&mut read, &pages, &[qb], &[], &mut json!({}));
+        assert!(asked(&read).is_empty());
+        // Another trade's schedule sheet: not the panel schedules' (its own readers').
+        let mut arch = GuidedJob::new("/nonexistent/prints", super::super::guided::JobGoal::Bim);
+        arch.index = Some(index("A", "DOOR SCHEDULES"));
+        table_questions(&mut arch, &pages, &[], &[], &mut json!({}));
+        assert!(asked(&arch).is_empty());
+        // A schedule sheet with no table text at all (every word outlines): asked too.
+        let mut blank = GuidedJob::new("/nonexistent/prints", super::super::guided::JobGoal::Bim);
+        blank.index = Some(index("E", "PANEL SCHEDULES"));
+        table_questions(&mut blank, &[("EX-6".to_string(), sheet_of(&[("EX-6", 25.0, 1.0)]))], &[], &[], &mut json!({}));
+        assert_eq!(asked(&blank).len(), 1);
     }
 
     #[test]
