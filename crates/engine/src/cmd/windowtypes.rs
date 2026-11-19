@@ -14,7 +14,8 @@
 //!   tag's (a short mark in a small closed outline, printed once or twice on the sheet), in the
 //!   box or just under or over it; each box goes to the mark nearest it;
 //! - a type standing on a floor mark (`LEVEL 1`, `T.O. SLAB`) at its bottom starts at the floor
-//!   (its sill is 0); one whose sheet or label says storefront is a storefront.
+//!   (its sill is 0), one over an up dimension down to a floor mark sits that high; one whose
+//!   sheet or label says storefront is a storefront.
 
 use cadaddy_doc::{Drawing, EntityKind};
 use cadaddy_geom::Vec2;
@@ -518,15 +519,31 @@ pub(crate) fn elevation_types(d: &Drawing, title: &str) -> Vec<ScheduleRow> {
         let nearer = picks.iter().enumerate().any(|(mj, p)| mj != mi && p.is_some_and(|(d2, off2, b2)| b2 == bi && (d2, off2) < (d, off)));
         let Some(b) = boxes.get(bi).filter(|_| !nearer) else { continue };
         let w = b.x1 - b.x0;
-        let on_floor = texts.iter().any(|t| {
-            let u = t.value.trim().to_ascii_uppercase();
-            let m = t.mid();
-            t.upright()
-                && floor_words.iter().any(|f| u.starts_with(&f.to_ascii_uppercase()))
-                && (m.y - b.y0).abs() <= (0.12 * (b.y1 - b.y0)).max(4.0 * t.h)
-                && m.x >= b.x0 - 0.3 * w
-                && m.x <= b.x1 + 0.6 * w
-        });
+        // A floor mark at height `y` by the type (`LEVEL 1`, `T.O. SLAB`).
+        let floor_at = |y: f64| {
+            texts.iter().any(|t| {
+                let u = t.value.trim().to_ascii_uppercase();
+                let m = t.mid();
+                t.upright()
+                    && floor_words.iter().any(|f| u.starts_with(&f.to_ascii_uppercase()))
+                    && (m.y - y).abs() <= (0.12 * (b.y1 - b.y0)).max(4.0 * t.h)
+                    && m.x >= b.x0 - 0.3 * w
+                    && m.x <= b.x1 + 0.6 * w
+            })
+        };
+        // Its sill: 0 standing on a floor mark, else an up dimension stacked under it (its top at
+        // the type's bottom) down to a floor mark.
+        let sill_in = if floor_at(b.y0) {
+            Some(0.0)
+        } else {
+            dims.iter()
+                .filter(|d| !d.across)
+                .find(|d| {
+                    let (lo, hi, x) = (d.a.y.min(d.b.y), d.a.y.max(d.b.y), 0.5 * (d.a.x + d.b.x));
+                    (hi - b.y0).abs() <= 2.0 * d.text_h && x >= b.x0 - 0.6 * w && x <= b.x1 + 0.6 * w && floor_at(lo)
+                })
+                .map(|d| d.value)
+        };
         // Its label: the texts by its mark (a frame's name under it).
         let label = texts
             .iter()
@@ -538,7 +555,7 @@ pub(crate) fn elevation_types(d: &Drawing, title: &str) -> Vec<ScheduleRow> {
             mark: mark.clone(),
             width_in: Some(b.width_in),
             height_in: Some(b.height_in),
-            sill_ft: on_floor.then_some(0.0),
+            sill_ft: sill_in.map(|v| v / 12.0),
             head_ft: None,
             kind_type: None,
             frame: label,
