@@ -2826,7 +2826,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let sched = |tag: &str| {
             let header: BTreeMap<String, String> =
-                [("volts/phase".to_string(), "208Y/120V, 3PH, 4W".to_string()), ("location".to_string(), "UTILITY 104".to_string())]
+                [("volts/phase".to_string(), "208Y/120V, 3PH, 4W".to_string()), ("location".to_string(), "ELEC 1150".to_string())]
                     .into_iter()
                     .collect();
             PanelSchedule { panel: tag.into(), source: "EX-4".into(), header, ..PanelSchedule::default() }
@@ -2839,8 +2839,8 @@ mod tests {
             .iter()
             .map(|t| ((*t).to_string(), SubmittedGear { size_in: [48.0, 20.0, 6.0], source: "sub".into(), ..SubmittedGear::default() }))
             .collect();
-        // Room 104: 7 x 4 ft, its door in the middle of its long south wall.
-        let mut room = located_room("Level 1", "104", "UTILITY", [0.0, 0.0], [84.0, 48.0]);
+        // Room 1150: 7 x 4 ft, its door in the middle of its long south wall.
+        let mut room = located_room("Level 1", "1150", "ELEC", [0.0, 0.0], [84.0, 48.0]);
         room.doors = vec![(Vec2::new(42.0, 0.0), 36.0)];
         let p = plan(&sp, &[], &BTreeMap::new(), &gear, &[room], &BTreeMap::new());
         let tags: Vec<&str> = p.equipment.iter().map(|e| e.tag.as_str()).collect();
@@ -2864,7 +2864,7 @@ mod tests {
         assert!(!short.is_empty(), "{:?}", p.equipment.iter().map(|e| &e.properties["PLACEMENT"]).collect::<Vec<_>>());
         for e in &short {
             let at = &e.properties["PLACEMENT"];
-            assert!(at.starts_with("review: room 104") && at.contains("UTILITY 104") && at.contains("working space to confirm"), "{at}");
+            assert!(at.starts_with("review: room 1150") && at.contains("ELEC 1150") && at.contains("working space to confirm"), "{at}");
             assert!(e.max[1] - 48.0 > -1e-6 || e.min[1] < 1e-6, "its back on a long wall: {e:?}");
         }
         // Nothing left out but the alternate, which says why.

@@ -394,7 +394,7 @@ fn read_sheet(texts: &[TextItem], sheet: &str, page: usize) -> (Vec<PanelSchedul
             .filter(|t| !t.value.trim().ends_with(':'))
             .map(|t| TextItem { value: format!("{} {}", l.value.trim(), t.value.trim()), ..l.clone() })
             .filter(|j| title_panel(&j.value).is_some())
-            // (the name in the cell under its label: `PANEL NAME:` over `"MDP"`, Q6703)
+            // (the name in the cell under its label: `PANEL NAME:` over `"QM"`, Q6703)
             .or_else(|| name_under_label(&flat, l));
         match tagged {
             Some(j) => joined.push(j),
@@ -1144,9 +1144,9 @@ fn mark_alternate(p: &mut PanelSchedule, flat: &[&TextItem], title: &TextItem) {
     }
 }
 
-/// The panels a set's notes call an alternate's and no schedule read lists (`LOCATION OF PANEL
-/// "L3" IF ALTERNATE ...`, Q6703): tag → (sheet, the note). Kept as alternates, never built as base
-/// bid; the base bid's panels are the schedules'.
+/// The panels a set's notes call an alternate's and no schedule read lists (`PANEL "QA3" GOES
+/// HERE WHERE THE OWNER TAKES BID ALTERNATE B`, Q6703): tag → (sheet, the note). Kept as
+/// alternates, never built as base bid; the base bid's panels are the schedules'.
 pub(crate) fn alternate_panels(pages: &[(&str, &[TextItem])], read: &[PanelSchedule]) -> BTreeMap<String, (String, String)> {
     let mut out: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (sheet, texts) in pages {
@@ -1170,7 +1170,7 @@ pub(crate) fn alternate_panels(pages: &[(&str, &[TextItem])], read: &[PanelSched
 const NAME_UNDER_REACH: f64 = 4.0;
 
 /// The panel's name printed in the cell under a title label with nothing right of it
-/// (`PANEL NAME:` over `"MDP"`, Q6703), as a joined title (`PANEL NAME: MDP`), placed at the label.
+/// (`PANEL NAME:` over `"QM"`, Q6703), as a joined title (`PANEL NAME: QM`), placed at the label.
 /// It is the nearest text under the label, starting within the label's width, quoted or a tag of
 /// letters and digits (a value like `120/208V` or a word of the next row is no name).
 fn name_under_label(flat: &[&TextItem], l: &TextItem) -> Option<TextItem> {
@@ -2951,8 +2951,8 @@ mod tests {
         sheet.extend(under(500.0, "\"QA2\"", [("KITCHEN HOOD", "WALK-IN COOLER"), ("FRYER", "SPACE")]));
         sheet.extend(under(1000.0, "\"QM\"", [("PANEL \"QA1\"", "PANEL \"QA2\""), ("SPARE", "SPACE")]));
         let notes = vec![
-            t(50.0, 300.0, "27  LOCATION OF PANEL \"QA3\" IF ALTERNATE ELECTRICAL DISTRIBUTION IS ACCEPTED.", 6.0),
-            t(50.0, 290.0, "ALL BRANCH CIRCUITS FED FROM PANEL \"QM\" SHALL BE FED FROM PANEL \"QA3\".", 6.0),
+            t(50.0, 300.0, "4. PANEL \"QA3\" GOES HERE WHERE THE OWNER TAKES BID ALTERNATE B.", 6.0),
+            t(50.0, 290.0, "5. WITH THAT CHOICE THE LOADS OF PANEL \"QM\" MOVE TO PANEL \"QA3\".", 6.0),
         ];
         let set = read_set(&[("X-1", &sheet), ("X-2", &notes)]);
         let by = |d: &str| set.iter().find(|p| p.circuits.iter().any(|c| c.description.starts_with(d))).unwrap();

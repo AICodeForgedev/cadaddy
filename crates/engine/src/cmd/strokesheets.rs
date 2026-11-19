@@ -627,8 +627,8 @@ mod tests {
         let index =
             |discipline: &str, title: &str| json!({"sheets": [{"number": "EX-6", "title": title, "discipline": discipline, "type": "schedule"}]});
         let page = sheet_of(&[
-            ("1 PANEL QB (NORTH & SOUTH) SCHEDULE", 1.0, 2.0),
-            ("2 PANEL QBL (SOUTH*) SCHEDULE", 12.0, 2.0),
+            ("1 PANEL QB (EAST & WEST) SCHEDULE", 1.0, 2.0),
+            ("2 PANEL QBL (WEST*) SCHEDULE", 12.0, 2.0),
             ("KEYED NOTES", 20.0, 10.0),
             ("ELECTRICAL SCHEDULES", 25.0, 3.0),
             ("EX-6", 25.0, 1.0),
