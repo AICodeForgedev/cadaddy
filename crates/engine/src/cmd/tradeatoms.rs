@@ -434,6 +434,37 @@ impl Piece {
     }
 }
 
+/// Pieces an automatic follow-up lays, put in one order whatever order they were found in
+/// (Q6824): by host, the elements they touch, level, body position, trade, kind and item. Handles
+/// are handed out in the batch's order, so a command file replayed on the same model gives the
+/// same pieces the same handles (crossings found through a hash set came in a different order in
+/// every process). Pieces linked to each other by index keep the order they have.
+pub(crate) fn in_fixed_order(pieces: &mut [Piece]) {
+    if pieces.iter().any(|p| !p.links.is_empty()) {
+        return;
+    }
+    let touches = |p: &Piece| {
+        let mut t = p.touches.clone();
+        t.sort_unstable();
+        t
+    };
+    let body = |p: &Piece| p.blocks.first().map(|b| [b.a.x, b.a.y, b.b.x, b.b.y, b.z0, b.z1, b.t]);
+    let by_body = |a: Option<[f64; 7]>, b: Option<[f64; 7]>| match (a, b) {
+        (Some(a), Some(b)) => a.iter().zip(&b).map(|(x, y)| x.total_cmp(y)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal),
+        (a, b) => a.is_some().cmp(&b.is_some()),
+    };
+    pieces.sort_by(|a, b| {
+        a.host
+            .cmp(&b.host)
+            .then_with(|| touches(a).cmp(&touches(b)))
+            .then_with(|| a.level.cmp(&b.level))
+            .then_with(|| by_body(body(a), body(b)))
+            .then_with(|| a.trade.cmp(b.trade))
+            .then_with(|| a.kind.cmp(b.kind))
+            .then_with(|| a.item.cmp(&b.item))
+    });
+}
+
 /// The pieces of one build, in order.
 #[derive(Default)]
 pub(crate) struct Batch {
