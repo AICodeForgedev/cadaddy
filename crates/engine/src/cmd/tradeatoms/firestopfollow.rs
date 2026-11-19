@@ -268,11 +268,16 @@ fn plan_changed(d: &Drawing, gone: &[Handle], changed: &[Handle], look: Look) ->
             walls_changed.insert(*h);
         }
     }
-    // The look kept up to date first, whatever follows.
+    // The look kept up to date first, whatever follows. Its firestops and walls in handle order:
+    // what is kept, capped and laid never hangs on a hash set's order (Q6824).
     let (firestops, built_walls) = SEEN.with(|c| {
         let mut c = c.borrow_mut();
         c.look(d, look);
-        (c.firestops.values().take(MAX_FIRESTOPS).cloned().collect::<Vec<_>>(), c.walls.iter().copied().collect::<Vec<_>>())
+        let mut firestops: Vec<&Have> = c.firestops.values().collect();
+        firestops.sort_unstable_by_key(|h| h.handle);
+        let mut walls: Vec<Handle> = c.walls.iter().copied().collect();
+        walls.sort_unstable();
+        (firestops.into_iter().take(MAX_FIRESTOPS).cloned().collect::<Vec<_>>(), walls)
     });
     if pens_changed.is_empty() && walls_changed.is_empty() && gone.is_empty() {
         return None;
@@ -321,12 +326,16 @@ fn plan_changed(d: &Drawing, gone: &[Handle], changed: &[Handle], look: Look) ->
             .take(super::openings::MAX_PENETRANTS)
             .collect()
     } else {
-        pens_changed.iter().filter_map(|h| d.model.get(*h)).filter_map(|e| pen_of(e)).collect()
+        let mut changed: Vec<Handle> = pens_changed.iter().copied().collect();
+        changed.sort_unstable();
+        changed.iter().filter_map(|h| d.model.get(*h)).filter_map(|e| pen_of(e)).collect()
     };
     let pair = |p: Handle, w: Handle| stale || pens_changed.contains(&p) || walls_changed.contains(&w);
     let mut want = wall_firestops(&rated, &pens, &r, upf, k, &pair);
     let risers: Vec<Pen> = pens.iter().filter(|p| stale || pens_changed.contains(&p.0)).cloned().collect();
     want.extend(floor_firestops(d, &sp, &risers, &r, k));
+    // Laid in one order, so the same commands give the same handles (Q6824).
+    in_fixed_order(&mut want);
     // Keep each firestop whose crossing is still there; the rest go, the new ones come.
     let mut by_touches: HashMap<&[Handle], Vec<usize>> = HashMap::new();
     for (i, h) in have.iter().enumerate() {
@@ -638,7 +647,10 @@ pub(crate) fn check_and_relay(d: &mut Drawing, sp: &BuildingSpec) -> Check {
 fn check_seen(d: &Drawing) -> Option<Check> {
     let sp = spec_of(d)?;
     let (firestops, walls) = SEEN.with(|c| {
-        (c.borrow().firestops.values().take(MAX_FIRESTOPS).cloned().collect::<Vec<_>>(), c.borrow().walls.iter().copied().collect::<Vec<_>>())
+        let c = c.borrow();
+        let mut firestops: Vec<&Have> = c.firestops.values().collect();
+        firestops.sort_unstable_by_key(|h| h.handle);
+        (firestops.into_iter().take(MAX_FIRESTOPS).cloned().collect::<Vec<_>>(), c.walls.iter().copied().collect::<Vec<_>>())
     });
     if firestops.is_empty() {
         return None;
@@ -906,6 +918,90 @@ pub(crate) mod tests {
         let got: Vec<[f64; 3]> = floor_spots(&d).into_iter().map(|g| g.1).filter(|at| at[1] > 150.0).collect();
         assert_eq!(got.len(), 1, "{got:?}");
         assert!((got[0][0] - 300.0).abs() < 1.0 && (got[0][1] - 200.0).abs() < 1.0 && (got[0][2] - 120.0).abs() < 4.0, "{got:?}");
+    }
+
+    /// The same commands replayed on the same model give the firestops the follow lays the same
+    /// handles (Q6824): twenty runs across a rated wall moved 2 in one by one, then together, in
+    /// fresh sessions; after every command each firestop's handle stands at the same crossing in
+    /// every session (the crossings used to be found in the order of a hash set, a different one
+    /// in each).
+    #[test]
+    fn the_same_commands_replayed_lay_their_firestops_under_the_same_handles() {
+        use serde_json::json;
+        let ys: Vec<f64> = (0..20).map(|i| 20.0 + 12.0 * f64::from(i)).collect();
+        // Each firestop's handle and plan spot (in 1/16 in).
+        let state = |s: &Session| -> Vec<(Handle, [i64; 2])> {
+            let d = s.doc().cloned().unwrap_or_default();
+            let mut v: Vec<(Handle, [i64; 2])> = d
+                .model
+                .iter()
+                .filter(|e| is_firestop(e))
+                .filter_map(|e| super::super::super::fieldview::mesh_box(e).map(|(lo, hi)| (e.handle, lo, hi)))
+                .map(|(h, lo, hi)| (h, [((lo[0] + hi[0]) * 8.0).round() as i64, ((lo[1] + hi[1]) * 8.0).round() as i64]))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let replay = || -> Vec<Vec<(Handle, [i64; 2])>> {
+            let (mut s, runs) = built(&ys);
+            let mut after = vec![state(&s)];
+            let all: Vec<String> = runs.iter().map(|h| h.hex()).collect();
+            for h in &runs {
+                s.execute("move", &json!({"handles": [h.hex()], "delta": [0.0, 2.0]})).unwrap_or_default();
+                after.push(state(&s));
+            }
+            for _ in 0..2 {
+                s.execute("move", &json!({"handles": all, "delta": [0.0, 2.0]})).unwrap_or_default();
+                after.push(state(&s));
+            }
+            after
+        };
+        let first = replay();
+        let last = first.last().cloned().unwrap_or_default();
+        assert_eq!(last.len(), 20, "a firestop at each crossing: {last:?}");
+        // Each at its run's crossing, 6 in over from where it was built.
+        let mut at: Vec<i64> = last.iter().map(|f| f.1[1]).collect();
+        at.sort_unstable();
+        assert_eq!(at, ys.iter().map(|y| ((y + 6.0) * 16.0).round() as i64).collect::<Vec<_>>());
+        for n in 1..6 {
+            let again = replay();
+            assert_eq!(again.len(), first.len());
+            for (i, (a, b)) in again.iter().zip(&first).enumerate() {
+                assert_eq!(a, b, "replay {n}, after command {i}: a firestop under another's handle");
+            }
+        }
+    }
+
+    /// A follow-up's pieces come out in one order whatever order they were found in (by host,
+    /// touches, level, body); pieces linked by index keep theirs.
+    #[test]
+    fn a_follow_ups_pieces_are_laid_in_one_order_whatever_order_they_were_found_in() {
+        let piece = |host: u64, pen: u64, y: f64| {
+            let mut p = Piece::new("firestopping", "firestop", "firestop", "1", Source::computed());
+            p.host = Some(Handle(host));
+            p.touches = vec![Handle(host), Handle(pen)];
+            p.blocks.push(Block::new(Vec2::new(0.0, y), Vec2::new(4.0, y), 6.0, 99.0, 105.0));
+            p
+        };
+        let key = |v: &[Piece]| v.iter().map(|p| (p.host, p.touches.clone(), p.blocks[0].a.y)).collect::<Vec<_>>();
+        let found = vec![piece(9, 3, 10.0), piece(7, 5, 30.0), piece(7, 4, 20.0), piece(9, 3, 5.0), piece(7, 4, 2.0)];
+        let mut sorted = found.clone();
+        in_fixed_order(&mut sorted);
+        let want = [(7, 4, 2.0), (7, 4, 20.0), (7, 5, 30.0), (9, 3, 5.0), (9, 3, 10.0)];
+        assert_eq!(key(&sorted), want.iter().map(|(h, p, y)| (Some(Handle(*h)), vec![Handle(*h), Handle(*p)], *y)).collect::<Vec<_>>());
+        for turn in 1..found.len() {
+            let mut again = found.clone();
+            again.rotate_left(turn);
+            again.reverse();
+            in_fixed_order(&mut again);
+            assert_eq!(key(&again), key(&sorted), "found in another order ({turn})");
+        }
+        let mut linked = found.clone();
+        if let Some(p) = linked.first_mut() {
+            p.links = vec![1];
+        }
+        in_fixed_order(&mut linked);
+        assert_eq!(key(&linked), key(&found), "linked pieces keep their order");
     }
 
     /// A run's body moved by an edit that left its stored ends behind (Q6815): the firestop is
