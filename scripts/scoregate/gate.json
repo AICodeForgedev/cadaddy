@@ -1,0 +1,26 @@
+{
+  "_doc": "Merge-batch score gate rules (scripts/scoregate/sg.py). A row is every number one build scores: the fresh hotel job against the frozen reference (hotel/<trade>/<measure>/<pct|found_pct>) and the small real sets (sets/<set>/<metric>). A batch is held when a number is worse than the last accepted row by more than its threshold: hotel numbers are percentages, so points; set numbers are counts, so percent of the accepted value. 'better' says which way is good. A number the accepted row has and the new row lacks (a check that did not run or a trade that vanished) holds too. min_base: a set count smaller than this is compared by its absolute change (min_base_abs) instead of a percent, so 1 -> 0 on a tiny set does not read as -100 % while 3 -> 0 still holds.",
+  "hotel": {
+    "fields": ["pct", "found_pct"],
+    "drop_points": 2.0
+  },
+  "sets": {
+    "drop_pct": 10.0,
+    "min_base": 10,
+    "min_base_abs": 2,
+    "metrics": {
+      "walls":            {"tree": [["Architecture", "Walls"]], "better": "higher"},
+      "rooms":            {"tree": [["Architecture", "Rooms"]], "better": "higher"},
+      "doors":            {"tree": [["Architecture", "Doors"]], "better": "higher"},
+      "windows":          {"tree": [["Architecture", "Windows"]], "better": "higher"},
+      "devices":          {"tree": [["Electrical", "Devices"]], "better": "higher"},
+      "luminaires":       {"tree": [["Electrical", "Light Fixtures"]], "better": "higher"},
+      "panels":           {"tree": [["Electrical", "Equipment"]], "better": "higher"},
+      "circuits":         {"tree": [["Electrical", "Breakers"]], "better": "higher"},
+      "mep_runs":         {"tree": [["Electrical", "Conduit"], ["Plumbing", "Pipe"], ["Mechanical", "Duct"]], "better": "higher"},
+      "devices_placed":   {"log": "devices onto the plans: (\\d+) placed", "better": "higher"},
+      "devices_not_placed": {"log": "devices onto the plans: \\d+ placed, (\\d+) not placeable", "better": "lower"},
+      "mep_runs_left_out": {"left_out": ["mep_runs"], "better": "lower"}
+    }
+  }
+}
