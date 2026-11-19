@@ -41,6 +41,13 @@
     "source": "a casework, appliance or furniture object placed by hand (bim.layout.object, Q6696) is a model element: casework (the cabinets trade) when its kind is one of the casework kinds above or any kind none of these lists name (cabinets, counters, vanities, appliances), furniture when its kind is a furniture kind above, holds one of their words, or holds one of these words (loose items a furniture plan places that the sizes above don't list)",
     "furniture_words": ["TV", "TELEVISION", "LAMP", "FLOOR LAMP", "ARTWORK"]
   },
+  "plan_ink": {
+    "on": true,
+    "source": "a print set draws its furniture in the plan's own linework, on the one layer its walls are read from: a closed outline inside a room that is a furniture kind's usual size (above, within the size tolerance) is that furniture, drawn there; never one that is a device's symbol, holds a device's symbol more than inside_in inches inside it (a fixture, an appliance), nor one holding a text at least tag_text_share of its short side tall (a tag's box), nor one in a room whose name holds one of rooms_without (stairs, shafts, service rooms and baths draw treads, equipment and fixtures in furniture's sizes)",
+    "rooms_without": ["STAIR", "STAIRS", "STAIRWAY", "ELEV", "ELEVATOR", "SHAFT", "CHASE", "MECH", "MECHANICAL", "ELEC", "ELECTRICAL", "RISER", "JAN", "JANITOR", "CUST", "CUSTODIAL", "STOR", "STORAGE", "LAUNDRY", "LINEN", "TRASH", "CORR", "CORRIDOR", "HALL", "VEST", "VESTIBULE", "TOILET", "RESTROOM", "RR", "BATH", "BATHROOM", "SHOWER", "KITCHEN", "IT", "IDF", "MDF", "TELECOM", "DATA", "FIRE", "SPRINKLER", "PUMP", "BOILER", "WATER", "MAINT", "UTILITY"],
+    "inside_in": 3,
+    "tag_text_share": 0.3
+  },
   "repeat": {
     "on": true,
     "match_tolerance_in": 12,

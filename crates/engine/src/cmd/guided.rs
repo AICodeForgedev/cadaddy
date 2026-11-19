@@ -11361,8 +11361,10 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     }
     // The trades' documents (Q6162): the submittals' and specification sections' facts every
     // trade's pieces are laid out from (concrete mix, PT design, joists, trusses, hardware sets,
-    // accessories…). Read once: a resumed job keeps what it read.
-    if !job.submittals.is_empty()
+    // accessories…). Read once: a resumed job keeps what it read. A job given no submittals
+    // still reads its specifications (Q6835: a project manual's door hardware sets).
+    let trade_specs = job_specs(job);
+    if (!job.submittals.is_empty() || !trade_specs.is_empty())
         && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
     {
         let t_docs = web_time::Instant::now();
@@ -11373,7 +11375,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             }
             None => {
                 let mut paths = job.submittals.clone();
-                paths.extend(job_specs(job));
+                paths.extend(trade_specs);
                 super::tradeatoms::read_documents(s, &mut sp, &paths)
             }
         };
@@ -11492,6 +11494,25 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     gear_space_finding(job, &result["gearSpace"], "");
     window_tag_findings(job, &result["window_tags"]);
     bim_step(s, job, "model built", t);
+    // Door hardware, furniture and casework: read and built, or why none (Q6835).
+    let furnishings = furnishings_summary(&result);
+    progress_line(&furnishings_line(&furnishings));
+    let practice = furnishings["door_hardware"]["trade_practice_set"].as_u64().unwrap_or(0);
+    if practice > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("RFI: {practice} door(s) have no hardware set in the documents read"),
+            "No hardware schedule, specification hardware set or door schedule row read gives these doors a set; each took the trade-practice set (hinges by its height, a lever lockset, a stop), marked inferred",
+            3,
+            vec![
+                "Give the job the door hardware submittal or the specification's Door Hardware section (job.start submittals / specs)".into(),
+                "Check the doors' hardware_set property (bim.props.find {kind: door, where: {hardware_set: ...}})".into(),
+            ],
+            None,
+            false,
+        );
+    }
+    result["furnishings"] = furnishings;
     result["left_out"] = json!(left_out);
     // Each sheet's registration onto its level's plan: how, the transform and its error or
     // score, or why none holds (its elements are left out above, never built off the building).
@@ -30501,6 +30522,67 @@ const WALLS_PER_OPENING: u64 = 25;
 /// almost no doors or windows: the plan it was built from draws few (another trade's plan, a
 /// framing plan), or its swings weren't read. Says whether the level has an architectural floor
 /// plan in the set as read, and how many pages classify couldn't identify (where it may be).
+/// What the build made of the doors' hardware, the furniture and the casework (Q6835): read and
+/// built counts, and why a part has none.
+pub fn furnishings_summary(built: &Value) -> Value {
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let hw = &built["tradeChecks"]["doorHardware"];
+    let doors = n(&hw["doors"]);
+    let items = n(&hw["items_from_sets"]) + n(&hw["items_trade_practice"]);
+    let hw_why = if doors == 0 {
+        "no doors built"
+    } else if n(&hw["sets_read"]) == 0 {
+        "no hardware set read from the documents (no hardware schedule or specification sets given or found): every door took the trade-practice set, inferred, asked as an RFI"
+    } else if n(&hw["trade_practice_set"]) > 0 {
+        "some doors have no set the documents read give them: those took the trade-practice set, inferred, asked as an RFI"
+    } else {
+        ""
+    };
+    let part = |v: &Value, none: &str| {
+        let (read, built_n) = (n(&v["read"]), n(&v["built"]));
+        let why = if built_n > 0 {
+            String::new()
+        } else if v.is_null() {
+            "not built: the build has no such step".to_string()
+        } else {
+            let notes: Vec<String> = v["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).take(2).map(str::to_string).collect();
+            if notes.is_empty() { none.to_string() } else { format!("{none}; {}", notes.join("; ")) }
+        };
+        json!({"read": read, "built": built_n, "repeated": n(&v["repeated"]), "why_none": why})
+    };
+    json!({
+        "door_hardware": {
+            "doors": doors, "sets_read": n(&hw["sets_read"]), "items_built": items,
+            "set_by_door_list": n(&hw["set_by_door_list"]), "set_by_door_schedule": n(&hw["set_by_door_schedule"]),
+            "set_by_size": n(&hw["set_by_size"]), "trade_practice_set": n(&hw["trade_practice_set"]), "why": hw_why,
+        },
+        "furniture": part(&built["furniture"], "no furniture read: none drawn as a furniture block, on a furniture layer, labelled, or in a room's linework at a furniture size"),
+        "casework": part(&built["casework"], "no casework read from the plans or their casework schedule"),
+    })
+}
+
+/// [`furnishings_summary`] as the job's progress line.
+fn furnishings_line(f: &Value) -> String {
+    let hw = &f["door_hardware"];
+    let part = |name: &str, v: &Value| {
+        let why = v["why_none"].as_str().filter(|w| !w.is_empty()).map(|w| format!(" ({w})")).unwrap_or_default();
+        format!("{name} read {} built {}{why}", v["read"], v["built"])
+    };
+    let hw_why = hw["why"].as_str().filter(|w| !w.is_empty()).map(|w| format!(" ({w})")).unwrap_or_default();
+    format!(
+        "  door hardware: {} doors, {} sets read, {} items built (set by door list {}, by door schedule {}, by size {}, trade practice {}){hw_why}; {}; {}",
+        hw["doors"],
+        hw["sets_read"],
+        hw["items_built"],
+        hw["set_by_door_list"],
+        hw["set_by_door_schedule"],
+        hw["set_by_size"],
+        hw["trade_practice_set"],
+        part("furniture", &f["furniture"]),
+        part("casework", &f["casework"])
+    )
+}
+
 fn few_openings_findings(job: &mut GuidedJob, built: &Value) {
     let Some(levels) = built.get("openings_by_level").and_then(Value::as_array) else { return };
     let unidentified = job
