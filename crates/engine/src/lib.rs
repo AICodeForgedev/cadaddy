@@ -3751,6 +3751,12 @@ impl Session {
         // Wall devices follow their walls' faces and take the wall they were moved into (Q6794),
         // before their boxes follow them.
         cmd::hostfollow::after_command(self, before, uid);
+        // A ceiling's boards or the ceiling moved: the ceiling, its boards and the devices hung
+        // from it follow (Q6806), before their boxes follow the devices.
+        cmd::ceilfinish::after_command(self, before, uid);
+        // Rooms, flooring, base, paint and ceilings follow the walls, doors and ceilings it
+        // changed (Q6816), before the count index takes the pieces laid again.
+        cmd::tradeatoms::finishes_after_command(self, before, uid);
         // After the live rebuild: the model's count index follows every change to its pieces.
         cmd::mepatoms::after_command(self, before, uid);
         script_tools::monitor_after(self);

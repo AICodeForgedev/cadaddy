@@ -1148,6 +1148,9 @@ pub(crate) fn mep_tags(level: &str, source: Handle, system: &str, kind: &str, si
 }
 
 /// The atoms of the spec's electrical runs and its devices' boxes, into the model; the counts.
+/// Where a ceiling box's ring takes its depth from when the ceiling's boards are known.
+const CEILING_RING: &str = "the ceiling's board layers as laid: the ring goes through them, its face flush with the finished ceiling (Q6806)";
+
 pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     build_named(d, sp, &[])
 }
@@ -1684,6 +1687,22 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
     // Each device's provenance: its box's (Q6216).
     let device_made: HashMap<Handle, (Made, String)> =
         devices.iter().filter_map(|(h, ..)| Some((*h, d.entity(*h).and_then(|e| super::super::provenance::of_element(e))?))).collect();
+    // The ceilings over the devices and the depth of the boards the trades laid on each (Q6806):
+    // a ceiling box's ring goes through them.
+    let over_devices: Vec<(super::super::propfill::BuiltCeiling, Option<f64>)> = super::super::propfill::built_ceilings(d)
+        .into_iter()
+        .map(|c| {
+            let boards = d.model.get(c.handle()).and_then(|e| super::super::ceilfinish::boards_in(e));
+            (c, boards)
+        })
+        .collect();
+    let ceiling_boards = |level: &str, p: Vec2| -> Option<f64> {
+        over_devices
+            .iter()
+            .filter(|(c, _)| c.level().is_none_or(|l| l.eq_ignore_ascii_case(level)) && c.covers_at(p))
+            .min_by(|a, b| a.0.z_and_area().1.total_cmp(&b.0.z_and_area().1))
+            .and_then(|(_, b)| *b)
+    };
     for (h, level, ps, layer, plan, z0, z1) in &devices {
         let kind = ps.get("kind").map(Prop::text).unwrap_or_default();
         let Some(bk) = box_kind(&kind, layer) else {
@@ -1892,10 +1911,26 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         // any wall device's (Q6252), not over it.
         let wall_luminaire =
             bk == "luminaire" && out.is_some() && ps.get("mounting").map(Prop::text).is_none_or(|m| !m.eq_ignore_ascii_case("ceiling"));
+        // A ceiling box (a luminaire's, a fan's) is over the device, its ring through the
+        // ceiling's boards (Q6806): the ring's face flush with the finished ceiling (the device's
+        // top), the box on the ring, its depth up. The ring is as deep as the ceiling's boards
+        // where they are known (a ceiling the trades laid: `boards_in`), else the rules' ring.
+        let ceiling_box = matches!(bk, "luminaire" | "fan") && !wall_luminaire;
+        let ring_depth: Option<(f64, String)> = (ring && !on_cable).then(|| {
+            let mud = ps.get("mud_ring").map(Prop::text).and_then(|t| t.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v < 6.0);
+            match mud {
+                Some(v) => (v, "the box's wall type: the board on its face (partition legend)".to_string()),
+                None => ceiling_box
+                    .then(|| ceiling_boards(level, plan.center()))
+                    .flatten()
+                    .map_or_else(|| (rl.ring.depth_in, rl.ring.source.clone()), |v| (v, CEILING_RING.to_string())),
+            }
+        });
         let (centre, entry, along, across) = match (bk, out) {
             ("luminaire" | "fan", _) if !wall_luminaire => {
-                let ctr = Vec3::new(c.x, c.y, z1 + bd / 2.0);
-                (ctr, Vec3::new(c.x, c.y, z1 + bd), Vec2::new(1.0, 0.0), bw)
+                let up = ring_depth.as_ref().map_or(0.0, |(v, _)| v / 12.0 * upf);
+                let ctr = Vec3::new(c.x, c.y, z1 + up + bd / 2.0);
+                (ctr, Vec3::new(c.x, c.y, z1 + up + bd), Vec2::new(1.0, 0.0), bh)
             }
             ("floor", _) => (Vec3::new(c.x, c.y, floor - bd / 2.0), Vec3::new(c.x, c.y, floor - bd), Vec2::new(1.0, 0.0), bw),
             (_, Some(o)) => {
@@ -1929,7 +1964,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             feeder: String::new(),
             estimated: false,
             source: *h,
-            body: Some((centre, along, bw, across, bh)),
+            // A ceiling box's depth is up, its width and height in plan.
+            body: Some((centre, along, bw, across, if ceiling_box { bd } else { bh })),
             src: rule_source(&format!("{} — {}{gang_words}", rl.box_source, br.source)),
             made: device_made.get(h).map_or(Made::Drawn, |m| m.0),
             basis: device_made.get(h).map(|m| m.1.clone()).unwrap_or_default(),
@@ -1970,19 +2006,13 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
         };
         *box_reasons.entry(why).or_default() += 1;
         // A wall box's ring on its face; a ceiling box's (a luminaire's) under it.
-        let ceiling_box = matches!(bk, "luminaire" | "fan") && !wall_luminaire;
         let mut ring_of_box: Option<usize> = None;
         let ring_face = if ceiling_box { Some(Vec3::new(0.0, 0.0, -1.0)) } else { out.map(|o| Vec3::new(o.x, o.y, 0.0)) };
-        if ring
-            && !on_cable
+        if let Some((depth, src)) = ring_depth.clone()
             && let Some(dir) = ring_face
         {
-            let depth = ps.get("mud_ring").map(Prop::text).and_then(|t| t.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v < 6.0);
-            let (depth, src) = depth.map_or((rl.ring.depth_in, rl.ring.source.clone()), |v| {
-                (v, "the box's wall type: the board on its face (partition legend)".to_string())
-            });
             let src = if ceiling_box { format!("{src} — {}", rl.box_source) } else { src };
-            let reach_out = if ceiling_box { bh / 2.0 } else { bd / 2.0 };
+            let reach_out = bd / 2.0;
             let face = Vec3::new(centre.x, centre.y, centre.z) + dir * (reach_out + depth / 24.0 * upf);
             let ring_size = if n_gang > 1 { format!("{n_gang} gang") } else { ring_size.clone().unwrap_or_else(|| rl.ring.size.clone()) };
             let mut rg = Atom {

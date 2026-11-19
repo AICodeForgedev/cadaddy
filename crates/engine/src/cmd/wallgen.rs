@@ -2930,21 +2930,128 @@ pub(crate) fn legend_thickness(t: &cadaddy_walk3d::WallType) -> Option<f64> {
 /// lighter is a layer line inside a wall (a stud's face, a channel) read as its face. None when
 /// the faces are all in one pen (nothing tells a layer line).
 fn wall_pen(walls: &[PlanWall], share: f64) -> Option<u16> {
+    let faces: Vec<(f64, u16)> = walls.iter().filter(|w| w.faces != [0, 0]).flat_map(|w| w.faces.map(|p| (w.a.dist(w.b), p))).collect();
+    let mut pens = faces.iter().map(|f| f.1).filter(|p| *p > 0);
+    let first = pens.next()?;
+    if pens.all(|p| p == first) {
+        return None;
+    }
+    lightest_pen(faces.into_iter(), share)
+}
+
+/// The lightest pen drawing at least `share` of `pens` ((length, pen) each), by length (one pen:
+/// that one).
+fn lightest_pen(pens: impl Iterator<Item = (f64, u16)>, share: f64) -> Option<u16> {
     let mut by: std::collections::BTreeMap<u16, f64> = std::collections::BTreeMap::new();
-    for w in walls {
-        let len = w.a.dist(w.b);
-        if !len.is_finite() {
-            continue;
-        }
-        for p in w.faces.into_iter().filter(|p| *p > 0) {
+    for (len, p) in pens {
+        if len.is_finite() && p > 0 {
             *by.entry(p).or_default() += len;
         }
     }
-    if by.len() < 2 {
-        return None;
-    }
     let total: f64 = by.values().sum();
     by.iter().find(|(_, l)| **l >= share * total).map(|(p, _)| *p)
+}
+
+/// Readings of walls left out against a wall, looked at for a heavier one at most (hostile
+/// drawings).
+const MAX_PAIRS_LEFT_OUT: usize = 200_000;
+/// A heavier reading stands in for a wall only along at least this share of it (Q6818).
+const HEAVIER_ALONG: f64 = 0.75;
+/// A face of a wall and a reading's face are on one line within this, inches.
+const SAME_FACE_IN: f64 = 0.125;
+
+/// The walls of `walls` read with a face lighter than the plan's wall pen (a layer line inside
+/// the wall, a stud's face or a channel) moved onto a reading of them with more faces on
+/// wall-pen lines (Q6764: a wall's faces are its heavy outline). `left_out` gives, for each
+/// reading of `found` left out against a wall, (the wall, the reading). A reading stands in for
+/// its wall only where (Q6818) it has more faces in the wall pen than the wall as read, it runs
+/// along at least [`HEAVIER_ALONG`] of the wall, it keeps every face of the wall drawn in the
+/// wall pen where it is, each face it moves to is in the wall pen and no other wall's face, and
+/// its body stands in no other wall: a heavy face paired with the next wall's face is no reading
+/// of this one, and choosing never moves or drops another wall. The wall keeps its ends; the
+/// first such reading (the most confident, longest) is taken. A wall whose two faces are in the
+/// wall pen stays as read; a plan in one pen is left as read. `k` is sheet units per inch.
+/// Returns how many walls moved.
+fn heavier_readings(walls: &mut [PlanWall], found: &[super::perceive::geometry::Pair], left_out: &[(usize, usize)], share: f64, k: f64) -> usize {
+    // The plan's wall pen (Q6818): of each wall, the heaviest pair of lines any reading of it
+    // gives (its lighter face's pen); the lightest of those drawing `share` of the walls. Read
+    // off the walls as kept, a wall taken between its outline and a layer line counts the layer
+    // line's pen and the thin pen looks like the wall pen.
+    let mut best: Vec<u16> = walls.iter().map(|w| w.faces[0].min(w.faces[1])).collect();
+    for &(wi, fi) in left_out {
+        if let (Some(b), Some(p)) = (best.get_mut(wi), found.get(fi)) {
+            *b = (*b).max(p.weights[0].min(p.weights[1]));
+        }
+    }
+    let pens = walls.iter().zip(&best).filter(|(w, _)| w.faces != [0, 0]).map(|(w, b)| (w.a.dist(w.b), *b));
+    let Some(pen) = lightest_pen(pens, share) else { return 0 };
+    let heavy = |faces: [u16; 2]| faces.iter().filter(|f| **f >= pen).count();
+    let tol = SAME_FACE_IN * k.max(0.0) + 1e-9;
+    let mut moved = 0usize;
+    for &(wi, fi) in left_out {
+        let (Some(w), Some(p)) = (walls.get(wi), found.get(fi)) else { continue };
+        if w.faces == [0, 0] || w.edit.is_some() || w.basis.is_some() || heavy(p.weights) <= heavy(w.faces) {
+            continue;
+        }
+        let (len, plen) = (w.a.dist(w.b), p.c0.dist(p.c1));
+        if !(len > 1e-9 && plen > 1e-9 && p.thickness.is_finite()) {
+            continue;
+        }
+        let (u, pu) = ((w.b - w.a) * (1.0 / len), (p.c1 - p.c0) * (1.0 / plen));
+        // Along the wall: how much of it the reading runs beside.
+        let (s0, s1) = (u.dot(p.c0 - w.a), u.dot(p.c1 - w.a));
+        if s0.max(s1).min(len) - s0.min(s1).max(0.0) < HEAVIER_ALONG * len {
+            continue;
+        }
+        // The wall's ends on the reading's centreline, run the wall's way; the faces' pens
+        // left of it first.
+        let on = |q: Vec2| p.c0 + pu * pu.dot(q - p.c0);
+        let same_way = pu.dot(u) >= 0.0;
+        let faces = if same_way { p.weights } else { [p.weights[1], p.weights[0]] };
+        // Across the wall (its left normal): where its faces and the reading's lie.
+        let n = u.perp();
+        let c = n.dot(p.c0 - w.a);
+        let theirs = [(c + p.thickness / 2.0, faces[0]), (c - p.thickness / 2.0, faces[1])];
+        let mine = [(w.thickness / 2.0, w.faces[0]), (-w.thickness / 2.0, w.faces[1])];
+        let is_mine = |at: f64| mine.iter().any(|m| (m.0 - at).abs() <= tol);
+        // Every wall-pen face of the wall kept; every face moved to a wall-pen line.
+        if !mine.iter().filter(|m| m.1 >= pen).all(|m| theirs.iter().any(|t| (t.0 - m.0).abs() <= tol))
+            || theirs.iter().any(|t| !is_mine(t.0) && t.1 < pen)
+        {
+            continue;
+        }
+        let cand = PlanWall { a: on(w.a), b: on(w.b), thickness: p.thickness, faces, ..w.clone() };
+        // A face moved to lies on no other wall's face; the body stands in no other wall.
+        let new_faces: Vec<(Vec2, Vec2)> =
+            theirs.iter().filter(|t| !is_mine(t.0)).map(|t| (cand.a + n * (t.0 - c), cand.b + n * (t.0 - c))).collect();
+        if walls.iter().enumerate().any(|(j, x)| j != wi && (same_wall(x, &cand, k) || new_faces.iter().any(|f| on_face_of(x, *f, tol)))) {
+            continue;
+        }
+        if let Some(slot) = walls.get_mut(wi) {
+            *slot = cand;
+            moved += 1;
+        }
+    }
+    moved
+}
+
+/// Whether the line `f` lies along one of wall `x`'s faces (parallel, within `tol` across, and
+/// beside it along by more than `tol`).
+fn on_face_of(x: &PlanWall, f: (Vec2, Vec2), tol: f64) -> bool {
+    let (lx, lf) = (x.a.dist(x.b), f.0.dist(f.1));
+    if !(lx > 1e-9 && lf > 1e-9) {
+        return false;
+    }
+    let (ux, uf) = ((x.b - x.a) * (1.0 / lx), (f.1 - f.0) * (1.0 / lf));
+    if ux.cross(uf).abs() > 0.01 {
+        return false;
+    }
+    let across = ux.perp().dot(f.0.mid(f.1) - x.a);
+    if ((across.abs() - x.thickness / 2.0).abs()) > tol {
+        return false;
+    }
+    let (s0, s1) = (ux.dot(f.0 - x.a), ux.dot(f.1 - x.a));
+    s0.max(s1).min(lx) - s0.min(s1).max(0.0) > tol
 }
 
 /// Each typed wall read from a pair of lines, checked against its type's legend thickness
@@ -3462,16 +3569,18 @@ fn plan_level_with(
     }
     let kept: std::collections::HashSet<[usize; 2]> = found.iter().map(|p| p.faces).collect();
     let set_aside: Vec<(Vec2, Vec2, f64)> = read_as.iter().filter(|r| !kept.contains(&r.0)).map(|r| (r.1, r.2, r.3)).collect();
-    // Each wall once: of the readings of one wall, the heaviest (Q6764: its heavy outline; the
-    // thin lines inside it are its layers, a stud's face or a channel, never a face), then the
-    // most confident and longest. On a print in one pen the order stays.
-    found.sort_by_key(|p| std::cmp::Reverse(p.heaviness()));
+    // Each wall once: the most confident, longest reading of each (the order `pairs` gives).
+    // Pens never reorder the walls (Q6818: taking every heavy reading first let a heavy face
+    // paired with the next wall's face take that wall's place); a heavier reading of a wall
+    // stands in for it after ([`heavier_readings`]).
     let source = wall_ents.first().map_or(Handle(0), |e| e.handle);
     let level_top = pl.top;
     let top_of = |layer: &str| wall_type(g, layer).and_then(|t| t.height_ft).map_or(level_top, |h| z0 + h * upf);
     let fixed_of = |layer: &str| wall_type(g, layer).and_then(|t| t.height_ft).is_some();
     let mut overlapping = 0usize;
-    for p in &found {
+    // The readings left out against a wall: (the wall, the reading).
+    let mut readings_of: Vec<(usize, usize)> = Vec::new();
+    for (fi, p) in found.iter().enumerate() {
         let w = PlanWall {
             a: p.c0,
             b: p.c1,
@@ -3488,8 +3597,11 @@ fn plan_level_with(
             faces: p.weights,
             fit: None,
         };
-        if pl.walls.iter().any(|x| same_wall(x, &w, k)) {
+        if let Some(wi) = pl.walls.iter().position(|x| same_wall(x, &w, k)) {
             overlapping += 1;
+            if readings_of.len() < MAX_PAIRS_LEFT_OUT {
+                readings_of.push((wi, fi));
+            }
         } else {
             pl.walls.push(w);
         }
@@ -3499,6 +3611,16 @@ fn plan_level_with(
     }
     if overlapping > 0 {
         notes.push(format!("{}: {overlapping} more readings of walls already found (their bodies overlapping) left out.", level.name));
+    }
+    // A wall read with a face on a line lighter than the plan's wall pen (a layer line inside
+    // it): its reading between two wall-pen lines instead (Q6764), only where that is a reading
+    // of this wall alone and keeps its wall-pen faces (Q6818).
+    let heavier = heavier_readings(&mut pl.walls, &found, &readings_of, super::wallcheck::rules().wall_pen_share, k);
+    if heavier > 0 {
+        notes.push(format!(
+            "{}: {heavier} walls read with one face on a thin line inside them (a layer line) moved onto their heavy outline lines.",
+            level.name
+        ));
     }
     // Pieces of one wall in line (a wall drawn unit by unit, found piece by piece): one wall.
     let jambs: Vec<Vec2> = drawn_swings(&ents, k).iter().flat_map(|sw| [sw.c, sw.ends[0], sw.ends[1]]).collect();
