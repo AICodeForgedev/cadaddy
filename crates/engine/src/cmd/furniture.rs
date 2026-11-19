@@ -86,6 +86,13 @@ pub(crate) struct PlanInk {
     pub inside_in: f64,
     /// A text this share of an outline's short side tall, or taller, makes the outline its box.
     pub tag_text_share: f64,
+    /// The disciplines (a sheet number's first letter) whose registered sheets' linework is read
+    /// (an architectural enlarged plan's); another discipline's sheet prints the architectural
+    /// plan again under its own work, so its outlines are the level plan's again.
+    pub sheet_disciplines: Vec<String>,
+    /// The kinds of built element whose plan centre inside an outline makes the outline that
+    /// element's drawing (a tub, a range): read after them.
+    pub element_kinds: Vec<String>,
 }
 
 /// Which part a layout object (`bim.layout.object`) is built as: the words that make one
@@ -443,7 +450,16 @@ impl Marks {
             .filter_map(|f| Handle::parse_hex(f.value.trim()))
             .filter_map(|h| d.model.get(h));
         let texts = d.model.iter().take(MAX_SCAN).filter(|e| matches!(e.kind, EntityKind::Text(_) | EntityKind::MText(_)));
-        for e in symbols.take(MAX_LABELS).chain(texts) {
+        // The elements built before the furniture that stand on the floor in a furniture's size
+        // (a tub, a range): their drawings are no furniture.
+        let kinds = &rules().plan_ink.element_kinds;
+        let built = d
+            .model
+            .iter()
+            .take(MAX_SCAN)
+            .filter(|e| super::wallgen::made_as(e).is_some())
+            .filter(|e| super::elemprops::element_kind(e).is_some_and(|k| kinds.iter().any(|w| w.eq_ignore_ascii_case(&k))));
+        for e in symbols.take(MAX_LABELS).chain(built).chain(texts) {
             if n >= MAX_LABELS {
                 break;
             }
@@ -796,13 +812,19 @@ fn furniture_pieces(d: &Drawing, sp: &BuildingSpec, upf: f64, casework: &[Piece]
         })
     };
     let mut ink_read = 0usize;
+    // The level's own plan, or a registered sheet of a discipline whose linework is read.
+    let ink_sheet = |s: &Shape| {
+        s.sheet.as_deref().is_none_or(|n| {
+            n.trim().chars().next().is_some_and(|c| r.plan_ink.sheet_disciplines.iter().any(|d| d.trim().starts_with(c.to_ascii_uppercase())))
+        })
+    };
     for (i, s) in outlines.iter().enumerate() {
         if !side_ok(s) {
             continue;
         }
         if let Some(k) = labelled.get(&i) {
             found.push((s, *k, "label"));
-        } else if s.ink {
+        } else if s.ink && ink_sheet(s) {
             let (l, w) = (s.long / inch, s.short / inch);
             if ink_room(s)
                 && let Some(k) = kind_by_size(r, l, w)
