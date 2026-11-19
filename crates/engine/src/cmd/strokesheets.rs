@@ -525,7 +525,7 @@ pub(crate) fn table_questions(
                 format!("its lettering is strokes ({:.0}% of it, {:.0}% sure; {read})", l.ocr_share * 100.0, l.confidence * 100.0)
             } else if unread_titles {
                 format!(
-                    "its tables have no text to read (drawn as glyph outlines or linework): it titles the panel schedule(s) {} and none of them read",
+                    "its tables have no text to read (drawn as glyph outlines, linework or pictures): it titles the panel schedule(s) {} and none of them read",
                     titled.join(", ")
                 )
             } else {
@@ -619,7 +619,7 @@ mod tests {
     }
 
     /// Q6703: a sheet lettered in text whose panel schedules' tables have no text to read (drawn as
-    /// glyph outlines or linework): its titles read, none of its tables. It is asked for them with
+    /// glyph outlines, linework or pictures): its titles read, none of its tables. It is asked for them with
     /// its picture at the agent checkpoint, never left a silent zero; a sheet whose schedules
     /// read, or another trade's, is not.
     #[test]

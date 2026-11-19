@@ -44281,6 +44281,33 @@ mod ckpt_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Q6703: a raster in the sheet's title-block strip (the seal, a logo; upright or turned) is
+    /// never a schedule's picture; one over the drawing area may be (a schedule pasted as an image,
+    /// sliced into strips).
+    #[test]
+    fn a_seal_in_the_title_strip_is_no_schedule_picture() {
+        use cadaddy_geom::{Bounds2, Vec2, Vec3};
+        let sheet = Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(36.0, 24.0));
+        let image = |at: (f64, f64), u: (f64, f64), v: (f64, f64), px: (f64, f64)| cadaddy_doc::Image {
+            insert: Vec3::new(at.0, at.1, 0.0),
+            u: Vec3::new(u.0, u.1, 0.0),
+            v: Vec3::new(v.0, v.1, 0.0),
+            size: Vec2::new(px.0, px.1),
+            ..Default::default()
+        };
+        // A seal 2 in square in the right strip, upright and turned a quarter (its u up the sheet).
+        assert!(super::in_title_strip(&image((33.0, 14.0), (0.004, 0.0), (0.0, 0.004), (500.0, 500.0)), &sheet));
+        assert!(super::in_title_strip(&image((35.1, 14.8), (0.0, 0.0038), (-0.0038, 0.0), (541.0, 544.0)), &sheet));
+        // A logo along the bottom edge.
+        assert!(super::in_title_strip(&image((20.0, 0.5), (0.0025, 0.0), (0.0, 0.0025), (800.0, 300.0)), &sheet));
+        // A strip of a schedule pasted over the drawing area, turned: not the title block's.
+        assert!(!super::in_title_strip(&image((13.7, 7.5), (0.0, 0.0033), (-0.0033, 0.0), (4587.0, 394.0)), &sheet));
+        // Reaching out of the strip: not wholly the title block's.
+        assert!(!super::in_title_strip(&image((25.0, 10.0), (0.004, 0.0), (0.0, 0.004), (2500.0, 500.0)), &sheet));
+        // Hostile numbers: no.
+        assert!(!super::in_title_strip(&image((f64::NAN, 1.0), (0.004, 0.0), (0.0, 0.004), (10.0, 10.0)), &sheet));
+    }
+
     /// fix-equipment-submittal-ratings-not-compared (Q6646): the job compared an equipment
     /// submittal with the drawings only on its controller's SCCR, and only for tags of three
     /// letters or more whose submittal's file name had them. A made-up set: panel QP feeds an

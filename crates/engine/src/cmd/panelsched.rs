@@ -1167,7 +1167,7 @@ pub(crate) fn alternate_panels(pages: &[(&str, &[TextItem])], read: &[PanelSched
 
 /// How far under its label a panel's name can be printed, in the label's heights (the next line
 /// of a two-line header cell).
-const NAME_UNDER_REACH: f64 = 2.4;
+const NAME_UNDER_REACH: f64 = 4.0;
 
 /// The panel's name printed in the cell under a title label with nothing right of it
 /// (`PANEL NAME:` over `"MDP"`, Q6703), as a joined title (`PANEL NAME: MDP`), placed at the label.
@@ -2970,6 +2970,12 @@ mod tests {
             let got = read(&under(0.0, not_name, [("LIGHTING", "RECEPTACLES"), ("SIGN", "SPARE")]), "X-1");
             assert_eq!(got.iter().map(|p| p.panel.as_str()).collect::<Vec<_>>(), ["UNNAMED-1"], "{not_name}: {got:#?}");
         }
+        // A taller header cell: the name three and a bit label heights under it.
+        let mut tall = nameless(0.0, &[], [("LIGHTING", "RECEPTACLES"), ("SIGN", "SPARE")]);
+        tall.retain(|x| x.value != "VOLTS:" && x.value != "208Y/120V");
+        tall.push(t(110.0, 500.0, "\"QM\"", 6.6));
+        let got = read(&tall, "X-1");
+        assert_eq!(got.iter().map(|p| p.panel.as_str()).collect::<Vec<_>>(), ["QM"], "{got:#?}");
         // An unquoted tag of letters and digits under the label is its name too.
         let got = read(&under(0.0, "QB12", [("LIGHTING", "RECEPTACLES"), ("SIGN", "SPARE")]), "X-1");
         assert_eq!(got.iter().map(|p| p.panel.as_str()).collect::<Vec<_>>(), ["QB12"], "{got:#?}");
