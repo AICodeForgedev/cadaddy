@@ -470,3 +470,43 @@ fn the_overlay_checks_each_symbol_where_the_job_placed_its_sheet() {
     assert!((missing.len() as u64) * 2 < checked, "most symbols find their devices: {} missing of {checked} checked", missing.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Q6684: a device the job places from a mark printed by its symbol keeps that mark as its tag
+/// (the field Validate's tags check reads), with its sheet as the source: no "expected tag X,
+/// found tag (none)" for a mark the plan prints.
+#[test]
+fn a_device_placed_from_a_printed_mark_keeps_it_as_its_tag() {
+    let _g = serial();
+    hooks();
+    let dir = job_folder("tags", &["A-101", "E-201"]);
+    let mut s = Session::new();
+    let st =
+        s.execute("job.start", &json!({"pdfs": dir.display().to_string(), "goal": "takeoff", "auto": true, "checkpoint": false})).expect("job.start");
+    assert_eq!(st["done"], json!(true), "{st}");
+    assert!(count(&summary(&mut s), "device") > 0, "the job built devices");
+    let r = s.execute("bim.validate", &json!({"checks": ["tags"], "limit": 2000})).expect("validate");
+    let failures = r["failures"].as_array().expect("failures");
+    let untagged: Vec<&Value> = failures.iter().filter(|f| f["rule"] == "wrong_tag" && f["found"] == "tag (none)").collect();
+    assert!(
+        untagged.is_empty(),
+        "{} devices placed from a printed mark have no tag: {:#}",
+        untagged.len(),
+        untagged.first().map_or(&Value::Null, |f| *f)
+    );
+    assert!(r["checked"]["tags"].as_u64().unwrap_or(0) > 0, "{r:#}");
+    // The tag is the element's own property, its source the sheet it was read on.
+    let d = s.doc().expect("doc");
+    let tagged: Vec<(String, String)> = d
+        .model
+        .iter()
+        .filter(|e| made_as(e).as_deref() == Some("device"))
+        .filter_map(|e| {
+            let ps = cadaddy_engine::doc::props::read(&e.common.xdata);
+            let tag = ps.get("tag")?;
+            Some((tag.text(), tag.source.doc.clone().unwrap_or_default()))
+        })
+        .collect();
+    assert!(!tagged.is_empty(), "the job's devices carry their printed marks as tags");
+    assert!(tagged.iter().all(|(t, src)| !t.trim().is_empty() && src == "E-201"), "{tagged:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

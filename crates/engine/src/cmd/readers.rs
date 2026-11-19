@@ -1692,6 +1692,16 @@ pub struct ReadDevice {
     pub hoistway_view: String,
 }
 
+impl ReadDevice {
+    /// The mark printed by its symbol, its tag (Q6684): none for a device found by its drawing
+    /// alone, whose `tag` is only its kind's name (`RECEPTACLE`, `DATA_OUTLET`), printed nowhere.
+    pub fn printed_mark(&self) -> Option<&str> {
+        let tag = self.tag.trim();
+        let kind_name = self.symbol.is_some() && tag.eq_ignore_ascii_case(self.kind.trim());
+        (!tag.is_empty() && !kind_name).then_some(tag)
+    }
+}
+
 /// What the symbol table says of a device found by its drawing ([`super::symtable`]).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SymbolFacts {
@@ -1898,6 +1908,10 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         };
         let mut e = cadaddy_walk3d::tags::ElementTag { id, kind: kind.replace(' ', "_"), level: level.clone(), at_ft, ..Default::default() };
         e.set("type", tag, "plan");
+        // The mark printed by its symbol is its tag too, its sheet the source (Q6684).
+        if let Some(mark) = dv.printed_mark() {
+            e.set("tag", mark, "plan");
+        }
         let item = match read {
             "" | "device" => device_item(tag),
             "wall luminaire" => format!("luminaire {tag}"),
