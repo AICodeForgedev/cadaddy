@@ -8917,6 +8917,16 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 }
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
+            // A building of storeys and no roof level (a one-storey set whose roof plan shares
+            // the floor plan's sheet, so no plan is the roof's) gets one, at the roof the levels
+            // stage read: never no roof at all (Q6772).
+            if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
+                let read = job.stage(StageName::Levels).and_then(|st| st.result.as_ref()).and_then(super::exterior::roof_reading);
+                if let Some(note) = super::exterior::ensure_roof_level(&mut sp, read) {
+                    progress_line(&format!("  {note}"));
+                    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+                }
+            }
             // Where each sheet of the set sits, so what lies on the other disciplines' sheets
             // is theirs (not "outside every level's region").
             if !job.sheet_regions.is_empty()

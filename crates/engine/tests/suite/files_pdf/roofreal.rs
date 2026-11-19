@@ -211,7 +211,7 @@ fn a_roof_plan_with_no_outline_gets_a_flat_roof_over_the_top_floor() {
     let mut s = building(|_| {});
     let r = s.execute("model.build", &json!({})).unwrap();
     assert_eq!(r["roofs"], json!(1), "{r}");
-    assert!(r["notes"].to_string().contains("Roof: no roof outline read on its plan; a flat roof over Level 2's floor plate."), "{r}");
+    assert!(r["notes"].to_string().contains("Roof: no roof plan read for Roof: over Level 2's floor plate, flat (no pitch noted); 1 roof(s), to review"), "{r}");
     let roof = made(&s, "roof", "Roof");
     let b = bounds(&s, &roof);
     assert!(near([b.min.x, b.min.y], [100.0, 100.0], 1e-6) && near([b.max.x, b.max.y], [580.0, 460.0], 1e-6), "{b:?}");
