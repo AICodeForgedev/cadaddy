@@ -48039,7 +48039,7 @@ mod tests {
             put(v, x, 18.3);
         }
         for (i, row) in
-            [["W1", "4'-0\"", "5'-0\"", "3'-0\""], ["W2", "6'-0\"", "3'-0\"", "4'-0\""], ["W3", "12'-0\"", "10'-0\"", "0'-0\""]].iter().enumerate()
+            [["W5", "4'-0\"", "5'-0\"", "3'-0\""], ["W6", "6'-0\"", "3'-0\"", "4'-0\""], ["W7", "12'-0\"", "10'-0\"", "0'-0\""]].iter().enumerate()
         {
             for (v, x) in row.iter().zip([21.0, 22.0, 23.0, 24.0]) {
                 put(v, x, 18.0 - 0.3 * i as f64);
@@ -48049,7 +48049,7 @@ mod tests {
         assert_eq!(typed.len(), 1, "{typed:#?}");
         let sc = super::super::schedules::read_back(&json!({"schedules": typed, "tags": []})).unwrap_or_default();
         let got: Vec<(&str, Option<f64>, Option<f64>)> = sc.rows.iter().map(|r| (r.mark.as_str(), r.width_in, r.height_in)).collect();
-        assert_eq!(got, [("W1", Some(48.0), Some(60.0)), ("W2", Some(72.0), Some(36.0)), ("W3", Some(144.0), Some(120.0))]);
+        assert_eq!(got, [("W5", Some(48.0), Some(60.0)), ("W6", Some(72.0), Some(36.0)), ("W7", Some(144.0), Some(120.0))]);
         assert!(sc.rows.iter().all(|r| r.kind == cadaddy_walk3d::FamilyKind::Window));
     }
 
