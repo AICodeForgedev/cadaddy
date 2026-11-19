@@ -26,8 +26,10 @@ that dropped it, writes that branch's drop note and rework ticket, and stops. Ev
   of **more than 2 points** holds the batch. A measure the reference has none of is not a number.
 - **Small sets** (`sets/<set>/<metric>`): walls, rooms, doors, windows, devices, luminaires, panels, circuits and MEP
   runs come from `bim.tree`. Devices placed and not placed come from the job log, and MEP runs left out from the job
-  report. **More than 10 % worse** holds the batch ("not placed" and "left out" are worse when they rise). Counts under
-  10 are compared by absolute change (more than 2).
+  report. **More than 10 % worse** holds the batch. Counts under 10 are compared by absolute change (more than 2). The
+  raw "not placed" and "left out" counts are recorded but never hold the batch: they rise when the job reads more (40
+  more devices found, 40 more placed, 15 more it can't place). The gate holds on their **share** of everything read
+  instead, when it rises **more than 5 points**.
 - A number that was in the accepted row and is missing now holds the batch (a check that crashed, a trade that
   vanished). A new number is reported and never holds.
 
