@@ -108,6 +108,7 @@ mod pdfplans;
 mod perceive;
 mod piece_edits;
 mod piece_elevation;
+mod pipe_layer_service;
 mod planview;
 mod progress_hotel;
 mod propuse;
