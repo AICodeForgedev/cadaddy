@@ -556,6 +556,22 @@ pub struct GuidedJob {
     /// again, on a fresh drawing, from the levels stage on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reimport: bool,
+    /// The bar under which a sheet reading is asked about rather than built on (Q6836, 0..1;
+    /// `job.start {confidence_bar}`): none, the rule data's (`sheetanswers.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_bar: Option<f64>,
+    /// An earlier job's sheet answers to carry to this set's sheets at classify
+    /// (`job.start {answers_from}`), and the file they came from. Emptied once carried.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub carry_in: BTreeMap<String, super::sheetcheck::SheetCorrection>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub carry_from: String,
+    /// What was carried from the earlier job, and what wasn't and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried: Option<Value>,
+    /// What the answers kept out of each imported sheet's reading (Q6836).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_out: Vec<Value>,
     /// Questions asked even in auto mode: a stage that should find things found none.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub always_ask: BTreeSet<String>,
@@ -1370,6 +1386,11 @@ impl GuidedJob {
             sheet_check: true,
             sheet_picture_dpi: super::sheetcheck::DEFAULT_DPI,
             reimport: false,
+            confidence_bar: None,
+            carry_in: BTreeMap::new(),
+            carry_from: String::new(),
+            carried: None,
+            kept_out: Vec::new(),
             always_ask: BTreeSet::new(),
             assume_in_auto: BTreeSet::new(),
             storey_ft: None,
@@ -1666,6 +1687,22 @@ fn run_classify(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         "pages": page_facts,
     }));
 
+    // An earlier job's answers carried to this revision of the set (Q6836), before the answers
+    // are put over the reading.
+    let carried = super::sheetanswers::carry(job);
+    if !carried.is_null() {
+        progress_line(&format!(
+            "  answers carried from {}: {} sheet(s); {} not carried",
+            job.carry_from,
+            carried["carried"].as_array().map_or(0, Vec::len),
+            carried["not_carried"].as_array().map_or(0, Vec::len)
+        ));
+        job.audit("answers_carried", "pipeline", None, Some(StageName::Classify), Some(carried.clone()));
+        job.carried = Some(carried);
+    }
+    if let (Some(c), Some(o)) = (job.carried.as_ref(), classified.as_object_mut()) {
+        o.insert("answers_carried".into(), c.clone());
+    }
     // A set with no plan view builds nothing (Q6329): told now, from the sheet index as the
     // answers corrected it, before the specification is searched for and any sheet imported.
     super::sheetcheck::apply(job);
@@ -1944,22 +1981,60 @@ fn sheet_index_question(job: &mut GuidedJob, summary: &Value) -> Question {
     let sheets = summary.get("sheets").and_then(Value::as_u64).unwrap_or(0);
     let said: Vec<String> = flags.iter().take(12).filter_map(|f| f.get("says").and_then(Value::as_str)).map(str::to_string).collect();
     let go_on = !job.sheet_check && !job.auto;
+    // Readings below the job's bar (Q6836): the checkpoint is always asked, in auto mode too, with
+    // the first low reading's page as its picture; the job never builds on them unanswered.
+    let low = summary.get("below_bar").and_then(Value::as_array).cloned().unwrap_or_default();
+    let doubted = job.sheet_check && !low.is_empty();
+    let low_said: Vec<String> = low
+        .iter()
+        .take(8)
+        .filter_map(|l| {
+            Some(format!(
+                "{} ({} sure): {}",
+                l.get("sheet").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| l.get("level").and_then(Value::as_str))?,
+                l.get("confidence")?,
+                l.get("says")?.as_str()?
+            ))
+        })
+        .collect();
+    let crop = low
+        .iter()
+        .find_map(|l| l.get("picture").and_then(Value::as_str))
+        .or_else(|| summary.get("contact_sheet").and_then(Value::as_str))
+        .map(str::to_string);
+    let id = job.next_qid(StageName::Classify);
+    if doubted {
+        job.always_ask.insert(id.clone());
+    }
     Question {
-        id: job.next_qid(StageName::Classify),
+        id,
         stage: StageName::Classify,
         question: super::sheetcheck::SHEET_INDEX_QUESTION.to_string(),
         why: format!(
-            "{sheets} sheet(s) read; {} flagged{}{}. Look at the packet and the page pictures; answer \"Correct\", or one object of corrections {{\"<number>\": {{type?, level?, title?, discipline?, scale?, plan_view?, not_built?, tables?}}}} (job.sheets.set takes the same)",
+            "{sheets} sheet(s) read; {} flagged{}{}.{} Look at the packet and the page pictures; answer \"Correct\", or one object of corrections {{\"<number>\": {{type?, level?, title?, discipline?, scale?, plan_view?, not_built?, tables?, views?, not_linework?, registration?, symbols?}}}} (job.sheets.set takes the same; job.sheets.review {{sheet}} shows everything read on one sheet)",
             flags.len(),
             if said.is_empty() { String::new() } else { format!(": {}", said.join("; ")) },
-            if flags.len() > said.len() { format!("; and {} more in the packet", flags.len() - said.len()) } else { String::new() }
+            if flags.len() > said.len() { format!("; and {} more in the packet", flags.len() - said.len()) } else { String::new() },
+            if doubted {
+                format!(
+                    " {} reading(s) below the job's confidence bar of {}, asked even in auto mode: {}{}.",
+                    low.len(),
+                    super::sheetanswers::bar(job),
+                    low_said.join("; "),
+                    if low.len() > low_said.len() { "; …" } else { "" }
+                )
+            } else {
+                String::new()
+            }
         ),
         choices: vec!["Correct".into()],
         evidence: Some(QuestionEvidence {
-            crop_png_path: summary.get("contact_sheet").and_then(Value::as_str).map(str::to_string),
+            crop_png_path: crop,
             sheet: None,
             at: None,
             values: Some(json!({
+                "below_bar": low,
+                "confidence_bar": super::sheetanswers::bar(job),
                 "packet": summary.get("packet"),
                 "contact_sheet": summary.get("contact_sheet"),
                 "pictures": summary.get("pictures"),
@@ -3157,6 +3232,13 @@ fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
     }
     job.sheet_spans.extend(spans);
     job.sheet_scales = scales;
+    // What the answers say is no building (Q6836: a detail's rectangle, linework that is no wall
+    // or no device), kept out before anything reads the sheets.
+    let kept_out = super::sheetanswers::keep_out(s.doc_mut()?, job, &regions, &job.sheet_spans, &job.sheet_scales);
+    for k in kept_out.iter().take(MAX_QUESTIONS_PER_STAGE) {
+        progress_line(&format!("  sheet {}: {} object(s) kept out of the reading by answers", k["sheet"].as_str().unwrap_or("?"), k["left_out"]));
+    }
+    job.kept_out = kept_out;
     let mut clock = StepClock::new("sheets");
     // Each sheet's border and title block: what is read there is never building.
     let rects: Vec<[f64; 4]> = regions.iter().map(|r| r.rect).collect();
@@ -3437,6 +3519,9 @@ fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
     Ok(())
 }
 
+/// Plan views one sheet's answer makes regions of, at most.
+const MAX_ANSWERED_VIEWS: usize = 40;
+
 /// The sheet regions with what the sheet-index answers say (Q6517): a sheet's `plan_view` (sheet
 /// inches) is its one view on its level, a `not_built` sheet is kept out, and the architectural
 /// plans of a level with no floor plan are not built (never a level built from a finish plan).
@@ -3465,6 +3550,46 @@ pub(crate) fn answered_regions(job: &GuidedJob, regions: Vec<SheetRegion>, sheet
             let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
             <[f64; 4]>::try_from(a).ok()
         });
+        // The plan views an answer's `views` named (Q6836): one region of the sheet each, on its
+        // own level (the sheet's when the view names none).
+        let given: Vec<([f64; 4], Option<String>, String)> = field(&r.number, "plan_views")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| {
+                let a: Vec<f64> = v.get("rect")?.as_array()?.iter().filter_map(Value::as_f64).collect();
+                let rect = <[f64; 4]>::try_from(a).ok()?;
+                let level = v.get("level").and_then(Value::as_str).filter(|l| !l.is_empty()).map(str::to_string);
+                let title = v.get("title").and_then(Value::as_str).unwrap_or("plan view (answer)").to_string();
+                Some((rect, level, title))
+            })
+            .collect();
+        if !given.is_empty() {
+            if !viewed.insert(r.number.to_ascii_uppercase()) {
+                continue;
+            }
+            let paper =
+                scales.iter().find(|sc| sc.sheet.split('/').next().unwrap_or(&sc.sheet).eq_ignore_ascii_case(&r.number)).and_then(|sc| sc.paper);
+            let k = match paper {
+                Some([w, _]) if w > 0.0 => (r.rect[2] - r.rect[0]).abs() / w,
+                _ => scales.iter().find(|sc| sc.sheet.eq_ignore_ascii_case(&r.number)).map_or(1.0, |sc| sc.scale),
+            };
+            let (x0, y0) = (r.rect[0].min(r.rect[2]), r.rect[1].min(r.rect[3]));
+            // (a plan_view given beside them is one more)
+            let mut views = given.clone();
+            views.extend(pv.map(|p| (p, None, "plan view (answer)".to_string())));
+            views.truncate(MAX_ANSWERED_VIEWS);
+            for (pv, level, title) in &views {
+                let mut one = r.clone();
+                one.view = Some(SheetView { title: title.clone(), rect: [x0 + pv[0] * k, y0 + pv[1] * k, x0 + pv[2] * k, y0 + pv[3] * k] });
+                if let Some(l) = level {
+                    one.level = l.clone();
+                    one.levels.clear();
+                }
+                out.push(one);
+            }
+            continue;
+        }
         if let Some(pv) = pv {
             // One region of the sheet: its plan's rectangle, on the drawing.
             if !viewed.insert(r.number.to_ascii_uppercase()) {
@@ -9047,6 +9172,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                     &sheet_views,
                     room_types(&job_rooms(job)),
                 );
+                let place = answered_placer(job, place, &log);
                 placer_log = Some(log);
                 let sim = placer.insert(held_placer(place));
                 // Architecture is the rule: what can't be put onto the plans isn't drawn (a finding).
@@ -10116,6 +10242,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                         &sheet_views,
                         room_types(&job_rooms(job)),
                     );
+                    let place = answered_placer(job, place, &log);
                     placer_log = Some(log);
                     placer = Some(held_placer(place));
                 }
@@ -16266,7 +16393,11 @@ fn plan_symbols(
             .collect()
     };
     let mut table = super::symtable::stored(s.doc()?);
-    out.calibrated = super::symtable::calibrate(&mut table, lib, &legend, &answered_symbols(job));
+    // The symbols' answers, and the legend symbols the sheet answers read off their pictures
+    // (Q6836).
+    let mut answers = answered_symbols(job);
+    answers.extend(super::sheetanswers::symbol_entries(s.doc()?, job));
+    out.calibrated = super::symtable::calibrate(&mut table, lib, &legend, &answers);
     if let Some(dir) = promote_to {
         let fresh: Vec<super::symtable::Entry> =
             table.entries.iter().filter(|e| e.origin == "answer" && !e.promoted && e.kind != "not_device").cloned().collect();
@@ -37076,6 +37207,30 @@ pub(crate) fn edge_distance(outline: &[cadaddy_geom::Vec2], p: cadaddy_geom::Vec
         .fold(f64::INFINITY, f64::min)
 }
 
+/// The placer with the registrations answers gave over it (Q6836): a point of an answered sheet
+/// goes where its answer's point pairs put it; each is in the placer's log.
+fn answered_placer<F>(job: &GuidedJob, place: F, log: &PlacerLog) -> impl Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim> + 'static + use<F>
+where
+    F: Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim> + 'static,
+{
+    let regs = super::sheetanswers::registrations(job);
+    for r in &regs {
+        progress_line(&format!(
+            "  placer: {} on {} by the answer's point pairs: scale {:.3}, turned {:.2} deg",
+            r.sheet,
+            r.onto,
+            r.sim.scale(),
+            r.sim.rotation_deg()
+        ));
+        log_sheet(
+            log,
+            json!({"sheet": r.sheet, "onto": r.onto, "method": "answer", "used": true,
+                "transform": {"a": r.sim.a, "b": r.sim.b, "tx": r.sim.tx, "ty": r.sim.ty}, "scale": r.sim.scale(), "turn_deg": r.sim.rotation_deg()}),
+        );
+    }
+    super::sheetanswers::with_registrations(regs, place)
+}
+
 /// How the placer put each sheet onto its level's plan (or why not): one entry per sheet and level.
 type PlacerLog = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
 
@@ -40995,7 +41150,7 @@ fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::Result<(Opti
     if is_sheet_index_question(q) && answer.is_object() {
         return match super::sheetcheck::parse_corrections(job, answer) {
             Ok(c) => {
-                let effect = super::sheetcheck::learn(job, c, &q.id);
+                let effect = super::sheetcheck::learn(job, c, &q.id, q.answered_by.as_deref().unwrap_or(""));
                 if job.sheets_loaded {
                     job.reimport = true;
                 }
@@ -41018,7 +41173,7 @@ fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::Result<(Opti
         if number.is_empty() {
             return Ok((None, "recorded; not taken: the question names no sheet".into()));
         }
-        let effect = super::sheetcheck::learn(job, vec![(number, c)], &q.id);
+        let effect = super::sheetcheck::learn(job, vec![(number, c)], &q.id, q.answered_by.as_deref().unwrap_or(""));
         if job.sheets_loaded {
             job.reimport = true;
         }
@@ -41821,6 +41976,24 @@ fn cmd_start_inner(s: &mut Session, p: &Value) -> Result<Value> {
         },
         None => super::sheetcheck::DEFAULT_DPI,
     };
+    // The answers channel (Q6836): the bar under which a sheet reading is asked about, and an
+    // earlier job's answers to carry to this revision of the set.
+    job.confidence_bar = match p.get("confidence_bar") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_f64() {
+            Some(b) if b.is_finite() && (0.0..=1.0).contains(&b) => Some(b),
+            _ => return Err(bad("job.start", "confidence_bar is a number from 0 (never ask) to 1 (ask on any flag)")),
+        },
+    };
+    if let Some(from) = p.get("answers_from") {
+        let path = from
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| bad("job.start", "answers_from is the path of an earlier job's drawing (.cdy) or job state (.json)"))?;
+        job.carry_in = super::sheetanswers::read_earlier(path).map_err(|e| bad("job.start", e))?;
+        job.carry_from = path.to_string();
+    }
     job.submittals = match p.get("submittals") {
         Some(Value::String(one)) if !one.trim().is_empty() => vec![one.trim().to_string()],
         Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).take(64).collect(),
@@ -42264,7 +42437,7 @@ fn unknown_question(job: &GuidedJob, qid: &str) -> String {
 
 /// Set one answer on its question, learn from it and work out its effect. The stage is not run
 /// again here: the caller runs it once for every answer.
-fn apply_answer(job: &mut GuidedJob, qid: &str, answer: Value) -> std::result::Result<Applied, String> {
+fn apply_answer(job: &mut GuidedJob, qid: &str, answer: Value, by: &str) -> std::result::Result<Applied, String> {
     if answer.is_null() {
         return Err(format!("question '{}': `answer` is required", qid.chars().take(60).collect::<String>()));
     }
@@ -42281,7 +42454,7 @@ fn apply_answer(job: &mut GuidedJob, qid: &str, answer: Value) -> std::result::R
         check_answer(q, &answer)?;
         let mut q = q.clone();
         q.answer = Some(answer.clone());
-        q.answered_by = Some("agent".into());
+        q.answered_by = Some(by.to_string());
         q.answered_at = Some(now_iso());
         q
     };
@@ -42499,13 +42672,15 @@ fn cmd_answer_inner(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let batch = p.get("answers").is_some();
     let run_now = p.get("rerun").and_then(Value::as_bool).unwrap_or(true);
+    // Who gives the answers (Q6836): kept with each one (and each sheet correction).
+    let by = super::sheetanswers::answer_by(p).map_err(|e| bad("job.answer", e))?;
 
     let mut job = load_job(s)?.ok_or_else(|| bad("job.answer", "no job running"))?;
 
     let mut applied: Vec<Applied> = Vec::new();
     let mut warnings: Vec<Value> = Vec::new();
     for (qid, answer) in items {
-        match apply_answer(&mut job, &qid, answer) {
+        match apply_answer(&mut job, &qid, answer, &by) {
             Ok(a) => applied.push(a),
             Err(w) => warnings.push(json!({"id": qid, "warning": w})),
         }
@@ -43547,7 +43722,7 @@ pub fn check_rejected_samples(stage: &StageState) -> bool {
 }
 
 /// ISO 8601 timestamp (UTC).
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     // Use web-time for wasm compat.
     let epoch = web_time::SystemTime::now().duration_since(web_time::SystemTime::UNIX_EPOCH).unwrap_or_default();
     let secs = epoch.as_secs();
@@ -43593,14 +43768,16 @@ fn cmd_sheets_set_inner(s: &mut Session, p: &Value) -> Result<Value> {
         None => {
             let mut o = p.as_object().cloned().unwrap_or_default();
             o.remove("rerun");
+            o.remove("by");
             Value::Object(o)
         }
     };
+    let by = super::sheetanswers::answer_by(p).map_err(|e| bad("job.sheets.set", e))?;
     let corrections = super::sheetcheck::parse_corrections(&job, &given).map_err(|e| bad("job.sheets.set", e))?;
     // The checkpoint's question takes them as its answer (asked again when it was answered).
     let qid = job.stages.iter().flat_map(|st| st.questions.iter()).find(|q| is_sheet_index_question(q)).map(|q| q.id.clone());
     if let Some(qid) = qid {
-        let mut params = json!({"id": qid, "answer": given});
+        let mut params = json!({"id": qid, "answer": given, "by": by});
         if let Some(r) = p.get("rerun") {
             params["rerun"] = r.clone();
         }
@@ -43610,7 +43787,7 @@ fn cmd_sheets_set_inner(s: &mut Session, p: &Value) -> Result<Value> {
     if job.index.is_none() {
         return Err(bad("job.sheets.set", "the job has not read its sheet index yet (classify runs first)"));
     }
-    let effect = super::sheetcheck::learn(&mut job, corrections, "job.sheets.set");
+    let effect = super::sheetcheck::learn(&mut job, corrections, "job.sheets.set", &by);
     if job.sheets_loaded {
         job.reimport = true;
     }
@@ -43624,6 +43801,22 @@ fn cmd_sheets_set_inner(s: &mut Session, p: &Value) -> Result<Value> {
     out["rerun"] = json!(reset.iter().map(|(n, _)| n.label()).collect::<Vec<_>>());
     out["changed"] = json!(changed);
     Ok(out)
+}
+
+/// `job.questions` — every question the job asked, open first, each with its picture (Q6836).
+fn cmd_questions(s: &mut Session, p: &Value) -> Result<Value> {
+    let job = load_job(s)?.ok_or_else(|| bad("job.questions", "no job running"))?;
+    Ok(super::sheetanswers::questions(&job, p.get("all").and_then(Value::as_bool).unwrap_or(false)))
+}
+
+/// `job.sheets.review {sheet}` — everything the job read on one sheet (Q6836).
+fn cmd_sheets_review(s: &mut Session, p: &Value) -> Result<Value> {
+    let job = load_job(s)?.ok_or_else(|| bad("job.sheets.review", "no job running"))?;
+    let sheet = str_param(p, "sheet").ok_or_else(|| bad("job.sheets.review", "`sheet` (a sheet number of the set's index) is required"))?;
+    if job.index.is_none() {
+        return Err(bad("job.sheets.review", "the job has not read its sheet index yet (classify runs first)"));
+    }
+    super::sheetanswers::review(&job, sheet).map_err(|e| bad("job.sheets.review", e))
 }
 
 /// `job.worklist` — the unified worklist of questions, findings, and actions (MUST 5 REFRAME).
@@ -43702,16 +43895,22 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("job.start", "Start Guided Job", cmd_start).long()
             .menu(&["Tools", "Guided Job", "Start Job..."])
             .files()
-            .params("{pdfs: path (folder of PDFs or DWGs), goal?: \"cdy\"|\"bim\"|\"takeoff\"|\"estimate\" (default)|\"clash\"|\"sequence\" (clash, then the construction sequence), auto?: bool (default false: the job stops at each checkpoint — a low-confidence reading, a count to confirm, a spot check — until job.answer; true: every question with a default takes it and the job runs to the end, except a stage that found nothing where it should, a plan whose scale nothing gives (no note, no dimension strings, no plan of its floor that prints its scale and has its outline) and a level too small to be a building (under the rules data's smallest footprint or wall length), which are always asked), resume?: true | false | \"any\" (default true: a job of the same goal cut off before it finished goes on from its checkpoint when its prints are these by content — names, sizes, contents; another folder or machine is fine, the job's print path is remapped and the result says prints_moved_from; other prints are refused naming the files that differ; \"any\": goes on from it whatever the prints, saying how they differ; false: starts over, writing over the checkpoint), refresh?: \"stale\" (default) | \"none\" | a stage (what a resumed job does with the stages its checkpoint holds: \"stale\" runs again, from the first of them on, every stage another build read (each stage records the build that ran it; a checkpoint from before that counts as another build), so a rebuild from a checkpoint reads the prints as a whole job of this build does; from the rooms stage or before, the job starts again from the prints, keeping its answers; \"none\" keeps them all, said in resume_note and a finding; a stage name runs again from it on), submittals?: path | [path] (submittal PDFs, or folders of them: the types they give products for are device types on the electrical sheets, and after the build each device, fixture and equipment element gets its type's product — maker, catalog number, dimming — with the submittal page as the source), specs?: path | [path] | false (specification section PDFs, a project manual, or folders of them; default: the job looks in the prints folder, the folders beside it and beside the submittals' for a folder or file named like a specification or project manual, else a PDF whose pages carry CSI section headers (as SECTION 26 05 19), and says where; none found: it asks at classify for the path or \"none\" (auto mode: goes on with a high finding); false or \"none\": on without one (a high finding); the build reads Divisions 22, 23, 26, 27 and 28: each element's product record — the section's makers, rating, configuration, colour, features — with section and page as the source; job.report's specifications lists the sections read), cost_db?: path (the company's cost DB as .csv or .json — item, size, unit, material_unit, labor_unit, labor in DOLLARS, `# manpower_rate:` — a private file: value engineering prices both ways from it and writes the rows the job needs beside the drawing), checkpoint?: path | false (the job's drawing, saved after each stage; default a .cdy in the temporary folder, removed when the job is done; a path you give stays, with the finished model, and must be new or a job's checkpoint: an existing drawing is refused, never written over), sheet_check?: bool (default true: right after classify the job writes its reading of every sheet — type, level, discipline, scale and its source, the views with their rectangles, the tables read, a picture of each page and a contact sheet — as one packet, sheet-index.json, with the flags it raises itself, and stops at that checkpoint question for \"Correct\" or one object of corrections as job.sheets.set takes; false: it goes on, and job.report lists every flag as built on an unchecked reading, as auto mode does), sheet_pictures?: pixels a sheet inch (default 40) | false (no page pictures)} → {job_id, goal, progress, done, current_stage, stages: [{stage, status, questions, unanswered, elapsed_ms?}], elapsed_ms, open_questions, rules_learned, answers: {mode, automatic, by_you, open, note}, question?: the question the job waits on, resumed?, resume_note?, refreshed?: {from, stages?, other_build, started_over, why}}; progress: job.progress events (and lines on the CLI's stderr) per stage and per sheet imported"),
+            .params("{pdfs: path (folder of PDFs or DWGs), goal?: \"cdy\"|\"bim\"|\"takeoff\"|\"estimate\" (default)|\"clash\"|\"sequence\" (clash, then the construction sequence), auto?: bool (default false: the job stops at each checkpoint — a low-confidence reading, a count to confirm, a spot check — until job.answer; true: every question with a default takes it and the job runs to the end, except a stage that found nothing where it should, a plan whose scale nothing gives (no note, no dimension strings, no plan of its floor that prints its scale and has its outline) and a level too small to be a building (under the rules data's smallest footprint or wall length), which are always asked), resume?: true | false | \"any\" (default true: a job of the same goal cut off before it finished goes on from its checkpoint when its prints are these by content — names, sizes, contents; another folder or machine is fine, the job's print path is remapped and the result says prints_moved_from; other prints are refused naming the files that differ; \"any\": goes on from it whatever the prints, saying how they differ; false: starts over, writing over the checkpoint), refresh?: \"stale\" (default) | \"none\" | a stage (what a resumed job does with the stages its checkpoint holds: \"stale\" runs again, from the first of them on, every stage another build read (each stage records the build that ran it; a checkpoint from before that counts as another build), so a rebuild from a checkpoint reads the prints as a whole job of this build does; from the rooms stage or before, the job starts again from the prints, keeping its answers; \"none\" keeps them all, said in resume_note and a finding; a stage name runs again from it on), submittals?: path | [path] (submittal PDFs, or folders of them: the types they give products for are device types on the electrical sheets, and after the build each device, fixture and equipment element gets its type's product — maker, catalog number, dimming — with the submittal page as the source), specs?: path | [path] | false (specification section PDFs, a project manual, or folders of them; default: the job looks in the prints folder, the folders beside it and beside the submittals' for a folder or file named like a specification or project manual, else a PDF whose pages carry CSI section headers (as SECTION 26 05 19), and says where; none found: it asks at classify for the path or \"none\" (auto mode: goes on with a high finding); false or \"none\": on without one (a high finding); the build reads Divisions 22, 23, 26, 27 and 28: each element's product record — the section's makers, rating, configuration, colour, features — with section and page as the source; job.report's specifications lists the sections read), cost_db?: path (the company's cost DB as .csv or .json — item, size, unit, material_unit, labor_unit, labor in DOLLARS, `# manpower_rate:` — a private file: value engineering prices both ways from it and writes the rows the job needs beside the drawing), checkpoint?: path | false (the job's drawing, saved after each stage; default a .cdy in the temporary folder, removed when the job is done; a path you give stays, with the finished model, and must be new or a job's checkpoint: an existing drawing is refused, never written over), sheet_check?: bool (default true: right after classify the job writes its reading of every sheet — type, level, discipline, scale and its source, the views with their rectangles, the tables read, a picture of each page and a contact sheet — as one packet, sheet-index.json, with the flags it raises itself, and stops at that checkpoint question for \"Correct\" or one object of corrections as job.sheets.set takes; false: it goes on, and job.report lists every flag as built on an unchecked reading, as auto mode does), sheet_pictures?: pixels a sheet inch (default 40) | false (no page pictures), confidence_bar?: 0..1 (Q6836: a sheet reading less sure than this — each flag the checkpoint raises weighs against it, rule data sheetanswers.json — makes the checkpoint always asked, in auto mode too, with the low readings' pictures; 0: never; default the rule data's), answers_from?: path (an earlier job's drawing .cdy — its checkpoint or finished model — or job state .json: its sheet answers carry to this set's sheets of the same number, title and discipline as read, those tied to places on the page only on paper of the same size; classify's result says what carried and what didn't and why)} → {job_id, goal, progress, done, current_stage, stages: [{stage, status, questions, unanswered, elapsed_ms?}], elapsed_ms, open_questions, rules_learned, answers: {mode, automatic, by_you, open, note}, question?: the question the job waits on, resumed?, resume_note?, refreshed?: {from, stages?, other_build, started_over, why}}; progress: job.progress events (and lines on the CLI's stderr) per stage and per sheet imported"),
         CommandSpec::new("job.next", "Next Job Question", cmd_next).long()
             .params("{} → {question?: {id (e.g. Q-classify-1, Q-levels-4, Q-rooms-23), stage, question, why, choices, evidence, sheet?, crop?, default, kind, always_asked, if_changed: {reruns, about_s, note} | {applies_to} | null (what an answer other than the default runs again, and about how long)}, answers, done?, progress, stage?, rerun?: {stages, changed} (answers held with rerun: false ran now)}")
             .noundo(),
         CommandSpec::new("job.sheets.set", "Correct Job Sheet Index", cmd_sheets_set).long()
-            .params("{\"<sheet number>\": {type?: plan|enlarged_plan|rcp|schedule|cover|section|elevation|detail|diagram|specification|other, level?: \"2\" | \"Level 2\", title?, discipline?: A|E|M|P…, scale?: a note as printed (1/4\" = 1'-0\") | drawing inches a sheet inch (48), plan_view?: [x0, y0, x1, y1] (sheet inches from the page's lower-left corner: the plan's rectangle on a sheet that also prints details), not_built?: bool, tables?: {panel_schedules?: [{panel, circuits: [...]}], fixture_schedule?: [{tag, description, ...}], legend?: {\"<type>\": \"<description>\"}} (rows the readers could not read, as they produce them: their source is \"answer, from the sheet image\")}, …} | {sheets: {…}}, rerun?: bool → as job.answer: the sheet-index checkpoint's answer (Q6517). Each correction is a learned rule (sheet:<number>, over the readers, kept on resume, shown in job.explain {stage: \"classify\"}); the levels stage on runs again, the sheets imported again when they already were. An unknown sheet, an unknown field, a bad rectangle or a scale of 0 or less is an error"),
+            .params("{\"<sheet number>\": {type?: plan|enlarged_plan|rcp|schedule|cover|section|elevation|detail|diagram|specification|other, level?: \"2\" | \"Level 2\", title?, discipline?: A|E|M|P…, scale?: a note as printed (1/4\" = 1'-0\") | drawing inches a sheet inch (48), plan_view?: [x0, y0, x1, y1] (sheet inches from the page's lower-left corner: the plan's rectangle on a sheet that also prints details), not_built?: bool, tables?: {panel_schedules?: [{panel, circuits: [...]}], fixture_schedule?: [{tag, description, ...}], legend?: {\"<type>\": \"<description>\"}} (rows the readers could not read, as they produce them: their source is \"answer, from the sheet image\"), views?: [{rect: [x0, y0, x1, y1], is: plan|enlarged_plan|rcp|detail|section|elevation|schedule|legend|notes|key_plan|diagram|title_block|other, level?, title?}] (what each rectangle of a mixed sheet is: each plan one region of the build on its level, the others kept out of the reading as sheetanswers.json says for their kind), not_linework?: [{rect? | layer?, not: wall|device|any}] (linework that is no wall, no device or nothing at all, left out of the reading), registration?: {to: \"<plan sheet>\", pairs: [{sheet: [x, y], plan: [x, y]}, …2 or more]} (where this sheet lies on the plan: the placer takes it over its own), symbols?: [{rect, kind, mark?, mounting?}] (a legend symbol read off its picture: its drawing found on the plans as that kind)}, …} | {sheets: {…}}, by?: agent (default) | user | a name (kept with each correction), rerun?: bool → as job.answer: the sheet-index checkpoint's answer (Q6517). Each correction is a learned rule (sheet:<number>, over the readers, kept on resume, shown in job.explain {stage: \"classify\"}); the levels stage on runs again, the sheets imported again when they already were. An unknown sheet, an unknown field, a bad rectangle or a scale of 0 or less is an error"),
         CommandSpec::new("job.answer", "Answer Job Question", cmd_answer).long()
-            .params("{id: \"Q-rooms-23\" (the question id job.next gives: Q-stage-number, as Q-levels-3; not needed with answers), answer: \"Correct\" | text | object (a choice, the default, your own value; a level question takes an elevation in feet — 12.5, or feet and inches — and a name: {elevation_ft: 12.5, name: \"Mezzanine\"}; \"Correct\" confirms it as yours), answers?: [{id, answer}] (many at once: each stands alone — an unknown or merged id is a warning and the rest are kept — and the stages they change run again once), rerun?: bool (default true; false holds the re-run until the next job.answer or job.next, to answer several questions of one stage first); a pull request (the \"Pull the latest documents\" question, Q6618) takes \"pulled\" | {answer: \"pulled\", manifest} (the pulled manifest is imported and only the new and changed sheets are read again) | \"nothing newer\" | \"skip\"} → {answered: id | [ids], effect: what the answer changes | [{id, effect}], rerun: [stages run again], changed: [{stage, what, before, after}], applies_to?: a stage still to run that will read it, rerun_held?: {from, note}, levels_changed?, warnings?: [{id, warning}], next?: question, done?, progress, answers}"),
+            .params("{id: \"Q-rooms-23\" (the question id job.next gives: Q-stage-number, as Q-levels-3; not needed with answers), answer: \"Correct\" | text | object (a choice, the default, your own value; a level question takes an elevation in feet — 12.5, or feet and inches — and a name: {elevation_ft: 12.5, name: \"Mezzanine\"}; \"Correct\" confirms it as yours), by?: agent (default) | user | a name (who answers: kept with each answer and sheet correction), answers?: [{id, answer}] (many at once: each stands alone — an unknown or merged id is a warning and the rest are kept — and the stages they change run again once), rerun?: bool (default true; false holds the re-run until the next job.answer or job.next, to answer several questions of one stage first); a pull request (the \"Pull the latest documents\" question, Q6618) takes \"pulled\" | {answer: \"pulled\", manifest} (the pulled manifest is imported and only the new and changed sheets are read again) | \"nothing newer\" | \"skip\"} → {answered: id | [ids], effect: what the answer changes | [{id, effect}], rerun: [stages run again], changed: [{stage, what, before, after}], applies_to?: a stage still to run that will read it, rerun_held?: {from, note}, levels_changed?, warnings?: [{id, warning}], next?: question, done?, progress, answers}"),
         CommandSpec::new("job.set_mode", "Set Job Mode", cmd_set_mode).long()
             .params("{auto: bool (true: the running job goes on unattended, every open question with a default takes it; false: it stops at each checkpoint again)} → {mode: {from, to}, rerun?, …job.status}"),
+        CommandSpec::new("job.questions", "List Job Questions", cmd_questions)
+            .params("{all?: bool (default false: the open ones; true: the answered ones too, with who answered and when)} → {open, listed, total, questions: [{id, stage, question, why, choices, default, kind, always_asked, crop (the picture to look at), sheet, evidence, answer?, answered_by?, answered_at?}], answer} (Q6836: every question the job asked, open first, each with its picture, for an agent to answer in one go with job.answer {answers: [...]})")
+            .noundo(),
+        CommandSpec::new("job.sheets.review", "Review Job Sheet Reading", cmd_sheets_review)
+            .params("{sheet: \"<sheet number>\"} → {sheet, reading: {title, type, discipline, level, levels, level_source, corrected, not_built, plan_view, plan_views}, page: {paper, scale, scale_source, views: [{title, scale_text, scale, rect}], tables, picture, px_per_inch}, confidence, confidence_bar, flags, answers: {given, fields, by, at, carried_from, from_question}, kept_out, import: {scale, regions: [{level, levels, kind, rect, view, not_built}]}, tables_answered, devices: {count, by_kind, listed}, registration: {answered, placed}, open_questions, answer} (Q6836: everything the job read on one sheet, as it reads it now, and the one answer form that corrects any of it: job.sheets.set)")
+            .noundo(),
         CommandSpec::new("job.status", "Job Status", cmd_status)
             .params("{} → {job_id, goal, progress, done, current_stage, stages: [{stage, status, questions, unanswered, elapsed_ms?}], elapsed_ms, checkpoint?, open_questions, findings, worklist_pending, rules_learned}")
             .noundo(),
@@ -59601,7 +59800,7 @@ mod tests {
         assert_eq!(parse_level_list("Basement; Level 1;Level 1"), Some(vec!["Basement".into(), "Level 1".into()]));
         assert_eq!(parse_level_list(" , "), None);
         let mut job = load_job(&s).unwrap().unwrap();
-        let a = apply_answer(&mut job, &qid, json!("1, 2, R")).unwrap_or_else(|e| panic!("{e}"));
+        let a = apply_answer(&mut job, &qid, json!("1, 2, R"), "agent").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(a.rerun_from, Some(StageName::Levels), "{}", a.effect);
         assert_eq!(job.levels_given, vec!["Level 1", "Level 2", "Roof"]);
         job.storey_ft = Some(12.0);

@@ -46,7 +46,18 @@ fn line(d: &mut cadaddy_engine::doc::Drawing, layer: &str, a: [f64; 2], b: [f64;
 /// The made-up hotel's first two levels (architectural, mechanical and plumbing plans) as one
 /// merged PDF, with the three misreadings planted. Returns the folder and the hotel's truth.
 fn planted_set(tag: &str) -> (std::path::PathBuf, cadaddy_mepfix::truth::Truth) {
+    planted_set_titled(tag, None)
+}
+
+/// [`planted_set`] with one sheet's title printed otherwise (`(number, words added)`): a revision
+/// of the set whose sheet is another sheet now.
+fn planted_set_titled(tag: &str, retitle: Option<(&str, &str)>) -> (std::path::PathBuf, cadaddy_mepfix::truth::Truth) {
     let (mut t, st) = cadaddy_mepfix::hotel_planned(SEED, HotelSize::Small);
+    if let Some((n, more)) = retitle
+        && let Some(sh) = t.sheets.iter_mut().find(|s| s.number == n)
+    {
+        sh.title = format!("{} {more}", sh.title);
+    }
     let kinds: Vec<(String, cadaddy_mepfix::layout::Kind)> =
         cadaddy_mepfix::layout::hotel_sheet_list().into_iter().map(|(n, _, _, k)| (n, k)).collect();
     let keep = ["A-101", "A-102", "M-101", "M-102", "P-101", "P-102"];
@@ -273,8 +284,12 @@ fn auto_runs_through_on_the_unchecked_reading_and_says_so() {
     pdf_reader();
     let (dir, _t) = planted_set("auto");
     let mut s = Session::new();
+    // (a bar of 0: never asked, the reading built on as read)
     let st = s
-        .execute("job.start", &json!({"pdfs": dir.display().to_string(), "goal": "bim", "auto": true, "checkpoint": false, "specs": false}))
+        .execute(
+            "job.start",
+            &json!({"pdfs": dir.display().to_string(), "goal": "bim", "auto": true, "checkpoint": false, "specs": false, "confidence_bar": 0}),
+        )
         .expect("job.start");
     assert_eq!(st["done"], true, "{st}");
     let rep = s.execute("job.report", &json!({})).expect("report");
@@ -315,4 +330,136 @@ fn auto_runs_through_on_the_unchecked_reading_and_says_so() {
         rep["sheet_index"]
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sheet a revision retitles.
+const RETITLED: &str = "P-101";
+
+/// The detail's box with its title and note under it, sheet inches.
+const DETAIL_BOX: [f64; 4] = [12.5, 1.3, 21.5, 4.6];
+
+fn file_exists(v: &Value) -> bool {
+    v.as_str().is_some_and(|p| std::path::Path::new(p).is_file())
+}
+
+/// Q6836: one answers channel. A reading the job doubts (a level's floor plan typed as notes, so
+/// the level has no floor plan) is below the confidence bar: auto mode stops and asks, with the
+/// page's picture, instead of building the level empty. job.questions lists the question with its
+/// crop, job.sheets.review shows everything read on the sheet, one answer (who gave it kept)
+/// corrects the sheets — a mixed sheet's rectangles named: its plan, and a detail kept out of the
+/// reading — and the level is built. The answers carry to the next revision of the set: the same
+/// sheets take them and the job runs through unasked; a sheet retitled since is another sheet.
+#[test]
+fn auto_stops_below_the_confidence_bar_and_one_answer_builds_the_level_and_carries_to_a_revision() {
+    let _g = serial();
+    pdf_reader();
+    let (dir, t) = planted_set("bar");
+    let ckpt = dir.join("answered job.cdy");
+    let mut s = Session::new();
+    let st = s
+        .execute(
+            "job.start",
+            &json!({"pdfs": dir.display().to_string(), "goal": "bim", "auto": true, "checkpoint": ckpt.display().to_string(), "specs": false}),
+        )
+        .expect("job.start");
+    // Before the channel, auto mode built on the doubted reading: level 2 had no rooms.
+    let before = if st["done"] == true { room_numbers(&mut s, "Level 2").len() } else { 0 };
+    assert_ne!(st["done"], true, "auto mode must stop on a reading below the bar (built level 2 with {before} rooms): {st}");
+    assert_eq!(st["current_stage"], "classify", "{st}");
+    let q = st["question"].clone();
+    let qid = q["id"].as_str().expect("id").to_string();
+    assert_eq!(q["always_asked"], true, "{q}");
+    let bar = q["evidence"]["values"]["confidence_bar"].as_f64().expect("bar");
+    let low = q["evidence"]["values"]["below_bar"].as_array().cloned().unwrap_or_default();
+    let notes = low.iter().find(|l| l["sheet"] == NOTES).cloned().unwrap_or_default();
+    assert!(notes["confidence"].as_f64().is_some_and(|c| c < bar) && file_exists(&notes["picture"]), "{low:?}");
+    assert!(!low.iter().any(|l| l["sheet"] == MIXED), "a mixed sheet alone is read on: {low:?}");
+    assert!(file_exists(&q["evidence"]["crop_png_path"]), "the question shows the doubted page: {q}");
+    // Every open question with its picture.
+    let qs = s.execute("job.questions", &json!({})).expect("job.questions");
+    let listed = qs["questions"].as_array().and_then(|a| a.iter().find(|x| x["id"] == qid.as_str())).cloned().unwrap_or_default();
+    assert!(listed["always_asked"] == true && file_exists(&listed["crop"]), "{qs}");
+    // Everything read on the doubted sheet.
+    let r = s.execute("job.sheets.review", &json!({"sheet": NOTES})).expect("review");
+    let read_title = r["reading"]["title"].as_str().unwrap_or("").to_string();
+    assert!(!read_title.is_empty(), "{r}");
+    assert_ne!(r["reading"]["type"], "plan", "{r}");
+    assert!(r["confidence"].as_f64().is_some_and(|c| c < bar), "{r}");
+    assert!(r["flags"].as_array().is_some_and(|f| f.iter().any(|x| x["kind"] == "plan_title_not_plan")), "{r}");
+    assert!(file_exists(&r["page"]["picture"]) && r["page"]["paper"].is_array(), "{r}");
+    assert!(r["answer"].as_str().is_some_and(|a| a.contains("not_linework") && a.contains("registration") && a.contains("symbols")), "{r}");
+    assert!(s.execute("job.sheets.review", &json!({"sheet": "Z-999"})).is_err());
+    assert!(s.execute("job.sheets.set", &json!({"by": "default", NOTES: {"type": "plan"}})).is_err(), "the job's own words are no one's");
+
+    // One answer, by the user: the notes-typed sheet is level 2's plan, the misprinted scale,
+    // the mixed sheet's rectangles: its plan and the detail beside it.
+    let answer = json!({
+        "by": "user",
+        NOTES: {"type": "plan", "level": "Level 2", "title": "LEVEL 2 FLOOR PLAN"},
+        MISSCALED: {"scale": "3/16\" = 1'-0\""},
+        MIXED: {"views": [{"rect": PLAN_VIEW, "is": "plan", "level": "1"}, {"rect": DETAIL_BOX, "is": "detail", "title": "TYPICAL WALL DETAIL"}]},
+        RETITLED: {"tables": {"panel_schedules": [{"panel": "PX1", "circuits": [{"number": "1", "description": "WATER HEATER", "breaker": "30", "poles": 2}]}]}},
+    });
+    let done = s.execute("job.sheets.set", &answer).expect("job.sheets.set");
+    assert_eq!(done["done"], true, "auto mode goes on to the end: {done}");
+    let truth: Vec<String> = t.building.rooms.iter().filter(|r| r.level == "2").map(|r| r.number.clone()).collect();
+    let built = room_numbers(&mut s, "Level 2");
+    let right = built.iter().filter(|n| truth.contains(n)).count();
+    eprintln!(
+        "Q6836 auto, doubted reading: level 2 rooms before {before}, after the answer {right} of the plan's {} ({} numbered built)",
+        truth.len(),
+        built.len()
+    );
+    assert!(right * 3 >= truth.len() * 2 && built.iter().all(|n| truth.contains(n)), "{built:?} / {truth:?}");
+    // Who gave it, kept with the rule.
+    let rules = s.execute("job.rules", &json!({})).expect("rules");
+    let rule = rules["rules"].as_array().and_then(|a| a.iter().find(|x| x["key"] == format!("sheet:{NOTES}"))).cloned().unwrap_or_default();
+    let given: Value = serde_json::from_str(rule["value"].as_str().unwrap_or("{}")).expect("rule value");
+    assert_eq!((given["by"].as_str(), given["read_as"]["title"].as_str()), (Some("user"), Some(read_title.as_str())), "{rule}");
+    let q = s.execute("job.questions", &json!({"all": true})).expect("questions");
+    let answered = q["questions"].as_array().and_then(|a| a.iter().find(|x| x["id"] == qid.as_str())).cloned().unwrap_or_default();
+    assert_eq!(answered["answered_by"], "user", "{answered}");
+    // The mixed sheet: its plan one region on level 1, the detail's lines kept out of the reading.
+    let r = s.execute("job.sheets.review", &json!({"sheet": MIXED})).expect("review");
+    let left_out = r["kept_out"][0]["left_out"].as_u64().unwrap_or(0);
+    assert!(left_out >= 3, "the detail's linework and lettering: {r}");
+    let regions = r["import"]["regions"].as_array().cloned().unwrap_or_default();
+    assert_eq!(regions.len(), 1, "{r}");
+    assert_eq!(regions[0]["level"], "1", "{r}");
+    let rep = s.execute("job.report", &json!({})).expect("report");
+    assert_eq!(rep["sheet_index"]["checked"], true, "{}", rep["sheet_index"]);
+    assert!(ckpt.is_file(), "the given checkpoint stays");
+
+    // The next revision of the set: a plumbing plan retitled (another sheet now), the rest the
+    // same. The earlier job's answers carry: the job runs through unasked and builds level 2.
+    let (rev, _) = planted_set_titled("rev", Some((RETITLED, "(REVISION 1)")));
+    let mut s2 = Session::new();
+    let start = json!({"pdfs": rev.display().to_string(), "goal": "bim", "auto": true, "checkpoint": false, "specs": false, "answers_from": ckpt.display().to_string()});
+    let st = s2.execute("job.start", &start).expect("job.start on the revision");
+    assert_eq!(st["done"], true, "the carried answers settle the doubted readings: {st}");
+    let explain = s2.execute("job.explain", &json!({"stage": "classify"})).expect("explain");
+    let carried = &explain["result"]["answers_carried"];
+    let sheets = |k: &str| -> Vec<String> {
+        carried[k].as_array().map(|a| a.iter().filter_map(|c| c["sheet"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+    };
+    let (yes, no) = (sheets("carried"), sheets("not_carried"));
+    assert!(yes.contains(&NOTES.to_string()) && yes.contains(&MIXED.to_string()) && yes.contains(&MISSCALED.to_string()), "{carried}");
+    assert_eq!(no, [RETITLED], "{carried}");
+    // (its answered panel schedule is not this revision's)
+    let spec = s2.execute("bspec.get", &json!({})).expect("bspec.get");
+    let panels = spec["spec"]["mep"]["panel_schedules"].as_array().cloned().unwrap_or_default();
+    assert!(!panels.iter().any(|p| p["panel"] == "PX1"), "{panels:?}");
+    let r = s2.execute("job.sheets.review", &json!({"sheet": NOTES})).expect("review");
+    assert_eq!(r["answers"]["by"], "carried", "{r}");
+    assert!(r["answers"]["carried_from"].as_str().is_some_and(|f| f.contains("answered job.cdy") && f.contains("user")), "{r}");
+    let rev_rooms = room_numbers(&mut s2, "Level 2").iter().filter(|n| truth.contains(n)).count();
+    eprintln!("Q6836 revision with the earlier answers: level 2 rooms {rev_rooms} of {}", truth.len());
+    assert_eq!(rev_rooms, right, "the revision builds level 2 as the answered job did");
+    // An earlier job that isn't one is a message.
+    let mut s3 = Session::new();
+    let mut bad = start.clone();
+    bad["answers_from"] = json!(dir.join("no such job.cdy").display().to_string());
+    assert!(s3.execute("job.start", &bad).expect_err("refused").to_string().contains("answers_from"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&rev);
 }
