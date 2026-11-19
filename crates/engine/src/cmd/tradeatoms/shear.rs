@@ -18,7 +18,7 @@
 //! under it (shear walls and their rods stack), inferred. The words are rules data
 //! (`tradeatoms.json` `framing.shear_*`); nothing here names a job.
 
-use super::walls::{Wall, minus_holes, place_layers, read_wall};
+use super::walls::{Wall, minus_holes, place_layers, read_wall, with_unit_openings};
 use super::*;
 use cadaddy_mepfix::sheet_facts::TextItem;
 use serde::{Deserialize, Serialize};
@@ -1109,6 +1109,9 @@ fn lay_line(
             tally.typed_panels += 1;
         }
         let want_faces: Vec<f64> = if sides >= 2 { vec![1.0, -1.0] } else { vec![typed.first().copied().unwrap_or(1.0)] };
+        // Its panels stop at each door's and window's rough opening, as the wall's own layers do
+        // (Q6826).
+        let holes = with_unit_openings(w, &ctx.units, r, k, false).holes;
         tally.sheathed += parts.iter().map(|(a, b)| b - a).sum::<f64>();
         for sign in want_faces {
             if typed.contains(&sign) {
@@ -1126,7 +1129,7 @@ fn lay_line(
                     let mut z = w.zf;
                     while z < w.zt - 1e-6 && n < 5_000 {
                         let zt = (z + ph).min(w.zt);
-                        let rects = minus_holes(s, e, z, zt, &w.holes);
+                        let rects = minus_holes(s, e, z, zt, &holes);
                         let net: f64 = rects.iter().map(|(a, b, c, d)| (b - a) * (d - c)).sum();
                         if net > 1e-6 {
                             let mut pc = Piece::new(

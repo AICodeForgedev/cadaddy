@@ -175,14 +175,16 @@ fn the_build_lays_out_every_trade_and_the_index_counts_it() {
     // Its sheets: 4' columns of one 10' sheet (the wall is 10' high) on each face.
     let cols = (dx.max(dy) / 4.0).ceil();
     assert_eq!(n(&c2, "count"), 2.0 * cols, "{c2}");
-    // On level 1 the door takes its opening out of both faces.
+    // On level 1 the door takes its rough opening out of both faces (Q6826): the leaf and the
+    // frame allowance the trade rules give an assumed hollow metal frame (1 1/8" each side, 2"
+    // over the leaf).
     let c1 = count(&mut s, json!({"trade": "drywall", "kind": "sheet", "type": "Type C", "level": "1"}));
     let doors = extents(&s, "door", None, "1");
     assert_eq!(doors.len(), 1, "the gap is a door: {doors:?}");
     // Level 1's partition is two walls either side of the door (one with the header over it).
     let p1 = extents(&s, "wall", Some("P1"), "1");
     let face1: f64 = p1.iter().map(|e| e[0].max(e[1])).sum::<f64>() * p1[0][2];
-    let opening = 3.0 * 7.0;
+    let opening = (36.0 + 2.0 * 1.125) * (84.0 + 2.0) / 144.0;
     assert!((n(&c1, "area_sf") - 2.0 * (face1 - opening)).abs() < 0.6, "Type C on level 1: {c1} vs 2 x ({face1} - {opening})");
     // Studs: the partition's at 16" (steel), the exterior's at 24" (wood, from its text).
     let steel = count(&mut s, json!({"trade": "framing", "kind": "studs", "type": "steel 20 ga", "level": "2"}));
