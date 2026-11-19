@@ -1347,6 +1347,10 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, spaces: &[RoomSpace]) ->
                 None if in_rooms => (None, None),
                 None => (c.room.clone(), c.room.as_deref().and_then(|room| spec_room_of(sp, &level.name, room))),
             };
+            // A room its finish schedule leaves open to the structure gets no ceiling (Q6773).
+            if spec_room.is_some_and(super::finishsched::no_ceiling) {
+                continue;
+            }
             let mut extra: Vec<String> = label.iter().map(|r| format!("room:{r}")).collect();
             extra.extend(c.ceiling_type.iter().map(|t| format!("type:{t}")));
             // An area the plan doesn't type takes its room's (`rcp.type`).

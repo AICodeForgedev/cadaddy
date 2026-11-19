@@ -160,6 +160,7 @@ pub mod elementadd;
 pub(crate) mod feederfollow;
 pub mod fieldview;
 pub mod finishes;
+pub(crate) mod finishsched;
 pub(crate) mod fixturebody;
 pub(crate) mod fixturefit;
 pub(crate) mod floorasm;
