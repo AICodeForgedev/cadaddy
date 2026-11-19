@@ -120,7 +120,7 @@ pub(crate) fn scheduled_key(trade: super::super::accsched::Trade) -> &'static st
 }
 
 /// Keep the toilet accessory, partition, countertop and casework rows the print set's schedules
-/// list (Q6798) as facts beside the submittals': each row its mark and words (`AC-1 SOAP
+/// list (Q6798) as facts beside the submittals': each row its mark and words (`XA-1 SOAP
 /// DISPENSER, SURFACE MOUNTED`), its QTY as the number, the sheet and table as the source, its
 /// trade's word in the scope's end (`… (casework)` for a counter's). The rows read before are
 /// replaced whole (the set read again); the submittals' facts are never touched. Rows of no trade

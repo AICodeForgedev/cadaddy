@@ -7,7 +7,7 @@
 //! (`MOUNTED AT 48" AFF`, `BOTTOM OF REFLECTIVE SURFACE AT 40" MAX A.F.F.`).
 //!
 //! A table is read by where its words are printed, grid or no grid:
-//! - its marks are the short codes (`AC-1`, `PA-61`, `A`, `7`) down one column under its title,
+//! - its marks are the short codes (`XA-1`, `RQ-12`, `A`, `7`) down one column under its title,
 //!   the column under its mark heading where it prints a header (`MARK`, `TAG`, `ID`), else the
 //!   column most of the short codes by the title's start stand in (a key of numbers has no
 //!   header);
@@ -153,17 +153,22 @@ fn other_title(v: &str) -> bool {
         && (is_title(v) || ["SCHEDULE", "LEGEND", "NOTES", "KEYNOTES", "KEY"].iter().any(|w| u.split_whitespace().any(|x| x == *w)))
 }
 
-fn mark_heading(v: &str) -> bool {
+/// Whether a heading is one of a list's (as printed, or with its `:` dropped: `#:`, `TAG:`).
+fn heading_of(v: &str, list: &str) -> bool {
     let u = norm(v);
-    wordrules::words("accessories.mark_headings").iter().any(|w| u == *w)
+    let bare = u.trim_end_matches(':').trim_end();
+    wordrules::words(list).iter().any(|w| u == *w || bare == *w)
+}
+
+fn mark_heading(v: &str) -> bool {
+    heading_of(v, "accessories.mark_headings")
 }
 
 fn qty_heading(v: &str) -> bool {
-    let u = norm(v);
-    wordrules::words("accessories.qty_headings").iter().any(|w| u == *w)
+    heading_of(v, "accessories.qty_headings")
 }
 
-/// A mark: one short word, a letter or digit in it, no measure (`AC-1`, `PA-61`, `TP-01`, `A`,
+/// A mark: one short word, a letter or digit in it, no measure (`XA-1`, `RQ-12`, `ZP-03`, `A`,
 /// `7`), and no heading's word.
 pub(crate) fn mark_like(v: &str) -> bool {
     let v = v.trim();
@@ -176,6 +181,19 @@ pub(crate) fn mark_like(v: &str) -> bool {
         && (n <= 2 || v.chars().any(|c| c.is_ascii_digit()))
         && !mark_heading(v)
         && !qty_heading(v)
+}
+
+/// A text in a mark column as its mark and the words run on after it: a mark alone, or a mark
+/// with a digit in it followed by words (a print's import runs a row's mark and its first cell
+/// together: `XA-10 SOAP DISPENSER`).
+fn mark_of(v: &str) -> Option<(String, String)> {
+    let v = v.trim();
+    if mark_like(v) {
+        return Some((v.to_string(), String::new()));
+    }
+    let (first, rest) = v.split_once(char::is_whitespace)?;
+    (mark_like(first) && first.chars().any(|c| c.is_ascii_digit()) && first.chars().any(|c| c.is_ascii_alphabetic()) && !rest.trim().is_empty())
+        .then(|| (first.to_string(), rest.trim().to_string()))
 }
 
 /// The trade a row's words name (the accessory kinds' words `accessory_words`, the trade atoms'):
@@ -381,7 +399,7 @@ fn read_table(texts: &[TextItem], t: &TextItem, sheet: &str) -> Vec<Row> {
         .unwrap_or(f64::NEG_INFINITY);
     let under: Vec<&TextItem> = under.into_iter().filter(|x| x.at.y > floor + 0.2 * h).collect();
     // The marks: in the header's mark column, else the column most short codes stand in.
-    let cands: Vec<&TextItem> = under.iter().copied().filter(|x| x.at.x >= left && x.at.x < mark_right && mark_like(&x.value)).collect();
+    let cands: Vec<&TextItem> = under.iter().copied().filter(|x| x.at.x >= left && x.at.x < mark_right && mark_of(&x.value).is_some()).collect();
     let column: Vec<&TextItem> = if hd.is_some() {
         cands
     } else {
@@ -473,11 +491,14 @@ fn read_table(texts: &[TextItem], t: &TextItem, sheet: &str) -> Vec<Row> {
             }
         }
         let words = parts.join(" ");
+        // A mark run together with its row's first words (`XA-10 SOAP DISPENSER`): those first.
+        let (mark, lead) = mark_of(&m.value).unwrap_or_default();
+        let words = [lead, words].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
         if words.is_empty() {
             continue;
         }
         out.push(Row {
-            mark: m.value.trim().to_string(),
+            mark,
             height_in: height_in(&words),
             not_used: not_used(&words),
             words: words.split_whitespace().collect::<Vec<_>>().join(" "),

@@ -1138,6 +1138,14 @@ fn scheduled_accessories(
 ) -> (usize, usize, Vec<String>) {
     let (mut by_fixture, mut on_wall) = (0usize, 0usize);
     let mut left: Vec<String> = Vec::new();
+    // The grab bar rows naming no length: one alone is the pair the code asks; two or more are
+    // the pair's bars in turn (the side wall's 42 in, then the rear wall's 36 in).
+    let lengthless: Vec<usize> = facts
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| accessories::kind_of(kinds, "", &f.quote).is_some_and(|k| k.kind == "grab bar") && no_length(&f.quote))
+        .map(|(i, _)| i)
+        .collect();
     if rooms.is_empty() {
         left.extend(
             facts
@@ -1146,16 +1154,18 @@ fn scheduled_accessories(
         );
         return (0, 0, left);
     }
-    for f in facts {
-        let Some(kd) = accessories::kind_of(kinds, "", &f.value) else {
+    for (fi, f) in facts.iter().enumerate() {
+        // Its kind and length by its words (never its mark's digits: `XA-51`).
+        let Some(kd) = accessories::kind_of(kinds, "", &f.quote) else {
             left.push(format!("{} (no accessory kind its words name)", f.value));
             continue;
         };
         // A grab bar of no length named: the pair the code asks at a water closet.
-        let pair: Vec<&accessories::Kind> = if kd.kind == "grab bar" && no_length(&f.value) {
-            [42.0, 36.0].iter().filter_map(|l| accessories::kind_sized(kinds, "grab bar", *l)).collect()
-        } else {
-            vec![kd]
+        let pair: Vec<&accessories::Kind> = match lengthless.iter().position(|i| *i == fi) {
+            Some(_) if lengthless.len() == 1 => [42.0, 36.0].iter().filter_map(|l| accessories::kind_sized(kinds, "grab bar", *l)).collect(),
+            Some(0) => accessories::kind_sized(kinds, "grab bar", 42.0).into_iter().collect(),
+            Some(1) => accessories::kind_sized(kinds, "grab bar", 36.0).into_iter().collect(),
+            _ => vec![kd],
         };
         let height = super::super::accsched::mounting(&f.quote).map(|(h, datum)| {
             (h, datum.unwrap_or_default().to_string(), format!("schedule {}: {}", f.source, f.quote.chars().take(100).collect::<String>()))

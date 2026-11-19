@@ -191,9 +191,46 @@ fn a_merged_key_and_qty_heading() {
 
 #[test]
 fn heights_measured_to_a_part() {
-    assert_eq!(mounting("GRAB BAR BOBRICK B-5806 36\" TO TOP"), Some((36.0, Some("top"))));
+    assert_eq!(mounting("GRAB BAR MAKER ONE Q-100 36\" TO TOP"), Some((36.0, Some("top"))));
     assert_eq!(mounting("MIRROR 40\" TO BOTTOM"), Some((40.0, Some("bottom"))));
     assert_eq!(mounting("NAPKIN DISPOSAL 32\" AFF TO TOP OF DISPENSOR"), Some((32.0, Some("top"))));
     assert_eq!(mounting("ROBE HOOK 48\" AFF"), Some((48.0, None)));
     assert_eq!(mounting("18\" GRAB BAR"), None);
+}
+
+/// Q6798: a row whose mark the import ran together with its first cell (`XA-10 SOAP DISPENSER`)
+/// is its own row, not the words of the row under it.
+#[test]
+fn a_mark_run_together_with_its_words() {
+    let mut v = vec![t(2.0, 50.0, "TOILET ACCESSORIES"), t(1.0, 49.6, "MARK"), t(1.6, 49.6, "ITEM"), t(4.0, 49.6, "MAKER")];
+    v.push(t(1.0, 49.2, "XA-9"));
+    v.push(t(1.6, 49.2, "COAT HOOK"));
+    v.push(t(1.0, 49.0, "XA-10 SOAP DISPENSER"));
+    v.push(t(4.0, 49.0, "MAKER TWO"));
+    v.push(t(1.0, 48.8, "XA-11"));
+    v.push(t(1.6, 48.8, "ROOM SIGN"));
+    let got = read_sheet(&v, "X-6");
+    assert_eq!(marks(&got), ["XA-9", "XA-10", "XA-11"], "{got:#?}");
+    assert_eq!(got.get(1).map(|r| r.words.as_str()), Some("SOAP DISPENSER MAKER TWO"));
+    assert_eq!(got.get(2).map(|r| r.words.as_str()), Some("ROOM SIGN"));
+}
+
+/// Q6798: headings printed with a colon (`#:`, `MOUNTING HEIGHTS:`) are the header: a row runs
+/// out to its last column (the height measured to the bar's top).
+#[test]
+fn headings_with_colons() {
+    let v = vec![
+        t(1.0, 60.0, "FIXTURE & ACCESSORY LEGEND"),
+        t(1.0, 59.8, "#:"),
+        t(1.4, 59.8, "TYPE:"),
+        t(3.4, 59.8, "MANUFACTURER:"),
+        t(5.6, 59.8, "MOUNTING HEIGHTS:"),
+        t(1.0, 59.4, "QA-3"),
+        t(1.4, 59.4, "GRAB BAR"),
+        t(3.4, 59.4, "MAKER ONE"),
+        t(5.6, 59.4, "36\" TO TOP"),
+    ];
+    let got = read_sheet(&v, "X-7");
+    assert_eq!(marks(&got), ["QA-3"], "{got:#?}");
+    assert_eq!(got.first().map(|r| (r.words.as_str(), r.height_in)), Some(("GRAB BAR MAKER ONE 36\" TO TOP", Some(36.0))));
 }
