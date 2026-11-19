@@ -4278,7 +4278,7 @@ fn plan_level_with(
     let mark_heights = |mark: &str| -> (Option<f64>, Option<f64>) { window_heights(g.spec.as_ref(), mark, upf) };
     // The set's window types (Q6711): a window drawn with no tag is the type of its width, else
     // takes the head and sill most types share (never the default 5'-0" opening when the set
-    // types its windows); glazing narrower than every type is no window (a frame's sliver).
+    // types its windows); glazing far narrower than every type is no window (a frame's sliver).
     let types = window_types(g.spec.as_ref(), k);
     let usual_heights = usual_type_heights(g.spec.as_ref(), &types, upf);
     let narrowest_type = types.iter().map(|t| t.1).fold(f64::INFINITY, f64::min);
@@ -4502,9 +4502,10 @@ fn plan_level_with(
                         (mark, ty.map_or(s1 - s0, |t| t.2), WindowBasis::Typical)
                     }
                 };
-                // Glazing with no tag narrower than every type the set schedules is no window
-                // (a frame's or a mullion's sliver between two lines, Q6711): wall there.
-                if mark.is_none() && narrowest_type.is_finite() && width < narrowest_type - TYPE_WIDTH_TOL_IN * k {
+                // Glazing with no tag far narrower than every type the set schedules (under half
+                // the narrowest: a list read off elevations may miss a type) is no window (a
+                // frame's or a mullion's sliver between two lines, Q6711): wall there.
+                if mark.is_none() && narrowest_type.is_finite() && width < SLIVER_SHARE * narrowest_type {
                     extra.push((a, b, z0, top));
                     slivers += 1;
                     continue;
@@ -4615,7 +4616,7 @@ fn plan_level_with(
     }
     if slivers > 0 {
         notes.push(format!(
-            "{}: {slivers} glazed gaps narrower than every window type the set schedules ({:.0} in) built as wall: a frame's sliver, no window (Q6711).",
+            "{}: {slivers} glazed gaps under half the narrowest window type the set schedules ({:.0} in) built as wall: a frame's sliver, no window (Q6711).",
             level.name,
             narrowest_type / k
         ));
@@ -5866,20 +5867,18 @@ fn most_common_width(widths: &[f64], tol: f64) -> Option<f64> {
 fn window_heights(spec: Option<&cadaddy_walk3d::BuildingSpec>, mark: &str, upf: f64) -> (Option<f64>, Option<f64>) {
     let Some(sp) = spec else { return (None, storefront_mark(mark, None).then_some(0.0)) };
     let row = window_row(sp, mark);
-    let (mut head, mut sill) = match row {
-        Some(r) => {
-            let (h, s) = r.heights(sp.openings.window_sill_ft);
-            (h, if r.sill_ft.is_some() { s } else { None })
-        }
-        None => (None, None),
-    };
-    if let Some(f) = row.and_then(|r| r.kind_type.as_deref()).and_then(|ty| sp.family_by_type(cadaddy_walk3d::FamilyKind::Window, ty)) {
-        head = f.head_ft.or(head);
-        sill = f.sill_ft.or(sill);
-    }
+    let family = row.and_then(|r| r.kind_type.as_deref()).and_then(|ty| sp.family_by_type(cadaddy_walk3d::FamilyKind::Window, ty));
+    // Its sill: the family's, the row's, a storefront's at the floor; then its head: the
+    // family's, the row's, else the sill plus the row's height (on the storefront's floor sill,
+    // never on the default sill it doesn't have, Q6711).
+    let mut sill = family.and_then(|f| f.sill_ft).or(row.and_then(|r| r.sill_ft));
     if sill.is_none() && storefront_mark(mark, row) {
         sill = Some(0.0);
     }
+    let head = family.and_then(|f| f.head_ft).or_else(|| {
+        let r = row?;
+        r.head_ft.or_else(|| r.height_in.map(|h| sill.unwrap_or(sp.openings.window_sill_ft) + h / 12.0))
+    });
     let ok = |v: f64| (v.is_finite() && (0.0..=MAX_OPENING_FT).contains(&v)).then_some(v * upf);
     (head.and_then(ok), sill.and_then(ok))
 }
@@ -5929,6 +5928,10 @@ fn usual_type_heights(spec: Option<&cadaddy_walk3d::BuildingSpec>, types: &[(Str
     }
     seen.iter().max_by(|a, b| a.1.cmp(&b.1)).map(|x| x.2)
 }
+
+/// Glazing with no tag under this share of the narrowest scheduled window type is a sliver, no
+/// window (Q6711).
+const SLIVER_SHARE: f64 = 0.5;
 
 /// How far (inches) a window drawn with no tag may be from a scheduled type's width and still be
 /// that type: a plan's opening is the type's rough opening give or take its frame's shims.
@@ -7976,7 +7979,7 @@ mod tests {
 
     /// Q6711: glazing drawn in an opening with no tag is the type the set schedules at its width
     /// (that type's sill and head); glazing of no type's width takes the head and sill most of the
-    /// types share, never the default 5'-0" opening; glazing narrower than every type is no
+    /// types share, never the default 5'-0" opening; glazing under half the narrowest type is no
     /// window. Before, all three were untyped 2' to 7' windows.
     #[test]
     fn untagged_glazing_takes_the_scheduled_type_of_its_width() {
@@ -8017,13 +8020,37 @@ mod tests {
             ],
             "{notes:?}"
         );
-        assert!(notes.iter().any(|n| n.contains("narrower than every window type")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("under half the narrowest window type")), "{notes:?}");
         assert_eq!(WindowBasis::GlazingType.made(), cadaddy_walk3d::Made::Derived);
         assert!(WindowBasis::GlazingTypeHeights.why().contains("most of the set's window types share"));
         // A set with no window types keeps its glazing as drawn (untyped, the building's default).
         let glass = vec![("A-GLAZ", line_ft((8.0, 9.75), (9.5, 9.75)))];
         let (pl, notes) = plan_room_with(&[], &[(8.0, 9.5)], glass, &|_| {}, None);
         assert_eq!(windows_of(&pl), [(18.0, Some("glazing"))], "{notes:?}");
+    }
+
+    /// Q6711: a storefront type with no sill stands on the floor and is its height tall (its head
+    /// is not its height over the building's default sill); a window type with no sill sits on
+    /// that default.
+    #[test]
+    fn a_storefront_type_is_its_height_tall_from_the_floor() {
+        let mut sp = cadaddy_walk3d::BuildingSpec::default();
+        let row = |mark: &str, h: f64, frame: Option<&str>| cadaddy_walk3d::ScheduleRow {
+            kind: cadaddy_walk3d::FamilyKind::Window,
+            mark: mark.into(),
+            width_in: Some(120.0),
+            height_in: Some(h),
+            sill_ft: None,
+            head_ft: None,
+            kind_type: None,
+            frame: frame.map(String::from),
+            fire_rating: None,
+            hardware: None,
+        };
+        sp.schedule.rows = vec![row("01", 124.0, Some("STOREFRONT")), row("02", 48.0, None)];
+        let sill = sp.openings.window_sill_ft * 12.0;
+        assert_eq!(window_heights(Some(&sp), "01", 12.0), (Some(124.0), Some(0.0)));
+        assert_eq!(window_heights(Some(&sp), "02", 12.0), (Some(sill + 48.0), None));
     }
 
     /// The windows' stretches along x (inches, rounded) with their marks and bases, left to right.

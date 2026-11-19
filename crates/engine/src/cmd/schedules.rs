@@ -35,6 +35,9 @@ const MAX_MARK_LEN: usize = 8;
 const MAX_LETTER_MARK: usize = 3;
 /// Texts turned within this of a header's angle (radians) are on its rows.
 const SAME_ANGLE: f64 = 0.05;
+/// The smallest and largest door or window a schedule row may give, inches.
+const MIN_OPENING_IN: f64 = 12.0;
+const MAX_OPENING_IN: f64 = 600.0;
 /// How far above a schedule's header row its title may be, in text heights.
 const TITLE_REACH_LINES: f64 = 10.0;
 
@@ -173,7 +176,11 @@ fn has_detail(r: &ScheduleRow) -> bool {
 /// most marks (three in four, of three or more) carry a number (`12`, `D-2`), a mark of letters
 /// alone is a stray word, not a row.
 fn fitting(rows: Vec<ScheduleRow>) -> Vec<ScheduleRow> {
-    let mut rows: Vec<ScheduleRow> = rows.into_iter().filter(|r| mark_like(&r.mark) && has_detail(r)).collect();
+    // An opening under a foot wide or high is no door or window (a note's figure read into a
+    // size column, Q6711).
+    let plausible = |v: Option<f64>| v.is_none_or(|v| (MIN_OPENING_IN..=MAX_OPENING_IN).contains(&v));
+    let mut rows: Vec<ScheduleRow> =
+        rows.into_iter().filter(|r| mark_like(&r.mark) && has_detail(r) && plausible(r.width_in) && plausible(r.height_in)).collect();
     let numbered = rows.iter().filter(|r| r.mark.chars().any(|c| c.is_ascii_digit())).count();
     if rows.len() >= 3 && numbered * 4 >= rows.len() * 3 {
         rows.retain(|r| r.mark.chars().any(|c| c.is_ascii_digit()));
@@ -745,6 +752,9 @@ mod tests {
         // Window types of letters alone keep theirs.
         let rows = vec![r("A", Some(48.0)), r("B", Some(36.0)), r("C", Some(24.0))];
         assert_eq!(fitting(rows).len(), 3);
+        // A 9" "door" is a note's figure read into a size column (Q6711), not an opening.
+        let kept: Vec<String> = fitting(vec![r("1", Some(9.0)), r("2", Some(36.0))]).into_iter().map(|x| x.mark).collect();
+        assert_eq!(kept, vec!["2"]);
     }
 
     /// A `schedules.read` answer's rows go back as the spec's schedule with the tags that name a

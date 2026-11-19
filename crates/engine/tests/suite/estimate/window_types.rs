@@ -109,9 +109,18 @@ fn window_types_drawn_as_elevations_give_their_marks_sizes() {
     text(&mut s, [500.0, 300.0], "12'-0\" CLG", 4.0);
     line(&mut s, [500.0, 200.0], [520.0, 200.0]);
     text(&mut s, [505.0, 202.0], "9'-0\"", 4.0);
+    // W-3: 5' x 5' over a 2'-0" sill dimensioned down to the slab.
+    elevation(&mut s, 700.0, 30.0, 760.0, 90.0, "5'-0\"", "5'-0\"");
+    line(&mut s, [675.0, 6.0], [675.0, 30.0]);
+    line(&mut s, [696.0, 6.0], [671.0, 6.0]);
+    turned(&mut s, [671.0, 10.0], "2'-0\"", 4.0);
+    text(&mut s, [705.0, 4.0], "T.O. SLAB", 4.0);
+    text(&mut s, [712.0, -6.0], "W-3", 6.0);
     let r = s.execute("schedules.read", &json!({"elevations": true})).unwrap();
     let rows = window_rows(&r);
-    assert_eq!(rows.len(), 2, "{r:#}");
+    assert_eq!(rows.len(), 3, "{r:#}");
+    let w3 = row(&rows, "W-3");
+    assert_eq!((w3["width_in"].clone(), w3["height_in"].clone(), w3["sill_ft"].clone()), (json!(60.0), json!(60.0), json!(2.0)), "{w3}");
     let w1 = row(&rows, "W-1");
     assert_eq!((w1["width_in"].clone(), w1["height_in"].clone(), w1["sill_ft"].clone()), (json!(120.0), json!(144.0), json!(0.0)), "{w1}");
     assert_eq!(w1["frame"], json!("STOREFRONT"), "{w1}");
