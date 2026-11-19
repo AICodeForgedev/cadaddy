@@ -13,6 +13,10 @@
 //! it is and meets its neighbours where their new lines cross it. A fit that comes out other than a
 //! simple polygon near the old one is refused: the outline stays as it was.
 //!
+//! [`follow`] moves each edge as far as its face moved between two states of the walls (Q6821): an
+//! edge along a wall that did not change stays where it is, and an edit undone puts the outline
+//! back.
+//!
 //! [`Fit::displace`] moves a point of the old outline the way its edge moved: what was built on the
 //! room's outline (its ceiling) follows it. Nothing here panics; every scan is capped.
 
@@ -428,11 +432,71 @@ thread_local! {
 /// `reach` (sheet units; `upf` per foot). None when nothing moves, or when the fit is no room
 /// (crosses itself, or its area is far from the old one's).
 pub(crate) fn fit(outline: &[Vec2], faces: &Faces, reach: f64, upf: f64) -> Option<Fit> {
+    if faces.is_empty() {
+        return None;
+    }
+    let inch = upf / 12.0;
+    fit_by(outline, reach, upf, |a, u, len, nrm, count| sample_offs(faces, a, u, len, nrm, count, reach, inch))
+}
+
+/// `outline` following its faces from `before` to `after` (the same walls as they were and are,
+/// Q6821): each stretch of an edge moves as far as the face along it moved, so an edge along a
+/// wall that did not change stays where it is (on its face or not), one along a moved wall keeps
+/// its distance from that wall's face, and an edge a face came within reach of goes onto it. An
+/// edit undone by another (a wall moved and moved back) puts the outline back where it was.
+/// None when nothing moves, or the result is no room ([`fit`]).
+pub(crate) fn follow(outline: &[Vec2], before: &Faces, after: &Faces, reach: f64, upf: f64) -> Option<Fit> {
+    if after.is_empty() {
+        return None;
+    }
+    let inch = upf / 12.0;
+    fit_by(outline, reach, upf, |a, u, len, nrm, count| {
+        let was = sample_offs(before, a, u, len, nrm, count, reach, inch);
+        let is = sample_offs(after, a, u, len, nrm, count, reach, inch);
+        was.into_iter()
+            .zip(is)
+            .map(|(w, i)| match (w, i) {
+                (Some(w), Some(i)) => Some(i - w),
+                (None, Some(i)) => Some(i),
+                (_, None) => None,
+            })
+            .collect()
+    })
+}
+
+/// Along an edge from `a` (direction `u`, length `len`, the room on the `nrm` side): at each of
+/// `count` samples, how far the nearest face looking into the room lies across it (toward the
+/// room), within `reach` (an anchor's only right on the edge). None: no face there.
+#[allow(clippy::too_many_arguments)]
+fn sample_offs(faces: &Faces, a: Vec2, u: Vec2, len: f64, nrm: Vec2, count: usize, reach: f64, inch: f64) -> Vec<Option<f64>> {
+    let slack = inch / 16.0;
+    // An anchor holds an edge this close to it.
+    let hold = inch / 16.0;
+    (0..count)
+        .map(|j| {
+            let p = a + u * (len * (j as f64 + 0.5) / count as f64);
+            faces
+                .near(p)
+                .filter(|f| cross(u, f.u).abs() <= PARALLEL_SIN && f.n.dot(nrm) >= FACING_COS)
+                .filter(|f| {
+                    let along = (p - f.a).dot(f.u);
+                    along >= -slack && along <= f.len + slack
+                })
+                .map(|f| ((f.a - p).dot(nrm), f.anchor))
+                .filter(|(o, anchor)| o.is_finite() && o.abs() <= if *anchor { hold } else { reach })
+                .map(|(o, _)| o)
+                .min_by(|x, y| x.abs().total_cmp(&y.abs()))
+        })
+        .collect()
+}
+
+/// `outline` with each edge moved by `offs` (per sample along it, [`sample_offs`]'s form).
+fn fit_by(outline: &[Vec2], reach: f64, upf: f64, offs: impl Fn(Vec2, Vec2, f64, Vec2, usize) -> Vec<Option<f64>>) -> Option<Fit> {
     #[cfg(test)]
     if OFF.with(std::cell::Cell::get) {
         return None;
     }
-    if faces.is_empty() || !(reach.is_finite() && reach > 0.0 && upf.is_finite() && upf > 0.0) {
+    if !(reach.is_finite() && reach > 0.0 && upf.is_finite() && upf > 0.0) {
         return None;
     }
     let ring = ring_of(outline);
@@ -441,9 +505,6 @@ pub(crate) fn fit(outline: &[Vec2], faces: &Faces, reach: f64, upf: f64) -> Opti
         return None;
     }
     let inch = upf / 12.0;
-    let slack = inch / 16.0;
-    // An anchor holds an edge this close to it.
-    let hold = inch / 16.0;
     let mut edges: Vec<Edge> = Vec::with_capacity(n);
     for i in 0..n {
         let (Some(a), Some(b)) = (ring.get(i).copied(), ring.get((i + 1) % n).copied()) else { return None };
@@ -459,22 +520,7 @@ pub(crate) fn fit(outline: &[Vec2], faces: &Faces, reach: f64, upf: f64) -> Opti
             continue;
         }
         let count = ((4.0 * len / inch).ceil() as usize).clamp(1, MAX_SAMPLES);
-        let offs: Vec<Option<f64>> = (0..count)
-            .map(|j| {
-                let p = a + u * (len * (j as f64 + 0.5) / count as f64);
-                faces
-                    .near(p)
-                    .filter(|f| cross(u, f.u).abs() <= PARALLEL_SIN && f.n.dot(nrm) >= FACING_COS)
-                    .filter(|f| {
-                        let along = (p - f.a).dot(f.u);
-                        along >= -slack && along <= f.len + slack
-                    })
-                    .map(|f| ((f.a - p).dot(nrm), f.anchor))
-                    .filter(|(o, anchor)| o.is_finite() && o.abs() <= if *anchor { hold } else { reach })
-                    .map(|(o, _)| o)
-                    .min_by(|x, y| x.abs().total_cmp(&y.abs()))
-            })
-            .collect();
+        let offs = offs(a, u, len, nrm, count);
         edges.push(Edge { a, u, len, n: nrm, subs: stretches(&offs, inch, len) });
     }
     let moved = edges.iter().flat_map(|e| e.subs.iter().map(|s| s.2.abs())).fold(0.0, f64::max);
@@ -617,6 +663,27 @@ mod tests {
         assert!((span(&moved_in.outline).2 - 230.0).abs() < 1e-9, "{:?}", moved_in.outline);
     }
 
+    /// Q6821: a room 3" off its east wall's face (and on the others). Its west wall moved 1/2" in:
+    /// only the west edge follows, by 1/2"; the east edge stays off its face. The wall moved back:
+    /// the outline is the one it started from.
+    #[test]
+    fn edges_follow_their_faces_by_how_far_they_moved() {
+        let fixed = [sq(-6.0, -6.0, 246.0, 0.0), sq(-6.0, 120.0, 246.0, 126.0), sq(243.0, 0.0, 249.0, 120.0)];
+        let with = |west: f64| -> Faces {
+            let mut w: Vec<Vec<Vec2>> = fixed.to_vec();
+            w.push(sq(west - 6.0, 0.0, west, 120.0));
+            Faces::of_polys(&w, 12.0)
+        };
+        let room = sq(0.0, 0.0, 240.0, 120.0);
+        let there = follow(&room, &with(0.0), &with(0.5), 12.0, 12.0).expect("the west edge follows");
+        assert_eq!(span(&there.outline), (0.5, 0.0, 240.0, 120.0), "{:?}", there.outline);
+        let back = follow(&there.outline, &with(0.5), &with(0.0), 12.0, 12.0).expect("and back");
+        assert_eq!(span(&back.outline), (0.0, 0.0, 240.0, 120.0), "{:?}", back.outline);
+        // Nothing changed: nothing moves, though the east edge is off its face.
+        assert!(follow(&room, &with(0.0), &with(0.0), 12.0, 12.0).is_none());
+        assert!(fit(&room, &with(0.0), 12.0, 12.0).is_some(), "a fit takes the east edge onto its face");
+    }
+
     /// Hostile input never panics.
     #[test]
     fn hostile_outlines_never_panic() {
@@ -624,6 +691,8 @@ mod tests {
         for o in [Vec::new(), vec![Vec2::ZERO; 3], vec![Vec2::new(f64::INFINITY, 1.0), Vec2::ZERO, Vec2::new(1.0, 1.0)], sq(0.0, 0.0, 1e300, 1e300)] {
             let _ = fit(&o, &faces, 12.0, 12.0);
             let _ = fit(&o, &faces, f64::NAN, 0.0);
+            let _ = follow(&o, &faces, &faces, 12.0, 12.0);
+            let _ = follow(&o, &Faces::default(), &faces, f64::NAN, 0.0);
         }
     }
 }
