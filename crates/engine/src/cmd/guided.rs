@@ -11497,21 +11497,6 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // Door hardware, furniture and casework: read and built, or why none (Q6835).
     let furnishings = furnishings_summary(&result);
     progress_line(&furnishings_line(&furnishings));
-    let practice = furnishings["door_hardware"]["trade_practice_set"].as_u64().unwrap_or(0);
-    if practice > 0 {
-        job.add_finding(
-            StageName::BimBuild,
-            &format!("RFI: {practice} door(s) have no hardware set in the documents read"),
-            "No hardware schedule, specification hardware set or door schedule row read gives these doors a set; each took the trade-practice set (hinges by its height, a lever lockset, a stop), marked inferred",
-            3,
-            vec![
-                "Give the job the door hardware submittal or the specification's Door Hardware section (job.start submittals / specs)".into(),
-                "Check the doors' hardware_set property (bim.props.find {kind: door, where: {hardware_set: ...}})".into(),
-            ],
-            None,
-            false,
-        );
-    }
     result["furnishings"] = furnishings;
     result["left_out"] = json!(left_out);
     // Each sheet's registration onto its level's plan: how, the transform and its error or
@@ -11922,6 +11907,18 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 Ok(r) => progress_line(&format!("  toilet accessories laid again over the finished rooms: {}", r["checks"]["accessories"])),
                 Err(e) => progress_line(&format!("  toilet accessories not laid again over the finished rooms: {e}")),
             }
+            // The doors' hardware again, now each door has its number and its door schedule row
+            // (Q6835: the build laid it before the fill gave them, so no door list or row could
+            // name a door's set): the report's counts are these.
+            match s.execute("bim.atoms.build", &json!({"trades": ["openings"]})) {
+                Ok(r) => {
+                    result["tradeChecks"]["doorHardware"] = r["checks"]["doorHardware"].clone();
+                    let furnishings = furnishings_summary(&result);
+                    progress_line(&format!("  laid again with the doors' numbers and schedule rows:{}", furnishings_line(&furnishings)));
+                    result["furnishings"] = furnishings;
+                }
+                Err(e) => progress_line(&format!("  door hardware not laid again with the doors' numbers: {e}")),
+            }
         }
         Err(e) => job.add_finding(
             StageName::BimBuild,
@@ -11932,6 +11929,22 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             None,
             false,
         ),
+    }
+    // Doors no document read gives a hardware set (after the fill: their final count).
+    let practice = result["furnishings"]["door_hardware"]["trade_practice_set"].as_u64().unwrap_or(0);
+    if practice > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("RFI: {practice} door(s) have no hardware set in the documents read"),
+            "No hardware schedule, specification hardware set or door schedule row read gives these doors a set; each took the trade-practice set (hinges by its height, a lever lockset, a stop), marked inferred",
+            3,
+            vec![
+                "Give the job the door hardware submittal or the specification's Door Hardware section (job.start submittals / specs)".into(),
+                "Check the doors' hardware_set property (bim.props.find {kind: door, where: {hardware_set: ...}})".into(),
+            ],
+            None,
+            false,
+        );
     }
     // The plans kept out of the building (MUST 3), for the job report.
     let skipped = not_built_sheets(job);
