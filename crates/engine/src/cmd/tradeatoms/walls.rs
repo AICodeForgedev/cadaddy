@@ -1835,6 +1835,8 @@ fn lay_wall_planned(
     }
     // ── Sheathing, furring, boards ──
     let mut face_room = [String::new(), String::new()];
+    // A face whose room's scheduled wall finish is no paint (Q6773).
+    let mut face_bare = [false, false];
     let mut face_runs: [Vec<FinishRun>; 2] = [Vec::new(), Vec::new()];
     for (si, side) in [LayerSide::Side1, LayerSide::Side2].into_iter().enumerate() {
         let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
@@ -1842,6 +1844,7 @@ fn lay_wall_planned(
         let room = ctx.room_at(&w.level, probe);
         if let Some(rm) = room {
             face_room[si] = Ctx::room_label(rm);
+            face_bare[si] = rm.bare_walls;
         }
         if want("framing") {
             for pl in face_layers(&placed, side, &["sheathing"]) {
@@ -1937,6 +1940,10 @@ fn lay_wall_planned(
     if want("finishes") {
         for (si, side) in [LayerSide::Side1, LayerSide::Side2].into_iter().enumerate() {
             let room = face_room.get(si).cloned().unwrap_or_default();
+            // (only where a paint finish is scheduled, or none is)
+            if face_bare.get(si).copied().unwrap_or(false) {
+                continue;
+            }
             let Some(substrate) = face_substrate(&placed, side).filter(|_| !room.is_empty()) else { continue };
             let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
             let runs = face_runs.get(si).cloned().unwrap_or_default();
@@ -4395,6 +4402,7 @@ mod tests {
             z: 0.0,
             handle: Handle(0x50),
             guest: false,
+            bare_walls: false,
         };
         let ceiling = |o: Vec<Vec2>, z: f64| CeilingEl::new("L1".into(), vec![o], z);
         let mut r = Rules::default();
@@ -4527,6 +4535,7 @@ mod tests {
             z: 0.0,
             handle: Handle(0x50),
             guest: false,
+            bare_walls: false,
         };
         let ceiling = |h: u64, o: Vec<Vec2>, z: f64, soffit: bool| {
             let mut c = CeilingEl::new("L1".into(), vec![o], z);
@@ -4627,6 +4636,7 @@ mod tests {
             z: 0.0,
             handle: Handle(0x50),
             guest: false,
+            bare_walls: false,
         };
         let wt = cadaddy_walk3d::WallType {
             name: "P9".into(),
@@ -5049,6 +5059,7 @@ mod tests {
             z: 0.0,
             handle: Handle(0x51),
             guest,
+            bare_walls: false,
         };
         let headers = |p: &[Piece]| -> Vec<(String, f64, f64, f64, f64, Option<String>)> {
             let mut v: Vec<_> = p

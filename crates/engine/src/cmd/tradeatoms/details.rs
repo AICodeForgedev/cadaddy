@@ -884,6 +884,7 @@ mod tests {
             z: 0.0,
             handle: Handle(h),
             guest: true,
+            bare_walls: false,
         }
     }
 

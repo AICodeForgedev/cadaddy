@@ -8,6 +8,17 @@
       "basis": "trade practice: a roof covers the whole building under it, out to (and onto) its outside walls; a roof plan line well inside the walls is a roof area, cricket or slope line drawn on the roof, not its edge, and the roofer and framer carry the roof to the walls"
     },
     {
+      "id": "A-ROOF-OVER-EVERY-STOREY",
+      "trade": "architectural",
+      "fills": "the roofs no roof plan gives (Q6772): a set with storeys and no roof level gets one, at the roof elevation the levels read, else the top storey's height over it (storey_ft when it has none); a roof level with no roof plan read is roofed over each piece of the storey under it's floor plate (each building on the plan) of min_sq_ft or more, a gable along the piece's long way at the pitch its sheet notes when that pitch is min_gable_rise_per_ft or steeper (eaves and rakes overhanging the walls overhang_ft), else flat to the plate's edge; each part of a storey's floor plate that no storey above and no roof covers, min_sq_ft or more and min_width_ft or wider, gets a low roof at the floor of the storey above it",
+      "basis": "trade practice: every building is roofed over every storey; the part of a lower storey the storeys above don't cover (past a mezzanine or an upper floor, a one-storey wing) has a low roof at about the floor above it, and a roof drawn on no plan is built over the floor plate below it; a pitched roof with no roof plan is framed as a gable across the building's short way (the usual choice; a hip or a shed roof is the alternative), its eaves and rakes overhanging the walls",
+      "overhang_ft": 1.0,
+      "min_gable_rise_per_ft": 0.125,
+      "min_sq_ft": 100.0,
+      "min_width_ft": 6.0,
+      "storey_ft": 10.0
+    },
+    {
       "id": "S-ROOF-FRAMING",
       "trade": "structural",
       "fills": "a roof level's framing where the roof plans name trusses or joists: the members across the roof's short way at their spacing, as deep as the notes say, bearing on the walls at the level's elevation (its top of plate or truss bearing), the deck on them, the outside walls carried up round them to the deck or the parapet (numbers: spacing_in and depth_in when a note gives none; chord_in, a member's width; deck_in, the deck and roofing over the members when no roof sheathing or deck note gives its thickness (deck_words name the deck in a note, deck_not_words mark another deck's note, deck_stop_words start its fastening, deck_min_in..deck_max_in the thicknesses a deck can be); min_span_ft, the shortest piece kept)",
