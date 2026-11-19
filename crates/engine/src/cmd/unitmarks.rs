@@ -2075,7 +2075,7 @@ mod tests {
             // Its middle is the box's of the turned drawing (the template's middle, turned).
             assert!(f.at.dist(Vec2::new(100.0, 50.0)) < 0.05, "{deg}: {f:?}");
             let turned = (f.angle.to_degrees() - deg).rem_euclid(360.0);
-            assert!(turned < 0.5 || turned > 359.5, "{deg}: {f:?}");
+            assert!(!(0.5..=359.5).contains(&turned), "{deg}: {f:?}");
             assert!((f.size - 1.1 * tp.size()).abs() < 1e-6, "{deg}: {f:?}");
             assert_eq!(f.quarter(), ((deg / 90.0_f64).round() as u8) % 4, "{deg}");
             // Too far from the point.
