@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{Result, Session};
 
+mod above;
 mod doortags;
 mod freestanding;
 mod heads;
@@ -2309,7 +2310,7 @@ impl PlanLevel {
                     .iter()
                     .map(|n| format!("type:{}", n.chars().take(250).collect::<String>()))
                     .chain(w.head.iter().map(|h| format!("{}{}", heads::HEAD_TAG, h.chars().take(240).collect::<String>())))
-                    .chain(w.basis.into_iter().flat_map(|b| super::provenance::tags(cadaddy_walk3d::Made::Inferred, b)).map(|t| t.value))
+                    .chain(w.basis.into_iter().flat_map(|b| super::provenance::tags(made_of(b), b)).map(|t| t.value))
                     .chain(w.edit.iter().flat_map(|x| edited_tags(x)))
                     .collect();
                 let fit = w.fit.as_ref().map(|f| cadaddy_walk3d::RunCorrection {
@@ -2930,6 +2931,13 @@ fn mark_walls(sp: &cadaddy_walk3d::BuildingSpec, level: &str, z0: f64, upf: f64,
             w.fixed_top = true;
         }
     }
+}
+
+/// What a wall the plan draws no solid wall for is by the documents (its `basis`): derived where a
+/// note on the plan gives what it is built to (a wall above an opening at the note's head height,
+/// Q6823), else inferred.
+fn made_of(basis: &str) -> cadaddy_walk3d::Made {
+    if basis == above::NOTED_HEAD_WHY { cadaddy_walk3d::Made::Derived } else { cadaddy_walk3d::Made::Inferred }
 }
 
 /// The rule a wall built to its type's legend thickness, not its drawn lines', carries (Q6764).
@@ -4845,6 +4853,10 @@ fn plan_level_with(
             level.name
         ));
     }
+    // Dashed outlines the plan notes as wall or soffit above an opening: the wall over the
+    // opening, from its head up (Q6823).
+    let above = above::walls_above(d, &ents, &all_segs, level.region, g.spec.as_ref(), &mut pl, (lim.min_thick, lim.max_thick), upf);
+    notes.extend(above::notes(&level.name, &above, k, upf));
     let mut same = Vec::new();
     let (doors, windows) = one_per_swing(&mut pl.leaves, 6.0 * k, &mut same).unwrap_or((doors, windows));
     pl.window_tally = WindowTally::of(&window_tags, &pl.leaves, no_host, g.spec.as_ref());
@@ -9780,5 +9792,150 @@ mod tests {
         // A print in one pen (no weights to tell a layer line by): read as before.
         let (w, notes) = partition_built(&[(180.0, 50), (180.625, 50), (186.125, 50), (187.25, 50)], false);
         assert!(w.is_some(), "{notes:#?}");
+    }
+
+    /// Two rooms side by side in a 24' × 30' box of 6" walls (feet; face lines on A-WALL), the
+    /// partition between them (6" thick, centred on x 12) drawn as the `pieces` (y from–to), with
+    /// `extra` objects added: the level planned.
+    fn plan_two_rooms(pieces: &[(f64, f64)], extra: Vec<(&str, EntityKind)>) -> (PlanLevel, Vec<String>) {
+        let mut d = Drawing::new_imperial();
+        let push = |d: &mut Drawing, layer: &str, kind: EntityKind| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(h, kind);
+            e.common.layer = layer.into();
+            d.model.push(e);
+        };
+        let outer = [((0.0, 0.0), (24.0, 0.0)), ((24.0, 0.0), (24.0, 30.0)), ((24.0, 30.0), (0.0, 30.0)), ((0.0, 30.0), (0.0, 0.0))];
+        let inner = [((0.5, 0.5), (23.5, 0.5)), ((23.5, 0.5), (23.5, 29.5)), ((23.5, 29.5), (0.5, 29.5)), ((0.5, 29.5), (0.5, 0.5))];
+        for (a, b) in outer.into_iter().chain(inner) {
+            push(&mut d, "A-WALL", line_ft(a, b));
+        }
+        for &(y0, y1) in pieces {
+            for x in [11.75, 12.25] {
+                push(&mut d, "A-WALL", line_ft((x, y0), (x, y1)));
+            }
+        }
+        for (layer, kind) in extra {
+            push(&mut d, layer, kind);
+        }
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 9.5, "ceiling_ft": 8, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
+        let mut notes = Vec::new();
+        let pl = plan_level(&d, &g, &level, 12.0, &mut notes);
+        (pl, notes)
+    }
+
+    /// The partition's line drawn dashed (6" dashes, 3" spaces) on both faces from `y0` to `y1`
+    /// (feet), on `layer`: a wall overhead.
+    fn dashed_faces(layer: &'static str, y0: f64, y1: f64) -> Vec<(&'static str, EntityKind)> {
+        let mut out = Vec::new();
+        for x in [11.75, 12.25] {
+            let mut y = y0;
+            while y + 0.5 <= y1 + 1e-9 {
+                out.push((layer, line_ft((x, y), (x, y + 0.5))));
+                y += 0.75;
+            }
+        }
+        out
+    }
+
+    /// What the planned level builds over the partition's line from `y0` to `y1` (feet): the
+    /// lowest and highest of the wall faces spanning it (inches), and their walls' tags.
+    fn built_over(pl: &PlanLevel, y0: f64, y1: f64) -> Option<(f64, f64, Vec<String>)> {
+        let mut out: Option<(f64, f64, Vec<String>)> = None;
+        for (part, m, _, tags, _) in pl.meshes() {
+            if part != Part::Wall {
+                continue;
+            }
+            for f in &m.faces {
+                let vs: Vec<Vec3> = f.v.iter().filter_map(|&i| m.vertices.get(i as usize).copied()).collect();
+                let (lo_y, hi_y) = vs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v.y), b.max(v.y)));
+                let on_line = vs.iter().all(|v| v.x >= 138.0 && v.x <= 150.0);
+                if on_line && lo_y <= y0 * 12.0 + 1.0 && hi_y >= y1 * 12.0 - 1.0 && lo_y >= y0 * 12.0 - 7.0 && hi_y <= y1 * 12.0 + 7.0 {
+                    let (lo, hi) = vs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v.z), b.max(v.z)));
+                    let o = out.get_or_insert((lo, hi, tags.clone()));
+                    o.0 = o.0.min(lo);
+                    o.1 = o.1.max(hi);
+                }
+            }
+        }
+        out
+    }
+
+    /// Q6823: a dashed pair of lines over a wide opening, noted as wall above, is a wall from the
+    /// opening's head up to the ceiling, the opening below left open. Before, the dashes were taken
+    /// out as overhead lines and nothing was built: the opening stood full height.
+    #[test]
+    fn a_dashed_outline_noted_wall_above_is_built_over_the_opening() {
+        // The partition stops 6' short of the far wall (y 23.5 to 29.5 open), the dashed outline
+        // over that opening on the wall layer (a print's pen), noted beside it.
+        let opening = (23.5, 29.5);
+        let mut extra = dashed_faces("A-WALL", opening.0, opening.1);
+        extra.push(("A-ANNO", text_ft((13.0, 26.5), "LINE OF WALL ABOVE")));
+        let (pl, notes) = plan_two_rooms(&[(0.5, 23.5)], extra);
+        let got = built_over(&pl, opening.0, opening.1);
+        let Some((lo, hi, tags)) = got else { panic!("a wall over the opening: {:?} {notes:#?}", wall_lines(&pl)) };
+        assert!((lo - pl.door_head).abs() < 0.5, "from the door head ({}), not the floor: {lo} {notes:#?}", pl.door_head);
+        assert!(hi > pl.door_head + 12.0, "up to the wall's top: {hi}");
+        assert!(tags.iter().any(|t| t == "status:inferred") && tags.iter().any(|t| t.starts_with("basis:")), "{tags:?}");
+        assert!(notes.iter().any(|n| n.contains("noted as wall or soffit above an opening built")), "{notes:#?}");
+        // Its thickness is the partition's it continues.
+        let above = pl.walls.iter().find(|w| w.basis.is_some_and(|b| b == above::DOOR_HEAD_WHY));
+        assert!(above.is_some_and(|w| (w.thickness - 6.0).abs() < 0.5), "{:?}", wall_lines(&pl));
+
+        // The note gives the head, over two lines (a soffit), the outline on an annotation layer:
+        // from that height (derived).
+        let mut extra = dashed_faces("A-ANNO", opening.0, opening.1);
+        extra.push(("A-ANNO", text_ft((13.0, 26.8), "SOFFIT ABOVE")));
+        extra.push(("A-ANNO", text_ft((13.0, 26.3), "AT 7'-6\" A.F.F.")));
+        let (pl, notes) = plan_two_rooms(&[(0.5, 23.5)], extra);
+        let got = built_over(&pl, opening.0, opening.1);
+        assert!(got.as_ref().is_some_and(|(lo, _, _)| (lo - 90.0).abs() < 0.5), "{got:?} {notes:#?}");
+        assert!(got.is_some_and(|(_, _, tags)| tags.iter().any(|t| t == "status:derived")));
+
+        // The note printed away in the room, its leader landing on the outline: still the outline's.
+        let mut extra = dashed_faces("A-ANNO", opening.0, opening.1);
+        extra.push(("A-ANNO", text_ft((16.0, 10.0), "WALL ABOVE")));
+        extra.push(("A-ANNO", line_ft((15.8, 9.85), (12.3, 26.5))));
+        let (pl, notes) = plan_two_rooms(&[(0.5, 23.5)], extra);
+        assert!(built_over(&pl, opening.0, opening.1).is_some(), "{notes:#?}");
+
+        // No note (an overhead line, a beam), or a note saying there is none: nothing built.
+        for note in [None, Some("NO WALL ABOVE")] {
+            let mut extra = dashed_faces("A-WALL", opening.0, opening.1);
+            extra.extend(note.map(|n| ("A-ANNO", text_ft((13.0, 26.5), n))));
+            let (pl, notes) = plan_two_rooms(&[(0.5, 23.5)], extra);
+            assert!(built_over(&pl, opening.0, opening.1).is_none(), "{note:?}: {notes:#?}");
+        }
+
+        // A note with no dashed outline by it: listed, not built.
+        let (pl, notes) = plan_two_rooms(&[(0.5, 23.5)], vec![("A-ANNO", text_ft((13.0, 26.5), "LINE OF WALL ABOVE"))]);
+        assert!(built_over(&pl, opening.0, opening.1).is_none());
+        assert!(notes.iter().any(|n| n.contains("with no dashed pair of lines")), "{notes:#?}");
+    }
+
+    /// Q6823: a gap between two pieces of the partition (a cased opening's header at the door head)
+    /// noted as wall above with its height: the header is the wall above, from that height. Not
+    /// built twice.
+    #[test]
+    fn a_noted_wall_above_a_cased_opening_sets_its_head() {
+        let gap = (12.0, 18.0);
+        let (pl, notes) = plan_two_rooms(&[(0.5, 12.0), (18.0, 29.5)], dashed_faces("A-WALL", gap.0, gap.1));
+        let got = built_over(&pl, gap.0, gap.1);
+        assert!(got.as_ref().is_some_and(|(lo, _, _)| (lo - pl.door_head).abs() < 0.5), "a cased opening: {got:?} {notes:#?}");
+        let mut extra = dashed_faces("A-WALL", gap.0, gap.1);
+        extra.push(("A-ANNO", text_ft((13.0, 15.0), "WALL ABOVE AT 7'-6\"")));
+        let (pl, notes) = plan_two_rooms(&[(0.5, 12.0), (18.0, 29.5)], extra);
+        let got = built_over(&pl, gap.0, gap.1);
+        assert!(got.as_ref().is_some_and(|(lo, _, _)| (lo - 90.0).abs() < 0.5), "{got:?} {notes:#?}");
+        assert!(!pl.walls.iter().any(|w| w.basis.is_some_and(|b| b == above::NOTED_HEAD_WHY)), "not built twice: {:?}", wall_lines(&pl));
+        assert!(notes.iter().any(|n| n.contains("with a header already")), "{notes:#?}");
     }
 }

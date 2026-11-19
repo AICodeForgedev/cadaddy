@@ -5750,6 +5750,37 @@
     "GUEST ROOM"
    ]
   },
+  "walls.wall_above_words": {
+   "source": "drafting convention: a note on a floor plan by a dashed outline over an opening saying a wall (or soffit, bulkhead) stops above it at a head height and runs on to the ceiling (`LINE OF WALL ABOVE`, `SOFFIT ABOVE`); the outline is built as a wall from the opening's head up (Q6823, wallgen/above.rs). Compared word for word, punctuation ignored, never after NO or NOT",
+   "words": [
+    "WALL ABOVE",
+    "WALL ABV",
+    "WALL OVER",
+    "SOFFIT ABOVE",
+    "SOFFIT ABV",
+    "SOFFIT OVER",
+    "BULKHEAD ABOVE",
+    "BULKHEAD ABV",
+    "FURR DOWN ABOVE",
+    "FURRDOWN ABOVE",
+    "PARTITION ABOVE"
+   ]
+  },
+  "walls.wall_above_height_words": {
+   "source": "drafting convention: the line under a wall-above note giving the height its wall stops at over the opening (`AT 7'-6\" A.F.F.`, `@ 8'-0\"`, `B.O. SOFFIT 7'-6\"`); a figure under the note without one of these (a room's ceiling height, a tag) is not the note's (Q6823, wallgen/above.rs). Compared word for word, punctuation ignored",
+   "words": [
+    "AT",
+    "AFF",
+    "A F F",
+    "ABOVE FINISH FLOOR",
+    "ABOVE FINISHED FLOOR",
+    "B O",
+    "BOTTOM",
+    "BOT",
+    "HEAD",
+    "HT"
+   ]
+  },
   "walls.room_side_words": {
    "source": "trade practice: the room names either side of an untagged wall that pick its type, per wall use (value: corridor, wet, acoustic) (moved from wall_reader.rs)",
    "groups": [

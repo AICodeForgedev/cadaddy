@@ -94,6 +94,14 @@ pub struct Rules {
     /// farther, it is left untyped and reported (Q6812).
     #[serde(default = "type_nearest_in")]
     pub type_nearest_in: f64,
+    /// A plan's note of a wall or soffit above an opening (`LINE OF WALL ABOVE`) is about the
+    /// dashed outline within this of it (feet), unless its leader lands on one (Q6823).
+    #[serde(default = "wall_above_note_reach_ft")]
+    pub wall_above_note_reach_ft: f64,
+}
+
+fn wall_above_note_reach_ft() -> f64 {
+    6.0
 }
 
 fn type_nearest_in() -> f64 {
@@ -141,6 +149,7 @@ impl Default for Rules {
             type_fit_in: type_fit_in(),
             wall_pen_share: wall_pen_share(),
             type_nearest_in: type_nearest_in(),
+            wall_above_note_reach_ft: wall_above_note_reach_ft(),
         }
     }
 }

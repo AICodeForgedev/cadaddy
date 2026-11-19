@@ -361,6 +361,61 @@ pub(crate) fn dash_flags(segs: &[Seg], k: f64) -> Vec<bool> {
     dash
 }
 
+/// The dashed lines among `segs` ([`dash_flags`]), each from its first dash's end to its last's:
+/// the dashes on one line joined while the space to the next is a dashed line's
+/// ([`DASH_GAP_MAX_IN`]). `k` is drawing units per inch. At most [`MAX_DASH_LINES`] lines.
+pub(crate) fn dashed_lines(segs: &[Seg], k: f64) -> Vec<(Vec2, Vec2)> {
+    use std::f64::consts::PI;
+    let flags = dash_flags(segs, k);
+    if !(k.is_finite() && k > 0.0 && flags.iter().any(|f| *f)) {
+        return Vec::new();
+    }
+    let (max_gap, line_tol) = (DASH_GAP_MAX_IN * k, 0.5 * k);
+    // The dashes by line, as [`dash_flags`] files them: (direction bucket, offset) → (along from,
+    // along to); the line's direction and offset kept to put the ends back.
+    let mut lines: std::collections::BTreeMap<(i64, i64), (Vec2, f64, Vec<(f64, f64)>)> = std::collections::BTreeMap::new();
+    for (sg, _) in segs.iter().zip(&flags).filter(|(_, f)| **f) {
+        let d = sg.b - sg.a;
+        let len = d.len();
+        if !(len > 1e-9 && len.is_finite()) {
+            continue;
+        }
+        let ang = d.y.atan2(d.x).rem_euclid(PI);
+        let bucket = ((ang.to_degrees() * 2.0).round() as i64).rem_euclid(360);
+        let u = Vec2::new((bucket as f64 / 2.0).to_radians().cos(), (bucket as f64 / 2.0).to_radians().sin());
+        let off = u.perp().dot(sg.a.mid(sg.b));
+        let key = (bucket, (off / line_tol).round() as i64);
+        if lines.len() >= MAX_DASH_LINES && !lines.contains_key(&key) {
+            continue;
+        }
+        let (s0, s1) = minmax(u.dot(sg.a), u.dot(sg.b));
+        lines.entry(key).or_insert_with(|| (u, off, Vec::new())).2.push((s0, s1));
+    }
+    let mut out = Vec::new();
+    for (u, off, mut run) in lines.into_values() {
+        run.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cur: Option<(f64, f64)> = None;
+        let at = |s: f64| u * s + u.perp() * off;
+        for (s0, s1) in run {
+            cur = match cur {
+                Some((c0, c1)) if s0 - c1 <= max_gap => Some((c0, c1.max(s1))),
+                Some((c0, c1)) => {
+                    out.push((at(c0), at(c1)));
+                    Some((s0, s1))
+                }
+                None => Some((s0, s1)),
+            };
+        }
+        if let Some((c0, c1)) = cur {
+            out.push((at(c0), at(c1)));
+        }
+        if out.len() >= MAX_DASH_LINES {
+            break;
+        }
+    }
+    out
+}
+
 /// A revision cloud's scallop turns at least this much along its pieces, degrees.
 const SCALLOP_TURN_MIN_DEG: f64 = 30.0;
 /// Cells of the grid lone pieces are looked up in, inches.
