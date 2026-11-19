@@ -72,6 +72,12 @@ fn changed(before: &Drawing, now: &Drawing) -> Option<Changed> {
         return None;
     }
     let mut ch = Changed::default();
+    // A piece whose host the command changed went with it (a lowered ceiling carries what is laid
+    // on it, Q6806): it was not laid by the command.
+    let changed_hosts: HashSet<Handle> = modified.iter().copied().collect();
+    let carried = |e: &cadaddy_doc::Entity| {
+        props::read(&e.common.xdata).get("host").and_then(|p| Handle::parse_hex(p.text().trim())).is_some_and(|h| changed_hosts.contains(&h))
+    };
     let note = |e: &cadaddy_doc::Entity, ch: &mut Changed| -> Option<String> {
         let part = super::super::wallgen::made_as(e)?;
         let level = level_key(&super::super::bspec::made_level(e).unwrap_or_default());
@@ -92,7 +98,7 @@ fn changed(before: &Drawing, now: &Drawing) -> Option<Changed> {
         .chain(erased.iter().map(|h| (h, before.model.get(*h), None)))
     {
         // A command that laid finishes itself left them as it means them.
-        if is.is_some_and(|e| is_trade_piece(e) && trade_of(e).as_deref() == Some("finishes")) {
+        if is.is_some_and(|e| is_trade_piece(e) && trade_of(e).as_deref() == Some("finishes") && !(was.is_some() && carried(e))) {
             return None;
         }
         if let (Some(a), Some(b)) = (was, is)
