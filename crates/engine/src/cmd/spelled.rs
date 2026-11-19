@@ -282,7 +282,7 @@ mod tests {
             read(&words[0], "DESIGNER") && read(&words[1], "REGISTERED") || read(&words[1], "DESIGNER") && read(&words[0], "REGISTERED"),
             "{words:?}"
         );
-        let first_s = word.find('S').map_or(0, |i| i);
+        let first_s = word.find('S').unwrap_or(0);
         let a = std::f64::consts::PI * 0.9 - (first_s as f64) * (std::f64::consts::PI * 1.8 / n as f64);
         assert!(s.word_at("S", Vec2::new(cx + r * a.cos(), cy + r * a.sin()), h).is_some());
         assert!(s.word_at("S", Vec2::new(100.0, 100.0), h).is_none());

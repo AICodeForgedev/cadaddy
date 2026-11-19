@@ -5197,9 +5197,8 @@ fn device_census(
             let mut lone: Vec<super::readers::ReadDevice> = Vec::new();
             // Mark-shaped lettering printed on the plan that no loaded legend lists: a fixture
             // schedule on a sheet not loaded may list it (the devices stage reads those then).
-            for t in sheet_texts
-                .iter()
-                .filter(|t| !legend.covers(t.at) && !off_views(&sheet, t.at) && type_mark_shaped(&t.value) && !luminaire(&t.value))
+            for t in
+                sheet_texts.iter().filter(|t| !legend.covers(t.at) && !off_views(&sheet, t.at) && type_mark_shaped(&t.value) && !luminaire(&t.value))
             {
                 let v = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
                 // A mark lettered like a circuit (`LA-1`, `EX-1`, `OC-32`) is still a mark when a
@@ -5520,7 +5519,54 @@ fn device_census(
         }
         c.placed.extend(extras);
     }
+    plumbing_plan_authority(&plumbing_sheets(job), &mut c);
     c
+}
+
+/// Whether `dv` is a plumbing fixture (or stack) by the kind its schedule row gave it.
+fn plumbing_kind(dv: &super::readers::ReadDevice) -> bool {
+    dv.kind == "plumbing fixture" || dv.kind == "plumbing stack"
+}
+
+/// A plumbing fixture is the plumbing trade's (Q6829): on a level whose plumbing plan shows
+/// fixtures of a type, another trade's plan's symbols of that type (the architectural plan's
+/// tubs and lavatories, drawn as its background) are the same fixtures, counted once, on the
+/// plumbing plan. Where no plumbing plan of the level shows that type, the other plan's
+/// fixtures are the set's and stay. How many were left out.
+fn plumbing_plan_authority(plumbing: &BTreeSet<String>, c: &mut DeviceCensus) -> usize {
+    let on_plumbing = |dv: &super::readers::ReadDevice| plumbing.contains(&sheet_key(&dv.sheet));
+    // Each (level, type) the plumbing plans show, and one of its fixtures (the one kept).
+    let mut shown: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    for dv in c.placed.iter().filter(|dv| plumbing_kind(dv) && on_plumbing(dv) && !dv.level.trim().is_empty()) {
+        shown
+            .entry((dv.level.trim().to_ascii_uppercase(), dv.tag.trim().to_ascii_uppercase()))
+            .or_insert_with(|| (dv.handle.clone(), dv.sheet.clone()));
+    }
+    if shown.is_empty() {
+        return 0;
+    }
+    let before = c.placed.len();
+    let mut keep = Vec::with_capacity(before);
+    for dv in std::mem::take(&mut c.placed) {
+        let key = (dv.level.trim().to_ascii_uppercase(), dv.tag.trim().to_ascii_uppercase());
+        let kept = if plumbing_kind(&dv) && !on_plumbing(&dv) { shown.get(&key) } else { None };
+        let Some((kept_handle, kept_sheet)) = kept else {
+            keep.push(dv);
+            continue;
+        };
+        if let Some(n) = c.by_type.get_mut(&dv.tag) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                c.by_type.remove(&dv.tag);
+            }
+        }
+        if let Ok(h) = u64::from_str_radix(&dv.handle, 16) {
+            let why = format!("the plumbing plan {kept_sheet} shows this level's {} fixtures: this plan's symbol is a copy of one of them", dv.tag);
+            c.fates.push((h, MarkFate::duplicate(&dv.kind, kept_handle, &why)));
+        }
+    }
+    c.placed = keep;
+    before.saturating_sub(c.placed.len())
 }
 
 /// The median height of `texts` (finite, positive), if any.
@@ -7685,13 +7731,20 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // MUST 1: No empty success — 0 devices found is a finding. On electrical plans no device
     // symbol at all is one too, and always asked.
     let e_plans = plan_sheets(job, "E");
-    let no_symbols = sym_count == 0 && census.unlisted.is_empty() && !e_plans.is_empty();
-    if total_items == 0 || no_symbols {
-        let msg = if reader_errors.is_empty() {
+    // The question is about devices: plumbing fixtures read off a plan (its schedule's tubs and
+    // lavatories) are the plumbing trade's, and say nothing of the electrical devices (Q6829).
+    let fixtures = census.placed.iter().filter(|dv| plumbing_kind(dv)).count().min(sym_count);
+    let (device_syms, device_items) = (sym_count - fixtures, total_items.saturating_sub(fixtures));
+    let no_symbols = device_syms == 0 && census.unlisted.is_empty() && !e_plans.is_empty();
+    if device_items == 0 || no_symbols {
+        let mut msg = if reader_errors.is_empty() {
             "Devices stage found 0 devices on all sheets".to_string()
         } else {
             format!("Devices stage found 0 devices; reader errors: {}", reader_errors.join("; "))
         };
+        if fixtures > 0 {
+            msg.push_str(&format!(" ({fixtures} plumbing fixtures read, no other device)"));
+        }
         job.add_finding(
             StageName::Devices,
             &msg,
@@ -45459,6 +45512,50 @@ mod tests {
     /// plan keeps its three switches, the mechanical plan its two diffusers, and a switch mark on
     /// the mechanical plan its own legend doesn't list is no switch. On a sheet whose title block
     /// was found, a mark in the title block is none either.
+    /// Q6829: a level's plumbing plan speaks for its plumbing fixtures. The architectural plan's
+    /// tubs on a level whose plumbing plan shows tubs are copies of those, left out as duplicates
+    /// of a plumbing plan's fixture; its lavatories on that level stay where the plumbing plan
+    /// shows none, and so do its tubs on a level with no plumbing plan; devices of other kinds
+    /// are never touched.
+    #[test]
+    fn a_plumbing_plan_speaks_for_its_levels_fixtures() {
+        let dv = |sheet: &str, level: &str, tag: &str, kind: &str, handle: &str| super::super::readers::ReadDevice {
+            tag: tag.into(),
+            sheet: sheet.into(),
+            level: level.into(),
+            kind: kind.into(),
+            handle: handle.into(),
+            ..Default::default()
+        };
+        let fx = "plumbing fixture";
+        let placed = vec![
+            dv("P-91", "Level 1", "TUB", fx, "a1"),
+            dv("P-91", "Level 1", "TUB", fx, "a2"),
+            dv("A-91", "Level 1", "TUB", fx, "b1"),
+            dv("A-91", "Level 1", "TUB", fx, "b2"),
+            dv("A-91", "Level 1", "LAV", fx, "b3"),
+            dv("A-92", "Level 2", "TUB", fx, "c1"),
+            dv("A-91", "Level 1", "TUB", "receptacle", "b4"),
+        ];
+        let mut c = DeviceCensus { placed, ..DeviceCensus::default() };
+        for d in &c.placed {
+            *c.by_type.entry(d.tag.clone()).or_default() += 1;
+        }
+        let plumbing: BTreeSet<String> = ["P-91".to_string()].into();
+        let left_out = plumbing_plan_authority(&plumbing, &mut c);
+        let kept: Vec<&str> = c.placed.iter().map(|d| d.handle.as_str()).collect();
+        assert_eq!(left_out, 2, "{kept:?}");
+        assert_eq!(kept, ["a1", "a2", "b3", "c1", "b4"]);
+        assert_eq!(c.by_type.get("TUB"), Some(&4), "{:?}", c.by_type);
+        assert_eq!(c.by_type.get("LAV"), Some(&1), "{:?}", c.by_type);
+        let dup: Vec<(u64, &str, &str)> = c.fates.iter().map(|(h, f)| (*h, f.status.as_str(), f.same_as.as_str())).collect();
+        assert_eq!(dup, [(0xb1, super::super::inventory::DUPLICATE, "a1"), (0xb2, super::super::inventory::DUPLICATE, "a1")]);
+        // No plumbing plan: nothing is left out.
+        let mut c2 = DeviceCensus { placed: vec![dv("A-91", "Level 1", "TUB", fx, "b1")], ..DeviceCensus::default() };
+        assert_eq!(plumbing_plan_authority(&BTreeSet::new(), &mut c2), 0);
+        assert_eq!(c2.placed.len(), 1);
+    }
+
     #[test]
     fn a_seals_letters_and_title_block_marks_are_no_switches() {
         let mut s = crate::Session::new();
