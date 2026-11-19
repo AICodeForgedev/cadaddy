@@ -37179,6 +37179,70 @@ fn arch_placer(
     let bases: Vec<(String, [f64; 2])> =
         sp.levels.iter().filter_map(|l| Some((level_key(&l.name), l.base.filter(|b| b.iter().all(|v| v.is_finite()))?))).collect();
     let plan_lines_v = plan_lines.clone();
+    let level_views = std::sync::Arc::new(level_views);
+    // A level's view (one of `level_views`) laid on its level's plan by its whole linework; once
+    // per view.
+    let level_view_fit = {
+        let level_views = level_views.clone();
+        std::sync::Arc::new(move |i: usize, level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
+            if let Some(f) = view_fits.lock().ok()?.get(&i) {
+                return *f;
+            }
+            let (key, rect, pts) = level_views.get(i)?;
+            let tgt = plan_lines_v.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
+            // Sheets are imported at their printed scales: a level's view lies on its plan one to
+            // one (another scale is another drawing that happens to share lines with it).
+            let fit = super::grids::linework_fit_within(pts, tgt, k_in, 0.97, 1.03).or_else(|| {
+                // An enlarged view of a part of the floor (a few guest rooms) lies on its part.
+                part_of_plan(pts, tgt).then(|| super::grids::linework_fit_part(pts, tgt, k_in, 0.97, 1.03)).flatten()
+            });
+            if fit.is_none() {
+                progress_line(&format!(
+                    "  level view {:?} onto level {level}: no fit ({} view points, {} plan points)",
+                    rect.map(f64::round),
+                    pts.len(),
+                    tgt.len()
+                ));
+            }
+            if let Some((sc, t, score, margin)) = fit {
+                progress_line(&format!(
+                    "  level view {:?} onto level {level}: scale {sc:.3}, offset {:?}, {:.0}% on the plan, {:.0} points over the next best",
+                    rect.map(f64::round),
+                    [t.x.round(), t.y.round()],
+                    score * 100.0,
+                    margin * 100.0
+                ));
+            }
+            // A fit a few percent off one to one is its sampling's error (lengths would shrink with
+            // it): one to one. Where, by the fit weighed at one to one (Q6606: scales a percent
+            // apart tie, so which won was noise; restoring a window's lines on the plan swapped a
+            // two-level sheet's 0.999 and 0.989 and moved both views); else about the view's
+            // middle.
+            let mid = pts.iter().fold(cadaddy_geom::Vec2::new(0.0, 0.0), |a, q| a + *q) * (1.0 / pts.len().max(1) as f64);
+            let got = fit.filter(|f| f.2 >= LEVEL_VIEW_F1 && f.3 >= 0.03).map(|(s, t, score, _)| {
+                let (s, t) = if (s - 1.0).abs() < 0.03 {
+                    match super::grids::at_printed_scale(pts, tgt, k_in, 1.0, s, t, score) {
+                        Some(e) => {
+                            progress_line(&format!(
+                                "  level view {:?} onto level {level}: weighed at one to one, offset [{:.0}, {:.0}], {:.0}% on the plan",
+                                rect.map(f64::round),
+                                e.offset.x,
+                                e.offset.y,
+                                e.score * 100.0
+                            ));
+                            (1.0, e.offset)
+                        }
+                        None => (1.0, t + mid * (s - 1.0)),
+                    }
+                } else {
+                    (s, t)
+                };
+                cadaddy_mepfix::tagid::Sim::scale_offset(s, [t.x, t.y])
+            });
+            view_fits.lock().ok()?.insert(i, got);
+            got
+        })
+    };
     let fits: std::sync::Mutex<std::collections::HashMap<(i64, i64, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
     let sheet_fits: std::sync::Mutex<std::collections::HashMap<(usize, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
     let sheet_names: Vec<String> = super::identity::sheets_of(Some(sp)).into_iter().map(|b| b.number).collect();
@@ -37192,6 +37256,18 @@ fn arch_placer(
             super::sheetreg::scale_ratio(plan_sheet(key).and_then(|j| plan_upf.get(j).copied().flatten()), plan_upf.get(i).copied().flatten(), upf)
         }
     };
+    // Architecture is the rule, the building's shell first: a placed point lands inside its
+    // level's shell (within reach of its walls: a wall pack, a condenser by the wall), else
+    // (a level with no shell: the roof) on its level's plan.
+    let shells: Vec<(String, Vec<[cadaddy_geom::Vec2; 2]>)> = shells.iter().map(|(l, r)| (level_key(l), r.clone())).collect();
+    let reach = SHELL_REACH_FT * upf;
+    let lands_at = std::sync::Arc::new(move |key: &str, q: [f64; 2]| -> bool {
+        if let Some((_, rects)) = shells.iter().find(|(k, _)| k == key) {
+            return rects.iter().any(|[a, b]| q[0] >= a.x - reach && q[0] <= b.x + reach && q[1] >= a.y - reach && q[1] <= b.y + reach);
+        }
+        // A level the building has but no plan of (named by its devices only): nothing to land on.
+        regions.iter().filter(|(k, _)| k == key).any(|(_, r)| inside(r, q)) || (regions.iter().all(|(k, _)| k != key) && !planless.contains(key))
+    });
     // For each view's own fit (Q6640): the levels' plan linework, plan sheets and the sheets'
     // printed scales, as the whole sheet's fit has them.
     let (target_v, plan_sheet_v, plan_upf_v, parts_v) = (target.clone(), plan_sheet.clone(), plan_upf.clone(), parts.clone());
@@ -37276,44 +37352,94 @@ fn arch_placer(
     // own places, when the two lie on each other by their frames: one consultant's sheets draw
     // the same background in the same spot on the page, and a dense plan can leave one of them
     // too close to call.
+    // A sheet whose own linework fit lands off the building (Q6801: a lighting plan laid a room's
+    // depth off its floor, every device outside the shell) while a sibling's placement lands it:
+    // the sibling's. A sibling is placed by its own linework or by its level view's (one
+    // consultant's power plan placed by its view, its lighting plan by nothing else).
     let sheet_levels: Vec<String> = super::identity::sheets_of(Some(sp)).into_iter().map(|b| level_key(&b.level)).collect();
+    let sheet_boxes: Vec<[f64; 4]> = sheet_rects.iter().map(|(_, r)| *r).collect();
     let chained: std::sync::Mutex<std::collections::HashMap<(usize, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
-    let (lines_c, log_c, names_c) = (lines.clone(), log_p.clone(), sheet_names.clone());
+    let (lines_c, log_c, names_c, lands_c, level_views_c, level_view_fit_c) =
+        (lines.clone(), log_p.clone(), sheet_names.clone(), lands_at.clone(), level_views.clone(), level_view_fit.clone());
     let fit_of = move |i: usize, level: &str, key: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
-        if let Some(m) = own_fit(i, level, key) {
-            return Some(m);
-        }
         let id = (i, key.to_string());
         if let Some(f) = chained.lock().ok()?.get(&id) {
             return *f;
         }
+        let own = own_fit(i, level, key);
         // Another part of the site is left out however alike its sheet is drawn (a unit of the
         // same type draws the same background in the same spot).
         let other = |a: usize, b: usize| matches!((parts_c.get(a), parts_c.get(b)), (Some(x), Some(y)) if a != b && super::sheetreg::other_parts(x, y).is_some());
-        if plan_of(key).is_some_and(|p| other(i, p)) {
+        if own.is_none() && plan_of(key).is_some_and(|p| other(i, p)) {
             return None;
         }
-        let best = (0..names_c.len())
-            .filter(|j| *j != i && !other(i, *j) && sheet_levels.get(*j).is_some_and(|l| l == key))
-            .take(MAX_SIBLING_SHEETS)
-            .filter_map(|j| Some((j, lines_c.through_sibling(i, j, &own_fit(j, level, key)?)?)))
-            .max_by(|a, b| a.1.1.min(a.1.2).total_cmp(&b.1.1.min(b.1.2)));
-        let name = |k: usize| names_c.get(k).cloned().unwrap_or_default();
-        if let Some((j, (m, on, under))) = &best {
-            progress_line(&format!(
-                "  placer: {} on {level} through {}: {:.0}% of its linework on that sheet's, {:.0}% of that sheet's on its: used",
-                name(i),
-                name(*j),
-                on * 100.0,
-                under * 100.0
-            ));
-            log_sheet(
-                &log_c,
-                json!({"sheet": name(i), "level": level, "method": "sibling", "onto": name(*j), "transform": {"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty},
-                    "linework_on_sheet": on, "sheet_on_linework": under, "used": true}),
-            );
+        // How much of a sheet's linework a placement puts on the building.
+        let land = |k: usize, m: &cadaddy_mepfix::tagid::Sim| lines_c.land_share(k, m, &|q| lands_c(key, q));
+        let own_land = own.as_ref().and_then(|m| land(i, m));
+        // Every placement of each sibling, through it.
+        // (Looked for only when the sheet's own fit could give way: one that lands most of its
+        // lines stays, and its siblings are not fitted for it.)
+        let mut through: Vec<(usize, cadaddy_mepfix::tagid::Sim, f64, f64, f64)> = Vec::new();
+        let look = own.is_none() || sibling_lands_better(own_land, 1.0);
+        for j in
+            (0..names_c.len()).filter(|j| look && *j != i && !other(i, *j) && sheet_levels.get(*j).is_some_and(|l| l == key)).take(MAX_SIBLING_SHEETS)
+        {
+            let views = sheet_boxes.get(j).map_or_else(Vec::new, |b| {
+                (0..level_views_c.len())
+                    .filter(|v| level_views_c.get(*v).is_some_and(|(k, r, _)| k == key && inside(b, mid(r))))
+                    .take(MAX_SIBLING_VIEWS)
+                    .collect::<Vec<_>>()
+            });
+            let placements = own_fit(j, level, key).into_iter().chain(views.into_iter().filter_map(|v| level_view_fit_c(v, level)));
+            for mj in placements {
+                if let Some((m, on, under)) = lines_c.through_sibling(i, j, &mj) {
+                    let l = land(i, &m).unwrap_or(0.0);
+                    through.push((j, m, on, under, l));
+                }
+            }
         }
-        let got = best.map(|(_, (m, _, _))| m);
+        // The sibling placement that lands the sheet best, of those near it the one drawn most alike.
+        let most = through.iter().map(|t| t.4).fold(0.0_f64, f64::max);
+        let best = through.into_iter().filter(|t| t.4 >= most - SIBLING_LAND_TIE).max_by(|a, b| a.2.min(a.3).total_cmp(&b.2.min(b.3)));
+        let name = |k: usize| names_c.get(k).cloned().unwrap_or_default();
+        let got = match (own, best) {
+            (Some(m), Some((j, s, on, under, l))) if sibling_lands_better(own_land, l) => {
+                let own_pct = own_land.unwrap_or(0.0) * 100.0;
+                progress_line(&format!(
+                    "  placer: {} on {level} through {}: {:.0}% of its linework on that sheet's, {:.0}% of that sheet's on its, {:.0}% of its linework on the building (its own linework fit {own_pct:.0}%): used",
+                    name(i),
+                    name(j),
+                    on * 100.0,
+                    under * 100.0,
+                    l * 100.0
+                ));
+                log_sheet(
+                    &log_c,
+                    json!({"sheet": name(i), "level": level, "method": "sibling", "onto": name(j), "transform": {"a": s.a, "b": s.b, "tx": s.tx, "ty": s.ty},
+                        "linework_on_sheet": on, "sheet_on_linework": under, "on_building": l, "used": true,
+                        "own_fit": {"transform": {"a": m.a, "b": m.b, "tx": m.tx, "ty": m.ty}, "on_building": own_land, "used": false,
+                            "why_not": "its own linework fit lands its lines off the building, where a sibling sheet drawing the same background lands them"}}),
+                );
+                Some(s)
+            }
+            (Some(m), _) => Some(m),
+            (None, Some((j, s, on, under, l))) => {
+                progress_line(&format!(
+                    "  placer: {} on {level} through {}: {:.0}% of its linework on that sheet's, {:.0}% of that sheet's on its: used",
+                    name(i),
+                    name(j),
+                    on * 100.0,
+                    under * 100.0
+                ));
+                log_sheet(
+                    &log_c,
+                    json!({"sheet": name(i), "level": level, "method": "sibling", "onto": name(j), "transform": {"a": s.a, "b": s.b, "tx": s.tx, "ty": s.ty},
+                        "linework_on_sheet": on, "sheet_on_linework": under, "on_building": l, "used": true}),
+                );
+                Some(s)
+            }
+            (None, None) => None,
+        };
         chained.lock().ok()?.insert(id, got);
         got
     };
@@ -37560,62 +37686,7 @@ fn arch_placer(
                 // level's plan.
                 let key = level_key(level);
                 let i = level_views.iter().position(|(k, r, _)| *k == key && inside(r, p))?;
-                if let Some(f) = view_fits.lock().ok()?.get(&i) {
-                    return f.filter(|m| lands(m));
-                }
-                let tgt = plan_lines_v.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
-                // Sheets are imported at their printed scales: a level's view lies on its plan one to
-                // one (another scale is another drawing that happens to share lines with it).
-                let fit = super::grids::linework_fit_within(&level_views[i].2, tgt, k_in, 0.97, 1.03).or_else(|| {
-                    // An enlarged view of a part of the floor (a few guest rooms) lies on its part.
-                    part_of_plan(&level_views[i].2, tgt).then(|| super::grids::linework_fit_part(&level_views[i].2, tgt, k_in, 0.97, 1.03)).flatten()
-                });
-                if fit.is_none() {
-                    progress_line(&format!(
-                        "  level view {:?} onto level {level}: no fit ({} view points, {} plan points)",
-                        level_views[i].1.map(f64::round),
-                        level_views[i].2.len(),
-                        tgt.len()
-                    ));
-                }
-                if let Some((sc, t, score, margin)) = fit {
-                    progress_line(&format!(
-                        "  level view {:?} onto level {level}: scale {sc:.3}, offset {:?}, {:.0}% on the plan, {:.0} points over the next best",
-                        level_views[i].1.map(f64::round),
-                        [t.x.round(), t.y.round()],
-                        score * 100.0,
-                        margin * 100.0
-                    ));
-                }
-                // A fit a few percent off one to one is its sampling's error (lengths would shrink with
-                // it): one to one. Where, by the fit weighed at one to one (Q6606: scales a percent
-                // apart tie, so which won was noise; restoring a window's lines on the plan swapped a
-                // two-level sheet's 0.999 and 0.989 and moved both views); else about the view's
-                // middle.
-                let pts = &level_views[i].2;
-                let mid = pts.iter().fold(cadaddy_geom::Vec2::new(0.0, 0.0), |a, q| a + *q) * (1.0 / pts.len().max(1) as f64);
-                let got = fit.filter(|f| f.2 >= LEVEL_VIEW_F1 && f.3 >= 0.03).map(|(s, t, score, _)| {
-                    let (s, t) = if (s - 1.0).abs() < 0.03 {
-                        match super::grids::at_printed_scale(pts, tgt, k_in, 1.0, s, t, score) {
-                            Some(e) => {
-                                progress_line(&format!(
-                                    "  level view {:?} onto level {level}: weighed at one to one, offset [{:.0}, {:.0}], {:.0}% on the plan",
-                                    level_views[i].1.map(f64::round),
-                                    e.offset.x,
-                                    e.offset.y,
-                                    e.score * 100.0
-                                ));
-                                (1.0, e.offset)
-                            }
-                            None => (1.0, t + mid * (s - 1.0)),
-                        }
-                    } else {
-                        (s, t)
-                    };
-                    cadaddy_mepfix::tagid::Sim::scale_offset(s, [t.x, t.y])
-                });
-                view_fits.lock().ok()?.insert(i, got);
-                got.filter(|m| lands(m))
+                level_view_fit(i, level).filter(|m| lands(m))
             })
             // Another plan view of the floor beside the plan on its own sheet (Q6641).
             .or_else(|| beside_fit(p, level).filter(|m| lands(m)))
@@ -37626,24 +37697,12 @@ fn arch_placer(
                 fit_of(i, level, &level_key(level)).filter(|m| lands(m))
             })
     };
-    // Architecture is the rule, the building's shell first: a placed point lands inside its
-    // level's shell (within reach of its walls: a wall pack, a condenser by the wall), else
-    // (a level with no shell: the roof) on its level's plan.
-    let shells: Vec<(String, Vec<[cadaddy_geom::Vec2; 2]>)> = shells.iter().map(|(l, r)| (level_key(l), r.clone())).collect();
-    let reach = SHELL_REACH_FT * upf;
-    // Each way of placing it is tried in turn until one lands there (a tag fit that puts a
-    // second level's view of the sheet off the building leaves it to the view's own fit).
+    // Each way of placing it is tried in turn until one lands on the building ([`lands_at`]; a
+    // tag fit that puts a second level's view of the sheet off the building leaves it to the
+    // view's own fit).
     let placed = move |p: [f64; 2], level: &str| {
         let key = level_key(level);
-        let lands = |m: &cadaddy_mepfix::tagid::Sim| {
-            let q = m.apply(p);
-            if let Some((_, rects)) = shells.iter().find(|(k, _)| *k == key) {
-                return rects.iter().any(|[a, b]| q[0] >= a.x - reach && q[0] <= b.x + reach && q[1] >= a.y - reach && q[1] <= b.y + reach);
-            }
-            // A level the building has but no plan of (named by its devices only): nothing to land on.
-            regions.iter().filter(|(k, _)| *k == key).any(|(_, r)| inside(r, q))
-                || (regions.iter().all(|(k, _)| *k != key) && !planless.contains(&key))
-        };
+        let lands = |m: &cadaddy_mepfix::tagid::Sim| lands_at(&key, m.apply(p));
         place(p, level, &lands)
             .or_else(|| {
                 // An enlarged view the sheet map registered on its overall plan (by the box drawn
@@ -37924,6 +37983,25 @@ const MAX_PLACER_MEMO: usize = 500_000;
 const MAX_SHEETS_REPORTED: usize = 200;
 /// Other sheets of a level weighed for placing a sheet its own linework can't.
 const MAX_SIBLING_SHEETS: usize = 24;
+
+/// A sibling sheet's level views tried as its placement at most.
+const MAX_SIBLING_VIEWS: usize = 8;
+
+/// Sibling placements landing this share of a sheet's linework below the best's are weighed
+/// alike (Q6801): the one drawn most like the sheet of them.
+const SIBLING_LAND_TIE: f64 = 0.1;
+
+/// A sheet's own linework fit gives way to a sibling's placement (Q6801) landing at least twice
+/// its share of the sheet's linework on the building, and this much more of it.
+const SIBLING_LAND_GAIN: f64 = 0.2;
+
+/// Whether a sibling sheet's placement landing `sibling` of a sheet's linework on the building
+/// beats the sheet's own linework fit landing `own` of it (`None`: too little linework to tell,
+/// so the sheet's own fit stays). Q6801: a lighting plan whose own fit laid it a room's depth
+/// off its floor, beside a power plan drawing the same background that its view placed.
+fn sibling_lands_better(own: Option<f64>, sibling: f64) -> bool {
+    own.is_some_and(|o| sibling >= 2.0 * o && sibling - o >= SIBLING_LAND_GAIN)
+}
 
 /// Fewest tags a sheet's fit by its tags is taken on.
 const TAG_FIT_MIN: usize = 4;
@@ -50065,6 +50143,129 @@ mod tests {
         let p = [4500.0, 400.0];
         let m = place(p, "Roof").map(|m| m.apply(p)).unwrap_or_else(|| panic!("M-401 not placed: {:#?}", log.lock().map(|l| l.clone())));
         assert!((m[0] - 500.0).abs() < 15.0 && (m[1] - 400.0).abs() < 15.0, "{m:?}");
+    }
+
+    /// Q6801: one consultant's lighting and power plans draw the floor's background in the same
+    /// spot of their pages. The level's plan sheet draws the floor twice (its plan, and the same
+    /// walls again above it, off the building: a key plan at the plan's scale), each with lines
+    /// of its own beside it. The power plan's own lines beside the floor match the plan's, so its
+    /// linework fit lands; the lighting plan's match those beside the copy, so its own fit is
+    /// decisive and lands every device off the building. The lighting plan takes the power
+    /// plan's placement instead; the power plan keeps its own.
+    #[test]
+    fn a_sheet_whose_own_fit_lands_off_the_building_takes_its_same_background_siblings_placement() {
+        let mut s = crate::Session::new();
+        let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+        let mut line = |a: [f64; 2], b: [f64; 2]| {
+            d.add(
+                &Space::Model,
+                Common { layer: "PDF".into(), ..Common::default() },
+                EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }),
+            )
+            .ok();
+        };
+        // The floor's walls: outline, partitions at uneven spacing and short stubs by a fixed
+        // sequence (it fits itself in one place only).
+        let mut walls: Vec<([f64; 2], [f64; 2])> = vec![
+            ([100.0, 150.0], [1300.0, 150.0]),
+            ([1300.0, 150.0], [1300.0, 750.0]),
+            ([1300.0, 750.0], [100.0, 750.0]),
+            ([100.0, 750.0], [100.0, 150.0]),
+        ];
+        walls.extend([270.0, 410.0, 620.0, 740.0, 950.0, 1100.0, 1210.0].map(|x| ([x, 150.0], [x, 750.0])));
+        walls.extend([300.0, 420.0, 610.0].map(|y| ([100.0, y], [1300.0, y])));
+        let mut r: u64 = 7;
+        let mut next = |n: f64| {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((r >> 33) as f64 / f64::from(1u32 << 31)) * n
+        };
+        for _ in 0..40 {
+            let (x, y, l) = (100.0 + next(1200.0), 150.0 + next(600.0), 40.0 + next(80.0));
+            walls.push(if next(1.0) < 0.5 { ([x, y], [x + l, y]) } else { ([x, y], [x, y + l]) });
+        }
+        // Beside the floor: level lines (a canopy's edges); beside its copy, upright ones.
+        let beside: Vec<([f64; 2], [f64; 2])> = [200.0, 340.0, 470.0, 690.0].iter().map(|y| ([1500.0, *y], [2000.0, *y])).collect();
+        let beside_copy: Vec<([f64; 2], [f64; 2])> = [1540.0, 1690.0, 1810.0, 1960.0].iter().map(|x| ([*x, 1050.0], [*x, 1550.0])).collect();
+        let up = 900.0;
+        let moved = |segs: &[([f64; 2], [f64; 2])], dx: f64, dy: f64| -> Vec<([f64; 2], [f64; 2])> {
+            segs.iter().map(|(a, b)| ([a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy])).collect()
+        };
+        // (sheet's left edge, its lines). The trade sheets draw the floor 150 right and 100 up of
+        // where the plan sheet does (another page layout: their frame puts nothing on the plan).
+        let (sx, sy) = (150.0, 100.0);
+        let mut plan = walls.clone();
+        plan.extend(moved(&walls, 0.0, up));
+        plan.extend(beside.iter().copied());
+        plan.extend(beside_copy.iter().copied());
+        let mut power = moved(&walls, sx, sy);
+        power.extend(moved(&beside, sx, sy));
+        let mut lighting = moved(&walls, sx, sy);
+        lighting.extend(moved(&beside_copy, sx, sy - up));
+        let sheets: [(f64, Vec<([f64; 2], [f64; 2])>); 5] =
+            [(0.0, plan), (4000.0, power), (8000.0, lighting), (12000.0, Vec::new()), (16000.0, Vec::new())];
+        for (x0, own) in &sheets {
+            // The title block: a border, the title strip and its boxes.
+            for (a, b) in [
+                ([20.0, 20.0], [2980.0, 20.0]),
+                ([2980.0, 20.0], [2980.0, 1980.0]),
+                ([2980.0, 1980.0], [20.0, 1980.0]),
+                ([20.0, 1980.0], [20.0, 20.0]),
+                ([2700.0, 20.0], [2700.0, 1980.0]),
+                ([2700.0, 600.0], [2980.0, 600.0]),
+                ([2700.0, 1300.0], [2980.0, 1300.0]),
+            ] {
+                line([x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+            }
+            for (a, b) in own {
+                line([x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+            }
+        }
+        let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "units_per_foot": 12.0,
+            "levels": [{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [60, 100, 2300, 1700]}],
+            "sheets": [
+                {"number": "A-101", "discipline": "A", "level": "Level 1", "rect": [0, 0, 3000, 2000]},
+                {"number": "E-111", "discipline": "E", "level": "Level 1", "rect": [4000, 0, 7000, 2000]},
+                {"number": "E-121", "discipline": "E", "level": "Level 1", "rect": [8000, 0, 11000, 2000]},
+                {"number": "P-101", "discipline": "P", "level": "Level 1", "rect": [12000, 0, 15000, 2000]},
+                {"number": "M-101", "discipline": "M", "level": "Level 1", "rect": [16000, 0, 19000, 2000]}
+            ]
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let shells = vec![("Level 1".to_string(), vec![[cadaddy_geom::Vec2::new(100.0, 150.0), cadaddy_geom::Vec2::new(1300.0, 750.0)]])];
+        let (place, log) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &shells, Vec::new(), &[], "A", &SheetViews::default(), Default::default());
+        let l = || log.lock().map(|l| l.clone()).unwrap_or_default();
+        // A luminaire drawn at the floor's (700, 450) on each trade sheet.
+        let on = |x0: f64| [x0 + 700.0 + sx, 450.0 + sy];
+        let at = |p: [f64; 2]| place(p, "Level 1").map(|m| m.apply(p));
+        let power_at = at(on(4000.0)).unwrap_or_else(|| panic!("E-111 not placed: {:#?}", l()));
+        assert!((power_at[0] - 700.0).abs() < 15.0 && (power_at[1] - 450.0).abs() < 15.0, "{power_at:?}");
+        // The lighting plan's own fit is decisive, and lands on the copy above the floor.
+        let own = l().into_iter().find(|v| v["sheet"] == "E-121" && v["method"] == "linework").unwrap_or(Value::Null);
+        let lighting_at = at(on(8000.0)).unwrap_or_else(|| panic!("E-121 not placed (its own fit {own:#?}): {:#?}", l()));
+        assert!((lighting_at[0] - 700.0).abs() < 15.0 && (lighting_at[1] - 450.0).abs() < 15.0, "{lighting_at:?}: {:#?}", l());
+        let own = l().into_iter().find(|v| v["sheet"] == "E-121" && v["method"] == "linework").unwrap_or(Value::Null);
+        assert!(own["transform"]["ty"].as_f64().is_some_and(|ty| (ty - (up - sy)).abs() < 15.0), "its own fit is the copy's: {own:#?}");
+        let sibling = l().into_iter().find(|v| v["sheet"] == "E-121" && v["method"] == "sibling").unwrap_or(Value::Null);
+        assert_eq!(sibling["onto"], json!("E-111"), "{:#?}", l());
+        assert_eq!(sibling["own_fit"]["used"], json!(false), "{sibling:#?}");
+        assert!(sibling["on_building"].as_f64() > sibling["own_fit"]["on_building"].as_f64(), "{sibling:#?}");
+        // The power plan keeps its own fit: no sibling placement for it.
+        assert!(!l().iter().any(|v| v["sheet"] == "E-111" && v["method"] == "sibling"), "{:#?}", l());
+    }
+
+    #[test]
+    fn a_sibling_beats_an_own_fit_only_landing_twice_as_much_and_clearly_more() {
+        assert!(sibling_lands_better(Some(0.35), 0.94));
+        assert!(sibling_lands_better(Some(0.0), 0.3));
+        // Near each other: the sheet's own fit stays.
+        assert!(!sibling_lands_better(Some(0.5), 0.65));
+        assert!(!sibling_lands_better(Some(0.1), 0.19));
+        // Twice as much, but a few points only.
+        assert!(!sibling_lands_better(Some(0.05), 0.15));
+        // Too little linework to tell.
+        assert!(!sibling_lands_better(None, 1.0));
     }
 
     #[test]

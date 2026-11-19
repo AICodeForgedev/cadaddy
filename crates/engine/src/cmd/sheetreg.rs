@@ -36,6 +36,8 @@ const TEMPLATE_SHARE: f64 = 0.7;
 const MAX_SHEET_POINTS: usize = 200_000;
 /// Fewest points (after the template is left out) on each side for a judgement or a fit.
 pub(crate) const MIN_POINTS: usize = 200;
+/// Points of a sheet's whole drawing kept for where a placement lands it (Q6801).
+const MAX_LAND_POINTS: usize = 4_000;
 /// A frame placement holds when this share of each side's linework lies on the other's: the
 /// sheet's lines on the plan's, and the plan's lines (under the sheet) on the sheet's. One way
 /// alone is no test: a dense electrical plan covers half of any plan by chance (a plan of another
@@ -97,6 +99,10 @@ pub(crate) struct SheetLines {
     pts: Vec<Vec<Vec2>>,
     /// Whether the sheet's template was known (else its points are all its lines).
     stripped: Vec<bool>,
+    /// Each sheet's whole drawing, its template too, a sample of at most [`MAX_LAND_POINTS`]
+    /// (for where a placement lands it, Q6801: a sheet whose plan is drawn where the other
+    /// sheets of its size draw theirs loses the plan from its own linework).
+    whole: Vec<Vec<Vec2>>,
     k_in: f64,
 }
 
@@ -152,6 +158,13 @@ impl SheetLines {
             })
             .collect();
         drop(on);
+        let whole: Vec<Vec<Vec2>> = pts
+            .iter()
+            .map(|all| {
+                let stride = all.len().div_ceil(MAX_LAND_POINTS).max(1);
+                all.iter().copied().step_by(stride).collect()
+            })
+            .collect();
         // The sheets of each size, and the spots of the page most of them draw.
         let cell = step;
         let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -185,7 +198,7 @@ impl SheetLines {
                 stripped[i] = true;
             }
         }
-        SheetLines { rects: rects.to_vec(), pts, stripped, k_in }
+        SheetLines { rects: rects.to_vec(), pts, stripped, whole, k_in }
     }
 
     /// Sheet `i`'s linework inside `region` (all of it with none).
@@ -232,6 +245,19 @@ impl SheetLines {
         let under: Vec<Vec2> = tgt.iter().copied().filter(|p| b.contains(*p)).collect();
         let on_sheet = if under.len() < MIN_POINTS { 0.0 } else { super::grids::overlay_share(&under, &placed, self.k_in) };
         Some((on_plan, on_sheet))
+    }
+
+    /// The share of sheet `i`'s whole drawing (its template too: what its own linework leaves
+    /// out can be its plan) that `m` puts where `lands` says (on the building, Q6801); `None`
+    /// when the sheet has too little linework to say. Its border and title block land nowhere
+    /// whatever places it, so shares are only weighed against each other's.
+    pub(crate) fn land_share(&self, i: usize, m: &Sim, lands: &dyn Fn([f64; 2]) -> bool) -> Option<f64> {
+        let src = self.whole.get(i).filter(|w| !w.is_empty()).or(self.pts.get(i))?;
+        if src.len() < MIN_POINTS {
+            return None;
+        }
+        let on = src.iter().filter(|p| lands(m.apply([p.x, p.y]))).count();
+        Some(on as f64 / src.len() as f64)
     }
 
     /// Sheet `i` placed through sheet `j` that `j_fit` already places: by their frames, if the
@@ -631,6 +657,7 @@ mod tests {
             (0..600).map(f64::from).map(|n| Vec2::new(x0 + phase + 150.0 * (n % 6.0), 5.0 * (n / 6.0).floor())).collect()
         };
         SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 1000.0, 600.0], [2000.0, 0.0, 3000.0, 600.0], [4000.0, 0.0, 5000.0, 600.0]],
             pts: vec![drawing(0.0, 20.0), drawing(2000.0, 20.0), drawing(4000.0, 95.0)],
             stripped: vec![true, true, true],
@@ -670,6 +697,7 @@ mod tests {
         let mut other = floor(0.55, [10500.0, 700.0]);
         other.extend(pipes(10000.0));
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2400.0, 1600.0], [5000.0, 0.0, 7400.0, 1600.0], [10000.0, 0.0, 12400.0, 1600.0]],
             pts: vec![plan.clone(), trade, other],
             stripped: vec![true, true, true],
@@ -719,6 +747,7 @@ mod tests {
     fn a_small_buildings_sheet_whose_fit_is_flat_over_scales_is_placed_at_its_printed_scale() {
         let plan = floor(0.15, [100.0, 50.0]);
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 400.0, 300.0], [5000.0, 0.0, 5400.0, 300.0]],
             pts: vec![plan.clone(), floor(0.15, [5100.0, 60.0])],
             stripped: vec![true, true],
@@ -738,6 +767,7 @@ mod tests {
         let plan = floor(1.0, [100.0, 50.0]);
         for (drawn, placed) in [(0.96, true), (1.045, true), (0.85, false)] {
             let lines = SheetLines {
+                whole: Vec::new(),
                 rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
                 pts: vec![plan.clone(), floor(1.0 / drawn, [5200.0, 100.0])],
                 stripped: vec![true, true],
@@ -755,6 +785,7 @@ mod tests {
         }
         // At its printed scale: placed at the ratio, nothing off.
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), floor(1.0, [5200.0, 100.0])],
             stripped: vec![true, true],
@@ -772,6 +803,7 @@ mod tests {
     fn a_sheet_that_fits_nowhere_is_weighed_once_and_says_why() {
         let plan = floor(1.0, [100.0, 50.0]);
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), floor(1.0 / 0.85, [5200.0, 100.0])],
             stripped: vec![true, true],
@@ -792,6 +824,7 @@ mod tests {
         // A sheet that fits: on the plan made ready once too (its best scale a tie off the ratio,
         // it is weighed against the off-scale trial).
         let at = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), floor(1.0, [5200.0, 100.0])],
             stripped: vec![true, true],
@@ -816,6 +849,7 @@ mod tests {
     fn a_sheet_fits_onto_a_plan_at_the_ratio_of_their_scales() {
         let plan = floor(1.0, [100.0, 50.0]);
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), floor(2.0, [5200.0, 100.0])],
             stripped: vec![true, true],
@@ -838,6 +872,7 @@ mod tests {
             })
             .collect();
         let other = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), scatter],
             stripped: vec![true, true],
@@ -849,6 +884,7 @@ mod tests {
         assert!((k / 0.5 - 1.0).abs() <= 0.036, "{tried}");
         // A sheet placed through a sibling fitted at the ratio keeps its scale.
         let (m, _, _) = SheetLines {
+            whole: Vec::new(),
             rects: vec![[5000.0, 0.0, 9000.0, 2800.0], [10000.0, 0.0, 14000.0, 2800.0]],
             pts: vec![floor(2.0, [5200.0, 100.0]), floor(2.0, [10200.0, 100.0])],
             stripped: vec![true, true],
@@ -873,6 +909,7 @@ mod tests {
         // and 250 past its right: the view is a third wider than its floor.
         view.extend((0..=160).map(|k| Vec2::new(4850.0 + 15.0 * f64::from(k), 1330.0)));
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [4000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), view],
             stripped: vec![true, true],
@@ -883,6 +920,7 @@ mod tests {
         assert!((q[0] - 100.0).abs() <= 18.0 && (q[1] - 50.0).abs() <= 18.0, "{q:?}");
         // Twice the plan's size at one to one: nothing to weigh, and why.
         let twice = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), floor(2.0, [5200.0, 100.0])],
             stripped: vec![true, true],
@@ -900,7 +938,8 @@ mod tests {
         let mut two = floor(1.0, [5200.0, 100.0]);
         two.extend(floor(1.0, [7400.0, 100.0]));
         two.extend(floor(0.1, [9600.0, 1500.0]).into_iter().step_by(5));
-        let blocks = SheetLines { rects: vec![[5000.0, 0.0, 9500.0, 2800.0]], pts: vec![two], stripped: vec![true], k_in: 1.0 }.view_blocks(0);
+        let blocks = SheetLines { whole: Vec::new(), rects: vec![[5000.0, 0.0, 9500.0, 2800.0]], pts: vec![two], stripped: vec![true], k_in: 1.0 }
+            .view_blocks(0);
         assert_eq!(blocks.len(), 2, "{blocks:?}");
         assert!(blocks.iter().any(|r| (r[0] - 5200.0).abs() < 1.0 && (r[2] - 7000.0).abs() < 1.0), "{blocks:?}");
         assert!(blocks.iter().any(|r| (r[0] - 7400.0).abs() < 1.0 && (r[2] - 9200.0).abs() < 1.0), "{blocks:?}");
@@ -954,6 +993,7 @@ mod tests {
         let mut sheet = walls(100.0);
         let table: Vec<Vec2> = (0..40).flat_map(|r| (0..40).map(move |c| Vec2::new(2000.0 + f64::from(c) * 20.0, f64::from(r) * 12.0))).collect();
         let whole_is_too_wide = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 3000.0, 600.0]],
             pts: vec![{
                 sheet.extend(table);
