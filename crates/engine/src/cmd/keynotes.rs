@@ -887,6 +887,10 @@ pub(crate) fn any_lists(texts: &[TextItem]) -> Vec<List> {
 /// text heights (its first column, the title centred over the rest).
 const BARE_LEFT_H: f64 = 5.0;
 
+/// The widest gap between a table-drawn list's lines, in its numbers' heights (its rows keep a
+/// blank line between notes: about four heights baseline to baseline).
+const BARE_GAP_H: f64 = 6.0;
+
 /// A bare note number (`6`, one or two digits, no dot): a number whose note starts on its line
 /// just right of it (a capital first), within [`NOTE_INDENT`] of its height.
 fn bare_numbered(t: &TextItem, flat: &[&TextItem]) -> Option<(String, String)> {
@@ -927,11 +931,8 @@ fn lists_numbered(texts: &[TextItem], heading: impl Fn(&str) -> bool, bare: bool
         let h = head.height;
         let below = |t: &&&TextItem| t.at.y < head.at.y - 0.3 * h && t.at.y > head.at.y - LIST_REACH * h;
         // The numbers' column: the left-most `N.` under the heading, near its left edge.
-        let firsts: Vec<&&TextItem> = flat
-            .iter()
-            .filter(below)
-            .filter(|t| number_of(t).is_some() && t.at.x > head.at.x - left * h && t.at.x < head.at.x + 10.0 * h)
-            .collect();
+        let firsts: Vec<&&TextItem> =
+            flat.iter().filter(below).filter(|t| number_of(t).is_some() && t.at.x > head.at.x - left * h && t.at.x < head.at.x + 10.0 * h).collect();
         let Some(col) = firsts.iter().map(|t| t.at.x).min_by(f64::total_cmp) else { continue };
         let nh = firsts.iter().map(|t| t.height).fold(f64::INFINITY, f64::min);
         if !nh.is_finite() {
@@ -943,8 +944,9 @@ fn lists_numbered(texts: &[TextItem], heading: impl Fn(&str) -> bool, bare: bool
         let mut last_y = head.at.y;
         let mut y_min = head.at.y;
         for t in lines {
-            // A gap of several lines (or another heading) ends the list.
-            if !notes.is_empty() && last_y - t.at.y > 4.0 * nh {
+            // A gap of several lines (or another heading) ends the list; a table's rows keep a
+            // blank line or so between notes.
+            if !notes.is_empty() && last_y - t.at.y > if bare { BARE_GAP_H } else { 4.0 } * nh {
                 break;
             }
             if t.value.to_ascii_uppercase().contains("NOTES") && t.height > 1.2 * nh {
@@ -1776,11 +1778,12 @@ mod tests {
             t(884.0, 590.0, "1", 2.0),
             t(891.6, 590.0, "RUN 3/4 INCH CONDUIT TO ACCESSIBLE JUNCTION BOX", 2.0),
             t(891.6, 586.5, "WITH PULL STRING.", 2.0),
-            t(884.0, 580.0, "2", 2.0),
-            t(891.6, 580.0, "AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH", 2.0),
-            t(891.6, 576.5, "INSTALLATION WITH THE MECHANICAL CONTRACTOR.", 2.0),
+            // A blank row between notes, as a table draws them.
+            t(884.0, 577.5, "2", 2.0),
+            t(891.6, 577.5, "AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH", 2.0),
+            t(891.6, 574.0, "INSTALLATION WITH THE MECHANICAL CONTRACTOR.", 2.0),
             // A stray digit in the numbers' column with nothing beside it.
-            t(884.0, 572.0, "7", 2.0),
+            t(884.0, 570.0, "7", 2.0),
         ];
         let l = any_lists(&texts);
         assert_eq!(l.len(), 1, "{l:?}");
