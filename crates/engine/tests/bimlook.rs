@@ -606,13 +606,15 @@ fn doors_and_windows_are_framed() {
     };
     let (doors, windows) = (meshes("door"), meshes("window"));
     assert!(!doors.is_empty() && !windows.is_empty());
-    // The 6" exterior wall: the frame's casings stand proud of both faces (6" + 2 x 3/4"), the
-    // leaf or pane alone is 1 3/4" or 1/2"; leaf + two jambs + head (+ a window's sill).
-    for (part, ms, boxes) in [("door", &doors, 4), ("window", &windows, 5)] {
+    // The 6" exterior wall: a door frame's casings stand proud of both faces (6" + 2 x 3/4"),
+    // the leaf alone is 1 3/4"; a window is its frame, 3 1/4" deep with no window detail or
+    // product saying otherwise (Q6828), not the wall's depth; leaf + two jambs + head (+ a
+    // window's sill).
+    for (part, ms, boxes, deep) in [("door", &doors, 4, 7.5), ("window", &windows, 5, 3.25)] {
         for m in ms {
             assert!(m.vertices.len() >= 8 * boxes, "a {part} with its frame: {} vertices", m.vertices.len());
             let across = span(m, 0).min(span(m, 1));
-            assert!(across > 4.0, "a {part}'s frame spans the wall: {across}\"");
+            assert!((across - deep).abs() < 1e-6, "a {part}'s frame is {deep}\" deep: {across}\"");
         }
     }
     // The window frame runs from its sill (3') to its head (7').

@@ -23,6 +23,7 @@ mod doortags;
 mod freestanding;
 mod heads;
 mod outline;
+pub(crate) mod winframe;
 
 pub(crate) use heads::RoomCeiling;
 pub(crate) use outline::Floors;
@@ -192,6 +193,15 @@ const MARK_TAG: &str = "mark:";
 const FOUND_TAG: &str = "found:";
 const SILL_TAG: &str = "sill:";
 const HEAD_TAG: &str = "head:";
+/// A window's frame (Q6828): its depth (inches), the plane it is set at, what it is by the
+/// documents (`derived` from a detail or an approved product, `inferred` from trade practice)
+/// and why.
+const FRAME_DEPTH_TAG: &str = "frame_depth:";
+const FRAME_PLANE_TAG: &str = "frame_plane:";
+const FRAME_STATUS_TAG: &str = "frame_status:";
+const FRAME_BASIS_TAG: &str = "frame_basis:";
+/// Why a window's frame is its approved product's depth over its detail's.
+const FRAME_RULE: &str = "a window is built as the approved product that is installed; the detail's frame depth is kept as the design value";
 /// A door built at its schedule tag (Q6609, [`doortags`]): how it opens (`rolling`, `sliding`,
 /// `folding`, `pair`, `swing`), and that it closes onto a counter (`counter:yes`). Its `mark:`,
 /// `found:`, `sill:` and `head:` are as a window's.
@@ -2152,6 +2162,8 @@ struct PlanLevel {
     window_tally: WindowTally,
     /// The doors built at door schedule tags where the plan draws no opening (Q6609).
     door_tags: doortags::DoorTagReport,
+    /// What sets each window's frame: its depth and the plane it stands at (Q6828).
+    frames: Arc<winframe::Frames>,
 }
 
 /// A box on the centreline `a`–`b`, `t` thick, from `z0` up to `z1`, added to `m`.
@@ -2224,6 +2236,7 @@ pub(crate) fn wall_with_window(a: Vec2, b: Vec2, t: f64, top: f64, cut: (f64, f6
         k: 1.0,
         window_tally: WindowTally::default(),
         door_tags: doortags::DoorTagReport::default(),
+        frames: Arc::default(),
     };
     pl.meshes().into_iter().map(|(p, m, ..)| (part_name(p), m)).collect()
 }
@@ -2325,16 +2338,24 @@ impl PlanLevel {
         for l in &self.leaves {
             let mut m = empty_mesh();
             let (lo, hi) = self.opening(l.window, l.sill, l.head, l.lift);
+            let mut window_frame = None;
             if l.window {
-                add_box(&mut m, l.a, l.b, (0.5 * self.k).min(l.thickness), lo, hi);
+                // A window's body is its frame at the plane it is installed in, not the wall's
+                // depth (Q6828): the pane in the frame's middle.
+                let (shift, depth, f) = self.window_set(l);
+                add_box(&mut m, l.a + shift, l.b + shift, (0.5 * self.k).min(depth), lo, hi);
+                if let Some((a, b)) = l.frame {
+                    self.add_window_frame(&mut m, a + shift, b + shift, depth, lo, hi);
+                }
+                window_frame = Some(f);
             } else {
                 for (a, b) in std::iter::once((l.a, l.b)).chain(l.pair) {
                     add_box(&mut m, a, b, LEAF_IN * self.k, lo, hi);
                 }
-            }
-            if let Some((a, b)) = l.frame {
-                // A door over a sill is framed round like a window (its sill member too).
-                self.add_frame(&mut m, a, b, l.thickness, lo, hi, l.window || lo > self.z0);
+                if let Some((a, b)) = l.frame {
+                    // A door over a sill is framed round like a window (its sill member too).
+                    self.add_frame(&mut m, a, b, l.thickness, lo, hi, lo > self.z0);
+                }
             }
             // A single door's swing as drawn, for what must keep clear of it.
             let swing = l.along.filter(|_| !l.window && l.pair.is_none()).map(|along| {
@@ -2357,6 +2378,13 @@ impl PlanLevel {
                 // Above the floor it serves (a mezzanine's, for one re-hosted in the storey's wall).
                 extra.push(format!("{SILL_TAG}{}", lo - self.z0 - l.lift));
                 extra.push(format!("{HEAD_TAG}{}", hi - self.z0 - l.lift));
+                // Its frame: how deep, at what plane, what it is by the documents and why.
+                if let Some(f) = &window_frame {
+                    extra.push(format!("{FRAME_DEPTH_TAG}{}", f.depth_in));
+                    extra.push(format!("{FRAME_PLANE_TAG}{}", f.plane.as_str()));
+                    extra.push(format!("{FRAME_STATUS_TAG}{}", f.made.as_str()));
+                    extra.push(format!("{FRAME_BASIS_TAG}{}", f.basis.chars().take(240).collect::<String>()));
+                }
             } else if let Some(t) = &l.at_tag {
                 // A door built at its schedule tag (Q6609): its mark, how it was placed and opens,
                 // whether it closes onto a counter, its provenance, its sill and head.
@@ -2370,7 +2398,17 @@ impl PlanLevel {
                 extra.push(format!("{SILL_TAG}{}", lo - self.z0 - l.lift));
                 extra.push(format!("{HEAD_TAG}{}", hi - self.z0 - l.lift));
             }
-            out.push((if l.window { Part::Glass } else { Part::Door }, m, l.source, extra, None));
+            // An approved product's depth over its detail's: the detail's kept as the design value.
+            let fix = window_frame.as_ref().and_then(|f| {
+                f.design.as_ref().map(|(d, why)| cadaddy_walk3d::RunCorrection {
+                    key: "frame_depth".into(),
+                    design: format!("{d:.3}"),
+                    corrected: format!("{:.3}", f.depth_in),
+                    reason: format!("the approved product's frame is {} deep; {why}", cadaddy_walk3d::inches(f.depth_in)),
+                    rule: FRAME_RULE.into(),
+                })
+            });
+            out.push((if l.window { Part::Glass } else { Part::Door }, m, l.source, extra, fix));
         }
         out
     }
@@ -2417,6 +2455,75 @@ impl PlanLevel {
         if window {
             add_box(m, a + u * w, b - u * w, depth, lo, lo + w);
         }
+    }
+
+    /// Where a window's frame stands across its wall (Q6828): how far its centre is off the
+    /// wall's centreline (toward the outside), its depth (sheet units), and the frame as
+    /// [`winframe::Frames::frame`] gives it, its plane the one built. Its outer face is on the
+    /// plane: the sheathing's face (the wall type's layers outside it in from the outside face;
+    /// none: the outside face), the outside or inside face, or the middle. A wall with walls
+    /// beyond both faces, or neither, has no outside: the frame is centred and its basis says so.
+    fn window_set(&self, l: &Leaf) -> (Vec2, f64, winframe::Frame) {
+        let mut f = self.frames.frame(l.mark.as_deref());
+        let (a, b) = l.frame.unwrap_or((l.a, l.b));
+        let len = a.dist(b);
+        let t = l.thickness.max(0.0);
+        let depth = (f.depth_in * self.k).min(t).max(0.0);
+        if !(len > 1e-9 && t > 1e-9 && depth > 1e-9) {
+            return (Vec2::new(0.0, 0.0), depth.max(0.5 * self.k).min(t.max(1e-9)), f);
+        }
+        let u = (b - a) * (1.0 / len);
+        let (mid, nrm) = ((a + b) * 0.5, u.perp());
+        let out = outside_of(mid, nrm, t, self.k, &self.walls);
+        if out.is_none() && f.plane != winframe::Plane::Centre {
+            f.plane = winframe::Plane::Centre;
+            f.basis = format!("{}; centred: walls stand beyond both its wall's faces, or neither (no outside)", f.basis);
+        }
+        let host = self
+            .walls
+            .iter()
+            .filter(|w| {
+                let wl = w.a.dist(w.b);
+                if wl <= 1e-9 {
+                    return false;
+                }
+                let wu = (w.b - w.a) * (1.0 / wl);
+                let s = wu.dot(mid - w.a);
+                wu.cross(u).abs() < 0.01 && wu.perp().dot(mid - w.a).abs() <= w.thickness / 2.0 + TOUCH_IN * self.k && s >= -len && s <= wl + len
+            })
+            .min_by(|x, y| (x.thickness - t).abs().total_cmp(&(y.thickness - t).abs()));
+        let room = t - depth;
+        let inset = match f.plane {
+            winframe::Plane::ExteriorFace => 0.0,
+            winframe::Plane::InteriorFace => room,
+            winframe::Plane::Centre => room / 2.0,
+            winframe::Plane::Sheathing => {
+                let at = self.frames.sheathing_in(host.and_then(|w| w.wall_type.as_deref())).map(|i| i * self.k);
+                if at.is_none() {
+                    f.basis = format!("{}; its wall type gives no layers: the fin at the wall's outside face", f.basis);
+                }
+                at.unwrap_or(0.0)
+            }
+        }
+        .clamp(0.0, room.max(0.0));
+        // From the centreline to the frame's middle, toward the outside.
+        let off = t / 2.0 - inset - depth / 2.0;
+        (out.unwrap_or(nrm) * off, depth, f)
+    }
+
+    /// A window's frame of the opening `a`–`b` (on the frame's own centre line, `depth` deep)
+    /// from `lo` up to `hi`: two jambs, a head and a sill, no deeper than the frame (Q6828).
+    fn add_window_frame(&self, m: &mut Mesh, a: Vec2, b: Vec2, depth: f64, lo: f64, hi: f64) {
+        let len = a.dist(b);
+        let w = FRAME_IN * self.k;
+        if !(len > 2.0 * w && hi - lo > 2.0 * w && depth.is_finite() && depth > 0.0) {
+            return;
+        }
+        let u = (b - a) * (1.0 / len);
+        add_box(m, a, a + u * w, depth, lo, hi);
+        add_box(m, b - u * w, b, depth, lo, hi);
+        add_box(m, a + u * w, b - u * w, depth, hi - w, hi);
+        add_box(m, a + u * w, b - u * w, depth, lo, lo + w);
     }
 }
 
@@ -3363,6 +3470,7 @@ fn plan_level_with(
         k,
         window_tally: WindowTally::default(),
         door_tags: doortags::DoorTagReport::default(),
+        frames: Arc::new(winframe::Frames::of(g.spec.as_ref())),
     };
     // The level's objects: those inside its region (all of model space without one).
     let ents: Vec<&Arc<Entity>> = d
@@ -5043,14 +5151,14 @@ fn gap_crossed(walls: &[PlanWall], i: usize, j: usize, g0: Vec2, g1: Vec2) -> bo
     })
 }
 
-/// Whether a wall's side faces the outside at `p` (on its centreline, the wall `own_t` thick, `k`
-/// drawing units per inch): along `nrm` or along `-nrm`, the ray meets no other wall standing
+/// Which of a wall's sides face the outside at `p` (on its centreline, the wall `own_t` thick, `k`
+/// drawing units per inch), (along `nrm`, along `-nrm`): the ray meets no other wall standing
 /// clear past its face, and no other wall's opening (`openings`: gaps between the pieces of one
 /// wall line, their ends and thickness). A room's window or door is still the building's wall: a
 /// ray out through it is inside. A wall just past this one's face (a line pair against an outside
 /// wall's inside face: a unit's sleeve, a sill) is a wall beyond it: this one is inside. A wall
 /// overlapping this one's thickness (the same wall read twice, one pair inside the other) is not.
-fn faces_outside(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall], openings: &[(Vec2, Vec2, f64)]) -> bool {
+fn open_sides(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall], openings: &[(Vec2, Vec2, f64)]) -> (bool, bool) {
     let face = (own_t / 2.0).max(0.0) - TOUCH_IN * k;
     let meets = |dir: Vec2, q: Vec2, r: Vec2, t_other: f64| {
         let den = dir.cross(r);
@@ -5065,7 +5173,24 @@ fn faces_outside(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall], ope
         walls.iter().take(MAX_OBJECTS).any(|w| meets(dir, w.a, w.b - w.a, w.thickness))
             || openings.iter().take(MAX_OBJECTS).any(|(a, b, t)| meets(dir, *a, *b - *a, *t))
     };
-    !hits(nrm) || !hits(-nrm)
+    (!hits(nrm), !hits(-nrm))
+}
+
+/// Whether the wall at `p` (its normal `nrm`, `own_t` thick) has an open side: no wall (nor
+/// opening of `openings`) stands beyond one of its faces.
+fn faces_outside(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall], openings: &[(Vec2, Vec2, f64)]) -> bool {
+    let (ahead, behind) = open_sides(p, nrm, own_t, k, walls, openings);
+    ahead || behind
+}
+
+/// The outside of the wall at `p` (its normal `nrm`, `own_t` thick): the normal of the one face
+/// no other wall stands beyond; none when walls stand beyond both faces, or neither (Q6828).
+fn outside_of(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall]) -> Option<Vec2> {
+    match open_sides(p, nrm, own_t, k, walls, &[]) {
+        (true, false) => Some(nrm),
+        (false, true) => Some(-nrm),
+        _ => None,
+    }
 }
 
 /// Two parallel walls whose faces are this close (inches) or overlap less touch: the far one
@@ -9553,6 +9678,7 @@ mod tests {
             k: 1.0,
             window_tally: WindowTally::default(),
             door_tags: doortags::DoorTagReport::default(),
+            frames: Arc::default(),
         }
     }
 
