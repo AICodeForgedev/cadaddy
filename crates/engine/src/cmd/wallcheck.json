@@ -1,5 +1,5 @@
 {
-  "about": "Walls read off a plan that aren't walls (Q6583, Q6637, Q6670), how a wall read off a plan is checked against its type (Q6764) and typed when no tag reaches it (Q6812): what is casework rather than a wall, and the plausibility gate after the build (how much wall a storey can hold, how much board its walls take). Rule data, not job values.",
+  "about": "Walls read off a plan that aren't walls (Q6583, Q6637, Q6670), how a wall read off a plan is checked against its type (Q6764) and typed when no tag reaches it (Q6812), how far a plan's note of a wall above an opening reaches its dashed outline (Q6823): what is casework rather than a wall, and the plausibility gate after the build (how much wall a storey can hold, how much board its walls take). Rule data, not job values.",
   "casework_depth_max_in": 48,
   "min_room_side_ft": 8,
   "max_over_ratio": 0.0,
@@ -13,5 +13,6 @@
   "hung_free_end_clear_ft": 3,
   "type_fit_in": 0.25,
   "wall_pen_share": 0.25,
-  "type_nearest_in": 1.5
+  "type_nearest_in": 1.5,
+  "wall_above_note_reach_ft": 6
 }
