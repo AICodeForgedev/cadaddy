@@ -263,6 +263,7 @@ pub(crate) mod sitereg;
 pub mod sitetakeoff;
 pub(crate) mod sitework;
 pub mod spell;
+mod spelled;
 pub mod stairs;
 pub(crate) mod storey;
 pub mod strokesheets;

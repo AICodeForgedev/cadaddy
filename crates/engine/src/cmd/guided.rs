@@ -4192,6 +4192,11 @@ const AIR_DEVICE_SAME_FT: f64 = 2.0;
 
 /// An unlisted tag printed by fewer symbols than this is stray lettering, not a question.
 const MIN_REPEATED_TAG: usize = 3;
+/// Why a symbol is no device (Q6797): lettering written one glyph per text, off the sheet's views,
+/// or a switch mark on a plan that isn't electrical.
+const SPELLED_WHY: &str = "lettering written one glyph per text (a seal's ring or spaced-out title)";
+const OFF_VIEWS_WHY: &str = "off the sheet's views (in its title block, seal or border): no mark";
+const NOT_ELECTRICAL_SWITCH_WHY: &str = "a switch mark on a plan that isn't electrical, whose legends don't list it: no switch";
 /// Most crops drawn for unlisted tags.
 const MAX_TAG_CROPS: usize = 12;
 /// Most handles kept per unlisted tag.
@@ -4299,6 +4304,42 @@ fn device_census(
                 }
             }
         }
+    }
+    // One text written several times at one point (the PDF's hidden text, its recovered text and
+    // a device-layer copy) is one text; and lettering written one glyph per text (a seal's ring,
+    // a spaced-out title) is no mark: its glyphs leave the texts marks are read from, and the
+    // symbols the import made round them are none (Q6797).
+    let mut spelled: Vec<super::spelled::Spelled> = Vec::with_capacity(groups);
+    for g in 0..groups {
+        let (Some(v), Some(hs)) = (texts.get_mut(g), text_handles.get_mut(g)) else {
+            spelled.push(super::spelled::Spelled::default());
+            continue;
+        };
+        let copies = super::spelled::later_copies(&v.iter().map(|t| (t.value.as_str(), t.at, t.height)).collect::<Vec<_>>());
+        let glyphs: Vec<super::spelled::Glyph> = v
+            .iter()
+            .zip(&copies)
+            .filter(|(_, c)| !**c)
+            .map(|(t, _)| super::spelled::Glyph { value: t.value.clone(), at: t.at, height: t.height })
+            .chain(
+                symbols
+                    .get(g)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(tag, _, _, tag_at)| tag_at.map(|(p, th)| super::spelled::Glyph { value: tag.clone(), at: p, height: th })),
+            )
+            .collect();
+        let sp = super::spelled::Spelled::of(&glyphs);
+        let keep: Vec<bool> = v.iter().zip(&copies).map(|(t, c)| !*c && sp.word_at(&t.value, t.at, t.height).is_none()).collect();
+        if keep.iter().any(|k| !k) {
+            let mut k = keep.iter();
+            v.retain(|_| k.next().copied().unwrap_or(true));
+            if hs.len() == keep.len() {
+                let mut k = keep.iter();
+                hs.retain(|_| k.next().copied().unwrap_or(true));
+            }
+        }
+        spelled.push(sp);
     }
     // A tag set off its symbol on a leader names the symbol drawn at the leader's far end (Q6718):
     // its device goes on that symbol, not where the import made the block round the tag (the
@@ -4647,6 +4688,14 @@ fn device_census(
             .find(|r| r.number.eq_ignore_ascii_case(number))
             .map_or_else(|| number.trim().to_ascii_uppercase().starts_with('E'), |r| r.discipline.eq_ignore_ascii_case("E"))
     };
+    // Where a sheet's views are (Q6797): a mark in its title block, or off its drawing area (a
+    // seal, a stamp, the border), is none. A sheet whose frame wasn't found keeps every mark.
+    let off_views = |sheet: &str, at: cadaddy_geom::Vec2| {
+        let number = sheet.split('/').next().unwrap_or(sheet);
+        let mut framed =
+            job.sheet_regions.iter().filter(|r| r.number.eq_ignore_ascii_case(number) && (r.area.is_some() || r.title_block.is_some())).peekable();
+        framed.peek().is_some() && framed.all(|r| !r.in_area([at.x, at.y]) || r.title_block.is_some_and(|b| in_rect(&b, [at.x, at.y])))
+    };
     // Tags an answer said are not devices.
     let refused: BTreeSet<&str> = job.rules.iter().filter(|r| r.value == "not_device").filter_map(|r| r.key.strip_prefix("tag:")).collect();
     let none = Legend::default();
@@ -4833,6 +4882,19 @@ fn device_census(
                 continue;
             }
             let tag = compound.get(h).unwrap_or(tag);
+            // A letter of lettering written one glyph per text (a seal's ring), or a symbol off the
+            // sheet's views (its title block, a stamp), is no device (Q6797).
+            let printed = tag_at.map_or(*at, |(p, _)| p);
+            if let Some(word) = spelled.get(g).and_then(|sp| sp.word_at(tag, printed, tag_at.map_or(DEFAULT_MARK_HEIGHT, |(_, th)| th))) {
+                *c.not_device.entry(SPELLED_WHY).or_default() += 1;
+                c.fates.push((h.0, MarkFate::not_object(&super::spelled::Spelled::why(word))));
+                continue;
+            }
+            if off_views(&sheet, *at) && off_views(&sheet, printed) {
+                *c.not_device.entry(OFF_VIEWS_WHY).or_default() += 1;
+                c.fates.push((h.0, MarkFate::not_object(OFF_VIEWS_WHY)));
+                continue;
+            }
             // (On an electrical plan only: another trade's tags read like circuits, `P-3`. And a
             // luminaire's mark only, one the lighting submittals list: a note by a receptacle,
             // `HOR`, is no type.)
@@ -5081,6 +5143,14 @@ fn device_census(
                     }
                 };
                 match verdict {
+                    // A switch mark is an electrical plan's (Q6797): on another trade's plan only
+                    // where its legends list it.
+                    TagVerdict::Device(t)
+                        if !electrical(&sheet) && kind.is_empty() && super::readers::device_kind(&t) == "switch" && !listed.contains(t.as_str()) =>
+                    {
+                        *c.not_device.entry(NOT_ELECTRICAL_SWITCH_WHY).or_default() += 1;
+                        c.fates.push((h.0, MarkFate::not_object(NOT_ELECTRICAL_SWITCH_WHY)));
+                    }
                     // A sheet of no level (uncertain, not answered) or on the site datum is a
                     // reference sheet: nothing on it is a model element.
                     TagVerdict::Device(t) if !building_at(&sheet, [at.x, at.y]) => {
@@ -5323,7 +5393,9 @@ fn device_census(
             let mut lone: Vec<super::readers::ReadDevice> = Vec::new();
             // Mark-shaped lettering printed on the plan that no loaded legend lists: a fixture
             // schedule on a sheet not loaded may list it (the devices stage reads those then).
-            for t in sheet_texts.iter().filter(|t| !legend.covers(t.at) && type_mark_shaped(&t.value) && !luminaire(&t.value)) {
+            for t in
+                sheet_texts.iter().filter(|t| !legend.covers(t.at) && !off_views(&sheet, t.at) && type_mark_shaped(&t.value) && !luminaire(&t.value))
+            {
                 let v = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
                 // A mark lettered like a circuit (`LA-1`, `EX-1`, `OC-32`) is still a mark when a
                 // circuit label sits just under it (`LA-1` over `P1-6`): the schedule then decides.
@@ -5338,7 +5410,7 @@ fn device_census(
             // once, for marks printed with no circuit label under them.
             let outlines_g: std::cell::OnceCell<Vec<FixtureOutline>> = std::cell::OnceCell::new();
             let outlines = || outlines_g.get_or_init(|| fixture_outlines(objects.get(g).into_iter().flatten().map(|e| &e.kind)));
-            for t in sheet_texts.iter().filter(|t| luminaire(&t.value) && !legend.covers(t.at)) {
+            for t in sheet_texts.iter().filter(|t| luminaire(&t.value) && !legend.covers(t.at) && !off_views(&sheet, t.at)) {
                 let reach = LONE_MARK_REACH_H * t.height;
                 // A read symbol's own tag: its device is made already, on the symbol, wherever the
                 // tag's leader took it (Q6718).
@@ -5524,7 +5596,7 @@ fn device_census(
                     continue;
                 }
                 let level = job.level_at([t.at.x, t.at.y]);
-                if legend.covers(t.at) || level.is_some_and(|r| !super::printmep::building_level(&r.level)) {
+                if legend.covers(t.at) || off_views(&sheet, t.at) || level.is_some_and(|r| !super::printmep::building_level(&r.level)) {
                     continue;
                 }
                 let reach = SENSOR_LEG_H * t.height;
@@ -5643,7 +5715,54 @@ fn device_census(
         }
         c.placed.extend(extras);
     }
+    plumbing_plan_authority(&plumbing_sheets(job), &mut c);
     c
+}
+
+/// Whether `dv` is a plumbing fixture (or stack) by the kind its schedule row gave it.
+fn plumbing_kind(dv: &super::readers::ReadDevice) -> bool {
+    dv.kind == "plumbing fixture" || dv.kind == "plumbing stack"
+}
+
+/// A plumbing fixture is the plumbing trade's (Q6829): on a level whose plumbing plan shows
+/// fixtures of a type, another trade's plan's symbols of that type (the architectural plan's
+/// tubs and lavatories, drawn as its background) are the same fixtures, counted once, on the
+/// plumbing plan. Where no plumbing plan of the level shows that type, the other plan's
+/// fixtures are the set's and stay. How many were left out.
+fn plumbing_plan_authority(plumbing: &BTreeSet<String>, c: &mut DeviceCensus) -> usize {
+    let on_plumbing = |dv: &super::readers::ReadDevice| plumbing.contains(&sheet_key(&dv.sheet));
+    // Each (level, type) the plumbing plans show, and one of its fixtures (the one kept).
+    let mut shown: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    for dv in c.placed.iter().filter(|dv| plumbing_kind(dv) && on_plumbing(dv) && !dv.level.trim().is_empty()) {
+        shown
+            .entry((dv.level.trim().to_ascii_uppercase(), dv.tag.trim().to_ascii_uppercase()))
+            .or_insert_with(|| (dv.handle.clone(), dv.sheet.clone()));
+    }
+    if shown.is_empty() {
+        return 0;
+    }
+    let before = c.placed.len();
+    let mut keep = Vec::with_capacity(before);
+    for dv in std::mem::take(&mut c.placed) {
+        let key = (dv.level.trim().to_ascii_uppercase(), dv.tag.trim().to_ascii_uppercase());
+        let kept = if plumbing_kind(&dv) && !on_plumbing(&dv) { shown.get(&key) } else { None };
+        let Some((kept_handle, kept_sheet)) = kept else {
+            keep.push(dv);
+            continue;
+        };
+        if let Some(n) = c.by_type.get_mut(&dv.tag) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                c.by_type.remove(&dv.tag);
+            }
+        }
+        if let Ok(h) = u64::from_str_radix(&dv.handle, 16) {
+            let why = format!("the plumbing plan {kept_sheet} shows this level's {} fixtures: this plan's symbol is a copy of one of them", dv.tag);
+            c.fates.push((h, MarkFate::duplicate(&dv.kind, kept_handle, &why)));
+        }
+    }
+    c.placed = keep;
+    before.saturating_sub(c.placed.len())
 }
 
 /// The median height of `texts` (finite, positive), if any.
@@ -7808,13 +7927,20 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     // MUST 1: No empty success — 0 devices found is a finding. On electrical plans no device
     // symbol at all is one too, and always asked.
     let e_plans = plan_sheets(job, "E");
-    let no_symbols = sym_count == 0 && census.unlisted.is_empty() && !e_plans.is_empty();
-    if total_items == 0 || no_symbols {
-        let msg = if reader_errors.is_empty() {
+    // The question is about devices: plumbing fixtures read off a plan (its schedule's tubs and
+    // lavatories) are the plumbing trade's, and say nothing of the electrical devices (Q6829).
+    let fixtures = census.placed.iter().filter(|dv| plumbing_kind(dv)).count().min(sym_count);
+    let (device_syms, device_items) = (sym_count - fixtures, total_items.saturating_sub(fixtures));
+    let no_symbols = device_syms == 0 && census.unlisted.is_empty() && !e_plans.is_empty();
+    if device_items == 0 || no_symbols {
+        let mut msg = if reader_errors.is_empty() {
             "Devices stage found 0 devices on all sheets".to_string()
         } else {
             format!("Devices stage found 0 devices; reader errors: {}", reader_errors.join("; "))
         };
+        if fixtures > 0 {
+            msg.push_str(&format!(" ({fixtures} plumbing fixtures read, no other device)"));
+        }
         job.add_finding(
             StageName::Devices,
             &msg,
@@ -11516,7 +11642,8 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     shear_documents_step(s, job, placer.as_deref(), structural_texts)?;
     // The layer values the legends and typical details state (Q6780): an R-value legend, the
     // board behind a tub or shower, the blocking's mineral wool, the floor/ceiling rating. Read
-    // every run, before the build lays the trades' pieces out.
+    // every run, before the build lays the trades' pieces out. The window details and approved
+    // window submittals too: each window's frame depth and plane (Q6828).
     layer_documents_step(s, job)?;
     // Whose work each element is (Q6167): the notes, specifications and submittals read for who
     // furnishes and installs what another trade may own, the fire alarm devices given their kinds
@@ -35471,7 +35598,9 @@ fn shear_documents_step(
 
 /// The layer values the set's legends and typical details state (Q6780), read off the sections,
 /// details, legends and schedules of the disciplines the rules name and kept in the spec's trades
-/// (`trades.layer_docs`) for the trades' layout.
+/// (`trades.layer_docs`) for the trades' layout; and, off the same sheets and the job's approved
+/// window submittals, each window's frame depth and installed plane (Q6828, `trades.window_frames`)
+/// for the windows' bodies.
 fn layer_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
     let t = web_time::Instant::now();
     let r = super::tradeatoms::Rules::default();
@@ -35486,18 +35615,27 @@ fn layer_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
         .then_some(0u8)
     };
     let mut docs = super::tradeatoms::details::LayerDocs::default();
+    // The window details on the same sheets and the approved window submittals: each window's
+    // frame depth and the plane it is set at (Q6828).
+    let marks = super::bspec::current(s, "bim_build").map(|(sp, _)| super::wallgen::winframe::window_marks(&sp)).unwrap_or_default();
+    let mut frames = super::wallgen::winframe::WindowFrames::default();
     let mut read = 0usize;
     for (number, d) in sheet_pages_ranked(job, &rank, false, cap, &BTreeSet::new()) {
         read += 1;
-        docs.extend(super::tradeatoms::details::read(&cadaddy_mepfix::sheet_facts::texts(&d), &number, &r));
+        let texts = cadaddy_mepfix::sheet_facts::texts(&d);
+        docs.extend(super::tradeatoms::details::read(&texts, &number, &r));
+        frames.extend(super::wallgen::winframe::read_sheet(&texts, &number, &marks));
     }
+    frames.extend(super::wallgen::winframe::read_submittals(&job.submittals, &marks));
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
     progress_line(&format!(
-        "  layer values from the legends and typical details ({read} sheets read): {} ({:.1} s)",
+        "  layer values from the legends and typical details ({read} sheets read): {}; {} ({:.1} s)",
         docs.summary(),
+        frames.summary(),
         t.elapsed().as_secs_f64()
     ));
     docs.store(&mut sp);
+    frames.store(&mut sp);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     Ok(())
 }
@@ -46231,6 +46369,152 @@ mod tests {
         assert!(of("D").len() == 2 && of("D").iter().all(|d| d.kind == "receptacle"), "a row naming a device: {kinds:?}");
         assert!(of("Q").len() == 2 && of("Q").iter().all(|d| d.kind == "legend:night glow marker 24v"), "an electrical legend: {kinds:?}");
         assert!(of("J").len() == 2 && of("J").iter().all(|d| d.kind_source.is_empty() || d.kind_source.contains("JUNCTION")), "{kinds:?}");
+    }
+
+    /// Q6797 (fix-seal-letters-read-as-switches): a seal's ring lettered one glyph per text, each
+    /// glyph written three times at its point (the PDF's hidden text with its real rotation, the
+    /// recovered text and a device-layer copy), and symbols the import made round its `S` and `T`
+    /// letters with the ring's arcs, makes no switch and no device on any sheet: the electrical
+    /// plan keeps its three switches, the mechanical plan its two diffusers, and a switch mark on
+    /// the mechanical plan its own legend doesn't list is no switch. On a sheet whose title block
+    /// was found, a mark in the title block is none either.
+    /// Q6829: a level's plumbing plan speaks for its plumbing fixtures. The architectural plan's
+    /// tubs on a level whose plumbing plan shows tubs are copies of those, left out as duplicates
+    /// of a plumbing plan's fixture; its lavatories on that level stay where the plumbing plan
+    /// shows none, and so do its tubs on a level with no plumbing plan; devices of other kinds
+    /// are never touched.
+    #[test]
+    fn a_plumbing_plan_speaks_for_its_levels_fixtures() {
+        let dv = |sheet: &str, level: &str, tag: &str, kind: &str, handle: &str| super::super::readers::ReadDevice {
+            tag: tag.into(),
+            sheet: sheet.into(),
+            level: level.into(),
+            kind: kind.into(),
+            handle: handle.into(),
+            ..Default::default()
+        };
+        let fx = "plumbing fixture";
+        let placed = vec![
+            dv("P-91", "Level 1", "TUB", fx, "a1"),
+            dv("P-91", "Level 1", "TUB", fx, "a2"),
+            dv("A-91", "Level 1", "TUB", fx, "b1"),
+            dv("A-91", "Level 1", "TUB", fx, "b2"),
+            dv("A-91", "Level 1", "LAV", fx, "b3"),
+            dv("A-92", "Level 2", "TUB", fx, "c1"),
+            dv("A-91", "Level 1", "TUB", "receptacle", "b4"),
+        ];
+        let mut c = DeviceCensus { placed, ..DeviceCensus::default() };
+        for d in &c.placed {
+            *c.by_type.entry(d.tag.clone()).or_default() += 1;
+        }
+        let plumbing: BTreeSet<String> = ["P-91".to_string()].into();
+        let left_out = plumbing_plan_authority(&plumbing, &mut c);
+        let kept: Vec<&str> = c.placed.iter().map(|d| d.handle.as_str()).collect();
+        assert_eq!(left_out, 2, "{kept:?}");
+        assert_eq!(kept, ["a1", "a2", "b3", "c1", "b4"]);
+        assert_eq!(c.by_type.get("TUB"), Some(&4), "{:?}", c.by_type);
+        assert_eq!(c.by_type.get("LAV"), Some(&1), "{:?}", c.by_type);
+        let dup: Vec<(u64, &str, &str)> = c.fates.iter().map(|(h, f)| (*h, f.status.as_str(), f.same_as.as_str())).collect();
+        assert_eq!(dup, [(0xb1, super::super::inventory::DUPLICATE, "a1"), (0xb2, super::super::inventory::DUPLICATE, "a1")]);
+        // No plumbing plan: nothing is left out.
+        let mut c2 = DeviceCensus { placed: vec![dv("A-91", "Level 1", "TUB", fx, "b1")], ..DeviceCensus::default() };
+        assert_eq!(plumbing_plan_authority(&BTreeSet::new(), &mut c2), 0);
+        assert_eq!(c2.placed.len(), 1);
+    }
+
+    #[test]
+    fn a_seals_letters_and_title_block_marks_are_no_switches() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [
+            {"number": "E-91", "discipline": "E", "sheet_type": "plan", "level": "1"},
+            {"number": "M-91", "discipline": "M", "sheet_type": "plan", "level": "1"},
+            {"number": "E-92", "discipline": "E", "sheet_type": "plan", "level": "1"}
+        ]}));
+        job.sheets_loaded = true;
+        // The seal: words round a ring, a glyph per text; every glyph three times at its point,
+        // and a symbol tagged with each `S` and `T` (the import's block round the letter).
+        let seal = |s: &mut crate::Session, cx: f64, cy: f64| {
+            let Ok(d) = s.doc_mut() else { panic!("no drawing") };
+            let words = "REGISTERED DESIGNER";
+            let (r, h) = (14.8, 4.0);
+            let n = words.chars().count();
+            for (i, ch) in words.chars().enumerate().filter(|(_, c)| *c != ' ') {
+                let a = std::f64::consts::PI * 0.9 - (i as f64) * (std::f64::consts::PI * 1.8 / n as f64);
+                let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
+                for (layer, rotation) in [("PDF-HIDDEN-TEXT", a - std::f64::consts::FRAC_PI_2), ("TEXT", 0.0), ("E-DEVICE", 0.0)] {
+                    let t = Text { rotation, ..text(&ch.to_string(), x, y, h) };
+                    d.add(&Space::Model, Common { layer: layer.into(), ..Common::default() }, EntityKind::Text(t)).ok();
+                }
+                if ch == 'S' || ch == 'T' {
+                    let attribs = vec![Attrib {
+                        tag: "TAG".into(),
+                        text: text(&ch.to_string(), x, y, h),
+                        invisible: false,
+                        constant: false,
+                        prompt: String::new(),
+                        props: AttribProps::default(),
+                        multiline: None,
+                        modes: AttribModes::default(),
+                    }];
+                    let ins = Insert {
+                        block: "PDF-SYM-1".into(),
+                        insert: Vec3::new(x + 2.0, y - 2.0, 0.0),
+                        scale: Vec3::new(1.0, 1.0, 1.0),
+                        rotation: 0.0,
+                        attribs,
+                        cols: 1,
+                        rows: 1,
+                        col_spacing: 0.0,
+                        row_spacing: 0.0,
+                        clip: None,
+                    };
+                    d.add(&Space::Model, Common { layer: "E-DEVICE".into(), ..Common::default() }, EntityKind::Insert(ins)).ok();
+                }
+            }
+        };
+        let mut span =
+            |s: &mut crate::Session, number: &str, texts: &[(&str, f64, f64, f64)], marks: &[(&str, f64, f64)], ring: Option<(f64, f64)>| {
+                let lo = s.doc().map_or(0, |d| d.handseed);
+                add_sheet(s, texts, marks);
+                if let Some((cx, cy)) = ring {
+                    seal(s, cx, cy);
+                }
+                let hi = s.doc().map_or(0, |d| d.handseed);
+                job.sheet_spans.push(SheetSpan { sheet: number.into(), lo, hi });
+            };
+        // The electrical plan: three switches, the seal by the sheet's edge (no title block found).
+        let switches = [("S", 200.0, 300.0), ("S", 400.0, 300.0), ("S", 600.0, 300.0)];
+        span(&mut s, "E-91", &[("ELECTRICAL PLAN", 500.0, 900.0, 8.0)], &switches, Some((900.0, 150.0)));
+        // The mechanical plan: its legend's diffusers, a stray `S`, and the same seal.
+        let legend = [
+            ("MECHANICAL PLAN", 2500.0, 900.0, 8.0),
+            ("SYMBOL LEGEND", 2100.0, 800.0, 8.0),
+            ("CD", 2100.0, 772.0, 5.0),
+            ("CEILING DIFFUSER", 2130.0, 772.0, 5.0),
+            ("RG", 2100.0, 760.0, 5.0),
+            ("RETURN GRILLE", 2130.0, 760.0, 5.0),
+        ];
+        span(&mut s, "M-91", &legend, &[("CD", 2200.0, 300.0), ("CD", 2400.0, 300.0), ("S", 2600.0, 300.0)], Some((2900.0, 150.0)));
+        // A plan with its title block found: a switch on the plan, an `S` in the title block.
+        span(&mut s, "E-92", &[("ELECTRICAL PLAN", 4500.0, 900.0, 8.0)], &[("S", 4200.0, 300.0), ("S", 4900.0, 500.0)], None);
+        job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("E-91", "1", "E", "plan", 0.0) });
+        job.sheet_regions.push(SheetRegion { rect: [2000.0, 0.0, 3000.0, 1000.0], ..region("M-91", "1", "M", "plan", 2000.0) });
+        job.sheet_regions.push(SheetRegion {
+            rect: [4000.0, 0.0, 5000.0, 1000.0],
+            area: Some([4000.0, 0.0, 4780.0, 1000.0]),
+            title_block: Some([4780.0, 0.0, 5000.0, 1000.0]),
+            ..region("E-92", "1", "E", "plan", 4000.0)
+        });
+        let census = device_census(&s, &job, &[], &[]);
+        let on = |sheet: &str, tag: &str| census.placed.iter().filter(|d| d.sheet == sheet && d.tag == tag).count();
+        let all: Vec<(String, String, [f64; 2])> = census.placed.iter().map(|d| (d.sheet.clone(), d.tag.clone(), d.at)).collect();
+        assert_eq!(on("E-91", "S"), 3, "the electrical plan's switches, none from its seal: {all:?} ({:?})", census.not_device);
+        assert_eq!(on("M-91", "S"), 0, "no switch on the mechanical plan: {all:?} ({:?})", census.not_device);
+        assert_eq!(on("M-91", "CD"), 2, "the mechanical plan's own legend marks: {all:?}");
+        assert_eq!(on("E-92", "S"), 1, "no switch in the title block: {all:?}");
+        assert!(census.placed.iter().all(|d| d.tag != "T"), "a seal's T is no device: {all:?}");
+        assert!(census.not_device.keys().any(|k| k.contains("one glyph per text")), "{:?}", census.not_device);
     }
 
     /// Q6638: the set's legend sheet, no plan the job loads, still speaks for the plans: its
