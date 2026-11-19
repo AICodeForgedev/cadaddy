@@ -124,15 +124,17 @@ fn redo_inside_a_routine_brings_back_the_last_u_first() {
 
 #[test]
 fn a_command_without_prompts_is_a_step_of_the_routine_too() {
-    // HATCHTOBACK runs as its JSON form from a routine; U takes it back, not the hatch.
+    // HATCHTOBACK runs as its JSON form from a routine; U takes it back, not the hatch. A new
+    // hatch is drawn at the back already, so DRAWORDER brings it to the front first.
     let mut s = Session::new();
     s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();
     let rect = handles(&s)[0];
     s.execute("hatch", &json!({ "handles": [rect.hex()], "pattern": "SOLID" })).unwrap();
-    let both = handles(&s);
-    assert_eq!(both.len(), 2);
+    let hatch = handles(&s).into_iter().find(|h| *h != rect).unwrap();
+    s.execute("draworder", &json!({ "handles": [hatch.hex()], "order": "front" })).unwrap();
+    assert_eq!(handles(&s), [rect, hatch]);
     s.cmdline("(progn (command \"_.HATCHTOBACK\") (command \"_.U\"))").unwrap();
-    assert_eq!(handles(&s), both);
+    assert_eq!(handles(&s), [rect, hatch]);
 }
 
 #[test]
