@@ -187,7 +187,7 @@ fn sheet_texts(d: &Drawing) -> Vec<Txt> {
             }
             _ => continue,
         };
-        if value.is_empty() || !at.is_finite() || !(h.is_finite() && h > 0.0) || !angle.is_finite() {
+        if value.is_empty() || !at.is_finite() || !h.is_finite() || h <= 0.0 || !angle.is_finite() {
             continue;
         }
         out.push(Txt { value, at, h, angle });
