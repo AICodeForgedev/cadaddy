@@ -4914,9 +4914,16 @@ fn device_census(
                 // A mark no legend lists, on an electrical plan, by a keynote's marker whose note
                 // names a device (`6` by `AC`: AIR CURTAIN RECEPTACLE ...) is that device, the note
                 // its basis: a schedule read off another sheet (which makes the legends strict)
-                // never drops it (Q6672).
+                // never drops it (Q6672). A receptacle's or a switch's designation (`WP`, `GFCI`)
+                // is no device's mark: the device is the symbol it is printed by.
                 let note = match &raw {
-                    TagVerdict::Unlisted(_) if electrical(&sheet) && kind.is_empty() && building_at(&sheet, [at.x, at.y]) => {
+                    TagVerdict::Unlisted(_)
+                        if electrical(&sheet)
+                            && kind.is_empty()
+                            && building_at(&sheet, [at.x, at.y])
+                            && receptacle_designations(&[tag.as_str()]).is_empty()
+                            && super::readers::switch_designation(tag).is_none() =>
+                    {
                         keyed_note(keyed(), *at, *tag_at)
                     }
                     _ => None,
@@ -46449,7 +46456,8 @@ mod tests {
     /// under it) by keynote `2`'s marker, the note AIR CURTAIN RECEPTACLE ... (a list drawn as a
     /// table: bare numbers, its column left of the title) is that receptacle on both counts, the
     /// note its basis and the air curtain its equipment; the `1` under the tag is no keynote's
-    /// marker (note 1 names a junction box). A mark with no note by it is still unlisted.
+    /// marker (note 1 names a junction box). A mark with no note by it is still unlisted, and a
+    /// receptacle's designation (`WP`) by the marker is no device of the note's.
     #[test]
     fn a_keyed_mark_on_a_power_plan_survives_the_second_count() {
         use cadaddy_mepfix::device_types::{Legend, LegendRow};
@@ -46466,12 +46474,13 @@ mod tests {
             ("ELECTRICAL KEY NOTES", 900.0, 600.0, 4.0),
             ("1", 884.0, 590.0, 2.0),
             ("RUN 3/4 INCH CONDUIT TO ACCESSIBLE JUNCTION BOX", 891.6, 590.0, 2.0),
-            ("2", 884.0, 580.0, 2.0),
-            ("AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH", 891.6, 580.0, 2.0),
-            ("INSTALLATION WITH THE MECHANICAL CONTRACTOR.", 891.6, 576.5, 2.0),
+            // A blank row between the notes, as a table draws them.
+            ("2", 884.0, 581.0, 2.0),
+            ("AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH", 891.6, 581.0, 2.0),
+            ("INSTALLATION WITH THE MECHANICAL CONTRACTOR.", 891.6, 577.5, 2.0),
         ];
         let lo = s.doc().map_or(0, |d| d.handseed);
-        add_sheet(&mut s, &texts, &[("AC", 100.0, 300.0), ("ZQ", 400.0, 300.0)]);
+        add_sheet(&mut s, &texts, &[("AC", 100.0, 300.0), ("ZQ", 400.0, 300.0), ("WP", 88.0, 300.0)]);
         let hi = s.doc().map_or(0, |d| d.handseed);
         job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
         job.sheet_regions.push(SheetRegion {
@@ -46488,7 +46497,9 @@ mod tests {
         });
         // The schedule on a sheet not loaded: one luminaire type.
         let rows: BTreeMap<String, LegendRow> =
-            [("LA-1".to_string(), LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: "LED STRIP 120V".into() })].into_iter().collect();
+            [("LA-1".to_string(), LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: "LED STRIP 120V".into() })]
+                .into_iter()
+                .collect();
         let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows };
         let first = device_census(&s, &job, &[], &[]);
         let second = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
@@ -46504,8 +46515,38 @@ mod tests {
                 assert_eq!(dv.circuit, "P1-7", "{dv:?}");
             }
         }
-        // A mark no note or legend speaks for: still a question on the second count.
-        assert!(second.unlisted.contains_key("ZQ") && !second.placed.iter().any(|d| d.tag == "ZQ"), "{:?}", second.placed);
+        // A mark no note or legend speaks for is still unlisted on the second count (printed once:
+        // stray lettering), no device.
+        assert!(second.stray.contains("ZQ") && !second.placed.iter().any(|d| d.tag == "ZQ"), "{:?} {:?}", second.placed, second.stray);
+        // A weatherproof designation by the same marker is no device the note names.
+        assert!(!second.placed.iter().any(|d| d.tag == "WP"), "{:?}", second.placed);
+    }
+
+    /// A power plan's keynote markers (Q6672): the `2` over the `AC` tag is keynote 2's marker,
+    /// the note naming a receptacle; the `1` right under the tag is the air curtain's number, no
+    /// marker of note 1.
+    #[test]
+    fn a_power_plans_keynote_markers_leave_an_equipment_number_alone() {
+        use cadaddy_mepfix::sheet_facts::TextItem;
+        let ti = |v: &str, x: f64, y: f64, h: f64| TextItem { value: v.into(), at: cadaddy_geom::Vec2::new(x, y), height: h, rotation: 0.0 };
+        let texts = vec![
+            ti("1", 100.3, 296.2, 2.0),
+            ti("2", 100.0, 307.0, 2.0),
+            ti("P1-7", 106.0, 300.0, 2.0),
+            ti("ELECTRICAL KEY NOTES", 900.0, 600.0, 4.0),
+            ti("1", 884.0, 590.0, 2.0),
+            ti("RUN 3/4 INCH CONDUIT TO ACCESSIBLE JUNCTION BOX", 891.6, 590.0, 2.0),
+            ti("2", 884.0, 581.0, 2.0),
+            ti("AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH", 891.6, 581.0, 2.0),
+        ];
+        let tags = vec![ti("AC", 100.0, 300.0, 2.0)];
+        let d = cadaddy_doc::Drawing::default();
+        let lists = super::super::keynotes::any_lists(&texts);
+        let got = sheet_keynotes(&d, "E-1", &[], &texts, &tags);
+        let found: Vec<(String, Option<&str>)> = got.iter().map(|k| (k.number.clone(), k.kind.map(|x| x.0))).collect();
+        assert_eq!(found, vec![("2".to_string(), Some("receptacle"))], "{got:?} lists {lists:?}");
+        let near = keyed_note(&got, cadaddy_geom::Vec2::new(100.0, 300.0), Some((cadaddy_geom::Vec2::new(100.0, 300.0), 2.0)));
+        assert!(near.is_some_and(|k| k.cite.starts_with("E-1 keynote 2: AIR CURTAIN")), "{near:?}");
     }
 
     /// The device a keynote names first, by the legend rows' words (rules data); a note naming
