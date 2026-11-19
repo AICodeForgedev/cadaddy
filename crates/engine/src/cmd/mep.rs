@@ -185,6 +185,31 @@ pub(crate) fn seat_in_plenum_under(sp: &mut BuildingSpec, more: &[cadaddy_walk3d
             moved += 1;
         }
     }
+    // A manifold (and its valve) the rules hang over the ceiling: just over the ceiling where it
+    // is, under the floor above.
+    let over: Vec<Option<(f64, f64)>> = sp
+        .mep
+        .equipment
+        .iter()
+        .map(|e| {
+            if !super::manifolds::seats_in_plenum(e) {
+                return None;
+            }
+            let l = sp.level(&e.level).filter(|l| !super::wallgen::roof_level(&sp.levels, &l.name))?;
+            let here = areas.get(&l.name.to_ascii_lowercase()).unwrap_or(&none);
+            let mid = Vec2::new((e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0);
+            let c = here.iter().find(|(o, _)| cadaddy_geom::point_in_polygon(o, mid)).map_or(l.ceiling_ft, |a| a.1);
+            (c.is_finite() && c > 0.0 && l.height_ft.is_finite()).then_some((c, l.height_ft))
+        })
+        .collect();
+    for (e, o) in sp.mep.equipment.iter_mut().zip(over) {
+        let Some((c, h)) = o else { continue };
+        let seated = (c + PLENUM_CLEAR_FT).min(h - SLAB_FT - e.height_ft.max(0.0)).max(0.0);
+        if seated.is_finite() && (seated - e.bottom_ft).abs() > 1e-9 {
+            e.bottom_ft = seated;
+            moved += 1;
+        }
+    }
     moved
 }
 
@@ -3966,6 +3991,11 @@ pub(crate) fn equipment_plan(
             EquipmentPlan { a: mid - along, b: mid + along, depth: dp, face: Some(f), correction }
         }
         None => {
+            // A drawn manifold bar: turned with its bar, its drawn length.
+            if let Some((len, depth, deg)) = super::manifolds::drawn_axis(e, upf) {
+                let (c, d) = ((lo + hi) * 0.5, Vec2::from_angle(deg.to_radians()));
+                return EquipmentPlan { a: c - d * (len / 2.0), b: c + d * (len / 2.0), depth, face: None, correction: None };
+            }
             let cy = (lo.y + hi.y) / 2.0;
             EquipmentPlan { a: Vec2::new(lo.x, cy), b: Vec2::new(hi.x, cy), depth: hi.y - lo.y, face: None, correction: None }
         }
