@@ -13219,6 +13219,20 @@ fn products_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value) {
     );
     report_progress(s, json!({"step": "products", "elements": v.get("elements")}), &line);
     s.echo(line);
+    // Which specification files were read, the sections each gave, and those left out (Q6681).
+    let each =
+        |k: &str, f: &dyn Fn(&Value) -> String| -> Vec<String> { v.get(k).and_then(Value::as_array).into_iter().flatten().take(40).map(f).collect() };
+    let read_files = each("files_read", &|f| format!("{} ({} sections)", f["file"].as_str().unwrap_or("?"), f["sections"].as_u64().unwrap_or(0)));
+    let left_out = each("files_skipped", &|f| format!("{} ({})", f["file"].as_str().unwrap_or("?"), f["why"].as_str().unwrap_or("")));
+    if !read_files.is_empty() || !left_out.is_empty() {
+        let line = format!(
+            "  specification files read: {}; left out: {}",
+            if read_files.is_empty() { "none".to_string() } else { read_files.join("; ") },
+            if left_out.is_empty() { "none".to_string() } else { left_out.join("; ") }
+        );
+        report_progress(s, json!({"step": "products", "files_read": v.get("files_read"), "files_skipped": v.get("files_skipped")}), &line);
+        s.echo(line);
+    }
     // The plumbing fixtures' products (Q6205).
     if let Some(pl) = v.get("plumbing").filter(|pl| pl.get("fixtures").is_some()) {
         let n = |k: &str| pl.get(k).and_then(Value::as_u64).unwrap_or(0);
