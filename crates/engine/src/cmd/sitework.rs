@@ -2267,8 +2267,9 @@ pub(crate) fn pole_light<'a>(sp: &'a BuildingSpec, mark: &str) -> Option<&'a cad
     if ty.is_empty() {
         return None;
     }
-    sp.mep.pole_lights.iter().find(|p| p.label == ty).or_else(|| {
-        match sp.mep.pole_lights.iter().filter(|p| p.fixture == ty).collect::<Vec<_>>().as_slice() {
+    let key = mark_key(&ty);
+    sp.mep.pole_lights.iter().find(|p| p.label == ty || mark_key(&p.label) == key).or_else(|| {
+        match sp.mep.pole_lights.iter().filter(|p| p.fixture == ty || mark_key(&p.fixture) == key).collect::<Vec<_>>().as_slice() {
             [only] => Some(*only),
             _ => None,
         }
@@ -2581,8 +2582,11 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             if !placed && !key.is_empty() && building.len() >= 3 {
                 // On its wall: its row's words or code say so, or no row mounts it and it is drawn
                 // by the wall (`pole_clear_source`).
+                // A luminaire table's mounting (`ON BUILDING`) and height govern (Q6787's table).
+                let pl_words = pl.filter(|_| pl_building).map(|p| format!("{} {}", p.pole, p.description).to_ascii_uppercase()).unwrap_or_default();
+                let pl_height = pl.filter(|_| pl_building).and_then(|p| p.mounting_height_ft).filter(|m| m.is_finite() && *m > 0.0);
                 let on_wall = (!drawn_on && !row_building)
-                    || words_of(&words).iter().any(|w| r.building_light.wall_words.iter().any(|x| x == w))
+                    || words_of(&format!("{words} {pl_words}")).iter().any(|w| r.building_light.wall_words.iter().any(|x| x == w))
                     || words_of(&install_up).iter().any(|w| w.len() <= 3 && r.building_light.wall_letters.iter().any(|x| w.contains(x.as_str())));
                 let spots: Vec<[f64; 2]> = if l.heads_at.is_empty() { vec![l.at] } else { l.heads_at.clone() };
                 for at in spots.into_iter().take(r.max_heads.max(1)) {
@@ -2590,7 +2594,11 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
                     let Some(q) = (if drawn_on { Some(drawn) } else { nearest_on(&building, drawn) }) else { continue };
                     let q_ft = [q[0] / upf, q[1] / upf];
                     let mut b = ElementTag { id: format!("device:{slab}:{:.1},{:.1}", q_ft[0], q_ft[1]), at_ft: q_ft, ..e.clone() };
-                    if on_wall {
+                    if let (true, Some(m), Some(p)) = (on_wall, pl_height, pl) {
+                        b.set("mount", "wall", "schedule");
+                        b.set("mount_height_in", ft(m * 12.0), "schedule");
+                        b.set("mount_height_note", format!("schedule: {} ft above grade, {} {} ({})", ft(m), p.source, p.label, p.pole), "schedule");
+                    } else if on_wall {
                         b.set("mount", "wall", "rule");
                         b.set("mount_height_in", ft(r.building_light.wall_height_in), "rule");
                         b.set("mount_height_note", format!("rule: {}", r.building_light.height_source), "rule");
@@ -2601,8 +2609,12 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
                     b.set(
                         "position_basis",
                         format!(
-                            "derived: drawn on {placed_by} {} ft from the building, put on its outline at the nearest point ({})",
-                            ft(dist(drawn, q) / upf),
+                            "derived: drawn on {placed_by} {} ({})",
+                            if drawn_on {
+                                "on the building, where it is drawn".to_string()
+                            } else {
+                                format!("{} ft from the building, put on its outline at the nearest point", ft(dist(drawn, q) / upf))
+                            },
                             r.building_light.source
                         ),
                         "rule",
@@ -5117,6 +5129,25 @@ mod tests {
         placed.tags.push(e);
         let built = plan(&placed, &read, &fit, "Level 1", &mut Seq::default());
         assert_eq!(built.lights_built_on_building, 1);
+        // A luminaire table mounting a type on the building at a height: on the wall at it.
+        let mut tabled = sp.clone();
+        tabled.mep.pole_lights.push(cadaddy_walk3d::PoleLightType {
+            label: "C1".into(),
+            fixture: "C1".into(),
+            pole: "ON BUILDING".into(),
+            mounting_height_ft: Some(18.0),
+            heads: 1,
+            source: "E-601 LUMINAIRE TABLE".into(),
+            ..cadaddy_walk3d::PoleLightType::default()
+        });
+        let built = plan(&tabled, &read, &fit, "Level 1", &mut Seq::default());
+        let c1: Vec<(String, String)> = built
+            .tags
+            .iter()
+            .filter(|t| t.fields.get("type").is_some_and(|f| f.value == "(C1)"))
+            .map(|t| (mount(t), t.fields.get("mount_height_in").map(|f| f.value.clone()).unwrap_or_default()))
+            .collect();
+        assert_eq!(c1, [("wall".to_string(), "216".to_string())]);
     }
 
     /// fix-site-poles-followup: a count before the mark is the pole's heads (`(2)Q`); a height after
