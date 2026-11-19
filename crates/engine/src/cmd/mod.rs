@@ -116,7 +116,6 @@ mod roofitems;
 pub(crate) mod roomfit;
 pub mod schedequip;
 pub mod schedules;
-pub mod windowtypes;
 pub mod scope;
 mod setbylayer;
 pub(crate) mod sheetreg;
@@ -127,6 +126,7 @@ pub mod tags;
 pub(crate) mod trusslayout;
 mod vpsync;
 pub mod wholejob;
+pub mod windowtypes;
 pub mod wordrules;
 mod xplode;
 /// The layers a layer filter shows (the Layer Properties Manager's filter tree).
