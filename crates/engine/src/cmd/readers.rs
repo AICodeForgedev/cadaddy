@@ -219,6 +219,7 @@ fn current_plan(s: &Session, level: Option<&str>) -> Result<Option<(super::print
                 label_at: None,
                 spot: String::new(),
                 template: f("typical_view"),
+                registration: f("typical_view_fit"),
                 circuit_basis: f("circuit_basis"),
                 circuit_review: String::new(),
                 hoistway: String::new(),
@@ -1698,6 +1699,10 @@ pub struct ReadDevice {
     /// type. Empty: read for its own room (its floor's plan, or a view of its own room).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub template: String,
+    /// How its view was laid into its room (stamped from a typical or one-room view): the turn,
+    /// the fit's residual on the room's linework, a symmetric room's other turn and what chose.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub registration: String,
     /// Where its circuit and switch leg came from when its typical view's labels gave way: its
     /// room's own floor plan tags it (that floor's panel), the view's labels kept in the note.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1967,6 +1972,9 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         // (the view's labels in the note), or its view's label asked about.
         if !dv.template.is_empty() {
             e.set("typical_view", dv.template.clone(), "plan");
+        }
+        if !dv.registration.is_empty() {
+            e.set("typical_view_fit", dv.registration.clone(), "plan");
         }
         if !dv.circuit_basis.is_empty() {
             e.set("circuit_basis", dv.circuit_basis.clone(), "plan");
