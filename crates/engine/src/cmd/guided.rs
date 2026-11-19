@@ -9552,8 +9552,18 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                             before,
                             after
                         ));
-                        let diffs: Vec<String> =
-                            sized.resized.iter().take(20).map(|r| format!("{}: {} → {} ({})", r.tag, r.was, r.now, r.source)).collect();
+                        let diffs: Vec<String> = sized
+                            .resized
+                            .iter()
+                            .take(20)
+                            .map(|r| {
+                                if r.row.is_empty() {
+                                    format!("{}: {} → {} ({})", r.tag, r.was, r.now, r.source)
+                                } else {
+                                    format!("{}: {} → {} ({}, row \"{}\")", r.tag, r.was, r.now, r.source, r.row)
+                                }
+                            })
+                            .collect();
                         if !diffs.is_empty() {
                             job.add_finding(
                                 StageName::BimBuild,
@@ -10667,10 +10677,17 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             }
             progress_line(&format!("  filled in where no plan connects it: {filled}"));
         }
-        // The drainage as it is installed: falling at its code slope, the lowest floor's under
-        // its slab; each stack one riser through the floors it serves.
+        // The falls the documents ask of the gravity pipes (their slope notes), over the code's.
+        let slopes = drain_slope_notes(s.doc()?, job);
+        if !slopes.notes.is_empty() {
+            let said: Vec<String> =
+                slopes.notes.iter().take(12).map(|n| format!("{} {} in/ft for {}", n.sheet, n.in_per_ft, n.services.join("/"))).collect();
+            progress_line(&format!("  slope notes: {} ({})", slopes.notes.len(), said.join("; ")));
+        }
+        // The drainage as it is installed: falling at its documents' or code's slope, the lowest
+        // floor's under its slab; each stack one riser through the floors it serves.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let drains = super::plumbing::drainage(&mut sp);
+            let drains = super::plumbing::drainage(&mut sp, &slopes);
             let stacks = super::plumbing::continuous_risers(&mut sp);
             s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             progress_line(&format!("  drainage: {drains}; stacks through the floors: {stacks}"));
@@ -10679,7 +10696,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         // connection's vertical leg to the run that serves it (after the stacks are joined: a
         // fixture's leg is not a stack, though the fixtures stack).
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let carried = super::plumbing::drain_stacks(&mut sp, &same_storey);
+            let carried = super::plumbing::drain_stacks(&mut sp, &same_storey, &slopes);
             let n = |k: &str| carried.get(k).and_then(Value::as_u64).unwrap_or(0);
             if n("stacks") + n("joined_by_arm") + n("offsets") > 0 {
                 job.add_finding(
@@ -10706,31 +10723,23 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 );
             }
             progress_line(&format!("  stacks for the storeys' drains no stack serves: {carried}"));
+            // Every gravity drain falling toward its outlet, before the vent stacks find the
+            // drains at their feet and the fixtures' arms are laid to the heights it ends at (Q6760).
+            let falls = super::plumbing::fall_to_outlets(&mut sp, &same_storey, &slopes);
+            progress_line(&format!("  gravity drains falling to their outlets: {falls}"));
             // The vent stacks down through the storeys whose drainage they vent, from their
             // connection, and up through the roof, before the fixtures' vents look for them.
             let vents = super::plumbing::vent_stacks(&mut sp, &same_storey);
             progress_line(&format!("  vent stacks: {vents}"));
-            let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
+            let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in, &slopes);
             let bases = super::plumbing::vent_stack_bases(&mut sp, &same_storey);
             progress_line(&format!("  vent stack branches and bases: {bases}"));
             vent_stack_finding(job, &vents, &bases);
-            let vn = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
-            let vents_changed = ["carried_down", "joined_to_stack_below", "base_on_drainage_stack", "base_on_drain", "through_roof"]
-                .iter()
-                .map(|k| vn(&vents, k))
-                .sum::<u64>()
-                + vn(&bases, "base_at_branch");
-            if n("stacks")
-                + vents_changed
-                + n("joined_by_arm")
-                + n("offsets")
-                + legs.get("legs").and_then(Value::as_u64).unwrap_or(0)
-                + legs.get("arms").and_then(Value::as_u64).unwrap_or(0)
-                > 0
-            {
-                s.doc_mut()?.building_spec = Some(sp.to_json()).into();
-            }
+            s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             progress_line(&format!("  fixture legs (vertical pipe from each fixture's rough-in to its runs): {legs}"));
+            let check = super::plumbing::slope_check(&sp, &slopes);
+            progress_line(&format!("  gravity pipe falls checked: {check}"));
+            slope_findings(job, &falls, &check);
         }
         // Each unit type: what its views show by kind against what each of its rooms holds.
         let unit_table = unit_type_table(job, &typical, &devices, &merged);
@@ -21576,6 +21585,103 @@ const MAX_STOREYS: usize = 500;
 /// Plumbing notes read for the water feed, at most.
 const MAX_FEED_NOTES_READ: usize = 2_000;
 
+/// The slope notes of the plumbing and mechanical sheets (Q6760): each of their notes with a fall
+/// per foot ([`super::plumbing::slope_notes`]), joined whole ([`super::keynotes::notes_matching`]),
+/// off the job's drawing (by each sheet's region) and off the notes and details sheets it doesn't
+/// hold (read again from their files).
+fn drain_slope_notes(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> super::plumbing::DrainSlopes {
+    let trade = |x: &str| x.eq_ignore_ascii_case("P") || x.eq_ignore_ascii_case("M");
+    let regions: Vec<&SheetRegion> = job.sheet_regions.iter().filter(|r| trade(&r.discipline)).take(MAX_LEVELS_REPORTED * 8).collect();
+    let mut by_sheet: BTreeMap<String, Vec<cadaddy_mepfix::sheet_facts::TextItem>> = BTreeMap::new();
+    if !regions.is_empty() {
+        for e in d.model.iter().take(MAX_ENTITIES_SCANNED) {
+            let (value, at, height, rotation) = match &e.kind {
+                cadaddy_doc::EntityKind::Text(t) => (&t.value, t.insert.xy(), t.height, t.rotation),
+                cadaddy_doc::EntityKind::MText(t) => (&t.contents, t.insert.xy(), t.height, t.rotation),
+                _ => continue,
+            };
+            if value.trim().is_empty() || !at.is_finite() || !height.is_finite() || height <= 0.0 {
+                continue;
+            }
+            let Some(r) = regions.iter().find(|r| r.in_area([at.x, at.y])) else { continue };
+            let texts = by_sheet.entry(r.number.clone()).or_default();
+            if texts.len() < MAX_FEED_SHEET_TEXTS {
+                texts.push(cadaddy_mepfix::sheet_facts::TextItem {
+                    value: value.trim().to_string(),
+                    at,
+                    height,
+                    rotation: if rotation.is_finite() { rotation } else { 0.0 },
+                });
+            }
+        }
+    }
+    let mut notes: Vec<(String, String)> = Vec::new();
+    for (sheet, texts) in &by_sheet {
+        for (_, text) in super::keynotes::notes_matching(texts, super::plumbing::slope_line) {
+            notes.push((sheet.clone(), text));
+        }
+    }
+    let held: BTreeSet<&str> = job.sheet_regions.iter().map(|r| r.number.as_str()).collect();
+    let want = |number: &str, discipline: &str, kind: &str, title: &str| {
+        let (kind, title) = (kind.to_ascii_lowercase(), title.to_ascii_uppercase());
+        trade(discipline)
+            && !held.contains(number)
+            && (kind.contains("note") || kind.contains("detail") || title.contains("NOTES") || title.contains("DETAILS"))
+    };
+    for (sheet, page) in pages_where(job, &want) {
+        let texts = cadaddy_mepfix::sheet_facts::texts(&page);
+        for (_, text) in super::keynotes::notes_matching(&texts, super::plumbing::slope_line) {
+            notes.push((sheet.clone(), text));
+        }
+    }
+    super::plumbing::DrainSlopes::of_notes(notes.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+}
+
+/// The findings of the gravity pipes' falls (Q6760): the drains falling with no outlet found or
+/// toward one assumed, those hanging under the ceiling of the storey below once sloped, and any
+/// still flatter than their documents or code ask.
+fn slope_findings(job: &mut GuidedJob, falls: &Value, check: &Value) {
+    let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let assumed = falls.get("outlets").and_then(|o| o.get("assumed")).and_then(Value::as_u64).unwrap_or(0);
+    let listed = |v: &Value, k: &str| {
+        v.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(12).collect::<Vec<_>>().join("; ")
+    };
+    if assumed + n(falls, "no_outlet") + n(falls, "under_the_ceiling_below") > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!(
+                "Gravity drains: {} fall toward an outlet assumed, {} with none found, {} under the ceiling of the storey below once sloped",
+                assumed,
+                n(falls, "no_outlet"),
+                n(falls, "under_the_ceiling_below")
+            ),
+            &format!(
+                "Every gravity drain is built falling toward its outlet at its documents' or code's slope; where no stack, riser or laid drain takes it, toward the free end of its largest pipe. {}",
+                listed(falls, "under_the_ceiling_below_listed")
+            ),
+            2,
+            vec!["Check the assumed outlets against the riser diagrams; reroute or offset the drains that drop under the ceiling below".into()],
+            None,
+            false,
+        );
+    }
+    if n(check, "flatter_than_required") + n(check, "rising_along_flow") > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!(
+                "Gravity pipes flatter than required: {} (rising along their flow: {})",
+                n(check, "flatter_than_required"),
+                n(check, "rising_along_flow")
+            ),
+            &listed(check, "listed"),
+            2,
+            vec!["Each gravity pipe needs at least the slope its notes or the code ask".into()],
+            None,
+            false,
+        );
+    }
+}
+
 /// The plumbing sheets' notes on the job's drawing that may say how a floor's water is fed
 /// ([`super::waterfill::feed_line`]), each joined whole ([`super::keynotes::notes_matching`]),
 /// with the storeys of the plan they are on: a note in one view of a sheet of several plans is
@@ -22313,6 +22419,7 @@ fn fixture_legs_step(
     fits: &[super::fixturefit::Fit],
     schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
     rough_in: &[cadaddy_mepfix::fixture_schedule::ConnectionRow],
+    slopes: &super::plumbing::DrainSlopes,
 ) -> Value {
     let (fill, products) = (super::waterfill::rules(), super::plumbproducts::rules());
     let lowest = super::plumbing::lowest_storey(sp).map(|l| storey_key(&l));
@@ -22359,7 +22466,7 @@ fn fixture_legs_step(
         return json!({"legs": 0, "arms": 0});
     }
     let walls = d.map(|d| fixture_walls(d, sp, &fixtures)).unwrap_or_default();
-    let out = super::plumbing::fixture_legs(sp, &fixtures, &walls, &same_storey);
+    let out = super::plumbing::fixture_legs(sp, &fixtures, &walls, &same_storey, slopes);
     let n = |k: &str| out.get(k).and_then(Value::as_u64).unwrap_or(0);
     if n("legs") + n("arms") + n("unserved") > 0 {
         let ft = |k: &str| {
@@ -31866,6 +31973,9 @@ fn build_new_mep(
         }
     }
     sp.mep.runs.extend(runs.iter().cloned());
+    // Gravity drains laid now (the underground plan's, the site's) fall toward their outlets
+    // too (Q6760).
+    let runs = super::plumbing::settle_new_falls(&mut sp, runs.len(), &same_storey).unwrap_or(runs);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     build_runs(s, &sp, runs, new_equipment)
 }
@@ -38221,6 +38331,7 @@ fn roof_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
                         deck_status: None,
                         source: format!("truss layout {}", layout.doc.chars().take(120).collect::<String>()),
                         layout: Some(layout),
+                        area_members: Vec::new(),
                     });
                 }
             }
@@ -55390,6 +55501,10 @@ mod tests {
         t(&mut s, [1010.0, 20.0], "FLOOR DECK ON 16\" DEEP PREFABRICATED WOOD JOISTS @ 24\" OC, U.N.O.");
         t(&mut s, [1010.0, 40.0], "DBL. 16\" LVL @ 24\" OC.");
         t(&mut s, [1010.0, 50.0], "2X8 JOISTS");
+        // Q6742: members labelled over an area (a corridor's), twice; blocking is none.
+        t(&mut s, [1010.0, 60.0], "2X8 @ 16\" O.C.");
+        t(&mut s, [1050.0, 60.0], "2X8 @ 16\" O.C.");
+        t(&mut s, [1010.0, 70.0], "2X4 BLOCKING @ 48\" O.C.");
         // S-3 (levels 3 and 4, x 2000–2100).
         t(&mut s, [2010.0, 20.0], "11 7/8\" I-JOISTS @ 19.2\" OC TYP.");
         // A mechanical sheet of level 2 (x 3000–3100) names other joists: not the floor's.
@@ -55418,10 +55533,14 @@ mod tests {
         let f2 = sp.floor_framing_of("Level 2").expect("level 2 framed");
         assert_eq!((f2.member.as_str(), f2.depth_in, f2.spacing_in), ("joist", 16.0, 24.0), "{out}");
         assert!(f2.source.starts_with("S-2: FLOOR DECK"), "{}", f2.source);
+        let areas: Vec<(&str, f64, f64)> = f2.area_members.iter().map(|m| (m.size.as_str(), m.depth_in, m.spacing_in)).collect();
+        assert_eq!(areas, vec![("2X8", 7.25, 16.0)], "{out}");
+        assert!(f2.area_members.first().is_some_and(|m| m.source == "S-2: 2X8 @ 16\" O.C."), "{:?}", f2.area_members);
         for l in ["Level 3", "Level 4"] {
             let f = sp.floor_framing_of(l).expect("framed");
             assert_eq!((f.depth_in, f.spacing_in), (11.875, 19.2), "{l}");
             assert_eq!(f.depth_status, Some(cadaddy_walk3d::ValueStatus::Read));
+            assert!(f.area_members.is_empty(), "{l}");
         }
         assert!(sp.floor_framing_of("Level 1").is_none() && sp.floor_framing_of("Level 5").is_none() && sp.floor_framing_of("Roof").is_none());
         assert_eq!(out["floors"].as_array().map(Vec::len), Some(3), "{out}");
@@ -58750,7 +58869,7 @@ mod tub_drain_tests {
         // Its trap's leg stands at its drain, and its water's (its valve on the drain end's wall)
         // there too: none at its middle.
         let n2 = sp.mep.runs.len();
-        let _ = fixture_legs_step(&mut job, None, &mut sp, &devices, &fits, Some(&sch), &[]);
+        let _ = fixture_legs_step(&mut job, None, &mut sp, &devices, &fits, Some(&sch), &[], &crate::cmd::plumbing::DrainSlopes::default());
         let legs: Vec<&MepRun> = sp.mep.runs.iter().skip(n2).filter(|r| r.top_ft.is_some()).collect();
         let at = |r: &MepRun, p: [f64; 2]| r.points.first().is_some_and(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= 1.0);
         assert!(legs.iter().any(|r| r.system == "SAN" && at(r, [5.0, 15.0])), "the waste leg at the drain: {legs:?}");
@@ -58829,7 +58948,7 @@ mod wet_wall_leg_tests {
         let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
         let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
         let n0 = sp.mep.runs.len();
-        let out = fixture_legs_step(&mut job, Some(d), &mut sp, &devices, &[], Some(&sch), &[]);
+        let out = fixture_legs_step(&mut job, Some(d), &mut sp, &devices, &[], Some(&sch), &[], &crate::cmd::plumbing::DrainSlopes::default());
         let legs: Vec<&MepRun> = sp.mep.runs.iter().skip(n0).filter(|r| r.top_ft.is_some() && r.points.len() == 1).collect();
         assert_eq!(legs.len(), 4, "{out} {legs:?}");
         // CHECK: every vertical leg stands in the south partition (its middle line at y -2.25),

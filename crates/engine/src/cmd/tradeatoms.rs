@@ -64,6 +64,7 @@ mod firestopfollow;
 mod floors;
 pub(crate) mod headers;
 pub(crate) use floors::{clip_box, floor_top, roof_spans};
+pub(crate) use layout::sawn;
 mod layout;
 mod openings;
 mod rooms;
@@ -405,8 +406,14 @@ pub(crate) struct Piece {
     pub touches: Vec<Handle>,
     /// Laid in by a rule where no document lists it: the rule (its provenance is inferred).
     pub inferred: Option<String>,
+    /// Laid out from a document's note by a rule (a framing plan's `2X8 @ 16" O.C.` over an
+    /// area): the note and the rule (its provenance is derived). `inferred` wins when both are set.
+    pub derived: Option<String>,
     /// A body that is not boxes (a slab's outline, a room's floor).
     pub custom: Option<Mesh>,
+    /// The stacking move of the level it was laid on, for a piece with no host laid in a model
+    /// already stacked (a riser's floor firestop): recorded as its host's would be.
+    pub stacked: Option<Vec2>,
 }
 
 impl Piece {
@@ -578,12 +585,17 @@ pub(crate) fn emit(d: &mut Drawing, batch: &Batch) -> Emitted {
         let mut tags = tags;
         // Laid out over its host as built (stacked): the host's stacking move with it, so a view
         // or export that stacks the levels never moves the piece twice (Q6689).
-        let stacked = p.host.and_then(|h| d.model.get(h)).map(|e| super::bspec::stacked_by(e)).filter(|o| o.is_finite() && o.len() > 1e-9);
+        let stacked = p
+            .stacked
+            .or_else(|| p.host.and_then(|h| d.model.get(h)).map(|e| super::bspec::stacked_by(e)))
+            .filter(|o| o.is_finite() && o.len() > 1e-9);
         if let Some(o) = stacked {
             tags.push(t(1000, format!("{}:{},{}", super::bspec::STACKED, o.x, o.y)));
         }
         if let Some(basis) = &p.inferred {
             tags.extend(super::provenance::tags(cadaddy_walk3d::Made::Inferred, basis));
+        } else if let Some(basis) = &p.derived {
+            tags.extend(super::provenance::tags(cadaddy_walk3d::Made::Derived, basis));
         }
         let ps = piece_props(p);
         let xdata = props::write(&tags, &ps);
@@ -753,12 +765,21 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     let emitted = emit(d, &batch);
     let rows = super::mepatoms::reindex(d);
     let total: usize = emitted.by_trade.values().flat_map(|m| m.values()).sum();
+    let mut checks = batch.checks;
+    // Every firestop checked against its penetrant and the assembly it seals, the failing ones
+    // laid again (Q6815).
+    if only.is_none_or(|o| o.contains("firestopping")) {
+        let c = firestopfollow::check_and_relay(d, sp);
+        if c.checked > 0 {
+            checks.insert("firestops".into(), c.json());
+        }
+    }
     json!({
         "tradePieces": total,
         "tradePiecesByTrade": emitted.by_trade,
         "tradeNotes": batch.notes.iter().take(40).collect::<Vec<_>>(),
         "tradesMissing": batch.missing,
-        "tradeChecks": batch.checks,
+        "tradeChecks": checks,
         "tradeIndexRows": rows,
         "tradeMs": (started.elapsed().as_secs_f64() * 1000.0).round(),
         "shearWalls": shear_walls,
