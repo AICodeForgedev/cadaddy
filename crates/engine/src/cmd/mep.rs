@@ -785,10 +785,11 @@ fn wall_faces(chains: &[(Vec<Vec2>, Vec<Handle>)], grey: &[bool], upf: f64) -> V
         .collect()
 }
 
-/// Whether a plan draws its pipes double (its `twin` middles) by its labels (`at`): unless more
-/// of them are lettered on (within `on` of) its single lines (`single`, at least `reach` long, none
-/// of them a double line's edge) than lie within `reach` of its double lines (a riser diagram or a
-/// fixture drawn double beside single-line piping).
+/// Whether a plan draws its pipes double (its `twin` middles) by its labels (`at`): when more of
+/// them lie within `reach` of its double lines than are lettered on (within `on` of) its single
+/// lines (`single`, at least `reach` long, none of them a double line's edge), or none lies by
+/// either. Else it is single-line (a riser diagram or a fixture drawn double beside single-line
+/// piping; one label each way, Q6756).
 fn twin_by_labels(twin: &[(Vec<Vec2>, Vec<Handle>)], single: &[(Vec<Vec2>, Vec<Handle>)], at: &[Vec2], reach: f64, on: f64) -> bool {
     let edges: std::collections::HashSet<Handle> = twin.iter().flat_map(|(_, hs)| hs.iter().copied()).collect();
     let near = |p: Vec2, pts: &[Vec2], d: f64| pts.windows(2).any(|w| matches!(w, [a, b] if seg_dist(p, *a, *b) <= d));
@@ -797,7 +798,10 @@ fn twin_by_labels(twin: &[(Vec<Vec2>, Vec<Handle>)], single: &[(Vec<Vec2>, Vec<H
         single.iter().filter(|(pts, hs)| long(pts) && !hs.iter().all(|h| edges.contains(h))).map(|(pts, _)| pts.as_slice()).collect();
     let on_twin = at.iter().filter(|p| twin.iter().any(|(pts, _)| near(**p, pts, reach))).count();
     let on_single = at.iter().filter(|p| !twin.iter().any(|(pts, _)| near(**p, pts, reach)) && singles.iter().any(|pts| near(**p, pts, on))).count();
-    on_single <= on_twin
+    // More of its labels on its double lines, or none on either (the drawing's own way). A tie is
+    // no double-line plan: read so, its single lines (a gas pipe and its label beside one riser
+    // drawn double) would all be dropped (Q6756).
+    on_twin > on_single || (on_twin == 0 && on_single == 0)
 }
 
 fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -5604,6 +5608,45 @@ mod printed_plan_tests {
             .line((720.0, 240.0), (720.0, 244.5), "PDF-GEOMETRY", BLACK);
         let (ft, _) = feet(&p.read(PlanTitle::default()), "SAN");
         assert!((ft - 40.0).abs() < 0.5, "{ft}");
+    }
+
+    /// Q6756: a single-line gas pipe with its label, and a piece drawn double (a riser diagram's
+    /// pipe drawn to scale, 60' of it) whose own label (`3" VENT TO …`, a size with its system
+    /// written out: a tag since Q6716) is lettered on it. One label each way is no plan that draws
+    /// its pipes double: read single-line, the gas pipe is kept (the tie made it a double-line
+    /// plan, and every single line on it was dropped).
+    #[test]
+    fn one_label_on_a_double_piece_leaves_a_single_line_plan_single_line() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 2.0), "1\" GAS")
+            .line((0.0, 240.0), (720.0, 240.0), "PDF-GEOMETRY", BLACK)
+            .line((0.0, 244.5), (720.0, 244.5), "PDF-GEOMETRY", BLACK)
+            .line((0.0, 240.0), (0.0, 244.5), "PDF-GEOMETRY", BLACK)
+            .line((720.0, 240.0), (720.0, 244.5), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 246.0), "3\" VENT TO ROOF ABOVE");
+        let runs = p.read(PlanTitle::default());
+        let (gas, sizes) = feet(&runs, "G");
+        assert!((gas - 40.0).abs() < 0.5 && sizes == [1.0], "the gas pipe: {runs:?}");
+        // (Read single-line, the double piece's edges are lines its label names.)
+        let (vent, _) = feet(&runs, "V");
+        assert!(vent > 0.0 && vent <= 121.0, "the vent's piece: {runs:?}");
+    }
+
+    /// Q6756: the plan draws its pipes double when more of its labels lie on its double lines
+    /// than on its single ones, or no label lies on either; a tie is a single-line plan.
+    #[test]
+    fn a_plan_is_double_line_by_more_of_its_labels() {
+        let run = |y: f64, h: u64| (vec![Vec2::new(0.0, y), Vec2::new(480.0, y)], vec![Handle(h)]);
+        let twin = vec![run(240.0, 1)];
+        let single = vec![run(0.0, 2)];
+        let (on_twin, on_single) = (Vec2::new(100.0, 241.0), Vec2::new(100.0, 1.0));
+        assert!(twin_by_labels(&twin, &single, &[on_twin], 24.0, 12.0));
+        assert!(!twin_by_labels(&twin, &single, &[on_single], 24.0, 12.0));
+        assert!(!twin_by_labels(&twin, &single, &[on_twin, on_single], 24.0, 12.0), "a tie");
+        assert!(twin_by_labels(&twin, &single, &[on_twin, on_twin, on_single], 24.0, 12.0));
+        assert!(twin_by_labels(&twin, &single, &[], 24.0, 12.0), "no labels: the drawing's own way");
     }
 
     /// A fixture tag's oval (closed, small) by a pipe's tag is no pipe.
