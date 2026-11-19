@@ -385,6 +385,36 @@ const PARALLEL_TOL: f64 = 0.12;
 /// Candidate places looked at per template in one view, at most.
 const MAX_ANCHORS: usize = 20_000;
 
+/// A turn counter-clockwise, by its cosine and sine: a quarter turn's exactly, or any angle's
+/// (a drawing turned the way it aims: a camera, fix-lv-keyed-marks-beside-drawing).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Turn {
+    c: f64,
+    s: f64,
+}
+
+impl Turn {
+    /// `k` quarters counter-clockwise (exact: no rounding in the sine and cosine).
+    fn quarter(k: u8) -> Turn {
+        match k % 4 {
+            1 => Turn { c: 0.0, s: 1.0 },
+            2 => Turn { c: -1.0, s: 0.0 },
+            3 => Turn { c: 0.0, s: -1.0 },
+            _ => Turn { c: 1.0, s: 0.0 },
+        }
+    }
+
+    /// `a` radians counter-clockwise.
+    fn of(a: f64) -> Turn {
+        Turn { c: a.cos(), s: a.sin() }
+    }
+
+    /// `v` turned.
+    fn apply(self, v: Vec2) -> Vec2 {
+        Vec2::new(v.x * self.c - v.y * self.s, v.x * self.s + v.y * self.c)
+    }
+}
+
 /// `v` turned `k` quarters counter-clockwise.
 fn quarter(v: Vec2, k: u8) -> Vec2 {
     match k % 4 {
@@ -415,15 +445,15 @@ fn parallel(u: Vec2, v: Vec2) -> bool {
 /// Whether the template, turned `k`, scaled `s` and its middle put at `t`, is all drawn in the
 /// scene: each circle by a circle of its size there, each straight piece by a parallel straight
 /// piece through both its ends and its middle.
-fn drawn_at(tp: &Template, scene: &Scene, k: u8, s: f64, t: Vec2) -> bool {
+fn drawn_at(tp: &Template, scene: &Scene, k: Turn, s: f64, t: Vec2) -> bool {
     let tol = PIECE_TOL * tp.size * s;
     tp.pieces.iter().all(|p| match *p {
         Piece::Round(c, r) => {
-            let c = t + quarter(c, k) * s;
+            let c = t + k.apply(c) * s;
             scene.near(c, tol).into_iter().any(|q| matches!(*q, Piece::Round(qc, qr) if qc.dist(c) <= tol && (qr - r * s).abs() <= tol))
         }
         Piece::Seg(a, b) => {
-            let (a, b) = (t + quarter(a, k) * s, t + quarter(b, k) * s);
+            let (a, b) = (t + k.apply(a) * s, t + k.apply(b) * s);
             let m = (a + b) * 0.5;
             let on = |p: Vec2| {
                 scene.near(p, tol).into_iter().any(|q| matches!(*q, Piece::Seg(qa, qb) if parallel(qb - qa, b - a) && seg_dist(p, qa, qb) <= tol))
@@ -436,14 +466,14 @@ fn drawn_at(tp: &Template, scene: &Scene, k: u8, s: f64, t: Vec2) -> bool {
 /// Whether each of the template's circles and lines (its straight pieces on one line taken
 /// together) is drawn by a piece of its own in the scene, at the turn, scale and place given: a
 /// drawing of three bars is no template of four, however near each other its bars are.
-fn drawn_apart(tp: &Template, scene: &Scene, k: u8, s: f64, t: Vec2) -> bool {
+fn drawn_apart(tp: &Template, scene: &Scene, k: Turn, s: f64, t: Vec2) -> bool {
     let tol = PIECE_TOL * tp.size * s;
     let placed: Vec<Piece> = tp
         .pieces
         .iter()
         .map(|p| match *p {
-            Piece::Round(c, r) => Piece::Round(t + quarter(c, k) * s, r * s),
-            Piece::Seg(a, b) => Piece::Seg(t + quarter(a, k) * s, t + quarter(b, k) * s),
+            Piece::Round(c, r) => Piece::Round(t + k.apply(c) * s, r * s),
+            Piece::Seg(a, b) => Piece::Seg(t + k.apply(a) * s, t + k.apply(b) * s),
         })
         .collect();
     // The template's lines: its straight pieces grouped where they lie on one line.
@@ -539,17 +569,30 @@ fn distinct(wants: &[BTreeSet<usize>]) -> bool {
 /// checked. Where two templates are found at one place the one of more pieces stays (the more
 /// detailed symbol).
 pub(crate) fn find_symbols(templates: &[Template], scene: &Scene, area: [f64; 4], text_h: f64) -> Vec<Found> {
-    find_symbols_with(templates, scene, area, text_h, false)
+    find_symbols_with(templates, scene, area, text_h, false, &|_| true)
 }
 
 /// [`find_symbols`], each template's circles and lines drawn by pieces of their own
 /// ([`drawn_apart`]): for a set's symbol table, whose library and legend drawings differ by a
 /// bar where a typical room's few views don't.
 pub(crate) fn find_symbols_apart(templates: &[Template], scene: &Scene, area: [f64; 4], text_h: f64) -> Vec<Found> {
-    find_symbols_with(templates, scene, area, text_h, true)
+    find_symbols_with(templates, scene, area, text_h, true, &|_| true)
 }
 
-fn find_symbols_with(templates: &[Template], scene: &Scene, area: [f64; 4], text_h: f64, apart: bool) -> Vec<Found> {
+/// [`find_symbols_apart`], each copy found kept only when `accept` takes it, before two found at
+/// one place are weighed: a drawing several legend rows share, told apart by the letters in it,
+/// is the row its letters are (fix-lv-keyed-marks-beside-drawing).
+pub(crate) fn find_symbols_apart_where(
+    templates: &[Template],
+    scene: &Scene,
+    area: [f64; 4],
+    text_h: f64,
+    accept: &dyn Fn(&Found) -> bool,
+) -> Vec<Found> {
+    find_symbols_with(templates, scene, area, text_h, true, accept)
+}
+
+fn find_symbols_with(templates: &[Template], scene: &Scene, area: [f64; 4], text_h: f64, apart: bool, accept: &dyn Fn(&Found) -> bool) -> Vec<Found> {
     let inside = |p: Vec2| p.x >= area[0] && p.x <= area[2] && p.y >= area[1] && p.y <= area[3];
     let mut found: Vec<(Found, usize, f64)> = Vec::new();
     for (ti, tp) in templates.iter().enumerate() {
@@ -607,8 +650,10 @@ fn find_symbols_with(templates: &[Template], scene: &Scene, area: [f64; 4], text
             if !inside(t) || found.iter().any(|(f, _, _)| f.template == ti && f.at.dist(t) <= 0.5 * tp.size * s) {
                 continue;
             }
-            if drawn_at(tp, scene, k, s, t) && (!apart || drawn_apart(tp, scene, k, s, t)) {
-                found.push((Found { at: t, template: ti, size: tp.size * s, turn: k }, tp.pieces.len(), drawn_length(tp) * s));
+            let turn = Turn::quarter(k);
+            let f = Found { at: t, template: ti, size: tp.size * s, turn: k };
+            if drawn_at(tp, scene, turn, s, t) && (!apart || drawn_apart(tp, scene, turn, s, t)) && accept(&f) {
+                found.push((f, tp.pieces.len(), drawn_length(tp) * s));
             }
         }
     }
@@ -625,6 +670,81 @@ fn find_symbols_with(templates: &[Template], scene: &Scene, area: [f64; 4], text
         }
     }
     kept
+}
+
+/// A copy of a template found turned any angle ([`find_turned_near`]): its middle, its size,
+/// and its turn from the template's drawing (radians counter-clockwise, in `[0, 2π)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FoundTurned {
+    pub at: Vec2,
+    pub size: f64,
+    pub angle: f64,
+}
+
+impl FoundTurned {
+    /// The quarter turn nearest its angle (0 to 3).
+    pub(crate) fn quarter(&self) -> u8 {
+        let q = (self.angle / std::f64::consts::FRAC_PI_2).round();
+        if q.is_finite() { (q.rem_euclid(4.0)) as u8 } else { 0 }
+    }
+}
+
+/// Candidate places looked at about one point, at most.
+const MAX_TURNED_TRIES: usize = 2_000;
+
+/// The copies of `tp` drawn turned ANY angle (a camera drawn the way it aims) with their middle
+/// within `reach` of `around` (a key printed by them, fix-lv-keyed-marks-beside-drawing), in a
+/// scene lettered `text_h` high: the template's longest straight piece laid on each straight piece
+/// of that length or so near the point, both ways along it, then the rest checked as
+/// [`find_symbols_apart`] does (each of its lines and circles drawn by a piece of its own).
+/// Nearest the point first; two within half a copy of each other are one.
+pub(crate) fn find_turned_near(tp: &Template, scene: &Scene, around: Vec2, reach: f64, text_h: f64) -> Vec<FoundTurned> {
+    let unit = text_h / tp.text_h;
+    if !(unit.is_finite() && unit > 0.0 && reach.is_finite() && reach > 0.0 && around.is_finite()) {
+        return Vec::new();
+    }
+    let scales = (MIN_SCALE * unit)..=(MAX_SCALE * unit);
+    let Some((a, b)) = tp
+        .pieces
+        .iter()
+        .filter_map(|p| if let Piece::Seg(a, b) = *p { Some((a, b)) } else { None })
+        .max_by(|x, y| x.0.dist(x.1).total_cmp(&y.0.dist(y.1)))
+    else {
+        return Vec::new();
+    };
+    let along = b - a;
+    if along.len() <= 0.0 {
+        return Vec::new();
+    }
+    let base = along.y.atan2(along.x);
+    let mut found: Vec<FoundTurned> = Vec::new();
+    let mut tries = 0usize;
+    for q in scene.near(around, reach + MAX_SCALE * unit * tp.size) {
+        let Piece::Seg(qa, qb) = *q else { continue };
+        let s = qa.dist(qb) / along.len();
+        if !scales.contains(&s) {
+            continue;
+        }
+        for (p, q2) in [(qa, qb), (qb, qa)] {
+            tries += 1;
+            if tries > MAX_TURNED_TRIES {
+                break;
+            }
+            let d = q2 - p;
+            let angle = (d.y.atan2(d.x) - base).rem_euclid(std::f64::consts::TAU);
+            let turn = Turn::of(angle);
+            let t = p - turn.apply(a) * s;
+            let size = tp.size * s;
+            if t.dist(around) > reach || found.iter().any(|f| f.at.dist(t) <= 0.5 * f.size.max(size)) {
+                continue;
+            }
+            if drawn_at(tp, scene, turn, s, t) && drawn_apart(tp, scene, turn, s, t) {
+                found.push(FoundTurned { at: t, size, angle });
+            }
+        }
+    }
+    found.sort_by(|x, y| x.at.dist(around).total_cmp(&y.at.dist(around)));
+    found
 }
 
 /// How much linework a template draws: its straight pieces' lengths and its circles' rounds.
@@ -1921,5 +2041,48 @@ mod tests {
         assert_eq!(line.kinds.get("receptacle"), Some(&KindLine { sheets: 5, fewest: 4, most: 5, rooms_short: 1 }));
         assert_eq!(line.kinds.get("switch"), Some(&KindLine { sheets: 2, fewest: 0, most: 2, rooms_short: 1 }));
         assert_eq!(line.kinds.get("thermostat"), Some(&KindLine { sheets: 0, fewest: 0, most: 1, rooms_short: 0 }));
+    }
+
+    /// fix-lv-keyed-marks-beside-drawing: a drawing turned any angle (a camera drawn the way it
+    /// aims, a little larger than its legend's) is found by the point beside it, its turn read off
+    /// it; a quarter turn too. Farther off than the reach, or another drawing, it is not.
+    #[test]
+    fn a_drawing_turned_any_angle_is_found_by_the_point_beside_it() {
+        // A narrow box under a triangle pointing into it.
+        let camera = |o: [f64; 2], s: f64, deg: f64| -> Vec<Piece> {
+            let (sn, c) = deg.to_radians().sin_cos();
+            let p = |x: f64, y: f64| [o[0] + s * (x * c - y * sn), o[1] + s * (x * sn + y * c)];
+            vec![
+                seg(p(-1.0, -3.0), p(1.0, -3.0)),
+                seg(p(1.0, -3.0), p(1.0, 1.0)),
+                seg(p(1.0, 1.0), p(-1.0, 1.0)),
+                seg(p(-1.0, 1.0), p(-1.0, -3.0)),
+                seg(p(-0.9, 3.0), p(0.9, 3.0)),
+                seg(p(0.9, 3.0), p(0.0, 1.0)),
+                seg(p(0.0, 1.0), p(-0.9, 3.0)),
+            ]
+        };
+        let tp = Template::new("CAMERA", "E-0", "camera", "IfcCommunicationsAppliance", &camera([0.0, 0.0], 1.0, 0.0), 2.0).unwrap();
+        for deg in [30.0, 90.0, 135.0, 300.0] {
+            let mut pieces = camera([100.0, 50.0], 1.1, deg);
+            // Background: a wall's two faces and the other camera far off.
+            pieces.extend([seg([80.0, 40.0], [130.0, 40.0]), seg([80.0, 39.0], [130.0, 39.0])]);
+            pieces.extend(camera([300.0, 50.0], 1.1, deg));
+            let scene = Scene::new(pieces, 8.0);
+            let found = find_turned_near(&tp, &scene, Vec2::new(104.0, 51.0), 15.0, 2.0);
+            assert_eq!(found.len(), 1, "{deg}: {found:?}");
+            let f = found[0];
+            // Its middle is the box's of the turned drawing (the template's middle, turned).
+            assert!(f.at.dist(Vec2::new(100.0, 50.0)) < 0.05, "{deg}: {f:?}");
+            let turned = (f.angle.to_degrees() - deg).rem_euclid(360.0);
+            assert!(turned < 0.5 || turned > 359.5, "{deg}: {f:?}");
+            assert!((f.size - 1.1 * tp.size()).abs() < 1e-6, "{deg}: {f:?}");
+            assert_eq!(f.quarter(), ((deg / 90.0_f64).round() as u8) % 4, "{deg}");
+            // Too far from the point.
+            assert!(find_turned_near(&tp, &scene, Vec2::new(150.0, 51.0), 15.0, 2.0).is_empty(), "{deg}");
+        }
+        // Another drawing (a box alone) by the point: none.
+        let scene = Scene::new(camera([100.0, 50.0], 1.0, 30.0).into_iter().take(4).collect(), 8.0);
+        assert!(find_turned_near(&tp, &scene, Vec2::new(104.0, 51.0), 15.0, 2.0).is_empty());
     }
 }

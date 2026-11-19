@@ -323,7 +323,7 @@ const MIN_ABBREVIATION_PAIRS: usize = 2;
 /// [`slashed_mark`]) followed by `=` (in the same text or the next), then words. The mark, the
 /// words after the `=`, and where the words start. None for any other line (`+60" = MOUNT AT 60"`
 /// starts with no mark).
-fn keyed_line(row: &[&TextItem]) -> Option<(String, String, f64)> {
+pub fn keyed_line(row: &[&TextItem]) -> Option<(String, String, f64)> {
     let texts = run_of(row);
     let first = texts.first()?;
     let (key, after, rest_from) = match first.value.split_once('=') {

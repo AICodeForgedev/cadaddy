@@ -397,6 +397,23 @@ pub fn signature(strokes: &[Stroke]) -> String {
 
 // ─── The set's table ─────────────────────────────────────────────────────────
 
+/// A legend's keyed line under a symbol row (`C = CEILING MOUNTED DOME`, `W/B= EXTERIOR BULLET
+/// CAMERA ...`): the key printed by a copy of the row's drawing on a plan, and what the line says
+/// (the row's words, then the line's) in which table (fix-lv-keyed-marks-beside-drawing).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Key {
+    pub mark: String,
+    pub line: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub table: String,
+    /// The legend sheet it is on.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sheet: String,
+}
+
+/// Keys kept per entry, at most.
+const MAX_KEYS: usize = 16;
+
 /// One entry of a set's table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -442,6 +459,11 @@ pub struct Entry {
     /// Its form (the library's): its copies are found by it too, whatever their bars' length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<Form>,
+    /// Its legend's keyed lines (fix-lv-keyed-marks-beside-drawing): a key printed by a copy of
+    /// its drawing on a plan of its trade finds the copy turned any way (a camera drawn the way
+    /// it aims) and picks the keyed line's type and mounting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<Key>,
 }
 
 impl Entry {
@@ -468,6 +490,7 @@ impl Entry {
             "off_reason": if self.off_reason.is_empty() { Value::Null } else { json!(self.off_reason) },
             "shown_as": if self.shown_as.is_empty() { Value::Null } else { json!(self.shown_as) },
             "strokes": self.strokes.len(), "letters": self.letters,
+            "keys": self.keys.iter().map(|k| k.mark.clone()).collect::<Vec<_>>(),
             "form": self.form.map_or(Value::Null, |f| json!({"ring_in": f.ring_in, "bars": f.bars, "gap_r": f.gap_r, "len_r": f.len_r})),
         })
     }
@@ -597,6 +620,7 @@ fn save(s: &mut Session, t: &Table) -> Result<()> {
 /// A legend row's drawing, for [`calibrate`]: its sheet and words, the kind and IFC class its
 /// words name, its pieces about their middle, its lettering height, its sheet's units per paper
 /// inch (when known) and width, and whether its table is of low voltage devices.
+#[derive(Clone, Debug)]
 pub(crate) struct LegendDrawing {
     pub sheet: String,
     pub row: String,
@@ -608,6 +632,21 @@ pub(crate) struct LegendDrawing {
     pub upi: Option<f64>,
     pub sheet_w: Option<f64>,
     pub low_voltage: bool,
+    /// The keyed lines under its row ([`Key`]).
+    pub keys: Vec<Key>,
+}
+
+/// Keys cleaned: marks trimmed and upper case, lines and tables capped, each mark once.
+fn clean_keys(keys: &[Key]) -> Vec<Key> {
+    let mut out: Vec<Key> = Vec::new();
+    for k in keys.iter().take(4 * MAX_KEYS) {
+        let mark = k.mark.trim().to_ascii_uppercase();
+        if mark.is_empty() || mark.chars().count() > 6 || out.iter().any(|o| o.mark == mark) || out.len() >= MAX_KEYS {
+            continue;
+        }
+        out.push(Key { mark, line: cap(&k.line, MAX_TEXT), table: cap(&k.table, MAX_TEXT), sheet: cap(&k.sheet, MAX_TEXT) });
+    }
+    out
 }
 
 /// The library symbol's entry.
@@ -651,7 +690,24 @@ pub(crate) fn calibrate(t: &mut Table, lib: &[(LibSymbol, bool)], legend: &[Lege
             }));
         }
     }
-    for row in legend {
+    // A legend row drawn the same as another of its kind whose legend keys it (the electrical
+    // legend's CAMERA and the low-voltage legend's, keyed `C =`, `W =`): its copies are keyed so
+    // too (fix-lv-keyed-marks-beside-drawing).
+    let signatures: Vec<String> = legend.iter().map(|r| signature(&r.strokes)).collect();
+    let shared_keys = |i: usize, row: &LegendDrawing| -> Vec<Key> {
+        if !row.keys.is_empty() {
+            return clean_keys(&row.keys);
+        }
+        let Some(sig) = signatures.get(i).filter(|s| !s.is_empty()) else { return Vec::new() };
+        let keys: Vec<Key> = legend
+            .iter()
+            .zip(&signatures)
+            .filter(|(o, sg)| !o.keys.is_empty() && o.kind.eq_ignore_ascii_case(&row.kind) && *sg == sig)
+            .flat_map(|(o, _)| o.keys.iter().cloned())
+            .collect();
+        clean_keys(&keys)
+    };
+    for (i, row) in legend.iter().enumerate() {
         let id = format!("legend:{}:{}", slug(&row.sheet), slug(&row.row));
         let e = Entry {
             id: id.clone(),
@@ -667,10 +723,19 @@ pub(crate) fn calibrate(t: &mut Table, lib: &[(LibSymbol, bool)], legend: &[Lege
             source: cap(&format!("{} legend: {}", row.sheet, row.row.trim()), MAX_TEXT),
             confirmed: "legend".into(),
             low_voltage: row.low_voltage,
+            keys: shared_keys(i, row),
             ..Entry::default()
         };
         if t.get(&id).is_none() {
             n += usize::from(t.add(e, JOB, "the set's legend"));
+        } else if !t.touched(&id) {
+            // The legend read again: its row's drawing and keyed lines as it draws them now.
+            let (strokes, letters, keys) = (e.strokes, e.letters, e.keys);
+            n += usize::from(t.change(&id, JOB, "the set's legend row read again", "drawing", |x| {
+                x.strokes = strokes;
+                x.letters = letters;
+                x.keys = keys;
+            }));
         }
     }
     for a in answers {
@@ -784,6 +849,12 @@ pub(crate) struct SheetScene {
     pub units: SheetUnits,
     /// The set's sheet numbers (never a circuit).
     pub sheet_numbers: BTreeSet<String>,
+    /// It is a low-voltage plan: the keys of a low-voltage legend's rows speak for it (another
+    /// plan's, the other legends' keys).
+    pub low_voltage_plan: bool,
+    /// The visible lettering of its symbol blocks (a PDF import keeps the letters in a symbol's
+    /// box as the block's attribute): lettering inside a drawing too, never a circuit or a key.
+    pub tags: Vec<TextItem>,
 }
 
 /// An entry's copy found on a sheet: the entry, its middle and size, its turn from the entry's
@@ -798,6 +869,8 @@ pub(crate) struct Hit {
     pub handles: Vec<u64>,
     /// The drawing as this sheet draws it (its pieces about its middle).
     pub drawn: Vec<Stroke>,
+    /// The key of the entry's legend printed by it (`C`, `W/B`: [`Key`]), when one is.
+    pub key: Option<String>,
 }
 
 /// A small drawing of loose linework nothing explained: its middle, size, shape and pieces.
@@ -990,15 +1063,24 @@ pub(crate) fn search(t: &Table, sc: &SheetScene) -> SheetFound {
             .iter()
             .any(|t| text_middle(t).dist(at) <= TAG_REACH * size.max(t.height) && tag_text(&t.value, &sc.sheet_numbers))
     };
+    let tags: Vec<&TextItem> = sc.tags.iter().filter(|t| keep(text_middle(t))).collect();
+    let tag_grid = Grid::new(tags.iter().map(|t| text_middle(t)).map(|m| [m.x, m.y, m.x, m.y]), cell);
     let lettered = |at: Vec2, size: f64, letters: &[String]| {
-        texts_near(at, LETTER_IN * size)
-            .iter()
-            .any(|t| text_middle(t).dist(at) <= LETTER_IN * size && letters.iter().any(|l| t.value.trim().eq_ignore_ascii_case(l)))
+        let r = LETTER_IN * size;
+        texts_near(at, r)
+            .into_iter()
+            .chain(tag_grid.near(at, r).into_iter().filter_map(|i| tags.get(i).copied()))
+            .any(|t| text_middle(t).dist(at) <= r && letters.iter().any(|l| t.value.trim().eq_ignore_ascii_case(l)))
     };
     let mut used: BTreeSet<usize> = BTreeSet::new();
     if !templates.is_empty() {
         let scene = super::unitmarks::Scene::new(pieces.iter().map(|(p, _)| *p).collect(), cell);
-        let found = super::unitmarks::find_symbols_apart(&templates, &scene, sc.area, 1.0);
+        // A drawing known by its lettering too: only with that lettering inside (weighed before two
+        // rows' drawings found at one place are: rows drawn alike are told apart by it).
+        let letters_by = |f: &super::unitmarks::Found| {
+            of.get(f.template).and_then(|ei| t.entries.get(*ei)).is_some_and(|e| e.letters.is_empty() || lettered(f.at, f.size, &e.letters))
+        };
+        let found = super::unitmarks::find_symbols_apart_where(&templates, &scene, sc.area, 1.0, &letters_by);
         for f in found.into_iter().take(MAX_SHEET_HITS) {
             let (Some(&ei), Some(tp)) = (of.get(f.template), templates.get(f.template)) else { continue };
             let Some(e) = t.entries.get(ei) else { continue };
@@ -1044,8 +1126,9 @@ pub(crate) fn search(t: &Table, sc: &SheetScene) -> SheetFound {
                     }
                 }
             }
-            out.hits.push(Hit { entry: ei, at: f.at, size: f.size, turn: f.turn, cue, handles, drawn });
+            out.hits.push(Hit { entry: ei, at: f.at, size: f.size, turn: f.turn, cue, handles, drawn, key: None });
         }
+        keyed_copies(t, sc, &texts, &templates, &of, &scene, &piece_grid, &pieces, &mut used, &mut out);
     }
     // The forms (Q6707): each ring of a form's size with its bars across it, whatever their
     // length, where no drawing was found already. A form with more bars first (a quad's two
@@ -1101,7 +1184,16 @@ pub(crate) fn search(t: &Table, sc: &SheetScene) -> SheetFound {
                         used.insert(k);
                     }
                 }
-                out.hits.push(Hit { entry: ei, at: *c, size: FORM_SIZE_R * r, turn, cue: "its form (a ring with bars across it)", handles, drawn });
+                out.hits.push(Hit {
+                    entry: ei,
+                    at: *c,
+                    size: FORM_SIZE_R * r,
+                    turn,
+                    cue: "its form (a ring with bars across it)",
+                    handles,
+                    drawn,
+                    key: None,
+                });
                 taken.push((*c, *r));
                 break;
             }
@@ -1128,7 +1220,16 @@ pub(crate) fn search(t: &Table, sc: &SheetScene) -> SheetFound {
                 out.uncued += 1;
                 continue;
             }
-            out.hits.push(Hit { entry: i, at, size, turn: 0, cue: "its lettering by the wall it is on", handles: Vec::new(), drawn: Vec::new() });
+            out.hits.push(Hit {
+                entry: i,
+                at,
+                size,
+                turn: 0,
+                cue: "its lettering by the wall it is on",
+                handles: Vec::new(),
+                drawn: Vec::new(),
+                key: None,
+            });
         }
     }
     // The small drawings left: grouped where they touch, each a cluster to ask about when it
@@ -1137,6 +1238,100 @@ pub(crate) fn search(t: &Table, sc: &SheetScene) -> SheetFound {
         out.clusters = clusters(&pieces, &used, MAX_CLUSTER_IN * paper, &out.hits);
     }
     out
+}
+
+/// The keys of the table's keyed entries on one sheet (fix-lv-keyed-marks-beside-drawing): a
+/// legend's keyed line (`C = CEILING MOUNTED DOME`, `W/B= EXTERIOR BULLET CAMERA`) is a mark that
+/// identifies a copy of its row's drawing printed beside it, within a tag's reach, on a plan of
+/// the legend's trade. A copy found by its drawing takes the nearest such key; each key left
+/// finds the row's drawing by it turned any way (a camera is drawn the way it aims). The key is
+/// the copy's: it picks the keyed line's type and mounting. Each key is one copy's.
+#[allow(clippy::too_many_arguments)]
+fn keyed_copies(
+    t: &Table,
+    sc: &SheetScene,
+    texts: &[&TextItem],
+    templates: &[Template],
+    of: &[usize],
+    scene: &super::unitmarks::Scene,
+    piece_grid: &Grid,
+    pieces: &[(Piece, u64)],
+    used: &mut BTreeSet<usize>,
+    out: &mut SheetFound,
+) {
+    let speaks = |e: &Entry| !e.off && !e.keys.is_empty() && e.low_voltage == sc.low_voltage_plan;
+    let key_of = |e: &Entry, v: &str| e.keys.iter().find(|k| k.mark.eq_ignore_ascii_case(v.trim())).map(|k| k.mark.clone());
+    if !t.entries.iter().any(speaks) {
+        return;
+    }
+    let mut taken: BTreeSet<usize> = BTreeSet::new();
+    // The copies found by their drawing: each takes the nearest key by it of its entry, or of
+    // another keyed row of its kind (a dome camera's drawing with the camera row's `C` by it).
+    for h in out.hits.iter_mut() {
+        let Some(e) = t.entries.get(h.entry).filter(|e| !e.off && e.low_voltage == sc.low_voltage_plan) else { continue };
+        let keyed: Vec<&Entry> =
+            if speaks(e) { vec![e] } else { t.entries.iter().filter(|o| speaks(o) && o.kind.eq_ignore_ascii_case(&e.kind)).collect() };
+        let mark_of = |v: &str| keyed.iter().find_map(|o| key_of(o, v));
+        if keyed.is_empty() {
+            continue;
+        }
+        let near = texts
+            .iter()
+            .enumerate()
+            .filter(|(i, x)| !taken.contains(i) && text_middle(x).dist(h.at) <= TAG_REACH * h.size.max(x.height) && mark_of(&x.value).is_some())
+            .min_by(|a, b| text_middle(a.1).dist(h.at).total_cmp(&text_middle(b.1).dist(h.at)));
+        if let Some((i, x)) = near {
+            taken.insert(i);
+            h.key = mark_of(&x.value);
+        }
+    }
+    // Each key left: its entry's drawing by it, turned any way.
+    for (i, x) in texts.iter().enumerate() {
+        if taken.contains(&i) || out.hits.len() >= MAX_SHEET_HITS {
+            continue;
+        }
+        let at = text_middle(x);
+        let mut best: Option<(usize, super::unitmarks::FoundTurned, String)> = None;
+        for (ti, tp) in templates.iter().enumerate() {
+            let Some(&ei) = of.get(ti) else { continue };
+            let Some(e) = t.entries.get(ei).filter(|e| speaks(e)) else { continue };
+            let Some(mark) = key_of(e, &x.value) else { continue };
+            let size = tp.size() / tp.text_h();
+            if !(size.is_finite() && size > 0.0) {
+                continue;
+            }
+            let reach = TAG_REACH * size.max(x.height);
+            for f in super::unitmarks::find_turned_near(tp, scene, at, reach, 1.0) {
+                let clear = !out.hits.iter().any(|h| h.at.dist(f.at) <= 0.6 * h.size.max(f.size));
+                let on_plan = inside(&sc.area, f.at) && !sc.exclude.iter().any(|r| inside(r, f.at));
+                if clear && on_plan && best.as_ref().is_none_or(|(_, b, _)| f.at.dist(at) < b.at.dist(at)) {
+                    best = Some((ei, f, mark.clone()));
+                }
+            }
+        }
+        let Some((ei, f, mark)) = best else { continue };
+        taken.insert(i);
+        let r = 0.6 * f.size;
+        let mut handles: Vec<u64> = Vec::new();
+        let mut drawn: Vec<Stroke> = Vec::new();
+        for k in piece_grid.near(f.at, r) {
+            let Some((p, h)) = pieces.get(k) else { continue };
+            let b = piece_box(p);
+            if b[0] >= f.at.x - r && b[2] <= f.at.x + r && b[1] >= f.at.y - r && b[3] <= f.at.y + r {
+                used.insert(k);
+                if handles.len() < MAX_HIT_HANDLES && !handles.contains(h) {
+                    handles.push(*h);
+                }
+                if drawn.len() < MAX_STROKES {
+                    drawn.push(match Stroke::of(p) {
+                        Stroke::Seg([a, b, c, d]) => Stroke::Seg([a - f.at.x, b - f.at.y, c - f.at.x, d - f.at.y]),
+                        Stroke::Round([x, y, rr]) => Stroke::Round([x - f.at.x, y - f.at.y, rr]),
+                    });
+                }
+            }
+        }
+        out.hits.push(Hit { entry: ei, at: f.at, size: f.size, turn: f.quarter(), cue: "its key printed by it", handles, drawn, key: Some(mark) });
+    }
 }
 
 /// The small drawings among `pieces` (but the `used` ones): pieces shorter than `max` grouped
@@ -1893,6 +2088,7 @@ mod tests {
             upi: None,
             sheet_w: None,
             low_voltage: false,
+            keys: Vec::new(),
         };
         // The duplex's drawing as this set's TV outlet; the data outlet drawn its own way.
         let legend = [
@@ -1943,5 +2139,67 @@ mod tests {
         );
         assert!(path.ends_with(LEARNED_FILE));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fix-lv-keyed-marks-beside-drawing: a legend row's keyed lines go into its entry; a row of
+    /// the same kind drawn the same whose own legend keys none takes them; a row of another
+    /// drawing doesn't. Read again, an untouched row takes its legend's keys as they are now; a
+    /// person's change stays.
+    #[test]
+    fn a_legend_rows_keyed_lines_are_its_entrys_and_its_kinds_rows_drawn_the_same() {
+        let body = |k: f64| -> Vec<Stroke> {
+            vec![
+                Stroke::Seg([-k, -3.0 * k, k, -3.0 * k]),
+                Stroke::Seg([k, -3.0 * k, k, k]),
+                Stroke::Seg([k, k, -k, k]),
+                Stroke::Seg([-k, k, -k, -3.0 * k]),
+                Stroke::Seg([0.0, k, k, 3.0 * k]),
+            ]
+        };
+        let key = |m: &str| Key {
+            mark: m.into(),
+            line: format!("CAMERA: {m} LINE"),
+            table: "DESCRIPTION - LOW VOLTAGE DEVICES".into(),
+            sheet: "QL-1".into(),
+        };
+        let row = |sheet: &str, kind: &str, strokes: Vec<Stroke>, keys: Vec<Key>| LegendDrawing {
+            sheet: sheet.into(),
+            row: "CAMERA".into(),
+            kind: kind.into(),
+            ifc: String::new(),
+            strokes,
+            letters: Vec::new(),
+            text_h: 1.0,
+            upi: None,
+            sheet_w: None,
+            low_voltage: true,
+            keys,
+        };
+        let legend = vec![
+            row("QL-1", "camera", body(1.0), vec![key("C"), key("w/b"), key("C")]),
+            row("QE-1", "camera", body(2.0), Vec::new()),
+            row("QE-2", "camera", tri([0.0, 0.0], 1.0), Vec::new()),
+            row("QE-3", "speaker", body(1.0), Vec::new()),
+        ];
+        let mut t = Table::default();
+        calibrate(&mut t, &[], &legend, &[]);
+        let marks = |t: &Table, id: &str| t.get(id).map(|e| e.keys.iter().map(|k| k.mark.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(marks(&t, "legend:ql-1:camera"), ["C", "W/B"]);
+        assert_eq!(marks(&t, "legend:qe-1:camera"), ["C", "W/B"]);
+        assert!(marks(&t, "legend:qe-2:camera").is_empty() && marks(&t, "legend:qe-3:camera").is_empty());
+        assert_eq!(t.get("legend:qe-1:camera").and_then(|e| e.keys.first()).map(|k| k.sheet.as_str()), Some("QL-1"));
+        // Again: nothing changes.
+        assert_eq!(calibrate(&mut t, &[], &legend, &[]), 0);
+        // The legend read again keys `W` too.
+        let mut again = legend.clone();
+        if let Some(r) = again.first_mut() {
+            r.keys.push(key("W"));
+        }
+        assert_eq!(calibrate(&mut t, &[], &again, &[]), 2);
+        assert_eq!(marks(&t, "legend:qe-1:camera"), ["C", "W/B", "W"]);
+        // A person's change to a row stays.
+        assert!(t.change("legend:ql-1:camera", "user", "checked", "kind", |e| e.keys.clear()));
+        calibrate(&mut t, &[], &again, &[]);
+        assert!(marks(&t, "legend:ql-1:camera").is_empty());
     }
 }
