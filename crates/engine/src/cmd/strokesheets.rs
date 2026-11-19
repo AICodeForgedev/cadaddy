@@ -624,9 +624,8 @@ mod tests {
     /// read, or another trade's, is not.
     #[test]
     fn a_text_sheet_whose_panel_tables_dont_read_is_asked_for_them() {
-        let index = |discipline: &str, title: &str| {
-            json!({"sheets": [{"number": "EX-6", "title": title, "discipline": discipline, "type": "schedule"}]})
-        };
+        let index =
+            |discipline: &str, title: &str| json!({"sheets": [{"number": "EX-6", "title": title, "discipline": discipline, "type": "schedule"}]});
         let page = sheet_of(&[
             ("1 PANEL QB (NORTH & SOUTH) SCHEDULE", 1.0, 2.0),
             ("2 PANEL QBL (SOUTH*) SCHEDULE", 12.0, 2.0),

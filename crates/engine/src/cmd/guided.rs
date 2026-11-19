@@ -24468,7 +24468,9 @@ fn gear_step(
         .mep
         .panel_schedules
         .iter()
-        .filter(|p| p.typical_of.is_none() && !super::panelsched::is_alternate(p) && !sp.mep.equipment.iter().any(|e| e.tag.eq_ignore_ascii_case(&p.panel)))
+        .filter(|p| {
+            p.typical_of.is_none() && !super::panelsched::is_alternate(p) && !sp.mep.equipment.iter().any(|e| e.tag.eq_ignore_ascii_case(&p.panel))
+        })
         .map(|p| p.panel.clone())
         .filter(|t| gear.get(t).is_none_or(|g| g.size_in == [0.0; 3]))
         .collect();

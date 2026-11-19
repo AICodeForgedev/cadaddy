@@ -856,7 +856,9 @@ pub(crate) fn on_longest_wall(outline: &[Vec2], w: f64, d: f64, space_d: f64, ga
         let (space_min, space_max) = corners(d, d + space_d);
         Placed { min, max, space_min, space_max }
     };
-    let clear = |p: &Placed| taken.iter().all(|(lo, hi)| p.max[0] <= lo[0] + 1e-9 || p.min[0] >= hi[0] - 1e-9 || p.max[1] <= lo[1] + 1e-9 || p.min[1] >= hi[1] - 1e-9);
+    let clear = |p: &Placed| {
+        taken.iter().all(|(lo, hi)| p.max[0] <= lo[0] + 1e-9 || p.min[0] >= hi[0] - 1e-9 || p.max[1] <= lo[1] + 1e-9 || p.min[1] >= hi[1] - 1e-9)
+    };
     let centre = ((len - w) / 2.0).max(0.0);
     let step = gap.max(len / 200.0).max(1e-3);
     // From the middle out, either way along the wall, at most a few hundred spots.
@@ -2867,7 +2869,11 @@ mod tests {
         }
         // Nothing left out but the alternate, which says why.
         assert_eq!(p.unplaced.len(), 1, "{:?}", p.unplaced);
-        assert!(p.unplaced[0].0 == "QP9" && p.unplaced[0].1.contains("bid alternate") && p.unplaced[0].1.contains("ADD ALTERNATE 1"), "{:?}", p.unplaced);
+        assert!(
+            p.unplaced[0].0 == "QP9" && p.unplaced[0].1.contains("bid alternate") && p.unplaced[0].1.contains("ADD ALTERNATE 1"),
+            "{:?}",
+            p.unplaced
+        );
     }
 
     /// Q6703: the longest square wall takes the box beside those already on it, else its middle.
