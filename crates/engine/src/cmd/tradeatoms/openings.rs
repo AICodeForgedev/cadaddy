@@ -13,14 +13,53 @@ use super::*;
 const MAX_OPENINGS: usize = 100_000;
 pub(super) const MAX_PENETRANTS: usize = 1_000_000;
 
-/// A door's or window's opening from its mesh: centre, width (its longer plan side), height,
-/// bottom, the direction along its wall.
-fn opening_of(e: &cadaddy_doc::Entity) -> Option<(Vec2, f64, f64, f64, Vec2)> {
+/// A door's or window's opening from its mesh: centre, width (its longer plan side), depth (its
+/// shorter), height, bottom, the direction along its wall.
+fn opening_of(e: &cadaddy_doc::Entity) -> Option<(Vec2, f64, f64, f64, f64, Vec2)> {
     let (lo, hi) = super::super::fieldview::mesh_box(e)?;
     let (dx, dy) = (hi[0] - lo[0], hi[1] - lo[1]);
     let c = Vec2::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0);
     let along = if dx >= dy { Vec2::new(1.0, 0.0) } else { Vec2::new(0.0, 1.0) };
-    Some((c, dx.max(dy), hi[2] - lo[2], lo[2], along))
+    Some((c, dx.max(dy), dx.min(dy), hi[2] - lo[2], lo[2], along))
+}
+
+/// How much longer than deep an opening's plan box is before its long side is taken as the line
+/// of its wall (a window's frame; a door's box with its leaf standing open is about square).
+const LINED_RATIO: f64 = 1.5;
+/// The least cosine between an opening's line and a wall's for the wall to run along it (25°).
+const PARALLEL_COS: f64 = 0.9;
+
+/// Where an opening stands, to find its wall by: its middle, its line and width (a door's jambs,
+/// else its box's long side), and whether that line is known (`lined`).
+struct Host {
+    at: Vec2,
+    along: Vec2,
+    width: f64,
+    lined: bool,
+}
+
+/// An opening's wall (Q6827): the wall whose line it sits on, the nearest across of those, never
+/// the first one near it. When the opening's line is known, the wall runs along it and its
+/// length reaches the opening: a wall meeting the outside wall at a window's jamb (built through
+/// to the outside face, its span over the window's middle) is not the window's wall, so the
+/// window is never measured across it (its width the wall's thickness). Otherwise (a door's box
+/// with its leaf open), the nearest wall whose length passes its middle within its width.
+fn host_wall<'a>(walls: &'a [super::walls::Wall], level: &str, h: &Host) -> Option<&'a super::walls::Wall> {
+    walls
+        .iter()
+        .filter(|w| w.level.eq_ignore_ascii_case(level))
+        .filter_map(|w| {
+            let s = (h.at - w.o).dot(w.u);
+            let across = (h.at - w.o).dot(w.n).abs();
+            let fits = if h.lined {
+                w.u.dot(h.along).abs() >= PARALLEL_COS && s + h.width / 2.0 >= w.s0 - 1e-6 && s - h.width / 2.0 <= w.s1 + 1e-6 && across <= w.t
+            } else {
+                s >= w.s0 - 1e-6 && s <= w.s1 + 1e-6 && across < w.t.max(h.width)
+            };
+            (fits && across.is_finite()).then_some((w, across))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(w, _)| w)
 }
 
 /// A size as a door schedule writes it: `3-0 X 7-0`.
@@ -311,13 +350,18 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
         .collect();
     for (h, part, level) in els {
         let Some(e) = d.model.get(h) else { continue };
-        let Some((c0, width0, height, bottom, along0)) = opening_of(e) else { continue };
+        let Some((c0, width0, depth0, height, bottom, along0)) = opening_of(e) else { continue };
+        // A built door's jambs on its wall's line (its box also holds the leaf standing open).
+        let jambs = super::super::wallgen::door_opening(e).filter(|[a, b]| part == "door" && a.dist(*b) > 1e-6);
+        let host = match jambs {
+            Some([a, b]) => {
+                Host { at: Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), along: (b - a) * (1.0 / a.dist(b)), width: a.dist(b), lined: true }
+            }
+            None => Host { at: c0, along: along0, width: width0, lined: width0 >= LINED_RATIO * depth0 },
+        };
         // Its wall: the one whose line it sits on; its width along that wall (an open leaf
         // stands out across it).
-        let wall = walls.iter().filter(|w| w.level.eq_ignore_ascii_case(&level)).find(|w| {
-            let s = (c0 - w.o).dot(w.u);
-            s >= w.s0 - 1e-6 && s <= w.s1 + 1e-6 && (c0 - w.o).dot(w.n).abs() < w.t.max(width0)
-        });
+        let wall = host_wall(&walls, &level, &host);
         let (c, width, along) = match (wall, &e.kind) {
             (Some(w), EntityKind::Mesh(m)) => {
                 // The frame and leaf in the wall's thickness: their extent along it.
@@ -339,10 +383,7 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
         };
         // A built door's opening (its jambs on the wall's line) is where its frame and leaf are:
         // its mesh's box also holds the leaf standing open across the wall.
-        let (c, width, along) = match super::super::wallgen::door_opening(e).filter(|_| part == "door") {
-            Some([a, b]) if a.dist(b) > 1e-6 => (Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), a.dist(b), (b - a) * (1.0 / a.dist(b))),
-            _ => (c, width, along),
-        };
+        let (c, width, along) = if jambs.is_some() { (host.at, host.width, host.along) } else { (c, width, along) };
         let (wf, hf) = (width / upf, height / upf);
         let size = format!("{} x {}", ft_in(wf), ft_in(hf));
         let room = ctx.room_at(&level, c).map(Ctx::room_label).unwrap_or_default();
@@ -881,5 +922,55 @@ mod tests {
         assert_eq!(set_size("nothing"), None);
         assert_eq!(ft_in(3.0), "3-0");
         assert_eq!(ft_in(2.5), "2-6");
+    }
+
+    /// A built wall along `a`-`b` on level `L1`, `t` thick.
+    fn wall_on(a: Vec2, b: Vec2, t: f64, id: u64) -> super::super::walls::Wall {
+        let len = a.dist(b);
+        let u = (b - a) * (1.0 / len);
+        super::super::walls::Wall {
+            handle: Handle(id),
+            level: "L1".into(),
+            wall_type: String::new(),
+            o: a,
+            u,
+            n: u.perp(),
+            s0: 0.0,
+            s1: len,
+            t,
+            zf: 0.0,
+            zt: 120.0,
+            holes: Vec::new(),
+        }
+    }
+
+    /// Q6827: a window's wall is the one along it, nearest across, never the first wall near it.
+    /// A 72" window in an outside wall along x at y 0 (its middle at x 36): a partition along y
+    /// meets that wall at the window's jamb, built through to the outside face (its length
+    /// passes the window's middle, its line 39" off it, within the window's width), listed first;
+    /// the outside wall's piece ends at the window's middle and the next piece goes on from there.
+    #[test]
+    fn a_windows_wall_runs_along_it_not_across_it() {
+        let partition = wall_on(Vec2::new(75.0, -4.0), Vec2::new(75.0, 200.0), 7.25, 1);
+        let piece = wall_on(Vec2::new(-40.0, 0.0), Vec2::new(35.6, 0.0), 7.84, 2);
+        let next = wall_on(Vec2::new(35.6, 0.0), Vec2::new(300.0, 0.0), 7.84, 3);
+        let inner = wall_on(Vec2::new(-40.0, 3.9), Vec2::new(300.0, 3.9), 14.0, 4);
+        let window = Host { at: Vec2::new(36.0, 0.0), along: Vec2::new(1.0, 0.0), width: 72.0, lined: true };
+        let walls = vec![partition.clone(), piece.clone(), inner.clone()];
+        assert_eq!(host_wall(&walls, "L1", &window).map(|w| w.handle), Some(Handle(2)), "the piece along it, ending at its middle");
+        let walls = vec![partition.clone(), inner.clone(), next.clone()];
+        assert_eq!(host_wall(&walls, "L1", &window).map(|w| w.handle), Some(Handle(3)), "the nearest along it across, not the inner layer");
+        // With no wall along it, none: its box's long side gives its width.
+        assert!(host_wall(&[partition.clone()], "L1", &window).is_none());
+        // On another level, none.
+        assert!(host_wall(&walls, "L2", &window).is_none());
+        // A door's box with its leaf open (not lined): the nearest wall whose length passes its
+        // middle within its width.
+        let door = Host { at: Vec2::new(30.0, 18.0), along: Vec2::new(1.0, 0.0), width: 36.0, lined: false };
+        let walls = vec![partition, piece, next];
+        assert_eq!(host_wall(&walls, "L1", &door).map(|w| w.handle), Some(Handle(2)));
+        // Hostile numbers find nothing and never panic.
+        let nan = Host { at: Vec2::new(f64::NAN, 0.0), along: Vec2::new(1.0, 0.0), width: f64::NAN, lined: true };
+        assert!(host_wall(&walls, "L1", &nan).is_none());
     }
 }

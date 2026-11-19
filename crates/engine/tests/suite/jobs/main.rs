@@ -102,6 +102,7 @@ mod mepfix_wholejob;
 mod meppipe_build;
 mod mepreview;
 mod ocrreviewtags;
+mod opening_size_text;
 mod parapetsteps;
 mod pdfocrjunk;
 mod pdfplans;
