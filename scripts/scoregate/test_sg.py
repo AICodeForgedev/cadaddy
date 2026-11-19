@@ -35,12 +35,24 @@ class Compare(unittest.TestCase):
         held, _ = sg.compare(old, {"sets/setA/walls": 89.0, "sets/setA/rooms": 37.0}, RULES)
         self.assertEqual([h[0] for h in held], ["sets/setA/walls"])  # rooms -7.5 % passes
 
-    def test_lower_is_better_counts_hold_when_they_rise(self):
-        old = {"sets/setA/devices_not_placed": 20.0}
-        held, _ = sg.compare(old, {"sets/setA/devices_not_placed": 23.0}, RULES)
+    def test_a_not_placed_share_that_rises_holds(self):
+        old = {"sets/setA/devices_not_placed_share": 15.0}
+        held, _ = sg.compare(old, {"sets/setA/devices_not_placed_share": 20.5}, RULES)
         self.assertEqual(len(held), 1)
-        held, _ = sg.compare(old, {"sets/setA/devices_not_placed": 5.0}, RULES)
+        held, _ = sg.compare(old, {"sets/setA/devices_not_placed_share": 19.0}, RULES)
         self.assertEqual(held, [])
+        held, _ = sg.compare(old, {"sets/setA/devices_not_placed_share": 2.0}, RULES)
+        self.assertEqual(held, [])
+
+    def test_more_devices_read_is_not_a_drop(self):
+        # the job finds 40 more devices: 40 more placed... and 15 more it cannot place. Not a regression.
+        def row(placed, not_placed):
+            return sg.set_numbers("s", None, f"devices onto the plans: {placed} placed, {not_placed} not placeable\n", None, RULES)
+        held, lines = sg.compare(row(209, 39), row(249, 54), RULES)
+        self.assertEqual(held, [], lines)
+        self.assertTrue(any("recorded only" in l for l in lines))
+        held, _ = sg.compare(row(209, 39), row(160, 88), RULES)  # placed falls, share jumps: held on both
+        self.assertEqual({h[0] for h in held}, {"sets/s/devices_placed", "sets/s/devices_not_placed_share"})
 
     def test_small_counts_compare_by_absolute_change(self):
         held, _ = sg.compare({"sets/s/doors": 2.0}, {"sets/s/doors": 1.0}, RULES)
@@ -101,6 +113,8 @@ class Rows(unittest.TestCase):
         self.assertEqual(n["sets/setA/devices_placed"], 62.0)
         self.assertEqual(n["sets/setA/devices_not_placed"], 28.0)
         self.assertEqual(n["sets/setA/mep_runs_left_out"], 19.0)
+        self.assertEqual(n["sets/setA/devices_not_placed_share"], round(100 * 28 / 90, 1))
+        self.assertEqual(n["sets/setA/mep_runs_left_out_share"], round(100 * 19 / 30, 1))
 
     def test_a_set_that_gave_no_model_has_no_numbers(self):
         self.assertEqual(sg.set_numbers("s", None, None, None, RULES), {})

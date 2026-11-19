@@ -101,6 +101,11 @@ def set_numbers(name, tree, log_text, report, rules):
                 v = sum(int(x.get("count", 0)) for x in lo if x.get("what") in spec["left_out"])
         if v is not None:
             out[f"sets/{name}/{metric}"] = float(v)
+    for metric, spec in rules["sets"]["metrics"].items():
+        if "share" in spec:  # percent of part in part + rest, e.g. devices not placed of all devices read
+            part, rest = (out.get(f"sets/{name}/{k}") for k in spec["share"])
+            if part is not None and rest is not None:
+                out[f"sets/{name}/{metric}"] = round(100.0 * part / (part + rest), 1) if part + rest else 0.0
     return out
 
 
@@ -123,6 +128,10 @@ def worse(metric, old, new, rules):
         spec = s["metrics"].get(metric.rsplit("/", 1)[-1], {})
         sign = -1.0 if spec.get("better", "higher") == "lower" else 1.0
         d = sign * (old - new)  # > 0 = worse
+        if spec.get("record"):
+            return d, float("inf"), "count, recorded only"
+        if "share" in spec:
+            return d, s["share_drop_points"], "points"
         if abs(old) < s["min_base"]:
             return d, s["min_base_abs"], "count"
         return 100.0 * d / abs(old), s["drop_pct"], "%"
@@ -136,6 +145,9 @@ def compare(old, new, rules, only=None):
         if only is not None and not any(fnmatch.fnmatchcase(m, p) for p in only):
             continue
         if m not in new:
+            if m.startswith("sets/") and rules["sets"]["metrics"].get(m.rsplit("/", 1)[-1], {}).get("record"):
+                lines.append(f"gone  {m}: {old[m]:g} (recorded only)")
+                continue
             held.append((m, old[m], None, None, "missing"))
             lines.append(f"HOLD  {m}: {old[m]:g} -> (missing: the check did not run or the number vanished)")
             continue
