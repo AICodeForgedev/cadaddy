@@ -18,6 +18,7 @@ mod clash_rerun;
 mod compare_export;
 mod covercheck;
 mod fidelity;
+mod gatewallpens;
 mod governing;
 mod levelstorey;
 mod printcheck;

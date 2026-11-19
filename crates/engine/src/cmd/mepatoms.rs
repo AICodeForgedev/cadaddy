@@ -37,8 +37,10 @@ pub(crate) mod boxclear;
 pub(crate) mod build;
 pub(crate) mod follow;
 pub(crate) mod jboxaccess;
+pub(crate) mod joinfix;
 pub(crate) mod place;
 pub(crate) mod splices;
+pub(crate) mod supportfollow;
 pub(crate) mod supports;
 
 /// The rules data.
@@ -1583,6 +1585,14 @@ pub(crate) fn handles_by_key(d: &Drawing, per_key: usize) -> BTreeMap<Key, Vec<S
 }
 
 /// The drawing's stored index, if it has one.
+/// The raceway supports check of a built model (Q6819): every support on its stick, every end
+/// of a strapped raceway at a box with a support within its rule's distance, no raceway ending
+/// inside another's stick. `{supports, supportsOffStick, offByKind, supportsNoStick, boxEnds,
+/// boxEndsUnsupported, joinsInStick, samples, rule}`.
+pub fn support_check(d: &Drawing) -> serde_json::Value {
+    supportfollow::check(d).json()
+}
+
 pub(crate) fn stored(d: &Drawing) -> Option<Index> {
     d.embedded.get(INDEX_FILE).and_then(|b| Index::from_bytes(b))
 }
@@ -1641,6 +1651,11 @@ pub(crate) fn reindex(d: &mut Drawing) -> usize {
 /// recount. A command that wrote the index itself (a build, `bim.atoms.edit`) is left alone.
 /// The cost follows the change, not the model's size.
 pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Drawing>>, uid: Option<u64>) {
+    // The supports the command placed or moved itself, read before any follow-up (Q6819).
+    let hand = match (before, s.state()) {
+        (Some(b), Ok(st)) if uid.is_none_or(|u| u == st.uid) && !std::sync::Arc::ptr_eq(b, &st.doc) => supportfollow::touched_supports(b, &st.doc),
+        _ => Default::default(),
+    };
     // First the boxes follow the devices the command moved (Q6725): the index takes them in.
     follow::after_command(s, before, uid);
     // Then each box the command could have changed takes its devices' circuits (Q6807).
@@ -1658,6 +1673,8 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
     {
         bodyfollow::write_followed(d, edits);
     }
+    // A stick laid again, made or taken away: its raceway's supports laid again on it (Q6819).
+    supportfollow::after_command(s, before, &hand);
     // The firestops follow the crossings of the runs and rated walls it changed (Q6781).
     super::tradeatoms::firestops_after_command(s, Some(before), uid);
     let Ok(st) = s.state() else { return };

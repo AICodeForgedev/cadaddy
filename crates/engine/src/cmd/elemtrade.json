@@ -20,7 +20,7 @@
     },
     {
       "trade": "plumbing",
-      "words": ["water heater", "booster pump", "sump pump", "sewage ejector", "ejector pump", "grease interceptor", "grease trap", "expansion tank", "backflow preventer", "water softener", "recirculation pump", "circulation pump", "water meter", "gas meter", "wall hydrant", "floor drain", "roof drain", "trench drain"],
+      "words": ["water heater", "water manifold", "booster pump", "sump pump", "sewage ejector", "ejector pump", "grease interceptor", "grease trap", "expansion tank", "backflow preventer", "water softener", "recirculation pump", "circulation pump", "water meter", "gas meter", "wall hydrant", "floor drain", "roof drain", "trench drain"],
       "source": "IPC; CSI division 22 (plumbing): installed by the plumbing contractor"
     },
     {
