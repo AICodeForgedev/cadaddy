@@ -979,19 +979,18 @@ pub fn is_type_tag(t: &str) -> bool {
 /// (`tags.note_words`: `ALL`, `TYP`), or a word a form prints where a type goes
 /// (`tags.not_type_tags`: `QTY`). Compared without the quotes or brackets round it.
 pub fn no_schedule_mark(v: &str) -> bool {
-    use crate::wordrules::words;
     let t = cadaddy_walk3d::marks::bare_mark(v).to_ascii_uppercase();
     if t.is_empty() {
         return false;
     }
-    let keys = words("schedules.key_heading_words");
+    let keys = crate::wordrules::words("schedules.key_heading_words");
     let mut parts = t.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).peekable();
     let heading = parts.peek().is_some() && parts.all(|w| keys.contains(&w));
     let letters = t.chars().all(|c| c.is_ascii_alphabetic());
     heading
         || (letters && t.len() >= MIN_WORD_LETTERS)
-        || (t.len() >= 2 && words("tags.note_words").contains(&t.as_str()))
-        || words("tags.not_type_tags").contains(&t.as_str())
+        || (t.len() >= 2 && crate::wordrules::words("tags.note_words").contains(&t.as_str()))
+        || crate::wordrules::words("tags.not_type_tags").contains(&t.as_str())
 }
 
 /// A mark of letters alone this long or longer is a word ([`no_schedule_mark`]).
