@@ -151,6 +151,7 @@ mod stair_treads_walls;
 mod stairs;
 mod stud_boxes;
 mod stud_packs;
+mod supportfollow;
 mod swing_joined;
 mod symbol_walls;
 mod systems_structure;
