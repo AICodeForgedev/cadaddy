@@ -219,7 +219,7 @@ fn changed_runs_are_updated_rebuilt_alone_and_logged() {
     let resized = find(&r, "resized", "M-DUCT-SUPP");
     assert_eq!((resized["from"].as_str(), resized["to"].as_str()), (Some("24x12"), Some("28x12")));
     let supply_id = resized["id"].as_str().unwrap().to_string();
-    find(&r, "removed", "P-DOMW-CW");
+    find(&r, "removed", "CW");
     find(&r, "added", "E-COND");
     assert!(r["runs"].as_array().unwrap().iter().all(|x| x["system"] != "M-DUCT-RETN"), "the return duct didn't change: {r}");
     // The hand edit to the height stays: the revision changed only the size.

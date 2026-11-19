@@ -1790,7 +1790,7 @@ fn scheduled_equipment_exports_as_its_distribution_element_class() {
          "systems": ["M-DUCT-SUPP"], "properties": {"TAG": "VAV-1-01", "INLET (IN)": "8"},
          "sources": {"height": "rule"}, "confidence": 0.6},
         {"tag": "WH-1", "kind": "water_heater", "level": "L1", "min": [300, 200], "max": [324, 224], "bottom_ft": 0, "height_ft": 5, "round": true,
-         "systems": ["P-DOMW-CW", "P-DOMW-HW"], "properties": {"TAG": "WH-1", "CAPACITY (GAL)": "50"}, "confidence": 0.9},
+         "systems": ["CW", "P-DOMW-HW"], "properties": {"TAG": "WH-1", "CAPACITY (GAL)": "50"}, "confidence": 0.9},
         {"tag": "CP-1", "kind": "pump", "level": "L1", "min": [330, 200], "max": [342, 206], "bottom_ft": 9, "height_ft": 0.5, "properties": {"TAG": "CP-1"}},
         {"tag": "EF-1", "kind": "exhaust_fan", "level": "L2", "min": [2420, 20], "max": [2444, 44], "bottom_ft": 0, "height_ft": 2.5, "properties": {"TAG": "EF-1"}},
         {"tag": "CU-1", "kind": "condensing_unit", "level": "L1", "min": [12, -40], "max": [48, -10], "bottom_ft": 0, "height_ft": 2.75},
@@ -1800,7 +1800,8 @@ fn scheduled_equipment_exports_as_its_distribution_element_class() {
     ]);
     let issues = s.execute("bspec.set", &json!({"spec": {"mep": {"equipment": equipment}}})).unwrap();
     assert!(!issues["errors"].to_string().contains("mep.equipment"), "{issues}");
-    // The drawing has no hot-water pipes, so P-DOMW-HW isn't one of its systems: the one warning.
+    // The pipe drawn on P-DOMW-CW is the cold water system CW (its service by the layer standard);
+    // the drawing has no hot-water pipes, so P-DOMW-HW isn't one of its systems: the one warning.
     let warned: Vec<&str> =
         issues["warnings"].as_array().unwrap().iter().filter_map(|w| w["path"].as_str()).filter(|p| p.starts_with("mep.equipment")).collect();
     assert_eq!(warned, ["mep.equipment[2].systems[1]"], "{issues}");
@@ -1845,7 +1846,7 @@ fn scheduled_equipment_exports_as_its_distribution_element_class() {
         .collect();
     let id_of = |name: &str| f.data.iter().find(|(_, (_, p))| p.get(2) == Some(&P::Str(name.into()))).map(|(k, _)| *k).unwrap();
     let in_group = |g: &str, e: &str| groups.iter().any(|(n, m)| n == g && m.contains(&id_of(e)));
-    assert!(in_group("P-DOMW-CW", "WH-1") && in_group("P-DOMW-HW", "WH-1"));
+    assert!(in_group("CW", "WH-1") && in_group("P-DOMW-HW", "WH-1"));
     assert!(in_group("M-DUCT-SUPP", "AHU-1") && in_group("M-DUCT-SUPP", "VAV-1-01"));
     // Boxes at size: the AHU 8' x 5' x 6' (in metres), the heater an upright cylinder 5' tall.
     let mesh_of = |tag: &str| {
