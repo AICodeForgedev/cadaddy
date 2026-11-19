@@ -897,7 +897,10 @@ pub(crate) fn drop_drawn_twice(eq: &mut Vec<MepEquipment>, upf: f64, rank: &dyn 
             let same = sheet(a).eq_ignore_ascii_case(&sheet(b));
             let (la, lb) = (length(a), length(b));
             let near = if same { la.max(lb) / 2.0 } else { reach(a).max(reach(b)) };
-            if mid(a).dist(mid(b)) > near {
+            // Two sheets' readings of one bar are about as long (a manifold and the extension bar
+            // beside it are two).
+            let alike = same || (la - lb).abs() <= (0.25 * la.max(lb)).max(r.valve_size_default_in * inch);
+            if !alike || mid(a).dist(mid(b)) > near {
                 continue;
             }
             let drop = if same {
@@ -1156,14 +1159,29 @@ mod tests {
             e.max = [e.max[0] - 2.0, e.max[1] + 2.0];
             e.properties.insert("LENGTH_IN".into(), "8".into());
         }
-        let mut eq: Vec<MepEquipment> = floor.into_iter().chain(enlarged).chain(twice).chain(other).collect();
+        // The floor plan's extension bar (5" long) beside where the enlarged plan's manifold
+        // landed: its own bar, kept.
+        let mut ext = equipment(find(&d, 12.0, false), &mut [], "Level 1", "P-901", 12.0);
+        ext.retain(|e| e.kind == "water_manifold");
+        for e in &mut ext {
+            e.min = [e.min[0] + 5.0, e.min[1]];
+            e.max = [e.max[0] - 2.0, e.max[1]];
+            e.properties.insert("LENGTH_IN".into(), "5".into());
+        }
+        let mut eq: Vec<MepEquipment> = floor.into_iter().chain(enlarged).chain(twice).chain(ext).chain(other).collect();
         let dropped = drop_drawn_twice(&mut eq, 12.0, &|s| u8::from(s != "P-905"));
         assert_eq!(dropped, 3);
         let sheets: Vec<(&str, &str)> = eq.iter().map(|e| (e.kind.as_str(), e.sources.get("sheet").map_or("", String::as_str))).collect();
         assert_eq!(
             sheets,
-            [("water_manifold", "P-905"), ("isolation_valve", "P-905"), ("water_manifold", "P-901"), ("isolation_valve", "P-901")],
-            "the enlarged plan's stays; the station 10 ft off is its own"
+            [
+                ("water_manifold", "P-905"),
+                ("isolation_valve", "P-905"),
+                ("water_manifold", "P-901"),
+                ("water_manifold", "P-901"),
+                ("isolation_valve", "P-901")
+            ],
+            "the enlarged plan's stays; the extension bar beside it and the station 10 ft off are their own"
         );
     }
 
