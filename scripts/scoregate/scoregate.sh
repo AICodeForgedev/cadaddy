@@ -1,4 +1,4 @@
-#!/bin/bash -l
+#!/usr/bin/env bash
 # Merge-batch score gate (Q6832): score a merge batch before it moves next; hold and bisect a drop.
 #
 #   scoregate.sh build REPO COMMIT                 release cadaddy-cli of COMMIT -> $SG_HOME/bin/cli-<sha>
@@ -19,7 +19,8 @@
 #   SCOREGATE_LOCAL [$SG_HOME/local]  hotel.cmds (the hotel job, absolute paths) and sets.tsv (name, folder, drawings, specs)
 #   SCOREGATE_RUNJOB [~/testprints/run-job.sh]  SCOREGATE_QUEUE [~/cadwork/tasks/QUEUE-0.7.7.md]
 set -u
-SELF=$(readlink -f "$0"); HERE=$(dirname "$SELF")
+[ -d "$HOME/.cargo/bin" ] && PATH=$HOME/.cargo/bin:$PATH
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0"); HERE=$(dirname "$SELF")
 SG_HOME=${SG_HOME:-$HERE}
 TARGET=${SCOREGATE_TARGET:-$SG_HOME/merge-batch-target}
 REFS=${SCOREGATE_REFS:-$SG_HOME/refs}
@@ -47,13 +48,17 @@ quiet() {
   log "merger cargo still running after 3 h; going on"
 }
 
+# Portable pieces (Linux has timeout and flock; a Mac may have neither).
+with_timeout() { local t=$1; shift; if command -v timeout >/dev/null; then timeout "$t" "$@"; else perl -e 'alarm shift; exec @ARGV' "$t" "$@"; fi; }
+lock9() { if command -v flock >/dev/null; then flock 9; fi; }   # one reference job at a time (fd 9 = the lock file)
+
 sha_of() { git -C "$1" rev-parse --verify -q "$2^{commit}"; }
 
 build() {  # REPO COMMIT -> path of the CLI
   local repo=$1 c; c=$(sha_of "$1" "$2") || { log "build: no commit $2 in $repo"; return 1; }
   local bin=$SG_HOME/bin/cli-$c
   [ -x "$bin" ] && { echo "$bin"; return 0; }
-  local wt=$SG_HOME/wt/$(echo "$repo" | md5sum | cut -c1-8)
+  local wt=$SG_HOME/wt/$(printf %s "$repo" | cksum | cut -d' ' -f1)
   if [ ! -e "$wt/.git" ]; then rm -rf "$wt"; git -C "$repo" worktree add -f --detach "$wt" "$c" >&2 || return 1; fi
   git -C "$wt" checkout -q -f --detach "$c" >&2 || return 1
   log "build $c (target $TARGET)"
@@ -63,7 +68,7 @@ build() {  # REPO COMMIT -> path of the CLI
     || { log "BUILD FAILED $c (logs/build-$c.log)"; return 1; }
   cp "$TARGET/release/cadaddy-cli" "$bin.tmp" && mv -f "$bin.tmp" "$bin"
   log "built $c in $(( $(date +%s)-s )) s"
-  ls -1t "$SG_HOME"/bin/cli-* 2>/dev/null | tail -n +9 | xargs -r rm -f   # keep the last 8 CLIs
+  ls -1t "$SG_HOME"/bin/cli-* 2>/dev/null | tail -n +9 | while read -r old; do rm -f "$old"; done   # keep the last 8 CLIs
   echo "$bin"
 }
 
@@ -75,7 +80,8 @@ hotel() {  # CLI SHA: fresh hotel job, tree counts, dump, score against the froz
   quiet
   log "hotel job $c"
   local s=$(date +%s) rc
-  ( cd "$d" && flock "$HOME/hotel-run.lock" timeout 5400 nice -n 10 "$cli" run --cmd-file job.cmds --save job.cdy > job.out 2>&1 ); rc=$?
+  ( cd "$d" || exit 1; exec 9>"$HOME/hotel-run.lock"; lock9
+    with_timeout 5400 nice -n 10 "$cli" run --cmd-file job.cmds --save job.cdy > job.out 2>&1 ); rc=$?
   echo "rc=$rc $(( $(date +%s)-s ))s" >> "$d/job.out"
   [ -s "$d/job.cdy" ] || { log "hotel job $c failed rc=$rc"; return 1; }
   ( cd "$d" && "$cli" run job.cdy --cmd "bim.tree {}" 2>&1 | grep "^{" > tree.out
@@ -96,7 +102,7 @@ oneset() {  # CLI SHA NAME
   IFS=$'\t' read -r _ folder pdf spec <<< "$line"
   quiet
   "$RUNJOB" "$cli" "$folder" "$d" "$pdf" ${spec:+"$spec"} >> "$SG_HOME/logs/sets-$c.log" 2>&1
-  [ -s "$d/model.cdy" ] && timeout 600 "$cli" run "$d/model.cdy" --cmd "bim.tree {}" 2>/dev/null | grep "^{" > "$d/tree.json.tmp" \
+  [ -s "$d/model.cdy" ] && with_timeout 600 "$cli" run "$d/model.cdy" --cmd "bim.tree {}" 2>/dev/null | grep "^{" > "$d/tree.json.tmp" \
     && mv -f "$d/tree.json.tmp" "$d/tree.json"
   rm -f "$d/ckpt.cdy" "$d"/ckpt-* 2>/dev/null   # keep model, logs and takeoff; checkpoints are large
   [ -s "$d/tree.json" ] || { log "set $name on $c gave no model"; return 1; }
@@ -130,7 +136,7 @@ checks_for() {  # held-metric list file -> the checks that measure them
   awk -F/ '$1=="hotel"{h=1} $1=="sets"{s[$2]=1} END{if(h)print "hotel"; for(k in s)print "set:" k}' "$1"
 }
 
-qid_of() { grep -m1 -oP "^## \KQ\d+(?=\..*branch \`$1\`)" "$QUEUE" 2>/dev/null || true; }
+qid_of() { sed -nE "s/^## (Q[0-9]+)\..*branch \`$1\`.*/\1/p" "$QUEUE" 2>/dev/null | head -1; }
 
 gate() {
   local batch=$1 repo=$2 base head; base=$(sha_of "$2" "$3") || { log "gate: no base $3"; return 3; }
