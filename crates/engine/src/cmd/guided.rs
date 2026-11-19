@@ -667,16 +667,17 @@ pub(crate) const UNREGISTERED_WHY: &str = "no registration puts this sheet's vie
 /// room's view takes it, else the transform its sheet's registration gives (`None`: none holds).
 fn device_placement(devices: &[super::readers::ReadDevice], how: impl Fn(&super::readers::ReadDevice) -> Placed) -> DevicePlacement {
     let mut sheets: Vec<PlacedSheet> = Vec::new();
-    let mut at: BTreeMap<(String, String, Option<[u64; 4]>, &'static str), usize> = BTreeMap::new();
+    let mut at: BTreeMap<(String, String, Option<[u64; 4]>, String), usize> = BTreeMap::new();
     for (i, dv) in devices.iter().enumerate() {
         let Ok(i) = u32::try_from(i) else { break };
         let (sim, why) = match how(dv) {
-            Placed::Stamped => (None, STAMPED_WHY),
-            Placed::By(m) => (Some(m), ""),
-            Placed::Nowhere => (None, UNREGISTERED_WHY),
+            Placed::Stamped => (None, STAMPED_WHY.to_string()),
+            Placed::By(m) => (Some(m), String::new()),
+            Placed::Nowhere(why) if why.is_empty() => (None, UNREGISTERED_WHY.to_string()),
+            Placed::Nowhere(why) => (None, why),
         };
         let t = sim.map(|m| [m.a, m.b, m.tx, m.ty]);
-        let key = (sheet_key(&dv.sheet), dv.level.to_ascii_uppercase(), t.map(|t| t.map(f64::to_bits)), why);
+        let key = (sheet_key(&dv.sheet), dv.level.to_ascii_uppercase(), t.map(|t| t.map(f64::to_bits)), why.clone());
         let k = match at.get(&key) {
             Some(k) => *k,
             None if sheets.len() < MAX_REGISTRATIONS => {
@@ -687,7 +688,7 @@ fn device_placement(devices: &[super::readers::ReadDevice], how: impl Fn(&super:
                     transform: t,
                     scale: sim.map_or(0.0, |m| m.scale()),
                     turn_deg: sim.map_or(0.0, |m| m.rotation_deg()),
-                    why: why.to_string(),
+                    why,
                     devices: Vec::new(),
                 });
                 sheets.len() - 1
@@ -707,8 +708,8 @@ enum Placed {
     Stamped,
     /// By its sheet's registration.
     By(cadaddy_mepfix::tagid::Sim),
-    /// No registration holds.
-    Nowhere,
+    /// No registration places it there: why ([`unplaced_why`]).
+    Nowhere(String),
 }
 
 /// A level as an answer gave it: the elevation and name the user typed, or "Correct".
@@ -8998,6 +8999,8 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                     .collect();
                 let views = if lost.is_empty() { BTreeMap::new() } else { room_view_regions(s.doc()?, job, &lost) };
                 let mut in_views = 0usize;
+                // Each unplaced key's first run: its sheet, level and the point not placed.
+                let mut run_miss: BTreeMap<(bool, String), (String, String, [f64; 2])> = BTreeMap::new();
                 // The runs no registration places, with what the report says of them: a typical
                 // room's plan's go into its rooms below.
                 let mut lost_runs: Vec<((bool, String), f64, cadaddy_walk3d::MepRun)> = Vec::new();
@@ -9023,6 +9026,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                             // count of unplaced runs is never read as drawn work left out.
                             let key =
                                 (estimated(r), format!("{} on {}{why}", if r.source_sheet.is_empty() { "?" } else { &r.source_sheet }, r.level));
+                            // The point that wasn't placed, for why (Q6679).
+                            let miss = if start.is_some() { r.points.last() } else { r.points.first() };
+                            if let Some(p) = miss
+                                && !run_miss.contains_key(&key)
+                            {
+                                run_miss.insert(key.clone(), (r.source_sheet.clone(), r.level.clone(), *p));
+                            }
                             if lost_runs.len() < MAX_STAMPED {
                                 lost_runs.push((key, ft, r.clone()));
                             } else {
@@ -9054,7 +9064,23 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                     ));
                     sp.mep.runs.extend(typical.runs);
                 }
-                let (lines, out) = unplaced_runs_report(&unplaced);
+                // Why each sheet's drawn runs were left out, once every run was asked (the placer's
+                // log names the registrations it made on the way).
+                let placer_said: Vec<Value> = placer_log.as_ref().and_then(|l| l.lock().ok().map(|l| l.clone())).unwrap_or_default();
+                let sheet_boxes = super::identity::sheets_of(Some(&sp));
+                let run_why: BTreeMap<(bool, String), String> = run_miss
+                    .iter()
+                    .filter(|((est, _), _)| !*est)
+                    .map(|(k, (sheet, level, p))| {
+                        let views = s.doc().ok().and_then(|d| {
+                            let b = sheet_boxes.iter().find(|b| sheet_key(&b.number) == sheet_key(sheet))?;
+                            Some(own_views_titled(&sheet_views, d, &b.rect))
+                        });
+                        let sheet = if sheet.is_empty() { "?" } else { sheet.as_str() };
+                        (k.clone(), unplaced_why(&placer_said, sheet, level, &view_said(sheet, *p, &views.unwrap_or_default())))
+                    })
+                    .collect();
+                let (lines, out) = unplaced_runs_report(&unplaced, &run_why);
                 for l in lines {
                     progress_line(&l);
                 }
@@ -9703,20 +9729,24 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 // Nothing more than 5' outside its storey's shell: past it, it isn't in the
                 // building (site work, or a reading put in the wrong place). Out, and said.
                 let before_out = (sp.mep.runs.len(), sp.mep.terminals.len(), sp.mep.equipment.len());
-                sp.mep.runs.retain(|r| !r.points.iter().any(|p| outside_shell(&shell, &r.level, *p, upf_runs)));
-                sp.mep.terminals.retain(|t| !outside_shell(&shell, &t.level, t.at, upf_runs));
-                sp.mep.equipment.retain(|e| !outside_shell(&shell, &e.level, e.min, upf_runs) && !outside_shell(&shell, &e.level, e.max, upf_runs));
+                // What lies on its level's plan outside the walls (a patio, a canopy) is on the floor
+                // (Q6679).
+                let plan_regions = level_plan_regions(&sp);
+                let off = |level: &str, p: [f64; 2]| off_the_floor(&shell, &plan_regions, level, p, upf_runs);
+                sp.mep.runs.retain(|r| !r.points.iter().any(|p| off(&r.level, *p)));
+                sp.mep.terminals.retain(|t| !off(&t.level, t.at));
+                sp.mep.equipment.retain(|e| !off(&e.level, e.min) && !off(&e.level, e.max));
                 let out = (before_out.0 - sp.mep.runs.len(), before_out.1 - sp.mep.terminals.len(), before_out.2 - sp.mep.equipment.len());
                 if out.0 + out.1 + out.2 > 0 {
                     progress_line(&format!(
-                        "  MEP outside the building (more than {OUTSIDE_SHELL_FT}' past its storey's shell), left out: {} runs, {} terminals, {} equipment",
+                        "  MEP outside the building (more than {OUTSIDE_SHELL_FT}' past its storey's shell and off its plan), left out: {} runs, {} terminals, {} equipment",
                         out.0, out.1, out.2
                     ));
                     job.add_finding(
                         StageName::BimBuild,
                         "MEP outside the building",
                         &format!(
-                            "{} runs, {} terminals and {} pieces of equipment land more than {OUTSIDE_SHELL_FT} ft outside their storey's walls (site work, or a sheet placed wrong); they are not in the model",
+                            "{} runs, {} terminals and {} pieces of equipment land more than {OUTSIDE_SHELL_FT} ft outside their storey's walls and off its plan (site work, or a sheet placed wrong); they are not in the model",
                             out.0, out.1, out.2
                         ),
                         2,
@@ -10032,10 +10062,36 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                         .is_some_and(|rs| rs.iter().any(|r| dv.at[0] >= r[0] && dv.at[0] <= r[2] && dv.at[1] >= r[1] && dv.at[1] <= r[3]))
                 };
                 let placeable = |dv: &super::readers::ReadDevice| if typical.holds(dv) || in_view(dv) { None } else { sim_sheet(dv.at, &dv.level) };
+                // Why a device no registration places is left out (Q6679): its sheet registered
+                // with the mark off the level's plan, or the view it lies in that none places.
+                // Every device asked first (the placer keeps each answer): its log then names every
+                // registration it made.
+                for dv in &all_devices {
+                    let _ = placeable(dv);
+                }
+                let placer_said: Vec<Value> = placer_log.as_ref().and_then(|l| l.lock().ok().map(|l| l.clone())).unwrap_or_default();
+                let sheet_boxes = super::identity::sheets_of(Some(&sp));
+                let titled: std::cell::RefCell<BTreeMap<String, TitledViews>> = Default::default();
+                let doc_now = s.doc()?;
+                let unplaced_said = |dv: &super::readers::ReadDevice| -> String {
+                    let sheet = if dv.sheet.is_empty() { "?" } else { dv.sheet.as_str() };
+                    let mut titled = titled.borrow_mut();
+                    let views = titled.entry(sheet_key(&dv.sheet)).or_insert_with(|| {
+                        sheet_boxes
+                            .iter()
+                            .find(|b| sheet_key(&b.number) == sheet_key(&dv.sheet))
+                            .map_or_else(TitledViews::default, |b| own_views_titled(&sheet_views, doc_now, &b.rect))
+                    });
+                    unplaced_why(&placer_said, sheet, if dv.level.is_empty() { "?" } else { &dv.level }, &view_said(sheet, dv.at, views))
+                };
                 // Each sheet's registration as the devices go through it: what Validate's overlay
                 // maps the sheets' symbols through (Q6645).
                 job.device_placement = Some(device_placement(all_devices.get(..job.devices.len()).unwrap_or(&all_devices), |dv| {
-                    if typical.holds(dv) || in_view(dv) { Placed::Stamped } else { sim_sheet(dv.at, &dv.level).map_or(Placed::Nowhere, Placed::By) }
+                    if typical.holds(dv) || in_view(dv) {
+                        Placed::Stamped
+                    } else {
+                        sim_sheet(dv.at, &dv.level).map_or_else(|| Placed::Nowhere(unplaced_said(dv)), Placed::By)
+                    }
                 }));
                 let out: Vec<_> = all_devices
                     .iter()
@@ -10050,10 +10106,11 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 // Nothing more than 5' outside its storey's shell (as for the MEP).
                 let upf_dev = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
                 let placed_n = out.len();
+                let plan_regions = level_plan_regions(&sp);
                 let out: Vec<_> = out
                     .into_iter()
                     .filter(|dv| {
-                        let outside = outside_shell(shells.as_deref().unwrap_or(&[]), &dv.level, dv.at, upf_dev);
+                        let outside = off_the_floor(shells.as_deref().unwrap_or(&[]), &plan_regions, &dv.level, dv.at, upf_dev);
                         if outside {
                             let why =
                                 format!("lands more than {OUTSIDE_SHELL_FT} ft outside its storey's walls (site work, or its sheet placed wrong)");
@@ -10064,16 +10121,18 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                     .collect();
                 if out.len() < placed_n {
                     let n = placed_n - out.len();
-                    progress_line(&format!("  devices outside the building (more than {OUTSIDE_SHELL_FT}' past its storey's shell), left out: {n}"));
+                    progress_line(&format!(
+                        "  devices outside the building (more than {OUTSIDE_SHELL_FT}' past its storey's shell and off its plan), left out: {n}"
+                    ));
                     left_out.push(json!({
                         "what": "devices",
                         "count": n,
-                        "why": format!("placed more than {OUTSIDE_SHELL_FT} ft outside their storey's exterior walls (site lighting, or a sheet placed wrong): kept out of the model"),
+                        "why": format!("placed more than {OUTSIDE_SHELL_FT} ft outside their storey's exterior walls and off its architectural plan (site lighting, or a sheet placed wrong): kept out of the model"),
                     }));
                     job.add_finding(
                         StageName::BimBuild,
                         "Devices outside the building",
-                        &format!("{n} devices land more than {OUTSIDE_SHELL_FT} ft outside their storey's walls (site lighting, or a sheet placed wrong); they are not in the model"),
+                        &format!("{n} devices land more than {OUTSIDE_SHELL_FT} ft outside their storey's walls and off its plan (site lighting, or a sheet placed wrong); they are not in the model"),
                         2,
                         vec!["Check those sheets' registration onto the plans".into()],
                         None,
@@ -10103,31 +10162,31 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                     ));
                 }
                 let mut why: BTreeMap<String, usize> = BTreeMap::new();
-                for dv in all_devices.iter().filter(|dv| placeable(dv).is_none()) {
-                    *why.entry(format!(
-                        "{} on {}",
-                        if dv.sheet.is_empty() { "?" } else { &dv.sheet },
-                        if dv.level.is_empty() { "?" } else { &dv.level }
-                    ))
-                    .or_default() += 1;
+                // By sheet on level and why (a sheet can have both: marks in a view no registration
+                // places, and marks its registration puts off the plan).
+                let mut why_said: BTreeMap<(String, String), usize> = BTreeMap::new();
+                let unplaced: Vec<&super::readers::ReadDevice> = all_devices.iter().filter(|dv| placeable(dv).is_none()).collect();
+                let mut fates: Vec<(String, String, String)> = Vec::new();
+                for dv in &unplaced {
+                    let at =
+                        format!("{} on {}", if dv.sheet.is_empty() { "?" } else { &dv.sheet }, if dv.level.is_empty() { "?" } else { &dv.level });
+                    *why.entry(at.clone()).or_default() += 1;
+                    let said = unplaced_said(dv);
+                    *why_said.entry((at, said.clone())).or_default() += 1;
+                    fates.push((dv.handle.clone(), device_kind_of(dv).to_string(), said));
                 }
                 progress_line(&format!("  devices not placeable by sheet: {why:?}"));
-                for (k, n) in why.iter().take(MAX_LEFT_OUT) {
+                for ((k, said), n) in why_said.iter().take(MAX_LEFT_OUT) {
+                    progress_line(&format!("  devices not placeable, {k}: {n}: {said}"));
                     left_out.push(json!({
                         "what": "devices",
                         "where": k,
                         "count": n,
-                        "why": "no registration puts this sheet's view onto its level's architectural plan: kept out of the model (a typical room's plan stamps its devices into the rooms of its type instead)",
+                        "why": format!("{said} (a typical room's plan stamps its devices into the rooms of its type instead)"),
                     }));
                 }
-                let unplaced: Vec<&super::readers::ReadDevice> = all_devices.iter().filter(|dv| placeable(dv).is_none()).collect();
-                for dv in &unplaced {
-                    let why = format!(
-                        "its sheet {} doesn't line up with an architectural plan of level {} (and no typical-room plan takes it)",
-                        if dv.sheet.is_empty() { "?" } else { &dv.sheet },
-                        if dv.level.is_empty() { "?" } else { &dv.level }
-                    );
-                    fate(job, &dv.handle, MarkFate::left_out(device_kind_of(dv), super::inventory::NOT_PLACEABLE, &why));
+                for (handle, kind, said) in &fates {
+                    fate(job, handle, MarkFate::left_out(kind, super::inventory::NOT_PLACEABLE, said));
                 }
                 let stamp_clock = web_time::Instant::now();
                 let StampedRooms {
@@ -36794,15 +36853,7 @@ fn arch_placer(
         })
     };
     // Architecture is the rule: a placed point must land on its level's plan (5% margin).
-    let regions: Vec<(String, [f64; 4])> = sp
-        .levels
-        .iter()
-        .filter_map(|l| {
-            let r = l.region.filter(|r| r.iter().all(|v| v.is_finite() && v.abs() <= 1.0e8))?;
-            let (mx, my) = (0.05 * (r[2] - r[0]).abs(), 0.05 * (r[3] - r[1]).abs());
-            Some((level_key(&l.name), [r[0].min(r[2]) - mx, r[1].min(r[3]) - my, r[0].max(r[2]) + mx, r[1].max(r[3]) + my]))
-        })
-        .collect();
+    let regions = level_plan_regions(sp);
     // Views that aren't plans (an elevation, a section, a riser diagram): what they draw is no plan
     // geometry, and their grid bubbles would place it on the plan all the same.
     // A view's region can take in its neighbour's linework: a point in any plan view's region stays
@@ -36994,6 +37045,10 @@ fn arch_placer(
         }
         holds
     };
+    // A sheet its view's grid lines place is registered by them: said once per sheet and level, so
+    // the log names every way a sheet was placed (Q6679: a report of a mark left out tells a sheet
+    // with no registration from one whose registration puts the mark off the plan).
+    let (log_g, grid_said) = (log.clone(), std::sync::Mutex::new(BTreeSet::<(usize, String)>::new()));
     let place = move |p: [f64; 2], level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
         if not_plan.iter().any(|r| inside(r, p)) && !plan_views.iter().any(|r| inside(r, p)) {
             return None;
@@ -37008,6 +37063,9 @@ fn arch_placer(
         // The grid lines its own view shows first: a sheet of enlarged plans has views at their
         // own scales, and one fit of the whole sheet by its tags puts at most one of them right.
         if let Some((k, t)) = grid.place(p, &level_key(level)) {
+            if grid_said.lock().is_ok_and(|mut g| g.insert((si, level_key(level)))) {
+                log_sheet(&log_g, json!({"sheet": sheet.number, "level": level, "method": "grid", "scale": k, "used": true}));
+            }
             return Some(cadaddy_mepfix::tagid::Sim::scale_offset(k, t));
         }
         // Else the sheet's fit by its tags; one on a few tags or off 1:1 is no fit.
@@ -37544,32 +37602,44 @@ fn arch_placer(
     let reach = SHELL_REACH_FT * upf;
     // Each way of placing it is tried in turn until one lands there (a tag fit that puts a
     // second level's view of the sheet off the building leaves it to the view's own fit).
+    // A point no way puts inside its level's shell, on a level that has one, is tried again by the
+    // same ways in the same order, landing on its level's plan (Q6679): the shell chooses between
+    // the ways (a second level's view of a sheet goes to its own fit, not the sheet's), it never
+    // takes a registered sheet's patio, entry canopy or walk by the door off the floor. A mark off
+    // the plan altogether (a title block, a key plan) still lands nowhere.
     let placed = move |p: [f64; 2], level: &str| {
         let key = level_key(level);
+        let on_plan = |m: &cadaddy_mepfix::tagid::Sim| {
+            let q = m.apply(p);
+            regions.iter().filter(|(k, _)| *k == key).any(|(_, r)| inside(r, q))
+        };
+        let shell = shells.iter().find(|(k, _)| *k == key);
         let lands = |m: &cadaddy_mepfix::tagid::Sim| {
             let q = m.apply(p);
-            if let Some((_, rects)) = shells.iter().find(|(k, _)| *k == key) {
+            if let Some((_, rects)) = shell {
                 return rects.iter().any(|[a, b]| q[0] >= a.x - reach && q[0] <= b.x + reach && q[1] >= a.y - reach && q[1] <= b.y + reach);
             }
             // A level the building has but no plan of (named by its devices only): nothing to land on.
-            regions.iter().filter(|(k, _)| *k == key).any(|(_, r)| inside(r, q))
-                || (regions.iter().all(|(k, _)| *k != key) && !planless.contains(&key))
+            on_plan(m) || (regions.iter().all(|(k, _)| *k != key) && !planless.contains(&key))
         };
-        place(p, level, &lands)
-            .or_else(|| {
-                // An enlarged view the sheet map registered on its overall plan (by the box drawn
-                // round its part of the floor): onto that plan, then from there as its points go.
-                let sheet = sheet_rects.iter().find(|(_, r)| inside(r, p)).map(|(n, _)| n.as_str())?;
-                let e = enlarged.iter().find(|e| {
-                    cadaddy_mepfix::printlinks::norm_sheet(&e.sheet) == sheet && inside(&e.reach, p) && !e.inner.iter().any(|r| inside(r, p))
-                })?;
-                let q = e.fit.apply(p);
-                let lands_q = |m: &cadaddy_mepfix::tagid::Sim| lands(&e.fit.then(m));
-                place(q, level, &lands_q).map(|m| e.fit.then(&m))
-            })
-            // Else the plan view holding it, on its own (Q6640): last, after the enlarged views the
-            // sheet map registered (its registration of a view is the job's, by the box round it).
-            .or_else(|| view_fit(p, level).filter(|m| lands(m)))
+        let ways = |lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
+            place(p, level, lands)
+                .or_else(|| {
+                    // An enlarged view the sheet map registered on its overall plan (by the box drawn
+                    // round its part of the floor): onto that plan, then from there as its points go.
+                    let sheet = sheet_rects.iter().find(|(_, r)| inside(r, p)).map(|(n, _)| n.as_str())?;
+                    let e = enlarged.iter().find(|e| {
+                        cadaddy_mepfix::printlinks::norm_sheet(&e.sheet) == sheet && inside(&e.reach, p) && !e.inner.iter().any(|r| inside(r, p))
+                    })?;
+                    let q = e.fit.apply(p);
+                    let lands_q = |m: &cadaddy_mepfix::tagid::Sim| lands(&e.fit.then(m));
+                    place(q, level, &lands_q).map(|m| e.fit.then(&m))
+                })
+                // Else the plan view holding it, on its own (Q6640): last, after the enlarged views the
+                // sheet map registered (its registration of a view is the job's, by the box round it).
+                .or_else(|| view_fit(p, level).filter(|m| lands(m)))
+        };
+        ways(&lands).or_else(|| if shell.is_some() { ways(&on_plan) } else { None })
     };
     // A point is placed once: the build asks again (to place it, to say why not, to stamp).
     let memo: std::sync::Mutex<std::collections::HashMap<(u64, u64, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
@@ -38616,6 +38686,82 @@ fn outside_shell(shells: &[(String, Vec<[cadaddy_geom::Vec2; 2]>)], level: &str,
         })
 }
 
+/// A level's key for the placer: its name's digits, and whether it is the roof.
+fn plan_level_key(l: &str) -> String {
+    let u = l.trim().to_ascii_uppercase();
+    format!("{}{}", l.chars().filter(char::is_ascii_digit).collect::<String>(), u.contains("ROOF") || u == "R")
+}
+
+/// Each level's plan region (the architectural plan its floor was taken from) with a 5% margin, by
+/// [`plan_level_key`]: where a placed point lands on its level's plan.
+fn level_plan_regions(sp: &cadaddy_walk3d::BuildingSpec) -> Vec<(String, [f64; 4])> {
+    sp.levels
+        .iter()
+        .filter_map(|l| {
+            let r = l.region.filter(|r| r.iter().all(|v| v.is_finite() && v.abs() <= 1.0e8))?;
+            let (mx, my) = (0.05 * (r[2] - r[0]).abs(), 0.05 * (r[3] - r[1]).abs());
+            Some((plan_level_key(&l.name), [r[0].min(r[2]) - mx, r[1].min(r[3]) - my, r[0].max(r[2]) + mx, r[1].max(r[3]) + my]))
+        })
+        .collect()
+}
+
+/// Whether `p` (placed on its level's plan) is off the building: more than [`OUTSIDE_SHELL_FT`]
+/// outside its level's shell and off its level's plan as well (Q6679). What a registered sheet
+/// draws on the floor plan outside the enclosed walls (a patio, an entry canopy, the walk by the
+/// door) is on the floor and stays in the model; past the plan it is site work, or a reading put
+/// in the wrong place.
+fn off_the_floor(shells: &[(String, Vec<[cadaddy_geom::Vec2; 2]>)], regions: &[(String, [f64; 4])], level: &str, p: [f64; 2], upf: f64) -> bool {
+    let key = plan_level_key(level);
+    let on_plan = regions.iter().any(|(k, r)| *k == key && p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3]);
+    !on_plan && outside_shell(shells, level, p, upf)
+}
+
+/// The view of its sheet a mark lies in, said for a report: the sheet's plan view by its title and
+/// rectangle, a view that is no plan, or none (a title block, a margin, an untitled view).
+fn view_said(sheet: &str, at: [f64; 2], views: &TitledViews) -> String {
+    let inside = |r: &[f64; 4]| at[0] >= r[0].min(r[2]) && at[0] <= r[0].max(r[2]) && at[1] >= r[1].min(r[3]) && at[1] <= r[1].max(r[3]);
+    let area = |r: &[f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).abs();
+    let rect = |r: &[f64; 4]| format!("[{:.0}, {:.0}, {:.0}, {:.0}]", r[0], r[1], r[2], r[3]);
+    if let Some((r, title)) = views.0.iter().filter(|(r, _)| inside(r)).min_by(|a, b| area(&a.0).total_cmp(&area(&b.0))) {
+        return format!("{sheet}'s view \"{}\" {}", title.trim(), rect(r));
+    }
+    if let Some(r) = views.1.iter().filter(|r| inside(r)).min_by(|a, b| area(a).total_cmp(&area(b))) {
+        return format!("a view of {sheet} that is no plan {}", rect(r));
+    }
+    format!("no view of {sheet} its titles name (its title block, its margin or an untitled view)")
+}
+
+/// Why the placer left out a mark of `sheet` on `level` (Q6679), from its log: a sheet the placer
+/// registered onto that level (its tags, grid lines, frame or linework, `used`) has a registration,
+/// and its mark lies off the level's plan (and its shell) by it; else no registration holds for
+/// the view the mark is in, which is named (`view`, [`view_said`]).
+fn unplaced_why(log: &[Value], sheet: &str, level: &str, view: &str) -> String {
+    let key = plan_level_key(level);
+    let mut how: Vec<String> = Vec::new();
+    for e in log {
+        let sheet_of = e.get("sheet").and_then(Value::as_str).unwrap_or("");
+        let level_of = e.get("level").and_then(Value::as_str).unwrap_or("");
+        let method = e.get("method").and_then(Value::as_str).unwrap_or("");
+        if e.get("used").and_then(Value::as_bool) == Some(true)
+            && !sheet_of.is_empty()
+            && cadaddy_mepfix::printlinks::norm_sheet(sheet_of) == cadaddy_mepfix::printlinks::norm_sheet(sheet)
+            && plan_level_key(level_of) == key
+            && !method.is_empty()
+            && !how.iter().any(|h| h == method)
+        {
+            how.push(method.to_string());
+        }
+    }
+    if how.is_empty() {
+        format!("no registration puts {sheet}'s marks there onto level {level}'s architectural plan (they lie in {view}): kept out of the model")
+    } else {
+        format!(
+            "{sheet} is registered onto level {level}'s plan (by {}), and that puts this mark off the level's architectural plan and outside its walls (it lies in {view}): kept out of the model",
+            how.join(", ")
+        )
+    }
+}
+
 /// A sheet title naming a wall type (partition) legend: `WALL AND FLOOR TYPES`, `PARTITION TYPES`.
 fn wall_legend_title(title: &str) -> bool {
     let t = title.to_ascii_uppercase();
@@ -38896,7 +39042,7 @@ fn shell_holds_rooms(rects: &[[cadaddy_geom::Vec2; 2]], rooms: &[[f64; 2]]) -> (
 /// progress lines and its `left_out` entries. An estimated circuit route's pieces (chained through
 /// the circuit's tags, drawn on no print) are said apart from the drawn runs, so a count of
 /// unplaced runs is never read as drawn work left out.
-fn unplaced_runs_report(unplaced: &BTreeMap<(bool, String), (usize, f64)>) -> (Vec<String>, Vec<Value>) {
+fn unplaced_runs_report(unplaced: &BTreeMap<(bool, String), (usize, f64)>, why: &BTreeMap<(bool, String), String>) -> (Vec<String>, Vec<Value>) {
     let mut lines = Vec::new();
     for (est, what) in [(false, "MEP runs"), (true, "estimated circuit route pieces (drawn on no print)")] {
         let list: Vec<String> = unplaced.iter().filter(|((e, _), _)| *e == est).map(|((_, k), (n, ft))| format!("{k}: {n} ({ft:.0} ft)")).collect();
@@ -38913,9 +39059,13 @@ fn unplaced_runs_report(unplaced: &BTreeMap<(bool, String), (usize, f64)>) -> (V
                 "count": n,
                 "feet": (ft * 10.0).round() / 10.0,
                 "why": if *est {
-                    "pieces of an estimated circuit route (drawn on no print: chained through the circuit's tags) where no registration of their level places them (another level's view of a several-level sheet, or tags off the building): kept out of the model; the router routes the circuit from its devices, or lists it as unrouted or as a feeder"
+                    "pieces of an estimated circuit route (drawn on no print: chained through the circuit's tags) where no registration of their level places them (another level's view of a several-level sheet, or tags off the building): kept out of the model; the router routes the circuit from its devices, or lists it as unrouted or as a feeder".to_string()
                 } else {
-                    "no registration puts this sheet's view onto its level's architectural plan (nor is it a typical room's view): kept out of the model, not drawn at the sheet's coordinates"
+                    // Its sheet's registration and the view its first run lies in (Q6679).
+                    format!("{} (nor is it a typical room's view), not drawn at the sheet's coordinates", why.get(&(*est, k.clone())).map_or(
+                        "no registration puts this sheet's view onto its level's architectural plan: kept out of the model",
+                        String::as_str
+                    ))
                 },
             })
         })
@@ -49449,6 +49599,68 @@ mod tests {
         l.iter().find(|v| v["sheet"] == sheet && v["method"] == "frame").and_then(|v| v["why_not"].as_str()).unwrap_or_default().to_string()
     }
 
+    /// Q6679: once the build trusts its level's shell (the exterior walls close), a registered
+    /// trade sheet's marks on the floor plan outside the enclosed walls (a patio, an entry canopy)
+    /// were left out as "no registration puts this sheet's view onto its level's plan", although
+    /// the placer had reported the sheet's registration used: each point had to land within 5 ft of
+    /// the shell, and every way that placed it was refused for it. Here the shell holds the
+    /// building's lower part only (its upper bay a patio): the mechanical sheet's frame places it,
+    /// a diffuser in the patio lands there; a mark in its title strip lands off the plan and stays
+    /// out, said as the registered sheet's mark off the plan, never as no registration; another
+    /// building's sheet the placer registered nowhere is said as no registration of its view.
+    #[test]
+    fn a_registered_sheets_marks_outside_the_walls_on_the_floor_plan_are_placed_by_its_registration() {
+        let (s, sp) = frame_sheets();
+        let shell = vec![("Level 1".to_string(), vec![[cadaddy_geom::Vec2::new(100.0, 150.0), cadaddy_geom::Vec2::new(1300.0, 700.0)]])];
+        let (place, log) =
+            arch_placer(s.doc().unwrap_or_else(|e| panic!("{e}")), &sp, &shell, Vec::new(), &[], "A", &SheetViews::default(), Default::default());
+        let logged = || log.lock().map(|l| l.clone()).unwrap_or_default();
+        let at = |p: [f64; 2]| place(p, "Level 1").map(|m| m.apply(p));
+        // Inside the walls, as before.
+        let inside = at([2600.0, 400.0]).unwrap_or_else(|| panic!("M-101 not placed: {:#?}", logged()));
+        assert!((inside[0] - 600.0).abs() < 1.0 && (inside[1] - 400.0).abs() < 1.0, "{inside:?}");
+        // In the patio, 12.5 ft past the walls, on the floor plan: placed by the same registration.
+        let patio = at([2600.0, 850.0]).unwrap_or_else(|| panic!("the patio's diffuser left out: {:#?}", logged()));
+        assert!((patio[0] - 600.0).abs() < 1.0 && (patio[1] - 850.0).abs() < 1.0, "{patio:?}");
+        // The title strip: off the plan, left out.
+        assert_eq!(at([3600.0, 500.0]), None, "{:#?}", logged());
+        assert_eq!(at([4500.0, 400.0]), None, "{:#?}", logged());
+        let said = logged();
+        let strip = unplaced_why(&said, "M-101", "Level 1", &view_said("M-101", [3600.0, 500.0], &TitledViews::default()));
+        assert!(strip.contains("M-101 is registered onto level Level 1's plan (by frame") && !strip.contains("no registration"), "{strip}");
+        assert!(strip.contains("no view of M-101 its titles name"), "{strip}");
+        let other = unplaced_why(
+            &said,
+            "E-101",
+            "Level 1",
+            &view_said("E-101", [4500.0, 400.0], &(vec![([4060.0, 100.0, 5450.0, 1060.0], "FLOOR PLAN".to_string())], Vec::new())),
+        );
+        assert!(other.starts_with("no registration puts E-101's marks there onto level Level 1's architectural plan"), "{other}");
+        assert!(other.contains("E-101's view \"FLOOR PLAN\" [4060, 100, 5450, 1060]"), "{other}");
+    }
+
+    /// Q6679: a point on its level's plan outside the walls (a patio) is on the floor; past the
+    /// plan and the walls it is off the building; a level with no shell keeps all.
+    #[test]
+    fn a_point_on_its_levels_plan_outside_the_walls_is_on_the_floor() {
+        let shell = vec![("Level 1".to_string(), vec![[cadaddy_geom::Vec2::new(100.0, 150.0), cadaddy_geom::Vec2::new(1300.0, 700.0)]])];
+        let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+            "units_per_foot": 12.0,
+            "levels": [
+                {"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [60, 100, 1450, 1060]},
+                {"name": "Level 2", "elevation_ft": 12.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [3060, 100, 4450, 1060]}
+            ]
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let regions = level_plan_regions(&sp);
+        assert!(!off_the_floor(&shell, &regions, "Level 1", [600.0, 850.0], 12.0));
+        assert!(!off_the_floor(&shell, &regions, "1", [600.0, 720.0], 12.0));
+        assert!(off_the_floor(&shell, &regions, "Level 1", [1600.0, 500.0], 12.0));
+        // On another level's plan is not on this one's.
+        assert!(off_the_floor(&shell, &regions, "Level 1", [3600.0, 500.0], 12.0));
+        assert!(!off_the_floor(&shell, &regions, "Level 2", [9000.0, 500.0], 12.0));
+    }
+
     #[test]
     fn a_sheet_of_another_building_in_the_same_title_block_is_not_stacked_on_the_plan() {
         let (s, sp) = frame_sheets();
@@ -55431,7 +55643,14 @@ mod tests {
         unplaced.insert((false, "M-201 on Level 1".into()), (2, 30.04));
         unplaced.insert((true, "E-201 on Level 1".into()), (5, 120.0));
         unplaced.insert((true, "E-201 on Level 2 one end".into()), (1, 9.0));
-        let (lines, out) = unplaced_runs_report(&unplaced);
+        // M-201's registration puts its run off the plan (Q6679): said so, not as no registration.
+        let why: BTreeMap<(bool, String), String> = [(
+            (false, "M-201 on Level 1".to_string()),
+            "M-201 is registered onto level Level 1's plan (by frame), and that puts this mark off it".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let (lines, out) = unplaced_runs_report(&unplaced, &why);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].starts_with("  MEP runs not placeable by sheet: M-201 on Level 1: 2 (30 ft)"), "{lines:?}");
         assert!(!lines[0].contains("E-201"), "no estimated piece among the drawn runs: {lines:?}");
@@ -55445,11 +55664,13 @@ mod tests {
         assert_eq!(what("E-201 on Level 2 one end"), ["estimated_circuit_routes"]);
         assert!(out.iter().all(|o| o["why"].as_str().is_some_and(|w| !w.is_empty())));
         assert_eq!(out.iter().find(|o| o["what"] == json!("mep_runs")).map(|o| o["feet"].clone()), Some(json!(30.0)));
+        let said = out.iter().find(|o| o["what"] == json!("mep_runs")).and_then(|o| o["why"].as_str()).unwrap_or("");
+        assert!(said.starts_with("M-201 is registered onto level Level 1's plan (by frame)") && !said.contains("no registration"), "{said}");
         // Only estimated pieces left out: no line about drawn runs at all.
         let only: BTreeMap<(bool, String), (usize, f64)> = [((true, "E-201 on Level 1".to_string()), (1, 1.0))].into_iter().collect();
-        let (lines, _) = unplaced_runs_report(&only);
+        let (lines, _) = unplaced_runs_report(&only, &BTreeMap::new());
         assert!(lines.len() == 1 && lines[0].contains("estimated circuit route pieces"), "{lines:?}");
-        assert!(unplaced_runs_report(&BTreeMap::new()).0.is_empty());
+        assert!(unplaced_runs_report(&BTreeMap::new(), &BTreeMap::new()).0.is_empty());
     }
 
     #[test]
