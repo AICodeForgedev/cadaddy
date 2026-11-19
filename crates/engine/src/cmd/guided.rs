@@ -4671,6 +4671,19 @@ fn device_census(
         // import may hang the letter on another symbol nearby.
         let (subscript_of, compound) =
             if fire_alarm_sheet { fire_alarm_subscripts(syms, texts.get(g).map_or(&[][..], Vec::as_slice)) } else { Default::default() };
+        // The sheet's keynote markers and the devices their notes name, read once when a mark no
+        // legend lists needs them (Q6672).
+        let keyed_g: std::cell::OnceCell<Vec<KeyedNote>> = std::cell::OnceCell::new();
+        let keyed = || {
+            keyed_g.get_or_init(|| {
+                let tags: Vec<TextItem> = syms
+                    .iter()
+                    .filter(|(t, ..)| !t.trim().is_empty())
+                    .filter_map(|(t, _, _, tag_at)| tag_at.map(|(p, th)| TextItem { value: t.trim().to_string(), at: p, height: th, rotation: 0.0 }))
+                    .collect();
+                sheet_keynotes(d, &sheet, objects.get(g).map_or(&[][..], Vec::as_slice), page_texts, &tags)
+            })
+        };
         // What each circuit-labelled symbol's drawing is, by the legends' drawings (Q6719), and
         // whether the legend's receptacle is found in any of this sheet's: where it is, a labelled
         // drawing it isn't found in is another drawing (the search works at this sheet's size).
@@ -4893,10 +4906,24 @@ fn device_census(
                 ));
             } else {
                 // A mark with its subscript is the device its base mark says.
-                let verdict = if compound.contains_key(h) {
+                let raw = if compound.contains_key(h) {
                     TagVerdict::Device(tag.clone())
                 } else {
-                    match device_types::tag_verdict_listed(tag, &listed, !c.legend_types.is_empty(), learned, &sheet_numbers) {
+                    device_types::tag_verdict_listed(tag, &listed, !c.legend_types.is_empty(), learned, &sheet_numbers)
+                };
+                // A mark no legend lists, on an electrical plan, by a keynote's marker whose note
+                // names a device (`6` by `AC`: AIR CURTAIN RECEPTACLE ...) is that device, the note
+                // its basis: a schedule read off another sheet (which makes the legends strict)
+                // never drops it (Q6672).
+                let note = match &raw {
+                    TagVerdict::Unlisted(_) if electrical(&sheet) && kind.is_empty() && building_at(&sheet, [at.x, at.y]) => {
+                        keyed_note(keyed(), *at, *tag_at)
+                    }
+                    _ => None,
+                };
+                let verdict = {
+                    match raw {
+                        TagVerdict::Unlisted(t) if note.is_some() => TagVerdict::Device(t),
                         // A fire alarm plan's marks are its devices, listed or not: the sheet says
                         // what they are.
                         TagVerdict::Unlisted(t) if fire_alarm_sheet => TagVerdict::Device(t),
@@ -4963,7 +4990,26 @@ fn device_census(
                         // there, not an occupancy sensor's power pack).
                         let lv_row = super::doc_objects::trade_of_discipline(&trade_of(&sheet)) == "low voltage"
                             && own.or(other).is_some_and(|(_, r)| row_kind(r, plumbing).is_some());
-                        if let Some(n) = drop_count(&t).filter(|_| dv.kind.is_empty() && own.or(other).is_none()) {
+                        if let Some(k) = note.filter(|_| dv.kind.is_empty())
+                            && let Some((kind, ifc)) = k.kind
+                        {
+                            // Its keynote names it (Q6672); a mechanical equipment's tag printed by
+                            // it (`AC` over `2`) is the equipment it serves (the note's own number
+                            // is no tag's).
+                            dv.kind = kind.into();
+                            dv.ifc_class = ifc.into();
+                            dv.kind_source = k.cite.clone();
+                            dv.keynotes.push(k.cite.clone());
+                            let unkeyed: Vec<TextItem> = sheet_texts
+                                .iter()
+                                .filter(|x| !keyed().iter().any(|o| o.number == x.value.trim() && o.at.dist(x.at) <= 1.5 * x.height.max(o.number_h)))
+                                .filter(|x| tag_at.is_none_or(|(p, th)| x.at.dist(p) <= 4.0 * th))
+                                .cloned()
+                                .collect();
+                            if let Some(e) = equipment_of(&t, &unkeyed, *tag_at).filter(|e| e.contains('-')) {
+                                dv.equipment = e;
+                            }
+                        } else if let Some(n) = drop_count(&t).filter(|_| dv.kind.is_empty() && own.or(other).is_none()) {
                             dv.kind = "data_outlet".into();
                             dv.ifc_class = "IfcOutlet".into();
                             dv.kind_source = format!("{sheet}: {t} by its symbol, a data outlet of {n} drop(s) ({DROP_COUNT_RULE})");
@@ -5069,7 +5115,11 @@ fn device_census(
                             let why = format!("a {} carries no branch circuit ({})", k.replace('_', " "), rules.unpowered_source);
                             uncircuit(&mut dv, &why);
                         }
-                        c.fates.push((h.0, MarkFate::object(&k, &format!("its mark {t} is a device type")).with_source(&dv.kind_source)));
+                        let why = match note {
+                            Some(n) => format!("its mark {t} is by keynote {}'s marker, the note naming a {}", n.number, k.replace('_', " ")),
+                            None => format!("its mark {t} is a device type"),
+                        };
+                        c.fates.push((h.0, MarkFate::object(&k, &why).with_source(&dv.kind_source)));
                         c.placed.push(dv);
                         *c.by_type.entry(t).or_default() += 1;
                         if let Some(r) = fused {
@@ -23557,6 +23607,118 @@ pub(crate) fn legend_kind(description: &str) -> Option<(&'static str, &'static s
         return None;
     }
     cadaddy_mepfix::wordrules::first_rule("devices.legend_kind", has).map(|r| (r.value, r.also))
+}
+
+/// Words of a keynote's first sentence looked at for the device it names.
+const MAX_KEYNOTE_KIND_WORDS: usize = 12;
+
+/// The device a keynote names first (`AIR CURTAIN RECEPTACLE, COORDINATE ... SWITCH ...`: a
+/// receptacle, not the switch named after it): the shortest run of its first sentence's words
+/// that a legend row's description would be read as ([`legend_kind`], rules data). None: the
+/// note names no device (Q6672).
+pub(crate) fn keynote_kind(text: &str) -> Option<(&'static str, &'static str)> {
+    let first = text.split('.').next().unwrap_or(text);
+    let words: Vec<&str> = first.split_whitespace().take(MAX_KEYNOTE_KIND_WORDS).collect();
+    (1..=words.len()).find_map(|n| words.get(..n).and_then(|w| legend_kind(&w.join(" "))))
+}
+
+/// A keynote marker on a sheet's plan and its note (Q6672).
+#[derive(Clone, Debug)]
+struct KeyedNote {
+    /// The note's number, the marker's middle and its number's height.
+    number: String,
+    at: cadaddy_geom::Vec2,
+    number_h: f64,
+    /// `<sheet> keynote <n>: <text>`.
+    cite: String,
+    /// The device the note names ([`keynote_kind`]).
+    kind: Option<(&'static str, &'static str)>,
+}
+
+/// An equipment tag's number is printed under its letters, its middle at most this many of the
+/// tag's text heights below the tag's baseline.
+const TAG_NUMBER_UNDER_H: f64 = 2.5;
+
+/// Most straight pieces of a sheet looked at for its keynote markers' boxes.
+const MAX_KEYED_SEGMENTS: usize = 200_000;
+
+/// A sheet's keynote markers on its plans (`objects` its entities, `texts` its lettering, `tags`
+/// its symbols' tag lettering), each with its note ([`super::keynotes::any_lists`]: either
+/// numbering, either heading spelling) and the device the note names: a box drawn round the
+/// number, a plain box symbol holding it, or the number alone; never a callout bubble's (a
+/// circle's, a symbol's middle under it), nor an equipment tag's number under its letters (`AC`
+/// over `1`: the symbols' tags are lettering beside it too).
+fn sheet_keynotes(
+    d: &cadaddy_doc::Drawing,
+    sheet: &str,
+    objects: &[&std::sync::Arc<cadaddy_doc::Entity>],
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    tags: &[cadaddy_mepfix::sheet_facts::TextItem],
+) -> Vec<KeyedNote> {
+    let lists = super::keynotes::any_lists(texts);
+    if lists.is_empty() {
+        return Vec::new();
+    }
+    let lettering: Vec<cadaddy_mepfix::sheet_facts::TextItem> = texts.iter().chain(tags.iter().take(MAX_SHEET_TEXTS)).cloned().collect();
+    let mut segs = Vec::new();
+    let mut boxes: Vec<[f64; 4]> = Vec::new();
+    let mut rounds: Vec<(cadaddy_geom::Vec2, f64)> = Vec::new();
+    let mut plain: BTreeMap<String, bool> = BTreeMap::new();
+    for e in objects {
+        match &e.kind {
+            cadaddy_doc::EntityKind::Insert(ins) => {
+                if *plain.entry(ins.block.clone()).or_insert_with(|| symbol_shape(d, &ins.block).is_some_and(|sh| plain_box(&sh))) {
+                    let b = cadaddy_doc::entity_bounds(d, e, 0);
+                    if !b.is_empty() {
+                        boxes.push([b.min.x, b.min.y, b.max.x, b.max.y]);
+                    }
+                } else {
+                    rounds.push((ins.insert.xy(), -1.0));
+                }
+            }
+            cadaddy_doc::EntityKind::Circle(c) => rounds.push((c.center.xy(), c.radius)),
+            k if segs.len() < MAX_KEYED_SEGMENTS => super::gridtable::entity_segments(k, &mut segs),
+            _ => {}
+        }
+    }
+    let number = sheet.split('/').next().unwrap_or(sheet).trim();
+    let mut out = Vec::new();
+    for (li, list) in lists.iter().enumerate() {
+        for (num, at) in super::keynotes::owned_tags(&lettering, &segs, &boxes, &rounds, &lists, li) {
+            let Some(n) = list.notes.iter().find(|n| n.number == num) else { continue };
+            // A number printed right under a symbol's tag (`AC` over `1`) is its equipment number.
+            let c = cadaddy_geom::Vec2::new(at[0], at[1]);
+            if tags.iter().any(|t| {
+                let th = t.height;
+                let mid = t.at.x + 0.3 * th * t.value.chars().count() as f64;
+                let dy = t.at.y - c.y;
+                th.is_finite() && th > 0.0 && (mid - c.x).abs() <= th && dy > 0.0 && dy <= TAG_NUMBER_UNDER_H * th
+            }) {
+                continue;
+            }
+            out.push(KeyedNote {
+                number: num.clone(),
+                at: cadaddy_geom::Vec2::new(at[0], at[1]),
+                number_h: list.number_h,
+                cite: format!("{number} keynote {num}: {}", n.text.chars().take(KEYNOTE_TEXT_CHARS).collect::<String>()),
+                kind: keynote_kind(&n.text),
+            });
+        }
+    }
+    out
+}
+
+/// The keynote naming a device whose marker is printed by a mark (at its symbol `at` or its
+/// lettering `tag_at`, within [`KEYNOTE_REACH`] of the note's numbers' height): the nearest.
+fn keyed_note(notes: &[KeyedNote], at: cadaddy_geom::Vec2, tag_at: Option<(cadaddy_geom::Vec2, f64)>) -> Option<&KeyedNote> {
+    let spots: Vec<cadaddy_geom::Vec2> = std::iter::once(at).chain(tag_at.map(|(p, _)| p)).collect();
+    notes
+        .iter()
+        .filter(|k| k.kind.is_some() && k.number_h.is_finite() && k.number_h > 0.0)
+        .map(|k| (k, spots.iter().map(|p| p.dist(k.at)).fold(f64::INFINITY, f64::min)))
+        .filter(|(k, dd)| *dd <= KEYNOTE_REACH * k.number_h)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(k, _)| k)
 }
 
 /// A symbol block's shape, whatever its size and name (a PDF import names the repeated drawings
@@ -45582,6 +45744,83 @@ mod tests {
         assert!(spot("b", 90.0).starts_with("at the switch symbol drawn as linework nearest its label D,b on E-7"), "{}", spot("b", 90.0));
         assert!(spot("a", 290.0).starts_with("at the switch symbol drawn as linework"), "{}", spot("a", 290.0));
         assert!(spot("c", 500.0).contains("location to check") && spot("c", 900.0).contains("location to check"), "{:?}", job.devices);
+    }
+
+    /// Q6672 (fix-second-count-drops-electrical-marks): a luminaire schedule read off a sheet the
+    /// drawing doesn't hold makes the legends strict, and the second count used to drop every mark
+    /// no legend lists, real electrical work too. A power plan's `AC` (an air curtain's tag, `1`
+    /// under it) by keynote `2`'s marker, the note AIR CURTAIN RECEPTACLE ... (a list drawn as a
+    /// table: bare numbers, its column left of the title) is that receptacle on both counts, the
+    /// note its basis and the air curtain its equipment; the `1` under the tag is no keynote's
+    /// marker (note 1 names a junction box). A mark with no note by it is still unlisted.
+    #[test]
+    fn a_keyed_mark_on_a_power_plan_survives_the_second_count() {
+        use cadaddy_mepfix::device_types::{Legend, LegendRow};
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan", "discipline": "E"}]}));
+        job.sheets_loaded = true;
+        let texts: Vec<(&str, f64, f64, f64)> = vec![
+            ("POWER PLAN", 300.0, 150.0, 6.0),
+            // The air curtain's number under its tag, keynote 2's marker over it.
+            ("1", 100.3, 296.2, 2.0),
+            ("2", 100.0, 307.0, 2.0),
+            ("P1-7", 106.0, 300.0, 2.0),
+            ("ELECTRICAL KEY NOTES", 900.0, 600.0, 4.0),
+            ("1", 884.0, 590.0, 2.0),
+            ("RUN 3/4 INCH CONDUIT TO ACCESSIBLE JUNCTION BOX", 891.6, 590.0, 2.0),
+            ("2", 884.0, 580.0, 2.0),
+            ("AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH", 891.6, 580.0, 2.0),
+            ("INSTALLATION WITH THE MECHANICAL CONTRACTOR.", 891.6, 576.5, 2.0),
+        ];
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        add_sheet(&mut s, &texts, &[("AC", 100.0, 300.0), ("ZQ", 400.0, 300.0)]);
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+        job.sheet_regions.push(SheetRegion {
+            number: "E-1".into(),
+            level: "1".into(),
+            discipline: "E".into(),
+            kind: "plan".into(),
+            rect: [0.0, 0.0, 2000.0, 1000.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        });
+        // The schedule on a sheet not loaded: one luminaire type.
+        let rows: BTreeMap<String, LegendRow> =
+            [("LA-1".to_string(), LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: "LED STRIP 120V".into() })].into_iter().collect();
+        let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows };
+        let first = device_census(&s, &job, &[], &[]);
+        let second = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
+        for (count, c) in [("first", &first), ("second", &second)] {
+            let ac: Vec<&super::super::readers::ReadDevice> = c.placed.iter().filter(|d| d.tag == "AC").collect();
+            assert_eq!(ac.len(), 1, "{count} count keeps the air curtain's receptacle: {:?} unlisted {:?}", c.placed, c.unlisted.keys());
+            if count == "second" {
+                let Some(dv) = ac.first() else { panic!("no AC") };
+                assert_eq!(dv.kind, "receptacle", "{dv:?}");
+                assert!(dv.kind_source.starts_with("E-1 keynote 2: AIR CURTAIN RECEPTACLE"), "{dv:?}");
+                assert!(dv.keynotes.iter().any(|k| k.contains("keynote 2")), "{dv:?}");
+                assert_eq!(dv.equipment, "AC-1", "{dv:?}");
+                assert_eq!(dv.circuit, "P1-7", "{dv:?}");
+            }
+        }
+        // A mark no note or legend speaks for: still a question on the second count.
+        assert!(second.unlisted.contains_key("ZQ") && !second.placed.iter().any(|d| d.tag == "ZQ"), "{:?}", second.placed);
+    }
+
+    /// The device a keynote names first, by the legend rows' words (rules data); a note naming
+    /// none names none.
+    #[test]
+    fn a_keynote_names_its_first_device() {
+        assert_eq!(keynote_kind("AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH INSTALLATION").map(|k| k.0), Some("receptacle"));
+        assert_eq!(keynote_kind("RUN 3/4 INCH CONDUIT TO ACCESSIBLE JUNCTION BOX WITH PULL STRING").map(|k| k.0), Some("junction_box"));
+        assert_eq!(keynote_kind("COORDINATE OUTLET TO BE MOUNTED IN TOP OF CABINET."), None);
+        // Past its first sentence a note names nothing more.
+        assert_eq!(keynote_kind("VERIFY LOCATION WITH OWNER. PROVIDE RECEPTACLE"), None);
+        assert_eq!(keynote_kind(""), None);
     }
 
     /// A scheduled type mark printed with no circuit label under it (Q6639): a luminaire at the

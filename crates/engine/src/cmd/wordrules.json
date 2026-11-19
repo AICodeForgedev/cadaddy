@@ -2345,7 +2345,7 @@
    ]
   },
   "equipment.tags": {
-   "source": "Marks that tag mechanical equipment (`HP` over its number: heat pump 3). A device so marked is that equipment's electrical connection. (trade practice; moved from guided.rs `EQUIPMENT_TAGS`)",
+   "source": "Marks that tag mechanical equipment (`HP` over its number: heat pump 3). A device so marked is that equipment's electrical connection. (trade practice; moved from guided.rs `EQUIPMENT_TAGS`; AC an air curtain or air-conditioning unit, `AC-#` in a mechanical schedule, Q6672)",
    "words": [
     "HP",
     "AHU",
@@ -2368,7 +2368,8 @@
     "AHP",
     "DOAS",
     "OAU",
-    "FCU"
+    "FCU",
+    "AC"
    ]
   },
   "equipment.typical_load_words": {
