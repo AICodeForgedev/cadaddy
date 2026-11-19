@@ -458,6 +458,98 @@ pub fn view_titles(d: &Drawing, texts: &[TextItem]) -> Vec<ViewTitle> {
     views_and_notes(d, texts).0
 }
 
+/// Most diagram titles looked for on one sheet, and most large lettering weighed as titles (a
+/// guard on hostile files).
+const MAX_DIAGRAM_TITLES: usize = 40;
+const MAX_TITLE_CANDIDATES: usize = 2_000;
+/// A diagram's title is at least this many times its sheet's usual lettering.
+const DIAGRAM_TITLE_SIZE: f64 = 1.2;
+
+/// The diagrams titled on a sheet with no scale line under their title (a riser or isometric
+/// diagram is drawn to no scale, so [`view_titles`] finds no view there, Q6755): a title whose
+/// words name a diagram (`sheets.diagram_view_words`: RISER, ISOMETRIC, DIAGRAM), larger than the
+/// sheet's usual lettering, standing on its underline or title bar. Its region is the blocks of
+/// linework right above it ([`view_regions`]): those reaching over the title's or its rule's
+/// span, below the next title above (a view's title sits under its view). Titles [`view_titles`]
+/// already gives with a region are left out.
+pub fn diagram_titles(d: &Drawing, texts: &[TextItem]) -> Vec<ViewTitle> {
+    let words = crate::wordrules::words("sheets.diagram_view_words");
+    let names_diagram = |v: &str| crate::sheet_reader::title_names(v, words);
+    let flat: Vec<&TextItem> = texts.iter().filter(|t| horizontal(t) && t.height.is_finite() && t.height > 0.0).collect();
+    let mut heights: Vec<f64> = flat.iter().map(|t| t.height).collect();
+    heights.sort_by(f64::total_cmp);
+    let usual = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
+    let large: Vec<&&TextItem> = flat.iter().filter(|t| t.height > DIAGRAM_TITLE_SIZE * usual).take(MAX_TITLE_CANDIDATES).collect();
+    if !large.iter().any(|t| names_diagram(&t.value)) {
+        return Vec::new();
+    }
+    let scaled = view_titles(d, texts);
+    let mut rules = title_rules(d);
+    // An underline printed as a thin filled strip (a hatch or solid) is a rule as well.
+    for e in d.model.iter().take(MAX_OBJECTS) {
+        if rules.len() >= MAX_TITLE_RULES {
+            break;
+        }
+        if !matches!(e.kind, EntityKind::Hatch(_) | EntityKind::Solid(_)) {
+            continue;
+        }
+        let b = entity_bounds(d, e, 0);
+        let w = b.max.x - b.min.x;
+        if !b.is_empty() && b.min.is_finite() && b.max.is_finite() && w > 0.0 && b.max.y - b.min.y <= TITLE_RULE_THINNESS * w {
+            rules.push([b.min.x, b.max.x, (b.min.y + b.max.y) / 2.0]);
+        }
+    }
+    let width = |t: &TextItem| AVG_LETTER_WIDTH * t.height * t.value.trim().chars().count() as f64;
+    // A title's underline or title bar: a rule just under its baseline, as long as half the title.
+    let rule_under = |t: &TextItem| {
+        let (h, x0, x1) = (t.height, t.at.x, t.at.x + width(t));
+        rules
+            .iter()
+            .filter(|r| r[2] < t.at.y && t.at.y - r[2] <= h && r[0] <= x0 + h && r[1] >= x0 + 0.5 * (x1 - x0) && r[1] - r[0] >= 0.5 * (x1 - x0))
+            .min_by(|a, b| (t.at.y - a[2]).total_cmp(&(t.at.y - b[2])))
+            .copied()
+    };
+    // The sheet's titles standing on a rule (any view's: a plan's printed with no scale line as
+    // well) with their rules.
+    let underlined: Vec<(&TextItem, [f64; 3])> = large.iter().filter_map(|t| rule_under(t).map(|r| (**t, r))).collect();
+    // Every view title's lettering (a scale line's, or one standing on its rule): the tops of
+    // the views under one.
+    let title_at: Vec<[f64; 3]> = scaled
+        .iter()
+        .map(|v| [v.at[0], v.at[1], v.at[0] + 20.0 * usual])
+        .chain(underlined.iter().map(|(t, r)| [t.at.x.min(r[0]), t.at.y, (t.at.x + width(t)).max(r[1])]))
+        .collect();
+    let blocks = view_regions(d);
+    let mut out = Vec::new();
+    for (t, rule) in underlined.iter().filter(|(t, _)| names_diagram(&t.value)).take(MAX_DIAGRAM_TITLES) {
+        let h = t.height;
+        // A view the scale lines give with its region already (one they titled but found no
+        // linework for is looked for here).
+        if scaled.iter().any(|v| v.region.is_some() && (v.at[0] - t.at.x).abs() <= h && (v.at[1] - t.at.y).abs() <= h) {
+            continue;
+        }
+        let (s0, s1) = (rule[0].min(t.at.x), rule[1].max(t.at.x + width(t)));
+        // The next title above it reaching over its span: the view above ends under it.
+        let ceiling = title_at.iter().filter(|a| a[1] > t.at.y + h && a[0] < s1 && a[2] > s0).map(|a| a[1]).fold(f64::INFINITY, f64::min);
+        let mut region: Option<[f64; 4]> = None;
+        for (b, _) in &blocks {
+            if b[1] >= t.at.y - h && b[3] < ceiling && b[0] < s1 && b[2] > s0 {
+                region = Some(region.map_or(*b, |r| [r[0].min(b[0]), r[1].min(b[1]), r[2].max(b[2]), r[3].max(b[3])]));
+            }
+        }
+        let Some(region) = region else { continue };
+        out.push(ViewTitle {
+            number: None,
+            title: t.value.trim().to_string(),
+            scale_text: None,
+            not_to_scale: true,
+            at: [t.at.x, t.at.y],
+            region: Some(region),
+        });
+    }
+    out
+}
+
 /// A scale note on a sheet and the title of the view it stands under (none: a note in the title
 /// block, or under no title).
 #[derive(Clone, Debug, PartialEq)]
@@ -1586,6 +1678,40 @@ mod tests {
         let c = number_candidates(&d, &texts(&d));
         assert_eq!(c.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), ["M2.01"]);
         assert_eq!((number_text("# XA411 "), number_text("(A)"), number_text("..."), number_text("")), ("XA411", "A", "", ""));
+    }
+
+    /// Q6755: a riser diagram above its sheet's plan, titled on an underline with no scale line
+    /// (drawn to no scale): a diagram view whose region is its own linework, not the plan's under
+    /// its title nor the view above it whose title (also with no scale line) stands over it. A
+    /// note naming the riser diagram in the sheet's usual lettering is no title.
+    #[test]
+    fn a_riser_diagram_titled_on_an_underline_with_no_scale_line_is_a_diagram_view() {
+        let mut d = bordered();
+        // The plan, titled over its scale line.
+        plan(&mut d, 200.0, 140.0, 600.0, 300.0);
+        text(&mut d, "LEVEL 1 PLUMBING PLAN", 200.0, 110.0, 7.4);
+        text(&mut d, "SCALE: 1/4\" = 1'-0\"", 200.0, 100.0, 4.6);
+        // The riser diagram above it, titled on an underline, no scale line.
+        plan(&mut d, 260.0, 560.0, 400.0, 200.0);
+        text(&mut d, "WASTE AND VENT RISER DIAGRAM", 200.0, 520.0, 7.4);
+        line(&mut d, (195.0, 518.0), (900.0, 518.0));
+        // The view above it (an enlarged plan titled on its underline alone).
+        plan(&mut d, 220.0, 900.0, 300.0, 200.0);
+        text(&mut d, "ENLARGED TOILET ROOM PLAN", 200.0, 860.0, 7.4);
+        line(&mut d, (195.0, 858.0), (600.0, 858.0));
+        // Notes in the sheet's usual lettering, one naming the riser diagram.
+        for (k, note) in ["1. SEE RISER DIAGRAM FOR SIZES.", "2. VENT THROUGH ROOF.", "3. CLEANOUT AT BASE.", "4. TRAP PRIMER."].iter().enumerate() {
+            text(&mut d, note, 1500.0, 1200.0 - 10.0 * k as f64, 4.6);
+        }
+        let got = diagram_titles(&d, &texts(&d));
+        assert_eq!(got.len(), 1, "{got:?}");
+        let riser = &got[0];
+        assert_eq!(riser.title, "WASTE AND VENT RISER DIAGRAM");
+        let r = riser.region.expect("region");
+        assert!(r[0] <= 260.0 && r[2] >= 660.0 && r[1] <= 560.0 && r[3] >= 760.0, "the riser's linework: {r:?}");
+        assert!(r[1] > 440.0 && r[3] < 900.0, "neither the plan under its title nor the view above it: {r:?}");
+        // The plan's title has its scale line: a view of its own, not a diagram.
+        assert!(view_titles(&d, &texts(&d)).iter().any(|v| v.title == "LEVEL 1 PLUMBING PLAN"));
     }
 
     #[test]

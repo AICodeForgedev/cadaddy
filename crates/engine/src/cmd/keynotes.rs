@@ -1125,6 +1125,47 @@ fn boxed(c: Vec2, h: f64, segs: &[(Vec2, Vec2)]) -> bool {
     sides[0] && sides[1] && (sides[2] || sides[3])
 }
 
+/// The shape a number is drawn in: a box (sides square to the sheet) or a hexagon or diamond
+/// (slanted sides left and right of it, Q6755).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Enclosure {
+    Square,
+    Slanted,
+}
+
+impl Enclosure {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Enclosure::Square => "box",
+            Enclosure::Slanted => "hexagon or diamond",
+        }
+    }
+}
+
+/// The shape around a number whose middle is `c` (lettering `h` tall), from the sheet's straight
+/// pieces `segs`: a box ([`boxed`]), else slanted pieces on both its left and its right reaching
+/// to its height (a hexagon's or a diamond's sides). `None`: no shape of either kind.
+pub(crate) fn enclosure(c: Vec2, h: f64, segs: &[(Vec2, Vec2)]) -> Option<Enclosure> {
+    if boxed(c, h, segs) {
+        return Some(Enclosure::Square);
+    }
+    let mut sides = [false; 2];
+    for (a, b) in segs.iter().filter(|s| (s.0.x - c.x).abs() < 3.0 * h && (s.0.y - c.y).abs() < 3.0 * h) {
+        let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+        let len = dx.hypot(dy);
+        if !(0.3 * h..=4.0 * h).contains(&len) || dx < 0.2 * len || dy < 0.2 * len {
+            continue;
+        }
+        let x = (a.x + b.x) / 2.0;
+        let reaches = a.y.min(b.y) < c.y + 1.2 * h && a.y.max(b.y) > c.y - 1.2 * h;
+        let off = (x - c.x).abs();
+        if reaches && off > 0.3 * h && off < 3.0 * h {
+            sides[usize::from(x > c.x)] = true;
+        }
+    }
+    (sides[0] && sides[1]).then_some(Enclosure::Slanted)
+}
+
 /// Most entities of a block a tag's box may be drawn in.
 const MAX_BLOCK_ENTITIES: usize = 400;
 

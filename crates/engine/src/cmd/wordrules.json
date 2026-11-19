@@ -4006,16 +4006,18 @@
     "ID",
     "NO",
     "NUMBER",
-    "KEY"
+    "KEY",
+    "LABEL"
    ]
   },
   "schedules.key_tag_words": {
-   "source": "format vocabulary of plumbing and equipment schedules: a key heading (schedules.key_heading_words) holding one of these heads the column of tags (PLAN MARK, FIXTURE TAG, MARK NO., ID); one with TYPE alone heads a fixture type column (fix-schedule-plan-mark-header-unread)",
+   "source": "format vocabulary of plumbing and equipment schedules: a key heading (schedules.key_heading_words) holding one of these heads the column of tags (PLAN MARK, FIXTURE TAG, MARK NO., ID, LABEL); one with TYPE alone heads a fixture type column (fix-schedule-plan-mark-header-unread; LABEL: Q6755, a schedule keyed LABEL | DESCRIPTION | WASTE | VENT | CW | HW)",
    "words": [
     "TAG",
     "MARK",
     "SYMBOL",
-    "ID"
+    "ID",
+    "LABEL"
    ]
   },
   "schedules.luminaire_quantity_headings": {
@@ -4709,6 +4711,16 @@
     "WAY",
     "SUITE",
     "STE"
+   ]
+  },
+  "sheets.diagram_view_words": {
+   "source": "drafting convention (Q6755): view-title words of a diagram drawn to no scale (a riser or isometric diagram), so its title has no scale line under it; it shows the plan's fixtures and piping again, never more of them",
+   "words": [
+    "RISER",
+    "ISOMETRIC",
+    "ISO",
+    "DIAGRAM",
+    "SCHEMATIC"
    ]
   },
   "sheets.not_plan_view_words": {
