@@ -91,6 +91,11 @@ pub struct BuildingSpec {
     pub wall_types: Vec<WallType>,
     #[serde(default)]
     pub rooms: Vec<Room>,
+    /// The room finish schedule's rows that no entry of `rooms` is (a room the build traces from
+    /// the plan's labels alone): each a room's number and name with its finishes and where they
+    /// were read; a built room of that number (or, unnumbered, name) takes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_finishes: Vec<Room>,
     #[serde(default)]
     pub families: Vec<Family>,
     /// The building's materials by surface (rooms override theirs).
@@ -858,6 +863,10 @@ pub struct Room {
     /// Device plate colour from its wall finish (the finish legend).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plates: Option<String>,
+    /// Where its finishes (`materials`, `base`) were read: the room finish schedule's sheet and
+    /// title, or the finish plan whose tag of it prints their marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finishes_source: Option<String>,
     /// Where its tag is when the plans print none (another trade's plan tags it): the room is
     /// traced from here, and no label of the plans claims it by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3654,6 +3663,7 @@ impl BuildingSpec {
             layers,
             wall_types,
             rooms: Vec::new(),
+            room_finishes: Vec::new(),
             families: Vec::new(),
             materials: Surfaces::default(),
             site: None,

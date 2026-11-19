@@ -2413,6 +2413,102 @@
     "MATTE"
    ]
   },
+  "finishes.table_titles": {
+   "source": "drafting convention: the titles of a set's room finish schedule and of the finish and material legends that key a finish mark to its product (Q6773, finishsched.rs); a title of a few words holding one is read as a finish table",
+   "words": [
+    "ROOM FINISH SCHEDULE",
+    "FINISH SCHEDULE",
+    "FINISH LEGEND",
+    "MATERIAL LEGEND",
+    "MATERIAL/COLOR LEGEND",
+    "MATERIAL / COLOR LEGEND",
+    "MATERIALS LEGEND",
+    "FINISH KEY",
+    "FINISHES LEGEND",
+    "FINISH MATERIAL LEGEND"
+   ]
+  },
+  "finishes.surface_headings": {
+   "source": "drafting convention: the column headings of a room finish schedule (and a legend's section or finish type words) for each surface; a wall's compass sides are its wall columns (Q6773, finishsched.rs)",
+   "groups": [
+    {"value": "floor", "words": ["FLOOR", "FLR", "FLOORING"]},
+    {"value": "base", "words": ["BASE"]},
+    {"value": "wall", "words": ["WALL", "WALLS", "NORTH", "SOUTH", "EAST", "WEST"]},
+    {"value": "ceiling", "words": ["CEILING", "CEILINGS", "CLG", "CEIL"]}
+   ]
+  },
+  "finishes.height_headings": {
+   "source": "drafting convention: the words of a room finish schedule's ceiling height column heading (CLG. HT., CEILING HEIGHT): a height, no finish (Q6773, finishsched.rs)",
+   "words": [
+    "HT",
+    "HEIGHT",
+    "HGT"
+   ]
+  },
+  "finishes.room_key_headings": {
+   "source": "drafting convention: the words of a room finish schedule's room key column heading (NO., ROOM NO., ROOM #, NUMBER) (Q6773, finishsched.rs)",
+   "words": [
+    "NO",
+    "NUMBER",
+    "NUM",
+    "#"
+   ]
+  },
+  "finishes.mark_headings": {
+   "source": "drafting convention: the words of a finish legend's mark column heading (MARK, TAG, CODE, KEY, SYMBOL) (Q6773, finishsched.rs)",
+   "words": [
+    "MARK",
+    "TAG",
+    "CODE",
+    "KEY",
+    "SYMBOL"
+   ]
+  },
+  "finishes.product_headings": {
+   "source": "drafting convention: the words of a finish legend's product column heading (PRODUCT, MATERIAL, FINISH) (Q6773, finishsched.rs)",
+   "words": [
+    "PRODUCT",
+    "MATERIAL",
+    "FIN"
+   ]
+  },
+  "finishes.none_words": {
+   "source": "drafting convention: what a room finish schedule's cell prints for a surface with no finish (N/A, NONE, a dash): no base laid there (Q6773, finishsched.rs)",
+   "words": [
+    "N/A",
+    "NA",
+    "NONE",
+    "-",
+    "--",
+    "\u2014",
+    "NO BASE",
+    "NOT USED"
+   ]
+  },
+  "finishes.open_ceiling_words": {
+   "source": "drafting convention: what a room finish schedule's ceiling cell (or a legend) prints for a room with no ceiling: the build makes none there and the takeoff lays no ceiling board, tile or paint (Q6773, finishsched.rs)",
+   "words": [
+    "OPEN TO STRUCTURE",
+    "OPEN TO DECK",
+    "OPEN TO ABOVE",
+    "EXPOSED STRUCTURE",
+    "EXPOSED",
+    "NO CEILING",
+    "OPEN CEILING"
+   ]
+  },
+  "finishes.paint_words": {
+   "source": "trade practice: the words of a paint finish (a legend's product or description): a room's surface is painted only where its scheduled finish is one (Q6773, finishsched.rs)",
+   "words": [
+    "PAINT",
+    "PAINTED",
+    "PAINTING",
+    "PRIMER",
+    "COATING",
+    "LATEX",
+    "ENAMEL"
+   ]
+  },
   "fixtures.emergency_words": {
    "source": "trade practice: a fixture type whose description or lamp has one of these is emergency or exit lighting; the first found is the reason given (moved from lighting.rs)",
    "words": [

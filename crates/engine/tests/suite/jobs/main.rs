@@ -126,6 +126,7 @@ mod riser_storeys;
 mod rodtops;
 mod roof_drainage;
 mod roofframing;
+mod room_finish_schedule;
 mod room_number_prop;
 mod rooms3d;
 mod roomsmodel;

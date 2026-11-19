@@ -74,13 +74,25 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             // Flooring by the room's finish; its pieces by the product the documents size.
             let finish = rm.finish.trim().to_string();
             let code = finish.to_ascii_uppercase();
-            let named = piece_sf
-                .iter()
-                .find(|(f, _)| !code.is_empty() && (f.value.to_ascii_uppercase().contains(&code) || f.quote.to_ascii_uppercase().contains(&code)));
+            // (a scheduled finish is its mark and product: `SC-01 SEALED CONCRETE`; the documents
+            // may size it by either)
+            let mark = code.split_whitespace().next().unwrap_or("").to_string();
+            let named = piece_sf.iter().find(|(f, _)| {
+                let (v, q) = (f.value.to_ascii_uppercase(), f.quote.to_ascii_uppercase());
+                !code.is_empty() && (v.contains(&code) || q.contains(&code) || (mark.len() >= 2 && (v.contains(&mark) || q.contains(&mark))))
+            });
             let product = named.or_else(|| (piece_sf.len() == 1).then(|| piece_sf.first()).flatten());
+            // (the room finish schedule's, or its finish plan's: where the set's finishes were read, Q6773)
+            let spec_room = super::super::finishsched::spec_room(sp, &rm.level, &rm.name, &rm.number);
+            let scheduled = spec_room
+                .filter(|x| x.materials.floor.as_deref().is_some_and(|f| f.trim().eq_ignore_ascii_case(&finish)))
+                .and_then(|x| x.finishes_source.as_deref());
+            let finish_src = match scheduled {
+                Some(doc) => Source::from_doc(SourceKind::Schedule, doc),
+                None => Source::from_doc(SourceKind::Print, "the room's finish code on the plan"),
+            };
             let (item, src) = match (&finish, product) {
-                (f, Some(_)) if !f.is_empty() => (format!("flooring {f}"), Source::from_doc(SourceKind::Print, "the room's finish code on the plan")),
-                (f, None) if !f.is_empty() => (format!("flooring {f}"), Source::from_doc(SourceKind::Print, "the room's finish code on the plan")),
+                (f, _) if !f.is_empty() => (format!("flooring {f}"), finish_src),
                 (_, Some((fact, _))) => {
                     (format!("flooring: {} (the only flooring the documents size; no finish on the plan)", fact.value), fact.source_of())
                 }
@@ -109,13 +121,19 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             let cut = base_cut(&rm.outline, &here, upf).min(per);
             let len = ((per - cut) / upf).max(0.0);
             if len > 0.5 {
-                let base_item = sp
+                let base_room = sp
                     .rooms
                     .iter()
                     .find(|x| x.name.eq_ignore_ascii_case(&rm.name) && x.number.as_deref().unwrap_or("") == rm.number)
-                    .and_then(|x| x.base.clone());
+                    .or(spec_room.filter(|x| x.finishes_source.is_some()));
+                let base_item = base_room.and_then(|x| x.base.clone());
+                // A base the schedule marks N/A (none) is not laid (Q6773).
+                if base_item.as_deref().is_some_and(super::super::finishsched::no_finish) {
+                    continue;
+                }
+                let base_doc = base_room.and_then(|x| x.finishes_source.clone()).unwrap_or_else(|| "the room finish schedule's base".into());
                 let (item, src) = match base_item {
-                    Some(b) => (b, Source::from_doc(SourceKind::Schedule, "the room finish schedule's base")),
+                    Some(b) => (b, Source::from_doc(SourceKind::Schedule, &base_doc)),
                     None => (
                         format!("{} {}", inches_text(r.num("finishes.base_height_in", 4.0)), r.text("finishes.base_item")),
                         r.source("finishes.base_height_in"),
@@ -330,6 +348,10 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
         });
         let room = room.unwrap_or_default();
         let room_spec = super::super::ceilings::spec_room_of(sp, &level, &room);
+        // A room the finish schedule leaves open to the structure has no ceiling (Q6773).
+        if room_spec.is_some_and(super::super::finishsched::no_ceiling) {
+            continue;
+        }
         // Its type: the built ceiling's (the reflected ceiling plan's, or the one given its room),
         // else the one given its room since it was built.
         let tagged = super::super::bimlook::made_tag(e, "type").unwrap_or_default().to_string();
@@ -498,7 +520,8 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
                 extra: extra.clone(),
             });
         }
-        if want("finishes") && !room.is_empty() {
+        // Painted unless the room's scheduled ceiling finish is something else (Q6773).
+        if want("finishes") && !room.is_empty() && !room_spec.is_some_and(super::super::finishsched::bare_ceiling) {
             // The paint system the specification gives gypsum board ceilings (Q6775).
             let (coats, coats_src, system) = super::walls::paint_system(r, "gypsum board", "ceilings");
             for coat in 1..=coats {

@@ -11038,6 +11038,11 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             progress_line(&format!("  rooms traced from other trades' tags: {n}"));
         }
     }
+    // The room finishes the set prints into the spec rooms (Q6773): the build gives each room its
+    // floor finish and leaves a room open to the structure without a ceiling.
+    if let Err(e) = finish_schedule_step(s, job) {
+        progress_line(&format!("  room finishes not read: {e}"));
+    }
     // The circulation goes in the spec before the rooms are traced: they are traced in what it
     // leaves.
     if !circulation.is_empty()
@@ -11422,6 +11427,11 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             "  rooms read but missed by the build's trace: {from_trace} built from the rooms stage's trace, {} not built",
             not_built.len()
         ));
+    }
+    // Every room element, however the build made or renamed it, with its scheduled finishes.
+    let stamped = stamp_room_finishes(s)?;
+    if stamped > 0 {
+        progress_line(&format!("  room finishes onto rooms built or renamed after the model: {stamped}"));
     }
     if from_trace > 0 {
         result["rooms_built_from_trace"] = json!(from_trace);
@@ -24860,6 +24870,117 @@ fn fixture_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::Result<bool
     Ok(no_subs)
 }
 
+/// The room finishes the set prints into the spec rooms before the model is built (Q6773): the
+/// room finish schedule's row of each room (floor, base, wall, ceiling, ceiling height), the
+/// finish and material legends' products for its marks, and where a set has no schedule by room,
+/// the marks its finish floor plan prints under each room's tag
+/// ([`super::finishsched`]). The sheets read: the architectural (and interiors) sheets the
+/// drawing holds with a finish table on them, and those it doesn't hold that are schedule sheets
+/// or name finishes in their titles, read again off their files.
+fn finish_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::Result<()> {
+    use super::finishsched as fs;
+    let t = web_time::Instant::now();
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    if sp.rooms.is_empty() {
+        return Ok(());
+    }
+    let pages = finish_pages(s.doc()?, job);
+    let mut read = fs::Finishes::default();
+    let mut texts_of: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> = Vec::new();
+    for (number, d) in &pages {
+        let texts = cadaddy_mepfix::sheet_facts::texts_with_tags(d);
+        let one = fs::read_sheet(&texts, &super::gridtable::segments(d), number);
+        read.rows.extend(one.rows);
+        for c in one.codes {
+            if !read.codes.iter().any(|o| o.code.eq_ignore_ascii_case(&c.code)) {
+                read.codes.push(c);
+            }
+        }
+        texts_of.push((number.clone(), texts));
+    }
+    // The finish plan's marks under the rooms' tags, for a set that keys its finishes so.
+    let codes = fs::code_set(&read);
+    if !codes.is_empty() {
+        let numbers: BTreeSet<String> =
+            sp.rooms.iter().filter_map(|r| r.number.as_deref()).map(|n| n.trim().to_ascii_uppercase()).filter(|n| !n.is_empty()).collect();
+        for (number, texts) in &texts_of {
+            read.tags.extend(fs::tag_marks(texts, &numbers, &codes, number));
+        }
+    }
+    let (rows, legend, tags) = (read.rows.len(), read.codes.len(), read.tags.len());
+    if rows == 0 && tags == 0 {
+        progress_line(&format!(
+            "  room finishes: no room finish schedule or finish plan tags read ({legend} legend marks; {} sheets looked at: {})",
+            pages.len(),
+            pages.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+        return Ok(());
+    }
+    let applied = fs::apply(&mut sp, read);
+    progress_line(&format!(
+        "  room finishes: {rows} schedule rows, {legend} legend marks, {tags} finish plan room tags read from {} sheets: {} rooms by their rows, {} by their tags, {} open to the structure{} ({:.1} s)",
+        pages.len(),
+        applied.by_row,
+        applied.by_tag,
+        applied.open_ceilings,
+        if applied.unmatched.is_empty() { String::new() } else { format!("; rows no room has: {}", applied.unmatched.join(", ")) },
+        t.elapsed().as_secs_f64()
+    ));
+    if applied.by_row + applied.by_tag > 0 {
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    }
+    Ok(())
+}
+
+/// The sheets [`finish_schedule_step`] reads: the drawing's architectural and interiors sheets
+/// with a finish table's title on them, cut from it, and the set's architectural and interiors
+/// sheets it doesn't hold that are schedule sheets or name finishes or materials in their
+/// titles, read again.
+fn finish_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadaddy_doc::Drawing)> {
+    let ours = |discipline: &str| discipline.eq_ignore_ascii_case("A") || discipline.eq_ignore_ascii_case("I");
+    let titles: Vec<(u64, cadaddy_geom::Vec2)> = d
+        .model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            cadaddy_doc::EntityKind::Text(t) if t.rotation.abs() < 0.05 && super::finishsched::is_table_title(&t.value) => {
+                Some((e.handle.0, t.insert.xy()))
+            }
+            cadaddy_doc::EntityKind::MText(t) if t.rotation.abs() < 0.05 && super::finishsched::is_table_title(&t.contents) => {
+                Some((e.handle.0, t.insert.xy()))
+            }
+            _ => None,
+        })
+        .take(MAX_LEGEND_SHEETS * 8)
+        .collect();
+    let refs = job_sheet_refs(job);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut pages = Vec::new();
+    if !titles.is_empty() {
+        for r in refs.iter().filter(|r| ours(&r.discipline)).cloned() {
+            let number = r.number.split('/').next().unwrap_or("").to_string();
+            let [x0, y0, x1, y1] = r.rect;
+            let here = titles.iter().any(|(h, at)| match r.span {
+                Some((lo, hi)) => *h >= lo && *h < hi,
+                None => at.x >= x0 && at.x <= x1 && at.y >= y0 && at.y <= y1,
+            });
+            if here && seen.insert(number.clone()) {
+                pages.push((number, super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r })));
+            }
+        }
+    }
+    let loaded: BTreeSet<String> = refs.iter().map(|r| r.number.split('/').next().unwrap_or("").trim().to_ascii_uppercase()).collect();
+    let finish_sheet = |number: &str, discipline: &str, kind: &str, title: &str| {
+        let u = title.to_ascii_uppercase();
+        !loaded.contains(&number.trim().to_ascii_uppercase())
+            && !seen.contains(number)
+            && ours(discipline)
+            && (u.contains("FINISH") || u.contains("MATERIAL") || kind == "schedule")
+    };
+    let more = pages_where(job, &finish_sheet);
+    pages.extend(more.into_iter().filter(|(n, _)| seen.insert(n.clone())));
+    pages
+}
+
 /// Enlarged-plan differences kept for the lighting step, at most.
 const MAX_PLAN_DIFFS: usize = 5_000;
 
@@ -35873,6 +35994,48 @@ fn number_stacked_rooms(s: &mut Session) -> Result<usize> {
     }
     Ok(numbers.len())
 }
+
+/// The room finish schedule's finishes onto the room elements the build made or renamed after
+/// the model was built (from the rooms stage's trace, by another trade's tag, numbered from the
+/// room over them) that don't have them (Q6773): each room's spec room, else the schedule's row
+/// of its number or name. How many rooms took some.
+fn stamp_room_finishes(s: &mut Session) -> Result<usize> {
+    let Ok((sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(0) };
+    if !sp.rooms.iter().chain(&sp.room_finishes).any(|r| r.finishes_source.is_some()) {
+        return Ok(0);
+    }
+    let mut edits: Vec<(cadaddy_doc::Handle, Vec<String>)> = Vec::new();
+    for e in s.doc()?.model.iter().filter(|e| super::wallgen::made_as(e).as_deref() == Some("room")).take(MAX_ROOM_ELEMENTS) {
+        let level = super::bspec::made_level(e).unwrap_or_default();
+        let name = super::bspec::room_value(e, "name").unwrap_or_default();
+        let number = super::bspec::room_value(e, "number").unwrap_or_default();
+        let Some(r) = super::finishsched::spec_room(&sp, &level, &name, &number) else { continue };
+        let props = cadaddy_doc::props::read(&e.common.xdata);
+        let has = |k: &str| {
+            e.common.xdata.iter().any(|t| t.value.starts_with(k)) || (k == "finish:" && props.get("floor_finish").is_some_and(|p| p.has_value()))
+        };
+        let tags = super::finishsched::element_tags(r, &has);
+        if !tags.is_empty() {
+            edits.push((e.handle, tags));
+        }
+    }
+    for (h, tags) in &edits {
+        s.doc_mut()?.modify_entity(*h, |e| {
+            // At the end of the build's tags (another application's, its properties', follow them).
+            let mut x = e.common.xdata.to_vec();
+            let app = x.iter().position(|t| t.code == 1001 && t.value.trim().eq_ignore_ascii_case(super::wallgen::APP)).unwrap_or(0);
+            let end = x.iter().skip(app + 1).position(|t| t.code == 1001).map_or(x.len(), |i| app + 1 + i);
+            for (i, v) in tags.iter().enumerate() {
+                x.insert(end + i, cadaddy_doc::RawTag { code: 1000, value: v.clone() });
+            }
+            e.common.xdata = x.into();
+        })?;
+    }
+    Ok(edits.len())
+}
+
+/// Room elements looked at by [`stamp_room_finishes`], at most.
+const MAX_ROOM_ELEMENTS: usize = 200_000;
 
 /// The numbers [`number_stacked_rooms`] gives: an unnumbered room of a level takes the number of a
 /// room stacked on it on another level (the same name, or that room known by its number alone; its
