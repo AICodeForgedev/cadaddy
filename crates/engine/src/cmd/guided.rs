@@ -39555,7 +39555,16 @@ fn floor_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
                     regions.push((r.number.clone(), b));
                 }
             }
-            found = super::exterior::read_floor_framing(s.doc()?, &regions, floor);
+            // The other views those sheets print (an enlarged plan of a stair, another level's
+            // plan): the members labelled inside them are theirs, not this floor's (Q6822).
+            let others: Vec<cadaddy_geom::Bounds2> = job
+                .sheet_regions
+                .iter()
+                .filter(|r| r.discipline.eq_ignore_ascii_case(discipline) && !of_level(r) && regions.iter().any(|(n, _)| *n == r.number))
+                .filter_map(|r| r.view.as_ref().map(|v| rect(v.rect)))
+                .take(256)
+                .collect();
+            found = super::exterior::read_floor_framing(s.doc()?, &regions, &others, floor);
             if found.is_some() {
                 break;
             }
@@ -56955,6 +56964,64 @@ mod tests {
         for n in ["", "S.", ".1", "S.X", "drawings.pdf#8", "ABCD.1", "S.123456"] {
             assert!(!set_sheet_number(n), "{n}");
         }
+    }
+
+    /// Q6822: a framing plan labels a corridor's members over two lines, the member over its
+    /// spacing (`2X8 JOISTS` / `@16" OC.`, left-aligned or set off); that is the floor's area
+    /// member. The members an enlarged plan of a stair on the same sheet labels (more often) are
+    /// that view's, not the floor's. A spacing line with no member near over it, a member line too
+    /// far over one or of another height joins none.
+    #[test]
+    fn a_member_labelled_over_two_lines_on_the_floors_own_view_is_its_area_member() {
+        let mut s = Session::new();
+        let t = |s: &mut Session, at: [f64; 2], text: &str, h: f64| {
+            s.execute("text", &json!({"at": at, "text": text, "height": h})).unwrap();
+        };
+        // Sheet S-2 (x 1000–1100): the floor's plan (x 1000–1060) and an enlarged stair plan
+        // (x 1060–1100), the typical note under them.
+        t(&mut s, [1010.0, 20.0], "FLOOR DECK ON 16\" DEEP PREFABRICATED WOOD JOISTS @ 24\" OC, U.N.O.", 2.0);
+        // The corridor: two lines nearly three heights apart, the upper one set a little left.
+        t(&mut s, [1009.0, 55.8], "2X8 JOISTS", 2.0);
+        t(&mut s, [1010.0, 50.0], "@16\" OC.", 2.0);
+        // Joins none: a spacing alone, a member five heights over its spacing, one twice as tall.
+        t(&mut s, [1030.0, 35.0], "@24\" OC.", 2.0);
+        t(&mut s, [1040.0, 72.0], "2X10", 2.0);
+        t(&mut s, [1040.0, 62.0], "@12\" OC.", 2.0);
+        t(&mut s, [1025.0, 76.0], "2X6", 4.0);
+        t(&mut s, [1025.0, 72.0], "@16\" OC.", 2.0);
+        // The stair's own members, printed twice, the member set off left of its spacing.
+        for y in [50.0, 65.0] {
+            t(&mut s, [1066.0, y + 3.0], "2X12", 2.0);
+            t(&mut s, [1072.0, y], "@16\" OC.", 2.0);
+        }
+        s.execute(
+            "bspec.set",
+            &json!({"replace": true, "spec": {"levels": [
+                {"name": "Level 1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9},
+                {"name": "Level 2", "elevation_ft": 10, "height_ft": 10, "ceiling_ft": 9},
+                {"name": "Roof", "elevation_ft": 20, "height_ft": 4, "ceiling_ft": 4}
+            ]}}),
+        )
+        .unwrap();
+        let view = |title: &str, x0: f64, x1: f64| Some(SheetView { title: title.into(), rect: [x0, 30.0, x1, 80.0] });
+        let mut plan = region("S-2", "2", "S", "plan", 1000.0);
+        plan.view = view("SECOND FLOOR FRAMING PLAN", 1000.0, 1060.0);
+        let mut stair = region("S-2", "T", "S", "enlarged_plan", 1000.0);
+        stair.view = view("ENLARGED STAIR FRAMING PLAN", 1060.0, 1100.0);
+        let areas = |s: &mut Session, regions: Vec<SheetRegion>| {
+            let mut job = GuidedJob::new("/tmp/prints", JobGoal::Bim);
+            job.sheet_regions = regions;
+            let out = floor_documents(s, &job).unwrap();
+            let (sp, _) = super::super::bspec::current(s, "test").unwrap();
+            let f = sp.floor_framing_of("Level 2").cloned().unwrap_or_else(|| panic!("level 2 framed: {out}"));
+            f.area_members.iter().map(|m| (m.size.clone(), m.depth_in, m.spacing_in, m.source.clone())).collect::<Vec<_>>()
+        };
+        let got = areas(&mut s, vec![plan.clone(), stair]);
+        assert_eq!(got, vec![("2X8".to_string(), 7.25, 16.0, "S-2: 2X8 JOISTS @16\" OC.".to_string())]);
+        // Without the stair's view known, its labels count on the sheet (the more printed first).
+        let got = areas(&mut s, vec![plan]);
+        let sizes: Vec<&str> = got.iter().map(|a| a.0.as_str()).collect();
+        assert_eq!(sizes, vec!["2X12", "2X8"]);
     }
 
     /// Q6408: each storey's notes that say what its floor is built of (the lowest's slab among
