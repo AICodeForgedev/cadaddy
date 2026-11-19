@@ -34814,6 +34814,11 @@ const MAX_FIXTURES: usize = 20_000;
 /// bubbles, at most: each check looks at the whole drawing once.
 const MAX_NUMBERED_BUBBLE_CHECKS: usize = 400;
 
+/// Numbers past a numbered schedule's last mark a shape must hold to be taken for its sheet's
+/// note markers' shape (Q6755).
+const NOTE_SHAPE_VOTES: usize = 2;
+/// Bare numbers of one sheet looked at as views' callouts, at most (a guard on hostile files).
+const MAX_TAGS_PER_SHEET: usize = 4_000;
 /// Rooms listed by name in a report where nothing furnishes them, at most.
 const MAX_ALONE_LISTED: usize = 20;
 
@@ -34938,10 +34943,35 @@ fn plumbing_fixtures_in(
     // A tag in a view that isn't a plan is that view's (a riser diagram tags the plan's fixtures
     // again); a point in a plan view's region stays the plan's.
     let mut sheet_views: BTreeMap<[u64; 4], TitledViews> = BTreeMap::new();
+    // A diagram titled with no scale line under its title (a riser or isometric diagram drawn to
+    // no scale, beside the plan on its sheet: Q6755) is no plan either.
+    let tagged_sheets: BTreeSet<String> = found.iter().map(|f| sheet_key(&f.3)).collect();
+    let mut diagrams: BTreeMap<String, Vec<[f64; 4]>> = BTreeMap::new();
+    // Each sheet once: a sheet read in its plan's view keeps its whole rectangle (`view` is the
+    // plan's), and a sheet of several views is listed once per view.
+    let mut looked: BTreeSet<String> = BTreeSet::new();
+    for r in job_sheet_refs(job)
+        .iter()
+        .filter(|r| tagged_sheets.contains(&sheet_key(&r.number)) && looked.insert(sheet_key(&r.number)))
+        .take(MAX_LEGEND_SHEETS)
+    {
+        // The whole sheet (a sheet read in its plan's view is cut to it otherwise).
+        let sub = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
+        let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+        let found_here: Vec<[f64; 4]> = cadaddy_mepfix::sheet_facts::diagram_titles(&sub, &texts)
+            .into_iter()
+            .filter_map(|v| v.region)
+            .filter(|g| g.iter().all(|x| x.is_finite()))
+            .collect();
+        if !found_here.is_empty() {
+            diagrams.entry(sheet_key(&r.number)).or_default().extend(found_here);
+        }
+    }
     found.retain(|(tag, at, _, sheet, handle)| {
         let Some(rect) = rects.get(&sheet_key(sheet)).and_then(|rs| rs.iter().find(|r| inside(r, at))) else { return true };
         let (plans, others) = sheet_views.entry(rect.map(f64::to_bits)).or_insert_with(|| own_views_titled(views, d, rect));
-        if plans.iter().any(|(r, _)| inside(r, at)) || !others.iter().any(|r| inside(r, at)) {
+        let in_diagram = diagrams.get(&sheet_key(sheet)).is_some_and(|gs| gs.iter().any(|g| inside(g, at)));
+        if plans.iter().any(|(r, _)| inside(r, at)) || !(in_diagram || others.iter().any(|r| inside(r, at))) {
             return true;
         }
         left.push((
@@ -34988,6 +35018,106 @@ fn plumbing_fixtures_in(
             }
             !note
         });
+    }
+    // A bare number drawn in the shape its sheet draws its notes' markers in is a note's, not a
+    // fixture's mark (Q6755: fixture marks in boxes, plan notes in hexagons, both numbered from
+    // 1). The notes' shape is the one holding numbers past the schedule's last mark (no fixture
+    // has them): at least [`NOTE_SHAPE_VOTES`] of them, of a note's one or two digits and about
+    // as tall as the sheet's fixture marks; a sheet where both shapes hold such numbers is left
+    // as it is.
+    let last_mark = schedule
+        .rows
+        .iter()
+        .filter(|r| cadaddy_mepfix::fixture_schedule::is_numbered_tag(&r.tag))
+        .filter_map(|r| r.tag.trim().parse::<u32>().ok())
+        .max();
+    if let Some(last) = last_mark {
+        let marks_on: BTreeMap<String, Vec<f64>> =
+            found.iter().filter(|f| cadaddy_mepfix::fixture_schedule::is_numbered_tag(&f.0)).fold(BTreeMap::new(), |mut m, f| {
+                m.entry(sheet_key(&f.3)).or_insert_with(Vec::new).push(f.2);
+                m
+            });
+        let middle_of = |at: &[f64; 2], h: f64, v: &str| cadaddy_geom::Vec2::new(at[0] + 0.3 * h * v.trim().len() as f64, at[1] + 0.5 * h);
+        let mut shapes: BTreeMap<String, (super::keynotes::Enclosure, Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)>)> = BTreeMap::new();
+        let mut callouts: BTreeMap<String, Vec<[f64; 2]>> = BTreeMap::new();
+        let mut looked: BTreeSet<String> = BTreeSet::new();
+        for r in job_sheet_refs(job)
+            .iter()
+            .filter(|r| marks_on.contains_key(&sheet_key(&r.number)) && looked.insert(sheet_key(&r.number)))
+            .take(MAX_LEGEND_SHEETS)
+        {
+            let Some(hs) = marks_on.get(&sheet_key(&r.number)) else { continue };
+            let mut hs = hs.clone();
+            hs.sort_by(f64::total_cmp);
+            let usual = hs.get(hs.len() / 2).copied().unwrap_or(0.0);
+            if !(usual.is_finite() && usual > 0.0) {
+                continue;
+            }
+            let sub = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
+            let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+            let segs = super::keynotes::sheet_segments(&sub, r.rect);
+            // A view's or detail's callout: its number with a sheet's number right under it (`3`
+            // over `P2` in the bubble beside a detail's title).
+            let called: Vec<[f64; 2]> = texts
+                .iter()
+                .filter(|t| t.rotation.abs() < 0.05 && cadaddy_mepfix::fixture_schedule::is_numbered_tag(&t.value))
+                .filter(|t| {
+                    texts.iter().any(|o| {
+                        o.at.y < t.at.y
+                            && t.at.y - o.at.y < 3.0 * t.height
+                            && (o.at.x - t.at.x).abs() < 2.0 * t.height
+                            && cadaddy_mepfix::sheet_facts::is_sheet_number(&o.value)
+                    })
+                })
+                .map(|t| [t.at.x, t.at.y])
+                .take(MAX_TAGS_PER_SHEET)
+                .collect();
+            if !called.is_empty() {
+                callouts.insert(sheet_key(&r.number), called);
+            }
+            let mut votes: BTreeMap<super::keynotes::Enclosure, usize> = BTreeMap::new();
+            for t in texts.iter().filter(|t| t.rotation.abs() < 0.05 && (0.75 * usual..=1.33 * usual).contains(&t.height)) {
+                let v = t.value.trim();
+                if !(1..=2).contains(&v.len()) || !v.chars().all(|c| c.is_ascii_digit()) || v.parse::<u32>().is_ok_and(|n| n <= last) {
+                    continue;
+                }
+                if let Some(shape) = super::keynotes::enclosure(middle_of(&[t.at.x, t.at.y], t.height, v), t.height, &segs) {
+                    *votes.entry(shape).or_default() += 1;
+                }
+            }
+            let won: Vec<super::keynotes::Enclosure> = votes.iter().filter(|(_, n)| **n >= NOTE_SHAPE_VOTES).map(|(s, _)| *s).collect();
+            if let [one] = won.as_slice() {
+                shapes.insert(sheet_key(&r.number), (*one, segs));
+            }
+        }
+        if !callouts.is_empty() {
+            found.retain(|(tag, at, h, sheet, handle)| {
+                let called = cadaddy_mepfix::fixture_schedule::is_numbered_tag(tag)
+                    && callouts
+                        .get(&sheet_key(sheet))
+                        .is_some_and(|cs| cs.iter().any(|c| (c[0] - at[0]).abs() <= 0.5 * h && (c[1] - at[1]).abs() <= 0.5 * h));
+                if called {
+                    left.push((handle.hex(), format!("the {tag} on {sheet} has a sheet's number under it: a view's callout, not a fixture's mark")));
+                }
+                !called
+            });
+        }
+        if !shapes.is_empty() {
+            found.retain(|(tag, at, h, sheet, handle)| {
+                let Some((shape, segs)) = shapes.get(&sheet_key(sheet)) else { return true };
+                if !cadaddy_mepfix::fixture_schedule::is_numbered_tag(tag) || super::keynotes::enclosure(middle_of(at, *h, tag), *h, segs) != Some(*shape) {
+                    return true;
+                }
+                left.push((
+                    handle.hex(),
+                    format!(
+                        "the {tag} on {sheet} is drawn in a {}, the shape {sheet} draws its notes' markers in (numbers past the schedule's last mark {last} are drawn so): a note's marker, not a fixture's mark",
+                        shape.name()
+                    ),
+                ));
+                false
+            });
+        }
     }
     // One tag with a leader to each of several fixtures (two washer boxes drawn, one tag between
     // them) names every one (Q6761).
@@ -51952,6 +52082,107 @@ mod tests {
         assert_eq!(left.len(), 3, "{left:?}");
         assert_eq!(left.iter().filter(|(_, why)| why.contains("no plan")).count(), 2, "{left:?}");
         assert!(left.iter().any(|(_, why)| why.contains("keynote 1")), "{left:?}");
+    }
+
+    /// Q6755: a plumbing sheet with its plan (titled over a scale line) and a riser diagram above
+    /// it titled on an underline with no scale line (drawn to no scale): the diagram's tag is no
+    /// more fixture. Bare-number marks: fixture marks in boxes, the plan notes' markers in
+    /// hexagons numbered past the schedule's last mark too, and a detail's callout (its number
+    /// over a sheet number): only the boxed mark is a fixture.
+    #[test]
+    fn untitled_scale_riser_tags_hexagon_note_markers_and_callouts_are_no_plumbing_fixtures() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let lo = s.doc().unwrap().handseed;
+        let h = 4.6;
+        {
+            let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+            let common = || Common { layer: "PDF".into(), ..Common::default() };
+            let seg = |d: &mut cadaddy_doc::Drawing, a: [f64; 2], b: [f64; 2]| {
+                let (a, b) = (cadaddy_geom::Vec3::new(a[0], a[1], 0.0), cadaddy_geom::Vec3::new(b[0], b[1], 0.0));
+                d.add(&Space::Model, common(), EntityKind::Line(cadaddy_doc::Line { a, b })).ok();
+            };
+            for (a, b) in [([0.0, 0.0], [1000.0, 0.0]), ([1000.0, 0.0], [1000.0, 800.0]), ([1000.0, 800.0], [0.0, 800.0]), ([0.0, 800.0], [0.0, 0.0])]
+            {
+                seg(d, a, b);
+            }
+            // The plan's linework and its title over its scale line.
+            let grid = |d: &mut cadaddy_doc::Drawing, x: f64, y: f64| {
+                for k in 0..4 {
+                    let yy = y + 60.0 * f64::from(k);
+                    seg(d, [x, yy], [x + 300.0, yy]);
+                    seg(d, [x + 100.0 * f64::from(k), y], [x + 100.0 * f64::from(k), y + 180.0]);
+                }
+            };
+            grid(d, 100.0, 140.0);
+            d.add(&Space::Model, common(), EntityKind::Text(text("LEVEL 1 PLUMBING PLAN", 100.0, 110.0, 7.4))).ok();
+            d.add(&Space::Model, common(), EntityKind::Text(text("SCALE: 1/4\" = 1'-0\"", 100.0, 101.0, 4.6))).ok();
+            // The riser diagram above it, titled on its underline, no scale line.
+            grid(d, 150.0, 480.0);
+            d.add(&Space::Model, common(), EntityKind::Text(text("WASTE AND VENT RISER DIAGRAM", 100.0, 450.0, 7.4))).ok();
+            seg(d, [95.0, 448.0], [700.0, 448.0]);
+            let put = |d: &mut cadaddy_doc::Drawing, v: &str, x: f64, y: f64| {
+                d.add(&Space::Model, common(), EntityKind::Text(text(v, x, y, h))).ok();
+            };
+            // A lettered tag in the plan and the same tag in the riser diagram.
+            put(d, "ZZ-1", 125.0, 225.0);
+            put(d, "ZZ-1", 175.0, 565.0);
+            // Bare numbers in the plan: a fixture mark in a box, note markers in hexagons (one of
+            // the schedule's numbers, two past its last mark).
+            let middle = |v: &str, x: f64, y: f64| [x + 0.3 * h * v.len() as f64, y + 0.5 * h];
+            let boxed = |d: &mut cadaddy_doc::Drawing, c: [f64; 2]| {
+                let (x0, y0, x1, y1) = (c[0] - h, c[1] - h, c[0] + h, c[1] + h);
+                for (a, b) in [([x0, y0], [x1, y0]), ([x1, y0], [x1, y1]), ([x1, y1], [x0, y1]), ([x0, y1], [x0, y0])] {
+                    seg(d, a, b);
+                }
+            };
+            let hexagon = |d: &mut cadaddy_doc::Drawing, c: [f64; 2]| {
+                let p = [[-1.4, 0.0], [-0.7, 1.1], [0.7, 1.1], [1.4, 0.0], [0.7, -1.1], [-0.7, -1.1]].map(|[x, y]| [c[0] + x * h, c[1] + y * h]);
+                for k in 0..6 {
+                    seg(d, p[k], p[(k + 1) % 6]);
+                }
+            };
+            put(d, "2", 215.0, 245.0);
+            boxed(d, middle("2", 215.0, 245.0));
+            for (v, x, y) in [("2", 315.0, 245.0), ("15", 215.0, 285.0), ("17", 315.0, 285.0)] {
+                put(d, v, x, y);
+                hexagon(d, middle(v, x, y));
+            }
+            // A detail's callout beside its title: its number over the sheet's number.
+            put(d, "3", 620.0, 120.0);
+            put(d, "P-5", 618.0, 112.0);
+        }
+        let hi = s.doc().unwrap().handseed;
+        job.sheet_regions = vec![SheetRegion {
+            number: "P-5".into(),
+            level: "1".into(),
+            discipline: "P".into(),
+            kind: "plan".into(),
+            rect: [0.0, 0.0, 1000.0, 800.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        }];
+        job.sheet_spans = vec![SheetSpan { sheet: "P-5".into(), lo, hi }];
+        let row = |tag: &str, fixture: &str| cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+            tag: tag.into(),
+            fixture: fixture.into(),
+            ..Default::default()
+        };
+        let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
+            rows: vec![row("ZZ-1", "WATER CLOSET"), row("2", "MOP BASIN"), row("3", "WALL HYDRANT"), row("4", "HAND SINK")],
+            extent: [0.0; 4],
+            ..Default::default()
+        };
+        let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default());
+        let mut got: Vec<(&str, [i64; 2])> = found.iter().map(|f| (f.tag.as_str(), [f.at[0].round() as i64, f.at[1].round() as i64])).collect();
+        got.sort();
+        assert_eq!(got, [("2", [215, 245]), ("ZZ-1", [125, 225])], "left out: {left:?}");
+        assert!(left.iter().any(|(_, why)| why.contains("ZZ-1") && why.contains("no plan")), "{left:?}");
+        assert!(left.iter().any(|(_, why)| why.contains("hexagon")), "{left:?}");
+        assert!(left.iter().any(|(_, why)| why.contains("callout")), "{left:?}");
     }
 
     /// Q6705: a bare number the fit leaves at its tag (no fixture of its family drawn within

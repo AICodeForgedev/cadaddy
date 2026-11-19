@@ -34,6 +34,9 @@ const CHAR_EM: f64 = 0.6;
 const DESCRIPTION_H: f64 = 40.0;
 /// The lines of a fixture's parts reach this many heights below its last row at most.
 const LAST_ROW_PARTS_H: f64 = 12.0;
+/// A cell's lines wrapped about its row's tag stand at most this many text heights above or
+/// below it (a fixture name on two or three lines).
+const WRAPPED_CELL_H: f64 = 1.6;
 /// Words of one column header, at most (a longer text on the header's line is a note).
 const MAX_HEADER_WORDS: usize = 5;
 /// Rows of one rough-in table, at most.
@@ -691,7 +694,10 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, a
         // Its marks are lettered (`P-1`) or numbered (`1`, the plans tagging fixtures so), as its
         // first one is: a list of numbered notes under lettered marks is no more rows.
         let numbered = below.first().is_some_and(|t| is_numbered_tag(&t.value));
-        let tag_like = |v: &str| if numbered { is_numbered_tag(v) } else { is_fixture_tag(v) };
+        // A key column's heading (`TYPE`, `MARK`, `ID`: the next table's header under this one,
+        // Q6755) ends the column: it is no tag, though it is lettered like one.
+        let tag_like =
+            |v: &str| (if numbered { is_numbered_tag(v) } else { is_fixture_tag(v) }) && !matches!(col_of(v), Col::Tag | Col::Fixture { .. });
         let stop_y = below.iter().find(|t| !tag_like(&t.value)).map(|t| t.at.y);
         let tags: Vec<&TextItem> = below.into_iter().take_while(|t| tag_like(&t.value)).take(MAX_ROWS).collect();
         // A header's second line (`MODEL` over `NO.`), between the header row and the first row:
@@ -736,12 +742,25 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, a
             .collect();
         let maker_of = |m: &str| m.split_once(':').map_or(m, |(_, m)| m).trim().to_string();
         let mut rows: Vec<ScheduledFixture> = Vec::new();
+        // A cell lettered on two or more lines (`WATER` over `CLOSET`) centred on its row: nothing
+        // of it on the tag's own line, its lines above and below it, within the row (halfway to
+        // the rows either side, at most [`WRAPPED_CELL_H`] heights off), joined top down (Q6755).
+        let wrapped_in = |col: Option<(f64, f64, bool)>, i: usize, y: f64| -> String {
+            let Some(col) = col else { return String::new() };
+            let up = i.checked_sub(1).and_then(|j| tags.get(j)).map_or(WRAPPED_CELL_H * h, |p| ((p.at.y - y) / 2.0).min(WRAPPED_CELL_H * h));
+            let down = tags.get(i + 1).map_or(WRAPPED_CELL_H * h, |n| ((y - n.at.y) / 2.0).min(WRAPPED_CELL_H * h));
+            let mut on: Vec<&TextItem> = texts.iter().filter(|t| t.at.y < y + up && t.at.y > y - down && inside(t, col)).collect();
+            on.sort_by(|a, b| b.at.y.total_cmp(&a.at.y).then(a.at.x.total_cmp(&b.at.x)));
+            on.iter().map(|t| t.value.trim()).collect::<Vec<_>>().join(" ")
+        };
         for (i, t) in tags.iter().enumerate() {
             let y = t.at.y;
             let maker = cell_in(maker_col, y);
+            let fixture = cell_in(fixture_col, y);
+            let fixture = if fixture.is_empty() { wrapped_in(fixture_col, i, y) } else { fixture };
             let mut row = ScheduledFixture {
                 tag: t.value.trim().to_string(),
-                fixture: cell_in(fixture_col, y),
+                fixture,
                 manufacturer: maker_of(&maker),
                 model: cell_in(model_col, y),
                 description: cell_in(desc_col, y),
@@ -1024,6 +1043,55 @@ mod tests {
         let s = read_lettering(&texts, &rules).expect("schedule");
         let tank = &s.rows[0];
         assert_eq!((tank.manufacturer.as_str(), tank.model.as_str(), tank.description.as_str()), ("AMTROL", "ST-42V", "20 GALLON TANK VOLUME."));
+    }
+
+    /// Q6755: a schedule keyed by a LABEL column, whose fixture names are lettered on two lines
+    /// centred on their row (nothing of them on the tag's own line), with an equipment schedule
+    /// under it whose key column is headed TYPE: every row is read with its whole name, and the
+    /// next table's TYPE header is no row.
+    #[test]
+    fn a_label_keyed_schedule_reads_names_wrapped_on_two_lines_and_stops_at_the_next_tables_header() {
+        let mut texts = vec![
+            t("PLUMBING FIXTURE SCHEDULE", 12.0, 29.0),
+            t("LABEL", 11.4, 28.7),
+            t("FIXTURE TYPE", 12.6, 28.7),
+            t("MANUFACTURER", 15.6, 28.7),
+            t("MODEL", 18.5, 28.7),
+            t("CW", 20.0, 28.7),
+            t("WASTE", 21.0, 28.7),
+        ];
+        // Each row: its tag, its name on one line or two around the tag's line, its maker.
+        let rows: [(&str, &[&str], &str, f64); 4] = [
+            ("QA", &["FLOOR DRAIN"], "MAKERA", 28.2),
+            ("QB", &["GREASE", "INTERCEPTOR"], "MAKERB", 27.6),
+            ("QC", &["WATER", "CLOSET"], "MAKERC", 27.0),
+            ("QD-1", &["MOP SINK"], "MAKERD", 26.4),
+        ];
+        for (tag, name, maker, y) in rows {
+            texts.push(t(tag, 11.45, y));
+            match name {
+                [one] => texts.push(t(one, 12.6, y)),
+                lines => {
+                    for (k, l) in lines.iter().enumerate() {
+                        texts.push(t(l, 12.6, y + 0.07 - 0.14 * k as f64));
+                    }
+                }
+            }
+            texts.push(t(maker, 15.6, y));
+            texts.push(t("3\"", 21.0, y));
+        }
+        // The equipment schedule under it, its key column headed TYPE.
+        texts.extend([
+            t("PLUMBING EQUIPMENT SCHEDULE", 12.0, 25.6),
+            t("TYPE", 11.45, 25.3),
+            t("FIXTURE TYPE", 12.6, 25.3),
+            t("QW", 11.45, 24.9),
+            t("WATER HEATER", 12.6, 24.9),
+        ]);
+        let s = read_lettering(&texts, &[]).expect("schedule");
+        let got: Vec<(&str, &str)> = s.rows.iter().map(|r| (r.tag.as_str(), r.fixture.as_str())).collect();
+        assert_eq!(got, [("QA", "FLOOR DRAIN"), ("QB", "GREASE INTERCEPTOR"), ("QC", "WATER CLOSET"), ("QD-1", "MOP SINK")]);
+        assert_eq!(s.rows[2].manufacturer, "MAKERC");
     }
 
     #[test]
