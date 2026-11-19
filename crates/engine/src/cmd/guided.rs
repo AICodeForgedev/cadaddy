@@ -4924,7 +4924,13 @@ fn device_census(
                             && receptacle_designations(&[tag.as_str()]).is_empty()
                             && super::readers::switch_designation(tag).is_none() =>
                     {
-                        keyed_note(keyed(), *at, *tag_at)
+                        let extent = d
+                            .model
+                            .get(*h)
+                            .map(|e| cadaddy_doc::entity_bounds(d, e, 0))
+                            .filter(|b| !b.is_empty())
+                            .map(|b| [b.min.x, b.min.y, b.max.x, b.max.y]);
+                        keyed_note(keyed(), *at, extent, *tag_at)
                     }
                     _ => None,
                 };
@@ -23715,15 +23721,34 @@ fn sheet_keynotes(
     out
 }
 
-/// The keynote naming a device whose marker is printed by a mark (at its symbol `at` or its
-/// lettering `tag_at`, within [`KEYNOTE_REACH`] of the note's numbers' height): the nearest.
-fn keyed_note(notes: &[KeyedNote], at: cadaddy_geom::Vec2, tag_at: Option<(cadaddy_geom::Vec2, f64)>) -> Option<&KeyedNote> {
-    let spots: Vec<cadaddy_geom::Vec2> = std::iter::once(at).chain(tag_at.map(|(p, _)| p)).collect();
+/// How far a keynote's marker may be from a mark no legend lists for its note to name the mark's
+/// device, in the note's numbers' heights, measured to the symbol's drawn extent or its tag's
+/// lettering: printed on it, by it or at a short leader's end at it. A marker further off is
+/// another device's, or the room's (a note on how the space is lit), never this mark's.
+const KEYED_MARK_REACH_H: f64 = 4.0;
+
+/// The keynote naming a device whose marker is printed by a mark (its symbol drawn over `extent`,
+/// else at `at`; its lettering at `tag_at`), within [`KEYED_MARK_REACH_H`] of the note's
+/// numbers' height: the nearest.
+fn keyed_note(
+    notes: &[KeyedNote],
+    at: cadaddy_geom::Vec2,
+    extent: Option<[f64; 4]>,
+    tag_at: Option<(cadaddy_geom::Vec2, f64)>,
+) -> Option<&KeyedNote> {
+    let to_symbol = |p: cadaddy_geom::Vec2| match extent.filter(|b| b.iter().all(|v| v.is_finite())) {
+        Some([x0, y0, x1, y1]) => {
+            let dx = (x0.min(x1) - p.x).max(p.x - x0.max(x1)).max(0.0);
+            let dy = (y0.min(y1) - p.y).max(p.y - y0.max(y1)).max(0.0);
+            dx.hypot(dy)
+        }
+        None => p.dist(at),
+    };
     notes
         .iter()
         .filter(|k| k.kind.is_some() && k.number_h.is_finite() && k.number_h > 0.0)
-        .map(|k| (k, spots.iter().map(|p| p.dist(k.at)).fold(f64::INFINITY, f64::min)))
-        .filter(|(k, dd)| *dd <= KEYNOTE_REACH * k.number_h)
+        .map(|k| (k, tag_at.map_or(f64::INFINITY, |(p, _)| p.dist(k.at)).min(to_symbol(k.at))))
+        .filter(|(k, dd)| *dd <= KEYED_MARK_REACH_H * k.number_h)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(k, _)| k)
 }
@@ -45783,7 +45808,7 @@ mod tests {
             ("INSTALLATION WITH THE MECHANICAL CONTRACTOR.", 891.6, 577.5, 2.0),
         ];
         let lo = s.doc().map_or(0, |d| d.handseed);
-        add_sheet(&mut s, &texts, &[("AC", 100.0, 300.0), ("ZQ", 400.0, 300.0), ("WP", 88.0, 300.0)]);
+        add_sheet(&mut s, &texts, &[("AC", 100.0, 300.0), ("ZQ", 400.0, 300.0), ("WP", 92.0, 302.0)]);
         let hi = s.doc().map_or(0, |d| d.handseed);
         job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
         job.sheet_regions.push(SheetRegion {
@@ -45848,8 +45873,20 @@ mod tests {
         let got = sheet_keynotes(&d, "E-1", &[], &texts, &tags);
         let found: Vec<(String, Option<&str>)> = got.iter().map(|k| (k.number.clone(), k.kind.map(|x| x.0))).collect();
         assert_eq!(found, vec![("2".to_string(), Some("receptacle"))], "{got:?} lists {lists:?}");
-        let near = keyed_note(&got, cadaddy_geom::Vec2::new(100.0, 300.0), Some((cadaddy_geom::Vec2::new(100.0, 300.0), 2.0)));
+        // The symbol drawn round its middle, 3 across: the marker 2.5 heights off its edge.
+        let near = keyed_note(
+            &got,
+            cadaddy_geom::Vec2::new(100.0, 300.0),
+            Some([97.0, 297.0, 103.0, 303.0]),
+            Some((cadaddy_geom::Vec2::new(100.0, 300.0), 2.0)),
+        );
         assert!(near.is_some_and(|k| k.cite.starts_with("E-1 keynote 2: AIR CURTAIN")), "{near:?}");
+        // A marker in the middle of the room, 5 heights off the symbol's drawing: the room's note.
+        let room = keyed_note(&got, cadaddy_geom::Vec2::new(100.0, 296.0), Some([99.0, 295.0, 101.0, 297.0]), None);
+        assert!(room.is_none(), "{room:?}");
+        // By a large symbol's edge, 7 heights from its middle: still its note.
+        let edge = keyed_note(&got, cadaddy_geom::Vec2::new(100.0, 290.0), Some([94.0, 284.0, 106.0, 304.0]), None);
+        assert!(edge.is_some_and(|k| k.number == "2"), "{edge:?}");
     }
 
     /// The device a keynote names first, by the legend rows' words (rules data); a note naming
