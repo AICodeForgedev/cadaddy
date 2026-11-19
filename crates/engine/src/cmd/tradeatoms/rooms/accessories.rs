@@ -843,21 +843,25 @@ impl<'a> Among<'a> {
     }
 
     /// A run of casework or a countertop `len` long and `depth` deep, from `z0` to `z1`, on a
-    /// room's longest wall face (Q6798): the room's `nth` run along it, from its middle out.
+    /// room's longest wall face (Q6798): the room's `nth` run along it, from the room's corner;
+    /// the length of the face along the room too.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_on_wall(&self, rm: &RoomEl, len: f64, depth: f64, z0: f64, z1: f64, nth: usize, k: f64) -> (Block, Option<Handle>, f64) {
         let walls = self.room_walls(rm, k);
         let face = longest_face(rm, &walls, k);
-        let l = (face.s1 - face.s0).max(0.0);
+        // The face where it runs along the room (its outline's span along the face): a wall face
+        // runs on past the room into the walls at its ends.
+        let (olo, ohi) = rm.outline.iter().map(|p| face.s(*p)).fold((f64::INFINITY, f64::NEG_INFINITY), |a, s| (a.0.min(s), a.1.max(s)));
+        let (lo, hi) = if olo.is_finite() && ohi.is_finite() { (face.s0.max(olo), face.s1.min(ohi)) } else { (face.s0, face.s1) };
+        let (lo, hi) = if hi > lo { (lo, hi) } else { (face.s0, face.s1) };
+        let l = (hi - lo).max(0.0);
         let len = len.min(l).max(1e-6);
-        let mid = face.o + face.u * ((face.s0 + face.s1) / 2.0);
+        // From the room's corner, the room's runs one after another.
         let step = len + 12.0 * k;
-        let room = ((l - len) / 2.0).max(0.0);
-        let s = (nth as f64 * step - room).min(room);
-        let at = mid + face.u * s;
+        let a = (lo + nth as f64 * step).min(hi - len).max(lo);
         let off = face.n * (depth / 2.0);
-        let half = face.u * (len / 2.0);
-        (Block::new(at + off - half, at + off + half, depth, z0, z1), face.wall, l)
+        let (p, q) = (face.o + face.u * a, face.o + face.u * (a + len));
+        (Block::new(p + off, q + off, depth, z0, z1), face.wall, l)
     }
 }
 

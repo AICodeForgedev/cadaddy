@@ -45,6 +45,9 @@ const HEADER_UNDER_H: f64 = 6.0;
 /// A header's mark heading is within this many title heights of the title's middle (a title
 /// centred over a wide table).
 const HEADER_REACH_H: f64 = 40.0;
+/// A key heading this many letter heights or less left of another's start is the same table's
+/// first column.
+const KEY_STEP_H: f64 = 8.0;
 /// Headings further apart than this many letter heights are two tables'.
 const PAST_LAST_HEADING_H: f64 = 30.0;
 /// A cell starts at most this many letter heights past its last heading's end.
@@ -303,12 +306,24 @@ fn header<'a>(texts: &'a [TextItem], t: &TextItem) -> Option<Header<'a>> {
     let h = t.height;
     let centre = |x: &TextItem| x.at.x + 0.5 * width(x, 0.72);
     let t_mid = centre(t);
-    let head = texts
+    let keyed = |x: &&TextItem| x.value.split_whitespace().count() <= 3 && x.value.split_whitespace().next().is_some_and(mark_heading);
+    let nearest = texts
         .iter()
         .filter(|x| level(x))
         .filter(|x| x.at.y < t.at.y - 0.2 * h && x.at.y > t.at.y - HEADER_UNDER_H * h && (centre(x) - t_mid).abs() < HEADER_REACH_H * h)
-        .filter(|x| x.value.split_whitespace().count() <= 3 && x.value.split_whitespace().next().is_some_and(mark_heading))
+        .filter(keyed)
         .max_by(|a, b| a.at.y.total_cmp(&b.at.y).then_with(|| (centre(b) - t_mid).abs().total_cmp(&(centre(a) - t_mid).abs())))?;
+    // The table's first key column: another key heading just left of it on its line (`#:` left
+    // of `TYPE:`, `MARK` left of `ITEM`), never the next table's (further off).
+    let mut head = nearest;
+    while let Some(l) = texts
+        .iter()
+        .filter(|x| level(x) && keyed(x) && (x.at.y - head.at.y).abs() < 0.6 * head.height)
+        .filter(|x| x.at.x < head.at.x && head.at.x - (x.at.x + width(x, 0.72)) < KEY_STEP_H * head.height)
+        .max_by(|a, b| a.at.x.total_cmp(&b.at.x))
+    {
+        head = l;
+    }
     let hh = head.height;
     let mut line: Vec<&TextItem> = texts
         .iter()
