@@ -16,7 +16,7 @@
       "windows":          {"tree": [["Architecture", "Windows"]], "better": "higher"},
       "devices":          {"tree": [["Electrical", "Devices"]], "better": "higher"},
       "luminaires":       {"tree": [["Electrical", "Light Fixtures"]], "better": "higher"},
-      "panels":           {"tree": [["Electrical", "Equipment"]], "better": "higher"},
+      "electrical_equipment": {"tree": [["Electrical", "Equipment"]], "better": "higher"},
       "circuits":         {"tree": [["Electrical", "Breakers"]], "better": "higher"},
       "mep_runs":         {"tree": [["Electrical", "Conduit"], ["Plumbing", "Pipe"], ["Mechanical", "Duct"]], "better": "higher"},
       "devices_placed":   {"log": "devices onto the plans: (\\d+) placed", "better": "higher"},

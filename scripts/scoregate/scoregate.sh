@@ -117,14 +117,19 @@ row() {  # REPO COMMIT [CHECK...]  (CHECK: all | hotel | set:<name>)
     mkdir -p "$SG_HOME/runs/$c"; "$SCOREGATE_FAKE_ROW" "$c" "$SG_HOME/runs/$c/row.json" "${checks[@]}" || return 1
     echo "$SG_HOME/runs/$c/row.json"; return 0
   fi
-  cli=$(build "$repo" "$c") || return 1
-  local want=() k
+  local want=() k todo=0
   for k in "${checks[@]}"; do
     case $k in all) want+=(hotel); for n in $(allsets); do want+=("set:$n"); done;; *) want+=("$k");; esac
   done
-  for k in "${want[@]}"; do
-    case $k in hotel) hotel "$cli" "$c";; set:*) oneset "$cli" "$c" "${k#set:}";; esac
+  for k in "${want[@]}"; do  # every check already scored for this commit: no build, no run
+    case $k in hotel) [ -s "$SG_HOME/runs/$c/hotel/score.json" ] || todo=1;; set:*) [ -s "$SG_HOME/runs/$c/sets/${k#set:}/tree.json" ] || todo=1;; esac
   done
+  if [ $todo = 1 ]; then
+    cli=$(build "$repo" "$c") || return 1
+    for k in "${want[@]}"; do
+      case $k in hotel) hotel "$cli" "$c";; set:*) oneset "$cli" "$c" "${k#set:}";; esac
+    done
+  fi
   local args=() d=$SG_HOME/runs/$c
   [ -s "$d/hotel/score.json" ] && args+=(--hotel "$d/hotel/score.json")
   for k in "$d"/sets/*/; do [ -d "$k" ] && args+=(--set "$(basename "$k")" "$k"); done
