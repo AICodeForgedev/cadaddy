@@ -251,9 +251,14 @@ fn a_zone_drawn_inside_a_walled_area_is_its_own_ceiling() {
     assert_eq!(xs(gyp), (400.0, 474.0), "the gypsum zone the plan's line closes: {gyp}");
     assert_eq!(gyp["room"], lay_in["room"], "in the corridor's room: {gyp}");
     // Built: the lay-in ceiling less the gypsum zone, the zone at its own height.
-    s.execute("model.build", &json!({})).unwrap();
+    let b = s.execute("model.build", &json!({})).unwrap();
+    // Each ceiling's face is its own board's (Q6806): a sheet bought for one ceiling whose offcuts
+    // hang on its neighbours (the office's on the lay-in, the lay-in's on the zone) moves none.
+    let fin = &b["ceilingFinish"];
+    assert_eq!(fin["ceilingsMoved"], json!(0), "no ceiling taken to another's boards: {fin}");
     let built = made(&s, "ceiling");
     let of_height = |h: f64| built.iter().filter(|m| (z(m).0 - h).abs() < 1e-6).map(plan_area).sum::<f64>();
+    assert!((of_height(108.0) - 228.0 * 228.0).abs() < 1.0, "the office at its 9'-0\" tag: {}", of_height(108.0));
     assert!((of_height(96.0) - (400.0 - 246.0) * 228.0).abs() < 1.0, "the lay-in ceiling less the zone: {}", of_height(96.0));
     assert!((of_height(114.0) - (474.0 - 400.0) * 228.0).abs() < 1.0, "the gypsum zone: {}", of_height(114.0));
 }

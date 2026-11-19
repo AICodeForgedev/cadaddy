@@ -609,6 +609,8 @@ pub(crate) fn after_build(s: &mut Session) {
         && let Some(built) = &built
     {
         super::hostfollow::follow(built, d);
+        // The rooms the moved walls bound and their finishes follow them too (Q6816).
+        let _ = super::tradeatoms::finishes_follow(built, d);
     }
     match done {
         Ok(o) if !o.review.is_empty() || !o.orphaned.is_empty() => s.echo(format!(

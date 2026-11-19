@@ -1145,3 +1145,31 @@ fn a_rooms_model_elevations_face_its_outermost_sides_and_name_the_wall_they_face
     assert!(len > 12.0, "the north side is the whole north wall, not the fin's 7 ft face: {north}");
     let _ = std::fs::remove_dir_all(&out);
 }
+
+/// Q6811: a sprinkler valve's tamper switch hangs on its valve (`MOUNTED_ON`), not on a wall: the
+/// wall-face check leaves it to the judge and says why; the same switch with nothing saying so,
+/// hanging mid-room at the same height, is measured against the walls (and floats).
+#[test]
+fn a_switch_mounted_on_its_valve_is_not_measured_against_a_wall() {
+    let mut j = job();
+    let mut sp: Value = serde_json::from_str(j.s.doc().unwrap().building_spec.as_deref().unwrap()).unwrap();
+    let boxed = |tag: &str, kind: &str, p: [f64; 2], props: Value| {
+        let (a, b) = (at([p[0] - 0.25, p[1] - 0.25]), at([p[0] + 0.25, p[1] + 0.25]));
+        json!({"tag": tag, "kind": kind, "level": "L1", "min": a, "max": b, "bottom_ft": 7.0, "height_ft": 0.4, "systems": ["FA", "FP"], "properties": props})
+    };
+    let eq = sp["mep"]["equipment"].as_array().cloned().unwrap_or_default();
+    let mut eq: Vec<Value> = eq;
+    eq.push(boxed("FPV-1", "fp_control_valve", [6.0, 5.0], json!({"VALVE_TYPE": "floor_control", "PROVENANCE": "drawn"})));
+    eq.push(boxed("FPV-1-TS", "fa_tamper_switch", [7.0, 5.0], json!({"SUPERVISES_VALVE": "FPV-1", "MOUNTED_ON": "FPV-1", "SWITCH": "tamper"})));
+    eq.push(boxed("TS-9", "fa_tamper_switch", [7.0, 7.0], json!({"SWITCH": "tamper"})));
+    sp["mep"]["equipment"] = json!(eq);
+    j.s.doc_mut().unwrap().building_spec = Some(sp.to_string()).into();
+    j.s.execute("model.build", &json!({})).unwrap();
+    let r = j.s.execute("validate.prescreen", &json!({"room": "101", "all": true, "limit": 50, "rules": ["G-HOST"]})).unwrap();
+    let fs = findings(&r);
+    let switches: Vec<&Value> = fs.iter().filter(|f| f["rule"] == "G-HOST" && f["kind"].as_str().is_some_and(|k| k.contains("tamper"))).collect();
+    assert_eq!(switches.len(), 1, "only the switch nothing says is on a valve is measured: {switches:?}");
+    assert_eq!(switches[0]["verdict"], "fail", "{}", switches[0]);
+    let why = r["unmeasured"]["G-HOST"].as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+    assert!(why.iter().any(|w| w.starts_with("mounted on another element")), "{}", r["unmeasured"]);
+}
