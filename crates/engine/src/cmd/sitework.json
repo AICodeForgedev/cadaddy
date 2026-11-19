@@ -64,10 +64,10 @@
     "source": "drafting convention: a luminaire schedule's mounting column keyed by its abbreviations (PL pole; W wall, C ceiling, S surface, R recessed, P pendant, combined as WS wall surface, CS ceiling surface); a code of building letters only is on the building, PL on a pole (the schedule's own abbreviations list governs)"
   },
   "building_light": {
-    "wall_words": ["WALL", "WALLPACK", "SCONCE", "LANTERN"],
+    "wall_words": ["WALL", "WALLPACK", "SCONCE", "LANTERN", "BUILDING", "WB"],
     "wall_letters": ["W"],
     "wall_height_in": 120.0,
-    "height_source": "trade practice: an exterior wall-mounted luminaire (a wall pack, a sconce) 8 to 12 ft above grade, 10 ft where no document gives it (the elevations govern)",
+    "height_source": "trade practice: an exterior wall-mounted luminaire (a wall pack, a sconce) 8 to 12 ft above grade, 10 ft where no document gives it (a luminaire table's mounting height, the elevations govern); a table's ON BUILDING or a wall bracket (WB) option is on the wall",
     "source": "a luminaire the site plan draws whose schedule row mounts it on the building, of a type no building plan places, is built on the building: on its wall (or under its canopy) at the point of its outline nearest where the site plan draws it (the building's elevations and plans govern)"
   },
   "building_only_words": ["EXIT"],
