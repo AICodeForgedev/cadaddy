@@ -2698,6 +2698,21 @@ fn no_plan_views(job: &GuidedJob) -> Option<String> {
     ))
 }
 
+/// Why plan region `r` is no storey's floor plan to ask a scale for
+/// ([`super::planscale::not_a_storey_plan`], Q6582), read off its entry in `sheets` (its type
+/// and title) and its lettering (its entry's, else the classify index's); None when it may be one.
+fn no_storey_plan_why(job: &GuidedJob, sheets: &[&Value], r: &SheetRegion) -> Option<String> {
+    let base = |n: &str| n.split('/').next().unwrap_or(n).trim().to_string();
+    let same = |x: &Value| x.get("number").and_then(Value::as_str).is_some_and(|x| base(x).eq_ignore_ascii_case(&base(&r.number)));
+    let entry = sheets.iter().find(|sh| same(sh)).map(|sh| (*sh).clone());
+    let kind = entry.as_ref().map(|sh| sheet_kind(sh).to_string()).unwrap_or_default();
+    let title = entry.as_ref().and_then(|sh| sh.get("title").and_then(Value::as_str)).unwrap_or_default().to_string();
+    let indexed = job.index.as_ref().and_then(|i| i.get("sheets")).and_then(Value::as_array).and_then(|a| a.iter().find(|x| same(x)).cloned());
+    let lettering: Option<cadaddy_mepfix::printset::Lettering> =
+        [entry, indexed].into_iter().flatten().find_map(|sh| serde_json::from_value(sh.get("lettering")?.clone()).ok());
+    super::planscale::not_a_storey_plan(&r.discipline, &kind, &title, lettering.as_ref())
+}
+
 /// The always-asked questions of a plan's scale (Q6360): each built plan left at paper size
 /// (`paper`: its sheet names) asks for its scale, or that it is no plan; then each level whose
 /// architectural floor plan covers less than the rules data's minimum (a scale misread, a sheet
@@ -2719,22 +2734,14 @@ fn scale_questions(job: &mut GuidedJob, stage: StageName, regions: &mut [SheetRe
             .map(|sh| (*sh).clone())
     };
     let title = |n: &str| entry(n).and_then(|sh| sh.get("title").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
-    // How a sheet's lettering read: on its entry, else on the classify index's.
-    let lettering = |job: &GuidedJob, n: &str| -> Option<cadaddy_mepfix::printset::Lettering> {
-        let indexed = job.index.as_ref().and_then(|i| i.get("sheets")).and_then(Value::as_array).and_then(|a| {
-            a.iter().find(|x| x.get("number").and_then(Value::as_str).is_some_and(|x| base(x).eq_ignore_ascii_case(&base(n)))).cloned()
-        });
-        [entry(n), indexed].into_iter().flatten().find_map(|sh| serde_json::from_value(sh.get("lettering")?.clone()).ok())
-    };
     let at_paper = |n: &str| paper.iter().any(|p| base(p).eq_ignore_ascii_case(&base(n)));
     let mut left_out: BTreeMap<String, String> = BTreeMap::new();
     for r in regions.iter_mut() {
         if !at_paper(&r.number) || !matches!(r.kind.as_str(), "plan" | "enlarged_plan") || !r.not_built.is_empty() || r.all_levels().is_empty() {
             continue;
         }
-        let kind = entry(&r.number).map(|sh| sheet_kind(&sh).to_string()).unwrap_or_default();
         let t = title(&r.number);
-        if let Some(why) = ps::not_a_storey_plan(&r.discipline, &kind, &t, lettering(job, &r.number).as_ref()) {
+        if let Some(why) = no_storey_plan_why(job, sheets, r) {
             r.not_built = format!("{}: {why}", ps::NOT_STOREY_PLAN);
             left_out.entry(r.number.to_ascii_uppercase()).or_insert_with(|| {
                 let t: String = t.trim().chars().take(80).collect();
@@ -3172,12 +3179,25 @@ fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
         plans_off_set_scale(&job.sheet_scales).into_iter().filter(|o| matches!(o.how, "note" | "lettering")).map(|o| o.sheet).collect();
     let mut why_not = Vec::new();
     let mut fits = super::grids::FitStats::default();
+    // Each plan sheet's views as classify read them off its page (Q6674: a trade plan at paper
+    // size is weighed view by view); a sheet that is no storey's floor plan (a cover, general,
+    // civil or structural sheet: Q6582) is not, and stays left out.
+    let page_views: BTreeMap<String, Vec<super::planscale::PageView>> = regions
+        .iter()
+        .filter(|r| r.view.is_none() && matches!(r.kind.as_str(), "plan" | "rcp") && no_storey_plan_why(job, &all, r).is_none())
+        .map(|r| {
+            let n = r.number.split('/').next().unwrap_or(&r.number).trim().to_ascii_uppercase();
+            let v = super::planscale::page_views(super::sheetcheck::sheet_page(job, &n));
+            (n, v)
+        })
+        .collect();
     let rescaled = super::planscale::scale_from_same_floor(
         s.doc_mut()?,
         &mut regions,
         &mut job.sheet_scales,
         &job.sheet_spans,
         &doubted,
+        &page_views,
         &mut why_not,
         &mut fits,
     );
@@ -3206,13 +3226,14 @@ fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
     }
     for r in &rescaled {
         progress_line(&format!(
-            "  sheet {}: scale {} ({:.2}x, was {}) from {}, the plan of its floor that prints its scale: their outlines agree at one ratio, {:.0}% of their lines on each other",
+            "  sheet {}: scale {} ({:.2}x, was {}) from {}, the plan of its floor that prints its scale: their outlines agree at one ratio, {:.0}% of their lines on each other{}",
             r.sheet,
             r.note.as_deref().unwrap_or("measured"),
             r.scale,
             if r.was == "none" { "paper size".to_string() } else { format!("{:.2}x from its {}", r.from_scale, r.was) },
             r.onto,
-            r.score * 100.0
+            r.score * 100.0,
+            r.view.as_deref().filter(|v| !v.is_empty()).map_or_else(String::new, |v| format!(" (weighed view by view: its view \"{v}\")"))
         ));
     }
     if !rescaled.is_empty() {
@@ -3236,7 +3257,7 @@ fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
         );
         let said: Vec<Value> = rescaled
             .iter()
-            .map(|r| json!({"sheet": r.sheet, "from": r.onto, "scale": r.scale, "note": r.note, "was": r.was, "was_scale": r.from_scale, "score": r.score}))
+            .map(|r| json!({"sheet": r.sheet, "from": r.onto, "scale": r.scale, "note": r.note, "was": r.was, "was_scale": r.from_scale, "score": r.score, "view": r.view}))
             .collect();
         job.audit("plan_scale_same_floor", "pipeline", None, Some(stage), Some(json!(said)));
     }
