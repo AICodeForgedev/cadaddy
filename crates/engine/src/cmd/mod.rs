@@ -126,6 +126,7 @@ pub mod tags;
 pub(crate) mod trusslayout;
 mod vpsync;
 pub mod wholejob;
+pub mod windowtypes;
 pub mod wordrules;
 mod xplode;
 /// The layers a layer filter shows (the Layer Properties Manager's filter tree).
@@ -159,6 +160,7 @@ pub mod elementadd;
 pub(crate) mod feederfollow;
 pub mod fieldview;
 pub mod finishes;
+pub(crate) mod finishsched;
 pub(crate) mod fixturebody;
 pub(crate) mod fixturefit;
 pub(crate) mod floorasm;

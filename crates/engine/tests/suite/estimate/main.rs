@@ -29,4 +29,5 @@ mod takeoff_device_lines;
 mod takeoff_follows_elements;
 mod takeoff_mep_handles;
 mod valueeng;
+mod window_types;
 mod xlsx_link;

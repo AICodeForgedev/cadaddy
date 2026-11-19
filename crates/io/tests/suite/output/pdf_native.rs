@@ -1189,6 +1189,46 @@ fn dimension_words_never_anchor_a_symbol() {
     }
 }
 
+/// Q6745: a lighting plan that letters every luminaire's tag in quotes (`"L2"`) tags its symbols
+/// with the mark inside them, as the schedule lists it; an inch mark (`6"`) still tags nothing,
+/// and a mark in parentheses (`(DX-1)`, lettered like a circuit) stays lettering for the readers
+/// (they compare it without them).
+#[test]
+fn a_tag_lettered_in_quotes_tags_its_symbol_with_the_mark() {
+    let diamond = |cx: i32, cy: i32, out: &mut Vec<u8>| {
+        let sz = 6;
+        let pts = [(cx, cy - sz), (cx + sz, cy), (cx, cy + sz), (cx - sz, cy), (cx, cy - sz)];
+        for w in pts.windows(2) {
+            if let [(x0, y0), (x1, y1)] = w {
+                out.extend_from_slice(format!("{x0} {y0} m {x1} {y1} l S ").as_bytes());
+            }
+        }
+        out.extend_from_slice(
+            format!("{} {} m {} {} l S {} {} m {} {} l S ", cx - 3, cy - 3, cx + 3, cy + 3, cx - 3, cy + 3, cx + 3, cy - 3).as_bytes(),
+        );
+    };
+    let mut content = Vec::new();
+    content.extend_from_slice(b"q 0 0 0 RG 0.5 w ");
+    for (cx, cy) in [(150, 300), (250, 300), (350, 300)] {
+        diamond(cx, cy, &mut content);
+        content.extend_from_slice(format!("BT /F1 6 Tf {} {} Td (\"L2\") Tj ET ", cx + 10, cy).as_bytes());
+    }
+    for (cx, cy) in [(150, 400), (250, 400), (350, 400)] {
+        diamond(cx, cy, &mut content);
+        content.extend_from_slice(format!("BT /F1 6 Tf {} {} Td (\\(DX-1\\)) Tj ET ", cx + 10, cy).as_bytes());
+    }
+    for cx in [450, 550] {
+        diamond(cx, 200, &mut content);
+        content.extend_from_slice(format!("BT /F1 6 Tf {} 200 Td (6\") Tj ET ", cx + 10).as_bytes());
+    }
+    content.extend_from_slice(b"Q");
+    let r = pdf_read::read(&pdf_with(&content), &PdfOptions::default()).expect("PDF read failed");
+    let tags = symbol_tags(&r.drawing);
+    assert_eq!(tags.iter().filter(|t| *t == "L2").count(), 3, "symbol tags: {tags:?}");
+    assert!(tags.iter().all(|t| !t.contains(['"', '(', ')', '6'])), "symbol tags: {tags:?}");
+    assert_eq!(text_values(&r).iter().filter(|v| v.as_str() == "(DX-1)").count(), 3, "bracketed marks stay text");
+}
+
 #[test]
 fn the_sheets_own_number_is_never_a_symbols_tag() {
     // Tagged diamonds as a plan prints them, and in the title block corner the sheet's number

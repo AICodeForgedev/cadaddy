@@ -238,6 +238,13 @@ pub fn effective(e: &Entity, kind: &str, upf: f64) -> Vec<(String, Prop, bool)> 
         if let Some(f) = tag("finish:") {
             derive("floor_finish", Prop::new(f, Source::of(SourceKind::Spec)));
         }
+        // (the room finish schedule's, Q6773)
+        if let Some(f) = tag("wall_finish:") {
+            derive("wall_finish", Prop::new(f, Source::of(SourceKind::Schedule)));
+        }
+        if let Some(f) = tag("ceiling_finish:") {
+            derive("ceiling_finish", Prop::new(f, Source::of(SourceKind::Schedule)));
+        }
     } else if kind == "room" {
         if let Some((name, number)) = room_tag(e) {
             derive("number", Prop::new(number, Source::of(SourceKind::Print)));

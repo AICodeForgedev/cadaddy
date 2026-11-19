@@ -4128,7 +4128,8 @@ fn device_census(
         match &e.kind {
             cadaddy_doc::EntityKind::Insert(ins) if ins.block.starts_with("PDF-SYM-") => {
                 let attr = ins.attribs.iter().find(|a| a.tag == "TAG");
-                let tag = attr.map(|a| a.text.value.trim().to_string()).unwrap_or_default();
+                // (Its mark without the quotes or brackets it may be printed in, Q6745.)
+                let tag = attr.map(|a| cadaddy_walk3d::marks::bare_mark(&a.text.value).to_string()).unwrap_or_default();
                 // A tag at the origin is an import that didn't keep where it was printed.
                 let tag_at = attr
                     .map(|a| (a.text.insert.xy(), a.text.height))
@@ -4516,15 +4517,17 @@ fn device_census(
         .collect();
     // A luminaire's mark (the submittals' or the schedules'), and what it is: its kind and the
     // document that says so.
+    // (A mark printed in quotes or brackets is the mark inside them, Q6745.)
     let luminaire_mark = |m: &str| {
-        let m = m.trim();
+        let m = cadaddy_walk3d::marks::bare_mark(m);
         !m.chars().any(|ch| ch.is_ascii_lowercase())
-            && (job.luminaire_types.iter().chain(&job.wall_luminaire_types).any(|l| l.trim().eq_ignore_ascii_case(m))
+            && (job.luminaire_types.iter().chain(&job.wall_luminaire_types).any(|l| cadaddy_walk3d::marks::bare_mark(l).eq_ignore_ascii_case(m))
                 || scheduled_luminaires.contains_key(&m.to_ascii_uppercase()))
     };
     let luminaire_of = |m: &str| -> (String, String) {
-        let listed = |types: &[String]| types.iter().any(|l| l.trim().eq_ignore_ascii_case(m.trim()));
-        let row = scheduled_luminaires.get(&m.trim().to_ascii_uppercase()).cloned().unwrap_or_default();
+        let m = cadaddy_walk3d::marks::bare_mark(m);
+        let listed = |types: &[String]| types.iter().any(|l| cadaddy_walk3d::marks::bare_mark(l).eq_ignore_ascii_case(m));
+        let row = scheduled_luminaires.get(&m.to_ascii_uppercase()).cloned().unwrap_or_default();
         if listed(&job.wall_luminaire_types) { ("wall luminaire".into(), row) } else { ("luminaire".into(), row) }
     };
     let k_in = super::perceive::units_per_inch(d);
@@ -4650,17 +4653,14 @@ fn device_census(
         };
         // A mark only a legend's keyed line makes one (`W = WALL CAMERA`, `W/B=`: a note's word or
         // a slashed mark) speaks for that legend's own trade's sheets: an electrical plan's `W` is
-        // still lettering when only the low-voltage legend keys it.
+        // still lettering when only the low-voltage legend keys it. A scheduled type of another
+        // shape (`L1E`, `DX-1`) is no keyed mark: it speaks for every electrical sheet (Q6745).
         let own_trade = trade_legends.get(&trade_of(&sheet)).map(|(l, _)| &l.types);
+        let keyed_only = |t: &str| device_types::keyed_mark(t) && !cadaddy_mepfix::sheet_facts::is_type_tag(t);
         let listed: BTreeSet<String> = legend
             .types
             .iter()
-            .chain(
-                shared
-                    .types
-                    .iter()
-                    .filter(|t| !electrical(&sheet) || cadaddy_mepfix::sheet_facts::is_type_tag(t) || own_trade.is_some_and(|o| o.contains(*t))),
-            )
+            .chain(shared.types.iter().filter(|t| !electrical(&sheet) || !keyed_only(t) || own_trade.is_some_and(|o| o.contains(*t))))
             .cloned()
             .collect();
         let plumbing = trade_of(&sheet) == "P";
@@ -4672,7 +4672,7 @@ fn device_census(
         let kind = if fire_alarm_sheet { "fire alarm device".to_string() } else { String::new() };
         // A luminaire by its submittal (on an electrical plan): it hangs at the ceiling.
         let kind_of_tag = |t: &str| {
-            let listed = |types: &[String]| types.iter().any(|l| l.eq_ignore_ascii_case(t));
+            let listed = |types: &[String]| types.iter().any(|l| cadaddy_walk3d::marks::bare_mark(l).eq_ignore_ascii_case(t));
             match (kind.is_empty() && electrical(&sheet), listed(&job.luminaire_types), listed(&job.wall_luminaire_types)) {
                 (true, true, _) => "luminaire".to_string(),
                 (true, _, true) => "wall luminaire".to_string(),
@@ -5199,9 +5199,9 @@ fn device_census(
             // schedule on a sheet not loaded may list it (the devices stage reads those then).
             for t in sheet_texts
                 .iter()
-                .filter(|t| !legend.covers(t.at) && !off_views(&sheet, t.at) && type_mark_shaped(&t.value) && !luminaire(t.value.trim()))
+                .filter(|t| !legend.covers(t.at) && !off_views(&sheet, t.at) && type_mark_shaped(&t.value) && !luminaire(&t.value))
             {
-                let v = t.value.trim().to_ascii_uppercase();
+                let v = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
                 // A mark lettered like a circuit (`LA-1`, `EX-1`, `OC-32`) is still a mark when a
                 // circuit label sits just under it (`LA-1` over `P1-6`): the schedule then decides.
                 if sheet_numbers.contains(&v) || (circuit_text(&v, &sheet_numbers) && !over_circuit_label(t, sheet_texts, &sheet_numbers)) {
@@ -5215,7 +5215,7 @@ fn device_census(
             // once, for marks printed with no circuit label under them.
             let outlines_g: std::cell::OnceCell<Vec<FixtureOutline>> = std::cell::OnceCell::new();
             let outlines = || outlines_g.get_or_init(|| fixture_outlines(objects.get(g).into_iter().flatten().map(|e| &e.kind)));
-            for t in sheet_texts.iter().filter(|t| luminaire(t.value.trim()) && !legend.covers(t.at) && !off_views(&sheet, t.at)) {
+            for t in sheet_texts.iter().filter(|t| luminaire(&t.value) && !legend.covers(t.at) && !off_views(&sheet, t.at)) {
                 let reach = LONE_MARK_REACH_H * t.height;
                 // A read symbol's own tag: its device is made already, on the symbol, wherever the
                 // tag's leader took it (Q6718).
@@ -5272,7 +5272,7 @@ fn device_census(
                     if c.placed.iter().filter(|dv| dv.sheet == sheet).any(read) || lone.iter().any(read) {
                         continue;
                     }
-                    let tag = t.value.trim().to_ascii_uppercase();
+                    let tag = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
                     let (lum, source) = luminaire_of(&tag);
                     // A switch leg lettered under the mark (`(a)` under `(DX-2)`): its leg.
                     let leg = sheet_texts
@@ -5309,7 +5309,7 @@ fn device_census(
                 if c.placed.iter().filter(|dv| dv.sheet == sheet).any(read) || lone.iter().any(read) {
                     continue;
                 }
-                let tag = t.value.trim().to_ascii_uppercase();
+                let tag = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
                 // The whole label: its circuit numbers and the switch leg printed after them.
                 let circuit = label_circuit(&label.value);
                 let (lum, source) = luminaire_of(&tag);
@@ -7240,10 +7240,9 @@ fn bare_mark_outline(
 }
 
 /// Lettering shaped like a device type mark: one to eight capitals, digits and dashes (`D`,
-/// `G4E`, `LA-1`), maybe in parentheses (`(DX-2)`), with a letter.
+/// `G4E`, `LA-1`), maybe in quotes or brackets (`(DX-2)`, `"L2"`, Q6745), with a letter.
 fn type_mark_shaped(v: &str) -> bool {
-    let v = v.trim();
-    let inner = v.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(v);
+    let inner = cadaddy_walk3d::marks::bare_mark(v);
     let n = inner.chars().count();
     (1..=8).contains(&n)
         && inner.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-' || c == '.')
@@ -7388,12 +7387,14 @@ fn junction_luminaire(
                 })
                 .min_by(|a, b| a.at.dist(t.at).total_cmp(&b.at.dist(t.at)))
                 .map(|o| label_circuit(&o.value));
-            Some((v.to_ascii_uppercase(), label))
+            Some((cadaddy_walk3d::marks::bare_mark(v).to_ascii_uppercase(), label))
         } else {
             // One text holding the mark and its label.
             let mut words = v.split(|c: char| c.is_whitespace() || c == '/').filter(|w| !w.is_empty());
             match (words.next(), words.collect::<Vec<_>>().join(" ")) {
-                (Some(m), rest) if luminaire(m) && circuit_text(&rest, sheet_numbers) => Some((m.to_ascii_uppercase(), Some(label_circuit(&rest)))),
+                (Some(m), rest) if luminaire(m) && circuit_text(&rest, sheet_numbers) => {
+                    Some((cadaddy_walk3d::marks::bare_mark(m).to_ascii_uppercase(), Some(label_circuit(&rest))))
+                }
                 _ => None,
             }
         };
@@ -7631,6 +7632,34 @@ fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         }
         Err(e) => {
             reader_errors.push(format!("schedules.read: {e}"));
+        }
+    }
+    // The window types on the sheets the drawing doesn't hold (Q6711): a window schedule sheet,
+    // a graphical schedule or storefront elevations are no plans, so the job never loaded them
+    // and every window took the default 5'-0" height. Each is read again off its file; its window
+    // rows go after the plans' own (a mark a plan sheet's schedule types keeps that row).
+    let typed = window_types_off_sheets(job);
+    if !typed.is_empty() {
+        let rows: usize = typed.iter().map(|t| t.get("rows").and_then(Value::as_array).map_or(0, Vec::len)).sum();
+        let list: Vec<String> = typed
+            .iter()
+            .map(|t| {
+                format!(
+                    "{} ({}, {} rows)",
+                    t.get("title").and_then(Value::as_str).unwrap_or(""),
+                    t.get("from").and_then(Value::as_str).unwrap_or(""),
+                    t.get("rows").and_then(Value::as_array).map_or(0, Vec::len)
+                )
+            })
+            .collect();
+        progress_line(&format!("  window types read off sheets the drawing doesn't hold: {rows} rows: {}", list.join("; ")));
+        if !results.get("schedules").is_some_and(Value::is_object) {
+            results["schedules"] = json!({"schedules": [], "tags": []});
+        }
+        if let Some(a) = results.get_mut("schedules").and_then(|v| v.get_mut("schedules")).and_then(Value::as_array_mut) {
+            a.extend(typed);
+        } else {
+            results["schedules"]["schedules"] = Value::Array(typed);
         }
     }
 
@@ -8960,6 +8989,16 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                     below = level.region.filter(|r| r.iter().all(|v| v.is_finite() && v.abs() <= 1.0e8)).or(below);
                 }
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+            }
+            // A building of storeys and no roof level (a one-storey set whose roof plan shares
+            // the floor plan's sheet, so no plan is the roof's) gets one, at the roof the levels
+            // stage read: never no roof at all (Q6772).
+            if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
+                let read = job.stage(StageName::Levels).and_then(|st| st.result.as_ref()).and_then(super::exterior::roof_reading);
+                if let Some(note) = super::exterior::ensure_roof_level(&mut sp, read) {
+                    progress_line(&format!("  {note}"));
+                    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+                }
             }
             // Where each sheet of the set sits, so what lies on the other disciplines' sheets
             // is theirs (not "outside every level's region").
@@ -11120,6 +11159,11 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             progress_line(&format!("  rooms traced from other trades' tags: {n}"));
         }
     }
+    // The room finishes the set prints into the spec rooms (Q6773): the build gives each room its
+    // floor finish and leaves a room open to the structure without a ceiling.
+    if let Err(e) = finish_schedule_step(s, job) {
+        progress_line(&format!("  room finishes not read: {e}"));
+    }
     // The circulation goes in the spec before the rooms are traced: they are traced in what it
     // leaves.
     if !circulation.is_empty()
@@ -11504,6 +11548,11 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             "  rooms read but missed by the build's trace: {from_trace} built from the rooms stage's trace, {} not built",
             not_built.len()
         ));
+    }
+    // Every room element, however the build made or renamed it, with its scheduled finishes.
+    let stamped = stamp_room_finishes(s)?;
+    if stamped > 0 {
+        progress_line(&format!("  room finishes onto rooms built or renamed after the model: {stamped}"));
     }
     if from_trace > 0 {
         result["rooms_built_from_trace"] = json!(from_trace);
@@ -15566,7 +15615,13 @@ fn scheduled_luminaire_marks(pages: &[(String, cadaddy_doc::Drawing)], job: &Gui
         .filter(|(m, _)| !m.is_empty())
         .map(|(m, source)| (m.clone(), ScheduledMark { kind: kind_of(&m), source }))
         .collect();
-    for m in job.luminaire_types.iter().chain(&job.wall_luminaire_types).map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty()) {
+    for m in job
+        .luminaire_types
+        .iter()
+        .chain(&job.wall_luminaire_types)
+        .map(|m| cadaddy_walk3d::marks::bare_mark(m).to_ascii_uppercase())
+        .filter(|m| !m.is_empty())
+    {
         let source = format!("lighting submittal: {m}");
         out.entry(m.clone()).or_insert(ScheduledMark { kind: kind_of(&m), source });
     }
@@ -15584,7 +15639,7 @@ fn tagged_mark_of<'a>(
         let e = d.entity(cadaddy_doc::Handle(*h))?;
         let cadaddy_doc::EntityKind::Insert(ins) = &e.kind else { return None };
         ins.attribs.iter().filter(|a| a.tag.eq_ignore_ascii_case("TAG")).find_map(|a| {
-            let mark = a.text.value.trim().to_ascii_uppercase();
+            let mark = cadaddy_walk3d::marks::bare_mark(&a.text.value).to_ascii_uppercase();
             scheduled.get(&mark).map(|m| (mark, m))
         })
     })
@@ -15659,7 +15714,8 @@ fn library_copy_marks<'a>(
         .chain(&tags)
         .take(MAX_SHEET_TEXTS)
         .filter_map(|t| {
-            let mark = t.value.trim().to_ascii_uppercase();
+            // (A mark printed in quotes or brackets is the mark inside them, Q6745.)
+            let mark = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
             scheduled.contains_key(&mark).then(|| (mark, text_box(t), t.height))
         })
         .collect();
@@ -24733,6 +24789,78 @@ pub(crate) fn fixture_and_pole_schedules(
     (types, no_subs, poles)
 }
 
+/// Sheets read again for the set's window types, at most.
+const MAX_WINDOW_TYPE_SHEETS: usize = 6;
+
+/// The window types printed on the set's sheets the job's drawing doesn't hold (Q6711): its
+/// sheets titled for windows, storefront or glazing (`openings.type_sheet_words`: a window
+/// schedule, a graphical schedule, storefront elevations) first, then its other architectural
+/// schedule sheets, each read again off its file: the window rows of its tables
+/// ([`super::schedules::sheet_schedules`]), then the types it draws as elevations
+/// ([`super::windowtypes::elevation_types`]) whose marks no table gave. Each sheet's rows as a
+/// `schedules.read` schedule (`kind`, `title`, `from`, `rows`).
+fn window_types_off_sheets(job: &GuidedJob) -> Vec<Value> {
+    let loaded: BTreeSet<String> = job_sheet_refs(job).iter().map(|r| r.number.split('/').next().unwrap_or("").trim().to_ascii_uppercase()).collect();
+    let rank = |number: &str, discipline: &str, kind: &str, title: &str| window_type_sheet_rank(&loaded, number, discipline, kind, title);
+    let pages = sheet_pages_ranked(job, &rank, false, MAX_WINDOW_TYPE_SHEETS, &BTreeSet::new());
+    let title_of = |number: &str| -> String {
+        job.sheets
+            .as_ref()
+            .and_then(|v| v.get("sheets"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.iter().find(|c| c.get("number").and_then(Value::as_str).is_some_and(|n| n.trim() == number.trim())))
+            .and_then(|c| c.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let titled: Vec<(String, String, &cadaddy_doc::Drawing)> = pages.iter().map(|(n, d)| (n.clone(), title_of(n), d)).collect();
+    window_types_on(&titled)
+}
+
+/// Whether a sheet of the set may print its window types, and how soon to read it (lower
+/// first): one the job's drawing doesn't hold (`loaded`) and that is no plan, titled for windows,
+/// storefront or glazing (`openings.type_sheet_words`) first, else an architectural schedule
+/// sheet (`discipline`, `kind` lower case, as the classify stage files them).
+fn window_type_sheet_rank(loaded: &BTreeSet<String>, number: &str, discipline: &str, kind: &str, title: &str) -> Option<u8> {
+    if loaded.contains(&number.trim().to_ascii_uppercase()) || kind.contains("plan") {
+        return None;
+    }
+    let u = title.to_ascii_uppercase();
+    if cadaddy_mepfix::wordrules::words("openings.type_sheet_words").iter().any(|w| u.contains(&w.to_ascii_uppercase())) {
+        Some(0)
+    } else if kind == "schedule" && discipline.eq_ignore_ascii_case("a") {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// The window types on sheets read again off their files (`pages`: number, title, drawing), as
+/// `schedules.read` schedules: each sheet's window tables, then the types it draws as
+/// elevations whose marks no table (of this or an earlier sheet) gave.
+fn window_types_on(pages: &[(String, String, &cadaddy_doc::Drawing)]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut marks: BTreeSet<String> = BTreeSet::new();
+    for (number, title, d) in pages {
+        for (kind, table_title, from, rows) in super::schedules::sheet_schedules(d) {
+            if kind != cadaddy_walk3d::FamilyKind::Window {
+                continue;
+            }
+            let rows: Vec<cadaddy_walk3d::ScheduleRow> = rows.into_iter().filter(|r| marks.insert(r.mark.trim().to_ascii_uppercase())).collect();
+            if !rows.is_empty() {
+                out.push(json!({"kind": "window", "title": format!("{number}: {table_title}"), "from": from, "rows": rows}));
+            }
+        }
+        let drawn: Vec<cadaddy_walk3d::ScheduleRow> =
+            super::windowtypes::elevation_types(d, title).into_iter().filter(|r| marks.insert(r.mark.trim().to_ascii_uppercase())).collect();
+        if !drawn.is_empty() {
+            out.push(json!({"kind": "window", "title": format!("{number}: window types drawn as elevations"), "from": "elevations", "rows": drawn}));
+        }
+    }
+    out
+}
+
 /// Luminaire schedules read from one sheet, at most.
 const MAX_LUMINAIRE_SCHEDULES: usize = 8;
 
@@ -24994,6 +25122,117 @@ fn fixture_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::Result<bool
     Ok(no_subs)
 }
 
+/// The room finishes the set prints into the spec rooms before the model is built (Q6773): the
+/// room finish schedule's row of each room (floor, base, wall, ceiling, ceiling height), the
+/// finish and material legends' products for its marks, and where a set has no schedule by room,
+/// the marks its finish floor plan prints under each room's tag
+/// ([`super::finishsched`]). The sheets read: the architectural (and interiors) sheets the
+/// drawing holds with a finish table on them, and those it doesn't hold that are schedule sheets
+/// or name finishes in their titles, read again off their files.
+fn finish_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::Result<()> {
+    use super::finishsched as fs;
+    let t = web_time::Instant::now();
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    if sp.rooms.is_empty() {
+        return Ok(());
+    }
+    let pages = finish_pages(s.doc()?, job);
+    let mut read = fs::Finishes::default();
+    let mut texts_of: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> = Vec::new();
+    for (number, d) in &pages {
+        let texts = cadaddy_mepfix::sheet_facts::texts_with_tags(d);
+        let one = fs::read_sheet(&texts, &super::gridtable::segments(d), number);
+        read.rows.extend(one.rows);
+        for c in one.codes {
+            if !read.codes.iter().any(|o| o.code.eq_ignore_ascii_case(&c.code)) {
+                read.codes.push(c);
+            }
+        }
+        texts_of.push((number.clone(), texts));
+    }
+    // The finish plan's marks under the rooms' tags, for a set that keys its finishes so.
+    let codes = fs::code_set(&read);
+    if !codes.is_empty() {
+        let numbers: BTreeSet<String> =
+            sp.rooms.iter().filter_map(|r| r.number.as_deref()).map(|n| n.trim().to_ascii_uppercase()).filter(|n| !n.is_empty()).collect();
+        for (number, texts) in &texts_of {
+            read.tags.extend(fs::tag_marks(texts, &numbers, &codes, number));
+        }
+    }
+    let (rows, legend, tags) = (read.rows.len(), read.codes.len(), read.tags.len());
+    if rows == 0 && tags == 0 {
+        progress_line(&format!(
+            "  room finishes: no room finish schedule or finish plan tags read ({legend} legend marks; {} sheets looked at: {})",
+            pages.len(),
+            pages.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+        return Ok(());
+    }
+    let applied = fs::apply(&mut sp, read);
+    progress_line(&format!(
+        "  room finishes: {rows} schedule rows, {legend} legend marks, {tags} finish plan room tags read from {} sheets: {} rooms by their rows, {} by their tags, {} open to the structure{} ({:.1} s)",
+        pages.len(),
+        applied.by_row,
+        applied.by_tag,
+        applied.open_ceilings,
+        if applied.unmatched.is_empty() { String::new() } else { format!("; rows no room has: {}", applied.unmatched.join(", ")) },
+        t.elapsed().as_secs_f64()
+    ));
+    if applied.by_row + applied.by_tag > 0 {
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    }
+    Ok(())
+}
+
+/// The sheets [`finish_schedule_step`] reads: the drawing's architectural and interiors sheets
+/// with a finish table's title on them, cut from it, and the set's architectural and interiors
+/// sheets it doesn't hold that are schedule sheets or name finishes or materials in their
+/// titles, read again.
+fn finish_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadaddy_doc::Drawing)> {
+    let ours = |discipline: &str| discipline.eq_ignore_ascii_case("A") || discipline.eq_ignore_ascii_case("I");
+    let titles: Vec<(u64, cadaddy_geom::Vec2)> = d
+        .model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            cadaddy_doc::EntityKind::Text(t) if t.rotation.abs() < 0.05 && super::finishsched::is_table_title(&t.value) => {
+                Some((e.handle.0, t.insert.xy()))
+            }
+            cadaddy_doc::EntityKind::MText(t) if t.rotation.abs() < 0.05 && super::finishsched::is_table_title(&t.contents) => {
+                Some((e.handle.0, t.insert.xy()))
+            }
+            _ => None,
+        })
+        .take(MAX_LEGEND_SHEETS * 8)
+        .collect();
+    let refs = job_sheet_refs(job);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut pages = Vec::new();
+    if !titles.is_empty() {
+        for r in refs.iter().filter(|r| ours(&r.discipline)).cloned() {
+            let number = r.number.split('/').next().unwrap_or("").to_string();
+            let [x0, y0, x1, y1] = r.rect;
+            let here = titles.iter().any(|(h, at)| match r.span {
+                Some((lo, hi)) => *h >= lo && *h < hi,
+                None => at.x >= x0 && at.x <= x1 && at.y >= y0 && at.y <= y1,
+            });
+            if here && seen.insert(number.clone()) {
+                pages.push((number, super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r })));
+            }
+        }
+    }
+    let loaded: BTreeSet<String> = refs.iter().map(|r| r.number.split('/').next().unwrap_or("").trim().to_ascii_uppercase()).collect();
+    let finish_sheet = |number: &str, discipline: &str, kind: &str, title: &str| {
+        let u = title.to_ascii_uppercase();
+        !loaded.contains(&number.trim().to_ascii_uppercase())
+            && !seen.contains(number)
+            && ours(discipline)
+            && (u.contains("FINISH") || u.contains("MATERIAL") || kind == "schedule")
+    };
+    let more = pages_where(job, &finish_sheet);
+    pages.extend(more.into_iter().filter(|(n, _)| seen.insert(n.clone())));
+    pages
+}
+
 /// Enlarged-plan differences kept for the lighting step, at most.
 const MAX_PLAN_DIFFS: usize = 5_000;
 
@@ -25050,11 +25289,10 @@ fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(String, cadaddy
     let mut submitted: BTreeMap<String, (String, String, String)> = BTreeMap::new();
     let mut submitted_qty: BTreeMap<String, (u32, String)> = BTreeMap::new();
     for (mark, p) in result["submittal_products"].as_object().into_iter().flatten() {
-        let m = mark.trim().to_ascii_uppercase();
+        let m = cadaddy_walk3d::marks::bare_mark(mark).to_ascii_uppercase();
         // A type is a short tag (`A`, `Q2`, `QX`); a word the reader took for one (a column's
-        // heading, `QTY`) isn't.
-        let word = (m.len() >= 4 && m.chars().all(|c| c.is_ascii_alphabetic()))
-            || cadaddy_mepfix::wordrules::words("tags.not_type_tags").contains(&m.as_str());
+        // heading, `QTY`) isn't (Q6745: the schedules' one rule).
+        let word = cadaddy_mepfix::sheet_facts::no_schedule_mark(&m);
         if m.is_empty() || m.len() > 6 || m.contains(' ') || word {
             continue;
         }
@@ -35206,6 +35444,11 @@ const MAX_FIXTURES: usize = 20_000;
 /// bubbles, at most: each check looks at the whole drawing once.
 const MAX_NUMBERED_BUBBLE_CHECKS: usize = 400;
 
+/// Numbers past a numbered schedule's last mark a shape must hold to be taken for its sheet's
+/// note markers' shape (Q6755).
+const NOTE_SHAPE_VOTES: usize = 2;
+/// Bare numbers of one sheet looked at as views' callouts, at most (a guard on hostile files).
+const MAX_TAGS_PER_SHEET: usize = 4_000;
 /// Rooms listed by name in a report where nothing furnishes them, at most.
 const MAX_ALONE_LISTED: usize = 20;
 
@@ -35283,7 +35526,8 @@ fn plumbing_fixtures_in(
         };
         let Some((sheet, _, _)) = spans.iter().find(|(_, lo, hi)| (*lo..*hi).contains(&e.handle.0)) else { continue };
         for t in lettered {
-            let value = t.value.trim();
+            // A tag lettered in quotes or brackets is the mark inside them (Q6745).
+            let value = cadaddy_walk3d::marks::bare_mark(&t.value);
             // The sheet's own number lettered on it (its title block's, a reference to it) is no
             // fixture; a tag symbol's of that mark is one (a sheet whose number is also a fixture
             // mark tags its floors' own fixtures with it: never left to another floor's).
@@ -35330,10 +35574,35 @@ fn plumbing_fixtures_in(
     // A tag in a view that isn't a plan is that view's (a riser diagram tags the plan's fixtures
     // again); a point in a plan view's region stays the plan's.
     let mut sheet_views: BTreeMap<[u64; 4], TitledViews> = BTreeMap::new();
+    // A diagram titled with no scale line under its title (a riser or isometric diagram drawn to
+    // no scale, beside the plan on its sheet: Q6755) is no plan either.
+    let tagged_sheets: BTreeSet<String> = found.iter().map(|f| sheet_key(&f.3)).collect();
+    let mut diagrams: BTreeMap<String, Vec<[f64; 4]>> = BTreeMap::new();
+    // Each sheet once: a sheet read in its plan's view keeps its whole rectangle (`view` is the
+    // plan's), and a sheet of several views is listed once per view.
+    let mut looked: BTreeSet<String> = BTreeSet::new();
+    for r in job_sheet_refs(job)
+        .iter()
+        .filter(|r| tagged_sheets.contains(&sheet_key(&r.number)) && looked.insert(sheet_key(&r.number)))
+        .take(MAX_LEGEND_SHEETS)
+    {
+        // The whole sheet (a sheet read in its plan's view is cut to it otherwise).
+        let sub = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
+        let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+        let found_here: Vec<[f64; 4]> = cadaddy_mepfix::sheet_facts::diagram_titles(&sub, &texts)
+            .into_iter()
+            .filter_map(|v| v.region)
+            .filter(|g| g.iter().all(|x| x.is_finite()))
+            .collect();
+        if !found_here.is_empty() {
+            diagrams.entry(sheet_key(&r.number)).or_default().extend(found_here);
+        }
+    }
     found.retain(|(tag, at, _, sheet, handle)| {
         let Some(rect) = rects.get(&sheet_key(sheet)).and_then(|rs| rs.iter().find(|r| inside(r, at))) else { return true };
         let (plans, others) = sheet_views.entry(rect.map(f64::to_bits)).or_insert_with(|| own_views_titled(views, d, rect));
-        if plans.iter().any(|(r, _)| inside(r, at)) || !others.iter().any(|r| inside(r, at)) {
+        let in_diagram = diagrams.get(&sheet_key(sheet)).is_some_and(|gs| gs.iter().any(|g| inside(g, at)));
+        if plans.iter().any(|(r, _)| inside(r, at)) || !(in_diagram || others.iter().any(|r| inside(r, at))) {
             return true;
         }
         left.push((
@@ -35380,6 +35649,106 @@ fn plumbing_fixtures_in(
             }
             !note
         });
+    }
+    // A bare number drawn in the shape its sheet draws its notes' markers in is a note's, not a
+    // fixture's mark (Q6755: fixture marks in boxes, plan notes in hexagons, both numbered from
+    // 1). The notes' shape is the one holding numbers past the schedule's last mark (no fixture
+    // has them): at least [`NOTE_SHAPE_VOTES`] of them, of a note's one or two digits and about
+    // as tall as the sheet's fixture marks; a sheet where both shapes hold such numbers is left
+    // as it is.
+    let last_mark = schedule
+        .rows
+        .iter()
+        .filter(|r| cadaddy_mepfix::fixture_schedule::is_numbered_tag(&r.tag))
+        .filter_map(|r| r.tag.trim().parse::<u32>().ok())
+        .max();
+    if let Some(last) = last_mark {
+        let marks_on: BTreeMap<String, Vec<f64>> =
+            found.iter().filter(|f| cadaddy_mepfix::fixture_schedule::is_numbered_tag(&f.0)).fold(BTreeMap::new(), |mut m, f| {
+                m.entry(sheet_key(&f.3)).or_insert_with(Vec::new).push(f.2);
+                m
+            });
+        let middle_of = |at: &[f64; 2], h: f64, v: &str| cadaddy_geom::Vec2::new(at[0] + 0.3 * h * v.trim().len() as f64, at[1] + 0.5 * h);
+        let mut shapes: BTreeMap<String, (super::keynotes::Enclosure, Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)>)> = BTreeMap::new();
+        let mut callouts: BTreeMap<String, Vec<[f64; 2]>> = BTreeMap::new();
+        let mut looked: BTreeSet<String> = BTreeSet::new();
+        for r in job_sheet_refs(job)
+            .iter()
+            .filter(|r| marks_on.contains_key(&sheet_key(&r.number)) && looked.insert(sheet_key(&r.number)))
+            .take(MAX_LEGEND_SHEETS)
+        {
+            let Some(hs) = marks_on.get(&sheet_key(&r.number)) else { continue };
+            let mut hs = hs.clone();
+            hs.sort_by(f64::total_cmp);
+            let usual = hs.get(hs.len() / 2).copied().unwrap_or(0.0);
+            if !(usual.is_finite() && usual > 0.0) {
+                continue;
+            }
+            let sub = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
+            let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+            let segs = super::keynotes::sheet_segments(&sub, r.rect);
+            // A view's or detail's callout: its number with a sheet's number right under it (`3`
+            // over `P2` in the bubble beside a detail's title).
+            let called: Vec<[f64; 2]> = texts
+                .iter()
+                .filter(|t| t.rotation.abs() < 0.05 && cadaddy_mepfix::fixture_schedule::is_numbered_tag(&t.value))
+                .filter(|t| {
+                    texts.iter().any(|o| {
+                        o.at.y < t.at.y
+                            && t.at.y - o.at.y < 3.0 * t.height
+                            && (o.at.x - t.at.x).abs() < 2.0 * t.height
+                            && cadaddy_mepfix::sheet_facts::is_sheet_number(&o.value)
+                    })
+                })
+                .map(|t| [t.at.x, t.at.y])
+                .take(MAX_TAGS_PER_SHEET)
+                .collect();
+            if !called.is_empty() {
+                callouts.insert(sheet_key(&r.number), called);
+            }
+            let mut votes: BTreeMap<super::keynotes::Enclosure, usize> = BTreeMap::new();
+            for t in texts.iter().filter(|t| t.rotation.abs() < 0.05 && (0.75 * usual..=1.33 * usual).contains(&t.height)) {
+                let v = t.value.trim();
+                if !(1..=2).contains(&v.len()) || !v.chars().all(|c| c.is_ascii_digit()) || v.parse::<u32>().is_ok_and(|n| n <= last) {
+                    continue;
+                }
+                if let Some(shape) = super::keynotes::enclosure(middle_of(&[t.at.x, t.at.y], t.height, v), t.height, &segs) {
+                    *votes.entry(shape).or_default() += 1;
+                }
+            }
+            let won: Vec<super::keynotes::Enclosure> = votes.iter().filter(|(_, n)| **n >= NOTE_SHAPE_VOTES).map(|(s, _)| *s).collect();
+            if let [one] = won.as_slice() {
+                shapes.insert(sheet_key(&r.number), (*one, segs));
+            }
+        }
+        if !callouts.is_empty() {
+            found.retain(|(tag, at, h, sheet, handle)| {
+                let called = cadaddy_mepfix::fixture_schedule::is_numbered_tag(tag)
+                    && callouts
+                        .get(&sheet_key(sheet))
+                        .is_some_and(|cs| cs.iter().any(|c| (c[0] - at[0]).abs() <= 0.5 * h && (c[1] - at[1]).abs() <= 0.5 * h));
+                if called {
+                    left.push((handle.hex(), format!("the {tag} on {sheet} has a sheet's number under it: a view's callout, not a fixture's mark")));
+                }
+                !called
+            });
+        }
+        if !shapes.is_empty() {
+            found.retain(|(tag, at, h, sheet, handle)| {
+                let Some((shape, segs)) = shapes.get(&sheet_key(sheet)) else { return true };
+                if !cadaddy_mepfix::fixture_schedule::is_numbered_tag(tag) || super::keynotes::enclosure(middle_of(at, *h, tag), *h, segs) != Some(*shape) {
+                    return true;
+                }
+                left.push((
+                    handle.hex(),
+                    format!(
+                        "the {tag} on {sheet} is drawn in a {}, the shape {sheet} draws its notes' markers in (numbers past the schedule's last mark {last} are drawn so): a note's marker, not a fixture's mark",
+                        shape.name()
+                    ),
+                ));
+                false
+            });
+        }
     }
     // One tag with a leader to each of several fixtures (two washer boxes drawn, one tag between
     // them) names every one (Q6761).
@@ -36265,6 +36634,48 @@ fn number_stacked_rooms(s: &mut Session) -> Result<usize> {
     }
     Ok(numbers.len())
 }
+
+/// The room finish schedule's finishes onto the room elements the build made or renamed after
+/// the model was built (from the rooms stage's trace, by another trade's tag, numbered from the
+/// room over them) that don't have them (Q6773): each room's spec room, else the schedule's row
+/// of its number or name. How many rooms took some.
+fn stamp_room_finishes(s: &mut Session) -> Result<usize> {
+    let Ok((sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(0) };
+    if !sp.rooms.iter().chain(&sp.room_finishes).any(|r| r.finishes_source.is_some()) {
+        return Ok(0);
+    }
+    let mut edits: Vec<(cadaddy_doc::Handle, Vec<String>)> = Vec::new();
+    for e in s.doc()?.model.iter().filter(|e| super::wallgen::made_as(e).as_deref() == Some("room")).take(MAX_ROOM_ELEMENTS) {
+        let level = super::bspec::made_level(e).unwrap_or_default();
+        let name = super::bspec::room_value(e, "name").unwrap_or_default();
+        let number = super::bspec::room_value(e, "number").unwrap_or_default();
+        let Some(r) = super::finishsched::spec_room(&sp, &level, &name, &number) else { continue };
+        let props = cadaddy_doc::props::read(&e.common.xdata);
+        let has = |k: &str| {
+            e.common.xdata.iter().any(|t| t.value.starts_with(k)) || (k == "finish:" && props.get("floor_finish").is_some_and(|p| p.has_value()))
+        };
+        let tags = super::finishsched::element_tags(r, &has);
+        if !tags.is_empty() {
+            edits.push((e.handle, tags));
+        }
+    }
+    for (h, tags) in &edits {
+        s.doc_mut()?.modify_entity(*h, |e| {
+            // At the end of the build's tags (another application's, its properties', follow them).
+            let mut x = e.common.xdata.to_vec();
+            let app = x.iter().position(|t| t.code == 1001 && t.value.trim().eq_ignore_ascii_case(super::wallgen::APP)).unwrap_or(0);
+            let end = x.iter().skip(app + 1).position(|t| t.code == 1001).map_or(x.len(), |i| app + 1 + i);
+            for (i, v) in tags.iter().enumerate() {
+                x.insert(end + i, cadaddy_doc::RawTag { code: 1000, value: v.clone() });
+            }
+            e.common.xdata = x.into();
+        })?;
+    }
+    Ok(edits.len())
+}
+
+/// Room elements looked at by [`stamp_room_finishes`], at most.
+const MAX_ROOM_ELEMENTS: usize = 200_000;
 
 /// The numbers [`number_stacked_rooms`] gives: an unnumbered room of a level takes the number of a
 /// room stacked on it on another level (the same name, or that room known by its number alone; its
@@ -45762,7 +46173,8 @@ mod tests {
     /// A scheduled type mark printed with no circuit label under it (Q6639): a luminaire at the
     /// fixture outline it labels (the troffer rectangle under `G4`, the downlight circle by
     /// `(DX-3)`, not the keynote hexagon with its `1`), its switch leg from the `(a)` under it. The
-    /// same mark with no outline or leader by it (the schedule's copy, a note) is no fixture.
+    /// same mark with no outline or leader by it (the schedule's copy, a note) is no fixture. The
+    /// mark is kept without its parentheses, a job's types listing it with them or not (Q6745).
     #[test]
     fn a_bare_fixture_mark_is_a_luminaire_at_its_outline() {
         let mut s = crate::Session::new();
@@ -45824,7 +46236,7 @@ mod tests {
             .map(|d| (d.tag.clone(), d.leg.clone(), [d.at[0].round() as i64, d.at[1].round() as i64]))
             .collect();
         got.sort();
-        let want: Vec<(String, String, [i64; 2])> = [("(DX-3)", "a", [310, 510]), ("D", "", [695, 507]), ("G4", "", [120, 499])]
+        let want: Vec<(String, String, [i64; 2])> = [("D", "", [695, 507]), ("DX-3", "a", [310, 510]), ("G4", "", [120, 499])]
             .iter()
             .map(|(t, l, p)| (t.to_string(), l.to_string(), *p))
             .collect();
@@ -45953,7 +46365,7 @@ mod tests {
 
     #[test]
     fn type_mark_shapes_and_leg_letters() {
-        for v in ["D", "G4E", "LA-1", "(DX-2)", "OC-32"] {
+        for v in ["D", "G4E", "LA-1", "(DX-2)", "OC-32", "\"L2\"", "\u{201C}RF14\u{201D}"] {
             assert!(type_mark_shaped(v), "{v}");
         }
         for v in ["P1-6 x", "la-1", "-A", "123", "(a)", "ABCDEFGHI", ""] {
@@ -48078,6 +48490,54 @@ mod tests {
         let got: Vec<(&str, f64)> = typical_mounting_heights(&[("E-1".into(), d)]).iter().map(|t| (t.kind, t.inches)).collect();
         // The next note's thermostat and what follows it are not this note's.
         assert_eq!(got, vec![("panel", 75.75), ("switch", 45.75), ("receptacle", 18.0)]);
+    }
+
+    /// Q6711: a window schedule sheet the job's drawing doesn't hold (it is no plan) is read
+    /// again, before the set's other architectural schedule sheets, and its window table's rows
+    /// come back as a schedule the build types the windows from; a plan, a loaded sheet or
+    /// another trade's schedule sheet is not read for window types.
+    #[test]
+    fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
+        let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
+        assert_eq!(window_type_sheet_rank(&loaded, "QA-601", "a", "schedule", "WINDOW SCHEDULE"), Some(0));
+        assert_eq!(window_type_sheet_rank(&loaded, "QA-602", "a", "elevation", "STOREFRONT ELEVATIONS"), Some(0));
+        assert_eq!(window_type_sheet_rank(&loaded, "QA-603", "a", "schedule", "SCHEDULES"), Some(1));
+        assert_eq!(window_type_sheet_rank(&loaded, "QA-101", "a", "schedule", "WINDOW SCHEDULE"), None);
+        assert_eq!(window_type_sheet_rank(&loaded, "QA-102", "a", "plan", "WINDOW PLAN"), None);
+        assert_eq!(window_type_sheet_rank(&loaded, "QM-601", "m", "schedule", "SCHEDULES"), None);
+        let mut d = cadaddy_doc::Drawing::default();
+        let mut put = |v: &str, x: f64, y: f64| {
+            let t = cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(x, y, 0.0),
+                align_pt: None,
+                height: 0.1,
+                value: v.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(t)).ok();
+        };
+        put("WINDOW SCHEDULE", 21.5, 19.0);
+        for (v, x) in [("MARK", 21.0), ("WIDTH", 22.0), ("HEIGHT", 23.0), ("SILL", 24.0)] {
+            put(v, x, 18.3);
+        }
+        for (i, row) in
+            [["W5", "4'-0\"", "5'-0\"", "3'-0\""], ["W6", "6'-0\"", "3'-0\"", "4'-0\""], ["W7", "12'-0\"", "10'-0\"", "0'-0\""]].iter().enumerate()
+        {
+            for (v, x) in row.iter().zip([21.0, 22.0, 23.0, 24.0]) {
+                put(v, x, 18.0 - 0.3 * i as f64);
+            }
+        }
+        let typed = window_types_on(&[("QA-601".into(), "WINDOW SCHEDULE".into(), &d)]);
+        assert_eq!(typed.len(), 1, "{typed:#?}");
+        let sc = super::super::schedules::read_back(&json!({"schedules": typed, "tags": []})).unwrap_or_default();
+        let got: Vec<(&str, Option<f64>, Option<f64>)> = sc.rows.iter().map(|r| (r.mark.as_str(), r.width_in, r.height_in)).collect();
+        assert_eq!(got, [("W5", Some(48.0), Some(60.0)), ("W6", Some(72.0), Some(36.0)), ("W7", Some(144.0), Some(120.0))]);
+        assert!(sc.rows.iter().all(|r| r.kind == cadaddy_walk3d::FamilyKind::Window));
     }
 
     /// A detector's subscript `R` the import hung on no symbol (a lone letter among the sheet's
@@ -52446,6 +52906,107 @@ mod tests {
         assert_eq!(left.len(), 3, "{left:?}");
         assert_eq!(left.iter().filter(|(_, why)| why.contains("no plan")).count(), 2, "{left:?}");
         assert!(left.iter().any(|(_, why)| why.contains("keynote 1")), "{left:?}");
+    }
+
+    /// Q6755: a plumbing sheet with its plan (titled over a scale line) and a riser diagram above
+    /// it titled on an underline with no scale line (drawn to no scale): the diagram's tag is no
+    /// more fixture. Bare-number marks: fixture marks in boxes, the plan notes' markers in
+    /// hexagons numbered past the schedule's last mark too, and a detail's callout (its number
+    /// over a sheet number): only the boxed mark is a fixture.
+    #[test]
+    fn untitled_scale_riser_tags_hexagon_note_markers_and_callouts_are_no_plumbing_fixtures() {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let lo = s.doc().unwrap().handseed;
+        let h = 4.6;
+        {
+            let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+            let common = || Common { layer: "PDF".into(), ..Common::default() };
+            let seg = |d: &mut cadaddy_doc::Drawing, a: [f64; 2], b: [f64; 2]| {
+                let (a, b) = (cadaddy_geom::Vec3::new(a[0], a[1], 0.0), cadaddy_geom::Vec3::new(b[0], b[1], 0.0));
+                d.add(&Space::Model, common(), EntityKind::Line(cadaddy_doc::Line { a, b })).ok();
+            };
+            for (a, b) in [([0.0, 0.0], [1000.0, 0.0]), ([1000.0, 0.0], [1000.0, 800.0]), ([1000.0, 800.0], [0.0, 800.0]), ([0.0, 800.0], [0.0, 0.0])]
+            {
+                seg(d, a, b);
+            }
+            // The plan's linework and its title over its scale line.
+            let grid = |d: &mut cadaddy_doc::Drawing, x: f64, y: f64| {
+                for k in 0..4 {
+                    let yy = y + 60.0 * f64::from(k);
+                    seg(d, [x, yy], [x + 300.0, yy]);
+                    seg(d, [x + 100.0 * f64::from(k), y], [x + 100.0 * f64::from(k), y + 180.0]);
+                }
+            };
+            grid(d, 100.0, 140.0);
+            d.add(&Space::Model, common(), EntityKind::Text(text("LEVEL 1 PLUMBING PLAN", 100.0, 110.0, 7.4))).ok();
+            d.add(&Space::Model, common(), EntityKind::Text(text("SCALE: 1/4\" = 1'-0\"", 100.0, 101.0, 4.6))).ok();
+            // The riser diagram above it, titled on its underline, no scale line.
+            grid(d, 150.0, 480.0);
+            d.add(&Space::Model, common(), EntityKind::Text(text("WASTE AND VENT RISER DIAGRAM", 100.0, 450.0, 7.4))).ok();
+            seg(d, [95.0, 448.0], [700.0, 448.0]);
+            let put = |d: &mut cadaddy_doc::Drawing, v: &str, x: f64, y: f64| {
+                d.add(&Space::Model, common(), EntityKind::Text(text(v, x, y, h))).ok();
+            };
+            // A lettered tag in the plan and the same tag in the riser diagram.
+            put(d, "ZZ-1", 125.0, 225.0);
+            put(d, "ZZ-1", 175.0, 565.0);
+            // Bare numbers in the plan: a fixture mark in a box, note markers in hexagons (one of
+            // the schedule's numbers, two past its last mark).
+            let middle = |v: &str, x: f64, y: f64| [x + 0.3 * h * v.len() as f64, y + 0.5 * h];
+            let boxed = |d: &mut cadaddy_doc::Drawing, c: [f64; 2]| {
+                let (x0, y0, x1, y1) = (c[0] - h, c[1] - h, c[0] + h, c[1] + h);
+                for (a, b) in [([x0, y0], [x1, y0]), ([x1, y0], [x1, y1]), ([x1, y1], [x0, y1]), ([x0, y1], [x0, y0])] {
+                    seg(d, a, b);
+                }
+            };
+            let hexagon = |d: &mut cadaddy_doc::Drawing, c: [f64; 2]| {
+                let p = [[-1.4, 0.0], [-0.7, 1.1], [0.7, 1.1], [1.4, 0.0], [0.7, -1.1], [-0.7, -1.1]].map(|[x, y]| [c[0] + x * h, c[1] + y * h]);
+                for k in 0..6 {
+                    seg(d, p[k], p[(k + 1) % 6]);
+                }
+            };
+            put(d, "2", 215.0, 245.0);
+            boxed(d, middle("2", 215.0, 245.0));
+            for (v, x, y) in [("2", 315.0, 245.0), ("15", 215.0, 285.0), ("17", 315.0, 285.0)] {
+                put(d, v, x, y);
+                hexagon(d, middle(v, x, y));
+            }
+            // A detail's callout beside its title: its number over the sheet's number.
+            put(d, "3", 620.0, 120.0);
+            put(d, "P-5", 618.0, 112.0);
+        }
+        let hi = s.doc().unwrap().handseed;
+        job.sheet_regions = vec![SheetRegion {
+            number: "P-5".into(),
+            level: "1".into(),
+            discipline: "P".into(),
+            kind: "plan".into(),
+            rect: [0.0, 0.0, 1000.0, 800.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        }];
+        job.sheet_spans = vec![SheetSpan { sheet: "P-5".into(), lo, hi }];
+        let row = |tag: &str, fixture: &str| cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+            tag: tag.into(),
+            fixture: fixture.into(),
+            ..Default::default()
+        };
+        let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
+            rows: vec![row("ZZ-1", "WATER CLOSET"), row("2", "MOP BASIN"), row("3", "WALL HYDRANT"), row("4", "HAND SINK")],
+            extent: [0.0; 4],
+            ..Default::default()
+        };
+        let (found, left) = plumbing_fixtures_in(s.doc().unwrap(), &job, &schedule, &SheetViews::default());
+        let mut got: Vec<(&str, [i64; 2])> = found.iter().map(|f| (f.tag.as_str(), [f.at[0].round() as i64, f.at[1].round() as i64])).collect();
+        got.sort();
+        assert_eq!(got, [("2", [215, 245]), ("ZZ-1", [125, 225])], "left out: {left:?}");
+        assert!(left.iter().any(|(_, why)| why.contains("ZZ-1") && why.contains("no plan")), "{left:?}");
+        assert!(left.iter().any(|(_, why)| why.contains("hexagon")), "{left:?}");
+        assert!(left.iter().any(|(_, why)| why.contains("callout")), "{left:?}");
     }
 
     /// Q6705: a bare number the fit leaves at its tag (no fixture of its family drawn within

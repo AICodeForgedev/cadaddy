@@ -1399,6 +1399,7 @@ mod tests {
             z: 0.0,
             handle: Handle(77),
             guest: false,
+            bare_walls: false,
         };
         let mut open = Batch::default();
         for p in batch.pieces.iter().take(joists) {

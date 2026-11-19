@@ -6,6 +6,7 @@
 //! distinct top is kept in the spec and reported by the build.
 
 use cadaddy_engine::Session;
+use cadaddy_engine::cmd::bspec::made_level;
 use cadaddy_engine::cmd::wallgen::made_as;
 use cadaddy_engine::doc::{EntityKind, Mesh};
 use serde_json::{Value, json};
@@ -106,6 +107,17 @@ fn made(s: &Session, part: &str) -> Vec<Mesh> {
         .model
         .iter()
         .filter(|e| made_as(e).as_deref() == Some(part))
+        .filter_map(|e| if let EntityKind::Mesh(m) = &e.kind { Some(m.clone()) } else { None })
+        .collect()
+}
+
+/// The meshes built as `part` on `level`.
+fn made_on(s: &Session, part: &str, level: &str) -> Vec<Mesh> {
+    s.doc()
+        .unwrap()
+        .model
+        .iter()
+        .filter(|e| made_as(e).as_deref() == Some(part) && made_level(e).as_deref() == Some(level))
         .filter_map(|e| if let EntityKind::Mesh(m) = &e.kind { Some(m.clone()) } else { None })
         .collect()
 }
@@ -277,8 +289,10 @@ fn a_stretch_is_measured_from_the_roof_levels_own_end_not_a_lower_wings() {
     };
     assert_eq!((south(7.0), south(9.5)), (vec![(0.0, 70.0)], vec![(70.0, 100.0)]), "{pieces:?}");
     // The high piece stands over the main roof's east 30' (70' to 100' from its west end) on the
-    // south face (the other faces take their neighbour's top, no elevation marks them).
-    let roof = made(&s, "roof");
+    // south face (the other faces take their neighbour's top, no elevation marks them). The
+    // wing has a low roof of its own at Level 2's floor (Q6772), not part of the main roof.
+    assert_eq!(made_on(&s, "roof", "Level 2").len(), 1, "{r}");
+    let roof = made_on(&s, "roof", "Roof");
     let x0 = roof.iter().flat_map(|m| m.vertices.iter().map(|v| v.x)).fold(f64::INFINITY, f64::min);
     let y0 = roof.iter().flat_map(|m| m.vertices.iter().map(|v| v.y)).fold(f64::INFINITY, f64::min);
     // Along the south face between its corners (the end walls' 8" boxes left out).

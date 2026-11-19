@@ -35,10 +35,15 @@ const MAX_MARK_LEN: usize = 8;
 const MAX_LETTER_MARK: usize = 3;
 /// Texts turned within this of a header's angle (radians) are on its rows.
 const SAME_ANGLE: f64 = 0.05;
+/// The smallest and largest door or window a schedule row may give, inches.
+const MIN_OPENING_IN: f64 = 12.0;
+const MAX_OPENING_IN: f64 = 600.0;
+/// How far above a schedule's header row its title may be, in text heights.
+const TITLE_REACH_LINES: f64 = 10.0;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("schedules.read", "Read Door and Window Schedules", run).params(
-        "{apply?: bool (keep the rows and tags in the building spec: WALLGEN sizes the tagged openings from them), sheets?: [{rect: [x0,y0,x1,y1], area?: [x0,y0,x1,y1], title_block?: [x0,y0,x1,y1]}] (the sheets' frames: what lies in a title block or outside a sheet's drawing area is never read; default the guided job's sheets, else the drawing's own frame)} → {schedules: [{kind, title, from: table|text, rows: [{mark, width_in?, height_in?, sill_ft?, head_ft?, type?, frame?, fire_rating?, hardware?}]}], tags: [{mark, at, handle, row}], flags: {tags_without_row: [{mark, handle}], rows_without_tag: [{kind, mark}]}}",
+        "{apply?: bool (keep the rows and tags in the building spec: WALLGEN sizes the tagged openings from them), elevations?: bool (also the window types drawn as elevations: a graphical schedule's or storefront elevations' marks with their overall width and height dimensions; default false), title?: the sheet's title (a storefront sheet's types are storefront), sheets?: [{rect: [x0,y0,x1,y1], area?: [x0,y0,x1,y1], title_block?: [x0,y0,x1,y1]}] (the sheets' frames: what lies in a title block or outside a sheet's drawing area is never read; default the guided job's sheets, else the drawing's own frame)} → {schedules: [{kind, title, from: table|text, rows: [{mark, width_in?, height_in?, sill_ft?, head_ft?, type?, frame?, fire_rating?, hardware?}]}], tags: [{mark, at, handle, row}], flags: {tags_without_row: [{mark, handle}], rows_without_tag: [{kind, mark}]}}",
     )]
 }
 
@@ -70,8 +75,14 @@ fn mark_heading(u: &str) -> bool {
 fn column(h: &str) -> Option<Col> {
     let u = h.trim().to_ascii_uppercase();
     let has = |w: &str| u.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
+    // A sill's or head's height (`SILL HEIGHT`, `HEAD HT`) is that column, not the opening's
+    // height (Q6711).
     Some(if mark_heading(&u) {
         Col::Mark
+    } else if has("SILL") {
+        Col::Sill
+    } else if has("HEAD") {
+        Col::Head
     } else if has("WIDTH") || u == "W" {
         Col::Width
     } else if has("HEIGHT") || u == "H" || has("HT") {
@@ -84,10 +95,6 @@ fn column(h: &str) -> Option<Col> {
         Col::Fire
     } else if has("HARDWARE") || has("HDW") || has("HW") {
         Col::Hardware
-    } else if has("SILL") {
-        Col::Sill
-    } else if has("HEAD") {
-        Col::Head
     } else if has("TYPE") {
         Col::Type
     } else {
@@ -138,7 +145,7 @@ fn schedule_kind(title: &str) -> Option<FamilyKind> {
 
 /// A mark: one short code (`12`, `12A`, `D-12`, `W1`, `A`), never words, a phrase or a
 /// title-block field's label (`DATE`, `NO.`, `BY`).
-fn mark_like(m: &str) -> bool {
+pub(crate) fn mark_like(m: &str) -> bool {
     let m = m.trim();
     let n = m.chars().count();
     if n == 0 || n > MAX_MARK_LEN || !m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/')) {
@@ -169,7 +176,11 @@ fn has_detail(r: &ScheduleRow) -> bool {
 /// most marks (three in four, of three or more) carry a number (`12`, `D-2`), a mark of letters
 /// alone is a stray word, not a row.
 fn fitting(rows: Vec<ScheduleRow>) -> Vec<ScheduleRow> {
-    let mut rows: Vec<ScheduleRow> = rows.into_iter().filter(|r| mark_like(&r.mark) && has_detail(r)).collect();
+    // An opening under a foot wide or high is no door or window (a note's figure read into a
+    // size column, Q6711).
+    let plausible = |v: Option<f64>| v.is_none_or(|v| (MIN_OPENING_IN..=MAX_OPENING_IN).contains(&v));
+    let mut rows: Vec<ScheduleRow> =
+        rows.into_iter().filter(|r| mark_like(&r.mark) && has_detail(r) && plausible(r.width_in) && plausible(r.height_in)).collect();
     let numbered = rows.iter().filter(|r| r.mark.chars().any(|c| c.is_ascii_digit())).count();
     if rows.len() >= 3 && numbered * 4 >= rows.len() * 3 {
         rows.retain(|r| r.mark.chars().any(|c| c.is_ascii_digit()));
@@ -177,18 +188,30 @@ fn fitting(rows: Vec<ScheduleRow>) -> Vec<ScheduleRow> {
     rows
 }
 
-/// A row from its cells under their columns.
-fn row(kind: FamilyKind, cols: &[Option<Col>], cells: &[String]) -> Option<ScheduleRow> {
+/// The marks a mark cell names: one, or each of a row shared by several types (`1 & 2`, `W5,
+/// W6`, `3 AND 4`, Q6711) when every part is a mark.
+fn marks_of(cell: &str) -> Vec<String> {
+    let u = cell.trim();
+    let parts: Vec<String> =
+        u.replace(" AND ", "&").replace(" and ", "&").split(['&', ',']).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 && parts.len() <= MAX_SHARED_MARKS && parts.iter().all(|p| mark_like(p)) { parts } else { vec![u.to_string()] }
+}
+
+/// Marks one schedule row may stand for, at most (`1 & 2`).
+const MAX_SHARED_MARKS: usize = 8;
+
+/// The rows of one line of cells under their columns: one per mark its mark cell names.
+fn row(kind: FamilyKind, cols: &[Option<Col>], cells: &[String]) -> Vec<ScheduleRow> {
     let get = |c: Col| cols.iter().position(|x| *x == Some(c)).and_then(|i| cells.get(i)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let mark = get(Col::Mark)?;
+    let Some(mark) = get(Col::Mark) else { return Vec::new() };
     let (mut w, mut h) = (get(Col::Width).and_then(|v| inches(&v)), get(Col::Height).and_then(|v| inches(&v)));
     if let Some((sw, sh)) = get(Col::Size).and_then(|v| size(&v)) {
         w = w.or(Some(sw));
         h = h.or(Some(sh));
     }
-    Some(ScheduleRow {
+    let one = ScheduleRow {
         kind,
-        mark,
+        mark: String::new(),
         width_in: w,
         height_in: h,
         sill_ft: get(Col::Sill).and_then(|v| inches(&v)).map(|i| i / 12.0),
@@ -197,7 +220,8 @@ fn row(kind: FamilyKind, cols: &[Option<Col>], cells: &[String]) -> Option<Sched
         frame: get(Col::Frame),
         fire_rating: get(Col::Fire),
         hardware: get(Col::Hardware),
-    })
+    };
+    marks_of(&mark).into_iter().map(|mark| ScheduleRow { mark, ..one.clone() }).collect()
 }
 
 struct Found {
@@ -223,7 +247,7 @@ fn tables(ents: &[&Arc<Entity>]) -> Vec<Found> {
         }
         let title = rows.iter().take(hi).flatten().find(|c| !c.trim().is_empty()).cloned().unwrap_or_default();
         let Some(kind) = schedule_kind(&title) else { continue };
-        let found = fitting(rows.iter().skip(hi + 1).filter_map(|r| row(kind, &cols, r)).collect());
+        let found = fitting(rows.iter().skip(hi + 1).flat_map(|r| row(kind, &cols, r)).collect());
         out.push(Found { kind, title, from: "table", rows: found, used: vec![e.handle] });
     }
     out
@@ -302,7 +326,10 @@ fn text_grids(ents: &[&Arc<Entity>], sheets: &[Frame]) -> Vec<Found> {
                 Some(l) if l.first().is_some_and(|f| (f.2.y - t.2.y).abs() <= tol) => l.push(t),
                 _ => {
                     let gap = last_y - t.2.y;
-                    if step.is_some_and(|s| gap > 3.0 * s) || (step.is_none() && gap > 6.0 * ht) || lines.len() >= MAX_ROWS {
+                    // A row's cell may wrap onto lines of its own (a comment, a frame), so the
+                    // first step can be a wrapped line's: a gap of six text heights is still in
+                    // the table (Q6711: a window schedule ended after its first row).
+                    if step.is_some_and(|s| gap > (3.0 * s).max(6.0 * ht)) || (step.is_none() && gap > 6.0 * ht) || lines.len() >= MAX_ROWS {
                         break;
                     }
                     if !lines.is_empty() {
@@ -315,6 +342,7 @@ fn text_grids(ents: &[&Arc<Entity>], sheets: &[Frame]) -> Vec<Found> {
         }
         // Each text under the column that starts at or before it (the nearest header to its left).
         let cols: Vec<Option<Col>> = header.iter().map(|c| c.1).collect();
+        let mark_col = cols.iter().position(|c| *c == Some(Col::Mark));
         let cells_of = |l: &Vec<&(Handle, String, Vec2, f64)>| {
             let mut cells = vec![String::new(); header.len()];
             for t in l {
@@ -328,17 +356,57 @@ fn text_grids(ents: &[&Arc<Entity>], sheets: &[Frame]) -> Vec<Found> {
             }
             cells
         };
-        // The title above: a SCHEDULE text within a few lines.
+        // The title above: a SCHEDULE text within a few lines (a two-line header and the gap
+        // under the title take up to ten text heights, Q6711); else the header's own words over
+        // its mark column (`WINDOW` over `MARK`).
         let title = all
             .iter()
             .filter(|(_, tt, p, _)| {
-                p.y > at.y && p.y <= at.y + 6.0 * ht && p.x >= x0 - 10.0 * ht && p.x <= x1 && tt.to_ascii_uppercase().contains("SCHEDULE")
+                p.y > at.y
+                    && p.y <= at.y + TITLE_REACH_LINES * ht
+                    && p.x >= x0 - 10.0 * ht
+                    && p.x <= x1
+                    && tt.to_ascii_uppercase().contains("SCHEDULE")
             })
             .min_by(|a, b| a.2.y.total_cmp(&b.2.y))
             .map(|(_, tt, _, _)| tt.clone())
+            .or_else(|| {
+                all.iter()
+                    .find(|(_, tt, p, _)| p.y > at.y + tol && p.y <= at.y + 3.0 * ht && (p.x - at.x).abs() <= 4.0 * ht && kind_of(tt).is_some())
+                    .map(|(_, tt, _, _)| tt.clone())
+            })
             .unwrap_or_default();
         let Some(kind) = schedule_kind(&title) else { continue };
-        let rows = fitting(lines.iter().filter_map(|l| row(kind, &cols, &cells_of(l))).collect());
+        // A line with no mark is a cell wrapped onto lines of its own (a two-line sill, a long
+        // comment), the row's mark centred between them: it joins the marked line nearest it
+        // within two and a half lines (Q6711), the upper line's words first.
+        let mut cells: Vec<(f64, Vec<String>, bool)> = lines
+            .iter()
+            .map(|l| {
+                let c = cells_of(l);
+                let marked = mark_col.and_then(|i| c.get(i)).is_some_and(|m| !m.trim().is_empty());
+                (l.first().map_or(0.0, |t| t.2.y), c, marked)
+            })
+            .collect();
+        let wrapped: Vec<(f64, Vec<String>)> = cells.iter().filter(|c| !c.2).map(|c| (c.0, c.1.clone())).collect();
+        cells.retain(|c| c.2);
+        for (y, extra) in wrapped {
+            let Some(host) = cells.iter_mut().filter(|c| (c.0 - y).abs() <= 2.5 * ht).min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs()))
+            else {
+                continue;
+            };
+            for (cell, more) in host.1.iter_mut().zip(extra) {
+                if more.is_empty() {
+                    continue;
+                }
+                *cell = match (cell.is_empty(), y > host.0) {
+                    (true, _) => more,
+                    (false, true) => format!("{more} {cell}"),
+                    (false, false) => format!("{cell} {more}"),
+                };
+            }
+        }
+        let rows = fitting(cells.iter().flat_map(|c| row(kind, &cols, &c.1)).collect());
         let mut used: Vec<Handle> = header.iter().map(|c| c.2).collect();
         used.extend(lines.iter().flatten().map(|t| t.0));
         out.push(Found { kind, title, from: "text", rows, used });
@@ -453,6 +521,23 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let ents: Vec<&Arc<Entity>> = plan_objects(d).into_iter().filter(|e| anchor(e).is_none_or(|a| !on_frame(&sheets, a))).collect();
     let mut found = tables(&ents);
     found.extend(text_grids(&ents, &sheets));
+    // Window types drawn as elevations (Q6711), when asked: a graphical schedule's or a
+    // storefront elevation sheet's types, each mark's overall width and height.
+    if bool_or(p, "elevations", false) {
+        let rows: Vec<ScheduleRow> = super::windowtypes::elevation_types(d, str_param(p, "title").unwrap_or_default())
+            .into_iter()
+            .filter(|r| !found.iter().any(|f| f.kind == FamilyKind::Window && f.rows.iter().any(|x| x.mark.eq_ignore_ascii_case(&r.mark))))
+            .collect();
+        if !rows.is_empty() {
+            found.push(Found {
+                kind: FamilyKind::Window,
+                title: "window types drawn as elevations".into(),
+                from: "elevations",
+                rows,
+                used: Vec::new(),
+            });
+        }
+    }
     let used: Vec<Handle> = found.iter().flat_map(|f| f.used.iter().copied()).collect();
     let tag_list = tags(d, &ents, &used);
     let rows: Vec<&ScheduleRow> = found.iter().flat_map(|f| f.rows.iter()).collect();
@@ -497,6 +582,25 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         },
         "applied": apply,
     }))
+}
+
+/// A schedule read off one sheet: its kind, title, how it was drawn (`table`, `text`) and rows.
+pub(crate) type SheetSchedule = (FamilyKind, String, &'static str, Vec<ScheduleRow>);
+
+/// The door and window schedules printed on one sheet's drawing `d` (a sheet the job's drawing
+/// doesn't hold, read again off its file, Q6711), its own frame (title block, border) left out.
+pub(crate) fn sheet_schedules(d: &Drawing) -> Vec<SheetSchedule> {
+    let b = d.extents(&cadaddy_doc::Space::Model);
+    let sheets: Vec<Frame> = if b.is_empty() || !(b.min.x.is_finite() && b.min.y.is_finite() && b.max.x.is_finite() && b.max.y.is_finite()) {
+        Vec::new()
+    } else {
+        let r = [b.min.x, b.min.y, b.max.x, b.max.y];
+        super::guided::sheet_frames(d, &[r]).into_iter().map(|f| Frame { rect: r, area: Some(f.area), title_block: f.title_block }).collect()
+    };
+    let ents: Vec<&Arc<Entity>> = plan_objects(d).into_iter().filter(|e| anchor(e).is_none_or(|a| !on_frame(&sheets, a))).collect();
+    let mut found = tables(&ents);
+    found.extend(text_grids(&ents, &sheets));
+    found.into_iter().filter(|f| !f.rows.is_empty()).map(|f| (f.kind, f.title, f.from, f.rows)).collect()
 }
 
 /// The door and window schedules a `schedules.read` answer holds (`v`): its rows, and the tags
@@ -648,6 +752,9 @@ mod tests {
         // Window types of letters alone keep theirs.
         let rows = vec![r("A", Some(48.0)), r("B", Some(36.0)), r("C", Some(24.0))];
         assert_eq!(fitting(rows).len(), 3);
+        // A 9" "door" is a note's figure read into a size column (Q6711), not an opening.
+        let kept: Vec<String> = fitting(vec![r("1", Some(9.0)), r("2", Some(36.0))]).into_iter().map(|x| x.mark).collect();
+        assert_eq!(kept, vec!["2"]);
     }
 
     /// A `schedules.read` answer's rows go back as the spec's schedule with the tags that name a

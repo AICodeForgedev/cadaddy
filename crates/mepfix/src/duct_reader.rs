@@ -1008,9 +1008,15 @@ fn detect_terminals(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<Dete
 }
 
 /// A mark as the schedules and plans print it, compared: capitals, no hyphen, space or dot
-/// (`SD-2`, `SD 2` and `sd2` are one mark).
+/// (`SD-2`, `SD 2` and `sd2` are one mark), nor the quotes or brackets it may be printed in
+/// (`(SD-2)`, Q6745).
 pub fn mark_key(mark: &str) -> String {
-    mark.trim().chars().filter(|c| !matches!(c, '-' | ' ' | '.')).flat_map(char::to_uppercase).take(MAX_MARK_CHARS).collect()
+    cadaddy_walk3d::marks::bare_mark(mark)
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' ' | '.'))
+        .flat_map(char::to_uppercase)
+        .take(MAX_MARK_CHARS)
+        .collect()
 }
 
 /// The longest mark compared (hostile input).

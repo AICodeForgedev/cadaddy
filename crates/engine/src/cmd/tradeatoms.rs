@@ -1417,6 +1417,9 @@ pub(crate) struct RoomEl {
     pub handle: Handle,
     /// A guest room or dwelling unit: a typical unit's instance, or so named.
     pub guest: bool,
+    /// Its walls' finish as the room finish schedule (or its finish plan) gives it is no paint
+    /// (FRP, tile): its wall faces get no paint (Q6773).
+    pub bare_walls: bool,
 }
 
 impl Ctx {
@@ -1495,7 +1498,8 @@ impl Ctx {
                     let number = super::bspec::room_value(e, "number").unwrap_or_default();
                     let guest =
                         units_at.contains(&(level.to_ascii_lowercase(), number.trim().to_ascii_lowercase())) || super::guided::guest_room_name(&name);
-                    rooms.push(RoomEl { level, name, number, finish, outline, z, handle: e.handle, guest });
+                    let bare_walls = super::finishsched::bare_walls(sp, &level, &name, &number);
+                    rooms.push(RoomEl { level, name, number, finish, outline, z, handle: e.handle, guest, bare_walls });
                 }
                 "device" | "casework" => {
                     let Some((lo, hi)) = super::fieldview::mesh_box(e) else { continue };

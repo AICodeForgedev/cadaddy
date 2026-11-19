@@ -2551,7 +2551,9 @@ fn add_room_elements(
         let name = if name.is_empty() { number.as_ref().map_or_else(|| "Room".to_string(), |n| format!("Room {n}")) } else { name };
         let area_sf = cadaddy_geom::shoelace(&t.outline).abs() / (upf * upf);
         let ceiling_ft = room.and_then(|r| r.ceiling_ft).unwrap_or(level.ceiling_ft);
-        let finish = room.and_then(|r| r.materials.get("floor").map(str::to_string)).or_else(|| {
+        // (its spec room's finish, else the room finish schedule's row of its number or name, Q6773)
+        let scheduled = room.or_else(|| super::finishsched::spec_room(sp, &level.name, &name, number.as_deref().unwrap_or("")));
+        let finish = scheduled.and_then(|r| r.materials.get("floor").map(str::to_string)).or_else(|| {
             let b = cadaddy_geom::Bounds2::from_points(t.outline.iter().copied());
             notes
                 .iter()
@@ -2580,6 +2582,12 @@ fn add_room_elements(
         xdata.push(tg(1000, format!("ceiling_source:{}", clip(&source))));
         if let Some(f) = &finish {
             xdata.push(tg(1000, format!("finish:{}", clip(f))));
+        }
+        // Its walls' and ceiling's scheduled finishes (Q6773).
+        if let Some(r) = scheduled {
+            let has = |k: &str| xdata.iter().any(|t| t.value.starts_with(k));
+            let more = super::finishsched::element_tags(r, &has);
+            xdata.extend(more.into_iter().map(|v| tg(1000, v)));
         }
         let by_place = || number.is_none().then(|| edits.get(&room_place_key(&level.name, &name, &t.outline, upf))).flatten();
         if let Some(kept) = by_place().or_else(|| edits.get(&room_key(&level.name, &name, number.as_deref()))) {
@@ -2951,9 +2959,18 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     let mut ceilings = 0;
     // The rooms ceiled, what the reflected ceiling plans' areas are cut at (Q6805).
     let mut spaces: Vec<super::ceilings::RoomSpace> = Vec::new();
+    let mut open_rooms = 0usize;
     for t in &rooms {
         let Some(level) = sp.level(&t.level) else { continue };
         let room = t.room.and_then(|i| sp.rooms.get(i));
+        // A room its finish schedule leaves open to the structure gets no ceiling (Q6773): its
+        // spec room's, else the schedule's row of the number or name the plan labels it with.
+        let finishes =
+            room.or_else(|| super::finishsched::spec_room(&sp, &t.level, t.name.as_deref().unwrap_or(""), t.number.as_deref().unwrap_or("")));
+        if finishes.is_some_and(super::finishsched::no_ceiling) {
+            open_rooms += 1;
+            continue;
+        }
         let z = (level.elevation_ft + room.and_then(|r| r.ceiling_ft).unwrap_or(level.ceiling_ft)) * upf;
         let Some(m) = flat(&t.outline, z) else { continue };
         let name = room.map_or(String::new(), room_label);
@@ -2980,6 +2997,9 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
             }
         }
         spaces.push(space);
+    }
+    if open_rooms > 0 {
+        notes.push(format!("{open_rooms} room(s) open to the structure by the room finish schedule: no ceiling built in them."));
     }
     // Each room as a model element of its level (a space: its floor outline, name, number,
     // area, ceiling and floor finish), what bim.tree, the takeoff and the room commands list.
