@@ -24,8 +24,9 @@ that dropped it, writes that branch's drop note and rework ticket, and stops. Ev
 - **Reference building**: `hotel/<trade>/<measure>/<pct|found_pct>`. The measures are count, position, length_ft and
   area_sf, as the scoreboard defines them (pct = matched / (reference + extra), found_pct = matched / reference). A drop
   of **more than 2 points** holds the batch. A measure the reference has none of is not a number.
-- **Small sets** (`sets/<set>/<metric>`): walls, rooms, doors, windows, devices, luminaires, panels, circuits and MEP
-  runs come from `bim.tree`. Devices placed and not placed come from the job log, and MEP runs left out from the job
+- **Small sets** (`sets/<set>/<metric>`): walls, rooms, doors, windows, devices, luminaires,
+  electrical equipment (panels, but also site poles and pull boxes), circuits (breakers) and MEP runs come from
+  `bim.tree`. Devices placed and not placed come from the job log, and MEP runs left out from the job
   report. **More than 10 % worse** holds the batch. Counts under 10 are compared by absolute change (more than 2). The
   raw "not placed" and "left out" counts are recorded but never hold the batch: they rise when the job reads more (40
   more devices found, 40 more placed, 15 more it can't place). The gate holds on their **share** of everything read
@@ -86,6 +87,19 @@ line without a reason doesn't count.
 
 The driver doesn't start a CLI job while a merger cargo is running (it waits up to 3 h). It also runs one reference job
 at a time (`~/hotel-run.lock`).
+
+## Switching it on (the coordinator)
+
+The gate doesn't change the merger by itself. One step in the merger's batch procedure turns it on, after the batch's
+clippy and tests pass and before next moves:
+
+```
+scoregate.sh gate <batch> ~/ourcad <base: the hub/next the batch started from> <batch head> <branches in pick order>
+#   exit 0 PASS: move next.  exit 2 HOLD <branch> <state>: drop <branch> as for a test failure (its MERGE-BLOCKED.md and
+#   rework ticket are already written), rebuild the batch without it, run the gate again.  exit 3: error, look at gates/<batch>/.
+```
+
+Or run `scoregate.sh start ...` and wait for `gates/<batch>/VERDICT`, so the merger's session can watch it detached.
 
 ## Cost
 
