@@ -380,6 +380,16 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         let mut framed = 0;
         // The framing layouts the joist documents draw (Q6688).
         let layouts = super::layout::layouts_of(sp);
+        // The stairs and hoistways through the floors (plan boxes): open, where a layout leaves
+        // the floor's area to be framed (Q6742).
+        let openings: Vec<(Vec2, Vec2)> = d
+            .model
+            .iter()
+            .filter(|e| matches!(super::super::wallgen::made_as(e).as_deref(), Some("stair" | "hoistway")))
+            .filter_map(|e| super::super::fieldview::mesh_box(e))
+            .map(|(lo, hi)| (Vec2::new(lo[0], lo[1]), Vec2::new(hi[0], hi[1])))
+            .take(10_000)
+            .collect();
         // The walls the floors bear on: each floor's joists span between the lines of the
         // storey's walls under it that carry them.
         let walls: Vec<super::walls::Wall> = if joists {
@@ -422,7 +432,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                     }
                 });
                 let first = batch.pieces.len();
-                framed_floor(lv, *h, polys, *z, built.get(h), &under, sp, r, upf, drawn.as_ref().map(|(l, p, b)| (*l, p, *b)), batch);
+                framed_floor(lv, *h, polys, *z, built.get(h), &under, sp, r, upf, drawn.as_ref().map(|(l, p, b)| (*l, p, *b)), &openings, batch);
                 // The sections' typical details along the walls of their condition (Q6789).
                 super::sections::lay_in(lv, *h, polys, &under, &ctx.rooms, r, first, upf, batch);
                 framed += 1;
@@ -1407,6 +1417,7 @@ fn framed_floor(
     r: &Rules,
     upf: f64,
     drawn: Option<(&super::layout::Layout, &super::layout::Placed, Option<f64>)>,
+    openings: &[(Vec2, Vec2)],
     batch: &mut Batch,
 ) {
     if bounds_of(polys).is_none() {
@@ -1450,6 +1461,10 @@ fn framed_floor(
     let (z1, z0) = (deck_top - sub_t, deck_top - sub_t - dz);
     if let Some((l, placed, below_top)) = drawn {
         drawn_framing(level, host, l, placed, below_top, fj.depth, z1, upf, batch);
+        // What the layout leaves out of the floor, framed by the engineer's plans (Q6742).
+        let members: Vec<(Vec2, Vec2, f64)> = placed.members.iter().map(|m| (m.a, m.b, m.w)).collect();
+        let area_members = sp.floor_framing_of(level).map(|f| f.area_members.as_slice()).unwrap_or_default();
+        frame_the_gaps(level, host, polys, &members, openings, area_members, &fj, z1, upf, batch);
     } else {
         rule_joists(level, host, polys, walls, sp, r, &fj, (z0, z1), upf, batch);
     }
@@ -1650,7 +1665,23 @@ fn drawn_framing(
             _ => "joist",
         }
     };
-    let depth_of = |row: &super::layout::Row| if row.depth_in > 0.0 { row.depth_in } else { default_depth };
+    // A member left to others whose label gives only its thickness (`2X BY OTHERS`) is the
+    // deepest of that lumber the floor's framing takes, flush with it (Q6742).
+    let depth_of = |row: &super::layout::Row| {
+        if row.depth_in > 0.0 {
+            row.depth_in
+        } else if row.by_others {
+            let thick = row.description.split_once(['X', 'x']).and_then(|(t, _)| t.trim().parse::<u32>().ok()).unwrap_or(2);
+            super::super::elementadd::lumber_sizes(thick)
+                .iter()
+                .map(|s| s[1])
+                .filter(|d| *d <= default_depth + 1e-9)
+                .fold(None, |m: Option<f64>, d| Some(m.map_or(d, |m| m.max(d))))
+                .unwrap_or(default_depth)
+        } else {
+            default_depth
+        }
+    };
     // The members a column carries: the deepest beam or joist over it.
     let carried = |c: Vec2, w: f64| {
         placed
@@ -1708,6 +1739,9 @@ fn drawn_framing(
             if plies > 1.0 {
                 p = p.with("plies", num_text(plies), src.clone());
             }
+            if row.by_others {
+                p = p.with("scope", "by others", src.clone());
+            }
             p.blocks.push(Block::new(at, if end.dist(at) > 1e-9 { end } else { at + dir * m.w }, m.w, zb, zt));
             batch.push(p);
             *drawn.entry(row.label.clone()).or_default() += plies;
@@ -1735,6 +1769,354 @@ fn drawn_framing(
     }
     if !off.is_empty() {
         batch.notes.push(format!("{level}: the layout draws other counts than its table lists: {}", off.join("; ")));
+    }
+}
+
+/// The rule that frames a floor's area its framing layout leaves out ([`GAP_RULE`] in
+/// `tradepractice.json`, Q6742).
+const GAP_RULE: &str = "S-FLOOR-FRAMING-GAP";
+/// Most cells a floor's coverage grid has (its cells grow on a bigger floor).
+const MAX_GAP_CELLS: f64 = 4_000_000.0;
+/// Most areas framed on one floor.
+const MAX_GAPS: usize = 2_000;
+
+/// A member a gap is framed with: what it is, how wide and deep (inches), its spacing, its source
+/// and how it was made (derived from a framing plan's note, else inferred by the rule).
+struct GapMember {
+    item: String,
+    size: String,
+    ty: String,
+    width_in: f64,
+    depth_in: f64,
+    plies: f64,
+    spacing_in: f64,
+    src: Source,
+    derived: Option<String>,
+    inferred: Option<String>,
+}
+
+/// One area of the floor no member of its layout covers, as grid cells.
+struct Gap {
+    cells: Vec<usize>,
+    lo: (usize, usize),
+    hi: (usize, usize),
+}
+
+/// The cells of a grid (`nx` by `ny`, 1 = uncovered) left by opening it with a square of
+/// `2r + 1` cells: those inside a fully uncovered square of that size (eroded), grown back by it.
+fn opened(cell: &[u8], nx: usize, ny: usize, r: usize) -> Vec<bool> {
+    let n = nx * ny;
+    // Summed-area table of a mask: `(nx + 1) * (ny + 1)`.
+    let table = |on: &dyn Fn(usize) -> bool| -> Vec<u32> {
+        let w = nx + 1;
+        let mut t = vec![0u32; w * (ny + 1)];
+        for j in 0..ny {
+            let mut row = 0u32;
+            for i in 0..nx {
+                row += u32::from(on(j * nx + i));
+                let above = t.get(j * w + i + 1).copied().unwrap_or(0);
+                if let Some(v) = t.get_mut((j + 1) * w + i + 1) {
+                    *v = above + row;
+                }
+            }
+        }
+        t
+    };
+    // Cells set in the box `i0..=i1`, `j0..=j1`.
+    let count = |t: &[u32], i0: usize, j0: usize, i1: usize, j1: usize| -> u32 {
+        let w = nx + 1;
+        let at = |i: usize, j: usize| t.get(j * w + i).copied().unwrap_or(0);
+        (at(i1 + 1, j1 + 1) + at(i0, j0)).saturating_sub(at(i0, j1 + 1) + at(i1 + 1, j0))
+    };
+    let open = |k: usize| cell.get(k) == Some(&1);
+    let full = u32::try_from((2 * r + 1) * (2 * r + 1)).unwrap_or(u32::MAX);
+    let t1 = table(&open);
+    let eroded: Vec<bool> = (0..n)
+        .map(|k| {
+            let (i, j) = (k % nx, k / nx);
+            open(k) && i >= r && j >= r && i + r < nx && j + r < ny && count(&t1, i - r, j - r, i + r, j + r) == full
+        })
+        .collect();
+    let t2 = table(&|k| eroded.get(k).copied().unwrap_or(false));
+    (0..n)
+        .map(|k| {
+            let (i, j) = (k % nx, k / nx);
+            open(k) && count(&t2, i.saturating_sub(r), j.saturating_sub(r), (i + r).min(nx - 1), (j + r).min(ny - 1)) > 0
+        })
+        .collect()
+}
+
+/// The floor's area a framing layout draws no member over, framed (Q6742): the floor is the
+/// union of its supplier's layout and the engineer's framing plans. A grid over the floor marks
+/// each cell within reach (half a usual bay) of a laid member; the cells left, joined into areas,
+/// are framed where an area is wider and larger than the rule's least (a strip along a wall is
+/// not a gap); a stair or hoistway the model has through the floor stays open. Each area is framed the short way at its spacing, flush with the
+/// layout's members, with the member the floor's framing plans label over an area (`2X8 @ 16"
+/// O.C.`, derived from that note), else the floor's own joists (inferred by the rule).
+#[allow(clippy::too_many_arguments)]
+fn frame_the_gaps(
+    level: &str,
+    host: Handle,
+    polys: &[Vec<Vec2>],
+    members: &[(Vec2, Vec2, f64)],
+    openings: &[(Vec2, Vec2)],
+    area_members: &[cadaddy_walk3d::AreaMember],
+    fj: &FloorJoists,
+    z1: f64,
+    upf: f64,
+    batch: &mut Batch,
+) {
+    let Some((lo, hi)) = bounds_of(polys) else { return };
+    let data = super::super::provenance::rule_data(GAP_RULE);
+    let num = |k: &str, d: f64| data.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(d);
+    let reach = num("reach_in", 14.0) / 12.0 * upf;
+    let end_reach = num("end_reach_in", 3.0) / 12.0 * upf;
+    let min_width = num("min_width_ft", 2.0) * upf;
+    let min_area = num("min_area_sf", 16.0) * upf * upf;
+    let min_len = num("min_length_ft", 1.0) * upf;
+    let mut g = num("cell_in", 3.0).max(0.5) / 12.0 * upf;
+    let (w, h) = (hi.x - lo.x, hi.y - lo.y);
+    if !(w.is_finite() && h.is_finite() && g > 0.0) {
+        return;
+    }
+    let want = (w / g).ceil() * (h / g).ceil();
+    if want > MAX_GAP_CELLS {
+        g *= (want / MAX_GAP_CELLS).sqrt();
+    }
+    let nx = ((w / g).ceil() as usize).max(1);
+    let ny = ((h / g).ceil() as usize).max(1);
+    let Some(n) = nx.checked_mul(ny).filter(|n| (*n as f64) <= MAX_GAP_CELLS * 1.1) else { return };
+    let centre = |i: usize, j: usize| Vec2::new(lo.x + (i as f64 + 0.5) * g, lo.y + (j as f64 + 0.5) * g);
+    // 0 off the floor, 1 on it and uncovered, 2 covered by a member.
+    let mut cell = vec![0u8; n];
+    for j in 0..ny {
+        let y = lo.y + (j as f64 + 0.5) * g;
+        let origin = Vec2::new(lo.x - g, y);
+        for (t0, t1) in spans(polys, origin, Vec2::new(1.0, 0.0)) {
+            let (x0, x1) = (origin.x + t0, origin.x + t1);
+            let i0 = (((x0 - lo.x) / g - 0.5).ceil().max(0.0)) as usize;
+            let i1 = (((x1 - lo.x) / g - 0.5).floor().max(-1.0) + 1.0) as usize;
+            for i in i0..i1.min(nx) {
+                if let Some(c) = cell.get_mut(j * nx + i) {
+                    *c = 1;
+                }
+            }
+        }
+    }
+    // A stair or hoistway through the floor is open: no member is laid over it.
+    for (olo, ohi) in openings.iter().take(10_000) {
+        let ci = |x: f64| (((x - lo.x) / g).floor().max(0.0) as usize).min(nx);
+        let cj = |y: f64| (((y - lo.y) / g).floor().max(0.0) as usize).min(ny);
+        for j in cj(olo.y)..cj(ohi.y) {
+            for i in ci(olo.x)..ci(ohi.x) {
+                if let Some(c) = cell.get_mut(j * nx + i) {
+                    *c = 0;
+                }
+            }
+        }
+    }
+    for (a, b, mw) in members.iter().take(MAX_PER_ELEMENT * 4) {
+        let len = a.dist(*b);
+        let dir = if len > 1e-9 { (*b - *a) / len } else { Vec2::new(1.0, 0.0) };
+        let (side, ends) = (mw / 2.0 + reach, mw / 2.0 + end_reach);
+        let pad = side.max(ends);
+        let (bx0, bx1) = (a.x.min(b.x) - pad, a.x.max(b.x) + pad);
+        let (by0, by1) = (a.y.min(b.y) - pad, a.y.max(b.y) + pad);
+        let ci = |x: f64| (((x - lo.x) / g).floor().max(0.0) as usize).min(nx);
+        let cj = |y: f64| (((y - lo.y) / g).floor().max(0.0) as usize).min(ny);
+        for j in cj(by0)..(cj(by1) + 1).min(ny) {
+            for i in ci(bx0)..(ci(bx1) + 1).min(nx) {
+                let p = centre(i, j) - *a;
+                let t = p.dot(dir);
+                let off = (p.x * dir.y - p.y * dir.x).abs();
+                if t >= -ends
+                    && t <= len + ends
+                    && off <= side
+                    && let Some(c) = cell.get_mut(j * nx + i).filter(|c| **c == 1)
+                {
+                    *c = 2;
+                }
+            }
+        }
+    }
+    // The uncovered cells joined into areas, a strip narrower than the least gap (along a wall,
+    // past the members' ends) left out so it joins none.
+    let r = ((min_width / 2.0) / g).floor().clamp(0.0, 1000.0) as usize;
+    let wide = opened(&cell, nx, ny, r);
+    let is_gap = |k: usize| wide.get(k).copied().unwrap_or(false);
+    let mut seen = vec![false; n];
+    let mut gaps: Vec<Gap> = Vec::new();
+    for start in 0..n {
+        if !is_gap(start) || seen.get(start).copied().unwrap_or(true) || gaps.len() >= MAX_GAPS {
+            continue;
+        }
+        let mut gap = Gap { cells: Vec::new(), lo: (start % nx, start / nx), hi: (start % nx, start / nx) };
+        let mut stack = vec![start];
+        if let Some(s) = seen.get_mut(start) {
+            *s = true;
+        }
+        while let Some(k) = stack.pop() {
+            let (i, j) = (k % nx, k / nx);
+            gap.cells.push(k);
+            gap.lo = (gap.lo.0.min(i), gap.lo.1.min(j));
+            gap.hi = (gap.hi.0.max(i), gap.hi.1.max(j));
+            let near = [
+                (i.checked_sub(1), Some(j)),
+                (Some(i + 1).filter(|x| *x < nx), Some(j)),
+                (Some(i), j.checked_sub(1)),
+                (Some(i), Some(j + 1).filter(|y| *y < ny)),
+            ];
+            for (a, b) in near {
+                let Some(m) = a.zip(b).map(|(a, b)| b * nx + a) else { continue };
+                if is_gap(m) && !seen.get(m).copied().unwrap_or(true) {
+                    if let Some(s) = seen.get_mut(m) {
+                        *s = true;
+                    }
+                    stack.push(m);
+                }
+            }
+        }
+        gaps.push(gap);
+    }
+    // The member the gaps are framed with.
+    let usable: Vec<&cadaddy_walk3d::AreaMember> = area_members
+        .iter()
+        .filter(|m| m.depth_in.is_finite() && (2.0..=48.0).contains(&m.depth_in) && m.width_in > 0.0 && (4.0..=48.0).contains(&m.spacing_in))
+        .collect();
+    let gm = match usable.first() {
+        Some(m) => {
+            let plies = m.plies.clamp(1.0, 6.0);
+            GapMember {
+                item: format!("{} {} joist", inches_text(m.depth_in), m.size),
+                size: m.size.clone(),
+                ty: m.size.clone(),
+                width_in: m.width_in * plies,
+                depth_in: m.depth_in,
+                plies,
+                spacing_in: m.spacing_in,
+                src: Source::from_doc(SourceKind::Note, &m.source),
+                derived: Some(format!("{}: the framing plan's members where the layout draws none ({GAP_RULE})", m.source)),
+                inferred: None,
+            }
+        }
+        None => {
+            let kind_name = if fj.member == "truss" { "floor truss" } else { "I-joist" };
+            let item = if fj.series.is_empty() {
+                format!("{} {kind_name}", inches_text(fj.depth))
+            } else {
+                format!("{} {} {kind_name}", inches_text(fj.depth), fj.series)
+            };
+            GapMember {
+                item,
+                size: inches_text(fj.depth),
+                ty: if fj.series.is_empty() { kind_name.to_string() } else { fj.series.clone() },
+                width_in: 2.5,
+                depth_in: fj.depth,
+                plies: 1.0,
+                spacing_in: fj.spacing,
+                src: fj.src.clone(),
+                derived: None,
+                inferred: Some(format!(
+                    "no document labels members where the framing layout draws none: the floor's joists at its spacing, the short way across the area ({GAP_RULE})"
+                )),
+            }
+        }
+    };
+    let step = gm.spacing_in / 12.0 * upf;
+    let mw = gm.width_in / 12.0 * upf;
+    let (zb, zt) = (z1 - gm.depth_in / 12.0 * upf, z1);
+    if !(step > 0.0 && zt > zb) {
+        return;
+    }
+    let mut label = vec![u32::MAX; n];
+    let (mut built, mut areas, mut area_sf) = (0usize, 0usize, 0.0f64);
+    for (gi, gap) in gaps.iter().enumerate() {
+        let area = gap.cells.len() as f64 * g * g;
+        let (bw, bh) = ((gap.hi.0 - gap.lo.0 + 1) as f64 * g, (gap.hi.1 - gap.lo.1 + 1) as f64 * g);
+        let long = bw.max(bh);
+        if area < min_area || long <= 0.0 || area / long < min_width {
+            continue;
+        }
+        let (x0, y0) = (lo.x + gap.lo.0 as f64 * g, lo.y + gap.lo.1 as f64 * g);
+        let (x1, y1) = (x0 + bw, y0 + bh);
+        for k in &gap.cells {
+            if let Some(l) = label.get_mut(*k) {
+                *l = u32::try_from(gi).unwrap_or(u32::MAX - 1);
+            }
+        }
+        let tag = u32::try_from(gi).unwrap_or(u32::MAX - 1);
+        // The short way: members run along y in an area longer along x.
+        let along_y = bw >= bh;
+        let (a0, a1) = if along_y { (x0, x1) } else { (y0, y1) };
+        let mut at = a0 + step / 2.0;
+        let mut made = 0usize;
+        while at < a1 && made < MAX_PER_ELEMENT {
+            // The cells of this line, along the members' way.
+            let (fixed, run_lo, run_hi) = if along_y {
+                (((at - lo.x) / g).floor().max(0.0) as usize, gap.lo.1, gap.hi.1)
+            } else {
+                (((at - lo.y) / g).floor().max(0.0) as usize, gap.lo.0, gap.hi.0)
+            };
+            let idx = |k: usize| if along_y { k * nx + fixed } else { fixed * nx + k };
+            let mut k = run_lo;
+            while k <= run_hi {
+                if label.get(idx(k)) != Some(&tag) {
+                    k += 1;
+                    continue;
+                }
+                let s0 = k;
+                while k <= run_hi && label.get(idx(k)) == Some(&tag) {
+                    k += 1;
+                }
+                let (t0, t1) = (s0 as f64 * g, k as f64 * g);
+                if t1 - t0 < min_len {
+                    continue;
+                }
+                let (pa, pb) =
+                    if along_y { (Vec2::new(at, lo.y + t0), Vec2::new(at, lo.y + t1)) } else { (Vec2::new(lo.x + t0, at), Vec2::new(lo.x + t1, at)) };
+                let mut p = Piece::new("framing", "joist", gm.item.clone(), level, gm.src.clone());
+                p.host = Some(host);
+                p.size = inches_text(gm.depth_in);
+                p.ty = gm.ty.clone();
+                p.length_ft = pa.dist(pb) / upf;
+                if gm.plies > 1.0 {
+                    p.qty = gm.plies;
+                }
+                p = p
+                    .with("spacing_in", num_text(gm.spacing_in), gm.src.clone())
+                    .with("depth_in", num_text(gm.depth_in), gm.src.clone())
+                    .with("nominal", gm.size.clone(), gm.src.clone())
+                    .computed("framed_as", "where the framing layout draws no member");
+                p.derived = gm.derived.clone();
+                p.inferred = gm.inferred.clone();
+                p.blocks.push(Block::new(pa, pb, mw, zb, zt));
+                batch.push(p);
+                made += 1;
+            }
+            at += step;
+        }
+        if made > 0 {
+            built += made;
+            areas += 1;
+            area_sf += area / (upf * upf);
+        }
+    }
+    if built > 0 {
+        let from = match (&gm.derived, usable.len()) {
+            (Some(_), 1) => {
+                format!("the framing plan's {} @ {}\" o.c. ({})", gm.size, num_text(gm.spacing_in), gm.src.doc.as_deref().unwrap_or_default())
+            }
+            (Some(_), k) => format!(
+                "the framing plan's {} @ {}\" o.c. ({}), the first of the {k} it labels over areas",
+                gm.size,
+                num_text(gm.spacing_in),
+                gm.src.doc.as_deref().unwrap_or_default()
+            ),
+            (None, _) => format!("the floor's joists by the rule, no framing plan labelling other members ({GAP_RULE})"),
+        };
+        batch
+            .notes
+            .push(format!("{level}: {built} members framed where its framing layout draws none ({areas} areas, {} sf; {from})", area_sf.round()));
     }
 }
 
@@ -2016,6 +2398,74 @@ fn trusses(level: &str, host: Handle, polys: &[Vec<Vec2>], z: f64, r: &Rules, up
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6742: a floor 40' x 21' (1 unit an inch) whose layout frames a south and a north bay
+    /// (joists along x every 24") and leaves a corridor between them. The corridor is framed
+    /// the short way (along y) at the area member's spacing, flush with the layout's top, derived
+    /// from its note; a stair box in it stays open; the narrow strip the layout leaves along the
+    /// north wall is no gap. With no area member, the floor's joists frame it, inferred by the rule.
+    #[test]
+    fn the_area_a_layout_leaves_out_is_framed_the_short_way() {
+        let upf = 12.0;
+        let polys = vec![vec![Vec2::new(0.0, 0.0), Vec2::new(480.0, 0.0), Vec2::new(480.0, 252.0), Vec2::new(0.0, 252.0)]];
+        let mut members = Vec::new();
+        // South bay: joists at y 12..84; north bay at y 168..216 (the strip their reach leaves
+        // along the north edge, about 21", is narrower than a gap).
+        for y in (12..=96).step_by(24).chain((168..=228).step_by(24)) {
+            members.push((Vec2::new(1.0, y as f64), Vec2::new(479.0, y as f64), 2.5));
+        }
+        let fj = FloorJoists {
+            member: "joist".into(),
+            depth: 14.0,
+            depth_src: Source::computed(),
+            depth_from: "level",
+            design_depth: None,
+            spacing: 24.0,
+            spacing_src: Source::computed(),
+            series: String::new(),
+            src: Source::computed(),
+        };
+        let area = vec![cadaddy_walk3d::AreaMember {
+            size: "2X8".into(),
+            width_in: 1.5,
+            depth_in: 7.25,
+            spacing_in: 16.0,
+            plies: 1.0,
+            source: "S-2: 2X8 @ 16\" O.C.".into(),
+        }];
+        // A stair 10' along the corridor's middle.
+        let stair = vec![(Vec2::new(200.0, 100.0), Vec2::new(320.0, 170.0))];
+        let mut batch = Batch::default();
+        frame_the_gaps("2", Handle(1), &polys, &members, &stair, &area, &fj, 100.0, upf, &mut batch);
+        let ps = &batch.pieces;
+        assert!(!ps.is_empty(), "{:?}", batch.notes);
+        for p in ps {
+            let b = p.blocks.first().expect("a body");
+            assert!((b.a.x - b.b.x).abs() < 1e-9, "along y: {:?}", (b.a, b.b));
+            let (y0, y1) = (b.a.y.min(b.b.y), b.a.y.max(b.b.y));
+            assert!(y0 > 96.0 && y1 < 168.0, "inside the corridor: {y0} {y1}");
+            assert!(b.a.x < 200.0 || b.a.x > 320.0, "none over the stair: {}", b.a.x);
+            assert!((b.z1 - 100.0).abs() < 1e-9 && (b.z0 - (100.0 - 7.25)).abs() < 1e-9, "flush, 7 1/4\" deep");
+            assert_eq!(p.item, "7 1/4\" 2X8 joist");
+            assert!(p.derived.as_deref().is_some_and(|d| d.starts_with("S-2: 2X8 @ 16")) && p.inferred.is_none());
+        }
+        // 480" at 16" o.c. is 30 lines, less the stair's 120" (7 or 8 lines).
+        assert!((21..=24).contains(&ps.len()), "{} members: {:?}", ps.len(), batch.notes);
+        assert!(batch.notes.iter().any(|n| n.contains("2X8 @ 16")), "{:?}", batch.notes);
+        // No area member: the floor's 14" joists at 24", inferred.
+        let mut batch = Batch::default();
+        frame_the_gaps("2", Handle(1), &polys, &members, &[], &[], &fj, 100.0, upf, &mut batch);
+        assert_eq!(batch.pieces.len(), 20, "480\" at 24\" o.c.: {:?}", batch.notes);
+        assert!(batch.pieces.iter().all(|p| p.inferred.is_some() && p.derived.is_none() && p.size == "14\""));
+        // A floor the layout covers everywhere has no gap.
+        let mut full = members.clone();
+        for y in (120..=144).step_by(24) {
+            full.push((Vec2::new(1.0, y as f64), Vec2::new(479.0, y as f64), 2.5));
+        }
+        let mut batch = Batch::default();
+        frame_the_gaps("2", Handle(1), &polys, &full, &[], &area, &fj, 100.0, upf, &mut batch);
+        assert!(batch.pieces.is_empty(), "{:?}", batch.notes);
+    }
 
     #[test]
     fn strips_cover_the_whole_width_lapped_the_last_cut() {

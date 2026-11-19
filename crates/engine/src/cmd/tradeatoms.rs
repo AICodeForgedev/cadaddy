@@ -60,13 +60,16 @@ mod bearings;
 mod ceilboard;
 pub(crate) mod details;
 mod docs;
+mod finishfollow;
 mod firestopfollow;
 mod floors;
 pub(crate) mod headers;
 pub(crate) use floors::{clip_box, floor_top, roof_spans};
+pub(crate) use layout::sawn;
 mod layout;
 mod openings;
 mod rooms;
+mod scope;
 pub(crate) mod sections;
 pub(crate) mod shear;
 mod wallpacks;
@@ -74,6 +77,7 @@ mod walls;
 
 pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
 pub(crate) use docs::Fact;
+pub(crate) use finishfollow::{after_command as finishes_after_command, follow as finishes_follow};
 pub(crate) use firestopfollow::{
     Look as FirestopLook, after_command as firestops_after_command, after_step as firestops_after_step, follow_changed as firestops_follow_changed,
     seen_after_command as firestops_seen_after_command, steps_reset as firestops_steps_reset,
@@ -97,7 +101,7 @@ const LAYER_PREFIX: &str = "3D-Atoms-";
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("bim.atoms.build", "Lay Out Trade Pieces", run_build).long()
-            .params("{trades?: [concrete|framing|connectors|masonry|drywall|insulation|cladding|firestopping|finishes|openings|specialties] (default all; framing and connectors are built together)} → {pieces, byTrade: {trade: {kind: n}}, ms, notes, indexRows, shear_walls: [{level, from (the level whose plans tagged the lines it carries up), lines, tagged_ft, sheathed_ft, panels, holdowns, holdowns_tagged, stud_packs, pack_studs, sill_fasteners, lines_detail: [{mark, sheet, from, to, length_ft, walls, holdowns: [{at, by (its tag's mark, or rule)}]}]}] (null: the documents tag no shear wall)}: the built model's walls, floors, ceilings, rooms, doors and windows laid out again as their trades' pieces (model.build does this itself); the pieces of the trades named are replaced, the count index rebuilt"),
+            .params("{trades?: [concrete|framing|connectors|masonry|drywall|insulation|cladding|firestopping|finishes|openings|specialties] (default all; framing and connectors are built together), elements?: [handle] (the walls, ceilings, floors, rooms, doors whose pieces to lay out), rooms?: [number, name or room handle], levels?: [level], surface?: walls|ceilings|floors|roofs|openings (wall faces: walls)} → {pieces, byTrade: {trade: {kind: n}}, ms, notes, indexRows, shear_walls: [{level, from (the level whose plans tagged the lines it carries up), lines, tagged_ft, sheathed_ft, panels, holdowns, holdowns_tagged, stud_packs, pack_studs, sill_fasteners, lines_detail: [{mark, sheet, from, to, length_ft, walls, holdowns: [{at, by (its tag's mark, or rule)}]}]}] (null: the documents tag no shear wall)}: the built model's walls, floors, ceilings, rooms, doors and windows laid out again as their trades' pieces (model.build does this itself); the pieces of the trades named are replaced, the count index rebuilt. With a scope (elements, rooms, levels, surface; each narrows the others) only the pieces in it are replaced and every other piece and its edits stay: the answer adds {scope, laid, removed, kept (the trades' pieces outside the scope, untouched), keptHandMade, removedByTrade, bySurface: {surface: {removed, laid}}, byLevel: {level: {removed, laid}}, reconnected (links to kept pieces)}"),
         CommandSpec::new("bim.atoms.report", "Trade Pieces Report", run_report)
             .params("{level?, trade?, group_by?: kind|item (default kind)} → {levels: [{level, trades: [{trade, rows: [{kind, item?, count, pieces?, length_ft, area_sf?, volume_cf?, volume_cy?, weight_lb?}], waste_factor?}]}], totals: {trade: {kind: {count, pieces?, length_ft, area_sf?, volume_cy?, weight_lb?, with_waste?: {pieces, area_sf?, volume_cy?}}}}, compare: [{what, documents, source, model, model_query, difference_pct?}], answer_ms: {query: ms}, rules_from: {documents, defaults, project}}: per level and trade the pieces and their totals from the count index, beside the quantities the documents give")
             .noundo(),
@@ -405,8 +409,14 @@ pub(crate) struct Piece {
     pub touches: Vec<Handle>,
     /// Laid in by a rule where no document lists it: the rule (its provenance is inferred).
     pub inferred: Option<String>,
+    /// Laid out from a document's note by a rule (a framing plan's `2X8 @ 16" O.C.` over an
+    /// area): the note and the rule (its provenance is derived). `inferred` wins when both are set.
+    pub derived: Option<String>,
     /// A body that is not boxes (a slab's outline, a room's floor).
     pub custom: Option<Mesh>,
+    /// The stacking move of the level it was laid on, for a piece with no host laid in a model
+    /// already stacked (a riser's floor firestop): recorded as its host's would be.
+    pub stacked: Option<Vec2>,
 }
 
 impl Piece {
@@ -539,6 +549,8 @@ pub(crate) struct Emitted {
     pub by_trade: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
     /// The elements made, in the batch's order.
     pub made: Vec<Handle>,
+    /// Each piece's element, by its index in the batch (None: it made none).
+    pub each: Vec<Option<Handle>>,
 }
 
 /// The batch's pieces into the model, each an element on its trade's layer (created off) with
@@ -578,12 +590,17 @@ pub(crate) fn emit(d: &mut Drawing, batch: &Batch) -> Emitted {
         let mut tags = tags;
         // Laid out over its host as built (stacked): the host's stacking move with it, so a view
         // or export that stacks the levels never moves the piece twice (Q6689).
-        let stacked = p.host.and_then(|h| d.model.get(h)).map(|e| super::bspec::stacked_by(e)).filter(|o| o.is_finite() && o.len() > 1e-9);
+        let stacked = p
+            .stacked
+            .or_else(|| p.host.and_then(|h| d.model.get(h)).map(|e| super::bspec::stacked_by(e)))
+            .filter(|o| o.is_finite() && o.len() > 1e-9);
         if let Some(o) = stacked {
             tags.push(t(1000, format!("{}:{},{}", super::bspec::STACKED, o.x, o.y)));
         }
         if let Some(basis) = &p.inferred {
             tags.extend(super::provenance::tags(cadaddy_walk3d::Made::Inferred, basis));
+        } else if let Some(basis) = &p.derived {
+            tags.extend(super::provenance::tags(cadaddy_walk3d::Made::Derived, basis));
         }
         let ps = piece_props(p);
         let xdata = props::write(&tags, &ps);
@@ -616,7 +633,7 @@ pub(crate) fn emit(d: &mut Drawing, batch: &Batch) -> Emitted {
             e.common.xdata = props::write(&e.common.xdata, &ps).into();
         });
     }
-    Emitted { by_trade, made: handles.into_iter().flatten().collect() }
+    Emitted { by_trade, made: handles.iter().copied().flatten().collect(), each: handles }
 }
 
 /// A piece's properties.
@@ -751,14 +768,27 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<S
     let rules = Rules::of(d, sp);
     let (batch, shear_walls) = lay(d, sp, &rules, only);
     let emitted = emit(d, &batch);
+    // Each ceiling at the underside of its last board layer as laid, what hangs from it flush
+    // with it, their boxes on the boards (Q6806).
+    let finish = super::ceilfinish::settle(d, sp);
     let rows = super::mepatoms::reindex(d);
     let total: usize = emitted.by_trade.values().flat_map(|m| m.values()).sum();
+    let mut checks = batch.checks;
+    // Every firestop checked against its penetrant and the assembly it seals, the failing ones
+    // laid again (Q6815).
+    if only.is_none_or(|o| o.contains("firestopping")) {
+        let c = firestopfollow::check_and_relay(d, sp);
+        if c.checked > 0 {
+            checks.insert("firestops".into(), c.json());
+        }
+    }
     json!({
+        "ceilingFinish": finish,
         "tradePieces": total,
         "tradePiecesByTrade": emitted.by_trade,
         "tradeNotes": batch.notes.iter().take(40).collect::<Vec<_>>(),
         "tradesMissing": batch.missing,
-        "tradeChecks": batch.checks,
+        "tradeChecks": checks,
         "tradeIndexRows": rows,
         "tradeMs": (started.elapsed().as_secs_f64() * 1000.0).round(),
         "shearWalls": shear_walls,
@@ -778,9 +808,15 @@ pub(crate) fn ceiling_under_framing_in(sp: &BuildingSpec, room: &cadaddy_walk3d:
 /// frame the openings layout gives them), and the shear walls' report (null: none laid).
 /// `only`: the trades (none: all).
 fn lay(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&BTreeSet<String>>) -> (Batch, Value) {
+    lay_focused(d, sp, rules, only, None)
+}
+
+/// [`lay`], of the focus's walls, rooms and ceilings only (none: all).
+fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&BTreeSet<String>>, focus: Option<Focus>) -> (Batch, Value) {
     let want = |t: &str| only.is_none_or(|o| o.contains(t));
     let mut batch = Batch::default();
-    let ctx = Ctx::new(d, sp, want("framing"));
+    let mut ctx = Ctx::new(d, sp, want("framing"));
+    ctx.focus = focus;
     if want("framing") || want("drywall") || want("insulation") || want("masonry") || want("cladding") || want("finishes") {
         walls::lay_out(d, sp, rules, &ctx, &mut batch, &want);
     }
@@ -934,15 +970,67 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
     let started = web_time::Instant::now();
     let rules = Rules::of(d, sp);
     let (batch, _) = lay(d, sp, &rules, None);
-    let mine: Vec<usize> =
-        (0..batch.pieces.len()).filter(|i| batch.pieces.get(*i).and_then(|p| p.host).is_some_and(|h| walls.contains_key(&h))).collect();
     let hosts: HashMap<String, Handle> = walls.keys().map(|h| (h.hex(), *h)).collect();
-    // The pieces on those walls now.
+    let r = replace_on(d, &batch, &hosts, None, true);
+    // A kept piece is the new type's now.
+    for (h, i) in &r.kept {
+        let Some(p) = batch.pieces.get(*i) else { continue };
+        let _ = d.modify_entity(*h, |e| {
+            let mut ps = props::read(&e.common.xdata);
+            for key in ["wall_type", "fire_rating"] {
+                match p.extra.iter().find(|(k, ..)| *k == key) {
+                    Some((_, v, src)) => {
+                        ps.set(key, Prop::new(v.clone(), src.clone()));
+                    }
+                    None => {
+                        ps.remove(key);
+                    }
+                }
+            }
+            e.common.xdata = props::write(&e.common.xdata, &ps).into();
+        });
+    }
+    let laid: usize = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
+    let types: BTreeSet<&str> = walls.values().map(String::as_str).collect();
+    json!({
+        "walls": walls.len(),
+        "types": types,
+        "removed": r.gone,
+        "laid": laid,
+        "keptHandEdited": r.kept.len(),
+        "handEditedRemoved": r.hand_gone,
+        "byTrade": r.emitted.by_trade,
+        "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
+    })
+}
+
+/// What [`replace_on`] did.
+struct Replaced {
+    /// Pieces removed (laid by a layout, or edited by hand with no like piece in the new one).
+    gone: usize,
+    /// Hand-edited pieces kept, and the new piece each stands for (left out).
+    kept: Vec<(Handle, usize)>,
+    hand_gone: usize,
+    emitted: Emitted,
+}
+
+/// The pieces on `hosts` (of `trade`, or any) replaced by the new layout's on them in `batch`: a
+/// piece edited or placed by hand stays where the new layout has the same piece (same trade,
+/// kind, item and face: its nearest one is left out for it), else it goes; the new pieces go in,
+/// linked among themselves as laid out, and the index follows.
+fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, trade: Option<&str>, reindex: bool) -> Replaced {
+    let host_set: std::collections::HashSet<Handle> = hosts.values().copied().collect();
+    let mine: Vec<usize> = (0..batch.pieces.len())
+        .filter(|i| batch.pieces.get(*i).is_some_and(|p| p.host.is_some_and(|h| host_set.contains(&h)) && trade.is_none_or(|t| p.trade == t)))
+        .collect();
     let mut gone: Vec<Handle> = Vec::new();
     let mut kept: Vec<(Handle, usize)> = Vec::new();
     let mut left_out: BTreeSet<usize> = BTreeSet::new();
     let mut hand_gone = 0usize;
     for e in d.model.iter().filter(|e| is_trade_piece(e)).take(MAX_ELEMENTS) {
+        if trade.is_some_and(|t| trade_of(e).as_deref() != Some(t)) {
+            continue;
+        }
         let ps = props::read(&e.common.xdata);
         let Some(host) = ps.get("host").and_then(|p| hosts.get(p.text().trim()).copied()) else { continue };
         if !super::overrides::hand_edited(e) {
@@ -980,25 +1068,6 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
     for h in &gone {
         d.model.remove(*h);
     }
-    // A kept piece is the new type's now.
-    for (h, i) in &kept {
-        let Some(p) = batch.pieces.get(*i) else { continue };
-        let _ = d.modify_entity(*h, |e| {
-            let mut ps = props::read(&e.common.xdata);
-            for key in ["wall_type", "fire_rating"] {
-                match p.extra.iter().find(|(k, ..)| *k == key) {
-                    Some((_, v, src)) => {
-                        ps.set(key, Prop::new(v.clone(), src.clone()));
-                    }
-                    None => {
-                        ps.remove(key);
-                    }
-                }
-            }
-            e.common.xdata = props::write(&e.common.xdata, &ps).into();
-        });
-    }
-    // The new type's pieces, linked among themselves as laid out.
     let take: Vec<usize> = mine.into_iter().filter(|i| !left_out.contains(i)).collect();
     let at: HashMap<usize, usize> = take.iter().enumerate().map(|(n, i)| (*i, n)).collect();
     let mut sub = Batch::default();
@@ -1009,17 +1078,36 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
         sub.pieces.push(p);
     }
     let emitted = emit(d, &sub);
-    super::mepatoms::reindex(d);
-    let laid: usize = emitted.by_trade.values().flat_map(|m| m.values()).sum();
-    let types: BTreeSet<&str> = walls.values().map(String::as_str).collect();
+    if reindex {
+        super::mepatoms::reindex(d);
+    }
+    Replaced { gone: gone.len(), kept, hand_gone, emitted }
+}
+
+/// Lay the finishes of the focus's walls, rooms and ceilings again (Q6816): their flooring,
+/// base, wall and ceiling paint, tiles and grid from the walls, doors and ceilings as they are
+/// now; the ones laid before on them replaced ([`replace_on`]). `reindex`: the count index built
+/// again (outside a command; after one, its own pass updates the index by what changed). What it
+/// did.
+pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus, reindex: bool) -> Value {
+    let started = web_time::Instant::now();
+    let hosts: HashMap<String, Handle> = focus.hosts().into_iter().map(|h| (h.hex(), h)).collect();
+    if hosts.is_empty() {
+        return json!({"removed": 0, "laid": 0});
+    }
+    let rules = Rules::of(d, sp);
+    let only: BTreeSet<String> = ["finishes".to_string()].into_iter().collect();
+    let (walls, rooms, ceilings) = (focus.walls.len(), focus.rooms.len(), focus.ceilings.len());
+    let (batch, _) = lay_focused(d, sp, &rules, Some(&only), Some(focus));
+    let r = replace_on(d, &batch, &hosts, Some("finishes"), reindex);
+    let laid: usize = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
     json!({
-        "walls": walls.len(),
-        "types": types,
-        "removed": gone.len(),
+        "walls": walls,
+        "rooms": rooms,
+        "ceilings": ceilings,
+        "removed": r.gone,
         "laid": laid,
-        "keptHandEdited": kept.len(),
-        "handEditedRemoved": hand_gone,
-        "byTrade": emitted.by_trade,
+        "keptHandEdited": r.kept.len(),
         "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })
 }
@@ -1077,6 +1165,7 @@ pub(crate) fn framing_members(d: &Drawing, sp: &BuildingSpec) -> Vec<Member> {
         units: InWallIndex::default(),
         ceilings: Vec::new(),
         over: Default::default(),
+        focus: None,
     };
     let mut batch = Batch::default();
     floors::lay_out(d, sp, &rules, &ctx, &mut batch, &|t: &str| t == "framing");
@@ -1126,6 +1215,24 @@ pub(crate) struct Ctx {
     /// The floors' and roof's framing members ([`framing_members`]), laid out once when a layout
     /// first asks: the walls stop under them (Q6768), the ceilings hang from them (Q6776).
     over: std::sync::OnceLock<walls::heads::Over>,
+    /// The walls, rooms and ceilings a layout lays out (Q6816: what an edit changed); none:
+    /// every one.
+    pub focus: Option<Focus>,
+}
+
+/// The elements a layout lays out when it follows an edit (Q6816): the walls whose faces, the
+/// rooms whose floors and the ceilings whose undersides are finished again.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Focus {
+    pub walls: std::collections::HashSet<Handle>,
+    pub rooms: std::collections::HashSet<Handle>,
+    pub ceilings: std::collections::HashSet<Handle>,
+}
+
+impl Focus {
+    fn hosts(&self) -> std::collections::HashSet<Handle> {
+        self.walls.iter().chain(&self.rooms).chain(&self.ceilings).copied().collect()
+    }
 }
 
 /// A built ceiling's or soffit's underside: its level, its plan outline(s) and its height
@@ -1406,13 +1513,24 @@ impl Ctx {
         }
         let in_wall = InWallIndex::new(in_wall, upf);
         let units = InWallIndex::new(units, upf);
-        Ctx { upf, rooms, devices, in_wall, units, ceilings, over: Default::default() }
+        Ctx { upf, rooms, devices, in_wall, units, ceilings, over: Default::default(), focus: None }
     }
 
     /// The floors' and roof's framing members (joists, trusses, rims) as this build lays them
     /// out, indexed in plan: laid out the first time a layout asks, then kept.
     fn over(&self, d: &Drawing, sp: &BuildingSpec) -> &walls::heads::Over {
         self.over.get_or_init(|| walls::heads::Over::new(framing_members(d, sp), self.upf))
+    }
+
+    /// Whether a layout lays out this wall (room, ceiling): every one, or the focus's.
+    pub(crate) fn lays_wall(&self, h: Handle) -> bool {
+        self.focus.as_ref().is_none_or(|f| f.walls.contains(&h))
+    }
+    pub(crate) fn lays_room(&self, h: Handle) -> bool {
+        self.focus.as_ref().is_none_or(|f| f.rooms.contains(&h))
+    }
+    pub(crate) fn lays_ceiling(&self, h: Handle) -> bool {
+        self.focus.as_ref().is_none_or(|f| f.ceilings.contains(&h))
     }
 
     /// The room of a level a plan point is in.
@@ -1460,10 +1578,17 @@ fn trades_param(cmd: &str, p: &Value) -> Result<Option<BTreeSet<String>>> {
 fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "bim.atoms.build";
     let only = trades_param(CMD, p)?;
+    let scope = scope::Scope::param(CMD, p)?;
     let (sp, _) = super::bspec::current(s, CMD)?;
     let d = s.doc_mut()?;
     if !d.model.iter().any(|e| super::wallgen::made_as(e).as_deref() == Some("wall")) {
         return Err(bad(CMD, "the model has no built walls: build it first (model.build)"));
+    }
+    // A scope (Q6820): only its pieces are replaced.
+    if let Some(sc) = scope {
+        let out = scope::build(d, &sp, only.as_ref(), &sc);
+        s.touch();
+        return Ok(out);
     }
     let removed = remove(d, only.as_ref());
     let r = build(d, &sp, only.as_ref());
@@ -1478,6 +1603,7 @@ fn run_build(s: &mut Session, p: &Value) -> Result<Value> {
         "checks": r["tradeChecks"],
         "indexRows": r["tradeIndexRows"],
         "shear_walls": r["shearWalls"],
+        "ceiling_finish": r["ceilingFinish"],
     }))
 }
 

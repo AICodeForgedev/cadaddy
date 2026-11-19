@@ -1810,6 +1810,28 @@ const MAX_ROOM_SF: f64 = 50_000.0;
 /// Most tags traced again on the built walls per build.
 const MAX_RETRACE: usize = 5_000;
 
+/// How far (inches) a traced room's edge looks for the face of its wall as built.
+const FIT_REACH_IN: f64 = 12.0;
+
+/// Fit each traced room to the room-side faces of the walls built round it
+/// ([`super::roomfit::fit`]); how many moved.
+fn fit_rooms_to_walls(d: &Drawing, rooms: &mut [Traced], upf: f64) -> usize {
+    let reach = FIT_REACH_IN * upf / 12.0;
+    let mut faces: std::collections::HashMap<String, super::roomfit::Faces> = std::collections::HashMap::new();
+    let mut n = 0usize;
+    for t in rooms.iter_mut().take(MAX_ROOMS * 10) {
+        let key = t.level.trim().to_ascii_uppercase();
+        let f = faces.entry(key).or_insert_with(|| super::roomfit::Faces::of_level(d, &t.level, None, reach));
+        if let Some(fit) = super::roomfit::fit(&t.outline, f, reach, upf) {
+            t.outline = fit.outline;
+            t.cached_area = cadaddy_geom::shoelace(&t.outline).abs();
+            t.cached_bounds = cadaddy_geom::Bounds2::from_points(t.outline.iter().copied());
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Lines along the edges of the spec's circulation spaces (`sp.circulation`), so a room traced
 /// on the drawing stops at a corridor, a stair or a hoistway.
 fn add_circulation_edges(d: &mut Drawing, sp: &BuildingSpec) {
@@ -2323,7 +2345,7 @@ fn one_room_per_floor(rooms: &mut Vec<Traced>) -> usize {
 }
 
 /// A floor face over a polygon at `z`, facing up.
-fn floor_face(poly: &[Vec2], z: f64) -> Option<Mesh> {
+pub(crate) fn floor_face(poly: &[Vec2], z: f64) -> Option<Mesh> {
     let mut ring: Vec<Vec2> = poly.to_vec();
     if ring.len() > 1 && ring.first().zip(ring.last()).is_some_and(|(a, b)| a.dist(*b) < 1e-9) {
         ring.pop();
@@ -2843,6 +2865,12 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     if twice > 0 {
         notes.push(format!("{twice} room(s) traced twice over one floor (one label's trace got out into the next room): one room each."));
     }
+    // Each room on the room-side faces of its walls as built (Q6816): a wall built off the
+    // plan's lines (its type's thickness, an edit) moves the room's edge with it.
+    let fitted = fit_rooms_to_walls(s.doc()?, &mut rooms, upf);
+    if fitted > 0 {
+        notes.push(format!("{fitted} room(s) fitted to the room-side faces of their walls as built (built off the plan's lines)."));
+    }
     build_step(s, "rooms validated", build_start);
     s.event("build.progress", json!({"step": "validate_rooms_done", "rooms": rooms.len()}));
     let mark = |step: &str| super::guided::progress_line(&format!("  model.build: {step} at {:.1} s", build_start.elapsed().as_secs_f64()));
@@ -3055,6 +3083,18 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
         d.building_spec = Some(stored.to_json()).into();
     }
     mark("air terminals in the ceilings");
+    // Every gravity drain falling toward its outlet (Q6760), after each step that lays or moves
+    // runs (the underground plan's, the gear's dedicated space); the drawing's spec takes the
+    // same falls.
+    let (fell, falls) = super::plumbing::settle_falls(&mut sp, &super::guided::same_storey);
+    if fell
+        && let Some(mut stored) = d.building_spec.as_deref().and_then(|t| BuildingSpec::from_json(t).ok())
+        && super::plumbing::settle_falls(&mut stored, &super::guided::same_storey).0
+    {
+        d.building_spec = Some(stored.to_json()).into();
+    }
+    r["gravity_falls"] = falls;
+    mark("gravity drains' falls");
     // Duct, pipe and conduit runs of the shown systems.
     let mep = super::mep::build_with(d, &sp, true);
     mark("MEP runs");
@@ -3467,7 +3507,7 @@ pub(crate) fn ear_clip(poly: &[Vec2]) -> Vec<[usize; 3]> {
 }
 
 /// A flat polygon at height `z`, facing down (a ceiling seen from the room).
-fn flat(poly: &[Vec2], z: f64) -> Option<Mesh> {
+pub(crate) fn flat(poly: &[Vec2], z: f64) -> Option<Mesh> {
     let tris = ear_clip(poly);
     if tris.is_empty() {
         return None;

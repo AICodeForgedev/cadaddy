@@ -2698,6 +2698,8 @@ struct Piece {
     b: Vec2,
     z0: f64,
     z1: f64,
+    /// A segment's fall from `a` to `b` (drawing units): a gravity drain's slope (Q6760).
+    fall: f64,
     kind: FittingKind,
     /// The size, inches `[w, h]`.
     size_a: [f64; 2],
@@ -2710,10 +2712,15 @@ struct Piece {
 impl Piece {
     fn segment(a: Vec2, b: Vec2, z0: f64, z1: f64, size: [f64; 2]) -> Self {
         let d = if a.dist(b) > 1e-9 { (b - a) * (1.0 / a.dist(b)) } else { Vec2::new(1.0, 0.0) };
-        Piece { a, b, z0, z1, kind: FittingKind::Segment, size_a: size, dir_in: d, dir_out: d }
+        Piece { a, b, z0, z1, fall: 0.0, kind: FittingKind::Segment, size_a: size, dir_in: d, dir_out: d }
+    }
+    /// The segment falling `fall` (drawing units) from `a` to `b`.
+    fn falling(mut self, fall: f64) -> Self {
+        self.fall = if fall.is_finite() { fall.max(0.0) } else { 0.0 };
+        self
     }
     fn fitting(center: Vec2, z0: f64, z1: f64, kind: FittingKind, size: [f64; 2], dir_in: Vec2, dir_out: Vec2) -> Self {
-        Piece { a: center, b: center, z0, z1, kind, size_a: size, dir_in, dir_out }
+        Piece { a: center, b: center, z0, z1, fall: 0.0, kind, size_a: size, dir_in, dir_out }
     }
     fn is_fitting(&self) -> bool {
         self.kind != FittingKind::Segment
@@ -2762,6 +2769,33 @@ fn with_elevation(x: Vec<RawTag>, m: &Mesh, floor: f64, upf: f64, vertical: bool
     cadaddy_doc::props::write(&x, &ps)
 }
 
+/// A sloped drain's piece (Q6760): its fall per foot and its inverts where it starts (upstream)
+/// and ends (feet above its level's floor), from its run, so the field sees how it falls.
+fn with_fall(x: Vec<RawTag>, run: &MepRun, upf: f64) -> Vec<RawTag> {
+    use super::propfill::WithNote;
+    let s = run.slope_in_per_ft;
+    if !(s.is_finite() && s > 0.0) || run.top_ft.is_some() || run.points.len() < 2 || super::plumbing::bottoms_carry_fall(run) {
+        return x;
+    }
+    let k = run.points.len() - 2;
+    let l = match (run.points.get(k), run.points.get(k + 1)) {
+        (Some(a), Some(b)) => (b[0] - a[0]).hypot(b[1] - a[1]),
+        _ => 0.0,
+    };
+    let start = run.bottoms_ft.first().copied().unwrap_or(0.0);
+    let end = run.bottoms_ft.get(k).or(run.bottoms_ft.last()).copied().unwrap_or(start) - super::plumbing::segment_fall_ft(run, l, upf);
+    if !(start.is_finite() && end.is_finite()) {
+        return x;
+    }
+    let src = super::propfill::source_said(&run.height_source, &run.source_sheet);
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let mut ps = cadaddy_doc::props::read(&x);
+    ps.set("slope", cadaddy_doc::props::Prop::new(s, src.clone()).with_unit("in/ft").with_note("falls toward its outlet"));
+    ps.set("invert_start", cadaddy_doc::props::Prop::new(r3(start), src.clone()).with_unit("ft").with_note("upstream invert, above the level"));
+    ps.set("invert_end", cadaddy_doc::props::Prop::new(r3(end), src).with_unit("ft").with_note("downstream invert, above the level"));
+    cadaddy_doc::props::write(&x, &ps)
+}
+
 /// A drainage pipe's invert on its built segment (Q6761): `invert` the inside bottom of the bore
 /// at its upstream end, `invert_end` at its downstream end where that is lower, feet above its
 /// level's floor, where its height came from. A run's bottom is its bore's bottom, so a printed
@@ -2792,7 +2826,6 @@ fn with_invert(x: Vec<RawTag>, r: &MepRun) -> Vec<RawTag> {
     }
     cadaddy_doc::props::write(&x, &ps)
 }
-
 fn pieces(run: &MepRun, base_z: f64, upf: f64, skip: &[Vec2]) -> (Vec<Piece>, PieceCounts) {
     let h = depth_in(run.size_in) / 12.0 * upf;
     let pts: Vec<Vec2> = run.points.iter().take(MAX_SEGS).map(|p| Vec2::new(p[0], p[1])).collect();
@@ -2800,13 +2833,16 @@ fn pieces(run: &MepRun, base_z: f64, upf: f64, skip: &[Vec2]) -> (Vec<Piece>, Pi
     let bottom = |i: usize| base_z + run.bottoms_ft.get(i).copied().unwrap_or(0.0) * upf;
     let at = |i: usize| pts.get(i).copied().unwrap_or(Vec2::ZERO);
     let dir = |i: usize| unit(at(i), at(i + 1));
+    // A gravity drain's segment falls along it (Q6760): its end that much under its start.
+    let fall = |i: usize| super::plumbing::segment_fall_ft(run, at(i).dist(at(i + 1)), upf) * upf;
+    let end = |i: usize| bottom(i) - fall(i);
     let skipped = |p: Vec2| skip.iter().any(|q| q.dist(p) <= 1e-6 * upf.max(1.0));
     let mut out = Vec::new();
     let mut counts = PieceCounts::default();
     for i in 0..nseg {
         if dir(i).is_some() {
             let z = bottom(i);
-            out.push(Piece::segment(at(i), at(i + 1), z, z + h, run.size_in));
+            out.push(Piece::segment(at(i), at(i + 1), z, z + h, run.size_in).falling(fall(i)));
         }
     }
     let mut corner = |out: &mut Vec<Piece>, p: Vec2, zs: &[f64], din: Option<Vec2>, dout: Option<Vec2>| {
@@ -2838,14 +2874,14 @@ fn pieces(run: &MepRun, base_z: f64, upf: f64, skip: &[Vec2]) -> (Vec<Piece>, Pi
             let mut zs: Vec<f64> = (i..j).map(bottom).collect();
             let before = i.checked_sub(1);
             let after = (j < nseg).then_some(j);
-            zs.extend(before.map(bottom));
+            zs.extend(before.map(end));
             zs.extend(after.map(bottom));
             corner(&mut out, at(i), &zs, before.and_then(dir), after.and_then(dir));
             i = j;
             continue;
         }
         if i + 1 < nseg && dir(i + 1).is_some() {
-            corner(&mut out, at(i + 1), &[bottom(i), bottom(i + 1)], dir(i), dir(i + 1));
+            corner(&mut out, at(i + 1), &[end(i), bottom(i + 1)], dir(i), dir(i + 1));
         }
         i += 1;
     }
@@ -2897,6 +2933,11 @@ impl RunGeo<'_> {
     fn bottom(&self, i: usize, upf: f64) -> f64 {
         self.base_z + self.run.bottoms_ft.get(i).copied().unwrap_or(0.0) * upf
     }
+    /// The bottom at `q` on segment `i`: a gravity drain's fallen from the segment's start.
+    fn bottom_at(&self, i: usize, q: Vec2, upf: f64) -> f64 {
+        let along = self.pts.get(i).map_or(0.0, |a| a.dist(q));
+        self.bottom(i, upf) - super::plumbing::segment_fall_ft(self.run, along, upf) * upf
+    }
     fn h(&self, upf: f64) -> f64 {
         depth_in(self.run.size_in) / 12.0 * upf
     }
@@ -2916,7 +2957,8 @@ impl RunGeo<'_> {
         let first_dir = (0..nseg).find_map(|i| unit(self.pts.get(i).copied()?, self.pts.get(i + 1).copied()?));
         let last_dir = (0..nseg).rev().find_map(|i| unit(self.pts.get(i + 1).copied()?, self.pts.get(i).copied()?));
         let h = self.h(upf);
-        let (b0, b1) = (self.bottom(0, upf), self.bottom(nseg - 1, upf));
+        let last = self.pts.last().copied().unwrap_or(Vec2::ZERO);
+        let (b0, b1) = (self.bottom(0, upf), self.bottom_at(nseg - 1, last, upf));
         let mut out = Vec::new();
         // Each end at its own segment's height; a vertical end (zero-length segments) has no
         // direction.
@@ -3001,7 +3043,7 @@ fn joints(geo: &[RunGeo], upf: f64) -> (Vec<Joint>, Vec<Vec<Vec2>>, Vec<(usize, 
             let Some(g) = geo.get(ri).filter(|_| ri != e.run) else { continue };
             let (Some(a), Some(b)) = (g.pts.get(si), g.pts.get(si + 1)) else { continue };
             let (dist, q) = seg_near(e.at, *a, *b);
-            let z = g.bottom(si, upf);
+            let z = g.bottom_at(si, q, upf);
             if dist > half(g.run.size_in) + inch || !overlaps(e.z0, e.z1, z, z + g.h(upf), upf) {
                 continue;
             }
@@ -3065,7 +3107,7 @@ fn joints(geo: &[RunGeo], upf: f64) -> (Vec<Joint>, Vec<Vec<Vec2>>, Vec<(usize, 
         // The main run on both sides of the point.
         let Some(si) = g.pts.windows(2).position(|w| w[0].dist(w[1]) > 1e-9 && seg_near(q, w[0], w[1]).0 <= 1e-6 * upf.max(1.0)) else { continue };
         let (a, b) = (g.pts.get(si).copied().unwrap_or(q), g.pts.get(si + 1).copied().unwrap_or(q));
-        let z = g.bottom(si, upf);
+        let z = g.bottom_at(si, q, upf);
         let mut je: Vec<RunEnd> = Vec::new();
         for d in [unit(q, b).or_else(|| unit(a, b)), unit(q, a).or_else(|| unit(b, a))] {
             je.push(RunEnd { run: main, at: q, z0: z, z1: z + g.h(upf), size: g.run.size_in, into: d });
@@ -3146,6 +3188,11 @@ const ROUND_SIDES: u32 = 12;
 
 /// Add a straight round duct/pipe segment to the mesh (n-sided tube).
 fn add_round_segment(m: &mut Mesh, a: Vec2, b: Vec2, radius: f64, z0: f64, z1: f64) {
+    add_round_segment_falling(m, a, b, radius, z0, z1, 0.0);
+}
+
+/// [`add_round_segment`] with its `b` end `fall` lower than its `a` end (a sloped drain).
+fn add_round_segment_falling(m: &mut Mesh, a: Vec2, b: Vec2, radius: f64, z0: f64, z1: f64, fall: f64) {
     let len = a.dist(b);
     if len <= 1e-9 || radius <= 1e-9 {
         return;
@@ -3153,13 +3200,14 @@ fn add_round_segment(m: &mut Mesh, a: Vec2, b: Vec2, radius: f64, z0: f64, z1: f
     let u = (b - a) * (1.0 / len);
     let n = Vec2::new(-u.y, u.x);
     let zc = (z0 + z1) / 2.0;
+    let fall = if fall.is_finite() { fall } else { 0.0 };
     let base = u32::try_from(m.vertices.len()).unwrap_or(u32::MAX);
     let sides = ROUND_SIDES;
-    for end in [a, b] {
+    for (end, dz) in [(a, 0.0), (b, fall)] {
         for k in 0..sides {
             let t = f64::from(k) * std::f64::consts::TAU / f64::from(sides);
             let q = end + n * (radius * t.cos());
-            m.vertices.push(Vec3::new(q.x, q.y, zc + radius * t.sin()));
+            m.vertices.push(Vec3::new(q.x, q.y, zc - dz + radius * t.sin()));
         }
     }
     for k in 0..sides {
@@ -3417,12 +3465,32 @@ pub(crate) fn add_upright_cylinder(m: &mut Mesh, c: Vec2, r: f64, z0: f64, z1: f
 fn piece_mesh(m: &mut Mesh, p: &Piece, upf: f64) {
     let w = p.size_a[0] / 12.0 * upf;
     match p.kind {
-        FittingKind::Segment if p.is_round() => add_round_segment(m, p.a, p.b, w / 2.0, p.z0, p.z1),
+        FittingKind::Segment if p.is_round() => add_round_segment_falling(m, p.a, p.b, w / 2.0, p.z0, p.z1, p.fall),
+        FittingKind::Segment if p.fall > 0.0 => add_box_falling(m, p.a, p.b, w, p.z0, p.z1, p.fall),
         FittingKind::Segment => super::wallgen::add_box(m, p.a, p.b, w, p.z0, p.z1),
         FittingKind::Elbow => add_elbow(m, p.a, w, p.z0, p.z1, p.dir_in, p.dir_out, p.is_round()),
         FittingKind::Drop => add_drop_fitting(m, p.a, w, depth_in(p.size_a) / 12.0 * upf, p.z0, p.z1, p.dir_in, p.is_round()),
         FittingKind::Tee | FittingKind::Cross | FittingKind::Transition | FittingKind::Reducer => {}
     }
+}
+
+/// A box `t` wide from `a` to `b`, `z0` to `z1` at `a` and `fall` lower at `b` (a sloped
+/// rectangular drain).
+fn add_box_falling(m: &mut Mesh, a: Vec2, b: Vec2, t: f64, z0: f64, z1: f64, fall: f64) {
+    let len = a.dist(b);
+    if !(len > 1e-9 && t > 1e-9 && z1 > z0 && fall.is_finite()) {
+        return;
+    }
+    let u = (b - a) * (1.0 / len);
+    let n = u.perp() * (t / 2.0);
+    let base = u32::try_from(m.vertices.len()).unwrap_or(u32::MAX);
+    for z in [z0, z1] {
+        for (p, dz) in [(a - n, 0.0), (b - n, fall), (b + n, fall), (a + n, 0.0)] {
+            m.vertices.push(Vec3::new(p.x, p.y, z - dz));
+        }
+    }
+    let f = |v: [u32; 4]| MeshFace { v: v.iter().map(|i| base + i).collect(), hidden: 0 };
+    m.faces.extend([f([3, 2, 1, 0]), f([4, 5, 6, 7]), f([0, 1, 5, 4]), f([1, 2, 6, 5]), f([2, 3, 7, 6]), f([3, 0, 4, 7])]);
 }
 
 /// The spec's equipment as model elements: a box (or an upright cylinder) per scheduled item,
@@ -4023,7 +4091,9 @@ pub(crate) fn build_with(d: &mut Drawing, sp: &BuildingSpec, atoms: bool) -> Val
                 r,
             );
             let x = with_elevation(x, &seg_mesh, s.base_z, upf, false, Some(r));
-            let x = if matches!(sy.kind, MepKind::Pipe) { with_invert(x, r) } else { x };
+            // Its invert (Q6761), then its fall (Q6760): a sloped piece's downstream invert is
+            // where its last segment ends, past the bottom it starts at.
+            let x = if matches!(sy.kind, MepKind::Pipe) { with_fall(with_invert(x, r), r, upf) } else { with_fall(x, r, upf) };
             if let Ok(h) =
                 d.add(&Space::Model, Common { layer: layer.as_str().into(), xdata: x.into(), ..Common::default() }, EntityKind::Mesh(seg_mesh))
             {
@@ -4817,7 +4887,12 @@ mod tests {
         assert!((centre_ft - (-5.0 + 4.0 / 12.0)).abs() < 1e-6, "centreline = invert + half the 8 in bore: {centre_ft}");
         assert!((flat.1 / 12.0 - -5.0).abs() < 1e-6, "the bore's bottom at the invert: {}", flat.1 / 12.0);
         assert_eq!(num(&sloped.0, "invert"), Some(-5.0));
-        assert_eq!(num(&sloped.0, "invert_end"), Some(-5.25));
+        // Each bottom is its segment's upstream invert and the segment falls along its slope
+        // (Q6760), so the downstream invert is where the last segment ends, as built: -5.25 less
+        // 20 ft at 1/8 in/ft (Q6800 merge of Q6761 with Q6760).
+        let end = -5.25 - 0.125 / 12.0 * 20.0;
+        assert!(num(&sloped.0, "invert_end").is_some_and(|v| (v - end).abs() < 1e-3), "{:?} vs {end}", num(&sloped.0, "invert_end"));
+        assert!((sloped.1 / 12.0 - end).abs() < 1e-6, "the body ends at it: {}", sloped.1 / 12.0);
         assert_eq!(num(&water.0, "invert"), None, "a pressure pipe has no invert");
         let src = cadaddy_doc::props::read(&flat.0).get("invert").map(|p| p.source.clone());
         assert!(src.is_some_and(|s| !matches!(s.kind, cadaddy_doc::props::SourceKind::Default)), "where the printed invert came from");

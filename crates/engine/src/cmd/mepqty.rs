@@ -307,20 +307,23 @@ pub struct Takeoff {
 }
 
 /// A run's corner: an elbow (a turn in plan) or a drop (a change of height), with the plan turn
-/// in degrees. The same test `model.build` makes its fittings with.
+/// in degrees. The same test `model.build` makes its fittings with: a sloped drain's segment
+/// ends `falls[i]` (feet) under its start (Q6760), and a drop is only where the next segment
+/// starts at another height than that end (Q6800); its fall is length along the segment, never a
+/// drop at each corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Corner {
     Elbow(f64),
     Drop(f64),
 }
 
-fn corners(pts: &[Vec2], bottoms: &[f64]) -> Vec<Corner> {
+fn corners(pts: &[Vec2], bottoms: &[f64], falls: &[f64]) -> Vec<Corner> {
     let mut out = Vec::new();
     for (i, w) in pts.windows(3).enumerate() {
         let [a, b, c] = [w[0], w[1], w[2]];
         let (u, v) = (b - a, c - b);
         let turn = u.len() > 1e-9 && v.len() > 1e-9 && (u.cross(v) / (u.len() * v.len())).abs() > 0.09;
-        let z = bottoms.get(i).copied().unwrap_or(0.0);
+        let z = bottoms.get(i).copied().unwrap_or(0.0) - falls.get(i).copied().filter(|f| f.is_finite()).unwrap_or(0.0);
         let z2 = bottoms.get(i + 1).copied().unwrap_or(0.0);
         if (z2 - z).abs() > 1e-9 {
             out.push(Corner::Drop((z2 - z).abs()));
@@ -348,10 +351,27 @@ fn elbow_name(deg: f64) -> String {
 /// whether the riser goes on under its foot and over its head (Q6493 cuts it at the floors).
 type JointRun<'a> = (usize, &'a MepRun, &'a MepSystem, [bool; 2]);
 
-/// A run's bottom at its first or last end, feet over its floor (its segments' bottoms).
-fn end_bottom(r: &MepRun, last: bool) -> f64 {
+/// A run's bottom at its first or last end, feet over its floor (its segments' bottoms; a sloped
+/// drain's last end its last segment's fall under that segment's start, Q6800).
+fn end_bottom(r: &MepRun, last: bool, upf: f64) -> f64 {
     let i = if last { r.points.len().saturating_sub(2) } else { 0 };
-    r.bottoms_ft.get(i).or(r.bottoms_ft.last()).copied().filter(|b| b.is_finite()).unwrap_or(0.0)
+    let b = r.bottoms_ft.get(i).or(r.bottoms_ft.last()).copied().filter(|b| b.is_finite()).unwrap_or(0.0);
+    match (last, r.points.get(i), r.points.get(i + 1)) {
+        (true, Some(a), Some(z)) => b - super::plumbing::segment_fall_ft(r, (z[0] - a[0]).hypot(z[1] - a[1]), upf),
+        _ => b,
+    }
+}
+
+/// A run's bottom where `p` is on its segment `si` (feet over its floor): the segment's bottom,
+/// less a sloped drain's fall from the segment's start to `p`'s place along it (Q6800).
+fn bottom_along(r: &MepRun, si: usize, p: Vec2, upf: f64) -> f64 {
+    let b = r.bottoms_ft.get(si).or(r.bottoms_ft.last()).copied().filter(|b| b.is_finite()).unwrap_or(0.0);
+    let (Some(a), Some(z)) = (r.points.get(si), r.points.get(si + 1)) else { return b };
+    let (a, z) = (Vec2::new(a[0], a[1]), Vec2::new(z[0], z[1]));
+    let ab = z - a;
+    let l2 = ab.dot(ab);
+    let t = if l2 > 1e-18 { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    b - super::plumbing::segment_fall_ft(r, l2.sqrt() * t, upf)
 }
 
 /// A run's depth, feet (a round run's diameter).
@@ -409,7 +429,7 @@ fn joints(runs: &[JointRun], upf: f64, st: &Settings, t: &mut Takeoff) {
                 if b.top_ft.is_some() || used.get(ei).copied().unwrap_or(true) || q.dist(p) > tol {
                     continue;
                 }
-                let z0 = end_bottom(b, *last);
+                let z0 = end_bottom(b, *last, upf);
                 let z1 = z0 + depth_ft(b);
                 let inch = 1.0 / 12.0;
                 if !((goes_on[0] || rz0 < z0 - inch / 2.0) && (goes_on[1] || top > z1 + inch / 2.0) && meet_in_height(z0, z1, rz0, top)) {
@@ -441,7 +461,7 @@ fn joints(runs: &[JointRun], upf: f64, st: &Settings, t: &mut Takeoff) {
                 continue;
             }
             // Its height, for runs of another system: they meet only where they meet in height.
-            let z0 = end_bottom(run, *last);
+            let z0 = end_bottom(run, *last, upf);
             let z1 = z0 + depth_ft(run);
             // On another run's side?
             let mut on_side = None;
@@ -457,7 +477,7 @@ fn joints(runs: &[JointRun], upf: f64, st: &Settings, t: &mut Takeoff) {
                 }
                 let Some(si) = pts.windows(2).position(|w| seg_dist(*p, w[0], w[1]) <= tol) else { continue };
                 if osy.name != sy.name {
-                    let oz = other.bottoms_ft.get(si).or(other.bottoms_ft.last()).copied().filter(|b| b.is_finite()).unwrap_or(0.0);
+                    let oz = bottom_along(other, si, *p, upf);
                     if !meet_in_height(z0, z1, oz, oz + depth_ft(other)) {
                         continue;
                     }
@@ -488,7 +508,7 @@ fn joints(runs: &[JointRun], upf: f64, st: &Settings, t: &mut Takeoff) {
                     && o.top_ft.is_none()
                     && run.top_ft.is_none()
                 {
-                    let oz = end_bottom(o, *qlast);
+                    let oz = end_bottom(o, *qlast, upf);
                     if !meet_in_height(z0, z1, oz, oz + depth_ft(o)) {
                         continue;
                     }
@@ -641,14 +661,18 @@ fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTy
         let pts: Vec<Vec2> = r.points.iter().take(MAX_POINTS).map(|p| Vec2::new(p[0], p[1])).filter(|p| p.is_finite()).collect();
         let bottoms: Vec<f64> = r.bottoms_ft.iter().map(|b| if b.is_finite() { *b } else { 0.0 }).collect();
         let plan_ft: Vec<f64> = pts.windows(2).map(|w| w[0].dist(w[1]) / upf).collect();
-        let cs = corners(&pts, &bottoms);
+        // A sloped drain's segments fall along them (Q6760): each one's fall, feet, and its
+        // length along its fall (what `model.build` lays and the built takeoff measures, Q6800).
+        let falls: Vec<f64> = plan_ft.iter().map(|l| super::plumbing::segment_fall_ft(r, l * upf, upf)).collect();
+        let along_ft: f64 = plan_ft.iter().zip(&falls).map(|(l, f)| l.hypot(*f)).sum();
+        let cs = corners(&pts, &bottoms, &falls);
         let rise_ft: f64 = cs.iter().map(|c| if let Corner::Drop(d) = c { *d } else { 0.0 }).sum();
         // A riser's length is its height, bottom to top.
         let riser_ft = match (r.top_ft, bottoms.first()) {
             (Some(top), Some(bot)) if pts.len() == 1 && top.is_finite() && top > *bot => top - bot,
             _ => 0.0,
         };
-        let length = plan_ft.iter().sum::<f64>() + rise_ft + riser_ft;
+        let length = along_ft + rise_ft + riser_ft;
         let (lk, mut sk) = (st.key_level(&r.level), st.key_system(&r.system));
         // A run no plan draws (derived from another floor's, or inferred from a rule: a fill-in,
         // a routed path) is counted apart from the drawn (Q6216: every total shows drawn,
@@ -708,7 +732,8 @@ fn takeoff(sp: &BuildingSpec, st: &Settings, types: &cadaddy_doc::bimspec::BimTy
             if !l.is_finite() || *l <= 1e-9 {
                 continue;
             }
-            let top = bottoms.get(i).copied().unwrap_or(0.0) + section_ft;
+            // At the segment's middle: a sloped drain's half its fall under its start.
+            let top = bottoms.get(i).copied().unwrap_or(0.0) - falls.get(i).copied().unwrap_or(0.0) / 2.0 + section_ft;
             // A run in the ground (below its floor: a buried conduit, a drain under the slab)
             // hangs from nothing.
             if top < -1e-6 {
@@ -1363,6 +1388,59 @@ mod tests {
         assert!((ft - 30.0).abs() < 1e-9, "10 ft across and 20 ft up: {ft}");
     }
 
+    /// Q6800: a sloped drain (Q6760) laid as `plumbing::fall_to_outlets` lays it, each segment
+    /// starting where the one before it ended, its fall along it. Its takeoff is its length along
+    /// the fall, its bend an elbow: the fall is never a drop at each corner (the spec's takeoff
+    /// counted each segment's fall again as a rise and bought an offset for the elbow, so a sloped
+    /// drawn run grew past what the plans read). The built model measures the same.
+    #[test]
+    fn a_sloped_drain_is_its_length_along_its_fall_and_its_bend_an_elbow() {
+        let fall = 20.0 * 0.25 / 12.0;
+        let sp: BuildingSpec = serde_json::from_value(serde_json::json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10}],
+            "mep": {
+                "systems": [{"name": "SAN", "layer": "P-SAN", "kind": "pipe", "size_in": [2, 0], "bottom_ft": 9, "show": true}],
+                "runs": [
+                    {"system": "SAN", "level": "L1", "points": [[0, 0], [240, 0], [240, 240]], "size_in": [2, 0],
+                     "bottoms_ft": [9.0, 9.0 - fall], "slope_in_per_ft": 0.25},
+                    // A level run stepping down at its bend: a real drop.
+                    {"system": "SAN", "level": "L1", "points": [[0, 600], [240, 600], [240, 840]], "size_in": [2, 0],
+                     "bottoms_ft": [9.0, 8.0]}
+                ]
+            }
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let types = cadaddy_doc::bimspec::BimTypes::default();
+        let along = 2.0 * 20.0_f64.hypot(fall);
+        let mut one = sp.clone();
+        one.mep.runs.truncate(1);
+        let t = takeoff(&one, &Settings::default(), &types, None);
+        let ft: f64 = t.pipes.values().map(|r| r.length_ft).sum();
+        assert!((ft - along).abs() < 1e-9, "40 ft along a {fall} ft fall per leg: {ft} (not {})", 40.0 + fall);
+        let fits: Vec<(&str, usize)> = t.fittings.iter().map(|((_, _, ty, _), n)| (ty.as_str(), *n)).collect();
+        assert_eq!(fits, [("elbow 90°", 1)], "its bend is an elbow, no offset");
+        // The step in the level run is still a drop: its rise counted, an offset bought.
+        let t2 = takeoff(&sp, &Settings::default(), &types, None);
+        let ft2: f64 = t2.pipes.values().map(|r| r.length_ft).sum();
+        assert!((ft2 - along - 41.0).abs() < 1e-9, "{ft2}");
+        assert_eq!(t2.fittings.iter().filter(|((_, _, ty, _), _)| ty == "offset").map(|(_, n)| *n).sum::<usize>(), 1);
+        // Its ends' heights and a point along it: the fall from where each segment starts.
+        let r = &one.mep.runs[0];
+        assert!((end_bottom(r, false, 12.0) - 9.0).abs() < 1e-12);
+        assert!((end_bottom(r, true, 12.0) - (9.0 - 2.0 * fall)).abs() < 1e-12);
+        assert!((bottom_along(r, 1, Vec2::new(240.0, 120.0), 12.0) - (9.0 - 1.5 * fall)).abs() < 1e-12);
+        // The model built from it measures the same length (Q6804's takeoff of the bodies).
+        let mut d = Drawing::default();
+        super::super::mep::build_with(&mut d, &one, false);
+        let laid = built_pieces(&d, &one);
+        assert!(laid.is_some(), "the run is built");
+        let tb = takeoff(&one, &Settings::default(), &types, laid.as_deref());
+        let ftb: f64 = tb.pipes.values().map(|r| r.length_ft).sum();
+        assert!((ftb - along).abs() < 0.01, "built {ftb} vs the spec's {along}");
+        assert_eq!(tb.fittings, t.fittings);
+    }
+
     #[test]
     fn hanger_spacing_by_size() {
         let st = Settings::default();
@@ -1377,7 +1455,7 @@ mod tests {
     #[test]
     fn corners_are_elbows_and_drops() {
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(20.0, 20.0), Vec2::new(30.0, 20.0)];
-        let c = corners(&pts, &[9.0, 9.0, 8.0, 8.0]);
+        let c = corners(&pts, &[9.0, 9.0, 8.0, 8.0], &[]);
         assert!(matches!(c.first(), Some(Corner::Elbow(d)) if (d - 90.0).abs() < 1e-6), "{c:?}");
         assert!(matches!(c.get(1), Some(Corner::Drop(d)) if (d - 1.0).abs() < 1e-9));
         assert!(matches!(c.get(2), Some(Corner::Elbow(d)) if (d - 45.0).abs() < 1e-6));

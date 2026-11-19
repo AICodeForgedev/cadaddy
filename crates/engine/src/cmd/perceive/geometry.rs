@@ -147,15 +147,6 @@ pub(crate) struct Pair {
     pub weights: [u16; 2],
 }
 
-impl Pair {
-    /// How heavy its lighter face is, then its heavier one: of two readings of one wall, the
-    /// heavier is its outline (Q6764: thin lines inside are its layers).
-    pub(crate) fn heaviness(&self) -> (u16, u16) {
-        let [a, b] = self.weights;
-        (a.min(b), a.max(b))
-    }
-}
-
 /// Direction buckets: half a degree each over 180°.
 const BUCKETS: i64 = 360;
 

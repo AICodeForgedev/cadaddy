@@ -808,6 +808,73 @@ fn handles_of<'t>(m: &Model, tags: impl Iterator<Item = &'t String>) -> Vec<Stri
     out
 }
 
+/// The sprinkler valves' tamper and waterflow switches (Q6811, [`super::fpsupervise`]): each the
+/// fire protection documents call for that the fire alarm drawings give no input is one RFI (a
+/// conflict between the documents), with the monitor module the build set meanwhile.
+fn fa_supervisory(rules: &Rules, r: &Requirement, sp: Option<&BuildingSpec>, m: &Model, ev: &mut Evaluation) {
+    let mut out = Outcome { id: r.id.clone(), object: r.object.clone(), trade: r.trade.clone(), ..Outcome::default() };
+    let Some(sp) = sp else {
+        ev.outcomes.push(out);
+        return;
+    };
+    let step = if rules.steps.iter().any(|s| s.id == r.step) { r.step.clone() } else { rules.default_step.clone() };
+    let basis_doc = r.basis.split(':').next().unwrap_or("").trim().to_string();
+    for e in sp.mep.equipment.iter().filter(|e| e.properties.contains_key("SUPERVISES_VALVE") && e.properties.contains_key("SWITCH")) {
+        out.objects += 1;
+        if e.properties.get("FA_CONFLICT").is_none_or(|v| v != "yes") {
+            out.documented += 1;
+            continue;
+        }
+        out.missing += 1;
+        if ev.rfis.len() >= MAX_RAISED {
+            ev.not_raised += 1;
+            continue;
+        }
+        let prop = |k: &str| e.properties.get(k).cloned().unwrap_or_default();
+        let valve = prop("VALVE");
+        let module = sp
+            .mep
+            .equipment
+            .iter()
+            .find(|x| x.properties.get("FOR").is_some_and(|f| f.split(", ").any(|t| t == e.tag)) && x.properties.contains_key("SUPERVISES_VALVE"))
+            .map(|x| x.tag.clone());
+        let switch = format!("{} {}", e.title, e.tag);
+        let issue = format!(
+            "The fire protection documents call for a {} on the {} ({}); the fire alarm drawings give it no input (no monitor module, address or switch for it).",
+            e.title,
+            valve,
+            prop("BASIS")
+        );
+        let assumed = match &module {
+            Some(t) => format!("Built meanwhile (unsure, so the takeoff carries it): monitor module {t} beside the valve, the switch on it."),
+            None => "Proposed meanwhile: a monitor module beside the valve, the switch on it.".to_string(),
+        };
+        let mut rfi = Rfi::new(
+            RfiKind::Requirement,
+            &e.level,
+            [(e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0],
+            format!("no fire alarm input: {switch}"),
+            issue,
+            assumed,
+        );
+        rfi.id = stable_id(&r.id, &e.level, &e.tag);
+        rfi.severity = r.severity();
+        rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+        rfi.proposed = Some(format!("{} Proposed: an addressable monitor module for it, on the fire alarm's signaling line circuit.", r.ask));
+        rfi.sheets = prop("DOCUMENTS").split("; ").filter(|x| !x.is_empty()).map(str::to_string).collect();
+        rfi.sides = vec![
+            RfiSide { document: "the fire protection documents".to_string(), says: format!("{valve}: {}", prop("BASIS")) },
+            RfiSide { document: "the fire alarm drawings".to_string(), says: "no input for it".to_string() },
+            RfiSide { document: basis_doc.clone(), says: r.basis.clone() },
+        ];
+        let tags: Vec<String> = std::iter::once(e.tag.clone()).chain(module).collect();
+        rfi.elements = handles_of(m, tags.iter());
+        rfi.before = step.clone();
+        ev.rfis.push(rfi);
+    }
+    ev.outcomes.push(out);
+}
+
 /// The fire alarm's outputs against the model (Q6647, [`super::famatrix`]): each output of the
 /// sequence of operations (and each schedule note tying equipment to the fire alarm) whose objects
 /// the drawings give no device or relay (or a shunt trip no control power) is one RFI, with what the
@@ -999,6 +1066,10 @@ pub(crate) fn evaluate(d: &Drawing, sp: Option<&BuildingSpec>) -> Evaluation {
     for r in &rules.requirements {
         if r.from_build == "fa_outputs" {
             fa_outputs(rules, r, sp, &m, &mut ev);
+            continue;
+        }
+        if r.from_build == "fa_supervisory" {
+            fa_supervisory(rules, r, sp, &m, &mut ev);
             continue;
         }
         if r.from_build == "schedules" {
