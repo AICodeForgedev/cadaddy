@@ -5008,9 +5008,16 @@ fn device_census(
                         {
                             // Its keynote names it (Q6672); a mechanical equipment's tag printed by
                             // it (`AC` over `2`) is the equipment it serves (the note's own number
-                            // is no tag's).
-                            dv.kind = kind.into();
-                            dv.ifc_class = ifc.into();
+                            // is no tag's). A note naming a piece of equipment (an exhaust fan: a
+                            // kind an equipment tag names) makes the mark that equipment's
+                            // electrical connection (its switch or disconnect, `$ST` by EF-1): the
+                            // equipment itself is the mechanical trade's.
+                            if served_equipment_kind(kind) {
+                                dv.kind = "equipment connection".into();
+                            } else {
+                                dv.kind = kind.into();
+                                dv.ifc_class = ifc.into();
+                            }
                             dv.kind_source = k.cite.clone();
                             dv.keynotes.push(k.cite.clone());
                             let unkeyed: Vec<TextItem> = sheet_texts
@@ -23635,6 +23642,13 @@ pub(crate) fn keynote_kind(text: &str) -> Option<(&'static str, &'static str)> {
     (1..=words.len()).find_map(|n| words.get(..n).and_then(|w| legend_kind(&w.join(" "))))
 }
 
+/// Whether a device kind is a piece of equipment another trade provides (a kind an equipment tag
+/// names: `equipment.kind_by_tag_prefix`, rules data): an electrical plan's mark for it is its
+/// connection, not the equipment.
+fn served_equipment_kind(kind: &str) -> bool {
+    cadaddy_mepfix::wordrules::pairs("equipment.kind_by_tag_prefix").iter().any(|(_, k)| *k == kind)
+}
+
 /// A keynote marker on a sheet's plan and its note (Q6672).
 #[derive(Clone, Debug)]
 struct KeyedNote {
@@ -23726,6 +23740,9 @@ fn sheet_keynotes(
 /// lettering: printed on it, by it or at a short leader's end at it. A marker further off is
 /// another device's, or the room's (a note on how the space is lit), never this mark's.
 const KEYED_MARK_REACH_H: f64 = 4.0;
+/// A symbol at most this many of a note's numbers' heights across is one device's drawing (an
+/// equipment tag's hexagon, a box); a larger one the import made round several.
+const KEYED_SYMBOL_MAX_H: f64 = 6.0;
 
 /// The keynote naming a device whose marker is printed by a mark (its symbol drawn over `extent`,
 /// else at `at`; its lettering at `tag_at`), within [`KEYED_MARK_REACH_H`] of the note's
@@ -23736,7 +23753,11 @@ fn keyed_note(
     extent: Option<[f64; 4]>,
     tag_at: Option<(cadaddy_geom::Vec2, f64)>,
 ) -> Option<&KeyedNote> {
-    let to_symbol = |p: cadaddy_geom::Vec2| match extent.filter(|b| b.iter().all(|v| v.is_finite())) {
+    // A symbol the import drew round more than one device (a room's fixtures and their marks in
+    // one block) says nothing of where its device is: its point then.
+    let to_symbol = |p: cadaddy_geom::Vec2, h: f64| match extent
+        .filter(|b| b.iter().all(|v| v.is_finite()) && (b[2] - b[0]).abs().max((b[3] - b[1]).abs()) <= KEYED_SYMBOL_MAX_H * h)
+    {
         Some([x0, y0, x1, y1]) => {
             let dx = (x0.min(x1) - p.x).max(p.x - x0.max(x1)).max(0.0);
             let dy = (y0.min(y1) - p.y).max(p.y - y0.max(y1)).max(0.0);
@@ -23747,7 +23768,7 @@ fn keyed_note(
     notes
         .iter()
         .filter(|k| k.kind.is_some() && k.number_h.is_finite() && k.number_h > 0.0)
-        .map(|k| (k, tag_at.map_or(f64::INFINITY, |(p, _)| p.dist(k.at)).min(to_symbol(k.at))))
+        .map(|k| (k, tag_at.map_or(f64::INFINITY, |(p, _)| p.dist(k.at)).min(to_symbol(k.at, k.number_h))))
         .filter(|(k, dd)| *dd <= KEYED_MARK_REACH_H * k.number_h)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(k, _)| k)
@@ -45884,15 +45905,22 @@ mod tests {
         // A marker in the middle of the room, 5 heights off the symbol's drawing: the room's note.
         let room = keyed_note(&got, cadaddy_geom::Vec2::new(100.0, 296.0), Some([99.0, 295.0, 101.0, 297.0]), None);
         assert!(room.is_none(), "{room:?}");
-        // By a large symbol's edge, 7 heights from its middle: still its note.
-        let edge = keyed_note(&got, cadaddy_geom::Vec2::new(100.0, 290.0), Some([94.0, 284.0, 106.0, 304.0]), None);
+        // By the edge of a symbol 5 heights across, 4.5 heights from its middle: still its note.
+        let edge = keyed_note(&got, cadaddy_geom::Vec2::new(100.0, 299.0), Some([95.0, 294.0, 105.0, 304.0]), None);
+        // A block the import drew round a room's fixtures (24 heights across): its middle counts.
+        let block = keyed_note(&got, cadaddy_geom::Vec2::new(100.0, 290.0), Some([76.0, 266.0, 124.0, 314.0]), None);
+        assert!(block.is_none(), "{block:?}");
         assert!(edge.is_some_and(|k| k.number == "2"), "{edge:?}");
     }
 
     /// The device a keynote names first, by the legend rows' words (rules data); a note naming
-    /// none names none.
+    /// none names none. A note naming an exhaust fan names equipment another trade provides: the
+    /// mark by it is the fan's connection; a receptacle is a device of its own.
     #[test]
     fn a_keynote_names_its_first_device() {
+        let fan = keynote_kind("EXHAUST FAN TIED TO HOOD CONTROLS CONNECTED BY ELECTRICAL CONTRACTOR.");
+        assert_eq!(fan.map(|k| k.0), Some("exhaust_fan"));
+        assert!(served_equipment_kind("exhaust_fan") && !served_equipment_kind("receptacle") && !served_equipment_kind("switch"));
         assert_eq!(keynote_kind("AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH INSTALLATION").map(|k| k.0), Some("receptacle"));
         assert_eq!(keynote_kind("RUN 3/4 INCH CONDUIT TO ACCESSIBLE JUNCTION BOX WITH PULL STRING").map(|k| k.0), Some("junction_box"));
         assert_eq!(keynote_kind("COORDINATE OUTLET TO BE MOUNTED IN TOP OF CABINET."), None);
