@@ -25,6 +25,7 @@ mod secrets;
 mod signing;
 mod smoke;
 mod soak;
+mod srcsize;
 mod stats;
 mod supplychain;
 mod updategate;
@@ -41,8 +42,8 @@ commands:
   assets          check that every icon/image/font/asset is attributed in ATTRIBUTION.md
   layers          enforce the crate dependency layering (plan/architecture.md §3)
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates
-  ci              fmt --check, clippy -D warnings, test, assets, layers, wasm, perf, web, soak (2 min
-                  headless), supplychain, advisories, corpus (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, assets, layers, source-size, wasm, perf, web,
+                  soak (2 min headless), supplychain, advisories, corpus (stops at first failure)
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite
   corpus synthetic [--sizes 10000,100000] [--seed N] [--out DIR] [--keep]
@@ -107,6 +108,8 @@ commands:
   sbom [--out FILE]
                   CycloneDX 1.5 SBOM of the shipped crates (default target/sbom/cadaddy-<version>.cdx.json),
                   to attach to the release
+  source-size     no file under crates/engine/src/cmd over 8,000 lines (split by stage, as
+                  cmd/guided/); today's other big files are allowed in xtask/src/srcsize.rs
   secrets         scan the tree for credentials (keys, tokens, private keys); exceptions in .secrets-allow
   signing [--require]
                   what a release built now would be signed with on each platform (Windows Authenticode,
@@ -186,6 +189,7 @@ fn main() -> ExitCode {
         Some("advisories") => supplychain::advisories(&root(), &rest),
         Some("sbom") => supplychain::sbom(&root(), &rest),
         Some("secrets") => secrets::run(&root()),
+        Some("source-size") => srcsize::run(&root()),
         Some("signing") => signing::run(&rest),
         Some("update-gate") => updategate::run(&root(), &rest),
         Some("-h" | "--help" | "help") | None => {
@@ -355,6 +359,7 @@ fn cmd_ci() -> Result<(), String> {
         ),
         ("assets", Box::new(|| assets::run(&root()))),
         ("layers", Box::new(cmd_layers)),
+        ("source-size", Box::new(|| srcsize::run(&root()))),
         ("wasm", Box::new(cmd_wasm)),
         ("perf", Box::new(|| perf::run(&root(), &[]))),
         // The web build in a headless browser (skipped where there is none).
