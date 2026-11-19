@@ -151,7 +151,8 @@ pub(crate) fn pitch(t: &str) -> Option<f64> {
         && let Some(i) = up.find("/12")
         && !up.get(i + 3..).and_then(|r| r.chars().next()).is_some_and(|c| c.is_ascii_digit())
     {
-        let n: String = up.get(..i).unwrap_or("").chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<Vec<_>>().into_iter().rev().collect();
+        let n: String =
+            up.get(..i).unwrap_or("").chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<Vec<_>>().into_iter().rev().collect();
         if let Some(v) = n.parse::<f64>().ok().map(|n| n / 12.0).filter(|v| *v > 0.0 && *v <= 3.0) {
             return Some(v);
         }
@@ -2466,9 +2467,10 @@ fn with_plan_roofs(d: &Drawing, sp: &BuildingSpec) -> PlanRoofs {
         // A roof level whose region is a storey's plan (it borrowed it, having no plan of its
         // own) has no roof plan to read: that plan's rooms and fixtures are no roof's.
         let borrowed = level.region.is_some()
-            && sp.levels.iter().any(|l| {
-                !l.name.eq_ignore_ascii_case(&level.name) && !super::wallgen::roof_level(&sp.levels, &l.name) && l.region == level.region
-            });
+            && sp
+                .levels
+                .iter()
+                .any(|l| !l.name.eq_ignore_ascii_case(&level.name) && !super::wallgen::roof_level(&sp.levels, &l.name) && l.region == level.region);
         if let Some(read) = level.region.filter(|_| !borrowed).and_then(|r| read_plan(d, sp, &rect(r), &level.name)) {
             let sq_ft: f64 = read
                 .roofs
@@ -2511,7 +2513,12 @@ fn with_plan_roofs(d: &Drawing, sp: &BuildingSpec) -> PlanRoofs {
             pieces.push(Roof {
                 name: "Roof 1".into(),
                 level: level.name.clone(),
-                outline: vec![[lo.x - shift.x, lo.y - shift.y], [hi.x - shift.x, lo.y - shift.y], [hi.x - shift.x, hi.y - shift.y], [lo.x - shift.x, hi.y - shift.y]],
+                outline: vec![
+                    [lo.x - shift.x, lo.y - shift.y],
+                    [hi.x - shift.x, lo.y - shift.y],
+                    [hi.x - shift.x, hi.y - shift.y],
+                    [lo.x - shift.x, hi.y - shift.y],
+                ],
                 slope: None,
                 parapet_ft: None,
                 parapet_status: None,
@@ -2897,6 +2904,10 @@ fn low_roofs(d: &Drawing, sp: &BuildingSpec, roofs: &[Roof], rule: &OverRule) ->
     let mut n = 1usize;
     for (k, storey) in storeys.iter().enumerate() {
         let (Some(plate), Some(above)) = (plates.get(k), storeys.get(k + 1)) else { continue };
+        // A storey above with no floor built says nothing of what it covers: none is judged.
+        if plates.iter().skip(k + 1).any(|p| !p.iter().any(|c| *c)) {
+            continue;
+        }
         let open: Vec<bool> = (0..plate.len())
             .map(|c| {
                 plate.get(c).copied().unwrap_or(false)
@@ -2978,7 +2989,12 @@ pub(crate) fn ensure_roof_level(sp: &mut BuildingSpec, read: Option<(f64, String
     if sp.levels.iter().any(|l| is_roof(&l.name)) {
         return None;
     }
-    let top = sp.levels.iter().filter(|l| l.sheet.is_none() && l.elevation_ft.is_finite()).max_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft))?.clone();
+    let top = sp
+        .levels
+        .iter()
+        .filter(|l| l.sheet.is_none() && l.elevation_ft.is_finite())
+        .max_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft))?
+        .clone();
     let rule = over_rule();
     let height = if top.height_ft.is_finite() && top.height_ft > 0.0 { top.height_ft } else { rule.storey_ft };
     let above = |e: f64| e.is_finite() && e > top.elevation_ft + 1.0 && e <= top.elevation_ft + 200.0;
@@ -3004,13 +3020,11 @@ pub(crate) fn ensure_roof_level(sp: &mut BuildingSpec, read: Option<(f64, String
         sheet: None,
     });
     sp.levels.sort_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft));
-    let why = format!("no plan is the roof's (its roof plan shares another plan's sheet, or none is drawn): the roof level is made at {from} ({OVER_RULE})");
+    let why = format!(
+        "no plan is the roof's (its roof plan shares another plan's sheet, or none is drawn): the roof level is made at {from} ({OVER_RULE})"
+    );
     sp.guess.insert(format!("levels/{name}"), format!("{why}; confirm the roof from the sections and elevations"));
-    Some(format!(
-        "{name}: {} roof level made, {}{why}",
-        cadaddy_walk3d::feet(elevation),
-        if guessed { "a guess; " } else { "" }
-    ))
+    Some(format!("{name}: {} roof level made, {}{why}", cadaddy_walk3d::feet(elevation), if guessed { "a guess; " } else { "" }))
 }
 
 /// The highest storey under `below_ft` with walls built (not a roof), and their plan extents.
