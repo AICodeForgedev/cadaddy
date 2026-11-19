@@ -876,11 +876,49 @@ pub(crate) fn keynote_heading(upper: &str) -> bool {
     upper.contains("KEYNOTES") || upper.contains("KEYED NOTES") || upper.contains("KEY NOTES")
 }
 
+/// The keynote lists on a sheet's texts however the set spells the heading ([`keynote_heading`])
+/// and numbers its notes: `3.` or a bare `3` with its note's first line beside it on its line
+/// (a list drawn as a table, its numbers in a column of their own, Q6672).
+pub(crate) fn any_lists(texts: &[TextItem]) -> Vec<List> {
+    lists_numbered(texts, keynote_heading, true)
+}
+
+/// How far left of its title a table-drawn list's numbers' column may start, in the title's
+/// text heights (its first column, the title centred over the rest).
+const BARE_LEFT_H: f64 = 5.0;
+
+/// A bare note number (`6`, one or two digits, no dot): a number whose note starts on its line
+/// just right of it (a capital first), within [`NOTE_INDENT`] of its height.
+fn bare_numbered(t: &TextItem, flat: &[&TextItem]) -> Option<(String, String)> {
+    let v = t.value.trim();
+    if v.is_empty() || v.len() > 2 || !v.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let h = t.height;
+    flat.iter()
+        .any(|o| {
+            let dx = o.at.x - t.at.x;
+            (o.at.y - t.at.y).abs() < 0.3 * h
+                && dx > 0.5 * h
+                && dx <= (NOTE_INDENT + 1.0) * h
+                && o.value.trim().starts_with(|c: char| c.is_ascii_uppercase())
+        })
+        .then(|| (v.to_string(), String::new()))
+}
+
 /// The numbered lists under the headings `heading` takes (its upper-case text): a sheet's
 /// general notes as well as its keynotes.
 pub(crate) fn lists_under(texts: &[TextItem], heading: impl Fn(&str) -> bool) -> Vec<List> {
+    lists_numbered(texts, heading, false)
+}
+
+/// [`lists_under`], the notes numbered `3.` and, with `bare`, a bare `3` ([`bare_numbered`]).
+fn lists_numbered(texts: &[TextItem], heading: impl Fn(&str) -> bool, bare: bool) -> Vec<List> {
     let flat: Vec<&TextItem> =
         texts.iter().filter(|t| t.rotation.abs() < 0.05 && t.height > 0.0 && t.at.x.is_finite() && t.at.y.is_finite()).collect();
+    let number_of = |t: &TextItem| numbered(&t.value).or_else(|| if bare { bare_numbered(t, &flat) } else { None });
+    // A list drawn as a table puts its numbers' column left of its title (`#` over it).
+    let left = if bare { BARE_LEFT_H } else { 3.0 };
     let mut out = Vec::new();
     for head in flat.iter().filter(|t| t.value.len() <= 80 && heading(&t.value.to_ascii_uppercase())) {
         if out.len() >= MAX_LISTS {
@@ -892,7 +930,7 @@ pub(crate) fn lists_under(texts: &[TextItem], heading: impl Fn(&str) -> bool) ->
         let firsts: Vec<&&TextItem> = flat
             .iter()
             .filter(below)
-            .filter(|t| numbered(&t.value).is_some() && t.at.x > head.at.x - 3.0 * h && t.at.x < head.at.x + 10.0 * h)
+            .filter(|t| number_of(t).is_some() && t.at.x > head.at.x - left * h && t.at.x < head.at.x + 10.0 * h)
             .collect();
         let Some(col) = firsts.iter().map(|t| t.at.x).min_by(f64::total_cmp) else { continue };
         let nh = firsts.iter().map(|t| t.height).fold(f64::INFINITY, f64::min);
@@ -912,7 +950,7 @@ pub(crate) fn lists_under(texts: &[TextItem], heading: impl Fn(&str) -> bool) ->
             if t.value.to_ascii_uppercase().contains("NOTES") && t.height > 1.2 * nh {
                 break;
             }
-            match numbered(&t.value).filter(|_| (t.at.x - col).abs() < 1.5 * nh) {
+            match number_of(t).filter(|_| (t.at.x - col).abs() < 1.5 * nh) {
                 Some((n, rest)) => {
                     if notes.len() >= MAX_NOTES {
                         break;
@@ -933,6 +971,11 @@ pub(crate) fn lists_under(texts: &[TextItem], heading: impl Fn(&str) -> bool) ->
                         notes.push(Note { number: k.to_string(), text: rest.trim().to_string() });
                         last_y = t.at.y;
                         y_min = y_min.min(t.at.y);
+                        continue;
+                    }
+                    // A lone digit in a bare-numbered list's numbers' column is no note's words.
+                    let v = t.value.trim();
+                    if bare && (t.at.x - col).abs() < 1.5 * nh && v.len() <= 2 && v.chars().all(|c| c.is_ascii_digit()) {
                         continue;
                     }
                     let Some(n) = notes.last_mut() else { continue };
@@ -1760,6 +1803,38 @@ mod tests {
 
     fn t(x: f64, y: f64, v: &str, h: f64) -> TextItem {
         TextItem { value: v.to_string(), at: Vec2::new(x, y), height: h, rotation: 0.0 }
+    }
+
+    /// Q6672: a keynote list drawn as a table (`#` over a column of bare numbers left of its
+    /// centred `ELECTRICAL KEY NOTES` title, each note's first line beside its number) is read by
+    /// `any_lists`, notes and lines run on; a lone digit with no note beside it is no number.
+    /// `lists` (the `3.` numbering, `KEYNOTES` spelled as one word) reads none of it, as before.
+    #[test]
+    fn a_table_drawn_keynote_list_numbers_its_notes_bare() {
+        let texts = vec![
+            t(884.4, 600.8, "#", 2.0),
+            t(900.0, 600.0, "ELECTRICAL KEY NOTES", 4.0),
+            t(884.0, 590.0, "1", 2.0),
+            t(891.6, 590.0, "RUN 3/4 INCH CONDUIT TO ACCESSIBLE JUNCTION BOX", 2.0),
+            t(891.6, 586.5, "WITH PULL STRING.", 2.0),
+            t(884.0, 580.0, "2", 2.0),
+            t(891.6, 580.0, "AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH", 2.0),
+            t(891.6, 576.5, "INSTALLATION WITH THE MECHANICAL CONTRACTOR.", 2.0),
+            // A stray digit in the numbers' column with nothing beside it.
+            t(884.0, 572.0, "7", 2.0),
+        ];
+        let l = any_lists(&texts);
+        assert_eq!(l.len(), 1, "{l:?}");
+        let notes: Vec<(&str, &str)> = l[0].notes.iter().map(|n| (n.number.as_str(), n.text.as_str())).collect();
+        assert_eq!(
+            notes,
+            [
+                ("1", "RUN 3/4 INCH CONDUIT TO ACCESSIBLE JUNCTION BOX WITH PULL STRING."),
+                ("2", "AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH INSTALLATION WITH THE MECHANICAL CONTRACTOR.")
+            ]
+        );
+        assert!(lists(&texts).is_empty());
+        assert!(lists_under(&texts, keynote_heading).is_empty(), "the dotted reader is unchanged");
     }
 
     /// A sheet's keynotes (as E-3 prints them, its lines one text each) and the plan's tags.
