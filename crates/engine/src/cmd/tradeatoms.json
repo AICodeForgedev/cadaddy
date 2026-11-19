@@ -407,7 +407,7 @@
     "practice_set_name": "trade practice",
     "practice_set_question": "none read: the documents read give this door no hardware set; the trade-practice set is laid in (inferred) and asked about (RFI)",
     "hardware_set_headings": ["HARDWARE SET", "HARDWARE GROUP", "HARDWARE HEADING", "HDW SET", "HW SET", "HDWR SET", "SET:", "SET #", "SET#", "SET NO"],
-    "hardware_set_headings_source": "how door hardware schedules and specification hardware sets head each set (a submittal's `Hardware Set#: 11`, a specification's `Hardware Set#: 21.1` or `Set: 1.0`, `HW SET NO. 4`); the set's id follows the heading",
+    "hardware_set_headings_source": "how door hardware schedules and specification hardware sets head each set (a submittal's `Hardware Set#: 7`, a specification's `Hardware Set#: 7.1` or `Set: 6.0`, `HW SET NO. 4`); the set's id follows the heading",
     "hardware_pair_units": ["PR", "PAIR", "PAIRS", "PRS"],
     "hardware_item_units": ["EA", "EACH", "PR", "PAIR", "PAIRS", "PRS", "SET", "SETS", "PC", "PCS", "LF", "FT", "LOT"],
     "hardware_most_per_door": 24,

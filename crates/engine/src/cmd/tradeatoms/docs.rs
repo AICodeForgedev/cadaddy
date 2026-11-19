@@ -1305,8 +1305,8 @@ fn hardware_facts(lines: &[(usize, &str)], src: &dyn Fn(usize) -> String, out: &
         let end = (i + 1..lines.len().min(i + 400))
             .find(|k| lines.get(*k).is_some_and(|x| set_header(&headings, x.1).is_some()))
             .unwrap_or_else(|| lines.len().min(i + 400));
-        // A specification's set lists its openings by their marks instead (`Single: 101, 102`,
-        // `Pair: 145`), before its items: each mark a door of the set, the set's openings as many.
+        // A specification's set lists its openings by their marks instead (`Single: 7A1, 7A2`,
+        // `Pair: 7B5`), before its items: each mark a door of the set, the set's openings as many.
         let (marks, list_at, list_line) = set_door_list(lines.get(i + 1..end).unwrap_or_default());
         for m in &marks {
             out.push(Fact::new("openings.door_set", format!("door {m}: set {id}"), None, &src(list_at), list_line).scoped(m));
@@ -1396,7 +1396,7 @@ fn set_headings() -> Vec<String> {
     hs
 }
 
-/// A hardware set's id when `line` starts one (`Hardware Set#: 21.1`, `Set: 1.0`, `HW SET NO. 4`):
+/// A hardware set's id when `line` starts one (`Hardware Set#: 7.1`, `Set: 6.0`, `HW SET NO. 4`):
 /// its first cell after the heading, upper case, a word or two with a digit in it (prose that
 /// starts with a heading's words is no set).
 fn set_header(headings: &[String], line: &str) -> Option<String> {
@@ -1411,13 +1411,13 @@ fn set_header(headings: &[String], line: &str) -> Option<String> {
 /// Most door marks one set's list gives (hostile text).
 const MAX_SET_MARKS: usize = 2_000;
 
-/// The openings a specification's hardware set lists before its items (`Single: 101, 102A,`
-/// `Pair: 145`, `Communication: G04`, a list running on over the next lines): the marks, and
+/// The openings a specification's hardware set lists before its items (`Single: 7A1, 7A2B,`
+/// `Pair: 7B5`, `Communication: K04`, a list running on over the next lines): the marks, and
 /// where the list is (its byte offset and its first line). None before the item heading or the
 /// first item.
 fn set_door_list<'a>(block: &[(usize, &'a str)]) -> (Vec<String>, usize, &'a str) {
     let r = Rules::default();
-    // A door mark: a short code with a digit (`101`, `142B`, `S01A`, `G04`).
+    // A door mark: a short code with a digit (`7A1`, `7A2B`, `X9C`, `K04`).
     let mark =
         |c: &str| c.len() <= 12 && c.chars().any(|x| x.is_ascii_digit()) && c.chars().all(|x| x.is_ascii_alphanumeric() || matches!(x, '-' | '.'));
     let marks_of = |s: &str| -> Option<Vec<String>> {
@@ -1663,7 +1663,7 @@ fn hardware_items<'a>(block: &[(usize, &'a str)]) -> Vec<(usize, &'a str, HwItem
                 };
                 let Some(unit) = cells.get(1).map(|u| u.trim_end_matches('.').to_ascii_uppercase()) else { continue };
                 if !units.contains(&unit) {
-                    // A row with no unit (`1 Pivot Set   147   626   RF`, a specification's set):
+                    // A row with no unit (`1 Pivot Set   PV-1   F4   MK5`, a specification's set):
                     // its quantity then its item type, which names a kind of hardware, then its
                     // model, finish and maker; each counted.
                     let head: Vec<&str> = cells.first().map(|c| c.split_whitespace().skip(1).collect()).unwrap_or_default();
