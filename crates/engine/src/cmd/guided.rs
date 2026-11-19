@@ -11346,6 +11346,12 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     if let Err(e) = finish_schedule_step(s, job) {
         progress_line(&format!("  room finishes not read: {e}"));
     }
+    // The toilet accessories, partitions, countertops and casework the set's schedules list
+    // (Q6798), kept as the trades' facts: the build lays them in the toilet rooms by their fixtures.
+    let scheduled_specialties = accessory_schedule_step(s, job).unwrap_or_else(|e| {
+        progress_line(&format!("  accessory and casework schedules not read: {e}"));
+        json!({"error": e.to_string()})
+    });
     // The circulation goes in the spec before the rooms are traced: they are traced in what it
     // leaves.
     if !circulation.is_empty()
@@ -11611,6 +11617,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         }
     }
     let mut result = s.execute("model.build", &json!({"budget_s": budget_s, "echo": false}))?;
+    result["scheduled_specialties"] = scheduled_specialties;
     few_openings_findings(job, &result);
     result["scope"] = scope_summary;
     // Foreign pipe and duct out of electrical gear's dedicated space (NEC 110.26(E)(1)): what the
@@ -25571,6 +25578,85 @@ fn finish_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadad
             && (u.contains("FINISH") || u.contains("MATERIAL") || kind == "schedule")
     };
     let more = pages_where(job, &finish_sheet);
+    pages.extend(more.into_iter().filter(|(n, _)| seen.insert(n.clone())));
+    pages
+}
+
+/// The toilet accessory, toilet partition, countertop and casework schedules the set prints
+/// (Q6798, [`super::accsched`]), kept in the spec as the trades' facts (the rows read before
+/// replaced): the specialties' layout lays the accessories in the toilet rooms by their fixtures
+/// and the partitions by their stall layout, every time the model is built. A table printed on
+/// two sheets is one table (its rows once). Rows of no trade here, and rows not used, are said.
+/// Never stops the job.
+fn accessory_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::Result<Value> {
+    use super::accsched::{self as acs, Trade};
+    let t = web_time::Instant::now();
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(json!({"skipped": "no building model yet"})) };
+    let pages = accessory_pages(s.doc()?, job);
+    let sheets: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
+        pages.iter().map(|(n, d)| (n.clone(), cadaddy_mepfix::sheet_facts::texts_with_tags(d))).collect();
+    let kept = acs::keep(&mut sp, &sheets);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    progress_line(&format!(
+        "  accessory and casework schedules: {} accessory rows, {} toilet partition rows, {} countertop rows, {} casework rows read from {} sheets ({} rows of other trades, {} not used, {} printed again on another sheet) ({:.1} s)",
+        kept.count(Trade::Accessory),
+        kept.count(Trade::Partition),
+        kept.count(Trade::Countertop),
+        kept.count(Trade::Casework),
+        pages.len(),
+        kept.other.len(),
+        kept.not_used.len(),
+        kept.twice,
+        t.elapsed().as_secs_f64()
+    ));
+    Ok(kept.report(&pages.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()))
+}
+
+/// The sheets [`accessory_schedule_step`] reads: the drawing's sheets with one of its tables'
+/// titles on them, cut from it, and the set's architectural, interiors, plumbing and equipment
+/// sheets it doesn't hold that are schedule sheets or whose titles name interiors (interior
+/// elevations), accessories, toilet rooms, casework, millwork, equipment or enlarged plans, read
+/// again.
+fn accessory_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadaddy_doc::Drawing)> {
+    let titles: Vec<(u64, cadaddy_geom::Vec2)> = d
+        .model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            cadaddy_doc::EntityKind::Text(t) if t.rotation.abs() < 0.05 && super::accsched::is_title(&t.value) => Some((e.handle.0, t.insert.xy())),
+            cadaddy_doc::EntityKind::MText(t) if t.rotation.abs() < 0.05 && super::accsched::is_title(&t.contents) => {
+                Some((e.handle.0, t.insert.xy()))
+            }
+            _ => None,
+        })
+        .take(MAX_LEGEND_SHEETS * 8)
+        .collect();
+    let refs = job_sheet_refs(job);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut pages = Vec::new();
+    if !titles.is_empty() {
+        for r in refs.iter().cloned() {
+            let number = r.number.split('/').next().unwrap_or("").to_string();
+            let [x0, y0, x1, y1] = r.rect;
+            let here = titles.iter().any(|(h, at)| match r.span {
+                Some((lo, hi)) => *h >= lo && *h < hi,
+                None => at.x >= x0 && at.x <= x1 && at.y >= y0 && at.y <= y1,
+            });
+            if here && seen.insert(number.clone()) {
+                pages.push((number, super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r })));
+            }
+        }
+    }
+    let ours = |discipline: &str| ["A", "I", "P", "Q", "G", "K"].iter().any(|x| discipline.eq_ignore_ascii_case(x));
+    let loaded: BTreeSet<String> = refs.iter().map(|r| r.number.split('/').next().unwrap_or("").trim().to_ascii_uppercase()).collect();
+    let words = ["INTERIOR", "ACCESSOR", "TOILET", "RESTROOM", "REST ROOM", "CASEWORK", "MILLWORK", "EQUIPMENT", "SCHEDULE", "ENLARGED"];
+    let wanted = |number: &str, discipline: &str, kind: &str, title: &str| {
+        let u = title.to_ascii_uppercase();
+        !loaded.contains(&number.trim().to_ascii_uppercase())
+            && !seen.contains(number)
+            && ours(discipline)
+            && (kind == "schedule" || words.iter().any(|w| u.contains(w)))
+    };
+    let more = pages_where(job, &wanted);
     pages.extend(more.into_iter().filter(|(n, _)| seen.insert(n.clone())));
     pages
 }

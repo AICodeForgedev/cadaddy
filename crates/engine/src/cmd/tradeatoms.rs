@@ -77,7 +77,7 @@ mod wallpacks;
 mod walls;
 
 pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
-pub(crate) use docs::{Fact, slab_note_facts};
+pub(crate) use docs::{Fact, slab_note_facts, store_scheduled};
 pub(crate) use finishfollow::{after_command as finishes_after_command, follow as finishes_follow};
 pub(crate) use firestopfollow::{
     Look as FirestopLook, after_command as firestops_after_command, after_step as firestops_after_step, follow_changed as firestops_follow_changed,
@@ -150,6 +150,12 @@ impl Default for Rules {
             layer_docs: details::LayerDocs::default(),
         }
     }
+}
+
+/// The words of the toilet accessory kinds the shipped rules know (`specialties.accessory_kinds`),
+/// for a reader sorting a schedule's rows by trade (Q6798).
+pub(crate) fn accessory_words() -> Vec<String> {
+    rooms::accessory_words(&Rules::default())
 }
 
 /// A rule value given as text: JSON when it reads as JSON (a number, a list), else the text.

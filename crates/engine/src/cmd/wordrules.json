@@ -5846,6 +5846,154 @@
      ]
     }
    ]
+  },
+  "accessories.table_titles": {
+   "source": "drafting convention: the titles of the tables a set prints for its toilet accessories, toilet partitions, countertops and casework (Q6798, accsched.rs): an accessory schedule, a restroom fixture schedule's accessories, an interior elevation sheet's equipment key, a countertop or millwork schedule; a title of a few words holding one is read as such a table, its rows sorted by trade by their own words",
+   "words": [
+    "ACCESSORY SCHEDULE",
+    "ACCESSORIES SCHEDULE",
+    "TOILET ACCESSORIES",
+    "TOILET ACCESSORY",
+    "RESTROOM ACCESSORIES",
+    "RESTROOM ACCESSORY",
+    "TOILET ROOM ACCESSORIES",
+    "BATH ACCESSORIES",
+    "BATHROOM ACCESSORIES",
+    "ACCESSORY LIST",
+    "ACCESSORY LEGEND",
+    "ACCESSORIES LEGEND",
+    "EQUIPMENT KEY",
+    "RESTROOM FIXTURE SCHEDULE",
+    "TOILET ROOM FIXTURE SCHEDULE",
+    "SPECIALTIES SCHEDULE",
+    "SPECIALTY SCHEDULE",
+    "TOILET PARTITION SCHEDULE",
+    "TOILET COMPARTMENT SCHEDULE",
+    "COUNTERTOP SCHEDULE",
+    "COUNTERTOP / MILLWORK SCHEDULE",
+    "COUNTERTOP/MILLWORK SCHEDULE",
+    "MILLWORK SCHEDULE",
+    "CASEWORK SCHEDULE",
+    "CABINET SCHEDULE",
+    "CASEWORK LEGEND",
+    "MILLWORK LEGEND"
+   ]
+  },
+  "accessories.mark_headings": {
+   "source": "drafting convention: the heading of a schedule's key column (Q6798, accsched.rs): the column of marks the plans and elevations tag",
+   "words": [
+    "MARK",
+    "TAG",
+    "ID",
+    "ID.",
+    "NO",
+    "NO.",
+    "#",
+    "KEY",
+    "SYMBOL",
+    "ITEM",
+    "TYPE"
+   ]
+  },
+  "accessories.qty_headings": {
+   "source": "drafting convention: the heading of a schedule's quantity column (Q6798, accsched.rs)",
+   "words": [
+    "QTY",
+    "QTY.",
+    "QUANTITY",
+    "QUAN.",
+    "COUNT",
+    "NO. REQ'D",
+    "REQ'D"
+   ]
+  },
+  "accessories.partition_words": {
+   "source": "trade names of toilet compartments and urinal screens (Q6798, accsched.rs; ADA 604.8 compartments): a schedule row naming one is the partitions built by the stall layout",
+   "words": [
+    "TOILET PARTITION",
+    "TOILET PARTITIONS",
+    "TOILET COMPARTMENT",
+    "TOILET COMPARTMENTS",
+    "HDPE PARTITION",
+    "HDPE PARTITIONS",
+    "HPDE PARTITION",
+    "HPDE PARTITIONS",
+    "PHENOLIC PARTITION",
+    "PHENOLIC PARTITIONS",
+    "SOLID PLASTIC PARTITION",
+    "SOLID PLASTIC PARTITIONS",
+    "PLASTIC LAMINATE PARTITIONS",
+    "STAINLESS STEEL PARTITIONS",
+    "POWDER COATED PARTITIONS",
+    "BAKED ENAMEL PARTITIONS",
+    "STALL PARTITION",
+    "STALL PARTITIONS",
+    "URINAL SCREEN",
+    "URINAL SCREENS",
+    "URINAL PARTITION",
+    "PRIVACY SCREEN"
+   ]
+  },
+  "accessories.countertop_words": {
+   "source": "trade names of countertops (Q6798, accsched.rs): a schedule row naming one is a countertop",
+   "words": [
+    "COUNTERTOP",
+    "COUNTERTOPS",
+    "COUNTER TOP",
+    "COUNTER TOPS",
+    "SERVICE COUNTER",
+    "COUNTER",
+    "VANITY TOP",
+    "SOLID SURFACE TOP",
+    "WORK SURFACE",
+    "TRANSACTION TOP",
+    "BAR TOP"
+   ]
+  },
+  "accessories.casework_words": {
+   "source": "trade names of casework and millwork (Q6798, accsched.rs): a schedule row naming one is casework",
+   "words": [
+    "CASEWORK",
+    "CABINET",
+    "CABINETS",
+    "CABINETRY",
+    "MILLWORK",
+    "BASE CABINET",
+    "WALL CABINET",
+    "UPPER CABINET",
+    "TALL CABINET",
+    "OPEN SHELVING",
+    "SHELVING",
+    "BOOKCASE",
+    "LOCKER",
+    "LOCKERS",
+    "WARDROBE"
+   ]
+  },
+  "accessories.not_used_words": {
+   "source": "drafting convention: the words a schedule row says it isn't part of this job by (Q6798, accsched.rs): read and listed, never built",
+   "words": [
+    "NOT APPLICABLE",
+    "NOT USED",
+    "N.I.C.",
+    "NIC",
+    "NOT IN CONTRACT",
+    "NOT IN SCOPE",
+    "NOT INCLUDED"
+   ]
+  },
+  "accessories.not_title_words": {
+   "source": "drafting convention: a heading with one of these words over a set's accessory or casework words is a block of notes, mounting heights or details, not a schedule (Q6798, accsched.rs)",
+   "words": [
+    "NOTE",
+    "NOTES",
+    "HEIGHT",
+    "HEIGHTS",
+    "DETAIL",
+    "DETAILS",
+    "ELEVATION",
+    "ELEVATIONS"
+   ]
   }
  }
 }

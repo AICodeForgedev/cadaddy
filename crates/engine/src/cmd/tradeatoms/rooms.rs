@@ -1,7 +1,8 @@
 //! The rooms' pieces: flooring by each room's finish (pieces by the product's size the
 //! documents give), base by length round the room less its doors, each ceiling's boards (with
 //! their tape, compound, screws and paint) or its tiles, mains, tees and wall angle, and the
-//! toilet accessories the submittals list, in the rooms they name.
+//! toilet accessories the submittals list, in the rooms they name, and those a print set's
+//! schedules list, with its toilet partitions, in its toilet rooms by their fixtures (Q6798).
 
 use super::*;
 
@@ -859,9 +860,15 @@ fn unit_rooms<'a>(sp: &BuildingSpec, ctx: &'a Ctx) -> Vec<(&'a RoomEl, String)> 
 /// Each piece goes on a wall face of its room by its kind's rule ([`accessories`]): beside the
 /// fixture it is set by, at its mounting height; never at the room's centre (Q6795).
 fn accessories(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, k: f64) {
-    let items: Vec<&Fact> = r.facts_of("specialties.accessory").collect();
-    if items.is_empty() {
-        batch.missing.insert("toilet accessories".into(), "no toilet accessory submittal read (bim.atoms.docs)".into());
+    let scheduled = |f: &&Fact| f.scope.starts_with(docs::SCHEDULED);
+    let items: Vec<&Fact> = r.facts_of("specialties.accessory").filter(|f| !scheduled(f)).collect();
+    let listed: Vec<&Fact> = r.facts_of("specialties.accessory").filter(scheduled).collect();
+    let partitions: Vec<&Fact> = r.facts_of("specialties.partition").filter(scheduled).collect();
+    let casework: Vec<&Fact> = r.facts_of("specialties.casework").filter(scheduled).collect();
+    if items.is_empty() && listed.is_empty() && partitions.is_empty() && casework.is_empty() {
+        batch
+            .missing
+            .insert("toilet accessories".into(), "no toilet accessory submittal or schedule read (bim.atoms.docs, the print set's schedules)".into());
         return;
     }
     let units = unit_rooms(sp, ctx);
@@ -889,6 +896,48 @@ fn accessories(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut
     let mut unplaced = 0.0;
     let mut nth: BTreeMap<Handle, usize> = BTreeMap::new();
     let (mut on_fixture, mut on_room_wall) = (0usize, 0usize);
+    // A print schedule's rows (Q6798): where no submittal lists the accessories (a submittal is
+    // the one bought), in the toilet rooms by their fixtures.
+    let restroom_kinds = r.words("specialties.restroom_fixtures");
+    let mut restrooms = once(
+        ctx.rooms.iter().filter(|rm| {
+            public.iter().any(|p| p.handle == rm.handle)
+                || among.in_room(rm).iter().any(|f| restroom_kinds.iter().any(|k| f.kind.eq_ignore_ascii_case(k)))
+        }),
+        k,
+    );
+    // A water closet or urinal in no room the model traced: a stand-in toilet room round it and
+    // the fixtures by it (its accessories still go by it; the room is said to be untraced).
+    let untraced = if listed.is_empty() && partitions.is_empty() { Vec::new() } else { untraced_toilet_rooms(sp, ctx, &among, &restroom_kinds, k) };
+    restrooms.extend(untraced.iter());
+    let mut sched = json!({"rows": listed.len(), "partition_rows": partitions.len(), "rooms": restrooms.len()});
+    if !listed.is_empty() && items.is_empty() {
+        let (by_fixture, on_wall, left) = scheduled_accessories(&listed, &restrooms, &among, &kinds, &accessible, &mut nth, batch, k);
+        on_fixture += by_fixture;
+        on_room_wall += on_wall;
+        sched["placed"] = json!(by_fixture + on_wall);
+        if !left.is_empty() {
+            batch.notes.push(format!("{} scheduled toilet accessory rows not placed: {}", left.len(), left.join("; ")));
+            sched["not_placed"] = json!(left);
+        }
+    } else if !listed.is_empty() {
+        sched["kept_for_reference"] = json!("the submittals list the accessories bought: the schedule's rows are not placed again");
+    }
+    if !partitions.is_empty() {
+        let (stalls, screens) = toilet_partitions(&partitions, &restrooms, &among, &accessories::PartitionRule::of(r), batch, k);
+        sched["compartments"] = json!(stalls);
+        sched["urinal_screens"] = json!(screens);
+        if stalls + screens == 0 {
+            batch.notes.push(format!(
+                "{} scheduled toilet partition rows: no toilet room with two water closets or more (or one beside a urinal) in the model, no compartment built",
+                partitions.len()
+            ));
+        }
+    }
+    if !casework.is_empty() {
+        sched["casework"] = scheduled_casework(d, &casework, r, ctx, &among, batch, k);
+    }
+    batch.checks.insert("scheduled_accessories".into(), sched);
     for f in items {
         let Some(n) = f.number.filter(|n| *n >= 1.0) else { continue };
         let scope: Vec<(&RoomEl, bool)> = if f.scope.contains("unit rooms") {
@@ -974,6 +1023,347 @@ fn accessories(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut
     if unplaced > 0.0 {
         batch.notes.push(format!("{unplaced} toilet accessories listed for rooms the model has none of (no unit rooms or public toilets matched)"));
     }
+}
+
+/// What a stand-in toilet room is named: the model traced no room round its fixtures.
+const UNTRACED_ROOM: &str = "toilet room (not traced)";
+/// Fixtures this many feet apart or nearer are one stand-in toilet room's; it reaches this many
+/// feet past them.
+const UNTRACED_GROUP_FT: f64 = 10.0;
+const UNTRACED_MARGIN_FT: f64 = 4.0;
+
+/// Stand-in toilet rooms (Q6798): each group of water closets and urinals (the rules' toilet
+/// room fixtures) standing in no room the model traced, a box round them on their level's floor,
+/// so a print schedule's accessories and partitions still go by them. None where every one is in
+/// a room.
+fn untraced_toilet_rooms(sp: &BuildingSpec, ctx: &Ctx, among: &accessories::Among, kinds: &[String], k: f64) -> Vec<RoomEl> {
+    let loose: Vec<&accessories::Fixture> = among
+        .fixtures
+        .iter()
+        .filter(|f| kinds.iter().any(|x| f.kind.eq_ignore_ascii_case(x)))
+        .filter(|f| {
+            let c = (f.lo + f.hi) * 0.5;
+            !ctx.rooms.iter().any(|rm| rm.level.eq_ignore_ascii_case(&f.level) && cadaddy_geom::point_in_polygon(&rm.outline, c))
+        })
+        .take(MAX_UNTRACED)
+        .collect();
+    let reach = UNTRACED_GROUP_FT * 12.0 * k;
+    let mut groups: Vec<(String, Vec2, Vec2)> = Vec::new();
+    for f in loose {
+        match groups.iter_mut().find(|(lv, lo, hi)| {
+            lv.eq_ignore_ascii_case(&f.level) && f.lo.x <= hi.x + reach && f.hi.x >= lo.x - reach && f.lo.y <= hi.y + reach && f.hi.y >= lo.y - reach
+        }) {
+            Some(g) => {
+                g.1 = Vec2::new(g.1.x.min(f.lo.x), g.1.y.min(f.lo.y));
+                g.2 = Vec2::new(g.2.x.max(f.hi.x), g.2.y.max(f.hi.y));
+            }
+            None => groups.push((f.level.clone(), f.lo, f.hi)),
+        }
+    }
+    let m = UNTRACED_MARGIN_FT * 12.0 * k;
+    groups
+        .into_iter()
+        .map(|(level, lo, hi)| {
+            let z = ctx
+                .rooms
+                .iter()
+                .find(|rm| rm.level.eq_ignore_ascii_case(&level))
+                .map(|rm| rm.z)
+                .or_else(|| sp.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&level)).map(|l| l.elevation_ft * 12.0 * k))
+                .unwrap_or(0.0);
+            let (a, b) = (lo - Vec2::new(m, m), hi + Vec2::new(m, m));
+            RoomEl {
+                level,
+                name: UNTRACED_ROOM.to_string(),
+                number: String::new(),
+                finish: String::new(),
+                outline: vec![a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)],
+                z: if z.is_finite() { z } else { 0.0 },
+                handle: Handle(0),
+                guest: false,
+                bare_walls: false,
+            }
+        })
+        .collect()
+}
+
+/// Most loose toilet fixtures looked at.
+const MAX_UNTRACED: usize = 2_000;
+
+/// Rooms with a room the model holds twice (the same level, name and number, its middle within a
+/// foot) once (Q6798: a schedule's row laid once a room).
+fn once<'a>(rooms: impl Iterator<Item = &'a RoomEl>, k: f64) -> Vec<&'a RoomEl> {
+    let mut out: Vec<&RoomEl> = Vec::new();
+    for rm in rooms {
+        let c = centroid(&rm.outline);
+        let twice = out.iter().any(|o| {
+            o.level.eq_ignore_ascii_case(&rm.level)
+                && o.name.trim().eq_ignore_ascii_case(rm.name.trim())
+                && o.number.trim().eq_ignore_ascii_case(rm.number.trim())
+                && centroid(&o.outline).dist(c) <= 12.0 * k
+        });
+        if !twice {
+            out.push(rm);
+        }
+    }
+    out
+}
+
+/// The words of every accessory kind the rules know.
+pub(super) fn accessory_words(r: &Rules) -> Vec<String> {
+    accessories::all_words(r)
+}
+
+/// The toilet accessories a print set's schedules list (Q6798), in its toilet rooms (a room with a
+/// water closet or urinal, or named a toilet; a room the model holds twice, once): each row by
+/// its words' kind, one by each fixture of the first kind its places list that the room has (a
+/// tissue holder by each water closet, a mirror and a soap dispenser by each lavatory), one a room
+/// for a kind the rules give one a room (a towel dispenser, a hand dryer), one on the longest wall
+/// of a toilet room the model has none of its fixtures in. A grab bar row naming no length is the
+/// side wall's 42 in bar and the rear wall's 36 in (ADA 604.5), at the room's accessible water
+/// closets, else at its first (ADA 213.3.1). A QTY the row gives is the total, shared over the
+/// rooms' places in turn. Each piece is derived: the schedule lists it, the rule says where and
+/// how many; its mark and words are its item, its height the row's when its words give one.
+/// Placed by a fixture, on a room's wall, and the rows not placed (with why).
+#[allow(clippy::too_many_arguments)]
+fn scheduled_accessories(
+    facts: &[&Fact],
+    rooms: &[&RoomEl],
+    among: &accessories::Among,
+    kinds: &[accessories::Kind],
+    accessible: &dyn Fn(&str, &RoomEl) -> bool,
+    nth: &mut BTreeMap<Handle, usize>,
+    batch: &mut Batch,
+    k: f64,
+) -> (usize, usize, Vec<String>) {
+    let (mut by_fixture, mut on_wall) = (0usize, 0usize);
+    let mut left: Vec<String> = Vec::new();
+    if rooms.is_empty() {
+        left.extend(
+            facts
+                .iter()
+                .map(|f| format!("{} (no toilet room in the model: no room with a water closet, urinal or lavatory, none named a toilet)", f.value)),
+        );
+        return (0, 0, left);
+    }
+    for f in facts {
+        let Some(kd) = accessories::kind_of(kinds, "", &f.value) else {
+            left.push(format!("{} (no accessory kind its words name)", f.value));
+            continue;
+        };
+        // A grab bar of no length named: the pair the code asks at a water closet.
+        let pair: Vec<&accessories::Kind> = if kd.kind == "grab bar" && no_length(&f.value) {
+            [42.0, 36.0].iter().filter_map(|l| accessories::kind_sized(kinds, "grab bar", *l)).collect()
+        } else {
+            vec![kd]
+        };
+        let height = super::super::accsched::mounting(&f.quote).map(|(h, datum)| {
+            (h, datum.unwrap_or_default().to_string(), format!("schedule {}: {}", f.source, f.quote.chars().take(100).collect::<String>()))
+        });
+        // Each room's places: (room, kind, fixture index or none).
+        let mut slots: Vec<(&RoomEl, &accessories::Kind, Option<usize>)> = Vec::new();
+        for rm in rooms {
+            let here = among.in_room(rm);
+            for kd in pair.iter().copied() {
+                let set_by = kd.set_by();
+                let of = set_by.iter().map(|at| (*at, here.iter().filter(|x| x.kind == *at).count())).find(|(_, n)| *n > 0);
+                let any_restroom_fixture = !here.is_empty();
+                match of {
+                    Some(_) if kd.per_room() => slots.push((rm, kd, Some(0))),
+                    Some((_, n)) if kd.accessible_first() => {
+                        // At the accessible fixtures (sorted first), else at one.
+                        let acc = here.iter().filter(|x| set_by.first().is_some_and(|a| x.kind == *a) && x.accessible).count();
+                        for j in 0..acc.max(1).min(n) {
+                            slots.push((rm, kd, Some(j)));
+                        }
+                    }
+                    Some((_, n)) => {
+                        for j in 0..n.min(MAX_PER_ROOM_SLOTS) {
+                            slots.push((rm, kd, Some(j)));
+                        }
+                    }
+                    None if !any_restroom_fixture => slots.push((rm, kd, None)),
+                    None => {}
+                }
+            }
+        }
+        if slots.is_empty() {
+            left.push(format!("{} (no {} in the model's toilet rooms)", f.value, pair.first().map_or(String::new(), |k| k.set_by().join(" or "))));
+            continue;
+        }
+        // A QTY is the total: the places in turn (round again when it's more).
+        let total = f.number.filter(|n| *n >= 1.0).map_or(slots.len(), |n| (n.round() as usize).min(slots.len() * MAX_PER_ROOM_SLOTS));
+        for i in 0..total {
+            let Some((rm, kd, fx)) = slots.get(i % slots.len()) else { break };
+            let acc = accessible("", rm);
+            let n = nth.entry(rm.handle).or_insert(0);
+            let at = among.place_at(kd, rm, acc, fx.unwrap_or(0), *n, k, height.clone());
+            *n += 1;
+            if at.by_fixture {
+                by_fixture += 1;
+            } else {
+                on_wall += 1;
+            }
+            let how_many = if kd.per_room() {
+                "one in the room".to_string()
+            } else if fx.is_some() {
+                format!("one by each {} in the room", kd.set_by().first().copied().unwrap_or("fixture"))
+            } else {
+                "one in a toilet room the model has none of its fixtures in".to_string()
+            };
+            let mut p = Piece::new("specialties", "accessory", f.value.clone(), &rm.level, f.source_of());
+            p.host = (rm.handle.0 != 0).then_some(rm.handle);
+            p.room = Ctx::room_label(rm);
+            p.qty = 1.0;
+            p.ty = kd.kind.clone();
+            p = p
+                .computed("rooms", "the toilet rooms (rooms with a water closet, urinal or lavatory, or named a toilet)")
+                .computed("mark", f.value.split_whitespace().next().unwrap_or_default().to_string())
+                .computed("position", at.position)
+                .computed("mount_height", at.height)
+                .computed("position_made", "derived");
+            p.derived = Some(format!("{} lists it; {how_many} ({})", f.source, kd.why()).chars().take(240).collect());
+            if let Some(w) = at.wall {
+                p.touches.push(w);
+            }
+            p.blocks.push(at.block);
+            batch.push(p);
+        }
+    }
+    (by_fixture, on_wall, left)
+}
+
+/// The countertops and casework a print set's schedules list (Q6798), in the room their sheet
+/// names (an interior elevation sheet's `(KITCHEN)`; every room of that name): a run on the room's
+/// longest wall face, its length the rules' usual run (a countertop over its cabinet: the room's
+/// first countertop and first casework row share the run), inferred and unsure: no plan the job
+/// reads draws its outline, the elevations give its length. A model whose casework is built from
+/// its plans' casework already (`3D-Casework`) gets none of these. What was built, and the rows
+/// not placed with why.
+fn scheduled_casework(d: &Drawing, facts: &[&Fact], r: &Rules, ctx: &Ctx, among: &accessories::Among, batch: &mut Batch, k: f64) -> Value {
+    if d.model.iter().take(MAX_ELEMENTS).any(|e| super::super::furniture::trade_of(e) == Some("cabinets")) {
+        return json!({"skipped": "the model's casework is built from the plans' casework already"});
+    }
+    let num = |key: &str, dflt: f64| {
+        let v = r.num(&format!("specialties.{key}"), dflt);
+        if v.is_finite() && v > 0.0 { v } else { dflt }
+    };
+    let run = num("casework_run_in", 96.0);
+    let (ct_depth, ct_thick, ct_top) = (num("countertop_depth_in", 25.0), num("countertop_thick_in", 1.5), num("countertop_top_in", 36.0));
+    let (cab_depth, cab_tall) = (num("cabinet_depth_in", 24.0), num("cabinet_height_in", 34.5));
+    let why = r.text("specialties.casework_source");
+    let mut nth: BTreeMap<(Handle, bool), usize> = BTreeMap::new();
+    let (mut built, mut left) = (0usize, Vec::new());
+    for f in facts {
+        let counter = f.scope.contains("(countertop)");
+        let room = f.scope.split_once(&format!(") {}", docs::SCHEDULED_ROOM)).map(|(_, n)| n.trim().to_string()).unwrap_or_default();
+        let rooms: Vec<&RoomEl> =
+            if room.is_empty() { Vec::new() } else { once(ctx.rooms.iter().filter(|rm| rm.name.trim().eq_ignore_ascii_case(&room)), k) };
+        if rooms.is_empty() {
+            left.push(if room.is_empty() {
+                format!("{} (its sheet names no room of the model)", f.value)
+            } else {
+                format!("{} (no room named {room} in the model)", f.value)
+            });
+            continue;
+        }
+        for rm in rooms {
+            let i = nth.entry((rm.handle, counter)).or_insert(0);
+            let (depth, z0, z1) =
+                if counter { (ct_depth * k, rm.z + (ct_top - ct_thick) * k, rm.z + ct_top * k) } else { (cab_depth * k, rm.z, rm.z + cab_tall * k) };
+            let (block, wall, face_len) = among.run_on_wall(rm, run * k, depth, z0, z1, *i, k);
+            *i += 1;
+            let len_in = block.a.dist(block.b) / k;
+            let mut p = Piece::new("specialties", "casework", f.value.clone(), &rm.level, f.source_of());
+            p.host = (rm.handle.0 != 0).then_some(rm.handle);
+            p.room = Ctx::room_label(rm);
+            p.qty = 1.0;
+            p.ty = if counter { "countertop".into() } else { "casework".into() };
+            p.length_ft = len_in / 12.0;
+            p = p
+                .computed("mark", f.value.split_whitespace().next().unwrap_or_default().to_string())
+                .computed("room_by", format!("its schedule's sheet names the room ({room})"))
+                .computed(
+                    "position",
+                    format!("a {} in run on the room's longest wall ({} in long)", num_text(len_in.round()), num_text((face_len / k).round())),
+                )
+                .computed(
+                    "unsure",
+                    "its length and place are the usual run's: no plan the job reads draws its outline; check the interior elevations",
+                )
+                .computed("position_made", "inferred");
+            p.inferred = Some(format!("{} lists it for {room}; {why}", f.source).chars().take(240).collect());
+            if let Some(w) = wall {
+                p.touches.push(w);
+            }
+            p.blocks.push(block);
+            batch.push(p);
+            built += 1;
+        }
+    }
+    if !left.is_empty() {
+        batch.notes.push(format!("{} scheduled countertop and casework rows not placed: {}", left.len(), left.join("; ")));
+    }
+    json!({"built": built, "not_placed": left})
+}
+
+/// Most places one row takes in one room by its fixtures.
+const MAX_PER_ROOM_SLOTS: usize = 64;
+
+/// Whether an accessory row names no length (`GRAB BARS AT TOILET`, not `42" GRAB BAR`): no
+/// measure in inches and no bare size number of a grab bar's.
+fn no_length(item: &str) -> bool {
+    !item.split(|c: char| !c.is_ascii_alphanumeric() && c != '"').any(|w| {
+        let n = w.trim_end_matches('"');
+        (w.ends_with('"') || (n.len() == 2 && n.chars().all(|c| c.is_ascii_digit()))) && n.parse::<f64>().is_ok_and(|v| (12.0..=60.0).contains(&v))
+    })
+}
+
+/// The toilet partitions a print set's schedules list (Q6798), built by each toilet room's stall
+/// layout ([`accessories::Among::stalls`]): a compartment round each water closet of a room with
+/// two or more (or one beside a urinal), a screen between urinals side by side. Each is a piece of
+/// the row's (a urinal screen of a row naming urinal screens, when one does), derived: the
+/// schedule lists the partitions, the stall layout and the code say where and how many.
+/// Compartments and screens built.
+fn toilet_partitions(
+    facts: &[&Fact],
+    rooms: &[&RoomEl],
+    among: &accessories::Among,
+    pr: &accessories::PartitionRule,
+    batch: &mut Batch,
+    k: f64,
+) -> (usize, usize) {
+    let urinal_row = facts.iter().find(|f| accessories::padded(&f.value).contains(" URINAL "));
+    let Some(stall_row) = facts.iter().find(|f| !accessories::padded(&f.value).contains(" URINAL ")).or(urinal_row) else { return (0, 0) };
+    let screen_row = urinal_row.unwrap_or(stall_row);
+    let (mut stalls, mut screens) = (0usize, 0usize);
+    for rm in rooms {
+        for st in among.stalls(rm, pr, k) {
+            let f = if st.screen { screen_row } else { stall_row };
+            let mut p = Piece::new("specialties", "partition", f.value.clone(), &rm.level, f.source_of());
+            p.host = (rm.handle.0 != 0).then_some(rm.handle);
+            p.room = Ctx::room_label(rm);
+            p.qty = 1.0;
+            p.ty = if st.screen { "urinal screen".into() } else { "toilet compartment".into() };
+            p = p
+                .computed("mark", f.value.split_whitespace().next().unwrap_or_default().to_string())
+                .computed("position", st.position)
+                .computed("position_made", "derived");
+            let why = if st.screen { &pr.screen_why } else { &pr.why };
+            p.derived = Some(format!("{} lists them; laid by the room's stall layout ({why})", f.source).chars().take(240).collect());
+            if let Some(w) = st.wall {
+                p.touches.push(w);
+            }
+            p.blocks.extend(st.blocks);
+            if st.screen {
+                screens += 1;
+            } else {
+                stalls += 1;
+            }
+            batch.push(p);
+        }
+    }
+    (stalls, screens)
 }
 
 #[cfg(test)]

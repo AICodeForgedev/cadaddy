@@ -136,6 +136,7 @@ pub use layer::notify::unreconciled as unreconciled_layers;
 pub use qselect::wildcard;
 pub use render::apply_environment;
 pub use underlay::forget_pages as forget_underlay_pages;
+pub(crate) mod accsched;
 pub mod agentready;
 pub(crate) mod archauthority;
 pub mod archread;
@@ -1007,6 +1008,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         );
         v.extend(models3d::specs());
         v.extend(furnish::specs());
+        v.extend(accsched::specs());
         v.extend(casework::specs());
         v.extend(archread::specs());
         v.extend(perceive::specs());
