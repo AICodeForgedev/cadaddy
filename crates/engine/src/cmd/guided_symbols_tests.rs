@@ -3,6 +3,7 @@
 
 use serde_json::json;
 
+use super::super::readers::ReadDevice;
 use super::super::symtable::{self, Stroke};
 use super::*;
 
@@ -320,6 +321,36 @@ fn a_set_with_no_legend_gets_its_receptacles_and_switches_from_the_shared_librar
     // The table is in the drawing: the library's entries, derived.
     let t = symtable::stored(set.s.doc().unwrap());
     assert!(t.get("library:duplex-receptacle").is_some_and(|e| e.status() == "derived" && !e.off));
+}
+
+/// Q6684: a device found by its drawing alone carries its kind's name as its `tag`
+/// (`RECEPTACLE`), printed nowhere: Validate expects no tag of it, never its kind's name. A mark
+/// the plan prints by a symbol stays the tag it expects.
+#[test]
+fn a_device_found_by_its_drawing_alone_has_no_expected_tag() {
+    let mut set = Set::new();
+    library_plan(&mut set);
+    let found = set.search(&shipped(), None);
+    let receptacles: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "receptacle").collect();
+    assert_eq!(receptacles.len(), 3, "{:#?}", found.added);
+    assert!(receptacles.iter().all(|dv| dv.tag.eq_ignore_ascii_case("receptacle") && dv.printed_mark().is_none()), "{receptacles:#?}");
+    set.job.devices = found.added.clone();
+    let printed = ReadDevice { tag: "J".into(), at: [10.0, 10.0], sheet: "E-101".into(), level: "1".into(), ..ReadDevice::default() };
+    assert_eq!(printed.printed_mark(), Some("J"));
+    set.job.devices.push(printed);
+    save_job(&mut set.s, &set.job).unwrap();
+    let sp = cadaddy_walk3d::BuildingSpec::default();
+    let (_, frame) = super::super::validate::model_of(set.s.doc().unwrap(), &sp);
+    for prints in [super::super::validate::placed_prints_from_job(&set.s, &frame), super::super::validate::prints_from_job(&set.s, &frame)] {
+        let prints = prints.unwrap();
+        let kind_names: Vec<_> = prints
+            .symbols
+            .iter()
+            .filter(|y| y.tag.as_deref().is_some_and(|t| ["RECEPTACLE", "SWITCH", "3WAY_SWITCH"].iter().any(|k| t.eq_ignore_ascii_case(k))))
+            .collect();
+        assert!(kind_names.is_empty(), "a kind's name is no tag: {kind_names:#?}");
+        assert!(prints.symbols.iter().any(|y| y.tag.as_deref() == Some("J")), "{:#?}", prints.symbols);
+    }
 }
 
 /// A switch the devices stage read by its `S` sits at its symbol, a tag's reach off the lettering

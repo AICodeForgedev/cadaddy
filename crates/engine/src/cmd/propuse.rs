@@ -201,8 +201,18 @@ impl<'a> Model<'a> {
         let mut by_tag = BTreeMap::new();
         for (i, el) in els.iter().enumerate() {
             by_handle.insert(el.handle().hex(), i);
+            // An element tagged with the mark printed by it (an equipment connection's `HP-3`,
+            // Q6684) never stands in for the equipment of that tag: equipment first, devices last.
             if let Some(t) = el.tag() {
-                by_tag.entry(t.to_ascii_uppercase()).or_insert(i);
+                let slot = by_tag.entry(t.to_ascii_uppercase()).or_insert(i);
+                let rank = |k: &str| match k {
+                    "equipment" => 0,
+                    "device" => 2,
+                    _ => 1,
+                };
+                if els.get(*slot).is_some_and(|o| rank(&o.kind) > rank(&el.kind)) {
+                    *slot = i;
+                }
             }
         }
         Model { upf, els, by_handle, by_tag }

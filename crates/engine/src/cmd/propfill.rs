@@ -2897,6 +2897,11 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
             store.set("type", Prop::new(field(t, "device_type").unwrap_or_else(|| kind.to_string()), printed()));
             store.set("type_mark", Prop::new(mark.clone(), printed()));
         }
+        // The mark printed by its symbol, as its tag (Q6684): none when it was found by its
+        // drawing alone.
+        if let Some(tag) = field(t, "tag").filter(|v| !v.trim().is_empty()) {
+            store.set("tag", Prop::new(tag, printed()));
+        }
         if let Some(v) = &site {
             store.set(super::sitework::MARK, Prop::new(v.clone(), printed()));
         }
