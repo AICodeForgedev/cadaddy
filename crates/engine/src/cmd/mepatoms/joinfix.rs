@@ -14,7 +14,6 @@
 use cadaddy_doc::props::{self, Prop, Props, Source};
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle, Mesh};
 use cadaddy_geom::Vec3;
-use serde_json::{Value, json};
 
 use super::super::propfill::WithNote;
 use super::follow::{path_len, restate_ends, segments, square_leg, tubes};
@@ -48,8 +47,9 @@ impl Joined {
     pub(crate) fn any(&self) -> bool {
         self.ends_relaid + self.junctions + self.junctions_joined > 0
     }
-    pub(crate) fn json(&self) -> Value {
-        json!({"endsRelaid": self.ends_relaid, "junctionBoxes": self.junctions, "intoThoseBoxes": self.junctions_joined, "rule": RULE})
+    #[cfg(test)]
+    pub(crate) fn json(&self) -> serde_json::Value {
+        serde_json::json!({"endsRelaid": self.ends_relaid, "junctionBoxes": self.junctions, "intoThoseBoxes": self.junctions_joined, "rule": RULE})
     }
 }
 

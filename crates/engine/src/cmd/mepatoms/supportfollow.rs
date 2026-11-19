@@ -177,9 +177,9 @@ impl Net {
             if pieces.len() >= MAX_AROUND || steps > MAX_AROUND * 8 {
                 break;
             }
-            if !pieces.contains_key(&h) {
+            if let std::collections::hash_map::Entry::Vacant(v) = pieces.entry(h) {
                 let Some(p) = d.model.get(h).and_then(|e| piece_of(e)) else { continue };
-                pieces.insert(h, p);
+                v.insert(p);
             }
             let Some(p) = pieces.get(&h) else { continue };
             let k = p.kind.as_str();
@@ -581,20 +581,19 @@ impl Walk {
                     continue;
                 }
                 let mut edges = Vec::new();
-                let (mut n, mut k) = (s, k0);
-                loop {
-                    let Some(e) = self.edges.get(k) else { break };
-                    if let Some(u) = used.get_mut(k) {
+                let (mut n, mut k) = (s, Some(k0));
+                while let Some(e) = k.and_then(|k| self.edges.get(k).map(|e| (k, e))) {
+                    let (ki, e) = e;
+                    if let Some(u) = used.get_mut(ki) {
                         *u = true;
                     }
-                    let fwd = e.a == n;
-                    edges.push((k, fwd));
+                    edges.push((ki, e.a == n));
                     n = self.other(e, n);
-                    if self.stops(net, n) || edges.len() > MAX_RACEWAY {
-                        break;
-                    }
-                    let Some(next) = self.adj.get(n).and_then(|a| a.iter().copied().find(|x| !used.get(*x).copied().unwrap_or(true))) else { break };
-                    k = next;
+                    k = if self.stops(net, n) || edges.len() > MAX_RACEWAY {
+                        None
+                    } else {
+                        self.adj.get(n).and_then(|a| a.iter().copied().find(|x| !used.get(*x).copied().unwrap_or(true)))
+                    };
                 }
                 let len = edges.iter().filter_map(|(k, _)| self.edges.get(*k)).map(|e| e.len).sum();
                 let first = edges.iter().filter_map(|(k, _)| self.edges.get(*k)).find_map(|e| e.stick.and_then(|h| net.pieces.get(&h)));
@@ -878,6 +877,7 @@ impl Relaid {
     fn any(&self) -> bool {
         self.moved + self.added + self.erased > 0
     }
+    #[cfg(test)]
     pub(crate) fn json(&self) -> Value {
         json!({"raceways": self.raceways, "kept": self.kept, "moved": self.moved, "added": self.added, "erased": self.erased, "rule": RULE})
     }
@@ -956,7 +956,6 @@ fn plan_raceway(cx: &Cx, w: &[Handle], plan: &mut Plan) {
     }
     // The raceway's supports: each with the stretch it is on and where.
     let mut sups: BTreeMap<Handle, (usize, f64, f64)> = BTreeMap::new();
-    let mut lone: Vec<Handle> = Vec::new();
     for h in w {
         if net.kind(*h) != "conduit" {
             continue;
@@ -972,15 +971,11 @@ fn plan_raceway(cx: &Cx, w: &[Handle], plan: &mut Plan) {
                 .enumerate()
                 .filter_map(|(i, ch)| walk.station_of(ch, *h, at).map(|(s, off)| (i, s, off)))
                 .min_by(|a, b| a.2.total_cmp(&b.2));
-            match best {
-                Some(b) => {
-                    sups.insert(*c, b);
-                }
-                None => lone.push(*c),
+            if let Some(b) = best {
+                sups.insert(*c, b);
             }
         }
     }
-    let _ = lone;
     plan.done.raceways += 1;
     for (ci, ch) in chains.iter().enumerate() {
         let Some((rw, spacing, from_end)) = ch.rule else { continue };
@@ -1072,17 +1067,6 @@ fn plan_raceway(cx: &Cx, w: &[Handle], plan: &mut Plan) {
                             }
                         }
                     }
-                    if std::env::var("Q6819_H3").is_ok_and(|v| handles(&v).contains(h)) {
-                        eprintln!(
-                            "DBG3 move {} to {} s={:.2} stick {} chain {} of raceway starting {}",
-                            h.hex(),
-                            ft(*at, upf),
-                            s / upf,
-                            stick.hex(),
-                            ci,
-                            w.first().map(|x| x.hex()).unwrap_or_default()
-                        );
-                    }
                     plan.out.push(Change::Body(*h, m, ps));
                     plan.done.moved += 1;
                 }
@@ -1118,28 +1102,6 @@ fn plan_raceway(cx: &Cx, w: &[Handle], plan: &mut Plan) {
             heights(&mut ps, &m, floor, upf);
             note(&mut ps);
             let nh = plan.handle();
-            if std::env::var("Q6819_DBG").is_ok()
-                && let Some(sp) = net.pieces.get(stick)
-                && off_of(sp, *at) > sp.r + tol
-            {
-                let pts: Vec<String> = ch
-                    .edges
-                    .iter()
-                    .filter_map(|(k, f)| walk.edges.get(*k).map(|e| (e, *f)))
-                    .map(|(e, f)| {
-                        let (a, b) = (walk.nodes.get(e.a).copied().unwrap_or_default(), walk.nodes.get(e.b).copied().unwrap_or_default());
-                        format!(
-                            "{}{}:{}->{} ({:.2})",
-                            if f { "+" } else { "-" },
-                            e.stick.map(|h| h.hex()).unwrap_or("gap".into()),
-                            ft(a, upf),
-                            ft(b, upf),
-                            e.len / upf
-                        )
-                    })
-                    .collect();
-                eprintln!("DBG new strap {} s={:.2} at {} on {} chain {}", nh.hex(), s / upf, ft(*at, upf), stick.hex(), pts.join(" "));
-            }
             let mut cn = vec![*stick];
             // On a roof: a base of its own, as the raceway's other straps stand.
             if let Some(b) = base
@@ -1312,7 +1274,7 @@ fn plan_ways(d: &Drawing, net: &Net, ways: &[Vec<Handle>], hand: &HashSet<Handle
     let cx = Cx { d, net, hand, upf: net.upf };
     let mut plan = Plan { next: d.handseed.max(1), ..Plan::default() };
     for w in ways {
-        if !w.iter().any(|h| seeded.contains(h)) && !(failing && needs_relay(net, w)) {
+        if !(w.iter().any(|h| seeded.contains(h)) || (failing && needs_relay(net, w))) {
             continue;
         }
         plan_raceway(&cx, w, &mut plan);
@@ -1322,9 +1284,10 @@ fn plan_ways(d: &Drawing, net: &Net, ways: &[Vec<Handle>], hand: &HashSet<Handle
 
 /// Every raceway of `d` whose supports fail the check, laid again (a model laid out before the
 /// supports followed their sticks).
+#[cfg(test)]
 pub(crate) fn relay_all(d: &mut Drawing) -> (Relaid, super::joinfix::Joined) {
     let net = Net::of(d);
-    let found = inside_all(&net, None);
+    let found = inside_all(&net);
     let (joined, _) = super::joinfix::fix(d, &found, net.upf);
     let net = if joined.any() { Net::of(d) } else { net };
     let ways = net.raceways();
@@ -1335,9 +1298,8 @@ pub(crate) fn relay_all(d: &mut Drawing) -> (Relaid, super::joinfix::Joined) {
     (done, joined)
 }
 
-/// The raceway ends of `net` (of the raceways holding `only`, else all) inside another raceway's
-/// stick, the hosts found among every stick of `net`.
-fn inside_all(net: &Net, only: Option<&HashSet<Handle>>) -> Vec<super::joinfix::Inside> {
+/// The raceway ends of `net` inside another raceway's stick.
+fn inside_all(net: &Net) -> Vec<super::joinfix::Inside> {
     let all = net.raceways();
     let mut index = SegIndex::new(net.upf * 4.0);
     for (wi, w) in all.iter().enumerate() {
@@ -1351,9 +1313,6 @@ fn inside_all(net: &Net, only: Option<&HashSet<Handle>>) -> Vec<super::joinfix::
     }
     let mut out = Vec::new();
     for (wi, w) in all.iter().enumerate() {
-        if only.is_some_and(|o| !w.iter().any(|h| o.contains(h))) {
-            continue;
-        }
         let walk = Walk::of(net, w);
         for (e, sh) in walk.loose_ends(net) {
             if let Some(host) = inside_other(net, &index, e, wi) {
@@ -1489,7 +1448,7 @@ pub(crate) fn after_command(s: &mut crate::Session, before: &Drawing, hand: &Has
     // [`super::joinfix`]); the sticks that changed join the seeds.
     let found = if first {
         let net = Net::of(&d);
-        inside_all(&net, None)
+        inside_all(&net)
     } else {
         inside_around(&d, &seeds, upf)
     };
@@ -1513,7 +1472,12 @@ pub(crate) fn after_command(s: &mut crate::Session, before: &Drawing, hand: &Has
     } else {
         let net = Net::around(&d, &seeds, upf);
         let mut seen: HashSet<Handle> = HashSet::new();
-        let ways: Vec<Vec<Handle>> = seeds.iter().filter_map(|h| (!seen.contains(h)).then(|| net.raceway_of(*h, &mut seen))).collect();
+        let mut ways: Vec<Vec<Handle>> = Vec::new();
+        for h in &seeds {
+            if !seen.contains(h) {
+                ways.push(net.raceway_of(*h, &mut seen));
+            }
+        }
         plan_ways(&d, &net, &ways, hand, &seeded, false)
     };
     let mut plan = plan;
@@ -1602,6 +1566,23 @@ impl SegIndex {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stations_fill_round_the_supports_kept() {
+        // None kept: the build's own stations.
+        assert_eq!(stations_around(40.0, &[], 3.0, 10.0), super::super::support_stations(40.0, 3.0, 10.0));
+        // A strut strap kept at 20 ft of a 40 ft stretch: one within 3 ft of each end, the
+        // stretches between at most 10 ft.
+        let s = stations_around(40.0, &[20.0], 3.0, 10.0);
+        assert_eq!(s.first().copied(), Some(3.0), "{s:?}");
+        assert_eq!(s.last().copied(), Some(37.0), "{s:?}");
+        let mut all = s.clone();
+        all.push(20.0);
+        all.sort_by(f64::total_cmp);
+        assert!(all.windows(2).all(|w| w[1] - w[0] <= 10.0 + 1e-9), "{all:?}");
+        // Kept supports already within reach of both ends and close enough: nothing more.
+        assert!(stations_around(12.0, &[2.0, 10.0], 3.0, 10.0).is_empty());
+    }
+
     /// The hotel probe: `Q6819_CDY=<built .cdy>`: the check as the model stands.
     #[test]
     #[ignore]
@@ -1621,6 +1602,31 @@ mod tests {
         let t = web_time::Instant::now();
         let c = check(s.doc().unwrap_or(&Drawing::default()));
         eprintln!("check {:.1} s: {}", t.elapsed().as_secs_f64(), c.json());
+        // `Q6819_MOVES=n`: n devices with a raceway moved 2 ft along x, one command each (the
+        // first runs the one look at the whole model), then the check.
+        if let Ok(n) = std::env::var("Q6819_MOVES").map(|v| v.parse::<usize>().unwrap_or(10)) {
+            let d = s.doc().cloned().unwrap_or_default();
+            let devs: Vec<Handle> = d
+                .model
+                .iter()
+                .filter(|e| super::super::super::wallgen::made_as(e).as_deref() == Some("device"))
+                .filter(|e| Handle::parse_hex(text(&props::read(&e.common.xdata), "box").trim()).is_some())
+                .map(|e| e.handle)
+                .collect();
+            let step = (devs.len() / n.max(1)).max(1);
+            let mut ms = Vec::new();
+            for h in devs.iter().step_by(step).take(n) {
+                let t = web_time::Instant::now();
+                let r = s.execute("element.move", &serde_json::json!({"handle": h.hex(), "delta_ft": [2.0, 0.0]}));
+                ms.push((t.elapsed().as_secs_f64() * 1000.0).round());
+                if r.is_err() {
+                    eprintln!("move {} failed: {:?}", h.hex(), r.err());
+                }
+            }
+            eprintln!("moves ms: {ms:?}");
+            let c = check(s.doc().unwrap_or(&Drawing::default()));
+            eprintln!("after moves: {}", c.json());
+        }
         if std::env::var("Q6819_RELAY").is_ok() {
             let mut d = s.doc().cloned().unwrap_or_default();
             let t = web_time::Instant::now();

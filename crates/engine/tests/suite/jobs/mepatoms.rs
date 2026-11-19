@@ -71,6 +71,21 @@ fn count(s: &mut Session, q: Value) -> Value {
     s.execute("bim.count", &q).expect("count")
 }
 
+/// The supports (straps, strut straps, riser clamps) naming any of the sticks `sticks`.
+fn supports_of(s: &Session, sticks: &[&str]) -> u64 {
+    let d = s.doc().expect("doc");
+    d.model
+        .iter()
+        .filter(|e| {
+            let ps = cadaddy_engine::doc::props::read(&e.common.xdata);
+            let kind = ps.get("atom").map(|p| p.text()).unwrap_or_default();
+            let cn = ps.get("connects").map(|p| p.text()).unwrap_or_default();
+            matches!(kind.as_str(), "strap" | "strut_strap" | "riser_clamp")
+                && cn.split(',').any(|h| sticks.iter().any(|x| x.eq_ignore_ascii_case(h.trim())))
+        })
+        .count() as u64
+}
+
 fn handles_of(s: &mut Session, kind: &str, size: &str) -> Vec<String> {
     let d = s.doc().expect("doc");
     d.model
@@ -365,16 +380,24 @@ fn plain_edits_of_model_pieces_keep_the_count_index_and_the_saved_model_current(
     let sticks = handles_of(&mut s, "conduit", "1\"");
     assert_eq!(sticks.len(), 4);
     let ft0 = conduit_ft(&mut s);
+    // An erased stick's supports go with it, a copied stick is strapped as any other (Q6819).
+    let held = supports_of(&s, &[sticks[0].as_str(), sticks[1].as_str()]);
     s.execute("erase", &json!({"handles": [sticks[0], sticks[1]]})).expect("erase");
     let erased = agrees_with_a_recount(&mut s, "erase");
-    assert_eq!(n(&erased), n(&built) - 2);
+    assert_eq!(n(&erased), n(&built) - 2 - held);
     assert!(conduit_ft(&mut s) < ft0 - 1.0, "the erased sticks' length is gone");
-    s.execute("copy", &json!({"handles": [sticks[2]], "delta": [0, 48]})).expect("copy");
-    assert_eq!(n(&agrees_with_a_recount(&mut s, "copy")), n(&built) - 1);
+    let copied =
+        s.execute("copy", &json!({"handles": [sticks[2]], "delta": [0, 48]})).expect("copy")["handles"][0].as_str().unwrap_or_default().to_string();
+    let strapped = supports_of(&s, &[copied.as_str()]);
+    assert!(strapped >= 1, "the copy is strapped");
+    assert_eq!(n(&agrees_with_a_recount(&mut s, "copy")), n(&erased) + 1 + strapped);
     s.execute("explode", &json!({"handles": [sticks[3]]})).expect("explode");
     let exploded = agrees_with_a_recount(&mut s, "explode");
+    // A moved stick's straps are laid again on it as it now stands (Q6819).
+    let held = supports_of(&s, &[sticks[2].as_str()]);
     s.execute("move", &json!({"handles": [sticks[2]], "delta": [12, 0]})).expect("move");
-    assert_eq!(n(&agrees_with_a_recount(&mut s, "move")), n(&exploded));
+    let moved = supports_of(&s, &[sticks[2].as_str()]);
+    assert_eq!(n(&agrees_with_a_recount(&mut s, "move")) + held, n(&exploded) + moved);
     for (cmd, k) in [("undo", 1), ("undo", 3), ("redo", 2), ("undo", 10), ("redo", 10)] {
         s.execute(cmd, &json!({"count": k})).expect(cmd);
         agrees_with_a_recount(&mut s, &format!("{cmd} {k}"));
