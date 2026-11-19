@@ -4123,7 +4123,8 @@ fn device_census(
         match &e.kind {
             cadaddy_doc::EntityKind::Insert(ins) if ins.block.starts_with("PDF-SYM-") => {
                 let attr = ins.attribs.iter().find(|a| a.tag == "TAG");
-                let tag = attr.map(|a| a.text.value.trim().to_string()).unwrap_or_default();
+                // (Its mark without the quotes or brackets it may be printed in, Q6745.)
+                let tag = attr.map(|a| cadaddy_walk3d::marks::bare_mark(&a.text.value).to_string()).unwrap_or_default();
                 // A tag at the origin is an import that didn't keep where it was printed.
                 let tag_at = attr
                     .map(|a| (a.text.insert.xy(), a.text.height))
@@ -4475,15 +4476,17 @@ fn device_census(
         .collect();
     // A luminaire's mark (the submittals' or the schedules'), and what it is: its kind and the
     // document that says so.
+    // (A mark printed in quotes or brackets is the mark inside them, Q6745.)
     let luminaire_mark = |m: &str| {
-        let m = m.trim();
+        let m = cadaddy_walk3d::marks::bare_mark(m);
         !m.chars().any(|ch| ch.is_ascii_lowercase())
-            && (job.luminaire_types.iter().chain(&job.wall_luminaire_types).any(|l| l.trim().eq_ignore_ascii_case(m))
+            && (job.luminaire_types.iter().chain(&job.wall_luminaire_types).any(|l| cadaddy_walk3d::marks::bare_mark(l).eq_ignore_ascii_case(m))
                 || scheduled_luminaires.contains_key(&m.to_ascii_uppercase()))
     };
     let luminaire_of = |m: &str| -> (String, String) {
-        let listed = |types: &[String]| types.iter().any(|l| l.trim().eq_ignore_ascii_case(m.trim()));
-        let row = scheduled_luminaires.get(&m.trim().to_ascii_uppercase()).cloned().unwrap_or_default();
+        let m = cadaddy_walk3d::marks::bare_mark(m);
+        let listed = |types: &[String]| types.iter().any(|l| cadaddy_walk3d::marks::bare_mark(l).eq_ignore_ascii_case(m));
+        let row = scheduled_luminaires.get(&m.to_ascii_uppercase()).cloned().unwrap_or_default();
         if listed(&job.wall_luminaire_types) { ("wall luminaire".into(), row) } else { ("luminaire".into(), row) }
     };
     let k_in = super::perceive::units_per_inch(d);
@@ -4601,17 +4604,14 @@ fn device_census(
         };
         // A mark only a legend's keyed line makes one (`W = WALL CAMERA`, `W/B=`: a note's word or
         // a slashed mark) speaks for that legend's own trade's sheets: an electrical plan's `W` is
-        // still lettering when only the low-voltage legend keys it.
+        // still lettering when only the low-voltage legend keys it. A scheduled type of another
+        // shape (`L1E`, `DX-1`) is no keyed mark: it speaks for every electrical sheet (Q6745).
         let own_trade = trade_legends.get(&trade_of(&sheet)).map(|(l, _)| &l.types);
+        let keyed_only = |t: &str| device_types::keyed_mark(t) && !cadaddy_mepfix::sheet_facts::is_type_tag(t);
         let listed: BTreeSet<String> = legend
             .types
             .iter()
-            .chain(
-                shared
-                    .types
-                    .iter()
-                    .filter(|t| !electrical(&sheet) || cadaddy_mepfix::sheet_facts::is_type_tag(t) || own_trade.is_some_and(|o| o.contains(*t))),
-            )
+            .chain(shared.types.iter().filter(|t| !electrical(&sheet) || !keyed_only(t) || own_trade.is_some_and(|o| o.contains(*t))))
             .cloned()
             .collect();
         let plumbing = trade_of(&sheet) == "P";
@@ -4623,7 +4623,7 @@ fn device_census(
         let kind = if fire_alarm_sheet { "fire alarm device".to_string() } else { String::new() };
         // A luminaire by its submittal (on an electrical plan): it hangs at the ceiling.
         let kind_of_tag = |t: &str| {
-            let listed = |types: &[String]| types.iter().any(|l| l.eq_ignore_ascii_case(t));
+            let listed = |types: &[String]| types.iter().any(|l| cadaddy_walk3d::marks::bare_mark(l).eq_ignore_ascii_case(t));
             match (kind.is_empty() && electrical(&sheet), listed(&job.luminaire_types), listed(&job.wall_luminaire_types)) {
                 (true, true, _) => "luminaire".to_string(),
                 (true, _, true) => "wall luminaire".to_string(),
@@ -5127,8 +5127,8 @@ fn device_census(
             let mut lone: Vec<super::readers::ReadDevice> = Vec::new();
             // Mark-shaped lettering printed on the plan that no loaded legend lists: a fixture
             // schedule on a sheet not loaded may list it (the devices stage reads those then).
-            for t in sheet_texts.iter().filter(|t| !legend.covers(t.at) && type_mark_shaped(&t.value) && !luminaire(t.value.trim())) {
-                let v = t.value.trim().to_ascii_uppercase();
+            for t in sheet_texts.iter().filter(|t| !legend.covers(t.at) && type_mark_shaped(&t.value) && !luminaire(&t.value)) {
+                let v = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
                 // A mark lettered like a circuit (`LA-1`, `EX-1`, `OC-32`) is still a mark when a
                 // circuit label sits just under it (`LA-1` over `P1-6`): the schedule then decides.
                 if sheet_numbers.contains(&v) || (circuit_text(&v, &sheet_numbers) && !over_circuit_label(t, sheet_texts, &sheet_numbers)) {
@@ -5142,7 +5142,7 @@ fn device_census(
             // once, for marks printed with no circuit label under them.
             let outlines_g: std::cell::OnceCell<Vec<FixtureOutline>> = std::cell::OnceCell::new();
             let outlines = || outlines_g.get_or_init(|| fixture_outlines(objects.get(g).into_iter().flatten().map(|e| &e.kind)));
-            for t in sheet_texts.iter().filter(|t| luminaire(t.value.trim()) && !legend.covers(t.at)) {
+            for t in sheet_texts.iter().filter(|t| luminaire(&t.value) && !legend.covers(t.at)) {
                 let reach = LONE_MARK_REACH_H * t.height;
                 // A read symbol's own tag: its device is made already, on the symbol, wherever the
                 // tag's leader took it (Q6718).
@@ -5199,7 +5199,7 @@ fn device_census(
                     if c.placed.iter().filter(|dv| dv.sheet == sheet).any(read) || lone.iter().any(read) {
                         continue;
                     }
-                    let tag = t.value.trim().to_ascii_uppercase();
+                    let tag = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
                     let (lum, source) = luminaire_of(&tag);
                     // A switch leg lettered under the mark (`(a)` under `(DX-2)`): its leg.
                     let leg = sheet_texts
@@ -5236,7 +5236,7 @@ fn device_census(
                 if c.placed.iter().filter(|dv| dv.sheet == sheet).any(read) || lone.iter().any(read) {
                     continue;
                 }
-                let tag = t.value.trim().to_ascii_uppercase();
+                let tag = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
                 // The whole label: its circuit numbers and the switch leg printed after them.
                 let circuit = label_circuit(&label.value);
                 let (lum, source) = luminaire_of(&tag);
@@ -7167,10 +7167,9 @@ fn bare_mark_outline(
 }
 
 /// Lettering shaped like a device type mark: one to eight capitals, digits and dashes (`D`,
-/// `G4E`, `LA-1`), maybe in parentheses (`(DX-2)`), with a letter.
+/// `G4E`, `LA-1`), maybe in quotes or brackets (`(DX-2)`, `"L2"`, Q6745), with a letter.
 fn type_mark_shaped(v: &str) -> bool {
-    let v = v.trim();
-    let inner = v.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(v);
+    let inner = cadaddy_walk3d::marks::bare_mark(v);
     let n = inner.chars().count();
     (1..=8).contains(&n)
         && inner.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-' || c == '.')
@@ -7315,12 +7314,14 @@ fn junction_luminaire(
                 })
                 .min_by(|a, b| a.at.dist(t.at).total_cmp(&b.at.dist(t.at)))
                 .map(|o| label_circuit(&o.value));
-            Some((v.to_ascii_uppercase(), label))
+            Some((cadaddy_walk3d::marks::bare_mark(v).to_ascii_uppercase(), label))
         } else {
             // One text holding the mark and its label.
             let mut words = v.split(|c: char| c.is_whitespace() || c == '/').filter(|w| !w.is_empty());
             match (words.next(), words.collect::<Vec<_>>().join(" ")) {
-                (Some(m), rest) if luminaire(m) && circuit_text(&rest, sheet_numbers) => Some((m.to_ascii_uppercase(), Some(label_circuit(&rest)))),
+                (Some(m), rest) if luminaire(m) && circuit_text(&rest, sheet_numbers) => {
+                    Some((cadaddy_walk3d::marks::bare_mark(m).to_ascii_uppercase(), Some(label_circuit(&rest))))
+                }
                 _ => None,
             }
         };
@@ -15429,7 +15430,13 @@ fn scheduled_luminaire_marks(pages: &[(String, cadaddy_doc::Drawing)], job: &Gui
         .filter(|(m, _)| !m.is_empty())
         .map(|(m, source)| (m.clone(), ScheduledMark { kind: kind_of(&m), source }))
         .collect();
-    for m in job.luminaire_types.iter().chain(&job.wall_luminaire_types).map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty()) {
+    for m in job
+        .luminaire_types
+        .iter()
+        .chain(&job.wall_luminaire_types)
+        .map(|m| cadaddy_walk3d::marks::bare_mark(m).to_ascii_uppercase())
+        .filter(|m| !m.is_empty())
+    {
         let source = format!("lighting submittal: {m}");
         out.entry(m.clone()).or_insert(ScheduledMark { kind: kind_of(&m), source });
     }
@@ -15447,7 +15454,7 @@ fn tagged_mark_of<'a>(
         let e = d.entity(cadaddy_doc::Handle(*h))?;
         let cadaddy_doc::EntityKind::Insert(ins) = &e.kind else { return None };
         ins.attribs.iter().filter(|a| a.tag.eq_ignore_ascii_case("TAG")).find_map(|a| {
-            let mark = a.text.value.trim().to_ascii_uppercase();
+            let mark = cadaddy_walk3d::marks::bare_mark(&a.text.value).to_ascii_uppercase();
             scheduled.get(&mark).map(|m| (mark, m))
         })
     })
@@ -15522,7 +15529,8 @@ fn library_copy_marks<'a>(
         .chain(&tags)
         .take(MAX_SHEET_TEXTS)
         .filter_map(|t| {
-            let mark = t.value.trim().to_ascii_uppercase();
+            // (A mark printed in quotes or brackets is the mark inside them, Q6745.)
+            let mark = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
             scheduled.contains_key(&mark).then(|| (mark, text_box(t), t.height))
         })
         .collect();
@@ -24868,11 +24876,10 @@ fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(String, cadaddy
     let mut submitted: BTreeMap<String, (String, String, String)> = BTreeMap::new();
     let mut submitted_qty: BTreeMap<String, (u32, String)> = BTreeMap::new();
     for (mark, p) in result["submittal_products"].as_object().into_iter().flatten() {
-        let m = mark.trim().to_ascii_uppercase();
+        let m = cadaddy_walk3d::marks::bare_mark(mark).to_ascii_uppercase();
         // A type is a short tag (`A`, `Q2`, `QX`); a word the reader took for one (a column's
-        // heading, `QTY`) isn't.
-        let word = (m.len() >= 4 && m.chars().all(|c| c.is_ascii_alphabetic()))
-            || cadaddy_mepfix::wordrules::words("tags.not_type_tags").contains(&m.as_str());
+        // heading, `QTY`) isn't (Q6745: the schedules' one rule).
+        let word = cadaddy_mepfix::sheet_facts::no_schedule_mark(&m);
         if m.is_empty() || m.len() > 6 || m.contains(' ') || word {
             continue;
         }
@@ -34761,7 +34768,8 @@ fn plumbing_fixtures_in(
         };
         let Some((sheet, _, _)) = spans.iter().find(|(_, lo, hi)| (*lo..*hi).contains(&e.handle.0)) else { continue };
         for t in lettered {
-            let value = t.value.trim();
+            // A tag lettered in quotes or brackets is the mark inside them (Q6745).
+            let value = cadaddy_walk3d::marks::bare_mark(&t.value);
             // The sheet's own number lettered on it (its title block's, a reference to it) is no
             // fixture; a tag symbol's of that mark is one (a sheet whose number is also a fixture
             // mark tags its floors' own fixtures with it: never left to another floor's).
@@ -45138,7 +45146,8 @@ mod tests {
     /// A scheduled type mark printed with no circuit label under it (Q6639): a luminaire at the
     /// fixture outline it labels (the troffer rectangle under `G4`, the downlight circle by
     /// `(DX-3)`, not the keynote hexagon with its `1`), its switch leg from the `(a)` under it. The
-    /// same mark with no outline or leader by it (the schedule's copy, a note) is no fixture.
+    /// same mark with no outline or leader by it (the schedule's copy, a note) is no fixture. The
+    /// mark is kept without its parentheses, a job's types listing it with them or not (Q6745).
     #[test]
     fn a_bare_fixture_mark_is_a_luminaire_at_its_outline() {
         let mut s = crate::Session::new();
@@ -45200,7 +45209,7 @@ mod tests {
             .map(|d| (d.tag.clone(), d.leg.clone(), [d.at[0].round() as i64, d.at[1].round() as i64]))
             .collect();
         got.sort();
-        let want: Vec<(String, String, [i64; 2])> = [("(DX-3)", "a", [310, 510]), ("D", "", [695, 507]), ("G4", "", [120, 499])]
+        let want: Vec<(String, String, [i64; 2])> = [("D", "", [695, 507]), ("DX-3", "a", [310, 510]), ("G4", "", [120, 499])]
             .iter()
             .map(|(t, l, p)| (t.to_string(), l.to_string(), *p))
             .collect();
@@ -45329,7 +45338,7 @@ mod tests {
 
     #[test]
     fn type_mark_shapes_and_leg_letters() {
-        for v in ["D", "G4E", "LA-1", "(DX-2)", "OC-32"] {
+        for v in ["D", "G4E", "LA-1", "(DX-2)", "OC-32", "\"L2\"", "\u{201C}RF14\u{201D}"] {
             assert!(type_mark_shaped(v), "{v}");
         }
         for v in ["P1-6 x", "la-1", "-A", "123", "(a)", "ABCDEFGHI", ""] {

@@ -243,7 +243,8 @@ pub(crate) fn circuit_label(v: &str) -> Option<(String, String, String)> {
 pub(crate) fn trade_content(texts: &[TextItem], lum_types: &BTreeSet<String>) -> Option<String> {
     let r = rules();
     for t in texts.iter().take(MAX_TEXTS) {
-        let v = t.value.trim().to_ascii_uppercase();
+        // (A type printed in quotes or brackets, `(ZX1)`, is the mark inside them, Q6745.)
+        let v = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
         if v.is_empty() {
             continue;
         }
@@ -953,7 +954,8 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
         if out.lights.len() >= MAX_ITEMS {
             break;
         }
-        let mark = t.value.trim().to_ascii_uppercase();
+        // The type tag without the quotes or brackets it may be printed in (`(ZX1)`, Q6745).
+        let mark = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
         if !lum_types.contains(&mark) {
             continue;
         }

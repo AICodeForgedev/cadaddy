@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::sheet_facts::TextItem;
 use cadaddy_doc::{Drawing, EntityKind};
+use cadaddy_walk3d::marks::bare_mark;
 
 /// Most rows read from one schedule.
 const MAX_ROWS: usize = 400;
@@ -277,7 +278,7 @@ const MAX_NUMBER_DIGITS: usize = 3;
 /// Whether a text is shaped like a schedule's tag: one to four capitals, then maybe a dash and a
 /// number, a suffix letter, more numbers after commas (`EEW`, `P-1H`, `TP-1`, `WH-1,2,3`).
 pub fn is_fixture_tag(t: &str) -> bool {
-    let t = t.trim();
+    let t = bare_mark(t);
     let letters = t.chars().take_while(char::is_ascii_uppercase).count();
     (1..=4).contains(&letters)
         && t.len() <= 12
@@ -740,7 +741,8 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, a
             let y = t.at.y;
             let maker = cell_in(maker_col, y);
             let mut row = ScheduledFixture {
-                tag: t.value.trim().to_string(),
+                // The mark without the quotes or brackets it may be printed in (Q6745).
+                tag: bare_mark(&t.value).to_string(),
                 fixture: cell_in(fixture_col, y),
                 manufacturer: maker_of(&maker),
                 model: cell_in(model_col, y),
