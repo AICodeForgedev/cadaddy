@@ -31265,19 +31265,91 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
             let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..sh.clone() });
             let area = r.area.unwrap_or(r.rect);
             let imported = job.sheet_scales.iter().find(|x| x.sheet.split('/').next().unwrap_or(&x.sheet).trim().eq_ignore_ascii_case(&r.number));
-            let (mut read, fit) = sitework::read_laid(&r.number, &page, area, &lum_types, &sp, &slab, imported, &site_refs);
-            // A site plan that is a luminaire table's photometric plan: its pole lights at the
-            // heads its labels mark (Q6787).
-            if pole_sources.contains(&r.number.split('/').next().unwrap_or(&r.number).trim().to_ascii_uppercase()) {
-                let drawn = pole_lights_drawn(&page, &r.number, area, &pole_labels, read.upf);
-                if !drawn.is_empty() {
-                    read.lights.retain(|l| !pole_labels.contains_key(&l.mark));
-                    read.lights.extend(drawn);
+            // A sheet printing its site plan beside its photometric plan: each view read and laid
+            // by itself, the site plan first (fix-site-poles-followup); else the sheet whole.
+            let views = sitework::site_views(&page, area, &lum_types);
+            // A sheet that is a photometric plan whole (its title, or its views' titles all name
+            // one): laid on another sheet's site plan below.
+            let sheet_photometric = sitework::photometric_title(&title_of(&r.number)) || {
+                let texts = texts_in(&page, area);
+                let titled: Vec<String> =
+                    cadaddy_mepfix::sheet_facts::view_titles(&page, &texts).into_iter().filter(|v| v.region.is_some()).map(|v| v.title).collect();
+                !titled.is_empty() && titled.iter().all(|t| sitework::photometric_title(t))
+            };
+            let areas: Vec<([f64; 4], bool)> = if views.is_empty() { vec![(area, sheet_photometric)] } else { views };
+            let first = reads.len();
+            let has_site_view = areas.iter().any(|(_, p)| !*p);
+            for (view_area, photometric_view) in areas {
+                let (mut read, fit) = sitework::read_laid(&r.number, &page, view_area, &lum_types, &sp, &slab, imported, &site_refs);
+                read.photometric_view = photometric_view;
+                // A photometric plan beside the site plan: laid onto the site plan's view by the
+                // poles both draw, its poles that site plan's (else laid by itself below).
+                if photometric_view
+                    && has_site_view
+                    && let Some((_, site_read, _)) = reads.get_mut(first)
+                    && let Some((shift, matched, added)) = sitework::merge_view(site_read, &read, &format!("{} photometric view", r.number))
+                {
+                    lines.push(format!(
+                        "{}: its photometric view laid on its site plan view by the poles both draw (moved {:.0} ft, {:.0} ft): {matched} pole(s) the same, {added} only it draws added ({})",
+                        r.number,
+                        shift[0] / read.upf.max(1e-9),
+                        shift[1] / read.upf.max(1e-9),
+                        rules.views_source
+                    ));
+                    continue;
+                }
+                // A site plan that is a luminaire table's photometric plan: its pole lights at the
+                // heads its labels mark (Q6787).
+                if pole_sources.contains(&r.number.split('/').next().unwrap_or(&r.number).trim().to_ascii_uppercase()) {
+                    let drawn = pole_lights_drawn(&page, &r.number, view_area, &pole_labels, read.upf);
+                    if !drawn.is_empty() {
+                        read.lights.retain(|l| !pole_labels.contains_key(&l.mark));
+                        read.lights.extend(drawn);
+                    }
+                }
+                reads.push((r.number.clone(), read, fit));
+            }
+            // A type whose tags on this sheet print one mounting height (`S1 @ 25'`) has it on the
+            // tags that print none (the site plan's beside the photometric plan's).
+            let mut heights: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+            for (_, read, _) in reads.iter().skip(first) {
+                for l in read.lights.iter().filter(|l| !l.mark.is_empty()) {
+                    if let Some(m) = l.mount_ft {
+                        heights.entry(l.mark.clone()).or_default().insert((m * 12.0).round() as i64);
+                    }
                 }
             }
-            reads.push((r.number.clone(), read, fit));
+            for (_, read, _) in reads.iter_mut().skip(first) {
+                for l in read.lights.iter_mut().filter(|l| l.mount_ft.is_none()) {
+                    if let Some([inches]) = heights.get(&l.mark).map(|s| s.iter().copied().collect::<Vec<_>>()).as_deref() {
+                        l.mount_ft = Some(*inches as f64 / 12.0);
+                        l.mount_from = Some(format!("{}'s tags of type {}", r.number, l.mark));
+                    }
+                }
+            }
         }
     }
+    // A sheet that is a photometric plan whole beside another sheet's site plan: laid onto that
+    // site plan by the poles both draw, its poles that site plan's (fix-site-poles-followup).
+    let mut merged: BTreeSet<usize> = BTreeSet::new();
+    for j in 0..reads.len() {
+        let Some((number, photo, _)) = reads.get(j).filter(|(_, x, _)| x.photometric_view).map(|(n, x, f)| (n.clone(), x.clone(), f.clone())) else {
+            continue;
+        };
+        let Some(i) = reads.iter().position(|(n, x, _)| !x.photometric_view && !n.eq_ignore_ascii_case(&number)) else { continue };
+        let Some((site_number, site_read, _)) = reads.get_mut(i) else { continue };
+        if let Some((shift, matched, added)) = sitework::merge_view(site_read, &photo, &number) {
+            lines.push(format!(
+                "{number} (photometric plan): laid on {site_number}'s site plan by the poles both draw (moved {:.0} ft, {:.0} ft): {matched} pole(s) the same, {added} only it draws added ({})",
+                shift[0] / site_read.upf.max(1e-9),
+                shift[1] / site_read.upf.max(1e-9),
+                rules.views_source
+            ));
+            merged.insert(j);
+        }
+    }
+    let reads: Vec<(String, sitework::SiteRead, sitework::Fit)> =
+        reads.into_iter().enumerate().filter(|(j, _)| !merged.contains(j)).map(|(_, x)| x).collect();
     // The photometric plans of the site (Q6787): the sheet of a luminaire table labelling its
     // pole lights, read for where it labels them. A site plan's pole there is that pole light (its
     // type, heads and heights); one no site plan draws is built where the photometric plan puts it.

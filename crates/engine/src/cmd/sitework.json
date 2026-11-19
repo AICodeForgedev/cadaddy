@@ -57,6 +57,29 @@
   "building_mount_words": ["WALL PACK", "WALLPACK", "WALL MOUNT", "WALL-MOUNT", "WALL MTD", "WALL SCONCE", "SCONCE", "CANOPY", "SOFFIT", "BUILDING MOUNT", "BLDG MOUNT", "FACADE", "UNDER CANOPY", "RECESSED", "PENDANT"],
   "building_mount_installs": ["WALL", "CANOPY", "SOFFIT", "SURFACE", "RECESSED", "PENDANT", "CEILING", "BUILDING"],
   "building_mount_source": "the fixture schedule: a type its row mounts on a wall, a canopy, a soffit or a ceiling (a wall pack, a canopy downlight) is on the building or its canopy, never on a pole of its own; it is the building's plans' (alternative: a pole the site plan draws a pole symbol for)",
+  "mount_codes": {
+    "pole": ["PL", "POLE", "PM", "P/L"],
+    "building_letters": ["W", "C", "S", "R", "P"],
+    "max_letters": 3,
+    "source": "drafting convention: a luminaire schedule's mounting column keyed by its abbreviations (PL pole; W wall, C ceiling, S surface, R recessed, P pendant, combined as WS wall surface, CS ceiling surface); a code of building letters only is on the building, PL on a pole (the schedule's own abbreviations list governs)"
+  },
+  "building_light": {
+    "wall_words": ["WALL", "WALLPACK", "SCONCE", "LANTERN"],
+    "wall_letters": ["W"],
+    "wall_height_in": 120.0,
+    "height_source": "trade practice: an exterior wall-mounted luminaire (a wall pack, a sconce) 8 to 12 ft above grade, 10 ft where no document gives it (the elevations govern)",
+    "source": "a luminaire the site plan draws whose schedule row mounts it on the building, of a type no building plan places, is built on the building: on its wall (or under its canopy) at the point of its outline nearest where the site plan draws it (the building's elevations and plans govern)"
+  },
+  "building_only_words": ["EXIT"],
+  "building_only_source": "life safety: an exit sign is mounted on the building at its exits (NFPA 101 7.10), never on a site pole",
+  "tag_heads_source": "drafting convention: a count printed before a pole light's mark, (2)S1, is the heads on that pole",
+  "tag_mount_source": "drafting convention: a pole light's tag printing a height after its mark, S1 @ 25', gives its heads' mounting height above grade; the pole is that less its base above grade",
+  "head_spread_ft": 10.0,
+  "head_spread_source": "drafting convention: the heads of one pole are drawn round it, each with its tag (a photometric plan tags every head); same-type heads drawn within 10 ft of each other are one pole's (poles in a lot stand 60 to 120 ft apart)",
+  "tag_size_min": 0.7,
+  "tag_size_source": "drafting convention: a plan prints a type's tags in one text size; a letter of that type under seven tenths of its tags' usual size (with three or more to tell it) is another note's or a stray letter, no tag",
+  "photometric_view_words": ["PHOTOMETRIC", "PHOTOMETRICS", "ILLUMINATION", "LIGHTING CALC", "FOOTCANDLE"],
+  "views_source": "drafting convention: a sheet printing a site plan beside its photometric plan draws the same poles twice at one scale; each view is read by itself, the photometric plan laid on the site plan by the shift most of their poles agree on, a photometric pole within same_pole_ft of the site plan's pole of its type taken as that pole (its printed height and its tagged heads shared) and one of a type the site plan draws that it does not draw built where the photometric plan puts it; types only the photometric plan tags are the building's plans'",
   "pole_clear_ft": 10.0,
   "pole_clear_source": "trade practice: a luminaire whose schedule row names no mounting, drawn standing clear of the building in the lot, is an area light on a pole; one drawn within this distance of the building is on its wall (alternative: a pole beside the wall; the schedule or a pole detail governs)",
   "heads": [
@@ -86,7 +109,7 @@
   "pattern_source": "drafting convention: a closed shape with many others like it close round it (same layer, same size) is a hatch or a pattern's piece (a landscape bed, paving), never a symbol: no luminaire, pole or pull box is read at it",
   "legend_row_chars": 12,
   "legend_source": "a type mark followed on its own line by a longer description is a legend's or a schedule's row, not a tag on the plan; a type mark with no symbol drawn by it is a mention (a note, a schedule), no luminaire",
-  "ground_words": ["BOLLARD", "GROUND MOUNT", "INGRADE", "IN-GRADE", "UPLIGHT"],
+  "ground_words": ["BOLLARD", "GROUND MOUNT", "INGRADE", "IN-GRADE", "IN GRADE", "UPLIGHT"],
   "box_marks": ["J", "JB", "PB", "HH"],
   "site_light_words": ["SITE LIGHT", "SITE LTG", "POLE LIGHT", "PARKING", "AREA LIGHT", "LOT LIGHT", "SITE LUMINAIRE"],
   "site_type_words": ["POLE", "AREA LIGHT", "SITE", "PARKING"],
