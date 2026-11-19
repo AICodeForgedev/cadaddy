@@ -65,7 +65,10 @@ const UNCHECKED: &[&str] = &[
     // bim.form.promote: only its own trade template file in the settings folder, updated in place
     "cmd/forms.rs",
     "cmd/fourd.rs",
-    "cmd/guided.rs",
+    // the job's stages (Q6833 split cmd/guided.rs): a question's tag crop picture into the job's
+    // pictures folder, and the job's own checkpoint (.cdy.part, then renamed)
+    "cmd/guided/devices_marks.rs",
+    "cmd/guided/questions.rs",
     "cmd/hatch/patfile.rs",
     "cmd/labels.rs",
     "cmd/layer/states.rs",
