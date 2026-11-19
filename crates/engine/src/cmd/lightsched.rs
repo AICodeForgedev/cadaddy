@@ -1085,7 +1085,7 @@ mod tests {
 
     /// fix-site-poles-followup: a schedule with no DESCRIPTION column describes its types under a
     /// group's TYPE (`LUMINAIRE` over `TYPE`): that column is the description, in either column
-    /// order; the lamp's TYPE never is, and the marks keep their brackets.
+    /// order; the lamp's TYPE never is, and the marks are read without their brackets (Q6745).
     #[test]
     fn a_luminaire_type_column_of_phrases_is_the_description() {
         let cols: [(&str, &str, &[&str]); 5] = [
@@ -1105,9 +1105,9 @@ mod tests {
             assert_eq!(
                 got,
                 [
-                    ("(Q-1)", "SMALL CANOPY LUMINAIRE", "CS"),
-                    ("(Q-2)", "EXTERIOR WALL PACK; TYPE III OPTICS", "WS"),
-                    ("(Q3)", "LED POLE LIGHT, SINGLE HEAD", "PL")
+                    ("Q-1", "SMALL CANOPY LUMINAIRE", "CS"),
+                    ("Q-2", "EXTERIOR WALL PACK; TYPE III OPTICS", "WS"),
+                    ("Q3", "LED POLE LIGHT, SINGLE HEAD", "PL")
                 ],
                 "{order:?}: {:?}",
                 t.headers
