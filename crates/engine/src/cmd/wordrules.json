@@ -2927,6 +2927,14 @@
     "DOORS"
    ]
   },
+  "layers.annotation_words": {
+   "source": "drafting convention (layer standard): a layer-name part after the discipline that marks the layer as annotation, its text, dimensions, notes, tags, symbols or title block (`P-TEXT`, `P-A-TEXT`, `P-ANNO-NOTE`, `M-DIMS`): none of its lines is a duct, pipe or conduit run (mep.rs `draft_system`, Q6744)",
+   "words": ["TEXT", "ANNO", "DIMS", "DIM", "NOTE", "NOTES", "IDEN", "TTLB", "KEYN", "SYMB", "PATT", "HTCH", "HATCH", "LEGN", "TAGS"]
+  },
+  "layers.status_letters": {
+   "source": "drafting convention (layer standard): the one-letter status field that may follow a layer's discipline (new, existing, demolition, future, temporary, moved, not in contract: `P-N-CW`, `P-E-SAN`); it is no part of the service the layer names (mep.rs `layer_pipe_system`, Q6744)",
+   "words": ["N", "E", "D", "F", "T", "M", "X"]
+  },
   "layers.stair_words": {
    "source": "drafting convention: layer-name parts of a stair or ramp layer (moved from stairs.rs)",
    "words": [
@@ -3138,6 +3146,10 @@
     "RD"
    ]
   },
+  "pipes.layer_system_codes": {
+   "source": "drafting convention (layer standard): the four-letter service codes a plumbing layer name may give its piping (`P-SANR`, `P-SANW`, `P-STRM`, `P-NGAS`) → our system code (mep.rs `layer_pipe_system`, Q6744)",
+   "pairs": [["SANR", "SAN"], ["SANW", "SAN"], ["STRM", "ST"], ["NGAS", "G"]]
+  },
   "pipes.plan_title_system_words": {
    "source": "drafting convention: a plan title with one of these names a piping system (moved from printmep.rs)",
    "words": [
@@ -3186,8 +3198,8 @@
    ]
   },
   "pipes.size_only_letters": {
-   "source": "drafting convention: printed pipe system codes that name a system only after a size (`1\" G`, `4\"GW`), being too short or too like a word of their own to be a tag alone (a grid label, a note's word); moved from mep.rs `SHORT_ABBR` (Q6706)",
-   "words": ["G", "W", "F", "V", "S", "SW", "GW", "RW", "FW", "CD", "IF", "OD"]
+   "source": "drafting convention: printed pipe system codes that name a system only after a size (`1\" G`, `4\"GW`), being too short or too like a word of their own to be a tag alone (a grid label, a note's word); moved from mep.rs `SHORT_ABBR` (Q6706); filtered water's `FV` (a flush valve's letters in a fixture's note too), Q6744",
+   "words": ["G", "W", "F", "V", "S", "SW", "GW", "RW", "FW", "FV", "CD", "IF", "OD"]
   },
   "ducts.device_size_words": {
    "source": "drafting convention: a size label with one of these words (or on a line stacked with them) is the size of the air device or opening it names, its neck or face (`30x20 OUTSIDE AIR LOUVER`, `24x24 CURB`), never a duct's, unless it says DUCT (fix-phantom-duct-from-non-duct-lines)",

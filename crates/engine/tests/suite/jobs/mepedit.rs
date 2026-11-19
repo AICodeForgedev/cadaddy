@@ -115,7 +115,7 @@ fn four_edits(s: &mut Session) -> Value {
     let reg = register_at(s, 150.0).expect("the register is built");
     let mv = s.execute("mep.move", &json!({"handle": reg, "delta_ft": [2.0, 0.0], "reason": "clear of the light"})).unwrap();
     assert_eq!(mv["element"]["at"], json!([174.0, 84.0]), "{mv}");
-    let pipe = built(s, "segment", "P-DOMW-CW").first().map(|(h, _)| h.clone()).expect("the pipe is built");
+    let pipe = built(s, "segment", "CW").first().map(|(h, _)| h.clone()).expect("the pipe is built");
     s.execute("mep.delete", &json!({"handle": pipe, "reason": "abandoned in place per the demolition note", "by": "agent"})).unwrap();
     s.execute("mep.set", &json!({"tag": "AHU-1", "type_mark": "AHU-TYPE-B", "properties": {"FILTER": "MERV 13"}})).unwrap();
     s.execute("mep.edits", &json!({})).unwrap()
@@ -153,9 +153,9 @@ fn single_mep_edits_survive_the_lists_read_again_and_a_rebuild_and_the_chain_wal
     assert_eq!(text_of(&ps, "design:position"), "12.50,7.00 ft");
     assert!(text_of(&ps, "correction:position").starts_with("mep edit ME-2 (user): clear of the light"), "{ps:?}");
     // 3. The pipe deleted, though the plan still draws it and the re-read put it back in the list.
-    assert!(built(&s, "", "P-DOMW-CW").is_empty(), "the deleted pipe stays out");
+    assert!(built(&s, "", "CW").is_empty(), "the deleted pipe stays out");
     let spec = s.execute("bspec.get", &json!({})).unwrap();
-    assert!(spec["spec"]["mep"]["runs"].as_array().unwrap().iter().any(|r| r["system"] == "P-DOMW-CW"), "the documents' list keeps it");
+    assert!(spec["spec"]["mep"]["runs"].as_array().unwrap().iter().any(|r| r["system"] == "CW"), "the documents' list keeps it");
     // 4. The unit's type mark, the schedule's mark beside it.
     let ahu = built(&s, "equipment", "").into_iter().find(|(_, t)| tag(t, "tag") == Some("AHU-1")).expect("the unit").0;
     let h = cadaddy_engine::doc::Handle::parse_hex(&ahu).unwrap();
@@ -181,7 +181,7 @@ fn single_mep_edits_survive_the_lists_read_again_and_a_rebuild_and_the_chain_wal
 #[test]
 fn an_edit_whose_element_the_documents_drop_is_listed_orphaned_and_revert_puts_an_element_back() {
     let mut s = building();
-    let pipe = s.execute("mep.list", &json!({"system": "P-DOMW-CW"})).unwrap()["items"][0]["id"].as_str().unwrap().to_string();
+    let pipe = s.execute("mep.list", &json!({"system": "CW"})).unwrap()["items"][0]["id"].as_str().unwrap().to_string();
     s.execute("mep.delete", &json!({"run": pipe})).unwrap();
     let reg = register_at(&s, 150.0).unwrap();
     s.execute("mep.resize", &json!({"handle": reg, "size_in": [10, 10]})).unwrap();
@@ -197,10 +197,10 @@ fn an_edit_whose_element_the_documents_drop_is_listed_orphaned_and_revert_puts_a
     assert_eq!(orphaned["edits"][0]["op"], "resize", "{orphaned}");
     assert!(orphaned["edits"][0]["why"].as_str().unwrap().contains("any more"));
     // Revert the delete: the pipe is built again.
-    assert!(built(&s, "", "P-DOMW-CW").is_empty());
+    assert!(built(&s, "", "CW").is_empty());
     let back = s.execute("mep.edits", &json!({"revert": "ME-1"})).unwrap();
     assert_eq!((back["reverted"]["op"].as_str(), back["rebuilt"].as_bool()), (Some("delete"), Some(true)), "{back}");
-    assert!(!built(&s, "", "P-DOMW-CW").is_empty(), "the pipe is as the documents give it again");
+    assert!(!built(&s, "", "CW").is_empty(), "the pipe is as the documents give it again");
 }
 
 #[test]
@@ -359,7 +359,7 @@ fn a_run_move_builds_only_that_run_and_keeps_every_hand_edit() {
     // Hand work: one built wall and the cold water pipe erased.
     let wall = s.doc().unwrap().model.iter().find(|e| made_as(e).as_deref() == Some("wall")).map(|e| e.handle.hex()).expect("a built wall");
     erase(&mut s, &wall);
-    let pipe = built(&s, "segment", "P-DOMW-CW").first().map(|(h, _)| h.clone()).expect("the pipe is built");
+    let pipe = built(&s, "segment", "CW").first().map(|(h, _)| h.clone()).expect("the pipe is built");
     erase(&mut s, &pipe);
     let walls = s.doc().unwrap().model.iter().filter(|e| made_as(e).as_deref() == Some("wall")).count();
     let run_pieces: std::collections::BTreeSet<String> = built(&s, "", "M-DUCT-SUPP")
@@ -377,7 +377,7 @@ fn a_run_move_builds_only_that_run_and_keeps_every_hand_edit() {
     assert!(s.doc().unwrap().model.get(cadaddy_engine::doc::Handle::parse_hex(&wall).unwrap()).is_none(), "the erased wall stays erased");
     let walls_now = s.doc().unwrap().model.iter().filter(|e| made_as(e).as_deref() == Some("wall")).count();
     assert_eq!(walls_now, walls, "no wall came back");
-    assert!(built(&s, "segment", "P-DOMW-CW").is_empty(), "the erased pipe stays erased");
+    assert!(built(&s, "segment", "CW").is_empty(), "the erased pipe stays erased");
     // Every element but the run's pieces is the same object, where it was.
     let after = snapshot(&s);
     let changed: Vec<&String> = before.iter().filter(|(h, v)| !run_pieces.contains(*h) && after.get(*h) != Some(v)).map(|(h, _)| h).collect();
@@ -410,7 +410,7 @@ fn a_run_move_builds_only_that_run_and_keeps_every_hand_edit() {
 #[test]
 fn a_moved_unit_drags_the_ends_of_its_runs_and_nothing_else() {
     let mut s = building();
-    let pipe = built(&s, "segment", "P-DOMW-CW").first().map(|(h, _)| h.clone()).expect("the pipe is built");
+    let pipe = built(&s, "segment", "CW").first().map(|(h, _)| h.clone()).expect("the pipe is built");
     let before = snapshot(&s);
     let r = s.execute("mep.move", &json!({"tag": "AHU-1", "delta_ft": [0.0, -2.0], "reason": "set on the pad"})).unwrap();
     assert_eq!((r["rebuilt"].as_bool(), r["scope"]["whole_mep"].as_bool()), (Some(true), Some(false)), "{r}");
