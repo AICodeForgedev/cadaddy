@@ -213,6 +213,51 @@ pub(crate) const DOOR_AT_TAG_RULE: &str = doortags::RULE_ID;
 pub(crate) const DOOR_TAG_MOVE_FT: f64 = 6.0;
 const COUNTER_TAG: &str = "counter:";
 
+/// Most of a built opening's mesh points looked at for its plan width.
+const MAX_OPENING_POINTS: usize = 100_000;
+
+/// A built door's or window's plan width along its wall, its depth across it and the direction
+/// along it (Q6827): a door's jambs ([`door_opening`]; its mesh also holds its leaf standing
+/// open), else the long and short sides of the smallest rectangle round its mesh's plan points
+/// (its frame, in a wall at any angle; a box's x or y extent is the wall's thickness on a wall
+/// along the other way, and neither on a slanted one). Its size text and its `width` property
+/// are both this.
+pub(crate) fn opening_plan_width(e: &Entity) -> Option<(f64, f64, Vec2)> {
+    if let Some([a, b]) = door_opening(e).filter(|[a, b]| a.dist(*b) > 1e-6 && a.dist(*b).is_finite()) {
+        let EntityKind::Mesh(m) = &e.kind else { return Some((a.dist(b), 0.0, (b - a) * (1.0 / a.dist(b)))) };
+        let along = (b - a) * (1.0 / a.dist(b));
+        let n = along.perp();
+        let (lo, hi) = m
+            .vertices
+            .iter()
+            .take(MAX_OPENING_POINTS)
+            .map(|v| Vec2::new(v.x, v.y).dot(n))
+            .filter(|x| x.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        return Some((a.dist(b), if hi >= lo { hi - lo } else { 0.0 }, along));
+    }
+    let EntityKind::Mesh(m) = &e.kind else { return None };
+    let pts: Vec<Vec2> = m.vertices.iter().take(MAX_OPENING_POINTS).map(|v| Vec2::new(v.x, v.y)).filter(|p| p.is_finite()).collect();
+    let h = super::mep::hull(&pts);
+    let mut best: Option<(f64, f64, f64, Vec2)> = None;
+    for (a, b) in h.iter().zip(h.iter().cycle().skip(1)) {
+        let len = a.dist(*b);
+        if !(len > 1e-9 && len.is_finite()) {
+            continue;
+        }
+        let u = (*b - *a) * (1.0 / len);
+        let n = u.perp();
+        let span = |d: Vec2| h.iter().map(|p| p.dot(d)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        let ((u0, u1), (n0, n1)) = (span(u), span(n));
+        let (w, dp) = (u1 - u0, n1 - n0);
+        let area = w * dp;
+        if area.is_finite() && best.is_none_or(|(ba, ..)| area < ba - 1e-9) {
+            best = Some(if w >= dp { (area, w, dp, u) } else { (area, dp, w, n) });
+        }
+    }
+    best.map(|(_, w, dp, u)| (w, dp, u))
+}
+
 /// A built door's opening: its frame's two jambs on its level's plan. A door shut closes it, so
 /// a room traced on the built walls runs across it.
 pub(crate) fn door_opening(e: &Entity) -> Option<[Vec2; 2]> {

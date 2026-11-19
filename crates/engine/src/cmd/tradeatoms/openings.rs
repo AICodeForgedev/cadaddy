@@ -13,14 +13,14 @@ use super::*;
 const MAX_OPENINGS: usize = 100_000;
 pub(super) const MAX_PENETRANTS: usize = 1_000_000;
 
-/// A door's or window's opening from its mesh: centre, width (its longer plan side), depth (its
-/// shorter), height, bottom, the direction along its wall.
-fn opening_of(e: &cadaddy_doc::Entity) -> Option<(Vec2, f64, f64, f64, f64, Vec2)> {
+/// A door's or window's opening from its mesh: centre, width (its longer plan side), height,
+/// bottom, the direction along its wall.
+fn opening_of(e: &cadaddy_doc::Entity) -> Option<(Vec2, f64, f64, f64, Vec2)> {
     let (lo, hi) = super::super::fieldview::mesh_box(e)?;
     let (dx, dy) = (hi[0] - lo[0], hi[1] - lo[1]);
     let c = Vec2::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0);
     let along = if dx >= dy { Vec2::new(1.0, 0.0) } else { Vec2::new(0.0, 1.0) };
-    Some((c, dx.max(dy), dx.min(dy), hi[2] - lo[2], lo[2], along))
+    Some((c, dx.max(dy), hi[2] - lo[2], lo[2], along))
 }
 
 /// How much longer than deep an opening's plan box is before its long side is taken as the line
@@ -350,14 +350,20 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
         .collect();
     for (h, part, level) in els {
         let Some(e) = d.model.get(h) else { continue };
-        let Some((c0, width0, depth0, height, bottom, along0)) = opening_of(e) else { continue };
-        // A built door's jambs on its wall's line (its box also holds the leaf standing open).
+        let Some((c0, width0, height, bottom, along0)) = opening_of(e) else { continue };
+        // A built door's jambs on its wall's line (its box also holds the leaf standing open; the
+        // jambs are on its level's plan, the walls where the build moved them).
         let jambs = super::super::wallgen::door_opening(e).filter(|[a, b]| part == "door" && a.dist(*b) > 1e-6);
-        let host = match jambs {
-            Some([a, b]) => {
-                Host { at: Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), along: (b - a) * (1.0 / a.dist(b)), width: a.dist(b), lined: true }
-            }
-            None => Host { at: c0, along: along0, width: width0, lined: width0 >= LINED_RATIO * depth0 },
+        let host = match (jambs, super::super::wallgen::opening_plan_width(e)) {
+            (Some([a, b]), _) => Host {
+                at: Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0) + super::super::bspec::stacked_by(e),
+                along: (b - a) * (1.0 / a.dist(b)),
+                width: a.dist(b),
+                lined: true,
+            },
+            // Else its frame's line: the long side of the smallest rectangle round it.
+            (None, Some((w, depth, along))) => Host { at: c0, along, width: w, lined: w >= LINED_RATIO * depth },
+            (None, None) => Host { at: c0, along: along0, width: width0, lined: false },
         };
         // Its wall: the one whose line it sits on; its width along that wall (an open leaf
         // stands out across it).
@@ -376,14 +382,17 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                     let mid = (a + b) / 2.0;
                     (w.o + w.u * mid + w.n * (c0 - w.o).dot(w.n), b - a, w.u)
                 } else {
-                    (c0, width0, along0)
+                    (c0, host.width, host.along)
                 }
             }
-            _ => (c0, width0, along0),
+            _ => (c0, host.width, host.along),
         };
         // A built door's opening (its jambs on the wall's line) is where its frame and leaf are:
         // its mesh's box also holds the leaf standing open across the wall.
-        let (c, width, along) = if jambs.is_some() { (host.at, host.width, host.along) } else { (c, width, along) };
+        let (c, width, along) = match jambs {
+            Some([a, b]) => (Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), a.dist(b), (b - a) * (1.0 / a.dist(b))),
+            None => (c, width, along),
+        };
         let (wf, hf) = (width / upf, height / upf);
         let size = format!("{} x {}", ft_in(wf), ft_in(hf));
         let room = ctx.room_at(&level, c).map(Ctx::room_label).unwrap_or_default();
@@ -972,5 +981,46 @@ mod tests {
         // Hostile numbers find nothing and never panic.
         let nan = Host { at: Vec2::new(f64::NAN, 0.0), along: Vec2::new(1.0, 0.0), width: f64::NAN, lined: true };
         assert!(host_wall(&walls, "L1", &nan).is_none());
+    }
+
+    /// A box mesh `w` along `u` by `d` across it, centred on `c`, 0-60 high.
+    fn box_entity(c: Vec2, u: Vec2, w: f64, d: f64) -> cadaddy_doc::Entity {
+        let n = u.perp();
+        let mut vertices = Vec::new();
+        for z in [0.0, 60.0] {
+            for (a, b) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+                let p = c + u * (a * w) + n * (b * d);
+                vertices.push(cadaddy_geom::Vec3 { x: p.x, y: p.y, z });
+            }
+        }
+        cadaddy_doc::Entity::new(Handle(0x50), EntityKind::Mesh(cadaddy_doc::Mesh { vertices, faces: Vec::new(), kind: Default::default() }))
+    }
+
+    /// Q6827: an opening's plan width is along its own line at any angle (never the box's x or y
+    /// extent), a door's between its jambs; its size text and width property both read it.
+    #[test]
+    fn an_openings_plan_width_is_along_its_line() {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        // A 72" x 9 1/4" frame along y: 72 wide, 9 1/4 deep (its x extent is the depth).
+        let (w, d, u) =
+            super::super::super::wallgen::opening_plan_width(&box_entity(Vec2::new(5.0, 7.0), Vec2::new(0.0, 1.0), 72.0, 9.25)).expect("width");
+        assert!(near(w, 72.0) && near(d, 9.25) && near(u.x.abs(), 0.0), "{w} {d} {u:?}");
+        // On a wall at 30°: still 72 x 9 1/4 (its box is about 67 x 44).
+        let at30 = Vec2::new(30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let (w, d, u) = super::super::super::wallgen::opening_plan_width(&box_entity(Vec2::new(-3.0, 40.0), at30, 72.0, 9.25)).expect("width");
+        assert!(near(w, 72.0) && near(d, 9.25) && near(u.dot(at30).abs(), 1.0), "{w} {d} {u:?}");
+        // A door: its jambs 36" apart, its box (leaf open) 43" x 43".
+        let mut door = box_entity(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), 43.0, 43.0);
+        door.common.xdata.push(cadaddy_doc::RawTag { code: 1000, value: "opening:-18,0,18,0".into() });
+        let (w, _, u) = super::super::super::wallgen::opening_plan_width(&door).expect("width");
+        assert!(near(w, 36.0) && near(u.x.abs(), 1.0), "{w} {u:?}");
+        // No mesh, or hostile points: none, never a panic.
+        let mut bad = box_entity(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), 1.0, 1.0);
+        if let EntityKind::Mesh(m) = &mut bad.kind {
+            for v in &mut m.vertices {
+                v.x = f64::NAN;
+            }
+        }
+        assert!(super::super::super::wallgen::opening_plan_width(&bad).is_none());
     }
 }
