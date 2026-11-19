@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use cadaddy_walk3d::marks::bare_mark;
 use cadaddy_walk3d::{FixtureType, PoleLightType};
 
 use super::gridtable::GridTable;
@@ -106,18 +107,17 @@ pub(crate) fn is_calculation_table(t: &GridTable, calc_sheet: bool) -> bool {
 /// Whether a cell reads as a type mark: short, one word, a letter in it (`A`, `F1`, `XA`), and
 /// no voltage ([`voltage_shaped`]: `MVOLT`, `120V`).
 fn mark_shaped(v: &str) -> bool {
-    let v = v.trim();
+    let v = bare_mark(v);
     !v.is_empty() && mark_len(v) <= MAX_MARK && !v.contains(' ') && v.chars().any(|c| c.is_ascii_alphabetic()) && !voltage_shaped(v)
 }
 
-/// A type mark's most letters (the parentheses it may be printed in aside).
+/// A type mark's most letters (the quotes or brackets it may be printed in aside).
 const MAX_MARK: usize = 6;
 
-/// A mark's letters, the parentheses round it aside: `(GS-2A)` has five
+/// A mark's letters, the quotes or brackets round it aside: `(GS-2A)` has five
 /// (fix-fixture-schedule-id-header-staggered).
 fn mark_len(v: &str) -> usize {
-    let v = v.trim();
-    v.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(v).len()
+    bare_mark(v).len()
 }
 
 /// Whether a cell is a voltage, never a type mark: a voltage word (`schedules.voltage_words`:
@@ -160,7 +160,7 @@ fn mark_column(t: &GridTable, plan_tags: &BTreeSet<String>) -> Option<usize> {
         .collect();
     let mut candidates: Vec<usize> = named.iter().copied().filter(|c| marks(*c)).collect();
     candidates.extend((0..t.headers.len()).filter(|c| !other_field(*c) && marks(*c) && !named.contains(c)));
-    let on_plans = |c: usize| cells(c).iter().any(|v| plan_tags.contains(&v.to_ascii_uppercase()));
+    let on_plans = |c: usize| cells(c).iter().any(|v| plan_tags.contains(&bare_mark(v).to_ascii_uppercase()));
     let first = candidates.first().copied().or_else(|| named.first().copied());
     if plan_tags.is_empty() || first.is_none_or(on_plans) {
         return first;
@@ -211,11 +211,18 @@ pub(crate) fn fixture_types(t: &GridTable, plan_tags: &BTreeSet<String>) -> (Vec
         if all.contains("NO SUBSTITU") {
             no_subs = true;
         }
-        let tg = t.cell(r, tag);
+        // The mark without the quotes or brackets it may be printed in (`"L2"`, `(DX-1)`), as the
+        // plans' tags are compared (Q6745).
+        let tg = bare_mark(t.cell(r, tag));
         // A type is short (`A`, `F1`, `XA`, or numbered under a key heading); a note row's text
         // isn't, nor is a voltage.
         let numbered = keyed && (1..=MAX_NUMBERED_MARK).contains(&tg.len()) && tg.chars().all(|c| c.is_ascii_digit());
         if tg.is_empty() || mark_len(tg) > MAX_MARK || tg.contains(' ') || (voltage_shaped(tg) && !numbered) {
+            continue;
+        }
+        // The column's heading read as a row (`ID`) and a plain word (`LIGHT`, `ALL`: a note's
+        // words read into the column) are no type, unless the plans print it as a tag (Q6745).
+        if cadaddy_mepfix::sheet_facts::no_schedule_mark(tg) && !plan_tags.contains(&tg.to_ascii_uppercase()) {
             continue;
         }
         let lamp_text = t.cell(r, lamp).to_string();
@@ -502,7 +509,7 @@ const SERIES_LEN: usize = 6;
 pub(crate) fn type_of(mark: &str) -> String {
     let m = mark.trim();
     let m = m.strip_prefix("luminaire ").or_else(|| m.strip_prefix("LUMINAIRE ")).unwrap_or(m);
-    m.trim().to_ascii_uppercase()
+    bare_mark(m).to_ascii_uppercase()
 }
 
 /// A luminaire schedule drawn with its grid, for tests: titled `LIGHTING FIXTURE SCHEDULE` at
@@ -739,15 +746,15 @@ mod tests {
     /// legend: its types are its `ID` column's marks (none of the legend's codes), each with its
     /// row's description (wrapped lines joined), its voltage from the heading turned on its side
     /// and its maker from the OPTION column under the group heading; its `MATCH` / `CEILING`
-    /// finish one cell; a mark of five letters in parentheses (`(QG-2A)`) is a type. Either way
-    /// the sideways headings read.
+    /// finish one cell; a mark of five letters in parentheses (`(QG-2A)`) is a type, kept without
+    /// them (`QG-2A`, Q6745). Either way the sideways headings read.
     #[test]
     fn a_schedule_under_a_legend_is_read_by_its_id_column_and_sideways_headings() {
         for turned in [std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2] {
             let page = legend_over_schedule(turned);
             let (types, _) = super::super::guided::fixture_schedule(&[("EL-9".to_string(), page.clone())], &|_| true, &BTreeSet::new());
             let tags: Vec<&str> = types.iter().map(|t| t.tag.as_str()).collect();
-            assert_eq!(tags, ["(QA-1)", "(QB-1)", "(QB-2)", "(QB-3)", "(QX-1)", "(QG-2A)"], "{turned}: {types:#?}");
+            assert_eq!(tags, ["QA-1", "QB-1", "QB-2", "QB-3", "QX-1", "QG-2A"], "{turned}: {types:#?}");
             let b1 = &types[1];
             assert_eq!(b1.description, "LED DOWNLIGHT, 0-10V DIMMING; PROVIDE WITH EMERGENCY BATTERY BACKUP AS SHOWN ON PLANS.", "{turned}");
             assert_eq!((b1.voltage.as_str(), b1.manufacturer.as_str()), ("120/277", "MAKER ONE (DLX6 30/10)"), "{turned}: {b1:#?}");
@@ -908,7 +915,8 @@ mod tests {
         );
         let (types, _) = fixture_types(&tb, &BTreeSet::new());
         let tags: Vec<&str> = types.iter().map(|t| t.tag.as_str()).collect();
-        assert_eq!(tags, ["(QD-1)", "(QD-2)"], "{tb:#?}");
+        // (the marks without the parentheses they are printed in, Q6745)
+        assert_eq!(tags, ["QD-1", "QD-2"], "{tb:#?}");
         assert_eq!((types[0].voltage.as_str(), types[0].manufacturer.as_str()), ("120/277", "MAKER ONE (DLX6 30/10)"));
         let sheet = read_schedule(&texts, &segs, &title("LIGHTING FIXTURE SCHEDULE"), "EL-8");
         assert!(sheet.as_ref().is_none_or(|t| fixture_types(t, &BTreeSet::new()).0.is_empty()), "{sheet:#?}");
@@ -1087,6 +1095,38 @@ mod tests {
             ..GridTable::default()
         };
         assert_eq!(fixture_types(&t, &BTreeSet::new()).0.iter().map(|f| f.tag.as_str()).collect::<Vec<_>>(), ["F1", "F2"]);
+    }
+
+    /// Q6745: a schedule's marks printed in quotes or brackets (`"L2"`, `(DX-1)`, `“RF14”`) are the
+    /// marks inside them, as the plans' tags are compared; its key column's heading read as a row
+    /// (`ID`) and the words of a note read into the column (`LIGHT`, `ALL`, `CONT`) are no types,
+    /// unless the plans print the word as a tag (`EXIT`).
+    #[test]
+    fn marks_in_quotes_or_brackets_are_the_marks_inside_and_headings_and_words_are_no_types() {
+        let row = |c: &[&str]| c.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let t = GridTable {
+            headers: row(&["TYPE", "MANUFACTURER", "DESCRIPTION"]),
+            rows: vec![
+                row(&["ID", "MANUFACTURER", "DESCRIPTION"]),
+                row(&["\"L2\"", "MAKER ONE", "RECESSED DOWNLIGHT"]),
+                row(&["(DX-1)", "MAKER TWO", "LINEAR PENDANT"]),
+                row(&["\u{201C}RF14\u{201D}", "MAKER ONE", "WALL SCONCE"]),
+                row(&["LIGHT", "VERIFY", "THE FIXTURES WITH THE OWNER"]),
+                row(&["ALL", "FIXTURES", "TO BE LED"]),
+                row(&["CONT", "", "CONTINUOUS ROW"]),
+                row(&["X", "MAKER THREE", "EXIT SIGN"]),
+                row(&["EXIT", "MAKER THREE", "EXIT SIGN, DOUBLE FACE"]),
+            ],
+            ..GridTable::default()
+        };
+        let tags = |plan: &[&str]| -> Vec<String> {
+            let plan_tags: BTreeSet<String> = plan.iter().map(|p| p.to_string()).collect();
+            fixture_types(&t, &plan_tags).0.into_iter().map(|f| f.tag).collect()
+        };
+        assert_eq!(tags(&[]), ["L2", "DX-1", "RF14", "X"]);
+        assert_eq!(tags(&["L2", "EXIT"]), ["L2", "DX-1", "RF14", "X", "EXIT"]);
+        // A luminaire's mark as its device carries it.
+        assert_eq!((type_of("luminaire (DX-1)"), type_of("\"L2\"")), ("DX-1".to_string(), "L2".to_string()));
     }
 
     /// Q6701: the fixtures per type are the QUANTITY column, never a QTY that counts lamps (beside

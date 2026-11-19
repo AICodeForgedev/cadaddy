@@ -5,6 +5,7 @@
 
 use crate::sheet_facts::{TextItem, is_type_tag};
 use cadaddy_geom::Vec2;
+use cadaddy_walk3d::marks::bare_mark;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Most legend/schedule headings read on one sheet.
@@ -216,8 +217,8 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
                 } else {
                     keyed = None;
                 }
-                if is_type_tag(&first.value) {
-                    tags.insert(first.value.trim().to_string());
+                if is_type_tag(bare_mark(&first.value)) {
+                    tags.insert(bare_mark(&first.value).to_string());
                 }
                 for t in row {
                     ext =
@@ -226,8 +227,9 @@ pub fn read_legend(texts: &[TextItem]) -> Legend {
                 continue;
             }
             keyed = None;
-            if is_type_tag(&first.value) {
-                let tag = first.value.trim().to_string();
+            // A mark printed in quotes or brackets is the mark inside them (Q6745).
+            if is_type_tag(bare_mark(&first.value)) {
+                let tag = bare_mark(&first.value).to_string();
                 tags.insert(tag.clone());
                 let description = (first.at.x - column <= TYPE_COLUMN_H * hh && !abbreviated(first) && !foreign(first))
                     .then(|| row_description(first, row, &foreign, gap_ends))
@@ -440,10 +442,13 @@ pub fn tag_verdict_listed(
     learned: &BTreeSet<String>,
     sheet_numbers: &BTreeSet<String>,
 ) -> TagVerdict {
-    let t = tag.trim();
+    // A mark printed in quotes or brackets (`"L2"`, `(DX-1)`) is the mark inside them (Q6745).
+    let t = bare_mark(tag);
     // A mark with a `/` (`W/B`), or a note's word (`W`), is a device's only where a legend that
-    // speaks for the sheet keys it.
-    if !is_type_tag(t) && (!keyed_mark(t) || !listed.contains(t)) {
+    // speaks for the sheet keys it; so is a mark of another shape its legends or schedules list
+    // (`L1E`, `DX-1`: a scheduled type with a letter after its number or a dash, Q6745).
+    let listed_mark = listed.contains(t) && t.chars().any(|c| c.is_ascii_alphabetic());
+    if !is_type_tag(t) && !listed_mark {
         // Lowercase switch legs, keynote numbers, dimensions, notes, long sheet numbers.
         return TagVerdict::NotDevice("lettering");
     }
@@ -462,6 +467,36 @@ mod tests {
 
     fn t(value: &str, x: f64, y: f64, h: f64) -> TextItem {
         TextItem { value: value.into(), at: Vec2::new(x, y), height: h, rotation: 0.0 }
+    }
+
+    /// Q6745: a plan's tag printed in quotes or brackets is the mark inside them, the device of
+    /// the type its legend or schedule lists; an inch mark is lettering.
+    #[test]
+    fn a_tag_in_quotes_or_brackets_is_the_listed_mark_inside_them() {
+        let listed: BTreeSet<String> = ["L2", "RF14", "L1E", "DX-1", "7"].iter().map(|t| t.to_string()).collect();
+        let none = BTreeSet::new();
+        for (printed, mark) in
+            [("\"L2\"", "L2"), ("\u{201C}L2\u{201D}", "L2"), ("(RF14)", "RF14"), ("[RF14](a)", "RF14"), ("\"L1E\"", "L1E"), ("(DX-1)", "DX-1")]
+        {
+            assert_eq!(tag_verdict(printed, &listed, &none, &none), TagVerdict::Device(mark.into()), "{printed}");
+        }
+        // An inch mark, a number (a numbered schedule's `7` by a symbol is a keynote's), and a
+        // mark of that shape no legend lists are lettering.
+        for printed in ["6\"", "7", "(7)", "L2E", "DX-2"] {
+            assert!(matches!(tag_verdict(printed, &listed, &none, &none), TagVerdict::NotDevice(_)), "{printed}");
+        }
+        // The legend's own marks so printed are listed without them.
+        let texts = [
+            t("LEGEND", 0.0, 100.0, 1.5),
+            t("\"L2\"", 0.0, 97.0, 1.0),
+            t("RECESSED DOWNLIGHT", 6.0, 97.0, 1.0),
+            t("(DX-1)", 0.0, 95.0, 1.0),
+            t("LINEAR PENDANT", 6.0, 95.0, 1.0),
+            t("[F1]", 0.0, 93.0, 1.0),
+            t("STRIP LIGHT", 6.0, 93.0, 1.0),
+        ];
+        let l = read_legend(&texts);
+        assert!(l.types.contains("L2") && l.types.contains("F1") && !l.types.iter().any(|t| t.contains(['"', '('])), "{:?}", l.types);
     }
 
     /// fix-lv-plan-devices-not-read: a low-voltage legend keys its camera types on lines under

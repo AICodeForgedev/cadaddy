@@ -881,6 +881,30 @@ pub fn is_type_tag(t: &str) -> bool {
         && !crate::wordrules::words("tags.note_words").contains(&t)
 }
 
+/// Whether a schedule's mark cell holds no mark (Q6745): its key column's heading read as a row
+/// (`ID`, `TYPE`, `PLAN MARK`: every word of it in `schedules.key_heading_words`), or a plain
+/// word: letters alone, four or more (`LIGHT`, `CONT`), a note's word of two letters or more
+/// (`tags.note_words`: `ALL`, `TYP`), or a word a form prints where a type goes
+/// (`tags.not_type_tags`: `QTY`). Compared without the quotes or brackets round it.
+pub fn no_schedule_mark(v: &str) -> bool {
+    use crate::wordrules::words;
+    let t = cadaddy_walk3d::marks::bare_mark(v).to_ascii_uppercase();
+    if t.is_empty() {
+        return false;
+    }
+    let keys = words("schedules.key_heading_words");
+    let mut parts = t.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+    let heading = parts.peek().is_some() && parts.all(|w| keys.contains(&w));
+    let letters = t.chars().all(|c| c.is_ascii_alphabetic());
+    heading
+        || (letters && t.len() >= MIN_WORD_LETTERS)
+        || (t.len() >= 2 && words("tags.note_words").contains(&t.as_str()))
+        || words("tags.not_type_tags").contains(&t.as_str())
+}
+
+/// A mark of letters alone this long or longer is a word ([`no_schedule_mark`]).
+const MIN_WORD_LETTERS: usize = 4;
+
 /// Type tags and circuit labels inside a region `[x0, y0, x1, y1]`.
 pub fn tag_census(texts: &[TextItem], region: [f64; 4]) -> TagCensus {
     let inside = |p: Vec2| region[0] <= p.x && p.x <= region[2] && region[1] <= p.y && p.y <= region[3];
