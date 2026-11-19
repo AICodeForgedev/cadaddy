@@ -379,6 +379,10 @@ pub struct Registration {
     /// The plan sheet's number.
     pub to: String,
     pub pairs: Vec<RegPair>,
+    /// The one view of the sheet it places (an enlarged view beside the floor plan, at its own
+    /// scale), sheet inches; none: the whole sheet. With a view, `to` may be the sheet itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<[f64; 4]>,
 }
 
 /// One matching point: on this sheet and on the plan sheet, sheet inches.
@@ -422,6 +426,13 @@ pub struct SheetTables {
     /// Legend or schedule rows by type tag: what the row says after the tag.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub legend: BTreeMap<String, String>,
+    /// Door and window schedule rows (Q6836), as the spec's schedule holds them (size, type,
+    /// frame, rating, hardware set).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opening_schedule: Vec<cadaddy_walk3d::ScheduleRow>,
+    /// Room finish schedule rows (Q6836): number, name, floor, base, walls, ceiling and its height.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) finish_schedule: Vec<super::finishsched::RoomRow>,
 }
 
 /// What a table row given in an answer names as its source.
@@ -682,7 +693,9 @@ pub(crate) fn level_code(t: &str) -> std::result::Result<String, String> {
 
 /// Table rows an answer gives, in the readers' shape, each with the answer as its source.
 fn parse_tables(number: &str, v: &Value) -> std::result::Result<SheetTables, String> {
-    let Some(o) = v.as_object() else { return Err("tables must be {panel_schedules?, fixture_schedule?, legend?}".into()) };
+    let Some(o) = v.as_object() else {
+        return Err("tables must be {panel_schedules?, fixture_schedule?, legend?, opening_schedule?, finish_schedule?}".into());
+    };
     let mut t = SheetTables::default();
     for (k, rows) in o {
         let count = rows.as_array().map_or_else(|| rows.as_object().map_or(0, serde_json::Map::len), Vec::len);
@@ -732,8 +745,30 @@ fn parse_tables(number: &str, v: &Value) -> std::result::Result<SheetTables, Str
                 }
                 t.legend = rows;
             }
+            "opening_schedule" => {
+                t.opening_schedule = serde_json::from_value(rows.clone()).map_err(|e| {
+                    format!("tables.opening_schedule: {e} (give the door and window schedules' rows: {{kind: door|window, mark, width_in?, height_in?, type?, frame?, fire_rating?, hardware?}})")
+                })?;
+                if t.opening_schedule.iter().any(|r| r.mark.trim().is_empty() || r.mark.chars().count() > 20) {
+                    return Err("tables.opening_schedule: every row needs its mark (20 characters at most)".into());
+                }
+            }
+            "finish_schedule" => {
+                t.finish_schedule = serde_json::from_value(rows.clone()).map_err(|e| {
+                    format!("tables.finish_schedule: {e} (give the room finish schedule's rows: {{number, name?, floor?, base?, walls?: [...], ceiling?, ceiling_ft?}})")
+                })?;
+                for r in &mut t.finish_schedule {
+                    if r.number.trim().is_empty() {
+                        return Err("tables.finish_schedule: every row needs its room's number".into());
+                    }
+                    r.source = answer_source(number);
+                }
+            }
             other => {
-                return Err(format!("tables: '{}' is none of panel_schedules, fixture_schedule, legend", other.chars().take(30).collect::<String>()));
+                return Err(format!(
+                    "tables: '{}' is none of panel_schedules, fixture_schedule, legend, opening_schedule, finish_schedule",
+                    other.chars().take(30).collect::<String>()
+                ));
             }
         }
     }
@@ -1500,6 +1535,29 @@ mod tests {
         assert_eq!(t.panel_schedules.first().map(|p| p.source.as_str()), Some("E-601 (answer, from the sheet image)"));
         assert_eq!(t.fixture_schedule.first().map(|f| f.source.as_str()), Some("E-601 (answer, from the sheet image)"));
         assert_eq!(t.legend.get("OS").map(String::as_str), Some("OCCUPANCY SENSOR"));
+        // Door, window and room finish schedule rows (Q6836).
+        let c = parse_corrections(
+            &job,
+            &json!({"E-601": {"tables": {
+                "opening_schedule": [{"kind": "door", "mark": "101A", "width_in": 36.0, "height_in": 84.0, "hardware": "HW-2"}, {"kind": "window", "mark": "W1", "sill_ft": 3.0}],
+                "finish_schedule": [{"number": "101", "name": "OFFICE", "floor": "CPT-1", "walls": ["PT-1"], "ceiling": "ACT-1", "ceiling_ft": 9.0}]
+            }}}),
+        )
+        .expect("schedules");
+        let t = c.first().and_then(|(_, c)| c.tables.clone()).unwrap_or_default();
+        assert_eq!(
+            t.opening_schedule.iter().map(|r| (r.mark.as_str(), r.hardware.as_deref())).collect::<Vec<_>>(),
+            [("101A", Some("HW-2")), ("W1", None)]
+        );
+        assert_eq!(t.finish_schedule.first().map(|r| (r.number.as_str(), r.source.as_str())), Some(("101", "E-601 (answer, from the sheet image)")));
+        for (bad, says) in [
+            (json!({"E-601": {"tables": {"opening_schedule": [{"kind": "door", "mark": ""}]}}}), "needs its mark"),
+            (json!({"E-601": {"tables": {"opening_schedule": [{"kind": "gate", "mark": "G1"}]}}}), "tables.opening_schedule"),
+            (json!({"E-601": {"tables": {"finish_schedule": [{"name": "OFFICE"}]}}}), "room's number"),
+        ] {
+            let e = parse_corrections(&job, &bad).expect_err("refused");
+            assert!(e.contains(says), "{bad} → {e}");
+        }
     }
 
     #[test]

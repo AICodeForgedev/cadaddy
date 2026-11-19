@@ -397,7 +397,11 @@ fn auto_stops_below_the_confidence_bar_and_one_answer_builds_the_level_and_carri
         "by": "user",
         NOTES: {"type": "plan", "level": "Level 2", "title": "LEVEL 2 FLOOR PLAN"},
         MISSCALED: {"scale": "3/16\" = 1'-0\""},
-        MIXED: {"views": [{"rect": PLAN_VIEW, "is": "plan", "level": "1"}, {"rect": DETAIL_BOX, "is": "detail", "title": "TYPICAL WALL DETAIL"}]},
+        MIXED: {
+            "views": [{"rect": PLAN_VIEW, "is": "plan", "level": "1"}, {"rect": DETAIL_BOX, "is": "detail", "title": "TYPICAL WALL DETAIL"}],
+            // a door schedule row the readers didn't read, with its hardware set
+            "tables": {"opening_schedule": [{"kind": "door", "mark": "X9", "width_in": 36.0, "height_in": 84.0, "fire_rating": "20 MIN", "hardware": "HW-7"}]}
+        },
         RETITLED: {"tables": {"panel_schedules": [{"panel": "PX1", "circuits": [{"number": "1", "description": "WATER HEATER", "breaker": "30", "poles": 2}]}]}},
     });
     let done = s.execute("job.sheets.set", &answer).expect("job.sheets.set");
@@ -411,6 +415,15 @@ fn auto_stops_below_the_confidence_bar_and_one_answer_builds_the_level_and_carri
         built.len()
     );
     assert!(right * 3 >= truth.len() * 2 && built.iter().all(|n| truth.contains(n)), "{built:?} / {truth:?}");
+    // The answered door row is the build's schedule row.
+    let spec = s.execute("bspec.get", &json!({})).expect("bspec.get");
+    let x9 = spec["spec"]["schedule"]["rows"].as_array().and_then(|a| a.iter().find(|r| r["mark"] == "X9")).cloned().unwrap_or_default();
+    assert_eq!(
+        (x9["kind"].as_str(), x9["hardware"].as_str(), x9["width_in"].as_f64()),
+        (Some("door"), Some("HW-7"), Some(36.0)),
+        "{}",
+        spec["spec"]["schedule"]
+    );
     // Who gave it, kept with the rule.
     let rules = s.execute("job.rules", &json!({})).expect("rules");
     let rule = rules["rules"].as_array().and_then(|a| a.iter().find(|x| x["key"] == format!("sheet:{NOTES}"))).cloned().unwrap_or_default();

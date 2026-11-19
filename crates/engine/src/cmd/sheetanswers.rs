@@ -46,7 +46,7 @@ const MAX_REVIEW_DEVICES: usize = 100;
 const MAX_SYMBOL_PIECES: usize = 64;
 
 /// The answer form, as the packet and the commands say it.
-pub const ANSWER_FORM: &str = "job.sheets.set {\"<number>\": {type?, level?, title?, discipline?, scale? (a note like 1/4\\\" = 1'-0\\\", or drawing inches a sheet inch), plan_view? [x0, y0, x1, y1], not_built?, tables? {panel_schedules?, fixture_schedule?, legend?}, views? [{rect, is: plan|enlarged_plan|rcp|detail|section|elevation|schedule|legend|notes|key_plan|title_block|other, level?, title?}], not_linework? [{rect? | layer?, not: wall|device|any}], registration? {to: \"<plan sheet>\", pairs: [{sheet: [x, y], plan: [x, y]}, …]}, symbols? [{rect, kind, mark?, mounting?}]}, by?: agent|user|<name>} or job.answer on the checkpoint question with that object; \"Correct\" builds on the reading as it is. Rectangles and points are sheet inches from the page's lower-left corner";
+pub const ANSWER_FORM: &str = "job.sheets.set {\"<number>\": {type?, level?, title?, discipline?, scale? (a note like 1/4\\\" = 1'-0\\\", or drawing inches a sheet inch), plan_view? [x0, y0, x1, y1], not_built?, tables? {panel_schedules?, fixture_schedule?, legend?, opening_schedule? [{kind: door|window, mark, width_in?, height_in?, type?, frame?, fire_rating?, hardware?}], finish_schedule? [{number, name?, floor?, base?, walls?, ceiling?, ceiling_ft?}]}, views? [{rect, is: plan|enlarged_plan|rcp|detail|section|elevation|schedule|legend|notes|key_plan|title_block|other, level?, title?}], not_linework? [{rect? | layer?, not: wall|device|any}], registration? {to: \"<plan sheet>\", pairs: [{sheet: [x, y], plan: [x, y]}, …], view? [x0, y0, x1, y1] (one view of the sheet, at its own scale)}, symbols? [{rect, kind, mark?, mounting?}]}, by?: agent|user|<name>} or job.answer on the checkpoint question with that object; \"Correct\" builds on the reading as it is. Rectangles and points are sheet inches from the page's lower-left corner";
 
 /// The rule data (`sheetanswers.json`).
 #[derive(Clone, Debug, Deserialize)]
@@ -269,13 +269,17 @@ pub(crate) fn parse_registration(
     let Some(o) = v.as_object() else {
         return Err("registration must be {to: \"<plan sheet>\", pairs: [{sheet: [x, y], plan: [x, y]}, …]}".into());
     };
-    unknown_key(o, &["to", "pairs"], "registration")?;
+    unknown_key(o, &["to", "pairs", "view"], "registration")?;
     let to_given = o.get("to").and_then(Value::as_str).map(str::trim).unwrap_or("");
     let Some(to) = known(to_given) else {
         return Err(format!("registration.to '{}' is not a sheet of the set's index", cut(to_given, 40)));
     };
-    if to.eq_ignore_ascii_case(number) {
-        return Err("registration.to is the sheet itself: name the plan it lies on".into());
+    let view = match o.get("view") {
+        None | Some(Value::Null) => None,
+        Some(r) => Some(parse_rect(r, paper, "registration.view")?),
+    };
+    if to.eq_ignore_ascii_case(number) && view.is_none() {
+        return Err("registration.to is the sheet itself: name the plan it lies on (or give the view of the sheet it places)".into());
     }
     let min = rules().min_registration_pairs.max(2);
     let Some(a) = o.get("pairs").and_then(Value::as_array) else {
@@ -303,7 +307,12 @@ pub(crate) fn parse_registration(
             worst
         ));
     }
-    Ok(Registration { to, pairs })
+    if let Some(v) = view
+        && !pairs.iter().all(|p| inside(&v, p.sheet))
+    {
+        return Err("registration.pairs: each sheet point must lie in registration.view".into());
+    }
+    Ok(Registration { to, pairs, view })
 }
 
 fn fit(pairs: &[RegPair]) -> Option<Sim> {
@@ -562,6 +571,8 @@ pub(crate) struct AnsweredReg {
     pub onto: String,
     pub rect: [f64; 4],
     pub sim: Sim,
+    /// It places one view of the sheet.
+    pub view: bool,
 }
 
 /// The answered registrations as the drawing places the sheets (each sheet's pairs mapped through
@@ -578,10 +589,16 @@ pub(crate) fn registrations(job: &GuidedJob) -> Vec<AnsweredReg> {
         let pairs: Vec<([f64; 2], [f64; 2])> =
             reg.pairs.iter().map(|p| ([o[0] + p.sheet[0] * k, o[1] + p.sheet[1] * k], [po[0] + p.plan[0] * pk, po[1] + p.plan[1] * pk])).collect();
         if let Some(sim) = Sim::least_squares(&pairs) {
-            let rect = [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])];
-            out.push(AnsweredReg { sheet: number, onto: reg.to, rect, sim });
+            // (a registration of one view places only what lies in it)
+            let rect = match reg.view {
+                Some(v) => to_drawing(o, k, v),
+                None => [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])],
+            };
+            out.push(AnsweredReg { sheet: number, onto: reg.to, rect, sim, view: reg.view.is_some() });
         }
     }
+    // A view's registration before its sheet's.
+    out.sort_by_key(|r| !r.view);
     out
 }
 
@@ -595,6 +612,40 @@ where
         Some(r) => Some(r.sim),
         None => place(p, level),
     }
+}
+
+// ─── Answered schedules ─────────────────────────────────────────────────────
+
+/// The door and window schedule rows the answers gave, every sheet's.
+pub(crate) fn answered_openings(job: &GuidedJob) -> Vec<cadaddy_walk3d::ScheduleRow> {
+    super::sheetcheck::answered_tables(job).into_iter().flat_map(|(_, t)| t.opening_schedule).collect()
+}
+
+/// Puts answered door and window rows over a schedule's: a row of the same kind and mark is
+/// replaced, another added. How many it put in.
+pub(crate) fn merge_openings(sched: &mut cadaddy_walk3d::Schedule, rows: Vec<cadaddy_walk3d::ScheduleRow>) -> usize {
+    let n = rows.len();
+    for r in rows {
+        match sched.rows.iter_mut().find(|x| x.kind == r.kind && x.mark.trim().eq_ignore_ascii_case(r.mark.trim())) {
+            Some(x) => *x = r,
+            None => sched.rows.push(r),
+        }
+    }
+    n
+}
+
+/// Puts the answered room finish rows over the ones read: a room of the same number is replaced,
+/// another added. How many it put in.
+pub(crate) fn merge_finishes(job: &GuidedJob, read: &mut Vec<super::finishsched::RoomRow>) -> usize {
+    let rows: Vec<super::finishsched::RoomRow> = super::sheetcheck::answered_tables(job).into_iter().flat_map(|(_, t)| t.finish_schedule).collect();
+    let n = rows.len();
+    for r in rows {
+        match read.iter_mut().find(|x| x.number.trim().eq_ignore_ascii_case(r.number.trim())) {
+            Some(x) => *x = r,
+            None => read.push(r),
+        }
+    }
+    n
 }
 
 // ─── Legend symbols ─────────────────────────────────────────────────────────
@@ -1062,6 +1113,42 @@ mod tests {
         assert!((q[0] - 8.0 * 48.0).abs() < 1e-6 && (q[1] - 9.0 * 48.0).abs() < 1e-6, "{q:?}");
         // A point on A-1 is the placer's (none here).
         assert!(place([10.0 * 48.0, 10.0 * 48.0], "1").is_none());
+    }
+
+    #[test]
+    fn a_registration_of_one_view_places_only_that_view_at_its_own_scale() {
+        // A-1's enlarged view (sheet 26..34 × 2..10) at four times the plan's scale: its point
+        // (26, 2) is the plan's (5, 5), (34, 10) is (7, 7).
+        let job = two_sheets(json!({"A-1": {"registration": {"to": "A-1", "view": [26.0, 2.0, 34.0, 10.0],
+            "pairs": [{"sheet": [26.0, 2.0], "plan": [5.0, 5.0]}, {"sheet": [34.0, 10.0], "plan": [7.0, 7.0]}]}}}));
+        let regs = registrations(&job);
+        assert!(regs.len() == 1 && regs[0].view && (regs[0].sim.scale() - 0.25).abs() < 1e-9, "{regs:?}");
+        let place = with_registrations(regs, |_: [f64; 2], _: &str| None);
+        let q = place([30.0 * 48.0, 6.0 * 48.0], "1").expect("in the view").apply([30.0 * 48.0, 6.0 * 48.0]);
+        assert!((q[0] - 6.0 * 48.0).abs() < 1e-6 && (q[1] - 6.0 * 48.0).abs() < 1e-6, "{q:?}");
+        assert!(place([10.0 * 48.0, 10.0 * 48.0], "1").is_none(), "the plan itself is the placer's");
+        let known = |n: &str| n.eq_ignore_ascii_case("A-1").then(|| "A-1".to_string());
+        let paper = |_: &str| Some([36.0, 24.0]);
+        let outside = json!({"to": "A-1", "view": [26.0, 2.0, 34.0, 10.0], "pairs": [{"sheet": [1.0, 2.0], "plan": [5.0, 5.0]}, {"sheet": [34.0, 10.0], "plan": [7.0, 7.0]}]});
+        assert!(parse_registration(&outside, "A-1", Some([36.0, 24.0]), &known, &paper).expect_err("refused").contains("lie in registration.view"));
+    }
+
+    #[test]
+    fn answered_schedule_rows_go_over_the_read_ones_of_the_same_mark_or_room() {
+        let job = two_sheets(json!({"A-1": {"tables": {
+            "opening_schedule": [{"kind": "door", "mark": "1", "width_in": 36.0, "hardware": "HW-9"}, {"kind": "window", "mark": "A", "width_in": 48.0}],
+            "finish_schedule": [{"number": "101", "floor": "CPT-2"}]
+        }}}));
+        let read = |kind: &str, mark: &str| -> cadaddy_walk3d::ScheduleRow {
+            serde_json::from_value(json!({"kind": kind, "mark": mark, "width_in": 30.0})).expect("row")
+        };
+        let mut sched = cadaddy_walk3d::Schedule { rows: vec![read("door", "1"), read("door", "2")], tags: Vec::new() };
+        assert_eq!(merge_openings(&mut sched, answered_openings(&job)), 2);
+        let got: Vec<(String, Option<f64>, Option<String>)> = sched.rows.iter().map(|r| (r.mark.clone(), r.width_in, r.hardware.clone())).collect();
+        assert_eq!(got, [("1".into(), Some(36.0), Some("HW-9".into())), ("2".into(), Some(30.0), None), ("A".into(), Some(48.0), None)]);
+        let mut rooms = vec![super::super::finishsched::RoomRow { number: "101".into(), floor: "VCT-1".into(), ..Default::default() }];
+        assert_eq!(merge_finishes(&job, &mut rooms), 1);
+        assert_eq!((rooms.len(), rooms[0].floor.as_str()), (1, "CPT-2"));
     }
 
     #[test]
