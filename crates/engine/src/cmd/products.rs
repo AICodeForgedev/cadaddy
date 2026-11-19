@@ -444,7 +444,7 @@ pub(crate) fn names_a_spec(name: &str) -> bool {
 /// A file name's section number when it starts with one (`26 27 26 - Wiring Devices.pdf`,
 /// `262726.pdf`, `26-27-26`, `26 2726` → `26 27 26`): six digits in a section number's own
 /// grouping (2+2+2, 2+4, 4+2 or 6, one space, dash, dot or underscore between groups), not run on
-/// into more digits. A date or a project number before a name (`20210412_…`, `736-24-0502-…`)
+/// into more digits. A date or a project number before a name (`20230915_…`, `123-45-6789-…`)
 /// is no section number (Q6681: such a project manual was taken for a section of Division 20 or
 /// 73 and never read).
 fn section_of_name(name: &str) -> Option<String> {
@@ -1672,7 +1672,7 @@ PART 1 - GENERAL
             ("26_27_26", Some("26 27 26")),
             ("26 2726 Wiring Devices", Some("26 27 26")),
             ("262726.01 - Sample Devices", Some("26 27 26")),
-            ("20210412_Sample Job_Project Manual", None),
+            ("20230915_Sample Job_Project Manual", None),
             ("123-45-6789-ABC SAMPLE PROJECT MANUAL", None),
             ("2024 Sample Spec Book", None),
             ("2627261 Sample", None),
@@ -1688,7 +1688,7 @@ PART 1 - GENERAL
     fn a_specs_folder_reads_its_manual_not_its_calcs() {
         let calcs = "STRUCTURAL CALCULATIONS\nSAMPLE OFFICE BUILDING\nLOAD CASE 1: DEAD + LIVE\nSECTION A-A: 2X8 @ 16 IN. O.C.\n";
         for (tag, manual, others) in [
-            ("dated", "20210412_Sample Job_Project Manual.txt", vec!["20210412_Sample Job_Struct Calcs.txt"]),
+            ("dated", "20230915_Sample Job_Project Manual.txt", vec!["20230915_Sample Job_Struct Calcs.txt"]),
             ("projno", "123-45-6789-ABC SAMPLE JOB PROJECT MANUAL.txt", vec!["123-45-6789-ABC SAMPLE JOB Structural Calculations.txt"]),
             ("combined", "Sample Job - Specification Combined.txt", vec!["Sample Job - Structural Calculations.txt", "A1234 Sample Truss Calc.txt"]),
         ] {
