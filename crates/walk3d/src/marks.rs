@@ -33,6 +33,17 @@ fn is_quote(c: char) -> bool {
     )
 }
 
+/// Whether `open` and `close` quote what is between them as a pair: the same quote at both ends
+/// (`"L2"`, `'L2'`, `”L2”`), or a typographic opening quote and its closing one (`“L2”`,
+/// `‘L2’`, `„L2“`). A mixed pair (`'D"`) is a misread glyph's, never a quotation.
+fn quote_pair(open: char, close: char) -> bool {
+    (is_quote(open) && open == close)
+        || matches!(
+            (open, close),
+            ('\u{201C}', '\u{201D}') | ('\u{2018}', '\u{2019}') | ('\u{201E}', '\u{201C}' | '\u{201D}') | ('\u{201A}', '\u{2018}' | '\u{2019}')
+        )
+}
+
 /// The bracket that closes `open`.
 fn closing(open: char) -> Option<char> {
     match open {
@@ -43,8 +54,9 @@ fn closing(open: char) -> Option<char> {
     }
 }
 
-/// `s` without one enclosing pair: quotes at both ends with none inside, or a bracket at the
-/// start whose own closing bracket is the last character (`(DX-1)`, not `(A)(B)`).
+/// `s` without one enclosing pair: a pair of quotes ([`quote_pair`]) at its ends with none inside,
+/// or a bracket at the start whose own closing bracket is the last character (`(DX-1)`, not
+/// `(A)(B)`).
 fn unwrapped(s: &str) -> Option<&str> {
     let first = s.chars().next()?;
     let last = s.chars().next_back()?;
@@ -52,8 +64,8 @@ fn unwrapped(s: &str) -> Option<&str> {
     if s.chars().count() < 3 || inner.trim().is_empty() {
         return None;
     }
-    if is_quote(first) && is_quote(last) {
-        return (!inner.chars().any(is_quote)).then_some(inner.trim());
+    if is_quote(first) || is_quote(last) {
+        return (quote_pair(first, last) && !inner.chars().any(is_quote)).then_some(inner.trim());
     }
     let close = closing(first)?;
     if last != close {
@@ -122,6 +134,8 @@ mod tests {
             ("\"L2\"", "L2"),
             (" \"L1E\" ", "L1E"),
             ("\u{201C}RF14\u{201D}", "RF14"),
+            ("\u{201D}RF14\u{201D}", "RF14"),
+            ("\u{201E}X\u{201C}", "X"),
             ("'X2'", "X2"),
             ("(DX-1)", "DX-1"),
             ("( GS-2A )", "GS-2A"),
@@ -150,7 +164,8 @@ mod tests {
     fn other_punctuation_is_kept() {
         // An inch mark, a lone bracket, unbalanced or two groups, a capital in parentheses (an
         // existing device's `(E)`), a sub-tag with nothing before it (a switch leg alone).
-        for printed in ["6\"", "12'", "(", "()", "\"\"", "(A)(B)", "A(E)", "L2)", "\"A\" \"B\"", "(a"] {
+        // A mixed pair of quotes is a misread glyph's (`'D"`), never a quotation.
+        for printed in ["6\"", "12'", "(", "()", "\"\"", "(A)(B)", "A(E)", "L2)", "\"A\" \"B\"", "(a", "'D\"", "\"D'", "\u{201D}D\u{201C}"] {
             assert_eq!(bare_mark(printed), printed, "{printed}");
         }
         assert_eq!(bare_mark("(a)"), "a");
