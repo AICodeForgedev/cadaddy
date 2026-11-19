@@ -1028,6 +1028,25 @@ fn slab_on_grade(
             }
         }
     }
+    // The granular base under the slab and its vapor barrier, as its notes give it (none where
+    // nothing does).
+    if let Some(f) = r.fact("concrete.base_in")
+        && let Some(b) = f.number.filter(|b| b.is_finite() && *b > 0.0 && *b <= 48.0)
+    {
+        let what = f.value.split_once("\" ").map_or("granular base", |(_, w)| w).to_string();
+        let mut g = Piece::new("concrete", "base", format!("{} {what} under the slab", inches_text(b)), level, f.source_of());
+        g.host = Some(host);
+        g.size = inches_text(b);
+        g.area_sf = area / (upf * upf);
+        g.volume_cf = g.area_sf * b / 12.0;
+        g = g.with("thickness_in", num_text(b), f.source_of());
+        let gi = batch.push(g);
+        if let Some(last) = batch.pieces.get_mut(gi) {
+            last.extra.push(("body", "the built floor's outline".into(), Source::computed()));
+            last.custom = Some(prism(polys, top - t - b / 12.0 * upf, top - t));
+        }
+        batch.link(gi, pi);
+    }
     let _ = cr;
 }
 

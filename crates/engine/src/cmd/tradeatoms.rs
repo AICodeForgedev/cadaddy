@@ -76,7 +76,7 @@ mod wallpacks;
 mod walls;
 
 pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
-pub(crate) use docs::Fact;
+pub(crate) use docs::{Fact, slab_note_facts};
 pub(crate) use finishfollow::{after_command as finishes_after_command, follow as finishes_follow};
 pub(crate) use firestopfollow::{
     Look as FirestopLook, after_command as firestops_after_command, after_step as firestops_after_step, follow_changed as firestops_follow_changed,
@@ -171,6 +171,8 @@ impl Rules {
         r.facts.extend(from_plans);
         let floors = docs::floor_plan_facts(sp, &r.facts);
         r.facts.extend(floors);
+        let slab = docs::slab_notes_facts(sp, &r.facts);
+        r.facts.extend(slab);
         // The documents' facts that are rule values (a fact kept to one level is that level's
         // only: the layout asks for it by level).
         for f in r.facts.clone() {
