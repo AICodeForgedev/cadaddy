@@ -168,6 +168,22 @@ fn mark_column(t: &GridTable, plan_tags: &BTreeSet<String>) -> Option<usize> {
     candidates.into_iter().find(|c| on_plans(*c)).or(first)
 }
 
+/// The schedule's description when no column is headed `DESCRIPTION`: the first column a type
+/// heading names (`schedules.luminaire_type_headings`, no word of another field's: `LUMINAIRE
+/// TYPE`, not `LAMP TYPE`) that is none of the other fields' (`taken`) and whose cells describe
+/// (most of them three words or more: `ROUND WALL MOUNT LED FIXTURE`), not marks.
+fn described_type_column(t: &GridTable, taken: &[Option<usize>]) -> Option<usize> {
+    use cadaddy_mepfix::wordrules;
+    let other_field = |c: usize| wordrules::words("schedules.not_mark_heading_words").iter().any(|w| heads(t, c, w));
+    (0..t.headers.len()).find(|c| {
+        if taken.contains(&Some(*c)) || other_field(*c) || !wordrules::words("schedules.luminaire_type_headings").iter().any(|w| heads(t, *c, w)) {
+            return false;
+        }
+        let cells: Vec<&str> = t.rows.iter().map(|r| t.cell(r, Some(*c))).filter(|v| !v.trim().is_empty()).collect();
+        !cells.is_empty() && 2 * cells.iter().filter(|v| v.split_whitespace().count() >= 3).count() > cells.len()
+    })
+}
+
 /// The schedule's column of fixtures per type (Q6701): the first column headed by a quantity word
 /// (`schedules.luminaire_quantity_headings`: `QUANTITY`, `QTY`) that counts no lamps. A
 /// quantity column headed by a lamp word (`schedules.lamp_column_words`: `LAMPS QTY`) or beside
@@ -193,8 +209,11 @@ pub(crate) fn fixture_types(t: &GridTable, plan_tags: &BTreeSet<String>) -> (Vec
     let lamp = t.column(&["LAMP"]).or_else(|| t.column(&["SOURCE"]));
     let volts = t.column(&["VOLT"]);
     let install = t.column(&["INSTALL"]).or_else(|| t.column(&["MOUNTING"]));
-    let desc = t.column(&["DESCRIPTION"]).filter(|c| Some(*c) != tag);
     let notes = t.column(&["NOTES"]).or_else(|| t.column(&["REMARKS"]));
+    let desc = t
+        .column(&["DESCRIPTION"])
+        .filter(|c| Some(*c) != tag)
+        .or_else(|| described_type_column(t, &[tag, maker, model, lamp, volts, install, notes]));
     // A luminaire schedule describes its types: a table with no describing column (a grid of
     // linework round a note, an elevation's dimensions) is none.
     if [maker, model, lamp, volts, install, desc].iter().all(Option::is_none) {
@@ -1054,6 +1073,38 @@ mod tests {
         let (texts, segs) = drawn_schedule(0.2, &cols);
         let title = texts.first().cloned().unwrap_or_else(|| panic!("no title"));
         super::super::gridtable::read_at(&texts, &segs, &title, "X-6").unwrap_or_else(|| panic!("no table: {texts:?}"))
+    }
+
+    /// fix-site-poles-followup: a schedule with no DESCRIPTION column describes its types under a
+    /// group's TYPE (`LUMINAIRE` over `TYPE`): that column is the description, in either column
+    /// order; the lamp's TYPE never is, and the marks keep their brackets.
+    #[test]
+    fn a_luminaire_type_column_of_phrases_is_the_description() {
+        let cols: [(&str, &str, &[&str]); 5] = [
+            ("", "ID", &["(Q-1)", "(Q-2)", "(Q3)"]),
+            ("LUMINAIRE", "TYPE", &["SMALL CANOPY LUMINAIRE", "EXTERIOR WALL PACK; TYPE III OPTICS", "LED POLE LIGHT, SINGLE HEAD"]),
+            ("", "MOUNTING", &["CS", "WS", "PL"]),
+            ("LAMP", "TYPE", &["LED", "LED", "LED"]),
+            ("", "VOLTAGE", &["120/277", "120/277", "120/277"]),
+        ];
+        for order in [[0, 1, 2, 3, 4], [0, 3, 4, 2, 1]] {
+            let picked: Vec<(&str, &str, &[&str])> = order.iter().map(|i| cols[*i]).collect();
+            let (texts, segs) = drawn_schedule(0.2, &picked);
+            let title = texts.first().cloned().unwrap_or_else(|| panic!("no title"));
+            let t = super::super::gridtable::read_at(&texts, &segs, &title, "X-7").unwrap_or_else(|| panic!("no table: {texts:?}"));
+            let (types, _) = fixture_types(&t, &BTreeSet::new());
+            let got: Vec<(&str, &str, &str)> = types.iter().map(|f| (f.tag.as_str(), f.description.as_str(), f.installation.as_str())).collect();
+            assert_eq!(
+                got,
+                [
+                    ("(Q-1)", "SMALL CANOPY LUMINAIRE", "CS"),
+                    ("(Q-2)", "EXTERIOR WALL PACK; TYPE III OPTICS", "WS"),
+                    ("(Q3)", "LED POLE LIGHT, SINGLE HEAD", "PL")
+                ],
+                "{order:?}: {:?}",
+                t.headers
+            );
+        }
     }
 
     /// fix-lum-schedule-type-column-wrong: the marks are the first column headed TYPE that is no
