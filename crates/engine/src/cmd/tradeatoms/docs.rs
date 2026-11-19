@@ -300,11 +300,45 @@ fn text_of(path: &str) -> std::result::Result<String, String> {
     super::super::spec_import::pdf_text(&bytes, path).map_err(|e| e.to_string())
 }
 
+/// Most pages of a project manual read for its door hardware sets (Division 08 comes well before
+/// its last pages; hostile files).
+const MAX_MANUAL_PAGES: u32 = 1_500;
+
+/// Whether a file's name says it is a whole specification (`Project Manual.pdf`,
+/// `Specifications Combined.pdf`).
+fn is_manual(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    u.ends_with(".PDF") && ["SPECIFICATION", "PROJECT MANUAL", "MANUAL", "SPECS"].iter().any(|w| u.contains(w))
+}
+
+/// A project manual's text, its pages up to [`MAX_MANUAL_PAGES`].
+fn manual_text(path: &str) -> std::result::Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() > 400_000_000 {
+        return Err("file over 400 MB".into());
+    }
+    super::super::spec_import::pdf_text_pages(&bytes, path, MAX_MANUAL_PAGES).map_err(|e| e.to_string())
+}
+
+/// Whether a text lists door hardware sets (a set heading followed by its id).
+fn has_hardware_sets(text: &str) -> bool {
+    let hs = set_headings();
+    text.lines().take(2_000_000).any(|l| set_header(&hs, l).is_some())
+}
+
 /// Read the trades' facts from the files at `paths`.
 pub(crate) fn read(_s: &mut Session, paths: &[String], show_text: usize) -> Read {
     let mut out = Read::default();
     let files = files_under(paths);
     let mut read_n = 0usize;
+    // A door, frame or hardware document among them (by its name): a project manual is not read
+    // for its hardware sets as well.
+    let has_openings = files.iter().any(|f| {
+        let p = std::path::Path::new(f);
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let parent = p.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        trades_of(&format!("{name} {parent}")).contains(&"openings")
+    });
     for f in files {
         let name = std::path::Path::new(&f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
         // The document's trades by its own name and its folder's (a project's export names the
@@ -315,8 +349,11 @@ pub(crate) fn read(_s: &mut Session, paths: &[String], show_text: usize) -> Read
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let trades = trades_of(&format!("{name} {parent}"));
-        if trades.is_empty() {
+        let mut trades = trades_of(&format!("{name} {parent}"));
+        // A whole project manual (its name names no trade): its door hardware sets (Q6835), when
+        // no door hardware document is given beside it.
+        let manual = trades.is_empty() && !has_openings && is_manual(&name);
+        if trades.is_empty() && !manual {
             continue;
         }
         if read_n >= MAX_FILES {
@@ -324,7 +361,11 @@ pub(crate) fn read(_s: &mut Session, paths: &[String], show_text: usize) -> Read
             continue;
         }
         read_n += 1;
-        let text = match text_of(&f) {
+        let read_text = if manual { manual_text(&f) } else { text_of(&f) };
+        if manual && read_text.as_ref().is_ok_and(|t| has_hardware_sets(t)) {
+            trades.push("openings");
+        }
+        let text = match read_text {
             Ok(t) => t,
             Err(e) => {
                 out.unread.push(json!({"file": name, "why": e}));
@@ -1221,16 +1262,10 @@ fn hardware_facts(lines: &[(usize, &str)], src: &dyn Fn(usize) -> String, out: &
     let mut i = 0;
     let mut total = 0.0;
     let mut first = String::new();
+    let headings = set_headings();
     while i < lines.len() {
         let (at, l) = lines.get(i).copied().unwrap_or((0, ""));
-        let u = l.trim().to_ascii_uppercase();
-        let Some(id) = u
-            .strip_prefix("HARDWARE SET#:")
-            .or_else(|| u.strip_prefix("HARDWARE SET #:"))
-            .or_else(|| u.strip_prefix("HARDWARE SET:"))
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-        else {
+        let Some(id) = set_header(&headings, l) else {
             i += 1;
             continue;
         };
@@ -1242,7 +1277,7 @@ fn hardware_facts(lines: &[(usize, &str)], src: &dyn Fn(usize) -> String, out: &
         while j < lines.len() && j < i + 200 {
             let t = lines.get(j).map_or("", |x| x.1).trim();
             let tu = t.to_ascii_uppercase();
-            if tu.starts_with("HARDWARE SET") || tu.starts_with("TOT QTY") {
+            if set_header(&headings, t).is_some() || tu.starts_with("TOT QTY") {
                 break;
             }
             let first = tu.split_whitespace().next().and_then(|n| n.parse::<f64>().ok());
@@ -1268,9 +1303,25 @@ fn hardware_facts(lines: &[(usize, &str)], src: &dyn Fn(usize) -> String, out: &
         }
         // Its items, up to the next set: each its own fact, how many go on each door.
         let end = (i + 1..lines.len().min(i + 400))
-            .find(|k| lines.get(*k).is_some_and(|x| x.1.trim().to_ascii_uppercase().starts_with("HARDWARE SET")))
+            .find(|k| lines.get(*k).is_some_and(|x| set_header(&headings, x.1).is_some()))
             .unwrap_or_else(|| lines.len().min(i + 400));
-        if !groups.is_empty() {
+        // A specification's set lists its openings by their marks instead (`Single: 101, 102`,
+        // `Pair: 145`), before its items: each mark a door of the set, the set's openings as many.
+        let (marks, list_at, list_line) = set_door_list(lines.get(i + 1..end).unwrap_or_default());
+        for m in &marks {
+            out.push(Fact::new("openings.door_set", format!("door {m}: set {id}"), None, &src(list_at), list_line).scoped(m));
+        }
+        if groups.is_empty() && !marks.is_empty() {
+            total += marks.len() as f64;
+            if first.is_empty() {
+                first = src(at);
+            }
+            let n = marks.len() as f64;
+            let mut f = Fact::new("openings.hardware_set", format!("set {id}: {n} openings ({})", marks.join(", ")), Some(n), &src(at), list_line);
+            f.scope = format!("{id}|");
+            out.push(f);
+        }
+        if !groups.is_empty() || !marks.is_empty() {
             for (n, (at, row, it)) in hardware_items(lines.get(i + 1..end).unwrap_or_default()).into_iter().enumerate() {
                 out.push(Fact::new("openings.hardware_item", it.value(), Some(it.qty), &src(at), row).scoped(&format!("{id}|item {}", n + 1)));
             }
@@ -1313,7 +1364,7 @@ fn hardware_facts(lines: &[(usize, &str)], src: &dyn Fn(usize) -> String, out: &
         if !in_list {
             continue;
         }
-        if u.starts_with("HARDWARE SET#:") || u.starts_with("HARDWARE SET #:") {
+        if set_header(&headings, l).is_some() {
             in_list = false;
             continue;
         }
@@ -1334,6 +1385,90 @@ fn hardware_facts(lines: &[(usize, &str)], src: &dyn Fn(usize) -> String, out: &
             k += 2;
         }
     }
+}
+
+/// The headings a hardware set starts with (`Hardware Set#:`, `Set:`, `HW Set`), longest first
+/// (rules data: `openings.hardware_set_headings`).
+fn set_headings() -> Vec<String> {
+    let mut hs = Rules::default().words("openings.hardware_set_headings");
+    hs.retain(|h| !h.trim().is_empty());
+    hs.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    hs
+}
+
+/// A hardware set's id when `line` starts one (`Hardware Set#: 21.1`, `Set: 1.0`, `HW SET NO. 4`):
+/// its first cell after the heading, upper case, a word or two with a digit in it (prose that
+/// starts with a heading's words is no set).
+fn set_header(headings: &[String], line: &str) -> Option<String> {
+    let u = line.trim().to_ascii_uppercase();
+    let rest = headings.iter().find_map(|h| u.strip_prefix(h.as_str()))?;
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '#' | ':' | '.'));
+    let rest = rest.strip_prefix("NO.").or_else(|| rest.strip_prefix("NO ")).unwrap_or(rest).trim_start_matches([' ', '#', ':']);
+    let id = rest.split("  ").next().unwrap_or_default().trim();
+    (!id.is_empty() && id.len() <= 24 && id.split_whitespace().count() <= 2 && id.chars().any(|c| c.is_ascii_digit())).then(|| id.to_string())
+}
+
+/// Most door marks one set's list gives (hostile text).
+const MAX_SET_MARKS: usize = 2_000;
+
+/// The openings a specification's hardware set lists before its items (`Single: 101, 102A,`
+/// `Pair: 145`, `Communication: G04`, a list running on over the next lines): the marks, and
+/// where the list is (its byte offset and its first line). None before the item heading or the
+/// first item.
+fn set_door_list<'a>(block: &[(usize, &'a str)]) -> (Vec<String>, usize, &'a str) {
+    let r = Rules::default();
+    // A door mark: a short code with a digit (`101`, `142B`, `S01A`, `G04`).
+    let mark =
+        |c: &str| c.len() <= 12 && c.chars().any(|x| x.is_ascii_digit()) && c.chars().all(|x| x.is_ascii_alphanumeric() || matches!(x, '-' | '.'));
+    let marks_of = |s: &str| -> Option<Vec<String>> {
+        let cells: Vec<&str> = s.split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
+        (!cells.is_empty() && cells.iter().all(|c| mark(c))).then(|| cells.iter().map(|c| c.to_string()).collect())
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut at = (0usize, "");
+    let mut open = false;
+    for (k, l) in block.iter().copied().take(40) {
+        let t = l.trim();
+        if t.is_empty() {
+            continue;
+        }
+        // The list running on over the next line (nothing else on it).
+        if open
+            && cells_of(l).len() == 1
+            && let Some(ms) = marks_of(t)
+        {
+            open = t.ends_with(',');
+            out.extend(ms);
+            continue;
+        }
+        if hardware_heading(&r, l).is_some() || cells_of(l).first().and_then(|c| qty_cell(c.split_whitespace().next().unwrap_or_default())).is_some()
+        {
+            break;
+        }
+        // `Label: marks` (a label of one to three words, no digits).
+        let labelled = t.split_once(':').and_then(|(label, rest)| {
+            let words: Vec<&str> = label.split_whitespace().collect();
+            (!words.is_empty() && words.len() <= 3 && words.iter().all(|w| w.chars().all(|c| c.is_ascii_alphabetic() || c == '/')))
+                .then_some(rest)
+                .and_then(|rest| marks_of(rest.split("  ").next().unwrap_or_default()))
+        });
+        if let Some(ms) = labelled {
+            if out.is_empty() {
+                at = (k, l);
+            }
+            open = t.ends_with(',');
+            out.extend(ms);
+        } else {
+            open = false;
+        }
+        if out.len() >= MAX_SET_MARKS {
+            out.truncate(MAX_SET_MARKS);
+            break;
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|m| seen.insert(m.to_ascii_uppercase()));
+    (out, at.0, at.1)
 }
 
 /// A hardware schedule item heading's columns.
@@ -1528,6 +1663,29 @@ fn hardware_items<'a>(block: &[(usize, &'a str)]) -> Vec<(usize, &'a str, HwItem
                 };
                 let Some(unit) = cells.get(1).map(|u| u.trim_end_matches('.').to_ascii_uppercase()) else { continue };
                 if !units.contains(&unit) {
+                    // A row with no unit (`1 Pivot Set   147   626   RF`, a specification's set):
+                    // its quantity then its item type, which names a kind of hardware, then its
+                    // model, finish and maker; each counted.
+                    let head: Vec<&str> = cells.first().map(|c| c.split_whitespace().skip(1).collect()).unwrap_or_default();
+                    let (ty, after): (String, usize) =
+                        if head.is_empty() { (cells.get(1).map(|c| c.to_string()).unwrap_or_default(), 2) } else { (head.join(" "), 1) };
+                    if ty.is_empty() || ty.chars().next().is_some_and(|c| c.is_ascii_digit()) || openings_kind(&r, &ty, "").is_none() {
+                        continue;
+                    }
+                    it.qty = first;
+                    it.uom = "EA".into();
+                    it.ty = ty;
+                    let rest: Vec<&str> = cells.get(after..).unwrap_or_default().to_vec();
+                    it.model = rest.first().map(|s| s.to_string()).unwrap_or_default();
+                    it.finish = rest.get(1).map(|s| s.to_string()).unwrap_or_default();
+                    it.mfr = rest.get(2..).map(|s| s.join(" ")).unwrap_or_default();
+                    let cap = |s: &mut String| *s = s.chars().take(60).collect();
+                    for s in [&mut it.ty, &mut it.model, &mut it.finish, &mut it.mfr] {
+                        cap(s);
+                    }
+                    if it.qty > 0.0 {
+                        out.push((at, l, it));
+                    }
                     continue;
                 }
                 let rest: Vec<&str> = cells.get(2..).unwrap_or_default().to_vec();
@@ -1971,6 +2129,55 @@ Finish   Qty   Description   Item   Manufacturer\nF3   1   EX-9   Exit Device   
         let junk = "Hardware Set#: 3\n1 Single   Size: 3-0 X 7-0   HM Door X HM Frame\nQty   UOM   Item Type   Description\n1   EA   Closer   C1\n20   45 min   Rating   1296 in.2\n";
         let f = facts(junk, "Sample Door Hardware");
         assert_eq!(items(&f).len(), 1, "{f:?}");
+    }
+
+    /// Q6835: a specification's hardware sets list their openings by mark (`Single: …`,
+    /// `Pair: …`, a list running on over a line) and their items with or without a unit column;
+    /// each listed mark is the set's door, the set has as many openings, and its items are read.
+    #[test]
+    fn a_specifications_hardware_sets_list_their_doors() {
+        let text = "--- page 1 of 2 ---\n3.9   DOOR HARDWARE SETS\nHardware Set#:   7.1\nSingle: Q11, Q12A, Q13,\nQ14\n\
+Qty   UOM  Manf   Item Type   Item Series/Description   Finish\n\
+3.0   EA   MK1   Hinge - Std Wt   H-45 4.5x4.5   F1\n\
+1.0   EA   MK2   Privacy Set   P-20   F2\n\
+1.0   EA   MK3   Wall Stop   S-9   F3\n\
+Hardware Set#:   8.1\nPair: Q20\n\
+Qty   UOM  Manf   Item Type   Item Series/Description   Finish\n\
+6.0   EA   MK1   Hinge - Std Wt   H-45 4.5x4.5   F1\n\
+--- page 2 of 2 ---\nSet: 9.0\nDoors: Q30\n\n\
+1 Pivot Set                       PV-1                                  F4    MK5\n\
+1 Surface Closer                  SC-2                                  F5    MK6\n\
+Hardware Sets that follow are typical\n";
+        let f = facts(text, "Door Hardware specification");
+        let doors: Vec<(String, String)> = f.iter().filter(|x| x.key == "openings.door_set").map(|x| (x.scope.clone(), x.value.clone())).collect();
+        assert_eq!(
+            doors,
+            vec![
+                ("Q11".to_string(), "door Q11: set 7.1".to_string()),
+                ("Q12A".into(), "door Q12A: set 7.1".into()),
+                ("Q13".into(), "door Q13: set 7.1".into()),
+                ("Q14".into(), "door Q14: set 7.1".into()),
+                ("Q20".into(), "door Q20: set 8.1".into()),
+                ("Q30".into(), "door Q30: set 9.0".into()),
+            ]
+        );
+        let sets: Vec<(String, Option<f64>)> = f.iter().filter(|x| x.key == "openings.hardware_set").map(|x| (x.scope.clone(), x.number)).collect();
+        assert_eq!(sets, vec![("7.1|".to_string(), Some(4.0)), ("8.1|".into(), Some(1.0)), ("9.0|".into(), Some(1.0))]);
+        let items: Vec<(String, HwItem)> =
+            f.iter().filter(|x| x.key == "openings.hardware_item").filter_map(|x| HwItem::of(x).map(|i| (x.scope.clone(), i))).collect();
+        let of = |set: &str| items.iter().filter(|(s, _)| s.starts_with(&format!("{set}|"))).map(|(_, i)| (i.ty.clone(), i.qty)).collect::<Vec<_>>();
+        assert_eq!(of("7.1"), vec![("Hinge - Std Wt".to_string(), 3.0), ("Privacy Set".into(), 1.0), ("Wall Stop".into(), 1.0)]);
+        assert_eq!(of("8.1"), vec![("Hinge - Std Wt".to_string(), 6.0)]);
+        assert_eq!(of("9.0"), vec![("Pivot Set".to_string(), 1.0), ("Surface Closer".into(), 1.0)]);
+        let pivot = items.iter().find(|(_, i)| i.ty == "Pivot Set").map(|(_, i)| i.clone()).unwrap_or_default();
+        assert_eq!((pivot.model.as_str(), pivot.finish.as_str(), pivot.mfr.as_str()), ("PV-1", "F4", "MK5"));
+        // Prose that starts with a heading's words is no set; a manual is read for its sets.
+        let hs = set_headings();
+        assert_eq!(set_header(&hs, "Hardware Sets that follow are typical"), None);
+        assert_eq!(set_header(&hs, "SET POSTS AT 10 FT ON CENTER IN CONCRETE"), None);
+        assert_eq!(set_header(&hs, "HW SET NO. 4"), Some("4".into()));
+        assert!(has_hardware_sets(text) && !has_hardware_sets("SECTION 033000 CONCRETE\nSet forms plumb.\n"));
+        assert!(is_manual("Sample Project Manual.pdf") && !is_manual("Sample Project Manual.txt") && !is_manual("Doors.pdf"));
     }
 
     #[test]
