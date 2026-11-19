@@ -24322,6 +24322,7 @@ fn drawn_gear_onto_plans(
             number: r.number.clone(),
             texts: cadaddy_mepfix::sheet_facts::texts_with_tags(&sub).into_iter().filter(|t| inside(t.at)).collect(),
             outlines: super::schedequip::plan_outlines(&sub),
+            segments: super::gridtable::segments(&sub),
             upf: su,
         };
         // A sheet left at paper size: its reading scaled to the job's units about its corner.
