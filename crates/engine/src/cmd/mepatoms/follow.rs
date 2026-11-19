@@ -259,7 +259,7 @@ fn moved_mesh_plan(m: &Mesh, x: &Xform) -> Mesh {
 
 /// A piece's path as the tubes its body was made of: each segment's two ends, its radius and
 /// the sides of its tubes. `None`: not a body of tubes.
-fn segments(m: &Mesh) -> Option<(Vec<(Vec3, Vec3)>, f64, u32)> {
+pub(crate) fn segments(m: &Mesh) -> Option<(Vec<(Vec3, Vec3)>, f64, u32)> {
     let (v, f) = (m.vertices.len(), m.faces.len());
     // Each tube: 2 x sides vertices, sides + 2 faces.
     let den = (2 * f).checked_sub(v).filter(|d| *d > 0)?;
@@ -283,7 +283,7 @@ fn segments(m: &Mesh) -> Option<(Vec<(Vec3, Vec3)>, f64, u32)> {
     (r > 0.0 && r.is_finite()).then_some((out, r, u32::try_from(sides).unwrap_or(8)))
 }
 
-fn tubes(segs: &[(Vec3, Vec3)], r: f64, sides: u32) -> Mesh {
+pub(crate) fn tubes(segs: &[(Vec3, Vec3)], r: f64, sides: u32) -> Mesh {
     let mut m = super::super::wallgen::empty_mesh();
     for (a, b) in segs {
         tube(&mut m, *a, *b, r, sides);
@@ -291,13 +291,13 @@ fn tubes(segs: &[(Vec3, Vec3)], r: f64, sides: u32) -> Mesh {
     m
 }
 
-fn path_len(segs: &[(Vec3, Vec3)]) -> f64 {
+pub(crate) fn path_len(segs: &[(Vec3, Vec3)]) -> f64 {
     segs.iter().map(|(a, b)| (*b - *a).len()).sum()
 }
 
 /// The square leg from `p` to `q` (along x, then y, then up or down), the pieces of it longer
 /// than `eps`.
-fn square_leg(p: Vec3, q: Vec3, eps: f64) -> Vec<(Vec3, Vec3)> {
+pub(crate) fn square_leg(p: Vec3, q: Vec3, eps: f64) -> Vec<(Vec3, Vec3)> {
     let c1 = Vec3 { x: q.x, y: p.y, z: p.z };
     let c2 = Vec3 { x: q.x, y: q.y, z: p.z };
     [(p, c1), (c1, c2), (c2, q)].into_iter().filter(|(a, b)| (*b - *a).len() > eps).collect()
@@ -469,7 +469,7 @@ pub(crate) fn follow_moved(before: &Drawing, d: &mut Drawing, moved: &HashMap<Ha
     done
 }
 
-fn upf_of(d: &Drawing) -> f64 {
+pub(crate) fn upf_of(d: &Drawing) -> f64 {
     d.building_spec
         .as_deref()
         .and_then(|j| cadaddy_walk3d::BuildingSpec::from_json(j).ok())
@@ -1083,7 +1083,7 @@ fn fittings<'a>(d: &'a Drawing, e: &Entity) -> Vec<(Handle, Props, &'a Mesh)> {
 }
 
 /// A conduit's `start` and `end` as its path now runs.
-fn restate_ends(ps: &mut Props, segs: &[(Vec3, Vec3)], _upf: f64) {
+pub(crate) fn restate_ends(ps: &mut Props, segs: &[(Vec3, Vec3)], _upf: f64) {
     if ps.get("start").is_none() {
         return;
     }
@@ -1095,7 +1095,7 @@ fn restate_ends(ps: &mut Props, segs: &[(Vec3, Vec3)], _upf: f64) {
 
 /// Build tags `x` of a piece made here (handle `h`): its own build id (the source's with its
 /// handle: the count index keys pieces by it) and its provenance, inferred on `basis`.
-fn inferred(mut x: Vec<cadaddy_doc::RawTag>, h: Handle, basis: &str) -> Vec<cadaddy_doc::RawTag> {
+pub(crate) fn inferred(mut x: Vec<cadaddy_doc::RawTag>, h: Handle, basis: &str) -> Vec<cadaddy_doc::RawTag> {
     use super::super::provenance::{BASIS_TAG, STATUS_TAG};
     let app = super::super::wallgen::APP;
     let Some(at) = x.iter().position(|t| t.code == 1001 && t.value.trim().eq_ignore_ascii_case(app)) else { return x };

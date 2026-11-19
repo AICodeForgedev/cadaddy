@@ -63,12 +63,12 @@ fn tagged_runs_read_with_sizes_and_heights() {
     let r = s.execute("mep.read", &json!({})).unwrap();
     let kinds: Vec<(&str, &str)> =
         r["systems"].as_array().unwrap().iter().map(|x| (x["name"].as_str().unwrap(), x["kind"].as_str().unwrap())).collect();
-    assert_eq!(kinds, vec![("E-COND", "conduit"), ("M-DUCT-SUPP", "duct"), ("P-DOMW-CW", "pipe")]);
+    assert_eq!(kinds, vec![("E-COND", "conduit"), ("M-DUCT-SUPP", "duct"), ("CW", "pipe")]);
     let duct = run(&r, "M-DUCT-SUPP");
     assert_eq!(duct["size_in"], json!([24.0, 12.0]));
     assert_eq!(duct["bottoms_ft"], json!([10.0, 8.0]), "it drops at the corner: {duct}");
     assert_eq!(duct["points"].as_array().unwrap().len(), 3);
-    let pipe = run(&r, "P-DOMW-CW");
+    let pipe = run(&r, "CW");
     assert_eq!(pipe["size_in"], json!([2.0, 0.0]));
     assert!((pipe["bottoms_ft"][0].as_f64().unwrap() - (10.5 - 1.0 / 12.0)).abs() < 1e-3, "{pipe}");
     let conduit = run(&r, "E-COND");
@@ -108,7 +108,7 @@ fn runs_build_per_system_and_clash() {
     let (z0, z1) =
         duct_meshes.iter().flat_map(|m| m.vertices.iter()).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v.z), hi.max(v.z)));
     assert_eq!((z0, z1), (96.0, 132.0), "8' to 11'");
-    let pipe = &m.iter().find(|(l, _)| l.starts_with("3D-MEP-P-DOMW-CW")).unwrap().1;
+    let pipe = &m.iter().find(|(l, _)| l.starts_with("3D-MEP-CW")).unwrap().1;
     let r_pipe = pipe.vertices.iter().map(|v| v.x).fold(f64::NEG_INFINITY, f64::max) - 100.0;
     assert!((r_pipe - 1.0).abs() < 1e-9, "a 2\" round pipe: {r_pipe}");
     // The clashes.
@@ -127,11 +127,11 @@ fn runs_build_per_system_and_clash() {
     let c6 = s.execute("model.clashes", &json!({"tolerance_in": 6})).unwrap();
     assert!(!c6["clashes"].as_array().unwrap().iter().any(|x| x["kind"] == "into_structure"));
     // Hide the pipes: they aren't built, their layer stays to toggle.
-    s.execute("bspec.set", &json!({"spec": {"mep": {"systems": [{"name": "P-DOMW-CW", "show": false}]}}})).unwrap();
+    s.execute("bspec.set", &json!({"spec": {"mep": {"systems": [{"name": "CW", "show": false}]}}})).unwrap();
     let r = s.execute("model.build", &json!({})).unwrap();
     // The duct run (the conduit is its pieces, Q6157 mepatoms).
     assert_eq!(r["mepRuns"], json!(1), "{r}");
-    assert!(meshes(&s).iter().all(|(l, _)| !l.starts_with("3D-MEP-P-DOMW-CW")));
+    assert!(meshes(&s).iter().all(|(l, _)| !l.starts_with("3D-MEP-CW")));
     let sp = s.execute("bspec.get", &json!({})).unwrap();
     assert_eq!(sp["spec"]["mep"]["systems"].as_array().unwrap().len(), 3, "the merge kept the others");
 }
@@ -181,7 +181,7 @@ fn per_system_per_level_layers() {
     let layers: Vec<&str> = m.iter().map(|(l, _)| l.as_str()).collect();
     // The duct is on L1, so its layer is 3D-MEP-M-DUCT-SUPP-L1.
     assert!(layers.contains(&"3D-MEP-M-DUCT-SUPP-L1"), "duct layer has level: {layers:?}");
-    assert!(layers.contains(&"3D-MEP-P-DOMW-CW-L1"), "pipe layer has level: {layers:?}");
+    assert!(layers.contains(&"3D-MEP-CW-L1"), "pipe layer has level: {layers:?}");
     assert!(layers.contains(&"3D-MEP-E-COND-L1"), "conduit layer has level: {layers:?}");
 }
 

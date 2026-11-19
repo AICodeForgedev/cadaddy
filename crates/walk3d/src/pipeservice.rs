@@ -158,6 +158,7 @@ mod tests {
         for (name, want, trade) in [
             ("CW", "cold", "plumbing"),
             ("Domestic Cold Water", "cold", "plumbing"),
+            ("FV", "cold", "plumbing"),
             ("HW", "hot", "plumbing"),
             ("HWR", "hot", "plumbing"),
             ("SAN", "sanitary", "plumbing"),

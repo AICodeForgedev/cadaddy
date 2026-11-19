@@ -185,6 +185,31 @@ pub(crate) fn seat_in_plenum_under(sp: &mut BuildingSpec, more: &[cadaddy_walk3d
             moved += 1;
         }
     }
+    // A manifold (and its valve) the rules hang over the ceiling: just over the ceiling where it
+    // is, under the floor above.
+    let over: Vec<Option<(f64, f64)>> = sp
+        .mep
+        .equipment
+        .iter()
+        .map(|e| {
+            if !super::manifolds::seats_in_plenum(e) {
+                return None;
+            }
+            let l = sp.level(&e.level).filter(|l| !super::wallgen::roof_level(&sp.levels, &l.name))?;
+            let here = areas.get(&l.name.to_ascii_lowercase()).unwrap_or(&none);
+            let mid = Vec2::new((e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0);
+            let c = here.iter().find(|(o, _)| cadaddy_geom::point_in_polygon(o, mid)).map_or(l.ceiling_ft, |a| a.1);
+            (c.is_finite() && c > 0.0 && l.height_ft.is_finite()).then_some((c, l.height_ft))
+        })
+        .collect();
+    for (e, o) in sp.mep.equipment.iter_mut().zip(over) {
+        let Some((c, h)) = o else { continue };
+        let seated = (c + PLENUM_CLEAR_FT).min(h - SLAB_FT - e.height_ft.max(0.0)).max(0.0);
+        if seated.is_finite() && (seated - e.bottom_ft).abs() > 1e-9 {
+            e.bottom_ft = seated;
+            moved += 1;
+        }
+    }
     moved
 }
 
@@ -204,34 +229,74 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Systems from standard layer names, for drawings whose spec names none.
+/// Systems from standard layer names, for drawings whose spec names none. A layer of
+/// annotation (`P-TEXT`, `P-A-TEXT`, `E-ANNO-COND`, `M-DIMS`: the data's
+/// `layers.annotation_words`) carries no run. A pipe layer's system is the service its name
+/// gives by the layer standard ([`layer_pipe_system`]: `P-N-CW` → `CW`), never the layer's
+/// own string.
 fn draft_system(layer: &str) -> Option<MepSystem> {
     let up = layer.to_ascii_uppercase();
-    let parts: Vec<&str> = up.split(['-', '_', ' ']).collect();
+    let parts: Vec<&str> = up.split(['-', '_', ' ']).filter(|p| !p.is_empty()).collect();
     let has = |w: &str| parts.contains(&w);
-    let (kind, size, bottom) = if up.starts_with("M-") && (has("DUCT") || has("SUPP") || has("RETN") || has("EXHS") || has("HVAC") || has("OA")) {
+    // The discipline: the first part, before a dash, an underscore or a space (`P-`, `p_`).
+    let disc = |d: &str| up.strip_prefix(d).is_some_and(|r| r.starts_with(['-', '_', ' ']));
+    let annotation = cadaddy_mepfix::wordrules::words("layers.annotation_words");
+    if parts.iter().skip(1).any(|p| annotation.iter().any(|a| a.eq_ignore_ascii_case(p))) {
+        return None;
+    }
+    let (kind, size, bottom) = if disc("M") && (has("DUCT") || has("SUPP") || has("RETN") || has("EXHS") || has("HVAC") || has("OA")) {
         (MepKind::Duct, [12.0, 12.0], 10.0)
-    } else if up.starts_with("P-") || (up.starts_with("M-") && (has("PIPE") || has("HWS") || has("CHWS") || has("CHWR") || has("STEM"))) {
+    } else if disc("P") || (disc("M") && (has("PIPE") || has("HWS") || has("CHWS") || has("CHWR") || has("STEM"))) {
         (MepKind::Pipe, [2.0, 0.0], 10.0)
-    } else if up.starts_with("E-") && (has("TRAY") || has("CT")) {
+    } else if disc("E") && (has("TRAY") || has("CT")) {
         (MepKind::Tray, [12.0, 4.0], 10.0)
-    } else if up.starts_with("E-") && (has("COND") || has("CNDT")) {
+    } else if disc("E") && (has("COND") || has("CNDT")) {
         (MepKind::Conduit, [1.0, 0.0], 10.0)
     } else {
         return None;
     };
     // Infer duct type from layer name tokens.
     let duct_type = if kind == MepKind::Duct { Some(infer_duct_type(&parts)) } else { None };
-    Some(MepSystem {
-        name: layer.to_string(),
-        layer: layer.to_string(),
-        kind,
-        size_in: size,
-        bottom_ft: bottom,
-        show: true,
-        duct_type,
-        color_index: 0,
-    })
+    let (name, size, bottom) = match kind {
+        MepKind::Pipe => {
+            let name = layer_pipe_system(&parts);
+            // The system's own default size and height (a sanitary line below the floor).
+            match PIPE_SYSTEMS.iter().find(|(_, code, ..)| code.eq_ignore_ascii_case(&name)) {
+                Some((_, _, _, d, b)) => (name, [*d, 0.0], *b),
+                None => (name, size, bottom),
+            }
+        }
+        _ => (layer.to_string(), size, bottom),
+    };
+    Some(MepSystem { name, layer: layer.to_string(), kind, size_in: size, bottom_ft: bottom, show: true, duct_type, color_index: 0 })
+}
+
+/// The pipe system a layer name gives by the layer standard (discipline, an optional one-letter
+/// status, then the service and its modifiers): `P-N-CW` → `CW`, `P-N-VENT` → `V`, `P-HWR` →
+/// `HWR`, `P-SANR` → `SAN`. Its parts after the discipline and status, the last first (a
+/// modifier is the more particular), as a printed system code ([`system_code`]), a system's
+/// name (`pipes.size_label_system_names`: `VENT` → `V`) or a layer standard's service code
+/// (`pipes.layer_system_codes`); else those parts as named (`P-N-FV` → `FV`, a service of the
+/// job's own legend), else `PIPE`.
+fn layer_pipe_system(parts: &[&str]) -> String {
+    let mut rest: &[&str] = parts.get(1..).unwrap_or_default();
+    let status = cadaddy_mepfix::wordrules::words("layers.status_letters");
+    if rest.len() >= 2 && rest.first().is_some_and(|s| status.iter().any(|x| x.eq_ignore_ascii_case(s))) {
+        rest = rest.get(1..).unwrap_or_default();
+    }
+    let named = |w: &str| {
+        system_code(w).map(str::to_string).or_else(|| {
+            cadaddy_mepfix::wordrules::pairs("pipes.size_label_system_names")
+                .iter()
+                .chain(cadaddy_mepfix::wordrules::pairs("pipes.layer_system_codes"))
+                .find(|(a, _)| a.eq_ignore_ascii_case(w))
+                .map(|(_, c)| c.to_string())
+        })
+    };
+    if let Some(code) = rest.iter().rev().find_map(|w| named(w)) {
+        return code;
+    }
+    if rest.is_empty() { "PIPE".to_string() } else { rest.join("-") }
 }
 
 /// Infer the duct type from layer-name tokens (supply, return, exhaust, outside air).
@@ -420,13 +485,19 @@ fn chains(ents: &[&Arc<Entity>]) -> Vec<(Vec<Vec2>, Vec<Handle>)> {
 /// short to be a pipe. Only chains of one pen join (`pen`: the pen of a chain's first object),
 /// only end to end, only where at least one of the two is a dash ([`DASH_MAX_FT`]), and only
 /// where the gap carries straight on from both ([`DASH_TURN_DEG`]) and is no wider than
-/// [`DASH_GAP_FT`] and [`DASH_GAP_PER_DASH`] times the longer dash. With each line: whether it
-/// is drawn dashed (its dashes joined across their gaps).
+/// [`DASH_GAP_FT`] and [`DASH_GAP_PER_DASH`] times the longer dash. A line broken round a label
+/// lettered in line with it (`breaks`: [`label_breaks`]; `—CW—`, a dash-dot line's service
+/// letters) carries on across the break, however long its pieces either side (Q6744). `one_pen`:
+/// the chains are all one service's (its layers'), so pieces of any length in line across a
+/// dash's gap are one line (a long-dash line's dashes, a line broken where another crosses it).
+/// With each line: whether it is drawn dashed (its dashes joined across their gaps).
 #[allow(clippy::type_complexity)]
 fn join_dashes(
     chains: Vec<(Vec<Vec2>, Vec<Handle>)>,
     pen: &dyn Fn(&Handle) -> Option<String>,
     upf: f64,
+    breaks: &[([Vec2; 2], f64)],
+    one_pen: bool,
 ) -> (Vec<(Vec<Vec2>, Vec<Handle>)>, Vec<bool>) {
     let n = chains.len();
     if n < 2 || !(upf.is_finite() && upf > 0.0) {
@@ -434,6 +505,7 @@ fn join_dashes(
     }
     let length = |pts: &[Vec2]| pts.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
     let (gap_max, dash_max) = (DASH_GAP_FT * upf, DASH_MAX_FT * upf);
+    let break_max = if breaks.is_empty() { 0.0 } else { LABEL_BREAK_MAX_FT * upf };
     let cos_tol = DASH_TURN_DEG.to_radians().cos();
     let unit = |a: Vec2, b: Vec2| {
         let d = a.dist(b);
@@ -453,13 +525,23 @@ fn join_dashes(
     };
     let pens: Vec<Option<String>> = chains.iter().map(|(_, hs)| hs.first().and_then(pen)).collect();
     let lens: Vec<f64> = chains.iter().map(|(pts, _)| length(pts)).collect();
-    let cell = gap_max.max(1e-9);
+    let cell = gap_max.max(break_max).max(1e-9);
     let key = |p: Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
     let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
     for i in 0..n {
         for e in 0..2 {
             if let Some((p, _)) = end(i, e) {
                 grid.entry(key(p)).or_default().push(2 * i + e);
+            }
+        }
+    }
+    // The labels by where their middles are, in the same cells.
+    let mut break_grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+    if break_max > 0.0 {
+        for (k, ([a, b], _)) in breaks.iter().enumerate() {
+            let mid = (*a + *b) * 0.5;
+            if mid.is_finite() {
+                break_grid.entry(key(mid)).or_default().push(k);
             }
         }
     }
@@ -478,18 +560,27 @@ fn join_dashes(
                             continue;
                         }
                         let lj = lens.get(j).copied().unwrap_or(0.0);
-                        if li.min(lj) > dash_max {
-                            continue;
-                        }
                         let Some((q, out_q)) = end(j, node % 2) else { continue };
                         let d = p.dist(q);
-                        if d > gap_max || d > DASH_GAP_PER_DASH * li.max(lj) {
-                            continue;
-                        }
                         // Both carry straight on: across the gap, and into each other.
                         let in_line =
                             out.dot(out_q * -1.0) >= cos_tol && unit(p, q).is_none_or(|g| out.dot(g) >= cos_tol && g.dot(out_q * -1.0) >= cos_tol);
-                        if in_line {
+                        if !in_line {
+                            continue;
+                        }
+                        let dash_gap = (one_pen || li.min(lj) <= dash_max) && d <= gap_max && d <= DASH_GAP_PER_DASH * li.max(lj);
+                        // (The labels whose middles are within a cell of the gap's start: a
+                        // label in the gap is no further from it than the gap is wide.)
+                        let label_gap = !dash_gap && d <= break_max && {
+                            let (bx, by) = key(p);
+                            (-1..=1).any(|dx| {
+                                (-1..=1).any(|dy| {
+                                    let near = break_grid.get(&(bx + dx, by + dy)).map(Vec::as_slice).unwrap_or_default();
+                                    lettered_in_break(p, q, near.iter().filter_map(|k| breaks.get(*k)))
+                                })
+                            })
+                        };
+                        if dash_gap || label_gap {
                             links.push((d, 2 * i + e, node));
                         }
                     }
@@ -571,6 +662,104 @@ fn join_dashes(
         dashed.push(false);
     }
     (out, dashed)
+}
+
+/// A line's points without those it runs straight on through (within [`STRAIGHT_ON_DEG`]) or
+/// repeats: a dashed line joined across its gaps is one leg from turn to turn.
+fn straight_on(pts: Vec<Vec2>) -> Vec<Vec2> {
+    let cos_tol = STRAIGHT_ON_DEG.to_radians().cos();
+    let mut out: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if out.last().is_some_and(|q| q.dist(p) <= 1e-9) {
+            continue;
+        }
+        if let [.., a, b] = out.as_slice() {
+            let (u, v) = (*b - *a, p - *b);
+            let (lu, lv) = (u.dot(u).sqrt(), v.dot(v).sqrt());
+            if lu > 1e-12 && lv > 1e-12 && u.dot(v) / (lu * lv) >= cos_tol {
+                out.pop();
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// The short labels a plan letters in line with its lines (a service's letters, a size): where
+/// each lies ([`label_line`]) and its height. A line broken round one of them is one line
+/// ([`join_dashes`]).
+fn label_breaks(notes: &[(Handle, String, Vec2, f64)], by_handle: &std::collections::HashMap<Handle, &Entity>) -> Vec<([Vec2; 2], f64)> {
+    notes
+        .iter()
+        .filter(|(_, t, at, h)| {
+            let t = t.trim();
+            h.is_finite()
+                && *h > 0.0
+                && at.is_finite()
+                && !t.is_empty()
+                && t.chars().count() <= BREAK_LABEL_MAX_CHARS
+                && t.split_whitespace().count() <= 2
+        })
+        .take(MAX_BREAK_LABELS)
+        .map(|(hd, t, at, h)| (label_line(by_handle.get(hd).copied(), *at, *h, t.trim().chars().count()), *h))
+        .collect()
+}
+
+/// Whether a label lies in the break from `p` to `q` of a line: its middle between them, at most
+/// [`LABEL_ON_LINE`] of its height off the line, its lettering along it, and the break no
+/// wider than the label and a margin of [`BREAK_MARGIN_H`] heights each side.
+fn lettered_in_break<'a>(p: Vec2, q: Vec2, mut breaks: impl Iterator<Item = &'a ([Vec2; 2], f64)>) -> bool {
+    let d = p.dist(q);
+    if !(d.is_finite() && d > 1e-9) {
+        return false;
+    }
+    let u = (q - p) * (1.0 / d);
+    breaks.any(|([a, b], h)| {
+        let mid = (*a + *b) * 0.5;
+        let along = (mid - p).dot(u);
+        let off = (u.x * (mid.y - p.y) - u.y * (mid.x - p.x)).abs();
+        let len = a.dist(*b);
+        let parallel = len <= 1e-9 || {
+            let v = (*b - *a) * (1.0 / len);
+            (u.x * v.y - u.y * v.x).abs() <= LABEL_PARALLEL_SIN
+        };
+        along > 0.0 && along < d && off <= LABEL_ON_LINE * h && parallel && d <= len + 2.0 * BREAK_MARGIN_H * h
+    })
+}
+
+/// Each line's service by the labels lettered on it or in a break of it ([`label_host`]): the
+/// system most of them name (more than half), where that is not the system its layer gives.
+fn label_systems(
+    lines: &[(usize, Vec<Vec2>, Vec<Handle>)],
+    systems: &[MepSystem],
+    notes: &[(Handle, String, Vec2, f64)],
+    by_handle: &std::collections::HashMap<Handle, &Entity>,
+) -> Vec<Option<&'static str>> {
+    let mut out = vec![None; lines.len()];
+    let pipe = |si: usize| systems.get(si).is_some_and(|sy| sy.kind == MepKind::Pipe);
+    if !lines.iter().any(|(si, ..)| pipe(*si)) {
+        return out;
+    }
+    let paths: Vec<&[Vec2]> = lines.iter().map(|(si, pts, _)| if pipe(*si) { pts.as_slice() } else { &[] }).collect();
+    let mut votes: Vec<BTreeMap<&'static str, usize>> = vec![BTreeMap::new(); lines.len()];
+    for (hd, t, at, h) in notes {
+        let code = match parse_pipe_tag(t) {
+            Some((_, sys, None)) => Some(sys),
+            Some(_) => None,
+            None => Some(t.trim()).filter(|c| size_only_code(c)).and_then(system_code),
+        };
+        let Some(code) = code.filter(|c| !c.is_empty()) else { continue };
+        let line = label_line(by_handle.get(hd).copied(), *at, *h, t.chars().count());
+        if let Some(v) = label_host(line, *h, &paths).and_then(|ci| votes.get_mut(ci)) {
+            *v.entry(code).or_default() += 1;
+        }
+    }
+    for ((slot, v), (si, ..)) in out.iter_mut().zip(votes).zip(lines) {
+        let n: usize = v.values().sum();
+        let drawn = systems.get(*si).map_or("", |sy| sy.name.as_str());
+        *slot = v.into_iter().max_by_key(|(_, c)| *c).filter(|(code, c)| 2 * *c > n && !code.eq_ignore_ascii_case(drawn)).map(|(code, _)| code);
+    }
+    out
 }
 
 /// Whether a chain closes round on itself (it ends within [`LOOP_CLOSE_IN`] of where it
@@ -961,11 +1150,27 @@ pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, titl
     let ents = plan_objects(d);
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let mut systems = sp.mep.systems.clone();
+    // A system drafted from layer names: the layers its runs are drawn on (several layers give
+    // one service: `P-N-HWR` and `P-HWR` are both hot water return).
+    let mut drafted_layers: Vec<Vec<String>> = Vec::new();
     if systems.is_empty() {
         let mut layers: Vec<String> = ents.iter().map(|e| e.common.layer.to_string()).collect();
         layers.sort();
         layers.dedup();
-        systems = layers.iter().filter_map(|l| draft_system(l)).collect();
+        for l in &layers {
+            let Some(sy) = draft_system(l) else { continue };
+            match systems.iter().position(|o| o.kind == sy.kind && o.name.eq_ignore_ascii_case(&sy.name)) {
+                Some(i) => {
+                    if let Some(ls) = drafted_layers.get_mut(i) {
+                        ls.push(l.clone());
+                    }
+                }
+                None => {
+                    systems.push(sy);
+                    drafted_layers.push(vec![l.clone()]);
+                }
+            }
+        }
     }
     let notes = texts(&ents);
     let mut runs = Vec::new();
@@ -984,10 +1189,63 @@ pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, titl
         }
     }
 
-    for sy in &systems {
-        let mine: Vec<&Arc<Entity>> = ents.iter().copied().filter(|e| super::qselect::wildcard(&sy.layer, &e.common.layer)).collect();
-        // Tags: texts on the system's layers, else on any layer near its runs.
-        for (pts, handles) in chains(&mine) {
+    // Whether a layer is one system's (by index): a drafted system's own layers, else the spec's
+    // layer pattern.
+    let patterns: Vec<String> = systems.iter().map(|sy| sy.layer.clone()).collect();
+    let on_layer = |si: usize, layer: &str| match drafted_layers.get(si) {
+        Some(ls) => ls.iter().any(|l| l.eq_ignore_ascii_case(layer)),
+        None => patterns.get(si).is_some_and(|p| super::qselect::wildcard(p, layer)),
+    };
+    let by_handle: std::collections::HashMap<Handle, &Entity> = ents.iter().map(|e| (e.handle, e.as_ref())).collect();
+    // The short labels lettered in line with the plan's lines (where a line is broken round its
+    // service letters).
+    let breaks = label_breaks(&notes, &by_handle);
+    let mine_of: Vec<Vec<&Arc<Entity>>> =
+        (0..systems.len()).map(|si| ents.iter().copied().filter(|e| on_layer(si, &e.common.layer)).collect()).collect();
+    // Each system's lines; a pipe's dashes, and its pieces either side of a label lettered in a
+    // break of it, joined into one line (a dashed line is one run as long as it is drawn).
+    let mut lines: Vec<(usize, Vec<Vec2>, Vec<Handle>)> = Vec::new();
+    for (si, (sy, mine)) in systems.iter().zip(&mine_of).enumerate() {
+        let cs = chains(mine);
+        let cs = if sy.kind == MepKind::Pipe {
+            // (One straight leg where its dashes run on in line: fittings and hangers by the
+            // run's legs, not its dashes.)
+            join_dashes(cs, &|_| Some(String::new()), upf, &breaks, true).0.into_iter().map(|(pts, hs)| (straight_on(pts), hs)).collect()
+        } else {
+            cs
+        };
+        lines.extend(cs.into_iter().map(|(pts, hs)| (si, pts, hs)));
+    }
+    // A pipe's service from the label lettered on it (or in a break of it) before its layer's: a
+    // line of the cold water layer lettered `FV` is the filtered water.
+    let line_system = label_systems(&lines, &systems, &notes, &by_handle);
+    for (k, code) in line_system.iter().enumerate() {
+        let Some(code) = code else { continue };
+        if systems.iter().any(|o| o.kind == MepKind::Pipe && o.name.eq_ignore_ascii_case(code)) {
+            continue;
+        }
+        let layer = lines.get(k).and_then(|(si, ..)| systems.get(*si)).map(|o| o.layer.clone()).unwrap_or_default();
+        let (_, _, _, size, bottom) = PIPE_SYSTEMS.iter().find(|(_, c, ..)| c == code).copied().unwrap_or(("", "", "", 2.0, 10.0));
+        systems.push(MepSystem {
+            name: code.to_string(),
+            layer,
+            kind: MepKind::Pipe,
+            size_in: [size, 0.0],
+            bottom_ft: bottom,
+            show: true,
+            duct_type: None,
+            color_index: 0,
+        });
+    }
+    for ((drawn_si, pts, handles), code) in lines.iter().zip(&line_system) {
+        let drawn_si = *drawn_si;
+        let si = match code {
+            Some(c) => systems.iter().position(|o| o.kind == MepKind::Pipe && o.name.eq_ignore_ascii_case(c)).unwrap_or(drawn_si),
+            None => drawn_si,
+        };
+        let (Some(sy), Some(mine)) = (systems.get(si), mine_of.get(drawn_si)) else { continue };
+        let drawn_name = systems.get(drawn_si).map_or("", |o| o.name.as_str());
+        {
             let Some(first) = pts.first() else { continue };
             let Some(level) = level_at(&sp.levels, first.x, first.y) else { continue };
             if only.is_some_and(|o| !o.eq_ignore_ascii_case(&level.name)) {
@@ -1011,7 +1269,7 @@ pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, titl
                 let other_nearer = ents
                     .iter()
                     .filter(|e| !mine.iter().any(|m| m.handle == e.handle))
-                    .filter(|e| systems.iter().any(|o| o.name != sy.name && super::qselect::wildcard(&o.layer, &e.common.layer)))
+                    .filter(|e| (0..mine_of.len()).any(|oi| systems.get(oi).is_some_and(|o| o.name != drawn_name) && on_layer(oi, &e.common.layer)))
                     .any(|e| super::perceive::geometry::segments(&[e]).iter().any(|g| seg_dist(*at, g.a, g.b) < dist - 1e-9));
                 if other_nearer {
                     continue;
@@ -1092,6 +1350,9 @@ const PIPE_SYSTEMS: &[(&str, &str, &str, f64, f64)] = &[
     ("S", "SAN", "Sanitary", 3.0, 0.0),
     ("W", "SAN", "Sanitary Waste", 3.0, 0.0),
     ("V", "V", "Vent", 2.0, 10.0),
+    // Filtered water (a drink station's, an ice maker's): a domestic water service of its own
+    // (Q6744); alone, its letters only in a break of its line (`pipes.size_only_letters`).
+    ("FV", "FV", "Filtered Water", 0.5, 10.0),
     ("G", "G", "Gas", 1.0, 10.0),
     ("GAS", "G", "Gas", 1.0, 10.0),
     ("NG", "G", "Natural Gas", 1.0, 10.0),
@@ -1347,6 +1608,17 @@ const DASH_GAP_PER_DASH: f64 = 1.5;
 const DASHED_MIN_PIECES: usize = 3;
 /// How far (degrees) a dash and the gap to the next may turn from each other.
 const DASH_TURN_DEG: f64 = 10.0;
+/// A joined line runs straight on through a point where it turns less than this (degrees).
+const STRAIGHT_ON_DEG: f64 = 2.0;
+/// A line broken round a label lettered in line with it carries on across a break at most this
+/// wide (feet, on the plan) ...
+const LABEL_BREAK_MAX_FT: f64 = 4.0;
+/// ... no wider than the label and this many of its heights each side of it ...
+const BREAK_MARGIN_H: f64 = 1.5;
+/// ... a label of at most this many characters and two words (a service's letters, a size).
+const BREAK_LABEL_MAX_CHARS: usize = 8;
+/// Most labels a plan's line breaks are looked for at.
+const MAX_BREAK_LABELS: usize = 50_000;
 /// A size printed alone names the line it is lettered on (or its leader points at) this near
 /// (feet, on the plan).
 const SIZE_LABEL_REACH_FT: f64 = 1.0;
@@ -1770,6 +2042,10 @@ fn read_pipes_from_tags(
     };
     drop(marks);
 
+    // The short labels lettered in line with the plan's lines: a line broken round its own
+    // letters is one line (Q6744).
+    let breaks = label_breaks(notes, &by_handle);
+
     // Step 2: collect line chains, excluding layers that are known to carry non-pipe geometry
     // (architecture walls, fills, title-block borders, masks) on content-mode PDF imports, and the
     // leaders.
@@ -1832,7 +2108,9 @@ fn read_pipes_from_tags(
     // Read off all its linework (its tags off its dark pen): the screened walls' faces stay out.
     let mut all_lines = false;
     let twin_read = twin_chains(&twin_lines, upf)
-        .filter(|(c, _)| twin_by_labels(c, &join_dashes(chains(&dark), &dash_pen, upf).0, &tag_points, 2.0 * upf, SIZE_LABEL_REACH_FT * upf))
+        .filter(|(c, _)| {
+            twin_by_labels(c, &join_dashes(chains(&dark), &dash_pen, upf, &breaks, false).0, &tag_points, 2.0 * upf, SIZE_LABEL_REACH_FT * upf)
+        })
         .map(|(c, w)| {
             let n = c.len();
             (c, w, vec![false; n])
@@ -1842,7 +2120,7 @@ fn read_pipes_from_tags(
         // have its lines near them (a pipe printed dark over the screened architecture); else
         // every line, as a plan printed all in one pen has to be read.
         let pen: Vec<&Arc<Entity>> = linework.iter().copied().filter(|e| !screened(&e.common.color)).collect();
-        let (pen_chains, pen_dashed) = join_dashes(chains(&pen), &dash_pen, upf);
+        let (pen_chains, pen_dashed) = join_dashes(chains(&pen), &dash_pen, upf, &breaks, false);
         let reach = 2.0 * upf;
         // (Its labels: tags and sizes printed alone.)
         let labels = pipe_tags.len() + size_tags.len();
@@ -1861,7 +2139,7 @@ fn read_pipes_from_tags(
             all_lines = true;
             // (A screened background's pieces stay as drawn: a wall's run on past a door is no dash.)
             let dark_pen = |h: &Handle| by_handle.get(h).filter(|e| !screened(&e.common.color)).and_then(|_| dash_pen(h));
-            join_dashes(chains(&linework), &dark_pen, upf)
+            join_dashes(chains(&linework), &dark_pen, upf, &breaks, false)
         };
         // A run drawn in a pattern (a tube's zigzag) is its middle line.
         let c: Vec<(Vec<Vec2>, Vec<Handle>)> = c.into_iter().map(|(pts, hs)| (homerun::centreline(&pts, upf).unwrap_or(pts), hs)).collect();
@@ -3717,6 +3995,11 @@ pub(crate) fn equipment_plan(
             EquipmentPlan { a: mid - along, b: mid + along, depth: dp, face: Some(f), correction }
         }
         None => {
+            // A drawn manifold bar: turned with its bar, its drawn length.
+            if let Some((len, depth, deg)) = super::manifolds::drawn_axis(e, upf) {
+                let (c, d) = ((lo + hi) * 0.5, Vec2::from_angle(deg.to_radians()));
+                return EquipmentPlan { a: c - d * (len / 2.0), b: c + d * (len / 2.0), depth, face: None, correction: None };
+            }
             let cy = (lo.y + hi.y) / 2.0;
             EquipmentPlan { a: Vec2::new(lo.x, cy), b: Vec2::new(hi.x, cy), depth: hi.y - lo.y, face: None, correction: None }
         }
@@ -5306,6 +5589,51 @@ mod tests {
         assert!(draft_system("E-COND").is_some_and(|s| s.kind == MepKind::Conduit));
         assert!(draft_system("E-CABL-TRAY").is_some_and(|s| s.kind == MepKind::Tray && s.size_in == [12.0, 4.0]));
         assert!(draft_system("A-WALL").is_none());
+    }
+
+    #[test]
+    fn a_layer_names_its_pipe_service_by_the_layer_standard() {
+        // Q6744: discipline, an optional status letter, the service (its last part first).
+        let name = |l: &str| draft_system(l).map(|s| s.name);
+        assert_eq!(name("P-DOMW-CW").as_deref(), Some("CW"));
+        assert_eq!(name("p-n-cw").as_deref(), Some("CW"));
+        assert_eq!(name("P-N-VENT").as_deref(), Some("V"));
+        assert_eq!(name("P-HWR").as_deref(), Some("HWR"));
+        assert_eq!(name("P-E-SANR").as_deref(), Some("SAN"));
+        assert_eq!(name("p_n_fv").as_deref(), Some("FV"));
+        // A service the job's own legend names: its parts, never the layer string.
+        assert_eq!(name("P-N-DOMW-XYZ").as_deref(), Some("DOMW-XYZ"));
+        assert_eq!(name("P-PIPE").as_deref(), Some("PIPE"));
+        // A status letter alone is the service (`P-N` is no status with nothing after it).
+        assert_eq!(name("P-V").as_deref(), Some("V"));
+        // Annotation layers carry no run, of any trade.
+        for l in ["P-TEXT", "p-a-text", "P-ANNO-NOTE", "P-N-DIMS", "E-ANNO-COND", "M-DUCT-TEXT"] {
+            assert!(draft_system(l).is_none(), "{l}");
+        }
+        // Ducts and conduits keep their layer names.
+        assert_eq!(name("M-DUCT-SUPP").as_deref(), Some("M-DUCT-SUPP"));
+        // The service's own default height: sanitary below the floor.
+        assert!(draft_system("P-N-SAN").is_some_and(|s| s.bottom_ft < 1.0 && s.size_in[0] >= 3.0));
+    }
+
+    #[test]
+    fn a_label_in_a_break_joins_the_line_and_one_beside_it_does_not() {
+        let line = |a: (f64, f64), b: (f64, f64)| (vec![Vec2::new(a.0, a.1), Vec2::new(b.0, b.1)], vec![Handle(1)]);
+        let pen = |_: &Handle| Some(String::new());
+        let chains = vec![line((0.0, 0.0), (100.0, 0.0)), line((114.0, 0.0), (200.0, 0.0))];
+        // `CW` 6 high lettered in the 14-unit break, on the line.
+        let inside = [([Vec2::new(102.0, 0.0), Vec2::new(110.4, 0.0)], 6.0)];
+        assert_eq!(join_dashes(chains.clone(), &pen, 12.0, &inside, false).0.len(), 1);
+        // The same label well off the line (a tag beside it), or none: two lines.
+        let beside = [([Vec2::new(102.0, 12.0), Vec2::new(110.4, 12.0)], 6.0)];
+        assert_eq!(join_dashes(chains.clone(), &pen, 12.0, &beside, false).0.len(), 2);
+        assert_eq!(join_dashes(chains.clone(), &pen, 12.0, &[], false).0.len(), 2);
+        // A break far wider than its label is no label's break.
+        let far = vec![line((0.0, 0.0), (100.0, 0.0)), line((140.0, 0.0), (200.0, 0.0))];
+        assert_eq!(join_dashes(far, &pen, 12.0, &inside, false).0.len(), 2);
+        // One service's long pieces in line across a short gap are one line.
+        assert_eq!(join_dashes(vec![line((0.0, 0.0), (60.0, 0.0)), line((66.0, 0.0), (130.0, 0.0))], &pen, 12.0, &[], true).0.len(), 1);
+        assert_eq!(straight_on(vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(14.0, 0.0), Vec2::new(14.0, 9.0)]).len(), 3);
     }
 
     #[test]

@@ -121,7 +121,8 @@ fn links_resolve_by_rules_and_by_hand() {
     s.execute("fourd.link", &json!({"task": "p10", "handles": pipes})).unwrap();
     assert_eq!(s.execute("fourd.list", &json!({})).unwrap()["tasks"][2]["elements"], 1);
     // A new rule for a task.
-    let r = s.execute("fourd.link", &json!({"task": "Cold water", "filter": {"system": "P-*"}, "clear": true})).unwrap();
+    // (The pipe drawn on P-DOMW-CW is the cold water system CW: its service by the layer standard.)
+    let r = s.execute("fourd.link", &json!({"task": "Cold water", "filter": {"system": "CW"}, "clear": true})).unwrap();
     assert_eq!(r["elements"], 1);
     // Re-importing keeps hand picks of tasks with the same id.
     s.execute("fourd.import", &json!({"rows": rows()})).unwrap();
@@ -209,11 +210,8 @@ fn schedules_import_from_csv() {
     assert_eq!((r["tasks"].as_u64(), r["empty"].as_array().map(Vec::len)), (Some(2), Some(0)), "{r}");
     // A semicolon-separated file, the filter in one column.
     let csv = dir.join("Sample Schedule EU.csv");
-    std::fs::write(
-        &csv,
-        "Task;Start;Finish;Filter\nCold water;11.3.2026;12.3.2026;name=P-DOMW*, class=Pipe*\nPlan;11.3.2026;12.3.2026;name=P-DOMW*\n",
-    )
-    .unwrap();
+    std::fs::write(&csv, "Task;Start;Finish;Filter\nCold water;11.3.2026;12.3.2026;name=CW, class=Pipe*\nPlan;11.3.2026;12.3.2026;name=P-DOMW*\n")
+        .unwrap();
     let r = s.execute("fourd.import", &json!({"path": csv.display().to_string()})).unwrap();
     assert_eq!(r["span"], json!(["2026-03-11", "2026-03-12"]), "{r}");
     assert_eq!(r["linked"], 3, "the pipe by its system, the plan's line and tag by their layer: {r}");

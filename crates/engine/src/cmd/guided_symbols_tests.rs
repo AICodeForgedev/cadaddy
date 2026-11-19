@@ -1039,3 +1039,311 @@ fn a_library_drawing_with_a_scheduled_luminaire_mark_by_it_is_that_luminaire() {
     assert!(found.added.iter().any(|dv| dv.sheet == "T-101" && dv.kind == "data_outlet"), "{:#?}", found.added);
     assert!(found.added.iter().filter(|dv| dv.kind == "data_outlet").all(|dv| dv.derived.starts_with("derived: ")));
 }
+
+// ─── fix-lv-keyed-marks-beside-drawing: keyed lines, a key printed beside a drawing ──────────
+
+/// A camera as a low-voltage legend draws it (made up for the test): a body (a narrow box) under
+/// a lens (a triangle pointing into it), drawn taller than its row's lettering.
+fn camera() -> Vec<Stroke> {
+    vec![
+        seg(-0.045, -0.15, 0.045, -0.15),
+        seg(0.045, -0.15, 0.045, 0.04),
+        seg(0.045, 0.04, -0.045, 0.04),
+        seg(-0.045, 0.04, -0.045, -0.15),
+        seg(-0.04, 0.15, 0.04, 0.15),
+        seg(0.04, 0.15, 0.0, 0.04),
+        seg(0.0, 0.04, -0.04, 0.15),
+    ]
+}
+
+impl Set {
+    /// A drawing's strokes (about its middle) turned `deg` degrees counter-clockwise, its middle
+    /// at `o` (a camera drawn the way it aims).
+    fn draw_turned(&mut self, strokes: &[Stroke], o: [f64; 2], deg: f64) {
+        let (s, c) = deg.to_radians().sin_cos();
+        let t = |x: f64, y: f64| [o[0] + x * c - y * s, o[1] + x * s + y * c];
+        for st in strokes {
+            if let Stroke::Seg([a, b, x, y]) = *st {
+                self.line(t(a, b), t(x, y));
+            }
+        }
+    }
+
+    /// A low-voltage legend sheet whose CAMERA row keys its marks: `C =` ceiling dome, `W =` wall
+    /// dome 8' to 10' AFF, `W/B=` exterior bullet 12' to 18' above grade (its words running on to
+    /// a second line, beside which an abbreviations list's words are printed), then CARD READER.
+    fn keyed_camera_legend(&mut self, x0: f64) {
+        self.text([x0 + 1.0, 20.0], "SYMBOL");
+        self.text([x0 + 1.6, 20.0], "DESCRIPTION - LOW VOLTAGE DEVICES");
+        let y = 19.7;
+        self.text([x0 + 1.6, y], "CAMERA");
+        // The body under the row's lettering and the lens over it: taller than the row.
+        self.draw(&camera(), [x0 + 1.2, y + 0.03], 0);
+        self.text([x0 + 1.32, y + 0.03], "C");
+        for (i, (key, words)) in [
+            ("C =", "CEILING MOUNTED DOME. ONE DROP RUN TO THE HEAD END."),
+            ("W =", "DOME CAMERA WALL MOUNTED 8' TO 10' AFF."),
+            ("W/B=", "EXTERIOR BULLET CAMERA MOUNTED AT 12' TO 18'"),
+            ("", "ABOVE GRADE."),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let ly = y - 0.15 * (i + 1) as f64;
+            if !key.is_empty() {
+                self.text([x0 + 1.8, ly], key);
+            }
+            self.text([x0 + 2.2, ly], words);
+        }
+        // An abbreviations list beside the legend, on the run-on line.
+        self.text([x0 + 9.0, y - 0.6], "AFF ABOVE FINISHED FLOOR");
+        self.text([x0 + 1.6, y - 0.9], "CARD READER");
+        self.draw(&card_reader(), [x0 + 1.2, y - 0.86], 0);
+    }
+}
+
+/// fix-lv-keyed-marks-beside-drawing: a low-voltage set's legend draws its CAMERA taller than the
+/// row (its body under the row's words, its lens over them) and keys its marks under the row
+/// (`C =`, `W =`, `W/B=`). Its plan draws each camera turned the way it aims (30°, 135°, 300°) with
+/// its key printed beside it, a camera's length off. Each is a camera of its keyed line: its key
+/// its mark, the line its source, the ceiling dome at the ceiling and the wall dome and the bullet
+/// at the middle of their ranges. A camera's drawing with no key by it turned off the sheet's
+/// axes, and a key with no drawing by it, are none; on an electrical plan the low-voltage
+/// legend's keys speak for nothing. Before: the legend's cell held neither the body nor the lens
+/// whole (no drawing to look for), the search turned a drawing by quarters only, and the key
+/// beside it was no cue.
+#[test]
+fn a_low_voltage_legends_keyed_lines_find_its_cameras_drawn_the_way_they_aim() {
+    let mut set = Set::new();
+    set.sheet("QL-1", "legend", true, |set, x0| set.keyed_camera_legend(x0));
+    let notes = cadaddy_mepfix::printset::title_trade_discipline("L", "LOW VOLTAGE LEGEND AND NOTES");
+    set.retag(&notes, &[]);
+    set.sheet("QL-2", "plan", true, |set, x0| {
+        set.room([x0 + 1.0, 2.0], [x0 + 30.0, 20.0]);
+        for (at, deg, key) in [([x0 + 5.0, 10.0], 30.0, "C"), ([x0 + 10.0, 12.0], 135.0, "W"), ([x0 + 15.0, 8.0], 300.0, "W/B")] {
+            set.draw_turned(&camera(), at, deg);
+            set.text([at[0] + 0.3, at[1] + 0.05], key);
+        }
+        // No key by it; a key by no drawing.
+        set.draw_turned(&camera(), [x0 + 20.0, 10.0], 30.0);
+        set.text([x0 + 25.0, 10.0], "C");
+    });
+    let lv = cadaddy_mepfix::printset::title_trade_discipline("L", "LOW VOLTAGE PLAN - LEVEL 1");
+    set.retag(&lv, &[]);
+    // An electrical plan: a camera's drawing with a `C` by it (a luminaire's mark there).
+    set.sheet("QE-101", "plan", true, |set, x0| {
+        set.room([x0 + 1.0, 2.0], [x0 + 30.0, 20.0]);
+        set.draw_turned(&camera(), [x0 + 5.0, 10.0], 30.0);
+        set.text([x0 + 5.3, 10.05], "C");
+    });
+    let found = set.search(&shipped(), None);
+    let mut got: Vec<(String, String, String)> = found.added.iter().map(|dv| (dv.sheet.clone(), dv.tag.clone(), dv.kind.clone())).collect();
+    got.sort();
+    let want: Vec<(String, String, String)> =
+        [("QL-2", "C"), ("QL-2", "W"), ("QL-2", "W/B")].iter().map(|(s, t)| (s.to_string(), t.to_string(), "camera".to_string())).collect();
+    assert_eq!(got, want, "{:#?}", found.added);
+    let of = |tag: &str| found.added.iter().find(|dv| dv.tag == tag).cloned().unwrap_or_default();
+    assert!(of("C").notes.contains(&("mounting".into(), "ceiling".into())) && of("C").aff_in.is_none(), "{:?}", of("C"));
+    assert!(of("W").aff_in == Some(108.0) && of("W").aff_note.contains("8' to 10'"), "{:?}", of("W"));
+    assert!(of("W/B").aff_in == Some(180.0) && of("W/B").aff_note.contains("12' to 18'"), "{:?}", of("W/B"));
+    let w_b = of("W/B").kind_source;
+    assert!(w_b.starts_with("QL-1 DESCRIPTION - LOW VOLTAGE DEVICES: W/B CAMERA: EXTERIOR BULLET") && w_b.ends_with("ABOVE GRADE."), "{w_b}");
+    assert!(found.added.iter().all(|dv| dv.symbol.as_ref().is_some_and(|s| s.cue == "its key printed by it")), "{:#?}", found.added);
+    assert_eq!(found.keyed, 3);
+}
+
+/// fix-lv-keyed-marks-beside-drawing: the electrical legend draws the camera the same as the
+/// low-voltage legend, which keys it; the electrical legend's row keys nothing itself. A camera
+/// drawn square to the sheet (found by its drawing alone, as either row's) takes the key printed
+/// by it all the same: its keyed line is its type.
+#[test]
+fn a_camera_found_by_its_drawing_takes_the_key_printed_by_it_from_its_kinds_keyed_row() {
+    let mut set = Set::new();
+    set.sheet("QE-001", "legend", true, |set, x0| set.legend(x0, &[("CAMERA", camera())]));
+    set.sheet("QL-1", "legend", true, |set, x0| set.keyed_camera_legend(x0));
+    let notes = cadaddy_mepfix::printset::title_trade_discipline("L", "LOW VOLTAGE LEGEND AND NOTES");
+    set.retag(&notes, &[]);
+    set.sheet("QL-2", "plan", true, |set, x0| {
+        set.room([x0 + 1.0, 2.0], [x0 + 30.0, 20.0]);
+        set.draw(&camera(), [x0 + 5.0, 10.0], 1);
+        set.text([x0 + 5.3, 10.05], "W");
+    });
+    let lv = cadaddy_mepfix::printset::title_trade_discipline("L", "LOW VOLTAGE PLAN - LEVEL 1");
+    set.retag(&lv, &[]);
+    let found = set.search(&shipped(), None);
+    let got: Vec<(String, String, Option<f64>)> = found.added.iter().map(|dv| (dv.tag.clone(), dv.kind.clone(), dv.aff_in)).collect();
+    assert_eq!(got, [("W".to_string(), "camera".to_string(), Some(108.0))], "{:#?}", found.added);
+}
+
+/// A box on a stem (made up for the test): the drawing a legend uses for several devices, told
+/// apart by the letters in its box. Its middle is the drawing's; the box's middle is 0.025 up.
+fn box_on_stem() -> Vec<Stroke> {
+    vec![
+        seg(-0.045, -0.02, 0.045, -0.02),
+        seg(0.045, -0.02, 0.045, 0.07),
+        seg(0.045, 0.07, -0.045, 0.07),
+        seg(-0.045, 0.07, -0.045, -0.02),
+        seg(0.0, -0.02, 0.0, -0.07),
+    ]
+}
+
+impl Set {
+    /// A drawing as a PDF import's symbol block at `o` (its strokes the block's lines), the letters
+    /// in its box at `letters_at` (off `o`) kept as the block's attribute, as an import keeps them.
+    fn symbol_block(&mut self, name: &str, strokes: &[Stroke], o: [f64; 2], letters: &str, letters_at: [f64; 2]) {
+        use cadaddy_doc::{Attrib, AttribModes, AttribProps, Block, Common, Entity, EntityKind, HAlign, Insert, Line, Space, Text, VAlign};
+        use cadaddy_geom::Vec3;
+        let d = self.s.doc_mut().unwrap();
+        let mut b = Block::new(name);
+        for st in strokes {
+            if let Stroke::Seg([x0, y0, x1, y1]) = *st {
+                let kind = EntityKind::Line(Line { a: Vec3::new(x0, y0, 0.0), b: Vec3::new(x1, y1, 0.0) });
+                b.entities.push(Entity { handle: d.new_handle(), common: Common::default(), kind });
+            }
+        }
+        d.blocks.insert(name.into(), std::sync::Arc::new(b));
+        let n = letters.len() as f64;
+        let text = Text {
+            insert: Vec3::new(o[0] + letters_at[0] - 0.3 * TEXT_H * n, o[1] + letters_at[1] - 0.5 * TEXT_H, 0.0),
+            align_pt: None,
+            height: TEXT_H,
+            value: letters.into(),
+            rotation: 0.0,
+            width_factor: 1.0,
+            oblique: 0.0,
+            style: "Standard".into(),
+            halign: HAlign::default(),
+            valign: VAlign::default(),
+        };
+        let attrib = Attrib {
+            tag: "TAG".into(),
+            text,
+            invisible: false,
+            constant: false,
+            prompt: String::new(),
+            props: AttribProps::default(),
+            multiline: None,
+            modes: AttribModes::default(),
+        };
+        let ins = Insert {
+            block: name.into(),
+            insert: Vec3::new(o[0], o[1], 0.0),
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            rotation: 0.0,
+            attribs: vec![attrib],
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            clip: None,
+        };
+        d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).unwrap();
+    }
+}
+
+/// fix-lv-keyed-marks-beside-drawing: a legend draws a card reader and a pull station the same (a
+/// box on a stem) and prints `CR` in one's box and `P` in the other's. On the plan each copy is
+/// the row whose letters are in its box, never the other's; the letters may be the symbol block's
+/// attribute, as a PDF import keeps them. Before: the letters were no part of the row's drawing,
+/// and every copy went to one row.
+#[test]
+fn legend_rows_drawn_alike_are_told_apart_by_the_letters_in_their_drawing() {
+    let mut set = Set::new();
+    set.sheet("QE-001", "legend", true, |set, x0| {
+        set.text([x0 + 1.0, 20.0], "SYMBOL");
+        set.text([x0 + 1.6, 20.0], "DESCRIPTION");
+        for (i, (words, letters)) in [("CARD READER", "CR"), ("FIRE ALARM PULL STATION", "P")].iter().enumerate() {
+            let y = 19.7 - 0.3 * i as f64;
+            set.text([x0 + 1.6, y], words);
+            set.draw(&box_on_stem(), [x0 + 1.2, y + 0.04], 0);
+            // The letters in the box (their middle at the box's).
+            let n = letters.len() as f64;
+            set.text([x0 + 1.2 - 0.3 * TEXT_H * n, y + 0.065 - 0.5 * TEXT_H], letters);
+        }
+    });
+    set.sheet("QE-101", "plan", true, |set, x0| {
+        let (lo, _) = set.room([x0 + 1.0, 2.0], [x0 + 30.0, 20.0]);
+        for (i, letters) in ["CR", "P", "CR", "P"].iter().enumerate() {
+            let o = [x0 + 5.0 + 4.0 * i as f64, lo[1] + 0.07];
+            set.draw(&box_on_stem(), o, 0);
+            let n = letters.len() as f64;
+            set.text([o[0] - 0.3 * TEXT_H * n, o[1] + 0.025 - 0.5 * TEXT_H], letters);
+        }
+        // A symbol block with its letters as its attribute.
+        set.symbol_block("PDF-SYM-9", &box_on_stem(), [x0 + 21.0, lo[1] + 0.07], "P", [0.0, 0.025]);
+    });
+    let found = set.search(&shipped(), None);
+    let mut got: Vec<(i64, String)> = found.added.iter().map(|dv| ((dv.at[0] * 10.0).round() as i64, dv.kind.clone())).collect();
+    got.sort();
+    let x0 = SHEET_W + 4.0;
+    let want: Vec<(i64, String)> =
+        [("low_voltage_device", 0), ("pull_station", 1), ("low_voltage_device", 2), ("pull_station", 3), ("pull_station", 4)]
+            .iter()
+            .map(|(k, i)| (((x0 + 5.0 + 4.0 * f64::from(*i)) * 10.0).round() as i64, k.to_string()))
+            .collect();
+    assert_eq!(got, want, "{:#?}", found.added);
+}
+
+/// fix-lv-keyed-marks-beside-drawing: a legend's access point (a ring with four stubs round a
+/// triangle) carries a speck its fill left at one corner of the triangle; the plan's copies have
+/// theirs at another corner, or none. Each copy is found all the same. Before: the speck was a
+/// piece of the drawing, and the copies without it in that place were none.
+#[test]
+fn a_fill_speck_in_a_legend_drawing_is_no_part_of_it() {
+    let ap = |speck: Option<[f64; 4]>| -> Vec<Stroke> {
+        let mut v = vec![
+            Stroke::Round([0.0, 0.0, 0.07]),
+            seg(0.0, 0.07, 0.0, 0.127),
+            seg(0.0, -0.07, 0.0, -0.127),
+            seg(0.07, 0.0, 0.127, 0.0),
+            seg(-0.07, 0.0, -0.127, 0.0),
+            seg(-0.047, 0.027, 0.047, 0.027),
+            seg(0.047, 0.027, 0.0, -0.054),
+            seg(0.0, -0.054, -0.047, 0.027),
+        ];
+        v.extend(speck.map(Stroke::Seg));
+        v
+    };
+    let mut set = Set::new();
+    set.sheet("QE-001", "legend", true, |set, x0| set.legend(x0, &[("WIRELESS ACCESS POINT", ap(Some([-0.042, 0.017, -0.032, 0.027])))]));
+    set.sheet("QE-101", "plan", true, |set, x0| {
+        set.room([x0 + 1.0, 2.0], [x0 + 30.0, 20.0]);
+        set.draw(&ap(Some([0.032, 0.027, 0.042, 0.017])), [x0 + 6.0, 10.0], 0);
+        set.draw(&ap(None), [x0 + 12.0, 10.0], 0);
+    });
+    let found = set.search(&shipped(), None);
+    let got: Vec<&str> = found.added.iter().map(|dv| dv.kind.as_str()).collect();
+    assert_eq!(got, ["wireless_access_point", "wireless_access_point"], "{:#?}", found.added);
+}
+
+/// fix-lv-keyed-marks-beside-drawing: a set of seven electrical plans whose low-voltage legend is
+/// on a sheet of the landscape series (its own header names the low-voltage devices). The plans
+/// the job holds never use up the legend pages read for a legend: its access points are found on
+/// the low-voltage plan. Before: the first six plans filled the count and the legend sheet was
+/// never read.
+#[test]
+fn many_plan_sheets_never_crowd_out_a_low_voltage_legend_page() {
+    let mut set = Set::new();
+    for i in 1..=7 {
+        set.sheet(&format!("QE-10{i}"), "plan", true, |set, x0| {
+            set.room([x0 + 1.0, 2.0], [x0 + 30.0, 20.0]);
+        });
+    }
+    set.sheet("QL-1", "legend", true, |set, x0| {
+        set.text([x0 + 1.0, 20.0], "SYMBOL");
+        set.text([x0 + 1.6, 20.0], "DESCRIPTION - LOW VOLTAGE DEVICES");
+        set.text([x0 + 1.6, 19.7], "WIRELESS ACCESS POINT");
+        set.draw(&access_point(), [x0 + 1.2, 19.74], 0);
+    });
+    set.retag(&cadaddy_mepfix::printset::title_trade_discipline("L", "1ST FLOOR"), &[]);
+    set.sheet("QL-2", "plan", true, |set, x0| {
+        set.room([x0 + 1.0, 2.0], [x0 + 30.0, 20.0]);
+        set.draw(&access_point(), [x0 + 6.0, 10.0], 0);
+        set.draw(&access_point(), [x0 + 12.0, 14.0], 0);
+    });
+    set.retag(&cadaddy_mepfix::printset::title_trade_discipline("L", "LOW VOLTAGE PLAN - LEVEL 1"), &[]);
+    let found = set.search(&shipped(), None);
+    let got: Vec<(&str, &str)> = found.added.iter().map(|dv| (dv.sheet.as_str(), dv.kind.as_str())).collect();
+    assert_eq!(got, [("QL-2", "wireless_access_point"), ("QL-2", "wireless_access_point")], "{:#?}", found.added);
+    assert!(found.added.iter().all(|dv| dv.kind_source.starts_with("QL-1 legend: ")), "{:#?}", found.added);
+}

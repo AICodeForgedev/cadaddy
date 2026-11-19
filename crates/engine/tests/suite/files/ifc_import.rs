@@ -258,7 +258,8 @@ fn mep_runs_clash_with_an_architecture_model_that_reloads_when_its_file_changes(
     let all = reference_clashes(&mut s, json!({"ignore_classes": []}));
     let pairs: BTreeSet<(String, String)> =
         all.iter().map(|x| (x["systems"][0].as_str().unwrap().to_string(), x["reference"]["class"].as_str().unwrap().to_string())).collect();
-    for p in [("M-DUCT-SUPP", "Space"), ("P-DOMW-CW", "Space"), ("M-DUCT-SUPP", "WallStandardCase")] {
+    // (The pipe drawn on P-DOMW-CW is the cold water system CW: its service by the layer standard.)
+    for p in [("M-DUCT-SUPP", "Space"), ("CW", "Space"), ("M-DUCT-SUPP", "WallStandardCase")] {
         assert!(pairs.contains(&(p.0.to_string(), p.1.to_string())), "{p:?} in {pairs:?}");
     }
     assert!(!pairs.iter().any(|(sys, _)| sys == "E-COND"), "the conduit is above the room: {pairs:?}");

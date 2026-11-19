@@ -9105,6 +9105,13 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                         false,
                     );
                 }
+                // A water manifold (and its valve) the floor plan and an enlarged plan both draw is
+                // one, the enlarged plan's kept as its pipe is (fix-manifolds-not-from-plan-symbols).
+                let manifolds_twice =
+                    super::manifolds::drop_drawn_twice(&mut sp.mep.equipment, upf_runs, &|sheet| u8::from(!enlarged.contains(&sheet_key(sheet))));
+                if manifolds_twice > 0 {
+                    progress_line(&format!("  water manifolds and their valves drawn on two sheets, one kept: {manifolds_twice} dropped"));
+                }
                 // A level whose plans draw its drainage but no water: the plumbers piped it all
                 // the same. Over the area where its rooms stack on the floor it is piped like
                 // (rules data: the one below, else above), that floor's drawn mains are copied,
@@ -9795,13 +9802,14 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             .take(80)
             .collect();
         progress_line(&format!(
-            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived; {} typed by a luminaire schedule's mark printed by them) by kind {kinds:?}; copies of devices read already {}; overall plan copies an enlarged plan shows {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
+            "  symbol table on every plan: {} entries ({} changes now); {} plans searched{}; devices found by their drawings: {} ({derived} from the shared library alone, derived; {} typed by a luminaire schedule's mark printed by them; {} typed by their legend's key printed by them) by kind {kinds:?}; copies of devices read already {}; overall plan copies an enlarged plan shows {}; plain outlines with no second cue left out {}; known non-devices {}; another trade's drawings on low-voltage plans {}; questions {} in {:.1} s",
             found.entries,
             found.calibrated,
             found.sheets,
             if found.timed_out { " (time or sheet limit reached: the rest not searched)" } else { "" },
             found.added.len(),
             found.by_schedule_mark,
+            found.keyed,
             found.read_already,
             found.enlarged_authority,
             found.uncued,
@@ -9840,6 +9848,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             "devices": found.added.len(),
             "derived": derived,
             "by_kind": kinds,
+            "keyed": found.keyed,
             "read_already": found.read_already,
             "enlarged_plan_copies": found.enlarged_authority,
             "no_second_cue": found.uncued,
@@ -15388,6 +15397,8 @@ struct PlanSymbols {
     calibrated: usize,
     entries: usize,
     timed_out: bool,
+    /// Copies typed by their legend's key printed by them (fix-lv-keyed-marks-beside-drawing).
+    keyed: usize,
 }
 
 /// A device read already on a sheet, as [`plan_symbols`] matches its copies to it: where it is,
@@ -15419,7 +15430,12 @@ fn read_mark_for<'a>(marks: &'a mut [ReadMark], e: &super::symtable::Entry, at: 
     let reach = super::symtable::TAG_REACH * size;
     marks
         .iter_mut()
-        .filter(|m| !m.taken && (m.kind == e.kind || e.letters.iter().any(|l| l.trim().eq_ignore_ascii_case(&m.tag))))
+        .filter(|m| {
+            !m.taken
+                && (m.kind == e.kind
+                    || e.letters.iter().any(|l| l.trim().eq_ignore_ascii_case(&m.tag))
+                    || e.keys.iter().any(|k| k.mark.eq_ignore_ascii_case(&m.tag)))
+        })
         .map(|m| ((m.at[0] - at[0]).hypot(m.at[1] - at[1]), m))
         .filter(|(d, _)| d.is_finite() && *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -16029,6 +16045,7 @@ fn plan_symbols(
     // The table: the library, the legends' rows, the answers.
     let (templates, _) = legend_templates(pages);
     let wrapped = wrapped_note_lines(pages);
+    let keyed = legend_keyed_lines(pages);
     let legend: Vec<super::symtable::LegendDrawing> = {
         let d = s.doc()?;
         templates
@@ -16045,6 +16062,7 @@ fn plan_symbols(
                 upi: sheet_paper_unit(d, job, &tp.sheet),
                 sheet_w: sheet_width(job, &tp.sheet),
                 low_voltage: tp.low_voltage,
+                keys: row_keys(&keyed, &tp.sheet, &tp.row),
             })
             .collect()
     };
@@ -16177,7 +16195,17 @@ fn plan_symbols(
             lettering_h: heights.get(heights.len() / 2).copied(),
             width: sh.rect[2] - sh.rect[0],
         };
-        let scene = super::symtable::SheetScene { pieces, rings, texts, area, exclude, units, sheet_numbers: sheet_numbers.clone() };
+        let scene = super::symtable::SheetScene {
+            pieces,
+            rings,
+            texts,
+            area,
+            exclude,
+            units,
+            sheet_numbers: sheet_numbers.clone(),
+            low_voltage_plan,
+            tags: symbol_lettering(sub.model.iter().map(|e| &**e)),
+        };
         let found = super::symtable::search(&table, &scene);
         out.uncued += found.uncued;
         let counts = out.report.by_sheet.entry(number.clone()).or_default();
@@ -16280,6 +16308,17 @@ fn plan_symbols(
             let derived = (e.status() == "derived" && typed.is_none()).then(|| {
                 format!("derived: the shared symbol library's {} drawing found on {number} ({}); no document of this set lists it", e.name, hit.cue)
             });
+            // The key of its legend printed by it (`C`, `W/B`): its keyed line's type.
+            // (A keyed row of its kind's, when its own row keys none.)
+            let key = hit.key.as_ref().and_then(|m| {
+                e.keys
+                    .iter()
+                    .chain(table.entries.iter().filter(|o| o.kind.eq_ignore_ascii_case(&e.kind)).flat_map(|o| o.keys.iter()))
+                    .find(|k| k.mark == *m)
+            });
+            if let Some(k) = key {
+                drawn_as = format!("{drawn_as}, its type by the key {} printed by it", k.mark);
+            }
             // What it is: the printed mark's type, else the table entry's kind.
             let (tag, kind, kind_source, ifc, status, shown_as, cue) = match &typed {
                 Some((mark, m)) => {
@@ -16294,7 +16333,18 @@ fn plan_symbols(
                         "a fixture schedule's mark by it",
                     )
                 }
-                None => (e.kind.to_ascii_uppercase(), e.kind.clone(), e.source.clone(), e.ifc.clone(), e.status(), e.shown_as.clone(), hit.cue),
+                None => match key {
+                    Some(k) => (
+                        k.mark.clone(),
+                        e.kind.clone(),
+                        format!("{} {}: {} {}", k.sheet, k.table, k.mark, k.line).trim().to_string(),
+                        e.ifc.clone(),
+                        "documented",
+                        e.shown_as.clone(),
+                        hit.cue,
+                    ),
+                    None => (e.kind.to_ascii_uppercase(), e.kind.clone(), e.source.clone(), e.ifc.clone(), e.status(), e.shown_as.clone(), hit.cue),
+                },
             };
             let handle = hit.handles.first().map(|h| cadaddy_doc::Handle(*h).hex()).unwrap_or_default();
             // Its first stroke is the object; the others are strokes of that one symbol.
@@ -16329,6 +16379,12 @@ fn plan_symbols(
                 }),
                 ..super::readers::ReadDevice::default()
             });
+            // Its keyed line's mounting (`CEILING MOUNTED DOME`, `WALL MOUNTED 8' TO 10' AFF`).
+            if let (Some(k), Some(dv)) = (key, out.added.last_mut()) {
+                let row = cadaddy_mepfix::device_types::LegendRow { table: k.table.clone(), description: k.line.clone() };
+                legend_mounting(dv, &k.sheet, &row);
+                out.keyed += 1;
+            }
             if let Some(c) = out.report.by_sheet.get_mut(&number) {
                 c[1] += 1;
             }
@@ -23592,9 +23648,12 @@ fn legend_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadad
     // speak for (`DESCRIPTION - LOW VOLTAGE DEVICES` on an `L` sheet: a set numbering its
     // low-voltage sheets so, whose title block was read as a view's title): its legend too.
     let site = cadaddy_mepfix::wordrules::words("sheets.site_disciplines");
+    // The pages these add, capped on their own: the job's own plan sheets above (which seldom
+    // hold a legend) never use up the reading of a legend page (fix-lv-keyed-marks-beside-drawing).
+    let mut added = 0usize;
     for r in job_sheet_refs(job).iter().filter(|r| site.contains(&r.discipline.trim().to_ascii_uppercase().as_str())) {
         let n = r.number.split('/').next().unwrap_or("").to_string();
-        if pages.len() >= MAX_LEGEND_SHEETS || seen.contains(&n) {
+        if added >= MAX_LEGEND_SHEETS || seen.contains(&n) {
             continue;
         }
         let page = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
@@ -23605,6 +23664,7 @@ fn legend_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadad
         });
         if speaks && seen.insert(n.clone()) {
             pages.push((n, page));
+            added += 1;
         }
     }
     // The same, read again whole from its file (the job's drawing keeps a plan sheet's plan view
@@ -23634,7 +23694,7 @@ fn legend_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadad
             let number = text("number");
             let base = number.split('/').next().unwrap_or("").trim().to_string();
             let d = text("discipline").to_ascii_uppercase();
-            if pages.len() >= MAX_LEGEND_SHEETS
+            if added >= MAX_LEGEND_SHEETS
                 || !site.contains(&d.as_str())
                 || !speaking.contains(&letters(&base))
                 || seen.contains(&base)
@@ -23650,6 +23710,7 @@ fn legend_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, cadad
             });
             if speaks && seen.insert(base.clone()) {
                 pages.push((base, page));
+                added += 1;
             }
         }
     }
@@ -33538,12 +33599,65 @@ impl LegendTable<'_> {
             })
             .take(MAX_LEGEND_SYMBOLS)
             .collect();
+        // Each row's band, and the objects drawn inside it.
+        let bands: Vec<(f64, f64, f64)> = self
+            .rows
+            .iter()
+            .map(|row| {
+                let th = row.height.max(1e-6);
+                (row.at.y - 1.0 * th, row.at.y + 1.8 * th, th)
+            })
+            .collect();
+        let mut cells: Vec<Vec<usize>> = bands
+            .iter()
+            .map(|(y0, y1, _)| drawn.iter().enumerate().filter(|(_, (b, _))| b.min.y >= *y0 && b.max.y <= *y1).map(|(i, _)| i).collect())
+            .collect();
+        // A symbol drawn taller than its row's band (a camera's body under its row's words and its
+        // lens over them, fix-lv-keyed-marks-beside-drawing): a small object of the column with its
+        // middle in a row's band, or touching an object of a row's cell, is a part of that row's
+        // symbol (of the row nearest its middle).
+        let mut placed: BTreeSet<usize> = cells.iter().flatten().copied().collect();
+        for _ in 0..LEGEND_CELL_GROW_PASSES {
+            let mut grew = false;
+            for (i, (b, _)) in drawn.iter().enumerate() {
+                if placed.contains(&i) {
+                    continue;
+                }
+                let mid = (b.min.y + b.max.y) / 2.0;
+                let touches = |cell: &[usize], th: f64| {
+                    let tol = 0.05 * th;
+                    cell.iter()
+                        .filter_map(|j| drawn.get(*j))
+                        .any(|(o, _)| b.min.x <= o.max.x + tol && o.min.x <= b.max.x + tol && b.min.y <= o.max.y + tol && o.min.y <= b.max.y + tol)
+                };
+                let row = bands
+                    .iter()
+                    .zip(&cells)
+                    .enumerate()
+                    .filter(|(_, ((y0, y1, th), cell))| {
+                        let small = (b.max.x - b.min.x).max(b.max.y - b.min.y) <= LEGEND_SYMBOL_H * th;
+                        small && ((mid >= *y0 && mid <= *y1) || touches(cell, *th))
+                    })
+                    .min_by(|a, c| {
+                        let d = |((y0, y1, _), _): &(&(f64, f64, f64), &Vec<usize>)| ((y0 + y1) / 2.0 - mid).abs();
+                        d(&a.1).total_cmp(&d(&c.1))
+                    })
+                    .map(|(r, _)| r);
+                if let Some(cell) = row.and_then(|r| cells.get_mut(r)) {
+                    cell.push(i);
+                    placed.insert(i);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
         self.rows
             .iter()
-            .filter_map(|row| {
-                let th = row.height.max(1e-6);
-                let (y0, y1) = (row.at.y - 1.0 * th, row.at.y + 1.8 * th);
-                let cell: Vec<&cadaddy_doc::EntityKind> = drawn.iter().filter(|(b, _)| b.min.y >= y0 && b.max.y <= y1).map(|(_, k)| *k).collect();
+            .zip(cells)
+            .filter_map(|(row, cell)| {
+                let cell: Vec<&cadaddy_doc::EntityKind> = cell.iter().filter_map(|i| drawn.get(*i)).map(|(_, k)| *k).collect();
                 (cell.len() >= least.max(1)).then_some((*row, cell))
             })
             .collect()
@@ -33592,6 +33706,108 @@ fn legend_templates(pages: &[(String, cadaddy_doc::Drawing)]) -> (Vec<super::uni
     (out, leg_rule)
 }
 
+/// Each legend row's keyed lines (fix-lv-keyed-marks-beside-drawing), by its sheet and words
+/// (upper case): the lines under the row in its table's description column that key a mark
+/// (`C = CEILING MOUNTED DOME ...`, `W/B= EXTERIOR BULLET ...`, mepfix `keyed_line`), each
+/// written as the row's words, a colon and the line's words (the lines it runs on to included).
+fn legend_keyed_lines(pages: &[(String, cadaddy_doc::Drawing)]) -> BTreeMap<(String, String), Vec<super::symtable::Key>> {
+    let mut out: BTreeMap<(String, String), Vec<super::symtable::Key>> = BTreeMap::new();
+    for (number, sub) in pages {
+        let texts = cadaddy_mepfix::sheet_facts::texts(sub);
+        for tb in legend_tables(&texts) {
+            let h = tb.h();
+            let mut rows: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = tb.rows.clone();
+            rows.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
+            for (i, row) in rows.iter().enumerate() {
+                let next = rows.get(i + 1).map_or(tb.below, |r| r.at.y);
+                let th = row.height.max(1e-6);
+                // The lettering under the row, down to the next row, in its description column.
+                let mut under: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = texts
+                    .iter()
+                    .filter(|t| {
+                        t.at.y < row.at.y - 0.3 * th
+                            && t.at.y > next + 0.3 * th
+                            && t.at.x >= tb.desc_x - 0.5 * h
+                            && t.at.x <= tb.desc_x + KEYED_LINE_REACH_H * h
+                    })
+                    .take(MAX_KEYED_TEXTS)
+                    .collect();
+                under.sort_by(|a, b| b.at.y.total_cmp(&a.at.y).then(a.at.x.total_cmp(&b.at.x)));
+                let mut lines: Vec<Vec<&cadaddy_mepfix::sheet_facts::TextItem>> = Vec::new();
+                for t in under {
+                    match lines.last_mut() {
+                        Some(line) if line.first().is_some_and(|f| (f.at.y - t.at.y).abs() <= 0.5 * f.height.min(t.height).max(1e-9)) => line.push(t),
+                        _ => lines.push(vec![t]),
+                    }
+                }
+                let words = row.value.trim().trim_end_matches(':').trim();
+                let mut keys: Vec<super::symtable::Key> = Vec::new();
+                // The last key's line and where its words start (the lines it runs on to).
+                let mut open: Option<f64> = None;
+                for line in &lines {
+                    if let Some((mark, said, x)) = cadaddy_mepfix::device_types::keyed_line(line) {
+                        keys.push(super::symtable::Key {
+                            mark,
+                            line: format!("{words}: {said}"),
+                            table: tb.title.to_string(),
+                            sheet: number.clone(),
+                        });
+                        open = Some(x);
+                    } else if let (Some(x), Some(k)) = (open, keys.last_mut())
+                        && line.iter().map(|t| t.at.x).fold(f64::INFINITY, f64::min) >= x - TYPE_COLUMN_RUN_H * h
+                    {
+                        let more: Vec<&str> = run_on(line).into_iter().map(|t| t.value.trim()).filter(|v| !v.is_empty()).collect();
+                        k.line = format!("{} {}", k.line, more.join(" ")).chars().take(MAX_KEYED_LINE).collect();
+                    } else {
+                        open = None;
+                    }
+                }
+                if !keys.is_empty() {
+                    out.entry((number.clone(), words.to_ascii_uppercase())).or_default().extend(keys);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A line's texts left to right while they run on (each starts within [`RUN_ON_GAP_H`] heights of
+/// where the one before ends, a letter [`RUN_ON_LETTER_W`] of its height wide): the next table
+/// across the sheet (an abbreviations list beside the legend) is no part of the line.
+fn run_on<'a>(line: &[&'a cadaddy_mepfix::sheet_facts::TextItem]) -> Vec<&'a cadaddy_mepfix::sheet_facts::TextItem> {
+    let mut texts: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = line.to_vec();
+    texts.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+    let mut out: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = Vec::new();
+    for t in texts {
+        if let Some(last) = out.last() {
+            let end = last.at.x + RUN_ON_LETTER_W * last.height * last.value.chars().count() as f64;
+            if t.at.x - end > RUN_ON_GAP_H * last.height.max(t.height) {
+                break;
+            }
+        }
+        out.push(t);
+    }
+    out
+}
+
+/// A letter's width over its height, and the gap (text heights) that ends a line ([`run_on`]).
+const RUN_ON_LETTER_W: f64 = 0.75;
+const RUN_ON_GAP_H: f64 = 3.0;
+
+/// A keyed line's words start at most this many header heights right of the description column.
+const KEYED_LINE_REACH_H: f64 = 60.0;
+/// A line running on from a keyed line starts no more than this many header heights left of
+/// where the keyed line's words start.
+const TYPE_COLUMN_RUN_H: f64 = 1.0;
+/// Texts under one legend row looked at, and a keyed line's length, at most.
+const MAX_KEYED_TEXTS: usize = 400;
+const MAX_KEYED_LINE: usize = 400;
+
+/// The keyed lines of a legend row (`row` on `sheet`, [`legend_keyed_lines`]).
+fn row_keys(keyed: &BTreeMap<(String, String), Vec<super::symtable::Key>>, sheet: &str, row: &str) -> Vec<super::symtable::Key> {
+    keyed.get(&(sheet.to_string(), row.trim().to_ascii_uppercase())).cloned().unwrap_or_default()
+}
+
 /// One sheet's legend drawings into `out` ([`legend_templates`]): its lettering `texts` and its
 /// objects (`objects`, of `d`), and the leg rule's row into `leg_rule` when none is there yet.
 fn page_templates<'d, I: Iterator<Item = &'d cadaddy_doc::Entity>>(
@@ -33603,6 +33819,8 @@ fn page_templates<'d, I: Iterator<Item = &'d cadaddy_doc::Entity>>(
     leg_rule: &mut Option<(String, String)>,
 ) {
     let tables = legend_tables(texts);
+    // The letters in the symbols' boxes the import kept as their blocks' attributes.
+    let tags = if tables.is_empty() { Vec::new() } else { symbol_lettering(objects()) };
     for tb in &tables {
         if leg_rule.is_none()
             && let Some(row) = tb.rows.iter().find(|r| says_leg_rule(&r.value))
@@ -33634,15 +33852,112 @@ fn page_templates<'d, I: Iterator<Item = &'d cadaddy_doc::Entity>>(
         let low_voltage = tb.title.to_ascii_uppercase().contains("LOW VOLTAGE");
         for (row, pieces) in cells {
             let Some((kind, ifc)) = legend_kind(&row.value) else { continue };
-            if let Some(mut tp) = super::unitmarks::Template::new(&row.value, number, kind, ifc, &pieces, row.height)
-                && !out.contains(&tp)
-            {
+            let pieces = without_fill_specks(pieces);
+            if let Some(mut tp) = super::unitmarks::Template::new(&row.value, number, kind, ifc, &pieces, row.height) {
                 tp.low_voltage = low_voltage;
-                out.push(tp);
+                // The lettering printed inside its drawing (`CR` in a card reader's box, `P` in a
+                // pull station's, `H` in a heat sensor's hexagon): legends draw several devices the
+                // same and tell them apart by it, so a copy on a plan is the row's only with it
+                // (fix-lv-keyed-marks-beside-drawing).
+                tp.letters = letters_inside(texts.iter().chain(&tags), &pieces);
+                if !out.contains(&tp) {
+                    out.push(tp);
+                }
             }
         }
     }
 }
+
+/// A legend drawing's pieces without the specks a fill leaves (a filled triangle's edge read as a
+/// stroke a twentieth of the symbol long, at a corner that differs from copy to copy on the
+/// plans): straight pieces shorter than [`FILL_SPECK_SHARE`] of the drawing's size, when there
+/// are one or two of them and [`MIN_PIECES_LEFT`] or more pieces are left
+/// (fix-lv-keyed-marks-beside-drawing).
+fn without_fill_specks(pieces: Vec<super::unitmarks::Piece>) -> Vec<super::unitmarks::Piece> {
+    use super::unitmarks::Piece;
+    let b = pieces.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |a, p| {
+        let q = match *p {
+            Piece::Seg(a, b) => [a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)],
+            Piece::Round(c, r) => [c.x - r, c.y - r, c.x + r, c.y + r],
+        };
+        [a[0].min(q[0]), a[1].min(q[1]), a[2].max(q[2]), a[3].max(q[3])]
+    });
+    let size = (b[2] - b[0]).max(b[3] - b[1]);
+    if !(size.is_finite() && size > 0.0) {
+        return pieces;
+    }
+    let speck = |p: &Piece| matches!(*p, Piece::Seg(a, b) if a.dist(b) < FILL_SPECK_SHARE * size);
+    let specks = pieces.iter().filter(|p| speck(p)).count();
+    // Many short strokes are drawing (a letter drawn as strokes, a strobe's rays), not specks.
+    if specks == 0 || specks > MAX_FILL_SPECKS || pieces.len() - specks < MIN_PIECES_LEFT {
+        return pieces;
+    }
+    pieces.into_iter().filter(|p| !speck(p)).collect()
+}
+
+/// A straight piece of a legend drawing shorter than this share of its size is a fill's speck.
+const FILL_SPECK_SHARE: f64 = 0.08;
+/// Specks are left out only while this many pieces are left.
+const MIN_PIECES_LEFT: usize = 3;
+/// A drawing with more short strokes than this draws with them: none is a speck.
+const MAX_FILL_SPECKS: usize = 2;
+
+/// The short lettering printed inside a legend drawing's box (its `pieces`): each text of one to
+/// [`MAX_INSIDE_LETTERS`] letters or digits whose middle is inside the box, upper case, once each.
+fn letters_inside<'t>(texts: impl Iterator<Item = &'t cadaddy_mepfix::sheet_facts::TextItem>, pieces: &[super::unitmarks::Piece]) -> Vec<String> {
+    let b = pieces.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |a, p| {
+        let q = match *p {
+            super::unitmarks::Piece::Seg(a, b) => [a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)],
+            super::unitmarks::Piece::Round(c, r) => [c.x - r, c.y - r, c.x + r, c.y + r],
+        };
+        [a[0].min(q[0]), a[1].min(q[1]), a[2].max(q[2]), a[3].max(q[3])]
+    });
+    if !b.iter().all(|v| v.is_finite()) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for t in texts {
+        let v = t.value.trim().to_ascii_uppercase();
+        let n = v.chars().count();
+        if !(1..=MAX_INSIDE_LETTERS).contains(&n) || !v.chars().all(|c| c.is_ascii_alphanumeric()) || out.contains(&v) {
+            continue;
+        }
+        let m = super::symtable::text_middle(t);
+        if m.x >= b[0] && m.x <= b[2] && m.y >= b[1] && m.y <= b[3] && out.len() < 4 {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// The visible attribute lettering of the symbol blocks among `objects` (a PDF import keeps the
+/// letters in a symbol's box, `DH` in a door holder's, as its block's attribute), as texts.
+fn symbol_lettering<'d>(objects: impl Iterator<Item = &'d cadaddy_doc::Entity>) -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
+    let mut out = Vec::new();
+    for e in objects {
+        let cadaddy_doc::EntityKind::Insert(ins) = &e.kind else { continue };
+        for a in ins.attribs.iter().filter(|a| !a.invisible) {
+            let t = &a.text;
+            let value = t.value.trim();
+            let at = t.insert.xy();
+            if value.is_empty() || !at.is_finite() || !(t.height.is_finite() && t.height > 0.0) {
+                continue;
+            }
+            if out.len() >= MAX_SYMBOL_LETTERING {
+                return out;
+            }
+            let rotation = if t.rotation.is_finite() { t.rotation } else { 0.0 };
+            out.push(cadaddy_mepfix::sheet_facts::TextItem { value: value.to_string(), at, height: t.height, rotation });
+        }
+    }
+    out
+}
+
+/// Symbol blocks' lettering read from one sheet, at most.
+const MAX_SYMBOL_LETTERING: usize = 50_000;
+
+/// Lettering inside a legend drawing: at most this many characters.
+const MAX_INSIDE_LETTERS: usize = 4;
 
 /// What the legends' drawings say a symbol block a circuit label is printed by is (Q6719).
 #[derive(Clone, Debug, PartialEq)]
@@ -33706,6 +34021,10 @@ fn says_leg_rule(row: &str) -> bool {
 
 /// A legend table's rows reach at most this many header heights down.
 const LEGEND_ROWS_H: f64 = 150.0;
+/// A part of a legend symbol is at most this many of its row's lettering heights across.
+const LEGEND_SYMBOL_H: f64 = 3.0;
+/// Passes a row's cell grows by the parts touching it, at most.
+const LEGEND_CELL_GROW_PASSES: usize = 4;
 /// Symbols looked at on one legend sheet, at most.
 const MAX_LEGEND_SYMBOLS: usize = 50_000;
 
