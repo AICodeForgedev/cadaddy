@@ -4156,11 +4156,9 @@ fn plan_level_with(
     let mark_heights = |mark: &str| -> (Option<f64>, Option<f64>) { window_heights(g.spec.as_ref(), mark, upf) };
     // The set's window types (Q6711): a window drawn with no tag is the type of its width, else
     // takes the head and sill most types share (never the default 5'-0" opening when the set
-    // types its windows); glazing far narrower than every type is no window (a frame's sliver).
+    // types its windows).
     let types = window_types(g.spec.as_ref(), k);
     let usual_heights = usual_type_heights(g.spec.as_ref(), &types, upf);
-    let narrowest_type = types.iter().map(|t| t.1).fold(f64::INFINITY, f64::min);
-    let mut slivers = 0usize;
     // (Each gap is found from both its pieces: counted once.)
     let mut bare_outside_gaps: Vec<(Vec2, Vec2)> = Vec::new();
     // Gaps with no door or window built as a cased opening (a header at the door head), listed
@@ -4380,14 +4378,6 @@ fn plan_level_with(
                         (mark, ty.map_or(s1 - s0, |t| t.2), WindowBasis::Typical)
                     }
                 };
-                // Glazing with no tag far narrower than every type the set schedules (under half
-                // the narrowest: a list read off elevations may miss a type) is no window (a
-                // frame's or a mullion's sliver between two lines, Q6711): wall there.
-                if mark.is_none() && narrowest_type.is_finite() && width < SLIVER_SHARE * narrowest_type {
-                    extra.push((a, b, z0, top));
-                    slivers += 1;
-                    continue;
-                }
                 match by {
                     WindowBy::Drawn => count_once(&mut drawn_windows, (a, b)),
                     WindowBy::Typical => count_once(&mut typical_windows, (a, b)),
@@ -4490,13 +4480,6 @@ fn plan_level_with(
         notes.push(format!(
             "{}: windows in outside walls' gaps: {drawn_windows} drawn (glazing lines or a window tag by the gap), {typical_windows} inferred (no glazing or tag of their own, the width of a drawn one on the level: a typical window).",
             level.name
-        ));
-    }
-    if slivers > 0 {
-        notes.push(format!(
-            "{}: {slivers} glazed gaps under half the narrowest window type the set schedules ({:.0} in) built as wall: a frame's sliver, no window (Q6711).",
-            level.name,
-            narrowest_type / k
         ));
     }
     if bare_gaps > 0 {
@@ -5806,10 +5789,6 @@ fn usual_type_heights(spec: Option<&cadaddy_walk3d::BuildingSpec>, types: &[(Str
     }
     seen.iter().max_by(|a, b| a.1.cmp(&b.1)).map(|x| x.2)
 }
-
-/// Glazing with no tag under this share of the narrowest scheduled window type is a sliver, no
-/// window (Q6711).
-const SLIVER_SHARE: f64 = 0.5;
 
 /// How far (inches) a window drawn with no tag may be from a scheduled type's width and still be
 /// that type: a plan's opening is the type's rough opening give or take its frame's shims.
@@ -7857,8 +7836,9 @@ mod tests {
 
     /// Q6711: glazing drawn in an opening with no tag is the type the set schedules at its width
     /// (that type's sill and head); glazing of no type's width takes the head and sill most of the
-    /// types share, never the default 5'-0" opening; glazing under half the narrowest type is no
-    /// window. Before, all three were untyped 2' to 7' windows.
+    /// types share, never the default 5'-0" opening; a gap under the building's smallest opening
+    /// is wall whatever is drawn across it, and a narrow window of no scheduled type stays (a
+    /// set's sheets may not list every type). Before, the windows were untyped 2' to 7' ones.
     #[test]
     fn untagged_glazing_takes_the_scheduled_type_of_its_width() {
         let mut sp = cadaddy_walk3d::BuildingSpec::default();
@@ -7880,9 +7860,9 @@ mod tests {
         let glass = vec![
             ("A-GLAZ", line_ft((5.0, 0.25), (15.0, 0.25))),
             ("A-GLAZ", line_ft((3.0, 9.75), (9.0, 9.75))),
-            ("A-GLAZ", line_ft((12.0, 9.75), (13.5, 9.75))),
+            ("A-GLAZ", line_ft((12.0, 9.75), (13.25, 9.75))),
         ];
-        let (pl, notes) = plan_room_with(&[(5.0, 15.0)], &[(3.0, 9.0), (12.0, 13.5)], glass, &|_| {}, Some(sp));
+        let (pl, notes) = plan_room_with(&[(5.0, 15.0)], &[(3.0, 9.0), (12.0, 13.25)], glass, &|_| {}, Some(sp));
         let mut got: Vec<(f64, Option<String>, Option<&'static str>, Option<f64>, Option<f64>)> = pl
             .leaves
             .iter()
@@ -7898,7 +7878,11 @@ mod tests {
             ],
             "{notes:?}"
         );
-        assert!(notes.iter().any(|n| n.contains("under half the narrowest window type")), "{notes:?}");
+        // A narrow window of no scheduled type (two feet, under half the narrowest) stays: the
+        // set's sheets may not list every type.
+        let glass = vec![("A-GLAZ", line_ft((5.0, 0.25), (7.0, 0.25)))];
+        let (pl, notes) = plan_room_with(&[(5.0, 7.0)], &[], glass, &|_| {}, Some(window_spec(&[("W-9", 60.0, "")])));
+        assert_eq!(windows_of(&pl), [(24.0, Some("glazing_type_heights"))], "{notes:?}");
         assert_eq!(WindowBasis::GlazingType.made(), cadaddy_walk3d::Made::Derived);
         assert!(WindowBasis::GlazingTypeHeights.why().contains("most of the set's window types share"));
         // A set with no window types keeps its glazing as drawn (untyped, the building's default).

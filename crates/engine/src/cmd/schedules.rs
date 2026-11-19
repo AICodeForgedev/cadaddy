@@ -188,8 +188,8 @@ fn fitting(rows: Vec<ScheduleRow>) -> Vec<ScheduleRow> {
     rows
 }
 
-/// The marks a mark cell names: one, or each of a row shared by several types (`1 & 2`, `W1,
-/// W2`, `3 AND 4`, Q6711) when every part is a mark.
+/// The marks a mark cell names: one, or each of a row shared by several types (`1 & 2`, `W5,
+/// W6`, `3 AND 4`, Q6711) when every part is a mark.
 fn marks_of(cell: &str) -> Vec<String> {
     let u = cell.trim();
     let parts: Vec<String> =
