@@ -4411,8 +4411,8 @@ fn window_props(
             put(store, "assembly", Prop::new("storefront", src), tally);
         }
     }
-    // Its width along the wall (the opening it fills).
-    let width = b.width().max(b.height()) / upf * 12.0;
+    // Its width along the wall (the opening it fills): its frame's long side at any angle.
+    let width = super::wallgen::opening_plan_width(e).map_or(b.width().max(b.height()), |(w, ..)| w) / upf * 12.0;
     if width.is_finite() && width > 0.0 {
         let src = match row.and_then(|r| r.width_in) {
             Some(w) if (w - width).abs() <= 1.0 => {
@@ -5111,7 +5111,8 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                         }
                     }
                 }
-                let width = b.width().max(b.height()) / upf * 12.0;
+                // Its width between its jambs (its box also holds its leaf standing open).
+                let width = super::wallgen::opening_plan_width(e).map_or(b.width().max(b.height()), |(w, ..)| w) / upf * 12.0;
                 if width.is_finite() && width > 0.0 {
                     put(&mut store, "width", Prop::new(round2(width), Source::computed()).with_unit("in"), tally);
                 }

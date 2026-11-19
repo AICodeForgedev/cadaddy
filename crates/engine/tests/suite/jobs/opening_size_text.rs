@@ -55,7 +55,8 @@ fn wall(d: &mut Drawing, a: (f64, f64), b: (f64, f64), t: f64, side: f64, gap: O
 /// outside walls' inside faces at the windows' jambs, their lines 2 1/2" past them (a room's side
 /// wall against its window, as a guest room's demising wall is). They are built through to the
 /// outside face, so each one's length passes its window's middle within the window's width.
-fn building(t: f64, partition: bool) -> Session {
+/// With `door`, a partition with a 3' door in it.
+fn building(t: f64, partition: bool, door: bool) -> Session {
     let mut d = Drawing::new_imperial();
     let (w, h) = (480.0, 240.0);
     if partition {
@@ -67,8 +68,17 @@ fn building(t: f64, partition: bool) -> Session {
     wall(&mut d, (w, 0.0), (w, h), t, 1.0, Some((84.0, 156.0)));
     wall(&mut d, (w, h), (0.0, h), t, 1.0, None);
     wall(&mut d, (0.0, h), (0.0, 0.0), t, 1.0, None);
+    if door {
+        // A partition along y at x 300 with a 3' door gap (y 100-136), its jambs drawn.
+        wall(&mut d, (300.0, t), (300.0, h - t), 4.875, 0.0, Some((100.0 - t, 136.0 - t)));
+    }
     let mut s = Session::empty();
     s.open_drawing(d, "Sample Floor Plan", None);
+    if door {
+        // Its swing: hinged at the gap's start, a 3' leaf.
+        s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).expect("layer");
+        s.execute("arc", &json!({"center": [302.4375, 100.0], "radius": 36.0, "start": 0.0, "end": 90.0})).expect("swing");
+    }
     s.execute("layer.new", &json!({"name": "A-ANNO", "current": true})).expect("layer");
     s.execute("text", &json!({"at": [150.0, -30.0], "text": "W7", "height": 6})).expect("tag");
     s.execute("text", &json!({"at": [w + 24.0, 118.0], "text": "W7", "height": 6})).expect("tag");
@@ -104,13 +114,17 @@ fn wall_boxes(s: &Session) -> Vec<[f64; 4]> {
         .collect()
 }
 
-/// Each built window: (its box's x and y extents, its size text, its width property in inches,
-/// its width_ft and height_ft properties).
+/// Each built window (or door): (its box's x and y extents, its size text, its width property in
+/// inches, its width_ft and height_ft properties).
 fn windows(s: &Session) -> Vec<([f64; 2], String, f64, f64, f64)> {
+    openings(s, "window")
+}
+
+fn openings(s: &Session, part: &str) -> Vec<([f64; 2], String, f64, f64, f64)> {
     let d = s.doc().expect("doc");
     d.model
         .iter()
-        .filter(|e| made_as(e).as_deref() == Some("window"))
+        .filter(|e| made_as(e).as_deref() == Some(part))
         .map(|e| {
             let ps = props::read(&e.common.xdata);
             let text = |k: &str| ps.get(k).map(|p| p.text()).unwrap_or_default();
@@ -138,7 +152,7 @@ fn ft(text: &str) -> f64 {
 }
 
 fn check(t: f64, partition: bool) {
-    let s = building(t, partition);
+    let s = building(t, partition, false);
     let ws = windows(&s);
     assert_eq!(ws.len(), 2, "the two tagged windows (t {t}, partition {partition}): {ws:?}");
     let along_y = ws.iter().filter(|w| w.0[1] > w.0[0]).count();
@@ -160,4 +174,18 @@ fn a_window_in_a_wall_along_y_is_sized_along_its_wall() {
 #[test]
 fn a_wall_meeting_the_outside_wall_beside_a_window_is_not_its_host() {
     check(9.25, true);
+}
+
+/// A door's box holds its leaf standing open (about as deep as wide): its size text and width
+/// property are both its width between its jambs.
+#[test]
+fn a_doors_size_and_width_are_between_its_jambs() {
+    let s = building(9.25, false, true);
+    let doors = openings(&s, "door");
+    assert_eq!(doors.len(), 1, "the gap is a door: {doors:?}; walls {:?}", wall_boxes(&s));
+    let (ext, size, width_in, width_ft, height_ft) = &doors[0];
+    let (sw, sh) = size.split_once(" x ").unwrap_or_else(|| panic!("size text {size:?}: {doors:?}"));
+    assert_eq!(sw, "3-0", "3' between its jambs (box {ext:?}): {doors:?}");
+    assert!((ft(sw) - width_ft).abs() < 1.0 / 24.0 && (ft(sh) - height_ft).abs() < 1.0 / 24.0, "the text is its width/height: {doors:?}");
+    assert!((width_in - 36.0).abs() < 0.5, "its width property is between its jambs, not its box with the leaf open: {doors:?}");
 }
