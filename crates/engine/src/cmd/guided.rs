@@ -11389,7 +11389,8 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     shear_documents_step(s, job, placer.as_deref(), structural_texts)?;
     // The layer values the legends and typical details state (Q6780): an R-value legend, the
     // board behind a tub or shower, the blocking's mineral wool, the floor/ceiling rating. Read
-    // every run, before the build lays the trades' pieces out.
+    // every run, before the build lays the trades' pieces out. The window details and approved
+    // window submittals too: each window's frame depth and plane (Q6828).
     layer_documents_step(s, job)?;
     // Whose work each element is (Q6167): the notes, specifications and submittals read for who
     // furnishes and installs what another trade may own, the fire alarm devices given their kinds
@@ -35340,7 +35341,9 @@ fn shear_documents_step(
 
 /// The layer values the set's legends and typical details state (Q6780), read off the sections,
 /// details, legends and schedules of the disciplines the rules name and kept in the spec's trades
-/// (`trades.layer_docs`) for the trades' layout.
+/// (`trades.layer_docs`) for the trades' layout; and, off the same sheets and the job's approved
+/// window submittals, each window's frame depth and installed plane (Q6828, `trades.window_frames`)
+/// for the windows' bodies.
 fn layer_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
     let t = web_time::Instant::now();
     let r = super::tradeatoms::Rules::default();
@@ -35355,18 +35358,27 @@ fn layer_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
         .then_some(0u8)
     };
     let mut docs = super::tradeatoms::details::LayerDocs::default();
+    // The window details on the same sheets and the approved window submittals: each window's
+    // frame depth and the plane it is set at (Q6828).
+    let marks = super::bspec::current(s, "bim_build").map(|(sp, _)| super::wallgen::winframe::window_marks(&sp)).unwrap_or_default();
+    let mut frames = super::wallgen::winframe::WindowFrames::default();
     let mut read = 0usize;
     for (number, d) in sheet_pages_ranked(job, &rank, false, cap, &BTreeSet::new()) {
         read += 1;
-        docs.extend(super::tradeatoms::details::read(&cadaddy_mepfix::sheet_facts::texts(&d), &number, &r));
+        let texts = cadaddy_mepfix::sheet_facts::texts(&d);
+        docs.extend(super::tradeatoms::details::read(&texts, &number, &r));
+        frames.extend(super::wallgen::winframe::read_sheet(&texts, &number, &marks));
     }
+    frames.extend(super::wallgen::winframe::read_submittals(&job.submittals, &marks));
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
     progress_line(&format!(
-        "  layer values from the legends and typical details ({read} sheets read): {} ({:.1} s)",
+        "  layer values from the legends and typical details ({read} sheets read): {}; {} ({:.1} s)",
         docs.summary(),
+        frames.summary(),
         t.elapsed().as_secs_f64()
     ));
     docs.store(&mut sp);
+    frames.store(&mut sp);
     s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     Ok(())
 }
