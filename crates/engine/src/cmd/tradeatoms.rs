@@ -72,6 +72,7 @@ mod rooms;
 mod scope;
 pub(crate) mod sections;
 pub(crate) mod shear;
+mod standin;
 mod wallpacks;
 mod walls;
 
@@ -949,14 +950,14 @@ fn stale_walls(d: &Drawing, only: Option<&BTreeSet<Handle>>) -> BTreeMap<Handle,
 
 /// What a piece is, to match a kept hand-edited piece with the new layout's: its trade, kind,
 /// item and face.
-type PieceKey = (String, String, String, String);
+pub(super) type PieceKey = (String, String, String, String);
 
-fn key_of_piece(p: &Piece) -> PieceKey {
+pub(super) fn key_of_piece(p: &Piece) -> PieceKey {
     let face = p.extra.iter().find(|(k, ..)| *k == "face").map(|(_, v, _)| v.clone()).unwrap_or_default();
     (p.trade.to_string(), p.kind.to_string(), p.item.to_ascii_lowercase(), face)
 }
 
-fn key_of_element(e: &cadaddy_doc::Entity, ps: &Props) -> PieceKey {
+pub(super) fn key_of_element(e: &cadaddy_doc::Entity, ps: &Props) -> PieceKey {
     let text = |k: &str| ps.get(k).map(|p| p.text().trim().to_string()).unwrap_or_default();
     let trade = trade_of(e).unwrap_or_else(|| text("trade"));
     (trade, text(super::mepatoms::ATOM_KEY), text("item").to_ascii_lowercase(), text("face"))
@@ -1004,7 +1005,7 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
     let rules = Rules::of(d, sp);
     let (batch, _) = lay(d, sp, &rules, None);
     let hosts: HashMap<String, Handle> = walls.keys().map(|h| (h.hex(), *h)).collect();
-    let r = replace_on(d, &batch, &hosts, None, true);
+    let r = replace_on(d, &batch, &hosts, None, true, upf_of(sp) / 12.0);
     // A kept piece is the new type's now.
     for (h, i) in &r.kept {
         let Some(p) = batch.pieces.get(*i) else { continue };
@@ -1032,6 +1033,9 @@ pub(crate) fn relay_walls(d: &mut Drawing, sp: &BuildingSpec, walls: &BTreeMap<H
         "laid": laid,
         "keptHandEdited": r.kept.len(),
         "handEditedRemoved": r.hand_gone,
+        "coveredByKept": r.covered,
+        "cutRoundKept": r.cut,
+        "personEditsCarried": r.carried,
         "byTrade": r.emitted.by_trade,
         "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })
@@ -1044,77 +1048,186 @@ struct Replaced {
     /// Hand-edited pieces kept, and the new piece each stands for (left out).
     kept: Vec<(Handle, usize)>,
     hand_gone: usize,
+    /// New pieces left out (`covered`) or laid only where no kept piece covers them (`cut`)
+    /// beyond the like pieces the kept ones stand in for.
+    covered: usize,
+    cut: usize,
+    /// New pieces that took over the properties a person set on the piece they replace.
+    carried: usize,
     emitted: Emitted,
 }
 
-/// The pieces on `hosts` (of `trade`, or any) replaced by the new layout's on them in `batch`: a
-/// piece edited or placed by hand stays where the new layout has the same piece (same trade,
-/// kind, item and face: its nearest one is left out for it), else it goes; the new pieces go in,
-/// linked among themselves as laid out, and the index follows.
-fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, trade: Option<&str>, reindex: bool) -> Replaced {
+/// The pieces on `hosts` (of `trade`, or any) replaced by the new layout's on them in `batch`
+/// (`inch`: sheet units per inch). A piece edited or placed by hand stays where the new layout has
+/// a like piece (same trade, kind and item on its host and face), and stands in for what it covers of
+/// the new pieces ([`standin`], Q6821): its like piece and every one of that item on that face it
+/// covers are laid only where it doesn't. One with no like piece goes. A piece laid by a layout
+/// whose properties a person set goes, and its like new piece takes them over (the layout's value
+/// kept beside as `layout:<key>`). The new pieces go in, linked among themselves as laid out, and
+/// the index follows.
+fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, trade: Option<&str>, reindex: bool, inch: f64) -> Replaced {
     let host_set: std::collections::HashSet<Handle> = hosts.values().copied().collect();
     let mine: Vec<usize> = (0..batch.pieces.len())
         .filter(|i| batch.pieces.get(*i).is_some_and(|p| p.host.is_some_and(|h| host_set.contains(&h)) && trade.is_none_or(|t| p.trade == t)))
         .collect();
     let mut gone: Vec<Handle> = Vec::new();
-    let mut kept: Vec<(Handle, usize)> = Vec::new();
-    let mut left_out: BTreeSet<usize> = BTreeSet::new();
-    let mut hand_gone = 0usize;
+    let mut keep: Vec<standin::Kept> = Vec::new();
+    // Pieces laid by a layout whose properties a person set (a quantity corrected, a note): they
+    // go, and their like new piece takes those properties over.
+    let mut edited: Vec<(standin::Kept, Props)> = Vec::new();
     for e in d.model.iter().filter(|e| is_trade_piece(e)).take(MAX_ELEMENTS) {
         if trade.is_some_and(|t| trade_of(e).as_deref() != Some(t)) {
             continue;
         }
         let ps = props::read(&e.common.xdata);
         let Some(host) = ps.get("host").and_then(|p| hosts.get(p.text().trim()).copied()) else { continue };
-        if !super::overrides::hand_edited(e) {
+        if super::overrides::hand_edited(e) {
+            keep.push(standin::kept(e, &ps, host));
+        } else {
+            let edits = ps.user_edits();
+            if !edits.is_empty() && edited.len() < MAX_ELEMENTS {
+                edited.push((standin::kept(e, &ps, host), edits));
+            }
             gone.push(e.handle);
-            continue;
         }
-        let key = key_of_element(e, &ps);
-        let at = match &e.kind {
-            EntityKind::Mesh(m) => mesh_centre(m),
-            _ => None,
-        };
-        let best = mine
+    }
+    // The new pieces by host and what they are, with their boxes, for the kept ones to claim.
+    let mut by_key: HashMap<(Handle, (String, String, String)), Vec<standin::Cand>> = HashMap::new();
+    if !keep.is_empty() || !edited.is_empty() {
+        for i in &mine {
+            let Some(p) = batch.pieces.get(*i) else { continue };
+            let Some(h) = p.host else { continue };
+            by_key.entry((h, standin::item_of(&key_of_piece(p)))).or_default().push((*i, p, standin::piece_box(p)));
+        }
+    }
+    // Each kept piece claims its like one; one the new layout has none for goes.
+    let mut kept: Vec<(Handle, usize)> = Vec::new();
+    let mut claimed: HashMap<usize, usize> = HashMap::new();
+    let mut stays: Vec<usize> = Vec::new();
+    let mut hand_gone = 0usize;
+    // The new pieces a kept or edited piece may stand for: of its item on its host, or of its
+    // trade and kind when a person renamed its item.
+    let free_for = |k: &standin::Kept, taken: &dyn Fn(usize) -> bool| -> Vec<standin::Cand> {
+        let item = standin::item_of(&k.key);
+        let mut free: Vec<standin::Cand> = by_key
             .iter()
+            .filter(|((h, i), _)| *h == k.host && (*i == item || (k.renamed && i.0 == item.0 && i.1 == item.1)))
+            .flat_map(|(_, c)| c.iter())
+            .filter(|c| !taken(c.0))
             .copied()
-            .filter(|i| !left_out.contains(i))
-            .filter_map(|i| batch.pieces.get(i).map(|p| (i, p)))
-            .filter(|(_, p)| p.host == Some(host) && key_of_piece(p) == key)
-            .min_by(|(_, a), (_, b)| {
-                let da = at.zip(piece_centre(a)).map_or(f64::INFINITY, |(x, y)| (x - y).len());
-                let db = at.zip(piece_centre(b)).map_or(f64::INFINITY, |(x, y)| (x - y).len());
-                da.total_cmp(&db)
-            })
-            .map(|(i, _)| i);
-        match best {
+            .collect();
+        free.sort_by_key(|c| c.0);
+        free
+    };
+    for (n, k) in keep.iter_mut().enumerate() {
+        let free = free_for(k, &|i| claimed.contains_key(&i));
+        match standin::claim(k, &free, inch) {
             Some(i) => {
-                left_out.insert(i);
-                kept.push((e.handle, i));
+                if let Some(p) = batch.pieces.get(i) {
+                    if k.slot.is_empty() {
+                        k.slot = standin::slot_of_piece(p);
+                    }
+                    // Renamed by a person: it covers as the layout's item.
+                    if k.renamed {
+                        k.key = key_of_piece(p);
+                    }
+                }
+                claimed.insert(i, n);
+                kept.push((k.handle, i));
+                stays.push(n);
             }
             None => {
                 hand_gone += 1;
-                gone.push(e.handle);
+                gone.push(k.handle);
             }
+        }
+    }
+    // A person's properties go over to the like new piece of each piece they were set on.
+    let mut carry: HashMap<usize, Props> = HashMap::new();
+    for (k, edits) in &edited {
+        let free = free_for(k, &|i| claimed.contains_key(&i) || carry.contains_key(&i));
+        if let Some(i) = standin::claim(k, &free, inch) {
+            carry.insert(i, edits.clone());
         }
     }
     for h in &gone {
         d.model.remove(*h);
     }
-    let take: Vec<usize> = mine.into_iter().filter(|i| !left_out.contains(i)).collect();
-    let at: HashMap<usize, usize> = take.iter().enumerate().map(|(n, i)| (*i, n)).collect();
+    // Each new piece where no kept piece of its item on its face covers it.
+    let mut round: HashMap<(Handle, (String, String, String)), Vec<usize>> = HashMap::new();
+    for n in &stays {
+        if let Some(k) = keep.get(*n) {
+            round.entry((k.host, standin::item_of(&k.key))).or_default().push(*n);
+        }
+    }
+    let (mut covered, mut cut) = (0usize, 0usize);
+    let mut take: Vec<(usize, Option<Piece>)> = Vec::new();
+    for i in mine {
+        let Some(p) = batch.pieces.get(i) else { continue };
+        let near: &[usize] = match p.host {
+            Some(h) if !round.is_empty() => round.get(&(h, standin::item_of(&key_of_piece(p)))).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
+        if near.is_empty() {
+            take.push((i, None));
+            continue;
+        }
+        let ks: Vec<&standin::Kept> = near.iter().filter_map(|n| keep.get(*n)).collect();
+        let mine_claim = claimed.get(&i).and_then(|n| near.iter().position(|m| m == n));
+        match standin::uncovered(p, &ks, mine_claim, inch) {
+            standin::Left::Whole if mine_claim.is_none() => take.push((i, None)),
+            // Its like kept piece stands in for it (on a body the kept piece's faces don't cross).
+            standin::Left::Whole | standin::Left::Nothing => {
+                if mine_claim.is_none() {
+                    covered += 1;
+                }
+            }
+            standin::Left::Part(blocks, share, by) => {
+                cut += 1;
+                let mut q = p.clone();
+                q.blocks = blocks;
+                q.area_sf *= share;
+                q.length_ft *= share;
+                q.volume_cf *= share;
+                q.weight_lb *= share;
+                let list: Vec<String> = by.iter().take(4).map(|h| h.hex()).collect();
+                q = q.with("laid_round", list.join(", "), Source::from_doc(SourceKind::Rule, standin::RULE));
+                take.push((i, Some(q)));
+            }
+        }
+    }
+    let at: HashMap<usize, usize> = take.iter().enumerate().map(|(n, (i, _))| (*i, n)).collect();
     let mut sub = Batch::default();
-    for i in &take {
-        let Some(p) = batch.pieces.get(*i) else { continue };
-        let mut p = p.clone();
+    for (i, cut_to) in take {
+        let Some(p) = cut_to.or_else(|| batch.pieces.get(i).cloned()) else { continue };
+        let mut p = p;
         p.links = p.links.iter().filter_map(|j| at.get(j).copied()).collect();
         sub.pieces.push(p);
     }
     let emitted = emit(d, &sub);
+    // The person's properties on the new pieces, the layout's own value beside each it differs
+    // from (nothing changes silently).
+    let mut carried = 0usize;
+    for (i, edits) in &carry {
+        let Some(h) = at.get(i).and_then(|n| emitted.each.get(*n).copied().flatten()) else { continue };
+        let ok = d.modify_entity(h, |e| {
+            let mut ps = props::read(&e.common.xdata);
+            for (key, prop) in edits.iter() {
+                if let Some(own) = ps.get(key).filter(|p| p.has_value() && p.value != prop.value).cloned() {
+                    ps.set(&format!("layout:{key}"), own);
+                }
+                ps.set(key, prop.clone());
+            }
+            e.common.xdata = props::write(&e.common.xdata, &ps).into();
+        });
+        if ok.is_ok() {
+            carried += 1;
+        }
+    }
     if reindex {
         super::mepatoms::reindex(d);
     }
-    Replaced { gone: gone.len(), kept, hand_gone, emitted }
+    Replaced { gone: gone.len(), kept, hand_gone, covered, cut, carried, emitted }
 }
 
 /// Lay the finishes of the focus's walls, rooms and ceilings again (Q6816): their flooring,
@@ -1132,7 +1245,7 @@ pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus, r
     let only: BTreeSet<String> = ["finishes".to_string()].into_iter().collect();
     let (walls, rooms, ceilings) = (focus.walls.len(), focus.rooms.len(), focus.ceilings.len());
     let (batch, _) = lay_focused(d, sp, &rules, Some(&only), Some(focus));
-    let r = replace_on(d, &batch, &hosts, Some("finishes"), reindex);
+    let r = replace_on(d, &batch, &hosts, Some("finishes"), reindex, upf_of(sp) / 12.0);
     let laid: usize = r.emitted.by_trade.values().flat_map(|m| m.values()).sum();
     json!({
         "walls": walls,
@@ -1141,6 +1254,9 @@ pub(crate) fn relay_finishes(d: &mut Drawing, sp: &BuildingSpec, focus: Focus, r
         "removed": r.gone,
         "laid": laid,
         "keptHandEdited": r.kept.len(),
+        "coveredByKept": r.covered,
+        "cutRoundKept": r.cut,
+        "personEditsCarried": r.carried,
         "ms": (started.elapsed().as_secs_f64() * 1000.0).round(),
     })
 }
@@ -2054,6 +2170,46 @@ mod tests {
         assert_eq!(drop_hosted(&mut d, &[wall]), 1);
         assert_eq!(d.model.iter().filter(|x| is_trade_piece(x)).count(), 1);
         assert_eq!(drop_hosted(&mut d, &[]), 0);
+    }
+
+    /// Q6821: a piece laid by a layout whose length and item a person corrected as properties (no
+    /// override recorded for it, as a model whose override store was lost has it): laid again, its
+    /// like new piece takes the person's length and item over, the layout's length beside it.
+    #[test]
+    fn a_relay_keeps_what_a_person_set() {
+        let mut d = Drawing::default();
+        let mut m = super::super::wallgen::empty_mesh();
+        super::super::wallgen::add_box(&mut m, Vec2::new(0.0, 0.0), Vec2::new(120.0, 0.0), 6.0, 0.0, 96.0);
+        let tags = super::super::wallgen::tag(cadaddy_walk3d::Part::Wall, "L1", Handle(0x77));
+        let wall = d.add(&Space::Model, Common { xdata: tags.into(), ..Common::default() }, EntityKind::Mesh(m)).unwrap();
+        let base = |len: f64| {
+            let mut p = Piece::new("finishes", "base", "4\" base", "L1", Source::computed());
+            p.host = Some(wall);
+            p.length_ft = len;
+            p.blocks.push(Block::new(Vec2::new(0.0, 3.25), Vec2::new(120.0, 3.25), 0.5, 0.0, 4.0));
+            p
+        };
+        let mut first = Batch::default();
+        first.push(base(10.0));
+        let made = emit(&mut d, &first).made;
+        let Some(h) = made.first().copied() else { panic!("a base piece") };
+        let _ = d.modify_entity(h, |e| {
+            let mut ps = props::read(&e.common.xdata);
+            ps.set("length_ft", Prop::new(9.5, Source::user()));
+            ps.set("item", Prop::new("RB-1 rubber base", Source::user()));
+            e.common.xdata = props::write(&e.common.xdata, &ps).into();
+        });
+        let hosts: HashMap<String, Handle> = [(wall.hex(), wall)].into_iter().collect();
+        let mut again = Batch::default();
+        again.push(base(10.25));
+        let r = replace_on(&mut d, &again, &hosts, Some("finishes"), false, 1.0);
+        assert_eq!((r.gone, r.carried), (1, 1));
+        let pieces: Vec<Props> = d.model.iter().filter(|e| is_trade_piece(e)).map(|e| props::read(&e.common.xdata)).collect();
+        assert_eq!(pieces.len(), 1);
+        let len = pieces[0].get("length_ft").cloned();
+        assert!(len.as_ref().is_some_and(|p| p.text() == "9.5" && p.source.kind == SourceKind::User), "{:?}", pieces[0]);
+        assert_eq!(pieces[0].get("layout:length_ft").map(|p| p.text()).as_deref(), Some("10.25"), "{:?}", pieces[0]);
+        assert_eq!(pieces[0].get("item").map(|p| p.text()).as_deref(), Some("RB-1 rubber base"));
     }
 
     #[test]
