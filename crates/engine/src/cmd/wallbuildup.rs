@@ -211,7 +211,7 @@ impl Derived {
             out.push(format!("concrete masonry by the documents' block walls: {}", each.join(", ")));
         }
         if !self.finished.is_empty() {
-            out.push(format!("faces from the scheduled wall finishes, on studs: {}", self.finished.join(", ")));
+            out.push(format!("faces from the scheduled wall finishes (on studs where the core is a stud's depth): {}", self.finished.join(", ")));
         }
         if !self.left.is_empty() {
             out.push(format!(
