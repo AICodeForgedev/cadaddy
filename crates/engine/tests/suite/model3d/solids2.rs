@@ -132,6 +132,81 @@ fn fillets_chamfers_and_solidedit() {
     assert!(near(volume(&mut s, b), 1200.0 - 8.0 * 8.0 * 11.0, 1e-9), "{}", volume(&mut s, b));
 }
 
+/// A 10 × 10 × 2 slab with a 2 × 2 × 8 post standing on it at (4, 4), joined.
+fn post_on_slab(s: &mut Session) -> Handle {
+    let slab = handle(&s.execute("box", &json!({ "corner": [0, 0, 0], "length": 10, "width": 10, "height": 2 })).unwrap());
+    let post = handle(&s.execute("box", &json!({ "corner": [4, 4, 2], "length": 2, "width": 2, "height": 8 })).unwrap());
+    s.execute("union", &json!({ "handles": [slab.hex(), post.hex()] })).unwrap();
+    slab
+}
+
+#[test]
+fn edge_cutters_stop_where_the_edge_meets_the_slab() {
+    // The post's vertical edge at (4, 4), z 2..10: rounding or bevelling it leaves the slab whole.
+    let mut s = session();
+    let a = post_on_slab(&mut s);
+    assert!(near(volume(&mut s, a), 232.0, 1e-12));
+    s.execute("filletedge", &json!({ "handle": a.hex(), "edges": [[4, 4, 6]], "radius": 0.5 })).unwrap();
+    // Measured fine enough that the round's chords cost under 1e-4 (MASSPROP's own tolerance
+    // leaves about 2e-3 of chord on this small radius).
+    let (_, so) = solids(&s).into_iter().find(|(h, _)| *h == a).unwrap();
+    let v = so.props(1e-5).volume;
+    assert!((v - (232.0 - (1.0 - PI / 4.0) * 0.25 * 8.0)).abs() < 1e-3, "{v}");
+    assert!(near(volume(&mut s, a), v, 2e-5));
+    let mut s = session();
+    let a = post_on_slab(&mut s);
+    s.execute("chamferedge", &json!({ "handle": a.hex(), "edges": [[4, 4, 6]], "distance": 0.5 })).unwrap();
+    let v = volume(&mut s, a);
+    assert!((v - (232.0 - 0.125 * 8.0)).abs() < 1e-9, "{v}");
+}
+
+#[test]
+fn offsetting_several_faces_moves_each() {
+    // The +X and +Y sides of a 10-cube out by 1: 11 × 11 × 10.
+    let mut s = session();
+    let a = cube(&mut s, [0.0, 0.0, 0.0], 10.0);
+    s.execute("solidedit.offset", &json!({ "handle": a.hex(), "faces": [[10, 5, 5], [5, 10, 5]], "distance": 1 })).unwrap();
+    let v = volume(&mut s, a);
+    assert!((v - 1210.0).abs() < 1e-9, "{v}");
+    // A hole's wall picked twice (in two of its quarters) is still offset once: radius 1 → 1.5.
+    let mut s = session();
+    let b = cube(&mut s, [0.0, 0.0, 0.0], 10.0);
+    let c = handle(&s.execute("cylinder", &json!({ "center": [3, 3, -1], "radius": 1, "height": 12 })).unwrap());
+    s.execute("subtract", &json!({ "from": [b.hex()], "remove": [c.hex()] })).unwrap();
+    let d = 0.5f64.sqrt() * 0.9;
+    s.execute("solidedit.offset", &json!({ "handle": b.hex(), "faces": [[3.0 + d, 3.0 + d, 5], [3.0 - d, 3.0 + d, 5]], "distance": -0.5 })).unwrap();
+    assert!(near(volume(&mut s, b), 1000.0 - 22.5 * PI, 2e-3), "{}", volume(&mut s, b));
+}
+
+#[test]
+fn slice_at_the_prompt_keeps_the_top() {
+    // SLICE, XY, 5, then a typed point above the plane: the top half alone.
+    let mut s = session();
+    let a = cube(&mut s, [0.0, 0.0, 0.0], 10.0);
+    s.set_selection(vec![a]);
+    s.cmdline("slice").unwrap();
+    s.cmdline("XY").unwrap();
+    s.cmdline("5").unwrap();
+    s.cmdline("5,5,9").unwrap();
+    assert_eq!(solids(&s).len(), 1);
+    let r = s.execute("massprop", &json!({ "handles": [a.hex()] })).unwrap();
+    let v = r["solids"][0]["volume"].as_f64().unwrap();
+    assert!((v - 500.0).abs() < 1e-9, "{r}");
+    assert!(r["solids"][0]["centroid"][2].as_f64().unwrap() > 5.0, "{r}");
+    // A word that is neither a point nor Both is asked again, not taken as "both".
+    let mut s = session();
+    let a = cube(&mut s, [0.0, 0.0, 0.0], 10.0);
+    s.set_selection(vec![a]);
+    for t in ["slice", "XY", "5", "upward"] {
+        let _ = s.cmdline(t);
+    }
+    assert_eq!(solids(&s).len(), 1);
+    assert!((volume(&mut s, a) - 1000.0).abs() < 1e-9);
+    s.cmdline("5,5,1").unwrap();
+    let r = s.execute("massprop", &json!({ "handles": [a.hex()] })).unwrap();
+    assert!((r["solids"][0]["volume"].as_f64().unwrap() - 500.0).abs() < 1e-9 && r["solids"][0]["centroid"][2].as_f64().unwrap() < 5.0, "{r}");
+}
+
 #[test]
 fn the_prompts_edit_solids() {
     let mut s = session();
