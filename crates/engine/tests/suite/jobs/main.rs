@@ -140,6 +140,7 @@ mod routerframing;
 mod routeunbuilt;
 mod rulemodel;
 mod schedule_doors;
+mod scheduled_accessories;
 mod scopesplit;
 mod sectiondetails;
 mod shapes;

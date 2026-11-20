@@ -3018,6 +3018,12 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     if let Err(e) = finish_schedule_step(s, job) {
         progress_line(&format!("  room finishes not read: {e}"));
     }
+    // The toilet accessories, partitions, countertops and casework the set's schedules list
+    // (Q6798), kept as the trades' facts: the build lays them in the toilet rooms by their fixtures.
+    let scheduled_specialties = accessory_schedule_step(s, job).unwrap_or_else(|e| {
+        progress_line(&format!("  accessory and casework schedules not read: {e}"));
+        json!({"error": e.to_string()})
+    });
     // The circulation goes in the spec before the rooms are traced: they are traced in what it
     // leaves.
     if !circulation.is_empty()
@@ -3285,6 +3291,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         }
     }
     let mut result = s.execute("model.build", &json!({"budget_s": budget_s, "echo": false}))?;
+    result["scheduled_specialties"] = scheduled_specialties;
     few_openings_findings(job, &result);
     result["scope"] = scope_summary;
     // Foreign pipe and duct out of electrical gear's dedicated space (NEC 110.26(E)(1)): what the

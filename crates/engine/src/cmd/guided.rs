@@ -37,7 +37,7 @@ mod walls_rooms;
 
 // The `cmd` items the stage files reach as `super::<name>`, as they did from guided.rs.
 use super::{
-    appvent, archauthority, autospec, bimlook, bimwork, branchfeed, breakers, bspec, buildings, buildrec, caseworklights, ceilheight, civilsvc,
+    accsched, appvent, archauthority, autospec, bimlook, bimwork, branchfeed, breakers, bspec, buildings, buildrec, caseworklights, ceilheight, civilsvc,
     coderules, concrete, conduitroute, crossdisc, dampers, dimreader, dimspot, doc_objects, doccheck, docsource, doorside, elemprops, equipdisc,
     equipsize, equipsub, exchange, exhaustrisers, exterior, famatrix, fashop, fieldview, file, fillin, finishsched, fixturefit, floorasm, floortypes,
     forms, fpsupervise, gearbuild, gearspace, grids, gridtable, hoistway, identity, inventory, jobtemp, keynotes, labelspot, lighting, lightsched,
