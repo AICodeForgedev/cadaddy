@@ -2747,6 +2747,117 @@ fn jamb_pairs(
     out
 }
 
+/// Two readings of one wall's layers lie face to face (sharing a line) along at least this share
+/// of the shorter one.
+const STACKED_SHARE: f64 = 0.8;
+/// A reading beside a wall no thicker than this (and [`LAYER_SLACK_IN`]) is one of its layers (a
+/// lining, a furring, sheathing drawn apart, a grab bar or a leaf against it), inches: a 2x4's
+/// depth. A thicker one is a wall standing on its own (a 2x4 with one board, 4⅛", a plumbing wall
+/// against an outside wall).
+const LAYER_MAX_IN: f64 = 3.5;
+/// How far a drawing's lines may be off the layer's thickness, inches.
+const LAYER_SLACK_IN: f64 = 0.25;
+/// Readings face to face make one wall up to this thick, inches (a wall's studs, sheathing and
+/// veneer, or a lining or a furring on a block wall); past it they are two walls side by side.
+const STACKED_MAX_IN: f64 = 24.0;
+/// Passes over the walls joining layers, at most (a wall read with three layers takes two).
+const STACKED_ROUNDS: usize = 8;
+
+/// Joins the readings of one wall's layers (Q6713): a reading no thicker than a layer
+/// ([`LAYER_MAX_IN`]) face to face with a wall (one line the face of both, on its two sides), or
+/// one inside another (one reading taking a layer more), side by side along most of the shorter
+/// one, is the wall drawn with its layers (a lining, a furring, sheathing drawn apart), not a
+/// second wall. Over the same stretch they make one wall as thick as both; a shorter one against
+/// a longer wall is a layer on part of it (a lining in one room) and goes into it, whatever layer
+/// either is drawn on. Walls an edit gives stay as they are. Returns the readings joined into
+/// another (centreline ends and thickness).
+fn join_stacked_layers(walls: &mut Vec<PlanWall>, k: f64) -> Vec<(Vec2, Vec2, f64)> {
+    let most = STACKED_MAX_IN * k;
+    let tol = 0.75 * k;
+    let mut joined: Vec<(Vec2, Vec2, f64)> = Vec::new();
+    let mut changed = true;
+    let mut rounds = 0;
+    while changed && rounds < STACKED_ROUNDS {
+        changed = false;
+        rounds += 1;
+        let n = walls.len();
+        let mut gone = vec![false; n];
+        // Each reading looks only at the walls round its middle (a wall's body reaches it).
+        let grid = WallGrid::build(walls, most.max(k));
+        for j in 0..n {
+            let near: Vec<usize> = walls.get(j).map(|w| grid.at(w.a.mid(w.b)).to_vec()).unwrap_or_default();
+            for i in near {
+                if i == j || gone.get(i).copied().unwrap_or(true) || gone.get(j).copied().unwrap_or(true) {
+                    continue;
+                }
+                let (Some(wi), Some(wj)) = (walls.get(i), walls.get(j)) else { continue };
+                let (li, lj) = (wi.a.dist(wi.b), wj.a.dist(wj.b));
+                // `i` the longer (the first of two the same length).
+                if lj > li || (lj == li && j < i) || li <= 1e-9 || lj <= 1e-9 {
+                    continue;
+                }
+                if wi.edit.is_some() || wj.edit.is_some() {
+                    continue;
+                }
+                let u = (wi.b - wi.a) * (1.0 / li);
+                let uj = (wj.b - wj.a) * (1.0 / lj);
+                if u.cross(uj).abs() > 0.02 {
+                    continue;
+                }
+                // Across the wall (offsets to the right of `a`→`b`): `i` from `-ti/2` to `ti/2`,
+                // `j` about `off`. Touching (face to face) or one inside the other (sharing a
+                // face: one reading with a layer more than the other), as thick as one wall.
+                let mid_j = (wj.a + wj.b) * 0.5;
+                let off = (mid_j - wi.a).cross(u);
+                let (lo, hi) = ((-wi.thickness / 2.0).min(off - wj.thickness / 2.0), (wi.thickness / 2.0).max(off + wj.thickness / 2.0));
+                let gap = (off - wj.thickness / 2.0 - wi.thickness / 2.0).max(-wi.thickness / 2.0 - off - wj.thickness / 2.0);
+                if gap > tol || hi - lo > most || !(hi - lo).is_finite() {
+                    continue;
+                }
+                // Side by side, the other reading is a layer only when no thicker than a layer (a
+                // wall back to back with another, a bath's wet wall against a demising wall, stays
+                // a wall); one inside the other is one wall however thick.
+                let inside = (off - wj.thickness / 2.0) >= -wi.thickness / 2.0 - tol && (off + wj.thickness / 2.0) <= wi.thickness / 2.0 + tol;
+                if !inside && wj.thickness > (LAYER_MAX_IN + LAYER_SLACK_IN) * k {
+                    continue;
+                }
+                let (s0, s1) = {
+                    let (x, y) = ((wj.a - wi.a).dot(u), (wj.b - wi.a).dot(u));
+                    (x.min(y), x.max(y))
+                };
+                let overlap = s1.min(li) - s0.max(0.0);
+                if overlap < STACKED_SHARE * lj {
+                    continue;
+                }
+                let reading = (wj.a, wj.b, wj.thickness);
+                if overlap >= STACKED_SHARE * li {
+                    // One wall over both: from the far face of one to the far face of the other,
+                    // over both their lengths.
+                    let centre = (lo + hi) / 2.0;
+                    let normal = Vec2::new(-u.y, u.x);
+                    let (t0, t1) = (s0.min(0.0), s1.max(li));
+                    let base = wi.a + normal * (-centre);
+                    let thickness = hi - lo;
+                    if let Some(w) = walls.get_mut(i) {
+                        // `cross(u)` above is (p - a) × u: positive to the right of a→b.
+                        w.a = base + u * t0;
+                        w.b = base + u * t1;
+                        w.thickness = thickness;
+                    }
+                }
+                if let Some(g) = gone.get_mut(j) {
+                    *g = true;
+                }
+                joined.push(reading);
+                changed = true;
+            }
+        }
+        let mut it = gone.iter();
+        walls.retain(|_| !it.next().copied().unwrap_or(false));
+    }
+    joined
+}
+
 /// Joins the walls that are pieces of one: on one centreline, of one thickness, type and height,
 /// overlapping, touching or a joint apart (at most [`JOINT_MAX_IN`]). A wall drawn unit by unit
 /// whose faces were found piece by piece is one wall between its corners and openings, so its
@@ -3642,6 +3753,26 @@ fn plan_level_with(
     if slivers > 0 {
         notes.push(format!("{}: {slivers} line pairs between a thin outline (trim, a shelf) and another wall's face left out.", level.name));
     }
+    // A dimension string run beside a wall (or a toilet partition) pairs with its face: a line
+    // with ticks across it is a dimension's, no wall's face (Q6713). Taken out before the strings
+    // below, which a dimension line paired with a wall's face would pass for (and take the wall
+    // with them as an extension line across them).
+    let dimension = dimension_lines(&segs, &tick_strokes(d, &ents, k), &dimension_figures(d, &ents), k);
+    let extension = extension_lines(&segs, &dimension, k);
+    // A pair with a face on a dimension line, or both on extension lines (a wall's face may run
+    // through a dimension's tick, but never both its faces).
+    let on_dimension = |f: usize| dimension.get(f).is_some_and(Option::is_some);
+    let on_extension = |f: usize| extension.get(f).copied().unwrap_or(false);
+    let dimension_pair = |p: &super::perceive::geometry::Pair| {
+        let [f0, f1] = p.faces;
+        on_dimension(f0) || on_dimension(f1) || (on_extension(f0) && on_extension(f1))
+    };
+    let both_dimension = |p: &super::perceive::geometry::Pair| {
+        let [f0, f1] = p.faces;
+        (on_dimension(f0) || on_extension(f0)) && (on_dimension(f1) || on_extension(f1))
+    };
+    let before_dim = found.len();
+    found.retain(|p| !dimension_pair(p) || both_dimension(p));
     // Two dimension strings side by side pair up like a wall's faces, and their extension lines too.
     let figures: Vec<Vec2> = ents
         .iter()
@@ -3653,6 +3784,21 @@ fn plan_level_with(
     let strings = drop_dimension_strings(&mut found, &figures, k);
     if strings > 0 {
         notes.push(format!("{}: {strings} line pairs of dimension strings and their extension lines not taken for walls.", level.name));
+    }
+    found.retain(|p| !dimension_pair(p));
+    let dim_pairs = before_dim.saturating_sub(strings).saturating_sub(found.len());
+    squat.retain(|p| !dimension_pair(p));
+    if dim_pairs > 0 {
+        notes.push(format!("{}: {dim_pairs} line pairs with a face on a dimension line (ticks across it) not taken for walls.", level.name));
+    }
+    // Two thin panels side by side (a toilet partition and the leaf beside it) pair up like a
+    // thin wall's faces: the air between them (Q6713).
+    let panels = drop_between_panels(&segs, &mut found, &lim, k);
+    if panels > 0 {
+        notes.push(format!(
+            "{}: {panels} line pairs between two thin panels (toilet partitions, a leaf against its partition) not taken for walls.",
+            level.name
+        ));
     }
     // Equipment and fixtures drawn on the plan (a through-wall unit, a tub, a counter, a tag's
     // frame) pair up like walls: a pair in an outline holding lettering, a fill or an inner
@@ -3669,6 +3815,9 @@ fn plan_level_with(
     // A stair drawn as linework (no stair block): its tread lines a tread apart pair up like a
     // wall's faces. They are the stair's, read by the stair reader (Q6429).
     let treads = drop_stair_treads(&segs, &mut found, k);
+    // Nor are short pairs side by side in a ladder (a flight's tread lines between a stringer and
+    // the wall) jambs.
+    drop_ladders(&mut squat, k);
     if treads > 0 {
         notes.push(format!("{}: {treads} line pairs of stair treads (a flight's tread lines) not taken for walls.", level.name));
     }
@@ -3751,7 +3900,7 @@ fn plan_level_with(
         return pl;
     }
     let kept: std::collections::HashSet<[usize; 2]> = found.iter().map(|p| p.faces).collect();
-    let set_aside: Vec<(Vec2, Vec2, f64)> = read_as.iter().filter(|r| !kept.contains(&r.0)).map(|r| (r.1, r.2, r.3)).collect();
+    let mut set_aside: Vec<(Vec2, Vec2, f64)> = read_as.iter().filter(|r| !kept.contains(&r.0)).map(|r| (r.1, r.2, r.3)).collect();
     // Each wall once: the most confident, longest reading of each (the order `pairs` gives).
     // Pens never reorder the walls (Q6818: taking every heavy reading first let a heavy face
     // paired with the next wall's face take that wall's place); a heavier reading of a wall
@@ -3811,11 +3960,24 @@ fn plan_level_with(
     if pieces > 0 {
         notes.push(format!("{}: {pieces} wall pieces in line joined into the walls they're part of.", level.name));
     }
+    // One wall drawn with its layers (studs and sheathing, a furring, a lining, a veneer) reads as
+    // walls face to face: one wall (Q6713).
+    let layers = join_stacked_layers(&mut pl.walls, k);
+    let stacked = layers.len();
+    // The layers' readings are part of their walls: no short pair over one is a jamb.
+    set_aside.extend(layers);
+    if stacked > 0 {
+        notes.push(format!(
+            "{}: {stacked} walls face to face with another (one wall's layers: sheathing, a furring, a lining) joined into it.",
+            level.name
+        ));
+    }
     // A level drawn on a sheet among others (its region): what pairs up outside the building is
     // no wall (grid lines out to their bubbles, dimension strings, match lines, the border).
     if let Some(region) = level.region {
         let before = pl.walls.len();
-        keep_building(&mut pl.walls, region, upf);
+        let shell = g.spec.as_ref().and_then(|sp| sp.shells.get(&level.name)).map_or(&[][..], Vec::as_slice);
+        keep_building(&mut pl.walls, region, upf, shell);
         if pl.walls.len() < before {
             notes.push(format!("{}: {} line pairs outside the building left out (grids, dimensions, border).", level.name, before - pl.walls.len()));
         }
@@ -6855,6 +7017,399 @@ fn drop_dimension_strings(found: &mut Vec<super::perceive::geometry::Pair>, figu
     before - found.len()
 }
 
+/// A dimension line's tick (its architectural terminator: a short slash across the line at each
+/// extension line): this long, at least and at most, inches of the building (a 1/16" to 1/8"
+/// printed slash on a 1/8" to 1/2" plan).
+const TICK_LEN_IN: (f64, f64) = (1.5, 14.0);
+/// A tick crosses its line at 45°: between these angles, degrees (a wall's crossing lines run
+/// square to it).
+const TICK_ANGLE_DEG: (f64, f64) = (25.0, 65.0);
+/// A tick's middle lies on its line: this far off it at most, inches.
+const TICK_ON_LINE_IN: f64 = 0.75;
+/// Ticks this close along the line are one tick (drawn as two strokes, a heavy one as several),
+/// inches.
+const TICK_SAME_IN: f64 = 1.0;
+/// An extension line runs square to its dimension line: this far off square at most, degrees.
+const EXTENSION_SQUARE_DEG: f64 = 3.0;
+
+/// A dimension's figure is lettered along its line: its middle at most this many of its text
+/// heights off the line.
+const FIGURE_OFF_LINE_HEIGHTS: f64 = 2.0;
+/// A figure runs along its line: its baseline this far off the line's direction at most, degrees.
+const FIGURE_ALONG_DEG: f64 = 10.0;
+
+/// A dimension figure on the plan (`12'-6"`): its middle, the direction its letters run and its
+/// text height.
+pub(crate) struct Figure {
+    pub at: Vec2,
+    pub dir: Vec2,
+    pub height: f64,
+}
+
+/// A text that starts with a measurement (`12'-6"`, `4 1/2"`, `6 1/2" CL OF BOLLARD`,
+/// `3'-4"x7'-2" R.O.`): what a dimension's figure reads, its note after it or not.
+fn starts_with_measurement(e: &Entity) -> bool {
+    let value = match &e.kind {
+        EntityKind::Text(t) => t.value.clone(),
+        EntityKind::MText(t) => cadaddy_fonts::plain_mtext(&t.contents),
+        _ => return false,
+    };
+    let head: String = value.trim().chars().take_while(|c| c.is_ascii_digit() || matches!(c, ' ' | '/' | '-' | '.' | '\'' | '"')).collect();
+    head.starts_with(|c: char| c.is_ascii_digit()) && head.contains(['\'', '"'])
+}
+
+/// The dimension figures among `ents` ([`starts_with_measurement`]).
+fn dimension_figures(d: &Drawing, ents: &[&Arc<Entity>]) -> Vec<Figure> {
+    ents.iter()
+        .filter(|e| starts_with_measurement(e))
+        .filter_map(|e| {
+            let (rotation, height) = match &e.kind {
+                EntityKind::Text(t) => (t.rotation, t.height),
+                EntityKind::MText(t) => (t.rotation, t.height),
+                _ => return None,
+            };
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            (!b.is_empty() && rotation.is_finite() && height.is_finite() && height > 0.0).then(|| Figure {
+                at: b.center(),
+                dir: Vec2::new(rotation.cos(), rotation.sin()),
+                height,
+            })
+        })
+        .take(MAX_OBJECTS)
+        .collect()
+}
+
+/// The lines among `segs` that are dimension lines (Q6713): two or more ticks (short strokes among
+/// `strokes` crossing the line at about 45°, their middles on it) along it, and a dimension's
+/// figure lettered along it between its first and last tick. A wall's face never is: a hatch's
+/// slashes stop at the face, and the ticks of a dimension drawn up to the face (no extension
+/// line) sit on it with their figures lettered square to it.
+fn dimension_lines(
+    segs: &[super::perceive::geometry::Seg],
+    strokes: &[super::perceive::geometry::Seg],
+    figures: &[Figure],
+    k: f64,
+) -> Vec<Option<Vec<f64>>> {
+    let mut out = vec![None; segs.len()];
+    let (lo, hi) = (TICK_LEN_IN.0 * k, TICK_LEN_IN.1 * k);
+    let ticks: Vec<(Vec2, Vec2)> = strokes
+        .iter()
+        .filter(|s| {
+            let len = s.a.dist(s.b);
+            len >= lo && len <= hi
+        })
+        .map(|s| (s.a.mid(s.b), (s.b - s.a) * (1.0 / s.a.dist(s.b))))
+        .collect();
+    if ticks.is_empty() || figures.is_empty() || !hi.is_finite() || hi <= 0.0 {
+        return out;
+    }
+    // The ticks by grid cell (a tick's length a side), so each line looks only along itself.
+    let cell = hi;
+    let key = |p: Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, (m, _)) in ticks.iter().enumerate() {
+        grid.entry(key(*m)).or_default().push(i);
+    }
+    let (sin_lo, sin_hi) = (TICK_ANGLE_DEG.0.to_radians().sin(), TICK_ANGLE_DEG.1.to_radians().sin());
+    let on = TICK_ON_LINE_IN * k;
+    for (si, s) in segs.iter().enumerate() {
+        let len = s.a.dist(s.b);
+        if !len.is_finite() || len <= 2.0 * lo {
+            continue;
+        }
+        let u = (s.b - s.a) * (1.0 / len);
+        // Where along the line its ticks sit (a tick at an end of it counts: the line stops at
+        // its last tick, or just past it).
+        let mut at: Vec<f64> = Vec::new();
+        let steps = ((len / cell).ceil() as usize).min(1 << 16);
+        let (mut seen, mut cells) = (std::collections::HashSet::new(), Vec::new());
+        for n in 0..=steps {
+            let (cx, cy) = key(s.a + u * (len * n as f64 / steps.max(1) as f64));
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if seen.insert((cx + dx, cy + dy)) {
+                        cells.push((cx + dx, cy + dy));
+                    }
+                }
+            }
+        }
+        for c in cells {
+            for &i in grid.get(&c).into_iter().flatten() {
+                let Some(&(m, dir)) = ticks.get(i) else { continue };
+                let along = (m - s.a).dot(u);
+                let off = (m - s.a).cross(u).abs();
+                let sin = dir.cross(u).abs();
+                // Ticks a tick's length past its ends too: an extension line there is the next
+                // dimension's in the string, drawn as its own line.
+                if off <= on && along >= -hi && along <= len + hi && sin >= sin_lo && sin <= sin_hi {
+                    at.push(along);
+                }
+            }
+        }
+        at.sort_by(f64::total_cmp);
+        let mut own: Vec<f64> = at.iter().copied().filter(|x| *x >= -on && *x <= len + on).collect();
+        own.dedup_by(|b, a| (*b - *a).abs() <= TICK_SAME_IN * k);
+        at.dedup_by(|b, a| (*b - *a).abs() <= TICK_SAME_IN * k);
+        let (Some(&first), Some(&last)) = (own.first(), own.last()) else { continue };
+        let sin_along = FIGURE_ALONG_DEG.to_radians().sin();
+        let lettered = || {
+            figures.iter().any(|f| {
+                let along = (f.at - s.a).dot(u);
+                f.dir.cross(u).abs() <= sin_along
+                    && (f.at - s.a).cross(u).abs() <= FIGURE_OFF_LINE_HEIGHTS * f.height
+                    && along >= first
+                    && along <= last
+            })
+        };
+        if own.len() >= 2 && lettered() {
+            out[si] = Some(at);
+        }
+    }
+    out
+}
+
+/// The lines among `segs` that are a dimension's extension lines (Q6713): square to a dimension
+/// line (`dimension`: its ticks along it), crossing it at one of its ticks and ending just past it
+/// (a tick's length at most). A wall's face drawn up to a dimension's tick runs on past it.
+fn extension_lines(segs: &[super::perceive::geometry::Seg], dimension: &[Option<Vec<f64>>], k: f64) -> Vec<bool> {
+    let mut out = vec![false; segs.len()];
+    let lines: Vec<(&super::perceive::geometry::Seg, &Vec<f64>)> =
+        segs.iter().zip(dimension).filter_map(|(s, d)| d.as_ref().map(|t| (s, t))).take(MAX_OBJECTS).collect();
+    if lines.is_empty() {
+        return out;
+    }
+    let past = TICK_LEN_IN.1 * k;
+    let square = EXTENSION_SQUARE_DEG.to_radians().sin();
+    for (si, s) in segs.iter().enumerate() {
+        let len = s.a.dist(s.b);
+        if !len.is_finite() || len <= 1e-9 {
+            continue;
+        }
+        let v = (s.b - s.a) * (1.0 / len);
+        out[si] = lines.iter().any(|(dl, ticks)| {
+            let dlen = dl.a.dist(dl.b);
+            if dlen <= 1e-9 {
+                return false;
+            }
+            let u = (dl.b - dl.a) * (1.0 / dlen);
+            if v.dot(u).abs() > square {
+                return false;
+            }
+            // How far each end of the line is off the dimension line (signed), and where it
+            // crosses it.
+            let (oa, ob) = ((s.a - dl.a).cross(u), (s.b - dl.a).cross(u));
+            let near = oa.abs().min(ob.abs());
+            if near > past || (oa.abs() > past) == (ob.abs() > past) {
+                return false;
+            }
+            let t = if (ob - oa).abs() > 1e-12 { oa / (oa - ob) } else { 0.0 };
+            let along = (s.a + (s.b - s.a) * t - dl.a).dot(u);
+            ticks.iter().any(|&x| (x - along).abs() <= TICK_SAME_IN * k)
+        });
+    }
+    out
+}
+
+/// A thin panel (a toilet partition, a door leaf drawn open, a grab bar, a shelf) is drawn as two
+/// lines closer than any wall is thick: at least this far apart (and under the wall limits'
+/// `min_thick`), inches.
+const PANEL_MIN_IN: f64 = 0.25;
+/// Two panels stand closer than this, inches: the air between them (a leaf against its
+/// partition's pilaster, two partitions) pairs up like a wall's faces. No wall is this thin with
+/// a panel's line along each of its faces (a stud wall drawn with its boards reads the boards'
+/// outer lines as its faces).
+const PANEL_AIR_MAX_IN: f64 = 4.0;
+/// A panel's other line runs along the face this share of the pair at least.
+const PANEL_ALONG_SHARE: f64 = 0.5;
+
+/// Line pairs that are no wall (Q6713): thinner than [`PANEL_AIR_MAX_IN`], with each face a thin
+/// panel's line (another line along it closer than any wall is thick), one of the panels standing
+/// outside the pair or no wall's core between the panels: the air between two panels (a toilet
+/// partition's and a leaf's, two partitions'), or that and the panels. A thin wall drawn with its
+/// boards' lines inside its faces (its studs between them) stays. How many were dropped.
+fn drop_between_panels(
+    segs: &[super::perceive::geometry::Seg],
+    found: &mut Vec<super::perceive::geometry::Pair>,
+    lim: &super::perceive::geometry::Limits,
+    k: f64,
+) -> usize {
+    let air = PANEL_AIR_MAX_IN * k;
+    if !found.iter().any(|p| p.thickness < air) {
+        return 0;
+    }
+    let (near, far) = (PANEL_MIN_IN * k, lim.min_thick);
+    if !(far > near && near > 0.0) {
+        return 0;
+    }
+    // The lines by direction (half a degree) and by where they cross their normal (a panel's
+    // width a step): a panel's other line is in the same or the next bucket.
+    let key = |sg: &super::perceive::geometry::Seg| -> Option<(i64, i64)> {
+        let d = sg.b - sg.a;
+        let ang = d.y.atan2(d.x).to_degrees().rem_euclid(180.0);
+        let bucket = (ang * 2.0).round() as i64 % 360;
+        let th = (bucket as f64 / 2.0).to_radians();
+        let off = Vec2::new(-th.sin(), th.cos()).dot(sg.a);
+        off.is_finite().then(|| (bucket, (off / far).floor() as i64))
+    };
+    let mut buckets: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, sg) in segs.iter().enumerate() {
+        if let Some(k) = key(sg) {
+            buckets.entry(k).or_default().push(i);
+        }
+    }
+    // The panels' other lines beside face `f` of a pair: how far each is from it, toward the
+    // pair's other face `o` (negative: outside the pair).
+    let partners = |f: usize, o: usize, length: f64| -> Vec<f64> {
+        let mut out = Vec::new();
+        let (Some(fs), Some(os), Some((b, c))) = (segs.get(f), segs.get(o), segs.get(f).and_then(key)) else { return out };
+        let len = fs.a.dist(fs.b);
+        if len <= 1e-9 {
+            return out;
+        }
+        let u = (fs.b - fs.a) * (1.0 / len);
+        let toward = (os.a.mid(os.b) - fs.a).cross(u).signum();
+        for db in -1..=1 {
+            for dc in -1..=1 {
+                for &q in buckets.get(&((b + db).rem_euclid(360), c + dc)).into_iter().flatten() {
+                    let Some(qs) = segs.get(q).filter(|_| q != f && q != o) else { continue };
+                    let qlen = qs.a.dist(qs.b);
+                    if qlen <= 1e-9 || ((qs.b - qs.a) * (1.0 / qlen)).cross(u).abs() > 0.02 {
+                        continue;
+                    }
+                    let off = (qs.a.mid(qs.b) - fs.a).cross(u);
+                    if off.abs() < near || off.abs() >= far {
+                        continue;
+                    }
+                    let (x0, x1) = {
+                        let (x, y) = ((qs.a - fs.a).dot(u), (qs.b - fs.a).dot(u));
+                        (x.min(y), x.max(y))
+                    };
+                    if x1.min(len) - x0.max(0.0) >= PANEL_ALONG_SHARE * length.min(len) && out.len() < 8 {
+                        out.push(off * toward);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let before = found.len();
+    found.retain(|p| {
+        if p.thickness >= air {
+            return true;
+        }
+        let [f0, f1] = p.faces;
+        let (in0, in1) = (partners(f0, f1, p.length), partners(f1, f0, p.length));
+        if in0.is_empty() || in1.is_empty() {
+            return true;
+        }
+        // A panel standing outside the pair, or the two panels' inner lines closer than any
+        // wall's core (a wall drawn with its boards' lines inside its faces has its studs between).
+        let outside = in0.iter().chain(&in1).any(|o| *o < 0.0);
+        let core = in0.iter().filter(|o| **o > 0.0).any(|a| in1.iter().filter(|o| **o > 0.0).any(|b| p.thickness - a - b < lim.min_thick));
+        !(outside || core)
+    });
+    before - found.len()
+}
+
+/// The strokes a dimension's ticks may be drawn with: the lines and polylines, and the edges of
+/// small filled shapes (a print's heavy slash arrives as a fill, two thin triangles), also inside
+/// the blocks placed on the plan (a print's symbol reader can take a tick beside a device into
+/// the device's block).
+fn tick_strokes(d: &Drawing, ents: &[&Arc<Entity>], k: f64) -> Vec<super::perceive::geometry::Seg> {
+    let inside: Vec<Arc<Entity>> = ents
+        .iter()
+        .filter(|e| matches!(e.kind, EntityKind::Insert(_)))
+        .filter_map(|e| super::modify::explode_kind(d, e))
+        .flatten()
+        .filter(|e| !matches!(e.kind, EntityKind::Insert(_)))
+        .take(MAX_OBJECTS)
+        .map(Arc::new)
+        .collect();
+    let ents: Vec<&Arc<Entity>> = ents.iter().copied().chain(inside.iter()).collect();
+    let mut out = super::perceive::geometry::segments(&ents);
+    let most = TICK_LEN_IN.1 * k;
+    for e in &ents {
+        if out.len() >= MAX_OBJECTS {
+            break;
+        }
+        let EntityKind::Hatch(h) = &e.kind else { continue };
+        for l in &h.loops {
+            let pts: Vec<Vec2> = l.vertices.iter().map(|v| v.p).filter(|p| p.is_finite()).collect();
+            let small = pts.iter().all(|p| pts.iter().all(|q| p.dist(*q) <= most));
+            if pts.len() < 3 || pts.len() > 8 || !small {
+                continue;
+            }
+            for (a, b) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+                if a.dist(*b) > 1e-9 {
+                    out.push(super::perceive::geometry::Seg {
+                        a: *a,
+                        b: *b,
+                        layer: e.common.layer.to_string(),
+                        outline_width: f64::INFINITY,
+                        unit_run: false,
+                        weight: 0,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Short pairs side by side at least this many, each sharing a face with the next and all as
+/// thick (within [`LADDER_SAME_SHARE`]) and at least [`LADDER_STEP_IN`], are a ladder.
+const LADDER_RUNGS: usize = 4;
+const LADDER_SAME_SHARE: f64 = 0.1;
+/// A ladder's rungs (a flight's treads) stand at least this far apart, inches: a wall's layer
+/// lines don't.
+const LADDER_STEP_IN: f64 = 6.0;
+
+/// Drops the short face pairs (`squat`) that stand in a ladder (Q6713): [`LADDER_RUNGS`] or more
+/// side by side, each sharing a face with the next, all as thick and a step apart (a flight's
+/// tread lines between a stringer and the wall). A jamb is no rung of one (a jamb drawn with its
+/// layers shares faces with its layers' pairs, unevenly and closer). `k` is drawing units per
+/// inch. How many were dropped.
+fn drop_ladders(squat: &mut Vec<super::perceive::geometry::Pair>, k: f64) -> usize {
+    let mut parent: Vec<usize> = (0..squat.len()).collect();
+    let mut by_face: HashMap<usize, usize> = HashMap::new();
+    for (i, p) in squat.iter().enumerate() {
+        for f in p.faces {
+            match by_face.get(&f).copied() {
+                Some(j) => {
+                    let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                    if ri != rj
+                        && let Some(x) = parent.get_mut(ri)
+                    {
+                        *x = rj;
+                    }
+                }
+                None => {
+                    by_face.insert(f, i);
+                }
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..squat.len()).map(|i| root(&mut parent, i)).collect();
+    // Each group's size and its thinnest and thickest pair.
+    let mut group: HashMap<usize, (usize, f64, f64)> = HashMap::new();
+    for (r, p) in roots.iter().zip(squat.iter()) {
+        let e = group.entry(*r).or_insert((0, f64::INFINITY, 0.0));
+        e.0 += 1;
+        e.1 = e.1.min(p.thickness);
+        e.2 = e.2.max(p.thickness);
+    }
+    let ladder =
+        |r: &usize| group.get(r).is_some_and(|&(n, lo, hi)| n >= LADDER_RUNGS && lo >= LADDER_STEP_IN * k && hi <= lo * (1.0 + LADDER_SAME_SHARE));
+    let before = squat.len();
+    let mut n = 0;
+    squat.retain(|_| {
+        let keep = !roots.get(n).is_some_and(ladder);
+        n += 1;
+        keep
+    });
+    before - squat.len()
+}
+
 /// Line pairs that are no wall: both faces tread lines of one stair flight
 /// ([`super::stairs::tread_lines`]: a row of four or more equal lines a tread apart, stopping on
 /// the stringers or the enclosure's walls at both ends). How many were dropped.
@@ -6881,7 +7436,7 @@ pub(crate) fn drop_stair_treads(segs: &[super::perceive::geometry::Seg], found: 
 /// beside the building, the border and the title block. A stack of walls side by side all
 /// running one way (rows of a table, stripes: no corner) is no building either. A cluster drawn at a larger scale (its
 /// walls [`ENLARGED_THICKER`] the largest cluster's or more) is an enlarged view and goes too.
-fn keep_building(walls: &mut Vec<PlanWall>, region: [f64; 4], upf: f64) {
+fn keep_building(walls: &mut Vec<PlanWall>, region: [f64; 4], upf: f64, shell: &[[f64; 4]]) {
     let span = (region[2] - region[0]).abs().max((region[3] - region[1]).abs());
     let link = 4.0 * upf;
     if !(span.is_finite() && span > 0.0 && link.is_finite() && link > 0.0) || walls.len() < 4 || walls.len() > MAX_CLUSTERED {
@@ -7007,6 +7562,77 @@ fn keep_building(walls: &mut Vec<PlanWall>, region: [f64; 4], upf: f64) {
     if b.is_empty() {
         return;
     }
+    // A small building alone in its region can have no short walls along a side (its sides all
+    // longer than the short walls above): the storey's shell is the building too, and so is a
+    // long wall whose ends both meet walls (a corner, a tee, or in line with one across an
+    // opening) and that meets a wall of the building's (Q6713). A grid line runs on past the
+    // building to its bubble, a dimension string to its extension lines, and the border meets
+    // nothing.
+    for r in shell {
+        b = b.union(&cadaddy_geom::Bounds2::from_points([Vec2::new(r[0], r[1]), Vec2::new(r[2], r[3])]));
+    }
+    let mut kept: Vec<bool> = vec![false; walls.len()];
+    for (k, &i) in short.iter().enumerate() {
+        let r = roots.get(k).copied().unwrap_or(k);
+        if length.get(&r).copied().unwrap_or(0.0) >= 0.1 * largest
+            && !one_way(r)
+            && !enlarged(r)
+            && let Some(x) = kept.get_mut(i)
+        {
+            *x = true;
+        }
+    }
+    // Whether the end `p` of wall `w` meets wall `o`: on it (within its half thickness and the
+    // reach), or `o` in line with `w` beyond `p` across an opening.
+    let meets = |p: Vec2, w: &PlanWall, o: &PlanWall| {
+        let reach = (2.0 * w.thickness).max(upf);
+        if seg_dist(p, o.a, o.b) <= reach + o.thickness / 2.0 {
+            return true;
+        }
+        let (lw, lo) = (w.a.dist(w.b), o.a.dist(o.b));
+        if lw <= 1e-9 || lo <= 1e-9 {
+            return false;
+        }
+        let (u, v) = ((w.b - w.a) * (1.0 / lw), (o.b - o.a) * (1.0 / lo));
+        let off = ((o.a.mid(o.b)) - w.a).cross(u).abs();
+        u.cross(v).abs() <= 0.02 && off <= (w.thickness + o.thickness) / 2.0 && seg_dist(p, o.a, o.b) <= LONG_WALL_OPENING_FT * upf
+    };
+    let long: Vec<usize> = (0..walls.len()).filter(|i| short.binary_search(i).is_err()).collect();
+    let mut compared = 0usize;
+    'rounds: for _ in 0..LONG_WALL_ROUNDS {
+        let mut grew = false;
+        for &i in &long {
+            let Some(w) = walls.get(i).filter(|_| !kept.get(i).copied().unwrap_or(true)) else { continue };
+            compared += 3 * walls.len();
+            if compared > MAX_LONG_WALL_TESTS {
+                break 'rounds;
+            }
+            let meet = |p: Vec2| -> (bool, bool) {
+                let (mut any, mut own) = (false, false);
+                for (j, o) in walls.iter().enumerate() {
+                    if j != i && meets(p, w, o) {
+                        any = true;
+                        own |= kept.get(j).copied().unwrap_or(false);
+                    }
+                }
+                (any, own)
+            };
+            let ((a_any, a_own), (b_any, b_own)) = (meet(w.a), meet(w.b));
+            // Or a wall of the building's ending on it (a tee into it).
+            let teed =
+                || walls.iter().enumerate().any(|(j, o)| j != i && kept.get(j).copied().unwrap_or(false) && (meets(o.a, o, w) || meets(o.b, o, w)));
+            if a_any && b_any && (a_own || b_own || teed()) {
+                b = b.union(&cadaddy_geom::Bounds2::from_points([w.a, w.b]));
+                if let Some(x) = kept.get_mut(i) {
+                    *x = true;
+                }
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
     let inside = |p: Vec2, m: f64| p.x >= b.min.x - m && p.x <= b.max.x + m && p.y >= b.min.y - m && p.y <= b.max.y + m;
     let mut n = 0;
     walls.retain(|w| {
@@ -7016,6 +7642,15 @@ fn keep_building(walls: &mut Vec<PlanWall>, region: [f64; 4], upf: f64) {
         !gone && inside(w.a, m) && inside(w.b, m)
     });
 }
+
+/// Rounds of taking long walls meeting the building's walls into it (each round reaches one wall
+/// further from the short walls' clusters).
+const LONG_WALL_ROUNDS: usize = 6;
+/// A long wall meets a wall in line with it across an opening at most this wide, feet (the widest
+/// gap the shell closes).
+const LONG_WALL_OPENING_FT: f64 = 10.0;
+/// Most wall pairs weighed for long walls meeting the building (hostile drawings).
+const MAX_LONG_WALL_TESTS: usize = 20_000_000;
 
 /// Walls within this of one direction (degrees) run one way: a cluster of them turns no corner.
 const ONE_WAY_DEG: f64 = 10.0;
@@ -9717,7 +10352,7 @@ mod tests {
             let y = 700.0 + 8.0 * f64::from(k);
             walls.push(w((500.0, y), (800.0, y)));
         }
-        keep_building(&mut walls, [0.0, 0.0, 1000.0, 1000.0], 12.0);
+        keep_building(&mut walls, [0.0, 0.0, 1000.0, 1000.0], 12.0, &[]);
         assert_eq!(walls.len(), rooms, "the rows go, the rooms stay: {:?}", walls.iter().map(|x| (x.a, x.b)).collect::<Vec<_>>());
     }
 
@@ -10108,5 +10743,189 @@ mod tests {
         assert!(got.as_ref().is_some_and(|(lo, _, _)| (lo - 90.0).abs() < 0.5), "{got:?} {notes:#?}");
         assert!(!pl.walls.iter().any(|w| w.basis.is_some_and(|b| b == above::NOTED_HEAD_WHY)), "not built twice: {:?}", wall_lines(&pl));
         assert!(notes.iter().any(|n| n.contains("with a header already")), "{notes:#?}");
+    }
+    /// Q6713: the walls planned on a 30' x 20' room of 8" walls (inches, on the wall layer) with
+    /// what `extra` draws in or round it.
+    fn planned_room_with(extra: &dyn Fn(&mut dyn FnMut(EntityKind))) -> Vec<PlanWall> {
+        let mut d = Drawing::new_imperial();
+        let mut add = |kind: EntityKind| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(h, kind);
+            e.common.layer = "A-WALL".into();
+            d.model.push(e);
+        };
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        for (x0, y0, x1, y1) in [(0.0, 0.0, 360.0, 240.0), (8.0, 8.0, 352.0, 232.0)] {
+            for (a, b) in [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))] {
+                add(line(a, b));
+            }
+        }
+        extra(&mut add);
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
+        plan_level(&d, &g, &level, 12.0, &mut Vec::new()).walls
+    }
+
+    fn q6713_line(a: (f64, f64), b: (f64, f64)) -> EntityKind {
+        EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) })
+    }
+
+    fn q6713_listed(walls: &[PlanWall]) -> String {
+        walls.iter().map(|w| format!("{:?}-{:?} {:.1}", w.a, w.b, w.thickness)).collect::<Vec<_>>().join("; ")
+    }
+
+    #[test]
+    fn a_dimension_string_beside_a_wall_is_no_wall() {
+        assert_eq!(planned_room_with(&|_| {}).len(), 4);
+        // The room's length dimensioned 10" below its south wall: the dimension line, a tick
+        // (a 45° slash) at each end and its figure lettered over the line. Before Q6713 the line
+        // and the wall's outside face read as a 10" wall.
+        let walls = planned_room_with(&|add| {
+            add(q6713_line((-6.0, -10.0), (366.0, -10.0)));
+            for x in [0.0, 360.0] {
+                add(q6713_line((x - 2.0, -12.0), (x + 2.0, -8.0)));
+                add(q6713_line((x, -2.0), (x, -14.0)));
+            }
+            add(EntityKind::Text(cadaddy_doc::Text {
+                insert: Vec3::new(170.0, -8.0, 0.0),
+                align_pt: None,
+                height: 4.0,
+                value: "30'-0\"".into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: Default::default(),
+                valign: Default::default(),
+            }));
+        });
+        assert_eq!(walls.len(), 4, "{}", q6713_listed(&walls));
+        assert!(walls.iter().all(|w| (w.thickness - 8.0).abs() < 0.1), "{}", q6713_listed(&walls));
+        // The same line with no ticks and no figure is a wall's other face (a wall it is).
+        let walls = planned_room_with(&|add| add(q6713_line((-6.0, -10.0), (366.0, -10.0))));
+        assert!(walls.len() > 4 || walls.iter().any(|w| w.thickness > 9.0), "{}", q6713_listed(&walls));
+    }
+
+    #[test]
+    fn a_toilet_partition_and_the_leaf_beside_it_are_no_wall() {
+        // A partition panel (two lines 1" apart, 5' from the north wall's inside face) with its
+        // stall door's leaf (a 1" outline) 1" beside it and the door's swing: the leaf's outer
+        // line and the panel's far line read as a 3" wall before Q6713.
+        let walls = planned_room_with(&|add| {
+            for x in [100.0, 101.0] {
+                add(q6713_line((x, 232.0), (x, 172.0)));
+            }
+            add(EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: [(98.0, 202.0), (99.0, 202.0), (99.0, 178.0), (98.0, 178.0)]
+                    .iter()
+                    .map(|&(x, y)| cadaddy_geom::PolyVertex { p: Vec2::new(x, y), bulge: 0.0, start_width: 0.0, end_width: 0.0 })
+                    .collect(),
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }));
+            add(EntityKind::Arc(cadaddy_doc::Arc {
+                center: Vec3::new(98.5, 178.0, 0.0),
+                radius: 24.0,
+                start: std::f64::consts::PI,
+                end: 1.5 * std::f64::consts::PI,
+            }));
+        });
+        assert_eq!(walls.len(), 4, "{}", q6713_listed(&walls));
+    }
+
+    #[test]
+    fn a_lining_against_a_wall_is_its_layer_and_a_wall_back_to_back_stays() {
+        // A 1" plywood lining on furring 2" off the west wall's inside face, wall to wall: the
+        // lining's far line and the wall's face read as a 3" wall beside it before Q6713.
+        let walls = planned_room_with(&|add| {
+            for x in [10.0, 11.0] {
+                add(q6713_line((x, 8.0), (x, 232.0)));
+            }
+        });
+        assert_eq!(walls.len(), 4, "{}", q6713_listed(&walls));
+        assert!(walls.iter().any(|w| (w.thickness - 11.0).abs() < 0.1), "the west wall with its lining: {}", q6713_listed(&walls));
+        // A 4¾" partition built against it wall to wall (a chase wall) stands on its own: two walls.
+        let walls = planned_room_with(&|add| add(q6713_line((12.75, 8.0), (12.75, 232.0))));
+        assert_eq!(walls.len(), 5, "{}", q6713_listed(&walls));
+    }
+
+    #[test]
+    fn a_small_buildings_long_sides_stay_with_its_rooms() {
+        let w = |a: (f64, f64), b: (f64, f64)| PlanWall {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+            thickness: 8.0,
+            top: 0.0,
+            source: Handle(0),
+            cuts: Vec::new(),
+            extra: Vec::new(),
+            wall_type: None,
+            fixed_top: false,
+            head: None,
+            basis: None,
+            edit: None,
+            faces: [0, 0],
+            fit: None,
+        };
+        // A 50' x 37'6" building alone in a 1,000" region: its four sides all longer than the
+        // short walls the building is found by (40% of the region), its rooms' walls at its west
+        // end only. Before Q6713 the sides reaching past those rooms were left out.
+        let mut walls = vec![
+            w((0.0, 0.0), (600.0, 0.0)),
+            w((600.0, 0.0), (600.0, 450.0)),
+            w((600.0, 450.0), (0.0, 450.0)),
+            w((0.0, 450.0), (0.0, 0.0)),
+            w((200.0, 0.0), (200.0, 200.0)),
+            w((0.0, 200.0), (200.0, 200.0)),
+            w((200.0, 300.0), (200.0, 450.0)),
+            w((0.0, 300.0), (200.0, 300.0)),
+        ];
+        keep_building(&mut walls, [0.0, 0.0, 1000.0, 1000.0], 12.0, &[]);
+        assert_eq!(walls.len(), 8, "{:?}", walls.iter().map(|x| (x.a, x.b)).collect::<Vec<_>>());
+        // A grid line across the sheet, its ends at its bubbles far off the building, still goes.
+        let mut walls = vec![
+            w((0.0, 0.0), (600.0, 0.0)),
+            w((600.0, 0.0), (600.0, 450.0)),
+            w((600.0, 450.0), (0.0, 450.0)),
+            w((0.0, 450.0), (0.0, 0.0)),
+            w((200.0, 0.0), (200.0, 200.0)),
+            w((0.0, 200.0), (200.0, 200.0)),
+            w((200.0, 300.0), (200.0, 450.0)),
+            w((0.0, 300.0), (200.0, 300.0)),
+            w((300.0, -300.0), (300.0, 900.0)),
+        ];
+        keep_building(&mut walls, [-50.0, -350.0, 1000.0, 1000.0], 12.0, &[]);
+        assert_eq!(walls.len(), 8, "{:?}", walls.iter().map(|x| (x.a, x.b)).collect::<Vec<_>>());
+    }
+    #[test]
+    fn short_pairs_in_a_ladder_are_treads_not_jambs() {
+        let pair = |faces: [usize; 2], y: f64, t: f64| crate::cmd::perceive::geometry::Pair {
+            layer: "A-WALL".into(),
+            c0: Vec2::new(0.0, y),
+            c1: Vec2::new(4.0, y),
+            thickness: t,
+            length: 4.0,
+            confidence: 1.0,
+            faces,
+            weights: [0, 0],
+        };
+        // A flight's tread lines between a stringer and the wall: five 11" steps side by side.
+        let mut squat: Vec<_> = (0..5).map(|i| pair([i, i + 1], 5.5 + 11.0 * i as f64, 11.0)).collect();
+        // A jamb drawn with its boards' lines: three short pairs sharing faces, unevenly close.
+        squat.push(pair([10, 11], 100.0, 0.6));
+        squat.push(pair([11, 12], 102.0, 3.5));
+        squat.push(pair([12, 13], 104.0, 0.6));
+        squat.push(pair([13, 14], 105.0, 2.0));
+        assert_eq!(drop_ladders(&mut squat, 1.0), 5);
+        assert_eq!(squat.len(), 4);
     }
 }
