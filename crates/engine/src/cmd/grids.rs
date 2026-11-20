@@ -395,7 +395,7 @@ pub(crate) fn round_path(pts: &[Vec2]) -> Option<(Vec2, f64)> {
         svuu += v * u * u;
     }
     let det = suu * svv - suv * suv;
-    if !(det.abs() > 1e-12 * (suu + svv).powi(2)) {
+    if det.is_nan() || det.abs() <= 1e-12 * (suu + svv).powi(2) {
         return None;
     }
     let (bu, bv) = (0.5 * (suuu + suvv), 0.5 * (svvv + svuu));
