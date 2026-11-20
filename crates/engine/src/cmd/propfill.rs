@@ -1670,8 +1670,9 @@ fn gang_on_one_face(d: &mut Drawing, pieces: &[HostPiece], seated: &[Seated], up
     moved
 }
 
-/// A drawn gang [`seat`] put on one face but all at one spot (each box pushed off the stretch of
-/// the face another wall is built into, to the same free end: two symbols drawn by a corner):
+/// A drawn gang [`seat`] put on one face, symbols read apart but seated at one spot (each box
+/// pushed off the stretch of the face another wall is built into, to the same free end: two
+/// symbols drawn by a corner):
 /// its devices set side by side there, the box's per-gang width apart, in the order drawn, away
 /// from where the seat pushed them from (the free side), those that stay put holding their
 /// spots. How many moved.
@@ -1681,8 +1682,12 @@ fn spread_on_one_face(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated]
     if members.iter().any(|m| m.face() != first.face()) {
         return 0;
     }
-    let stacked = members.iter().enumerate().any(|(i, a)| members.iter().skip(i + 1).any(|b| a.seat.centre.dist(b.seat.centre) < step * 0.5));
-    if !stacked {
+    // Read apart but seated at one spot; a gang with one symbol read twice (two readings of one
+    // spot, said stacked by the layout) is left as it is.
+    let pairs = || members.iter().enumerate().flat_map(|(i, a)| members.iter().skip(i + 1).map(move |b| (*a, *b)));
+    let pushed_together = pairs().any(|(a, b)| a.seat.centre.dist(b.seat.centre) < step * 0.5 && a.read.dist(b.read) >= step * 0.5);
+    let read_twice = pairs().any(|(a, b)| a.read.dist(b.read) < step * 0.5);
+    if !pushed_together || read_twice {
         return 0;
     }
     let along = first.seat.along;
