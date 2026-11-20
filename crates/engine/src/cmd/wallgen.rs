@@ -8766,7 +8766,7 @@ mod tests {
     /// about 80° with gaps between them (as a print draws a kettle's clearance), hangs no door,
     /// though a wall line read across the equipment has a gap where one of its arcs ends. A real
     /// door swing in the same wall still hangs its door. Since Q6729 every such arc was a door of
-    /// its own (R03-like sets: four to five extra doors about 1'-4" wide in a kitchen).
+    /// its own (a print set: five extra doors about 1'-4" wide in its kitchen).
     #[test]
     fn arcs_of_one_circle_with_gaps_between_them_are_no_doors() {
         // A 40' x 30' building; an inside wall line on y = 15 with two 3' gaps, at x = 10 to 13
