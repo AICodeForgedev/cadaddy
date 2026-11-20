@@ -2086,8 +2086,8 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
             let n = |a: &[(String, f64)], b: &[(String, f64)]| a.iter().filter(|(l, _)| b.iter().any(|(m, _)| m == l)).count();
             n(&e.view.grid_x, &p.read.grid_x).min(4) + n(&e.view.grid_y, &p.read.grid_y).min(4)
         };
-        // Of the view's discipline, its sub-discipline's plan first (`EP401`'s power plan on
-        // `EP101`, not the lighting plan `EL101` of the same floor: Q6802).
+        // Of the view's discipline, its sub-discipline's plan first (`EP501`'s power plan on
+        // `EP201`, not the lighting plan `EL201` of the same floor: Q6802).
         let own_sub = subdiscipline(&target);
         let same_sub = |p: &LinkPage| own_sub.is_some() && subdiscipline(&p.sheet.number) == own_sub;
         let host = host_callout.map(|(p, _)| p).or_else(|| {
@@ -2447,7 +2447,7 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
     out
 }
 
-/// A sheet number's sub-discipline designator (`EP` of `EP401`: `sheets.subdiscipline_codes`).
+/// A sheet number's sub-discipline designator (`EP` of `EP501`: `sheets.subdiscipline_codes`).
 fn subdiscipline(number: &str) -> Option<String> {
     let letters: String = number.trim().chars().take_while(char::is_ascii_alphabetic).map(|c| c.to_ascii_uppercase()).collect();
     crate::wordrules::words("sheets.subdiscipline_codes").contains(&letters.as_str()).then_some(letters)
@@ -2693,8 +2693,8 @@ mod tests {
 
     #[test]
     fn a_sheet_numbers_sub_discipline() {
-        assert_eq!(subdiscipline("EP401").as_deref(), Some("EP"));
-        assert_eq!(subdiscipline("el101").as_deref(), Some("EL"));
+        assert_eq!(subdiscipline("EP501").as_deref(), Some("EP"));
+        assert_eq!(subdiscipline("el301").as_deref(), Some("EL"));
         assert_eq!(subdiscipline("E-101"), None);
         assert_eq!(subdiscipline("EX12"), None);
     }
