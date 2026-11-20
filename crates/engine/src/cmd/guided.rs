@@ -37,15 +37,15 @@ mod walls_rooms;
 
 // The `cmd` items the stage files reach as `super::<name>`, as they did from guided.rs.
 use super::{
-    accsched, appvent, archauthority, autospec, bimlook, bimwork, branchfeed, breakers, bspec, buildings, buildrec, caseworklights, ceilheight, civilsvc,
-    coderules, concrete, conduitroute, crossdisc, dampers, dimreader, dimspot, doc_objects, doccheck, docsource, doorside, elemprops, equipdisc,
-    equipsize, equipsub, exchange, exhaustrisers, exterior, famatrix, fashop, fieldview, file, fillin, finishsched, fixturefit, floorasm, floortypes,
-    forms, fpsupervise, gearbuild, gearspace, grids, gridtable, hoistway, identity, inventory, jobtemp, keynotes, labelspot, lighting, lightsched,
-    loadcalc, loosesym, manifolds, memstat, mep, mepatoms, modify, mountlist, onelinegear, panelsched, perceive, planscale, plumbing, plumbproducts,
-    powerpacks, printcond, printfp, printmep, printset, products, propfill, propuse, provenance, reach, readers, recess, requirements, revcurrency,
-    rooms3d, runtidy, schedequip, schedules, scope, sheetanswers, sheetcheck, sheetreg, sitegrade, sitereg, sitework, spec_import, spelled, stairs,
-    strokesheets, submittals, symbolshape, symtable, throughwall, tradeatoms, traderooms, trusslayout, ugcircuit, ugplan, ugsheets, unitmarks,
-    unplacedequip, utilityxfmr, validate, validate_gear, validate_height, valueeng, wallcheck, wallgen, walllayout, walltypes, waterfill,
+    accsched, appvent, archauthority, autospec, bimlook, bimwork, branchfeed, breakers, bspec, buildings, buildrec, caseworklights, ceilheight,
+    civilsvc, coderules, concrete, conduitroute, crossdisc, dampers, dimreader, dimspot, doc_objects, doccheck, docsource, doorside, elemprops,
+    equipdisc, equipsize, equipsub, exchange, exhaustrisers, exterior, famatrix, fashop, fieldview, file, fillin, finishsched, fixturefit, floorasm,
+    floortypes, forms, fpsupervise, gearbuild, gearspace, grids, gridtable, hoistway, identity, inventory, jobtemp, keynotes, labelspot, lighting,
+    lightsched, loadcalc, loosesym, manifolds, memstat, mep, mepatoms, modify, mountlist, onelinegear, panelsched, perceive, planscale, plumbing,
+    plumbproducts, powerpacks, printcond, printfp, printmep, printset, products, propfill, propuse, provenance, reach, readers, recess, requirements,
+    revcurrency, rooms3d, runtidy, schedequip, schedules, scope, sheetanswers, sheetcheck, sheetreg, sitegrade, sitereg, sitework, spec_import,
+    spelled, stairs, strokesheets, submittals, symbolshape, symtable, throughwall, tradeatoms, traderooms, trusslayout, ugcircuit, ugplan, ugsheets,
+    unitmarks, unplacedequip, utilityxfmr, validate, validate_gear, validate_height, valueeng, wallcheck, wallgen, walllayout, walltypes, waterfill,
     windowtypes, wiretable, wordrules,
 };
 // The ones only test code reaches that way.
