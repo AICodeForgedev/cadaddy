@@ -152,7 +152,7 @@ fn wall_type(s: &Session) -> Value {
 
 #[test]
 fn walls_drawn_at_a_named_blocks_width_are_block_walls_with_no_board() {
-    let (mut s, job) = set(7.625, Some("8\" CMU BLOCK WALL"), Some("PT-4 PAINT"));
+    let (mut s, job) = set(7.625, Some("8\" CMU WALLS, REINFORCED PER STRUCTURAL"), Some("XP-9 PAINT"));
     let lines = wall_buildup_step(&mut s, &job).expect("step");
     let types = wall_type(&s);
     let t = takeoff(&mut s);
@@ -160,7 +160,7 @@ fn walls_drawn_at_a_named_blocks_width_are_block_walls_with_no_board() {
     let block = sum(&t, |tr, _| tr == "masonry");
     assert!(wall_board < 1.0, "no gypsum board on block walls: {wall_board} sf\n{t:#?}");
     assert!(block > 0.0, "the block walls' units are taken off: {t:#?}");
-    assert!(lines.iter().any(|l| l.contains("concrete masonry") && l.contains("8\" CMU BLOCK WALL")), "{lines:?}\n{types}");
+    assert!(lines.iter().any(|l| l.contains("concrete masonry") && l.contains("8\" CMU WALLS, REINFORCED PER STRUCTURAL")), "{lines:?}\n{types}");
     assert!(types[0]["assembly"]["source"].as_str().is_some_and(|t| t.starts_with("derived: ") && t.contains("S-001")), "{types}");
     // The wall's form shows the build-up as derived (a rule's), not a legend's.
     s.execute("bim.props.fill", &json!({})).expect("fill");
@@ -175,7 +175,7 @@ fn walls_drawn_at_a_named_blocks_width_are_block_walls_with_no_board() {
 #[test]
 fn a_block_note_of_another_width_or_none_leaves_the_stud_and_board_default() {
     // A 12" block note does not make 7 5/8" walls block; nor does a note with no width.
-    for note in ["12\" CMU BLOCK WALL", "CMU WALLS, PER PLAN"] {
+    for note in ["12\" CMU WALLS, REINFORCED PER STRUCTURAL", "CMU WALLS AS SHOWN"] {
         let (mut s, job) = set(7.625, Some(note), None);
         let lines = wall_buildup_step(&mut s, &job).expect("step");
         assert!(lines.iter().all(|l| !l.contains("concrete masonry")), "{note}: {lines:?}");
@@ -186,7 +186,7 @@ fn a_block_note_of_another_width_or_none_leaves_the_stud_and_board_default() {
 
 #[test]
 fn scheduled_plywood_and_frp_finishes_replace_the_wall_board() {
-    let (mut s, job) = set(6.0, None, Some("WF-1 FIBERGLASS REINFORCED PANEL; WF-2 1/2\" CDX"));
+    let (mut s, job) = set(6.0, None, Some("XW-7 FIBERGLASS REINFORCED PANEL; XW-8 1/2\" CDX PLYWOOD"));
     let lines = wall_buildup_step(&mut s, &job).expect("step");
     let t = takeoff(&mut s);
     let gypsum = sum(&t, |tr, i| tr == "drywall" && i.contains("gypsum") && !i.contains("ceiling"));
@@ -221,7 +221,7 @@ fn a_finish_legends_wall_section_is_the_buildings_wall_finish() {
         t(70.0, 520.0, "FIN. DESCRIPTION"),
         t(190.0, 520.0, "REMARKS"),
         t(36.0, 505.0, "FLOOR"),
-        t(40.0, 492.0, "FF-1"),
+        t(40.0, 492.0, "XF-3"),
         t(70.0, 492.0, "QUARRY TILE"),
         // The tile's setting materials, each a line of its row: a cell running on far past the
         // next mark's usual place is no end of the legend.
@@ -229,22 +229,22 @@ fn a_finish_legends_wall_section_is_the_buildings_wall_finish() {
         t(110.0, 476.0, "BOND COAT"),
         t(110.0, 468.0, "SEALANT"),
         t(110.0, 460.0, "WATERPROOFING"),
-        t(40.0, 450.0, "FF-2"),
-        t(70.0, 450.0, "SEALED CONCRETE"),
+        t(40.0, 450.0, "XF-4"),
+        t(70.0, 450.0, "EPOXY FLOORING"),
         t(36.0, 438.0, "WALL"),
         t(70.0, 428.0, "FIBERGLASS"),
-        t(40.0, 424.0, "WF-1"),
+        t(40.0, 424.0, "XW-7"),
         t(70.0, 420.0, "REINFORCED PANEL"),
-        t(190.0, 424.0, "WHITE"),
-        t(40.0, 410.0, "WF-2"),
-        t(70.0, 410.0, "1/2\" CDX"),
+        t(190.0, 424.0, "SEE SPECS"),
+        t(40.0, 410.0, "XW-8"),
+        t(70.0, 410.0, "1/2\" CDX PLYWOOD"),
         t(36.0, 396.0, "CEILING"),
-        t(40.0, 384.0, "CLG-1"),
-        t(70.0, 384.0, "VINYL FACED ACT"),
+        t(40.0, 384.0, "XC-5"),
+        t(70.0, 384.0, "LAY-IN CEILING PANEL"),
     ];
     let read = super::finishsched::read_sheet(&texts, &[], "A-6");
     let walls = building_wall_finishes(&read);
-    assert!(walls.contains("WF-1") && walls.contains("WF-2") && walls.contains("CDX"), "{walls:?}\n{:#?}", read.codes);
-    assert!(!walls.contains("FF-1") && !walls.contains("FF-2") && !walls.contains("CLG-1"), "only the wall section: {walls}");
-    assert!(read.codes.iter().any(|c| c.code == "CLG-1"), "the legend read on past the tall cell to its end: {:#?}", read.codes);
+    assert!(walls.contains("XW-7") && walls.contains("XW-8") && walls.contains("CDX"), "{walls:?}\n{:#?}", read.codes);
+    assert!(!walls.contains("XF-3") && !walls.contains("XF-4") && !walls.contains("XC-5"), "only the wall section: {walls}");
+    assert!(read.codes.iter().any(|c| c.code == "XC-5"), "the legend read on past the tall cell to its end: {:#?}", read.codes);
 }

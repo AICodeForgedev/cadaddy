@@ -5,7 +5,7 @@
 //! builds those walls, from what the rest of the documents say:
 //!
 //! - **The structural system the set prints.** A note naming block walls of a nominal width
-//!   (`8" CMU BLOCK WALL`) makes a type drawn at that unit's actual width (nominal less the
+//!   (`8" CMU WALLS`) makes a type drawn at that unit's actual width (nominal less the
 //!   mortar joint: 7 5/8") a concrete masonry wall: block, no studs and no board.
 //! - **The finish schedule.** Where the scheduled wall finishes (the rooms' rows, else the
 //!   finish legend's wall finishes for the whole building) name a panel substrate (`1/2" CDX`)
@@ -325,25 +325,25 @@ mod tests {
     fn block_wall_notes_give_their_nominal_width_and_veneer_or_a_lintel_none() {
         let r = Rules::default();
         let texts = [
-            t(1.0, 1.0, "8\" CMU BLOCK WALL"),
-            t(1.0, 2.0, "12\" CONCRETE BLOCK WALL, FILL ALL CELLS"),
-            t(1.0, 3.0, "4\" SPLIT-FACE CMU VENEER"),
+            t(1.0, 1.0, "8\" CMU WALLS, REINFORCED PER STRUCTURAL"),
+            t(1.0, 2.0, "12\" CONCRETE BLOCK WALL, GROUTED SOLID"),
+            t(1.0, 3.0, "4\" CMU VENEER, TEXTURED"),
             t(1.0, 4.0, "8\" CMU LINTEL"),
-            t(1.0, 5.0, "CMU WALLS, PER PLAN"),
+            t(1.0, 5.0, "CMU WALLS AS SHOWN"),
             t(1.0, 6.0, "5/8\" GYP. BD. ON 3 5/8\" STUDS"),
-            t(30.0, 1.0, "8\" CMU BLOCK WALL"),
+            t(30.0, 1.0, "8\" CMU WALLS, REINFORCED PER STRUCTURAL"),
         ];
         let sheets = [([0.0, 0.0, 20.0, 20.0], "S-1".to_string())];
         let n = masonry_notes(&texts, &sheets, &r);
         let got: Vec<(f64, &str, &str)> = n.iter().map(|m| (m.nominal_in, m.text.as_str(), m.sheet.as_str())).collect();
-        assert_eq!(got, vec![(8.0, "8\" CMU BLOCK WALL", "S-1"), (12.0, "12\" CONCRETE BLOCK WALL, FILL ALL CELLS", "S-1")]);
+        assert_eq!(got, vec![(8.0, "8\" CMU WALLS, REINFORCED PER STRUCTURAL", "S-1"), (12.0, "12\" CONCRETE BLOCK WALL, GROUTED SOLID", "S-1")]);
     }
 
     #[test]
     fn a_type_drawn_at_a_named_blocks_width_is_masonry_and_others_stay() {
         let r = Rules::default();
         let mut sp = spec(&[("7 5/8\" walls", 7.625), ("4 7/8\" walls", 4.875), ("11 5/8\" walls", 11.6)]);
-        let notes = vec![MasonryNote { nominal_in: 8.0, text: "8\" CMU BLOCK WALL".into(), sheet: "S-1".into() }];
+        let notes = vec![MasonryNote { nominal_in: 8.0, text: "8\" CMU WALLS, REINFORCED PER STRUCTURAL".into(), sheet: "S-1".into() }];
         let d = derive(&mut sp, &notes, ("wood studs", "rules"), &r);
         assert_eq!(d.masonry.len(), 1, "{d:?}");
         assert_eq!(d.left, vec!["4 7/8\" walls".to_string(), "11 5/8\" walls".to_string()], "no 12\" note: the 11 5/8\" type stays");
@@ -375,7 +375,7 @@ mod tests {
     fn scheduled_plywood_and_frp_faces_replace_the_board_and_gypsum_named_anywhere_keeps_it() {
         let r = Rules::default();
         let mut sp = spec(&[("6\" walls", 6.0)]);
-        sp.materials.wall = Some("WF-1 FIBERGLASS REINFORCED PANEL; WF-2 1/2\" CDX".into());
+        sp.materials.wall = Some("XW-7 FIBERGLASS REINFORCED PANEL; XW-8 1/2\" CDX PLYWOOD".into());
         let d = derive(&mut sp, &[], ("wood studs", "the framing default"), &r);
         assert_eq!(d.finished, vec!["6\" walls".to_string()], "{d:?}");
         let a = sp.wall_types[0].assembly.as_ref().expect("the finished type's build-up");
@@ -397,10 +397,10 @@ mod tests {
         assert!((sum - 6.0).abs() < 0.07, "the layers fill the drawn thickness: {sum}");
         // A room whose scheduled walls are painted board: board is named, the type stays.
         let mut gyp = spec(&[("6\" walls", 6.0)]);
-        gyp.materials.wall = Some("WF-2 1/2\" CDX".into());
+        gyp.materials.wall = Some("XW-8 1/2\" CDX PLYWOOD".into());
         gyp.rooms.push(cadaddy_walk3d::SpecRoom {
             name: "OFFICE".into(),
-            materials: cadaddy_walk3d::Surfaces { wall: Some("PT-1 PAINT ON GYP. BD.".into()), ..Default::default() },
+            materials: cadaddy_walk3d::Surfaces { wall: Some("XP-2 PAINT ON GYP. BD.".into()), ..Default::default() },
             finishes_source: Some("A-6 ROOM FINISH SCHEDULE".into()),
             ..Default::default()
         });
@@ -408,7 +408,7 @@ mod tests {
         assert!(d.finished.is_empty() && gyp.wall_types[0].assembly.is_none(), "{d:?}");
         // Paint alone says nothing of the substrate.
         let mut paint = spec(&[("6\" walls", 6.0)]);
-        paint.materials.wall = Some("PT-4 PAINT".into());
+        paint.materials.wall = Some("XP-9 PAINT".into());
         assert!(derive(&mut paint, &[], ("wood studs", "rules"), &r).finished.is_empty());
     }
 }
