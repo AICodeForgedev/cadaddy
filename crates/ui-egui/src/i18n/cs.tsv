@@ -3509,3 +3509,26 @@ menu	Modify	Modifikace
 	Conduit Run Edits	Úpravy tras chrániček
 	Read Slab and Foundation Design	Načíst návrh desky a základů
 	Multiple Insert	Vícenásobné vložení
+	List Job Questions	Vypsat otázky úlohy
+	Review Job Sheet Reading	Zkontrolovat čtení výkresu úlohy
+	Save changes to block "{name}"?	Uložit změny bloku „{name}“?
+	Enter number of rows (---)	Zadejte počet řádků (---)
+	Enter number of columns (|||)	Zadejte počet sloupců (|||)
+	Enter distance between rows or specify unit cell (---)	Zadejte vzdálenost mezi řádky nebo určete buňku (---)
+	Specify distance between columns (|||)	Určete vzdálenost mezi sloupci (|||)
+	Specify X scale factor	Určete měřítko X
+	Enter X scale factor, specify opposite corner	Zadejte měřítko X, určete protější roh
+	Specify Z scale factor or	Určete měřítko Z nebo
+	Specify included angle for arc	Určete středový úhel oblouku
+	The object is minserted.	Objekt je vložen příkazem MINSERT.
+	Enter choice, 1 to 5	Zadejte volbu, 1 až 5
+	Enter denominator of smallest fraction to display	Zadejte jmenovatel nejmenšího zobrazovaného zlomku
+	Enter number of digits to right of decimal point (0 to 8)	Zadejte počet desetinných míst (0 až 8)
+	Enter number of fractional places for display of angles (0 to 8)	Zadejte počet desetinných míst úhlů (0 až 8)
+	Measure angles clockwise?	Měřit úhly ve směru hodinových ručiček?
+	Invalid choice.	Neplatná volba.
+	Requires an integer value.	Vyžaduje celé číslo.
+	Requires valid numeric angle or two points.	Vyžaduje platný číselný úhel nebo dva body.
+	The Block Editor is already editing "{current}".	Editor bloků již upravuje „{current}“.
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Písma, která AutoCAD ve Windows nemá: {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS s portableFonts zapíše písma Windows u těch, která mají náhradu.

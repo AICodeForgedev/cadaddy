@@ -3684,3 +3684,25 @@
 	{alias} is already defined; select it and use Edit.	{alias} já está definido; selecione-o e use Editar.
 	{command} is an unknown command.	{command} é um comando desconhecido.
 	Multiple Insert	Inserção múltipla
+	List Job Questions	Listar as perguntas do trabalho
+	Review Job Sheet Reading	Revisar a leitura da prancha do trabalho
+	Enter number of rows (---)	Informe o número de linhas (---)
+	Enter number of columns (|||)	Informe o número de colunas (|||)
+	Enter distance between rows or specify unit cell (---)	Informe a distância entre linhas ou especifique a célula unitária (---)
+	Specify distance between columns (|||)	Especifique a distância entre colunas (|||)
+	Specify X scale factor	Especifique o fator de escala X
+	Enter X scale factor, specify opposite corner	Informe o fator de escala X, especifique o canto oposto
+	Specify Z scale factor or	Especifique o fator de escala Z ou
+	Specify included angle for arc	Especifique o ângulo incluído do arco
+	The object is minserted.	O objeto é uma inserção múltipla.
+	Enter choice, 1 to 5	Informe a opção, de 1 a 5
+	Enter denominator of smallest fraction to display	Informe o denominador da menor fração a exibir
+	Enter number of digits to right of decimal point (0 to 8)	Informe o número de casas decimais (0 a 8)
+	Enter number of fractional places for display of angles (0 to 8)	Informe o número de casas decimais dos ângulos (0 a 8)
+	Measure angles clockwise?	Medir ângulos no sentido horário?
+	Invalid choice.	Opção inválida.
+	Requires an integer value.	Requer um número inteiro.
+	Requires valid numeric angle or two points.	Requer um ângulo numérico válido ou dois pontos.
+	The Block Editor is already editing "{current}".	O Editor de blocos já está editando "{current}".
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Fontes que o AutoCAD no Windows não tem: {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS com portableFonts grava fontes do Windows para as que têm uma.

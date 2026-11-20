@@ -3528,3 +3528,26 @@ menu	Modify	수정
 	Conduit Run Edits	전선관 경로 편집
 	Read Slab and Foundation Design	슬래브 및 기초 설계 읽기
 	Multiple Insert	다중 삽입
+	List Job Questions	작업 질문 목록
+	Review Job Sheet Reading	작업 도면 판독 검토
+	Save changes to block "{name}"?	블록 "{name}"의 변경 내용을 저장하시겠습니까?
+	Enter number of rows (---)	행 수 입력 (---)
+	Enter number of columns (|||)	열 수 입력 (|||)
+	Enter distance between rows or specify unit cell (---)	행 사이의 거리 입력 또는 단위 셀 지정 (---)
+	Specify distance between columns (|||)	열 사이의 거리 지정 (|||)
+	Specify X scale factor	X 축척 비율 지정
+	Enter X scale factor, specify opposite corner	X 축척 비율 입력, 반대 구석 지정
+	Specify Z scale factor or	Z 축척 비율 지정 또는
+	Specify included angle for arc	호의 사이각 지정
+	The object is minserted.	객체가 다중 삽입되어 있습니다.
+	Enter choice, 1 to 5	선택 입력, 1에서 5
+	Enter denominator of smallest fraction to display	표시할 가장 작은 분수의 분모 입력
+	Enter number of digits to right of decimal point (0 to 8)	소수점 이하 자릿수 입력 (0에서 8)
+	Enter number of fractional places for display of angles (0 to 8)	각도 표시의 소수 자릿수 입력 (0에서 8)
+	Measure angles clockwise?	각도를 시계 방향으로 측정하시겠습니까?
+	Invalid choice.	잘못된 선택입니다.
+	Requires an integer value.	정수 값이 필요합니다.
+	Requires valid numeric angle or two points.	유효한 숫자 각도 또는 두 점이 필요합니다.
+	The Block Editor is already editing "{current}".	블록 편집기가 이미 "{current}"을(를) 편집 중입니다.
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Windows용 AutoCAD에 없는 글꼴: {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 portableFonts를 사용한 SAVEAS는 대응 글꼴이 있는 경우 Windows 글꼴을 씁니다.

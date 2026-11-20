@@ -3346,3 +3346,26 @@
 	Conduit Run Edits	Änderungen an Rohrsträngen
 	Read Slab and Foundation Design	Platten- und Fundamentplanung einlesen
 	Multiple Insert	Mehrfach einfügen
+	List Job Questions	Fragen des Auftrags auflisten
+	Review Job Sheet Reading	Lesung eines Auftragsblatts prüfen
+	Save changes to block "{name}"?	Änderungen an Block „{name}“ speichern?
+	Enter number of rows (---)	Anzahl der Zeilen eingeben (---)
+	Enter number of columns (|||)	Anzahl der Spalten eingeben (|||)
+	Enter distance between rows or specify unit cell (---)	Abstand zwischen Zeilen eingeben oder Einheitszelle angeben (---)
+	Specify distance between columns (|||)	Abstand zwischen Spalten angeben (|||)
+	Specify X scale factor	X-Skalierfaktor angeben
+	Enter X scale factor, specify opposite corner	X-Skalierfaktor eingeben, entgegengesetzte Ecke angeben
+	Specify Z scale factor or	Z-Skalierfaktor angeben oder
+	Specify included angle for arc	Eingeschlossenen Winkel für Bogen angeben
+	The object is minserted.	Das Objekt ist mehrfach eingefügt.
+	Enter choice, 1 to 5	Auswahl eingeben, 1 bis 5
+	Enter denominator of smallest fraction to display	Nenner des kleinsten anzuzeigenden Bruchs eingeben
+	Enter number of digits to right of decimal point (0 to 8)	Anzahl der Nachkommastellen eingeben (0 bis 8)
+	Enter number of fractional places for display of angles (0 to 8)	Anzahl der Nachkommastellen für Winkel eingeben (0 bis 8)
+	Measure angles clockwise?	Winkel im Uhrzeigersinn messen?
+	Invalid choice.	Ungültige Auswahl.
+	Requires an integer value.	Erfordert eine ganze Zahl.
+	Requires valid numeric angle or two points.	Erfordert einen gültigen Winkel oder zwei Punkte.
+	The Block Editor is already editing "{current}".	Der Blockeditor bearbeitet bereits „{current}“.
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Schriften, die AutoCAD unter Windows nicht hat: {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS mit portableFonts schreibt Windows-Schriften für die, die eine haben.

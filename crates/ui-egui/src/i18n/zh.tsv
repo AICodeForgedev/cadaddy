@@ -3683,3 +3683,25 @@
 	overrides built-in	覆盖内置
 	{alias} is already defined; select it and use Edit.	{alias} 已定义；请选择它并使用编辑。
 	{command} is an unknown command.	{command} 是未知命令。
+	List Job Questions	列出作业问题
+	Review Job Sheet Reading	审查作业图纸读取
+	Enter number of rows (---)	输入行数 (---)
+	Enter number of columns (|||)	输入列数 (|||)
+	Enter distance between rows or specify unit cell (---)	输入行间距或指定单位单元 (---)
+	Specify distance between columns (|||)	指定列间距 (|||)
+	Specify X scale factor	指定 X 比例因子
+	Enter X scale factor, specify opposite corner	输入 X 比例因子，指定对角点
+	Specify Z scale factor or	指定 Z 比例因子或
+	Specify included angle for arc	指定圆弧的包含角
+	The object is minserted.	该对象是多重插入的。
+	Enter choice, 1 to 5	输入选择，1 到 5
+	Enter denominator of smallest fraction to display	输入要显示的最小分数的分母
+	Enter number of digits to right of decimal point (0 to 8)	输入小数点后的位数 (0 到 8)
+	Enter number of fractional places for display of angles (0 to 8)	输入角度显示的小数位数 (0 到 8)
+	Measure angles clockwise?	顺时针测量角度？
+	Invalid choice.	选择无效。
+	Requires an integer value.	需要整数值。
+	Requires valid numeric angle or two points.	需要有效的数值角度或两个点。
+	The Block Editor is already editing "{current}".	块编辑器已在编辑“{current}”。
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Windows 上的 AutoCAD 没有的字体：{list}。{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 使用 portableFonts 的 SAVEAS 会为有对应字体的写入 Windows 字体。

@@ -3618,3 +3618,25 @@ menu	View	عرض
 	{alias} is already defined; select it and use Edit.	{alias} معرَّف مسبقاً؛ حدده واستخدم «تحرير».
 	{command} is an unknown command.	{command} أمر غير معروف.
 	Multiple Insert	إدراج متعدد
+	List Job Questions	عرض أسئلة المهمة
+	Review Job Sheet Reading	مراجعة قراءة لوحة المهمة
+	Enter number of rows (---)	أدخل عدد الصفوف (---)
+	Enter number of columns (|||)	أدخل عدد الأعمدة (|||)
+	Enter distance between rows or specify unit cell (---)	أدخل المسافة بين الصفوف أو حدد خلية الوحدة (---)
+	Specify distance between columns (|||)	حدد المسافة بين الأعمدة (|||)
+	Specify X scale factor	حدد معامل مقياس X
+	Enter X scale factor, specify opposite corner	أدخل معامل مقياس X، أو حدد الزاوية المقابلة
+	Specify Z scale factor or	حدد معامل مقياس Z أو
+	Specify included angle for arc	حدد الزاوية المحصورة للقوس
+	The object is minserted.	الكائن مُدرج بالإدراج المتعدد.
+	Enter choice, 1 to 5	أدخل الاختيار، من 1 إلى 5
+	Enter denominator of smallest fraction to display	أدخل مقام أصغر كسر يُعرض
+	Enter number of digits to right of decimal point (0 to 8)	أدخل عدد الأرقام بعد الفاصلة العشرية (0 إلى 8)
+	Enter number of fractional places for display of angles (0 to 8)	أدخل عدد المنازل العشرية لعرض الزوايا (0 إلى 8)
+	Measure angles clockwise?	قياس الزوايا باتجاه عقارب الساعة؟
+	Invalid choice.	اختيار غير صالح.
+	Requires an integer value.	يلزم إدخال عدد صحيح.
+	Requires valid numeric angle or two points.	يلزم إدخال زاوية رقمية صالحة أو نقطتين.
+	The Block Editor is already editing "{current}".	محرر الكتل يحرر "{current}" بالفعل.
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	خطوط غير موجودة في AutoCAD على Windows: {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 يكتب SAVEAS مع portableFonts خطوط Windows لما له مقابل.
