@@ -229,7 +229,7 @@ pub fn shadows(d: &cadaddy_doc::Drawing, code: &str) -> Vec<Shadow> {
     mini.extend(originals.iter().flatten().cloned());
     mini.extend([(0, "ENDSEC".into()), (0, "EOF".into())]);
     let Ok(dwg) = cadaddy_dwg::encode_named(&write(&mini, false, false), code, &[]) else { return Vec::new() };
-    let Ok((back, _)) = cadaddy_dwg::decode(&dwg, cadaddy_dwg::Limits::DEFAULT) else { return Vec::new() };
+    let Ok((back, _)) = cadaddy_dwg::decode(&dwg, cadaddy_dwg::Limits::HERE) else { return Vec::new() };
     let Some(back) = parse(&back) else { return Vec::new() };
     let given: HashMap<u64, &[(i32, String)]> =
         records(&back).into_iter().filter_map(|r| back.get(r)).filter_map(|r| handle_of(r).map(|h| (h, r))).collect();

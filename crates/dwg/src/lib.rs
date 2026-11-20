@@ -3,7 +3,9 @@
 //! DWG files are read with the `acadrust` crate (MPL-2.0, used unmodified as a dependency) and
 //! converted to DXF bytes, which CADaddy's own DXF reader maps to its document model; saving
 //! goes the other way. Keeping the dependency behind this byte-level API isolates it: nothing
-//! else in CADaddy depends on its types. Native targets only (it memory-maps files).
+//! else in CADaddy depends on its types. The web build (wasm32) runs the same reader and writer
+//! in the page: one thread (the dependency reads sections one at a time there), no child process
+//! ([`decode`] and [`encode_named`] convert in place), and the browser's limits ([`Limits::WEB`]).
 //!
 //! # Guardrails around the third-party decoder
 //!
@@ -58,6 +60,15 @@ pub struct Limits {
 impl Limits {
     /// 512 MB of DWG, 1 GB of DXF (more than the DXF reader's group-code limit fills).
     pub const DEFAULT: Limits = Limits { max_dwg_bytes: 512 << 20, max_dxf_bytes: 1 << 30 };
+
+    /// The web build's: no larger a DWG than the browser opens at all (256 MB, the web app's
+    /// open limit), and a DXF rendition no larger than the biggest DXF it opens. A wasm32 page has
+    /// 4 GB of memory at most, and the file, its rendition, the rendition's group codes and the
+    /// drawing are all held at once.
+    pub const WEB: Limits = Limits { max_dwg_bytes: 256 << 20, max_dxf_bytes: 256 << 20 };
+
+    /// The limits of this build: [`Self::WEB`] in the browser, else [`Self::DEFAULT`].
+    pub const HERE: Limits = if cfg!(target_arch = "wasm32") { Self::WEB } else { Self::DEFAULT };
 }
 
 /// What every error for a DWG whose DXF rendition runs past [`Limits::max_dxf_bytes`] says.
@@ -87,7 +98,6 @@ const UNCOUNTED_RECORDS: [&[u8]; 3] = [b"XRECORD", b"DICTIONARY", b"MTEXT"];
 
 /// Counts the groups of DXF text as it is written (codes and values on lines of their own),
 /// leaving out those of [`UNCOUNTED_RECORDS`], and notes when they pass `max`.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct GroupCount {
     max: usize,
     counted: usize,
@@ -102,7 +112,6 @@ struct GroupCount {
     exceeded: bool,
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl GroupCount {
     /// Longest code line or record type kept to compare (longer can't be "0" or a type above).
     const KEEP: usize = 32;
@@ -157,7 +166,6 @@ impl GroupCount {
 }
 
 /// A byte count in megabytes for messages ("9.9 MB", "1024 MB").
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn mb(n: u64) -> String {
     let m = n as f64 / f64::from(1u32 << 20);
     if m >= 100.0 { format!("{m:.0} MB") } else { format!("{m:.1} MB") }
@@ -166,7 +174,6 @@ fn mb(n: u64) -> String {
 /// The reader library's error text in plain words: a file cut short and a missing required part
 /// say so, and the library's "returning partial document" wording never reaches the user (nothing
 /// opened when this is shown).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn plain_error(e: &str) -> String {
     let lower = e.to_ascii_lowercase();
     if lower.contains("failed to fill whole buffer") || lower.contains("unexpected end") || lower.contains("header read failed") {
@@ -182,7 +189,6 @@ fn plain_error(e: &str) -> String {
 
 pub mod salvage;
 
-#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::io::{Cursor, Write};
     use std::panic::AssertUnwindSafe;
@@ -1393,7 +1399,6 @@ mod native {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     custom_records, dwg_to_dxf, dwg_to_dxf_capped, dwg_to_dxf_noted, dwg_to_dxf_with, dxf_to_dwg, dxf_to_dwg_as, dxf_to_dwg_named,
     dxf_to_dwg_named_noted, dxf_to_dwg_noted, own_dxf_to_dwg, own_dxf_to_dwg_noted,
@@ -1409,7 +1414,8 @@ pub mod worker;
 #[cfg(not(target_arch = "wasm32"))]
 pub use worker::{WORKER_ARG, crash_worker_for_test, decode, decode_capped, encode_named, serve_if_asked, use_own_worker, use_worker};
 
-/// There's no worker in the web build.
+/// There's no worker in the web build: a page can't start a process, so [`decode`] and
+/// [`encode_named`] convert in place.
 #[cfg(target_arch = "wasm32")]
 pub const WORKER_ARG: &str = "--dwg-worker";
 #[cfg(target_arch = "wasm32")]
@@ -1423,8 +1429,8 @@ pub fn decode(bytes: &[u8], limits: Limits) -> Result<(Vec<u8>, Vec<String>), St
     dwg_to_dxf_noted(bytes, limits)
 }
 #[cfg(target_arch = "wasm32")]
-pub fn decode_capped(bytes: &[u8], limits: Limits, _max_groups: usize) -> Result<(Vec<u8>, Vec<String>), String> {
-    dwg_to_dxf_noted(bytes, limits)
+pub fn decode_capped(bytes: &[u8], limits: Limits, max_groups: usize) -> Result<(Vec<u8>, Vec<String>), String> {
+    dwg_to_dxf_capped(bytes, limits, max_groups)
 }
 #[cfg(target_arch = "wasm32")]
 pub fn encode_named(dxf: &[u8], version: &str, linetypes: &[String]) -> Result<Vec<u8>, String> {
@@ -1433,13 +1439,12 @@ pub fn encode_named(dxf: &[u8], version: &str, linetypes: &[String]) -> Result<V
 
 // Test-only: the stage ("post_process" or "convert") whose guard the current test checks. The
 // stage then panics on entry, so a test through the public API shows whether it is guarded.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 thread_local! {
     static PANIC_IN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// Panics when a test asked for `stage` to fail (see [`PANIC_IN`]); does nothing otherwise.
-#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::panic)]
 fn fail_in_test(_stage: &str) {
     #[cfg(test)]
@@ -1449,56 +1454,9 @@ fn fail_in_test(_stage: &str) {
 }
 
 /// The error for a DWG version CADaddy can't write.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn unsupported(version: &str) -> String {
     let list: Vec<&str> = VERSIONS.iter().map(|(_, year)| *year).collect();
     format!("DWG version `{version}` can't be written (CADaddy writes {})", list.join(", "))
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn custom_records(_dxf: &[u8]) -> std::collections::HashSet<u64> {
-    std::collections::HashSet::new()
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn dwg_to_dxf(_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    Err("DWG files can't be opened in the web build yet; save as DXF".into())
-}
-#[cfg(target_arch = "wasm32")]
-pub fn dwg_to_dxf_noted(_bytes: &[u8], _limits: Limits) -> Result<(Vec<u8>, Vec<String>), String> {
-    Err("DWG files can't be opened in the web build yet; save as DXF".into())
-}
-#[cfg(target_arch = "wasm32")]
-pub fn dwg_to_dxf_with(_bytes: &[u8], _limits: Limits) -> Result<Vec<u8>, String> {
-    Err("DWG files can't be opened in the web build yet; save as DXF".into())
-}
-#[cfg(target_arch = "wasm32")]
-pub fn dxf_to_dwg(_dxf: &[u8]) -> Result<Vec<u8>, String> {
-    Err("DWG files can't be written in the web build yet; save as DXF".into())
-}
-#[cfg(target_arch = "wasm32")]
-pub fn dxf_to_dwg_as(_dxf: &[u8], _version: &str) -> Result<Vec<u8>, String> {
-    Err("DWG files can't be written in the web build yet; save as DXF".into())
-}
-#[cfg(target_arch = "wasm32")]
-pub fn dxf_to_dwg_named(_dxf: &[u8], _version: &str, _linetypes: &[String]) -> Result<Vec<u8>, String> {
-    Err("DWG files can't be written in the web build yet; save as DXF".into())
-}
-#[cfg(target_arch = "wasm32")]
-pub fn own_dxf_to_dwg(_dxf: &[u8], _version: &str, _linetypes: &[String]) -> Result<Vec<u8>, String> {
-    Err("DWG files can't be written in the web build yet; save as DXF".into())
-}
-#[cfg(target_arch = "wasm32")]
-pub fn dxf_to_dwg_named_noted(_dxf: &[u8], _version: &str, _linetypes: &[String]) -> Result<(Vec<u8>, Unwritten), String> {
-    Err("DWG files can't be written in the web build yet; save as DXF".into())
-}
-#[cfg(target_arch = "wasm32")]
-pub fn own_dxf_to_dwg_noted(_dxf: &[u8], _version: &str, _linetypes: &[String]) -> Result<(Vec<u8>, Unwritten), String> {
-    Err("DWG files can't be written in the web build yet; save as DXF".into())
-}
-#[cfg(target_arch = "wasm32")]
-pub fn dxf_to_dwg_noted(_dxf: &[u8], _version: &str) -> Result<(Vec<u8>, Unwritten), String> {
-    Err("DWG files can't be written in the web build yet; save as DXF".into())
 }
 
 #[cfg(test)]
@@ -1529,7 +1487,6 @@ mod tests {
     /// Q6364: a DWG whose DXF rendition is over a reader's group limit is refused as soon as the
     /// conversion passes it, not after the whole file is written; within the limit the DXF is the
     /// same as without one.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_conversion_over_the_group_limit_stops_there() {
         let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
@@ -1549,7 +1506,6 @@ mod tests {
         assert!(stopped < written / 2, "stopped after {stopped} of {written} bytes");
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn other_programs_dwg_only_objects_are_noted() {
         let mut doc = acadrust::CadDocument::new();
@@ -1574,10 +1530,10 @@ mod tests {
     }
 
     /// The DXF of an empty drawing, enough for the bridge to make a small DWG.
-    #[cfg(not(target_arch = "wasm32"))]
     const MINIMAL_DXF: &str = "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nEOF\n";
 
-    /// Makes `stage` panic on the current thread until dropped.
+    /// Makes `stage` panic on the current thread until dropped. Not in the web build, where a
+    /// panic aborts the page (wasm32 doesn't unwind, so `catch_unwind` catches nothing there).
     #[cfg(not(target_arch = "wasm32"))]
     struct PanicIn;
 
@@ -1631,7 +1587,6 @@ mod tests {
     }
 
     /// A DXF with one DIMENSION per (text, group 70, subclass, points) row.
-    #[cfg(not(target_arch = "wasm32"))]
     fn dims_dxf(dims: &[(&str, i64, &str, &[(i32, [f64; 2])])]) -> String {
         let mut s = String::from("  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n");
         for (text, flags, sub, pts) in dims {
@@ -1648,7 +1603,6 @@ mod tests {
     /// the text is at its default position), and bit 32 in bit 1 (ODA DWG specification, common
     /// dimension data). The bytes are read back raw, so a reader that inverts bit 0 the same way
     /// as the writer can't hide a wrong byte.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn dimension_text_position_flags_reach_the_dwg_as_autocad_reads_them() {
         let linear: &[(i32, [f64; 2])] = &[(13, [0.0, 0.0]), (14, [100.0, 0.0])];
@@ -1695,7 +1649,6 @@ mod tests {
     }
 
     /// The handles a DXF text refers to or gives its records (groups 5, 105 and 330–369).
-    #[cfg(not(target_arch = "wasm32"))]
     fn dxf_handles(dxf: &str) -> std::collections::HashSet<u64> {
         let lines: Vec<&str> = dxf.lines().collect();
         lines
@@ -1712,7 +1665,6 @@ mod tests {
     /// 1.2 GB DXF rendition over the limit, so it didn't open). They're left out with a note, and
     /// their dictionary entries with them; the definition and every component it reaches —
     /// through compound and point components, around a cycle — are kept.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn orphaned_dgn_line_style_components_are_left_out() {
         use acadrust::objects::*;
@@ -1845,7 +1797,6 @@ mod tests {
     /// the DXF CADaddy wrote from a drawing it holds (a 1.35 M-object model's 1.6 GB bridge DXF failed
     /// every DWG save on the 1 GB limit). The same bytes over a limit: refused from outside,
     /// converted as CADaddy's own, and the public calls for each keep to that.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_input_limit_is_for_dxf_from_outside_not_cadaddys_own() {
         use native::{Source, convert};
@@ -1875,7 +1826,6 @@ mod tests {
     /// Saving says what the DWG writer left out, per type: entities of types acadrust's DXF
     /// reader doesn't model (another program's custom entity) can't be written; a drawing the DWG
     /// keeps whole reports nothing.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn saving_lists_the_types_the_dwg_writer_leaves_out() {
         let line = "  0\nLINE\n  8\n0\n100\nAcDbEntity\n100\nAcDbLine\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 11\n10.0\n 21\n0.0\n 31\n0.0\n";
@@ -1894,7 +1844,6 @@ mod tests {
 
     /// An OLE2FRAME, which CADaddy keeps as its DXF groups without modelling it, is written to
     /// the DWG with its data: it isn't in the list of what the writer left out.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn ole_frames_are_written_with_their_data() {
         let ole = "  0\nOLE2FRAME\n  8\n0\n100\nAcDbEntity\n100\nAcDbOle2Frame\n 70\n2\n 10\n1.0\n 20\n9.0\n 30\n0.0\n 11\n8.0\n 21\n2.0\n 31\n0.0\n 71\n2\n 72\n0\n 73\n1\n 90\n4\n310\nDEADBEEF\n  1\nOLE\n";
@@ -1920,7 +1869,6 @@ mod tests {
     /// read past the object and refused every DWG CADaddy wrote with a dynamic block that scales
     /// ("Error Decrypting Data"); 0.6.5, which this uses, added it. The byte reaches the DWG, and a scale action
     /// from DXF is written whole, with the byte AutoCAD writes (0).
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn scale_actions_keep_the_byte_autocad_reads_after_their_connections() {
         use acadrust::objects::*;
