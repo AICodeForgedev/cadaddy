@@ -1596,3 +1596,137 @@ fn a_piece_drawn_for_every_coat_and_a_room_off_its_faces_survive_a_net_zero_edit
         assert!(same, "{} {} on {} face {:?} back where it was: {:?}-{:?}", p.1, p.2, p.4, p.3, p.5, p.6);
     }
 }
+
+/// Every trade piece hosted on a wall other than its finishes (they follow by Q6816): handle,
+/// trade, kind, plan-and-height box.
+type WallPiece = (cadaddy_doc::Handle, String, String, [f64; 3], [f64; 3]);
+
+fn wall_pieces(s: &Session, wall: &str) -> Vec<WallPiece> {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("atom"))
+        .filter(|e| prop(e, "host") == wall && prop(e, "trade") != "finishes")
+        .filter_map(|e| {
+            let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { return None };
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for v in &m.vertices {
+                for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+                    lo[i] = lo[i].min(c);
+                    hi[i] = hi[i].max(c);
+                }
+            }
+            let kind = e.common.xdata.iter().find_map(|t| t.value.strip_prefix("part:atom:").map(str::to_string)).unwrap_or_default();
+            Some((e.handle, prop(e, "trade"), kind, lo, hi))
+        })
+        .collect()
+}
+
+/// A built element's plan-and-height box.
+fn element_box(s: &Session, h: &str) -> ([f64; 3], [f64; 3]) {
+    let d = s.doc().unwrap();
+    let e = d.model.get(cadaddy_doc::Handle::parse_hex(h).unwrap()).unwrap();
+    let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { panic!("a mesh") };
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for v in &m.vertices {
+        for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+            lo[i] = lo[i].min(c);
+            hi[i] = hi[i].max(c);
+        }
+    }
+    (lo, hi)
+}
+
+/// The pieces of a wall standing outside its body (its plan box now): a tape, compound or screw
+/// marker stands up to 1" off its face.
+fn outside_body(s: &Session, wall: &str, pieces: &[WallPiece]) -> Vec<String> {
+    let (lo, hi) = element_box(s, wall);
+    let tol = 1.0 / 32.0;
+    pieces
+        .iter()
+        .filter(|p| {
+            let m = if matches!(p.2.as_str(), "tape" | "compound" | "screws") { 1.0 + tol } else { tol };
+            (0..2).any(|k| p.3[k] < lo[k] - m || p.4[k] > hi[k] + m)
+        })
+        .map(|p| {
+            format!(
+                "{} {} x {:.3}..{:.3} y {:.3}..{:.3} (wall x {:.3}..{:.3} y {:.3}..{:.3})",
+                p.1, p.2, p.3[0], p.4[0], p.3[1], p.4[1], lo[0], hi[0], lo[1], hi[1]
+            )
+        })
+        .collect()
+}
+
+/// Q6839: a wall edit is a scoped re-layout of that wall. Moved across its length, thickened about
+/// its room face and shortened at one end, every trade piece hosted on it (studs, tracks, board,
+/// batts) stands in its body and between its ends after each edit, the type's build-up on its
+/// centreline now; a stud a person edited moves with it; the other partition is untouched; undo
+/// puts every piece back.
+#[test]
+fn a_wall_edit_carries_its_trade_pieces() {
+    let mut s = building();
+    let wall = wall_of(&s, "P1", "2");
+    let other = wall_of(&s, "P1", "1");
+    let start = wall_pieces(&s, &wall);
+    let other_start = wall_pieces(&s, &other);
+    assert!(start.iter().any(|p| p.1 == "framing") && start.iter().any(|p| p.1 == "drywall"), "{start:?}");
+    let bad = outside_body(&s, &wall, &start);
+    assert!(bad.is_empty(), "as built: {bad:#?}");
+    // A stud a person edited (an override on it).
+    let stud = start.iter().filter(|p| p.1 == "framing" && p.2 == "stud" && p.3[1] > 100.0).map(|p| p.0).min().expect("a stud");
+    let stud_x = start.iter().find(|p| p.0 == stud).map(|p| p.3[0]).unwrap();
+    s.execute("bim.props.set", &json!({"handle": stud.hex(), "key": "field_note", "value": "checked on site"})).unwrap();
+
+    // Moved 1" across its length.
+    s.execute("3dmove", &json!({"handles": [wall], "delta": [1.0, 0.0, 0.0]})).unwrap();
+    let now = wall_pieces(&s, &wall);
+    let bad = outside_body(&s, &wall, &now);
+    assert!(bad.is_empty(), "after the move, {} of {} pieces off the wall: {bad:#?}", bad.len(), now.len());
+    let st = now.iter().find(|p| p.0 == stud).unwrap_or_else(|| panic!("the edited stud kept: {now:?}"));
+    assert!((st.3[0] - (stud_x + 1.0)).abs() < 1e-6, "the edited stud moved with its wall: {st:?} was {stud_x}");
+
+    // Thickened from 4 7/8" to 5 1/2" about its face in room 201.
+    let face = 2241.0 - HALF;
+    s.execute("3dscale", &json!({"handles": [wall], "base": [face, 0.0, 0.0], "factor": 5.5 / 4.875, "axis": "x"})).unwrap();
+    let (lo, hi) = element_box(&s, &wall);
+    assert!((lo[0] - face).abs() < 1e-6 && (hi[0] - (face + 5.5)).abs() < 1e-6, "{lo:?} {hi:?}");
+    let now = wall_pieces(&s, &wall);
+    let bad = outside_body(&s, &wall, &now);
+    assert!(bad.is_empty(), "after the re-face, {} of {} pieces off the wall: {bad:#?}", bad.len(), now.len());
+    // The type's build-up (4 7/8") centred on the new centreline, each layer its own size (Q6764).
+    let centre = face + 2.75;
+    let sheets: Vec<&WallPiece> = now.iter().filter(|p| p.2 == "sheet").collect();
+    assert!(
+        sheets.iter().all(|p| p.3[0] >= centre - HALF - 1e-6 && p.4[0] <= centre + HALF + 1e-6),
+        "board in the build-up about {centre}: {sheets:?}"
+    );
+    assert!(sheets.iter().any(|p| (p.4[0] - (centre + HALF)).abs() < 1e-6), "side 2 board moved with the centreline: {sheets:?}");
+    assert!(sheets.iter().any(|p| (p.3[0] - (centre - HALF)).abs() < 1e-6), "side 1 board moved with the centreline: {sheets:?}");
+    let studs: Vec<&WallPiece> = now.iter().filter(|p| p.2 == "stud").collect();
+    assert!(studs.iter().all(|p| ((p.3[0] + p.4[0]) / 2.0 - centre).abs() < 1e-6), "studs on the centreline {centre}: {studs:?}");
+
+    // Its north end pulled back 12".
+    let (y0, y1) = (lo[1], hi[1]);
+    s.execute("3dscale", &json!({"handles": [wall], "base": [0.0, y0, 0.0], "factor": (y1 - 12.0 - y0) / (y1 - y0), "axis": "y"})).unwrap();
+    let (_, hi2) = element_box(&s, &wall);
+    assert!((hi2[1] - (y1 - 12.0)).abs() < 1e-6, "{hi2:?}");
+    let now = wall_pieces(&s, &wall);
+    let bad = outside_body(&s, &wall, &now);
+    assert!(bad.is_empty(), "after the end moved, {} of {} pieces past the wall: {bad:#?}", bad.len(), now.len());
+
+    // That wall only.
+    let o = wall_pieces(&s, &other);
+    assert_eq!(o.len(), other_start.len(), "the other partition's pieces untouched");
+    // Undo puts every piece back.
+    for _ in 0..4 {
+        s.execute("undo", &json!({})).unwrap();
+    }
+    let back = wall_pieces(&s, &wall);
+    assert_eq!(back.len(), start.len(), "undone: as many pieces");
+    for p in &start {
+        assert!(
+            back.iter().any(|q| q.1 == p.1 && q.2 == p.2 && (0..3).all(|k| (q.3[k] - p.3[k]).abs() < 1e-6 && (q.4[k] - p.4[k]).abs() < 1e-6)),
+            "{p:?} back"
+        );
+    }
+}
