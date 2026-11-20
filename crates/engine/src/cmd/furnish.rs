@@ -1,16 +1,24 @@
 //! FURNISH: furniture and equipment from the plan's 2D drawing, as 3D library models
 //! ([`cadaddy_doc::library::models3d`]).
 //!
+//! Only furniture and plumbing fixtures are placed: lights, devices, doors and windows have their
+//! own pipelines (symbols get their bodies from `models3d.twins`, openings from the plans and
+//! schedules), so a block on an electrical layer or a 2D library symbol that has a 3D twin is
+//! skipped, with the reason.
+//!
 //! - **Block references** match a model by name: the block's name words against the models'
 //!   names, labels and keywords (`BED-QUEEN`, `WC`, `DESK_60`…), the closest in size winning a tie;
-//!   failing that, by size.
+//!   failing that, by size, but only on the furniture layers (a tag or a note block the size of a
+//!   desk is not a desk).
 //! - **Closed outlines** on furniture, equipment, casework and fixture layers match by size: the
 //!   outline's smallest rectangle (width × depth) against each model's plan, within a tolerance.
 //!
 //! A matched model is placed with its plan's centre on the source's centre, turned as the
 //! reference is (an outline: along its long side, its back to the nearest wall line), at the
-//! drawing's units. It is tagged with its source (xdata `CADADDY_FURNISH`) so running FURNISH
-//! again adds only what is new. What matches nothing is reported for an agent to resolve.
+//! drawing's units. It is tagged (xdata `CADADDY_FURNISH`) with its source handle and layer, how it
+//! matched, its size error and its status (`rule`: placed by this command, not drawn), so running
+//! FURNISH again adds only what is new and the model never passes for a drawn one. What matches
+//! nothing is reported for an agent to resolve.
 
 use cadaddy_doc::library::models3d::{self, Model};
 use cadaddy_doc::{Drawing, EntityKind, Handle, RawTag};
@@ -23,13 +31,17 @@ use crate::{Result, Session};
 pub const FURNISH_APP: &str = "CADADDY_FURNISH";
 /// Layers whose closed outlines are furniture or equipment.
 const OUTLINE_LAYERS: &str = "*FURN*,*EQPM*,*EQUIP*,*CASE*,*FIXT*,*PLUM*,*APPL*";
+/// The library categories FURNISH places from.
+const CATEGORIES: [&str; 2] = ["Furniture", "Plumbing fixtures"];
+/// The status a placed model carries: put there by a rule from the drawn source.
+const STATUS: &str = "rule";
 /// Most sources looked at.
 const MAX_SOURCES: usize = 20_000;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("furnish", "Furnish from Plan", run)
         .menu(&["Tools", "Building", "Furnish from Plan"])
-        .params("{place?: bool (default true; false only reports), layers?: outline layers (wildcards; default furniture, equipment, casework, fixture, plumbing, appliance layers), tolerance?: share of a size (default 0.2), handles? (only these sources)} → {placed: [{source, model, by: name|size, at, rotation, handle?}], unmatched: [{source, kind, name?, layer, size: [w, d]}]}")]
+        .params("{place?: bool (default true; false only reports), layers?: furniture layers (wildcards; closed outlines on them match by size, and so do blocks no name matches; default furniture, equipment, casework, fixture, plumbing, appliance layers), tolerance?: share of a size (default 0.2), handles? (only these sources)} → {placed: [{source, layer, model, by: name|size, error (size, share), status: rule, at, rotation, handle?}], unmatched: [{source, kind, name?, layer, size: [w, d]}], skipped: [{source, name, layer, reason}] (electrical-layer blocks and 2D symbols with a 3D twin: not furniture)}: furniture and plumbing-fixture models only")]
 }
 
 /// A thing on the plan to furnish: its centre, the direction its width runs, width × depth
@@ -61,17 +73,29 @@ fn plan_bounds(m: &Model) -> Bounds2 {
     b
 }
 
-/// Drawing units per inch (INSUNITS; unitless follows MEASUREMENT).
-fn units_per_inch(d: &Drawing) -> f64 {
-    match d.header.i64("INSUNITS", 0) {
-        2 => 1.0 / 12.0,
-        4 => 25.4,
-        5 => 2.54,
-        6 => 0.0254,
-        1 => 1.0,
-        _ if d.header.i64("MEASUREMENT", 0) == 1 => 25.4,
-        _ => 1.0,
+/// Whether `layer` is one of `layers` (comma-separated wildcards).
+fn on_layers(layer: &str, layers: &str) -> bool {
+    layers.split(',').any(|q| super::qselect::wildcard(q.trim(), layer))
+}
+
+/// An electrical layer (`E-POWR`, `E_LITE`, `ELEC-…`): its blocks are devices and lights.
+fn electrical_layer(layer: &str) -> bool {
+    let l = layer.trim().to_ascii_uppercase();
+    l.starts_with("E-") || l.starts_with("E_") || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.starts_with("ELEC"))
+}
+
+/// Why a block is not furniture to furnish, if it is not: its layer or what library symbol it is.
+fn not_furniture(layer: &str, block: &str) -> Option<String> {
+    if electrical_layer(layer) {
+        return Some(format!("on electrical layer {layer}: devices and lights are placed from their symbols"));
     }
+    if let Some(m) = models3d::twin(block) {
+        return Some(format!("2D library symbol with a 3D twin ({}): models3d.twins places it", m.name));
+    }
+    if cadaddy_doc::library::symbols::symbol(block).is_some_and(|y| y.trade.eq_ignore_ascii_case("ELECTRICAL")) {
+        return Some("electrical library symbol: devices and lights are placed from their symbols".into());
+    }
+    None
 }
 
 /// The words of a name, upper case (`BED-QUEEN_60` → BED, QUEEN, 60).
@@ -135,8 +159,9 @@ fn min_rect(pts: &[Vec2]) -> Option<(Vec2, f64, (f64, f64))> {
     best.map(|(_, c, a, s)| (c, a, s))
 }
 
-/// The plan's furnishable things.
-fn sources(s: &Session, p: &Value, layers: &str) -> Result<Vec<Source>> {
+/// The plan's furnishable things, and the blocks skipped as not furniture (`{source, name, layer,
+/// reason}`).
+fn sources(s: &Session, p: &Value, layers: &str) -> Result<(Vec<Source>, Vec<Value>)> {
     let d = s.doc()?;
     let sp = s.space();
     let only: Option<Vec<Handle>> = match p.get("handles") {
@@ -155,7 +180,8 @@ fn sources(s: &Session, p: &Value, layers: &str) -> Result<Vec<Source>> {
         })
         .unwrap_or_default();
     let mut out = Vec::new();
-    let Some(st) = d.space(&sp) else { return Ok(out) };
+    let mut skipped = Vec::new();
+    let Some(st) = d.space(&sp) else { return Ok((out, skipped)) };
     for e in st.iter().take(MAX_SOURCES * 4) {
         if out.len() >= MAX_SOURCES || only.as_ref().is_some_and(|o| !o.contains(&e.handle)) || furnished.contains(&e.handle) {
             continue;
@@ -167,6 +193,10 @@ fn sources(s: &Session, p: &Value, layers: &str) -> Result<Vec<Source>> {
             EntityKind::Insert(i) => {
                 // Library models already placed are not sources.
                 if models3d::block_model(&i.block).is_some() || i.block.to_ascii_uppercase().ends_with("_BODY") {
+                    continue;
+                }
+                if let Some(reason) = not_furniture(&e.common.layer, &i.block) {
+                    skipped.push(json!({ "source": e.handle.hex(), "name": i.block, "layer": e.common.layer.to_string(), "reason": reason }));
                     continue;
                 }
                 let Some(b) = d.block(&i.block) else { continue };
@@ -196,7 +226,7 @@ fn sources(s: &Session, p: &Value, layers: &str) -> Result<Vec<Source>> {
                     free: false,
                 });
             }
-            EntityKind::LwPolyline(pl) if pl.closed && layers.split(',').any(|q| super::qselect::wildcard(q.trim(), &e.common.layer)) => {
+            EntityKind::LwPolyline(pl) if pl.closed && on_layers(&e.common.layer, layers) => {
                 let pts: Vec<Vec2> = pl.vertices.iter().map(|v| v.p).collect();
                 let Some((center, angle, size)) = min_rect(&pts) else { continue };
                 out.push(Source {
@@ -213,7 +243,7 @@ fn sources(s: &Session, p: &Value, layers: &str) -> Result<Vec<Source>> {
             _ => {}
         }
     }
-    Ok(out)
+    Ok((out, skipped))
 }
 
 /// The direction (unit) from `c` to the nearest wall line (layers named like walls), if any is
@@ -253,20 +283,21 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let layers = str_param(p, "layers").filter(|l| !l.trim().is_empty()).unwrap_or(OUTLINE_LAYERS).to_string();
     let place = p.get("place").and_then(Value::as_bool).unwrap_or(true);
-    let srcs = sources(s, p, &layers)?;
+    let (srcs, skipped) = sources(s, p, &layers)?;
     let d = s.doc()?;
-    let k = units_per_inch(d);
+    let k = super::models3d::drawing_units_per_inch(d);
     let space = s.space();
-    // Each model's plan size and centre, in drawing units.
+    // Each furniture and plumbing-fixture model's plan size and centre, in drawing units.
     let plans: Vec<(&'static Model, (f64, f64), Vec2)> = models3d::models()
         .iter()
+        .filter(|m| CATEGORIES.contains(&m.category))
         .map(|m| {
             let b = plan_bounds(m);
             (m, (b.width() * k, b.height() * k), b.center() * k)
         })
         .filter(|(_, sz, _)| sz.0 > 1e-9 && sz.1 > 1e-9)
         .collect();
-    let mut matches: Vec<(Source, &'static Model, &'static str, f64, Vec2)> = Vec::new();
+    let mut matches: Vec<(Source, &'static Model, &'static str, f64, f64, Vec2)> = Vec::new();
     let mut unmatched: Vec<Value> = Vec::new();
     for src in srcs {
         // By name, the closest in size among the best named.
@@ -282,7 +313,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     .map(|x| (x.0, x.1, x.2, "name"))
             })?
         });
+        // By size: an outline, or a block on a furniture layer (a tag or a note block the size of a
+        // desk is not a desk).
+        let sizable = src.free || on_layers(&src.layer, &layers);
         let by_size = || {
+            if !sizable {
+                return None;
+            }
             plans
                 .iter()
                 .filter_map(|(m, sz, c)| size_error(src.size, *sz, tol).map(|e| (e, *m, *sz, *c)))
@@ -313,20 +350,33 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The model's plan centre on the source's centre.
         let at = src.center - mcenter.rotate(angle);
-        matches.push((src, m, by, angle, at));
+        let error = size_error(src.size, msize, f64::MAX).unwrap_or(f64::MAX);
+        matches.push((src, m, by, error, angle, at));
     }
     let mut placed = Vec::new();
     let place_cmd = find_command("models3d.place").ok_or_else(|| EngineError::UnknownCommand("models3d.place".into()))?;
-    for (src, m, by, angle, at) in matches {
+    for (src, m, by, error, angle, at) in matches {
         let deg = angle.to_degrees().rem_euclid(360.0);
-        let mut v = json!({ "source": src.handle.hex(), "model": m.name, "by": by, "at": [at.x, at.y], "rotation": deg });
+        let error = super::perceive::round(error);
+        let mut v = json!({
+            "source": src.handle.hex(), "layer": src.layer, "model": m.name, "by": by, "error": error, "status": STATUS,
+            "at": [at.x, at.y], "rotation": deg,
+        });
         if place {
             let r = (place_cmd.run)(s, &json!({ "name": m.name, "at": [at.x, at.y], "rotation": deg }))?;
             if let Some(h) = r.get("handle").and_then(Value::as_str).and_then(Handle::parse_hex) {
                 let layer = src.layer.clone();
                 s.doc_mut()?.modify_entity(h, |e| {
                     e.common.layer = layer.into();
-                    e.common.xdata = vec![RawTag { code: 1001, value: FURNISH_APP.into() }, RawTag { code: 1005, value: src.handle.hex() }].into();
+                    e.common.xdata = vec![
+                        RawTag { code: 1001, value: FURNISH_APP.into() },
+                        RawTag { code: 1005, value: src.handle.hex() },
+                        RawTag { code: 1000, value: format!("layer={}", src.layer) },
+                        RawTag { code: 1000, value: format!("by={by}") },
+                        RawTag { code: 1000, value: format!("error={error}") },
+                        RawTag { code: 1000, value: format!("status={STATUS}") },
+                    ]
+                    .into();
                 })?;
                 if let Some(o) = v.as_object_mut() {
                     o.insert("handle".into(), json!(h.hex()));
@@ -336,7 +386,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         placed.push(v);
     }
     if place {
-        s.echo(format!("{} placed, {} not matched.", placed.len(), unmatched.len()));
+        s.echo(format!("{} placed, {} not matched, {} skipped (not furniture).", placed.len(), unmatched.len(), skipped.len()));
     }
-    Ok(json!({ "placed": placed, "unmatched": unmatched }))
+    Ok(json!({ "placed": placed, "unmatched": unmatched, "skipped": skipped }))
 }
