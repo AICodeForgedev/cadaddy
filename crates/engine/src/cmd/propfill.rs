@@ -1836,6 +1836,9 @@ fn rules_max_slots() -> usize {
     super::mepatoms::rules().gang.max.clamp(2, 16)
 }
 
+/// The source of a gang key a plan's lettering gives (no keynote).
+const PLAN_GANG_DOC: &str = "the architecture's plan letters the devices as one gang under one height note";
+
 /// Why a drawn gang's devices stand on one face.
 const GANG_FACE_RULE: &str = "devices drawn as one gang (symbols of one family drawn together, within the rules' gang reach) stand in one box on one wall face; seated alone each took the wall nearest its own symbol";
 const GANG_FACE_DOC: &str = "rules data: mepatoms.json gang (reach_in, families), layout_rules.json box.per_gang_in";
@@ -2985,6 +2988,11 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
             if let Some(v) = field(t, k) {
                 store.set(k, Prop::new(v, Source::from_doc(SourceKind::Rule, "code rules")));
             }
+        }
+        // Ganged by its plan with no keynote saying so (Q6675: the architecture's plan letters its
+        // gang under one note): the key its gang shares, the plan its source.
+        if let Some(g) = field(t, "gang_with").filter(|_| t.fields.get("gang_with").is_some_and(|f| f.source == "plan")) {
+            store.set("gang_with", Prop::new(g, Source::from_doc(SourceKind::Print, PLAN_GANG_DOC)));
         }
         // What its sheet's keynote asks of it (a unit's receptacle: its rating, poles, orientation
         // and place), the keynote its source; what is asked about it, a rule's.

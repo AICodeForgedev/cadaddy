@@ -1464,6 +1464,16 @@ fn devices_one_architectural_note_letters_as_one_gang_take_its_height_spot_and_o
     let keys: Vec<&str> = sp.tags.iter().filter_map(|t| t.fields.get("gang_with").filter(|f| f.source == "plan").map(|f| f.value.as_str())).collect();
     assert_eq!(keys.len(), 4, "{keys:?}");
     assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 2, "{keys:?}");
+    // The elements carry it, the plan its source: the gang steps see one key.
+    super::super::propfill::rebuild_devices(&mut s, "test").unwrap_or_else(|e| panic!("{e}"));
+    let found = s.execute("bim.props.find", &json!({"kind": "device"})).unwrap_or_else(|e| panic!("{e}"));
+    let got = s.execute("bim.props.get", &json!({"handles": found["handles"]})).unwrap_or_else(|e| panic!("{e}"));
+    let els = got["elements"].as_array().cloned().unwrap_or_default();
+    let key_of =
+        |mark: &str| els.iter().find(|e| e["props"]["type_mark"]["value"] == mark).map(|e| e["props"]["gang_with"].clone()).unwrap_or_default();
+    let (k3, kd) = (key_of("S3"), key_of("SD"));
+    assert!(k3["value"].as_str().is_some_and(|k| k.contains("gang of 2")) && k3["value"] == kd["value"], "{k3:#} {kd:#}");
+    assert_eq!(k3["source"]["kind"], "print", "{k3:#}");
 }
 
 #[test]
