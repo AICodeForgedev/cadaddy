@@ -1,6 +1,6 @@
 //! Where MCP tool calls end up: a control-channel method call.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -38,6 +38,8 @@ pub struct Remote {
     window: Option<String>,
     /// How long the hello may take before the window counts as busy ([`HANDSHAKE_WAIT`]).
     hello_wait: Duration,
+    /// Longest reply line accepted (`MAX_REPLY_LINE`; smaller in tests).
+    max_reply: usize,
 }
 
 /// How long a launched app has to open its control port.
@@ -54,6 +56,25 @@ const REPLY_WAIT: Duration = Duration::from_secs(90);
 /// server's own follow-up calls after a tool call would each wait the hello out again).
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 
+/// Longest reply line in bytes the client will buffer. It matches the control server's request
+/// cap (256 MiB, room for whole drawings and images as base64), so a peer squatting on the port
+/// can't make the client allocate without bound (#1925).
+const MAX_REPLY_LINE: usize = 256 * 1024 * 1024;
+
+/// Read one `\n`-terminated reply of at most `max` bytes (newline excluded). `Ok(0)` is end of
+/// stream; a longer line is an `InvalidData` error and the rest of it stays unread.
+fn read_reply_line(reader: &mut impl BufRead, reply: &mut String, max: usize) -> std::io::Result<usize> {
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    let n = reader.take(limit).read_line(reply)?;
+    if n > max && !reply.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("reply from the control port is longer than {max} bytes; is that CADaddy's control server?"),
+        ));
+    }
+    Ok(n)
+}
+
 impl Remote {
     pub fn connect(addr: &str) -> std::io::Result<Self> {
         let mut r = Self::lazy(addr, false);
@@ -64,7 +85,7 @@ impl Remote {
     /// the server before the app is open. With `launch`, a call that finds nothing at `addr`
     /// opens the app with that control port first (macOS) and waits for it.
     pub fn lazy(addr: &str, launch: bool) -> Self {
-        Self { addr: addr.to_string(), conn: None, next_id: 1, launch, window: None, hello_wait: HANDSHAKE_WAIT }
+        Self { addr: addr.to_string(), conn: None, next_id: 1, launch, window: None, hello_wait: HANDSHAKE_WAIT, max_reply: MAX_REPLY_LINE }
     }
     /// The same, with another wait for the hello (tests use a short one).
     pub(crate) fn with_hello_wait(mut self, wait: Duration) -> Self {
@@ -145,7 +166,7 @@ impl Remote {
             return Err((e, false));
         }
         let mut reply = String::new();
-        match reader.read_line(&mut reply) {
+        match read_reply_line(reader, &mut reply, self.max_reply) {
             Ok(0) => {
                 self.conn = None;
                 Err((std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"), true))
@@ -173,7 +194,7 @@ pub(crate) fn authenticate_with(reader: &mut BufReader<TcpStream>, writer: &mut 
     writer.write_all(line.as_bytes())?;
     writer.flush()?;
     let mut reply = String::new();
-    reader.read_line(&mut reply)?;
+    read_reply_line(reader, &mut reply, MAX_REPLY_LINE)?;
     let v: Value = serde_json::from_str(reply.trim()).unwrap_or(Value::Null);
     if v.get("error").and_then(Value::as_str).is_some_and(|e| e.starts_with("unauthorized")) {
         return Err(std::io::Error::new(
@@ -197,7 +218,7 @@ fn version_handshake(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, 
         return Ok(None);
     }
     let mut reply = String::new();
-    match reader.read_line(&mut reply) {
+    match read_reply_line(reader, &mut reply, MAX_REPLY_LINE) {
         // No answer in time: the read timeout, passed on as a busy window.
         Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err(e),
         Err(_) => return Ok(None),
@@ -270,7 +291,7 @@ fn cancel_remote(addr: &str) {
     let line = format!("{}\n", json!({"id": 1, "method": "control.cancel", "params": {}}));
     if s.write_all(line.as_bytes()).is_ok() && s.flush().is_ok() {
         let mut reply = String::new();
-        let _ = reader.read_line(&mut reply);
+        let _ = read_reply_line(&mut reader, &mut reply, MAX_REPLY_LINE);
     }
 }
 
@@ -641,7 +662,7 @@ impl Backend for Headless {
                 let png =
                     cadaddy_render::raster::render_png(&list, &view, &cadaddy_render::raster::RasterOptions::default()).ok_or("render failed")?;
                 if let Some(path) = str_p("path") {
-                    std::fs::write(&path, &png).map_err(|e| format!("{path}: {e}"))?;
+                    cadaddy_engine::atomic_write::write_atomic(std::path::Path::new(&path), &png).map_err(|e| format!("{path}: {e}"))?;
                 }
                 Ok(json!({"pngBase64": cadaddy_engine::cmd::file::base64_encode(&png), "width": w, "height": h, "truncated": list.truncated}))
             }
@@ -793,6 +814,42 @@ impl Backend for Auto {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// A peer squatting on the control port can't make the client buffer an endless reply line (#1925).
+    #[test]
+    fn an_overlong_reply_is_refused_without_buffering_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut rd = BufReader::new(conn.try_clone().unwrap());
+            // The version handshake on connect: answered with an empty object.
+            let mut line = String::new();
+            rd.read_line(&mut line).unwrap();
+            conn.write_all(b"{}\n").unwrap();
+            // The request: no newline in the reply, so it never ends. A bounded client gives up after the limit.
+            line.clear();
+            rd.read_line(&mut line).unwrap();
+            let _ = conn.write_all(&[b'x'; 4096]);
+            let _ = conn.flush();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let mut remote = Remote::connect(&addr).unwrap();
+        remote.max_reply = 100;
+        let err = remote.roundtrip("{}").unwrap_err().0;
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("longer than 100 bytes"), "{err}");
+        assert!(remote.conn.is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn replies_up_to_the_limit_are_read() {
+        let mut input: &[u8] = b"0123456789\nrest\n";
+        let mut reply = String::new();
+        assert_eq!(read_reply_line(&mut input, &mut reply, 10).unwrap(), 11);
+        assert_eq!(reply, "0123456789\n");
+    }
 
     /// A server that reads one request per connection and closes without replying must not see the request twice.
     #[test]

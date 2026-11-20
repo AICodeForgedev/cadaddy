@@ -15,6 +15,7 @@ mod bom_device_edits;
 mod bom_user_types;
 mod count_table_scale;
 mod data_extraction;
+mod door_schedule_headers;
 mod estimate_hotel;
 mod finishes_takeoff;
 mod jobbom;

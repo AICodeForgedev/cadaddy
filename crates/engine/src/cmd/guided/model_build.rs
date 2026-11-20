@@ -683,6 +683,16 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
                 job.audit("opening_schedules", "pipeline", None, Some(StageName::BimBuild), Some(json!({"rows": rows})));
             }
+            // The door and window rows the sheet answers gave (Q6836), over the rows read.
+            let answered_openings = super::sheetanswers::answered_openings(job);
+            if !answered_openings.is_empty()
+                && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
+            {
+                let n = super::sheetanswers::merge_openings(&mut sp.schedule, answered_openings);
+                s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+                progress_line(&format!("  door and window schedules: {n} row(s) given by answers"));
+                job.audit("answered_opening_schedules", "pipeline", None, Some(StageName::BimBuild), Some(json!({"rows": n})));
+            }
             // The rooms stage's rooms go in too: the drafted spec had none, so the build made no
             // room elements (and every later room read traced the whole print set again).
             let read: Vec<Value> = job
@@ -828,6 +838,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     &sheet_views,
                     room_types(&job_rooms(job)),
                 );
+                let place = answered_placer(job, place, &log);
                 placer_log = Some(log);
                 let sim = placer.insert(held_placer(place));
                 // Architecture is the rule: what can't be put onto the plans isn't drawn (a finding).
@@ -1897,6 +1908,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         &sheet_views,
                         room_types(&job_rooms(job)),
                     );
+                    let place = answered_placer(job, place, &log);
                     placer_log = Some(log);
                     placer = Some(held_placer(place));
                 }
@@ -3480,6 +3492,24 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         super::strokesheets::answered_tables(job).0,
     );
     result["panel_schedule_sheets"] = json!(sched_pages.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
+    // Q6703: the schedules and panels the set marks as a bid alternate's: kept apart, never built
+    // as base bid.
+    {
+        let texts: Vec<(&str, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
+            sched_pages.iter().map(|(n, d)| (n.as_str(), super::panelsched::sheet_texts(d))).collect();
+        let set: Vec<(&str, &[cadaddy_mepfix::sheet_facts::TextItem])> = texts.iter().map(|(n, t)| (*n, t.as_slice())).collect();
+        let noted = super::panelsched::alternate_panels(&set, &schedules);
+        let scheduled: Vec<String> = schedules
+            .iter()
+            .filter(|p| super::panelsched::is_alternate(p))
+            .map(|p| format!("{} ({})", p.panel, p.header.get(super::panelsched::BID_BASIS).cloned().unwrap_or_default()))
+            .collect();
+        if !noted.is_empty() || !scheduled.is_empty() {
+            let all: Vec<String> = scheduled.iter().cloned().chain(noted.iter().map(|(t, (sh, note))| format!("{t} ({sh}: \"{note}\")"))).collect();
+            progress_line(&format!("  panels kept as bid alternates (not built as base bid): {}", all.join("; ")));
+            result["alternate_panels"] = json!({"scheduled": scheduled, "noted": noted.iter().map(|(t, (sh, note))| json!({"panel": t, "sheet": sh, "note": note})).collect::<Vec<_>>()});
+        }
+    }
     if schedules.is_empty() {
         no_panel_schedules(job, &sched_pages, &mut result);
     }

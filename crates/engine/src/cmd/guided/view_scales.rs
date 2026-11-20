@@ -773,6 +773,46 @@ pub(crate) fn answered_regions(job: &GuidedJob, regions: Vec<SheetRegion>, sheet
             let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
             <[f64; 4]>::try_from(a).ok()
         });
+        // The plan views an answer's `views` named (Q6836): one region of the sheet each, on its
+        // own level (the sheet's when the view names none).
+        let given: Vec<([f64; 4], Option<String>, String)> = field(&r.number, "plan_views")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| {
+                let a: Vec<f64> = v.get("rect")?.as_array()?.iter().filter_map(Value::as_f64).collect();
+                let rect = <[f64; 4]>::try_from(a).ok()?;
+                let level = v.get("level").and_then(Value::as_str).filter(|l| !l.is_empty()).map(str::to_string);
+                let title = v.get("title").and_then(Value::as_str).unwrap_or("plan view (answer)").to_string();
+                Some((rect, level, title))
+            })
+            .collect();
+        if !given.is_empty() {
+            if !viewed.insert(r.number.to_ascii_uppercase()) {
+                continue;
+            }
+            let paper =
+                scales.iter().find(|sc| sc.sheet.split('/').next().unwrap_or(&sc.sheet).eq_ignore_ascii_case(&r.number)).and_then(|sc| sc.paper);
+            let k = match paper {
+                Some([w, _]) if w > 0.0 => (r.rect[2] - r.rect[0]).abs() / w,
+                _ => scales.iter().find(|sc| sc.sheet.eq_ignore_ascii_case(&r.number)).map_or(1.0, |sc| sc.scale),
+            };
+            let (x0, y0) = (r.rect[0].min(r.rect[2]), r.rect[1].min(r.rect[3]));
+            // (a plan_view given beside them is one more)
+            let mut views = given.clone();
+            views.extend(pv.map(|p| (p, None, "plan view (answer)".to_string())));
+            views.truncate(MAX_ANSWERED_VIEWS);
+            for (pv, level, title) in &views {
+                let mut one = r.clone();
+                one.view = Some(SheetView { title: title.clone(), rect: [x0 + pv[0] * k, y0 + pv[1] * k, x0 + pv[2] * k, y0 + pv[3] * k] });
+                if let Some(l) = level {
+                    one.level = l.clone();
+                    one.levels.clear();
+                }
+                out.push(one);
+            }
+            continue;
+        }
         if let Some(pv) = pv {
             // One region of the sheet: its plan's rectangle, on the drawing.
             if !viewed.insert(r.number.to_ascii_uppercase()) {

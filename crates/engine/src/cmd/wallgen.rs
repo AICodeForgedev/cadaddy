@@ -24,6 +24,7 @@ mod doortags;
 mod freestanding;
 mod heads;
 mod outline;
+mod swings;
 pub(crate) mod winframe;
 
 pub(crate) use heads::RoomCeiling;
@@ -4266,14 +4267,60 @@ fn plan_level_with(
         None => (a, b),
     });
     let walls_broken_for_doors = open_swings >= BROKEN_WALL_SHARE * solid_swings && open_swings > 0;
+    // Which drawn swings the door schedule doesn't tag are no doors (Q6699): one narrower than a
+    // door (a cabinet's, an access panel's leaf), and a row of them on a line too thin to frame a
+    // door in (toilet stalls).
+    let swing_rule = swings::SwingRule::load();
+    let scheduled_rows: &[cadaddy_walk3d::ScheduleRow] = g.spec.as_ref().map_or(&[], |sp| sp.schedule.rows.as_slice());
+    let narrowest = swing_rule.map(|r| r.narrowest_in(scheduled_rows) * k);
+    let untagged_swing = |o: &super::perceive::geometry::Opening| drawn(&o) && !op_marks.contains_key(&o.handle);
+    // The untagged swings whose hinge is on a line too thin to frame a door in (by their index in
+    // `ops`), and which of them stand in a row: toilet stalls.
+    let thin: Vec<(usize, swings::ThinSwing)> = swing_rule
+        .map(|r| {
+            ops.iter()
+                .zip(&placed)
+                .enumerate()
+                .filter(|(_, (o, _))| untagged_swing(o))
+                .filter_map(|(i, (o, (at, _)))| {
+                    // The wall it opens in, else the line nearest its hinge.
+                    let w = at.as_ref().and_then(|p| pl.walls.get(p.0)).or_else(|| {
+                        open_grid
+                            .at(o.at)
+                            .iter()
+                            .filter_map(|&wi| pl.walls.get(wi))
+                            .filter(|w| w.a.dist(w.b) > 1e-9 && seg_dist(o.at, w.a, w.b) <= w.thickness.max(2.0 * k))
+                            .min_by(|a, b| seg_dist(o.at, a.a, a.b).total_cmp(&seg_dist(o.at, b.a, b.b)))
+                    })?;
+                    let ends = o.swing.map(|(_, e)| e)?;
+                    (w.thickness < r.min_framed_wall_in * k)
+                        .then_some((i, swings::ThinSwing { hinge: o.at, ends, a: w.a, b: w.b, thickness: w.thickness }))
+                })
+                .take(MAX_OBJECTS)
+                .collect()
+        })
+        .unwrap_or_default();
+    let rows = swing_rule
+        .map(|r| swings::in_rows(&thin.iter().map(|t| t.1).collect::<Vec<_>>(), r.stall_row_ft * upf, r.pair_meet_in * k, r.stall_row_min))
+        .unwrap_or_default();
+    let stalls: std::collections::HashSet<usize> = thin.iter().zip(&rows).filter(|(_, row)| **row).map(|(t, _)| t.0).collect();
+    let (mut narrow_swings, mut stall_swings) = (0usize, 0usize);
+    // The swings those are: the gaps hang no door from them either.
+    let mut not_door_swings: std::collections::HashSet<Handle> = std::collections::HashSet::new();
     let mut skipped: Vec<Skipped> = Vec::new();
     let mut skip = |o: &super::perceive::geometry::Opening, why: Skip| {
         if skipped.len() < MAX_OBJECTS {
             skipped.push(Skipped { source: o.handle, kind: o.kind, at: o.at, why });
         }
     };
-    for (o, (at, walled)) in ops.iter().zip(&placed) {
+    for (oi, (o, (at, walled))) in ops.iter().zip(&placed).enumerate() {
         let drawn_swing = if drawn(&o) { o.swing.map(|(_, ends)| ends) } else { None };
+        if stalls.contains(&oi) {
+            stall_swings += 1;
+            not_door_swings.insert(o.handle);
+            skip(o, Skip::NotADoor);
+            continue;
+        }
         let Some((wi, solid)) = *at else {
             // A swing that shuts along no wall is a fixture's or furniture's arc, unless its leaf
             // is drawn and no wall at all lies under its hinge: a door whose wall is missing. A
@@ -4287,6 +4334,12 @@ fn plan_level_with(
         // wall drawn unbroken (as some drawings do), cut as before.
         if drawn_swing.is_some() && solid && (!o.leaf || walls_broken_for_doors) {
             not_doors += 1;
+            skip(o, Skip::NotADoor);
+            continue;
+        }
+        if untagged_swing(o) && narrowest.is_some_and(|n| o.width < n) {
+            narrow_swings += 1;
+            not_door_swings.insert(o.handle);
             skip(o, Skip::NotADoor);
             continue;
         }
@@ -4366,6 +4419,21 @@ fn plan_level_with(
                 });
             }
         }
+    }
+    if narrow_swings > 0 {
+        notes.push(format!(
+            "{}: {narrow_swings} swings narrower than a door ({:.0}\", the door schedule tagging none of them) not taken for doors: cabinet, access panel or equipment leaves ({}).",
+            level.name,
+            narrowest.unwrap_or(0.0) / k.max(1e-9),
+            swings::RULE_ID
+        ));
+    }
+    if stall_swings > 0 {
+        notes.push(format!(
+            "{}: {stall_swings} swings in a row on lines too thin to frame a door in (no door schedule tag) not taken for doors: toilet stall doors, part of the toilet partitions ({}).",
+            level.name,
+            swings::RULE_ID
+        ));
     }
     let no_wall = skipped.iter().filter(|x| x.why == Skip::NoWall).count();
     if no_wall > 0 {
@@ -4501,7 +4569,12 @@ fn plan_level_with(
     let outside = |p: Vec2, nrm: Vec2, t: f64, walls: &[PlanWall]| faces_outside(p, nrm, t, k, walls, &openings_of_walls);
     // The swings drawn on the level (arcs and flattened arcs of a door's sweep and radius), for
     // the gaps to hang doors from.
-    let swings = drawn_swings(&ents, k);
+    // Not a swing the openings pass found no door (Q6699): narrower than a door, or a stall's,
+    // and the door schedule tags none of them.
+    let swings: Vec<_> = drawn_swings(&ents, k)
+        .into_iter()
+        .filter(|sw| !not_door_swings.contains(&sw.handle) && (op_marks.contains_key(&sw.handle) || narrowest.is_none_or(|n| sw.r >= n)))
+        .collect();
     // The window tags on the level: the schedule's tags of window rows and the texts that read
     // as window marks, each with its mark and the row's width when the schedule gives one.
     let row_width = |mark: &str| g.spec.as_ref().and_then(|sp| window_row(sp, mark)).and_then(|r| r.width_in).map(|w| w * k);
@@ -9216,6 +9289,39 @@ mod tests {
     /// Q6728: a wall's door openings are its doors', not the plan's gap: a gap wider than the
     /// door(s) in it is solid wall beside them (below the header), and the wall between two doors
     /// in one gap stays solid.
+    /// Q6699: a swing narrower than a door (a cabinet's) and a row of stall swings on a partition
+    /// too thin to frame a door in are no doors; a door in a wall gap, and a lone one in a thin
+    /// wall, are.
+    #[test]
+    fn a_cabinets_swing_and_a_row_of_stalls_are_no_doors() {
+        let mut lines = Vec::new();
+        lines.extend(wall_x(0.25, 6.0, 0.0, 40.0, &[]));
+        lines.extend(wall_x(29.75, 6.0, 0.0, 40.0, &[]));
+        lines.extend(wall_y(0.25, 6.0, 0.0, 30.0, &[]));
+        lines.extend(wall_y(39.75, 6.0, 0.0, 30.0, &[]));
+        // An inside wall on y = 15: a 3' door at x 5, an 18" cabinet leaf at x 20.
+        lines.extend(wall_x(15.0, 6.0, 0.5, 39.5, &[(5.0, 8.0), (20.0, 21.5)]));
+        lines.push(swing_ft((5.0, 15.0), 3.0, 0.0, 90.0));
+        lines.push(swing_ft((20.0, 15.0), 1.5, 0.0, 90.0));
+        // A 3" partition on y = 24 with three 2'-8" stall doors in a row.
+        let stalls = [10.0, 13.667, 17.333];
+        let gaps: Vec<(f64, f64)> = stalls.iter().map(|x| (*x, x + 2.667)).collect();
+        lines.extend(wall_x(24.0, 3.0, 0.5, 39.5, &gaps));
+        for x in stalls {
+            lines.push(swing_ft((x, 24.0), 2.667, 0.0, 90.0));
+        }
+        // A 3" wall on x = 30 with one 3' door: alone, a door.
+        lines.extend(wall_y(30.0, 3.0, 0.5, 15.0, &[(5.0, 8.0)]));
+        lines.push(swing_ft((30.0, 5.0), 3.0, 90.0, 180.0));
+        let (pl, notes) = plan_lines_level(lines);
+        let doors: Vec<(f64, f64)> = pl.leaves.iter().filter(|l| !l.window).map(|l| (l.a.x / 12.0, l.a.y / 12.0)).collect();
+        assert_eq!(doors.len(), 2, "{doors:?} {notes:?}");
+        assert!(doors.iter().any(|d| (d.1 - 15.0).abs() < 1.0 && (d.0 - 5.0).abs() < 1.0), "the 3' door: {doors:?}");
+        assert!(doors.iter().any(|d| (d.0 - 30.0).abs() < 1.0), "the lone door in the thin wall: {doors:?}");
+        assert!(notes.iter().any(|n| n.contains("1 swings narrower than a door")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("3 swings in a row") && n.contains("toilet stall")), "{notes:?}");
+    }
+
     #[test]
     fn a_gap_wider_than_its_doors_is_wall_beside_them() {
         // A 40' x 30' building of 6" walls, an inside wall line on y = 15 broken at `gap`.

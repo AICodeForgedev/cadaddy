@@ -133,6 +133,10 @@ pub(crate) struct Rules {
     pub kitchen_cite: String,
     pub largest_motor_factor: f64,
     pub largest_motor_cite: String,
+    /// A service whose calculated demand is under this share of its rating has loads missing
+    /// (percent), and why that is a finding.
+    pub underload_pct: f64,
+    pub underload_cite: String,
     /// The tables' own arithmetic (feeder rows, per-unit counts: [`arith`]).
     pub arithmetic: arith::Arithmetic,
 }
@@ -401,7 +405,8 @@ fn described(c: &PanelCircuit, rules: &Rules) -> Cat {
 }
 
 /// The panel a circuit feeds and how many of it (`PANELBOARD U (4 UNITS)` → U, 4): a feeder word
-/// then a panel's tag, or a feeder record from this panel naming it.
+/// then a panel's tag, a feeder record from this panel naming it, or the tag alone on a
+/// multi-pole breaker.
 fn feeds(c: &PanelCircuit, panel: &str, tags: &BTreeSet<String>, feeders: &[Feeder], rules: &Rules) -> Option<(String, u32)> {
     let ws = words(&c.description);
     let named = ws
@@ -416,6 +421,11 @@ fn feeds(c: &PanelCircuit, panel: &str, tags: &BTreeSet<String>, feeders: &[Feed
                 .filter(|f| f.from.trim().eq_ignore_ascii_case(panel))
                 .map(|f| f.to.trim().to_ascii_uppercase())
                 .find(|t| tags.contains(t) && ws.contains(t))
+        })
+        // A row that is only another panel's tag on a breaker of two or more poles (`K1`).
+        .or_else(|| match ws.as_slice() {
+            [t] if c.poles >= 2 && tags.contains(t) => Some(t.clone()),
+            _ => None,
         })
         .filter(|t| !t.eq_ignore_ascii_case(panel))?;
     let units = ws
@@ -451,6 +461,52 @@ fn equipment_load(c: &PanelCircuit, panel: &str, eqs: &[EquipmentElectrical]) ->
         motor || e.mca.is_some(),
         format!("{}: {volts:.0} V x {a} A {what}{} ({src})", e.tag, if ph > 1.0 { " x 1.732" } else { "" }),
     ))
+}
+
+/// Where a circuit's load comes from first. `Schedules`: the documents' (the panel schedule's
+/// load as printed, the model's devices only where it prints none) — the calculation;
+/// `Model`: the model's devices (the schedule's load where none of them has one) — its check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Basis {
+    Schedules,
+    Model,
+}
+
+/// A load the schedule prints for a circuit: a number above zero, or a spare's (a zero on a
+/// circuit that serves something is a blank cell, not its load).
+fn printed_load(c: &Circuit, desc: Cat) -> Option<f64> {
+    c.schedule_va.filter(|v| *v > 0.0 || (*v == 0.0 && desc == Cat::Spare))
+}
+
+/// A circuit that serves something (not a spare or a space): one with no load is a load missing.
+fn serves_a_load(c: &Circuit, rules: &Rules) -> bool {
+    !has_word(&words(&c.description), &rules.spare_words) && !c.description.trim().is_empty()
+}
+
+/// The schedule's load on a circuit, by its description's category (no model load on it, or
+/// the documents first: [`Basis::Schedules`]).
+fn schedule_cats(cc: &mut Circuit, c: &PanelCircuit, v: f64, rules: &Rules, cont_words: bool) {
+    cc.cats.clear();
+    cc.continuous_va = 0.0;
+    cc.largest_motor_va = 0.0;
+    let cat = described(c, rules);
+    let name = match cat {
+        Cat::Spare => "spare",
+        Cat::Lighting => "lighting",
+        Cat::Receptacle => "receptacle",
+        Cat::Kitchen => "kitchen",
+        Cat::Motor => "motor",
+        _ => "unknown",
+    };
+    if cat != Cat::Spare {
+        *cc.cats.entry(name).or_default() += v;
+    }
+    if cat == Cat::Motor {
+        cc.largest_motor_va = v;
+    }
+    if cat == Cat::Lighting || cont_words {
+        cc.continuous_va = v;
+    }
 }
 
 /// One circuit, calculated.
@@ -799,6 +855,7 @@ fn circuits_of(
     sp: &BuildingSpec,
     rules: &Rules,
     unit_rooms: &dyn Fn(&str) -> bool,
+    basis: Basis,
 ) -> (Vec<Circuit>, usize) {
     let key = sch.panel.trim().to_ascii_uppercase();
     // A typical panel's units: the rooms its devices are in.
@@ -959,24 +1016,7 @@ fn circuits_of(
             } else if let Some(v) = cc.schedule_va {
                 cc.used_va = v;
                 cc.used_from = "schedule";
-                let cat = described(c, rules);
-                let name = match cat {
-                    Cat::Spare => "spare",
-                    Cat::Lighting => "lighting",
-                    Cat::Receptacle => "receptacle",
-                    Cat::Kitchen => "kitchen",
-                    Cat::Motor => "motor",
-                    _ => "unknown",
-                };
-                if cat != Cat::Spare {
-                    *cc.cats.entry(name).or_default() += v;
-                }
-                if cat == Cat::Motor {
-                    cc.largest_motor_va = v;
-                }
-                if cat == Cat::Lighting || cont_words {
-                    cc.continuous_va = v;
-                }
+                schedule_cats(&mut cc, c, v, rules, cont_words);
                 cc.sources.push(format!(
                     "the panel schedule's {} VA ({}): no load in the model on it",
                     va(v),
@@ -984,6 +1024,35 @@ fn circuits_of(
                 ));
             }
             cc.unit = typical;
+        }
+        // The documents first: the schedule's printed load is the circuit's; the model's devices
+        // (or the submittal) keep their kinds' shares of it and stay its check (`model_va`).
+        if basis == Basis::Schedules
+            && matches!(cc.used_from, "model" | "submittal")
+            && let Some(v) = printed_load(&cc, desc)
+        {
+            let was = cc.used_va;
+            if was > 0.0 && !cc.cats.is_empty() {
+                let k = v / was;
+                for x in cc.cats.values_mut() {
+                    *x *= k;
+                }
+                cc.continuous_va *= k;
+                cc.largest_motor_va *= k;
+            } else {
+                schedule_cats(&mut cc, c, v, rules, cont_words);
+            }
+            cc.used_va = v;
+            cc.used_from = "schedule";
+            cc.sources.insert(
+                0,
+                format!(
+                    "the panel schedule's {} VA ({}); the model gives {} VA",
+                    va(v),
+                    if sch.source.is_empty() { "schedule" } else { sch.source.as_str() },
+                    va(was)
+                ),
+            );
         }
         if cc.cats.contains_key("kitchen") && !cc.unit {
             cc.kitchen_units = 1;
@@ -1001,6 +1070,7 @@ impl Calc {
         occ: Occupancy,
         occ_from: String,
         unit_rooms: &dyn Fn(&str) -> bool,
+        basis: Basis,
     ) -> Calc {
         let commercial = rules.occupancy("commercial").cloned().unwrap_or_default();
         let tags: BTreeSet<String> = sp.mep.panel_schedules.iter().map(|p| p.panel.trim().to_ascii_uppercase()).filter(|t| !t.is_empty()).collect();
@@ -1011,21 +1081,34 @@ impl Calc {
             if tag.is_empty() || by_tag.contains_key(&tag) {
                 continue;
             }
-            let (circuits, units) = circuits_of(sch, devs, &tags, sp, &rules, unit_rooms);
-            let h = |k: &str| sch.header.get(k).cloned().unwrap_or_default();
-            let main = amps_of(&h("main size / type")).filter(|_| !h("main size / type").to_ascii_uppercase().starts_with("MLO"));
-            let bus = amps_of(&h("bus amps"));
-            let (rating_a, rating_from) = match (main, bus) {
-                (Some(m), _) => (Some(m), format!("main {}", h("main size / type"))),
-                (None, Some(b)) => (Some(b), format!("bus {}", h("bus amps"))),
+            let (circuits, units) = circuits_of(sch, devs, &tags, sp, &rules, unit_rooms, basis);
+            // Its header's facts by the labels sets print them with (`MAIN SIZE / TYPE`,
+            // `MAIN OCPD`; `BUS AMPS`, `MAIN BUS RATING`; `VOLTS/PHASE`, `VOLTAGE` + `PHASE/WIRE`).
+            let h = |k: &str| super::panelheader::header_fact(k, &sch.header);
+            let text = |k: &str| h(k).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+            let (main_t, bus_t) = (text("main"), text("bus_amps"));
+            // Main lugs (`MLO`, `200 AMPERE MAIN LUGS`) are no main breaker: the bus's rating, else the lugs'.
+            let lugs = main_t.to_ascii_uppercase().starts_with("MLO") || main_t.to_ascii_uppercase().contains("LUG");
+            let main = amps_of(&main_t).filter(|_| !lugs);
+            let bus = amps_of(&bus_t);
+            let (rating_a, rating_from) = match (main, bus, amps_of(&main_t).filter(|_| lugs)) {
+                (Some(m), _, _) => (Some(m), format!("main {main_t}")),
+                (None, Some(b), _) => (Some(b), format!("bus {bus_t}")),
+                (None, None, Some(l)) => (Some(l), format!("lugs {main_t}")),
                 _ => (None, String::new()),
+            };
+            let sys_text = match (h("voltage"), h("phase")) {
+                (Some((lv, v)), Some((lp, ph))) if lv != lp => format!("{}, {}", v.trim(), ph.trim()),
+                (Some((_, v)), _) => v.trim().to_string(),
+                (None, Some((_, ph))) => ph.trim().to_string(),
+                (None, None) => String::new(),
             };
             by_tag.insert(tag.clone(), panels.len());
             panels.push(Panel {
                 tag,
                 typical_of: sch.typical_of,
                 sheet: sch.source.clone(),
-                sys_text: h("volts/phase"),
+                sys_text,
                 rating_a,
                 rating_from,
                 circuits,
@@ -1171,8 +1254,11 @@ fn summary_units(s: &LoadSummary, rules: &Rules) -> Option<u32> {
     None
 }
 
-/// The calculation and its checks: the report as JSON, CSV and text.
-fn calculate(c: &Calc) -> (Value, String, String) {
+/// The calculation and its checks: the report as JSON, CSV and text. `c` is the calculation
+/// (the documents first: [`Basis::Schedules`]), `m` the model's ([`Basis::Model`]): its devices'
+/// loads checked circuit by circuit against the schedule and the breakers, its demand beside the
+/// calculation's.
+fn calculate(c: &Calc, m: &Calc) -> (Value, String, String) {
     let rules = &c.rules;
     let rows = &c.rows;
     let mut findings: Vec<Finding> = Vec::new();
@@ -1182,8 +1268,8 @@ fn calculate(c: &Calc) -> (Value, String, String) {
     let cell = |v: &str| if v.contains([',', '"', '\n']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() };
     let opt = |v: Option<f64>| v.map(|x| format!("{:.0}", x)).unwrap_or_default();
     let mut text = String::new();
-    text.push_str(&format!("LOAD CALCULATION (model) - occupancy: {} [{}] ({})\n", c.occ.name, c.occ.groups.join(", "), c.occ_from));
-    text.push_str("Connected loads: luminaires at the fixture schedule's VA, receptacles by rule, equipment from its submittal, else the panel schedule's VA (said so on the line).\n\n");
+    text.push_str(&format!("LOAD CALCULATION - occupancy: {} [{}] ({})\n", c.occ.name, c.occ.groups.join(", "), c.occ_from));
+    text.push_str("Connected loads: each circuit's load as its panel schedule prints it; where it prints none, the model's (luminaires at the fixture schedule's VA, receptacles by rule, equipment from its submittal; said so on the line). The model's own loads are its check (model VA).\n\n");
     let mut panels_json = Vec::new();
     let service = c.service().map(|p| p.tag.clone());
     // Feeders first in the report: the service, then down its tree; then panels nothing feeds.
@@ -1218,6 +1304,11 @@ fn calculate(c: &Calc) -> (Value, String, String) {
         let tree = c.tree(&p.tag, 0, &mut Vec::new());
         let (dem, steps, method) = demand(&tree, &c.occ, &c.commercial, rules);
         let dem_a = panel_amps(dem, sys);
+        // The model's calculation of the same panel: its devices' loads first.
+        let mp = m.panel(&p.tag);
+        let mtree = m.tree(&p.tag, 0, &mut Vec::new());
+        let (mdem, msteps, _) = demand(&mtree, &m.occ, &m.commercial, rules);
+        let mdem_a = panel_amps(mdem, sys);
         let is_service = service.as_deref() == Some(p.tag.as_str());
         let level = if is_service { "service" } else { "panel" };
         let fed = c.fed_by(&p.tag);
@@ -1239,10 +1330,15 @@ fn calculate(c: &Calc) -> (Value, String, String) {
         text.push_str("  ckt  description                        breaker  schedule VA  model VA  used VA  from       source\n");
         let mut sched_sum = 0.0;
         let mut model_sum = 0.0;
+        let mut calc_sum = 0.0;
         let mut phase = [0.0_f64; 3];
-        for cc in &p.circuits {
+        for (ci, cc) in p.circuits.iter().enumerate() {
             let used = c.circuit_va(cc);
-            model_sum += used;
+            // The same circuit in the model's calculation (the same schedule, the same rows).
+            let cm = mp.and_then(|x| x.circuits.get(ci)).unwrap_or(cc);
+            let used_m = if mp.is_some() { m.circuit_va(cm) } else { used };
+            calc_sum += used;
+            model_sum += used_m;
             sched_sum += cc.schedule_va.unwrap_or(0.0);
             let ph = phases_of(&cc.number, cc.poles, sys.phases.clamp(2, 3));
             for k in &ph {
@@ -1251,46 +1347,50 @@ fn calculate(c: &Calc) -> (Value, String, String) {
                 }
             }
             let mut notes: Vec<String> = Vec::new();
-            // E-LOAD-CIRCUIT: continuous at 125% plus the rest against the breaker.
-            if let (Some(b), None) = (cc.breaker, &cc.feeds) {
-                let cont = cc.continuous_va.min(used);
-                let need = circuit_amps(cont * rules.continuous.factor + (used - cont), cc.poles, sys);
-                let load_a = circuit_amps(used, cc.poles, sys);
-                let pct = circuit_amps(cont, cc.poles, sys) / b * 100.0;
-                let side = if cc.used_from == "model" || cc.used_from == "submittal" { "the model's" } else { "the schedule's" };
-                // The schedule's own load over the limit too: the design; else the model's
-                // devices the circuit doesn't name, else either.
-                let sched_over = cc.schedule_va.is_some_and(|sv| {
-                    let sc = if cc.continuous_va > 0.0 { sv } else { 0.0 };
-                    circuit_amps(sc * rules.continuous.factor + (sv - sc), cc.poles, sys) > b + 1e-6
-                });
-                let (likely, why) = if sched_over || side == "the schedule's" {
-                    ("design", String::new())
-                } else if cc.foreign > 0 {
-                    ("model", format!("; {}", cc.foreign_what))
-                } else {
-                    ("either", cc.schedule_va.map_or(String::new(), |sv| format!("; the schedule gives {} VA", va(sv))))
-                };
-                if load_a > b + 1e-6 {
-                    notes.push(format!("over its breaker: {load_a:.1} A on {b:.0} A"));
-                    findings.push(Finding {
-                        rule: "E-LOAD-CIRCUIT",
-                        level: "circuit",
-                        panel: p.tag.clone(),
-                        circuit: cc.number.clone(),
-                        message: format!(
-                            "{} {} ({}): {side} {} VA is {load_a:.1} A on a {b:.0} A breaker{why}",
-                            p.tag,
-                            cc.number,
-                            cc.description,
-                            va(used)
-                        ),
-                        likely,
-                        cite: rules.circuit_limit_cite.clone(),
+            // The circuit checks are the model's: its devices' loads against the breaker and the
+            // schedule's (the schedule's own load where it has none).
+            {
+                let (cc, used) = (cm, used_m);
+                // E-LOAD-CIRCUIT: continuous at 125% plus the rest against the breaker.
+                if let (Some(b), None) = (cc.breaker, &cc.feeds) {
+                    let cont = cc.continuous_va.min(used);
+                    let need = circuit_amps(cont * rules.continuous.factor + (used - cont), cc.poles, sys);
+                    let load_a = circuit_amps(used, cc.poles, sys);
+                    let pct = circuit_amps(cont, cc.poles, sys) / b * 100.0;
+                    let side = if cc.used_from == "model" || cc.used_from == "submittal" { "the model's" } else { "the schedule's" };
+                    // The schedule's own load over the limit too: the design; else the model's
+                    // devices the circuit doesn't name, else either.
+                    let sched_over = cc.schedule_va.is_some_and(|sv| {
+                        let sc = if cc.continuous_va > 0.0 { sv } else { 0.0 };
+                        circuit_amps(sc * rules.continuous.factor + (sv - sc), cc.poles, sys) > b + 1e-6
                     });
-                } else if cont > 0.0 && need > b + 1e-6 {
-                    notes.push(format!("continuous {pct:.0}% of its breaker"));
-                    findings.push(Finding {
+                    let (likely, why) = if sched_over || side == "the schedule's" {
+                        ("design", String::new())
+                    } else if cc.foreign > 0 {
+                        ("model", format!("; {}", cc.foreign_what))
+                    } else {
+                        ("either", cc.schedule_va.map_or(String::new(), |sv| format!("; the schedule gives {} VA", va(sv))))
+                    };
+                    if load_a > b + 1e-6 {
+                        notes.push(format!("over its breaker: {load_a:.1} A on {b:.0} A"));
+                        findings.push(Finding {
+                            rule: "E-LOAD-CIRCUIT",
+                            level: "circuit",
+                            panel: p.tag.clone(),
+                            circuit: cc.number.clone(),
+                            message: format!(
+                                "{} {} ({}): {side} {} VA is {load_a:.1} A on a {b:.0} A breaker{why}",
+                                p.tag,
+                                cc.number,
+                                cc.description,
+                                va(used)
+                            ),
+                            likely,
+                            cite: rules.circuit_limit_cite.clone(),
+                        });
+                    } else if cont > 0.0 && need > b + 1e-6 {
+                        notes.push(format!("continuous {pct:.0}% of its breaker"));
+                        findings.push(Finding {
                         rule: "E-LOAD-CIRCUIT",
                         level: "circuit",
                         panel: p.tag.clone(),
@@ -1306,52 +1406,53 @@ fn calculate(c: &Calc) -> (Value, String, String) {
                         likely,
                         cite: rules.circuit_limit_cite.clone(),
                     });
+                    }
                 }
-            }
-            // E-LOAD-SCHEDULE: the model's load against the schedule's.
-            if let (Some(m), Some(s)) = (cc.model_va, cc.schedule_va)
-                && cc.feeds.is_none()
-                && (m - s).abs() > rules.tolerance(m, s)
-            {
-                let (likely, why) = if cc.foreign > 0 {
-                    ("model", cc.foreign_what.clone())
-                } else if cc.unknown > 0 && m < s {
-                    ("model", format!("{} device(s) on it have no load in the model", cc.unknown))
-                } else if cc.documented && cc.unknown == 0 {
-                    ("schedule", format!("the model's loads are all documented ({})", cc.sources.first().cloned().unwrap_or_default()))
-                } else if cc.rule_receptacles > 0 {
-                    // A unit's receptacles: the count over its rooms.
-                    let n = (cc.rule_receptacles as f64 / cc.units.max(1) as f64).max(1e-9);
-                    (
-                        "either",
-                        format!(
-                            "{} receptacle(s) at 180 VA by rule; the schedule's {} VA is {} VA a receptacle if they are all its load",
-                            if cc.units > 1 { format!("{n:.1}") } else { format!("{n:.0}") },
+                // E-LOAD-SCHEDULE: the model's load against the schedule's.
+                if let (Some(m), Some(s)) = (cc.model_va, cc.schedule_va)
+                    && cc.feeds.is_none()
+                    && (m - s).abs() > rules.tolerance(m, s)
+                {
+                    let (likely, why) = if cc.foreign > 0 {
+                        ("model", cc.foreign_what.clone())
+                    } else if cc.unknown > 0 && m < s {
+                        ("model", format!("{} device(s) on it have no load in the model", cc.unknown))
+                    } else if cc.documented && cc.unknown == 0 {
+                        ("schedule", format!("the model's loads are all documented ({})", cc.sources.first().cloned().unwrap_or_default()))
+                    } else if cc.rule_receptacles > 0 {
+                        // A unit's receptacles: the count over its rooms.
+                        let n = (cc.rule_receptacles as f64 / cc.units.max(1) as f64).max(1e-9);
+                        (
+                            "either",
+                            format!(
+                                "{} receptacle(s) at 180 VA by rule; the schedule's {} VA is {} VA a receptacle if they are all its load",
+                                if cc.units > 1 { format!("{n:.1}") } else { format!("{n:.0}") },
+                                va(s),
+                                va(s / n)
+                            ),
+                        )
+                    } else {
+                        ("either", "the model counts the devices the plans put on it".to_string())
+                    };
+                    notes.push(format!("schedule {} VA vs model {} VA", va(s), va(m)));
+                    findings.push(Finding {
+                        rule: "E-LOAD-SCHEDULE",
+                        level: "circuit",
+                        panel: p.tag.clone(),
+                        circuit: cc.number.clone(),
+                        message: format!(
+                            "{} {} ({}): the schedule gives {} VA, the model {} VA{}: {why}",
+                            p.tag,
+                            cc.number,
+                            cc.description,
                             va(s),
-                            va(s / n)
+                            va(m),
+                            if cc.units > 1 { format!(" (one unit's, over {} rooms)", cc.units) } else { String::new() }
                         ),
-                    )
-                } else {
-                    ("either", "the model counts the devices the plans put on it".to_string())
-                };
-                notes.push(format!("schedule {} VA vs model {} VA", va(s), va(m)));
-                findings.push(Finding {
-                    rule: "E-LOAD-SCHEDULE",
-                    level: "circuit",
-                    panel: p.tag.clone(),
-                    circuit: cc.number.clone(),
-                    message: format!(
-                        "{} {} ({}): the schedule gives {} VA, the model {} VA{}: {why}",
-                        p.tag,
-                        cc.number,
-                        cc.description,
-                        va(s),
-                        va(m),
-                        if cc.units > 1 { format!(" (one unit's, over {} rooms)", cc.units) } else { String::new() }
-                    ),
-                    likely,
-                    cite: rules.tolerance_cite.clone(),
-                });
+                        likely,
+                        cite: rules.tolerance_cite.clone(),
+                    });
+                }
             }
             // E-LOAD-SCHEDULE: a feeder row against its panel's own total (the rule rfi.read
             // raises: arith::feeder_rows).
@@ -1479,7 +1580,7 @@ fn calculate(c: &Calc) -> (Value, String, String) {
                 opt(cc.breaker),
                 cc.poles,
                 opt(cc.schedule_va),
-                opt(cc.feeds.as_ref().map_or(cc.model_va, |_| Some(used))),
+                opt(cm.feeds.as_ref().map_or(cm.model_va, |_| Some(used_m))),
                 used,
                 cc.used_from,
                 cell(&cat),
@@ -1498,7 +1599,7 @@ fn calculate(c: &Calc) -> (Value, String, String) {
                 cc.description.chars().take(34).collect::<String>(),
                 cc.breaker.map_or(String::new(), |b| format!("{b:.0}/{}", cc.poles)),
                 cc.schedule_va.map(va).unwrap_or_default(),
-                cc.feeds.as_ref().map_or(cc.model_va.map(va).unwrap_or_default(), |_| va(used)),
+                cm.feeds.as_ref().map_or(cm.model_va.map(va).unwrap_or_default(), |_| va(used_m)),
                 va(used),
                 cc.used_from,
                 if notes.is_empty() {
@@ -1568,6 +1669,57 @@ fn calculate(c: &Calc) -> (Value, String, String) {
                 cite: "NEC 408.30, 215.2, 230.42: equipment and feeders rated for the calculated load".into(),
             });
         }
+        // E-LOAD-SCHEDULE: the calculation against the schedule's own demand (its load summary).
+        // (In amps where it prints them, else in VA.)
+        let printed_dem =
+            p.printed.get("demand_a").copied().map(|a| (a, dem_a, "A")).or_else(|| p.printed.get("demand_va").copied().map(|v| (v, dem, "VA")));
+        let tolerance = |pv: f64, ours: f64, unit: &str| {
+            if unit == "A" { (rules.tolerance_pct / 100.0 * pv.max(ours)).max(5.0) } else { rules.tolerance(pv, ours) }
+        };
+        if let Some((pv, ours, unit)) = printed_dem
+            && (pv - ours).abs() > tolerance(pv, ours, unit)
+        {
+            let missing = p.circuits.iter().filter(|x| x.feeds.is_none() && x.used_va <= 0.0 && serves_a_load(x, rules)).count();
+            findings.push(Finding {
+                rule: "E-LOAD-SCHEDULE",
+                level,
+                panel: p.tag.clone(),
+                circuit: String::new(),
+                message: format!(
+                    "{}: the schedule prints a demand of {} {unit}; this calculation gives {} VA = {dem_a:.1} A ({} rules){}",
+                    p.tag,
+                    if unit == "A" { format!("{pv:.1}") } else { va(pv) },
+                    va(dem),
+                    c.occ.name,
+                    if missing > 0 { format!("; {missing} circuit(s) with no load read") } else { String::new() }
+                ),
+                likely: if missing > 0 && ours < pv { "model" } else { "either" },
+                cite: format!("the schedule's own load summary ({}); {}", p.sheet, rules.tolerance_cite),
+            });
+        }
+        // E-LOAD-RATING: a service calculated at a small share of its rating has loads missing
+        // (a silent 11 A on an 800 A service is no calculation).
+        if is_service
+            && let Some(r) = p.rating_a
+            && dem_a < rules.underload_pct / 100.0 * r
+        {
+            let missing = p.circuits.iter().filter(|x| x.feeds.is_none() && x.used_va <= 0.0 && serves_a_load(x, rules)).count();
+            findings.push(Finding {
+                rule: "E-LOAD-RATING",
+                level,
+                panel: p.tag.clone(),
+                circuit: String::new(),
+                message: format!(
+                    "{}: the calculated demand {} VA is {dem_a:.1} A, {:.0}% of its {r:.0} A rating ({}): loads are missing from the schedules read or the model ({missing} circuit(s) here with no load)",
+                    p.tag,
+                    va(dem),
+                    dem_a / r * 100.0,
+                    p.rating_from
+                ),
+                likely: "model",
+                cite: rules.underload_cite.clone(),
+            });
+        }
         if let (Some(r), Some(pa)) = (p.rating_a, p.printed.get("demand_a").copied())
             && pa > r + 1e-6
         {
@@ -1585,7 +1737,7 @@ fn calculate(c: &Calc) -> (Value, String, String) {
         let n_ph = if sys.phases >= 3 { 3 } else { 2 };
         let model_ph: Vec<f64> = phase.iter().take(n_ph).copied().collect();
         let printed_ph: Vec<f64> = ["phase_a_va", "phase_b_va", "phase_c_va"].iter().take(n_ph).filter_map(|k| p.printed.get(*k).copied()).collect();
-        for (who, ph, likely) in [("the model's", &model_ph, "design"), ("the schedule's", &printed_ph, "schedule")] {
+        for (who, ph, likely) in [("the calculation's", &model_ph, "design"), ("the schedule's", &printed_ph, "schedule")] {
             if let Some(im) = imbalance(ph)
                 && im > rules.phase_imbalance_pct
                 && ph.iter().sum::<f64>() > rules.tolerance_va * 10.0
@@ -1625,7 +1777,7 @@ fn calculate(c: &Calc) -> (Value, String, String) {
             let optional_text = optional.as_ref().map_or(String::new(), |(f, _)| {
                 let ov = tree.connected_va * f;
                 format!(
-                    "; by NEC 220.84 on the model's loads ({} units at {:.0}%): {} VA = {:.0} A",
+                    "; by NEC 220.84 on the calculation's loads ({} units at {:.0}%): {} VA = {:.0} A",
                     tree.units,
                     f * 100.0,
                     va(ov),
@@ -1662,7 +1814,7 @@ fn calculate(c: &Calc) -> (Value, String, String) {
                     panel: p.tag.clone(),
                     circuit: String::new(),
                     message: format!(
-                        "{}: the documents' {} ({}) gives {da:.0} A demand{}; the model's calculation {dem_a:.0} A ({}){optional_text}",
+                        "{}: the documents' {} ({}) gives {da:.0} A demand{}; this calculation {dem_a:.0} A ({}){optional_text}",
                         p.tag,
                         s.title,
                         s.source,
@@ -1685,7 +1837,7 @@ fn calculate(c: &Calc) -> (Value, String, String) {
                     level: "service",
                     panel: p.tag.clone(),
                     circuit: String::new(),
-                    message: format!("the service: the model's demand {dem_a:.0} A is over the {size:.0} A service size {} gives", s.title),
+                    message: format!("the service: the calculated demand {dem_a:.0} A is over the {size:.0} A service size {} gives", s.title),
                     likely: "design",
                     cite: "NEC 230.42, 230.79".into(),
                 });
@@ -1709,7 +1861,8 @@ fn calculate(c: &Calc) -> (Value, String, String) {
         }
         let printed = |k: &str| p.printed.get(k).copied();
         text.push_str(&format!(
-            "  connected: model {} VA; schedule circuits {} VA{}\n",
+            "  connected: calculated {} VA; model {} VA; schedule circuits {} VA{}\n",
+            va(calc_sum),
             va(model_sum),
             va(sched_sum),
             printed("connected_va").map(|v| format!("; schedule prints {} VA", va(v))).unwrap_or_default()
@@ -1723,12 +1876,13 @@ fn calculate(c: &Calc) -> (Value, String, String) {
             text.push_str(&format!("    {:<44} {:>12} VA -> {:>12} VA   [{}]\n", st.what, va(st.connected), va(st.demand), st.cite));
         }
         text.push_str(&format!(
-            "  demand: model {} VA = {dem_a:.1} A{}{}\n",
+            "  demand: {} VA = {dem_a:.1} A{}{}; the model's devices first: {} VA = {mdem_a:.1} A\n",
             va(dem),
             p.rating_a.map(|r| format!(" ({:.0}% of {r:.0} A)", dem_a / r * 100.0)).unwrap_or_default(),
             printed("demand_va")
                 .map(|v| format!("; schedule prints {} VA{}", va(v), printed("demand_a").map(|a| format!(" / {a:.0} A")).unwrap_or_default()))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            va(mdem)
         ));
         text.push_str(&format!(
             "  phases (VA): model {}{}\n",
@@ -1755,11 +1909,12 @@ fn calculate(c: &Calc) -> (Value, String, String) {
         }
         text.push('\n');
         csv.push_str(&format!(
-            "{level},{},,,{},,{},,{:.0},model,,{:.0},{:.1},{},{},{:.0},{:.1},,{}\n",
+            "{level},{},,,{},,{},{:.0},{:.0},calculated,,{:.0},{:.1},{},{},{:.0},{:.1},,{}\n",
             cell(&p.tag),
             opt(p.rating_a),
             opt(printed("connected_va")),
             model_sum,
+            calc_sum,
             tree.continuous_va,
             dem_a,
             opt(p.rating_a),
@@ -1771,13 +1926,23 @@ fn calculate(c: &Calc) -> (Value, String, String) {
         let pj = json!({
             "panel": p.tag, "typical_of": p.typical_of, "sheet": p.sheet, "system": p.sys_text, "level": level,
             "rating_a": p.rating_a, "rating_from": p.rating_from,
-            "connected_va": {"model": r0(model_sum), "schedule_circuits": r0(sched_sum), "printed": printed("connected_va")},
+            "connected_va": {"calculated": r0(calc_sum), "model": r0(model_sum), "schedule_circuits": r0(sched_sum), "printed": printed("connected_va")},
             "demand_va": r0(dem), "demand_a": r1(dem_a), "printed_demand": {"va": printed("demand_va"), "a": printed("demand_a")},
             "phases_va": {"model": model_ph.iter().map(|v| r0(*v)).collect::<Vec<_>>(), "printed": printed_ph},
             "units_in_model": p.units, "units_under": tree.units,
             "circuits": p.circuits.len(),
-            "from_model": p.circuits.iter().filter(|x| x.used_from == "model" || x.used_from == "submittal").count(),
-            "from_schedule": p.circuits.iter().filter(|x| x.used_from == "schedule").count(),
+            "used_from": {
+                "schedule": p.circuits.iter().filter(|x| x.used_from == "schedule").count(),
+                "model": p.circuits.iter().filter(|x| x.used_from == "model" || x.used_from == "submittal").count(),
+                "feeder": p.circuits.iter().filter(|x| x.feeds.is_some()).count(),
+                "none": p.circuits.iter().filter(|x| x.used_from == "none").count(),
+            },
+            "from_model": mp.map_or(0, |x| x.circuits.iter().filter(|x| x.used_from == "model" || x.used_from == "submittal").count()),
+            "from_schedule": mp.map_or(0, |x| x.circuits.iter().filter(|x| x.used_from == "schedule").count()),
+            "model": {
+                "connected_va": r0(model_sum), "demand_va": r0(mdem), "demand_a": r1(mdem_a),
+                "demand_steps": msteps.iter().map(|s| json!({"what": s.what, "connected_va": r0(s.connected), "demand_va": r0(s.demand), "cite": s.cite})).collect::<Vec<_>>(),
+            },
             "documents": doc_json,
             "demand_steps": steps.iter().map(|s| json!({"what": s.what, "connected_va": r0(s.connected), "demand_va": r0(s.demand), "cite": s.cite})).collect::<Vec<_>>(),
         });
@@ -1882,8 +2047,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let name = names.get(&r).cloned().unwrap_or(r);
         !unit_words.is_empty() && has_word(&words(&name), &unit_words)
     };
-    let calc = Calc::new(&sp, &devs, rules, occ, occ_from, &unit_rooms);
-    let (mut out, csv, text) = calculate(&calc);
+    let model = Calc::new(&sp, &devs, rules.clone(), occ.clone(), occ_from.clone(), &unit_rooms, Basis::Model);
+    let calc = Calc::new(&sp, &devs, rules, occ, occ_from, &unit_rooms, Basis::Schedules);
+    let (mut out, csv, text) = calculate(&calc, &model);
     if let Some(want) = str_param(p, "panel").map(str::trim).filter(|x| !x.is_empty()) {
         let keep: Vec<Value> = out["panels"]
             .as_array()

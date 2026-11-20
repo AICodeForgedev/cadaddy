@@ -2096,6 +2096,34 @@ pub(crate) fn edge_distance(outline: &[cadaddy_geom::Vec2], p: cadaddy_geom::Vec
         .fold(f64::INFINITY, f64::min)
 }
 
+/// The placer with the registrations answers gave over it (Q6836): a point of an answered sheet
+/// goes where its answer's point pairs put it; each is in the placer's log.
+pub(super) fn answered_placer<F>(
+    job: &GuidedJob,
+    place: F,
+    log: &PlacerLog,
+) -> impl Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim> + 'static + use<F>
+where
+    F: Fn([f64; 2], &str) -> Option<cadaddy_mepfix::tagid::Sim> + 'static,
+{
+    let regs = super::sheetanswers::registrations(job);
+    for r in &regs {
+        progress_line(&format!(
+            "  placer: {} on {} by the answer's point pairs: scale {:.3}, turned {:.2} deg",
+            r.sheet,
+            r.onto,
+            r.sim.scale(),
+            r.sim.rotation_deg()
+        ));
+        log_sheet(
+            log,
+            json!({"sheet": r.sheet, "onto": r.onto, "method": "answer", "used": true,
+                "transform": {"a": r.sim.a, "b": r.sim.b, "tx": r.sim.tx, "ty": r.sim.ty}, "scale": r.sim.scale(), "turn_deg": r.sim.rotation_deg()}),
+        );
+    }
+    super::sheetanswers::with_registrations(regs, place)
+}
+
 /// Each storey's shell ([`super::wallgen::shells`]) the rooms stage's rooms confirm: one holding
 /// fewer than [`SHELL_ROOMS`] of its level's rooms is walls the plan didn't close round the
 /// building (a part of it), no shell. And the corridors, stairs and hoistways traced inside the
