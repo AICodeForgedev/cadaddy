@@ -22,6 +22,13 @@ const LEGEND_ROWS: f64 = 12.0;
 const LEGEND_WIDTH: f64 = 120.0;
 /// How far a number can sit from its column's header, in text heights.
 const COLUMN_REACH: f64 = 5.0;
+/// A side's load's kinds' columns (`LTG | PWR | CO`), at most, and the first one's column code.
+const MAX_KIND_COLUMNS: usize = 12;
+const KIND_COLUMN: u8 = 10;
+/// The first shared phase column's code (cells under the phases both sides share).
+const SHARED_PHASE: u8 = 100;
+/// How far under its label a header fact's value can stand (labels over values), in text heights.
+const STACKED_FACT_REACH: f64 = 3.0;
 
 /// The panel a schedule's title names: `PANELBOARD G (TYPICAL OF 124 REQUIRED)`,
 /// `PANEL 'DP1'`, `PANEL SCHEDULE - P1`, `PANELBOARD P1 SCHEDULE`, `PANEL [L4] SCHEDULE`,
@@ -99,6 +106,9 @@ struct Side {
     load: Option<f64>,
     /// With no load column, its phases' columns (`A | B | C`): a circuit's load is under one.
     phases: Vec<f64>,
+    /// With no load column, its load's kinds' columns (`LTG | PWR | CO`): a circuit's load is
+    /// the sum of its cells under them (then the phases' columns are their sums, no load).
+    kind_loads: Vec<f64>,
     /// Its other number columns (wire size, load): a number nearest one of them is none of the above.
     others: Vec<f64>,
     /// The left side (codes left of its numbers, the description right of them).
@@ -118,6 +128,8 @@ struct Cells {
     wire: String,
     load: String,
     codes: Vec<String>,
+    /// Its cells under the load's kinds' columns (the column's index, the number).
+    parts: Vec<(u8, f64)>,
 }
 
 /// A number as a schedule cell prints it: `20`, `1,204`, `#12`, `4/0`.
@@ -126,27 +138,91 @@ fn numberish(v: &str) -> bool {
     !d.is_empty() && d.len() <= 9 && d.chars().all(|c| c.is_ascii_digit())
 }
 
-/// The header's facts above the circuits: each `LABEL:` and the text right of it on its line.
+/// The header's facts above the circuits: each `LABEL:` and the text right of it on its line,
+/// else the text under it (a header of labels over their values: `VOLTS/PHASE/WIRE:` over
+/// `120/208V, 3 PH 4 WIRE`), and each fact printed as one text (`VOLTAGE: 208Y/120 V`,
+/// `MAIN OCPD: 800 A`). A label with nothing of its own beside or under it (`LOCATION:`, then the
+/// next column's fact) has no value.
 fn header_facts(flat: &[&TextItem], y0: f64, y1: f64, x0: f64, x1: f64, row_h: f64) -> BTreeMap<String, String> {
     let near: Vec<&&TextItem> = flat.iter().filter(|t| t.at.y > y0 && t.at.y < y1 && t.at.x >= x0 && t.at.x <= x1).collect();
     let mut out = BTreeMap::new();
+    let a_value = |v: &TextItem| !v.value.trim().ends_with(':') && cut_short(&v.value).is_none() && one_text_fact(&v.value).is_none();
     for l in near.iter().filter(|t| t.value.trim().ends_with(':')) {
-        let value = near
+        let right = near
             .iter()
             .filter(|t| (t.at.y - l.at.y).abs() <= 0.6 * row_h && t.at.x > l.at.x + 0.1 * row_h)
             .min_by(|a, b| a.at.x.total_cmp(&b.at.x))
-            .filter(|v| !v.value.trim().ends_with(':') && cut_short(&v.value).is_none());
-        if let Some(v) = value {
+            .filter(|v| a_value(v));
+        let under = || {
+            near.iter()
+                .filter(|t| t.at.y < l.at.y - 0.4 * row_h && t.at.y > l.at.y - STACKED_FACT_REACH * row_h && (t.at.x - l.at.x).abs() <= row_h)
+                .max_by(|a, b| a.at.y.total_cmp(&b.at.y))
+                .filter(|v| a_value(v))
+        };
+        if let Some(v) = right.or_else(under) {
             out.insert(l.value.trim().trim_end_matches(':').trim().to_ascii_lowercase(), v.value.trim().to_string());
         }
     }
+    for t in &near {
+        if let Some((k, v)) = one_text_fact(&t.value) {
+            out.entry(k).or_insert(v);
+        }
+    }
     out
+}
+
+/// A fact printed as one text: `VOLTAGE: 208Y/120 V` → (`voltage`, `208Y/120 V`). Its label is
+/// words (no digits: `10:30` is no fact), its value something.
+fn one_text_fact(v: &str) -> Option<(String, String)> {
+    let (k, val) = v.split_once(':')?;
+    let (k, val) = (k.trim(), val.trim());
+    let label = !k.is_empty()
+        && k.len() <= 40
+        && k.chars().any(|c| c.is_ascii_alphabetic())
+        && k.chars().all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '/' | '.' | '-' | '&' | '(' | ')'));
+    (label && !val.is_empty() && val.len() <= 80).then(|| (k.to_ascii_lowercase(), val.to_string()))
+}
+
+/// A load cell's number with a decimal point, as a schedule in kVA prints it: `22.6`, `.5`.
+fn decimal(v: &str) -> bool {
+    let d = v.trim();
+    let (a, b) = d.split_once('.').unwrap_or((d, ""));
+    d.len() <= 9 && !b.is_empty() && a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The unit a schedule's loads are printed in: VA, or kVA (kW) when a heading over its columns
+/// says so (`LOAD (KVA)`, `KVA`; not a fact such as `TRANSFORMER: 75 KVA`). What a load cell is
+/// multiplied by to be VA.
+fn load_scale(flat: &[&TextItem], title: &TextItem, head_bottom: f64, x0: f64, x1: f64, row_h: f64) -> f64 {
+    let kilo = flat.iter().any(|t| {
+        let u = t.value.trim().to_ascii_uppercase();
+        t.at.y < title.at.y
+            && t.at.y > head_bottom - 0.6 * row_h
+            && t.at.x >= x0
+            && t.at.x <= x1
+            && !u.contains(':')
+            && !u.chars().any(|c| c.is_ascii_digit())
+            && u.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "KVA" || w == "KW")
+    });
+    if kilo { 1000.0 } else { 1.0 }
+}
+
+/// Each circuit's load in VA (a schedule printing kVA: [`load_scale`]).
+fn scale_loads(circuits: &mut [PanelCircuit], k: f64) {
+    if k != 1.0 {
+        for c in circuits.iter_mut() {
+            // (`22.6` kVA is 22,600 VA, not 22,599.999…)
+            c.load_va = c.load_va.map(|v| (v * k).round()).filter(|v| v.is_finite());
+        }
+    }
 }
 
 /// The headers a schedule's per-phase columns carry (`*` where the phases vary by feeder).
 const PHASE_HEADS: [&str; 7] = ["A", "B", "C", "*", "\u{d8}A", "\u{d8}B", "\u{d8}C"];
 /// How many rows below its last circuit a schedule's totals reach, in row steps.
 const TOTALS_ROWS: f64 = 8.0;
+/// How far below its last circuit a load summary under a schedule reaches, at most, in row steps.
+const TOTALS_DEEP_ROWS: f64 = 16.0;
 
 /// A total's value as printed: `1,234,567`, `1,250`, `16.2` (kVA).
 fn amount(v: &str) -> Option<f64> {
@@ -158,20 +234,23 @@ fn amount(v: &str) -> Option<f64> {
 }
 
 /// What a totals line under the circuits gives: `TOTAL CONNECTED PANELBOARD (VA)` →
-/// `connected_va`, `TOTAL PANELBOARD DEMAND (AMPS)` → `demand_a`; `PER PHASE SUB-TOTALS` (and
-/// `CONNECTED PER PHASE`) is the phases' line. (key, scale): kVA reads as VA.
+/// `connected_va`, `TOTAL PANELBOARD DEMAND (AMPS)` → `demand_a`, `CONNECTED TOTAL kVA =` →
+/// `connected_va`, `DIVERSIFIED TOTAL kVA =` → `demand_va`; `PER PHASE SUB-TOTALS` (and
+/// `CONNECTED PER PHASE`, `CONNECTED kVA PER PHASE`) is the phases' line (not their amps').
+/// (key, scale): kVA reads as VA.
 fn total_key(label: &str) -> Option<(&'static str, f64)> {
     let u = label.trim().to_ascii_uppercase();
+    let ws: Vec<&str> = u.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').filter(|w| !w.is_empty()).collect();
+    let amps = u.contains("AMP") || ws.contains(&"CURRENT");
+    let kva = u.contains("KVA") || ws.contains(&"KW");
     if u.starts_with("PER PHASE") || u.contains("PER PHASE") {
-        return Some(("phase", 1.0));
+        return (!amps).then_some(("phase", if kva { 1000.0 } else { 1.0 }));
     }
-    if !(u.starts_with("TOTAL") || u.contains("SUB-TOTAL") || u.contains("SUBTOTAL")) {
+    if !(u.starts_with("TOTAL") || u.contains("SUB-TOTAL") || u.contains("SUBTOTAL") || ws.contains(&"TOTAL")) {
         return None;
     }
-    let amps = u.contains("AMP");
-    let kva = u.contains("KVA");
-    let demand = u.contains("DEMAND");
-    if !(demand || u.contains("CONNECTED") || u.contains("LOAD")) {
+    let demand = u.contains("DEMAND") || u.contains("DIVERSIFIED");
+    if !(demand || u.contains("CONNECTED") || ws.contains(&"CONN") || u.contains("LOAD")) {
         return None;
     }
     Some(match (demand, amps) {
@@ -191,7 +270,7 @@ fn totals_of(flat: &[&TextItem], y0: f64, y1: f64, x0: f64, x1: f64, row_h: f64,
     let mut labels: Vec<&&&TextItem> = near.iter().filter(|t| total_key(&t.value).is_some()).collect();
     labels.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
     for l in labels {
-        let Some((key, scale)) = total_key(&l.value) else { continue };
+        let Some((mut key, scale)) = total_key(&l.value) else { continue };
         let mut on: Vec<&&&TextItem> = near.iter().filter(|t| (t.at.y - l.at.y).abs() <= 0.6 * row_h && t.at.x > l.at.x + 0.1 * row_h).collect();
         on.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
         let mut values: Vec<(f64, f64)> = Vec::new();
@@ -203,11 +282,20 @@ fn totals_of(flat: &[&TextItem], y0: f64, y1: f64, x0: f64, x1: f64, row_h: f64,
                 values.push((t.at.x, v * scale));
             }
         }
+        // A load line whose numbers stand under the phases' columns (`Total Load: 15990 W 16110 W
+        // 12936 W`) is the phases' line.
+        let under_phases = values.len() >= 2
+            && phases.len() >= values.len().min(3)
+            && values.iter().all(|(x, _)| phases.iter().any(|p| (p - x).abs() <= COLUMN_REACH * row_h));
+        if key.ends_with("_va") && under_phases {
+            key = "phase";
+        }
         if key == "phase" {
             let mut cols: Vec<f64> = phases.to_vec();
             cols.sort_by(f64::total_cmp);
+            // (Each side's own `A B C` (more columns than phases): the totals left to right.)
             for (i, (x, v)) in values.iter().take(3).enumerate() {
-                let at = if cols.len() >= values.len().min(3) {
+                let at = if cols.len() >= values.len().min(3) && cols.len() <= 3 {
                     cols.iter().enumerate().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(i, |(k, _)| k)
                 } else {
                     i
@@ -220,19 +308,117 @@ fn totals_of(flat: &[&TextItem], y0: f64, y1: f64, x0: f64, x1: f64, row_h: f64,
             out.entry(key.to_string()).or_insert(*v);
         }
     }
+    // A load summary's facts printed one text each (`CONN. AMPS: 644.5`, `DEMAND AMPS: 581.8`).
+    let mut facts: Vec<(&&&TextItem, &'static str, f64)> = near
+        .iter()
+        .filter_map(|t| {
+            let (k, v) = one_text_fact(&t.value)?;
+            let (key, scale) = fact_key(&k)?;
+            Some((t, key, amount(&v)? * scale))
+        })
+        .collect();
+    facts.sort_by(|a, b| b.0.at.y.total_cmp(&a.0.at.y));
+    for (_, key, v) in facts {
+        out.entry(key.to_string()).or_insert(v);
+    }
+    // A bare `TOTAL` line of a load summary: each number under its column's heading
+    // (`CONNECTED LOAD (KVA)`, `DEMAND LOAD (KVA)`).
+    let width = |t: &TextItem| t.value.trim().chars().count() as f64 * HEADER_CHAR_WIDTH * t.height;
+    let centre = |t: &TextItem| t.at.x + width(t) / 2.0;
+    for l in near.iter().filter(|t| total_key(&t.value).is_none() && bare_total(&t.value)) {
+        let heads: Vec<&&&TextItem> = near
+            .iter()
+            .filter(|t| t.at.y > l.at.y + 0.3 * row_h && letters(&t.value) && !t.value.chars().any(|c| c.is_ascii_digit()) && !t.value.contains(':'))
+            .collect();
+        let kinds: Vec<(f64, &'static str)> = heads
+            .iter()
+            .filter_map(|t| {
+                let u = t.value.to_ascii_uppercase();
+                let kind = if u.contains("FACTOR") {
+                    None
+                } else if u.contains("DEMAND") {
+                    Some("demand_va")
+                } else if u.contains("CONNECTED") || u.split_whitespace().any(|w| w.trim_end_matches('.') == "CONN") {
+                    Some("connected_va")
+                } else {
+                    None
+                }?;
+                Some((centre(t), kind))
+            })
+            .collect();
+        let on = near.iter().filter(|t| (t.at.y - l.at.y).abs() <= 0.6 * row_h && t.at.x > l.at.x + 0.1 * row_h);
+        for t in on {
+            let Some(v) = amount(&t.value) else { continue };
+            let c = centre(t);
+            let Some((_, key)) =
+                kinds.iter().filter(|(x, _)| (x - c).abs() <= COLUMN_REACH * row_h).min_by(|a, b| (a.0 - c).abs().total_cmp(&(b.0 - c).abs()))
+            else {
+                continue;
+            };
+            let kilo = heads.iter().any(|h| {
+                (centre(h) - c).abs() <= COLUMN_REACH * row_h
+                    && h.value.to_ascii_uppercase().split(|ch: char| !ch.is_ascii_alphanumeric()).any(|w| w == "KVA" || w == "KW")
+            });
+            out.entry((*key).to_string()).or_insert(if kilo { v * 1000.0 } else { v });
+        }
+    }
     out
+}
+
+/// A total printed with no word of what it is (`TOTAL`, `TOTALS`, `GRAND TOTAL`): its columns'
+/// headings say.
+fn bare_total(label: &str) -> bool {
+    let u = label.trim().trim_end_matches(':').to_ascii_uppercase();
+    !u.is_empty() && u.contains("TOTAL") && u.split_whitespace().all(|w| matches!(w, "TOTAL" | "TOTALS" | "GRAND"))
+}
+
+/// What a load summary's fact gives (`CONN. AMPS` → `connected_a`, `DEMAND LOAD (KVA)` →
+/// `demand_va` in VA): a connected or demand load, in amps or VA. (key, scale).
+fn fact_key(label: &str) -> Option<(&'static str, f64)> {
+    let u = label.trim().to_ascii_uppercase();
+    let ws: Vec<&str> = u.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let demand = ws.contains(&"DEMAND");
+    let connected = ws.iter().any(|w| matches!(*w, "CONN" | "CONNECTED"));
+    if !(demand || connected) || ws.contains(&"FACTOR") {
+        return None;
+    }
+    let amps = ws.iter().any(|w| matches!(*w, "A" | "AMP" | "AMPS"));
+    let kilo = ws.iter().any(|w| matches!(*w, "KVA" | "KW"));
+    let va = kilo || ws.iter().any(|w| matches!(*w, "VA" | "W" | "LOAD"));
+    Some(match (demand, amps, va) {
+        (true, true, _) => ("demand_a", 1.0),
+        (true, false, true) => ("demand_va", if kilo { 1000.0 } else { 1.0 }),
+        (false, true, _) => ("connected_a", 1.0),
+        (false, false, true) => ("connected_va", if kilo { 1000.0 } else { 1.0 }),
+        _ => return None,
+    })
+}
+
+/// How far below a schedule's last circuit its totals are looked for: [`TOTALS_ROWS`] rows, and
+/// further down a load summary under it as far as the next table's title (taller text), at most
+/// [`TOTALS_DEEP_ROWS`] rows.
+fn totals_end(flat: &[&TextItem], last_y: f64, step: Option<f64>, x0: f64, x1: f64, row_h: f64) -> f64 {
+    let reach = step.map_or(last_y - 4.0 * row_h, |s| last_y - TOTALS_ROWS * s);
+    let deep = step.map_or(reach, |s| last_y - TOTALS_DEEP_ROWS * s);
+    let next_title = flat
+        .iter()
+        .filter(|t| t.at.y < last_y - 0.6 * row_h && t.at.y >= deep && t.at.x >= x0 && t.at.x <= x1 && t.height >= TITLE_OVER_CELLS * row_h)
+        .map(|t| t.at.y + 0.6 * t.height)
+        .fold(deep, f64::max);
+    reach.min(next_title)
 }
 
 /// A character's advance in its text's height (the height a print's text is read with is its
 /// capitals'), to place a header's words.
 const HEADER_CHAR_WIDTH: f64 = 0.9;
-/// A row's texts with each text of only whole numbers (`1 1425`: two columns' cells read as one
-/// text) split into its numbers, each where it is printed along the line.
+/// A row's texts with each text of only numbers (`1 1425`, `12.2 0.5`: two columns' or two half
+/// cells' numbers read as one text) split into its numbers, each where it is printed along the line.
 fn numbers_split(ln: &[&TextItem]) -> Vec<TextItem> {
     let mut out = Vec::with_capacity(ln.len());
     for t in ln {
         let parts: Vec<&str> = t.value.split_whitespace().collect();
-        if parts.len() < 2 || !parts.iter().all(|w| w.chars().all(|c| c.is_ascii_digit() || c == ',') && w.chars().any(|c| c.is_ascii_digit())) {
+        let a_number = |w: &str| (w.chars().all(|c| c.is_ascii_digit() || c == ',') && w.chars().any(|c| c.is_ascii_digit())) || decimal(w);
+        if parts.len() < 2 || !parts.iter().all(|w| a_number(w)) {
             out.push((*t).clone());
             continue;
         }
@@ -767,6 +953,36 @@ fn read_ckt(
             .filter(|x| if left { *x > from + 0.5 * row_h && *x < mid } else { *x < from - 0.5 * row_h && *x > mid })
             .collect()
     };
+    // With no load column, a load split by kind (`LOAD (KVA)` over `LTG | PWR | CO`, each side
+    // its own): the phases' columns between the sides are then their sums, no circuit's load.
+    let kind_heads = cadaddy_mepfix::wordrules::words("schedules.panel_load_kind_heads");
+    let kind_cols = |left: bool| -> Vec<f64> {
+        head.iter()
+            .filter(|t| kind_heads.contains(&t.value.trim().to_ascii_uppercase().as_str()))
+            .map(|t| t.at.x)
+            .filter(|x| if left { *x > lnum && *x < mid } else { *x < rnum && *x > mid })
+            .take(MAX_KIND_COLUMNS)
+            .collect()
+    };
+    // Phase columns shared by both sides between them (one `A | B | C` for the two: each cell's
+    // left half the left circuit's load, its right half the right one's), with no load column.
+    let shared: Vec<f64> = if two && lload.is_none() {
+        let heads: Vec<(String, f64)> = head
+            .iter()
+            .filter(|t| PHASE_HEADS.contains(&t.value.trim().to_ascii_uppercase().as_str()) && t.at.x > lnum && t.at.x < rnum)
+            .map(|t| (t.value.trim().to_ascii_uppercase(), t.at.x + 0.5 * HEADER_CHAR_WIDTH * t.height))
+            .collect();
+        let once = heads.iter().all(|(n, _)| heads.iter().filter(|(m, _)| m == n).count() == 1);
+        if once && heads.len() >= 2 { heads.into_iter().map(|(_, x)| x).collect() } else { Vec::new() }
+    } else {
+        Vec::new()
+    };
+    let shared_reach = {
+        let mut xs = shared.clone();
+        xs.sort_by(f64::total_cmp);
+        xs.windows(2).map(|w| w.get(1).copied().unwrap_or(0.0) - w.first().copied().unwrap_or(0.0)).fold(3.0 * row_h, |a, g| a.min(g / 2.0))
+    };
+    let lkinds = if lload.is_none() { kind_cols(true) } else { Vec::new() };
     let mut sides = vec![Side {
         num: lnum,
         num_end: lnum,
@@ -774,7 +990,8 @@ fn read_ckt(
         poles: lpoles,
         wire: lwire,
         load: lload,
-        phases: if lload.is_none() { phase_cols(true, lpoles.or(lamps)) } else { Vec::new() },
+        phases: if lload.is_none() && lkinds.is_empty() && shared.is_empty() { phase_cols(true, lpoles.or(lamps)) } else { Vec::new() },
+        kind_loads: lkinds,
         others: half(true),
         left: true,
         kind: first_after(&kinds, lnum, mid),
@@ -784,6 +1001,7 @@ fn read_ckt(
         let rwire = last_before(&sizes, rnum, mid);
         let (ramps, rpoles) = (last_before(&amps, rnum, mid), last_before(&poles, rnum, mid));
         let rload = last_before(&loads, rwire.unwrap_or(rnum), mid);
+        let rkinds = if rload.is_none() { kind_cols(false) } else { Vec::new() };
         sides.push(Side {
             num: rnum,
             num_end: rnum_end,
@@ -791,7 +1009,8 @@ fn read_ckt(
             poles: rpoles,
             wire: rwire,
             load: rload,
-            phases: if rload.is_none() { phase_cols(false, rpoles.or(ramps)) } else { Vec::new() },
+            phases: if rload.is_none() && rkinds.is_empty() && shared.is_empty() { phase_cols(false, rpoles.or(ramps)) } else { Vec::new() },
+            kind_loads: rkinds,
             others: half(false),
             left: false,
             kind: last_before(&kinds, rnum, mid),
@@ -808,6 +1027,24 @@ fn read_ckt(
         for t in &ln {
             let x = t.at.x;
             let v = t.value.trim();
+            // A load under a shared phase column: the left circuit's left of the column's middle.
+            if !shared.is_empty() && (decimal(v) || numberish(v)) {
+                let centre = x + 0.5 * v.chars().count() as f64 * HEADER_CHAR_WIDTH * t.height;
+                let near = shared
+                    .iter()
+                    .zip(SHARED_PHASE..)
+                    .filter(|(p, _)| (*p - centre).abs() <= shared_reach)
+                    .min_by(|a, b| (a.0 - centre).abs().total_cmp(&(b.0 - centre).abs()));
+                if let Some((p, k)) = near {
+                    let si = usize::from(centre > *p);
+                    if let (Some(c), Some(a)) = (cells.get_mut(si), amount(v))
+                        && !c.parts.iter().any(|(j, _)| *j == k)
+                    {
+                        c.parts.push((k, a));
+                    }
+                    continue;
+                }
+            }
             // The side it is on: left of the middle the left side.
             let si = usize::from(two && x > mid);
             let (Some(side), Some(c)) = (sides.get(si), cells.get_mut(si)) else { continue };
@@ -820,16 +1057,19 @@ fn read_ckt(
             }
             // A number belongs to the nearest of the circuit number, amps and poles columns
             // (a text's height is its capitals': a few of them reach the next column).
-            let numeric = number(v.trim_end_matches('A')).is_some() || numberish(v);
+            let numeric = number(v.trim_end_matches('A')).is_some() || numberish(v) || decimal(v);
             if numeric {
                 // Another column is one none of these is (a column's header words, `LOAD` over
                 // `(VA)`, stand a little apart).
                 let known = [Some(side.num), side.amps, side.poles, side.wire, side.load];
                 let other =
-                    side.others.iter().copied().filter(|o| !known.iter().flatten().chain(side.phases.iter()).any(|k| (k - o).abs() < 1.5 * row_h));
+                    side.others.iter().copied().filter(|o| {
+                        !known.iter().flatten().chain(side.phases.iter()).chain(side.kind_loads.iter()).any(|k| (k - o).abs() < 1.5 * row_h)
+                    });
                 let best = [(0u8, Some(side.num)), (1, side.amps), (2, side.poles), (3, side.wire), (4, side.load)]
                     .into_iter()
                     .chain(side.phases.iter().map(|p| (4u8, Some(*p))))
+                    .chain(side.kind_loads.iter().zip(KIND_COLUMN..).map(|(p, k)| (k, Some(*p))))
                     .chain(other.map(|o| (9u8, Some(o))))
                     .filter_map(|(k, cx)| cx.map(|cx| ((x - cx).abs(), k)))
                     .filter(|(d, _)| *d <= COLUMN_REACH * row_h)
@@ -838,8 +1078,13 @@ fn read_ckt(
                     Some((_, 0)) if c.number.is_empty() && number(v).is_some() => c.number = v.to_string(),
                     Some((_, 1)) if c.amps.is_empty() && number(v.trim_end_matches('A')).is_some() => c.amps = v.trim_end_matches('A').to_string(),
                     Some((_, 2)) if c.poles.is_empty() && number(v).is_some() => c.poles = v.to_string(),
-                    Some((_, 3)) if c.wire.is_empty() => c.wire = v.trim_start_matches('#').to_string(),
+                    Some((_, 3)) if c.wire.is_empty() && !decimal(v) => c.wire = v.trim_start_matches('#').to_string(),
                     Some((_, 4)) if c.load.is_empty() => c.load = v.replace(',', ""),
+                    Some((_, k)) if k >= KIND_COLUMN && !c.parts.iter().any(|(j, _)| *j == k) => {
+                        if let Some(a) = amount(v) {
+                            c.parts.push((k, a));
+                        }
+                    }
                     _ => {}
                 }
             } else if v.eq_ignore_ascii_case("OL") || v.eq_ignore_ascii_case("RD") {
@@ -869,6 +1114,12 @@ fn read_ckt(
                 }
             }
         }
+        // Its load from its cells under the shared phase columns, else under its kinds' columns.
+        for c in cells.iter_mut().filter(|c| c.load.is_empty() && !c.parts.is_empty()) {
+            let phased: Vec<f64> = c.parts.iter().filter(|(k, _)| *k >= SHARED_PHASE).map(|(_, a)| *a).collect();
+            let kinds: Vec<f64> = c.parts.iter().filter(|(k, _)| *k < SHARED_PHASE).map(|(_, a)| *a).collect();
+            c.load = if phased.is_empty() { kinds.iter().sum::<f64>() } else { phased.iter().sum::<f64>() }.to_string();
+        }
         for (rows, c) in side_rows.iter_mut().zip(cells) {
             rows.push(c);
         }
@@ -878,6 +1129,7 @@ fn read_ckt(
         return None;
     }
     circuits.sort_by_key(|c| c.number.parse::<u32>().unwrap_or(u32::MAX));
+    scale_loads(&mut circuits, load_scale(flat, title, head_bottom, x0, x1, row_h));
     let header = header_facts(flat, top + 0.6 * row_h, title.at.y, l.at.x - 2.0 * row_h, head_x1 + 8.0 * row_h, row_h);
     // The phase columns between the sides' loads (`A B C`, or `*` where phases vary).
     let (lo, hi) = (
@@ -890,7 +1142,7 @@ fn read_ckt(
         .filter(|t| sides.iter().all(|s| s.amps.is_none_or(|a| (a - t.at.x).abs() > 0.5 * row_h)))
         .map(|t| t.at.x)
         .collect();
-    let end = step.map_or(last_y - 4.0 * row_h, |s| last_y - TOTALS_ROWS * s);
+    let end = totals_end(flat, last_y, step, x0, x1, row_h);
     let totals = totals_of(flat, last_y + 0.6 * row_h, end, x0, x1, row_h, &phases);
     let schedule =
         PanelSchedule { panel: panel.to_string(), typical_of, source: sheet.to_string(), circuits, legend: legend.clone(), header, totals };
@@ -1091,9 +1343,10 @@ fn read_inward(
     if circuits.is_empty() {
         return None;
     }
+    scale_loads(&mut circuits, load_scale(flat, title, head_bottom, x0, x1, row_h));
     circuits.sort_by_key(|c| c.number.parse::<u32>().unwrap_or(u32::MAX));
     let header = header_facts(flat, top + 0.6 * row_h, title.at.y + 0.6 * row_h, x0, x1, row_h);
-    let end = step.map_or(last_y - 4.0 * row_h, |s| last_y - TOTALS_ROWS * s);
+    let end = totals_end(flat, last_y, step, x0, x1, row_h);
     let totals = totals_of(flat, last_y + 0.6 * row_h, end, x0, x1, row_h, &phases);
     let schedule =
         PanelSchedule { panel: panel.to_string(), typical_of, source: sheet.to_string(), circuits, legend: legend.clone(), header, totals };
@@ -1339,6 +1592,7 @@ fn read_centred(
             wire: None,
             load: None,
             phases: Vec::new(),
+            kind_loads: Vec::new(),
             others: loads,
             left,
             kind: None,
@@ -1402,6 +1656,7 @@ fn read_centred(
         return None;
     }
     circuits.sort_by_key(|c| c.number.parse::<u32>().unwrap_or(u32::MAX));
+    scale_loads(&mut circuits, load_scale(flat, title, head_bottom, x0, x1, row_h));
     // Its facts: above the header, else under the rows (above the next schedule's title).
     let mut header = header_facts(flat, top + 0.6 * row_h, title.at.y, x0, x1, row_h);
     let below = step.map_or(last_y - 12.0 * row_h, |s| last_y - 12.0 * s);
@@ -1413,7 +1668,7 @@ fn read_centred(
     for (k, v) in header_facts(flat, next_title, last_y - 0.6 * row_h, x0, x1 + 6.0 * row_h, row_h) {
         header.entry(k).or_insert(v);
     }
-    let end = step.map_or(last_y - 4.0 * row_h, |s| last_y - TOTALS_ROWS * s);
+    let end = totals_end(flat, last_y, step, x0, x1, row_h);
     let totals = totals_of(flat, last_y + 0.6 * row_h, end, x0, x1, row_h, &[]);
     let schedule =
         PanelSchedule { panel: panel.to_string(), typical_of, source: sheet.to_string(), circuits, legend: legend.clone(), header, totals };
@@ -1574,6 +1829,7 @@ fn breaker_lines_joined(rows: &[Cells]) -> Vec<Cells> {
                 wire: c.wire.clone(),
                 load: c.load.clone(),
                 codes: c.codes.clone(),
+                parts: c.parts.clone(),
             }),
         }
     }
@@ -1850,6 +2106,292 @@ mod tests {
 
     fn t(x: f64, y: f64, v: &str, h: f64) -> TextItem {
         TextItem { value: v.to_string(), at: Vec2::new(x, y), height: h, rotation: 0.0 }
+    }
+
+    /// A two-sided schedule whose loads are printed in kVA, one decimal number per pole under its
+    /// phase (`LOAD (KVA)` over `PHASE` over `A | B | C` on each side), whose header facts are
+    /// each one text (`VOLTAGE: 208Y/120 V`), and whose load summary under it ends in a bare
+    /// `TOTAL` line under `CONNECTED LOAD (KVA)` and `DEMAND LOAD (KVA)`, with the amps as facts
+    /// (`CONN. AMPS: 125.0`) (Q6709: every load was dropped, the service calculated at 11 A).
+    #[test]
+    fn a_schedule_in_kva_by_phase_reads_each_circuit_s_load_its_header_and_its_summary() {
+        let (h, big, fact) = (0.081, 0.135, 0.095);
+        let mut v = vec![
+            t(2.5, 22.6, "ELECTRICAL PANEL SCHEDULE", big),
+            t(2.5, 22.4, "PANEL SB", big),
+            t(4.0, 22.19, "LOCATION:", fact),
+            t(6.7, 22.19, "MAIN OCPD: 400 A", fact),
+            t(4.06, 22.06, "VOLTAGE: 208Y/120 V", fact),
+            t(6.27, 22.06, "MAIN BUS RATING: 400 A", fact),
+            t(3.86, 21.93, "PHASE/WIRE: 3 PH / 4 W", fact),
+            t(6.38, 21.64, "LOAD (KVA)", h),
+            t(8.0, 21.64, "LOAD (KVA)", h),
+            t(6.46, 21.47, "PHASE", h),
+            t(8.13, 21.47, "PHASE", h),
+        ];
+        for (x, s) in [
+            (2.41, "CIRC"),
+            (3.2, "LOAD DESCRIPTION"),
+            (4.86, "POLES"),
+            (5.46, "AMPS"),
+            (6.13, "A"),
+            (6.66, "B"),
+            (7.2, "C"),
+            (7.75, "A"),
+            (8.28, "B"),
+            (8.81, "C"),
+            (9.24, "AMPS"),
+            (9.78, "POLES"),
+            (10.7, "LOAD DESCRIPTION"),
+            (12.33, "CIRC"),
+        ] {
+            v.push(t(x, 21.14, s, h));
+        }
+        let rows: [&[(f64, &str)]; 6] = [
+            &[
+                (2.52, "1"),
+                (4.2, "PANEL PA"),
+                (5.02, "3"),
+                (5.53, "100"),
+                (6.055, "12.5"),
+                (7.7, "1.2"),
+                (9.3, "20"),
+                (9.94, "1"),
+                (10.29, "LIGHTING CORRIDOR"),
+                (12.44, "2"),
+            ],
+            &[(2.52, "3"), (6.6, "11.0"), (8.24, "0.9"), (9.3, "20"), (9.94, "1"), (10.29, "RECEPTACLES LOBBY"), (12.44, "4")],
+            &[(2.52, "5"), (7.13, "10.4"), (9.3, "20"), (9.94, "1"), (10.29, "SPARE"), (12.44, "6")],
+            &[(2.52, "7"), (4.2, "AHU-1"), (5.02, "3"), (5.53, "40"), (6.055, "4.5"), (12.44, "8")],
+            &[(2.52, "9"), (6.6, "4.5"), (12.44, "10")],
+            &[(2.52, "11"), (7.13, "4.5"), (12.44, "12")],
+        ];
+        for (i, r) in rows.iter().enumerate() {
+            let y = 20.805 - i as f64 * 0.166;
+            for (x, s) in r.iter() {
+                v.push(t(*x, y, s, h));
+            }
+        }
+        // The subtotals, then the load summary down to its total, 10 rows under the last circuit.
+        let summary: [(f64, f64, &str); 18] = [
+            (2.79, 19.82, "SUBTOTAL"),
+            (6.06, 19.82, "17.0"),
+            (6.6, 19.82, "15.5"),
+            (7.13, 19.82, "14.9"),
+            (5.54, 19.665, "CONNECTED"),
+            (7.63, 19.665, "DEMAND LOAD"),
+            (3.78, 19.585, "LOAD SUMMARY"),
+            (6.47, 19.585, "DEMAND FACTOR"),
+            (5.57, 19.53, "LOAD (KVA)"),
+            (7.9, 19.53, "(KVA)"),
+            (4.9, 19.35, "LIGHTS"),
+            (6.06, 19.35, "1.2"),
+            (8.2, 19.35, "1.5"),
+            (9.5, 19.35, "CONN. AMPS: 125.0"),
+            (9.37, 19.195, "DEMAND AMPS: 110.0"),
+            (4.96, 18.23, "TOTAL"),
+            (5.96, 18.23, "45.5"),
+            (8.18, 18.23, "40.0"),
+        ];
+        for (x, y, s) in summary {
+            v.push(t(x, y, s, h));
+        }
+        let read = read(&v, "E-9");
+        assert_eq!(read.len(), 1, "{read:#?}");
+        let sb = &read[0];
+        let got: Vec<(&str, &str, u32, Option<f64>)> =
+            sb.circuits.iter().map(|c| (c.number.as_str(), c.description.as_str(), c.poles, c.load_va)).collect();
+        assert_eq!(
+            got,
+            [
+                ("1", "PANEL PA", 3, Some(33_900.0)),
+                ("2", "LIGHTING CORRIDOR", 1, Some(1_200.0)),
+                ("4", "RECEPTACLES LOBBY", 1, Some(900.0)),
+                ("6", "SPARE", 1, None),
+                ("7", "AHU-1", 3, Some(13_500.0)),
+            ],
+            "{sb:#?}"
+        );
+        let header: Vec<(&str, &str)> = sb.header.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            header,
+            [("main bus rating", "400 A"), ("main ocpd", "400 A"), ("phase/wire", "3 PH / 4 W"), ("voltage", "208Y/120 V")],
+            "a label with no value of its own takes no other fact: {header:?}"
+        );
+        let totals: Vec<(&str, f64)> = sb.totals.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        assert_eq!(totals, [("connected_a", 125.0), ("connected_va", 45_500.0), ("demand_a", 110.0), ("demand_va", 40_000.0)], "{totals:?}");
+    }
+
+    /// A two-sided schedule in kVA whose header prints its labels over their values, whose sides
+    /// split each load by kind (`LTG PWR CO` | `CO PWR LTG`), and whose one `A | B | C` between the
+    /// sides holds each circuit's load per pole: a cell's left half the left circuit's, its right
+    /// half the right one's (the kinds' cells can be all zero). Its totals: `CONNECTED kVA PER
+    /// PHASE`, `CONNECTED TOTAL kVA =`, `DIVERSIFIED TOTAL kVA =` (Q6709).
+    #[test]
+    fn a_schedule_with_shared_phase_columns_and_load_kinds_reads_each_circuit_s_load() {
+        let (h, lab) = (0.094, 0.097);
+        let mut v = vec![
+            t(7.7, 22.2, "PANEL:\"QA\"", 0.26),
+            t(3.2, 21.968, "VOLTS/PHASE/WIRE:", lab),
+            t(7.01, 21.968, "MAIN SIZE AND TYPE:", lab),
+            t(9.09, 21.968, "FED FROM:", lab),
+            t(11.28, 21.968, "LOCATION:", lab),
+            t(3.2, 21.735, "120/208V, 3 PH 4 WIRE", h),
+            t(7.01, 21.735, "225 AMPERE MAIN CB", h),
+            t(11.28, 21.735, "ELEC ROOM", h),
+            t(4.04, 21.27, "OCP", lab),
+            t(4.94, 21.27, "LOAD (kVA)", lab),
+            t(8.63, 21.27, "PHASE LOAD", lab),
+            t(12.64, 21.27, "LOAD (kVA)", lab),
+            t(14.01, 21.27, "OCP", lab),
+            t(3.25, 21.243, "CKT", lab),
+            t(14.82, 21.243, "CKT", lab),
+            t(8.36, 21.052, "A", lab),
+            t(9.01, 21.052, "B", lab),
+            t(9.65, 21.052, "C", lab),
+            t(13.62, 21.052, "BKR POLE AMP", lab),
+        ];
+        for (x, s) in [
+            (3.28, "NO"),
+            (3.64, "AMP POLE BKR"),
+            (4.81, "LTG PWR CO"),
+            (6.53, "DESCRIPTION"),
+            (10.8, "DESCRIPTION"),
+            (12.56, "CO PWR LTG"),
+            (14.85, "NO"),
+        ] {
+            v.push(t(x, 21.045, s, lab));
+        }
+        let kinds = |l: [&'static str; 3], r: [&'static str; 3]| -> Vec<(f64, &'static str)> {
+            vec![(4.84, l[0]), (5.17, l[1]), (5.58, l[2]), (12.56, r[0]), (12.9, r[1]), (13.3, r[2])]
+        };
+        let none = ["--", "--", "--"];
+        let zero = ["0.0", "0.0", "0.0"];
+        let mut rows: Vec<Vec<(f64, &str)>> = vec![
+            vec![
+                (3.34, "1"),
+                (3.71, "20"),
+                (4.14, "1"),
+                (6.78, "COOLER"),
+                (8.16, "0.6"),
+                (8.48, "0.8"),
+                (11.05, "FREEZER"),
+                (14.11, "1"),
+                (14.47, "20"),
+                (14.91, "2"),
+            ],
+            vec![
+                (3.34, "3"),
+                (3.71, "70"),
+                (4.14, "3"),
+                (6.78, "RTU-1"),
+                (8.8, "4.6"),
+                (9.12, "0.9"),
+                (11.05, "LIGHTING SALES"),
+                (14.11, "1"),
+                (14.47, "20"),
+                (14.91, "4"),
+            ],
+            vec![(3.34, "5"), (9.44, "4.6"), (9.76, "5.0"), (11.05, "QB"), (14.11, "3"), (14.47, "100"), (14.91, "6")],
+            // (A cell's two halves read as one text.)
+            vec![(3.34, "7"), (8.16, "4.6 5.0"), (14.91, "8")],
+            vec![(3.34, "9"), (3.71, "20"), (4.14, "1"), (6.78, "SPARE"), (9.12, "5.0"), (14.91, "10")],
+        ];
+        for (row, k) in rows.iter_mut().zip([
+            kinds(zero, zero),
+            kinds(["0.0", "13.8", "0.0"], ["0.0", "0.0", "0.9"]),
+            kinds(none, none),
+            kinds(none, none),
+            kinds(none, none),
+        ]) {
+            row.extend(k);
+        }
+        for (i, r) in rows.iter().enumerate() {
+            let y = 20.855 - i as f64 * 0.198;
+            for (x, s) in r {
+                v.push(t(*x, y, s, h));
+            }
+        }
+        for (x, y, s) in [
+            (3.2, 19.5, "TOTALS:"),
+            (6.17, 19.5, "CONNECTED kVA PER PHASE"),
+            (8.36, 19.5, "15.1"),
+            (9.01, 19.5, "11.3"),
+            (9.65, 19.5, "15.3"),
+            (11.87, 19.5, "CONNECTED TOTAL kVA ="),
+            (13.9, 19.5, "41.7"),
+            (12.12, 19.3, "DIVERSIFIED TOTAL kVA ="),
+            (13.9, 19.3, "38.0"),
+            (11.86, 19.1, "AVERAGE AMPS PER PHASE ="),
+            (13.9, 19.1, "105.5"),
+        ] {
+            v.push(t(x, y, s, h));
+        }
+        let read = read(&v, "E-9");
+        assert_eq!(read.len(), 1, "{read:#?}");
+        let qa = &read[0];
+        let got: Vec<(&str, &str, u32, Option<f64>)> =
+            qa.circuits.iter().map(|c| (c.number.as_str(), c.description.as_str(), c.poles, c.load_va)).collect();
+        assert_eq!(
+            got,
+            [
+                ("1", "COOLER", 1, Some(600.0)),
+                ("2", "FREEZER", 1, Some(800.0)),
+                ("3", "RTU-1", 3, Some(13_800.0)),
+                ("4", "LIGHTING SALES", 1, Some(900.0)),
+                ("6", "QB", 3, Some(15_000.0)),
+                ("9", "SPARE", 1, None),
+            ],
+            "{qa:#?}"
+        );
+        let header: Vec<(&str, &str)> = qa.header.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            header,
+            [("location", "ELEC ROOM"), ("main size and type", "225 AMPERE MAIN CB"), ("volts/phase/wire", "120/208V, 3 PH 4 WIRE")],
+            "{header:?}"
+        );
+        let totals: Vec<(&str, f64)> = qa.totals.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        assert_eq!(
+            totals,
+            [("connected_va", 41_700.0), ("demand_va", 38_000.0), ("phase_a_va", 15_100.0), ("phase_b_va", 11_300.0), ("phase_c_va", 15_300.0)],
+            "the phases' amps are no phase loads: {totals:?}"
+        );
+    }
+
+    /// Totals lines as sets word them (Q6709): a load line whose numbers stand under each side's
+    /// own `A B C` is the phases' (left to right), `CONN.` is connected, `CURRENT` is amps.
+    #[test]
+    fn totals_lines_read_by_their_words_and_their_columns() {
+        let h = 0.08;
+        let v = [
+            t(4.15, 18.51, "Total Load:", h),
+            t(5.07, 18.51, "15990 W", h),
+            t(5.81, 18.51, "16110 W", h),
+            t(6.54, 18.51, "12936 W", h),
+            t(7.84, 17.87, "Total Conn. Load:", h),
+            t(8.84, 17.87, "45035", h),
+            t(7.78, 17.72, "Total Est. Demand:", h),
+            t(8.84, 17.72, "40990", h),
+            t(7.0, 17.55, "TOTAL DEMAND CURRENT:", h),
+            t(8.84, 17.55, "155", h),
+            t(7.0, 17.4, "TOTAL CONN. CURRENT:", h),
+            t(8.84, 17.4, "167", h),
+        ];
+        let flat: Vec<&TextItem> = v.iter().collect();
+        let got = totals_of(&flat, 18.6, 17.0, 2.0, 10.0, h, &[5.07, 5.43, 5.8, 6.17, 6.53, 6.9]);
+        let got: Vec<(&str, f64)> = got.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        assert_eq!(
+            got,
+            [
+                ("connected_a", 167.0),
+                ("connected_va", 45_035.0),
+                ("demand_a", 155.0),
+                ("demand_va", 40_990.0),
+                ("phase_a_va", 15_990.0),
+                ("phase_b_va", 16_110.0),
+                ("phase_c_va", 12_936.0)
+            ]
+        );
     }
 
     /// A one-sided schedule whose breaker column is headed `BKR` (no `AMPS` heading: its
