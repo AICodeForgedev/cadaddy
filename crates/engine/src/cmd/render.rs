@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .noundo(),
         CommandSpec::new("rendercrop", "Render Region", run_rendercrop)
             .menu(&["View", "Render", "Render Region"])
-            .params("{force?: bool (replace an existing file; otherwise it is refused), corner1: [x,y], corner2: [x,y] (on the view), preset?, samples?, output?, path?: same as output}")
+            .params("{force?: bool (replace an existing file; otherwise it is refused), corner1: [x,y], corner2: [x,y] (on the view), preset?, samples?, width?, height? (pixels; the view's size; at most 4096 × 4096 pixels in all), output?, path?: same as output}")
             .noundo()
             .interactive(|_| Ok(Box::new(CropM::default()))),
         // Saved from the Render window (its Save button); scripts and agents give the path.
