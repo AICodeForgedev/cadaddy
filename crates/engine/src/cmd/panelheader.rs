@@ -312,6 +312,22 @@ mod tests {
         assert_eq!(ps.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["schedule"]);
     }
 
+    /// Headers labelled as some sets label them (Q6709): `MAIN OCPD`, `MAIN BUS RATING` (the bus,
+    /// not the main), `SYSTEM`; a grounding system is no system voltage.
+    #[test]
+    fn main_ocpd_main_bus_rating_and_system_labels() {
+        let h: BTreeMap<String, String> =
+            [("main bus rating", "225 A"), ("main ocpd", "MLO"), ("system", "120/208V - 3P"), ("grounding system", "UFER")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        assert_eq!(header_fact("main", &h), Some(("main ocpd", "MLO")));
+        assert_eq!(header_fact("bus_amps", &h), Some(("main bus rating", "225 A")));
+        assert_eq!(header_fact("voltage", &h), Some(("system", "120/208V - 3P")));
+        let g: BTreeMap<String, String> = [("grounding system".to_string(), "UFER".to_string())].into_iter().collect();
+        assert_eq!(header_fact("voltage", &g), None);
+    }
+
     /// A typical schedule is every panel of its type's: a room panel whose record names it, or
     /// whose tag is `<type>-…`, takes it (marked typical); other gear naming a panel is fed from it.
     #[test]
