@@ -4689,6 +4689,31 @@
     "WIRE"
    ]
   },
+  "schedules.panel_load_kind_heads": {
+   "source": "(panel schedule convention: a side's load split by kind under LOAD (VA) or LOAD (KVA), one column each: LTG | PWR | CO (lighting, power, convenience outlets), REC, MISC; the circuit's load is the sum of its cells)",
+   "words": [
+    "LTG",
+    "LIGHT",
+    "LIGHTS",
+    "LIGHTING",
+    "PWR",
+    "POWER",
+    "CO",
+    "REC",
+    "RCPT",
+    "RECEP",
+    "RECEPT",
+    "MISC",
+    "MTR",
+    "MOTOR",
+    "HVAC",
+    "KIT",
+    "KITCHEN",
+    "APPL",
+    "EQUIP",
+    "OTHER"
+   ]
+  },
   "sheets.subdiscipline_codes": {
    "source": "(US National CAD Standard sheet designators: a discipline letter and a modifier letter name a sub-discipline of that trade, e.g. EP electrical power, EL electrical lighting, AS architectural site/shell, MH mechanical HVAC, PL plumbing; such a sheet is its trade's)",
    "words": [

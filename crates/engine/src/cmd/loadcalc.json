@@ -88,5 +88,7 @@
   "kitchen_units": [[1, 1.0], [2, 1.0], [3, 0.9], [4, 0.8], [5, 0.7], [6, 0.65]],
   "kitchen_cite": "NEC 220.56 and Table 220.56 (commercial kitchen equipment, other than dwelling units): by number of units, never less than the two largest",
   "largest_motor_factor": 0.25,
-  "largest_motor_cite": "NEC 430.24, 220.50: 125% of the largest motor's full-load current plus the others"
+  "largest_motor_cite": "NEC 430.24, 220.50: 125% of the largest motor's full-load current plus the others",
+  "underload_pct": 15,
+  "underload_cite": "NEC 230.42(A), 230.79: a service is sized for its calculated load; one calculated at a small share of its rating has loads the calculation did not get (design practice: services are not oversized several times over)"
 }
