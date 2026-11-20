@@ -181,6 +181,17 @@ pub struct WalkLight {
     pub lit: usize,
 }
 
+/// Walk's CPU picture ([`cadaddy_walk3d::raster`]) reads the baked light through this.
+impl cadaddy_walk3d::raster::Baked for WalkLight {
+    fn corners(&self, tri: usize) -> Option<[[f32; 4]; 3]> {
+        self.corners.get(tri).copied().flatten()
+    }
+
+    fn factor(&self, uv: [f32; 2]) -> [f32; 3] {
+        WalkLight::factor(self.gain, self.sample(uv))
+    }
+}
+
 impl WalkLight {
     /// What baked light `rgb` makes of a surface's colour in Walk, channel by channel: scaled by
     /// the gain and eased so the brightest doesn't wash out (an average surface 0.6 of its colour,

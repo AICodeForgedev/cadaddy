@@ -30,6 +30,7 @@ const GUARDED: &[&str] = &[
     "cmd/sequence.rs",
     "cmd/table/cells.rs",
     "cmd/takeoff.rs",
+    "cmd/tours.rs",
     "cmd/underlay.rs",
     "cmd/validate.rs",
     "cmd/verify.rs",

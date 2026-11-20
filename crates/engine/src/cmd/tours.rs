@@ -2,12 +2,14 @@
 //! viewpoint (an eye, a heading, a level, the room it shows), `tour.rooms` one per room on the
 //! plans, `tour.create` a camera path through viewpoints (speed, where it looks, a pause at each),
 //! `tour.list` lists them and `tour.timing` says how long a tour runs, how many frames an export
-//! makes and where the camera is at a moment. Walk plays tours; `cadaddy-walk --tour` exports them.
+//! makes and where the camera is at a moment, and `tour.export` renders one to numbered PNG frames
+//! (Walk's CPU picture, no GPU needed) and an MP4 with ffmpeg. Walk plays tours; `cadaddy-walk
+//! --tour` exports them on the GPU.
 //!
 //! Positions are Walk's: feet, x east, y north, z up, as the building spec or the walk rules place
 //! the plan.
 
-use cadaddy_walk3d::{BuildingSpec, Look, Rules, Tour, Tours, Viewpoint, rooms};
+use cadaddy_walk3d::{BuildingSpec, Look, Rules, Scene, Tour, Tours, Viewpoint, rooms};
 use serde_json::{Value, json};
 
 use super::*;
@@ -17,6 +19,8 @@ use crate::{Result, Session};
 const EYE_FT: f64 = 5.5;
 /// Longest name kept.
 const MAX_NAME: usize = 120;
+/// Largest frame side `tour.export` draws, pixels.
+const MAX_SIDE: u32 = 8192;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -28,6 +32,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("tour.list", "Tours and Viewpoints", run_list).menu(&["View", "Walk and Fly", "Tours and Viewpoints"]).params("{} → {views: [viewpoint], tours: [{name, stops, speed, look, pause, length, duration}]}"),
         CommandSpec::new("tour.timing", "Tour Timing", run_timing).params(
             "{name, fps?: frames per second (30), at?: seconds} → {length (feet), duration (s), fps, frames (an export's frame count: one at the start, then every 1/fps s), pose?: {eye, yaw, pitch, level} at `at`}",
+        ),
+        CommandSpec::new("tour.export", "Export Tour Video", run_export).params(
+            "{name: tour, folder: path for the frames (made if missing; frame_00000.png…), fps?: frames per second (30), width?: 1280, height?: 720 (pixels, 1 to 8192), mp4?: path of the video to make (needs ffmpeg), force?: bool (replace an existing mp4)} → {tour, frames, width, height, fps, duration (s), folder, mp4?: path (made) | ffmpeg?: command to run (ffmpeg isn't installed)}",
         ),
     ]
 }
@@ -236,4 +243,144 @@ fn run_timing(s: &mut Session, p: &Value) -> Result<Value> {
         out["pose"] = json!({"eye": [q.eye.x, q.eye.y, q.eye.z], "yaw": q.yaw.to_degrees(), "pitch": q.pitch.to_degrees(), "level": q.level});
     }
     Ok(out)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    // The ffmpeg program `tour.export` runs (a test names one that isn't installed).
+    static FFMPEG: std::cell::Cell<&'static str> = const { std::cell::Cell::new("ffmpeg") };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ffmpeg_program() -> &'static str {
+    #[cfg(test)]
+    {
+        FFMPEG.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        "ffmpeg"
+    }
+}
+
+/// What Walk walks through for the open drawing: an IFC model's own objects, else the plans
+/// derived by the building spec's or the walk rules.
+fn walk_scene(s: &Session) -> Result<Scene> {
+    let d = s.doc()?;
+    if d.building_spec.is_none()
+        && let Some(scene) = super::ifcmodel::walk_scene(d)
+    {
+        return Ok(scene);
+    }
+    let rules = walk_rules(s)?;
+    Ok(cadaddy_walk3d::derive(s.doc()?, &rules))
+}
+
+fn run_export(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "tour.export";
+    let name = name_param(p, CMD)?;
+    let t = load(s, CMD)?;
+    let tour = t.tour(&name).ok_or_else(|| {
+        let names: Vec<&str> = t.tours.iter().map(|x| x.name.as_str()).take(20).collect();
+        if names.is_empty() {
+            bad(CMD, format!("no tour named {name}: the drawing has none yet (make one with tour.create or tour.rooms)"))
+        } else {
+            bad(CMD, format!("no tour named {name}; the drawing's tours: {}", names.join(", ")))
+        }
+    })?;
+    let path = t.path(tour).map_err(|e| bad(CMD, e))?;
+    let fps = p
+        .get("fps")
+        .map_or(Some(30.0), Value::as_f64)
+        .filter(|f| (0.1..=240.0).contains(f))
+        .ok_or_else(|| bad(CMD, "`fps` is a number between 0.1 and 240"))?;
+    let side = |k: &str, dflt: u32| -> Result<u32> {
+        let v = p.get(k).map_or(Some(u64::from(dflt)), Value::as_u64);
+        v.and_then(|v| u32::try_from(v).ok())
+            .filter(|v| (1..=MAX_SIDE).contains(v))
+            .ok_or_else(|| bad(CMD, format!("`{k}` is 1 to {MAX_SIDE} pixels")))
+    };
+    let (w, h) = (side("width", 1280)?, side("height", 720)?);
+    let folder =
+        str_param(p, "folder").map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| bad(CMD, "`folder` (where the frames go) is required"))?;
+    let mp4 = str_param(p, "mp4").map(str::trim).filter(|m| !m.is_empty());
+    if let Some(mp4) = mp4 {
+        super::exchange::guard_typed_output(s, CMD, p, mp4, &["mp4"], "a video")?;
+    }
+    let frames = path.frame_count(fps);
+    let scene = walk_scene(s)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = std::path::Path::new(folder);
+        std::fs::create_dir_all(dir).map_err(|e| bad(CMD, format!("{folder}: {e}")))?;
+        let mut walker = cadaddy_walk3d::Walker::spawn(&scene, 0);
+        walker.fly = true;
+        for i in 0..frames {
+            let pose = path.pose(i as f64 / fps);
+            walker.eye = pose.eye;
+            walker.yaw = pose.yaw;
+            walker.pitch = pose.pitch;
+            walker.level = pose.level.min(scene.levels.len().saturating_sub(1));
+            let rgba = cadaddy_walk3d::raster::render(&scene, &walker, (w, h), 1e9, None);
+            let png = cadaddy_render::images::Raster::new(w, h, rgba)
+                .and_then(|r| r.encode_png())
+                .ok_or_else(|| bad(CMD, "the frame could not be drawn"))?;
+            let file = dir.join(cadaddy_walk3d::video::frame_name(i));
+            crate::writefile::write(&file, png).map_err(|e| bad(CMD, format!("{}: {e}", file.display())))?;
+        }
+        // A longer export's frames left in the folder would run on in the video.
+        for i in frames..cadaddy_walk3d::MAX_FRAMES {
+            let file = dir.join(cadaddy_walk3d::video::frame_name(i));
+            if std::fs::remove_file(&file).is_err() {
+                break;
+            }
+        }
+        let mut out = json!({
+            "tour": tour.name, "frames": frames, "width": w, "height": h, "fps": fps, "duration": path.duration(), "folder": folder,
+        });
+        if let Some(mp4) = mp4 {
+            let mp4 = std::path::Path::new(mp4);
+            match cadaddy_walk3d::video::encode_mp4_with(ffmpeg_program(), dir, fps, mp4) {
+                Ok(true) => out["mp4"] = json!(mp4.display().to_string()),
+                Ok(false) => out["ffmpeg"] = json!(cadaddy_walk3d::video::ffmpeg_command(dir, fps, mp4)),
+                Err(e) => return Err(bad(CMD, e)),
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (scene, frames, mp4, w, h);
+        Err(bad(CMD, format!("{folder}: writing files is not available in the browser")))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_ffmpeg_the_export_gives_the_command_to_run() {
+        let dir = std::env::temp_dir().join(format!("cadaddy_tour_export_noffmpeg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        FFMPEG.with(|f| f.set("cadaddy-no-such-ffmpeg"));
+        let mut s = Session::new();
+        s.execute("tour.view", &json!({"name": "A", "eye": [0, 0, 5.5]})).unwrap();
+        s.execute("tour.view", &json!({"name": "B", "eye": [2, 0, 5.5]})).unwrap();
+        s.execute("tour.create", &json!({"name": "Short", "stops": ["A", "B"], "speed": 2})).unwrap();
+        let mp4 = dir.join("short.mp4");
+        let r = s
+            .execute(
+                "tour.export",
+                &json!({"name": "Short", "folder": dir.display().to_string(), "fps": 2, "width": 8, "height": 6, "mp4": mp4.display().to_string()}),
+            )
+            .unwrap();
+        FFMPEG.with(|f| f.set("ffmpeg"));
+        assert_eq!(r["frames"], 3, "{r}");
+        assert!(r.get("mp4").is_none(), "{r}");
+        let cmd = r["ffmpeg"].as_str().unwrap();
+        assert!(cmd.starts_with("ffmpeg ") && cmd.contains("short.mp4") && cmd.contains("frame_%05d.png"), "{cmd}");
+        assert!(!mp4.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
