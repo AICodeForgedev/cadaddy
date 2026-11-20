@@ -1306,7 +1306,7 @@ pub(crate) fn entry_ui(ui: &mut egui::Ui, e: &Entry, clicked: &mut Option<String
             let resp = ui.add_enabled(*enabled, b);
             // Agents see it as a menu item (`ui.elements`); a submenu's sizing pass draws nothing.
             if ui.is_rect_visible(resp.rect) {
-                crate::control::record_widget(ui, &resp, &crate::i18n::t(label), "menuitem", None);
+                crate::control::record_widget(ui, &resp, crate::i18n::t(label), "menuitem", None);
             }
             note_hover(&resp, id);
             if resp.clicked() {

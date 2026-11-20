@@ -358,7 +358,11 @@ const METHODS: &[(&str, &str, &str)] = &[
         "Objects by type, layer (wildcards), space, region, text or block, as handles (paged).",
     ),
     ("ui.inspect", "", "UI state, canvas rect, view, cursor and snap, performance, keyboard focus."),
-    ("ui.elements", "{label?, role?, focused?}", "Observed controls with their egui id, rectangle, state and focus; visible is false when off screen or under an open menu, popup or window."),
+    (
+        "ui.elements",
+        "{label?, role?, focused?}",
+        "Observed controls with their egui id, rectangle, state and focus; visible is false when off screen or under an open menu, popup or window.",
+    ),
     ("ui.menu.list", "", "The menu tree."),
     ("ui.menu.invoke", "{command}", "Invoke a menu item like a click (interactive)."),
     ("ui.pointer", "{x, y, space?, button?, action?}", "Click or move in the drawing area (world coordinates by default). Right button = Enter."),

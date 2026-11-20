@@ -19,9 +19,10 @@ fn rect(x: &Value) -> Option<[f64; 4]> {
 /// The centre of the first control labelled `label` whose role is `role` and that nothing covers
 /// (an open menu hides the ribbon buttons under it: the pointer would land on the menu).
 fn centre(e: &mut E2e, label: &str, role: Option<&str>) -> Option<(f64, f64)> {
-    let x = e.elements().into_iter().find(|x| {
-        x["label"].as_str() == Some(label) && role.is_none_or(|r| x["role"].as_str() == Some(r)) && x["visible"] == true
-    })?;
+    let x = e
+        .elements()
+        .into_iter()
+        .find(|x| x["label"].as_str() == Some(label) && role.is_none_or(|r| x["role"].as_str() == Some(r)) && x["visible"] == true)?;
     let [x, y, w, h] = rect(&x)?;
     Some((x + w / 2.0, y + h / 2.0))
 }
@@ -219,4 +220,3 @@ fn the_circle_page_renders() {
         img.save(std::path::Path::new(&dir).join("help_page.png")).unwrap();
     }
 }
-
