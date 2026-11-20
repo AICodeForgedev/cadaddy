@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1302,
-    "count": 1302,
+    "callableAsJson": 1304,
+    "count": 1304,
     "ids": [
       "-attedit",
       "-block",
@@ -596,9 +596,11 @@
       "job.answer",
       "job.explain",
       "job.next",
+      "job.questions",
       "job.report",
       "job.rules",
       "job.set_mode",
+      "job.sheets.review",
       "job.sheets.set",
       "job.start",
       "job.status",
