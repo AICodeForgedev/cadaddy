@@ -5593,11 +5593,13 @@ const MAX_MASK_PAIRS: usize = 50_000_000;
 /// Reduce the mask count by merging spatially overlapping masks into combined bounding-box
 /// masks, and by dropping masks that do not overlap any visible non-white content. Compares at
 /// most `max_pairs` mask pairs (normally [`MAX_MASK_PAIRS`]) and says whether it stopped there.
+#[allow(clippy::too_many_arguments)]
 fn reduce_masks(
     masks: Vec<Fill>,
     strokes: &[Stroke],
     fills: &[Fill],
     texts: &[TextOut],
+    images: &[ImageOut],
     sheet: (f64, f64),
     page_box: [f64; 4],
     max_pairs: usize,
@@ -5611,11 +5613,15 @@ fn reduce_masks(
     struct MaskInfo {
         bb: [f64; 4],
         order: usize,
+        /// Index in `masks`.
+        mask: usize,
+        /// The mask is one loop that fills its box: what lies in the box is under it.
+        is_box: bool,
     }
     let mut infos: Vec<MaskInfo> = Vec::new();
-    for m in &masks {
+    for (mi, m) in masks.iter().enumerate() {
         if let Some(bb) = bbox(&m.loops) {
-            infos.push(MaskInfo { bb, order: m.order });
+            infos.push(MaskInfo { bb, order: m.order, mask: mi, is_box: fills_its_box(&m.loops, bb) });
         }
     }
     if infos.is_empty() {
@@ -5700,23 +5706,45 @@ fn reduce_masks(
         groups.entry(find(&mut parent, i)).or_default().push(i);
     }
 
-    // determine which areas have visible non-white content (strokes, fills, texts)
-    // to decide whether a merged mask is worth keeping
-    let mut content_bbs: Vec<[f64; 4]> = Vec::new();
+    // What the page paints that a mask may hide: each piece's box (texts by their advance
+    // grown by their height on every side) and its painting order. A fill painted under the page
+    // (a highlight) counts as painted first.
+    let mut painted: Vec<([f64; 4], usize)> = Vec::with_capacity(strokes.len() + fills.len() + texts.len() + images.len());
     for s in strokes {
         if let Some(b) = bbox(std::slice::from_ref(&s.pts)) {
-            content_bbs.push(b);
+            painted.push((b, s.order));
         }
     }
     for f in fills {
         if let Some(b) = bbox(&f.loops) {
-            content_bbs.push(b);
+            painted.push((b, if f.under { 0 } else { f.order }));
         }
     }
     for t in texts {
-        let h = t.height.max(1.0);
-        let w = h * t.value.len().max(1) as f64 * 0.6;
-        content_bbs.push([t.at.0, t.at.1, t.at.0 + w, t.at.1 + h]);
+        let h = t.height.abs().max(1.0);
+        let b = [t.at.0.min(t.end.0) - h, t.at.1.min(t.end.1) - h, t.at.0.max(t.end.0) + h, t.at.1.max(t.end.1) + h];
+        painted.push((b, t.order));
+    }
+    for im in images {
+        painted.push((image_box(&im.ctm), im.order));
+    }
+    painted.retain(|(b, _)| b.iter().all(|v| v.is_finite()));
+    // the painted pieces by grid cell (as the masks are); the ones over many cells apart
+    let mut painted_grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    let mut painted_wide: Vec<usize> = Vec::new();
+    for (pi, (b, _)) in painted.iter().enumerate() {
+        let (gx0, gx1) = (clamp(cell(b[0]), px), clamp(cell(b[2]), px));
+        let (gy0, gy1) = (clamp(cell(b[1]), py), clamp(cell(b[3]), py));
+        let cells = gx1.saturating_sub(gx0).saturating_add(1).saturating_mul(gy1.saturating_sub(gy0).saturating_add(1));
+        if cells > MAX_MASK_CELLS {
+            painted_wide.push(pi);
+            continue;
+        }
+        for gx in gx0..=gx1 {
+            for gy in gy0..=gy1 {
+                painted_grid.entry((gx, gy)).or_default().push(pi);
+            }
+        }
     }
 
     // generous proximity check: a mask near visible content is worth keeping (it may mask
@@ -5724,17 +5752,59 @@ fn reduce_masks(
     let content_pad = sw.min(sh) * 0.05; // 5% of sheet size
     let overlaps_content = |bb: &[f64; 4]| -> bool {
         let expanded = [bb[0] - content_pad, bb[1] - content_pad, bb[2] + content_pad, bb[3] + content_pad];
-        content_bbs.iter().any(|cb| cb[0] < expanded[2] && cb[2] > expanded[0] && cb[1] < expanded[3] && cb[3] > expanded[1])
+        painted.iter().any(|(cb, _)| cb[0] < expanded[2] && cb[2] > expanded[0] && cb[1] < expanded[3] && cb[3] > expanded[1])
     };
 
+    // A group's masks become one box painted when the last of them is. That hides what the masks
+    // hid and nothing more only when every piece painted before it inside the box lies wholly
+    // under one of the group's masks painted after that piece. Anything else (a line between two
+    // tags' masks, the plan painted over a white background the size of the view) would vanish.
+    let mut checks_left = MAX_MERGE_CHECKS;
+    let mut seen_mark: Vec<usize> = vec![usize::MAX; painted.len()];
+    let mut merge_hides_nothing_more = |members: &[usize], bb: [f64; 4], top: usize, stamp: usize| -> bool {
+        let (gx0, gx1) = (clamp(cell(bb[0]), px), clamp(cell(bb[2]), px));
+        let (gy0, gy1) = (clamp(cell(bb[1]), py), clamp(cell(bb[3]), py));
+        let grid_ref = &painted_grid;
+        let cells = (gx0..=gx1).flat_map(|gx| (gy0..=gy1).map(move |gy| (gx, gy)));
+        let candidates = cells.flat_map(|c| grid_ref.get(&c).map(|v| v.as_slice()).unwrap_or_default().iter()).chain(painted_wide.iter());
+        for &pi in candidates {
+            if checks_left == 0 {
+                return false;
+            }
+            checks_left -= 1;
+            let Some(mark) = seen_mark.get_mut(pi) else { continue };
+            if *mark == stamp {
+                continue;
+            }
+            *mark = stamp;
+            let Some(&(cb, order)) = painted.get(pi) else { continue };
+            let inside = cb[0] < bb[2] && cb[2] > bb[0] && cb[1] < bb[3] && cb[3] > bb[1];
+            if !inside || order > top {
+                continue;
+            }
+            let eps = 0.01;
+            checks_left = checks_left.saturating_sub(members.len());
+            let covered = members.iter().filter_map(|&m| infos.get(m)).any(|m| {
+                m.is_box && m.order > order && m.bb[0] <= cb[0] + eps && m.bb[1] <= cb[1] + eps && m.bb[2] >= cb[2] - eps && m.bb[3] >= cb[3] - eps
+            });
+            if !covered {
+                return false;
+            }
+        }
+        true
+    };
+
+    let mut originals: Vec<Option<Fill>> = masks.into_iter().map(Some).collect();
     let mut result: Vec<Fill> = Vec::new();
-    for (_, members) in groups {
-        let mut merged_bb = infos[members[0]].bb;
-        let mut max_order = infos[members[0]].order;
-        for &mi in &members[1..] {
-            let b = &infos[mi].bb;
-            merged_bb = [merged_bb[0].min(b[0]), merged_bb[1].min(b[1]), merged_bb[2].max(b[2]), merged_bb[3].max(b[3])];
-            max_order = max_order.max(infos[mi].order);
+    let mut groups: Vec<Vec<usize>> = groups.into_values().collect();
+    groups.sort_unstable_by_key(|g| g.first().copied().unwrap_or(0));
+    for (stamp, members) in groups.into_iter().enumerate() {
+        let Some(first) = members.first().and_then(|&m| infos.get(m)) else { continue };
+        let mut merged_bb = first.bb;
+        let mut max_order = first.order;
+        for b in members.iter().skip(1).filter_map(|&m| infos.get(m)) {
+            merged_bb = [merged_bb[0].min(b.bb[0]), merged_bb[1].min(b.bb[1]), merged_bb[2].max(b.bb[2]), merged_bb[3].max(b.bb[3])];
+            max_order = max_order.max(b.order);
         }
 
         // drop only large merged groups of masks that don't overlap any visible content:
@@ -5744,18 +5814,40 @@ fn reduce_masks(
             continue;
         }
 
-        // emit one merged mask for the group
-        let loop_pts = vec![(merged_bb[0], merged_bb[1]), (merged_bb[2], merged_bb[1]), (merged_bb[2], merged_bb[3]), (merged_bb[0], merged_bb[3])];
-        result.push(Fill {
-            loops: vec![loop_pts],
-            pen: Pen { rgb: [255, 255, 255], lw: 0, transp: 0 },
-            order: max_order,
-            layer: None,
-            even_odd: false,
-            under: false,
-        });
+        if members.len() > 1 && merge_hides_nothing_more(&members, merged_bb, max_order, stamp) {
+            // emit one merged mask for the group
+            let loop_pts =
+                vec![(merged_bb[0], merged_bb[1]), (merged_bb[2], merged_bb[1]), (merged_bb[2], merged_bb[3]), (merged_bb[0], merged_bb[3])];
+            result.push(Fill {
+                loops: vec![loop_pts],
+                pen: Pen { rgb: [255, 255, 255], lw: 0, transp: 0 },
+                order: max_order,
+                layer: None,
+                even_odd: false,
+                under: false,
+            });
+        } else {
+            // the masks stay as drawn, each in its own place in the painting order
+            result.extend(members.iter().filter_map(|&m| infos.get(m)).filter_map(|i| originals.get_mut(i.mask).and_then(Option::take)));
+        }
     }
     (result, capped)
+}
+
+/// Most painted pieces compared with masks when checking that merged masks hide nothing more
+/// than the page does. Past it the groups not yet checked stay as drawn.
+const MAX_MERGE_CHECKS: usize = 50_000_000;
+
+/// The outline is one loop covering its box `bb` (a rectangle, up to rounding).
+fn fills_its_box(loops: &[Vec<(f64, f64)>], bb: [f64; 4]) -> bool {
+    let [only] = loops else { return false };
+    let n = only.len();
+    if n < 3 {
+        return false;
+    }
+    let twice: f64 = only.iter().zip(only.iter().cycle().skip(1)).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+    let box_area = (bb[2] - bb[0]) * (bb[3] - bb[1]);
+    box_area > 0.0 && twice.abs() / 2.0 >= box_area * 0.98
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6986,7 +7078,7 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
     // Skip when recover_text is off — keep raw masks for pre-merge compatibility.
     if opts.recover_text {
         let masks_before = masks.len();
-        let (reduced, capped) = reduce_masks(masks, &strokes, &fills, &texts, sheet, page_box, MAX_MASK_PAIRS);
+        let (reduced, capped) = reduce_masks(masks, &strokes, &fills, &texts, &out.images, sheet, page_box, MAX_MASK_PAIRS);
         masks = reduced;
         let masks_merged = masks_before.saturating_sub(masks.len());
         if masks_merged > 0 {
@@ -9223,10 +9315,12 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
         assert!(started.elapsed().as_secs() < 20, "took {:?}", started.elapsed());
-        // the strokes stay, and the whole-page fill (with the two masks it overlaps) is one mask
+        // the strokes stay and stay visible: they are painted over the whole-page fill and under
+        // nothing, so it isn't merged with the two masks painted after them (Q6743)
         assert!(r.drawing.model.iter().filter(|e| matches!(e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_))).count() >= 3);
+        assert_eq!(lines_hidden(&r.drawing), 0, "{:?}", r.stats);
         let wipeouts = r.drawing.model.iter().filter(|e| matches!(e.kind, EntityKind::Wipeout(_))).count();
-        assert_eq!(wipeouts, 1, "{:?}", r.stats);
+        assert_eq!(wipeouts, 3, "{:?}", r.stats);
     }
 
     #[test]
@@ -9235,7 +9329,7 @@ mod tests {
         let (sheet, page) = ((11.0, 8.5), [0.0, 0.0, 792.0, 612.0]);
         // a huge fill takes in a small mask inside it
         let masks = vec![white_box([-5.0e6, -5.0e6, 5.0e6, 5.0e6], 1), white_box([100.0, 100.0, 110.0, 110.0], 2)];
-        let (out, capped) = reduce_masks(masks, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
+        let (out, capped) = reduce_masks(masks, &[], &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
         assert_eq!((mask_boxes(&out), capped), (vec![[-5.0e6, -5.0e6, 5.0e6, 5.0e6]], false));
         // a fill over 140 cells of the page (compared with every mask, not gridded) keeps the grid's
         // rule: a mask 5 points off but in the next cell column stays apart, as one far away does,
@@ -9247,12 +9341,12 @@ mod tests {
             white_box([700.0, 500.0, 710.0, 510.0], 3),
             white_box([420.0, 290.0, 424.0, 310.0], 4),
         ];
-        let (out, capped) = reduce_masks(masks, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
+        let (out, capped) = reduce_masks(masks, &[], &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
         assert!(!capped);
         assert_eq!(mask_boxes(&out), vec![[0.0, 0.0, 425.0, 310.0], [430.0, 100.0, 440.0, 110.0], [700.0, 500.0, 710.0, 510.0]]);
         // a mask whose box misses the page entirely still lands in a bounded set of cells
         let masks = vec![white_box([1.0e9, 1.0e9, 2.0e9, 2.0e9], 1), white_box([1.5e9, 1.5e9, 1.6e9, 1.6e9], 2)];
-        let (out, _) = reduce_masks(masks, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
+        let (out, _) = reduce_masks(masks, &[], &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
         assert_eq!(mask_boxes(&out), vec![[1.0e9, 1.0e9, 2.0e9, 2.0e9]]);
     }
 
@@ -9264,15 +9358,95 @@ mod tests {
         let pen = Pen { rgb: [0, 0, 0], lw: 25, transp: 0 };
         let line =
             [Stroke { pts: vec![(100.0, 98.0), (120.0, 98.0)], closed: false, pen, layer: None, curve_loop: false, curved_loop: false, order: 99 }];
-        let (all, capped) = reduce_masks(masks(), &line, &[], &[], sheet, page, MAX_MASK_PAIRS);
+        let (all, capped) = reduce_masks(masks(), &line, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
         assert_eq!((mask_boxes(&all), capped), (vec![[100.0, 100.0, 118.5, 104.0]], false));
-        let (some, capped) = reduce_masks(masks(), &line, &[], &[], sheet, page, 10);
+        let (some, capped) = reduce_masks(masks(), &line, &[], &[], &[], sheet, page, 10);
         assert!(capped);
         assert!(some.len() > 1 && some.len() < 30, "{}", some.len());
         // nothing the page hides is lost: every mask lies inside one that is kept
         for m in mask_boxes(&masks()) {
             assert!(mask_boxes(&some).iter().any(|k| k[0] <= m[0] && k[1] <= m[1] && k[2] >= m[2] && k[3] >= m[3]), "{m:?}");
         }
+    }
+
+    /// Lines and polylines a wipeout painted after them covers wholly (the drawing's object order
+    /// is its painting order).
+    fn lines_hidden(d: &Drawing) -> usize {
+        let pts = |k: &EntityKind| -> Vec<Vec2> {
+            match k {
+                EntityKind::Line(l) => vec![Vec2::new(l.a.x, l.a.y), Vec2::new(l.b.x, l.b.y)],
+                EntityKind::LwPolyline(p) => p.vertices.iter().map(|v| v.p).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let ents: Vec<_> = d.model.iter().collect();
+        let mut hidden = 0;
+        for (i, e) in ents.iter().enumerate() {
+            let p = pts(&e.kind);
+            if p.is_empty() {
+                continue;
+            }
+            let covered = ents.iter().skip(i + 1).any(|w| match &w.kind {
+                EntityKind::Wipeout(w) => {
+                    let (x0, x1) = w.boundary.iter().fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v.x), b.max(v.x)));
+                    let (y0, y1) = w.boundary.iter().fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v.y), b.max(v.y)));
+                    p.iter().all(|v| v.x >= x0 && v.x <= x1 && v.y >= y0 && v.y <= y1)
+                }
+                _ => false,
+            });
+            hidden += usize::from(covered);
+        }
+        hidden
+    }
+
+    #[test]
+    fn a_white_background_the_size_of_the_view_never_covers_the_plan_painted_on_it() {
+        // A plan view painted on a white box first (a background), then its ceiling grid and
+        // fixtures, then small white masks behind two tags inside it. The masks are near the
+        // background, so they were grouped with it into one box painted last: the whole interior
+        // went blank (Q6743). Paint order rules: what is painted after a fill stays above it.
+        let content = b"1 1 1 rg 100 100 500 350 re f             0 0 0 RG 1 w 120 150 m 580 150 l S 120 250 m 580 250 l S 120 350 m 580 350 l S             200 120 m 200 430 l S 400 120 m 400 430 l S 300 200 20 10 re S             1 1 1 rg 305 300 12 8 re f 505 300 12 8 re f             0 0 0 RG 306 302 m 316 306 l S 506 302 m 516 306 l S";
+        let r = match read(&pdf_with(content), &PdfOptions::default()) {
+            Ok(r) => r,
+            Err(e) => panic!("{e}"),
+        };
+        let lines = r.drawing.model.iter().filter(|e| matches!(e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_))).count();
+        assert!(lines >= 6, "{lines} {:?}", r.stats);
+        assert_eq!(lines_hidden(&r.drawing), 0, "{:?}", r.stats);
+    }
+
+    #[test]
+    fn masks_merge_only_when_the_merged_box_hides_nothing_the_page_shows() {
+        let (sheet, page) = ((11.0, 8.5), [0.0, 0.0, 792.0, 612.0]);
+        let pen = Pen { rgb: [0, 0, 0], lw: 25, transp: 0 };
+        let line = |pts: Vec<(f64, f64)>, order: usize| Stroke { pts, closed: false, pen, layer: None, curve_loop: false, curved_loop: false, order };
+        // two tags' masks 6 points apart, a wall painted before them running in the gap between
+        // them: one box over both would hide the wall there, so they stay two masks
+        let masks = vec![white_box([100.0, 100.0, 110.0, 106.0], 2), white_box([116.0, 100.0, 126.0, 106.0], 3)];
+        let wall = [line(vec![(113.0, 90.0), (113.0, 120.0)], 1)];
+        let (out, _) = reduce_masks(masks, &wall, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
+        assert_eq!(mask_boxes(&out), vec![[100.0, 100.0, 110.0, 106.0], [116.0, 100.0, 126.0, 106.0]]);
+        assert_eq!(out.iter().map(|m| m.order).collect::<Vec<_>>(), vec![2, 3], "each in its own place in the painting order");
+        // the same wall painted after both masks is above any mask: they merge
+        let masks = vec![white_box([100.0, 100.0, 110.0, 106.0], 2), white_box([116.0, 100.0, 126.0, 106.0], 3)];
+        let wall = [line(vec![(113.0, 90.0), (113.0, 120.0)], 9)];
+        let (out, _) = reduce_masks(masks, &wall, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
+        assert_eq!(mask_boxes(&out), vec![[100.0, 100.0, 126.0, 106.0]]);
+        // a line painted before the masks but wholly under the later one is hidden either way
+        let masks = vec![white_box([100.0, 100.0, 110.0, 106.0], 2), white_box([108.0, 100.0, 126.0, 106.0], 4)];
+        let under = [line(vec![(112.0, 102.0), (120.0, 102.0)], 3)];
+        let (out, _) = reduce_masks(masks, &under, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
+        assert_eq!(mask_boxes(&out), vec![[100.0, 100.0, 126.0, 106.0]]);
+        // ...but not one painted after the earlier mask that only that mask lies over
+        let masks = vec![white_box([100.0, 100.0, 110.0, 106.0], 2), white_box([108.0, 100.0, 126.0, 106.0], 4)];
+        let over = [line(vec![(101.0, 102.0), (105.0, 102.0)], 3)];
+        let (out, _) = reduce_masks(masks, &over, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
+        assert_eq!(out.len(), 2);
+        // a round mask is not a box: what lies in its box's corners isn't under it
+        let disc: Vec<(f64, f64)> =
+            (0..32).map(|i| f64::from(i) * std::f64::consts::TAU / 32.0).map(|a| (105.0 + 5.0 * a.cos(), 105.0 + 5.0 * a.sin())).collect();
+        assert!(!fills_its_box(std::slice::from_ref(&disc), [100.0, 100.0, 110.0, 110.0]));
+        assert!(fills_its_box(&white_box([0.0, 0.0, 4.0, 2.0], 0).loops, [0.0, 0.0, 4.0, 2.0]));
     }
 
     #[test]
