@@ -3573,6 +3573,8 @@ impl Session {
 
     fn feed(&mut self, input: Option<Input>) -> Result<()> {
         let base = if matches!(input, Some(Input::Point(_))) { self.current_prompt().and_then(|p| p.base) } else { None };
+        // The height a plain click lands at: a 3D edit's base point's at its second prompt, else 0.
+        let height = if matches!(input, Some(Input::Point(_))) { self.current_prompt().and_then(|p| p.gizmo).map_or(0.0, |g| g.at.z) } else { 0.0 };
         let enter = matches!(input, Some(Input::Enter));
         let beginning = input.is_none();
         let too_large = matches!(&input, Some(Input::Text(t)) if beyond_limit(t));
@@ -3582,9 +3584,10 @@ impl Session {
             Some(i) => {
                 if let Input::Point(p) = &i {
                     self.last_point = *p;
-                    // A plan point is the last point in space too (at height 0): `@dx,dy,dz`
-                    // typed next is from it.
-                    self.last_point3 = p.to3(0.0);
+                    // A plan point is the last point in space too (at height 0, or the base
+                    // point's at a 3D edit): `@dx,dy,dz` typed next, and the perpendicular 3D
+                    // snap's base, are from it.
+                    self.last_point3 = p.to3(height);
                     if let Some(b) = base.filter(|b| b.is_finite() && p.is_finite() && b.dist(*p) > 1e-12) {
                         self.last_segment = Some((b, *p));
                     }
