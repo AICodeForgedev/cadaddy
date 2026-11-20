@@ -393,7 +393,9 @@ fn read_sheet(texts: &[TextItem], sheet: &str, page: usize) -> (Vec<PanelSchedul
             // Another label (`LOCATION:`, `VOLTAGE:`) right of it is the next fact's, not its tag.
             .filter(|t| !t.value.trim().ends_with(':'))
             .map(|t| TextItem { value: format!("{} {}", l.value.trim(), t.value.trim()), ..l.clone() })
-            .filter(|j| title_panel(&j.value).is_some());
+            .filter(|j| title_panel(&j.value).is_some())
+            // (the name in the cell under its label: `PANEL NAME:` over `"QM"`, Q6703)
+            .or_else(|| name_under_label(&flat, l));
         match tagged {
             Some(j) => joined.push(j),
             None => nameless.push(l),
@@ -408,7 +410,8 @@ fn read_sheet(texts: &[TextItem], sheet: &str, page: usize) -> (Vec<PanelSchedul
             break;
         }
         let Some((panel, typical_of)) = title_panel(&title.value) else { continue };
-        if let Some((schedule, spot)) = read_one(&flat, title, &panel, typical_of, &legend, sheet) {
+        if let Some((mut schedule, spot)) = read_one(&flat, title, &panel, typical_of, &legend, sheet) {
+            mark_alternate(&mut schedule, &flat, title);
             out.push(schedule);
             read_at.push(spot);
         }
@@ -418,7 +421,8 @@ fn read_sheet(texts: &[TextItem], sheet: &str, page: usize) -> (Vec<PanelSchedul
         if out.len() + unnamed.len() >= MAX_SCHEDULES {
             break;
         }
-        let Some((schedule, spot)) = read_one(&flat, l, "", None, &legend, sheet) else { continue };
+        let Some((mut schedule, spot)) = read_one(&flat, l, "", None, &legend, sheet) else { continue };
+        mark_alternate(&mut schedule, &flat, l);
         // A table already read (a named title's, its label one more line of its header; or
         // another label's) is that one.
         if read_at.iter().any(|r| r.same_table(&spot)) {
@@ -1094,6 +1098,103 @@ fn read_inward(
     let schedule =
         PanelSchedule { panel: panel.to_string(), typical_of, source: sheet.to_string(), circuits, legend: legend.clone(), header, totals };
     Some((schedule, Spot { y: top, lo: c1, hi: c2, row_h }))
+}
+
+/// The header fact a schedule marked as a bid alternate carries (`alternate`), and its basis.
+pub(crate) const BID: &str = "bid";
+pub(crate) const BID_ALTERNATE: &str = "alternate";
+pub(crate) const BID_BASIS: &str = "bid basis";
+/// How far right of its title a note on the title's line belongs to it, in title heights.
+const TITLE_NOTE_REACH: f64 = 30.0;
+
+/// Whether a text marks a bid alternate: one of its words is an alternate word
+/// (`schedules.alternate_words`: `ALTERNATE`, `ADD ALTERNATE #1`, `ALT.`), not `ALTERNATIVE`.
+pub(crate) fn says_alternate(text: &str) -> bool {
+    let words = cadaddy_mepfix::wordrules::words("schedules.alternate_words");
+    text.to_ascii_uppercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+        .any(|w| words.contains(&w) || words.contains(&w.trim_end_matches('.')))
+}
+
+/// Whether a schedule is a bid alternate's ([`mark_alternate`]).
+pub(crate) fn is_alternate(p: &PanelSchedule) -> bool {
+    p.header.get(BID).is_some_and(|v| v == BID_ALTERNATE)
+}
+
+/// Mark a schedule a bid alternate's (Q6703) when its title, a note on its title's line, or one
+/// of its header's facts says so (`PANEL L3 SCHEDULE - ADD ALTERNATE 2`, `BID: ALTERNATE`): it is
+/// kept and priced as the alternate, never built as base bid.
+fn mark_alternate(p: &mut PanelSchedule, flat: &[&TextItem], title: &TextItem) {
+    let h = title.height;
+    let on_line = flat.iter().find(|t| {
+        (t.at.y - title.at.y).abs() <= 0.6 * h && t.at.x >= title.at.x - h && t.at.x <= title.at.x + TITLE_NOTE_REACH * h && says_alternate(&t.value)
+            // (another schedule's title beside it is that schedule's)
+            && title_panel(&t.value).is_none()
+    });
+    let said = if says_alternate(&title.value) {
+        Some(title.value.trim().to_string())
+    } else if let Some(t) = on_line {
+        Some(t.value.trim().to_string())
+    } else {
+        p.header.iter().find(|(k, v)| says_alternate(k) || says_alternate(v)).map(|(k, v)| format!("{k}: {v}"))
+    };
+    if let Some(s) = said {
+        p.header.insert(BID.into(), BID_ALTERNATE.into());
+        p.header.insert(BID_BASIS.into(), format!("{}: \"{}\"", p.source, s.chars().take(80).collect::<String>()));
+    }
+}
+
+/// The panels a set's notes call an alternate's and no schedule read lists (`PANEL "QA3" GOES
+/// HERE WHERE THE OWNER TAKES BID ALTERNATE B`, Q6703): tag → (sheet, the note). Kept as
+/// alternates, never built as base bid; the base bid's panels are the schedules'.
+pub(crate) fn alternate_panels(pages: &[(&str, &[TextItem])], read: &[PanelSchedule]) -> BTreeMap<String, (String, String)> {
+    let mut out: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (sheet, texts) in pages {
+        for t in texts.iter().take(MAX_MENTION_TEXTS) {
+            if out.len() >= MAX_MENTIONS || !says_alternate(&t.value) {
+                continue;
+            }
+            for tag in panel_mentions(&[std::slice::from_ref(t)]) {
+                if read.iter().any(|p| p.panel.eq_ignore_ascii_case(&tag)) {
+                    continue;
+                }
+                out.entry(tag).or_insert_with(|| ((*sheet).to_string(), t.value.trim().chars().take(120).collect()));
+            }
+        }
+    }
+    out
+}
+
+/// How far under its label a panel's name can be printed, in the label's heights (the next line
+/// of a two-line header cell).
+const NAME_UNDER_REACH: f64 = 4.0;
+
+/// The panel's name printed in the cell under a title label with nothing right of it
+/// (`PANEL NAME:` over `"QM"`, Q6703), as a joined title (`PANEL NAME: QM`), placed at the label.
+/// It is the nearest text under the label, starting within the label's width, quoted or a tag of
+/// letters and digits (a value like `120/208V` or a word of the next row is no name).
+fn name_under_label(flat: &[&TextItem], l: &TextItem) -> Option<TextItem> {
+    let h = l.height;
+    let width = l.value.trim().chars().count() as f64 * HEADER_CHAR_WIDTH * h;
+    let under = flat
+        .iter()
+        .filter(|t| {
+            let dy = l.at.y - t.at.y;
+            dy > 0.4 * h && dy <= NAME_UNDER_REACH * h && t.at.x >= l.at.x - h && t.at.x <= l.at.x + width + h
+        })
+        .min_by(|a, b| (l.at.y - a.at.y).total_cmp(&(l.at.y - b.at.y)).then((a.at.x - l.at.x).abs().total_cmp(&(b.at.x - l.at.x).abs())))?;
+    let v = under.value.trim();
+    if v.ends_with(':') {
+        return None;
+    }
+    let quoted = v.starts_with(QUOTES) && v.ends_with(QUOTES) && v.chars().count() >= 3;
+    let bare = v.trim_matches(QUOTES);
+    let tag_like = bare.chars().any(|c| c.is_ascii_alphabetic()) && bare.chars().any(|c| c.is_ascii_digit());
+    if !(quoted || tag_like) || bare.split_whitespace().count() != 1 {
+        return None;
+    }
+    let joined = TextItem { value: format!("{} {}", l.value.trim(), bare), ..l.clone() };
+    title_panel(&joined.value).is_some().then_some(joined)
 }
 
 /// A text that only labels a schedule's panel, its tag in the next cell: `PANEL:`, `PANEL NAME:`.
@@ -2834,6 +2935,85 @@ mod tests {
         // The feeder's circuits and breakers as read.
         let qm = by("PANEL QA1");
         assert_eq!(qm.circuits.iter().filter(|c| c.breaker == "20").count(), 4, "{qm:#?}");
+    }
+
+    #[test]
+    fn a_name_printed_under_its_label_is_the_panels_and_an_alternate_stays_apart() {
+        // Q6703: a header cell of two lines, `PANEL NAME:` over the quoted name. The main panel
+        // (feeding the others) printed its name there and was named after a panel the set's notes
+        // only give for the bid alternate.
+        let under = |dx: f64, name: &str, rows: [(&str, &str); 2]| {
+            let mut v = nameless(dx, &[], rows);
+            v.push(t(104.0 + dx, 511.0, name, 6.0));
+            v
+        };
+        let mut sheet = under(0.0, "\"QA1\"", [("LIGHTING SALES", "RECEPTACLES SALES"), ("SIGN", "SPARE")]);
+        sheet.extend(under(500.0, "\"QA2\"", [("KITCHEN HOOD", "WALK-IN COOLER"), ("FRYER", "SPACE")]));
+        sheet.extend(under(1000.0, "\"QM\"", [("PANEL \"QA1\"", "PANEL \"QA2\""), ("SPARE", "SPACE")]));
+        let notes = vec![
+            t(50.0, 300.0, "4. PANEL \"QA3\" GOES HERE WHERE THE OWNER TAKES BID ALTERNATE B.", 6.0),
+            t(50.0, 290.0, "5. WITH THAT CHOICE THE LOADS OF PANEL \"QM\" MOVE TO PANEL \"QA3\".", 6.0),
+        ];
+        let set = read_set(&[("X-1", &sheet), ("X-2", &notes)]);
+        let by = |d: &str| set.iter().find(|p| p.circuits.iter().any(|c| c.description.starts_with(d))).unwrap();
+        assert_eq!(set.len(), 3, "{set:#?}");
+        assert_eq!(by("PANEL").panel, "QM", "its printed name, not the alternate's: {set:#?}");
+        assert_eq!(by("LIGHTING SALES").panel, "QA1");
+        assert_eq!(by("KITCHEN HOOD").panel, "QA2");
+        assert!(set.iter().all(|p| made(p).0.is_empty() && !is_alternate(p)), "printed names, nothing inferred: {set:#?}");
+        // The panel the notes give only for the alternate is kept as one, not built as base bid.
+        let alt = alternate_panels(&[("X-1", &sheet), ("X-2", &notes)], &set);
+        assert_eq!(alt.keys().map(String::as_str).collect::<Vec<_>>(), ["QA3"], "{alt:?}");
+        assert_eq!(alt.get("QA3").map(|(sh, _)| sh.as_str()), Some("X-2"));
+        // A value or a row word under the label is no name: it stays unnamed.
+        for not_name in ["208Y/120V", "LIGHTING", "LOCATION:"] {
+            let got = read(&under(0.0, not_name, [("LIGHTING", "RECEPTACLES"), ("SIGN", "SPARE")]), "X-1");
+            assert_eq!(got.iter().map(|p| p.panel.as_str()).collect::<Vec<_>>(), ["UNNAMED-1"], "{not_name}: {got:#?}");
+        }
+        // A taller header cell: the name three and a bit label heights under it.
+        let mut tall = nameless(0.0, &[], [("LIGHTING", "RECEPTACLES"), ("SIGN", "SPARE")]);
+        tall.retain(|x| x.value != "VOLTS:" && x.value != "208Y/120V");
+        tall.push(t(110.0, 500.0, "\"QM\"", 6.6));
+        let got = read(&tall, "X-1");
+        assert_eq!(got.iter().map(|p| p.panel.as_str()).collect::<Vec<_>>(), ["QM"], "{got:#?}");
+        // An unquoted tag of letters and digits under the label is its name too.
+        let got = read(&under(0.0, "QB12", [("LIGHTING", "RECEPTACLES"), ("SIGN", "SPARE")]), "X-1");
+        assert_eq!(got.iter().map(|p| p.panel.as_str()).collect::<Vec<_>>(), ["QB12"], "{got:#?}");
+    }
+
+    #[test]
+    fn a_schedule_its_title_marks_as_a_bid_alternate_is_kept_as_one() {
+        // Q6703: the alternate in the title, in a note on the title's line, or in a header fact.
+        let titled = |title: &str, note: Option<&str>| {
+            let mut v = nameless(0.0, &[], [("LIGHTING", "RECEPTACLES"), ("SIGN", "SPARE")]);
+            v.retain(|x| x.value != "PANEL NAME:");
+            v.push(t(100.0, 535.0, title, 10.0));
+            if let Some(n) = note {
+                v.push(t(300.0, 535.0, n, 6.0));
+            }
+            v
+        };
+        for (title, note, alternate) in [
+            ("PANELBOARD QC1 - ADD ALTERNATE NO. 2", None, true),
+            ("PANEL QC1 SCHEDULE", Some("(DEDUCT ALTERNATE #1)"), true),
+            ("PANEL QC1 SCHEDULE", Some("BID ALT. 3"), true),
+            ("PANEL QC1 SCHEDULE", None, false),
+            // an equal product is no bid alternate
+            ("PANEL QC1 SCHEDULE", Some("OR APPROVED ALTERNATIVE"), false),
+        ] {
+            let got = read(&titled(title, note), "X-1");
+            assert_eq!(got.len(), 1, "{title} {note:?}: {got:#?}");
+            let p = &got[0];
+            assert_eq!((p.panel.as_str(), is_alternate(p)), ("QC1", alternate), "{title} {note:?}: {:?}", p.header);
+            if alternate {
+                assert!(p.header.get(BID_BASIS).is_some_and(|b| b.starts_with("X-1: ") && b.contains("ALT")), "{:?}", p.header);
+            }
+        }
+        // A fact of its header saying so.
+        let mut v = titled("PANEL QC1 SCHEDULE", None);
+        v.extend([t(100.0, 512.0, "BID:", 6.0), t(140.0, 512.0, "ADD ALTERNATE 4", 6.0)]);
+        let got = read(&v, "X-1");
+        assert!(got.first().is_some_and(is_alternate), "{got:#?}");
     }
 
     #[test]

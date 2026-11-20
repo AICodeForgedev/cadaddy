@@ -1918,6 +1918,19 @@ pub(super) fn set_file_path(pdfs: &str, file: &str) -> std::path::PathBuf {
     dir.join(named)
 }
 
+/// A sheet's page read again with its raster images (a table pasted as a picture shows in it),
+/// and where it is in the set (`file p.<n>`): for the picture a question about its tables
+/// carries (Q6703). `None` when the sheet index gives no file and page or the page can't be read.
+pub(crate) fn sheet_page_with_images(job: &GuidedJob, number: &str) -> Option<(cadaddy_doc::Drawing, String)> {
+    let read_pdf = super::file::io().and_then(|h| h.read_pdf)?;
+    let classified: Vec<Value> = job.sheets.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array).cloned().unwrap_or_default();
+    let c = classified.iter().find(|c| c.get("number").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(number)))?;
+    let (file, page) = (c.get("file").and_then(Value::as_str)?, c.get("page").and_then(Value::as_u64)?);
+    let bytes = crate::readfile::read(set_file_path(&job.pdfs_path, file)).ok()?;
+    let (d, _) = read_pdf(&bytes, &json!({"page": page, "text": true, "images": true})).ok()?;
+    Some((d, format!("{file} p.{page}")))
+}
+
 /// [`sheet_page`], `as_drawn`: every stroke kept as the PDF draws it (no lettering read off
 /// strokes, no repeated clusters made blocks).
 pub(super) fn sheet_page_read(

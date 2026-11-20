@@ -287,7 +287,7 @@ pub(super) fn drawn_gear_onto_plans(
         .mep
         .panel_schedules
         .iter()
-        .filter(|p| p.typical_of.is_none())
+        .filter(|p| p.typical_of.is_none() && !super::panelsched::is_alternate(p))
         .map(|p| p.panel.trim().to_string())
         .filter(|t| !t.is_empty() && !sp.mep.equipment.iter().any(|e| e.tag.trim().eq_ignore_ascii_case(t) && !replaceable(e)))
         .collect();
@@ -313,6 +313,7 @@ pub(super) fn drawn_gear_onto_plans(
             number: r.number.clone(),
             texts: cadaddy_mepfix::sheet_facts::texts_with_tags(&sub).into_iter().filter(|t| inside(t.at)).collect(),
             outlines: super::schedequip::plan_outlines(&sub),
+            segments: super::gridtable::segments(&sub),
             upf: su,
         };
         // A sheet left at paper size: its reading scaled to the job's units about its corner.
@@ -458,7 +459,9 @@ pub(super) fn gear_step(
         .mep
         .panel_schedules
         .iter()
-        .filter(|p| p.typical_of.is_none() && !sp.mep.equipment.iter().any(|e| e.tag.eq_ignore_ascii_case(&p.panel)))
+        .filter(|p| {
+            p.typical_of.is_none() && !super::panelsched::is_alternate(p) && !sp.mep.equipment.iter().any(|e| e.tag.eq_ignore_ascii_case(&p.panel))
+        })
         .map(|p| p.panel.clone())
         .filter(|t| gear.get(t).is_none_or(|g| g.size_in == [0.0; 3]))
         .collect();

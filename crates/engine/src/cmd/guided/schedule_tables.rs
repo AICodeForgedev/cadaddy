@@ -1556,7 +1556,8 @@ pub(super) fn raster_sheets(job: &GuidedJob, numbers: &[&str]) -> Vec<(String, f
             .model
             .iter()
             .filter_map(|e| match &e.kind {
-                cadaddy_doc::EntityKind::Image(i) => Some(i.u.len() * i.size.x * i.v.len() * i.size.y),
+                // (a seal, stamp or logo in the title block is never a schedule's picture, Q6703)
+                cadaddy_doc::EntityKind::Image(i) if !in_title_strip(i, &sheet) => Some(i.u.len() * i.size.x * i.v.len() * i.size.y),
                 _ => None,
             })
             .filter(|a| a.is_finite())
@@ -1566,6 +1567,24 @@ pub(super) fn raster_sheets(job: &GuidedJob, numbers: &[&str]) -> Vec<(String, f
         }
     }
     out
+}
+
+/// The share of a sheet along its right edge, and along its bottom, its title block can take: an
+/// image wholly inside it is the title block's (the engineer's seal, a stamp, a logo).
+pub(super) const SEAL_STRIP_RIGHT: f64 = 0.18;
+pub(super) const SEAL_STRIP_BOTTOM: f64 = 0.12;
+
+/// Whether a raster image lies wholly in the sheet's title-block strip (its right or bottom
+/// edge, [`SEAL_STRIP_RIGHT`], [`SEAL_STRIP_BOTTOM`]): a seal or a logo, not a table.
+pub(super) fn in_title_strip(i: &cadaddy_doc::Image, sheet: &cadaddy_geom::Bounds2) -> bool {
+    let o = i.insert.xy();
+    let (u, v) = (i.u.xy() * i.size.x, i.v.xy() * i.size.y);
+    let corners = [o, o + u, o + v, o + u + v];
+    let (w, h) = (sheet.max.x - sheet.min.x, sheet.max.y - sheet.min.y);
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) || corners.iter().any(|c| !c.is_finite()) {
+        return false;
+    }
+    corners.iter().all(|c| c.x >= sheet.max.x - SEAL_STRIP_RIGHT * w) || corners.iter().all(|c| c.y <= sheet.min.y + SEAL_STRIP_BOTTOM * h)
 }
 
 /// The job's panel schedules read off its sheets ([`panel_pages`]), and the sheets looked at.

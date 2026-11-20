@@ -3492,6 +3492,24 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         super::strokesheets::answered_tables(job).0,
     );
     result["panel_schedule_sheets"] = json!(sched_pages.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
+    // Q6703: the schedules and panels the set marks as a bid alternate's: kept apart, never built
+    // as base bid.
+    {
+        let texts: Vec<(&str, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
+            sched_pages.iter().map(|(n, d)| (n.as_str(), super::panelsched::sheet_texts(d))).collect();
+        let set: Vec<(&str, &[cadaddy_mepfix::sheet_facts::TextItem])> = texts.iter().map(|(n, t)| (*n, t.as_slice())).collect();
+        let noted = super::panelsched::alternate_panels(&set, &schedules);
+        let scheduled: Vec<String> = schedules
+            .iter()
+            .filter(|p| super::panelsched::is_alternate(p))
+            .map(|p| format!("{} ({})", p.panel, p.header.get(super::panelsched::BID_BASIS).cloned().unwrap_or_default()))
+            .collect();
+        if !noted.is_empty() || !scheduled.is_empty() {
+            let all: Vec<String> = scheduled.iter().cloned().chain(noted.iter().map(|(t, (sh, note))| format!("{t} ({sh}: \"{note}\")"))).collect();
+            progress_line(&format!("  panels kept as bid alternates (not built as base bid): {}", all.join("; ")));
+            result["alternate_panels"] = json!({"scheduled": scheduled, "noted": noted.iter().map(|(t, (sh, note))| json!({"panel": t, "sheet": sh, "note": note})).collect::<Vec<_>>()});
+        }
+    }
     if schedules.is_empty() {
         no_panel_schedules(job, &sched_pages, &mut result);
     }
