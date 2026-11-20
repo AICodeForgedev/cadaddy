@@ -359,7 +359,7 @@ pub fn paint(app: &mut CadApp, ui: &egui::Ui, painter: &egui::Painter, xf: &Xf, 
             + g.tier_bytes.iter().sum::<usize>()
             + g.stream_bytes
             + (tw * th * (u64::from(g.samples) * 8 + 8)) as usize
-            + (u64::from(SHADOW_PX) * u64::from(SHADOW_PX) * 4) as usize;
+            + (u64::from(SHADOW_PX) * u64::from(SHADOW_PX) * 4 * CASCADES as u64) as usize;
         (st.stats.vertex_bytes, st.stats.index_bytes) = g.buffer_bytes();
         // A view that stays slow while it moves draws less lighting from then on (never a level
         // someone asked for, never during a benchmark).
@@ -1000,12 +1000,48 @@ const U16_VERTICES: u32 = 0xFFFF;
 /// An instance's placement: three rows of four f32.
 const INSTANCE_SIZE: u64 = 48;
 /// The frame's uniform block (see `shader.wgsl`).
-const UNIFORM_SIZE: u64 = 1488;
+const UNIFORM_SIZE: u64 = 1680;
 /// Texture array layer size and most layers.
 const TEX_PX: u32 = 256;
 const MAX_LAYERS: usize = 64;
-/// Shadow map size.
+/// Shadow map size (each cascade's).
 const SHADOW_PX: u32 = 2048;
+/// The sun's shadow maps: one per slice of the view's depth ([`cadaddy_render::cascade`]).
+const CASCADES: usize = cadaddy_render::cascade::CASCADES;
+/// The bytes between cascades' matrices in their buffer (the uniform offset alignment).
+const CASCADE_STRIDE: u64 = 256;
+const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+/// Cascade `c`'s matrix: positions relative to `o` to its map's clip space (x, y across its
+/// square, depth 0 at the scene's nearest to the sun … 1 farthest).
+fn cascade_rows(c: &cadaddy_render::cascade::Cascade, o: Vec3) -> [[f64; 4]; 4] {
+    let (side, range) = (c.side.max(1e-300), (c.zhi - c.zlo).max(1e-300));
+    [
+        [2.0 * c.u.x / side, 2.0 * c.u.y / side, 2.0 * c.u.z / side, 2.0 * (o.dot(c.u) - c.lo.0) / side - 1.0],
+        [2.0 * c.v.x / side, 2.0 * c.v.y / side, 2.0 * c.v.z / side, 2.0 * (o.dot(c.v) - c.lo.1) / side - 1.0],
+        [-c.d.x / range, -c.d.y / range, -c.d.z / range, (c.zhi - o.dot(c.d)) / range],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// The cascades' matrices as their buffer holds them (column by column, [`CASCADE_STRIDE`]
+/// apart).
+fn cascade_bytes(c: Option<&cadaddy_render::cascade::Cascades>, o: Vec3) -> Vec<u8> {
+    let mut out = vec![0u8; (CASCADE_STRIDE * CASCADES as u64) as usize];
+    for i in 0..CASCADES {
+        let rows = c.and_then(|c| c.list.get(i)).map_or(IDENTITY, |c| cascade_rows(c, o));
+        let at = i * CASCADE_STRIDE as usize;
+        for col in 0..4 {
+            for (r, row) in rows.iter().enumerate() {
+                let k = at + (col * 4 + r) * 4;
+                if let Some(dst) = out.get_mut(k..k + 4) {
+                    dst.copy_from_slice(&(row.get(col).copied().unwrap_or(0.0) as f32).to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
 
 struct Target {
     size: (u32, u32),
@@ -1060,14 +1096,22 @@ struct Gpu {
     /// The ambient occlusion's depth pre-pass.
     depth_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    /// The shadow pass's own group (the uniform only: it writes the shadow map the others read).
-    shadow_group: wgpu::BindGroup,
+    /// The shadow passes' own groups, one per cascade (the uniform and that cascade's matrix:
+    /// they write the shadow maps the others read); the first serves the depth pre-pass too.
+    shadow_groups: Vec<wgpu::BindGroup>,
+    /// The cascades' matrices, [`CASCADE_STRIDE`] apart.
+    cascade_buf: Tracked,
+    /// This frame's cascades (kept from frame to frame while they hold their slices, so the
+    /// maps can be kept too).
+    cascades: Option<cadaddy_render::cascade::Cascades>,
     uniform: Tracked,
     sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
     /// The lightmap's: linear, clamped (cells have borders).
     lm_sampler: wgpu::Sampler,
+    /// The shadow maps (an array, a layer per cascade) and each layer's view to draw into.
     shadow_view: TrackedView,
+    shadow_layers: Vec<wgpu::TextureView>,
     /// Made for the current target and model.
     bind_group: Option<wgpu::BindGroup>,
     tris: Option<Buffer>,
@@ -1215,7 +1259,7 @@ impl Gpu {
                     3,
                     wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                 ),
@@ -1336,21 +1380,41 @@ impl Gpu {
         });
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shaded_shadow"),
-            entries: &[entry(
-                0,
-                wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-            )],
+            entries: &[
+                entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                entry(11, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+            ],
         });
         let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shaded_shadow"),
             bind_group_layouts: &[Some(&shadow_layout)],
             immediate_size: 0,
         });
-        let shadow_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shaded_shadow"),
-            layout: &shadow_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
-        });
+        let cascade_buf = Tracked::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shaded_cascades"),
+            size: CASCADE_STRIDE * CASCADES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let shadow_groups: Vec<wgpu::BindGroup> = (0..CASCADES as u64)
+            .map(|i| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shaded_shadow"),
+                    layout: &shadow_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &cascade_buf,
+                                offset: i * CASCADE_STRIDE,
+                                size: wgpu::BufferSize::new(64),
+                            }),
+                        },
+                    ],
+                })
+            })
+            .collect();
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shaded_shadow"),
             layout: Some(&shadow_pl),
@@ -1402,7 +1466,7 @@ impl Gpu {
         });
         let shadow_tex = Tracked::new(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shaded_shadow_map"),
-            size: wgpu::Extent3d { width: SHADOW_PX, height: SHADOW_PX, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: SHADOW_PX, height: SHADOW_PX, depth_or_array_layers: CASCADES as u32 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1410,6 +1474,17 @@ impl Gpu {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }));
+        let shadow_layers = (0..CASCADES as u32)
+            .map(|i| {
+                shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("shaded_shadow_layer"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: i,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
         let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
         Gpu {
             tri_pipeline: pipeline("shaded_tris", "vs_tri", "fs_tri", &vb, wgpu::PrimitiveTopology::TriangleList, true, None),
@@ -1422,7 +1497,9 @@ impl Gpu {
             shadow_pipeline,
             depth_pipeline,
             layout,
-            shadow_group,
+            shadow_groups,
+            cascade_buf,
+            cascades: None,
             uniform,
             sampler,
             shadow_sampler,
@@ -1432,7 +1509,11 @@ impl Gpu {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            shadow_view: shadow_tex.into_view(&wgpu::TextureViewDescriptor::default()),
+            shadow_view: shadow_tex.into_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            }),
+            shadow_layers,
             bind_group: None,
             tris: None,
             clear_tris: None,
@@ -1488,8 +1569,9 @@ impl Gpu {
     /// aren't drawn), then each prototype at each level of detail, with the ranges each takes.
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, model: &Arc<Model3>, style: VisualStyle, bg: Rgb) {
         let b = model.bounds;
-        // Another model (or style): the shadow map's picture is of the old one.
+        // Another model (or style): the shadow maps' pictures are of the old one.
         self.shadow_shows = None;
+        self.cascades = None;
         self.origin = if b.is_empty() { Vec3::ZERO } else { b.center() };
         self.radius = if b.is_empty() { 1.0 } else { (b.diag() * 0.5).max(1e-9) };
         let physical = style == VisualStyle::Realistic && model.base.lighting.is_some();
@@ -1877,31 +1959,33 @@ impl Gpu {
                 put(x);
             }
         }
-        // The sun's view: an orthographic box round the scene (relative coordinates), depth
-        // growing away from the sun.
-        let d = sd.normalized();
-        let helper = if d.z.abs() < 0.9 { Vec3::Z } else { Vec3::new(1.0, 0.0, 0.0) };
-        let su = helper.cross(d).normalized();
-        let sv = d.cross(su).normalized();
-        let rr = self.radius * 1.02;
-        let srows = [
-            [su.x / rr, su.y / rr, su.z / rr, 0.0],
-            [sv.x / rr, sv.y / rr, sv.z / rr, 0.0],
-            [-d.x / (2.0 * rr), -d.y / (2.0 * rr), -d.z / (2.0 * rr), 0.5],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        mat(&mut put, &srows);
-        let texel_world = 2.0 * rr / f64::from(SHADOW_PX);
-        let bias = (2e-3 + texel_world * 1.5 / (2.0 * rr)) as f32;
-        let shadows = sun.is_some() && q.shadows();
-        for x in [bias, if shadows { 1.0 } else { 0.0 }, (texel_world * 1.5) as f32, 0.0] {
+        // The sun's shadow maps, one per slice of the view's depth (relative coordinates): their
+        // matrices, then each one's depth bias (depth units), normal offset (world units),
+        // texels per world unit and world units per depth unit; where the slices end and the
+        // front they are measured from.
+        let shadows = sun.is_some() && q.shadows() && self.cascades.is_some();
+        let cascades = self.cascades.as_ref().map_or(&[][..], |c| &c.list[..]);
+        for i in 0..CASCADES {
+            mat(&mut put, &cascades.get(i).map_or(IDENTITY, |c| cascade_rows(c, o)));
+        }
+        for i in 0..CASCADES {
+            let c = cascades.get(i);
+            let texel = c.map_or(1.0, |c| c.texel(SHADOW_PX));
+            let range = c.map_or(1.0, |c| (c.zhi - c.zlo).max(1e-9));
+            for x in [(texel + range * 1e-5) / range, texel * 1.5, 1.0 / texel, range] {
+                put(x as f32);
+            }
+        }
+        let front = self.cascades.as_ref().map_or(0.0, |c| c.front - o.dot(c.dir));
+        for x in [cascades.first().map_or(0.0, |c| c.far), cascades.get(1).map_or(0.0, |c| c.far), cascades.get(2).map_or(0.0, |c| c.far), front] {
+            put(x as f32);
+        }
+        for x in [0.0, if shadows { 1.0 } else { 0.0 }, 0.0, 0.0] {
             put(x);
         }
         // Soft shadows, ambient occlusion and the tone curve (cadaddy_render::ao).
         let tan_half = lit.filter(|_| q.soft()).map_or(0.0, |l| shade::sun_tan_half(l.sun_size));
-        let texels = f64::from(SHADOW_PX) / (2.0 * rr);
-        let search = (tan_half * 2.0 * self.radius * texels).clamp(1.0, cadaddy_render::ao::SOFT_MAX_TEXELS);
-        for x in [tan_half as f32, texels as f32, (2.0 * rr) as f32, search as f32] {
+        for x in [tan_half as f32, 0.0, 0.0, (2.0 * self.radius) as f32] {
             put(x);
         }
         let px = v.height / f64::from(v.height_px.max(1));
@@ -2053,10 +2137,17 @@ impl Gpu {
             })));
             self.instance_cap = cap;
         }
+        // The sun's cascades for this view (the last frame's squares kept where they still hold).
+        self.cascades = match (self.lighting.as_ref().and_then(|l| l.sun), self.model.as_ref().map(|m| m.bounds)) {
+            (Some((d, _)), Some(b)) if !b.is_empty() => cadaddy_render::cascade::fit(v, d, b.lo, b.hi, SHADOW_PX, self.cascades.as_ref()),
+            _ => None,
+        };
         let (Some(t), Some(group), Some(ib)) = (&self.target, &self.bind_group, &self.instances) else { return vis };
         queue.write_buffer(ib, 0, &inst);
         let (u, sun) = self.uniforms(v, style, bg);
         queue.write_buffer(&self.uniform, 0, &u);
+        let cascade_bytes = cascade_bytes(self.cascades.as_ref(), self.origin);
+        queue.write_buffer(&self.cascade_buf, 0, &cascade_bytes);
         let lin = |c: u8| f64::from(c) / 255.0;
         let physical = self.lighting.is_some();
         // The draws of one buffer (0 opaque, 1 see-through, 2 lines): the visible chunks with
@@ -2105,7 +2196,8 @@ impl Gpu {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_bind_group(0, &self.shadow_group, &[]);
+            let Some(depth_group) = self.shadow_groups.first() else { return vis };
+            pass.set_bind_group(0, depth_group, &[]);
             pass.set_pipeline(&self.depth_pipeline);
             for slot in 0..4 {
                 if let Some(m) = self.buffer_of(slot, 0) {
@@ -2116,14 +2208,15 @@ impl Gpu {
                 draw_spans(&mut pass, m, ib, false, &stream_draws(0));
             }
         }
-        // The sun's shadow map first (from what the view shows): kept when the sun's view and
-        // everything this frame would draw into it are what it was drawn from. The map is fitted
-        // to the scene, not the view, so an orbit that shows the same things keeps it.
+        // The sun's shadow maps first (from what the view shows), a pass per cascade (counted as
+        // one: the shadow map): kept when the cascades' squares and everything this frame would
+        // draw into them are what they were drawn from. The squares are snapped and kept while
+        // they hold their slices, so a view that moves a little keeps them.
         let shadow_of = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
-            self.lighting.as_ref().and_then(|l| l.sun).map(|(d, _)| bits(d)).hash(&mut h);
+            cascade_bytes.hash(&mut h);
             (bits(self.origin), self.radius.to_bits(), self.stream_gen, self.tier_bytes, self.bytes).hash(&mut h);
             for slot in 0..4 {
                 for (r, i) in draws(0, slot) {
@@ -2140,27 +2233,29 @@ impl Gpu {
         let shadow_kept = physical && sun && self.shadow_shows == Some(shadow_of);
         if physical && sun && !shadow_kept {
             passes += 1;
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shaded_shadow"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: writes(false),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &self.shadow_group, &[]);
-            pass.set_pipeline(&self.shadow_pipeline);
-            for slot in 0..4 {
-                if let Some(m) = self.buffer_of(slot, 0) {
-                    draw_spans(&mut pass, m, ib, false, &draws(0, slot));
+            for (layer, group) in self.shadow_layers.iter().zip(&self.shadow_groups) {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shaded_shadow"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: layer,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: writes(false),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, group, &[]);
+                pass.set_pipeline(&self.shadow_pipeline);
+                for slot in 0..4 {
+                    if let Some(m) = self.buffer_of(slot, 0) {
+                        draw_spans(&mut pass, m, ib, false, &draws(0, slot));
+                    }
                 }
-            }
-            if let Some(m) = &self.stream_bufs[0] {
-                draw_spans(&mut pass, m, ib, false, &stream_draws(0));
+                if let Some(m) = &self.stream_bufs[0] {
+                    draw_spans(&mut pass, m, ib, false, &stream_draws(0));
+                }
             }
         }
         {
@@ -2992,6 +3087,105 @@ mod tests {
             // And the environment shows: the fogged top isn't the clear one.
             let (clear, fogged) = (mean(&gpu, (21, 30)), mean(&gpu, (103, 30)));
             assert!((0..3).any(|c| (clear[c] - fogged[c]).abs() > 10.0), "{clear:?} {fogged:?}");
+        }
+    }
+
+    /// The sun's cascaded shadows and an area light draw alike on the GPU and the CPU: per
+    /// channel, the image means differ by at most 4/255, over the whole frame and over the shadow
+    /// or the light's pool. The scenes: a 200 m ground with a 0.3 m post 3 m tall, the sun 40° up
+    /// in the west, seen 45° down from the south with the post 5 m behind the view's front (as
+    /// `cadaddy_render::shade`'s cascade test); and at night, a 1 m square panel 2.5 m over the
+    /// ground facing down beside a 1 m box.
+    #[test]
+    fn the_gpu_and_the_cpu_draw_cascaded_shadows_and_area_lights_alike() {
+        use super::*;
+        use cadaddy_doc::{Common, EntityKind};
+        let (w, h) = (640u32, 360u32);
+        let t = 45f64.to_radians();
+        let dir = Vec3::new(0.0, -t.cos(), t.sin());
+        let up = Vec3::new(0.0, t.sin(), t.cos());
+        let cy = 3.0 + (3.0 - 5.0 * t.sin()) / t.cos();
+        let view = ShadeView { dir, right: Vec3::new(1.0, 0.0, 0.0), up, center: cadaddy_geom::Vec2::new(2.0, cy), height: 6.0, width_px: w, height_px: h };
+        let rs = egui_kittest::wgpu::create_render_state(egui_kittest::wgpu::default_wgpu_setup(), Default::default());
+        let (device, queue) = (&rs.device, &rs.queue);
+        let bg = Rgb(255, 255, 255);
+        let grey = |d: &mut cadaddy_doc::Drawing, lo: Vec3, hi: Vec3| {
+            let c = Common { color: cadaddy_doc::color::Color::True(Rgb(170, 170, 170)), ..Common::default() };
+            d.add(&cadaddy_doc::Space::Model, c, EntityKind::Mesh(box_mesh(lo, hi))).unwrap();
+        };
+        // The frame on each path, and the means of a block of it.
+        let draw = |d: &cadaddy_doc::Drawing, edit: &dyn Fn(&mut cadaddy_render::light::Lighting)| {
+            let (p, t) = (AtomicUsize::new(0), AtomicUsize::new(1));
+            let model = Arc::new(model3::build_clipped(d, &cadaddy_doc::Space::Model, 0.01, bg, &p, &t, &[]));
+            let mut lit = model.base.lighting.clone().unwrap();
+            edit(&mut lit);
+            let cpu = shade::rasterize_lit(&model.flatten(), &view, VisualStyle::Realistic, bg, Some(&lit));
+            let mut g = Gpu::new(device, 1, true);
+            g.upload(device, queue, &model, VisualStyle::Realistic, bg);
+            g.load_tiers(device, queue, &model, Tier::Detail);
+            g.set_lighting(device, queue, Some(&lit));
+            g.render(device, queue, &view, VisualStyle::Realistic, bg, Tier::Detail, None, &Stream::default());
+            (cpu.rgba, read_frame(&g, device, queue, w, h))
+        };
+        let mean = |img: &[u8], (x0, y0, x1, y1): (u32, u32, u32, u32)| {
+            let n = f64::from((x1 - x0) * (y1 - y0));
+            [0, 1, 2].map(|c| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y * w + x) as usize * 4 + c)).map(|i| f64::from(img[i])).sum::<f64>() / n)
+        };
+        let whole = (0, 0, w, h);
+        let px = view.height / f64::from(h);
+        let at = |x: f64, y: f64| {
+            // The pixel showing ground point (x, y).
+            let p = Vec3::new(x, y, 0.0);
+            (((p.dot(view.right) - view.center.x) / px + f64::from(w) / 2.0) as u32, (f64::from(h) / 2.0 - (p.dot(view.up) - view.center.y) / px) as u32)
+        };
+        // The sun's shadow of the post.
+        let mut d = cadaddy_doc::Drawing::new_metric();
+        d.header.set_i64("INSUNITS", 6);
+        grey(&mut d, Vec3::new(-100.0, -100.0, -0.1), Vec3::new(100.0, 100.0, 0.0));
+        grey(&mut d, Vec3::new(-0.15, -0.15, 0.0), Vec3::new(0.15, 0.15, 3.0));
+        let e = 40f64.to_radians();
+        let (cpu, gpu) = draw(&d, &|l| {
+            let rgb = l.sun.map_or([3.0; 3], |s| s.1);
+            l.sun = Some((Vec3::new(-e.cos(), 0.0, e.sin()), rgb));
+            l.sun_size = 0.0;
+        });
+        let (a, b) = (at(0.5, 0.4), at(3.5, -0.4));
+        let shadow = (a.0, a.1, b.0, b.1);
+        // Lighting: Lighting::of's own sun (an afternoon), the shadow's block in shade.
+        for (what, block) in [("frame", whole), ("shadow", shadow)] {
+            let (c, g) = (mean(&cpu, block), mean(&gpu, block));
+            eprintln!("cascades {what}: cpu {c:?} gpu {g:?}");
+            assert!((0..3).all(|k| (c[k] - g[k]).abs() <= 4.0), "{what}: cpu {c:?} gpu {g:?}");
+        }
+        assert!(mean(&gpu, shadow)[1] + 5.0 < mean(&gpu, whole)[1], "the post casts a shadow on the GPU");
+        // An area light at night.
+        let mut d = cadaddy_doc::Drawing::new_metric();
+        d.header.set_i64("INSUNITS", 6);
+        d.sun.on = false;
+        grey(&mut d, Vec3::new(-100.0, -100.0, -0.1), Vec3::new(100.0, 100.0, 0.0));
+        grey(&mut d, Vec3::new(3.0, -0.5, 0.0), Vec3::new(4.0, 0.5, 1.0));
+        let panel = cadaddy_doc::lighting::Light {
+            kind: cadaddy_doc::lighting::LightKind::Area,
+            position: Vec3::new(2.0, 0.0, 2.5),
+            target: Vec3::new(2.0, 0.0, 0.0),
+            intensity: 2000.0,
+            width: 1.0,
+            length: 1.0,
+            ..Default::default()
+        };
+        d.add(&cadaddy_doc::Space::Model, Common::default(), EntityKind::Light(panel)).unwrap();
+        let (cpu, gpu) = draw(&d, &|_| {});
+        let (a, b) = (at(0.5, 1.0), at(3.0, -1.0));
+        let pool = (a.0, a.1, b.0, b.1);
+        for (what, block) in [("frame", whole), ("pool", pool)] {
+            let (c, g) = (mean(&cpu, block), mean(&gpu, block));
+            eprintln!("area light {what}: cpu {c:?} gpu {g:?}");
+            assert!((0..3).all(|k| (c[k] - g[k]).abs() <= 4.0), "{what}: cpu {c:?} gpu {g:?}");
+        }
+        assert!(mean(&gpu, pool)[1] > mean(&gpu, (0, 0, 40, 40))[1] + 20.0, "the panel lights the ground under it");
+        if let Ok(dir) = std::env::var("CDY_RENDER_DUMP") {
+            image::save_buffer(format!("{dir}/area-gpu.png"), &gpu, w, h, image::ColorType::Rgba8).unwrap();
+            image::save_buffer(format!("{dir}/area-cpu.png"), &cpu, w, h, image::ColorType::Rgba8).unwrap();
         }
     }
 

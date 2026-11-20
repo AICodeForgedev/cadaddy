@@ -1,6 +1,7 @@
 // CADaddy shaded model view: lit triangles and lines, orthographic, positions relative to an
 // origin. The Realistic style lights physically (cadaddy_render::light, the same equations): sky
-// and sun (with a shadow map), up to 16 lights, microfacet materials with base colour textures,
+// and sun (with cascaded shadow maps, cadaddy_render::cascade), up to 16 lights (area lights
+// too), microfacet materials with base colour textures,
 // a tone curve with exposure; screen-space ambient occlusion from a depth pre-pass and
 // percentage-closer soft shadows (cadaddy_render::ao: the same steps and constants); the render
 // environment (RENDERENVIRONMENT): background, fog by distance from the front of the scene in
@@ -38,14 +39,18 @@ struct U {
     zenith: vec4<f32>,
     horizon: vec4<f32>,
     ground: vec4<f32>,
-    // World (relative) → shadow map clip space
-    shadow_vp: mat4x4<f32>,
-    // x: shadow depth bias (depth units); y: 1 when there is a shadow map; z: normal offset
-    // (world units)
+    // World (relative) → each cascade's shadow map clip space
+    shadow_vp: array<mat4x4<f32>, 3>,
+    // Each cascade's x: depth bias (depth units); y: normal offset (world units); z: texels per
+    // world unit; w: world units per depth unit
+    cascade: array<vec4<f32>, 3>,
+    // xyz: where each cascade's slice ends (depth back from the view's front); w: the front
+    // (relative depth along the eye)
+    splits: vec4<f32>,
+    // y: 1 when there are shadow maps
     shadow: vec4<f32>,
-    // Soft shadows. x: tangent of the sun's apparent radius (0: sharp); y: shadow-map texels
-    // per world unit; z: world units per shadow depth unit; w: the blocker search's radius
-    // (texels)
+    // Soft shadows. x: tangent of the sun's apparent radius (0: sharp); w: the scene's depth
+    // (world units: how far the blocker search reaches)
     soft: vec4<f32>,
     // Ambient occlusion. xyz: the view's right; w: strength (0 off)
     ao_right: vec4<f32>,
@@ -70,7 +75,7 @@ struct U {
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d_array<f32>;
 @group(0) @binding(2) var tex_sampler: sampler;
-@group(0) @binding(3) var shadow_map: texture_depth_2d;
+@group(0) @binding(3) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
 // Baked indirect light (LIGHTBAKE), RGBM: colour × alpha × 8.
 @group(0) @binding(5) var lm_tex: texture_2d<f32>;
@@ -267,10 +272,16 @@ fn vs_line(v: VL, i: II) -> VO {
     return o;
 }
 
-// The sun's view, for the shadow map.
+// The shadow passes' own: the cascade being drawn.
+struct Cast {
+    vp: mat4x4<f32>,
+};
+@group(0) @binding(11) var<uniform> slice: Cast;
+
+// The sun's view of one cascade, for its shadow map.
 @vertex
 fn vs_shadow(v: VP, i: II) -> @builtin(position) vec4<f32> {
-    return u.shadow_vp * vec4<f32>(place(i, v.p), 1.0);
+    return slice.vp * vec4<f32>(place(i, v.p), 1.0);
 }
 
 // The view's opaque surfaces, for the ambient occlusion's depth pre-pass.
@@ -408,31 +419,64 @@ fn occlusion(pos: vec2<f32>, n: vec3<f32>) -> f32 {
     return clamp(1.0 - u.ao_right.w * 2.0 * occ / f32(TAPS), 0.0, 1.0);
 }
 
-// How lit by the sun the point is (0 shadowed … 1 lit): sharp shadows filter 3 × 3 samples;
-// soft ones find the casters near the point, whose distance sets the penumbra's width, then
-// filter over it (percentage-closer soft shadows).
+// The map at clip position `c`: texture coordinates (0 … 1 inside it).
+fn shadow_uv(c: vec4<f32>) -> vec2<f32> {
+    return vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+}
+
+fn inside(uv: vec2<f32>) -> bool {
+    return uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0;
+}
+
+// How lit by the sun the point is (0 shadowed … 1 lit), by the cascade that holds it
+// (cadaddy_render::cascade::Cascades::pick: the first whose slice reaches back to it): sharp
+// shadows filter 3 × 3 samples; soft ones find the casters near the point, whose distance sets
+// the penumbra's width, then filter over it (percentage-closer soft shadows).
 fn sun_visibility(wp: vec3<f32>, n: vec3<f32>) -> f32 {
     if (u.shadow.y < 0.5) {
         return 1.0;
     }
-    let c = u.shadow_vp * vec4<f32>(wp + n * u.shadow.z, 1.0);
-    let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
-    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+    let depth = u.splits.w - dot(wp, normalize(u.eye.xyz));
+    var layer = -1;
+    var held = -1;
+    for (var i = 0; i < 3; i = i + 1) {
+        if (!inside(shadow_uv(u.shadow_vp[i] * vec4<f32>(wp, 1.0)))) {
+            continue;
+        }
+        if (depth <= u.splits[i] || i == 2) {
+            layer = i;
+            break;
+        }
+        if (held < 0) {
+            held = i;
+        }
+    }
+    if (layer < 0) {
+        layer = held;
+    }
+    if (layer < 0) {
+        return 1.0;
+    }
+    let cs = u.cascade[layer];
+    let c = u.shadow_vp[layer] * vec4<f32>(wp + n * cs.y, 1.0);
+    let uv = shadow_uv(c);
+    if (!inside(uv)) {
         return 1.0;
     }
     let size = vec2<f32>(textureDimensions(shadow_map));
     let texel = 1.0 / size.x;
+    let zr = c.z - cs.x;
     if (u.soft.x > 0.0) {
-        let zr = c.z - u.shadow.x;
         let at = uv * size;
+        let search = clamp(u.soft.x * u.soft.w * cs.z, 1.0, SOFT_MAX);
         var blockers = 0.0;
         var count = 0.0;
         for (var k = 0; k < TAPS; k = k + 1) {
-            let t = vec2<i32>(floor(at + disc(k, TAPS) * u.soft.w));
+            let t = vec2<i32>(floor(at + disc(k, TAPS) * search));
             if (any(t < vec2<i32>(0)) || any(t >= vec2<i32>(size))) {
                 continue;
             }
-            let d = textureLoad(shadow_map, t, 0);
+            let d = textureLoad(shadow_map, t, layer, 0);
             if (d < zr) {
                 blockers = blockers + d;
                 count = count + 1.0;
@@ -441,18 +485,18 @@ fn sun_visibility(wp: vec3<f32>, n: vec3<f32>) -> f32 {
         if (count < 0.5) {
             return 1.0;
         }
-        let gap = (zr - blockers / count) * u.soft.z;
-        let radius = clamp(gap * u.soft.x * u.soft.y, 1.0, SOFT_MAX);
+        let gap = (zr - blockers / count) * cs.w;
+        let radius = clamp(gap * u.soft.x * cs.z, 1.0, SOFT_MAX);
         var lit = 0.0;
         for (var k = 0; k < TAPS; k = k + 1) {
-            lit = lit + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + disc(k, TAPS) * radius * texel, zr);
+            lit = lit + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + disc(k, TAPS) * radius * texel, layer, zr);
         }
         return lit / f32(TAPS);
     }
     var sum = 0.0;
     for (var y = -1; y <= 1; y = y + 1) {
         for (var x = -1; x <= 1; x = x + 1) {
-            sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel, c.z - u.shadow.x);
+            sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel, layer, zr);
         }
     }
     return sum / 9.0;

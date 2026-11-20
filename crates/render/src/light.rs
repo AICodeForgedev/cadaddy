@@ -665,6 +665,83 @@ mod tests {
         assert!(tonemap([0.2; 3], 2.0)[0] > tonemap([0.2; 3], 1.0)[0]);
     }
 
+    /// What an area light (`width` × `length` m, 2.5 m over a white matte floor, facing down)
+    /// gives floor point `p` seen from straight above: the light leaving the floor (linear), the
+    /// sun off and the sky black.
+    fn under_panel(width: f64, length: f64, p: Vec3) -> f32 {
+        let mut d = Drawing::new_metric();
+        d.header.set_i64("INSUNITS", 6);
+        d.sun.on = false;
+        let panel = Light {
+            kind: LightKind::Area,
+            position: Vec3::new(0.0, 0.0, 2.5),
+            target: Vec3::ZERO,
+            intensity: 1000.0,
+            width,
+            length,
+            ..Light::default()
+        };
+        d.add(&Space::Model, Common::default(), EntityKind::Light(panel)).unwrap();
+        let mut lit = Lighting::of(&d, &Space::Model);
+        assert_eq!(lit.lights.len(), 1);
+        lit.sky = Sky { zenith: [0.0; 3], horizon: [0.0; 3], ground: [0.0; 3] };
+        let white = Surface { base: [1.0; 3], roughness: 1.0, metallic: 0.0 };
+        shade(&lit, p, Vec3::Z, Vec3::Z, &white, 1.0)[1]
+    }
+
+    /// An area light: much brighter straight under it than off to the side; twice the face at
+    /// the same intensity per area about twice the light; nothing behind it (it glows on one
+    /// side); its light on a matte floor is Lambert's exact sum (a small panel: intensity × area
+    /// × cos² ÷ d², as a point light of that many candela).
+    #[test]
+    fn an_area_light_lights_by_its_size_and_on_one_side() {
+        let centre = under_panel(1.0, 1.0, Vec3::ZERO);
+        let side = under_panel(1.0, 1.0, Vec3::new(3.0, 0.0, 0.0));
+        assert!(centre > 0.0 && centre >= 3.0 * side, "under {centre}, 3 m aside {side}");
+        // Doubling the face (1 × 1 m to 1 × 2 m), same intensity per area.
+        let double = under_panel(1.0, 2.0, Vec3::ZERO);
+        let ratio = double / centre;
+        assert!((1.7..=2.3).contains(&ratio), "{ratio}");
+        // Behind the face (above it), and on its own plane: nothing.
+        assert_eq!(under_panel(1.0, 1.0, Vec3::new(0.0, 0.0, 3.0)), 0.0);
+        assert_eq!(under_panel(1.0, 1.0, Vec3::new(2.0, 0.0, 2.5)), 0.0);
+        // A small panel far off is a point light of intensity × area candela pointing down.
+        let tiny = under_panel(0.01, 0.01, Vec3::ZERO);
+        let matte = Surface { base: [1.0; 3], roughness: 1.0, metallic: 0.0 };
+        let point = 1000.0 * 1e-4 * CANDELA / (2.5f32 * 2.5) * brdf_cos(Vec3::Z, Vec3::Z, Vec3::Z, &matte)[1];
+        assert!((tiny / point - 1.0).abs() < 0.01, "{tiny} vs {point}");
+        // A point under the panel's edge sees half the face of one twice as long centred there.
+        let edge = under_panel(2.0, 2.0, Vec3::new(1.0, 0.0, 0.0));
+        let whole = under_panel(4.0, 2.0, Vec3::ZERO);
+        assert!((edge / whole - 0.5).abs() < 0.015, "{edge} {whole}");
+        // A wall beside it (facing the light) is lit only by the part above its horizon; a wall
+        // facing away gets none.
+        let mut d = Drawing::new_metric();
+        d.sun.on = false;
+        let panel = Light { kind: LightKind::Area, position: Vec3::new(0.0, 0.0, 2.5), target: Vec3::ZERO, ..Light::default() };
+        d.add(&Space::Model, Common::default(), EntityKind::Light(panel)).unwrap();
+        let lit = Lighting::of(&d, &Space::Model);
+        let l = lit.lights[0];
+        let at = Vec3::new(1.0, 0.0, 1.0);
+        let towards = area_light(&l, at, Vec3::new(-1.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)).unwrap();
+        assert!(towards.1 > 0.0 && towards.0.dot(Vec3::new(-1.0, 0.0, 0.0)) > 0.0, "{towards:?}");
+        assert!(area_light(&l, at, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)).is_none());
+        // A path-traced sample of its face, averaged, comes to the same light.
+        let (n, mut sum) = (64usize, 0.0f64);
+        let white = Surface { base: [1.0; 3], roughness: 1.0, metallic: 0.0 };
+        for i in 0..n {
+            for j in 0..n {
+                let (a, b) = ((i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64);
+                if let Some((dir, rgb, _)) = area_sample(&l, Vec3::ZERO, a, b) {
+                    sum += f64::from(rgb[1] * brdf_cos(Vec3::Z, Vec3::Z, dir, &white)[1]);
+                }
+            }
+        }
+        let exact = shade(&Lighting { sky: Sky { zenith: [0.0; 3], horizon: [0.0; 3], ground: [0.0; 3] }, ..lit.clone() }, Vec3::ZERO, Vec3::Z, Vec3::Z, &white, 1.0)[1];
+        let sampled = sum / (n * n) as f64;
+        assert!((sampled / f64::from(exact) - 1.0).abs() < 0.03, "{sampled} vs {exact}");
+    }
+
     #[test]
     fn the_drawings_sun_and_lights() {
         let mut d = Drawing::new_metric();
