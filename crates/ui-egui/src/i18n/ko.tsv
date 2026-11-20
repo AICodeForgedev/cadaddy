@@ -3553,3 +3553,5 @@ menu	Modify	수정
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Windows용 AutoCAD에 없는 글꼴: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 portableFonts를 사용한 SAVEAS는 대응 글꼴이 있는 경우 Windows 글꼴을 씁니다.
 	Read Accessory and Casework Schedules	액세서리·붙박이장 일람표 읽기
+	`plane` is xy, yz or zx	`plane`은(는) xy, yz 또는 zx입니다
+	give `axis` or `plane`, not both	`axis` 또는 `plane` 중 하나만 지정하십시오

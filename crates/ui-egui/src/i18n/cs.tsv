@@ -3534,3 +3534,5 @@ menu	Modify	Modifikace
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Písma, která AutoCAD ve Windows nemá: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS s portableFonts zapíše písma Windows u těch, která mají náhradu.
 	Read Accessory and Casework Schedules	Načíst výpisy doplňků a nábytku na míru
+	`plane` is xy, yz or zx	`plane` je xy, yz nebo zx
+	give `axis` or `plane`, not both	zadejte `axis` nebo `plane`, ne obojí

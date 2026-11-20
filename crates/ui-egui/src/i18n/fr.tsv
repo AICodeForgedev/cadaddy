@@ -3342,3 +3342,5 @@
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Polices absentes d'AutoCAD sous Windows : {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS avec portableFonts écrit des polices Windows pour celles qui en ont une.
 	Read Accessory and Casework Schedules	Lire les tableaux des accessoires et des meubles intégrés
+	`plane` is xy, yz or zx	`plane` vaut xy, yz ou zx
+	give `axis` or `plane`, not both	donnez `axis` ou `plane`, pas les deux

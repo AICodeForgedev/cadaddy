@@ -3560,3 +3560,5 @@
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Fuentes que AutoCAD en Windows no tiene: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS con portableFonts escribe fuentes de Windows para las que tienen una.
 	Read Accessory and Casework Schedules	Leer cuadros de accesorios y mobiliario fijo
+	`plane` is xy, yz or zx	`plane` es xy, yz o zx
+	give `axis` or `plane`, not both	indique `axis` o `plane`, no ambos
