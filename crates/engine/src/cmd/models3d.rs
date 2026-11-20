@@ -34,10 +34,10 @@ fn other(m: impl Into<String>) -> EngineError {
     EngineError::Other(m.into())
 }
 
-/// Drawing units per inch (INSUNITS; unitless: inches unless the drawing is metric).
-fn units_per_inch(s: &Session) -> Result<f64> {
-    let d = s.doc()?;
-    Ok(match d.header.i64("INSUNITS", 0) {
+/// Drawing units per inch (INSUNITS; unitless: inches unless the drawing is metric). Models are
+/// drawn in inches; FURNISH sizes the plan's furniture against them with this too.
+pub(crate) fn drawing_units_per_inch(d: &cadaddy_doc::Drawing) -> f64 {
+    match d.header.i64("INSUNITS", 0) {
         1 => 1.0,
         2 => 1.0 / 12.0,
         4 => 25.4,
@@ -46,7 +46,11 @@ fn units_per_inch(s: &Session) -> Result<f64> {
         14 => 2.54 / 10.0,
         _ if d.header.i64("MEASUREMENT", 0) == 1 => 25.4,
         _ => 1.0,
-    })
+    }
+}
+
+fn units_per_inch(s: &Session) -> Result<f64> {
+    Ok(drawing_units_per_inch(s.doc()?))
 }
 
 /// Define the model's block (plan view and body) unless the drawing has one of that name.
