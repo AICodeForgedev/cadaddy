@@ -190,9 +190,7 @@ pub(crate) fn grid_bubbles(d: &Drawing, ents: &[&Arc<Entity>], k: f64, strict: b
         return Vec::new();
     }
     let lines = grid_lines(ents, k);
-    let segs = std::cell::OnceCell::new();
-    // Its line ends at it, or its leader reaches its line (a bubble moved aside on a jog).
-    let pointed = |b: &Bubble| pointing(&lines, b).is_some() || leader_line(b, segs.get_or_init(|| segments(ents)), k).is_some();
+    let pointed = |b: &Bubble| pointing(&lines, b).is_some();
     let family = |l: &str| l.chars().next().is_some_and(|c| c.is_ascii_digit());
     // A grid's row: bubbles of its family on one line across or down, each label once (a
     // corridor's alternating fixture marks, `E G E G`, repeat theirs), three of them in sequence
@@ -444,6 +442,53 @@ fn leader_line(b: &Bubble, segs: &[(Vec2, Vec2)], k: f64) -> Option<(Vec2, Vec2)
     None
 }
 
+/// A led grid line is at least this share of its row's grid lines' length.
+const LED_ROW_SHARE: f64 = 0.2;
+
+/// Whether the line `p`–`q` a bubble's leader reaches is drawn like its row's grids: at least
+/// [`LED_ROW_SHARE`] of the median length of the lines of the nearest grid bubbles in its row (the
+/// same family, beside it across the line's direction), each measured from its own bubble (a line
+/// ending at it, or a whole line or dashes starting by it). False when fewer than two of them show
+/// a line (a grid's bubble stands in a row of grids).
+fn like_its_row(b: &Bubble, (p, q): (Vec2, Vec2), all: &[Bubble], lines: &[(Vec2, Vec2)], segs: &[(Vec2, Vec2)], k: f64) -> bool {
+    let u = (q - p).normalized();
+    if !u.is_finite() {
+        return false;
+    }
+    let family = |l: &str| l.chars().next().is_some_and(|c| c.is_ascii_digit());
+    let mut row: Vec<&Bubble> = all
+        .iter()
+        .filter(|o| {
+            !o.label.eq_ignore_ascii_case(&b.label)
+                && family(&o.label) == family(&b.label)
+                && model_grid_label(&o.label)
+                && ((o.at - b.at).dot(u)).abs() <= 2.0 * b.r
+                && o.at.dist(b.at) > b.r
+        })
+        .collect();
+    row.sort_by(|x, y| x.at.dist(b.at).total_cmp(&y.at.dist(b.at)));
+    let mut lens: Vec<f64> = row
+        .into_iter()
+        .take(4)
+        .filter_map(|o| {
+            if let Some((a, c)) = pointing(lines, o) {
+                return Some(a.dist(c));
+            }
+            // Its line on the same side as the led one, starting within a few radii of it.
+            runs_on(o.at, u, segs, &[], k)
+                .into_iter()
+                .find(|&(s, t)| s <= MAX_LEADER_RADII * o.r && t >= 120.0 * k + s.max(0.0))
+                .map(|(s, t)| t - s.max(0.0))
+        })
+        .collect();
+    if lens.len() < 2 {
+        return false;
+    }
+    lens.sort_by(f64::total_cmp);
+    let mid = lens.get(lens.len() / 2).copied().unwrap_or(0.0);
+    p.dist(q) >= LED_ROW_SHARE * mid
+}
+
 /// A bubble at the other end of a grid line the sheet's grids (`sure`) label: the line pointing
 /// through it runs to a grid bubble of the same label (a grid bubbled at both ends, the row at
 /// this end cut off).
@@ -631,12 +676,16 @@ fn grids_with(d: &Drawing, ents: &[&Arc<Entity>], k: f64, placing: bool, one_flo
         // No line ends at the bubble: the drafter may have moved it aside on a short jogged
         // leader, and its line is the grid line the leader reaches, along its row's direction
         // (fix-grid-bubble-jogged-leader: the line through such a bubble put a grid 24" off).
-        let led = if touching.is_none() {
-            leader_line(bubble, segs.get_or_init(|| segments(ents)), k).filter(|(p, q)| {
-                from_row().is_none_or(|(ra, rb)| {
-                    let (u, v) = (*q - *p, rb - ra);
+        // Only a grid's bubble (a grid label) beside grids of its row, its line along theirs and
+        // drawn like theirs: a tag or keynote on a leader to a short line is no grid. (Not by
+        // the whole row's sequence: a level drawn on several sheets repeats its labels along it.)
+        let led = if touching.is_none() && model_grid_label(&label) {
+            let segs = segs.get_or_init(|| segments(ents));
+            leader_line(bubble, segs, k).filter(|&(p, q)| {
+                from_row().is_some_and(|(ra, rb)| {
+                    let (u, v) = (q - p, rb - ra);
                     u.cross(v).abs() <= 0.02 * u.len() * v.len()
-                })
+                }) && like_its_row(bubble, (p, q), &all, &lines, segs, k)
             })
         } else {
             None
@@ -706,7 +755,11 @@ fn drop_rivals(out: Vec<Grid>, all: &[Bubble], ents: &[&Arc<Entity>], k: f64) ->
         let (lu, lv) = (u.len(), v.len());
         lu > 1e-9 && lv > 1e-9 && g.label.eq_ignore_ascii_case(&h.label) && u.cross(v).abs() <= 0.02 * lu * lv && {
             let off = (h.a - g.a).cross(u).abs() / lu;
-            off > k && off <= RIVAL_WITHIN_IN * k
+            // Side by side along a stretch of both: the same grid on two views of the sheet,
+            // each drawn over its own view only, is no rival.
+            let w = u * (1.0 / lu);
+            let (s0, s1) = ((h.a - g.a).dot(w), (h.b - g.a).dot(w));
+            off > k && off <= RIVAL_WITHIN_IN * k && s0.max(s1) > 0.0 && s0.min(s1) < lu
         }
     };
     let any = out.iter().enumerate().any(|(i, g)| out.iter().skip(i + 1).any(|h| rivals(g, h)));
@@ -1112,20 +1165,26 @@ fn cross_sheets(d: &Drawing, sp: &BuildingSpec, level: &str, all: &[&Arc<Entity>
         match consensus(&their_xs, &xs, k) {
             Consensus::Found { s, t, agree, .. } => {
                 row.agreeing = agree.len();
-                for g in grids {
-                    let u = g.b - g.a;
-                    let lu = u.len();
-                    let Some(o) = theirs.iter().find(|o| {
-                        o.label.eq_ignore_ascii_case(&g.label) && lu > 1e-9 && {
-                            let v = o.b - o.a;
-                            v.len() > 1e-9 && u.cross(v).abs() <= 0.02 * lu * v.len()
-                        }
-                    }) else {
-                        continue;
-                    };
-                    let off = ((o.a * s + t) - g.a).cross(u).abs() / lu / k;
-                    if off > DIM_AGREE_IN && row.off.len() < MAX_ITEMS {
-                        row.off.push((g.label.clone(), off));
+                // Each of its grids against the nearest line of that label on the level's plan
+                // (a level drawn on several views repeats its grids: another view's copy is not
+                // where this sheet puts it).
+                for o in &theirs {
+                    let v = o.b - o.a;
+                    let lv = v.len();
+                    let off = grids
+                        .iter()
+                        .filter(|g| {
+                            let u = g.b - g.a;
+                            g.label.eq_ignore_ascii_case(&o.label) && lv > 1e-9 && u.len() > 1e-9 && u.cross(v).abs() <= 0.02 * u.len() * lv
+                        })
+                        .map(|g| ((o.a * s + t) - g.a).cross((g.b - g.a).normalized()).abs() / k)
+                        .min_by(f64::total_cmp);
+                    if let Some(off) = off
+                        && off > DIM_AGREE_IN
+                        && row.off.len() < MAX_ITEMS
+                        && !row.off.iter().any(|(l, _)| l.eq_ignore_ascii_case(&o.label))
+                    {
+                        row.off.push((o.label.clone(), off));
                     }
                 }
             }

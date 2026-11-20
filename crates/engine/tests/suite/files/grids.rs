@@ -940,3 +940,60 @@ fn a_displaced_bubble_without_a_leader_goes_by_the_dimensions_and_the_other_shee
     let checks: Vec<f64> = l1["dimensionChecks"].as_array().unwrap_or_else(|| panic!("{l1}")).iter().map(|c| c["off_in"].as_f64().unwrap()).collect();
     assert_eq!(checks, vec![24.0, -24.0], "{l1}");
 }
+
+#[test]
+fn another_sheet_is_checked_against_the_nearest_copy_of_each_grid() {
+    // The level's plan is two architectural views (the floor plan and a partial plan repeating
+    // grids 1, 3, A and B 3000" away); its electrical plan agrees with the floor plan. No grid is
+    // off: the partial plan's copies are not where the electrical plan puts the grids.
+    let mut s = Session::new();
+    jogged_grid(&mut s, [0.0, 0.0], Jog { dashed: true, ..Jog::default() });
+    grid_floor(&mut s, [3000.0, 0.0], ["1", "3", "A", "B"], false);
+    jogged_grid(&mut s, [6000.0, 37.0], Jog { dashed: true, ..Jog::default() });
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "region": [-600, -600, 8000, 1500]}],
+            "sheets": [
+                {"number": "SA-1", "discipline": "A", "level": "L1", "rect": [-600, -600, 1500, 1500]},
+                {"number": "SA-2", "discipline": "A", "level": "L1", "rect": [2400, -600, 4500, 1500]},
+                {"number": "SE-1", "discipline": "E", "level": "L1", "rect": [5400, -600, 7500, 1500]}
+            ],
+            "layers": [{"layer": "A-WALL", "role": "wall"}]
+        }}),
+    )
+    .unwrap();
+    let (_, l1) = detected(&mut s, "1");
+    assert_eq!(l1["plan"], json!(["SA-1", "SA-2"]), "{l1}");
+    let others = l1["otherSheets"].as_array().unwrap_or_else(|| panic!("{l1}"));
+    assert_eq!(others.len(), 1, "{l1}");
+    assert!(others[0].get("note").is_none(), "the electrical plan fits: {l1}");
+    assert_eq!(others[0]["off"], json!([]), "{l1}");
+}
+
+#[test]
+fn the_same_grid_on_two_views_is_no_rival() {
+    // Two views side by side on the level's plan, the second 8" higher, so its grids A and B run
+    // 8" off the first view's but over its own view only. The first view dimensions A–B; both
+    // views keep their grid A.
+    let mut s = Session::new();
+    jogged_grid(&mut s, [0.0, 0.0], Jog::default());
+    jogged_grid(&mut s, [1000.0, 8.0], Jog::default());
+    layer(&mut s, "A-ANNO");
+    line(&mut s, [-40.0, -6.0], [-40.0, 246.0]);
+    for gy in [0.0, 240.0] {
+        line(&mut s, [-42.0, gy - 2.0], [-38.0, gy + 2.0]);
+    }
+    text_at(&mut s, [-41.0, 110.0], "20'-0\"", 6.0, 90.0);
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "region": [-600, -600, 2500, 1500]}],
+            "layers": [{"layer": "A-WALL", "role": "wall"}]
+        }}),
+    )
+    .unwrap();
+    let (a, l1) = detected(&mut s, "A");
+    let ys: Vec<f64> = a.iter().map(|(f, _)| f[1].as_f64().unwrap()).collect();
+    assert_eq!(ys, vec![0.0, 8.0], "{l1}");
+}
