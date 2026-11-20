@@ -169,7 +169,8 @@ pub(crate) struct FinishCode {
 }
 
 /// A room's row of a room finish schedule.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct RoomRow {
     pub number: String,
     pub name: String,

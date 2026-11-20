@@ -4612,6 +4612,14 @@
     "M"
    ]
   },
+  "schedules.alternate_words": {
+   "source": "(bid documents convention, Q6703: a schedule, a panel or a note marked ALTERNATE / ADD ALTERNATE / DEDUCT ALTERNATE / ALT. is priced apart from the base bid; ALTERNATIVE (an equal product) is not one)",
+   "words": [
+    "ALTERNATE",
+    "ALTERNATES",
+    "ALT."
+   ]
+  },
   "schedules.panel_title_not_tags": {
    "source": "(panel schedule convention: words that follow PANEL in a heading, a label or a header field but are not the panel's tag: PANEL SCHEDULE, PANEL NAME:, PANELBOARD NOTES, PANEL SIZE & TYPE:, PANEL LOCATION:)",
    "words": [
@@ -4687,6 +4695,31 @@
     "TYPE",
     "VA",
     "WIRE"
+   ]
+  },
+  "schedules.panel_load_kind_heads": {
+   "source": "(panel schedule convention: a side's load split by kind under LOAD (VA) or LOAD (KVA), one column each: LTG | PWR | CO (lighting, power, convenience outlets), REC, MISC; the circuit's load is the sum of its cells)",
+   "words": [
+    "LTG",
+    "LIGHT",
+    "LIGHTS",
+    "LIGHTING",
+    "PWR",
+    "POWER",
+    "CO",
+    "REC",
+    "RCPT",
+    "RECEP",
+    "RECEPT",
+    "MISC",
+    "MTR",
+    "MOTOR",
+    "HVAC",
+    "KIT",
+    "KITCHEN",
+    "APPL",
+    "EQUIP",
+    "OTHER"
    ]
   },
   "sheets.subdiscipline_codes": {

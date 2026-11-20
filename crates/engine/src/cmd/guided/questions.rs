@@ -902,7 +902,7 @@ pub(super) fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::R
     if is_sheet_index_question(q) && answer.is_object() {
         return match super::sheetcheck::parse_corrections(job, answer) {
             Ok(c) => {
-                let effect = super::sheetcheck::learn(job, c, &q.id);
+                let effect = super::sheetcheck::learn(job, c, &q.id, q.answered_by.as_deref().unwrap_or(""));
                 if job.sheets_loaded {
                     job.reimport = true;
                 }
@@ -925,7 +925,7 @@ pub(super) fn answer_effect(job: &mut GuidedJob, q: &Question) -> std::result::R
         if number.is_empty() {
             return Ok((None, "recorded; not taken: the question names no sheet".into()));
         }
-        let effect = super::sheetcheck::learn(job, vec![(number, c)], &q.id);
+        let effect = super::sheetcheck::learn(job, vec![(number, c)], &q.id, q.answered_by.as_deref().unwrap_or(""));
         if job.sheets_loaded {
             job.reimport = true;
         }
@@ -1346,7 +1346,7 @@ pub(super) fn unknown_question(job: &GuidedJob, qid: &str) -> String {
 
 /// Set one answer on its question, learn from it and work out its effect. The stage is not run
 /// again here: the caller runs it once for every answer.
-pub(super) fn apply_answer(job: &mut GuidedJob, qid: &str, answer: Value) -> std::result::Result<Applied, String> {
+pub(super) fn apply_answer(job: &mut GuidedJob, qid: &str, answer: Value, by: &str) -> std::result::Result<Applied, String> {
     if answer.is_null() {
         return Err(format!("question '{}': `answer` is required", qid.chars().take(60).collect::<String>()));
     }
@@ -1363,7 +1363,7 @@ pub(super) fn apply_answer(job: &mut GuidedJob, qid: &str, answer: Value) -> std
         check_answer(q, &answer)?;
         let mut q = q.clone();
         q.answer = Some(answer.clone());
-        q.answered_by = Some("agent".into());
+        q.answered_by = Some(by.to_string());
         q.answered_at = Some(now_iso());
         q
     };
