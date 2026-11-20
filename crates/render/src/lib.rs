@@ -10,6 +10,7 @@
 pub mod ao;
 pub mod bimview;
 mod cache;
+pub mod cascade;
 pub use cache::{ChunkCache, build_cached, build_cached_into};
 pub mod clip;
 pub mod clouds;

@@ -1700,6 +1700,7 @@ menu	Modify	수정
 	Point Light	점 조명
 	Spotlight	스포트라이트
 	Distant Light	원거리 조명
+	Area Light	영역 조명
 	Change Lights	조명 변경
 	Section Plane	단면 평면
 	Live Section	실시간 단면

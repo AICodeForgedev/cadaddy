@@ -1472,6 +1472,7 @@
 	Point Light	Lumière ponctuelle
 	Spotlight	Projecteur
 	Distant Light	Lumière distante
+	Area Light	Lumière surfacique
 	Change Lights	Modifier les lumières
 	Section Plane	Plan de coupe
 	Live Section	Coupe active

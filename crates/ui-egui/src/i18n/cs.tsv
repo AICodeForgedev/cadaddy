@@ -1679,6 +1679,7 @@ menu	Modify	Modifikace
 	Point Light	Bodové světlo
 	Spotlight	Reflektor
 	Distant Light	Vzdálené světlo
+	Area Light	Plošné světlo
 	Change Lights	Změnit světla
 	Section Plane	Rovina řezu
 	Live Section	Živý řez

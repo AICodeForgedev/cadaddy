@@ -685,21 +685,7 @@ fn entity(kind: &str, tags: &[Tag]) -> Option<(Common, EntityKind)> {
                 text: t.s(1).unwrap_or_default().chars().take(MAX_FRAME_CHARS).collect(),
             })
         }
-        "LIGHT" => EntityKind::Light(
-            cadaddy_doc::lighting::Light {
-                name: t.s(1).unwrap_or_default(),
-                kind: cadaddy_doc::lighting::LightKind::from_dxf(t.i(70).unwrap_or(2)),
-                on: t.i(290).unwrap_or(1) != 0,
-                position: t.p(10),
-                target: t.p(11),
-                intensity: t.fd(40, 1500.0),
-                attenuation: cadaddy_doc::lighting::Attenuation::from_dxf(t.i(72).unwrap_or(2)),
-                hotspot: t.fd(50, 45.0),
-                falloff: t.fd(51, 50.0),
-                shadows: t.i(293).unwrap_or(1) != 0,
-            }
-            .sane(),
-        ),
+        "LIGHT" => EntityKind::Light(light(&t, tags)),
         other => EntityKind::Unknown(Unknown {
             dxf_type: other.to_string(),
             tags: tags.iter().map(|tg| RawTag { code: tg.code, value: tg.str() }).collect(),
@@ -1084,6 +1070,39 @@ fn pattern_definition(tags: &[Tag], scale: f64, angle: f64, origin: Vec2) -> Vec
             }
         })
         .collect()
+}
+
+/// A LIGHT (DXF Reference). DXF has no area light: CADaddy writes one as a spot aimed along its
+/// face with `CADADDY` xdata `1000 AREALIGHT`, `1040` width, length, luminance and twist
+/// (radians). A light type DXF doesn't define reads as a point light.
+fn light(t: &T, tags: &[Tag]) -> cadaddy_doc::lighting::Light {
+    use cadaddy_doc::lighting::{Attenuation, Light, LightKind};
+    let mut l = Light {
+        name: t.s(1).unwrap_or_default(),
+        kind: LightKind::from_dxf(t.i(70).unwrap_or(2)).unwrap_or(LightKind::Point),
+        on: t.i(290).unwrap_or(1) != 0,
+        position: t.p(10),
+        target: t.p(11),
+        intensity: t.fd(40, 1500.0),
+        attenuation: Attenuation::from_dxf(t.i(72).unwrap_or(2)),
+        hotspot: t.fd(50, 45.0),
+        falloff: t.fd(51, 50.0),
+        shadows: t.i(293).unwrap_or(1) != 0,
+        ..Light::default()
+    };
+    let x = crate::dxf_ext::xdata(tags, crate::dxf_ext::APP);
+    if let Some(at) = x.iter().position(|t| t.code == 1000 && t.str() == "AREALIGHT") {
+        let nums: Vec<f64> = x.iter().skip(at + 1).take_while(|t| t.code == 1040).map(Tag::f64).collect();
+        l.kind = LightKind::Area;
+        if let [w, len, rest @ ..] = nums.as_slice() {
+            (l.width, l.length) = (*w, *len);
+            if let [lum, more @ ..] = rest {
+                l.intensity = *lum;
+                l.twist = more.first().copied().unwrap_or(0.0);
+            }
+        }
+    }
+    l.sane()
 }
 
 /// A point cloud written by CADaddy as a POINT with `CADADDY` xdata: `1000 POINTCLOUD` then its

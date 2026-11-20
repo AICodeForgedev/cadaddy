@@ -545,7 +545,13 @@ impl Render {
                 }
             }
             for light in &self.lit.lights {
-                if let Some((dir, rgb, dist)) = incoming(light, p, self.lit.unit_m)
+                // An area light from a random point of its face (its shadows soften as they should).
+                let got = if light.kind == cadaddy_doc::lighting::LightKind::Area {
+                    crate::light::area_sample(light, p, rng.f(), rng.f())
+                } else {
+                    incoming(light, p, n, v, self.lit.unit_m)
+                };
+                if let Some((dir, rgb, dist)) = got
                     && n.dot(dir) > 0.0
                     && !self.bvh.occluded(off, dir, if dist.is_finite() { dist - self.eps * 2.0 } else { self.far * 2.0 })
                 {
@@ -830,6 +836,7 @@ mod tests {
                 attenuation: Attenuation::InverseSquare,
                 cos_inner: 0.0,
                 cos_outer: -1.0,
+                ..PointLight::default()
             }],
             exposure: 1.0,
             unit_m: 1.0,

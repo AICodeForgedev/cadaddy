@@ -1473,6 +1473,7 @@
 	Point Light	Точечный источник
 	Spotlight	Прожектор
 	Distant Light	Удалённый источник
+	Area Light	Площадной источник
 	Change Lights	Изменить источники света
 	Section Plane	Секущая плоскость
 	Live Section	Динамическое сечение

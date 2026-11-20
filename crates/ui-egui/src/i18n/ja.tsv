@@ -1622,6 +1622,7 @@
 	Point Light	点光源
 	Spotlight	スポットライト
 	Distant Light	遠隔光源
+	Area Light	エリアライト
 	Change Lights	ライトを変更
 	Section Plane	断面平面
 	Live Section	ライブ断面

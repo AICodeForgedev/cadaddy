@@ -1707,6 +1707,7 @@
 	Point Light	Luz puntual
 	Spotlight	Foco
 	Distant Light	Luz distante
+	Area Light	Luz de área
 	Change Lights	Cambiar luces
 	Section Plane	Plano de sección
 	Live Section	Sección dinámica

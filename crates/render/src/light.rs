@@ -1,13 +1,15 @@
 //! Physically based lighting for rendered views (the Realistic visual style): the drawing's sun
 //! (placed by date, time and place) and an analytic sky that lights everything from every
-//! direction, its LIGHT objects (point, spot, distant), surfaces as microfacet materials (GGX
+//! direction, its LIGHT objects (point, spot, distant, area), surfaces as microfacet materials (GGX
 //! distribution, Smith masking, Schlick Fresnel: base colour, roughness, metalness), and a filmic
 //! tone curve with exposure (RENDEREXPOSURE). The CPU rasterizer uses this module; the GPU shader
 //! (`ui-egui/src/shaded/shader.wgsl`) implements the same equations.
 //!
 //! Units are relative: the sun gives an irradiance of [`SUN`] at full height; a light's candela
 //! become irradiance through [`CANDELA`] (so a 1500 cd lamp 1.5 m away lights about like the
-//! sky), with distances in metres from the drawing's units.
+//! sky), with distances in metres from the drawing's units. An area light's luminance (candela
+//! per square metre) times the projected solid angle its face fills is its irradiance, so it
+//! needs no distance units.
 
 use cadaddy_doc::lighting::{Attenuation, LightKind, ToneMap};
 use cadaddy_doc::{Drawing, EntityKind, Space};
@@ -23,17 +25,38 @@ pub const MAX_LIGHTS: usize = 16;
 /// A light as the shading uses it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointLight {
-    /// Distant lights: towards the light; else the position.
+    /// Distant lights: towards the light; area lights: the face's centre; else the position.
     pub pos: Vec3,
-    /// Spot: the direction it points.
+    /// Spot: the direction it points; area: the normal of its lit face.
     pub dir: Vec3,
-    /// Linear colour times intensity (irradiance at 1 m, or of the parallel rays).
+    /// Linear colour times intensity (irradiance at 1 m, or of the parallel rays; area lights:
+    /// radiance, irradiance per unit of projected solid angle).
     pub rgb: [f32; 3],
     pub kind: LightKind,
     pub attenuation: Attenuation,
     /// Cosines of the spot's hotspot and falloff half-angles.
     pub cos_inner: f32,
     pub cos_outer: f32,
+    /// Area lights: the unit axis of the face's width (the length runs along `dir × axis`) and
+    /// half the width and length (drawing units).
+    pub axis: Vec3,
+    pub half: [f64; 2],
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        PointLight {
+            pos: Vec3::ZERO,
+            dir: Vec3::new(0.0, 0.0, -1.0),
+            rgb: [0.0; 3],
+            kind: LightKind::Point,
+            attenuation: Attenuation::InverseSquare,
+            cos_inner: 1.0,
+            cos_outer: 0.0,
+            axis: Vec3::new(1.0, 0.0, 0.0),
+            half: [0.5, 0.5],
+        }
+    }
 }
 
 /// The sky: colours at the zenith and the horizon, and of the ground below.
@@ -177,6 +200,8 @@ impl Lighting {
                     attenuation: l.attenuation,
                     cos_inner: half(l.hotspot),
                     cos_outer: half(l.falloff).min(half(l.hotspot) - 1e-4),
+                    axis: l.area_axes().0,
+                    half: [l.width / 2.0, l.length / 2.0],
                 });
             }
         }
@@ -330,19 +355,26 @@ pub fn shade_occluded(lit: &Lighting, p: Vec3, n: Vec3, v: Vec3, s: &Surface, su
         add(scale3(rgb, sun_shadow), brdf_cos(n, v, dir, s));
     }
     for l in &lit.lights {
-        if let Some((ldir, rgb, _)) = incoming(l, p, lit.unit_m) {
+        if let Some((ldir, rgb, _)) = incoming(l, p, n, v, lit.unit_m) {
             add(rgb, brdf_cos(n, v, ldir, s));
         }
     }
     c
 }
 
-/// The light `l` sends to point `p`: the direction towards it, its colour times irradiance there
-/// (falloff and spot cone applied), and its distance (infinite for a distant light). `None` where
-/// it gives nothing.
-pub fn incoming(l: &PointLight, p: Vec3, unit_m: f64) -> Option<(Vec3, [f32; 3], f64)> {
+/// The light `l` sends to point `p` (normal `n`, `v` towards the viewer): the direction towards
+/// it, its colour times irradiance there (falloff and spot cone applied) and its distance
+/// (infinite for a distant light). `None` where it gives nothing. An area light gives its
+/// irradiance through [`area_light`], divided by the cosine of the direction returned so that
+/// `rgb × brdf_cos(n, v, dir)` lights a surface by it.
+pub fn incoming(l: &PointLight, p: Vec3, n: Vec3, v: Vec3, unit_m: f64) -> Option<(Vec3, [f32; 3], f64)> {
     match l.kind {
         LightKind::Distant => Some((l.pos, l.rgb, f64::INFINITY)),
+        LightKind::Area => {
+            let (dir, psa, dist) = area_light(l, p, n, v)?;
+            let nl = dot(n, dir).max(1e-3);
+            Some((dir, scale3(l.rgb, psa / nl), dist))
+        }
         LightKind::Point | LightKind::Spot => {
             let to = l.pos - p;
             let dist = to.len();
@@ -365,6 +397,97 @@ pub fn incoming(l: &PointLight, p: Vec3, unit_m: f64) -> Option<(Vec3, [f32; 3],
             (fall * cone > 0.0).then(|| (ldir, scale3(l.rgb, fall * cone), dist))
         }
     }
+}
+
+/// Most corners an area light's face keeps once cut by a surface's horizon.
+const AREA_CORNERS: usize = 8;
+
+/// What area light `l` gives point `p` (normal `n`, `v` towards the viewer): a direction
+/// towards its face standing for it (where the mirror ray meets the face, else its middle), the
+/// projected solid angle of the face above the point's horizon (exact: Lambert's sum over the
+/// edges of the face cut by the horizon; its irradiance is this times the light's radiance) and
+/// the distance to that spot. `None` behind the face (it glows on one side) or where none of it
+/// is above the horizon. The GPU shader's `area_light` is the same.
+pub fn area_light(l: &PointLight, p: Vec3, n: Vec3, v: Vec3) -> Option<(Vec3, f32, f64)> {
+    let front = (p - l.pos).dot(l.dir);
+    if !(front.is_finite() && front > 1e-9) {
+        return None;
+    }
+    let w_axis = l.dir.cross(l.axis);
+    let (hu, hw) = (l.axis * l.half[0], w_axis * l.half[1]);
+    let rel = [-hu - hw, hu - hw, hu + hw, -hu + hw].map(|c| l.pos + c - p);
+    // The face cut by the point's horizon (Sutherland–Hodgman against n · x ≥ 0).
+    let mut cut = [Vec3::ZERO; AREA_CORNERS];
+    let mut count = 0usize;
+    for i in 0..4 {
+        let (a, b) = (rel[i], rel[(i + 1) % 4]);
+        let (da, db) = (a.dot(n), b.dot(n));
+        if da >= 0.0 && count < AREA_CORNERS {
+            cut[count] = a;
+            count += 1;
+        }
+        if (da >= 0.0) != (db >= 0.0) && count < AREA_CORNERS {
+            cut[count] = a + (b - a) * (da / (da - db));
+            count += 1;
+        }
+    }
+    if count < 3 {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    let mut mid = Vec3::ZERO;
+    for i in 0..count {
+        let (a, b) = (cut[i].normalized(), cut[(i + 1) % count].normalized());
+        mid = mid + a;
+        let c = a.cross(b);
+        let len = c.len();
+        if len > 1e-12 {
+            sum += a.dot(b).clamp(-1.0, 1.0).acos() * n.dot(c * (1.0 / len));
+        }
+    }
+    let psa = (sum.abs() * 0.5) as f32;
+    if !(psa.is_finite() && psa > 0.0) {
+        return None;
+    }
+    // Where the mirror ray meets the face (held inside it), else the middle.
+    let r = n * (2.0 * n.dot(v)) - v;
+    let rd = r.dot(l.dir);
+    let mut spot = l.pos;
+    if rd < -1e-9 {
+        let t = -front / rd;
+        let q = p + r * t - l.pos;
+        spot = l.pos + l.axis * q.dot(l.axis).clamp(-l.half[0], l.half[0]) + w_axis * q.dot(w_axis).clamp(-l.half[1], l.half[1]);
+    }
+    let to = spot - p;
+    let dist = to.len();
+    let mut dir = to * (1.0 / dist.max(1e-12));
+    if !(dist.is_finite() && dir.dot(n) > 0.05) {
+        // A spot below the horizon: the middle of what is above it.
+        dir = mid.normalized();
+    }
+    Some((dir, psa, dist))
+}
+
+/// A point on area light `l` for a path-traced shadow ray from `p`, picked by `(a, b)` (each
+/// 0 … 1) uniformly over its face: the direction, what it gives (radiance × face area × the
+/// face's cosine ÷ distance², for `rgb × brdf_cos(n, v, dir)`) and the distance. `None` behind
+/// the face.
+pub fn area_sample(l: &PointLight, p: Vec3, a: f64, b: f64) -> Option<(Vec3, [f32; 3], f64)> {
+    let w_axis = l.dir.cross(l.axis);
+    let q = l.pos + l.axis * ((a * 2.0 - 1.0) * l.half[0]) + w_axis * ((b * 2.0 - 1.0) * l.half[1]);
+    let to = q - p;
+    let d2 = to.dot(to);
+    let dist = d2.sqrt();
+    if !(dist.is_finite() && dist > 1e-9) {
+        return None;
+    }
+    let dir = to * (1.0 / dist);
+    let cos_l = -dir.dot(l.dir);
+    if cos_l <= 0.0 {
+        return None;
+    }
+    let area = 4.0 * l.half[0] * l.half[1];
+    Some((dir, scale3(l.rgb, (area * cos_l / d2) as f32), dist))
 }
 
 /// The environment in direction `d`: the HDR map when set, else the analytic sky without the
@@ -540,6 +663,90 @@ mod tests {
         assert_eq!(tonemap([0.0; 3], 1.0), [0, 0, 0]);
         assert_eq!(tonemap([100.0; 3], 1.0), [255, 255, 255]);
         assert!(tonemap([0.2; 3], 2.0)[0] > tonemap([0.2; 3], 1.0)[0]);
+    }
+
+    /// What an area light (`width` × `length` m, 2.5 m over a white matte floor, facing down)
+    /// gives floor point `p` seen from straight above: the light leaving the floor (linear), the
+    /// sun off and the sky black.
+    fn under_panel(width: f64, length: f64, p: Vec3) -> f32 {
+        let mut d = Drawing::new_metric();
+        d.header.set_i64("INSUNITS", 6);
+        d.sun.on = false;
+        let panel = Light {
+            kind: LightKind::Area,
+            position: Vec3::new(0.0, 0.0, 2.5),
+            target: Vec3::ZERO,
+            intensity: 1000.0,
+            width,
+            length,
+            ..Light::default()
+        };
+        d.add(&Space::Model, Common::default(), EntityKind::Light(panel)).unwrap();
+        let mut lit = Lighting::of(&d, &Space::Model);
+        assert_eq!(lit.lights.len(), 1);
+        lit.sky = Sky { zenith: [0.0; 3], horizon: [0.0; 3], ground: [0.0; 3] };
+        let white = Surface { base: [1.0; 3], roughness: 1.0, metallic: 0.0 };
+        shade(&lit, p, Vec3::Z, Vec3::Z, &white, 1.0)[1]
+    }
+
+    /// An area light: much brighter straight under it than off to the side; twice the face at
+    /// the same intensity per area about twice the light; nothing behind it (it glows on one
+    /// side); its light on a matte floor is Lambert's exact sum (a small panel: intensity × area
+    /// × cos² ÷ d², as a point light of that many candela).
+    #[test]
+    fn an_area_light_lights_by_its_size_and_on_one_side() {
+        let centre = under_panel(1.0, 1.0, Vec3::ZERO);
+        let side = under_panel(1.0, 1.0, Vec3::new(3.0, 0.0, 0.0));
+        assert!(centre > 0.0 && centre >= 3.0 * side, "under {centre}, 3 m aside {side}");
+        // Doubling the face (1 × 1 m to 1 × 2 m), same intensity per area.
+        let double = under_panel(1.0, 2.0, Vec3::ZERO);
+        let ratio = double / centre;
+        assert!((1.7..=2.3).contains(&ratio), "{ratio}");
+        // Behind the face (above it), and on its own plane: nothing.
+        assert_eq!(under_panel(1.0, 1.0, Vec3::new(0.0, 0.0, 3.0)), 0.0);
+        assert_eq!(under_panel(1.0, 1.0, Vec3::new(2.0, 0.0, 2.5)), 0.0);
+        // A small panel far off is a point light of intensity × area candela pointing down.
+        let tiny = under_panel(0.01, 0.01, Vec3::ZERO);
+        let matte = Surface { base: [1.0; 3], roughness: 1.0, metallic: 0.0 };
+        let point = 1000.0 * 1e-4 * CANDELA / (2.5f32 * 2.5) * brdf_cos(Vec3::Z, Vec3::Z, Vec3::Z, &matte)[1];
+        assert!((tiny / point - 1.0).abs() < 0.01, "{tiny} vs {point}");
+        // A point under the panel's edge sees half the face of one twice as long centred there.
+        let edge = under_panel(2.0, 2.0, Vec3::new(1.0, 0.0, 0.0));
+        let whole = under_panel(4.0, 2.0, Vec3::ZERO);
+        assert!((edge / whole - 0.5).abs() < 0.015, "{edge} {whole}");
+        // A wall beside it (facing the light) is lit only by the part above its horizon; a wall
+        // facing away gets none.
+        let mut d = Drawing::new_metric();
+        d.sun.on = false;
+        let panel = Light { kind: LightKind::Area, position: Vec3::new(0.0, 0.0, 2.5), target: Vec3::ZERO, ..Light::default() };
+        d.add(&Space::Model, Common::default(), EntityKind::Light(panel)).unwrap();
+        let lit = Lighting::of(&d, &Space::Model);
+        let l = lit.lights[0];
+        let at = Vec3::new(1.0, 0.0, 1.0);
+        let towards = area_light(&l, at, Vec3::new(-1.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)).unwrap();
+        assert!(towards.1 > 0.0 && towards.0.dot(Vec3::new(-1.0, 0.0, 0.0)) > 0.0, "{towards:?}");
+        assert!(area_light(&l, at, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)).is_none());
+        // A path-traced sample of its face, averaged, comes to the same light.
+        let (n, mut sum) = (64usize, 0.0f64);
+        let white = Surface { base: [1.0; 3], roughness: 1.0, metallic: 0.0 };
+        for i in 0..n {
+            for j in 0..n {
+                let (a, b) = ((i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64);
+                if let Some((dir, rgb, _)) = area_sample(&l, Vec3::ZERO, a, b) {
+                    sum += f64::from(rgb[1] * brdf_cos(Vec3::Z, Vec3::Z, dir, &white)[1]);
+                }
+            }
+        }
+        let exact = shade(
+            &Lighting { sky: Sky { zenith: [0.0; 3], horizon: [0.0; 3], ground: [0.0; 3] }, ..lit.clone() },
+            Vec3::ZERO,
+            Vec3::Z,
+            Vec3::Z,
+            &white,
+            1.0,
+        )[1];
+        let sampled = sum / (n * n) as f64;
+        assert!((sampled / f64::from(exact) - 1.0).abs() < 0.03, "{sampled} vs {exact}");
     }
 
     #[test]

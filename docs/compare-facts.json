@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1305,
-    "count": 1305,
+    "callableAsJson": 1306,
+    "count": 1306,
     "ids": [
       "-attedit",
       "-block",
@@ -69,6 +69,7 @@
       "arch.read",
       "arctext",
       "area",
+      "arealight",
       "array",
       "array.grip",
       "array.grips",
@@ -1309,8 +1310,8 @@
       "zoom.realtime",
       "zoom.window"
     ],
-    "inMenus": 550,
-    "typed": 567
+    "inMenus": 551,
+    "typed": 568
   },
   "features": {
     "ifcExport": true,

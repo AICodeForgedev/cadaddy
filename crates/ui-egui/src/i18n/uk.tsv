@@ -1800,6 +1800,7 @@
 	Point Light	Точкове джерело
 	Spotlight	Прожектор
 	Distant Light	Віддалене джерело
+	Area Light	Площинне джерело
 	Change Lights	Змінити джерела світла
 	Section Plane	Січна площина
 	Live Section	Динамічний переріз

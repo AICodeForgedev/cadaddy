@@ -1958,8 +1958,11 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
             w.s(1, &t.text);
             w.p(11, t.dir);
         }
-        // LIGHT (DXF Reference): its colour is the entity's (62/420).
+        // LIGHT (DXF Reference): its colour is the entity's (62/420). An area light is written as
+        // a spot aimed along its face, its cone the face's half-power spread, with `CADADDY`
+        // xdata saying what it is (read back by `dxf_read::light`).
         EntityKind::Light(l) => {
+            let area = l.kind == cadaddy_doc::lighting::LightKind::Area;
             w.s(0, "LIGHT");
             common(w, e, owner, paper, "AcDbLight");
             w.i(90, 1);
@@ -1974,12 +1977,19 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
             w.i(292, 0);
             w.f(41, 0.0);
             w.f(42, 0.0);
-            w.f(50, l.hotspot);
-            w.f(51, l.falloff);
+            w.f(50, if area { 120.0 } else { l.hotspot });
+            w.f(51, if area { 160.0 } else { l.falloff });
             w.i(293, i64::from(l.shadows));
             w.i(73, 1);
             w.i(91, 1024);
             w.i(280, 1);
+            if area {
+                w.s(1001, dxf_ext::APP);
+                w.s(1000, "AREALIGHT");
+                for v in [l.width, l.length, l.intensity, l.twist] {
+                    w.f(1040, v);
+                }
+            }
         }
         // Entity types CADaddy doesn't model aren't written; the save command reports them.
         // A point cloud has no DXF form CADaddy writes: a POINT at its insertion point carrying the
