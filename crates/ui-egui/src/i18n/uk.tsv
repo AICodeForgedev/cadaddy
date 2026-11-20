@@ -3710,3 +3710,4 @@
 	The Block Editor is already editing "{current}".	Редактор блоків уже редагує «{current}».
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Шрифти, яких немає в AutoCAD для Windows: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS з portableFonts записує шрифти Windows для тих, що мають відповідник.
+	Read Accessory and Casework Schedules	Прочитати специфікації аксесуарів і вбудованих меблів

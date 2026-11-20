@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1304,
-    "count": 1304,
+    "callableAsJson": 1305,
+    "count": 1305,
     "ids": [
       "-attedit",
       "-block",
@@ -28,6 +28,7 @@
       "3drotate",
       "3dscale",
       "3dwalk",
+      "accessories.read",
       "actbasepoint",
       "actions",
       "activity",

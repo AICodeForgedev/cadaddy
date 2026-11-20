@@ -201,3 +201,54 @@ fn hardware_laid_again_after_stacking_stands_on_its_door() {
         assert!((h[0] - d[0]).abs() < 48.0 && (h[1] - d[1]).abs() < 48.0, "level {level}'s hinge {h:?} on its door {d:?}");
     }
 }
+
+/// A piece of a door's hardware as a model saved before the family was a trade's piece holds it
+/// (placed by hand as a generic element of that name): its element kind is the family's name, not
+/// an atom's. Placed here as a generic element and renamed to that shape.
+fn legacy_piece(s: &mut Session, family: &str, at: [f64; 2]) -> String {
+    let r = s.execute("element.add", &json!({"family": "legacy_piece", "at": at, "level": "1"})).unwrap();
+    let h = r["element"]["handle"].as_str().unwrap().to_string();
+    let d = s.doc_mut().unwrap();
+    let handle = cadaddy_doc::Handle::parse_hex(&h).unwrap();
+    let mut e = (**d.model.get(handle).unwrap()).clone();
+    for t in e.common.xdata.iter_mut() {
+        t.value = t.value.replace("legacy_piece", family);
+    }
+    assert!(d.model.replace(e));
+    h
+}
+
+/// A kind that names a trade's piece family finds both shapes of its pieces (Q6838): the atoms
+/// that carry it as their family (laid by the build, placed by hand now) and the elements whose
+/// kind is that name (placed before the family was a piece). A find, a set and a batch step by
+/// that kind each reach all of them; asking for atoms or for the family still answers as before.
+#[test]
+fn a_piece_family_kind_finds_its_atoms_and_the_elements_of_that_kind() {
+    let (mut s, _) = building();
+    let atoms = found(&mut s, json!({"kind": "door_hardware"}));
+    assert_eq!(atoms.len(), 5, "the trade-practice set's atoms: {atoms:?}");
+    let old = [legacy_piece(&mut s, "door_hardware", [244.0, 118.0]), legacy_piece(&mut s, "door_hardware", [236.0, 118.0])];
+    let kind_of = |s: &mut Session, h: &str| s.execute("bim.props.get", &json!({"handle": h})).unwrap()["elements"][0]["kind"].clone();
+    assert_eq!(kind_of(&mut s, &old[0]), json!("door_hardware"), "the old shape: an element of that kind");
+    // One more placed by hand on the door now: an atom of the family.
+    let d = door(&mut s);
+    let added = s.execute("element.add", &json!({"family": "door_hardware", "kind": "closer", "host": d})).unwrap();
+    assert_eq!(kind_of(&mut s, added["element"]["handle"].as_str().unwrap()), json!("atom"));
+    let all = found(&mut s, json!({"kind": "door_hardware"}));
+    assert_eq!(all.len(), 8, "5 laid + 1 placed now + 2 old elements: {all:?}");
+    assert!(old.iter().all(|h| all.contains(h)), "the old elements are found: {all:?}");
+    // Its name in other words and a `where` beside it narrow the union, not drop half of it.
+    assert_eq!(found(&mut s, json!({"kind": "Door Hardware"})).len(), 8);
+    assert_eq!(found(&mut s, json!({"kind": "door_hardware", "where": {"family": "door_hardware"}})).len(), 8);
+    // Asking for the atoms or by family answers as it did.
+    assert_eq!(found(&mut s, json!({"where": {"family": "door_hardware"}})).len(), 8);
+    assert_eq!(found(&mut s, json!({"kind": "atom", "where": {"family": "door_hardware"}})).len(), 6);
+    // A set by that kind reaches every one (a 0-match set aborts a scripted replay).
+    let set = s.execute("bim.props.set", &json!({"filter": {"kind": "door_hardware"}, "key": "finish", "value": "F9"})).unwrap();
+    assert_eq!(set["set"], json!(8), "{set}");
+    assert_eq!(found(&mut s, json!({"kind": "door_hardware", "where": {"finish": "F9"}})).len(), 8);
+    let batch = s.execute("bim.props.batch", &json!({"steps": [{"kind": "door_hardware", "props": {"finish": "F8"}}]})).unwrap();
+    assert_eq!(batch["found"], json!(8), "{batch}");
+    // A kind that names no piece family is matched as it was.
+    assert_eq!(found(&mut s, json!({"kind": "door"})).len(), 1);
+}

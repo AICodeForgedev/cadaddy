@@ -73,16 +73,18 @@ mod scope;
 pub(crate) mod sections;
 pub(crate) mod shear;
 mod standin;
+mod wallfollow;
 mod wallpacks;
 mod walls;
 
 pub(crate) use bearings::{Detail as GirderDetail, detail_of as girder_bearing_detail, store_detail as store_girder_bearing_detail};
-pub(crate) use docs::{Fact, slab_note_facts};
+pub(crate) use docs::{Fact, slab_note_facts, store_scheduled};
 pub(crate) use finishfollow::{after_command as finishes_after_command, follow as finishes_follow};
 pub(crate) use firestopfollow::{
     Look as FirestopLook, after_command as firestops_after_command, after_step as firestops_after_step, follow_changed as firestops_follow_changed,
     seen_after_command as firestops_seen_after_command, steps_reset as firestops_steps_reset,
 };
+pub(crate) use wallfollow::{after_command as wall_pieces_after_command, follow as wall_pieces_follow};
 pub(crate) use wallpacks::{sheet_facts as wall_pack_facts, store as store_wall_packs};
 pub(crate) use walls::{jambs_of, off_jambs, studs_of};
 
@@ -150,6 +152,12 @@ impl Default for Rules {
             layer_docs: details::LayerDocs::default(),
         }
     }
+}
+
+/// The words of the toilet accessory kinds the shipped rules know (`specialties.accessory_kinds`),
+/// for a reader sorting a schedule's rows by trade (Q6798).
+pub(crate) fn accessory_words() -> Vec<String> {
+    rooms::accessory_words(&Rules::default())
 }
 
 /// A rule value given as text: JSON when it reads as JSON (a number, a list), else the text.
@@ -850,13 +858,14 @@ fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&
     let want = |t: &str| only.is_none_or(|o| o.contains(t));
     let mut batch = Batch::default();
     let mut ctx = Ctx::new(d, sp, want("framing"));
+    let floors = focus.as_ref().is_none_or(|f| !f.skip_floors);
     ctx.focus = focus;
     if want("framing") || want("drywall") || want("insulation") || want("masonry") || want("cladding") || want("finishes") {
         walls::lay_out(d, sp, rules, &ctx, &mut batch, &want);
     }
     // The shear walls over the walls' own framing (Q6790): their panels, packs, hold-downs.
     let shear_walls = if want("framing") { shear::lay_out(d, sp, rules, &ctx, &mut batch) } else { Value::Null };
-    if want("concrete") || want("framing") {
+    if floors && (want("concrete") || want("framing")) {
         floors::lay_out(d, sp, rules, &ctx, &mut batch, &want);
     }
     if want("finishes") || want("drywall") || want("specialties") || want("framing") {
@@ -864,7 +873,7 @@ fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&
     }
     // The floor/ceiling and roof/ceiling assemblies' own layers over the ceilings (Q6779), after
     // the framing they hang from and the ceilings' boards.
-    if want("framing") || want("drywall") || want("insulation") {
+    if floors && (want("framing") || want("drywall") || want("insulation")) {
         assemblies::lay_out(d, sp, rules, &ctx, &mut batch, &want);
     }
     if want("openings") || want("firestopping") {
@@ -1067,20 +1076,36 @@ struct Replaced {
 /// the index follows.
 fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, trade: Option<&str>, reindex: bool, inch: f64) -> Replaced {
     let host_set: std::collections::HashSet<Handle> = hosts.values().copied().collect();
-    let mine: Vec<usize> = (0..batch.pieces.len())
-        .filter(|i| batch.pieces.get(*i).is_some_and(|p| p.host.is_some_and(|h| host_set.contains(&h)) && trade.is_none_or(|t| p.trade == t)))
-        .collect();
+    let of_piece = |p: &Piece| p.host.filter(|h| host_set.contains(h) && trade.is_none_or(|t| p.trade == t));
+    let of_element = |e: &cadaddy_doc::Entity, ps: &Props| {
+        if trade.is_some_and(|t| trade_of(e).as_deref() != Some(t)) {
+            return None;
+        }
+        ps.get("host").and_then(|p| hosts.get(p.text().trim()).copied())
+    };
+    replace_owned(d, batch, &of_piece, &of_element, reindex, inch)
+}
+
+/// [`replace_on`] over the pieces an owner is found for: `of_piece` for the layout's pieces,
+/// `of_element` for the model's (the element they are laid for: their host, or the wall a piece
+/// on another host bears on). Pieces with no owner are left alone.
+fn replace_owned(
+    d: &mut Drawing,
+    batch: &Batch,
+    of_piece: &dyn Fn(&Piece) -> Option<Handle>,
+    of_element: &dyn Fn(&cadaddy_doc::Entity, &Props) -> Option<Handle>,
+    reindex: bool,
+    inch: f64,
+) -> Replaced {
+    let mine: Vec<usize> = (0..batch.pieces.len()).filter(|i| batch.pieces.get(*i).is_some_and(|p| of_piece(p).is_some())).collect();
     let mut gone: Vec<Handle> = Vec::new();
     let mut keep: Vec<standin::Kept> = Vec::new();
     // Pieces laid by a layout whose properties a person set (a quantity corrected, a note): they
     // go, and their like new piece takes those properties over.
     let mut edited: Vec<(standin::Kept, Props)> = Vec::new();
     for e in d.model.iter().filter(|e| is_trade_piece(e)).take(MAX_ELEMENTS) {
-        if trade.is_some_and(|t| trade_of(e).as_deref() != Some(t)) {
-            continue;
-        }
         let ps = props::read(&e.common.xdata);
-        let Some(host) = ps.get("host").and_then(|p| hosts.get(p.text().trim()).copied()) else { continue };
+        let Some(host) = of_element(e, &ps) else { continue };
         if super::overrides::hand_edited(e) {
             keep.push(standin::kept(e, &ps, host));
         } else {
@@ -1096,7 +1121,7 @@ fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, t
     if !keep.is_empty() || !edited.is_empty() {
         for i in &mine {
             let Some(p) = batch.pieces.get(*i) else { continue };
-            let Some(h) = p.host else { continue };
+            let Some(h) = of_piece(p) else { continue };
             by_key.entry((h, standin::item_of(&key_of_piece(p)))).or_default().push((*i, p, standin::piece_box(p)));
         }
     }
@@ -1164,7 +1189,7 @@ fn replace_on(d: &mut Drawing, batch: &Batch, hosts: &HashMap<String, Handle>, t
     let mut take: Vec<(usize, Option<Piece>)> = Vec::new();
     for i in mine {
         let Some(p) = batch.pieces.get(i) else { continue };
-        let near: &[usize] = match p.host {
+        let near: &[usize] = match of_piece(p) {
             Some(h) if !round.is_empty() => round.get(&(h, standin::item_of(&key_of_piece(p)))).map(Vec::as_slice).unwrap_or(&[]),
             _ => &[],
         };
@@ -1376,6 +1401,10 @@ pub(crate) struct Focus {
     pub walls: std::collections::HashSet<Handle>,
     pub rooms: std::collections::HashSet<Handle>,
     pub ceilings: std::collections::HashSet<Handle>,
+    /// Following a wall edit whose walls carry nothing the floors lay out (no blocking, ledger or
+    /// connector bearing on them, Q6839): the floors' and the ceiling assemblies' layouts are not
+    /// run.
+    pub skip_floors: bool,
 }
 
 impl Focus {

@@ -102,6 +102,61 @@ pub(crate) fn facts_of(sp: &BuildingSpec) -> Vec<Fact> {
     sp.trades.get("facts").and_then(Value::as_array).map(|a| a.iter().take(MAX_FACTS).filter_map(Fact::from_json).collect()).unwrap_or_default()
 }
 
+/// The scope a print schedule's row is kept under (Q6798): `scheduled <sheet> <mark>`, one fact a
+/// row (a later reading of the same row replaces it).
+pub(crate) const SCHEDULED: &str = "scheduled ";
+
+/// What names the room a countertop's or casework's row goes in, in its scope.
+pub(crate) const SCHEDULED_ROOM: &str = "in ";
+
+/// The key a print schedule's row of a trade is kept under.
+pub(crate) fn scheduled_key(trade: super::super::accsched::Trade) -> &'static str {
+    use super::super::accsched::Trade;
+    match trade {
+        Trade::Accessory => "specialties.accessory",
+        Trade::Partition => "specialties.partition",
+        Trade::Countertop | Trade::Casework => "specialties.casework",
+    }
+}
+
+/// Keep the toilet accessory, partition, countertop and casework rows the print set's schedules
+/// list (Q6798) as facts beside the submittals': each row its mark and words (`XA-1 SOAP
+/// DISPENSER, SURFACE MOUNTED`), its QTY as the number, the sheet and table as the source, its
+/// trade's word in the scope's end (`… (casework)` for a counter's). The rows read before are
+/// replaced whole (the set read again); the submittals' facts are never touched. Rows of no trade
+/// here and rows not used are left out. How many rows are kept.
+pub(crate) fn store_scheduled(sp: &mut BuildingSpec, rows: &[(super::super::accsched::Row, super::super::accsched::Trade)]) -> usize {
+    use super::super::accsched::Trade;
+    let mut facts: Vec<Fact> = Vec::new();
+    for (r, trade) in rows.iter().filter(|(r, _)| !r.not_used) {
+        let value = format!("{} {}", r.mark, r.words);
+        let mut f = Fact::new(scheduled_key(*trade), value, r.qty, &r.source(), &r.words);
+        // A countertop and casework share a key: the trade said in the scope.
+        // (and the room its sheet names, `in <room>`).
+        let room = if r.room.trim().is_empty() { String::new() } else { format!(" {SCHEDULED_ROOM}{}", r.room.trim()) };
+        let scope = match trade {
+            Trade::Countertop => format!("{SCHEDULED}{} {} (countertop){room}", r.sheet, r.mark),
+            Trade::Casework => format!("{SCHEDULED}{} {} (casework){room}", r.sheet, r.mark),
+            _ => format!("{SCHEDULED}{} {}", r.sheet, r.mark),
+        };
+        f = f.scoped(&scope);
+        if !facts.iter().any(|o| o.key == f.key && o.scope == f.scope) {
+            facts.push(f);
+        }
+    }
+    let kept: Vec<Fact> = facts_of(sp).into_iter().filter(|f| !f.scope.starts_with(SCHEDULED)).collect();
+    let n = facts.len();
+    let mut all = kept;
+    all.extend(facts);
+    if all.len() > MAX_FACTS {
+        all.drain(..all.len() - MAX_FACTS);
+    }
+    let mut t = if sp.trades.is_object() { sp.trades.clone() } else { json!({}) };
+    t["facts"] = Value::Array(all.iter().map(Fact::to_json).collect());
+    sp.trades = t;
+    n
+}
+
 /// The roof framing the roof plans' notes give (the spec's exterior framing, Q6314), as the facts
 /// a truss submittal would give: that the roof is trussed, and the spacing a note read. A key the
 /// trades' documents already give is theirs (a submittal beats a plan note).

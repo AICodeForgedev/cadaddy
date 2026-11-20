@@ -3706,3 +3706,4 @@
 	The Block Editor is already editing "{current}".	O Editor de blocos já está editando "{current}".
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Fontes que o AutoCAD no Windows não tem: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS com portableFonts grava fontes do Windows para as que têm uma.
+	Read Accessory and Casework Schedules	Ler quadros de acessórios e marcenaria

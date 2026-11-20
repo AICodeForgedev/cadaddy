@@ -301,6 +301,9 @@ enum Want {
 struct Filter {
     kind: Option<String>,
     wants: Vec<(String, Want)>,
+    /// When `kind` names a family of a trade's pieces bought by their kind (`door_hardware`):
+    /// the family, and what an atom must meet to be one of its pieces (`wants` and its family).
+    piece: Option<(String, Vec<(String, Want)>)>,
 }
 
 impl Filter {
@@ -325,24 +328,38 @@ impl Filter {
             }
             Some(_) => return Err(bad(cmd, "`where` must be an object: {key: value | \"exists\" | \"missing\"}")),
         }
-        // A family of a trade's pieces bought by their kind (`door_hardware`): the pieces that
-        // say it, whether placed by hand or laid by the build (Q6835).
-        if let Some(family) = kind.as_deref().and_then(super::elementadd::kind_family) {
-            wants.push(("family".to_string(), Want::Is(family)));
-            return Ok(Filter { kind: Some("atom".into()), wants });
-        }
-        Ok(Filter { kind, wants })
+        // A family of a trade's pieces bought by their kind (`door_hardware`): its pieces in
+        // either shape: the atoms that say it as their family, laid by the build or placed by
+        // hand (Q6835), and the elements of that kind, placed before it was a piece family (a
+        // generic element of that name). Never the atoms alone (Q6838).
+        let piece = kind.as_deref().and_then(super::elementadd::kind_family).map(|family| {
+            let mut of_atom = wants.clone();
+            of_atom.push(("family".to_string(), Want::Is(family.clone())));
+            (family, of_atom)
+        });
+        Ok(Filter { kind, wants, piece })
     }
 
-    fn kind_ok(&self, kind: &str) -> bool {
-        self.kind.as_deref().is_none_or(|k| k == kind)
+    /// What an element of `kind` must meet to be found (`None`: its kind is not asked for).
+    fn wants_of(&self, kind: &str) -> Option<&[(String, Want)]> {
+        if self.kind.as_deref().is_none_or(|k| k == kind) {
+            return Some(&self.wants);
+        }
+        let (family, of_atom) = self.piece.as_ref()?;
+        if kind.eq_ignore_ascii_case(family) {
+            Some(&self.wants)
+        } else if kind == "atom" {
+            Some(of_atom)
+        } else {
+            None
+        }
     }
 
     /// Whether an element's properties meet the filter's `where` (what the index answers; the
     /// tests hold it to this).
     #[cfg(test)]
-    fn matches(&self, eff: &[(String, Prop, bool)]) -> bool {
-        self.wants.iter().all(|(key, want)| {
+    fn matches(wants: &[(String, Want)], eff: &[(String, Prop, bool)]) -> bool {
+        wants.iter().all(|(key, want)| {
             let first = |key: &str| eff.iter().find(|(k, p, _)| k.eq_ignore_ascii_case(key) && p.has_value()).map(|(_, p, _)| p);
             let p = first(key);
             // A piece's circuits held ([`HELD_CIRCUITS`]): each one its circuit too.
@@ -633,8 +650,9 @@ fn found(d: &Drawing, f: &Filter) -> Vec<(Handle, String, Option<String>)> {
     let upf = units_per_foot(d);
     let (parts, _) = indexed(d);
     each_element(&parts)
-        .filter(|(_, _, _, r)| f.kind_ok(&r.kind))
-        .filter(|(items, c, i, _)| f.wants.is_empty() || ChunkElements::meets(c.values(items, upf), &f.wants, u32::try_from(*i).unwrap_or(u32::MAX)))
+        .filter(|(items, c, i, r)| {
+            f.wants_of(&r.kind).is_some_and(|w| w.is_empty() || ChunkElements::meets(c.values(items, upf), w, u32::try_from(*i).unwrap_or(u32::MAX)))
+        })
         .map(|(_, _, _, r)| (r.handle, r.kind.clone(), r.level.clone()))
         .collect()
 }
@@ -1123,8 +1141,7 @@ pub(crate) mod tests {
                     });
                 (!volume_of_element).then_some((e, k))
             })
-            .filter(|(_, k)| f.kind_ok(k))
-            .filter(|(e, k)| f.wants.is_empty() || f.matches(&effective(e, k, upf)))
+            .filter(|(e, k)| f.wants_of(k).is_some_and(|w| w.is_empty() || Filter::matches(w, &effective(e, k, upf))))
             .map(|(e, k)| (e.handle, k, level_of(e)))
             .collect()
     }

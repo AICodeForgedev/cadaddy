@@ -49,6 +49,9 @@ const NEAR_IN: f64 = 24.0;
 const PARALLEL_SIN: f64 = 0.02;
 /// A body whose middle is this close (inches) to its wall's centreline stands to neither side.
 const MIDDLE_IN: f64 = 0.05;
+/// How far (inches) past its wall's end a piece laid on it may stand and still go with that end
+/// (an end stud or plate set into the wall it meets).
+const END_REACH_IN: f64 = 12.0;
 /// A face this close (the cosine) to the one stored is the same face.
 const SAME_FACE_COS: f64 = 0.999;
 
@@ -391,6 +394,128 @@ fn face_shift(old: &[Piece], new: &[Piece], b: &Body, inch: f64, hint: Option<Ve
     best.map(|s| po.n * s)
 }
 
+/// How far (plan) the centreline under `b` moved from wall body `old` to `new` (reshaped), across
+/// the wall: for a body standing across the middle of its wall (a stud, a batt: the wall's core).
+fn centre_shift(old: &[Piece], new: &[Piece], b: &Body, inch: f64) -> Option<Vec2> {
+    let slack = SLACK_IN * inch;
+    let (po, _) = old.iter().filter_map(|p| stand(p, b, inch, None).map(|s| (p, s))).min_by(|x, y| x.1.off.total_cmp(&y.1.off))?;
+    let foot = po.a + po.u * (b.c - po.a).dot(po.u).clamp(0.0, po.len);
+    let mut best: Option<f64> = None;
+    for q in new {
+        if q.u.cross(po.u).abs() > PARALLEL_SIN || b.z < q.z0 - slack || b.z > q.z1 + slack {
+            continue;
+        }
+        let t = (foot - q.a).dot(q.u);
+        if t < -slack || t > q.len + slack {
+            continue;
+        }
+        let shift = (q.a + q.u * t - po.a).dot(po.n);
+        if shift.is_finite() && best.is_none_or(|s| shift.abs() < s.abs()) {
+            best = Some(shift);
+        }
+    }
+    best.map(|s| po.n * s)
+}
+
+/// Whether `b` stands across the centreline of the piece of `old` it stands on.
+fn across_middle(old: &[Piece], b: &Body, inch: f64) -> bool {
+    let Some((po, _)) = old.iter().filter_map(|p| stand(p, b, inch, None).map(|s| (p, s))).min_by(|x, y| x.1.off.total_cmp(&y.1.off)) else {
+        return false;
+    };
+    let (lo, hi) = b.pts.iter().map(|q| (*q - po.a).dot(po.n)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, z), s| (a.min(s), z.max(s)));
+    lo < -MIDDLE_IN * inch && hi > MIDDLE_IN * inch
+}
+
+/// How far (plan) a body moves along its wall when the wall's end moved (reshaped from `old` to
+/// `new`): one standing at an end (reaching it from inside, or set past it into the wall it meets)
+/// goes with that end; one left past an end pulled back comes back inside it. A piece running
+/// the whole wall (a plate) is not moved: it is laid again. `None`: neither.
+fn along_shift(old: &[Piece], new: &[Piece], b: &Body, inch: f64) -> Option<Vec2> {
+    let slack = SLACK_IN * inch;
+    // The piece it stands on: across within its body (or against it), along within its run or
+    // past an end by up to [`END_REACH_IN`] (an end stud set into the wall it meets).
+    let reach = END_REACH_IN * inch;
+    let span = |p: &Piece| b.pts.iter().map(|q| (*q - p.a).dot(p.u)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, z), s| (a.min(s), z.max(s)));
+    let po = old
+        .iter()
+        .filter(|p| b.z >= p.z0 - slack && b.z <= p.z1 + slack)
+        .filter(|p| ((b.c - p.a).dot(p.n)).abs() <= p.half + AGAINST_IN * inch)
+        .filter(|p| {
+            let (lo, hi) = span(p);
+            lo >= -reach && hi <= p.len + reach
+        })
+        .min_by(|x, y| ((b.c - x.a).dot(x.n)).abs().total_cmp(&((b.c - y.a).dot(y.n)).abs()))?;
+    let (lo, hi) = span(po);
+    if !(lo.is_finite() && hi.is_finite()) {
+        return None;
+    }
+    // The new piece along the same line nearest across, its ends in the old one's terms.
+    let mid = po.a + po.u * ((lo + hi) / 2.0).clamp(0.0, po.len);
+    let q = new
+        .iter()
+        .filter(|q| q.u.cross(po.u).abs() <= PARALLEL_SIN && b.z >= q.z0 - slack && b.z <= q.z1 + slack)
+        .filter(|q| ((mid - q.a).dot(q.n)).abs() <= q.half + po.half + slack)
+        .min_by(|x, y| {
+            let gap = |q: &Piece| {
+                let (e0, e1) = ((q.a - po.a).dot(po.u), (q.a + q.u * q.len - po.a).dot(po.u));
+                (e0.min(e1) - hi).max(lo - e0.max(e1)).max(0.0)
+            };
+            gap(x).total_cmp(&gap(y))
+        })?;
+    let (e0, e1) = ((q.a - po.a).dot(po.u), (q.a + q.u * q.len - po.a).dot(po.u));
+    let (n0, n1) = (e0.min(e1), e0.max(e1));
+    // At an end: it reaches the end (or past it, set into the wall it meets) from inside.
+    let at_end = hi >= po.len - slack;
+    let at_start = lo <= slack;
+    if at_end && at_start {
+        return None;
+    }
+    let shift = if at_end && (n1 - po.len).abs() > slack / 64.0 {
+        n1 - po.len
+    } else if at_start && n0.abs() > slack / 64.0 {
+        n0
+    } else if hi > n1 + slack / 64.0 {
+        n1 - hi
+    } else if lo < n0 - slack / 64.0 {
+        n0 - lo
+    } else {
+        return None;
+    };
+    shift.is_finite().then(|| po.u * shift)
+}
+
+/// A piece laid on a wall (`piece`, its body) carried with the wall from `old` to `new` (Q6839): the
+/// same move when the wall moved or turned whole; when it was reshaped, across the wall by as far
+/// as the face it stands on moved there (one across the wall's middle, a stud or a batt, as far as
+/// the centreline), and along it with the end it stands at (or back inside an end pulled back
+/// past it). `None`: it stays (the wall did not move under it, or it stands on no piece of
+/// it).
+pub(crate) fn carried(old: &Entity, new: &Entity, piece: &Mesh, upf: f64) -> Option<Mesh> {
+    let (ma, mb) = (mesh_of(old)?, mesh_of(new)?);
+    let inch = upf / 12.0;
+    let tol = inch / 64.0;
+    let mut m = piece.clone();
+    if let Some(r) = rigid(ma, mb, tol) {
+        for v in &mut m.vertices {
+            *v = r.apply(*v);
+        }
+        let moved = piece.vertices.iter().zip(&m.vertices).any(|(a, b)| (*a - *b).len() > tol);
+        return moved.then_some(m);
+    }
+    let bd = body(piece)?;
+    let (po, pn) = (pieces(old, upf), pieces(new, upf));
+    let across = if across_middle(&po, &bd, inch) { centre_shift(&po, &pn, &bd, inch) } else { face_shift(&po, &pn, &bd, inch, None) };
+    let sh = across.unwrap_or(Vec2::ZERO) + along_shift(&po, &pn, &bd, inch).unwrap_or(Vec2::ZERO);
+    if !(sh.is_finite() && sh.len() > tol) {
+        return None;
+    }
+    for v in &mut m.vertices {
+        v.x += sh.x;
+        v.y += sh.y;
+    }
+    Some(m)
+}
+
 fn location_text(m: &Mesh, stacked: Vec2, upf: f64) -> Option<String> {
     let b = body(m)?;
     let c = b.c - stacked;
@@ -602,5 +727,55 @@ mod tests {
             v.y *= 1.25;
         }
         assert!(rigid(&a, &b, 1e-6).is_none());
+    }
+
+    fn wall_entity(a: [f64; 2], b: [f64; 2], t: f64) -> Entity {
+        let mut m = super::super::wallgen::empty_mesh();
+        super::super::wallgen::add_box(&mut m, Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), t, 0.0, 120.0);
+        Entity::new(Handle(0x70), EntityKind::Mesh(m))
+    }
+
+    fn block(x0: f64, x1: f64, y0: f64, y1: f64) -> Mesh {
+        let mut m = super::super::wallgen::empty_mesh();
+        super::super::wallgen::add_box(&mut m, Vec2::new((x0 + x1) / 2.0, y0), Vec2::new((x0 + x1) / 2.0, y1), x1 - x0, 0.0, 96.0);
+        m
+    }
+
+    fn xy_box(m: &Mesh) -> (f64, f64, f64, f64) {
+        m.vertices.iter().fold((f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY), |(a, b, c, d), v| {
+            (a.min(v.x), b.max(v.x), c.min(v.y), d.max(v.y))
+        })
+    }
+
+    #[test]
+    fn a_piece_on_a_wall_is_carried_with_its_face_its_middle_or_its_end() {
+        // A 4 7/8" wall along y (x 0 to 4.875), 0 to 288 long.
+        let old = wall_entity([2.4375, 0.0], [2.4375, 288.0], 4.875);
+        let board = block(4.25, 4.875, 48.0, 96.0);
+        let stud = block(0.625, 4.25, 100.0, 101.25);
+        let end_stud = block(0.625, 4.25, 286.75, 288.0);
+        // Moved 1" whole: everything 1" with it.
+        let moved = wall_entity([3.4375, 0.0], [3.4375, 288.0], 4.875);
+        let b = xy_box(&carried(&old, &moved, &board, 12.0).expect("moved"));
+        assert!((b.0 - 5.25).abs() < 1e-9 && (b.2 - 48.0).abs() < 1e-9, "{b:?}");
+        // Thickened to 5 1/2" about its x 0 face: the far face's board 5/8" out, the stud 5/16".
+        let thick = wall_entity([2.75, 0.0], [2.75, 288.0], 5.5);
+        let b = xy_box(&carried(&old, &thick, &board, 12.0).expect("far face moved"));
+        assert!((b.1 - 5.5).abs() < 1e-9, "{b:?}");
+        let b = xy_box(&carried(&old, &thick, &stud, 12.0).expect("centreline moved"));
+        assert!((b.0 - 0.9375).abs() < 1e-9 && (b.2 - 100.0).abs() < 1e-9, "{b:?}");
+        // Its north end pulled back 12": the end stud goes with it, a stud mid-wall stays.
+        let short = wall_entity([2.4375, 0.0], [2.4375, 276.0], 4.875);
+        let b = xy_box(&carried(&old, &short, &end_stud, 12.0).expect("end moved"));
+        assert!((b.3 - 276.0).abs() < 1e-9 && (b.0 - 0.625).abs() < 1e-9, "{b:?}");
+        assert!(carried(&old, &short, &stud, 12.0).is_none());
+        // One set 3 1/4" past the end into the wall it meets goes with the end too.
+        let set_in = block(0.625, 4.25, 289.75, 291.25);
+        let b = xy_box(&carried(&old, &short, &set_in, 12.0).expect("set-in end stud"));
+        assert!((b.3 - 279.25).abs() < 1e-9, "{b:?}");
+        // A plate the whole wall long is laid again, not slid.
+        assert!(carried(&old, &short, &block(0.625, 4.25, 0.0, 288.0), 12.0).is_none());
+        // Off the wall: nothing to carry it with.
+        assert!(carried(&old, &thick, &block(40.0, 41.0, 100.0, 101.0), 12.0).is_none());
     }
 }

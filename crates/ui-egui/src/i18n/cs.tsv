@@ -3532,3 +3532,4 @@ menu	Modify	Modifikace
 	The Block Editor is already editing "{current}".	Editor bloků již upravuje „{current}“.
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Písma, která AutoCAD ve Windows nemá: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS s portableFonts zapíše písma Windows u těch, která mají náhradu.
+	Read Accessory and Casework Schedules	Načíst výpisy doplňků a nábytku na míru
