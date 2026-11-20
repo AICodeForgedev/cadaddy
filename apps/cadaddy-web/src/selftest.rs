@@ -1,6 +1,7 @@
 //! `?selftest`: the web build tests itself in the browser it runs in, as a user would use it, and
 //! reports to the page that served it (`cargo xtask webtest`): open a DXF and a DWG drawing
-//! (fetched, through the same inbox File ▸ Open uses), draw and undo, save (a browser download),
+//! (fetched, through the same inbox File ▸ Open uses), save the DWG as DWG and reopen what was
+//! downloaded, draw and undo, save (a browser download),
 //! Drawing Recovery of an autosave a closed tab left in browser storage, a walkthrough package
 //! opened in Walk, and autosave writing into browser storage. Each step's result goes to
 //! `selftest/result?data=<JSON>` on the same site, and the page title ends with the summary.
@@ -11,13 +12,13 @@ use cadaddy_ui_egui::CadApp;
 use serde_json::{Value, json};
 use web_sys::js_sys;
 
-/// What the download hook delivered while the test ran: (file name, bytes).
-static SAVED: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+/// What the download hook delivered while the test ran: (file name, contents).
+static SAVED: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
 
 /// The download hook during a selftest: noted, then downloaded as usual.
 pub fn deliver(name: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
     if let Ok(mut s) = SAVED.lock() {
-        s.push((name.to_string(), bytes.len()));
+        s.push((name.to_string(), bytes.to_vec()));
     }
     crate::download::download(name, mime, bytes)
 }
@@ -36,6 +37,7 @@ enum Step {
     Start,
     OpenDxf,
     OpenDwg,
+    SaveDwg,
     Draw,
     Save,
     Recover,
@@ -105,16 +107,10 @@ impl SelfTest {
                 self.next(Step::OpenDxf);
             }
             Step::OpenDxf | Step::OpenDwg => {
-                let (label, then) = if self.step == Step::OpenDxf { ("open DXF", Step::OpenDwg) } else { ("open DWG", Step::Draw) };
+                let (label, then) = if self.step == Step::OpenDxf { ("open DXF", Step::OpenDwg) } else { ("open DWG", Step::SaveDwg) };
                 // The fetched drawing is open and active (another drawing than before).
                 let open = active_uid(app).is_some_and(|u| Some(u) != self.before) && entities(app) > 0;
-                // The web build doesn't read DWG yet: a clear refusal (saying to use DXF) is right too.
-                let refused =
-                    self.step == Step::OpenDwg && app.status.as_ref().is_some_and(|s| s.0.contains("DWG files can't be opened in the web build"));
-                if refused {
-                    self.record(label, true, "refused with a clear message (the web build reads DXF; DWG is a known limit)");
-                    self.next(then);
-                } else if let Some(ok) = self.wait(open, 30.0) {
+                if let Some(ok) = self.wait(open, 30.0) {
                     let why = if ok { String::new() } else { format!(" (status: {})", app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()) };
                     self.record(label, ok, format!("{} with {} objects{why}", title(app), entities(app)));
                     if then == Step::OpenDwg {
@@ -123,6 +119,10 @@ impl SelfTest {
                     }
                     self.next(then);
                 }
+            }
+            Step::SaveDwg => {
+                self.record_dwg_round_trip(app);
+                self.next(Step::Draw);
             }
             Step::Draw => {
                 let before = entities(app);
@@ -137,7 +137,8 @@ impl SelfTest {
                 let before = SAVED.lock().map_or(0, |s| s.len());
                 let r = app.run("saveas", json!({ "path": "Selftest Plan.dxf" }));
                 let got = SAVED.lock().ok().and_then(|s| s.get(before).cloned());
-                let ok = r.is_ok() && got.as_ref().is_some_and(|(n, b)| n.ends_with(".dxf") && *b > 0);
+                let ok = r.is_ok() && got.as_ref().is_some_and(|(n, b)| n.ends_with(".dxf") && !b.is_empty());
+                let got = got.map(|(n, b)| (n, b.len()));
                 self.record("save (download)", ok, format!("{got:?} {:?}", r.err()));
                 self.next(Step::Recover);
             }
@@ -180,6 +181,30 @@ impl SelfTest {
             }
             Step::Done => {}
         }
+    }
+
+    /// The open DWG saved as DWG (a browser download) and the downloaded file opened again: the
+    /// same objects come back.
+    fn record_dwg_round_trip(&mut self, app: &mut CadApp) {
+        let before = entities(app);
+        let start = SAVED.lock().map_or(0, |s| s.len());
+        let r = app.run("saveas", json!({ "path": "Selftest Plan.dwg" }));
+        let got = SAVED.lock().ok().and_then(|s| s.get(start).cloned());
+        let Some((name, bytes)) = got.filter(|(n, b)| n.ends_with(".dwg") && b.starts_with(b"AC10")) else {
+            let status = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+            self.record("save DWG and reopen", false, format!("no DWG downloaded ({:?}; status: {status})", r.err()));
+            return;
+        };
+        let uid = active_uid(app);
+        app.open_bytes("Selftest Plan reopened.dwg", &bytes);
+        let reopened = active_uid(app) != uid;
+        let ok = r.is_ok() && reopened && entities(app) == before;
+        let status = if ok { String::new() } else { format!(" (status: {})", app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()) };
+        self.record(
+            "save DWG and reopen",
+            ok,
+            format!("{name}: {} bytes, {before} objects → reopened {} with {} objects{status}", bytes.len(), title(app), entities(app)),
+        );
     }
 
     /// Drawing Recovery: an autosave a closed tab left (no lock: it stopped) is offered and opens.

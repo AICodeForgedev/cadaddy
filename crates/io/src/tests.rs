@@ -3639,6 +3639,26 @@ fn a_dwg_whose_dxf_form_is_over_the_default_reopens() {
     assert_eq!(dwg_limits(1 << 30).max_dxf_bytes, MAX_DWG_DXF_BYTES);
 }
 
+/// Q156: the web build reads DWG within the browser's limits: no larger a file than it opens at
+/// all (the web app's 256 MB) and no larger a DXF rendition than that, however big the file
+/// (wasm32 memory ends at 4 GB); the desktop keeps its limits. A file over the browser's
+/// rendition limit is refused in plain words, not run out of memory.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_browser_reads_dwg_within_its_open_limit() {
+    let (max_dwg, (floor, ceil)) = dwg_byte_caps_of(true);
+    assert_eq!((max_dwg, floor, ceil), (256 << 20, 256 << 20, 256 << 20));
+    assert_eq!(dwg_byte_caps_of(false), (512 << 20, (1 << 30, MAX_DWG_DXF_BYTES)));
+    assert_eq!(cadaddy_dwg::Limits::HERE, cadaddy_dwg::Limits::DEFAULT);
+    // The browser's rule (rendition limit = ceiling), shrunk under a small file's rendition.
+    let dwg = ac1024_dwg(200);
+    let rendition = cadaddy_dwg::dwg_to_dxf(&dwg).unwrap().len();
+    let d = with_dwg_byte_caps(max_dwg, rendition * 2, rendition * 2, || read(&dwg, "plan.dwg")).unwrap();
+    assert_eq!(d.entity_count(), 200);
+    let e = with_dwg_byte_caps(max_dwg, rendition / 2, rendition / 2, || read(&dwg, "plan.dwg")).unwrap_err().to_string();
+    assert!(e.contains("more than") && e.contains("the limit"), "{e}");
+}
+
 /// Q6280: a DWG larger than CADaddy opens is refused, as with the group codes (both engines),
 /// unless force; within the limit nothing changes.
 #[cfg(not(target_arch = "wasm32"))]
