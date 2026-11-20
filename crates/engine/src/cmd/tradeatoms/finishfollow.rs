@@ -181,7 +181,7 @@ fn follow_changes(before: &Drawing, d: &mut Drawing, sp: &BuildingSpec, ch: &Cha
     let upf = upf_of(sp);
     let inch = upf / 12.0;
     let reach = REACH_IN * inch;
-    let mut focus = Focus { walls: ch.walls.clone(), rooms: ch.rooms.clone(), ceilings: ch.ceilings.clone() };
+    let mut focus = Focus { walls: ch.walls.clone(), rooms: ch.rooms.clone(), ceilings: ch.ceilings.clone(), ..Focus::default() };
     // Rooms, ceilings and walls by level.
     let mut rooms: HashMap<String, Vec<Room>> = HashMap::new();
     let mut ceilings: HashMap<String, Vec<(Handle, Bounds2)>> = HashMap::new();

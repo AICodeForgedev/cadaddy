@@ -3718,3 +3718,4 @@ menu	Modify	Ändra
 	The Block Editor is already editing "{current}".	Blockredigeraren redigerar redan "{current}".
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Teckensnitt som AutoCAD i Windows saknar: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS med portableFonts skriver Windows-teckensnitt för dem som har ett.
+	Read Accessory and Casework Schedules	Läs förteckningar över tillbehör och fast inredning
