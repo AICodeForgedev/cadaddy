@@ -11,11 +11,18 @@ fn help_page(e: &mut E2e) -> Option<String> {
     e.ok("ui.inspect", json!({}))["helpPage"].as_str().map(str::to_string)
 }
 
-/// The centre of the first control labelled `label` whose role is `role`, on screen.
-fn centre(e: &mut E2e, label: &str, role: Option<&str>) -> Option<(f64, f64)> {
-    let x = e.elements().into_iter().find(|x| x["label"].as_str() == Some(label) && role.is_none_or(|r| x["role"].as_str() == Some(r)))?;
+fn rect(x: &Value) -> Option<[f64; 4]> {
     let r: Vec<f64> = x["rect"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
-    let [x, y, w, h] = r.as_slice() else { return None };
+    r.try_into().ok()
+}
+
+/// The centre of the first control labelled `label` whose role is `role` and that nothing covers
+/// (an open menu hides the ribbon buttons under it: the pointer would land on the menu).
+fn centre(e: &mut E2e, label: &str, role: Option<&str>) -> Option<(f64, f64)> {
+    let x = e.elements().into_iter().find(|x| {
+        x["label"].as_str() == Some(label) && role.is_none_or(|r| x["role"].as_str() == Some(r)) && x["visible"] == true
+    })?;
+    let [x, y, w, h] = rect(&x)?;
     Some((x + w / 2.0, y + h / 2.0))
 }
 
@@ -37,13 +44,47 @@ fn f1_over_a_menu_item_opens_its_page() {
     let mut e = E2e::new();
     e.ok("ui.set", json!({ "inWindowMenu": true }));
     assert!(e.click("Modify"), "the Modify menu is shown: {:?}", labels(&mut e));
-    let Some((x, y)) = centre(&mut e, "Erase", None) else { panic!("Modify > Erase is shown: {:?}", labels(&mut e)) };
+    // The menu's Erase, not the ribbon's Erase button (which the open menu may cover).
+    let Some((x, y)) = centre(&mut e, "Erase", Some("menuitem")) else { panic!("Modify > Erase is shown: {:?}", labels(&mut e)) };
     e.ok("ui.move", json!({ "x": x, "y": y }));
     f1(&mut e);
     assert_eq!(e.dialog().as_deref(), Some("commands"));
     assert_eq!(help_page(&mut e).as_deref(), Some("erase"));
     // Nothing was started by F1.
     assert!(e.ok("cmdline.state", json!({}))["running"].is_null());
+}
+
+/// Q6303: with narrower interface fonts (macOS, Windows) the open Modify menu lies over the
+/// ribbon's Erase button, and the test hovered that button: the pointer was on the menu's Clip
+/// submenu. `ui.elements` now says which controls a menu covers, and names menu items as such.
+#[test]
+fn controls_under_an_open_menu_are_not_visible() {
+    let mut e = E2e::new();
+    e.ok("ui.set", json!({ "inWindowMenu": true }));
+    assert!(e.click("Modify"), "the Modify menu is shown: {:?}", labels(&mut e));
+    let all = e.elements();
+    let items: Vec<[f64; 4]> = all.iter().filter(|x| x["role"] == "menuitem").filter_map(rect).collect();
+    assert!(items.len() > 5, "the Modify menu's items are menuitems: {:?}", labels(&mut e));
+    let hidden: Vec<&Value> = all.iter().filter(|x| x["role"] == "menuitem" && x["visible"] != true).collect();
+    assert!(hidden.is_empty(), "the open menu's items are visible: {hidden:?}");
+    // The menu's extent, and every other control whose centre lies inside it.
+    let [x0, y0] = [items.iter().map(|r| r[0]).fold(f64::MAX, f64::min), items.iter().map(|r| r[1]).fold(f64::MAX, f64::min)];
+    let [x1, y1] = [items.iter().map(|r| r[0] + r[2]).fold(f64::MIN, f64::max), items.iter().map(|r| r[1] + r[3]).fold(f64::MIN, f64::max)];
+    let under: Vec<&Value> = all
+        .iter()
+        .filter(|x| x["role"] != "menuitem")
+        .filter(|x| rect(x).is_some_and(|[x, y, w, h]| (x0..=x1).contains(&(x + w / 2.0)) && (y0..=y1).contains(&(y + h / 2.0))))
+        .filter(|x| !x["label"].as_str().is_some_and(|l| l.ends_with('⏵')))
+        .collect();
+    assert!(!under.is_empty(), "the ribbon lies under the open menu");
+    let shown: Vec<&&Value> = under.iter().filter(|x| x["visible"] == true).collect();
+    assert!(shown.is_empty(), "controls under the open menu read visible: {shown:?}");
+    // Closed, the same controls are visible again.
+    e.ok("ui.key", json!({ "key": "Escape" }));
+    pointer_on_canvas(&mut e);
+    let ids: Vec<&Value> = under.iter().map(|x| &x["id"]).collect();
+    let back: Vec<Value> = e.elements().into_iter().filter(|x| ids.contains(&&x["id"])).collect();
+    assert!(!back.is_empty() && back.iter().all(|x| x["visible"] == true), "closed, the controls are visible: {back:?}");
 }
 
 #[test]
@@ -178,3 +219,4 @@ fn the_circle_page_renders() {
         img.save(std::path::Path::new(&dir).join("help_page.png")).unwrap();
     }
 }
+

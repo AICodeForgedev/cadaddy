@@ -9,7 +9,8 @@
 //! - `engine.commands`: every command with menu path, aliases, params and enablement
 //! - `drawing.inspect {entities?, limit?}`: drawing summary and entities (verifies agent work)
 //! - `ui.inspect`: UI state, canvas rect, view, performance
-//! - `ui.elements {label?, role?, focused?}`: observed visible controls and actual egui focus
+//! - `ui.elements {label?, role?, focused?}`: observed controls (`visible` false when off screen
+//!   or under an open menu, popup or window) and actual egui focus
 //! - `ui.menu.list`: the menu tree; `ui.menu.invoke {command}`: like choosing a menu item
 //! - `ui.pointer {x, y, space?: "world"|"screen", button?: left|right, action?: click|move}`
 //! - `ui.click {x, y, shift?, ctrl?}`, `ui.move {x, y}`: real egui pointer input in screen points
@@ -122,6 +123,8 @@ struct Widget {
     enabled: bool,
     visible: bool,
     selected: Option<bool>,
+    /// The layer it was drawn on, to tell when a menu, popup or window covers it ([`covered`]).
+    layer: egui::LayerId,
 }
 
 fn widgets_id() -> egui::Id {
@@ -145,6 +148,7 @@ pub(crate) fn record_widget(ui: &egui::Ui, response: &egui::Response, label: &st
         enabled: response.enabled(),
         visible: ui.is_rect_visible(response.rect),
         selected,
+        layer: ui.layer_id(),
     };
     ui.ctx().data_mut(|data| {
         let widgets = data.get_temp_mut_or_default::<Vec<Widget>>(widgets_id());
@@ -189,6 +193,7 @@ pub(crate) fn observe_drawn(ctx: &egui::Context) {
                 enabled: w.enabled,
                 visible: true,
                 selected: node.toggled().map(|t| t == egui::accesskit::Toggled::True).or(node.is_selected()),
+                layer: w.layer_id,
             });
         }
         out
@@ -213,10 +218,35 @@ fn widgets(ctx: &egui::Context) -> Vec<Widget> {
     ctx.data_mut(|data| data.get_temp::<Vec<Widget>>(widgets_id()).unwrap_or_default())
 }
 
-fn widget_json(widget: &Widget, focused: Option<egui::Id>) -> Value {
+/// Whether a menu, popup or window drawn above `widget` covers its centre, so a click or hover
+/// there reaches that instead (an open Modify menu over a ribbon button: Q6303). Tooltips don't
+/// count (they take no input), and a modal dialog covers everything under it.
+fn covered(ctx: &egui::Context, widget: &Widget) -> bool {
+    let [x, y, w, h] = widget.rect;
+    let centre = egui::pos2(x + w / 2.0, y + h / 2.0);
+    ctx.memory(|memory| {
+        let Some(top) = memory.layer_id_at(centre) else { return false };
+        if top == widget.layer {
+            return false;
+        }
+        if top.order != widget.layer.order {
+            return top.order > widget.layer.order;
+        }
+        // Same order: the later in egui's back-to-front list is drawn on top (a sublayer sits
+        // just above its parent). A layer that isn't an area is drawn under every area.
+        let at = |layer: egui::LayerId| memory.layer_ids().position(|l| l == layer);
+        match (at(top), at(widget.layer)) {
+            (Some(t), Some(l)) => t > l,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    })
+}
+
+fn widget_json(ctx: &egui::Context, widget: &Widget, focused: Option<egui::Id>) -> Value {
     json!({
         "id": format!("{:016x}", widget.id.value()), "label": widget.label, "role": widget.role,
-        "rect": widget.rect, "enabled": widget.enabled, "visible": widget.visible,
+        "rect": widget.rect, "enabled": widget.enabled, "visible": widget.visible && !covered(ctx, widget),
         "selected": widget.selected, "focused": focused == Some(widget.id),
     })
 }
@@ -243,7 +273,7 @@ fn elements(ctx: &egui::Context, params: &Value) -> Value {
                     && params.get("role").and_then(Value::as_str).is_none_or(|role| widget.role == role)
                     && params.get("focused").and_then(Value::as_bool).is_none_or(|value| value == (focused == Some(widget.id)))
             })
-            .map(|widget| widget_json(widget, focused))
+            .map(|widget| widget_json(ctx, widget, focused))
             .collect(),
     )
 }
@@ -328,7 +358,7 @@ const METHODS: &[(&str, &str, &str)] = &[
         "Objects by type, layer (wildcards), space, region, text or block, as handles (paged).",
     ),
     ("ui.inspect", "", "UI state, canvas rect, view, cursor and snap, performance, keyboard focus."),
-    ("ui.elements", "{label?, role?, focused?}", "Observed visible controls with their egui id, rectangle, state and focus."),
+    ("ui.elements", "{label?, role?, focused?}", "Observed controls with their egui id, rectangle, state and focus; visible is false when off screen or under an open menu, popup or window."),
     ("ui.menu.list", "", "The menu tree."),
     ("ui.menu.invoke", "{command}", "Invoke a menu item like a click (interactive)."),
     ("ui.pointer", "{x, y, space?, button?, action?}", "Click or move in the drawing area (world coordinates by default). Right button = Enter."),
