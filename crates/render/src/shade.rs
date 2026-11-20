@@ -664,7 +664,8 @@ pub fn faint_ink(dark: Rgb, bg: Rgb) -> Rgb {
 /// Shadow map size (texels on a side).
 const SHADOW_PX: usize = 2048;
 
-/// Depth towards the sun over the whole scene, for the sun's shadows.
+/// Depth towards the sun over the whole scene or one cascade's slice of the view, for the sun's
+/// shadows.
 struct ShadowMap {
     u: Vec3,
     v: Vec3,
@@ -673,6 +674,9 @@ struct ShadowMap {
     /// Texels per world unit.
     k: f64,
     n: usize,
+    /// Depths are kept less this (the map's nearest-to-the-ground), so f32 holds them finely
+    /// however far the drawing is from its origin.
+    z0: f64,
     depth: Vec<f32>,
     /// Depth slack: a fraction of the scene's depth plus a texel.
     bias: f32,
@@ -680,7 +684,72 @@ struct ShadowMap {
     range: f64,
 }
 
+/// The sun's shadow maps of a view: one per cascade ([`crate::cascade`]: sharp near the front of
+/// the view whatever the model's size), or one over the whole scene when no cascade fits (the
+/// view sees none of it).
+enum SunShadows {
+    Whole(ShadowMap),
+    Cascaded(crate::cascade::Cascades, Vec<ShadowMap>),
+}
+
+impl SunShadows {
+    fn new(scene: &Scene, v: &ShadeView, sun: Vec3) -> Option<SunShadows> {
+        let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(f64::MIN, f64::MIN, f64::MIN));
+        for p in scene.tris.iter().filter(|t| scene.surfaces.get(t.mat as usize).is_none_or(|s| s.opacity > 0.5)).flat_map(|t| t.p) {
+            lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        if lo.x > hi.x {
+            return None;
+        }
+        let Some(c) = crate::cascade::fit(v, sun, lo, hi, SHADOW_PX as u32, None) else {
+            return ShadowMap::new(scene, sun).map(SunShadows::Whole);
+        };
+        let build = |k: &crate::cascade::Cascade| ShadowMap::of_cascade(scene, k);
+        #[cfg(not(target_arch = "wasm32"))]
+        let maps: Vec<ShadowMap> = {
+            use rayon::prelude::*;
+            c.list.par_iter().map(build).collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let maps: Vec<ShadowMap> = c.list.iter().map(build).collect();
+        Some(SunShadows::Cascaded(c, maps))
+    }
+
+    /// How lit by the sun point `p` (normal `n`) is, by the map that holds it: 0 shadowed … 1 lit
+    /// (soft shadows when `tan_half` > 0, [`ShadowMap::lit_soft`]). The point is looked up a
+    /// little off its surface (half the map's bias; a cascade's: a texel and a half) so a
+    /// surface doesn't shade itself.
+    fn lit(&self, p: Vec3, n: Vec3, tan_half: f64) -> f32 {
+        match self {
+            SunShadows::Whole(m) => m.lit_soft(p + n * f64::from(m.bias) * 0.5, tan_half),
+            SunShadows::Cascaded(c, maps) => match c.pick(p).and_then(|i| maps.get(i)) {
+                Some(m) => m.lit_soft(p + n * (1.5 / m.k), tan_half),
+                None => 1.0,
+            },
+        }
+    }
+}
+
 impl ShadowMap {
+    /// The map of one cascade: its square, every opaque triangle drawn into it.
+    fn of_cascade(scene: &Scene, c: &crate::cascade::Cascade) -> ShadowMap {
+        let n = SHADOW_PX;
+        let k = (n as f64 - 2.0) / c.side.max(1e-300);
+        let mut depth = vec![f32::NEG_INFINITY; n * n];
+        for t in &scene.tris {
+            if scene.surfaces.get(t.mat as usize).is_some_and(|s| s.opacity <= 0.5) {
+                continue;
+            }
+            let s = t.p.map(|p| ((p.dot(c.u) - c.lo.0) * k + 1.0, (p.dot(c.v) - c.lo.1) * k + 1.0, p.dot(c.d) - c.zlo));
+            raster_depth(s, &mut depth, n);
+        }
+        let range = (c.zhi - c.zlo).max(1e-9);
+        // A texel of slack (the normal offset does the rest) and the depth's own precision.
+        let bias = (1.0 / k + range * 1e-5) as f32;
+        ShadowMap { u: c.u, v: c.v, d: c.d, lo: c.lo, k, n, z0: c.zlo, depth, bias, range }
+    }
+
     fn new(scene: &Scene, sun: Vec3) -> Option<ShadowMap> {
         let d = sun.normalized();
         let helper = if d.z.abs() < 0.9 { Vec3::Z } else { Vec3::new(1.0, 0.0, 0.0) };
@@ -711,12 +780,12 @@ impl ShadowMap {
         }
         let range = (zhi - zlo).max(1e-9);
         let bias = (range * 2e-3 + 2.0 / k) as f32;
-        Some(ShadowMap { u, v, d, lo, k, n, depth, bias, range })
+        Some(ShadowMap { u, v, d, lo, k, n, z0: 0.0, depth, bias, range })
     }
 
     /// Point `p` in the map: texel coordinates and depth towards the sun.
     fn coords(&self, p: Vec3) -> (f64, f64, f32) {
-        ((p.dot(self.u) - self.lo.0) * self.k + 1.0, (p.dot(self.v) - self.lo.1) * self.k + 1.0, p.dot(self.d) as f32)
+        ((p.dot(self.u) - self.lo.0) * self.k + 1.0, (p.dot(self.v) - self.lo.1) * self.k + 1.0, (p.dot(self.d) - self.z0) as f32)
     }
 
     /// The nearest-to-the-sun depth in texel `(i, j)` (−∞ outside the map).
@@ -895,6 +964,12 @@ impl ScreenTri {
 /// Opaque surfaces go first into a visibility buffer (the nearest triangle at each pixel); the
 /// occlusion is worked out from its depths; then each pixel is lit once.
 fn realistic(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting) -> Raster {
+    realistic_with(scene, v, lit, true)
+}
+
+/// [`realistic`], its sun's shadows by cascades (`cascaded`) or by one map over the whole scene
+/// (how they were drawn before cascades; the tests compare the two).
+fn realistic_with(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting, cascaded: bool) -> Raster {
     use crate::light::{Background, Surface, apply_fog, background_image_pixel, fog_front, shade_occluded, view_background};
     // Which triangle a pixel shows: none (the background).
     const NONE: u32 = u32::MAX;
@@ -919,7 +994,7 @@ fn realistic(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting) -> Rast
     let front = fog_front(lit, v.dir.normalized());
     let mut depth = vec![f32::NEG_INFINITY; w * h];
     let mut owner = vec![NONE; w * h];
-    let shadows = lit.sun.and_then(|(d, _)| ShadowMap::new(scene, d));
+    let shadows = lit.sun.and_then(|(d, _)| if cascaded { SunShadows::new(scene, v, d) } else { ShadowMap::new(scene, d).map(SunShadows::Whole) });
     let tan_half = sun_tan_half(lit.sun_size);
     let view_dir = v.dir.normalized();
     let tris: Vec<ScreenTri> = scene
@@ -963,7 +1038,7 @@ fn realistic(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting) -> Rast
             }
             None => (Surface { base: [lin(tri.color.0), lin(tri.color.1), lin(tri.color.2)], roughness: 0.6, metallic: 0.0 }, 1.0),
         };
-        let sun = shadows.as_ref().map_or(1.0, |m| m.lit_soft(p + n * f64::from(m.bias) * 0.5, tan_half));
+        let sun = shadows.as_ref().map_or(1.0, |m| m.lit(p, n, tan_half));
         // Its back is the side seen when the corners turn clockwise from here.
         let back = (tri.p[1] - tri.p[0]).cross(tri.p[2] - tri.p[0]).dot(n) < 0.0;
         let baked = scene.baked.as_ref().and_then(|bk| bk.at(ti, b[1], b[2], back));
@@ -1727,5 +1802,115 @@ mod tests {
                 }
             }
         }
+    }
+    /// A 200 m square ground and a 0.3 m square post 3 m tall at the origin (metres); the sun
+    /// 40° up in the west, so the post's shadow runs east, its long edges on y = ±0.15 and its
+    /// tip at x = 0.15 + 3 / tan 40°. Sharp shadows. And the view: 6 m tall at 1920 × 1080,
+    /// looking north 45° down, placed so the post stands 5 m behind the front of what the view
+    /// sees (where an orthographic view's camera stands).
+    pub(crate) fn post_field() -> (Scene, crate::light::Lighting, ShadeView) {
+        let mut tris = Vec::new();
+        let grey = Rgb(170, 170, 170);
+        let mut quad = |q: [Vec3; 4]| {
+            tris.push(Tri::plain([q[0], q[1], q[2]], grey));
+            tris.push(Tri::plain([q[0], q[2], q[3]], grey));
+        };
+        let v = Vec3::new;
+        quad([v(-100.0, -100.0, 0.0), v(100.0, -100.0, 0.0), v(100.0, 100.0, 0.0), v(-100.0, 100.0, 0.0)]);
+        let (a, h) = (0.15, 3.0);
+        quad([v(-a, -a, h), v(a, -a, h), v(a, a, h), v(-a, a, h)]);
+        quad([v(-a, -a, 0.0), v(a, -a, 0.0), v(a, -a, h), v(-a, -a, h)]);
+        quad([v(a, -a, 0.0), v(a, a, 0.0), v(a, a, h), v(a, -a, h)]);
+        quad([v(a, a, 0.0), v(-a, a, 0.0), v(-a, a, h), v(a, a, h)]);
+        quad([v(-a, a, 0.0), v(-a, -a, 0.0), v(-a, -a, h), v(-a, a, h)]);
+        let scene = Scene { tris, ..Scene::default() };
+        let mut lit = crate::light::Lighting::of(&cadaddy_doc::Drawing::new_metric(), &Space::Model);
+        let e = 40f64.to_radians();
+        let (_, rgb) = lit.sun.unwrap_or((Vec3::Z, [3.0; 3]));
+        lit.sun = Some((Vec3::new(-e.cos(), 0.0, e.sin()), rgb));
+        lit.sun_size = 0.0;
+        lit.ao = 0.0;
+        let t = 45f64.to_radians();
+        let dir = Vec3::new(0.0, -t.cos(), t.sin());
+        let up = Vec3::new(0.0, t.sin(), t.cos());
+        // The front of the seen box is its top edge at the view's foot: depth (3 - (cy - 3) cos t) / sin t.
+        let cy = 3.0 + (3.0 - 5.0 * t.sin()) / t.cos();
+        let view = ShadeView { dir, right: Vec3::new(1.0, 0.0, 0.0), up, center: Vec2::new(2.0, cy), height: 6.0, width_px: 1920, height_px: 1080 };
+        (scene, lit, view)
+    }
+
+    /// The ground point pixel `(x, y)` (fractional, pixel units from the top left corner) of
+    /// `v` shows.
+    fn ground_at(v: &ShadeView, x: f64, y: f64) -> Vec3 {
+        let px = v.height / f64::from(v.height_px);
+        let a = (x - f64::from(v.width_px) / 2.0) * px + v.center.x;
+        let b = v.center.y - (y - f64::from(v.height_px) / 2.0) * px;
+        let on = v.right * a + v.up * b;
+        on + v.dir * (-on.z / v.dir.z)
+    }
+
+    /// Where the post's shadow (from [`post_field`]) has its edges in `img`: its long edges' y
+    /// at x = 2 m and its tip's x on y = 0, each where the brightness crosses halfway between
+    /// lit ground and shadow (interpolated between pixels).
+    fn post_shadow_edges(img: &Raster, v: &ShadeView) -> (f64, f64, f64) {
+        let luma = |x: usize, y: usize| {
+            let k = (y * img.width as usize + x) * 4;
+            f64::from(img.rgba[k]) * 0.2126 + f64::from(img.rgba[k + 1]) * 0.7152 + f64::from(img.rgba[k + 2]) * 0.0722
+        };
+        let px = v.height / f64::from(v.height_px);
+        // Down the column at x = 2 m: (ground y, brightness), y rising.
+        let col = ((2.0 - v.center.x) / px + f64::from(v.width_px) / 2.0 - 0.5).round() as usize;
+        let mut down: Vec<(f64, f64)> = (0..img.height as usize).map(|r| (ground_at(v, col as f64 + 0.5, r as f64 + 0.5).y, luma(col, r))).collect();
+        down.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Along the row at y = 0: (ground x, brightness).
+        let row = ((v.center.y) / px + f64::from(v.height_px) / 2.0 - 0.5).round() as usize;
+        let row = (0..img.height as usize).min_by(|a, b| {
+            ground_at(v, f64::from(img.width) / 2.0, *a as f64 + 0.5).y.abs().total_cmp(&ground_at(v, f64::from(img.width) / 2.0, *b as f64 + 0.5).y.abs())
+        }).unwrap_or(row);
+        let across: Vec<(f64, f64)> = (0..img.width as usize).map(|c| (ground_at(v, c as f64 + 0.5, row as f64 + 0.5).x, luma(c, row))).collect();
+        let level = |pts: &[(f64, f64)], lo: f64, hi: f64| {
+            let sel: Vec<f64> = pts.iter().filter(|p| p.0 >= lo && p.0 <= hi).map(|p| p.1).collect();
+            sel.iter().sum::<f64>() / sel.len().max(1) as f64
+        };
+        let (sunny, shade) = (level(&down, 0.6, 1.2), level(&down, -0.05, 0.05));
+        assert!(sunny > shade + 20.0, "lit {sunny} shadow {shade}");
+        let half = (sunny + shade) / 2.0;
+        // The first crossing of `half` in `pts` from `from` on, going up (or down) its first value.
+        let cross = |pts: &[(f64, f64)], from: f64, rising: bool| -> f64 {
+            let it: Vec<&(f64, f64)> = if rising { pts.iter().filter(|p| p.0 >= from).collect() } else { pts.iter().rev().filter(|p| p.0 <= from).collect() };
+            for w in it.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                if (a.1 - half) * (b.1 - half) <= 0.0 && a.1 != b.1 {
+                    return a.0 + (b.0 - a.0) * (half - a.1) / (b.1 - a.1);
+                }
+            }
+            f64::NAN
+        };
+        (cross(&down, 0.0, false), cross(&down, 0.0, true), cross(&across, 2.0, true))
+    }
+
+    /// Cascaded shadow maps place a shadow's edge near the front of a big scene's view within
+    /// 5 cm of where it truly falls; one map over the whole 200 m scene misses it by more.
+    #[test]
+    fn cascades_place_shadow_edges_near_the_viewer() {
+        let (scene, lit, view) = post_field();
+        let c = crate::cascade::fit(&view, lit.sun.unwrap().0, Vec3::new(-100.0, -100.0, 0.0), Vec3::new(100.0, 100.0, 3.0), SHADOW_PX as u32, None).unwrap();
+        assert!((c.front - 5.0).abs() < 0.01, "the post stands {} behind the view's front", c.front);
+        let truth = (-0.15, 0.15, 0.15 + 3.0 / 40f64.to_radians().tan());
+        let miss = |e: (f64, f64, f64)| {
+            let m = [(e.0 - truth.0).abs(), (e.1 - truth.1).abs(), (e.2 - truth.2).abs()];
+            if m.iter().any(|x| x.is_nan()) { f64::INFINITY } else { m.iter().copied().fold(0.0, f64::max) }
+        };
+        let (sharp, coarse) = (realistic_with(&scene, &view, &lit, true), realistic_with(&scene, &view, &lit, false));
+        if let Ok(dir) = std::env::var("CDY_RENDER_DUMP") {
+            for (name, img) in [("cascaded", &sharp), ("one-map", &coarse)] {
+                std::fs::write(format!("{dir}/post-{name}.png"), img.encode_png().unwrap_or_default()).unwrap();
+            }
+        }
+        let (cascaded, whole) = (post_shadow_edges(&sharp, &view), post_shadow_edges(&coarse, &view));
+        eprintln!("edges: cascaded {cascaded:?} (miss {:.4} m), one map {whole:?} (miss {:.4} m), true {truth:?}", miss(cascaded), miss(whole));
+        assert!(miss(cascaded) <= 0.05, "cascaded {cascaded:?} vs {truth:?}");
+        assert!(miss(whole) > 0.05, "one map {whole:?} vs {truth:?}");
+        assert!(miss(whole) > miss(cascaded) * 2.0);
     }
 }
