@@ -1,28 +1,31 @@
 //! Walk mode drawn by the CPU, when there is no usable GPU (no wgpu device, a GPU error, or the
 //! CPU forced: see `gpucaps`). The same picture as the GPU's shader in a simpler form: triangles
-//! clipped at the near plane in clip space, a depth buffer, the shader's lighting and fog, the
-//! cut height, one-sided ceilings, and the edges drawn a hair in front.
+//! clipped at the near plane in clip space, a depth buffer, the shader's lighting (baked light
+//! where the drawing has it, per pixel) and fog, the cut height, one-sided ceilings, and the edges
+//! drawn a hair in front.
 //!
 //! Clipping against the near plane in homogeneous coordinates follows I. E. Sutherland and
 //! G. W. Hodgman, "Reentrant Polygon Clipping", CACM 17(1), 1974; filling uses edge functions
 //! (J. Pineda, "A Parallel Algorithm for Polygon Rasterization", SIGGRAPH 1988).
 
+use cadaddy_engine::cmd::lightbake::WalkLight;
 use cadaddy_walk3d::{Mat4, Scene, V3, Walker};
 
 /// Most pixels the CPU draws a frame at (the view is scaled up to its size).
 pub const MAX_PIXELS: u32 = 640 * 400;
 
-/// A point in clip space with its world position.
+/// A point in clip space with its world position and its place in the baked light's atlas.
 #[derive(Clone, Copy)]
 struct Cv {
     c: [f64; 4],
     w: [f64; 3],
+    uv: [f64; 2],
 }
 
-fn clip(m: &Mat4, p: [f32; 3]) -> Cv {
+fn clip(m: &Mat4, p: [f32; 3], uv: [f32; 2]) -> Cv {
     let (x, y, z) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
     let r = |i: usize| m.0[i][0] * x + m.0[i][1] * y + m.0[i][2] * z + m.0[i][3];
-    Cv { c: [r(0), r(1), r(2), r(3)], w: [x, y, z] }
+    Cv { c: [r(0), r(1), r(2), r(3)], w: [x, y, z], uv: [f64::from(uv[0]), f64::from(uv[1])] }
 }
 
 fn lerp(a: &Cv, b: &Cv, t: f64) -> Cv {
@@ -30,6 +33,7 @@ fn lerp(a: &Cv, b: &Cv, t: f64) -> Cv {
     Cv {
         c: [l(a.c[0], b.c[0]), l(a.c[1], b.c[1]), l(a.c[2], b.c[2]), l(a.c[3], b.c[3])],
         w: [l(a.w[0], b.w[0]), l(a.w[1], b.w[1]), l(a.w[2], b.w[2])],
+        uv: [l(a.uv[0], b.uv[0]), l(a.uv[1], b.uv[1])],
     }
 }
 
@@ -61,13 +65,15 @@ fn lin_to_srgb(v: f64) -> u8 {
     (s * 255.0).round() as u8
 }
 
-/// The frame: `size` pixels (call with a size within [`MAX_PIXELS`]), as sRGB RGBA.
-pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> egui::ColorImage {
+/// The frame: `size` pixels (call with a size within [`MAX_PIXELS`]), as sRGB RGBA. `light`: the
+/// drawing's baked light on `scene`'s triangles ([`WalkLight`]); those that have it are lit by it
+/// in place of Walk's fixed light.
+pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32, light: Option<&WalkLight>) -> egui::ColorImage {
     let (w, h) = (size.0.max(1) as usize, size.1.max(1) as usize);
     let aspect = w as f64 / h as f64;
     let m = walker.view_proj(aspect);
     let eye = walker.eye;
-    let light = V3 { x: 0.35, y: 0.75, z: 0.55 }.norm();
+    let sun = V3 { x: 0.35, y: 0.75, z: 0.55 }.norm();
     let bg = [0.63, 0.69, 0.76];
     let fog_col = [srgb_to_lin(209), srgb_to_lin(217), srgb_to_lin(227)];
     let mut color = vec![[lin_to_srgb(bg[0]), lin_to_srgb(bg[1]), lin_to_srgb(bg[2]), 255u8]; w * h];
@@ -82,7 +88,7 @@ pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> e
         ((v.c[0] * iw + 1.0) * 0.5 * w as f64, (1.0 - v.c[1] * iw) * 0.5 * h as f64, v.c[2] * iw)
     };
     let cut = f64::from(cut_z);
-    for t in scene.tris.as_chunks::<3>().0.iter().take(5_000_000) {
+    for (ti, t) in scene.tris.as_chunks::<3>().0.iter().enumerate().take(5_000_000) {
         let (a, b, c) = (&t[0], &t[1], &t[2]);
         // The cut and one-sided ceilings, per triangle (the shader decides per fragment).
         let zmin = f64::from(a.p[2].min(b.p[2]).min(c.p[2]));
@@ -93,13 +99,23 @@ pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> e
         if n.z < -0.9 && eye.z > zmin {
             continue;
         }
-        let lit = 0.38 + 0.62 * n.dot(light).abs();
-        let base = [srgb_to_lin(a.c[0]) * lit, srgb_to_lin(a.c[1]) * lit, srgb_to_lin(a.c[2]) * lit];
-        let poly = near_clip(&[clip(&m, a.p), clip(&m, b.p), clip(&m, c.p)]);
+        let albedo = [srgb_to_lin(a.c[0]), srgb_to_lin(a.c[1]), srgb_to_lin(a.c[2])];
+        let lit = 0.38 + 0.62 * n.dot(sun).abs();
+        let base = albedo.map(|x| x * lit);
+        // Baked light: its cell on the side the eye is on.
+        let baked = light.and_then(|l| Some((l, l.corners.get(ti).copied().flatten()?)));
+        let centre = V3 {
+            x: f64::from(a.p[0] + b.p[0] + c.p[0]) / 3.0,
+            y: f64::from(a.p[1] + b.p[1] + c.p[1]) / 3.0,
+            z: f64::from(a.p[2] + b.p[2] + c.p[2]) / 3.0,
+        };
+        let back = n.dot(V3 { x: eye.x - centre.x, y: eye.y - centre.y, z: eye.z - centre.z }) < 0.0;
+        let uv = |k: usize| baked.map_or([0.0; 2], |(_, cs)| cs.get(k).map_or([0.0; 2], |c| if back { [c[2], c[3]] } else { [c[0], c[1]] }));
+        let poly = near_clip(&[clip(&m, a.p, uv(0)), clip(&m, b.p, uv(1)), clip(&m, c.p, uv(2))]);
         if poly.len() < 3 {
             continue;
         }
-        let pts: Vec<((f64, f64, f64), [f64; 3])> = poly.iter().map(|v| (to_screen(v), v.w)).collect();
+        let pts: Vec<((f64, f64, f64), [f64; 3], [f64; 2], f64)> = poly.iter().map(|v| (to_screen(v), v.w, v.uv, 1.0 / v.c[3])).collect();
         for k in 1..pts.len() - 1 {
             let (p0, p1, p2) = (pts[0], pts[k], pts[k + 1]);
             let area = (p1.0.0 - p0.0.0) * (p2.0.1 - p0.0.1) - (p2.0.0 - p0.0.0) * (p1.0.1 - p0.0.1);
@@ -112,6 +128,15 @@ pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> e
             let mid = [(p0.1[0] + p1.1[0] + p2.1[0]) / 3.0, (p0.1[1] + p1.1[1] + p2.1[1]) / 3.0, (p0.1[2] + p1.1[2] + p2.1[2]) / 3.0];
             let col = fog(base, mid);
             let rgba = [lin_to_srgb(col[0]), lin_to_srgb(col[1]), lin_to_srgb(col[2]), 255];
+            // Baked: per pixel, the atlas place interpolated for the perspective.
+            let shade = |w0: f64, w1: f64, w2: f64| {
+                let (l, _) = baked?;
+                let iw = w0 * p0.3 + w1 * p1.3 + w2 * p2.3;
+                let at = |k: usize| ((w0 * p0.2[k] * p0.3 + w1 * p1.2[k] * p1.3 + w2 * p2.2[k] * p2.3) / iw) as f32;
+                let f = WalkLight::factor(l.gain, l.sample([at(0), at(1)]));
+                let col = fog([albedo[0] * f64::from(f[0]), albedo[1] * f64::from(f[1]), albedo[2] * f64::from(f[2])], mid);
+                Some([lin_to_srgb(col[0]), lin_to_srgb(col[1]), lin_to_srgb(col[2]), 255])
+            };
             for y in y0..y1 {
                 for x in x0..x1 {
                     let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
@@ -126,7 +151,7 @@ pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> e
                         && z < *dz
                     {
                         *dz = z;
-                        *px = rgba;
+                        *px = shade(w0, w1, w2).unwrap_or(rgba);
                     }
                 }
             }
@@ -138,7 +163,7 @@ pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> e
         if f64::from(a.p[2].min(b.p[2])) > cut {
             continue;
         }
-        let seg = near_clip(&[clip(&m, a.p), clip(&m, b.p)]);
+        let seg = near_clip(&[clip(&m, a.p, [0.0; 2]), clip(&m, b.p, [0.0; 2])]);
         let [p, q] = match seg.as_slice() {
             [p, q] | [p, q, _] => [*p, *q],
             _ => continue,
@@ -194,17 +219,17 @@ mod tests {
         w.eye = V3 { x: 0.0, y: 0.0, z: 5.5 };
         w.yaw = 0.0;
         w.pitch = 0.0;
-        let img = render(&s, &w, (64, 40), 1000.0);
+        let img = render(&s, &w, (64, 40), 1000.0, None);
         let centre = img.pixels[20 * 64 + 32];
         assert!(centre.r() > centre.b() + 40, "the red wall fills the view: {centre:?}");
         // Behind the walker: sky only.
         w.yaw = std::f64::consts::PI;
-        let img = render(&s, &w, (64, 40), 1000.0);
+        let img = render(&s, &w, (64, 40), 1000.0, None);
         let c = img.pixels[20 * 64 + 32];
         assert!(c.b() > c.r(), "sky: {c:?}");
         // Cut away below the eye: the wall is gone.
         w.yaw = 0.0;
-        let img = render(&s, &w, (64, 40), -20.0);
+        let img = render(&s, &w, (64, 40), -20.0, None);
         assert!(img.pixels[20 * 64 + 32].b() > img.pixels[20 * 64 + 32].r());
         assert_eq!(frame_size((1280, 800)), (640, 400));
         assert_eq!(frame_size((320, 200)), (320, 200));

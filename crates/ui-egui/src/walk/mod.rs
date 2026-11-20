@@ -16,6 +16,7 @@ pub mod gpu;
 
 use crate::CadApp;
 use cadaddy_doc::{Drawing, EntityKind, Handle};
+use cadaddy_engine::cmd::lightbake::{WalkBake, WalkLight};
 use cadaddy_walk3d::{DeviceInfo, DimKind, Ground, Owner, Pose, Room, Rules, Scene, TourPath, Tours, Walker, derive_set, measure, pick, rooms};
 use egui_wgpu::wgpu;
 use std::collections::BTreeSet;
@@ -37,6 +38,8 @@ pub struct Building {
     pub scene: Scene,
     /// Sheets that could not be read (their floors are empty).
     pub problems: Vec<String>,
+    /// The open drawing's baked light (LIGHTBAKE) on its objects, where it has a lightmap.
+    pub light: Option<Arc<WalkBake>>,
 }
 
 impl Building {
@@ -71,13 +74,30 @@ impl Building {
 
     /// Derive the building for `doc` (saved at `path`, if it has been): from the drawing's
     /// building spec when it has one (its stairs and ramps included), else from the rules file.
-    /// A sheet that is this drawing's own file uses the open drawing, unsaved edits included.
+    /// A sheet that is this drawing's own file uses the open drawing, unsaved edits included. The
+    /// drawing's baked light comes with it: carried in the drawing (a .cdy file or a walkthrough
+    /// package, or baked since it was opened) or found beside its file.
     pub fn load(doc: Arc<Drawing>, path: Option<&Path>) -> Result<Building, String> {
+        let mut b = Building::derive(Arc::clone(&doc), path)?;
+        b.light = cadaddy_engine::cmd::lightbake::stored(&doc, path)
+            .and_then(|map| WalkBake::of(&doc, Arc::new(map), b.scene.units_per_foot))
+            .map(Arc::new);
+        Ok(b)
+    }
+
+    fn derive(doc: Arc<Drawing>, path: Option<&Path>) -> Result<Building, String> {
         // An IFC model: its own objects, storeys as levels (no plans to read).
         if doc.building_spec.is_none()
             && let Some(scene) = cadaddy_engine::cmd::ifcmodel::walk_scene(&doc)
         {
-            return Ok(Building { drawings: vec![doc], rules: Rules::fallback(), rules_from: "the IFC model".into(), scene, problems: Vec::new() });
+            return Ok(Building {
+                drawings: vec![doc],
+                rules: Rules::fallback(),
+                rules_from: "the IFC model".into(),
+                scene,
+                problems: Vec::new(),
+                light: None,
+            });
         }
         if let Some(spec) = doc.building_spec.as_deref().and_then(|t| cadaddy_walk3d::BuildingSpec::from_json(t).ok()) {
             let mut b = Building::with_rules(doc, path, spec.to_rules(), path.map(Path::to_path_buf))?;
@@ -123,7 +143,7 @@ impl Building {
             Some(f) => f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             None => "built-in defaults (no .walk.json beside the drawing)".into(),
         };
-        Ok(Building { drawings, rules, rules_from, scene, problems })
+        Ok(Building { drawings, rules, rules_from, scene, problems, light: None })
     }
 
     /// The level to start on: the first one drawn on the open drawing (opening A112 starts on
@@ -195,6 +215,10 @@ pub struct Walk {
     pub walls_on: bool,
     /// The scene as drawn and picked: the building's, less hidden device types (and walls).
     view: Scene,
+    /// The baked light on the building's scene (drawn by the CPU) and on the drawn scene (by the
+    /// GPU).
+    pub light: Option<WalkLight>,
+    view_light: Option<WalkLight>,
     /// Device types with their counts and colours, most common first.
     types: Vec<(String, usize, [u8; 3])>,
     /// What the walker stands on.
@@ -280,6 +304,8 @@ impl Walk {
             hidden_types: BTreeSet::new(),
             walls_on: true,
             view: Scene::default(),
+            light: None,
+            view_light: None,
             types: Vec::new(),
             ground: Ground::default(),
             rooms: Vec::new(),
@@ -428,6 +454,8 @@ impl Walk {
         {
             self.view = crate::fourdpalette::stage_walk(&self.view, d, f);
         }
+        self.light = b.light.as_ref().map(|l| l.light(&b.scene));
+        self.view_light = b.light.as_ref().map(|l| l.light(&self.view));
         self.uploaded = false;
     }
 
@@ -1023,7 +1051,7 @@ fn viewport(walk: &mut Walk, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderSta
         }
         let g = walk.gpu.get_or_insert_with(|| gpu::Gpu::new(&rs.device, samples));
         if !walk.uploaded {
-            g.upload(&rs.device, &walk.view);
+            g.upload(&rs.device, &rs.queue, &walk.view, walk.view_light.as_ref());
             walk.uploaded = true;
         }
         // While the walker moves or looks around on a GPU that can't hold the frame rate: a
@@ -1048,7 +1076,7 @@ fn viewport(walk: &mut Walk, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderSta
     } else {
         // No usable GPU: the CPU draws a smaller frame, shown scaled up.
         let small = cpu::frame_size(size);
-        let img = cpu::render(s, &walk.walker, small, cut_z(s, &walk.walker, walk.cut));
+        let img = cpu::render(s, &walk.walker, small, cut_z(s, &walk.walker, walk.cut), walk.light.as_ref());
         match &mut walk.cpu_texture {
             Some(t) => t.set(img, egui::TextureOptions::LINEAR),
             None => walk.cpu_texture = Some(ctx.load_texture("walk_cpu", img, egui::TextureOptions::LINEAR)),
@@ -1229,6 +1257,119 @@ pub fn ft_in(ft: f64) -> String {
 mod tests {
     use super::*;
 
+    /// A closed room as an IFC model (millimetres, 4 m × 5 m × 3 m; one window 2 m wide in its
+    /// south wall, the noon sun through it), baked by LIGHTBAKE.
+    fn baked_room() -> Arc<Drawing> {
+        use cadaddy_doc::{Common, Mesh, MeshFace, MeshKind, RawTag, Space};
+        use cadaddy_geom::Vec3;
+        let mut d = Drawing::new_metric();
+        d.sun.on = true;
+        d.sun.minutes = 13 * 60;
+        let v = |x: f64, y: f64, z: f64| Vec3::new(x * 1000.0, y * 1000.0, z * 1000.0);
+        let quads = |qs: &[[Vec3; 4]]| {
+            let faces = (0..qs.len() as u32).map(|k| MeshFace { v: vec![4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3], hidden: 0 }).collect();
+            Mesh { vertices: qs.iter().flatten().copied().collect(), faces, kind: MeshKind::Polyface }
+        };
+        let objects = [
+            ("Slab", quads(&[[v(0.0, 0.0, 0.0), v(4.0, 0.0, 0.0), v(4.0, 5.0, 0.0), v(0.0, 5.0, 0.0)]])),
+            ("Covering", quads(&[[v(0.0, 0.0, 3.0), v(4.0, 0.0, 3.0), v(4.0, 5.0, 3.0), v(0.0, 5.0, 3.0)]])),
+            ("Wall", quads(&[[v(4.0, 0.0, 0.0), v(4.0, 5.0, 0.0), v(4.0, 5.0, 3.0), v(4.0, 0.0, 3.0)]])),
+            ("Wall", quads(&[[v(4.0, 5.0, 0.0), v(0.0, 5.0, 0.0), v(0.0, 5.0, 3.0), v(4.0, 5.0, 3.0)]])),
+            ("Wall", quads(&[[v(0.0, 5.0, 0.0), v(0.0, 0.0, 0.0), v(0.0, 0.0, 3.0), v(0.0, 5.0, 3.0)]])),
+            (
+                "Wall",
+                quads(&[
+                    [v(0.0, 0.0, 0.0), v(4.0, 0.0, 0.0), v(4.0, 0.0, 0.9), v(0.0, 0.0, 0.9)],
+                    [v(0.0, 0.0, 2.4), v(4.0, 0.0, 2.4), v(4.0, 0.0, 3.0), v(0.0, 0.0, 3.0)],
+                    [v(0.0, 0.0, 0.9), v(1.0, 0.0, 0.9), v(1.0, 0.0, 2.4), v(0.0, 0.0, 2.4)],
+                    [v(3.0, 0.0, 0.9), v(4.0, 0.0, 0.9), v(4.0, 0.0, 2.4), v(3.0, 0.0, 2.4)],
+                ]),
+            ),
+        ];
+        for (k, (class, m)) in objects.into_iter().enumerate() {
+            let tag = |code: i32, value: String| RawTag { code, value };
+            let xdata = vec![
+                tag(1001, "CADADDY_IFC".into()),
+                tag(1000, class.into()),
+                tag(1000, format!("0Room{k:017}")),
+                tag(1000, format!("{class} {k}")),
+                tag(1000, "level:Level 1".into()),
+                tag(1000, "elevation:0".into()),
+            ];
+            let common =
+                Common { color: cadaddy_doc::color::Color::True(cadaddy_doc::color::Rgb(180, 180, 180)), xdata: xdata.into(), ..Common::default() };
+            d.add(&Space::Model, common, EntityKind::Mesh(m)).unwrap();
+        }
+        let mut s = cadaddy_engine::Session::empty();
+        s.open_drawing(d, "Room", None);
+        s.execute("lightbake", &serde_json::json!({"quality": "draft", "texel": 250})).unwrap();
+        Arc::clone(&s.state().unwrap().doc)
+    }
+
+    /// Mean linear light of the pixels within 3 of where floor point `(x, y)` (metres) shows.
+    fn floor_light(rgba: &[u8], size: (u32, u32), w: &Walker, (x, y): (f64, f64)) -> f64 {
+        let m = w.view_proj(f64::from(size.0) / f64::from(size.1));
+        let p = [x / 0.3048, y / 0.3048, 0.0, 1.0];
+        let c = |i: usize| (0..4).map(|k| m.0[i][k] * p[k]).sum::<f64>();
+        let (px, py) = (((c(0) / c(3) + 1.0) * 0.5 * f64::from(size.0)) as i64, ((1.0 - c(1) / c(3)) * 0.5 * f64::from(size.1)) as i64);
+        let (mut sum, mut n) = (0.0, 0.0);
+        for yy in py - 3..=py + 3 {
+            for xx in px - 3..=px + 3 {
+                let i = (yy * i64::from(size.0) + xx) as usize * 4;
+                let lin = |b: u8| (f64::from(b) / 255.0).powf(2.2);
+                sum += (lin(rgba[i]) + lin(rgba[i + 1]) + lin(rgba[i + 2])) / 3.0;
+                n += 1.0;
+            }
+        }
+        sum / n
+    }
+
+    #[test]
+    fn walk_lights_a_baked_room_by_its_bake() {
+        let b = Building::load(baked_room(), None).unwrap();
+        let light = b.light.as_ref().expect("the bake comes with the drawing").light(&b.scene);
+        // Every triangle of the room (9 quads) has its baked light.
+        assert_eq!((b.scene.owners.len(), light.lit), (18, 18));
+        let scene = b.scene.clone();
+        let walk = Walk::new(b, 0);
+        assert_eq!((walk.light.as_ref().map(|l| l.lit), walk.view_light.as_ref().map(|l| l.lit)), (Some(18), Some(18)));
+        // Flying high over the room looking down, everything above 2 m cut away: the floor by
+        // the window (in the sill's shade) and in the far corner.
+        let mut w = walk.walker.clone();
+        w.eye = cadaddy_walk3d::V3 { x: 2.0 / 0.3048, y: 2.5 / 0.3048, z: 40.0 };
+        (w.yaw, w.pitch) = (std::f64::consts::FRAC_PI_2, -1.45);
+        let (size, cut) = ((160, 160), (2.0 / 0.3048) as f32);
+        let (by_window, corner) = ((2.0, 0.4), (3.7, 4.6));
+        let ratio = |rgba: &[u8]| floor_light(rgba, size, &w, by_window) / floor_light(rgba, size, &w, corner);
+        let bytes = |img: egui::ColorImage| img.pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<u8>>();
+        // Walk's own light: one floor, one light (the fog a hair apart).
+        let plain = ratio(&bytes(cpu::render(&scene, &w, size, cut, None)));
+        assert!((0.95..=1.05).contains(&plain), "{plain}");
+        // The bake: the floor by the window at least 1.4 times as light as in the far corner (the
+        // bake holds ~2.4 times; Walk eases the brightest: ~1.6).
+        let lit_img = cpu::render(&scene, &w, size, cut, Some(&light));
+        // CADADDY_WALK_SHOTS=<folder>: the frames as PNGs, to look at.
+        if let Ok(dir) = std::env::var("CADADDY_WALK_SHOTS") {
+            for (name, img) in [("plain", cpu::render(&scene, &w, size, cut, None)), ("baked", lit_img.clone())] {
+                let _ = image::RgbaImage::from_raw(size.0, size.1, bytes(img)).map(|i| i.save(Path::new(&dir).join(format!("walk-{name}.png"))));
+            }
+        }
+        let baked = ratio(&bytes(lit_img));
+        assert!(baked >= 1.4, "by the window / far corner: {baked}");
+        // The GPU draws the same.
+        let rs = egui_kittest::wgpu::create_render_state(egui_kittest::wgpu::default_wgpu_setup(), Default::default());
+        let mut g = gpu::Gpu::new(&rs.device, 1);
+        let frame = gpu::Frame { view_proj: w.view_proj(1.0).to_gpu(), eye: w.eye.f32(), cut_z: cut, fog_ft: 400.0 };
+        let mut shot = |l: Option<&WalkLight>| {
+            g.upload(&rs.device, &rs.queue, &scene, l);
+            g.render(&rs.device, &rs.queue, size, &frame);
+            ratio(&g.read_rgba(&rs.device, &rs.queue).unwrap().2)
+        };
+        let (gpu_plain, gpu_baked) = (shot(None), shot(Some(&light)));
+        assert!((0.95..=1.05).contains(&gpu_plain), "{gpu_plain}");
+        assert!(gpu_baked >= 1.4 && (gpu_baked - baked).abs() <= 0.1 * baked, "GPU {gpu_baked}, CPU {baked}");
+    }
+
     #[test]
     fn feet_inches() {
         assert_eq!(ft_in(19.6458), "19'-8\"");
@@ -1259,7 +1400,7 @@ mod tests {
             push(h, "E-DEVC", EntityKind::Insert(serde_json::from_value(ins).unwrap_or_else(|e| panic!("{e}"))));
         }
         let scene = derive_set(&[&d], &rules);
-        let b = Building { drawings: vec![Arc::new(d)], rules, rules_from: String::new(), scene, problems: Vec::new() };
+        let b = Building { drawings: vec![Arc::new(d)], rules, rules_from: String::new(), scene, problems: Vec::new(), light: None };
         let tris_of = |s: &Scene, h: u64| s.owners.iter().filter(|o| o.handle == Handle(h)).count();
         let all = visible(&b, &BTreeSet::new(), true, None);
         assert!(tris_of(&all, 1) > 0 && tris_of(&all, 2) > 0 && tris_of(&all, 3) > 0);
@@ -1289,7 +1430,7 @@ mod tests {
             d.model.push(e);
         }
         let scene = derive_set(&[&d], &rules);
-        let b = Building { drawings: vec![Arc::new(d)], rules, rules_from: String::new(), scene, problems: Vec::new() };
+        let b = Building { drawings: vec![Arc::new(d)], rules, rules_from: String::new(), scene, problems: Vec::new(), light: None };
         let tris_of = |s: &Scene, h: u64| s.owners.iter().filter(|o| o.handle == Handle(h)).count();
         let all = visible(&b, &BTreeSet::new(), true, None);
         assert!(tris_of(&all, 1) > 0 && tris_of(&all, 2) > 0);
@@ -1324,7 +1465,14 @@ mod tests {
             let mut d = d.clone();
             d.building_spec =
                 Some(serde_json::json!({"coord_sectionbox": {"on": on, "min": [900, -100, -1000], "max": [1500, 100, 100000]}}).to_string()).into();
-            Building { drawings: vec![Arc::new(d)], rules: rules.clone(), rules_from: String::new(), scene: scene.clone(), problems: Vec::new() }
+            Building {
+                drawings: vec![Arc::new(d)],
+                rules: rules.clone(),
+                rules_from: String::new(),
+                scene: scene.clone(),
+                problems: Vec::new(),
+                light: None,
+            }
         };
         let b = with_box(true);
         let all = visible(&b, &BTreeSet::new(), true, None);
