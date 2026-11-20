@@ -777,3 +777,223 @@ fn a_grid_the_other_sheets_put_elsewhere_is_reported() {
     }
     assert_eq!(l1["offByOtherSheets"], json!([{"label": "C", "sheets": 2, "off_in": 18.0}]), "{l1}");
 }
+
+// ─── fix-grid-bubble-jogged-leader ─────────────────────────────────────────
+
+/// How a test plan draws its jogged grid.
+#[derive(Clone, Copy, Default)]
+struct Jog {
+    /// Grid lines drawn as dashes (separate short lines), else one long line each.
+    dashed: bool,
+    /// How far grid 2's bubble stands east of its line.
+    shift: f64,
+    /// The leader from the displaced bubble to its line: none, two lines, or one polyline.
+    leader: Leader,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Leader {
+    #[default]
+    None,
+    Lines,
+    Polyline,
+}
+
+/// Grid line from `a` up to y 480: dashes of 24" with 6" gaps, or one line.
+fn grid_run(s: &mut Session, a: [f64; 2], dashed: bool) {
+    if !dashed {
+        line(s, a, [a[0], 480.0]);
+        return;
+    }
+    let mut y = a[1];
+    while y + 24.0 <= 480.0 {
+        line(s, [a[0], y], [a[0], y + 24.0]);
+        y += 30.0;
+    }
+}
+
+/// A plan at `o`: vertical grids 1–3 150" apart (x 0, 150, 300) bubbled below (y −96, r 18), grid
+/// 2's bubble `j.shift` east of its line and joined to it by `j.leader`; horizontal grids A and B
+/// (y 0 and 240) bubbled at the left; a dimension string 12'-6" / 12'-6" across 1–3 at y −140.
+fn jogged_grid(s: &mut Session, o: [f64; 2], j: Jog) {
+    let p = |x: f64, y: f64| [o[0] + x, o[1] + y];
+    layer(s, "S-GRID");
+    for (gx, label) in [(0.0, "1"), (150.0, "2"), (300.0, "3")] {
+        let bx = if label == "2" { gx + j.shift } else { gx };
+        circle(s, p(bx, -96.0), 18.0);
+        text(s, p(bx - 4.0, -100.0), label);
+        if label == "2" && j.shift != 0.0 {
+            // Up from the bubble 12", then across on a slant to the line, which starts there.
+            let (a, b, c) = (p(bx, -78.0), p(bx, -66.0), p(gx, -54.0));
+            match j.leader {
+                Leader::None => {}
+                Leader::Lines => {
+                    line(s, a, b);
+                    line(s, b, c);
+                }
+                Leader::Polyline => {
+                    s.execute("pline", &json!({"vertices": [a, b, c]})).unwrap();
+                }
+            }
+            grid_run(s, c, j.dashed);
+        } else {
+            grid_run(s, p(gx, -78.0), j.dashed);
+        }
+    }
+    for (gy, label) in [(0.0, "A"), (240.0, "B")] {
+        line(s, p(-78.0, gy), p(420.0, gy));
+        circle(s, p(-96.0, gy), 18.0);
+        text(s, p(-100.0, gy - 4.0), label);
+    }
+    layer(s, "A-ANNO");
+    let y = -140.0;
+    line(s, p(-6.0, y), p(306.0, y));
+    for gx in [0.0, 150.0, 300.0] {
+        line(s, p(gx - 2.0, y - 2.0), p(gx + 2.0, y + 2.0));
+    }
+    for mid in [75.0, 225.0] {
+        text_at(s, p(mid - 10.0, y + 1.0), "12'-6\"", 6.0, 0.0);
+    }
+    layer(s, "A-WALL");
+    line(s, p(0.0, 0.0), p(300.0, 0.0));
+    line(s, p(300.0, 0.0), p(300.0, 240.0));
+}
+
+fn jogged_level(j: Jog) -> Session {
+    let mut s = Session::new();
+    jogged_grid(&mut s, [0.0, 0.0], j);
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "region": [-600, -600, 1500, 1500]}],
+            "layers": [{"layer": "A-WALL", "role": "wall"}]
+        }}),
+    )
+    .unwrap();
+    s
+}
+
+/// Grid 2 as detected on L1: the x of its line's two ends, and the level's row.
+fn grid_2(s: &mut Session) -> (Vec<(f64, f64)>, Value) {
+    let (gs, l1) = detected(s, "2");
+    (gs.iter().map(|(a, b)| (a[0].as_f64().unwrap(), b[0].as_f64().unwrap())).collect(), l1)
+}
+
+#[test]
+fn a_bubble_on_a_jogged_leader_marks_the_line_its_leader_reaches() {
+    for (dashed, leader) in [(true, Leader::Lines), (true, Leader::Polyline), (false, Leader::Lines)] {
+        let what = format!("dashed {dashed}, leader as {}", if leader == Leader::Lines { "lines" } else { "a polyline" });
+        let mut s = jogged_level(Jog { dashed, shift: 24.0, leader });
+        let (two, l1) = grid_2(&mut s);
+        assert_eq!(two, vec![(150.0, 150.0)], "{what}: grid 2 on the line its leader reaches, not through its bubble: {l1}");
+        assert!(l1.get("dimensionChecks").is_none(), "{what}: the spacings agree with 12'-6\": {l1}");
+        let g = l1["grids"].as_array().unwrap().iter().find(|g| g["label"] == "2").unwrap();
+        assert_eq!(g["bubble"], json!([174.0, -96.0]), "{what}: {l1}");
+        assert_eq!(g["bubbleOffset_in"], json!(24.0), "{what}: the bubble reported as displaced: {l1}");
+        let a2 = l1["intersections"].as_array().unwrap().iter().find(|x| x["label"] == "A-2").cloned().unwrap_or_default();
+        assert_eq!(a2["at"], json!([150.0, 0.0]), "{what}: {l1}");
+        assert_eq!(built(&mut s, "2", true), vec![150.0], "{what}: the model's grid 2");
+    }
+    // A grid whose bubble is on its line reports no offset.
+    let mut s = jogged_level(Jog { dashed: true, ..Jog::default() });
+    let (two, l1) = grid_2(&mut s);
+    assert_eq!(two, vec![(150.0, 150.0)], "{l1}");
+    let g = l1["grids"].as_array().unwrap().iter().find(|g| g["label"] == "2").unwrap();
+    assert!(g.get("bubbleOffset_in").is_none(), "{l1}");
+}
+
+#[test]
+fn a_displaced_bubble_without_a_leader_goes_by_the_dimensions_and_the_other_sheets() {
+    // The architectural plan's grid 2 bubble stands 24" east with no leader; the dashed line is
+    // drawn where the dimensions (12'-6" each side) put it, and the electrical and mechanical
+    // plans draw grid 2 there with its bubble on it.
+    let mut s = Session::new();
+    jogged_grid(&mut s, [0.0, 0.0], Jog { dashed: true, shift: 24.0, leader: Leader::None });
+    jogged_grid(&mut s, [3000.0, 37.0], Jog { dashed: true, ..Jog::default() });
+    jogged_grid(&mut s, [6000.0, -11.0], Jog { dashed: true, ..Jog::default() });
+    let spec = |sheets: bool| {
+        let mut v = json!({"replace": true, "spec": {
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "region": [-600, -600, 8000, 1500]}],
+            "sheets": [
+                {"number": "SA-1", "discipline": "A", "level": "L1", "rect": [-600, -600, 1500, 1500]},
+                {"number": "SE-1", "discipline": "E", "level": "L1", "rect": [2400, -600, 4500, 1500]},
+                {"number": "SM-1", "discipline": "M", "level": "L1", "rect": [5400, -600, 7500, 1500]}
+            ],
+            "layers": [{"layer": "A-WALL", "role": "wall"}]
+        }});
+        if !sheets {
+            v["spec"]["sheets"] = json!([{"number": "SA-1", "discipline": "A", "level": "L1", "rect": [-600, -600, 1500, 1500]}]);
+        }
+        v
+    };
+    s.execute("bspec.set", &spec(true)).unwrap();
+    let (two, l1) = grid_2(&mut s);
+    assert_eq!(two, vec![(150.0, 150.0)], "grid 2 on its drawn line: {l1}");
+    let g = l1["grids"].as_array().unwrap().iter().find(|g| g["label"] == "2").unwrap();
+    assert_eq!(g["bubbleOffset_in"], json!(24.0), "{l1}");
+    assert!(l1.get("dimensionChecks").is_none(), "{l1}");
+    assert!(l1.get("offByOtherSheets").is_none(), "{l1}");
+    // With no other sheet to say so, the line through the bubble is kept and the checks report it.
+    s.execute("bspec.set", &spec(false)).unwrap();
+    let (two, l1) = grid_2(&mut s);
+    assert_eq!(two, vec![(174.0, 174.0)], "{l1}");
+    let checks: Vec<f64> = l1["dimensionChecks"].as_array().unwrap_or_else(|| panic!("{l1}")).iter().map(|c| c["off_in"].as_f64().unwrap()).collect();
+    assert_eq!(checks, vec![24.0, -24.0], "{l1}");
+}
+
+#[test]
+fn another_sheet_is_checked_against_the_nearest_copy_of_each_grid() {
+    // The level's plan is two architectural views (the floor plan and a partial plan repeating
+    // grids 1, 3, A and B 3000" away); its electrical plan agrees with the floor plan. No grid is
+    // off: the partial plan's copies are not where the electrical plan puts the grids.
+    let mut s = Session::new();
+    jogged_grid(&mut s, [0.0, 0.0], Jog { dashed: true, ..Jog::default() });
+    grid_floor(&mut s, [3000.0, 0.0], ["1", "3", "A", "B"], false);
+    jogged_grid(&mut s, [6000.0, 37.0], Jog { dashed: true, ..Jog::default() });
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "region": [-600, -600, 8000, 1500]}],
+            "sheets": [
+                {"number": "SA-1", "discipline": "A", "level": "L1", "rect": [-600, -600, 1500, 1500]},
+                {"number": "SA-2", "discipline": "A", "level": "L1", "rect": [2400, -600, 4500, 1500]},
+                {"number": "SE-1", "discipline": "E", "level": "L1", "rect": [5400, -600, 7500, 1500]}
+            ],
+            "layers": [{"layer": "A-WALL", "role": "wall"}]
+        }}),
+    )
+    .unwrap();
+    let (_, l1) = detected(&mut s, "1");
+    assert_eq!(l1["plan"], json!(["SA-1", "SA-2"]), "{l1}");
+    let others = l1["otherSheets"].as_array().unwrap_or_else(|| panic!("{l1}"));
+    assert_eq!(others.len(), 1, "{l1}");
+    assert!(others[0].get("note").is_none(), "the electrical plan fits: {l1}");
+    assert_eq!(others[0]["off"], json!([]), "{l1}");
+}
+
+#[test]
+fn the_same_grid_on_two_views_is_no_rival() {
+    // Two views side by side on the level's plan, the second 8" higher, so its grids A and B run
+    // 8" off the first view's but over its own view only. The first view dimensions A–B; both
+    // views keep their grid A.
+    let mut s = Session::new();
+    jogged_grid(&mut s, [0.0, 0.0], Jog::default());
+    jogged_grid(&mut s, [1000.0, 8.0], Jog::default());
+    layer(&mut s, "A-ANNO");
+    line(&mut s, [-40.0, -6.0], [-40.0, 246.0]);
+    for gy in [0.0, 240.0] {
+        line(&mut s, [-42.0, gy - 2.0], [-38.0, gy + 2.0]);
+    }
+    text_at(&mut s, [-41.0, 110.0], "20'-0\"", 6.0, 90.0);
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12, "region": [-600, -600, 2500, 1500]}],
+            "layers": [{"layer": "A-WALL", "role": "wall"}]
+        }}),
+    )
+    .unwrap();
+    let (a, l1) = detected(&mut s, "A");
+    let ys: Vec<f64> = a.iter().map(|(f, _)| f[1].as_f64().unwrap()).collect();
+    assert_eq!(ys, vec![0.0, 8.0], "{l1}");
+}
