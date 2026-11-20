@@ -1,6 +1,8 @@
 //! The Realistic style's ambient occlusion, soft shadows and tone curve (VISUALSTYLES) drawn on
 //! the GPU and by the CPU: each setting changes both images alike, and the two paths draw the
-//! same scene about the same (image statistics, so multisampling and filtering may differ).
+//! same scene about the same (image statistics, so multisampling and filtering may differ); and
+//! so does the GPU under forced limits (no multisampling, 512 px textures: drawn smaller and
+//! scaled up).
 
 use cadaddy_doc::{Common, Drawing, EntityKind, Mesh, MeshFace, MeshKind, Space};
 use cadaddy_engine::Session;
@@ -30,16 +32,18 @@ fn drawing() -> Drawing {
     d
 }
 
-fn harness(gpu: bool) -> Harness<'static, CadApp> {
+/// The app drawing on the GPU with the limits `ui.gpu` forces (`gpu`), or on the CPU.
+fn harness(gpu: Option<serde_json::Value>) -> Harness<'static, CadApp> {
     let mut s = Session::empty();
     s.open_drawing(drawing(), "Courtyard", None);
     let mut app = CadApp::new(s, Services::default());
     let rs = egui_kittest::wgpu::create_render_state(egui_kittest::wgpu::default_wgpu_setup(), egui_wgpu::RendererOptions::default());
     app.set_wgpu(&rs, None);
-    if gpu {
+    if let Some(limits) = gpu {
         // The whole lighting, whatever kind of GPU the test runs on (an integrated one starts
         // without ambient occlusion and soft shadows).
         app.run("ui.gpu", json!({"quality": "full"})).unwrap();
+        app.run("ui.gpu", limits).unwrap();
     } else {
         app.run("ui.gpu", json!({"cpu": true})).unwrap();
     }
@@ -84,8 +88,9 @@ fn changed(a: &image::RgbaImage, b: &image::RgbaImage) -> usize {
 
 /// The frames with each look (in order): no occlusion and sharp shadows; occlusion; soft
 /// shadows; the linear tone curve.
-fn looks(gpu: bool) -> Vec<image::RgbaImage> {
-    let mut h = harness(gpu);
+fn looks(limits: Option<serde_json::Value>) -> Vec<image::RgbaImage> {
+    let gpu = limits.is_some();
+    let mut h = harness(limits);
     let mut out = Vec::new();
     for p in [
         json!({"ambientOcclusion": 0, "softShadows": 0, "toneMap": "filmic"}),
@@ -107,8 +112,23 @@ fn looks(gpu: bool) -> Vec<image::RgbaImage> {
 
 #[test]
 fn the_gpu_and_the_cpu_draw_the_realistic_look_alike() {
-    let gpu = looks(true);
-    let cpu = looks(false);
+    alike(&looks(Some(json!({}))), &looks(None));
+}
+
+/// The same under forced limits: no multisampling and textures of 512 px at most (the view is
+/// drawn smaller and scaled up).
+#[test]
+fn the_realistic_look_holds_under_forced_limits() {
+    let mut h = harness(Some(json!({"msaa": 1, "maxTexture": 512})));
+    frame(&mut h);
+    let (w, gh) = h.state().canvas.shade.gpu_size().expect("drawn on the GPU");
+    assert!(w <= 512 && gh <= 512 && h.state().canvas.shade.stats.msaa == 1, "{w}x{gh}");
+    drop(h);
+    alike(&looks(Some(json!({"msaa": 1, "maxTexture": 512}))), &looks(None));
+}
+
+/// The four looks drawn on the GPU and by the CPU change alike and come out alike.
+fn alike(gpu: &[image::RgbaImage], cpu: &[image::RgbaImage]) {
     let (Some([g0, g_ao, g_soft, g_lin]), Some([c0, c_ao, c_soft, c_lin])) = (gpu.get(..4), cpu.get(..4)) else { panic!("four frames each") };
     // Ambient occlusion darkens both, about as much.
     let (dg, dc) = (darkening(g0, g_ao), darkening(c0, c_ao));

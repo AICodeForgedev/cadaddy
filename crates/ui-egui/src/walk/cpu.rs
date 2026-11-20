@@ -11,6 +11,15 @@ use cadaddy_walk3d::{Mat4, Scene, V3, Walker};
 
 /// Most pixels the CPU draws a frame at (the view is scaled up to its size).
 pub const MAX_PIXELS: u32 = 640 * 400;
+/// Most triangles (and edges) a frame draws.
+pub const MAX_TRIS: usize = 5_000_000;
+/// A frame that took longer than this (milliseconds) draws the next ones smaller.
+pub const SLOW_MS: f64 = 100.0;
+/// A frame that took less than this draws the next ones larger again (twice the pixels stay
+/// under [`SLOW_MS`], so the size doesn't swing).
+pub const QUICK_MS: f64 = 30.0;
+/// The smallest share of [`frame_size`] each way a slow view steps down to.
+pub const MIN_SCALE: f32 = 0.25;
 
 /// A point in clip space with its world position.
 #[derive(Clone, Copy)]
@@ -33,21 +42,36 @@ fn lerp(a: &Cv, b: &Cv, t: f64) -> Cv {
     }
 }
 
-/// The polygon's part in front of the near plane (clip z ≥ 0, w > 0).
-fn near_clip(poly: &[Cv]) -> Vec<Cv> {
-    let mut out = Vec::new();
+/// The polygon's part in front of the near plane (clip z ≥ 0, w > 0): a triangle (or a segment,
+/// read as a closed two-sided polygon) clipped by one plane gains at most one corner.
+fn near_clip(poly: &[Cv]) -> ([Cv; 4], usize) {
+    let mut out = [Cv { c: [0.0; 4], w: [0.0; 3] }; 4];
+    let mut n = 0;
     let d = |v: &Cv| v.c[2].min(v.c[3] - 1e-6);
-    for (i, p) in poly.iter().enumerate() {
+    for (i, p) in poly.iter().enumerate().take(3) {
         let q = &poly[(i + poly.len() - 1) % poly.len()];
         let (dp, dq) = (d(p), d(q));
-        if (dp >= 0.0) != (dq >= 0.0) {
-            out.push(lerp(q, p, dq / (dq - dp)));
+        if (dp >= 0.0) != (dq >= 0.0)
+            && let Some(o) = out.get_mut(n)
+        {
+            *o = lerp(q, p, dq / (dq - dp));
+            n += 1;
         }
-        if dp >= 0.0 {
-            out.push(*p);
+        if dp >= 0.0
+            && let Some(o) = out.get_mut(n)
+        {
+            *o = *p;
+            n += 1;
         }
     }
-    out
+    (out, n)
+}
+
+/// All of `vs` lie outside one side of the view (left, right, below, above): nothing of the
+/// triangle can show. In clip space, so it holds for corners behind the eye too.
+fn outside(vs: &[Cv; 3]) -> bool {
+    let all = |f: &dyn Fn(&Cv) -> bool| vs.iter().all(f);
+    all(&|v| v.c[0] < -v.c[3]) || all(&|v| v.c[0] > v.c[3]) || all(&|v| v.c[1] < -v.c[3]) || all(&|v| v.c[1] > v.c[3])
 }
 
 fn srgb_to_lin(c: u8) -> f64 {
@@ -61,16 +85,26 @@ fn lin_to_srgb(v: f64) -> u8 {
     (s * 255.0).round() as u8
 }
 
-/// The frame: `size` pixels (call with a size within [`MAX_PIXELS`]), as sRGB RGBA.
+/// The sky behind everything, linear.
+const SKY: [f64; 3] = [0.63, 0.69, 0.76];
+
+/// The sky's colour in a frame, sRGB.
+pub fn sky() -> [u8; 4] {
+    [lin_to_srgb(SKY[0]), lin_to_srgb(SKY[1]), lin_to_srgb(SKY[2]), 255]
+}
+
+/// The frame: `size` pixels (call with a size within [`MAX_PIXELS`]), as sRGB RGBA. What it
+/// costs: [`MAX_TRIS`] triangles at most, and 500,000 in view at [`MAX_PIXELS`] within a second
+/// in a test build (about 70 ms on an 8-core server: `a_large_scene_stays_within_its_budget`);
+/// triangles wholly off one side of the view are dropped before they are clipped or filled.
 pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> egui::ColorImage {
     let (w, h) = (size.0.max(1) as usize, size.1.max(1) as usize);
     let aspect = w as f64 / h as f64;
     let m = walker.view_proj(aspect);
     let eye = walker.eye;
     let light = V3 { x: 0.35, y: 0.75, z: 0.55 }.norm();
-    let bg = [0.63, 0.69, 0.76];
     let fog_col = [srgb_to_lin(209), srgb_to_lin(217), srgb_to_lin(227)];
-    let mut color = vec![[lin_to_srgb(bg[0]), lin_to_srgb(bg[1]), lin_to_srgb(bg[2]), 255u8]; w * h];
+    let mut color = vec![sky(); w * h];
     let mut depth = vec![f64::INFINITY; w * h];
     let fog = |col: [f64; 3], p: [f64; 3]| {
         let d = ((p[0] - eye.x).powi(2) + (p[1] - eye.y).powi(2) + (p[2] - eye.z).powi(2)).sqrt();
@@ -82,7 +116,7 @@ pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> e
         ((v.c[0] * iw + 1.0) * 0.5 * w as f64, (1.0 - v.c[1] * iw) * 0.5 * h as f64, v.c[2] * iw)
     };
     let cut = f64::from(cut_z);
-    for t in scene.tris.as_chunks::<3>().0.iter().take(5_000_000) {
+    for t in scene.tris.as_chunks::<3>().0.iter().take(MAX_TRIS) {
         let (a, b, c) = (&t[0], &t[1], &t[2]);
         // The cut and one-sided ceilings, per triangle (the shader decides per fragment).
         let zmin = f64::from(a.p[2].min(b.p[2]).min(c.p[2]));
@@ -93,14 +127,21 @@ pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> e
         if n.z < -0.9 && eye.z > zmin {
             continue;
         }
-        let lit = 0.38 + 0.62 * n.dot(light).abs();
-        let base = [srgb_to_lin(a.c[0]) * lit, srgb_to_lin(a.c[1]) * lit, srgb_to_lin(a.c[2]) * lit];
-        let poly = near_clip(&[clip(&m, a.p), clip(&m, b.p), clip(&m, c.p)]);
-        if poly.len() < 3 {
+        let corners = [clip(&m, a.p), clip(&m, b.p), clip(&m, c.p)];
+        if outside(&corners) {
             continue;
         }
-        let pts: Vec<((f64, f64, f64), [f64; 3])> = poly.iter().map(|v| (to_screen(v), v.w)).collect();
-        for k in 1..pts.len() - 1 {
+        let lit = 0.38 + 0.62 * n.dot(light).abs();
+        let base = [srgb_to_lin(a.c[0]) * lit, srgb_to_lin(a.c[1]) * lit, srgb_to_lin(a.c[2]) * lit];
+        let (poly, len) = near_clip(&corners);
+        if len < 3 {
+            continue;
+        }
+        let mut pts = [((0.0, 0.0, 0.0), [0.0; 3]); 4];
+        for (p, v) in pts.iter_mut().zip(&poly[..len]) {
+            *p = (to_screen(v), v.w);
+        }
+        for k in 1..len - 1 {
             let (p0, p1, p2) = (pts[0], pts[k], pts[k + 1]);
             let area = (p1.0.0 - p0.0.0) * (p2.0.1 - p0.0.1) - (p2.0.0 - p0.0.0) * (p1.0.1 - p0.0.1);
             if area.abs() < 1e-12 {
@@ -133,13 +174,13 @@ pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> e
         }
     }
     // Edges, a hair in front.
-    for e in scene.edges.as_chunks::<2>().0.iter().take(5_000_000) {
+    for e in scene.edges.as_chunks::<2>().0.iter().take(MAX_TRIS) {
         let (a, b) = (&e[0], &e[1]);
         if f64::from(a.p[2].min(b.p[2])) > cut {
             continue;
         }
-        let seg = near_clip(&[clip(&m, a.p), clip(&m, b.p)]);
-        let [p, q] = match seg.as_slice() {
+        let (seg, len) = near_clip(&[clip(&m, a.p), clip(&m, b.p)]);
+        let [p, q] = match &seg[..len] {
             [p, q] | [p, q, _] => [*p, *q],
             _ => continue,
         };
@@ -171,6 +212,25 @@ pub fn frame_size(size: (u32, u32)) -> (u32, u32) {
     let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
     let k = (f64::from(MAX_PIXELS) / (w * h)).sqrt().min(1.0);
     (((w * k).floor() as u32).max(1), ((h * k).floor() as u32).max(1))
+}
+
+/// [`frame_size`] at `scale` each way (a slow view's step down).
+pub fn frame_size_at(size: (u32, u32), scale: f32) -> (u32, u32) {
+    let (w, h) = frame_size(size);
+    let k = f64::from(scale.clamp(MIN_SCALE, 1.0));
+    (((f64::from(w) * k).round() as u32).max(1), ((f64::from(h) * k).round() as u32).max(1))
+}
+
+/// The scale to draw the next frames at after one at `scale` took `ms`: a step down (0.7 each
+/// way, about half the pixels) after a slow frame, a step back up after a quick one.
+pub fn next_scale(scale: f32, ms: f64) -> f32 {
+    if ms > SLOW_MS {
+        (scale * 0.7).max(MIN_SCALE)
+    } else if ms < QUICK_MS {
+        (scale / 0.7).min(1.0)
+    } else {
+        scale
+    }
 }
 
 #[cfg(test)]
@@ -208,5 +268,56 @@ mod tests {
         assert!(img.pixels[20 * 64 + 32].b() > img.pixels[20 * 64 + 32].r());
         assert_eq!(frame_size((1280, 800)), (640, 400));
         assert_eq!(frame_size((320, 200)), (320, 200));
+    }
+
+    /// The CPU's cost is bounded: 500,000 triangles, every one of them in view, drawn at
+    /// [`MAX_PIXELS`] within the stated time (a test build on a busy machine; a release build
+    /// is several times faster), and the size steps down after a slow frame.
+    #[test]
+    fn a_large_scene_stays_within_its_budget() {
+        let mut s = Scene::default();
+        let v = |y: f32, z: f32, c: u8| cadaddy_walk3d::Vertex { p: [10.0, y, z], n: [-1.0, 0.0, 0.0], c: [c, 90, 40, 255] };
+        // A 500 × 500 grid of little squares across the wall ahead: 500,000 triangles.
+        let n = 500;
+        for i in 0..n {
+            for j in 0..n {
+                let (y0, z0) = (-12.0 + 24.0 * i as f32 / n as f32, -4.0 + 20.0 * j as f32 / n as f32);
+                let (y1, z1) = (y0 + 24.0 / n as f32, z0 + 20.0 / n as f32);
+                let c = if (i + j) % 2 == 0 { 200 } else { 120 };
+                s.tris.extend([v(y0, z0, c), v(y1, z0, c), v(y1, z1, c), v(y0, z0, c), v(y1, z1, c), v(y0, z1, c)]);
+            }
+        }
+        assert_eq!(s.tris.len() / 3, 500_000);
+        let mut w = Walker::spawn(&s, 0);
+        w.eye = V3 { x: 0.0, y: 0.0, z: 5.5 };
+        w.yaw = 0.0;
+        w.pitch = 0.0;
+        let size = frame_size((1920, 1200));
+        assert_eq!(size.0 * size.1, MAX_PIXELS);
+        let t0 = std::time::Instant::now();
+        let img = render(&s, &w, size, 1000.0);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("500k triangles at {size:?}: {ms:.0} ms");
+        assert!(ms < 1000.0, "{ms} ms");
+        let centre = img.pixels[(size.1 / 2 * size.0 + size.0 / 2) as usize];
+        assert!(centre.r() > centre.b() + 30, "the wall fills the view: {centre:?}");
+        // Off to the side the same scene costs next to nothing (dropped before clipping).
+        w.yaw = std::f64::consts::PI;
+        let t0 = std::time::Instant::now();
+        let img = render(&s, &w, size, 1000.0);
+        assert!(img.pixels.iter().all(|p| p.to_array() == sky()), "only sky behind");
+        let behind = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(behind < ms, "{behind} ms behind, {ms} ms in view");
+        // Slow frames step down to half the pixels at a time, to a floor; quick ones step back up.
+        assert_eq!(next_scale(1.0, 150.0), 0.7);
+        assert_eq!(next_scale(1.0, 60.0), 1.0, "between the two: kept");
+        let mut k = 1.0;
+        for _ in 0..10 {
+            k = next_scale(k, 500.0);
+        }
+        assert_eq!(k, MIN_SCALE);
+        assert_eq!(next_scale(0.7, 10.0), 1.0);
+        assert_eq!(frame_size_at((1280, 800), 0.5), (320, 200));
+        assert_eq!(frame_size_at((1280, 800), 1.0), (640, 400));
     }
 }

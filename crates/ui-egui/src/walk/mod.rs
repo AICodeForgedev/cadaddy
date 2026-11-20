@@ -10,7 +10,7 @@
 //! this drawing as one floor's sheet (then every floor of the building is walked). Nothing is
 //! computed until Walk is opened, and all of it is dropped when Walk closes.
 
-mod cpu;
+pub mod cpu;
 pub mod export;
 pub mod gpu;
 
@@ -173,8 +173,17 @@ pub struct Walk {
     pub walker: Walker,
     pub(crate) gpu: Option<gpu::Gpu>,
     texture: Option<egui::TextureId>,
-    /// The CPU's last frame (no usable GPU).
+    /// The CPU's last frame (no usable GPU), what it was drawn from, and the picture.
     cpu_texture: Option<egui::TextureHandle>,
+    cpu_key: Option<CpuKey>,
+    cpu_image: Option<Arc<egui::ColorImage>>,
+    /// Frames the CPU drew, the last one's milliseconds, and the scale its frames are drawn at
+    /// each way (below 1 after slow frames: [`cpu::next_scale`]).
+    cpu_frames: u64,
+    pub cpu_ms: f64,
+    pub cpu_scale: f32,
+    /// Counts the drawn scene's rebuilds (what a CPU frame was drawn from).
+    view_gen: u64,
     uploaded: bool,
     pub picked: Option<Picked>,
     /// Cut away everything above the walker's level (a dollhouse view from above).
@@ -260,6 +269,16 @@ impl Walk {
         self.cpu_texture.is_some() && self.gpu.is_none()
     }
 
+    /// Frames the CPU has drawn (a still view draws none: its last picture stands).
+    pub fn cpu_frames(&self) -> u64 {
+        self.cpu_frames
+    }
+
+    /// The CPU's last frame.
+    pub fn cpu_image(&self) -> Option<&egui::ColorImage> {
+        self.cpu_image.as_deref()
+    }
+
     fn new(building: Building, revision: u64) -> Walk {
         let walker = Walker::spawn(&building.scene, building.home_level());
         let mut w = Walk {
@@ -268,6 +287,12 @@ impl Walk {
             gpu: None,
             texture: None,
             cpu_texture: None,
+            cpu_key: None,
+            cpu_image: None,
+            cpu_frames: 0,
+            cpu_ms: 0.0,
+            cpu_scale: 1.0,
+            view_gen: 0,
             uploaded: false,
             picked: None,
             cut: false,
@@ -429,6 +454,7 @@ impl Walk {
             self.view = crate::fourdpalette::stage_walk(&self.view, d, f);
         }
         self.uploaded = false;
+        self.view_gen += 1;
     }
 
     /// Show the model at a 4D date (`None`: as drawn).
@@ -568,6 +594,22 @@ pub fn close(app: &mut CadApp) {
 }
 
 /// Height above which nothing is drawn: off, or the top of the walker's level.
+/// What a CPU frame was drawn from: the drawn scene's rebuild, the walker's pose, the frame's
+/// size and the cut height.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CpuKey {
+    view: u64,
+    pose: [u64; 5],
+    size: (u32, u32),
+    cut: u32,
+}
+
+impl CpuKey {
+    fn new(view: u64, w: &Walker, size: (u32, u32), cut_z: f32) -> CpuKey {
+        CpuKey { view, pose: [w.eye.x, w.eye.y, w.eye.z, w.yaw, w.pitch].map(f64::to_bits), size, cut: cut_z.to_bits() }
+    }
+}
+
 fn cut_z(scene: &Scene, w: &Walker, on: bool) -> f32 {
     match scene.levels.get(w.level) {
         Some(l) if on => (l.elevation_ft + l.height_ft - 0.05) as f32,
@@ -1046,12 +1088,24 @@ fn viewport(walk: &mut Walk, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderSta
             ui.painter().image(id, rect, full, egui::Color32::WHITE);
         }
     } else {
-        // No usable GPU: the CPU draws a smaller frame, shown scaled up.
-        let small = cpu::frame_size(size);
-        let img = cpu::render(s, &walk.walker, small, cut_z(s, &walk.walker, walk.cut));
-        match &mut walk.cpu_texture {
-            Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-            None => walk.cpu_texture = Some(ctx.load_texture("walk_cpu", img, egui::TextureOptions::LINEAR)),
+        // No usable GPU: the CPU draws the scene as shown (the storey, hidden types, walls, the
+        // 4D date) in a smaller frame, shown scaled up; again only when the walker, the scene,
+        // the size or the cut changed, and smaller after a slow frame.
+        let small = cpu::frame_size_at(size, walk.cpu_scale);
+        let cz = cut_z(s, &walk.walker, walk.cut);
+        let key = CpuKey::new(walk.view_gen, &walk.walker, small, cz);
+        if walk.cpu_key != Some(key) || walk.cpu_texture.is_none() {
+            let t0 = web_time::Instant::now();
+            let img = Arc::new(cpu::render(&walk.view, &walk.walker, small, cz));
+            walk.cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            walk.cpu_scale = cpu::next_scale(walk.cpu_scale, walk.cpu_ms);
+            walk.cpu_frames += 1;
+            walk.cpu_key = Some(key);
+            match &mut walk.cpu_texture {
+                Some(t) => t.set(Arc::clone(&img), egui::TextureOptions::LINEAR),
+                None => walk.cpu_texture = Some(ctx.load_texture("walk_cpu", Arc::clone(&img), egui::TextureOptions::LINEAR)),
+            }
+            walk.cpu_image = Some(img);
         }
         if let Some(t) = &walk.cpu_texture {
             ui.painter().image(t.id(), rect, full, egui::Color32::WHITE);
