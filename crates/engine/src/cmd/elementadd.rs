@@ -195,6 +195,14 @@ fn on_opening(h: &Entity) -> bool {
     matches!(super::wallgen::made_as(h).as_deref(), Some("door" | "window" | "glass"))
 }
 
+/// The family `name` is when it is one of a trade's pieces bought by their kind (an item of a
+/// door's hardware set): its name. Its pieces, placed by hand or laid by the build, are atoms
+/// that carry it as their `family` (Q6835), so the element finder takes the name as a kind.
+pub(crate) fn kind_family(name: &str) -> Option<String> {
+    let n = norm(name);
+    rules().families.iter().find(|f| f.part == "atom" && f.atom_from_kind && norm(&f.family) == n).map(|f| f.family.clone())
+}
+
 impl Rules {
     fn family(&self, name: &str) -> Option<&Family> {
         let n = norm(name);

@@ -398,6 +398,16 @@
     "hinge_bottom_in": 10,
     "hinge_size_in": 4.5,
     "hinge_source": "DHI recommended hinge locations: top hinge 5\" from the head of the frame to its top, bottom hinge 10\" from the floor to its bottom, intermediate hinges equally spaced between",
+    "practice_set": [
+      {"item": "Hinge, butt 4 1/2 x 4 1/2", "per_height_in": 30, "min": 2},
+      {"item": "Lockset, lever", "qty": 1},
+      {"item": "Wall stop", "qty": 1}
+    ],
+    "practice_set_source": "trade practice where no document read gives a door its hardware set (DHI hinge count: one hinge per 30 in of leaf height, at least two, so three on a 7 ft leaf; ANSI/BHMA A156: a lever lockset or latchset and a stop on every swinging door); the alternative is the set the architect's hardware schedule names, so each such door is asked about",
+    "practice_set_name": "trade practice",
+    "practice_set_question": "none read: the documents read give this door no hardware set; the trade-practice set is laid in (inferred) and asked about (RFI)",
+    "hardware_set_headings": ["HARDWARE SET", "HARDWARE GROUP", "HARDWARE HEADING", "HDW SET", "HW SET", "HDWR SET", "SET:", "SET #", "SET#", "SET NO"],
+    "hardware_set_headings_source": "how door hardware schedules and specification hardware sets head each set (a submittal's `Hardware Set#: 7`, a specification's `Hardware Set#: 7.1` or `Set: 6.0`, `HW SET NO. 4`); the set's id follows the heading",
     "hardware_pair_units": ["PR", "PAIR", "PAIRS", "PRS"],
     "hardware_item_units": ["EA", "EACH", "PR", "PAIR", "PAIRS", "PRS", "SET", "SETS", "PC", "PCS", "LF", "FT", "LOT"],
     "hardware_most_per_door": 24,
