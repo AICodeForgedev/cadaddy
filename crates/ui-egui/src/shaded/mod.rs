@@ -95,6 +95,11 @@ pub struct Stats {
     /// Bytes the model takes in memory, and in GPU buffers.
     pub model_bytes: usize,
     pub gpu_bytes: usize,
+    /// Of the GPU bytes: the render targets' (colour and depth per sample, the resolved image,
+    /// the pre-pass depth, the shadow maps: what `ui.gpu`'s budget holds), and the shadow maps'
+    /// size a cascade (0: no shadow pass).
+    pub target_bytes: usize,
+    pub shadow_px: u32,
     /// Of the GPU bytes: the vertex buffers' (with their second streams) and the index
     /// buffers' held now (main, tiers, streamed cells); the last model upload's milliseconds.
     pub vertex_bytes: usize,
@@ -288,13 +293,14 @@ pub fn paint(app: &mut CadApp, ui: &egui::Ui, painter: &egui::Painter, xf: &Xf, 
         let ((gw, gh), scale) = crate::dynres::size_3d(ui.ctx(), full, since);
         let view = ShadeView::new(xf.proj, xf.center, height, gw, gh);
         let (w, h) = (gw, gh);
-        if st.gpu.as_ref().is_some_and(|g| g.samples != caps.msaa) {
+        let shadow_px = caps.shadow_px();
+        if st.gpu.as_ref().is_some_and(|g| g.samples != caps.msaa || g.shadow_px != shadow_px) {
             st.gpu = None;
             st.uploaded = None;
         }
         let g = st.gpu.get_or_insert_with(|| {
             let relative = rs.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::BASE_VERTEX);
-            Gpu::new(&rs.device, caps.msaa, relative)
+            Gpu::with_shadows(&rs.device, caps.msaa, relative, shadow_px)
         });
         if g.own_edges != systems {
             g.own_edges = systems;
@@ -352,14 +358,13 @@ pub fn paint(app: &mut CadApp, ui: &egui::Ui, painter: &egui::Painter, xf: &Xf, 
             st.stats.instances_drawn = vis.instances.iter().map(|g| g.2.len()).sum();
             st.stats.chunks_drawn = vis.chunks.len();
         }
-        // Buffers and textures, plus the render targets (4× colour and depth, the resolved image,
-        // the pre-pass depth) and the shadow map.
+        // Buffers and textures, plus the render targets (colour and depth per sample, the
+        // resolved image, the pre-pass depth) and the shadow maps: what the budget holds.
         let (tw, th) = (u64::from(w), u64::from(h));
-        st.stats.gpu_bytes = g.bytes
-            + g.tier_bytes.iter().sum::<usize>()
-            + g.stream_bytes
-            + (tw * th * (u64::from(g.samples) * 8 + 8)) as usize
-            + (u64::from(SHADOW_PX) * u64::from(SHADOW_PX) * 4 * CASCADES as u64) as usize;
+        let targets = tw * th * (u64::from(g.samples) * 8 + 8) + crate::gpucaps::shadow_bytes(g.shadow_px);
+        st.stats.target_bytes = targets as usize;
+        st.stats.shadow_px = g.shadow_px;
+        st.stats.gpu_bytes = g.bytes + g.tier_bytes.iter().sum::<usize>() + g.stream_bytes + targets as usize;
         (st.stats.vertex_bytes, st.stats.index_bytes) = g.buffer_bytes();
         // A view that stays slow while it moves draws less lighting from then on (never a level
         // someone asked for, never during a benchmark).
@@ -1004,8 +1009,6 @@ const UNIFORM_SIZE: u64 = 1680;
 /// Texture array layer size and most layers.
 const TEX_PX: u32 = 256;
 const MAX_LAYERS: usize = 64;
-/// Shadow map size (each cascade's).
-const SHADOW_PX: u32 = 2048;
 /// The sun's shadow maps: one per slice of the view's depth ([`cadaddy_render::cascade`]).
 const CASCADES: usize = cadaddy_render::cascade::CASCADES;
 /// The bytes between cascades' matrices in their buffer (the uniform offset alignment).
@@ -1104,6 +1107,8 @@ struct Gpu {
     /// This frame's cascades (kept from frame to frame while they hold their slices, so the
     /// maps can be kept too).
     cascades: Option<cadaddy_render::cascade::Cascades>,
+    /// The shadow maps' size a cascade (0: none, no shadow pass).
+    shadow_px: u32,
     uniform: Tracked,
     sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
@@ -1231,7 +1236,15 @@ impl Materials {
 impl Gpu {
     /// The renderer for `samples` per pixel; `relative`: the device takes a base vertex in
     /// indexed draws.
+    /// With full-size shadow maps (the tests'; the view sizes them by [`crate::gpucaps::GpuCaps::shadow_px`]).
+    #[cfg(test)]
     fn new(device: &wgpu::Device, samples: u32, relative: bool) -> Gpu {
+        Gpu::with_shadows(device, samples, relative, crate::gpucaps::SHADOW_PX)
+    }
+
+    /// With shadow maps of `shadow_px` a cascade (0: no shadow pass; a one-texel stand-in is
+    /// bound).
+    fn with_shadows(device: &wgpu::Device, samples: u32, relative: bool, shadow_px: u32) -> Gpu {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shaded"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -1466,7 +1479,7 @@ impl Gpu {
         });
         let shadow_tex = Tracked::new(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shaded_shadow_map"),
-            size: wgpu::Extent3d { width: SHADOW_PX, height: SHADOW_PX, depth_or_array_layers: CASCADES as u32 },
+            size: wgpu::Extent3d { width: shadow_px.max(1), height: shadow_px.max(1), depth_or_array_layers: CASCADES as u32 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1500,6 +1513,7 @@ impl Gpu {
             shadow_groups,
             cascade_buf,
             cascades: None,
+            shadow_px,
             uniform,
             sampler,
             shadow_sampler,
@@ -1968,7 +1982,7 @@ impl Gpu {
         }
         for i in 0..CASCADES {
             let c = cascades.get(i);
-            let texel = c.map_or(1.0, |c| c.texel(SHADOW_PX));
+            let texel = c.map_or(1.0, |c| c.texel(self.shadow_px.max(1)));
             let range = c.map_or(1.0, |c| (c.zhi - c.zlo).max(1e-9));
             for x in [(texel + range * 1e-5) / range, texel * 1.5, 1.0 / texel, range] {
                 put(x as f32);
@@ -2137,7 +2151,9 @@ impl Gpu {
         }
         // The sun's cascades for this view (the last frame's squares kept where they still hold).
         self.cascades = match (self.lighting.as_ref().and_then(|l| l.sun), self.model.as_ref().map(|m| m.bounds)) {
-            (Some((d, _)), Some(b)) if !b.is_empty() => cadaddy_render::cascade::fit(v, d, b.lo, b.hi, SHADOW_PX, self.cascades.as_ref()),
+            (Some((d, _)), Some(b)) if !b.is_empty() && self.shadow_px > 0 => {
+                cadaddy_render::cascade::fit(v, d, b.lo, b.hi, self.shadow_px, self.cascades.as_ref())
+            }
             _ => None,
         };
         let (Some(t), Some(group), Some(ib)) = (&self.target, &self.bind_group, &self.instances) else { return vis };
