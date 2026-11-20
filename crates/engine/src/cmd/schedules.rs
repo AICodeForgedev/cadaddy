@@ -306,20 +306,22 @@ fn text_grids(ents: &[&Arc<Entity>], sheets: &[Frame]) -> Vec<Found> {
             .collect();
         let (at, ht) = (unturn(*at, *angle), *ht);
         let tol = ht.max(1e-9) * 0.6;
-        // The header row: texts on the same line naming columns.
-        let mut header: Vec<(f64, Option<Col>, Handle)> =
-            all.iter().filter(|(_, _, p, _)| (p.y - at.y).abs() <= tol).map(|(hh, tt, p, _)| (p.x, column(tt), *hh)).collect();
-        header.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The header: the texts on the mark heading's line naming columns, and the header's
+        // other lines (a heading of two or three lines: `DOOR` over `NO.`, `SIZE` over `WIDTH` and
+        // `HEIGHT`, a `DOOR SIZE` centred between them, Q6699).
+        let band = header_band(&all, (*h, t.as_str(), at, ht));
+        let header = band_columns(&band, ht);
         if !header.iter().any(|c| matches!(c.1, Some(Col::Width | Col::Height | Col::Size))) {
             continue;
         }
-        used_headers.extend(header.iter().map(|c| c.2));
+        used_headers.extend(band.iter().map(|b| b.0));
+        let bottom = band.iter().map(|b| b.2.y).fold(at.y, f64::min);
         let (x0, x1) = (header.first().map_or(at.x, |c| c.0) - 2.0 * ht, header.last().map_or(at.x, |c| c.0) + 20.0 * ht);
         // The rows below, line by line, until a gap of more than three lines.
-        let mut below: Vec<&(Handle, String, Vec2, f64)> = all.iter().filter(|(_, _, p, _)| p.y < at.y - tol && p.x >= x0 && p.x <= x1).collect();
+        let mut below: Vec<&(Handle, String, Vec2, f64)> = all.iter().filter(|(_, _, p, _)| p.y < bottom - tol && p.x >= x0 && p.x <= x1).collect();
         below.sort_by(|a, b| b.2.y.total_cmp(&a.2.y));
         let mut lines: Vec<Vec<&(Handle, String, Vec2, f64)>> = Vec::new();
-        let mut last_y = at.y;
+        let mut last_y = bottom;
         let mut step: Option<f64> = None;
         for t in below {
             match lines.last_mut() {
@@ -340,22 +342,6 @@ fn text_grids(ents: &[&Arc<Entity>], sheets: &[Frame]) -> Vec<Found> {
                 }
             }
         }
-        // Each text under the column that starts at or before it (the nearest header to its left).
-        let cols: Vec<Option<Col>> = header.iter().map(|c| c.1).collect();
-        let mark_col = cols.iter().position(|c| *c == Some(Col::Mark));
-        let cells_of = |l: &Vec<&(Handle, String, Vec2, f64)>| {
-            let mut cells = vec![String::new(); header.len()];
-            for t in l {
-                let i = header.iter().rposition(|c| c.0 <= t.2.x + ht).unwrap_or(0);
-                if let Some(c) = cells.get_mut(i) {
-                    if !c.is_empty() {
-                        c.push(' ');
-                    }
-                    c.push_str(&t.1);
-                }
-            }
-            cells
-        };
         // The title above: a SCHEDULE text within a few lines (a two-line header and the gap
         // under the title take up to ten text heights, Q6711); else the header's own words over
         // its mark column (`WINDOW` over `MARK`).
@@ -377,41 +363,201 @@ fn text_grids(ents: &[&Arc<Entity>], sheets: &[Frame]) -> Vec<Found> {
             })
             .unwrap_or_default();
         let Some(kind) = schedule_kind(&title) else { continue };
-        // A line with no mark is a cell wrapped onto lines of its own (a two-line sill, a long
-        // comment), the row's mark centred between them: it joins the marked line nearest it
-        // within two and a half lines (Q6711), the upper line's words first.
-        let mut cells: Vec<(f64, Vec<String>, bool)> = lines
-            .iter()
-            .map(|l| {
-                let c = cells_of(l);
-                let marked = mark_col.and_then(|i| c.get(i)).is_some_and(|m| !m.trim().is_empty());
-                (l.first().map_or(0.0, |t| t.2.y), c, marked)
-            })
-            .collect();
-        let wrapped: Vec<(f64, Vec<String>)> = cells.iter().filter(|c| !c.2).map(|c| (c.0, c.1.clone())).collect();
-        cells.retain(|c| c.2);
-        for (y, extra) in wrapped {
-            let Some(host) = cells.iter_mut().filter(|c| (c.0 - y).abs() <= 2.5 * ht).min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs()))
-            else {
-                continue;
-            };
-            for (cell, more) in host.1.iter_mut().zip(extra) {
-                if more.is_empty() {
-                    continue;
-                }
-                *cell = match (cell.is_empty(), y > host.0) {
-                    (true, _) => more,
-                    (false, true) => format!("{more} {cell}"),
-                    (false, false) => format!("{cell} {more}"),
-                };
-            }
+        let cols: Vec<Option<Col>> = header.iter().map(|c| c.1).collect();
+        // Each text under the column that starts at or before it (the nearest header to its left);
+        // else, the headings centred over their cells, in the cell most of it lies in, the cells
+        // parted halfway between the headings (a room name written from its cell's left edge
+        // under a centred heading, Q6699): the reading that makes the more rows.
+        let by_left = rows_of(kind, &cols, &lines, ht, |x, _, _| header.iter().rposition(|c| c.0 <= x + ht).unwrap_or(0));
+        // The cells' edges halfway between one heading's end and the next one's start.
+        let edges: Vec<f64> = header.windows(2).filter_map(|w| Some((w.first()?.3 + w.get(1)?.0) / 2.0)).collect();
+        let by_middle = rows_of(kind, &cols, &lines, ht, |x, n, h| {
+            let (s0, s1) = (x, x + text_width(n, h));
+            (0..header.len())
+                .map(|i| {
+                    let lo = if i == 0 { f64::NEG_INFINITY } else { edges.get(i - 1).copied().unwrap_or(f64::NEG_INFINITY) };
+                    let hi = edges.get(i).copied().unwrap_or(f64::INFINITY);
+                    (i, s1.min(hi) - s0.max(lo))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(0, |(i, _)| i)
+        });
+        let rows = if by_middle.len() > by_left.len() { by_middle } else { by_left };
+        // An untitled table whose rows give nothing but a height (equipment's mounting heights) is
+        // no door or window schedule: an opening's row gives its width, type, frame or hardware.
+        let says_opening =
+            |r: &ScheduleRow| r.width_in.is_some() || r.kind_type.is_some() || r.frame.is_some() || r.hardware.is_some() || r.fire_rating.is_some();
+        if title.trim().is_empty() && !rows.iter().any(says_opening) {
+            continue;
         }
-        let rows = fitting(cells.iter().flat_map(|c| row(kind, &cols, &c.1)).collect());
-        let mut used: Vec<Handle> = header.iter().map(|c| c.2).collect();
+        let mut used: Vec<Handle> = band.iter().map(|b| b.0).collect();
         used.extend(lines.iter().flatten().map(|t| t.0));
         out.push(Found { kind, title, from: "text", rows, used });
     }
     out
+}
+
+/// The most lines a schedule's header takes beside its mark heading's, each way, and how far
+/// apart its lines stand at most (text heights).
+const HEADER_EXTRA_LINES: usize = 3;
+const HEADER_LINE_STEP: f64 = 1.8;
+/// How far before the mark heading, and past the last heading naming a column, a header's
+/// texts lie at most (text heights).
+const HEADER_LEAD: f64 = 4.0;
+const HEADER_REACH: f64 = 20.0;
+/// A text's width per character, in text heights (a print's capitals).
+const CHAR_WIDTH: f64 = 0.6;
+
+/// A text's width at `ht` high, estimated from its characters.
+fn text_width(t: &str, ht: f64) -> f64 {
+    CHAR_WIDTH * ht * t.chars().count() as f64
+}
+
+/// A text's span along its baseline: from where it starts to its estimated end.
+fn span_of(t: &(Handle, String, Vec2, f64)) -> (f64, f64) {
+    (t.2.x, t.2.x + text_width(&t.1, t.3))
+}
+
+/// Whether two spans overlap by more than a sliver (`slack`).
+fn overlaps(a: (f64, f64), b: (f64, f64), slack: f64) -> bool {
+    a.0 < b.1 - slack && b.0 < a.1 - slack
+}
+
+/// A schedule header's texts: the mark heading's line (`mark`: handle, text, where, height,
+/// all as seen along its baseline) and its lines above (up to the schedule's title) and below
+/// (a line naming a column with nothing under the mark heading: the heading is centred on two
+/// lines), each within a line step of the last. Only the table's: from just before the mark
+/// heading (the first column) to past the last heading naming a column on its line (a note
+/// printed beside the table is none of its header).
+fn header_band(all: &[(Handle, String, Vec2, f64)], mark: (Handle, &str, Vec2, f64)) -> Vec<(Handle, String, Vec2, f64)> {
+    let (_, text, at, ht) = mark;
+    let tol = ht.max(1e-9) * 0.6;
+    let lo = at.x - HEADER_LEAD * ht;
+    let hi = all.iter().filter(|t| (t.2.y - at.y).abs() <= tol && t.2.x >= lo && column(&t.1).is_some()).map(|t| t.2.x).fold(at.x, f64::max)
+        + HEADER_REACH * ht;
+    let within = |p: Vec2| p.x >= lo && p.x <= hi;
+    let line = |y: f64| -> Vec<&(Handle, String, Vec2, f64)> { all.iter().filter(|t| (t.2.y - y).abs() <= tol && within(t.2)).collect() };
+    let mut band: Vec<(Handle, String, Vec2, f64)> = line(at.y).into_iter().cloned().collect();
+    let mark_span = (at.x, at.x + text_width(text, ht));
+    // Up: each next line above, until the title.
+    let mut y = at.y;
+    for _ in 0..HEADER_EXTRA_LINES {
+        let next = all.iter().filter(|t| t.2.y > y + tol && t.2.y <= y + HEADER_LINE_STEP * ht && within(t.2)).map(|t| t.2.y).reduce(f64::min);
+        let Some(ny) = next else { break };
+        let l = line(ny);
+        if l.iter().any(|t| t.1.to_ascii_uppercase().contains("SCHEDULE")) {
+            break;
+        }
+        band.extend(l.into_iter().cloned());
+        y = ny;
+    }
+    // Down: a line of headings under a mark heading centred on the header's lines.
+    let mut y = at.y;
+    for _ in 0..HEADER_EXTRA_LINES {
+        let next = all.iter().filter(|t| t.2.y < y - tol && t.2.y >= y - HEADER_LINE_STEP * ht && within(t.2)).map(|t| t.2.y).reduce(f64::max);
+        let Some(ny) = next else { break };
+        let l = line(ny);
+        let under_mark = l.iter().any(|t| overlaps(span_of(t), mark_span, 0.1 * ht));
+        if under_mark || !l.iter().any(|t| column(&t.1).is_some()) {
+            break;
+        }
+        band.extend(l.into_iter().cloned());
+        y = ny;
+    }
+    band.sort_by_key(|a| a.0.0);
+    band.dedup_by(|a, b| a.0 == b.0);
+    band
+}
+
+/// A header's columns from its texts (`band`, several lines): each text with nothing of the
+/// header under it heads a column, named by its words with those of the one text stacked over
+/// it (`FRAME` over `TYPE`, `HARD-` over `WARE`); a heading over several columns (`SIZE` over
+/// `WIDTH` and `HEIGHT`) names none. Each column: where its heading starts, what it names, the
+/// heading's handle, and where it ends; in order across.
+fn band_columns(band: &[(Handle, String, Vec2, f64)], ht: f64) -> Vec<(f64, Option<Col>, Handle, f64)> {
+    let tol = ht.max(1e-9) * 0.6;
+    let slack = 0.1 * ht;
+    let leaves: Vec<&(Handle, String, Vec2, f64)> =
+        band.iter().filter(|t| !band.iter().any(|o| o.2.y < t.2.y - tol && overlaps(span_of(o), span_of(t), slack))).collect();
+    let mut out: Vec<(f64, Option<Col>, Handle, f64)> = leaves
+        .iter()
+        .map(|leaf| {
+            // The texts stacked over it alone, top down.
+            let mut over: Vec<&(Handle, String, Vec2, f64)> = band
+                .iter()
+                .filter(|o| {
+                    o.2.y > leaf.2.y + tol
+                        && overlaps(span_of(o), span_of(leaf), slack)
+                        && leaves.iter().filter(|l| overlaps(span_of(o), span_of(l), slack)).count() == 1
+                })
+                .collect();
+            over.sort_by(|a, b| b.2.y.total_cmp(&a.2.y));
+            let mut label = String::new();
+            for w in over.iter().map(|o| o.1.trim()).chain(std::iter::once(leaf.1.trim())) {
+                if label.ends_with('-') {
+                    label.pop();
+                } else if !label.is_empty() {
+                    label.push(' ');
+                }
+                label.push_str(w);
+            }
+            (leaf.2.x, column(&label).or_else(|| column(&leaf.1)), leaf.0, span_of(leaf).1)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+/// The rows a schedule's lines make (`lines`, top down), each text in the cell `cell_at` puts
+/// it in (by where it starts, what it says and its height): a line with no mark is a cell wrapped onto lines
+/// of its own (a two-line sill, a long comment), the row's mark centred between them, joined to
+/// the marked line nearest it within two and a half lines (Q6711), the upper line's words first.
+fn rows_of(
+    kind: FamilyKind,
+    cols: &[Option<Col>],
+    lines: &[Vec<&(Handle, String, Vec2, f64)>],
+    ht: f64,
+    cell_at: impl Fn(f64, &str, f64) -> usize,
+) -> Vec<ScheduleRow> {
+    let mark_col = cols.iter().position(|c| *c == Some(Col::Mark));
+    let cells_of = |l: &Vec<&(Handle, String, Vec2, f64)>| {
+        let mut cells = vec![String::new(); cols.len()];
+        for t in l {
+            if let Some(c) = cells.get_mut(cell_at(t.2.x, &t.1, t.3)) {
+                if !c.is_empty() {
+                    c.push(' ');
+                }
+                c.push_str(&t.1);
+            }
+        }
+        cells
+    };
+    let mut cells: Vec<(f64, Vec<String>, bool)> = lines
+        .iter()
+        .map(|l| {
+            let c = cells_of(l);
+            let marked = mark_col.and_then(|i| c.get(i)).is_some_and(|m| !m.trim().is_empty());
+            (l.first().map_or(0.0, |t| t.2.y), c, marked)
+        })
+        .collect();
+    let wrapped: Vec<(f64, Vec<String>)> = cells.iter().filter(|c| !c.2).map(|c| (c.0, c.1.clone())).collect();
+    cells.retain(|c| c.2);
+    for (y, extra) in wrapped {
+        let Some(host) = cells.iter_mut().filter(|c| (c.0 - y).abs() <= 2.5 * ht).min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs())) else {
+            continue;
+        };
+        for (cell, more) in host.1.iter_mut().zip(extra) {
+            if more.is_empty() {
+                continue;
+            }
+            *cell = match (cell.is_empty(), y > host.0) {
+                (true, _) => more,
+                (false, true) => format!("{more} {cell}"),
+                (false, false) => format!("{cell} {more}"),
+            };
+        }
+    }
+    fitting(cells.iter().flat_map(|c| row(kind, cols, &c.1)).collect())
 }
 
 /// A sheet's frame: its rectangle, the part its views are drawn in, and its title block.
