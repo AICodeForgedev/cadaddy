@@ -709,6 +709,7 @@ fn every_view_command_is_sheet_local_or_named_as_reading_the_set() {
         ("walk.publish", "renders the building"),
         ("annoupdate", "changes annotative objects"),
         ("light", "a light object"),
+        ("arealight", "a light object"),
         ("lightlist", "the drawing's lights"),
         ("sunproperties", "the sun light"),
         ("renderexposure", "renders"),

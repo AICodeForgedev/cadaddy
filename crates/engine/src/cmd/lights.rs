@@ -30,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .interactive(|_| Ok(Box::new(LightM::new(Some(LightKind::Distant))))),
         CommandSpec::new("arealight", "Area Light", |s, p| run_kind(s, p, LightKind::Area))
             .menu(&["View", "Render", "Area Light"])
-            .params("as light, kind area: {position: [x, y, z?] (the panel's centre), target?: [x, y, z?] (where its face looks; default straight down), width?, length? (drawing units; default a 2 × 4 ft panel), twist? (degrees), intensity? (candela per square metre)} → {handle}")
+            .params("as light, kind area: {position: [x, y, z?] (the panel's centre), target?: [x, y, z?] (where its face looks; default straight down), width?, length? (drawing units; default a 2 × 4 ft panel), twist? (degrees), intensity? (candela per square metre), name?} → {handle}")
             .interactive(|_| Ok(Box::new(LightM::new(Some(LightKind::Area))))),
         CommandSpec::new("light.set", "Change Lights", run_set).params("{handles?: [hex] (default: the selection), …the fields of light} → {changed}"),
         CommandSpec::new("lightlist", "Light List", run_list)
@@ -147,6 +147,10 @@ fn make(s: &mut Session, p: &Value, kind: Option<LightKind>) -> Result<Value> {
     let (width, length) = panel_size(s)?;
     let mut l = Light { kind: kind.unwrap_or_default(), width, length, ..Light::default() };
     apply(&mut l, p)?;
+    if l.kind != LightKind::Area {
+        // Only an area light has a size (and only its size is kept in a file).
+        (l.width, l.length) = (Light::default().width, Light::default().length);
+    }
     if point3(p, "position")?.is_none() {
         return Err(bad("light", "`position` is required"));
     }
