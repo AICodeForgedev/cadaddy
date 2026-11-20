@@ -166,7 +166,7 @@ fn sources(s: &Session, p: &Value, layers: &str) -> Result<Vec<Source>> {
         match &e.kind {
             EntityKind::Insert(i) => {
                 // Library models already placed are not sources.
-                if models3d::model(&i.block).is_some() || i.block.to_ascii_uppercase().ends_with("_BODY") {
+                if models3d::block_model(&i.block).is_some() || i.block.to_ascii_uppercase().ends_with("_BODY") {
                     continue;
                 }
                 let Some(b) = d.block(&i.block) else { continue };

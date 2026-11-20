@@ -8,15 +8,68 @@
 //! stands at its mounting height ([`Model::mount_in`]: the bottom of the body above the floor).
 //! Models with a 2D library symbol name it ([`Model::twin_of`]): a placed symbol can get its 3D
 //! twin at that height.
+//!
+//! A model's sizes are named parameters ([`Model::params`]: width, depth, height or length, each
+//! with a default and an allowed range). The default size is the model as it has always been
+//! placed (block [`Model::name`]); any other size is its own block, the size in its name
+//! ([`Model::block_name`]), so two sizes never share a block.
 
 use cadaddy_geom::{PolyVertex, Vec2, Vec3};
 
 use crate::{Circle, Entity, EntityKind, Face3d, Handle, Line, LwPolyline};
 
+/// The axis a size parameter sets: width along X, depth (or a light's length) along Y, height
+/// along Z.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    Width,
+    Depth,
+    Height,
+}
+
+/// One named size of a model, inches.
+#[derive(Clone, Copy, Debug)]
+pub struct Param {
+    /// `width`, `depth`, `height` or `length`.
+    pub name: &'static str,
+    pub axis: Axis,
+    pub default: f64,
+    pub min: f64,
+    pub max: f64,
+    /// What the size measures, when the name alone doesn't say.
+    pub about: &'static str,
+}
+
+/// A model's size, inches: width (X), depth (Y) and height (Z) of the body. An axis the model
+/// has no parameter for is 0 and unused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub w: f64,
+    pub d: f64,
+    pub h: f64,
+}
+
+impl Size {
+    fn get(&self, a: Axis) -> f64 {
+        match a {
+            Axis::Width => self.w,
+            Axis::Depth => self.d,
+            Axis::Height => self.h,
+        }
+    }
+    fn set(&mut self, a: Axis, v: f64) {
+        match a {
+            Axis::Width => self.w = v,
+            Axis::Depth => self.d = v,
+            Axis::Height => self.h = v,
+        }
+    }
+}
+
 /// One library model.
 #[derive(Clone, Copy, Debug)]
 pub struct Model {
-    /// The block name it is placed as (`M3_DESK`).
+    /// The block name it is placed as at its default size (`M3_DESK`).
     pub name: &'static str,
     pub label: &'static str,
     pub category: &'static str,
@@ -25,27 +78,99 @@ pub struct Model {
     /// The 2D library symbol this is the 3D twin of.
     pub twin_of: Option<&'static str>,
     pub keywords: &'static str,
-    plan: fn(&mut Plan),
-    body: fn(&mut Body),
+    /// The sizes that can be set; empty for a fixed-size model.
+    pub params: &'static [Param],
+    plan: fn(&mut Plan, Size),
+    body: fn(&mut Body, Size),
+}
+
+/// Most sizes kept in a block name; inputs are capped long before this.
+const NAME_DECIMALS: f64 = 1000.0;
+
+/// `v` as it goes into a block name: up to three decimals, no trailing zeros.
+fn size_text(v: f64) -> String {
+    let r = (v * NAME_DECIMALS).round() / NAME_DECIMALS;
+    let t = format!("{r:.3}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 impl Model {
-    /// The plan view (Z 0), handle 0.
+    /// The default size.
+    pub fn default_size(&self) -> Size {
+        let mut s = Size { w: 0.0, d: 0.0, h: 0.0 };
+        for p in self.params {
+            s.set(p.axis, p.default);
+        }
+        s
+    }
+    /// The size with `given` (`(name, inches)`, any case) over the defaults. An unknown name, a
+    /// non-finite value or one outside its range is an error that says what is allowed.
+    pub fn size(&self, given: &[(&str, f64)]) -> Result<Size, String> {
+        let mut s = self.default_size();
+        for &(name, v) in given {
+            let Some(p) = self.params.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim())) else {
+                return Err(if self.params.is_empty() {
+                    format!("{} has one fixed size; it takes no `{name}`.", self.name)
+                } else {
+                    let names: Vec<&str> = self.params.iter().map(|p| p.name).collect();
+                    format!("{} has no size `{name}`; its sizes are {} (see models3d.list).", self.name, names.join(", "))
+                });
+            };
+            if !v.is_finite() || v < p.min || v > p.max {
+                return Err(format!(
+                    "{} `{}` must be from {} to {} inches (got {}).",
+                    self.name,
+                    p.name,
+                    size_text(p.min),
+                    size_text(p.max),
+                    if v.is_finite() { size_text(v) } else { "not a number".into() }
+                ));
+            }
+            s.set(p.axis, v);
+        }
+        Ok(s)
+    }
+    /// Whether `s` is the default size (as a block name keeps it).
+    pub fn is_default(&self, s: Size) -> bool {
+        self.params.iter().all(|p| size_text(s.get(p.axis)) == size_text(p.default))
+    }
+    /// The block a placement at size `s` uses: the model's name at its default size, else the name
+    /// with the sizes in parameter order (`M3_DOOR_36_34X82`).
+    pub fn block_name(&self, s: Size) -> String {
+        if self.is_default(s) {
+            return self.name.to_string();
+        }
+        let parts: Vec<String> = self.params.iter().map(|p| size_text(s.get(p.axis))).collect();
+        format!("{}_{}", self.name, parts.join("X"))
+    }
+    /// The plan view (Z 0) at the default size, handle 0.
     pub fn plan(&self) -> Vec<Entity> {
+        self.plan_sized(self.default_size())
+    }
+    /// The 3D body at its mounting height at the default size, handle 0.
+    pub fn body(&self) -> Vec<Entity> {
+        self.body_sized(self.default_size())
+    }
+    /// The block's objects at the default size: the plan view and the body.
+    pub fn entities(&self) -> Vec<Entity> {
+        self.entities_sized(self.default_size())
+    }
+    /// The plan view at size `s`.
+    pub fn plan_sized(&self, s: Size) -> Vec<Entity> {
         let mut p = Plan::default();
-        (self.plan)(&mut p);
+        (self.plan)(&mut p, s);
         p.out
     }
-    /// The 3D body at its mounting height, handle 0.
-    pub fn body(&self) -> Vec<Entity> {
+    /// The body at size `s`.
+    pub fn body_sized(&self, s: Size) -> Vec<Entity> {
         let mut b = Body { out: Vec::new(), z0: self.mount_in };
-        (self.body)(&mut b);
+        (self.body)(&mut b, s);
         b.out
     }
-    /// The block's objects: the plan view and the body.
-    pub fn entities(&self) -> Vec<Entity> {
-        let mut v = self.plan();
-        v.extend(self.body());
+    /// The plan view and the body at size `s`.
+    pub fn entities_sized(&self, s: Size) -> Vec<Entity> {
+        let mut v = self.plan_sized(s);
+        v.extend(self.body_sized(s));
         v
     }
     pub fn matches(&self, query: &str) -> bool {
@@ -62,6 +187,27 @@ pub fn models() -> &'static [Model] {
 /// The model named `name` (any case).
 pub fn model(name: &str) -> Option<&'static Model> {
     MODELS.iter().find(|m| m.name.eq_ignore_ascii_case(name.trim()))
+}
+
+/// The model and size a placed library block is: its default-size block (`M3_DESK`) or a sized
+/// one (`M3_DESK_72X30X30`, [`Model::block_name`]). Twin bodies (`…_BODY`) and other blocks
+/// are none.
+pub fn block_model(block: &str) -> Option<(&'static Model, Size)> {
+    let block = block.trim();
+    if let Some(m) = model(block) {
+        return Some((m, m.default_size()));
+    }
+    MODELS.iter().filter(|m| !m.params.is_empty()).find_map(|m| {
+        let head = block.get(..m.name.len()).filter(|h| h.eq_ignore_ascii_case(m.name))?;
+        let rest = block.get(head.len()..)?.strip_prefix('_')?;
+        let vals: Vec<f64> = rest.split(['X', 'x']).map(|t| t.parse::<f64>().ok()).collect::<Option<_>>()?;
+        if vals.len() != m.params.len() {
+            return None;
+        }
+        let given: Vec<(&str, f64)> = m.params.iter().zip(vals).map(|(p, v)| (p.name, v)).collect();
+        let s = m.size(&given).ok()?;
+        (m.block_name(s).eq_ignore_ascii_case(block)).then_some((m, s))
+    })
 }
 
 /// The model that is the 3D twin of 2D symbol `symbol`.
@@ -147,8 +293,18 @@ impl Body {
 }
 
 macro_rules! model {
-    ($name:expr, $label:expr, $cat:expr, $mount:expr, $twin:expr, $kw:expr, $plan:expr, $body:expr) => {
-        Model { name: $name, label: $label, category: $cat, mount_in: $mount, twin_of: $twin, keywords: $kw, plan: $plan, body: $body }
+    ($name:expr, $label:expr, $cat:expr, $mount:expr, $twin:expr, $kw:expr, $params:expr, $plan:expr, $body:expr) => {
+        Model {
+            name: $name,
+            label: $label,
+            category: $cat,
+            mount_in: $mount,
+            twin_of: $twin,
+            keywords: $kw,
+            params: $params,
+            plan: $plan,
+            body: $body,
+        }
     };
 }
 
@@ -158,14 +314,79 @@ const OPEN: &str = "Doors and windows";
 const LIGHT: &str = "Lighting";
 const DEV: &str = "Power and devices";
 
+/// A size parameter.
+const fn sz(name: &'static str, axis: Axis, default: f64, min: f64, max: f64) -> Param {
+    Param { name, axis, default, min, max, about: "" }
+}
+/// A size parameter with a note on what it measures.
+const fn sz_about(name: &'static str, axis: Axis, default: f64, min: f64, max: f64, about: &'static str) -> Param {
+    Param { name, axis, default, min, max, about }
+}
+
+const FIXED: &[Param] = &[];
+const W: Axis = Axis::Width;
+const D: Axis = Axis::Depth;
+const H: Axis = Axis::Height;
+
+/// Width, depth and height of a piece of furniture or casework.
+macro_rules! wdh {
+    ($w:expr, $w0:expr, $w1:expr; $d:expr, $d0:expr, $d1:expr; $h:expr, $h0:expr, $h1:expr) => {
+        &[sz("width", W, $w, $w0, $w1), sz("depth", D, $d, $d0, $d1), sz("height", H, $h, $h0, $h1)]
+    };
+}
+
+/// A bed: headboard at the wall (Y 0), mattress and pillows out from it.
+fn bed_plan(p: &mut Plan, s: Size) {
+    let (x, d) = (s.w / 2.0, s.d);
+    p.rect((-x, -d), (x, 0.0));
+    p.rect((-x + 4.0, -20.0), (-2.0, -4.0));
+    p.rect((2.0, -20.0), (x - 4.0, -4.0));
+}
+fn bed_body(b: &mut Body, s: Size) {
+    let (x, d) = (s.w / 2.0, s.d);
+    b.cube((-x, -2.0), (x, 0.0), 0.0, s.h);
+    b.cube((-x, -d), (x, -2.0), 0.0, 12.0);
+    b.cube((-x, -d), (x, -2.0), 12.0, 24.0);
+    b.cube((-x + 4.0, -20.0), (-2.0, -4.0), 24.0, 29.0);
+    b.cube((2.0, -20.0), (x - 4.0, -4.0), 24.0, 29.0);
+}
+
+/// A lay-in troffer: flange `w` × `d` with its housing 2" in from the edge.
+fn troffer_plan(p: &mut Plan, s: Size) {
+    p.rect((-s.w / 2.0, -s.d / 2.0), (s.w / 2.0, s.d / 2.0));
+}
+fn troffer_body(b: &mut Body, s: Size) {
+    let (x, y) = (s.w / 2.0, s.d / 2.0);
+    b.cube((-x, -y), (x, y), 0.0, 0.5);
+    b.cube((-x + 2.0, -y + 2.0), (x - 2.0, y - 2.0), 0.5, if s.d >= 48.0 { 6.0 } else { 5.0 });
+}
+const TROFFER_2X4: &[Param] = &[sz("width", W, 24.0, 12.0, 48.0), sz("length", D, 48.0, 12.0, 96.0)];
+const TROFFER_2X2: &[Param] = &[sz("width", W, 24.0, 12.0, 48.0), sz("length", D, 24.0, 12.0, 96.0)];
+
+/// A cover plate's plan: its outline on the wall.
+fn plate_plan(p: &mut Plan, w: f64) {
+    p.rect((-w / 2.0, -0.3), (w / 2.0, 0.0));
+}
+
 static MODELS: &[Model] = &[
     // ---------- furniture (free-standing: centred on the insertion point) ----------
-    model!("M3_DESK", "Desk 60×30", FURN, 0.0, None, "table office workstation", |p| p.rect((-30.0, -15.0), (30.0, 15.0)), |b| {
-        b.cube((-30.0, -15.0), (30.0, 15.0), 28.5, 30.0);
-        b.cube((-29.0, -14.0), (-27.0, 14.0), 0.0, 28.5);
-        b.cube((27.0, -14.0), (29.0, 14.0), 0.0, 28.5);
-        b.cube((-27.0, 12.0), (27.0, 13.0), 10.0, 28.5);
-    }),
+    model!(
+        "M3_DESK",
+        "Desk 60×30",
+        FURN,
+        0.0,
+        None,
+        "table office workstation",
+        wdh!(60.0, 36.0, 96.0; 30.0, 20.0, 48.0; 30.0, 26.0, 34.0),
+        |p, s| p.rect((-s.w / 2.0, -s.d / 2.0), (s.w / 2.0, s.d / 2.0)),
+        |b, s| {
+            let (x, y, top) = (s.w / 2.0, s.d / 2.0, s.h - 1.5);
+            b.cube((-x, -y), (x, y), top, s.h);
+            b.cube((-x + 1.0, -y + 1.0), (-x + 3.0, y - 1.0), 0.0, top);
+            b.cube((x - 3.0, -y + 1.0), (x - 1.0, y - 1.0), 0.0, top);
+            b.cube((-x + 3.0, y - 3.0), (x - 3.0, y - 2.0), 10.0, top);
+        }
+    ),
     model!(
         "M3_CHAIR_TASK",
         "Task chair",
@@ -173,30 +394,64 @@ static MODELS: &[Model] = &[
         0.0,
         None,
         "office seat swivel",
-        |p| {
-            p.circle((0.0, 0.0), 13.0);
-            p.rect((-9.0, 8.0), (9.0, 11.0));
+        &[sz_about("width", W, 24.0, 20.0, 30.0, "the base's diameter"), sz("height", H, 36.0, 30.0, 48.0)],
+        |p, s| {
+            p.circle((0.0, 0.0), s.w / 2.0);
+            p.rect((-9.0, 8.0), (9.0, 10.0));
         },
-        |b| {
-            b.cylinder((0.0, 0.0), 12.0, 0.0, 2.0);
+        |b, s| {
+            b.cylinder((0.0, 0.0), s.w / 2.0, 0.0, 2.0);
             b.cylinder((0.0, 0.0), 1.2, 2.0, 16.0);
             b.cube((-9.5, -9.5), (9.5, 9.5), 16.0, 19.0);
-            b.cube((-9.0, 8.0), (9.0, 10.0), 19.0, 36.0);
+            b.cube((-9.0, 8.0), (9.0, 10.0), 19.0, s.h);
         }
     ),
-    model!("M3_CHAIR", "Side chair", FURN, 0.0, None, "seat guest dining", |p| p.rect((-9.0, -9.0), (9.0, 9.0)), |b| {
-        b.legs((-9.0, -9.0), (9.0, 9.0), 1.25, 17.0);
-        b.cube((-9.0, -9.0), (9.0, 9.0), 17.0, 18.5);
-        b.cube((-9.0, 7.5), (9.0, 9.0), 18.5, 34.0);
-    }),
-    model!("M3_TABLE_DINING", "Dining table 60×36", FURN, 0.0, None, "table conference", |p| p.rect((-30.0, -18.0), (30.0, 18.0)), |b| {
-        b.legs((-28.0, -16.0), (28.0, 16.0), 2.5, 28.5);
-        b.cube((-30.0, -18.0), (30.0, 18.0), 28.5, 30.0);
-    }),
-    model!("M3_TABLE_COFFEE", "Coffee table 42×20", FURN, 0.0, None, "table low lounge", |p| p.rect((-21.0, -10.0), (21.0, 10.0)), |b| {
-        b.legs((-20.0, -9.0), (20.0, 9.0), 2.0, 16.0);
-        b.cube((-21.0, -10.0), (21.0, 10.0), 16.0, 17.5);
-    }),
+    model!(
+        "M3_CHAIR",
+        "Side chair",
+        FURN,
+        0.0,
+        None,
+        "seat guest dining",
+        wdh!(18.0, 14.0, 24.0; 18.0, 14.0, 24.0; 34.0, 24.0, 48.0),
+        |p, s| p.rect((-s.w / 2.0, -s.d / 2.0), (s.w / 2.0, s.d / 2.0)),
+        |b, s| {
+            let (x, y) = (s.w / 2.0, s.d / 2.0);
+            b.legs((-x, -y), (x, y), 1.25, 17.0);
+            b.cube((-x, -y), (x, y), 17.0, 18.5);
+            b.cube((-x, y - 1.5), (x, y), 18.5, s.h);
+        }
+    ),
+    model!(
+        "M3_TABLE_DINING",
+        "Dining table 60×36",
+        FURN,
+        0.0,
+        None,
+        "table conference",
+        wdh!(60.0, 30.0, 120.0; 36.0, 24.0, 60.0; 30.0, 26.0, 32.0),
+        |p, s| p.rect((-s.w / 2.0, -s.d / 2.0), (s.w / 2.0, s.d / 2.0)),
+        |b, s| {
+            let (x, y) = (s.w / 2.0, s.d / 2.0);
+            b.legs((-x + 2.0, -y + 2.0), (x - 2.0, y - 2.0), 2.5, s.h - 1.5);
+            b.cube((-x, -y), (x, y), s.h - 1.5, s.h);
+        }
+    ),
+    model!(
+        "M3_TABLE_COFFEE",
+        "Coffee table 42×20",
+        FURN,
+        0.0,
+        None,
+        "table low lounge",
+        wdh!(42.0, 24.0, 60.0; 20.0, 16.0, 36.0; 17.5, 12.0, 24.0),
+        |p, s| p.rect((-s.w / 2.0, -s.d / 2.0), (s.w / 2.0, s.d / 2.0)),
+        |b, s| {
+            let (x, y) = (s.w / 2.0, s.d / 2.0);
+            b.legs((-x + 1.0, -y + 1.0), (x - 1.0, y - 1.0), 2.0, s.h - 1.5);
+            b.cube((-x, -y), (x, y), s.h - 1.5, s.h);
+        }
+    ),
     model!(
         "M3_SOFA",
         "Sofa 84×36",
@@ -204,15 +459,18 @@ static MODELS: &[Model] = &[
         0.0,
         None,
         "couch lounge seat",
-        |p| {
-            p.rect((-42.0, -18.0), (42.0, 18.0));
-            p.line((-36.0, 10.0), (36.0, 10.0));
+        wdh!(84.0, 48.0, 120.0; 36.0, 30.0, 42.0; 32.0, 26.0, 40.0),
+        |p, s| {
+            let (x, y) = (s.w / 2.0, s.d / 2.0);
+            p.rect((-x, -y), (x, y));
+            p.line((-x + 6.0, y - 8.0), (x - 6.0, y - 8.0));
         },
-        |b| {
-            b.cube((-42.0, -18.0), (42.0, 18.0), 0.0, 17.0);
-            b.cube((-42.0, 10.0), (42.0, 18.0), 17.0, 32.0);
-            b.cube((-42.0, -18.0), (-36.0, 10.0), 17.0, 25.0);
-            b.cube((36.0, -18.0), (42.0, 10.0), 17.0, 25.0);
+        |b, s| {
+            let (x, y) = (s.w / 2.0, s.d / 2.0);
+            b.cube((-x, -y), (x, y), 0.0, 17.0);
+            b.cube((-x, y - 8.0), (x, y), 17.0, s.h);
+            b.cube((-x, -y), (-x + 6.0, y - 8.0), 17.0, 25.0);
+            b.cube((x - 6.0, -y), (x, y - 8.0), 17.0, 25.0);
         }
     ),
     model!(
@@ -222,18 +480,9 @@ static MODELS: &[Model] = &[
         0.0,
         None,
         "bedroom mattress",
-        |p| {
-            p.rect((-30.0, -80.0), (30.0, 0.0));
-            p.rect((-26.0, -20.0), (-2.0, -4.0));
-            p.rect((2.0, -20.0), (26.0, -4.0));
-        },
-        |b| {
-            b.cube((-31.0, -2.0), (31.0, 0.0), 0.0, 44.0);
-            b.cube((-30.0, -80.0), (30.0, -2.0), 0.0, 12.0);
-            b.cube((-30.0, -80.0), (30.0, -2.0), 12.0, 24.0);
-            b.cube((-26.0, -20.0), (-2.0, -4.0), 24.0, 29.0);
-            b.cube((2.0, -20.0), (26.0, -4.0), 24.0, 29.0);
-        }
+        &[sz("width", W, 60.0, 36.0, 90.0), sz("depth", D, 80.0, 72.0, 90.0), sz_about("height", H, 44.0, 30.0, 60.0, "to the top of the headboard")],
+        bed_plan,
+        bed_body
     ),
     model!(
         "M3_BED_KING",
@@ -242,18 +491,9 @@ static MODELS: &[Model] = &[
         0.0,
         None,
         "bedroom mattress",
-        |p| {
-            p.rect((-38.0, -80.0), (38.0, 0.0));
-            p.rect((-34.0, -20.0), (-2.0, -4.0));
-            p.rect((2.0, -20.0), (34.0, -4.0));
-        },
-        |b| {
-            b.cube((-39.0, -2.0), (39.0, 0.0), 0.0, 44.0);
-            b.cube((-38.0, -80.0), (38.0, -2.0), 0.0, 12.0);
-            b.cube((-38.0, -80.0), (38.0, -2.0), 12.0, 24.0);
-            b.cube((-34.0, -20.0), (-2.0, -4.0), 24.0, 29.0);
-            b.cube((2.0, -20.0), (34.0, -4.0), 24.0, 29.0);
-        }
+        &[sz("width", W, 76.0, 36.0, 90.0), sz("depth", D, 80.0, 72.0, 90.0), sz_about("height", H, 44.0, 30.0, 60.0, "to the top of the headboard")],
+        bed_plan,
+        bed_body
     ),
     model!(
         "M3_CABINET_BASE",
@@ -262,23 +502,51 @@ static MODELS: &[Model] = &[
         0.0,
         None,
         "kitchen casework counter",
-        |p| p.rect((-12.0, -25.0), (12.0, 0.0)),
-        |b| {
-            b.cube((-12.0, -21.0), (12.0, 0.0), 0.0, 4.0);
-            b.cube((-12.0, -24.0), (12.0, 0.0), 4.0, 34.5);
-            b.cube((-12.0, -25.0), (12.0, 0.0), 34.5, 36.0);
+        &[
+            sz("width", W, 24.0, 9.0, 48.0),
+            sz_about("depth", D, 25.0, 13.0, 31.0, "to the front of the counter"),
+            sz_about("height", H, 36.0, 30.0, 42.0, "to the top of the counter"),
+        ],
+        |p, s| p.rect((-s.w / 2.0, -s.d), (s.w / 2.0, 0.0)),
+        |b, s| {
+            let x = s.w / 2.0;
+            b.cube((-x, -(s.d - 4.0)), (x, 0.0), 0.0, 4.0);
+            b.cube((-x, -(s.d - 1.0)), (x, 0.0), 4.0, s.h - 1.5);
+            b.cube((-x, -s.d), (x, 0.0), s.h - 1.5, s.h);
         }
     ),
-    model!("M3_CABINET_WALL", "Wall cabinet 30×12", FURN, 54.0, None, "kitchen casework upper", |p| p.rect((-15.0, -12.0), (15.0, 0.0)), |b| {
-        b.cube((-15.0, -12.0), (15.0, 0.0), 0.0, 30.0)
-    }),
-    model!("M3_BOOKCASE", "Bookcase 36×12", FURN, 0.0, None, "shelves shelving", |p| p.rect((-18.0, -12.0), (18.0, 0.0)), |b| {
-        b.cube((-18.0, -12.0), (-17.25, 0.0), 0.0, 72.0);
-        b.cube((17.25, -12.0), (18.0, 0.0), 0.0, 72.0);
-        for z in [0.0, 18.0, 36.0, 54.0, 71.25] {
-            b.cube((-17.25, -12.0), (17.25, 0.0), z, z + 0.75);
+    model!(
+        "M3_CABINET_WALL",
+        "Wall cabinet 30×12",
+        FURN,
+        54.0,
+        None,
+        "kitchen casework upper",
+        wdh!(30.0, 9.0, 48.0; 12.0, 10.0, 24.0; 30.0, 12.0, 42.0),
+        |p, s| p.rect((-s.w / 2.0, -s.d), (s.w / 2.0, 0.0)),
+        |b, s| b.cube((-s.w / 2.0, -s.d), (s.w / 2.0, 0.0), 0.0, s.h)
+    ),
+    model!(
+        "M3_BOOKCASE",
+        "Bookcase 36×12",
+        FURN,
+        0.0,
+        None,
+        "shelves shelving",
+        wdh!(36.0, 18.0, 48.0; 12.0, 8.0, 24.0; 72.0, 30.0, 96.0),
+        |p, s| p.rect((-s.w / 2.0, -s.d), (s.w / 2.0, 0.0)),
+        |b, s| {
+            let (x, y) = (s.w / 2.0, s.d);
+            b.cube((-x, -y), (-x + 0.75, 0.0), 0.0, s.h);
+            b.cube((x - 0.75, -y), (x, 0.0), 0.0, s.h);
+            // Shelves every 18" from the bottom, and the top; none within 9" under the top.
+            let top = s.h - 0.75;
+            let shelves = (0..8).map(|i| f64::from(i) * 18.0).take_while(|z| *z < top - 9.0).chain([top]);
+            for z in shelves {
+                b.cube((-x + 0.75, -y), (x - 0.75, 0.0), z, z + 0.75);
+            }
         }
-    }),
+    ),
     // ---------- plumbing fixtures (against the wall at Y 0) ----------
     model!(
         "M3_WATER_CLOSET",
@@ -287,11 +555,12 @@ static MODELS: &[Model] = &[
         0.0,
         Some("PL_WATER_CLOSET"),
         "toilet wc",
-        |p| {
+        FIXED,
+        |p, _| {
             p.rect((-10.0, -8.0), (10.0, 0.0));
             p.outline(&[(-7.0, -8.0), (7.0, -8.0), (8.0, -18.0), (5.0, -27.0), (-5.0, -27.0), (-8.0, -18.0)]);
         },
-        |b| {
+        |b, _| {
             b.prism(&[(-6.0, -9.0), (6.0, -9.0), (7.0, -18.0), (4.0, -26.0), (-4.0, -26.0), (-7.0, -18.0)], 0.0, 15.0);
             b.prism(&[(-7.0, -8.0), (7.0, -8.0), (8.0, -18.0), (5.0, -27.0), (-5.0, -27.0), (-8.0, -18.0)], 15.0, 16.0);
             b.cube((-10.0, -8.0), (10.0, 0.0), 15.0, 30.0);
@@ -304,11 +573,12 @@ static MODELS: &[Model] = &[
         28.0,
         Some("PL_LAVATORY"),
         "sink basin washbasin",
-        |p| {
+        FIXED,
+        |p, _| {
             p.rect((-10.0, -18.0), (10.0, 0.0));
             p.circle((0.0, -9.0), 6.0);
         },
-        |b| {
+        |b, _| {
             b.prism(&[(-10.0, 0.0), (10.0, 0.0), (10.0, -15.0), (6.0, -18.0), (-6.0, -18.0), (-10.0, -15.0)], 0.0, 6.0);
             b.cylinder((0.0, -2.0), 0.6, 6.0, 10.0);
         }
@@ -320,14 +590,17 @@ static MODELS: &[Model] = &[
         0.0,
         Some("PL_SINK"),
         "counter sink single bowl",
-        |p| {
-            p.rect((-15.0, -25.0), (15.0, 0.0));
-            p.rect((-12.0, -21.0), (12.0, -5.0));
+        &[sz_about("width", W, 30.0, 24.0, 48.0, "of the sink base and its counter")],
+        |p, s| {
+            let x = s.w / 2.0;
+            p.rect((-x, -25.0), (x, 0.0));
+            p.rect((-x + 3.0, -21.0), (x - 3.0, -5.0));
         },
-        |b| {
-            b.cube((-15.0, -21.0), (15.0, 0.0), 0.0, 4.0);
-            b.cube((-15.0, -24.0), (15.0, 0.0), 4.0, 34.5);
-            b.prism(&[(-15.0, 0.0), (15.0, 0.0), (15.0, -25.0), (-15.0, -25.0)], 34.5, 36.0);
+        |b, s| {
+            let x = s.w / 2.0;
+            b.cube((-x, -21.0), (x, 0.0), 0.0, 4.0);
+            b.cube((-x, -24.0), (x, 0.0), 4.0, 34.5);
+            b.prism(&[(-x, 0.0), (x, 0.0), (x, -25.0), (-x, -25.0)], 34.5, 36.0);
             b.cylinder((0.0, -3.0), 0.75, 36.0, 46.0);
         }
     ),
@@ -338,8 +611,9 @@ static MODELS: &[Model] = &[
         17.0,
         Some("PL_URINAL"),
         "wall hung",
-        |p| p.outline(&[(-9.0, 0.0), (9.0, 0.0), (8.0, -12.0), (4.0, -15.0), (-4.0, -15.0), (-8.0, -12.0)]),
-        |b| b.prism(&[(-9.0, 0.0), (9.0, 0.0), (8.0, -12.0), (4.0, -15.0), (-4.0, -15.0), (-8.0, -12.0)], 0.0, 24.0)
+        FIXED,
+        |p, _| p.outline(&[(-9.0, 0.0), (9.0, 0.0), (8.0, -12.0), (4.0, -15.0), (-4.0, -15.0), (-8.0, -12.0)]),
+        |b, _| b.prism(&[(-9.0, 0.0), (9.0, 0.0), (8.0, -12.0), (4.0, -15.0), (-4.0, -15.0), (-8.0, -12.0)], 0.0, 24.0)
     ),
     model!(
         "M3_SHOWER",
@@ -348,15 +622,18 @@ static MODELS: &[Model] = &[
         0.0,
         Some("PL_SHOWER"),
         "stall receptor",
-        |p| {
-            p.rect((-18.0, -36.0), (18.0, 0.0));
-            p.circle((0.0, -18.0), 1.5);
-            p.line((-18.0, -36.0), (18.0, 0.0));
+        &[sz("width", W, 36.0, 30.0, 72.0), sz("depth", D, 36.0, 30.0, 60.0)],
+        |p, s| {
+            let x = s.w / 2.0;
+            p.rect((-x, -s.d), (x, 0.0));
+            p.circle((0.0, -s.d / 2.0), 1.5);
+            p.line((-x, -s.d), (x, 0.0));
         },
-        |b| {
-            b.cube((-18.0, -36.0), (18.0, 0.0), 0.0, 4.0);
-            b.cube((-18.0, -2.0), (18.0, 0.0), 4.0, 78.0);
-            b.cube((-18.0, -36.0), (-16.0, -2.0), 4.0, 78.0);
+        |b, s| {
+            let x = s.w / 2.0;
+            b.cube((-x, -s.d), (x, 0.0), 0.0, 4.0);
+            b.cube((-x, -2.0), (x, 0.0), 4.0, 78.0);
+            b.cube((-x, -s.d), (-x + 2.0, -2.0), 4.0, 78.0);
             b.cylinder((0.0, -3.0), 1.0, 70.0, 72.0);
         }
     ),
@@ -367,16 +644,19 @@ static MODELS: &[Model] = &[
         0.0,
         Some("PL_BATHTUB"),
         "tub bath",
-        |p| {
-            p.rect((-30.0, -30.0), (30.0, 0.0));
-            p.rect((-26.0, -26.0), (26.0, -4.0));
+        &[sz("width", W, 60.0, 48.0, 72.0), sz("depth", D, 30.0, 30.0, 42.0)],
+        |p, s| {
+            let x = s.w / 2.0;
+            p.rect((-x, -s.d), (x, 0.0));
+            p.rect((-x + 4.0, -s.d + 4.0), (x - 4.0, -4.0));
         },
-        |b| {
-            b.cube((-30.0, -30.0), (30.0, -26.0), 0.0, 15.0);
-            b.cube((-30.0, -4.0), (30.0, 0.0), 0.0, 15.0);
-            b.cube((-30.0, -26.0), (-26.0, -4.0), 0.0, 15.0);
-            b.cube((26.0, -26.0), (30.0, -4.0), 0.0, 15.0);
-            b.cube((-26.0, -26.0), (26.0, -4.0), 0.0, 2.0);
+        |b, s| {
+            let (x, y) = (s.w / 2.0, s.d);
+            b.cube((-x, -y), (x, -y + 4.0), 0.0, 15.0);
+            b.cube((-x, -4.0), (x, 0.0), 0.0, 15.0);
+            b.cube((-x, -y + 4.0), (-x + 4.0, -4.0), 0.0, 15.0);
+            b.cube((x - 4.0, -y + 4.0), (x, -4.0), 0.0, 15.0);
+            b.cube((-x + 4.0, -y + 4.0), (x - 4.0, -4.0), 0.0, 2.0);
         }
     ),
     // ---------- doors and windows (in a wall along X at Y 0; the wall's room face) ----------
@@ -387,15 +667,23 @@ static MODELS: &[Model] = &[
         0.0,
         None,
         "leaf swing single",
-        |p| {
-            p.line((-18.0, 0.0), (-18.0, -36.0));
-            p.add(EntityKind::Arc(crate::Arc { center: Vec3::new(-18.0, 0.0, 0.0), radius: 36.0, start: -std::f64::consts::FRAC_PI_2, end: 0.0 }));
+        &[
+            sz_about("width", W, 40.0, 24.0, 76.0, "over the frame; the leaf is 4\" narrower"),
+            sz_about("height", H, 86.0, 74.0, 122.0, "over the frame; the leaf is 2\" shorter"),
+        ],
+        |p, s| {
+            let (x, leaf) = (s.w / 2.0, s.w - 4.0);
+            p.rect((-x, -1.0), (-x + 2.0, 5.0));
+            p.rect((x - 2.0, -1.0), (x, 5.0));
+            p.line((-x + 2.0, 0.0), (-x + 2.0, -leaf));
+            p.add(EntityKind::Arc(crate::Arc { center: Vec3::new(-x + 2.0, 0.0, 0.0), radius: leaf, start: -std::f64::consts::FRAC_PI_2, end: 0.0 }));
         },
-        |b| {
-            b.cube((-20.0, -1.0), (-18.0, 5.0), 0.0, 86.0);
-            b.cube((18.0, -1.0), (20.0, 5.0), 0.0, 86.0);
-            b.cube((-20.0, -1.0), (20.0, 5.0), 84.0, 86.0);
-            b.cube((-18.0, -36.0), (-16.25, 0.0), 0.0, 84.0);
+        |b, s| {
+            let (x, leaf) = (s.w / 2.0, s.w - 4.0);
+            b.cube((-x, -1.0), (-x + 2.0, 5.0), 0.0, s.h);
+            b.cube((x - 2.0, -1.0), (x, 5.0), 0.0, s.h);
+            b.cube((-x, -1.0), (x, 5.0), s.h - 2.0, s.h);
+            b.cube((-x + 2.0, -leaf), (-x + 3.75, 0.0), 0.0, s.h - 2.0);
         }
     ),
     model!(
@@ -405,16 +693,19 @@ static MODELS: &[Model] = &[
         36.0,
         None,
         "glazing opening sill",
-        |p| {
-            p.rect((-18.0, 0.0), (18.0, 4.0));
-            p.line((-18.0, 2.0), (18.0, 2.0));
+        &[sz_about("width", W, 36.0, 12.0, 120.0, "over the frame"), sz_about("height", H, 48.0, 12.0, 96.0, "over the frame")],
+        |p, s| {
+            let x = s.w / 2.0;
+            p.rect((-x, 0.0), (x, 4.0));
+            p.line((-x, 2.0), (x, 2.0));
         },
-        |b| {
-            b.cube((-18.0, 0.0), (18.0, 4.0), 0.0, 1.5);
-            b.cube((-18.0, 0.0), (18.0, 4.0), 46.5, 48.0);
-            b.cube((-18.0, 0.0), (-16.5, 4.0), 1.5, 46.5);
-            b.cube((16.5, 0.0), (18.0, 4.0), 1.5, 46.5);
-            b.cube((-16.5, 1.75), (16.5, 2.25), 1.5, 46.5);
+        |b, s| {
+            let x = s.w / 2.0;
+            b.cube((-x, 0.0), (x, 4.0), 0.0, 1.5);
+            b.cube((-x, 0.0), (x, 4.0), s.h - 1.5, s.h);
+            b.cube((-x, 0.0), (-x + 1.5, 4.0), 1.5, s.h - 1.5);
+            b.cube((x - 1.5, 0.0), (x, 4.0), 1.5, s.h - 1.5);
+            b.cube((-x + 1.5, 1.75), (x - 1.5, 2.25), 1.5, s.h - 1.5);
         }
     ),
     // ---------- lighting ----------
@@ -425,11 +716,9 @@ static MODELS: &[Model] = &[
         102.0,
         Some("EL_LIGHT_2X4"),
         "fluorescent led fixture ceiling recessed",
-        |p| p.rect((-12.0, -24.0), (12.0, 24.0)),
-        |b| {
-            b.cube((-12.0, -24.0), (12.0, 24.0), 0.0, 0.5);
-            b.cube((-10.0, -22.0), (10.0, 22.0), 0.5, 6.0);
-        }
+        TROFFER_2X4,
+        troffer_plan,
+        troffer_body
     ),
     model!(
         "M3_TROFFER_2X2",
@@ -438,16 +727,24 @@ static MODELS: &[Model] = &[
         102.0,
         Some("EL_LIGHT_2X2"),
         "led fixture ceiling recessed",
-        |p| p.rect((-12.0, -12.0), (12.0, 12.0)),
-        |b| {
-            b.cube((-12.0, -12.0), (12.0, 12.0), 0.0, 0.5);
-            b.cube((-10.0, -10.0), (10.0, 10.0), 0.5, 5.0);
+        TROFFER_2X2,
+        troffer_plan,
+        troffer_body
+    ),
+    model!(
+        "M3_DOWNLIGHT",
+        "Downlight 6\"",
+        LIGHT,
+        102.0,
+        Some("EL_LIGHT_DOWNLIGHT"),
+        "can recessed pot",
+        FIXED,
+        |p, _| p.circle((0.0, 0.0), 3.75),
+        |b, _| {
+            b.cylinder((0.0, 0.0), 3.75, 0.0, 0.5);
+            b.cylinder((0.0, 0.0), 3.0, 0.5, 6.0);
         }
     ),
-    model!("M3_DOWNLIGHT", "Downlight 6\"", LIGHT, 102.0, Some("EL_LIGHT_DOWNLIGHT"), "can recessed pot", |p| p.circle((0.0, 0.0), 3.75), |b| {
-        b.cylinder((0.0, 0.0), 3.75, 0.0, 0.5);
-        b.cylinder((0.0, 0.0), 3.0, 0.5, 6.0);
-    }),
     model!(
         "M3_SCONCE",
         "Wall sconce",
@@ -455,21 +752,26 @@ static MODELS: &[Model] = &[
         68.0,
         Some("EL_LIGHT_SCONCE"),
         "wall light",
-        |p| p.outline(&[(-5.0, 0.0), (5.0, 0.0), (3.0, -4.0), (-3.0, -4.0)]),
-        |b| {
+        FIXED,
+        |p, _| p.outline(&[(-5.0, 0.0), (5.0, 0.0), (3.0, -4.0), (-3.0, -4.0)]),
+        |b, _| {
             b.cube((-2.5, -0.5), (2.5, 0.0), 0.0, 8.0);
             b.prism(&[(-5.0, -0.5), (5.0, -0.5), (3.0, -4.0), (-3.0, -4.0)], 2.0, 10.0);
         }
     ),
-    model!("M3_STRIP", "Strip light 4'", LIGHT, 99.0, Some("EL_LIGHT_STRIP"), "linear surface", |p| p.rect((-2.5, -24.0), (2.5, 24.0)), |b| {
-        b.cube((-2.5, -24.0), (2.5, 24.0), 0.0, 3.0)
-    }),
-    model!("M3_EXIT", "Exit sign", LIGHT, 84.0, Some("EL_LIGHT_EXIT"), "egress emergency", |p| p.rect((-6.0, -1.5), (6.0, 0.0)), |b| b.cube(
-        (-6.0, -1.5),
-        (6.0, 0.0),
-        0.0,
-        8.0
-    )),
+    model!(
+        "M3_STRIP",
+        "Strip light 4'",
+        LIGHT,
+        99.0,
+        Some("EL_LIGHT_STRIP"),
+        "linear surface",
+        &[sz("length", D, 48.0, 12.0, 120.0)],
+        |p, s| p.rect((-2.5, -s.d / 2.0), (2.5, s.d / 2.0)),
+        |b, s| b.cube((-2.5, -s.d / 2.0), (2.5, s.d / 2.0), 0.0, 3.0)
+    ),
+    model!("M3_EXIT", "Exit sign", LIGHT, 84.0, Some("EL_LIGHT_EXIT"), "egress emergency", FIXED, |p, _| p.rect((-6.0, -1.5), (6.0, 0.0)), |b, _| b
+        .cube((-6.0, -1.5), (6.0, 0.0), 0.0, 8.0)),
     // ---------- power and devices (cover plates on the wall at Y 0) ----------
     model!(
         "M3_RECEPTACLE",
@@ -478,8 +780,9 @@ static MODELS: &[Model] = &[
         15.75,
         Some("EL_RECEPTACLE_DUPLEX"),
         "outlet plug",
-        |p| p.rect((-1.4, -0.3), (1.4, 0.0)),
-        |b| plate(b, 2.75, 4.5)
+        FIXED,
+        |p, _| plate_plan(p, 2.75),
+        |b, _| plate(b, 2.75, 4.5)
     ),
     model!(
         "M3_RECEPTACLE_GFCI",
@@ -488,8 +791,9 @@ static MODELS: &[Model] = &[
         15.75,
         Some("EL_RECEPTACLE_GFCI"),
         "outlet ground fault",
-        |p| p.rect((-1.4, -0.3), (1.4, 0.0)),
-        |b| plate(b, 2.75, 4.5)
+        FIXED,
+        |p, _| plate_plan(p, 2.75),
+        |b, _| plate(b, 2.75, 4.5)
     ),
     model!(
         "M3_RECEPTACLE_QUAD",
@@ -498,8 +802,9 @@ static MODELS: &[Model] = &[
         15.75,
         Some("EL_RECEPTACLE_QUAD"),
         "outlet fourplex",
-        |p| p.rect((-2.3, -0.3), (2.3, 0.0)),
-        |b| plate(b, 4.5, 4.5)
+        FIXED,
+        |p, _| plate_plan(p, 4.5),
+        |b, _| plate(b, 4.5, 4.5)
     ),
     model!(
         "M3_RECEPTACLE_WP",
@@ -508,17 +813,18 @@ static MODELS: &[Model] = &[
         15.75,
         Some("EL_RECEPTACLE_WP"),
         "outlet exterior",
-        |p| p.rect((-2.0, -1.5), (2.0, 0.0)),
-        |b| b.cube((-2.0, -1.5), (2.0, 0.0), 0.0, 5.0)
+        FIXED,
+        |p, _| p.rect((-2.0, -1.5), (2.0, 0.0)),
+        |b, _| b.cube((-2.0, -1.5), (2.0, 0.0), 0.0, 5.0)
     ),
-    model!("M3_SWITCH", "Switch", DEV, 45.75, Some("EL_SWITCH"), "light toggle", |p| p.rect((-1.4, -0.3), (1.4, 0.0)), |b| plate(b, 2.75, 4.5)),
-    model!("M3_SWITCH_3WAY", "3-way switch", DEV, 45.75, Some("EL_SWITCH_3WAY"), "light toggle three", |p| p.rect((-1.4, -0.3), (1.4, 0.0)), |b| {
+    model!("M3_SWITCH", "Switch", DEV, 45.75, Some("EL_SWITCH"), "light toggle", FIXED, |p, _| plate_plan(p, 2.75), |b, _| plate(b, 2.75, 4.5)),
+    model!("M3_SWITCH_3WAY", "3-way switch", DEV, 45.75, Some("EL_SWITCH_3WAY"), "light toggle three", FIXED, |p, _| plate_plan(p, 2.75), |b, _| {
         plate(b, 2.75, 4.5)
     }),
-    model!("M3_SWITCH_DIMMER", "Dimmer switch", DEV, 45.75, Some("EL_SWITCH_DIMMER"), "light dimmer", |p| p.rect((-1.4, -0.3), (1.4, 0.0)), |b| {
+    model!("M3_SWITCH_DIMMER", "Dimmer switch", DEV, 45.75, Some("EL_SWITCH_DIMMER"), "light dimmer", FIXED, |p, _| plate_plan(p, 2.75), |b, _| {
         plate(b, 2.75, 4.5)
     }),
-    model!("M3_DATA", "Data outlet", DEV, 15.75, Some("EL_DATA"), "network jack", |p| p.rect((-1.4, -0.3), (1.4, 0.0)), |b| plate(b, 2.75, 4.5)),
+    model!("M3_DATA", "Data outlet", DEV, 15.75, Some("EL_DATA"), "network jack", FIXED, |p, _| plate_plan(p, 2.75), |b, _| plate(b, 2.75, 4.5)),
     model!(
         "M3_PANEL",
         "Panelboard 20×6×48",
@@ -526,11 +832,21 @@ static MODELS: &[Model] = &[
         30.0,
         Some("EL_PANEL"),
         "electrical panel distribution",
-        |p| p.rect((-10.0, -6.0), (10.0, 0.0)),
-        |b| b.cube((-10.0, -6.0), (10.0, 0.0), 0.0, 48.0)
+        wdh!(20.0, 14.0, 44.0; 6.0, 4.0, 12.0; 48.0, 20.0, 90.0),
+        |p, s| p.rect((-s.w / 2.0, -s.d), (s.w / 2.0, 0.0)),
+        |b, s| b.cube((-s.w / 2.0, -s.d), (s.w / 2.0, 0.0), 0.0, s.h)
     ),
-    model!("M3_FA_PULL", "Fire alarm pull station", DEV, 45.75, Some("EL_FA_PULL"), "manual station", |p| p.rect((-2.5, -1.5), (2.5, 0.0)), |b| b
-        .cube((-2.5, -1.5), (2.5, 0.0), 0.0, 5.5)),
+    model!(
+        "M3_FA_PULL",
+        "Fire alarm pull station",
+        DEV,
+        45.75,
+        Some("EL_FA_PULL"),
+        "manual station",
+        FIXED,
+        |p, _| p.rect((-2.5, -1.5), (2.5, 0.0)),
+        |b, _| b.cube((-2.5, -1.5), (2.5, 0.0), 0.0, 5.5)
+    ),
     model!(
         "M3_FA_HORN_STROBE",
         "Horn/strobe",
@@ -538,8 +854,9 @@ static MODELS: &[Model] = &[
         80.0,
         Some("EL_FA_HORN_STROBE"),
         "notification appliance",
-        |p| p.rect((-2.5, -2.0), (2.5, 0.0)),
-        |b| b.cube((-2.5, -2.0), (2.5, 0.0), 0.0, 5.0)
+        FIXED,
+        |p, _| p.rect((-2.5, -2.0), (2.5, 0.0)),
+        |b, _| b.cube((-2.5, -2.0), (2.5, 0.0), 0.0, 5.0)
     ),
 ];
 
@@ -564,5 +881,41 @@ mod tests {
                 assert!(super::super::symbols::symbol(t).is_some(), "{} names a 2D symbol {t} that doesn't exist", m.name);
             }
         }
+    }
+
+    #[test]
+    fn sizes_are_checked_and_each_size_names_its_own_block() {
+        for m in models() {
+            let d = m.default_size();
+            assert_eq!(m.block_name(d), m.name, "the default size is today's block");
+            assert_eq!(block_model(m.name).map(|(b, s)| (b.name, s)), Some((m.name, d)));
+            let mut names: Vec<&str> = m.params.iter().map(|p| p.name).collect();
+            names.dedup();
+            assert_eq!(names.len(), m.params.len(), "{}", m.name);
+            for p in m.params {
+                assert!(p.min > 0.0 && p.min <= p.default && p.default <= p.max, "{} {}", m.name, p.name);
+                // Every size in range round-trips through its block name; out of range is refused.
+                for v in [p.min, p.max] {
+                    let s = m.size(&[(p.name, v)]).unwrap();
+                    let b = m.block_name(s);
+                    assert_eq!(v == p.default, b == m.name, "{b}");
+                    assert_eq!(block_model(&b).map(|(x, y)| (x.name, y)), Some((m.name, s)), "{b}");
+                    assert_eq!(block_model(&b.to_ascii_lowercase()).map(|(x, _)| x.name), Some(m.name), "{b}");
+                }
+                for v in [p.min - 0.5, p.max + 0.5, f64::NAN, f64::INFINITY] {
+                    let e = m.size(&[(p.name, v)]).unwrap_err();
+                    assert!(e.contains(p.name) && e.contains("inches"), "{e}");
+                }
+            }
+            assert!(m.size(&[("colour", 1.0)]).is_err());
+        }
+        let desk = model("M3_DESK").unwrap();
+        let s = desk.size(&[("WIDTH", 72.5), ("depth", 30.0)]).unwrap();
+        assert_eq!(desk.block_name(s), "M3_DESK_72.5X30X30");
+        // Not library blocks: twin bodies, other sizes counts, junk.
+        for b in ["M3_DESK_BODY", "M3_DESK_72X30", "M3_DESK_72X30X30X1", "M3_DESK_", "M3_DESK_500X30X30", "M3_RECEPTACLE_2X2", "DESK"] {
+            assert!(block_model(b).is_none(), "{b}");
+        }
+        assert_eq!(block_model("M3_CHAIR_TASK_26X40").map(|(m, s)| (m.name, s.w, s.h)), Some(("M3_CHAIR_TASK", 26.0, 40.0)));
     }
 }
