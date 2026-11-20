@@ -1212,16 +1212,9 @@ fn run_plot(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
         s.echo(format!("Warning: {w}"));
     }
     // The file name is vetted before the plot is drawn: right kind, never an open drawing.
+    let kind = str_param(&opts, "output").and_then(cadaddy_doc::PlotOutput::parse).unwrap_or_default();
     let out_path = match (str_param(p, "path"), &printer) {
-        (Some(x), None) => {
-            let kind = str_param(&opts, "output").and_then(cadaddy_doc::PlotOutput::parse).unwrap_or_default();
-            let exts: &[&str] = match kind {
-                cadaddy_doc::PlotOutput::Jpg => &["jpg", "jpeg"],
-                cadaddy_doc::PlotOutput::Tif => &["tif", "tiff"],
-                k => &[k.as_str()],
-            };
-            Some(super::exchange::output_path(s, cmd, x, exts)?)
-        }
+        (Some(x), None) => Some(super::exchange::output_path(s, cmd, x, plot_extensions(kind))?),
         _ => None,
     };
     let bytes = hook(
@@ -1262,16 +1255,54 @@ fn run_plot(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
             // On the web the file is handed to the browser as a download (the host's deliver hook).
             #[cfg(target_arch = "wasm32")]
             {
-                let name = _path.rsplit(['/', '\\']).next().filter(|n| !n.trim().is_empty()).unwrap_or("plot.pdf");
-                let name = if name.to_ascii_lowercase().ends_with(".pdf") { name.to_string() } else { format!("{name}.pdf") };
+                let (name, mime) = plot_download(_path, kind);
                 let deliver = super::file::deliver()
-                    .ok_or_else(|| bad(cmd, "paths are not available on the web; omit `path` to get the PDF as base64 `data`"))?;
-                deliver(&name, "application/pdf", &bytes).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
+                    .ok_or_else(|| bad(cmd, "paths are not available on the web; omit `path` to get the plot as base64 `data`"))?;
+                deliver(&name, mime, &bytes).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
                 Ok(json!({ "path": name, "bytes": bytes.len(), "layout": layout, "pages": pages, "downloaded": true, "warnings": warnings }))
             }
         }
         None => Ok(json!({ "data": base64_encode(&bytes), "bytes": bytes.len(), "layout": layout, "pages": pages, "warnings": warnings })),
     }
+}
+
+/// The file extensions a plot of `kind` may be named with, the usual one first.
+fn plot_extensions(kind: cadaddy_doc::PlotOutput) -> &'static [&'static str] {
+    use cadaddy_doc::PlotOutput as O;
+    match kind {
+        O::Pdf => &["pdf"],
+        O::Png => &["png"],
+        O::Svg => &["svg"],
+        O::Jpg => &["jpg", "jpeg"],
+        O::Tif => &["tif", "tiff"],
+        O::Bmp => &["bmp"],
+        O::Dwfx => &["dwfx"],
+        O::Dwf => &["dwf"],
+    }
+}
+
+/// The file name and media type of a plot of `kind` handed over as a download (the web build):
+/// the last part of `path`, given `kind`'s extension unless it has one of them already
+/// (`plot.<ext>` for an empty name).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn plot_download(path: &str, kind: cadaddy_doc::PlotOutput) -> (String, &'static str) {
+    use cadaddy_doc::PlotOutput as O;
+    let exts = plot_extensions(kind);
+    let want = exts.first().copied().unwrap_or("pdf");
+    let name = path.rsplit(['/', '\\']).next().map(str::trim).filter(|n| !n.trim_end_matches('.').is_empty()).unwrap_or("plot");
+    let has = name.rsplit_once('.').is_some_and(|(_, e)| exts.iter().any(|x| x.eq_ignore_ascii_case(e)));
+    let name = if has { name.to_string() } else { format!("{}.{want}", name.trim_end_matches('.')) };
+    let mime = match kind {
+        O::Pdf => "application/pdf",
+        O::Png => "image/png",
+        O::Svg => "image/svg+xml",
+        O::Jpg => "image/jpeg",
+        O::Tif => "image/tiff",
+        O::Bmp => "image/bmp",
+        O::Dwfx => "model/vnd.dwfx+xps",
+        O::Dwf => "model/vnd.dwf",
+    };
+    (name, mime)
 }
 
 /// The model-space rectangle a plot of `plotArea` covers: `extents` (default) plots everything,
@@ -1321,6 +1352,35 @@ fn plot_window(s: &Session, p: &Value, cmd: &str, space: &Space) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plot_download_is_named_and_typed_by_its_output() {
+        use cadaddy_doc::PlotOutput as O;
+        let cases = [
+            ("sheet.pdf", O::Pdf, "sheet.pdf", "application/pdf"),
+            ("sheet.png", O::Png, "sheet.png", "image/png"),
+            ("sheet.svg", O::Svg, "sheet.svg", "image/svg+xml"),
+            ("sheet.dwf", O::Dwf, "sheet.dwf", "model/vnd.dwf"),
+            ("sheet.dwfx", O::Dwfx, "sheet.dwfx", "model/vnd.dwfx+xps"),
+            ("sheet.JPEG", O::Jpg, "sheet.JPEG", "image/jpeg"),
+            ("sheet.tif", O::Tif, "sheet.tif", "image/tiff"),
+            ("sheet.bmp", O::Bmp, "sheet.bmp", "image/bmp"),
+            // No extension, or another output's: the output's own is added, never `.pdf`.
+            ("sheet", O::Png, "sheet.png", "image/png"),
+            ("sheet", O::Svg, "sheet.svg", "image/svg+xml"),
+            ("sheet", O::Dwfx, "sheet.dwfx", "model/vnd.dwfx+xps"),
+            ("sheet.", O::Pdf, "sheet.pdf", "application/pdf"),
+            ("plan.dwfx", O::Dwf, "plan.dwfx.dwf", "model/vnd.dwf"),
+            // Folders are dropped: the browser picks where the download goes.
+            ("plots/level 2/sheet.svg", O::Svg, "sheet.svg", "image/svg+xml"),
+            ("C:\\plots\\sheet", O::Dwf, "sheet.dwf", "model/vnd.dwf"),
+            ("plots/", O::Png, "plot.png", "image/png"),
+            ("", O::Pdf, "plot.pdf", "application/pdf"),
+        ];
+        for (path, kind, name, mime) in cases {
+            assert_eq!(plot_download(path, kind), (name.to_string(), mime), "{path} as {}", kind.as_str());
+        }
+    }
 
     fn session_with_model() -> Session {
         let mut s = Session::new();

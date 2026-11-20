@@ -1,6 +1,7 @@
 //! Autosave into a key/value store (the web build's browser storage): drawings are written
 //! SAVETIME after a change, a tab's lock entry keeps its autosaves out of recovery while it runs,
-//! and the autosaves of a tab that stopped are offered by Drawing Recovery and open as copies.
+//! and the autosaves of a tab that stopped are offered by Drawing Recovery and open as copies:
+//! at once when the tab let go of its lock or a reloaded tab names it as the one it replaces.
 //! The store here is in memory, with a clock the test moves.
 
 use std::collections::BTreeMap;
@@ -147,4 +148,66 @@ fn closing_normally_removes_the_tabs_autosaves_and_stale_locks_are_pruned() {
     store::discard_store("browser:someone-else");
     assert!(store::read_store("browser:someone-else").is_none());
     assert_eq!(keys(), vec!["someone-else".to_string()]);
+}
+
+#[test]
+fn a_released_or_replaced_tabs_autosaves_are_offered_at_once() {
+    let _turn = setup();
+    let mut s = Session::new();
+    let mut a = Autosaver::new(store::instance_id(21, now()));
+    draw(&mut s);
+    a.tick_store(&s);
+    advance(61);
+    assert_eq!(a.tick_store(&s), 1);
+    assert!(store::recoverable_store("99-1").is_empty(), "a running tab's lock is fresh");
+
+    // The page is hidden (closed, reloaded, navigated away): its lock is released and another
+    // tab is offered the drawing with no wait at all.
+    store::release_lock(&a.instance);
+    advance(0);
+    let items = store::recoverable_store("99-1");
+    assert_eq!(items.len(), 1, "{:?}", keys());
+    assert_eq!(items[0].drawing, "Drawing1");
+    // Shown again from the back/forward cache: held again, hidden again.
+    store::hold_lock(&a.instance);
+    assert!(store::recoverable_store("99-1").is_empty());
+
+    // The tab crashes (no page-hide at all, its lock as fresh as can be) and is reloaded: the
+    // new instance names the one it replaces, whose autosaves are offered at once.
+    advance(1);
+    let b = store::start_instance(Some(&a.instance), 22, now());
+    assert_ne!(b, a.instance);
+    let items = store::recoverable_store(&b);
+    assert_eq!(items.len(), 1);
+    assert!(items[0].path.starts_with(store::SCHEME) && items[0].bytes > 0, "{:?}", items[0]);
+    // Its lock, left without autosaves once they are discarded, is pruned straight away.
+    store::discard_store(&items[0].path);
+    store::prune_store_locks();
+    assert!(keys().is_empty(), "{:?}", keys());
+}
+
+#[test]
+fn a_running_other_tabs_autosaves_stay_hidden() {
+    let _turn = setup();
+    let mut s = Session::new();
+    let mut a = Autosaver::new(store::instance_id(31, now()));
+    draw(&mut s);
+    a.tick_store(&s);
+    advance(61);
+    assert_eq!(a.tick_store(&s), 1);
+
+    // A new tab (no previous instance), and a reloaded tab whose previous instance was another
+    // one: neither is offered the running tab's autosaves, now or a minute later.
+    let b = store::start_instance(None, 32, now());
+    let c = store::start_instance(Some("77-abc"), 33, now());
+    assert!(store::recoverable_store(&b).is_empty());
+    assert!(store::recoverable_store(&c).is_empty());
+    advance(61);
+    a.tick_store(&s);
+    assert!(store::recoverable_store(&b).is_empty(), "the heartbeat keeps the lock fresh");
+    assert!(keys().iter().any(|k| k == &format!("cadaddy.autosave.lock/{}", a.instance)));
+    // A previous instance that isn't an instance id (hostile session data) releases nothing.
+    store::start_instance(Some(&format!("{}/../x", a.instance)), 34, now());
+    store::release_lock("");
+    assert!(store::recoverable_store(&b).is_empty());
 }
