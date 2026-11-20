@@ -609,6 +609,8 @@ pub(crate) fn after_build(s: &mut Session) {
         && let Some(built) = &built
     {
         super::hostfollow::follow(built, d);
+        // Their trade pieces are laid again where the walls stand now (Q6839).
+        let _ = super::tradeatoms::wall_pieces_follow(built, d);
         // The rooms the moved walls bound and their finishes follow them too (Q6816).
         let _ = super::tradeatoms::finishes_follow(built, d);
     }

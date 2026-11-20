@@ -1033,6 +1033,7 @@ fn blocking(
         *tally.entry(b.item()).or_default() += 1;
         if let Some(t) = tie {
             connector(c, t, w.at(*s, sgn * (w.t / 2.0 + c.inch(0.75))), w.n * sgn, z0 - c.inch(4.0), z0, src, &[bi, *j], batch);
+            bears_on(batch, w.handle);
             *tally.entry(t.item()).or_default() += t.per_place.max(1) as usize;
         }
     }
@@ -1102,6 +1103,15 @@ fn hanger(
     let at = w.at(s, sgn * (w.t / 2.0 + thick + c.inch(0.5)));
     let joins: Vec<usize> = on.into_iter().chain(joist).collect();
     connector(c, h, at, w.u, deck - c.inch(6.0), deck, src, &joins, batch);
+    bears_on(batch, w.handle);
+}
+
+/// The connector just laid names the wall it is set against (`wall`, as the blocking does): it
+/// follows that wall when the wall is edited (Q6839).
+fn bears_on(batch: &mut Batch, wall: Handle) {
+    if let Some(p) = batch.pieces.last_mut().filter(|p| p.trade == "connectors" && !p.extra.iter().any(|(k, ..)| *k == "wall")) {
+        p.extra.push(("wall", wall.hex(), Source::computed()));
+    }
 }
 
 /// The index of a wall among the floor's walls (by its handle).
