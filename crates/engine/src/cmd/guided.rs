@@ -45,8 +45,8 @@ use super::{
     powerpacks, printcond, printfp, printmep, printset, products, propfill, propuse, provenance, reach, readers, recess, requirements, revcurrency,
     rooms3d, runtidy, schedequip, schedules, scope, sheetcheck, sheetreg, sitegrade, sitereg, sitework, spec_import, spelled, stairs, strokesheets,
     submittals, symbolshape, symtable, throughwall, tradeatoms, traderooms, trusslayout, ugcircuit, ugplan, ugsheets, unitmarks, unplacedequip,
-    utilityxfmr, validate, validate_gear, validate_height, valueeng, wallcheck, wallgen, walllayout, walltypes, waterfill, windowtypes, wiretable,
-    wordrules,
+    utilityxfmr, validate, validate_gear, validate_height, valueeng, wallbuildup, wallcheck, wallgen, walllayout, walltypes, waterfill, windowtypes,
+    wiretable, wordrules,
 };
 // The ones only test code reaches that way.
 #[cfg(test)]
@@ -2516,6 +2516,10 @@ mod symbols_tests;
 #[cfg(test)]
 #[path = "guided_walltype_tests.rs"]
 mod walltype_tests;
+
+#[cfg(test)]
+#[path = "guided_wallbuildup_tests.rs"]
+mod wallbuildup_tests;
 
 #[cfg(test)]
 mod checkpoint_append_tests;

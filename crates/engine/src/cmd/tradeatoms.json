@@ -261,7 +261,14 @@
     "waste_factor": 0.05,
     "waste_source": "company default: 5% block waste (a factor)",
     "brick_course_in": 8,
-    "brick_course_source": "trade practice: modular brick 3 courses to 8\" (2 2/3\" a course); a veneer piece is one 8\" band of its courses"
+    "brick_course_source": "trade practice: modular brick 3 courses to 8\" (2 2/3\" a course); a veneer piece is one 8\" band of its courses",
+    "wall_words": ["CMU", "CONCRETE MASONRY", "CONCRETE BLOCK", "MASONRY WALL", "BLOCK WALL"],
+    "wall_not_words": ["VENEER", "CAP", "LINTEL", "BOND BEAM", "PILASTER", "FOOTING", "PIER", "COLUMN"],
+    "wall_words_source": "trade practice: a note naming concrete block or masonry walls of a nominal width (8\" CMU WALL) says the building's walls of that width are block; veneer, caps, lintels, bond beams, pilasters, footings and piers are not walls",
+    "joint_in": 0.375,
+    "nominal_in": [4, 16],
+    "unit_width_fit_in": 0.25,
+    "unit_width_source": "trade practice (ASTM C90 modular units): a concrete masonry unit's actual width is its nominal width less the 3/8\" mortar joint (an 8\" block is 7 5/8\" wide); walls drawn that thick, within 1/4\", where the documents name block walls of that width and no wall type legend lists their type, are those block walls"
   },
   "cladding": {
     "source": "trade practice: a wall type's exterior finish layers are laid out over their face's net area (openings out) by their system's stock",
@@ -269,6 +276,7 @@
       {"system": "stucco", "words": ["STUCCO", "CEMENT PLASTER", "PORTLAND CEMENT", "3-COAT", "THREE COAT", "3 COAT"], "layout": "panels", "kind": "plaster", "coats": 3, "lath": true, "barrier_plies": 1, "barrier_plies_over_wood": 2, "screed": true, "casing_bead": true, "corner_aid": true, "control_joint_max_ft": 18, "control_panel_max_sf": 144, "source": "ASTM C926 / C1063, IBC 2510-2512: portland cement plaster in 3 coats, scratch, brown and finish, on metal lath over a water-resistive barrier, two layers over wood-based sheathing per IBC 2510.6; a weep screed at the foundation plate line per IBC 2512.1.2; control joints so no panel is over 144 sf or 18' either way per ASTM C1063"},
       {"system": "eifs", "words": ["EIFS", "EXTERIOR INSULATION AND FINISH", "EXTERIOR INSULATION FINISH", "DIRECT APPLIED FINISH"], "layout": "sheets", "kind": "panel", "stock_ft": [2, 4], "hung": "horizontal", "barrier_plies": 1, "source": "ASTM E2568 / IBC 1407: EIFS insulation boards 2' x 4' over a water-resistive barrier"},
       {"system": "siding", "words": ["SIDING", "CLAPBOARD", "BEVEL", "FIBER CEMENT", "FIBER-CEMENT", "BOARD AND BATTEN", "LAP BOARD", "SHIPLAP"], "layout": "courses", "kind": "siding", "exposure_in": 7, "stock_ft": 12, "barrier_plies": 1, "source": "IBC 1403.2 / trade practice: lap siding in courses at its exposure, 7\" where the documents give none, cut from 12' boards, over one layer of water-resistive barrier"},
+      {"system": "frp", "words": ["FRP", "FIBERGLASS REINFORCED", "FIBERGLASS-REINFORCED", "FIBER REINFORCED", "FIBER-REINFORCED"], "layout": "sheets", "kind": "panel", "stock_ft": [4, 8], "trade": "finishes", "barrier_plies": 0, "source": "trade practice: fiberglass reinforced plastic wall panels 4' x 8', glued and fastened to a solid substrate (plywood, board or block), no barrier behind them"},
       {"system": "panel", "words": ["METAL PANEL", "COMPOSITE PANEL", "ACM", "WALL PANEL", "PANEL SIDING", "PHENOLIC", "CEMENT PANEL", "CEMENT BOARD PANEL"], "layout": "sheets", "kind": "panel", "stock_ft": [4, 10], "barrier_plies": 1, "source": "IBC 1403.2 / trade stock: wall panels 4' x 10' over a water-resistive barrier"},
       {"system": "veneer", "words": ["BRICK", "VENEER", "STONE", "THIN BRICK", "CAST STONE"], "layout": "units", "kind": "brick", "trade": "masonry", "units_per_sf": 6.75, "tie_sf": 2.67, "barrier_plies": 1, "source": "TMS 402 / IBC 1404: anchored masonry veneer, modular brick 6.75 a square foot, one tie per 2.67 sf of wall, over a water-resistive barrier"}
     ],
@@ -343,6 +351,14 @@
       {"name": "wood", "words": ["WOOD", "TRIM", "CASEWORK"]}
     ],
     "paint_substrates_source": "trade practice: a painting section's schedule gives a paint system per substrate (gypsum board, masonry, metal, wood); a surface is painted with its substrate's system",
+    "wall_board_words": ["GYP", "GWB", "DRYWALL", "WALLBOARD", "PLASTERBOARD"],
+    "wall_substrate_words": ["CDX", "PLYWOOD", "OSB", "ORIENTED STRAND"],
+    "wall_substrate_item": "plywood",
+    "wall_substrate_in": 0.5,
+    "wall_overlay_words": ["FRP", "FIBERGLASS REINFORCED", "FIBERGLASS-REINFORCED", "FIBER REINFORCED", "FIBER-REINFORCED"],
+    "wall_overlay_item": "fiberglass reinforced plastic (FRP) wall panel",
+    "wall_overlay_in": 0.09,
+    "wall_substrate_source": "trade practice: where the finish schedule's wall finishes name a panel substrate (1/2\" CDX plywood) and no gypsum board, and no wall type legend lists the walls' type, the walls' faces are that substrate on studs, with the panel finish it names over it (FRP, 0.09\" thick), not gypsum board; 1/2\" where it gives no thickness",
     "base_item": "wall base",
     "base_height_in": 4,
     "base_source": "company default: 4\" base where the finish schedule gives no height",

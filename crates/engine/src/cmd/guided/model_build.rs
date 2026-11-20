@@ -3082,6 +3082,11 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         }
         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     }
+    // The wall types no legend lists (Q6712): block where the documents name block walls of
+    // their width, the scheduled finishes' substrate where they name one and no board.
+    for line in wall_buildup_step(s, job)? {
+        progress_line(&format!("  wall build-ups {line}"));
+    }
     // The stairs in the circulation's stair spaces, found from their treads on any layer: the
     // build makes their steps, landings and rails. Confirmed stairs stay.
     if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")

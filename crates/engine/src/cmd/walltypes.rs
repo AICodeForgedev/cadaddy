@@ -386,6 +386,15 @@ fn material_named(u: &str) -> Option<bool> {
     }
 }
 
+/// The studs of a wall whose documents name no stud material (Q6712): the structural framing
+/// notes' material, else the trade rules' default, and why.
+pub(crate) fn default_studs(framing: Option<&FramingNote>) -> (String, String) {
+    match framing {
+        Some(f) => (if f.wood { "wood studs" } else { "metal studs" }.into(), format!("the structural framing notes ({})", f.source)),
+        None => (format!("{} studs", if FRAMING_WORDS.default_wood { "wood" } else { "metal" }), FRAMING_WORDS.default_source.clone()),
+    }
+}
+
 /// What the structural framing notes say the walls' studs are.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FramingNote {

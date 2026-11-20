@@ -309,6 +309,7 @@ pub mod validate_value;
 pub mod valueeng;
 pub mod verify;
 pub mod walkpub;
+pub(crate) mod wallbuildup;
 pub(crate) mod wallcheck;
 pub mod wallgen;
 pub mod walllayout;

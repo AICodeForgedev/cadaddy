@@ -4521,7 +4521,11 @@ fn wall_type_data(
         return;
     };
     let legend = if a.source.trim().is_empty() { format!("wall type {}", wt.name) } else { a.source.chars().take(200).collect() };
-    let src = if said {
+    let src = if super::wallbuildup::is_derived(a) {
+        // A build-up no legend gives, derived from the other documents (Q6712): a rule's, with
+        // its basis.
+        Source::from_doc(SourceKind::Rule, &legend)
+    } else if said {
         Source::from_doc(SourceKind::Legend, &legend)
     } else {
         Source::from_doc(SourceKind::Rule, &format!("{legend}; the wall's type is not tagged on the plan (its layer's, or a guess)"))

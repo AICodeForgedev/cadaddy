@@ -1290,9 +1290,17 @@ fn facing_of(w: &Wall, asm: &Assembly, ctx: &Ctx) -> Facing {
 /// What every piece of `w` carries: its wall (the host) and the wall's type and fire rating.
 fn piece_base<'a>(w: &'a Wall, wt: &'a cadaddy_walk3d::WallType, asm: &Assembly, src: &'a Source) -> impl Fn(Piece) -> Piece + 'a {
     let rating = asm.fire_rating.clone().unwrap_or_default();
+    // The pieces of a derived build-up are derived, with its basis (Q6712).
+    let derived = super::super::wallbuildup::is_derived(asm).then(|| asm.source.trim_start_matches(super::super::wallbuildup::DERIVED).to_string());
     move |p: Piece| -> Piece {
         let mut p = p;
         p.host = Some(w.handle);
+        if p.derived.is_none()
+            && p.inferred.is_none()
+            && let Some(b) = &derived
+        {
+            p.derived = Some(b.clone());
+        }
         p.extra.push(("wall_type", wt.name.clone(), src.clone()));
         if !rating.is_empty() {
             p.extra.push(("fire_rating", rating.clone(), src.clone()));
@@ -1626,7 +1634,9 @@ fn board_tops_report(look: &Look, batch: &mut Batch) {
 /// What a wall type is: its mark and legend, for every piece's source.
 fn type_source(wt: &cadaddy_walk3d::WallType, asm: &Assembly) -> Source {
     let doc = if asm.source.is_empty() { format!("wall type {}", wt.name) } else { asm.source.clone() };
-    Source::from_doc(SourceKind::Legend, &doc)
+    // A build-up derived from the other documents where no legend lists the type (Q6712).
+    let kind = if super::super::wallbuildup::is_derived(asm) { SourceKind::Rule } else { SourceKind::Legend };
+    Source::from_doc(kind, &doc)
 }
 
 /// What the walls' framing met over them (Q6768): walls cut down under the framing, walls taken
