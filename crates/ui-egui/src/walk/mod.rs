@@ -516,7 +516,7 @@ fn level_band(scene: &Scene, level: usize) -> Option<(f32, f32)> {
 
 /// The building's scene without the hidden device types, and without walls (faces, caps and
 /// outlines) when they are off, and only what stands in `band` (feet) when given. Floors,
-/// ceilings and shown devices stay.
+/// ceilings, shown devices and point clouds stay.
 fn visible(b: &Building, hidden: &BTreeSet<String>, walls_on: bool, band: Option<(f32, f32)>) -> Scene {
     let inside = |vs: &[cadaddy_walk3d::Vertex]| match band {
         None => true,
@@ -546,6 +546,8 @@ fn visible(b: &Building, hidden: &BTreeSet<String>, walls_on: bool, band: Option
             s.edges.clone()
         };
     }
+    // Point clouds are a reference: shown with or without the walls, in the band.
+    v.points = s.points.iter().filter(|p| inside(std::slice::from_ref(*p))).copied().collect();
     v
 }
 

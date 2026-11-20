@@ -8,11 +8,12 @@ use cadaddy_doc::pointcloud::{Cloud, CloudLoader};
 /// Most clouds kept in memory (the least recently used goes).
 const MAX_CLOUDS: usize = 8;
 /// Most points drawn for one cloud in one view.
-pub const DRAW_BUDGET: usize = 200_000;
+pub const DRAW_BUDGET: usize = cadaddy_doc::pointcloud::DRAW_BUDGET;
 
 static LOADER: OnceLock<CloudLoader> = OnceLock::new();
 
-type Cache = Vec<(String, Option<Arc<Cloud>>)>;
+/// Each file's cloud, or why it can't be read.
+type Cache = Vec<(String, Result<Arc<Cloud>, String>)>;
 
 fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -24,9 +25,10 @@ pub fn set_cloud_loader(f: CloudLoader) {
     let _ = LOADER.set(f);
 }
 
-/// The points of the scan file `path` (read and sorted into the octree on first use); `None`
-/// when it can't be read. A file that failed isn't tried again until [`forget_cloud`].
-pub fn cloud(path: &str) -> Option<Arc<Cloud>> {
+/// The points of the scan file `path` (read and sorted into the octree on first use), or why it
+/// can't be read (the loader's own words). A file that failed isn't tried again until
+/// [`forget_cloud`].
+pub fn cloud(path: &str) -> Result<Arc<Cloud>, String> {
     let mut c = cache().lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(i) = c.iter().position(|(p, _)| p == path) {
         let hit = c.remove(i);
@@ -34,9 +36,12 @@ pub fn cloud(path: &str) -> Option<Arc<Cloud>> {
         c.push(hit);
         return out;
     }
-    let loaded = LOADER.get().and_then(|f| f(path));
+    let loaded = match LOADER.get() {
+        Some(f) => f(path),
+        None => Err(format!("{path}: point cloud files can't be read in this build")),
+    };
     if c.len() >= MAX_CLOUDS {
-        c.remove(0);
+        let _ = c.remove(0);
     }
     c.push((path.to_string(), loaded.clone()));
     loaded
