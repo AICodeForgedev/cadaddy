@@ -233,6 +233,146 @@ fn grid_lines_with_one_bubble_each_read_from_their_dashes() {
     assert!((rec.grid_y[1].at_in - rec.grid_y[0].at_in - 360.0).abs() < 1e-6);
 }
 
+/// A symbol block as the PDF import makes one of a group drawn again and again: a bubble's
+/// circle at its base point, the first dash of its grid line leaving it to the right, and the
+/// circles of any bubbles close by (`others`, from the base point).
+fn bubble_symbol(d: &mut Drawing, name: &str, r: f64, others: &[[f64; 2]]) {
+    let mut b = cadaddy_doc::Block::new(name);
+    let mut part =
+        |d: &mut Drawing, kind: EntityKind| b.entities.push(cadaddy_doc::Entity { handle: d.new_handle(), common: Common::default(), kind });
+    for c in std::iter::once([0.0, 0.0]).chain(others.iter().copied()) {
+        let vertices = (0..24)
+            .map(|i| {
+                let a = f64::from(i) / 24.0 * std::f64::consts::TAU;
+                PolyVertex { p: Vec2::new(c[0] + r * a.cos(), c[1] + r * a.sin()), bulge: 0.0, start_width: 0.0, end_width: 0.0 }
+            })
+            .collect();
+        part(d, EntityKind::LwPolyline(LwPolyline { vertices, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false }));
+    }
+    part(d, EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(r, 0.0, 0.0), b: Vec3::new(r + 16.0, 0.0, 0.0) }));
+    d.blocks.insert(name.into(), std::sync::Arc::new(b));
+}
+
+/// A reference to a [`bubble_symbol`] at `c`, its label the TAG attribute (placed as a print
+/// places lettering: baseline, left end).
+fn symbol_at(d: &mut Drawing, name: &str, c: [f64; 2], r: f64, label: &str) {
+    let h = r * 0.9;
+    let t = Text {
+        insert: Vec3::new(c[0] - h * 0.35 * label.len() as f64, c[1] - h * 0.5, 0.0),
+        align_pt: None,
+        height: h,
+        value: label.into(),
+        rotation: 0.0,
+        width_factor: 1.0,
+        oblique: 0.0,
+        style: "STANDARD".into(),
+        halign: HAlign::Left,
+        valign: VAlign::Baseline,
+    };
+    let attrib = cadaddy_doc::Attrib {
+        tag: "TAG".into(),
+        text: t,
+        invisible: false,
+        constant: false,
+        prompt: String::new(),
+        props: cadaddy_doc::AttribProps::default(),
+        multiline: None,
+        modes: cadaddy_doc::AttribModes::default(),
+    };
+    let ins = cadaddy_doc::Insert {
+        block: name.into(),
+        insert: Vec3::new(c[0], c[1], 0.0),
+        scale: Vec3::new(1.0, 1.0, 1.0),
+        rotation: 0.0,
+        attribs: vec![attrib],
+        cols: 1,
+        rows: 1,
+        col_spacing: 0.0,
+        row_spacing: 0.0,
+        clip: None,
+    };
+    add(d, EntityKind::Insert(ins));
+}
+
+/// Grid bubbles the PDF import made symbols of (Q6802): each symbol block holds its bubble's
+/// circle and its grid line's first dash, the label is its TAG attribute, and one symbol took
+/// the circle of the bubble just under it too (that one's label stayed plain lettering). The
+/// model has the lines' other dashes only: no leader by those bubbles. A view's reading takes
+/// them like drawn ones (the whole sheet's reading does not yet: see `view_grid`).
+#[test]
+fn grid_bubbles_the_import_made_symbols_of_are_read_with_their_first_dash() {
+    let mut d = Drawing::default();
+    let r = 18.0;
+    // Lines 1–3: drawn bubbles over dashed lines running down.
+    for (i, l) in ["1", "2", "3"].iter().enumerate() {
+        let x = 120.0 + i as f64 * 288.0;
+        bubble(&mut d, [x, 480.0], r, l);
+        for k in 0..20 {
+            let y = 480.0 - r - f64::from(k) * 24.0;
+            dash(&mut d, [x, y], [x, y - 16.0]);
+        }
+    }
+    // Lines A and C: symbol bubbles, C's symbol holding B's circle 40 under it; B's label is
+    // lettering in that circle. The dashes running right start after each symbol's own.
+    bubble_symbol(&mut d, "PDF-SYM-1", r, &[]);
+    bubble_symbol(&mut d, "PDF-SYM-2", r, &[[0.0, -40.0]]);
+    symbol_at(&mut d, "PDF-SYM-1", [-60.0, 60.0], r, "A");
+    symbol_at(&mut d, "PDF-SYM-2", [-60.0, 420.0], r, "C");
+    let h = r * 0.9;
+    text(&mut d, [-60.0 - h * 0.35, 380.0 - h * 0.5], h, "B");
+    for (y, first) in [(60.0, 1), (380.0, 0), (420.0, 1)] {
+        for k in first..30 {
+            let x = -60.0 + r + f64::from(k) * 24.0;
+            dash(&mut d, [x, y], [x + 16.0, y]);
+        }
+    }
+    let (gx, gy) = sheet_reader::view_grid(&d, &|_, _| true);
+    let labels = |g: &[sheet_reader::DetectedGrid]| g.iter().map(|g| g.label.clone()).collect::<Vec<_>>();
+    assert_eq!(labels(&gx), ["1", "2", "3"]);
+    assert_eq!(labels(&gy), ["A", "B", "C"]);
+    let at: Vec<f64> = gy.iter().map(|g| g.at_in).collect();
+    assert!(at.iter().zip([60.0, 380.0, 420.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{at:?}");
+    // A bubble a view leaves out (another view's, its line running into that one) reads no line.
+    let (_, gy) = sheet_reader::view_grid(&d, &|c, _| !(c[0] < 0.0 && c[1] > 400.0));
+    assert_eq!(labels(&gy), ["A", "B"]);
+}
+
+/// Two views of one floor stacked on a sheet, each with its bubble of lines A and B at its left
+/// edge (one over the other, in a column), their lines running right; lines 1-3 have a bubble at
+/// each end and line C one at each side. A and B are never read as lines of constant x running
+/// between their two bubbles: their own lines leave them across (Q6802).
+#[test]
+fn a_labels_bubbles_stacked_in_a_column_with_lines_running_across_are_not_one_line() {
+    let mut d = Drawing::default();
+    let r = 18.0;
+    for (i, l) in ["1", "2", "3"].iter().enumerate() {
+        let x = 120.0 + i as f64 * 288.0;
+        for y in [1100.0, -100.0] {
+            bubble(&mut d, [x, y], r, l);
+        }
+        for k in 0..48 {
+            let y = 1100.0 - r - f64::from(k) * 24.0;
+            dash(&mut d, [x, y], [x, y - 16.0]);
+        }
+    }
+    for x in [-60.0, 780.0] {
+        bubble(&mut d, [x, 480.0], r, "C");
+    }
+    for (l, y) in [("A", 60.0), ("B", 360.0), ("A", 600.0), ("B", 900.0), ("C", 480.0)] {
+        if l != "C" {
+            bubble(&mut d, [-60.0, y], r, l);
+        }
+        for k in 0..34 {
+            let x = -60.0 + r + f64::from(k) * 24.0;
+            dash(&mut d, [x, y], [x + 16.0, y]);
+        }
+    }
+    let (gx, gy) = sheet_reader::view_grid(&d, &|_, _| true);
+    let labels = |g: &[sheet_reader::DetectedGrid]| g.iter().map(|g| g.label.clone()).collect::<Vec<_>>();
+    assert_eq!(labels(&gx), ["1", "2", "3"]);
+    assert!(labels(&gy).contains(&"C".to_string()), "{gy:?}");
+}
+
 // ---- Merged print sets, read past the sheet stage --------------------------------------------
 
 /// A generated set's merged `set.pdf`, read page by page.

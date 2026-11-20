@@ -1123,7 +1123,8 @@ pub fn read_page(d: &Drawing, own: &str) -> PageRead {
     }
     let enlarged_page = texts.iter().any(|t| t.value.to_ascii_uppercase().contains("ENLARGED"));
     // Grid lines are read for enlarged plans only (they register by them): on a whole set,
-    // cropping every view of every plan costs more than the rest of the reading.
+    // cropping every view of every plan costs more than the rest of the reading. (The titled
+    // views' grids are read once their blocks are settled, below.)
     // `exclude`: other views inside this one's block (their grid lines are theirs, at their scale).
     let view_of = |region: Option<[f64; 4]>, grids: bool, exclude: &[[f64; 4]]| -> PageView {
         let mut pv = PageView { region, ..PageView::default() };
@@ -1149,7 +1150,7 @@ pub fn read_page(d: &Drawing, own: &str) -> PageRead {
         // The view's number: its own bubble's (a print's lettering may come back in pieces).
         let mark = view_marks.iter().filter(|(_, c)| c[0] <= at[0] && dist(*c, at) < 12.0 * h).min_by(|a, b| dist(a.1, at).total_cmp(&dist(b.1, at)));
         let others: Vec<[f64; 2]> = spots.iter().copied().filter(|o| *o != at).collect();
-        let mut pv = view_of(view_block(&blocks, at, h, &others).or(region), enlarged_page, &[]);
+        let mut pv = view_of(view_block(&blocks, at, h, &others).or(region), false, &[]);
         pv.number = mark.map(|m| m.0.clone()).or(number).unwrap_or_default();
         pv.title = title;
         pv.scale_text = scale_text;
@@ -1165,7 +1166,7 @@ pub fn read_page(d: &Drawing, own: &str) -> PageRead {
         for (v, r) in out.views.iter_mut().zip(regions.iter().copied()) {
             if r != v.region {
                 let (number, title, scale_text) = (std::mem::take(&mut v.number), std::mem::take(&mut v.title), v.scale_text.take());
-                *v = view_of(r, enlarged_page, &[]);
+                *v = view_of(r, false, &[]);
                 (v.number, v.title, v.scale_text) = (number, title, scale_text);
             }
         }
@@ -1173,6 +1174,25 @@ pub fn read_page(d: &Drawing, own: &str) -> PageRead {
     // Two views' titles that took one block (Q6700): the view with a block of its own over its
     // title takes it, the other keeps the shared one, read without the first's linework.
     let split = split_shared_views(&mut regions, &marks_at, &blocks);
+    // The page's notes tables (a view's block may take one in: below).
+    let notes = if enlarged_page { notes_tables(&texts, median_h) } else { Vec::new() };
+    // Where the page's tagged symbols (its devices) are.
+    let tagged: Vec<[f64; 2]> = if enlarged_page {
+        d.model
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntityKind::Insert(ins) if ins.block.starts_with("PDF-SYM-") && ins.attribs.iter().any(|a| a.tag == "TAG") => {
+                    Some([ins.insert.x, ins.insert.y])
+                }
+                _ => None,
+            })
+            .take(MAX_PAGE_DEVICES)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Per view: the smaller views inside its block, read without (their grid lines are theirs).
+    let mut excludes: Vec<Vec<[f64; 4]>> = vec![Vec::new(); out.views.len()];
     if !split.is_empty() {
         let all: Vec<Option<[f64; 4]>> = regions.clone();
         for (i, (v, r)) in out.views.iter_mut().zip(regions).enumerate() {
@@ -1192,9 +1212,51 @@ pub fn read_page(d: &Drawing, own: &str) -> PageRead {
                 }
                 _ => continue,
             };
+            // Holding smaller views, its block is its own linework's without theirs, less a notes
+            // table it took in at its edge: the linework joining it to them (grid line dashes, a
+            // title's rule, a table's rules by its grid bubbles) is not its (Q6802).
+            let h = marks_at.get(i).map_or(median_h, |m| m.1);
+            let r = r.map(|own| {
+                if exclude.is_empty() {
+                    own
+                } else {
+                    let own = trim_notes(own, &notes, &segs, &tagged);
+                    let others: Vec<[f64; 2]> = marks_at.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, m)| m.0).collect();
+                    let at = marks_at.get(i).map_or([own[0], own[1]], |m| m.0);
+                    own_block(d, own, &exclude, at, &others, h)
+                        // Never giving up a device of its own.
+                        .filter(|b| !tagged.iter().any(|p| inside(&own, *p) && !exclude.iter().any(|x| inside(x, *p)) && !inside(b, *p)))
+                        .unwrap_or(own)
+                }
+            });
             let (number, title, scale_text) = (std::mem::take(&mut v.number), std::mem::take(&mut v.title), v.scale_text.take());
-            *v = view_of(r, enlarged_page, &exclude);
+            // (Its grid is read below, an enlarged plan's views together.)
+            *v = view_of(r, false, &exclude);
             (v.number, v.title, v.scale_text) = (number, title, scale_text);
+            if let Some(slot) = excludes.get_mut(i) {
+                *slot = exclude;
+            }
+        }
+    }
+    if enlarged_page {
+        // Each view's grid, read off its part of the sheet with the bubbles the import made
+        // symbols of too, a bubble beside two views the one's its grid line runs into (Q6802):
+        // taken where the plain reading can't scale the view one way (two lines or fewer read
+        // there) and it reads more lines, both ways, each line at a place of its own.
+        let regions: Vec<Option<[f64; 4]>> = out.views.iter().map(|v| v.region).collect();
+        for (i, v) in out.views.iter_mut().enumerate() {
+            let Some(rg) = v.region else { continue };
+            let exclude = excludes.get(i).map_or(&[][..], Vec::as_slice);
+            // Grid bubbles stand outside the walls: look a little past the view for them.
+            let m = 0.15 * (rg[2] - rg[0]).max(rg[3] - rg[1]);
+            let wide = [rg[0] - m, rg[1] - m, rg[2] + m, rg[3] + m];
+            let sub = sheet_reader::crop(d, &|p: [f64; 2]| inside(&wide, p) && !exclude.iter().any(|x| inside(x, p)));
+            let keep = |c: [f64; 2], dir: Option<[f64; 2]>| bubble_owner(c, dir, &regions).is_none_or(|k| k == i);
+            let (gx, gy) = sheet_reader::view_grid(&sub, &keep);
+            let plain = sheet_reader::recognise_dxf(&sub);
+            let (gx, gy) = if better_grid(&gx, &gy, &plain.grid_x, &plain.grid_y) { (gx, gy) } else { (plain.grid_x, plain.grid_y) };
+            v.grid_x = gx.iter().map(|g| (g.label.clone(), g.at_in)).collect();
+            v.grid_y = gy.iter().map(|g| (g.label.clone(), g.at_in)).collect();
         }
     }
     if enlarged_page {
@@ -1462,6 +1524,210 @@ fn split_shared_views(regions: &mut [Option<[f64; 4]>], titles: &[([f64; 2], f64
     }
     split
 }
+
+/// A view's block read again from its own linework (inside `own`, outside the smaller views
+/// `exclude`): the block over its title (at `at`, lettering `h` high; [`view_block`]), grown by
+/// the small ones touching it (its grid bubbles; not another view's title rule, by the title
+/// spots `others`). Cells as big as the page's. `None` when nothing is left.
+fn own_block(d: &Drawing, own: [f64; 4], exclude: &[[f64; 4]], at: [f64; 2], others: &[[f64; 2]], h: f64) -> Option<[f64; 4]> {
+    let mut sub = sheet_reader::crop(d, &|p: [f64; 2]| inside(&own, p) && !exclude.iter().any(|x| inside(x, p)));
+    // The page's corners, so the blocks are measured on the page's grid (a tiny mark each).
+    let mut page = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for e in d.model.iter().take(MAX_PIECES) {
+        if !matches!(e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_) | EntityKind::Circle(_) | EntityKind::Arc(_)) {
+            continue;
+        }
+        let b = cadaddy_doc::entity_bounds(d, e, 0);
+        if !b.is_empty() && b.min.is_finite() && b.max.is_finite() {
+            page = [page[0].min(b.min.x), page[1].min(b.min.y), page[2].max(b.max.x), page[3].max(b.max.y)];
+        }
+    }
+    if !page.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let tick = 1e-6 * (page[2] - page[0]).max(page[3] - page[1]);
+    for c in [[page[0], page[1]], [page[2], page[3]]] {
+        let kind =
+            EntityKind::Line(cadaddy_doc::Line { a: cadaddy_geom::Vec3::new(c[0], c[1], 0.0), b: cadaddy_geom::Vec3::new(c[0] + tick, c[1], 0.0) });
+        sub.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), kind).ok();
+    }
+    // Another view's title bar drawn beside it is that view's.
+    let titled = |r: &[f64; 4]| others.iter().any(|o| box_edge_dist(r, *o) <= 2.0 * h);
+    let blocks: Vec<([f64; 4], usize)> = sheet_facts::view_regions(&sub).into_iter().filter(|(r, _)| !titled(r)).collect();
+    let grown = view_block(&blocks, at, h, others)?;
+    // Never past what it held.
+    let cut = [grown[0].max(own[0]), grown[1].max(own[1]), grown[2].min(own[2]), grown[3].min(own[3])];
+    (cut[2] > cut[0] && cut[3] > cut[1]).then_some(cut)
+}
+
+/// Fewest lines of words that make a notes table.
+const NOTES_TABLE_LINES: usize = 4;
+/// Fewest words (two letters or more) in a line of a notes table.
+const NOTES_LINE_WORDS: usize = 3;
+/// Largest share of a view's block a notes table it gives up may take.
+const NOTES_SHARE: f64 = 0.4;
+/// Most lines of words looked at for notes tables (each is weighed against every other).
+const MAX_NOTES_LINES: usize = 4_000;
+/// Least share of a view block's linework (by length) a cut that gives up a notes table keeps.
+const NOTES_CUT_KEEPS: f64 = 0.85;
+
+/// The page's notes tables: groups of lines of words (each of [`NOTES_LINE_WORDS`] words or
+/// more, of the sheet's usual lettering size, read across), each line within a blank line of
+/// another, [`NOTES_TABLE_LINES`] lines or more. Each one's box.
+fn notes_tables(texts: &[TextItem], median_h: f64) -> Vec<[f64; 4]> {
+    let lines: Vec<[f64; 4]> = texts
+        .iter()
+        .filter(|t| t.height <= 1.5 * median_h && t.rotation.sin().abs() < 0.05)
+        .filter(|t| t.value.split_whitespace().filter(|w| w.chars().filter(char::is_ascii_alphabetic).count() >= 2).count() >= NOTES_LINE_WORDS)
+        .map(|t| [t.at.x, t.at.y, t.at.x + 0.6 * t.height * t.value.chars().count() as f64, t.at.y + t.height])
+        .filter(|b| b.iter().all(|v| v.is_finite()))
+        .take(MAX_NOTES_LINES)
+        .collect();
+    // Groups: lines whose boxes, grown by four of their lettering heights (a blank line between
+    // two notes), meet.
+    let mut hs: Vec<f64> = lines.iter().map(|b| b[3] - b[1]).collect();
+    hs.sort_by(f64::total_cmp);
+    let pad = 4.0 * hs.get(hs.len() / 2).copied().unwrap_or(median_h);
+    let meet = |a: &[f64; 4], b: &[f64; 4]| a[0] - pad <= b[2] && b[0] - pad <= a[2] && a[1] - pad <= b[3] && b[1] - pad <= a[3];
+    let mut group: Vec<usize> = (0..lines.len()).collect();
+    let find = |g: &mut Vec<usize>, mut i: usize| {
+        while let Some(&p) = g.get(i) {
+            if p == i {
+                break;
+            }
+            let up = g.get(p).copied().unwrap_or(p);
+            if let Some(slot) = g.get_mut(i) {
+                *slot = up;
+            }
+            i = p;
+        }
+        i
+    };
+    for i in 0..lines.len() {
+        for k in i + 1..lines.len() {
+            if let (Some(a), Some(b)) = (lines.get(i), lines.get(k))
+                && meet(a, b)
+            {
+                let (ri, rk) = (find(&mut group, i), find(&mut group, k));
+                if let Some(slot) = group.get_mut(ri) {
+                    *slot = rk;
+                }
+            }
+        }
+    }
+    let mut boxes: BTreeMap<usize, ([f64; 4], usize)> = BTreeMap::new();
+    for (i, b) in lines.iter().enumerate() {
+        let root = find(&mut group, i);
+        let e = boxes.entry(root).or_insert((*b, 0));
+        e.0 = [e.0[0].min(b[0]), e.0[1].min(b[1]), e.0[2].max(b[2]), e.0[3].max(b[3])];
+        e.1 += 1;
+    }
+    boxes.into_values().filter(|(_, n)| *n >= NOTES_TABLE_LINES).map(|(b, _)| b).collect()
+}
+
+/// A view's block less a notes table it takes in at its edge: cut along the table's side that
+/// keeps the most of the block's linework (its length), when that keeps [`NOTES_CUT_KEEPS`] of
+/// the linework outside the table or more (a table in the middle of a plan is the plan's). The
+/// table is a small part of the block ([`NOTES_SHARE`] of it at most), the cut keeps most of the
+/// block, and what it gives up holds no device symbol besides the table's (`symbols`: where the
+/// page's tagged symbols are).
+fn trim_notes(rg: [f64; 4], notes: &[[f64; 4]], segs: &[[[f64; 2]; 2]], symbols: &[[f64; 2]]) -> [f64; 4] {
+    let mut rg = rg;
+    let area = |b: &[f64; 4]| (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    for n in notes {
+        let both = [n[0].max(rg[0]), n[1].max(rg[1]), n[2].min(rg[2]), n[3].min(rg[3])];
+        if area(n) <= 0.0 || area(&both) < 0.5 * area(n) || area(&both) > NOTES_SHARE * area(&rg) {
+            continue;
+        }
+        // How much of the linework a box holds (each piece clipped to it).
+        let held = |b: &[f64; 4]| segs.iter().map(|sg| clipped_len(sg, b)).sum::<f64>();
+        let outside = held(&rg) - held(&both);
+        let cuts = [[rg[0], rg[1], n[0], rg[3]], [n[2], rg[1], rg[2], rg[3]], [rg[0], rg[1], rg[2], n[1]], [rg[0], n[3], rg[2], rg[3]]];
+        let best = cuts.iter().filter(|c| c[2] > c[0] && c[3] > c[1]).map(|c| (*c, held(c))).max_by(|a, b| a.1.total_cmp(&b.1));
+        let gives_up_devices = |c: &[f64; 4]| symbols.iter().any(|p| inside(&rg, *p) && !inside(c, *p) && !inside(n, *p));
+        if let Some((c, k)) = best
+            && outside > 0.0
+            && k >= NOTES_CUT_KEEPS * outside
+            && area(&c) >= 0.5 * area(&rg)
+            && !gives_up_devices(&c)
+        {
+            rg = c;
+        }
+    }
+    rg
+}
+
+/// Whether a view's grid read with the symbols' bubbles (`gx`, `gy`) beats its plain reading
+/// (`px`, `py`): the plain one reads fewer than two lines one way (no scale that way), the new
+/// one lines both ways, more of them, and no two lines of one way at one place (a column of tags
+/// read as lines).
+fn better_grid(
+    gx: &[sheet_reader::DetectedGrid],
+    gy: &[sheet_reader::DetectedGrid],
+    px: &[sheet_reader::DetectedGrid],
+    py: &[sheet_reader::DetectedGrid],
+) -> bool {
+    let apart = |g: &[sheet_reader::DetectedGrid]| {
+        let mut at: Vec<f64> = g.iter().map(|l| l.at_in).collect();
+        at.sort_by(f64::total_cmp);
+        let span = at.last().zip(at.first()).map_or(0.0, |(hi, lo)| hi - lo);
+        at.windows(2).all(|w| matches!(w, [a, b] if b - a > 0.01 * span))
+    };
+    (px.len() < 2 || py.len() < 2) && !gx.is_empty() && !gy.is_empty() && gx.len() + gy.len() > px.len() + py.len() && apart(gx) && apart(gy)
+}
+
+/// The length of a straight piece inside a box.
+fn clipped_len(sg: &[[f64; 2]; 2], b: &[f64; 4]) -> f64 {
+    // Liang–Barsky: the piece's part between its entry and exit of the box.
+    let (p, q) = (sg[0], sg[1]);
+    let d = [q[0] - p[0], q[1] - p[1]];
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (dk, lo, hi, pk) in [(d[0], b[0], b[2], p[0]), (d[1], b[1], b[3], p[1])] {
+        if dk.abs() < 1e-12 {
+            if pk < lo || pk > hi {
+                return 0.0;
+            }
+            continue;
+        }
+        let (a, c) = ((lo - pk) / dk, (hi - pk) / dk);
+        t0 = t0.max(a.min(c));
+        t1 = t1.min(a.max(c));
+    }
+    if t1 > t0 { (t1 - t0) * d[0].hypot(d[1]) } else { 0.0 }
+}
+
+/// Whose a grid bubble is among a page's views: the view whose own area (its block less the
+/// smaller views inside it) holds the most of its grid line's first stretch (a quarter of the
+/// biggest view across, from the bubble along `dir`). `None`: it has no line, or its line runs
+/// into no view.
+fn bubble_owner(c: [f64; 2], dir: Option<[f64; 2]>, regions: &[Option<[f64; 4]>]) -> Option<usize> {
+    let dir = dir?;
+    let area = |b: &[f64; 4]| (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    let reach = regions.iter().flatten().map(|b| (b[2] - b[0]).hypot(b[3] - b[1])).fold(0.0, f64::max) / 4.0;
+    if reach.is_nan() || reach <= 0.0 {
+        return None;
+    }
+    let own = |k: usize, p: [f64; 2]| {
+        regions.get(k).copied().flatten().is_some_and(|rk| {
+            inside(&rk, p) && !regions.iter().enumerate().any(|(j, o)| j != k && o.is_some_and(|o| area(&o) < area(&rk) && inside(&o, p)))
+        })
+    };
+    let step = reach / OWNER_STEPS as f64;
+    let mut held = vec![0usize; regions.len()];
+    for n in 1..=OWNER_STEPS {
+        let t = n as f64 * step;
+        let p = [c[0] + dir[0] * t, c[1] + dir[1] * t];
+        if let Some(k) = (0..regions.len()).find(|&k| own(k, p))
+            && let Some(h) = held.get_mut(k)
+        {
+            *h += 1;
+        }
+    }
+    held.iter().enumerate().filter(|(_, n)| **n > 0).max_by_key(|(k, n)| (**n, std::cmp::Reverse(*k))).map(|(k, _)| k)
+}
+
+/// Steps along a grid line looked at for the view it runs into.
+const OWNER_STEPS: usize = 400;
 
 /// Views split in blocks: a plan a corridor, a break line or a white strip cuts in two is
 /// found as the block its title stands under, and the rest of it stands beside that block across
@@ -1820,18 +2086,22 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
             let n = |a: &[(String, f64)], b: &[(String, f64)]| a.iter().filter(|(l, _)| b.iter().any(|(m, _)| m == l)).count();
             n(&e.view.grid_x, &p.read.grid_x).min(4) + n(&e.view.grid_y, &p.read.grid_y).min(4)
         };
+        // Of the view's discipline, its sub-discipline's plan first (`EP401`'s power plan on
+        // `EP101`, not the lighting plan `EL101` of the same floor: Q6802).
+        let own_sub = subdiscipline(&target);
+        let same_sub = |p: &LinkPage| own_sub.is_some() && subdiscipline(&p.sheet.number) == own_sub;
         let host = host_callout.map(|(p, _)| p).or_else(|| {
             pages
                 .iter()
                 .filter(|p| p.sheet.number != target && p.sheet.sheet_type == "plan" && !level.is_empty() && p.sheet.level == level)
-                .max_by_key(|p| (p.sheet.discipline == e.page.sheet.discipline, shared(p), p.read.devices.len()))
+                .max_by_key(|p| (p.sheet.discipline == e.page.sheet.discipline, same_sub(p), shared(p), p.read.devices.len()))
         });
         // No callout and no level: the plan of the view's discipline sharing the most grid lines.
         let mut host = host.or_else(|| {
             pages
                 .iter()
                 .filter(|p| p.sheet.number != target && p.sheet.sheet_type == "plan" && shared(p) >= 2)
-                .max_by_key(|p| (p.sheet.discipline == e.page.sheet.discipline, shared(p), std::cmp::Reverse(level_key(&p.sheet.level))))
+                .max_by_key(|p| (p.sheet.discipline == e.page.sheet.discipline, same_sub(p), shared(p), std::cmp::Reverse(level_key(&p.sheet.level))))
         });
         // Door and room numbers the view prints: it registers where its overall plan prints the
         // same ones (any discipline's plan: the architectural background carries them).
@@ -2177,6 +2447,12 @@ pub fn link_set(sheets: &[SetSheet], pages: &[LinkPage]) -> SheetLinks {
     out
 }
 
+/// A sheet number's sub-discipline designator (`EP` of `EP401`: `sheets.subdiscipline_codes`).
+fn subdiscipline(number: &str) -> Option<String> {
+    let letters: String = number.trim().chars().take_while(char::is_ascii_alphabetic).map(|c| c.to_ascii_uppercase()).collect();
+    crate::wordrules::words("sheets.subdiscipline_codes").contains(&letters.as_str()).then_some(letters)
+}
+
 /// Whether a mark could be one of the set's sheet numbers: its letters are a discipline the set
 /// has, written the way the set writes that discipline's numbers (with a dash or without, no
 /// spaces).
@@ -2362,5 +2638,64 @@ mod tests {
         assert_eq!(mounting_height("+18\" A.F.F."), Some(1.5));
         assert_eq!(mounting_height("7'-6\" AFF TO BOTTOM"), Some(7.5));
         assert_eq!(mounting_height("PROVIDE BOX"), None);
+    }
+
+    /// A notes table a view's block took in at its edge is cut off along its side that keeps the
+    /// plan; a table in the middle of a plan stays (Q6802).
+    #[test]
+    fn a_notes_table_at_a_views_edge_is_cut_off_its_block() {
+        let notes: Vec<TextItem> =
+            (0..6).map(|i| text("PROVIDE DEDICATED NEUTRAL FOR ALL BRANCH CIRCUITS", 20.0, 21.0 - 0.4 * f64::from(i), 0.1, 0.0)).collect();
+        // A lone tag in the plan and a two-word label: no table.
+        let mut texts = notes.clone();
+        texts.push(text("CO2 MONITOR", 8.0, 8.0, 0.1, 0.0));
+        let tables = notes_tables(&texts, 0.1);
+        assert_eq!(tables.len(), 1, "{tables:?}");
+        let t = tables[0];
+        assert!(t[0] <= 20.0 && t[1] <= 19.0 && t[3] >= 21.0, "{t:?}");
+        // The plan: walls over [3, 1] to [19, 17]; the table's rules; a dash line joining them.
+        let mut segs: Vec<[[f64; 2]; 2]> = Vec::new();
+        for k in 0..40 {
+            let y = 1.0 + 0.4 * f64::from(k);
+            segs.push([[3.0, y], [19.0, y]]);
+        }
+        for y in [18.5, 21.5] {
+            segs.push([[19.8, y], [29.0, y]]);
+        }
+        segs.push([[19.0, 17.0], [19.8, 18.5]]);
+        let cut = trim_notes([3.0, 1.0, 29.0, 21.5], &tables, &segs, &[[8.0, 8.0]]);
+        assert!(cut[3] <= t[1] + 1e-9 && cut[0] == 3.0 && cut[2] >= 19.0, "{cut:?}");
+        // The same lettering over the middle of the plan: the plan keeps its block.
+        let mid: Vec<TextItem> =
+            (0..6).map(|i| text("PROVIDE DEDICATED NEUTRAL FOR ALL BRANCH CIRCUITS", 6.0, 10.0 - 0.4 * f64::from(i), 0.1, 0.0)).collect();
+        let inner = notes_tables(&mid, 0.1);
+        assert_eq!(trim_notes([3.0, 1.0, 19.0, 17.0], &inner, &segs, &[]), [3.0, 1.0, 19.0, 17.0]);
+        // A device beside the table, outside the plan's part: the block keeps it.
+        assert_eq!(trim_notes([3.0, 1.0, 29.0, 21.5], &tables, &segs, &[[5.0, 20.0]]), [3.0, 1.0, 29.0, 21.5]);
+    }
+
+    /// A grid bubble standing between two views is the one's its grid line runs into: a big
+    /// view's block holding a small view (its own area leaves the small one out), bubbles of
+    /// each just outside the small one (Q6802).
+    #[test]
+    fn a_grid_bubble_between_two_views_is_the_one_its_line_runs_into() {
+        let regions = [Some([3.0, 1.0, 32.0, 20.0]), Some([23.0, 5.0, 32.0, 13.0])];
+        // Left of the small view, its line running right into it.
+        assert_eq!(bubble_owner([22.8, 11.3], Some([1.0, 0.0]), &regions), Some(1));
+        // Just above it, its line running down into it.
+        assert_eq!(bubble_owner([24.7, 13.1], Some([0.0, -1.0]), &regions), Some(1));
+        // Left of it too, the big view's, its line running left across the big one.
+        assert_eq!(bubble_owner([22.1, 6.5], Some([-1.0, 0.0]), &regions), Some(0));
+        // No line, or one running off every view: nobody's in particular.
+        assert_eq!(bubble_owner([22.1, 6.5], None, &regions), None);
+        assert_eq!(bubble_owner([33.0, 6.5], Some([1.0, 0.0]), &regions), None);
+    }
+
+    #[test]
+    fn a_sheet_numbers_sub_discipline() {
+        assert_eq!(subdiscipline("EP401").as_deref(), Some("EP"));
+        assert_eq!(subdiscipline("el101").as_deref(), Some("EL"));
+        assert_eq!(subdiscipline("E-101"), None);
+        assert_eq!(subdiscipline("EX12"), None);
     }
 }

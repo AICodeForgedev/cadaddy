@@ -701,9 +701,9 @@ fn title_lines(texts: &[(String, f64, [f64; 2], [f64; 2])], first: &(String, f64
 // ---- Grid detection -----------------------------------------------------------------
 
 /// Detect grid bubbles: circles on GRID-BUBBLE layer, with text labels inside.
-fn detect_grid_bubbles(d: &Drawing) -> Vec<(String, [f64; 2])> {
+fn detect_grid_bubbles(d: &Drawing, sym: &SymbolLinework) -> Vec<(String, [f64; 2])> {
     if !d.model.iter().any(|e| e.common.layer.eq_ignore_ascii_case("GRID-BUBBLE")) {
-        return bubbles_without_layers(d);
+        return bubbles_without_layers(d, sym);
     }
     let mut circles: Vec<(f64, f64, f64)> = Vec::new();
     for e in d.model.iter() {
@@ -749,7 +749,76 @@ fn detect_grid_bubbles(d: &Drawing) -> Vec<(String, [f64; 2])> {
         }
     }
     // A print keeps the layer but puts the labels on its text layer.
-    if bubbles.is_empty() { bubbles_without_layers(d) } else { bubbles }
+    if bubbles.is_empty() { bubbles_without_layers(d, sym) } else { bubbles }
+}
+
+/// Most objects of one symbol block looked at for its round shapes and straight pieces.
+const MAX_SYMBOL_PARTS: usize = 64;
+
+/// What the page's symbol references draw, placed on the page. A PDF import makes a group it
+/// finds drawn again and again a symbol block: a grid bubble's circle (its label the TAG
+/// attribute), the first dash of its grid line, a neighbouring bubble's circle. Those bubbles and
+/// leaders are then only in the block (Q6802).
+#[derive(Default)]
+struct SymbolLinework {
+    rounds: Vec<([f64; 2], f64)>,
+    pieces: Vec<([f64; 2], [f64; 2])>,
+    /// Their lettering (attributes, texts in the block): each value and its middle.
+    labels: Vec<(String, [f64; 2])>,
+}
+
+/// A line of lettering's middle: its alignment point, else up and right of its start (a PDF's
+/// text sits on its baseline at its left end).
+fn lettering_middle(t: &cadaddy_doc::Text, value: &str) -> [f64; 2] {
+    t.align_pt.map_or([t.insert.x + t.height * 0.35 * value.len() as f64, t.insert.y + t.height * 0.5], |p| [p.x, p.y])
+}
+
+fn symbol_linework(d: &Drawing) -> SymbolLinework {
+    let mut out = SymbolLinework::default();
+    for e in d.model.iter() {
+        if out.rounds.len() >= MAX_ROUNDS || out.pieces.len() >= MAX_LEADER_SEGS || out.labels.len() >= MAX_ROUNDS {
+            break;
+        }
+        let EntityKind::Insert(ins) = &e.kind else { continue };
+        let Some(blk) = d.block(&ins.block) else { continue };
+        // Placed alike both ways (a stretched circle is no bubble).
+        let (sx, sy) = (ins.scale.x.abs(), ins.scale.y.abs());
+        if !(sx.is_finite() && sy.is_finite() && sx > 0.0) || (sx - sy).abs() > 1e-6 * sx {
+            continue;
+        }
+        let m = ins.transform(blk.base.xy());
+        let at = |x: f64, y: f64| {
+            let p = m.apply(cadaddy_geom::Vec2::new(x, y));
+            [p.x, p.y]
+        };
+        for be in blk.entities.iter().take(MAX_SYMBOL_PARTS) {
+            if let Some((c, r)) = round_shape(&be.kind) {
+                out.rounds.push((at(c[0], c[1]), r * sx));
+                continue;
+            }
+            match &be.kind {
+                EntityKind::Line(l) => out.pieces.push((at(l.a.x, l.a.y), at(l.b.x, l.b.y))),
+                EntityKind::LwPolyline(pl) => out.pieces.extend(pl.vertices.windows(2).take(256).filter_map(|w| match w {
+                    [a, b] => Some((at(a.p.x, a.p.y), at(b.p.x, b.p.y))),
+                    _ => None,
+                })),
+                EntityKind::Text(t) => {
+                    let v = t.value.trim();
+                    let mid = lettering_middle(t, v);
+                    out.labels.push((v.to_string(), at(mid[0], mid[1])));
+                }
+                _ => {}
+            }
+        }
+        for a in ins.attribs.iter().filter(|a| !a.invisible) {
+            let v = a.text.value.trim();
+            out.labels.push((v.to_string(), lettering_middle(&a.text, v)));
+        }
+    }
+    out.rounds.retain(|(c, r)| c[0].is_finite() && c[1].is_finite() && r.is_finite() && *r > 1e-9);
+    out.pieces.retain(|(a, b)| a.iter().chain(b).all(|v| v.is_finite()));
+    out.labels.retain(|(_, p)| p[0].is_finite() && p[1].is_finite());
+    out
 }
 
 /// Most round shapes and labels looked at on a sheet without layers (hostile input guard).
@@ -781,23 +850,23 @@ pub(crate) fn round_shape(kind: &EntityKind) -> Option<([f64; 2], f64)> {
 /// Grid bubbles on a sheet whose layers say nothing: short labels (`1`, `12`, `A`, `C.5`) inside
 /// round shapes, kept when their label is in two bubbles in line (the two ends of a grid line)
 /// and their radius is the bubbles' usual one (not a keynote's or a tag's).
-fn bubbles_without_layers(d: &Drawing) -> Vec<(String, [f64; 2])> {
-    let rounds: Vec<([f64; 2], f64)> = d.model.iter().filter_map(|e| round_shape(&e.kind)).take(MAX_ROUNDS).collect();
+fn bubbles_without_layers(d: &Drawing, sym: &SymbolLinework) -> Vec<(String, [f64; 2])> {
+    // The symbols' bubbles too (a bubble the import made a symbol of).
+    let rounds: Vec<([f64; 2], f64)> =
+        d.model.iter().filter_map(|e| round_shape(&e.kind)).chain(sym.rounds.iter().copied()).take(MAX_ROUNDS).collect();
     if rounds.is_empty() {
         return Vec::new();
     }
+    let lettering = d.model.iter().filter_map(|e| match &e.kind {
+        EntityKind::Text(t) => {
+            let v = t.value.trim();
+            Some((v.to_string(), lettering_middle(t, v)))
+        }
+        EntityKind::MText(t) => Some((t.contents.trim().to_string(), [t.insert.x, t.insert.y])),
+        _ => None,
+    });
     let mut found: Vec<(String, [f64; 2], f64)> = Vec::new();
-    for e in d.model.iter() {
-        let (label, at) = match &e.kind {
-            EntityKind::Text(t) => {
-                let v = t.value.trim();
-                // A PDF's text sits on its baseline at its left end: its middle is up and right.
-                let mid = t.align_pt.map_or([t.insert.x + t.height * 0.35 * v.len() as f64, t.insert.y + t.height * 0.5], |p| [p.x, p.y]);
-                (v.to_string(), mid)
-            }
-            EntityKind::MText(t) => (t.contents.trim().to_string(), [t.insert.x, t.insert.y]),
-            _ => continue,
-        };
+    for (label, at) in lettering.chain(sym.labels.iter().cloned()) {
         let short = (1..=3).contains(&label.len())
             && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
             && label.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
@@ -845,25 +914,25 @@ fn bubbles_without_layers(d: &Drawing) -> Vec<(String, [f64; 2])> {
 /// Most line pieces looked at for grid leaders (hostile input guard).
 const MAX_LEADER_SEGS: usize = 2_000_000;
 
-/// Grid lines from the line leaving each bubble (a print draws a dashed grid line as its
-/// dashes, so the first dash is all there is next to the bubble): a bubble whose line leaves
-/// it straight up or down is on a line of constant x, left or right one of constant y. A label
-/// is classified by most of its bubbles and placed at the middle one.
-fn grid_by_leaders(d: &Drawing, bubbles: &[(String, [f64; 2])]) -> (Vec<DetectedGrid>, Vec<DetectedGrid>) {
+/// The way the line leaving each bubble runs, away from it (a unit vector), where one does (a
+/// print draws a dashed grid line as its dashes, so the first dash is all there is next to the
+/// bubble).
+fn leader_dirs(d: &Drawing, bubbles: &[(String, [f64; 2])], sym: &SymbolLinework) -> Vec<Option<[f64; 2]>> {
     if bubbles.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     // The bubbles' radius: of the round shapes centred on them.
     let mut radii: Vec<f64> = d
         .model
         .iter()
         .filter_map(|e| round_shape(&e.kind))
+        .chain(sym.rounds.iter().copied())
         .take(MAX_ROUNDS)
         .filter(|(c, r)| bubbles.iter().any(|(_, b)| (b[0] - c[0]).hypot(b[1] - c[1]) < r * 0.2))
         .map(|(_, r)| r)
         .collect();
     radii.sort_by(f64::total_cmp);
-    let Some(&r) = radii.get(radii.len() / 2) else { return (Vec::new(), Vec::new()) };
+    let Some(&r) = radii.get(radii.len() / 2).filter(|r| r.is_finite() && **r > 0.0) else { return vec![None; bubbles.len()] };
     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
     for e in d.model.iter() {
         match &e.kind {
@@ -880,29 +949,58 @@ fn grid_by_leaders(d: &Drawing, bubbles: &[(String, [f64; 2])]) -> (Vec<Detected
             break;
         }
     }
-    // Per label: (votes for constant x, for constant y), and the positions.
-    let mut votes: BTreeMap<&str, (usize, usize, Vec<[f64; 2]>)> = BTreeMap::new();
-    for (label, c) in bubbles {
-        let mut best: Option<(f64, [f64; 2])> = None;
-        for (p, q) in &segs {
-            for (near, far) in [(p, q), (q, p)] {
-                let dn = (near[0] - c[0]).hypot(near[1] - c[1]);
-                if dn < r * 0.7 || dn > r * 1.6 {
-                    continue;
-                }
-                let v = [far[0] - near[0], far[1] - near[1]];
-                let len = v[0].hypot(v[1]);
-                if len < r * 0.4 {
-                    continue;
-                }
-                let out = [(near[0] - c[0]) / dn, (near[1] - c[1]) / dn];
-                let dir = [v[0] / len, v[1] / len];
-                if dir[0] * out[0] + dir[1] * out[1] > 0.98 && best.is_none_or(|b| len > b.0) {
-                    best = Some((len, dir));
-                }
+    // A grid line's first dash the import took into a bubble's symbol.
+    segs.extend(sym.pieces.iter().copied().take(MAX_LEADER_SEGS.saturating_sub(segs.len())));
+    // The pieces by the cells their ends are in (cells two radii across): a leader's near end
+    // is in the bubble's cell or one beside it.
+    let cell = 2.0 * r;
+    let key = |p: &[f64; 2]| ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64);
+    let mut ends: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for (i, (p, q)) in segs.iter().enumerate() {
+        if p.iter().chain(q).all(|v| v.is_finite()) {
+            ends.entry(key(p)).or_default().push(i);
+            if key(q) != key(p) {
+                ends.entry(key(q)).or_default().push(i);
             }
         }
-        let Some((_, dir)) = best else { continue };
+    }
+    bubbles
+        .iter()
+        .map(|(_, c)| {
+            let mut best: Option<(f64, [f64; 2])> = None;
+            let (cx, cy) = key(c);
+            let near_cells = (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (cx + dx, cy + dy)));
+            for (p, q) in near_cells.filter_map(|k| ends.get(&k)).flatten().filter_map(|i| segs.get(*i)) {
+                for (near, far) in [(p, q), (q, p)] {
+                    let dn = (near[0] - c[0]).hypot(near[1] - c[1]);
+                    if dn < r * 0.7 || dn > r * 1.6 {
+                        continue;
+                    }
+                    let v = [far[0] - near[0], far[1] - near[1]];
+                    let len = v[0].hypot(v[1]);
+                    if len < r * 0.4 {
+                        continue;
+                    }
+                    let out = [(near[0] - c[0]) / dn, (near[1] - c[1]) / dn];
+                    let dir = [v[0] / len, v[1] / len];
+                    if dir[0] * out[0] + dir[1] * out[1] > 0.98 && best.is_none_or(|b| len > b.0) {
+                        best = Some((len, dir));
+                    }
+                }
+            }
+            best.map(|(_, dir)| dir)
+        })
+        .collect()
+}
+
+/// Grid lines from the line leaving each bubble ([`leader_dirs`]): a bubble whose line leaves
+/// it straight up or down is on a line of constant x, left or right one of constant y. A label
+/// is classified by most of its bubbles and placed at the middle one.
+fn grid_by_leaders(bubbles: &[(String, [f64; 2])], dirs: &[Option<[f64; 2]>]) -> (Vec<DetectedGrid>, Vec<DetectedGrid>) {
+    // Per label: (votes for constant x, for constant y), and the positions.
+    let mut votes: BTreeMap<&str, (usize, usize, Vec<[f64; 2]>)> = BTreeMap::new();
+    for ((label, c), dir) in bubbles.iter().zip(dirs) {
+        let Some(dir) = dir else { continue };
         let e = votes.entry(label.as_str()).or_insert((0, 0, Vec::new()));
         if dir[0].abs() < 0.17 {
             e.0 += 1;
@@ -943,11 +1041,16 @@ fn detect_grid_lines(d: &Drawing) -> Vec<([f64; 2], [f64; 2])> {
     lines
 }
 
-/// Classify detected grid lines into x-constant and y-constant, for unrotated plans.
-fn group_grid_lines_simple(bubbles: &[(String, [f64; 2])]) -> (Vec<DetectedGrid>, Vec<DetectedGrid>) {
+/// Classify detected grid lines into x-constant and y-constant, for unrotated plans: a label's
+/// two bubbles in line, its line between them. Two bubbles whose own lines leave them across that
+/// line (`dirs`: the way each bubble's line leaves it, where one does) are the same line's
+/// bubble on two views stacked one over the other, not its two ends.
+fn group_grid_lines_simple(bubbles: &[(String, [f64; 2])], dirs: &[Option<[f64; 2]>]) -> (Vec<DetectedGrid>, Vec<DetectedGrid>) {
     let mut by_label: BTreeMap<String, Vec<[f64; 2]>> = BTreeMap::new();
-    for (label, pos) in bubbles {
+    let mut across: BTreeMap<String, Vec<Option<[f64; 2]>>> = BTreeMap::new();
+    for (i, (label, pos)) in bubbles.iter().enumerate() {
         by_label.entry(label.clone()).or_default().push(*pos);
+        across.entry(label.clone()).or_default().push(dirs.get(i).copied().flatten());
     }
 
     let mut x_grids = Vec::new();
@@ -962,7 +1065,14 @@ fn group_grid_lines_simple(bubbles: &[(String, [f64; 2])]) -> (Vec<DetectedGrid>
         let dy = (b[1] - a[1]).abs();
         let mid_x = (a[0] + b[0]) / 2.0;
         let mid_y = (a[1] + b[1]) / 2.0;
+        // Either bubble's own line leaving it across (sideways for a pair above one another).
+        let leaves = across.get(label).map_or(&[][..], Vec::as_slice);
+        let sideways =
+            |horizontal: bool| leaves.iter().take(2).flatten().any(|d| if horizontal { d[0].abs() > d[1].abs() } else { d[1].abs() > d[0].abs() });
 
+        if dx < dy * 0.3 + 1e-6 && sideways(true) || dy < dx * 0.3 + 1e-6 && sideways(false) {
+            continue;
+        }
         if dx < dy * 0.3 + 1e-6 {
             // Nearly same x → x-constant grid line.
             x_grids.push(DetectedGrid { label: label.clone(), at_in: mid_x });
@@ -1255,7 +1365,7 @@ pub fn recognise_dxf(d: &Drawing) -> RecognisedSheet {
     let level = detect_level(&title);
     let (scale_text, scale) = detect_scale_text(d).map(|(t, s)| (Some(t), s)).unwrap_or((None, 0.0));
 
-    let (bubbles, grid_x, grid_y) = detect_grid(d);
+    let (bubbles, grid_x, grid_y) = detect_grid(d, None);
     let mut levels = detect_levels(&title);
     let mut level = level;
     if level.is_none() && title.to_uppercase().contains("PLAN") {
@@ -1283,17 +1393,42 @@ pub fn recognise_dxf(d: &Drawing) -> RecognisedSheet {
     }
 }
 
+/// The grid lines one view of a sheet reads (`d`: the view's part of the sheet): those of the
+/// bubbles `keep` takes, given each one's centre and the way its grid line leaves it (when one
+/// does). A bubble beside the view may be a neighbouring view's, its line running into that one.
+pub fn view_grid(d: &Drawing, keep: &dyn Fn([f64; 2], Option<[f64; 2]>) -> bool) -> (Vec<DetectedGrid>, Vec<DetectedGrid>) {
+    let (_, gx, gy) = detect_grid(d, Some(keep));
+    (gx, gy)
+}
+
 /// The grid bubbles and the grid lines they label.
-fn detect_grid(d: &Drawing) -> (Vec<(String, [f64; 2])>, Vec<DetectedGrid>, Vec<DetectedGrid>) {
-    let bubbles = detect_grid_bubbles(d);
+fn detect_grid(
+    d: &Drawing,
+    keep: Option<&dyn Fn([f64; 2], Option<[f64; 2]>) -> bool>,
+) -> (Vec<(String, [f64; 2])>, Vec<DetectedGrid>, Vec<DetectedGrid>) {
+    // A view's own reading takes the bubbles the import made symbols of too, and pairs a label's
+    // bubbles only where their own lines agree. (The whole sheet's reading does neither yet: on
+    // a sheet of views stacked one over the other its plain pairing reads a column of symbol
+    // bubbles as lines of constant x.)
+    let sym = if keep.is_some() { symbol_linework(d) } else { SymbolLinework::default() };
+    let mut bubbles = detect_grid_bubbles(d, &sym);
+    // The way each bubble's line leaves it: found up front for a view, when needed for a sheet.
+    let mut dirs: Option<Vec<Option<[f64; 2]>>> = None;
+    if let Some(keep) = keep {
+        let found = leader_dirs(d, &bubbles, &sym);
+        let (kept, kept_dirs): (Vec<_>, Vec<_>) = bubbles.into_iter().zip(found).filter(|((_, c), dir)| keep(*c, *dir)).unzip();
+        bubbles = kept;
+        dirs = Some(kept_dirs);
+    }
     let _grid_lines = detect_grid_lines(d);
-    let (mut grid_x, mut grid_y) = group_grid_lines_simple(&bubbles);
+    let (mut grid_x, mut grid_y) = group_grid_lines_simple(&bubbles, dirs.as_deref().unwrap_or(&[]));
     // One bubble per line, or a plan split over two views: each bubble's own line says which
     // way it runs. Pairs read off a few stray tags (two `1` keynotes in line) don't make a
     // grid, so the reading that finds more lines wins.
     let paired = if grid_x.is_empty() || grid_y.is_empty() { 0 } else { grid_x.len() + grid_y.len() };
     if paired < bubbles.len() / 3 {
-        let (lx, ly) = grid_by_leaders(d, &bubbles);
+        let dirs = dirs.get_or_insert_with(|| leader_dirs(d, &bubbles, &sym));
+        let (lx, ly) = grid_by_leaders(&bubbles, dirs);
         if !lx.is_empty() && !ly.is_empty() && lx.len() + ly.len() > paired {
             (grid_x, grid_y) = (lx, ly);
         }
@@ -1302,7 +1437,7 @@ fn detect_grid(d: &Drawing) -> (Vec<(String, [f64; 2])>, Vec<DetectedGrid>, Vec<
     // bubbles still stand in a row along one edge and a column along another.
     let read = if grid_x.is_empty() || grid_y.is_empty() { 0 } else { grid_x.len() + grid_y.len() };
     if read < bubbles.len() / 3 {
-        let (rx, ry) = grid_by_rows(d, &bubbles);
+        let (rx, ry) = grid_by_rows(d, &bubbles, &sym);
         if !rx.is_empty() && !ry.is_empty() && rx.len() + ry.len() > read {
             (grid_x, grid_y) = (rx, ry);
         }
@@ -1317,11 +1452,12 @@ const MIN_BUBBLE_ROW: usize = 3;
 /// within three radii, as bubbles on close lines are staggered) are lines of constant x at
 /// their x, the longest column lines of constant y at their y. Each needs
 /// [`MIN_BUBBLE_ROW`] different labels; a label in both keeps the longer reading.
-fn grid_by_rows(d: &Drawing, bubbles: &[(String, [f64; 2])]) -> (Vec<DetectedGrid>, Vec<DetectedGrid>) {
+fn grid_by_rows(d: &Drawing, bubbles: &[(String, [f64; 2])], sym: &SymbolLinework) -> (Vec<DetectedGrid>, Vec<DetectedGrid>) {
     let mut radii: Vec<f64> = d
         .model
         .iter()
         .filter_map(|e| round_shape(&e.kind))
+        .chain(sym.rounds.iter().copied())
         .take(MAX_ROUNDS)
         .filter(|(c, r)| bubbles.iter().any(|(_, b)| (b[0] - c[0]).hypot(b[1] - c[1]) < r * 0.2))
         .map(|(_, r)| r)
@@ -1461,7 +1597,7 @@ pub fn split_views(d: &Drawing) -> Vec<(RecognisedSheet, Option<Drawing>)> {
     let mut out: Vec<(RecognisedSheet, Option<Drawing>)> = Vec::new();
     for (v, [x0, y0, x1, y1]) in cells {
         let sub = crop(d, &|p: [f64; 2]| p[0] >= x0 && p[0] < x1 && p[1] >= y0 && p[1] < y1);
-        let (bubbles, grid_x, grid_y) = detect_grid(&sub);
+        let (bubbles, grid_x, grid_y) = detect_grid(&sub, None);
         let level = v.levels.first().cloned();
         let mut number = match (&level, sheet.number.is_empty()) {
             (Some(l), false) => format!("{}/{l}", sheet.number),
