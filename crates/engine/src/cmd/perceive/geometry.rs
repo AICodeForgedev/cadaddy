@@ -2006,6 +2006,22 @@ pub(crate) fn openings(d: &Drawing, ents: &[&std::sync::Arc<Entity>], segs: &[Se
             });
         }
     }
+    // Arcs that are pieces of one circle drawn around something are no door swings (Q6756).
+    let swung: Vec<(usize, (Vec2, f64, [Vec2; 2]))> =
+        items.iter().enumerate().filter_map(|(i, o)| o.swing.map(|(_, ends)| (i, (o.at, o.width, ends)))).collect();
+    let arcs: Vec<(Vec2, f64, [Vec2; 2])> = swung.iter().map(|(_, s)| *s).collect();
+    let mut piece = vec![false; items.len()];
+    for (p, (i, _)) in circle_pieces(&arcs, k).iter().zip(&swung) {
+        if let Some(slot) = piece.get_mut(*i) {
+            *slot = *p;
+        }
+    }
+    let mut n = 0;
+    items.retain(|_| {
+        let keep = !piece.get(n).copied().unwrap_or(false);
+        n += 1;
+        keep
+    });
     items
 }
 
@@ -2262,6 +2278,65 @@ pub(crate) fn door_leaves(d: &Drawing, k: f64) -> Vec<(Common, cadaddy_doc::Line
 /// ([`arc_runs`]). Each one's centre (the hinge), radius, sweep in degrees and two ends.
 pub(crate) fn flat_swings(pts: &[Vec2]) -> Vec<(Vec2, f64, f64, [Vec2; 2])> {
     arc_runs(pts).into_iter().filter(|(_, _, deg, _)| (60.0..=SWING_MAX_DEG).contains(deg)).collect()
+}
+
+/// Swings looked at for pieces of one circle, at most (a sheet; hostile drawings). Past it every
+/// swing is kept.
+const MAX_CIRCLE_PIECE_SWINGS: usize = 5_000;
+/// Two swings are on one circle when their centres are this near and their radii this alike
+/// (inches, or this share of the radius when larger).
+const CIRCLE_PIECE_TOL_IN: f64 = 1.0;
+const CIRCLE_PIECE_TOL_SHARE: f64 = 0.04;
+/// Pieces of one circle stand apart by at least this angle at both ends (degrees): arcs that
+/// meet or overlap are a swing drawn twice or two leaves at one post, not a broken circle.
+const CIRCLE_PIECE_GAP_DEG: f64 = 8.0;
+
+/// Which of `swings` (each a centre, radius and its arc's two ends) are pieces of one circle drawn
+/// around something (Q6756): two or more arcs with one centre and one radius, standing apart with
+/// a gap at both ends of each, are a round outline broken into arcs (a kettle's or a round
+/// fixture's clearance, a turning circle, a round table), not doors. A door swings about its hinge
+/// from its jamb; no second door swings about the same hinge on the same circle with air between
+/// the two sweeps. A double-acting door drawn both ways (its arcs meet where the leaf shuts), two
+/// leaves on one post (their arcs meet open) and one swing drawn twice (overlapping) are no
+/// pieces. `k`: units per inch.
+pub(crate) fn circle_pieces(swings: &[(Vec2, f64, [Vec2; 2])], k: f64) -> Vec<bool> {
+    let mut piece = vec![false; swings.len()];
+    if swings.len() < 2 || swings.len() > MAX_CIRCLE_PIECE_SWINGS || !(k.is_finite() && k > 0.0) {
+        return piece;
+    }
+    use std::f64::consts::{PI, TAU};
+    // Each swing's sweep about its centre: where it starts (counter-clockwise) and how far.
+    let sweep = |&(c, _, ends): &(Vec2, f64, [Vec2; 2])| -> Option<(f64, f64)> {
+        let (a, b) = (ends[0] - c, ends[1] - c);
+        let (ta, tb) = (a.y.atan2(a.x), b.y.atan2(b.x));
+        let d = (tb - ta + PI).rem_euclid(TAU) - PI;
+        (ta.is_finite() && d.is_finite() && d.abs() > 1e-6).then_some(if d > 0.0 { (ta, d) } else { (tb, -d) })
+    };
+    let gap = CIRCLE_PIECE_GAP_DEG.to_radians();
+    let apart = |(s0, l0): (f64, f64), (s1, l1): (f64, f64)| {
+        let g1 = (s1 - (s0 + l0)).rem_euclid(TAU);
+        let g2 = (s0 - (s1 + l1)).rem_euclid(TAU);
+        // Disjoint: the two sweeps and the two gaps go once round the circle.
+        (g1 + g2 + l0 + l1 - TAU).abs() < 1e-6 && g1 >= gap && g2 >= gap
+    };
+    for (i, si) in swings.iter().enumerate() {
+        let Some(wi) = sweep(si) else { continue };
+        for (j, sj) in swings.iter().enumerate().skip(i + 1) {
+            let tol = (CIRCLE_PIECE_TOL_IN * k).max(CIRCLE_PIECE_TOL_SHARE * si.1.max(sj.1));
+            if !(si.0.dist(sj.0) <= tol && (si.1 - sj.1).abs() <= tol) {
+                continue;
+            }
+            let Some(wj) = sweep(sj) else { continue };
+            if apart(wi, wj) {
+                for n in [i, j] {
+                    if let Some(p) = piece.get_mut(n) {
+                        *p = true;
+                    }
+                }
+            }
+        }
+    }
+    piece
 }
 
 /// Names traced between two progress lines of the room trace.

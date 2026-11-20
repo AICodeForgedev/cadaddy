@@ -4352,7 +4352,13 @@ fn plan_level_with(
     let outside = |p: Vec2, nrm: Vec2, t: f64, walls: &[PlanWall]| faces_outside(p, nrm, t, k, walls, &openings_of_walls);
     // The swings drawn on the level (arcs and flattened arcs of a door's sweep and radius), for
     // the gaps to hang doors from.
-    let swings = drawn_swings(&ents, k);
+    let (swings, circle_pieces) = drawn_swings_counted(&ents, k);
+    if circle_pieces > 0 {
+        notes.push(format!(
+            "{}: {circle_pieces} arcs that are pieces of one circle (one centre and radius, apart from each other: a round outline drawn around equipment, a fixture or a turning space) not taken for door swings.",
+            level.name
+        ));
+    }
     // The window tags on the level: the schedule's tags of window rows and the texts that read
     // as window marks, each with its mark and the row's width when the schedule gives one.
     let row_width = |mark: &str| g.spec.as_ref().and_then(|sp| window_row(sp, mark)).and_then(|r| r.width_in).map(|w| w * k);
@@ -6402,6 +6408,34 @@ struct Swing {
 /// alone or joined to its leaf and the wall's lines, or printed dash by dash) on one circle
 /// through 60–100°, a door's radius (16"–54" at `k` units per inch).
 fn drawn_swings(ents: &[&Arc<Entity>], k: f64) -> Vec<Swing> {
+    drawn_swings_counted(ents, k).0
+}
+
+/// [`drawn_swings`], and how many arcs were left out as pieces of one circle
+/// ([`drop_circle_pieces`]).
+fn drawn_swings_counted(ents: &[&Arc<Entity>], k: f64) -> (Vec<Swing>, usize) {
+    let mut out = swing_candidates(ents, k);
+    let pieces = drop_circle_pieces(&mut out, k);
+    (out, pieces)
+}
+
+/// Leaves out the swings that are pieces of one circle drawn around something
+/// ([`super::perceive::geometry::circle_pieces`], Q6756). How many swings were left out.
+fn drop_circle_pieces(swings: &mut Vec<Swing>, k: f64) -> usize {
+    let arcs: Vec<(Vec2, f64, [Vec2; 2])> = swings.iter().map(|s| (s.c, s.r, s.ends)).collect();
+    let piece = super::perceive::geometry::circle_pieces(&arcs, k);
+    let mut n = 0;
+    let before = swings.len();
+    swings.retain(|_| {
+        let keep = !piece.get(n).copied().unwrap_or(false);
+        n += 1;
+        keep
+    });
+    before - swings.len()
+}
+
+/// The swing-like arcs among `ents`, before pieces of one circle are told apart.
+fn swing_candidates(ents: &[&Arc<Entity>], k: f64) -> Vec<Swing> {
     let (rmin, rmax) = (16.0 * k, 54.0 * k);
     let mut out = Vec::new();
     for e in ents.iter().take(MAX_OBJECTS) {
@@ -8713,6 +8747,81 @@ mod tests {
         assert_eq!(doors.len(), 1, "one swing, one door: {frames:?} {notes:?}");
         let frame = doors[0].frame.unwrap();
         assert!((frame.0.x - frame.1.x).abs() < 1.0, "the door is the x = 10.25 wall's: {frame:?} {notes:?}");
+    }
+
+    /// An arc flattened to `n` chords (as prints arrive), `r` feet about `c`, from `a0` to `a1`
+    /// degrees counter-clockwise.
+    fn chord_arc_ft(c: (f64, f64), r: f64, a0: f64, a1: f64, n: usize) -> (&'static str, EntityKind) {
+        let vertices = (0..=n)
+            .map(|i| {
+                let t = (a0 + (a1 - a0) * i as f64 / n as f64).to_radians();
+                let p = Vec2::new((c.0 + r * t.cos()) * 12.0, (c.1 + r * t.sin()) * 12.0);
+                cadaddy_geom::PolyVertex { p, bulge: 0.0, start_width: 0.0, end_width: 0.0 }
+            })
+            .collect();
+        ("A-DOOR", EntityKind::LwPolyline(cadaddy_doc::LwPolyline { vertices, closed: false, const_width: 0.0, elevation: 0.0, plinegen: false }))
+    }
+
+    /// Q6756: a round outline drawn around a piece of kitchen equipment, broken into three arcs of
+    /// about 80° with gaps between them (as a print draws a kettle's clearance), hangs no door,
+    /// though a wall line read across the equipment has a gap where one of its arcs ends. A real
+    /// door swing in the same wall still hangs its door. Since Q6729 every such arc was a door of
+    /// its own (R03-like sets: four to five extra doors about 1'-4" wide in a kitchen).
+    #[test]
+    fn arcs_of_one_circle_with_gaps_between_them_are_no_doors() {
+        // A 40' x 30' building; an inside wall line on y = 15 with two 3' gaps, at x = 10 to 13
+        // and x = 25 to 28. About (10, 15): three arcs of one 3' circle, 0-80°, 120-200° and
+        // 240-320°. At (25, 15): a door's 90° swing.
+        let mut lines = Vec::new();
+        lines.extend(wall_x(0.25, 6.0, 0.0, 40.0, &[]));
+        lines.extend(wall_x(29.75, 6.0, 0.0, 40.0, &[]));
+        lines.extend(wall_y(0.25, 6.0, 0.0, 30.0, &[]));
+        lines.extend(wall_y(39.75, 6.0, 0.0, 30.0, &[]));
+        lines.extend(wall_x(15.0, 6.0, 0.5, 39.5, &[(10.0, 13.0), (25.0, 28.0)]));
+        for (a0, a1) in [(0.0, 80.0), (120.0, 200.0), (240.0, 320.0)] {
+            lines.push(chord_arc_ft((10.0, 15.0), 3.0, a0, a1, 8));
+        }
+        lines.push(swing_ft((25.0, 15.0), 3.0, 0.0, 90.0));
+        lines.push(("A-DOOR", line_ft((25.0, 15.0), (25.0, 18.0))));
+        let (pl, notes) = plan_lines_level(lines);
+        let doors: Vec<&Leaf> = pl.leaves.iter().filter(|l| !l.window).collect();
+        let at = |x0: f64, x1: f64| doors.iter().filter(|l| [l.a, l.b].iter().any(|p| p.x >= x0 * 12.0 - 6.0 && p.x <= x1 * 12.0 + 6.0)).count();
+        let hinges: Vec<(Vec2, Vec2)> = doors.iter().map(|l| (l.a, l.b)).collect();
+        assert_eq!(at(10.0, 13.0), 0, "no door from the circle's arcs: {hinges:?} {notes:?}");
+        assert_eq!(at(25.0, 28.0), 1, "the real door is kept: {hinges:?} {notes:?}");
+        assert!(notes.iter().any(|n| n.contains("3 arcs that are pieces of one circle")), "{notes:?}");
+    }
+
+    /// Q6756: which swings are pieces of one circle: arcs of one centre and radius standing apart
+    /// (all of them); not arcs that meet (a double-acting door, two leaves on one post), overlap
+    /// (one swing drawn twice) or lie on other circles.
+    #[test]
+    fn circle_pieces_are_told_from_door_swings() {
+        let sw = |c: (f64, f64), r: f64, a0: f64, a1: f64| {
+            let c = Vec2::new(c.0, c.1);
+            Swing { c, r, ends: [c + Vec2::from_angle(a0.to_radians()) * r, c + Vec2::from_angle(a1.to_radians()) * r], handle: Handle(1) }
+        };
+        let left = |mut v: Vec<Swing>| {
+            drop_circle_pieces(&mut v, 1.0);
+            v.len()
+        };
+        // Three pieces of one circle, and two: none kept.
+        assert_eq!(left(vec![sw((0.0, 0.0), 17.4, 0.0, 80.0), sw((0.3, -0.2), 17.5, 120.0, 200.0), sw((0.0, 0.0), 17.4, 240.0, 320.0)]), 0);
+        assert_eq!(left(vec![sw((0.0, 0.0), 30.0, 210.0, 290.0), sw((0.2, 0.0), 30.0, 330.0, 50.0)]), 0);
+        // Ends given the other way round are the same sweep.
+        assert_eq!(left(vec![sw((0.0, 0.0), 30.0, 80.0, 0.0), sw((0.0, 0.0), 30.0, 200.0, 120.0)]), 0);
+        // A double-acting door drawn both ways (meeting where it shuts) and two leaves on one
+        // post (meeting open): kept.
+        assert_eq!(left(vec![sw((0.0, 0.0), 36.0, 0.0, 90.0), sw((0.0, 0.0), 36.0, 270.0, 360.0)]), 2);
+        assert_eq!(left(vec![sw((0.0, 0.0), 36.0, 0.0, 90.0), sw((0.0, 0.0), 36.0, 90.0, 180.0)]), 2);
+        // One swing drawn twice: kept (the doors' own rules make it one door).
+        assert_eq!(left(vec![sw((0.0, 0.0), 36.0, 0.0, 90.0), sw((0.0, 0.0), 36.0, 5.0, 92.0)]), 2);
+        // Two doors hinged a jamb apart, or of other sizes about one point: kept.
+        assert_eq!(left(vec![sw((0.0, 0.0), 36.0, 0.0, 80.0), sw((40.0, 0.0), 36.0, 120.0, 200.0)]), 2);
+        assert_eq!(left(vec![sw((0.0, 0.0), 36.0, 0.0, 80.0), sw((0.0, 0.0), 24.0, 120.0, 200.0)]), 2);
+        // A lone swing, and no swings: nothing to do.
+        assert_eq!(left(vec![sw((0.0, 0.0), 36.0, 0.0, 90.0)]), 1);
+        assert_eq!(left(Vec::new()), 0);
     }
 
     /// Q6756: a swing hangs a door when the door was found from it (its handle) or is hinged
