@@ -1365,6 +1365,11 @@ pub(super) fn finish_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::R
         }
     }
     if roomless {
+        progress_line(&format!(
+            "  room finishes: no rooms to take them; {rows} schedule rows and {legend} legend marks read from {} sheets ({})",
+            pages.len(),
+            pages.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        ));
         return Ok(());
     }
     if rows == 0 && tags == 0 {

@@ -1912,7 +1912,7 @@ fn lay_wall_planned(
         let faces_with_board: Vec<usize> = [LayerSide::Side1, LayerSide::Side2]
             .iter()
             .enumerate()
-            .filter(|(_, s)| !face_layers(&placed, **s, &["board"]).is_empty())
+            .filter(|(_, s)| face_layers(&placed, **s, &["board"]).iter().any(|p| !panel_substrate(r, &p.layer.material)))
             .map(|(i, _)| i)
             .collect();
         if !faces_with_board.is_empty() {
@@ -3722,19 +3722,24 @@ fn sheets(
     let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
     let marker = |s: f64| w.block(s - 1.0 * k, s + 1.0 * k, sign * (w.t / 2.0 + 0.5 * k), 1.0 * k, w.zf + 4.0 * k, w.zf + 6.0 * k);
     let mid = (w.s0 + w.s1) / 2.0;
-    let mut tape = base(Piece::new("drywall", "tape", r.text("drywall.tape_item"), &w.level, r.source("drywall.tape_item")));
-    tape.length_ft = joints / upf;
-    tape.room = room.clone();
-    tape = tape.computed("face", face).computed("at", "the sheets' joints and cut edges");
-    tape.blocks.push(marker(mid - 3.0 * k));
-    let ti = batch.push(tape);
-    let mut mud = base(Piece::new("drywall", "compound", r.text("drywall.compound_item"), &w.level, r.source("drywall.compound_lb_per_sf")));
-    mud.weight_lb = net_total * r.num("drywall.compound_lb_per_sf", 0.14);
-    mud.extra.push(("finished_sf", num_text(net_total), Source::computed()));
-    mud.room = room.clone();
-    mud = mud.computed("face", face).with("finish_level", r.text("drywall.finish_level"), r.source("drywall.finish_level"));
-    mud.blocks.push(marker(mid));
-    let mi = batch.push(mud);
+    // A panel substrate (plywood under FRP, Q6712) is fastened, never taped and finished.
+    let taped = !panel_substrate(r, &material);
+    let mut linked: Vec<usize> = Vec::new();
+    if taped {
+        let mut tape = base(Piece::new("drywall", "tape", r.text("drywall.tape_item"), &w.level, r.source("drywall.tape_item")));
+        tape.length_ft = joints / upf;
+        tape.room = room.clone();
+        tape = tape.computed("face", face).computed("at", "the sheets' joints and cut edges");
+        tape.blocks.push(marker(mid - 3.0 * k));
+        linked.push(batch.push(tape));
+        let mut mud = base(Piece::new("drywall", "compound", r.text("drywall.compound_item"), &w.level, r.source("drywall.compound_lb_per_sf")));
+        mud.weight_lb = net_total * r.num("drywall.compound_lb_per_sf", 0.14);
+        mud.extra.push(("finished_sf", num_text(net_total), Source::computed()));
+        mud.room = room.clone();
+        mud = mud.computed("face", face).with("finish_level", r.text("drywall.finish_level"), r.source("drywall.finish_level"));
+        mud.blocks.push(marker(mid));
+        linked.push(batch.push(mud));
+    }
     let mut screws = base(Piece::new("drywall", "screws", r.text("drywall.screw_item"), &w.level, r.source("drywall.screws_per_sf")));
     // Every layer is screwed off: the face's layers' area at the rule's rate.
     let layers_here = finish as f64;
@@ -3742,13 +3747,20 @@ fn sheets(
     screws.room = room.clone();
     screws = screws.computed("face", face);
     screws.blocks.push(marker(mid + 3.0 * k));
-    let si = batch.push(screws);
-    for x in [ti, mi, si] {
+    linked.push(batch.push(screws));
+    for x in linked {
         for &sh in sheet_idx.iter().take(8) {
             batch.link(x, sh);
         }
     }
-    (net_total, joints / upf)
+    (net_total, if taped { joints / upf } else { 0.0 })
+}
+
+/// Whether a board layer is a panel substrate the finish schedule names (plywood, OSB: rule data
+/// `finishes.wall_substrate_words`), fastened and covered, not taped and finished as board is.
+fn panel_substrate(r: &Rules, material: &str) -> bool {
+    let u = material.to_ascii_uppercase();
+    r.words("finishes.wall_substrate_words").iter().any(|w| u.contains(w.as_str()))
 }
 
 /// Furring rows (resilient channel, hat channel) across a face at their spacing.

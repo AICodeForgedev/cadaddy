@@ -195,6 +195,8 @@ fn scheduled_plywood_and_frp_finishes_replace_the_wall_board() {
     assert!(gypsum < 1.0, "no gypsum board where the finishes name plywood and FRP: {gypsum}\n{t:#?}");
     assert!(plywood > 100.0, "the walls' faces are plywood: {t:#?}");
     assert!(frp > 100.0, "with FRP over it: {t:#?}");
+    // Plywood under FRP is fastened, not taped and beaded as board is.
+    assert!(sum(&t, |tr, i| tr == "drywall" && i.contains("corner bead")) < 1e-6, "no corner bead on plywood: {t:#?}");
     assert!(lines.iter().any(|l| l.contains("scheduled wall finishes")), "{lines:?}");
 }
 
@@ -211,16 +213,24 @@ fn a_finish_legends_wall_section_is_the_buildings_wall_finish() {
     let texts = vec![
         cadaddy_mepfix::sheet_facts::TextItem {
             value: "FINISH SCHEDULE".into(),
-            at: cadaddy_geom::Vec2::new(150.0, 500.0),
+            at: cadaddy_geom::Vec2::new(150.0, 540.0),
             height: 12.0,
             rotation: 0.0,
         },
-        t(40.0, 480.0, "TAG"),
-        t(70.0, 480.0, "FIN. DESCRIPTION"),
-        t(190.0, 480.0, "REMARKS"),
-        t(36.0, 465.0, "FLOOR"),
-        t(40.0, 452.0, "FF-1"),
-        t(70.0, 452.0, "SEALED CONCRETE"),
+        t(40.0, 520.0, "TAG"),
+        t(70.0, 520.0, "FIN. DESCRIPTION"),
+        t(190.0, 520.0, "REMARKS"),
+        t(36.0, 505.0, "FLOOR"),
+        t(40.0, 492.0, "FF-1"),
+        t(70.0, 492.0, "QUARRY TILE"),
+        // The tile's setting materials, each a line of its row: a cell running on far past the
+        // next mark's usual place is no end of the legend.
+        t(110.0, 484.0, "GROUT"),
+        t(110.0, 476.0, "BOND COAT"),
+        t(110.0, 468.0, "SEALANT"),
+        t(110.0, 460.0, "WATERPROOFING"),
+        t(40.0, 450.0, "FF-2"),
+        t(70.0, 450.0, "SEALED CONCRETE"),
         t(36.0, 438.0, "WALL"),
         t(70.0, 428.0, "FIBERGLASS"),
         t(40.0, 424.0, "WF-1"),
@@ -235,5 +245,6 @@ fn a_finish_legends_wall_section_is_the_buildings_wall_finish() {
     let read = super::finishsched::read_sheet(&texts, &[], "A-6");
     let walls = building_wall_finishes(&read);
     assert!(walls.contains("WF-1") && walls.contains("WF-2") && walls.contains("CDX"), "{walls:?}\n{:#?}", read.codes);
-    assert!(!walls.contains("FF-1") && !walls.contains("CLG-1"), "only the wall section: {walls}");
+    assert!(!walls.contains("FF-1") && !walls.contains("FF-2") && !walls.contains("CLG-1"), "only the wall section: {walls}");
+    assert!(read.codes.iter().any(|c| c.code == "CLG-1"), "the legend read on past the tall cell to its end: {:#?}", read.codes);
 }
