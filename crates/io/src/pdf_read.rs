@@ -5610,14 +5610,6 @@ fn reduce_masks(
     let (sw, sh) = (sheet.0 * 72.0, sheet.1 * 72.0);
 
     // compute a bounding box for each mask
-    struct MaskInfo {
-        bb: [f64; 4],
-        order: usize,
-        /// Index in `masks`.
-        mask: usize,
-        /// The mask is one loop that fills its box: what lies in the box is under it.
-        is_box: bool,
-    }
     let mut infos: Vec<MaskInfo> = Vec::new();
     for (mi, m) in masks.iter().enumerate() {
         if let Some(bb) = bbox(&m.loops) {
@@ -5700,143 +5692,404 @@ fn reduce_masks(
         }
     }
 
-    // collect groups and merge each into a single bounding-box mask
+    // collect the groups; each merges into as few boxes as hide nothing more than its masks
     let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..infos.len() {
         groups.entry(find(&mut parent, i)).or_default().push(i);
     }
 
-    // What the page paints that a mask may hide: each piece's box (texts by their advance
-    // grown by their height on every side) and its painting order. A fill painted under the page
-    // (a highlight) counts as painted first.
-    let mut painted: Vec<([f64; 4], usize)> = Vec::with_capacity(strokes.len() + fills.len() + texts.len() + images.len());
-    for s in strokes {
-        if let Some(b) = bbox(std::slice::from_ref(&s.pts)) {
-            painted.push((b, s.order));
-        }
-    }
-    for f in fills {
-        if let Some(b) = bbox(&f.loops) {
-            painted.push((b, if f.under { 0 } else { f.order }));
-        }
-    }
-    for t in texts {
-        let h = t.height.abs().max(1.0);
-        let b = [t.at.0.min(t.end.0) - h, t.at.1.min(t.end.1) - h, t.at.0.max(t.end.0) + h, t.at.1.max(t.end.1) + h];
-        painted.push((b, t.order));
-    }
-    for im in images {
-        painted.push((image_box(&im.ctm), im.order));
-    }
-    painted.retain(|(b, _)| b.iter().all(|v| v.is_finite()));
-    // the painted pieces by grid cell (as the masks are); the ones over many cells apart
-    let mut painted_grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
-    let mut painted_wide: Vec<usize> = Vec::new();
-    for (pi, (b, _)) in painted.iter().enumerate() {
-        let (gx0, gx1) = (clamp(cell(b[0]), px), clamp(cell(b[2]), px));
-        let (gy0, gy1) = (clamp(cell(b[1]), py), clamp(cell(b[3]), py));
-        let cells = gx1.saturating_sub(gx0).saturating_add(1).saturating_mul(gy1.saturating_sub(gy0).saturating_add(1));
-        if cells > MAX_MASK_CELLS {
-            painted_wide.push(pi);
-            continue;
-        }
-        for gx in gx0..=gx1 {
-            for gy in gy0..=gy1 {
-                painted_grid.entry((gx, gy)).or_default().push(pi);
-            }
-        }
-    }
+    // What the page paints that a merged mask may hide, by grid cell and by painting order.
+    let mut index = PaintIndex::new(strokes, fills, texts, images, cell_size, page_box);
 
     // generous proximity check: a mask near visible content is worth keeping (it may mask
     // behind text or tags that are adjacent, not exactly overlapping)
     let content_pad = sw.min(sh) * 0.05; // 5% of sheet size
-    let overlaps_content = |bb: &[f64; 4]| -> bool {
+    let overlaps_content = |index: &PaintIndex, bb: &[f64; 4]| -> bool {
         let expanded = [bb[0] - content_pad, bb[1] - content_pad, bb[2] + content_pad, bb[3] + content_pad];
-        painted.iter().any(|(cb, _)| cb[0] < expanded[2] && cb[2] > expanded[0] && cb[1] < expanded[3] && cb[3] > expanded[1])
-    };
-
-    // A group's masks become one box painted when the last of them is. That hides what the masks
-    // hid and nothing more only when every piece painted before it inside the box lies wholly
-    // under one of the group's masks painted after that piece. Anything else (a line between two
-    // tags' masks, the plan painted over a white background the size of the view) would vanish.
-    let mut checks_left = MAX_MERGE_CHECKS;
-    let mut seen_mark: Vec<usize> = vec![usize::MAX; painted.len()];
-    let mut merge_hides_nothing_more = |members: &[usize], bb: [f64; 4], top: usize, stamp: usize| -> bool {
-        let (gx0, gx1) = (clamp(cell(bb[0]), px), clamp(cell(bb[2]), px));
-        let (gy0, gy1) = (clamp(cell(bb[1]), py), clamp(cell(bb[3]), py));
-        let grid_ref = &painted_grid;
-        let cells = (gx0..=gx1).flat_map(|gx| (gy0..=gy1).map(move |gy| (gx, gy)));
-        let candidates = cells.flat_map(|c| grid_ref.get(&c).map(|v| v.as_slice()).unwrap_or_default().iter()).chain(painted_wide.iter());
-        for &pi in candidates {
-            if checks_left == 0 {
-                return false;
-            }
-            checks_left -= 1;
-            let Some(mark) = seen_mark.get_mut(pi) else { continue };
-            if *mark == stamp {
-                continue;
-            }
-            *mark = stamp;
-            let Some(&(cb, order)) = painted.get(pi) else { continue };
-            let inside = cb[0] < bb[2] && cb[2] > bb[0] && cb[1] < bb[3] && cb[3] > bb[1];
-            if !inside || order > top {
-                continue;
-            }
-            let eps = 0.01;
-            checks_left = checks_left.saturating_sub(members.len());
-            let covered = members.iter().filter_map(|&m| infos.get(m)).any(|m| {
-                m.is_box && m.order > order && m.bb[0] <= cb[0] + eps && m.bb[1] <= cb[1] + eps && m.bb[2] >= cb[2] - eps && m.bb[3] >= cb[3] - eps
-            });
-            if !covered {
-                return false;
-            }
-        }
-        true
+        index.pieces.iter().any(|p| p.bb[0] < expanded[2] && p.bb[2] > expanded[0] && p.bb[1] < expanded[3] && p.bb[3] > expanded[1])
     };
 
     let mut originals: Vec<Option<Fill>> = masks.into_iter().map(Some).collect();
     let mut result: Vec<Fill> = Vec::new();
     let mut groups: Vec<Vec<usize>> = groups.into_values().collect();
     groups.sort_unstable_by_key(|g| g.first().copied().unwrap_or(0));
-    for (stamp, members) in groups.into_iter().enumerate() {
+    for members in groups {
         let Some(first) = members.first().and_then(|&m| infos.get(m)) else { continue };
         let mut merged_bb = first.bb;
-        let mut max_order = first.order;
         for b in members.iter().skip(1).filter_map(|&m| infos.get(m)) {
             merged_bb = [merged_bb[0].min(b.bb[0]), merged_bb[1].min(b.bb[1]), merged_bb[2].max(b.bb[2]), merged_bb[3].max(b.bb[3])];
-            max_order = max_order.max(b.order);
         }
 
         // drop only large merged groups of masks that don't overlap any visible content:
         // a cluster of 10+ tiny masks far from anything useful is an artefact.
         // Singleton or small groups are kept (a single white fill behind a tag is legitimate).
-        if members.len() >= 10 && !overlaps_content(&merged_bb) {
+        if members.len() >= 10 && !overlaps_content(&index, &merged_bb) {
             continue;
         }
 
-        if members.len() > 1 && merge_hides_nothing_more(&members, merged_bb, max_order, stamp) {
-            // emit one merged mask for the group
-            let loop_pts =
-                vec![(merged_bb[0], merged_bb[1]), (merged_bb[2], merged_bb[1]), (merged_bb[2], merged_bb[3]), (merged_bb[0], merged_bb[3])];
+        for cluster in merge_masks(&members, &infos, &mut index, pad) {
+            if let [only] = cluster.members.as_slice() {
+                // a mask merged with none stays as drawn, in its own place in the painting order
+                if let Some(f) = infos.get(*only).and_then(|i| originals.get_mut(i.mask)).and_then(Option::take) {
+                    result.push(f);
+                }
+                continue;
+            }
+            let b = cluster.bb;
             result.push(Fill {
-                loops: vec![loop_pts],
+                loops: vec![vec![(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])]],
                 pen: Pen { rgb: [255, 255, 255], lw: 0, transp: 0 },
-                order: max_order,
+                order: cluster.top,
                 layer: None,
                 even_odd: false,
                 under: false,
             });
-        } else {
-            // the masks stay as drawn, each in its own place in the painting order
-            result.extend(members.iter().filter_map(|&m| infos.get(m)).filter_map(|i| originals.get_mut(i.mask).and_then(Option::take)));
         }
     }
     (result, capped)
 }
 
+/// A white fill turned mask, as [`reduce_masks`] groups them.
+struct MaskInfo {
+    bb: [f64; 4],
+    order: usize,
+    /// Index in the page's masks.
+    mask: usize,
+    /// The mask is one loop that fills its box: what lies in the box is under it.
+    is_box: bool,
+}
+
+/// Masks merged into one box, painted when the last of them is.
+struct MaskCluster {
+    bb: [f64; 4],
+    top: usize,
+    /// Indices in the masks' infos.
+    members: Vec<usize>,
+}
+
+/// Most clusters a mask tries to join (the latest first) before it starts its own.
+const MAX_CLUSTER_TRIES: usize = 4;
+
+/// Most clusters near a mask looked at (the latest) for the ones it tries to join.
+const MAX_NEAR_CLUSTERS: usize = 256;
+
+/// Merges one group of nearby masks into as few boxes as hide nothing the page shows.
+/// The masks are taken in painting order; each joins the latest cluster near it whose box,
+/// grown by the mask and painted when the mask is, still hides only what the masks hid
+/// ([`PaintIndex::hides_nothing_more`]), else starts a cluster of its own.
+fn merge_masks(members: &[usize], infos: &[MaskInfo], index: &mut PaintIndex, pad: f64) -> Vec<MaskCluster> {
+    let mut order: Vec<usize> = members.iter().copied().filter(|&m| infos.get(m).is_some()).collect();
+    order.sort_by_key(|&m| infos.get(m).map_or(0, |i| i.order));
+    let mut clusters: Vec<MaskCluster> = Vec::new();
+    // the clusters by the grid cells their boxes cover; the ones over too many cells apart
+    let mut by_cell: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut wide: Vec<usize> = Vec::new();
+    let register = |by_cell: &mut HashMap<(i64, i64), Vec<usize>>, wide: &mut Vec<usize>, span: [i64; 4], old: Option<[i64; 4]>, ci: usize| {
+        if span_cells(span) > MAX_MASK_CELLS * MAX_MASK_CELLS {
+            if !wide.contains(&ci) {
+                wide.push(ci);
+            }
+            return;
+        }
+        for gx in span[0]..=span[2] {
+            for gy in span[1]..=span[3] {
+                if old.is_some_and(|o| gx >= o[0] && gx <= o[2] && gy >= o[1] && gy <= o[3]) {
+                    continue;
+                }
+                by_cell.entry((gx, gy)).or_default().push(ci);
+            }
+        }
+    };
+    let near = |a: &[f64; 4], b: &[f64; 4]| a[0] <= b[2] + pad && a[2] >= b[0] - pad && a[1] <= b[3] + pad && a[3] >= b[1] - pad;
+    for m in order {
+        let Some(info) = infos.get(m) else { continue };
+        // the clusters near the mask, the latest first
+        let reach = index.span([info.bb[0] - pad, info.bb[1] - pad, info.bb[2] + pad, info.bb[3] + pad]);
+        let mut near_ones: Vec<usize> = wide.clone();
+        if span_cells(reach) <= MAX_MASK_CELLS * 4 {
+            for gx in reach[0]..=reach[2] {
+                for gy in reach[1]..=reach[3] {
+                    near_ones.extend(by_cell.get(&(gx, gy)).map(|v| v.as_slice()).unwrap_or_default());
+                }
+            }
+        } else {
+            near_ones.extend(0..clusters.len());
+        }
+        if near_ones.len() > MAX_NEAR_CLUSTERS {
+            near_ones.select_nth_unstable_by(MAX_NEAR_CLUSTERS - 1, |a, b| b.cmp(a));
+            near_ones.truncate(MAX_NEAR_CLUSTERS);
+        }
+        near_ones.sort_unstable_by(|a, b| b.cmp(a));
+        near_ones.dedup();
+        let tried: Vec<usize> =
+            near_ones.into_iter().filter(|&ci| clusters.get(ci).is_some_and(|c| near(&c.bb, &info.bb))).take(MAX_CLUSTER_TRIES).collect();
+        let mut joined = false;
+        for ci in tried {
+            let Some(c) = clusters.get_mut(ci) else { continue };
+            let grown = [c.bb[0].min(info.bb[0]), c.bb[1].min(info.bb[1]), c.bb[2].max(info.bb[2]), c.bb[3].max(info.bb[3])];
+            let from = if c.members.len() > 1 { Some((c.bb, c.top)) } else { None };
+            c.members.push(m);
+            if index.hides_nothing_more(infos, &c.members, grown, info.order, from) {
+                let old = index.span(c.bb);
+                c.bb = grown;
+                c.top = c.top.max(info.order);
+                let new = index.span(grown);
+                register(&mut by_cell, &mut wide, new, Some(old), ci);
+                joined = true;
+                break;
+            }
+            c.members.pop();
+        }
+        if !joined {
+            let ci = clusters.len();
+            clusters.push(MaskCluster { bb: info.bb, top: info.order, members: vec![m] });
+            register(&mut by_cell, &mut wide, index.span(info.bb), None, ci);
+        }
+    }
+    clusters
+}
+
+/// How many grid cells a cell span `[x0, y0, x1, y1]` covers.
+fn span_cells(s: [i64; 4]) -> i64 {
+    s[2].saturating_sub(s[0]).saturating_add(1).saturating_mul(s[3].saturating_sub(s[1]).saturating_add(1))
+}
+
+/// One thing the page paints that a mask may hide: its box (a text's advance grown by its
+/// height on every side), painting order, and the stroke it is (tested by its segments).
+struct PaintedPiece {
+    bb: [f64; 4],
+    order: usize,
+    stroke: Option<usize>,
+}
+
+/// What the page paints, by grid cell and by painting order, for checking that a merged mask
+/// hides nothing more than the page's own masks do.
+struct PaintIndex<'a> {
+    pieces: Vec<PaintedPiece>,
+    strokes: &'a [Stroke],
+    grid: HashMap<(i64, i64), Vec<usize>>,
+    /// Pieces over too many cells to list by cell: checked by every query.
+    wide: Vec<usize>,
+    /// Pieces by painting order.
+    by_order: Vec<usize>,
+    cell: f64,
+    /// The page's cell span, `[x0, y0, x1, y1]`: spans are clamped to it.
+    page: [i64; 4],
+    mark: Vec<usize>,
+    stamp: usize,
+    checks_left: usize,
+    candidates: Vec<usize>,
+}
+
 /// Most painted pieces compared with masks when checking that merged masks hide nothing more
-/// than the page does. Past it the groups not yet checked stay as drawn.
-const MAX_MERGE_CHECKS: usize = 50_000_000;
+/// than the page does. Past it the masks not yet merged stay as drawn.
+const MAX_MERGE_CHECKS: usize = 100_000_000;
+
+/// Painted pieces are listed in grid cells this share of the mask grouping cell.
+const PIECE_CELL_SHARE: f64 = 0.25;
+
+impl<'a> PaintIndex<'a> {
+    fn new(strokes: &'a [Stroke], fills: &[Fill], texts: &[TextOut], images: &[ImageOut], group_cell: f64, page_box: [f64; 4]) -> Self {
+        let mut pieces: Vec<PaintedPiece> = Vec::with_capacity(strokes.len() + fills.len() + texts.len() + images.len());
+        for (si, s) in strokes.iter().enumerate() {
+            if let Some(bb) = bbox(std::slice::from_ref(&s.pts)) {
+                pieces.push(PaintedPiece { bb, order: s.order, stroke: Some(si) });
+            }
+        }
+        // a fill painted under the page (a highlight) counts as painted first
+        for f in fills {
+            if let Some(bb) = bbox(&f.loops) {
+                pieces.push(PaintedPiece { bb, order: if f.under { 0 } else { f.order }, stroke: None });
+            }
+        }
+        for t in texts {
+            let h = t.height.abs().max(1.0);
+            let bb = [t.at.0.min(t.end.0) - h, t.at.1.min(t.end.1) - h, t.at.0.max(t.end.0) + h, t.at.1.max(t.end.1) + h];
+            pieces.push(PaintedPiece { bb, order: t.order, stroke: None });
+        }
+        for im in images {
+            pieces.push(PaintedPiece { bb: image_box(&im.ctm), order: im.order, stroke: None });
+        }
+        pieces.retain(|p| p.bb.iter().all(|v| v.is_finite()));
+        let cell = (group_cell * PIECE_CELL_SHARE).max(1.0);
+        let mut index = PaintIndex {
+            pieces: Vec::new(),
+            strokes,
+            grid: HashMap::new(),
+            wide: Vec::new(),
+            by_order: Vec::new(),
+            cell,
+            page: [0; 4],
+            mark: vec![usize::MAX; pieces.len()],
+            stamp: 0,
+            checks_left: MAX_MERGE_CHECKS,
+            candidates: Vec::new(),
+        };
+        index.page = [index.cell_of(page_box[0]), index.cell_of(page_box[1]), index.cell_of(page_box[2]), index.cell_of(page_box[3])];
+        for (pi, p) in pieces.iter().enumerate() {
+            let s = index.span(p.bb);
+            if span_cells(s) > MAX_MASK_CELLS * 4 {
+                index.wide.push(pi);
+                continue;
+            }
+            for gx in s[0]..=s[2] {
+                for gy in s[1]..=s[3] {
+                    index.grid.entry((gx, gy)).or_default().push(pi);
+                }
+            }
+        }
+        let mut by_order: Vec<usize> = (0..pieces.len()).collect();
+        by_order.sort_by_key(|&i| pieces.get(i).map_or(0, |p| p.order));
+        index.by_order = by_order;
+        index.pieces = pieces;
+        index
+    }
+
+    fn cell_of(&self, v: f64) -> i64 {
+        (v / self.cell).floor() as i64
+    }
+
+    /// The cells the box `b` covers, clamped to the page's.
+    fn span(&self, b: [f64; 4]) -> [i64; 4] {
+        let cx = |v: f64| self.cell_of(v).max(self.page[0]).min(self.page[2]);
+        let cy = |v: f64| self.cell_of(v).max(self.page[1]).min(self.page[3]);
+        [cx(b[0]), cy(b[1]), cx(b[2]), cy(b[3])]
+    }
+
+    /// The piece shows inside the box `b` (a stroke: one of its segments reaches into it).
+    fn shows_in(&self, p: &PaintedPiece, b: [f64; 4]) -> bool {
+        if !(p.bb[0] < b[2] && p.bb[2] > b[0] && p.bb[1] < b[3] && p.bb[3] > b[1]) {
+            return false;
+        }
+        let Some(s) = p.stroke.and_then(|si| self.strokes.get(si)) else { return true };
+        let pts = &s.pts;
+        if pts.len() < 2 {
+            return true;
+        }
+        let closing = if s.closed { pts.first().zip(pts.last()).map(|(a, z)| (*z, *a)) } else { None };
+        pts.windows(2).filter_map(|w| Some((*w.first()?, *w.get(1)?))).chain(closing).any(|(a, z)| segment_meets_box(a, z, b))
+    }
+
+    /// A box `bb` painted at `top` in place of the masks `members` hides nothing the page shows:
+    /// every piece painted before `top` that shows inside it lies wholly under one of the masks
+    /// painted after the piece. `from`: the box and order the members but the last were already
+    /// checked at, so only what the growth adds is checked (the new area, and pieces painted
+    /// between the two orders).
+    fn hides_nothing_more(&mut self, infos: &[MaskInfo], members: &[usize], bb: [f64; 4], top: usize, from: Option<([f64; 4], usize)>) -> bool {
+        self.stamp = self.stamp.wrapping_add(1);
+        let mut cands = std::mem::take(&mut self.candidates);
+        cands.clear();
+        let mut areas: Vec<[f64; 4]> = Vec::with_capacity(4);
+        match from {
+            None => areas.push(bb),
+            Some((old, _)) => {
+                if bb[0] < old[0] {
+                    areas.push([bb[0], bb[1], old[0], bb[3]]);
+                }
+                if bb[2] > old[2] {
+                    areas.push([old[2], bb[1], bb[2], bb[3]]);
+                }
+                if bb[1] < old[1] {
+                    areas.push([old[0], bb[1], old[2], old[1]]);
+                }
+                if bb[3] > old[3] {
+                    areas.push([old[0], old[3], old[2], bb[3]]);
+                }
+            }
+        }
+        for a in &areas {
+            let s = self.span(*a);
+            if span_cells(s) > MAX_MASK_CELLS * MAX_MASK_CELLS {
+                // a box over most of a page: every piece is a candidate
+                cands.clear();
+                cands.extend(0..self.pieces.len());
+                break;
+            }
+            for gx in s[0]..=s[2] {
+                for gy in s[1]..=s[3] {
+                    cands.extend(self.grid.get(&(gx, gy)).map(|v| v.as_slice()).unwrap_or_default());
+                }
+            }
+        }
+        cands.extend(self.wide.iter().copied());
+        if let Some((_, old_top)) = from {
+            let lo = self.by_order.partition_point(|&i| self.pieces.get(i).is_some_and(|p| p.order <= old_top));
+            let hi = self.by_order.partition_point(|&i| self.pieces.get(i).is_some_and(|p| p.order < top));
+            cands.extend(self.by_order.get(lo..hi).unwrap_or_default());
+        }
+        let mut ok = true;
+        for &pi in &cands {
+            if self.checks_left == 0 {
+                ok = false;
+                break;
+            }
+            self.checks_left -= 1;
+            let Some(mark) = self.mark.get_mut(pi) else { continue };
+            if *mark == self.stamp {
+                continue;
+            }
+            *mark = self.stamp;
+            let Some(p) = self.pieces.get(pi) else { continue };
+            if p.order >= top {
+                continue;
+            }
+            if p.stroke.is_some() {
+                let n = p.stroke.and_then(|si| self.strokes.get(si)).map_or(0, |s| s.pts.len());
+                self.checks_left = self.checks_left.saturating_sub(n);
+            }
+            if !self.shows_in(p, bb) {
+                continue;
+            }
+            // already checked under the smaller box
+            if let Some((old, old_top)) = from
+                && p.order < old_top
+                && self.shows_in(p, old)
+            {
+                continue;
+            }
+            self.checks_left = self.checks_left.saturating_sub(members.len());
+            let eps = 0.01;
+            let covered = members.iter().filter_map(|&m| infos.get(m)).any(|m| {
+                m.is_box
+                    && m.order > p.order
+                    && m.bb[0] <= p.bb[0] + eps
+                    && m.bb[1] <= p.bb[1] + eps
+                    && m.bb[2] >= p.bb[2] - eps
+                    && m.bb[3] >= p.bb[3] - eps
+            });
+            if !covered {
+                ok = false;
+                break;
+            }
+        }
+        self.candidates = cands;
+        ok
+    }
+}
+
+/// The segment `a`-`z` reaches into the open box `b` (Liang-Barsky clipping).
+fn segment_meets_box(a: (f64, f64), z: (f64, f64), b: [f64; 4]) -> bool {
+    let (dx, dy) = (z.0 - a.0, z.1 - a.1);
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, q) in [(-dx, a.0 - b[0]), (dx, b[2] - a.0), (-dy, a.1 - b[1]), (dy, b[3] - a.1)] {
+        if p == 0.0 {
+            if q <= 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                t0 = t0.max(r);
+            } else {
+                t1 = t1.min(r);
+            }
+            if t0 >= t1 {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 /// The outline is one loop covering its box `bb` (a rectangle, up to rounding).
 fn fills_its_box(loops: &[Vec<(f64, f64)>], bb: [f64; 4]) -> bool {
@@ -9442,6 +9695,42 @@ mod tests {
         let over = [line(vec![(101.0, 102.0), (105.0, 102.0)], 3)];
         let (out, _) = reduce_masks(masks, &over, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
         assert_eq!(out.len(), 2);
+        // a sheet border painted first: its box takes in the masks, its lines run nowhere near them
+        let masks = vec![white_box([100.0, 100.0, 110.0, 106.0], 2), white_box([116.0, 100.0, 126.0, 106.0], 3)];
+        let border = [Stroke {
+            pts: vec![(10.0, 10.0), (780.0, 10.0), (780.0, 600.0), (10.0, 600.0)],
+            closed: true,
+            pen,
+            layer: None,
+            curve_loop: false,
+            curved_loop: false,
+            order: 1,
+        }];
+        let (out, _) = reduce_masks(masks, &border, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
+        assert_eq!(mask_boxes(&out), vec![[100.0, 100.0, 126.0, 106.0]]);
+        // a group that can't be one box still merges where nothing shows between its masks: a
+        // wall between the second and third of three masks in a row keeps the third apart
+        let masks =
+            vec![white_box([100.0, 100.0, 110.0, 106.0], 2), white_box([111.0, 100.0, 121.0, 106.0], 3), white_box([126.0, 100.0, 136.0, 106.0], 4)];
+        let wall = [line(vec![(123.5, 90.0), (123.5, 120.0)], 1)];
+        let (out, _) = reduce_masks(masks, &wall, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
+        assert_eq!(mask_boxes(&out), vec![[100.0, 100.0, 121.0, 106.0], [126.0, 100.0, 136.0, 106.0]]);
+        // a picture painted as white pixel runs on bare paper (nothing painted under it) is a few
+        // boxes, not one mask per run
+        let masks: Vec<Fill> = (0..40)
+            .flat_map(|row| {
+                let y = 300.0 + f64::from(row);
+                (0..10).map(move |k| (y, f64::from(k)))
+            })
+            .enumerate()
+            .map(|(i, (y, k))| white_box([400.0 + k * 3.0 + (y % 2.0), y, 401.5 + k * 3.0 + (y % 2.0), y + 1.0], 10 + i))
+            .collect();
+        let (out, _) = reduce_masks(masks, &border, &[], &[], &[], sheet, page, MAX_MASK_PAIRS);
+        assert_eq!(out.len(), 1, "{:?}", mask_boxes(&out));
+        assert!(segment_meets_box((0.0, 5.0), (20.0, 5.0), [5.0, 0.0, 10.0, 10.0]));
+        assert!(!segment_meets_box((0.0, 0.0), (20.0, 0.0), [5.0, 0.0, 10.0, 10.0]), "along an edge is outside");
+        assert!(!segment_meets_box((0.0, 20.0), (20.0, 12.0), [5.0, 0.0, 10.0, 10.0]));
+        assert!(segment_meets_box((7.0, 7.0), (7.0, 7.0), [5.0, 0.0, 10.0, 10.0]));
         // a round mask is not a box: what lies in its box's corners isn't under it
         let disc: Vec<(f64, f64)> =
             (0..32).map(|i| f64::from(i) * std::f64::consts::TAU / 32.0).map(|a| (105.0 + 5.0 * a.cos(), 105.0 + 5.0 * a.sin())).collect();
