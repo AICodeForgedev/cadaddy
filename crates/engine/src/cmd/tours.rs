@@ -331,7 +331,7 @@ fn run_export(s: &mut Session, p: &Value) -> Result<Value> {
         // A longer export's frames left in the folder would run on in the video.
         for i in frames..cadaddy_walk3d::MAX_FRAMES {
             let file = dir.join(cadaddy_walk3d::video::frame_name(i));
-            if std::fs::remove_file(&file).is_err() {
+            if crate::writefile::remove(&file).is_err() {
                 break;
             }
         }
