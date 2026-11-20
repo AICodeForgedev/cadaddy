@@ -264,6 +264,19 @@ impl Solid3d {
         out.is_valid().then_some(out)
     }
 
+    /// The face `tag` is part of, as one tag: a cylinder's or cone's wall and a sphere's surface
+    /// are found in quarters that [`Solid3d::offset_face`] moves together, so they share one; a
+    /// box's sides are each their own.
+    pub fn whole_face(&self, tag: u64) -> u64 {
+        let face = tag_face(tag);
+        let curved = self.leaf_of(tag).and_then(|(path, _)| self.node(&path)).is_some_and(|leaf| match leaf.shape {
+            SolidShape::Sphere { .. } => true,
+            SolidShape::Frustum { .. } => face >= 2,
+            _ => false,
+        });
+        if curved { super::csg::tag(tag_leaf(tag), 2) } else { tag }
+    }
+
     /// The straight edge between two flat faces nearest `p` (seen from above when `from_above`).
     pub fn edge_near(&self, p: Vec3, from_above: bool, tol: f64) -> Option<Edge> {
         let polys = self.polys(tol);
@@ -334,7 +347,8 @@ impl Solid3d {
         }
         let out = |w: Vec3, n: Vec3| e.a + w * s + n * s;
         let profile = [e.a + e.w1 * s, e.a + e.w2 * s, out(e.w2, e.n2), corner(s), out(e.w1, e.n1)];
-        Ok(combine(self.clone(), prism_along(e, &profile, s), BoolOp::Subtract))
+        let ends = self.cutter_ends(e, s, corner(s));
+        Ok(combine(self.clone(), prism_along(e, &profile, ends), BoolOp::Subtract))
     }
 
     /// The solid with an edge rounded to radius `r`.
@@ -349,11 +363,12 @@ impl Solid3d {
         let c = e.a + (e.w1 + e.w2).normalized() * (r / (phi / 2.0).sin());
         let (t1, t2) = (e.a + e.w1 * s, e.a + e.w2 * s);
         let profile = [t1, c, t2, t2 + e.n2 * s, corner(s), t1 + e.n1 * s];
-        let block = prism_along(e, &profile, s);
+        let ends = self.cutter_ends(e, s, corner(s));
+        let block = prism_along(e, &profile, ends);
         let u = (e.b - e.a).normalized();
-        let len = (e.b - e.a).len() + 4.0 * s;
+        let len = (e.b - e.a).len() + ends[0] + ends[1];
         let (x, y) = frame_for(u);
-        let round = Solid3d { shape: SolidShape::Frustum { base_radius: r, top_radius: r, height: len }, xf: placement(c - u * (2.0 * s), x, y, u) };
+        let round = Solid3d { shape: SolidShape::Frustum { base_radius: r, top_radius: r, height: len }, xf: placement(c - u * ends[0], x, y, u) };
         Ok(combine(self.clone(), combine(block, round, BoolOp::Subtract), BoolOp::Subtract))
     }
 
@@ -424,6 +439,22 @@ fn inner_local(outer: &Mat4, inner_world: &Mat4) -> Mat4 {
     placement(apply3(&inv, o - t), col(0), col(1), col(2))
 }
 
+impl Solid3d {
+    /// How far a cutter of size `s` on edge `e` may reach past the edge's start and end: `2·s`
+    /// where nothing of the solid is there, so its end caps are clear of the faces; nothing where
+    /// the edge ends against more of the solid (a post's edge on a slab), so the cutter never
+    /// takes material beyond the edge. `outside` is the cutter's corner outside the solid.
+    fn cutter_ends(&self, e: &Edge, s: f64, outside: Vec3) -> [f64; 2] {
+        let polys = self.polys(self.mesh_tol());
+        let u = (e.b - e.a).normalized();
+        // Across the cutter's section: on the edge, inside the corner, outside it.
+        let across = [Vec3::ZERO, (e.w1 + e.w2) * (s / 3.0), (outside - e.a) * 0.5, e.w1 * (0.5 * s), e.w2 * (0.5 * s)];
+        let clear = |end: Vec3, out: Vec3| [0.02, 0.5, 1.0, 2.0].iter().all(|k| across.iter().all(|w| !inside(&polys, end + out * (k * s) + *w)));
+        let reach = |end, out| if clear(end, out) { 2.0 * s } else { 0.0 };
+        [reach(e.a, u * -1.0), reach(e.b, u)]
+    }
+}
+
 /// For a convex edge, the point outside the corner `s` away (along both normals); an error for
 /// a concave one.
 fn convex_corner(e: &Edge) -> Result<impl Fn(f64) -> Vec3 + '_, &'static str> {
@@ -434,14 +465,32 @@ fn convex_corner(e: &Edge) -> Result<impl Fn(f64) -> Vec3 + '_, &'static str> {
     Ok(move |s: f64| e.a + (e.n1 + e.n2) * s)
 }
 
-/// A prism along the edge (and `margin` past each end) whose section is `profile` (points in
-/// the plane square to the edge through its start).
-fn prism_along(e: &Edge, profile: &[Vec3], margin: f64) -> Solid3d {
+/// A prism along the edge (and `ends` past its start and end) whose section is `profile`
+/// (points in the plane square to the edge through its start).
+fn prism_along(e: &Edge, profile: &[Vec3], ends: [f64; 2]) -> Solid3d {
     let u = (e.b - e.a).normalized();
     let (x, y) = (e.w1, u.cross(e.w1));
     let loops = vec![profile.iter().map(|p| PolyVertex::new(Vec2::new((*p - e.a).dot(x), (*p - e.a).dot(y)))).collect()];
-    let len = (e.b - e.a).len() + 4.0 * margin;
-    Solid3d { shape: SolidShape::Extrusion { loops, height: len, taper: 0.0 }, xf: placement(e.a - u * (2.0 * margin), x, y, u) }
+    let len = (e.b - e.a).len() + ends[0] + ends[1];
+    Solid3d { shape: SolidShape::Extrusion { loops, height: len, taper: 0.0 }, xf: placement(e.a - u * ends[0], x, y, u) }
+}
+
+/// Whether `q` is inside the closed mesh `polys`: its winding number (the solid angle the faces
+/// cover seen from `q`, after Van Oosterom and Strackee, "The Solid Angle of a Plane Triangle",
+/// IEEE Trans. Biomed. Eng. 1983) is about 1 inside and 0 outside.
+fn inside(polys: &[Poly], q: Vec3) -> bool {
+    let mut omega = 0.0;
+    for p in polys {
+        let a = p.pts[0] - q;
+        for i in 1..p.pts.len().saturating_sub(1) {
+            let (b, c) = (p.pts[i] - q, p.pts[i + 1] - q);
+            let (la, lb, lc) = (a.len(), b.len(), c.len());
+            let num = a.dot(b.cross(c));
+            let den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
+            omega += 2.0 * num.atan2(den);
+        }
+    }
+    omega > 2.0 * std::f64::consts::PI
 }
 
 #[cfg(test)]
@@ -533,6 +582,60 @@ mod tests {
         let sh = b.shell(1.0, &[top]).unwrap();
         assert!(near(sh.props(tol).volume, 1000.0 - 8.0 * 8.0 * 9.0, 1e-9), "{}", sh.props(tol).volume);
         assert!(b.shell(6.0, &[]).is_err());
+    }
+
+    /// A 10 × 10 × 2 slab with a 2 × 2 × 8 post standing on it at (4, 4).
+    fn post_on_slab() -> Solid3d {
+        let mut post = bx(2.0, 2.0, 8.0);
+        post.transform(&placement(Vec3::new(4.0, 4.0, 2.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)));
+        combine(bx(10.0, 10.0, 2.0), post, BoolOp::Union)
+    }
+
+    #[test]
+    fn fillets_and_chamfers_stop_at_the_edge_ends() {
+        let tol = 0.001;
+        let s = post_on_slab();
+        assert!(near(s.props(tol).volume, 232.0, 1e-12));
+        // The post's vertical edge at (4, 4) runs from the slab's top (z 2) to the post's (z 10).
+        let e = s.edge_near(Vec3::new(3.9, 3.9, 6.0), false, tol).unwrap();
+        assert!((e.a.z.min(e.b.z) - 2.0).abs() < 1e-9 && (e.a.z.max(e.b.z) - 10.0).abs() < 1e-9, "{e:?}");
+        // Under the slab's top only the slab: nothing cut out of it.
+        let slab = |x: &Solid3d| {
+            combine(x.clone(), half_space(Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, 1.0), 100.0), BoolOp::Intersect).props(tol).volume
+        };
+        let fi = s.fillet_edge(&e, 0.5).unwrap();
+        // Fine enough that the round's chords cost under 1e-4.
+        let v = fi.props(1e-5).volume;
+        assert!((v - (232.0 - (1.0 - PI / 4.0) * 0.25 * 8.0)).abs() < 1e-3, "{v}");
+        assert!((slab(&fi) - 200.0).abs() < 1e-9, "{}", slab(&fi));
+        let ch = s.chamfer_edge(&e, 0.5).unwrap();
+        let v = ch.props(tol).volume;
+        assert!((v - (232.0 - 0.125 * 8.0)).abs() < 1e-9, "{v}");
+        assert!((slab(&ch) - 200.0).abs() < 1e-9, "{}", slab(&ch));
+        // The free top end still gets a cutter reaching past it: the post's top is cut clean.
+        let top = |x: &Solid3d| {
+            combine(x.clone(), half_space(Vec3::new(0.0, 0.0, 9.0), Vec3::new(0.0, 0.0, -1.0), 100.0), BoolOp::Intersect).props(tol).volume
+        };
+        assert!((top(&ch) - (4.0 - 0.125)).abs() < 1e-9, "{}", top(&ch));
+    }
+
+    #[test]
+    fn a_cylinder_wall_is_one_face_and_box_sides_are_each_their_own() {
+        let tol = 0.01;
+        let mut hole = Solid3d::new(SolidShape::Frustum { base_radius: 1.0, top_radius: 1.0, height: 12.0 });
+        hole.transform(&placement(Vec3::new(3.0, 3.0, -1.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)));
+        let s = combine(bx(10.0, 10.0, 10.0), hole, BoolOp::Subtract);
+        // The wall picked in two of its quarters.
+        let d = 0.5f64.sqrt() * 0.9;
+        let (q1, _) = s.face_at(Vec3::new(3.0 + d, 3.0 + d, 5.0), false, tol).unwrap();
+        let (q2, _) = s.face_at(Vec3::new(3.0 - d, 3.0 + d, 5.0), false, tol).unwrap();
+        assert_ne!(q1, q2);
+        assert_eq!(s.whole_face(q1), s.whole_face(q2));
+        // A box's +X and +Y sides stay apart.
+        let b = bx(10.0, 10.0, 10.0);
+        let (x, _) = b.face_at(Vec3::new(10.5, 5.0, 5.0), false, tol).unwrap();
+        let (y, _) = b.face_at(Vec3::new(5.0, 10.5, 5.0), false, tol).unwrap();
+        assert_ne!(b.whole_face(x), b.whole_face(y));
     }
 
     #[test]
