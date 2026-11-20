@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use crate::{IoError, Result};
 
-/// Most triangles one file brings in, and nodes a glTF scene walks.
-const MAX_TRIS: usize = 5_000_000;
+/// Most triangles one file brings in (all its meshes together), and nodes a glTF scene walks.
+pub const MAX_TRIS: usize = 5_000_000;
 const MAX_NODES: usize = 100_000;
 const MAX_DEPTH: usize = 64;
 
@@ -905,9 +905,10 @@ pub fn read_gltf(bytes: &[u8], name: &str) -> Result<Drawing> {
         doc["scenes"][usize_of(&doc["scene"]).unwrap_or(0)]["nodes"].as_array().map(|a| a.iter().filter_map(usize_of).collect()).unwrap_or_default();
     let mut stack: Vec<(usize, [f64; 16], usize)> = roots.into_iter().map(|n| (n, IDENTITY, 0)).collect();
     let mut visited = 0usize;
+    // The triangle budget is the whole file's: nodes may share one mesh any number of times.
     while let Some((ni, parent, depth)) = stack.pop() {
         visited += 1;
-        if visited > MAX_NODES || depth > MAX_DEPTH {
+        if visited > MAX_NODES || depth > MAX_DEPTH || total >= MAX_TRIS {
             break;
         }
         let node = &doc["nodes"][ni];
@@ -934,8 +935,11 @@ pub fn read_gltf(bytes: &[u8], name: &str) -> Result<Drawing> {
                 Some(i) => i.into_iter().map(|x| x as usize).collect(),
                 None => (0..pts.len()).collect(),
             };
-            let tris: Vec<[Vec3; 3]> =
-                idx.chunks(3).filter_map(|c| Some([*pts.get(*c.first()?)?, *pts.get(*c.get(1)?)?, *pts.get(*c.get(2)?)?])).collect();
+            let tris: Vec<[Vec3; 3]> = idx
+                .chunks(3)
+                .filter_map(|c| Some([*pts.get(*c.first()?)?, *pts.get(*c.get(1)?)?, *pts.get(*c.get(2)?)?]))
+                .take(MAX_TRIS.saturating_sub(total))
+                .collect();
             total += tris.len();
             meshes.push((tris, usize_of(&prim["material"]).and_then(|k| mats.get(k)).cloned()));
             if total >= MAX_TRIS {
