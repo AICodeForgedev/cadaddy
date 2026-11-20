@@ -2897,6 +2897,11 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
             store.set("type", Prop::new(field(t, "device_type").unwrap_or_else(|| kind.to_string()), printed()));
             store.set("type_mark", Prop::new(mark.clone(), printed()));
         }
+        // The mark printed by its symbol, as its tag (Q6684): none when it was found by its
+        // drawing alone.
+        if let Some(tag) = field(t, "tag").filter(|v| !v.trim().is_empty()) {
+            store.set("tag", Prop::new(tag, printed()));
+        }
         if let Some(v) = &site {
             store.set(super::sitework::MARK, Prop::new(v.clone(), printed()));
         }
@@ -4411,8 +4416,8 @@ fn window_props(
             put(store, "assembly", Prop::new("storefront", src), tally);
         }
     }
-    // Its width along the wall (the opening it fills).
-    let width = b.width().max(b.height()) / upf * 12.0;
+    // Its width along the wall (the opening it fills): its frame's long side at any angle.
+    let width = super::wallgen::opening_plan_width(e).map_or(b.width().max(b.height()), |(w, ..)| w) / upf * 12.0;
     if width.is_finite() && width > 0.0 {
         let src = match row.and_then(|r| r.width_in) {
             Some(w) if (w - width).abs() <= 1.0 => {
@@ -5111,7 +5116,8 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                         }
                     }
                 }
-                let width = b.width().max(b.height()) / upf * 12.0;
+                // Its width between its jambs (its box also holds its leaf standing open).
+                let width = super::wallgen::opening_plan_width(e).map_or(b.width().max(b.height()), |(w, ..)| w) / upf * 12.0;
                 if width.is_finite() && width > 0.0 {
                     put(&mut store, "width", Prop::new(round2(width), Source::computed()).with_unit("in"), tally);
                 }

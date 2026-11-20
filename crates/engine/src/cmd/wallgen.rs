@@ -19,10 +19,12 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{Result, Session};
 
+mod above;
 mod doortags;
 mod freestanding;
 mod heads;
 mod outline;
+pub(crate) mod winframe;
 
 pub(crate) use heads::RoomCeiling;
 pub(crate) use outline::Floors;
@@ -192,6 +194,15 @@ const MARK_TAG: &str = "mark:";
 const FOUND_TAG: &str = "found:";
 const SILL_TAG: &str = "sill:";
 const HEAD_TAG: &str = "head:";
+/// A window's frame (Q6828): its depth (inches), the plane it is set at, what it is by the
+/// documents (`derived` from a detail or an approved product, `inferred` from trade practice)
+/// and why.
+const FRAME_DEPTH_TAG: &str = "frame_depth:";
+const FRAME_PLANE_TAG: &str = "frame_plane:";
+const FRAME_STATUS_TAG: &str = "frame_status:";
+const FRAME_BASIS_TAG: &str = "frame_basis:";
+/// Why a window's frame is its approved product's depth over its detail's.
+const FRAME_RULE: &str = "a window is built as the approved product that is installed; the detail's frame depth is kept as the design value";
 /// A door built at its schedule tag (Q6609, [`doortags`]): how it opens (`rolling`, `sliding`,
 /// `folding`, `pair`, `swing`), and that it closes onto a counter (`counter:yes`). Its `mark:`,
 /// `found:`, `sill:` and `head:` are as a window's.
@@ -201,6 +212,51 @@ pub(crate) const DOOR_AT_TAG_RULE: &str = doortags::RULE_ID;
 /// A door placed again by its mark this close to its old tag (feet) is moved, not a second door.
 pub(crate) const DOOR_TAG_MOVE_FT: f64 = 6.0;
 const COUNTER_TAG: &str = "counter:";
+
+/// Most of a built opening's mesh points looked at for its plan width.
+const MAX_OPENING_POINTS: usize = 100_000;
+
+/// A built door's or window's plan width along its wall, its depth across it and the direction
+/// along it (Q6827): a door's jambs ([`door_opening`]; its mesh also holds its leaf standing
+/// open), else the long and short sides of the smallest rectangle round its mesh's plan points
+/// (its frame, in a wall at any angle; a box's x or y extent is the wall's thickness on a wall
+/// along the other way, and neither on a slanted one). Its size text and its `width` property
+/// are both this.
+pub(crate) fn opening_plan_width(e: &Entity) -> Option<(f64, f64, Vec2)> {
+    if let Some([a, b]) = door_opening(e).filter(|[a, b]| a.dist(*b) > 1e-6 && a.dist(*b).is_finite()) {
+        let EntityKind::Mesh(m) = &e.kind else { return Some((a.dist(b), 0.0, (b - a) * (1.0 / a.dist(b)))) };
+        let along = (b - a) * (1.0 / a.dist(b));
+        let n = along.perp();
+        let (lo, hi) = m
+            .vertices
+            .iter()
+            .take(MAX_OPENING_POINTS)
+            .map(|v| Vec2::new(v.x, v.y).dot(n))
+            .filter(|x| x.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        return Some((a.dist(b), if hi >= lo { hi - lo } else { 0.0 }, along));
+    }
+    let EntityKind::Mesh(m) = &e.kind else { return None };
+    let pts: Vec<Vec2> = m.vertices.iter().take(MAX_OPENING_POINTS).map(|v| Vec2::new(v.x, v.y)).filter(|p| p.is_finite()).collect();
+    let h = super::mep::hull(&pts);
+    let mut best: Option<(f64, f64, f64, Vec2)> = None;
+    for (a, b) in h.iter().zip(h.iter().cycle().skip(1)) {
+        let len = a.dist(*b);
+        if !(len > 1e-9 && len.is_finite()) {
+            continue;
+        }
+        let u = (*b - *a) * (1.0 / len);
+        let n = u.perp();
+        let span = |d: Vec2| h.iter().map(|p| p.dot(d)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        let ((u0, u1), (n0, n1)) = (span(u), span(n));
+        let (w, dp) = (u1 - u0, n1 - n0);
+        let area = w * dp;
+        if area.is_finite() && best.is_none_or(|(ba, ..)| area < ba - 1e-9) {
+            best = Some(if w >= dp { (area, w, dp, u) } else { (area, dp, w, n) });
+        }
+    }
+    best.map(|(_, w, dp, u)| (w, dp, u))
+}
 
 /// A built door's opening: its frame's two jambs on its level's plan. A door shut closes it, so
 /// a room traced on the built walls runs across it.
@@ -2022,6 +2078,12 @@ enum WindowBasis {
     Tag,
     /// Glazing lines drawn across the opening (drawn).
     Glazing,
+    /// Glazing lines drawn across an opening with no tag, the width of one of the set's
+    /// scheduled window types: that type (drawn, its type derived, Q6711).
+    GlazingType,
+    /// Glazing lines drawn across an opening with no tag, of no scheduled type's width: its sill
+    /// and head those most of the set's window types share (drawn, its heights derived, Q6711).
+    GlazingTypeHeights,
     /// A window block or a scheduled opening's symbol (drawn).
     Symbol,
     /// The width of a window drawn or tagged elsewhere on the level, in an untagged opening
@@ -2051,6 +2113,8 @@ impl WindowBasis {
         match self {
             Self::Tag => "tag",
             Self::Glazing => "glazing",
+            Self::GlazingType => "glazing_type",
+            Self::GlazingTypeHeights => "glazing_type_heights",
             Self::Symbol => "symbol",
             Self::Typical => "typical",
             Self::TagOnWall => "tag_on_wall",
@@ -2064,6 +2128,15 @@ impl WindowBasis {
     /// Drawn on the plan (else inferred from the plan's other windows or its tag alone).
     pub(crate) fn drawn(self) -> bool {
         matches!(self, Self::Tag | Self::Glazing | Self::Symbol | Self::TagOpening)
+    }
+
+    /// Its provenance: drawn, derived (drawn glazing typed from the schedule) or inferred.
+    fn made(self) -> cadaddy_walk3d::Made {
+        match self {
+            _ if self.drawn() => cadaddy_walk3d::Made::Drawn,
+            Self::GlazingType | Self::GlazingTypeHeights => cadaddy_walk3d::Made::Derived,
+            _ => cadaddy_walk3d::Made::Inferred,
+        }
     }
 
     /// The basis of an inferred window (its provenance).
@@ -2083,6 +2156,12 @@ impl WindowBasis {
             }
             Self::TagOpenEnd => {
                 "a window tag printed at an open end of the plan (a corridor's or a space's two walls ending at the outside, no wall drawn across them): the end wall built across where the first of them ends, the tag's window centred in it at its type's width (the opening's when that is narrower)"
+            }
+            Self::GlazingType => {
+                "glazing drawn across the opening with no window tag: the window type the set schedules at the opening's width (the schedule's or its elevations'), its sill and head that type's"
+            }
+            Self::GlazingTypeHeights => {
+                "glazing drawn across the opening with no window tag, no type scheduled at its width: its sill and head those most of the set's window types share (the schedule's or its elevations'), not the building's default"
             }
             Self::Tag | Self::Glazing | Self::Symbol | Self::TagOpening => "",
         }
@@ -2129,6 +2208,8 @@ struct PlanLevel {
     window_tally: WindowTally,
     /// The doors built at door schedule tags where the plan draws no opening (Q6609).
     door_tags: doortags::DoorTagReport,
+    /// What sets each window's frame: its depth and the plane it stands at (Q6828).
+    frames: Arc<winframe::Frames>,
 }
 
 /// A box on the centreline `a`–`b`, `t` thick, from `z0` up to `z1`, added to `m`.
@@ -2201,6 +2282,7 @@ pub(crate) fn wall_with_window(a: Vec2, b: Vec2, t: f64, top: f64, cut: (f64, f6
         k: 1.0,
         window_tally: WindowTally::default(),
         door_tags: doortags::DoorTagReport::default(),
+        frames: Arc::default(),
     };
     pl.meshes().into_iter().map(|(p, m, ..)| (part_name(p), m)).collect()
 }
@@ -2286,7 +2368,7 @@ impl PlanLevel {
                     .iter()
                     .map(|n| format!("type:{}", n.chars().take(250).collect::<String>()))
                     .chain(w.head.iter().map(|h| format!("{}{}", heads::HEAD_TAG, h.chars().take(240).collect::<String>())))
-                    .chain(w.basis.into_iter().flat_map(|b| super::provenance::tags(cadaddy_walk3d::Made::Inferred, b)).map(|t| t.value))
+                    .chain(w.basis.into_iter().flat_map(|b| super::provenance::tags(made_of(b), b)).map(|t| t.value))
                     .chain(w.edit.iter().flat_map(|x| edited_tags(x)))
                     .collect();
                 let fit = w.fit.as_ref().map(|f| cadaddy_walk3d::RunCorrection {
@@ -2302,16 +2384,24 @@ impl PlanLevel {
         for l in &self.leaves {
             let mut m = empty_mesh();
             let (lo, hi) = self.opening(l.window, l.sill, l.head, l.lift);
+            let mut window_frame = None;
             if l.window {
-                add_box(&mut m, l.a, l.b, (0.5 * self.k).min(l.thickness), lo, hi);
+                // A window's body is its frame at the plane it is installed in, not the wall's
+                // depth (Q6828): the pane in the frame's middle.
+                let (shift, depth, f) = self.window_set(l);
+                add_box(&mut m, l.a + shift, l.b + shift, (0.5 * self.k).min(depth), lo, hi);
+                if let Some((a, b)) = l.frame {
+                    self.add_window_frame(&mut m, a + shift, b + shift, depth, lo, hi);
+                }
+                window_frame = Some(f);
             } else {
                 for (a, b) in std::iter::once((l.a, l.b)).chain(l.pair) {
                     add_box(&mut m, a, b, LEAF_IN * self.k, lo, hi);
                 }
-            }
-            if let Some((a, b)) = l.frame {
-                // A door over a sill is framed round like a window (its sill member too).
-                self.add_frame(&mut m, a, b, l.thickness, lo, hi, l.window || lo > self.z0);
+                if let Some((a, b)) = l.frame {
+                    // A door over a sill is framed round like a window (its sill member too).
+                    self.add_frame(&mut m, a, b, l.thickness, lo, hi, lo > self.z0);
+                }
             }
             // A single door's swing as drawn, for what must keep clear of it.
             let swing = l.along.filter(|_| !l.window && l.pair.is_none()).map(|along| {
@@ -2329,12 +2419,18 @@ impl PlanLevel {
                 extra.extend(l.mark.iter().map(|m| format!("{MARK_TAG}{}", m.chars().take(40).collect::<String>())));
                 if let Some(b) = l.basis {
                     extra.push(format!("{FOUND_TAG}{}", b.as_str()));
-                    let made = if b.drawn() { cadaddy_walk3d::Made::Drawn } else { cadaddy_walk3d::Made::Inferred };
-                    extra.extend(super::provenance::tags(made, b.why()).into_iter().map(|t| t.value));
+                    extra.extend(super::provenance::tags(b.made(), b.why()).into_iter().map(|t| t.value));
                 }
                 // Above the floor it serves (a mezzanine's, for one re-hosted in the storey's wall).
                 extra.push(format!("{SILL_TAG}{}", lo - self.z0 - l.lift));
                 extra.push(format!("{HEAD_TAG}{}", hi - self.z0 - l.lift));
+                // Its frame: how deep, at what plane, what it is by the documents and why.
+                if let Some(f) = &window_frame {
+                    extra.push(format!("{FRAME_DEPTH_TAG}{}", f.depth_in));
+                    extra.push(format!("{FRAME_PLANE_TAG}{}", f.plane.as_str()));
+                    extra.push(format!("{FRAME_STATUS_TAG}{}", f.made.as_str()));
+                    extra.push(format!("{FRAME_BASIS_TAG}{}", f.basis.chars().take(240).collect::<String>()));
+                }
             } else if let Some(t) = &l.at_tag {
                 // A door built at its schedule tag (Q6609): its mark, how it was placed and opens,
                 // whether it closes onto a counter, its provenance, its sill and head.
@@ -2348,7 +2444,17 @@ impl PlanLevel {
                 extra.push(format!("{SILL_TAG}{}", lo - self.z0 - l.lift));
                 extra.push(format!("{HEAD_TAG}{}", hi - self.z0 - l.lift));
             }
-            out.push((if l.window { Part::Glass } else { Part::Door }, m, l.source, extra, None));
+            // An approved product's depth over its detail's: the detail's kept as the design value.
+            let fix = window_frame.as_ref().and_then(|f| {
+                f.design.as_ref().map(|(d, why)| cadaddy_walk3d::RunCorrection {
+                    key: "frame_depth".into(),
+                    design: format!("{d:.3}"),
+                    corrected: format!("{:.3}", f.depth_in),
+                    reason: format!("the approved product's frame is {} deep; {why}", cadaddy_walk3d::inches(f.depth_in)),
+                    rule: FRAME_RULE.into(),
+                })
+            });
+            out.push((if l.window { Part::Glass } else { Part::Door }, m, l.source, extra, fix));
         }
         out
     }
@@ -2395,6 +2501,75 @@ impl PlanLevel {
         if window {
             add_box(m, a + u * w, b - u * w, depth, lo, lo + w);
         }
+    }
+
+    /// Where a window's frame stands across its wall (Q6828): how far its centre is off the
+    /// wall's centreline (toward the outside), its depth (sheet units), and the frame as
+    /// [`winframe::Frames::frame`] gives it, its plane the one built. Its outer face is on the
+    /// plane: the sheathing's face (the wall type's layers outside it in from the outside face;
+    /// none: the outside face), the outside or inside face, or the middle. A wall with walls
+    /// beyond both faces, or neither, has no outside: the frame is centred and its basis says so.
+    fn window_set(&self, l: &Leaf) -> (Vec2, f64, winframe::Frame) {
+        let mut f = self.frames.frame(l.mark.as_deref());
+        let (a, b) = l.frame.unwrap_or((l.a, l.b));
+        let len = a.dist(b);
+        let t = l.thickness.max(0.0);
+        let depth = (f.depth_in * self.k).min(t).max(0.0);
+        if !(len > 1e-9 && t > 1e-9 && depth > 1e-9) {
+            return (Vec2::new(0.0, 0.0), depth.max(0.5 * self.k).min(t.max(1e-9)), f);
+        }
+        let u = (b - a) * (1.0 / len);
+        let (mid, nrm) = ((a + b) * 0.5, u.perp());
+        let out = outside_of(mid, nrm, t, self.k, &self.walls);
+        if out.is_none() && f.plane != winframe::Plane::Centre {
+            f.plane = winframe::Plane::Centre;
+            f.basis = format!("{}; centred: walls stand beyond both its wall's faces, or neither (no outside)", f.basis);
+        }
+        let host = self
+            .walls
+            .iter()
+            .filter(|w| {
+                let wl = w.a.dist(w.b);
+                if wl <= 1e-9 {
+                    return false;
+                }
+                let wu = (w.b - w.a) * (1.0 / wl);
+                let s = wu.dot(mid - w.a);
+                wu.cross(u).abs() < 0.01 && wu.perp().dot(mid - w.a).abs() <= w.thickness / 2.0 + TOUCH_IN * self.k && s >= -len && s <= wl + len
+            })
+            .min_by(|x, y| (x.thickness - t).abs().total_cmp(&(y.thickness - t).abs()));
+        let room = t - depth;
+        let inset = match f.plane {
+            winframe::Plane::ExteriorFace => 0.0,
+            winframe::Plane::InteriorFace => room,
+            winframe::Plane::Centre => room / 2.0,
+            winframe::Plane::Sheathing => {
+                let at = self.frames.sheathing_in(host.and_then(|w| w.wall_type.as_deref())).map(|i| i * self.k);
+                if at.is_none() {
+                    f.basis = format!("{}; its wall type gives no layers: the fin at the wall's outside face", f.basis);
+                }
+                at.unwrap_or(0.0)
+            }
+        }
+        .clamp(0.0, room.max(0.0));
+        // From the centreline to the frame's middle, toward the outside.
+        let off = t / 2.0 - inset - depth / 2.0;
+        (out.unwrap_or(nrm) * off, depth, f)
+    }
+
+    /// A window's frame of the opening `a`–`b` (on the frame's own centre line, `depth` deep)
+    /// from `lo` up to `hi`: two jambs, a head and a sill, no deeper than the frame (Q6828).
+    fn add_window_frame(&self, m: &mut Mesh, a: Vec2, b: Vec2, depth: f64, lo: f64, hi: f64) {
+        let len = a.dist(b);
+        let w = FRAME_IN * self.k;
+        if !(len > 2.0 * w && hi - lo > 2.0 * w && depth.is_finite() && depth > 0.0) {
+            return;
+        }
+        let u = (b - a) * (1.0 / len);
+        add_box(m, a, a + u * w, depth, lo, hi);
+        add_box(m, b - u * w, b, depth, lo, hi);
+        add_box(m, a + u * w, b - u * w, depth, hi - w, hi);
+        add_box(m, a + u * w, b - u * w, depth, lo, lo + w);
     }
 }
 
@@ -2923,6 +3098,13 @@ fn mark_walls(sp: &cadaddy_walk3d::BuildingSpec, level: &str, z0: f64, upf: f64,
     }
 }
 
+/// What a wall the plan draws no solid wall for is by the documents (its `basis`): derived where a
+/// note on the plan gives what it is built to (a wall above an opening at the note's head height,
+/// Q6823), else inferred.
+fn made_of(basis: &str) -> cadaddy_walk3d::Made {
+    if basis == above::NOTED_HEAD_WHY { cadaddy_walk3d::Made::Derived } else { cadaddy_walk3d::Made::Inferred }
+}
+
 /// The rule a wall built to its type's legend thickness, not its drawn lines', carries (Q6764).
 const TYPE_FIT_RULE: &str = "a wall's faces are its heavy outline lines and its body its type's legend thickness (layer lines inside are no faces)";
 /// Wall types named in one note, at most.
@@ -3354,6 +3536,7 @@ fn plan_level_with(
         k,
         window_tally: WindowTally::default(),
         door_tags: doortags::DoorTagReport::default(),
+        frames: Arc::new(winframe::Frames::of(g.spec.as_ref())),
     };
     // The level's objects: those inside its region (all of model space without one).
     let ents: Vec<&Arc<Entity>> = d
@@ -4172,14 +4355,7 @@ fn plan_level_with(
     let swings = drawn_swings(&ents, k);
     // The window tags on the level: the schedule's tags of window rows and the texts that read
     // as window marks, each with its mark and the row's width when the schedule gives one.
-    let row_width = |mark: &str| {
-        g.spec
-            .iter()
-            .flat_map(|sp| sp.schedule.row(mark))
-            .find(|r| r.kind == cadaddy_walk3d::FamilyKind::Window)
-            .and_then(|r| r.width_in)
-            .map(|w| w * k)
-    };
+    let row_width = |mark: &str| g.spec.as_ref().and_then(|sp| window_row(sp, mark)).and_then(|r| r.width_in).map(|w| w * k);
     // A tag printed on another sheet registered onto the level's plan (an enlarged plan) is put
     // onto the plan (Q6730), as a door's is.
     let window_tags: Vec<WindowTag> = g
@@ -4274,6 +4450,11 @@ fn plan_level_with(
     // A mark's head and sill above the floor (drawing units), from its schedule row (and the
     // family its type names); a storefront's sill at the floor when the row gives none.
     let mark_heights = |mark: &str| -> (Option<f64>, Option<f64>) { window_heights(g.spec.as_ref(), mark, upf) };
+    // The set's window types (Q6711): a window drawn with no tag is the type of its width, else
+    // takes the head and sill most types share (never the default 5'-0" opening when the set
+    // types its windows).
+    let types = window_types(g.spec.as_ref(), k);
+    let usual_heights = usual_type_heights(g.spec.as_ref(), &types, upf);
     // (Each gap is found from both its pieces: counted once.)
     let mut bare_outside_gaps: Vec<(Vec2, Vec2)> = Vec::new();
     // Gaps with no door or window built as a cased opening (a header at the door head), listed
@@ -4481,22 +4662,26 @@ fn plan_level_with(
                     extra.push((a, b, z0 + pl.door_head, top));
                     continue;
                 };
+                // Its type: the tag's mark and width, else the typical window's of the opening's
+                // width, else the scheduled type of its width (Q6711); glazing alone gives none.
+                let (mark, width, basis) = match by {
+                    WindowBy::Drawn => match gap_fit(g0, g1) {
+                        Some((m, w)) => (Some(m), w, WindowBasis::Tag),
+                        None => match type_of_width(&types, s1 - s0, k) {
+                            Some(m) => (Some(m), s1 - s0, WindowBasis::GlazingType),
+                            None => (None, s1 - s0, WindowBasis::Glazing),
+                        },
+                    },
+                    WindowBy::Typical => {
+                        let ty = typical_of(s1 - s0);
+                        let mark = ty.and_then(|t| t.1.clone()).or_else(|| type_of_width(&types, s1 - s0, k));
+                        (mark, ty.map_or(s1 - s0, |t| t.2), WindowBasis::Typical)
+                    }
+                };
                 match by {
                     WindowBy::Drawn => count_once(&mut drawn_windows, (a, b)),
                     WindowBy::Typical => count_once(&mut typical_windows, (a, b)),
                 }
-                // Its type: the tag's mark and width, else the typical window's of the opening's
-                // width; glazing alone gives no type.
-                let (mark, width, basis) = match by {
-                    WindowBy::Drawn => match gap_fit(g0, g1) {
-                        Some((m, w)) => (Some(m), w, WindowBasis::Tag),
-                        None => (None, s1 - s0, WindowBasis::Glazing),
-                    },
-                    WindowBy::Typical => {
-                        let ty = typical_of(s1 - s0);
-                        (ty.and_then(|t| t.1.clone()), ty.map_or(s1 - s0, |t| t.2), WindowBasis::Typical)
-                    }
-                };
                 // A window narrower than the opening it is in (its type's width, the plan's
                 // opening wider: Q6311) stands in its middle, wall either side.
                 let (a, b) = if single && width >= MIN_WINDOW_IN * k && width < (s1 - s0) - TYPICAL_WIDTH_IN * k {
@@ -4509,6 +4694,11 @@ fn plan_level_with(
                     (a, b)
                 };
                 let (head, sill) = mark.as_deref().map_or((None, None), mark_heights);
+                // A window of no type takes the types' usual head and sill (Q6711).
+                let (head, sill, basis) = match (mark.is_none(), usual_heights) {
+                    (true, Some((h, sl))) => (h, sl, if basis == WindowBasis::Glazing { WindowBasis::GlazingTypeHeights } else { basis }),
+                    _ => (head, sill, basis),
+                };
                 extra.push((a, b, z0, z0 + sill.unwrap_or(pl.sill)));
                 extra.push((a, b, z0 + head.unwrap_or(pl.head), top));
                 pl.leaves.push(Leaf {
@@ -4833,6 +5023,10 @@ fn plan_level_with(
             level.name
         ));
     }
+    // Dashed outlines the plan notes as wall or soffit above an opening: the wall over the
+    // opening, from its head up (Q6823).
+    let above = above::walls_above(d, &ents, &all_segs, level.region, g.spec.as_ref(), &mut pl, (lim.min_thick, lim.max_thick), upf);
+    notes.extend(above::notes(&level.name, &above, k, upf));
     let mut same = Vec::new();
     let (doors, windows) = one_per_swing(&mut pl.leaves, 6.0 * k, &mut same).unwrap_or((doors, windows));
     pl.window_tally = WindowTally::of(&window_tags, &pl.leaves, no_host, g.spec.as_ref());
@@ -5031,14 +5225,14 @@ fn gap_crossed(walls: &[PlanWall], i: usize, j: usize, g0: Vec2, g1: Vec2) -> bo
     })
 }
 
-/// Whether a wall's side faces the outside at `p` (on its centreline, the wall `own_t` thick, `k`
-/// drawing units per inch): along `nrm` or along `-nrm`, the ray meets no other wall standing
+/// Which of a wall's sides face the outside at `p` (on its centreline, the wall `own_t` thick, `k`
+/// drawing units per inch), (along `nrm`, along `-nrm`): the ray meets no other wall standing
 /// clear past its face, and no other wall's opening (`openings`: gaps between the pieces of one
 /// wall line, their ends and thickness). A room's window or door is still the building's wall: a
 /// ray out through it is inside. A wall just past this one's face (a line pair against an outside
 /// wall's inside face: a unit's sleeve, a sill) is a wall beyond it: this one is inside. A wall
 /// overlapping this one's thickness (the same wall read twice, one pair inside the other) is not.
-fn faces_outside(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall], openings: &[(Vec2, Vec2, f64)]) -> bool {
+fn open_sides(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall], openings: &[(Vec2, Vec2, f64)]) -> (bool, bool) {
     let face = (own_t / 2.0).max(0.0) - TOUCH_IN * k;
     let meets = |dir: Vec2, q: Vec2, r: Vec2, t_other: f64| {
         let den = dir.cross(r);
@@ -5053,7 +5247,24 @@ fn faces_outside(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall], ope
         walls.iter().take(MAX_OBJECTS).any(|w| meets(dir, w.a, w.b - w.a, w.thickness))
             || openings.iter().take(MAX_OBJECTS).any(|(a, b, t)| meets(dir, *a, *b - *a, *t))
     };
-    !hits(nrm) || !hits(-nrm)
+    (!hits(nrm), !hits(-nrm))
+}
+
+/// Whether the wall at `p` (its normal `nrm`, `own_t` thick) has an open side: no wall (nor
+/// opening of `openings`) stands beyond one of its faces.
+fn faces_outside(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall], openings: &[(Vec2, Vec2, f64)]) -> bool {
+    let (ahead, behind) = open_sides(p, nrm, own_t, k, walls, openings);
+    ahead || behind
+}
+
+/// The outside of the wall at `p` (its normal `nrm`, `own_t` thick): the normal of the one face
+/// no other wall stands beyond; none when walls stand beyond both faces, or neither (Q6828).
+fn outside_of(p: Vec2, nrm: Vec2, own_t: f64, k: f64, walls: &[PlanWall]) -> Option<Vec2> {
+    match open_sides(p, nrm, own_t, k, walls, &[]) {
+        (true, false) => Some(nrm),
+        (false, true) => Some(-nrm),
+        _ => None,
+    }
 }
 
 /// Two parallel walls whose faces are this close (inches) or overlap less touch: the far one
@@ -5837,24 +6048,72 @@ fn most_common_width(widths: &[f64], tol: f64) -> Option<f64> {
 /// row's (and the family its type names), a storefront's sill at the floor when none is given.
 fn window_heights(spec: Option<&cadaddy_walk3d::BuildingSpec>, mark: &str, upf: f64) -> (Option<f64>, Option<f64>) {
     let Some(sp) = spec else { return (None, storefront_mark(mark, None).then_some(0.0)) };
-    let row = sp.schedule.row(mark).filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window);
-    let (mut head, mut sill) = match row {
-        Some(r) => {
-            let (h, s) = r.heights(sp.openings.window_sill_ft);
-            (h, if r.sill_ft.is_some() { s } else { None })
-        }
-        None => (None, None),
-    };
-    if let Some(f) = row.and_then(|r| r.kind_type.as_deref()).and_then(|ty| sp.family_by_type(cadaddy_walk3d::FamilyKind::Window, ty)) {
-        head = f.head_ft.or(head);
-        sill = f.sill_ft.or(sill);
-    }
+    let row = window_row(sp, mark);
+    let family = row.and_then(|r| r.kind_type.as_deref()).and_then(|ty| sp.family_by_type(cadaddy_walk3d::FamilyKind::Window, ty));
+    // Its sill: the family's, the row's, a storefront's at the floor; then its head: the
+    // family's, the row's, else the sill plus the row's height (on the storefront's floor sill,
+    // never on the default sill it doesn't have, Q6711).
+    let mut sill = family.and_then(|f| f.sill_ft).or(row.and_then(|r| r.sill_ft));
     if sill.is_none() && storefront_mark(mark, row) {
         sill = Some(0.0);
     }
+    let head = family.and_then(|f| f.head_ft).or_else(|| {
+        let r = row?;
+        r.head_ft.or_else(|| r.height_in.map(|h| sill.unwrap_or(sp.openings.window_sill_ft) + h / 12.0))
+    });
     let ok = |v: f64| (v.is_finite() && (0.0..=MAX_OPENING_FT).contains(&v)).then_some(v * upf);
     (head.and_then(ok), sill.and_then(ok))
 }
+
+/// The window schedule's row of `mark` (a door row of the same mark is another opening's).
+fn window_row<'a>(sp: &'a cadaddy_walk3d::BuildingSpec, mark: &str) -> Option<&'a cadaddy_walk3d::ScheduleRow> {
+    sp.schedule.rows.iter().find(|r| r.kind == cadaddy_walk3d::FamilyKind::Window && r.mark.trim().eq_ignore_ascii_case(mark.trim()))
+}
+
+/// The set's window types (Q6711): each scheduled window's mark and width (drawing units, `k`
+/// per inch), widest first.
+fn window_types(spec: Option<&cadaddy_walk3d::BuildingSpec>, k: f64) -> Vec<(String, f64)> {
+    let mut out: Vec<(String, f64)> = spec
+        .iter()
+        .flat_map(|sp| sp.schedule.rows.iter())
+        .filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window)
+        .filter_map(|r| Some((r.mark.trim().to_string(), r.width_in.filter(|w| w.is_finite() && *w > 0.0)? * k)))
+        .take(MAX_WINDOW_TAGS)
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+/// The type a window `w` wide drawn with no tag is (Q6711): the scheduled type of its width
+/// (within [`TYPE_WIDTH_TOL_IN`]), the nearest; the first listed of two as near.
+fn type_of_width(types: &[(String, f64)], w: f64, k: f64) -> Option<String> {
+    types
+        .iter()
+        .filter(|(_, tw)| (tw - w).abs() <= TYPE_WIDTH_TOL_IN * k)
+        .min_by(|a, b| (a.1 - w).abs().total_cmp(&(b.1 - w).abs()))
+        .map(|(m, _)| m.clone())
+}
+
+/// The head and sill (drawing units) most of the set's window types share (Q6711): what an
+/// untyped window's are, rather than the building's default 5'-0" opening, when the set types
+/// its windows. `None` when no type gives a head.
+fn usual_type_heights(spec: Option<&cadaddy_walk3d::BuildingSpec>, types: &[(String, f64)], upf: f64) -> Option<(Option<f64>, Option<f64>)> {
+    let mut seen: Vec<((i64, i64), usize, (Option<f64>, Option<f64>))> = Vec::new();
+    for (mark, _) in types {
+        let (head, sill) = window_heights(spec, mark, upf);
+        let Some(h) = head else { continue };
+        let key = ((h * 12.0 / upf).round() as i64, sill.map_or(-1, |s| (s * 12.0 / upf).round() as i64));
+        match seen.iter_mut().find(|x| x.0 == key) {
+            Some(x) => x.1 += 1,
+            None => seen.push((key, 1, (Some(h), sill))),
+        }
+    }
+    seen.iter().max_by(|a, b| a.1.cmp(&b.1)).map(|x| x.2)
+}
+
+/// How far (inches) a window drawn with no tag may be from a scheduled type's width and still be
+/// that type: a plan's opening is the type's rough opening give or take its frame's shims.
+const TYPE_WIDTH_TOL_IN: f64 = 3.0;
 
 /// Highest head or sill a schedule may give an opening above its floor, feet.
 const MAX_OPENING_FT: f64 = 40.0;
@@ -5868,6 +6127,13 @@ pub(crate) fn storefront_mark(mark: &str, row: Option<&cadaddy_walk3d::ScheduleR
         return true;
     }
     mark_with_prefix(mark, cadaddy_mepfix::wordrules::words("openings.storefront_mark_prefixes"))
+}
+
+/// Whether `mark` is a window's or a storefront's by its prefix alone (`W5`, `W-2`, `SF1`; rule
+/// data `openings.window_mark_prefixes`, `openings.storefront_mark_prefixes`).
+pub(crate) fn window_mark_by_prefix(mark: &str) -> bool {
+    mark_with_prefix(mark, cadaddy_mepfix::wordrules::words("openings.window_mark_prefixes"))
+        || mark_with_prefix(mark, cadaddy_mepfix::wordrules::words("openings.storefront_mark_prefixes"))
 }
 
 /// Whether `mark` is one of the rule data's `prefixes` and a number of 1–3 digits, with an
@@ -7889,6 +8155,87 @@ mod tests {
         sp
     }
 
+    /// Q6711: glazing drawn in an opening with no tag is the type the set schedules at its width
+    /// (that type's sill and head); glazing of no type's width takes the head and sill most of the
+    /// types share, never the default 5'-0" opening; a gap under the building's smallest opening
+    /// is wall whatever is drawn across it, and a narrow window of no scheduled type stays (a
+    /// set's sheets may not list every type). Before, the windows were untyped 2' to 7' ones.
+    #[test]
+    fn untagged_glazing_takes_the_scheduled_type_of_its_width() {
+        let mut sp = cadaddy_walk3d::BuildingSpec::default();
+        let row = |mark: &str, w: f64, h: f64, sill: f64| cadaddy_walk3d::ScheduleRow {
+            kind: cadaddy_walk3d::FamilyKind::Window,
+            mark: mark.into(),
+            width_in: Some(w),
+            height_in: Some(h),
+            sill_ft: Some(sill),
+            head_ft: None,
+            kind_type: None,
+            frame: None,
+            fire_rating: None,
+            hardware: None,
+        };
+        // A door row of a window's mark is another opening's, not the window's type.
+        let door = cadaddy_walk3d::ScheduleRow { kind: cadaddy_walk3d::FamilyKind::Door, ..row("W-10", 36.0, 84.0, 0.0) };
+        sp.schedule.rows = vec![door, row("W-10", 120.0, 96.0, 0.0), row("W-12", 96.0, 96.0, 0.0), row("W-11", 48.0, 48.0, 3.0)];
+        let glass = vec![
+            ("A-GLAZ", line_ft((5.0, 0.25), (15.0, 0.25))),
+            ("A-GLAZ", line_ft((3.0, 9.75), (9.0, 9.75))),
+            ("A-GLAZ", line_ft((12.0, 9.75), (13.25, 9.75))),
+        ];
+        let (pl, notes) = plan_room_with(&[(5.0, 15.0)], &[(3.0, 9.0), (12.0, 13.25)], glass, &|_| {}, Some(sp));
+        let mut got: Vec<(f64, Option<String>, Option<&'static str>, Option<f64>, Option<f64>)> = pl
+            .leaves
+            .iter()
+            .filter(|l| l.window)
+            .map(|l| (l.a.dist(l.b).round(), l.mark.clone(), l.basis.map(WindowBasis::as_str), l.head.map(f64::round), l.sill.map(f64::round)))
+            .collect();
+        got.sort_by(|a, b| b.0.total_cmp(&a.0));
+        assert_eq!(
+            got,
+            [
+                (120.0, Some("W-10".into()), Some("glazing_type"), Some(96.0), Some(0.0)),
+                (72.0, None, Some("glazing_type_heights"), Some(96.0), Some(0.0)),
+            ],
+            "{notes:?}"
+        );
+        // A narrow window of no scheduled type (two feet, under half the narrowest) stays: the
+        // set's sheets may not list every type.
+        let glass = vec![("A-GLAZ", line_ft((5.0, 0.25), (7.0, 0.25)))];
+        let (pl, notes) = plan_room_with(&[(5.0, 7.0)], &[], glass, &|_| {}, Some(window_spec(&[("W-9", 60.0, "")])));
+        assert_eq!(windows_of(&pl), [(24.0, Some("glazing_type_heights"))], "{notes:?}");
+        assert_eq!(WindowBasis::GlazingType.made(), cadaddy_walk3d::Made::Derived);
+        assert!(WindowBasis::GlazingTypeHeights.why().contains("most of the set's window types share"));
+        // A set with no window types keeps its glazing as drawn (untyped, the building's default).
+        let glass = vec![("A-GLAZ", line_ft((8.0, 9.75), (9.5, 9.75)))];
+        let (pl, notes) = plan_room_with(&[], &[(8.0, 9.5)], glass, &|_| {}, None);
+        assert_eq!(windows_of(&pl), [(18.0, Some("glazing"))], "{notes:?}");
+    }
+
+    /// Q6711: a storefront type with no sill stands on the floor and is its height tall (its head
+    /// is not its height over the building's default sill); a window type with no sill sits on
+    /// that default.
+    #[test]
+    fn a_storefront_type_is_its_height_tall_from_the_floor() {
+        let mut sp = cadaddy_walk3d::BuildingSpec::default();
+        let row = |mark: &str, h: f64, frame: Option<&str>| cadaddy_walk3d::ScheduleRow {
+            kind: cadaddy_walk3d::FamilyKind::Window,
+            mark: mark.into(),
+            width_in: Some(120.0),
+            height_in: Some(h),
+            sill_ft: None,
+            head_ft: None,
+            kind_type: None,
+            frame: frame.map(String::from),
+            fire_rating: None,
+            hardware: None,
+        };
+        sp.schedule.rows = vec![row("01", 124.0, Some("STOREFRONT")), row("02", 48.0, None)];
+        let sill = sp.openings.window_sill_ft * 12.0;
+        assert_eq!(window_heights(Some(&sp), "01", 12.0), (Some(124.0), Some(0.0)));
+        assert_eq!(window_heights(Some(&sp), "02", 12.0), (Some(sill + 48.0), None));
+    }
+
     /// The windows' stretches along x (inches, rounded) with their marks and bases, left to right.
     fn window_spans_x(pl: &PlanLevel) -> Vec<(f64, f64, Option<String>, Option<&'static str>)> {
         let mut out: Vec<_> = pl
@@ -9463,6 +9810,7 @@ mod tests {
             k: 1.0,
             window_tally: WindowTally::default(),
             door_tags: doortags::DoorTagReport::default(),
+            frames: Arc::default(),
         }
     }
 
@@ -9690,5 +10038,150 @@ mod tests {
         // A print in one pen (no weights to tell a layer line by): read as before.
         let (w, notes) = partition_built(&[(180.0, 50), (180.625, 50), (186.125, 50), (187.25, 50)], false);
         assert!(w.is_some(), "{notes:#?}");
+    }
+
+    /// Two rooms side by side in a 24' × 30' box of 6" walls (feet; face lines on A-WALL), the
+    /// partition between them (6" thick, centred on x 12) drawn as the `pieces` (y from–to), with
+    /// `extra` objects added: the level planned.
+    fn plan_two_rooms(pieces: &[(f64, f64)], extra: Vec<(&str, EntityKind)>) -> (PlanLevel, Vec<String>) {
+        let mut d = Drawing::new_imperial();
+        let push = |d: &mut Drawing, layer: &str, kind: EntityKind| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(h, kind);
+            e.common.layer = layer.into();
+            d.model.push(e);
+        };
+        let outer = [((0.0, 0.0), (24.0, 0.0)), ((24.0, 0.0), (24.0, 30.0)), ((24.0, 30.0), (0.0, 30.0)), ((0.0, 30.0), (0.0, 0.0))];
+        let inner = [((0.5, 0.5), (23.5, 0.5)), ((23.5, 0.5), (23.5, 29.5)), ((23.5, 29.5), (0.5, 29.5)), ((0.5, 29.5), (0.5, 0.5))];
+        for (a, b) in outer.into_iter().chain(inner) {
+            push(&mut d, "A-WALL", line_ft(a, b));
+        }
+        for &(y0, y1) in pieces {
+            for x in [11.75, 12.25] {
+                push(&mut d, "A-WALL", line_ft((x, y0), (x, y1)));
+            }
+        }
+        for (layer, kind) in extra {
+            push(&mut d, layer, kind);
+        }
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 9.5, "ceiling_ft": 8, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
+        let mut notes = Vec::new();
+        let pl = plan_level(&d, &g, &level, 12.0, &mut notes);
+        (pl, notes)
+    }
+
+    /// The partition's line drawn dashed (6" dashes, 3" spaces) on both faces from `y0` to `y1`
+    /// (feet), on `layer`: a wall overhead.
+    fn dashed_faces(layer: &'static str, y0: f64, y1: f64) -> Vec<(&'static str, EntityKind)> {
+        let mut out = Vec::new();
+        for x in [11.75, 12.25] {
+            let mut y = y0;
+            while y + 0.5 <= y1 + 1e-9 {
+                out.push((layer, line_ft((x, y), (x, y + 0.5))));
+                y += 0.75;
+            }
+        }
+        out
+    }
+
+    /// What the planned level builds over the partition's line from `y0` to `y1` (feet): the
+    /// lowest and highest of the wall faces spanning it (inches), and their walls' tags.
+    fn built_over(pl: &PlanLevel, y0: f64, y1: f64) -> Option<(f64, f64, Vec<String>)> {
+        let mut out: Option<(f64, f64, Vec<String>)> = None;
+        for (part, m, _, tags, _) in pl.meshes() {
+            if part != Part::Wall {
+                continue;
+            }
+            for f in &m.faces {
+                let vs: Vec<Vec3> = f.v.iter().filter_map(|&i| m.vertices.get(i as usize).copied()).collect();
+                let (lo_y, hi_y) = vs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v.y), b.max(v.y)));
+                let on_line = vs.iter().all(|v| v.x >= 138.0 && v.x <= 150.0);
+                if on_line && lo_y <= y0 * 12.0 + 1.0 && hi_y >= y1 * 12.0 - 1.0 && lo_y >= y0 * 12.0 - 7.0 && hi_y <= y1 * 12.0 + 7.0 {
+                    let (lo, hi) = vs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v.z), b.max(v.z)));
+                    let o = out.get_or_insert((lo, hi, tags.clone()));
+                    o.0 = o.0.min(lo);
+                    o.1 = o.1.max(hi);
+                }
+            }
+        }
+        out
+    }
+
+    /// Q6823: a dashed pair of lines over a wide opening, noted as wall above, is a wall from the
+    /// opening's head up to the ceiling, the opening below left open. Before, the dashes were taken
+    /// out as overhead lines and nothing was built: the opening stood full height.
+    #[test]
+    fn a_dashed_outline_noted_wall_above_is_built_over_the_opening() {
+        // The partition stops 6' short of the far wall (y 23.5 to 29.5 open), the dashed outline
+        // over that opening on the wall layer (a print's pen), noted beside it.
+        let opening = (23.5, 29.5);
+        let mut extra = dashed_faces("A-WALL", opening.0, opening.1);
+        extra.push(("A-ANNO", text_ft((13.0, 26.5), "LINE OF WALL ABOVE")));
+        let (pl, notes) = plan_two_rooms(&[(0.5, 23.5)], extra);
+        let got = built_over(&pl, opening.0, opening.1);
+        let Some((lo, hi, tags)) = got else { panic!("a wall over the opening: {:?} {notes:#?}", wall_lines(&pl)) };
+        assert!((lo - pl.door_head).abs() < 0.5, "from the door head ({}), not the floor: {lo} {notes:#?}", pl.door_head);
+        assert!(hi > pl.door_head + 12.0, "up to the wall's top: {hi}");
+        assert!(tags.iter().any(|t| t == "status:inferred") && tags.iter().any(|t| t.starts_with("basis:")), "{tags:?}");
+        assert!(notes.iter().any(|n| n.contains("noted as wall or soffit above an opening built")), "{notes:#?}");
+        // Its thickness is the partition's it continues.
+        let above = pl.walls.iter().find(|w| w.basis.is_some_and(|b| b == above::DOOR_HEAD_WHY));
+        assert!(above.is_some_and(|w| (w.thickness - 6.0).abs() < 0.5), "{:?}", wall_lines(&pl));
+
+        // The note gives the head, over two lines (a soffit), the outline on an annotation layer:
+        // from that height (derived).
+        let mut extra = dashed_faces("A-ANNO", opening.0, opening.1);
+        extra.push(("A-ANNO", text_ft((13.0, 26.8), "SOFFIT ABOVE")));
+        extra.push(("A-ANNO", text_ft((13.0, 26.3), "AT 7'-6\" A.F.F.")));
+        let (pl, notes) = plan_two_rooms(&[(0.5, 23.5)], extra);
+        let got = built_over(&pl, opening.0, opening.1);
+        assert!(got.as_ref().is_some_and(|(lo, _, _)| (lo - 90.0).abs() < 0.5), "{got:?} {notes:#?}");
+        assert!(got.is_some_and(|(_, _, tags)| tags.iter().any(|t| t == "status:derived")));
+
+        // The note printed away in the room, its leader landing on the outline: still the outline's.
+        let mut extra = dashed_faces("A-ANNO", opening.0, opening.1);
+        extra.push(("A-ANNO", text_ft((16.0, 10.0), "WALL ABOVE")));
+        extra.push(("A-ANNO", line_ft((15.8, 9.85), (12.3, 26.5))));
+        let (pl, notes) = plan_two_rooms(&[(0.5, 23.5)], extra);
+        assert!(built_over(&pl, opening.0, opening.1).is_some(), "{notes:#?}");
+
+        // No note (an overhead line, a beam), or a note saying there is none: nothing built.
+        for note in [None, Some("NO WALL ABOVE")] {
+            let mut extra = dashed_faces("A-WALL", opening.0, opening.1);
+            extra.extend(note.map(|n| ("A-ANNO", text_ft((13.0, 26.5), n))));
+            let (pl, notes) = plan_two_rooms(&[(0.5, 23.5)], extra);
+            assert!(built_over(&pl, opening.0, opening.1).is_none(), "{note:?}: {notes:#?}");
+        }
+
+        // A note with no dashed outline by it: listed, not built.
+        let (pl, notes) = plan_two_rooms(&[(0.5, 23.5)], vec![("A-ANNO", text_ft((13.0, 26.5), "LINE OF WALL ABOVE"))]);
+        assert!(built_over(&pl, opening.0, opening.1).is_none());
+        assert!(notes.iter().any(|n| n.contains("with no dashed pair of lines")), "{notes:#?}");
+    }
+
+    /// Q6823: a gap between two pieces of the partition (a cased opening's header at the door head)
+    /// noted as wall above with its height: the header is the wall above, from that height. Not
+    /// built twice.
+    #[test]
+    fn a_noted_wall_above_a_cased_opening_sets_its_head() {
+        let gap = (12.0, 18.0);
+        let (pl, notes) = plan_two_rooms(&[(0.5, 12.0), (18.0, 29.5)], dashed_faces("A-WALL", gap.0, gap.1));
+        let got = built_over(&pl, gap.0, gap.1);
+        assert!(got.as_ref().is_some_and(|(lo, _, _)| (lo - pl.door_head).abs() < 0.5), "a cased opening: {got:?} {notes:#?}");
+        let mut extra = dashed_faces("A-WALL", gap.0, gap.1);
+        extra.push(("A-ANNO", text_ft((13.0, 15.0), "WALL ABOVE AT 7'-6\"")));
+        let (pl, notes) = plan_two_rooms(&[(0.5, 12.0), (18.0, 29.5)], extra);
+        let got = built_over(&pl, gap.0, gap.1);
+        assert!(got.as_ref().is_some_and(|(lo, _, _)| (lo - 90.0).abs() < 0.5), "{got:?} {notes:#?}");
+        assert!(!pl.walls.iter().any(|w| w.basis.is_some_and(|b| b == above::NOTED_HEAD_WHY)), "not built twice: {:?}", wall_lines(&pl));
+        assert!(notes.iter().any(|n| n.contains("with a header already")), "{notes:#?}");
     }
 }

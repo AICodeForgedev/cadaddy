@@ -314,6 +314,14 @@ pub(crate) fn provenance(e: &Entity) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// An element's tag: as its provenance says (a review's), else its own `tag` property (the mark
+/// printed by its symbol, Q6684; a tag given when it was placed by hand).
+fn element_tag(e: &Entity, prov: &BTreeMap<String, String>) -> Option<String> {
+    prov.get("tag")
+        .cloned()
+        .or_else(|| cadaddy_doc::props::read(&e.common.xdata).get("tag").map(|p| p.text().trim().to_string()).filter(|t| !t.is_empty()))
+}
+
 pub(crate) fn has_override(e: &Entity) -> bool {
     e.common.xdata.iter().any(|t| t.code == 1001 && t.value.trim().eq_ignore_ascii_case(cadaddy_doc::overrides::OVERRIDE_APP))
 }
@@ -366,7 +374,7 @@ pub(crate) fn model_of(d: &Drawing, sp: &BuildingSpec) -> (Model, Frame) {
         // sheet's), else its type, else its symbol's name.
         let built_kind = cadaddy_doc::props::read(&e.common.xdata).get("kind").map(|p| p.text()).filter(|k| !k.trim().is_empty());
         let kind = prov.get("kind").cloned().or(built_kind).or_else(|| ty_attr.clone()).unwrap_or_else(|| dev.block.clone()).to_ascii_lowercase();
-        let tag = prov.get("tag").cloned().or_else(|| dev.attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("TAG")).map(|(_, v)| v.clone()));
+        let tag = element_tag(e, &prov).or_else(|| dev.attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("TAG")).map(|(_, v)| v.clone()));
         let mut fields =
             mark.as_ref().and_then(|mk| types.iter().find(|(k, _)| k.eq_ignore_ascii_case(mk))).map(|(_, f)| f.clone()).unwrap_or_default();
         for (k, val) in prov.iter().filter(|(k, _)| k.starts_with("field.")) {
@@ -488,7 +496,7 @@ pub(crate) fn model_of(d: &Drawing, sp: &BuildingSpec) -> (Model, Frame) {
                         mounting: v::mounting_of(&kind),
                         kind,
                         mark: Some(mk.clone()),
-                        tag: prov.get("tag").cloned(),
+                        tag: element_tag(e, &prov),
                         level,
                         at,
                         z_in: None,
@@ -606,7 +614,7 @@ fn built_device(d: &Drawing, e: &Entity, frame: &Frame, types: &BTreeMap<String,
         id: e.handle.hex(),
         kind,
         mark,
-        tag: prov.get("tag").cloned(),
+        tag: element_tag(e, &prov),
         level,
         at,
         z_in,
@@ -1214,7 +1222,7 @@ pub(crate) fn prints_from_job(s: &Session, frame: &Frame) -> Option<Prints> {
             level,
             kind: dev.tag.to_ascii_lowercase(),
             mark: None,
-            tag: if dev.tag.is_empty() { None } else { Some(dev.tag.clone()) },
+            tag: dev.printed_mark().map(str::to_string),
             at: at_ft,
             mounting_in: None,
         });
@@ -1364,7 +1372,9 @@ pub(crate) fn placed_prints_from_job(s: &Session, frame: &Frame) -> Option<Print
                 level: level.clone(),
                 kind: kind.clone(),
                 mark: (!dev.tag.trim().is_empty()).then(|| dev.tag.clone()),
-                tag: if dev.tag.is_empty() { None } else { Some(dev.tag.clone()) },
+                // Its tag is the mark printed by it: a device found by its drawing alone has
+                // none to expect, never its kind's name (Q6684).
+                tag: dev.printed_mark().map(str::to_string),
                 at: at_ft,
                 mounting_in: None,
             });

@@ -303,7 +303,11 @@ fn a_jobs_other_sheets_are_theirs_not_outside_every_level() {
     // The built model: every object on a level of the spec, Level 2 over Level 1 in the view.
     let d = s.doc().unwrap();
     let names: Vec<&str> = spec["levels"].as_array().unwrap().iter().filter_map(|l| l["name"].as_str()).collect();
-    assert_eq!(names, ["Level 1", "Level 2"]);
+    // No roof plan among its sheets: the job makes the roof level, so the building is roofed
+    // (Q6772), its roof derived from Level 2's floor plate.
+    assert_eq!(names, ["Level 1", "Level 2", "Roof"]);
+    let roofs: Vec<_> = d.model.iter().filter(|e| made_as(e).as_deref() == Some("roof") && level_of(e).as_deref() == Some("Roof")).collect();
+    assert!(!roofs.is_empty() && roofs.iter().all(|e| e.common.xdata.iter().any(|t| t.value == "status:derived")), "the roof, derived");
     assert!(d.model.iter().filter(|e| made_as(e).is_some()).all(|e| level_of(e).is_some_and(|l| names.contains(&l.as_str()))));
     let v = stacked_view(&s);
     let (v1, v2) = (extents(&v, "wall", "Level 1"), extents(&v, "wall", "Level 2"));

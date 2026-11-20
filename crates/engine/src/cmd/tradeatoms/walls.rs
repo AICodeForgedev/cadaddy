@@ -227,6 +227,8 @@ struct AtWall {
     h: Hole,
     what: String,
     hosted: bool,
+    /// How deep its frame stands in the wall's body, across it (sheet units).
+    into: f64,
     /// A door's frame as its properties name it.
     frame: Option<String>,
     /// Its body's extents in plan (low, high corners).
@@ -270,6 +272,7 @@ fn units_on(w: &Wall, units: &InWallIndex, k: f64) -> Vec<AtWall> {
             h: Hole { s0: a, s1: b, z0: it.lo.z.max(w.zf), z1: it.hi.z.min(w.zt) },
             what: it.what.clone(),
             hosted: d.abs() <= w.t / 2.0,
+            into: ((d + l.half).min(w.t / 2.0) - (d - l.half).max(-w.t / 2.0)).max(0.0),
             frame: it.frame.clone(),
             plan: (Vec2::new(it.lo.x, it.lo.y), Vec2::new(it.hi.x, it.hi.y)),
         });
@@ -1817,6 +1820,10 @@ fn lay_wall_planned(
     }
     // The top plates keep the head as drawn beside the one they are framed to, and why.
     mark_top_plates(batch, framing_from, top, wf, design_top, r, k);
+    // Every layer laid over the framing (and its masonry) stops at each door's and window's rough
+    // opening, whether or not the wall was built with a gap there (Q6826).
+    let (layered, layered_f) = (with_unit_openings(w, &ctx.units, r, k, false), with_unit_openings(wf, &ctx.units, r, k, true));
+    let (w, wf) = (&layered, &layered_f);
     if want("masonry") {
         for pl in placed.iter().filter(|p| p.layer.category == "masonry") {
             masonry(w, pl, r, k, upf, batch, &base, &src);
@@ -1835,6 +1842,8 @@ fn lay_wall_planned(
     }
     // ── Sheathing, furring, boards ──
     let mut face_room = [String::new(), String::new()];
+    // A face whose room's scheduled wall finish is no paint (Q6773).
+    let mut face_bare = [false, false];
     let mut face_runs: [Vec<FinishRun>; 2] = [Vec::new(), Vec::new()];
     for (si, side) in [LayerSide::Side1, LayerSide::Side2].into_iter().enumerate() {
         let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
@@ -1842,6 +1851,7 @@ fn lay_wall_planned(
         let room = ctx.room_at(&w.level, probe);
         if let Some(rm) = room {
             face_room[si] = Ctx::room_label(rm);
+            face_bare[si] = rm.bare_walls;
         }
         if want("framing") {
             for pl in face_layers(&placed, side, &["sheathing"]) {
@@ -1937,6 +1947,10 @@ fn lay_wall_planned(
     if want("finishes") {
         for (si, side) in [LayerSide::Side1, LayerSide::Side2].into_iter().enumerate() {
             let room = face_room.get(si).cloned().unwrap_or_default();
+            // (only where a paint finish is scheduled, or none is)
+            if face_bare.get(si).copied().unwrap_or(false) {
+                continue;
+            }
             let Some(substrate) = face_substrate(&placed, side).filter(|_| !room.is_empty()) else { continue };
             let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
             let runs = face_runs.get(si).cloned().unwrap_or_default();
@@ -2922,17 +2936,7 @@ fn rough_openings_of(
     bounds: (f64, f64),
     stops: [bool; 2],
 ) -> Vec<Rough> {
-    let aw = r.num("framing.ro_width_in", 0.5).clamp(0.0, 12.0) * k;
-    let ah = r.num("framing.ro_height_in", 0.5).clamp(0.0, 12.0) * k;
-    let allow = |x: &AtWall| -> (f64, f64, Option<String>) {
-        if x.what != "door" {
-            return (aw, ah, None);
-        }
-        match door_frame(r, x.frame.as_deref()) {
-            Some((jamb, head, why)) => (2.0 * jamb * k, head * k, Some(why)),
-            None => (aw, ah, None),
-        }
-    };
+    let allow = ro_allowance(r, k);
     let (jambs, jacks) = jamb_counts(r, wood);
     let (most_kings, most_jacks) = if wood { r.headers.most_studs(stud) } else { (0, 0) };
     // The jacks a note gives engineered headers (Q6792).
@@ -2973,6 +2977,92 @@ fn rough_openings_of(
         }
     }
     ros
+}
+
+/// How deep (inches) a door's or window's frame stands in a wall's body for the wall's layers to be
+/// cut round it (Q6826).
+const LAYER_CUT_INTO_IN: f64 = 0.5;
+/// How far past a wall's end, bottom or top (inches) a door's or window's frame may stand and its
+/// rough opening still take in the wall's edge: the most a rough opening allowance is.
+const LAYER_CUT_REACH_IN: f64 = 12.0;
+
+/// A door's or window's rough opening allowance (Q6727, Q6741): across its width (half each side)
+/// and over its head, drawing units, and why (a door frame's rule).
+fn ro_allowance(r: &Rules, k: f64) -> impl Fn(&AtWall) -> (f64, f64, Option<String>) + '_ {
+    let aw = r.num("framing.ro_width_in", 0.5).clamp(0.0, 12.0) * k;
+    let ah = r.num("framing.ro_height_in", 0.5).clamp(0.0, 12.0) * k;
+    move |x: &AtWall| {
+        if x.what != "door" {
+            return (aw, ah, None);
+        }
+        match door_frame(r, x.frame.as_deref()) {
+            Some((jamb, head, why)) => (2.0 * jamb * k, head * k, Some(why)),
+            None => (aw, ah, None),
+        }
+    }
+}
+
+/// `w` with every opening its layers are cut at (Q6826): the openings it is built with and the
+/// rough opening of each door and window it hosts, as its stud layout frames it, so a window set
+/// in a wall built solid there (or standing off the gap the wall was built with) has its board,
+/// sheathing, batts, furring and finish stopped round it too. Openings that overlap are one.
+/// `past_ends`: a rough opening keeps its part past the wall's ends (the stud bays its batts fill
+/// follow the studs, which stand on the wall's line past its end at an opening, Q6792).
+pub(super) fn with_unit_openings(w: &Wall, units: &InWallIndex, r: &Rules, k: f64, past_ends: bool) -> Wall {
+    // A door or window just past its end (in the gap between two pieces of a wall, or under a wall
+    // built over its head) takes the wall's end in its rough opening as much as the other piece's
+    // (their allowance); a frame set towards one face
+    // (in the sheathing plane) with its centreline outside the wall's middle still stands in its
+    // body: the layers are cut round both.
+    let pad = LAYER_CUT_REACH_IN * k;
+    let reach = Wall { s0: w.s0 - pad, s1: w.s1 + pad, zf: w.zf - pad, zt: w.zt + pad, ..w.clone() };
+    let at: Vec<AtWall> = units_on(&reach, units, k)
+        .into_iter()
+        .map(|mut x| {
+            x.hosted |= x.into >= LAYER_CUT_INTO_IN * k;
+            x
+        })
+        .collect();
+    if at.is_empty() {
+        return w.clone();
+    }
+    let allow = ro_allowance(r, k);
+    let mut holes = w.holes.clone();
+    let bounds = if past_ends { (f64::NEG_INFINITY, f64::INFINITY) } else { (w.s0, w.s1) };
+    holes.extend(rough_openings(w, &at, &allow, 0.0, bounds).into_iter().map(|o| o.h));
+    Wall { holes: one_per_place(holes), ..w.clone() }
+}
+
+/// Openings that overlap made one (the rectangle round both), so no area is taken out twice.
+fn one_per_place(mut holes: Vec<Hole>) -> Vec<Hole> {
+    holes.truncate(MAX_PER_WALL);
+    let mut out: Vec<Hole> = Vec::with_capacity(holes.len());
+    while let Some(mut h) = holes.pop() {
+        // Grow it by each one it overlaps until it overlaps none left.
+        loop {
+            let before = holes.len();
+            holes.retain(|o| {
+                if o.overlap(h.s0, h.s1, h.z0, h.z1) > 0.0 {
+                    h = Hole { s0: h.s0.min(o.s0), s1: h.s1.max(o.s1), z0: h.z0.min(o.z0), z1: h.z1.max(o.z1) };
+                    false
+                } else {
+                    true
+                }
+            });
+            let grown = out.iter().position(|o| o.overlap(h.s0, h.s1, h.z0, h.z1) > 0.0);
+            if let Some(i) = grown {
+                let o = out.swap_remove(i);
+                h = Hole { s0: h.s0.min(o.s0), s1: h.s1.max(o.s1), z0: h.z0.min(o.z0), z1: h.z1.max(o.z1) };
+                continue;
+            }
+            if holes.len() == before {
+                break;
+            }
+        }
+        out.push(h);
+    }
+    out.sort_by(|a, b| a.s0.total_cmp(&b.s0).then(a.z0.total_cmp(&b.z0)));
+    out
 }
 
 /// A door frame's allowance (Q6741): how far the stud face stands past each leaf edge and the
@@ -3418,9 +3508,9 @@ fn batts(
         if sb - sa < 1.0 * k {
             continue;
         }
-        let gross = (sb - sa) * (z1 - z0);
-        let open: f64 = w.holes.iter().map(|h| h.overlap(sa, sb, z0, z1)).sum();
-        let net = (gross - open) / (upf * upf);
+        // The bay less the openings in it: the batt is cut to what is left (Q6826).
+        let left = minus_holes(sa, sb, z0, z1, &w.holes);
+        let net = left.iter().map(|(a, b, c, e)| (b - a) * (e - c)).sum::<f64>() / (upf * upf);
         if net < 0.5 {
             continue;
         }
@@ -3429,7 +3519,9 @@ fn batts(
         p.size = inches_text(depth_in);
         p.area_sf = net;
         p = p.with("r_value", rv.clone(), r_src.clone()).computed("bay_in", num_text((sb - sa) / k));
-        p.blocks.push(w.block(sa, sb, pl.off, pl.depth * 0.98, z0, z1));
+        for (ra, rb, rc, re) in left {
+            p.blocks.push(w.block(ra, rb, pl.off, pl.depth * 0.98, rc, re));
+        }
         let bi = batch.push(p);
         batch.link(bi, *ia);
         batch.link(bi, *ib);
@@ -4395,6 +4487,7 @@ mod tests {
             z: 0.0,
             handle: Handle(0x50),
             guest: false,
+            bare_walls: false,
         };
         let ceiling = |o: Vec<Vec2>, z: f64| CeilingEl::new("L1".into(), vec![o], z);
         let mut r = Rules::default();
@@ -4527,6 +4620,7 @@ mod tests {
             z: 0.0,
             handle: Handle(0x50),
             guest: false,
+            bare_walls: false,
         };
         let ceiling = |h: u64, o: Vec<Vec2>, z: f64, soffit: bool| {
             let mut c = CeilingEl::new("L1".into(), vec![o], z);
@@ -4627,6 +4721,7 @@ mod tests {
             z: 0.0,
             handle: Handle(0x50),
             guest: false,
+            bare_walls: false,
         };
         let wt = cadaddy_walk3d::WallType {
             name: "P9".into(),
@@ -5049,6 +5144,7 @@ mod tests {
             z: 0.0,
             handle: Handle(0x51),
             guest,
+            bare_walls: false,
         };
         let headers = |p: &[Piece]| -> Vec<(String, f64, f64, f64, f64, Option<String>)> {
             let mut v: Vec<_> = p
@@ -5420,5 +5516,287 @@ mod tests {
         // A wall in the way inside the door's span: no run-on.
         let inside = cross(140.0, -60.0, 60.0);
         assert_eq!(count(&lay_all(&[a, inside], wood_2x4(), vec![door]).pieces, "header"), 0);
+    }
+
+    /// An exterior wall type: sheathing and exterior gypsum on side 1, 2x6 studs with batts in the
+    /// cavity, resilient channel and gypsum board on side 2.
+    fn exterior_2x6() -> Assembly {
+        Assembly {
+            tag: "X6".into(),
+            source: "sample legend, mark X6".into(),
+            layers: vec![
+                layer("5/8\" exterior gypsum sheathing board", 0.625, LayerSide::Side1, "board", false, None),
+                layer("1/2\" plywood sheathing", 0.5, LayerSide::Side1, "sheathing", false, None),
+                layer("2x6 wood studs @ 16\" o.c.", 5.5, LayerSide::Core, "framing", false, None),
+                layer("R-19 batt insulation", 5.5, LayerSide::Core, "insulation", true, None),
+                layer("1/2\" resilient channel @ 24\" o.c.", 0.5, LayerSide::Side2, "furring", false, None),
+                layer("5/8\" Type X gypsum board", 0.625, LayerSide::Side2, "board", false, None),
+            ],
+            ..Assembly::default()
+        }
+    }
+
+    /// Every trade's pieces of `w` with the doors and windows standing in it.
+    fn lay_layers(w: &Wall, asm: Assembly, units: Vec<(String, InWall)>) -> Vec<Piece> {
+        let wt = cadaddy_walk3d::WallType {
+            name: "P9".into(),
+            height_ft: None,
+            thickness_in: w.t,
+            from: cadaddy_walk3d::WallFrom::Pairs,
+            assembly: Some(asm.clone()),
+        };
+        let ctx = Ctx {
+            upf: 12.0,
+            rooms: Vec::new(),
+            devices: Vec::new(),
+            in_wall: InWallIndex::default(),
+            units: InWallIndex::new(units, 12.0),
+            ceilings: Vec::new(),
+            over: Default::default(),
+            focus: None,
+        };
+        let mut batch = Batch::default();
+        let all = |_: &str| true;
+        let r = Rules::default();
+        lay_wall(
+            w,
+            None,
+            &wt,
+            &asm,
+            &r,
+            &ctx,
+            1.0,
+            &mut batch,
+            &all,
+            [EndJoin::default(); 2],
+            [true, true],
+            true,
+            cladding::Run::default(),
+            &[],
+            &Look::default(),
+        );
+        batch.pieces
+    }
+
+    /// The layer pieces (board, sheathing, batts, insulation board, furring) with a block inside
+    /// the opening `[s0, s1] x [z0, z1]` of a wall along x by more than `by` along it and up it.
+    fn across(p: &[Piece], (s0, s1, z0, z1): (f64, f64, f64, f64), by: f64) -> Vec<String> {
+        p.iter()
+            .filter(|x| matches!(x.kind, "sheet" | "sheathing" | "batt" | "board" | "furring"))
+            .filter(|x| {
+                x.blocks.iter().any(|b| {
+                    let (a, e) = (b.a.x.min(b.b.x), b.a.x.max(b.b.x));
+                    e.min(s1) - a.max(s0) > by && b.z1.min(z1) - b.z0.max(z0) > by
+                })
+            })
+            .map(|x| format!("{} {}", x.kind, x.item))
+            .collect()
+    }
+
+    #[test]
+    fn every_layer_stops_at_a_windows_rough_opening() {
+        // A 20' exterior wall 10' high, a 6'x5' window at a 2' sill from 7' along: its rough
+        // opening is ½" wider and ½" taller (the framing rules' allowance).
+        let t = 7.75;
+        let window = unit("window", (84.0, 156.0), (-t / 2.0, t / 2.0), (24.0, 84.0));
+        let ro = (83.75, 156.25, 24.0, 84.5);
+        let ro_sf = (ro.1 - ro.0) * (ro.3 - ro.2) / 144.0;
+        // Built solid there (the window set in it later) and built with the window's gap.
+        let solid = Wall { t, ..wall(20.0, Vec::new()) };
+        let gap = Wall { t, ..wall(20.0, vec![Hole { s0: 84.0, s1: 156.0, z0: 24.0, z1: 84.0 }]) };
+        // Its frame set out towards side 1 (in the sheathing plane): its centreline outside the
+        // wall's middle, 3½" of it in the wall's body.
+        let set_out = unit("window", (84.0, 156.0), (t / 2.0 - 3.5, t / 2.0 + 5.0), (24.0, 84.0));
+        for (name, w, u) in [("solid", solid.clone(), &window), ("gap", gap, &window), ("set out", solid, &set_out)] {
+            let p = lay_layers(&w, exterior_2x6(), vec![u.clone()]);
+            for kind in ["sheet", "sheathing", "batt", "furring"] {
+                assert!(count(&p, kind) > 0, "{name}: no {kind}");
+            }
+            let through = across(&p, ro, 0.25);
+            assert!(through.is_empty(), "{name}: layer pieces across the window: {through:?}");
+            // Each board and sheathing layer covers the wall less the opening.
+            for (kind, face) in [("sheet", "side 1"), ("sheet", "side 2"), ("sheathing", "side 1")] {
+                let area: f64 = p.iter().filter(|x| x.kind == kind && has(x, "face", face)).map(|x| x.area_sf).sum();
+                assert!((area - (200.0 - ro_sf)).abs() < 0.05, "{name}: {kind} {face} {area} sf, want {}", 200.0 - ro_sf);
+            }
+            // The batts below the sill and over the head of the bays the window stands in.
+            let cut: Vec<&Piece> = p.iter().filter(|x| x.kind == "batt" && x.blocks.len() > 1).collect();
+            assert!(!cut.is_empty(), "{name}: no batt cut round the window");
+            for b in &cut {
+                assert!(
+                    b.blocks
+                        .iter()
+                        .all(|k| k.z1 <= ro.2 + 1e-6 || k.z0 >= ro.3 - 1e-6 || k.a.x.max(k.b.x) <= ro.0 + 1e-6 || k.a.x.min(k.b.x) >= ro.1 - 1e-6),
+                    "{name}: {:?}",
+                    b.blocks
+                );
+            }
+        }
+        // A wall built over a door's head as its own piece: the frame's head allowance (an
+        // assumed hollow metal frame: 2" over the leaf) is cut out of its board too.
+        let door = unit("door", (60.0, 96.0), (-t / 2.0, t / 2.0), (0.0, 84.0));
+        let over = Wall { t, zf: 84.0, s0: 48.0, s1: 108.0, ..wall(20.0, Vec::new()) };
+        let p = lay_layers(&over, exterior_2x6(), vec![door]);
+        assert!(count(&p, "sheet") > 0);
+        let through = across(&p, (58.875, 97.125, 84.0, 86.0), 0.25);
+        assert!(through.is_empty(), "board over the door's head: {through:?}");
+        // A window standing beside the wall (a layer built apart) is not this wall's opening.
+        let beside = unit("window", (84.0, 156.0), (t / 2.0 + 0.5, t / 2.0 + 3.0), (24.0, 84.0));
+        let p = lay_layers(&Wall { t, ..wall(20.0, Vec::new()) }, exterior_2x6(), vec![beside]);
+        let area: f64 = p.iter().filter(|x| x.kind == "sheet" && has(x, "face", "side 2")).map(|x| x.area_sf).sum();
+        assert!((area - 200.0).abs() < 0.05, "{area}");
+    }
+
+    /// The layer pieces whose boxes stand in a door's or window's rough opening (its frame plus
+    /// the framing allowance) by more than ¼" along it and up it, within 6" of its line: by
+    /// opening kind, (openings with one, pieces, by piece kind).
+    fn crossing(d: &Drawing, k: f64) -> BTreeMap<String, (usize, usize, BTreeMap<String, usize>)> {
+        let ro: Vec<(String, UnitLine, f64, f64, f64, f64)> = d
+            .model
+            .iter()
+            .filter_map(|e| {
+                let part = crate::cmd::wallgen::made_as(e).filter(|p| matches!(p.as_str(), "door" | "window"))?;
+                let u = unit_of(e, &part)?;
+                let l = u.line?;
+                let n = l.u.perp();
+                let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
+                for v in &u.pts {
+                    let x = Vec2::new(v.x, v.y) - l.p;
+                    if x.dot(n).abs() <= l.half + 1e-6 {
+                        a = a.min(x.dot(l.u));
+                        b = b.max(x.dot(l.u));
+                    }
+                }
+                Some((part, l, a - 0.25 * k, b + 0.25 * k, u.lo.z, u.hi.z + 0.5 * k))
+            })
+            .collect();
+        let mut out: BTreeMap<String, (usize, usize, BTreeMap<String, usize>)> = BTreeMap::new();
+        let mut hit: Vec<BTreeSet<Handle>> = vec![BTreeSet::new(); ro.len()];
+        let mut kinds: HashMap<Handle, String> = HashMap::new();
+        for e in d.model.iter().filter(|e| crate::cmd::tradeatoms::is_trade_piece(e)) {
+            let Some(kind) = crate::cmd::bimlook::made_tag(e, "part").and_then(|p| p.strip_prefix("atom:")) else { continue };
+            if !matches!(kind, "sheet" | "sheathing" | "batt" | "board" | "furring") {
+                continue;
+            }
+            let EntityKind::Mesh(m) = &e.kind else { continue };
+            let Some(bx) = boxes(m) else { continue };
+            for b in &bx {
+                let mid = (b.a + b.b) * 0.5;
+                for (i, (_, l, s0, s1, z0, z1)) in ro.iter().enumerate() {
+                    let d = b.b - b.a;
+                    let len = d.len();
+                    if len < 1e-9 || (d.x * l.u.y - d.y * l.u.x).abs() / len > 0.1 || ((mid - l.p).dot(l.u.perp())).abs() > 6.0 * k {
+                        continue;
+                    }
+                    let (sa, sb) = ((b.a - l.p).dot(l.u), (b.b - l.p).dot(l.u));
+                    if sa.max(sb).min(*s1) - sa.min(sb).max(*s0) > 0.26 * k && b.z1.min(*z1) - b.z0.max(*z0) > 0.26 * k {
+                        hit[i].insert(e.handle);
+                        kinds.insert(e.handle, format!("{}/{kind}", crate::cmd::tradeatoms::trade_of(e).unwrap_or_default()));
+                    }
+                }
+            }
+        }
+        for ((part, ..), h) in ro.iter().zip(&hit) {
+            let o = out.entry(part.clone()).or_default();
+            if !h.is_empty() {
+                o.0 += 1;
+            }
+        }
+        // The first hits of each opening kind, with the host wall as the layout reads it.
+        if std::env::var("Q6826_DBG").is_ok() {
+            let units: Vec<(String, InWall)> = d
+                .model
+                .iter()
+                .filter_map(|e| {
+                    let part = crate::cmd::wallgen::made_as(e).filter(|p| matches!(p.as_str(), "door" | "window"))?;
+                    Some((crate::cmd::bspec::made_level(e).unwrap_or_default(), unit_of(e, &part)?))
+                })
+                .collect();
+            let units = InWallIndex::new(units, 12.0 * k);
+            let mut shown = 0;
+            for ((part, l, s0, s1, z0, z1), h) in ro.iter().zip(&hit) {
+                if h.is_empty() || shown >= 6 {
+                    continue;
+                }
+                shown += 1;
+                eprintln!("{part} at {:?} u {:?} half {:.2} ro s {:.2}..{:.2} z {:.2}..{:.2}", l.p, l.u, l.half, s0, s1, z0, z1);
+                for x in h.iter().take(4) {
+                    let Some(e) = d.entity(*x) else { continue };
+                    let pr = props::read(&e.common.xdata);
+                    let host = pr.get("host").map(Prop::text).unwrap_or_default();
+                    eprintln!(
+                        "  piece {x:?} {} face {} host {host}",
+                        kinds.get(x).cloned().unwrap_or_default(),
+                        pr.get("face").map(Prop::text).unwrap_or_default()
+                    );
+                    if let EntityKind::Mesh(m) = &e.kind {
+                        for b in boxes(m).unwrap_or_default().iter().take(8) {
+                            let (sa, sb) = ((b.a - l.p).dot(l.u), (b.b - l.p).dot(l.u));
+                            eprintln!(
+                                "    box s {:.2}..{:.2} z {:.2}..{:.2} across {:.2}",
+                                sa.min(sb),
+                                sa.max(sb),
+                                b.z0,
+                                b.z1,
+                                ((b.a + b.b) * 0.5 - l.p).dot(l.u.perp())
+                            );
+                        }
+                    }
+                    let Some(w) = d.model.iter().find(|w| format!("{:X}", w.handle.0) == host).and_then(|w| read_wall(w)) else { continue };
+                    eprintln!(
+                        "    wall t {:.2} s {:.2}..{:.2} z {:.2}..{:.2} o {:?} u {:?} holes {:?}",
+                        w.t, w.s0, w.s1, w.zf, w.zt, w.o, w.u, w.holes
+                    );
+                    for a in units_on(&w, &units, k) {
+                        eprintln!("    unit {} hosted {} {:?}", a.what, a.hosted, a.h);
+                    }
+                }
+            }
+        }
+        let mut seen: BTreeSet<Handle> = BTreeSet::new();
+        for ((part, ..), h) in ro.iter().zip(&hit) {
+            for x in h {
+                if seen.insert(*x) {
+                    let o = out.entry(part.clone()).or_default();
+                    o.1 += 1;
+                    *o.2.entry(kinds.get(x).cloned().unwrap_or_default()).or_default() += 1;
+                }
+            }
+        }
+        for (part, ..) in &ro {
+            out.entry(format!("{part}s")).or_default().0 += 1;
+        }
+        out
+    }
+
+    /// A built model's layer pieces across its openings, as built and laid again (Q6826).
+    #[test]
+    #[ignore]
+    fn probe_layers_across_openings() {
+        let Ok(path) = std::env::var("Q6826_CDY") else { return };
+        crate::cmd::file::set_io(crate::cmd::file::IoHooks {
+            read: |b, n| cadaddy_io::read(b, n).map_err(|e| e.to_string()),
+            write: |d, n| cadaddy_io::write(d, n).map_err(|e| e.to_string()),
+            plot: None,
+            read_pdf: None,
+            read_dwf: None,
+            write_dwfx: None,
+        });
+        let mut s = crate::Session::new();
+        let o = s.execute("open", &serde_json::json!({"path": path}));
+        eprintln!("open: {}", o.map(|v| v.to_string().chars().take(200).collect::<String>()).unwrap_or_else(|e| e.to_string()));
+        let k = 1.0;
+        eprintln!("as built: {:?}", crossing(s.doc().unwrap_or(&Drawing::default()), k));
+        let t = web_time::Instant::now();
+        let r = s.execute("bim.atoms.build", &serde_json::json!({"trades": ["framing", "insulation", "drywall", "cladding", "finishes"]}));
+        eprintln!(
+            "laid again {:.1} s: {}",
+            t.elapsed().as_secs_f64(),
+            r.map(|v| format!("pieces {} byTrade {}", v["pieces"], v["byTrade"])).unwrap_or_else(|e| e.to_string())
+        );
+        eprintln!("laid again: {:?}", crossing(s.doc().unwrap_or(&Drawing::default()), k));
+        if let Ok(out) = std::env::var("Q6826_SAVE") {
+            eprintln!("save: {:?}", s.execute("saveas", &serde_json::json!({"path": out})).map(|_| ()));
+        }
     }
 }

@@ -2073,23 +2073,36 @@ fn built_model(s: &Session, lines: &mut Vec<Line>, pieces: &TradePieces) -> Resu
         if part != "roof" {
             continue;
         }
-        // The roof's plan area as built (its outline), else the meshes' XY footprint.
-        let area = tagged(handles, "area").unwrap_or_else(|| roof_mesh_area(d, handles, upf));
-        if area > 0.0 {
-            add(
-                lines,
-                Line {
-                    trade: "architecture",
-                    category: "roofs".into(),
-                    item: "Roof area".into(),
-                    unit: "sq ft",
-                    net: area,
-                    status: "model",
-                    level: level.clone(),
-                    elements: handles.clone(),
-                    ..Line::default()
-                },
-            );
+        // By provenance: a roof no roof plan gave (derived from the storeys' plates, Q6772) is
+        // never counted as drawn.
+        let mut by_made: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+        for h in handles {
+            let made = cadaddy_doc::Handle::parse_hex(h)
+                .and_then(|h| d.entity(h))
+                .and_then(|e| super::provenance::of_element(e))
+                .map_or("", |(m, _)| made_of(m.as_str()));
+            by_made.entry(made).or_default().push(h.clone());
+        }
+        for (made, hs) in by_made {
+            // The roof's plan area as built (its outline), else the meshes' XY footprint.
+            let area = tagged(&hs, "area").unwrap_or_else(|| roof_mesh_area(d, &hs, upf));
+            if area > 0.0 {
+                add(
+                    lines,
+                    Line {
+                        trade: "architecture",
+                        category: "roofs".into(),
+                        item: "Roof area".into(),
+                        unit: "sq ft",
+                        net: area,
+                        status: "model",
+                        level: level.clone(),
+                        elements: hs,
+                        made,
+                        ..Line::default()
+                    },
+                );
+            }
         }
     }
 

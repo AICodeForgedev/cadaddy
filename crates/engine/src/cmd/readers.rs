@@ -219,6 +219,7 @@ fn current_plan(s: &Session, level: Option<&str>) -> Result<Option<(super::print
                 label_at: None,
                 spot: String::new(),
                 template: f("typical_view"),
+                registration: f("typical_view_fit"),
                 circuit_basis: f("circuit_basis"),
                 circuit_review: String::new(),
                 hoistway: String::new(),
@@ -1349,12 +1350,30 @@ fn run_elec_devices(s: &mut Session, p: &Value) -> Result<Value> {
     let rows: Vec<String> = spec.as_ref().map(|sp| sp.schedule.rows.iter().map(|r| r.mark.trim().to_ascii_uppercase()).collect()).unwrap_or_default();
     let claimed = |t: &str| rows.contains(&t.trim().to_ascii_uppercase());
     let mut found: Vec<Found> = Vec::new();
+    // Lettering written one glyph per text (a seal's ring, a spaced-out title) is no mark, nor a
+    // symbol the import made round one of its letters (Q6797).
+    let texts = super::perceive::texts(&ents);
+    let spelled = {
+        let mut glyphs: Vec<super::spelled::Glyph> =
+            texts.iter().map(|(_, v, at, h)| super::spelled::Glyph { value: v.clone(), at: *at, height: *h }).collect();
+        for e in &ents {
+            let cadaddy_doc::EntityKind::Insert(ins) = &e.kind else { continue };
+            if let Some(a) = ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case("TAG")) {
+                glyphs.push(super::spelled::Glyph { value: a.text.value.clone(), at: a.text.insert.xy(), height: a.text.height });
+            }
+        }
+        super::spelled::Spelled::of(&glyphs)
+    };
     // A symbol block holding its lettering beside the symbol: the device is where its shape is
     // drawn, not at the block's insert point (Q6604).
     let mut shapes = super::symbolshape::BlockShapes::new(d);
     for e in &ents {
         let cadaddy_doc::EntityKind::Insert(ins) = &e.kind else { continue };
-        let Some(tag) = ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case("TAG")).map(|a| a.text.value.trim().to_string()) else { continue };
+        let Some(attr) = ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case("TAG")) else { continue };
+        let tag = attr.text.value.trim().to_string();
+        if spelled.word_at(&tag, attr.text.insert.xy(), attr.text.height).is_some() {
+            continue;
+        }
         if type_tag(&tag) && found.len() < MAX_DEVICES {
             found.push((tag, shapes.spot(ins).unwrap_or_else(|| ins.insert.xy()), e.handle, "symbol"));
         }
@@ -1371,8 +1390,13 @@ fn run_elec_devices(s: &mut Session, p: &Value) -> Result<Value> {
             found.push((mark, at, h, "tag"));
         }
     }
-    for (h, t, at, height) in super::perceive::texts(&ents) {
-        if taken.contains(&h) || !type_tag(&t) || claimed(&t) || near_symbol(&found, &t, at, height.max(1e-9)) {
+    // One text written several times at one point (the PDF's hidden text and its copies) is one.
+    let copies = super::spelled::later_copies(&texts.iter().map(|(_, v, at, h)| (v.as_str(), *at, *h)).collect::<Vec<_>>());
+    for ((h, t, at, height), copy) in texts.into_iter().zip(copies) {
+        if copy || taken.contains(&h) || !type_tag(&t) || claimed(&t) || near_symbol(&found, &t, at, height.max(1e-9)) {
+            continue;
+        }
+        if spelled.word_at(&t, at, height).is_some() {
             continue;
         }
         if found.len() >= MAX_DEVICES {
@@ -1675,6 +1699,10 @@ pub struct ReadDevice {
     /// type. Empty: read for its own room (its floor's plan, or a view of its own room).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub template: String,
+    /// How its view was laid into its room (stamped from a typical or one-room view): the turn,
+    /// the fit's residual on the room's linework, a symmetric room's other turn and what chose.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub registration: String,
     /// Where its circuit and switch leg came from when its typical view's labels gave way: its
     /// room's own floor plan tags it (that floor's panel), the view's labels kept in the note.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1690,6 +1718,16 @@ pub struct ReadDevice {
     pub hoistway: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hoistway_view: String,
+}
+
+impl ReadDevice {
+    /// The mark printed by its symbol, its tag (Q6684): none for a device found by its drawing
+    /// alone, whose `tag` is only its kind's name (`RECEPTACLE`, `DATA_OUTLET`), printed nowhere.
+    pub fn printed_mark(&self) -> Option<&str> {
+        let tag = self.tag.trim();
+        let kind_name = self.symbol.is_some() && tag.eq_ignore_ascii_case(self.kind.trim());
+        (!tag.is_empty() && !kind_name).then_some(tag)
+    }
 }
 
 /// What the symbol table says of a device found by its drawing ([`super::symtable`]).
@@ -1898,6 +1936,10 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         };
         let mut e = cadaddy_walk3d::tags::ElementTag { id, kind: kind.replace(' ', "_"), level: level.clone(), at_ft, ..Default::default() };
         e.set("type", tag, "plan");
+        // The mark printed by its symbol is its tag too, its sheet the source (Q6684).
+        if let Some(mark) = dv.printed_mark() {
+            e.set("tag", mark, "plan");
+        }
         let item = match read {
             "" | "device" => device_item(tag),
             "wall luminaire" => format!("luminaire {tag}"),
@@ -1930,6 +1972,9 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         // (the view's labels in the note), or its view's label asked about.
         if !dv.template.is_empty() {
             e.set("typical_view", dv.template.clone(), "plan");
+        }
+        if !dv.registration.is_empty() {
+            e.set("typical_view_fit", dv.registration.clone(), "plan");
         }
         if !dv.circuit_basis.is_empty() {
             e.set("circuit_basis", dv.circuit_basis.clone(), "plan");

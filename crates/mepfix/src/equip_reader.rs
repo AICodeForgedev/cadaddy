@@ -779,7 +779,8 @@ const MAX_ROW_TAGS: usize = 50;
 /// The tags one row's tag cell names: itself, else each of a list (`WH-4,5,6`, `WH-4, WH-5 & WH-6`:
 /// a number alone takes the first tag's letters) or a range (`WH-4 THRU 6`, `P-1 THROUGH P-4`).
 pub fn row_tags(cell: &str) -> Vec<String> {
-    let t = cell.trim().to_ascii_uppercase();
+    // The tag without the quotes or brackets it may be printed in (Q6745).
+    let t = cadaddy_walk3d::marks::bare_mark(cell).to_ascii_uppercase();
     // `WH-4` → (`WH-`, `4`): its letters and the number after them.
     let split = |tag: &str| -> Option<(String, String)> {
         let i = tag.char_indices().rev().take_while(|(_, c)| c.is_ascii_digit()).last().map(|(i, _)| i)?;
@@ -856,7 +857,7 @@ fn mechanical_equipment_title(title: &str) -> bool {
 
 /// A tag as schedules print one: letters, then a number (`RTU-1`, `EF1`, `AC-2A`).
 pub fn tag_shaped(s: &str) -> bool {
-    let t = s.trim().to_ascii_uppercase();
+    let t = cadaddy_walk3d::marks::bare_mark(s).to_ascii_uppercase();
     let letters: String = t.chars().take_while(char::is_ascii_alphabetic).collect();
     let rest = t.get(letters.len()..).unwrap_or("").trim_start_matches(['-', ' ']);
     (1..=5).contains(&letters.len())

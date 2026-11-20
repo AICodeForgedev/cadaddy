@@ -144,7 +144,7 @@ impl Read {
 /// The tags one schedule row names: its tag, and each tag of a row two units share
 /// (`FC/CU-2` → `FC-2`, `CU-2`: the indoor and outdoor sections of one split system).
 pub(crate) fn tag_variants(tag: &str) -> Vec<String> {
-    let t = tag.trim().to_ascii_uppercase();
+    let t = cadaddy_walk3d::marks::bare_mark(tag).to_ascii_uppercase();
     if !t.contains('/') {
         return vec![t];
     }
@@ -179,7 +179,8 @@ pub(crate) struct Txt {
 pub(crate) fn plan_texts(d: &Drawing) -> Vec<Txt> {
     let mut out = Vec::new();
     let mut push = |v: &str, at: cadaddy_geom::Vec2, h: f64| {
-        let v = v.trim();
+        // A tag lettered in quotes or brackets is the mark inside them (Q6745).
+        let v = cadaddy_walk3d::marks::bare_mark(v);
         if !v.is_empty() && at.is_finite() && h.is_finite() && h > 0.0 && out.len() < MAX_ITEMS {
             out.push(Txt { value: v.to_ascii_uppercase(), at: [at.x, at.y], h });
         }

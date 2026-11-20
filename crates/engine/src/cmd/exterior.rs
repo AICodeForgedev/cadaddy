@@ -145,6 +145,18 @@ pub(crate) fn pitch(t: &str) -> Option<f64> {
         let n: String = a.chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<Vec<_>>().into_iter().rev().collect();
         return n.parse::<f64>().ok().map(|n| n / 12.0).filter(|v| (0.0..=3.0).contains(v));
     }
+    // `2 / 12 SLOPE`, `4/12 PITCH`: rise over a 12 run, named a slope or pitch (a bare `n/12`
+    // is no inch fraction a drawing prints, but say so to be sure).
+    if (up.contains("SLOPE") || up.contains("PITCH"))
+        && let Some(i) = up.find("/12")
+        && !up.get(i + 3..).and_then(|r| r.chars().next()).is_some_and(|c| c.is_ascii_digit())
+    {
+        let n: String =
+            up.get(..i).unwrap_or("").chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<Vec<_>>().into_iter().rev().collect();
+        if let Some(v) = n.parse::<f64>().ok().map(|n| n / 12.0).filter(|v| *v > 0.0 && *v <= 3.0) {
+            return Some(v);
+        }
+    }
     if let Some(i) = up.find('%') {
         let n: String = up[..i].chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<Vec<_>>().into_iter().rev().collect();
         return n.parse::<f64>().ok().map(|n| n / 100.0).filter(|v| (0.0..=3.0).contains(v));
@@ -1299,20 +1311,89 @@ pub(crate) fn area_member(t: &str, sheet: &str) -> Option<cadaddy_walk3d::AreaMe
     })
 }
 
+/// A line of a note this many of its heights under the line above it, at most, is the same note
+/// ([`stacked_notes`], Q6822).
+const STACKED_LINE_HEIGHTS: f64 = 4.0;
+/// Lines of either kind [`stacked_notes`] pairs, at most (hostile drawings).
+const MAX_STACKED_LINES: usize = 2_000;
+
+/// The notes a plan prints over two lines, a member over its spacing (`2X8 JOISTS` over
+/// `@16" OC.`, Q6822), each as one text with where its lower line is: each line that starts with
+/// its spacing (`@`, which never starts a note of its own) and names no member, after the nearest
+/// line above it that names a sawn member and no spacing, as tall as it (within a quarter), no
+/// more than [`STACKED_LINE_HEIGHTS`] of its height over it and overlapping it across (within a
+/// height). An upper line joins one lower line at most.
+fn stacked_notes(d: &Drawing, ents: &[&Arc<Entity>]) -> Vec<(String, Vec2)> {
+    let lines: Vec<(String, Bounds2, f64, Vec2)> = ents
+        .iter()
+        .filter_map(|e| {
+            let (t, h, at) = match &e.kind {
+                EntityKind::Text(t) => (t.value.trim().to_string(), t.height, t.justify_point()),
+                _ => return None,
+            };
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            (h.is_finite() && h > 0.0 && !b.is_empty() && !t.is_empty()).then_some((t.to_ascii_uppercase(), b, h, at))
+        })
+        .take(MAX_FRAMING_NOTES)
+        .collect();
+    let names_member = |t: &str| super::tradeatoms::sawn(t).is_some_and(|s| s.2.is_some());
+    let lower: Vec<usize> =
+        (0..lines.len()).filter(|i| lines.get(*i).is_some_and(|l| l.0.starts_with('@') && !names_member(&l.0))).take(MAX_STACKED_LINES).collect();
+    let upper: Vec<usize> =
+        (0..lines.len()).filter(|i| lines.get(*i).is_some_and(|l| !l.0.contains('@') && names_member(&l.0))).take(MAX_STACKED_LINES).collect();
+    let mut used = vec![false; lines.len()];
+    let mut out = Vec::new();
+    for i in lower {
+        let Some((t, b, h, at)) = lines.get(i) else { continue };
+        let best = upper
+            .iter()
+            .filter(|j| !used.get(**j).copied().unwrap_or(true))
+            .filter_map(|j| lines.get(*j).map(|u| (*j, u)))
+            .filter(|(_, (_, ub, uh, _))| {
+                let dy = ub.center().y - b.center().y;
+                (uh - h).abs() <= 0.25 * h.max(*uh)
+                    && dy > 0.5 * h
+                    && dy <= STACKED_LINE_HEIGHTS * h
+                    && ub.min.x <= b.max.x + h
+                    && ub.max.x >= b.min.x - h
+            })
+            .min_by(|a, b2| (a.1.1.center().y - b.center().y).total_cmp(&(b2.1.1.center().y - b.center().y)));
+        if let Some((j, (ut, ..))) = best {
+            if let Some(u) = used.get_mut(j) {
+                *u = true;
+            }
+            out.push((format!("{ut} {t}"), *at));
+        }
+    }
+    out
+}
+
 /// A floor's framing as the notes in `regions` (its framing plans, `(sheet, area)` each) say: the
 /// floor's typical framing note (`TYP.`, `U.N.O.`) before the others, one giving the depth and
 /// spacing before one giving either; what that note leaves out from another note of the same
 /// member; the trade rules' usual values for what none gives. None when no note names a truss or
-/// joist with its depth or spacing.
-pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], level: &str) -> Option<RoofFraming> {
+/// joist with its depth or spacing. The members its notes label over areas, a note printed over
+/// two lines among them ([`stacked_notes`]), never from inside `other_views` (another view of
+/// its sheets, an enlarged plan of a stair: its notes label that part, Q6822).
+pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], other_views: &[Bounds2], level: &str) -> Option<RoofFraming> {
     let rule = framing_rule();
     let mut notes: Vec<(String, Option<f64>, Option<f64>, bool, String)> = Vec::new();
     // The other members its notes label over areas (Q6742), with how often each is printed.
     let mut areas: Vec<(cadaddy_walk3d::AreaMember, usize, usize)> = Vec::new();
+    let mut add_area = |m: cadaddy_walk3d::AreaMember| {
+        let same = |x: &cadaddy_walk3d::AreaMember| x.size == m.size && x.spacing_in == m.spacing_in && x.plies == m.plies;
+        let k = areas.len();
+        if let Some(a) = areas.iter_mut().find(|a| same(&a.0)) {
+            a.1 += 1;
+        } else if k < 64 {
+            areas.push((m, 1, k));
+        }
+    };
+    let elsewhere = |p: Vec2| other_views.iter().take(256).any(|v| v.contains(p));
     let mut looked = 0usize;
     for (sheet, b) in regions.iter().take(64) {
         let ents = objects_in(d, b);
-        for (_, t, _, _) in texts(&ents) {
+        for (_, t, at, _) in texts(&ents) {
             looked += 1;
             if looked > MAX_FRAMING_NOTES || notes.len() >= 1000 {
                 break;
@@ -1320,14 +1401,13 @@ pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], lev
             if let Some((member, depth, spacing, typical)) = floor_framing_note(&rule, &t) {
                 notes.push((member, depth, spacing, typical, format!("{sheet}: {}", t.chars().take(120).collect::<String>())));
             }
-            if let Some(m) = area_member(&t, sheet) {
-                let same = |x: &cadaddy_walk3d::AreaMember| x.size == m.size && x.spacing_in == m.spacing_in && x.plies == m.plies;
-                let k = areas.len();
-                if let Some(a) = areas.iter_mut().find(|a| same(&a.0)) {
-                    a.1 += 1;
-                } else if k < 64 {
-                    areas.push((m, 1, k));
-                }
+            if let Some(m) = area_member(&t, sheet).filter(|_| !elsewhere(at)) {
+                add_area(m);
+            }
+        }
+        for (t, at) in stacked_notes(d, &ents) {
+            if let Some(m) = area_member(&t, sheet).filter(|_| !elsewhere(at)) {
+                add_area(m);
             }
         }
     }
@@ -1531,7 +1611,7 @@ fn slab(poly: &[Vec2], top: &dyn Fn(Vec2) -> f64, t: f64) -> Option<Mesh> {
 /// glass and materials. The counts.
 pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let upf = units(sp);
-    let (ext, notes, corrections) = with_plan_roofs(d, sp);
+    let PlanRoofs { ext, notes, corrections, made } = with_plan_roofs(d, sp);
     for (layer, color) in [("3D-Roofs", 33), ("3D-Parapets", 8), ("3D-Equipment", 252)] {
         if d.layer(layer).is_none() {
             d.layers.push(cadaddy_doc::Layer { name: layer.into(), color: cadaddy_doc::color::Color::Index(color), ..cadaddy_doc::Layer::default() });
@@ -1583,17 +1663,15 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         let bear = framing.map_or(z0, |f| bearing_ft(f, level.elevation_ft) * upf);
         let top = |p: Vec2| z0 + rise(p);
         let plan_area = cadaddy_geom::shoelace(&poly).abs() / (upf * upf);
+        let mut x = measured(tag("roof", &level.name, &r.name), "area", plan_area);
+        // A roof no roof plan gave (Q6772): derived from the storeys' plates, never passed off
+        // as drawn.
+        if let Some((_, _, basis)) = made.iter().find(|(l, n, _)| l.eq_ignore_ascii_case(&r.level) && *n == r.name) {
+            x.extend(super::provenance::tags(cadaddy_walk3d::Made::Derived, basis));
+        }
         if let Some(m) = slab(&poly, &top, thick)
             && !m.faces.is_empty()
-            && let Ok(h) = d.add(
-                &Space::Model,
-                Common {
-                    layer: "3D-Roofs".into(),
-                    xdata: measured(tag("roof", &level.name, &r.name), "area", plan_area).into(),
-                    ..Common::default()
-                },
-                EntityKind::Mesh(m),
-            )
+            && let Ok(h) = d.add(&Space::Model, Common { layer: "3D-Roofs".into(), xdata: x.into(), ..Common::default() }, EntityKind::Mesh(m))
         {
             roofs += 1;
             for (_, c) in corrections.iter().filter(|(n, _)| *n == r.name) {
@@ -2438,19 +2516,30 @@ fn frame_roof(d: &mut Drawing, j: &FrameJob, f: &RoofFraming, rule: &FramingRule
 }
 
 /// The spec's exterior with the roofs of roof levels it has none for: read off the level's
-/// roof plan ([`read_plan`]), else a flat roof over the walls of the storey under it, moved onto
-/// the roof plan's sheet (so stacking puts it over them). What was done, as notes.
-fn with_plan_roofs(d: &Drawing, sp: &BuildingSpec) -> (Exterior, Vec<String>, Vec<(String, super::provenance::Correction)>) {
+/// roof plan ([`read_plan`]), else one over each piece of the storey under it's floor plate
+/// ([`plate_roofs`]: each building on the plan, pitched as its sheet notes), moved onto the roof
+/// plan's sheet (so stacking puts it over them); then a low roof over every part of a storey no
+/// storey above and no roof covers ([`low_roofs`], Q6772). What was done, as notes.
+fn with_plan_roofs(d: &Drawing, sp: &BuildingSpec) -> PlanRoofs {
     let upf = units(sp);
     let mut ext = sp.exterior.clone();
     let mut notes = Vec::new();
     let mut corrections = Vec::new();
+    let mut made: Vec<MadeRoof> = Vec::new();
+    let over = over_rule();
     let rect = |r: [f64; 4]| Bounds2::new(Vec2::new(r[0].min(r[2]), r[1].min(r[3])), Vec2::new(r[0].max(r[2]), r[1].max(r[3])));
     for level in sp.levels.iter().filter(|l| l.sheet.is_none() && super::wallgen::roof_level(&sp.levels, &l.name)).take(100) {
         if ext.roofs.iter().any(|r| r.level.eq_ignore_ascii_case(&level.name)) {
             continue;
         }
-        if let Some(read) = level.region.and_then(|r| read_plan(d, sp, &rect(r), &level.name)) {
+        // A roof level whose region is a storey's plan (it borrowed it, having no plan of its
+        // own) has no roof plan to read: that plan's rooms and fixtures are no roof's.
+        let borrowed = level.region.is_some()
+            && sp
+                .levels
+                .iter()
+                .any(|l| !l.name.eq_ignore_ascii_case(&level.name) && !super::wallgen::roof_level(&sp.levels, &l.name) && l.region == level.region);
+        if let Some(read) = level.region.filter(|_| !borrowed).and_then(|r| read_plan(d, sp, &rect(r), &level.name)) {
             let sq_ft: f64 = read
                 .roofs
                 .iter()
@@ -2481,30 +2570,53 @@ fn with_plan_roofs(d: &Drawing, sp: &BuildingSpec) -> (Exterior, Vec<String>, Ve
             _ => Vec2::ZERO,
         };
         let (lo, hi) = (bb.min + shift, bb.max + shift);
-        // Over the storey's floor plate as its slab has it (a stepped building's roof steps with
-        // it: B7-007), else the walls' bounding rectangle.
-        let plate = floor_plate(d, &under.name);
-        let outline: Vec<[f64; 2]> = if plate.len() >= 3 {
-            plate.iter().map(|p| [p.x + shift.x, p.y + shift.y]).collect()
-        } else {
-            vec![[lo.x, lo.y], [hi.x, lo.y], [hi.x, hi.y], [lo.x, hi.y]]
-        };
-        ext.roofs.push(Roof {
-            name: "Roof 1".into(),
-            level: level.name.clone(),
-            outline,
-            slope: None,
-            parapet_ft: sp.exterior.level_parapet(&level.name),
-            parapet_status: sp.exterior.level_parapet(&level.name).map(|_| ValueStatus::Read),
-            parapet_from: sp.exterior.level_parapet(&level.name).map(|_| FROM_ELEVATION.to_string()),
-            assembly: None,
-        });
-        notes.push(format!(
-            "{}: no roof outline read on its plan; a flat roof over {}'s {}.",
+        // Over each piece of the storey's floor plate as its slab has it (each building on the
+        // plan; a stepped building's roof steps with it: B7-007), else the walls' bounding
+        // rectangle; pitched as the sheet's notes give (a roof plan sharing the floor plan's
+        // sheet), else flat.
+        let pitch = level.region.and_then(|r| sheet_pitch(d, sp, &rect(r)));
+        let mut pieces = plate_roofs(d, &under.name, &level.name, pitch.as_ref().map(|p| p.0), &over, 1);
+        let from_plate = !pieces.is_empty();
+        if pieces.is_empty() {
+            pieces.push(Roof {
+                name: "Roof 1".into(),
+                level: level.name.clone(),
+                outline: vec![
+                    [lo.x - shift.x, lo.y - shift.y],
+                    [hi.x - shift.x, lo.y - shift.y],
+                    [hi.x - shift.x, hi.y - shift.y],
+                    [lo.x - shift.x, hi.y - shift.y],
+                ],
+                slope: None,
+                parapet_ft: None,
+                parapet_status: None,
+                parapet_from: None,
+                assembly: None,
+            });
+        }
+        let pitched = pieces.iter().any(|r| r.slope.is_some());
+        let what = format!(
+            "no roof plan read for {}: over {}'s {}{}",
             level.name,
             under.name,
-            if plate.len() >= 3 { "floor plate" } else { "walls" }
-        ));
+            if from_plate { "floor plate" } else { "walls" },
+            match (&pitch, pitched) {
+                (Some((p, t)), true) => format!(", a gable at the {:.2}:12 the sheet notes ({t}), overhanging {} ft", p * 12.0, over.overhang_ft),
+                (Some((p, t)), false) => format!(", flat (the sheet's {:.2}:12, {t}, is a flat roof's fall)", p * 12.0),
+                (None, _) => ", flat (no pitch noted)".to_string(),
+            }
+        );
+        let basis = super::provenance::rule(OVER_RULE).basis_for(&what);
+        let count = pieces.len();
+        for mut r in pieces {
+            r.outline = r.outline.iter().map(|p| [p[0] + shift.x, p[1] + shift.y]).collect();
+            r.parapet_ft = sp.exterior.level_parapet(&level.name);
+            r.parapet_status = r.parapet_ft.map(|_| ValueStatus::Read);
+            r.parapet_from = r.parapet_ft.map(|_| FROM_ELEVATION.to_string());
+            made.push((level.name.clone(), r.name.clone(), basis.clone()));
+            ext.roofs.push(r);
+        }
+        notes.push(format!("{}: {what}; {count} roof(s), to review ({OVER_RULE}).", level.name));
     }
     // Every roof level's roofs, read or given, cover the storey under them.
     for level in sp.levels.iter().filter(|l| l.sheet.is_none() && super::wallgen::roof_level(&sp.levels, &l.name)).take(100) {
@@ -2517,6 +2629,11 @@ fn with_plan_roofs(d: &Drawing, sp: &BuildingSpec) -> (Exterior, Vec<String>, Ve
         ext.roofs = rest;
         ext.roofs.extend(mine);
     }
+    // Every part of a storey no storey above and no roof covers: a low roof (Q6772).
+    let (low, low_notes, low_made) = low_roofs(d, sp, &ext.roofs, &over);
+    ext.roofs.extend(low);
+    notes.extend(low_notes);
+    made.extend(low_made);
     // Each roof plan's scuppers, hatches and hatched crickets (Q6731), unless the spec gives them:
     // on the roofs as built (the parapet a scupper goes through stands round them).
     for level in sp.levels.iter().filter(|l| l.sheet.is_none() && super::wallgen::roof_level(&sp.levels, &l.name)).take(100) {
@@ -2534,7 +2651,16 @@ fn with_plan_roofs(d: &Drawing, sp: &BuildingSpec) -> (Exterior, Vec<String>, Ve
         ext.hatches.extend(items.hatches);
         ext.crickets.extend(items.crickets);
     }
-    (ext, notes, corrections)
+    PlanRoofs { ext, notes, corrections, made }
+}
+
+/// [`with_plan_roofs`]'s result: the exterior with its roofs, what was done (notes), the
+/// corrections for built roofs (by roof name), and the roofs made by [`OVER_RULE`].
+struct PlanRoofs {
+    ext: Exterior,
+    notes: Vec<String>,
+    corrections: Vec<(String, super::provenance::Correction)>,
+    made: Vec<MadeRoof>,
 }
 
 /// A roof plan's drainage and access items ([`super::roofitems`]) for a level's roofs: read off
@@ -2605,6 +2731,370 @@ fn cover_storey(d: &Drawing, sp: &BuildingSpec, level: &str, roofs: &mut Vec<Roo
     Some((format!("{level}: {reason} ({}).", rule.id), (main.name, c)))
 }
 
+/// The trade practice rule every storey is roofed by where no roof plan gives its roof (Q6772).
+pub(crate) const OVER_RULE: &str = "A-ROOF-OVER-EVERY-STOREY";
+
+/// [`OVER_RULE`]'s numbers (its rules data's, else these defaults).
+struct OverRule {
+    /// How far a pitched roof's eaves and rakes run past the walls, feet.
+    overhang_ft: f64,
+    /// The least pitch (rise per foot) built as a gable; a lower one is a flat roof's fall.
+    min_gable_rise: f64,
+    /// The smallest piece of a floor plate roofed, sq ft.
+    min_sq_ft: f64,
+    /// The narrowest strip of a storey left uncovered that is roofed, feet.
+    min_width_ft: f64,
+    /// A storey's height when the spec gives none, feet.
+    storey_ft: f64,
+}
+
+fn over_rule() -> OverRule {
+    let v = super::provenance::rule_data(OVER_RULE);
+    let num = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(d);
+    OverRule {
+        overhang_ft: num("overhang_ft", 1.0).min(10.0),
+        min_gable_rise: num("min_gable_rise_per_ft", 0.125).max(1e-3),
+        min_sq_ft: num("min_sq_ft", 100.0),
+        min_width_ft: num("min_width_ft", 6.0).min(100.0),
+        storey_ft: num("storey_ft", 10.0).clamp(1.0, 100.0),
+    }
+}
+
+/// Roofs made where no roof plan gives one, at most.
+const MAX_MADE_ROOFS: usize = 32;
+
+/// A roof made by [`OVER_RULE`]: its level, its name and its basis.
+type MadeRoof = (String, String, String);
+
+/// A storey's roofs where no roof plan gives them: one over each piece of its floor plate (each
+/// building on the plan) of the rule's least area or more, biggest first, on `level` and named
+/// from `first` on. A pitch the documents give (rise per foot, at least the rule's gable pitch)
+/// makes each a gable along the piece's long way (two roofs falling each way from the ridge, the
+/// usual choice; a hip or a shed is the alternative), its eaves and rakes overhanging the plate
+/// by the rule's overhang; a lower pitch or none leaves it flat to the plate's edge. Sheet
+/// coordinates of the storey's plan; empty when it has no floor built.
+fn plate_roofs(d: &Drawing, storey: &str, level: &str, pitch: Option<f64>, rule: &OverRule, first: usize) -> Vec<Roof> {
+    let upf = drawing_units(d);
+    let gable = pitch.filter(|p| p.is_finite() && *p >= rule.min_gable_rise);
+    // The storey's plate cells as [`floor_plate`] has them, in a grid wide enough round them for
+    // the overhang.
+    let Some((g0, on0)) = plate_grid(d, storey) else { return Vec::new() };
+    let reach = if gable.is_some() { rule.overhang_ft * upf } else { 0.0 };
+    let pad = (reach / g0.cell).ceil().max(0.0) as usize + usize::from(reach > 0.0);
+    let (nx, ny) = (g0.nx + 2 * pad, g0.ny + 2 * pad);
+    if nx.saturating_mul(ny) > 2 * MAX_PLATE_CELLS {
+        return Vec::new();
+    }
+    let g = Grid { nx, ny, origin: g0.origin - Vec2::new(pad as f64 * g0.cell, pad as f64 * g0.cell), cell: g0.cell };
+    let mut on = g.empty();
+    for j in 0..g0.ny {
+        for i in 0..g0.nx {
+            if on0.get(j * g0.nx + i).copied().unwrap_or(false)
+                && let Some(c) = on.get_mut((j + pad) * nx + i + pad)
+            {
+                *c = true;
+            }
+        }
+    }
+    let grow = (reach / g.cell).round().max(0.0) as usize;
+    let cell_sf = (g.cell / upf) * (g.cell / upf);
+    let mut out = Vec::new();
+    let mut n = first;
+    for piece in pieces(&on, g.nx, g.ny, MAX_MADE_ROOFS) {
+        if (piece.len() as f64) * cell_sf < rule.min_sq_ft {
+            continue;
+        }
+        let mut mask = g.empty();
+        for k in &piece {
+            if let Some(c) = mask.get_mut(*k) {
+                *c = true;
+            }
+        }
+        if grow > 0 {
+            mask = morph(&mask, g.nx, g.ny, grow, true);
+        }
+        let flat = |outline: Vec<Vec2>, name: String, slope: Option<RoofSlope>| Roof {
+            name,
+            level: level.to_string(),
+            outline: outline.iter().map(|p| [p.x, p.y]).collect(),
+            slope,
+            parapet_ft: None,
+            parapet_status: None,
+            parapet_from: None,
+            assembly: None,
+        };
+        match gable {
+            Some(rise) => {
+                // The ridge along the long way, at the middle of the short way: the outline cut
+                // there (not on a cell), so both sides rise as far to one ridge.
+                let ring = g.ring(&mask);
+                let b = Bounds2::from_points(ring.iter().copied());
+                if ring.len() < 3 || b.is_empty() {
+                    continue;
+                }
+                let along_x = b.width() >= b.height();
+                let mid = if along_x { b.center().y } else { b.center().x };
+                for (half, down) in [(0usize, if along_x { [0.0, -1.0] } else { [-1.0, 0.0] }), (1, if along_x { [0.0, 1.0] } else { [1.0, 0.0] })] {
+                    let side = clip_half(&ring, !along_x, mid, half == 0);
+                    if side.len() >= 3 && cadaddy_geom::shoelace(&side).abs() > 1e-9 {
+                        let slope = RoofSlope { down, rise_per_ft: rise, direction_status: Some(ValueStatus::Default) };
+                        out.push(flat(side, format!("Roof {n}{}", if half == 0 { "A" } else { "B" }), Some(slope)));
+                    }
+                }
+            }
+            None => {
+                let ring = g.ring(&mask);
+                if ring.len() >= 3 {
+                    out.push(flat(ring, format!("Roof {n}"), None));
+                }
+            }
+        }
+        n += 1;
+    }
+    out
+}
+
+/// The part of `poly` on one side of an axis line: `x = m` when `on_x`, else `y = m`; the low side
+/// (`low`: under `m`) or the high one (Sutherland–Hodgman; a cut through a notch leaves an edge
+/// along the line, which the slab's ear clipping takes as a sliver of no area).
+fn clip_half(poly: &[Vec2], on_x: bool, m: f64, low: bool) -> Vec<Vec2> {
+    let v = |p: &Vec2| if on_x { p.x } else { p.y };
+    let keep = |p: &Vec2| if low { v(p) <= m } else { v(p) >= m };
+    let cut = |a: &Vec2, b: &Vec2| {
+        let (va, vb) = (v(a), v(b));
+        let t = if (vb - va).abs() > 1e-12 { ((m - va) / (vb - va)).clamp(0.0, 1.0) } else { 0.0 };
+        *a + (*b - *a) * t
+    };
+    let mut out = Vec::new();
+    for (k, b) in poly.iter().enumerate() {
+        let a = if k == 0 { poly.last() } else { poly.get(k - 1) };
+        let Some(a) = a else { continue };
+        match (keep(a), keep(b)) {
+            (true, true) => out.push(*b),
+            (true, false) => out.push(cut(a, b)),
+            (false, true) => {
+                out.push(cut(a, b));
+                out.push(*b);
+            }
+            (false, false) => {}
+        }
+    }
+    out.dedup_by(|a, b| a.dist(*b) < 1e-9);
+    out
+}
+
+/// The roof pitch the sheet holding `region` notes (rise per foot; a roof plan sharing the floor
+/// plan's sheet, its `2 / 12 SLOPE`), the most often noted one, and its note. A ramp's slope is
+/// no roof's.
+fn sheet_pitch(d: &Drawing, sp: &BuildingSpec, region: &Bounds2) -> Option<(f64, String)> {
+    let c = region.center();
+    let sheet = sp
+        .sheets
+        .iter()
+        .filter_map(|s| s.rect)
+        .map(|r| Bounds2::new(Vec2::new(r[0].min(r[2]), r[1].min(r[3])), Vec2::new(r[0].max(r[2]), r[1].max(r[3]))))
+        .filter(|b| b.contains(c) && b.width() * b.height() >= region.width() * region.height())
+        .min_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
+        .unwrap_or(*region);
+    let ents = objects_in(d, &sheet);
+    let mut seen: Vec<(f64, usize, String)> = Vec::new();
+    for (_, t, _, _) in texts(&ents).iter().take(MAX_ROOF_ITEMS * 10) {
+        if has_word(t, &["RAMP"]) {
+            continue;
+        }
+        let Some(p) = pitch(t) else { continue };
+        match seen.iter_mut().find(|s| (s.0 - p).abs() < 1e-6) {
+            Some(s) => s.1 += 1,
+            None => seen.push((p, 1, t.chars().take(80).collect())),
+        }
+    }
+    seen.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(a.0.total_cmp(&b.0))).map(|(p, _, t)| (p, t))
+}
+
+/// Low roofs (Q6772): each part of a storey's floor plate that no storey above it and no roof
+/// covers (the part of a floor past a mezzanine or an upper storey, a one-storey wing), at the
+/// floor of the storey just above it (its floor is that part's roof's height), flat. Pieces under
+/// the rule's least area or narrower than its least width are left (slab slivers two storeys'
+/// registration leaves, not roofs). Each roof is in the plan of the level it is on (stacking
+/// moves it with that level); the notes; the roofs made with their basis.
+fn low_roofs(d: &Drawing, sp: &BuildingSpec, roofs: &[Roof], rule: &OverRule) -> (Vec<Roof>, Vec<String>, Vec<MadeRoof>) {
+    let mut out = (Vec::new(), Vec::new(), Vec::new());
+    let upf = units(sp);
+    let mut storeys: Vec<&cadaddy_walk3d::Level> =
+        sp.levels.iter().filter(|l| l.sheet.is_none() && !super::wallgen::roof_level(&sp.levels, &l.name)).take(100).collect();
+    storeys.sort_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft));
+    if storeys.len() < 2 {
+        return out;
+    }
+    // Every storey's slabs and every roof where stacking puts them (the lowest storey's plan).
+    let offsets = super::bspec::stack_offsets(d, sp);
+    let off = |n: &str| offsets.iter().find(|(m, _)| m.eq_ignore_ascii_case(n)).map_or(Vec2::ZERO, |(_, o)| *o);
+    let faces: Vec<Vec<Vec<Vec2>>> = storeys
+        .iter()
+        .map(|l| {
+            let o = off(&l.name);
+            slab_faces(d, &l.name).into_iter().map(|f| f.into_iter().map(|p| p + o).collect()).collect()
+        })
+        .collect();
+    let poly = |r: &Roof| r.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<Vec2>>();
+    let mut covers: Vec<Vec<Vec2>> = Vec::new();
+    for r in roofs.iter().take(10_000) {
+        let shift = if super::wallgen::roof_level(&sp.levels, &r.level) {
+            // A roof level is centred over the walls of the storey under it, as stacking does.
+            let Some(level) = sp.level(&r.level) else { continue };
+            let Some((under, walls)) = top_walls(d, sp, level.elevation_ft) else { continue };
+            let rb = Bounds2::from_points(roofs.iter().filter(|x| x.level.eq_ignore_ascii_case(&r.level)).flat_map(poly));
+            if rb.is_empty() {
+                continue;
+            }
+            walls.center() + off(&under.name) - rb.center()
+        } else {
+            off(&r.level)
+        };
+        covers.push(poly(r).into_iter().map(|p| p + shift).collect());
+    }
+    let all = Bounds2::from_points(faces.iter().flatten().flatten().copied().chain(covers.iter().flatten().copied()));
+    let open_r = ((rule.min_width_ft / 2.0) / PLATE_CELL_FT).floor().max(0.0) as usize;
+    let Some(g) = Grid::over(all, upf, open_r + PLATE_CLOSE_CELLS + 2) else { return out };
+    let plates: Vec<Vec<bool>> = faces
+        .iter()
+        .map(|f| {
+            let mut on = g.empty();
+            g.fill(&mut on, f, Vec2::ZERO);
+            plate_cells(&on, g.nx, g.ny)
+        })
+        .collect();
+    let mut covered = g.empty();
+    g.fill(&mut covered, &covers, Vec2::ZERO);
+    let cell_sf = (g.cell / upf) * (g.cell / upf);
+    // The opening's reach in this grid's cells (a coarser grid for a huge plan).
+    let open_r = ((rule.min_width_ft / 2.0) * upf / g.cell).floor().max(0.0) as usize;
+    let mut n = 1usize;
+    for (k, storey) in storeys.iter().enumerate() {
+        let (Some(plate), Some(above)) = (plates.get(k), storeys.get(k + 1)) else { continue };
+        // A storey above with no floor built says nothing of what it covers: none is judged.
+        if plates.iter().skip(k + 1).any(|p| !p.iter().any(|c| *c)) {
+            continue;
+        }
+        let open: Vec<bool> = (0..plate.len())
+            .map(|c| {
+                plate.get(c).copied().unwrap_or(false)
+                    && !covered.get(c).copied().unwrap_or(false)
+                    && !plates.iter().skip(k + 1).any(|p| p.get(c).copied().unwrap_or(false))
+            })
+            .collect();
+        let open = open_cells(&open, g.nx, g.ny, open_r);
+        for piece in pieces(&open, g.nx, g.ny, MAX_MADE_ROOFS) {
+            let sq_ft = piece.len() as f64 * cell_sf;
+            if sq_ft < rule.min_sq_ft || out.0.len() >= MAX_MADE_ROOFS {
+                continue;
+            }
+            let mut mask = g.empty();
+            for c in &piece {
+                if let Some(m) = mask.get_mut(*c) {
+                    *m = true;
+                }
+                if let Some(m) = covered.get_mut(*c) {
+                    *m = true;
+                }
+            }
+            let ring = g.ring(&mask);
+            if ring.len() < 3 {
+                continue;
+            }
+            let back = off(&above.name);
+            let name = format!("Low Roof {n}");
+            n += 1;
+            let what = format!(
+                "{}'s floor past {} and every storey above it: {} sq ft with no storey or roof over it, roofed at {}'s floor",
+                storey.name,
+                above.name,
+                sq_ft.round(),
+                above.name
+            );
+            out.1.push(format!("{}: {name} over {what} ({OVER_RULE}).", above.name));
+            out.2.push((above.name.clone(), name.clone(), super::provenance::rule(OVER_RULE).basis_for(&what)));
+            out.0.push(Roof {
+                name,
+                level: above.name.clone(),
+                outline: ring.iter().map(|p| [p.x - back.x, p.y - back.y]).collect(),
+                slope: None,
+                parapet_ft: None,
+                parapet_status: None,
+                parapet_from: None,
+                assembly: None,
+            });
+        }
+    }
+    out
+}
+
+/// The roof elevation a levels stage's result read (feet, and where it came from): its lowest
+/// roof level (`R`, `ROOF`) with an elevation.
+pub(crate) fn roof_reading(levels: &Value) -> Option<(f64, String)> {
+    levels
+        .get("levels")
+        .and_then(Value::as_array)?
+        .iter()
+        .take(cadaddy_walk3d::levels::MAX_NOTES)
+        .filter_map(|l| {
+            let name = l.get("name").and_then(Value::as_str)?.trim();
+            let roof = name.eq_ignore_ascii_case("R") || cadaddy_walk3d::levels::canonical_level(name).is_some_and(|(_, k)| k == DatumKind::Roof);
+            let e = l.get("elevation_ft").and_then(Value::as_f64).filter(|e| e.is_finite() && e.abs() <= 1e5)?;
+            let source = l.get("source").and_then(Value::as_str).unwrap_or("the levels read");
+            roof.then(|| (e, format!("level {name} ({source})")))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// A building of storeys with no roof level (a one-storey set whose roof plan shares the floor
+/// plan's sheet, so no plan is the roof's): its roof level (Q6772), so it is roofed. At the roof
+/// elevation the levels read (`read`) or a roof datum above the top storey, else the top storey's
+/// height over it, marked a guess to confirm. It borrows the top storey's region (no plan of its
+/// own). The note, or none when the spec has a roof level or no storey.
+pub(crate) fn ensure_roof_level(sp: &mut BuildingSpec, read: Option<(f64, String)>) -> Option<String> {
+    let is_roof = |n: &str| cadaddy_walk3d::levels::canonical_level(n).is_some_and(|(_, k)| k == DatumKind::Roof);
+    if sp.levels.iter().any(|l| is_roof(&l.name)) {
+        return None;
+    }
+    let top = sp
+        .levels
+        .iter()
+        .filter(|l| l.sheet.is_none() && l.elevation_ft.is_finite())
+        .max_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft))?
+        .clone();
+    let rule = over_rule();
+    let height = if top.height_ft.is_finite() && top.height_ft > 0.0 { top.height_ft } else { rule.storey_ft };
+    let above = |e: f64| e.is_finite() && e > top.elevation_ft + 1.0 && e <= top.elevation_ft + 200.0;
+    let datum = sp
+        .datums
+        .iter()
+        .filter(|d| d.kind == DatumKind::Roof && above(d.elevation_ft))
+        .min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft))
+        .map(|d| (d.elevation_ft, format!("the {} datum", d.name)));
+    let (elevation, from, guessed) = match read.filter(|r| above(r.0)).or(datum) {
+        Some((e, from)) => (e, from, false),
+        None => (top.elevation_ft + height, format!("{}'s height over it", top.name), true),
+    };
+    let name = "Roof".to_string();
+    sp.levels.push(cadaddy_walk3d::Level {
+        name: name.clone(),
+        elevation_ft: elevation,
+        height_ft: height,
+        ceiling_ft: top.ceiling_ft,
+        region: top.region,
+        base: None,
+        attr: None,
+        sheet: None,
+    });
+    sp.levels.sort_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft));
+    let why = format!(
+        "no plan is the roof's (its roof plan shares another plan's sheet, or none is drawn): the roof level is made at {from} ({OVER_RULE})"
+    );
+    sp.guess.insert(format!("levels/{name}"), format!("{why}; confirm the roof from the sections and elevations"));
+    Some(format!("{name}: {} roof level made, {}{why}", cadaddy_walk3d::feet(elevation), if guessed { "a guess; " } else { "" }))
+}
+
 /// The highest storey under `below_ft` with walls built (not a roof), and their plan extents.
 fn top_walls<'a>(d: &Drawing, sp: &'a BuildingSpec, below_ft: f64) -> Option<(&'a cadaddy_walk3d::Level, Bounds2)> {
     let mut storeys: Vec<&cadaddy_walk3d::Level> =
@@ -2620,11 +3110,15 @@ const MAX_PLATE_RECTS: usize = 20_000;
 /// its top faces cover, joined into their outline (an L building's is its L). Empty when the
 /// level has no floor built.
 fn floor_plate(d: &Drawing, level: &str) -> Vec<Vec2> {
-    // Every top face of the level's slabs (triangles of a slab ear-clipped, rectangles of one
-    // built from cells): a slab's faces are no rectangles in general, and leaving them out left a
-    // strip of the top floor without a roof.
+    let Some((g, on)) = plate_grid(d, level) else { return Vec::new() };
+    g.ring(&on)
+}
+
+/// Every top face of `level`'s floor slabs as built (sheet coordinates): triangles of a slab
+/// ear-clipped, rectangles of one built from cells (a slab's faces are no rectangles in general,
+/// and leaving them out left a strip of the top floor without a roof).
+fn slab_faces(d: &Drawing, level: &str) -> Vec<Vec<Vec2>> {
     let mut faces: Vec<Vec<Vec2>> = Vec::new();
-    let mut units = 12.0;
     for e in d.model.iter() {
         if super::wallgen::made_as(e).as_deref() != Some("floor") || !super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(level)) {
             continue;
@@ -2642,42 +3136,109 @@ fn floor_plate(d: &Drawing, level: &str) -> Vec<Vec2> {
             break;
         }
     }
-    if let Some(sp) = d.building_spec.as_ref().and_then(|j| cadaddy_walk3d::BuildingSpec::from_json(j).ok())
-        && sp.units_per_foot.is_finite()
-        && sp.units_per_foot > 0.0
-    {
-        units = sp.units_per_foot;
+    faces
+}
+
+/// The drawing's units per foot: its building spec's, else 12 (inches).
+fn drawing_units(d: &Drawing) -> f64 {
+    d.building_spec
+        .as_ref()
+        .and_then(|j| cadaddy_walk3d::BuildingSpec::from_json(j).ok())
+        .map(|sp| sp.units_per_foot)
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .unwrap_or(12.0)
+}
+
+/// A grid of square cells over a plan: `nx` × `ny` cells (rows of x) of side `cell` from
+/// `origin` (sheet coordinates).
+struct Grid {
+    nx: usize,
+    ny: usize,
+    origin: Vec2,
+    cell: f64,
+}
+
+impl Grid {
+    /// A grid over `b` with `pad` empty cells round it, of [`PLATE_CELL_FT`] cells (coarser for
+    /// a huge plan). None for an empty or unbounded plan.
+    fn over(b: Bounds2, upf: f64, pad: usize) -> Option<Grid> {
+        if b.is_empty() || !(b.min.x.is_finite() && b.min.y.is_finite() && b.max.x.is_finite() && b.max.y.is_finite()) {
+            return None;
+        }
+        let pad = pad.min(64);
+        let mut cell = PLATE_CELL_FT * upf;
+        let count = |cell: f64| ((b.width() / cell).ceil().max(1.0) + 2.0 * pad as f64) * ((b.height() / cell).ceil().max(1.0) + 2.0 * pad as f64);
+        for _ in 0..64 {
+            if count(cell) <= MAX_PLATE_CELLS as f64 {
+                break;
+            }
+            cell *= 2.0;
+        }
+        if !(cell.is_finite() && cell > 0.0) || count(cell) > MAX_PLATE_CELLS as f64 {
+            return None;
+        }
+        let nx = (b.width() / cell).ceil().max(1.0) as usize + 2 * pad;
+        let ny = (b.height() / cell).ceil().max(1.0) as usize + 2 * pad;
+        Some(Grid { nx, ny, origin: b.min - Vec2::new(pad as f64 * cell, pad as f64 * cell), cell })
     }
-    let all = Bounds2::from_points(faces.iter().flatten().copied());
-    if faces.is_empty() || all.is_empty() {
-        return Vec::new();
+
+    fn empty(&self) -> Vec<bool> {
+        vec![false; self.nx * self.ny]
     }
-    // The faces on a grid of PLATE_CELL_FT cells (coarser for a huge plate), each row's covered
-    // cells as runs, the runs' outline.
-    let mut cell = PLATE_CELL_FT * units;
-    while (all.width() / cell).ceil() * (all.height() / cell).ceil() > MAX_PLATE_CELLS as f64 {
-        cell *= 2.0;
-    }
-    let (nx, ny) = ((all.width() / cell).ceil().max(1.0) as usize, (all.height() / cell).ceil().max(1.0) as usize);
-    let mut on = vec![false; nx * ny];
-    for f in &faces {
-        let b = Bounds2::from_points(f.iter().copied());
-        let (i0, i1) = (((b.min.x - all.min.x) / cell).floor().max(0.0) as usize, (((b.max.x - all.min.x) / cell).ceil() as usize).min(nx));
-        let (j0, j1) = (((b.min.y - all.min.y) / cell).floor().max(0.0) as usize, (((b.max.y - all.min.y) / cell).ceil() as usize).min(ny));
-        for j in j0..j1 {
-            for i in i0..i1 {
-                let c = Vec2::new(all.min.x + (i as f64 + 0.5) * cell, all.min.y + (j as f64 + 0.5) * cell);
-                if let Some(k) = on.get_mut(j * nx + i)
-                    && !*k
-                    && cadaddy_geom::point_in_polygon(f, c)
-                {
-                    *k = true;
+
+    /// The cells whose centres lie in one of `faces` (moved by `shift`) set in `on`.
+    fn fill(&self, on: &mut [bool], faces: &[Vec<Vec2>], shift: Vec2) {
+        let (nx, ny, cell, o) = (self.nx, self.ny, self.cell, self.origin);
+        for f in faces {
+            let f: Vec<Vec2> = f.iter().map(|p| *p + shift).collect();
+            let b = Bounds2::from_points(f.iter().copied());
+            if b.is_empty() {
+                continue;
+            }
+            let (i0, i1) = (((b.min.x - o.x) / cell).floor().max(0.0) as usize, (((b.max.x - o.x) / cell).ceil().max(0.0) as usize).min(nx));
+            let (j0, j1) = (((b.min.y - o.y) / cell).floor().max(0.0) as usize, (((b.max.y - o.y) / cell).ceil().max(0.0) as usize).min(ny));
+            for j in j0..j1 {
+                for i in i0..i1 {
+                    let c = Vec2::new(o.x + (i as f64 + 0.5) * cell, o.y + (j as f64 + 0.5) * cell);
+                    if let Some(k) = on.get_mut(j * nx + i)
+                        && !*k
+                        && cadaddy_geom::point_in_polygon(&f, c)
+                    {
+                        *k = true;
+                    }
                 }
             }
         }
     }
+
+    /// The outline of `on`'s biggest piece ([`outer_ring`]), sheet coordinates.
+    fn ring(&self, on: &[bool]) -> Vec<Vec2> {
+        outer_ring(on, self.nx, self.ny)
+            .into_iter()
+            .map(|(i, j)| Vec2::new(self.origin.x + i as f64 * self.cell, self.origin.y + j as f64 * self.cell))
+            .collect()
+    }
+}
+
+/// `level`'s floor plate cells: its slabs' top faces on a grid, closed into plates.
+fn plate_grid(d: &Drawing, level: &str) -> Option<(Grid, Vec<bool>)> {
+    let faces = slab_faces(d, level);
+    let all = Bounds2::from_points(faces.iter().flatten().copied());
+    if faces.is_empty() || all.is_empty() {
+        return None;
+    }
+    let g = Grid::over(all, drawing_units(d), 0)?;
+    let mut on = g.empty();
+    g.fill(&mut on, &faces, Vec2::ZERO);
+    let on = plate_cells(&on, g.nx, g.ny);
+    Some((g, on))
+}
+
+/// Slab cells closed into plates: pieces with a wall's thickness between them one plate, pieces
+/// meeting at a corner joined along a side.
+fn plate_cells(on: &[bool], nx: usize, ny: usize) -> Vec<bool> {
     // Cells touching only at a corner, a one-cell slot: one plate (closed by a cell).
-    let mut on = close_cells(&on, nx, ny, PLATE_CLOSE_CELLS);
+    let mut on = close_cells(on, nx, ny, PLATE_CLOSE_CELLS);
     // Cells meeting only at a corner: one more cell joins them along a side.
     for j in 0..ny.saturating_sub(1) {
         for i in 0..nx.saturating_sub(1) {
@@ -2693,14 +3254,25 @@ fn floor_plate(d: &Drawing, level: &str) -> Vec<Vec2> {
             }
         }
     }
-    let ring = outer_ring(&on, nx, ny);
-    ring.into_iter().map(|(i, j)| Vec2::new(all.min.x + i as f64 * cell, all.min.y + j as f64 * cell)).collect()
+    on
 }
 
 /// `on` (an `nx` × `ny` grid, rows of x) closed by `r` cells: grown `r` cells every way, then
 /// shrunk back as much (a slab's pieces with a wall's thickness left between them are one plate;
 /// cells past the grid's edge count as in for the shrinking, so the plate's own border stays).
 fn close_cells(on: &[bool], nx: usize, ny: usize, r: usize) -> Vec<bool> {
+    morph(&morph(on, nx, ny, r, true), nx, ny, r, false)
+}
+
+/// `on` opened by `r` cells: shrunk `r` cells every way, then grown back as much (a strip
+/// narrower than 2`r` + 1 cells goes, a piece wider keeps its shape).
+fn open_cells(on: &[bool], nx: usize, ny: usize, r: usize) -> Vec<bool> {
+    morph(&morph(on, nx, ny, r, false), nx, ny, r, true)
+}
+
+/// `on` grown (`grow`) or shrunk by `r` cells every way (a square of side 2`r` + 1); cells past
+/// the grid's edge count as in for the shrinking.
+fn morph(on: &[bool], nx: usize, ny: usize, r: usize, grow: bool) -> Vec<bool> {
     // One pass along rows then columns: any (grow) or all (shrink) within `r` of the cell.
     let pass = |g: &[bool], grow: bool| -> Vec<bool> {
         let along = |g: &[bool], rows: bool| -> Vec<bool> {
@@ -2732,7 +3304,53 @@ fn close_cells(on: &[bool], nx: usize, ny: usize, r: usize) -> Vec<bool> {
         };
         along(&along(g, true), false)
     };
-    pass(&pass(on, true), false)
+    pass(on, grow)
+}
+
+/// The 4-connected pieces of `on`, each its cells' indices, biggest first (at most `max`
+/// pieces, the rest left out).
+fn pieces(on: &[bool], nx: usize, ny: usize, max: usize) -> Vec<Vec<usize>> {
+    let mut seen = vec![false; on.len()];
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for start in 0..on.len().min(nx * ny) {
+        if !on.get(start).copied().unwrap_or(false) || seen.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut piece = Vec::new();
+        let mut stack = vec![start];
+        if let Some(s) = seen.get_mut(start) {
+            *s = true;
+        }
+        while let Some(k) = stack.pop() {
+            piece.push(k);
+            let (i, j) = (k % nx, k / nx);
+            let mut next = |n: usize| {
+                if on.get(n).copied().unwrap_or(false)
+                    && let Some(s) = seen.get_mut(n)
+                    && !*s
+                {
+                    *s = true;
+                    stack.push(n);
+                }
+            };
+            if i > 0 {
+                next(k - 1);
+            }
+            if i + 1 < nx {
+                next(k + 1);
+            }
+            if j > 0 {
+                next(k - nx);
+            }
+            if j + 1 < ny {
+                next(k + nx);
+            }
+        }
+        out.push(piece);
+    }
+    out.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    out.truncate(max);
+    out
 }
 
 /// The outer boundary of the grid's biggest piece, as grid corners counter-clockwise: each in
@@ -2872,6 +3490,100 @@ mod tests {
         assert!(area_member("16\" I-JOISTS @ 19.2\" O.C.", "S-1").is_none());
         assert!(area_member("2X9 @ 16\" O.C.", "S-1").is_none(), "no such lumber");
         let _ = area_member(&"2X8 @ ".repeat(10_000), "S-1");
+    }
+
+    fn one_storey(height_ft: f64) -> BuildingSpec {
+        let mut sp = BuildingSpec { units_per_foot: 12.0, levels: Vec::new(), ..Default::default() };
+        sp.levels.push(cadaddy_walk3d::Level {
+            name: "Level 1".into(),
+            elevation_ft: 0.0,
+            height_ft,
+            ceiling_ft: 9.0,
+            region: Some([0.0, 0.0, 1200.0, 900.0]),
+            base: Some([10.0, 10.0]),
+            attr: None,
+            sheet: None,
+        });
+        sp
+    }
+
+    /// Q6772: a set of storeys and no roof level gets one at the roof the levels read, else a
+    /// roof datum's, else the top storey's height over it (a guess to confirm); it borrows the
+    /// top storey's region and never its base. A set with a roof level is left as it is.
+    #[test]
+    fn a_building_with_no_roof_level_gets_one_at_the_roof_the_levels_read() {
+        let mut sp = one_storey(10.0);
+        let note = ensure_roof_level(&mut sp, Some((14.0, "level R (sections)".into()))).expect("a roof level made");
+        assert!(note.contains("14'-0\" roof level made") && note.contains("level R (sections)"), "{note}");
+        let roof = sp.level("Roof").expect("Roof");
+        assert_eq!((roof.elevation_ft, roof.region, roof.base), (14.0, Some([0.0, 0.0, 1200.0, 900.0]), None));
+        assert!(super::super::wallgen::roof_level(&sp.levels, "Roof"));
+        assert!(sp.guess.contains_key("levels/Roof"));
+        assert_eq!(ensure_roof_level(&mut sp, None), None, "one roof level is enough");
+        // A reading under the top storey is no roof's: the datum's, else the storey's height.
+        let mut sp = one_storey(10.0);
+        sp.datums.push(cadaddy_walk3d::levels::Datum { name: "ROOF".into(), elevation_ft: 12.5, kind: DatumKind::Roof, source: String::new() });
+        assert!(ensure_roof_level(&mut sp, Some((-2.0, "x".into()))).is_some_and(|n| n.contains("the ROOF datum")));
+        assert_eq!(sp.level("Roof").map(|l| l.elevation_ft), Some(12.5));
+        let mut sp = one_storey(f64::NAN);
+        assert!(ensure_roof_level(&mut sp, None).is_some_and(|n| n.contains("a guess")));
+        assert_eq!(sp.level("Roof").map(|l| l.elevation_ft), Some(10.0), "the rule's storey height");
+        let mut none = BuildingSpec { levels: Vec::new(), ..Default::default() };
+        assert_eq!(ensure_roof_level(&mut none, None), None, "no storey, no roof level");
+    }
+
+    #[test]
+    fn the_levels_stage_gives_the_lowest_roof_with_an_elevation() {
+        let r = json!({"levels": [
+            {"name": "1", "elevation_ft": 0.0},
+            {"name": "R", "elevation_ft": 10.0, "source": "sheet index"},
+            {"name": "HIGH ROOF", "elevation_ft": 18.0},
+            {"name": "ROOF", "elevation_ft": null}
+        ]});
+        assert_eq!(roof_reading(&r), Some((10.0, "level R (sheet index)".into())));
+        assert_eq!(roof_reading(&json!({"levels": [{"name": "1", "elevation_ft": 0.0}]})), None);
+        assert_eq!(roof_reading(&json!({"levels": [{"name": "R", "elevation_ft": 1e300}]})), None);
+    }
+
+    #[test]
+    fn a_slope_over_twelve_is_a_pitch_but_a_bare_fraction_is_not() {
+        let near = |t: &str, v: f64| pitch(t).is_some_and(|p| (p - v).abs() < 1e-9);
+        assert!(near("2 / 12 SLOPE", 2.0 / 12.0));
+        assert!(near("ROOF PITCH 4/12", 4.0 / 12.0));
+        assert!(near("4:12", 4.0 / 12.0), "as before");
+        assert_eq!(pitch("2/12"), None, "named a slope or pitch");
+        assert_eq!(pitch("SLOPE 1/120"), None);
+        assert_eq!(pitch("SLOPE 0/12"), None);
+    }
+
+    /// A gable's two sides: an L cut at a line through it, each side its own part of the L.
+    #[test]
+    fn an_outline_cut_at_a_line_gives_each_side() {
+        let l = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 4.0), Vec2::new(4.0, 4.0), Vec2::new(4.0, 8.0), Vec2::new(0.0, 8.0)];
+        let lo = clip_half(&l, true, 5.0, true);
+        let hi = clip_half(&l, true, 5.0, false);
+        let area = |q: &[Vec2]| cadaddy_geom::shoelace(q).abs();
+        assert!((area(&lo) - (5.0 * 4.0 + 4.0 * 4.0)).abs() < 1e-9, "{lo:?}");
+        assert!((area(&hi) - 5.0 * 4.0).abs() < 1e-9, "{hi:?}");
+        assert!(hi.iter().all(|p| p.x >= 5.0 - 1e-9) && lo.iter().all(|p| p.x <= 5.0 + 1e-9));
+    }
+
+    /// The low-roof grid: a strip narrower than the opening goes, a piece wider keeps its cells.
+    #[test]
+    fn opening_drops_a_sliver_and_keeps_a_piece() {
+        let (nx, ny) = (30usize, 20usize);
+        let mut on = vec![false; nx * ny];
+        for j in 2..18 {
+            for i in 2..12 {
+                on[j * nx + i] = true;
+            }
+            on[j * nx + 20] = true;
+        }
+        let open = open_cells(&on, nx, ny, 2);
+        assert!(open[10 * nx + 5] && !open[10 * nx + 20], "the piece stays, the one-cell strip goes");
+        let ps = pieces(&open, nx, ny, 8);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].len(), 160);
     }
 
     /// fix-roof-deck-thickness-fixed: a roof sheathing or deck note gives the deck's thickness,

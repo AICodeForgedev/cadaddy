@@ -8,15 +8,20 @@
 //! command that changes a wall, door, window or ceiling, and after a rebuild puts back the moves a
 //! person made:
 //!
-//! - **The rooms it bounds are fitted to their faces again** ([`super::super::roomfit`]): each
-//!   outline edge onto the room-side face of the wall along it. A room keeps its area as traced
-//!   (`design:area_sf`) beside the one it has now, with the rule (`outline_by`).
+//! - **The rooms it bounds follow their faces** ([`super::super::roomfit::follow`]): each outline
+//!   edge moves as far as the room-side face of the wall along it moved, so an edge along a wall
+//!   the command left alone stays and an edit undone by another puts the room back (Q6821). A
+//!   room keeps its area as traced (`design:area_sf`) beside the one it has now, with the rule
+//!   (`outline_by`).
 //! - **Their ceilings follow them**: a ceiling's edge on the room's outline moves as the outline's
 //!   edge did.
-//! - **Their finishes are laid again**: flooring and base of those rooms, the paint on the faces of
-//!   the walls round them and under a changed ceiling (up to the finished ceiling of the room each
-//!   face looks into), and the ceilings' own paint, tiles and grid, by the same layout the build
-//!   uses ([`super::relay_finishes`]). A piece edited by hand is kept.
+//! - **The finishes the change reaches are laid again**: flooring and base of the rooms that moved
+//!   (or that a person reshaped, or beside a changed door or window), the paint on the faces of
+//!   the walls changed, meeting them or under a changed ceiling (up to the finished ceiling of the
+//!   room each face looks into), and the changed or followed ceilings' own paint, tiles and grid,
+//!   by the same layout the build uses ([`super::relay_finishes`]). Nothing else is touched, so an
+//!   edit undone by another leaves them as they were (Q6821). A piece edited by hand is kept and
+//!   stands in for what it covers ([`super::standin`]).
 //!
 //! A room a person reshaped is not fitted again (only its finishes follow it), and a command that
 //! laid finishes itself (a build, `bim.atoms.build`) is left as it left them. Nothing here
@@ -51,6 +56,9 @@ struct Changed {
     ceilings: HashSet<Handle>,
     /// Rooms whose body a person changed: their finishes follow, they are not fitted again.
     rooms: HashSet<Handle>,
+    /// By level: the plan boxes of the doors, windows and glass changed (the base of the rooms
+    /// beside them is less their openings).
+    openings: HashMap<String, Vec<Bounds2>>,
 }
 
 fn level_key(l: &str) -> String {
@@ -87,6 +95,9 @@ fn changed(before: &Drawing, now: &Drawing) -> Option<Changed> {
         if part != "room"
             && let Some(b) = mesh_of(e).and_then(roomfit::mesh_box)
         {
+            if matches!(part.as_str(), "door" | "window" | "glass") {
+                ch.openings.entry(level.clone()).or_default().push(b);
+            }
             ch.boxes.entry(level).or_default().push(b);
         }
         Some(part)
@@ -164,8 +175,8 @@ pub(crate) struct Followed {
     pub relaid: Value,
 }
 
-/// `d`'s rooms and finishes after the changes `ch` (module doc).
-fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed, reindex: bool) -> Followed {
+/// `d`'s rooms and finishes after the changes `ch` from `before` (module doc).
+fn follow_changes(before: &Drawing, d: &mut Drawing, sp: &BuildingSpec, ch: &Changed, reindex: bool) -> Followed {
     let mut out = Followed::default();
     let upf = upf_of(sp);
     let inch = upf / 12.0;
@@ -216,21 +227,30 @@ fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed, reindex: boo
             continue;
         }
         let area = near.iter().fold(Bounds2::EMPTY, |acc, r| acc.union(&r.b));
-        let faces = Faces::of_level(d, level, Some(roomfit::grown(&area, 2.0 * reach)), reach);
-        let mut room_boxes: Vec<Bounds2> = Vec::new();
+        let (faces_was, faces) = {
+            let box_ = Some(roomfit::grown(&area, 2.0 * reach));
+            (Faces::of_level(before, level, box_, reach), Faces::of_level(d, level, box_, reach))
+        };
+        let doors: Vec<Bounds2> = ch.openings.get(level).into_iter().flatten().map(|b| roomfit::grown(b, reach)).collect();
         for r in near {
-            focus.rooms.insert(r.handle);
-            room_boxes.push(roomfit::grown(&r.b, reach));
+            // Only what the change reaches is laid again (Q6821): a room whose outline follows its
+            // faces, one a person reshaped, one beside a changed opening (its base).
+            if ch.rooms.contains(&r.handle) || doors.iter().any(|g| roomfit::overlaps(&r.b, g)) {
+                focus.rooms.insert(r.handle);
+            }
             if ch.rooms.contains(&r.handle) {
                 continue;
             }
-            if let Some(f) = roomfit::fit(&r.outline, &faces, reach, upf) {
+            // Each edge moves as its face did (Q6821): one along a wall the command left alone
+            // stays, and an edit undone puts the room back.
+            if let Some(f) = roomfit::follow(&r.outline, &faces_was, &faces, reach, upf) {
                 fits.push((level.clone(), r, f));
             }
         }
-        // The walls round those rooms and under the changed ceilings: their faces' paint.
+        // The walls the change reaches (those changed, meeting them, holding a changed opening,
+        // under a changed ceiling): their faces' paint.
         for (h, b) in walls.get(level).into_iter().flatten() {
-            if room_boxes.iter().chain(&grown).any(|g| roomfit::overlaps(b, g)) {
+            if grown.iter().any(|g| roomfit::overlaps(b, g)) {
                 focus.walls.insert(*h);
             }
         }
@@ -260,6 +280,7 @@ fn follow_changes(d: &mut Drawing, sp: &BuildingSpec, ch: &Changed, reindex: boo
             continue;
         }
         out.rooms_fitted += 1;
+        focus.rooms.insert(r.handle);
         let tol = ON_OUTLINE_IN * inch;
         let rb = roomfit::grown(&r.b, reach);
         let mine: Vec<Handle> = ceilings.get(level).into_iter().flatten().filter(|(_, b)| roomfit::overlaps(b, &rb)).map(|(h, _)| *h).collect();
@@ -352,7 +373,7 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
     let Some(sp) = spec_of(&st.doc) else { return };
     let Ok(d) = s.doc_mut() else { return };
     // The count index follows the pieces in the command's own pass after this one.
-    let f = follow_changes(d, &sp, &ch, false);
+    let f = follow_changes(before, d, &sp, &ch, false);
     if f.rooms_fitted > 0 || f.relaid.get("laid").and_then(Value::as_u64).unwrap_or(0) > 0 {
         s.echo(format!(
             "{} room(s) fitted to their walls' faces, {} ceiling(s) followed them, {} finish piece(s) laid again.",
@@ -368,7 +389,7 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
 pub(crate) fn follow(before: &Drawing, d: &mut Drawing) -> Option<Followed> {
     let ch = changed(before, d)?;
     let sp = spec_of(d)?;
-    Some(follow_changes(d, &sp, &ch, true))
+    Some(follow_changes(before, d, &sp, &ch, true))
 }
 
 #[cfg(test)]

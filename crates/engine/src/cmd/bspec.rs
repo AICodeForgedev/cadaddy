@@ -2551,7 +2551,9 @@ fn add_room_elements(
         let name = if name.is_empty() { number.as_ref().map_or_else(|| "Room".to_string(), |n| format!("Room {n}")) } else { name };
         let area_sf = cadaddy_geom::shoelace(&t.outline).abs() / (upf * upf);
         let ceiling_ft = room.and_then(|r| r.ceiling_ft).unwrap_or(level.ceiling_ft);
-        let finish = room.and_then(|r| r.materials.get("floor").map(str::to_string)).or_else(|| {
+        // (its spec room's finish, else the room finish schedule's row of its number or name, Q6773)
+        let scheduled = room.or_else(|| super::finishsched::spec_room(sp, &level.name, &name, number.as_deref().unwrap_or("")));
+        let finish = scheduled.and_then(|r| r.materials.get("floor").map(str::to_string)).or_else(|| {
             let b = cadaddy_geom::Bounds2::from_points(t.outline.iter().copied());
             notes
                 .iter()
@@ -2580,6 +2582,12 @@ fn add_room_elements(
         xdata.push(tg(1000, format!("ceiling_source:{}", clip(&source))));
         if let Some(f) = &finish {
             xdata.push(tg(1000, format!("finish:{}", clip(f))));
+        }
+        // Its walls' and ceiling's scheduled finishes (Q6773).
+        if let Some(r) = scheduled {
+            let has = |k: &str| xdata.iter().any(|t| t.value.starts_with(k));
+            let more = super::finishsched::element_tags(r, &has);
+            xdata.extend(more.into_iter().map(|v| tg(1000, v)));
         }
         let by_place = || number.is_none().then(|| edits.get(&room_place_key(&level.name, &name, &t.outline, upf))).flatten();
         if let Some(kept) = by_place().or_else(|| edits.get(&room_key(&level.name, &name, number.as_deref()))) {
@@ -2951,9 +2959,18 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     let mut ceilings = 0;
     // The rooms ceiled, what the reflected ceiling plans' areas are cut at (Q6805).
     let mut spaces: Vec<super::ceilings::RoomSpace> = Vec::new();
+    let mut open_rooms = 0usize;
     for t in &rooms {
         let Some(level) = sp.level(&t.level) else { continue };
         let room = t.room.and_then(|i| sp.rooms.get(i));
+        // A room its finish schedule leaves open to the structure gets no ceiling (Q6773): its
+        // spec room's, else the schedule's row of the number or name the plan labels it with.
+        let finishes =
+            room.or_else(|| super::finishsched::spec_room(&sp, &t.level, t.name.as_deref().unwrap_or(""), t.number.as_deref().unwrap_or("")));
+        if finishes.is_some_and(super::finishsched::no_ceiling) {
+            open_rooms += 1;
+            continue;
+        }
         let z = (level.elevation_ft + room.and_then(|r| r.ceiling_ft).unwrap_or(level.ceiling_ft)) * upf;
         let Some(m) = flat(&t.outline, z) else { continue };
         let name = room.map_or(String::new(), room_label);
@@ -2980,6 +2997,9 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
             }
         }
         spaces.push(space);
+    }
+    if open_rooms > 0 {
+        notes.push(format!("{open_rooms} room(s) open to the structure by the room finish schedule: no ceiling built in them."));
     }
     // Each room as a model element of its level (a space: its floor outline, name, number,
     // area, ceiling and floor finish), what bim.tree, the takeoff and the room commands list.
@@ -3041,22 +3061,6 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     // plan stands over it on the overrun's roof.
     let hoistways = super::hoistway::build(d, &sp);
     mark("elevator hoistways");
-    // Casework and furniture (Q6422): read from the plans (the casework reader, the furniture
-    // drawn), each in its room; a room the plans leave unfurnished takes its type's furniture.
-    let room_refs: Vec<super::furniture::RoomRef> = rooms
-        .iter()
-        .map(|t| {
-            let spec = t.room.and_then(|i| sp.rooms.get(i));
-            let name = spec.map(|r| r.name.clone()).filter(|n| !n.trim().is_empty()).or_else(|| t.name.clone()).unwrap_or_default();
-            let label =
-                spec.map(room_label).unwrap_or_else(|| [t.number.as_deref(), t.name.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" "));
-            super::furniture::RoomRef { level: t.level.clone(), outline: t.outline.clone(), label, type_key: super::furniture::room_type(&name) }
-        })
-        .collect();
-    let (casework, furniture) = super::furniture::build(d, &sp, &room_refs);
-    r["casework"] = casework;
-    r["furniture"] = furniture;
-    mark("casework and furniture");
     // The reflected ceiling plans' ceilings (replacing the level's, and each room's an area
     // covers: a ceiling per room at its area's height), grids, soffits, lights and diffusers.
     let rcp = super::ceilings::build(d, &sp, &spaces);
@@ -3125,6 +3129,23 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
         }
     }
     mark("device elements");
+    // Casework and furniture (Q6422), after the devices (Q6835: a fixture or appliance drawn in a
+    // furniture's size is not read as furniture): read from the plans (the casework reader, the furniture
+    // drawn), each in its room; a room the plans leave unfurnished takes its type's furniture.
+    let room_refs: Vec<super::furniture::RoomRef> = rooms
+        .iter()
+        .map(|t| {
+            let spec = t.room.and_then(|i| sp.rooms.get(i));
+            let name = spec.map(|r| r.name.clone()).filter(|n| !n.trim().is_empty()).or_else(|| t.name.clone()).unwrap_or_default();
+            let label =
+                spec.map(room_label).unwrap_or_else(|| [t.number.as_deref(), t.name.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" "));
+            super::furniture::RoomRef { level: t.level.clone(), outline: t.outline.clone(), label, type_key: super::furniture::room_type(&name) }
+        })
+        .collect();
+    let (casework, furniture) = super::furniture::build(d, &sp, &room_refs);
+    r["casework"] = casework;
+    r["furniture"] = furniture;
+    mark("casework and furniture");
     // The fire alarm system's control panel and NAC power supplies the documents don't place
     // (Q6503), built now its devices stand, before its circuits are routed.
     let fa_equipment = super::conduitroute::fa::place_equipment(d, &mut sp);

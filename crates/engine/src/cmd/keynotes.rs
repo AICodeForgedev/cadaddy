@@ -876,11 +876,53 @@ pub(crate) fn keynote_heading(upper: &str) -> bool {
     upper.contains("KEYNOTES") || upper.contains("KEYED NOTES") || upper.contains("KEY NOTES")
 }
 
+/// The keynote lists on a sheet's texts however the set spells the heading ([`keynote_heading`])
+/// and numbers its notes: `3.` or a bare `3` with its note's first line beside it on its line
+/// (a list drawn as a table, its numbers in a column of their own, Q6672).
+pub(crate) fn any_lists(texts: &[TextItem]) -> Vec<List> {
+    lists_numbered(texts, keynote_heading, true)
+}
+
+/// How far left of its title a table-drawn list's numbers' column may start, in the title's
+/// text heights (its first column, the title centred over the rest).
+const BARE_LEFT_H: f64 = 5.0;
+
+/// The widest gap between a table-drawn list's lines, in its numbers' heights (its rows keep a
+/// blank line between notes: about four heights baseline to baseline).
+const BARE_GAP_H: f64 = 6.0;
+
+/// A bare note number (`6`, one or two digits, no dot): a number whose note starts on its line
+/// just right of it (a capital first), within [`NOTE_INDENT`] of its height.
+fn bare_numbered(t: &TextItem, flat: &[&TextItem]) -> Option<(String, String)> {
+    let v = t.value.trim();
+    if v.is_empty() || v.len() > 2 || !v.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let h = t.height;
+    flat.iter()
+        .any(|o| {
+            let dx = o.at.x - t.at.x;
+            (o.at.y - t.at.y).abs() < 0.3 * h
+                && dx > 0.5 * h
+                && dx <= (NOTE_INDENT + 1.0) * h
+                && o.value.trim().starts_with(|c: char| c.is_ascii_uppercase())
+        })
+        .then(|| (v.to_string(), String::new()))
+}
+
 /// The numbered lists under the headings `heading` takes (its upper-case text): a sheet's
 /// general notes as well as its keynotes.
 pub(crate) fn lists_under(texts: &[TextItem], heading: impl Fn(&str) -> bool) -> Vec<List> {
+    lists_numbered(texts, heading, false)
+}
+
+/// [`lists_under`], the notes numbered `3.` and, with `bare`, a bare `3` ([`bare_numbered`]).
+fn lists_numbered(texts: &[TextItem], heading: impl Fn(&str) -> bool, bare: bool) -> Vec<List> {
     let flat: Vec<&TextItem> =
         texts.iter().filter(|t| t.rotation.abs() < 0.05 && t.height > 0.0 && t.at.x.is_finite() && t.at.y.is_finite()).collect();
+    let number_of = |t: &TextItem| numbered(&t.value).or_else(|| if bare { bare_numbered(t, &flat) } else { None });
+    // A list drawn as a table puts its numbers' column left of its title (`#` over it).
+    let left = if bare { BARE_LEFT_H } else { 3.0 };
     let mut out = Vec::new();
     for head in flat.iter().filter(|t| t.value.len() <= 80 && heading(&t.value.to_ascii_uppercase())) {
         if out.len() >= MAX_LISTS {
@@ -889,11 +931,8 @@ pub(crate) fn lists_under(texts: &[TextItem], heading: impl Fn(&str) -> bool) ->
         let h = head.height;
         let below = |t: &&&TextItem| t.at.y < head.at.y - 0.3 * h && t.at.y > head.at.y - LIST_REACH * h;
         // The numbers' column: the left-most `N.` under the heading, near its left edge.
-        let firsts: Vec<&&TextItem> = flat
-            .iter()
-            .filter(below)
-            .filter(|t| numbered(&t.value).is_some() && t.at.x > head.at.x - 3.0 * h && t.at.x < head.at.x + 10.0 * h)
-            .collect();
+        let firsts: Vec<&&TextItem> =
+            flat.iter().filter(below).filter(|t| number_of(t).is_some() && t.at.x > head.at.x - left * h && t.at.x < head.at.x + 10.0 * h).collect();
         let Some(col) = firsts.iter().map(|t| t.at.x).min_by(f64::total_cmp) else { continue };
         let nh = firsts.iter().map(|t| t.height).fold(f64::INFINITY, f64::min);
         if !nh.is_finite() {
@@ -905,14 +944,15 @@ pub(crate) fn lists_under(texts: &[TextItem], heading: impl Fn(&str) -> bool) ->
         let mut last_y = head.at.y;
         let mut y_min = head.at.y;
         for t in lines {
-            // A gap of several lines (or another heading) ends the list.
-            if !notes.is_empty() && last_y - t.at.y > 4.0 * nh {
+            // A gap of several lines (or another heading) ends the list; a table's rows keep a
+            // blank line or so between notes.
+            if !notes.is_empty() && last_y - t.at.y > if bare { BARE_GAP_H } else { 4.0 } * nh {
                 break;
             }
             if t.value.to_ascii_uppercase().contains("NOTES") && t.height > 1.2 * nh {
                 break;
             }
-            match numbered(&t.value).filter(|_| (t.at.x - col).abs() < 1.5 * nh) {
+            match number_of(t).filter(|_| (t.at.x - col).abs() < 1.5 * nh) {
                 Some((n, rest)) => {
                     if notes.len() >= MAX_NOTES {
                         break;
@@ -933,6 +973,11 @@ pub(crate) fn lists_under(texts: &[TextItem], heading: impl Fn(&str) -> bool) ->
                         notes.push(Note { number: k.to_string(), text: rest.trim().to_string() });
                         last_y = t.at.y;
                         y_min = y_min.min(t.at.y);
+                        continue;
+                    }
+                    // A lone digit in a bare-numbered list's numbers' column is no note's words.
+                    let v = t.value.trim();
+                    if bare && (t.at.x - col).abs() < 1.5 * nh && v.len() <= 2 && v.chars().all(|c| c.is_ascii_digit()) {
                         continue;
                     }
                     let Some(n) = notes.last_mut() else { continue };
@@ -1123,6 +1168,47 @@ fn boxed(c: Vec2, h: f64, segs: &[(Vec2, Vec2)]) -> bool {
         }
     }
     sides[0] && sides[1] && (sides[2] || sides[3])
+}
+
+/// The shape a number is drawn in: a box (sides square to the sheet) or a hexagon or diamond
+/// (slanted sides left and right of it, Q6755).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Enclosure {
+    Square,
+    Slanted,
+}
+
+impl Enclosure {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Enclosure::Square => "box",
+            Enclosure::Slanted => "hexagon or diamond",
+        }
+    }
+}
+
+/// The shape around a number whose middle is `c` (lettering `h` tall), from the sheet's straight
+/// pieces `segs`: a box ([`boxed`]), else slanted pieces on both its left and its right reaching
+/// to its height (a hexagon's or a diamond's sides). `None`: no shape of either kind.
+pub(crate) fn enclosure(c: Vec2, h: f64, segs: &[(Vec2, Vec2)]) -> Option<Enclosure> {
+    if boxed(c, h, segs) {
+        return Some(Enclosure::Square);
+    }
+    let mut sides = [false; 2];
+    for (a, b) in segs.iter().filter(|s| (s.0.x - c.x).abs() < 3.0 * h && (s.0.y - c.y).abs() < 3.0 * h) {
+        let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+        let len = dx.hypot(dy);
+        if !(0.3 * h..=4.0 * h).contains(&len) || dx < 0.2 * len || dy < 0.2 * len {
+            continue;
+        }
+        let x = (a.x + b.x) / 2.0;
+        let reaches = a.y.min(b.y) < c.y + 1.2 * h && a.y.max(b.y) > c.y - 1.2 * h;
+        let off = (x - c.x).abs();
+        if reaches && off > 0.3 * h && off < 3.0 * h {
+            sides[usize::from(x > c.x)] = true;
+        }
+    }
+    (sides[0] && sides[1]).then_some(Enclosure::Slanted)
 }
 
 /// Most entities of a block a tag's box may be drawn in.
@@ -1719,6 +1805,39 @@ mod tests {
 
     fn t(x: f64, y: f64, v: &str, h: f64) -> TextItem {
         TextItem { value: v.to_string(), at: Vec2::new(x, y), height: h, rotation: 0.0 }
+    }
+
+    /// Q6672: a keynote list drawn as a table (`#` over a column of bare numbers left of its
+    /// centred `ELECTRICAL KEY NOTES` title, each note's first line beside its number) is read by
+    /// `any_lists`, notes and lines run on; a lone digit with no note beside it is no number.
+    /// `lists` (the `3.` numbering, `KEYNOTES` spelled as one word) reads none of it, as before.
+    #[test]
+    fn a_table_drawn_keynote_list_numbers_its_notes_bare() {
+        let texts = vec![
+            t(884.4, 600.8, "#", 2.0),
+            t(900.0, 600.0, "ELECTRICAL KEY NOTES", 4.0),
+            t(884.0, 590.0, "1", 2.0),
+            t(891.6, 590.0, "RUN 3/4 INCH CONDUIT TO ACCESSIBLE JUNCTION BOX", 2.0),
+            t(891.6, 586.5, "WITH PULL STRING.", 2.0),
+            // A blank row between notes, as a table draws them.
+            t(884.0, 577.5, "2", 2.0),
+            t(891.6, 577.5, "AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH", 2.0),
+            t(891.6, 574.0, "INSTALLATION WITH THE MECHANICAL CONTRACTOR.", 2.0),
+            // A stray digit in the numbers' column with nothing beside it.
+            t(884.0, 570.0, "7", 2.0),
+        ];
+        let l = any_lists(&texts);
+        assert_eq!(l.len(), 1, "{l:?}");
+        let notes: Vec<(&str, &str)> = l[0].notes.iter().map(|n| (n.number.as_str(), n.text.as_str())).collect();
+        assert_eq!(
+            notes,
+            [
+                ("1", "RUN 3/4 INCH CONDUIT TO ACCESSIBLE JUNCTION BOX WITH PULL STRING."),
+                ("2", "AIR CURTAIN RECEPTACLE COORDINATE MAGNETIC SWITCH INSTALLATION WITH THE MECHANICAL CONTRACTOR.")
+            ]
+        );
+        assert!(lists(&texts).is_empty());
+        assert!(lists_under(&texts, keynote_heading).is_empty(), "the dotted reader is unchanged");
     }
 
     /// A sheet's keynotes (as E-3 prints them, its lines one text each) and the plan's tags.

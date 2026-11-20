@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use cadaddy_color::{Color, Rgb};
 use cadaddy_doc::*;
 use cadaddy_geom::{PolyVertex, Vec2, Vec3};
+use cadaddy_walk3d::marks::unquoted;
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
@@ -7081,8 +7082,13 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
         let anchors: Vec<TagAnchor> = texts
             .iter()
             .enumerate()
-            .filter(|(i, t)| is_device_tag(&t.value) && !is_annotation_word(&t.value) && Some(*i) != sheet_no && t.height <= tall)
-            .map(|(i, t)| TagAnchor { value: &t.value, at: t.at, height: t.height, text_idx: Some(i), ocr_idx: None })
+            .filter(|(i, t)| {
+                // A tag lettered in quotes (`"L2"`) is the mark inside them (Q6745); brackets are left
+                // to the readers (a bracketed `(DX-1)` over its circuit is a mark, not a circuit).
+                let v = unquoted(&t.value);
+                is_device_tag(v) && !is_annotation_word(v) && Some(*i) != sheet_no && t.height <= tall
+            })
+            .map(|(i, t)| TagAnchor { value: unquoted(&t.value), at: t.at, height: t.height, text_idx: Some(i), ocr_idx: None })
             .collect();
         // the door swings and leaves on the page: a door's, never a symbol's
         let doors = door_swings_apart(&strokes);
@@ -7181,12 +7187,13 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
                     .iter()
                     .enumerate()
                     .filter(|(i, rt)| {
-                        !is_annotation_word(&rt.value)
-                            && ((is_ocr_device_tag(&rt.value) && stands_alone(first_ocr + i, rt.height, &boxes))
-                                || (stroke_page && !rt.in_cell && rt.confidence.unwrap_or(0.0) >= OCR_TAG_CONFIDENCE && is_device_tag(&rt.value)))
+                        let v = unquoted(&rt.value);
+                        !is_annotation_word(v)
+                            && ((is_ocr_device_tag(v) && stands_alone(first_ocr + i, rt.height, &boxes))
+                                || (stroke_page && !rt.in_cell && rt.confidence.unwrap_or(0.0) >= OCR_TAG_CONFIDENCE && is_device_tag(v)))
                     })
                     .filter(|(_, rt)| !instances.iter().any(|inst| (inst.center.0 - rt.at.0).hypot(inst.center.1 - rt.at.1) < max_size))
-                    .map(|(i, rt)| TagAnchor { value: &rt.value, at: rt.at, height: rt.height, text_idx: None, ocr_idx: Some(base + i) })
+                    .map(|(i, rt)| TagAnchor { value: unquoted(&rt.value), at: rt.at, height: rt.height, text_idx: None, ocr_idx: Some(base + i) })
                     .collect();
                 let more = find_symbol_instances(&strokes, &fills, &anchors, sheet, &taken, true);
                 if !more.is_empty() {

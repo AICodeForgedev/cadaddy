@@ -390,6 +390,12 @@ fn trade_piece_class(kind: &str) -> (Class, &'static str, &'static str) {
         "frame" => (Class::BuildingElementPart, "USERDEFINED", "DOOR FRAME"),
         "firestop" => (Class::DiscreteAccessory, "USERDEFINED", "FIRESTOP"),
         "hardware_set" => (Class::DiscreteAccessory, "USERDEFINED", "DOOR HARDWARE"),
+        // A door hardware set's pieces, each laid on its door (Q6835).
+        "continuous_hinge" | "pivot" | "hinge" | "exit_trim" | "exit_device" | "flush_bolt" | "deadbolt" | "electric_strike" | "strike"
+        | "card_reader" | "lockset" | "coordinator" | "closer" | "holder" | "stop" | "viewer" | "door_bottom" | "gasketing" | "guard"
+        | "threshold" | "silencer" | "kick_plate" | "push_pull" | "astragal" | "hardware_item" => {
+            (Class::DiscreteAccessory, "USERDEFINED", "DOOR HARDWARE")
+        }
         "accessory" => (Class::DiscreteAccessory, "USERDEFINED", "ACCESSORY"),
         "corner_bead" | "tape" | "compound" | "screws" => (Class::DiscreteAccessory, "USERDEFINED", "FINISHING"),
         _ => (Class::Proxy, "NOTDEFINED", ""),
