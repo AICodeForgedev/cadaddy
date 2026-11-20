@@ -3640,3 +3640,4 @@ menu	View	عرض
 	The Block Editor is already editing "{current}".	محرر الكتل يحرر "{current}" بالفعل.
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	خطوط غير موجودة في AutoCAD على Windows: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 يكتب SAVEAS مع portableFonts خطوط Windows لما له مقابل.
+	Read Accessory and Casework Schedules	قراءة جداول الإكسسوارات والخزائن
