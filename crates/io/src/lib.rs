@@ -345,7 +345,14 @@ fn dwg_byte_caps() -> (usize, (usize, usize)) {
     if let Some(c) = tests::DWG_BYTE_CAPS.get() {
         return c;
     }
-    (cadaddy_dwg::Limits::DEFAULT.max_dwg_bytes, (cadaddy_dwg::Limits::DEFAULT.max_dxf_bytes, MAX_DWG_DXF_BYTES))
+    dwg_byte_caps_of(cfg!(target_arch = "wasm32"))
+}
+
+/// [`dwg_byte_caps`] on the desktop, or in the browser (`web`), where the rendition's limit is
+/// its ceiling too: a wasm32 page's memory ends at 4 GB ([`cadaddy_dwg::Limits::WEB`]).
+fn dwg_byte_caps_of(web: bool) -> (usize, (usize, usize)) {
+    let l = if web { cadaddy_dwg::Limits::WEB } else { cadaddy_dwg::Limits::DEFAULT };
+    (l.max_dwg_bytes, (l.max_dxf_bytes, if web { l.max_dxf_bytes } else { MAX_DWG_DXF_BYTES }))
 }
 
 /// A DWG read through the bridge (acadrust).

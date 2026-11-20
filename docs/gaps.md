@@ -81,7 +81,7 @@ Detail: [file-format-parity.md](file-format-parity.md).
 | FF9 | `.pc3` plotter configuration files (templates and `.dwt`, user `.lin`/`.pat` and `.pgp` alias files landed, #552; `.ctb`/`.stb`, #410; linetype shapes drawn, plotted and kept, with CADaddy's own shape file and the Linetype / Hatch Pattern Editors, Q152) | Low-medium | 4–8 |
 | FF10 | PDF, DWF and DGN underlays (PDFATTACH; ATTACH says so); no image Properties dialog. Done: IMAGECLIP (rectangle/polygon, ON/OFF/Delete) and IMAGEADJUST (brightness, contrast, fade, drawn and plotted) (0.7.7); IMAGEATTACH (Insert ▸ Raster Image Reference…, typed, JSON; ATTACH picks it for PNG/JPEG and XATTACH for DWG/DXF; 0.7.7), PDF import and conversion (PDFIMPORT, the PDF converter: vectors, text with its fonts, raster images, white-paper pictures as wipeouts, scale from the sheet's scale note), raster IMAGEs read, drawn, plotted and saved (relative paths beside the drawing), PDF export with real text, layers, several sheets and hyperlinks (#567, #571) | Medium | 8–15 |
 | FF11 | DWF/DWFx, DGN V8, WMF, EPS, ACIS/STL and other exchange formats (DGN V7 import, export and underlay landed, Q158) | Low-medium | 50–100 |
-| FF12 | DWG in the web build | Medium | 6–10 |
+| FF12 | DWG in the web build leftovers (open and save landed, Q156: the same reader and writer in the page, within the browser's 256 MB limits): a damaged file that makes the DWG reader panic ends the page (wasm32 doesn't unwind, and a page can't start the child process the desktop reads in); the read runs on the page's one thread, so a big file holds the UI until it is read | Low-medium | 3–5 |
 | FF13 | R12 binary DXF, pre-R13 DWG | Low | 10–20 |
 | FF14 | SVG import leftovers (shapes, paths, groups and Inkscape layers landed, #636): no CSS classes (`<style>`), `use` references, fills and gradients, text or embedded images; rounded rectangle corners (`rx`/`ry`) are ignored | Low-medium | 2–4 |
 
@@ -122,7 +122,7 @@ Detail: [localization-parity.md](localization-parity.md).
 
 | # | Gap | Est. |
 |---|---|---|
-| P1 | Web build: plot shows raw PDF bytes (#134), no DWG (File > Open and save downloads fixed, #55, #133) | 3–5 |
+| P1 | Web build: plot shows raw PDF bytes (#134) (File > Open and save downloads fixed, #55, #133; DWG open and save, Q156) | 3–5 |
 | P2 | Linux and macOS get little runtime testing (Windows is battle-tested on real drawings); Linux Mint mouse delay (#25); Windows magnifier (#39); the Windows installer is unsigned. Installers for all three (MSI, DMG, AppImage and .deb) with automatic updates landed in 0.7.3–0.7.5 | 6–10 |
 | P3 | macOS file associations: opening `.dxf` from Finder fails (#158) | 1–2 |
 

@@ -137,7 +137,7 @@ pub struct NativeReport {
 /// A DWG file read through the bridge, with its entities, table records and objects as
 /// CADaddy's codec decodes them.
 pub fn read_with_native_entities(bytes: &[u8]) -> Result<(Drawing, NativeReport)> {
-    let (dxf, notes) = cadaddy_dwg::dwg_to_dxf_noted(bytes, cadaddy_dwg::Limits::DEFAULT).map_err(IoError::Format)?;
+    let (dxf, notes) = cadaddy_dwg::dwg_to_dxf_noted(bytes, cadaddy_dwg::Limits::HERE).map_err(IoError::Format)?;
     let tags = cadaddy_dxf::parse(&dxf).map_err(|e| IoError::Format(e.to_string()))?;
     let dwg = cadaddy_dwgcodec::read(bytes).map_err(|e| IoError::Format(format!("DWG: {e}")))?;
     let (ents, mut failed) = decode_all(&dwg).map_err(|e| IoError::Format(format!("DWG: {e}")))?;
