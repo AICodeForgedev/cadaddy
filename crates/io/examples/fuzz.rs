@@ -1,19 +1,22 @@
 //! A mutation fuzzer for the file readers that runs on stable Rust (`cargo xtask fuzz`; the
 //! coverage-guided cargo-fuzz targets live in `fuzz/` for nightly):
 //! `cargo run --release -p cadaddy-io --example fuzz -- <target|all> [seconds] [out dir]`, targets
-//! dxf dwg dwgnative pdf svg image cdy shx las pts xyz cdywalk markups stl obj gltf (the engine's own readers
+//! dxf dwg dwgnative pdf svg image cdy shx las pts xyz cdywalk markups stl obj gltf ifc (the engine's own readers
 //! — xlsx, zip, LISP — are in `cadaddy-engine`'s `fuzz` example).
 //!
 //! Seeds: a drawing of every object kind (the .cdy tests' DXF) written in each format, the
-//! frozen .cdy sample, small made-up fonts, clouds, packages and annotated PDFs, and any files
+//! frozen .cdy sample, small made-up fonts, clouds, packages and annotated PDFs, a WALLGEN-style
+//! building written as IFC plus a hand-written IFC (`common/ifc_seed.rs`), and any files
 //! under `$CADADDY_CORPUS` with the target's extension. The mutations and the crash/hang
 //! detection are in `common/fuzz_core.rs`.
 
 #[path = "common/fuzz_core.rs"]
 mod fuzz_core;
+#[path = "common/ifc_seed.rs"]
+mod ifc_seed;
 
-const TARGETS: [&str; 16] =
-    ["dxf", "dwg", "dwgnative", "pdf", "svg", "image", "cdy", "shx", "las", "pts", "xyz", "cdywalk", "markups", "stl", "obj", "gltf"];
+const TARGETS: [&str; 17] =
+    ["dxf", "dwg", "dwgnative", "pdf", "svg", "image", "cdy", "shx", "las", "pts", "xyz", "cdywalk", "markups", "stl", "obj", "gltf", "ifc"];
 
 /// Read `bytes` as `target`; the result doesn't matter, only that it returns.
 fn run_target(target: &str, bytes: &[u8]) {
@@ -74,6 +77,9 @@ fn run_target(target: &str, bytes: &[u8]) {
         "gltf" => {
             let _ = cadaddy_io::mesh3d_io::read_gltf(bytes, "fuzz.glb");
             let _ = cadaddy_io::mesh3d_io::read_gltf(bytes, "fuzz.gltf");
+        }
+        "ifc" => {
+            let _ = cadaddy_io::read(bytes, "fuzz.ifc");
         }
         _ => {}
     }
@@ -172,6 +178,7 @@ fn seeds(target: &str) -> Vec<Vec<u8>> {
                 }
             }
         }
+        "ifc" => out.extend(ifc_seed::seeds()),
         _ => {}
     }
     out.extend(fuzz_core::corpus(match target {
@@ -188,6 +195,7 @@ fn seeds(target: &str) -> Vec<Vec<u8>> {
         "stl" => &["stl"],
         "obj" => &["obj"],
         "gltf" => &["gltf", "glb"],
+        "ifc" => &["ifc"],
         _ => &["cdy"],
     }));
     out
@@ -198,6 +206,6 @@ fn main() {
         targets: &TARGETS,
         run: run_target,
         seeds,
-        text: |t| matches!(t, "dxf" | "svg" | "pts" | "xyz" | "obj" | "gltf"),
+        text: |t| matches!(t, "dxf" | "svg" | "pts" | "xyz" | "obj" | "gltf" | "ifc"),
     });
 }

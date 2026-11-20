@@ -1,5 +1,5 @@
 //! A short deterministic burst of the mutation fuzzer (`cargo xtask fuzz` runs it for longer):
-//! damaged DXF (ASCII and binary), DWG, SVG, PDF and .cdy files read without a panic. (DWG was
+//! damaged DXF (ASCII and binary), DWG, SVG, PDF, .cdy and IFC files read without a panic. (DWG was
 //! left out while its reader could abort on a hostile section size; 0.7.8's capped reader took
 //! 80,000 mutated files in `cargo xtask fuzz dwg` without one.)
 
@@ -90,4 +90,22 @@ fn damaged_files_read_without_panicking() {
     burst("pdf", &pdf, 200, |b| drop(cadaddy_io::pdf_read::read(b, &cadaddy_io::pdf_read::PdfOptions::default())));
     burst("cdy", &cdy, 400, |b| drop(cadaddy_io::cdy::read_cdy(b)));
     burst("dwg", &dwg, 300, |b| drop(cadaddy_io::read(b, "x.dwg")));
+}
+
+/// IFC: the WALLGEN-style building `write_ifc` writes and the hand-written file, flipped,
+/// cut, padded and truncated (a file whose download stopped part-way), each read through
+/// `cadaddy_io::read` as an .ifc.
+#[test]
+fn damaged_ifc_files_read_without_panicking() {
+    let seeds = crate::ifc_seed::seeds();
+    assert_eq!(seeds.len(), 2, "write_ifc wrote the building");
+    for (k, seed) in seeds.iter().enumerate() {
+        assert!(cadaddy_io::read(seed, "x.ifc").is_ok(), "seed {k} reads");
+        burst(&format!("ifc seed {k}"), seed, 400, |b| drop(cadaddy_io::read(b, "x.ifc")));
+        // Every cut of the file's last 200 bytes, and every 97th earlier one.
+        for cut in (0..seed.len()).filter(|n| *n + 200 >= seed.len() || n % 97 == 0) {
+            let r = catch_unwind(AssertUnwindSafe(|| drop(cadaddy_io::read(&seed[..cut], "x.ifc"))));
+            assert!(r.is_ok(), "ifc seed {k} cut at {cut} panicked");
+        }
+    }
 }

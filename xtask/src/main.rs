@@ -121,7 +121,7 @@ commands:
                   on every row and refuses any electrical labor
   fuzz [TARGET|all] [seconds]
                   mutation-fuzz the readers (default all, 60 s each): dxf dwg dwgnative pdf svg image
-                  cdy shx las pts xyz cdywalk markups stl obj gltf xlsx zip lisp; crashes and hangs are
+                  cdy shx las pts xyz cdywalk markups stl obj gltf ifc xlsx zip lisp; crashes and hangs are
                   saved in target/fuzz-findings/ (coverage-guided targets: fuzz/, nightly)
   repro FILE [--save OUT]
                   replay a recorded journal (.scr) or action macro (.actm) headless through
