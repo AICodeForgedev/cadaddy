@@ -166,8 +166,9 @@ pub fn fit(view: &ShadeView, sun: Vec3, lo: Vec3, hi: Vec3, texels: u32, keep: O
     let helper = if d.z.abs() < 0.9 { Vec3::Z } else { Vec3::new(1.0, 0.0, 0.0) };
     let u = helper.cross(d).normalized();
     let v = d.cross(u).normalized();
-    let box_corners: Vec<Vec3> =
-        (0..8u8).map(|i| Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z })).collect();
+    let box_corners: Vec<Vec3> = (0..8u8)
+        .map(|i| Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }))
+        .collect();
     let zlo = box_corners.iter().map(|p| p.dot(d)).fold(f64::INFINITY, f64::min);
     let zhi = box_corners.iter().map(|p| p.dot(d)).fold(f64::NEG_INFINITY, f64::max);
     let zpad = (zhi - zlo).max(scale * 1e-9) * 0.01;
@@ -194,9 +195,9 @@ pub fn fit(view: &ShadeView, sun: Vec3, lo: Vec3, hi: Vec3, texels: u32, keep: O
         let span = (a1 - a0).max(b1 - b0).max(scale * 1e-9);
         // Room for the filter's reach (a few texels) besides the snapping slack.
         let side = snapped_side(span / FILL * (1.0 + 8.0 / f64::from(texels.max(16))));
-        let kept = keep.and_then(|k| k.list.get(i - 1)).filter(|c| {
-            c.d == d && c.side == side && c.lo.0 <= a0 && c.lo.1 <= b0 && c.lo.0 + c.side >= a1 && c.lo.1 + c.side >= b1
-        });
+        let kept = keep
+            .and_then(|k| k.list.get(i - 1))
+            .filter(|c| c.d == d && c.side == side && c.lo.0 <= a0 && c.lo.1 <= b0 && c.lo.0 + c.side >= a1 && c.lo.1 + c.side >= b1);
         let corner = match kept {
             Some(c) => c.lo,
             None => {

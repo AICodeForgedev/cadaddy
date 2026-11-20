@@ -1509,10 +1509,8 @@ impl Gpu {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            shadow_view: shadow_tex.into_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            }),
+            shadow_view: shadow_tex
+                .into_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() }),
             shadow_layers,
             bind_group: None,
             tris: None,
@@ -3105,7 +3103,8 @@ mod tests {
         let dir = Vec3::new(0.0, -t.cos(), t.sin());
         let up = Vec3::new(0.0, t.sin(), t.cos());
         let cy = 3.0 + (3.0 - 5.0 * t.sin()) / t.cos();
-        let view = ShadeView { dir, right: Vec3::new(1.0, 0.0, 0.0), up, center: cadaddy_geom::Vec2::new(2.0, cy), height: 6.0, width_px: w, height_px: h };
+        let view =
+            ShadeView { dir, right: Vec3::new(1.0, 0.0, 0.0), up, center: cadaddy_geom::Vec2::new(2.0, cy), height: 6.0, width_px: w, height_px: h };
         let rs = egui_kittest::wgpu::create_render_state(egui_kittest::wgpu::default_wgpu_setup(), Default::default());
         let (device, queue) = (&rs.device, &rs.queue);
         let bg = Rgb(255, 255, 255);
@@ -3136,7 +3135,10 @@ mod tests {
         let at = |x: f64, y: f64| {
             // The pixel showing ground point (x, y).
             let p = Vec3::new(x, y, 0.0);
-            (((p.dot(view.right) - view.center.x) / px + f64::from(w) / 2.0) as u32, (f64::from(h) / 2.0 - (p.dot(view.up) - view.center.y) / px) as u32)
+            (
+                ((p.dot(view.right) - view.center.x) / px + f64::from(w) / 2.0) as u32,
+                (f64::from(h) / 2.0 - (p.dot(view.up) - view.center.y) / px) as u32,
+            )
         };
         // The sun's shadow of the post.
         let mut d = cadaddy_doc::Drawing::new_metric();
@@ -3187,6 +3189,195 @@ mod tests {
             image::save_buffer(format!("{dir}/area-gpu.png"), &gpu, w, h, image::ColorType::Rgba8).unwrap();
             image::save_buffer(format!("{dir}/area-cpu.png"), &cpu, w, h, image::ColorType::Rgba8).unwrap();
         }
+    }
+
+    /// A furnished hotel floor for the lit-interior bench (metres): a 2 m corridor between two
+    /// rows of twelve 3.8 × 6 m rooms, 2.7 m walls without the ceiling (an orthographic view looks
+    /// in from above), door gaps, south windows taking the afternoon sun; each room a bed with
+    /// pillows and headboard, nightstands with lamps, a desk and chair on legs, a wardrobe, a TV,
+    /// an armchair, a bathroom with tub and WC. Lights: eight 0.6 × 1.2 m area panels down the
+    /// corridor and a lamp in eight rooms (sixteen, the most a view uses).
+    fn lit_floor() -> cadaddy_doc::Drawing {
+        use super::*;
+        use cadaddy_doc::lighting::{Light, LightKind};
+        use cadaddy_doc::{Common, EntityKind};
+        let mut d = cadaddy_doc::Drawing::new_metric();
+        d.header.set_i64("INSUNITS", 6);
+        let mut put = |m: cadaddy_doc::Mesh, rgb: (u8, u8, u8)| {
+            let c = Common { color: cadaddy_doc::color::Color::True(Rgb(rgb.0, rgb.1, rgb.2)), ..Common::default() };
+            d.add(&cadaddy_doc::Space::Model, c, EntityKind::Mesh(m)).unwrap();
+        };
+        let v = Vec3::new;
+        let (rooms, rw, depth, hall, h, t) = (12usize, 3.8, 6.0, 2.0, 2.7, 0.15);
+        let length = rooms as f64 * rw;
+        let width = 2.0 * depth + hall;
+        let (wall, wood, cloth, white) = ((214, 208, 196), (120, 84, 52), (70, 90, 140), (235, 235, 230));
+        put(box_mesh(v(0.0, 0.0, -0.2), v(length, width, 0.0)), (160, 150, 140));
+        // Exterior walls with a window in each room (sill 0.8 m, head 2.2 m), the corridor's end
+        // walls.
+        for (y0, y1) in [(0.0, t), (width - t, width)] {
+            for i in 0..rooms {
+                let x = i as f64 * rw;
+                let (a, b) = (x + 1.0, x + rw - 1.0);
+                put(box_mesh(v(x, y0, 0.0), v(a, y1, h)), wall);
+                put(box_mesh(v(b, y0, 0.0), v(x + rw, y1, h)), wall);
+                put(box_mesh(v(a, y0, 0.0), v(b, y1, 0.8)), wall);
+                put(box_mesh(v(a, y0, 2.2), v(b, y1, h)), wall);
+            }
+        }
+        for x in [0.0, length - t] {
+            put(box_mesh(v(x, 0.0, 0.0), v(x + t, width, h)), wall);
+        }
+        for side in 0..2 {
+            // The corridor wall with a door gap per room; the walls between rooms.
+            let y = if side == 0 { depth } else { depth + hall - t };
+            for i in 0..rooms {
+                let x = i as f64 * rw;
+                put(box_mesh(v(x, y, 0.0), v(x + 0.6, y + t, h)), wall);
+                put(box_mesh(v(x + 1.5, y, 0.0), v(x + rw, y + t, h)), wall);
+                put(box_mesh(v(x + 0.6, y, 2.1), v(x + 1.5, y + t, h)), wall);
+                let (r0, r1) = if side == 0 { (0.0, depth) } else { (depth + hall, width) };
+                put(box_mesh(v(x, r0, 0.0), v(x + t, r1, h)), wall);
+                // Furniture, mirrored for the north rooms (`f` turns a room's depth into y).
+                let f = |q: f64| if side == 0 { q } else { width - q };
+                let bx = |x0: f64, q0: f64, z0: f64, x1: f64, q1: f64, z1: f64| {
+                    let (ya, yb) = (f(q0).min(f(q1)), f(q0).max(f(q1)));
+                    box_mesh(v(x + x0, ya, z0), v(x + x1, yb, z1))
+                };
+                // Bed: base, mattress, pillows, headboard (against the corridor's side).
+                put(bx(0.6, 2.2, 0.0, 2.6, 4.3, 0.35), wood);
+                put(bx(0.65, 2.25, 0.35, 2.55, 4.25, 0.6), white);
+                for k in 0..2 {
+                    let px = 0.75 + k as f64 * 0.95;
+                    put(bx(px, 4.0, 0.6, px + 0.7, 4.22, 0.72), white);
+                }
+                put(bx(0.55, 4.3, 0.0, 2.65, 4.4, 1.2), wood);
+                // Nightstands and their lamps.
+                for nx in [0.1, 2.75] {
+                    put(bx(nx, 3.9, 0.0, nx + 0.45, 4.35, 0.55), wood);
+                    let c = v(x + nx + 0.22, f(4.12), 0.55);
+                    put(bar_mesh(c, c + v(0.0, 0.0, 0.35), 0.03, 16), (60, 60, 60));
+                    put(bar_mesh(c + v(0.0, 0.0, 0.35), c + v(0.0, 0.0, 0.6), 0.15, 24), (240, 228, 200));
+                }
+                // Desk on legs, chair on legs, by the window.
+                put(bx(2.2, 0.4, 0.72, 3.6, 1.0, 0.76), wood);
+                for (lx, lq) in [(2.25, 0.45), (3.55, 0.45), (2.25, 0.95), (3.55, 0.95)] {
+                    let c = v(x + lx, f(lq), 0.0);
+                    put(bar_mesh(c, c + v(0.0, 0.0, 0.72), 0.025, 12), (40, 40, 40));
+                }
+                put(bx(2.6, 1.1, 0.45, 3.1, 1.6, 0.5), cloth);
+                put(bx(2.6, 1.55, 0.5, 3.1, 1.6, 0.95), cloth);
+                for (lx, lq) in [(2.62, 1.12), (3.08, 1.12), (2.62, 1.58), (3.08, 1.58)] {
+                    let c = v(x + lx, f(lq), 0.0);
+                    put(bar_mesh(c, c + v(0.0, 0.0, 0.45), 0.02, 12), (40, 40, 40));
+                }
+                // Armchair, wardrobe, TV on the wall facing the bed.
+                put(bx(0.4, 0.5, 0.0, 1.2, 1.3, 0.45), cloth);
+                put(bx(0.4, 0.5, 0.45, 1.2, 0.65, 0.9), cloth);
+                put(bx(3.1, 4.6, 0.0, 3.6, 5.8, 2.1), wood);
+                put(bx(1.1, 1.95, 1.0, 2.1, 2.0, 1.6), (20, 20, 25));
+                // Bathroom: walls, tub, WC.
+                put(bx(0.15, 4.6, 0.0, 2.2, 4.7, h), wall);
+                put(bx(2.1, 4.7, 0.0, 2.2, 5.85, h), wall);
+                put(bx(0.2, 4.75, 0.0, 1.9, 5.5, 0.55), white);
+                let c = v(x + 1.9, f(5.6), 0.0);
+                put(bar_mesh(c, c + v(0.0, 0.0, 0.4), 0.18, 24), white);
+            }
+        }
+        // Lights: area panels down the corridor, a lamp in every third room.
+        let mut light = |l: Light| {
+            d.add(&cadaddy_doc::Space::Model, Common::default(), EntityKind::Light(l)).unwrap();
+        };
+        for k in 0..8 {
+            let x = 2.8 + k as f64 * (length - 5.6) / 7.0;
+            let at = v(x, depth + hall / 2.0, 2.65);
+            light(Light {
+                kind: LightKind::Area,
+                position: at,
+                target: at - v(0.0, 0.0, 1.0),
+                width: 1.2,
+                length: 0.6,
+                intensity: 2500.0,
+                ..Light::default()
+            });
+        }
+        for k in 0..8 {
+            let (i, side) = (k * 3 / 2, k % 2);
+            let y = if side == 0 { 3.0 } else { width - 3.0 };
+            light(Light { kind: LightKind::Point, position: v(i as f64 * rw + 1.9, y, 2.4), intensity: 300.0, ..Light::default() });
+        }
+        d
+    }
+
+    /// The lit-interior bench (Q5150): the furnished hotel floor of [`lit_floor`] in the
+    /// Realistic style at 1920 × 1080, the whole lighting (ambient occlusion, soft shadows), 4×
+    /// multisampling, sixteen lights (eight area panels), the afternoon sun through the south
+    /// windows with its cascaded shadows. Times `CADADDY_LIT_FRAMES` frames (200) still (the
+    /// shadow maps kept) and orbiting a degree a frame (drawn again as the cascades move); prints
+    /// mean and 95th-percentile frame times (submitted to finished), triangles and the GPU.
+    /// Choose the GPU with `WGPU_BACKEND` / `VK_ICD_FILENAMES`; `CDY_RENDER_DUMP` saves a frame.
+    #[test]
+    #[ignore = "a benchmark: cargo test -p cadaddy-ui-egui --lib lit_interior_bench -- --ignored --nocapture"]
+    fn lit_interior_bench() {
+        use super::*;
+        let (w, h) = (1920u32, 1080u32);
+        let frames: usize = std::env::var("CADADDY_LIT_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(200).clamp(1, 100_000);
+        let d = lit_floor();
+        let bg = Rgb(255, 255, 255);
+        let (p, t) = (AtomicUsize::new(0), AtomicUsize::new(1));
+        let model = Arc::new(model3::build_clipped(&d, &cadaddy_doc::Space::Model, 0.005, bg, &p, &t, &[]));
+        let lit = model.base.lighting.clone().unwrap();
+        assert!(lit.sun.is_some() && lit.lights.len() == 16 && lit.ao > 0.0 && lit.sun_size > 0.0);
+        let rs = egui_kittest::wgpu::create_render_state(egui_kittest::wgpu::default_wgpu_setup(), Default::default());
+        let info = rs.adapter.get_info();
+        let (device, queue) = (&rs.device, &rs.queue);
+        let wait = || {
+            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(120)) }).unwrap();
+        };
+        let mut g = Gpu::new(device, 4, true);
+        g.quality = Quality::Full;
+        g.upload(device, queue, &model, VisualStyle::Realistic, bg);
+        g.load_tiers(device, queue, &model, Tier::Detail);
+        let stream = Stream::default();
+        // Four rooms a side and the corridor between, from the south-west, 40° down.
+        let view_at = |turn: f64| {
+            let a = (-50.0 + turn).to_radians();
+            let e = 40f64.to_radians();
+            let proj = cadaddy_geom::view3::Projection::new(Vec3::new(a.cos() * e.cos(), a.sin() * e.cos(), e.sin()));
+            let pick = model3::Aabb { lo: Vec3::new(9.0, 0.0, 0.0), hi: Vec3::new(25.0, 14.0, 2.7) };
+            shade::fit_bounds(&pick, proj, w, h).unwrap()
+        };
+        let still = view_at(0.0);
+        let vis = g.render(device, queue, &still, VisualStyle::Realistic, bg, Tier::Detail, None, &stream);
+        wait();
+        if let Ok(dir) = std::env::var("CDY_RENDER_DUMP") {
+            image::save_buffer(format!("{dir}/lit-interior.png"), &read_frame(&g, device, queue, w, h), w, h, image::ColorType::Rgba8).unwrap();
+        }
+        let time = |g: &mut Gpu, turning: bool| {
+            let mut ms = Vec::with_capacity(frames);
+            for i in 0..frames {
+                let v = if turning { view_at(i as f64 % 40.0) } else { still };
+                let t0 = web_time::Instant::now();
+                g.render(device, queue, &v, VisualStyle::Realistic, bg, Tier::Detail, None, &stream);
+                wait();
+                ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            ms.sort_by(f64::total_cmp);
+            let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+            let p95 = ms.get((ms.len() * 95).div_ceil(100).saturating_sub(1)).copied().unwrap_or(mean);
+            serde_json::json!({ "mean_ms": (mean * 100.0).round() / 100.0, "p95_ms": (p95 * 100.0).round() / 100.0, "fps": (1000.0 / mean * 10.0).round() / 10.0 })
+        };
+        let kept = time(&mut g, false);
+        let kept_shadows = g.shadows_kept;
+        let orbit = time(&mut g, true);
+        let kept_orbit = g.shadows_kept - kept_shadows;
+        let out = serde_json::json!({
+            "gpu": info.name, "device_type": format!("{:?}", info.device_type), "backend": format!("{:?}", info.backend),
+            "size": [w, h], "msaa": 4, "frames": frames, "tris_model": model.total_tris(), "tris_drawn": vis.tris,
+            "lights": lit.lights.len(), "area_lights": lit.lights.iter().filter(|l| l.kind == cadaddy_doc::lighting::LightKind::Area).count(),
+            "still": kept, "orbit": orbit, "shadow_maps_kept_still": kept_shadows, "shadow_maps_kept_orbit": kept_orbit,
+        });
+        println!("LIT_INTERIOR {out}");
     }
 
     /// The last frame of `g`, read back (RGBA rows; `w * 4` a multiple of 256).

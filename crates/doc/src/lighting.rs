@@ -568,7 +568,14 @@ mod tests {
     #[test]
     fn an_area_light_faces_its_target() {
         // Facing down: the width along X, corners counterclockwise seen from below.
-        let down = Light { kind: LightKind::Area, position: Vec3::new(1.0, 2.0, 3.0), target: Vec3::new(1.0, 2.0, 0.0), width: 2.0, length: 4.0, ..Light::default() };
+        let down = Light {
+            kind: LightKind::Area,
+            position: Vec3::new(1.0, 2.0, 3.0),
+            target: Vec3::new(1.0, 2.0, 0.0),
+            width: 2.0,
+            length: 4.0,
+            ..Light::default()
+        };
         let (u, w) = down.area_axes();
         assert!((u - Vec3::new(1.0, 0.0, 0.0)).len() < 1e-12, "{u:?}");
         assert!((u.cross(w) - down.direction()).len() < 1e-12);

@@ -1864,9 +1864,14 @@ mod tests {
         down.sort_by(|a, b| a.0.total_cmp(&b.0));
         // Along the row at y = 0: (ground x, brightness).
         let row = ((v.center.y) / px + f64::from(v.height_px) / 2.0 - 0.5).round() as usize;
-        let row = (0..img.height as usize).min_by(|a, b| {
-            ground_at(v, f64::from(img.width) / 2.0, *a as f64 + 0.5).y.abs().total_cmp(&ground_at(v, f64::from(img.width) / 2.0, *b as f64 + 0.5).y.abs())
-        }).unwrap_or(row);
+        let row = (0..img.height as usize)
+            .min_by(|a, b| {
+                ground_at(v, f64::from(img.width) / 2.0, *a as f64 + 0.5)
+                    .y
+                    .abs()
+                    .total_cmp(&ground_at(v, f64::from(img.width) / 2.0, *b as f64 + 0.5).y.abs())
+            })
+            .unwrap_or(row);
         let across: Vec<(f64, f64)> = (0..img.width as usize).map(|c| (ground_at(v, c as f64 + 0.5, row as f64 + 0.5).x, luma(c, row))).collect();
         let level = |pts: &[(f64, f64)], lo: f64, hi: f64| {
             let sel: Vec<f64> = pts.iter().filter(|p| p.0 >= lo && p.0 <= hi).map(|p| p.1).collect();
@@ -1877,7 +1882,8 @@ mod tests {
         let half = (sunny + shade) / 2.0;
         // The first crossing of `half` in `pts` from `from` on, going up (or down) its first value.
         let cross = |pts: &[(f64, f64)], from: f64, rising: bool| -> f64 {
-            let it: Vec<&(f64, f64)> = if rising { pts.iter().filter(|p| p.0 >= from).collect() } else { pts.iter().rev().filter(|p| p.0 <= from).collect() };
+            let it: Vec<&(f64, f64)> =
+                if rising { pts.iter().filter(|p| p.0 >= from).collect() } else { pts.iter().rev().filter(|p| p.0 <= from).collect() };
             for w in it.windows(2) {
                 let (a, b) = (w[0], w[1]);
                 if (a.1 - half) * (b.1 - half) <= 0.0 && a.1 != b.1 {
@@ -1894,7 +1900,8 @@ mod tests {
     #[test]
     fn cascades_place_shadow_edges_near_the_viewer() {
         let (scene, lit, view) = post_field();
-        let c = crate::cascade::fit(&view, lit.sun.unwrap().0, Vec3::new(-100.0, -100.0, 0.0), Vec3::new(100.0, 100.0, 3.0), SHADOW_PX as u32, None).unwrap();
+        let c = crate::cascade::fit(&view, lit.sun.unwrap().0, Vec3::new(-100.0, -100.0, 0.0), Vec3::new(100.0, 100.0, 3.0), SHADOW_PX as u32, None)
+            .unwrap();
         assert!((c.front - 5.0).abs() < 0.01, "the post stands {} behind the view's front", c.front);
         let truth = (-0.15, 0.15, 0.15 + 3.0 / 40f64.to_radians().tan());
         let miss = |e: (f64, f64, f64)| {

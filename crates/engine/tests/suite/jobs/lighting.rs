@@ -103,7 +103,10 @@ fn light_colours_take_every_colour_form() {
 fn area_lights_are_placed_changed_listed_and_kept() {
     let mut s = Session::new();
     s.execute("setvar", &json!({"name": "INSUNITS", "value": 6})).unwrap();
-    let a = handle(&s.execute("light", &json!({"kind": "area", "position": [1, 2, 2.7], "target": [1, 2, 0], "width": 0.6, "length": 1.2, "intensity": 1500})).unwrap());
+    let a = handle(
+        &s.execute("light", &json!({"kind": "area", "position": [1, 2, 2.7], "target": [1, 2, 0], "width": 0.6, "length": 1.2, "intensity": 1500}))
+            .unwrap(),
+    );
     let l = lights_of(&s, &[a]).pop().unwrap();
     assert_eq!((l.kind, l.width, l.length, l.intensity, l.name.as_str()), (LightKind::Area, 0.6, 1.2, 1500.0, "Arealight1"));
     // AREALIGHT with no size: a 2 × 4 ft panel in the drawing's units (metres here).
@@ -170,7 +173,8 @@ fn hostile_light_files_read_safely() {
         lines[at + 2] = w.into();
         lines[at + 4] = l.into();
         let back = cadaddy_io::read(lines.join("\n").as_bytes(), "x.dxf").unwrap();
-        let panel = back.model.iter().find_map(|e| if let EntityKind::Light(l) = &e.kind { (l.name == "Panel").then(|| l.clone()) } else { None }).unwrap();
+        let panel =
+            back.model.iter().find_map(|e| if let EntityKind::Light(l) = &e.kind { (l.name == "Panel").then(|| l.clone()) } else { None }).unwrap();
         assert_eq!(panel.kind, LightKind::Area);
         for v in [panel.width, panel.length] {
             assert!(v.is_finite() && v > 0.0 && v <= cadaddy_engine::doc::lighting::Light::MAX_SIZE, "{w} {l}: {v}");
@@ -182,6 +186,10 @@ fn hostile_light_files_read_safely() {
     let ty = lines.iter().skip(bulb).position(|x| x.trim() == "70").unwrap() + bulb;
     lines[ty + 1] = "7".into();
     let back = cadaddy_io::read(lines.join("\n").as_bytes(), "x.dxf").unwrap();
-    let odd = back.model.iter().find_map(|e| if let EntityKind::Light(l) = &e.kind { l.name.starts_with("Bulb").then(|| l.clone()) } else { None }).unwrap();
+    let odd = back
+        .model
+        .iter()
+        .find_map(|e| if let EntityKind::Light(l) = &e.kind { l.name.starts_with("Bulb").then(|| l.clone()) } else { None })
+        .unwrap();
     assert_eq!((odd.kind, odd.name.as_str()), (LightKind::Point, "Bulb (light type 7)"));
 }

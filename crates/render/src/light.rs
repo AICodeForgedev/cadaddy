@@ -737,7 +737,14 @@ mod tests {
                 }
             }
         }
-        let exact = shade(&Lighting { sky: Sky { zenith: [0.0; 3], horizon: [0.0; 3], ground: [0.0; 3] }, ..lit.clone() }, Vec3::ZERO, Vec3::Z, Vec3::Z, &white, 1.0)[1];
+        let exact = shade(
+            &Lighting { sky: Sky { zenith: [0.0; 3], horizon: [0.0; 3], ground: [0.0; 3] }, ..lit.clone() },
+            Vec3::ZERO,
+            Vec3::Z,
+            Vec3::Z,
+            &white,
+            1.0,
+        )[1];
         let sampled = sum / (n * n) as f64;
         assert!((sampled / f64::from(exact) - 1.0).abs() < 0.03, "{sampled} vs {exact}");
     }

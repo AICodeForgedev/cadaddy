@@ -8,9 +8,9 @@
 #![forbid(unsafe_code)]
 
 pub mod ao;
-pub mod cascade;
 pub mod bimview;
 mod cache;
+pub mod cascade;
 pub use cache::{ChunkCache, build_cached, build_cached_into};
 pub mod clip;
 pub mod clouds;
