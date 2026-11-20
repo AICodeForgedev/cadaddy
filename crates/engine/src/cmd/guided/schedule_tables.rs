@@ -1328,9 +1328,8 @@ pub(super) fn finish_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::R
     use super::finishsched as fs;
     let t = web_time::Instant::now();
     let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
-    if sp.rooms.is_empty() {
-        return Ok(());
-    }
+    // With no rooms the legends are still read: their wall finishes are the building's (Q6712).
+    let roomless = sp.rooms.is_empty();
     let pages = finish_pages(s.doc()?, job);
     let mut read = fs::Finishes::default();
     let mut texts_of: Vec<(String, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> = Vec::new();
@@ -1352,7 +1351,7 @@ pub(super) fn finish_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::R
     }
     // The finish plan's marks under the rooms' tags, for a set that keys its finishes so.
     let codes = fs::code_set(&read);
-    if !codes.is_empty() {
+    if !codes.is_empty() && !roomless {
         let numbers: BTreeSet<String> =
             sp.rooms.iter().filter_map(|r| r.number.as_deref()).map(|n| n.trim().to_ascii_uppercase()).filter(|n| !n.is_empty()).collect();
         for (number, texts) in &texts_of {
@@ -1360,6 +1359,24 @@ pub(super) fn finish_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::R
         }
     }
     let (rows, legend, tags) = (read.rows.len(), read.codes.len(), read.tags.len());
+    // The finish legend's wall finishes no room takes (no rooms, or no schedule row or finish plan
+    // tag keys them to a room): the building's wall finish, what its walls are finished with.
+    if roomless || (rows == 0 && tags == 0) {
+        let walls = building_wall_finishes(&read);
+        if !walls.is_empty() && sp.materials.wall.as_deref().is_none_or(|w| w.trim().is_empty()) {
+            progress_line(&format!("  room finishes: the finish legend's wall finishes are the building's: {walls}"));
+            sp.materials.wall = Some(walls);
+            s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+        }
+    }
+    if roomless {
+        progress_line(&format!(
+            "  room finishes: no rooms to take them; {rows} schedule rows and {legend} legend marks read from {} sheets ({})",
+            pages.len(),
+            pages.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+        return Ok(());
+    }
     if rows == 0 && tags == 0 {
         progress_line(&format!(
             "  room finishes: no room finish schedule or finish plan tags read ({legend} legend marks; {} sheets looked at: {})",
@@ -1382,6 +1399,21 @@ pub(super) fn finish_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::R
         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
     }
     Ok(())
+}
+
+/// The wall finishes a set's finish legends list (Q6712), each `MARK PRODUCT` (its description
+/// where the legend gives no product), joined by `; `: empty when they list none.
+pub(super) fn building_wall_finishes(read: &super::finishsched::Finishes) -> String {
+    use super::finishsched::Surface;
+    let mut out: Vec<String> = Vec::new();
+    for c in read.codes.iter().filter(|c| c.surface == Some(Surface::Wall)).take(64) {
+        let what = if c.product.trim().is_empty() { c.description.trim() } else { c.product.trim() };
+        let v = format!("{} {what}", c.code.trim()).trim().chars().take(200).collect::<String>();
+        if !v.is_empty() && !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out.join("; ")
 }
 
 /// The sheets [`finish_schedule_step`] reads: the drawing's architectural and interiors sheets

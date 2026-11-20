@@ -368,9 +368,6 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
                         _ => {}
                     }
                 }
-                // Corner bead: at outside corners and wall ends. Approximate from height
-                // at the two ends of each wall.
-                corner_bead_length += wall_height_ft * 2.0;
                 // Trim: board edges at floor and ceiling on each side with boards.
                 let has_s1 = asm
                     .layers
@@ -382,6 +379,11 @@ fn run_takeoff(s: &mut Session, p: &Value) -> Result<Value> {
                     .any(|l| l.side == LayerSide::Side2 && !l.in_cavity && matches!(l.category.as_str(), "board" | "sheathing" | ""));
                 let side_count = has_s1 as usize + has_s2 as usize;
                 trim_length += wall_length_ft * 2.0 * side_count as f64;
+                // Corner bead: at outside corners and wall ends of a boarded wall (none on bare
+                // block, Q6712). Approximate from height at the two ends of each wall.
+                if side_count > 0 {
+                    corner_bead_length += wall_height_ft * 2.0;
+                }
             } else {
                 // No assembly: count the whole wall as one board layer per side.
                 let key = ("gypsum board".into(), "0.625".into(), "side1".into());

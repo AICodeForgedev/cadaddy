@@ -3036,6 +3036,35 @@ pub(super) fn apply_wall_legend(
     Ok(report)
 }
 
+/// The build-up of each wall type no legend lists (Q6712), before the build lays the trades'
+/// pieces: concrete masonry where the documents name block walls of the width the type is drawn
+/// at, else the scheduled wall finishes' substrate and panel on studs where they name one and no
+/// gypsum board ([`super::wallbuildup`]). Notes on a site or civil sheet are not the building's.
+/// Each line says what was given to which type.
+pub(super) fn wall_buildup_step(s: &mut Session, job: &GuidedJob) -> Result<Vec<String>> {
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(Vec::new()) };
+    if !sp.wall_types.iter().any(|t| t.assembly.as_ref().is_none_or(|a| a.layers.is_empty())) {
+        return Ok(Vec::new());
+    }
+    let d = s.doc()?;
+    let rules = super::tradeatoms::Rules::default();
+    let texts = cadaddy_mepfix::sheet_facts::texts(d);
+    let sheets: Vec<([f64; 4], String)> = job.sheet_regions.iter().map(|r| (r.rect, r.number.clone())).collect();
+    let site: BTreeSet<String> =
+        job.sheet_regions.iter().filter(|r| r.not_built.to_ascii_lowercase().contains("site")).map(|r| r.number.clone()).collect();
+    let notes: Vec<super::wallbuildup::MasonryNote> =
+        super::wallbuildup::masonry_notes(&texts, &sheets, &rules).into_iter().filter(|n| !site.contains(&n.sheet)).collect();
+    let structural: Vec<([f64; 4], String)> =
+        job.sheet_regions.iter().filter(|r| r.discipline.trim().eq_ignore_ascii_case("S")).map(|r| (r.rect, r.number.clone())).collect();
+    let framing = super::walltypes::framing_note(d, &structural);
+    let (stud, why) = super::walltypes::default_studs(framing.as_ref());
+    let derived = super::wallbuildup::derive(&mut sp, &notes, (&stud, &why), &rules);
+    if !derived.masonry.is_empty() || !derived.finished.is_empty() {
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    }
+    Ok(derived.lines())
+}
+
 /// The wall type tags of the architectural enlarged plans of a part of a floor (Q6812): each legend
 /// mark one prints (and where its leader lands) put onto its level's plan by the sheet's
 /// registration (`place`). A sheet naming its level goes onto that level; one naming none onto

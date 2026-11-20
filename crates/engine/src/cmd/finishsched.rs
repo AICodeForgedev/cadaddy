@@ -404,12 +404,26 @@ fn legend_by_words(texts: &[TextItem], t: &TextItem, sheet: &str) -> Vec<FinishC
     }
     let mut marks: Vec<&TextItem> = under.iter().copied().filter(|x| col_of(x) == mark_col && x.at.x >= left && mark_like(&x.value)).collect();
     marks.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
-    // A long gap with nothing between ends the legend.
+    // A long gap with nothing between ends the legend: a row whose cell runs on over many lines
+    // (a tile's grout, bond coat and sealant under it, Q6712) is no gap.
+    let mut ys: Vec<f64> = under.iter().map(|x| x.at.y).filter(|y| y.is_finite()).collect();
+    ys.sort_by(f64::total_cmp);
+    let empty_band = |hi: f64, lo: f64| {
+        let mut last = lo;
+        for y in ys.iter().copied().filter(|y| *y > lo && *y < hi).chain([hi]) {
+            if y - last > ROW_GAP_H * hh {
+                return true;
+            }
+            last = y;
+        }
+        false
+    };
     let mut kept: Vec<&TextItem> = Vec::new();
     for m in marks {
         if let Some(p) = kept.last()
             && p.at.y - m.at.y > ROW_GAP_H * hh
             && !breaks.iter().any(|(y, _)| *y < p.at.y && *y > m.at.y)
+            && empty_band(p.at.y, m.at.y)
         {
             break;
         }
