@@ -358,7 +358,8 @@ fn the_documents_set_the_pieces_and_their_quantities_are_compared() {
     let coats = count(&mut s, json!({"trade": "finishes", "kind": "paint", "level": "2", "group_by": "type"}));
     let primer = coats["rows"].as_array().unwrap().iter().find(|r| r["type"] == json!("primer")).map(|r| n(r, "area_sf")).unwrap();
     let finish = coats["rows"].as_array().unwrap().iter().find(|r| r["type"] == json!("finish coat")).map(|r| n(r, "area_sf")).unwrap();
-    assert!((finish - 2.0 * primer).abs() < 0.01, "{coats}");
+    // (each total rounded to the hundredth: up to 0.015 apart)
+    assert!((finish - 2.0 * primer).abs() < 0.02, "{coats}");
     let fl = count(&mut s, json!({"trade": "finishes", "kind": "flooring", "level": "1"}));
     assert!(n(&fl, "pieces") >= n(&fl, "area_sf") / 1.5, "{fl}");
     // The report: per level and trade, and the documents' quantities beside the model's.

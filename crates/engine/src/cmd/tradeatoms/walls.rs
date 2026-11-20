@@ -913,6 +913,9 @@ pub(super) struct StudPlan<'a> {
     /// Its ends (at `s0`, at `s1`) run on across a door or window to another wall's face (Q6753):
     /// an opening there has its jacks against that face.
     stops: [bool; 2],
+    /// The walls near it on its level: where their bodies stand against its faces, its paint
+    /// stops (Q6841).
+    near: Vec<&'a Wall>,
 }
 
 impl<'a> StudPlan<'a> {
@@ -930,6 +933,7 @@ impl<'a> StudPlan<'a> {
             corner_mine,
             kind: wallpacks::WallKind { level: &w.level, storey: 1, storeys: &[], words: String::new() },
             stops: [false; 2],
+            near: Vec::new(),
         }
     }
     /// A point `s` along the wall as a place along its line.
@@ -1022,6 +1026,7 @@ struct Plans<'a> {
     lines: &'a [cladding::Run],
     on_line: &'a HashMap<usize, Vec<(usize, f64, f64)>>,
     meets: &'a [Vec<Meet>],
+    near: &'a [Vec<usize>],
     storeys: &'a [String],
     k: f64,
 }
@@ -1069,6 +1074,7 @@ impl<'a> Plans<'a> {
             }
         }
         plan.meets = self.meets.get(i).cloned().unwrap_or_default();
+        plan.near = self.near.get(i).map(|v| v.iter().filter_map(|j| self.walls.get(*j)).collect()).unwrap_or_default();
         plan.kind = wallpacks::WallKind {
             level: &w.level,
             storey: self.storeys.iter().position(|l| l.eq_ignore_ascii_case(&w.level)).map_or(1, |p| p + 1),
@@ -1453,8 +1459,28 @@ fn lay_walls(
     }
     let mut joined_framed: HashMap<usize, Framed> = HashMap::new();
     let mut framed_through = 0usize;
-    let plans =
-        Plans { walls, end_joins: &end_joins, tee_ends: &tee_ends, lines: &lines, on_line: &on_line, meets: &wall_meets, storeys: &storeys, k };
+    // The walls near each one: their bodies part its faces' paint (Q6841).
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); walls.len()];
+    if want("finishes") {
+        for idx in by_level.values() {
+            for (i, v) in near_walls(walls, idx, 1.0 * k) {
+                if let Some(slot) = near.get_mut(i) {
+                    *slot = v;
+                }
+            }
+        }
+    }
+    let plans = Plans {
+        walls,
+        end_joins: &end_joins,
+        tee_ends: &tee_ends,
+        lines: &lines,
+        on_line: &on_line,
+        meets: &wall_meets,
+        near: &near,
+        storeys: &storeys,
+        k,
+    };
     let mut tops = Tops::default();
     let mut untyped = 0usize;
     let mut unknown: BTreeMap<String, usize> = BTreeMap::new();
@@ -1953,64 +1979,88 @@ fn lay_wall_planned(
     }
     // ── Paint on the faces that face a room ──
     // Each face is painted where it shows in its room: from the floor up to the ceiling (or
-    // soffit) over it, never above it; its area is that, less the openings (Q6775).
+    // soffit) over it, never above it; its area is that, less the openings (Q6775). It is laid
+    // per exposed span (Q6841): parted where another wall's body stands against it (the walls it
+    // meets at its ends, every partition meeting it), each span a piece of its own with the room
+    // it faces; a wall standing against it lower down (a pony wall) is cut out like an opening.
     if want("finishes") {
         for (si, side) in [LayerSide::Side1, LayerSide::Side2].into_iter().enumerate() {
-            let room = face_room.get(si).cloned().unwrap_or_default();
-            // (only where a paint finish is scheduled, or none is)
-            if face_bare.get(si).copied().unwrap_or(false) {
-                continue;
-            }
-            let Some(substrate) = face_substrate(&placed, side).filter(|_| !room.is_empty()) else { continue };
+            let Some(substrate) = face_substrate(&placed, side) else { continue };
             let sign = if side == LayerSide::Side1 { 1.0 } else { -1.0 };
-            let runs = face_runs.get(si).cloned().unwrap_or_default();
-            let area: f64 = runs
-                .iter()
-                .map(|r| {
-                    let open: f64 = w.holes.iter().map(|h| h.overlap(r.s0, r.s1, w.zf, r.top)).sum();
-                    ((r.s1 - r.s0) * (r.top - w.zf) - open).max(0.0)
-                })
-                .sum::<f64>()
-                / (upf * upf);
-            if area <= 1e-6 {
-                continue;
-            }
-            let top = runs.iter().map(|r| r.top).fold(f64::NEG_INFINITY, f64::max);
-            let by_ceiling = runs.iter().all(|r| r.ceiling);
-            let top_by = match (by_ceiling, runs.iter().any(|r| r.ceiling)) {
-                (true, _) => "the ceiling over the face",
-                (false, true) => "the ceiling over the face where one is; elsewhere the wall's top",
-                (false, false) => "the wall's top: no ceiling over the face below it",
-            };
-            let (coats, coats_src, system) = paint_system(r, substrate, "walls");
-            for coat in 1..=coats {
-                let mut p = base(Piece::new("finishes", "paint", r.text("finishes.paint_item"), &w.level, coats_src.clone()));
-                p.ty = if coat == 1 && coats > 1 { "primer".into() } else { "finish coat".into() };
-                p.area_sf = area;
-                p.room = room.clone();
-                p = p
-                    .computed("coat", coat.to_string())
-                    .computed("face", if si == 0 { "side 1" } else { "side 2" })
-                    .computed("substrate", substrate)
-                    .computed("top_in", num_text(((top - w.zf) / k * 100.0).round() / 100.0))
-                    .computed("top_by", top_by);
-                if !system.is_empty() {
-                    p = p.with("paint_system", system.clone(), coats_src.clone());
+            let face_runs = face_runs.get(si).cloned().unwrap_or_default();
+            let covers = buried(w, sign, [SPAN_TOUCH_IN * k, SPAN_PROBE_IN * k], &plan.near);
+            let (spans, low) = exposed_spans(w, &face_runs, &covers, MIN_SPAN_IN * k);
+            let parted = spans.len() > 1 || spans.iter().any(|(a, b)| *a > w.s0 + 1e-6 || *b < w.s1 - 1e-6);
+            let holes: Vec<Hole> = w.holes.iter().copied().chain(low.iter().copied()).take(MAX_PER_WALL).collect();
+            let n_spans = spans.len();
+            for (ni, (sa, sb)) in spans.into_iter().enumerate() {
+                // The room the span faces (only where a paint finish is scheduled, or none is):
+                // found off the span's middle, else the face's.
+                let mid = (sa + sb) / 2.0;
+                let found = [1.5, 0.5].iter().find_map(|off| ctx.room_at(&w.level, w.at(mid, sign * (w.t / 2.0 + off * upf))));
+                let (room, bare) = match found {
+                    Some(rm) => (Ctx::room_label(rm), rm.bare_walls),
+                    None => (face_room.get(si).cloned().unwrap_or_default(), face_bare.get(si).copied().unwrap_or(false)),
+                };
+                if bare || room.is_empty() {
+                    continue;
                 }
-                let th = 0.02 * k;
-                let off = sign * (w.t / 2.0 + th * coat as f64);
-                let mut blocks: Vec<Block> = Vec::new();
-                for run in &runs {
-                    for (ra, rb, rc, re) in minus_holes(run.s0, run.s1, w.zf, run.top, &w.holes) {
-                        blocks.push(w.block(ra, rb, off, th, rc, re));
+                let runs: Vec<FinishRun> =
+                    face_runs.iter().filter(|r| r.s1 > sa && r.s0 < sb).map(|r| FinishRun { s0: r.s0.max(sa), s1: r.s1.min(sb), ..*r }).collect();
+                let area: f64 = runs
+                    .iter()
+                    .map(|r| {
+                        let open: f64 = holes.iter().map(|h| h.overlap(r.s0, r.s1, w.zf, r.top)).sum();
+                        ((r.s1 - r.s0) * (r.top - w.zf) - open).max(0.0)
+                    })
+                    .sum::<f64>()
+                    / (upf * upf);
+                if area <= 1e-6 {
+                    continue;
+                }
+                let top = runs.iter().map(|r| r.top).fold(f64::NEG_INFINITY, f64::max);
+                let by_ceiling = runs.iter().all(|r| r.ceiling);
+                let top_by = match (by_ceiling, runs.iter().any(|r| r.ceiling)) {
+                    (true, _) => "the ceiling over the face",
+                    (false, true) => "the ceiling over the face where one is; elsewhere the wall's top",
+                    (false, false) => "the wall's top: no ceiling over the face below it",
+                };
+                let (coats, coats_src, system) = paint_system(r, substrate, "walls");
+                for coat in 1..=coats {
+                    let mut p = base(Piece::new("finishes", "paint", r.text("finishes.paint_item"), &w.level, coats_src.clone()));
+                    p.ty = if coat == 1 && coats > 1 { "primer".into() } else { "finish coat".into() };
+                    p.area_sf = area;
+                    p.room = room.clone();
+                    p = p
+                        .computed("coat", coat.to_string())
+                        .computed("face", if si == 0 { "side 1" } else { "side 2" })
+                        .computed("substrate", substrate)
+                        .computed("top_in", num_text(((top - w.zf) / k * 100.0).round() / 100.0))
+                        .computed("top_by", top_by);
+                    if parted {
+                        p = p
+                            .computed("span", format!("{} of {}", ni + 1, n_spans))
+                            .computed("span_in", num_text(((sb - sa) / k * 100.0).round() / 100.0))
+                            .computed("span_by", "the faces of the walls it meets or that meet it; behind them it is not exposed");
                     }
+                    if !system.is_empty() {
+                        p = p.with("paint_system", system.clone(), coats_src.clone());
+                    }
+                    let th = 0.02 * k;
+                    let off = sign * (w.t / 2.0 + th * coat as f64);
+                    let mut blocks: Vec<Block> = Vec::new();
+                    for run in &runs {
+                        for (ra, rb, rc, re) in minus_holes(run.s0, run.s1, w.zf, run.top, &holes) {
+                            blocks.push(w.block(ra, rb, off, th, rc, re));
+                        }
+                    }
+                    if blocks.len() > PAINT_BLOCKS {
+                        blocks = runs.iter().map(|run| w.block(run.s0, run.s1, off, th, w.zf, run.top)).collect();
+                        blocks.truncate(PAINT_BLOCKS);
+                    }
+                    p.blocks = blocks;
+                    batch.push(p);
                 }
-                if blocks.len() > PAINT_BLOCKS {
-                    blocks = runs.iter().map(|run| w.block(run.s0, run.s1, off, th, w.zf, run.top)).collect();
-                    blocks.truncate(PAINT_BLOCKS);
-                }
-                p.blocks = blocks;
-                batch.push(p);
             }
         }
     }
@@ -2023,6 +2073,120 @@ fn lay_wall_planned(
 
 /// The most blocks a face's paint piece draws (its runs, the openings cut out).
 const PAINT_BLOCKS: usize = 48;
+/// How far off a face (inches) another wall's body is looked for (Q6841): just off it (a wall
+/// drawn a sliver into the face, or meeting it askew) and a little further out (a wall drawn to
+/// the face or a hair short of it still stands against it).
+const SPAN_TOUCH_IN: f64 = 1.0 / 32.0;
+const SPAN_PROBE_IN: f64 = 0.25;
+/// The shortest exposed span of a face painted (inches): a sliver between two walls' bodies is a
+/// joint, not a face.
+const MIN_SPAN_IN: f64 = 0.5;
+/// Most walls near one wall whose bodies its faces are checked against.
+const MAX_NEAR: usize = 2_000;
+
+/// The walls of `idx` (one level) near each one: their plan boxes, grown by `pad`, overlap (a
+/// sweep along x). Each wall's list by wall index (at most [`MAX_NEAR`]).
+fn near_walls(walls: &[Wall], idx: &[usize], pad: f64) -> Vec<(usize, Vec<usize>)> {
+    let mut boxes: Vec<(usize, Vec2, Vec2)> = idx
+        .iter()
+        .filter_map(|i| {
+            let w = walls.get(*i)?;
+            let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+            for p in [w.at(w.s0, w.t / 2.0), w.at(w.s0, -w.t / 2.0), w.at(w.s1, w.t / 2.0), w.at(w.s1, -w.t / 2.0)] {
+                lo = Vec2::new(lo.x.min(p.x - pad), lo.y.min(p.y - pad));
+                hi = Vec2::new(hi.x.max(p.x + pad), hi.y.max(p.y + pad));
+            }
+            (lo.x.is_finite() && lo.y.is_finite() && hi.x.is_finite() && hi.y.is_finite()).then_some((*i, lo, hi))
+        })
+        .collect();
+    boxes.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    let mut out: Vec<(usize, Vec<usize>)> = boxes.iter().map(|b| (b.0, Vec::new())).collect();
+    for a in 0..boxes.len() {
+        let Some(&(ia, lo, hi)) = boxes.get(a) else { continue };
+        for b in a + 1..boxes.len() {
+            let Some(&(ib, lo2, hi2)) = boxes.get(b) else { break };
+            if lo2.x > hi.x {
+                break;
+            }
+            if lo2.y > hi.y || hi2.y < lo.y {
+                continue;
+            }
+            if let Some(v) = out.get_mut(a).map(|x| &mut x.1).filter(|v| v.len() < MAX_NEAR) {
+                v.push(ib);
+            }
+            if let Some(v) = out.get_mut(b).map(|x| &mut x.1).filter(|v| v.len() < MAX_NEAR) {
+                v.push(ia);
+            }
+        }
+    }
+    out
+}
+
+/// Where other walls' bodies stand against a face of `w` (`sign` 1: side 1, -1: side 2): for
+/// each body of `near`, the stretch along it where a line `eps` off the face (either) runs inside
+/// that body, with the body's floor and top (clipped to the wall's).
+fn buried(w: &Wall, sign: f64, eps: [f64; 2], near: &[&Wall]) -> Vec<Hole> {
+    let mut out = Vec::new();
+    for b in near.iter().filter(|b| b.handle != w.handle && b.zt > w.zf && b.zf < w.zt) {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for e in eps {
+            let p0 = w.at(0.0, sign * (w.t / 2.0 + e));
+            // Along and across the other wall, as lines in `s` along this one.
+            let along = ((p0 - b.o).dot(b.u), w.u.dot(b.u), b.s0, b.s1);
+            let across = ((p0 - b.o).dot(b.n), w.u.dot(b.n), -b.t / 2.0, b.t / 2.0);
+            let (mut a, mut z) = (w.s0, w.s1);
+            for (v0, v1, min, max) in [along, across] {
+                if v1.abs() < 1e-9 {
+                    if v0 <= min || v0 >= max {
+                        z = a;
+                    }
+                } else {
+                    let (t0, t1) = ((min - v0) / v1, (max - v0) / v1);
+                    a = a.max(t0.min(t1));
+                    z = z.min(t0.max(t1));
+                }
+            }
+            if z > a && a.is_finite() && z.is_finite() {
+                lo = lo.min(a);
+                hi = hi.max(z);
+            }
+        }
+        if hi > lo {
+            out.push(Hole { s0: lo, s1: hi, z0: b.zf.max(w.zf), z1: b.zt.min(w.zt) });
+        }
+    }
+    out
+}
+
+/// A face's exposed spans (along it, from, to): the face parted where a wall's body stands
+/// against it all the way up its paint (`runs` give the paint's top along it), spans shorter than
+/// `min` dropped; and the bodies standing against it lower down (a pony wall, a wall stopping
+/// under the ceiling, a bulkhead hung from over it), to cut out of its paint like openings.
+fn exposed_spans(w: &Wall, runs: &[FinishRun], covers: &[Hole], min: f64) -> (Vec<(f64, f64)>, Vec<Hole>) {
+    let tol = 1e-6 + min / 4.0;
+    let top_over = |a: f64, b: f64| runs.iter().filter(|r| r.s0 < b && r.s1 > a).map(|r| r.top).fold(w.zf, f64::max);
+    let (mut full, mut low): (Vec<(f64, f64)>, Vec<Hole>) = (Vec::new(), Vec::new());
+    for c in covers {
+        if c.z0 <= w.zf + tol && c.z1 >= top_over(c.s0, c.s1) - tol {
+            full.push((c.s0, c.s1));
+        } else {
+            low.push(*c);
+        }
+    }
+    full.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut spans = Vec::new();
+    let mut at = w.s0;
+    for (a, b) in full {
+        if a > at + min {
+            spans.push((at, a));
+        }
+        at = at.max(b);
+    }
+    if w.s1 > at + min {
+        spans.push((at, w.s1));
+    }
+    (spans, low)
+}
 
 /// A stretch of a wall face finished to one height: along the wall from `s0` to `s1`, painted up
 /// to `top` and boarded up to `board`; `ceiling` when a ceiling or soffit over the face sets its
@@ -4604,6 +4768,146 @@ mod tests {
         assert_eq!(p.len(), 4);
         assert!(p.iter().all(|x| (x.area_sf - (240.0 * 112.0 - 36.0 * 84.0) / 144.0).abs() < 1e-6), "{p:#?}");
         assert!(p.iter().all(|x| prop(x, "top_by").contains("no ceiling")));
+    }
+
+    /// Q6841: paint is laid per exposed face span. A 30' wall between two crossing walls, two 4'
+    /// partitions T-ing into side 1 at 10' and 20' (drawn to its centreline): side 1 is three
+    /// spans, each between the faces of the walls it meets and each with its own room; side 2 one
+    /// span between the crossing walls' faces. No paint runs into another wall's body; each face's
+    /// spans add up to its length less the walls touching it. A 42" pony wall T-ing into side 2
+    /// doesn't part it: the paint is cut out behind it, painted over it.
+    #[test]
+    fn paint_is_laid_per_exposed_face_span() {
+        let asm = Assembly {
+            tag: "P9".into(),
+            source: "sample legend, mark P9".into(),
+            layers: vec![
+                layer("5/8\" gypsum board", 0.625, LayerSide::Side1, "board", false, None),
+                layer("3 5/8\" 20 ga metal studs", 3.625, LayerSide::Core, "framing", false, Some(16.0)),
+                layer("5/8\" gypsum board", 0.625, LayerSide::Side2, "board", false, None),
+            ],
+            ..Assembly::default()
+        };
+        let t = 4.875;
+        let h = t / 2.0;
+        let a = Wall { t, ..wall(30.0, Vec::new()) };
+        let across = |hx: u64, x: f64, y0: f64, len: f64, zt: f64| Wall {
+            handle: Handle(hx),
+            o: Vec2::new(x, y0),
+            u: Vec2::new(0.0, 1.0),
+            n: Vec2::new(-1.0, 0.0),
+            s0: 0.0,
+            s1: len,
+            zt,
+            ..a.clone()
+        };
+        let mut walls = vec![
+            a.clone(),
+            across(0x50, 0.0, -120.0, 240.0, 120.0),
+            across(0x51, 360.0, -120.0, 240.0, 120.0),
+            across(0x52, 120.0, 0.0, 48.0, 120.0),
+            across(0x53, 240.0, 0.0, 48.0, 120.0),
+        ];
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
+        let room = |n: &str, o: Vec<Vec2>| RoomEl {
+            level: "L1".into(),
+            name: "ROOM".into(),
+            number: n.into(),
+            finish: String::new(),
+            outline: o,
+            z: 0.0,
+            handle: Handle(0x60),
+            guest: false,
+            bare_walls: false,
+        };
+        let rooms = vec![
+            room("R1", rect(h, h, 120.0 - h, 48.0)),
+            room("R2", rect(120.0 + h, h, 240.0 - h, 48.0)),
+            room("R3", rect(240.0 + h, h, 360.0 - h, 48.0)),
+            room("R4", rect(h, -120.0, 360.0 - h, -h)),
+        ];
+        let wt = cadaddy_walk3d::WallType {
+            name: "P9".into(),
+            height_ft: None,
+            thickness_in: t,
+            from: cadaddy_walk3d::WallFrom::Pairs,
+            assembly: Some(asm),
+        };
+        let sp = BuildingSpec { wall_types: vec![wt], ..Default::default() };
+        let paint = |walls: &[Wall]| -> Vec<Piece> {
+            let ctx = Ctx {
+                upf: 12.0,
+                rooms: rooms.clone(),
+                devices: Vec::new(),
+                in_wall: InWallIndex::default(),
+                units: InWallIndex::default(),
+                ceilings: Vec::new(),
+                over: Default::default(),
+                focus: None,
+            };
+            let mut batch = Batch::default();
+            let only = |t: &str| t == "finishes";
+            let overs = heads::Overs::new(&Drawing::default(), &sp, Vec::new(), &BTreeSet::new(), ctx.upf);
+            lay_walls(walls, &sp, &Rules::default(), &ctx, &mut batch, &only, &[], &overs, &Look::default());
+            batch.pieces.into_iter().filter(|p| p.kind == "paint").collect()
+        };
+        let face = |p: &Piece| p.extra.iter().find(|x| x.0 == "face").map(|x| x.1.clone()).unwrap_or_default();
+        let coat1 = |p: &Piece| p.extra.iter().any(|x| x.0 == "coat" && x.1 == "1");
+        // The spans of the wall's face `f` (first coat), as (from, to, room) along x.
+        let spans = |p: &[Piece], f: &str| -> Vec<(f64, f64, String)> {
+            let mut v: Vec<(f64, f64, String)> = p
+                .iter()
+                .filter(|x| x.host == Some(a.handle) && face(x) == f && coat1(x))
+                .map(|x| {
+                    let lo = x.blocks.iter().map(|b| b.a.x.min(b.b.x)).fold(f64::INFINITY, f64::min);
+                    let hi = x.blocks.iter().map(|b| b.a.x.max(b.b.x)).fold(f64::NEG_INFINITY, f64::max);
+                    (lo, hi, x.room.clone())
+                })
+                .collect();
+            v.sort_by(|x, y| x.0.total_cmp(&y.0));
+            v
+        };
+        let p = paint(&walls);
+        let s1 = spans(&p, "side 1");
+        assert_eq!(s1.len(), 3, "{s1:?}");
+        for ((lo, hi, rm), (x0, x1, n)) in s1.iter().zip([(h, 120.0 - h, "R1"), (120.0 + h, 240.0 - h, "R2"), (240.0 + h, 360.0 - h, "R3")]) {
+            assert!((lo - x0).abs() < 0.01 && (hi - x1).abs() < 0.01 && rm.contains(n), "{s1:?}");
+        }
+        let s2 = spans(&p, "side 2");
+        assert_eq!(s2.len(), 1, "{s2:?}");
+        assert!((s2[0].0 - h).abs() < 0.01 && (s2[0].1 - (360.0 - h)).abs() < 0.01 && s2[0].2.contains("R4"), "{s2:?}");
+        // Each face's spans add up to its length less the walls touching it; its area so.
+        let area = |p: &[Piece], f: &str| p.iter().filter(|x| x.host == Some(a.handle) && face(x) == f && coat1(x)).map(|x| x.area_sf).sum::<f64>();
+        assert!((area(&p, "side 1") - (360.0 - 2.0 * h - 2.0 * t) * 120.0 / 144.0).abs() < 0.01, "{}", area(&p, "side 1"));
+        assert!((area(&p, "side 2") - (360.0 - 2.0 * h) * 120.0 / 144.0).abs() < 0.01, "{}", area(&p, "side 2"));
+        // No paint piece of any wall runs into another wall's body.
+        let inside = |w: &Wall, q: Vec2| {
+            let (s, o) = ((q - w.o).dot(w.u), (q - w.o).dot(w.n));
+            s > w.s0 + 0.01 && s < w.s1 - 0.01 && o.abs() < w.t / 2.0 - 0.01
+        };
+        for x in &p {
+            for b in &x.blocks {
+                for f in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let q = b.a + (b.b - b.a) * f;
+                    assert!(!walls.iter().any(|w| Some(w.handle) != x.host && inside(w, q)), "{x:#?}");
+                }
+            }
+        }
+        // A 42" pony wall T-ing into side 2 at 15': one span still, cut out behind it to 42".
+        walls.push(across(0x54, 180.0, -36.0, 36.0, 42.0));
+        let p = paint(&walls);
+        let s2 = spans(&p, "side 2");
+        assert_eq!(s2.len(), 1, "{s2:?}");
+        assert!((area(&p, "side 2") - ((360.0 - 2.0 * h) * 120.0 - t * 42.0) / 144.0).abs() < 0.01, "{}", area(&p, "side 2"));
+        // Two coats a span.
+        assert_eq!(p.iter().filter(|x| x.host == Some(a.handle) && face(x) == "side 1").count(), 3 * 2);
+        // A partition drawn 1/8" short of the face, and one a sliver askew into it: they still
+        // part it.
+        walls[3] = across(0x52, 120.0, h + 0.125, 48.0 - h - 0.125, 120.0);
+        walls[4] =
+            Wall { o: Vec2::new(240.0, h - 0.02), u: Vec2::new(0.02, 1.0).normalized(), n: Vec2::new(-1.0, 0.02).normalized(), ..walls[4].clone() };
+        let s1 = spans(&paint(&walls), "side 1");
+        assert_eq!(s1.len(), 3, "{s1:?}");
     }
 
     /// Q6777: each face's board stops at what is over that face. Side 1's room: a rated
