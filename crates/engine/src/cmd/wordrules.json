@@ -5994,6 +5994,42 @@
     "ELEVATION",
     "ELEVATIONS"
    ]
+  },
+  "accessories.other_title_words": {
+   "source": "drafting convention: a heading with one of these words is another table's or note block's title: an accessory or casework table read above it ends there (Q6798, accsched.rs)",
+   "words": [
+    "SCHEDULE",
+    "LEGEND",
+    "NOTES",
+    "KEYNOTES",
+    "KEY"
+   ]
+  },
+  "accessories.page_disciplines": {
+   "source": "the disciplines whose sheets print a set's accessory, partition, countertop and casework tables (Q6798, guided.rs accessory_pages): architectural, interiors, plumbing, equipment, general, kitchen",
+   "words": [
+    "A",
+    "I",
+    "P",
+    "Q",
+    "G",
+    "K"
+   ]
+  },
+  "accessories.page_title_words": {
+   "source": "the words a sheet title names where a set prints its accessory, partition, countertop and casework tables (Q6798, guided.rs accessory_pages): interior elevations, accessories, toilet rooms, casework, millwork, equipment, schedules, enlarged plans",
+   "words": [
+    "INTERIOR",
+    "ACCESSOR",
+    "TOILET",
+    "RESTROOM",
+    "REST ROOM",
+    "CASEWORK",
+    "MILLWORK",
+    "EQUIPMENT",
+    "SCHEDULE",
+    "ENLARGED"
+   ]
   }
  }
 }

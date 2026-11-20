@@ -25646,9 +25646,9 @@ fn accessory_pages(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> Vec<(String, ca
             }
         }
     }
-    let ours = |discipline: &str| ["A", "I", "P", "Q", "G", "K"].iter().any(|x| discipline.eq_ignore_ascii_case(x));
+    let ours = |discipline: &str| cadaddy_mepfix::wordrules::words("accessories.page_disciplines").iter().any(|x| discipline.eq_ignore_ascii_case(x));
     let loaded: BTreeSet<String> = refs.iter().map(|r| r.number.split('/').next().unwrap_or("").trim().to_ascii_uppercase()).collect();
-    let words = ["INTERIOR", "ACCESSOR", "TOILET", "RESTROOM", "REST ROOM", "CASEWORK", "MILLWORK", "EQUIPMENT", "SCHEDULE", "ENLARGED"];
+    let words = cadaddy_mepfix::wordrules::words("accessories.page_title_words");
     let wanted = |number: &str, discipline: &str, kind: &str, title: &str| {
         let u = title.to_ascii_uppercase();
         !loaded.contains(&number.trim().to_ascii_uppercase())

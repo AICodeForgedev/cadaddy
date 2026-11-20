@@ -153,22 +153,22 @@ pub(crate) fn is_title(v: &str) -> bool {
 fn other_title(v: &str) -> bool {
     let u = norm(v);
     u.split_whitespace().count() <= MAX_TITLE_WORDS
-        && (is_title(v) || ["SCHEDULE", "LEGEND", "NOTES", "KEYNOTES", "KEY"].iter().any(|w| u.split_whitespace().any(|x| x == *w)))
+        && (is_title(v) || wordrules::words("accessories.other_title_words").iter().any(|w| u.split_whitespace().any(|x| x == *w)))
 }
 
-/// Whether a heading is one of a list's (as printed, or with its `:` dropped: `#:`, `TAG:`).
-fn heading_of(v: &str, list: &str) -> bool {
+/// Whether a heading is one of `list` (as printed, or with its `:` dropped: `#:`, `TAG:`).
+fn heading_of(v: &str, list: &[&str]) -> bool {
     let u = norm(v);
     let bare = u.trim_end_matches(':').trim_end();
-    wordrules::words(list).iter().any(|w| u == *w || bare == *w)
+    list.iter().any(|w| u == *w || bare == *w)
 }
 
 fn mark_heading(v: &str) -> bool {
-    heading_of(v, "accessories.mark_headings")
+    heading_of(v, wordrules::words("accessories.mark_headings"))
 }
 
 fn qty_heading(v: &str) -> bool {
-    heading_of(v, "accessories.qty_headings")
+    heading_of(v, wordrules::words("accessories.qty_headings"))
 }
 
 /// A mark: one short word, a letter or digit in it, no measure (`XA-1`, `RQ-12`, `ZP-03`, `A`,
@@ -176,8 +176,7 @@ fn qty_heading(v: &str) -> bool {
 pub(crate) fn mark_like(v: &str) -> bool {
     let v = v.trim();
     let n = v.chars().count();
-    n >= 1
-        && n <= MAX_MARK_CHARS
+    (1..=MAX_MARK_CHARS).contains(&n)
         && !v.contains(char::is_whitespace)
         && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/'))
         && v.chars().any(|c| c.is_ascii_alphanumeric())
