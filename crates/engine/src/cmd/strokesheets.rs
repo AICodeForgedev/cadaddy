@@ -354,6 +354,22 @@ fn unsure_tables(texts: &[SheetText]) -> Vec<(String, Bounds2, Vec<String>)> {
     out
 }
 
+/// The margin round a picture's window, a share of its size ([`cadaddy_render::raster::View::fit`]
+/// takes a share: a margin in drawing units shrank a sheet's picture to a third, Q6703).
+const FRAME_MARGIN: f64 = 0.02;
+
+/// The view a picture of `window` is drawn in: [`CROP_PX`] on its long side, the window filling
+/// it less [`FRAME_MARGIN`].
+fn picture_view(window: &Bounds2) -> cadaddy_render::raster::View {
+    let (w, h) = (window.width(), window.height());
+    let (px_w, px_h) = if w >= h {
+        (CROP_PX, ((f64::from(CROP_PX) * h / w.max(1e-9)).round() as u32).clamp(200, CROP_PX))
+    } else {
+        (((f64::from(CROP_PX) * w / h.max(1e-9)).round() as u32).clamp(200, CROP_PX), CROP_PX)
+    };
+    cadaddy_render::raster::View::fit(window, px_w, px_h, FRAME_MARGIN)
+}
+
 /// A PNG of `d` in `window` (the whole drawing when `None`), written into `dir` as `name`; its
 /// path. `None` when nothing renders or it can't be written.
 fn picture(d: &Drawing, window: Option<Bounds2>, dir: &std::path::Path, name: &str) -> Option<String> {
@@ -373,14 +389,8 @@ fn picture(d: &Drawing, window: Option<Bounds2>, dir: &std::path::Path, name: &s
     let near: Vec<&cadaddy_doc::Entity> =
         d.model.iter().filter(|e| cadaddy_doc::entity_bounds(d, e, 0).intersects(&window)).map(|e| e.as_ref()).take(400_000).collect();
     let list = cadaddy_render::build_entities(d, near, &cadaddy_render::Options::default());
-    let (w, h) = (window.width(), window.height());
-    let (px_w, px_h) = if w >= h {
-        (CROP_PX, ((f64::from(CROP_PX) * h / w.max(1e-9)).round() as u32).clamp(200, CROP_PX))
-    } else {
-        (((f64::from(CROP_PX) * w / h.max(1e-9)).round() as u32).clamp(200, CROP_PX), CROP_PX)
-    };
     let ro = cadaddy_render::raster::RasterOptions { background: cadaddy_color::Rgb(255, 255, 255), hairline: 1.0, px_per_mm: 0.0, antialias: true };
-    let view = cadaddy_render::raster::View::fit(&window, px_w, px_h, 0.02 * w.max(h));
+    let view = picture_view(&window);
     let png = cadaddy_render::raster::render(&list, &view, &ro)?.encode_png().ok()?;
     let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(48).collect();
     let path = dir.join(format!("{safe}.png"));
@@ -515,7 +525,11 @@ pub(crate) fn table_questions(
         let lettering = json!({"stroke_share": l.stroke_share, "ocr_share": l.ocr_share, "words": l.words, "confidence": l.confidence,
                                "cells": l.cells, "cells_unsure": l.cells_unsure});
         if (carries_tables(sh, &l) && l.unsure()) || (electrical_tables(sh) && none_read) || unread_titles {
-            let crop = page.and_then(|d| picture(d, None, &dir, &number));
+            // Its picture from the page read again with its images (a table pasted as a picture
+            // shows), else the page as read; and where it is in the set (Q6703).
+            let with_images = super::guided::sheet_page_with_images(job, &number);
+            let crop = with_images.as_ref().map(|(d, _)| d).or(page).and_then(|d| picture(d, None, &dir, &number));
+            let at = with_images.as_ref().map(|(_, at)| format!(" (the sheet: {at})")).unwrap_or_default();
             let read = if none_read {
                 "no table on it was read".to_string()
             } else {
@@ -534,7 +548,7 @@ pub(crate) fn table_questions(
             ask(
                 job,
                 format!(
-                    "{TABLE_QUESTION}{number} {title} could not be read: {how}. Read its tables from this picture and answer them as rows: {{\"panels\": [{{\"panel\", \"circuits\": [{{\"number\", \"description\", \"breaker\", \"poles\"}}]}}], \"fixtures\": [{{\"tag\", \"description\", \"manufacturer\", \"model\", \"lamp\", \"voltage\", \"installation\"}}]}}"
+                    "{TABLE_QUESTION}{number} {title} could not be read: {how}. Read its tables from this picture{at} and answer them as rows: {{\"panels\": [{{\"panel\", \"circuits\": [{{\"number\", \"description\", \"breaker\", \"poles\"}}]}}], \"fixtures\": [{{\"tag\", \"description\", \"manufacturer\", \"model\", \"lamp\", \"voltage\", \"installation\"}}]}}"
                 ),
                 "Panels, circuits and fixture types come from this sheet's tables; plotted lettering the stroke OCR can't read surely is asked, not built on a guess",
                 &number,
@@ -662,6 +676,19 @@ mod tests {
         blank.index = Some(index("E", "PANEL SCHEDULES"));
         table_questions(&mut blank, &[("EX-6".to_string(), sheet_of(&[("EX-6", 25.0, 1.0)]))], &[], &[], &mut json!({}));
         assert_eq!(asked(&blank).len(), 1);
+    }
+
+    /// Q6703: a sheet's picture fills its image whatever the sheet's units (the margin was taken
+    /// in drawing units: a 36 in sheet came out a third of the picture, a big one at no scale).
+    #[test]
+    fn a_sheets_picture_fills_its_image() {
+        for (w, h) in [(36.0, 24.0), (10.0, 4.0), (3000.0, 2000.0), (24.0, 36.0)] {
+            let window = Bounds2::new(Vec2::new(5.0, 7.0), Vec2::new(5.0 + w, 7.0 + h));
+            let v = picture_view(&window);
+            let (dw, dh) = (w * v.scale, h * v.scale);
+            assert!(dw <= f64::from(v.width) + 1e-6 && dh <= f64::from(v.height) + 1e-6, "{w}x{h}: {dw}x{dh} in {}x{}", v.width, v.height);
+            assert!(dw.max(dh) >= 0.95 * f64::from(CROP_PX), "{w}x{h}: {dw}x{dh} in {}x{}", v.width, v.height);
+        }
     }
 
     #[test]
