@@ -3,6 +3,10 @@
 //! files get, each app (browser tab) refreshes a lock entry while it has autosaves, and the
 //! entries of a tab that stopped (closed, crashed, reloaded) are offered back by Drawing Recovery,
 //! as autosave files left behind are on the desktop. Store paths read `browser:<name>`.
+//!
+//! A tab that goes away lets go of its lock ([`release_lock`], on the page being hidden), and a
+//! reloaded tab names the instance it replaces ([`start_instance`]), so its autosaves are offered
+//! at once rather than once the lock goes stale.
 
 use std::sync::{Arc, OnceLock};
 
@@ -42,6 +46,8 @@ pub const MAX_TEXT: usize = 4_500_000;
 const HEARTBEAT_SECS: f64 = 60.0;
 /// Most entries looked at.
 const MAX_KEYS: usize = 10_000;
+/// The lock value of an app that let go of its autosaves: they are offered at once.
+pub const RELEASED: &str = "released";
 
 /// Whether `path` names an autosave in the store.
 pub fn is_store_path(path: &str) -> bool {
@@ -58,6 +64,38 @@ fn name_of(path: &str) -> Option<&str> {
 pub fn instance_id(random: u32, now_secs: f64) -> String {
     let t = if now_secs.is_finite() && now_secs > 0.0 { now_secs as u64 } else { 0 };
     format!("{}-{t:x}", random % 1_000_000_000 + 1)
+}
+
+/// Whether `id` has an instance id's form (digits, letters and dashes, short).
+fn is_instance(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// The app `instance` let go of its autosaves (its page was hidden or unloaded): other apps are
+/// offered them now, without waiting for the lock to go stale.
+pub fn release_lock(instance: &str) {
+    if let (Some(st), true) = (store(), is_instance(instance)) {
+        (st.set)(&format!("{LOCKS}{instance}"), RELEASED);
+    }
+}
+
+/// The app `instance` holds its autosaves again (a page shown again from the browser's
+/// back/forward cache after [`release_lock`]).
+pub fn hold_lock(instance: &str) {
+    if let (Some(st), true) = (store(), is_instance(instance)) {
+        (st.set)(&format!("{LOCKS}{instance}"), &format!("{}", (st.now)().max(0.0) as u64));
+    }
+}
+
+/// A new app instance id ([`instance_id`]) for a tab that ran `previous` before (a reloaded or
+/// restored tab keeps that in its session): `previous` has stopped, so its lock is released and
+/// its autosaves are offered at once, however fresh its lock was when it crashed.
+pub fn start_instance(previous: Option<&str>, random: u32, now_secs: f64) -> String {
+    let id = instance_id(random, now_secs);
+    if let Some(p) = previous.map(str::trim).filter(|p| *p != id) {
+        release_lock(p);
+    }
+    id
 }
 
 impl Autosaver {
@@ -115,8 +153,8 @@ fn store_write(st: &Store, path: &str, title: &str, doc: &Arc<cadaddy_doc::Drawi
     (st.set)(&format!("{FILES}{name}"), &v.to_string())
 }
 
-/// Autosaves of apps that stopped: entries whose app's lock is missing or older than
-/// [`STALE_LOCK_SECS`], other than `own` instance's.
+/// Autosaves of apps that stopped: entries whose app's lock is missing, [`RELEASED`] or older
+/// than [`STALE_LOCK_SECS`], other than `own` instance's.
 pub fn recoverable_store(own: &str) -> Vec<Recoverable> {
     let Some(st) = store() else { return Vec::new() };
     let now = (st.now)().max(0.0) as u64;
