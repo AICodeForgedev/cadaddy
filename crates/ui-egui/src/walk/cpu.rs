@@ -1,7 +1,7 @@
 //! Walk mode drawn by the CPU, when there is no usable GPU (no wgpu device, a GPU error, or the
 //! CPU forced: see `gpucaps`). The same picture as the GPU's shader in a simpler form: triangles
 //! clipped at the near plane in clip space, a depth buffer, the shader's lighting and fog, the
-//! cut height, one-sided ceilings, and the edges drawn a hair in front.
+//! cut height, one-sided ceilings, and the edges and point clouds' points drawn a hair in front.
 //!
 //! Clipping against the near plane in homogeneous coordinates follows I. E. Sutherland and
 //! G. W. Hodgman, "Reentrant Polygon Clipping", CACM 17(1), 1974; filling uses edge functions
@@ -162,6 +162,25 @@ pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32) -> e
             }
         }
     }
+    // Point clouds' points, a pixel each, a hair in front (as the edges).
+    for v in scene.points.iter().take(5_000_000) {
+        let c = clip(&m, v.p);
+        if f64::from(v.p[2]) > cut || c.c[2] < 0.0 || c.c[3] <= 1e-6 {
+            continue;
+        }
+        let (x, y, z) = to_screen(&c);
+        if !(x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64) {
+            continue;
+        }
+        let col = fog([srgb_to_lin(v.c[0]), srgb_to_lin(v.c[1]), srgb_to_lin(v.c[2])], c.w);
+        let i = y as usize * w + x as usize;
+        if let (Some(dz), Some(px)) = (depth.get_mut(i), color.get_mut(i))
+            && z - 0.00015 <= *dz
+        {
+            *dz = z - 0.00015;
+            *px = [lin_to_srgb(col[0]), lin_to_srgb(col[1]), lin_to_srgb(col[2]), 255];
+        }
+    }
     let flat: Vec<u8> = color.into_iter().flatten().collect();
     egui::ColorImage::from_rgba_unmultiplied([w, h], &flat)
 }
@@ -208,5 +227,26 @@ mod tests {
         assert!(img.pixels[20 * 64 + 32].b() > img.pixels[20 * 64 + 32].r());
         assert_eq!(frame_size((1280, 800)), (640, 400));
         assert_eq!(frame_size((320, 200)), (320, 200));
+    }
+
+    #[test]
+    fn a_cloud_point_is_a_pixel() {
+        // One green point 10' ahead at eye height; a wall 20' ahead behind it.
+        let mut s = Scene::default();
+        s.points.push(cadaddy_walk3d::Vertex { p: [10.0, 0.0, 5.5], n: [0.0; 3], c: [0, 255, 0, 255] });
+        let v = |x: f32, y: f32, z: f32| cadaddy_walk3d::Vertex { p: [x, y, z], n: [-1.0, 0.0, 0.0], c: [200, 40, 40, 255] };
+        s.tris.extend([v(20.0, -50.0, -10.0), v(20.0, 50.0, -10.0), v(20.0, 50.0, 30.0)]);
+        let mut w = Walker::spawn(&s, 0);
+        w.eye = V3 { x: 0.0, y: 0.0, z: 5.5 };
+        w.yaw = 0.0;
+        w.pitch = 0.0;
+        let img = render(&s, &w, (64, 40), 1000.0);
+        let green: Vec<usize> = (0..img.pixels.len()).filter(|i| img.pixels[*i].g() > 150 && img.pixels[*i].r() < 100).collect();
+        assert_eq!(green.len(), 1, "one pixel");
+        let (x, y) = (green[0] % 64, green[0] / 64);
+        assert!((31..=32).contains(&x) && (19..=20).contains(&y), "in the middle: {x}, {y}");
+        // Cut away below it: gone.
+        let img = render(&s, &w, (64, 40), 5.0);
+        assert!(img.pixels.iter().all(|p| !(p.g() > 150 && p.r() < 100)));
     }
 }

@@ -43,10 +43,12 @@ struct Mesh {
 pub struct Gpu {
     tri_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    point_pipeline: wgpu::RenderPipeline,
     uniform: Tracked,
     bind_group: wgpu::BindGroup,
     tris: Option<Mesh>,
     edges: Option<Mesh>,
+    points: Option<Mesh>,
     target: Option<Target>,
     samples: u32,
     /// Times the walk pass on the GPU for the 3D views' dynamic resolution ([`crate::dynres`])
@@ -140,10 +142,12 @@ impl Gpu {
         Gpu {
             tri_pipeline: pipeline("walk_tris", "vs_tri", "fs_tri", wgpu::PrimitiveTopology::TriangleList, true),
             line_pipeline: pipeline("walk_edges", "vs_line", "fs_line", wgpu::PrimitiveTopology::LineList, false),
+            point_pipeline: pipeline("walk_points", "vs_line", "fs_line", wgpu::PrimitiveTopology::PointList, false),
             uniform,
             bind_group,
             tris: None,
             edges: None,
+            points: None,
             target: None,
             samples,
             timer: crate::gpu::PassTimer::on(device),
@@ -154,6 +158,7 @@ impl Gpu {
     pub fn upload(&mut self, device: &wgpu::Device, scene: &Scene) {
         self.tris = mesh(device, "walk_tris", &scene.tris);
         self.edges = mesh(device, "walk_edges", &scene.edges);
+        self.points = mesh(device, "walk_points", &scene.points);
     }
 
     /// Draw into the offscreen target (resized to `size`); the result is [`Gpu::view`].
@@ -198,7 +203,7 @@ impl Gpu {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
-            for (pipeline, m) in [(&self.tri_pipeline, &self.tris), (&self.line_pipeline, &self.edges)] {
+            for (pipeline, m) in [(&self.tri_pipeline, &self.tris), (&self.line_pipeline, &self.edges), (&self.point_pipeline, &self.points)] {
                 if let Some(m) = m {
                     pass.set_pipeline(pipeline);
                     pass.set_vertex_buffer(0, m.buffer.slice(..));

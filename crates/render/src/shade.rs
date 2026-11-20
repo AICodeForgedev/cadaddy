@@ -354,6 +354,19 @@ pub fn scene_clipped(d: &Drawing, space: &Space, tol: f64, bg: Rgb, extra_planes
                     }
                 }
             }
+            // A point cloud, a reference under the model: its level of detail's points inside its
+            // clip, each a dot (a line of no length) at its place in 3D, in its colour mode.
+            EntityKind::PointCloud(pc) => {
+                native.insert(e.handle);
+                let Ok(cloud) = crate::clouds::cloud(&pc.path) else { continue };
+                let single = [color.0, color.1, color.2];
+                for i in cloud.lod(crate::clouds::DRAW_BUDGET, None) {
+                    let Some(own) = cloud.point(i).filter(|p| pc.shows(*p)) else { continue };
+                    let [r, g, b] = cloud.color(i, pc.color_mode, single);
+                    let p = pc.place(own);
+                    line(&mut out, p, p, Rgb(r, g, b), false, false, weight, alpha);
+                }
+            }
             k => {
                 if let Some((pts, closed)) = k.points3d() {
                     native.insert(e.handle);

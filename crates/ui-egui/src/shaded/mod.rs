@@ -2634,10 +2634,12 @@ impl Pack {
             };
             let copies: &[u8] = if own { line_copies(l.weight) } else { &[255] };
             let alpha = if own { l.alpha } else { 255 };
+            // A line of no length (a point cloud's point) is a dot: its far end a pixel right.
+            let dot = l.a == l.b;
             for a in copies {
-                let a = line_alpha_code(*a, alpha);
+                let (a, b) = (line_alpha_code(*a, alpha), line_alpha_code(if dot && *a == 255 { LINE_NUDGE_RIGHT } else { *a }, alpha));
                 ends.corner(&mut self.lines, seen_lines, &line_bytes_a(rel(l.a), c, a), &[], weld);
-                ends.corner(&mut self.lines, seen_lines, &line_bytes_a(rel(l.b), c, a), &[], weld);
+                ends.corner(&mut self.lines, seen_lines, &line_bytes_a(rel(l.b), c, b), &[], weld);
             }
         }
         let relative = self.relative;
@@ -3662,6 +3664,40 @@ mod tests {
         assert!(worst < 1e-4, "worst error {worst} rad");
         assert_eq!(unoct(oct([0.0; 3])), [0.0, 0.0, 1.0]);
         assert_eq!(unoct(oct([f32::NAN, 0.0, 1.0])), [0.0, 0.0, 1.0]);
+    }
+
+    /// A point cloud's point is a line of no length in the scene: packed as a dot, its second
+    /// corner nudged a pixel right (a line of no length would draw nothing on the GPU), in
+    /// every style.
+    #[test]
+    fn a_line_of_no_length_packs_as_a_dot() {
+        use super::*;
+        use cadaddy_render::shade::Line3;
+        let at = Vec3::new(3.0, 4.0, 5.0);
+        let mut sc = Scene::default();
+        sc.lines = vec![
+            Line3 { a: at, b: at, color: Rgb(10, 200, 30), edge: false, faint: false, weight: 0, alpha: 255 },
+            Line3 { a: at, b: Vec3::new(4.0, 4.0, 5.0), color: Rgb(1, 2, 3), edge: false, faint: false, weight: 0, alpha: 255 },
+        ];
+        for style in [VisualStyle::Wireframe, VisualStyle::Shaded, VisualStyle::ShadedEdges, VisualStyle::Realistic] {
+            let how = Packing { style, bg: Rgb(255, 255, 255), physical: false, layers: 0, extra: false, own_edges: false };
+            let mut pack = Pack::new(true, false);
+            pack.emit(&how, &mut Materials::default(), &sc, 0, 0..0, 0..2, Vec3::ZERO);
+            let v = LINE_VERTEX_SIZE as usize;
+            let corners: Vec<([f32; 3], [u8; 4])> = pack
+                .lines
+                .verts
+                .chunks(v)
+                .filter_map(|c| {
+                    let f = |k: usize| c.get(k..k + 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
+                    Some(([f(0)?, f(4)?, f(8)?], c.get(12..16)?.try_into().ok()?))
+                })
+                .collect();
+            let dot: Vec<u8> = corners.iter().filter(|(p, c)| *p == [3.0, 4.0, 5.0] && c[..3] == [10, 200, 30]).map(|(_, c)| c[3]).collect();
+            assert_eq!(dot, [255, LINE_NUDGE_RIGHT], "{style:?}: the dot's two corners, the second nudged");
+            let line: Vec<u8> = corners.iter().filter(|(_, c)| c[..3] == [1, 2, 3]).map(|(_, c)| c[3]).collect();
+            assert_eq!(line, [255, 255], "{style:?}: a line keeps its ends");
+        }
     }
 
     /// The Systems view's packing (Q6617): an opaque surface's edges in its own colour, each
