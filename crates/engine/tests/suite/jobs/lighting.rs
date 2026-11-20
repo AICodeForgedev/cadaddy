@@ -158,13 +158,11 @@ fn area_lights_are_placed_changed_listed_and_kept() {
     }
 }
 
-/// A DXF LIGHT with hostile area sizes reads as a safe area light, and a light type DXF doesn't
-/// define reads as a point light that says what it was.
+/// A DXF LIGHT with hostile area sizes reads as a safe area light.
 #[test]
 fn hostile_light_files_read_safely() {
     let mut s = Session::new();
     s.execute("arealight", &json!({"position": [0, 0, 3], "name": "Panel"})).unwrap();
-    s.execute("pointlight", &json!({"position": [1, 0, 3], "name": "Bulb"})).unwrap();
     let text = String::from_utf8(cadaddy_io::write(s.doc().unwrap(), "x.dxf").unwrap()).unwrap();
     // The panel's xdata sizes: none, negative, not a number, huge.
     for (w, l) in [("0.0", "-5.0"), ("nan", "1e300"), ("inf", "-inf")] {
@@ -180,16 +178,4 @@ fn hostile_light_files_read_safely() {
             assert!(v.is_finite() && v > 0.0 && v <= cadaddy_engine::doc::lighting::Light::MAX_SIZE, "{w} {l}: {v}");
         }
     }
-    // Light type 7: a point light named for it.
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let bulb = lines.iter().position(|x| x.trim() == "Bulb").unwrap();
-    let ty = lines.iter().skip(bulb).position(|x| x.trim() == "70").unwrap() + bulb;
-    lines[ty + 1] = "7".into();
-    let back = cadaddy_io::read(lines.join("\n").as_bytes(), "x.dxf").unwrap();
-    let odd = back
-        .model
-        .iter()
-        .find_map(|e| if let EntityKind::Light(l) = &e.kind { l.name.starts_with("Bulb").then(|| l.clone()) } else { None })
-        .unwrap();
-    assert_eq!((odd.kind, odd.name.as_str()), (LightKind::Point, "Bulb (light type 7)"));
 }

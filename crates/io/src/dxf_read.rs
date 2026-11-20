@@ -1074,19 +1074,12 @@ fn pattern_definition(tags: &[Tag], scale: f64, angle: f64, origin: Vec2) -> Vec
 
 /// A LIGHT (DXF Reference). DXF has no area light: CADaddy writes one as a spot aimed along its
 /// face with `CADADDY` xdata `1000 AREALIGHT`, `1040` width, length, luminance and twist
-/// (radians). A light type DXF doesn't define reads as a point light, its type kept in its name
-/// so it isn't lost silently.
+/// (radians). A light type DXF doesn't define reads as a point light.
 fn light(t: &T, tags: &[Tag]) -> cadaddy_doc::lighting::Light {
     use cadaddy_doc::lighting::{Attenuation, Light, LightKind};
-    let code = t.i(70).unwrap_or(2);
-    let mut name = t.s(1).unwrap_or_default();
-    let kind = LightKind::from_dxf(code).unwrap_or_else(|| {
-        name = format!("{name} (light type {code})").trim().to_string();
-        LightKind::Point
-    });
     let mut l = Light {
-        name,
-        kind,
+        name: t.s(1).unwrap_or_default(),
+        kind: LightKind::from_dxf(t.i(70).unwrap_or(2)).unwrap_or(LightKind::Point),
         on: t.i(290).unwrap_or(1) != 0,
         position: t.p(10),
         target: t.p(11),
