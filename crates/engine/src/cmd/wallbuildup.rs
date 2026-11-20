@@ -275,16 +275,33 @@ pub(crate) fn derive(sp: &mut BuildingSpec, notes: &[MasonryNote], stud: (&str, 
         if let Some((face, why)) = &faces {
             let face_in: f64 = face.iter().map(|l| l.thickness_in).sum();
             let depth = ((th - 2.0 * face_in) * 8.0).round() / 8.0;
-            if depth >= 1.5 {
-                let basis = format!("no wall type legend lists {}; {why}; {} studs ({})", wt.name, stud.0, stud.1);
-                let core = AssemblyLayer {
-                    material: format!("{} {} (depth from the drawn wall thickness)", frac(depth), stud.0),
-                    thickness_in: depth,
-                    category: "framing".into(),
-                    ..Default::default()
+            if depth >= 0.125 {
+                // One row of studs where the core between the faces is a stud's depth; a core
+                // thicker or thinner than any stud (a chase, a furred wall, a misread pair) gets
+                // the faces with its core left unstated: no studs are made up for it.
+                let studs = r.nums("finishes.wall_stud_in");
+                let (lo, hi) = (studs.first().copied().unwrap_or(2.5), studs.get(1).copied().unwrap_or(7.25));
+                let framed = (lo - 1e-9..=hi + 1e-9).contains(&depth);
+                let (core, how) = if framed {
+                    let l = AssemblyLayer {
+                        material: format!("{} {} (depth from the drawn wall thickness)", frac(depth), stud.0),
+                        thickness_in: depth,
+                        category: "framing".into(),
+                        ..Default::default()
+                    };
+                    (l, format!("{} studs ({})", stud.0, stud.1))
+                } else {
+                    let l = AssemblyLayer {
+                        material: format!("{} core not stated (no one row of studs is that deep)", frac(depth)),
+                        thickness_in: depth,
+                        category: "core".into(),
+                        ..Default::default()
+                    };
+                    (l, format!("its {} core is no stud's depth ({}): left unstated, no studs", frac(depth), r.source_text("finishes.wall_stud")))
                 };
+                let basis = format!("no wall type legend lists {}; {why}; {how}", wt.name);
                 wt.assembly = Some(Assembly {
-                    description: "FRAMED WALL, SCHEDULED FINISHES (derived)".into(),
+                    description: if framed { "FRAMED WALL, SCHEDULED FINISHES (derived)" } else { "WALL, SCHEDULED FINISHES (derived)" }.into(),
                     layers: both_faces(face, vec![core]),
                     above_ceiling_in: 6.0,
                     notes: vec![
@@ -374,10 +391,14 @@ mod tests {
     #[test]
     fn scheduled_plywood_and_frp_faces_replace_the_board_and_gypsum_named_anywhere_keeps_it() {
         let r = Rules::default();
-        let mut sp = spec(&[("6\" walls", 6.0)]);
+        let mut sp = spec(&[("6\" walls", 6.0), ("18\" walls", 18.0)]);
         sp.materials.wall = Some("XW-7 FIBERGLASS REINFORCED PANEL; XW-8 1/2\" CDX PLYWOOD".into());
         let d = derive(&mut sp, &[], ("wood studs", "the framing default"), &r);
-        assert_eq!(d.finished, vec!["6\" walls".to_string()], "{d:?}");
+        assert_eq!(d.finished, vec!["6\" walls".to_string(), "18\" walls".to_string()], "{d:?}");
+        // A core no stud is that deep: the faces, its core unstated, no studs made up.
+        let thick = sp.wall_types[1].assembly.as_ref().expect("the thick type's build-up");
+        assert!(thick.layers.iter().all(|l| l.category != "framing"), "{:?}", thick.layers);
+        assert!(thick.layers.iter().any(|l| l.side == LayerSide::Core && l.category == "core"), "{:?}", thick.layers);
         let a = sp.wall_types[0].assembly.as_ref().expect("the finished type's build-up");
         assert!(is_derived(a));
         let cats: Vec<(&str, LayerSide)> = a.layers.iter().map(|l| (l.category.as_str(), l.side)).collect();

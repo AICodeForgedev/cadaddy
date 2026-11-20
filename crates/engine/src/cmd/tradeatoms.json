@@ -358,6 +358,8 @@
     "wall_overlay_words": ["FRP", "FIBERGLASS REINFORCED", "FIBERGLASS-REINFORCED", "FIBER REINFORCED", "FIBER-REINFORCED"],
     "wall_overlay_item": "fiberglass reinforced plastic (FRP) wall panel",
     "wall_overlay_in": 0.09,
+    "wall_stud_in": [2.5, 7.25],
+    "wall_stud_source": "trade stock: one row of studs is 2 1/2\" to 7 1/4\" deep (2x3 to 2x8, steel 2 1/2\" to 6\"); a deeper or shallower core between the faces is a chase, a furred wall or two rows, which the wall's own type would give",
     "wall_substrate_source": "trade practice: where the finish schedule's wall finishes name a panel substrate (1/2\" CDX plywood) and no gypsum board, and no wall type legend lists the walls' type, the walls' faces are that substrate on studs, with the panel finish it names over it (FRP, 0.09\" thick), not gypsum board; 1/2\" where it gives no thickness",
     "base_item": "wall base",
     "base_height_in": 4,
