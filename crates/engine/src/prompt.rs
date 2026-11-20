@@ -114,7 +114,7 @@ pub struct Prompt {
     pub picks_one: bool,
 }
 
-/// The handles a 3D edit shows: where, which kind, and the axis it is held to (if any).
+/// The handles a 3D edit shows: where, which kind, and the axis or plane it is held to (if any).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Gizmo {
@@ -122,6 +122,8 @@ pub struct Gizmo {
     pub kind: GizmoKind,
     /// 0 X, 1 Y, 2 Z.
     pub axis: Option<u8>,
+    /// The plane through `at` a move or a scale is held to: 0 XY, 1 YZ, 2 ZX (never with an axis).
+    pub plane: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

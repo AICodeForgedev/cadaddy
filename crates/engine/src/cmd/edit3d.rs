@@ -1,5 +1,5 @@
-//! 3D editing: 3DMOVE, 3DROTATE, 3DSCALE (with axis constraints and handles shown at the base
-//! point), 3DALIGN, 3DMIRROR, 3DARRAY, and the 3D object snap settings (3DOSNAP). Objects are
+//! 3D editing: 3DMOVE, 3DROTATE, 3DSCALE (with axis constraints, plane constraints for 3DMOVE and
+//! 3DSCALE, and handles shown at the base point), 3DALIGN, 3DMIRROR, 3DARRAY, and the 3D object snap settings (3DOSNAP). Objects are
 //! moved in space ([`EntityKind::transform3`]); a flat object a transform would tilt out of its
 //! plane is left as it is and counted.
 
@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("3dmove", "3D Move", run_3dmove)
             .menu(&["Modify", "3D Operations", "3D Move"])
             .alias(&["3m"])
-            .params("{handles?, delta: [dx,dy,dz]} | {handles?, base: [x,y,z], to: [x,y,z]}")
+            .params("{handles?, delta: [dx,dy,dz], plane?: xy|yz|zx (the move held to it)} | {handles?, base: [x,y,z], to: [x,y,z], plane?: xy|yz|zx}")
             .interactive(|_| Ok(Box::new(EditM::new(Kind::Move)))),
         CommandSpec::new("3drotate", "3D Rotate", run_3drotate)
             .menu(&["Modify", "3D Operations", "3D Rotate"])
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .interactive(|_| Ok(Box::new(EditM::new(Kind::Rotate)))),
         CommandSpec::new("3dscale", "3D Scale", run_3dscale)
             .menu(&["Modify", "3D Operations", "3D Scale"])
-            .params("{handles?, base: [x,y,z], factor, axis?: x|y|z | [dx,dy,dz] (only along it)}")
+            .params("{handles?, base: [x,y,z], factor, axis?: x|y|z | [dx,dy,dz] (only along it), plane?: xy|yz|zx (only in it)}")
             .interactive(|_| Ok(Box::new(EditM::new(Kind::Scale)))),
         CommandSpec::new("3dalign", "3D Align", run_3dalign)
             .menu(&["Modify", "3D Operations", "3D Align"])
@@ -78,6 +78,46 @@ fn axis(cmd: &str, v: Option<&Value>) -> Result<Option<Vec3>> {
     Ok(Some(a))
 }
 
+/// A plane through the base point: xy, yz or zx, as (0, 1 or 2, its normal).
+fn plane(cmd: &str, v: Option<&Value>) -> Result<Option<(u8, Vec3)>> {
+    let Some(v) = v else { return Ok(None) };
+    v.as_str().and_then(plane_kw).map(Some).ok_or_else(|| bad(cmd, "`plane` is xy, yz or zx"))
+}
+
+fn plane_kw(t: &str) -> Option<(u8, Vec3)> {
+    match t.trim().to_ascii_lowercase().as_str() {
+        "xy" => Some((0, Vec3::new(0.0, 0.0, 1.0))),
+        "yz" => Some((1, Vec3::new(1.0, 0.0, 0.0))),
+        "zx" => Some((2, Vec3::new(0.0, 1.0, 0.0))),
+        _ => None,
+    }
+}
+
+const PLANES: [&str; 3] = ["xy", "yz", "zx"];
+
+/// `d` with its part across the plane of normal `n` taken out.
+fn in_plane(d: Vec3, n: Vec3) -> Vec3 {
+    d - n * d.dot(n)
+}
+
+/// A scale by `k` about `at` in the plane of normal `n` only (the size across it stays).
+fn plane_scaling(at: Vec3, k: f64, n: Vec3) -> Mat4 {
+    let v = [n.x, n.y, n.z];
+    let mut r = [[0.0; 3]; 3];
+    for (i, row) in r.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = k * f64::from(u8::from(i == j)) + (1.0 - k) * v[i] * v[j];
+        }
+    }
+    let o = Vec3::new(
+        r[0][0] * at.x + r[0][1] * at.y + r[0][2] * at.z,
+        r[1][0] * at.x + r[1][1] * at.y + r[1][2] * at.z,
+        r[2][0] * at.x + r[2][1] * at.y + r[2][2] * at.z,
+    );
+    let tr = at - o;
+    Mat4 { m: [[r[0][0], r[0][1], r[0][2], tr.x], [r[1][0], r[1][1], r[1][2], tr.y], [r[2][0], r[2][1], r[2][2], tr.z], [0.0, 0.0, 0.0, 1.0]] }
+}
+
 /// Apply `m` to the objects (or, with `copy`, to copies of them); the copies' handles and how
 /// many objects stayed as they were.
 fn apply(s: &mut Session, hs: &[Handle], m: &Mat4, copy: bool) -> Result<(Vec<Handle>, usize)> {
@@ -122,6 +162,11 @@ fn run_3dmove(s: &mut Session, p: &Value) -> Result<Value> {
         Some(d) => d,
         None => p3_req("3dmove", p, "to")? - p3_req("3dmove", p, "base")?,
     };
+    // Held to a plane through the base point: the move's part across it is dropped.
+    let d = match plane("3dmove", p.get("plane"))? {
+        Some((_, n)) => in_plane(d, n),
+        None => d,
+    };
     let (_, kept) = apply(s, &hs, &translation(d), false)?;
     Ok(report(kept, json!({ "moved": hs.len() - kept })))
 }
@@ -144,7 +189,12 @@ fn run_3dscale(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|k| k.is_finite() && *k > 0.0 && *k < 1e9)
         .ok_or_else(|| bad("3dscale", "`factor` must be more than zero"))?;
     let ax = axis("3dscale", p.get("axis"))?;
-    let (_, kept) = apply(s, &hs, &scaling(base, k, ax), false)?;
+    let m = match plane("3dscale", p.get("plane"))? {
+        Some(_) if ax.is_some() => return Err(bad("3dscale", "give `axis` or `plane`, not both")),
+        Some((_, n)) => plane_scaling(base, k, n),
+        None => scaling(base, k, ax),
+    };
+    let (_, kept) = apply(s, &hs, &m, false)?;
     Ok(report(kept, json!({ "scaled": hs.len() - kept })))
 }
 
@@ -335,6 +385,23 @@ fn constrain(p: Vec3, base: Option<Vec3>, axis: Option<Vec3>) -> Vec3 {
     }
 }
 
+/// A plain click on the plane of normal `n` through `base`: where the view's ray through it
+/// meets the plane (looking along the plane, the click's own point moved onto it). A 3D snap or
+/// typed point is moved straight onto the plane.
+fn point_on_plane(s: &Session, i: &Input, base: Vec3, n: Vec3) -> Option<Vec3> {
+    let o = match i {
+        Input::Point3(p) => return Some(base + in_plane(*p - base, n)),
+        Input::Point(p) => Vec3::new(p.x, p.y, 0.0),
+        _ => return None,
+    };
+    let dir = s.state().ok().and_then(|st| st.projection()).map_or(Vec3::new(0.0, 0.0, 1.0), |p| p.dir);
+    let dn = dir.dot(n);
+    if dn.abs() < 1e-9 {
+        return Some(base + in_plane(o - base, n));
+    }
+    Some(o + dir * ((base - o).dot(n) / dn))
+}
+
 fn axis_kw(t: &str) -> Option<(u8, Vec3)> {
     match t.trim().to_ascii_lowercase().as_str() {
         "x" => Some((0, Vec3::new(1.0, 0.0, 0.0))),
@@ -365,18 +432,21 @@ enum Kind {
 }
 
 /// 3DMOVE, 3DROTATE, 3DSCALE at the prompts: objects, a base point, then (held to X, Y or Z by
-/// keyword or the handles) a second point, an angle or a factor.
+/// keyword or the handles, or for a move or a scale to the XY, YZ or ZX plane through the base
+/// point) a second point, an angle or a factor.
 struct EditM {
     kind: Kind,
     sel: SelectPhase,
     picked: Option<Vec<Handle>>,
     base: Option<Vec3>,
     axis: Option<(u8, Vec3)>,
+    /// The plane held to (XY, YZ or ZX through the base point); never with an axis.
+    plane: Option<(u8, Vec3)>,
 }
 
 impl EditM {
     fn new(kind: Kind) -> Self {
-        EditM { kind, sel: SelectPhase::default(), picked: None, base: None, axis: None }
+        EditM { kind, sel: SelectPhase::default(), picked: None, base: None, axis: None, plane: None }
     }
     fn gizmo(&self) -> Option<Gizmo> {
         let kind = match self.kind {
@@ -384,7 +454,7 @@ impl EditM {
             Kind::Rotate => GizmoKind::Rotate,
             Kind::Scale => GizmoKind::Scale,
         };
-        self.base.map(|at| Gizmo { at, kind, axis: self.axis.map(|a| a.0) })
+        self.base.map(|at| Gizmo { at, kind, axis: self.axis.map(|a| a.0), plane: self.plane.map(|p| p.0) })
     }
 }
 
@@ -416,7 +486,10 @@ impl Interactive for EditM {
             Kind::Rotate => Prompt::new("Specify angle", Accept::NUMBER).default("90"),
             Kind::Scale => Prompt::new("Specify scale factor", Accept::NUMBER).default("1"),
         };
-        let p = p.point3().kw(&["X", "Y", "Z"]);
+        let p = match self.kind {
+            Kind::Rotate => p.point3().kw(&["X", "Y", "Z"]),
+            Kind::Move | Kind::Scale => p.point3().kw(&["X", "Y", "Z", "XY", "YZ", "ZX"]),
+        };
         match g {
             Some(g) => p.gizmo(g),
             None => p,
@@ -445,13 +518,27 @@ impl Interactive for EditM {
             && let Some(a) = axis_kw(k)
         {
             self.axis = if self.axis.map(|x| x.0) == Some(a.0) { None } else { Some(a) };
+            self.plane = None;
+            return Ok(Step::Continue);
+        }
+        // A plane, for a move or a scale: toggled like an axis, and it lets go of the axis.
+        if let Input::Keyword(k) | Input::Text(k) = &i
+            && self.kind != Kind::Rotate
+            && let Some(pl) = plane_kw(k)
+        {
+            self.plane = if self.plane.map(|x| x.0) == Some(pl.0) { None } else { Some(pl) };
+            self.axis = None;
             return Ok(Step::Continue);
         }
         let ax = self.axis.map(|a| a.1);
         let axis_json = self.axis.map(|a| json!(["x", "y", "z"][a.0 as usize]));
         match (self.kind, &i) {
             (Kind::Move, Input::Point(_) | Input::Point3(_)) => {
-                let Some(p) = point_in_space(s, &i, Some(b), ax) else { return Ok(Step::Continue) };
+                let p = match self.plane {
+                    Some((_, n)) => point_on_plane(s, &i, b, n),
+                    None => point_in_space(s, &i, Some(b), ax),
+                };
+                let Some(p) = p else { return Ok(Step::Continue) };
                 let r = run_3dmove(s, &json!({ "handles": hs, "base": [b.x, b.y, b.z], "to": [p.x, p.y, p.z] }));
                 finish(s, r)
             }
@@ -470,6 +557,9 @@ impl Interactive for EditM {
                     let mut p = json!({ "handles": hs, "base": [b.x, b.y, b.z], "factor": v });
                     if let (Some(a), Some(o)) = (axis_json, p.as_object_mut()) {
                         o.insert("axis".into(), a);
+                    }
+                    if let (Some(pl), Some(o)) = (self.plane, p.as_object_mut()) {
+                        o.insert("plane".into(), json!(PLANES[pl.0 as usize]));
                     }
                     run_3dscale(s, &p)
                 };
