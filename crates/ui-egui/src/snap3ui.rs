@@ -1,6 +1,8 @@
 //! 3D object snaps and the 3D edit handles on the canvas: the snap's marker where the point in
 //! space it found shows on screen, and at a 3DMOVE / 3DROTATE / 3DSCALE base point the X, Y and
-//! Z handles (red, green, blue) — clicking one holds the edit to that axis (it types X, Y or Z).
+//! Z handles (red, green, blue) — clicking one holds the edit to that axis (it types X, Y or Z) —
+//! and, for a move or a scale, a square between each two of them: clicking one holds the edit to
+//! that plane through the base point (it types XY, YZ or ZX).
 
 use cadaddy_engine::Input;
 use cadaddy_engine::prompt::{Gizmo, GizmoKind};
@@ -101,8 +103,47 @@ fn handles(xf: &Xf, g: &Gizmo) -> [Option<(Pos2, Pos2)>; 3] {
     })
 }
 
+/// The planes' squares: the two axes each spans (indexes into [`AXES`]) and its keyword.
+const PLANES: [(usize, usize, &str); 3] = [(0, 1, "XY"), (1, 2, "YZ"), (2, 0, "ZX")];
+
+/// Where a plane's square sits along each of its two axis handles, as parts of [`LEN`].
+const SQUARE: (f32, f32) = (0.22, 0.42);
+
+/// Each plane's square on screen, for a move or a scale (`None`: an axis of it points at the
+/// viewer, so the plane is seen edge on).
+fn plane_squares(xf: &Xf, g: &Gizmo) -> [Option<[Pos2; 4]>; 3] {
+    if g.kind == GizmoKind::Rotate {
+        return [None; 3];
+    }
+    let h = handles(xf, g);
+    PLANES.map(|(i, j, _)| {
+        let ((o, a), (_, b)) = (h[i]?, h[j]?);
+        let (da, db) = ((a - o) / LEN, (b - o) / LEN);
+        // Seen nearly edge on, the square is a sliver no one can click.
+        if (da.x * db.y - da.y * db.x).abs() < 0.2 {
+            return None;
+        }
+        let at = |u: f32, v: f32| o + da * (u * LEN) + db * (v * LEN);
+        let (n, f) = SQUARE;
+        Some([at(n, n), at(f, n), at(f, f), at(n, f)])
+    })
+}
+
+fn mix(a: Color32, b: Color32) -> Color32 {
+    let m = |x: u8, y: u8| ((u16::from(x) + u16::from(y)) / 2) as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
 pub fn draw_gizmo(p: &Painter, xf: &Xf, g: &Gizmo) {
     let o = w3s(xf, g.at);
+    for (k, q) in plane_squares(xf, g).into_iter().enumerate() {
+        let Some(q) = q else { continue };
+        let (i, j, _) = PLANES[k];
+        let c = mix(AXES[i].1, AXES[j].1);
+        let held = g.plane == Some(k as u8);
+        let fill = if held { c.gamma_multiply(0.75) } else { c.gamma_multiply(0.3) };
+        p.add(Shape::convex_polygon(q.to_vec(), fill, Stroke::new(if held { 2.5 } else { 1.0 }, c)));
+    }
     for (i, h) in handles(xf, g).into_iter().enumerate() {
         let (_, c, label) = AXES[i];
         let held = g.axis == Some(i as u8);
@@ -139,8 +180,17 @@ pub fn draw_gizmo(p: &Painter, xf: &Xf, g: &Gizmo) {
     }
 }
 
-/// The axis whose handle is under `at` (screen), within a few points.
+/// The plane whose square is under `at` (screen), else the axis whose handle is, within a few
+/// points: the keyword a click there types.
 pub fn handle_at(xf: &Xf, g: &Gizmo, at: Pos2) -> Option<&'static str> {
+    let inside = |q: &[Pos2; 4]| {
+        let side = |a: Pos2, b: Pos2| (b - a).x * (at - a).y - (b - a).y * (at - a).x;
+        let s: Vec<f32> = (0..4).map(|k| side(q[k], q[(k + 1) % 4])).collect();
+        s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0)
+    };
+    if let Some(k) = plane_squares(xf, g).iter().position(|q| q.as_ref().is_some_and(inside)) {
+        return Some(PLANES[k].2);
+    }
     handles(xf, g).into_iter().enumerate().find_map(|(i, h)| {
         let (a, b) = h?;
         let ab = b - a;
@@ -148,4 +198,40 @@ pub fn handle_at(xf: &Xf, g: &Gizmo, at: Pos2) -> Option<&'static str> {
         // The shaft's outer part only: the base point itself stays pickable.
         (t > 0.3 && (a + ab * t - at).length() <= 7.0).then_some(AXES[i].2)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cadaddy_geom::Vec2;
+    use cadaddy_geom::view3::{Projection, preset};
+
+    fn xf(proj: Option<Projection>) -> Xf {
+        Xf { rect: egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)), center: Vec2::ZERO, scale: 4.0, proj }
+    }
+
+    fn middle(q: [Pos2; 4]) -> Pos2 {
+        pos2(q.iter().map(|p| p.x).sum::<f32>() / 4.0, q.iter().map(|p| p.y).sum::<f32>() / 4.0)
+    }
+
+    #[test]
+    fn plane_squares_hold_a_move_or_a_scale_to_their_plane() {
+        let iso = xf(preset("seiso").and_then(Projection::new));
+        let g = Gizmo { at: Vec3::ZERO, kind: GizmoKind::Move, axis: None, plane: None };
+        let sq = plane_squares(&iso, &g);
+        for (k, (_, _, kw)) in PLANES.iter().enumerate() {
+            let q = sq[k].unwrap_or_else(|| panic!("{kw} square in an iso view"));
+            assert_eq!(handle_at(&iso, &g, middle(q)), Some(*kw));
+        }
+        // The axis shafts still pick their axis.
+        let h = handles(&iso, &g);
+        let (a, b) = h[2].unwrap();
+        assert_eq!(handle_at(&iso, &g, a + (b - a) * 0.8), Some("Z"));
+        // In plan Z points at the viewer: only the XY square.
+        let plan = xf(None);
+        let sq = plane_squares(&plan, &Gizmo { kind: GizmoKind::Scale, ..g });
+        assert!(sq[0].is_some() && sq[1].is_none() && sq[2].is_none());
+        // A turn has no planes.
+        assert!(plane_squares(&iso, &Gizmo { kind: GizmoKind::Rotate, ..g }).iter().all(Option::is_none));
+    }
 }

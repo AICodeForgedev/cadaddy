@@ -3707,3 +3707,5 @@
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Windows 上的 AutoCAD 没有的字体：{list}。{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 使用 portableFonts 的 SAVEAS 会为有对应字体的写入 Windows 字体。
 	Read Accessory and Casework Schedules	读取配件和固定家具表
+	`plane` is xy, yz or zx	`plane` 为 xy、yz 或 zx
+	give `axis` or `plane`, not both	请给出 `axis` 或 `plane`，不要同时给出

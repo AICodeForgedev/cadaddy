@@ -3712,3 +3712,5 @@
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Шрифти, яких немає в AutoCAD для Windows: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS з portableFonts записує шрифти Windows для тих, що мають відповідник.
 	Read Accessory and Casework Schedules	Прочитати специфікації аксесуарів і вбудованих меблів
+	`plane` is xy, yz or zx	`plane` — це xy, yz або zx
+	give `axis` or `plane`, not both	вкажіть `axis` або `plane`, але не обидва

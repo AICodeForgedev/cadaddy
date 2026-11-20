@@ -3642,3 +3642,5 @@ menu	View	عرض
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	خطوط غير موجودة في AutoCAD على Windows: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 يكتب SAVEAS مع portableFonts خطوط Windows لما له مقابل.
 	Read Accessory and Casework Schedules	قراءة جداول الإكسسوارات والخزائن
+	`plane` is xy, yz or zx	`plane` هو xy أو yz أو zx
+	give `axis` or `plane`, not both	أعطِ `axis` أو `plane`، وليس كليهما

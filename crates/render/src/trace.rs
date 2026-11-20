@@ -59,6 +59,23 @@ impl Preset {
 pub const MAX_SAMPLES: u32 = 4096;
 pub const MAX_BOUNCES: u32 = 32;
 
+/// Most pixels one render holds: 4096 × 4096. A [`Render`] keeps 56 bytes a pixel (sum 12, sum
+/// of squares 4, normal 24, depth 4, albedo 12) and [`Render::image`] about 70 more while it
+/// filters, so this keeps a render near 2 GB at its largest.
+pub const MAX_PIXELS: u64 = 4096 * 4096;
+
+/// Whether a `w` × `h` image is within [`MAX_PIXELS`]; the refusal says the budget.
+pub fn pixel_budget(w: u32, h: u32) -> Result<(), String> {
+    let n = u64::from(w) * u64::from(h);
+    if n <= MAX_PIXELS {
+        Ok(())
+    } else {
+        Err(format!(
+            "{w} × {h} is {n} pixels; a render holds at most {MAX_PIXELS} (4096 × 4096, about 2 GB of working memory): ask for a smaller width and height"
+        ))
+    }
+}
+
 /// `f` over `range`, in parallel where threads are available (not in the browser).
 pub(crate) fn par_map<T: Send>(range: std::ops::Range<usize>, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -413,6 +430,9 @@ pub struct Render {
     far: f64,
 }
 
+/// One image row's pixel buffers, as [`Render::pass`] traces into them.
+type Row<'a> = (((&'a mut [[f32; 3]], &'a mut [f32]), &'a mut [Vec3]), (&'a mut [f32], &'a mut [[f32; 3]]));
+
 /// One path's light, and on the first bounce the surface it hit (normal, depth, albedo).
 struct PathOut {
     rgb: [f32; 3],
@@ -629,25 +649,26 @@ impl Render {
         let px = v.height / f64::from(v.height_px);
         let sample = self.samples;
         let seed = self.opts.seed;
+        // The pixel buffers are taken out while the rows are traced into them in place (the
+        // tracer reads the rest of `self`), then put back.
+        let (mut sum, mut sum2, mut normal, mut depth, mut albedo) = (
+            std::mem::take(&mut self.sum),
+            std::mem::take(&mut self.sum2),
+            std::mem::take(&mut self.normal),
+            std::mem::take(&mut self.depth),
+            std::mem::take(&mut self.albedo),
+        );
         let this = &*self;
-        let rows: Vec<(usize, Vec<PathOut>)> = par_map(y0..y1, |y| {
+        let trace_row = |y: usize, (((sum, sum2), normal), (depth, albedo)): Row<'_>| {
             let mut rng = Rng::new(seed ^ (u64::from(sample) << 32), (y as u64) << 1);
             let row_t = 1.0 - (y as f32 + 0.5) / h as f32;
-            let outs = (x0..x1)
-                .map(|x| {
-                    let (jx, jy) = (rng.f(), rng.f());
-                    let sx = (x as f64 + jx - w as f64 / 2.0) * px + v.center.x;
-                    let sy = (h as f64 / 2.0 - y as f64 - jy) * px + v.center.y;
-                    let o = v.right * sx + v.up * sy + v.dir * this.far;
-                    this.path(o, v.dir * -1.0, &mut rng, ((x as f32 + 0.5) / w as f32, row_t), false)
-                })
-                .collect();
-            (y, outs)
-        });
-        for (y, outs) in rows {
-            for (k, out) in outs.into_iter().enumerate() {
-                let i = y * w + x0 + k;
-                if let (Some(s), Some(s2)) = (self.sum.get_mut(i), self.sum2.get_mut(i)) {
+            for x in x0..x1 {
+                let (jx, jy) = (rng.f(), rng.f());
+                let sx = (x as f64 + jx - w as f64 / 2.0) * px + v.center.x;
+                let sy = (h as f64 / 2.0 - y as f64 - jy) * px + v.center.y;
+                let o = v.right * sx + v.up * sy + v.dir * this.far;
+                let out = this.path(o, v.dir * -1.0, &mut rng, ((x as f32 + 0.5) / w as f32, row_t), false);
+                if let (Some(s), Some(s2)) = (sum.get_mut(x), sum2.get_mut(x)) {
                     for (a, b) in s.iter_mut().zip(out.rgb) {
                         *a += b;
                     }
@@ -655,13 +676,37 @@ impl Render {
                 }
                 if sample == 0
                     && let Some((n, z, a)) = out.first
+                    && let (Some(pn), Some(pz), Some(pa)) = (normal.get_mut(x), depth.get_mut(x), albedo.get_mut(x))
                 {
-                    self.normal[i] = n;
-                    self.depth[i] = z;
-                    self.albedo[i] = a;
+                    (*pn, *pz, *pa) = (n, z, a);
                 }
             }
+        };
+        let row = w.max(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            sum.par_chunks_mut(row)
+                .zip(sum2.par_chunks_mut(row))
+                .zip(normal.par_chunks_mut(row))
+                .zip(depth.par_chunks_mut(row).zip(albedo.par_chunks_mut(row)))
+                .enumerate()
+                .skip(y0)
+                .take(y1.saturating_sub(y0))
+                .for_each(|(y, r)| trace_row(y, r));
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            sum.chunks_mut(row)
+                .zip(sum2.chunks_mut(row))
+                .zip(normal.chunks_mut(row))
+                .zip(depth.chunks_mut(row).zip(albedo.chunks_mut(row)))
+                .enumerate()
+                .skip(y0)
+                .take(y1.saturating_sub(y0))
+                .for_each(|(y, r)| trace_row(y, r));
+        }
+        (self.sum, self.sum2, self.normal, self.depth, self.albedo) = (sum, sum2, normal, depth, albedo);
         self.samples += 1;
         self.seconds += start.elapsed().as_secs_f64();
     }
@@ -933,5 +978,39 @@ mod tests {
         assert!(c.sum[0] == [0.0; 3] && c.sum[3 * 12 + 3] != [0.0; 3]);
         assert!(encode(&c.image(), false).is_some_and(|b| b.starts_with(&[0x89, b'P', b'N', b'G'])));
         assert!(encode(&c.image(), true).is_some_and(|b| b.starts_with(&[0xFF, 0xD8])));
+    }
+
+    #[test]
+    fn a_render_is_held_to_the_pixel_budget() {
+        assert!(pixel_budget(4096, 4096).is_ok(), "at the budget");
+        assert!(pixel_budget(8192, 2048).is_ok() && pixel_budget(1, 1).is_ok());
+        for (w, h) in [(4096, 4097), (8192, 8192), (8192, 4096)] {
+            let e = pixel_budget(w, h).unwrap_err();
+            assert!(e.contains(&MAX_PIXELS.to_string()) && e.contains("smaller"), "{e}");
+        }
+        assert_eq!(MAX_PIXELS, 16_777_216);
+    }
+
+    /// Rows traced in place give the same samples, run after run, crop or not.
+    #[test]
+    fn passes_are_deterministic_and_stay_in_the_crop() {
+        let (mut a, mut b) = (cornell(10), cornell(10));
+        a.opts.crop = Some((3, 1, 7, 9));
+        b.opts.crop = Some((3, 1, 7, 9));
+        for _ in 0..2 {
+            a.pass();
+            b.pass();
+        }
+        assert_eq!(a.sum, b.sum);
+        assert_eq!(a.depth, b.depth);
+        let mut lit = 0;
+        for (i, s) in a.sum.iter().enumerate() {
+            let (x, y) = (i % 10, i / 10);
+            let inside = (3..7).contains(&x) && (1..9).contains(&y);
+            assert!(inside || *s == [0.0; 3], "pixel {x},{y} outside the crop");
+            assert_eq!(a.depth[i].is_finite(), inside, "guide at {x},{y}");
+            lit += usize::from(*s != [0.0; 3]);
+        }
+        assert!(lit > 16, "most of the 32 crop pixels see light: {lit}");
     }
 }

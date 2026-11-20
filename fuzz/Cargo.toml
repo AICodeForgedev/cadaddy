@@ -54,6 +54,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "ifc"
+path = "fuzz_targets/ifc.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "image"
 path = "fuzz_targets/image.rs"
 test = false

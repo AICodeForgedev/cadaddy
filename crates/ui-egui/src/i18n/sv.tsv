@@ -3720,3 +3720,5 @@ menu	Modify	Ändra
 	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Teckensnitt som AutoCAD i Windows saknar: {list}.{hint}
 	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS med portableFonts skriver Windows-teckensnitt för dem som har ett.
 	Read Accessory and Casework Schedules	Läs förteckningar över tillbehör och fast inredning
+	`plane` is xy, yz or zx	`plane` är xy, yz eller zx
+	give `axis` or `plane`, not both	ange `axis` eller `plane`, inte båda

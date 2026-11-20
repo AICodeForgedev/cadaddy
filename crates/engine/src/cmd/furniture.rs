@@ -630,7 +630,7 @@ fn shapes(d: &Drawing, sp: &BuildingSpec, r: &Rules) -> (Vec<Shape>, Vec<(Shape,
                 }
             }
             EntityKind::Insert(i) => {
-                if cadaddy_doc::library::models3d::model(&i.block).is_some() {
+                if cadaddy_doc::library::models3d::block_model(&i.block).is_some() {
                     continue;
                 }
                 let Some(b) = d.block(&i.block) else { continue };

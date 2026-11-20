@@ -3,8 +3,8 @@
 
 use cadaddy_doc::Space;
 use cadaddy_geom::Vec2;
-use cadaddy_render::shade::{ShadeView, fit, scene};
-use cadaddy_render::trace::{MAX_BOUNCES, MAX_SAMPLES, Preset, Render, TraceOptions, encode};
+use cadaddy_render::shade::{Scene, ShadeView, fit, scene};
+use cadaddy_render::trace::{MAX_BOUNCES, MAX_SAMPLES, Preset, Render, TraceOptions, encode, pixel_budget};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -16,11 +16,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("render", "Render", run_render)
             .menu(&["View", "Render", "Render"])
             .alias(&["rr"])
-            .params("{force?: bool (replace an existing file; otherwise it is refused), preset?: draft|medium|high, samples? (1 to 4096), bounces?, width?, height? (pixels; the view's size), denoise? (true), output?: path (.png or .jpg), path?: same as output, crop?: [[x0,y0],[x1,y1]] (pixels)} → {width, height, samples, seconds, secondsPerSample, output?}")
+            .params("{force?: bool (replace an existing file; otherwise it is refused), preset?: draft|medium|high, samples? (1 to 4096), bounces?, width?, height? (pixels; the view's size; at most 4096 × 4096 pixels in all), denoise? (true), output?: path (.png or .jpg), path?: same as output, crop?: [[x0,y0],[x1,y1]] (pixels)} → {width, height, samples, seconds, secondsPerSample, output?}")
             .noundo(),
         CommandSpec::new("rendercrop", "Render Region", run_rendercrop)
             .menu(&["View", "Render", "Render Region"])
-            .params("{force?: bool (replace an existing file; otherwise it is refused), corner1: [x,y], corner2: [x,y] (on the view), preset?, samples?, output?, path?: same as output}")
+            .params("{force?: bool (replace an existing file; otherwise it is refused), corner1: [x,y], corner2: [x,y] (on the view), preset?, samples?, width?, height? (pixels; the view's size; at most 4096 × 4096 pixels in all), output?, path?: same as output}")
             .noundo()
             .interactive(|_| Ok(Box::new(CropM::default()))),
         // Saved from the Render window (its Save button); scripts and agents give the path.
@@ -104,20 +104,59 @@ fn size(p: &Value, key: &str) -> Result<Option<u32>> {
     }
 }
 
+/// The region a render traces: pixels of the image, or two corners on the view (RENDERCROP),
+/// turned into pixels of the view that is rendered.
+#[derive(Clone, Copy)]
+enum Crop {
+    Pixels(u32, u32, u32, u32),
+    Corners(Vec2, Vec2),
+}
+
+/// Whether `view` shows any of the scene's surfaces.
+fn shows_scene(view: &ShadeView, sc: &Scene) -> bool {
+    let half_h = view.height / 2.0;
+    let half_w = half_h * f64::from(view.width_px) / f64::from(view.height_px.max(1));
+    let (cx, cy) = (view.center.x, view.center.y);
+    sc.tris.iter().any(|t| {
+        let xs = t.p.map(|q| q.dot(view.right));
+        let ys = t.p.map(|q| q.dot(view.up));
+        let (x0, x1) = (xs.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max));
+        let (y0, y1) = (ys.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MIN, f64::max));
+        x1 >= cx - half_w && x0 <= cx + half_w && y1 >= cy - half_h && y0 <= cy + half_h
+    })
+}
+
+/// The view a render traces: the user's own (in the plan view too), or the whole model framed
+/// when that view is degenerate, shows none of the model, or is paper space's sheet.
+fn traced_view(s: &Session, view: ShadeView, sc: &Scene, w: u32, h: u32) -> Result<ShadeView> {
+    let st = s.state()?;
+    if st.projection().is_some() {
+        return Ok(view);
+    }
+    let paper = st.space != Space::Model && st.mspace.is_none();
+    let usable = !paper && view.height.is_finite() && view.height > 0.0 && view.center.x.is_finite() && view.center.y.is_finite();
+    Ok(if usable && shows_scene(&view, sc) { view } else { fit(sc, None, w, h).unwrap_or(view) })
+}
+
+/// RENDERCROP's corners (points of the view) as pixels of `view`, clamped to the image.
+fn crop_pixels(view: &ShadeView, a: Vec2, b: Vec2) -> (u32, u32, u32, u32) {
+    let (w, h) = (view.width_px, view.height_px);
+    let px = view.height / f64::from(h.max(1));
+    let to_px = |q: Vec2| Vec2::new((q.x - view.center.x) / px + f64::from(w) / 2.0, f64::from(h) / 2.0 - (q.y - view.center.y) / px);
+    let (qa, qb) = (to_px(a), to_px(b));
+    let clamp = |v: f64, m: u32| if v.is_finite() { v.clamp(0.0, f64::from(m)) as u32 } else { 0 };
+    (clamp(qa.x.min(qb.x), w), clamp(qa.y.min(qb.y), h), clamp(qa.x.max(qb.x).ceil(), w), clamp(qa.y.max(qb.y).ceil(), h))
+}
+
 /// Render the current view, keep the image (and write it to `output`).
-fn render(s: &mut Session, p: &Value, crop: Option<(u32, u32, u32, u32)>) -> Result<Value> {
+fn render(s: &mut Session, p: &Value, crop: Option<Crop>) -> Result<Value> {
     take_cancel();
     if let Some(path) = str_param(p, "output").or_else(|| str_param(p, "path")) {
         super::exchange::guard_image_output(s, "render", p, path, &["png", "jpg", "jpeg"])?;
     }
     let (samples, mut opts) = options(p)?;
-    opts.crop = crop;
     let (view, w, h) = view_of(s, size(p, "width")?, size(p, "height")?)?;
-    if let Some((x0, y0, x1, y1)) = crop
-        && (x0 >= x1.min(w) || y0 >= y1.min(h))
-    {
-        return Err(bad("render", "the region is outside the view"));
-    }
+    pixel_budget(w, h).map_err(|m| bad("render", m))?;
     let d = &s.state()?.doc;
     // Curves to about a pixel.
     let tol = view.height / f64::from(h) * 0.5;
@@ -125,8 +164,17 @@ fn render(s: &mut Session, p: &Value, crop: Option<(u32, u32, u32, u32)>) -> Res
     if sc.tris.is_empty() {
         return Err(other("There is nothing to render: no surfaces in the view."));
     }
-    // A plan view with nothing set: frame the model.
-    let view = if s.state()?.projection().is_none() { fit(&sc, None, w, h).unwrap_or(view) } else { view };
+    let view = traced_view(s, view, &sc, w, h)?;
+    // The region, in pixels of the view traced.
+    opts.crop = crop.map(|c| match c {
+        Crop::Pixels(x0, y0, x1, y1) => (x0, y0, x1, y1),
+        Crop::Corners(a, b) => crop_pixels(&view, a, b),
+    });
+    if let Some((x0, y0, x1, y1)) = opts.crop
+        && (x0 >= x1.min(w) || y0 >= y1.min(h))
+    {
+        return Err(bad("render", "the region is outside the view"));
+    }
     let mut lit = sc.lighting.clone().unwrap_or_else(|| cadaddy_render::light::Lighting::of(d, &Space::Model));
     apply_environment(s, &mut lit)?;
     let mut r = Render::new(sc, view, lit, opts);
@@ -162,24 +210,19 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
             if lo.x < 0.0 || lo.y < 0.0 || hi.x > 8192.0 || hi.y > 8192.0 {
                 return Err(bad("render", "`crop` must be inside the image"));
             }
-            Some((lo.x as u32, lo.y as u32, hi.x.ceil() as u32, hi.y.ceil() as u32))
+            Some(Crop::Pixels(lo.x as u32, lo.y as u32, hi.x.ceil() as u32, hi.y.ceil() as u32))
         }
         None => None,
     };
     render(s, p, crop)
 }
 
-/// RENDERCROP: the region between two points of the current view, in its pixels.
+/// RENDERCROP: the region between two points of the current view, in the pixels of the view
+/// rendered.
 fn run_rendercrop(s: &mut Session, p: &Value) -> Result<Value> {
     let (a, b) = (point_param(p, "corner1"), point_param(p, "corner2"));
     let (Some(a), Some(b)) = (a, b) else { return Err(bad("rendercrop", "`corner1` and `corner2` are required")) };
-    let (view, w, h) = view_of(s, size(p, "width")?, size(p, "height")?)?;
-    let px = view.height / f64::from(h);
-    let to_px = |q: Vec2| Vec2::new((q.x - view.center.x) / px + f64::from(w) / 2.0, f64::from(h) / 2.0 - (q.y - view.center.y) / px);
-    let (qa, qb) = (to_px(a), to_px(b));
-    let clamp = |v: f64, m: u32| v.clamp(0.0, f64::from(m)) as u32;
-    let crop = (clamp(qa.x.min(qb.x), w), clamp(qa.y.min(qb.y), h), clamp(qa.x.max(qb.x).ceil(), w), clamp(qa.y.max(qb.y).ceil(), h));
-    render(s, p, Some(crop))
+    render(s, p, Some(Crop::Corners(a, b)))
 }
 
 fn save(s: &Session, path: &str) -> Result<()> {

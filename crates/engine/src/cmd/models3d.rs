@@ -2,11 +2,12 @@
 //! block (its plan view and 3D body), list the models, and give placed 2D library symbols their 3D
 //! twins at mounting height. Models are drawn in inches and placed at the drawing's units.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use cadaddy_doc::library::models3d::{self, Model};
+use cadaddy_doc::library::models3d::{self, Axis, Model, Size};
 use cadaddy_doc::{Block, EntityKind, Handle, Insert};
-use cadaddy_geom::{Vec2, Vec3};
+use cadaddy_geom::Vec3;
 use serde_json::{Value, json};
 
 use super::*;
@@ -17,14 +18,14 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("models3d.place", "3D Library...", run_place)
             .menu(&["Insert", "3D Library..."])
             .alias(&["lib3d"])
-            .params("{name (e.g. \"M3_DESK\"; see models3d.list), at: [x, y] or [x, y, z] (the floor under it), rotation? (degrees)} → {handle, block}: the model's plan view and 3D body, at the drawing's units")
+            .params("{name (e.g. \"M3_DESK\"; see models3d.list), at: [x, y] or [x, y, z] (the floor under it), rotation? (degrees), width?, depth?, height?, length? (in inches within the model's ranges; see models3d.list), size?: {width?, depth?, height?, length?} (the same sizes together)} → {handle, block, size}: the model's plan view and 3D body, at the drawing's units; a size other than the default is its own block (M3_DESK_72X30X30)")
             .interactive(|_| Ok(Box::new(PlaceM::default()))),
         CommandSpec::new("models3d.list", "List 3D Models", run_list)
-            .params("{query?, category?} → {models: [{name, label, category, mountHeight (inches), twinOf?, defined}]}")
+            .params("{query?, category?} → {models: [{name, label, category, mountHeight (inches), twinOf?, sizes: [{name, default, min, max, about?}] (inches; empty: one fixed size), defined}]}")
             .noundo(),
         CommandSpec::new("models3d.twins", "Add 3D Twins", run_twins)
             .menu(&["Insert", "Add 3D Twins to Symbols"])
-            .params("{handles? (placed library symbols; default every one in the current space)} → {added, twins: [handles]}: each symbol with a 3D model gets its body at the mounting height, once")
+            .params("{handles? (placed library symbols; default every one in the current space)} → {added, twins: [handles]}: each symbol with a 3D model gets its body at the mounting height, once (a twin of that body at the same x, y and z is kept: stacked floors each get theirs)")
             .interactive(|_| Ok(Box::new(super::machines::SelectRun::new("models3d.twins", "ADD 3D TWINS")))),
     ]
 }
@@ -87,11 +88,54 @@ fn insert(s: &mut Session, block: &str, at: Vec3, rotation: f64, scale: f64) -> 
     }))
 }
 
-fn place(s: &mut Session, m: &Model, at: Vec3, rotation_deg: f64) -> Result<Value> {
+fn place(s: &mut Session, m: &Model, size: Size, at: Vec3, rotation_deg: f64) -> Result<Value> {
     let k = units_per_inch(s)?;
-    let block = define(s, m.name, m.entities(), format!("{} (CADaddy 3D library)", m.label))?;
+    let name = m.block_name(size);
+    let description = if m.is_default(size) {
+        format!("{} (CADaddy 3D library)", m.label)
+    } else {
+        format!("{} at {} (CADaddy 3D library)", m.label, size_json(m, size))
+    };
+    let block = define(s, &name, m.entities_sized(size), description)?;
     let h = insert(s, &block, at, rotation_deg.to_radians(), k)?;
-    Ok(json!({ "handle": h.hex(), "block": block }))
+    Ok(json!({ "handle": h.hex(), "block": block, "size": size_json(m, size) }))
+}
+
+/// A size as `{width: 72, depth: 30, …}` in the model's parameter names.
+fn size_json(m: &Model, size: Size) -> Value {
+    let get = |a: Axis| match a {
+        Axis::Width => size.w,
+        Axis::Depth => size.d,
+        Axis::Height => size.h,
+    };
+    Value::Object(m.params.iter().map(|p| (p.name.to_string(), json!(get(p.axis)))).collect())
+}
+
+/// The size `p` asks for: `size: {width, …}` and/or the size names on their own.
+fn size_param(m: &Model, p: &Value) -> Result<Size> {
+    const CMD: &str = "models3d.place";
+    let mut given: Vec<(String, f64)> = Vec::new();
+    let mut take = |k: &str, v: &Value| -> Result<()> {
+        let x = v.as_f64().ok_or_else(|| bad(CMD, format!("`{k}` is a size in inches")))?;
+        given.push((k.to_string(), x));
+        Ok(())
+    };
+    match p.get("size") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(o)) => {
+            for (k, v) in o {
+                take(k, v)?;
+            }
+        }
+        Some(_) => return Err(bad(CMD, "`size` is {width?, depth?, height?, length?} in inches")),
+    }
+    for prm in m.params {
+        if let Some(v) = p.get(prm.name) {
+            take(prm.name, v)?;
+        }
+    }
+    let given: Vec<(&str, f64)> = given.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    m.size(&given).map_err(|e| bad(CMD, e))
 }
 
 fn run_place(s: &mut Session, p: &Value) -> Result<Value> {
@@ -99,7 +143,8 @@ fn run_place(s: &mut Session, p: &Value) -> Result<Value> {
     let at = p.get("at").and_then(Value::as_array).ok_or_else(|| bad("models3d.place", "`at` is [x, y] or [x, y, z]"))?;
     let c = |i: usize| at.get(i).and_then(Value::as_f64);
     let (Some(x), Some(y)) = (c(0), c(1)) else { return Err(bad("models3d.place", "`at` is [x, y] or [x, y, z]")) };
-    place(s, m, Vec3::new(x, y, c(2).unwrap_or(0.0)), f64_or(p, "rotation", 0.0))
+    let size = size_param(m, p)?;
+    place(s, m, size, Vec3::new(x, y, c(2).unwrap_or(0.0)), f64_or(p, "rotation", 0.0))
 }
 
 fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
@@ -112,11 +157,25 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|m| {
             json!({
                 "name": m.name, "label": m.label, "category": m.category, "mountHeight": m.mount_in,
-                "twinOf": m.twin_of, "defined": d.is_some_and(|d| d.block(m.name).is_some()),
+                "twinOf": m.twin_of, "sizes": sizes(m), "defined": d.is_some_and(|d| d.block(m.name).is_some()),
             })
         })
         .collect();
     Ok(json!({ "models": list }))
+}
+
+/// A model's sizes with their defaults and ranges, inches.
+fn sizes(m: &Model) -> Vec<Value> {
+    m.params
+        .iter()
+        .map(|p| {
+            let mut v = json!({ "name": p.name, "default": p.default, "min": p.min, "max": p.max });
+            if !p.about.is_empty() {
+                v["about"] = json!(p.about);
+            }
+            v
+        })
+        .collect()
 }
 
 /// A twin's block: the model's body only (the symbol already draws the plan).
@@ -144,22 +203,42 @@ fn run_twins(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // Once: a twin (the same body block) already at that x, y and z is kept. The twins already
+    // in the space are read once, by body and place.
+    let tol = 1e-6 * k.max(1.0);
+    let mut there: HashSet<(String, [i64; 3])> = HashSet::new();
+    {
+        let d = s.doc()?;
+        if let Some(st) = d.space(&s.space()) {
+            for e in st.iter() {
+                if let EntityKind::Insert(i) = &e.kind
+                    && i.block.to_ascii_uppercase().ends_with("_BODY")
+                {
+                    there.insert((i.block.to_ascii_uppercase(), cell(i.insert, tol)));
+                }
+            }
+        }
+    }
     let mut made = Vec::new();
     for (m, at, rot) in work {
         let block = twin_block(s, m)?;
-        // Once: a twin already at that place is kept.
-        let d = s.doc()?;
-        let there = d.space(&s.space()).is_some_and(|st| {
-            st.iter().any(|e| {
-                matches!(&e.kind, EntityKind::Insert(i) if i.block.eq_ignore_ascii_case(&block) && Vec2::new(i.insert.x - at.x, i.insert.y - at.y).len() < 1e-6 * k.max(1.0))
-            })
-        });
-        if there {
+        let key = block.to_ascii_uppercase();
+        let c = cell(at, tol);
+        let mut near = (-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| [c[0] + x, c[1] + y, c[2] + z])));
+        if near.any(|n| there.contains(&(key.clone(), n))) {
             continue;
         }
         made.push(insert(s, &block, at, rot, k)?.hex());
+        there.insert((key, c));
     }
     Ok(json!({ "added": made.len(), "twins": made }))
+}
+
+/// The grid cell of `p` at spacing `tol` (twins closer than `tol` share a cell or neighbour).
+fn cell(p: Vec3, tol: f64) -> [i64; 3] {
+    // Saturating: far-out coordinates share the edge cell, never wrap.
+    let q = |v: f64| (v / tol).round().clamp(-9.0e15, 9.0e15) as i64;
+    [q(p.x), q(p.y), q(p.z)]
 }
 
 /// Typed: the model's name, then where it goes.
@@ -192,7 +271,7 @@ impl Interactive for PlaceM {
             }
             (None, Input::Enter) => Ok(Step::Cancel),
             (Some(m), Input::Point(p)) => {
-                place(s, m, Vec3::new(p.x, p.y, 0.0), 0.0)?;
+                place(s, m, m.default_size(), Vec3::new(p.x, p.y, 0.0), 0.0)?;
                 Ok(Step::Done)
             }
             _ => Ok(Step::Continue),
