@@ -67,6 +67,32 @@ pub(crate) struct Rules {
     pub furniture: FurnitureRules,
     pub layout_objects: LayoutObjects,
     pub repeat: Repeat,
+    pub plan_ink: PlanInk,
+}
+
+/// Furniture drawn in the plan's own linework (a print set's: every line on the one layer the
+/// walls are built from), read by its size inside a room (Q6835).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct PlanInk {
+    pub on: bool,
+    pub source: String,
+    /// The words of a room's name where nothing is read as furniture by its size alone
+    /// (stairs, shafts, service rooms, baths: their treads, equipment and fixtures are drawn
+    /// in the furniture's sizes).
+    pub rooms_without: Vec<String>,
+    /// How far inside an outline a device's symbol or a text must stand for the outline to be
+    /// that device's drawing or a tag's box, not furniture (inches).
+    pub inside_in: f64,
+    /// A text this share of an outline's short side tall, or taller, makes the outline its box.
+    pub tag_text_share: f64,
+    /// The disciplines (a sheet number's first letter) whose registered sheets' linework is read
+    /// (an architectural enlarged plan's); another discipline's sheet prints the architectural
+    /// plan again under its own work, so its outlines are the level plan's again.
+    pub sheet_disciplines: Vec<String>,
+    /// The kinds of built element whose plan centre inside an outline makes the outline that
+    /// element's drawing (a tub, a range): read after them.
+    pub element_kinds: Vec<String>,
 }
 
 /// Which part a layout object (`bim.layout.object`) is built as: the words that make one
@@ -399,6 +425,81 @@ struct Shape {
     /// level's plan (an enlarged plan put onto it by the door and room numbers they share).
     level: String,
     sheet: Option<String>,
+    /// On a layer the spec builds as something else (a print set's one layer of linework): read
+    /// by its label, or by its size inside a room ([`PlanInk`]).
+    ink: bool,
+}
+
+/// Points of the plan an outline holding one deep inside is not furniture: the devices' symbols
+/// (a fixture or appliance drawn in a furniture's size) and the texts as tall as a tag's box
+/// wraps them, by cell: each point with its text's height (a symbol's: infinite).
+struct Marks {
+    cell: f64,
+    by_cell: BTreeMap<(i64, i64), Vec<(Vec2, f64)>>,
+}
+
+impl Marks {
+    fn of(d: &Drawing, sp: &BuildingSpec, cell: f64) -> Marks {
+        let mut m = Marks { cell: cell.max(1e-6), by_cell: BTreeMap::new() };
+        let mut n = 0usize;
+        let symbols = sp
+            .tags
+            .iter()
+            .filter(|t| super::propfill::read_device(t))
+            .filter_map(|t| t.fields.get("symbol"))
+            .filter_map(|f| Handle::parse_hex(f.value.trim()))
+            .filter_map(|h| d.model.get(h));
+        let texts = d.model.iter().take(MAX_SCAN).filter(|e| matches!(e.kind, EntityKind::Text(_) | EntityKind::MText(_)));
+        // The elements built before the furniture that stand on the floor in a furniture's size
+        // (a tub, a range): their drawings are no furniture.
+        let kinds = &rules().plan_ink.element_kinds;
+        let built = d
+            .model
+            .iter()
+            .take(MAX_SCAN)
+            .filter(|e| super::wallgen::made_as(e).is_some())
+            .filter(|e| super::elemprops::element_kind(e).is_some_and(|k| kinds.iter().any(|w| w.eq_ignore_ascii_case(&k))));
+        for e in symbols.take(MAX_LABELS).chain(built).chain(texts) {
+            if n >= MAX_LABELS {
+                break;
+            }
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            if b.is_empty() {
+                continue;
+            }
+            let c = b.center();
+            // A text's height: its box's short side (one line); a symbol stands for its device.
+            let h = if matches!(e.kind, EntityKind::Text(_) | EntityKind::MText(_)) { b.width().min(b.height()) } else { f64::INFINITY };
+            if c.x.is_finite() && c.y.is_finite() && !h.is_nan() {
+                m.by_cell.entry(m.key(c)).or_default().push((c, h));
+                n += 1;
+            }
+        }
+        m
+    }
+    fn key(&self, p: Vec2) -> (i64, i64) {
+        ((p.x / self.cell).floor() as i64, (p.y / self.cell).floor() as i64)
+    }
+    /// Whether a mark stands inside `outline` more than `inside` from its edge: a symbol, or a
+    /// text at least `share` of the outline's short side `short` tall (a tag's box; a room's name
+    /// printed across a bed is not).
+    fn deep_in(&self, outline: &[Vec2], inside: f64, short: f64, share: f64) -> bool {
+        let b = Bounds2::from_points(outline.iter().copied());
+        if b.is_empty() {
+            return false;
+        }
+        let (lo, hi) = (self.key(b.min), self.key(b.max));
+        if (hi.0 - lo.0).saturating_mul(hi.1 - lo.1) > 10_000 {
+            return false;
+        }
+        (lo.0..=hi.0).any(|x| {
+            (lo.1..=hi.1).any(|y| {
+                self.by_cell
+                    .get(&(x, y))
+                    .is_some_and(|ps| ps.iter().any(|(p, h)| *h >= share * short && point_in_polygon(outline, *p) && seg_dist(outline, *p) > inside))
+            })
+        })
+    }
 }
 
 /// Where a point of the sheets is on a level's plan: on a level's plan, as it is; on a sheet the
@@ -478,6 +579,9 @@ fn shapes(d: &Drawing, sp: &BuildingSpec, r: &Rules) -> (Vec<Shape>, Vec<(Shape,
     let mut outlines = Vec::new();
     let mut blocks = Vec::new();
     let mut off_levels = 0usize;
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let inch = upf / 12.0;
+    let mut marks: Option<Marks> = None;
     for e in d.model.iter().take(MAX_SCAN) {
         if outlines.len() + blocks.len() >= MAX_SOURCES * 4 {
             break;
@@ -485,14 +589,28 @@ fn shapes(d: &Drawing, sp: &BuildingSpec, r: &Rules) -> (Vec<Shape>, Vec<(Shape,
         if super::wallgen::made_as(e).is_some() || layer_is(&r.skip_layers, &e.common.layer) {
             continue;
         }
-        // A layer the spec builds as something else (walls, doors, devices…) is not furniture.
-        if sp.role(&e.common.layer).is_some_and(|x| !matches!(x.role, Role::Ignore)) {
+        // A layer the spec builds as something else (walls, doors, devices…): its blocks are not
+        // furniture; its closed outlines may be (a print set draws everything on the one layer
+        // its walls are built from), read by label or by size in a room, never a device's own
+        // symbol or one holding a device's symbol or a text deep inside.
+        let ink = sp.role(&e.common.layer).is_some_and(|x| !matches!(x.role, Role::Ignore));
+        if ink && (!r.plan_ink.on || !matches!(&e.kind, EntityKind::LwPolyline(p) if p.closed)) {
             continue;
         }
         match &e.kind {
             EntityKind::LwPolyline(p) if p.closed && p.vertices.len() >= 3 && p.vertices.len() <= MAX_VERTICES => {
                 let pts: Vec<Vec2> = p.vertices.iter().map(|v| v.p).collect();
                 if let Some((at, angle, long, short)) = min_rect(&pts) {
+                    if ink {
+                        let (l, w) = (long / inch, short / inch);
+                        if l > r.max_side_in || w < r.min_side_in {
+                            continue;
+                        }
+                        let m = marks.get_or_insert_with(|| Marks::of(d, sp, 48.0 * inch));
+                        if m.deep_in(&pts, r.plan_ink.inside_in.max(0.0) * inch, short, r.plan_ink.tag_text_share.clamp(0.0, 1.0)) {
+                            continue;
+                        }
+                    }
                     let sh = Shape {
                         handle: e.handle,
                         at,
@@ -503,6 +621,7 @@ fn shapes(d: &Drawing, sp: &BuildingSpec, r: &Rules) -> (Vec<Shape>, Vec<(Shape,
                         layer: e.common.layer.to_string(),
                         level: String::new(),
                         sheet: None,
+                        ink,
                     };
                     match placed(sp, sh) {
                         Some(sh) => outlines.push(sh),
@@ -534,8 +653,18 @@ fn shapes(d: &Drawing, sp: &BuildingSpec, r: &Rules) -> (Vec<Shape>, Vec<(Shape,
                 }
                 let (long, short, angle) = if w >= h { (w, h, i.rotation) } else { (h, w, i.rotation + std::f64::consts::FRAC_PI_2) };
                 let outline = rect(at, angle, long, short);
-                let sh =
-                    Shape { handle: e.handle, at, angle, long, short, outline, layer: e.common.layer.to_string(), level: String::new(), sheet: None };
+                let sh = Shape {
+                    handle: e.handle,
+                    at,
+                    angle,
+                    long,
+                    short,
+                    outline,
+                    layer: e.common.layer.to_string(),
+                    level: String::new(),
+                    sheet: None,
+                    ink: false,
+                };
                 match placed(sp, sh) {
                     Some(sh) => blocks.push((sh, i.block.clone())),
                     None => off_levels += 1,
@@ -632,7 +761,7 @@ fn generic_kind(r: &Rules) -> Option<&FurnitureKind> {
     r.furniture.kinds.iter().find(|k| k.kind == "furniture")
 }
 
-fn furniture_pieces(d: &Drawing, sp: &BuildingSpec, upf: f64, casework: &[Piece], notes: &mut Vec<String>) -> Vec<Piece> {
+fn furniture_pieces(d: &Drawing, sp: &BuildingSpec, upf: f64, casework: &[Piece], rooms: &[RoomRef], notes: &mut Vec<String>) -> Vec<Piece> {
     let r = rules();
     let inch = upf / 12.0;
     let (outlines, blocks, off_levels) = shapes(d, sp, r);
@@ -674,12 +803,35 @@ fn furniture_pieces(d: &Drawing, sp: &BuildingSpec, upf: f64, casework: &[Piece]
             labelled.entry(i).or_insert(*k);
         }
     }
+    // A room where furniture is read by size from the plan's own linework: one whose name holds
+    // none of the rules' words for stairs, shafts, service rooms and baths.
+    let ink_room = |s: &Shape| {
+        room_of(rooms, &s.level, s.at).and_then(|i| rooms.get(i)).is_some_and(|rm| {
+            let words = spaced(&rm.label);
+            !r.plan_ink.rooms_without.iter().any(|w| !w.trim().is_empty() && words.contains(&spaced(w)))
+        })
+    };
+    let mut ink_read = 0usize;
+    // The level's own plan, or a registered sheet of a discipline whose linework is read.
+    let ink_sheet = |s: &Shape| {
+        s.sheet.as_deref().is_none_or(|n| {
+            n.trim().chars().next().is_some_and(|c| r.plan_ink.sheet_disciplines.iter().any(|d| d.trim().starts_with(c.to_ascii_uppercase())))
+        })
+    };
     for (i, s) in outlines.iter().enumerate() {
         if !side_ok(s) {
             continue;
         }
         if let Some(k) = labelled.get(&i) {
             found.push((s, *k, "label"));
+        } else if s.ink && ink_sheet(s) {
+            let (l, w) = (s.long / inch, s.short / inch);
+            if ink_room(s)
+                && let Some(k) = kind_by_size(r, l, w)
+            {
+                found.push((s, k, "size in the plan's linework"));
+                ink_read += 1;
+            }
         } else if layer_is(&r.furniture_layers, &s.layer) {
             let (l, w) = (s.long / inch, s.short / inch);
             if let Some(k) = kind_by_size(r, l, w) {
@@ -737,6 +889,12 @@ fn furniture_pieces(d: &Drawing, sp: &BuildingSpec, upf: f64, casework: &[Piece]
             found: if s.sheet.is_some() { format!("{how} on {sheet}") } else { how.to_string() },
             room: None,
         });
+    }
+    if ink_read > 0 {
+        notes.push(format!(
+            "{ink_read} outline(s) of the plans' own linework read as furniture by their size, each in its room ({}); a label beside one names it instead",
+            r.plan_ink.source
+        ));
     }
     if off_levels > 0 {
         notes.push(format!(
@@ -979,7 +1137,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec, rooms: &[RoomRef]) -> (V
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let mut notes: Vec<String> = Vec::new();
     let mut cw = casework_pieces(d, sp, upf, &mut notes);
-    let mut fu = furniture_pieces(d, sp, upf, &cw, &mut notes);
+    let mut fu = furniture_pieces(d, sp, upf, &cw, rooms, &mut notes);
     for p in cw.iter_mut().chain(fu.iter_mut()) {
         p.room = room_of(rooms, &p.level, p.at);
     }

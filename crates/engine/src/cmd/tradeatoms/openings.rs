@@ -339,6 +339,7 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
     // Each set's openings left to hand out.
     let mut left: Vec<f64> = sets.iter().map(|(f, _)| f.number.unwrap_or(0.0)).collect();
     let mut updates: Vec<(Handle, Vec<(&'static str, String, Source)>)> = Vec::new();
+    let mut hw = HwTally::default();
     let els: Vec<(Handle, String, String)> = d
         .model
         .iter()
@@ -389,7 +390,12 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
         };
         // A built door's opening (its jambs on the wall's line) is where its frame and leaf are:
         // its mesh's box also holds the leaf standing open across the wall.
-        let (c, width, along) = match jambs {
+        // Its opening and swing are recorded on its level's plan: a stacked level's door has moved
+        // by the stacking move it records (Q6835: laid again after the build, an upper storey's
+        // hardware stood on the unstacked plan, far off its door).
+        let moved = super::super::bspec::stacked_by(e);
+        let moved = if moved.is_finite() { moved } else { Vec2::ZERO };
+        let (c, width, along) = match jambs.map(|ps| ps.map(|p| p + moved)) {
             Some([a, b]) => (Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), a.dist(b), (b - a) * (1.0 / a.dist(b))),
             None => (c, width, along),
         };
@@ -415,30 +421,53 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                     && !r.words("framing.steel_words").iter().any(|w| u.contains(w.as_str()))
             })
         });
-        // Its hardware set: the door list's for its number; else one of the schedule's of its
-        // size with openings left, else the first with openings left.
-        let number = props::read(&e.common.xdata).get("number").map(Prop::text).unwrap_or_default();
-        let listed = (!number.trim().is_empty())
-            .then(|| r.facts_of("openings.door_set").find(|f| f.scope.eq_ignore_ascii_case(number.trim())))
-            .flatten()
-            .and_then(|f| f.value.rsplit("set ").next().map(str::to_string))
-            .and_then(|set| {
-                // The set's group of the door's size, else its first.
-                let of_set = |f: &Fact| f.scope.split('|').next().is_some_and(|id| id.eq_ignore_ascii_case(&set));
-                let fits = |sz: &Option<(f64, f64)>| sz.is_some_and(|(w, hh)| (w - wf).abs() < 0.35 && (hh - hf).abs() < 0.6);
+        // Its hardware set: the door list's for its number (or its mark or type, as a
+        // specification's set lists a typical door); else the set its door schedule row names;
+        // else one of a hardware schedule's of its size with openings left, else the first with
+        // openings left; else none (a trade-practice set, below).
+        let store = props::read(&e.common.xdata);
+        let own = |key: &str| {
+            store.get(key).filter(|p| p.source.kind != SourceKind::Computed).map(Prop::text).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+        };
+        let number = store.get("number").map(Prop::text).unwrap_or_default();
+        let marks: Vec<String> =
+            [Some(number.trim().to_string()), super::super::bimlook::made_tag(e, "mark").map(|m| m.trim().to_string()), own("type")]
+                .into_iter()
+                .flatten()
+                .filter(|m| !m.is_empty())
+                .collect();
+        let fits = |sz: &Option<(f64, f64)>| sz.is_some_and(|(w, hh)| (w - wf).abs() < 0.35 && (hh - hf).abs() < 0.6);
+        // A set by its id: its group of the door's size, else its first; an id the door schedule
+        // writes short (`2`) is the set its specification numbers `2.1`.
+        let set_by_id = |set: &str| {
+            let exact = |f: &Fact| f.scope.split('|').next().is_some_and(|id| id.eq_ignore_ascii_case(set));
+            let under =
+                |f: &Fact| f.scope.split('|').next().is_some_and(|id| id.to_ascii_uppercase().starts_with(&format!("{}.", set.to_ascii_uppercase())));
+            let find_by = |of_set: &dyn Fn(&Fact) -> bool| {
                 sets.iter()
                     .enumerate()
                     .find(|(_, (f, sz))| of_set(f) && fits(sz))
                     .or_else(|| sets.iter().enumerate().find(|(_, (f, _))| of_set(f)))
                     .map(|(i, x)| (i, x.0))
-            });
+            };
+            find_by(&exact).or_else(|| find_by(&under))
+        };
+        let listed = marks
+            .iter()
+            .find_map(|m| r.facts_of("openings.door_set").find(|f| f.scope.eq_ignore_ascii_case(m)))
+            .and_then(|f| f.value.rsplit("set ").next().map(str::to_string))
+            .and_then(|set| set_by_id(&set));
+        let scheduled = if listed.is_none() { own("hardware_set").and_then(|set| set_by_id(&set)) } else { None };
         let by_list = listed.is_some();
-        let pick = listed.or_else(|| {
+        let by_schedule = scheduled.is_some();
+        // A set that lists its doors (a specification's) is theirs alone.
+        let free = |f: &Fact| !f.scope.ends_with('|');
+        let pick = listed.or(scheduled).or_else(|| {
             sets.iter()
                 .enumerate()
-                .filter(|(i, _)| left.get(*i).is_some_and(|n| *n >= 1.0))
-                .find(|(_, (_, sz))| sz.is_some_and(|(w, hh)| (w - wf).abs() < 0.35 && (hh - hf).abs() < 0.6))
-                .or_else(|| sets.iter().enumerate().find(|(i, _)| left.get(*i).is_some_and(|n| *n >= 1.0)))
+                .filter(|(i, (f, _))| free(f) && left.get(*i).is_some_and(|n| *n >= 1.0))
+                .find(|(_, (_, sz))| fits(sz))
+                .or_else(|| sets.iter().enumerate().find(|(i, (f, _))| free(f) && left.get(*i).is_some_and(|n| *n >= 1.0)))
                 .map(|(i, x)| (i, x.0))
         });
         if let Some((i, _)) = pick
@@ -466,14 +495,18 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
         fp.blocks.push(Block::new(c + half - along * fw, c + half, t + 1.5 * k, bottom, bottom + height));
         fp.blocks.push(Block::new(c - half, c + half, t + 1.5 * k, bottom + height - fw, bottom + height));
         let fi = batch.push(fp);
+        // A door the documents give no set: the set trade practice hangs on any door, inferred,
+        // and asked about (Q6835).
+        let practice = pick.is_none();
+        let practice_basis = r.source_text("openings.practice_set");
         let (item, h_src, set_id) = match pick {
             Some((_, f)) => {
                 let id = f.scope.split('|').next().unwrap_or_default().to_string();
                 (format!("{} {id}", r.text("openings.hardware_item")), f.source_of(), id)
             }
             None => (
-                format!("{} (no hardware schedule read)", r.text("openings.hardware_item")),
-                Source::from_doc(SourceKind::Default, "no door hardware schedule in the documents read"),
+                format!("{} ({})", r.text("openings.hardware_item"), r.text("openings.practice_set_name")),
+                Source::from_doc(SourceKind::Rule, &practice_basis),
                 String::new(),
             ),
         };
@@ -485,20 +518,48 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
             hp = hp.computed("set", set_id.clone()).computed(
                 "assigned",
                 if by_list {
-                    "the hardware schedule's door list, by the door's number"
+                    "the hardware schedule's door list, by the door's number or mark"
+                } else if by_schedule {
+                    "the set the door schedule's row names for this door"
                 } else {
                     "by the door's size among the schedule's sets (the door has no number in the door list)"
                 },
             );
+        } else {
+            hp = hp.computed("assigned", r.text("openings.practice_set_question"));
+            hp.inferred = Some(practice_basis.clone());
         }
         let lever = c + half * 0.8;
         hp.blocks.push(Block::new(lever - along * (1.0 * k), lever + along * (1.0 * k), t + 3.0 * k, bottom + 36.0 * k, bottom + 40.0 * k));
         let hi = batch.push(hp);
         batch.link(fi, hi);
-        // The set's items, each its own piece on the door, as many as the schedule lists for
-        // one door, where trade practice puts it, sided by the door's swing.
-        if !set_id.is_empty() {
-            let swing = super::super::wallgen::door_swing(e);
+        hw.doors += 1;
+        if by_list {
+            hw.by_list += 1;
+        } else if by_schedule {
+            hw.by_schedule += 1;
+        } else if practice {
+            hw.practice += 1;
+            if hw.practice_doors.len() < 40 && !number.trim().is_empty() {
+                hw.practice_doors.push(number.trim().to_string());
+            }
+        } else {
+            hw.by_size += 1;
+        }
+        // The set's items (the trade-practice set's for a door with none), each its own piece on
+        // the door, as many as the schedule lists for one door, where trade practice puts it,
+        // sided by the door's swing.
+        let items: Vec<(super::docs::HwItem, Source)> = if practice {
+            practice_items(r, hf * 12.0).into_iter().map(|it| (it, Source::from_doc(SourceKind::Rule, &practice_basis))).collect()
+        } else {
+            r.facts_of("openings.hardware_item")
+                .filter(|f| f.scope.split('|').next().is_some_and(|x| x.eq_ignore_ascii_case(&set_id)))
+                .take(200)
+                .filter_map(|f| super::docs::HwItem::of(f).map(|it| (it, f.source_of())))
+                .collect()
+        };
+        if !items.is_empty() {
+            let swing = super::super::wallgen::door_swing(e).map(|ps| ps.map(|p| p + moved));
             let hs = swing.map_or(-1.0, |[a, _, _]| if (a - c).dot(along) < 0.0 { -1.0 } else { 1.0 });
             let perp = Vec2::new(-along.y, along.x);
             let ns = swing.map_or(1.0, |[a, b, _]| if (b - a).dot(perp) < 0.0 { -1.0 } else { 1.0 });
@@ -516,9 +577,8 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
             let pairs = r.words("openings.hardware_pair_units");
             let most = r.num("openings.hardware_most_per_door", 24.0).clamp(1.0, 200.0) as usize;
             let place_src = r.source_text("openings.hardware_kinds");
-            let items = r.facts_of("openings.hardware_item").filter(|f| f.scope.split('|').next().is_some_and(|x| x.eq_ignore_ascii_case(&set_id)));
-            for f in items.take(200) {
-                let Some(it) = super::docs::HwItem::of(f) else { continue };
+            let set_name = if practice { r.text("openings.practice_set_name") } else { set_id.clone() };
+            for (it, src) in items {
                 let hk = hardware_kind(r, &it.ty, &format!("{} {}", it.ty, it.model)).unwrap_or(HwKind {
                     kind: "hardware_item",
                     place: "latch".into(),
@@ -536,14 +596,15 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                 let item = if it.model.is_empty() { it.ty.clone() } else { format!("{} {}", it.ty, it.model).trim().to_string() };
                 let basis = if hk.place == "hinges" { r.source_text("openings.hinge_source") } else { place_src.clone() };
                 for blocks in hardware_blocks(&lf, &hk, r, pieces) {
-                    let mut p = Piece::new("openings", hk.kind, item.clone(), &level, f.source_of())
-                        .computed("set", set_id.clone())
+                    let mut p = Piece::new("openings", hk.kind, item.clone(), &level, src.clone())
+                        .computed("set", set_name.clone())
                         .computed("qty_per_door", num_text(it.qty))
                         .computed("position", basis.clone())
-                        .computed("hand", hand.clone());
+                        .computed("hand", hand.clone())
+                        .computed("family", DOOR_HARDWARE_FAMILY);
                     for (key, v) in [("model", &it.model), ("finish", &it.finish), ("manufacturer", &it.mfr), ("unit", &it.uom)] {
                         if !v.is_empty() {
-                            p = p.with(key, v.clone(), f.source_of());
+                            p = p.with(key, v.clone(), src.clone());
                         }
                     }
                     p.ty = it.ty.clone();
@@ -551,6 +612,12 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                     p.room = room.clone();
                     p.qty = each;
                     p.blocks = blocks;
+                    if practice {
+                        p.inferred = Some(practice_basis.clone());
+                        hw.practice_items += 1;
+                    } else {
+                        hw.items += 1;
+                    }
                     let pi = batch.push(p);
                     batch.link(hi, pi);
                     if let Some(p) = batch.pieces.get_mut(pi) {
@@ -590,6 +657,60 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
     if unused >= 1.0 {
         batch.notes.push(format!("{unused} openings of the hardware schedule's sets have no door in the model"));
     }
+    if hw.practice > 0 {
+        let some = if hw.practice_doors.is_empty() { String::new() } else { format!(" (doors {})", hw.practice_doors.join(", ")) };
+        batch.notes.push(format!(
+            "RFI: {} door(s){some} have no hardware set the documents read give them; each took the trade-practice set ({}), inferred: confirm their sets",
+            hw.practice,
+            r.source_text("openings.practice_set")
+        ));
+    }
+    if hw.doors > 0 {
+        batch.checks.insert("doorHardware".into(), hw.json(sets.len()));
+    }
+}
+
+/// The family a door hardware item is placed by hand under (`element.add`, elementadd.json):
+/// each laid item says it, so the element finder takes them as one kind (Q6835).
+pub(crate) const DOOR_HARDWARE_FAMILY: &str = "door_hardware";
+
+/// How the doors got their hardware, for the build's report.
+#[derive(Default)]
+struct HwTally {
+    doors: usize,
+    by_list: usize,
+    by_schedule: usize,
+    by_size: usize,
+    practice: usize,
+    practice_doors: Vec<String>,
+    items: usize,
+    practice_items: usize,
+}
+
+impl HwTally {
+    fn json(&self, sets: usize) -> Value {
+        json!({
+            "doors": self.doors, "sets_read": sets,
+            "set_by_door_list": self.by_list, "set_by_door_schedule": self.by_schedule, "set_by_size": self.by_size,
+            "trade_practice_set": self.practice, "items_from_sets": self.items, "items_trade_practice": self.practice_items,
+        })
+    }
+}
+
+/// The trade-practice set a door with no set takes (rules data `openings.practice_set`): each
+/// item with its quantity, hinges by the leaf's height (`height_in`).
+fn practice_items(r: &Rules, height_in: f64) -> Vec<super::docs::HwItem> {
+    let mut out = Vec::new();
+    for v in r.list("openings.practice_set").iter().take(40) {
+        let Some(ty) = v.get("item").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) else { continue };
+        let n = |key: &str| v.get(key).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0 && *x <= 100.0);
+        let qty = match n("per_height_in") {
+            Some(per) if height_in.is_finite() && height_in > 0.0 => (height_in / per).ceil().clamp(n("min").unwrap_or(1.0), 20.0),
+            _ => n("qty").unwrap_or(1.0),
+        };
+        out.push(super::docs::HwItem { qty, uom: "EA".into(), ty: ty.chars().take(60).collect(), ..Default::default() });
+    }
+    out
 }
 
 /// A piece of a run as a segment: its two ends (a stick's stored ends where they lie in its
