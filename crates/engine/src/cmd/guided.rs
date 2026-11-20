@@ -2774,6 +2774,21 @@ fn no_plan_views(job: &GuidedJob) -> Option<String> {
     ))
 }
 
+/// Why plan region `r` is no storey's floor plan to ask a scale for
+/// ([`super::planscale::not_a_storey_plan`], Q6582), read off its entry in `sheets` (its type
+/// and title) and its lettering (its entry's, else the classify index's); None when it may be one.
+fn no_storey_plan_why(job: &GuidedJob, sheets: &[&Value], r: &SheetRegion) -> Option<String> {
+    let base = |n: &str| n.split('/').next().unwrap_or(n).trim().to_string();
+    let same = |x: &Value| x.get("number").and_then(Value::as_str).is_some_and(|x| base(x).eq_ignore_ascii_case(&base(&r.number)));
+    let entry = sheets.iter().find(|sh| same(sh)).map(|sh| (*sh).clone());
+    let kind = entry.as_ref().map(|sh| sheet_kind(sh).to_string()).unwrap_or_default();
+    let title = entry.as_ref().and_then(|sh| sh.get("title").and_then(Value::as_str)).unwrap_or_default().to_string();
+    let indexed = job.index.as_ref().and_then(|i| i.get("sheets")).and_then(Value::as_array).and_then(|a| a.iter().find(|x| same(x)).cloned());
+    let lettering: Option<cadaddy_mepfix::printset::Lettering> =
+        [entry, indexed].into_iter().flatten().find_map(|sh| serde_json::from_value(sh.get("lettering")?.clone()).ok());
+    super::planscale::not_a_storey_plan(&r.discipline, &kind, &title, lettering.as_ref())
+}
+
 /// The always-asked questions of a plan's scale (Q6360): each built plan left at paper size
 /// (`paper`: its sheet names) asks for its scale, or that it is no plan; then each level whose
 /// architectural floor plan covers less than the rules data's minimum (a scale misread, a sheet
@@ -2795,22 +2810,14 @@ fn scale_questions(job: &mut GuidedJob, stage: StageName, regions: &mut [SheetRe
             .map(|sh| (*sh).clone())
     };
     let title = |n: &str| entry(n).and_then(|sh| sh.get("title").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
-    // How a sheet's lettering read: on its entry, else on the classify index's.
-    let lettering = |job: &GuidedJob, n: &str| -> Option<cadaddy_mepfix::printset::Lettering> {
-        let indexed = job.index.as_ref().and_then(|i| i.get("sheets")).and_then(Value::as_array).and_then(|a| {
-            a.iter().find(|x| x.get("number").and_then(Value::as_str).is_some_and(|x| base(x).eq_ignore_ascii_case(&base(n)))).cloned()
-        });
-        [entry(n), indexed].into_iter().flatten().find_map(|sh| serde_json::from_value(sh.get("lettering")?.clone()).ok())
-    };
     let at_paper = |n: &str| paper.iter().any(|p| base(p).eq_ignore_ascii_case(&base(n)));
     let mut left_out: BTreeMap<String, String> = BTreeMap::new();
     for r in regions.iter_mut() {
         if !at_paper(&r.number) || !matches!(r.kind.as_str(), "plan" | "enlarged_plan") || !r.not_built.is_empty() || r.all_levels().is_empty() {
             continue;
         }
-        let kind = entry(&r.number).map(|sh| sheet_kind(&sh).to_string()).unwrap_or_default();
         let t = title(&r.number);
-        if let Some(why) = ps::not_a_storey_plan(&r.discipline, &kind, &t, lettering(job, &r.number).as_ref()) {
+        if let Some(why) = no_storey_plan_why(job, sheets, r) {
             r.not_built = format!("{}: {why}", ps::NOT_STOREY_PLAN);
             left_out.entry(r.number.to_ascii_uppercase()).or_insert_with(|| {
                 let t: String = t.trim().chars().take(80).collect();
@@ -3255,12 +3262,25 @@ fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
         plans_off_set_scale(&job.sheet_scales).into_iter().filter(|o| matches!(o.how, "note" | "lettering")).map(|o| o.sheet).collect();
     let mut why_not = Vec::new();
     let mut fits = super::grids::FitStats::default();
+    // Each plan sheet's views as classify read them off its page (Q6674: a trade plan at paper
+    // size is weighed view by view); a sheet that is no storey's floor plan (a cover, general,
+    // civil or structural sheet: Q6582) is not, and stays left out.
+    let page_views: BTreeMap<String, Vec<super::planscale::PageView>> = regions
+        .iter()
+        .filter(|r| r.view.is_none() && matches!(r.kind.as_str(), "plan" | "rcp") && no_storey_plan_why(job, &all, r).is_none())
+        .map(|r| {
+            let n = r.number.split('/').next().unwrap_or(&r.number).trim().to_ascii_uppercase();
+            let v = super::planscale::page_views(super::sheetcheck::sheet_page(job, &n));
+            (n, v)
+        })
+        .collect();
     let rescaled = super::planscale::scale_from_same_floor(
         s.doc_mut()?,
         &mut regions,
         &mut job.sheet_scales,
         &job.sheet_spans,
         &doubted,
+        &page_views,
         &mut why_not,
         &mut fits,
     );
@@ -3289,13 +3309,14 @@ fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
     }
     for r in &rescaled {
         progress_line(&format!(
-            "  sheet {}: scale {} ({:.2}x, was {}) from {}, the plan of its floor that prints its scale: their outlines agree at one ratio, {:.0}% of their lines on each other",
+            "  sheet {}: scale {} ({:.2}x, was {}) from {}, the plan of its floor that prints its scale: their outlines agree at one ratio, {:.0}% of their lines on each other{}",
             r.sheet,
             r.note.as_deref().unwrap_or("measured"),
             r.scale,
             if r.was == "none" { "paper size".to_string() } else { format!("{:.2}x from its {}", r.from_scale, r.was) },
             r.onto,
-            r.score * 100.0
+            r.score * 100.0,
+            r.view.as_deref().filter(|v| !v.is_empty()).map_or_else(String::new, |v| format!(" (weighed view by view: its view \"{v}\")"))
         ));
     }
     if !rescaled.is_empty() {
@@ -3319,7 +3340,7 @@ fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Result<()> {
         );
         let said: Vec<Value> = rescaled
             .iter()
-            .map(|r| json!({"sheet": r.sheet, "from": r.onto, "scale": r.scale, "note": r.note, "was": r.was, "was_scale": r.from_scale, "score": r.score}))
+            .map(|r| json!({"sheet": r.sheet, "from": r.onto, "scale": r.scale, "note": r.note, "was": r.was, "was_scale": r.from_scale, "score": r.score, "view": r.view}))
             .collect();
         job.audit("plan_scale_same_floor", "pipeline", None, Some(stage), Some(json!(said)));
     }
@@ -5070,6 +5091,7 @@ fn device_census(
                         label_at: None,
                         spot: String::new(),
                         template: String::new(),
+                        registration: String::new(),
                         circuit_basis: String::new(),
                         circuit_review: String::new(),
                         hoistway: String::new(),
@@ -10533,9 +10555,14 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                     differs,
                     duplicates,
                     derived_panels: derived,
+                    fits: view_fits,
                 } = stamp_typical_rooms(s.doc()?, job, &out, &unplaced);
                 plan_diffs = differs;
                 progress_line(&format!("  typical rooms stamped in {:.1} s", stamp_clock.elapsed().as_secs_f64()));
+                for line in view_fit_lines(&view_fits) {
+                    progress_line(&line);
+                }
+                ask_view_fits(job, &view_fits);
                 // One room's two copies of a tag at one spot are one device (its plan read it twice).
                 let twice = one_per_spot(&mut stamped, upf_dev / 4.0, upf_dev * SAME_FIXTURE_FT);
                 if twice > 0 {
@@ -11624,8 +11651,10 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     }
     // The trades' documents (Q6162): the submittals' and specification sections' facts every
     // trade's pieces are laid out from (concrete mix, PT design, joists, trusses, hardware sets,
-    // accessories…). Read once: a resumed job keeps what it read.
-    if !job.submittals.is_empty()
+    // accessories…). Read once: a resumed job keeps what it read. A job given no submittals
+    // still reads its specifications (Q6835: a project manual's door hardware sets).
+    let trade_specs = job_specs(job);
+    if (!job.submittals.is_empty() || !trade_specs.is_empty())
         && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
     {
         let t_docs = web_time::Instant::now();
@@ -11636,7 +11665,7 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             }
             None => {
                 let mut paths = job.submittals.clone();
-                paths.extend(job_specs(job));
+                paths.extend(trade_specs);
                 super::tradeatoms::read_documents(s, &mut sp, &paths)
             }
         };
@@ -11756,6 +11785,10 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     gear_space_finding(job, &result["gearSpace"], "");
     window_tag_findings(job, &result["window_tags"]);
     bim_step(s, job, "model built", t);
+    // Door hardware, furniture and casework: read and built, or why none (Q6835).
+    let furnishings = furnishings_summary(&result);
+    progress_line(&furnishings_line(&furnishings));
+    result["furnishings"] = furnishings;
     result["left_out"] = json!(left_out);
     // Each sheet's registration onto its level's plan: how, the transform and its error or
     // score, or why none holds (its elements are left out above, never built off the building).
@@ -12165,6 +12198,18 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
                 Ok(r) => progress_line(&format!("  toilet accessories laid again over the finished rooms: {}", r["checks"]["accessories"])),
                 Err(e) => progress_line(&format!("  toilet accessories not laid again over the finished rooms: {e}")),
             }
+            // The doors' hardware again, now each door has its number and its door schedule row
+            // (Q6835: the build laid it before the fill gave them, so no door list or row could
+            // name a door's set): the report's counts are these.
+            match s.execute("bim.atoms.build", &json!({"trades": ["openings"]})) {
+                Ok(r) => {
+                    result["tradeChecks"]["doorHardware"] = r["checks"]["doorHardware"].clone();
+                    let furnishings = furnishings_summary(&result);
+                    progress_line(&format!("  laid again with the doors' numbers and schedule rows:{}", furnishings_line(&furnishings)));
+                    result["furnishings"] = furnishings;
+                }
+                Err(e) => progress_line(&format!("  door hardware not laid again with the doors' numbers: {e}")),
+            }
         }
         Err(e) => job.add_finding(
             StageName::BimBuild,
@@ -12175,6 +12220,22 @@ fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
             None,
             false,
         ),
+    }
+    // Doors no document read gives a hardware set (after the fill: their final count).
+    let practice = result["furnishings"]["door_hardware"]["trade_practice_set"].as_u64().unwrap_or(0);
+    if practice > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("RFI: {practice} door(s) have no hardware set in the documents read"),
+            "No hardware schedule, specification hardware set or door schedule row read gives these doors a set; each took the trade-practice set (hinges by its height, a lever lockset, a stop), marked inferred",
+            3,
+            vec![
+                "Give the job the door hardware submittal or the specification's Door Hardware section (job.start submittals / specs)".into(),
+                "Check the doors' hardware_set property (bim.props.find {kind: door, where: {hardware_set: ...}})".into(),
+            ],
+            None,
+            false,
+        );
     }
     // The plans kept out of the building (MUST 3), for the job report.
     let skipped = not_built_sheets(job);
@@ -14566,6 +14627,13 @@ struct RoomFit {
     from: cadaddy_geom::Vec2,
     to: cadaddy_geom::Vec2,
     rigid: bool,
+    /// How well the laying lies on the floor's lines once refined ([`refine_fit`]); `None`: not
+    /// refined (laid by proportion, or no straight pieces near).
+    fine: Option<FitQuality>,
+    /// The other turns the linework fits as well (within [`NEAR_TIE_PCT`]), a bit each (`1 << k`):
+    /// the room reads the same those ways (a symmetric room), so the linework alone doesn't
+    /// settle which.
+    ties: u8,
 }
 
 /// `v` turned `k % 4` quarters counter-clockwise, mirrored across first for `k >= 4`.
@@ -14602,17 +14670,258 @@ fn place_in_room(p: [f64; 2], view: [f64; 4], room: [f64; 4], fit: RoomFit) -> O
     }
 }
 
-/// A floor plan's linework samples by 20' cells, for laying the typical-room views on the rooms.
+/// A typical or one-room view's laying into one room, as the job reports it and asks about it:
+/// the view (its sheet and title), the room's level and name, the fit and what it says.
+#[derive(Clone, Debug)]
+struct ViewFit {
+    view: String,
+    level: String,
+    room: String,
+    fit: RoomFit,
+    note: String,
+}
+
+impl ViewFit {
+    /// Whether the job asks about it: a symmetric room the linework and the door swings leave
+    /// open, or a fit lying more than [`MAX_FIT_RESIDUAL_IN`] off the room's lines.
+    fn asked(&self) -> bool {
+        self.fit.ties != 0 || self.fit.fine.is_some_and(|q| q.residual_in > MAX_FIT_RESIDUAL_IN)
+    }
+}
+
+/// A view laid this far (inches, its [`FitQuality::residual_in`]) off its room's lines or more is
+/// asked about: a unit drawn otherwise than its plan, or a plan of another unit.
+const MAX_FIT_RESIDUAL_IN: f64 = 1.0;
+
+/// How far (inches) a view's door swing may land from the floor plan's for the swings to settle a
+/// symmetric room's turn ([`settle_tie`]).
+const SWING_MATCH_IN: f64 = 6.0;
+
+/// A turn of [`turn_vec`]'s eight in words.
+fn turn_words(k: u8) -> String {
+    let quarter = match k % 4 {
+        1 => "turned a quarter left",
+        2 => "turned half round",
+        3 => "turned a quarter right",
+        _ => "as drawn",
+    };
+    if k >= 4 { format!("mirrored, {quarter}") } else { quarter.to_string() }
+}
+
+/// The turns of a fit's `ties` (bits of [`RoomFit::ties`]).
+fn tied_turns(ties: u8) -> impl Iterator<Item = u8> {
+    (0..8u8).filter(move |k| ties & (1 << k) != 0)
+}
+
+/// A fit [`rigid_room_fit`] left tied with other turns (`fit.ties`; `others`: their fits) settled
+/// by the door swings: the one laying that puts the most of the view's swings (their hinges,
+/// `view_hinges`) within `reach` of the floor plan's (`room_hinges`) wins; two as good leave the
+/// tie. With whether the swings settled it.
+fn settle_tie(
+    fit: RoomFit,
+    others: &[RoomFit],
+    view: [f64; 4],
+    room: [f64; 4],
+    view_hinges: &[cadaddy_geom::Vec2],
+    room_hinges: &[cadaddy_geom::Vec2],
+    reach: f64,
+) -> (RoomFit, bool) {
+    if fit.ties == 0 || others.is_empty() || view_hinges.is_empty() {
+        return (fit, false);
+    }
+    let matched = |f: &RoomFit| {
+        view_hinges
+            .iter()
+            .filter_map(|h| place_in_room([h.x, h.y], view, room, *f))
+            .filter(|q| room_hinges.iter().any(|r| r.dist(cadaddy_geom::Vec2::new(q[0], q[1])) <= reach))
+            .count()
+    };
+    let scored: Vec<(usize, RoomFit)> = std::iter::once(fit).chain(others.iter().copied()).map(|f| (matched(&f), f)).collect();
+    let most = scored.iter().map(|s| s.0).max().unwrap_or(0);
+    let mut best = scored.iter().filter(|s| s.0 == most);
+    match (best.next(), best.next()) {
+        (Some((n, f)), None) if *n > 0 => (RoomFit { ties: 0, ..*f }, true),
+        _ => (fit, false),
+    }
+}
+
+/// What a view's laying into its room says, for its devices' basis: how it was laid, its turn,
+/// the fit's residual and its share of lines on the floor's, and a symmetric room's other turns
+/// (`lost`: those the door swings ruled out, a bit each).
+fn fit_note(fit: &RoomFit, lost: u8) -> String {
+    let mut note = if !fit.rigid {
+        format!("laid by its box's proportions (its linework gave no fit), {}", turn_words(fit.k))
+    } else {
+        match fit.fine {
+            Some(q) => format!(
+                "laid on the floor plan's linework, {}: residual {:.2} in, {}% of its lines within {REFINE_ON_IN} in of the plan's",
+                turn_words(fit.k),
+                q.residual_in,
+                100 * q.on / q.of.max(1)
+            ),
+            None => format!("laid on the floor plan's linework, {} (to the fit's six-inch vote)", turn_words(fit.k)),
+        }
+    };
+    let words = |m: u8| tied_turns(m).map(turn_words).collect::<Vec<_>>().join("; ");
+    if fit.ties != 0 {
+        note.push_str(&format!(
+            "; it fits within {NEAR_TIE_PCT}% as well laid {} (a symmetric room) and the door swings don't tell: asked",
+            words(fit.ties)
+        ));
+    } else if lost != 0 {
+        note.push_str(&format!("; it fits within {NEAR_TIE_PCT}% as well laid {} (a symmetric room): the door swings chose", words(lost)));
+    }
+    if fit.fine.is_some_and(|q| q.residual_in > MAX_FIT_RESIDUAL_IN) {
+        note.push_str(&format!("; more than {MAX_FIT_RESIDUAL_IN} in off the room's lines: asked"));
+    }
+    note
+}
+
+/// A floor plan's linework samples by 20' cells, for laying the typical-room views on the rooms;
+/// and the same lines' straight pieces, to lay a view to a fraction of an inch ([`refine_fit`]).
 struct FloorLines {
     cell: f64,
     cells: std::collections::HashMap<(i64, i64), Vec<cadaddy_geom::Vec2>>,
+    pieces: Pieces,
+    /// Drawing units per inch.
+    k_in: f64,
+}
+
+/// The cells [`Pieces`] keeps its straight pieces by, inches.
+const PIECE_CELL_IN: f64 = 24.0;
+/// Straight pieces a [`FloorLines`] keeps, at most.
+const MAX_FLOOR_PIECES: usize = 2_000_000;
+
+/// The straight pieces of `ents`' lines and polylines (as [`super::grids::line_samples`] samples
+/// them).
+fn straight_pieces(ents: &[&std::sync::Arc<cadaddy_doc::Entity>]) -> Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)> {
+    let mut out = Vec::new();
+    for e in ents {
+        match &e.kind {
+            cadaddy_doc::EntityKind::Line(l) => out.push((l.a.xy(), l.b.xy())),
+            cadaddy_doc::EntityKind::LwPolyline(pl) => {
+                out.extend(pl.vertices.windows(2).map(|w| (w[0].p, w[1].p)));
+                if pl.closed && pl.vertices.len() > 2 {
+                    out.push((pl.vertices[pl.vertices.len() - 1].p, pl.vertices[0].p));
+                }
+            }
+            _ => {}
+        }
+        if out.len() >= MAX_FLOOR_PIECES {
+            break;
+        }
+    }
+    out.retain(|(a, b)| a.is_finite() && b.is_finite() && a.dist(*b) > 1e-9);
+    out
+}
+
+/// The straight pieces a view's samples lie on: each two samples in a row at most `step` apart
+/// ([`super::grids::line_samples`] samples a piece in steps no longer than its step; the next
+/// piece's first sample is farther, or lies on the piece's own line).
+fn sample_pieces(pts: &[cadaddy_geom::Vec2], step: f64) -> Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)> {
+    pts.windows(2).filter(|w| w[0].dist(w[1]) <= step && w[0].dist(w[1]) > 1e-9).map(|w| (w[0], w[1])).collect()
+}
+
+/// Straight pieces, each listed in the cells it runs through, for the nearest one to a point.
+#[derive(Default)]
+struct Pieces {
+    pieces: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)>,
+    cell: f64,
+    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl Pieces {
+    fn new(pieces: Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)>, cell: f64) -> Self {
+        let mut cells: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        if cell.is_nan() || cell <= 0.0 {
+            return Pieces::default();
+        }
+        let key = |p: cadaddy_geom::Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+        for (i, (a, b)) in pieces.iter().enumerate() {
+            let n = ((a.dist(*b) / (0.5 * cell)).ceil() as usize).clamp(1, 10_000);
+            let mut last = None;
+            for j in 0..=n {
+                let c = key(*a + (*b - *a) * (j as f64 / n as f64));
+                if last != Some(c) {
+                    let v = cells.entry(c).or_default();
+                    if v.last() != Some(&i) {
+                        v.push(i);
+                    }
+                    last = Some(c);
+                }
+            }
+        }
+        Pieces { pieces, cell, cells }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    /// The piece nearest `q` within `reach`: how far `q` lies across it (signed, along `normal`)
+    /// and that normal; a piece's end nearest: the way from that end to `q`.
+    fn nearest(&self, q: cadaddy_geom::Vec2, reach: f64) -> Option<(f64, cadaddy_geom::Vec2)> {
+        if self.cell <= 0.0 || !q.is_finite() {
+            return None;
+        }
+        let c = self.cell;
+        let (x0, y0, x1, y1) = (
+            ((q.x - reach) / c).floor() as i64,
+            ((q.y - reach) / c).floor() as i64,
+            ((q.x + reach) / c).floor() as i64,
+            ((q.y + reach) / c).floor() as i64,
+        );
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > 64 {
+            return None;
+        }
+        let mut best: Option<(f64, f64, cadaddy_geom::Vec2)> = None;
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for &i in self.cells.get(&(x, y)).into_iter().flatten() {
+                    let Some((a, b)) = self.pieces.get(i).copied() else { continue };
+                    let ab = b - a;
+                    let t = ((q - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
+                    let foot = a + ab * t;
+                    let dist = q.dist(foot);
+                    if dist > reach || best.as_ref().is_some_and(|b| b.0 <= dist) {
+                        continue;
+                    }
+                    let len = ab.len();
+                    let normal = if t > 0.0 && t < 1.0 || dist <= 1e-12 {
+                        cadaddy_geom::Vec2::new(-ab.y / len, ab.x / len)
+                    } else {
+                        (q - foot) * (1.0 / dist)
+                    };
+                    best = Some((dist, (q - foot).dot(normal), normal));
+                }
+            }
+        }
+        best.map(|(_, across, n)| (across, n))
+    }
 }
 
 impl FloorLines {
     /// The samples (every `step`) of the plan objects of `d` whose middles lie in one of `rooms`
-    /// (boxes) grown by `margin`.
+    /// (boxes) grown by `margin`: views are laid on them to the vote's tolerance only.
     fn new(d: &cadaddy_doc::Drawing, rooms: &[[f64; 4]], margin: f64, step: f64) -> Self {
-        let cell = 240.0 * super::perceive::units_per_inch(d);
+        Self::lines(d, rooms, margin, step, false)
+    }
+
+    /// [`Self::new`] with the lines' straight pieces too, so views are laid on them to a fraction
+    /// of an inch ([`refine_fit`]): for the views drawn on the floor plan's own background (a
+    /// trade's typical-room plans, whose devices, runs and units are stamped by the laying). An
+    /// enlarged architectural plan or a ceiling plan draws a room's walls otherwise than the floor
+    /// plan (their layers, furring, soffits), so its closest laying can land a wall face over
+    /// (Q6834's hotel measurements: the unit plans' and ceiling plans' close layings moved as
+    /// many devices off their dimensioned spots as onto them); those keep the vote's laying, and
+    /// their own dimension and outline steps.
+    fn closely(d: &cadaddy_doc::Drawing, rooms: &[[f64; 4]], margin: f64, step: f64) -> Self {
+        Self::lines(d, rooms, margin, step, true)
+    }
+
+    fn lines(d: &cadaddy_doc::Drawing, rooms: &[[f64; 4]], margin: f64, step: f64, closely: bool) -> Self {
+        let k_in = super::perceive::units_per_inch(d);
+        let cell = 240.0 * k_in;
         let key = |p: cadaddy_geom::Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
         let mut wanted: BTreeSet<(i64, i64)> = BTreeSet::new();
         for r in rooms.iter().take(MAX_STAMPED) {
@@ -14627,14 +14936,18 @@ impl FloorLines {
             }
         }
         let mut cells: std::collections::HashMap<(i64, i64), Vec<cadaddy_geom::Vec2>> = std::collections::HashMap::new();
+        let mut pieces = Pieces::default();
         if !wanted.is_empty() {
             let ents: Vec<&std::sync::Arc<cadaddy_doc::Entity>> =
                 super::bspec::plan_objects(d).into_iter().filter(|e| super::bspec::centre(d, e).is_some_and(|c| wanted.contains(&key(c)))).collect();
             for p in super::grids::line_samples(&ents, step) {
                 cells.entry(key(p)).or_default().push(p);
             }
+            if closely {
+                pieces = Pieces::new(straight_pieces(&ents), PIECE_CELL_IN * k_in);
+            }
         }
-        FloorLines { cell, cells }
+        FloorLines { cell, cells, pieces, k_in }
     }
 
     fn in_box(&self, r: [f64; 4]) -> Vec<cadaddy_geom::Vec2> {
@@ -14659,6 +14972,94 @@ impl FloorLines {
     }
 }
 
+/// How far (inches) a view's linework is pulled onto the floor's in each round of [`refine_fit`]:
+/// a coarse fit is a tolerance apart (half of six inches), then closer.
+const REFINE_REACH_IN: [f64; 6] = [4.0, 3.0, 2.0, 1.5, 1.0, 1.0];
+/// A view's sample this close (inches) to the floor's lines after [`refine_fit`] lies on them.
+const REFINE_ON_IN: f64 = 1.0;
+/// A refined fit's residual is measured on the samples this close (inches) to the floor's lines.
+const REFINE_RESIDUAL_IN: f64 = 3.0;
+
+/// How well a view's refined laying ([`refine_fit`]) lies on the floor's lines: the residual (the
+/// median distance of its samples from the floor's lines, of those within
+/// [`REFINE_RESIDUAL_IN`]; inches), and how many of its samples (`of`) lie within
+/// [`REFINE_ON_IN`] of them (`on`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FitQuality {
+    residual_in: f64,
+    on: usize,
+    of: usize,
+}
+
+/// A view's laying ([`rigid_room_fit`]'s, a tolerance apart) moved onto the floor's lines to a
+/// fraction of an inch: each of the view's samples (`view_pts`) is pulled to the floor's nearest
+/// straight piece within reach, across it only (a sample on a wall says how far across the wall,
+/// nothing along it), and the shift closing those gaps best (least squares) is taken, a few
+/// rounds with the reach narrowing ([`REFINE_REACH_IN`]); a way no piece runs across keeps the
+/// laying's own. With how well it then lies ([`FitQuality`]). The laying as it was when the floor
+/// keeps no pieces near it.
+fn refine_fit(fit: RoomFit, view_pts: &[cadaddy_geom::Vec2], floor: &FloorLines) -> (RoomFit, Option<FitQuality>) {
+    let k_in = floor.k_in;
+    if !fit.rigid || floor.pieces.is_empty() || k_in.is_nan() || k_in <= 0.0 || view_pts.is_empty() {
+        return (fit, None);
+    }
+    let stride = (view_pts.len() / MAX_FIT_SAMPLES).max(1);
+    let few: Vec<cadaddy_geom::Vec2> = view_pts.iter().step_by(stride).map(|p| turn_vec(*p - fit.from, fit.k)).collect();
+    let mut to = fit.to;
+    for reach in REFINE_REACH_IN.map(|r| r * k_in) {
+        // Σ n nᵀ and Σ n·gap over the pulled samples.
+        let (mut axx, mut axy, mut ayy, mut bx, mut by) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for t in &few {
+            let Some((gap, n)) = floor.pieces.nearest(to + *t, reach) else { continue };
+            axx += n.x * n.x;
+            axy += n.x * n.y;
+            ayy += n.y * n.y;
+            bx -= n.x * gap;
+            by -= n.y * gap;
+        }
+        // The shift along the ways the pieces run across (an eigen-direction the pieces barely
+        // cross is left as it was).
+        let tr = axx + ayy;
+        if tr <= 0.0 {
+            break;
+        }
+        let half = 0.5 * (axx - ayy);
+        let root = (half * half + axy * axy).sqrt();
+        let (l1, l2) = (0.5 * tr + root, 0.5 * tr - root);
+        let e1 = if axy.abs() > 1e-12 {
+            cadaddy_geom::Vec2::new(l1 - ayy, axy)
+        } else if axx >= ayy {
+            cadaddy_geom::Vec2::new(1.0, 0.0)
+        } else {
+            cadaddy_geom::Vec2::new(0.0, 1.0)
+        };
+        let e1 = e1 * (1.0 / e1.len());
+        let e2 = cadaddy_geom::Vec2::new(-e1.y, e1.x);
+        let b = cadaddy_geom::Vec2::new(bx, by);
+        let mut step = e1 * (b.dot(e1) / l1);
+        if l2 > 0.05 * l1 {
+            step += e2 * (b.dot(e2) / l2);
+        }
+        if !step.is_finite() || step.len() > reach {
+            break;
+        }
+        to += step;
+        if step.len() < 0.01 * k_in {
+            break;
+        }
+    }
+    let mut gaps: Vec<f64> =
+        few.iter().filter_map(|t| floor.pieces.nearest(to + *t, REFINE_RESIDUAL_IN * k_in)).map(|(g, _)| g.abs() / k_in).collect();
+    if gaps.is_empty() {
+        return (fit, None);
+    }
+    gaps.sort_by(f64::total_cmp);
+    let on = gaps.iter().filter(|g| **g <= REFINE_ON_IN).count();
+    let residual_in = gaps[gaps.len() / 2];
+    let quality = FitQuality { residual_in, on, of: few.len() };
+    (RoomFit { to, fine: Some(quality), ..fit }, Some(quality))
+}
+
 /// Points binned by `tol` cells, for [`fit_hit`].
 fn fit_grid(pts: &[cadaddy_geom::Vec2], tol: f64) -> std::collections::HashMap<(i64, i64), Vec<cadaddy_geom::Vec2>> {
     let mut g: std::collections::HashMap<(i64, i64), Vec<cadaddy_geom::Vec2>> = std::collections::HashMap::new();
@@ -14674,10 +15075,15 @@ fn fit_hit(g: &std::collections::HashMap<(i64, i64), Vec<cadaddy_geom::Vec2>>, p
     (-1..=1).any(|dx| (-1..=1).any(|dy| g.get(&(cx + dx, cy + dy)).is_some_and(|v| v.iter().any(|q| q.dist(p) <= tol))))
 }
 
-/// The view's linework (`view_pts`, samples of its block `view`) laid on the floor's around a room
-/// (`room`, its outline's box) at the printed scale: each of the eight turns, the offset most
-/// samples agree on (to `tol`), the view's middle kept over the room. `None` when too few agree
-/// (another scale, or no linework to go by).
+/// The view's linework (`view_pts`, samples of its block `view` every [`FIT_SAMPLE_IN`]) laid on
+/// the floor's around a room (`room`, its outline's box) at the printed scale: each of the eight
+/// turns, the offsets most samples agree on (to `tol`), each then laid to a fraction of an inch on
+/// the floor's lines ([`refine_fit`]). The turn whose lines match best both ways at `tol` wins,
+/// laid at its offset whose lines match best both ways at the close match, the view's middle kept
+/// over the room: a wall is about as thick as the vote's tolerance, so a view laid one wall face
+/// over agrees with the floor at `tol` nearly as well as the true laying, and only the close match
+/// tells them apart. Other turns within [`NEAR_TIE_PCT`] of the best are kept in the fit's `ties`
+/// (a symmetric room). `None` when too few agree (another scale, or no linework to go by).
 fn rigid_room_fit(
     view_pts: &[cadaddy_geom::Vec2],
     view: [f64; 4],
@@ -14687,6 +15093,26 @@ fn rigid_room_fit(
     tol: f64,
 ) -> Option<(RoomFit, usize)> {
     rigid_room_fit_turns(view_pts, view, room, floor, margin, tol, &[0, 1, 2, 3, 4, 5, 6, 7])
+}
+
+/// The spacing (inches) of the samples the callers of [`rigid_room_fit`] take of a view's lines.
+const FIT_SAMPLE_IN: f64 = 12.0;
+
+/// Two layings of a view whose close-match scores ([`rigid_room_fit`]) are within this share (%)
+/// of each other read the same: a symmetric room.
+const NEAR_TIE_PCT: usize = 5;
+
+/// The layings [`rigid_room_fit_turns`] lays closer: those scoring at least this share (%) of the
+/// best at the vote's tolerance.
+const CLOSE_LOOK_PCT: usize = 80;
+
+/// One laying [`rigid_room_fit_turns`] weighs: the fit (refined), the samples that voted for its
+/// offset, its score at the vote's tolerance and at the close match.
+struct FitCandidate {
+    fit: RoomFit,
+    votes: usize,
+    coarse: usize,
+    close: usize,
 }
 
 /// [`rigid_room_fit`] trying only the turns `turns` (of [`turn_vec`]'s eight).
@@ -14716,7 +15142,15 @@ fn rigid_room_fit_turns(
     let floor_grid = fit_grid(&near, tol);
     let inside: Vec<cadaddy_geom::Vec2> =
         near.iter().filter(|f| f.x >= room[0] && f.x <= room[2] && f.y >= room[1] && f.y <= room[3]).copied().take(4 * MAX_FIT_SAMPLES).collect();
-    let mut best: Option<(RoomFit, usize, usize)> = None;
+    // The view's own straight pieces (its samples in a row), to say how much of the room's lines
+    // a close laying explains.
+    let k_in = floor.k_in;
+    let view_pieces = Pieces::new(sample_pieces(view_pts, (FIT_SAMPLE_IN + 0.5) * k_in), PIECE_CELL_IN * k_in);
+    let close = REFINE_ON_IN * k_in;
+    // Each turn's likeliest offsets with their scores at the vote's tolerance first; only those
+    // near the best of them are laid closer (a laying a wall face off scores about as well there,
+    // a wrong turn far worse).
+    let mut coarse_cands: Vec<(u8, cadaddy_geom::Vec2, usize, usize)> = Vec::new();
     for &k in turns.iter().filter(|k| **k < 8) {
         let turned: Vec<cadaddy_geom::Vec2> = few.iter().map(|p| turn_vec(*p - from, k)).collect();
         let mut votes: std::collections::HashMap<(i64, i64), usize> = std::collections::HashMap::new();
@@ -14733,21 +15167,48 @@ fn rigid_room_fit_turns(
         let mut ranked: Vec<((i64, i64), usize)> = votes.into_iter().collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         for (o, votes) in ranked.into_iter().take(FIT_OFFSETS_TRIED) {
+            // Only an offset enough samples agree on counts (the vote the fit was always accepted
+            // by): the two-way scores rank those, they never turn a fit away.
+            if votes * 100 < few.len() * MIN_FIT_SHARE_PCT {
+                continue;
+            }
             let to = cadaddy_geom::Vec2::new(o.0 as f64 * tol, o.1 as f64 * tol);
             let placed: Vec<cadaddy_geom::Vec2> = turned.iter().map(|t| to + *t).collect();
             let on_lines = placed.iter().filter(|p| fit_hit(&floor_grid, **p, tol)).count();
             let placed_grid = fit_grid(&placed, tol);
             let explained = inside.iter().filter(|f| fit_hit(&placed_grid, **f, tol)).count();
-            let score = on_lines + explained * few.len() / inside.len().max(1);
-            // Only an offset enough samples agree on counts (the vote the fit was always accepted
-            // by): the two-way score ranks those, it never turns a fit away.
-            let enough = votes * 100 >= few.len() * MIN_FIT_SHARE_PCT;
-            if enough && best.as_ref().is_none_or(|b| score > b.2) {
-                best = Some((RoomFit { k, from, to, rigid: true }, votes, score));
-            }
+            let coarse = on_lines + explained * few.len() / inside.len().max(1);
+            coarse_cands.push((k, to, votes, coarse));
         }
     }
-    best.map(|(f, on, _)| (f, on))
+    let top = coarse_cands.iter().map(|c| c.3).max()?;
+    let mut cands: Vec<FitCandidate> = Vec::new();
+    for (k, to, votes, coarse) in coarse_cands.into_iter().filter(|c| c.3 * 100 >= top * CLOSE_LOOK_PCT) {
+        let (fit, quality) = refine_fit(RoomFit { k, from, to, rigid: true, fine: None, ties: 0 }, view_pts, floor);
+        // The same both ways at the close match: the view's samples on the floor's pieces, and
+        // the room's lines on the laid view's pieces.
+        let close_score = quality.map_or(0, |q| {
+            let explained = inside.iter().filter(|f| view_pieces.nearest(fit.from + unturn_vec(**f - fit.to, k), close).is_some()).count();
+            q.on * few.len() / q.of.max(1) + explained * few.len() / inside.len().max(1)
+        });
+        cands.push(FitCandidate { fit, votes, coarse, close: close_score });
+    }
+    // The turn the vote's tolerance ranks best (the two-way score that always chose it: the
+    // close match can prefer a mirror whose walls happen to land on more lines, Q6834), laid at
+    // that turn's best close match; another turn within NEAR_TIE_PCT of it is a tie.
+    let turn_score = |k: u8| cands.iter().filter(|c| c.fit.k == k).map(|c| c.coarse).max().unwrap_or(0);
+    // (Equal scores: the first tried, as the vote always took it.)
+    let best_turn =
+        cands.iter().enumerate().max_by(|(i, a), (j, b)| a.coarse.cmp(&b.coarse).then_with(|| a.close.cmp(&b.close)).then_with(|| j.cmp(i)))?.1.fit.k;
+    let best = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.fit.k == best_turn)
+        .max_by(|(i, a), (j, b)| a.close.cmp(&b.close).then_with(|| a.coarse.cmp(&b.coarse)).then_with(|| j.cmp(i)))?
+        .1;
+    let top = turn_score(best_turn);
+    let ties = (0..8u8).filter(|k| *k != best_turn && turn_score(*k) * 100 >= top * (100 - NEAR_TIE_PCT)).fold(0u8, |m, k| m | (1 << k));
+    Some((RoomFit { ties, ..best.fit }, best.votes))
 }
 
 /// [`rigid_room_fit`]'s offset set by the room's own outline (`outline`: its walls' inner faces,
@@ -14868,7 +15329,7 @@ fn one_room_round_its_tag(
             let explained = inside.iter().filter(|f| fit_hit(&placed, **f, tol)).count();
             let score = on_lines + explained * few.len() / inside.len().max(1);
             if on_lines * 100 >= few.len() * MIN_FIT_SHARE_PCT && best.as_ref().is_none_or(|b| score > b.0) {
-                best = Some((score, RoomFit { k, from, to, rigid: true }, outline));
+                best = Some((score, RoomFit { k, from, to, rigid: true, fine: None, ties: 0 }, outline));
             }
         }
     }
@@ -15016,6 +15477,7 @@ fn stamp_typical_rooms(
             differs: Vec::new(),
             duplicates: BTreeMap::new(),
             derived_panels: BTreeMap::new(),
+            fits: Vec::new(),
         };
     }
     // The rooms stage's rooms with outlines; a name several rooms carry is a unit type.
@@ -15041,6 +15503,8 @@ fn stamp_typical_rooms(
     // view's report key): the floor's plans may show some of a room's devices already (and leave
     // the rest to the typical plan), each such device the copy of its tag and kind nearest it.
     let mut copies: Vec<(usize, usize, String)> = Vec::new();
+    // How each view was laid into each room it went into.
+    let mut fits: Vec<ViewFit> = Vec::new();
     // A device of a tag the floor's plans already put where a typical plan's copy lands (within
     // [`STAND_IN_FT`]) is that device: the typical plan's copy is the unit's (its room, its
     // circuit), and the floor plan's is left out as its duplicate (one each, so two units'
@@ -15057,7 +15521,7 @@ fn stamp_typical_rooms(
     let k_in = super::perceive::units_per_inch(d);
     let near = ROOM_SWING_FT * 12.0 * k_in;
     let room_boxes: Vec<[f64; 4]> = rooms.iter().map(|(_, _, o, _)| bbox(o)).collect();
-    let floor_lines = FloorLines::new(d, &room_boxes, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 12.0 * k_in);
+    let floor_lines = FloorLines::closely(d, &room_boxes, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 12.0 * k_in);
     let mut by_sheet: BTreeMap<String, Vec<&super::readers::ReadDevice>> = BTreeMap::new();
     for dv in unplaced {
         by_sheet.entry(sheet_key(&dv.sheet)).or_default().push(dv);
@@ -15066,8 +15530,11 @@ fn stamp_typical_rooms(
         let Some(sh) = refs.iter().find(|r| sheet_key(&r.number) == sheet && r.view.is_none()) else { continue };
         let sub = super::printmep::sheet_drawing(d, sh);
         let sheet_hinges = plan_hinges(&sub);
-        let mut turns: BTreeMap<([u64; 4], usize), RoomFit> = BTreeMap::new();
+        let mut turns: BTreeMap<([u64; 4], usize), (RoomFit, String)> = BTreeMap::new();
         let mut told_fit: BTreeSet<([u64; 4], usize)> = BTreeSet::new();
+        // The typical views' rooms devices were stamped into (not those a view only lent its
+        // panel's lettering).
+        let mut stamped_into: BTreeSet<([u64; 4], usize)> = BTreeSet::new();
         // A one-room plan's room laid round its tag where its trace leaked (by the view and room).
         let mut leaked: BTreeMap<([u64; 4], usize), Option<(RoomFit, Vec<cadaddy_geom::Vec2>)>> = BTreeMap::new();
         // The sheet's devices (where each view draws its own), and each view's linework.
@@ -15098,34 +15565,61 @@ fn stamp_typical_rooms(
                 (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
             })
         };
-        let mut turn_of = |view: &[f64; 4], ri: usize, outline: &[cadaddy_geom::Vec2]| -> RoomFit {
-            *turns.entry((view.map(f64::to_bits), ri)).or_insert_with(|| {
-                let lines = view_lines.entry(view.map(f64::to_bits)).or_insert_with(|| {
-                    let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = sheet_objects
-                        .iter()
-                        .filter(|e| {
-                            super::bspec::centre(&sub, e).is_some_and(|c| c.x >= view[0] && c.x <= view[2] && c.y >= view[1] && c.y <= view[3])
-                        })
-                        .copied()
-                        .collect();
-                    super::grids::line_samples(&mine, 12.0 * k_in)
-                });
-                if let Some((fit, _)) = rigid_room_fit(lines, *view, bbox(outline), &floor_lines, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 6.0 * k_in) {
-                    return fit;
-                }
-                let mine: Vec<[f64; 2]> =
-                    drawn.iter().filter(|p| p[0] >= view[0] && p[0] <= view[2] && p[1] >= view[1] && p[1] <= view[3]).copied().collect();
-                let k = room_turn_by(
-                    *view,
-                    bbox(outline),
-                    &hinges_in(&sheet_hinges, *view, 0.0),
-                    &hinges_in(&floor_hinges, bbox(outline), near),
-                    &mine,
-                    outline,
-                    reach,
-                );
-                RoomFit { k, from: cadaddy_geom::Vec2::new(0.0, 0.0), to: cadaddy_geom::Vec2::new(0.0, 0.0), rigid: false }
-            })
+        let mut turn_of = |view: &[f64; 4], ri: usize, outline: &[cadaddy_geom::Vec2]| -> (RoomFit, String) {
+            turns
+                .entry((view.map(f64::to_bits), ri))
+                .or_insert_with(|| {
+                    let lines = view_lines.entry(view.map(f64::to_bits)).or_insert_with(|| {
+                        let mine: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = sheet_objects
+                            .iter()
+                            .filter(|e| {
+                                super::bspec::centre(&sub, e).is_some_and(|c| c.x >= view[0] && c.x <= view[2] && c.y >= view[1] && c.y <= view[3])
+                            })
+                            .copied()
+                            .collect();
+                        super::grids::line_samples(&mine, FIT_SAMPLE_IN * k_in)
+                    });
+                    let margin = ROOM_FIT_MARGIN_FT * 12.0 * k_in;
+                    if let Some((fit, _)) = rigid_room_fit(lines, *view, bbox(outline), &floor_lines, margin, 6.0 * k_in) {
+                        // A symmetric room: the door swings choose the turn where they can.
+                        let (tied, k0) = (fit.ties, fit.k);
+                        let others: Vec<RoomFit> = tied_turns(tied)
+                            .filter_map(|t| rigid_room_fit_turns(lines, *view, bbox(outline), &floor_lines, margin, 6.0 * k_in, &[t]).map(|f| f.0))
+                            .collect();
+                        let (fit, settled) = settle_tie(
+                            fit,
+                            &others,
+                            *view,
+                            bbox(outline),
+                            &hinges_in(&sheet_hinges, *view, 0.0),
+                            &hinges_in(&floor_hinges, bbox(outline), near),
+                            SWING_MATCH_IN * k_in,
+                        );
+                        let lost = if settled { (tied | (1 << k0)) & !(1 << fit.k) } else { 0 };
+                        return (fit, fit_note(&fit, lost));
+                    }
+                    let mine: Vec<[f64; 2]> =
+                        drawn.iter().filter(|p| p[0] >= view[0] && p[0] <= view[2] && p[1] >= view[1] && p[1] <= view[3]).copied().collect();
+                    let k = room_turn_by(
+                        *view,
+                        bbox(outline),
+                        &hinges_in(&sheet_hinges, *view, 0.0),
+                        &hinges_in(&floor_hinges, bbox(outline), near),
+                        &mine,
+                        outline,
+                        reach,
+                    );
+                    let fit = RoomFit {
+                        k,
+                        from: cadaddy_geom::Vec2::new(0.0, 0.0),
+                        to: cadaddy_geom::Vec2::new(0.0, 0.0),
+                        rigid: false,
+                        fine: None,
+                        ties: 0,
+                    };
+                    (fit, fit_note(&fit, 0))
+                })
+                .clone()
         };
         // The typical-room views (a room type), and the views of one room (its number or its name
         // in the title: "ENLARGED BOH ROOM #237", "1ST FLOOR - MEP ROOM").
@@ -15184,13 +15678,23 @@ fn stamp_typical_rooms(
                                 one_room_round_its_tag(d, &lines, *view, unit, bbox(traced), tag, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 6.0 * k_in)
                             })
                             .clone()
-                        && let (outline, turn) = match fixed {
-                            Some((fit, o)) => (o, fit),
-                            None => (traced.clone(), turn_of(view, *i, traced)),
+                        && let (outline, turn, note) = match fixed {
+                            Some((fit, o)) => (o, fit, fit_note(&fit, 0)),
+                            None => {
+                                let (fit, note) = turn_of(view, *i, traced);
+                                (traced.clone(), fit, note)
+                            }
                         }
                         && let Some(at) = place_in_room(dv.at, *view, bbox(&outline), turn)
                     {
                         if told_fit.insert((view.map(f64::to_bits), *i)) {
+                            fits.push(ViewFit {
+                                view: format!("{sheet} {title}"),
+                                level: level.clone(),
+                                room: stamped_room(name, number, *i),
+                                fit: turn,
+                                note: note.clone(),
+                            });
                             let how = if &outline == traced { "its box" } else { "its trace leaked past the view, laid round its tag: its box" };
                             progress_line(&format!(
                                 "  one-room plan {sheet} {title}: room {number} {level}, {how} {:?}, the view {view:?} laid by {turn:?}",
@@ -15204,6 +15708,7 @@ fn stamp_typical_rooms(
                         copy.at = at;
                         copy.level.clone_from(level);
                         copy.room = stamped_room(name, number, *i);
+                        copy.registration = note;
                         panel_into(copy.room.clone(), false, level, view, &outline, turn, &mut panels, &mut panel_rooms);
                         out.push(copy);
                         *report.entry(format!("{sheet} {title}")).or_default() += 1;
@@ -15225,8 +15730,9 @@ fn stamp_typical_rooms(
                 if out.len() >= MAX_STAMPED {
                     continue;
                 }
-                let turn = turn_of(view, ri, outline);
+                let (turn, note) = turn_of(view, ri, outline);
                 let Some(at) = place_in_room(dv.at, *view, bbox(outline), turn) else { continue };
+                stamped_into.insert((view.map(f64::to_bits), ri));
                 let room = stamped_room(name, number, ri);
                 if !footprints.iter().any(|(l, r, _, _)| l == level && *r == room)
                     && let Some(b) = unit_box(view)
@@ -15245,6 +15751,7 @@ fn stamp_typical_rooms(
                 copy.level.clone_from(level);
                 copy.room = room;
                 copy.template = format!("{sheet} {title}");
+                copy.registration = note;
                 panel_into(copy.room.clone(), true, level, view, outline, turn, &mut panels, &mut panel_rooms);
                 if sleeping_room(words) {
                     sleeping.entry(ri).or_insert_with(|| (level.clone(), outline.clone()));
@@ -15271,7 +15778,7 @@ fn stamp_typical_rooms(
                 if variants.get(&room).is_some_and(|v| v.0 >= words.len()) {
                     continue;
                 }
-                let turn = turn_of(view, ri, outline);
+                let (turn, _) = turn_of(view, ri, outline);
                 let at: Vec<(String, [f64; 2])> =
                     lettering.iter().filter_map(|(n, p)| Some((n.clone(), place_in_room(*p, *view, bbox(outline), turn)?))).collect();
                 if !at.is_empty() {
@@ -15281,19 +15788,30 @@ fn stamp_typical_rooms(
         }
         // How each typical view went into its rooms: on the floor's lines (rigid), or by
         // proportion of its box to the room's.
-        let mut fits: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        for ((vb, ri), f) in &turns {
+        let mut laid: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for ((vb, ri), (f, note)) in &turns {
             let Some((title, _, _)) = views.iter().find(|(_, r, _)| r.map(f64::to_bits) == *vb) else { continue };
             let name = rooms.get(*ri).map_or("", |r| r.0.as_str());
-            let e = fits.entry(format!("{sheet} {title} into {name}")).or_default();
+            if let Some((name, level, _, number)) = rooms.get(*ri)
+                && stamped_into.contains(&(*vb, *ri))
+            {
+                fits.push(ViewFit {
+                    view: format!("{sheet} {title}"),
+                    level: level.clone(),
+                    room: stamped_room(name, number, *ri),
+                    fit: *f,
+                    note: note.clone(),
+                });
+            }
+            let e = laid.entry(format!("{sheet} {title} into {name}")).or_default();
             if f.rigid {
                 e.0 += 1;
             } else {
                 e.1 += 1;
             }
         }
-        if !fits.is_empty() {
-            progress_line(&format!("  typical views into their rooms (rooms on the floor's lines, rooms by proportion): {fits:?}"));
+        if !laid.is_empty() {
+            progress_line(&format!("  typical views into their rooms (rooms on the floor's lines, rooms by proportion): {laid:?}"));
         }
     }
     let mut derived_panels: BTreeMap<String, String> = BTreeMap::new();
@@ -15396,8 +15914,110 @@ fn stamp_typical_rooms(
         differs,
         duplicates,
         derived_panels,
+        fits,
     }
 }
+
+/// The views' fits for the job's log: per view, the rooms it went into, how many by the linework
+/// (refined), the median and largest residual, the symmetric rooms the door swings settled and
+/// those asked about.
+fn view_fit_lines(fits: &[ViewFit]) -> Vec<String> {
+    let mut by: BTreeMap<&str, Vec<&ViewFit>> = BTreeMap::new();
+    for f in fits {
+        by.entry(f.view.as_str()).or_default().push(f);
+    }
+    by.into_iter()
+        .map(|(view, fs)| {
+            let mut res: Vec<f64> = fs.iter().filter_map(|f| f.fit.fine.map(|q| q.residual_in)).collect();
+            res.sort_by(f64::total_cmp);
+            let median = res.get(res.len() / 2).copied();
+            let worst = res.last().copied();
+            let settled = fs.iter().filter(|f| f.note.contains("the door swings chose")).count();
+            let asked: Vec<&str> = fs.iter().filter(|f| f.asked()).map(|f| f.room.as_str()).take(MAX_ASKED_LISTED).collect();
+            format!(
+                "  view fit {view}: {} rooms, {} on the linework to a fraction of an inch (residual median {}, worst {}), {} by proportion; symmetric rooms the door swings settled {settled}; asked {} {asked:?}",
+                fs.len(),
+                res.len(),
+                median.map_or("-".into(), |r| format!("{r:.2} in")),
+                worst.map_or("-".into(), |r| format!("{r:.2} in")),
+                fs.iter().filter(|f| !f.fit.rigid).count(),
+                fs.iter().filter(|f| f.asked()).count(),
+            )
+        })
+        .collect()
+}
+
+/// Rooms a view-fit line or question lists, at most.
+const MAX_ASKED_LISTED: usize = 40;
+
+/// The question that asks how a view goes into rooms its fit can't settle.
+const VIEW_FIT_QUESTION: &str = "How the typical view ";
+
+/// A question for each view with rooms its fit leaves open ([`ViewFit::asked`]): a symmetric room
+/// the linework and the door swings read the same either way, or a laying lying more than
+/// [`MAX_FIT_RESIDUAL_IN`] off the room's lines (a unit drawn otherwise). The devices are laid by
+/// the best fit meanwhile, each noting its fit and the other turn (never a silent pick); the
+/// default keeps them.
+fn ask_view_fits(job: &mut GuidedJob, fits: &[ViewFit]) {
+    let mut by: BTreeMap<&str, Vec<&ViewFit>> = BTreeMap::new();
+    for f in fits.iter().filter(|f| f.asked()) {
+        by.entry(f.view.as_str()).or_default().push(f);
+    }
+    for (view, fs) in by {
+        let text = format!("{VIEW_FIT_QUESTION}{view} goes into its rooms");
+        if job.stages.iter().flat_map(|st| &st.questions).any(|q| q.question.starts_with(&text)) {
+            continue;
+        }
+        let rooms: Vec<Value> = fs
+            .iter()
+            .take(MAX_ASKED_LISTED)
+            .map(|f| {
+                json!({
+                    "room": f.room,
+                    "level": f.level,
+                    "turn": f.fit.k,
+                    "other_turns": tied_turns(f.fit.ties).collect::<Vec<u8>>(),
+                    "residual_in": f.fit.fine.map(|q| (q.residual_in * 100.0).round() / 100.0),
+                    "fit": f.note,
+                })
+            })
+            .collect();
+        let qid = job.next_qid(StageName::BimBuild);
+        let q = Question {
+            id: qid,
+            stage: StageName::BimBuild,
+            question: format!(
+                "{text}: in {} room(s) its linework either fits two ways as well (a symmetric room the door swings don't settle) or lies more than {MAX_FIT_RESIDUAL_IN} in off the room's lines. Each device is laid by the best fit and notes it and the other turn. Is the best fit right in these rooms?",
+                fs.len()
+            ),
+            why: "a view's devices land where its laying puts them; the linework can't tell these rooms' laying for sure".into(),
+            choices: vec![VIEW_FIT_KEEP.into(), VIEW_FIT_CHECK.into()],
+            evidence: Some(QuestionEvidence {
+                crop_png_path: None,
+                sheet: view.split_whitespace().next().map(str::to_string),
+                at: None,
+                values: Some(json!({"view": view, "rooms": rooms})),
+                handles: Vec::new(),
+                tiled_crops: None,
+                leftovers: Vec::new(),
+            }),
+            default: Some(VIEW_FIT_KEEP.into()),
+            answer_schema: None,
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            kind: QuestionKind::Verify,
+        };
+        job.add_question_to_worklist(&q);
+        if let Some(st) = job.stage_mut(StageName::BimBuild) {
+            st.questions.push(q);
+        }
+    }
+}
+
+/// The answers [`ask_view_fits`] offers.
+const VIEW_FIT_KEEP: &str = "Keep the best fit in these rooms";
+const VIEW_FIT_CHECK: &str = "Check these rooms on the drawings (the devices stay where the best fit lays them, marked to check)";
 
 /// How far a floor plan's fixture or switch may be from the enlarged plan's copy of its kind to be
 /// that copy tagged otherwise, feet.
@@ -18471,7 +19091,7 @@ fn lay_into_typical_rooms<T>(
         })
     };
     let room_boxes: Vec<[f64; 4]> = rooms.iter().map(|(_, _, o, _)| bbox(o)).collect();
-    let floor_lines = FloorLines::new(d, &room_boxes, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 12.0 * k_in);
+    let floor_lines = FloorLines::closely(d, &room_boxes, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 12.0 * k_in);
     let mut read = 0usize;
     for sh in job_sheet_refs(job).iter().filter(|r| r.view.is_none()).take(MAX_STAMP_SHEETS) {
         let sub = super::printmep::sheet_drawing(d, sh);
@@ -19995,7 +20615,7 @@ fn stamp_typical_mech(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpe
         })
     };
     let room_boxes: Vec<[f64; 4]> = rooms.iter().map(|(_, _, o, _)| bbox(o)).collect();
-    let floor_lines = FloorLines::new(d, &room_boxes, ROOM_FIT_MARGIN_FT * upf, upf);
+    let floor_lines = FloorLines::closely(d, &room_boxes, ROOM_FIT_MARGIN_FT * upf, upf);
     let inside = |r: &[f64; 4], p: [f64; 2]| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3];
     for sh in job_sheet_refs(job).iter().filter(|r| r.view.is_none()).take(MAX_STAMP_SHEETS) {
         let sub = super::printmep::sheet_drawing(d, sh);
@@ -30774,6 +31394,67 @@ const WALLS_PER_OPENING: u64 = 25;
 /// almost no doors or windows: the plan it was built from draws few (another trade's plan, a
 /// framing plan), or its swings weren't read. Says whether the level has an architectural floor
 /// plan in the set as read, and how many pages classify couldn't identify (where it may be).
+/// What the build made of the doors' hardware, the furniture and the casework (Q6835): read and
+/// built counts, and why a part has none.
+pub fn furnishings_summary(built: &Value) -> Value {
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let hw = &built["tradeChecks"]["doorHardware"];
+    let doors = n(&hw["doors"]);
+    let items = n(&hw["items_from_sets"]) + n(&hw["items_trade_practice"]);
+    let hw_why = if doors == 0 {
+        "no doors built"
+    } else if n(&hw["sets_read"]) == 0 {
+        "no hardware set read from the documents (no hardware schedule or specification sets given or found): every door took the trade-practice set, inferred, asked as an RFI"
+    } else if n(&hw["trade_practice_set"]) > 0 {
+        "some doors have no set the documents read give them: those took the trade-practice set, inferred, asked as an RFI"
+    } else {
+        ""
+    };
+    let part = |v: &Value, none: &str| {
+        let (read, built_n) = (n(&v["read"]), n(&v["built"]));
+        let why = if built_n > 0 {
+            String::new()
+        } else if v.is_null() {
+            "not built: the build has no such step".to_string()
+        } else {
+            let notes: Vec<String> = v["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).take(2).map(str::to_string).collect();
+            if notes.is_empty() { none.to_string() } else { format!("{none}; {}", notes.join("; ")) }
+        };
+        json!({"read": read, "built": built_n, "repeated": n(&v["repeated"]), "why_none": why})
+    };
+    json!({
+        "door_hardware": {
+            "doors": doors, "sets_read": n(&hw["sets_read"]), "items_built": items,
+            "set_by_door_list": n(&hw["set_by_door_list"]), "set_by_door_schedule": n(&hw["set_by_door_schedule"]),
+            "set_by_size": n(&hw["set_by_size"]), "trade_practice_set": n(&hw["trade_practice_set"]), "why": hw_why,
+        },
+        "furniture": part(&built["furniture"], "no furniture read: none drawn as a furniture block, on a furniture layer, labelled, or in a room's linework at a furniture size"),
+        "casework": part(&built["casework"], "no casework read from the plans or their casework schedule"),
+    })
+}
+
+/// [`furnishings_summary`] as the job's progress line.
+fn furnishings_line(f: &Value) -> String {
+    let hw = &f["door_hardware"];
+    let part = |name: &str, v: &Value| {
+        let why = v["why_none"].as_str().filter(|w| !w.is_empty()).map(|w| format!(" ({w})")).unwrap_or_default();
+        format!("{name} read {} built {}{why}", v["read"], v["built"])
+    };
+    let hw_why = hw["why"].as_str().filter(|w| !w.is_empty()).map(|w| format!(" ({w})")).unwrap_or_default();
+    format!(
+        "  door hardware: {} doors, {} sets read, {} items built (set by door list {}, by door schedule {}, by size {}, trade practice {}){hw_why}; {}; {}",
+        hw["doors"],
+        hw["sets_read"],
+        hw["items_built"],
+        hw["set_by_door_list"],
+        hw["set_by_door_schedule"],
+        hw["set_by_size"],
+        hw["trade_practice_set"],
+        part("furniture", &f["furniture"]),
+        part("casework", &f["casework"])
+    )
+}
+
 fn few_openings_findings(job: &mut GuidedJob, built: &Value) {
     let Some(levels) = built.get("openings_by_level").and_then(Value::as_array) else { return };
     let unidentified = job
@@ -34970,7 +35651,7 @@ fn stamp_typical_runs(d: &cadaddy_doc::Drawing, job: &GuidedJob, sp: &cadaddy_wa
         })
     };
     let room_boxes: Vec<[f64; 4]> = rooms.iter().map(|(_, _, o, _)| bbox(o)).collect();
-    let floor_lines = FloorLines::new(d, &room_boxes, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 12.0 * k_in);
+    let floor_lines = FloorLines::closely(d, &room_boxes, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 12.0 * k_in);
     let inside = |v: &[f64; 4], p: &[f64; 2]| p[0] >= v[0] && p[0] <= v[2] && p[1] >= v[1] && p[1] <= v[3];
     let area = |r: &[f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
     // The systems the floor's plans run through each room already.
@@ -35031,6 +35712,8 @@ fn stamp_typical_runs(d: &cadaddy_doc::Drawing, job: &GuidedJob, sp: &cadaddy_wa
                         from: cadaddy_geom::Vec2::new(0.0, 0.0),
                         to: cadaddy_geom::Vec2::new(0.0, 0.0),
                         rigid: false,
+                        fine: None,
+                        ties: 0,
                     })
                 });
                 let Some(points) = r.points.iter().map(|p| place_in_room(*p, *view, b, turn)).collect::<Option<Vec<[f64; 2]>>>() else { continue };
@@ -35310,6 +35993,8 @@ struct StampedRooms {
     /// The guest rooms of a type no typical plan is drawn for whose panels are the typical plan's
     /// of the type they vary ([`variant_of`]): by the room, the basis.
     derived_panels: BTreeMap<String, String>,
+    /// How each view was laid into each of its rooms.
+    fits: Vec<ViewFit>,
 }
 
 /// The electrical legends' designations (`3=3-WAY`, `OS2=WALL MOUNTED OCCUPANCY SENSOR …`) on the
@@ -48445,6 +49130,172 @@ mod tests {
         assert_eq!(rooms, BTreeMap::from([("201", 3), ("401", 3)]));
     }
 
+    /// Q6834: a unit plan sheet with one enlarged view ("ENLARGED QUEEN") of a 12' x 24' unit
+    /// inside 6 in walls drawn on both faces (inches), and the floor's units of the type drawn the
+    /// same at `rooms` (where the unit's inner corner lies, and whether it is drawn mirrored across
+    /// its width): places no six-inch grid holds. `features`: the unit's tub, closet wall and
+    /// vanity (without them the unit reads the same every way); `swing`: a door swing at the
+    /// entry. The session, the job and the view's devices (a receptacle, a luminaire, a switch,
+    /// at the unit points [`UNIT_DEVICES`]).
+    fn unit_fit_set(rooms: &[([f64; 2], bool)], features: bool, swing: bool) -> (crate::Session, GuidedJob, Vec<super::super::readers::ReadDevice>) {
+        let mut s = crate::Session::new();
+        let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+        let line = |s: &mut crate::Session, a: [f64; 2], b: [f64; 2]| {
+            s.execute("line", &json!({"points": [a, b]})).unwrap();
+        };
+        // The unit's lines, at `o`, mirrored across its width or not.
+        let unit = |s: &mut crate::Session, o: [f64; 2], mirrored: bool| {
+            let x = |v: f64| if mirrored { 144.0 - v } else { v };
+            let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+            for (a, b) in [(0.0, 144.0), (-6.0, 150.0)] {
+                let (lo, hi) = (a * 2.0, 288.0 - a);
+                let (lo, hi) = (if a < 0.0 { -6.0 } else { lo }, if a < 0.0 { 294.0 } else { hi });
+                segs.extend([([a, lo], [b, lo]), ([b, lo], [b, hi]), ([b, hi], [a, hi]), ([a, hi], [a, lo])]);
+            }
+            if features {
+                segs.extend([([2.0, 2.0], [32.0, 2.0]), ([32.0, 2.0], [32.0, 62.0]), ([32.0, 62.0], [2.0, 62.0])]);
+                segs.extend([([100.0, 210.0], [144.0, 210.0]), ([100.0, 214.0], [144.0, 214.0]), ([100.0, 210.0], [100.0, 214.0])]);
+                segs.push(([0.0, 120.0], [24.0, 120.0]));
+            }
+            for (a, b) in segs {
+                line(s, [o[0] + x(a[0]), o[1] + a[1]], [o[0] + x(b[0]), o[1] + b[1]]);
+            }
+            if swing {
+                let (start, end) = if mirrored { (180.0, 270.0) } else { (270.0, 360.0) };
+                s.execute("arc", &json!({"center": [o[0] + x(108.0), o[1] + 288.0], "radius": 32.0, "start": start, "end": end})).unwrap();
+            }
+        };
+        let x0 = 4234.0;
+        let lo = s.doc().unwrap().handseed;
+        for (a, b) in [([0.0, 0.0], [2000.0, 0.0]), ([2000.0, 0.0], [2000.0, 1400.0]), ([2000.0, 1400.0], [0.0, 1400.0]), ([0.0, 1400.0], [0.0, 0.0])]
+        {
+            line(&mut s, [x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+        }
+        let v = [x0 + 300.0, 200.0];
+        unit(&mut s, v, false);
+        s.execute("text", &json!({"at": [v[0], v[1] - 25.0], "text": "ENLARGED QUEEN", "height": 7.4})).unwrap();
+        s.execute("text", &json!({"at": [v[0], v[1] - 34.0], "text": "SCALE: 1/4\" = 1'-0\"", "height": 4.6})).unwrap();
+        let hi = s.doc().unwrap().handseed;
+        for (o, mirrored) in rooms {
+            unit(&mut s, *o, *mirrored);
+        }
+        job.sheet_regions = vec![SheetRegion {
+            number: "E-7".into(),
+            level: "2".into(),
+            discipline: "E".into(),
+            kind: "enlarged_plan".into(),
+            rect: [x0, 0.0, x0 + 2000.0, 1400.0],
+            area: None,
+            title_block: None,
+            not_built: String::new(),
+            levels: Vec::new(),
+            view: None,
+        }];
+        job.sheet_spans = vec![SheetSpan { sheet: "E-7".into(), lo, hi }];
+        let outlines: Vec<Value> = rooms
+            .iter()
+            .enumerate()
+            .map(|(i, (o, _))| {
+                json!({"name": "QUEEN", "number": format!("2{:02}", i + 1), "level": "Level 2",
+                    "outline": [[o[0], o[1]], [o[0] + 144.0, o[1]], [o[0] + 144.0, o[1] + 288.0], [o[0], o[1] + 288.0]]})
+            })
+            .collect();
+        if let Some(st) = job.stage_mut(StageName::Rooms) {
+            st.result = Some(json!({ "rooms": outlines }));
+        }
+        let read = UNIT_DEVICES
+            .iter()
+            .map(|(handle, kind, at)| super::super::readers::ReadDevice {
+                tag: kind.to_ascii_uppercase(),
+                kind: (*kind).into(),
+                circuit: "U-1".into(),
+                handle: (*handle).into(),
+                at: [v[0] + at[0], v[1] + at[1]],
+                sheet: "E-7".into(),
+                level: "Level 2".into(),
+                ..Default::default()
+            })
+            .collect();
+        (s, job, read)
+    }
+
+    /// The devices [`unit_fit_set`]'s view draws: handle, kind, the unit point.
+    const UNIT_DEVICES: [(&str, &str, [f64; 2]); 3] =
+        [("REC", "receptacle", [3.0, 150.0]), ("LUM", "luminaire", [72.0, 160.0]), ("SW", "switch", [141.0, 250.0])];
+
+    /// Where [`unit_fit_set`]'s room `o` (mirrored or not) has the unit point `p`.
+    fn unit_point(o: [f64; 2], mirrored: bool, p: [f64; 2]) -> [f64; 2] {
+        [o[0] + if mirrored { 144.0 - p[0] } else { p[0] }, o[1] + p[1]]
+    }
+
+    /// Q6834: a typical view is laid into each room of its type by fitting its own linework to
+    /// the room's, to a fraction of an inch: every device it draws lands where the room's own
+    /// drawing has that spot (a mirrored unit's mirrored), not on the six-inch grid the fit's
+    /// vote is counted on (that left them up to 3 in off each way, and a laying a wall face over
+    /// scored as well). Each device keeps the fit and its residual.
+    #[test]
+    fn a_typical_view_lands_on_each_rooms_own_linework_to_a_fraction_of_an_inch() {
+        let rooms = [([10_003.5, 2.25], false), ([10_407.25, 3.75], true), ([10_811.0, -1.5], false)];
+        let (s, job, read) = unit_fit_set(&rooms, true, false);
+        let unplaced: Vec<&super::super::readers::ReadDevice> = read.iter().collect();
+        let stamped = stamp_typical_rooms(s.doc().unwrap(), &job, &[], &unplaced);
+        assert_eq!(stamped.devices.len(), 9, "{:?} {:?}", stamped.report, stamped.devices);
+        for (i, (o, mirrored)) in rooms.iter().enumerate() {
+            let room = format!("2{:02}", i + 1);
+            for (handle, _, p) in UNIT_DEVICES {
+                let want = unit_point(*o, *mirrored, p);
+                let got = stamped.devices.iter().find(|d| d.room == room && d.handle == handle).map(|d| d.at);
+                assert!(
+                    got.is_some_and(|g| (g[0] - want[0]).hypot(g[1] - want[1]) <= 0.25),
+                    "room {room} {handle}: {got:?} vs {want:?}; {:?}",
+                    stamped.fits
+                );
+            }
+        }
+        // Each laying is on the linework with its residual, none asked about; the devices say so.
+        assert_eq!(stamped.fits.len(), 3, "{:?}", stamped.fits);
+        assert!(stamped.fits.iter().all(|f| f.fit.fine.is_some_and(|q| q.residual_in < 0.25) && !f.asked()), "{:?}", stamped.fits);
+        assert!(stamped.devices.iter().all(|d| d.registration.contains("residual") && !d.registration.contains("asked")), "{:?}", stamped.devices);
+        assert!(stamped.devices.iter().filter(|d| d.room == "202").all(|d| d.registration.contains("mirrored")), "{:?}", stamped.devices);
+    }
+
+    /// Q6834: a unit that reads the same every way (its walls only) gives the linework no turn to
+    /// choose: the devices are laid by the best fit, each noting the other turn, and the job asks
+    /// (one question for the view, its rooms listed, keeping the fit by default); never a silent
+    /// pick. A door swing drawn in the view and on the floor settles it, the swing's turn taken.
+    #[test]
+    fn a_symmetric_unit_is_asked_about_unless_its_door_swings_settle_the_turn() {
+        let rooms = [([10_003.5, 2.25], false), ([10_407.25, 3.75], true)];
+        let (s, mut job, read) = unit_fit_set(&rooms, false, false);
+        let unplaced: Vec<&super::super::readers::ReadDevice> = read.iter().collect();
+        let stamped = stamp_typical_rooms(s.doc().unwrap(), &job, &[], &unplaced);
+        assert!(!stamped.fits.is_empty() && stamped.fits.iter().all(ViewFit::asked), "{:?}", stamped.fits);
+        assert!(stamped.devices.iter().all(|d| d.registration.contains("asked")), "{:?}", stamped.devices);
+        ask_view_fits(&mut job, &stamped.fits);
+        let asked: Vec<&Question> = job.stages.iter().flat_map(|st| &st.questions).filter(|q| q.question.starts_with(VIEW_FIT_QUESTION)).collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].default.as_deref(), Some(VIEW_FIT_KEEP));
+        let listed =
+            asked[0].evidence.as_ref().and_then(|e| e.values.as_ref()).and_then(|v| v.get("rooms")).and_then(Value::as_array).map_or(0, Vec::len);
+        assert_eq!(listed, 2);
+        // Asked once: a second pass adds no other question.
+        ask_view_fits(&mut job, &stamped.fits);
+        assert_eq!(job.stages.iter().flat_map(|st| &st.questions).filter(|q| q.question.starts_with(VIEW_FIT_QUESTION)).count(), 1);
+        // The entry's door swing in the view and on the floor: the turn is the swing's.
+        let (s, job, read) = unit_fit_set(&rooms, false, true);
+        let unplaced: Vec<&super::super::readers::ReadDevice> = read.iter().collect();
+        let stamped = stamp_typical_rooms(s.doc().unwrap(), &job, &[], &unplaced);
+        assert!(stamped.fits.iter().all(|f| !f.asked() && f.note.contains("the door swings chose")), "{:?}", stamped.fits);
+        for (i, (o, mirrored)) in rooms.iter().enumerate() {
+            let room = format!("2{:02}", i + 1);
+            for (handle, _, p) in UNIT_DEVICES {
+                let want = unit_point(*o, *mirrored, p);
+                let got = stamped.devices.iter().find(|d| d.room == room && d.handle == handle).map(|d| d.at);
+                assert!(got.is_some_and(|g| (g[0] - want[0]).hypot(g[1] - want[1]) <= 0.25), "room {room} {handle}: {got:?} vs {want:?}");
+            }
+        }
+    }
+
     /// Q6721: one unit plan sheet with two enlarged views drawn alike (12' x 24', inches): the
     /// typical unit's (`typical`), a receptacle at (20, 20), and its accessible variant's
     /// (`accessible`), a receptacle at (120, 260); rooms named `names` at x = 10000, 10400,
@@ -52851,7 +53702,7 @@ mod tests {
         let from = Vec2::new(72.0, 144.0);
         let room = [Vec2::new(5000.0, 1000.0), Vec2::new(5144.0, 1000.0), Vec2::new(5144.0, 1288.0), Vec2::new(5000.0, 1288.0)];
         let right = Vec2::new(5072.0, 1144.0);
-        let off = RoomFit { k: 0, from, to: right + Vec2::new(15.0, -13.0), rigid: true };
+        let off = RoomFit { k: 0, from, to: right + Vec2::new(15.0, -13.0), rigid: true, fine: None, ties: 0 };
         let got = outline_fit(off, &pts, &room, 24.0, 0.5);
         assert!(got.to.dist(right) < 0.5, "{:?}", got.to);
         // Turned half round, the same.
@@ -53421,7 +54272,14 @@ mod tests {
         // Room to view to another room: each of the eight turns undone exactly.
         let view = [0.0, 0.0, 144.0, 288.0];
         for k in 0..8u8 {
-            let fit = RoomFit { k, from: cadaddy_geom::Vec2::new(72.0, 144.0), to: cadaddy_geom::Vec2::new(10_072.0, 144.0), rigid: true };
+            let fit = RoomFit {
+                k,
+                from: cadaddy_geom::Vec2::new(72.0, 144.0),
+                to: cadaddy_geom::Vec2::new(10_072.0, 144.0),
+                rigid: true,
+                fine: None,
+                ties: 0,
+            };
             for p in [[10.0, 20.0], [130.0, 270.0], [72.0, 0.0]] {
                 let q = place_in_room(p, view, [10_000.0, 0.0, 10_144.0, 288.0], fit).unwrap();
                 let back = view_point(q, fit).unwrap();
@@ -53429,7 +54287,8 @@ mod tests {
             }
         }
         // A fit by shares of the box can't be undone.
-        let loose = RoomFit { k: 0, from: cadaddy_geom::Vec2::new(0.0, 0.0), to: cadaddy_geom::Vec2::new(0.0, 0.0), rigid: false };
+        let loose =
+            RoomFit { k: 0, from: cadaddy_geom::Vec2::new(0.0, 0.0), to: cadaddy_geom::Vec2::new(0.0, 0.0), rigid: false, fine: None, ties: 0 };
         assert!(view_point([1.0, 1.0], loose).is_none());
     }
 
@@ -54795,7 +55654,8 @@ mod tests {
         assert_eq!(a.aff_in, Some(44.0), "{a:?}");
         assert!(a.aff_note.contains("A-77") && a.aff_note.contains("SEE ARCHITECTURAL PLANS"), "{a:?}");
         assert!((a.at[0] - 10_008.0).abs() < 4.0 && (a.at[1] - 60.0).abs() < 4.0, "{a:?}");
-        assert!(a.located.contains("A-77") && a.located.contains("3.3 ft away"), "{a:?}");
+        // (Its electrical spot where its own view, laid on the room's lines, draws it: Q6834.)
+        assert!(a.located.contains("A-77") && a.located.contains("ft away at [834.00, 1.67] ft"), "{a:?}");
         // The switch: 38 in at its symbol; the south wall's note has no device on its wall.
         let sw = get("S");
         assert_eq!(sw.aff_in, Some(38.0), "{sw:?}");

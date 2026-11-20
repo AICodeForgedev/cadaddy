@@ -531,7 +531,7 @@ pub(crate) fn sheet_picture(job: &GuidedJob, number: &str) -> Option<String> {
 }
 
 /// The packet's page facts of a sheet's current copy.
-fn sheet_page<'a>(job: &'a GuidedJob, number: &str) -> Option<&'a Value> {
+pub(crate) fn sheet_page<'a>(job: &'a GuidedJob, number: &str) -> Option<&'a Value> {
     let index = job.index.as_ref()?.get("sheets")?.as_array()?;
     let sh = index.iter().find(|s| s.get("number").and_then(Value::as_str).is_some_and(|n| same_sheet(n, number)))?;
     let source = sh.get("sources").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str)?;
