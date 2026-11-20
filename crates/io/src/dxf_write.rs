@@ -1930,14 +1930,9 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
             w.i(282, 50);
             w.i(283, 0);
             w.i(71, 2);
-            let mut pts = wo.boundary.clone();
-            if let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied())
-                && first != last
-            {
-                pts.push(first);
-            }
+            let pts = wo.closed_boundary();
             w.i(91, pts.len() as i64);
-            for q in pts {
+            for q in pts.iter() {
                 w.p2(14, Vec2::new((q.x - o.x) / sx - 0.5, 0.5 - (q.y - o.y) / sy));
             }
         }
@@ -2641,7 +2636,9 @@ fn vport_table(w: &mut W, d: &Drawing, ext: Bounds2) {
         w.i(70, 0);
         w.p2(10, finite(t.min, Vec2::ZERO));
         w.p2(11, finite(t.max, Vec2::new(1.0, 1.0)));
-        w.p2(12, finite(t.center, Vec2::ZERO));
+        // The view centre in display coordinates, turned by the twist.
+        let twist = if t.twist.is_finite() { cadaddy_geom::norm_angle(t.twist) } else { 0.0 };
+        w.p2(12, dxf_ext::model_center_to_dcs(finite(t.center, Vec2::ZERO), twist));
         // Snap grid origin and rotation (SNAPBASE, SNAPANG in degrees): R13+ files keep them here.
         w.p2(13, d.header.point("SNAPBASE").map(|p| p.xy()).filter(|p| p.is_finite()).unwrap_or(Vec2::ZERO));
         w.p2(14, d.header.snap_unit());
@@ -3451,9 +3448,11 @@ pub(crate) fn emit(v: &Views, version: Version, target: Version, dwg: bool, brid
         w.f(50, s.oblique.to_degrees());
         w.i(71, if s.backwards { 2 } else { 0 } | if s.upside_down { 4 } else { 0 });
         w.f(42, 0.2);
-        // The built-in font goes out as `txt`, which every reader has; CADaddy's own name
-        // travels in `CADADDY` xdata (`1000 FONT`, name) so the style reopens with it.
-        let file = if s.font.eq_ignore_ascii_case("CADaddy Stroke") { "txt" } else { s.font.as_str() };
+        // The built-in font goes out as `txt`, which every reader has, and a Linux font as its
+        // Windows one with portable fonts; CADaddy's own name travels in `CADADDY` xdata
+        // (`1000 FONT`, name) so the style reopens with it.
+        let file =
+            if s.font.eq_ignore_ascii_case("CADaddy Stroke") { "txt" } else { cadaddy_fonts::windows::written_font(&s.font, d.portable_fonts) };
         w.s(3, file);
         w.s(4, &s.big_font);
         if s.annotative {
@@ -3496,7 +3495,10 @@ pub(crate) fn emit(v: &Views, version: Version, target: Version, dwg: bool, brid
         w.s(2, &v.name);
         w.i(70, i64::from(v.layout.is_some()));
         w.f(40, v.height);
-        w.p2(10, v.center);
+        // The view centre in display coordinates, turned by the twist (a camera's view keeps it as
+        // is, as the reader does).
+        let twist = if v.twist.is_finite() { cadaddy_geom::norm_angle(v.twist) } else { 0.0 };
+        w.p2(10, if v.camera.is_some() { v.center } else { dxf_ext::model_center_to_dcs(v.center, twist) });
         w.f(41, v.width);
         // A camera's view: its target, the direction to the camera at full length, its lens.
         match v.camera {
