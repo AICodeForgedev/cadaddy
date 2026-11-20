@@ -1,4 +1,4 @@
-//! Lights of rendered views: LIGHT (and POINTLIGHT, SPOTLIGHT, DISTANTLIGHT), light.set and
+//! Lights of rendered views: LIGHT (and POINTLIGHT, SPOTLIGHT, DISTANTLIGHT, AREALIGHT), light.set and
 //! LIGHTLIST; the sun (SUNPROPERTIES, SUNSTATUS) and the exposure of rendered views
 //! (RENDEREXPOSURE), and how the Realistic visual style finishes its image (VISUALSTYLES: ambient
 //! occlusion, soft shadows, the tone curve). The model is [`cadaddy_doc::lighting`]; the
@@ -13,7 +13,7 @@ use super::*;
 use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 
 pub fn specs() -> Vec<CommandSpec> {
-    let light_params = "{kind?: point|spot|distant (default point), position: [x, y, z?], target?: [x, y, z?] (spot and distant: where it points; default straight down), intensity? (candela; distant: a factor of the sun), color?: 1–255 | \"red\" | \"r,g,b\" | \"#rrggbb\", name?, on?, shadows?, hotspot?, falloff? (spot, degrees), attenuation?: none|linear|square} → {handle}";
+    let light_params = "{kind?: point|spot|distant|area (default point), position: [x, y, z?] (area: the panel's centre), target?: [x, y, z?] (spot, distant and area: where it points or faces; default straight down), intensity? (candela; area: candela per square metre of its face; distant: a factor of the sun), color?: 1–255 | \"red\" | \"r,g,b\" | \"#rrggbb\", name?, on?, shadows?, hotspot?, falloff? (spot, degrees), attenuation?: none|linear|square, width?, length? (area: drawing units, default a 2 × 4 ft panel), twist? (area: degrees about its face)} → {handle}";
     vec![
         CommandSpec::new("light", "Light", run_light)
             .menu(&["View", "Render", "Light"])
@@ -28,10 +28,14 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("distantlight", "Distant Light", |s, p| run_kind(s, p, LightKind::Distant))
             .params("as light, kind distant")
             .interactive(|_| Ok(Box::new(LightM::new(Some(LightKind::Distant))))),
+        CommandSpec::new("arealight", "Area Light", |s, p| run_kind(s, p, LightKind::Area))
+            .menu(&["View", "Render", "Area Light"])
+            .params("as light, kind area: {position: [x, y, z?] (the panel's centre), target?: [x, y, z?] (where its face looks; default straight down), width?, length? (drawing units; default a 2 × 4 ft panel), twist? (degrees), intensity? (candela per square metre)} → {handle}")
+            .interactive(|_| Ok(Box::new(LightM::new(Some(LightKind::Area))))),
         CommandSpec::new("light.set", "Change Lights", run_set).params("{handles?: [hex] (default: the selection), …the fields of light} → {changed}"),
         CommandSpec::new("lightlist", "Light List", run_list)
             .menu(&["View", "Render", "Light List"])
-            .params("{} → {lights: [{handle, name, kind, on, position, target, intensity, color}]}")
+            .params("{} → {lights: [{handle, name, kind, on, position, target, intensity, color, width?, length?, twist? (area lights)}]}")
             .noundo(),
         CommandSpec::new("sunproperties", "Sun Properties", run_sun)
             .menu(&["View", "Render", "Sun Properties"])
@@ -69,7 +73,18 @@ fn point3(p: &Value, key: &str) -> Result<Option<Vec3>> {
 /// Apply the light fields of `p` to `l`.
 fn apply(l: &mut Light, p: &Value) -> Result<()> {
     if let Some(k) = str_param(p, "kind") {
-        l.kind = LightKind::parse(k).ok_or_else(|| bad("light", format!("unknown light kind `{k}` (point, spot or distant)")))?;
+        l.kind = LightKind::parse(k).ok_or_else(|| bad("light", format!("unknown light kind `{k}` (point, spot, distant or area)")))?;
+    }
+    for (key, field) in [("width", &mut l.width), ("length", &mut l.length)] {
+        if let Some(v) = num(p, key)? {
+            if !(v > 0.0 && v <= Light::MAX_SIZE) {
+                return Err(bad("light", format!("`{key}` must be more than 0 and at most {} drawing units", Light::MAX_SIZE)));
+            }
+            *field = v;
+        }
+    }
+    if let Some(v) = num(p, "twist")? {
+        l.twist = v.to_radians();
     }
     if let Some(v) = point3(p, "position")? {
         l.position = v;
@@ -120,8 +135,17 @@ fn color(p: &Value) -> Result<Option<cadaddy_doc::color::Color>> {
     }
 }
 
+/// A 2 × 4 ft panel in the drawing's units: an area light's size when none is given.
+fn panel_size(s: &Session) -> Result<(f64, f64)> {
+    let d = s.doc()?;
+    let m = cadaddy_doc::material::metres_per_unit(d.header.i64("INSUNITS", 0), d.header.i64("MEASUREMENT", 0) == 1);
+    let m = if m.is_finite() && m > 0.0 { m } else { 1.0 };
+    Ok((0.6096 / m, 1.2192 / m))
+}
+
 fn make(s: &mut Session, p: &Value, kind: Option<LightKind>) -> Result<Value> {
-    let mut l = Light { kind: kind.unwrap_or_default(), ..Light::default() };
+    let (width, length) = panel_size(s)?;
+    let mut l = Light { kind: kind.unwrap_or_default(), width, length, ..Light::default() };
     apply(&mut l, p)?;
     if point3(p, "position")?.is_none() {
         return Err(bad("light", "`position` is required"));
@@ -137,6 +161,7 @@ fn make(s: &mut Session, p: &Value, kind: Option<LightKind>) -> Result<Value> {
                 LightKind::Point => "Point",
                 LightKind::Spot => "Spot",
                 LightKind::Distant => "Distant",
+                LightKind::Area => "Area",
             }
         );
     }
@@ -195,11 +220,17 @@ fn run_list(s: &mut Session, _p: &Value) -> Result<Value> {
         .iter()
         .filter_map(|e| {
             let EntityKind::Light(l) = &e.kind else { return None };
-            Some(json!({
+            let mut v = json!({
                 "handle": e.handle.hex(), "name": l.name, "kind": l.kind.as_str(), "on": l.on,
                 "position": [l.position.x, l.position.y, l.position.z], "target": [l.target.x, l.target.y, l.target.z],
                 "intensity": l.intensity, "color": serde_json::to_value(e.common.color).unwrap_or(Value::Null),
-            }))
+            });
+            if l.kind == LightKind::Area {
+                v["width"] = json!(l.width);
+                v["length"] = json!(l.length);
+                v["twist"] = json!(l.twist.to_degrees());
+            }
+            Some(v)
         })
         .collect();
     Ok(json!({ "lights": lights }))
@@ -418,10 +449,12 @@ impl Interactive for LightM {
     }
     fn prompt(&self, _s: &Session) -> Prompt {
         match (self.kind, self.position) {
-            (None, _) => Prompt::new("Enter light type", Accept::TEXT).kw(&["Point", "Spot", "Distant"]).default("Point"),
+            (None, _) => Prompt::new("Enter light type", Accept::TEXT).kw(&["Point", "Spot", "Distant", "Area"]).default("Point"),
             (Some(LightKind::Distant), None) => Prompt::new("Specify light direction FROM", Accept::POINT),
+            (Some(LightKind::Area), None) => Prompt::new("Specify the panel's centre", Accept::POINT),
             (Some(_), None) => Prompt::new("Specify source location", Accept::POINT),
             (Some(LightKind::Distant), Some(_)) => Prompt::new("Specify light direction TO", Accept::POINT),
+            (Some(LightKind::Area), Some(_)) => Prompt::new("Specify where its face looks", Accept::POINT),
             (Some(_), Some(_)) => Prompt::new("Specify target location", Accept::POINT),
         }
     }

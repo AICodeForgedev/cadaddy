@@ -1502,6 +1502,7 @@
 	Point Light	Punktlicht
 	Spotlight	Spotlicht
 	Distant Light	Fernlicht
+	Area Light	Flächenlicht
 	Change Lights	Lichter ändern
 	Section Plane	Schnittebene
 	Live Section	Live-Schnitt

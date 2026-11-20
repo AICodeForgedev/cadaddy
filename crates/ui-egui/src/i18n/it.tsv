@@ -1699,6 +1699,7 @@ menu	Modify	Edita
 	Point Light	Luce puntiforme
 	Spotlight	Faretto
 	Distant Light	Luce distante
+	Area Light	Luce ad area
 	Change Lights	Modifica luci
 	Section Plane	Piano di sezione
 	Live Section	Sezione dinamica

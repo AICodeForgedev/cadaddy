@@ -1695,6 +1695,7 @@ menu	View	عرض
 	Point Light	ضوء نقطي
 	Spotlight	ضوء موجه
 	Distant Light	ضوء بعيد
+	Area Light	ضوء مساحي
 	Change Lights	تغيير الأضواء
 	Section Plane	مستوى المقطع
 	Live Section	مقطع مباشر

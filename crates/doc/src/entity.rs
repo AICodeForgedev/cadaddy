@@ -1971,9 +1971,15 @@ impl EntityKind {
             }
             EntityKind::Tolerance(t) => vec![Prim::Point(t.insert.xy())],
             EntityKind::Shape(sh) => vec![Prim::Point(sh.insert.xy())],
-            // A light shows as its glyph: a point, and a spot's aim.
+            // A light shows as its glyph: a point, and a spot's aim; an area light its outline too.
             EntityKind::Light(l) => match l.kind {
                 crate::lighting::LightKind::Point => vec![Prim::Point(l.position.xy())],
+                crate::lighting::LightKind::Area => {
+                    let c = l.area_corners().map(|p| p.xy());
+                    let mut out = vec![Prim::Point(l.position.xy()), Prim::Seg(Segment::Line(GLine::new(l.position.xy(), l.target.xy())))];
+                    out.extend((0..4).filter_map(|k| Some(Prim::Seg(Segment::Line(GLine::new(*c.get(k)?, *c.get((k + 1) % 4)?))))));
+                    out
+                }
                 _ => vec![Prim::Point(l.position.xy()), Prim::Seg(Segment::Line(GLine::new(l.position.xy(), l.target.xy())))],
             },
             EntityKind::Unknown(_) => Vec::new(),
@@ -2217,8 +2223,13 @@ impl EntityKind {
                 t.dir = Vec2::from_angle(cadaddy_geom::norm_angle(a)).to3(0.0);
             }
             EntityKind::Light(l) => {
+                let u = l.area_axes().0;
+                let along = m.apply_vec(u.xy());
                 t3(&mut l.position);
                 t3(&mut l.target);
+                l.width *= s;
+                l.length *= s;
+                l.set_width_axis(along.to3(u.z));
             }
             EntityKind::Shape(sh) => {
                 t3(&mut sh.insert);

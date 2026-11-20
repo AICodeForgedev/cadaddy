@@ -6,13 +6,16 @@
 // environment (RENDERENVIRONMENT): background, fog by distance from the front of the scene in
 // linear light, white balance.
 struct Light {
-    // xyz: position (distant: towards the light); w: kind (0 distant, 1 point, 2 spot)
+    // xyz: position (distant: towards the light; area: the face's centre); w: kind (0 distant,
+    // 1 point, 2 spot, 3 area)
     pos: vec4<f32>,
-    // xyz: spot direction; w: cos of the hotspot half-angle
+    // xyz: spot direction (area: the lit face's normal); w: cos of the hotspot half-angle (area:
+    // half its width)
     dir: vec4<f32>,
-    // rgb: colour × intensity; w: cos of the falloff half-angle
+    // rgb: colour × intensity (area: radiance); w: cos of the falloff half-angle (area: half its
+    // length)
     rgb: vec4<f32>,
-    // x: attenuation (0 none, 1 1/d, 2 1/d²)
+    // x: attenuation (0 none, 1 1/d, 2 1/d²); yzw: an area light's width axis
     att: vec4<f32>,
 };
 
@@ -455,6 +458,69 @@ fn sun_visibility(wp: vec3<f32>, n: vec3<f32>) -> f32 {
     return sum / 9.0;
 }
 
+// What an area light gives a point (cadaddy_render::light::area_light): xyz the direction
+// standing for it, w the projected solid angle of its face above the point's horizon (0: none).
+fn area_light(l: Light, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec4<f32> {
+    let nf = l.dir.xyz;
+    let front = dot(p - l.pos.xyz, nf);
+    if (front <= 1e-9) {
+        return vec4<f32>(0.0);
+    }
+    let ax = l.att.yzw;
+    let wx = cross(nf, ax);
+    let hu = ax * l.dir.w;
+    let hw = wx * l.rgb.w;
+    var rel = array<vec3<f32>, 4>(l.pos.xyz - hu - hw - p, l.pos.xyz + hu - hw - p, l.pos.xyz + hu + hw - p, l.pos.xyz - hu + hw - p);
+    var cut: array<vec3<f32>, 8>;
+    var count = 0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let a = rel[i];
+        let b = rel[(i + 1) % 4];
+        let da = dot(a, n);
+        let db = dot(b, n);
+        if (da >= 0.0 && count < 8) {
+            cut[count] = a;
+            count = count + 1;
+        }
+        if ((da >= 0.0) != (db >= 0.0) && count < 8) {
+            cut[count] = a + (b - a) * (da / (da - db));
+            count = count + 1;
+        }
+    }
+    if (count < 3) {
+        return vec4<f32>(0.0);
+    }
+    var sum = 0.0;
+    var mid = vec3<f32>(0.0);
+    for (var i = 0; i < count; i = i + 1) {
+        let a = normalize(cut[i]);
+        let b = normalize(cut[(i + 1) % count]);
+        mid = mid + a;
+        let c = cross(a, b);
+        let len = length(c);
+        if (len > 1e-12) {
+            sum = sum + acos(clamp(dot(a, b), -1.0, 1.0)) * dot(n, c / len);
+        }
+    }
+    let psa = abs(sum) * 0.5;
+    if (psa <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let r = n * (2.0 * dot(n, v)) - v;
+    let rd = dot(r, nf);
+    var spot = l.pos.xyz;
+    if (rd < -1e-9) {
+        let q = p + r * (-front / rd) - l.pos.xyz;
+        spot = l.pos.xyz + ax * clamp(dot(q, ax), -l.dir.w, l.dir.w) + wx * clamp(dot(q, wx), -l.rgb.w, l.rgb.w);
+    }
+    let to = spot - p;
+    var dir = to / max(length(to), 1e-12);
+    if (dot(dir, n) <= 0.05) {
+        dir = normalize(mid);
+    }
+    return vec4<f32>(dir, psa);
+}
+
 fn physical(o: VO, n: vec3<f32>, back: bool) -> vec4<f32> {
     var base = o.c.rgb;
     if (o.m.z >= 0.0) {
@@ -484,6 +550,13 @@ fn physical(o: VO, n: vec3<f32>, back: bool) -> vec4<f32> {
         let l = u.lights[i];
         if (l.pos.w < 0.5) {
             col = col + l.rgb.rgb * brdf_cos(n, v, normalize(l.pos.xyz), base, rough, metal);
+            continue;
+        }
+        if (l.pos.w > 2.5) {
+            let a = area_light(l, o.wp, n, v);
+            if (a.w > 0.0) {
+                col = col + l.rgb.rgb * (a.w / max(dot(n, a.xyz), 1e-3)) * brdf_cos(n, v, a.xyz, base, rough, metal);
+            }
             continue;
         }
         let to = l.pos.xyz - o.wp;

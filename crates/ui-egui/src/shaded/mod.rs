@@ -1927,15 +1927,21 @@ impl Gpu {
         }
         for i in 0..16 {
             let l = lights.get(i);
+            use cadaddy_doc::lighting::LightKind;
             let kind = l.map_or(1.0, |l| match l.kind {
-                cadaddy_doc::lighting::LightKind::Distant => 0.0,
-                cadaddy_doc::lighting::LightKind::Point => 1.0,
-                cadaddy_doc::lighting::LightKind::Spot => 2.0,
+                LightKind::Distant => 0.0,
+                LightKind::Point => 1.0,
+                LightKind::Spot => 2.0,
+                LightKind::Area => 3.0,
             });
-            let pos = l.map_or(Vec3::ZERO, |l| if l.kind == cadaddy_doc::lighting::LightKind::Distant { l.pos } else { l.pos - o });
+            let area = l.is_some_and(|l| l.kind == LightKind::Area);
+            let pos = l.map_or(Vec3::ZERO, |l| if l.kind == LightKind::Distant { l.pos } else { l.pos - o });
             let dir = l.map_or(Vec3::Z, |l| l.dir);
             let rgb = l.map_or([0.0; 3], |l| l.rgb);
             let att = l.map_or(2.0, |l| l.attenuation.dxf() as f32);
+            // An area light's half width and length take the cone's places; its width axis the
+            // spare ones.
+            let axis = l.map_or(Vec3::ZERO, |l| if area { l.axis } else { Vec3::ZERO });
             for x in [
                 pos.x as f32,
                 pos.y as f32,
@@ -1944,15 +1950,15 @@ impl Gpu {
                 dir.x as f32,
                 dir.y as f32,
                 dir.z as f32,
-                l.map_or(1.0, |l| l.cos_inner),
+                l.map_or(1.0, |l| if area { l.half[0] as f32 } else { l.cos_inner }),
                 rgb[0],
                 rgb[1],
                 rgb[2],
-                l.map_or(0.0, |l| l.cos_outer),
+                l.map_or(0.0, |l| if area { l.half[1] as f32 } else { l.cos_outer }),
                 att,
-                0.0,
-                0.0,
-                0.0,
+                axis.x as f32,
+                axis.y as f32,
+                axis.z as f32,
             ] {
                 put(x);
             }

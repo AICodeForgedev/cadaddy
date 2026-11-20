@@ -1781,6 +1781,7 @@
 	Point Light	點光源
 	Spotlight	聚光燈
 	Distant Light	遠光源
+	Area Light	面光源
 	Change Lights	變更光源
 	Section Plane	剖面平面
 	Live Section	即時剖面

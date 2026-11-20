@@ -1578,6 +1578,7 @@
 	Point Light	点光源
 	Spotlight	聚光灯
 	Distant Light	平行光
+	Area Light	面光源
 	Change Lights	更改光源
 	Section Plane	截面平面
 	Live Section	活动截面

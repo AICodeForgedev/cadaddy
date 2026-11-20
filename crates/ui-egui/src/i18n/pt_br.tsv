@@ -1707,6 +1707,7 @@
 	Point Light	Luz pontual
 	Spotlight	Holofote
 	Distant Light	Luz distante
+	Area Light	Luz de área
 	Change Lights	Alterar luzes
 	Section Plane	Plano de corte
 	Live Section	Corte dinâmico

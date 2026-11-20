@@ -1784,6 +1784,7 @@
 	Point Light	Nokta Işık
 	Spotlight	Spot Işık
 	Distant Light	Uzak Işık
+	Area Light	Alan Işığı
 	Change Lights	Işıkları Değiştir
 	Section Plane	Kesit Düzlemi
 	Live Section	Canlı Kesit
