@@ -273,6 +273,19 @@ const READING: &[&str] = &[
     "crates/mepfix/src/wall_reader.rs",
 ];
 
+/// [`READING`] and every file the job's stages are split into (Q6833: cmd/guided/*.rs, the
+/// stages guided.rs drives; its test files read as no source).
+fn reading_files() -> Vec<String> {
+    let mut out: Vec<String> = READING.iter().map(|f| f.to_string()).collect();
+    let mut stages = Vec::new();
+    rust_files(&root().join("crates/engine/src/cmd/guided"), &mut stages);
+    let mut stages: Vec<String> = stages.iter().filter_map(|p| p.strip_prefix(root()).ok().map(|r| r.to_string_lossy().replace('\\', "/"))).collect();
+    stages.sort();
+    assert!(stages.len() >= 10, "cmd/guided/ holds the job's stage files: {stages:?}");
+    out.extend(stages);
+    out
+}
+
 /// Word lists that stay in the reading code, each with its reason: (file, signature, reason).
 /// A list's signature is `const NAME`, or its first two words.
 const ALLOWED: &[(&str, &str, &str)] = &[
@@ -283,43 +296,53 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "CAD layer-name parts (NCS codes such as IDEN, DIMS, POWR, A-WALL): drafting convention of layer naming",
     ),
     (
-        "crates/engine/src/cmd/guided.rs",
+        "crates/engine/src/cmd/guided/typical_units.rs",
         "[ WALL ELEVATION]",
         "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
     ),
     (
-        "crates/engine/src/cmd/guided.rs",
+        "crates/engine/src/cmd/guided/devices_marks.rs",
         "switch | 3way_switch",
         "model kinds and property values: our own names (Q6211 kindenum owns them), not words read off a document",
     ),
     (
-        "crates/engine/src/cmd/guided.rs",
+        "crates/engine/src/cmd/guided/model_documents.rs",
         "[type fixture_description]",
         "document format: the field and column labels of schedules, cut sheets, panel schedules and title blocks",
     ),
     (
-        "crates/engine/src/cmd/guided.rs",
+        "crates/engine/src/cmd/guided/model_documents.rs",
         "[type device_type]",
         "model kinds and property values: the property keys a model element's own xdata carries (type, device_type, type_mark…), read to name a host, not words read off a document",
     ),
     (
-        "crates/engine/src/cmd/guided.rs",
+        "crates/engine/src/cmd/guided/mep_runs.rs",
         "const UNDERGROUND_SHEETS",
         "our own output and command vocabulary (generated sheet names, file types, command ids, CAD entity types, layer names we write)",
     ),
     (
-        "crates/engine/src/cmd/guided.rs",
+        "crates/engine/src/cmd/guided/walls_rooms.rs",
         "[WALL ELEVATION]",
         "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
     ),
     (
-        "crates/engine/src/cmd/guided.rs",
+        "crates/engine/src/cmd/guided/walls_rooms.rs",
         "[type: name:]",
         "model kinds and property values: the room element's own xdata tag keys (type:, name:, area_sf:, basis:) the build writes, not words read off a document",
     ),
-    ("crates/engine/src/cmd/guided.rs", "[ST ND]", "grammar: ordinal, number, joining and markup words of the language"),
+    ("crates/engine/src/cmd/guided/walls_rooms.rs", "[ST ND]", "grammar: ordinal, number, joining and markup words of the language"),
     (
-        "crates/engine/src/cmd/guided.rs",
+        "crates/engine/src/cmd/guided/registration.rs",
+        "[ELEVATION SECTION]",
+        "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
+    ),
+    (
+        "crates/engine/src/cmd/guided/view_scales.rs",
+        "[ELEVATION SECTION]",
+        "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
+    ),
+    (
+        "crates/engine/src/cmd/guided/walls_rooms.rs",
         "[ELEVATION SECTION]",
         "drafting convention: view, reference and table types (ELEVATION, SECTION, DETAIL, SEE SHEET, SCHEDULE), how any set is organised",
     ),
@@ -872,7 +895,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "our own output and command vocabulary (generated sheet names, file types, command ids, CAD entity types, layer names we write)",
     ),
     (
-        "crates/engine/src/cmd/guided.rs",
+        "crates/engine/src/cmd/guided/typical_units.rs",
         "FLOOR | FLOORS",
         "grammar: the words that say which floor a schedule row's description is for (FLOOR, LEVEL), dropped to compare uses; not words of one set",
     ),
@@ -979,12 +1002,13 @@ fn no_new_word_list_creeps_into_the_reading_code() {
     }
     let mut new = Vec::new();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    for f in READING {
+    for f in &reading_files() {
+        let f = f.as_str();
         let p = root().join(f);
         assert!(p.exists(), "{f} is gone: update READING");
         for (sig, n) in word_lists(&tokens(&source(&p))) {
             seen.insert((f.to_string(), sig.clone()));
-            if !allowed.contains(&(*f, sig.as_str())) {
+            if !allowed.contains(&(f, sig.as_str())) {
                 new.push(format!("    (\"{f}\", \"{}\", \"…\"), // {n} words", sig.replace('\\', "\\\\").replace('"', "\\\"")));
             }
         }
