@@ -3686,3 +3686,27 @@
 	Conduit Runs	Траси труб
 	Conduit Run Edits	Правки трас труб
 	Read Slab and Foundation Design	Прочитати проєкт плити та фундаменту
+	Save changes to block "{name}"?	Зберегти зміни в блоці «{name}»?
+	Multiple Insert	Множинна вставка
+	List Job Questions	Список запитань завдання
+	Review Job Sheet Reading	Переглянути читання аркуша завдання
+	Enter number of rows (---)	Введіть кількість рядів (---)
+	Enter number of columns (|||)	Введіть кількість стовпців (|||)
+	Enter distance between rows or specify unit cell (---)	Введіть відстань між рядами або вкажіть комірку (---)
+	Specify distance between columns (|||)	Вкажіть відстань між стовпцями (|||)
+	Specify X scale factor	Вкажіть масштаб за X
+	Enter X scale factor, specify opposite corner	Введіть масштаб за X, вкажіть протилежний кут
+	Specify Z scale factor or	Вкажіть масштаб за Z або
+	Specify included angle for arc	Вкажіть центральний кут дуги
+	The object is minserted.	Об'єкт вставлено як множинну вставку.
+	Enter choice, 1 to 5	Введіть варіант, від 1 до 5
+	Enter denominator of smallest fraction to display	Введіть знаменник найменшого дробу для показу
+	Enter number of digits to right of decimal point (0 to 8)	Введіть кількість знаків після коми (від 0 до 8)
+	Enter number of fractional places for display of angles (0 to 8)	Введіть кількість знаків після коми для кутів (від 0 до 8)
+	Measure angles clockwise?	Вимірювати кути за годинниковою стрілкою?
+	Invalid choice.	Неприпустимий варіант.
+	Requires an integer value.	Потрібне ціле число.
+	Requires valid numeric angle or two points.	Потрібен допустимий числовий кут або дві точки.
+	The Block Editor is already editing "{current}".	Редактор блоків уже редагує «{current}».
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Шрифти, яких немає в AutoCAD для Windows: {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS з portableFonts записує шрифти Windows для тих, що мають відповідник.

@@ -330,6 +330,9 @@ pub struct DocState {
     /// The Block Editor (BEDIT), when it is open: `doc` is then the editor's drawing, and the
     /// drawing itself waits in it ([`DocState::drawing`]).
     pub block_edit: Option<blockedit::BlockEdit>,
+    /// The fonts missing on Windows that a save last named: the next save names them again only
+    /// when they change.
+    pub(crate) fonts_noted: String,
     /// The test window (BTESTBLOCK), when it is open: `doc` is then a temporary copy of the
     /// block in a drawing of its own, and the Block Editor waits in the state kept here.
     pub block_test: Option<Box<DocState>>,
@@ -433,6 +436,29 @@ fn framed(ext: cadaddy_geom::Bounds2, px: (f64, f64), inset: (f64, f64), aspect:
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl DocState {
+    /// Show the drawing an undo or redo step holds, with nothing selected; returns the drawing as
+    /// it was, as the step back.
+    pub(crate) fn swap_in(&mut self, snap: Snapshot) -> Snapshot {
+        let look = snap.look.map(|_| self.model_look());
+        if let Some(l) = snap.look {
+            self.set_model_look(l);
+        }
+        let cur = Snapshot {
+            label: snap.label,
+            doc: std::mem::replace(&mut self.doc, snap.doc),
+            selection: std::mem::take(&mut self.selection),
+            bytes: snap.bytes,
+            look,
+        };
+        // Stepping over a change to how the model is looked at keeps a saved drawing saved.
+        self.keep_saved_through_view_change(&cur.doc);
+        self.follow_layout(&cur.doc);
+        // Views aren't all part of the drawing's undo: the untiled twist record follows the
+        // live model view again.
+        self.keep_model_twist();
+        self.revision += 1;
+        cur
+    }
     pub fn new(doc: Drawing, title: &str, path: Option<String>) -> Self {
         let doc = Arc::new(doc);
         DocState {
@@ -481,6 +507,7 @@ impl DocState {
             last_revision: None,
             open_notes: Vec::new(),
             block_edit: None,
+            fonts_noted: String::new(),
             block_test: None,
             lightmap: None,
             lightmap_rev: 0,
@@ -2076,6 +2103,22 @@ pub struct LastUsed {
     pub distance: f64,
     /// The last height a solid command (BOX, EXTRUDE…) used: its next `<default>`.
     pub solid_height: Option<f64>,
+    /// RECTANG's chamfer, fillet, width, elevation, thickness and rotation.
+    pub rectang: RectangModes,
+}
+
+/// The modes RECTANG keeps from one rectangle to the next, as AutoCAD 2024 does. Chamfer and
+/// fillet exclude each other: setting one clears the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RectangModes {
+    /// First and second chamfer distances.
+    pub chamfer: (f64, f64),
+    pub fillet: f64,
+    pub width: f64,
+    pub elevation: f64,
+    pub thickness: f64,
+    /// Radians.
+    pub rotation: f64,
 }
 
 impl Default for LastUsed {
@@ -2093,6 +2136,7 @@ impl Default for LastUsed {
             perimeter: 0.0,
             distance: 0.0,
             solid_height: None,
+            rectang: RectangModes::default(),
         }
     }
 }
@@ -2284,6 +2328,10 @@ pub struct Session {
     lisp_last: Option<std::result::Result<lisp::value::Value, String>>,
     /// What the last HATCHPICK kept (the Hatch and Gradient dialog's picks).
     pub hatch_picks: Option<cmd::hatch::HatchPicks>,
+    /// The object named with a point for the input a prompt picking one object is taking
+    /// ([`Session::input_object`]): a pick at exactly that point picks that object
+    /// ([`Session::pick_object`]).
+    pick_hint: Option<(Handle, Vec2)>,
     /// Reads electrical prints and returns element tags; set by whoever has the reader pipeline.
     pub tag_reader: Option<cadaddy_walk3d::tags::TagReaderFn>,
     /// Safety rails for agents: requests, dry run, confirmations, the change journal.
@@ -2468,6 +2516,7 @@ impl Session {
             lisp: lisp::LispState::default(),
             lisp_last: None,
             hatch_picks: None,
+            pick_hint: None,
             tag_reader: None,
             agent: agent::AgentGuard::default(),
             events: events::EventLog::default(),
@@ -3040,18 +3089,27 @@ impl Session {
         {
             st.keep_saved_through_view_change(doc);
         }
+        let in_lisp = self.lisp_groups_undo() && self.one_undo_step == 0;
         let grouped = self.lisp_groups_undo() || self.one_undo_step > 0;
+        let mut in_routine = None;
         if spec.undoable
             && let Some((doc, sel, uid)) = before
             && let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid)
             && !Arc::ptr_eq(&doc, &st.doc)
         {
-            // Inside a LISP routine the routine's single undo step records it.
+            let look = look_before.filter(|l| !l.same_3d(&st.model_look()));
+            let snap = Snapshot { label: spec.label.to_string(), doc, selection: sel, bytes: 0, look };
+            // Inside a LISP routine the routine's single undo step records it, and the routine
+            // keeps it for U inside it.
             if !grouped {
-                let look = look_before.filter(|l| !l.same_3d(&st.model_look()));
-                st.push_undo(Snapshot { label: spec.label.to_string(), doc, selection: sel, bytes: 0, look });
+                st.push_undo(snap);
+            } else if in_lisp {
+                in_routine = Some(snap);
             }
             st.revision += 1;
+        }
+        if let Some(snap) = in_routine {
+            self.lisp_record_step(snap);
         }
         result.map(|v| with_unknown_param_warnings(v, spec, params))
     }
@@ -3077,6 +3135,7 @@ impl Session {
 
     /// Start a command by name or alias as if typed at the command line.
     pub fn start(&mut self, name: &str) -> Result<()> {
+        self.pick_hint = None;
         // A command that may read the whole print set has it (Q6418).
         self.note_whole_set_ask(name);
         if self.needs_whole_set(name) {
@@ -3694,10 +3753,17 @@ impl Session {
         // A transparent command's changes belong to the command it ran inside, and a command a
         // LISP routine ran belongs to the routine's single undo step.
         if self.suspended.is_some() || self.lisp_groups_undo() {
-            if let Ok(st) = self.state_mut()
+            let changed = if let Ok(st) = self.state_mut()
                 && !Arc::ptr_eq(&run.before, &st.doc)
             {
                 st.revision += 1;
+                true
+            } else {
+                false
+            };
+            // A command a LISP routine ran: the routine keeps it for U inside it.
+            if changed && self.suspended.is_none() {
+                self.lisp_record_step(Snapshot { label: label.to_string(), doc: run.before, selection: run.selection_before, bytes: 0, look: None });
             }
             return;
         }
@@ -3978,6 +4044,13 @@ impl Session {
 
     /// One token typed while a command runs.
     fn typed(&mut self, t: &str) -> Result<()> {
+        self.typed_token(t, true)
+    }
+
+    /// One token typed while a command runs; `lisp` evaluates a LISP expression first. The value
+    /// of that expression is the answer, so it comes back with `lisp` off: re-evaluating it would
+    /// let `(setq q "!q")` evaluate itself forever and overflow the stack (#1920).
+    fn typed_token(&mut self, t: &str, lisp: bool) -> Result<()> {
         // The cancel a saved session script ends a command with ([`journal::CANCEL`]).
         if t.trim() == journal::CANCEL && self.current_prompt().is_some() {
             return self.input(Input::Cancel);
@@ -3997,7 +4070,7 @@ impl Session {
         }
         // A LISP expression typed at a command's prompt: its value is the answer.
         // Not at a free-text prompt: there the text is the answer (CAL takes "(3+4)*2").
-        if lisp_expression(tt) && !prompt.accept.text && self.lisp_prompt().is_none() && !self.lisp_groups_undo() {
+        if lisp && lisp_expression(tt) && !prompt.accept.text && self.lisp_prompt().is_none() && !self.lisp_groups_undo() {
             let src = tt.strip_prefix('!').unwrap_or(tt).to_string();
             let v = match self.lisp_eval(&src, false, true, Vec::new()) {
                 Ok(Some(Ok(v))) => v,
@@ -4009,9 +4082,9 @@ impl Session {
             };
             return match v {
                 lisp::value::Value::Nil => Ok(()),
-                lisp::value::Value::Int(i) => self.typed(&i.to_string()),
-                lisp::value::Value::Real(r) => self.typed(&format!("{r}")),
-                lisp::value::Value::Str(s) => self.typed(&s),
+                lisp::value::Value::Int(i) => self.typed_token(&i.to_string(), false),
+                lisp::value::Value::Real(r) => self.typed_token(&format!("{r}"), false),
+                lisp::value::Value::Str(s) => self.typed_token(&s, false),
                 other => match other.as_point() {
                     Some(p) => self.input(Input::Point(Vec2::new(p[0], p[1]))),
                     None => {
@@ -4164,45 +4237,32 @@ impl Session {
 
     // ---------------- undo ----------------
 
+    /// Take the last step back. Inside a LISP routine, the routine's last command first; past
+    /// those, the drawing's step before the routine, which then starts from there.
     pub fn undo(&mut self) -> Result<Option<String>> {
+        if let Some(label) = self.lisp_take_back(false) {
+            return Ok(Some(label));
+        }
         let st = self.state_mut()?;
         let Some(snap) = st.undo.pop() else { return Ok(None) };
-        let look = snap.look.map(|_| st.model_look());
-        let cur = Snapshot { label: snap.label.clone(), doc: st.doc.clone(), selection: st.selection.clone(), bytes: snap.bytes, look };
-        if let Some(l) = snap.look {
-            st.set_model_look(l);
-        }
-        st.doc = snap.doc;
-        // Stepping over a change to how the model is looked at keeps a saved drawing saved.
-        st.keep_saved_through_view_change(&cur.doc);
-        st.follow_layout(&cur.doc);
-        // Views aren't all part of the drawing's undo: the untiled twist record follows the
-        // live model view again.
-        st.keep_model_twist();
-        st.selection = Vec::new();
+        let cur = st.swap_in(snap);
+        let label = cur.label.clone();
         st.redo.push(cur);
-        st.revision += 1;
-        Ok(Some(snap.label))
+        self.lisp_rebase();
+        Ok(Some(label))
     }
+    /// Bring back what the last undo took back; inside a LISP routine, what U inside it took first.
     pub fn redo(&mut self) -> Result<Option<String>> {
+        if let Some(label) = self.lisp_take_back(true) {
+            return Ok(Some(label));
+        }
         let st = self.state_mut()?;
         let Some(snap) = st.redo.pop() else { return Ok(None) };
-        let look = snap.look.map(|_| st.model_look());
-        let cur = Snapshot { label: snap.label.clone(), doc: st.doc.clone(), selection: st.selection.clone(), bytes: snap.bytes, look };
-        if let Some(l) = snap.look {
-            st.set_model_look(l);
-        }
-        st.doc = snap.doc;
-        // Stepping over a change to how the model is looked at keeps a saved drawing saved.
-        st.keep_saved_through_view_change(&cur.doc);
-        st.follow_layout(&cur.doc);
-        // Views aren't all part of the drawing's undo: the untiled twist record follows the
-        // live model view again.
-        st.keep_model_twist();
-        st.selection = Vec::new();
+        let cur = st.swap_in(snap);
+        let label = cur.label.clone();
         st.undo.push(cur);
-        st.revision += 1;
-        Ok(Some(snap.label))
+        self.lisp_rebase();
+        Ok(Some(label))
     }
 
     // ---------------- picking without a command ----------------
@@ -4218,6 +4278,41 @@ impl Session {
         }
         self.pending_window = Some(PendingWindow { corner, during_command });
         true
+    }
+
+    /// Give the running command an object by name, as AutoLISP's `command` does with an entity
+    /// name or an `entsel` list (name and point). A prompt picking one object with a point
+    /// (BREAK's "Select object", MEASURE's "Select object to measure"…) takes the point, and a
+    /// pick there finds that object ([`Session::pick_object`]) wherever it lies. A bare name
+    /// stands at the object's DXF group 10 point (a line's start, a circle's centre, a
+    /// polyline's first vertex), the point AutoCAD picks it at. The name holds for that input
+    /// only: a later pick at the same point finds what lies there. Other prompts take the object
+    /// as a pick.
+    pub fn input_object(&mut self, h: Handle, at: Option<Vec2>) -> Result<()> {
+        let one = self.current_prompt().is_some_and(|p| p.accept.point && !p.accept.select && p.picks_objects());
+        let p = if one { at.or_else(|| self.doc().ok().and_then(|d| group_10(d, d.entity(h)?))) } else { None };
+        let Some(p) = p.filter(|p| p.is_finite()) else { return self.input(Input::Pick(vec![h])) };
+        self.pick_hint = Some((h, p));
+        let r = self.input(Input::Point(p));
+        self.pick_hint = None;
+        r
+    }
+
+    /// The object a prompt picking one object finds at `p` in `space`: the one named for that
+    /// point ([`Session::input_object`]), which is none when it lies in another space, else the
+    /// object under `p` within `aperture`.
+    pub fn pick_object(&self, space: &Space, p: Vec2, aperture: f64) -> Result<Option<Handle>> {
+        if let Some(named) = self.named_pick(space, p)? {
+            return Ok(named);
+        }
+        Ok(select::pick(self.doc()?, space, p, aperture))
+    }
+
+    /// The object named for `p` ([`Session::input_object`]) when one is: `Some(None)` when it lies
+    /// in another space than `space`.
+    pub(crate) fn named_pick(&self, space: &Space, p: Vec2) -> Result<Option<Option<Handle>>> {
+        let Some((h, _)) = self.pick_hint.filter(|(_, q)| *q == p) else { return Ok(None) };
+        Ok(Some((self.doc()?.space_of(h).as_ref() == Some(space)).then_some(h)))
     }
 
     /// A click with no command running: pick/toggle objects or start a selection window.
@@ -4549,3 +4644,13 @@ fn next_token(rest: &str) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 mod tests;
+
+/// An object's DXF group 10 point: the first point of its entity list, or its first grip where
+/// entity lists are not built in.
+fn group_10(d: &Drawing, e: &Entity) -> Option<Vec2> {
+    let Some(codec) = cmd::file::entity_codec() else { return e.kind.grips().first().copied() };
+    let (_, tags) = (codec.groups)(d, e);
+    let i = tags.iter().position(|t| t.code == 10)?;
+    let y = tags.get(i + 1).filter(|t| t.code == 20)?;
+    Some(Vec2::new(tags.get(i)?.value.as_f64(), y.value.as_f64()))
+}

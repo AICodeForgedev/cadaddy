@@ -287,7 +287,7 @@ pub(super) fn drawn_gear_onto_plans(
         .mep
         .panel_schedules
         .iter()
-        .filter(|p| p.typical_of.is_none())
+        .filter(|p| p.typical_of.is_none() && !super::panelsched::is_alternate(p))
         .map(|p| p.panel.trim().to_string())
         .filter(|t| !t.is_empty() && !sp.mep.equipment.iter().any(|e| e.tag.trim().eq_ignore_ascii_case(t) && !replaceable(e)))
         .collect();
@@ -313,6 +313,7 @@ pub(super) fn drawn_gear_onto_plans(
             number: r.number.clone(),
             texts: cadaddy_mepfix::sheet_facts::texts_with_tags(&sub).into_iter().filter(|t| inside(t.at)).collect(),
             outlines: super::schedequip::plan_outlines(&sub),
+            segments: super::gridtable::segments(&sub),
             upf: su,
         };
         // A sheet left at paper size: its reading scaled to the job's units about its corner.
@@ -458,7 +459,9 @@ pub(super) fn gear_step(
         .mep
         .panel_schedules
         .iter()
-        .filter(|p| p.typical_of.is_none() && !sp.mep.equipment.iter().any(|e| e.tag.eq_ignore_ascii_case(&p.panel)))
+        .filter(|p| {
+            p.typical_of.is_none() && !super::panelsched::is_alternate(p) && !sp.mep.equipment.iter().any(|e| e.tag.eq_ignore_ascii_case(&p.panel))
+        })
         .map(|p| p.panel.clone())
         .filter(|t| gear.get(t).is_none_or(|g| g.size_in == [0.0; 3]))
         .collect();
@@ -1033,18 +1036,25 @@ pub(super) fn load_step(s: &mut Session, job: &mut GuidedJob, result: &mut Value
     let v = s.execute("bim.loadcalc", &params)?;
     let by = v["by_rule"].as_object().map(|m| m.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     let svc = &v["service"];
+    // How many circuits took their load from the schedules and how many from the model, over every panel.
+    let used = |k: &str| v["panels"].as_array().into_iter().flatten().filter_map(|p| p["used_from"][k].as_u64()).sum::<u64>();
     progress_line(&format!(
-        "  load calculation ({}): {} panels; service {} demand {} VA = {} A (rated {}); findings {} ({by})",
+        "  load calculation ({}): {} panels; service {} demand {} VA = {} A (rated {}); findings {} ({by}); circuits' loads from the schedules {}, the model {}; the model's devices first: {} VA = {} A",
         v["occupancy"]["name"].as_str().unwrap_or("?"),
         v["panels"].as_array().map_or(0, Vec::len),
         svc["panel"].as_str().unwrap_or("-"),
         svc["demand_va"],
         svc["demand_a"],
         svc["rating_a"],
-        v["findings_total"]
+        v["findings_total"],
+        used("schedule"),
+        used("model"),
+        svc["model"]["demand_va"],
+        svc["model"]["demand_a"]
     ));
     result["load_calc"] = json!({
-        "occupancy": v["occupancy"], "service": {"panel": svc["panel"], "demand_va": svc["demand_va"], "demand_a": svc["demand_a"], "rating_a": svc["rating_a"]},
+        "occupancy": v["occupancy"], "service": {"panel": svc["panel"], "demand_va": svc["demand_va"], "demand_a": svc["demand_a"], "rating_a": svc["rating_a"],
+                                                 "model": {"demand_va": svc["model"]["demand_va"], "demand_a": svc["model"]["demand_a"]}},
         "panels": v["panels"].as_array().map_or(0, Vec::len), "findings": v["findings_total"], "by_rule": v["by_rule"], "csv": v["csv"], "text": v["text"],
     });
     Ok(())
