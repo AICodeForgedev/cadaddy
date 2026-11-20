@@ -325,6 +325,12 @@ impl Filter {
             }
             Some(_) => return Err(bad(cmd, "`where` must be an object: {key: value | \"exists\" | \"missing\"}")),
         }
+        // A family of a trade's pieces bought by their kind (`door_hardware`): the pieces that
+        // say it, whether placed by hand or laid by the build (Q6835).
+        if let Some(family) = kind.as_deref().and_then(super::elementadd::kind_family) {
+            wants.push(("family".to_string(), Want::Is(family)));
+            return Ok(Filter { kind: Some("atom".into()), wants });
+        }
         Ok(Filter { kind, wants })
     }
 
