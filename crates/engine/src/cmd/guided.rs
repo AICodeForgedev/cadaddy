@@ -12569,6 +12569,42 @@ fn under_roomed_check(s: &Session, job: &mut GuidedJob, result: &mut Value) -> R
     if !said.is_empty() {
         result["levels_under_roomed"] = json!(said);
     }
+    // A room traced far off the area its plan prints in it: its walls read or closed wrong (or
+    // the figure is), one finding with each room's two figures (Q6708).
+    let rooms: Vec<(String, String, f64, Option<f64>)> = super::bspec::room_elements(d)
+        .into_iter()
+        .map(|r| {
+            let label = r.number.as_deref().map_or_else(|| r.name.clone(), |n| format!("{} {n}", r.name));
+            (r.level, label, r.area_sf, r.printed_sf)
+        })
+        .collect();
+    let off = wc::off_printed_area(&rooms);
+    if !off.is_empty() {
+        let each: Vec<String> = off
+            .iter()
+            .take(MAX_QUESTIONS_PER_STAGE)
+            .map(|o| format!("{} {}: traced {:.0} sq ft, printed {:.0} sq ft", o.level, o.room, o.traced_sq_ft, o.printed_sq_ft))
+            .collect();
+        progress_line(&format!("  rooms off their printed area: {}", each.join("; ")));
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} room(s) traced more than {:.0}% off the area printed in them", off.len(), 100.0 * wc::rules().printed_area_gap),
+            &format!(
+                "A room's traced floor should match the area its plan prints in it (rules data wallcheck.json printed_area_gap): its walls were read or closed wrong, or the printed figure is; each room keeps both figures (area_sf, printed_area_sf): {}",
+                each.join("; ")
+            ),
+            3,
+            vec!["Check each room's walls and openings against the plan (rooms.list, wallgen.plan)".into()],
+            None,
+            false,
+        );
+        result["rooms_off_printed_area"] = json!(
+            off.iter()
+                .take(MAX_QUESTIONS_PER_STAGE)
+                .map(|o| json!({"level": o.level, "room": o.room, "traced_sq_ft": o.traced_sq_ft.round(), "printed_sq_ft": o.printed_sq_ft.round()}))
+                .collect::<Vec<_>>()
+        );
+    }
     Ok(())
 }
 
@@ -51945,6 +51981,7 @@ mod tests {
             name: name.into(),
             number: number.map(String::from),
             area_sf: 200.0,
+            printed_sf: None,
             ceiling_ft: 9.0,
             finish: None,
             finish_source: String::new(),
@@ -51991,6 +52028,7 @@ mod tests {
             name: name.into(),
             number: number.map(String::from),
             area_sf: 100.0,
+            printed_sf: None,
             ceiling_ft: 9.0,
             finish: None,
             finish_source: String::new(),
@@ -52226,6 +52264,7 @@ mod tests {
             name: "Room".into(),
             number: number.map(String::from),
             area_sf,
+            printed_sf: None,
             ceiling_ft: 9.0,
             finish: None,
             finish_source: String::new(),
