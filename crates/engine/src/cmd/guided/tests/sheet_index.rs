@@ -615,7 +615,7 @@ fn a_levels_answer_makes_the_levels_and_answers_must_fit_their_question() {
     assert_eq!(parse_level_list("Basement; Level 1;Level 1"), Some(vec!["Basement".into(), "Level 1".into()]));
     assert_eq!(parse_level_list(" , "), None);
     let mut job = load_job(&s).unwrap().unwrap();
-    let a = apply_answer(&mut job, &qid, json!("1, 2, R")).unwrap_or_else(|e| panic!("{e}"));
+    let a = apply_answer(&mut job, &qid, json!("1, 2, R"), "agent").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(a.rerun_from, Some(StageName::Levels), "{}", a.effect);
     assert_eq!(job.levels_given, vec!["Level 1", "Level 2", "Roof"]);
     job.storey_ft = Some(12.0);

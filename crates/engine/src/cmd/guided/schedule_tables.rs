@@ -1345,6 +1345,11 @@ pub(super) fn finish_schedule_step(s: &mut Session, job: &GuidedJob) -> crate::R
         }
         texts_of.push((number.clone(), texts));
     }
+    // The room finish rows the sheet answers gave (Q6836), over the rows read.
+    let given = super::sheetanswers::merge_finishes(job, &mut read.rows);
+    if given > 0 {
+        progress_line(&format!("  room finishes: {given} row(s) given by answers"));
+    }
     // The finish plan's marks under the rooms' tags, for a set that keys its finishes so.
     let codes = fs::code_set(&read);
     if !codes.is_empty() {

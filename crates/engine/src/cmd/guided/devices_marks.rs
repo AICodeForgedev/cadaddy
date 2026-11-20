@@ -3138,7 +3138,11 @@ pub(super) fn plan_symbols(
             .collect()
     };
     let mut table = super::symtable::stored(s.doc()?);
-    out.calibrated = super::symtable::calibrate(&mut table, lib, &legend, &answered_symbols(job));
+    // The symbols' answers, and the legend symbols the sheet answers read off their pictures
+    // (Q6836).
+    let mut answers = answered_symbols(job);
+    answers.extend(super::sheetanswers::symbol_entries(s.doc()?, job));
+    out.calibrated = super::symtable::calibrate(&mut table, lib, &legend, &answers);
     if let Some(dir) = promote_to {
         let fresh: Vec<super::symtable::Entry> =
             table.entries.iter().filter(|e| e.origin == "answer" && !e.promoted && e.kind != "not_device").cloned().collect();

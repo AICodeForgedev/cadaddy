@@ -79,6 +79,22 @@ pub(super) fn run_classify(s: &mut Session, job: &mut GuidedJob) -> Result<Value
         "pages": page_facts,
     }));
 
+    // An earlier job's answers carried to this revision of the set (Q6836), before the answers
+    // are put over the reading.
+    let carried = super::sheetanswers::carry(job);
+    if !carried.is_null() {
+        progress_line(&format!(
+            "  answers carried from {}: {} sheet(s); {} not carried",
+            job.carry_from,
+            carried["carried"].as_array().map_or(0, Vec::len),
+            carried["not_carried"].as_array().map_or(0, Vec::len)
+        ));
+        job.audit("answers_carried", "pipeline", None, Some(StageName::Classify), Some(carried.clone()));
+        job.carried = Some(carried);
+    }
+    if let (Some(c), Some(o)) = (job.carried.as_ref(), classified.as_object_mut()) {
+        o.insert("answers_carried".into(), c.clone());
+    }
     // A set with no plan view builds nothing (Q6329): told now, from the sheet index as the
     // answers corrected it, before the specification is searched for and any sheet imported.
     super::sheetcheck::apply(job);
@@ -357,22 +373,60 @@ pub(super) fn sheet_index_question(job: &mut GuidedJob, summary: &Value) -> Ques
     let sheets = summary.get("sheets").and_then(Value::as_u64).unwrap_or(0);
     let said: Vec<String> = flags.iter().take(12).filter_map(|f| f.get("says").and_then(Value::as_str)).map(str::to_string).collect();
     let go_on = !job.sheet_check && !job.auto;
+    // Readings below the job's bar (Q6836): the checkpoint is always asked, in auto mode too, with
+    // the first low reading's page as its picture; the job never builds on them unanswered.
+    let low = summary.get("below_bar").and_then(Value::as_array).cloned().unwrap_or_default();
+    let doubted = job.sheet_check && !low.is_empty();
+    let low_said: Vec<String> = low
+        .iter()
+        .take(8)
+        .filter_map(|l| {
+            Some(format!(
+                "{} ({} sure): {}",
+                l.get("sheet").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| l.get("level").and_then(Value::as_str))?,
+                l.get("confidence")?,
+                l.get("says")?.as_str()?
+            ))
+        })
+        .collect();
+    let crop = low
+        .iter()
+        .find_map(|l| l.get("picture").and_then(Value::as_str))
+        .or_else(|| summary.get("contact_sheet").and_then(Value::as_str))
+        .map(str::to_string);
+    let id = job.next_qid(StageName::Classify);
+    if doubted {
+        job.always_ask.insert(id.clone());
+    }
     Question {
-        id: job.next_qid(StageName::Classify),
+        id,
         stage: StageName::Classify,
         question: super::sheetcheck::SHEET_INDEX_QUESTION.to_string(),
         why: format!(
-            "{sheets} sheet(s) read; {} flagged{}{}. Look at the packet and the page pictures; answer \"Correct\", or one object of corrections {{\"<number>\": {{type?, level?, title?, discipline?, scale?, plan_view?, not_built?, tables?}}}} (job.sheets.set takes the same)",
+            "{sheets} sheet(s) read; {} flagged{}{}.{} Look at the packet and the page pictures; answer \"Correct\", or one object of corrections {{\"<number>\": {{type?, level?, title?, discipline?, scale?, plan_view?, not_built?, tables?, views?, not_linework?, registration?, symbols?}}}} (job.sheets.set takes the same; job.sheets.review {{sheet}} shows everything read on one sheet)",
             flags.len(),
             if said.is_empty() { String::new() } else { format!(": {}", said.join("; ")) },
-            if flags.len() > said.len() { format!("; and {} more in the packet", flags.len() - said.len()) } else { String::new() }
+            if flags.len() > said.len() { format!("; and {} more in the packet", flags.len() - said.len()) } else { String::new() },
+            if doubted {
+                format!(
+                    " {} reading(s) below the job's confidence bar of {}, asked even in auto mode: {}{}.",
+                    low.len(),
+                    super::sheetanswers::bar(job),
+                    low_said.join("; "),
+                    if low.len() > low_said.len() { "; …" } else { "" }
+                )
+            } else {
+                String::new()
+            }
         ),
         choices: vec!["Correct".into()],
         evidence: Some(QuestionEvidence {
-            crop_png_path: summary.get("contact_sheet").and_then(Value::as_str).map(str::to_string),
+            crop_png_path: crop,
             sheet: None,
             at: None,
             values: Some(json!({
+                "below_bar": low,
+                "confidence_bar": super::sheetanswers::bar(job),
                 "packet": summary.get("packet"),
                 "contact_sheet": summary.get("contact_sheet"),
                 "pictures": summary.get("pictures"),
@@ -1398,6 +1452,13 @@ pub(super) fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Resu
     }
     job.sheet_spans.extend(spans);
     job.sheet_scales = scales;
+    // What the answers say is no building (Q6836: a detail's rectangle, linework that is no wall
+    // or no device), kept out before anything reads the sheets.
+    let kept_out = super::sheetanswers::keep_out(s.doc_mut()?, job, &regions, &job.sheet_spans, &job.sheet_scales);
+    for k in kept_out.iter().take(MAX_QUESTIONS_PER_STAGE) {
+        progress_line(&format!("  sheet {}: {} object(s) kept out of the reading by answers", k["sheet"].as_str().unwrap_or("?"), k["left_out"]));
+    }
+    job.kept_out = kept_out;
     let mut clock = StepClock::new("sheets");
     // Each sheet's border and title block: what is read there is never building.
     let rects: Vec<[f64; 4]> = regions.iter().map(|r| r.rect).collect();
@@ -1691,6 +1752,9 @@ pub(super) fn ensure_sheets_loaded(s: &mut Session, job: &mut GuidedJob) -> Resu
     );
     Ok(())
 }
+
+/// Plan views one sheet's answer makes regions of, at most.
+pub(super) const MAX_ANSWERED_VIEWS: usize = 40;
 
 /// The job's sheet map, read off the sheets it loaded: each sheet's own objects (its handles)
 /// as a page, a few pages at a time.

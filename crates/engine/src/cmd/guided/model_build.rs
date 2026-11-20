@@ -683,6 +683,16 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
                 job.audit("opening_schedules", "pipeline", None, Some(StageName::BimBuild), Some(json!({"rows": rows})));
             }
+            // The door and window rows the sheet answers gave (Q6836), over the rows read.
+            let answered_openings = super::sheetanswers::answered_openings(job);
+            if !answered_openings.is_empty()
+                && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
+            {
+                let n = super::sheetanswers::merge_openings(&mut sp.schedule, answered_openings);
+                s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+                progress_line(&format!("  door and window schedules: {n} row(s) given by answers"));
+                job.audit("answered_opening_schedules", "pipeline", None, Some(StageName::BimBuild), Some(json!({"rows": n})));
+            }
             // The rooms stage's rooms go in too: the drafted spec had none, so the build made no
             // room elements (and every later room read traced the whole print set again).
             let read: Vec<Value> = job
@@ -828,6 +838,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     &sheet_views,
                     room_types(&job_rooms(job)),
                 );
+                let place = answered_placer(job, place, &log);
                 placer_log = Some(log);
                 let sim = placer.insert(held_placer(place));
                 // Architecture is the rule: what can't be put onto the plans isn't drawn (a finding).
@@ -1897,6 +1908,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         &sheet_views,
                         room_types(&job_rooms(job)),
                     );
+                    let place = answered_placer(job, place, &log);
                     placer_log = Some(log);
                     placer = Some(held_placer(place));
                 }
