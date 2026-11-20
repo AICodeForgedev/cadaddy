@@ -26,6 +26,7 @@ mod openings;
 pub mod package;
 mod pick;
 pub mod pipeservice;
+pub mod raster;
 pub mod rfi;
 mod rules;
 mod sbox;

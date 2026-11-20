@@ -90,3 +90,106 @@ fn tours_survive_a_save_and_bad_params_are_refused() {
     s.doc_mut().unwrap().tours = Some("not json".into()).into();
     assert!(s.execute("tour.view", &json!({"name": "B", "eye": [0, 0, 0]})).is_err());
 }
+
+/// The `frame_*.png` files in `dir`, sorted.
+fn frame_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("frame_") && p.extension().is_some_and(|e| e == "png"))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_tour_exports_its_frames_and_video_as_a_command() {
+    let dir = crate::helper::scratch("tour-export");
+    let mut s = Session::new();
+    // The 40' × 20' room's walls, on a layer Walk raises.
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    s.execute("rectang", &json!({"p1": [0, 0], "p2": [480, 240]})).unwrap();
+    // 9' along the 40' × 20' room at 3'/s: 3 s, so 4 fps gives frames at 0, 0.25 … 3 s.
+    s.execute("tour.view", &json!({"name": "A", "eye": [5, 10, 5.5], "yaw": 0})).unwrap();
+    s.execute("tour.view", &json!({"name": "B", "eye": [14, 10, 5.5], "yaw": 0})).unwrap();
+    s.execute("tour.create", &json!({"name": "Lobby walk", "stops": ["A", "B"], "speed": 3})).unwrap();
+    let frames = dir.join("frames");
+    let mp4 = dir.join("lobby walk.mp4");
+    let p =
+        json!({"name": "lobby walk", "folder": frames.display().to_string(), "fps": 4, "width": 64, "height": 36, "mp4": mp4.display().to_string()});
+    let r = s.execute("tour.export", &p).unwrap();
+    assert_eq!(r["tour"], "Lobby walk", "{r}");
+    assert_eq!(r["frames"], 13, "{r}");
+    assert_eq!((r["width"].clone(), r["height"].clone(), r["fps"].clone()), (json!(64), json!(36), json!(4.0)), "{r}");
+    assert!((f(&r["duration"]) - 3.0).abs() < 1e-6, "{r}");
+    let files = frame_files(&frames);
+    assert_eq!(files.len(), 13, "{files:?}");
+    for (i, file) in files.iter().enumerate() {
+        assert_eq!(file.file_name().unwrap().to_string_lossy(), format!("frame_{i:05}.png"));
+        assert_eq!(image::image_dimensions(file).unwrap(), (64, 36), "{}", file.display());
+    }
+    // The camera moves: the first and last frames differ.
+    assert_ne!(std::fs::read(&files[0]).unwrap(), std::fs::read(&files[12]).unwrap(), "the room is seen from two places");
+    // With ffmpeg installed the video is made; without, the reply says what to run.
+    match (r.get("mp4"), r.get("ffmpeg")) {
+        (Some(m), None) => {
+            assert_eq!(m.as_str().unwrap(), mp4.display().to_string());
+            assert!(std::fs::metadata(&mp4).unwrap().len() > 0, "{}", mp4.display());
+        }
+        (None, Some(cmd)) => {
+            let cmd = cmd.as_str().unwrap();
+            assert!(cmd.starts_with("ffmpeg ") && cmd.contains("lobby walk.mp4") && cmd.contains("-framerate 4"), "{cmd}");
+            assert!(!mp4.exists());
+        }
+        other => panic!("one of mp4 or ffmpeg: {other:?} in {r}"),
+    }
+    // Again at 2 fps into the same folder: 7 frames, none of the longer export's left over.
+    let r =
+        s.execute("tour.export", &json!({"name": "Lobby walk", "folder": frames.display().to_string(), "fps": 2, "width": 10, "height": 7})).unwrap();
+    assert_eq!(r["frames"], 7, "{r}");
+    assert_eq!(frame_files(&frames).len(), 7);
+    assert_eq!(image::image_dimensions(frames.join("frame_00006.png")).unwrap(), (10, 7));
+    // A video that exists is replaced only when asked.
+    if mp4.exists() {
+        let mut again = p.clone();
+        assert!(s.execute("tour.export", &again).is_err(), "the mp4 exists");
+        again["force"] = json!(true);
+        assert_eq!(s.execute("tour.export", &again).unwrap()["frames"], 13);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tour_export_refuses_bad_params() {
+    let dir = crate::helper::scratch("tour-export-bad");
+    let folder = dir.join("frames").display().to_string();
+    let mut s = Session::new();
+    // No tours yet: the error says how to make one.
+    let e = s.execute("tour.export", &json!({"name": "Walk", "folder": folder})).unwrap_err().to_string();
+    assert!(e.contains("tour.create"), "{e}");
+    s.execute("tour.view", &json!({"name": "A", "eye": [0, 0, 5.5]})).unwrap();
+    s.execute("tour.create", &json!({"name": "Walk", "stops": ["A"]})).unwrap();
+    let e = s.execute("tour.export", &json!({"name": "Nope", "folder": folder})).unwrap_err().to_string();
+    assert!(e.contains("Walk"), "names the tours there are: {e}");
+    for bad in [
+        json!({"folder": folder}),
+        json!({"name": "Walk"}),
+        json!({"name": "Walk", "folder": folder, "fps": 0}),
+        json!({"name": "Walk", "folder": folder, "fps": 241}),
+        json!({"name": "Walk", "folder": folder, "fps": "fast"}),
+        json!({"name": "Walk", "folder": folder, "width": 0}),
+        json!({"name": "Walk", "folder": folder, "height": 8193}),
+        json!({"name": "Walk", "folder": folder, "width": -5}),
+        json!({"name": "Walk", "folder": folder, "width": 1.5}),
+        json!({"name": "Walk", "folder": folder, "mp4": dir.join("walk.dwg").display().to_string()}),
+        json!({"name": "Walk", "folder": folder, "mp4": dir.join("walk.txt").display().to_string()}),
+    ] {
+        assert!(s.execute("tour.export", &bad).is_err(), "{bad}");
+    }
+    assert!(!dir.join("frames").exists(), "nothing is written for a refused call");
+    // The smallest frame: one pixel.
+    let r = s.execute("tour.export", &json!({"name": "Walk", "folder": folder, "width": 1, "height": 1})).unwrap();
+    assert_eq!(r["frames"], 1, "a tour of one stop is one frame: {r}");
+    assert_eq!(image::image_dimensions(dir.join("frames").join("frame_00000.png")).unwrap(), (1, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -40,7 +40,13 @@ pub fn ffmpeg_command(dir: &Path, fps: f64, out: &Path) -> String {
 /// Make `out` from the frames in `dir` with ffmpeg. `Ok(false)` when ffmpeg isn't installed.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn encode_mp4(dir: &Path, fps: f64, out: &Path) -> Result<bool, String> {
-    match std::process::Command::new("ffmpeg").args(ffmpeg_args(dir, fps, out)).output() {
+    encode_mp4_with("ffmpeg", dir, fps, out)
+}
+
+/// [`encode_mp4`] running `program` as ffmpeg (tests name one that isn't installed).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_mp4_with(program: &str, dir: &Path, fps: f64, out: &Path) -> Result<bool, String> {
+    match std::process::Command::new(program).args(ffmpeg_args(dir, fps, out)).output() {
         Ok(o) if o.status.success() => Ok(true),
         Ok(o) => Err(format!("ffmpeg failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
