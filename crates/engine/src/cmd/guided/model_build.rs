@@ -2080,7 +2080,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 let heights = typical_heights(s.doc()?, job, &mut stamped, &schedules);
                 if heights.notes + heights.elevations > 0 {
                     progress_line(&format!(
-                        "  typical rooms' height notes: {} read, {} stamped devices took theirs ({} from the architecture's plans first: {} sheets send locations or heights there {:?}; {} moved to the architecture's symbols, {} of them to the spot its dimensions give (symbols already at their dimensioned spot {}, too far off it and left {})); interior elevations: {} read, {} devices took their heights (at {:.1} s)",
+                        "  typical rooms' height notes: {} read, {} stamped devices took theirs ({} from the architecture's plans first: {} sheets send locations or heights there {:?}; {} moved to the architecture's symbols, {} of them to the spot its dimensions give (symbols already at their dimensioned spot {}, too far off it and left {}); gangs lettered under one note set in one box {}); interior elevations: {} read, {} devices took their heights (at {:.1} s)",
                         heights.notes,
                         heights.set,
                         heights.from_architecture,
@@ -2090,6 +2090,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         heights.dimensioned,
                         heights.dimension_settled,
                         heights.dimension_too_far,
+                        heights.lettered_gangs,
                         heights.elevations,
                         heights.from_elevations,
                         stamp_clock.elapsed().as_secs_f64()

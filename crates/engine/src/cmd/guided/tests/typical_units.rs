@@ -1313,6 +1313,169 @@ fn an_electrical_plan_that_sends_locations_and_heights_to_the_architecture_takes
     assert_eq!((heights.from_architecture, heights.moved), (2, 2), "{heights:?}");
 }
 
+/// Q6675: devices the electrical plan draws apart (27 in: beyond the gang reach) that the
+/// governing architectural plan letters as one gang under one height note (`S-S` under
+/// `48" AFF`, no round symbol) all take that note's height, the architecture's spot (side by side
+/// along their wall, the box's per-gang width apart, in the order drawn) and one gang key, which
+/// goes into the model; a lone mark, or lettering nearer another note, gangs nothing.
+#[test]
+fn devices_one_architectural_note_letters_as_one_gang_take_its_height_spot_and_one_gang_key() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let line = |s: &mut crate::Session, a: [f64; 2], b: [f64; 2]| {
+        s.execute("line", &json!({"points": [a, b]})).unwrap();
+    };
+    // The unit's linework (12' x 24', a cross wall every 4', stubs that tell its ends apart).
+    let unit = |s: &mut crate::Session, o: [f64; 2]| {
+        let mut segs = vec![((0.0, 0.0), (144.0, 0.0)), ((144.0, 0.0), (144.0, 288.0)), ((144.0, 288.0), (0.0, 288.0)), ((0.0, 288.0), (0.0, 0.0))];
+        for k in 1..6 {
+            segs.push(((0.0, 48.0 * f64::from(k)), (144.0, 48.0 * f64::from(k))));
+        }
+        segs.push(((0.0, 100.0), (60.0, 100.0)));
+        segs.push(((100.0, 210.0), (144.0, 210.0)));
+        for ((ax, ay), (bx, by)) in segs {
+            line(s, [o[0] + ax, o[1] + ay], [o[0] + bx, o[1] + by]);
+        }
+    };
+    let sheet = |s: &mut crate::Session, x0: f64| {
+        for (a, b) in [([0.0, 0.0], [2000.0, 0.0]), ([2000.0, 0.0], [2000.0, 1400.0]), ([2000.0, 1400.0], [0.0, 1400.0]), ([0.0, 1400.0], [0.0, 0.0])]
+        {
+            line(s, [x0 + a[0], a[1]], [x0 + b[0], b[1]]);
+        }
+    };
+    let text = |s: &mut crate::Session, at: [f64; 2], t: &str, h: f64| {
+        s.execute("text", &json!({"at": at, "text": t, "height": h})).unwrap();
+    };
+    // The electrical sheet: the unit, and a general note sending locations and heights to the
+    // architecture's drawings.
+    let (xe, xa) = (4234.0, 7000.0);
+    let lo_e = s.doc().unwrap().handseed;
+    sheet(&mut s, xe);
+    let v = [xe + 300.0, 200.0];
+    unit(&mut s, v);
+    s.execute("circle", &json!({"center": [v[0] + 8.0, v[1] + 20.0], "radius": 4.0})).unwrap();
+    text(&mut s, [v[0] + 15.0, v[1] + 18.0], "18\" AFF", 4.0);
+    text(&mut s, [v[0], v[1] - 19.0], "ENLARGED TWIN SUITE", 7.4);
+    text(&mut s, [v[0], v[1] - 28.0], "SCALE: 1/4\" = 1'-0\"", 4.6);
+    text(&mut s, [xe + 1200.0, 900.0], "GENERAL NOTES", 6.0);
+    text(&mut s, [xe + 1200.0, 880.0], "1. SEE ARCHITECTURAL PLANS FOR DEVICE LOCATIONS AND", 4.0);
+    text(&mut s, [xe + 1205.0, 872.0], "MOUNTING HEIGHTS.", 4.0);
+    let hi_e = s.doc().unwrap().handseed;
+    // The architecture's enlarged plan: `S-S` lettered under one `48" AFF` by the east wall
+    // between the two switches; a lone `S` under a `44" AFF` by the west wall; and an `S-S`
+    // lettered nearer a `40" AFF` by the north stub than the `30" AFF` over it.
+    let lo_a = s.doc().unwrap().handseed;
+    sheet(&mut s, xa);
+    let w = [xa + 300.0, 200.0];
+    unit(&mut s, w);
+    text(&mut s, [w[0] + 112.0, w[1] + 168.0], "48\" AFF", 4.0);
+    text(&mut s, [w[0] + 120.0, w[1] + 161.0], "S-S", 4.0);
+    text(&mut s, [w[0] + 10.0, w[1] + 68.0], "44\" AFF", 4.0);
+    text(&mut s, [w[0] + 14.0, w[1] + 61.0], "S", 4.0);
+    text(&mut s, [w[0] + 104.0, w[1] + 236.0], "30\" AFF", 4.0);
+    text(&mut s, [w[0] + 106.0, w[1] + 222.0], "S-S", 4.0);
+    text(&mut s, [w[0] + 104.0, w[1] + 217.0], "40\" AFF", 4.0);
+    text(&mut s, [w[0], w[1] - 19.0], "UNIT PLAN - TWIN SUITE", 7.4);
+    text(&mut s, [w[0], w[1] - 28.0], "SCALE: 1/4\" = 1'-0\"", 4.6);
+    let hi_a = s.doc().unwrap().handseed;
+    unit(&mut s, [10_000.0, 0.0]);
+    let region = |number: &str, discipline: &str, x0: f64| SheetRegion {
+        number: number.into(),
+        level: "T".into(),
+        discipline: discipline.into(),
+        kind: "enlarged_plan".into(),
+        rect: [x0, 0.0, x0 + 2000.0, 1400.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    };
+    job.sheet_regions = vec![region("E-41", "E", xe), region("A-77", "A", xa)];
+    job.sheet_spans = vec![SheetSpan { sheet: "E-41".into(), lo: lo_e, hi: hi_e }, SheetSpan { sheet: "A-77".into(), lo: lo_a, hi: hi_a }];
+    let room = |n: &str, x: f64| json!({"name": "TWIN SUITE", "number": n, "level": "Level 2", "outline": [[x, 0], [x + 144.0, 0], [x + 144.0, 288], [x, 288]]});
+    if let Some(st) = job.stage_mut(StageName::Rooms) {
+        // (A second room of the type, not drawn on the floor: no fit there, nothing stamped.)
+        st.result = Some(json!({"rooms": [room("201", 10_000.0), room("202", 20_000.0)]}));
+    }
+    let device = |tag: &str, at: [f64; 2]| super::super::readers::ReadDevice {
+        tag: tag.into(),
+        kind: "switch".into(),
+        at,
+        sheet: "E-41".into(),
+        level: "T".into(),
+        ..Default::default()
+    };
+    // The electrical plan's switches: a three-way and a dimmer 27 in apart on the east wall, one
+    // switch by the west wall, and two by the north stub.
+    let mut rec = device("A", [v[0] + 8.0, v[1] + 20.0]);
+    rec.kind = "receptacle".into();
+    let read = [
+        rec,
+        device("S3", [v[0] + 136.0, v[1] + 150.0]),
+        device("SD", [v[0] + 136.0, v[1] + 177.0]),
+        device("S", [v[0] + 8.0, v[1] + 60.0]),
+        device("SA", [v[0] + 120.0, v[1] + 216.0]),
+        device("SB", [v[0] + 132.0, v[1] + 216.0]),
+    ];
+    let unplaced: Vec<&super::super::readers::ReadDevice> = read.iter().collect();
+    let mut stamped = stamp_typical_rooms(s.doc().unwrap(), &job, &[], &unplaced).devices;
+    stamped.retain(|d| d.room == "201");
+    assert_eq!(stamped.len(), 6, "{stamped:?}");
+    let heights = typical_heights(s.doc().unwrap(), &job, &mut stamped, &[]);
+    assert_eq!(heights.deferring_sheets, ["E-41"], "{heights:?}");
+    let get = |tag: &str| stamped.iter().find(|d| d.tag == tag).unwrap_or_else(|| panic!("{tag}: {stamped:?}"));
+    // The three-way and the dimmer: one gang under the 48 in note.
+    let (s3, sd) = (get("S3"), get("SD"));
+    for d in [s3, sd] {
+        assert_eq!(d.aff_in, Some(48.0), "{d:?}");
+        assert!(d.aff_note.contains("A-77") && d.aff_note.contains("gang of 2"), "{d:?}");
+        assert!(d.located.contains("A-77") && d.located.contains("gang of 2"), "{d:?}");
+    }
+    assert!(!s3.gang.is_empty() && s3.gang == sd.gang, "{s3:?} {sd:?}");
+    // Side by side along the east wall at the lettering (about x 125, y 163 on the sheet), the
+    // per-gang width apart, the three-way south of the dimmer as drawn.
+    let step = super::super::walllayout::box_per_gang_in();
+    assert!((s3.at[0] - sd.at[0]).abs() < 1e-6 && (s3.at[0] - 10_125.0).abs() < 3.0, "{s3:?} {sd:?}");
+    assert!((sd.at[1] - s3.at[1] - step).abs() < 1e-6, "{s3:?} {sd:?}");
+    assert!(((s3.at[1] + sd.at[1]) / 2.0 - 163.0).abs() < 3.0, "{s3:?} {sd:?}");
+    // A lone mark: its note, no gang.
+    let lone = get("S");
+    assert_eq!(lone.aff_in, Some(44.0), "{lone:?}");
+    assert!(lone.gang.is_empty(), "{lone:?}");
+    // The lettering nearer the 40 in note is its gang, not the 30 in note's.
+    let (sa, sb) = (get("SA"), get("SB"));
+    assert_eq!((sa.aff_in, sb.aff_in), (Some(40.0), Some(40.0)), "{sa:?} {sb:?}");
+    assert!(!sa.gang.is_empty() && sa.gang == sb.gang && sa.gang != s3.gang, "{sa:?} {sb:?}");
+    assert_eq!(heights.lettered_gangs, 2, "{heights:?}");
+    // Already side by side: the keynote gang step leaves them.
+    assert_eq!(gang_together(&mut stamped, 12.0), 0);
+    // Into the model: one gang key, from the plan.
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {"levels": [{"name": "Level 2", "elevation_ft": 10, "height_ft": 10, "ceiling_ft": 9, "region": [9000, -100, 12000, 1000], "base": [0, 0]}]}}),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    for d in stamped.iter_mut() {
+        d.level = "Level 2".into();
+    }
+    super::super::readers::place_devices(&mut s, &stamped, "test").unwrap_or_else(|e| panic!("{e}"));
+    let sp = cadaddy_walk3d::BuildingSpec::from_json(s.doc().unwrap().building_spec.as_deref().unwrap()).unwrap();
+    let keys: Vec<&str> = sp.tags.iter().filter_map(|t| t.fields.get("gang_with").filter(|f| f.source == "plan").map(|f| f.value.as_str())).collect();
+    assert_eq!(keys.len(), 4, "{keys:?}");
+    assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 2, "{keys:?}");
+}
+
+#[test]
+fn a_plans_lettering_of_several_switch_marks_is_one_gang() {
+    assert_eq!(gang_marks("S-S"), Some((2, "switch")));
+    assert_eq!(gang_marks("$$"), Some((2, "switch")));
+    assert_eq!(gang_marks("$ $ $"), Some((3, "switch")));
+    for none in ["S", "SD", "S-O", "48\" AFF", "", "-"] {
+        assert_eq!(gang_marks(none), None, "{none}");
+    }
+}
+
 #[test]
 fn a_device_the_architectures_enlarged_plan_dimensions_takes_the_dimensioned_spot_not_its_drawn_symbol() {
     let mut s = crate::Session::new();

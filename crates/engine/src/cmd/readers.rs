@@ -2104,6 +2104,11 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         if !dv.keynotes.is_empty() {
             super::keynotes::apply_to_tag(&mut e, kind, &dv.keynotes, &dv.gang);
         }
+        // Ganged by its plan with no keynote saying so (the architecture's plan letters one gang
+        // under one note, Q6675): the key its gang shares.
+        if !dv.gang.is_empty() && !e.fields.contains_key("gang_with") {
+            e.set("gang_with", dv.gang.clone(), "plan");
+        }
         // Set beside its gang: where its plan drew it kept beside, with why.
         if let Some(p) = dv.drawn_at.filter(|_| !dv.moved.is_empty()) {
             e.set("design_at", format!("{:.2},{:.2}", p[0] / upf, p[1] / upf), "plan");

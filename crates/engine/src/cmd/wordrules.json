@@ -3133,6 +3133,13 @@
     "COFFEE"
    ]
   },
+  "notes.gang_marks.switch": {
+   "source": "drafting convention: an architect's enlarged plan letters a wall switch as `$` (a stroked `$` is read as `S`); marks lettered together under one mounting-height note (`$$`, `S-S` under `48\" AFF`) are one gang of that many switches in one box at the note's height (Q6675, guided `typical_heights`)",
+   "words": [
+    "$",
+    "S"
+   ]
+  },
   "notes.appliance_kinds": {
    "source": "trade practice: which appliance a mounting-height note's words or a panel schedule's load description name (value: the appliance; a cooktop, oven or stove is on the range's circuit; a range hood or its exhaust is its own); the first row that matches decides, whole words only. A typical room's appliance note goes to the receptacle whose circuit's schedule line names that appliance, never to one whose line names another (Q6344, guided.rs `typical_heights`)",
    "rules": [
