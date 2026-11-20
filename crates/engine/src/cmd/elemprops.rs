@@ -817,7 +817,9 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
                 for en in &entries {
                     store.set(&en.key, en.prop.clone());
                 }
-                e.common.xdata = props::write(&e.common.xdata, &store).into();
+                // A type or size set re-types its build record: what it is reported as (Q6842).
+                let x = props::write(&e.common.xdata, &store);
+                e.common.xdata = super::bimlook::retype_record(&x, &entries).into();
             })
             .is_ok();
         if ok {

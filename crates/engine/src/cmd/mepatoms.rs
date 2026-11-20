@@ -2193,7 +2193,12 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((_, b2)) = &new_mesh {
         ps2.set("end", Prop::new(format!("{:.4},{:.4},{:.4}", b2.x, b2.y, b2.z), Source::computed()));
     }
-    let xdata = props::write(&e.common.xdata, &ps2);
+    // A new size or type re-types the piece's build record: what it is reported as (Q6842).
+    let edits: Vec<props::Entry> = [("size", &size), ("type", &ty)]
+        .into_iter()
+        .filter_map(|(k, v)| v.as_ref().map(|v| props::Entry { key: k.to_string(), prop: Prop::new(v.clone(), user()) }))
+        .collect();
+    let xdata = super::bimlook::retype_record(&props::write(&e.common.xdata, &ps2), &edits);
     let d = s.doc_mut()?;
     d.modify_entity(h, |e| {
         e.common.xdata = xdata.into();

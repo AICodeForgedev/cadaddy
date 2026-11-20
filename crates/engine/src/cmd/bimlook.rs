@@ -307,6 +307,117 @@ pub fn made_tag<'a>(e: &'a Entity, key: &str) -> Option<&'a str> {
     })
 }
 
+// ─── A re-type follows onto the build record (Q6842) ─────────────────────────
+
+/// The build-record tags a property re-type moves: what an element is reported as (`bim.element`,
+/// the tree, the takeoff and the BOM all read these tags).
+pub(crate) const RECORD_KEYS: [&str; 2] = ["type", "size"];
+/// How a props override keeps a record tag's value from before it (in its `before` list, beside
+/// the properties), so taking the override back puts the tag back.
+pub(crate) const RECORD_BEFORE: &str = "record:";
+/// The longest build tag value (as a build writes them).
+const TAG_MAX: usize = 250;
+
+/// The build block of `x` (the tags after this application's name, up to the next one's).
+fn build_block(x: &[cadaddy_doc::RawTag]) -> Option<std::ops::Range<usize>> {
+    let at = x.iter().position(|t| t.code == 1001 && t.value.trim().eq_ignore_ascii_case(super::wallgen::APP))?;
+    let start = at + 1;
+    let end = x.get(start..)?.iter().position(|t| t.code == 1001).map_or(x.len(), |n| start + n);
+    Some(start..end)
+}
+
+/// The value of build tag `key:` in `x`.
+pub(crate) fn record_tag(x: &[cadaddy_doc::RawTag], key: &str) -> Option<String> {
+    let r = build_block(x)?;
+    x.get(r)?.iter().filter(|t| t.code == 1000).find_map(|t| {
+        let (k, v) = t.value.split_once(':')?;
+        k.eq_ignore_ascii_case(key).then(|| v.trim().to_string())
+    })
+}
+
+/// What a property edit re-types on an element's build record: its `type:` the type set (a run's
+/// piece, bought by its item: the item set, when no type is), its `size:` the size set. A value
+/// cleared or blank re-types nothing (the build's record stands). Nothing for an object no build
+/// made.
+pub(crate) fn record_edits(x: &[cadaddy_doc::RawTag], edits: &[cadaddy_doc::props::Entry]) -> Vec<(&'static str, String)> {
+    if build_block(x).is_none() {
+        return Vec::new();
+    }
+    let val = |k: &str| {
+        edits
+            .iter()
+            .rev()
+            .find(|en| en.key.trim().eq_ignore_ascii_case(k))
+            .filter(|en| en.prop.has_value())
+            .map(|en| en.prop.text().trim().to_string())
+            .filter(|t| !t.is_empty())
+    };
+    let piece = record_tag(x, "part").is_some_and(|p| p.to_ascii_lowercase().starts_with("atom:"));
+    let mut out = Vec::new();
+    if let Some(t) = val("type").or_else(|| if piece { val("item") } else { None }) {
+        out.push(("type", t));
+    }
+    if let Some(z) = val("size") {
+        out.push(("size", z));
+    }
+    out
+}
+
+/// `x` with build tags set (`Some`: the tag's value, added at the end of the build block when it
+/// has none) or taken out (`None`). Each value is cut to a build tag's length. The first re-type
+/// of a tag keeps what the build wrote beside it (`built_type:`, [`as_built_tag`]); set back to
+/// that, or taken out, the element is as built again. `x` as it was when no build made it.
+pub(crate) fn set_record(x: &[cadaddy_doc::RawTag], set: &[(&str, Option<String>)]) -> Vec<cadaddy_doc::RawTag> {
+    let mut out = x.to_vec();
+    for (key, value) in set {
+        let value = value.as_ref().map(|v| v.chars().take(TAG_MAX).collect::<String>());
+        let built_key = format!("{BUILT_PREFIX}{key}");
+        let now = record_tag(&out, key);
+        let built = record_tag(&out, &built_key);
+        match &value {
+            Some(v) if built.as_deref() == Some(v.as_str()) => set_tag(&mut out, &built_key, None),
+            Some(v) if built.is_none() && now.as_deref().is_some_and(|c| c != v) => set_tag(&mut out, &built_key, now.clone()),
+            Some(_) => {}
+            None => set_tag(&mut out, &built_key, None),
+        }
+        set_tag(&mut out, key, value);
+    }
+    out
+}
+
+/// How a re-typed element keeps the value its build wrote ([`set_record`]).
+const BUILT_PREFIX: &str = "built_";
+
+/// The value of build tag `key:` as its build wrote it, before any re-type by its properties.
+pub fn as_built_tag<'a>(e: &'a Entity, key: &str) -> Option<&'a str> {
+    made_tag(e, &format!("{BUILT_PREFIX}{key}")).or_else(|| made_tag(e, key))
+}
+
+/// Sets (or takes out) one build tag of `x`'s build block.
+fn set_tag(x: &mut Vec<cadaddy_doc::RawTag>, key: &str, value: Option<String>) {
+    let Some(r) = build_block(x) else { return };
+    let is_key = |t: &cadaddy_doc::RawTag| t.code == 1000 && t.value.split_once(':').is_some_and(|(k, _)| k.eq_ignore_ascii_case(key));
+    let at = x.get(r.clone()).and_then(|b| b.iter().position(is_key)).map(|n| r.start + n);
+    match (value, at) {
+        (Some(v), Some(i)) => {
+            if let Some(t) = x.get_mut(i) {
+                t.value = format!("{key}:{v}");
+            }
+        }
+        (Some(v), None) => x.insert(r.end, cadaddy_doc::RawTag { code: 1000, value: format!("{key}:{v}") }),
+        (None, Some(i)) => {
+            x.remove(i);
+        }
+        (None, None) => {}
+    }
+}
+
+/// `x` with its build record re-typed by property edits ([`record_edits`]).
+pub(crate) fn retype_record(x: &[cadaddy_doc::RawTag], edits: &[cadaddy_doc::props::Entry]) -> Vec<cadaddy_doc::RawTag> {
+    let set: Vec<(&str, Option<String>)> = record_edits(x, edits).into_iter().map(|(k, v)| (k, Some(v))).collect();
+    if set.is_empty() { x.to_vec() } else { set_record(x, &set) }
+}
+
 /// The value of property `key` a build wrote on an element (`prop:STATUS=proposed`).
 pub fn made_prop<'a>(e: &'a Entity, key: &str) -> Option<&'a str> {
     made_tags(e)?.iter().filter(|t| t.code == 1000).find_map(|t| {
