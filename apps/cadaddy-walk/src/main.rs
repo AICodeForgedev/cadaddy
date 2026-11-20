@@ -107,12 +107,14 @@ fn run(a: &Args) -> Result<(), String> {
     }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("GPU device: {e}"))?;
     let mut g = gpu::Gpu::new(&device, cadaddy_ui_egui::gpucaps::MSAA_WANTED);
-    g.upload(&device, &b.scene);
+    let light = b.light.as_ref().map(|l| l.light(&b.scene));
+    g.upload(&device, &queue, &b.scene, light.as_ref());
     if let Some(tour) = &a.tour {
         let e = match a.fourd {
             Some(span) => export::export_frames_4d(&b, tour, a.fps, &a.shot, span, |w, scene, fresh| {
                 if fresh {
-                    g.upload(&device, scene);
+                    let light = b.light.as_ref().map(|l| l.light(scene));
+                    g.upload(&device, &queue, scene, light.as_ref());
                 }
                 g.render(&device, &queue, a.size, &frame_for(scene, w, a.size, a.cut));
                 g.read_rgba(&device, &queue)

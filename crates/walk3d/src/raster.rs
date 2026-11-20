@@ -1,0 +1,279 @@
+//! Walk's picture drawn by the CPU: what Walk shows when there is no usable GPU, and what
+//! `tour.export` renders tours with. The same picture as the GPU's shader in a simpler form:
+//! triangles clipped at the near plane in clip space, a depth buffer, the shader's lighting (baked
+//! light where the drawing has it, per pixel) and fog, the cut height, one-sided ceilings, and the
+//! edges and point clouds' points drawn a hair in front.
+//!
+//! Clipping against the near plane in homogeneous coordinates follows I. E. Sutherland and
+//! G. W. Hodgman, "Reentrant Polygon Clipping", CACM 17(1), 1974; filling uses edge functions
+//! (J. Pineda, "A Parallel Algorithm for Polygon Rasterization", SIGGRAPH 1988).
+
+use crate::{Mat4, Scene, V3, Walker};
+
+/// Most triangles (and edges, and points) a frame draws.
+pub const MAX_TRIS: usize = 5_000_000;
+
+/// Baked light on a scene's triangles, as [`render`] reads it (the engine's LIGHTBAKE gives Walk
+/// one).
+pub trait Baked {
+    /// Triangle `tri`'s three corners' places in the light's atlas: front u, v, then back u, v.
+    /// `None`: the triangle has no baked light (it keeps Walk's own light).
+    fn corners(&self, tri: usize) -> Option<[[f32; 4]; 3]>;
+    /// What the light at atlas place `uv` makes of a surface's colour, channel by channel.
+    fn factor(&self, uv: [f32; 2]) -> [f32; 3];
+}
+
+/// A point in clip space with its world position and its place in the baked light's atlas.
+#[derive(Clone, Copy)]
+struct Cv {
+    c: [f64; 4],
+    w: [f64; 3],
+    uv: [f64; 2],
+}
+
+fn clip(m: &Mat4, p: [f32; 3], uv: [f32; 2]) -> Cv {
+    let (x, y, z) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+    let r = |i: usize| m.0[i][0] * x + m.0[i][1] * y + m.0[i][2] * z + m.0[i][3];
+    Cv { c: [r(0), r(1), r(2), r(3)], w: [x, y, z], uv: [f64::from(uv[0]), f64::from(uv[1])] }
+}
+
+fn lerp(a: &Cv, b: &Cv, t: f64) -> Cv {
+    let l = |x: f64, y: f64| x + (y - x) * t;
+    Cv {
+        c: [l(a.c[0], b.c[0]), l(a.c[1], b.c[1]), l(a.c[2], b.c[2]), l(a.c[3], b.c[3])],
+        w: [l(a.w[0], b.w[0]), l(a.w[1], b.w[1]), l(a.w[2], b.w[2])],
+        uv: [l(a.uv[0], b.uv[0]), l(a.uv[1], b.uv[1])],
+    }
+}
+
+/// The polygon's part in front of the near plane (clip z ≥ 0, w > 0): a triangle (or a segment,
+/// read as a closed two-sided polygon) clipped by one plane gains at most one corner.
+fn near_clip(poly: &[Cv]) -> ([Cv; 4], usize) {
+    let mut out = [Cv { c: [0.0; 4], w: [0.0; 3], uv: [0.0; 2] }; 4];
+    let mut n = 0;
+    let d = |v: &Cv| v.c[2].min(v.c[3] - 1e-6);
+    for (i, p) in poly.iter().enumerate().take(3) {
+        let q = &poly[(i + poly.len() - 1) % poly.len()];
+        let (dp, dq) = (d(p), d(q));
+        if (dp >= 0.0) != (dq >= 0.0)
+            && let Some(o) = out.get_mut(n)
+        {
+            *o = lerp(q, p, dq / (dq - dp));
+            n += 1;
+        }
+        if dp >= 0.0
+            && let Some(o) = out.get_mut(n)
+        {
+            *o = *p;
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
+/// All of `vs` lie outside one side of the view (left, right, below, above): nothing of the
+/// triangle can show. In clip space, so it holds for corners behind the eye too.
+fn outside(vs: &[Cv; 3]) -> bool {
+    let all = |f: &dyn Fn(&Cv) -> bool| vs.iter().all(f);
+    all(&|v| v.c[0] < -v.c[3]) || all(&|v| v.c[0] > v.c[3]) || all(&|v| v.c[1] < -v.c[3]) || all(&|v| v.c[1] > v.c[3])
+}
+
+fn srgb_to_lin(c: u8) -> f64 {
+    let v = f64::from(c) / 255.0;
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn lin_to_srgb(v: f64) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round() as u8
+}
+
+/// The sky behind everything, linear.
+const SKY: [f64; 3] = [0.63, 0.69, 0.76];
+
+/// The sky's colour in a frame, sRGB.
+pub fn sky() -> [u8; 4] {
+    [lin_to_srgb(SKY[0]), lin_to_srgb(SKY[1]), lin_to_srgb(SKY[2]), 255]
+}
+
+/// The frame seen by `walker`: `size` pixels (each side at least 1), as sRGB RGBA rows from the
+/// top, nothing drawn above `cut_z` (feet). `light`: baked light on `scene`'s triangles ([`Baked`]);
+/// those that have it are lit by it, per pixel, in place of Walk's fixed light. What it costs:
+/// [`MAX_TRIS`] triangles (and edges, and points) at most; triangles wholly off one side of the
+/// view are dropped before they are clipped or filled. Time and memory grow with the pixel count:
+/// callers cap the size.
+pub fn render(scene: &Scene, walker: &Walker, size: (u32, u32), cut_z: f32, light: Option<&dyn Baked>) -> Vec<u8> {
+    let (w, h) = (size.0.max(1) as usize, size.1.max(1) as usize);
+    let aspect = w as f64 / h as f64;
+    let m = walker.view_proj(aspect);
+    let eye = walker.eye;
+    let sun = V3 { x: 0.35, y: 0.75, z: 0.55 }.norm();
+    let fog_col = [srgb_to_lin(209), srgb_to_lin(217), srgb_to_lin(227)];
+    let mut color = vec![sky(); w * h];
+    let mut depth = vec![f64::INFINITY; w * h];
+    let fog = |col: [f64; 3], p: [f64; 3]| {
+        let d = ((p[0] - eye.x).powi(2) + (p[1] - eye.y).powi(2) + (p[2] - eye.z).powi(2)).sqrt();
+        let f = (d / 400.0).clamp(0.0, 1.0) * 0.65;
+        [col[0] + (fog_col[0] - col[0]) * f, col[1] + (fog_col[1] - col[1]) * f, col[2] + (fog_col[2] - col[2]) * f]
+    };
+    let to_screen = |v: &Cv| {
+        let iw = 1.0 / v.c[3];
+        ((v.c[0] * iw + 1.0) * 0.5 * w as f64, (1.0 - v.c[1] * iw) * 0.5 * h as f64, v.c[2] * iw)
+    };
+    let cut = f64::from(cut_z);
+    for (ti, t) in scene.tris.as_chunks::<3>().0.iter().enumerate().take(MAX_TRIS) {
+        let (a, b, c) = (&t[0], &t[1], &t[2]);
+        // The cut and one-sided ceilings, per triangle (the shader decides per fragment).
+        let zmin = f64::from(a.p[2].min(b.p[2]).min(c.p[2]));
+        if zmin > cut {
+            continue;
+        }
+        let n = V3 { x: f64::from(a.n[0]), y: f64::from(a.n[1]), z: f64::from(a.n[2]) }.norm();
+        if n.z < -0.9 && eye.z > zmin {
+            continue;
+        }
+        let albedo = [srgb_to_lin(a.c[0]), srgb_to_lin(a.c[1]), srgb_to_lin(a.c[2])];
+        let lit = 0.38 + 0.62 * n.dot(sun).abs();
+        let base = albedo.map(|x| x * lit);
+        // Baked light: its cell on the side the eye is on.
+        let baked = light.and_then(|l| Some((l, l.corners(ti)?)));
+        let centre = V3 {
+            x: f64::from(a.p[0] + b.p[0] + c.p[0]) / 3.0,
+            y: f64::from(a.p[1] + b.p[1] + c.p[1]) / 3.0,
+            z: f64::from(a.p[2] + b.p[2] + c.p[2]) / 3.0,
+        };
+        let back = n.dot(V3 { x: eye.x - centre.x, y: eye.y - centre.y, z: eye.z - centre.z }) < 0.0;
+        let uv = |k: usize| baked.map_or([0.0; 2], |(_, cs)| cs.get(k).map_or([0.0; 2], |c| if back { [c[2], c[3]] } else { [c[0], c[1]] }));
+        let corners = [clip(&m, a.p, uv(0)), clip(&m, b.p, uv(1)), clip(&m, c.p, uv(2))];
+        if outside(&corners) {
+            continue;
+        }
+        let (poly, len) = near_clip(&corners);
+        if len < 3 {
+            continue;
+        }
+        let mut pts = [((0.0, 0.0, 0.0), [0.0; 3], [0.0; 2], 0.0); 4];
+        for (p, v) in pts.iter_mut().zip(&poly[..len]) {
+            *p = (to_screen(v), v.w, v.uv, 1.0 / v.c[3]);
+        }
+        for k in 1..len - 1 {
+            let (p0, p1, p2) = (pts[0], pts[k], pts[k + 1]);
+            let area = (p1.0.0 - p0.0.0) * (p2.0.1 - p0.0.1) - (p2.0.0 - p0.0.0) * (p1.0.1 - p0.0.1);
+            if area.abs() < 1e-12 {
+                continue;
+            }
+            let (x0, x1) = (p0.0.0.min(p1.0.0).min(p2.0.0).floor().max(0.0) as usize, p0.0.0.max(p1.0.0).max(p2.0.0).ceil().min(w as f64) as usize);
+            let (y0, y1) = (p0.0.1.min(p1.0.1).min(p2.0.1).floor().max(0.0) as usize, p0.0.1.max(p1.0.1).max(p2.0.1).ceil().min(h as f64) as usize);
+            // Fogged at the triangle's middle (cheaper than per pixel, close enough at walking scale).
+            let mid = [(p0.1[0] + p1.1[0] + p2.1[0]) / 3.0, (p0.1[1] + p1.1[1] + p2.1[1]) / 3.0, (p0.1[2] + p1.1[2] + p2.1[2]) / 3.0];
+            let col = fog(base, mid);
+            let rgba = [lin_to_srgb(col[0]), lin_to_srgb(col[1]), lin_to_srgb(col[2]), 255];
+            // Baked: per pixel, the atlas place interpolated for the perspective.
+            let shade = |w0: f64, w1: f64, w2: f64| {
+                let (l, _) = baked?;
+                let iw = w0 * p0.3 + w1 * p1.3 + w2 * p2.3;
+                let at = |k: usize| ((w0 * p0.2[k] * p0.3 + w1 * p1.2[k] * p1.3 + w2 * p2.2[k] * p2.3) / iw) as f32;
+                let f = l.factor([at(0), at(1)]);
+                let col = fog([albedo[0] * f64::from(f[0]), albedo[1] * f64::from(f[1]), albedo[2] * f64::from(f[2])], mid);
+                Some([lin_to_srgb(col[0]), lin_to_srgb(col[1]), lin_to_srgb(col[2]), 255])
+            };
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                    let e = |a: (f64, f64, f64), b: (f64, f64, f64)| (b.0 - a.0) * (py - a.1) - (px - a.0) * (b.1 - a.1);
+                    let (w0, w1, w2) = (e(p1.0, p2.0) / area, e(p2.0, p0.0) / area, e(p0.0, p1.0) / area);
+                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                        continue;
+                    }
+                    let z = w0 * p0.0.2 + w1 * p1.0.2 + w2 * p2.0.2;
+                    let i = y * w + x;
+                    if let (Some(dz), Some(px)) = (depth.get_mut(i), color.get_mut(i))
+                        && z < *dz
+                    {
+                        *dz = z;
+                        *px = shade(w0, w1, w2).unwrap_or(rgba);
+                    }
+                }
+            }
+        }
+    }
+    // Edges, a hair in front.
+    for e in scene.edges.as_chunks::<2>().0.iter().take(MAX_TRIS) {
+        let (a, b) = (&e[0], &e[1]);
+        if f64::from(a.p[2].min(b.p[2])) > cut {
+            continue;
+        }
+        let (seg, len) = near_clip(&[clip(&m, a.p, [0.0; 2]), clip(&m, b.p, [0.0; 2])]);
+        let [p, q] = match &seg[..len] {
+            [p, q] | [p, q, _] => [*p, *q],
+            _ => continue,
+        };
+        let (sp, sq) = (to_screen(&p), to_screen(&q));
+        let col = fog([srgb_to_lin(a.c[0]), srgb_to_lin(a.c[1]), srgb_to_lin(a.c[2])], p.w);
+        let rgba = [lin_to_srgb(col[0]), lin_to_srgb(col[1]), lin_to_srgb(col[2]), 255];
+        let steps = ((sq.0 - sp.0).abs().max((sq.1 - sp.1).abs()).ceil() as usize).clamp(1, 8192);
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let (x, y, z) = (sp.0 + (sq.0 - sp.0) * t, sp.1 + (sq.1 - sp.1) * t, sp.2 + (sq.2 - sp.2) * t - 0.00015);
+            if x < 0.0 || y < 0.0 || x >= w as f64 || y >= h as f64 {
+                continue;
+            }
+            let i = y as usize * w + x as usize;
+            if let (Some(dz), Some(px)) = (depth.get_mut(i), color.get_mut(i))
+                && z <= *dz
+            {
+                *dz = z;
+                *px = rgba;
+            }
+        }
+    }
+    // Point clouds' points, a pixel each, a hair in front (as the edges).
+    for v in scene.points.iter().take(MAX_TRIS) {
+        let c = clip(&m, v.p, [0.0; 2]);
+        if f64::from(v.p[2]) > cut || c.c[2] < 0.0 || c.c[3] <= 1e-6 {
+            continue;
+        }
+        let (x, y, z) = to_screen(&c);
+        if !(x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64) {
+            continue;
+        }
+        let col = fog([srgb_to_lin(v.c[0]), srgb_to_lin(v.c[1]), srgb_to_lin(v.c[2])], c.w);
+        let i = y as usize * w + x as usize;
+        if let (Some(dz), Some(px)) = (depth.get_mut(i), color.get_mut(i))
+            && z - 0.00015 <= *dz
+        {
+            *dz = z - 0.00015;
+            *px = [lin_to_srgb(col[0]), lin_to_srgb(col[1]), lin_to_srgb(col[2]), 255];
+        }
+    }
+    color.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_is_rgba_of_its_size_and_shows_the_wall_ahead() {
+        let mut s = Scene::default();
+        let v = |x: f32, y: f32, z: f32| crate::Vertex { p: [x, y, z], n: [-1.0, 0.0, 0.0], c: [200, 40, 40, 255] };
+        s.tris.extend([
+            v(10.0, -50.0, -10.0),
+            v(10.0, 50.0, -10.0),
+            v(10.0, 50.0, 30.0),
+            v(10.0, -50.0, -10.0),
+            v(10.0, 50.0, 30.0),
+            v(10.0, -50.0, 30.0),
+        ]);
+        let mut w = Walker::spawn(&s, 0);
+        w.eye = V3 { x: 0.0, y: 0.0, z: 5.5 };
+        w.yaw = 0.0;
+        w.pitch = 0.0;
+        let px = render(&s, &w, (7, 5), 1e9, None);
+        assert_eq!(px.len(), 7 * 5 * 4);
+        let centre = &px[(2 * 7 + 3) * 4..(2 * 7 + 3) * 4 + 4];
+        assert!(centre[0] > centre[2] + 40 && centre[3] == 255, "the red wall: {centre:?}");
+        assert_eq!(render(&s, &w, (0, 0), 1e9, None).len(), 4, "at least one pixel");
+    }
+}

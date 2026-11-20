@@ -95,6 +95,11 @@ pub struct Stats {
     /// Bytes the model takes in memory, and in GPU buffers.
     pub model_bytes: usize,
     pub gpu_bytes: usize,
+    /// Of the GPU bytes: the render targets' (colour and depth per sample, the resolved image,
+    /// the pre-pass depth, the shadow maps: what `ui.gpu`'s budget holds), and the shadow maps'
+    /// size a cascade (0: no shadow pass).
+    pub target_bytes: usize,
+    pub shadow_px: u32,
     /// Of the GPU bytes: the vertex buffers' (with their second streams) and the index
     /// buffers' held now (main, tiers, streamed cells); the last model upload's milliseconds.
     pub vertex_bytes: usize,
@@ -288,13 +293,14 @@ pub fn paint(app: &mut CadApp, ui: &egui::Ui, painter: &egui::Painter, xf: &Xf, 
         let ((gw, gh), scale) = crate::dynres::size_3d(ui.ctx(), full, since);
         let view = ShadeView::new(xf.proj, xf.center, height, gw, gh);
         let (w, h) = (gw, gh);
-        if st.gpu.as_ref().is_some_and(|g| g.samples != caps.msaa) {
+        let shadow_px = caps.shadow_px();
+        if st.gpu.as_ref().is_some_and(|g| g.samples != caps.msaa || g.shadow_px != shadow_px) {
             st.gpu = None;
             st.uploaded = None;
         }
         let g = st.gpu.get_or_insert_with(|| {
             let relative = rs.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::BASE_VERTEX);
-            Gpu::new(&rs.device, caps.msaa, relative)
+            Gpu::with_shadows(&rs.device, caps.msaa, relative, shadow_px)
         });
         if g.own_edges != systems {
             g.own_edges = systems;
@@ -352,14 +358,13 @@ pub fn paint(app: &mut CadApp, ui: &egui::Ui, painter: &egui::Painter, xf: &Xf, 
             st.stats.instances_drawn = vis.instances.iter().map(|g| g.2.len()).sum();
             st.stats.chunks_drawn = vis.chunks.len();
         }
-        // Buffers and textures, plus the render targets (4× colour and depth, the resolved image,
-        // the pre-pass depth) and the shadow map.
+        // Buffers and textures, plus the render targets (colour and depth per sample, the
+        // resolved image, the pre-pass depth) and the shadow maps: what the budget holds.
         let (tw, th) = (u64::from(w), u64::from(h));
-        st.stats.gpu_bytes = g.bytes
-            + g.tier_bytes.iter().sum::<usize>()
-            + g.stream_bytes
-            + (tw * th * (u64::from(g.samples) * 8 + 8)) as usize
-            + (u64::from(SHADOW_PX) * u64::from(SHADOW_PX) * 4 * CASCADES as u64) as usize;
+        let targets = tw * th * (u64::from(g.samples) * 8 + 8) + crate::gpucaps::shadow_bytes(g.shadow_px);
+        st.stats.target_bytes = targets as usize;
+        st.stats.shadow_px = g.shadow_px;
+        st.stats.gpu_bytes = g.bytes + g.tier_bytes.iter().sum::<usize>() + g.stream_bytes + targets as usize;
         (st.stats.vertex_bytes, st.stats.index_bytes) = g.buffer_bytes();
         // A view that stays slow while it moves draws less lighting from then on (never a level
         // someone asked for, never during a benchmark).
@@ -1004,8 +1009,6 @@ const UNIFORM_SIZE: u64 = 1680;
 /// Texture array layer size and most layers.
 const TEX_PX: u32 = 256;
 const MAX_LAYERS: usize = 64;
-/// Shadow map size (each cascade's).
-const SHADOW_PX: u32 = 2048;
 /// The sun's shadow maps: one per slice of the view's depth ([`cadaddy_render::cascade`]).
 const CASCADES: usize = cadaddy_render::cascade::CASCADES;
 /// The bytes between cascades' matrices in their buffer (the uniform offset alignment).
@@ -1104,6 +1107,8 @@ struct Gpu {
     /// This frame's cascades (kept from frame to frame while they hold their slices, so the
     /// maps can be kept too).
     cascades: Option<cadaddy_render::cascade::Cascades>,
+    /// The shadow maps' size a cascade (0: none, no shadow pass).
+    shadow_px: u32,
     uniform: Tracked,
     sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
@@ -1231,7 +1236,15 @@ impl Materials {
 impl Gpu {
     /// The renderer for `samples` per pixel; `relative`: the device takes a base vertex in
     /// indexed draws.
+    /// With full-size shadow maps (the tests'; the view sizes them by [`crate::gpucaps::GpuCaps::shadow_px`]).
+    #[cfg(test)]
     fn new(device: &wgpu::Device, samples: u32, relative: bool) -> Gpu {
+        Gpu::with_shadows(device, samples, relative, crate::gpucaps::SHADOW_PX)
+    }
+
+    /// With shadow maps of `shadow_px` a cascade (0: no shadow pass; a one-texel stand-in is
+    /// bound).
+    fn with_shadows(device: &wgpu::Device, samples: u32, relative: bool, shadow_px: u32) -> Gpu {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shaded"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -1466,7 +1479,7 @@ impl Gpu {
         });
         let shadow_tex = Tracked::new(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shaded_shadow_map"),
-            size: wgpu::Extent3d { width: SHADOW_PX, height: SHADOW_PX, depth_or_array_layers: CASCADES as u32 },
+            size: wgpu::Extent3d { width: shadow_px.max(1), height: shadow_px.max(1), depth_or_array_layers: CASCADES as u32 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1500,6 +1513,7 @@ impl Gpu {
             shadow_groups,
             cascade_buf,
             cascades: None,
+            shadow_px,
             uniform,
             sampler,
             shadow_sampler,
@@ -1968,7 +1982,7 @@ impl Gpu {
         }
         for i in 0..CASCADES {
             let c = cascades.get(i);
-            let texel = c.map_or(1.0, |c| c.texel(SHADOW_PX));
+            let texel = c.map_or(1.0, |c| c.texel(self.shadow_px.max(1)));
             let range = c.map_or(1.0, |c| (c.zhi - c.zlo).max(1e-9));
             for x in [(texel + range * 1e-5) / range, texel * 1.5, 1.0 / texel, range] {
                 put(x as f32);
@@ -2137,7 +2151,9 @@ impl Gpu {
         }
         // The sun's cascades for this view (the last frame's squares kept where they still hold).
         self.cascades = match (self.lighting.as_ref().and_then(|l| l.sun), self.model.as_ref().map(|m| m.bounds)) {
-            (Some((d, _)), Some(b)) if !b.is_empty() => cadaddy_render::cascade::fit(v, d, b.lo, b.hi, SHADOW_PX, self.cascades.as_ref()),
+            (Some((d, _)), Some(b)) if !b.is_empty() && self.shadow_px > 0 => {
+                cadaddy_render::cascade::fit(v, d, b.lo, b.hi, self.shadow_px, self.cascades.as_ref())
+            }
             _ => None,
         };
         let (Some(t), Some(group), Some(ib)) = (&self.target, &self.bind_group, &self.instances) else { return vis };
@@ -2634,10 +2650,12 @@ impl Pack {
             };
             let copies: &[u8] = if own { line_copies(l.weight) } else { &[255] };
             let alpha = if own { l.alpha } else { 255 };
+            // A line of no length (a point cloud's point) is a dot: its far end a pixel right.
+            let dot = l.a == l.b;
             for a in copies {
-                let a = line_alpha_code(*a, alpha);
+                let (a, b) = (line_alpha_code(*a, alpha), line_alpha_code(if dot && *a == 255 { LINE_NUDGE_RIGHT } else { *a }, alpha));
                 ends.corner(&mut self.lines, seen_lines, &line_bytes_a(rel(l.a), c, a), &[], weld);
-                ends.corner(&mut self.lines, seen_lines, &line_bytes_a(rel(l.b), c, a), &[], weld);
+                ends.corner(&mut self.lines, seen_lines, &line_bytes_a(rel(l.b), c, b), &[], weld);
             }
         }
         let relative = self.relative;
@@ -3662,6 +3680,40 @@ mod tests {
         assert!(worst < 1e-4, "worst error {worst} rad");
         assert_eq!(unoct(oct([0.0; 3])), [0.0, 0.0, 1.0]);
         assert_eq!(unoct(oct([f32::NAN, 0.0, 1.0])), [0.0, 0.0, 1.0]);
+    }
+
+    /// A point cloud's point is a line of no length in the scene: packed as a dot, its second
+    /// corner nudged a pixel right (a line of no length would draw nothing on the GPU), in
+    /// every style.
+    #[test]
+    fn a_line_of_no_length_packs_as_a_dot() {
+        use super::*;
+        use cadaddy_render::shade::Line3;
+        let at = Vec3::new(3.0, 4.0, 5.0);
+        let mut sc = Scene::default();
+        sc.lines = vec![
+            Line3 { a: at, b: at, color: Rgb(10, 200, 30), edge: false, faint: false, weight: 0, alpha: 255 },
+            Line3 { a: at, b: Vec3::new(4.0, 4.0, 5.0), color: Rgb(1, 2, 3), edge: false, faint: false, weight: 0, alpha: 255 },
+        ];
+        for style in [VisualStyle::Wireframe, VisualStyle::Shaded, VisualStyle::ShadedEdges, VisualStyle::Realistic] {
+            let how = Packing { style, bg: Rgb(255, 255, 255), physical: false, layers: 0, extra: false, own_edges: false };
+            let mut pack = Pack::new(true, false);
+            pack.emit(&how, &mut Materials::default(), &sc, 0, 0..0, 0..2, Vec3::ZERO);
+            let v = LINE_VERTEX_SIZE as usize;
+            let corners: Vec<([f32; 3], [u8; 4])> = pack
+                .lines
+                .verts
+                .chunks(v)
+                .filter_map(|c| {
+                    let f = |k: usize| c.get(k..k + 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
+                    Some(([f(0)?, f(4)?, f(8)?], c.get(12..16)?.try_into().ok()?))
+                })
+                .collect();
+            let dot: Vec<u8> = corners.iter().filter(|(p, c)| *p == [3.0, 4.0, 5.0] && c[..3] == [10, 200, 30]).map(|(_, c)| c[3]).collect();
+            assert_eq!(dot, [255, LINE_NUDGE_RIGHT], "{style:?}: the dot's two corners, the second nudged");
+            let line: Vec<u8> = corners.iter().filter(|(_, c)| c[..3] == [1, 2, 3]).map(|(_, c)| c[3]).collect();
+            assert_eq!(line, [255, 255], "{style:?}: a line keeps its ends");
+        }
     }
 
     /// The Systems view's packing (Q6617): an opaque surface's edges in its own colour, each

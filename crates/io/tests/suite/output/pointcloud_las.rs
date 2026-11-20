@@ -100,3 +100,71 @@ fn pts_and_xyz_text() {
     assert!(read(b"nothing here", "scan.xyz").is_err());
     assert!(read(b"x", "scan.e57").is_err());
 }
+
+/// A LAS 1.2 file of point format 0 at `offset` with `scale`, its header claiming `claimed`.
+fn las_at(offset: [f64; 3], scale: f64, ints: &[[i32; 3]], claimed: u32) -> Vec<u8> {
+    let mut h = vec![0u8; 227];
+    h[..4].copy_from_slice(b"LASF");
+    h[24] = 1;
+    h[25] = 2;
+    h[94..96].copy_from_slice(&227u16.to_le_bytes());
+    h[96..100].copy_from_slice(&227u32.to_le_bytes());
+    h[105..107].copy_from_slice(&20u16.to_le_bytes());
+    h[107..111].copy_from_slice(&claimed.to_le_bytes());
+    for at in [131usize, 139, 147] {
+        h[at..at + 8].copy_from_slice(&scale.to_le_bytes());
+    }
+    for (k, at) in [155usize, 163, 171].iter().enumerate() {
+        h[*at..*at + 8].copy_from_slice(&offset[k].to_le_bytes());
+    }
+    for p in ints {
+        for v in p {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        h.extend_from_slice(&[0u8; 8]);
+    }
+    h
+}
+
+/// Survey precision: points at (2 000 000, 600 000, 300) + millimetres read back within a
+/// millimetre (an `f32` there steps by 0.125), written and read again the same.
+#[test]
+fn a_georeferenced_las_keeps_every_millimetre() {
+    let (offset, scale) = ([2_000_000.0, 600_000.0, 300.0], 0.001);
+    let ints: Vec<[i32; 3]> = (0..1000).map(|i| [i * 1237 + 1, (i * 7919) % 400_000 + 3, (i * 31) % 20_000 + 7]).collect();
+    let truth: Vec<[f64; 3]> = ints.iter().map(|p| [0, 1, 2].map(|k| offset[k] + f64::from(p[k]) * scale)).collect();
+    let c = read_las(&las_at(offset, scale, &ints, 1000)).unwrap();
+    assert_eq!(c.points.len(), 1000);
+    let check = |c: &Cloud| {
+        for (i, t) in truth.iter().enumerate() {
+            let p = c.point(i).unwrap();
+            assert!((p.x - t[0]).abs() < 1e-3 && (p.y - t[1]).abs() < 1e-3 && (p.z - t[2]).abs() < 1e-3, "{i}: {p:?} vs {t:?}");
+        }
+    };
+    check(&c);
+    let [lo, hi] = c.build().bounds();
+    assert!((lo.x - 2_000_000.001).abs() < 1e-3 && (hi.x - (2_000_000.0 + 999.0 * 1.237 + 0.001)).abs() < 1e-3, "{lo:?} {hi:?}");
+    // Written and read again.
+    let c = read_las(&las_at(offset, scale, &ints, 1000)).unwrap();
+    check(&read_las(&write_las(&c)).unwrap());
+    // Text at site coordinates too.
+    let xyz: String = truth.iter().map(|t| format!("{:.3} {:.3} {:.3}\n", t[0], t[1], t[2])).collect();
+    check(&read(xyz.as_bytes(), "site.xyz").unwrap());
+}
+
+/// What the file holds beyond what was read is counted: a header claiming more than the
+/// 50 M point limit, a file cut short; a whole file isn't truncated.
+#[test]
+fn points_in_the_file_are_counted() {
+    let claimed = u32::try_from(cadaddy_io::pointcloud_io::MAX_POINTS + 5).unwrap();
+    let ints = [[1, 2, 3], [4, 5, 6]];
+    let c = read_las(&las_at([0.0; 3], 0.01, &ints, claimed)).unwrap();
+    assert_eq!((c.points.len(), c.points_in_file(), c.truncated()), (2, 50_000_005, true));
+    let c = read_las(&las_at([0.0; 3], 0.01, &ints, 2)).unwrap();
+    assert_eq!((c.points.len(), c.points_in_file(), c.truncated()), (2, 2, false));
+    let c = read(b"1 2 3\n4 5 6\n", "a.xyz").unwrap();
+    assert_eq!((c.points_in_file(), c.truncated()), (2, false));
+    // Messages say what to do.
+    assert!(read(b"x", "scan.e57").unwrap_err().contains("export the scan as LAS"));
+    assert!(read_las(b"not a las file at all").unwrap_err().contains("check it is the scan's LAS export"));
+}

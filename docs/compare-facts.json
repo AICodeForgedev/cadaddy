@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1306,
-    "count": 1306,
+    "callableAsJson": 1307,
+    "count": 1307,
     "ids": [
       "-attedit",
       "-block",
@@ -1166,6 +1166,7 @@
       "torient",
       "torus",
       "tour.create",
+      "tour.export",
       "tour.list",
       "tour.rooms",
       "tour.timing",

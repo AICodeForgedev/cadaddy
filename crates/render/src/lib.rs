@@ -2428,7 +2428,7 @@ pub fn set_underlay_loader(f: UnderlayLoader) {
 /// what the view shows), in the scan's colours, its intensity, by elevation or the object's
 /// colour; its box when the file can't be read.
 fn point_cloud(b: &mut Builder, ctx: &Ctx, pc: &cadaddy_doc::pointcloud::PointCloud, rgb: Ink, lw: f32) {
-    let cloud = if ctx.depth < cadaddy_doc::MAX_BLOCK_DEPTH { clouds::cloud(&pc.path) } else { None };
+    let cloud = if ctx.depth < cadaddy_doc::MAX_BLOCK_DEPTH { clouds::cloud(&pc.path).ok() } else { None };
     let Some(cloud) = cloud else {
         let c = pc.extents().corners();
         let mut frame: Vec<Vec2> = c.iter().map(|p| ctx.xf.apply(*p)).collect();
@@ -2443,8 +2443,7 @@ fn point_cloud(b: &mut Builder, ctx: &Ctx, pc: &cadaddy_doc::pointcloud::PointCl
     });
     let single = [rgb.rgb.0, rgb.rgb.1, rgb.rgb.2];
     for i in cloud.lod(clouds::DRAW_BUDGET, view) {
-        let Some(p) = cloud.points.get(i) else { continue };
-        let own = cadaddy_geom::Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+        let Some(own) = cloud.point(i) else { continue };
         if !pc.shows(own) {
             continue;
         }

@@ -5,9 +5,13 @@
 //!   2× on an integrated one (it shares the system's memory and bus, and 4× colour and depth at a
 //!   laptop's resolution is a large share of its frame), else none;
 //! - **texture size**: render targets are kept within the device's largest 2D texture;
-//! - **memory budget**: the render targets (colour, depth, the multisampled copies) are kept
-//!   within a budget for the kind of GPU (discrete 512 MB, integrated 256 MB, virtual or
-//!   software 64 MB); a view that wouldn't fit is drawn smaller and scaled up;
+//! - **memory budget**: the render targets (colour and depth per sample, the resolved image, the
+//!   ambient occlusion's pre-pass depth, and the sun's shadow maps) are kept within a budget for
+//!   the kind of GPU (discrete 512 MB, integrated 256 MB, virtual or software 64 MB); a view that
+//!   wouldn't fit is drawn smaller and scaled up;
+//! - **shadow maps**: 2048 px a cascade, 1024 on a software or virtual adapter, halved while
+//!   they would take more than a quarter of the budget, and none (no shadow pass) when even the
+//!   smallest wouldn't fit;
 //! - **lighting quality**: Full on a discrete GPU; Balanced on an integrated one (hard shadows,
 //!   no ambient occlusion: two of the three scene passes and the 32 shadow and 16 occlusion
 //!   samples a pixel go); Performance (no shadow pass, no point lights) when asked for or when
@@ -22,6 +26,14 @@
 //! the 2D canvas and the 3D views draw a moving view at instead of the measured one (`crate::dynres`). Anything stepped down is said once, in the status line.
 
 use egui_wgpu::wgpu;
+
+/// The shadow map's size a cascade on a GPU, and on a software or virtual one.
+pub const SHADOW_PX: u32 = 2048;
+pub const SHADOW_PX_SOFTWARE: u32 = 1024;
+/// The smallest shadow map drawn; below it, no shadows.
+pub const SHADOW_PX_MIN: u32 = 512;
+/// The sun's shadow maps, one a slice of the view's depth.
+pub const CASCADES: u32 = cadaddy_render::cascade::CASCADES as u32;
 use serde_json::{Value, json};
 
 /// Samples the 3D views ask for on a discrete GPU.
@@ -248,17 +260,42 @@ impl GpuCaps {
         }
     }
 
+    /// The memory budget, bytes.
+    pub fn budget_bytes(&self) -> u64 {
+        u64::from(self.budget_mb) * 1024 * 1024
+    }
+
+    /// The sun's shadow map size a cascade (0: none, the shadow pass is off): [`SHADOW_PX`], or
+    /// [`SHADOW_PX_SOFTWARE`] on a software or virtual adapter, halved while the maps would take
+    /// more than a quarter of the memory budget; none below [`SHADOW_PX_MIN`].
+    pub fn shadow_px(&self) -> u32 {
+        let quarter = self.budget_bytes() / 4;
+        let mut px = if self.software { SHADOW_PX_SOFTWARE } else { SHADOW_PX };
+        while px >= SHADOW_PX_MIN {
+            if shadow_bytes(px) <= quarter {
+                return px;
+            }
+            px /= 2;
+        }
+        0
+    }
+
+    /// Render-target bytes a pixel of the shaded view takes: colour and depth per sample, the
+    /// resolved colour and the ambient occlusion's pre-pass depth.
+    pub fn bytes_per_px(&self) -> u64 {
+        u64::from(self.msaa) * 8 + 8
+    }
+
     /// The size to draw a `w` × `h` view at: within the largest texture and the memory budget
-    /// (colour and depth, multisampled, plus the resolved image), keeping its shape.
+    /// (what [`GpuCaps::bytes_per_px`] counts, after the shadow maps), keeping its shape.
     pub fn target_size(&self, w: u32, h: u32) -> (u32, u32) {
         let (mut w, mut h) = (f64::from(w.max(1)), f64::from(h.max(1)));
         let side = f64::from(self.max_texture.max(1));
         let fit = (side / w).min(side / h).min(1.0);
         w *= fit;
         h *= fit;
-        // Bytes a pixel takes: colour + depth per sample, and the resolved colour.
-        let per_px = f64::from(self.msaa) * 8.0 + 4.0;
-        let budget = f64::from(self.budget_mb) * 1024.0 * 1024.0;
+        let per_px = self.bytes_per_px() as f64;
+        let budget = self.budget_bytes().saturating_sub(shadow_bytes(self.shadow_px())) as f64;
         let need = w * h * per_px;
         if need > budget {
             let k = (budget / need).sqrt();
@@ -281,6 +318,11 @@ impl GpuCaps {
     pub fn notice(&self) -> Option<String> {
         (!self.notes.is_empty()).then(|| format!("3D graphics: {}.", self.notes.join("; ")))
     }
+}
+
+/// Bytes the sun's shadow maps take at `px` a cascade (32-bit depth); none at 0.
+pub fn shadow_bytes(px: u32) -> u64 {
+    u64::from(px) * u64::from(px) * 4 * u64::from(CASCADES)
 }
 
 /// `msaa=1,texture=1024,budget=64,cpu` as `force`'s parameters.
@@ -311,13 +353,40 @@ mod tests {
         let c = GpuCaps { cpu: false, msaa: 4, msaa_supported: vec![2, 4], max_texture: 2048, budget_mb: 512, ..GpuCaps::default() };
         assert_eq!(c.target_size(1600, 900), (1600, 900));
         assert_eq!(c.target_size(4096, 1024), (2048, 512), "within the largest texture");
-        // 4× MSAA: 36 bytes a pixel; 8 MB holds about 233k pixels.
+        // 4× MSAA: 40 bytes a pixel (with the resolved colour and the pre-pass depth); 8 MB
+        // holds no shadow maps and about 210k pixels.
         let small = GpuCaps { budget_mb: 8, ..c.clone() };
+        assert_eq!(small.shadow_px(), 0);
         let (w, h) = small.target_size(1600, 900);
-        assert!(f64::from(w) * f64::from(h) * 36.0 <= 8.0 * 1024.0 * 1024.0, "{w}x{h}");
+        assert!(f64::from(w) * f64::from(h) * 40.0 <= 8.0 * 1024.0 * 1024.0, "{w}x{h}");
         assert!((f64::from(w) / f64::from(h) - 16.0 / 9.0).abs() < 0.01);
         let one = GpuCaps { msaa: 1, ..small };
         assert!(one.target_size(1600, 900).0 > w, "no MSAA: more pixels in the same memory");
+    }
+
+    /// The budget counts every render target the shaded view makes: the shadow maps (shrunk on
+    /// a software adapter, halved and then dropped as the budget tightens) and, a pixel, colour
+    /// and depth per sample, the resolved colour and the pre-pass depth.
+    #[test]
+    fn the_budget_holds_the_shadow_maps_and_every_target() {
+        let gpu =
+            GpuCaps { cpu: false, software: false, msaa: 4, msaa_supported: vec![2, 4], max_texture: 16384, budget_mb: 512, ..GpuCaps::default() };
+        assert_eq!(gpu.shadow_px(), 2048);
+        assert_eq!(shadow_bytes(2048), 48 * 1024 * 1024);
+        let soft = GpuCaps { software: true, msaa: 1, budget_mb: 64, ..gpu.clone() };
+        assert_eq!(soft.shadow_px(), 1024, "a software adapter: smaller shadow maps");
+        assert_eq!(GpuCaps { budget_mb: 128, ..gpu.clone() }.shadow_px(), 1024, "48 MB is over a quarter of 128");
+        assert_eq!(GpuCaps { budget_mb: 16, ..gpu.clone() }.shadow_px(), 512);
+        for c in [GpuCaps { budget_mb: 4, ..gpu.clone() }, GpuCaps { budget_mb: 4, ..soft.clone() }, GpuCaps { budget_mb: 1, ..soft.clone() }] {
+            assert_eq!(c.shadow_px(), 0, "a tight budget: no shadow pass ({} MB, software {})", c.budget_mb, c.software);
+        }
+        for c in [gpu, soft, GpuCaps { budget_mb: 4, msaa: 1, software: true, ..GpuCaps::default() }] {
+            for (w, h) in [(1600, 900), (3840, 2160), (640, 480)] {
+                let (tw, th) = c.target_size(w, h);
+                let used = u64::from(tw) * u64::from(th) * c.bytes_per_px() + shadow_bytes(c.shadow_px());
+                assert!(used <= c.budget_bytes(), "{used} > {} ({w}x{h} at {} MB)", c.budget_bytes(), c.budget_mb);
+            }
+        }
     }
 
     #[test]

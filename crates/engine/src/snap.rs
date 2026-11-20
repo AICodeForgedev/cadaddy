@@ -659,12 +659,11 @@ impl Sink<'_> {
         if osmode & mode::NOD != 0
             && xf.is_none()
             && let EntityKind::PointCloud(pc) = kind
-            && let Some(cloud) = cadaddy_render::clouds::cloud(&pc.path)
+            && let Ok(cloud) = cadaddy_render::clouds::cloud(&pc.path)
         {
             let own = Bounds2::from_points(self.probe.corners().iter().map(|c| pc.unplace(c.to3(0.0)).xy()));
             for i in cloud.points_in(own.min, own.max, MAX_CLOUD_SNAPS) {
-                let Some(q) = cloud.points.get(i) else { continue };
-                let p = cadaddy_geom::Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]));
+                let Some(p) = cloud.point(i) else { continue };
                 if pc.shows(p) {
                     self.cands.push((mode::NOD, pc.place(p).xy()));
                 }

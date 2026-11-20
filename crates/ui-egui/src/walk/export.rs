@@ -143,8 +143,9 @@ pub fn run(app: &crate::CadApp, p: &serde_json::Value) -> Result<serde_json::Val
     let size = super::cpu::frame_size((side("width", 640)?, side("height", 360)?));
     let st = app.session.state().map_err(|e| e.to_string())?;
     let b = Building::load(std::sync::Arc::clone(&st.doc), st.path.as_deref().map(Path::new))?;
+    let light = b.light.as_ref().map(|l| l.light(&b.scene));
     let e = export_frames(&b, tour, fps, Path::new(folder), |w| {
-        let img = super::cpu::render(&b.scene, w, size, 1e9);
+        let img = super::cpu::render(&b.scene, w, size, 1e9, light.as_ref());
         let [fw, fh] = img.size;
         let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
         Ok((u32::try_from(fw).map_err(|e| e.to_string())?, u32::try_from(fh).map_err(|e| e.to_string())?, rgba))

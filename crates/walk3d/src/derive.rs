@@ -100,6 +100,8 @@ pub struct Scene {
     pub units_per_foot: f64,
     /// Edge overlay, a line list.
     pub edges: Vec<Vertex>,
+    /// Point clouds' points (a reference under the model), a point list.
+    pub points: Vec<Vertex>,
     pub walls: Vec<Seg>,
     pub devices: Vec<DeviceInfo>,
     pub levels: Vec<LevelInfo>,
@@ -237,6 +239,18 @@ impl Place {
             None => true,
         }
     }
+}
+
+/// Reads a point cloud's scan file (the host installs the renderer's cache: the file formats
+/// live in `io`); `None` when it can't be read.
+pub type CloudSource = fn(&str) -> Option<std::sync::Arc<cadaddy_doc::pointcloud::Cloud>>;
+
+static CLOUDS: std::sync::OnceLock<CloudSource> = std::sync::OnceLock::new();
+
+/// Install where Walk reads point clouds from (once; later calls are ignored). Without one, Walk
+/// shows no clouds.
+pub fn set_cloud_source(f: CloudSource) {
+    let _ = CLOUDS.set(f);
 }
 
 /// Build the 3D scene from one drawing. Never fails: what the rules don't place is counted in
@@ -540,6 +554,36 @@ pub fn derive_set_lod(sources: &[&Drawing], rules: &Rules, lod: Lod) -> Scene {
                 ceiling: mount.ceiling && aff_override.is_none(),
                 attrs,
             });
+        }
+    }
+    // Point clouds, a reference under the model: on the level whose plan holds the cloud's
+    // middle, its level of detail's points inside its clip at their height above that level's
+    // floor, in its colour mode.
+    if let Some(read) = CLOUDS.get() {
+        for (src, d) in sources.iter().enumerate() {
+            if !src_of.contains(&src) {
+                continue;
+            }
+            for e in d.model.iter() {
+                let EntityKind::PointCloud(pc) = &e.kind else { continue };
+                if !d.is_visible(e) {
+                    continue;
+                }
+                let Some(lv) = level_at(src, pc.extents().center()) else {
+                    s.unplaced += 1;
+                    continue;
+                };
+                let (Some(floor), Some(place)) = (s.levels.get(lv).map(|l| l.elevation_ft), places.get(lv)) else { continue };
+                let Some(cloud) = read(&pc.path) else { continue };
+                let c = entity_rgb(d, e);
+                for i in cloud.lod(cadaddy_doc::pointcloud::DRAW_BUDGET, None) {
+                    let Some(own) = cloud.point(i).filter(|p| pc.shows(*p)) else { continue };
+                    let p = pc.place(own);
+                    let w = to_world(p.xy(), place.base, upf);
+                    let [r, g, b] = cloud.color(i, pc.color_mode, [c.0, c.1, c.2]);
+                    s.points.push(vtx(v3(w.x, w.y, floor + p.z / upf), V3::default(), Rgb(r, g, b)));
+                }
+            }
         }
     }
     s
