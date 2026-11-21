@@ -2333,6 +2333,20 @@ pub(super) fn lay_into_typical_rooms<T>(
     marks: SheetMarks<T>,
     each: &mut dyn FnMut(&ViewMark<T>, &str, &str, usize, &JobRoom, cadaddy_geom::Vec2),
 ) -> usize {
+    lay_into_typical_rooms_of(d, job, &|_| true, margin, has, marks, each)
+}
+
+/// [`lay_into_typical_rooms`] on the job's sheets `keep` takes only (cutting a sheet out of a
+/// set's drawing is the cost: a reader whose marks only some disciplines print looks at those).
+pub(super) fn lay_into_typical_rooms_of<T>(
+    d: &cadaddy_doc::Drawing,
+    job: &GuidedJob,
+    keep: &dyn Fn(&super::printmep::SheetRef) -> bool,
+    margin: f64,
+    has: SheetHas,
+    marks: SheetMarks<T>,
+    each: &mut dyn FnMut(&ViewMark<T>, &str, &str, usize, &JobRoom, cadaddy_geom::Vec2),
+) -> usize {
     let rooms = job_rooms(job);
     let (types, vocabulary) = room_types(&rooms);
     if types.is_empty() {
@@ -2347,7 +2361,7 @@ pub(super) fn lay_into_typical_rooms<T>(
     let room_boxes: Vec<[f64; 4]> = rooms.iter().map(|(_, _, o, _)| bbox(o)).collect();
     let floor_lines = FloorLines::closely(d, &room_boxes, ROOM_FIT_MARGIN_FT * 12.0 * k_in, 12.0 * k_in);
     let mut read = 0usize;
-    for sh in job_sheet_refs(job).iter().filter(|r| r.view.is_none()).take(MAX_STAMP_SHEETS) {
+    for sh in job_sheet_refs(job).iter().filter(|r| r.view.is_none() && keep(r)).take(MAX_STAMP_SHEETS) {
         let sub = super::printmep::sheet_drawing(d, sh);
         let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
         if !has(&texts) {

@@ -3025,6 +3025,13 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         progress_line(&format!("  accessory and casework schedules not read: {e}"));
         json!({"error": e.to_string()})
     });
+    // The finish and accessory codes the typical units' plans and elevations tag (Q6850): the
+    // build lays each in every room of its type (a window sill at each window, a backsplash over
+    // the counter).
+    let unit_codes = unit_codes_step(s, job).unwrap_or_else(|e| {
+        progress_line(&format!("  typical units' finish codes not read: {e}"));
+        json!({"error": e.to_string()})
+    });
     // The circulation goes in the spec before the rooms are traced: they are traced in what it
     // leaves.
     if !circulation.is_empty()
@@ -3298,6 +3305,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     }
     let mut result = s.execute("model.build", &json!({"budget_s": budget_s, "echo": false}))?;
     result["scheduled_specialties"] = scheduled_specialties;
+    result["unit_codes"] = unit_codes;
     few_openings_findings(job, &result);
     result["scope"] = scope_summary;
     // Foreign pipe and duct out of electrical gear's dedicated space (NEC 110.26(E)(1)): what the
@@ -3922,6 +3930,16 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // The specifications' product data (and the submittals' as applied) onto the elements.
     let t = web_time::Instant::now();
     products_step(s, job, &mut result);
+    // A bath or shower unit's apron and own walls are read with its products (Q6850): the
+    // specialties laid again so its walls stand with it.
+    if result["plumbing_products"]["unit_shells"]["with_walls"].as_u64().unwrap_or(0) > 0 {
+        match s.execute("bim.atoms.build", &json!({"trades": ["specialties"]})) {
+            Ok(r) => {
+                progress_line(&format!("  tubs' and showers' own walls and curtain sets laid with their products: {}", r["checks"]["fixture_parts"]))
+            }
+            Err(e) => progress_line(&format!("  tubs' and showers' own walls not laid: {e}")),
+        }
+    }
     bim_step(s, job, "product data", t);
     // The light fixture schedule on each luminaire, and the lighting documents checked against
     // each other (plans, schedule, submittal).

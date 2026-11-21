@@ -722,6 +722,12 @@ pub(crate) fn build_with_progress(s: &mut Session, g: &WallGen, deadline: &web_t
         match plate {
             Some(o) => {
                 if let Some(level) = scene.levels.get(*si) {
+                    if tally.bridged {
+                        notes.push(format!(
+                            "{}: the walls close round the building only across a gap wider than a door (an entry or storefront with no wall drawn across it); its floor slab is traced round the walls across that gap, not their extents.",
+                            level.name
+                        ));
+                    }
                     if tally.on_extents {
                         notes.push(format!(
                             "{}: the walls do not close round the building; its floor slab is their extents less {} space(s) labelled open to below.",

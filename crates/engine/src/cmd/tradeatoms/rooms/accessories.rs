@@ -19,6 +19,8 @@
 
 use super::*;
 
+pub(super) mod unitfinish;
+
 /// Most fixtures and walls looked at; most places one kind lists.
 const MAX_FIXTURES: usize = 100_000;
 const MAX_WALLS: usize = 200_000;
@@ -31,6 +33,15 @@ pub(super) struct Fixture {
     /// Its kind by the rules (`water closet`, `tub`), and its own words.
     pub kind: String,
     pub text: String,
+    /// All its words (type, schedule row, description, remarks) and its tag (`P-3`).
+    pub words: String,
+    pub mark: String,
+    pub handle: Handle,
+    /// Its body's bottom and top.
+    pub z0: f64,
+    pub z1: f64,
+    /// The walls its unit comes with (Q6850): how many, how tall (inches), and why that height.
+    pub surround: Option<(u32, f64, String)>,
     /// The room it says it stands in (its `room` property: the room's number), if one.
     pub room: String,
     pub lo: Vec2,
@@ -264,10 +275,31 @@ pub(super) fn fixtures(d: &Drawing, r: &Rules) -> Vec<Fixture> {
         let Some(k) = fk.iter().find(|k| names(&p, &k.words)) else { continue };
         let Some((lo, hi)) = super::super::super::fieldview::mesh_box(e) else { continue };
         let level = super::super::super::bspec::made_level(e).unwrap_or_default();
+        let words = ["type", "fixture", "description", "remarks", "parts", "accessories"]
+            .iter()
+            .filter_map(|k| ps.get(k).map(Prop::text))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(1_000)
+            .collect();
+        let number = |k: &str| ps.get(k).and_then(|p| p.text().trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+        let surround = match (number("surround_walls"), number("surround_height_in")) {
+            (Some(n), Some(h)) => {
+                Some((n.round().clamp(1.0, 4.0) as u32, h, ps.get("surround_height_in").and_then(|p| p.note.clone()).unwrap_or_default()))
+            }
+            _ => None,
+        };
         out.push(Fixture {
             level,
             kind: k.kind.clone(),
             accessible: names(&p, &acc),
+            words,
+            mark: ps.get("type_mark").map(Prop::text).unwrap_or_default().trim().to_string(),
+            handle: e.handle,
+            z0: lo[2],
+            z1: hi[2],
+            surround,
             text: text.chars().take(80).collect(),
             room: ps.get("room").map(Prop::text).unwrap_or_default().trim().to_string(),
             lo: Vec2::new(lo[0], lo[1]),
@@ -616,7 +648,7 @@ impl<'a> Among<'a> {
     }
 
     /// The wall faces by a room (its box and 2 ft round it).
-    fn room_walls(&self, rm: &RoomEl, k: f64) -> Vec<Wall> {
+    pub(super) fn room_walls(&self, rm: &RoomEl, k: f64) -> Vec<Wall> {
         let (lo, hi) = rm.outline.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |a, p| {
             (Vec2::new(a.0.x.min(p.x), a.0.y.min(p.y)), Vec2::new(a.1.x.max(p.x), a.1.y.max(p.y)))
         });

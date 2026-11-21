@@ -1,0 +1,41 @@
+{
+  "_what": "Finish and accessory codes a typical unit's plans and elevations tag (Q6850): a short code (`X-001`, `WP-001`) printed in a typical room's plan or interior elevation is an item of every room the typical applies to. What it is comes from the set first: the words on its legend row (a finish legend's `WP - 001 BACKSPLASH @ GUESTROOM KITCHENETTES`), else a note on its sheet naming the item (`PROVIDE QUARTZ COUNTERTOP AT KITCHENETTE, WINDOW SILL, AND BATH VANITY`) where the code stands where that item goes (at a window). Each kind is built where the trade installs it, its size from the documents (the elevation's dimensioned band, the window's opening, the wall's thickness) and else trade practice, said so.",
+  "code": {
+    "max_letters": 3,
+    "min_digits": 2,
+    "max_digits": 4,
+    "max_suffix_letters": 1
+  },
+  "code_source": "trade practice: an interior finish or FF&E code is one to three letters, a dash and two to four digits, with at most one letter after them (`X-700H`); a plain tag of a device or fixture (`P-3`, `TA601`) is not one",
+  "legend_reach_h": 80.0,
+  "legend_reach_source": "a legend row's words stand level with its code, to its right, within this many of the code's letter heights",
+  "note_lines_above": 2,
+  "kinds": [
+    {
+      "kind": "window_sill",
+      "at": "window",
+      "words": ["WINDOW SILL", "WINDOW STOOL", "SILL"],
+      "note_words": ["WINDOW SILL", "WINDOW SILLS", "WINDOW STOOL", "WINDOW STOOLS"],
+      "material_words": ["QUARTZ", "SOLID SURFACE", "CULTURED MARBLE", "MARBLE", "GRANITE", "STONE", "WOOD", "MDF", "PLASTIC LAMINATE"],
+      "reach_in": 30.0,
+      "overhang_in": 1.0,
+      "thick_in": 0.75,
+      "min_depth_in": 3.0,
+      "item": "window sill",
+      "basis": "trade practice: an interior window sill (stool) runs the window's opening, its top at the window's sill, its back on the window frame and its front past the wall's room face by its overhang (1 in), 3/4 in stone or solid surface"
+    },
+    {
+      "kind": "backsplash",
+      "at": "counter",
+      "words": ["BACKSPLASH", "BACK SPLASH", "SPLASH"],
+      "note_words": ["BACKSPLASH", "BACK SPLASH"],
+      "material_words": [],
+      "counter_kinds": ["countertop", "counter", "base_cabinet", "sink_base"],
+      "band_in": [36.0, 54.0],
+      "run_in": 72.0,
+      "thick_in": 0.125,
+      "item": "backsplash wall panel",
+      "basis": "trade practice: a backsplash covers the wall behind the counter run from the countertop up to the wall cabinets' bottom (about 36 to 54 in over the floor where no elevation dimensions it); a kitchenette's run about 6 ft where no casework is built"
+    }
+  ]
+}

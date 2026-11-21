@@ -2164,7 +2164,8 @@ fn panels(
         let mut x = lo.x;
         while x < hi.x - 1e-6 && n < MAX_PER_ELEMENT * 4 {
             let (a, b) = (Vec2::new(x, y), Vec2::new((x + pl).min(hi.x), (y + pw).min(hi.y)));
-            let land: f64 = polys.iter().map(|p| cadaddy_geom::shoelace(&clip_box(p, a, b)).abs()).sum();
+            let cut: Vec<Vec<Vec2>> = polys.iter().map(|p| clip_box(p, a, b)).filter(|c| c.len() >= 3).collect();
+            let land: f64 = cut.iter().map(|c| cadaddy_geom::shoelace(c).abs()).sum();
             if land > 0.01 * upf * upf {
                 let mut p = Piece::new(trade, kind, format!("{item}, {}x{}", num_text(pw / upf), num_text(pl / upf)), level, r.source(thick_path));
                 p.host = Some(host);
@@ -2178,6 +2179,11 @@ fn panels(
                 let cy = (a.y + b.y) / 2.0;
                 let (z0, z1) = z(a, b);
                 p.blocks.push(Block::new(Vec2::new(a.x, cy), Vec2::new(b.x, cy), b.y - a.y, z0, z1));
+                // A panel the outline cuts is the part of the sheet inside it, never the whole
+                // sheet past the floor's or roof's edge (Q6845).
+                if land < pw * pl * 0.999 {
+                    p.custom = Some(prism(&cut, z0, z1));
+                }
                 batch.push(p);
             }
             x += pl;

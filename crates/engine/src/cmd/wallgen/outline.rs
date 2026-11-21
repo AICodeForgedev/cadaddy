@@ -16,6 +16,14 @@ const MAX_CELLS: f64 = 4_000_000.0;
 /// Gaps in the walls closed, feet (each closes a gap twice as wide); the smallest that encloses
 /// the building is used, so a notch wider than its gap stays out.
 const CLOSE_FT: [f64; 4] = [1.5, 3.0, 6.0, 10.0];
+/// Wider gaps closed when [`CLOSE_FT`]'s do not enclose the building (Q6845: an entry or a
+/// storefront the plan draws no wall across): its plate is still traced round its walls, never
+/// their extents; the smallest that encloses it is used, as above.
+const WIDE_CLOSE_FT: [f64; 3] = [20.0, 30.0, 40.0];
+/// A plate traced across [`WIDE_CLOSE_FT`]'s gaps is the building's only when at most this share
+/// of its boundary runs with no wall along it (an entry in a face; two walls with their ends
+/// open, or a plan with a side missing, are no building).
+const MAX_BRIDGED_SHARE: f64 = 0.15;
 /// Most cells looked at drawing the walls into the grid.
 const MAX_TESTS: usize = 200_000_000;
 /// Most rectangles an outline is made of.
@@ -63,6 +71,9 @@ pub(super) struct OpenTally {
     pub missed: usize,
     /// The walls do not close round the building: the plate is their extents less the spaces.
     pub on_extents: bool,
+    /// The walls close round the building only across a gap wider than [`CLOSE_FT`]'s
+    /// ([`WIDE_CLOSE_FT`]): the plate is traced across it.
+    pub bridged: bool,
 }
 
 /// [`building`] less the spaces labelled open to the storey under them (`OPEN TO BELOW` at each
@@ -268,16 +279,29 @@ fn loop_groups(walls: &[(Vec2, Vec2, f64)], group: &[usize], sizes: &[usize], g:
 
 fn building_with(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64, whole: bool, open: &OpenBelow) -> (Option<Outline>, OpenTally) {
     let mut tally = OpenTally::default();
-    let o = plate_with(walls, lo, hi, upf, whole, open, &mut tally);
+    let o = plate_with(walls, lo, hi, upf, whole, false, open, &mut tally);
     (o, tally)
 }
 
-fn plate_with(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64, whole: bool, open: &OpenBelow, tally: &mut OpenTally) -> Option<Outline> {
+/// The plate inside the walls with gaps up to [`CLOSE_FT`]'s closed, else (`wide`, not `whole`)
+/// up to [`WIDE_CLOSE_FT`]'s.
+#[allow(clippy::too_many_arguments)]
+fn plate_with(
+    walls: &[(Vec2, Vec2, f64)],
+    lo: Vec2,
+    hi: Vec2,
+    upf: f64,
+    whole: bool,
+    wide: bool,
+    open: &OpenBelow,
+    tally: &mut OpenTally,
+) -> Option<Outline> {
     let (w, h) = (hi.x - lo.x, hi.y - lo.y);
     if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() && upf.is_finite() && upf > 0.0) {
         return None;
     }
-    let max_close = CLOSE_FT.last().copied().unwrap_or(0.0) * upf;
+    let closes: &[f64] = if wide { &WIDE_CLOSE_FT } else { &CLOSE_FT };
+    let max_close = closes.last().copied().unwrap_or(0.0) * upf;
     let cell = (CELL_FT * upf).max(((w + 2.0 * max_close) * (h + 2.0 * max_close) / MAX_CELLS).sqrt());
     let margin = (max_close / cell).ceil() as usize + 2;
     let nx = (w / cell).ceil() as usize + 2 * margin;
@@ -288,7 +312,7 @@ fn plate_with(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64, whole: 
     let origin = Vec2::new(lo.x - margin as f64 * cell, lo.y - margin as f64 * cell);
     let wall = raster(walls, origin, cell, nx, ny)?;
     let total = |g: &[bool]| g.iter().filter(|v| **v).count();
-    let fills: Vec<Vec<bool>> = CLOSE_FT.iter().map(|r| enclosed(&wall, nx, ny, (r * upf / cell).ceil() as usize)).collect();
+    let fills: Vec<Vec<bool>> = closes.iter().map(|r| enclosed(&wall, nx, ny, (r * upf / cell).ceil() as usize)).collect();
     let widest = fills.last().map_or(0, |g| total(g));
     // Nothing enclosed even with the widest gaps closed (walls that stand alone, a plan that is
     // all gap): no outline.
@@ -307,32 +331,57 @@ fn plate_with(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64, whole: 
     };
     let less;
     if widest == 0 || (widest as f64) < 0.25 * (w * h) / (cell * cell) || widest <= walls_only + walls_only / 2 {
-        // The walls do not close round the building: with a space labelled open to below, its
-        // plate is their extents less the space (a mezzanine whose open side has no wall).
-        if whole || open.at.is_empty() {
+        if whole || wide {
             return None;
         }
-        let extents: Vec<bool> = (0..nx * ny)
-            .map(|k| {
-                let p = Vec2::new(origin.x + ((k % nx) as f64 + 0.5) * cell, origin.y + ((k / nx) as f64 + 0.5) * cell);
-                p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y
-            })
-            .collect();
-        less = carve(&extents, tally);
-        if tally.carved == 0 {
-            return None;
+        // The walls do not close round the building: with a space labelled open to below, its
+        // plate is their extents less the space (a mezzanine whose open side has no wall).
+        let mut on_extents = None;
+        if !open.at.is_empty() {
+            let extents: Vec<bool> = (0..nx * ny)
+                .map(|k| {
+                    let p = Vec2::new(origin.x + ((k % nx) as f64 + 0.5) * cell, origin.y + ((k / nx) as f64 + 0.5) * cell);
+                    p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y
+                })
+                .collect();
+            let carved = carve(&extents, tally);
+            if tally.carved > 0 {
+                on_extents = Some(carved);
+            }
+        }
+        match on_extents {
+            Some(carved) => less = carved,
+            None => {
+                // Else closed only across a wider gap (an entry the plan draws no wall across):
+                // the plate round the walls across it, not their extents (Q6845).
+                let mut t = OpenTally::default();
+                let o = plate_with(walls, lo, hi, upf, false, true, open, &mut t);
+                if o.is_some() {
+                    *tally = OpenTally { bridged: true, ..t };
+                }
+                return o;
+            }
         }
         tally.on_extents = true;
     } else {
         let pick = if whole { fills.len().checked_sub(1)? } else { fills.iter().position(|g| total(g) as f64 >= 0.8 * widest as f64)? };
         let fill = fills.into_iter().nth(pick)?;
+        if wide && bridged_share(&fill, &wall, nx, ny) > MAX_BRIDGED_SHARE {
+            return None;
+        }
         less = if open.at.is_empty() { fill } else { carve(&fill, tally) };
     }
     let fill = &less;
-    let x_at = |i: usize| (origin.x + i as f64 * cell).clamp(lo.x, hi.x);
-    let y_at = |j: usize| (origin.y + j as f64 * cell).clamp(lo.y, hi.y);
+    // The grid's lines on the walls' faces within a cell of them (Q6845): the plate ends at a
+    // face, not a cell past it where a wall's end reaches into the next cell.
+    let (vertical, horizontal) = faces_of(walls);
+    let xs = snapped(&vertical, origin.x, cell, nx, lo.x, hi.x);
+    let ys = snapped(&horizontal, origin.y, cell, ny, lo.y, hi.y);
+    let x_at = |i: usize| xs.get(i).copied().unwrap_or(hi.x);
+    let y_at = |j: usize| ys.get(j).copied().unwrap_or(hi.y);
     let at = |i: usize, j: usize| i < nx && j < ny && fill.get(j * nx + i).copied().unwrap_or(false);
     let mut out = Outline { rects: rects_of(fill, nx, ny, x_at, y_at)?, edges: Vec::new() };
+    out.rects.retain(|[a, b]| b.x > a.x && b.y > a.y);
     // Edges: a cell side with no plate across it, joined along its row or column.
     for j in 0..=ny {
         // Below the cells of row j (plate above, none below): runs west to east.
@@ -1289,6 +1338,76 @@ fn enclosed(wall: &[bool], nx: usize, ny: usize, r: usize) -> Vec<bool> {
     grow(&outside, nx, ny, r).into_iter().map(|o| !o).collect()
 }
 
+/// Walls this close to square with the axes (sine of the angle) have their faces snapped to.
+const FACE_AXIS_SIN: f64 = 0.01;
+/// Most faces snapped to.
+const MAX_FACES: usize = 200_000;
+
+/// The walls' faces square with the axes: the x of each north–south wall's two faces and the y
+/// of each east–west wall's, sorted.
+fn faces_of(walls: &[(Vec2, Vec2, f64)]) -> (Vec<f64>, Vec<f64>) {
+    let (mut xs, mut ys) = (Vec::new(), Vec::new());
+    for &(a, b, t) in walls.iter().take(MAX_FACES / 2) {
+        let len = a.dist(b);
+        if !(len > 1e-9 && t.is_finite() && t > 0.0) {
+            continue;
+        }
+        let u = (b - a) * (1.0 / len);
+        if u.x.abs() <= FACE_AXIS_SIN {
+            let x = (a.x + b.x) / 2.0;
+            xs.extend([x - t / 2.0, x + t / 2.0]);
+        } else if u.y.abs() <= FACE_AXIS_SIN {
+            let y = (a.y + b.y) / 2.0;
+            ys.extend([y - t / 2.0, y + t / 2.0]);
+        }
+    }
+    for v in [&mut xs, &mut ys] {
+        v.retain(|f| f.is_finite());
+        v.sort_by(f64::total_cmp);
+    }
+    (xs, ys)
+}
+
+/// Each of a grid's `n + 1` lines (from `o`, `cell` apart) on the nearest of `faces` within a
+/// cell of it, else where it is; inside `lo`–`hi`, and never before the line before it.
+fn snapped(faces: &[f64], o: f64, cell: f64, n: usize, lo: f64, hi: f64) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let g = o + i as f64 * cell;
+        let k = faces.partition_point(|f| *f < g);
+        let near = [k.checked_sub(1).and_then(|k| faces.get(k)), faces.get(k)]
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|f| (f - g).abs() <= cell + 1e-9)
+            .min_by(|a, b| (a - g).abs().total_cmp(&(b - g).abs()));
+        let v = near.unwrap_or(g).clamp(lo, hi);
+        out.push(out.last().map_or(v, |p| v.max(*p)));
+    }
+    out
+}
+
+/// The share of the plate's boundary (cell sides with no plate across them) with no wall cell
+/// beside it: what a trace bridged.
+fn bridged_share(fill: &[bool], wall: &[bool], nx: usize, ny: usize) -> f64 {
+    let near = grow(wall, nx, ny, 1);
+    let on = |i: usize, j: usize| i < nx && j < ny && fill.get(j * nx + i).copied().unwrap_or(false);
+    let (mut sides, mut open) = (0usize, 0usize);
+    for j in 0..ny {
+        for i in 0..nx {
+            if !on(i, j) {
+                continue;
+            }
+            let out = [i == 0 || !on(i - 1, j), !on(i + 1, j), j == 0 || !on(i, j - 1), !on(i, j + 1)].iter().filter(|o| **o).count();
+            sides += out;
+            if !near.get(j * nx + i).copied().unwrap_or(false) {
+                open += out;
+            }
+        }
+    }
+    if sides == 0 { 1.0 } else { open as f64 / sides as f64 }
+}
+
 /// `g` grown by `r` cells in every direction (a square), by a summed-area table.
 fn grow(g: &[bool], nx: usize, ny: usize, r: usize) -> Vec<bool> {
     let w = nx + 1;
@@ -1345,6 +1464,64 @@ mod tests {
         // The boundary runs round the L: its length is the L's perimeter.
         let perim: f64 = o.edges.iter().map(|(a, b)| a.dist(*b)).sum::<f64>() / 12.0;
         assert!((perim - 400.0).abs() < 4.0, "{perim}");
+    }
+
+    #[test]
+    fn the_plate_ends_at_the_walls_faces_not_a_cell_past_them() {
+        // The L above, each wall run past its corners by half its thickness (to the outside
+        // corner, as a plan's face pairs build it): the plate ends at the outside faces, to the
+        // inch, not the cell its walls' ends reach into.
+        let ext = |(a, b, t): (Vec2, Vec2, f64)| {
+            let u = (b - a) * (1.0 / a.dist(b));
+            (a - u * (t / 2.0), b + u * (t / 2.0), t)
+        };
+        let walls: Vec<(Vec2, Vec2, f64)> =
+            ring(&[(0.25, 0.25), (99.75, 0.25), (99.75, 39.75), (39.75, 39.75), (39.75, 99.75), (0.25, 99.75)]).into_iter().map(ext).collect();
+        let (lo, hi) = faces(&walls);
+        let o = building(&walls, lo, hi, 12.0).unwrap();
+        let k = 1e-6;
+        for [a, b] in &o.rects {
+            let inside = a.x >= -k && a.y >= -k && ((b.x <= 1200.0 + k && b.y <= 480.0 + k) || (b.x <= 480.0 + k && b.y <= 1200.0 + k));
+            assert!(inside, "{a:?}–{b:?} past the L's faces");
+        }
+        let want = 100.0 * 40.0 + 40.0 * 60.0;
+        assert!((sf(&o) - want).abs() < 0.002 * want, "{} sf, want {want}", sf(&o));
+        // The grid's lines: on a face within a cell, never out of order.
+        let xs = snapped(&[10.1, 10.2, 30.0], 0.0, 1.0, 40, 0.0, 40.0);
+        assert!(xs.windows(2).all(|w| w[0] <= w[1]), "{xs:?}");
+        assert_eq!((xs[10], xs[11], xs[29], xs[31], xs[20]), (10.1, 10.2, 30.0, 30.0, 20.0));
+        assert_eq!(snapped(&[f64::NAN], 0.0, 1.0, 2, 0.0, 2.0).len(), 3);
+    }
+
+    #[test]
+    fn an_entry_with_no_wall_across_it_is_bridged_not_the_extents() {
+        // A 100' × 40' body with a 30' × 4' entry projection off its south side (x 35–65'), its
+        // storefront drawn with no wall across it: gaps up to a door's don't close round the
+        // building; the plate is still the body and the projection, never their extents (the
+        // strips beside the projection, 2 × 35' × 4', stay out).
+        let mut walls = vec![
+            wall((0.25, 4.25), (35.0, 4.25)),
+            wall((65.0, 4.25), (99.75, 4.25)),
+            wall((35.0, 4.25), (35.0, 0.25)),
+            wall((65.0, 4.25), (65.0, 0.25)),
+        ];
+        walls.extend([wall((99.75, 4.25), (99.75, 44.0)), wall((99.75, 44.0), (0.25, 44.0)), wall((0.25, 44.0), (0.25, 4.25))]);
+        let (lo, hi) = faces(&walls);
+        let (o, tally) = building_open(&walls, lo, hi, 12.0, &OpenBelow::default());
+        let o = o.expect("traced across the entry");
+        assert!(tally.bridged && !tally.on_extents, "{tally:?}");
+        let want = 100.0 * 40.0 + 30.0 * 4.0;
+        assert!((sf(&o) - want).abs() < 0.02 * want, "{} sf, want {want} (extents {})", sf(&o), 100.0 * 44.0);
+        // Nothing of the plate in the strips beside the projection.
+        let beside = |x: f64, y: f64| y < 3.5 * 12.0 && !(34.5 * 12.0..=65.5 * 12.0).contains(&x);
+        assert!(o.rects.iter().all(|[a, b]| !beside((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)), "{:?}", o.rects);
+        // A plan whose walls close with a door's gap closed is traced as before, not bridged.
+        walls.push(wall((35.0, 0.25), (48.0, 0.25)));
+        walls.push(wall((51.0, 0.25), (65.0, 0.25)));
+        let (o, tally) = building_open(&walls, lo, hi, 12.0, &OpenBelow::default());
+        assert!(o.is_some() && !tally.bridged, "{tally:?}");
+        // Walls that close round nothing even across the widest bridged gap: none.
+        assert!(building(&[wall((0.0, 0.0), (50.0, 0.0))], Vec2::new(0.0, -3.0), Vec2::new(600.0, 3.0), 12.0).is_none());
     }
 
     #[test]
@@ -1477,7 +1654,7 @@ mod tests {
         let label = [Vec2::new(20.0 * 12.0, 20.0 * 12.0)];
         let (plate, tally) = building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &label, edges: &[] });
         let plate = plate.unwrap();
-        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: false });
+        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: false, bridged: false });
         assert!((sf(&whole) - 2400.0).abs() < 30.0, "{} sf", sf(&whole));
         // The mezzanine's floor: its 20' (and the guardrail's and outer wall's width), no more.
         assert!(sf(&plate) > 19.0 * 40.0 && sf(&plate) < 21.0 * 40.0, "{} sf", sf(&plate));
@@ -1489,7 +1666,7 @@ mod tests {
         // space's, and no label leaves nothing out.
         let open_ring = ring(&[(0.25, 0.25), (59.75, 0.25), (59.75, 39.75), (0.25, 39.75)]);
         let (p, t) = building_open(&open_ring, lo, hi, 12.0, &OpenBelow { at: &label, edges: &[] });
-        assert_eq!(t, OpenTally { carved: 0, missed: 1, on_extents: false });
+        assert_eq!(t, OpenTally { carved: 0, missed: 1, on_extents: false, bridged: false });
         assert!((sf(&p.unwrap()) - 2400.0).abs() < 30.0);
         let (p, t) = building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &[Vec2::new(-500.0, 240.0)], edges: &[] });
         assert_eq!(t, OpenTally::default());
@@ -1513,7 +1690,7 @@ mod tests {
         let label = [Vec2::new(20.0 * 12.0, 20.0 * 12.0)];
         let (plate, tally) = building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &label, edges: &edges });
         let plate = plate.unwrap();
-        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: false });
+        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: false, bridged: false });
         assert!(sf(&plate) > 19.0 * 40.0 && sf(&plate) < 21.0 * 40.0, "{} sf", sf(&plate));
         assert!(plate.rects.iter().all(|[a, _]| a.x >= 38.0 * 12.0), "no strip of slab along the stray line: {:?}", plate.rects);
         // A second label in the same space is that space's.
@@ -1524,7 +1701,7 @@ mod tests {
         // trace: here it gets out to the whole plate, so the label is untraced.
         let hatch: Vec<(Vec2, Vec2)> = (1..20).map(|k| edge((2.0 * k as f64, 0.5), (2.0 * k as f64, 39.5))).collect();
         let (_, t) = building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &label, edges: &hatch });
-        assert_eq!(t, OpenTally { carved: 0, missed: 1, on_extents: false });
+        assert_eq!(t, OpenTally { carved: 0, missed: 1, on_extents: false, bridged: false });
     }
 
     #[test]
@@ -1537,10 +1714,11 @@ mod tests {
         let edges = [edge((40.0, 0.5), (40.0, 39.5))];
         let label = [Vec2::new(20.0 * 12.0, 20.0 * 12.0)];
         let (plate, tally) = building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &label, edges: &edges });
-        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: true });
+        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: true, bridged: false });
         let plate = plate.unwrap();
         assert!(sf(&plate) > 19.0 * 40.0 && sf(&plate) < 21.0 * 40.0, "{} sf", sf(&plate));
-        // No space left out (no edge drawn): no plate, the build's extents as before.
+        // No space left out (no edge drawn): no plate, the build's extents as before (a side of
+        // the plan missing is no entry to bridge, Q6845).
         assert!(building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &label, edges: &[] }).0.is_none());
         // Nor without a label.
         assert!(building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &[], edges: &edges }).0.is_none());
