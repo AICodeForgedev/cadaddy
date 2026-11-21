@@ -17,6 +17,7 @@ mod bimweights;
 mod clash_rerun;
 mod compare_export;
 mod covercheck;
+mod eyeperspective;
 mod fidelity;
 mod gatewallpens;
 mod governing;
