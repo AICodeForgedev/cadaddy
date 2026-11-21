@@ -814,8 +814,13 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         let ok = d
             .modify_entity(*h, |e| {
                 let mut store: Props = props::read(&e.common.xdata);
+                let old_ty = store.get("type").map(Prop::text).unwrap_or_default();
                 for en in &entries {
                     store.set(&en.key, en.prop.clone());
+                }
+                // A piece of a run re-typed takes its new type's item (Q6848).
+                if entries.iter().any(|en| en.key.eq_ignore_ascii_case("type")) {
+                    super::mepatoms::retype::follow_type(&mut store, &old_ty, super::mepatoms::rules());
                 }
                 e.common.xdata = props::write(&e.common.xdata, &store).into();
             })
