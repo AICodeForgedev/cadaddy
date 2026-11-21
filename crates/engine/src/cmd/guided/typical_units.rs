@@ -2222,9 +2222,17 @@ pub(super) fn gang_marks(text: &str) -> Option<(usize, &'static str)> {
         return None;
     }
     GANG_MARK_FAMILIES.iter().find_map(|fam| {
-        let list = cadaddy_mepfix::wordrules::words(&format!("notes.gang_marks.{fam}"));
+        let list = gang_mark_words(fam);
         marks.chars().all(|c| list.iter().any(|w| w.chars().eq(std::iter::once(c)))).then(|| (marks.chars().count(), *fam))
     })
+}
+
+/// A gang family's marks (rules data `notes.gang_marks.<family>`; a family with no list: none).
+fn gang_mark_words(fam: &str) -> &'static [&'static str] {
+    match fam {
+        "switch" => cadaddy_mepfix::wordrules::words("notes.gang_marks.switch"),
+        _ => &[],
+    }
 }
 
 /// The middle of a piece of lettering (its line of capitals, half a text height up).
