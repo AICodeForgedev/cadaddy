@@ -67,15 +67,29 @@ fn is_wire(e: &Entity) -> bool {
     part(e) == Some("atom:wire")
 }
 
-/// The run a stick or a wire belongs to (its `run` property); none for a pigtail (it stays in
-/// its box) or a piece of no run.
+/// The run a piece was cut with, read cheaply: its build id (`<run>/<kind><n>`) before the last
+/// `/`; a piece with no build id, its `run` property.
+fn run_key(e: &Entity) -> Option<String> {
+    if let Some((r, _)) = super::super::bimlook::made_tag(e, "mepid").and_then(|id| id.rsplit_once('/'))
+        && !r.trim().is_empty()
+    {
+        return Some(r.to_string());
+    }
+    let r = text(&props::read(&e.common.xdata), "run");
+    (!r.trim().is_empty()).then_some(r)
+}
+
+/// Whether a wire is a pigtail (it stays in its box: no run's conductor).
+fn is_pigtail(e: &Entity) -> bool {
+    props::read(&e.common.xdata).get("pigtail_of").is_some()
+}
+
+/// The run a stick or a wire belongs to; none for a pigtail or a piece of no run.
 fn run_of(e: &Entity) -> Option<String> {
-    let ps = props::read(&e.common.xdata);
-    if ps.get("pigtail_of").is_some() {
+    if is_wire(e) && is_pigtail(e) {
         return None;
     }
-    let r = text(&ps, "run");
-    (!r.trim().is_empty()).then_some(r)
+    run_key(e)
 }
 
 /// A body of tubes as its centreline (each tube's ring centres, a corner two tubes share once),
@@ -261,8 +275,8 @@ fn runs_of(d: &Drawing, want: Option<&BTreeSet<String>>) -> Runs {
         if !(stick || wire) {
             continue;
         }
-        let Some(r) = run_of(e) else { continue };
-        if want.is_some_and(|w| !w.contains(&r)) {
+        let Some(r) = run_key(e) else { continue };
+        if want.is_some_and(|w| !w.contains(&r)) || (wire && is_pigtail(e)) {
             continue;
         }
         let list = if stick { out.sticks.entry(r).or_default() } else { out.wires.entry(r).or_default() };
