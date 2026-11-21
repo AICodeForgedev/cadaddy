@@ -412,6 +412,25 @@ fn set_tag(x: &mut Vec<cadaddy_doc::RawTag>, key: &str, value: Option<String>) {
     }
 }
 
+/// The edits a build record is re-typed by once a re-type has followed onto the element's own
+/// properties ([`super::mepatoms::retype::follow_type`], Q6848, `followed` the keys it changed):
+/// a piece of a run its new type gave a new item is reported by that item, as a build writes a
+/// piece's `type:` tag. Otherwise `edits` as given.
+pub(crate) fn followed_edits(
+    edits: &[cadaddy_doc::props::Entry],
+    store: &cadaddy_doc::props::Props,
+    followed: &[(&str, Option<cadaddy_doc::props::Prop>)],
+) -> Vec<cadaddy_doc::props::Entry> {
+    let mut out = edits.to_vec();
+    if followed.iter().any(|(k, _)| k.eq_ignore_ascii_case("item"))
+        && let Some(item) = store.get("item").filter(|p| p.has_value() && !p.text().trim().is_empty())
+    {
+        out.retain(|en| !en.key.trim().eq_ignore_ascii_case("type"));
+        out.push(cadaddy_doc::props::Entry { key: "type".to_string(), prop: item.clone() });
+    }
+    out
+}
+
 /// `x` with its build record re-typed by property edits ([`record_edits`]).
 pub(crate) fn retype_record(x: &[cadaddy_doc::RawTag], edits: &[cadaddy_doc::props::Entry]) -> Vec<cadaddy_doc::RawTag> {
     let set: Vec<(&str, Option<String>)> = record_edits(x, edits).into_iter().map(|(k, v)| (k, Some(v))).collect();

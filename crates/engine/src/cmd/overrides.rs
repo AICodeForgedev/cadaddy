@@ -406,15 +406,29 @@ fn apply(d: &mut Drawing, o: &mut Override, h: Option<Handle>, touched: &mut Vec
             if !overrides::applied_ids(&e.common.xdata).contains(&id) {
                 before.clear();
             }
+            let old_ty = store.get("type").map(cadaddy_doc::props::Prop::text).unwrap_or_default();
             for en in props.iter() {
                 if !before.iter().any(|(k, _)| k.eq_ignore_ascii_case(&en.key)) {
                     before.push((en.key.clone(), store.get(&en.key).cloned()));
                 }
                 store.set(&en.key, en.prop.clone());
             }
+            // A piece of a run re-typed takes its new type's item (Q6848); taking the override
+            // off puts the old item back.
+            let followed = if props.iter().any(|en| en.key.eq_ignore_ascii_case("type")) {
+                super::mepatoms::retype::follow_type(&mut store, &old_ty, super::mepatoms::rules())
+            } else {
+                Vec::new()
+            };
+            for (k, was) in &followed {
+                if !before.iter().any(|(b, _)| b.eq_ignore_ascii_case(k)) {
+                    before.push((k.to_string(), was.clone()));
+                }
+            }
             // A type or size set re-types its build record (Q6842); what the record said is kept
             // with the rest of `before`, so taking the override back puts it back.
-            let rec = super::bimlook::record_edits(&e.common.xdata, props);
+            let rec_edits = super::bimlook::followed_edits(props, &store, &followed);
+            let rec = super::bimlook::record_edits(&e.common.xdata, &rec_edits);
             for (k, _) in &rec {
                 let key = format!("{}{k}", super::bimlook::RECORD_BEFORE);
                 if !before.iter().any(|(b, _)| b.eq_ignore_ascii_case(&key)) {

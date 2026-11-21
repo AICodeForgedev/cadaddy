@@ -814,12 +814,20 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         let ok = d
             .modify_entity(*h, |e| {
                 let mut store: Props = props::read(&e.common.xdata);
+                let old_ty = store.get("type").map(Prop::text).unwrap_or_default();
                 for en in &entries {
                     store.set(&en.key, en.prop.clone());
                 }
+                // A piece of a run re-typed takes its new type's item (Q6848).
+                let followed = if entries.iter().any(|en| en.key.eq_ignore_ascii_case("type")) {
+                    super::mepatoms::retype::follow_type(&mut store, &old_ty, super::mepatoms::rules())
+                } else {
+                    Vec::new()
+                };
                 // A type or size set re-types its build record: what it is reported as (Q6842).
                 let x = props::write(&e.common.xdata, &store);
-                e.common.xdata = super::bimlook::retype_record(&x, &entries).into();
+                let rec = super::bimlook::followed_edits(&entries, &store, &followed);
+                e.common.xdata = super::bimlook::retype_record(&x, &rec).into();
             })
             .is_ok();
         if ok {
