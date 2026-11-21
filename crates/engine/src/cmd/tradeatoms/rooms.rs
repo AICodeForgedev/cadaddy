@@ -156,7 +156,23 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     }
     if want("specialties") {
         accessories(d, sp, r, ctx, batch, k);
+        fixture_parts(d, sp, r, ctx, batch, k);
     }
+}
+
+/// What comes with the rooms' tubs and showers (Q6850): a unit's own walls, a curtain set
+/// ([`accessories::unitfinish::fixture_parts`]).
+fn fixture_parts(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Batch, k: f64) {
+    let fixtures = accessories::fixtures(d, r);
+    if fixtures.is_empty() && sp.trades.get("unit_codes").is_none() {
+        return;
+    }
+    let walls = accessories::walls(d);
+    let among = accessories::Among::new(r, &fixtures, &walls, &sp.mount_notes);
+    let v = accessories::unitfinish::fixture_parts(r, ctx, &among, batch, k);
+    batch.checks.insert("fixture_parts".into(), v);
+    let v = accessories::unitfinish::unit_codes(d, sp, ctx, &among, batch, k);
+    batch.checks.insert("unit_codes".into(), v);
 }
 
 /// How far past its wall's half thickness a room's outline may lie in a door's opening and still
