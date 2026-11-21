@@ -411,7 +411,23 @@ fn apply(d: &mut Drawing, o: &mut Override, h: Option<Handle>, touched: &mut Vec
                 }
                 store.set(&en.key, en.prop.clone());
             }
-            d.modify_entity(h, |e| e.common.xdata = overrides::mark(&cadaddy_doc::props::write(&e.common.xdata, &store), id).into()).ok()?;
+            // A type or size set re-types its build record (Q6842); what the record said is kept
+            // with the rest of `before`, so taking the override back puts it back.
+            let rec = super::bimlook::record_edits(&e.common.xdata, props);
+            for (k, _) in &rec {
+                let key = format!("{}{k}", super::bimlook::RECORD_BEFORE);
+                if !before.iter().any(|(b, _)| b.eq_ignore_ascii_case(&key)) {
+                    let was = super::bimlook::record_tag(&e.common.xdata, k)
+                        .map(|v| cadaddy_doc::props::Prop::new(v, cadaddy_doc::props::Source::computed()));
+                    before.push((key, was));
+                }
+            }
+            let set: Vec<(&str, Option<String>)> = rec.into_iter().map(|(k, v)| (k, Some(v))).collect();
+            d.modify_entity(h, |e| {
+                let x = super::bimlook::set_record(&cadaddy_doc::props::write(&e.common.xdata, &store), &set);
+                e.common.xdata = overrides::mark(&x, id).into();
+            })
+            .ok()?;
             touched.push(h);
             Some(h)
         }
@@ -488,7 +504,16 @@ fn unapply(d: &mut Drawing, o: &Override, touched: &mut Vec<Handle>) -> Option<H
         Change::Props { before, .. } => {
             let h = marked(d, o)?;
             let mut store = d.entity(h).map(|e| cadaddy_doc::props::read(&e.common.xdata)).unwrap_or_default();
-            for (k, was) in before {
+            // The build record's tags as they were before the re-type (Q6842).
+            let mut record: Vec<(&str, Option<String>)> = Vec::new();
+            for (k, was) in before.iter() {
+                if let Some(tag) = k.strip_prefix(super::bimlook::RECORD_BEFORE)
+                    && let Some(key) = super::bimlook::RECORD_KEYS.iter().find(|r| r.eq_ignore_ascii_case(tag))
+                {
+                    record.push((key, was.as_ref().map(cadaddy_doc::props::Prop::text)));
+                }
+            }
+            for (k, was) in before.iter().filter(|(k, _)| !k.starts_with(super::bimlook::RECORD_BEFORE)) {
                 match was {
                     Some(p) => {
                         store.set(k, p.clone());
@@ -498,7 +523,11 @@ fn unapply(d: &mut Drawing, o: &Override, touched: &mut Vec<Handle>) -> Option<H
                     }
                 }
             }
-            d.modify_entity(h, |e| e.common.xdata = overrides::unmark(&cadaddy_doc::props::write(&e.common.xdata, &store), id).into()).ok()?;
+            d.modify_entity(h, |e| {
+                let x = super::bimlook::set_record(&cadaddy_doc::props::write(&e.common.xdata, &store), &record);
+                e.common.xdata = overrides::unmark(&x, id).into();
+            })
+            .ok()?;
             touched.push(h);
             Some(h)
         }

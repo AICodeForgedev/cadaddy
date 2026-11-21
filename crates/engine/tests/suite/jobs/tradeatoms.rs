@@ -1161,16 +1161,19 @@ fn text_of(ps: &cadaddy_doc::props::Props, key: &str) -> String {
     ps.get(key).map(|p| p.text()).unwrap_or_default()
 }
 
-/// The built wall of a type tag on a level.
+/// The built wall of a type tag on a level (the type it was built as: a retype moves its
+/// `type:` tag and keeps the built one as `built_type:`, Q6842).
 fn wall_of(s: &Session, ty: &str, level: &str) -> String {
     let d = s.doc().unwrap();
-    let tag = format!("type:{ty}");
+    let built = format!("built_type:{ty}");
     d.model
         .iter()
         .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("wall"))
         .find(|e| {
             let tags: Vec<String> = e.common.xdata.iter().map(|t| t.value.to_string()).collect();
-            tags.get(2).is_some_and(|l| l == level) && tags.iter().any(|x| x == &tag)
+            let as_built = tags.iter().find(|x| x.starts_with("built_type:")).map_or(format!("type:{ty}"), |b| b.replace("built_", ""));
+            tags.get(2).is_some_and(|l| l == level)
+                && (tags.iter().any(|x| x == &built) || (as_built == format!("type:{ty}") && tags.iter().any(|x| x == &as_built)))
         })
         .map(|e| e.handle.hex())
         .unwrap_or_else(|| panic!("a {ty} wall on level {level}"))

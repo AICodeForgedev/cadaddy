@@ -49,6 +49,7 @@ mod completebuilding;
 mod concrete;
 mod conduitjob;
 mod conduitroute;
+mod copy_retype;
 mod dimreader;
 mod doccheck;
 mod door_hardware_sets;

@@ -921,7 +921,8 @@ fn stale_walls(d: &Drawing, only: Option<&BTreeSet<Handle>>) -> BTreeMap<Handle,
             continue;
         }
         let now = wall_type_of(e);
-        let retyped = !now.eq_ignore_ascii_case(super::bimlook::made_tag(e, "type").unwrap_or_default().trim());
+        // Against the type it was built as: a retype moves its record's type too (Q6842).
+        let retyped = !now.eq_ignore_ascii_case(super::bimlook::as_built_tag(e, "type").unwrap_or_default().trim());
         if only.is_some() || retyped {
             cand.insert(e.handle, (now, retyped));
         }
