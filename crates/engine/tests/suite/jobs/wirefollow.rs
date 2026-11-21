@@ -112,7 +112,7 @@ fn lay_piece(s: &mut Session, like: Handle, a: Vec3, b: Vec3) -> Handle {
     p.set("length_ft", Prop::new(format!("{}", (b - a).len() / 12.0), Source::computed()));
     let mut common = e.common.clone();
     common.xdata = props::write(&e.common.xdata, &p).into();
-    let mesh = Mesh { vertices, faces, kind: m.kind.clone() };
+    let mesh = Mesh { vertices, faces, kind: m.kind };
     d.add(&Space::Model, common, EntityKind::Mesh(mesh)).expect("add")
 }
 
