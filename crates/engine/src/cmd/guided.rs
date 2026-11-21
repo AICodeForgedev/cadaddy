@@ -32,6 +32,7 @@ mod reports;
 mod schedule_tables;
 mod sheet_index;
 mod typical_units;
+pub(crate) mod unit_codes;
 mod view_scales;
 mod walls_rooms;
 
@@ -65,6 +66,7 @@ use self::reports::*;
 pub(crate) use self::schedule_tables::*;
 pub use self::sheet_index::*;
 pub(crate) use self::typical_units::*;
+use self::unit_codes::*;
 pub use self::view_scales::*;
 pub(crate) use self::walls_rooms::*;
 

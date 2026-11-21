@@ -116,6 +116,32 @@ pub(crate) struct Rules {
     dimension_labels: Vec<String>,
     /// The words naming each side of that size.
     dimension_axes: DimensionAxes,
+    /// A bath or shower unit bought with its own walls, and its apron (Q6850).
+    unit_shell: ShellRules,
+}
+
+/// How a bath or shower unit's apron and own walls are read (Q6850).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ShellRules {
+    /// The product kinds (`shower`: a tub, a tub/shower, a shower) a shell is read for.
+    kinds: Vec<String>,
+    apron_words: Vec<String>,
+    wall_words: Vec<String>,
+    count_words: BTreeMap<String, u32>,
+    walls_default: u32,
+    wall_height_in: [f64; 2],
+    usual_wall_in: f64,
+    usual_basis: String,
+}
+
+/// What a bath or shower unit is bought as (Q6850): its apron's height, and the walls it comes
+/// with (how many, how tall: the cut sheet's, else the rules' usual height with its basis).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Shell {
+    pub apron_in: Option<f64>,
+    pub walls: u32,
+    pub wall_in: Option<f64>,
 }
 
 /// The words a cut sheet names a size's sides by (`W`, `DEPTH`, `H`).
@@ -275,6 +301,108 @@ fn cut_sheet_size(r: &Rules, text: &str) -> Option<[f64; 3]> {
         return Some([w, d, h.unwrap_or(0.0)]);
     }
     None
+}
+
+/// The lengths a text prints in inches (`74-1/4"`, `16"`, `30 in`), each with where it starts:
+/// a number with an inch mark or `in` after it (a page number or a phone number is none).
+fn inch_lengths(line: &str) -> Vec<(usize, f64)> {
+    let chars: Vec<char> = line.chars().take(4_000).collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() && out.len() < 200 {
+        let starts = chars.get(i).is_some_and(char::is_ascii_digit)
+            && i.checked_sub(1).and_then(|j| chars.get(j)).is_none_or(|p| !p.is_ascii_alphanumeric() && !matches!(p, '.' | '/' | '-'));
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let rest: String = chars.get(i..(i + 24).min(chars.len())).map(|r| r.iter().collect()).unwrap_or_default();
+        // The number's own characters, then its mark.
+        let num_end = rest
+            .char_indices()
+            .find(|(k, c)| {
+                !(c.is_ascii_digit()
+                    || matches!(c, '.' | '/')
+                    || ((*c == '-' || *c == ' ') && rest.get(k + 1..).and_then(|r| r.chars().next()).is_some_and(|n| n.is_ascii_digit())))
+            })
+            .map_or(rest.len(), |(k, _)| k);
+        let after = rest.get(num_end..).unwrap_or_default().trim_start();
+        let up = after.to_ascii_uppercase();
+        let marked = after.starts_with(['"', '\u{201d}', '\u{2033}'])
+            || after.starts_with("''")
+            || (up.starts_with("IN") && up.get(2..3).is_none_or(|c| !c.chars().all(|x| x.is_ascii_alphabetic())));
+        if marked && let Some(v) = rest.get(..num_end).and_then(|n| length_in(&format!("{n}\""))).filter(|v| v.is_finite() && *v > 0.0) {
+            out.push((i, v));
+        }
+        i += num_end.max(1);
+    }
+    out
+}
+
+/// Whether `text` (upper case) holds a phrase whole (not inside a longer word).
+fn says_phrase(text: &str, phrase: &str) -> bool {
+    let p = phrase.to_ascii_uppercase();
+    if p.is_empty() {
+        return false;
+    }
+    text.match_indices(p.as_str()).any(|(at, _)| {
+        let before = text.get(..at).and_then(|b| b.chars().last());
+        let after = text.get(at + p.len()..).and_then(|a| a.chars().next());
+        before.is_none_or(|c| !c.is_ascii_alphanumeric()) && after.is_none_or(|c| !c.is_ascii_alphanumeric())
+    })
+}
+
+/// A bath or shower unit's shell as its words say it (Q6850): the schedule's description and
+/// the approved cut sheet's text (`cut_sheet`, empty: none), the unit's longer plan side
+/// (inches, when known). Its apron is the length printed by an apron word (`16" apron`); its walls
+/// come with it where either names them (`3 WALLS`, `wall set`, `tub/shower module`), as many as a
+/// count word by `WALL` says, else the rules' default; their height is the cut sheet's tallest
+/// length in the rules' range taller than the unit's plan, else none (the rules' usual one is
+/// the builder's to take, said so).
+pub(crate) fn shell_of(r: &Rules, schedule: &str, cut_sheet: &str, plan_side_in: Option<f64>) -> Shell {
+    let sh = &r.unit_shell;
+    let mut out = Shell::default();
+    let sheet_up = cut_sheet.to_ascii_uppercase();
+    // Its apron: a length on the line naming it, the nearest to the word.
+    'lines: for line in sheet_up.lines().take(20_000) {
+        for w in &sh.apron_words {
+            let w = w.to_ascii_uppercase();
+            let Some(at) = line.find(w.as_str()).filter(|_| says_phrase(line, &w)) else { continue };
+            let near = inch_lengths(line).into_iter().filter(|(_, v)| *v >= SIDE_IN[0] && *v <= 48.0).min_by_key(|(i, _)| i.abs_diff(at));
+            if let Some((_, v)) = near {
+                out.apron_in = Some(v);
+                break 'lines;
+            }
+        }
+    }
+    let sched_up = schedule.to_ascii_uppercase();
+    let named = |t: &str| sh.wall_words.iter().any(|w| says_phrase(t, w));
+    if !(named(&sched_up) || named(&sheet_up)) {
+        return out;
+    }
+    // How many: a count word just before `WALL` (`3 WALLS`, `three-wall`), the schedule's first.
+    let count = |t: &str| {
+        let words: Vec<&str> = t.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(20_000).collect();
+        words.windows(2).find_map(|w| match w {
+            [n, wall] if wall.starts_with("WALL") && wall.len() <= 5 => sh.count_words.get(*n).copied(),
+            _ => None,
+        })
+    };
+    out.walls = count(&sched_up).or_else(|| count(&sheet_up)).unwrap_or(sh.walls_default).min(4);
+    let [lo, hi] = sh.wall_height_in;
+    let floor = plan_side_in.filter(|v| v.is_finite()).map_or(lo, |s| lo.max(s + 2.0));
+    out.wall_in = sheet_up
+        .lines()
+        .take(20_000)
+        .flat_map(|l| inch_lengths(l).into_iter().map(|(_, v)| v))
+        .filter(|v| *v >= floor && *v <= hi)
+        .max_by(f64::total_cmp);
+    out
+}
+
+/// The usual height of a unit's own walls when its cut sheet prints none, and why (rules data).
+pub(crate) fn usual_wall(r: &Rules) -> (f64, String) {
+    (r.unit_shell.usual_wall_in, r.unit_shell.usual_basis.clone())
 }
 
 /// The rules data (empty lists when it can't be read: nothing classified, nothing powered).
@@ -1005,6 +1133,10 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
     let mut powered: Vec<(Handle, String, String, [f64; 2], String, Option<(String, String)>, &'static str)> = Vec::new();
     // The fixtures the approved product's cut sheet sizes (Q6808): element, tag, size, document.
     let mut sized: Vec<(Handle, String, [f64; 3], String)> = Vec::new();
+    // The bath and shower units whose cut sheet prints their apron (Q6850): element, tag, height, document.
+    let mut shells: Vec<(Handle, String, f64, String)> = Vec::new();
+    // And the walls each tag's unit comes with: tag, how many, how tall, why that height.
+    let mut surrounds: Vec<(String, u32, f64, String)> = Vec::new();
     for f in &found {
         let mut st = f.store.clone();
         let before = st.clone();
@@ -1113,6 +1245,54 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
                     .with_note("its cut sheet's overall size: width along its wall, depth out from it, height (0: none printed)"),
             );
             sized.push((f.handle, f.tag.clone(), v, doc));
+        }
+        // A bath or shower unit's apron and own walls (Q6850): its schedule's words and the
+        // approved product's cut sheet; the walls' height the cut sheet's, else the usual one.
+        if kind.as_deref().is_some_and(|k| r.unit_shell.kinds.iter().any(|x| x == k)) {
+            let sched_words = row.map(|x| format!("{} {}", x.fixture, x.description)).unwrap_or_default();
+            let sheet_text = approved.map(|(_, it)| it.sheet_text.as_str()).unwrap_or_default();
+            let side = approved
+                .and_then(|(_, it)| it.size_in)
+                .map(|(v, _)| v[0].max(v[1]))
+                .or_else(|| st.get("body_size_in").and_then(|p| super::propfill::size3(&p.text())).map(|v| v[0].max(v[1])));
+            let shell = shell_of(&r, &sched_words, sheet_text, side);
+            let sheet_doc = approved.map(|(sb, it)| sb.doc(it.products.first().and_then(|p| p.page)));
+            if let (Some(a), Some(doc)) = (shell.apron_in, &sheet_doc) {
+                put(
+                    &mut st,
+                    "product_apron_in",
+                    Prop::new(super::tradeatoms::num_text(a), Source::from_doc(SourceKind::Submittal, doc))
+                        .with_unit("in")
+                        .with_note("the apron its cut sheet prints: its body's height"),
+                );
+                shells.push((f.handle, f.tag.clone(), a, doc.clone()));
+            }
+            if shell.walls > 0 {
+                let from = if sched_words.is_empty() || !r.unit_shell.wall_words.iter().any(|w| says_phrase(&sched_words.to_ascii_uppercase(), w)) {
+                    sheet_doc.clone().map(|d| Source::from_doc(SourceKind::Submittal, &d))
+                } else {
+                    Some(schedule_src(""))
+                };
+                let (h, basis, hsrc) = match (shell.wall_in, &sheet_doc) {
+                    (Some(h), Some(doc)) => (h, format!("its cut sheet's overall height ({doc})"), Source::from_doc(SourceKind::Submittal, doc)),
+                    _ => {
+                        let (h, why) = usual_wall(&r);
+                        (h, why, Source::from_doc(SourceKind::Rule, "plumbproducts.json unit_shell"))
+                    }
+                };
+                if let Some(from) = from
+                    && h.is_finite()
+                    && h > 0.0
+                {
+                    put(
+                        &mut st,
+                        "surround_walls",
+                        Prop::new(shell.walls.to_string(), from).with_note("the walls the unit comes with: its back and ends"),
+                    );
+                    surrounds.push((f.tag.clone(), shell.walls, h, basis.clone()));
+                    put(&mut st, "surround_height_in", Prop::new(super::tradeatoms::num_text(h), hsrc).with_unit("in").with_note(&basis));
+                }
+            }
         }
         if let Some((sb, it)) = sub {
             let first = it.products.first();
@@ -1314,6 +1494,19 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
             .unwrap_or(12.0);
         for (h, _, v, doc) in &sized {
             resized += usize::from(super::propfill::resize_body(d, *h, *v, doc, upf));
+        }
+    }
+    // A bath or shower unit's body as high as the apron its cut sheet prints (Q6850).
+    if !shells.is_empty() {
+        let upf = d
+            .building_spec
+            .as_deref()
+            .and_then(|t| cadaddy_walk3d::BuildingSpec::from_json(t).ok())
+            .map(|sp| sp.units_per_foot)
+            .filter(|u| u.is_finite() && *u > 0.0)
+            .unwrap_or(12.0);
+        for (h, _, a, doc) in &shells {
+            resized += usize::from(super::propfill::body_height(d, *h, *a, doc, upf));
         }
     }
     // The type catalog: each tag's product as the documents give it (for Validate's checks).
@@ -1588,6 +1781,21 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
             t.set("product_size_in", format!("{} x {} x {}", v[0], v[1], v[2]), "submittal");
             t.set("product_size_doc", doc, "submittal");
         }
+        // A bath or shower unit's apron and own walls, on its tag, so every build builds them (Q6850).
+        let by_apron: BTreeMap<String, (f64, &str)> = shells.iter().map(|(_, t, a, doc)| (tag_key(t), (*a, doc.as_str()))).collect();
+        let by_walls: BTreeMap<String, (u32, f64, &str)> = surrounds.iter().map(|(t, n, h, why)| (tag_key(t), (*n, *h, why.as_str()))).collect();
+        for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && t.kind == "plumbing_fixture") {
+            let Some(key) = t.fields.get("type").map(|ty| tag_key(&ty.value)) else { continue };
+            if let Some((a, doc)) = by_apron.get(&key) {
+                t.set("product_apron_in", super::tradeatoms::num_text(*a), "submittal");
+                t.set("product_apron_doc", *doc, "submittal");
+            }
+            if let Some((n, h, why)) = by_walls.get(&key) {
+                t.set("surround_walls", n.to_string(), "submittal");
+                t.set("surround_height_in", super::tradeatoms::num_text(*h), "submittal");
+                t.set("surround_basis", *why, "submittal");
+            }
+        }
         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
         by_basis.insert("review_items".into(), ids.len());
     }
@@ -1619,6 +1827,7 @@ pub(crate) fn apply(s: &mut Session, docs: &Docs, reqs: &[Requirement]) -> crate
         "water_proposed_levels": water_proposed_levels,
         "powered": powered.len(),
         "sized_by_cut_sheet": sized.len(),
+        "unit_shells": {"aprons": shells.len(), "with_walls": surrounds.len()},
         "bodies_resized": resized,
         "powered_list": powered.iter().take(MAX_LISTED).map(|(h, tag, level, _, basis, _, how)| json!({"handle": h.hex(), "tag": tag, "level": level, "how": how, "basis": clean(basis)})).collect::<Vec<_>>(),
         "elements_by_tag": by_tag.iter().map(|(t, hs)| (t.clone(), hs.len())).collect::<BTreeMap<_, _>>(),
@@ -2032,5 +2241,99 @@ mod tests {
         // `plumbing: false` leaves them alone.
         let v = s.execute("bim.products", &json!({"plumbing": false})).expect("bim.products");
         assert!(v["plumbing"].is_null(), "{v}");
+    }
+
+    /// Q6850: a bath/shower module's apron and own walls read from its words; a plain alcove tub
+    /// (a three-wall alcove is where it goes, not walls it comes with) has none.
+    #[test]
+    fn a_bath_shower_units_apron_and_own_walls_are_read() {
+        let r = rules();
+        let sheet = "TS-1\nQty: 1\n60\" x 30\" bath/shower\nFeatures\n16\" apron.\nTongue-and-groove walls.\n60\"\n(1524 mm)\n74-1/4\"\n(1886 mm)\nInstallation:\nThree-wall alcove\nPage 80 of 193";
+        let sh = shell_of(&r, "TUB SHOWER 60X30 ALCOVE BATH/SHOWER MODULE, 3 WALLS - WHITE", sheet, Some(60.0));
+        assert_eq!(sh, Shell { apron_in: Some(16.0), walls: 3, wall_in: Some(74.25) }, "{sh:?}");
+        // The schedule says nothing of walls: the cut sheet's words do.
+        let sh = shell_of(&r, "BATHTUB", sheet, Some(60.0));
+        assert_eq!((sh.walls, sh.wall_in), (3, Some(74.25)));
+        // A plain tub: its apron, no walls (its page number is no height).
+        let plain = "TB-2\nBathtub 60\" x 32\"\n14\" apron\nInstallation: Three-wall alcove\nPage 80 of 193";
+        assert_eq!(shell_of(&r, "BATHTUB, ALCOVE", plain, Some(60.0)), Shell { apron_in: Some(14.0), walls: 0, wall_in: None });
+        // Walls the schedule calls for and no cut sheet: how many, no height (the usual one is the
+        // builder's, said so).
+        assert_eq!(shell_of(&r, "SHOWER MODULE, 2 WALLS", "", None), Shell { apron_in: None, walls: 2, wall_in: None });
+        assert!(inch_lengths("Page 80 of 193; 1-800-555-0100; 5-29-2021").is_empty());
+    }
+
+    /// Q6850: the fixtures take their unit's apron (its body that high) and own walls; a plain tub
+    /// none; the walls with no cut sheet take the usual height, said so.
+    #[test]
+    fn a_tub_shower_module_takes_its_apron_and_walls() {
+        let mut s = Session::new();
+        let spec = cadaddy_walk3d::BuildingSpec::from_json("{}").expect("spec");
+        s.doc_mut().expect("doc").building_spec = Some(spec.to_json()).into();
+        let body = |s: &mut Session, mark: &str, x: f64| {
+            fixture_el(
+                s,
+                mark,
+                x,
+                &[
+                    ("body_size_in", Prop::new("12 x 12 x 12", Source::computed())),
+                    ("body_basis", Prop::new("drawn; its height a tub's", Source::computed())),
+                ],
+            )
+        };
+        let ts = body(&mut s, "TS-1", 0.0);
+        let tb = body(&mut s, "TB-2", 40.0);
+        let sm = body(&mut s, "SM-3", 80.0);
+        let mut module = row("TS-1", "TUB SHOWER", "MAKER FOURTEEN", "BS-60");
+        module.description = "60X30 ALCOVE BATH/SHOWER MODULE, 3 WALLS".into();
+        let mut tub = row("TB-2", "BATHTUB", "MAKER FIFTEEN", "BT-60");
+        tub.description = "60X30 ALCOVE BATHTUB".into();
+        let mut shower = row("SM-3", "SHOWER", "MAKER SIXTEEN", "SH-36");
+        shower.description = "36X36 SHOWER MODULE, 3 WALLS".into();
+        let package = [
+            "--- page 1 of 3 ---",
+            "SUBMITTAL REVIEW COMMENTS:",
+            "COMMENT   DESCRIPTION   RESPONSE",
+            "1   TS-1   No exceptions taken.",
+            "--- page 2 of 3 ---",
+            "Table of Contents",
+            "VENDOR   DESCRIPTION   PAGE",
+            "TS-1",
+            "Maker Fourteen   Bath Shower Module   3",
+            "--- page 3 of 3 ---",
+            "TS-1",
+            "Qty: 1",
+            "Model: BS-60",
+            "16\" apron.",
+            "Tongue-and-groove walls.",
+            "72-1/2\"",
+            "Page 3 of 3",
+        ]
+        .join("\n");
+        let docs = Docs {
+            rows: vec![module, tub, shower],
+            sheet: "P-500".into(),
+            submittals: vec![read_submittal(&rules(), &package, "Bath Package", "Bath Package.pdf", &known(&["TS-1"])).expect("read")],
+            ..Docs::default()
+        };
+        let v = apply(&mut s, &docs, &[]).expect("apply");
+        assert_eq!(v["unit_shells"], json!({"aprons": 1, "with_walls": 2}), "{v}");
+        let apron = prop(&s, ts, "product_apron_in").expect("apron");
+        assert_eq!((apron.text().as_str(), apron.source.kind), ("16", SourceKind::Submittal));
+        assert_eq!(prop(&s, ts, "surround_walls").map(|p| p.text()).as_deref(), Some("3"));
+        let h = prop(&s, ts, "surround_height_in").expect("height");
+        assert_eq!((h.text().as_str(), h.source.kind), ("72.5", SourceKind::Submittal));
+        // Its body as high as its apron.
+        assert_eq!(prop(&s, ts, "body_size_in").map(|p| p.text()).as_deref(), Some("12 x 12 x 16"));
+        let d = s.doc().expect("doc");
+        let (lo, hi) = super::super::fieldview::mesh_box(d.model.get(ts).expect("tub")).expect("box");
+        assert!((hi[2] - lo[2] - 16.0).abs() < 1e-6, "{lo:?} {hi:?}");
+        // The plain tub: neither.
+        assert!(prop(&s, tb, "surround_walls").is_none() && prop(&s, tb, "product_apron_in").is_none());
+        // The shower module with no cut sheet: its schedule's walls, the usual height by rule.
+        let h = prop(&s, sm, "surround_height_in").expect("height");
+        assert_eq!((h.text().as_str(), h.source.kind), ("72", SourceKind::Rule));
+        assert!(h.note.as_deref().is_some_and(|n| n.contains("trade practice")), "{h:?}");
+        assert_eq!(prop(&s, sm, "surround_walls").map(|p| p.source.kind), Some(SourceKind::Schedule));
     }
 }

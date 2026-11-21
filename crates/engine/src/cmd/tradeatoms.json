@@ -450,11 +450,29 @@
       {"kind": "tub", "words": ["TUB", "BATHTUB", "BATH TUB"], "back": "long", "size_in": [60, 30]},
       {"kind": "shower", "words": ["SHOWER"], "back": "long", "size_in": [60, 36]},
       {"kind": "lavatory", "words": ["LAVATORY", "LAV", "VANITY", "WASH BASIN"], "back": "nearest", "size_in": [20, 18]},
-      {"kind": "service sink", "words": ["SERVICE SINK", "MOP SINK", "MOP BASIN", "JANITOR SINK"], "back": "nearest", "size_in": [24, 24]}
+      {"kind": "service sink", "words": ["SERVICE SINK", "MOP SINK", "MOP BASIN", "JANITOR SINK"], "back": "nearest", "size_in": [24, 24]},
+      {"kind": "sink", "words": ["KITCHEN SINK", "BAR SINK", "PANTRY SINK", "SINK"], "back": "nearest", "size_in": [25, 22]}
     ],
     "fixture_kinds_source": "trade practice: the fixture an accessory is set by, its back to the wall it stands at (a tub's and a shower's the wall along its long side); the usual size where the model's body is under half of it",
     "fixture_reach_in": 30,
     "fixture_reach_source": "trade practice: a wall more than 30 in past a fixture's side is not the wall it stands by",
+    "unit_walls": {"thick_in": 0.25, "fixtures": ["tub", "shower"], "item": "bath/shower wall set panel"},
+    "unit_walls_source": "the fixture's schedule row and approved cut sheet (Q6850): a tub/shower module or wall set comes with its own walls, built on the tub's back and ends up to the cut sheet's height; a molded panel about 1/4 in thick (trade practice)",
+    "curtain_set": {
+      "fixtures": ["tub", "shower"],
+      "shower_words": ["SHOWER"],
+      "enclosed_words": ["SHOWER DOOR", "TUB DOOR", "GLASS DOOR", "SLIDING DOOR", "BYPASS DOOR", "PIVOT DOOR", "GLASS ENCLOSURE", "SHOWER ENCLOSURE", "TUB ENCLOSURE", "SHOWER SCREEN", "BATH SCREEN", "GLASS PANEL"],
+      "rod_front_in": -2,
+      "rod_height_in": 78,
+      "hooks_in": 3,
+      "hooks_per_set": 12,
+      "parts": [
+        {"part": "curtain", "item": "shower curtain", "out_in": 0.375, "thick_in": 0.125},
+        {"part": "liner", "item": "shower curtain liner", "out_in": -0.375, "thick_in": 0.125},
+        {"part": "hooks", "item": "shower curtain hooks", "out_in": 0.0, "thick_in": 0.75}
+      ]
+    },
+    "curtain_set_source": "trade practice: a tub or shower with a shower head and no door or glass enclosure is closed by a curtain with its liner, hung on hooks along the rod across its open side, from just under the rod to the tub's rim",
     "accessory_kinds": [
       {"kind": "grab bar", "words": ["GRAB BAR", "GRAB BARS", "SAFETY BAR"], "min_len_in": 38, "places": [{"at": "water closet", "wall": "side", "from_back_in": 33}, {"at": "tub", "wall": "back"}, {"at": "shower", "wall": "back"}], "height_in": 34, "datum": "top", "note_words": ["GRAB BAR"], "size_in": [42, 3, 1.5], "accessible_first": true, "why": "ADA 604.5.1: the side wall bar 42 in long, 12 in max from the rear wall (its middle 33 in out); 609.4: 33 to 36 in to its top"},
       {"kind": "grab bar", "words": ["GRAB BAR", "GRAB BARS", "SAFETY BAR"], "min_len_in": 30, "max_len_in": 38, "places": [{"at": "water closet", "wall": "back", "along_in": 6}, {"at": "tub", "wall": "back"}, {"at": "shower", "wall": "back"}], "height_in": 34, "datum": "top", "note_words": ["GRAB BAR"], "size_in": [36, 3, 1.5], "accessible_first": true, "why": "ADA 604.5.2: the rear wall bar 36 in long, 12 in to one side of the water closet's centre and 24 in to the other; 609.4: 33 to 36 in to its top"},

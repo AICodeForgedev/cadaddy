@@ -255,6 +255,9 @@ pub(crate) struct Ask<'a> {
     /// height of 0 is none printed) and the document it is read from: a plumbing fixture's
     /// first size (Q6808).
     pub product: Option<([f64; 3], &'a str)>,
+    /// The apron its approved cut sheet prints (a tub's, inches) and the document: its body's
+    /// height (Q6850).
+    pub apron: Option<(f64, &'a str)>,
 }
 
 /// The drawn size a fixture fit recorded (`21, 30`: inches along plan x and y).
@@ -268,8 +271,19 @@ pub(crate) fn drawn_size(text: &str) -> Option<[f64; 2]> {
 }
 
 /// The body of the fixture `ask` describes; `None`: it keeps its rough-in box (a plumbing fixture
-/// of no known kind).
+/// of no known kind). A bath or shower unit whose cut sheet prints its apron stands that high
+/// (Q6850), whatever gave its plan size.
 pub(crate) fn body(ask: &Ask) -> Option<Body> {
+    let mut b = plan_body(ask)?;
+    if let Some((a, doc)) = ask.apron.filter(|(a, _)| a.is_finite() && (1.0..=120.0).contains(a) && ask.class == Class::Plumbing) {
+        b.size_in[2] = a;
+        let kept: String = b.basis.split("; its height").next().unwrap_or_default().to_string();
+        b.basis = format!("{kept}; its height the {a} in apron its cut sheet prints ({doc})");
+    }
+    Some(b)
+}
+
+fn plan_body(ask: &Ask) -> Option<Body> {
     let all = format!("{} {}", ask.words, ask.schedule);
     let family = family_of(ask.class, &all);
     let r = rules();
@@ -415,7 +429,7 @@ mod tests {
 
     #[test]
     fn bodies_drawn_then_printed_then_usual() {
-        let ask = |class, words, schedule, drawn_in, on_wall| Ask { class, words, schedule, drawn_in, on_wall, product: None };
+        let ask = |class, words, schedule, drawn_in, on_wall| Ask { class, words, schedule, drawn_in, on_wall, product: None, apron: None };
         let b = body(&ask(Class::Plumbing, "WATER CLOSET", "", Some([21.0, 30.0]), true)).unwrap();
         assert_eq!((b.size_in, b.provenance), ([21.0, 30.0, 30.0], "drawn"));
         let b = body(&ask(Class::Plumbing, "", "BATHTUB 60X32", None, true)).unwrap();
@@ -438,7 +452,7 @@ mod tests {
     /// drawn symbol's; a luminaire keeps its drawn outline first.
     #[test]
     fn plumbing_bodies_product_then_schedule_then_drawn() {
-        let ask = |words, schedule, drawn_in, product| Ask { class: Class::Plumbing, words, schedule, drawn_in, on_wall: true, product };
+        let ask = |words, schedule, drawn_in, product| Ask { class: Class::Plumbing, words, schedule, drawn_in, on_wall: true, product, apron: None };
         let sheet = "submittal Sample p.4";
         let b = body(&ask("WATER CLOSET", "", Some([21.0, 30.0]), Some(([19.5, 29.25, 31.0], sheet)))).unwrap();
         assert_eq!((b.size_in, b.provenance), ([19.5, 29.25, 31.0], "derived"));
@@ -454,8 +468,15 @@ mod tests {
         // A product size out of the rules' limits is none.
         let b = body(&ask("WATER CLOSET", "", Some([20.0, 30.0]), Some(([0.0, f64::NAN, 1e9], sheet)))).unwrap();
         assert_eq!(b.provenance, "drawn");
-        let light =
-            Ask { class: Class::Light, words: "luminaire", schedule: "2X4 TROFFER", drawn_in: Some([24.0, 24.0]), on_wall: false, product: None };
+        let light = Ask {
+            class: Class::Light,
+            words: "luminaire",
+            schedule: "2X4 TROFFER",
+            drawn_in: Some([24.0, 24.0]),
+            on_wall: false,
+            product: None,
+            apron: None,
+        };
         assert_eq!(body(&light).unwrap().provenance, "drawn");
     }
 
@@ -497,7 +518,7 @@ mod tests {
     #[test]
     fn bare_small_numbers_read_by_the_fixture_family() {
         let size = |class, words: &str, schedule: &str, on_wall| {
-            body(&Ask { class, words, schedule, drawn_in: None, on_wall, product: None }).map(|b| (b.size_in, b.provenance))
+            body(&Ask { class, words, schedule, drawn_in: None, on_wall, product: None, apron: None }).map(|b| (b.size_in, b.provenance))
         };
         let light = |schedule: &str| size(Class::Light, "luminaire", schedule, false);
         // Inch-size luminaires printed without marks are inches, not feet.
@@ -520,8 +541,16 @@ mod tests {
         assert_eq!(size(Class::Plumbing, "", "SHOWER 3X3", true), Some(([36.0, 36.0, 4.0], "derived")));
         assert_eq!(size(Class::Plumbing, "", "WASHER BOX 4X6", true), Some(([6.0, 4.0, 6.0], "derived")));
         // How the numbers were read is in its basis.
-        let b =
-            body(&Ask { class: Class::Light, words: "luminaire", schedule: "6X6 DOWNLIGHT", drawn_in: None, on_wall: false, product: None }).unwrap();
+        let b = body(&Ask {
+            class: Class::Light,
+            words: "luminaire",
+            schedule: "6X6 DOWNLIGHT",
+            drawn_in: None,
+            on_wall: false,
+            product: None,
+            apron: None,
+        })
+        .unwrap();
         assert!(b.basis.contains("inches"), "{}", b.basis);
     }
 }

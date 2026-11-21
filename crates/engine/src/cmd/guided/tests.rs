@@ -12,6 +12,7 @@ mod reports;
 mod schedule_tables;
 mod sheet_index;
 mod typical_units;
+mod unit_codes;
 mod view_scales;
 mod walls_rooms;
 
