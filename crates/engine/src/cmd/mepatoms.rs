@@ -1588,10 +1588,16 @@ pub(crate) fn handles_by_key(d: &Drawing, per_key: usize) -> BTreeMap<Key, Vec<S
 /// The drawing's stored index, if it has one.
 /// The raceway supports check of a built model (Q6819): every support on its stick, every end
 /// of a strapped raceway at a box with a support within its rule's distance, no raceway ending
-/// inside another's stick. `{supports, supportsOffStick, offByKind, supportsNoStick, boxEnds,
-/// boxEndsUnsupported, joinsInStick, samples, rule}`.
+/// inside another's stick; and where the trapezes stand (Q6847): no trapeze piece inside a wall's
+/// body, no rod through the floor over its storey. `{supports, supportsOffStick, offByKind,
+/// supportsNoStick, boxEnds, boxEndsUnsupported, joinsInStick, samples, rule, placement:
+/// {trapezePieces, supportsInWall, inWallByKind, rods, rodsThroughFloor, samples, rule}}`.
 pub fn support_check(d: &Drawing) -> serde_json::Value {
-    supportfollow::check(d).json()
+    let mut v = supportfollow::check(d).json();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("placement".into(), supportfollow::placement(d));
+    }
+    v
 }
 
 pub(crate) fn stored(d: &Drawing) -> Option<Index> {
