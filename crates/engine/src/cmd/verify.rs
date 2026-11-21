@@ -1473,7 +1473,7 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let mut md = Drawing::new_imperial();
         md.layers = d.layers.clone();
-        let offsets = if whole { super::bimlook::stack_offsets(d) } else { Vec::new() };
+        let stacking = if whole { super::bimlook::Stacking::of(d) } else { super::bimlook::Stacking::default() };
         // The storey's other levels' objects after its own.
         let from_others: Vec<Handle> = match &storey {
             Some(st) => {
@@ -1494,7 +1494,7 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     None => (**e).clone(),
                 };
-                if let Some(o) = super::bimlook::stack_move(offsets.iter().find(|(n, _)| n.eq_ignore_ascii_case(&level)).map(|o| o.1), e) {
+                if let Some(o) = stacking.move_of(d, e, &level) {
                     c.kind.transform(&cadaddy_geom::Mat3::translate(o));
                 }
                 md.model.push(c);

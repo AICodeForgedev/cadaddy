@@ -886,23 +886,83 @@ pub const MEMBER_LAYER_SUFFIX: &str = " (structure)";
 /// point maps to the building origin (as the IFC export places storeys); the lowest level stays
 /// where it is. Levels whose plan is in another drawing don't move.
 pub fn stack_offsets(d: &Drawing) -> Vec<(String, cadaddy_geom::Vec2)> {
-    let Some(sp) = super::bspec::stored(d).ok().flatten() else {
-        return Vec::new();
-    };
-    let bases = cadaddy_walk3d::level_bases(d, &sp.to_rules());
-    let own: Vec<&cadaddy_walk3d::Level> = sp.levels.iter().filter(|l| l.sheet.is_none()).collect();
-    let Some(lowest) = own.iter().min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft)) else { return Vec::new() };
-    let Some(r) = bases.iter().find(|(n, _)| n == &lowest.name).map(|b| b.1) else { return Vec::new() };
-    bases
-        .into_iter()
-        .filter(|(n, _)| own.iter().any(|l| &l.name == n))
-        .map(|(n, b)| (n, r - b))
-        .filter(|(_, o)| o.x.is_finite() && o.y.is_finite() && (o.x.abs() > 1e-9 || o.y.abs() > 1e-9))
-        .collect()
+    Stacking::of(d).offsets
+}
+
+/// How the 3D views stack the storeys ([`stack_offsets`]) and where on the drawing each level's
+/// plan and the stacked building (the lowest level's plan) are, so an object that already stands
+/// in the stacked building is not moved again (Q6846: the roofing, parapets and furniture later
+/// steps add to a stacked build carry no `stacked:` tag; moved a second time they left the
+/// building, and the raceway under the roof showed on the ceiling below it).
+#[derive(Clone, Debug, Default)]
+pub struct Stacking {
+    /// Each level's move onto the lowest level's plan (levels that don't move are not listed).
+    pub offsets: Vec<(String, cadaddy_geom::Vec2)>,
+    /// The lowest level's plan: where the stacked building stands.
+    frame: Option<cadaddy_geom::Bounds2>,
+    /// Each level's own plan.
+    plans: Vec<(String, cadaddy_geom::Bounds2)>,
+}
+
+impl Stacking {
+    /// The drawing's stacking; none without a building spec.
+    pub fn of(d: &Drawing) -> Stacking {
+        let Some(sp) = super::bspec::stored(d).ok().flatten() else {
+            return Stacking::default();
+        };
+        let bases = cadaddy_walk3d::level_bases(d, &sp.to_rules());
+        let own: Vec<&cadaddy_walk3d::Level> = sp.levels.iter().filter(|l| l.sheet.is_none()).collect();
+        let Some(lowest) = own.iter().min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft)) else { return Stacking::default() };
+        let Some(r) = bases.iter().find(|(n, _)| n == &lowest.name).map(|b| b.1) else { return Stacking::default() };
+        let offsets = bases
+            .into_iter()
+            .filter(|(n, _)| own.iter().any(|l| &l.name == n))
+            .map(|(n, b)| (n, r - b))
+            .filter(|(_, o)| o.x.is_finite() && o.y.is_finite() && (o.x.abs() > 1e-9 || o.y.abs() > 1e-9))
+            .collect();
+        let plan = |l: &cadaddy_walk3d::Level| {
+            l.region
+                .map(|[x0, y0, x1, y1]| cadaddy_geom::Bounds2::from_points([cadaddy_geom::Vec2::new(x0, y0), cadaddy_geom::Vec2::new(x1, y1)]))
+                .filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
+        };
+        let plans = own.iter().filter_map(|l| plan(l).map(|b| (l.name.clone(), b))).collect();
+        Stacking { offsets, frame: plan(lowest), plans }
+    }
+
+    /// Level `level`'s move ([`stack_offsets`]); none when it stays.
+    pub fn offset(&self, level: &str) -> Option<cadaddy_geom::Vec2> {
+        self.offsets.iter().find(|(n, _)| n.eq_ignore_ascii_case(level)).map(|o| o.1)
+    }
+
+    /// The move that stacks built object `e` of level `level`: none when it already stands in the
+    /// stacked building (on the lowest level's plan, off its own level's), its level's whole move
+    /// when it is still over its own level's plan (off the lowest's); elsewhere its level's move
+    /// less what `model.build` recorded moving it by ([`stack_move`]).
+    pub fn move_of(&self, d: &Drawing, e: &Entity, level: &str) -> Option<cadaddy_geom::Vec2> {
+        let o = self.offset(level)?;
+        // Moved by the build as far as its level moves: nothing left (no need to look where).
+        if (o - super::bspec::stacked_by(e)).len() <= 1e-6 {
+            return None;
+        }
+        let plan = self.plans.iter().find(|(n, _)| n.eq_ignore_ascii_case(level)).map(|p| p.1);
+        if let (Some(frame), Some(plan)) = (self.frame, plan) {
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            if !b.is_empty() && b.min.is_finite() && b.max.is_finite() {
+                let c = b.center();
+                match (frame.contains(c), plan.contains(c)) {
+                    (true, false) => return None,
+                    (false, true) => return Some(o),
+                    _ => {}
+                }
+            }
+        }
+        stack_move(Some(o), e)
+    }
 }
 
 /// The move that stacks a built object: its level's offset ([`stack_offsets`]) less what
-/// `model.build` already moved it by (a stacked build); none when that leaves nothing.
+/// `model.build` already moved it by (a stacked build); none when that leaves nothing. Where the
+/// object stands is not looked at: [`Stacking::move_of`] does.
 pub(crate) fn stack_move(level_offset: Option<cadaddy_geom::Vec2>, e: &Entity) -> Option<cadaddy_geom::Vec2> {
     let o = level_offset? - super::bspec::stacked_by(e);
     (o.is_finite() && o.len() > 1e-6).then_some(o)
@@ -928,8 +988,7 @@ pub(crate) fn compose_in(
     storey: Option<&super::storey::Storey>,
     keep: &dyn Fn(&Entity, &Class) -> bool,
 ) -> Drawing {
-    let offsets = if stack { stack_offsets(d) } else { Vec::new() };
-    let offset_of = |level: &str| offsets.iter().find(|(n, _)| n.eq_ignore_ascii_case(level)).map(|o| o.1);
+    let stacking = if stack { Stacking::of(d) } else { Stacking::default() };
     let mut out = d.clone();
     out.model = cadaddy_doc::EntityStore::new();
     let rgb = |k: &str| {
@@ -963,7 +1022,7 @@ pub(crate) fn compose_in(
                 }
                 // Stacked, each object moves by its own level's offset; on the level's plan,
                 // another level's object is carried onto it ([`super::storey::Storey::place`]).
-                let off = if stack { stack_move(offset_of(from.as_deref().unwrap_or(&c.level)), e) } else { None };
+                let off = if stack { stacking.move_of(d, e, from.as_deref().unwrap_or(&c.level)) } else { None };
                 kept.push((e, Some(c.key), off, from));
             }
             None if look.sheet => kept.push((e, None, None, None)),
@@ -1460,13 +1519,13 @@ fn run_tree(s: &mut Session, p: &Value) -> Result<Value> {
                 // In 3D the levels stand stacked (`stack_offsets`); in plan, over their plans.
                 let three_d = s.state()?.visual_style != cadaddy_render::shade::VisualStyle::Wireframe2d;
                 let d = s.doc()?;
-                let offs = if three_d { stack_offsets(d) } else { Vec::new() };
+                let stacking = if three_d { Stacking::of(d) } else { Stacking::default() };
                 let mut b = cadaddy_geom::Bounds2::EMPTY;
                 for h in &hs {
                     let Some(e) = d.model.get(*h) else { continue };
                     let eb = cadaddy_doc::entity_bounds(d, e, 0);
                     let lv = super::bspec::made_level(e).unwrap_or_default();
-                    let o = stack_move(offs.iter().find(|(n, _)| n.eq_ignore_ascii_case(&lv)).map(|o| o.1), e).unwrap_or(cadaddy_geom::Vec2::ZERO);
+                    let o = stacking.move_of(d, e, &lv).unwrap_or(cadaddy_geom::Vec2::ZERO);
                     if !eb.is_empty() {
                         b = b.union(&cadaddy_geom::Bounds2::new(eb.min + o, eb.max + o));
                     }

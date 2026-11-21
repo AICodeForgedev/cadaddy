@@ -554,6 +554,29 @@ impl ShadeView {
         }
     }
 
+    /// How a line object (a member drawn as a line, not a surface's edge) is tested against
+    /// surfaces `range` deep ([`line_shows`]): where the surface under it is a plane, at its own
+    /// depth there; elsewhere within the edges' slack ([`ShadeView::line_slack`], a perspective
+    /// view's as a share of the depth, as [`ShadeView::screen_line`] brings an edge nearer).
+    pub(crate) fn member_test(&self, range: f64) -> LineTest {
+        match self.eye {
+            None => LineTest { slack: self.line_slack(range), share: 0.0, member: true },
+            Some(_) => LineTest { slack: 0.0, share: (self.px() * 1.5 + 2e-3) as f32, member: true },
+        }
+    }
+
+    /// How a surface's edge is tested against surfaces `range` deep: within the slack (its ends
+    /// as [`ShadeView::screen_line`] places them).
+    pub(crate) fn edge_test(&self, range: f64) -> LineTest {
+        LineTest { slack: self.line_slack(range), share: 0.0, member: false }
+    }
+
+    /// A line's end on the image as its test ([`LineTest`]) wants it: a member's where it is
+    /// ([`ShadeView::screen`]), an edge's brought nearer ([`ShadeView::screen_line`]).
+    pub(crate) fn line_end(&self, p: Vec3, t: &LineTest) -> (f64, f64, f64) {
+        if t.member { self.screen(p) } else { self.screen_line(p) }
+    }
+
     /// The direction from `p` towards the viewer: a parallel view's `dir`; towards a
     /// perspective view's eye.
     pub(crate) fn toward_viewer(&self, p: Vec3) -> Vec3 {
@@ -836,7 +859,7 @@ pub fn rasterize_lit(scene: &Scene, v: &ShadeView, style: VisualStyle, bg: Rgb, 
     color.chunks_mut(BAND * w).zip(depth.chunks_mut(BAND * w)).enumerate().for_each(draw_band);
     // Lines: tested against the surfaces with a little slack, so edges on a face show.
     let range = if zmax > zmin { zmax - zmin } else { 1.0 };
-    let bias = v.line_slack(range);
+    let (edge_test, member_test) = (v.edge_test(range), v.member_test(range));
     let edges = matches!(style, VisualStyle::Wireframe | VisualStyle::Hidden | VisualStyle::ShadedEdges | VisualStyle::Wireframe2d);
     let dark = if bg.luma() > 0.5 { Rgb(40, 40, 40) } else { Rgb(20, 20, 20) };
     for l in &scene.lines {
@@ -848,8 +871,9 @@ pub fn rasterize_lit(scene: &Scene, v: &ShadeView, style: VisualStyle, bg: Rgb, 
             (true, false) => dark,
             _ => l.color,
         };
-        let (a, b) = (v.screen_line(l.a), v.screen_line(l.b));
-        raster_line(a, b, [c.0, c.1, c.2], &mut color, &depth, w, h, if faces { Some(bias) } else { None });
+        let test = if l.edge { &edge_test } else { &member_test };
+        let (a, b) = (v.line_end(l.a, test), v.line_end(l.b, test));
+        raster_line(a, b, [c.0, c.1, c.2], &mut color, &depth, w, h, faces.then_some(test));
     }
     let rgba: Vec<u8> = color.into_iter().flatten().collect();
     Raster::new(v.width_px, v.height_px, rgba).unwrap_or(Raster { width: 1, height: 1, rgba: vec![bg.0, bg.1, bg.2, 255] })
@@ -1352,10 +1376,10 @@ fn realistic_with(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting, ca
         color.chunks_mut(BAND * w).zip(depth.chunks(BAND * w)).enumerate().for_each(glass);
     }
     // Line objects on top (surface edges are not drawn in this style).
-    let bias = v.line_slack(0.0);
+    let test = v.member_test(0.0);
     for l in scene.lines.iter().filter(|l| !l.edge) {
-        let (a, b) = (v.screen_line(l.a), v.screen_line(l.b));
-        raster_line(a, b, [l.color.0, l.color.1, l.color.2], &mut color, &depth, w, h, Some(bias));
+        let (a, b) = (v.line_end(l.a, &test), v.line_end(l.b, &test));
+        raster_line(a, b, [l.color.0, l.color.1, l.color.2], &mut color, &depth, w, h, Some(&test));
     }
     let rgba: Vec<u8> = color.into_iter().flatten().collect();
     Raster::new(v.width_px, v.height_px, rgba).unwrap_or(Raster { width: 1, height: 1, rgba: vec![0, 0, 0, 255] })
@@ -1412,10 +1436,71 @@ fn raster_tri(s: [(f64, f64, f64); 3], rgb: [u8; 3], row0: usize, color: &mut [[
     }
 }
 
-/// Draw a line one pixel wide; with `bias`, pixels behind a surface (deeper by more than the
-/// bias) are left out.
+/// How a line's pixels are tested against the surfaces in front of them ([`line_shows`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LineTest {
+    /// How far behind a surface (depth) a pixel still shows where no plane is found (an edge
+    /// on its own face, sampled off the pixel's centre).
+    pub slack: f32,
+    /// More slack as a share of the pixel's depth (a perspective view's).
+    pub share: f32,
+    /// A member drawn as a line (not a surface's edge): tested at the surface's own depth
+    /// under it wherever the surface there is a plane.
+    pub member: bool,
+}
+
+/// Whether a line's point at image `x`, `y` (pixels, not rounded) and depth `z` (larger is
+/// nearer) shows over the surfaces' `depth` (`w` × `h`). A member ([`LineTest::member`]) is
+/// tested against the surface's own depth at that very point, found from the plane through the
+/// pixel and its neighbours: one behind a roof, a floor or a wall is hidden however few inches
+/// deep it is and however coarse the pixels (Q6846; a fixed slack let a whole roof's raceway
+/// through). Where those pixels are no plane (an edge, a corner, a curve, the image's border),
+/// and for an edge, the point shows within the slack of the pixel's own depth.
+pub(crate) fn line_shows(depth: &[f32], w: usize, h: usize, x: f64, y: f64, z: f64, t: &LineTest) -> bool {
+    if !(x >= 0.0 && y >= 0.0 && z.is_finite()) {
+        return false;
+    }
+    let (xi, yi) = (x as usize, y as usize);
+    if xi >= w || yi >= h {
+        return false;
+    }
+    let at = |cx: usize, cy: usize| depth.get(cy.checked_mul(w)?.checked_add(cx)?).copied().filter(|d| d.is_finite());
+    let Some(d) = at(xi, yi) else { return true };
+    let zf = z as f32;
+    let loose = || zf + t.slack + zf.abs() * t.share >= d;
+    if !t.member {
+        return loose();
+    }
+    // A plane's depth changes evenly from pixel to pixel: its step along an axis, when the
+    // pixels either side of this one agree on it (to the depths' own precision).
+    let ulp = |v: f32| v.abs().max(f32::MIN_POSITIVE) * f32::EPSILON;
+    let step = |before: Option<f32>, after: Option<f32>| -> Option<f64> {
+        let (p, n) = (before?, after?);
+        let tol = 16.0 * ulp(d.abs().max(p.abs()).max(n.abs()));
+        (((n - d) - (d - p)).abs() <= tol).then(|| (f64::from(n) - f64::from(p)) * 0.5)
+    };
+    let gx = step(xi.checked_sub(1).and_then(|cx| at(cx, yi)), if xi + 1 < w { at(xi + 1, yi) } else { None });
+    let gy = step(yi.checked_sub(1).and_then(|cy| at(xi, cy)), if yi + 1 < h { at(xi, yi + 1) } else { None });
+    let (Some(gx), Some(gy)) = (gx, gy) else { return loose() };
+    let surface = f64::from(d) + gx * (x - (xi as f64 + 0.5)) + gy * (y - (yi as f64 + 0.5));
+    // On the surface (to the depths' precision) shows: a member drawn on a face.
+    let tol = 8.0 * f64::from(ulp(d)) + (gx.abs() + gy.abs()) * 1e-6;
+    z >= surface - tol
+}
+
+/// Draw a line one pixel wide; with a test, pixels behind a surface ([`line_shows`]) are left
+/// out.
 #[allow(clippy::too_many_arguments)]
-fn raster_line(a: (f64, f64, f64), b: (f64, f64, f64), rgb: [u8; 3], color: &mut [[u8; 4]], depth: &[f32], w: usize, h: usize, bias: Option<f32>) {
+fn raster_line(
+    a: (f64, f64, f64),
+    b: (f64, f64, f64),
+    rgb: [u8; 3],
+    color: &mut [[u8; 4]],
+    depth: &[f32],
+    w: usize,
+    h: usize,
+    test: Option<&LineTest>,
+) {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let steps = dx.abs().max(dy.abs()).ceil();
     if !steps.is_finite() || steps > 1e6 {
@@ -1433,8 +1518,8 @@ fn raster_line(a: (f64, f64, f64), b: (f64, f64, f64), rgb: [u8; 3], color: &mut
             continue;
         }
         let i = yi * w + xi;
-        if let Some(bias) = bias
-            && depth.get(i).is_some_and(|d| (z as f32) + bias < *d)
+        if let Some(t) = test
+            && !line_shows(depth, w, h, x, y, z, t)
         {
             continue;
         }
@@ -1575,6 +1660,63 @@ mod tests {
         let sunny = -away * 2.5 + Vec3::new(0.0, 0.0, 0.001);
         assert!(map.lit(behind) < 0.2, "{}", map.lit(behind));
         assert!(map.lit(sunny) > 0.9, "{}", map.lit(sunny));
+    }
+
+    /// A 100' square slab's top (z 0) and three made-up 2"-wide runs across it as line
+    /// objects: one 2" under its top, one on it and one 2" over it; whatever else the scene
+    /// holds (a far post) makes it deep.
+    fn slab_and_runs() -> Scene {
+        let mut s = Scene::default();
+        let side = 1200.0;
+        let c = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(side, 0.0, 0.0), Vec3::new(side, side, 0.0), Vec3::new(0.0, side, 0.0)];
+        let grey = Rgb(200, 200, 200);
+        s.tris.push(Tri::plain([c[0], c[1], c[2]], grey));
+        s.tris.push(Tri::plain([c[0], c[2], c[3]], grey));
+        // A post far off the slab: 400' of depth in the scene.
+        let (q, t) = (Vec3::new(-4800.0, -4800.0, 0.0), 24.0);
+        s.tris.push(Tri::plain([q, q + Vec3::new(t, 0.0, 0.0), q + Vec3::new(t, 0.0, 600.0)], grey));
+        for (k, (z, rgb)) in [(-2.0, Rgb(255, 0, 255)), (0.0, Rgb(0, 200, 0)), (2.0, Rgb(0, 0, 255))].into_iter().enumerate() {
+            for j in 0..6 {
+                let y = 100.0 + (k * 6 + j) as f64 * 55.0;
+                s.lines.push(Line3 {
+                    a: Vec3::new(60.0, y, z),
+                    b: Vec3::new(side - 60.0, y, z),
+                    color: rgb,
+                    edge: false,
+                    faint: false,
+                    weight: 0,
+                    alpha: 255,
+                });
+            }
+        }
+        s
+    }
+
+    fn pixels_of(r: &Raster, rgb: Rgb) -> usize {
+        r.rgba.chunks(4).filter(|p| p[..3] == [rgb.0, rgb.1, rgb.2]).count()
+    }
+
+    #[test]
+    fn a_member_just_behind_a_surface_is_hidden_however_coarse_the_pixels() {
+        let s = slab_and_runs();
+        let lit = crate::light::Lighting::of(&cadaddy_doc::Drawing::new_imperial(), &Space::Model);
+        let (under, on, over) = (Rgb(255, 0, 255), Rgb(0, 200, 0), Rgb(0, 0, 255));
+        // Parallel from above at a slant, the whole scene in 200 px: pixels of about 3', a
+        // pixel and a half of slack (the edges') some 5'; perspective from 60' over the slab.
+        let parallel = fit(&s, Projection::new(Vec3::new(-1.0, -1.0, 0.75)), 200, 150).expect("a view");
+        let eye = ShadeView::perspective(Vec3::new(-240.0, -240.0, 720.0), Vec3::new(600.0, 600.0, 0.0), 1.2, 12.0, 200, 150).expect("a view");
+        for (name, v) in [("parallel", parallel), ("perspective", eye)] {
+            for style in [VisualStyle::Shaded, VisualStyle::Realistic] {
+                let r = rasterize_lit(&s, &v, style, Rgb(255, 255, 255), Some(&lit));
+                let (u, o, a) = (pixels_of(&r, under), pixels_of(&r, on), pixels_of(&r, over));
+                assert_eq!(u, 0, "{name} {style:?}: the runs under the slab's top show ({u} px)");
+                assert!(o > 100 && a > 100, "{name} {style:?}: the runs on and over it show ({o}, {a} px)");
+            }
+            let r = crate::bimview::rasterize_bim(&s, &v, Rgb(255, 255, 255), &crate::bimview::BimShade::default());
+            let (u, o, a) = (pixels_of(&r, under), pixels_of(&r, on), pixels_of(&r, over));
+            assert_eq!(u, 0, "{name} bim: the runs under the slab's top show ({u} px)");
+            assert!(o > 100 && a > 100, "{name} bim: the runs on and over it show ({o}, {a} px)");
+        }
     }
 
     #[test]

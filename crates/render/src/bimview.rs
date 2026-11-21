@@ -289,6 +289,12 @@ fn pen_of(l: &Line3, o: &BimShade) -> f64 {
 
 /// Each pixel of the segment `a`–`b` (pixel x, y, depth): `(index, depth)`.
 fn walk(a: (f64, f64, f64), b: (f64, f64, f64), w: usize, h: usize, mut f: impl FnMut(usize, f32)) {
+    walk_at(a, b, w, h, |k, _, _, z| f(k, z as f32));
+}
+
+/// Each pixel of the segment `a`–`b` (pixel x, y, depth): `(index, x, y, depth)` with the point
+/// itself (not rounded to the pixel).
+fn walk_at(a: (f64, f64, f64), b: (f64, f64, f64), w: usize, h: usize, mut f: impl FnMut(usize, f64, f64, f64)) {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let steps = dx.abs().max(dy.abs()).ceil();
     if !steps.is_finite() || steps > 1e6 {
@@ -301,7 +307,7 @@ fn walk(a: (f64, f64, f64), b: (f64, f64, f64), w: usize, h: usize, mut f: impl 
         if x < 0.0 || y < 0.0 || x >= w as f64 || y >= h as f64 {
             continue;
         }
-        f(y as usize * w + x as usize, z as f32);
+        f(y as usize * w + x as usize, x, y, z);
     }
 }
 
@@ -471,10 +477,11 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
         let ink = |l: &Line3| [f64::from(l.color.0), f64::from(l.color.1), f64::from(l.color.2)];
         draw_weighted(scene.lines.iter().filter(|l| !l.edge && weighted(l)), v, w, h, &depth, bias, &mut color, |l| pen_of(l, o), ink);
     }
+    let member = v.member_test(range);
     for l in scene.lines.iter().filter(|l| !l.edge && !weighted(l) && !see_through(l)) {
         let lc = [f64::from(l.color.0), f64::from(l.color.1), f64::from(l.color.2)];
-        walk(v.screen_line(l.a), v.screen_line(l.b), w, h, |k, z| {
-            if depth.get(k).is_some_and(|d| z + bias >= *d)
+        walk_at(v.line_end(l.a, &member), v.line_end(l.b, &member), w, h, |k, x, y, z| {
+            if crate::shade::line_shows(&depth, w, h, x, y, z, &member)
                 && let Some(c) = color.get_mut(k)
             {
                 *c = lc;
