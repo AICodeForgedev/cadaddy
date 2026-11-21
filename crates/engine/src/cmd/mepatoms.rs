@@ -42,6 +42,7 @@ pub(crate) mod place;
 pub(crate) mod splices;
 pub(crate) mod supportfollow;
 pub(crate) mod supports;
+pub(crate) mod wirefollow;
 
 /// The rules data.
 const RULES: &str = include_str!("mepatoms.json");
@@ -67,6 +68,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{handle, limit?: elements (2000)} → {from, breaker?: {handle, type, trip_a, poles, load, panel, source_row} (its circuit's breaker in the panel), path: [{handle, kind, item, size, circuit}], source: {handle, kind, tag}?, upstream: [{handle, tag}] (gear above the panel), circuit?: {system, name, source} (a fire alarm element's circuit), length_ft (raceway or cable on the path)}: from a device (or any piece) back to its panel through its box, raceway or cable, then up the feeders; a fire alarm device along its own circuit's cable to the power supply or control panel that circuit leaves, then up to the panel")
             .noundo(),
     ]
+    .into_iter()
+    .chain(wirefollow::specs())
+    .collect()
 }
 
 // ─── Rules ───────────────────────────────────────────────────────────────────
@@ -1593,6 +1597,11 @@ pub fn support_check(d: &Drawing) -> serde_json::Value {
     supportfollow::check(d).json()
 }
 
+/// The check that every wire lies inside its run's sticks end to end (Q6851), as JSON.
+pub fn wire_check(d: &Drawing) -> serde_json::Value {
+    wirefollow::check(d).json()
+}
+
 pub(crate) fn stored(d: &Drawing) -> Option<Index> {
     d.embedded.get(INDEX_FILE).and_then(|b| Index::from_bytes(b))
 }
@@ -1656,6 +1665,11 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
         (Some(b), Ok(st)) if uid.is_none_or(|u| u == st.uid) && !std::sync::Arc::ptr_eq(b, &st.doc) => supportfollow::touched_supports(b, &st.doc),
         _ => Default::default(),
     };
+    // And the wires it made or moved itself (Q6851).
+    let hand_wires = match (before, s.state()) {
+        (Some(b), Ok(st)) if uid.is_none_or(|u| u == st.uid) && !std::sync::Arc::ptr_eq(b, &st.doc) => wirefollow::touched_wires(b, &st.doc),
+        _ => Default::default(),
+    };
     // First the boxes follow the devices the command moved (Q6725): the index takes them in.
     follow::after_command(s, before, uid);
     // Then each box the command could have changed takes its devices' circuits (Q6807).
@@ -1675,6 +1689,8 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
     }
     // A stick laid again, made or taken away: its raceway's supports laid again on it (Q6819).
     supportfollow::after_command(s, before, &hand);
+    // A run's sticks laid again, made or taken away: its wires laid again along them (Q6851).
+    wirefollow::after_command(s, before, &hand_wires);
     // The firestops follow the crossings of the runs and rated walls it changed (Q6781).
     super::tradeatoms::firestops_after_command(s, Some(before), uid);
     let Ok(st) = s.state() else { return };
