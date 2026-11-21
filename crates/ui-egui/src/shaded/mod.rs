@@ -3121,8 +3121,16 @@ mod tests {
         let dir = Vec3::new(0.0, -t.cos(), t.sin());
         let up = Vec3::new(0.0, t.sin(), t.cos());
         let cy = 3.0 + (3.0 - 5.0 * t.sin()) / t.cos();
-        let view =
-            ShadeView { dir, right: Vec3::new(1.0, 0.0, 0.0), up, center: cadaddy_geom::Vec2::new(2.0, cy), height: 6.0, width_px: w, height_px: h };
+        let view = ShadeView {
+            dir,
+            right: Vec3::new(1.0, 0.0, 0.0),
+            up,
+            center: cadaddy_geom::Vec2::new(2.0, cy),
+            height: 6.0,
+            width_px: w,
+            height_px: h,
+            eye: None,
+        };
         let rs = egui_kittest::wgpu::create_render_state(egui_kittest::wgpu::default_wgpu_setup(), Default::default());
         let (device, queue) = (&rs.device, &rs.queue);
         let bg = Rgb(255, 255, 255);

@@ -1,7 +1,8 @@
 //! CAMERA: placed cameras. A camera stands at a point, looks at a target through a lens, and
 //! keeps a named view (the VIEW table's camera views): restoring it (`camera.view`, or VIEW) looks
 //! from the camera. Its glyph shows in model space while CAMERADISPLAY is 1, which CAMERA turns
-//! on. CADaddy's 3D views are parallel, so the view shows what the lens frames at the target.
+//! on. CADaddy's 3D views are parallel, so the view shows what the lens frames at the target;
+//! RENDER from it traces the camera's perspective (from where it stands, through its lens).
 
 use cadaddy_doc::{NamedView, ViewCamera};
 use cadaddy_geom::view3::{self, Projection};

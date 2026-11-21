@@ -2,7 +2,7 @@
 //! ([`cadaddy_render::trace`]), lit by the drawing's sun, sky and lights through its materials.
 
 use cadaddy_doc::Space;
-use cadaddy_geom::Vec2;
+use cadaddy_geom::{Vec2, Vec3};
 use cadaddy_render::shade::{Scene, ShadeView, fit, scene};
 use cadaddy_render::trace::{MAX_BOUNCES, MAX_SAMPLES, Preset, Render, TraceOptions, encode, pixel_budget};
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("render", "Render", run_render)
             .menu(&["View", "Render", "Render"])
             .alias(&["rr"])
-            .params("{force?: bool (replace an existing file; otherwise it is refused), preset?: draft|medium|high, samples? (1 to 4096), bounces?, width?, height? (pixels; the view's size; at most 4096 × 4096 pixels in all), denoise? (true), output?: path (.png or .jpg), path?: same as output, crop?: [[x0,y0],[x1,y1]] (pixels)} → {width, height, samples, seconds, secondsPerSample, output?}")
+            .params("{force?: bool (replace an existing file; otherwise it is refused), preset?: draft|medium|high, samples? (1 to 4096), bounces?, width?, height? (pixels; the view's size; at most 4096 × 4096 pixels in all), denoise? (true), output?: path (.png or .jpg), path?: same as output, crop?: [[x0,y0],[x1,y1]] (pixels)} → {width, height, samples, seconds, secondsPerSample, projection: perspective (a camera's view on screen: from the camera, through its lens)|parallel, output?}")
             .noundo(),
         CommandSpec::new("rendercrop", "Render Region", run_rendercrop)
             .menu(&["View", "Render", "Render Region"])
@@ -70,6 +70,26 @@ fn view_of(s: &Session, w: Option<u32>, h: Option<u32>) -> Result<(ShadeView, u3
     let proj = st.projection();
     let v = st.view();
     Ok((ShadeView::new(proj, v.center, v.height, w, h), w, h))
+}
+
+/// The perspective of the camera whose view is on screen (`camera.view`, VIEW), at `w` × `h`
+/// pixels: the view still looks along the camera's view, centred where it was restored. `None`
+/// for any other view (panned or turned off it, or not a camera's).
+fn camera_view(s: &Session, w: u32, h: u32) -> Result<Option<ShadeView>> {
+    let st = s.state()?;
+    if st.space != Space::Model || st.mspace.is_some() {
+        return Ok(None);
+    }
+    let (dir, center) = (st.view_dir.normalized(), st.view().center);
+    Ok(st.doc.views.iter().find_map(|v| {
+        let c = v.camera?;
+        let same_dir = v.dir.map_or(Vec3::Z, Vec3::normalized).dot(dir) > 1.0 - 1e-9;
+        let same_center = (v.center - center).len() <= 1e-6 * v.height.max(1.0);
+        if !(v.layout.is_none() && same_dir && same_center) {
+            return None;
+        }
+        ShadeView::perspective(c.position, c.target, c.field_of_view(), c.distance() * 1e-3, w, h)
+    }))
 }
 
 /// Read a sample count, bounce count and preset.
@@ -165,11 +185,15 @@ fn render(s: &mut Session, p: &Value, crop: Option<Crop>) -> Result<Value> {
         return Err(other("There is nothing to render: no surfaces in the view."));
     }
     let view = traced_view(s, view, &sc, w, h)?;
-    // The region, in pixels of the view traced.
+    // The region, in pixels of the view traced (a camera's perspective frames at its target what
+    // its view on screen frames).
     opts.crop = crop.map(|c| match c {
         Crop::Pixels(x0, y0, x1, y1) => (x0, y0, x1, y1),
         Crop::Corners(a, b) => crop_pixels(&view, a, b),
     });
+    // A camera's view is traced in its perspective, from where it stands.
+    let camera = camera_view(s, w, h)?;
+    let view = camera.unwrap_or(view);
     if let Some((x0, y0, x1, y1)) = opts.crop
         && (x0 >= x1.min(w) || y0 >= y1.min(h))
     {
@@ -186,7 +210,8 @@ fn render(s: &mut Session, p: &Value, crop: Option<Crop>) -> Result<Value> {
         r.pass();
     }
     let image = Arc::new(r.image());
-    let out = json!({ "width": w, "height": h, "samples": r.samples, "seconds": r.seconds, "secondsPerSample": r.seconds_per_sample() });
+    let projection = if camera.is_some() { "perspective" } else { "parallel" };
+    let out = json!({ "width": w, "height": h, "samples": r.samples, "seconds": r.seconds, "secondsPerSample": r.seconds_per_sample(), "projection": projection });
     let serial = s.last_render.as_ref().map_or(1, |l| l.serial + 1);
     s.last_render = Some(RenderResult { image, samples: r.samples, seconds: r.seconds, seconds_per_sample: r.seconds_per_sample(), serial });
     let mut out = out;

@@ -766,7 +766,7 @@ pub(crate) fn render_png(
     if !keep_in.is_empty() {
         let tris = std::mem::take(&mut sc.tris);
         for t in tris {
-            let poly = super::verify::clip_tri(&t.p, &keep_in);
+            let poly = cadaddy_render::clip::clip_tri(&t.p, &keep_in);
             for k in 1..poly.len().saturating_sub(1) {
                 if let (Some(a), Some(b), Some(c)) = (poly.first(), poly.get(k), poly.get(k + 1)) {
                     sc.tris.push(Tri::plain([*a, *b, *c], t.color));
@@ -775,7 +775,7 @@ pub(crate) fn render_png(
         }
         let lines = std::mem::take(&mut sc.lines);
         for l in lines {
-            if let Some((a, b)) = super::verify::keep_seg(l.a, l.b, &keep_in) {
+            if let Some((a, b)) = cadaddy_render::clip::keep_seg(l.a, l.b, &keep_in) {
                 sc.lines.push(cadaddy_render::shade::Line3 { a, b, ..l });
             }
         }

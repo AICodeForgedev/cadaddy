@@ -452,7 +452,7 @@ pub(crate) fn push_line(s: &mut Scene, l: Line3) {
 
 /// How a shaded view looks at the drawing: the view plane's axes (as [`Projection`]: `dir`
 /// towards the viewer), the point of the plane at the image's centre and the plane's height the
-/// image shows.
+/// image shows; a perspective view's eye.
 #[derive(Clone, Copy, Debug)]
 pub struct ShadeView {
     pub dir: Vec3,
@@ -462,6 +462,17 @@ pub struct ShadeView {
     pub height: f64,
     pub width_px: u32,
     pub height_px: u32,
+    /// `Some`: a perspective view from this eye, the image the view plane one unit in front of
+    /// it (`center` and `height` on that plane); `None`: a parallel view.
+    pub eye: Option<Eye>,
+}
+
+/// A perspective view's eye ([`ShadeView::eye`]): where it stands, and how far in front of it
+/// (drawing units) the view starts: what is nearer, and all behind it, is left out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Eye {
+    pub at: Vec3,
+    pub near: f64,
 }
 
 /// Largest raster side.
@@ -474,16 +485,191 @@ impl ShadeView {
             Some(p) => (p.dir, p.right, p.up),
             None => (Vec3::Z, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
         };
-        ShadeView { dir, right, up, center, height, width_px: width_px.clamp(1, MAX_SIDE), height_px: height_px.clamp(1, MAX_SIDE) }
+        ShadeView { dir, right, up, center, height, width_px: width_px.clamp(1, MAX_SIDE), height_px: height_px.clamp(1, MAX_SIDE), eye: None }
     }
 
-    /// A world point on the image: pixel x, y (down) and depth (larger is nearer the viewer).
-    pub(crate) fn screen(&self, p: Vec3) -> (f64, f64, f64) {
-        let px = self.height / f64::from(self.height_px);
-        let x = (p.dot(self.right) - self.center.x) / px + f64::from(self.width_px) / 2.0;
-        let y = f64::from(self.height_px) / 2.0 - (p.dot(self.up) - self.center.y) / px;
-        (x, y, p.dot(self.dir))
+    /// A perspective view from `eye` looking at `target`, `fov` radians across the image's
+    /// width, seeing from `near` (drawing units) in front of the eye on; world Z up on the image
+    /// (looking straight down: world Y up). `None` when the eye is on the target or a number
+    /// isn't usable.
+    pub fn perspective(eye: Vec3, target: Vec3, fov: f64, near: f64, width_px: u32, height_px: u32) -> Option<ShadeView> {
+        let to = eye - target;
+        let dir = to.normalized();
+        let usable = eye.is_finite() && to.len() > 0.0 && dir.is_finite() && fov.is_finite() && near.is_finite() && near > 0.0;
+        if !usable || !(1e-6..std::f64::consts::PI - 1e-6).contains(&fov) {
+            return None;
+        }
+        let mut v = ShadeView::new(Projection::new(dir), Vec2::ZERO, 1.0, width_px, height_px);
+        v.height = 2.0 * (fov / 2.0).tan() * f64::from(v.height_px) / f64::from(v.width_px);
+        v.eye = Some(Eye { at: eye, near });
+        Some(v)
     }
+
+    /// The view plane's size of a pixel (a perspective view's: on the plane a unit away).
+    pub(crate) fn px(&self) -> f64 {
+        self.height / f64::from(self.height_px.max(1))
+    }
+
+    /// A world point on the image: pixel x, y (down) and depth (larger is nearer the viewer; a
+    /// perspective view's is one over the distance in front of the eye, which runs straight
+    /// across the image). A point not in front of a perspective view's eye has no place on it
+    /// (not finite): [`in_view`] leaves those out first.
+    pub(crate) fn screen(&self, p: Vec3) -> (f64, f64, f64) {
+        let px = self.px();
+        let (q, z) = match self.eye {
+            None => (p, p.dot(self.dir)),
+            Some(e) => {
+                let r = p - e.at;
+                let d = -r.dot(self.dir);
+                if d.is_nan() || d <= 0.0 {
+                    return (f64::NAN, f64::NAN, f64::NAN);
+                }
+                (r * (1.0 / d), 1.0 / d)
+            }
+        };
+        let x = (q.dot(self.right) - self.center.x) / px + f64::from(self.width_px) / 2.0;
+        let y = f64::from(self.height_px) / 2.0 - (q.dot(self.up) - self.center.y) / px;
+        (x, y, z)
+    }
+
+    /// A line's end on the image, as [`ShadeView::screen`]; a perspective view brings it a
+    /// little nearer (by a share of its distance, a pixel and a half's slope and a fifth of a
+    /// percent) so an edge on its own face shows: there the depth test's slack
+    /// ([`ShadeView::line_slack`]) is none.
+    pub(crate) fn screen_line(&self, p: Vec3) -> (f64, f64, f64) {
+        let (x, y, z) = self.screen(p);
+        match self.eye {
+            None => (x, y, z),
+            Some(_) => (x, y, z * (1.0 + self.px() * 1.5 + 2e-3)),
+        }
+    }
+
+    /// How far behind the nearest surface (in [`ShadeView::screen`] depth) a line still shows,
+    /// for surfaces `range` deep: a parallel view's slack for edges on their own faces; none in
+    /// a perspective view ([`ShadeView::screen_line`]).
+    pub(crate) fn line_slack(&self, range: f64) -> f32 {
+        match self.eye {
+            None => (range * 2e-3 + self.px() * 1.5) as f32,
+            Some(_) => 0.0,
+        }
+    }
+
+    /// The direction from `p` towards the viewer: a parallel view's `dir`; towards a
+    /// perspective view's eye.
+    pub(crate) fn toward_viewer(&self, p: Vec3) -> Vec3 {
+        match self.eye {
+            None => self.dir,
+            Some(e) => Some((e.at - p).normalized()).filter(|t| t.is_finite()).unwrap_or(self.dir),
+        }
+    }
+
+    /// The half-spaces `n · p >= c` a perspective view sees: in front of its near plane and
+    /// inside the four sides of its pyramid (two pixels wider than the image); none for a
+    /// parallel view.
+    pub fn frustum(&self) -> Option<[(Vec3, f64); 5]> {
+        let e = self.eye?;
+        let fwd = self.dir * -1.0;
+        let margin = 2.0 * self.px();
+        let half_h = self.height / 2.0 + margin;
+        let half_w = self.height / 2.0 * f64::from(self.width_px) / f64::from(self.height_px.max(1)) + margin;
+        let (l, r) = (self.center.x - half_w, self.center.x + half_w);
+        let (b, t) = (self.center.y - half_h, self.center.y + half_h);
+        let side = |n: Vec3| (n, n.dot(e.at));
+        Some([
+            (fwd, fwd.dot(e.at) + e.near),
+            side(self.right - fwd * l),
+            side(fwd * r - self.right),
+            side(self.up - fwd * b),
+            side(fwd * t - self.up),
+        ])
+    }
+
+    /// The weights of a surface point on its triangle from its weights `b` on the image
+    /// (`s`: the corners on the image): a perspective view's differ (the image shrinks what is
+    /// farther).
+    pub(crate) fn surface_weights(&self, s: &[(f64, f64, f64); 3], b: [f64; 3]) -> [f64; 3] {
+        if self.eye.is_none() {
+            return b;
+        }
+        let w = [b[0] * s[0].2, b[1] * s[1].2, b[2] * s[2].2];
+        let sum = w[0] + w[1] + w[2];
+        if sum.is_finite() && sum > 0.0 { w.map(|x| x / sum) } else { b }
+    }
+}
+
+/// What a view sees of `scene`: all of it in a parallel view; in a perspective view what is in
+/// its [`ShadeView::frustum`] ([`clip_scene`]).
+pub fn in_view<'a>(scene: &'a Scene, v: &ShadeView) -> std::borrow::Cow<'a, Scene> {
+    match v.frustum() {
+        Some(planes) => clip_scene(scene, &planes),
+        None => std::borrow::Cow::Borrowed(scene),
+    }
+}
+
+/// The part of `scene` in every half-space `n · p >= c` of `planes` (a camera's view, a box):
+/// the triangles and lines crossing a plane cut (a cut triangle keeps its material and its
+/// texture coordinates where it is cut; the scene's baked light, by triangle, goes when any is
+/// cut or left out). Borrowed when all of it is inside.
+pub fn clip_scene<'a>(scene: &'a Scene, planes: &[(Vec3, f64)]) -> std::borrow::Cow<'a, Scene> {
+    use std::borrow::Cow;
+    let inside = |p: &Vec3| planes.iter().all(|(n, c)| n.dot(*p) >= *c);
+    if scene.tris.iter().all(|t| t.p.iter().all(inside)) && scene.lines.iter().all(|l| inside(&l.a) && inside(&l.b)) {
+        return Cow::Borrowed(scene);
+    }
+    let mut out = Scene { surfaces: scene.surfaces.clone(), textures: scene.textures.clone(), lighting: scene.lighting.clone(), ..Scene::default() };
+    for (i, t) in scene.tris.iter().enumerate() {
+        let owner = scene.owners.get(i).copied();
+        if t.p.iter().all(inside) {
+            out.tris.push(*t);
+            out.owners.extend(owner);
+            continue;
+        }
+        let poly = crate::clip::clip_tri(&t.p, planes);
+        let uv = |q: Vec3| {
+            let w = weights3(&t.p, q);
+            [0, 1].map(|k| (f64::from(t.uv[0][k]) * w[0] + f64::from(t.uv[1][k]) * w[1] + f64::from(t.uv[2][k]) * w[2]) as f32)
+        };
+        for k in 1..poly.len().saturating_sub(1) {
+            if let (Some(a), Some(b), Some(c)) = (poly.first(), poly.get(k), poly.get(k + 1)) {
+                out.tris.push(Tri { p: [*a, *b, *c], uv: [uv(*a), uv(*b), uv(*c)], ..*t });
+                out.owners.extend(owner);
+            }
+        }
+    }
+    for (i, l) in scene.lines.iter().enumerate() {
+        if let Some((a, b)) = crate::clip::keep_seg(l.a, l.b, planes) {
+            out.lines.push(Line3 { a, b, ..*l });
+            out.line_owners.extend(scene.line_owners.get(i).copied());
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The weights of point `q` (on the triangle's plane) on triangle `p`.
+fn weights3(p: &[Vec3; 3], q: Vec3) -> [f64; 3] {
+    let n = (p[1] - p[0]).cross(p[2] - p[0]);
+    let nn = n.dot(n);
+    if !(nn.is_finite() && nn > 1e-300) {
+        return [1.0, 0.0, 0.0];
+    }
+    let w1 = (q - p[0]).cross(p[2] - p[0]).dot(n) / nn;
+    let w2 = (p[1] - p[0]).cross(q - p[0]).dot(n) / nn;
+    [1.0 - w1 - w2, w1, w2]
+}
+
+/// The depth buffer and pixel size screen-space occlusion ([`crate::ao`]) works with: a
+/// parallel view's own; a perspective view's depths as distances in front of the eye (negated:
+/// larger is nearer) and its pixel's size at the middle distance it sees.
+pub(crate) fn ao_depth<'a>(v: &ShadeView, depth: &'a [f32]) -> (std::borrow::Cow<'a, [f32]>, f64) {
+    use std::borrow::Cow;
+    if v.eye.is_none() {
+        return (Cow::Borrowed(depth), v.px());
+    }
+    let lin: Vec<f32> = depth.iter().map(|z| if z.is_finite() && *z > 0.0 { -1.0 / z } else { f32::NEG_INFINITY }).collect();
+    let mut seen: Vec<f32> = lin.iter().copied().filter(|z| z.is_finite()).collect();
+    let mid = seen.len() / 2;
+    let d = if seen.is_empty() { 1.0 } else { f64::from(-*seen.select_nth_unstable_by(mid, f32::total_cmp).1) };
+    (Cow::Owned(lin), v.px() * d)
 }
 
 /// A view through `p` (`None`: the plan) fitting everything `scene` holds into a `w` × `h`
@@ -561,6 +747,8 @@ pub fn rasterize(scene: &Scene, v: &ShadeView, style: VisualStyle, bg: Rgb) -> R
 /// [`rasterize`] lit by `lit` in place of the scene's own lighting (the live view's, with the
 /// render environment applied).
 pub fn rasterize_lit(scene: &Scene, v: &ShadeView, style: VisualStyle, bg: Rgb, lit: Option<&crate::light::Lighting>) -> Raster {
+    let seen = in_view(scene, v);
+    let scene = seen.as_ref();
     if style == VisualStyle::Realistic
         && let Some(lit) = lit
     {
@@ -594,7 +782,7 @@ pub fn rasterize_lit(scene: &Scene, v: &ShadeView, style: VisualStyle, bg: Rgb, 
                     return None;
                 }
                 let n = n * (1.0 / len);
-                let n = if n.dot(v.dir) < 0.0 { -n } else { n };
+                let n = if n.dot(v.toward_viewer((t.p[0] + t.p[1] + t.p[2]) * (1.0 / 3.0))) < 0.0 { -n } else { n };
                 let rgb = if style == VisualStyle::Hidden {
                     [bg.0, bg.1, bg.2]
                 } else {
@@ -647,9 +835,8 @@ pub fn rasterize_lit(scene: &Scene, v: &ShadeView, style: VisualStyle, bg: Rgb, 
     #[cfg(target_arch = "wasm32")]
     color.chunks_mut(BAND * w).zip(depth.chunks_mut(BAND * w)).enumerate().for_each(draw_band);
     // Lines: tested against the surfaces with a little slack, so edges on a face show.
-    let px = v.height / f64::from(v.height_px);
     let range = if zmax > zmin { zmax - zmin } else { 1.0 };
-    let bias = (range * 2e-3 + px * 1.5) as f32;
+    let bias = v.line_slack(range);
     let edges = matches!(style, VisualStyle::Wireframe | VisualStyle::Hidden | VisualStyle::ShadedEdges | VisualStyle::Wireframe2d);
     let dark = if bg.luma() > 0.5 { Rgb(40, 40, 40) } else { Rgb(20, 20, 20) };
     for l in &scene.lines {
@@ -661,7 +848,7 @@ pub fn rasterize_lit(scene: &Scene, v: &ShadeView, style: VisualStyle, bg: Rgb, 
             (true, false) => dark,
             _ => l.color,
         };
-        let (a, b) = (v.screen(l.a), v.screen(l.b));
+        let (a, b) = (v.screen_line(l.a), v.screen_line(l.b));
         raster_line(a, b, [c.0, c.1, c.2], &mut color, &depth, w, h, if faces { Some(bias) } else { None });
     }
     let rgba: Vec<u8> = color.into_iter().flatten().collect();
@@ -707,6 +894,10 @@ enum SunShadows {
 
 impl SunShadows {
     fn new(scene: &Scene, v: &ShadeView, sun: Vec3) -> Option<SunShadows> {
+        // Cascades split a parallel view's depth; a perspective view's shadows come from one map.
+        if v.eye.is_some() {
+            return ShadowMap::new(scene, sun).map(SunShadows::Whole);
+        }
         let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(f64::MIN, f64::MIN, f64::MIN));
         for p in scene.tris.iter().filter(|t| scene.surfaces.get(t.mat as usize).is_none_or(|s| s.opacity > 0.5)).flat_map(|t| t.p) {
             lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
@@ -1022,7 +1213,7 @@ fn realistic_with(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting, ca
                 return None;
             }
             let n = n * (1.0 / len);
-            let n = if n.dot(view_dir) < 0.0 { -n } else { n };
+            let n = if n.dot(v.toward_viewer((t.p[0] + t.p[1] + t.p[2]) * (1.0 / 3.0))) < 0.0 { -n } else { n };
             let ys = s.map(|p| p.1);
             let y0 = ys.iter().copied().fold(f64::INFINITY, f64::min).floor().max(0.0);
             let y1 = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max).ceil().min(h as f64);
@@ -1055,7 +1246,7 @@ fn realistic_with(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting, ca
         // Its back is the side seen when the corners turn clockwise from here.
         let back = (tri.p[1] - tri.p[0]).cross(tri.p[2] - tri.p[0]).dot(n) < 0.0;
         let baked = scene.baked.as_ref().and_then(|bk| bk.at(ti, b[1], b[2], back));
-        let mut c = shade_occluded(lit, p, n, view_dir, &surface, sun, baked, open);
+        let mut c = shade_occluded(lit, p, n, v.toward_viewer(p), &surface, sun, baked, open);
         if let Some(fog) = &lit.fog {
             c = apply_fog(c, (front - p.dot(view_dir)) as f32, fog);
         }
@@ -1095,14 +1286,14 @@ fn realistic_with(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting, ca
     #[cfg(target_arch = "wasm32")]
     depth.chunks_mut(BAND * w).zip(owner.chunks_mut(BAND * w)).enumerate().for_each(visible);
     // 2. How open each pixel is to the sky.
-    let px = v.height / f64::from(v.height_px);
     let open = if lit.ao > 0.0 {
         let normal = |i: usize| {
             let t = tris.get(*owner.get(i)? as usize)?;
             Some([t.n.dot(v.right), t.n.dot(v.up), t.n.dot(view_dir)])
         };
         let reach = crate::light::ao_reach(lit.ao_radius, scene_diag(scene));
-        crate::ao::occlusion(&depth, normal, w, h, px, reach, lit.ao)
+        let (ao_z, px) = ao_depth(v, &depth);
+        crate::ao::occlusion(&ao_z, normal, w, h, px, reach, lit.ao)
     } else {
         Vec::new()
     };
@@ -1113,7 +1304,7 @@ fn realistic_with(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting, ca
             let Some(t) = owner.get(i).filter(|o| **o != NONE).and_then(|o| tris.get(*o as usize)) else { continue };
             let Some(tri) = scene.tris.get(t.tri) else { continue };
             let Some(b) = weights(&t.s, x, y) else { continue };
-            let (rgb, _) = pixel(t.tri, tri, t.n, b, open.get(i).copied().unwrap_or(1.0));
+            let (rgb, _) = pixel(t.tri, tri, t.n, v.surface_weights(&t.s, b), open.get(i).copied().unwrap_or(1.0));
             *c = [rgb[0], rgb[1], rgb[2], 255];
         }
     };
@@ -1142,7 +1333,7 @@ fn realistic_with(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting, ca
                     return;
                 }
                 let Some(b) = weights(&t.s, x, y) else { return };
-                let (rgb, opacity) = pixel(t.tri, tri, t.n, b, 1.0);
+                let (rgb, opacity) = pixel(t.tri, tri, t.n, v.surface_weights(&t.s, b), 1.0);
                 if let Some(c) = cband.get_mut(k) {
                     let a = opacity.clamp(0.0, 1.0);
                     let mix = |o: u8, n: u8| (f32::from(o) * (1.0 - a) + f32::from(n) * a).round() as u8;
@@ -1161,9 +1352,9 @@ fn realistic_with(scene: &Scene, v: &ShadeView, lit: &crate::light::Lighting, ca
         color.chunks_mut(BAND * w).zip(depth.chunks(BAND * w)).enumerate().for_each(glass);
     }
     // Line objects on top (surface edges are not drawn in this style).
-    let bias = (px * 1.5) as f32;
+    let bias = v.line_slack(0.0);
     for l in scene.lines.iter().filter(|l| !l.edge) {
-        let (a, b) = (v.screen(l.a), v.screen(l.b));
+        let (a, b) = (v.screen_line(l.a), v.screen_line(l.b));
         raster_line(a, b, [l.color.0, l.color.1, l.color.2], &mut color, &depth, w, h, Some(bias));
     }
     let rgba: Vec<u8> = color.into_iter().flatten().collect();
@@ -1731,6 +1922,7 @@ mod tests {
             height: 30.0,
             width_px: 240,
             height_px: 60,
+            eye: None,
         };
         (s, v)
     }
@@ -1848,7 +2040,16 @@ mod tests {
         let up = Vec3::new(0.0, t.sin(), t.cos());
         // The front of the seen box is its top edge at the view's foot: depth (3 - (cy - 3) cos t) / sin t.
         let cy = 3.0 + (3.0 - 5.0 * t.sin()) / t.cos();
-        let view = ShadeView { dir, right: Vec3::new(1.0, 0.0, 0.0), up, center: Vec2::new(2.0, cy), height: 6.0, width_px: 1920, height_px: 1080 };
+        let view = ShadeView {
+            dir,
+            right: Vec3::new(1.0, 0.0, 0.0),
+            up,
+            center: Vec2::new(2.0, cy),
+            height: 6.0,
+            width_px: 1920,
+            height_px: 1080,
+            eye: None,
+        };
         (scene, lit, view)
     }
 
@@ -1932,5 +2133,138 @@ mod tests {
         assert!(miss(cascaded) <= 0.05, "cascaded {cascaded:?} vs {truth:?}");
         assert!(miss(whole) > 0.05, "one map {whole:?} vs {truth:?}");
         assert!(miss(whole) > miss(cascaded) * 2.0);
+    }
+
+    /// The six faces of a 10 × 10 × 10 room (one colour a face) seen from inside.
+    fn room_inside() -> Scene {
+        let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let mut s = Scene::default();
+        let mut quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3, col: Rgb| {
+            s.tris.push(Tri::plain([a, b, c], col));
+            s.tris.push(Tri::plain([a, c, d], col));
+            for (p, q) in [(a, b), (b, c), (c, d), (d, a)] {
+                s.lines.push(Line3 { a: p, b: q, color: col, edge: true, faint: false, weight: 0, alpha: 255 });
+            }
+        };
+        quad(v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0), v(0.0, 10.0, 0.0), Rgb(120, 90, 60));
+        quad(v(0.0, 0.0, 10.0), v(10.0, 0.0, 10.0), v(10.0, 10.0, 10.0), v(0.0, 10.0, 10.0), Rgb(230, 230, 230));
+        quad(v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 0.0, 10.0), v(0.0, 0.0, 10.0), Rgb(200, 60, 60));
+        quad(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0), v(10.0, 10.0, 10.0), v(0.0, 10.0, 10.0), Rgb(60, 200, 60));
+        quad(v(0.0, 0.0, 0.0), v(0.0, 10.0, 0.0), v(0.0, 10.0, 10.0), v(0.0, 0.0, 10.0), Rgb(60, 60, 200));
+        quad(v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0), v(10.0, 10.0, 10.0), v(10.0, 0.0, 10.0), Rgb(200, 200, 60));
+        s
+    }
+
+    #[test]
+    fn a_perspective_view_projects_from_its_eye() {
+        // At (5, 2, 5) looking along +Y, 90° across a square image.
+        let v = ShadeView::perspective(Vec3::new(5.0, 2.0, 5.0), Vec3::new(5.0, 9.0, 5.0), std::f64::consts::FRAC_PI_2, 0.1, 200, 200).unwrap();
+        let near_eq = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // On the line of sight: the image's centre, whatever the distance; nearer is deeper.
+        let (x, y, z1) = v.screen(Vec3::new(5.0, 4.0, 5.0));
+        assert!(near_eq(x, 100.0) && near_eq(y, 100.0) && near_eq(z1, 0.5), "{x} {y} {z1}");
+        let (_, _, z2) = v.screen(Vec3::new(5.0, 10.0, 5.0));
+        assert!(z1 > z2, "nearer is larger");
+        // 45° to the right reaches the image's right edge at every distance (the same offset
+        // farther away is nearer the centre: what a parallel view can't show).
+        for d in [1.0, 4.0, 7.0] {
+            let (x, y, _) = v.screen(Vec3::new(5.0 + d, 2.0 + d, 5.0));
+            assert!(near_eq(x, 200.0) && near_eq(y, 100.0), "{d}: {x} {y}");
+        }
+        let (xa, _, _) = v.screen(Vec3::new(6.0, 4.0, 5.0));
+        let (xb, _, _) = v.screen(Vec3::new(6.0, 8.0, 5.0));
+        assert!(xa > xb && xb > 100.0, "{xa} {xb}");
+        // Up is world Z; behind the eye has no place.
+        assert!(v.screen(Vec3::new(5.0, 4.0, 6.0)).1 < 100.0);
+        assert!(!v.screen(Vec3::new(5.0, 1.0, 5.0)).0.is_finite());
+        // No view from an eye on its target, or with no field of view.
+        assert!(ShadeView::perspective(Vec3::ZERO, Vec3::ZERO, 1.0, 0.1, 10, 10).is_none());
+        assert!(ShadeView::perspective(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 0.0, 0.1, 10, 10).is_none());
+        assert!(ShadeView::perspective(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 1.0, 0.0, 10, 10).is_none());
+        assert!(ShadeView::perspective(Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 1.0, 0.1, 10, 10).is_none());
+        // Looking straight down works too (north up).
+        let down = ShadeView::perspective(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, 1.0, 0.1, 10, 10).unwrap();
+        assert!(down.screen(Vec3::new(0.0, 1.0, 0.0)).1 < 5.0);
+    }
+
+    #[test]
+    fn a_perspective_view_leaves_out_what_is_behind_or_beside_it() {
+        let s = room_inside();
+        // From the room's middle towards the far (+Y) wall: the floor, the ceiling and the walls
+        // round it are cut at the near plane and the pyramid's sides; the wall behind goes.
+        let v = ShadeView::perspective(Vec3::new(5.0, 5.0, 5.0), Vec3::new(5.0, 10.0, 5.0), 1.2, 0.25, 160, 120).unwrap();
+        let seen = in_view(&s, &v);
+        let planes = v.frustum().unwrap();
+        assert!(seen.tris.iter().flat_map(|t| t.p).all(|p| planes.iter().all(|(n, c)| n.dot(p) >= c - 1e-9)));
+        assert!(seen.lines.iter().flat_map(|l| [l.a, l.b]).all(|p| planes.iter().all(|(n, c)| n.dot(p) >= c - 1e-9)));
+        assert!(seen.tris.iter().all(|t| t.color != Rgb(200, 60, 60)), "the wall behind the eye is not drawn");
+        assert!(seen.tris.iter().any(|t| t.color == Rgb(60, 200, 60)), "the wall ahead is");
+        // A parallel view sees it all, as it was.
+        let flat = ShadeView::new(Projection::new(Vec3::new(0.0, -1.0, 0.0)), Vec2::new(5.0, 5.0), 12.0, 160, 120);
+        assert!(matches!(in_view(&s, &flat), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_clipped_scene_keeps_materials_texture_coordinates_and_owners() {
+        let mut s = Scene::default();
+        let t = Tri {
+            p: [Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0), Vec3::new(0.0, 4.0, 0.0)],
+            color: Rgb(1, 2, 3),
+            mat: 7,
+            uv: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        };
+        s.tris.push(t);
+        s.owners.push(Handle(42));
+        // Only x ≥ 2: a triangle with corners (2,0), (4,0), (2,2).
+        let kept = clip_scene(&s, &[(Vec3::new(1.0, 0.0, 0.0), 2.0)]);
+        assert_eq!(kept.tris.len(), kept.owners.len());
+        assert!(!kept.tris.is_empty() && kept.owners.iter().all(|o| *o == Handle(42)));
+        for k in kept.tris.iter() {
+            assert_eq!((k.mat, k.color), (7, Rgb(1, 2, 3)));
+            for (p, uv) in k.p.iter().zip(k.uv) {
+                assert!(p.x >= 2.0 - 1e-9);
+                assert!((f64::from(uv[0]) - p.x / 4.0).abs() < 1e-6 && (f64::from(uv[1]) - p.y / 4.0).abs() < 1e-6, "{p:?} {uv:?}");
+            }
+        }
+        // Wholly inside: the scene as it was.
+        assert!(matches!(clip_scene(&s, &[(Vec3::new(1.0, 0.0, 0.0), -1.0)]), std::borrow::Cow::Borrowed(_)));
+        assert!(clip_scene(&s, &[(Vec3::new(1.0, 0.0, 0.0), 9.0)]).tris.is_empty());
+    }
+
+    #[test]
+    fn inside_a_room_a_perspective_view_shows_its_walls_floor_and_ceiling() {
+        let mut s = room_inside();
+        let mut d = Drawing::new_metric();
+        d.sun.on = false;
+        s.lighting = Some(crate::light::Lighting::of(&d, &Space::Model));
+        let v = ShadeView::perspective(Vec3::new(5.0, 1.0, 5.0), Vec3::new(5.0, 10.0, 5.0), 1.6, 0.25, 160, 120).unwrap();
+        let bg = Rgb(255, 0, 255);
+        let at = |r: &Raster, x: u32, y: u32| {
+            let k = ((y * r.width + x) * 4) as usize;
+            [r.rgba[k], r.rgba[k + 1], r.rgba[k + 2]]
+        };
+        let hue = |c: [u8; 3]| {
+            let m = *c.iter().max().unwrap();
+            [c[0] == m, c[1] == m, c[2] == m]
+        };
+        for style in [VisualStyle::Shaded, VisualStyle::ShadedEdges, VisualStyle::Realistic] {
+            let r = rasterize(&s, &v, style, bg);
+            let bare = r.rgba.chunks(4).filter(|p| p[..3] == [255, 0, 255]).count();
+            assert_eq!(bare, 0, "{style:?}: every pixel is a surface of the room");
+            // Ahead the green wall; to the sides the blue and yellow walls, below the floor,
+            // above the ceiling (a parallel view along +Y shows only the far wall).
+            assert_eq!(hue(at(&r, 80, 60)), [false, true, false], "{style:?} centre");
+            assert_eq!(hue(at(&r, 1, 60)), [false, false, true], "{style:?} left");
+            let right = at(&r, 158, 60);
+            assert!(right[0] > right[2] && right[1] > right[2], "{style:?} right {right:?}");
+            let floor = at(&r, 80, 118);
+            assert!(floor[0] > floor[2], "{style:?} floor {floor:?}");
+            let ceiling = at(&r, 80, 1);
+            assert!(ceiling[0].abs_diff(ceiling[2]) < 30 && ceiling[1].abs_diff(ceiling[2]) < 30, "{style:?} ceiling {ceiling:?}");
+        }
+        let r = crate::bimview::rasterize_bim(&s, &v, bg, &crate::bimview::BimShade::default());
+        assert_eq!(r.rgba.chunks(4).filter(|p| p[..3] == [255, 0, 255]).count(), 0, "the BIM look too");
+        assert_eq!(hue(at(&r, 80, 60)), [false, true, false]);
+        assert_eq!(hue(at(&r, 1, 60)), [false, false, true]);
     }
 }
