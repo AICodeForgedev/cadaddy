@@ -3817,7 +3817,8 @@ fn plan_level_with(
     // Equipment and fixtures drawn on the plan (a through-wall unit, a tub, a counter, a tag's
     // frame) pair up like walls: a pair in an outline holding lettering, a fill or an inner
     // outline, joining no wall, is the symbol's (Q6423), left to the equipment and plumbing readers.
-    let symbols = super::perceive::geometry::drop_symbol_pairs(&segs, &mut found, &super::perceive::geometry::symbol_marks(d, &ents, k), k);
+    let marks = super::perceive::geometry::symbol_marks(d, &ents, k);
+    let symbols = super::perceive::geometry::drop_symbol_pairs(&segs, &mut found, &marks, k);
     if symbols > 0 {
         notes.push(format!(
             "{}: {symbols} line pairs inside equipment and fixture symbols (outlines holding lettering, a fill or an inner outline, joining no wall) not taken for walls.",
@@ -3893,6 +3894,16 @@ fn plan_level_with(
     if !screened_ents.is_empty() && !found.is_empty() {
         let screened_segs = segments_in(d, &screened_ents);
         let mut fills: Vec<_> = pairs(d, &screened_segs, &lim).into_iter().filter(|p| fills_a_wall(p.c0, p.c1, p.thickness, &found, k)).collect();
+        // A fixture or a cabinet drawn lighter against a wall's end (a vanity round its basin, a
+        // counter round its sink): its outline holds the fixture's marks, which glazing doesn't
+        // (Q6276). Its fills don't count: a wall drawn lighter may be filled.
+        let fixtures = super::perceive::geometry::drop_held_symbols(&screened_segs, &mut fills, &marks, k);
+        if fixtures > 0 {
+            notes.push(format!(
+                "{}: {fixtures} line pairs drawn lighter in line with a wall's end but holding a fixture (a basin, a sink, lettering) not taken for walls.",
+                level.name
+            ));
+        }
         let frames = frames_in_gaps(&fills, &screened_segs, &found, false, &all_segs, range, k);
         let mut it = frames.iter();
         fills.retain(|_| !it.next().copied().unwrap_or(false));
@@ -6754,11 +6765,7 @@ fn outside_runs(
         b.contains(m) && edge <= reach
     };
     // In line from the end of one of `ws` and about as thick: the rest of that wall.
-    let continues = |p: &super::perceive::geometry::Pair, ws: &[super::perceive::geometry::Pair]| {
-        ws.iter().any(|w| {
-            (p.thickness - w.thickness).abs() <= 0.5 * w.thickness.abs() && fills_a_wall(p.c0, p.c1, p.thickness, std::slice::from_ref(w), k)
-        })
-    };
+    let continues = |p: &super::perceive::geometry::Pair, ws: &[super::perceive::geometry::Pair]| fills_a_wall(p.c0, p.c1, p.thickness, ws, k);
     // Along a wall already there (its finish or insulation lines): nothing to take in.
     let along = |p: &super::perceive::geometry::Pair, ws: &[super::perceive::geometry::Pair]| {
         let m = (p.c0 + p.c1) * 0.5;
@@ -6777,17 +6784,26 @@ fn outside_runs(
     taken
 }
 
-/// Whether a pair (centreline `a`–`b`, `t` thick) runs in line with one of the walls and meets
-/// its end (within its thickness and 3"): the rest of that wall across a gap, not a thing beside it.
+/// How much thicker or thinner than a wall (a share of its thickness) a pair running on from its
+/// end may be and still be the rest of it: a 20" vanity or a 12" cooktop drawn lighter beside a
+/// 4" partition's end is the thing standing there, no more of the partition (Q6276).
+const FILL_THICKNESS_SHARE: f64 = 0.5;
+
+/// Whether a pair (centreline `a`–`b`, `t` thick) runs in line with one of the walls, about as
+/// thick ([`FILL_THICKNESS_SHARE`]), and meets its end (within its thickness and 3"): the rest of
+/// that wall across a gap, not a thing beside it.
 fn fills_a_wall(a: Vec2, b: Vec2, t: f64, walls: &[super::perceive::geometry::Pair], k: f64) -> bool {
     let len = a.dist(b);
-    if len.is_nan() || len <= 1e-9 {
+    if len.is_nan() || len <= 1e-9 || !t.is_finite() {
         return false;
     }
     let u = (b - a) * (1.0 / len);
     walls.iter().any(|w| {
         let wl = w.c0.dist(w.c1);
         if wl.is_nan() || wl <= 1e-9 || (w.c1 - w.c0).cross(u).abs() > 0.05 * wl {
+            return false;
+        }
+        if (t - w.thickness).abs() > FILL_THICKNESS_SHARE * w.thickness.abs() {
             return false;
         }
         let off = (w.c0 - a).cross(u).abs();
@@ -8325,6 +8341,96 @@ mod tests {
         let windows: Vec<(Vec2, Vec2)> = pl.leaves.iter().filter(|l| l.window).map(|l| (l.a / 12.0, l.b / 12.0)).collect();
         assert_eq!(windows.len(), 1, "{windows:?}");
         assert!(windows.iter().all(|(a, b)| a.x.min(b.x) >= 7.9 && a.x.max(b.x) <= 12.1), "the window in the gap: {windows:?}");
+    }
+
+    /// The walls' thicknesses planned on a 30' x 20' room of 6" walls with a `partition`" partition
+    /// off its west wall, 12' long, a 4" partition across its line 48" past its end, and a vanity
+    /// drawn lighter (screened grey) `depth`" deep between them, in line with the first, its basin
+    /// drawn in it or not, and the room's name in front of it (inches).
+    fn planned_with_a_grey_vanity(partition: f64, depth: f64, basin: bool) -> Vec<f64> {
+        let mut d = Drawing::new_imperial();
+        let grey = cadaddy_color::Color::True(cadaddy_color::Rgb(170, 170, 170));
+        let mut add = |kind: EntityKind, screened: bool| {
+            let h = Handle(d.handseed);
+            d.handseed = h.0 + 1;
+            let mut e = Entity::new(h, kind);
+            e.common.layer = "A-WALL".into();
+            if screened {
+                e.common.color = grey;
+            }
+            d.model.push(e);
+        };
+        let line = |a: (f64, f64), b: (f64, f64)| EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) });
+        let outline = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].into_iter().map(|(x, y)| cadaddy_geom::PolyVertex::new(Vec2::new(x, y))).collect(),
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            })
+        };
+        add(outline(0.0, 0.0, 360.0, 240.0), false);
+        add(outline(6.0, 6.0, 354.0, 234.0), false);
+        let h = partition / 2.0;
+        add(line((6.0, 120.0 - h), (150.0, 120.0 - h)), false);
+        add(line((6.0, 120.0 + h), (150.0, 120.0 + h)), false);
+        add(line((150.0, 120.0 - h), (150.0, 120.0 + h)), false);
+        // A 4" partition off the south wall across the partition's line, 48" past its end.
+        add(line((198.0, 6.0), (198.0, 160.0)), false);
+        add(line((202.0, 6.0), (202.0, 160.0)), false);
+        add(line((198.0, 160.0), (202.0, 160.0)), false);
+        // The vanity between them, 48" wide, its middle 2" off the partition's line.
+        add(outline(150.0, 122.0 - depth / 2.0, 198.0, 122.0 + depth / 2.0), true);
+        if basin {
+            add(outline(166.0, 118.0, 182.0, 126.0), true);
+        }
+        // The room's name lettered just in front of it (which keeps a stub against a wall).
+        add(
+            EntityKind::Text(cadaddy_doc::Text {
+                insert: Vec3::new(160.0, 134.0, 0.0),
+                align_pt: None,
+                height: 4.0,
+                value: "BATH".into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: Default::default(),
+                valign: Default::default(),
+            }),
+            false,
+        );
+        let rules: Rules = serde_json::from_value(json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 9.5, "ceiling_ft": 8, "base": [0, 0]}],
+            "layers": [{"layer": "A-WALL", "kind": "wall"}]
+        }))
+        .unwrap();
+        let level = rules.levels[0].clone();
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
+        plan_level(&d, &g, &level, 12.0, &mut Vec::new()).walls.iter().map(|w| w.thickness).collect()
+    }
+
+    /// Q6276: a vanity drawn lighter against a partition's end is no more of the partition: a pair
+    /// drawn lighter runs a wall on across its end only when about as thick as it, and never when
+    /// its outline holds a fixture (a basin). Without the basin, a pair about as thick still does
+    /// (a stretch of the wall drawn lighter).
+    #[test]
+    fn a_vanity_drawn_lighter_at_a_partitions_end_is_no_wall() {
+        let thick = |ts: &[f64], over: f64| ts.iter().filter(|t| **t > over).count();
+        // A 19½" vanity at a 4" partition's end: the partition, never a 19½" wall.
+        let ts = planned_with_a_grey_vanity(4.0, 19.5, true);
+        assert_eq!(thick(&ts, 6.5), 0, "{ts:?}");
+        assert!(ts.iter().any(|t| (t - 4.0).abs() < 0.1), "the partition stays: {ts:?}");
+        assert_eq!(planned_with_a_grey_vanity(4.0, 19.5, false).iter().filter(|t| **t > 6.5).count(), 0);
+        // A 16" vanity at a 12" chase wall's end, about as thick: its basin shows it a fixture.
+        let ts = planned_with_a_grey_vanity(12.0, 16.0, true);
+        assert_eq!(thick(&ts, 12.5), 0, "{ts:?}");
+        assert!(ts.iter().any(|t| (t - 12.0).abs() < 0.1), "the chase wall stays: {ts:?}");
+        // With nothing in it, the same pair is the chase wall drawn on lighter.
+        let ts = planned_with_a_grey_vanity(12.0, 16.0, false);
+        assert_eq!(thick(&ts, 12.5), 1, "{ts:?}");
     }
 
     #[test]

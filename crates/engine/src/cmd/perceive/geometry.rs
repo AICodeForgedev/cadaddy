@@ -1789,6 +1789,25 @@ pub(crate) fn drop_symbol_pairs(segs: &[Seg], found: &mut Vec<Pair>, marks: &[Ma
     before - found.len()
 }
 
+/// Drops the pairs of `found` held in a symbol's outline ([`symbol_box`]) with a mark of `marks`
+/// inside that is no fill (a basin's or a sink's rim, a faucet, lettering), whatever they join: a
+/// fixture or a cabinet drawn against a wall stands at its end or beside it, so joining a wall
+/// shows nothing about these (Q6276). A fill is left out: a wall's poché fills its outline. For
+/// pairs already known to be no wall's but a piece of one (a screened pair in line with a wall's
+/// end); [`drop_symbol_pairs`] is the test for walls at large. Returns how many were dropped.
+pub(crate) fn drop_held_symbols(segs: &[Seg], found: &mut Vec<Pair>, marks: &[Mark], k: f64) -> usize {
+    let marks: Vec<Mark> = marks.iter().filter(|m| !m.fill).map(|m| Mark { lo: m.lo, hi: m.hi, fill: false }).collect();
+    if found.is_empty() || marks.is_empty() || !(k.is_finite() && k > 0.0) {
+        return 0;
+    }
+    let cell = 24.0 * k;
+    let seg_ix = CellIndex::new(cell, segs.iter().map(|s| (s.a.min(s.b), s.a.max(s.b))));
+    let mark_ix = CellIndex::new(cell, marks.iter().map(|m| (m.lo, m.hi)));
+    let before = found.len();
+    found.retain(|p| symbol_box(segs, &seg_ix, &marks, &mark_ix, p, k).is_none());
+    before - found.len()
+}
+
 /// Two faces measured as a wall: the gap between their lines, their overlap and the centreline.
 struct FacePair {
     gap: f64,
@@ -4347,6 +4366,38 @@ mod tests {
         tangent.insert(0, Vec2::new(36.0, -40.0));
         let runs = flat_swings(&tangent);
         assert_eq!(runs.len(), 1, "{runs:?}");
+    }
+
+    /// Q6276: a pair held in a closed-off outline with a fixture's mark inside (a basin's rim,
+    /// lettering) is dropped whatever it joins; a fill inside is no fixture's (a wall's poché), and
+    /// an empty outline holds nothing.
+    #[test]
+    fn a_pair_round_a_basin_is_a_fixture_but_round_a_fill_is_not() {
+        let seg = |a: (f64, f64), b: (f64, f64)| Seg {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+            layer: "A-WALL".into(),
+            outline_width: f64::INFINITY,
+            unit_run: false,
+            weight: 0,
+        };
+        // A 48" x 20" vanity's outline.
+        let segs = vec![seg((0.0, 0.0), (48.0, 0.0)), seg((48.0, 0.0), (48.0, 20.0)), seg((48.0, 20.0), (0.0, 20.0)), seg((0.0, 20.0), (0.0, 0.0))];
+        let lim = Limits { min_thick: 2.5, max_thick: 20.0, min_len: 12.0 };
+        let found = pairs(&Drawing::default(), &segs, &lim);
+        assert_eq!(found.len(), 1, "the vanity's long sides pair up");
+        let mark = |lo: (f64, f64), hi: (f64, f64), fill: bool| Mark { lo: Vec2::new(lo.0, lo.1), hi: Vec2::new(hi.0, hi.1), fill };
+        let left = |marks: &[Mark]| {
+            let mut f = pairs(&Drawing::default(), &segs, &lim);
+            drop_held_symbols(&segs, &mut f, marks, 1.0);
+            f.len()
+        };
+        assert_eq!(left(&[mark((16.0, 4.0), (32.0, 14.0), false)]), 0, "round a basin");
+        assert_eq!(left(&[mark((24.0, 10.0), (24.0, 10.0), false)]), 0, "round lettering");
+        assert_eq!(left(&[mark((0.0, 0.0), (48.0, 20.0), true)]), 1, "filled: a wall's poché");
+        assert_eq!(left(&[]), 1, "nothing in it");
+        assert_eq!(left(&[mark((60.0, 4.0), (70.0, 14.0), false)]), 1, "a basin beside it");
+        assert_eq!(left(&[mark((f64::NAN, 4.0), (32.0, f64::INFINITY), false)]), 1, "hostile numbers");
     }
 
     /// Q6487: a door swing printed dashed arrives dash by dash (each a short line): the dashes
