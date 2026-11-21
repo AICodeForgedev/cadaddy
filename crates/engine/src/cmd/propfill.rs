@@ -3467,10 +3467,20 @@ pub(crate) fn wall_footprints_on_plans(d: &Drawing) -> Vec<WallPiece> {
     wall_pieces(d, true)
 }
 
+/// The plan footprints of the built elements made as `part` (`soffit`), as
+/// [`wall_footprints_on_plans`] gives the walls'.
+pub(crate) fn footprints_on_plans_made_as(d: &Drawing, part: &str) -> Vec<WallPiece> {
+    pieces_made_as(d, part, true)
+}
+
 fn wall_pieces(d: &Drawing, on_plans: bool) -> Vec<WallPiece> {
+    pieces_made_as(d, "wall", on_plans)
+}
+
+fn pieces_made_as(d: &Drawing, part: &str, on_plans: bool) -> Vec<WallPiece> {
     d.model
         .iter()
-        .filter(|e| super::wallgen::made_as(e).as_deref() == Some("wall"))
+        .filter(|e| super::wallgen::made_as(e).as_deref() == Some(part))
         .filter_map(|e| match &e.kind {
             EntityKind::Mesh(m) => Some((e, m)),
             _ => None,

@@ -149,6 +149,7 @@ mod scopesplit;
 mod sectiondetails;
 mod shapes;
 mod short_jamb_walls;
+mod sidewall_terminals;
 mod site_services;
 mod sitecircuit;
 mod sitework;
