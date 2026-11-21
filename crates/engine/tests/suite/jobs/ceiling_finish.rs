@@ -253,3 +253,54 @@ fn the_ceiling_moved_by_hand_takes_its_boards_and_devices() {
     assert!((board_face(d) - (face - 2.0)).abs() < 1e-6, "the boards went with it");
     agree(d, face - 2.0, "the ceiling moved down 2\"");
 }
+
+/// Q6852 fix-ceiling-move-reseated-on-stale-boards: every piece laid on room 101's ceiling is left
+/// `stale` inches off it (an earlier lay, set straight into the drawing so no edit follow-up sees
+/// it), then the ceiling is moved by `dz`. The ceiling keeps the height it was moved to, its pieces
+/// are laid again at its face (not their old offset carried along), its devices flush with it, and
+/// the stale offset is reported.
+fn moved_over_stale_boards(stale: f64, dz: f64) {
+    let (mut s, _) = building();
+    let c = ceiling_at(s.doc().unwrap(), [120.0, 120.0]);
+    let face = board_face(s.doc().unwrap());
+    let cz0 = bx(s.doc().unwrap().model.get(c).unwrap()).0[2];
+    assert!((cz0 - face).abs() < 1.0 / 64.0, "built: the ceiling on its boards' face");
+    let hex = c.hex();
+    let d = s.doc_mut().unwrap();
+    let laid: Vec<Handle> =
+        d.model.iter().filter(|e| made_as(e).as_deref() == Some("atom") && get(&ps(e), "host").trim() == hex).map(|e| e.handle).collect();
+    assert!(!laid.is_empty(), "pieces laid on the ceiling");
+    for h in &laid {
+        d.modify_entity(*h, |e| {
+            if let EntityKind::Mesh(m) = &mut e.kind {
+                for v in &mut m.vertices {
+                    v.z += stale;
+                }
+            }
+        })
+        .unwrap();
+    }
+    assert!((board_face(s.doc().unwrap()) - (face + stale)).abs() < 1e-6, "the boards left {stale}\" off the ceiling");
+    s.log.clear();
+    s.execute("3dmove", &json!({"handles": [hex], "delta": [0.0, 0.0, dz]})).expect("3dmove");
+    let d = s.doc().unwrap();
+    let cz = bx(d.model.get(c).unwrap()).0[2];
+    assert!((cz - (cz0 + dz)).abs() < 1e-6, "the ceiling keeps the height it was moved to: {cz} (asked {}), its boards were {stale}\" off", cz0 + dz);
+    assert!((board_face(d) - (cz0 + dz)).abs() < 1.0 / 64.0, "its boards laid again at its face: {} vs {}", board_face(d), cz0 + dz);
+    agree(d, cz0 + dz, &format!("the ceiling moved {dz}\" over boards {stale}\" off it"));
+    let log = s.log.join("\n");
+    assert!(log.contains("off their ceiling before the edit"), "the stale pieces are reported: {log}");
+}
+
+#[test]
+fn the_ceiling_moved_by_hand_keeps_its_height_over_stale_boards() {
+    // Boards 20" under the ceiling, the ceiling moved down 10": it ends 10" down, not 30".
+    moved_over_stale_boards(-20.0, -10.0);
+}
+
+#[test]
+fn the_ceiling_moved_up_keeps_its_height_over_boards_a_little_off() {
+    // Boards 0.6" under it, the ceiling moved up 1.5" (still under the floor framing over it):
+    // it ends 1.5" up, not 0.9".
+    moved_over_stale_boards(-0.6, 1.5);
+}
