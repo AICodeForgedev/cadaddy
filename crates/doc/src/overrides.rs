@@ -21,8 +21,13 @@ use crate::{Entity, Handle, RawTag};
 
 /// The XDATA application name marking an element an override has been applied to.
 pub const OVERRIDE_APP: &str = "CADADDY_OVERRIDE";
-/// Most overrides one drawing keeps (hostile files).
-pub const MAX_OVERRIDES: usize = 100_000;
+/// Most overrides one drawing keeps (hostile files: a bound on what a file makes the engine
+/// walk, not on hand work). A large building finished by hand holds a record for every element a
+/// person placed, moved, retyped or gave a property: 100,000 was reached by a four-storey model
+/// with thousands of objects still to place (Q6844). This is far above the element count of any
+/// one building model, so hand work never meets it; the file's own text caps (a part read is at
+/// most 1 GiB) bound the memory a hostile store can take before this cap applies.
+pub const MAX_OVERRIDES: usize = 4_000_000;
 /// Longest note kept on an override, in characters.
 pub const MAX_NOTE: usize = 2000;
 /// The format version written; newer ones are refused.
@@ -482,6 +487,16 @@ mod tests {
         }
         assert!(Overrides::from_parts(&parts).is_err());
         assert!(Overrides::from_parts::<String>(&[]).is_err());
+    }
+
+    #[test]
+    fn a_store_past_a_hundred_thousand_reads_back_whole_and_hands_out_ids() {
+        // Q6844: hand work on a large model stopped at 100,000 overrides.
+        let mut o = many(150_000, 0);
+        assert!(o.take_id().is_some_and(|id| id == 150_001), "an id past the old cap");
+        let back = Overrides::from_json(&o.to_json().unwrap_or_default()).unwrap_or_default();
+        assert_eq!(back.items.len(), 150_000);
+        assert_eq!(back.next_id, 150_002);
     }
 
     #[test]

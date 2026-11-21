@@ -3301,7 +3301,17 @@ impl Session {
                     self.feed(None)?;
                     return Ok(());
                 }
+                // Typed at the top: the outermost command, though its start runs it as a call
+                // inside (the passes after a command call it by its name, Q6844).
+                let top = self.journal.depth() == 1;
+                if top {
+                    self.outer_command = spec.id.chars().take(64).collect();
+                    self.journal.typed_call(true);
+                }
                 let r = self.execute(spec.id, &Value::Null);
+                if top {
+                    self.journal.typed_call(false);
+                }
                 let event = if r.is_ok() { lisp::reactor::CommandEvent::Ended } else { lisp::reactor::CommandEvent::Failed };
                 self.lisp_command_event(event, spec.id);
                 let r = r?;
