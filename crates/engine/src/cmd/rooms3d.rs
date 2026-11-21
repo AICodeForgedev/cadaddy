@@ -507,15 +507,17 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
 /// where they are in the drawing: its level's stacking (`stack_offsets`) less what
 /// `model.build` already moved them. Levels it draws where they are are not listed.
 fn render_shifts(d: &cadaddy_doc::Drawing) -> Vec<(String, Vec2)> {
-    super::bimlook::stack_offsets(d)
-        .into_iter()
-        .filter_map(|(level, o)| {
+    let stacking = super::bimlook::Stacking::of(d);
+    stacking
+        .offsets
+        .iter()
+        .filter_map(|(level, _)| {
             let e = d
                 .model
                 .iter()
                 .take(2_000_000)
-                .find(|e| super::wallgen::made_as(e).is_some() && super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&level)))?;
-            super::bimlook::stack_move(Some(o), e).map(|m| (level, m))
+                .find(|e| super::wallgen::made_as(e).is_some() && super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(level)))?;
+            stacking.move_of(d, e, level).map(|m| (level.clone(), m))
         })
         .collect()
 }

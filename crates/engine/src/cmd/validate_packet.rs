@@ -4719,7 +4719,7 @@ fn run_packet(s: &mut Session, p: &Value) -> Result<Value> {
                 rect: None,
                 px: Some([1200, 900]),
                 wall,
-                render: Some(json!({"width": 1200, "height": 900, "level": area.level, "eye": [r2(e.x), r2(e.y), r2(z)], "target": [r2(t.x), r2(t.y), r2(z)], "around": around.clone()})),
+                render: Some(json!({"width": 1200, "height": 900, "level": area.level, "eye": [r2(e.x), r2(e.y), r2(z)], "target": [r2(t.x), r2(t.y), r2(z)], "around": around.clone(), "projection": "parallel"})),
                 over: None,
             });
         }

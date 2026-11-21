@@ -214,6 +214,14 @@ pub fn wall_dist(p: Vec2, outline: &[Vec2]) -> Option<f64> {
     nearest_wall(p, outline).map(|w| w.3)
 }
 
+/// Which way the wall of a room's outline nearest `p` runs (a unit vector; `None`: no outline).
+pub fn wall_along(p: Vec2, outline: &[Vec2]) -> Option<Vec2> {
+    let (_, a, b, _) = nearest_wall(p, outline)?;
+    let ab = b - a;
+    let len = ab.x.hypot(ab.y);
+    (len.is_finite() && len > 0.0).then(|| ab * (1.0 / len))
+}
+
 /// Whether two spots of a room may be on one wall (`outline`, the room's corners): when both are
 /// within `reach` of a wall, the outline pieces nearest each run the same way and lie on one line
 /// (within `tol`). A spot further than that from every wall can't be told: a traced outline is

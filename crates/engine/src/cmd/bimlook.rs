@@ -307,6 +307,117 @@ pub fn made_tag<'a>(e: &'a Entity, key: &str) -> Option<&'a str> {
     })
 }
 
+// ─── A re-type follows onto the build record (Q6842) ─────────────────────────
+
+/// The build-record tags a property re-type moves: what an element is reported as (`bim.element`,
+/// the tree, the takeoff and the BOM all read these tags).
+pub(crate) const RECORD_KEYS: [&str; 2] = ["type", "size"];
+/// How a props override keeps a record tag's value from before it (in its `before` list, beside
+/// the properties), so taking the override back puts the tag back.
+pub(crate) const RECORD_BEFORE: &str = "record:";
+/// The longest build tag value (as a build writes them).
+const TAG_MAX: usize = 250;
+
+/// The build block of `x` (the tags after this application's name, up to the next one's).
+fn build_block(x: &[cadaddy_doc::RawTag]) -> Option<std::ops::Range<usize>> {
+    let at = x.iter().position(|t| t.code == 1001 && t.value.trim().eq_ignore_ascii_case(super::wallgen::APP))?;
+    let start = at + 1;
+    let end = x.get(start..)?.iter().position(|t| t.code == 1001).map_or(x.len(), |n| start + n);
+    Some(start..end)
+}
+
+/// The value of build tag `key:` in `x`.
+pub(crate) fn record_tag(x: &[cadaddy_doc::RawTag], key: &str) -> Option<String> {
+    let r = build_block(x)?;
+    x.get(r)?.iter().filter(|t| t.code == 1000).find_map(|t| {
+        let (k, v) = t.value.split_once(':')?;
+        k.eq_ignore_ascii_case(key).then(|| v.trim().to_string())
+    })
+}
+
+/// What a property edit re-types on an element's build record: its `type:` the type set (a run's
+/// piece, bought by its item: the item set, when no type is), its `size:` the size set. A value
+/// cleared or blank re-types nothing (the build's record stands). Nothing for an object no build
+/// made.
+pub(crate) fn record_edits(x: &[cadaddy_doc::RawTag], edits: &[cadaddy_doc::props::Entry]) -> Vec<(&'static str, String)> {
+    if build_block(x).is_none() {
+        return Vec::new();
+    }
+    let val = |k: &str| {
+        edits
+            .iter()
+            .rev()
+            .find(|en| en.key.trim().eq_ignore_ascii_case(k))
+            .filter(|en| en.prop.has_value())
+            .map(|en| en.prop.text().trim().to_string())
+            .filter(|t| !t.is_empty())
+    };
+    let piece = record_tag(x, "part").is_some_and(|p| p.to_ascii_lowercase().starts_with("atom:"));
+    let mut out = Vec::new();
+    if let Some(t) = val("type").or_else(|| if piece { val("item") } else { None }) {
+        out.push(("type", t));
+    }
+    if let Some(z) = val("size") {
+        out.push(("size", z));
+    }
+    out
+}
+
+/// `x` with build tags set (`Some`: the tag's value, added at the end of the build block when it
+/// has none) or taken out (`None`). Each value is cut to a build tag's length. The first re-type
+/// of a tag keeps what the build wrote beside it (`built_type:`, [`as_built_tag`]); set back to
+/// that, or taken out, the element is as built again. `x` as it was when no build made it.
+pub(crate) fn set_record(x: &[cadaddy_doc::RawTag], set: &[(&str, Option<String>)]) -> Vec<cadaddy_doc::RawTag> {
+    let mut out = x.to_vec();
+    for (key, value) in set {
+        let value = value.as_ref().map(|v| v.chars().take(TAG_MAX).collect::<String>());
+        let built_key = format!("{BUILT_PREFIX}{key}");
+        let now = record_tag(&out, key);
+        let built = record_tag(&out, &built_key);
+        match &value {
+            Some(v) if built.as_deref() == Some(v.as_str()) => set_tag(&mut out, &built_key, None),
+            Some(v) if built.is_none() && now.as_deref().is_some_and(|c| c != v) => set_tag(&mut out, &built_key, now.clone()),
+            Some(_) => {}
+            None => set_tag(&mut out, &built_key, None),
+        }
+        set_tag(&mut out, key, value);
+    }
+    out
+}
+
+/// How a re-typed element keeps the value its build wrote ([`set_record`]).
+const BUILT_PREFIX: &str = "built_";
+
+/// The value of build tag `key:` as its build wrote it, before any re-type by its properties.
+pub fn as_built_tag<'a>(e: &'a Entity, key: &str) -> Option<&'a str> {
+    made_tag(e, &format!("{BUILT_PREFIX}{key}")).or_else(|| made_tag(e, key))
+}
+
+/// Sets (or takes out) one build tag of `x`'s build block.
+fn set_tag(x: &mut Vec<cadaddy_doc::RawTag>, key: &str, value: Option<String>) {
+    let Some(r) = build_block(x) else { return };
+    let is_key = |t: &cadaddy_doc::RawTag| t.code == 1000 && t.value.split_once(':').is_some_and(|(k, _)| k.eq_ignore_ascii_case(key));
+    let at = x.get(r.clone()).and_then(|b| b.iter().position(is_key)).map(|n| r.start + n);
+    match (value, at) {
+        (Some(v), Some(i)) => {
+            if let Some(t) = x.get_mut(i) {
+                t.value = format!("{key}:{v}");
+            }
+        }
+        (Some(v), None) => x.insert(r.end, cadaddy_doc::RawTag { code: 1000, value: format!("{key}:{v}") }),
+        (None, Some(i)) => {
+            x.remove(i);
+        }
+        (None, None) => {}
+    }
+}
+
+/// `x` with its build record re-typed by property edits ([`record_edits`]).
+pub(crate) fn retype_record(x: &[cadaddy_doc::RawTag], edits: &[cadaddy_doc::props::Entry]) -> Vec<cadaddy_doc::RawTag> {
+    let set: Vec<(&str, Option<String>)> = record_edits(x, edits).into_iter().map(|(k, v)| (k, Some(v))).collect();
+    if set.is_empty() { x.to_vec() } else { set_record(x, &set) }
+}
+
 /// The value of property `key` a build wrote on an element (`prop:STATUS=proposed`).
 pub fn made_prop<'a>(e: &'a Entity, key: &str) -> Option<&'a str> {
     made_tags(e)?.iter().filter(|t| t.code == 1000).find_map(|t| {
@@ -775,23 +886,83 @@ pub const MEMBER_LAYER_SUFFIX: &str = " (structure)";
 /// point maps to the building origin (as the IFC export places storeys); the lowest level stays
 /// where it is. Levels whose plan is in another drawing don't move.
 pub fn stack_offsets(d: &Drawing) -> Vec<(String, cadaddy_geom::Vec2)> {
-    let Some(sp) = super::bspec::stored(d).ok().flatten() else {
-        return Vec::new();
-    };
-    let bases = cadaddy_walk3d::level_bases(d, &sp.to_rules());
-    let own: Vec<&cadaddy_walk3d::Level> = sp.levels.iter().filter(|l| l.sheet.is_none()).collect();
-    let Some(lowest) = own.iter().min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft)) else { return Vec::new() };
-    let Some(r) = bases.iter().find(|(n, _)| n == &lowest.name).map(|b| b.1) else { return Vec::new() };
-    bases
-        .into_iter()
-        .filter(|(n, _)| own.iter().any(|l| &l.name == n))
-        .map(|(n, b)| (n, r - b))
-        .filter(|(_, o)| o.x.is_finite() && o.y.is_finite() && (o.x.abs() > 1e-9 || o.y.abs() > 1e-9))
-        .collect()
+    Stacking::of(d).offsets
+}
+
+/// How the 3D views stack the storeys ([`stack_offsets`]) and where on the drawing each level's
+/// plan and the stacked building (the lowest level's plan) are, so an object that already stands
+/// in the stacked building is not moved again (Q6846: the roofing, parapets and furniture later
+/// steps add to a stacked build carry no `stacked:` tag; moved a second time they left the
+/// building, and the raceway under the roof showed on the ceiling below it).
+#[derive(Clone, Debug, Default)]
+pub struct Stacking {
+    /// Each level's move onto the lowest level's plan (levels that don't move are not listed).
+    pub offsets: Vec<(String, cadaddy_geom::Vec2)>,
+    /// The lowest level's plan: where the stacked building stands.
+    frame: Option<cadaddy_geom::Bounds2>,
+    /// Each level's own plan.
+    plans: Vec<(String, cadaddy_geom::Bounds2)>,
+}
+
+impl Stacking {
+    /// The drawing's stacking; none without a building spec.
+    pub fn of(d: &Drawing) -> Stacking {
+        let Some(sp) = super::bspec::stored(d).ok().flatten() else {
+            return Stacking::default();
+        };
+        let bases = cadaddy_walk3d::level_bases(d, &sp.to_rules());
+        let own: Vec<&cadaddy_walk3d::Level> = sp.levels.iter().filter(|l| l.sheet.is_none()).collect();
+        let Some(lowest) = own.iter().min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft)) else { return Stacking::default() };
+        let Some(r) = bases.iter().find(|(n, _)| n == &lowest.name).map(|b| b.1) else { return Stacking::default() };
+        let offsets = bases
+            .into_iter()
+            .filter(|(n, _)| own.iter().any(|l| &l.name == n))
+            .map(|(n, b)| (n, r - b))
+            .filter(|(_, o)| o.x.is_finite() && o.y.is_finite() && (o.x.abs() > 1e-9 || o.y.abs() > 1e-9))
+            .collect();
+        let plan = |l: &cadaddy_walk3d::Level| {
+            l.region
+                .map(|[x0, y0, x1, y1]| cadaddy_geom::Bounds2::from_points([cadaddy_geom::Vec2::new(x0, y0), cadaddy_geom::Vec2::new(x1, y1)]))
+                .filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
+        };
+        let plans = own.iter().filter_map(|l| plan(l).map(|b| (l.name.clone(), b))).collect();
+        Stacking { offsets, frame: plan(lowest), plans }
+    }
+
+    /// Level `level`'s move ([`stack_offsets`]); none when it stays.
+    pub fn offset(&self, level: &str) -> Option<cadaddy_geom::Vec2> {
+        self.offsets.iter().find(|(n, _)| n.eq_ignore_ascii_case(level)).map(|o| o.1)
+    }
+
+    /// The move that stacks built object `e` of level `level`: none when it already stands in the
+    /// stacked building (on the lowest level's plan, off its own level's), its level's whole move
+    /// when it is still over its own level's plan (off the lowest's); elsewhere its level's move
+    /// less what `model.build` recorded moving it by ([`stack_move`]).
+    pub fn move_of(&self, d: &Drawing, e: &Entity, level: &str) -> Option<cadaddy_geom::Vec2> {
+        let o = self.offset(level)?;
+        // Moved by the build as far as its level moves: nothing left (no need to look where).
+        if (o - super::bspec::stacked_by(e)).len() <= 1e-6 {
+            return None;
+        }
+        let plan = self.plans.iter().find(|(n, _)| n.eq_ignore_ascii_case(level)).map(|p| p.1);
+        if let (Some(frame), Some(plan)) = (self.frame, plan) {
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            if !b.is_empty() && b.min.is_finite() && b.max.is_finite() {
+                let c = b.center();
+                match (frame.contains(c), plan.contains(c)) {
+                    (true, false) => return None,
+                    (false, true) => return Some(o),
+                    _ => {}
+                }
+            }
+        }
+        stack_move(Some(o), e)
+    }
 }
 
 /// The move that stacks a built object: its level's offset ([`stack_offsets`]) less what
-/// `model.build` already moved it by (a stacked build); none when that leaves nothing.
+/// `model.build` already moved it by (a stacked build); none when that leaves nothing. Where the
+/// object stands is not looked at: [`Stacking::move_of`] does.
 pub(crate) fn stack_move(level_offset: Option<cadaddy_geom::Vec2>, e: &Entity) -> Option<cadaddy_geom::Vec2> {
     let o = level_offset? - super::bspec::stacked_by(e);
     (o.is_finite() && o.len() > 1e-6).then_some(o)
@@ -817,8 +988,7 @@ pub(crate) fn compose_in(
     storey: Option<&super::storey::Storey>,
     keep: &dyn Fn(&Entity, &Class) -> bool,
 ) -> Drawing {
-    let offsets = if stack { stack_offsets(d) } else { Vec::new() };
-    let offset_of = |level: &str| offsets.iter().find(|(n, _)| n.eq_ignore_ascii_case(level)).map(|o| o.1);
+    let stacking = if stack { Stacking::of(d) } else { Stacking::default() };
     let mut out = d.clone();
     out.model = cadaddy_doc::EntityStore::new();
     let rgb = |k: &str| {
@@ -852,7 +1022,7 @@ pub(crate) fn compose_in(
                 }
                 // Stacked, each object moves by its own level's offset; on the level's plan,
                 // another level's object is carried onto it ([`super::storey::Storey::place`]).
-                let off = if stack { stack_move(offset_of(from.as_deref().unwrap_or(&c.level)), e) } else { None };
+                let off = if stack { stacking.move_of(d, e, from.as_deref().unwrap_or(&c.level)) } else { None };
                 kept.push((e, Some(c.key), off, from));
             }
             None if look.sheet => kept.push((e, None, None, None)),
@@ -1349,13 +1519,13 @@ fn run_tree(s: &mut Session, p: &Value) -> Result<Value> {
                 // In 3D the levels stand stacked (`stack_offsets`); in plan, over their plans.
                 let three_d = s.state()?.visual_style != cadaddy_render::shade::VisualStyle::Wireframe2d;
                 let d = s.doc()?;
-                let offs = if three_d { stack_offsets(d) } else { Vec::new() };
+                let stacking = if three_d { Stacking::of(d) } else { Stacking::default() };
                 let mut b = cadaddy_geom::Bounds2::EMPTY;
                 for h in &hs {
                     let Some(e) = d.model.get(*h) else { continue };
                     let eb = cadaddy_doc::entity_bounds(d, e, 0);
                     let lv = super::bspec::made_level(e).unwrap_or_default();
-                    let o = stack_move(offs.iter().find(|(n, _)| n.eq_ignore_ascii_case(&lv)).map(|o| o.1), e).unwrap_or(cadaddy_geom::Vec2::ZERO);
+                    let o = stacking.move_of(d, e, &lv).unwrap_or(cadaddy_geom::Vec2::ZERO);
                     if !eb.is_empty() {
                         b = b.union(&cadaddy_geom::Bounds2::new(eb.min + o, eb.max + o));
                     }

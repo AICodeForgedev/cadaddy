@@ -222,7 +222,7 @@ mod tests {
         let right = Vec3::new(1.0, 0.0, 0.0);
         let up = dir.cross(right).normalized();
         let up = if up.z < 0.0 { -up } else { up };
-        ShadeView { dir, right, up, center: Vec2::new(0.0, 0.0), height: 9.0, width_px: 1600, height_px: 900 }
+        ShadeView { dir, right, up, center: Vec2::new(0.0, 0.0), height: 9.0, width_px: 1600, height_px: 900, eye: None }
     }
 
     #[test]

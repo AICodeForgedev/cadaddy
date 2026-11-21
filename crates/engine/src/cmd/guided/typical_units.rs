@@ -1173,7 +1173,24 @@ pub(super) fn typical_heights(
             if let Some((i, _)) = found {
                 noted_rounds.insert(i);
             }
-            let at = found.map_or_else(|| leader.unwrap_or(t.at), |f| f.1);
+            // Its device lettered as one gang of several marks (`$$`, `S-S`) by it, or at its
+            // leader's end, nearer this note than any other height note: the gang's middle is the
+            // spot when no round symbol is (Q6675).
+            let gang = texts
+                .iter()
+                .filter(|o| o.height <= NOTE_SIZE_RATIO * th && o.height * NOTE_SIZE_RATIO >= th && o.at.is_finite())
+                .filter_map(|o| Some((lettering_middle(o), gang_marks(&o.value)?)))
+                .filter(|(c, _)| {
+                    let mine = note_box_dist(*c, t);
+                    (mine <= GANG_MARK_GAP * th || leader.is_some_and(|tip| tip.dist(*c) <= GANG_MARK_GAP * th))
+                        && !notes.iter().any(|(o, _)| !std::ptr::eq(*o, *t) && note_box_dist(*c, o) < mine)
+                })
+                .min_by(|a, b| note_box_dist(a.0, t).total_cmp(&note_box_dist(b.0, t)));
+            let at = match (found, gang) {
+                (Some(f), _) => f.1,
+                (None, Some((c, _))) => c,
+                (None, None) => leader.unwrap_or(t.at),
+            };
             let note = format!("{} on {}", t.value.trim(), sh.number);
             // Its words and its label's naming an appliance: the height of the appliance's
             // receptacle (or connection), no switch's.
@@ -1181,8 +1198,16 @@ pub(super) fn typical_heights(
             let appliance = cadaddy_mepfix::wordrules::words("notes.appliance_words").iter().any(|w| named.contains(&spaced_words(w)));
             // Which appliance (`MICROWAVE`: its receptacle is the one on the microwave's circuit).
             let which = if appliance { appliance_named(&named) } else { String::new() };
+            let mark = |v: &mut NotedView| {
+                if let Some((_, g)) = gang {
+                    v.gangs.insert(v.notes.len(), g);
+                }
+            };
             match noted.iter_mut().find(|v| v.index == vi) {
-                Some(v) => v.notes.push((at, *h, note, appliance, which)),
+                Some(v) => {
+                    mark(v);
+                    v.notes.push((at, *h, note, appliance, which));
+                }
                 None => noted.push(NotedView {
                     index: vi,
                     title: title.clone(),
@@ -1191,6 +1216,7 @@ pub(super) fn typical_heights(
                     notes: vec![(at, *h, note, appliance, which)],
                     others: Vec::new(),
                     dimensioned: BTreeMap::new(),
+                    gangs: gang.map(|(_, g)| (0, g)).into_iter().collect(),
                 }),
             }
         }
@@ -1448,26 +1474,83 @@ pub(super) fn typical_heights(
                                     .map(|(k, _)| *k)
                                     .filter(|k| !done.contains(k))
                                     .collect();
+                                // The plan letters its device as one gang of several (`$$` under
+                                // the note, Q6675): the devices of that family nearest its spot on
+                                // its wall, within reach, are that gang's others: each takes the
+                                // note, the spot and one gang key.
+                                let mut gang = gang;
+                                let lettered =
+                                    v.gangs.get(ni).copied().filter(|(_, fam)| devices.get(dj).is_some_and(|dv| gang_family(&read_kind(dv)) == *fam));
+                                if let (Some((count, fam)), Some(&spot)) = (lettered, note_points.get(i)) {
+                                    let mut others: Vec<(f64, usize)> = mine
+                                        .iter()
+                                        .zip(&points)
+                                        .filter(|(k, p)| {
+                                            !gang.contains(k)
+                                                && !done.contains(k)
+                                                && devices.get(**k).is_some_and(|dv| gang_family(&read_kind(dv)) == fam)
+                                                && p.dist(spot) <= reach
+                                                && super::archauthority::same_wall(spot, **p, outline, ROOM_WALL_FT * ft, ft)
+                                        })
+                                        .map(|(k, p)| (p.dist(spot), *k))
+                                        .collect();
+                                    others.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                                    gang.extend(others.into_iter().map(|(_, k)| k).take(count.saturating_sub(gang.len())));
+                                }
+                                let lettered = lettered.filter(|_| gang.len() >= 2);
+                                // Where each of a lettered gang stands: side by side along its wall
+                                // at the spot, the box's per-gang width apart, in the order its own
+                                // sheet drew them.
+                                let mut slots: BTreeMap<usize, cadaddy_geom::Vec2> = BTreeMap::new();
+                                let mut gang_key = String::new();
+                                if lettered.is_some() {
+                                    let along = super::archauthority::wall_along(*q, outline).unwrap_or(cadaddy_geom::Vec2::new(1.0, 0.0));
+                                    let drawn_at =
+                                        |k: usize| mine.iter().position(|m| *m == k).and_then(|x| points.get(x)).map_or(0.0, |p| p.dot(along));
+                                    let mut order = gang.clone();
+                                    order.sort_by(|a, b| drawn_at(*a).total_cmp(&drawn_at(*b)).then(a.cmp(b)));
+                                    let step = super::walllayout::box_per_gang_in() * k_in;
+                                    let mid = (order.len() as f64 - 1.0) / 2.0;
+                                    for (rank, k) in order.iter().enumerate() {
+                                        slots.insert(*k, *q + along * ((rank as f64 - mid) * step));
+                                    }
+                                    gang_key = format!(
+                                        "{} gang of {} under {} at {:.1},{:.1} {label} {level}",
+                                        sheet.number,
+                                        gang.len(),
+                                        noted.map_or("", |n| n.2.as_str()),
+                                        q.x,
+                                        q.y
+                                    );
+                                    out.lettered_gangs += 1;
+                                }
                                 done.extend(gang.iter().copied());
                                 for k in gang {
                                     let Some(dv) = devices.get_mut(k) else { continue };
                                     if !first && dv.aff_in.is_some() {
                                         continue;
                                     }
+                                    if !gang_key.is_empty() && dv.gang.is_empty() {
+                                        dv.gang.clone_from(&gang_key);
+                                    }
                                     let said = defers.get(&sheet_key(&dv.sheet));
                                     if first {
                                         let Some(said) = said else { continue };
                                         let why = format!("{AFF_ARCH_MARK} {}: {}", sheet_key(&dv.sheet), said.note);
+                                        let one_of = lettered.map_or_else(String::new, |(_, fam)| {
+                                            format!("; one {fam} of the gang of {} its plan letters under the note, in one box", slots.len())
+                                        });
                                         if let Some((_, h, note, _, _)) = noted
                                             && (said.heights || dv.aff_in.is_none())
                                         {
                                             dv.aff_in = Some(*h);
-                                            dv.aff_note = format!("{note} ({why})");
+                                            dv.aff_note = format!("{note} ({why}){one_of}");
                                             out.set += 1;
                                             out.from_architecture += 1;
                                         }
                                         if said.locations {
-                                            let moved = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]).dist(*q) / ft;
+                                            let to = slots.get(&k).copied().unwrap_or(*q);
+                                            let moved = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]).dist(to) / ft;
                                             if moved > 0.05 {
                                                 dv.located = format!(
                                                     "at its symbol on {} ({}) ({why}); the electrical plan's spot was {:.1} ft away at [{:.2}, {:.2}] ft",
@@ -1481,14 +1564,24 @@ pub(super) fn typical_heights(
                                                     dv.located.push_str(&format!("; at its dimensioned spot, not its drawn symbol: {why}"));
                                                     out.dimensioned += 1;
                                                 }
+                                                dv.located.push_str(&one_of);
                                                 let off = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]) - was;
-                                                dv.at = [q.x + off.x, q.y + off.y];
+                                                dv.at = match slots.get(&k) {
+                                                    Some(slot) => [slot.x, slot.y],
+                                                    None => [q.x + off.x, q.y + off.y],
+                                                };
                                                 out.moved += 1;
                                             }
                                         }
                                     } else if let Some((_, h, note, _, _)) = noted {
                                         dv.aff_in = Some(*h);
                                         dv.aff_note.clone_from(note);
+                                        if let Some((_, fam)) = lettered {
+                                            dv.aff_note.push_str(&format!(
+                                                "; one {fam} of the gang of {} its plan letters under the note, in one box",
+                                                slots.len()
+                                            ));
+                                        }
                                         out.set += 1;
                                     }
                                 }
@@ -2086,6 +2179,8 @@ pub(super) struct TypicalNotes {
     pub(super) from_elevations: usize,
     /// The electrical sheets whose notes send locations or heights to the architecture.
     pub(super) deferring_sheets: Vec<String>,
+    /// Gangs the architecture's plan letters under one note (`$$`) set in one box (Q6675).
+    pub(super) lettered_gangs: usize,
 }
 
 /// A sheet's height notes by its typical-room views, and each view's linework samples.
@@ -2112,7 +2207,55 @@ pub(super) struct NotedView {
     /// dimension strings put somewhere else than where the symbol is drawn (Q6605), and why: a
     /// dimensioned enlarged plan's number outranks its drawn symbol.
     pub(super) dimensioned: BTreeMap<usize, String>,
+    /// The notes (index in `notes`) whose device the plan letters as one gang of several
+    /// (`$$`, `S-S` under one `48\" AFF`: [`gang_marks`]), and how many devices the gang holds.
+    pub(super) gangs: BTreeMap<usize, (usize, &'static str)>,
 }
+
+/// How many devices, and of which gang family, a plan's lettering of one gang of marks
+/// (`$$`, `S-S`, `$ $ $`) says: each mark one device, of the family its rules-data list gives
+/// (`notes.gang_marks.<family>`); marks may be joined by dashes or spaces. Lettering of one mark,
+/// of marks of two families or of anything else: `None`.
+pub(super) fn gang_marks(text: &str) -> Option<(usize, &'static str)> {
+    let marks: String = text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    if marks.chars().count() < 2 || marks.chars().count() > MAX_GANG {
+        return None;
+    }
+    GANG_MARK_FAMILIES.iter().find_map(|fam| {
+        let list = gang_mark_words(fam);
+        marks.chars().all(|c| list.iter().any(|w| w.chars().eq(std::iter::once(c)))).then(|| (marks.chars().count(), *fam))
+    })
+}
+
+/// A gang family's marks (rules data `notes.gang_marks.<family>`; a family with no list: none).
+fn gang_mark_words(fam: &str) -> &'static [&'static str] {
+    match fam {
+        "switch" => cadaddy_mepfix::wordrules::words("notes.gang_marks.switch"),
+        _ => &[],
+    }
+}
+
+/// The middle of a piece of lettering (its line of capitals, half a text height up).
+pub(super) fn lettering_middle(t: &cadaddy_mepfix::sheet_facts::TextItem) -> cadaddy_geom::Vec2 {
+    let dir = cadaddy_geom::Vec2::from_angle(t.rotation);
+    let up = cadaddy_geom::Vec2::new(-dir.y, dir.x);
+    t.at + dir * (NOTE_CHAR_W * t.height * t.value.trim().chars().count() as f64 / 2.0) + up * (t.height / 2.0)
+}
+
+/// How far `p` is from a note's lettering (its line of capitals along its direction).
+pub(super) fn note_box_dist(p: cadaddy_geom::Vec2, t: &cadaddy_mepfix::sheet_facts::TextItem) -> f64 {
+    let end = t.at + cadaddy_geom::Vec2::from_angle(t.rotation) * (NOTE_CHAR_W * t.height * t.value.chars().count() as f64);
+    let ab = end - t.at;
+    let len2 = ab.x * ab.x + ab.y * ab.y;
+    let u = if len2 > 0.0 { (((p - t.at).x * ab.x + (p - t.at).y * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    p.dist(t.at + ab * u)
+}
+
+/// The gang families a plan may letter as marks (rules data `notes.gang_marks.<family>`).
+pub(super) const GANG_MARK_FAMILIES: [&str; 1] = ["switch"];
+/// A gang's lettering is by its height note: its middle at most this many of the note's text
+/// heights from the note's lettering (or from its leader's end).
+pub(super) const GANG_MARK_GAP: f64 = 3.0;
 
 /// A point a typical room's view marks on its sheet, and what it gives a device: `view_at` is
 /// where its view is looked for (a note's own place), `at` the device's place on the sheet (where

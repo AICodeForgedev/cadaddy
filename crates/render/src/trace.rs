@@ -666,8 +666,16 @@ impl Render {
                 let (jx, jy) = (rng.f(), rng.f());
                 let sx = (x as f64 + jx - w as f64 / 2.0) * px + v.center.x;
                 let sy = (h as f64 / 2.0 - y as f64 - jy) * px + v.center.y;
-                let o = v.right * sx + v.up * sy + v.dir * this.far;
-                let out = this.path(o, v.dir * -1.0, &mut rng, ((x as f32 + 0.5) / w as f32, row_t), false);
+                // A parallel view's rays run along it from behind the scene; a perspective view's
+                // leave its eye through the pixel on the plane a unit in front of it.
+                let (o, d) = match v.eye {
+                    None => (v.right * sx + v.up * sy + v.dir * this.far, v.dir * -1.0),
+                    Some(e) => {
+                        let d = (v.right * sx + v.up * sy - v.dir).normalized();
+                        (e.at + d * e.near, d)
+                    }
+                };
+                let out = this.path(o, d, &mut rng, ((x as f32 + 0.5) / w as f32, row_t), false);
                 if let (Some(s), Some(s2)) = (sum.get_mut(x), sum2.get_mut(x)) {
                     for (a, b) in s.iter_mut().zip(out.rgb) {
                         *a += b;
@@ -732,14 +740,17 @@ impl Render {
             let var: Vec<f32> = self.sum.iter().zip(&self.sum2).map(|(s, s2)| (s2 * k - (lum(*s) * k).powi(2)).max(0.0) * k).collect();
             c = denoise(&c, &var, &self.normal, &self.depth, &self.albedo, w as usize, h as usize);
         }
-        // Fog: by the first hit's distance from the front of the scene (rays start `far` along
-        // the view, so a hit `t` away lies at depth `far − t`), in linear light.
+        // Fog: by the first hit's distance from the front of the scene (a parallel view's rays
+        // start `far` along the view, so a hit `t` away lies at depth `far − t`; a perspective
+        // view's at its eye), in linear light.
         if let Some(fog) = &self.lit.fog {
-            let front = crate::light::fog_front(&self.lit, self.view.dir.normalized());
+            let dir = self.view.dir.normalized();
+            let front = crate::light::fog_front(&self.lit, dir);
+            let start = self.view.eye.map_or(self.far, |e| e.at.dot(dir));
             for (i, px) in c.iter_mut().enumerate() {
                 let t = self.depth.get(i).copied().unwrap_or(f32::INFINITY);
                 if t.is_finite() {
-                    *px = crate::light::apply_fog(*px, (front - self.far + f64::from(t)) as f32, fog);
+                    *px = crate::light::apply_fog(*px, (front - start + f64::from(t)) as f32, fog);
                 }
             }
         }
@@ -904,6 +915,7 @@ mod tests {
             height: 1.0,
             width_px: px,
             height_px: px,
+            eye: None,
         };
         Render::new(scene, view, lit, TraceOptions { bounces: 4, denoise: false, crop: None, seed: 7 })
     }
@@ -934,6 +946,30 @@ mod tests {
             assert!((brute - fast).abs() < 1e-9, "{brute} vs {fast}");
             assert_eq!(bvh.occluded(o, d, f64::MAX), brute < f64::MAX);
         }
+    }
+
+    #[test]
+    fn a_perspective_view_traces_from_its_eye() {
+        // Standing inside the box near its open side, 90° across: every ray leaves the eye and
+        // meets the room, the side walls at the image's sides, the ceiling above, the back wall
+        // ahead (a parallel view along +Y shows only the back wall).
+        let mut r = cornell(24);
+        r.view = ShadeView::perspective(Vec3::new(0.5, 0.1, 0.5), Vec3::new(0.5, 1.0, 0.5), std::f64::consts::FRAC_PI_2, 0.01, 24, 24).unwrap();
+        r.opts.bounces = 0;
+        r.pass();
+        assert!(r.depth.iter().all(|t| t.is_finite()), "a ray missed the room");
+        let n = |x: usize, y: usize| r.normal[y * 24 + x];
+        assert!(n(0, 12).x.abs() > 0.99 && n(23, 12).x.abs() > 0.99, "side walls: {:?} {:?}", n(0, 12), n(23, 12));
+        assert!(n(12, 0).z.abs() > 0.99, "ceiling: {:?}", n(12, 0));
+        assert!(n(12, 12).y.abs() > 0.99, "back wall: {:?}", n(12, 12));
+        // Nearer the back wall it fills more of the image.
+        let back = |r: &Render| r.normal.iter().filter(|n| n.y.abs() > 0.99).count();
+        let far_off = back(&r);
+        let mut near = cornell(24);
+        near.view = ShadeView::perspective(Vec3::new(0.5, 0.6, 0.5), Vec3::new(0.5, 1.0, 0.5), std::f64::consts::FRAC_PI_2, 0.01, 24, 24).unwrap();
+        near.opts.bounces = 0;
+        near.pass();
+        assert!(back(&near) > far_off * 2, "{} vs {far_off}", back(&near));
     }
 
     #[test]

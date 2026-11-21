@@ -1241,7 +1241,10 @@ fn put(s: &mut Session, cmd: &str, pl: &Placement, sp: &BuildingSpec) -> Result<
         d.model.remove(h);
         return Err(bad(
             cmd,
-            "it could not be recorded as an added item: the overrides are hidden (override.show: show them first) or the drawing holds the most overrides it can (100,000)",
+            format!(
+                "it could not be recorded as an added item: the overrides are hidden (override.show: show them first) or the drawing holds the most overrides it can ({})",
+                overrides::MAX_OVERRIDES
+            ),
         ));
     }
     Ok(h)
