@@ -1565,13 +1565,15 @@ mod override_store {
     }
 
     #[test]
-    fn the_stated_cap_of_overrides_saves_and_reopens() {
-        let d = with_overrides(cadaddy_doc::overrides::MAX_OVERRIDES, 700);
+    fn a_store_past_the_old_cap_of_overrides_saves_and_reopens() {
+        // Q6844: 100,000 was the most a drawing kept; a building finished by hand holds more.
+        let n = 150_000;
+        let d = with_overrides(n, 500);
         assert!(d.overrides.as_deref().map_or(0, str::len) > 64 << 20);
         let (bytes, state) = save::write_full(&d, None).unwrap();
         let (back, rep) = model::read(&bytes).unwrap();
         assert!(rep.notes.is_empty(), "{:?}", rep.notes);
-        assert_eq!(count(&back), cadaddy_doc::overrides::MAX_OVERRIDES);
+        assert_eq!(count(&back), n);
         // Saved again unchanged, incrementally: nothing of the store is rewritten.
         let Ok((save::Output::Append { bytes: added, .. }, _)) = save::save(&back, Some(&state), &|| None) else { panic!("append") };
         assert!(added.len() < 1 << 20, "{} bytes appended", added.len());

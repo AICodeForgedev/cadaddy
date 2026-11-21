@@ -43,6 +43,9 @@ pub struct Journal {
     /// different one at the next command means objects were selected by something the script
     /// doesn't hold (a click, a window).
     selection: Option<(usize, u64)>,
+    /// A command typed at the top with no prompts of its own is running: its start runs it as a
+    /// call one deeper, and that call is the outermost command all the same ([`Self::outermost`]).
+    typed: bool,
 }
 
 impl Journal {
@@ -123,6 +126,19 @@ impl Journal {
     /// Calls are being written at the top level (the only place the journal changes).
     pub(crate) fn at_top(&self) -> bool {
         self.depth <= 1
+    }
+
+    /// A command with no prompts of its own, typed at the top, starts (`on`) or ends: the call
+    /// its start runs it as is the outermost command ([`Self::outermost`]).
+    pub(crate) fn typed_call(&mut self, on: bool) {
+        self.typed = on;
+    }
+
+    /// Whether the command ending is the outermost one: at the top, or the call a command typed
+    /// at the top runs as (Q6844: OOPS typed at the command line took itself for a command
+    /// inside another, so what it brought back went unrecorded).
+    pub(crate) fn outermost(&self) -> bool {
+        self.depth <= 1 || (self.depth == 2 && self.typed)
     }
 
     /// Something the script can't redo happened: a comment line says what, and it is counted.
