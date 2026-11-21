@@ -24,6 +24,7 @@ mod governing;
 mod levelstorey;
 mod printcheck;
 mod reviewimpact;
+mod stackedroof;
 mod validateagent;
 mod validatebasis;
 mod validateconduit;
