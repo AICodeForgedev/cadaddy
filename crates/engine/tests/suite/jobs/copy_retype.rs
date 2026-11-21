@@ -63,7 +63,7 @@ fn tag(s: &Session, h: &str, key: &str) -> Option<String> {
 
 /// The types `bim.tree` files the model's elements under, with their counts.
 fn tree_types(s: &mut Session) -> String {
-    s.execute("bim.tree", &json!({"depth": 9})).map(|v| v.to_string()).unwrap_or_default()
+    s.execute("bim.tree", &json!({})).map(|v| v.to_string()).unwrap_or_default()
 }
 
 #[test]
