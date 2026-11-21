@@ -77,6 +77,7 @@ mod floorassembly;
 mod floorboxfeed;
 mod floorjoists;
 mod floornotes;
+mod flooroutline;
 mod followups_626;
 mod furnish;
 mod furniture_plan_ink;
