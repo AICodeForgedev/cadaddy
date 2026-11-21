@@ -282,6 +282,94 @@ pub(crate) struct Leg {
     /// The surface it runs over (sheet units) where nothing is built over it (a roof): its
     /// supports stand on that, never hang (Q6685).
     pub rests_on: Option<f64>,
+    /// It runs inside a built wall's body (Q6847): the studs it is bored through hold it, on its
+    /// own straps; never a trapeze or a rod in the wall.
+    pub in_wall: bool,
+    /// The floor of the storey over its level (sheet units): no rod passes it (Q6847).
+    pub cap_z: Option<f64>,
+}
+
+/// The built walls' bodies (Q6847): each piece's plan outline and the heights it spans, by
+/// level, bucketed in plan. A raceway stretch inside one is held by the framing it passes
+/// through; no support piece stands in one.
+#[derive(Debug, Default)]
+pub(crate) struct WallBodies {
+    pieces: Vec<(String, Vec<Vec2>, [f64; 2])>,
+    cell: f64,
+    grid: HashMap<(i64, i64), Vec<usize>>,
+}
+
+/// Most wall pieces looked at; most plan cells one fills.
+const MAX_WALL_PIECES: usize = 400_000;
+const MAX_WALL_CELLS: i64 = 4096;
+/// Points looked at along a leg (its ends left out: a box on the wall's face).
+const WALL_SAMPLES: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
+
+impl WallBodies {
+    /// The pieces (level, plan outline, heights spanned; sheet units, `upf` per foot). Pieces with
+    /// fewer than three finite corners or no height are left out.
+    pub(crate) fn new(pieces: impl IntoIterator<Item = (Option<String>, Vec<Vec2>, [f64; 2])>, upf: f64) -> WallBodies {
+        let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
+        let mut out = WallBodies { pieces: Vec::new(), cell: MEMBER_CELL_FT * upf, grid: HashMap::new() };
+        for (level, poly, zr) in pieces.into_iter().take(MAX_WALL_PIECES) {
+            let poly: Vec<Vec2> = poly.into_iter().take(256).collect();
+            if poly.len() < 3 || !poly.iter().all(|p| p.is_finite()) || !(zr[0].is_finite() && zr[1].is_finite() && zr[1] > zr[0]) {
+                continue;
+            }
+            let lo = poly.iter().fold(Vec2::new(f64::INFINITY, f64::INFINITY), |a, p| a.min(*p));
+            let hi = poly.iter().fold(Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), |a, p| a.max(*p));
+            let (x0, y0, x1, y1) = (out.c(lo.x), out.c(lo.y), out.c(hi.x), out.c(hi.y));
+            let (w, h) = (x1.saturating_sub(x0).saturating_add(1), y1.saturating_sub(y0).saturating_add(1));
+            if w <= 0 || h <= 0 || w.saturating_mul(h) > MAX_WALL_CELLS {
+                continue;
+            }
+            let i = out.pieces.len();
+            out.pieces.push((level.unwrap_or_default().to_ascii_lowercase(), poly, zr));
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    out.grid.entry((x, y)).or_default().push(i);
+                }
+            }
+        }
+        out
+    }
+
+    fn c(&self, v: f64) -> i64 {
+        let k = (v / self.cell).floor();
+        if k.is_finite() { k.clamp(-1e12, 1e12) as i64 } else { 0 }
+    }
+
+    /// Whether point `p` lies inside a wall piece of `level` (any level for a piece that names
+    /// none, or when `level` is empty).
+    pub(crate) fn holds_point(&self, level: &str, p: Vec3) -> bool {
+        if !p.is_finite() {
+            return false;
+        }
+        let q = Vec2::new(p.x, p.y);
+        self.grid.get(&(self.c(q.x), self.c(q.y))).into_iter().flatten().filter_map(|i| self.pieces.get(*i)).any(|(l, poly, zr)| {
+            (l.is_empty() || level.is_empty() || l.eq_ignore_ascii_case(level))
+                && p.z >= zr[0]
+                && p.z <= zr[1]
+                && cadaddy_geom::point_in_polygon(poly, q)
+        })
+    }
+
+    /// Whether the straight piece `a`–`b` runs inside the walls of `level`: every point looked
+    /// at along it (its ends left out) inside one.
+    pub(crate) fn holds(&self, level: &str, a: Vec3, b: Vec3) -> bool {
+        !self.pieces.is_empty() && WALL_SAMPLES.iter().all(|t| self.holds_point(level, a + (b - a) * *t))
+    }
+
+    /// Whether the box `lo`–`hi` lies inside the walls of `level`: its middle and its corners
+    /// pulled in by a tenth.
+    pub(crate) fn holds_box(&self, level: &str, lo: Vec3, hi: Vec3) -> bool {
+        if self.pieces.is_empty() {
+            return false;
+        }
+        let (a, b) = (lo + (hi - lo) * 0.1, lo + (hi - lo) * 0.9);
+        let mid = (lo + hi) * 0.5;
+        [mid, a, b, Vec3::new(a.x, b.y, mid.z), Vec3::new(b.x, a.y, mid.z)].into_iter().all(|p| self.holds_point(level, p))
+    }
 }
 
 /// A raceway strap: its atom, the stick it holds, where it is.
@@ -332,6 +420,11 @@ pub(crate) struct Planned {
     /// Stretches of a bank run inside the framing's depth: on their own straps to the members,
     /// no trapeze.
     pub stretches_in_framing: usize,
+    /// Stretches of a bank run inside a wall's body (Q6847): held by the studs they pass
+    /// through, on their own straps, no trapeze or rod in the wall.
+    pub stretches_in_wall: usize,
+    /// Rods whose top would have passed the floor over their storey, ended under it (Q6847).
+    pub rods_capped: usize,
 }
 
 /// A leg as the bank search sees it: its axis bucket, along coordinates and lateral position.
@@ -681,6 +774,12 @@ fn banks(legs: &[Leg], placed: &[Placed], straps: &[Strap], r: &SupportRules, up
             // Raceways run inside the framing's depth (through bored joists, a truss's open web)
             // are held by the members, strapped to them: no trapeze hangs there, no rod rises
             // through the floor above (Q6747). Their own straps stay.
+            // Raceways run inside a framed wall (bored through its studs) are held by the framing
+            // they pass through (NEC 358.30, 300.4(A)): no trapeze, no rod in the wall (Q6847).
+            if by_run.values().flatten().filter_map(|i| legs.get(*i)).any(|l| l.in_wall) {
+                out.stretches_in_wall += 1;
+                continue;
+            }
             if by_run.values().flatten().filter_map(|i| legs.get(*i)).any(|l| in_framing(l, r, upf)) {
                 out.stretches_in_framing += 1;
                 continue;
@@ -1021,9 +1120,20 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
     let structure = legs.get(first).and_then(|l| l.top_z).filter(|t| t.is_finite() && *t > z + inch);
     let top_from = legs.get(first).map_or("", |l| l.top_from);
     let fallback = structure.unwrap_or(z + r.rod_default_ft.max(0.0) * upf);
+    // No rod passes the floor over its storey (Q6847): a top over it ends at the structure's
+    // underside under that floor, else at the floor.
+    let cap = legs.get(first).and_then(|l| l.cap_z).filter(|c| c.is_finite() && *c > z);
     for spot in &rods {
-        let (s, hang, slid) = (spot.s, spot.hang, spot.slid);
-        let top = spot.top.unwrap_or(fallback);
+        let (s, mut hang, slid) = (spot.s, spot.hang, spot.slid);
+        let mut top = spot.top.unwrap_or(fallback);
+        let mut at_floor = false;
+        if let Some(c) = cap.filter(|c| top > c + inch / 4.0) {
+            let under = structure.filter(|t| *t <= c);
+            at_floor = under.is_none();
+            top = under.unwrap_or(c);
+            hang = Hang::Structure;
+            out.rods_capped += 1;
+        }
         let foot = at(s);
         let head = Vec3::new(foot.x, foot.y, top);
         let rod_ft = (top - z) / upf;
@@ -1049,7 +1159,13 @@ fn support(legs: &[Leg], held: &[(usize, Vec3)], bucket: i32, r: &SupportRules, 
             }
             Hang::Structure => {
                 out.rods_on_structure += 1;
-                let what = if structure.is_some() && !top_from.is_empty() { top_from } else { "structure not known: the rule's rod length" };
+                let what = if at_floor {
+                    "the floor over its storey: no rod passes it"
+                } else if structure.is_some() && !top_from.is_empty() {
+                    top_from
+                } else {
+                    "structure not known: the rule's rod length"
+                };
                 (format!("underside of the structure ({what})"), &r.anchor_item, r.rod_source.clone())
             }
         };
@@ -1202,6 +1318,8 @@ mod tests {
             top_from: "documented framing",
             rests_on: None,
             over: None,
+            in_wall: false,
+            cap_z: None,
         }
     }
 
@@ -1575,6 +1693,82 @@ mod tests {
         }
         // Each bridge fixed to both members; each rod under a member by its own hanger.
         assert_eq!(p.pieces.iter().filter(|x| x.atom.kind == "support_anchor").count(), 2 * 2 + 2);
+    }
+
+    /// Q6847: two raceways run side by side inside a stud wall's body (bored through its studs,
+    /// 24" over the floor) are held by the studs: no trapeze, no rod up the cavity, their straps
+    /// stay. The same two runs exposed hang on trapezes.
+    #[test]
+    fn a_bank_inside_a_wall_gets_no_trapeze() {
+        let mut legs = vec![leg(0, 0, [0.0, -1.0, 24.0], [240.0, -1.0, 24.0], 0.7), leg(1, 1, [0.0, 1.0, 24.0], [240.0, 1.0, 24.0], 0.7)];
+        let exposed = plan(&legs, &[], &[], &rules(), 12.0, 0, usize::MAX);
+        assert!(exposed.trapezes >= 2 && kinds(&exposed).get("rod").copied().unwrap_or(0) >= 4, "{exposed:?}");
+        for l in &mut legs {
+            l.in_wall = true;
+        }
+        let straps: Vec<Strap> = legs.iter().map(|l| Strap { atom: 50 + l.atom, held: l.atom, at: Vec3::new(120.0, l.a.y, 24.0) }).collect();
+        let p = plan(&legs, &straps, &[], &rules(), 12.0, 0, usize::MAX);
+        assert_eq!((p.trapezes, p.stretches_in_wall, p.wall_struts), (0, 1, 0), "{p:?}");
+        assert!(p.pieces.is_empty() && p.dropped.is_empty(), "{p:?}");
+    }
+
+    /// Q6847: no rod passes the floor over its storey. A bank 1 ft under the next floor with
+    /// nothing known over it would take the rule's 2 ft rods up through that floor: they end
+    /// under it, at the structure's underside where that is known, else at the floor.
+    #[test]
+    fn a_rod_never_passes_the_floor_over_its_storey() {
+        let mut legs: Vec<Leg> = (0..3).map(|k| leg(k, k, [0.0, 4.0 * k as f64, 108.0], [480.0, 4.0 * k as f64, 108.0], 1.0)).collect();
+        for l in &mut legs {
+            l.top_z = None;
+            l.cap_z = Some(120.0);
+        }
+        let p = plan(&legs, &[], &[], &rules(), 12.0, 0, usize::MAX);
+        let rods: Vec<&Atom> = p.pieces.iter().map(|x| &x.atom).filter(|a| a.kind == "rod").collect();
+        assert!(!rods.is_empty() && p.rods_capped == rods.len(), "{p:?}");
+        assert!(rods.iter().all(|a| a.a.z.max(a.b.z) <= 120.0 + 1e-9), "{rods:?}");
+        assert!(rods.iter().all(|a| a.extra.iter().any(|e| e.1.contains("the floor over its storey"))), "{rods:?}");
+        // The structure's underside known under that floor: the rods end there.
+        for l in &mut legs {
+            l.top_z = Some(118.0);
+        }
+        let p = plan(&legs, &[], &[], &rules(), 12.0, 0, usize::MAX);
+        assert_eq!(p.rods_capped, 0, "{p:?}");
+        assert!(p.pieces.iter().filter(|x| x.atom.kind == "rod").all(|x| (x.atom.b.z - 118.0).abs() < 1e-9));
+        // A member's bottom reported over the floor (a bad member): capped to the structure.
+        let high = Arc::new(Overhead::new(
+            vec![Member { a: Vec2::new(-100.0, 4.0), b: Vec2::new(600.0, 4.0), half: 1.0, z0: 150.0, z1: 160.0, kind: "joist" }],
+            12.0,
+        ));
+        for l in &mut legs {
+            l.over = Some(high.clone());
+        }
+        let p = plan(&legs, &[], &[], &rules(), 12.0, 0, usize::MAX);
+        assert!(p.rods_capped > 0, "{p:?}");
+        assert!(p.pieces.iter().filter(|x| x.atom.kind == "rod").all(|x| x.atom.b.z <= 118.0 + 1e-9), "{p:?}");
+    }
+
+    /// Q6847: a wall's body holds a piece running along inside it (not one crossing it, not one
+    /// over its top, not one on another level).
+    #[test]
+    fn wall_bodies_hold_what_runs_inside_them() {
+        let poly = vec![Vec2::new(0.0, -3.375), Vec2::new(240.0, -3.375), Vec2::new(240.0, 3.375), Vec2::new(0.0, 3.375)];
+        let w = WallBodies::new([(Some("2".to_string()), poly, [0.0, 108.0])], 12.0);
+        assert!(w.holds("2", Vec3::new(0.0, 1.0, 24.0), Vec3::new(240.0, 1.0, 24.0)));
+        assert!(!w.holds("3", Vec3::new(0.0, 1.0, 24.0), Vec3::new(240.0, 1.0, 24.0)));
+        assert!(!w.holds("2", Vec3::new(120.0, -40.0, 24.0), Vec3::new(120.0, 40.0, 24.0)), "crossing it");
+        assert!(!w.holds("2", Vec3::new(0.0, 1.0, 110.0), Vec3::new(240.0, 1.0, 110.0)), "over its top");
+        assert!(w.holds("2", Vec3::new(60.0, 0.0, 30.0), Vec3::new(60.0, 0.0, 100.0)), "a rod up its cavity");
+        assert!(w.holds_box("2", Vec3::new(10.0, -1.0, 20.0), Vec3::new(14.0, 1.0, 22.0)));
+        assert!(!w.holds_box("2", Vec3::new(10.0, -1.0, 20.0), Vec3::new(14.0, 9.0, 22.0)), "sticking out of its face");
+        let bad = WallBodies::new(
+            [
+                (None, vec![Vec2::new(f64::NAN, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0)], [0.0, 1.0]),
+                (None, vec![Vec2::new(-1e300, -1e300), Vec2::new(1e300, -1e300), Vec2::new(1e300, 1e300)], [0.0, 1.0]),
+                (None, vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0)], [f64::INFINITY, 1.0]),
+            ],
+            f64::NAN,
+        );
+        assert!(bad.pieces.is_empty() && !bad.holds("", Vec3::new(0.5, 0.2, 0.5), Vec3::new(f64::NAN, 0.0, 0.0)));
     }
 
     #[test]

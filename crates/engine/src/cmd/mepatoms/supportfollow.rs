@@ -308,6 +308,68 @@ pub(crate) fn check(d: &Drawing) -> Checked {
     check_net(&net)
 }
 
+/// The pieces of a hung trapeze: none stands inside a wall's body (Q6847).
+const TRAPEZE_PARTS: [&str; 5] = ["strut", "strut_strap", "rod", "support_anchor", "strut_nut"];
+/// The rule the placement check cites.
+pub(crate) const PLACEMENT_RULE: &str = "raceway inside a framed wall is held by the framing it passes through (bored studs, straps on studs: NEC 358.30(A)/(B), 300.4(A)), never by a trapeze or rod in the wall; a rod runs from its strut to the structure over it on its own storey and never passes a floor or roof (Q6847)";
+
+/// Where the trapezes stand (Q6847): the trapeze pieces lying inside a built wall's body, and
+/// the rods whose top passes the floor over their storey. `{trapezePieces, supportsInWall,
+/// inWallByKind, rods, rodsThroughFloor, samples, rule}`.
+pub(crate) fn placement(d: &Drawing) -> Value {
+    let upf = super::follow::upf_of(d);
+    let walls = super::build::wall_bodies(d, upf);
+    let tol = upf / 48.0;
+    let mut floors: Vec<f64> = super::super::bspec::stored(d)
+        .ok()
+        .flatten()
+        .map(|sp| sp.levels.iter().take(10_000).map(|l| l.elevation_ft * upf).filter(|z| z.is_finite()).collect())
+        .unwrap_or_default();
+    floors.sort_by(f64::total_cmp);
+    floors.dedup_by(|a, b| (*a - *b).abs() <= tol);
+    let (mut pieces, mut rods, mut through) = (0usize, 0usize, 0usize);
+    let mut in_wall: BTreeMap<String, usize> = BTreeMap::new();
+    let mut samples: Vec<String> = Vec::new();
+    for e in d.model.iter().take(MAX_PIECES) {
+        let Some(m) = mesh_of(e) else { continue };
+        let ps = props::read(&e.common.xdata);
+        let kind = text(&ps, ATOM_KEY);
+        if !TRAPEZE_PARTS.contains(&kind.as_str()) {
+            continue;
+        }
+        let (lo, hi) = m.vertices.iter().take(100_000).fold(
+            (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY)),
+            |(a, b), v| (Vec3::new(a.x.min(v.x), a.y.min(v.y), a.z.min(v.z)), Vec3::new(b.x.max(v.x), b.y.max(v.y), b.z.max(v.z))),
+        );
+        if !(lo.is_finite() && hi.is_finite()) {
+            continue;
+        }
+        pieces += 1;
+        let level = super::super::bspec::made_level(e).unwrap_or_default();
+        if walls.holds_box(&level, lo, hi) {
+            *in_wall.entry(kind.clone()).or_default() += 1;
+            if samples.len() < 20 {
+                samples.push(format!("{} {} inside a wall at {}", kind, e.handle.hex(), ft((lo + hi) * 0.5, upf)));
+            }
+        }
+        if kind == "rod" {
+            rods += 1;
+            // Its storey's floor: the highest at or under its foot; the next one over it.
+            let next = floors.iter().copied().filter(|f| *f > lo.z + tol).reduce(f64::min);
+            if next.is_some_and(|n| hi.z > n + tol) {
+                through += 1;
+                if samples.len() < 20 {
+                    samples.push(format!("rod {} passes the floor over its storey at {}", e.handle.hex(), ft(hi, upf)));
+                }
+            }
+        }
+    }
+    json!({
+        "trapezePieces": pieces, "supportsInWall": in_wall.values().sum::<usize>(), "inWallByKind": in_wall,
+        "rods": rods, "rodsThroughFloor": through, "samples": samples, "rule": PLACEMENT_RULE,
+    })
+}
+
 fn ft(p: Vec3, upf: f64) -> String {
     format!("{:.1},{:.1},{:.1}", p.x / upf, p.y / upf, p.z / upf)
 }
