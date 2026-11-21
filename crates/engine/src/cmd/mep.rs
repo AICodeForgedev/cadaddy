@@ -177,8 +177,12 @@ pub(crate) fn seat_in_plenum_under(sp: &mut BuildingSpec, more: &[cadaddy_walk3d
             (c.is_finite() && c > 0.0).then_some((c, area.is_some()))
         })
         .collect();
-    for (t, c) in sp.mep.terminals.iter_mut().zip(ceilings) {
-        let Some((c, area)) = c else { continue };
+    // A wall- or duct-mounted terminal (its schedule's mounting) is not set in the ceiling: its
+    // height is its mounting's ([`super::airmount`], set as the ceilings are built).
+    let side = super::airmount::Rule::load();
+    let on_a_side: Vec<bool> = sp.mep.terminals.iter().map(|t| side.on_a_side(&sp.mep.air_device_schedule, t)).collect();
+    for ((t, c), on_a_side) in sp.mep.terminals.iter_mut().zip(ceilings).zip(on_a_side) {
+        let Some((c, area)) = c.filter(|_| !on_a_side) else { continue };
         let in_ceiling = ["diffuser", "register", "grille"].iter().any(|k| t.terminal_kind.contains(k));
         if t.bottom_ft.is_finite() && (t.bottom_ft > c + 1e-9 || (area && in_ceiling && (t.bottom_ft - c).abs() > 1e-9)) {
             t.bottom_ft = c;
@@ -4453,7 +4457,14 @@ pub(crate) fn build_with(d: &mut Drawing, sp: &BuildingSpec, atoms: bool) -> Val
         }
     }
 
-    // -- Terminals --
+    // -- Terminals: a ceiling one a flat box in the ceiling; a wall- or duct-mounted one (its
+    // schedule's mounting, Q6849) a vertical face on its wall, soffit or duct. --
+    let side = super::airmount::Rule::load();
+    let hosts = if sp.mep.terminals.iter().take(MAX_RUNS).any(|t| side.on_a_side(&sp.mep.air_device_schedule, t)) {
+        super::airmount::Hosts::of(d)
+    } else {
+        super::airmount::Hosts::none()
+    };
     for term in sp.mep.terminals.iter().take(MAX_RUNS) {
         let Some(sy) = sp.mep.systems.iter().find(|s| s.name == term.system).filter(|s| s.show) else { continue };
         let Some(level) = sp.level(&term.level) else { continue };
@@ -4463,8 +4474,14 @@ pub(crate) fn build_with(d: &mut Drawing, sp: &BuildingSpec, atoms: bool) -> Val
         let center = Vec2::new(term.at[0], term.at[1]);
         let z0 = (level.elevation_ft + term.bottom_ft) * upf;
         let mut m = super::wallgen::empty_mesh();
+        let mount = side.mount(&sp.mep.air_device_schedule, term);
+        let mut placed = None;
         if term.terminal_kind.starts_with("sprinkler") {
             add_sprinkler_mesh(&mut m, center, &term.terminal_kind, z0, upf);
+        } else if mount != super::airmount::Mount::Ceiling {
+            let p = super::airmount::place(&side, &hosts, sp, term, mount, level.elevation_ft * upf, upf);
+            super::wallgen::add_box(&mut m, p.a, p.b, p.depth, p.z0, p.z1);
+            placed = Some(p);
         } else {
             add_terminal_mesh(&mut m, center, term.size_in, z0, upf);
         }
@@ -4485,6 +4502,27 @@ pub(crate) fn build_with(d: &mut Drawing, sp: &BuildingSpec, atoms: bool) -> Val
             }
             if let Some(c) = term.cfm.filter(|c| c.is_finite() && *c > 0.0) {
                 x.push(t(1000, format!("prop:{TERMINAL_CFM}={c}")));
+            }
+            // On its wall, soffit or duct (Q6849): its mounting, the face it throws from, its host
+            // and the rule that set it there.
+            if let Some(p) = &placed {
+                x.push(t(1000, format!("prop:MOUNTING={}", mount.as_str())));
+                x.push(t(1000, format!("prop:THROW={:.3},{:.3}", p.out.x, p.out.y)));
+                match &p.host {
+                    Some(h) => {
+                        x.push(t(1000, format!("prop:HOST={}", h.kind())));
+                        match h {
+                            super::airmount::Host::Wall(w) => x.push(t(1000, format!("prop:HOST_WALL={}", w.hex()))),
+                            super::airmount::Host::Soffit(w) => x.push(t(1000, format!("prop:HOST_SOFFIT={}", w.hex()))),
+                            super::airmount::Host::Duct => {}
+                        }
+                    }
+                    None => {
+                        x.push(t(1000, format!("prop:PLACEMENT=review: no wall, soffit or duct within {:.0}' of where it was read", side.reach(1.0))))
+                    }
+                }
+                let what = format!("{} mounted, on its {}", mount.as_str(), p.host.as_ref().map_or("tag's place", |h| h.kind()));
+                x.push(t(1000, format!("prop:MOUNT_BASIS={}", side.basis_for(&what))));
             }
             x.extend(super::provenance::tags(term.made, &term.basis));
             // What an edit changed on it, the documents' value beside it (Q6502).
