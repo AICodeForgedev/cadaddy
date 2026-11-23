@@ -87,6 +87,9 @@ pub(crate) struct Rules {
     pub pit_slab_ft: f64,
     pub rule: String,
     pub parts: Parts,
+    /// What stands in the shaft (Q6863): entrances, rails, counterweight, buffers, ladder, hall
+    /// stations, hoist beam.
+    pub equipment: super::hoistway_equip::Rules,
 }
 
 /// Which part of a hoistway a view or a panel row is about (Q6615), as data: an elevator word
@@ -126,19 +129,28 @@ pub(crate) struct Reading {
     pub depths: Vec<(f64, String)>,
     pub pits: Vec<(f64, String)>,
     pub overheads: Vec<(f64, String)>,
+    /// What stands in the shaft (Q6863), each value with where it was read.
+    pub entrance_widths: Vec<(f64, String)>,
+    pub entrance_heights: Vec<(f64, String)>,
+    pub ratings: Vec<(String, String)>,
+    pub car_dbgs: Vec<(f64, String)>,
+    pub cwt_dbgs: Vec<(f64, String)>,
+    pub cwt_positions: Vec<(String, String)>,
+    pub strikes: Vec<(String, String)>,
+    pub car_buffers: Vec<(f64, String)>,
 }
 
 /// A length written on a page: where it starts and ends (char indices) and its feet (a lead
 /// minus sign, an elevation below the floor as in `-4'-8" PIT EL`, is left off: a depth).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Len {
-    start: usize,
-    end: usize,
-    ft: f64,
+pub(super) struct Len {
+    pub start: usize,
+    pub end: usize,
+    pub ft: f64,
 }
 
 /// Every length in `t` (upper case, straight quotes): `7'-4"`, `7' - 4 1/2"`, `12'`, `88"`.
-fn lengths(t: &[char]) -> Vec<Len> {
+pub(super) fn lengths(t: &[char]) -> Vec<Len> {
     let mut out = Vec::new();
     let digits = |i: &mut usize| -> Option<f64> {
         let b = *i;
@@ -221,7 +233,7 @@ fn lengths(t: &[char]) -> Vec<Len> {
 }
 
 /// Where a word or phrase stands whole in `t` (upper case): its char ranges.
-fn find_word(t: &[char], word: &str) -> Vec<(usize, usize)> {
+pub(super) fn find_word(t: &[char], word: &str) -> Vec<(usize, usize)> {
     let w: Vec<char> = word.trim().to_ascii_uppercase().chars().collect();
     let mut out = Vec::new();
     if w.is_empty() || w.len() > t.len() {
@@ -250,6 +262,7 @@ fn read_segment(seg: &str, at: &str, r: &Rules, out: &mut Reading) {
     let up: Vec<char> =
         seg.to_ascii_uppercase().replace(['\u{2019}', '\u{2032}', '`'], "'").replace(['\u{201D}', '\u{2033}', '\u{201C}'], "\"").chars().collect();
     let lens = lengths(&up);
+    super::hoistway_equip::read_segment(&up, &lens, at, &r.equipment, out);
     if lens.is_empty() {
         return;
     }
@@ -350,7 +363,7 @@ pub(crate) fn read_text(text: &str, doc: &str, r: &Rules, out: &mut Reading) {
 }
 
 /// The values of one size, the most read first (the first read first among equals).
-fn ranked(list: &[(f64, String)]) -> Vec<(f64, String, usize)> {
+pub(super) fn ranked(list: &[(f64, String)]) -> Vec<(f64, String, usize)> {
     let mut out: Vec<(f64, String, usize)> = Vec::new();
     for (v, at) in list {
         match out.iter_mut().find(|o| (o.0 - v).abs() < 0.01) {
@@ -367,7 +380,7 @@ impl Reading {
     /// What was read as the spec keeps it; none when nothing was.
     pub(crate) fn data(&self) -> Option<ElevatorData> {
         let (w, d, p, o) = (ranked(&self.widths), ranked(&self.depths), ranked(&self.pits), ranked(&self.overheads));
-        if w.is_empty() && d.is_empty() && p.is_empty() && o.is_empty() {
+        if w.is_empty() && d.is_empty() && p.is_empty() && o.is_empty() && !super::hoistway_equip::read_any(self) {
             return None;
         }
         let mut data = ElevatorData {
@@ -382,6 +395,7 @@ impl Reading {
                 data.sources.insert(key.into(), x.1.chars().take(200).collect());
             }
         }
+        super::hoistway_equip::fill(self, &mut data);
         Some(data)
     }
 }
@@ -469,15 +483,15 @@ fn run_read(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A box of a built wall element of a level: its element, plan bounds and wall type.
 #[derive(Clone, Debug)]
-struct Wall {
-    handle: Handle,
-    b: Bounds2,
-    wall_type: Option<String>,
+pub(super) struct Wall {
+    pub handle: Handle,
+    pub b: Bounds2,
+    pub wall_type: Option<String>,
 }
 
 impl Wall {
     /// Its axis when it is a thin box along x (0) or y (1), and its thickness.
-    fn axis(&self, max_t: f64) -> Option<(usize, f64)> {
+    pub(super) fn axis(&self, max_t: f64) -> Option<(usize, f64)> {
         let (w, h) = (self.b.width(), self.b.height());
         if w <= h && w <= max_t && h >= 1.5 * w {
             Some((1, w))
@@ -489,15 +503,15 @@ impl Wall {
     }
 }
 
-fn lo(b: &Bounds2, axis: usize) -> f64 {
+pub(super) fn lo(b: &Bounds2, axis: usize) -> f64 {
     if axis == 0 { b.min.x } else { b.min.y }
 }
 
-fn hi(b: &Bounds2, axis: usize) -> f64 {
+pub(super) fn hi(b: &Bounds2, axis: usize) -> f64 {
     if axis == 0 { b.max.x } else { b.max.y }
 }
 
-fn overlap(a: (f64, f64), b: (f64, f64)) -> f64 {
+pub(super) fn overlap(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.1.min(b.1) - a.0.max(b.0)).max(0.0)
 }
 
@@ -592,7 +606,7 @@ fn fit_axis(
 /// A wall mesh's boxes (the build lays a wall as boxes of 8 corners and 6 faces: its pieces
 /// beside its openings, a closed shaft's four sides): each box's plan bounds, height, and
 /// whether it stands square to the axes. A mesh of another make is one piece, not square.
-fn pieces(m: &Mesh) -> Vec<(Bounds2, (f64, f64), bool, usize)> {
+pub(super) fn pieces(m: &Mesh) -> Vec<(Bounds2, (f64, f64), bool, usize)> {
     let n = m.vertices.len() / 8;
     let boxes = m.vertices.len().is_multiple_of(8) && m.faces.len() == 6 * n && n > 0;
     let one = |vs: &[cadaddy_geom::Vec3]| {
@@ -612,7 +626,7 @@ fn pieces(m: &Mesh) -> Vec<(Bounds2, (f64, f64), bool, usize)> {
 }
 
 /// The level's built walls, a [`Wall`] per box.
-fn level_walls(d: &Drawing, level: &str) -> Vec<Wall> {
+pub(super) fn level_walls(d: &Drawing, level: &str) -> Vec<Wall> {
     let mut out = Vec::new();
     for e in d
         .model
@@ -705,7 +719,7 @@ fn cut_out(d: &mut Drawing, h: Handle, inside: &Bounds2, tol: f64, max_t: f64) -
 
 /// The element tags of a part this module makes (`part`, its level, its name), with how it is
 /// known and why.
-fn tags(part: &str, level: &str, name: &str, made: Made, basis: &str) -> Vec<RawTag> {
+pub(super) fn tags(part: &str, level: &str, name: &str, made: Made, basis: &str) -> Vec<RawTag> {
     let t = |v: String| RawTag { code: 1000, value: v };
     let mut x = vec![
         RawTag { code: 1001, value: wallgen::APP.into() },
@@ -718,7 +732,7 @@ fn tags(part: &str, level: &str, name: &str, made: Made, basis: &str) -> Vec<Raw
     x
 }
 
-fn with_props(xdata: Vec<RawTag>, values: &[(&str, f64, &str, SourceKind)]) -> Vec<RawTag> {
+pub(super) fn with_props(xdata: Vec<RawTag>, values: &[(&str, f64, &str, SourceKind)]) -> Vec<RawTag> {
     let mut ps = Props::default();
     for (k, v, src, kind) in values {
         if v.is_finite() {
@@ -730,7 +744,7 @@ fn with_props(xdata: Vec<RawTag>, values: &[(&str, f64, &str, SourceKind)]) -> V
     props::write(&xdata, &ps)
 }
 
-fn ensure_layer(d: &mut Drawing, layer: &str, color: u8) {
+pub(super) fn ensure_layer(d: &mut Drawing, layer: &str, color: u8) {
     if d.layer(layer).is_none() {
         d.layers.push(cadaddy_doc::Layer { name: layer.into(), color: cadaddy_doc::color::Color::Index(color), ..cadaddy_doc::Layer::default() });
     }
@@ -749,7 +763,7 @@ fn ring(rect: &Bounds2, t: f64, z0: f64, z1: f64) -> Mesh {
 }
 
 /// A flat slab over `rect` from `z0` to `z1`.
-fn slab(m: &mut Mesh, rect: &Bounds2, z0: f64, z1: f64) {
+pub(super) fn slab(m: &mut Mesh, rect: &Bounds2, z0: f64, z1: f64) {
     let y = (rect.min.y + rect.max.y) / 2.0;
     wallgen::add_box(m, Vec2::new(rect.min.x, y), Vec2::new(rect.max.x, y), rect.height(), z0, z1);
 }
@@ -766,13 +780,15 @@ struct Seen {
 
 /// One hoistway on one level as built.
 #[derive(Clone, Debug)]
-struct Shaft {
-    level: String,
-    name: String,
-    rect: Bounds2,
-    t: f64,
+pub(super) struct Shaft {
+    pub level: String,
+    pub name: String,
+    pub rect: Bounds2,
+    pub t: f64,
     /// Which stack (one elevator's shafts on the storeys it serves) it is in.
-    stack: usize,
+    pub stack: usize,
+    /// The doors the plan draws in the shaft's walls on this landing: element, plan bounds.
+    pub doors: Vec<(Handle, Bounds2)>,
 }
 
 /// Build the hoistways (see the module doc); the report.
@@ -956,16 +972,17 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             removed += 1;
         }
         // Each side the plan draws no wall on (less its door) gets the shaft's wall.
-        let doors: Vec<Bounds2> = d
+        let shaft_doors: Vec<(Handle, Bounds2)> = d
             .model
             .iter()
             .take(MAX_ELEMENTS)
             .filter(|e| {
                 wallgen::made_as(e).as_deref() == Some("door") && super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&level.name))
             })
-            .map(|e| cadaddy_doc::entity_bounds(d, e, 0))
-            .filter(|b| b.intersects(&rect.expand(t + tol)))
+            .map(|e| (e.handle, cadaddy_doc::entity_bounds(d, e, 0)))
+            .filter(|(_, b)| b.intersects(&rect.expand(t + tol)))
             .collect();
+        let doors: Vec<Bounds2> = shaft_doors.iter().map(|x| x.1).collect();
         let z0 = level.elevation_ft * upf;
         let z1 = (level.elevation_ft + level.height_ft.max(0.1)) * upf;
         let basis = format!(
@@ -1043,7 +1060,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             "box": [[rect.min.x, rect.min.y], [rect.max.x, rect.max.y]],
             "wall_in": (t / upf * 12.0 * 10.0).round() / 10.0, "wall_type": wall_type.clone(), "walls_added": sides_added,
         }));
-        shafts.push(Shaft { level: level.name.clone(), name: name.clone(), rect, t, stack });
+        shafts.push(Shaft { level: level.name.clone(), name: name.clone(), rect, t, stack, doors: shaft_doors });
     }
     // The shafts one above the other: each stack's pit under its lowest landing and overrun over
     // its top one.
@@ -1056,6 +1073,7 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     }
     let elevation = |s: &Shaft| sp.level(&s.level).map_or(0.0, |l| l.elevation_ft);
     let (mut pits, mut overruns, mut lifted) = (0usize, 0usize, 0usize);
+    let mut equipped: Vec<super::hoistway_equip::Stack> = Vec::new();
     let mut sorted_levels: Vec<&cadaddy_walk3d::Level> = sp.levels.iter().filter(|l| l.sheet.is_none()).collect();
     sorted_levels.sort_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft));
     for g in &built {
@@ -1088,6 +1106,13 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             None => (r.default_overhead_ft, r.default_overhead_basis.clone(), Made::Inferred),
         };
         let top_ft = elevation(top);
+        equipped.push(super::hoistway_equip::Stack {
+            shafts: g.iter().map(|s| (*s).clone()).collect(),
+            pit_ft,
+            pit_from: if pit_made == Made::Derived { pit_src.clone() } else { String::new() },
+            overhead_ft: oh_ft,
+            overhead_from: if oh_made == Made::Derived { oh_src.clone() } else { String::new() },
+        });
         let above = sorted_levels.iter().find(|l| l.elevation_ft > top_ft + 0.01);
         let roof_ft = above.map_or_else(|| sp.level(&top.level).map_or(top_ft, |l| top_ft + l.height_ft), |l| l.elevation_ft);
         let ceiling_ft = top_ft + oh_ft;
@@ -1170,9 +1195,10 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             }
         }
     }
+    let equipment = super::hoistway_equip::build(d, sp, &r, &data, &equipped, upf);
     json!({
         "hoistways": shafts.len(), "shafts": report, "shaftWalls": added, "wallsRemoved": removed, "wallsCut": clipped,
-        "pits": pits, "overruns": overruns, "equipmentOnOverrun": lifted, "notes": notes,
+        "pits": pits, "overruns": overruns, "equipmentOnOverrun": lifted, "notes": notes, "equipment": equipment,
         "data": sp.elevator_data,
     })
 }
