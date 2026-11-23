@@ -34,19 +34,55 @@ struct Bare {
     level: String,
     circuit: String,
     entry: Vec3,
+    /// A wall device's back (its body's middle on the side of its wall, at its entry's height):
+    /// its run comes to it in the wall behind it (Q6867) and through the back into it.
+    back: Option<Vec3>,
     /// A luminaire whose type carries its own junction box: its leads are spliced in it (Q6349).
     leads: bool,
 }
 
-/// The boxless device a run's end at `p` is at: within `touch` of its entry, on its level, of the
-/// run's circuit (`circuit`; `None`: any circuit, a routed run's end), the nearest.
+/// The boxless device a run's end at `p` is at: within `touch` of its entry (or its back), on
+/// its level, of the run's circuit (`circuit`; `None`: any circuit, a routed run's end), the
+/// nearest.
 fn touched_bare(bare: &[Bare], level: &str, p: Vec3, touch: f64, circuit: Option<&str>) -> Option<Handle> {
+    touched_bare_at(bare, level, p, touch, circuit).map(|b| b.device)
+}
+
+fn touched_bare_at<'a>(bare: &'a [Bare], level: &str, p: Vec3, touch: f64, circuit: Option<&str>) -> Option<&'a Bare> {
     bare.iter()
         .filter(|b| b.level.eq_ignore_ascii_case(level) && circuit.is_none_or(|c| !c.is_empty() && on_circuit(&b.circuit, c)))
-        .map(|b| (b.device, super::dist(b.entry, p)))
+        .map(|b| (b, super::dist(b.entry, p).min(b.back.map_or(f64::INFINITY, |q| super::dist(q, p)))))
         .filter(|(_, d)| *d <= touch)
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(h, _)| h)
+        .map(|(b, _)| b)
+}
+
+/// A wall device's back at height `z` (Q6867): its plan box's middle moved back along `out` (its
+/// face's outward direction) by half its depth across the face.
+fn back_of(plan: &Bounds2, out: Option<Vec2>, z: f64) -> Option<Vec3> {
+    let o = out.filter(|o| o.is_finite() && o.len() > 1e-9)?;
+    let o = o * (1.0 / o.len());
+    let c = plan.center();
+    let depth = (plan.max - plan.min).dot(Vec2::new(o.x.abs(), o.y.abs()));
+    let b = c - o * (depth / 2.0);
+    (b.is_finite() && z.is_finite()).then(|| Vec3::new(b.x, b.y, z))
+}
+
+/// A routed run's end at a wall device it was routed to in the wall behind it (Q6867): on through
+/// the device's back (`back`) at the end's height, square out of the wall into it.
+fn into_back(pts: &mut Vec<Vec3>, end: usize, back: Option<Vec3>, upf: f64) {
+    let Some(b) = back else { return };
+    let tiny = upf / 192.0;
+    let Some(p) = (if end == 0 { pts.first() } else { pts.last() }).copied() else { return };
+    let q = Vec3::new(b.x, b.y, p.z);
+    if Vec2::new(p.x, p.y).dist(Vec2::new(q.x, q.y)) <= tiny || !q.is_finite() {
+        return;
+    }
+    if end == 0 {
+        pts.insert(0, q);
+    } else {
+        pts.push(q);
+    }
 }
 
 struct DevBox {
@@ -86,6 +122,8 @@ struct DirectDev {
     level: String,
     circuit: String,
     at: Vec3,
+    /// A wall-hung one's back (Q6867, as [`Bare::back`]).
+    back: Option<Vec3>,
 }
 
 /// A gear element (a panel) a home run can end at.
@@ -1713,7 +1751,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 && bare.len() < MAX_DEVICES
             {
                 let c = plan.center();
-                bare.push(Bare { device: *h, level: level.clone(), circuit, entry: Vec3::new(c.x, c.y, *z1), leads: false });
+                let back = back_of(plan, face_at(h, ps), *z1);
+                bare.push(Bare { device: *h, level: level.clone(), circuit, entry: Vec3::new(c.x, c.y, *z1), back, leads: false });
             }
             continue;
         };
@@ -1746,7 +1785,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                 let circuit = ps.get("circuit").map(Prop::text).filter(|c| !c.trim().is_empty()).unwrap_or_default();
                 let c = plan.center();
                 if bare.len() < MAX_DEVICES {
-                    bare.push(Bare { device: *h, level: level.clone(), circuit, entry: Vec3::new(c.x, c.y, *z1), leads: true });
+                    let back = back_of(plan, face_at(h, ps), *z1);
+                    bare.push(Bare { device: *h, level: level.clone(), circuit, entry: Vec3::new(c.x, c.y, *z1), back, leads: true });
                 }
                 continue;
             }
@@ -1769,7 +1809,8 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
             // Equipment fed in its own wiring compartment: its runs end in it, no box of ours.
             if rl.box_choice(bk).is_some() {
                 let c = plan.center();
-                direct.push(DirectDev { device: *h, level: level.clone(), circuit: circuit.clone(), at: Vec3::new(c.x, c.y, *z1) });
+                let back = back_of(plan, face_at(h, ps), *z1);
+                direct.push(DirectDev { device: *h, level: level.clone(), circuit: circuit.clone(), at: Vec3::new(c.x, c.y, *z1), back });
                 *no_box.entry(format!("{bk}: fed in its own wiring compartment")).or_default() += 1;
             } else {
                 *no_box.entry(format!("{bk}: its own enclosure")).or_default() += 1;
@@ -2740,7 +2781,7 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                         .iter()
                         .enumerate()
                         .filter(|(_, x)| x.level.eq_ignore_ascii_case(&key.level))
-                        .map(|(xi, x)| (xi, x.device, super::dist(x.at, p)))
+                        .map(|(xi, x)| (xi, x.device, super::dist(x.at, p).min(x.back.map_or(f64::INFINITY, |q| super::dist(q, p)))))
                         .filter(|(.., d)| *d <= routed_touch)
                         .min_by(|a, b| a.2.total_cmp(&b.2));
                     // Equipment fed in its own wiring compartment is fed at its connection: an end
@@ -2775,12 +2816,14 @@ pub(crate) fn build_named(d: &mut Drawing, sp: &BuildingSpec, names: &[String]) 
                     }
                     if let Some((xi, dv, _)) = at_equipment {
                         taken_direct.insert(xi);
+                        into_back(&mut c.pts, end, direct.get(xi).and_then(|x| x.back), upf);
                         *land = Some(Land::Device(dv));
                         routed_on_device += 1;
                         continue;
                     }
-                    if let Some(h) = touched_bare(&bare, &key.level, p, routed_touch, None) {
-                        *land = Some(Land::Device(h));
+                    if let Some(b) = touched_bare_at(&bare, &key.level, p, routed_touch, None) {
+                        into_back(&mut c.pts, end, b.back, upf);
+                        *land = Some(Land::Device(b.device));
                         routed_on_device += 1;
                         continue;
                     }
@@ -5262,6 +5305,40 @@ pub(crate) fn gear_voltage(sp: &BuildingSpec, panel: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6867: a wall device's back (its body on the face of a wall behind it, facing +y) and a
+    /// routed run ending in the wall behind it going on through that back into it, square out
+    /// of the wall at its height; no face, nothing.
+    #[test]
+    fn a_run_ending_in_the_wall_behind_a_device_goes_into_its_back() {
+        let plan = Bounds2::new(Vec2::new(26.0, 7.25), Vec2::new(34.0, 11.25));
+        let back = back_of(&plan, Some(Vec2::new(0.0, 2.0)), 72.0).expect("back");
+        assert!((back.x - 30.0).abs() < 1e-9 && (back.y - 7.25).abs() < 1e-9 && (back.z - 72.0).abs() < 1e-9, "{back:?}");
+        assert!(back_of(&plan, None, 72.0).is_none());
+        let mut pts = vec![Vec3::new(30.0, 3.625, 110.0), Vec3::new(30.0, 3.625, 72.0)];
+        into_back(&mut pts, 1, Some(back), 12.0);
+        assert_eq!(pts.last(), Some(&Vec3::new(30.0, 7.25, 72.0)), "{pts:?}");
+        let mut rev = vec![Vec3::new(30.0, 3.625, 72.0), Vec3::new(30.0, 3.625, 110.0)];
+        into_back(&mut rev, 0, Some(back), 12.0);
+        assert_eq!(rev.first(), Some(&Vec3::new(30.0, 7.25, 72.0)), "{rev:?}");
+        // Already at its back, or no back: unchanged.
+        let mut at = vec![Vec3::new(30.0, 0.0, 110.0), Vec3::new(30.0, 7.25, 72.0)];
+        into_back(&mut at, 1, Some(back), 12.0);
+        assert_eq!(at.len(), 2);
+        into_back(&mut at, 1, None, 12.0);
+        assert_eq!(at.len(), 2);
+        let bare = [Bare {
+            device: Handle(1),
+            level: "L1".into(),
+            circuit: "LP1-5".into(),
+            entry: Vec3::new(30.0, 9.25, 72.0),
+            back: Some(back),
+            leads: true,
+        }];
+        // An end 3-5/8" behind its back, 9-1/4" from its middle: found by its back.
+        assert!(touched_bare_at(&bare, "L1", Vec3::new(30.0, 3.625, 72.0), 6.0, None).is_some());
+        assert!(touched_bare_at(&bare, "L1", Vec3::new(30.0, -3.0, 72.0), 6.0, None).is_none());
+    }
 
     fn path(run: usize, pts: &[[f64; 3]]) -> Path3 {
         Path3 { pts: pts.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect(), run }

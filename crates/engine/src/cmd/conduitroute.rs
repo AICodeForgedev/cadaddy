@@ -169,6 +169,10 @@ pub(crate) struct RouteGeom {
     pub box_side_reach_ft: f64,
     pub drop_reach_ft: f64,
     pub drop_step_in: f64,
+    /// A wall device's drop runs in the middle of the wall behind it (Q6867): a wall up to this
+    /// far (inches) behind its body is its wall; where that comes from.
+    pub wall_drop_reach_in: f64,
+    pub wall_drop_source: String,
     pub bend_penalty_ft: f64,
     pub max_detour_ft: f64,
     /// Raceways that cross (Q6552): the later one over the other a tier up (or round it), the
@@ -2066,6 +2070,9 @@ struct Dev {
     top: f64,
     /// Its face's outward direction (a wall device).
     face: Option<Vec2>,
+    /// Where its raceway may rise in the wall behind it, best first ([`across_wall`], Q6867):
+    /// none for a device in no wall (or in a room marked exposed).
+    across: Vec<Vec2>,
     yoke: bool,
     /// What it controls (a switch's or sensor's luminaires), by handle.
     controls: Vec<Handle>,
@@ -2161,6 +2168,12 @@ pub(crate) fn stud_path(
 /// Q6622: runs along the wall at the box's line bored the studs at their face). None: no built
 /// wall of `level` there, or one thicker than a few feet.
 pub(crate) fn wall_middle(walls: &[super::propfill::WallPiece], level: &str, p: Vec2, f: Vec2, z: f64, upf: f64) -> Option<Vec2> {
+    wall_span_at(walls, level, p, f, z, upf).map(|(a, b)| (a + b) * 0.5)
+}
+
+/// The built wall `p` is in (see [`wall_middle`]): where the line through `p` square to the wall
+/// (`f`) meets its two faces, the `f` side first.
+fn wall_span_at(walls: &[super::propfill::WallPiece], level: &str, p: Vec2, f: Vec2, z: f64, upf: f64) -> Option<(Vec2, Vec2)> {
     let fl = f.len();
     if !(p.is_finite() && fl.is_finite() && fl > 1e-9 && z.is_finite()) {
         return None;
@@ -2198,10 +2211,167 @@ pub(crate) fn wall_middle(walls: &[super::propfill::WallPiece], level: &str, p: 
             }
         }
         if ahead.is_finite() && behind.is_finite() && ahead - behind <= reach {
-            return Some(p + f * ((ahead + behind) / 2.0));
+            return Some((p + f * ahead, p + f * behind));
         }
     }
     None
+}
+
+/// The middle of the wall behind a wall device at `p` (its face's outward direction `f`) at
+/// height `z` (Q6867): [`wall_middle`] where `p` is in a wall's body already, else the middle of
+/// the first wall the line square to the face meets going back from `p` within `reach` (a
+/// device whose body stands on the face: a sconce, an exit sign). None: no wall of `level` there
+/// at that height, or one thicker than a few feet.
+pub(crate) fn wall_middle_behind(walls: &[super::propfill::WallPiece], level: &str, p: Vec2, f: Vec2, z: f64, reach: f64, upf: f64) -> Option<Vec2> {
+    wall_span_behind(walls, level, p, f, z, reach, upf).map(|(a, b)| (a + b) * 0.5)
+}
+
+/// The wall behind a wall device (see [`wall_middle_behind`]): where the line square to it meets
+/// the wall's two faces, the device's face first.
+pub(crate) fn wall_span_behind(
+    walls: &[super::propfill::WallPiece],
+    level: &str,
+    p: Vec2,
+    f: Vec2,
+    z: f64,
+    reach: f64,
+    upf: f64,
+) -> Option<(Vec2, Vec2)> {
+    if let Some(span) = wall_span_at(walls, level, p, f, z, upf) {
+        return Some(span);
+    }
+    let fl = f.len();
+    if !(p.is_finite() && fl.is_finite() && fl > 1e-9 && z.is_finite() && reach.is_finite() && reach > 0.0) {
+        return None;
+    }
+    let back = f * (-1.0 / fl);
+    let thick = 3.0 * upf;
+    let mut best: Option<(f64, f64)> = None;
+    for (lv, _, hull, zr) in walls {
+        if !lv.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(level)) || z < zr[0] - 1e-6 || z > zr[1] + 1e-6 || hull.len() < 3 {
+            continue;
+        }
+        // Where the line back from the device crosses the hull's edges, nearest first.
+        let mut hits: Vec<f64> = Vec::new();
+        for (k, q0) in hull.iter().enumerate().take(4096) {
+            let Some(q1) = hull.get((k + 1) % hull.len()) else { continue };
+            let e = *q1 - *q0;
+            let den = back.x * e.y - back.y * e.x;
+            if den.abs() < 1e-12 {
+                continue;
+            }
+            let w = *q0 - p;
+            let s = (w.x * e.y - w.y * e.x) / den;
+            let t = (w.x * back.y - w.y * back.x) / den;
+            if (-1e-9..=1.0 + 1e-9).contains(&t) && s.is_finite() && s >= -1e-9 {
+                hits.push(s);
+            }
+        }
+        hits.sort_by(f64::total_cmp);
+        hits.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let (Some(&s_in), Some(&s_out)) = (hits.first(), hits.get(1)) else { continue };
+        if s_in > reach || s_out - s_in > thick || s_out - s_in < 1e-6 {
+            continue;
+        }
+        if best.is_none_or(|(b, _)| s_in < b) {
+            best = Some((s_in, s_out));
+        }
+    }
+    best.map(|(a, b)| (p + back * a, p + back * b))
+}
+
+/// Where a wall device's raceway may rise in the wall behind it (Q6867), best first: the wall's
+/// middle (`span`: its two faces on the line square to the device), then every inch across it
+/// toward either face, an inch of the wall kept each side (the stud's edge, the top plate's).
+pub(crate) fn across_wall(span: (Vec2, Vec2), upf: f64) -> Vec<Vec2> {
+    let (a, b) = span;
+    let len = a.dist(b);
+    let inch = upf / 12.0;
+    let mid = (a + b) * 0.5;
+    if !(len.is_finite() && len > 1e-9) {
+        return vec![mid];
+    }
+    let u = (a - mid) * (1.0 / (len / 2.0));
+    let room = (len / 2.0 - inch).max(0.0);
+    let mut out = vec![mid];
+    let mut k = 1.0;
+    while k * inch <= room + 1e-9 && out.len() < 16 {
+        out.push(mid + u * (k * inch));
+        out.push(mid - u * (k * inch));
+        k += 1.0;
+    }
+    out
+}
+
+/// [`rise_point_under`] for a wall device rising in the wall behind it (Q6867): from the first
+/// of `across` (its places across the wall, [`across_wall`]) whose column is clear straight up;
+/// none: from `at`, along the wall as before.
+#[allow(clippy::too_many_arguments)]
+fn rise_across(
+    across: &[Vec2],
+    at: Vec2,
+    top: f64,
+    face: Option<Vec2>,
+    z0: f64,
+    r: f64,
+    field: &Field,
+    upf: f64,
+    skip: &[Handle],
+    under: &[Handle],
+    own: &str,
+    rl: &RouteRules,
+) -> (Vec2, f64, Option<usize>) {
+    let tiny = upf / 96.0;
+    for c in across.iter().take(16) {
+        let found = rise_point_under(*c, top, face, z0, r, field, upf, skip, under, own, rl);
+        if found.2.is_none() && found.0.dist(*c) <= tiny {
+            return found;
+        }
+    }
+    rise_point_under(at, top, face, z0, r, field, upf, skip, under, own, rl)
+}
+
+/// Whether an in-wall leg on `level` (plan points `pts`, each segment's height `bot` over `floor`,
+/// feet) runs inside the built walls' bodies all the way (Q6867): every stretch along it, looked
+/// at every 3 in, in a wall standing at its height. A level with no built walls holds any leg
+/// (nothing to judge it by).
+pub(crate) fn in_wall_bodies(walls: &[super::propfill::WallPiece], level: &str, pts: &[[f64; 2]], bot: &[f64], floor: f64, upf: f64) -> bool {
+    let tol = upf / 96.0;
+    let mine: Vec<&super::propfill::WallPiece> =
+        walls.iter().filter(|(lv, _, hull, _)| hull.len() >= 3 && lv.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(level))).collect();
+    if mine.is_empty() {
+        return true;
+    }
+    let held = |p: Vec2, z: f64| {
+        mine.iter().any(|(_, _, hull, zr)| {
+            z >= zr[0] - tol
+                && z <= zr[1] + tol
+                && (cadaddy_geom::point_in_polygon(hull, p)
+                    || hull.iter().enumerate().any(|(k, a)| hull.get((k + 1) % hull.len()).is_some_and(|b| seg_dist(p, *a, *b) <= tol)))
+        })
+    };
+    let step = (upf / 4.0).max(1e-6);
+    let mut looked = 0usize;
+    for (k, w) in pts.windows(2).enumerate().take(256) {
+        let [a, b] = w else { continue };
+        let (a, b) = (Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]));
+        let len = a.dist(b);
+        if !len.is_finite() || len <= tol {
+            continue;
+        }
+        let z = floor + bot.get(k).copied().unwrap_or(0.0) * upf;
+        let n = (len / step).ceil().clamp(1.0, 400.0) as usize;
+        for i in 0..=n {
+            looked += 1;
+            if looked > 4096 {
+                return true;
+            }
+            if !held(a + (b - a) * (i as f64 / n as f64), z) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// An in-wall leg (`pts` from box `a` to box `b`: its first and last points the boxes', each
@@ -3284,6 +3454,8 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     let rated = rated_walls(d, sp, MAX_DEVICES);
     // The built walls on their plans: an in-wall leg runs in its wall's middle (Q6622).
     let wall_pieces = super::propfill::wall_footprints_on_plans(d);
+    // Wall devices whose routes start in the wall behind them rather than at their body (Q6867).
+    let mut drops_into_wall = 0usize;
     for e in d.model.iter() {
         if super::wallgen::made_as(e).as_deref() == Some("device") && devs.len() < MAX_DEVICES {
             let ps = props::read(&e.common.xdata);
@@ -3300,15 +3472,33 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             let mates = ps.get("three_way_with").map(Prop::text).unwrap_or_default().split(',').filter(|h| !h.trim().is_empty()).count();
             let ways = gap::switch_ways(&kind, mates);
             let floor_box = in_floor(&ps, &kind, rl);
+            let level = super::bspec::made_level(e).unwrap_or_default();
+            let room = ps.get("room").map(Prop::text).unwrap_or_default();
+            let face = face_of(&ps);
+            let body = Vec2::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0);
+            // A wall device's drop is in the stud cavity of the wall behind it (Q6867), never
+            // down the face in its room: its routes start and end in that wall's middle, square
+            // behind its body; in a room marked exposed, at its body on the face.
+            let exposed_room = {
+                let up = room.to_ascii_uppercase();
+                rl.methods.exposed_rooms.iter().any(|w| !w.trim().is_empty() && up.contains(w.as_str()))
+            };
+            let span = face.filter(|_| !floor_box && !exposed_room).and_then(|f| {
+                let reach = rl.route.wall_drop_reach_in.max(0.0) / 12.0 * upf;
+                wall_span_behind(&wall_pieces, &level, body, f, (lo.z + hi.z) / 2.0, reach, upf)
+            });
+            let in_wall = span.map(|(a, b)| (a + b) * 0.5);
+            drops_into_wall += usize::from(in_wall.is_some_and(|m| m.dist(body) > upf / 96.0));
             devs.push(Dev {
                 handle: e.handle,
-                level: super::bspec::made_level(e).unwrap_or_default(),
+                level,
                 circuit: ps.get("circuit").map(Prop::text).unwrap_or_default().trim().to_string(),
                 kind,
-                room: ps.get("room").map(Prop::text).unwrap_or_default(),
-                at: Vec2::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0),
+                room,
+                at: in_wall.unwrap_or(body),
                 top: hi.z,
-                face: face_of(&ps),
+                face,
+                across: span.map(|sp| across_wall(sp, upf)).unwrap_or_default(),
                 yoke,
                 switch,
                 ways,
@@ -4153,11 +4343,15 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     let mut no_device: Vec<(String, String, String, String)> = Vec::new();
     let mut methods_used: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut runs: Vec<MepRun> = Vec::new();
+    // The branch legs of circuits in rooms marked exposed: laid on the faces, not concealed.
+    let mut exposed_runs: BTreeSet<usize> = BTreeSet::new();
     let mut tags: Vec<ElementTag> = Vec::new();
     // What enters each device's box: count and size, and the circuit (part) whose final size it
     // takes (a circuit upsized for its voltage drop later in the routing), none: as given.
     let mut box_in: HashMap<usize, Vec<(u32, String, Option<String>)>> = HashMap::new();
     let mut in_wall_legs = 0usize;
+    // In-wall legs refused because the walls don't hold them all the way (Q6867).
+    let mut open_wall_legs = 0usize;
     let mut ceiling_legs = 0usize;
     // Each routed leg's path as a cable runs it where that differs (through the studs).
     let mut cable_paths: Vec<MepRun> = Vec::new();
@@ -4510,20 +4704,13 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 let z = bot.get(1).map_or(floor, |z| floor + z * upf);
                 through_wall_middle(&pts, &bot, (middle(a, z), a.face), (middle(b, z), b.face), upf).unwrap_or((pts, bot))
             };
+            // Only a leg the walls hold all the way (Q6867): one whose jog or corner falls in the
+            // room (faces far apart, walls that never meet) goes over the ceiling instead.
+            let held = |pts: &[[f64; 2]], bot: &[f64]| in_wall_bodies(&wall_pieces, &c.level, pts, bot, floor, upf);
             let in_studs = in_studs.map(|(p, b)| to_middle(p, b));
-            let by_floor = in_studs.is_none() && fed_below;
-            floor_legs += usize::from(by_floor);
-            let stud = in_studs.or_else(|| by_floor.then(|| floor_path((a.at, a.top), (b.at, b.top), floor, upf, rl)));
-            if let Some((pts, bot)) = stud.as_ref().filter(|_| cable) {
-                in_wall_legs += 1;
-                stud_legs += 1;
-                r.points = pts.clone();
-                r.bottoms_ft = bot.clone();
-                r.source_sheet = IN_WALL.into();
-                tree_len += run_ft(&r, upf);
-            } else if same_wall {
-                // Along the wall between the boxes: through the bored studs above them.
-                in_wall_legs += 1;
+            let open_studs = in_studs.as_ref().is_some_and(|(p, b)| !held(p, b));
+            let in_studs = in_studs.filter(|_| !open_studs);
+            let along_wall = same_wall.then(|| {
                 let zw = a.top.max(b.top) + rl.route.in_wall_above_box_in / 12.0 * upf;
                 // Along its wall, whichever way the wall runs, then square across to the other
                 // box where the two faces are a little apart (a jog in the wall), never a
@@ -4537,7 +4724,24 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 }
                 plan.extend([[b.at.x, b.at.y], [b.at.x, b.at.y]]);
                 bot.push((b.top - floor) / upf);
-                let (plan, bot) = to_middle(plan, bot);
+                to_middle(plan, bot)
+            });
+            let open_along = along_wall.as_ref().is_some_and(|(p, b)| !held(p, b));
+            let along_wall = along_wall.filter(|_| !open_along);
+            open_wall_legs += usize::from(open_studs && cable) + usize::from(open_along && !(cable && in_studs.is_some()));
+            let by_floor = in_studs.is_none() && fed_below;
+            floor_legs += usize::from(by_floor);
+            let stud = in_studs.or_else(|| by_floor.then(|| floor_path((a.at, a.top), (b.at, b.top), floor, upf, rl)));
+            if let Some((pts, bot)) = stud.as_ref().filter(|_| cable) {
+                in_wall_legs += 1;
+                stud_legs += 1;
+                r.points = pts.clone();
+                r.bottoms_ft = bot.clone();
+                r.source_sheet = IN_WALL.into();
+                tree_len += run_ft(&r, upf);
+            } else if let Some((plan, bot)) = along_wall {
+                // Along the wall between the boxes: through the bored studs above them.
+                in_wall_legs += 1;
                 r.points = plan;
                 r.source_sheet = IN_WALL.into();
                 r.bottoms_ft = bot;
@@ -4553,9 +4757,9 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
                 let z0 = tiers.first().copied().unwrap_or(a.top.max(b.top));
                 let own: Vec<Handle> = gi.and_then(|i| gear.get(i)).map(|g| g.handle).into_iter().collect();
                 let (qa, ja, ba) =
-                    rise_point_under(a.at, a.top, a.face, z0, r_of(size), field, upf, &own, &units_over(a, field, upf, rl), &c.label, rl);
+                    rise_across(&a.across, a.at, a.top, a.face, z0, r_of(size), field, upf, &own, &units_over(a, field, upf, rl), &c.label, rl);
                 let (qb, jb, bb) =
-                    rise_point_under(b.at, b.top, b.face, z0, r_of(size), field, upf, &own, &units_over(b, field, upf, rl), &c.label, rl);
+                    rise_across(&b.across, b.at, b.top, b.face, z0, r_of(size), field, upf, &own, &units_over(b, field, upf, rl), &c.label, rl);
                 drops_moved += usize::from(qa.dist(a.at) > upf / 96.0) + usize::from(qb.dist(b.at) > upf / 96.0);
                 let leg = route_leg_of(qa, qb, tiers, r_of(size), field, upf, &[], &c.label, rl);
                 for bl in &leg.blocked {
@@ -4636,6 +4840,9 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
             // By its insulated count (0: the circuit's own conductors), sized once the circuit is.
             let loop_n = if ways.is_some() { leg_parts.iter().filter(|p| !p.2).map(|p| p.0).sum::<u32>() } else { 0 };
             *cable_legs.entry(ci).or_default().entry(loop_n).or_default() += cable_leg_ft + 2.0 * box_makeup;
+            if area == "exposed" {
+                exposed_runs.insert(runs.len());
+            }
             runs.push(r);
             let leg_hots: Vec<(u32, String)> = leg_parts.iter().filter(|p| !p.2).map(|p| (p.0, p.1.clone())).collect();
             for end in [*u, *v] {
@@ -4978,7 +5185,8 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
         let under = units_over(lead_dev, field, upf, rl);
         // What the homerun is laid as: its own raceway (Q6552).
         let home_of = format!("{} homerun {gn}", gear_el.tag);
-        let (qa, ja, ba) = rise_point_under(
+        let (qa, ja, ba) = rise_across(
+            &lead_dev.across,
             lead_dev.at,
             lead_dev.top,
             lead_dev.face,
@@ -6181,6 +6389,8 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     }); // What the build filled in and corrected for the field (Q6216).
     out.report["inferred_circuits"] = json!({"total": inferred_rows.len(), "devices": inferred_devs.len(), "items": inferred_rows, "joined": joined_rows.len(), "joined_items": joined_rows});
     out.report["branched_trees"] = branched_trees;
+    out.report["wall_drops"] =
+        json!({"into_wall_behind_body": drops_into_wall, "in_wall_legs_over_the_ceiling": open_wall_legs, "source": rl.route.wall_drop_source});
     out.report[WIRING_KEY] = json!({"circuits": wiring_rows, "basis": WIRING_BASIS});
     out.report["floor_boxes_under_slab"] = json!({
         "boxes": feeds.len(),
@@ -6251,6 +6461,9 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     out.report["site_loads"] = site_fed.report;
     // The check: no routed branch run reaches out across the site (Q6677).
     out.report["branch_outside_building"] = site::outside_branch(d, sp, &runs, BRANCH_SYSTEM, rl, upf);
+    // The check (Q6867): every routed branch run concealed, in a wall's body or above its room's
+    // ceiling, unless its room is marked exposed.
+    out.report["concealment"] = concealment(&runs, sp, &wall_pieces, &gear, &ceiling_at, &exposed_runs, upf);
     out.cable = cable_paths;
     out.runs = runs;
     // The documents route the slab level's homeruns below the slab (Q6348): every routing does.
@@ -6267,6 +6480,81 @@ fn route_all(d: &Drawing, sp: &BuildingSpec) -> Routed {
     out.tags.extend(lv_out.tags);
     out.tags.extend(fa_out.tags);
     out
+}
+
+/// Where routed branch runs are laid in the open (Q6867): each stretch of a branch run (`runs`,
+/// on [`BRANCH_SYSTEM`]) below its room's ceiling (`ceiling_at`, else its level's) that is in no
+/// wall's body (`walls`) and not at its panel (`gear`): a drop down a wall's face, a run across
+/// a room. The runs of `exposed` (their rooms marked exposed) are left out. Counts and the first
+/// ones.
+fn concealment(
+    runs: &[MepRun],
+    sp: &BuildingSpec,
+    walls: &[super::propfill::WallPiece],
+    gear: &[GearEl],
+    ceiling_at: &dyn Fn(&str, Vec2) -> Option<f64>,
+    exposed: &BTreeSet<usize>,
+    upf: f64,
+) -> Value {
+    let tiny = upf / 96.0;
+    let in_wall = |level: &str, p: Vec2, z: f64| {
+        walls.iter().any(|(lv, _, hull, zr)| {
+            lv.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(level))
+                && z >= zr[0] - tiny
+                && z <= zr[1] + tiny
+                && hull.len() >= 3
+                && (cadaddy_geom::point_in_polygon(hull, p)
+                    || hull.iter().enumerate().any(|(k, a)| hull.get((k + 1) % hull.len()).is_some_and(|b| seg_dist(p, *a, *b) <= tiny)))
+        })
+    };
+    let at_gear = |level: &str, p: Vec2| {
+        gear.iter()
+            .any(|g| same_level(&g.level, level) && p.x >= g.lo.x - tiny && p.x <= g.hi.x + tiny && p.y >= g.lo.y - tiny && p.y <= g.hi.y + tiny)
+    };
+    let (mut drops, mut across, mut checked) = (0usize, 0usize, 0usize);
+    let mut items: Vec<Value> = Vec::new();
+    for (i, r) in runs.iter().enumerate().take(MAX_RUNS) {
+        if r.system != BRANCH_SYSTEM || exposed.contains(&i) {
+            continue;
+        }
+        let Some(level) = sp.level(&r.level) else { continue };
+        let floor = level.elevation_ft * upf;
+        if super::wallgen::roof_level(&sp.levels, &level.name) {
+            continue;
+        }
+        checked += 1;
+        let path = super::mepatoms::build::run_path(r, floor, upf);
+        for w in path.windows(2).take(4096) {
+            let [a, b] = w else { continue };
+            let (pa, pb) = (a.xy(), b.xy());
+            let vertical = pa.dist(pb) <= tiny;
+            // Sampled along its length, its ends' own points left to the box or gear they meet.
+            let open = [0.25, 0.5, 0.75].iter().map(|t| *a + (*b - *a) * *t).find(|q| {
+                let p = q.xy();
+                let ceiling = ceiling_at(&r.level, p).unwrap_or(floor + level.ceiling_ft * upf);
+                q.z < ceiling - tiny && !in_wall(&r.level, p, q.z) && !at_gear(&r.level, p)
+            });
+            let Some(q) = open else { continue };
+            if vertical {
+                drops += 1;
+            } else {
+                across += 1;
+            }
+            if items.len() < 50 {
+                items.push(json!({
+                    "run": i, "level": r.level, "what": if vertical { "drop" } else { "level" },
+                    "at": [r2(q.x / upf), r2(q.y / upf)], "z_ft": r2((q.z - floor) / upf),
+                }));
+            }
+        }
+    }
+    json!({
+        "runs_checked": checked,
+        "exposed_drops": drops,
+        "exposed_level_pieces": across,
+        "items": items,
+        "rule": rules().route.wall_drop_source,
+    })
 }
 
 /// An MEP run's piece (a stick, fitting, box, cable, wire): not a building trade's (studs,
