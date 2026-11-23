@@ -3,7 +3,7 @@
 
 use cadaddy_dxf::Tag;
 
-include!("support/foreign_dxf.rs");
+include!("../../support/foreign_dxf.rs");
 
 /// Every record's handle in a DXF's text, by `KIND/NAME` (as `Drawing::kept_handles` keys them).
 fn record_handles(text: &str) -> std::collections::BTreeMap<String, String> {
