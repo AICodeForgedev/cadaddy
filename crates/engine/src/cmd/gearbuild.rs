@@ -702,9 +702,17 @@ pub(crate) struct Placed {
 /// A panel's room's outline on the plans (a stacked level's less the move that stacked it): the
 /// room it names, else the one holding `at`, a place on the plans.
 pub(crate) fn room_outline_on_plan(rooms: &[RoomBox], level: &str, named: Option<&str>, at: Vec2) -> Option<Vec<Vec2>> {
-    let on_plan = |r: &RoomBox| -> Vec<Vec2> { r.outline.iter().map(|p| *p - r.offset).collect() };
+    room_on_plan(rooms, level, named, at).map(|(_, o)| o)
+}
+
+/// The room a box is in, as [`room_outline_on_plan`] finds it, with its outline on the plan.
+pub(crate) fn room_on_plan<'a>(rooms: &'a [RoomBox], level: &str, named: Option<&str>, at: Vec2) -> Option<(&'a RoomBox, Vec<Vec2>)> {
+    let on_plan = |r: &'a RoomBox| -> (&'a RoomBox, Vec<Vec2>) { (r, r.outline.iter().map(|p| *p - r.offset).collect()) };
     let on_level = || rooms.iter().filter(|r| r.level.eq_ignore_ascii_case(level) && r.outline.len() >= 3);
-    named.and_then(|n| on_level().find(|r| r.number.eq_ignore_ascii_case(n))).map(on_plan).or_else(|| on_level().map(on_plan).find(|o| inside(o, at)))
+    named
+        .and_then(|n| on_level().find(|r| r.number.eq_ignore_ascii_case(n)))
+        .map(on_plan)
+        .or_else(|| on_level().map(on_plan).find(|(_, o)| inside(o, at)))
 }
 
 /// Whether a point is inside a room's outline.
@@ -1013,7 +1021,7 @@ pub(crate) fn clear_of_crossing_walls(
 }
 
 /// A panel placed by lettering or laid out by the build (located or proposed), whose place leaves it no working space (or stands
-/// it on no wall, or under a duct): on the wall
+/// it on no wall, under a duct, or with its front in a guest or dwelling bathroom): on the wall
 /// face near it that has it, in its own room, the place it was read kept beside it. What it moved
 /// from and to go on the object. Whether it moved.
 pub(crate) fn onto_clear_face(e: &mut cadaddy_walk3d::MepEquipment, f: &super::validate_gear::ClearFace, upf: f64) -> bool {
@@ -1035,12 +1043,19 @@ pub(crate) fn onto_clear_face(e: &mut cadaddy_walk3d::MepEquipment, f: &super::v
     e.min = f.min;
     e.max = f.max;
     let (design, reason) = match f.was_clear_in {
+        Some(c) if f.was_in_bathroom.is_some() => (
+            format!("{was}: {c:.0} in clear in front, its front in a bathroom"),
+            format!(
+                "its front was in a bathroom of a guest room or dwelling where it was read (NEC 240.24(E)): {}",
+                f.was_in_bathroom.as_deref().unwrap_or_default()
+            ),
+        ),
         Some(c) if f.was_ducted => (
             format!("{was}: {c:.0} in clear in front, a duct or pipe over it"),
-            "a duct or pipe passed through its dedicated space where it was read (NEC 110.26(E))",
+            "a duct or pipe passed through its dedicated space where it was read (NEC 110.26(E))".to_string(),
         ),
-        Some(c) => (format!("{was}: {c:.0} in clear in front"), "no working space where it was read (NEC 110.26(A))"),
-        None => (format!("{was}: on no wall"), "it stood on no wall where it was read (a panelboard hangs on one)"),
+        Some(c) => (format!("{was}: {c:.0} in clear in front"), "no working space where it was read (NEC 110.26(A))".to_string()),
+        None => (format!("{was}: on no wall"), "it stood on no wall where it was read (a panelboard hangs on one)".to_string()),
     };
     e.properties.insert("DESIGN_VALUE".into(), design);
     e.properties.insert(
@@ -2556,6 +2571,7 @@ mod tests {
             was_clear_in: Some(60.0),
             was_ducted: true,
             now_clear_in: 168.0,
+            was_in_bathroom: None,
         };
         let panel = |sources: &[(&str, &str)]| MepEquipment {
             tag: "E".into(),

@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1307,
-    "count": 1307,
+    "callableAsJson": 1308,
+    "count": 1308,
     "ids": [
       "-attedit",
       "-block",
@@ -301,6 +301,7 @@
       "conduit.read",
       "conduit.reroute",
       "conduit.reroute_run",
+      "conduit.rewire",
       "conduit.route",
       "conduit.run_edits",
       "conduit.runs",

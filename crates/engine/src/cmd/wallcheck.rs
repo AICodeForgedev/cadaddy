@@ -98,6 +98,14 @@ pub struct Rules {
     /// dashed outline within this of it (feet), unless its leader lands on one (Q6823).
     #[serde(default = "wall_above_note_reach_ft")]
     pub wall_above_note_reach_ft: f64,
+    /// A room traced more than this share off the area printed in it (`245 SF` under its tag)
+    /// is reported: its walls were read or closed wrong, or the print's figure is (Q6708).
+    #[serde(default = "printed_area_gap")]
+    pub printed_area_gap: f64,
+}
+
+fn printed_area_gap() -> f64 {
+    0.15
 }
 
 fn wall_above_note_reach_ft() -> f64 {
@@ -150,6 +158,7 @@ impl Default for Rules {
             wall_pen_share: wall_pen_share(),
             type_nearest_in: type_nearest_in(),
             wall_above_note_reach_ft: wall_above_note_reach_ft(),
+            printed_area_gap: printed_area_gap(),
         }
     }
 }
@@ -297,6 +306,45 @@ pub fn under_roomed_levels(rooms: &[(String, f64)], floors: &[Floor], upf: f64) 
     out
 }
 
+/// A room whose traced area is off the area its plan prints in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffPrinted {
+    pub level: String,
+    /// Its name and number as the model lists it.
+    pub room: String,
+    /// Square feet: as traced (the model's) and as printed.
+    pub traced_sq_ft: f64,
+    pub printed_sq_ft: f64,
+}
+
+/// The rooms traced more than [`Rules::printed_area_gap`] off the area printed in them (`rooms`:
+/// level, room, traced and printed square feet; rooms with no printed area aren't weighed), the
+/// farthest off first (Q6708).
+pub fn off_printed_area(rooms: &[(String, String, f64, Option<f64>)]) -> Vec<OffPrinted> {
+    let gap = rules().printed_area_gap;
+    if !finite_pos(gap) {
+        return Vec::new();
+    }
+    let mut out: Vec<OffPrinted> = rooms
+        .iter()
+        .filter_map(|(level, room, traced, printed)| {
+            let printed = printed.filter(|p| finite_pos(*p))?;
+            let traced = if traced.is_finite() && *traced >= 0.0 { *traced } else { 0.0 };
+            ((traced - printed).abs() > gap * printed).then(|| OffPrinted {
+                level: level.clone(),
+                room: room.clone(),
+                traced_sq_ft: traced,
+                printed_sq_ft: printed,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let off = |x: &OffPrinted| (x.traced_sq_ft - x.printed_sq_ft).abs() / x.printed_sq_ft;
+        off(b).total_cmp(&off(a))
+    });
+    out
+}
+
 /// Whether a level's wall board (square feet) is over its walls' area (square feet) times their
 /// faces by more than the rules allow.
 pub fn board_over(board_sq_ft: f64, wall_sq_ft: f64) -> bool {
@@ -312,6 +360,25 @@ mod tests {
     fn rules_load() {
         let r = rules();
         assert!(r.casework_depth_max_in > 20.0 && r.min_room_side_ft > 0.0 && r.wall_faces >= 1.0 && r.board_over_ratio >= 1.0);
+        assert!(r.printed_area_gap > 0.0 && r.printed_area_gap < 1.0);
+    }
+
+    /// Q6708: a room traced more than the rules' share (15%) off the area printed in it is
+    /// reported, the farthest off first; within it, or with no printed area, it isn't.
+    #[test]
+    fn a_room_traced_far_off_its_printed_area_is_reported() {
+        let room = |name: &str, traced: f64, printed: Option<f64>| ("Level 1".to_string(), name.to_string(), traced, printed);
+        let off = off_printed_area(&[
+            room("DINING 100", 600.0, Some(1000.0)),
+            room("OFFICE 101", 110.0, Some(100.0)),
+            room("KITCHEN 102", 330.0, Some(400.0)),
+            room("STORE 103", 50.0, None),
+            room("BAR 104", f64::NAN, Some(80.0)),
+            room("HALL 105", 90.0, Some(0.0)),
+        ]);
+        let names: Vec<&str> = off.iter().map(|o| o.room.as_str()).collect();
+        assert_eq!(names, ["BAR 104", "DINING 100", "KITCHEN 102"], "{off:?}");
+        assert_eq!(off.get(1).map(|o| (o.traced_sq_ft, o.printed_sq_ft)), Some((600.0, 1000.0)));
     }
 
     /// A rectangle of walls `w` × `h` feet, with `extra` feet of walls inside (inches, 12 a foot).
