@@ -741,10 +741,18 @@ fn reread_without_other_views_notes(
 /// `scaleSource`) stands against its plans' scale ([`reread_at_plan_scale`]): a plan view prints
 /// it, or a scale note gave it (the title block's, or a plan's own that the views don't read) and
 /// no view but a plan prints it (an elevation's or a detail's is no plan's, Q6396). One measured
-/// off the dimension strings that no plan view prints is the plans' guess only (Q6498).
+/// off the dimension strings that no plan view prints is the plans' guess only (Q6498). Where
+/// every plan view's block was found (the plans' scale weighed, not guessed by count), a plan
+/// view's scale other than the plans' is an inset's or an enlarged plan's (Q6854).
 fn reading_stands(scales: &cadaddy_mepfix::sheet_facts::SheetScales, read_at: f64, source: &str) -> bool {
     let noted = source.starts_with("scale note") || source.starts_with("option");
-    scales.prints(read_at, true, PLAN_SCALE_TOLERANCE) || (noted && !scales.prints(read_at, false, PLAN_SCALE_TOLERANCE))
+    let plan_view = scales.prints(read_at, true, PLAN_SCALE_TOLERANCE);
+    // Where every plan view was weighed, another plan view's scale is that view's (an inset's, an
+    // enlarged plan's), never the sheet's plans' (Q6854).
+    if plan_view && scales.weighed {
+        return false;
+    }
+    plan_view || (noted && !scales.prints(read_at, false, PLAN_SCALE_TOLERANCE))
 }
 
 /// The scale a DO NOT SCALE sheet's report says it detected ("… scale 96x — sheet kept …").
@@ -1862,11 +1870,17 @@ mod tests {
         };
         // Two enlarged plans at 1/2" beside a floor plan whose 1/4" note is in the title block,
         // and an elevation at 3/4".
-        let sc = cadaddy_mepfix::sheet_facts::SheetScales { plans: 0.5, view, plan_views: vec![0.5], other_views: vec![0.75] };
+        let sc = cadaddy_mepfix::sheet_facts::SheetScales { plans: 0.5, view, plan_views: vec![0.5], other_views: vec![0.75], weighed: false };
         assert!(reading_stands(&sc, 0.25, "scale note 1/4\" = 1'-0\""), "the title block's note, no other view's");
         assert!(reading_stands(&sc, 0.25, "option"));
         assert!(reading_stands(&sc, 0.5, "dimension strings: 9 of 10 measured agree on 24x"), "a plan's scale");
         assert!(!reading_stands(&sc, 0.75, "scale note 3/4\" = 1'-0\""), "the elevation's note");
         assert!(!reading_stands(&sc, 0.791, "dimension strings: 4 of 5 measured agree on 15.17x"), "a guess no plan prints");
+        // Q6854: every plan view weighed (a 3/8" plan with a 1/2" enlarged plan and a 1/8"
+        // overview beside it): a reading at the enlarged plan's note is read again at the plans'.
+        let weighed = cadaddy_mepfix::sheet_facts::SheetScales { plans: 0.375, plan_views: vec![0.375, 0.5, 0.125], weighed: true, ..sc };
+        assert!(!reading_stands(&weighed, 0.5, "scale note 1/2\" = 1'-0\""), "the enlarged plan's note");
+        assert!(!reading_stands(&weighed, 0.125, "scale note 1/8\" = 1'-0\""), "the overview's note");
+        assert!(reading_stands(&weighed, 0.25, "scale note 1/4\" = 1'-0\""), "the title block's note, no view's");
     }
 }

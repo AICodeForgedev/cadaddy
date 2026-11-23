@@ -276,6 +276,51 @@ fn a_room_only_another_trade_tags_is_traced_from_its_tag() {
     assert_eq!(rooms.len(), 2, "{list}");
 }
 
+/// Q6854: a room the floor plan doesn't label, named only on another plan of its level (its spec
+/// room has a name, no number and where that plan's name puts it on the floor plan): the build
+/// traces it from its name put there, and names it so.
+#[test]
+fn a_room_named_only_on_another_plan_of_its_level_is_traced_from_its_name_put_there() {
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    s.execute("layer.new", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    floor(&mut s, 0.0, 0.0, 1.0, &["STORAGE", "101"], &[]);
+    let levels = json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0, "region": L1}]);
+    s.execute("bspec.draft", &json!({"store": true, "levels": levels, "stack": true})).unwrap();
+    let mut spec = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+    spec["rooms"] = json!([{"name": "STORAGE", "number": "101"}, {"name": "PRODUCTION", "at": [340.0, 200.0]}]);
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    s.execute("model.build", &json!({})).unwrap();
+    let list = s.execute("rooms.list", &json!({"outline": false})).unwrap();
+    let rooms = list["rooms"].as_array().unwrap();
+    let production = rooms.iter().find(|x| x["name"] == json!("PRODUCTION")).unwrap_or_else(|| panic!("{list}"));
+    assert!(production["at"][0].as_f64().unwrap() > 240.0, "{list}");
+    let want = 232.0 * 348.0 / 144.0;
+    assert!((production["areaSqFt"].as_f64().unwrap() - want).abs() < 0.05 * want, "{list}");
+    assert_eq!(rooms.len(), 2, "{list}");
+}
+
+/// Q6854: a plan that names its rooms with no numbers (`rooms.list` `unnumbered_names`): a name
+/// with no room word is a room's when it traces one, and an equipment mark under it (`EQ15`)
+/// numbers no room. Read as a floor plan's names, the same name needs a number.
+#[test]
+fn a_plan_naming_its_rooms_with_no_numbers_reads_them_with_unnumbered_names() {
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    s.execute("layer.new", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    floor(&mut s, 0.0, 0.0, 1.0, &["PRODUCTION"], &["COOLER", "EQ15"]);
+    let region = json!([[-100.0, -100.0, 600.0, 500.0]]);
+    let plain = s.execute("rooms.list", &json!({"outline": false, "regions": region})).unwrap();
+    assert!(!plain["rooms"].as_array().unwrap().iter().any(|r| r["name"] == json!("PRODUCTION")), "{plain}");
+    let unnumbered = s.execute("rooms.list", &json!({"outline": false, "regions": region, "unnumbered_names": true})).unwrap();
+    let rooms = unnumbered["rooms"].as_array().unwrap();
+    for name in ["PRODUCTION", "COOLER"] {
+        let r = rooms.iter().find(|r| r["name"] == json!(name)).unwrap_or_else(|| panic!("{name}: {unnumbered}"));
+        assert!(r["number"].as_str().is_none_or(|n| n.is_empty()), "{unnumbered}");
+    }
+    assert_eq!(rooms.len(), 2, "{unnumbered}");
+}
+
 /// A corridor, stair or hoistway of the spec's circulation (traced before the rooms) is the room
 /// its traced floor is: lines across it don't cut it, it keeps its number even when its number
 /// tag sits on a piece of it past a wall line (no "Room 100" there), and a stair's DN is no room.

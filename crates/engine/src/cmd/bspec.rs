@@ -1151,10 +1151,14 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
             .collect();
         tag_height(sp, &on_plans)
     };
-    // A room another trade's plan tags (none of the plans' labels does): traced from its tag.
+    // A room another trade's plan tags (none of the plans' labels does): traced from its tag. One
+    // named only on another plan of its level (Q6854: an equipment plan names the rooms its floor
+    // plan doesn't): traced from its name put there.
     for r in &sp.rooms {
-        if let (Some(at), Some(n)) = (r.at, r.number.as_deref().filter(|n| !n.trim().is_empty())) {
-            texts.push((Handle(0), n.trim().to_string(), Vec2::new(at[0], at[1]), f64::NAN));
+        match (r.at, r.number.as_deref().filter(|n| !n.trim().is_empty())) {
+            (Some(at), Some(n)) => texts.push((Handle(0), n.trim().to_string(), Vec2::new(at[0], at[1]), f64::NAN)),
+            (Some(at), None) if !r.name.trim().is_empty() => texts.push((Handle(0), r.name.trim().to_string(), Vec2::new(at[0], at[1]), f64::NAN)),
+            _ => {}
         }
     }
     texts.sort_by_key(|(_, t, _, _)| super::perceive::geometry::room_number(t));
@@ -1305,9 +1309,14 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
             }
             _ => true,
         };
+        // (A room named only on another plan of its level: by its name put at its own `at`.)
+        let own_name_at = |r: &cadaddy_walk3d::SpecRoom| {
+            r.number.as_deref().is_none_or(|n| n.trim().is_empty())
+                && r.at.is_some_and(|a| (a[0] - at.x).abs() <= 1e-6 && (a[1] - at.y).abs() <= 1e-6)
+        };
         let room = sp.rooms.iter().position(|r| {
             names_room(r, &text)
-                && (is_number || (r.at.is_none() && this_floors(r)))
+                && (is_number || (r.at.is_none() && this_floors(r)) || own_name_at(r))
                 && r.level.as_ref().is_none_or(|l| here.is_some_and(|h| h.name.eq_ignore_ascii_case(l)))
         });
         // Without room tag layers only the spec's rooms are looked for. On them, a room's name
