@@ -278,9 +278,8 @@ mod custom_dwg;
 
 /// Another program's DWG-only custom records (a custom class's entity and object, which have no
 /// DXF groups) read from a DWG are kept, and a save as DWG keeps them: CHECKEXCHANGE lists
-/// nothing of them in a DWG of the version they came from, and lists them (a real positive control) for
-/// Release 12
-/// DXF, which has no objects or classes (Q5225).
+/// nothing of them in a DWG of the version they came from, and lists them (a real positive
+/// control) for Release 12 DXF, which has no objects or classes (Q5225).
 #[test]
 fn other_programs_dwg_only_records_are_not_listed_as_lost_in_dwg() {
     hooks();
