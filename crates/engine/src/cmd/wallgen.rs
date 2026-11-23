@@ -20,6 +20,7 @@ use super::*;
 use crate::{Result, Session};
 
 mod above;
+mod cutpen;
 mod doortags;
 mod freestanding;
 mod heads;
@@ -4116,21 +4117,31 @@ fn plan_level_with(
     let marks: Vec<&cadaddy_walk3d::WallMark> =
         g.spec.iter().flat_map(|sp| sp.walls.iter()).filter(|m| m.level.eq_ignore_ascii_case(&level.name)).take(MAX_OBJECTS).collect();
     let fills = fills(d, &ents);
-    let kept: Vec<bool> = pl
-        .walls
-        .iter()
-        .map(|w| {
-            typed.iter().any(|t| (w.thickness - t).abs() <= TYPE_THICKNESS_SLACK_IN * k)
-                || mark_of(&marks, w, upf).is_some()
-                || w.a.dist(w.b) < sizes.room_side && poched(w, &fills, k)
-        })
-        .collect();
+    let keeps = |w: &PlanWall| {
+        typed.iter().any(|t| (w.thickness - t).abs() <= TYPE_THICKNESS_SLACK_IN * k)
+            || mark_of(&marks, w, upf).is_some()
+            || w.a.dist(w.b) < sizes.room_side && poched(w, &fills, k)
+    };
+    let kept: Vec<bool> = pl.walls.iter().map(keeps).collect();
     let (hung, hung_len) = freestanding::drop_hung_on_walls(&mut pl.walls, pair_walls, &kept, &doors, &room_names(&ents), &sizes);
     if hung > 0 {
         notes.push(format!(
             "{}: {hung} wall pieces ({:.0} ft) hung on one wall line inside a room (stubs with a free end, small outlines against a wall; no door, room name, wall type or poché) not taken for walls: equipment, shelving or casework standing against the wall.",
             level.name,
             hung_len / upf
+        ));
+    }
+    // Short pieces drawn lighter than the plan's wall pen, which the walls don't need: what stands
+    // below the cut (a cook line, counters, shelving), drawn light, not a cut wall (Q6857).
+    let kept: Vec<bool> = pl.walls.iter().map(keeps).collect();
+    let (light, light_len, pen) =
+        cutpen::drop_light_pen(&mut pl.walls, pair_walls.saturating_sub(hung), &segs, &kept, &doors, wc.wall_pen_share, &sizes);
+    if light > 0 {
+        notes.push(format!(
+            "{}: {light} wall pieces ({:.0} ft) drawn lighter than the plan's walls (its wall pen {:.2} mm) and needed by no wall (no door, no wall ending on, crossing or in line with them, not between two walls) not taken for walls: equipment, counters or shelving below the cut.",
+            level.name,
+            light_len / upf,
+            f64::from(pen) / 100.0
         ));
     }
     // Walls the plans tag: their type, and the height its rule gives there. First the walls
