@@ -638,7 +638,7 @@ fn complex_linetype_text_survives_the_native_writer() {
     }
 }
 
-include!("support/foreign_dxf.rs");
+include!("../../support/foreign_dxf.rs");
 
 /// Handles another program gave its table records and objects (`Drawing::kept_handles`) are the
 /// handles of the DWG file written natively, in every version, read by the codec and by the
