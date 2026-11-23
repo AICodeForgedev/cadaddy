@@ -11,8 +11,9 @@
 //! left out of the walls, unless the walls need it: it lies on the line of a wall that stays (a
 //! storefront's glazing, a window's frame or a stretch of the outside drawn lighter), a wall
 //! that stays ends on it or crosses it, it runs from one wall that stays to another (a light
-//! partition closing a room), it holds a door, or the caller keeps it (a wall type's thickness, a
-//! wall a type mark names, a poché).
+//! partition closing a room), it is joined to a light wall that stays (the end panels of a long
+//! counter run, which stays as long walls do), it holds a door, or the caller keeps it (a wall
+//! type's thickness, a wall a type mark names, a poché).
 //!
 //! The plan's wall pen (its cut pen) is read off its long walls (a room's side or longer: few of
 //! those are equipment): heaviest first, the pen at which those drawn in it or a heavier one make
@@ -278,6 +279,13 @@ pub(super) fn drop_light_pen(
                     *m = true;
                 }
             }
+            // Joined to a light wall that stays (a long counter run, a rail): the short pieces
+            // at its ends are its outline's (the run's end panels) and stay with it.
+            let light_stays = pen.get(j).is_some_and(|p| *p > 0 && *p < wall_pen);
+            if light_stays && ([w.a, w.b].into_iter().any(|p| end_meets(p, w, o, z)) || [o.a, o.b].into_iter().any(|p| end_meets(p, o, w, z))) {
+                needed = true;
+                break;
+            }
         }
         // Running from one wall that stays to another: a light partition closing a room.
         if needed || ends == [true, true] {
@@ -355,8 +363,9 @@ mod tests {
     /// (0.35 mm). Then pieces drawn light (0.15 mm): a cook line of two pieces joined to each
     /// other, one off the north wall and one off the partition (A, B); a storefront's glazing in
     /// the north wall's gap (C); a light partition from the partition to the 10' wall (D); a stub
-    /// a door hangs from (F); a piece the short wall ends on (G). The walls (heavy first), the
-    /// lines, and how many are heavy.
+    /// a door hangs from (F); a piece the short wall ends on (G); a 10' counter run drawn light
+    /// (long, so it stays) and the 3' panel at its end (P). The walls (heavy first), the lines,
+    /// and how many are heavy.
     fn plan() -> (Vec<PlanWall>, Vec<Seg>, usize) {
         let heavy = vec![
             w((0.0, 0.0), (480.0, 0.0), 6.0),
@@ -376,6 +385,9 @@ mod tests {
             w((242.25, 60.0), (327.75, 60.0), 4.5),
             w((420.0, 200.0), (420.0, 140.0), 4.0),
             w((400.0, 250.0), (470.0, 250.0), 4.0),
+            // A counter run 10' long drawn light (long: it stays) and its 3' end panel.
+            w((60.0, 120.0), (180.0, 120.0), 4.0),
+            w((180.0, 118.0), (180.0, 82.0), 4.0),
         ];
         let n_heavy = heavy.len();
         let mut segs: Vec<Seg> = heavy.iter().flat_map(|x| faces(x, 35)).collect();
@@ -428,11 +440,16 @@ mod tests {
         assert!((length - (57.0 + 65.75)).abs() < 0.01, "{length}");
         assert_eq!(walls.len(), n - 2);
         assert!(walls.iter().take(n_heavy).all(|x| x.thickness < 7.0));
-        // C (in the north wall's line), D (between two walls), F (a door's) and G (a wall on it)
-        // stay.
-        for (a, b) in
-            [((100.0, 360.0), (160.0, 360.0)), ((242.25, 60.0), (327.75, 60.0)), ((420.0, 200.0), (420.0, 140.0)), ((400.0, 250.0), (470.0, 250.0))]
-        {
+        // C (in the north wall's line), D (between two walls), F (a door's), G (a wall on it), the
+        // light counter run (long) and P (its end panel) stay.
+        for (a, b) in [
+            ((100.0, 360.0), (160.0, 360.0)),
+            ((242.25, 60.0), (327.75, 60.0)),
+            ((420.0, 200.0), (420.0, 140.0)),
+            ((400.0, 250.0), (470.0, 250.0)),
+            ((60.0, 120.0), (180.0, 120.0)),
+            ((180.0, 118.0), (180.0, 82.0)),
+        ] {
             assert!(walls.iter().any(|x| x.a == Vec2::new(a.0, a.1) && x.b == Vec2::new(b.0, b.1)), "{a:?}-{b:?} kept: {walls:?}");
         }
         // With no door there, F goes too.
