@@ -7,6 +7,7 @@
   "board_over_ratio": 1.25,
   "min_level_walls_ft": 40,
   "min_room_share": 0.5,
+  "printed_area_gap": 0.15,
   "free_standing_max_ft": 16,
   "free_standing_shell_clear_ft": 2,
   "free_standing_room_min_ft": 3,

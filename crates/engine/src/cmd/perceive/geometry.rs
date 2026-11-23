@@ -2900,6 +2900,23 @@ pub(crate) fn area_figure(t: &str) -> bool {
     cadaddy_mepfix::wordrules::words("rooms.area_units").contains(&unit.as_str())
 }
 
+/// The square feet a room's printed area says ([`area_figure`]: `1,960 S.F.`, `11 m2`); None for
+/// any other text.
+pub(crate) fn area_figure_sf(t: &str) -> Option<f64> {
+    if !area_figure(t) {
+        return None;
+    }
+    let up = t.trim().to_ascii_uppercase();
+    let figure: String = up.chars().take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.').collect();
+    let v: f64 = figure.replace(',', "").trim_end_matches('.').parse().ok().filter(|v: &f64| v.is_finite() && *v > 0.0)?;
+    let unit: String = up.get(figure.len()..).unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let metric = unit.starts_with('M') || unit.ends_with('M') || up.contains('\u{b2}');
+    Some(if metric { v * SQ_FT_PER_M2 } else { v })
+}
+
+/// Square feet in a square metre.
+const SQ_FT_PER_M2: f64 = 10.763_910_4;
+
 pub(crate) fn room_name_score(t: &str) -> u8 {
     // Letters one by one (`L J`): a fragment of vertical or spaced text, no name.
     let letters_only = tag_words(t).iter().all(|w| w.chars().count() <= 1);
@@ -4463,7 +4480,13 @@ mod tests {
         }
         for t in ["BAKING", "SF OFFICE", "105", "ROOM 105"] {
             assert!(!area_figure(t), "{t}");
+            assert_eq!(area_figure_sf(t), None, "{t}");
         }
+        // What each says, in square feet (Q6708).
+        for (t, sf) in [("105 SF", 105.0), ("1,960 S.F.", 1960.0), ("12 SQ FT", 12.0), ("58 sf", 58.0), ("1,234.5 SF", 1234.5)] {
+            assert_eq!(area_figure_sf(t), Some(sf), "{t}");
+        }
+        assert!(area_figure_sf("11 m2").is_some_and(|v| (v - 118.4).abs() < 0.1));
     }
 
     use super::*;
