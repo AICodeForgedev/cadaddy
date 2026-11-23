@@ -17,7 +17,9 @@
 //! - **Edits follow too** (after every command): boards moved by hand (a `3dmove` of a ceiling's
 //!   sheets) take the ceiling and what hangs from it along; a ceiling moved by hand takes its
 //!   boards (every piece laid on it) and what hangs from it. Their boxes then follow the devices
-//!   as after any device move.
+//!   as after any device move. A ceiling moved by hand keeps the height it was given (Q6852):
+//!   the pieces laid on it are laid again at its face, never the ceiling set back on its pieces,
+//!   and pieces that were off it before the edit are reported, their offset not carried along.
 //!
 //! `bim.atoms.build` (and `model.build`'s trade pieces) runs [`settle`] once the boards are laid.
 //! The rule is general: nothing here is a job's value. Nothing here panics; every scan is capped.
@@ -324,8 +326,16 @@ impl SetCeiling {
 }
 
 /// The ceilings with boards laid (`only`: those) set at the underside of their last layer; `was`:
-/// where a ceiling stood before the command, where that differs from where it stands now.
-fn set_ceilings(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handle>>, was: &HashMap<Handle, f64>) -> (Vec<SetCeiling>, usize) {
+/// where a ceiling stood before the command, where that differs from where it stands now; `keep`:
+/// the ceilings a person moved, which keep the height they were given (their pieces are laid at
+/// their face instead).
+fn set_ceilings(
+    d: &mut Drawing,
+    sp: &BuildingSpec,
+    only: Option<&BTreeSet<Handle>>,
+    was: &HashMap<Handle, f64>,
+    keep: &BTreeSet<Handle>,
+) -> (Vec<SetCeiling>, usize) {
     let upf = upf_of(sp);
     let k = upf / 12.0;
     let slack = SLACK_IN * k;
@@ -336,7 +346,8 @@ fn set_ceilings(d: &mut Drawing, sp: &BuildingSpec, only: Option<&BTreeSet<Handl
         let Some(z) = ceiling_z(e) else { continue };
         let Some((face, top)) = face_of(&sheets, k) else { continue };
         let boards = round((top - face) / k, 4);
-        let dz = face - z;
+        // A ceiling moved by hand is never set back onto its pieces.
+        let dz = if keep.contains(&host) { 0.0 } else { face - z };
         let floor = floor_of(sp, e, upf);
         let mut ps = props::read(&e.common.xdata);
         let before_ps = ps.clone();
@@ -578,7 +589,7 @@ fn seat_boxes(before: &Drawing, d: &mut Drawing, set: &[SetCeiling], lifted: &[L
 pub(crate) fn settle(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let k = upf_of(sp) / 12.0;
     let before = d.clone();
-    let (set, moved) = set_ceilings(d, sp, None, &HashMap::new());
+    let (set, moved) = set_ceilings(d, sp, None, &HashMap::new(), &BTreeSet::new());
     if set.is_empty() {
         return Value::Null;
     }
@@ -661,9 +672,19 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
         }
     }
     let touched: HashSet<Handle> = modified.iter().copied().collect();
+    let kept: BTreeSet<Handle> = ceilings_moved.keys().copied().collect();
+    // The ceilings moved by hand whose boards were off them before the edit: how far (inches).
+    let mut stale: Vec<f64> = Vec::new();
+    for (c, sheets) in sheets_by_ceiling(before, Some(&kept)) {
+        if let (Some((f, _)), Some(z)) = (face_of(&sheets, k), was.get(&c))
+            && (f - z).abs() > slack
+        {
+            stale.push((f - z) / k);
+        }
+    }
     let Ok(dm) = s.doc_mut() else { return };
     // A ceiling moved by hand, its boards not: every piece laid on it goes with it.
-    let mut carried = 0usize;
+    let mut along: HashSet<Handle> = HashSet::new();
     let alone: BTreeMap<Handle, f64> = ceilings_moved.iter().filter(|(c, _)| !boards_moved.contains(*c)).map(|(c, dz)| (*c, *dz)).collect();
     if !alone.is_empty() {
         let hexes: HashMap<String, Handle> = alone.keys().map(|h| (h.hex(), *h)).collect();
@@ -679,31 +700,79 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
             }
         }
         for (h, dz) in lifts {
-            if dm
-                .modify_entity(h, |e| {
-                    if let EntityKind::Mesh(m) = &mut e.kind {
-                        for v in &mut m.vertices {
-                            v.z += dz;
-                        }
-                    }
-                })
-                .is_ok()
-            {
-                carried += 1;
+            if lift_mesh(dm, h, dz) {
+                along.insert(h);
+            }
+        }
+    }
+    // Every ceiling moved by hand keeps the height it was given: where its pieces' face is not
+    // at it (they were off it before the edit, or moved with it by another amount), every piece
+    // laid on it is laid again at its face.
+    if !kept.is_empty() {
+        let mut fix: HashMap<String, f64> = HashMap::new();
+        for (c, sheets) in sheets_by_ceiling(dm, Some(&kept)) {
+            let (Some(z), Some((f, _))) = (dm.model.get(c).and_then(|e| ceiling_z(e)), face_of(&sheets, k)) else { continue };
+            if (z - f).abs() > slack && (z - f).is_finite() {
+                fix.insert(c.hex(), z - f);
+            }
+        }
+        if !fix.is_empty() {
+            let mut lifts: Vec<(Handle, f64)> = Vec::new();
+            for e in dm.model.iter().take(MAX_ELEMENTS) {
+                if !super::tradeatoms::is_trade_piece(e) {
+                    continue;
+                }
+                let ps = props::read(&e.common.xdata);
+                if let Some(dz) = ps.get("host").and_then(|p| fix.get(p.text().trim())) {
+                    lifts.push((e.handle, *dz));
+                }
+            }
+            for (h, dz) in lifts {
+                if lift_mesh(dm, h, dz) {
+                    along.insert(h);
+                }
             }
         }
     }
     let hosts: BTreeSet<Handle> = boards_moved.iter().chain(ceilings_moved.keys()).copied().collect();
-    let (set, moved) = set_ceilings(dm, &sp, Some(&hosts), &was);
+    let (set, moved) = set_ceilings(dm, &sp, Some(&hosts), &was, &kept);
     let lifted = lift_devices(dm, &sp, &set, &touched).into_iter().filter(|l| l.moved).count();
-    if moved > 0 || lifted > 0 || carried > 0 {
-        s.echo(format!(
-            "{} ceiling(s) set at their boards' finished face{}, {} device(s) set flush with them",
-            moved.max(alone.len()),
-            if carried > 0 { format!(" ({carried} piece(s) laid on them moved along)") } else { String::new() },
-            lifted
-        ));
+    if moved > 0 || lifted > 0 || !along.is_empty() || !stale.is_empty() {
+        let mut said: Vec<String> = Vec::new();
+        if !kept.is_empty() {
+            said.push(format!(
+                "{} ceiling(s) kept at the height they were moved to, the pieces laid on them at their face ({} piece(s) moved along)",
+                kept.len(),
+                along.len()
+            ));
+        }
+        if moved > 0 {
+            said.push(format!("{moved} ceiling(s) set at their boards' finished face"));
+        }
+        if !stale.is_empty() {
+            let most = stale.iter().copied().fold(0.0f64, |m, v| if v.abs() > m.abs() { v } else { m });
+            said.push(format!(
+                "{} ceiling(s) had pieces off their ceiling before the edit (up to {} in {}): laid again at the ceiling's face, their offset not carried along",
+                stale.len(),
+                round(most.abs(), 2),
+                if most < 0.0 { "under it" } else { "over it" }
+            ));
+        }
+        said.push(format!("{lifted} device(s) set flush with them"));
+        s.echo(said.join("; "));
     }
+}
+
+/// Move a mesh element up by `dz` (drawing units); whether it moved.
+fn lift_mesh(d: &mut Drawing, h: Handle, dz: f64) -> bool {
+    d.modify_entity(h, |e| {
+        if let EntityKind::Mesh(m) = &mut e.kind {
+            for v in &mut m.vertices {
+                v.z += dz;
+            }
+        }
+    })
+    .is_ok()
 }
 
 #[cfg(test)]

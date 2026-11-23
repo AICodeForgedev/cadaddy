@@ -1,4 +1,5 @@
-//! E-GEAR-SPACE, E-GEAR-FILL, E-GEAR-SIZE (Q6151) on a made-up one-storey job: an electrical
+//! E-GEAR-SPACE, E-GEAR-FILL, E-GEAR-SIZE (Q6151) on a made-up one-storey job (E-GEAR-BATH, Q6277,
+//! on a guest room's job at the end): an electrical
 //! room (11) west of a storage room (12), a partition between them with a 3 ft door that swings
 //! into 11. In 11: distribution panel DPA on the south wall (a supply duct drawn 7 ft over it),
 //! and panel LPB on the partition beside the door. Panel LPC stands in 12 with 30 in in front of it.
@@ -396,4 +397,110 @@ fn site_gear_outside_the_building_is_not_a_wall_floater() {
     assert!(r.to_string().contains("site equipment on its pad outside the building"), "{r}");
     let (fail, r) = host_fail(false);
     assert!(fail, "a transformer with no site mark and no wall near still floats: {r}");
+}
+
+/// A plumbing fixture's tag where the architectural plan draws it (`drawn`), else at its tag.
+fn fixture_tag(id: &str, fixture: &str, at_in: [f64; 2], drawn: bool) -> Value {
+    json!({
+        "id": format!("device:{id}"), "kind": "plumbing_fixture", "level": "L1", "at_ft": [at_in[0] / 12.0, at_in[1] / 12.0],
+        "fields": {
+            "fixture": {"value": fixture, "source": "schedule"},
+            "position_provenance": {"value": if drawn { "drawn" } else { "inferred" }, "source": if drawn { "plan" } else { "rule" }}
+        }
+    })
+}
+
+/// E-GEAR-BATH (Q6277, NEC 240.24(E)) on a made-up storey: guest room 201 (inside 6..200 x
+/// 6..180) with its bath 201B traced as a room of its own in its corner (inside 6..96 x 6..120:
+/// a lavatory and a water closet drawn there), and storage room 12 east of a partition at x
+/// 200..206, with a lavatory and a water closet of its own. Panel G-201A hangs on the bath face of
+/// the bath's partition, G-201B on its bedroom face; P-12 faces the storage room's fixtures.
+fn guest_job(drawn: bool) -> Session {
+    let mut s = Session::new();
+    layer(&mut s, "A-WALL");
+    rect(&mut s, [0.0, 0.0], [300.0, 186.0]);
+    rect(&mut s, [6.0, 6.0], [294.0, 180.0]);
+    // The unit's demising partition, x 200..206.
+    s.execute("line", &json!({"points": [[200.0, 6.0], [200.0, 180.0]]})).unwrap();
+    s.execute("line", &json!({"points": [[206.0, 6.0], [206.0, 180.0]]})).unwrap();
+    // The bath: its east partition (x 96..102) and its north wall (y 120..126).
+    s.execute("pline", &json!({"vertices": [[96.0, 6.0], [96.0, 120.0], [6.0, 120.0]], "closed": false})).unwrap();
+    s.execute("pline", &json!({"vertices": [[102.0, 6.0], [102.0, 126.0], [6.0, 126.0]], "closed": false})).unwrap();
+    layer(&mut s, "A-ROOM-TAG");
+    text(&mut s, [150.0, 150.0], "201", 6.0);
+    text(&mut s, [50.0, 100.0], "201B", 6.0);
+    text(&mut s, [250.0, 150.0], "12", 6.0);
+    let room_panel = |tag: &str, min: [f64; 2], max: [f64; 2]| {
+        json!({
+            "tag": tag, "kind": "panel", "level": "L1", "min": min, "max": max, "bottom_ft": 4.5, "height_ft": 2.0,
+            "properties": {"ROOM": "201"}, "sources": {"position": "typical-room plan lettering"}, "confidence": 0.9,
+        })
+    };
+    let spec = json!({
+        "units_per_foot": 12,
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0], "region": [-100, -100, 400, 300]}],
+        "layers": [
+            {"layer": "A-WALL", "role": "wall", "wall_type": "Partition"},
+            {"layer": "A-ROOM-TAG", "role": "room_tag"}
+        ],
+        "wall_types": [{"name": "Partition", "thickness_in": 6}],
+        "rooms": [
+            {"name": "Guest Room", "number": "201", "level": "L1"},
+            {"name": "Bath", "number": "201B", "level": "L1"},
+            {"name": "Storage", "number": "12", "level": "L1"}
+        ],
+        "tags": [
+            fixture_tag("P-1", "LAVATORY", [30.0, 100.0], drawn),
+            fixture_tag("P-2", "WATER CLOSET", [24.0, 30.0], drawn),
+            fixture_tag("P-3", "LAVATORY", [260.0, 100.0], drawn),
+            fixture_tag("P-4", "WATER CLOSET", [260.0, 30.0], drawn)
+        ],
+        "mep": {
+            "equipment": [
+                room_panel("G-201A", [90.0, 50.0], [96.0, 64.0]),
+                room_panel("G-201B", [102.0, 50.0], [108.0, 64.0]),
+                json!({
+                    "tag": "P-12", "kind": "panel", "level": "L1", "min": [206.0, 50.0], "max": [212.0, 64.0], "bottom_ft": 4.5,
+                    "height_ft": 2.0, "properties": {"ROOM": "12"}, "sources": {}, "confidence": 0.9,
+                })
+            ],
+            "panel_schedules": [
+                {"panel": "G-201A", "source": "X-601", "header": {"volts/phase": "120/208V, 1PH, 3W"}, "circuits": []},
+                {"panel": "G-201B", "source": "X-601", "header": {"volts/phase": "120/208V, 1PH, 3W"}, "circuits": []},
+                {"panel": "P-12", "source": "X-601", "header": {"volts/phase": "120/208V, 1PH, 3W"}, "circuits": []}
+            ]
+        }
+    });
+    let r = s.execute("bspec.set", &json!({"spec": spec, "replace": true})).unwrap();
+    assert!(r["errors"].as_array().is_none_or(|e| e.is_empty()), "{r}");
+    s.execute("model.build", &json!({})).unwrap();
+    s
+}
+
+#[test]
+fn a_panel_facing_a_guest_bath_fails_nec_240_24_e() {
+    let mut s = Session::new();
+    let r = s.execute("validate.rules", &json!({"id": "E-GEAR-BATH"})).unwrap();
+    assert_eq!(r["rules"][0]["id"], "E-GEAR-BATH", "{r}");
+    let mut s = guest_job(true);
+    let (r, fs) = screen(&mut s, &["E-GEAR-BATH"]);
+    assert!(r["checked"]["E-GEAR-BATH"].is_object(), "{r}");
+    // G-201A faces west into the bath: its lavatory and water closet drawn there.
+    let a = finding(&fs, "E-GEAR-BATH", "G-201A", "bathroom");
+    assert_eq!(a["verdict"], "fail", "{a}");
+    assert_eq!(a["measured"]["faces"], "plan west (-x)", "{a}");
+    assert_eq!(a["measured"]["bathroom"]["basin"]["fixture"], "device:P-1", "{a}");
+    assert_eq!(a["measured"]["bathroom"]["with"]["fixture"], "device:P-2", "{a}");
+    assert_eq!(a["measured"]["code"], "NEC 240.24(E)", "{a}");
+    // G-201B, on the bedroom face of the same wall: the bath's fixtures are behind it.
+    let b = finding(&fs, "E-GEAR-BATH", "G-201B", "bathroom");
+    assert_eq!(b["verdict"], "pass", "{b}");
+    assert_eq!(b["measured"]["faces"], "plan east (+x)", "{b}");
+    // P-12 faces a lavatory and a water closet, in a storage room: not an occupancy the rule covers.
+    assert!(!fs.iter().any(|f| f["rule"] == "E-GEAR-BATH" && f["tag"] == "P-12"), "{}", Value::Array(fs.clone()));
+    // The same fixtures only at their tags (nothing drawn near them): unsure, never a pass.
+    let mut s = guest_job(false);
+    let (_, fs) = screen(&mut s, &["E-GEAR-BATH"]);
+    assert_eq!(finding(&fs, "E-GEAR-BATH", "G-201A", "bathroom")["verdict"], "unsure");
+    assert_eq!(finding(&fs, "E-GEAR-BATH", "G-201B", "bathroom")["verdict"], "pass");
 }
