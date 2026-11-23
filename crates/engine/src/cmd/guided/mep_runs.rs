@@ -3233,7 +3233,9 @@ pub(super) fn build_runs(
 pub(super) const EQUIP_QUESTION: &str = "Equipment electrical data: ";
 
 /// The panels only lettered, or laid out by the build (located or proposed), whose place fails its
-/// working space (or stands on no wall, or under a duct), each moved to the nearest face in its room that has it ([`super::validate_gear::clear_face`]).
+/// working space (or stands on no wall, under a duct, or with its front in the bathroom of a guest
+/// room or dwelling: NEC 240.24(E), [`super::bathgear`]), each moved to the nearest face in its
+/// room that has it and is in no such bathroom ([`super::validate_gear::clear_face`]).
 /// A pipe the build inferred (a fixture's leg, a stack) never moves a panel (Q6793): the inferred
 /// fixture legs in a box of equipment move clear of it instead
 /// ([`super::plumbing::legs_clear_of_boxes`]). The panels' tags, and how many legs moved.
@@ -3280,7 +3282,37 @@ pub(super) fn panels_onto_clear_faces(
     };
     let mut moved = Vec::new();
     let need_of: Vec<Option<[f64; 2]>> = sp.mep.equipment.iter().map(|e| gear_need(sp, e, &code)).collect();
-    for (e, need_in) in sp.mep.equipment.iter_mut().zip(need_of) {
+    // A panel in a room NEC 240.24(E) covers (a guest room, a dwelling) keeps its front out of
+    // that room's bathroom: the fixtures on drawn fixtures (and those only at their tags) near it.
+    let bath_code = crate::cmd::bathgear::code();
+    let wet = bath_code.bathroom.as_ref().map(|b| crate::cmd::bathgear::fixtures(sp, b, &|_, p| p)).unwrap_or_default();
+    let bath_of: Vec<Option<crate::cmd::bathgear::Near>> = sp
+        .mep
+        .equipment
+        .iter()
+        .map(|e| {
+            let rule = bath_code.bathroom.as_ref().filter(|_| movable(e) && crate::cmd::bathgear::covers(&bath_code, &e.kind) && !wet.is_empty())?;
+            let read_at = cadaddy_geom::Vec2::new((e.min[0] + e.max[0]) / 2.0, (e.min[1] + e.max[1]) / 2.0);
+            let (r, _) = super::gearbuild::room_on_plan(rooms, &e.level, e.properties.get("ROOM").map(String::as_str), read_at)
+                .filter(|(r, _)| !r.building)?;
+            // A bathroom traced as a room of its own: the unit room beside it the code covers.
+            let beside = || {
+                let on_plan =
+                    |x: &super::gearbuild::RoomBox| -> Vec<[f64; 2]> { x.outline.iter().map(|p| [p.x - x.offset.x, p.y - x.offset.y]).collect() };
+                rooms
+                    .iter()
+                    .filter(|o| !o.building && o.level.eq_ignore_ascii_case(&r.level) && !(o.number == r.number && o.name == r.name))
+                    .filter(|o| crate::cmd::bathgear::off_outline(&on_plan(o), [read_at.x, read_at.y]) <= rule.reach_ft * upf)
+                    .find_map(|o| crate::cmd::bathgear::covered_room(&bath_code, sp, Some(&o.number), Some(&o.name)))
+                    .map(|w| format!("a bathroom ({}) of the unit beside it: {w}", r.name))
+            };
+            let why_room = crate::cmd::bathgear::covered_room(&bath_code, sp, Some(&r.number), Some(&r.name))
+                .or_else(|| crate::cmd::bathgear::names_bath(rule, &r.name).then(beside).flatten())?;
+            let fixtures = wet.iter().filter(|w| same_storey(&w.level, &e.level)).cloned().collect();
+            Some(crate::cmd::bathgear::Near { rule: rule.clone(), fixtures, why_room })
+        })
+        .collect();
+    for ((e, need_in), bath) in sp.mep.equipment.iter_mut().zip(need_of).zip(bath_of) {
         if !movable(e) {
             continue;
         }
@@ -3302,6 +3334,7 @@ pub(super) fn panels_onto_clear_faces(
             height_in: code.height_in.unwrap_or(78.0).max((e.bottom_ft + e.height_ft) * 12.0),
             recessed: super::mep::mounted_in_wall(e),
             overhead: overhead(&lv, (e.bottom_ft + e.height_ft) * 12.0),
+            bath,
         };
         let found = clear_face(e, &pieces, &others, doors.get(&lv).map_or(&[][..], Vec::as_slice), room.as_deref(), elevation * upf, &need, upf);
         if let Some(f) = found
