@@ -195,4 +195,5 @@ mod whip_shape;
 mod wholejob;
 mod window_frame_gap;
 mod windows_typed;
+mod wirecopy;
 mod wirefollow;
