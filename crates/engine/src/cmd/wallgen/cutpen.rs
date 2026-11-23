@@ -15,6 +15,10 @@
 //! counter run, which stays as long walls do), it holds a door, or the caller keeps it (a wall
 //! type's thickness, a wall a type mark names, a poché).
 //!
+//! A print the import sorted by what it draws already put its heavy cut lines on the wall layer
+//! (and a drawing made in CAD has its walls on a wall layer of their own): the caller weighs pens
+//! only on a print whose linework is on one layer.
+//!
 //! The plan's wall pen (its cut pen) is read off its long walls (a room's side or longer: few of
 //! those are equipment): heaviest first, the pen at which those drawn in it or a heavier one make
 //! the rules' share of their length (half: the pen most of the walls are cut in, not a storefront's
@@ -486,16 +490,17 @@ mod tests {
     /// drawn in a 0.35 mm pen, and a kitchen's cook line drawn in 0.15 mm: an 8" deep run off the
     /// north wall and another off the partition, joined at a corner. The run meets two wall lines,
     /// so neither the free-standing nor the hung-on-a-wall rule leaves it out; drawn light, it is
-    /// no wall. Drawn in the walls' pen, it stays (the plan's choice).
+    /// no wall. Drawn in the walls' pen, it stays (the plan's choice); on a print sorted onto a
+    /// wall layer (`A-WALL`, the import's cut lines) the pens are the sort's and it stays too.
     #[test]
     fn a_cook_line_drawn_light_off_two_walls_is_no_wall() {
-        let planned = |cook_pen: u16| {
+        let planned_on = |cook_pen: u16, layer: &str| {
             let mut d = Drawing::new_imperial();
             let mut add = |kind: EntityKind, pen: u16| {
                 let h = Handle(d.handseed);
                 d.handseed = h.0 + 1;
                 let mut e = Entity::new(h, kind);
-                e.common.layer = "A-WALL".into();
+                e.common.layer = layer.into();
                 e.common.lineweight = cadaddy_doc::Lineweight::Mm100(pen);
                 d.model.push(e);
             };
@@ -541,7 +546,7 @@ mod tests {
             let rules: Rules = serde_json::from_value(json!({
                 "units_per_foot": 12,
                 "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9, "base": [0, 0]}],
-                "layers": [{"layer": "A-WALL", "kind": "wall"}]
+                "layers": [{"layer": layer, "kind": "wall"}]
             }))
             .unwrap();
             let level = rules.levels[0].clone();
@@ -550,6 +555,8 @@ mod tests {
             let walls = plan_level(&d, &g, &level, 12.0, &mut notes).walls;
             (walls, notes)
         };
+        // A print on one layer.
+        let planned = |cook_pen: u16| planned_on(cook_pen, "0");
         let cook = |walls: &[PlanWall]| {
             walls
                 .iter()
@@ -574,6 +581,9 @@ mod tests {
         assert_eq!(walls.iter().filter(|x| (x.thickness - 4.5).abs() < 0.1).count(), 2, "{}", listed());
         // In the walls' pen it is the plan's wall: kept.
         let (walls, notes) = planned(35);
+        assert_eq!(cook(&walls), 2, "{notes:?}");
+        // On a sorted print's wall layer: the sort's, kept.
+        let (walls, notes) = planned_on(15, cadaddy_io::pdf_read::content_wall_layer());
         assert_eq!(cook(&walls), 2, "{notes:?}");
     }
 }

@@ -4132,10 +4132,15 @@ fn plan_level_with(
         ));
     }
     // Short pieces drawn lighter than the plan's wall pen, which the walls don't need: what stands
-    // below the cut (a cook line, counters, shelving), drawn light, not a cut wall (Q6857).
+    // below the cut (a cook line, counters, shelving), drawn light, not a cut wall (Q6857). Only
+    // on a print whose linework is on one layer: a plan whose walls are on a wall layer of their
+    // own (drawn there, or the cut lines an import sorted there by their heavy pen) is sorted.
     let kept: Vec<bool> = pl.walls.iter().map(keeps).collect();
-    let (light, light_len, pen) =
-        cutpen::drop_light_pen(&mut pl.walls, pair_walls.saturating_sub(hung), &segs, &kept, &doors, wc.cut_pen_share, &sizes);
+    let (light, light_len, pen) = if sorted {
+        (0, 0.0, 0)
+    } else {
+        cutpen::drop_light_pen(&mut pl.walls, pair_walls.saturating_sub(hung), &segs, &kept, &doors, wc.cut_pen_share, &sizes)
+    };
     if light > 0 {
         notes.push(format!(
             "{}: {light} wall pieces ({:.0} ft) drawn lighter than the plan's walls (its wall pen {:.2} mm) and needed by no wall (no door, no wall ending on, crossing or in line with them, not between two walls) not taken for walls: equipment, counters or shelving below the cut.",
