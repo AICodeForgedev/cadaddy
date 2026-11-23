@@ -346,7 +346,7 @@ AC1027, AC1032) with the codec alone, no bridge:
    first of a name when it repeats). The handle seed is one above the highest handle; a handle
    with no free handle after it (u64::MAX) is an `IoError`, not a wrapped seed. Kept handles
    (`Drawing::kept_handles`) are the handles of the table heads and records, blocks, dictionaries,
-   groups and layouts written (`io/tests/dwg_write_native.rs`, `kept_handles_survive_the_native_writer`).
+   groups and layouts written (`io/tests/suite/dwg/dwg_write_native.rs`, `kept_handles_survive_the_native_writer`).
 3. Each record encoded (`entities::encode`, `entities::encode_kinds`): the inverse of its decoder,
    field for field, so `decode(encode(groups))` gives the groups back. The handles are the
    drawing's own (kept handles stay). INSERTs own their attributes and POLYLINEs their vertices
