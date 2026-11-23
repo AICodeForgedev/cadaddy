@@ -595,6 +595,83 @@ fn a_small_buildings_rooms_are_traced_on_its_floor_without_circulation() {
     assert!(!r["notes"].to_string().contains("not inside built walls"), "{r}");
 }
 
+/// A 60' × 30' floor (inches), 6" outside walls; a 4" partition from the north wall at x 360
+/// that stops 24' short of the south wall (a 5' stub): the two rooms either side of it are open
+/// to each other wider than the stub's line runs on to close, each tagged with its name and
+/// number. No corridor, stair or hoistway.
+fn open_plan_floor(s: &mut Session) {
+    s.execute("layer.current", &json!({"name": "A-WALL"})).unwrap();
+    rect(s, 0.0, 0.0, 720.0, 360.0);
+    rect(s, 6.0, 6.0, 714.0, 354.0);
+    line(s, [358.0, 294.0], [358.0, 354.0]);
+    line(s, [362.0, 294.0], [362.0, 354.0]);
+    line(s, [358.0, 294.0], [362.0, 294.0]);
+    s.execute("layer.current", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    for (x, name, number) in [(100.0, "DINING", "110"), (600.0, "SERVERY", "120")] {
+        text(s, [x, 200.0], name);
+        text(s, [x, 170.0], number);
+    }
+    // The dining room's printed area under its tag, and a number no room of the spec has (a
+    // keynote's) in the servery.
+    text(s, [100.0, 140.0], "870 SF");
+    text(s, [600.0, 80.0], "130");
+}
+
+/// Q6708: two numbered rooms open to each other (no door, no wall across, no wall line that
+/// closes the opening) trace as one floor. Each is built on its own part of it, divided between
+/// their tags, named by the label on its part, with its basis: not one room over both with the
+/// other's number left without a room (and later laid on a box round its tag). A stray number
+/// divides nothing. The area printed in a room is kept beside its traced one.
+#[test]
+fn rooms_open_to_each_other_share_out_the_floor_between_their_tags() {
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    s.execute("layer.new", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    open_plan_floor(&mut s);
+    let levels = json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0, "region": L1}]);
+    s.execute("bspec.draft", &json!({"store": true, "levels": levels})).unwrap();
+    let mut spec = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+    spec["rooms"] = json!([{"name": "DINING", "number": "110"}, {"name": "SERVERY", "number": "120"}]);
+    spec["shells"] = json!({"Level 1": [[0.0, 0.0, 720.0, 360.0]]});
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    let r = s.execute("model.build", &json!({})).unwrap();
+    let list = s.execute("rooms.list", &json!({"outline": false})).unwrap();
+    let rooms = list["rooms"].as_array().unwrap();
+    // The floor inside the walls: 59' × 29' less the stub; nothing narrows between the tags, so
+    // each room is about half of it.
+    let floor = 708.0 * 348.0 / 144.0;
+    let mut total = 0.0;
+    for (number, name) in [("110", "DINING"), ("120", "SERVERY")] {
+        let room = rooms.iter().find(|x| x["number"] == json!(number)).unwrap_or_else(|| panic!("room {number}: {list} {r}"));
+        assert_eq!(room["name"], json!(name), "{list}");
+        let area = room["areaSqFt"].as_f64().unwrap();
+        assert!(area > 0.4 * floor && area < 0.6 * floor, "room {number}: {area} sf of the {floor:.0} sf floor: {list}");
+        total += area;
+    }
+    assert!(total > 0.97 * floor && total <= floor + 1.0, "the rooms cover {total} of {floor:.0} sf: {list}");
+    assert_eq!(rooms.len(), 2, "{list}");
+    assert!(r["notes"].to_string().contains("divided from the floor they share"), "{r}");
+    // The room made by dividing says how: derived, the floor divided between the tags.
+    let d = s.doc().unwrap();
+    let tags: Vec<Vec<String>> = d
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("room"))
+        .map(|e| e.common.xdata.iter().map(|t| t.value.clone()).collect())
+        .collect();
+    let derived: Vec<&Vec<String>> = tags.iter().filter(|x| x.iter().any(|t| t == "status:derived")).collect();
+    assert_eq!(derived.len(), 1, "{tags:?}");
+    assert!(derived.iter().all(|x| x.iter().any(|t| t.starts_with("basis:") && t.contains("narrowest place between their tags"))), "{tags:?}");
+    assert!(derived.iter().all(|x| x.iter().any(|t| t == "number:120")), "the room divided off is the second number's: {tags:?}");
+    let printed: Vec<String> = d
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("room"))
+        .flat_map(|e| e.common.xdata.iter().filter(|t| t.value.starts_with("printed_area_sf:")).map(|t| t.value.clone()).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(printed, ["printed_area_sf:870.00"], "the dining room's printed area");
+}
+
 /// Q6365: linework read as letters on a print (`JL TL YL KJ`, `Kkkkkkkk`) is no room's name. Read
 /// first in its room, it kept the room from its numbered tag's name; alone with a number, it
 /// named that room. The plan's own tag names its room; a junk label names none.
