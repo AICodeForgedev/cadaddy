@@ -2217,17 +2217,12 @@ fn wall_span_at(walls: &[super::propfill::WallPiece], level: &str, p: Vec2, f: V
     None
 }
 
-/// The middle of the wall behind a wall device at `p` (its face's outward direction `f`) at
-/// height `z` (Q6867): [`wall_middle`] where `p` is in a wall's body already, else the middle of
-/// the first wall the line square to the face meets going back from `p` within `reach` (a
-/// device whose body stands on the face: a sconce, an exit sign). None: no wall of `level` there
-/// at that height, or one thicker than a few feet.
-pub(crate) fn wall_middle_behind(walls: &[super::propfill::WallPiece], level: &str, p: Vec2, f: Vec2, z: f64, reach: f64, upf: f64) -> Option<Vec2> {
-    wall_span_behind(walls, level, p, f, z, reach, upf).map(|(a, b)| (a + b) * 0.5)
-}
-
-/// The wall behind a wall device (see [`wall_middle_behind`]): where the line square to it meets
-/// the wall's two faces, the device's face first.
+/// The wall behind a wall device at `p` (its face's outward direction `f`) at height `z`
+/// (Q6867): where the line square to the face meets the wall's two faces, the device's face
+/// first — [`wall_middle`]'s wall where `p` is in a wall's body already, else the first wall that
+/// line meets going back from `p` within `reach` (a device whose body stands on the face: a
+/// sconce, an exit sign). Its middle is where the device's drop runs. None: no wall of `level`
+/// there at that height, or one thicker than a few feet.
 pub(crate) fn wall_span_behind(
     walls: &[super::propfill::WallPiece],
     level: &str,

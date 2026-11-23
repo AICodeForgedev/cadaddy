@@ -611,18 +611,18 @@ fn an_in_wall_leg_runs_in_its_walls_middle_where_the_studs_are_bored() {
     // of the wall behind it; one in the wall's body: that wall's middle as before; too far off
     // the wall, at another level, or over its top: none.
     let reach = 12.0;
-    let b = wall_middle_behind(&walls, "L1", Vec2::new(30.0, 9.25), Vec2::new(0.0, 1.0), 24.0, reach, UPF).expect("the wall behind");
+    let b = behind_mid(&walls, "L1", Vec2::new(30.0, 9.25), Vec2::new(0.0, 1.0), 24.0, reach, UPF).expect("the wall behind");
     assert!((b.x - 30.0).abs() < 1e-9 && (b.y - 3.625).abs() < 1e-9, "{b:?}");
-    assert_eq!(wall_middle_behind(&walls, "L1", Vec2::new(30.0, 1.0), fy, 24.0, reach, UPF), Some(m));
-    assert!(wall_middle_behind(&walls, "L1", Vec2::new(30.0, 30.0), Vec2::new(0.0, 1.0), 24.0, reach, UPF).is_none(), "22 in off");
-    assert!(wall_middle_behind(&walls, "L2", Vec2::new(30.0, 9.25), Vec2::new(0.0, 1.0), 24.0, reach, UPF).is_none());
-    assert!(wall_middle_behind(&walls, "L1", Vec2::new(30.0, 9.25), Vec2::new(0.0, 1.0), 200.0, reach, UPF).is_none());
+    assert_eq!(behind_mid(&walls, "L1", Vec2::new(30.0, 1.0), fy, 24.0, reach, UPF), Some(m));
+    assert!(behind_mid(&walls, "L1", Vec2::new(30.0, 30.0), Vec2::new(0.0, 1.0), 24.0, reach, UPF).is_none(), "22 in off");
+    assert!(behind_mid(&walls, "L2", Vec2::new(30.0, 9.25), Vec2::new(0.0, 1.0), 24.0, reach, UPF).is_none());
+    assert!(behind_mid(&walls, "L1", Vec2::new(30.0, 9.25), Vec2::new(0.0, 1.0), 200.0, reach, UPF).is_none());
     // Facing away from the wall (its face says the room is the other way): no wall behind it.
-    assert!(wall_middle_behind(&walls, "L1", Vec2::new(30.0, 9.25), Vec2::new(0.0, -1.0), 24.0, reach, UPF).is_none());
+    assert!(behind_mid(&walls, "L1", Vec2::new(30.0, 9.25), Vec2::new(0.0, -1.0), 24.0, reach, UPF).is_none());
     // The side wall at the corner: the nearest wall straight behind.
-    let c = wall_middle_behind(&walls, "L1", Vec2::new(118.0, 60.0), Vec2::new(-1.0, 0.0), 24.0, reach, UPF).expect("east wall");
+    let c = behind_mid(&walls, "L1", Vec2::new(118.0, 60.0), Vec2::new(-1.0, 0.0), 24.0, reach, UPF).expect("east wall");
     assert!((c.x - 123.625).abs() < 1e-9 && (c.y - 60.0).abs() < 1e-9, "{c:?}");
-    let _ = wall_middle_behind(&walls, "L1", Vec2::new(f64::NAN, 0.0), Vec2::new(0.0, 0.0), f64::NAN, f64::INFINITY, UPF);
+    let _ = behind_mid(&walls, "L1", Vec2::new(f64::NAN, 0.0), Vec2::new(0.0, 0.0), f64::NAN, f64::INFINITY, UPF);
     // Its places to rise across the 7-1/4" wall: the middle first, then an inch at a time either
     // way, an inch of the wall kept at each face.
     let span = wall_span_behind(&walls, "L1", Vec2::new(30.0, 9.25), Vec2::new(0.0, 1.0), 24.0, reach, UPF).expect("span");
@@ -632,6 +632,11 @@ fn an_in_wall_leg_runs_in_its_walls_middle_where_the_studs_are_bored() {
     assert_eq!(ys, vec![3.625, 4.625, 2.625, 5.625, 1.625], "{across:?}");
     assert!(across.iter().all(|p| (p.x - 30.0).abs() < 1e-9));
     assert_eq!(across_wall((Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0)), UPF), vec![Vec2::new(1.0, 1.0)]);
+}
+
+/// The middle of [`wall_span_behind`]'s wall: where a wall device's drop runs.
+fn behind_mid(walls: &[crate::cmd::propfill::WallPiece], level: &str, p: Vec2, f: Vec2, z: f64, reach: f64, upf: f64) -> Option<Vec2> {
+    wall_span_behind(walls, level, p, f, z, reach, upf).map(|(a, b)| (a + b) * 0.5)
 }
 
 /// Q6314: a top floor's run across the roof trusses, a few feet in from their ends, goes up
