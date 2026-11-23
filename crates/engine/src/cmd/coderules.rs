@@ -113,6 +113,23 @@ pub(crate) struct CodeRule {
     pub aux_reach_ft: Option<f64>,
     pub aux_cite: String,
     pub submittal_kind_words: BTreeMap<String, Vec<String>>,
+    /// Overcurrent devices out of bathrooms (NEC 240.24(E)): what makes a space one.
+    pub bathroom: Option<Bathroom>,
+}
+
+/// What makes a space a bathroom, by the fixtures drawn in it (`fixturefit.json` families): a
+/// basin with one of the others; where that space is (out from a panel's face) and how far a
+/// fixture in it may be; whether a space with the others and no basin is unsure (a split bath).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Bathroom {
+    pub definition: String,
+    pub basin: Vec<String>,
+    pub with: Vec<String>,
+    pub front_in: f64,
+    pub reach_ft: f64,
+    pub room_words: Vec<String>,
+    pub split_unsure: bool,
 }
 
 /// A place by the words its name has (all of them), and the rule's article.

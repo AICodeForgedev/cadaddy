@@ -3710,3 +3710,4 @@
 	Read Accessory and Casework Schedules	读取配件和固定家具表
 	`plane` is xy, yz or zx	`plane` 为 xy、yz 或 zx
 	give `axis` or `plane`, not both	请给出 `axis` 或 `plane`，不要同时给出
+	Rewire Run	重新穿线（线路）

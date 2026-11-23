@@ -453,6 +453,32 @@
       }
     },
     {
+      "id": "E-GEAR-BATH",
+      "trade": "electrical",
+      "applies_to": {"kinds": ["panel", "panelboard", "load_center"], "categories": ["IfcElectricDistributionBoard"], "marks": []},
+      "check": "No panelboard or load center (an overcurrent device other than supplementary protection) of a dwelling unit, dormitory, or hotel or motel guest room or suite stands in that unit's bathroom: the side it faces is not in a space holding a basin with a toilet, urinal, tub or shower.",
+      "how": [
+        "E-GEAR-BATH in `prescreen` gives each such panel's front (`measured.faces`, the side of its wall it looks to) and, when its front is in a bathroom, the basin and fixture that make the space one (`measured.bathroom`: on the fixtures the architectural plans draw, or only where their tags were set). Start from those findings.",
+        "On the enlarged unit plan, find the panel's symbol or lettering and the wall it is on, and which side of that wall it faces: the room on that side is where it is worked on.",
+        "That room is a bathroom when its walls enclose a lavatory together with a water closet, urinal, tub or shower as drawn on the architectural plan (not where the plumbing plan's tag balloons sit). A panel facing it is a 'fail'.",
+        "A toilet or tub compartment whose lavatory is outside its door (a split bath) is 'unsure': say so and leave it to the authority having jurisdiction."
+      ],
+      "documents": ["enlarged_plan", "plan", "schedule"],
+      "tolerance": {},
+      "severity": "high",
+      "prescreen": null,
+      "examples": {
+        "pass": "The guest room panel is on the corridor side of the bath's partition, facing the entry, 3 ft from the bath door.",
+        "fail": "The unit panel is recessed in the bathroom wall facing the vanity and the tub."
+      },
+      "code": {
+        "cite": "NEC 240.24(E)",
+        "says": "No overcurrent device, other than supplementary overcurrent protection, in the bathroom of a dwelling unit, a dormitory, or a hotel or motel guest room or suite.",
+        "rooms": ["dwelling unit", "dwelling", "apartment", "guest room", "guestroom", "guest suite", "hotel room", "motel room", "dormitory", "dorm room"],
+        "typical_units": true
+      }
+    },
+    {
       "id": "E-CONDUIT-CONTINUITY",
       "trade": "electrical",
       "applies_to": {"kinds": ["raceway_piece"], "categories": [], "marks": []},

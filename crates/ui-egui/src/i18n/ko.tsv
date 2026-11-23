@@ -3556,3 +3556,4 @@ menu	Modify	수정
 	Read Accessory and Casework Schedules	액세서리·붙박이장 일람표 읽기
 	`plane` is xy, yz or zx	`plane`은(는) xy, yz 또는 zx입니다
 	give `axis` or `plane`, not both	`axis` 또는 `plane` 중 하나만 지정하십시오
+	Rewire Run	배관 경로 재배선
