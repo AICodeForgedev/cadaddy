@@ -57,7 +57,7 @@ pub(crate) const OVERRUN: &str = "elevator-overrun";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("elevator.read", "Read Elevator Hoistway", run_read).params(
-        "{files?: path or [path] (elevator submittal PDFs or text files, or folders of submittals: the files named for an elevator or hoistway), text?: string (a submittal's text), apply?: bool (default true: store it in the building spec's elevator_data, which model.build builds the shaft, pit and overrun from)} → {elevator_data: {width_ft: [ft], depth_ft: [ft], pit_ft, overhead_ft, sources}, files: [file], unread: [{file, error}], applied: bool}",
+        "{files?: path or [path] (elevator submittal PDFs or text files, or folders of submittals: the files named for an elevator or hoistway), text?: string (a submittal's text), apply?: bool (default true: store it in the building spec's elevator_data, which model.build builds the shaft, pit and overrun from)} → {elevator_data: {width_ft: [ft], depth_ft: [ft], pit_ft, overhead_ft, entrance_width_ft, entrance_height_ft, entrance_rating, car_dbg_ft, cwt_dbg_ft, cwt_position: side|rear, strike: left|right, car_buffers, sources}, files: [file], unread: [{file, error}], applied: bool} (model.build also builds the shaft's entrances, rails, counterweight, buffers, pit ladder, hall stations and hoist beam from it)",
     )]
 }
 
