@@ -14,6 +14,7 @@ mod attipedit;
 mod audit;
 pub mod automation;
 pub mod autospec;
+pub(crate) mod bathgear;
 pub mod bimlook;
 pub mod bimprops;
 pub mod bimviews;

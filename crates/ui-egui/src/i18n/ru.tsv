@@ -3346,3 +3346,4 @@
 	Read Accessory and Casework Schedules	Прочитать спецификации аксессуаров и встроенной мебели
 	`plane` is xy, yz or zx	`plane` — это xy, yz или zx
 	give `axis` or `plane`, not both	укажите `axis` или `plane`, но не оба
+	Rewire Run	Переложить провода трассы
