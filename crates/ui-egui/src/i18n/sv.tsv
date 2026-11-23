@@ -3723,3 +3723,4 @@ menu	Modify	Ändra
 	Read Accessory and Casework Schedules	Läs förteckningar över tillbehör och fast inredning
 	`plane` is xy, yz or zx	`plane` är xy, yz eller zx
 	give `axis` or `plane`, not both	ange `axis` eller `plane`, inte båda
+	Rewire Run	Dra om ledarna i sträckan
