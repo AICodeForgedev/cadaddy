@@ -1362,7 +1362,7 @@ fn unit_of(text: &str) -> Option<Vec2> {
 }
 
 /// A size written `w x d x h` (or with commas), inches; a missing height is 0.
-fn size3(text: &str) -> Option<[f64; 3]> {
+pub(crate) fn size3(text: &str) -> Option<[f64; 3]> {
     let v: Vec<f64> = text.split(['x', 'X', ',']).filter_map(|x| x.trim().parse::<f64>().ok()).collect();
     let ok = |a: &f64| a.is_finite() && *a >= 0.0;
     match v.as_slice() {
@@ -2008,6 +2008,49 @@ pub(crate) fn resize_body(d: &mut Drawing, h: Handle, size: [f64; 3], doc: &str,
     );
     let at = c - off;
     store.set("location", location_prop(at.x, at.y, (z0 + z1) / 2.0, upf));
+    let xdata = props::write(&e.common.xdata, &store);
+    d.modify_entity(h, |x| {
+        x.kind = EntityKind::Mesh(mesh);
+        x.common.xdata = xdata.into();
+    })
+    .is_ok()
+}
+
+/// A bath or shower unit's built body made as high as the apron its cut sheet prints (Q6850:
+/// `apron_in`, `doc` the cut sheet): its bottom kept, its top there. Whether it changed (a body a
+/// person sized is kept).
+pub(crate) fn body_height(d: &mut Drawing, h: Handle, apron_in: f64, doc: &str, upf: f64) -> bool {
+    let Some(e) = d.model.get(h) else { return false };
+    let EntityKind::Mesh(m) = &e.kind else { return false };
+    let mut store = props::read(&e.common.xdata);
+    let Some([w, dp, oh]) = body_size(&store) else { return false };
+    if store.get("body_size_in").is_some_and(|p| p.source.kind == SourceKind::User) {
+        return false;
+    }
+    if !(apron_in.is_finite() && (1.0..=120.0).contains(&apron_in)) || (apron_in - oh).abs() < 0.05 || m.vertices.is_empty() {
+        return false;
+    }
+    let (z0, z1) = m.vertices.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v.z), b.max(v.z)));
+    if !(z0.is_finite() && z1.is_finite() && z1 > z0) {
+        return false;
+    }
+    let inch = if upf.is_finite() && upf > 0.0 { upf / 12.0 } else { 1.0 };
+    let top = z0 + apron_in * inch;
+    let k = (top - z0) / (z1 - z0);
+    let mut mesh = m.clone();
+    for v in &mut mesh.vertices {
+        v.z = z0 + (v.z - z0) * k;
+    }
+    let src = Source::from_doc(SourceKind::Submittal, doc);
+    store.set(
+        "body_size_in",
+        Prop::new(format!("{} x {} x {}", round2(w), round2(dp), round2(apron_in)), src.clone())
+            .with_unit("in")
+            .with_note("width along its wall (plan x where it is on none), depth out from it, height"),
+    );
+    let basis = store.get("body_basis").map(Prop::text).unwrap_or_default();
+    let kept: String = basis.split("; its height").next().unwrap_or_default().to_string();
+    store.set("body_basis", Prop::new(format!("{kept}; its height the {apron_in} in apron its cut sheet prints ({doc})"), src));
     let xdata = props::write(&e.common.xdata, &store);
     d.modify_entity(h, |x| {
         x.kind = EntityKind::Mesh(mesh);
@@ -2887,6 +2930,8 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
             symbol_facing(&pieces, &level.name, p, zc, drawn_in, drawn_facing, deep, placed_on.map(|st| st.out), upf)
         });
         let product = field(t, "product_size_in").and_then(|v| size3(&v));
+        let apron = field(t, "product_apron_in").and_then(|v| v.trim().parse::<f64>().ok());
+        let apron_doc = field(t, "product_apron_doc").unwrap_or_else(|| "the approved submittal".to_string());
         let product_doc = field(t, "product_size_doc").unwrap_or_else(|| "the approved submittal".to_string());
         let drawn_ao = match &symbol_face {
             Some(sf) => drawn_in.map(|d| super::fixturebody::drawn_along_out(d, sf.facing)),
@@ -2900,6 +2945,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 drawn_in: drawn_ao,
                 on_wall: placed_on.is_some() || symbol_face.is_some(),
                 product: product.map(|v| (v, product_doc.as_str())),
+                apron: apron.map(|a| (a, apron_doc.as_str())),
             })
         });
         // Where its body's middle stands on its symbol (Q6808).
@@ -3467,10 +3513,20 @@ pub(crate) fn wall_footprints_on_plans(d: &Drawing) -> Vec<WallPiece> {
     wall_pieces(d, true)
 }
 
+/// The plan footprints of the built elements made as `part` (`soffit`), as
+/// [`wall_footprints_on_plans`] gives the walls'.
+pub(crate) fn footprints_on_plans_made_as(d: &Drawing, part: &str) -> Vec<WallPiece> {
+    pieces_made_as(d, part, true)
+}
+
 fn wall_pieces(d: &Drawing, on_plans: bool) -> Vec<WallPiece> {
+    pieces_made_as(d, "wall", on_plans)
+}
+
+fn pieces_made_as(d: &Drawing, part: &str, on_plans: bool) -> Vec<WallPiece> {
     d.model
         .iter()
-        .filter(|e| super::wallgen::made_as(e).as_deref() == Some("wall"))
+        .filter(|e| super::wallgen::made_as(e).as_deref() == Some(part))
         .filter_map(|e| match &e.kind {
             EntityKind::Mesh(m) => Some((e, m)),
             _ => None,

@@ -3884,6 +3884,10 @@ fn support_atoms(
     floors.sort_by(f64::total_cmp);
     floors.dedup_by(|a, b| (*a - *b).abs() <= tol);
     let upper: Vec<f64> = floors.iter().skip(1).copied().collect();
+    // The built walls' bodies (Q6847): a raceway inside one is held by the studs it passes
+    // through, never by a trapeze or a rod in the wall.
+    let walls_of = if wants { wall_bodies_by_level(d, upf) } else { HashMap::new() };
+    let mut in_wall_legs = 0usize;
     let mut run_ids: HashMap<String, usize> = HashMap::new();
     let mut legs: Vec<Leg> = Vec::new();
     let mut straps: Vec<Strap> = Vec::new();
@@ -3903,6 +3907,9 @@ fn support_atoms(
                     if p.z.max(q.z) < floor - tol {
                         continue;
                     }
+                    let walls = walls_of.get(&ctx.level.to_ascii_lowercase()).or_else(|| walls_of.get("")).cloned();
+                    let in_wall = !open && walls.as_deref().is_some_and(|w| w.holds("", *p, *q));
+                    in_wall_legs += usize::from(in_wall);
                     legs.push(Leg {
                         atom: i,
                         run,
@@ -3916,6 +3923,9 @@ fn support_atoms(
                         top_from,
                         rests_on: (open && floor.is_finite()).then_some(floor),
                         over: over.clone(),
+                        in_wall,
+                        cap_z: floors.iter().copied().find(|f| *f > floor + tol),
+                        walls,
                     });
                 }
             }
@@ -3995,6 +4005,15 @@ fn support_atoms(
             "rodsSlid": planned.rods_slid,
             "onBridge": planned.rods_on_bridge,
             "stretchesInFraming": planned.stretches_in_framing,
+            // Q6847: raceway legs inside a wall's body, the bank stretches among them held by the
+            // studs (no trapeze), rods ended under the floor over their storey.
+            "legsInWall": in_wall_legs,
+            "stretchesInWall": planned.stretches_in_wall,
+            "rodsCapped": planned.rods_capped,
+            "stationsInWall": planned.stations_in_wall,
+            "rodsOffWall": planned.rods_off_wall,
+            "rodsInWallReview": planned.rods_in_wall,
+            "strutEndsOnWall": planned.strut_ends_on_wall,
             "framingOverLevels": framing_over,
             "offMemberSample": off_member,
             "source": sr.member_source,
@@ -4002,6 +4021,32 @@ fn support_atoms(
         "source": sr.bank_source,
     });
     (report, planned.dropped)
+}
+
+/// The built walls' bodies (Q6847, [`super::supports::WallBodies`]): each wall mesh's pieces,
+/// their levels and the heights they span.
+pub(crate) fn wall_bodies(d: &Drawing, upf: f64) -> super::supports::WallBodies {
+    let pieces = super::super::propfill::wall_footprints(d).into_iter().map(|(level, _, poly, zr)| (level, poly, zr));
+    super::supports::WallBodies::new(pieces, upf)
+}
+
+/// The built walls' bodies by level (lowercased; Q6847): each level's pieces and those naming
+/// no level (also under "": every piece).
+fn wall_bodies_by_level(d: &Drawing, upf: f64) -> HashMap<String, std::sync::Arc<super::supports::WallBodies>> {
+    let all = super::super::propfill::wall_footprints(d);
+    let mut levels: BTreeSet<String> = all.iter().filter_map(|w| w.0.as_ref().map(|l| l.to_ascii_lowercase())).collect();
+    levels.insert(String::new());
+    levels
+        .into_iter()
+        .map(|lv| {
+            let pieces = all
+                .iter()
+                .filter(|w| lv.is_empty() || w.0.as_ref().is_none_or(|l| l.eq_ignore_ascii_case(&lv)))
+                .map(|(level, _, poly, zr)| (level.clone(), poly.clone(), *zr));
+            let b = super::supports::WallBodies::new(pieces, upf);
+            (lv, std::sync::Arc::new(b))
+        })
+        .collect()
 }
 
 /// The underside of the structure over a level (feet above the datum) and what gives it, where
