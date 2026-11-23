@@ -16,8 +16,9 @@
 //!
 //! - **A wire's raceway** is the chain of sticks joined end to end (within the joint tolerance)
 //!   from the box (fitting) at one of its ends to the box at its other end (the pieces its
-//!   `connects` names; a wire with none, its own ends): the shortest such chain, any stick of the
-//!   model a candidate, the run's own sticks preferred on a tie. No joined chain: none.
+//!   `connects` names; a wire with none, its own ends): any stick of the model a candidate, the
+//!   chain using the fewest feet of other runs' sticks (a copy keeps its source's id) and then the
+//!   shortest. No joined chain: none.
 //! - **After every command** that moved, made, copied or erased a stick, a wire is laid again
 //!   along its raceway when that raceway used a changed stick: its body ran along a stick moved
 //!   or erased, or its raceway now runs through a stick made or moved. No other wire is touched,
@@ -59,9 +60,11 @@ const MAX_SEARCH: usize = 400_000;
 const MAX_CELLS: usize = 4_096;
 /// Most points the check looks at along one wire.
 const MAX_ALONG: usize = 64;
-/// How much dearer a stick of another run is than one of the wire's own run, per unit of length
-/// (only a tie-break between two chains of the same length: the build id never decides alone).
-const FOREIGN: f64 = 1e-6;
+/// How much dearer a stick of another run is than one of the wire's own run, per unit of length:
+/// the run's own sticks are taken wherever they join its boxes, another run's (a copy laid in
+/// place, a raceway shared further on) only where they do not. The id picks among joined chains;
+/// it never makes a stick that is not joined part of one.
+const FOREIGN: f64 = 1_000.0;
 /// The rule every change here cites.
 pub(crate) const RULE: &str = "a run's conductors are pulled through the raceway that joins their two boxes once it is complete between them: laid again along it whenever a stick of it is moved, cut again, copied or erased; left where they are until a raceway that is not closed is closed (NEC 300.18(A); Q6851, Q6861)";
 /// The words of the review on a wire whose raceway has a gap (a review this pass wrote itself
@@ -276,9 +279,8 @@ impl Net {
         net
     }
 
-    /// Every stick of `d`.
-    pub(crate) fn of(d: &Drawing) -> Net {
-        let upf = super::follow::upf_of(d);
+    /// Every stick of `d` (`upf`: its drawing units per foot).
+    pub(crate) fn of(d: &Drawing, upf: f64) -> Net {
         let sticks: Vec<Stick> = d
             .model
             .iter()
@@ -359,8 +361,8 @@ impl Net {
     }
 
     /// The shortest chain of sticks joined end to end from an end inside `from` to an end inside
-    /// `to` (the sticks of run `run` preferred on a tie): the sticks in order, each with the end
-    /// it is entered by. `None`: no joined chain.
+    /// `to` (the sticks of run `run` preferred: [`FOREIGN`]): the sticks in order, each with the
+    /// end it is entered by. `None`: no joined chain.
     fn chain(&self, from: &[Bounds], to: &[Bounds], run: Option<&str>) -> Option<Vec<(usize, u8)>> {
         #[derive(PartialEq)]
         struct Step(f64, usize, u8);
@@ -448,48 +450,90 @@ impl Net {
     }
 }
 
-/// Where a wire's two ends are anchored: the boxes (fittings) at each end its `connects` names,
-/// each grown by the joint tolerance; an end with none, the wire's own end.
-fn anchors(d: &Drawing, e: &Entity, wire: &[Vec3], tol: f64) -> Option<(Vec<Bounds>, Vec<Bounds>)> {
+/// The atom kind a piece carries (`conduit`, `connector`, `box`…).
+fn atom_of(e: &Entity) -> String {
+    text(&props::read(&e.common.xdata), super::ATOM_KEY)
+}
+
+/// The most a box a fitting names may measure across and still anchor a wire's end (a panel or
+/// a piece of gear is anchored by its fitting and the wire's own end, not by its whole body).
+const MAX_BOX_FT: f64 = 4.0;
+
+/// Where a wire's two ends are anchored: at each end, the fitting its `connects` names and the
+/// box that fitting is set on (each grown by the joint tolerance), the wire's own end apart.
+fn anchors(d: &Drawing, e: &Entity, wire: &[Vec3], tol: f64, upf: f64) -> Option<(Vec<Bounds>, Vec<Bounds>)> {
     let (first, last) = (*wire.first()?, *wire.last()?);
-    let mut ends: [Vec<Bounds>; 2] = [Vec::new(), Vec::new()];
-    let mut found: Vec<Bounds> = Vec::new();
+    let bounds_of = |x: &Entity| match &x.kind {
+        EntityKind::Mesh(m) => Bounds::of(&m.vertices),
+        _ => None,
+    };
+    // Each fitting the wire names, with the boxes it is set on.
+    let mut found: Vec<(Bounds, Vec<Bounds>)> = Vec::new();
     for h in super::connects_of(e).into_iter().take(8) {
-        let Some(EntityKind::Mesh(m)) = d.model.get(h).map(|x| &x.kind) else { continue };
-        if let Some(b) = Bounds::of(&m.vertices) {
-            found.push(b.grown(tol));
+        let Some(fit) = d.model.get(h) else { continue };
+        let Some(b) = bounds_of(fit) else { continue };
+        let mut boxes: Vec<Bounds> = Vec::new();
+        for g in super::connects_of(fit).into_iter().take(8) {
+            let Some(x) = d.model.get(g) else { continue };
+            if is_stick(x) || is_wire(x) || matches!(atom_of(x).as_str(), "conduit" | "cable" | "wire") {
+                continue;
+            }
+            if let Some(xb) = bounds_of(x).filter(|xb| (xb.hi - xb.lo).len() <= MAX_BOX_FT * upf) {
+                boxes.push(xb.grown(tol));
+            }
         }
+        found.push((b.grown(tol), boxes));
     }
     let gap = |b: &Bounds, p: Vec3| {
         let c = Vec3::new(p.x.clamp(b.lo.x, b.hi.x), p.y.clamp(b.lo.y, b.hi.y), p.z.clamp(b.lo.z, b.hi.z));
         (c - p).len()
     };
+    let mut ends: [Vec<Bounds>; 2] = [Vec::new(), Vec::new()];
+    let mut put = |k: usize, f: &(Bounds, Vec<Bounds>)| {
+        if let Some(v) = ends.get_mut(k) {
+            v.push(f.0);
+            v.extend(f.1.iter().copied());
+        }
+    };
     match found.as_slice() {
         [a, b] => {
             // Two: the pairing that keeps each nearer its end.
-            if gap(a, first) + gap(b, last) <= gap(b, first) + gap(a, last) {
-                ends = [vec![*a], vec![*b]];
-            } else {
-                ends = [vec![*b], vec![*a]];
-            }
+            let k = usize::from(gap(&a.0, first) + gap(&b.0, last) > gap(&b.0, first) + gap(&a.0, last));
+            put(k, a);
+            put(1 - k, b);
         }
         many => {
-            for b in many {
-                let k = usize::from(gap(b, last) < gap(b, first));
-                if let Some(v) = ends.get_mut(k) {
-                    v.push(*b);
-                }
+            for f in many {
+                put(usize::from(gap(&f.0, last) < gap(&f.0, first)), f);
             }
         }
     }
-    let [mut from, mut to] = ends;
-    if from.is_empty() {
-        from.push(Bounds { lo: first, hi: first }.grown(tol));
-    }
-    if to.is_empty() {
-        to.push(Bounds { lo: last, hi: last }.grown(tol));
-    }
+    let [from, to] = ends;
     Some((from, to))
+}
+
+/// The point `p` as a region grown by `tol`.
+fn around(p: Vec3, tol: f64) -> Bounds {
+    Bounds { lo: p, hi: p }.grown(tol)
+}
+
+/// Path `pts` of a raceway with the wire's tail at each end kept: where the wire's old end
+/// stands in the same fitting or box as the raceway's end (it runs on into its box past the end
+/// of the stick), that end is kept.
+fn with_tails(mut pts: Vec<Vec3>, old: &[Vec3], from: &[Bounds], to: &[Bounds]) -> Vec<Vec3> {
+    let (Some(of), Some(ol)) = (old.first().copied(), old.last().copied()) else { return pts };
+    let shared = |regions: &[Bounds], a: Vec3, b: Vec3| (a - b).len() > 1e-6 * (1.0 + a.len()) && regions.iter().any(|r| r.holds(a) && r.holds(b));
+    if let Some(pf) = pts.first().copied()
+        && shared(from, of, pf)
+    {
+        pts.insert(0, of);
+    }
+    if let Some(pl) = pts.last().copied()
+        && shared(to, ol, pl)
+    {
+        pts.push(ol);
+    }
+    pts
 }
 
 /// Whether two paths are the same within `eps`: each one's points and the middle of each of its
@@ -617,16 +661,45 @@ type Change = (Handle, Mesh, Props);
 
 /// A wire's raceway in `net` as it stands: the chain from its box to its other box and its path.
 /// `None`: the wire has no body; `Some(None)`: no joined chain.
-fn raceway_of(d: &Drawing, net: &Net, e: &Entity, cache: &mut HashMap<String, Option<Vec<(usize, u8)>>>) -> Option<Option<Vec<(usize, u8)>>> {
+/// A wire's raceway: the chain of sticks and the wire's path along it (its tails in its boxes
+/// kept); `Some(None)`: no joined chain.
+type Raceway = Option<(Vec<(usize, u8)>, Vec<Vec3>)>;
+
+/// A wire's raceway in `net` as it stands (module doc): first from the stick end where the wire
+/// itself ends at each end (the raceway as built), else from the fittings and boxes its ends are
+/// set on. `None`: the wire has no body.
+fn raceway_of(d: &Drawing, net: &Net, e: &Entity, cache: &mut HashMap<String, Option<Vec<(usize, u8)>>>) -> Option<Raceway> {
     let (line, _, _) = line_of(e)?;
-    let (from, to) = anchors(d, e, &line, net.tol)?;
-    let key = format!("{from:?}|{to:?}|{:?}", run_key(e));
-    if let Some(c) = cache.get(&key) {
-        return Some(c.clone());
-    }
-    let c = net.chain(&from, &to, run_key(e).as_deref());
-    cache.insert(key, c.clone());
-    Some(c)
+    let (first, last) = (*line.first()?, *line.last()?);
+    let (boxes_from, boxes_to) = anchors(d, e, &line, net.tol, net.upf)?;
+    let run = run_key(e);
+    // Each end: the wire's own end when a stick ends there (or its `connects` names nothing),
+    // else the fittings and boxes it is set on.
+    let end = |p: Vec3, boxes: &[Bounds]| -> Vec<Bounds> {
+        let own = around(p, net.tol);
+        if boxes.is_empty() || !net.ends_in(std::slice::from_ref(&own)).is_empty() { vec![own] } else { boxes.to_vec() }
+    };
+    let (from, to) = (end(first, &boxes_from), end(last, &boxes_to));
+    let key = format!("{from:?}|{to:?}|{run:?}");
+    let chain = match cache.get(&key) {
+        Some(c) => c.clone(),
+        None => {
+            let c = net.chain(&from, &to, run.as_deref()).or_else(|| {
+                // The wire's own ends lead nowhere joined: from the fittings and boxes.
+                let (f2, t2): (Vec<Bounds>, Vec<Bounds>) = (
+                    boxes_from.iter().copied().chain([around(first, net.tol)]).collect(),
+                    boxes_to.iter().copied().chain([around(last, net.tol)]).collect(),
+                );
+                if f2 == from && t2 == to { None } else { net.chain(&f2, &t2, run.as_deref()) }
+            });
+            cache.insert(key, c.clone());
+            c
+        }
+    };
+    Some(chain.map(|c| {
+        let pts = with_tails(net.path(&c), &line, &boxes_from, &boxes_to);
+        (c, pts)
+    }))
 }
 
 /// Wires `wires` of `d` laid again along their raceways in `net` (each one whose raceway is
@@ -640,8 +713,7 @@ fn plan(d: &Drawing, net: &Net, wires: &[Handle]) -> (Rewired, Vec<Change>) {
         let Some(e) = d.model.get(*h) else { continue };
         let Some(chain) = raceway_of(d, net, e, &mut cache) else { continue };
         let change = match chain {
-            Some(chain) => {
-                let pts = net.path(&chain);
+            Some((_, pts)) => {
                 if pts.len() < 2 {
                     continue;
                 }
@@ -701,7 +773,6 @@ pub(crate) fn after_command(s: &mut Session, before: &Drawing, hand: &HashSet<Ha
     let Ok(st) = s.state() else { return };
     let d = st.doc.clone();
     let (added, modified, erased) = before.model.changes(&d.model);
-    let upf = super::follow::upf_of(&d);
     // The sticks the command changed: where they stood (moved, erased) and where they stand now
     // (moved, made); and the runs their ids name (candidates, never the deciding fact).
     let mut was: Vec<Stick> = Vec::new();
@@ -751,12 +822,13 @@ pub(crate) fn after_command(s: &mut Session, before: &Drawing, hand: &HashSet<Ha
     if was.is_empty() && now.is_empty() {
         return;
     }
+    let upf = super::follow::upf_of(&d);
     let slack = upf / 48.0;
     // The wires to look at: those of a run a changed stick names, and those whose body runs
     // along a stick that was moved or erased.
     let mut look: Vec<(Handle, bool)> = Vec::new();
     for e in d.model.iter().take(MAX_PIECES) {
-        if !is_conductor(e) || hand.contains(&e.handle) {
+        if !is_wire(e) || hand.contains(&e.handle) {
             continue;
         }
         let run = run_key(e);
@@ -777,7 +849,7 @@ pub(crate) fn after_command(s: &mut Session, before: &Drawing, hand: &HashSet<Ha
             }
             None => false,
         };
-        if by_name || along {
+        if (by_name || along) && !is_pigtail(e) {
             look.push((e.handle, along));
             if look.len() >= MAX_WIRES {
                 break;
@@ -787,7 +859,7 @@ pub(crate) fn after_command(s: &mut Session, before: &Drawing, hand: &HashSet<Ha
     if look.is_empty() {
         return;
     }
-    let net = Net::of(&d);
+    let net = Net::of(&d, upf);
     let now_ix: HashSet<usize> = now.iter().filter_map(|h| net.by_handle.get(h).copied()).collect();
     // A wire's raceway used a changed stick: it ran along one moved or erased, or it now runs
     // through one moved or made. Any other wire is not this command's business.
@@ -795,7 +867,7 @@ pub(crate) fn after_command(s: &mut Session, before: &Drawing, hand: &HashSet<Ha
     let mut wires: Vec<Handle> = Vec::new();
     for (h, along) in look {
         let Some(e) = d.model.get(h) else { continue };
-        let through = matches!(raceway_of(&d, &net, e, &mut cache), Some(Some(c)) if c.iter().any(|(i, _)| now_ix.contains(i)));
+        let through = matches!(raceway_of(&d, &net, e, &mut cache), Some(Some((c, _))) if c.iter().any(|(i, _)| now_ix.contains(i)));
         if along || through {
             wires.push(h);
         }
@@ -911,7 +983,7 @@ fn conductors(d: &Drawing, want: Option<&BTreeSet<String>>) -> Vec<Handle> {
 
 /// The check of every run of `d` (module doc).
 pub(crate) fn check(d: &Drawing) -> Checked {
-    check_wires(d, &Net::of(d), &conductors(d, None))
+    check_wires(d, &Net::of(d, super::follow::upf_of(d)), &conductors(d, None))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -934,7 +1006,7 @@ fn run_rewire(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(v.as_str().and_then(Handle::parse_hex).ok_or_else(|| bad(C, "`handle` must be a hex handle"))?),
     };
     let d = s.doc()?;
-    let net = Net::of(d);
+    let net = Net::of(d, super::follow::upf_of(d));
     let (want, wires): (BTreeSet<String>, Vec<Handle>) = match (run, handle, all) {
         (Some(r), None, false) => {
             let want = BTreeSet::from([r]);
@@ -1046,6 +1118,32 @@ mod tests {
         assert!((path_len(&b) - 30.0).abs() < 1e-9 && b.iter().all(|p| p.y == 0.0), "{b:?}");
         let a = n.path(&n.chain(&at(v(0.0, 600.0, 0.0)), &at(v(30.0, 600.0, 0.0)), Some("a")).expect("a joined"));
         assert!((path_len(&a) - 30.0).abs() < 1e-9 && a.iter().all(|p| p.y == 600.0), "{a:?}");
+    }
+
+    #[test]
+    fn a_runs_own_raceway_is_kept_beside_a_shorter_one_of_another_run_between_the_same_boxes() {
+        // Two boxes 10 apart: run a dips under (a U, 30 long), run b goes straight across.
+        let n = net(&[
+            ("a", vec![v(0.0, 0.0, 0.0), v(0.0, 0.0, -10.0), v(10.0, 0.0, -10.0)]),
+            ("a", vec![v(10.0, 0.0, -10.0), v(10.0, 0.0, 0.0)]),
+            ("b", vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)]),
+        ]);
+        let a = n.path(&n.chain(&at(v(0.0, 0.0, 0.0)), &at(v(10.0, 0.0, 0.0)), Some("a")).expect("a joined"));
+        assert!((path_len(&a) - 30.0).abs() < 1e-9, "a's wires stay in a's own raceway: {a:?}");
+        let b = n.path(&n.chain(&at(v(0.0, 0.0, 0.0)), &at(v(10.0, 0.0, 0.0)), Some("b")).expect("b joined"));
+        assert!((path_len(&b) - 10.0).abs() < 1e-9, "{b:?}");
+    }
+
+    #[test]
+    fn a_wires_tail_in_its_box_past_the_end_of_the_stick_is_kept() {
+        let boxed = vec![Bounds { lo: v(9.0, -1.0, -3.0), hi: v(11.0, 1.0, 1.0) }];
+        let start = vec![Bounds { lo: v(-1.0, -1.0, -1.0), hi: v(1.0, 1.0, 1.0) }];
+        let old = vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 0.0, -2.0)];
+        let pts = with_tails(vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)], &old, &start, &boxed);
+        assert_eq!(pts, old, "the wire runs on from the stick's end to its old end in the box");
+        // An old end outside the box (the wire moved away by hand) is not kept.
+        let moved = vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 24.0, -2.0)];
+        assert_eq!(with_tails(vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)], &moved, &start, &boxed).len(), 2);
     }
 
     #[test]
