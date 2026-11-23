@@ -14,10 +14,12 @@
 //! partition closing a room), it holds a door, or the caller keeps it (a wall type's thickness, a
 //! wall a type mark names, a poché).
 //!
-//! The plan's wall pen is the lightest pen drawing at least the rules' share of its long walls
-//! (a room's side or longer: few of those are equipment), by length; a piece's pen is the
-//! heaviest drawing at least half of each face. A plan drawn in one pen (or with no pens, a DXF
-//! with every line by layer) is left as read. The share is rule data (`wallcheck.json`).
+//! The plan's wall pen (its cut pen) is read off its long walls (a room's side or longer: few of
+//! those are equipment): heaviest first, the pen at which those drawn in it or a heavier one make
+//! the rules' share of their length (half: the pen most of the walls are cut in, not a storefront's
+//! or a rail's lighter one). A piece's pen is the heaviest whose lines (that pen or heavier) run
+//! along at least half of a face. A plan drawn in one pen (or with no pens, a DXF with every line
+//! by layer) is left as read. The share is rule data (`wallcheck.json` `cut_pen_share`).
 
 use cadaddy_geom::Vec2;
 
@@ -94,8 +96,9 @@ fn face_pens(w: &PlanWall, segs: &[Seg], near: &[usize], k: f64) -> [u16; 2] {
     })
 }
 
-/// The plan's wall pen: the lightest pen drawing (as the heavier face) at least `share` of the
-/// length of `long` ((length, pen) each, pens known). None when no pen is known.
+/// The plan's wall pen: of `long` ((length, pen) each, the heavier face's pen), heaviest first,
+/// the pen at which those drawn in it or a heavier one make at least `share` of their length.
+/// None when no pen is known.
 fn plan_wall_pen(long: &[(f64, u16)], share: f64) -> Option<u16> {
     let mut by: std::collections::BTreeMap<u16, f64> = std::collections::BTreeMap::new();
     for &(len, p) in long {
@@ -107,7 +110,14 @@ fn plan_wall_pen(long: &[(f64, u16)], share: f64) -> Option<u16> {
     if total <= 0.0 {
         return None;
     }
-    by.iter().find(|(_, l)| **l >= share * total).map(|(p, _)| *p)
+    let mut heavier = 0.0;
+    by.iter()
+        .rev()
+        .find(|(_, l)| {
+            heavier += **l;
+            heavier >= share * total
+        })
+        .map(|(p, _)| *p)
 }
 
 /// Whether the piece `w` lies on the line of `o`: running its way, its centre line within half
@@ -137,7 +147,7 @@ fn on_line(w: &PlanWall, o: &PlanWall, z: &Sizes) -> bool {
 /// Drops the short pieces among `walls[..droppable]` drawn lighter than the plan's wall pen (see
 /// the module). `segs`: the plan's wall lines with their pens. `kept`: walls never dropped (by
 /// index). `doors`: each door or window's hinge (or insertion point) and its swing's ends.
-/// `share`: the rules' wall pen share. Returns how many pieces were dropped, their length and the
+/// `share`: the rules' cut pen share. Returns how many pieces were dropped, their length and the
 /// wall pen (hundredths of a millimetre; 0 when the plan has none).
 pub(super) fn drop_light_pen(
     walls: &mut Vec<PlanWall>,
@@ -374,15 +384,17 @@ mod tests {
     }
 
     #[test]
-    fn a_wall_pen_is_the_lightest_drawing_a_share_of_the_long_walls() {
+    fn a_wall_pen_is_the_one_most_of_the_long_walls_are_cut_in() {
         // Most of the long walls in 0.35 mm, a few in 0.60, a storefront's run in 0.20 and a
-        // rail in 0.09.
-        assert_eq!(plan_wall_pen(&[(1344.0, 35), (159.0, 60), (396.0, 20), (441.0, 9)], 0.25), Some(35));
-        // Partitions in a lighter pen than the outside, a fair share of the walls: theirs.
-        assert_eq!(plan_wall_pen(&[(500.0, 50), (400.0, 30)], 0.25), Some(30));
-        assert_eq!(plan_wall_pen(&[(500.0, 35)], 0.25), Some(35));
-        assert_eq!(plan_wall_pen(&[(500.0, 0)], 0.25), None);
-        assert_eq!(plan_wall_pen(&[], 0.25), None);
+        // rail in 0.09: the walls are cut in 0.35.
+        assert_eq!(plan_wall_pen(&[(1344.0, 35), (159.0, 60), (396.0, 20), (441.0, 9)], 0.5), Some(35));
+        // Lighter runs nearly as long as the walls' share: still the walls' pen.
+        assert_eq!(plan_wall_pen(&[(1000.0, 35), (300.0, 60), (700.0, 20), (600.0, 9)], 0.5), Some(35));
+        // Partitions in a lighter pen than the outside and most of the walls: theirs.
+        assert_eq!(plan_wall_pen(&[(400.0, 50), (500.0, 30)], 0.5), Some(30));
+        assert_eq!(plan_wall_pen(&[(500.0, 35)], 0.5), Some(35));
+        assert_eq!(plan_wall_pen(&[(500.0, 0)], 0.5), None);
+        assert_eq!(plan_wall_pen(&[], 0.5), None);
     }
 
     #[test]
@@ -409,7 +421,7 @@ mod tests {
         let (mut walls, segs, n_heavy) = plan();
         let n = walls.len();
         let door = [Vec2::new(420.0, 202.0)];
-        let (dropped, length, pen) = drop_light_pen(&mut walls, n, &segs, &vec![false; n], &door, 0.25, &sizes());
+        let (dropped, length, pen) = drop_light_pen(&mut walls, n, &segs, &vec![false; n], &door, 0.5, &sizes());
         assert_eq!(pen, 35);
         // A and B (the cook line joined to the north wall and the partition) go.
         assert_eq!(dropped, 2, "{walls:?}");
@@ -425,7 +437,7 @@ mod tests {
         }
         // With no door there, F goes too.
         let (mut walls, segs, _) = plan();
-        assert_eq!(drop_light_pen(&mut walls, n, &segs, &vec![false; n], &[], 0.25, &sizes()).0, 3);
+        assert_eq!(drop_light_pen(&mut walls, n, &segs, &vec![false; n], &[], 0.5, &sizes()).0, 3);
     }
 
     #[test]
@@ -435,20 +447,20 @@ mod tests {
         // Every line in one pen.
         let one: Vec<Seg> = segs.iter().map(|s| Seg { weight: 25, ..s.clone() }).collect();
         let mut x = walls.clone();
-        assert_eq!(drop_light_pen(&mut x, n, &one, &vec![false; n], &[], 0.25, &sizes()).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n, &one, &vec![false; n], &[], 0.5, &sizes()).0, 0);
         // No pens known (a drawing with every line by layer).
         let none: Vec<Seg> = segs.iter().map(|s| Seg { weight: 0, ..s.clone() }).collect();
         let mut x = walls.clone();
-        assert_eq!(drop_light_pen(&mut x, n, &none, &vec![false; n], &[], 0.25, &sizes()).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n, &none, &vec![false; n], &[], 0.5, &sizes()).0, 0);
         // The caller keeps them (a wall type's thickness), or they are not face pairs.
         let mut x = walls.clone();
-        assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![true; n], &[], 0.25, &sizes()).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![true; n], &[], 0.5, &sizes()).0, 0);
         let mut x = walls.clone();
-        assert_eq!(drop_light_pen(&mut x, n_heavy, &segs, &vec![false; n], &[], 0.25, &sizes()).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n_heavy, &segs, &vec![false; n], &[], 0.5, &sizes()).0, 0);
         // Hostile sizes and shares.
         let mut x = walls.clone();
         let z = Sizes { room_side: f64::NAN, ..sizes() };
-        assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![false; n], &[], 0.25, &z).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![false; n], &[], 0.5, &z).0, 0);
         let mut x = walls;
         assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![false; n], &[], f64::INFINITY, &sizes()).0, 0);
     }

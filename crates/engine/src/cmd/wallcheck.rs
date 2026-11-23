@@ -89,6 +89,11 @@ pub struct Rules {
     /// length): a face drawn lighter is a layer line inside a wall read as its face (Q6764).
     #[serde(default = "wall_pen_share")]
     pub wall_pen_share: f64,
+    /// A plan's cut pen (Q6857) is the pen at which its long walls (a room's side or longer)
+    /// drawn in it or a heavier one first make this share of their length; a short piece drawn
+    /// lighter than it on both faces, which no wall needs, is equipment or casework below the cut.
+    #[serde(default = "cut_pen_share")]
+    pub cut_pen_share: f64,
     /// A wall no tag types and whose drawn thickness matches no legend type within
     /// [`Self::type_fit_in`] takes the nearest legend type of its use within this (inches);
     /// farther, it is left untyped and reported (Q6812).
@@ -114,6 +119,10 @@ fn type_fit_in() -> f64 {
 
 fn wall_pen_share() -> f64 {
     0.25
+}
+
+fn cut_pen_share() -> f64 {
+    0.5
 }
 
 fn hung_free_end_clear_ft() -> f64 {
@@ -148,6 +157,7 @@ impl Default for Rules {
             hung_free_end_clear_ft: hung_free_end_clear_ft(),
             type_fit_in: type_fit_in(),
             wall_pen_share: wall_pen_share(),
+            cut_pen_share: cut_pen_share(),
             type_nearest_in: type_nearest_in(),
             wall_above_note_reach_ft: wall_above_note_reach_ft(),
         }

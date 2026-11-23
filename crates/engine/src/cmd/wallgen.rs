@@ -4135,7 +4135,7 @@ fn plan_level_with(
     // below the cut (a cook line, counters, shelving), drawn light, not a cut wall (Q6857).
     let kept: Vec<bool> = pl.walls.iter().map(keeps).collect();
     let (light, light_len, pen) =
-        cutpen::drop_light_pen(&mut pl.walls, pair_walls.saturating_sub(hung), &segs, &kept, &doors, wc.wall_pen_share, &sizes);
+        cutpen::drop_light_pen(&mut pl.walls, pair_walls.saturating_sub(hung), &segs, &kept, &doors, wc.cut_pen_share, &sizes);
     if light > 0 {
         notes.push(format!(
             "{}: {light} wall pieces ({:.0} ft) drawn lighter than the plan's walls (its wall pen {:.2} mm) and needed by no wall (no door, no wall ending on, crossing or in line with them, not between two walls) not taken for walls: equipment, counters or shelving below the cut.",
