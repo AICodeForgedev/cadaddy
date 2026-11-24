@@ -426,7 +426,7 @@ fn a_plumbing_legend_not_loaded_does_not_type_an_electrical_plans_marks() {
     let legend = |sheet: &str| {
         let rows: BTreeMap<String, LegendRow> =
             [("G".to_string(), LegendRow { table: "PIPING LEGEND".into(), description: "NATURAL GAS".into() })].into_iter().collect();
-        (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
+        (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() })
     };
     let gas = |c: &DeviceCensus| {
         c.placed.iter().filter(|d| d.tag == "G" && format!("{} {}", d.kind, d.kind_source).to_ascii_uppercase().contains("GAS")).count()
@@ -1147,7 +1147,7 @@ fn a_keyed_mark_on_a_power_plan_survives_the_second_count() {
     // The schedule on a sheet not loaded: one luminaire type.
     let rows: BTreeMap<String, LegendRow> =
         [("LA-1".to_string(), LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: "LED STRIP 120V".into() })].into_iter().collect();
-    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows };
+    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() };
     let first = device_census(&s, &job, &[], &[]);
     let second = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
     for (count, c) in [("first", &first), ("second", &second)] {

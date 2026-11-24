@@ -1873,6 +1873,65 @@ pub(super) struct TagPrefixRows {
     pub noted: BTreeMap<String, String>,
 }
 
+impl TagPrefixRows {
+    /// The rows as the job keeps them ([`GuidedJob::plan_tag_fixtures`]).
+    pub(super) fn to_job(&self) -> Vec<PlanTagFixture> {
+        self.rows
+            .iter()
+            .map(|r| PlanTagFixture {
+                tag: r.tag.clone(),
+                fixture: r.fixture.clone(),
+                basis: self.basis.get(&r.tag).cloned().unwrap_or_default(),
+                sheets: self.sheets.get(&r.tag).map(|s| s.iter().cloned().collect()).unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// The rows the devices stage kept on the job ([`Self::to_job`]).
+    pub(super) fn from_job(rows: &[PlanTagFixture]) -> Self {
+        let mut out = Self::default();
+        for r in rows.iter().take(MAX_PREFIX_TAGS) {
+            out.rows.push(cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+                tag: r.tag.clone(),
+                fixture: r.fixture.clone(),
+                ..Default::default()
+            });
+            out.basis.insert(r.tag.clone(), r.basis.clone());
+            out.sheets.insert(r.tag.clone(), r.sheets.iter().cloned().collect());
+        }
+        out
+    }
+}
+
+/// The plumbing fixtures the plans' tags build where no schedule row lists them (Q6878), read by
+/// the devices stage so that it counts them like every other device it reads (Q6916): one source
+/// for the stage's count and the model. The rows ([`rows_by_tag_prefix`], `known` the marks
+/// the set's read schedules, legends and devices already name), their fixtures where the
+/// plumbing plans letter them ([`plumbing_fixtures_in`]), each made inferred with its basis, one
+/// unit per equipment mark per level ([`one_unit_per_mark`]); and the tags left out (handle, kept
+/// handle or none, why).
+pub(super) fn plan_tag_fixtures(
+    d: &cadaddy_doc::Drawing,
+    job: &GuidedJob,
+    known: &BTreeSet<String>,
+) -> (TagPrefixRows, Vec<super::readers::ReadDevice>, Vec<[String; 3]>) {
+    let rows = rows_by_tag_prefix(d, job, known);
+    if rows.rows.is_empty() {
+        return (rows, Vec::new(), Vec::new());
+    }
+    let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule { rows: rows.rows.clone(), ..Default::default() };
+    let (mut fixtures, not_fixtures) = plumbing_fixtures_in(d, job, &schedule, &SheetViews::default());
+    for f in &mut fixtures {
+        if let Some(why) = rows.basis.get(&f.tag) {
+            f.made = "inferred".into();
+            f.derived = why.clone();
+        }
+    }
+    let mut left: Vec<[String; 3]> = one_unit_per_mark(&mut fixtures, &rows).into_iter().map(|(gone, kept, why)| [gone, kept, why]).collect();
+    left.extend(not_fixtures.into_iter().map(|(handle, why)| [handle, String::new(), why]));
+    (rows, fixtures, left)
+}
+
 /// A plan tag's letters when it is shaped like a plumbing fixture's mark: one to four capitals,
 /// a dash or none, one to three digits and at most one letter after them (`WC-1`, `HB2`,
 /// `EWH-3`, `LV-2A`). Not a word, a size or a sheet's long number.

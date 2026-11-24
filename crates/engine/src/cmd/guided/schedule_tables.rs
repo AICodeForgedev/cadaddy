@@ -1252,7 +1252,7 @@ pub(super) fn schedule_legends_from(v: Option<&Value>) -> Vec<(String, cadaddy_m
                     (k.clone(), LegendRow { table: text("table"), description: text("description") })
                 })
                 .collect();
-            Some((sheet, Legend { types, rows, regions: Vec::new() }))
+            Some((sheet, Legend { types, rows, regions: Vec::new(), marks: BTreeSet::new() }))
         })
         .collect()
 }

@@ -1671,31 +1671,18 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     };
     // A plumbing plan's fixture tag no schedule row is read for still builds its fixture (Q6878):
     // its letters name it by the trade's abbreviations (rules data; the plan's own note first),
-    // made inferred. Not a mark the read schedules or the equipment already name.
-    let prefix_rows = {
-        let mut known: BTreeSet<String> = schedule
-            .iter()
-            .flat_map(|sch| sch.rows.iter())
-            .flat_map(|r| cadaddy_mepfix::fixture_schedule::tags_of(&r.tag))
-            .map(|t| t.to_ascii_uppercase())
-            .collect();
-        if let Ok((sp, _)) = super::bspec::current(s, "bim_build") {
-            known.extend(sp.mep.equipment.iter().map(|e| e.tag.trim().to_ascii_uppercase()));
-            known.extend(sp.mep.fixture_schedule.iter().map(|t| t.tag.trim().to_ascii_uppercase()));
-            known.extend(sp.mep.air_device_schedule.iter().map(|t| t.tag.trim().to_ascii_uppercase()));
-        }
-        known.retain(|t| !t.is_empty());
-        rows_by_tag_prefix(s.doc()?, job, &known)
-    };
+    // made inferred. The devices stage read them, so its fixtures are among the devices it counts
+    // (Q6916); their rows join the schedule here, naming, fitting and connecting those fixtures.
+    // A mark the equipment schedules read since list is that equipment's, not a fixture.
+    let prefix_rows = plan_tag_rows_for_build(s, job);
     if !prefix_rows.rows.is_empty() {
         let mut by: BTreeMap<String, usize> = BTreeMap::new();
         for r in &prefix_rows.rows {
             *by.entry(r.fixture.to_ascii_lowercase()).or_default() += 1;
         }
         progress_line(&format!(
-            "  plumbing fixture tags no schedule row is read for, named by their letters ({TAG_PREFIX_BASIS}; inferred): {} tags {by:?}; letters a plan's note names: {:?}",
-            prefix_rows.rows.len(),
-            prefix_rows.noted
+            "  plumbing fixture tags no schedule row is read for, named by their letters ({TAG_PREFIX_BASIS}; inferred; read by the devices stage): {} tags {by:?}",
+            prefix_rows.rows.len()
         ));
         fixtures_read = format!("{fixtures_read}; {} plan tags no schedule row lists named by their letters", prefix_rows.rows.len());
         match &mut schedule {
@@ -1839,37 +1826,22 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // its tag (recorded on the model's fixtures once they are in it).
     let mut fixture_fits: Vec<super::fixturefit::Fit> = Vec::new();
     if let Some(sch) = &schedule {
-        let (mut fixtures, left) = plumbing_fixtures_in(s.doc()?, job, sch, &sheet_views);
-        // A tag no schedule row was read for: its fixture inferred, its basis said (Q6878).
-        for f in &mut fixtures {
-            if let Some(why) = prefix_rows.basis.get(&f.tag) {
-                f.made = "inferred".into();
-                f.derived = why.clone();
-            }
-        }
-        let units = one_unit_per_mark(&mut fixtures, &prefix_rows);
-        if !units.is_empty() {
-            progress_line(&format!(
-                "  equipment tags no schedule lists lettered on several plans of a level, one unit kept: {} left out",
-                units.len()
-            ));
-        }
-        for (gone, kept, why) in &units {
-            fate(job, gone, MarkFate::duplicate("plumbing fixture", kept, why));
-        }
+        // The schedule's own rows: the plan tags' fixtures are the devices stage's already (Q6916).
+        let read_rows = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
+            rows: sch.rows.iter().filter(|r| !prefix_rows.basis.contains_key(&r.tag)).cloned().collect(),
+            ..sch.clone()
+        };
+        let (fixtures, left) =
+            if read_rows.rows.is_empty() { (Vec::new(), Vec::new()) } else { plumbing_fixtures_in(s.doc()?, job, &read_rows, &sheet_views) };
         progress_line(&format!(
             "  plumbing fixture schedule: {} tags; fixtures the plumbing plans tag: {}; tags that are no fixture (in a riser, isometric, schedule or detail view; a keynote's marker): {}",
-            sch.rows.len(),
+            read_rows.rows.len(),
             fixtures.len(),
             left.len()
         ));
         fixtures_read = format!("{fixtures_read}; the plumbing plans ({} sheets) tag {} of them", plumbing_sheets(job).len(), fixtures.len());
         for f in &fixtures {
-            let why = match prefix_rows.basis.get(&f.tag) {
-                Some(why) => format!("a plumbing fixture tag ({}): {why}", f.tag),
-                None => format!("a tag the plumbing fixture schedule lists ({})", f.tag),
-            };
-            fate(job, &f.handle, MarkFate::object("plumbing fixture", &why));
+            fate(job, &f.handle, MarkFate::object("plumbing fixture", &format!("a tag the plumbing fixture schedule lists ({})", f.tag)));
         }
         for (handle, why) in &left {
             fate(job, handle, MarkFate::not_object(why));
@@ -4557,6 +4529,55 @@ pub(super) fn short_walls_check(s: &Session, job: &mut GuidedJob, result: &mut V
         result["levels_too_small"] = json!(said);
     }
     Ok(())
+}
+
+/// The plan-tag rows the devices stage read ([`GuidedJob::plan_tag_fixtures`], Q6916) for the
+/// BIM build, the fates of their marks noted (the build's fates start afresh): each fixture
+/// built, each tag left out. A mark the building spec schedules by now (the equipment schedules
+/// the build reads after the devices stage) is that equipment's: its inferred fixtures are left
+/// out of the devices, said so, and its row dropped.
+pub(super) fn plan_tag_rows_for_build(s: &Session, job: &mut GuidedJob) -> TagPrefixRows {
+    let mut rows = TagPrefixRows::from_job(&job.plan_tag_fixtures);
+    if rows.rows.is_empty() {
+        return rows;
+    }
+    let scheduled = super::bspec::current(s, "bim_build").map(|(sp, _)| spec_scheduled_marks(&sp)).unwrap_or_default();
+    let gone: BTreeSet<String> = rows.rows.iter().map(|r| r.tag.clone()).filter(|t| scheduled.contains(&t.trim().to_ascii_uppercase())).collect();
+    if !gone.is_empty() {
+        let is_gone = |dv: &super::readers::ReadDevice| super::plumbing_kind(dv) && dv.made == "inferred" && gone.contains(&dv.tag);
+        let handles: Vec<(String, String)> = job.devices.iter().filter(|dv| is_gone(dv)).map(|dv| (dv.handle.clone(), dv.tag.clone())).collect();
+        job.devices.retain(|dv| !is_gone(dv));
+        for (h, tag) in &handles {
+            fate(
+                job,
+                h,
+                MarkFate::not_object(&format!("{tag} is a mark the equipment schedules list: that equipment, not a fixture its letters name")),
+            );
+        }
+        rows.rows.retain(|r| !gone.contains(&r.tag));
+        rows.basis.retain(|t, _| !gone.contains(t));
+        rows.sheets.retain(|t, _| !gone.contains(t));
+        progress_line(&format!(
+            "  plumbing fixture tags the equipment schedules list, left to that equipment: {} tags, {} fixtures out of the devices",
+            gone.len(),
+            handles.len()
+        ));
+    }
+    let built: Vec<(String, String)> = job
+        .devices
+        .iter()
+        .filter(|dv| super::plumbing_kind(dv))
+        .filter_map(|dv| rows.basis.get(&dv.tag).map(|why| (dv.handle.clone(), format!("a plumbing fixture tag ({}): {why}", dv.tag))))
+        .collect();
+    for (h, why) in &built {
+        fate(job, h, MarkFate::object("plumbing fixture", why));
+    }
+    let left = job.plan_tag_left.clone();
+    for [handle, kept, why] in &left {
+        let f = if kept.is_empty() { MarkFate::not_object(why) } else { MarkFate::duplicate("plumbing fixture", kept, why) };
+        fate(job, handle, f);
+    }
+    rows
 }
 
 /// Most marks the build notes a fate for.
