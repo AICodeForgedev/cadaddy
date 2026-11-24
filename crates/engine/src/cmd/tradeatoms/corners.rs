@@ -139,7 +139,7 @@ impl Docs {
 }
 
 /// Upper case, curly quotes straight, every run of white space one space.
-fn squash(s: &str) -> String {
+pub(super) fn squash(s: &str) -> String {
     s.replace(['”', '″', '“'], "\"").replace(['’', '′'], "'").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase()
 }
 
@@ -191,7 +191,7 @@ fn note_number(s: &str) -> Option<&str> {
 /// A sheet's numbered notes, each with its lines joined: a numbered line (or a number printed on
 /// its own and the text just right of it on its row), then each line just under the one before
 /// it and starting near the note's first line, until the next numbered line.
-fn paragraphs(texts: &[TextItem]) -> Vec<String> {
+pub(super) fn paragraphs(texts: &[TextItem]) -> Vec<String> {
     let flat = |t: &TextItem| t.rotation.sin().abs() < 0.05 && t.rotation.cos() > 0.0;
     let lines: Vec<&TextItem> = texts.iter().filter(|t| flat(t) && t.height > 0.0 && t.height.is_finite() && t.at.is_finite()).collect();
     let mut out = Vec::new();
@@ -303,6 +303,11 @@ fn note_of(u: &str, phrases: &[String], items: &[String], r: &Rules) -> Option<C
 
 /// A height a note gives (`48" HIGH`, `4'-0" TALL`), inches: the length just before one of `words`.
 fn height_in(u: &str, words: &[String]) -> Option<f64> {
+    length_before(u, words).filter(|v| (6.0..=240.0).contains(v))
+}
+
+/// A length a note prints just before one of `words` (`10" AFF`, `4'-0" TALL`), inches.
+pub(super) fn length_before(u: &str, words: &[String]) -> Option<f64> {
     for w in words {
         let Some(i) = u.find(&format!(" {w}")) else { continue };
         let before = u.get(..i)?.trim_end();
@@ -314,7 +319,7 @@ fn height_in(u: &str, words: &[String]) -> Option<f64> {
             before.rsplit(' ').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("")
         };
         if let Some(ft) = super::docs::feet_inches(&word).filter(|f| *f > 0.0) {
-            return Some(ft * 12.0).filter(|v| (6.0..=240.0).contains(v));
+            return Some(ft * 12.0);
         }
     }
     None

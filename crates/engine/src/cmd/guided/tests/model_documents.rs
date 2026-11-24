@@ -868,6 +868,51 @@ fn floor_documents_read_each_storeys_floor_notes_from_its_own_sheets() {
     assert!(sp2.floor_notes_of("Level 2").is_empty());
 }
 
+/// Q6914: a finish plan's general note `BUMPER ON WALLS IN CORRIDOR, RE: MANUF.` (its number
+/// printed on its own, the note over two lines) is kept for the specialties: on its plan's level
+/// and on each floor no finish plan is drawn for (level 2 has only a floor plan), not on a floor
+/// with its own finish plan (level 3).
+#[test]
+fn a_finish_plans_rail_note_covers_the_floors_drawn_by_no_finish_plan() {
+    let mut s = Session::new();
+    let t = |s: &mut Session, at: [f64; 2], text: &str| {
+        s.execute("text", &json!({"at": at, "text": text, "height": 2})).unwrap();
+    };
+    t(&mut s, [10.0, 60.0], "GENERAL NOTES - FINISH FLOOR PLAN");
+    t(&mut s, [10.0, 50.0], "3.");
+    t(&mut s, [16.0, 50.0], "ALL WALL FINISH FLAT.");
+    t(&mut s, [10.0, 44.0], "4.");
+    t(&mut s, [16.0, 44.0], "BUMPER ON WALLS IN CORRIDOR, RE:");
+    t(&mut s, [16.0, 40.0], "MANUF.");
+    s.execute(
+        "bspec.set",
+        &json!({"replace": true, "spec": {"levels": [
+            {"name": "Level 1", "elevation_ft": 0, "height_ft": 10, "ceiling_ft": 9},
+            {"name": "Level 2", "elevation_ft": 10, "height_ft": 10, "ceiling_ft": 9},
+            {"name": "Level 3", "elevation_ft": 20, "height_ft": 10, "ceiling_ft": 9},
+            {"name": "Roof", "elevation_ft": 30, "height_ft": 4, "ceiling_ft": 4}
+        ]}}),
+    )
+    .unwrap();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+    job.sheet_regions =
+        vec![region("A-123", "1", "A", "plan", 0.0), region("A-112", "2", "A", "plan", 1000.0), region("A-133", "3", "A", "plan", 2000.0)];
+    job.sheets = Some(json!({"sheets": [
+        {"number": "A-123", "title": "OVERALL FINISH PLAN", "type": "plan", "discipline": "A"},
+        {"number": "A-112", "title": "SECOND FLOOR PLAN", "type": "plan", "discipline": "A"},
+        {"number": "A-133", "title": "THIRD FLOOR FINISH PLAN", "type": "plan", "discipline": "A"}
+    ]}));
+    corner_documents_step(&mut s, &job).unwrap();
+    let (sp, _) = super::super::bspec::current(&s, "test").unwrap();
+    let notes = sp.trades["wall_notes"]["notes"].as_array().cloned().unwrap_or_default();
+    assert_eq!(notes.len(), 1, "{}", sp.trades);
+    let n = &notes[0];
+    assert_eq!(n["note"], json!("4. BUMPER ON WALLS IN CORRIDOR, RE: MANUF."), "{n}");
+    assert_eq!((n["kind"].as_str(), n["rooms"].clone(), n["by_maker"].clone()), (Some("bumper rail"), json!(["CORRIDOR"]), json!(true)), "{n}");
+    assert_eq!(n["levels"], json!(["Level 1", "Level 2"]), "{n}");
+    assert!(n["levels_by"].as_str().is_some_and(|t| t.contains("Level 2") && t.contains("no finish plan")), "{n}");
+}
+
 /// The hotel probe (Q6869): `Q6869_CDY=<built job .cdy>` (`Q6869_SAVE=<out .cdy>` to keep it):
 /// the corner notes the job's sheets give, then the specialties laid again and their corner
 /// guards counted by level and room.
@@ -925,5 +970,108 @@ fn probe_corner_notes_of_a_built_job() {
         }
         let _ = std::fs::write(&out, serde_json::to_string_pretty(&rows).unwrap_or_default());
         eprintln!("{} guards written", rows.len());
+    }
+}
+
+/// The hotel probe (Q6914): `Q6914_CDY=<built job .cdy>`: the wall-rail notes and the typical
+/// units' threshold codes the job's sheets give, then the specialties laid again; `Q6914_OUT`: a
+/// JSON file of the thresholds and rail runs (level, room, mark, box).
+#[test]
+#[ignore]
+fn probe_thresholds_and_rails_of_a_built_job() {
+    let Ok(path) = std::env::var("Q6914_CDY") else { return };
+    crate::cmd::file::set_io(crate::cmd::file::IoHooks {
+        read: |b, n| cadaddy_io::read(b, n).map_err(|e| e.to_string()),
+        write: |d, n| cadaddy_io::write(d, n).map_err(|e| e.to_string()),
+        plot: None,
+        read_pdf: Some(cadaddy_io::pdf_read::read_json),
+        read_dwf: None,
+        write_dwfx: None,
+    });
+    let mut s = crate::Session::new();
+    let t = web_time::Instant::now();
+    let o = s.execute("open", &json!({"path": path}));
+    eprintln!(
+        "open: {} ({:.1} s)",
+        o.map(|v| v.to_string().chars().take(120).collect::<String>()).unwrap_or_else(|e| e.to_string()),
+        t.elapsed().as_secs_f64()
+    );
+    let Ok(Some(job)) = load_job(&s) else {
+        eprintln!("no job in the model");
+        return;
+    };
+    let t = web_time::Instant::now();
+    let r = corner_documents_step(&mut s, &job);
+    eprintln!("notes step: {r:?} ({:.1} s)", t.elapsed().as_secs_f64());
+    // Where the sheets print a threshold code: their views and each code's point and leader tip
+    // (`Q6914_DEBUG`).
+    if std::env::var("Q6914_DEBUG").is_ok()
+        && let Ok(d) = s.doc()
+    {
+        let rooms = job_rooms(&job);
+        let (types, vocabulary) = room_types(&rooms);
+        for sh in job_sheet_refs(&job).iter().filter(|x| x.view.is_none() && x.discipline == "A").take(200) {
+            let sub = super::printmep::sheet_drawing(d, sh);
+            let texts = cadaddy_mepfix::sheet_facts::texts_with_tags(&sub);
+            let th: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = texts.iter().filter(|t| t.value.trim().starts_with("TH")).collect();
+            if th.is_empty() {
+                continue;
+            }
+            let (views, _) = room_views(&sub, &cadaddy_mepfix::sheet_facts::texts(&sub), &types, &vocabulary, &rooms);
+            eprintln!("sheet {} ({}): views {:?}", sh.number, sh.title, views.iter().map(|v| (v.0.clone(), v.1)).collect::<Vec<_>>());
+            let h = th.iter().map(|t| t.height).fold(f64::INFINITY, f64::min);
+            let all: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = texts.iter().collect();
+            let drawn = super::labelspot::drawn_copies(&sub);
+            let mut kinds: Vec<cadaddy_doc::EntityKind> = Vec::new();
+            for e in sub.model.iter() {
+                super::labelspot::leader_pieces(&sub, e, &drawn, &mut kinds);
+            }
+            let opened = super::labelspot::Leaders::of(kinds.iter(), 4.0 * h).with_lettering(&all);
+            for t in th {
+                eprintln!("  {:?} at {:?} h {:.2} leader tip {:?}", t.value, t.at, t.height, opened.leader_end(t, &[]));
+            }
+        }
+    }
+    let t = web_time::Instant::now();
+    let r = unit_codes_step(&mut s, &job);
+    eprintln!("codes step: {} ({:.1} s)", r.map(|v| v.to_string()).unwrap_or_else(|e| e.to_string()), t.elapsed().as_secs_f64());
+    if let Ok((sp, _)) = super::bspec::current(&s, "bim_build") {
+        eprintln!("wall notes: {}", serde_json::to_string_pretty(&sp.trades["wall_notes"]).unwrap_or_default());
+        if let Ok(out) = std::env::var("Q6914_CODES") {
+            let _ = std::fs::write(out, serde_json::to_string(&sp.trades["unit_codes"]).unwrap_or_default());
+        }
+        for c in sp.trades["unit_codes"]["plan"].as_array().into_iter().flatten() {
+            eprintln!(
+                "plan code {} {} by {} ({}): {} rooms laid, {} of the type; {}",
+                c["code"],
+                c["kind"],
+                c["by"],
+                c["view"],
+                c["rooms"].as_array().map_or(0, Vec::len),
+                c["type_rooms"].as_array().map_or(0, Vec::len),
+                c["said"].as_str().unwrap_or_default().chars().take(100).collect::<String>()
+            );
+        }
+    }
+    let t = web_time::Instant::now();
+    match s.execute("bim.atoms.build", &json!({"trades": ["specialties"]})) {
+        Ok(v) => {
+            eprintln!("unit codes: {}", serde_json::to_string_pretty(&v["checks"]["unit_codes"]).unwrap_or_default());
+            eprintln!("rails: {}", serde_json::to_string_pretty(&v["checks"]["wall_rails"]).unwrap_or_default());
+        }
+        Err(e) => eprintln!("atoms: {e}"),
+    }
+    eprintln!("atoms ({:.1} s)", t.elapsed().as_secs_f64());
+    if let (Ok(out), Ok(d)) = (std::env::var("Q6914_OUT"), s.doc()) {
+        let mut rows = Vec::new();
+        for e in d.model.iter() {
+            let atom = ["threshold", "wall_rail"].into_iter().find(|k| e.common.xdata.iter().any(|t| t.value == format!("part:atom:{k}")));
+            let Some(atom) = atom else { continue };
+            let ps = cadaddy_doc::props::read(&e.common.xdata);
+            let g = |k: &str| ps.get(k).map(cadaddy_doc::props::Prop::text).unwrap_or_default();
+            rows.push(json!({"atom": atom, "trade": g("trade"), "level": super::bspec::made_level(e), "room": g("room"), "mark": g("mark"), "door": g("door"), "leads_to": g("leads_to"), "item": g("item"), "length_ft": g("length_ft"), "ends": g("ends"), "box": super::fieldview::mesh_box(e)}));
+        }
+        let _ = std::fs::write(&out, serde_json::to_string_pretty(&rows).unwrap_or_default());
+        eprintln!("{} rows written", rows.len());
     }
 }

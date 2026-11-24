@@ -11,6 +11,7 @@ mod accessories;
 mod actgrid;
 mod base;
 mod membrane;
+mod rails;
 mod zones;
 
 /// Most rooms and ceilings laid out.
@@ -200,6 +201,8 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         fixture_parts(d, sp, r, ctx, batch, k);
         // What a general note calls for at every exposed corner (Q6869).
         super::corners::lay_out(d, sp, r, ctx, batch);
+        // What a general finish note calls for on the walls of a room type (Q6914).
+        rails::lay_out(d, sp, r, ctx, batch, &doors, upf);
     }
 }
 
@@ -252,6 +255,13 @@ fn fixture_parts(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &m
     batch.checks.insert("fixture_parts".into(), v);
     let v = accessories::unitfinish::unit_codes(d, sp, ctx, &among, batch, k);
     batch.checks.insert("unit_codes".into(), v);
+}
+
+/// One threshold an opening (Q6914): a finish plan's threshold code at a door whose hardware set
+/// holds one marks the set's ([`accessories::unitfinish::one_threshold_a_door`]). After the
+/// openings are laid.
+pub(super) fn one_threshold_a_door(batch: &mut Batch) {
+    accessories::unitfinish::one_threshold_a_door(batch);
 }
 
 /// How far past its wall's half thickness a room's outline may lie in a door's opening and still

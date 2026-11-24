@@ -64,6 +64,15 @@ pub(super) const MIN_REPEATED_TAG: usize = 3;
 pub(super) const SPELLED_WHY: &str = "lettering written one glyph per text (a seal's ring or spaced-out title)";
 pub(super) const OFF_VIEWS_WHY: &str = "off the sheet's views (in its title block, seal or border): no mark";
 pub(super) const NOT_ELECTRICAL_SWITCH_WHY: &str = "a switch mark on a plan that isn't electrical, whose legends don't list it: no switch";
+/// Why an equipment schedule's mark is no connection (Q6880): its row gives no electrical data and
+/// no electrical sheet lists it, or an electrical plan draws it on its level (that copy is the
+/// connection).
+pub(super) const UNPOWERED_ROW_WHY: &str =
+    "an equipment schedule's row with no electrical data, its mark on no electrical sheet: the equipment, no electrical connection";
+pub(super) const UNPOWERED_ROW_DRAWN_WHY: &str =
+    "an equipment schedule's row with no electrical data whose mark an electrical plan draws on its level: that plan's copy is the connection";
+/// Longest word of an electrical sheet's lettering taken as a mark it lists.
+pub(super) const MAX_LISTED_MARK: usize = 12;
 /// Most crops drawn for unlisted tags.
 pub(super) const MAX_TAG_CROPS: usize = 12;
 /// Most handles kept per unlisted tag.
@@ -595,6 +604,59 @@ pub(super) fn device_census(
     };
     let mut glyph_of: std::collections::HashMap<String, LabelledGlyph> = std::collections::HashMap::new();
     // Each sheet's circuit lettering height (its labels' median): the reach of a lighting control.
+    // An electrical sheet's equipment schedule that numbers its items (`KITCHEN ELECTRICAL
+    // SCHEDULE`: item `30`) and the electrical plans' marks for them (`K30`): those rows speak for
+    // the marks on every electrical sheet (Q6880).
+    let mut items: BTreeMap<String, (String, device_types::LegendRow)> = BTreeMap::new();
+    for g in 0..spans.len() {
+        let sheet = sheet_of(g);
+        if sheet.is_empty() || !electrical(&sheet) {
+            continue;
+        }
+        for (k, row) in super::schedule_tables::item_schedule_rows(texts.get(g).map_or(&[][..], Vec::as_slice)) {
+            items.entry(k).or_insert_with(|| (sheet.clone(), row));
+        }
+    }
+    if !items.is_empty() {
+        let on_electrical = (0..spans.len())
+            .filter(|g| electrical(&sheet_of(*g)))
+            .flat_map(|g| symbols.get(g).into_iter().flatten().map(|(tag, _, _, _)| tag.as_str()));
+        // A legend's or schedule's own row of an electrical sheet keeps its mark; another trade's
+        // (the architecture's food-service schedule) gives way to the electrical schedule's row,
+        // which carries the item's electrical data.
+        let electrical_row = |m: &str| every_row.get(m).is_some_and(|(sh, _)| electrical(sh));
+        for (mark, row) in super::schedule_tables::item_marks(on_electrical, &items, &electrical_row) {
+            every_legend.types.insert(mark.clone());
+            every_row.insert(mark, row);
+        }
+    }
+    // The marks the electrical sheets show (Q6880): each one an electrical plan draws, by its
+    // level, and each word of an electrical sheet's lettering that is no sheet's number (a
+    // schedule's row, a panel schedule's load `K12 - DISHWASHER`). An equipment schedule's row
+    // with no electrical data is a connection only by them.
+    let mut electrical_drawn: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut electrical_listed: BTreeSet<String> = BTreeSet::new();
+    let upper_sheet_numbers: BTreeSet<String> = sheet_numbers.iter().map(|n| n.trim().to_ascii_uppercase()).collect();
+    for g in 0..spans.len() {
+        let sheet = sheet_of(g);
+        if sheet.is_empty() || !electrical(&sheet) {
+            continue;
+        }
+        for (tag, at, _, _) in symbols.get(g).into_iter().flatten() {
+            let mark = tag.trim().to_ascii_uppercase();
+            let level = job.level_at([at.x, at.y]).map_or_else(String::new, |r| r.level.clone());
+            electrical_drawn.insert((mark.clone(), level));
+            electrical_listed.insert(mark);
+        }
+        for t in texts.get(g).into_iter().flatten() {
+            for w in t.value.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | ':')) {
+                let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_ascii_uppercase();
+                if !w.is_empty() && w.len() <= MAX_LISTED_MARK && !upper_sheet_numbers.contains(&w) {
+                    electrical_listed.insert(w);
+                }
+            }
+        }
+    }
     let mut label_h: BTreeMap<String, f64> = BTreeMap::new();
     for (g, syms) in symbols.iter().enumerate() {
         if spans.get(g).is_some_and(|sp| ceiling_plans.contains(sp.sheet.split('/').next().unwrap_or(&sp.sheet))) {
@@ -1104,6 +1166,33 @@ pub(super) fn device_census(
                             // 8' TO 10' AFF`), when the row gave it its kind.
                             if let Some((sh, r)) = own.or(other).filter(|_| !dv.kind_source.is_empty()) {
                                 legend_mounting(&mut dv, sh, r);
+                            }
+                        }
+                        // An equipment schedule's row with no electrical data (a food-service
+                        // schedule's work table, shelf, rack or sink) on another trade's sheet is
+                        // the equipment, not its electrical connection (Q6880): a connection only
+                        // where an electrical sheet lists its mark, and there the electrical
+                        // plan's own copy, where one draws it on this level, is the connection.
+                        if dv.kind == "equipment connection"
+                            && !electrical(&sheet)
+                            && dv.equipment.is_empty()
+                            && let Some((row_sheet, r)) = own.or(other).filter(|(_, r)| unpowered_equipment_row(r))
+                        {
+                            let mark = t.trim().to_ascii_uppercase();
+                            let why = if electrical_drawn.contains(&(mark.clone(), dv.level.clone())) {
+                                Some((
+                                    UNPOWERED_ROW_DRAWN_WHY,
+                                    format!("{UNPOWERED_ROW_DRAWN_WHY} ({row_sheet} {}: {mark} {})", r.table, r.description),
+                                ))
+                            } else if !electrical_listed.contains(&mark) {
+                                Some((UNPOWERED_ROW_WHY, format!("{UNPOWERED_ROW_WHY} ({row_sheet} {}: {mark} {})", r.table, r.description)))
+                            } else {
+                                None
+                            };
+                            if let Some((key, said)) = why {
+                                *c.not_device.entry(key).or_default() += 1;
+                                c.fates.push((h.0, MarkFate::not_object(&said)));
+                                continue;
                             }
                         }
                         // A junction box tagged with a luminaire's type (and its circuit and
@@ -4307,6 +4396,71 @@ pub(super) fn one_connection_each(stamped: &mut Vec<super::readers::ReadDevice>,
         });
     }
     before - stamped.len() - placed.len()
+}
+
+/// Two sheets' copies of one equipment connection this near (feet) are one (Q6880): an
+/// architectural food-service plan and the electrical plan tag the same piece, and their
+/// registrations onto the floor put the two a little apart.
+pub(super) const SAME_CONNECTION_ACROSS_SHEETS_FT: f64 = 3.0;
+
+/// Leaves one equipment connection per mark and spot where two sheets tag it (Q6880): copies of
+/// one mark on one level from two sheets within `reach` (model units) are one connection, the
+/// electrical sheet's kept (its place and its data; a circuit or an equipment tag only the other
+/// carried is taken over). Copies on one sheet stay: a schedule's quantity of 2 is two drawn
+/// side by side. Returns each copy left out with the one kept for it (their handles).
+pub(super) fn one_connection_across_sheets(
+    devices: &mut Vec<super::readers::ReadDevice>,
+    reach: f64,
+    electrical: &dyn Fn(&str) -> bool,
+) -> Vec<(String, String, String)> {
+    let connection = |dv: &super::readers::ReadDevice| dv.kind == "equipment connection" && !dv.tag.trim().is_empty();
+    // Electrical sheets' copies first, so they are the ones kept.
+    let mut order: Vec<usize> = (0..devices.len()).filter(|&i| devices.get(i).is_some_and(connection)).collect();
+    order.sort_by_key(|&i| devices.get(i).map_or(1, |dv| u8::from(!electrical(&dv.sheet))));
+    let mut kept: Vec<usize> = Vec::new();
+    let mut gone: BTreeMap<usize, usize> = BTreeMap::new();
+    for i in order {
+        let Some(dv) = devices.get(i) else { continue };
+        let tag = dv.tag.trim().to_ascii_uppercase();
+        let same = |k: &usize| {
+            devices.get(*k).is_some_and(|o| {
+                o.tag.trim().eq_ignore_ascii_case(&tag)
+                    && o.level == dv.level
+                    && o.sheet != dv.sheet
+                    && (o.at[0] - dv.at[0]).hypot(o.at[1] - dv.at[1]) <= reach
+            })
+        };
+        // Each kept copy stands for one copy of each other sheet at most.
+        let taken: BTreeSet<(usize, String)> = gone.iter().filter_map(|(g, k)| devices.get(*g).map(|o| (*k, o.sheet.clone()))).collect();
+        match kept.iter().copied().filter(|k| same(k) && !taken.contains(&(*k, dv.sheet.clone()))).min_by(|a, b| {
+            let d = |k: &usize| devices.get(*k).map_or(f64::INFINITY, |o| (o.at[0] - dv.at[0]).hypot(o.at[1] - dv.at[1]));
+            d(a).total_cmp(&d(b))
+        }) {
+            Some(k) => {
+                gone.insert(i, k);
+            }
+            None => kept.push(i),
+        }
+    }
+    let mut out = Vec::new();
+    for (g, k) in &gone {
+        let (circuit, equipment, handle) = devices.get(*g).map(|o| (o.circuit.clone(), o.equipment.clone(), o.handle.clone())).unwrap_or_default();
+        if let Some(d) = devices.get_mut(*k) {
+            if d.circuit.trim().is_empty() && !circuit.trim().is_empty() {
+                d.circuit = circuit;
+            }
+            if d.equipment.trim().is_empty() && !equipment.trim().is_empty() {
+                d.equipment = equipment;
+            }
+            out.push((handle, d.handle.clone(), d.sheet.clone()));
+        }
+    }
+    let mut i = 0usize;
+    devices.retain(|_| {
+        i += 1;
+        !gone.contains_key(&(i - 1))
+    });
+    out
 }
 
 /// Leaves one device per room, tag and spot (within `eps`; a luminaire within `fixture_eps`:

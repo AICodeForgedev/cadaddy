@@ -54,6 +54,25 @@ impl BaseRules {
     }
 }
 
+impl BaseRules {
+    /// The rules a rail on the wall faces is laid by (Q6914): the base's, its top `top_in` over
+    /// the floor (the faces it runs on stand at least that high; what stands against the wall
+    /// under it breaks it), standing `thick_in` off the face, no run shorter than `min_run_in`.
+    pub(super) fn rail(&self, top_in: f64, thick_in: f64, min_run_in: f64) -> BaseRules {
+        BaseRules {
+            height_in: top_in.max(0.5),
+            thick_in: thick_in.max(0.01),
+            face_reach_in: self.face_reach_in,
+            min_run_in: min_run_in.max(self.min_run_in),
+            gap_in: self.gap_in,
+            floor_reach_in: self.floor_reach_in,
+            clear_in: self.clear_in,
+            words: self.words.clone(),
+            why: self.why.clone(),
+        }
+    }
+}
+
 /// Something fixed standing on the floor that base does not run behind: its footprint (convex),
 /// its bottom and top, its level (lower case) and what it is.
 #[derive(Debug)]

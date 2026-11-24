@@ -7,6 +7,7 @@
     "max_suffix_letters": 1
   },
   "code_source": "trade practice: an interior finish or FF&E code is one to three letters, a dash and two to four digits, with at most one letter after them (`X-700H`); a plain tag of a device or fixture (`P-3`, `TA601`) is not one",
+  "short_code_source": "a code with one digit (`TH-1`) is a finish code only where the set says what it is: a legend row naming one of the kinds, or the letters a kind's code is lettered with (`TH`)",
   "legend_reach_h": 80.0,
   "legend_reach_source": "a legend row's words stand level with its code, to its right, within this many of the code's letter heights",
   "note_lines_above": 2,
@@ -36,6 +37,18 @@
       "thick_in": 0.125,
       "item": "backsplash wall panel",
       "basis": "trade practice: a backsplash covers the wall behind the counter run from the countertop up to the wall cabinets' bottom (about 36 to 54 in over the floor where no elevation dimensions it); a kitchenette's run about 6 ft where no casework is built"
+    },
+    {
+      "kind": "threshold",
+      "at": "door",
+      "words": ["THRESHOLD", "TRANSITION", "SADDLE", "REDUCER", "THRESHOLD STRIP", "TRANSITION STRIP"],
+      "prefixes": ["TH"],
+      "note_words": [],
+      "material_words": ["MARBLE", "QUARTZ", "SOLID SURFACE", "GRANITE", "STONE", "ALUMINUM", "VINYL", "RUBBER", "WOOD", "OAK"],
+      "reach_in": 30.0,
+      "thick_in": 0.5,
+      "item": "threshold",
+      "basis": "drafting convention: a finish code whose leader ends in a door's opening (or printed at it) is an item in that opening; a threshold or transition fills the opening jamb to jamb and through the wall's depth (its frame's), on the finished floor, 1/2 in high (ADA 303.2: 1/4 in vertical, 1/2 in beveled at most); TH is how a threshold's code is lettered where no legend row tells it"
     }
   ]
 }
