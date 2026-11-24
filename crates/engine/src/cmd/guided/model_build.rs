@@ -1663,11 +1663,46 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     let (found_schedule, schedule_pages) = find_plumbing_schedule(s.doc()?, job);
     // The rough-in table beside it: what sizes a fixture's waste and vent filled in.
     let rough_in = found_schedule.as_ref().map(|(_, page, _)| rough_in_table(job, page)).unwrap_or_default();
-    let schedule = found_schedule.map(|(sch, _, _)| sch);
+    let mut schedule = found_schedule.map(|(sch, _, _)| sch);
+    let schedule_read = schedule.is_some();
     let mut fixtures_read = match &schedule {
         Some(sch) => format!("the plumbing fixture schedule lists {} tags", sch.rows.len()),
         None => format!("no plumbing fixture schedule was found ({schedule_pages} pages looked at)"),
     };
+    // A plumbing plan's fixture tag no schedule row is read for still builds its fixture (Q6878):
+    // its letters name it by the trade's abbreviations (rules data; the plan's own note first),
+    // made inferred. Not a mark the read schedules or the equipment already name.
+    let prefix_rows = {
+        let mut known: BTreeSet<String> = schedule
+            .iter()
+            .flat_map(|sch| sch.rows.iter())
+            .flat_map(|r| cadaddy_mepfix::fixture_schedule::tags_of(&r.tag))
+            .map(|t| t.to_ascii_uppercase())
+            .collect();
+        if let Ok((sp, _)) = super::bspec::current(s, "bim_build") {
+            known.extend(sp.mep.equipment.iter().map(|e| e.tag.trim().to_ascii_uppercase()));
+            known.extend(sp.mep.fixture_schedule.iter().map(|t| t.tag.trim().to_ascii_uppercase()));
+            known.extend(sp.mep.air_device_schedule.iter().map(|t| t.tag.trim().to_ascii_uppercase()));
+        }
+        known.retain(|t| !t.is_empty());
+        rows_by_tag_prefix(s.doc()?, job, &known)
+    };
+    if !prefix_rows.rows.is_empty() {
+        let mut by: BTreeMap<String, usize> = BTreeMap::new();
+        for r in &prefix_rows.rows {
+            *by.entry(r.fixture.to_ascii_lowercase()).or_default() += 1;
+        }
+        progress_line(&format!(
+            "  plumbing fixture tags no schedule row is read for, named by their letters ({TAG_PREFIX_BASIS}; inferred): {} tags {by:?}; letters a plan's note names: {:?}",
+            prefix_rows.rows.len(),
+            prefix_rows.noted
+        ));
+        fixtures_read = format!("{fixtures_read}; {} plan tags no schedule row lists named by their letters", prefix_rows.rows.len());
+        match &mut schedule {
+            Some(sch) => sch.rows.extend(prefix_rows.rows.iter().cloned()),
+            None => schedule = Some(cadaddy_mepfix::fixture_schedule::FixtureSchedule { rows: prefix_rows.rows.clone(), ..Default::default() }),
+        }
+    }
     // The typical rooms' plans' marks the device reading left (symbols drawn loose, circuit labels
     // and switch designations no read device took): devices of the job's like the rest, so they
     // go into every room of the type and Validate expects them there (Q6159).
@@ -1804,7 +1839,14 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // its tag (recorded on the model's fixtures once they are in it).
     let mut fixture_fits: Vec<super::fixturefit::Fit> = Vec::new();
     if let Some(sch) = &schedule {
-        let (fixtures, left) = plumbing_fixtures_in(s.doc()?, job, sch, &sheet_views);
+        let (mut fixtures, left) = plumbing_fixtures_in(s.doc()?, job, sch, &sheet_views);
+        // A tag no schedule row was read for: its fixture inferred, its basis said (Q6878).
+        for f in &mut fixtures {
+            if let Some(why) = prefix_rows.basis.get(&f.tag) {
+                f.made = "inferred".into();
+                f.derived = why.clone();
+            }
+        }
         progress_line(&format!(
             "  plumbing fixture schedule: {} tags; fixtures the plumbing plans tag: {}; tags that are no fixture (in a riser, isometric, schedule or detail view; a keynote's marker): {}",
             sch.rows.len(),
@@ -1813,7 +1855,11 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         ));
         fixtures_read = format!("{fixtures_read}; the plumbing plans ({} sheets) tag {} of them", plumbing_sheets(job).len(), fixtures.len());
         for f in &fixtures {
-            fate(job, &f.handle, MarkFate::object("plumbing fixture", &format!("a tag the plumbing fixture schedule lists ({})", f.tag)));
+            let why = match prefix_rows.basis.get(&f.tag) {
+                Some(why) => format!("a plumbing fixture tag ({}): {why}", f.tag),
+                None => format!("a tag the plumbing fixture schedule lists ({})", f.tag),
+            };
+            fate(job, &f.handle, MarkFate::object("plumbing fixture", &why));
         }
         for (handle, why) in &left {
             fate(job, handle, MarkFate::not_object(why));
@@ -1849,7 +1895,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         }
         all_devices.extend(fixtures);
     }
-    if schedule.is_none() {
+    if !schedule_read {
         progress_line(&format!("  plumbing fixture schedule: none found on {schedule_pages} pages looked at"));
         // A sheet titled for it that prints it as a picture: asked at the agent checkpoint.
         let asked = picture_plumbing_schedules(job);
@@ -2927,7 +2973,13 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 if let Some(sch) = &schedule
                     && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
                 {
-                    let n = super::readers::plumbing_onto_fixtures(&mut sp, &sch.rows);
+                    let n = super::readers::plumbing_onto_fixtures(&mut sp, &sch.rows, &prefix_rows.basis);
+                    // One RFI for the tags no schedule row was read for (Q6878).
+                    if n > 0
+                        && let Some(id) = prefix_rows_rfi(&mut sp, &prefix_rows)
+                    {
+                        progress_line(&format!("  plumbing fixture tags with no schedule row asked by {id}: {}", prefix_rows.rows.len()));
+                    }
                     if n > 0 {
                         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
                         progress_line(&format!("  plumbing fixtures named by the schedule: {n}"));

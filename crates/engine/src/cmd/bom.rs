@@ -815,11 +815,26 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                         None => ty,
                     };
                     let plumbing = kind == "plumbing_fixture";
+                    // A plumbing fixture row that names equipment (a water heater: MasterFormat's
+                    // plumbing equipment, `plumbing.equipment_fixture_words`) is taken off as such.
+                    let fixture = f("fixture").map(|v| v.0.to_ascii_uppercase()).unwrap_or_default();
+                    let equipment =
+                        plumbing && cadaddy_mepfix::wordrules::words("plumbing.equipment_fixture_words").iter().any(|w| fixture.contains(w));
+                    // Made by a rule, not read off a schedule (a tag's letters naming it, Q6878):
+                    // said on its line.
+                    let made = if plumbing { made_of(&f("made").or_else(|| f("status")).map(|v| v.0).unwrap_or_default()) } else { "" };
                     add(
                         lines,
                         Line {
                             trade: if plumbing { "plumbing" } else { "electrical" },
-                            category: if plumbing { "plumbing fixtures" } else { "devices" }.into(),
+                            category: if equipment {
+                                "plumbing equipment"
+                            } else if plumbing {
+                                "plumbing fixtures"
+                            } else {
+                                "devices"
+                            }
+                            .into(),
                             item: ty,
                             size: String::new(),
                             unit: "each",
@@ -831,7 +846,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                             waste_qty: None,
                             circuit: on.clone(),
                             product,
-                            made: "",
+                            made,
                             measures: None,
                         },
                     );
