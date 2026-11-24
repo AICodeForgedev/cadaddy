@@ -3273,7 +3273,13 @@ fn real_lettering_height(texts: &[TextOut]) -> f64 {
 /// taller than the page's lettering and reads like no word is kept for review (it is linework
 /// misread), and one taller than [`OCR_OUTSIZED`] times the page's tallest real text is no
 /// lettering at all: not inserted (its strokes stay linework).
-fn settle_ocr(ocr: Vec<RecoveredText>, texts: &[TextOut], strokes: &[Stroke], recovered: &mut [RecoveredText]) -> Settled {
+fn settle_ocr(
+    ocr: Vec<RecoveredText>,
+    texts: &[TextOut],
+    strokes: &[Stroke],
+    patterned: &HashSet<usize>,
+    recovered: &mut [RecoveredText],
+) -> Settled {
     // Each hidden string's box, a third of a letter round.
     let hidden: Vec<(&TextOut, [f64; 4])> = texts
         .iter()
@@ -3294,6 +3300,7 @@ fn settle_ocr(ocr: Vec<RecoveredText>, texts: &[TextOut], strokes: &[Stroke], re
     // The tallest real text of a page lettered in real text (a title, the sheet number).
     let tallest = if lettering_height > 0.0 { texts.iter().map(|t| t.height).filter(|h| h.is_finite()).fold(0.0f64, f64::max) } else { 0.0 };
     let (mut from_hidden, mut circles, mut weak, mut outsized, mut tiny, mut lone) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut patterned_readings = 0usize;
     // A page lettered in its text layer (no hidden copies, its notes and tags real text): there
     // the OCR reads only what looks like lettering. A lone glyph is a word only inside a tag
     // shape (a circle, a hexagon, a box) sized like the page's text.
@@ -3302,23 +3309,37 @@ fn settle_ocr(ocr: Vec<RecoveredText>, texts: &[TextOut], strokes: &[Stroke], re
     let tag_shapes: Vec<[f64; 4]> = if text_lettered {
         strokes
             .iter()
-            .filter(|s| (s.closed && s.pts.len() >= 4) || round_loop(s))
-            .filter_map(|s| bbox(std::slice::from_ref(&s.pts)))
+            .enumerate()
+            .filter(|(i, s)| !patterned.contains(i) && ((s.closed && s.pts.len() >= 4) || round_loop(s)))
+            .filter_map(|(_, s)| bbox(std::slice::from_ref(&s.pts)))
             .filter(|b| (b[2] - b[0]).max(b[3] - b[1]) <= OCR_TAG_SHAPE_MAX * lettering_height)
             .collect()
     } else {
         Vec::new()
     };
+    // a reading inside a tag shape: round it, centred on it, a few times its size (not a CMU
+    // block's outline with a core at one end, nor a room round a mark)
     let in_tag_shape = |rt: &RecoveredText| {
         let own: Vec<Vec<(f64, f64)>> = rt.stroke_indices.iter().filter_map(|i| strokes.get(*i)).map(|s| s.pts.clone()).collect();
         let Some(g) = bbox(&own) else { return false };
         let g_size = (g[2] - g[0]).max(g[3] - g[1]);
+        let (gx, gy) = ((g[0] + g[2]) / 2.0, (g[1] + g[3]) / 2.0);
         tag_shapes.iter().any(|b| {
-            let size = (b[2] - b[0]).min(b[3] - b[1]);
-            b[0] < g[0] && b[1] < g[1] && b[2] > g[2] && b[3] > g[3] && size >= OCR_TAG_SHAPE_MIN * g_size
+            let (w, h) = (b[2] - b[0], b[3] - b[1]);
+            b[0] < g[0]
+                && b[1] < g[1]
+                && b[2] > g[2]
+                && b[3] > g[3]
+                && w.min(h) >= OCR_TAG_SHAPE_MIN * g_size
+                && w.max(h) <= OCR_TAG_SHAPE_TIMES * g_size
+                && (gx - (b[0] + b[2]) / 2.0).abs() <= OCR_TAG_CENTRED * w
+                && (gy - (b[1] + b[3]) / 2.0).abs() <= OCR_TAG_CENTRED * h
         })
     };
-    for rt in ocr {
+    // Readings of one value and size repeated at an even step, standing apart: a pattern's
+    // copies (a CMU course's cores read as `J`, `KH`) on a page whose lettering is real text.
+    let in_runs = if text_lettered { reading_runs(&ocr, PATTERN_SPACED * lettering_height) } else { HashSet::new() };
+    for (idx, rt) in ocr.into_iter().enumerate() {
         let on = hidden.iter().position(|(_, b)| rt.at.0 >= b[0] && rt.at.0 <= b[2] && rt.at.1 >= b[1] && rt.at.1 <= b[3]);
         match on.and_then(|i| Some((i, hidden.get(i)?.0))) {
             Some((i, h)) => {
@@ -3369,6 +3390,8 @@ fn settle_ocr(ocr: Vec<RecoveredText>, texts: &[TextOut], strokes: &[Stroke], re
             // Far smaller than the page's lettering: a stipple's dots and specks, too small to
             // print a legible letter. Not lettering either.
             None if lettering_height > 0.0 && !rt.in_cell && rt.height < OCR_TINY * lettering_height => tiny += 1,
+            // One of a run of the same reading at an even step, in no tag shape: a pattern.
+            None if in_runs.contains(&idx) && !in_tag_shape(&rt) => patterned_readings += 1,
             // A lone glyph on a page lettered in real text, in no tag shape: a corner, a tick or a
             // hatch piece read as a letter. For review only, never a tag.
             None if text_lettered && !rt.in_cell && !reads_as_word(&rt.value) && !in_tag_shape(&rt) => {
@@ -3393,7 +3416,7 @@ fn settle_ocr(ocr: Vec<RecoveredText>, texts: &[TextOut], strokes: &[Stroke], re
         }
     }
     kept.extend(taken.into_iter().flatten());
-    Settled { kept, from_hidden, circles, weak, outsized, tiny, lone }
+    Settled { kept, from_hidden, circles, weak, outsized, tiny, lone, patterned: patterned_readings }
 }
 
 /// What [`settle_ocr`] made of the OCR's readings.
@@ -3412,6 +3435,8 @@ struct Settled {
     tiny: usize,
     /// Lone glyphs on a page lettered in real text, in no tag shape: kept for review only.
     lone: usize,
+    /// Readings repeated at an even step on a page lettered in real text: a pattern, not drawn.
+    patterned: usize,
 }
 
 /// A fraction of the page's usual lettering height under which an OCR reading on a page
@@ -3423,6 +3448,81 @@ const OCR_TAG_SHAPE_MAX: f64 = 5.0;
 /// The smallest tag shape round a lone mark, in times the mark's own size: a tag's outline
 /// stands clear of its letter.
 const OCR_TAG_SHAPE_MIN: f64 = 1.2;
+/// The largest, in times the mark's own size: a tag circle or box is two or three letters
+/// across.
+const OCR_TAG_SHAPE_TIMES: f64 = 4.0;
+/// How far off a tag shape's middle (in times its width or height) its mark's middle may lie.
+const OCR_TAG_CENTRED: f64 = 0.2;
+/// A run of the same OCR reading at least this long is a pattern's copies ([`reading_runs`]).
+const OCR_PATTERN_READINGS: usize = 4;
+/// Most readings of one value the run search looks through (hostile input).
+const OCR_PATTERN_MAX_GROUP: usize = 100_000;
+
+/// The readings (indices) that stand in a run of [`OCR_PATTERN_READINGS`] or more of the same
+/// value (its letters and digits) and size, each one even step from the one before (one copy
+/// may be missing), a step at least twice the reading's height ([`PATTERN_APART`]) and at most
+/// `reach`: a pattern's copies read as letters, never a page's lettering.
+fn reading_runs(readings: &[RecoveredText], reach: f64) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    if !(reach.is_finite() && reach > 0.0) {
+        return out;
+    }
+    let mut groups: HashMap<(String, i64), Vec<usize>> = HashMap::new();
+    for (i, rt) in readings.iter().enumerate() {
+        let letters: String = rt.value.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_uppercase).collect();
+        if letters.is_empty() || !(rt.height.is_finite() && rt.height > 0.0) || !(rt.at.0.is_finite() && rt.at.1.is_finite()) {
+            continue;
+        }
+        groups.entry((letters, (rt.height * 20.0).round() as i64)).or_default().push(i);
+    }
+    for members in groups.values().filter(|m| m.len() >= OCR_PATTERN_READINGS && m.len() <= OCR_PATTERN_MAX_GROUP) {
+        let at = |i: usize| readings.get(i).map_or((f64::NAN, f64::NAN), |r| r.at);
+        let height = members.first().and_then(|&i| readings.get(i)).map_or(0.0, |r| r.height);
+        let tol = (height * 0.15).max(0.05);
+        // the members by cell, a cell `reach` wide: a step reaches only the cells round
+        let cell_of = |p: (f64, f64)| ((p.0 / reach).floor() as i64, (p.1 / reach).floor() as i64);
+        let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        for &m in members {
+            grid.entry(cell_of(at(m))).or_default().push(m);
+        }
+        let around = |p: (f64, f64)| {
+            let (cx, cy) = cell_of(p);
+            (cx - 1..=cx + 1).flat_map(move |x| (cy - 1..=cy + 1).map(move |y| (x, y))).filter_map(|c| grid.get(&c)).flatten().copied()
+        };
+        let find = |p: (f64, f64)| around(p).find(|&c| (at(c).0 - p.0).abs() <= tol && (at(c).1 - p.1).abs() <= tol);
+        for &a in members {
+            let pa = at(a);
+            let near: Vec<usize> = around(pa).filter(|&b| b != a).take(PATTERN_MAX_NEIGHBOURS).collect();
+            for b in near {
+                let pb = at(b);
+                let d = (pb.0 - pa.0, pb.1 - pa.1);
+                let len = d.0.hypot(d.1);
+                if !(d.0 > tol || (d.0.abs() <= tol && d.1 > tol)) || len > reach || len < PATTERN_APART * height {
+                    continue;
+                }
+                // from the run's first copy only
+                if find((pa.0 - d.0, pa.1 - d.1)).is_some() || find((pa.0 - 2.0 * d.0, pa.1 - 2.0 * d.1)).is_some() {
+                    continue;
+                }
+                let (mut run, mut k, mut missed) = (vec![a], 1.0, 0);
+                while missed <= 1 && run.len() <= members.len() {
+                    match find((pa.0 + d.0 * k, pa.1 + d.1 * k)) {
+                        Some(c) => {
+                            run.push(c);
+                            missed = 0;
+                        }
+                        None => missed += 1,
+                    }
+                    k += 1.0;
+                }
+                if run.len() >= OCR_PATTERN_READINGS {
+                    out.extend(run);
+                }
+            }
+        }
+    }
+    out
+}
 
 /// How many times the page's tallest real text an OCR reading may stand and still be lettering,
 /// on a page lettered in real text: past it, the strokes read are a plan's linework (a reading
@@ -7683,7 +7783,7 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
             stats.insert("pattern strokes (hatch, block courses) not read as lettering".into(), pattern.len());
         }
         let loose = candidates.len().saturating_sub(pattern.len());
-        excluded.extend(pattern);
+        excluded.extend(pattern.iter().copied());
         let lettering_is_strokes = texts.len() < OCR_REAL_TEXT_LIMIT || loose >= real_chars.saturating_mul(OCR_STROKES_PER_CHAR);
         if has_shx_evidence || lettering_is_strokes {
             // A page lettered in strokes: no real text on it beyond a few labels. Its tables are
@@ -7695,10 +7795,13 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
             // What the PDF's hidden text says is written where the OCR read takes that string;
             // a circle and a reading under the confidence floor aren't inserted (their strokes
             // stay linework).
-            let Settled { kept: mut ocr_texts, from_hidden, circles, weak, outsized, tiny, lone } =
-                settle_ocr(ocr_texts, &texts, &strokes, &mut recovered_texts);
+            let Settled { kept: mut ocr_texts, from_hidden, circles, weak, outsized, tiny, lone, patterned } =
+                settle_ocr(ocr_texts, &texts, &strokes, &pattern, &mut recovered_texts);
             if tiny > 0 {
                 stats.insert("SHX OCR readings far smaller than the page's text left as linework".into(), tiny);
+            }
+            if patterned > 0 {
+                stats.insert("SHX OCR readings repeated at an even step (a pattern) left as linework".into(), patterned);
             }
             if lone > 0 {
                 stats.insert("SHX OCR lone glyphs on a page lettered in text kept for review".into(), lone);
@@ -9424,13 +9527,13 @@ mod tests {
             in_cell: false,
         };
         let ocr = vec![read("U", (300.0, 300.0)), read("M L#.'", (320.0, 300.0)), read("151", (400.0, 300.0)), read("A-1", (420.0, 300.0))];
-        let kept = settle_ocr(ocr, &[hidden], &[], &mut []).kept;
+        let kept = settle_ocr(ocr, &[hidden], &[], &HashSet::new(), &mut []).kept;
         let review: Vec<(&str, bool)> = kept.iter().map(|r| (r.value.as_str(), r.review)).collect();
         assert_eq!(review, [("U", true), ("M L#.'", true), ("151", false), ("A-1", false)]);
         // At the page's lettering height these are lettering: their strokes leave the plan.
         assert!(kept.iter().all(|r| !r.strokes_stay));
         // A page with no hidden text keeps its readings as lettering (its sheets register by them).
-        let kept = settle_ocr(vec![read("U", (300.0, 300.0))], &[], &[], &mut []).kept;
+        let kept = settle_ocr(vec![read("U", (300.0, 300.0))], &[], &[], &HashSet::new(), &mut []).kept;
         assert!(kept.iter().all(|r| !r.review));
         // A reading of a hidden string's own words is lettering: its strokes are the text's.
         let on_it = read("Hello", (102.0, 100.5));
@@ -9464,7 +9567,7 @@ mod tests {
         };
         let mut lettered: Vec<TextOut> = (0..OCR_REAL_TEXT_LIMIT).map(|i| note((1000.0 + i as f64 * 50.0, 900.0), None, "NOTE")).collect();
         lettered.push(hidden2);
-        let kept = settle_ocr(readings, &lettered, &[], &mut []).kept;
+        let kept = settle_ocr(readings, &lettered, &[], &HashSet::new(), &mut []).kept;
         let stay: Vec<(&str, bool)> = kept.iter().map(|r| (r.value.as_str(), r.strokes_stay)).collect();
         assert_eq!(stay, [("Hello", false), ("T1", false), ("T1", true), ("--O'", true), ("--O'", false)]);
     }
@@ -9524,7 +9627,7 @@ mod tests {
             in_cell: false,
         };
         let readings = vec![read("268", 5.0), read("--.'", 5.0), read("Q7K", 30.0), read("--.'", 30.0), read("905Z", 49.0), read("-L-", 60.0)];
-        let s = settle_ocr(readings, &texts, &[], &mut []);
+        let s = settle_ocr(readings, &texts, &[], &HashSet::new(), &mut []);
         let kept: Vec<(&str, bool)> = s.kept.iter().map(|r| (r.value.as_str(), r.review)).collect();
         // At the page's lettering height every reading stays lettering (its sheets register by
         // them); far taller, one that reads like no word is flagged for review; more than four
@@ -9533,7 +9636,7 @@ mod tests {
         assert_eq!(s.outsized, 2);
         // A page with little real text has no lettering to measure by: it keeps them all.
         let few: Vec<TextOut> = (0..3).map(|i| note(i, 5.0)).collect();
-        let s = settle_ocr(vec![read("--.'", 30.0), read("-L-", 60.0)], &few, &[], &mut []);
+        let s = settle_ocr(vec![read("--.'", 30.0), read("-L-", 60.0)], &few, &[], &HashSet::new(), &mut []);
         assert_eq!(s.kept.len(), 2);
         assert_eq!(s.outsized, 0);
     }

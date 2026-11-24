@@ -2636,7 +2636,8 @@ fn specks_and_lone_glyphs_on_a_page_lettered_in_text_are_no_tags() {
     // - a stipple: letter-shaped specks a twentieth of the lettering's height, 16 pt apart;
     // - lone strokes the size of a letter: a leader's corner, a free-standing F;
     // - a J inside a tag circle sized like the page's text;
-    // - a CMU wall's cores, letter-shaped loops 16 pt apart.
+    // - CMU cores: letter-shaped loops 16 pt apart, a J at one end of each block of a course,
+    //   and two-letter cores drawn a little differently each time.
     // The words are read; the cores are a pattern; the specks are no lettering; the corners and the F are kept for
     // review only (never a tag); the J in its circle stays a mark.
     let mut c = b"q 0 0 0 RG 0.5 w ".to_vec();
@@ -2657,6 +2658,18 @@ fn specks_and_lone_glyphs_on_a_page_lettered_in_text_are_no_tags() {
         let x = 1000.0 + f64::from(i) * 120.0;
         shx_text("J", x - 2.0, 997.0, 6.75, 1.0, 0.0, &mut c);
         ring(x + 0.5, 1000.4, 8.0, &mut c);
+    }
+    // a CMU course whose blocks (cut a little differently, so no pattern of copies) hold a
+    // letter-shaped core at one end: a block round a mark at its end is no tag shape
+    for i in 0..20 {
+        let x = 100.0 + f64::from(i) * 16.0;
+        rect(x, 1300.0, 15.5 - 0.1 * f64::from(i % 3), 7.5, &mut c);
+        shx_text("J", x + 2.0, 1301.0, 5.0, 1.0, f64::from(i % 3), &mut c);
+    }
+    // cores read as a two-letter word, each drawn a little differently (no two the same strokes),
+    // 16 pt apart: the same reading again and again at an even step is a pattern too
+    for i in 0..8 {
+        shx_text("F1", 600.0 + f64::from(i) * 16.0, 1300.0, 5.0, 1.0, f64::from(i % 3), &mut c);
     }
     // a CMU wall drawn as its two faces with only the blocks' cores between them, each core a
     // pair of letter-shaped loops 16 pt from the next: well apart, unlike packed blocks, and still a pattern
