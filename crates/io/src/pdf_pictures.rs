@@ -28,6 +28,26 @@ const MIN_SIDE_PT: f64 = 36.0;
 const MIN_PIXELS: u64 = 40_000;
 /// Most pictures put together and read on one page.
 const MAX_PICTURES: usize = 400;
+/// A picture this share of whose pixels are mid-greys or colours is a photograph or a rendering,
+/// not a printed table (whose pixels are paper and ink, and a few edge pixels between).
+const MAX_MID_TONES: f64 = 0.25;
+
+/// The share of a picture's (sampled) shown pixels that are neither paper nor ink.
+fn mid_tones(r: &Raster) -> f64 {
+    let (mut mid, mut all) = (0usize, 0usize);
+    for p in r.rgba.chunks_exact(4).step_by(7) {
+        if p[3] < 128 {
+            continue;
+        }
+        let g = (u32::from(p[0]) * 3 + u32::from(p[1]) * 6 + u32::from(p[2])) / 10;
+        all += 1;
+        if (70..=185).contains(&g) {
+            mid += 1;
+        }
+    }
+    if all == 0 { 0.0 } else { mid as f64 / all as f64 }
+}
+
 /// Readings kept for pictures read before (a job reads a page many times).
 const CACHE: usize = 24;
 
@@ -177,7 +197,7 @@ pub(crate) fn read(placed: &[Placed]) -> (Vec<PictureText>, PictureReport) {
         .iter()
         .enumerate()
         .take(MAX_PICTURES)
-        .filter(|(_, p)| worth_reading(&p.m))
+        .filter(|(_, p)| worth_reading(&p.m) && mid_tones(p.raster) <= MAX_MID_TONES)
         .filter_map(|(i, p)| frame(p).map(|f| (i, f)))
         .filter(|(_, f)| (f.w as u64) * (f.h as u64) >= MIN_PIXELS / 8)
         .collect();
@@ -411,6 +431,25 @@ mod tests {
         // asked not to read pictures: nothing read
         let (d, _) = crate::pdf_read::read_json(&pdf, &serde_json::json!({"page": 1, "images": false, "pictureText": false})).expect("read");
         assert!(!d.model.iter().any(|e| matches!(&e.kind, cadaddy_doc::EntityKind::Text(t) if is_picture_style(&t.style))));
+    }
+
+    /// A photograph (mid-tones all over) with ruled edges in it is no table: not read.
+    #[test]
+    fn photographs_are_not_read() {
+        let ink = table(&rows(), &[90, 200, 520], 22.0);
+        let rgba: Vec<u8> = ink
+            .on
+            .iter()
+            .enumerate()
+            .flat_map(|(i, on)| {
+                let g = if *on { 0 } else { 90 + ((i * 2_654_435_761) >> 9) as u8 % 80 };
+                [g, g, g, 255]
+            })
+            .collect();
+        let r = Raster::new(ink.w as u32, ink.h as u32, rgba).expect("raster");
+        let placed = [Placed { m: [ink.w as f64 * 0.24, 0.0, 0.0, ink.h as f64 * 0.24, 10.0, 10.0], raster: &r }];
+        let (texts, report) = read(&placed);
+        assert!(texts.is_empty() && report.pictures == 0, "{report:?}");
     }
 
     #[test]

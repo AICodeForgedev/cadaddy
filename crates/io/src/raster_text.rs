@@ -282,9 +282,12 @@ fn remove_rules(ink: &mut Ink, mask: &mut Ink, rules: &[Rule], down: bool) {
     }
 }
 
+/// A table's row is at most this many letters tall (a cell's lines wrapped, its padding).
+const ROW_LETTERS: usize = 8;
+
 /// Table regions: boxes `[x0, y0, x1, y1)` where three or more parallel rules of one extent are
 /// crossed by two or more rules the other way.
-fn tables(across: &[Rule], down: &[Rule], w: usize, h: usize) -> Vec<[usize; 4]> {
+fn tables(across: &[Rule], down: &[Rule], w: usize, h: usize, letter: usize) -> Vec<[usize; 4]> {
     let mut out: Vec<[usize; 4]> = Vec::new();
     for (rows, cols, rows_down) in [(across, down, false), (down, across, true)] {
         let tol = |len: usize| (len / 50).max(4);
@@ -300,6 +303,15 @@ fn tables(across: &[Rule], down: &[Rule], w: usize, h: usize) -> Vec<[usize; 4]>
             let same: Vec<usize> =
                 order.iter().copied().filter(|&j| rows.get(j).is_some_and(|b| a.lo.abs_diff(b.lo) <= t && a.hi.abs_diff(b.hi) <= t)).collect();
             if same.len() < 3 {
+                continue;
+            }
+            // a table's rows are a few letters tall: two or more of the gaps between these rules
+            // are (a sheet's frame and its title block's long lines are far apart, a picture's
+            // repeated edges, a building's rows of windows, are no lettered rows)
+            let mut ats: Vec<usize> = same.iter().filter_map(|&j| rows.get(j)).map(|r| r.at[0]).collect();
+            ats.sort_unstable();
+            let rowlike = ats.windows(2).filter(|g| matches!(g, [a, b] if b - a >= letter && b - a <= ROW_LETTERS * letter)).count();
+            if rowlike < 2 {
                 continue;
             }
             let first = same.iter().filter_map(|&j| rows.get(j)).map(|r| r.at[0]).min().unwrap_or(0);
@@ -1166,7 +1178,7 @@ pub fn read_tables(ink: &Ink) -> PictureRead {
     let across = rules(ink, min_len, false);
     let down = rules(ink, min_len, true);
     out.rules = [across.len(), down.len()];
-    let regions = tables(&across, &down, ink.w, ink.h);
+    let regions = tables(&across, &down, ink.w, ink.h, letter);
     if regions.is_empty() {
         return out;
     }
@@ -1683,6 +1695,24 @@ pub(crate) mod tests {
         let r = read_tables(&ink);
         let texts: Vec<&str> = r.lines.iter().map(|l| l.text.as_str()).collect();
         assert!(texts.contains(&long), "{texts:?}");
+    }
+
+    /// A drawing's frame (its border, a title block's long lines far apart) is no table, though
+    /// three long rules of one extent are crossed by others.
+    #[test]
+    fn a_sheet_frame_is_no_table() {
+        let (w, h) = (1200, 800);
+        let mut ink = Ink { w, h, on: vec![false; w * h] };
+        for y in [10, 400, 789] {
+            rule(&mut ink, 10, y, 1189, y + 1);
+        }
+        for x in [10, 600, 1188] {
+            rule(&mut ink, x, 10, x + 1, 790);
+        }
+        letter(&mut ink, "GENERAL NOTES", 40.0, 200.0, 20.0, 2.5);
+        letter(&mut ink, "SHEET A-101", 640.0, 600.0, 20.0, 2.5);
+        let r = read_tables(&ink);
+        assert!(r.tables.is_empty() && r.lines.is_empty(), "{r:?}");
     }
 
     #[test]

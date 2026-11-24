@@ -1531,6 +1531,9 @@ fn designation_titles(words: &[TextItem]) -> Vec<TextItem> {
     out
 }
 
+/// A circuit heading this many heights from a number column heads it (a heading cut short to
+/// fit its narrow column stands well left of the numbers under it).
+const HEADED_REACH: f64 = 5.0;
 /// Fewest numbers that make a column of circuit numbers.
 const MIN_NUMBER_COLUMN: usize = 3;
 /// Most rows under a header looked at for an unheaded number column, in the header's heights.
@@ -1581,12 +1584,13 @@ fn unheaded_circuit_columns(words: &[TextItem]) -> Vec<TextItem> {
                 continue;
             }
             let x = col.iter().map(|(t, _)| t.at.x).fold(f64::INFINITY, f64::min);
-            // nothing heads it already
-            let headed = flat.iter().any(|t| {
-                (t.at.y - y).abs() <= 0.6 * h.max(t.height)
-                    && (t.at.x - x).abs() <= 2.0 * h
-                    && headings.contains(&t.value.trim().to_ascii_uppercase().as_str())
-            });
+            // nothing heads it already: a circuit heading near it, whole or cut short (`C...`)
+            let heading = |v: &str| {
+                let u = v.trim().to_ascii_uppercase();
+                headings.contains(&u.as_str()) || cut_short(&u).is_some_and(|stem| headings.iter().any(|w| w.starts_with(stem)))
+            };
+            let headed =
+                flat.iter().any(|t| (t.at.y - y).abs() <= 0.6 * h.max(t.height) && (t.at.x - x).abs() <= HEADED_REACH * h && heading(&t.value));
             if !headed && out.len() < MAX_SCHEDULES * 2 {
                 out.push(TextItem { value: "CKT".into(), at: cadaddy_geom::Vec2::new(x, y), height: h, rotation: 0.0 });
             }
@@ -4046,6 +4050,45 @@ pub(crate) mod tests {
         assert_eq!(c("6").description, "EXTERIOR LIGHTS");
         // its caption's own words are no panel's name
         assert!(s.iter().all(|p| p.panel != "DESIGNATION"));
+    }
+
+    /// Q6895: circuit-number columns whose headings are cut short to fit (`NO...` `C...`, standing
+    /// left of the numbers) are headed: no heading is made up for them.
+    #[test]
+    fn number_columns_under_headings_cut_short_are_headed() {
+        let mut v = vec![t(2.31, 9.67, "Panel: C", 0.19)];
+        for (x, w) in [
+            (2.16, "NO..."),
+            (2.4, "C..."),
+            (2.75, "CIRCUIT DESCRIPTION"),
+            (4.1, "WIRE"),
+            (4.4, "BRKR"),
+            (4.82, "#"),
+            (7.17, "#"),
+            (7.3, "BRKR"),
+            (7.6, "WIRE"),
+            (8.19, "CIRCUIT DESCRIPTION"),
+            (9.64, "C..."),
+            (9.9, "NO..."),
+        ] {
+            v.push(t(x, 8.98, w, 0.08));
+        }
+        let rows = [
+            ("1", "FIRE BELL", "2", "COOLER LIGHT"),
+            ("3", "POS RECEPTACLE", "4", "INTERIOR LIGHTING"),
+            ("5", "EVAP COIL", "6", "POS"),
+            ("7", "SPARE", "8", "VCR"),
+        ];
+        for (i, (ln, ld, rn, rd)) in rows.iter().enumerate() {
+            let y = 8.81 - 0.17 * i as f64;
+            v.extend([t(2.52, y, ln, 0.08), t(2.69, y, ld, 0.06), t(4.18, y, "12", 0.08), t(4.53, y, "20", 0.08), t(4.82, y, "1", 0.08)]);
+            v.extend([t(7.17, y, "1", 0.08), t(7.4, y, "20", 0.08), t(7.75, y, "12", 0.08), t(8.01, y, rd, 0.06), t(9.7, y, rn, 0.08)]);
+        }
+        let words = header_words(&v);
+        assert!(unheaded_circuit_columns(&words).is_empty(), "{:?}", unheaded_circuit_columns(&words));
+        // with no headings at all, both number columns are given one
+        let bare: Vec<TextItem> = v.iter().filter(|x| !x.value.ends_with("...")).cloned().collect();
+        assert_eq!(unheaded_circuit_columns(&header_words(&bare)).len(), 2);
     }
 
     #[test]
