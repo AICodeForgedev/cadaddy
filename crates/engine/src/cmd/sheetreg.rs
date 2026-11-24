@@ -250,6 +250,11 @@ impl SheetLines {
         self.stripped.get(i).copied().unwrap_or(false)
     }
 
+    /// Drawing units per inch the linework was sampled at.
+    pub(crate) fn k_in(&self) -> f64 {
+        self.k_in
+    }
+
     /// The sheet holding `p`.
     pub(crate) fn sheet_at(&self, p: [f64; 2]) -> Option<usize> {
         let c = Vec2::new(p[0], p[1]);
