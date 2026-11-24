@@ -3211,6 +3211,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // every run, before the build lays the trades' pieces out. The window details and approved
     // window submittals too: each window's frame depth and plane (Q6828).
     layer_documents_step(s, job)?;
+    // What a general note calls for at every exposed corner (Q6869: corner guards), before the
+    // build lays the specialties out.
+    corner_documents_step(s, job)?;
     // Whose work each element is (Q6167): the notes, specifications and submittals read for who
     // furnishes and installs what another trade may own, the fire alarm devices given their kinds
     // by the legends. Before the build: its pieces leave out a box that isn't ours.

@@ -23,17 +23,17 @@ const MAX_PER_WALL: usize = 5_000;
 
 /// One box of a wall's mesh: centreline ends, thickness, bottom, top (sheet units).
 #[derive(Clone, Copy, Debug)]
-struct WBox {
-    a: Vec2,
-    b: Vec2,
-    t: f64,
-    z0: f64,
-    z1: f64,
+pub(super) struct WBox {
+    pub a: Vec2,
+    pub b: Vec2,
+    pub t: f64,
+    pub z0: f64,
+    pub z1: f64,
 }
 
 /// The boxes `wallgen::add_box` made a mesh of (8 corners each); `None` when the mesh is not
 /// made of such boxes (then its extents stand for one box along its longer side).
-fn boxes(m: &Mesh) -> Option<Vec<WBox>> {
+pub(super) fn boxes(m: &Mesh) -> Option<Vec<WBox>> {
     let v = &m.vertices;
     if v.is_empty() || !v.len().is_multiple_of(8) || m.faces.len() != v.len() / 8 * 6 {
         return None;
@@ -62,7 +62,7 @@ fn boxes(m: &Mesh) -> Option<Vec<WBox>> {
 }
 
 /// One box standing for a mesh that is not made of boxes: its extents along the longer side.
-fn extents_box(m: &Mesh) -> Option<WBox> {
+pub(super) fn extents_box(m: &Mesh) -> Option<WBox> {
     let pts: Vec<Vec3> = m.vertices.iter().copied().filter(|p| p.is_finite()).take(100_000).collect();
     let (mut lo, mut hi) =
         (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));

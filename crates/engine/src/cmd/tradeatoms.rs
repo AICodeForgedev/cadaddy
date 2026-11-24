@@ -58,6 +58,7 @@ use crate::{Result, Session};
 mod assemblies;
 mod bearings;
 mod ceilboard;
+pub(crate) mod corners;
 pub(crate) mod details;
 mod docs;
 mod finishfollow;

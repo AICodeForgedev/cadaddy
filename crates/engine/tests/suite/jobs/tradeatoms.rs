@@ -68,9 +68,15 @@ fn building() -> Session {
 
 /// [`building`] with its spec changed by `edit` before the build.
 fn building_with(edit: impl Fn(&mut Value)) -> Session {
+    building_drawn(|_| {}, edit)
+}
+
+/// [`building_with`], `draw` adding to its plans before the build.
+fn building_drawn(draw: impl Fn(&mut Session), edit: impl Fn(&mut Value)) -> Session {
     let mut s = Session::new();
     storey(&mut s, 0.0, true, 1);
     storey(&mut s, 2000.0, false, 2);
+    draw(&mut s);
     let exterior = json!({
         "tag": "X1", "description": "EXTERIOR WALL", "external": true, "source": "sample legend, mark X1",
         "layers": layers(
@@ -1819,4 +1825,85 @@ fn base_is_runs_on_the_wall_faces_broken_at_casework_and_tubs() {
         r201.iter().map(|r| text_of(&r.0, "ends")).collect::<Vec<_>>()
     );
     assert!(r201.iter().all(|r| text_of(&r.0, "behind").contains("tub shower")));
+}
+
+/// The corner guards of the model: each one's properties, tags and box.
+fn guards(s: &Session) -> Vec<(cadaddy_engine::doc::props::Props, Vec<String>, [f64; 3], [f64; 3])> {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .filter(|e| e.common.xdata.iter().any(|t| t.value == "part:atom:corner_guard"))
+        .filter_map(|e| {
+            let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { return None };
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for v in &m.vertices {
+                for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+                    lo[i] = lo[i].min(c);
+                    hi[i] = hi[i].max(c);
+                }
+            }
+            let tags = e.common.xdata.iter().map(|t| t.value.to_string()).collect();
+            Some((cadaddy_engine::doc::props::read(&e.common.xdata), tags, lo, hi))
+        })
+        .collect()
+}
+
+/// Q6869: a plan's general note `PROVIDE … CORNER GUARDS AT ALL EXPOSED CORNERS` builds one
+/// guard at each exposed outside corner of the rooms it covers: the free end of a full-height
+/// partition in an office gets one at each of its two corners, on the base and up to the
+/// ceiling, its wings the note's size, derived from the note; the jambs of a door's opening, the
+/// building's outside corners (in no room) and the corners where walls meet get none; and a
+/// typical unit's room follows its own sheets, which don't repeat the note: its partition end
+/// gets none, and the alternative is said.
+#[test]
+fn a_general_notes_corner_guards_are_built_at_the_exposed_corners_it_covers() {
+    let note = "9. PROVIDE 1 1/2\" X 1 1/2\" FULL HEIGHT MECHANICALLY FASTENED PLASTIC CORNER GUARDS AT ALL EXPOSED CORNERS.";
+    // A partition from each storey's north wall stopping 7' 4" short of the south wall, in its
+    // west room (on level 2 a typical unit's).
+    let mut s = building_drawn(
+        |s| {
+            layer(s, "A-WALL");
+            for ox in [0.0, 2000.0] {
+                for dx in [-HALF, HALF] {
+                    line(s, [ox + 120.0 + dx, 200.0], [ox + 120.0 + dx, 288.0 - T]);
+                }
+            }
+        },
+        |sp| {
+            sp["walls"].as_array_mut().unwrap().extend([
+                json!({"level": "1", "a": [120.0, 200.0], "b": [120.0, 288.0 - T], "wall_type": "P1"}),
+                json!({"level": "2", "a": [2120.0, 200.0], "b": [2120.0, 288.0 - T], "wall_type": "P1"}),
+            ]);
+            sp["unit_types"] = json!([{"id": "KING-A", "name": "KING", "views": [{"sheet": "A701", "title": "ENLARGED UNIT PLAN"}]}]);
+            sp["trades"] = json!({"corner_notes": {"notes": [{
+                "sheet": "A101, A102", "levels": ["1", "2"], "note": note,
+                "item": "1 1/2\" X 1 1/2\" FULL HEIGHT MECHANICALLY FASTENED PLASTIC CORNER GUARDS", "wing_in": 1.5
+            }]}});
+        },
+    );
+    let r = s.execute("bim.atoms.build", &json!({"trades": ["specialties"]})).unwrap();
+    let g = guards(&s);
+    let at: Vec<(f64, f64)> = g.iter().map(|(_, _, lo, hi)| ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0)).collect();
+    assert_eq!(g.len(), 2, "two guards, at the office partition's free end: {at:?}; {}", r["checks"]["corner_guards"]);
+    for (ps, tags, lo, hi) in &g {
+        let p = |k: &str| ps.get(k).map(|v| v.text()).unwrap_or_default();
+        // At the partition's end on level 1, one each side of it.
+        assert!((lo[1] - 200.0).abs() < 0.2, "at the end (y 200): {lo:?} {hi:?}");
+        assert!((lo[0] - (120.0 - HALF)).abs() < 0.2 || (hi[0] - (120.0 + HALF)).abs() < 0.2, "at a corner: {lo:?} {hi:?}");
+        // Its wings 1 1/2" along both faces, 1/8" thick round the corner.
+        assert!((hi[0] - lo[0] - 1.625).abs() < 0.01 && (hi[1] - lo[1] - 1.625).abs() < 0.01, "{lo:?} {hi:?}");
+        // On the 4" base, up to the ceiling (or the wall's top).
+        assert!((lo[2] - 4.0).abs() < 1e-6, "on the base: {lo:?}");
+        assert!(hi[2] > 96.0 && hi[2] <= 120.0 + 1e-6, "full height: {hi:?}");
+        assert!(p("room").contains("101"), "the office: {}", p("room"));
+        assert_eq!(p("at"), "exposed outside corner");
+        assert!(tags.iter().any(|t| t.contains("CORNER GUARDS")), "{tags:?}");
+        // Derived from the note, its basis on it.
+        assert!(tags.iter().any(|t| t == "status:derived"), "{tags:?}");
+        assert!(tags.iter().any(|t| t.starts_with("basis:") && t.contains("A101") && t.contains("AT ALL EXPOSED CORNERS")), "{tags:?}");
+    }
+    // The unit's partition end left to its own sheets, and said so.
+    let notes = r["notes"].to_string();
+    assert!(notes.contains("typical units") && notes.contains("KING-A"), "{notes}");
+    assert_eq!(r["checks"]["corner_guards"]["corners"]["in typical units their sheets leave out"], json!(2), "{}", r["checks"]["corner_guards"]);
 }
