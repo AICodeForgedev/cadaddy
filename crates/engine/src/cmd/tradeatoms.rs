@@ -75,6 +75,7 @@ pub(crate) mod sections;
 pub(crate) mod shear;
 mod standin;
 mod wallfollow;
+pub(crate) mod wallnotes;
 mod wallpacks;
 mod walls;
 
@@ -879,6 +880,9 @@ fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&
     }
     if want("openings") || want("firestopping") {
         openings::lay_out(d, sp, rules, &ctx, &mut batch, &want);
+    }
+    if want("openings") && want("specialties") {
+        rooms::one_threshold_a_door(&mut batch);
     }
     // What the legends and typical details say of the layers, over the type's defaults (Q6780).
     details::apply(d, sp, rules, &ctx, &mut batch, &want);
