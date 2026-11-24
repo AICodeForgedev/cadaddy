@@ -638,6 +638,78 @@ ___________________________\n";
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Q6913: the mounting heights the set's notes list for door hardware (a door hardware list's
+/// items: levers, the panic bar's centreline, pulls) are the items' heights, each saying the note;
+/// with no note, the kind's default, said to be one. The strike meets the lever. Another list's
+/// pull station is no door pull.
+#[test]
+fn door_hardware_takes_the_heights_the_notes_list() {
+    let set = |with_notes: bool| -> Session {
+        let mut s = building_with(|spec| {
+            if with_notes {
+                let note = |subject: &str, inches: f64, text: &str| json!({"sheet": "G-9", "subject": subject, "inches": inches, "datum": "centre", "text": text});
+                spec["mount_notes"] = json!([
+                    note("FIRE ALARM DEVICES: PULL STATIONS", 48.0, "FIRE ALARM DEVICES: PULL STATIONS = 48\""),
+                    note("DOOR HARDWARE: PUSH PLATES", 44.0, "DOOR HARDWARE (TO C.L.): PUSH PLATES = 44\""),
+                    note("DOOR HARDWARE: PULL HANDLES", 43.0, "DOOR HARDWARE (TO C.L.): PULL HANDLES = 43\""),
+                    note("DOOR HARDWARE: KNOBS/ LEVERS", 41.0, "DOOR HARDWARE (TO C.L.): KNOBS/ LEVERS = 41\""),
+                    note("DOOR HARDWARE: PANIC EXIT", 39.5, "DOOR HARDWARE (TO C.L.): PANIC EXIT = 39.5\", CENTERLINE OF BAR"),
+                ]);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("cadaddy-hwnotes-{with_notes}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let schedule = "--- page 1 of 1 ---\nFinish Hardware Schedule\nHardware Set#: 7\nQty Units   Door#   Door Location   Hand   Label\n\
+1 Single   D1   Office To Unit   RH\n--------------------------\n1 Single   Size: 3-0 X 7-0 X 1 3/4   Wood Door X HM Frame\n\
+Tot Qty Qty   UOM   Manf   Item Type   Item Series/Description   Finish\n\
+3   3   EA   MK1   Hinge - 4-1/2 x 4-1/2   H-100 4.5x4.5   F1\n\
+1   1   EA   MK2   Lever Lockset (office)   L-20   F1\n\
+1   1   EA   MK5   Exit Device   X-90   F1\n\
+1   1   EA   MK6   Door Pull   P-12   F1\n\
+1   1   EA   MK6   Strike   ST-4   F1\n\
+___________________________\n";
+        std::fs::write(dir.join("Sample Doors Frames and Hardware.txt"), schedule).unwrap();
+        s.execute("bim.atoms.docs", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+        let r = s.execute("bim.atoms.build", &json!({"trades": ["openings"]})).unwrap();
+        eprintln!("door hardware (notes {with_notes}): {}", r["checks"]["doorHardware"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        s
+    };
+    let centre = |s: &Session, kind: &str| -> f64 {
+        let b = piece_boxes(s, kind);
+        assert_eq!(b.len(), 1, "{kind}: {b:?}");
+        (b[0].0[2] + b[0].1[2]) / 2.0
+    };
+    let said = |s: &Session, kind: &str| -> String {
+        let doc = s.doc().unwrap();
+        let e = doc.model.iter().find(|e| e.common.xdata.iter().any(|t| t.value == format!("part:atom:{kind}"))).unwrap();
+        cadaddy_doc::props::read(&e.common.xdata).get("mount_height").map(|p| p.text()).unwrap_or_default()
+    };
+
+    let s = set(true);
+    for (kind, want, note) in [
+        ("lockset", 41.0, "KNOBS/ LEVERS = 41"),
+        ("exit_device", 39.5, "PANIC EXIT = 39.5"),
+        ("push_pull", 43.0, "PULL HANDLES = 43"),
+        ("strike", 41.0, "KNOBS/ LEVERS = 41"),
+    ] {
+        let z = centre(&s, kind);
+        eprintln!("{kind}: centre {z:.2}\" ({})", said(&s, kind));
+        assert!((z - want).abs() < 0.01, "{kind} centre {want}\" by the note: {z}");
+        let m = said(&s, kind);
+        assert!(m.contains("sheet G-9") && m.contains(note) && m.contains("to its centre"), "{kind}: {m}");
+    }
+
+    // No notes: the kinds' defaults, said to be.
+    let s = set(false);
+    assert!((centre(&s, "lockset") - 38.0).abs() < 0.01);
+    assert!((centre(&s, "push_pull") - 42.0).abs() < 0.01);
+    assert!((centre(&s, "strike") - 38.0).abs() < 0.01, "the strike meets the lever");
+    let m = said(&s, "lockset");
+    assert!(m.contains("default") && m.contains("no note"), "{m}");
+}
+
 /// Q6626: reading more documents adds to what the spec keeps. A joist layout read after the
 /// toilet accessories leaves the accessories (and the build keeps their pieces); a fact gives way
 /// only to one of the same key and scope, a document read again replaces its own facts, and

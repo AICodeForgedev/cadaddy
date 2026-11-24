@@ -1219,6 +1219,13 @@
      ]
     },
     {
+     "value": "door_hardware",
+     "words": [
+      "DOOR HARDWARE",
+      "FINISH HARDWARE"
+     ]
+    },
+    {
      "value": "pull_station",
      "words": [
       "PULL STATION",
@@ -4672,6 +4679,13 @@
    "source": "The disciplines whose sheets that aren't plans print the wood header schedule and the typical opening details (drafting convention: the structural typical details and schedules).",
    "words": [
     "S"
+   ]
+  },
+  "devices.mount_item_lists": {
+   "source": "The headings of a note that lists several items' heights by name, each written NAME = height (DOOR HARDWARE (TO CENTER OF HARDWARE): PUSH PLATES = 42\", KNOBS/LEVERS = 40\", PANIC EXIT = 42\" ...): each item is read as its own entry, under the heading (drafting convention: an accessibility or general-notes sheet's door hardware heights)",
+   "words": [
+    "DOOR HARDWARE",
+    "FINISH HARDWARE"
    ]
   },
   "sheets.mount_note_disciplines": {
