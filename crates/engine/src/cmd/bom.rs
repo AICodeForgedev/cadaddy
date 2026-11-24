@@ -1479,6 +1479,28 @@ fn window_lines(d: &cadaddy_doc::Drawing, upf: f64, lines: &mut Vec<Line>) {
             made,
             ..Line::default()
         };
+        // A storefront assembly (Q6904): its own category, its glazing area and its frame's
+        // length (perimeter and the mullions the plan draws).
+        let storefront = super::bimlook::made_tag(e, "assembly").is_some_and(|a| a.trim() == "storefront") || text("assembly") == "storefront";
+        if storefront {
+            let item = if bought_as.is_empty() || bought_as.eq_ignore_ascii_case("window") { "Storefront".to_string() } else { item };
+            let mut l = line(item.clone(), "each", 1.0);
+            l.category = "storefront".into();
+            add(lines, l);
+            let mut l = line(format!("{item} glazing"), "sq ft", window_area_sf(e, upf));
+            l.category = "storefront".into();
+            add(lines, l);
+            let (w, h) = super::fieldview::mesh_box(e)
+                .map_or((0.0, 0.0), |(lo, hi)| ((hi[0] - lo[0]).abs().max((hi[1] - lo[1]).abs()) / upf, (hi[2] - lo[2]).abs() / upf));
+            let mullions = super::bimlook::made_tag(e, "mullions").and_then(|m| m.trim().parse::<usize>().ok()).unwrap_or(0);
+            let (lf, why) = super::wallgen::storefront_frame_lf(w, h, mullions);
+            let mut l = line(format!("{item} frame"), "lf", lf);
+            l.category = "storefront".into();
+            l.status = "rule";
+            l.rule = Some(why.to_string());
+            add(lines, l);
+            continue;
+        }
         add(lines, line(item.clone(), "each", 1.0));
         add(lines, line(format!("{item} area"), "sq ft", window_area_sf(e, upf)));
     }

@@ -397,6 +397,7 @@ pub(crate) fn build(
             basis: None,
             at_tag: Some(AtTag { placed, operation: make.operation, counter: make.counter, basis }),
             lift: 0.0,
+            storefront: None,
         });
         report.built.push((t.mark.clone(), t.at, placed));
     }
