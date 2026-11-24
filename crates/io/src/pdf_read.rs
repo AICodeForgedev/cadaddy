@@ -7867,7 +7867,8 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
                     .filter(|(i, rt)| {
                         let v = unquoted(&rt.value);
                         // on a page lettered in real text, a reading kept for review is no tag
-                        !(rt.review && text_page)
+                        let for_review = rt.review && text_page;
+                        !for_review
                             && !is_annotation_word(v)
                             && ((is_ocr_device_tag(v) && stands_alone(first_ocr + i, rt.height, &boxes))
                                 || (stroke_page && !rt.in_cell && rt.confidence.unwrap_or(0.0) >= OCR_TAG_CONFIDENCE && is_device_tag(v)))
