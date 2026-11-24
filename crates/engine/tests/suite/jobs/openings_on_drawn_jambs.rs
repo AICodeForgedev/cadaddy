@@ -24,8 +24,9 @@ fn line(s: &mut Session, a: [f64; 2], b: [f64; 2]) {
 /// A 40' x 20' box of 6" walls (inches), each side broken for one opening with its jambs closed:
 /// a 36" door in the south wall (x 60-96) and in the west wall (y 100-136), each hung at its
 /// lower jamb on the inside face with its swing and leaf; a 48" window in the north wall
-/// (x 300-348) and in the east wall (y 80-128), each with a glazing line. A title and scale note.
-fn plan() -> Session {
+/// (x 300-348) and in the east wall (y 80-128), each with a glazing line. A title and the scale
+/// note `note` (the scale it is plotted at, as a printed sheet says).
+fn plan(note: &str) -> Session {
     let mut s = Session::new();
     layer(&mut s, "WALLS", 70);
     for (a, b) in [
@@ -67,12 +68,12 @@ fn plan() -> Session {
     for (at, t, h) in [([100.0, 120.0], "OFFICE", 9.0), ([380.0, -70.0], "A101", 12.0), ([380.0, -90.0], "FLOOR PLAN", 6.0)] {
         s.execute("text", &json!({"at": at, "text": t, "height": h})).unwrap();
     }
-    s.execute("text", &json!({"at": [0.0, -50.0], "text": "SCALE: 1/4\" = 1'-0\"", "height": 6.0})).unwrap();
+    s.execute("text", &json!({"at": [0.0, -50.0], "text": format!("SCALE: {note} = 1'-0\""), "height": 6.0})).unwrap();
     s
 }
 
-/// The plan plotted at `scale` without layers, read back, classified (its spec drafted) and
-/// built.
+/// The plan plotted at `scale` without layers, read back, classified (its spec drafted, its scale
+/// from the sheet's note) and built.
 fn built(src: &Session, scale: f64) -> Session {
     let opts = json!({"layers": false, "fit": false, "center": true, "scale": scale, "paper": "ANSI B", "landscape": true, "lineweights": true});
     let bytes = cadaddy_io::pdf::plot(src.doc().unwrap(), &Space::Model, &opts).unwrap();
@@ -113,9 +114,10 @@ fn tag_points(tags: &[String], tag: &str) -> Option<[Vec2; 2]> {
 
 #[test]
 fn doors_and_windows_stand_on_their_drawn_jambs_like_the_walls() {
-    let src = plan();
-    for scale in [0.25 / 12.0, 0.125 / 12.0] {
-        let s = built(&src, scale);
+    // Each plot's note gives the scale it is plotted at: a sheet noted 1/4" but printed at 1/8"
+    // reads half size (its 36" doors 18", narrower than any door, so built as none).
+    for (scale, note) in [(0.25 / 12.0, "1/4\""), (0.125 / 12.0, "1/8\"")] {
+        let s = built(&plan(note), scale);
         let d = s.doc().unwrap();
         // The sheet's frame from the drawing read back: the south door's swing (drawn about
         // (60, 6), 36" radius) gives the scale and the move from the plan as drawn.
