@@ -167,7 +167,12 @@ pub(crate) fn classify(e: &Entity) -> Option<(&'static str, String, String, Stri
                 let piece = p.strip_prefix("atom:").map(|k| match k {
                     "conduit" => "conduit",
                     "box" | "ring" | "access_panel" => "box",
-                    "strap" | "strut" | "strut_strap" | "rod" | "support_anchor" | "strut_nut" | "riser_clamp" | "roof_support" => "support",
+                    "strap" | "strut" | "strut_strap" | "rod" | "support_anchor" | "strut_nut" | "riser_clamp" | "roof_support" | "pipe_hanger" => {
+                        "support"
+                    }
+                    // A pipe's or duct's insulation (Q6868): part of the run's body.
+                    "pipe_insulation" => "pipe",
+                    "duct_insulation" => "duct",
                     "cable" => "cable",
                     "wire" => "wire",
                     "breaker" => "breaker",
@@ -192,7 +197,9 @@ pub(crate) fn classify(e: &Entity) -> Option<(&'static str, String, String, Stri
                 });
                 let t = match kind {
                     "tray" | "cable" | "grounding" => "electrical",
-                    _ if piece.is_some() => "electrical",
+                    // A raceway's pieces are the electrician's; a pipe's or duct's (its hangers,
+                    // clamps and insulation, Q6868) its run's trade.
+                    _ if piece.is_some() && !matches!(kind, "pipe" | "duct") => "electrical",
                     "equipment" if gear => "electrical",
                     // A pipe by what its build said it carries (Q6492: its system's name and layer).
                     "pipe" if super::fieldview::tag_value(&tags, "carries").is_some_and(|v| !v.is_empty()) => {

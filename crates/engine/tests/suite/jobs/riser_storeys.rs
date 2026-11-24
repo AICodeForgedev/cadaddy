@@ -129,7 +129,8 @@ fn a_stack_on_plans_drawn_apart_is_on_each_levels_plan() {
     let mut at: Vec<(String, f64)> = d
         .model
         .iter()
-        .filter(|e| made_as(e).as_deref() == Some("mep") && made_tag(e, "system") == Some("SAN"))
+        // The stack's own pieces (not the riser clamps on them, Q6868).
+        .filter(|e| made_as(e).as_deref() == Some("mep") && made_tag(e, "system") == Some("SAN") && made_tag(e, "part") == Some("segment"))
         .filter_map(|e| {
             let b = cadaddy_engine::doc::entity_bounds(d, e, 0);
             Some((cadaddy_engine::cmd::bspec::made_level(e)?, b.center().x.round()))

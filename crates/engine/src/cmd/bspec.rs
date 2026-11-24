@@ -3336,6 +3336,10 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     // Each plumbing fixture connected to its waste, vent and water lines (Q6161).
     let plumbing = super::plumbing::connect(d, &sp);
     mark("plumbing connections");
+    // The pipes' and ducts' insulation, the pipe hangers and the riser clamps (Q6868): the
+    // specifications' schedules and tables as read (`pipes.accessories.read`), else the code's.
+    let accessories = super::pipeaccess::build(d, &sp);
+    mark("pipe and duct insulation, hangers and riser clamps");
     // Each panel-schedule row a breaker inside its panel (Q6166), counted in the index.
     let breakers = super::breakers::build(d, &sp_routed);
     mark("breakers");
@@ -3410,6 +3414,7 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
         o.extend(x.clone());
     }
     r["plumbing"] = plumbing;
+    r["pipeAccessories"] = accessories;
     if let (Some(o), Some(x)) = (r.as_object_mut(), trade_pieces.as_object()) {
         o.extend(x.clone());
     }

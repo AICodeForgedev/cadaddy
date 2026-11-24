@@ -228,6 +228,7 @@ pub(crate) mod civilsvc;
 pub(crate) mod elemtrade;
 pub(crate) mod fillin;
 mod labelspot;
+pub(crate) mod pipeaccess;
 mod pline_opts;
 pub(crate) mod plotstamp;
 pub mod plotters;
@@ -985,6 +986,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(exterior::specs());
         v.extend(stairs::specs());
         v.extend(hoistway::specs());
+        v.extend(pipeaccess::specs());
         v.extend(ptdesign::specs());
         v.extend(autospec::specs());
         v.extend(verify::specs());

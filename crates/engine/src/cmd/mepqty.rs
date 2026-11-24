@@ -23,7 +23,7 @@ use super::bspec::current;
 use super::*;
 use crate::{Result, Session};
 
-mod built;
+pub(crate) mod built;
 
 /// The xdata application of a linked takeoff table.
 pub const APP: &str = "CADADDY_MEPQTY";

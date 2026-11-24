@@ -3223,6 +3223,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // The specification's wiring methods by area, minimum raceway and circuits per homerun: what
     // the build routes the circuits by (Q6152).
     route_methods_step(s, job, &scope_docs);
+    // The specifications' insulation schedules and hanger tables (Q6868): what the build lays
+    // on every pipe and duct.
+    crate::cmd::pipeaccess::job_step(s, &job_specs(job));
     // The documents' low-voltage pathways (Q6203): what the build routes each outlet's by.
     lv_pathways_step(s, job, &scope_docs);
     // The slab level's drains its plans give no height (Q6148): under its floor to the building
