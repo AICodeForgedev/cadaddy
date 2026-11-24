@@ -55,7 +55,9 @@ fn read_print_set(s: &mut Session, trade: MepKind, level: Option<&str>, apply: b
             super::guided::job_sheet_refs(&job).into_iter().filter(|r| r.trade() != Some(trade) || keep(r)).collect();
         let upf = super::bspec::current(s, "print-set read")
             .map_or(12.0, |(sp, stored)| if stored && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 });
-        (super::printmep::read_sheets(s.doc()?, &refs, upf, Some(trade)), "job drawing", true)
+        // (The set's piping legend sheets the job doesn't load: their line types, Q6891.)
+        let legend = if trade == MepKind::Pipe { super::guided::set_pipe_legend(&job) } else { Vec::new() };
+        (super::printmep::read_sheets_with(s.doc()?, &refs, upf, Some(trade), &legend), "job drawing", true)
     } else if let Ok(pr) = project(s) {
         let empty = s.doc().map_or(true, |d| d.model.is_empty());
         if !empty && other_trade_sheet(s, want, "").is_none() {

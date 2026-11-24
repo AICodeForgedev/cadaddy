@@ -2,6 +2,27 @@
 
 use super::*;
 
+/// The piping legend line types ([`super::mep::linetypes::read_legend`]) of the set's plumbing
+/// and combined MEP sheets that aren't plans and that the job's drawing doesn't hold (a legend
+/// sheet: `PLUMBING SYMBOLS LEGEND`), each read again from its page (Q6891).
+pub(crate) fn set_pipe_legend(job: &GuidedJob) -> Vec<super::mep::linetypes::LegendLine> {
+    let loaded: BTreeSet<String> = job_sheet_refs(job).iter().map(|r| r.number.split('/').next().unwrap_or("").trim().to_ascii_uppercase()).collect();
+    let piping = |number: &str, discipline: &str, kind: &str, _: &str| {
+        !loaded.contains(&number.trim().to_ascii_uppercase())
+            && !kind.contains("plan")
+            && (discipline.eq_ignore_ascii_case("P") || super::mep::linetypes::combined_discipline(discipline))
+    };
+    let mut out: Vec<super::mep::linetypes::LegendLine> = Vec::new();
+    for (_, d) in pages_where(job, &piping) {
+        for l in super::mep::linetypes::legend_of(&d) {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+    }
+    out
+}
+
 /// Run the MEP read stage: ducts on each mechanical plan and pipes on each plumbing plan of
 /// the set (never on the other sheets), each on its sheet's level; a per-trade summary and a
 /// question for each plan that read nothing.
@@ -9,7 +30,10 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
     ensure_sheets_loaded(s, job)?;
     let refs = job_sheet_refs(job);
     let upf = job_units_per_foot(s);
-    let read = super::printmep::read_sheets(s.doc()?, &refs, upf, None);
+    // The piping legend of the set's plumbing (and combined MEP) sheets the job doesn't load
+    // (its line types, Q6891): a plan whose lines carry only sizes is typed by it.
+    let legend = set_pipe_legend(job);
+    let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend);
     // The electrical plans: drawn conduit, homeruns, panels, and an estimated route for each
     // circuit the devices print (Q6007).
     let cond = super::printcond::read_sheets(s.doc()?, &refs, upf, &job.devices);
