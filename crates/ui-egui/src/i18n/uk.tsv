@@ -3715,3 +3715,4 @@
 	`plane` is xy, yz or zx	`plane` — це xy, yz або zx
 	give `axis` or `plane`, not both	вкажіть `axis` або `plane`, але не обидва
 	Rewire Run	Перепрокласти проводи траси
+	Read Insulation and Hanger Specifications	Прочитати специфікації ізоляції та підвісів
