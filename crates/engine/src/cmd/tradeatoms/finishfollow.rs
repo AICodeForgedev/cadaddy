@@ -487,7 +487,8 @@ mod tests {
         let walled_under_80 = shares.iter().filter(|x| **x < 0.8).count();
         let ctx = Ctx::new(d, &sp, false);
         let ceil_z: HashMap<Handle, f64> = ctx.ceilings.iter().map(|c| (c.handle, c.z)).collect();
-        let (mut floor_n, mut floor_bad, mut base_n, mut base_bad) = (0usize, 0usize, 0usize, 0usize);
+        let (mut floor_n, mut floor_bad, mut base_n) = (0usize, 0usize, 0usize);
+        let mut base_by_room: HashMap<Handle, (f64, f64)> = HashMap::new();
         let (mut wp_n, mut wp_over, mut cp_n, mut cp_off) = (0usize, 0usize, 0usize, 0usize);
         for e in d.model.iter().filter(|e| is_trade_piece(e) && trade_of(e).as_deref() == Some("finishes")) {
             let ps = props::read(&e.common.xdata);
@@ -505,11 +506,12 @@ mod tests {
                     }
                 }
                 "base" => {
-                    let Some((_, per)) = host.and_then(|h| rooms.get(&h)) else { continue };
+                    // Its runs (Q6866): their lengths and what the room's base leaves out, by room.
+                    let Some(h) = host.filter(|h| rooms.contains_key(h)) else { continue };
                     base_n += 1;
-                    if (num("length_ft").unwrap_or(0.0) + num("doors_less_ft").unwrap_or(0.0) - per).abs() > 0.05 {
-                        base_bad += 1;
-                    }
+                    let less = ["doors_less_ft", "behind_less_ft", "open_less_ft", "butt_less_ft"].iter().map(|k| num(k).unwrap_or(0.0)).sum::<f64>();
+                    let e = base_by_room.entry(h).or_insert((0.0, less));
+                    e.0 += num("length_ft").unwrap_or(0.0);
                 }
                 "paint" if ps.get("face").is_some_and(|f| f.text() == "ceiling") => {
                     let Some(z) = host.and_then(|h| ceil_z.get(&h)) else { continue };
@@ -584,11 +586,15 @@ mod tests {
                 )
             })
             .collect();
+        let base_bad = base_by_room
+            .iter()
+            .filter(|(h, (len, less))| rooms.get(*h).is_some_and(|(_, per)| (len + less - per).abs() > 0.05 + 0.002 * per))
+            .count();
         json!({
             "perimeter_on_walls_median": (walled_median * 1000.0).round() / 1000.0, "rooms_under_80pct_on_walls": walled_under_80,
             "ceiling_paint_all": ceil_paint_all, "ceilings": ctx.ceilings.len(), "unpainted_ceilings": unpainted,
             "rooms": n_rooms, "rooms_off_half_in": off_half, "rooms_off_6_in": off_six,
-            "flooring": floor_n, "flooring_not_room_area": floor_bad, "base": base_n, "base_not_perimeter": base_bad,
+            "flooring": floor_n, "flooring_not_room_area": floor_bad, "base": base_n, "base_rooms": base_by_room.len(), "base_not_perimeter": base_bad,
             "wall_paint_to_its_ceiling": wp_n, "wall_paint_over_its_ceiling": wp_over, "ceiling_paint": cp_n, "ceiling_paint_off_board": cp_off,
         })
     }

@@ -108,8 +108,10 @@ fn a_room_finish_schedules_finishes_are_laid() {
     // Base: none where the schedule says N/A, the scheduled base (at its legend's height) elsewhere.
     let bases = pieces(&s, "base");
     let items: Vec<String> = bases.iter().map(|b| format!("{} @ {}", text(b, "item"), text(b, "room"))).collect();
-    assert_eq!(bases.len(), 1, "{items:?}");
-    assert!(items[0].starts_with("6\" XB-6 RUBBER BASE @ ") && items[0].contains("302"), "{items:?}");
+    // (runs on its faces, Q6866: every one the pump room's, 6" high)
+    assert!(!bases.is_empty(), "{items:?}");
+    assert!(items.iter().all(|i| i.starts_with("6\" XB-6 RUBBER BASE @ ") && i.contains("302")), "{items:?}");
+    assert!(bases.iter().all(|b| text(b, "height_in") == "6"), "{items:?}");
     // Ceilings: none in the room open to the structure.
     let ceilings = ceiling_rooms(&s);
     assert!(!ceilings.is_empty() && ceilings.iter().all(|r| !r.contains("302")), "{ceilings:?}");
@@ -141,7 +143,8 @@ fn rooms_with_no_schedule_keep_the_defaults() {
         "{:?}",
         floors.iter().map(|f| text(f, "item")).collect::<Vec<_>>()
     );
-    assert_eq!(pieces(&s, "base").len(), 2);
+    let rooms: std::collections::BTreeSet<String> = pieces(&s, "base").iter().map(|b| text(b, "room")).collect();
+    assert_eq!(rooms.len(), 2, "base in both rooms: {rooms:?}");
     assert_eq!(ceiling_rooms(&s).len(), 2);
     let paint = pieces(&s, "paint");
     for room in ["301", "302"] {
