@@ -916,6 +916,42 @@ fn a_copy_inside_an_enlarged_plans_boundary_on_its_overall_plan_is_read_already(
     assert_eq!((all.added.len(), all.enlarged_authority), (4, 0), "{:#?}", all.added);
 }
 
+/// Q6920: one decision per overall plan's device inside a registered enlarged view's boundary.
+/// The devices stage read the receptacle on the left wall and left it out as a copy of the
+/// enlarged plan's (which lands farther off than a copy found by its drawing alone may be): its
+/// symbol is that device, read already, never put back into the model by the symbol search.
+#[test]
+fn an_overall_plans_copy_the_devices_stage_left_out_stays_out() {
+    let mut set = Set::new();
+    form_plan(&mut set);
+    set.job.links = Some(json!({"enlarged": [
+        {"on_sheet": "E-501", "target_sheet": "E-101", "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
+         "registered": true, "devices": 1, "boundary": [1.0, 6.0, 4.0, 10.0]}
+    ]}));
+    let read = |sheet: &str, at: [f64; 2], h: &str| crate::cmd::readers::ReadDevice {
+        tag: "A".into(),
+        kind: "receptacle".into(),
+        at,
+        sheet: sheet.into(),
+        handle: h.into(),
+        level: "1".into(),
+        ..Default::default()
+    };
+    // Nothing decided by the devices stage: the copy is found, as before.
+    let before = set.search(&shipped(), None);
+    assert_eq!(before.added.len(), 4, "{:#?}", before.added);
+    assert!(before.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", before.added);
+    // The stage left the overall plan's receptacle there out (read by its mark, beside the ring).
+    set.job.enlarged_left_out = vec![read("E-101", [2.18, 8.02], "BB1")];
+    let found = set.search(&shipped(), None);
+    assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", found.added);
+    assert_eq!(found.added.len(), 3, "{:#?}", found.added);
+    assert_eq!(found.enlarged_authority, 0, "{:#?}", found.added);
+    // A copy the stage left out on another sheet decides nothing here.
+    set.job.enlarged_left_out = vec![read("E-102", [2.18, 8.02], "BB1")];
+    assert_eq!(set.search(&shipped(), None).added.len(), 4);
+}
+
 /// Q6873: a detail of a part of the floor at a larger scale beside the overall plan on its own
 /// sheet, which the overall plan calls out (the sheet map registered it into the callout's
 /// boundary), is searched for devices though the sheet is read in its overall plan's view only,

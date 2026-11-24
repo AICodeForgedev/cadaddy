@@ -51,6 +51,10 @@ pub(super) struct DeviceCensus {
     /// What each symbol (and each switch designation read as a switch) is, by its handle: the
     /// print inventory's verdicts.
     pub(super) fates: Vec<(u64, super::inventory::MarkFate)>,
+    /// The overall plans' devices [`super::registration::enlarged_authority`] left out as copies
+    /// of a registered enlarged view's (Q6920): the job keeps them so the symbol search takes
+    /// the same decision.
+    pub(super) enlarged_left_out: Vec<super::readers::ReadDevice>,
 }
 
 /// Two air devices of one level closer than this (feet) are one device read twice (the plans'
@@ -2526,6 +2530,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
     // Every confirmed device goes in the model on its sheet's level (MUST 1): now when there is
     // a building model, and again by the bim_build stage after it drafts the spec.
     job.devices = census.placed.clone();
+    job.enlarged_left_out = std::mem::take(&mut census.enlarged_left_out);
     // Read again: the last build's placement of the devices no longer holds (Q6645).
     job.device_placement = None;
     let has_model = s.doc().is_ok_and(|d| d.building_spec.as_deref().is_some_and(|t| !t.trim().is_empty()));
@@ -3345,8 +3350,14 @@ pub(super) fn plan_symbols(
     let disciplines = super::symtable::plan_disciplines();
     let fire_alarm = fire_alarm_sheets(job);
     let sheet_numbers = job_sheet_numbers(job);
-    let read_handles: BTreeSet<String> = job.devices.iter().map(|dv| dv.handle.to_ascii_uppercase()).filter(|h| !h.is_empty()).collect();
+    // The devices stage's decisions stand (Q6920): the devices it kept and the overall plans'
+    // copies of an enlarged view's it left out are read already, by their symbols and their spots.
+    let read_handles: BTreeSet<String> =
+        job.devices.iter().chain(&job.enlarged_left_out).map(|dv| dv.handle.to_ascii_uppercase()).filter(|h| !h.is_empty()).collect();
     let mut read: BTreeMap<String, Vec<[f64; 2]>> = BTreeMap::new();
+    for dv in &job.enlarged_left_out {
+        read.entry(sheet_key(&dv.sheet)).or_default().push(dv.at);
+    }
     // The devices read already, by sheet: where each is, its mark and its kind, and whether a
     // copy found by its drawing was taken for it.
     let mut read_marks: BTreeMap<String, Vec<ReadMark>> = BTreeMap::new();

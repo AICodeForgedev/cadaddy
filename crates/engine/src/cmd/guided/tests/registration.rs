@@ -1227,6 +1227,10 @@ fn an_overall_plans_device_of_a_kind_its_enlarged_view_shows_none_of_stays() {
     kept.sort_unstable();
     assert_eq!(kept, ["A1", "B2"]);
     assert_eq!(census.by_type.get("D"), Some(&1));
+    // The copy left out is kept aside for the symbol search's one decision (Q6920); the data
+    // outlet kept is not among them.
+    let left: Vec<&str> = census.enlarged_left_out.iter().map(|d| d.handle.as_str()).collect();
+    assert_eq!(left, ["B1"]);
     // Two readers' names of one device are one device; a data outlet is no receptacle.
     assert!(copy_kinds("quad_receptacle", "receptacle") && copy_kinds("disconnect", "device") && copy_kinds("data_outlet", "tv_outlet"));
     assert!(!copy_kinds("data_outlet", "receptacle") && !copy_kinds("receptacle", "tv_outlet"));

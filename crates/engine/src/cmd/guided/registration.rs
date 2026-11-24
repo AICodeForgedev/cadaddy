@@ -291,6 +291,7 @@ pub(super) fn enlarged_authority(job: &GuidedJob, links: &cadaddy_mepfix::printl
             *n = n.saturating_sub(1);
         }
         dropped += 1;
+        census.enlarged_left_out.push(dv.clone());
         let Ok(h) = u64::from_str_radix(&dv.handle, 16) else { continue };
         let gap = |at: &[f64; 2]| (at[0] - dv.at[0]).hypot(at[1] - dv.at[1]);
         let kept = moved_off.iter().filter(|(s, t, _, _, _)| *s == sheet && *t == dv.tag).min_by(|a, b| gap(&a.2).total_cmp(&gap(&b.2)));
