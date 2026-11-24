@@ -319,6 +319,16 @@ pub(super) struct Wall {
     u: Vec2,
     len: f64,
     handle: Handle,
+    /// Its bottom and top.
+    z0: f64,
+    z1: f64,
+}
+
+impl Wall {
+    /// Its plan line (from `a` along `u` for its length), its wall, and its bottom and top.
+    pub(super) fn line(&self) -> (Vec2, Vec2, f64, Handle, f64, f64) {
+        (self.a, self.u, self.len, self.handle, self.z0, self.z1)
+    }
 }
 
 /// Most faces of one wall looked at.
@@ -355,7 +365,7 @@ pub(super) fn walls(d: &Drawing) -> BTreeMap<String, Vec<Wall>> {
             if plan.iter().any(|p| (*p - a).dot(u.perp()).abs() > 1e-3 * len.max(1.0)) {
                 continue;
             }
-            out.entry(level.clone()).or_default().push(Wall { a, u, len, handle: e.handle });
+            out.entry(level.clone()).or_default().push(Wall { a, u, len, handle: e.handle, z0: zlo, z1: zhi });
             n += 1;
         }
         if n >= MAX_WALLS * 8 {

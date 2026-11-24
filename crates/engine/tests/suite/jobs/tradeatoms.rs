@@ -1361,9 +1361,10 @@ fn rooms_and_finishes_follow_their_walls_and_ceilings() {
         assert_eq!(floor.len(), 1, "one flooring piece in {number}");
         let area: f64 = text_of(&floor[0].0, "area_sf").parse().unwrap();
         assert!((area - w * (hi - lo) / 144.0).abs() < 0.05, "{number} flooring {area} sf");
+        // (its runs on the faces, Q6866)
         let base = finishes_of(&s, "base", number);
-        assert_eq!(base.len(), 1, "one base piece in {number}");
-        let len: f64 = text_of(&base[0].0, "length_ft").parse().unwrap();
+        assert!(base.len() >= 4, "a run on each face of {number}: {}", base.len());
+        let len: f64 = base.iter().map(|b| text_of(&b.0, "length_ft").parse::<f64>().unwrap()).sum();
         assert!((len - 2.0 * (w + hi - lo) / 12.0).abs() < 0.05, "{number} base {len} ft");
     }
     // The partition's paint: on each new face, up to the ceiling of the room it faces.
@@ -1733,4 +1734,89 @@ fn a_wall_edit_carries_its_trade_pieces() {
             "{p:?} back"
         );
     }
+}
+
+/// Q6866: base is laid as runs along each wall face of a room at the floor, at its height and
+/// thickness, broken where fixed casework or a tub stands against the wall; never one stub in the
+/// middle of the room carrying the length. Level 2's two rooms: a 3' base cabinet run against the
+/// east wall of 202, a 60" x 30" tub in the north-west corner of 201 (against the north and west
+/// walls), a 20" x 24" water closet off the south wall of 201 (base runs on behind it).
+#[test]
+fn base_is_runs_on_the_wall_faces_broken_at_casework_and_tubs() {
+    let mut s = building();
+    let (lo, hi) = (T, 288.0 - T);
+    let (west, east) = (2000.0 + T, 2480.0 - T);
+    let add = |s: &mut Session, v: Value| s.execute("element.add", &v).unwrap_or_else(|e| panic!("{v}: {e}"));
+    add(
+        &mut s,
+        json!({"family": "base_cabinet", "level": "2", "start": [east, 100.0], "end": [east, 136.0], "justify": "left", "size_in": [24.0, 34.5]}),
+    );
+    add(
+        &mut s,
+        json!({"family": "plumbing_fixture", "level": "2", "at": [west + 30.0, hi - 15.0], "size_in": [60.0, 30.0, 16.0], "type": "tub shower"}),
+    );
+    add(
+        &mut s,
+        json!({"family": "plumbing_fixture", "level": "2", "at": [2100.0, lo + 13.0], "size_in": [20.0, 24.0, 16.0], "type": "water closet"}),
+    );
+    s.execute("bim.atoms.build", &json!({"trades": ["finishes"]})).unwrap();
+    let walls: Vec<([f64; 3], [f64; 3])> = {
+        let d = s.doc().unwrap();
+        d.model
+            .iter()
+            .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("wall"))
+            .filter(|e| e.common.xdata.iter().map(|t| t.value.to_string()).nth(2).is_some_and(|l| l == "2"))
+            .filter_map(|e| {
+                let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { return None };
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for v in &m.vertices {
+                    for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+                        lo[i] = lo[i].min(c);
+                        hi[i] = hi[i].max(c);
+                    }
+                }
+                Some((lo, hi))
+            })
+            .collect()
+    };
+    let ext = |a: &[f64; 3], b: &[f64; 3]| [b[0] - a[0], b[1] - a[1]];
+    // (201: the tub takes the ends of its north and west runs; 202: the cabinet splits its east run)
+    for (number, x0, x1, cut_in, n_runs) in [("201", west, 2240.0 - HALF, 90.0, 4), ("202", 2240.0 + HALF, east, 36.0, 5)] {
+        let runs = finishes_of(&s, "base", number);
+        assert_eq!(runs.len(), n_runs, "{number}: runs {:?}", runs.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>());
+        let perimeter = 2.0 * ((x1 - x0) + (hi - lo));
+        let len: f64 = runs.iter().map(|r| text_of(&r.0, "length_ft").parse::<f64>().unwrap()).sum();
+        assert!((len * 12.0 - (perimeter - cut_in)).abs() < 1.0, "{number}: base {:.2} in, perimeter {perimeter} less {cut_in}", len * 12.0);
+        for (ps, rlo, rhi) in &runs {
+            // At the floor, 4" high, 1/8" thick, as long as it says.
+            assert!((rlo[2] - 120.0).abs() < 1e-6 && (rhi[2] - 124.0).abs() < 1e-6, "{number}: {rlo:?} {rhi:?}");
+            let [dx, dy] = ext(rlo, rhi);
+            assert!((dx.min(dy) - 0.125).abs() < 1e-6, "{number}: 1/8\" thick: {rlo:?} {rhi:?}");
+            let l: f64 = text_of(ps, "length_ft").parse().unwrap();
+            assert!((dx.max(dy) - l * 12.0).abs() < 0.01, "{number}: {l} ft vs {rlo:?} {rhi:?}");
+            // Its back on a wall's face, along it.
+            let on_face = walls.iter().any(|(wlo, whi)| {
+                let thin_x = dx < dy;
+                let back_on = |c: f64, f0: f64, f1: f64| (c - f0).abs() < 0.01 || (c - f1).abs() < 0.01;
+                if thin_x {
+                    (back_on(rlo[0], wlo[0], whi[0]) || back_on(rhi[0], wlo[0], whi[0])) && rlo[1] >= wlo[1] - 0.01 && rhi[1] <= whi[1] + 0.01
+                } else {
+                    (back_on(rlo[1], wlo[1], whi[1]) || back_on(rhi[1], wlo[1], whi[1])) && rlo[0] >= wlo[0] - 0.01 && rhi[0] <= whi[0] + 0.01
+                }
+            });
+            assert!(on_face, "{number}: a run on a wall face: {rlo:?} {rhi:?}");
+            assert!(!text_of(ps, "connects").is_empty(), "{number}: the run names its wall");
+        }
+        // Nothing stands in the middle of the room.
+        let mid = [(x0 + x1) / 2.0, (lo + hi) / 2.0];
+        assert!(runs.iter().all(|(_, a, b)| !(a[0] < mid[0] && b[0] > mid[0] && a[1] < mid[1] && b[1] > mid[1])), "{number}: a stub mid-room");
+    }
+    // What a run stops at says so.
+    let r201 = finishes_of(&s, "base", "201");
+    assert!(
+        r201.iter().any(|r| text_of(&r.0, "ends").contains("tub shower")),
+        "{:?}",
+        r201.iter().map(|r| text_of(&r.0, "ends")).collect::<Vec<_>>()
+    );
+    assert!(r201.iter().all(|r| text_of(&r.0, "behind").contains("tub shower")));
 }
