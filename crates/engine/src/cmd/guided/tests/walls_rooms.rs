@@ -1278,3 +1278,68 @@ fn a_level_answer_moves_the_level_and_correct_confirms_it() {
     let (rerun, effect) = answer_effect(&mut job, &q).unwrap();
     assert!(rerun.is_none() && effect.contains("answer with an elevation"), "{effect}");
 }
+
+/// Q6854: a made-up level whose floor plan A-101 (the job's level plan) names no room, and whose
+/// equipment plan A-102 draws the same two rooms and names them with no numbers: PRODUCTION (no
+/// room word) and COOLER over its equipment mark EQ15. Both are read on A-102 as rooms of the
+/// level, marked as read on another sheet (placed by the build), with no number from the mark
+/// and the middle of the room the sheet traces them in. Its code plan A-103 names no room. A
+/// level whose floor plan names a room reads no other plan.
+#[test]
+fn a_levels_rooms_named_only_on_its_other_plan_are_read_there() {
+    use cadaddy_doc::{Common, EntityKind, Line, Space, geom::Vec3};
+    let mut s = crate::Session::new();
+    {
+        let d = s.doc_mut().unwrap_or_else(|e| panic!("{e}"));
+        let wall = || Common { layer: "A-WALL".into(), ..Common::default() };
+        let tag = || Common { layer: "A-AREA-IDEN".into(), ..Common::default() };
+        for ox in [0.0, 2000.0, 4000.0] {
+            let mut line = |a: [f64; 2], b: [f64; 2]| {
+                let l = Line { a: Vec3::new(ox + a[0], a[1], 0.0), b: Vec3::new(ox + b[0], b[1], 0.0) };
+                d.add(&Space::Model, wall(), EntityKind::Line(l)).ok();
+            };
+            for [a, b] in [
+                [[100.0, 100.0], [700.0, 100.0]],
+                [[700.0, 100.0], [700.0, 400.0]],
+                [[700.0, 400.0], [100.0, 400.0]],
+                [[100.0, 400.0], [100.0, 100.0]],
+            ] {
+                line(a, b);
+            }
+            line([400.0, 100.0], [400.0, 400.0]);
+        }
+        // (A-103, the level's code plan, labels its spaces too.)
+        for (v, x, y) in [("PRODUCTION", 2150.0, 250.0), ("COOLER", 2500.0, 260.0), ("EQ15", 2500.0, 240.0), ("OFFICE", 4150.0, 250.0)] {
+            d.add(&Space::Model, tag(), EntityKind::Text(text(v, x, y, 6.0))).ok();
+        }
+    }
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 800.0], ..region("A-101", "1", "A", "plan", 0.0) });
+    job.sheet_regions.push(SheetRegion { rect: [2000.0, 0.0, 3000.0, 800.0], ..region("A-102", "1", "A", "plan", 2000.0) });
+    job.sheet_regions.push(SheetRegion { rect: [4000.0, 0.0, 5000.0, 800.0], ..region("A-103", "1", "A", "plan", 4000.0) });
+    job.sheets = Some(json!({"sheets": [
+        {"number": "A-101", "title": "FLOOR PLAN", "discipline": "A", "type": "plan", "level": "1"},
+        {"number": "A-102", "title": "EQUIPMENT PLAN", "discipline": "A", "type": "plan", "level": "1"},
+        {"number": "A-103", "title": "CODE PLAN", "discipline": "A", "type": "plan", "level": "1"}
+    ]}));
+    let read = [[0.0, 0.0, 1000.0, 800.0]];
+    let mut result = json!({"rooms": []});
+    let n = rooms_on_other_plans(&mut s, &job, &mut result, &read).unwrap_or_else(|e| panic!("{e}"));
+    let rooms = result["rooms"].as_array().cloned().unwrap_or_default();
+    // (Nothing from the code plan.)
+    assert_eq!(n, 2, "{result}");
+    let named = |name: &str| rooms.iter().find(|r| r["name"] == json!(name)).cloned().unwrap_or_else(|| panic!("{name}: {result}"));
+    for (name, west) in [("PRODUCTION", true), ("COOLER", false)] {
+        let r = named(name);
+        assert_eq!((r["sheet"].as_str(), r["level"].as_str()), (Some("A-102"), Some("1")), "{r}");
+        assert!(r["other_sheet"] == json!(true) && r["other_trade"] == json!(true), "{r}");
+        assert!(r["number"].as_str().is_none_or(|n| n.is_empty()), "an equipment mark numbers no room: {r}");
+        let x = r["inside"][0].as_f64().unwrap_or_else(|| panic!("{r}"));
+        assert!(if west { x > 2100.0 && x < 2400.0 } else { x > 2400.0 && x < 2700.0 }, "{r}");
+        assert!(r.get("outline").is_none(), "{r}");
+    }
+    // The floor plan named a room of the level: its other plan isn't read.
+    let mut named_level = json!({"rooms": [{"name": "OFFICE", "number": "101", "level": "1", "sheet": "A-101", "at": [200.0, 250.0]}]});
+    assert_eq!(rooms_on_other_plans(&mut s, &job, &mut named_level, &read).unwrap_or_else(|e| panic!("{e}")), 0);
+    assert_eq!(named_level["rooms"].as_array().map(Vec::len), Some(1));
+}

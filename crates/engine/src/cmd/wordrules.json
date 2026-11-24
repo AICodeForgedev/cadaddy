@@ -4518,6 +4518,20 @@
     "MEZZ PLAN"
    ]
   },
+  "rooms.no_room_names_plan_title_words": {
+   "source": "A plan of a level whose title says it names no room of its own: a code, life safety, egress or occupancy plan labels its spaces by occupancy and load, a key or demolition plan by what it marks. Another plan of a level its floor plan names no room on is read for the room names only when its title (its view's) has none of these (Q6854). (drafting convention: general, no job's title)",
+   "words": [
+    "LIFE SAFETY",
+    "CODE",
+    "EGRESS",
+    "OCCUPANCY",
+    "OCCUPANT",
+    "KEY PLAN",
+    "DEMOLITION",
+    "DEMO",
+    "SIGNAGE"
+   ]
+  },
   "sheets.not_floor_plan_title_words": {
    "source": "An architectural plan title that names another kind of plan than the level's floor plan: a level shown only by these is not built from them (Q6517). (drafting convention: general, no job's title)",
    "words": [

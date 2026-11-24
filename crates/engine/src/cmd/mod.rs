@@ -181,6 +181,7 @@ pub mod gridtable;
 pub mod grounding;
 pub mod guided;
 pub(crate) mod hoistway;
+pub(crate) mod hoistway_equip;
 pub mod ifcmodel;
 pub mod ifcref;
 pub mod imagetrace;

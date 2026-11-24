@@ -265,6 +265,13 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     if let Some(list) = rooms_result.get_mut("rooms").and_then(Value::as_array_mut) {
         list.retain(|r| !finish_tag(r));
     }
+    if !no_plan_view {
+        let n = rooms_on_other_plans(s, job, &mut rooms_result, &regions)?;
+        if n > 0 {
+            progress_line(&format!("  rooms read on another plan of their level (its floor plan names none): {n}"));
+        }
+        clock.done("other plans of the levels with no room read for their names");
+    }
     let duplicates = one_room_per_number(job, &mut rooms_result);
     if !extra_rooms.is_empty()
         && let Some(list) = rooms_result.get_mut("rooms").and_then(Value::as_array_mut)
@@ -518,6 +525,144 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
 
     job.audit("stage_run", "pipeline", None, Some(StageName::Rooms), Some(json!({"rooms_found": room_count})));
     Ok(rooms_result)
+}
+
+/// Most other plans read for the names of a level whose floor plans name no room.
+pub(super) const MAX_OTHER_PLANS: usize = 16;
+
+/// The rooms of a level whose floor plans ([`room_regions`], `read`) name none, read on the
+/// level's other architectural plans (Q6854: the names printed only on an equipment plan, at
+/// another scale than the floor plan, beside an enlarged plan and a life safety plan). Each is
+/// where its own sheet draws it, so it is marked `other_sheet` (and `other_trade`: as with another
+/// trade's tag, nothing reads its place as on its level's plan) and the build puts it onto its
+/// level's plan by its sheet's placement ([`anchor_other_trade_rooms`]); a sheet nothing places
+/// gives no room. The same name read twice on a level (an enlarged plan of the sheet names its
+/// room again) is one room: the build takes the reading it can place. Added to `rooms_result`
+/// after the same checks as the floor plans' rooms; how many.
+pub(super) fn rooms_on_other_plans(s: &mut Session, job: &GuidedJob, rooms_result: &mut Value, read: &[[f64; 4]]) -> Result<usize> {
+    let key = |l: &str| level_name(l).to_ascii_uppercase();
+    let named: BTreeSet<String> = rooms_result
+        .get("rooms")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.get("level").and_then(Value::as_str))
+        .map(key)
+        .collect();
+    let roof = roof_plan_test(job);
+    let unnamed = |r: &SheetRegion| {
+        let levels = r.all_levels();
+        !levels.is_empty() && levels.iter().all(|l| super::printmep::building_level(l) && !named.contains(&key(l)))
+    };
+    let (sheets, titles): (Vec<[f64; 4]>, Vec<(&str, String)>) = job
+        .sheet_regions
+        .iter()
+        .filter(|r| r.kind == "plan" && r.not_built.is_empty() && !roof(r) && r.discipline.eq_ignore_ascii_case("A") && unnamed(r))
+        .map(|r| (r.plan_rect(), (r.number.as_str(), region_title(job, r))))
+        .filter(|(r, _)| !read.contains(r))
+        .take(MAX_OTHER_PLANS)
+        .unzip();
+    if sheets.is_empty() {
+        return Ok(0);
+    }
+    // Each sheet's own plan, not the enlarged plans, life safety plans and notes beside it (they
+    // name its rooms again, and their notes are no rooms): its biggest plan view, the one whose
+    // scale the sheet came in at ([`cadaddy_mepfix::sheet_facts::plan_print_scale`]); the sheet
+    // whole when no view of it is found.
+    let views = {
+        let d = s.doc()?;
+        read_sheet_views(d, &sheets)
+    };
+    let area = |r: &[f64; 4]| (r[2] - r[0]).abs() * (r[3] - r[1]).abs();
+    // A code, life safety or key plan names no room (rule data `rooms.no_room_names_plan_title_words`):
+    // by the title of the view read, else the sheet's.
+    let no_names = |t: &str| cadaddy_mepfix::sheet_reader::title_names(t, cadaddy_mepfix::wordrules::words("rooms.no_room_names_plan_title_words"));
+    let (others, read_on): (Vec<[f64; 4]>, Vec<String>) = sheets
+        .iter()
+        .zip(&views)
+        .zip(&titles)
+        .filter_map(|((sheet, v), (number, title))| {
+            let view = v.iter().filter(|(t, _)| cadaddy_mepfix::sheet_facts::names_a_plan(t)).max_by(|a, b| area(&a.1).total_cmp(&area(&b.1)));
+            match view {
+                Some((t, _)) if no_names(t) => None,
+                Some((t, r)) => Some((*r, format!("{number} {t:?}"))),
+                None if no_names(title) => None,
+                None => Some((*sheet, format!("{number} (whole)"))),
+            }
+        })
+        .unzip();
+    if others.is_empty() {
+        return Ok(0);
+    }
+    // Their names with or without numbers (a small building's plans often number no room): the
+    // level's floor plans read none, so no number can be asked of them.
+    let mut more = s.execute("rooms.list", &json!({"outline": true, "regions": others, "unnumbered_names": true}))?;
+    if let Some(c) = more.get("nameCandidates") {
+        let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
+        progress_line(&format!(
+            "  room names read on other plans of the levels whose floor plans name none ({}): {} texts, {} outside their plan views, {} kept, dropped {}",
+            read_on.join(", "),
+            n("texts"),
+            n("outside_plan_views"),
+            n("kept"),
+            c.get("dropped").map(Value::to_string).unwrap_or_default()
+        ));
+    }
+    if let Some(list) = more.get_mut("rooms").and_then(Value::as_array_mut) {
+        for room in list.iter_mut() {
+            let at = room.get("at").and_then(|a| Some([a.get(0)?.as_f64()?, a.get(1)?.as_f64()?]));
+            let Some(region) = at.and_then(|at| job.level_at(at)) else { continue };
+            let (level, sheet) = (region.level.clone(), region.number.clone());
+            if let Some(o) = room.as_object_mut() {
+                o.insert("level".into(), json!(level));
+                o.insert("sheet".into(), json!(sheet));
+            }
+        }
+    }
+    let _ = rooms_off_the_building(job, &mut more);
+    let Some(list) = more.get_mut("rooms").and_then(Value::as_array_mut) else { return Ok(0) };
+    let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let found: Vec<Value> = list
+        .drain(..)
+        .filter(|r| !finish_tag(r) && !named.contains(&key(&text(r, "level"))) && !text(r, "level").is_empty())
+        .filter(|r| !text(r, "name").is_empty() || !text(r, "number").is_empty())
+        .map(|mut r| {
+            let inside = room_middle(&r);
+            if let Some(o) = r.as_object_mut() {
+                o.insert("other_sheet".into(), json!(true));
+                o.insert("other_trade".into(), json!(true));
+                // Where the build takes the room from: the middle of the room its sheet traced
+                // (a label's insertion point can stand on the room's wall: a narrow mechanical
+                // room's name was refused as on a wall), else its label. Its outline stays its
+                // sheet's: nothing reads it on the level's plan.
+                if let Some(m) = inside {
+                    o.insert("inside".into(), json!(m));
+                }
+                o.remove("outline");
+            }
+            r
+        })
+        .collect();
+    let n = found.iter().filter(|r| seen.insert((key(&text(r, "level")), text(r, "number"), text(r, "name")))).count();
+    if let Some(list) = rooms_result.get_mut("rooms").and_then(Value::as_array_mut) {
+        list.extend(found);
+    }
+    Ok(n)
+}
+
+/// The middle of a room read with its outline (`rooms.list` `outline`): its outline's centroid,
+/// when that lies inside it.
+pub(super) fn room_middle(r: &Value) -> Option<[f64; 2]> {
+    let outline: Vec<cadaddy_geom::Vec2> = r
+        .get("outline")?
+        .as_array()?
+        .iter()
+        .filter_map(|p| Some(cadaddy_geom::Vec2::new(p.get(0)?.as_f64()?, p.get(1)?.as_f64()?)))
+        .filter(|p| p.is_finite())
+        .collect();
+    let c = cadaddy_geom::polygon_centroid(&outline).filter(|c| c.is_finite())?;
+    (outline.len() >= 3 && cadaddy_geom::point_in_polygon(&outline, c)).then_some([c.x, c.y])
 }
 
 /// The floor plan views of a job's set that rooms are read on (`arch_only`: the architectural
@@ -938,8 +1083,10 @@ pub(super) fn one_room_per_number(job: &GuidedJob, rooms_result: &mut Value) -> 
 
 /// The rooms only the other disciplines' plans tag (rooms stage `other_trade`): each spec room
 /// of such a number gets its tag's place on its level's architectural plan (`at`), so the build
-/// traces the room there, and the tag's name when it reads as one (a unit type). A door's tag
-/// is no room's. How many were anchored.
+/// traces the room there, and the tag's name when it reads as one (a unit type). A name read on
+/// another architectural plan of a level whose floor plans name no room (`other_sheet`, Q6854)
+/// anchors the spec room of that name with no number, the first of its readings that is placed.
+/// A door's tag is no room's. How many were anchored.
 pub(super) fn anchor_other_trade_rooms(
     s: &mut Session,
     job: &GuidedJob,
@@ -955,20 +1102,35 @@ pub(super) fn anchor_other_trade_rooms(
         .flatten()
         .filter(|r| r.get("other_trade").and_then(Value::as_bool) == Some(true))
         .filter_map(|r| {
-            let n = r.get("number").and_then(Value::as_str)?.trim().to_string();
+            // Another trade's tag by its number; a name read on another architectural plan of its
+            // level (`other_sheet`, Q6854) by its name when it has none.
+            let n = match r.get("number").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) {
+                Some(n) => n.to_string(),
+                None if r.get("other_sheet").and_then(Value::as_bool) == Some(true) => String::new(),
+                None => return None,
+            };
             let name = r.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
-            let at = [r.get("at")?.get(0)?.as_f64()?, r.get("at")?.get(1)?.as_f64()?];
+            // (Read on another plan of its level: the middle of its room there, when known.)
+            let at = r.get("inside").filter(|_| n.is_empty()).or_else(|| r.get("at"))?;
+            let at = [at.get(0)?.as_f64()?, at.get(1)?.as_f64()?];
             Some((n, name, at, r.get("level").and_then(Value::as_str).unwrap_or("").to_string()))
         })
         .collect();
     let mut anchored = 0;
     for (number, name, at, level) in extras {
-        if name.to_ascii_uppercase().contains("DOOR") {
+        if name.to_ascii_uppercase().contains("DOOR") || (number.is_empty() && name.is_empty()) {
             continue;
         }
         let Some(m) = place(at, &level) else { continue };
-        let Some(r) = sp.rooms.iter_mut().find(|r| r.at.is_none() && r.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(&number)))
-        else {
+        let this = |r: &cadaddy_walk3d::SpecRoom| {
+            let numbered = r.number.as_deref().map(str::trim).filter(|n| !n.is_empty());
+            if number.is_empty() {
+                numbered.is_none() && r.name.trim().eq_ignore_ascii_case(&name)
+            } else {
+                numbered.is_some_and(|n| n.eq_ignore_ascii_case(&number))
+            }
+        };
+        let Some(r) = sp.rooms.iter_mut().find(|r| r.at.is_none() && this(r)) else {
             continue;
         };
         r.at = Some(m.apply(at));

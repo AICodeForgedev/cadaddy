@@ -180,6 +180,8 @@ impl SheetLines {
             }
         }
         let mut stripped = vec![false; rects.len()];
+        // Each group's template: the group's first sheet's width, and its spots.
+        let mut templates: Vec<(f64, f64, HashSet<(i64, i64)>)> = Vec::new();
         for g in groups.iter().filter(|g| g.len() >= TEMPLATE_MIN_SHEETS) {
             let rel = |i: usize, p: &Vec2| (((p.x - rects[i][0]) / cell).floor() as i64, ((p.y - rects[i][1]) / cell).floor() as i64);
             let mut count: HashMap<(i64, i64), usize> = HashMap::new();
@@ -196,6 +198,30 @@ impl SheetLines {
             for &i in g {
                 pts[i].retain(|p| !near(rel(i, p)));
                 stripped[i] = true;
+            }
+            if let Some(r) = g.first().and_then(|j| rects.get(*j)) {
+                templates.push((r[2] - r[0], r[3] - r[1], template));
+            }
+        }
+        // A sheet of no group of its size whose paper is a group's (its plans drawn at another
+        // scale than theirs: the page came in at another size): their template at its size
+        // (Q6854: a 3/8" equipment plan among 1/4" sheets could be fitted onto its floor's plan
+        // neither whole nor view by view).
+        for (i, r) in rects.iter().enumerate() {
+            let (w, h) = (r[2] - r[0], r[3] - r[1]);
+            if stripped.get(i).copied().unwrap_or(true) || !(w > 0.0 && h > 0.0) {
+                continue;
+            }
+            let shape = |tw: f64, th: f64| (w / h - tw / th).abs() <= 0.01 * (tw / th);
+            let Some((tw, _, template)) = templates.iter().find(|(tw, th, _)| *th > 0.0 && shape(*tw, *th)) else { continue };
+            let k = tw / w;
+            let rel = |p: &Vec2| ((((p.x - r[0]) * k) / cell).floor() as i64, (((p.y - r[1]) * k) / cell).floor() as i64);
+            let near = |c: (i64, i64)| (-1..=1).any(|dx| (-1..=1).any(|dy| template.contains(&(c.0 + dx, c.1 + dy))));
+            if let Some(v) = pts.get_mut(i) {
+                v.retain(|p| !near(rel(p)));
+            }
+            if let Some(s) = stripped.get_mut(i) {
+                *s = true;
             }
         }
         SheetLines { rects: rects.to_vec(), pts, stripped, whole, k_in }
@@ -712,6 +738,60 @@ mod tests {
         // the sheet's lines on the plan alone, or chance's half of the plan, never.
         assert!(frame_holds(0.45, 0.5) && frame_holds(0.1, 0.95));
         assert!(!frame_holds(0.95, 0.3) && !frame_holds(0.3, 0.6) && !frame_holds(0.2, 0.2));
+    }
+
+    /// Q6854: a sheet of a set's paper whose plans print another scale than the set's (the page
+    /// came in at two thirds of their size) has their template all the same, at its size: it is
+    /// left out of its linework, and its plan stays. A sheet of another shape has none.
+    #[test]
+    fn a_sheet_at_another_scale_on_the_sets_paper_loses_the_sets_template() {
+        let mut d = Drawing::default();
+        let mut line = |a: [f64; 2], b: [f64; 2]| {
+            let l = cadaddy_doc::Line { a: cadaddy_geom::Vec3::new(a[0], a[1], 0.0), b: cadaddy_geom::Vec3::new(b[0], b[1], 0.0) };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Line(l)).ok();
+        };
+        // The template at (x0, 0), `k` of the set's size: a border, the title block's strip and
+        // its rows; and a plan's box at `plan` (sheet units of the set's size).
+        let mut sheet = |x0: f64, k: f64, plan: [f64; 2]| {
+            let p = |x: f64, y: f64| [x0 + k * x, k * y];
+            for [a, b] in [
+                [(20.0, 20.0), (1708.0, 20.0)],
+                [(1708.0, 20.0), (1708.0, 1132.0)],
+                [(1708.0, 1132.0), (20.0, 1132.0)],
+                [(20.0, 1132.0), (20.0, 20.0)],
+                [(1550.0, 20.0), (1550.0, 1132.0)],
+            ] {
+                line(p(a.0, a.1), p(b.0, b.1));
+            }
+            for y in [200.0, 400.0, 600.0] {
+                line(p(1550.0, y), p(1708.0, y));
+            }
+            let [x, y] = plan;
+            for [a, b] in [
+                [(x, y), (x + 500.0, y)],
+                [(x + 500.0, y), (x + 500.0, y + 300.0)],
+                [(x + 500.0, y + 300.0), (x, y + 300.0)],
+                [(x, y + 300.0), (x, y)],
+            ] {
+                line(p(a.0, a.1), p(b.0, b.1));
+            }
+        };
+        let plans = [[100.0, 100.0], [400.0, 600.0], [800.0, 200.0], [200.0, 700.0]];
+        for (i, plan) in plans.iter().enumerate() {
+            sheet(2000.0 * i as f64, 1.0, *plan);
+        }
+        // At two thirds of the set's size, and a square sheet of another shape.
+        sheet(10_000.0, 2.0 / 3.0, [600.0, 450.0]);
+        let mut rects: Vec<[f64; 4]> = (0..4).map(|i| [2000.0 * f64::from(i), 0.0, 2000.0 * f64::from(i) + 1728.0, 1152.0]).collect();
+        rects.push([10_000.0, 0.0, 11_152.0, 768.0]);
+        let lines = SheetLines::new(&d, &rects, 1.0);
+        assert!((0..5).all(|i| lines.stripped(i)), "every sheet's template known");
+        let strip = [10_000.0 + 1500.0 * 2.0 / 3.0, -10.0, 11_160.0, 780.0];
+        assert_eq!(lines.count(4, Some(&strip)), 0, "its title block left out");
+        let plan = [10_000.0 + 590.0 * 2.0 / 3.0, 440.0 * 2.0 / 3.0, 10_000.0 + 1110.0 * 2.0 / 3.0, 760.0 * 2.0 / 3.0];
+        assert!(lines.count(4, Some(&plan)) > 10, "its plan kept");
+        let square = SheetLines::new(&d, &[rects[0], rects[1], rects[2], rects[3], [10_000.0, 0.0, 10_768.0, 768.0]], 1.0);
+        assert!(!square.stripped(4), "a sheet of another shape has none of their template");
     }
 
     /// A made-up floor's walls (inches, 150' by 100'), sampled every 6": an outline and
