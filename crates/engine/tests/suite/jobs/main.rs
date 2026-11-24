@@ -179,6 +179,7 @@ mod takeoff_windows;
 mod tradeatoms;
 mod trapezewall;
 mod trusslayout;
+mod trussprofile;
 mod typed_last;
 mod typicalfloors;
 mod ugplan;
