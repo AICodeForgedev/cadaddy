@@ -2,7 +2,8 @@
 //! hand (moved round an opening, new straight pieces copied in to close the detour) takes the
 //! run's conductors with it: every wire lies inside its run's sticks end to end, its length
 //! follows its path, and no other run's wires change. `conduit.rewire` lays one run's (or every
-//! failing run's) conductors back along its raceway.
+//! failing run's) conductors back along its raceway. A raceway that no longer joins the run's
+//! boxes leaves the wires where they were, for review (Q6861).
 
 use cadaddy_engine::Session;
 use cadaddy_engine::doc::props::{self, Prop, Props, Source};
@@ -158,18 +159,29 @@ fn a_runs_wires_follow_its_sticks_laid_round_an_opening() {
 }
 
 #[test]
-fn a_stick_moved_off_its_line_leaves_its_wires_crossing_the_gap_for_review() {
+fn a_stick_moved_off_its_line_leaves_its_wires_where_they_were_for_review() {
     let mut s = two_receptacles();
     let d = s.doc().expect("doc");
-    let (stick, run, a, _) = ceiling_stick(d);
+    let (stick, run, _, _) = ceiling_stick(d);
     let others = other_wires(d, &run);
-    // Only the stick moved down a foot: its ends stand off the sticks either side of it.
+    let built: Vec<(Handle, Vec<Vec3>, f64)> = wires_of(d, &run)
+        .iter()
+        .map(|w| {
+            let EntityKind::Mesh(m) = &w.kind else { panic!("a wire is a mesh") };
+            (w.handle, m.vertices.clone(), length(w))
+        })
+        .collect();
+    // Only the stick moved down a foot: its ends stand off the sticks either side of it, so no
+    // chain of sticks joins the run's boxes (Q6861: never a straight jump across the gap).
     s.execute("3dmove", &json!({"handles": [stick.hex()], "delta": [0.0, 0.0, -12.0]})).expect("move");
     let d = s.doc().expect("doc");
-    for w in wires_of(d, &run) {
+    for (h, body, len) in &built {
+        let w = d.model.get(*h).expect("wire");
         let p = ps(w);
         assert!(text(&p, "review").contains("not closed"), "the gap is a review on the wire: {p:?}");
-        assert!(legs(w, 3).iter().any(|(q, _)| (q.z - (a.z - 12.0)).abs() < 0.25), "the wire runs through the lowered stick");
+        let EntityKind::Mesh(m) = &w.kind else { panic!("a wire is a mesh") };
+        assert_eq!(&m.vertices, body, "the wire is left exactly where it was");
+        assert!((length(w) - len).abs() < 1e-9, "its length is unchanged: {len} -> {}", length(w));
     }
     assert_eq!(other_wires(d, &run), others, "no other run's wires changed");
     // Put back where it was: the raceway is closed again and the review goes.
