@@ -173,13 +173,13 @@ impl SheetRef {
     pub fn builds(&self) -> bool {
         self.is_plan() && building_level(&self.level)
     }
-    /// Whether it is a combined MEP sheet by its number's letters (`ME3`) or its discipline.
+    /// Whether it is a combined MEP sheet by its number's letters (`ME7`) or its discipline.
     pub fn combined(&self) -> bool {
         super::mep::linetypes::combined_discipline(&self.discipline)
             || super::mep::linetypes::combined_discipline(&cadaddy_mepfix::sheet_facts::designator_letters(&self.number))
     }
     /// The trade read on this sheet: ducts on mechanical plans, pipes on plumbing plans and on
-    /// combined MEP plans (`ME3 MEP ROOF PLAN`, Q6891: rules data `linetypes.json`).
+    /// combined MEP plans (`ME7`, Q6891: rules data `linetypes.json`).
     pub fn trade(&self) -> Option<MepKind> {
         if !self.builds() {
             return None;
@@ -551,7 +551,7 @@ fn read_sheet_with(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64, legend:
             // other piping is left to its own readers).
             let mut t = Session::empty();
             t.open_drawing(sub.clone(), &sh.number, None);
-            // A combined MEP sheet classified mechanical (`ME3`): all its sized piping.
+            // A combined MEP sheet classified mechanical (`ME7`): all its sized piping.
             let combined = sh.combined();
             match super::mep::read_with(&t, &spec, None, super::mep::PlanTitle { legend: legend.to_vec(), ..super::mep::PlanTitle::default() }) {
                 Ok((systems, runs)) => {
@@ -1737,12 +1737,12 @@ mod tests {
         }
     }
 
-    /// Q6891 (R02's MEP roof plan): a combined MEP sheet's piping is read as a plumbing plan's;
+    /// Q6891 (a combined MEP plan): a combined MEP sheet's piping is read as a plumbing plan's;
     /// a mechanical plan's gas is read where no plumbing plan of its level draws the gas, and
     /// only there (once).
     #[test]
     fn a_combined_mep_plan_is_read_for_pipe_and_a_mechanical_plans_gas_once() {
-        assert_eq!(sheet("ME3", "ME", "R", 0.0).trade(), Some(MepKind::Pipe));
+        assert_eq!(sheet("ME7", "ME", "R", 0.0).trade(), Some(MepKind::Pipe));
         assert_eq!(sheet("E1", "E", "1", 0.0).trade(), None);
         let gas = |s: &mut Session, x: f64| {
             s.execute("line", &json!({"points": [[x, 0], [x + 600.0, 0]]})).expect("line");

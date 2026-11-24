@@ -72,7 +72,7 @@
     "systems": ["G"]
   },
   "combined_disciplines": {
-    "source": "sheet designators of combined MEP sheets (`ME3 MEP ROOF PLAN`): their piping is read as a plumbing plan's (Q6891)",
+    "source": "sheet designators of combined MEP sheets (`ME7`, a combined MEP plan): their piping is read as a plumbing plan's (Q6891)",
     "codes": ["ME", "MEP", "MP", "PM"]
   }
 }

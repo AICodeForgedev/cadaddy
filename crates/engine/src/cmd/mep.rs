@@ -611,7 +611,7 @@ fn join_dashes(
     }
     let dots_between = |p: Vec2, q: Vec2| -> usize {
         let d = p.dist(q);
-        if dots.is_empty() || !(d > 1e-12) {
+        if dots.is_empty() || d.is_nan() || d <= 1e-12 {
             return 0;
         }
         let u = (q - p) * (1.0 / d);
@@ -6401,7 +6401,7 @@ mod printed_plan_tests {
         assert!((ft - 39.0).abs() < 1.5, "the broken line only: {runs:?}");
     }
 
-    /// Q6891 (09's one-pen plan): every pipe one pen, its service only in its line type. A
+    /// Q6891 (a one-pen plan): every pipe one pen, its service only in its line type. A
     /// dash-dot line is not the dashed vent's line type: tagged on three of its lines, its sizes
     /// printed alone are its service's, though the vent's tags are most of the pen's patterned
     /// lines'. A solid main broken in pieces where other lines cross it, beside the vent, is the
@@ -6454,7 +6454,7 @@ mod printed_plan_tests {
         }
     }
 
-    /// Q6891 (R07's water plan): its lines carry only sizes, and its services are its legend's
+    /// Q6891 (a water plan of sizes only): its lines carry only sizes, and its services are its legend's
     /// line types: solid the cold, dash-dot the hot, dash-dot-dot the return. Read from the
     /// legend on its sheet, or the set's legend sheet; never a line type the legend lacks.
     #[test]
@@ -6504,7 +6504,7 @@ mod printed_plan_tests {
         assert!(!runs.iter().any(|r| r.points.iter().any(|q| (q[1] - 120.0).abs() < 1.0)), "{runs:#?}");
     }
 
-    /// Q6891 (R02's underground plan): a sanitary plan's 3/4" line can't be sanitary (no
+    /// Q6891 (an underground plan): a sanitary plan's 3/4" line can't be sanitary (no
     /// drainage below a floor is under 2"): it is built as water, the design value kept beside it.
     #[test]
     fn a_line_too_small_for_drainage_is_water() {
@@ -6527,7 +6527,7 @@ mod printed_plan_tests {
         assert!(c.reason.contains("3/4\"") && c.reason.contains("2\"") && !c.rule.is_empty(), "{c:?}");
     }
 
-    /// Q6891 (R03's waste and vent plan): its heavy long-dash line is the waste below the slab,
+    /// Q6891 (a waste and vent plan): its heavy long-dash line is the waste below the slab,
     /// its thin short-dash line the vent.
     #[test]
     fn a_waste_and_vent_plans_heavy_long_dash_is_its_waste() {
