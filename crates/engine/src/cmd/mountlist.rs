@@ -324,6 +324,104 @@ fn own_values(text: &str) -> Vec<(bool, String)> {
     out
 }
 
+/// Whether a note's subject says it lists its items' heights by name (rules
+/// `devices.mount_item_lists`: `DOOR HARDWARE`).
+fn lists_items_by_name(subject: &str) -> bool {
+    names_words(subject, cadaddy_mepfix::wordrules::words("devices.mount_item_lists"))
+}
+
+/// Words that only say an item's size, not where it goes (`KICKPLATES: WIDTH = …, HEIGHT = 16"`).
+const SIZE_WORDS: &[&str] = &["WIDTH", "HEIGHT", "DEPTH", "LENGTH", "SIZE", "THICKNESS"];
+
+/// The items a note lists by name, each written `NAME = value` (`PUSH PLATES = 42"`, `PANIC EXIT =
+/// 42" CENTERLINE OF BAR`), upper case: (name, value). A sub-heading (`THRESHOLDS:`) names the
+/// items after it that have no name of their own (`STANDARD = 1/2" MAX.`); the list's own heading
+/// (`STANDARD MOUNTING HEIGHTS:`) is none. A size (`WIDTH =`, `HEIGHT =`) is no mounting height,
+/// and an accessible range (`ADA HARDWARE = 34" MIN. TO 48" MAX.`) is a check, not a value: both
+/// left out. Capped; never panics.
+fn named_items(body: &str) -> Vec<(String, String)> {
+    let u = norm(body).to_ascii_uppercase();
+    // Its clauses, each with the mark that ended it.
+    let mut clauses: Vec<(String, char)> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = u.chars().peekable();
+    let (mut p1, mut p2) = (' ', ' ');
+    while let Some(c) = chars.next() {
+        // A full stop ends a clause, not an abbreviation's (`B.O.`, `C.L.`).
+        let sentence_end = c == '.' && chars.peek().is_none_or(|n| n.is_whitespace()) && !(p1.is_ascii_alphabetic() && !p2.is_ascii_alphanumeric());
+        (p2, p1) = (p1, c);
+        if matches!(c, ',' | ';' | ':') || sentence_end {
+            clauses.push((std::mem::take(&mut cur), c));
+            if clauses.len() >= 200 {
+                break;
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.trim().is_empty() && clauses.len() < 200 {
+        clauses.push((cur, '.'));
+    }
+    let words_of = |t: &str| -> Vec<String> {
+        t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '/' || c == '&'))
+            .filter(|w| w.chars().any(|c| c.is_ascii_alphabetic()))
+            .map(str::to_string)
+            .collect()
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut group = String::new();
+    // A value runs on past a full stop or a comma until the next clause that names an item.
+    let mut open: Option<usize> = None;
+    for (text, end) in &clauses {
+        if let Some((name, value)) = text.split_once('=') {
+            open = None;
+            let name = words_of(name).join(" ");
+            let first = name.split(' ').next().unwrap_or_default();
+            let last = name.rsplit(' ').next().unwrap_or_default();
+            if first == "ADA" || SIZE_WORDS.contains(&last) {
+                continue;
+            }
+            let name = if name.is_empty() || name == "STANDARD" {
+                if group.is_empty() {
+                    continue;
+                }
+                group.clone()
+            } else if group.is_empty() {
+                name
+            } else {
+                format!("{group} {name}")
+            };
+            if out.len() < 64 {
+                out.push((name, value.trim().to_string()));
+                open = Some(out.len() - 1);
+            }
+        } else if *end == ':' {
+            open = None;
+            let w = words_of(text).join(" ");
+            // The list's own heading (`STANDARD MOUNTING HEIGHTS`) starts no group.
+            group = if w.contains("HEIGHT") || w.contains("MOUNTING") { String::new() } else { w };
+        } else if let Some(i) = open
+            && let Some((_, v)) = out.get_mut(i)
+            && v.len() < 200
+        {
+            // `42"` then `CENTERLINE OF BAR`: the same value's words.
+            v.push_str(", ");
+            v.push_str(text.trim());
+        }
+    }
+    out
+}
+
+/// Whether `text` names any of `words` (whole words, singular: `KNOBS/ LEVERS` names `LEVER`).
+pub fn names_words(text: &str, words: &[impl AsRef<str>]) -> bool {
+    let w = word_line(text);
+    words.iter().take(64).any(|x| {
+        let x = word_line(x.as_ref());
+        let x = x.trim_matches('_');
+        !x.is_empty() && w.contains(&format!("_{x}_"))
+    })
+}
+
 /// A numbered note's start: `9.WIRING …`, `3. WATER CLOSETS …` (not `1.6 GPF`).
 fn numbered(t: &str) -> bool {
     let t = t.trim_start();
@@ -471,6 +569,52 @@ pub fn read_lists_marking(texts: &[TextItem], used: &mut [bool]) -> Vec<Listed> 
             row.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
         }
         let Some(first) = rows.first() else { continue };
+        // A note listing its items by name (`DOOR HARDWARE (TO CENTER OF HARDWARE): … KNOBS/LEVERS
+        // = 40", PANIC EXIT = 42" …`): each item its own entry, under the note's subject.
+        // Its lines: a line that ends at a value (`… = 40" AFF.`) and a next one that starts an
+        // item (`DEADBOLT = 46"`) are two clauses, a name wrapped onto the next line one.
+        let mut all = String::new();
+        for r in &rows {
+            let line = r.iter().map(|t| norm(&t.value)).collect::<Vec<_>>().join(" ");
+            let starts_item = line.split_once('=').is_some_and(|(a, _)| a.chars().any(|c| c.is_ascii_alphabetic()));
+            let ended = (all.trim_end().ends_with(['"', '\'', '.']) && all.contains('=')) || (!all.contains('=') && heights_heading(&all));
+            if !all.is_empty() {
+                all.push_str(if starts_item && ended { "; " } else { " " });
+            }
+            all.push_str(&line);
+        }
+        let all_body = after_number(&all).to_string();
+        let note_subject = subject_of(all_body.split(';').next().unwrap_or_default());
+        if lists_items_by_name(&note_subject) {
+            let head_part = all_body.split([':', ';']).next().unwrap_or_default().trim().to_string();
+            // Its items: after the subject's heading (`DOOR HARDWARE (TO C.L.):`).
+            let rest = all_body.split_once(':').filter(|(a, _)| !a.contains('=')).map_or(all_body.as_str(), |(_, b)| b);
+            for (name, value) in named_items(rest) {
+                if out.len() >= MAX_ENTRIES {
+                    break;
+                }
+                let Some(inches) = pick(&dims(&value)) else { continue };
+                let own = Datum::of(&value);
+                let datum = if own == Datum::Centre { Datum::of(&head_part) } else { own };
+                out.push(Listed {
+                    subject: format!("{note_subject}: {name}"),
+                    inches: Some(inches),
+                    ada_inches: None,
+                    datum,
+                    ceiling: false,
+                    text: format!("{head_part}: {name} = {value}").chars().take(240).collect(),
+                    at: s.at,
+                });
+            }
+            if out.len() > before {
+                for i in &taken {
+                    if let Some(u) = used.get_mut(*i) {
+                        *u = true;
+                    }
+                }
+                continue;
+            }
+        }
         let head: String = first.iter().map(|t| norm(&t.value)).collect::<Vec<_>>().join(" ");
         let head_up = head.to_ascii_uppercase();
         // A list under a heading that says it lists heights: each row an item.
@@ -579,6 +723,10 @@ pub fn names_item(subject: &str, kind: &str, name: Option<&str>, mark: Option<&s
     }
     let own = format!("{} {}", kind.replace('_', " "), name.unwrap_or_default());
     let mut have = topics(&own);
+    // A door hardware list's item (`DOOR HARDWARE: PANIC EXIT`) is no exit sign or pull station.
+    if want.contains("door_hardware") && !have.contains("door_hardware") {
+        return false;
+    }
     // Its mark says what it is only when its kind says little (`CR` a card reader among the low
     // voltage outlets; a receptacle marked `TV` stays a receptacle).
     let generic = matches!(kind, "device" | "low_voltage_outlet" | "fixture" | "plumbing_fixture" | "equipment_connection");
@@ -602,6 +750,69 @@ mod tests {
 
     fn t(value: &str, x: f64, y: f64, h: f64) -> TextItem {
         TextItem { value: value.into(), at: Vec2::new(x, y), height: h, rotation: 0.0 }
+    }
+
+    /// Q6913: a note listing door hardware heights by name, wrapped over lines, gives each item
+    /// its own entry (a size or an accessible range none); a list under a heading, one item a
+    /// line, the same; a grab bar note naming fixtures (`WATER CLOSETS = 33" MIN. …`) is no list
+    /// of items by name and gives none.
+    #[test]
+    fn a_note_listing_door_hardware_by_name_gives_each_item() {
+        let lines = [
+            "6. DOOR HARDWARE (TO C.L. OF",
+            "HARDWARE): TYPICAL MOUNTING",
+            "HEIGHTS: PUSH PLATES = 44\", DOOR PULLS",
+            "= 43\", KNOBS/ LEVERS = 41\", PANIC EXIT = 39\"",
+            "CENTERLINE OF BAR, KICK PLATES: WIDTH =",
+            "LEAF LESS 2\", HEIGHT = 10\" FROM B.O. DOOR.",
+            "ADA HARDWARE = 34\" MIN. TO 48\" MAX.",
+            "7. MIRRORS (TO B.O. GLASS): STANDARD = 40\" MAX.",
+        ];
+        let texts: Vec<TextItem> = lines.iter().enumerate().map(|(i, l)| t(l, 0.0, -(i as f64) * 1.5, 1.0)).collect();
+        let l = read_lists(&texts);
+        let got: Vec<(String, Option<f64>, Datum)> = l.iter().map(|x| (x.subject.clone(), x.inches, x.datum)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("DOOR HARDWARE: PUSH PLATES".to_string(), Some(44.0), Datum::Centre),
+                ("DOOR HARDWARE: DOOR PULLS".to_string(), Some(43.0), Datum::Centre),
+                ("DOOR HARDWARE: KNOBS/ LEVERS".to_string(), Some(41.0), Datum::Centre),
+                ("DOOR HARDWARE: PANIC EXIT".to_string(), Some(39.0), Datum::Centre),
+                ("MIRRORS".to_string(), Some(40.0), Datum::Bottom),
+            ],
+            "{l:?}"
+        );
+        assert!(l.iter().any(|x| x.text.contains("PANIC EXIT = 39\"") && x.text.contains("CENTERLINE OF BAR")), "{l:?}");
+
+        // A heading, one item a line, no commas; its datum on the line.
+        let rows = ["FINISH HARDWARE MOUNTING HEIGHTS", "LEVER SETS = 40\" AFF TO C.L.", "EXIT BAR = 42\" AFF.", "DEADBOLT = 46\" AFF TO TOP"];
+        let texts: Vec<TextItem> = rows.iter().enumerate().map(|(i, l)| t(l, 0.0, -(i as f64) * 1.5, 1.0)).collect();
+        let l = read_lists(&texts);
+        let got: Vec<(String, Option<f64>, Datum)> = l.iter().map(|x| (x.subject.clone(), x.inches, x.datum)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("FINISH HARDWARE MOUNTING HEIGHTS: LEVER SETS".to_string(), Some(40.0), Datum::Centre),
+                ("FINISH HARDWARE MOUNTING HEIGHTS: EXIT BAR".to_string(), Some(42.0), Datum::Centre),
+                ("FINISH HARDWARE MOUNTING HEIGHTS: DEADBOLT".to_string(), Some(46.0), Datum::Top),
+            ],
+            "{l:?}"
+        );
+
+        // A grab bar note naming fixtures: not a door hardware list, so no fixture entries.
+        let rows = ["11. GRAB BARS - ADA (TO TOP OF BAR): WATER", "CLOSETS = 33\" MIN. TO 36\" MAX. SHOWERS =", "33\" MIN. TO 36\" MAX."];
+        let texts: Vec<TextItem> = rows.iter().enumerate().map(|(i, l)| t(l, 0.0, -(i as f64) * 1.5, 1.0)).collect();
+        assert!(read_lists(&texts).iter().all(|x| !x.subject.contains("CLOSET") && !x.subject.contains("SHOWER")), "{:?}", read_lists(&texts));
+    }
+
+    /// A door hardware list's item is no exit sign, pull station or lever-flushed fixture.
+    #[test]
+    fn a_door_hardware_entry_names_no_device() {
+        assert!(!names_item("DOOR HARDWARE: PANIC EXIT", "exit_sign", Some("EXIT SIGN"), None));
+        assert!(!names_item("DOOR HARDWARE: PULL HANDLES", "pull_station", Some("MANUAL PULL STATION"), None));
+        assert!(names_item("FIRE ALARM PULL STATIONS", "pull_station", Some("MANUAL PULL STATION"), None));
+        assert!(names_words("KNOBS/ LEVERS", &["LEVER"]));
+        assert!(!names_words("CLEVER LEVERAGE", &["LEVER"]));
     }
 
     #[test]
