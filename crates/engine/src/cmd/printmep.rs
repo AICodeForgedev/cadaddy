@@ -562,6 +562,9 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
                 }
                 Err(e) => read.warnings.push(format!("{}: the appliance vent reader failed: {e}", sh.number)),
             }
+            // The terminations its notes name at its ducts' open ends (Q6918): a keynote or a
+            // plan note naming a wall cap, dryer hood or intake hood there (TYP: its like ends).
+            m.equipment.extend(duct_end_notes(&sub, &m, &level, &sh.number, sheet_upf));
             m
         }
         _ => {
@@ -684,6 +687,37 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
         ));
     }
     (mep, read)
+}
+
+/// The terminations a mechanical plan's notes name at the open ends of the ducts read off it
+/// (`mep`, sheet units), as [`super::ductcaps::read_notes`] reads them: its keynotes at their
+/// markers and its plan notes. None where no note of the sheet names a termination.
+pub(crate) fn duct_end_notes(sub: &Drawing, mep: &Mep, level: &str, sheet: &str, upf: f64) -> Vec<cadaddy_walk3d::MepEquipment> {
+    let r = super::ductcaps::rules();
+    if mep.runs.is_empty() {
+        return Vec::new();
+    }
+    let texts = cadaddy_mepfix::sheet_facts::texts(sub);
+    let lists = super::keynotes::lists(&texts);
+    let keyed_notes = lists.iter().any(|l| l.notes.iter().any(|n| r.names_termination(&n.text)));
+    if !keyed_notes && !texts.iter().any(|t| r.names_termination(&t.value)) {
+        return Vec::new();
+    }
+    let (segs, boxes, rounds) = super::guided::keynote_marker_shapes(sub, &texts);
+    let mut keyed: Vec<(String, String, [f64; 2])> = Vec::new();
+    for (li, list) in lists.iter().enumerate() {
+        if !list.notes.iter().any(|n| r.names_termination(&n.text)) {
+            continue;
+        }
+        for (number, at) in super::keynotes::owned_tags(&texts, &segs, &boxes, &rounds, &lists, li) {
+            if let Some(n) = list.notes.iter().find(|n| n.number == number) {
+                keyed.push((number, n.text.clone(), at));
+            }
+        }
+    }
+    let areas: Vec<[f64; 4]> = lists.iter().map(|l| l.area).collect();
+    let notes = super::ductcaps::end_notes(&texts, &segs, &keyed, &areas);
+    super::ductcaps::read_notes(&notes, &mep.runs, &mep.systems, level, sheet, upf)
 }
 
 /// Read every mechanical plan's ducts and plumbing plan's pipes among `sheets` of `d` (`upf`

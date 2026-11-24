@@ -2986,14 +2986,20 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                     (None, Some(r)) => r.to_string(),
                     (None, None) => st(&e, "size"),
                 },
-                // Called by the one-line, placed by rule: derived (Q6216).
-                made: if oneline.is_some() { "derived" } else { "" },
+                // Called by the one-line, placed by rule: derived (Q6216); else what the piece
+                // says of itself (a duct's termination no plan draws, Q6918).
+                made: if oneline.is_some() { "derived" } else { made_of(&st(&e, "made")) },
                 unit: "each",
                 net: 1.0,
                 status: "firm",
                 level: st(&e, "level"),
                 elements: vec![st(&e, "tag")].into_iter().filter(|t| !t.is_empty()).collect(),
-                product: equipment_products.get(&st(&e, "tag")).cloned().unwrap_or_default(),
+                // Its built element's product, else the one its note or schedule row names.
+                product: equipment_products.get(&st(&e, "tag")).cloned().unwrap_or_else(|| Product {
+                    catalog: prop("PRODUCT"),
+                    source: if prop("PRODUCT").is_empty() { String::new() } else { prop("PRODUCT_SOURCE") },
+                    ..Product::default()
+                }),
                 ..Line::default()
             },
         );
