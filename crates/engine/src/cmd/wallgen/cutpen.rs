@@ -169,7 +169,7 @@ pub(super) fn drop_light_pen(
     if !(2..=MAX_WALLS).contains(&n) || droppable == 0 || !sizes.iter().all(|v| v.is_finite() && *v >= 0.0) || z.k <= 0.0 || z.room_side <= 0.0 {
         return (0, 0.0, 0);
     }
-    if !(share.is_finite() && share > 0.0 && share <= 1.0) || !segs.iter().any(|s| s.weight > 0) {
+    if !(share.is_finite() && share > 0.0 && share <= 1.0 && segs.iter().any(|s| s.weight > 0)) {
         return (0, 0.0, 0);
     }
     let max_thick = walls.iter().map(|w| w.thickness).filter(|t| t.is_finite()).fold(0.0f64, f64::max);
