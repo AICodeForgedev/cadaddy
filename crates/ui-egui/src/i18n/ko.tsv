@@ -3557,3 +3557,4 @@ menu	Modify	수정
 	`plane` is xy, yz or zx	`plane`은(는) xy, yz 또는 zx입니다
 	give `axis` or `plane`, not both	`axis` 또는 `plane` 중 하나만 지정하십시오
 	Rewire Run	배관 경로 재배선
+	Read Insulation and Hanger Specifications	단열재 및 행거 사양 읽기

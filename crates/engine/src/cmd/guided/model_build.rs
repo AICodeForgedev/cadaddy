@@ -1679,11 +1679,33 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     let (found_schedule, schedule_pages) = find_plumbing_schedule(s.doc()?, job);
     // The rough-in table beside it: what sizes a fixture's waste and vent filled in.
     let rough_in = found_schedule.as_ref().map(|(_, page, _)| rough_in_table(job, page)).unwrap_or_default();
-    let schedule = found_schedule.map(|(sch, _, _)| sch);
+    let mut schedule = found_schedule.map(|(sch, _, _)| sch);
+    let schedule_read = schedule.is_some();
     let mut fixtures_read = match &schedule {
         Some(sch) => format!("the plumbing fixture schedule lists {} tags", sch.rows.len()),
         None => format!("no plumbing fixture schedule was found ({schedule_pages} pages looked at)"),
     };
+    // A plumbing plan's fixture tag no schedule row is read for still builds its fixture (Q6878):
+    // its letters name it by the trade's abbreviations (rules data; the plan's own note first),
+    // made inferred. The devices stage read them, so its fixtures are among the devices it counts
+    // (Q6916); their rows join the schedule here, naming, fitting and connecting those fixtures.
+    // A mark the equipment schedules read since list is that equipment's, not a fixture.
+    let prefix_rows = plan_tag_rows_for_build(s, job);
+    if !prefix_rows.rows.is_empty() {
+        let mut by: BTreeMap<String, usize> = BTreeMap::new();
+        for r in &prefix_rows.rows {
+            *by.entry(r.fixture.to_ascii_lowercase()).or_default() += 1;
+        }
+        progress_line(&format!(
+            "  plumbing fixture tags no schedule row is read for, named by their letters ({TAG_PREFIX_BASIS}; inferred; read by the devices stage): {} tags {by:?}",
+            prefix_rows.rows.len()
+        ));
+        fixtures_read = format!("{fixtures_read}; {} plan tags no schedule row lists named by their letters", prefix_rows.rows.len());
+        match &mut schedule {
+            Some(sch) => sch.rows.extend(prefix_rows.rows.iter().cloned()),
+            None => schedule = Some(cadaddy_mepfix::fixture_schedule::FixtureSchedule { rows: prefix_rows.rows.clone(), ..Default::default() }),
+        }
+    }
     // The typical rooms' plans' marks the device reading left (symbols drawn loose, circuit labels
     // and switch designations no read device took): devices of the job's like the rest, so they
     // go into every room of the type and Validate expects them there (Q6159).
@@ -1820,10 +1842,16 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // its tag (recorded on the model's fixtures once they are in it).
     let mut fixture_fits: Vec<super::fixturefit::Fit> = Vec::new();
     if let Some(sch) = &schedule {
-        let (fixtures, left) = plumbing_fixtures_in(s.doc()?, job, sch, &sheet_views);
+        // The schedule's own rows: the plan tags' fixtures are the devices stage's already (Q6916).
+        let read_rows = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
+            rows: sch.rows.iter().filter(|r| !prefix_rows.basis.contains_key(&r.tag)).cloned().collect(),
+            ..sch.clone()
+        };
+        let (fixtures, left) =
+            if read_rows.rows.is_empty() { (Vec::new(), Vec::new()) } else { plumbing_fixtures_in(s.doc()?, job, &read_rows, &sheet_views) };
         progress_line(&format!(
             "  plumbing fixture schedule: {} tags; fixtures the plumbing plans tag: {}; tags that are no fixture (in a riser, isometric, schedule or detail view; a keynote's marker): {}",
-            sch.rows.len(),
+            read_rows.rows.len(),
             fixtures.len(),
             left.len()
         ));
@@ -1865,7 +1893,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         }
         all_devices.extend(fixtures);
     }
-    if schedule.is_none() {
+    if !schedule_read {
         progress_line(&format!("  plumbing fixture schedule: none found on {schedule_pages} pages looked at"));
         // A sheet titled for it that prints it as a picture: asked at the agent checkpoint.
         let asked = picture_plumbing_schedules(job);
@@ -2678,8 +2706,27 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         }
         // A floor with no water plan: the water its derived mains don't reach, inferred from its
         // fixtures and its rooms' branches.
+        // Where the building stands: no pipe is inferred to a fixture read outside it (Q6883).
+        // (The shells the build traced: the spec holds them only once `model.build` has run.)
+        let footprint = match super::bspec::current(s, "bim_build") {
+            Ok((sp, true)) => {
+                let (shell, found) = match &shells {
+                    Some(sh) => (sh.clone(), circulation.clone()),
+                    None => {
+                        let (sh, found, _) = building_shells(s, &sp, job);
+                        (sh, found)
+                    }
+                };
+                match s.doc() {
+                    Ok(d) => BuildingFootprint::of_shells(d, &sp, &shell, &found),
+                    Err(_) => BuildingFootprint::none(),
+                }
+            }
+            _ => BuildingFootprint::none(),
+        };
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let inferred = infer_missing_water(job, &mut sp, &no_water_levels, &fed_water, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
+            let inferred =
+                infer_missing_water(job, &mut sp, &footprint, &no_water_levels, &fed_water, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if inferred.as_object().is_some_and(|o| !o.is_empty()) {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
@@ -2687,7 +2734,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         // The rest of the fill-in pass (Q6216): each fixture's waste and vent no drain or vent
         // line of its floor reaches, each air terminal no duct of its system reaches.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let filled = fill_in_rest(job, &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
+            let filled = fill_in_rest(job, &mut sp, &footprint, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if filled.get("runs").and_then(Value::as_u64).unwrap_or(0) > 0 {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
@@ -2747,12 +2794,33 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             // connection, and up through the roof, before the fixtures' vents look for them.
             let vents = super::plumbing::vent_stacks(&mut sp, &same_storey);
             progress_line(&format!("  vent stacks: {vents}"));
-            let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in, &slopes);
+            let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &footprint, &devices, &fixture_fits, schedule.as_ref(), &rough_in, &slopes);
             let bases = super::plumbing::vent_stack_bases(&mut sp, &same_storey);
             progress_line(&format!("  vent stack branches and bases: {bases}"));
             vent_stack_finding(job, &vents, &bases);
             s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             progress_line(&format!("  fixture legs (vertical pipe from each fixture's rough-in to its runs): {legs}"));
+            // What of the plumbing was inferred, and why (Q6883).
+            let inferred = inferred_pipe_report(&sp);
+            progress_line(&format!("  inferred plumbing pipe (ft): {inferred}"));
+            if inferred["vertical_ft"].as_f64().unwrap_or(0.0) + inferred["horizontal_ft"].as_f64().unwrap_or(0.0) > 0.0 {
+                job.add_finding(
+                    StageName::BimBuild,
+                    &format!(
+                        "Plumbing pipe inferred: {:.0} ft vertical, {:.0} ft horizontal",
+                        inferred["vertical_ft"].as_f64().unwrap_or(0.0),
+                        inferred["horizontal_ft"].as_f64().unwrap_or(0.0)
+                    ),
+                    &format!(
+                        "Marked inferred, never reported as drawn. Vertical by system {} and by reason {}; horizontal by system {} and by reason {}",
+                        inferred["vertical_by_system"], inferred["vertical_by_reason"], inferred["horizontal_by_system"], inferred["horizontal_by_reason"]
+                    ),
+                    1,
+                    vec!["Check the inferred horizontal pipe against the plumbing plans: a line they draw is inferred only as the fixtures' legs and arms".into()],
+                    None,
+                    false,
+                );
+            }
             let check = super::plumbing::slope_check(&sp, &slopes);
             progress_line(&format!("  gravity pipe falls checked: {check}"));
             slope_findings(job, &falls, &check);
@@ -2960,7 +3028,13 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 if let Some(sch) = &schedule
                     && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
                 {
-                    let n = super::readers::plumbing_onto_fixtures(&mut sp, &sch.rows);
+                    let n = super::readers::plumbing_onto_fixtures(&mut sp, &sch.rows, &prefix_rows.basis);
+                    // One RFI for the tags no schedule row was read for (Q6878).
+                    if n > 0
+                        && let Some(id) = prefix_rows_rfi(&mut sp, &prefix_rows)
+                    {
+                        progress_line(&format!("  plumbing fixture tags with no schedule row asked by {id}: {}", prefix_rows.rows.len()));
+                    }
                     if n > 0 {
                         s.doc_mut()?.building_spec = Some(sp.to_json()).into();
                         progress_line(&format!("  plumbing fixtures named by the schedule: {n}"));
@@ -3259,6 +3333,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // The specification's wiring methods by area, minimum raceway and circuits per homerun: what
     // the build routes the circuits by (Q6152).
     route_methods_step(s, job, &scope_docs);
+    // The specifications' insulation schedules and hanger tables (Q6868): what the build lays
+    // on every pipe and duct.
+    crate::cmd::pipeaccess::job_step(s, &job_specs(job));
     // The documents' low-voltage pathways (Q6203): what the build routes each outlet's by.
     lv_pathways_step(s, job, &scope_docs);
     // The slab level's drains its plans give no height (Q6148): under its floor to the building
@@ -4537,6 +4614,55 @@ pub(super) fn short_walls_check(s: &Session, job: &mut GuidedJob, result: &mut V
         result["levels_too_small"] = json!(said);
     }
     Ok(())
+}
+
+/// The plan-tag rows the devices stage read ([`GuidedJob::plan_tag_fixtures`], Q6916) for the
+/// BIM build, the fates of their marks noted (the build's fates start afresh): each fixture
+/// built, each tag left out. A mark the building spec schedules by now (the equipment schedules
+/// the build reads after the devices stage) is that equipment's: its inferred fixtures are left
+/// out of the devices, said so, and its row dropped.
+pub(super) fn plan_tag_rows_for_build(s: &Session, job: &mut GuidedJob) -> TagPrefixRows {
+    let mut rows = TagPrefixRows::from_job(&job.plan_tag_fixtures);
+    if rows.rows.is_empty() {
+        return rows;
+    }
+    let scheduled = super::bspec::current(s, "bim_build").map(|(sp, _)| spec_scheduled_marks(&sp)).unwrap_or_default();
+    let gone: BTreeSet<String> = rows.rows.iter().map(|r| r.tag.clone()).filter(|t| scheduled.contains(&t.trim().to_ascii_uppercase())).collect();
+    if !gone.is_empty() {
+        let is_gone = |dv: &super::readers::ReadDevice| super::plumbing_kind(dv) && dv.made == "inferred" && gone.contains(&dv.tag);
+        let handles: Vec<(String, String)> = job.devices.iter().filter(|dv| is_gone(dv)).map(|dv| (dv.handle.clone(), dv.tag.clone())).collect();
+        job.devices.retain(|dv| !is_gone(dv));
+        for (h, tag) in &handles {
+            fate(
+                job,
+                h,
+                MarkFate::not_object(&format!("{tag} is a mark the equipment schedules list: that equipment, not a fixture its letters name")),
+            );
+        }
+        rows.rows.retain(|r| !gone.contains(&r.tag));
+        rows.basis.retain(|t, _| !gone.contains(t));
+        rows.sheets.retain(|t, _| !gone.contains(t));
+        progress_line(&format!(
+            "  plumbing fixture tags the equipment schedules list, left to that equipment: {} tags, {} fixtures out of the devices",
+            gone.len(),
+            handles.len()
+        ));
+    }
+    let built: Vec<(String, String)> = job
+        .devices
+        .iter()
+        .filter(|dv| super::plumbing_kind(dv))
+        .filter_map(|dv| rows.basis.get(&dv.tag).map(|why| (dv.handle.clone(), format!("a plumbing fixture tag ({}): {why}", dv.tag))))
+        .collect();
+    for (h, why) in &built {
+        fate(job, h, MarkFate::object("plumbing fixture", why));
+    }
+    let left = job.plan_tag_left.clone();
+    for [handle, kept, why] in &left {
+        let f = if kept.is_empty() { MarkFate::not_object(why) } else { MarkFate::duplicate("plumbing fixture", kept, why) };
+        fate(job, handle, f);
+    }
+    rows
 }
 
 /// Most marks the build notes a fate for.
@@ -6015,6 +6141,7 @@ pub(super) fn gear_space_finding(job: &mut GuidedJob, g: &Value, when: &str) {
 pub(super) fn fill_in_rest(
     job: &mut GuidedJob,
     sp: &mut cadaddy_walk3d::BuildingSpec,
+    fp: &BuildingFootprint,
     devices: &[super::readers::ReadDevice],
     fits: &[super::fixturefit::Fit],
     schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
@@ -6030,6 +6157,10 @@ pub(super) fn fill_in_rest(
     // copies set into the rooms of their type), and a read one no tag stands for.
     let mut floors: BTreeMap<String, (String, Vec<super::fillin::FixtureAt>)> = BTreeMap::new();
     for (level, tag, at) in super::fillin::built_fixtures(sp, devices).into_iter().take(100_000) {
+        // Outside the building: misplaced, nothing inferred to it (Q6883).
+        if fp.outside_ft(&level, at).is_some() {
+            continue;
+        }
         let key = storey_key(&level);
         let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
         let words = row.map_or_else(|| tag.clone(), |r| format!("{tag} {} {}", r.fixture, r.description));
@@ -6062,6 +6193,13 @@ pub(super) fn fill_in_rest(
     let mut per_floor = serde_json::Map::new();
     for (key, (level, fixtures)) in &floors {
         let on: Vec<&cadaddy_walk3d::MepRun> = sp.mep.runs.iter().filter(|r| storey_key(&r.level) == *key).collect();
+        // A line a plan of the floor draws: only each fixture's leg and arm to it (Q6883).
+        let drawn = super::waterfill::drawn_systems(on.iter().copied());
+        let fixtures: Vec<super::fillin::FixtureAt> = fixtures
+            .iter()
+            .map(|f| super::fillin::FixtureAt { lines: f.lines.iter().filter(|l| !drawn.contains(*l)).cloned().collect(), ..f.clone() })
+            .collect();
+        let fixtures = &fixtures;
         let mut here = serde_json::Map::new();
         for rule in &rules {
             let vents = if rule.systems.iter().any(|s| drains.contains(s)) { Vec::new() } else { drains.clone() };

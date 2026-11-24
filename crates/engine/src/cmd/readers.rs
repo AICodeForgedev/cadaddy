@@ -1204,13 +1204,26 @@ pub(crate) fn legend_onto_devices(sp: &mut cadaddy_walk3d::BuildingSpec, designa
 /// The plumbing fixture schedule onto the model's plumbing fixtures: each one's item (its
 /// fixture and tag, `lavatory P-2`), fixture, maker and model, from the schedule. The fixtures
 /// named.
-pub(crate) fn plumbing_onto_fixtures(sp: &mut cadaddy_walk3d::BuildingSpec, rows: &[cadaddy_mepfix::fixture_schedule::ScheduledFixture]) -> usize {
+pub(crate) fn plumbing_onto_fixtures(
+    sp: &mut cadaddy_walk3d::BuildingSpec,
+    rows: &[cadaddy_mepfix::fixture_schedule::ScheduledFixture],
+    inferred: &std::collections::BTreeMap<String, String>,
+) -> usize {
     let mut n = 0usize;
     for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && t.kind == "plumbing_fixture").take(MAX_DEVICES) {
         let mark = t.fields.get("type").map_or_else(String::new, |f| f.value.trim().to_string());
         let Some(row) = rows.iter().find(|r| r.tag == mark) else { continue };
-        t.set("device_type", format!("{} {mark}", row.fixture.to_ascii_lowercase()), "schedule");
-        t.set("fixture", row.fixture.clone(), "schedule");
+        // A row no schedule gave (its tag's letters named it, Q6878): the rule's, said so.
+        let source = match inferred.get(&mark) {
+            Some(why) => {
+                t.set("made", cadaddy_walk3d::Made::Inferred.as_str(), "rule");
+                t.set("basis", why.clone(), "rule");
+                "rule"
+            }
+            None => "schedule",
+        };
+        t.set("device_type", format!("{} {mark}", row.fixture.to_ascii_lowercase()), source);
+        t.set("fixture", row.fixture.clone(), source);
         for (k, v) in [("manufacturer", &row.manufacturer), ("model", &row.model)] {
             if !v.is_empty() {
                 t.set(k, v.clone(), "schedule");
@@ -2361,7 +2374,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(super::plumbing_onto_fixtures(&mut sp, &rows), 2);
+        assert_eq!(super::plumbing_onto_fixtures(&mut sp, &rows, &Default::default()), 2);
         let field = |id: &str, k: &str| sp.tags.iter().find(|t| t.id == id).and_then(|t| t.fields.get(k)).map(|f| f.value.clone());
         assert_eq!(field("device:Level 2:10.0,10.0", "device_type").as_deref(), Some("lavatory P-2"));
         assert_eq!(field("device:Level 2:10.0,10.0", "model").as_deref(), Some("447961"));

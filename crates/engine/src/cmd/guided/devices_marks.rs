@@ -46,6 +46,10 @@ pub(super) struct DeviceCensus {
     /// Every type the loaded legends and schedules list, and how many tables listed them.
     pub(super) legend_types: std::collections::BTreeSet<String>,
     pub(super) legend_tables: usize,
+    /// Every mark the loaded legends and schedules list, devices or not (a casework and plumbing
+    /// fixture schedule's water heater on an architectural sheet, which types no device): a
+    /// plan's tag of one is that row's, never a fixture its letters name (Q6916).
+    pub(super) listed_marks: std::collections::BTreeSet<String>,
     /// Each device counted in `by_type`, for the model.
     pub(super) placed: Vec<super::readers::ReadDevice>,
     /// What each symbol (and each switch designation read as a switch) is, by its handle: the
@@ -302,6 +306,7 @@ pub(super) fn device_census(
         };
         c.legend_tables += l.regions.len();
         c.legend_types.extend(l.types.iter().cloned());
+        c.listed_marks.extend(l.types.iter().chain(l.rows.keys()).chain(l.marks.iter()).map(|t| t.trim().to_ascii_uppercase()));
         legends.push(l);
     }
     // A luminaire schedule read by its grid lists its types too, wherever it is printed (an
@@ -334,6 +339,7 @@ pub(super) fn device_census(
             }
             c.legend_tables += 1;
             c.legend_types.extend(schedule.types.iter().cloned());
+            c.listed_marks.extend(schedule.types.iter().map(|t| t.trim().to_ascii_uppercase()));
             l.types.extend(schedule.types);
             l.regions.extend(schedule.regions);
             // The grid's row over a row the legend reader took from the same table.
@@ -430,7 +436,7 @@ pub(super) fn device_census(
                 .iter()
                 .map(|(k, v)| (k.trim().to_ascii_uppercase(), device_types::LegendRow { table: table.clone(), description: v.clone() }))
                 .collect();
-            let mut l = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows };
+            let mut l = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, marks: BTreeSet::new() };
             if !draws_devices(&sheet_discipline(job, &sheet)) {
                 device_rows_only(&mut l);
             }
@@ -448,7 +454,7 @@ pub(super) fn device_census(
             }
             let rows: BTreeMap<String, device_types::LegendRow> =
                 l.rows.iter().filter(|(_, r)| super::lightsched::is_luminaire_title(&r.table, true)).map(|(k, r)| (k.clone(), r.clone())).collect();
-            (sheet.clone(), Legend { types: rows.keys().cloned().collect(), regions: l.regions.clone(), rows })
+            (sheet.clone(), Legend { types: rows.keys().cloned().collect(), regions: l.regions.clone(), rows, marks: l.marks.clone() })
         })
         .collect();
     for (_, l) in for_electrical.iter().chain(answered.iter()) {
@@ -1676,6 +1682,55 @@ pub(super) fn device_census(
     c
 }
 
+/// The plan-tag fixtures the devices stage reads ([`plan_tag_fixtures`]): the rows, the fixtures
+/// and the tags left out (handle, kept handle, why).
+pub(super) struct PlanTagDevices {
+    pub(super) rows: TagPrefixRows,
+    pub(super) fixtures: Vec<super::readers::ReadDevice>,
+    pub(super) left: Vec<[String; 3]>,
+}
+
+/// The marks a plan tag's letters never name a fixture for: every mark the set's read legends
+/// and schedules list (any trade's, device or not: a casework and plumbing fixture schedule's
+/// water heater row), every plumbing fixture the census read, the plumbing fixture schedule's rows and what the
+/// building spec already schedules (its equipment, fixture and air device schedules).
+pub(super) fn plan_tag_known(s: &Session, job: &GuidedJob, census: &DeviceCensus) -> Result<BTreeSet<String>> {
+    let mut known: BTreeSet<String> = census.legend_types.iter().map(|t| t.trim().to_ascii_uppercase()).collect();
+    known.extend(census.listed_marks.iter().cloned());
+    // A fixture read already (a schedule typed it): building it again would double it. Another
+    // trade's device of the same mark on a plumbing plan is left to the build, where the plumbing
+    // fixture's mark wins (`others_mark`).
+    known.extend(census.placed.iter().filter(|dv| plumbing_kind(dv)).map(|dv| dv.tag.trim().to_ascii_uppercase()));
+    if let (Some((sch, _, _)), _) = find_plumbing_schedule(s.doc()?, job) {
+        known.extend(sch.rows.iter().flat_map(|r| cadaddy_mepfix::fixture_schedule::tags_of(&r.tag)).map(|t| t.to_ascii_uppercase()));
+    }
+    if let Ok((sp, _)) = super::bspec::current(s, "bim_build") {
+        known.extend(spec_scheduled_marks(&sp));
+    }
+    known.retain(|t| !t.is_empty());
+    Ok(known)
+}
+
+/// The marks the building spec schedules: its equipment's tags, its fixture and air device
+/// schedules' (upper case).
+pub(super) fn spec_scheduled_marks(sp: &cadaddy_walk3d::BuildingSpec) -> BTreeSet<String> {
+    sp.mep
+        .equipment
+        .iter()
+        .map(|e| e.tag.trim().to_ascii_uppercase())
+        .chain(sp.mep.fixture_schedule.iter().map(|t| t.tag.trim().to_ascii_uppercase()))
+        .chain(sp.mep.air_device_schedule.iter().map(|t| t.tag.trim().to_ascii_uppercase()))
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// The devices stage's plan-tag fixtures (Q6916): [`plan_tag_fixtures`] with [`plan_tag_known`].
+pub(super) fn plan_tag_devices(s: &Session, job: &GuidedJob, census: &DeviceCensus) -> Result<PlanTagDevices> {
+    let known = plan_tag_known(s, job, census)?;
+    let (rows, fixtures, left) = plan_tag_fixtures(s.doc()?, job, &known);
+    Ok(PlanTagDevices { rows, fixtures, left })
+}
+
 /// Whether `dv` is a plumbing fixture (or stack) by the kind its schedule row gave it.
 pub(super) fn plumbing_kind(dv: &super::readers::ReadDevice) -> bool {
     dv.kind == "plumbing fixture" || dv.kind == "plumbing stack"
@@ -2461,6 +2516,36 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
     if merged > 0 {
         results["identity"] = json!({"devices_merged": merged});
     }
+    // The plumbing plans' fixture tags no schedule row lists, built by their letters (Q6878):
+    // devices this stage reads and counts like the rest (Q6916), so the model's fixtures and the
+    // stage's count are one reading. Not a mark the set's read schedules, legends or equipment
+    // name, nor one read as a device already.
+    let plan_tags = plan_tag_devices(s, job, &census)?;
+    if !plan_tags.fixtures.is_empty() || !plan_tags.left.is_empty() {
+        let mut by: BTreeMap<String, usize> = BTreeMap::new();
+        for r in &plan_tags.rows.rows {
+            *by.entry(r.fixture.to_ascii_lowercase()).or_default() += 1;
+        }
+        progress_line(&format!(
+            "  plumbing fixture tags no schedule row is read for, named by their letters ({TAG_PREFIX_BASIS}; inferred): {} tags {by:?}; letters a plan's note names: {:?}; fixtures {}, tags left out {}",
+            plan_tags.rows.rows.len(),
+            plan_tags.rows.noted,
+            plan_tags.fixtures.len(),
+            plan_tags.left.len()
+        ));
+        results["plan_tag_fixtures"] = json!({
+            "tags": plan_tags.rows.rows.iter().map(|r| json!({"tag": r.tag, "fixture": r.fixture})).collect::<Vec<_>>(),
+            "fixtures": plan_tags.fixtures.len(),
+            "left_out": plan_tags.left.len(),
+            "made": "inferred",
+        });
+    }
+    for dv in &plan_tags.fixtures {
+        *census.by_type.entry(dv.tag.clone()).or_default() += 1;
+    }
+    census.placed.extend(plan_tags.fixtures);
+    job.plan_tag_fixtures = plan_tags.rows.to_job();
+    job.plan_tag_left = plan_tags.left;
     results["circuit_tagged_symbols"] = json!(census.circuit);
     results["circuit_tagged_retyped"] = json!(census.retyped);
     results["luminaires_by_mark_alone"] = json!(census.lone_marks);

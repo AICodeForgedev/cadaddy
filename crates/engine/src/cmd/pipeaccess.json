@@ -1,0 +1,86 @@
+{
+  "_comment": "Pipe and duct insulation, pipe hangers and riser clamps (Q6868). What the specifications' insulation schedules and hanger tables are read by, and the code's and the trade's values where the documents are silent. Every value a document gives wins over these; each built piece says which it came from.",
+  "pipe_access": {
+    "spec_files": {
+      "_comment": "Of a folder of specification files, those read: the file name's first digits (CSI sections). Fire suppression (21), plumbing (22), HVAC (23).",
+      "prefixes": ["21", "22", "23"],
+      "max_files": 120
+    },
+    "insulation": {
+      "_comment": "An insulation schedule is an article whose title has one of `schedule_words`; one whose title has an `outdoor_words` word is for piping or ducts outdoors (not laid indoors). A schedule heading with a `local_words` word applies to part of a service only (exposed stops at fixtures, drains near a condensate outlet): not laid service-wide, listed in the report. Among the materials a heading lists ('one of the following'), the first is laid (the contractor's option; the usual), the rest noted.",
+      "schedule_words": ["schedule"],
+      "outdoor_words": ["outdoor", "outside", "exterior", "aboveground, outdoor", "underground"],
+      "local_words": ["exposed", "within", "stops", "traps", "floor drain", "disabilities", "accessible", "fixture", "equipment drain", "receiving"],
+      "duct_section_words": ["duct"],
+      "pipe_section_words": ["piping", "pipe"],
+      "concealed_words": ["concealed"],
+      "exposed_words": ["exposed"],
+      "lined_words": ["lined", "liner"],
+      "duct_types": {
+        "supply": ["supply"],
+        "return": ["return"],
+        "exhaust": ["exhaust", "relief"],
+        "outside_air": ["outdoor", "outside", "ventilation air", "makeup", "make-up", "doas", "fresh air"]
+      },
+      "duct_types_default": ["supply", "outside_air"],
+      "duct_types_default_basis": "trade practice and the energy code (ASHRAE 90.1 6.4.4.1.2, IECC C403.12.1): a duct insulation schedule that names no air system is laid on the supply and outdoor-air ducts; return and exhaust in conditioned space are not wrapped",
+      "code_defaults": [
+        {"service": "hot", "thickness_in": 1.0, "material": "glass fiber pipe insulation", "basis": "code: service hot-water piping is insulated (IECC C404.4; ASHRAE 90.1 Table 6.8.3: 1 in for service water heating), laid where no document schedules it"}
+      ]
+    },
+    "hangers": {
+      "_comment": "Pipe hangers along each straight piece above the floor (none in the ground or the slab), at the spacing the specifications' tables give for the pipe's material and size, else the code's table; one within `near_fitting_ft` of each end of a piece (its elbows, tees and connections), the rest evenly between. A pipe's material: the first named in its service's piping section ('shall be one of the following: 1. Hard copper tube ...'), else `default_material`.",
+      "near_fitting_ft": 1.0,
+      "near_fitting_basis": "trade practice (MSS SP-58; the hanger specification's attachments at changes in direction): a hanger within 1 ft of each change in direction and each end",
+      "min_piece_ft": 0.5,
+      "section_services": [
+        {"words": ["domestic water", "potable water"], "services": ["cold", "hot"]},
+        {"words": ["sanitary", "soil", "waste and vent"], "services": ["sanitary", "vent"]},
+        {"words": ["storm"], "services": ["storm"]},
+        {"words": ["natural-gas", "natural gas", "fuel gas", "fuel-gas"], "services": ["gas"]},
+        {"words": ["refrigerant"], "services": ["refrigerant"]},
+        {"words": ["hydronic", "chilled water", "heating water"], "services": ["hydronic"]},
+        {"words": ["condensate"], "services": ["condensate"]},
+        {"words": ["sprinkler", "standpipe", "fire-suppression", "fire suppression"], "services": ["fire"]}
+      ],
+      "materials": [
+        {"key": "cpvc", "words": ["cpvc"]},
+        {"key": "pex", "words": ["pex"]},
+        {"key": "copper", "words": ["copper"]},
+        {"key": "pvc", "words": ["abs and pvc", "pvc", "abs"]},
+        {"key": "cast_iron", "words": ["cast-iron", "cast iron", "hubless"]},
+        {"key": "steel", "words": ["steel", "black iron", "galvanized"]}
+      ],
+      "application_words": ["aboveground", "above ground", "above-ground", "piping", "shall be"],
+      "default_material": {
+        "cold": "copper", "hot": "copper", "sanitary": "pvc", "vent": "pvc", "storm": "pvc", "gas": "steel",
+        "fire": "steel", "refrigerant": "copper", "condensate": "pvc", "hydronic": "steel", "mechanical": "steel", "": "steel"
+      },
+      "default_material_basis": "trade practice: the usual material of the service where no specification names it",
+      "code": {
+        "_comment": "Maximum hanger spacing, feet, horizontal by the largest size (inches) of each row, and vertical (IPC Table 308.5; NFPA 13 for steel sprinkler pipe).",
+        "source": "code: IPC Table 308.5 (hanger spacing)",
+        "tables": {
+        "copper": {"horizontal": [[1.25, 6.0], [99.0, 10.0]], "vertical_ft": 10.0},
+        "cpvc": {"horizontal": [[1.0, 3.0], [99.0, 4.0]], "vertical_ft": 10.0},
+        "pex": {"horizontal": [[99.0, 2.67]], "vertical_ft": 10.0},
+        "pvc": {"horizontal": [[99.0, 4.0]], "vertical_ft": 10.0},
+        "cast_iron": {"horizontal": [[99.0, 5.0]], "vertical_ft": 15.0},
+        "steel": {"horizontal": [[99.0, 12.0]], "vertical_ft": 15.0}
+        }
+      },
+      "rod_in": [[2.0, 0.375], [3.5, 0.5], [5.0, 0.625], [99.0, 0.75]],
+      "rod_basis": "trade practice (MSS SP-58): the rod for the pipe size where the specification gives none"
+    },
+    "risers": {
+      "_comment": "A riser clamp where a vertical pipe passes each floor, and between floors at the vertical spacing of its material's table.",
+      "basis": "code and trade practice: vertical piping supported at each floor (IPC 308.5; MSS SP-58 riser clamps, Type 8 or 42)"
+    },
+    "sizes": {
+      "_comment": "Outside diameters, inches. Tube sizes (copper, PEX, CPVC) are the nominal plus 1/8 in (ASTM B88); pipe sizes (steel, PVC, cast iron) by the iron-pipe-size table, nominal → OD.",
+      "tube_materials": ["copper", "pex", "cpvc"],
+      "tube_plus_in": 0.125,
+      "ips_od_in": [[0.5, 0.84], [0.75, 1.05], [1.0, 1.315], [1.25, 1.66], [1.5, 1.9], [2.0, 2.375], [2.5, 2.875], [3.0, 3.5], [4.0, 4.5], [5.0, 5.563], [6.0, 6.625], [8.0, 8.625], [10.0, 10.75], [12.0, 12.75]]
+    }
+  }
+}
