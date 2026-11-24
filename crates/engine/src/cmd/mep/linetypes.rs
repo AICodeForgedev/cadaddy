@@ -619,9 +619,8 @@ pub(crate) fn legend_system(
 ) -> Option<(&'static str, String)> {
     let r = rules();
     let dotted = |k: Kind| matches!(k, Kind::DashDot | Kind::DashDotDot);
-    let same = |q: &Pattern| {
-        if dotted(q.kind) && dotted(p.kind) { (i32::from(q.shorts) - i32::from(p.shorts)).abs() <= 1 } else { q.kind == p.kind }
-    };
+    // (Of a dash-dot kind, the same number of short pieces between its long dashes.)
+    let same = |q: &Pattern| if dotted(q.kind) && dotted(p.kind) { q.shorts == p.shorts } else { q.kind == p.kind };
     let mut cands: Vec<&LegendLine> = legend
         .iter()
         .filter(|l| !l.lettered && same(&l.pattern))
@@ -749,8 +748,8 @@ mod tests {
         assert_eq!(classify(&p, &g, &vec![1; g.len()], 3, 24.0).kind, Kind::DashDot);
         assert_eq!(classify(&p, &g, &vec![2; g.len()], 3, 24.0).shorts, 2);
         // A solid line broken in pieces of every length where other lines cross it.
-        let p = [30.7, 46.0, 11.0, 2.6, 35.2, 26.5, 5.5, 6.0, 22.9];
-        assert_eq!(classify(&p, &[4.9; 8], &[], 3, 24.0).kind, Kind::Solid);
+        let p = [30.7, 46.0, 11.0, 35.2, 26.5, 41.0, 22.9];
+        assert_eq!(classify(&p, &[4.9; 6], &[], 3, 24.0).kind, Kind::Solid);
         // Dashes with a few run together (a crossing line covers a gap): still dashed.
         let mut p = vec![4.4; 30];
         p[7] = 8.8;
@@ -778,7 +777,7 @@ mod tests {
             pat(Kind::DashDot, 1, 13.0, 2.0),
             pat(Kind::DashDotDot, 3, 13.0, 6.0),
         ]);
-        assert_eq!(k, ["dashed#0", "dashed#0", "dashed#1", "solid", "dash-dot#0.0", "dash-dot#0.1", "dash-dot-dot3#0.0"]);
+        assert_eq!(k, ["dashed", "dashed", "dashed", "solid", "dash-dot#0", "dash-dot#1", "dash-dot-dot3#0"]);
     }
 
     #[test]

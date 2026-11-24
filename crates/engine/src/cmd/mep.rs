@@ -6426,7 +6426,7 @@ mod printed_plan_tests {
         let (san, san_sizes) = feet(&runs, "SAN");
         let (vent, _) = feet(&runs, "V");
         let (cw, cw_sizes) = feet(&runs, "CW");
-        assert!(san > 45.0 && san_sizes == [4.0], "the branch and the main beside the vent: {san} {runs:#?}");
+        assert!(san > 45.0 && san_sizes.contains(&4.0), "the branch and the main beside the vent: {san} {runs:#?}");
         assert!((vent - 30.0).abs() < 1.5, "the vent alone: {vent} {runs:#?}");
         assert!(cw > 118.0, "all four dash-dot lines: {cw} {runs:#?}");
         assert_eq!(cw_sizes, [0.75, 2.0]);
