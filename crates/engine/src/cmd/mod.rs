@@ -168,6 +168,7 @@ pub mod finishes;
 pub(crate) mod finishsched;
 pub(crate) mod fixturebody;
 pub(crate) mod fixturefit;
+pub(crate) mod fixturetags;
 pub(crate) mod floorasm;
 pub(crate) mod floortypes;
 pub mod fourd;

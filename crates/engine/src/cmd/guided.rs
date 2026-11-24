@@ -41,6 +41,7 @@ use super::{
     accsched, appvent, archauthority, autospec, bimlook, bimwork, branchfeed, breakers, bspec, buildings, buildrec, caseworklights, ceilheight,
     civilsvc, coderules, concrete, conduitroute, crossdisc, dampers, dimreader, dimspot, doc_objects, doccheck, docsource, doorside, ductcaps,
     elemprops, equipdisc, equipsize, equipsub, exchange, exhaustrisers, exterior, famatrix, fashop, fieldview, file, fillin, finishsched, fixturefit,
+    fixturetags,
     floorasm, floortypes, forms, fpsupervise, gearbuild, gearspace, grids, gridtable, hoistway, identity, inventory, jobtemp, keynotes, labelspot,
     lighting, lightsched, loadcalc, loosesym, manifolds, memstat, mep, mepatoms, modify, mountlist, onelinegear, panelsched, perceive, planscale,
     plumbing, plumbproducts, powerpacks, printcond, printfp, printmep, printset, products, propfill, propuse, provenance, reach, readers, recess,
