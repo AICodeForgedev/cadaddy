@@ -2635,8 +2635,9 @@ fn specks_and_lone_glyphs_on_a_page_lettered_in_text_are_no_tags() {
     // outnumbers the real text). On it:
     // - a stipple: letter-shaped specks a twentieth of the lettering's height, 16 pt apart;
     // - lone strokes the size of a letter: a leader's corner, a free-standing F;
-    // - a J inside a tag circle sized like the page's text.
-    // The words are read; the specks are no lettering; the corners and the F are kept for
+    // - a J inside a tag circle sized like the page's text;
+    // - a CMU wall's cores, letter-shaped loops 16 pt apart.
+    // The words are read; the cores are a pattern; the specks are no lettering; the corners and the F are kept for
     // review only (never a tag); the J in its circle stays a mark.
     let mut c = b"q 0 0 0 RG 0.5 w ".to_vec();
     room_labels(&mut c);
@@ -2656,6 +2657,15 @@ fn specks_and_lone_glyphs_on_a_page_lettered_in_text_are_no_tags() {
         let x = 1000.0 + f64::from(i) * 120.0;
         shx_text("J", x - 2.0, 997.0, 6.75, 1.0, 0.0, &mut c);
         ring(x + 0.5, 1000.4, 8.0, &mut c);
+    }
+    // a CMU wall drawn as its two faces with only the blocks' cores between them, each core a
+    // pair of letter-shaped loops 16 pt from the next: well apart, unlike packed blocks, and still a pattern
+    for wall in 0..2 {
+        let y = 1100.0 + f64::from(wall) * 40.0;
+        c.extend_from_slice(format!("100 {y:.1} m 1700 {y:.1} l S 100 {:.1} m 1700 {:.1} l S ", y + 9.0, y + 9.0).as_bytes());
+        for i in 0..100 {
+            shx_text("DD", 102.0 + f64::from(i) * 16.0, y + 2.0, 5.0, 1.0, 0.0, &mut c);
+        }
     }
     c.extend_from_slice(b"Q");
     let r = pdf_read::read(&pdf_sized(&c, 2592, 1728), &PdfOptions::default()).expect("PDF read failed");
@@ -2683,6 +2693,10 @@ fn a_hatch_on_a_page_lettered_in_strokes_leaves_its_lettering_read() {
         for (i, mark) in ["1", "A", "3"].iter().enumerate() {
             shx_text(mark, 100.0 + i as f64 * 40.0, 400.0, 6.75, 1.0, 0.0, c);
         }
+        // a row of fixtures' tags, evenly spaced: on a page lettered in strokes, tags, not a pattern
+        for i in 0..6 {
+            shx_text("B", 300.0 + f64::from(i) * 30.0, 400.0, 6.75, 1.0, 0.0, c);
+        }
         for row in 0..8 {
             let y = 300.0 + f64::from(row) * 10.0;
             shx_text("20", 600.0, y, 6.75, 1.0, 0.0, c);
@@ -2694,7 +2708,7 @@ fn a_hatch_on_a_page_lettered_in_strokes_leaves_its_lettering_read() {
     }
     c.extend_from_slice(b"Q");
     let r = pdf_read::read(&pdf_sized(&c, 2592, 1728), &PdfOptions::default()).expect("PDF read failed");
-    let mut want = vec!["PANEL LP-1", "EXISTING", "1", "A", "3"];
+    let mut want = vec!["PANEL LP-1", "EXISTING", "1", "A", "3", "B", "B", "B", "B", "B", "B"];
     want.extend(["20"; 8]);
     assert_eq!(drawn_words(&r), sorted(&want), "{:?} {:?}", r.ocr, r.stats);
 }
