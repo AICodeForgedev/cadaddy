@@ -1087,7 +1087,7 @@ fn a_library_copy_typed_by_a_read_symbols_tag_is_that_device() {
     let mut tag_at = [0.0, 0.0];
     set.sheet("E-101", "plan", true, |set, x0| {
         let (lo, _) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
-        // The head beside a symbol block tagged `K1D` (the block draws a small mark of its own).
+        // The head beside a symbol block tagged `T7` (the block draws a small mark of its own).
         set.draw(&outlet, [lo[0] + 0.09, 6.0], 1);
         tag_at = [lo[0] + 0.2, 5.95];
         let Ok(d) = set.s.doc_mut() else { panic!("no drawing") };
@@ -1104,7 +1104,7 @@ fn a_library_copy_typed_by_a_read_symbols_tag_is_that_device() {
                 insert: Vec3::new(tag_at[0], tag_at[1], 0.0),
                 align_pt: None,
                 height: TEXT_H,
-                value: "K1D".into(),
+                value: "T7".into(),
                 rotation: 0.0,
                 width_factor: 1.0,
                 oblique: 0.0,
@@ -1134,12 +1134,12 @@ fn a_library_copy_typed_by_a_read_symbols_tag_is_that_device() {
         tagged = d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).map(|h| h.hex()).unwrap_or_default();
         // A head whose mark is plain lettering.
         set.draw(&outlet, [lo[0] + 0.09, 10.0], 1);
-        set.text([lo[0] + 0.2, 9.95], "K1D");
+        set.text([lo[0] + 0.2, 9.95], "T7");
     });
     assert!(!tagged.is_empty());
-    // The devices stage read the tagged symbol as a K1D luminaire.
+    // The devices stage read the tagged symbol as a T7 luminaire.
     set.job.devices = vec![ReadDevice {
-        tag: "K1D".into(),
+        tag: "T7".into(),
         at: tag_at,
         sheet: "E-101".into(),
         level: "1".into(),
@@ -1148,11 +1148,11 @@ fn a_library_copy_typed_by_a_read_symbols_tag_is_that_device() {
         ..ReadDevice::default()
     }];
     let mut pages = legend_pages(set.s.doc().unwrap(), &set.job);
-    pages.push(("E-601".into(), fixture_schedule_page(&[("K1D", "TRACK HEAD", "2")])));
+    pages.push(("E-601".into(), fixture_schedule_page(&[("T7", "TRACK HEAD", "2")])));
     let found = plan_symbols(&mut set.s, &mut set.job, &pages, &TypicalMarks::default(), &shipped(), None).unwrap();
     let lum: Vec<&ReadDevice> = found.added.iter().filter(|dv| dv.kind == "luminaire").collect();
     assert_eq!(lum.len(), 1, "{:#?}", found.added);
-    assert!(lum.iter().all(|dv| dv.tag == "K1D" && (dv.at[1] - 10.0).abs() < 0.05), "{lum:#?}");
+    assert!(lum.iter().all(|dv| dv.tag == "T7" && (dv.at[1] - 10.0).abs() < 0.05), "{lum:#?}");
     assert!(found.read_already >= 1, "{}", found.read_already);
     assert!(!found.added.iter().any(|dv| (dv.at[1] - 6.0).abs() < 0.05), "{:#?}", found.added);
 }

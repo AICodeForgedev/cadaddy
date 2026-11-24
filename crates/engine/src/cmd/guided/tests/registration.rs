@@ -1288,9 +1288,9 @@ fn a_level_is_registered_by_the_view_its_title_names_never_by_another_levels_pla
         ],
         "sheets": [
             {"number": "A-101", "discipline": "A", "level": "Level 1", "rect": [0, 0, 6000, 2000]},
-            {"number": "A-102", "discipline": "A", "level": "Mezzanine", "rect": [10000, 0, 16000, 2000]},
-            {"number": "E-102", "discipline": "E", "level": "Mezzanine", "rect": [20000, 0, 26000, 2000]},
-            {"number": "K-102", "discipline": "K", "level": "Mezzanine", "rect": [30000, 0, 36000, 2000]},
+            {"number": "A-120", "discipline": "A", "level": "Mezzanine", "rect": [10000, 0, 16000, 2000]},
+            {"number": "E-305", "discipline": "E", "level": "Mezzanine", "rect": [20000, 0, 26000, 2000]},
+            {"number": "Q-305", "discipline": "K", "level": "Mezzanine", "rect": [30000, 0, 36000, 2000]},
             {"number": "Z-001", "discipline": "G", "rect": [40000, 0, 46000, 2000]},
             {"number": "Z-002", "discipline": "G", "rect": [50000, 0, 56000, 2000]}
         ]
@@ -1311,7 +1311,7 @@ fn a_level_is_registered_by_the_view_its_title_names_never_by_another_levels_pla
     assert!(
         logged()
             .iter()
-            .any(|v| v["sheet"] == "E-102" && v["method"] == "linework view" && v["view"] == "MEZZANINE LIGHTING PLAN" && v["used"] == true),
+            .any(|v| v["sheet"] == "E-305" && v["method"] == "linework view" && v["view"] == "MEZZANINE LIGHTING PLAN" && v["used"] == true),
         "{:#?}",
         logged()
     );
@@ -1326,14 +1326,14 @@ fn a_level_is_registered_by_the_view_its_title_names_never_by_another_levels_pla
     assert!((got[0] - 10400.0 - dx).abs() < 24.0 && (got[1] - 800.0 - dy).abs() < 24.0, "{got:?}: {:#?}", logged());
     let l = logged();
     assert!(
-        l.iter().any(|v| v["sheet"] == "K-102"
+        l.iter().any(|v| v["sheet"] == "Q-305"
             && v["level"] == "Mezzanine"
             && v["method"] == "views by level"
             && v["level_views"] == json!(["MEZZANINE EQUIPMENT PLAN"])
             && v["other_views"] == json!(["KITCHEN EQUIPMENT PLAN"])),
         "{l:#?}"
     );
-    assert!(!l.iter().any(|v| v["method"] == "sibling" && v["onto"] == "K-102"), "{l:#?}");
+    assert!(!l.iter().any(|v| v["method"] == "sibling" && v["onto"] == "Q-305"), "{l:#?}");
     // Asked for the floor below, the kitchen plan goes there.
     let got = place(q, "Level 1").map(|m| m.apply(q)).unwrap_or_else(|| panic!("{q:?} not placed on Level 1: {:#?}", logged()));
     assert!((got[0] - 400.0 - dx).abs() < 18.0 && (got[1] - 800.0 - dy).abs() < 18.0, "{got:?}: {:#?}", logged());
