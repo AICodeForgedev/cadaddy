@@ -3983,7 +3983,59 @@
     "FAN",
     "PUMP",
     "HEATER",
-    "UNIT SCHEDULE"
+    "UNIT SCHEDULE",
+    "KITCHEN",
+    "FOOD SERVICE"
+   ]
+  },
+  "schedules.electrical_data_units": {
+   "source": "drafting convention (Q6880): the units an equipment schedule writes its electrical data in, by a number (115V, 27.0 KW, 1/2 HP, 3PH): a row with one carries electrical data",
+   "words": [
+    "V",
+    "VAC",
+    "VDC",
+    "VOLT",
+    "VOLTS",
+    "A",
+    "AMP",
+    "AMPS",
+    "KW",
+    "KVA",
+    "HP",
+    "VA",
+    "W",
+    "WATT",
+    "WATTS",
+    "PH",
+    "PHASE",
+    "MCA",
+    "MOCP",
+    "FLA"
+   ]
+  },
+  "schedules.electrical_data_words": {
+   "source": "drafting convention (Q6880): words by which an equipment schedule row says the item is powered or wired: a row with none of them and no voltage, load or plug is equipment with no electrical connection",
+   "words": [
+    "VOLTS",
+    "VOLTAGE",
+    "AMPS",
+    "PHASE",
+    "HARDWIRED",
+    "HARD WIRED",
+    "HARD-WIRED",
+    "CORD AND PLUG",
+    "CORD & PLUG",
+    "CORD/PLUG",
+    "PLUG-IN",
+    "NEMA",
+    "CIRCUIT",
+    "PROVIDE POWER",
+    "POWER CONNECTION",
+    "ELECTRICAL CONNECTION",
+    "J-BOX",
+    "JUNCTION BOX",
+    "DISCONNECT",
+    "RECEPTACLE"
    ]
   },
   "schedules.luminaire_table_words": {
