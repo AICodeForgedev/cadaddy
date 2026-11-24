@@ -3111,6 +3111,62 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             );
         }
     }
+    // Each duct that ends at an outside wall ends in its termination (Q6918): a wall cap, dryer
+    // vent hood or intake hood on the outside face, centred on the duct, its product as the note
+    // at its end or its fan's schedule row names it, else the usual one for what it carries
+    // (inferred, with its basis). After the shells are in the spec: the faces are theirs.
+    if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
+        let capped = super::ductcaps::cap_ends(&mut sp);
+        let n = |k: &str| capped.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let listed = |k: &str| capped.get(k).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        if n("ends_at_outside") > 0 || n("typical_copies_dropped") > 0 || listed("notes_at_no_wall") {
+            s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+        }
+        progress_line(&format!("  duct terminations at outside walls: {capped}"));
+        if n("inferred") > 0 {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!("Duct terminations inferred: {} of {} duct end(s) at outside walls", n("inferred"), n("ends_at_outside")),
+                "Each exhaust, dryer or outside-air duct ending at an outside wall gets its termination on the outside face (a wall cap with backdraft damper, a dryer vent hood, an intake hood); where no note at its end and no schedule row names the product, the usual one for what the duct carries is built, marked inferred with its basis",
+                1,
+                vec!["Check each inferred termination's product against the mechanical keynotes, the fan schedule and the specifications".into()],
+                None,
+                false,
+            );
+        }
+        let unseated: Vec<String> = capped
+            .get("notes_at_no_wall")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        if !unseated.is_empty() {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!("{} keynoted duct termination(s) at no outside wall", unseated.len()),
+                &unseated.iter().take(20).cloned().collect::<Vec<_>>().join("; "),
+                2,
+                vec!["Check which duct each note's marker points at and that the duct reaches the outside wall on the mechanical plan".into()],
+                None,
+                false,
+            );
+        }
+        let open: Vec<String> = capped
+            .get("open")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        if !open.is_empty() {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!("{} duct end(s) at outside walls with no termination", open.len()),
+                &open.iter().take(20).cloned().collect::<Vec<_>>().join("; "),
+                2,
+                vec!["Say what each duct carries (its system on the mechanical plans) or key its termination".into()],
+                None,
+                false,
+            );
+        }
+    }
     // How every wall is built: the partition legend's types, the walls the plans' tags type.
     if job.sheet_regions.iter().any(|r| r.kind == "legend")
         && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")

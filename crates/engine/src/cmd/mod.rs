@@ -54,6 +54,7 @@ pub mod doorside;
 mod draw;
 mod draw2;
 mod draworder;
+pub(crate) mod ductcaps;
 mod edit;
 mod edit3d;
 pub mod elemprops;
