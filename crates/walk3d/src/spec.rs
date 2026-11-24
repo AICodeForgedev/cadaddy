@@ -1576,6 +1576,28 @@ pub struct ElevatorData {
     pub pit_ft: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overhead_ft: Option<f64>,
+    /// The hoistway entrance's clear opening (feet), width and height (Q6863).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrance_width_ft: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrance_height_ft: Option<f64>,
+    /// The entrance's fire-protection rating as written (`2 hr`, `90 min`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrance_rating: Option<String>,
+    /// The distance between the car's guide rails' blade faces, and the counterweight's (feet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub car_dbg_ft: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwt_dbg_ft: Option<f64>,
+    /// Where the counterweight runs: `side` or `rear`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwt_position: Option<String>,
+    /// The entrance's strike side seen from the landing: `left` or `right`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<String>,
+    /// The car's buffers in the pit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub car_buffers: Option<u32>,
     /// Where each value was read: `size`, `pit`, `overhead` → `file p.N`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, String>,
