@@ -1516,6 +1516,9 @@ pub(super) const MAX_FIXTURES: usize = 20_000;
 /// Lettered numbers (a numbered schedule's tags on the plans) checked against the plans' grid
 /// bubbles, at most: each check looks at the whole drawing once.
 pub(super) const MAX_NUMBERED_BUBBLE_CHECKS: usize = 400;
+/// A fixture tag this many of its letter heights or nearer a riser or isometric diagram (outside
+/// every plan view) labels the diagram's symbol, not a fixture of the plan (Q6896).
+pub(super) const DIAGRAM_TAG_REACH: f64 = 6.0;
 
 /// Numbers past a numbered schedule's last mark a shape must hold to be taken for its sheet's
 /// note markers' shape (Q6755).
@@ -1661,20 +1664,20 @@ pub(super) fn plumbing_fixtures_in(
     {
         // The whole sheet (a sheet read in its plan's view is cut to it otherwise).
         let sub = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
-        let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
-        let found_here: Vec<[f64; 4]> = cadaddy_mepfix::sheet_facts::diagram_titles(&sub, &texts)
-            .into_iter()
-            .filter_map(|v| v.region)
-            .filter(|g| g.iter().all(|x| x.is_finite()))
-            .collect();
+        // The pipe read's diagrams (Q6896): the same regions cut its runs, so the two agree.
+        let found_here = super::printmep::diagram_regions(&sub);
         if !found_here.is_empty() {
             diagrams.entry(sheet_key(&r.number)).or_default().extend(found_here);
         }
     }
-    found.retain(|(tag, at, _, sheet, handle)| {
+    found.retain(|(tag, at, h, sheet, handle)| {
         let Some(rect) = rects.get(&sheet_key(sheet)).and_then(|rs| rs.iter().find(|r| inside(r, at))) else { return true };
         let (plans, others) = sheet_views.entry(rect.map(f64::to_bits)).or_insert_with(|| own_views_titled(views, d, rect));
-        let in_diagram = diagrams.get(&sheet_key(sheet)).is_some_and(|gs| gs.iter().any(|g| inside(g, at)));
+        // An isometric's tag stands beside the symbol it labels, past the diagram's linework (a
+        // trench drain's grate is a fill, Q6896): within reach of the diagram it is the diagram's.
+        let reach = DIAGRAM_TAG_REACH * h.max(0.0);
+        let near = |g: &[f64; 4]| inside(&[g[0] - reach, g[1] - reach, g[2] + reach, g[3] + reach], at);
+        let in_diagram = diagrams.get(&sheet_key(sheet)).is_some_and(|gs| gs.iter().any(near));
         if plans.iter().any(|(r, _)| inside(r, at)) || !(in_diagram || others.iter().any(|r| inside(r, at))) {
             return true;
         }
