@@ -637,9 +637,13 @@ pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(
         let t = t.trim();
         !t.is_empty() && t.len() <= 6 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
     };
+    // The OCR's readings kept for review (a lone letter misread off a hatch or a corner) are a
+    // person's to check, never an opening's or a device's tag (Q6881).
+    let review: std::collections::HashSet<Handle> =
+        ents.iter().filter(|e| e.common.layer.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_REVIEW_LAYER)).map(|e| e.handle).collect();
     let mut out = Vec::new();
     for (h, t, at, ht) in texts(ents) {
-        if skip.contains(&h) || !short(&t) {
+        if skip.contains(&h) || review.contains(&h) || !short(&t) {
             continue;
         }
         if shapes.iter().any(|(c, r)| c.dist(at) <= r + ht) {

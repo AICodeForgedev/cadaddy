@@ -3462,3 +3462,38 @@ fn a_low_voltage_set_numbered_in_the_landscape_series_reads_its_devices_on_each_
     let before = build(false);
     assert!(before.placed.is_empty(), "{:#?}", before.placed);
 }
+
+/// Q6881: an OCR reading the PDF import kept for review (a lone letter misread off a hatch or a
+/// corner) is no device mark. Two lone downlight marks `H` over their circuits: the one drawn is
+/// a luminaire, the one on the review layer is none.
+#[test]
+fn an_ocr_reading_kept_for_review_is_no_devices_mark() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan"}]}));
+    job.sheets_loaded = true;
+    job.luminaire_types = vec!["H".into()];
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &[("H", 300.0, 506.0, 4.0), ("G-1,a", 300.0, 494.0, 4.0), ("G-2,a", 700.0, 494.0, 4.0)], &[]);
+    if let Ok(d) = s.doc_mut() {
+        let common = Common { layer: cadaddy_io::pdf_read::OCR_REVIEW_LAYER.into(), ..Common::default() };
+        d.add(&Space::Model, common, EntityKind::Text(text("H", 700.0, 506.0, 4.0))).ok();
+    }
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+    job.sheet_regions.push(SheetRegion {
+        number: "E-1".into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 2000.0, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    });
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let lights: Vec<(String, String)> = job.devices.iter().filter(|d| d.tag == "H").map(|d| (d.tag.clone(), d.circuit.clone())).collect();
+    assert_eq!(lights, [("H".to_string(), "G-1,a".to_string())], "{r:#}");
+}

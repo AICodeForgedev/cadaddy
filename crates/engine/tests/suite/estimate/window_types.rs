@@ -149,3 +149,19 @@ fn a_storefront_elevation_sheet_types_by_its_tags_not_its_callouts() {
     let t = row(&rows, "01");
     assert_eq!((t["width_in"].clone(), t["height_in"].clone(), t["frame"].clone()), (json!(180.0), json!(124.0), json!("STOREFRONT")), "{t}");
 }
+
+/// Q6881: an OCR reading the PDF import kept for review (a lone letter misread off a hatch or a
+/// corner) is no opening tag, even in a tag circle; the same mark on a drawing layer is one.
+#[test]
+fn an_ocr_reading_kept_for_review_is_no_window_tag() {
+    let mut s = Session::new();
+    for (x, layer) in [(100.0, "A-ANNO"), (300.0, cadaddy_io::pdf_read::OCR_REVIEW_LAYER)] {
+        s.execute("layer.new", &json!({"name": layer, "current": true})).unwrap();
+        s.execute("circle", &json!({"center": [x, 100.0], "radius": 6.0})).unwrap();
+        text(&mut s, [x - 2.0, 97.0], "1", 6.0);
+    }
+    let r = s.execute("schedules.read", &json!({})).unwrap();
+    let tags: Vec<(String, f64)> =
+        r["tags"].as_array().unwrap().iter().map(|t| (t["mark"].as_str().unwrap_or("").to_string(), t["at"][0].as_f64().unwrap_or(0.0))).collect();
+    assert_eq!(tags, [("1".to_string(), 98.0)], "{r:#}");
+}
