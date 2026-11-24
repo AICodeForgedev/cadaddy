@@ -4688,6 +4688,17 @@
     "FINISH HARDWARE"
    ]
   },
+  "devices.mount_item_size_words": {
+   "source": "The last words of a NAME = value clause in a by-name height list that give the item's size, not its mounting height (WIDTH = 36\", HEIGHT = 7'-0\"): left out of the list (drafting convention; moved from mountlist.rs `SIZE_WORDS`)",
+   "words": [
+    "WIDTH",
+    "HEIGHT",
+    "DEPTH",
+    "LENGTH",
+    "SIZE",
+    "THICKNESS"
+   ]
+  },
   "sheets.mount_note_disciplines": {
    "source": "The disciplines whose sheets that aren't plans may list mounting heights in their notes: the general (accessibility) sheets, the architecture's, the trades'. (drafting convention; moved from guided.rs `MOUNT_NOTE_DISCIPLINES`)",
    "words": [

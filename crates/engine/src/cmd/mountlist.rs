@@ -330,8 +330,11 @@ fn lists_items_by_name(subject: &str) -> bool {
     names_words(subject, cadaddy_mepfix::wordrules::words("devices.mount_item_lists"))
 }
 
-/// Words that only say an item's size, not where it goes (`KICKPLATES: WIDTH = …, HEIGHT = 16"`).
-const SIZE_WORDS: &[&str] = &["WIDTH", "HEIGHT", "DEPTH", "LENGTH", "SIZE", "THICKNESS"];
+/// Words that only say an item's size, not where it goes (`KICKPLATES: WIDTH = …, HEIGHT = 16"`;
+/// rules `devices.mount_item_size_words`).
+fn is_size_word(word: &str) -> bool {
+    cadaddy_mepfix::wordrules::words("devices.mount_item_size_words").contains(&word)
+}
 
 /// The items a note lists by name, each written `NAME = value` (`PUSH PLATES = 42"`, `PANIC EXIT =
 /// 42" CENTERLINE OF BAR`), upper case: (name, value). A sub-heading (`THRESHOLDS:`) names the
@@ -378,7 +381,7 @@ fn named_items(body: &str) -> Vec<(String, String)> {
             let name = words_of(name).join(" ");
             let first = name.split(' ').next().unwrap_or_default();
             let last = name.rsplit(' ').next().unwrap_or_default();
-            if first == "ADA" || SIZE_WORDS.contains(&last) {
+            if first == "ADA" || is_size_word(last) {
                 continue;
             }
             let name = if name.is_empty() || name == "STANDARD" {
