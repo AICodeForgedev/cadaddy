@@ -1815,7 +1815,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         let (mut fixtures, left) = plumbing_fixtures_in(s.doc()?, job, sch, &sheet_views);
         if let Some(basis) = &schedule_picture {
             for f in fixtures.iter_mut() {
-                f.notes.push((super::schedule_tables::PICTURE_READ.into(), format!("plumbing fixture schedule {basis}")));
+                f.notes.push((super::schedule_tables::PICTURE_READ_PROP.into(), format!("plumbing fixture schedule {basis}")));
             }
         }
         progress_line(&format!(

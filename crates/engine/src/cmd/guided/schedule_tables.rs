@@ -1906,6 +1906,9 @@ pub(crate) fn panel_schedules(pages: &[(String, cadaddy_doc::Drawing)]) -> Vec<c
 /// and how many of its readings were sure. It goes onto its panel's element with its other
 /// header facts.
 pub(crate) const PICTURE_READ: &str = "schedule read";
+/// The element property the same goes on (a panel built from such a schedule, a fixture typed by
+/// a fixture schedule read off a picture).
+pub(crate) const PICTURE_READ_PROP: &str = "schedule_read";
 
 /// What a page's lettering read off pictures (raster OCR, Q6895) holds inside `within` (the
 /// whole page when `None`): (texts, of them read off a picture, of those read sure), and the
