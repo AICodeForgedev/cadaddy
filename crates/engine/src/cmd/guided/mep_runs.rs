@@ -68,6 +68,20 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
         );
     }
 
+    // What the plumbing plans' pipe reading left out as their marks (Q6890).
+    let marks = read.marks();
+    if marks.total_ft() > 0.0 {
+        progress_line(&format!(
+            "  plumbing plans' marks left out of their pipe: {:.0} ft (curves and revision clouds {:.0}, {} rings round tags {:.0}, leaders {:.0}, tagged outlines {:.0}, hatching {:.0})",
+            marks.total_ft(),
+            marks.curves_ft,
+            marks.rings,
+            marks.rings_ft,
+            marks.leaders_ft,
+            marks.outlines_ft,
+            marks.hatch_ft
+        ));
+    }
     let duct_ft = read.length_ft("duct");
     let pipe_ft = read.length_ft("pipe");
     let (duct_runs, pipe_runs) = (read.runs("duct"), read.runs("pipe"));
