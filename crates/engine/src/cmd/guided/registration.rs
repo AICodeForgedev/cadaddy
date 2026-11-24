@@ -1371,8 +1371,35 @@ pub(super) fn arch_placer(
     // Each trade sheet's titled views (its plan views with their titles, its other views), for
     // fitting a sheet of several plan views view by view (Q6640), and the views the job gave a
     // level.
-    let trade_views: Vec<TitledViews> =
+    let mut trade_views: Vec<TitledViews> =
         sheets.iter().map(|b| if others.contains(&b.rect) { own_views_titled(sheet_views, d, &b.rect) } else { Default::default() }).collect();
+    // A titled view is bounded by the sheet's ruled tables (Q6892): the schedules over a plan
+    // are views of their own, never the plan's linework. Read on the sheets of titled plan views.
+    {
+        let titled: Vec<usize> = (0..trade_views.len()).filter(|i| trade_views.get(*i).is_some_and(|t| !t.0.is_empty())).collect();
+        let rects: Vec<[f64; 4]> = titled.iter().filter_map(|i| sheets.get(*i).map(|b| b.rect)).collect();
+        let mut said: Vec<String> = Vec::new();
+        let reach = VIEW_REACH_CELLS * lines.block_cell();
+        for (i, (tables, blocks)) in titled.into_iter().zip(sheet_tables(d, &rects)) {
+            if let Some(t) = trade_views.get_mut(i) {
+                let bounds = bounding_tables(&t.0, &tables);
+                let n = bounds.len();
+                t.1.extend(bounds);
+                let others = t.1.clone();
+                grown_views(&mut t.0, &others, &blocks, reach);
+                if !tables.is_empty() && said.len() < MAX_SHEETS_REPORTED {
+                    let views: Vec<String> = t.0.iter().map(|(r, title)| format!("{title:?} {:?}", r.map(f64::round))).collect();
+                    said.push(format!(
+                        "{}: {n} of {} tables, views {}",
+                        sheets.get(i).map_or("?", |b| b.number.as_str()),
+                        tables.len(),
+                        views.join(", ")
+                    ));
+                }
+            }
+        }
+        lap(&format!("trade sheets' tables bounding their views read ({})", if said.is_empty() { "none".to_string() } else { said.join("; ") }));
+    }
     let view_rects_v = view_rects.clone();
     // Each view's linework and the plan's, sampled off the drawing itself (every 3"): the sheet's
     // linework for fits leaves out what its frame shares with the other sheets of its size, and a
@@ -1970,6 +1997,11 @@ pub(super) fn arch_placer(
             let far = |r: &[f64; 4]| (r[0] - p[0]).max(p[0] - r[2]).max(0.0).hypot((r[1] - p[1]).max(p[1] - r[3]).max(0.0));
             let vi = (0..cut.len()).min_by(|a, b| far(&cut[*a].seed).total_cmp(&far(&cut[*b].seed)))?;
             let v = cut.get(vi)?;
+            // A mark past every titled view's reach lies in none of them (Q6892: the notes, a
+            // legend, the schedules), never placed by the nearest view's fit.
+            if cut.iter().any(|c| c.title.is_some()) && far(&v.seed) > VIEW_REACH_CELLS * lines.block_cell() {
+                return None;
+            }
             let titled_as_another = v.title.as_deref().is_some_and(|t| {
                 cadaddy_mepfix::sheet_reader::title_names(t, other_level) && !cadaddy_mepfix::sheet_reader::title_names(level, other_level)
             });

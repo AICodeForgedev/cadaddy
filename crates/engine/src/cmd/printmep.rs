@@ -914,6 +914,10 @@ fn ensure_levels(sp: &mut BuildingSpec) {
     }
 }
 
+/// A plan view titled as another level beside a sheet's floor plan is that level's view when its
+/// region is at least this share of the floor plan's (Q6892): a roof hatch's plan is a detail.
+const OWN_LEVEL_VIEW_SHARE: f64 = 0.25;
+
 /// Most plan sheets looked at for several level views in one drawing (a guard on hostile sets).
 const MAX_VIEW_SHEETS: usize = 400;
 
@@ -987,7 +991,25 @@ pub(crate) fn sheet_views(d: &Drawing, sheets: &[Option<([f64; 4], [f64; 4], Vec
                 && rect[3] > rect[1]
                 && let Some(slot) = out.get_mut(*i)
             {
-                *slot = vec![SheetViewRead { title: v.title, level: String::new(), levels: Vec::new(), rect }];
+                let mut read = vec![SheetViewRead { title: v.title.clone(), level: String::new(), levels: Vec::new(), rect }];
+                // Its plans titled as a level of their own (a roof plan beside the floor's, Q6892):
+                // each on its level, never the sheet's floor.
+                // A plan of a few square feet (a roof hatch's, a detail titled as a plan) is no
+                // level's view: at least a share of the floor plan's.
+                let area = |r: &[f64; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+                for (o, cell) in cadaddy_mepfix::sheet_reader::own_level_views_in(&sub, Some(a)) {
+                    let r = [cell[0].max(a[0]), cell[1].max(a[1]), cell[2].min(a[2]), cell[3].min(a[3])];
+                    let Some(level) = o.levels.first().cloned() else { continue };
+                    if o.title != v.title
+                        && r.iter().all(|x| x.is_finite())
+                        && r[2] > r[0]
+                        && r[3] > r[1]
+                        && area(&r) >= OWN_LEVEL_VIEW_SHARE * area(&rect)
+                    {
+                        read.push(SheetViewRead { title: o.title, level, levels: if o.levels.len() > 1 { o.levels } else { Vec::new() }, rect: r });
+                    }
+                }
+                *slot = read;
             }
             continue;
         }
@@ -1127,6 +1149,12 @@ fn split_sheet_refs(sheets: Vec<SheetRef>, views: Vec<Vec<SheetViewRead>>) -> Ve
         }
         let base = r.number.split('/').next().unwrap_or(&r.number).to_string();
         for v in vs {
+            // The storey's own plan beside another level's (a roof plan, Q6892) keeps the sheet's
+            // number and level.
+            if v.level.is_empty() {
+                split.push(SheetRef { view: Some(v.rect), ..r.clone() });
+                continue;
+            }
             split.push(SheetRef { number: format!("{base}/{}", v.level), level: v.level, levels: v.levels, view: Some(v.rect), ..r.clone() });
         }
     }
