@@ -482,6 +482,63 @@ fn plan_title(sub: &Drawing) -> super::mep::PlanTitle {
     super::mep::PlanTitle { system, dashed_vent }
 }
 
+/// The regions of a sheet's riser and isometric diagrams (titled with no scale line,
+/// [`cadaddy_mepfix::sheet_facts::diagram_titles`], or titled over a NOT TO SCALE line and named
+/// a diagram by `sheets.diagram_view_words`): their lengths mean nothing, so they are never a
+/// source of runs (Q6896).
+pub(crate) fn diagram_regions(sub: &Drawing) -> Vec<[f64; 4]> {
+    use cadaddy_mepfix::sheet_facts;
+    let texts = sheet_facts::texts(sub);
+    let words = cadaddy_mepfix::wordrules::words("sheets.diagram_view_words");
+    let scaled = sheet_facts::view_titles(sub, &texts)
+        .into_iter()
+        .filter(|v| v.not_to_scale && cadaddy_mepfix::sheet_reader::title_names(&v.title, words) && !sheet_facts::names_a_plan(&v.title));
+    scaled
+        .chain(sheet_facts::diagram_titles(sub, &texts))
+        .filter_map(|v| v.region)
+        .filter(|r| r.iter().all(|x| x.is_finite()) && r[2] > r[0] && r[3] > r[1])
+        .take(MAX_DIAGRAM_REGIONS)
+        .collect()
+}
+
+/// Most diagram regions weighed on one sheet (a guard on hostile files).
+const MAX_DIAGRAM_REGIONS: usize = 40;
+
+/// A run lies in a diagram when at least this share of its length is inside one.
+const IN_DIAGRAM_SHARE: f64 = 0.5;
+
+/// `runs` less those lying in a diagram region ([`IN_DIAGRAM_SHARE`] of their length inside one),
+/// and the feet left out (`upf` drawing units per foot).
+pub(crate) fn runs_off_diagrams(runs: Vec<MepRun>, diagrams: &[[f64; 4]], upf: f64) -> (Vec<MepRun>, f64) {
+    let inside = |p: [f64; 2]| diagrams.iter().any(|r| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3]);
+    let (mut kept, mut left) = (Vec::with_capacity(runs.len()), 0.0);
+    for r in runs {
+        let (mut all, mut within) = (0.0, 0.0);
+        for w in r.points.windows(2) {
+            if let [a, b] = w {
+                let l = (b[0] - a[0]).hypot(b[1] - a[1]);
+                if !l.is_finite() {
+                    continue;
+                }
+                all += l;
+                if inside([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]) {
+                    within += l;
+                }
+            }
+        }
+        // A run of one point (a riser's foot): by where it stands.
+        let in_diagram = if all > 0.0 { within >= IN_DIAGRAM_SHARE * all } else { r.points.first().is_some_and(|p| inside(*p)) };
+        if in_diagram {
+            if upf > 0.0 {
+                left += all / upf;
+            }
+        } else {
+            kept.push(r);
+        }
+    }
+    (kept, left)
+}
+
 /// Read one sheet's trade into spec parts in `d`'s units (`upf` per foot).
 fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, SheetRead) {
     let level = level_name(&sh.level);
@@ -581,6 +638,9 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
                     sh.view.is_some() && super::manifolds::speaks_of_manifolds(&sheet_drawing(d, &SheetRef { view: None, ..sh.clone() }));
                 super::manifolds::find(&sub, sheet_upf, notes_speak)
             };
+            // A sheet read whole (its plan view not isolated): its riser and isometric diagrams
+            // are still no source of runs (Q6896); a sheet read in its plan's view has them cut.
+            let diagrams = if sh.view.is_none() { diagram_regions(&sub) } else { Vec::new() };
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
             match super::mep::read_with_marks(&t, &spec, None, title) {
@@ -595,6 +655,13 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
                     for r in &mut m.runs {
                         r.source_sheet.clone_from(&sh.number);
                         r.objects.clear();
+                    }
+                    if !diagrams.is_empty() {
+                        let (kept, left_ft) = runs_off_diagrams(std::mem::take(&mut m.runs), &diagrams, sheet_upf);
+                        m.runs = kept;
+                        if left_ft > 0.0 {
+                            read.warnings.push(format!("{}: pipe in a diagram view left out: {} ft", sh.number, r1(left_ft)));
+                        }
                     }
                     m.runs = super::runtidy::tidy_runs(std::mem::take(&mut m.runs), sheet_upf);
                     // Each drawn manifold bar and its valve, the pipe feeding it joined to it.
@@ -1234,6 +1301,85 @@ mod tests {
             corrections: Vec::new(),
             storey_points: Default::default(),
         }
+    }
+
+    /// Q6896: a sheet whose plan view isn't isolated still reads no run off its riser diagram:
+    /// a run lying mostly inside a diagram's region is left out (its feet counted for the log), a
+    /// plan run that only reaches into one is kept, and so is a run of one point by where it is.
+    #[test]
+    fn runs_lying_in_a_riser_diagram_are_left_out_of_a_sheet_read_whole() {
+        let diagram = [[0.0, 0.0, 100.0, 100.0]];
+        let runs = vec![
+            run("P1", "1", vec![[10.0, 10.0], [10.0, 70.0], [70.0, 70.0]]),
+            run("P1", "1", vec![[90.0, 50.0], [300.0, 50.0]]),
+            run("P1", "1", vec![[50.0, 50.0]]),
+            run("P1", "1", vec![[400.0, 400.0]]),
+            run("P1", "1", vec![[200.0, 200.0], [260.0, 200.0]]),
+        ];
+        let (kept, left) = runs_off_diagrams(runs, &diagram, 12.0);
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept.iter().all(|r| r.points.first().is_some_and(|p| p[0] >= 90.0)), "{kept:?}");
+        assert!((left - 120.0 / 12.0).abs() < 1e-9, "{left}");
+        let (none, zero) = runs_off_diagrams(vec![run("P1", "1", vec![[10.0, 10.0], [20.0, 10.0]])], &[], 12.0);
+        assert_eq!((none.len(), zero), (1, 0.0));
+    }
+
+    /// Q6896: a riser diagram titled over a NOT TO SCALE line is a diagram region of the sheet
+    /// (its title names a diagram); a plan view titled over its scale is none.
+    #[test]
+    fn a_riser_diagram_titled_not_to_scale_is_a_diagram_region() {
+        use cadaddy_geom::Vec3;
+        let mut d = Drawing::default();
+        let add = |d: &mut Drawing, kind: cadaddy_doc::EntityKind| {
+            let _ = d.add(&Space::Model, cadaddy_doc::Common { layer: "0".into(), ..Default::default() }, kind);
+        };
+        let line = |d: &mut Drawing, a: [f64; 2], b: [f64; 2]| {
+            add(d, cadaddy_doc::EntityKind::Line(cadaddy_doc::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) }));
+        };
+        let grid = |d: &mut Drawing, x0: f64, y0: f64, w: f64, h: f64| {
+            let mut x = x0;
+            while x <= x0 + w {
+                line(d, [x, y0], [x, y0 + h]);
+                x += 40.0;
+            }
+            let mut y = y0;
+            while y <= y0 + h {
+                line(d, [x0, y], [x0 + w, y]);
+                y += 40.0;
+            }
+        };
+        let text = |d: &mut Drawing, s: &str, x: f64, y: f64, h: f64| {
+            add(
+                d,
+                cadaddy_doc::EntityKind::Text(cadaddy_doc::Text {
+                    insert: Vec3::new(x, y, 0.0),
+                    align_pt: None,
+                    height: h,
+                    value: s.into(),
+                    rotation: 0.0,
+                    width_factor: 1.0,
+                    oblique: 0.0,
+                    style: "Standard".into(),
+                    halign: cadaddy_doc::HAlign::Left,
+                    valign: cadaddy_doc::VAlign::Baseline,
+                }),
+            );
+        };
+        line(&mut d, [0.0, 0.0], [2016.0, 0.0]);
+        line(&mut d, [2016.0, 1440.0], [0.0, 1440.0]);
+        grid(&mut d, 300.0, 700.0, 1200.0, 600.0);
+        text(&mut d, "SANITARY PLAN", 300.0, 660.0, 7.4);
+        text(&mut d, "SCALE: 1/4\" = 1'-0\"", 300.0, 650.0, 4.6);
+        grid(&mut d, 300.0, 200.0, 400.0, 280.0);
+        text(&mut d, "SANITARY RISER DIAGRAM", 300.0, 160.0, 7.4);
+        text(&mut d, "SCALE: NOT TO SCALE", 300.0, 150.0, 4.6);
+        for k in 0..6 {
+            text(&mut d, "GENERAL NOTE TEXT", 1700.0, 1300.0 - 10.0 * k as f64, 4.6);
+        }
+        let got = diagram_regions(&d);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let g = got[0];
+        assert!(g[0] <= 300.0 && g[2] >= 700.0 && g[1] <= 200.0 && g[3] >= 480.0 && g[3] < 650.0, "{g:?}");
     }
 
     fn pipe_system() -> MepSystem {

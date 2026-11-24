@@ -462,6 +462,8 @@ pub fn view_titles(d: &Drawing, texts: &[TextItem]) -> Vec<ViewTitle> {
 /// guard on hostile files).
 const MAX_DIAGRAM_TITLES: usize = 40;
 const MAX_TITLE_CANDIDATES: usize = 2_000;
+/// Most rounds a diagram's region grows by the blocks reaching into it (a guard on hostile files).
+const MAX_DIAGRAM_GROWTH: usize = 64;
 /// A diagram's title is at least this many times its sheet's usual lettering.
 const DIAGRAM_TITLE_SIZE: f64 = 1.2;
 
@@ -537,7 +539,23 @@ pub fn diagram_titles(d: &Drawing, texts: &[TextItem]) -> Vec<ViewTitle> {
                 region = Some(region.map_or(*b, |r| [r[0].min(b[0]), r[1].min(b[1]), r[2].max(b[2]), r[3].max(b[3])]));
             }
         }
-        let Some(region) = region else { continue };
+        let Some(mut region) = region else { continue };
+        // The diagram's other pieces (Q6896: an isometric's far branches, cut off from its
+        // trunk by dashed vents, stand out past its title's span): blocks reaching into it, under
+        // the same ceiling, no scaled view's.
+        let theirs: Vec<[f64; 4]> = scaled.iter().filter_map(|v| v.region).collect();
+        let overlap = |a: &[f64; 4], b: &[f64; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        for _ in 0..blocks.len().min(MAX_DIAGRAM_GROWTH) {
+            let before = region;
+            for (b, _) in &blocks {
+                if b[1] >= t.at.y - h && b[3] < ceiling && overlap(b, &region) && !theirs.iter().any(|r| overlap(r, b)) {
+                    region = [region[0].min(b[0]), region[1].min(b[1]), region[2].max(b[2]), region[3].max(b[3])];
+                }
+            }
+            if region == before {
+                break;
+            }
+        }
         out.push(ViewTitle {
             number: None,
             title: t.value.trim().to_string(),
@@ -731,6 +749,46 @@ fn far_regions(views: &mut [ViewTitle], heights: &[f64], regions: &[([f64; 4], u
                 drawn(r) && r[1] > at[1] && r[0] <= at[0] + 4.0 * h && at[0] <= r[2] && Some(*r) != own && !claimed.contains(r) && !titled_between(r)
             })
             .min_by(|a, b| a[1].total_cmp(&b[1]));
+        if let (Some(r), Some(v)) = (pick, views.get_mut(i)) {
+            v.region = Some(r);
+            claimed.push(r);
+        }
+    }
+    beside_regions(views, heights, regions, &mut claimed);
+}
+
+/// The block of a titled plan whose title stands out to the side of it, at its lower corner
+/// (Q6896: a waste and vent plan's title printed left of the building, whose sewer runs on down
+/// past the title to the street; the riser diagram under it on the sheet). Neither the block
+/// holding the title's start nor one right above it is the plan's, so the plan had no region and
+/// its sheet was read whole, riser diagram and all. The block taken spans the title's lettering
+/// across, stands beside it (holding its baseline's height) or starts right above it, is of a
+/// view's size ([`FAR_VIEW_SHARE`]), is no other view's and holds no other view's title. Only
+/// for a plan's title ([`names_a_plan`]) left with no region by [`region_for`] and
+/// [`far_regions`].
+fn beside_regions(views: &mut [ViewTitle], heights: &[f64], regions: &[([f64; 4], usize)], claimed: &mut Vec<[f64; 4]>) {
+    let titles: Vec<[f64; 2]> = views.iter().map(|v| v.at).collect();
+    let largest = regions.iter().map(|(_, n)| *n).max().unwrap_or(0);
+    for (i, h) in heights.iter().enumerate() {
+        let Some((at, letters)) =
+            views.get(i).filter(|v| v.region.is_none() && names_a_plan(&v.title)).map(|v| (v.at, v.title.trim().chars().count()))
+        else {
+            continue;
+        };
+        let (h, x1) = (*h, at[0] + AVG_LETTER_WIDTH * *h * letters as f64);
+        let drawn = |r: &[f64; 4]| r[3] - r[1] > 8.0 * h && r[2] - r[0] > 8.0 * h;
+        let holds_other =
+            |r: &[f64; 4]| titles.iter().enumerate().any(|(j, t)| j != i && t[0] >= r[0] && t[0] <= r[2] && t[1] >= r[1] && t[1] <= r[3]);
+        // How far above the title the block starts (0: it stands beside it).
+        let rise =
+            |r: &[f64; 4]| if r[1] <= at[1] && at[1] <= r[3] { Some(0.0) } else { (r[1] > at[1] && r[1] - at[1] <= 12.0 * h).then(|| r[1] - at[1]) };
+        let pick = regions
+            .iter()
+            .filter(|(r, n)| *n as f64 >= FAR_VIEW_SHARE * largest as f64 && drawn(r) && r[0] <= x1 && at[0] <= r[2])
+            .filter(|(r, _)| !claimed.contains(r) && !holds_other(r))
+            .filter_map(|(r, n)| rise(r).map(|d| (*r, *n, d)))
+            .min_by(|a, b| a.2.total_cmp(&b.2).then(b.1.cmp(&a.1)))
+            .map(|(r, _, _)| r);
         if let (Some(r), Some(v)) = (pick, views.get_mut(i)) {
             v.region = Some(r);
             claimed.push(r);
@@ -1807,6 +1865,44 @@ mod tests {
         assert!(r[1] > 440.0 && r[3] < 900.0, "neither the plan under its title nor the view above it: {r:?}");
         // The plan's title has its scale line: a view of its own, not a diagram.
         assert!(view_titles(&d, &texts(&d)).iter().any(|v| v.title == "LEVEL 1 PLUMBING PLAN"));
+    }
+
+    /// Q6896: a waste and vent plan whose title stands left of the building, at its lower
+    /// corner, its sewer running on down past the title to a box outside; under it the sheet's
+    /// riser diagram (NOT TO SCALE, on its underline), one branch of which stands apart, past the
+    /// title's span. The plan's title has its block, the plan view is the plan alone (not grown
+    /// over the diagram), and the diagram's region takes its far branch.
+    #[test]
+    fn a_plan_titled_beside_its_lower_corner_is_its_view_and_never_grows_over_the_riser_diagram() {
+        let mut d = bordered();
+        // The plan: the building, and its sewer down past the title to a box.
+        plan(&mut d, 260.0, 600.0, 640.0, 460.0);
+        line(&mut d, (600.0, 600.0), (600.0, 430.0));
+        plan(&mut d, 560.0, 380.0, 80.0, 50.0);
+        text(&mut d, "WASTE AND VENT PLAN", 200.0, 560.0, 7.4);
+        text(&mut d, "SCALE: 1/2\" = 1'-0\"", 200.0, 550.0, 4.6);
+        // The riser diagram under it: its trunk with a pipe out to the right, a branch apart.
+        plan(&mut d, 300.0, 200.0, 200.0, 200.0);
+        line(&mut d, (500.0, 300.0), (700.0, 340.0));
+        plan(&mut d, 650.0, 120.0, 120.0, 100.0);
+        text(&mut d, "WASTE AND VENT RISER DIAGRAM", 200.0, 110.0, 7.4);
+        text(&mut d, "NOT TO SCALE", 200.0, 100.0, 4.6);
+        line(&mut d, (195.0, 108.0), (560.0, 108.0));
+        for (k, note) in ["1. SEE CIVIL FOR CONTINUATION.", "2. VENT THROUGH ROOF.", "3. CLEANOUT AT BASE.", "4. TRAP PRIMER."].iter().enumerate() {
+            text(&mut d, note, 1500.0, 1200.0 - 10.0 * k as f64, 4.6);
+        }
+        let tx = texts(&d);
+        let views = view_titles(&d, &tx);
+        let plan_view = views.iter().find(|v| v.title == "WASTE AND VENT PLAN").expect("the plan's title");
+        let r = plan_view.region.expect("the plan's block (its title beside it, not under it)");
+        assert!(r[0] <= 260.0 && r[2] >= 900.0 && r[3] >= 1060.0 && r[1] >= 370.0, "{r:?}");
+        let (v, rect) = crate::sheet_reader::floor_plan_view_in(&d, None).expect("the sheet's plan view");
+        assert_eq!(v.title, "WASTE AND VENT PLAN");
+        assert!(rect[1] >= 370.0 && rect[0] >= 250.0, "the plan alone, not grown over the riser diagram: {rect:?}");
+        let diagrams = diagram_titles(&d, &tx);
+        let riser = diagrams.iter().find(|v| v.title == "WASTE AND VENT RISER DIAGRAM").expect("the riser diagram");
+        let g = riser.region.expect("its region");
+        assert!(g[0] <= 300.0 && g[2] >= 770.0 && g[1] <= 125.0 && g[3] < 560.0, "trunk and far branch, under the plan's title: {g:?}");
     }
 
     #[test]
