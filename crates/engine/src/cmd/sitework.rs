@@ -1146,7 +1146,8 @@ pub(crate) fn merge_view(site: &mut SiteRead, photo: &SiteRead, view: &str) -> O
 /// units per foot.
 pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTreeSet<String>, upf: f64) -> SiteRead {
     let r = rules();
-    let all = cadaddy_mepfix::sheet_facts::texts_with_tags(page);
+    // (not the OCR's readings kept for review: a lone letter misread off a hatch is no label)
+    let all = cadaddy_mepfix::sheet_facts::mark_texts(page);
     let texts: Vec<&TextItem> = all.iter().take(MAX_TEXTS).filter(|t| in_area(&area, [t.at.x, t.at.y]) && !t.value.trim().is_empty()).collect();
     let owned: Vec<TextItem> = texts.iter().map(|t| (*t).clone()).collect();
     let h = usual_height(&owned);
@@ -1598,7 +1599,7 @@ pub(crate) fn photometric_poles(
             heads.push((c, size, bb, e.handle));
         }
     }
-    let texts = cadaddy_mepfix::sheet_facts::texts_with_tags(page);
+    let texts = cadaddy_mepfix::sheet_facts::mark_texts(page);
     let mut used: BTreeSet<Handle> = BTreeSet::new();
     let mut out: Vec<Light> = Vec::new();
     for t in texts.iter().take(MAX_TEXTS) {
