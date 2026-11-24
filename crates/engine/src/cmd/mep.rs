@@ -28,7 +28,10 @@ use crate::{Result, Session};
 
 mod clashscope;
 mod homerun;
+mod marks;
 mod twinline;
+
+pub(crate) use marks::Marks;
 
 /// Runs and segments handled, at most (hostile drawings).
 pub(crate) const MAX_RUNS: usize = 20_000;
@@ -46,7 +49,7 @@ const PLENUM_CLEAR_FT: f64 = 0.25;
 const CEILING_STEP_FT: f64 = 2.0;
 
 /// The reflected ceiling plans' areas of each level (by its lowercased name): outline and height.
-fn ceiling_areas(sp: &BuildingSpec, more: &[cadaddy_walk3d::CeilingArea]) -> BTreeMap<String, Vec<(Vec<Vec2>, f64)>> {
+pub(crate) fn ceiling_areas(sp: &BuildingSpec, more: &[cadaddy_walk3d::CeilingArea]) -> BTreeMap<String, Vec<(Vec<Vec2>, f64)>> {
     let mut out: BTreeMap<String, Vec<(Vec<Vec2>, f64)>> = BTreeMap::new();
     for c in sp.rcp.ceilings.iter().chain(more).filter(|c| c.outline.len() >= 3 && c.height_ft.is_finite() && c.height_ft > 0.0) {
         out.entry(c.level.to_ascii_lowercase()).or_default().push((c.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect(), c.height_ft));
@@ -1149,6 +1152,12 @@ pub(crate) struct PlanTitle {
 /// [`read`], with what the plan's titles say of its piping: the system of its untagged piping
 /// when the plan is of one system (a sanitary plan's: `SAN`; see [`plan_system`]).
 pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, title: PlanTitle) -> Result<(Vec<MepSystem>, Vec<MepRun>)> {
+    read_with_marks(s, sp, only, title).map(|(systems, runs, _)| (systems, runs))
+}
+
+/// [`read_with`], and what a printed plan's pipe reading left out of its linework as the plan's
+/// marks (Q6890: clouds, rings round tags, leaders).
+pub(crate) fn read_with_marks(s: &Session, sp: &BuildingSpec, only: Option<&str>, title: PlanTitle) -> Result<(Vec<MepSystem>, Vec<MepRun>, Marks)> {
     let plan = super::verify::plan_session(s)?;
     let d: &Drawing = plan.doc()?;
     let ents = plan_objects(d);
@@ -1178,6 +1187,7 @@ pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, titl
     }
     let notes = texts(&ents);
     let mut runs = Vec::new();
+    let mut marks = Marks::default();
 
     // When no MEP-standard layers are found (e.g. a PDF import with generic PDF-* layers),
     // detect piping from text tags: scan all line entities, find those near pipe-system text
@@ -1186,7 +1196,8 @@ pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, titl
         // For PDF imports, the model units are paper inches. Detect this and use the right
         // units_per_foot for length computation and tag reach.
         let effective_upf = detect_paper_upf(d, upf);
-        let (tag_systems, tag_runs) = read_pipes_from_tags(&ents, &notes, sp, effective_upf, only, title);
+        let (tag_systems, tag_runs, tag_marks) = read_pipes_from_tags(&ents, &notes, sp, effective_upf, only, title);
+        marks = tag_marks;
         if !tag_systems.is_empty() {
             systems = tag_systems;
             runs = tag_runs;
@@ -1338,7 +1349,7 @@ pub(crate) fn read_with(s: &Session, sp: &BuildingSpec, only: Option<&str>, titl
             }
         }
     }
-    Ok((systems, runs))
+    Ok((systems, runs, marks))
 }
 
 /// Pipe system abbreviations: (abbreviation, canonical code, full name, default size inches,
@@ -1930,7 +1941,7 @@ fn read_pipes_from_tags(
     upf: f64,
     only: Option<&str>,
     title: PlanTitle,
-) -> (Vec<MepSystem>, Vec<MepRun>) {
+) -> (Vec<MepSystem>, Vec<MepRun>, Marks) {
     let untagged = title.system;
     // Step 1: find all pipe-system text tags and their positions.
     struct PipeTag {
@@ -1942,17 +1953,19 @@ fn read_pipes_from_tags(
         also: Option<&'static str>,
         size_in: Option<f64>,
         text: String,
+        /// Its lettering, by index in `notes`.
+        note: usize,
     }
     let mut pipe_tags: Vec<PipeTag> = Vec::new();
     let mut lettering: Vec<(f64, usize)> = Vec::new();
     let by_handle: std::collections::HashMap<Handle, &Entity> = ents.iter().map(|e| (e.handle, e.as_ref())).collect();
-    for (hd, t, at, h) in notes {
+    for (note, (hd, t, at, h)) in notes.iter().enumerate() {
         if let Some((sz, sys, also)) = parse_pipe_tag(t)
             && !sys.is_empty()
         {
             // A sized label is lettered along its pipe; a bare code may be a word's fragment.
             let line = if sz.is_some() { label_line(by_handle.get(hd).copied(), *at, *h, t.chars().count()) } else { [*at, *at] };
-            pipe_tags.push(PipeTag { at: *at, line, system: sys, also, size_in: sz, text: t.clone() });
+            pipe_tags.push(PipeTag { at: *at, line, system: sys, also, size_in: sz, text: t.clone(), note });
             lettering.push((*h, t.chars().count()));
         }
     }
@@ -1960,26 +1973,26 @@ fn read_pipes_from_tags(
     // points at one) whose pen the plan's tags, or its title, give a system (step 2b).
     let mut size_tags: Vec<PipeTag> = Vec::new();
     let mut size_lettering: Vec<(f64, usize)> = Vec::new();
-    for (hd, t, at, h) in notes {
+    for (note, (hd, t, at, h)) in notes.iter().enumerate() {
         if let Some(z) = parse_size_label(t)
             && parse_pipe_tag(t).is_none()
         {
             let line = label_line(by_handle.get(hd).copied(), *at, *h, t.chars().count());
-            size_tags.push(PipeTag { at: *at, line, system: "", also: None, size_in: Some(z), text: t.clone() });
+            size_tags.push(PipeTag { at: *at, line, system: "", also: None, size_in: Some(z), text: t.clone(), note });
             size_lettering.push((*h, t.chars().count()));
         }
     }
     // A code too short to be a tag alone (`V`, `G`, `GW`): its line's when lettered in a break of
     // it (`—V—`, step 2b). (Not fire protection's `F`: the sprinkler reader's, and a lone letter.)
     let mut letter_tags: Vec<(PipeTag, (f64, usize))> = Vec::new();
-    for (hd, t, at, h) in notes {
+    for (note, (hd, t, at, h)) in notes.iter().enumerate() {
         let code = t.trim();
         if parse_pipe_tag(t).is_none()
             && size_only_code(code)
             && let Some(system) = system_code(code).filter(|s| *s != "FP")
         {
             let line = label_line(by_handle.get(hd).copied(), *at, *h, code.chars().count());
-            letter_tags.push((PipeTag { at: *at, line, system, also: None, size_in: None, text: t.clone() }, (*h, code.chars().count())));
+            letter_tags.push((PipeTag { at: *at, line, system, also: None, size_in: None, text: t.clone(), note }, (*h, code.chars().count())));
         }
     }
     // Lettering far taller than the plan's pipe labels (a mis-sized copy the import made): where
@@ -2022,7 +2035,7 @@ fn read_pipes_from_tags(
         }
     }
     if pipe_tags.is_empty() && size_tags.is_empty() && letter_tags.is_empty() && untagged.is_none() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Marks::default());
     }
 
     // The leaders of every tag and note, arrowheads and all: a line from lettering to an arrowhead
@@ -2091,6 +2104,34 @@ fn read_pipes_from_tags(
             !matches!(up.as_str(), "A-WALL" | "HATCH" | "TEXT" | "TITLEBLOCK" | "PDF-MASK" | "DEFPOINTS" | "E-DEVICE")
         })
         .collect();
+    // The plan's marks are no pipe (Q6890): its revision clouds and other curves, the rings round
+    // its lettering (a fixture tag's pill, a keynote's hexagon) and the leaders from them.
+    let mut ringed: Vec<([Vec2; 2], f64, usize)> = notes
+        .iter()
+        .map(|(hd, t, at, h)| (label_line(by_handle.get(hd).copied(), *at, *h, t.trim().chars().count()), *h, t.trim().chars().count()))
+        .collect();
+    // (A mark the sheet repeats is a symbol's attribute: each hose bibb's `HB-2` in its pill.)
+    for e in ents {
+        let EntityKind::Insert(ins) = &e.kind else { continue };
+        for a in ins.attribs.iter().filter(|a| !a.invisible && !a.text.value.trim().is_empty()).take(4) {
+            let chars = a.text.value.trim().chars().count();
+            let t = Entity { handle: e.handle, common: e.common.clone(), kind: EntityKind::Text(a.text.clone()) };
+            ringed.push((label_line(Some(&t), a.text.justify_point(), a.text.height, chars), a.text.height, chars));
+        }
+    }
+    let unmarked = marks::strip(&linework, &ringed, upf);
+    // A tag whose own leader ends on no arrowhead (a dot, a symbol on the pipe) names the pipe it
+    // points at.
+    for t in pipe_tags.iter_mut().chain(size_tags.iter_mut()) {
+        // (Not one its arrowhead's leader took there already.)
+        if notes.get(t.note).is_some_and(|n| n.2.dist(t.at) <= 1e-9)
+            && let Some(tip) = unmarked.tips.get(t.note).copied().flatten()
+        {
+            t.at = tip;
+            t.line = [tip, tip];
+        }
+    }
+    let linework: Vec<&Arc<Entity>> = unmarked.linework.iter().collect();
     let pen_of =
         |h: &Handle| by_handle.get(h).map(|e| format!("{}|{:?}|{}|{:?}", e.common.layer, e.common.lineweight, e.common.linetype, e.common.color));
     // The pen a dash is joined by: none for the strokes the import took for lettering (a word's
@@ -2601,7 +2642,7 @@ fn read_pipes_from_tags(
         })
         .collect();
 
-    (systems, runs)
+    (systems, runs, unmarked.marks)
 }
 
 /// Detect if the drawing is at paper scale (a PDF import) and return the effective
@@ -3478,7 +3519,7 @@ fn add_round_segment(m: &mut Mesh, a: Vec2, b: Vec2, radius: f64, z0: f64, z1: f
 }
 
 /// [`add_round_segment`] with its `b` end `fall` lower than its `a` end (a sloped drain).
-fn add_round_segment_falling(m: &mut Mesh, a: Vec2, b: Vec2, radius: f64, z0: f64, z1: f64, fall: f64) {
+pub(crate) fn add_round_segment_falling(m: &mut Mesh, a: Vec2, b: Vec2, radius: f64, z0: f64, z1: f64, fall: f64) {
     let len = a.dist(b);
     if len <= 1e-9 || radius <= 1e-9 {
         return;
@@ -5384,7 +5425,7 @@ mod tests {
             }],
             ..BuildingSpec::default()
         };
-        let (_, runs) = read_pipes_from_tags(&refs, &notes, &sp, 12.0, None, PlanTitle::default());
+        let (_, runs, _) = read_pipes_from_tags(&refs, &notes, &sp, 12.0, None, PlanTitle::default());
         // Every length of each main, and the branch, is its own pipe's system.
         let along = |y: f64| -> Vec<&str> {
             runs.iter()
@@ -5465,7 +5506,7 @@ mod tests {
             }],
             ..BuildingSpec::default()
         };
-        let (_, runs) = read_pipes_from_tags(&refs, &notes, &sp, 12.0, None, PlanTitle::default());
+        let (_, runs, _) = read_pipes_from_tags(&refs, &notes, &sp, 12.0, None, PlanTitle::default());
         assert!(!runs.iter().any(|r| r.points.iter().any(|p| (p[1] - 78.0).abs() < 1e-6)), "{runs:?}");
         assert!(runs.iter().any(|r| r.points.iter().any(|p| (p[0] - 480.0).abs() < 1e-6 && (p[1] - 24.0).abs() < 1e-6)), "{runs:?}");
         assert!(open_box(&[[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [0.0, 30.0]], 12.0));
@@ -5753,6 +5794,67 @@ mod printed_plan_tests {
                 x = e + gap;
             }
             self
+        }
+        fn open(&mut self, pts: &[(f64, f64)], layer: &str) -> &mut Self {
+            let vertices = pts.iter().map(|(x, y)| PolyVertex { p: Vec2::new(*x, *y), bulge: 0.0, start_width: 0.0, end_width: 0.0 }).collect();
+            self.put(EntityKind::LwPolyline(LwPolyline { vertices, closed: false, const_width: 0.0, elevation: 0.0, plinegen: false }), layer, BLACK)
+        }
+        /// A revision cloud round the box `lo`..`hi`: scallops `chord` long bulging out, each a
+        /// polyline of short pieces of its own (as a print's import leaves a cloud's curves).
+        fn cloud(&mut self, lo: (f64, f64), hi: (f64, f64), chord: f64) -> &mut Self {
+            let corners = [lo, (hi.0, lo.1), hi, (lo.0, hi.1), lo];
+            for w in corners.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+                let n = (len / chord).round().max(1.0) as usize;
+                let (ux, uy) = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+                // (Out of the box: right of a walk round it anticlockwise.)
+                let (ox, oy) = (uy, -ux);
+                let step = len / n as f64;
+                for k in 0..n {
+                    let pts: Vec<(f64, f64)> = (0..=8)
+                        .map(|j| {
+                            let t = j as f64 / 8.0;
+                            let along = (k as f64 + t) * step;
+                            let out = 0.45 * step * (std::f64::consts::PI * t).sin();
+                            (a.0 + ux * along + ox * out, a.1 + uy * along + oy * out)
+                        })
+                        .collect();
+                    self.open(&pts, "PDF-GEOMETRY");
+                }
+            }
+            self
+        }
+        /// A tag's pill centred on `c`, `w` by `h`, drawn as one path with its leader from its
+        /// right end to `tip` (an arrowhead there).
+        fn pill_with_leader(&mut self, c: (f64, f64), w: f64, h: f64, tip: (f64, f64)) -> &mut Self {
+            let r = h / 2.0;
+            let mut pts = vec![(c.0 - w / 2.0 + r, c.1 + r), (c.0 + w / 2.0 - r, c.1 + r)];
+            for j in 1..=8 {
+                let a = std::f64::consts::FRAC_PI_2 - std::f64::consts::PI * j as f64 / 8.0;
+                pts.push((c.0 + w / 2.0 - r + r * a.cos(), c.1 + r * a.sin()));
+            }
+            pts.push((c.0 - w / 2.0 + r, c.1 - r));
+            for j in 1..=8 {
+                let a = -std::f64::consts::FRAC_PI_2 - std::f64::consts::PI * j as f64 / 8.0;
+                pts.push((c.0 - w / 2.0 + r + r * a.cos(), c.1 + r * a.sin()));
+            }
+            // On round the right end again, and out to the tip.
+            pts.push((c.0 + w / 2.0 - r, c.1 + r));
+            for j in 1..=4 {
+                let a = std::f64::consts::FRAC_PI_2 - std::f64::consts::PI * j as f64 / 8.0;
+                pts.push((c.0 + w / 2.0 - r + r * a.cos(), c.1 + r * a.sin()));
+            }
+            pts.push(tip);
+            self.open(&pts, "PDF-GEOMETRY").arrowhead(tip, (c.0 + w / 2.0, c.1))
+        }
+        /// A filled arrowhead with its point on `tip`, pointing away from `from`.
+        fn arrowhead(&mut self, tip: (f64, f64), from: (f64, f64)) -> &mut Self {
+            let (dx, dy) = (tip.0 - from.0, tip.1 - from.1);
+            let l = (dx * dx + dy * dy).sqrt();
+            let (ux, uy) = (dx / l, dy / l);
+            let back = (tip.0 - 3.0 * ux, tip.1 - 3.0 * uy);
+            self.closed(&[tip, (back.0 - uy, back.1 + ux), (back.0 + uy, back.1 - ux)], "PDF-GEOMETRY")
         }
         fn closed(&mut self, pts: &[(f64, f64)], layer: &str) -> &mut Self {
             let vertices = pts.iter().map(|(x, y)| PolyVertex { p: Vec2::new(*x, *y), bulge: 0.0, start_width: 0.0, end_width: 0.0 }).collect();
@@ -6114,5 +6216,97 @@ mod printed_plan_tests {
         let runs = p.read(PlanTitle::default());
         let (ft, _) = feet(&runs, "V");
         assert!((ft - 39.0).abs() < 1.5, "the broken line only: {runs:?}");
+    }
+
+    /// A revision cloud drawn round part of a gas plan, a gas tag lettered beside its scallops:
+    /// the cloud is no pipe (Q6890: R03's kitchen cloud read as 115 ft of gas zigzag).
+    #[test]
+    fn a_revision_cloud_is_no_pipe() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((40.0, 2.0), "1\" G")
+            .cloud((150.0, 24.0), (330.0, 120.0), 24.0)
+            .text((154.0, 60.0), "1\" G");
+        let runs = p.read(PlanTitle::default());
+        let (ft, _) = feet(&runs, "G");
+        assert!((ft - 40.0).abs() < 0.5, "the main only, {ft} ft: {runs:?}");
+    }
+
+    /// A fixture's tag in its pill and a keynote's number in its hexagon, each drawn as one path
+    /// with its leader to the fixture, beside a tagged water pipe: no pill, hexagon or leader is
+    /// pipe (Q6890: R03's tag pills read as 96 ft of water).
+    #[test]
+    fn a_tags_pill_or_hexagon_and_its_leader_are_no_pipe() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 2.0), "3/4\" CW")
+            .pill_with_leader((120.0, 30.0), 40.0, 12.0, (200.0, 60.0))
+            .text((110.0, 27.0), "WS-1")
+            .text((240.0, 26.0), "4")
+            .open(
+                &[(244.0, 39.0), (237.0, 33.0), (237.0, 23.0), (244.0, 17.0), (251.0, 23.0), (251.0, 33.0), (244.0, 39.0), (290.0, 60.0)],
+                "PDF-GEOMETRY",
+            )
+            .arrowhead((290.0, 60.0), (244.0, 39.0))
+            .text((256.0, 2.0), "3/4\" CW");
+        let runs = p.read(PlanTitle::default());
+        let (ft, _) = feet(&runs, "CW");
+        assert!((ft - 40.0).abs() < 0.5, "the pipe only, {ft} ft: {runs:?}");
+    }
+
+    /// A pipe's label away from its pipe with a leader slanting to a dot on it: the leader is no
+    /// pipe, and the label names the pipe the dot is on.
+    #[test]
+    fn a_labels_leader_to_a_dot_is_no_pipe_and_names_the_pipe() {
+        let mut p = Plan::new();
+        let dot: Vec<(f64, f64)> = (0..=12)
+            .map(|j| (380.0 + 1.5 * (j as f64 * std::f64::consts::FRAC_PI_6).cos(), 1.5 * (j as f64 * std::f64::consts::FRAC_PI_6).sin()))
+            .collect();
+        p.screened_background()
+            .line((240.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((260.0, 44.0), "1\"\u{f8} SHW")
+            .line((291.0, 46.0), (379.0, 1.5), "PDF-GEOMETRY", BLACK)
+            .open(&dot, "PDF-GEOMETRY");
+        let runs = p.read(PlanTitle::default());
+        let (ft, sizes) = feet(&runs, "HW");
+        assert!((ft - 20.0).abs() < 0.5, "the pipe only, {ft} ft: {runs:?}");
+        assert_eq!(sizes, [1.0]);
+        assert!(runs.iter().all(|r| r.points.iter().all(|q| q[1].abs() < 1.0)), "no slanting leader: {runs:?}");
+    }
+
+    /// A pipe's bend drawn round, as a short curved piece of its own between its legs, stays
+    /// pipe.
+    #[test]
+    fn a_pipes_bend_drawn_round_stays_pipe() {
+        let mut p = Plan::new();
+        let bend: Vec<(f64, f64)> = (0..=4)
+            .map(|j| (200.0 + 12.0 * (j as f64 * std::f64::consts::FRAC_PI_8).sin(), 12.0 - 12.0 * (j as f64 * std::f64::consts::FRAC_PI_8).cos()))
+            .collect();
+        p.screened_background()
+            .line((0.0, 0.0), (200.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .open(&bend, "PDF-GEOMETRY")
+            .line((212.0, 12.0), (212.0, 200.0), "PDF-GEOMETRY", BLACK)
+            .text((60.0, 2.0), "2\" SAN");
+        let runs = p.read(PlanTitle::default());
+        let (ft, _) = feet(&runs, "SAN");
+        assert!(ft > 32.0, "both legs and the bend, {ft} ft: {runs:?}");
+    }
+
+    /// A hatched band (a roof walkway's fill: dark lines at 45°, 6" apart, cut off by the band's
+    /// edges) beside a gas main and its tags is no pipe, single or drawn double.
+    #[test]
+    fn a_hatched_band_is_no_pipe() {
+        let mut p = Plan::new();
+        p.screened_background().line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK).text((40.0, 2.0), "1\" G").text((300.0, 2.0), "1\" G");
+        for k in 0..12 {
+            let x = 120.0 + 8.5 * k as f64;
+            p.line((x, 12.0), (x + 30.0, 42.0), "PDF-GEOMETRY", BLACK);
+        }
+        p.text((150.0, 46.0), "3/4\" G");
+        let runs = p.read(PlanTitle::default());
+        let (ft, _) = feet(&runs, "G");
+        assert!((ft - 40.0).abs() < 0.5, "the main only, {ft} ft: {runs:?}");
     }
 }

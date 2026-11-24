@@ -1149,6 +1149,19 @@ pub struct TrussDesign {
     /// Its largest reaction at a support, pounds, when the design gives it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reaction_lb: Option<f64>,
+    /// Its heel's height, inches, and its top chord's pitch (rise per 12), when the design gives
+    /// them (Q6917): its profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heel_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_in12: Option<f64>,
+    /// Its top chord's, bottom chord's and webs' lumber as the design gives it (`2X4`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub top_chord: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bottom_chord: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub webs: String,
     /// The page it was read from.
     pub page: u32,
 }

@@ -82,11 +82,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "bottom_ft?: feet (its underside over its level's floor) | top_ft?: feet (its top over the floor) | elevation_ft?: feet (its underside, absolute); default the family's (a joist's top under the floor above, a cabinet on the floor, a light in the ceiling), ",
             "type?: text (type name or what it is bought as), kind?: text (a device's or equipment's kind: receptacle, smoke_detector, ahu…), tag?: text (its mark), type_mark?, material?, spec_section?, circuit?, panel?: text, properties?: object (name → value), ",
             "made?: drawn|derived|inferred (default drawn with a sheet, else inferred), sheet?: text (where it is drawn), basis?: text (why it is there), unsure?: bool, note?: text, by?: user|agent (default the caller), ",
-            "repeat?: {count (at most 2000), spacing_in: inches, direction?: [dx, dy] (default square to a line, to its left; a point's +y)}",
+            "repeat?: {count (at most 2000), spacing_in: inches, direction?: [dx, dy] (default square to a line, to its left; a point's +y)}, ",
+            "truss?: {profile?: mono|common|peak|flat|<truss type words> (default from type, kind and tag: MONO, KICKER, JACK one slope; COMMON, GABLE, SCISSOR a peak; else flat), heel_in?: inches, pitch?: rise per 12, high_end?: start|end (a mono's; default end), top_chord?, bottom_chord?, webs?: nominal lumber (\"2x4\")} (a truss: its size_in vertical is its overall height; a sloped one is built as its chords and webs along its profile, a flat one as its envelope)",
             "} → {element: {handle, family, part, kind, level, type, size_in, bottom_ft, top_ft, length_ft, override}, elements: [handle], count}: a normal model element, kept through every build (an add override, override.list)"
         )),
         CommandSpec::new(EDIT, "Edit", run_edit).params(concat!(
-            "{handle: hex (an element element.add placed), and any of element.add's values to change, type, kind, tag, size, size_in, start, end, points, at, rotation_deg, justify, bottom_ft, top_ft, elevation_ft, level, properties (null removes one), made, sheet, basis, unsure, note, by, unit}",
+            "{handle: hex (an element element.add placed), and any of element.add's values to change, type, kind, tag, size, size_in, start, end, points, at, rotation_deg, justify, bottom_ft, top_ft, elevation_ft, level, properties (null removes one), truss, made, sheet, basis, unsure, note, by, unit}",
             " → {element}: laid out again from the changed values; its other properties stay"
         )),
         CommandSpec::new(MOVE, "Move", run_move).params(concat!(
@@ -262,6 +263,97 @@ struct Placement {
     /// The values the rules data filled in (`size`, `height`): their source is the rule.
     defaulted: Vec<String>,
     rule_basis: String,
+    /// A truss's profile (Q6917): its body is its chords and webs, not its envelope.
+    truss: TrussPlace,
+}
+
+/// What a truss is laid out from beside its line and size (its overall height is its vertical
+/// size): its profile (`mono`, `common`, `flat`, a truss type's words; none: from its type,
+/// kind and tag), heel (inches), pitch (rise per 12), which end is high (`start`, `end`), and its
+/// chords' and webs' lumber (`2x4`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct TrussPlace {
+    profile: String,
+    heel_in: f64,
+    pitch_in12: f64,
+    high_end: String,
+    top_chord: String,
+    bottom_chord: String,
+    webs: String,
+}
+
+/// A truss's profile as its body is built from it: none for a flat (parallel-chord) truss, whose
+/// envelope is its shape, or for any other element.
+fn truss_profile(pl: &Placement, a: Vec2, b: Vec2, inch: f64) -> Option<super::trussbody::Profile> {
+    use super::trussbody::Shape;
+    if pl.atom != "truss" && pl.family != "truss" {
+        return None;
+    }
+    let r = super::trussbody::rule();
+    let words = format!("{} {} {} {}", pl.truss.profile, pl.ty, pl.kind, pl.tag);
+    let shape = match pl.truss.profile.trim().to_ascii_lowercase().as_str() {
+        "peak" => Shape::Peak,
+        "parallel" => Shape::Parallel,
+        _ => r.shape_of(&words),
+    };
+    if shape == Shape::Parallel {
+        return None;
+    }
+    let top = pl.size_in.get(1).copied().unwrap_or(0.0) * inch;
+    let span = a.dist(b);
+    let heel = if pl.truss.heel_in > 0.0 {
+        pl.truss.heel_in * inch
+    } else if pl.truss.pitch_in12 > 0.0 {
+        super::trussbody::heel_from_pitch(shape, top, pl.truss.pitch_in12, span).unwrap_or(r.heel_in * inch)
+    } else {
+        r.heel_in * inch
+    };
+    let depth = |nominal: &str, d: f64| rules().lumber(nominal).map_or(d, |l| l[1]) * inch;
+    Some(super::trussbody::Profile {
+        shape,
+        top,
+        heel: heel.min(top),
+        high_at_b: !pl.truss.high_end.eq_ignore_ascii_case("start"),
+        width: pl.size_in.first().copied().unwrap_or(r.ply_in) * inch,
+        top_chord: depth(&pl.truss.top_chord, r.chord_in),
+        bottom_chord: depth(&pl.truss.bottom_chord, r.chord_in),
+        web: depth(&pl.truss.webs, r.web_in),
+        panel: r.panel_ft * 12.0 * inch,
+    })
+}
+
+/// The call's `truss` values onto a placement's (an edit changes the ones it gives).
+fn truss_param(cmd: &str, p: &Value, t: &mut TrussPlace) -> Result<()> {
+    let Some(v) = p.get("truss").filter(|v| !v.is_null()) else { return Ok(()) };
+    if !v.is_object() {
+        return Err(bad(cmd, "`truss` is {profile?, heel_in?, pitch?, high_end?, top_chord?, bottom_chord?, webs?}"));
+    }
+    if let Some(x) = text(cmd, v, "profile")? {
+        t.profile = x;
+    }
+    if let Some(x) = num(cmd, v, "heel_in", 0.0, 240.0)? {
+        t.heel_in = x;
+    }
+    if let Some(x) = num(cmd, v, "pitch", 0.0, 24.0)? {
+        t.pitch_in12 = x;
+    }
+    if let Some(x) = text(cmd, v, "high_end")? {
+        let x = x.to_ascii_lowercase();
+        if !matches!(x.as_str(), "start" | "end" | "") {
+            return Err(bad(cmd, format!("`truss.high_end` is start or end, not {x:?}")));
+        }
+        t.high_end = x;
+    }
+    for (key, slot) in [("top_chord", &mut t.top_chord), ("bottom_chord", &mut t.bottom_chord), ("webs", &mut t.webs)] {
+        if let Some(x) = text(cmd, v, key)? {
+            if !x.is_empty() && rules().lumber(&x).is_none() {
+                return Err(bad(cmd, format!("`truss.{key}` is nominal lumber (\"2x4\"), not {x:?}")));
+            }
+            *slot = x.to_ascii_lowercase();
+        }
+    }
+    Ok(())
 }
 
 impl Placement {
@@ -647,7 +739,13 @@ fn body(pl: &Placement, sp: &BuildingSpec) -> Option<Mesh> {
             for w in pl.points.windows(2) {
                 let (a, b) = (v2(w[0]), v2(w[1]));
                 let n = (b - a).normalized().perp() * shift;
-                super::wallgen::add_box(&mut m, a + n, b + n, across, z0, z1);
+                // A truss of a sloped type (Q6917): its chords and webs along its profile.
+                match truss_profile(pl, a + n, b + n, inch) {
+                    Some(tp) => {
+                        super::trussbody::add(&mut m, a + n, b + n, z0, &tp, None);
+                    }
+                    None => super::wallgen::add_box(&mut m, a + n, b + n, across, z0, z1),
+                }
             }
         }
         "outline" => {
@@ -813,6 +911,21 @@ fn props_of(pl: &Placement, sp: &BuildingSpec, mut ps: Props) -> Props {
             let len = pl.length_units() / upf;
             if len > 0.0 && len.is_finite() {
                 ps.set("length_ft", Prop::new(super::tradeatoms::num_text(len), c()).with_unit("ft"));
+            }
+            // A sloped truss's profile (Q6917): its shape and heel, given or the rule's.
+            if let (Some(w0), Some(w1)) = (pl.points.first(), pl.points.get(1))
+                && let Some(tp) = truss_profile(pl, v2(*w0), v2(*w1), upf / 12.0)
+            {
+                let rule = Source::from_doc(SourceKind::Rule, &super::trussbody::rule().basis);
+                ps.set("truss_profile", Prop::new(tp.shape.name(), if pl.truss.profile.is_empty() { c() } else { given.clone() }));
+                let heel_src = if pl.truss.heel_in > 0.0 {
+                    given.clone()
+                } else if pl.truss.pitch_in12 > 0.0 {
+                    c()
+                } else {
+                    rule
+                };
+                ps.set("heel", inches(round2(tp.heel / (upf / 12.0)), heel_src, "the truss's heel at its low end"));
             }
         }
         "outline" => {
@@ -999,6 +1112,7 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
         pl.tag = t;
     }
     props_param(cmd, p, &mut pl.props)?;
+    truss_param(cmd, p, &mut pl.truss)?;
     // Size: the call's, else the family's, else the generic one's.
     let given = match (text(cmd, p, "size")?.filter(|x| !x.is_empty()), size_in_param(cmd, p)?) {
         (_, Some(v)) => Some((v, String::new())),

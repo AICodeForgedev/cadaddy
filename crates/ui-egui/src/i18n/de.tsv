@@ -3375,3 +3375,4 @@
 	`plane` is xy, yz or zx	`plane` ist xy, yz oder zx
 	give `axis` or `plane`, not both	`axis` oder `plane` angeben, nicht beides
 	Rewire Run	Leiter der Trasse neu verlegen
+	Read Insulation and Hanger Specifications	Dämmungs- und Abhängerspezifikationen lesen

@@ -2517,6 +2517,122 @@
     "ENAMEL"
    ]
   },
+  "plumbing.equipment_fixture_words": {
+   "source": "MasterFormat: a water heater is plumbing equipment (22 33 00 / 22 34 00), not a plumbing fixture (22 40 00): a fixture schedule's or a tag's water heater is taken off under plumbing equipment (Q6878)",
+   "words": [
+    "WATER HEATER"
+   ]
+  },
+  "plumbing.tag_prefix_by_context": {
+   "source": "trade practice: tag letters the trade uses for two things (WH: a wall hydrant on an outside wall, or a water heater among its hot water, gas, expansion tank, mixing valve and its rating in MBH or gallons); a tag of those letters (`also`) with one of the `any` words lettered beside it is the row's fixture instead of plumbing.fixture_by_tag_prefix's (Q6878)",
+   "rules": [
+    {
+     "value": "WATER HEATER",
+     "also": "WH",
+     "any": [
+      "HW",
+      "HWR",
+      "DHW",
+      "HWC",
+      "GAS",
+      "ET",
+      "TMV",
+      "FLUE",
+      "RECIRC",
+      "EXPANSION",
+      "SHW",
+      "NG",
+      "MBH",
+      "BTU",
+      "BTUH",
+      "GAL",
+      "GALLON"
+     ]
+    }
+   ]
+  },
+  "plumbing.tag_number_placeholders": {
+   "source": "drafting practice: what a note writes in place of a tag's number when it names every tag of those letters (EWH-X, FD-#, HB-N): the note names the letters' fixture (Q6878)",
+   "words": [
+    "X",
+    "XX",
+    "#",
+    "N"
+   ]
+  },
+  "plumbing.fixture_by_tag_prefix": {
+   "source": "trade practice: the standard plumbing abbreviations a plan's fixture tag starts with and the fixture they name (WC-1 a water closet, LV-1 a lavatory, FD-1 a floor drain, HB-1 a hose bibb, WH-1 a wall hydrant, EWH-1 an electric water heater): what a tag builds when no fixture schedule row is read for it (Q6878); the plan's own legend or note naming the tag's letters (a note's FLOOR SINK (FD-X)) overrides it",
+   "pairs": [
+    [
+     "WC",
+     "WATER CLOSET"
+    ],
+    [
+     "UR",
+     "URINAL"
+    ],
+    [
+     "LV",
+     "LAVATORY"
+    ],
+    [
+     "LAV",
+     "LAVATORY"
+    ],
+    [
+     "SK",
+     "SINK"
+    ],
+    [
+     "MSB",
+     "MOP SERVICE SINK"
+    ],
+    [
+     "MS",
+     "MOP SINK"
+    ],
+    [
+     "SB",
+     "SERVICE SINK"
+    ],
+    [
+     "FD",
+     "FLOOR DRAIN"
+    ],
+    [
+     "FS",
+     "FLOOR SINK"
+    ],
+    [
+     "HB",
+     "HOSE BIBB"
+    ],
+    [
+     "WH",
+     "WALL HYDRANT"
+    ],
+    [
+     "WHY",
+     "WALL HYDRANT"
+    ],
+    [
+     "EWH",
+     "ELECTRIC WATER HEATER"
+    ],
+    [
+     "DF",
+     "DRINKING FOUNTAIN"
+    ],
+    [
+     "EWC",
+     "ELECTRIC WATER COOLER"
+    ],
+    [
+     "SH",
+     "SHOWER"
+    ]
+   ]
+  },
   "fixtures.emergency_words": {
    "source": "trade practice: a fixture type whose description or lamp has one of these is emergency or exit lighting; the first found is the reason given (moved from lighting.rs)",
    "words": [
@@ -3226,8 +3342,8 @@
   "fire_alarm.design_kinds": {"source": "trade practice (Q6691): the kinds (devices.legend_kind values) a design plan's device may be read as and still be the fire alarm device a shop drawing places there (a design plan's fire alarm sheet marks the rest as fire alarm devices)", "words": ["pull_station", "smoke_detector", "heat_detector", "door_holder"]},
   "fire_alarm.equipment_kinds": {"source": "trade practice (Q6691): the shop drawing kinds (fire_alarm.shop_kinds values) that are equipment, one or a few to a building, whose design place may be farther from the shop drawing's than a device's (a panel the documents put in a room, drawn on the shop drawing at its wall)", "words": ["fire_alarm_panel", "fa_annunciator", "fa_power_supply", "refuge_command_panel", "fa_communicator", "fa_document_cabinet"]},
   "fire_alarm.weatherproof_marks": {"source": "trade practice and NFPA 72 (Q6495): the mark a shop drawing prints by a weatherproof device's symbol (its legend's abbreviations)", "words": ["WP", "W/P"]},
-  "truss_layout.design_fields": {"source": "truss manufacturers' design sheets and truss lists (Q6690, trusslayout.rs): the header words naming a design's label, type, quantity, plies, overall height, the bearing width it needs and its largest reaction (Q6754) (`Truss | Truss Type | Qty | Ply`, or `Truss: T1 Qty: 12 Ply: 1`); value: the field", "rules": [{"value": "type", "any": ["TRUSS TYPE", "TYPE"]}, {"value": "label", "any": ["TRUSS ID", "TRUSS LABEL", "TRUSS MARK", "TRUSS", "MARK", "LABEL"]}, {"value": "qty", "any": ["QUANTITY", "QTY"]}, {"value": "ply", "any": ["PLIES", "PLY"]}, {"value": "height", "any": ["OVERALL HEIGHT", "OVERALL HT"]}, {"value": "bearing", "any": ["REQ'D BEARING", "REQD BEARING", "REQUIRED BEARING", "BEARING WIDTH", "BRG WIDTH", "REQ'D BRG", "REQD BRG"]}, {"value": "reaction", "any": ["MAX REACTION", "MAX. REACTION", "REACTION"]}]},
-  "truss_layout.kinds": {"source": "truss design practice (Q6690, trusslayout.rs): the kind a truss design's type words make it (girder, gable end, flat, mono or half, hip, jack, scissor, valley, piggyback, attic, else common); the first row that matches decides", "rules": [{"value": "girder", "any": ["GIRDER"]}, {"value": "gable", "any": ["GABLE", "GABLE END"]}, {"value": "flat", "any": ["FLAT", "FLAT GIRDER", "PARALLEL CHORD"]}, {"value": "mono", "any": ["MONO", "MONOPITCH", "MONO PITCH"]}, {"value": "hip", "any": ["HIP"]}, {"value": "jack", "any": ["JACK", "CORNER JACK"]}, {"value": "scissor", "any": ["SCISSOR", "SCISSORS"]}, {"value": "valley", "any": ["VALLEY"]}, {"value": "piggyback", "any": ["PIGGYBACK", "PIGGY BACK", "CAP"]}, {"value": "attic", "any": ["ATTIC"]}, {"value": "common", "any": ["COMMON", "STANDARD", "SPECIAL"]}]},
+  "truss_layout.design_fields": {"source": "truss manufacturers' design sheets and truss lists (Q6690, trusslayout.rs): the header words naming a design's label, type, quantity, plies, overall height, the bearing width it needs and its largest reaction (Q6754), its heel, top chord pitch and chord and web lumber (Q6917: its profile) (`Truss | Truss Type | Qty | Ply`, or `Truss: T1 Qty: 12 Ply: 1`); value: the field", "rules": [{"value": "type", "any": ["TRUSS TYPE", "TYPE"]}, {"value": "label", "any": ["TRUSS ID", "TRUSS LABEL", "TRUSS MARK", "TRUSS", "MARK", "LABEL"]}, {"value": "qty", "any": ["QUANTITY", "QTY"]}, {"value": "ply", "any": ["PLIES", "PLY"]}, {"value": "height", "any": ["OVERALL HEIGHT", "OVERALL HT"]}, {"value": "bearing", "any": ["REQ'D BEARING", "REQD BEARING", "REQUIRED BEARING", "BEARING WIDTH", "BRG WIDTH", "REQ'D BRG", "REQD BRG"]}, {"value": "reaction", "any": ["MAX REACTION", "MAX. REACTION", "REACTION"]}, {"value": "heel", "any": ["HEEL HEIGHT", "HEEL HT", "HEEL"]}, {"value": "pitch", "any": ["TOP CHORD PITCH", "TC PITCH", "PITCH", "SLOPE"]}, {"value": "top_chord", "any": ["TOP CHORD", "TOP CHORDS", "TC LUMBER"]}, {"value": "bottom_chord", "any": ["BOTTOM CHORD", "BOT CHORD", "BOT. CHORD", "BOTTOM CHORDS", "BC LUMBER"]}, {"value": "webs", "any": ["WEBS", "WEB LUMBER"]}]},
+  "truss_layout.kinds": {"source": "truss design practice (Q6690, trusslayout.rs): the kind a truss design's type words make it (girder, gable end, flat, mono or half, hip, jack, scissor, valley, piggyback, attic, else common); the first row that matches decides", "rules": [{"value": "girder", "any": ["GIRDER"]}, {"value": "gable", "any": ["GABLE", "GABLE END"]}, {"value": "flat", "any": ["FLAT", "FLAT GIRDER", "PARALLEL CHORD"]}, {"value": "mono", "any": ["MONO", "MONOPITCH", "MONO PITCH", "KICKER"]}, {"value": "hip", "any": ["HIP"]}, {"value": "jack", "any": ["JACK", "CORNER JACK"]}, {"value": "scissor", "any": ["SCISSOR", "SCISSORS"]}, {"value": "valley", "any": ["VALLEY"]}, {"value": "piggyback", "any": ["PIGGYBACK", "PIGGY BACK", "CAP"]}, {"value": "attic", "any": ["ATTIC"]}, {"value": "common", "any": ["COMMON", "STANDARD", "SPECIAL"]}]},
   "girder_bearing.subject_words": {"source": "structural typical details and framing notes (Q6754, tradeatoms/bearings.rs): the word naming what a bearing detail or note is about (`TYPICAL GIRDER TRUSS BEARING`, `UNDER EACH GIRDER TRUSS`)", "words": ["GIRDER"]},
   "girder_bearing.title_words": {"source": "structural typical details (Q6754, tradeatoms/bearings.rs): the words that make a girder's text a detail's title (`GIRDER TRUSS BEARING`, `GIRDER SUPPORT DETAIL`), its callouts drawn over and beside it", "words": ["BEARING", "DETAIL", "SUPPORT", "CONNECTION", "SECTION"]},
   "girder_bearing.pack_words": {"source": "framing trade practice (Q6754, tradeatoms/bearings.rs): the words of a callout or note naming the studs a bearing stands on (`(3) 2X6 STUD PACK`, `3-2X STUDS`, `BUILT-UP POST`)", "words": ["STUD PACK", "STUDS", "STUD", "POST", "BUILT-UP", "BUILT UP"]},
