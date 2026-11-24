@@ -693,3 +693,117 @@ fn linework_read_as_letters_names_no_room() {
     assert!(rooms.iter().any(|(n, m)| n.eq_ignore_ascii_case("takeout") && m == "102"), "the tag names its room: {rooms:?} {r}");
     assert!(!rooms.iter().any(|(n, _)| n.to_ascii_uppercase().contains("YL") || n.to_ascii_uppercase().contains("KKK")), "{rooms:?}");
 }
+
+/// A 60' × 30' building (inches), 6" outside walls, no corridor, stair or hoistway. KITCHEN 230
+/// west of a 4" partition at x 398–402 with a 3'-6" open passage (y 60–102, no door) that the
+/// floor trace closes as a door gap. East of it a work area and back corridor no label names
+/// (x 402–714, y 6–198), the back door (3', y 60–96) in its east wall, its leaf drawn open, and
+/// north of a 4" partition (its 3' door at x 420–456) WALK-IN 240. `marks`: the door marks
+/// written by the back door, smaller than the room tags.
+fn back_of_house_floor(s: &mut Session, marks: &[&str]) {
+    s.execute("layer.current", &json!({"name": "A-WALL"})).unwrap();
+    for (a, b) in [([0.0, 0.0], [720.0, 0.0]), ([6.0, 6.0], [714.0, 6.0]), ([0.0, 360.0], [720.0, 360.0]), ([6.0, 354.0], [714.0, 354.0])] {
+        line(s, a, b);
+    }
+    line(s, [0.0, 0.0], [0.0, 360.0]);
+    line(s, [6.0, 6.0], [6.0, 354.0]);
+    // The east wall, broken for the back door.
+    for x in [714.0, 720.0] {
+        let y0 = if x == 720.0 { 0.0 } else { 6.0 };
+        let y1 = if x == 720.0 { 360.0 } else { 354.0 };
+        line(s, [x, y0], [x, 60.0]);
+        line(s, [x, 96.0], [x, y1]);
+    }
+    line(s, [714.0, 60.0], [720.0, 60.0]);
+    line(s, [714.0, 96.0], [720.0, 96.0]);
+    s.execute("arc", &json!({"center": [714.0, 96.0], "radius": 36.0, "start": 180.0, "end": 270.0})).unwrap();
+    line(s, [714.0, 96.0], [678.0, 96.0]);
+    // The kitchen's partition with its open passage.
+    for x in [398.0, 402.0] {
+        line(s, [x, 6.0], [x, 60.0]);
+        line(s, [x, 102.0], [x, 354.0]);
+    }
+    line(s, [398.0, 60.0], [402.0, 60.0]);
+    line(s, [398.0, 102.0], [402.0, 102.0]);
+    // The walk-in's partition with its door.
+    for y in [198.0, 202.0] {
+        line(s, [402.0, y], [420.0, y]);
+        line(s, [456.0, y], [714.0, y]);
+    }
+    line(s, [420.0, 198.0], [420.0, 202.0]);
+    line(s, [456.0, 198.0], [456.0, 202.0]);
+    // One text layer for the tags and the marks (no room tag layer: every number is read).
+    s.execute("layer.new", &json!({"name": "A-ANNO-TEXT", "current": true})).unwrap();
+    for (x, y, name, number) in [(150.0, 200.0, "KITCHEN", "230"), (520.0, 290.0, "WALK-IN", "240")] {
+        text(s, [x, y], name);
+        text(s, [x, y - 30.0], number);
+    }
+    for (i, m) in marks.iter().enumerate() {
+        s.execute("text", &json!({"at": [680.0, 110.0 + 12.0 * i as f64], "text": m, "height": 4})).unwrap();
+    }
+}
+
+fn back_of_house_rooms(marks: &[&str]) -> (Value, Value) {
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    back_of_house_floor(&mut s, marks);
+    let levels = json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 10.0, "region": L1}]);
+    s.execute("bspec.draft", &json!({"store": true, "levels": levels})).unwrap();
+    let mut spec = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+    spec["rooms"] = json!([{"name": "KITCHEN", "number": "230"}, {"name": "WALK-IN", "number": "240"}]);
+    spec["shells"] = json!({"Level 1": [[0.0, 0.0, 720.0, 360.0]]});
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    let mut r = s.execute("model.build", &json!({})).unwrap();
+    // Each room element's provenance tags, by its number.
+    let d = s.doc().unwrap();
+    let tags: Vec<Vec<String>> = d
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("room"))
+        .map(|e| e.common.xdata.iter().map(|t| t.value.clone()).collect())
+        .collect();
+    r["roomTags"] = json!(tags);
+    (s.execute("rooms.list", &json!({"outline": false})).unwrap(), r)
+}
+
+fn area_of(list: &Value, number: &str) -> f64 {
+    list["rooms"].as_array().unwrap().iter().find(|x| x["number"] == json!(number)).and_then(|x| x["areaSqFt"].as_f64()).unwrap_or(0.0)
+}
+
+/// Q6857: a doorless work area and back corridor no label names, open to the kitchen through a
+/// passage the floor trace closes as a door gap and holding the back door numbered after the
+/// kitchen (230), is the kitchen's floor, though it also touches the walk-in through the
+/// walk-in's door (two rooms round it, bigger than a bath: no other pass takes it in).
+#[test]
+fn a_back_corridor_holding_a_door_numbered_after_the_kitchen_is_the_kitchens() {
+    let kitchen = 392.0 * 348.0 / 144.0;
+    let back = 312.0 * 192.0 / 144.0;
+    let walk_in = 312.0 * 152.0 / 144.0;
+    for mark in ["230", "230A"] {
+        let (list, r) = back_of_house_rooms(&[mark]);
+        let area = area_of(&list, "230");
+        assert!(
+            area > kitchen + 0.85 * back && area < kitchen + back + 40.0,
+            "mark {mark}: kitchen {area} sf, not about {:.0}: {list} {r}",
+            kitchen + back
+        );
+        let w = area_of(&list, "240");
+        assert!(w > 0.85 * walk_in && w < walk_in + 30.0, "the walk-in keeps its own floor: {w} sf: {list}");
+        assert!(r["notes"].to_string().contains("holds a door numbered after them"), "{r}");
+        // The kitchen's floor is derived there, with its basis; the walk-in's is as traced.
+        let tags: Vec<Vec<String>> = serde_json::from_value(r["roomTags"].clone()).unwrap();
+        let kitchen = tags.iter().find(|x| x.iter().any(|t| t == "number:230")).unwrap_or_else(|| panic!("{tags:?}"));
+        assert!(kitchen.iter().any(|t| t == "status:derived"), "{kitchen:?}");
+        assert!(kitchen.iter().any(|t| t.starts_with("basis:") && t.contains(&format!("door marked {mark}"))), "{kitchen:?}");
+        let walk_in = tags.iter().find(|x| x.iter().any(|t| t == "number:240")).unwrap_or_else(|| panic!("{tags:?}"));
+        assert!(!walk_in.iter().any(|t| t == "status:derived"), "{walk_in:?}");
+    }
+    // No mark: nothing tells whose it is; the kitchen is its own floor.
+    let (list, _) = back_of_house_rooms(&[]);
+    let area = area_of(&list, "230");
+    assert!(area < kitchen + 40.0, "kitchen {area} sf with no mark: {list}");
+    // Marks of two rooms (a corridor serving both): neither's.
+    let (list, _) = back_of_house_rooms(&["230", "240A"]);
+    assert!(area_of(&list, "230") < kitchen + 40.0, "{list}");
+    assert!(area_of(&list, "240") < walk_in + 30.0, "{list}");
+}

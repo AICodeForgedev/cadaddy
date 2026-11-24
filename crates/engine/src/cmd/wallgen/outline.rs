@@ -954,76 +954,193 @@ impl Floors {
     pub(crate) fn join_pockets(&mut self, keep_out: &[Vec2]) -> Vec<(usize, &[[Vec2; 2]])> {
         let (nx, ny, cell) = (self.nx, self.ny, self.cell);
         let max_cells = (POCKET_SF * self.upf * self.upf / (cell * cell)).ceil() as usize;
-        let cell_of = |p: Vec2| {
-            let (i, j) = ((p.x - self.origin.x) / cell, (p.y - self.origin.y) / cell);
-            (i >= 0.0 && j >= 0.0 && (i as usize) < nx && (j as usize) < ny).then(|| j as usize * nx + i as usize)
-        };
-        let kept: std::collections::HashSet<usize> = keep_out.iter().filter_map(|p| cell_of(*p)).collect();
-        let open = |owner: &[u32], k: usize| !self.blocked.get(k).copied().unwrap_or(true) && owner.get(k) == Some(&0);
-        // Pockets meet through openings, not through a sliver of floor a cell or two wide left
-        // along a wall (between a wall and the corridor traced beside it): that joins every
-        // unit's bath along the corridor into one pocket.
+        let kept: std::collections::HashSet<usize> = self.cells_of(keep_out).into_iter().collect();
         let sliver = grow(&self.blocked, nx, ny, POCKET_SLIVER_CELLS);
-        let wide = |owner: &[u32], k: usize| open(owner, k) && !sliver.get(k).copied().unwrap_or(true);
         let mut seen = vec![false; nx * ny];
         let mut changed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         for k0 in 0..nx * ny {
-            if seen.get(k0).copied().unwrap_or(true) || !wide(&self.owner, k0) {
+            if seen.get(k0).copied().unwrap_or(true) || !self.wide(&sliver, k0) {
                 continue;
             }
-            let mut pocket = vec![k0];
-            let mut neighbours: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-            let mut queue = VecDeque::from([k0]);
-            if let Some(s) = seen.get_mut(k0) {
-                *s = true;
-            }
-            while let Some(k) = queue.pop_front() {
-                let (i, j) = (k % nx, k / nx);
-                for (a, b) in [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)] {
-                    if a >= nx || b >= ny {
-                        continue;
-                    }
-                    let q = b * nx + a;
-                    match self.owner.get(q).copied() {
-                        Some(o) if o > 0 => {
-                            neighbours.insert(o);
-                        }
-                        _ if wide(&self.owner, q) && seen.get(q) == Some(&false) => {
-                            if let Some(s) = seen.get_mut(q) {
-                                *s = true;
-                            }
-                            pocket.push(q);
-                            queue.push_back(q);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            let (pocket, neighbours) = self.pocket_from(k0, &sliver, &mut seen);
             let [only] = neighbours.into_iter().collect::<Vec<_>>()[..] else { continue };
             // A pocket open to the outside (a recessed entry, a canopy outside a storefront) is
             // outdoors, not the room's.
             if pocket.len() > max_cells || pocket.iter().any(|k| kept.contains(k) || self.exterior.get(*k).copied().unwrap_or(false)) {
                 continue;
             }
-            // The pocket and the floor along its walls the sliver test left out.
-            let mut mine = vec![false; nx * ny];
-            for k in &pocket {
-                if let Some(m) = mine.get_mut(*k) {
-                    *m = true;
-                }
-            }
-            let reach = grow(&mine, nx, ny, POCKET_SLIVER_CELLS);
-            for (k, o) in self.owner.iter_mut().enumerate() {
-                if *o == 0 && reach.get(k).copied().unwrap_or(false) && !self.blocked.get(k).copied().unwrap_or(true) {
-                    *o = only;
-                }
-            }
+            self.take_in(&pocket, only);
             changed.insert(only as usize - 1);
         }
+        self.rects_now(changed)
+    }
+
+    /// The floor no label traced that holds a door mark of a traced room (`marks`: which room,
+    /// where the mark stands). A door is numbered after its room (`N` or `NA` for room `N`), so
+    /// each pocket of it (as [`Floors::join_pockets`] finds them) holding the marks of one room
+    /// only, touching that room, holding none of `keep_out` and open to the outside nowhere joins
+    /// that room, whatever other rooms it touches: a kitchen's dish area and back corridor, open
+    /// to it through passages the trace closed as door gaps, the kitchen's back door in them. A
+    /// mark stands in its pocket or within [`LABEL_REACH_FT`] of it (on the wall beside its door),
+    /// on no other room's floor. No pocket bigger than a room ([`ROOM_SF`]). Each changed room
+    /// (which one, its rectangles now) (Q6857).
+    pub(crate) fn join_marked(&mut self, marks: &[(usize, Vec2)], keep_out: &[Vec2]) -> Vec<(usize, &[[Vec2; 2]])> {
+        let (nx, ny, cell) = (self.nx, self.ny, self.cell);
+        let max_cells = (ROOM_SF.1 * self.upf * self.upf / (cell * cell)).ceil() as usize;
+        let reach = (LABEL_REACH_FT * self.upf / cell).ceil() as usize;
+        let kept: std::collections::HashSet<usize> = self.cells_of(keep_out).into_iter().collect();
+        let sliver = grow(&self.blocked, nx, ny, POCKET_SLIVER_CELLS);
+        let mut seen = vec![false; nx * ny];
+        // Each pocket a mark finds: its cells, the rooms round it, the rooms whose marks are in it.
+        type Pocket = (Vec<usize>, std::collections::BTreeSet<u32>, std::collections::BTreeSet<u32>);
+        let mut pockets: Vec<Pocket> = Vec::new();
+        let mut pocket_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for &(n, at) in marks.iter().take(MAX_MARKS) {
+            let Ok(id) = u32::try_from(n + 1) else { continue };
+            if self.rooms.get(n).is_none() {
+                continue;
+            }
+            let Some(k0) = self.cells_of(&[at]).into_iter().next() else { continue };
+            // On another room's floor: that room's mark, or a note in it.
+            if self.owner.get(k0).is_some_and(|o| *o != 0 && *o != id) {
+                continue;
+            }
+            let Some(start) = self.nearest_pocket(k0, reach, &sliver) else { continue };
+            let p = match pocket_of.get(&start) {
+                Some(p) => *p,
+                None if seen.get(start) == Some(&false) => {
+                    let (cells, neighbours) = self.pocket_from(start, &sliver, &mut seen);
+                    let p = pockets.len();
+                    for k in &cells {
+                        pocket_of.insert(*k, p);
+                    }
+                    pockets.push((cells, neighbours, std::collections::BTreeSet::new()));
+                    p
+                }
+                None => continue,
+            };
+            if let Some(entry) = pockets.get_mut(p) {
+                entry.2.insert(id);
+            }
+        }
+        let mut changed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for (cells, neighbours, marked) in &pockets {
+            let [only] = marked.iter().copied().collect::<Vec<_>>()[..] else { continue };
+            if !neighbours.contains(&only)
+                || cells.len() > max_cells
+                || cells.iter().any(|k| kept.contains(k) || self.exterior.get(*k).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            self.take_in(cells, only);
+            changed.insert(only as usize - 1);
+        }
+        self.rects_now(changed)
+    }
+
+    /// The cells holding each point (none for a point off the grid).
+    fn cells_of(&self, at: &[Vec2]) -> Vec<usize> {
+        let (nx, ny, cell) = (self.nx, self.ny, self.cell);
+        at.iter()
+            .filter_map(|p| {
+                let (i, j) = ((p.x - self.origin.x) / cell, (p.y - self.origin.y) / cell);
+                (i >= 0.0 && j >= 0.0 && (i as usize) < nx && (j as usize) < ny).then(|| j as usize * nx + i as usize)
+            })
+            .collect()
+    }
+
+    /// Open floor no room has, clear of the walls by more than a sliver (`sliver`: the walls
+    /// grown by [`POCKET_SLIVER_CELLS`]): pockets meet through openings, not through a sliver of
+    /// floor a cell or two wide left along a wall (between a wall and the corridor traced beside
+    /// it), which joins every unit's bath along the corridor into one pocket.
+    fn wide(&self, sliver: &[bool], k: usize) -> bool {
+        !self.blocked.get(k).copied().unwrap_or(true) && self.owner.get(k) == Some(&0) && !sliver.get(k).copied().unwrap_or(true)
+    }
+
+    /// The pocket of [`Floors::wide`] floor holding `k0` (its cells, marked `seen`) and the rooms
+    /// (1-based) round it.
+    fn pocket_from(&self, k0: usize, sliver: &[bool], seen: &mut [bool]) -> (Vec<usize>, std::collections::BTreeSet<u32>) {
+        let (nx, ny) = (self.nx, self.ny);
+        let mut pocket = vec![k0];
+        let mut neighbours: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut queue = VecDeque::from([k0]);
+        if let Some(s) = seen.get_mut(k0) {
+            *s = true;
+        }
+        while let Some(k) = queue.pop_front() {
+            let (i, j) = (k % nx, k / nx);
+            for (a, b) in [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)] {
+                if a >= nx || b >= ny {
+                    continue;
+                }
+                let q = b * nx + a;
+                match self.owner.get(q).copied() {
+                    Some(o) if o > 0 => {
+                        neighbours.insert(o);
+                    }
+                    _ if self.wide(sliver, q) && seen.get(q) == Some(&false) => {
+                        if let Some(s) = seen.get_mut(q) {
+                            *s = true;
+                        }
+                        pocket.push(q);
+                        queue.push_back(q);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (pocket, neighbours)
+    }
+
+    /// The [`Floors::wide`] cell nearest `k0` within `reach` cells each way, through floor no
+    /// room has and across walls (a mark may stand on the wall beside its door).
+    fn nearest_pocket(&self, k0: usize, reach: usize, sliver: &[bool]) -> Option<usize> {
+        let (nx, ny) = (self.nx, self.ny);
+        let (i0, j0) = (k0 % nx, k0 / nx);
+        let mut seen = std::collections::HashSet::from([k0]);
+        let mut queue = VecDeque::from([k0]);
+        while let Some(k) = queue.pop_front() {
+            if self.wide(sliver, k) {
+                return Some(k);
+            }
+            let (i, j) = (k % nx, k / nx);
+            for (a, b) in [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)] {
+                if a < nx && b < ny && a.abs_diff(i0).max(b.abs_diff(j0)) <= reach {
+                    let q = b * nx + a;
+                    if self.owner.get(q) == Some(&0) && seen.insert(q) {
+                        queue.push_back(q);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// A pocket's cells, and the floor along its walls the sliver test left out, given to room
+    /// `id` (1-based).
+    fn take_in(&mut self, pocket: &[usize], id: u32) {
+        let (nx, ny) = (self.nx, self.ny);
+        let mut mine = vec![false; nx * ny];
+        for k in pocket {
+            if let Some(m) = mine.get_mut(*k) {
+                *m = true;
+            }
+        }
+        let reach = grow(&mine, nx, ny, POCKET_SLIVER_CELLS);
+        for (k, o) in self.owner.iter_mut().enumerate() {
+            if *o == 0 && reach.get(k).copied().unwrap_or(false) && !self.blocked.get(k).copied().unwrap_or(true) {
+                *o = id;
+            }
+        }
+    }
+
+    /// Each of the `changed` rooms read again off the grid: which one, its rectangles now.
+    fn rects_now(&mut self, changed: std::collections::BTreeSet<usize>) -> Vec<(usize, &[[Vec2; 2]])> {
+        let (nx, ny, cell) = (self.nx, self.ny, self.cell);
         let (ox, oy) = (self.origin.x, self.origin.y);
         let mut done = Vec::new();
         for n in changed {
-            let id = n as u32 + 1;
+            let Ok(id) = u32::try_from(n + 1) else { continue };
             let fill: Vec<bool> = self.owner.iter().map(|o| *o == id).collect();
             if let (Some(rects), Some(slot)) = (rects_of(&fill, nx, ny, |i| ox + i as f64 * cell, |j| oy + j as f64 * cell), self.rooms.get_mut(n)) {
                 *slot = rects;
@@ -1532,6 +1649,9 @@ const POCKET_SLIVER_CELLS: usize = 2;
 /// The biggest pocket of untraced floor a room takes in ([`Floors::join_pockets`]), square feet:
 /// a bath, an entry, a closet or a vestibule; more is a room the labels missed.
 const POCKET_SF: f64 = 150.0;
+
+/// The most door marks [`Floors::join_marked`] looks at.
+const MAX_MARKS: usize = 10_000;
 
 /// The cell nearest `k0` (within `reach` cells, through open cells) that is open once the gaps
 /// are closed (`grown` clear).
@@ -2334,6 +2454,60 @@ mod tests {
         let after = joined.first().map_or(before, |(_, r)| sf_of(r));
         assert!(after < before + 8.0 * 8.0 + 10.0, "{before} → {after}: the passage went in too");
         assert!(f.room_at(p(13.0, 4.0)).is_err() || f.room_at(p(13.0, 4.0)).is_ok_and(|(m, _)| m != a && m != b));
+    }
+
+    /// A 30' × 20' building (6" walls, feet × 12 units): room A west of a partition at x 14
+    /// with a 3'-6" open passage (y 2–5.5); east of it room B north of a wall at y 12 with a 3'
+    /// door gap (x 16–19), and south of that wall floor no label traces (16' × 12').
+    fn back_corridor_plan() -> Floors {
+        let p = |x: f64, y: f64| Vec2::new(x * 12.0, y * 12.0);
+        let mut walls = ring(&[(0.0, 0.0), (30.0, 0.0), (30.0, 20.0), (0.0, 20.0)]);
+        walls.push((p(14.0, 0.0), p(14.0, 2.0), 4.0));
+        walls.push((p(14.0, 5.5), p(14.0, 20.0), 4.0));
+        walls.push((p(14.0, 12.0), p(16.0, 12.0), 4.0));
+        walls.push((p(19.0, 12.0), p(30.0, 12.0), 4.0));
+        Floors::new(&walls, &[[p(0.0, 0.0), p(30.0, 20.0)]], 12.0, &[]).unwrap()
+    }
+
+    #[test]
+    fn untraced_floor_holding_a_rooms_door_mark_is_that_rooms() {
+        let p = |x: f64, y: f64| Vec2::new(x * 12.0, y * 12.0);
+        let mut f = back_corridor_plan();
+        let (a, rects) = f.room_at(p(6.0, 10.0)).unwrap();
+        let before = sf_of(rects);
+        let (b, _) = f.room_at(p(24.0, 16.0)).unwrap();
+        assert_ne!(a, b);
+        // Two rooms round it, bigger than a bath: the pocket pass leaves it out.
+        assert!(f.join_pockets(&[]).iter().all(|(m, r)| *m != a || sf_of(r) < before + 10.0));
+        let before = sf_of(f.rects(a).unwrap());
+        // A's door mark by the floor: it is A's.
+        let joined = f.join_marked(&[(a, p(28.0, 3.0))], &[]);
+        let [(m, rects)] = joined[..] else { panic!("one room changed: {joined:?}") };
+        assert_eq!(m, a);
+        let after = sf_of(rects);
+        assert!(after > before + 0.8 * 16.0 * 12.0 && after < before + 16.0 * 12.0 + 10.0, "{before} → {after} sf");
+        assert_eq!(f.room_at(p(22.0, 6.0)).unwrap().0, a);
+    }
+
+    #[test]
+    fn untraced_floor_with_its_own_label_or_two_rooms_marks_stays_out() {
+        let p = |x: f64, y: f64| Vec2::new(x * 12.0, y * 12.0);
+        let traced = |f: &mut Floors| (f.room_at(p(6.0, 10.0)).unwrap().0, f.room_at(p(24.0, 16.0)).unwrap().0);
+        // A label of its own there (one that traced nothing).
+        let mut f = back_corridor_plan();
+        let (a, _) = traced(&mut f);
+        assert!(f.join_marked(&[(a, p(28.0, 3.0))], &[p(22.0, 6.0)]).is_empty());
+        // Both rooms' doors marked in it: a corridor serving both, neither's.
+        let mut f = back_corridor_plan();
+        let (a, b) = traced(&mut f);
+        assert!(f.join_marked(&[(a, p(28.0, 3.0)), (b, p(25.0, 3.0))], &[]).is_empty());
+        // A's mark standing on B's floor marks nothing here; no mark, nothing.
+        let mut f = back_corridor_plan();
+        let (a, _) = traced(&mut f);
+        assert!(f.join_marked(&[(a, p(24.0, 13.0))], &[]).is_empty());
+        assert!(f.join_marked(&[], &[]).is_empty());
+        // A room the grid doesn't have, a mark off the grid or NaN: nothing, no panic.
+        assert!(f.join_marked(&[(99, p(28.0, 3.0)), (a, p(-500.0, 3.0)), (a, Vec2::new(f64::NAN, 3.0))], &[]).is_empty());
     }
 
     /// A 60' × 30' building (6" walls, feet × 12 units) whose north side steps in round a
