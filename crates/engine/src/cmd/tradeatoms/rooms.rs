@@ -8,6 +8,7 @@
 use super::*;
 
 mod accessories;
+mod actgrid;
 mod base;
 mod membrane;
 mod zones;
@@ -439,7 +440,8 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
                 Some(r) => std::slice::from_ref(&r.outline),
                 None => &zone.own,
             };
-            let wall_angle = zones::along(&zone, walls, upf) / upf;
+            let wall_runs = zones::along_runs(&zone, walls, upf);
+            let wall_angle = wall_runs.iter().map(|(a, b)| a.dist(*b)).sum::<f64>() / upf;
             let tile = ct.and_then(|t| t.grid_in).unwrap_or_else(|| {
                 let v = r.nums("finishes.act_tile_in");
                 [v.first().copied().unwrap_or(24.0), v.get(1).copied().unwrap_or(24.0)]
@@ -450,6 +452,11 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
                 r.source("finishes.act_tile_in")
             };
             let tile_sf = (tile[0] * tile[1] / 144.0).max(0.1);
+            let main_sp = r.num("finishes.grid_main_spacing_ft", 4.0).max(1.0);
+            // Laid at the module over its whole zone (Q6870): every part of it tiled, its grid
+            // lines the zone's length; too big or complex a zone keeps its quantities by area.
+            let (th, z0) = (0.75 * k, z - 0.75 * k);
+            let layout = actgrid::lay(&zone, tile, main_sp * upf, upf, z0, th);
             let mut p =
                 Piece::new("finishes", "tile", format!("acoustical ceiling tile {}x{}", num_text(tile[0]), num_text(tile[1])), &level, t_src.clone());
             p.host = Some(e.handle);
@@ -458,29 +465,81 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             p.qty = (area / tile_sf).ceil();
             p.ty = ty_name.clone();
             p = zone_props(p, &zone, area, upf);
-            p.custom = Some(plate(zone.main_loop(), z - 0.75 * k, 0.75 * k));
+            match layout.as_ref().filter(|l| !l.tiles.faces.is_empty()) {
+                Some(l) => {
+                    let r2 = |v: f64| num_text((v * 100.0).round() / 100.0);
+                    p = p
+                        .computed("tiles_laid", l.cells.to_string())
+                        .computed("field_sf", r2(l.laid / (upf * upf)))
+                        .computed("module_in", format!("{}x{}", num_text(l.along / k), num_text(l.across / k)));
+                    p.custom = Some(l.tiles.clone());
+                }
+                None => p.custom = Some(plate(zone.main_loop(), z0, th)),
+            }
             let ti = batch.push(p);
-            let mains = area / r.num("finishes.grid_main_spacing_ft", 4.0).max(1.0);
-            let short = tile[0].min(tile[1]) / 12.0;
-            let tees = area / short.max(0.5);
-            for (kind, item, len) in [
-                ("grid_main", "ceiling grid main runner", mains),
-                ("grid_tee", "ceiling grid cross tee", tees),
-                ("wall_angle", "ceiling wall angle", wall_angle),
-            ] {
-                let mut g = Piece::new("finishes", kind, item, &level, r.source("finishes.grid_main_spacing_ft"));
+            let g_src = r.source("finishes.grid_main_spacing_ft");
+            let Some(l) = layout else {
+                // By area: one piece of each, its body a marker.
+                let mains = area / main_sp;
+                let short = tile[0].min(tile[1]) / 12.0;
+                let tees = area / short.max(0.5);
+                for (kind, item, len) in [
+                    ("grid_main", "ceiling grid main runner", mains),
+                    ("grid_tee", "ceiling grid cross tee", tees),
+                    ("wall_angle", "ceiling wall angle", wall_angle),
+                ] {
+                    let mut g = Piece::new("finishes", kind, item, &level, g_src.clone());
+                    g.host = Some(e.handle);
+                    g.room = room.clone();
+                    g.length_ft = len;
+                    g = zone_props(g, &zone, area, upf).computed("laid_as", "by area: the zone too big or complex to lay out at the module");
+                    g.blocks.push(marker(c0, 1.0 * k, z - 2.0 * k, 1.0 * k));
+                    let gi = batch.push(g);
+                    batch.link(gi, ti);
+                }
+                continue;
+            };
+            // Each main runner a run of its line across the zone (spliced from its stock), each
+            // cross tee a piece between the mains, the short tees between those; the tee's face
+            // flush with the tile's underside.
+            let main_stock = r.num("finishes.grid_main_stock_ft", 12.0).max(1.0);
+            let angle_stock = r.num("finishes.wall_angle_stock_ft", 12.0).max(1.0);
+            let tee_size = |m: f64| format!("{}'", num_text((m / upf * 100.0).round() / 100.0));
+            let sets: [(&'static str, &str, &[actgrid::Seg], f64, String); 3] = [
+                ("grid_main", "ceiling grid main runner", &l.mains, 1.5, String::new()),
+                ("grid_tee", "ceiling grid cross tee", &l.tees, 1.5, tee_size(main_sp * upf)),
+                ("grid_tee", "ceiling grid cross tee", &l.short_tees, 1.0, tee_size(l.along)),
+            ];
+            for (kind, item, segs, h_in, size) in sets {
+                for (a, b) in segs {
+                    let len = a.dist(*b) / upf;
+                    let mut g = Piece::new("finishes", kind, item, &level, g_src.clone());
+                    g.host = Some(e.handle);
+                    g.room = room.clone();
+                    g.length_ft = len;
+                    g.size = size.clone();
+                    g.ty = ty_name.clone();
+                    if kind == "grid_main" {
+                        g.qty = (len / main_stock - 1e-6).ceil().max(1.0);
+                        g = g.computed("spacing_ft", num_text(main_sp));
+                    }
+                    g.blocks.push(Block::new(*a, *b, 0.9375 * k, z0, z0 + h_in * k));
+                    let gi = batch.push(g);
+                    batch.link(gi, ti);
+                }
+            }
+            for (a, b) in &wall_runs {
+                let len = a.dist(*b) / upf;
+                let mut g = Piece::new("finishes", "wall_angle", "ceiling wall angle", &level, g_src.clone());
                 g.host = Some(e.handle);
                 g.room = room.clone();
                 g.length_ft = len;
-                if kind == "wall_angle" {
-                    g = g
-                        .computed("zone_perimeter_ft", num_text((per * 100.0).round() / 100.0))
-                        .computed("along_walls_ft", num_text((wall_angle * 100.0).round() / 100.0))
-                        .computed("walls_from", if room_el.is_some() { "its room's outline" } else { "its own outline (no room)" });
-                } else {
-                    g = zone_props(g, &zone, area, upf);
-                }
-                g.blocks.push(marker(c0, 1.0 * k, z - 2.0 * k, 1.0 * k));
+                g.qty = (len / angle_stock - 1e-6).ceil().max(1.0);
+                g = g
+                    .computed("zone_perimeter_ft", num_text((per * 100.0).round() / 100.0))
+                    .computed("along_walls_ft", num_text((wall_angle * 100.0).round() / 100.0))
+                    .computed("walls_from", if room_el.is_some() { "its room's outline" } else { "its own outline (no room)" });
+                g.blocks.push(Block::new(*a, *b, 0.875 * k, z0, z0 + 0.875 * k));
                 let gi = batch.push(g);
                 batch.link(gi, ti);
             }

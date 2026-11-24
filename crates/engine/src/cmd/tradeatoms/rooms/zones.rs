@@ -143,15 +143,16 @@ pub(super) fn zone_of(faces: &[Vec<Vec2>], handle: Handle, level: &str, ctx: &Ct
     z
 }
 
-/// How much of the zone's edges runs along `walls` (within [`ALONG_TOL_IN`] of a wall line and
-/// parallel to it: an edge square to a wall only meets it), sheet units.
-pub(super) fn along(z: &Zone, walls: &[Vec<Vec2>], upf: f64) -> f64 {
+/// The runs of the zone's edges along `walls` (within [`ALONG_TOL_IN`] of a wall line and
+/// parallel to it: an edge square to a wall only meets it): each a straight stretch of one edge,
+/// its ends (sheet units). The wall angle is laid on them, a run of sticks each.
+pub(super) fn along_runs(z: &Zone, walls: &[Vec<Vec2>], upf: f64) -> Vec<(Vec2, Vec2)> {
     let tol = ALONG_TOL_IN / 12.0 * upf;
     let step = (STEP_IN / 12.0 * upf).max(1e-9);
     let segs: Vec<(Vec2, Vec2)> =
         walls.iter().flat_map(|w| (0..w.len()).filter_map(move |i| Some((*w.get(i)?, *w.get((i + 1) % w.len())?)))).take(MAX_SAMPLES).collect();
     let mut n = 0usize;
-    let mut len = 0.0;
+    let mut out = Vec::new();
     for l in &z.loops {
         for i in 0..l.len() {
             let (Some(a), Some(b)) = (l.get(i).copied(), l.get((i + 1) % l.len()).copied()) else { continue };
@@ -161,23 +162,38 @@ pub(super) fn along(z: &Zone, walls: &[Vec<Vec2>], upf: f64) -> f64 {
             }
             let dir = (b - a) * (1.0 / el);
             let k = ((el / step).ceil() as usize).clamp(1, 10_000);
+            // The run of samples along a wall so far: from sample `s` (its start) on.
+            let mut run: Option<usize> = None;
+            let at = |j: usize| a + (b - a) * (j as f64 / k as f64);
             for j in 0..k {
                 n += 1;
                 if n > MAX_SAMPLES {
-                    return len;
+                    if let Some(s) = run {
+                        out.push((at(s), at(j)));
+                    }
+                    return out;
                 }
                 let p = a + (b - a) * ((j as f64 + 0.5) / k as f64);
                 let parallel = |s: Vec2, e: Vec2| {
                     let l = s.dist(e);
                     l > 0.0 && (dir.cross((e - s) * (1.0 / l))).abs() <= PARALLEL_SIN
                 };
-                if segs.iter().any(|(s, e)| parallel(*s, *e) && super::seg_dist(p, *s, *e) <= tol) {
-                    len += el / k as f64;
+                let on = segs.iter().any(|(s, e)| parallel(*s, *e) && super::seg_dist(p, *s, *e) <= tol);
+                match (on, run) {
+                    (true, None) => run = Some(j),
+                    (false, Some(s)) => {
+                        out.push((at(s), at(j)));
+                        run = None;
+                    }
+                    _ => {}
                 }
+            }
+            if let Some(s) = run {
+                out.push((at(s), b));
             }
         }
     }
-    len
+    out
 }
 
 #[cfg(test)]
@@ -206,7 +222,11 @@ mod tests {
         // A 20' x 6' zone whose right 4' end meets another zone: its walls are the room's 24' x 6'.
         let z = Zone { loops: vec![sq(0.0, 0.0, 240.0, 72.0)], ..Zone::default() };
         let walls = vec![sq(0.0, 0.0, 288.0, 72.0)];
-        let l = along(&z, &walls, 12.0);
+        let runs = along_runs(&z, &walls, 12.0);
+        let l: f64 = runs.iter().map(|(a, b)| a.dist(*b)).sum();
         assert!((l - (240.0 * 2.0 + 72.0)).abs() < 1e-6, "{l}");
+        // A run per edge along a wall: the two long sides and the far end.
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        assert!(runs.iter().any(|(a, b)| a.dist(Vec2::new(0.0, 0.0)) < 1e-9 && b.dist(Vec2::new(240.0, 0.0)) < 1e-9), "{runs:?}");
     }
 }
