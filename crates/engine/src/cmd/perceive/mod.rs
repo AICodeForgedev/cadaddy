@@ -173,8 +173,7 @@ fn crop(d: &Drawing, ents: &[&std::sync::Arc<Entity>], layer: &str, ext: Bounds2
 /// The texts of the space: (handle, text as shown, where, height).
 pub(crate) fn texts(ents: &[&std::sync::Arc<Entity>]) -> Vec<(cadaddy_doc::Handle, String, Vec2, f64)> {
     let mut out = Vec::new();
-    // (not the OCR's readings kept for review: a person's to check, never a mark or a tag, Q6881)
-    for e in ents.iter().filter(|e| !e.common.layer.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_REVIEW_LAYER)) {
+    for e in ents {
         match &e.kind {
             EntityKind::Text(t) => out.push((e.handle, t.value.trim().to_string(), t.justify_point(), t.height)),
             EntityKind::MText(t) => {

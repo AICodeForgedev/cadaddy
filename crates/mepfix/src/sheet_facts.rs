@@ -109,12 +109,6 @@ pub fn texts(d: &Drawing) -> Vec<TextItem> {
         if out.len() >= MAX_TEXTS {
             break;
         }
-        // The OCR's readings the PDF import kept for review (a lone letter misread off a hatch or
-        // a corner) are a person's to check, not the sheet's lettering: no reader takes them for
-        // a mark, a tag or a word (Q6881).
-        if e.common.layer.eq_ignore_ascii_case(cadaddy_io::pdf_read::OCR_REVIEW_LAYER) {
-            continue;
-        }
         let (value, at, height, rotation) = match &e.kind {
             EntityKind::Text(t) => (t.value.clone(), t.insert.xy(), t.height, t.rotation),
             EntityKind::MText(t) => (t.contents.clone(), t.insert.xy(), t.height, t.rotation),
@@ -1432,30 +1426,6 @@ mod tests {
     use super::*;
     use cadaddy_doc::{Common, HAlign, Line, Space, Text, VAlign};
     use cadaddy_geom::Vec3;
-
-    /// Q6881: the OCR's readings the PDF import kept for review (a lone letter misread off a
-    /// hatch or a corner) are no text of the sheet's; the same letter on a drawing layer is one.
-    #[test]
-    fn ocr_readings_kept_for_review_are_no_sheet_text() {
-        let mut d = Drawing::default();
-        for (layer, x) in [("TEXT", 10.0), (cadaddy_io::pdf_read::OCR_REVIEW_LAYER, 50.0)] {
-            let t = Text {
-                insert: Vec3::new(x, 10.0, 0.0),
-                align_pt: None,
-                height: 3.0,
-                value: "J".into(),
-                rotation: 0.0,
-                width_factor: 1.0,
-                oblique: 0.0,
-                style: "Standard".into(),
-                halign: HAlign::default(),
-                valign: VAlign::default(),
-            };
-            d.add(&Space::Model, Common { layer: layer.into(), ..Common::default() }, EntityKind::Text(t)).ok();
-        }
-        let got: Vec<(String, f64)> = texts_with_tags(&d).into_iter().map(|t| (t.value, t.at.x)).collect();
-        assert_eq!(got, [("J".to_string(), 10.0)]);
-    }
 
     /// Q6582: a title block's address or phone line read as the title is no sheet title; a
     /// sheet title with numbers in it (a level, a building, a sheet count) is one.
