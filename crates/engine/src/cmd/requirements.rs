@@ -725,7 +725,7 @@ fn rfi_for(rules: &Rules, r: &Requirement, level: &str, room: &str, open: &[&Ope
     rfi.severity = r.severity();
     rfi.extent = extent;
     rfi.sheets = sheets;
-    rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+    rfi.topic = format!("{TOPIC_PREFIX}{} ({})", r.id, r.object);
     rfi.proposed = Some(format!("{} {}", r.ask, proposals.first().map(|p| format!("Proposed: {p}.")).unwrap_or_default()).trim().to_string());
     rfi.sides = vec![
         RfiSide { document: shown, says: format!("shows {n} {} {place} and does not give {}", r.object, r.what) },
@@ -772,7 +772,7 @@ fn from_build(rules: &Rules, r: &Requirement, report: Option<&super::breakers::R
         let mut rfi = Rfi::new(RfiKind::Requirement, &m.level, [0.0, 0.0], place.clone(), m.title(), String::new());
         rfi.id = stable_id(&r.id, &m.level, &format!("{}|{}|{}", m.kind, m.panel, m.circuit));
         rfi.severity = r.severity();
-        rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+        rfi.topic = format!("{TOPIC_PREFIX}{} ({})", r.id, r.object);
         rfi.assumed =
             "Built as the plans show it meanwhile (the schedule's row, or the plans' circuit, kept as printed beside the other)".to_string();
         rfi.proposed = Some(r.ask.clone());
@@ -859,7 +859,7 @@ fn fa_supervisory(rules: &Rules, r: &Requirement, sp: Option<&BuildingSpec>, m: 
         );
         rfi.id = stable_id(&r.id, &e.level, &e.tag);
         rfi.severity = r.severity();
-        rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+        rfi.topic = format!("{TOPIC_PREFIX}{} ({})", r.id, r.object);
         rfi.proposed = Some(format!("{} Proposed: an addressable monitor module for it, on the fire alarm's signaling line circuit.", r.ask));
         rfi.sheets = prop("DOCUMENTS").split("; ").filter(|x| !x.is_empty()).map(str::to_string).collect();
         rfi.sides = vec![
@@ -932,7 +932,7 @@ fn fa_outputs(rules: &Rules, r: &Requirement, sp: Option<&BuildingSpec>, m: &Mod
             let mut rfi = Rfi::new(RfiKind::Requirement, &level, [0.0, 0.0], format!("fire alarm output: {}", f.text), issue, assumed);
             rfi.id = stable_id(&r.id, "", &format!("{}|{}", c.id, f.text.trim().to_ascii_uppercase()));
             rfi.severity = Severity::parse(&c.severity).unwrap_or_else(|| r.severity());
-            rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+            rfi.topic = format!("{TOPIC_PREFIX}{} ({})", r.id, r.object);
             rfi.proposed = Some(format!("{} Proposed: {}.", c.ask, c.proposal));
             rfi.sheets = f.sheets.clone();
             rfi.sides = vec![
@@ -973,7 +973,7 @@ fn fa_outputs(rules: &Rules, r: &Requirement, sp: Option<&BuildingSpec>, m: &Mod
             );
             rfi.id = stable_id(&r.id, &f.level, &format!("{}|{}", f.panel, f.circuit));
             rfi.severity = r.severity();
-            rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+            rfi.topic = format!("{TOPIC_PREFIX}{} ({})", r.id, r.object);
             rfi.proposed = Some(r.ask.clone());
             if !f.sheet.is_empty() {
                 rfi.sheets = vec![f.sheet.clone()];
@@ -1019,7 +1019,7 @@ fn from_schedules(rules: &Rules, r: &Requirement, report: Option<&super::loadcal
         let mut rfi = Rfi::new(RfiKind::Requirement, "", [0.0, 0.0], place, m.message.clone(), format!("Corrected for the field: {}", m.correction));
         rfi.id = stable_id(&r.id, "", &format!("{}|{}|{}", m.kind, m.panel, m.item));
         rfi.severity = r.severity();
-        rfi.topic = format!("requirement: {} ({})", r.id, r.object);
+        rfi.topic = format!("{TOPIC_PREFIX}{} ({})", r.id, r.object);
         rfi.proposed = Some(r.ask.clone());
         rfi.sheets = m.sheets.clone();
         let doc = if m.sheets.is_empty() { "the panel schedules".to_string() } else { m.sheets.join(", ") };
@@ -1189,6 +1189,18 @@ fn answered(rules: &Rules, sp: Option<&BuildingSpec>, measured: &HashMap<&str, H
 /// Write an evaluation into the model: each open object's proposal and mark (a proposal never
 /// overwrites a value; a mark is replaced), and the RFIs into the spec (an item answered keeps
 /// its answer; an open item no longer raised goes).
+/// What every requirement item's topic begins with (`requirement: E-LUM-CIRCUIT (luminaire)`).
+const TOPIC_PREFIX: &str = "requirement: ";
+
+/// Drop the open items an earlier evaluation raised that this one (`raised`) no longer does. An
+/// item of another step, of the same kind but its own topic (a fixture no run of its line reaches,
+/// Q6883; equipment with no drawn position), is not this evaluation's to drop.
+fn drop_unraised(rfis: &mut Vec<cadaddy_walk3d::Rfi>, raised: &BTreeSet<&str>) {
+    rfis.retain(|x| {
+        x.kind != Some(RfiKind::Requirement) || !x.topic.starts_with(TOPIC_PREFIX) || x.status != RfiStatus::Open || raised.contains(x.id.as_str())
+    });
+}
+
 pub(crate) fn apply(s: &mut Session, ev: &Evaluation) -> Result<usize> {
     let mut written = 0usize;
     {
@@ -1227,7 +1239,7 @@ pub(crate) fn apply(s: &mut Session, ev: &Evaluation) -> Result<usize> {
         written += super::loadcalc::arith::correct(&mut sp, rep);
     }
     let raised: BTreeSet<&str> = ev.rfis.iter().map(|r| r.id.as_str()).collect();
-    sp.rfis.retain(|x| x.kind != Some(RfiKind::Requirement) || x.status != RfiStatus::Open || raised.contains(x.id.as_str()));
+    drop_unraised(&mut sp.rfis, &raised);
     for (id, answer, by) in &ev.closed {
         if let Some(x) = sp.rfis.iter_mut().find(|x| &x.id == id && x.status == RfiStatus::Open) {
             x.status = RfiStatus::Closed;
@@ -1258,7 +1270,7 @@ pub(crate) fn summary(ev: &Evaluation) -> Value {
         .outcomes
         .iter()
         .map(|o| {
-            let raised = ev.rfis.iter().filter(|r| r.topic.starts_with(&format!("requirement: {} ", o.id))).count();
+            let raised = ev.rfis.iter().filter(|r| r.topic.starts_with(&format!("{TOPIC_PREFIX}{} ", o.id))).count();
             let basis = rules.requirements.iter().find(|r| r.id == o.id).map_or("", |r| r.basis.as_str());
             o.json(raised, basis)
         })
@@ -1425,6 +1437,26 @@ mod tests {
         for object in ["luminaire", "receptacle", "switch or control", "equipment connection", "powered equipment", "panel"] {
             assert!(r.requirements.iter().any(|q| q.object == object), "{object}");
         }
+    }
+
+    #[test]
+    fn an_evaluation_drops_only_its_own_items_it_no_longer_raises() {
+        let item = |id: &str, topic: &str| {
+            let mut x = Rfi::new(RfiKind::Requirement, "1", [0.0, 0.0], id, "issue", "");
+            x.id = id.into();
+            x.topic = topic.into();
+            x
+        };
+        let mut list = vec![
+            item("R1", "requirement: E-LUM-CIRCUIT (luminaire)"),
+            item("R2", "requirement: E-REC-CIRCUIT (receptacle)"),
+            // Q6883: another step's item of the kind (a fixture no run of its line reaches).
+            item("P1", "plumbing: fixture far from its line's runs"),
+        ];
+        let raised: BTreeSet<&str> = ["R2"].into();
+        drop_unraised(&mut list, &raised);
+        let ids: Vec<&str> = list.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["R2", "P1"]);
     }
 
     #[test]

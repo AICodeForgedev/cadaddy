@@ -653,6 +653,136 @@ pub(super) fn water_feed_learned(q: &Question, answer: &Value) -> Option<(String
     Some((format!("{WATER_FEED_RULE}{storey}"), format!("{how}:{from}")))
 }
 
+/// Where the building stands, for the plumbing fill-in (Q6883): each level's footprint
+/// ([`super::propfill::Footprints`]: its floors, shell and corridors) and the rules' margin past
+/// it (`fill_in.outside_ft`). A fixture read farther out is misplaced: no pipe is inferred to it.
+pub(super) struct BuildingFootprint {
+    fps: Option<super::propfill::Footprints>,
+    levels: Vec<String>,
+    upf: f64,
+    margin_ft: f64,
+}
+
+impl BuildingFootprint {
+    /// The footprints of `d`'s built floors and `sp`'s shells.
+    #[cfg(test)]
+    pub(super) fn of(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> Self {
+        Self::of_shells(d, sp, &[], &[])
+    }
+
+    /// [`Self::of`] with the shells and circulation the build traced off the plans before
+    /// `model.build` puts them in the spec (`shells`: each level's rectangles).
+    pub(super) fn of_shells(
+        d: &cadaddy_doc::Drawing,
+        sp: &cadaddy_walk3d::BuildingSpec,
+        shells: &[(String, Vec<[cadaddy_geom::Vec2; 2]>)],
+        circulation: &[cadaddy_walk3d::Circulation],
+    ) -> Self {
+        let mut held = cadaddy_walk3d::BuildingSpec {
+            levels: sp.levels.clone(),
+            shells: sp.shells.clone(),
+            circulation: if sp.circulation.is_empty() { circulation.to_vec() } else { sp.circulation.clone() },
+            ..cadaddy_walk3d::BuildingSpec::default()
+        };
+        for (level, rects) in shells {
+            held.shells.entry(level.clone()).or_insert_with(|| rects.iter().map(|[a, b]| [a.x, a.y, b.x, b.y]).collect());
+        }
+        Self {
+            fps: Some(super::propfill::Footprints::of(d, &held)),
+            levels: sp.levels.iter().map(|l| l.name.clone()).collect(),
+            upf: if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 },
+            margin_ft: super::waterfill::rules().outside_ft.max(0.0),
+        }
+    }
+
+    /// No footprint to judge by (no drawing): nothing is outside.
+    pub(super) fn none() -> Self {
+        Self { fps: None, levels: Vec::new(), upf: 12.0, margin_ft: 0.0 }
+    }
+
+    /// How far (feet) the plan point `at` of `level` is outside its level's footprint (the level
+    /// as the building names it, by its storey), when farther than the margin; `None` inside or
+    /// near it, or with no footprint to judge by.
+    pub(super) fn outside_ft(&self, level: &str, at: [f64; 2]) -> Option<f64> {
+        let fps = self.fps.as_ref()?;
+        let p = cadaddy_geom::Vec2::new(at[0], at[1]);
+        let off =
+            std::iter::once(level).chain(self.levels.iter().filter(|l| same_storey(l, level)).map(String::as_str)).find_map(|l| fps.outside(l, p))?;
+        let ft = off / self.upf;
+        (ft.is_finite() && ft > self.margin_ft).then_some(ft)
+    }
+}
+
+/// The RFI topic of a fixture line no run of it comes near (Q6883).
+pub(super) const FAR_FROM_RUN_TOPIC: &str = "plumbing: fixture far from its line's runs";
+/// RFIs raised for such lines, at most (one per level and line).
+const MAX_FAR_RFIS: usize = 200;
+/// Fixtures named in one such RFI, at most.
+const MAX_FAR_NAMED: usize = 30;
+
+/// One RFI per level and line for the fixture lines [`super::plumbing::fixture_legs`] found no run
+/// of theirs within the longest arm of (`far`: its `far` list): the plans draw the line, so no
+/// branch was invented to them; which branch serves them is asked. Their ids.
+pub(super) fn far_from_run_rfis(sp: &mut cadaddy_walk3d::BuildingSpec, far: &[Value], arm_max_ft: f64, basis: &str) -> Vec<String> {
+    let mut by: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
+    for v in far.iter().take(super::plumbing::MAX_FAR_LISTED) {
+        let (Some(level), Some(sys)) = (v["level"].as_str(), v["system"].as_str()) else { continue };
+        // The level as the building names it (a fixture's may be its storey's number alone).
+        let level = sp.levels.iter().find(|l| same_storey(&l.name, level)).map_or(level, |l| l.name.as_str());
+        by.entry((level.to_string(), sys.to_string())).or_default().push(v);
+    }
+    let mut ids = Vec::new();
+    for ((level, sys), list) in by.into_iter().take(MAX_FAR_RFIS) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in format!("far-from-run|{}|{}", storey_key(&level), sys.to_ascii_uppercase()).bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let id = format!("RFI-P{:08x}", h as u32);
+        let named: Vec<String> = list
+            .iter()
+            .take(MAX_FAR_NAMED)
+            .map(|v| {
+                let what = v["what"].as_str().unwrap_or("fixture");
+                match v["ft"].as_f64() {
+                    Some(ft) => format!("{what} ({ft:.0} ft off)"),
+                    None => format!("{what} (none in reach)"),
+                }
+            })
+            .collect();
+        let at = list.first().and_then(|v| Some([v["at"].get(0)?.as_f64()?, v["at"].get(1)?.as_f64()?])).unwrap_or([0.0, 0.0]);
+        let kind = cadaddy_walk3d::RfiKind::Requirement;
+        let rfi = cadaddy_walk3d::Rfi {
+            id: id.clone(),
+            kind: Some(kind),
+            severity: kind.severity(),
+            level: level.clone(),
+            at,
+            about: format!("{level} {sys}: fixtures no {sys} run reaches"),
+            issue: format!(
+                "{} {sys} connection(s) on {level} have no {sys} run within {arm_max_ft:.0} ft: {}{}. Basis: {basis}.",
+                list.len(),
+                named.join(", "),
+                if list.len() > named.len() { ", ..." } else { "" }
+            ),
+            assumed: "No branch invented: each fixture's line left unconnected until the plans show the branch that serves it.".to_string(),
+            proposed: Some(format!("Show the {sys} branches to these fixtures on the {level} plumbing plan (or confirm where each connects)")),
+            topic: FAR_FROM_RUN_TOPIC.to_string(),
+            ..cadaddy_walk3d::Rfi::default()
+        };
+        let room = sp.rfis.len() < cadaddy_walk3d::rfi::MAX_RFIS;
+        match sp.rfis.iter_mut().find(|r| r.id == id) {
+            Some(old) => {
+                old.issue = rfi.issue;
+                old.at = rfi.at;
+            }
+            None if room => sp.rfis.push(rfi),
+            None => continue,
+        }
+        ids.push(id);
+    }
+    ids
+}
+
 /// The water, waste and vent the drawings leave out, inferred ([`super::waterfill::infer`]) once
 /// the derived mains and the rooms' pipes are in: on every floor, each fixture (the plumbing
 /// plans' fixtures, its lines by its schedule row) with no pipe of a line it takes in reach, run
@@ -662,10 +792,17 @@ pub(super) fn water_feed_learned(q: &Question, answer: &Value) -> Option<(String
 /// branches joined to no main, all of it from their mains and risers only. Each floor's result is
 /// a finding (what was inferred, on what basis, what is still unconnected). A fitted fixture's
 /// (`fits`) drainage and vent are joined at its drain connection ([`super::fixturefit::drain_at`]:
-/// a tub's drain end, its water too). The counts by floor.
+/// a tub's drain end, its water too).
+///
+/// The documents first (Q6883): a line a plan of the floor draws ([`super::waterfill::drawn_systems`])
+/// is inferred there for no fixture (but a floor with no water plan's water, which its derived
+/// mains carry): each fixture's leg and arm to it are [`fixture_legs_step`]'s, a fixture farther
+/// off asked about. A fixture outside the building's footprint (`fp`) is misplaced: none of its
+/// lines is inferred, it is listed. The counts by floor.
 pub(super) fn infer_missing_water(
     job: &mut GuidedJob,
     sp: &mut cadaddy_walk3d::BuildingSpec,
+    fp: &BuildingFootprint,
     levels: &[String],
     fed: &BTreeMap<String, (String, String)>,
     devices: &[super::readers::ReadDevice],
@@ -700,12 +837,23 @@ pub(super) fn infer_missing_water(
     }
     let mut out = serde_json::Map::new();
     for (key, (level, planless)) in &floors {
+        // A fixture outside the building (Q6883): misplaced, nothing inferred to it.
+        let mut outside: Vec<String> = Vec::new();
         // A fixture with its drain connection apart from its point (a tub's drain end, Q6757):
         // its waste and vent (a tub's water too) are joined there, its other lines at its point.
         let mut drain_points: Vec<[f64; 2]> = Vec::new();
         let fixtures: Vec<super::waterfill::Fixture> = devices
             .iter()
             .filter(|d| d.kind == "plumbing fixture" && storey_key(&d.level) == *key)
+            .filter(|d| match fp.outside_ft(&d.level, d.at) {
+                Some(ft) => {
+                    if outside.len() < MAX_OUTSIDE_LISTED {
+                        outside.push(format!("{} ({ft:.0} ft out)", d.tag.trim()));
+                    }
+                    false
+                }
+                None => true,
+            })
             .flat_map(|d| {
                 let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(d.tag.trim())));
                 let words = row.map_or_else(|| d.tag.clone(), |r| format!("{} {} {}", d.tag, r.fixture, r.description));
@@ -747,8 +895,32 @@ pub(super) fn infer_missing_water(
             needs.retain(|n| !fill.water.contains(&n.system));
         }
         let fed_lines = all - needs.len();
+        // A line a plan of the floor draws: no branch inferred, only each fixture's leg and arm
+        // to it (Q6883); a floor with no water plan keeps its water's (its derived mains').
+        let drawn = super::waterfill::drawn_systems(on.iter().copied());
+        let before = needs.len();
+        needs.retain(|n| !drawn.contains(&n.system) || (*planless && fill.water.contains(&n.system)));
+        let to_legs = before - needs.len();
+        if !outside.is_empty() {
+            progress_line(&format!(
+                "  {level}: plumbing fixtures outside the building's footprint, nothing inferred to them: {}",
+                outside.join(", ")
+            ));
+            job.add_finding(
+                StageName::BimBuild,
+                &format!("Plumbing fixtures outside {level}'s footprint: {} not piped", outside.len()),
+                &format!("{}: {}. Basis: {}.", outside.len(), outside.join(", "), fill.outside_basis),
+                2,
+                vec!["Check each fixture's tag and its sheet's registration onto the plan; place it in the building or leave it out".into()],
+                None,
+                false,
+            );
+        }
         let n_needs = needs.len();
         if n_needs == 0 {
+            if to_legs + outside.len() > 0 {
+                out.insert(level.clone(), json!({"needs": 0, "drawn_left_to_legs": to_legs, "outside": outside, "no_water_plan": planless}));
+            }
             continue;
         }
         // A floor with no water plan: its water from its mains and risers; else (and its
@@ -781,12 +953,14 @@ pub(super) fn infer_missing_water(
         }
         let ft_s: Vec<String> = ft.iter().map(|(k, v)| format!("{k} {v:.0} ft")).collect();
         progress_line(&format!(
-            "  {level}: water, waste and vent inferred where no plan draws it: {} of {n_needs} lines run from the nearest pipe ({} runs: {}; {} offset clear of gear's dedicated space); left: {:?}",
+            "  {level}: water, waste and vent inferred where no plan draws it: {} of {n_needs} lines run from the nearest pipe ({} runs: {}; {} offset clear of gear's dedicated space); left: {:?}; {to_legs} lines of what its plans draw ({}) left to the fixtures' legs; {} fixtures outside the building",
             inf.served,
             inf.runs.len(),
             ft_s.join(", "),
             inf.cleared,
-            inf.unserved
+            inf.unserved,
+            drawn.iter().cloned().collect::<Vec<_>>().join(", "),
+            outside.len()
         ));
         let where_ = if *planless {
             format!("No plan draws {level}'s water where its rooms don't stack on another floor's")
@@ -797,12 +971,13 @@ pub(super) fn infer_missing_water(
             StageName::BimBuild,
             &format!("Water, waste and vent inferred for {level}"),
             &format!(
-                "{where_}: {} fixture or room branch lines are run from the nearest pipe of their system ({}), marked inferred, never reported as drawn. Basis: {}; {}; {}.{}",
+                "{where_}: {} fixture or room branch lines are run from the nearest pipe of their system ({}), marked inferred, never reported as drawn. Basis: {}; {}; {}. {to_legs} lines of what its plans draw left to the fixtures' legs: {}.{}",
                 inf.served,
                 if ft_s.is_empty() { "nothing laid".to_string() } else { ft_s.join(", ") },
                 fill.main_basis,
                 fill.branch_basis,
                 fill.drain_basis,
+                fill.drawn_basis,
                 if inf.unserved.is_empty() {
                     String::new()
                 } else {
@@ -816,7 +991,7 @@ pub(super) fn infer_missing_water(
         );
         out.insert(
             level.clone(),
-            json!({"needs": n_needs, "served": inf.served, "runs": inf.runs.len(), "ft": ft, "unserved": inf.unserved, "no_water_plan": planless, "fed_from": fed_from.map(|f| &f.0), "fed_lines": fed_lines}),
+            json!({"needs": n_needs, "served": inf.served, "runs": inf.runs.len(), "ft": ft, "unserved": inf.unserved, "no_water_plan": planless, "fed_from": fed_from.map(|f| &f.0), "fed_lines": fed_lines, "drawn_left_to_legs": to_legs, "outside": outside}),
         );
         sp.mep.runs.extend(inf.runs);
     }
@@ -865,6 +1040,9 @@ pub(super) fn vent_stack_finding(job: &mut GuidedJob, vents: &Value, bases: &Val
     );
 }
 
+/// Fixtures outside the building listed by one floor, at most.
+const MAX_OUTSIDE_LISTED: usize = 40;
+
 /// Each built plumbing fixture's vertical legs to the runs that serve it
 /// ([`super::plumbing::fixture_legs`]): the fixtures the model builds (the spec's fixture tags and
 /// the read ones no tag stands for), their lines by their schedule row, each leg sized from the
@@ -872,11 +1050,14 @@ pub(super) fn vent_stack_finding(job: &mut GuidedJob, vents: &Value, bases: &Val
 /// else the rough-in table's row); a fitted fixture's (`fits`) waste and vent at its drain
 /// connection ([`super::fixturefit::drain_at`]: a tub's drain end). Each leg stands in the wall
 /// behind its fixture: the walls of `d`'s plans ([`fixture_walls`]; none without a drawing). A
-/// finding says what was laid, on what basis, and what no run of its line reaches. The counts.
+/// finding says what was laid, on what basis, and what no run of its line reaches. A fixture
+/// outside the building's footprint (`fp`) takes no leg (Q6883); a line with no run of it within
+/// the longest arm is asked about, one RFI per level and line ([`far_from_run_rfis`]). The counts.
 pub(super) fn fixture_legs_step(
     job: &mut GuidedJob,
     d: Option<&cadaddy_doc::Drawing>,
     sp: &mut cadaddy_walk3d::BuildingSpec,
+    fp: &BuildingFootprint,
     devices: &[super::readers::ReadDevice],
     fits: &[super::fixturefit::Fit],
     schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
@@ -886,9 +1067,15 @@ pub(super) fn fixture_legs_step(
     let (fill, products) = (super::waterfill::rules(), super::plumbproducts::rules());
     let lowest = super::plumbing::lowest_storey(sp).map(|l| storey_key(&l));
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let mut outside = 0usize;
     let fixtures: Vec<super::plumbing::LegFixture> = super::fillin::built_fixtures(sp, devices)
         .into_iter()
         .take(100_000)
+        .filter(|(level, _, at)| {
+            let out = fp.outside_ft(level, *at).is_some();
+            outside += usize::from(out);
+            !out
+        })
         .flat_map(|(level, tag, at)| {
             let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
             let words = row.map_or_else(|| tag.clone(), |r| format!("{tag} {} {}", r.fixture, r.description));
@@ -928,9 +1115,18 @@ pub(super) fn fixture_legs_step(
         return json!({"legs": 0, "arms": 0});
     }
     let walls = d.map(|d| fixture_walls(d, sp, &fixtures)).unwrap_or_default();
-    let out = super::plumbing::fixture_legs(sp, &fixtures, &walls, &same_storey, slopes);
+    let mut out = super::plumbing::fixture_legs(sp, &fixtures, &walls, &same_storey, slopes);
+    let far: Vec<Value> = out.get("far").and_then(Value::as_array).cloned().unwrap_or_default();
+    let arm_max_ft = out.get("arm_max_ft").and_then(Value::as_f64).unwrap_or(0.0);
+    let arm_basis = out.get("arm_max_basis").and_then(Value::as_str).unwrap_or("").to_string();
+    let rfis = far_from_run_rfis(sp, &far, arm_max_ft, &arm_basis);
+    out["outside_not_piped"] = json!(outside);
+    out["far_rfis"] = json!(rfis.len());
+    if let Some(o) = out.as_object_mut() {
+        o.remove("far");
+    }
     let n = |k: &str| out.get(k).and_then(Value::as_u64).unwrap_or(0);
-    if n("legs") + n("arms") + n("unserved") > 0 {
+    if n("legs") + n("arms") + n("unserved") + n("beyond_arm") > 0 {
         let ft = |k: &str| {
             out.get(k)
                 .and_then(Value::as_object)
@@ -944,17 +1140,20 @@ pub(super) fn fixture_legs_step(
             StageName::BimBuild,
             &format!("Fixture legs inferred: {} vertical legs ({}), {} arms to their runs ({})", n("legs"), ft("legs_ft"), n("arms"), ft("arms_ft")),
             &format!(
-                "Each fixture line is carried vertically from the fixture's rough-in to the run that serves it, marked inferred, never reported as drawn ({} lines joined to a stack or riser, {} vented through their waste stack). {} legs stand in the wall behind their fixture, joined to it by {} stub-outs ({}). Basis: {}.{}{}",
+                "Each fixture line is carried vertically from the fixture's rough-in to the run that serves it, marked inferred, never reported as drawn ({} lines joined to a stack or riser, {} vented through their waste stack). {} legs stand in the wall behind their fixture, joined to it by {} stub-outs ({}). {} lines with no run of theirs within {arm_max_ft:.0} ft are not joined, asked in {} RFIs ({arm_basis}); {} fixtures outside the building take no leg. Basis: {}.{}{}",
                 n("to_risers"),
                 n("stack_vented"),
                 n("in_wall"),
                 n("stub_outs"),
                 ft("stub_outs_ft"),
+                n("beyond_arm"),
+                rfis.len(),
+                outside,
                 out.get("basis").and_then(Value::as_str).unwrap_or(""),
                 if listed.is_empty() { String::new() } else { format!(" No run of the line within reach, still unconnected ({}): {}", n("unserved"), listed.join("; ")) },
                 if free.is_empty() { String::new() } else { format!(" No wall behind the fixture, the leg stands at it ({}): {}", n("free_standing"), free.join("; ")) }
             ),
-            if n("unserved") + n("free_standing") == 0 { 1 } else { 2 },
+            if n("unserved") + n("free_standing") + n("beyond_arm") == 0 { 1 } else { 2 },
             vec!["Check the rough-in heights against the fixtures' cut sheets and the enlarged plans' details".into()],
             None,
             false,
@@ -962,6 +1161,64 @@ pub(super) fn fixture_legs_step(
     }
     out
 }
+
+/// The plumbing pipe the build inferred (Q6883), in feet: vertical (legs, stacks, risers) and
+/// horizontal, each by system and by why it was laid (a fixture's leg, arm or stub-out, a branch
+/// or main filled in where no plan draws the line, a stack or vent stack carried, else its
+/// height source's first words).
+pub(super) fn inferred_pipe_report(sp: &cadaddy_walk3d::BuildingSpec) -> Value {
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let fill = super::waterfill::rules();
+    let plumbing: BTreeSet<&str> = fill.water.iter().chain(&fill.drainage).chain(std::iter::once(&fill.vent)).map(String::as_str).collect();
+    let why = |r: &cadaddy_walk3d::MepRun| -> String {
+        let h = r.height_source.as_str();
+        if h.starts_with(super::plumbing::LEG_SOURCE) {
+            "fixture leg".into()
+        } else if h.contains("stub-out") {
+            "fixture stub-out".into()
+        } else if h.contains("fixture arm") {
+            "fixture arm".into()
+        } else if r.size_source.contains(&fill.main_basis) && !fill.main_basis.is_empty() {
+            "main carried on (no plan draws the line)".into()
+        } else if r.size_source.contains("inferred:") {
+            "branch filled in (no plan draws the line)".into()
+        } else if h.contains("stack") || h.contains("riser") {
+            "stack or riser".into()
+        } else {
+            h.split([':', '(', ';']).next().unwrap_or("").trim().chars().take(40).collect()
+        }
+    };
+    let (mut vertical, mut horizontal): (BTreeMap<String, f64>, BTreeMap<String, f64>) = (BTreeMap::new(), BTreeMap::new());
+    let (mut v_why, mut h_why): (BTreeMap<String, f64>, BTreeMap<String, f64>) = (BTreeMap::new(), BTreeMap::new());
+    for r in sp.mep.runs.iter().take(MAX_ITEMS_REPORTED) {
+        if !plumbing.contains(r.system.as_str()) || super::waterfill::provenance(r) != super::waterfill::INFERRED {
+            continue;
+        }
+        let rise = match (r.top_ft, r.bottoms_ft.first()) {
+            (Some(t), Some(b)) if r.points.len() < 2 && t.is_finite() && b.is_finite() => (t - b).abs(),
+            _ => 0.0,
+        };
+        let run = r.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).filter(|l| l.is_finite()).sum::<f64>() / upf;
+        if rise > 0.0 {
+            *vertical.entry(r.system.clone()).or_default() += rise;
+            *v_why.entry(why(r)).or_default() += rise;
+        }
+        if run > 0.0 {
+            *horizontal.entry(r.system.clone()).or_default() += run;
+            *h_why.entry(why(r)).or_default() += run;
+        }
+    }
+    let round = |m: BTreeMap<String, f64>| m.into_iter().map(|(k, v)| (k, (v * 10.0).round() / 10.0)).collect::<BTreeMap<_, _>>();
+    let total = |m: &BTreeMap<String, f64>| (m.values().sum::<f64>() * 10.0).round() / 10.0;
+    json!({
+        "vertical_ft": total(&vertical), "horizontal_ft": total(&horizontal),
+        "vertical_by_system": round(vertical), "horizontal_by_system": round(horizontal),
+        "vertical_by_reason": round(v_why), "horizontal_by_reason": round(h_why),
+    })
+}
+
+/// Runs [`inferred_pipe_report`] looks at, at most.
+const MAX_ITEMS_REPORTED: usize = 500_000;
 
 /// The walls of the fixtures' storeys as `model.build` reads them off the plans
 /// ([`super::wallgen::planned_walls`]): centrelines and thicknesses, each under its fixtures'
