@@ -66,6 +66,13 @@ pub(crate) struct FillRules {
     pub branch_size_in: f64,
     /// How far from the nearest main a branch is still run (feet); farther stays unconnected.
     pub reach_ft: f64,
+    /// A fixture farther than this (feet) outside its level's footprint is misplaced: no pipe is
+    /// inferred to it, and why (Q6883).
+    pub outside_ft: f64,
+    pub outside_basis: String,
+    /// Why a line a plan of a level draws is not inferred there but for each fixture's leg and
+    /// arm ([`drawn_systems`], Q6883).
+    pub drawn_basis: String,
     /// A need this close to a branch already run (or a room's pipes already joined) takes it, not
     /// a line of its own back to the main (feet: one room's fixtures, back-to-back rooms).
     pub share_ft: f64,
@@ -1043,6 +1050,15 @@ fn off_square(a: [f64; 2], b: [f64; 2], u: [f64; 2]) -> f64 {
     let c = ((dx * u[0] + dy * u[1]) / l).abs().min(1.0);
     let s = ((dx * -u[1] + dy * u[0]) / l).abs().min(1.0);
     c.min(s).asin().to_degrees()
+}
+
+/// The lines a plan of a floor draws (Q6883): the systems of its level runs (`runs`: the floor's)
+/// that a plan draws ([`DRAWN`]; a stack or riser alone draws no routing on the floor). A line
+/// drawn on the floor is never inferred there but for each
+/// fixture's leg and arm to the nearest run of it: the plans are its routing, and a fixture they
+/// leave farther off is a gap to ask about, not a branch to invent.
+pub(crate) fn drawn_systems<'a>(runs: impl Iterator<Item = &'a MepRun>) -> BTreeSet<String> {
+    runs.take(MAX_ITEMS).filter(|r| r.top_ft.is_none() && r.points.len() >= 2 && provenance(r) == DRAWN).map(|r| r.system.clone()).collect()
 }
 
 /// A main or riser (what a branch is run from): a riser, or a run no plan draws on the floor.

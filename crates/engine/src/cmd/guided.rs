@@ -2601,3 +2601,7 @@ mod tub_drain_tests;
 
 #[cfg(test)]
 mod wet_wall_leg_tests;
+
+/// A line a plan of a level draws is inferred there only as each fixture's leg and arm (Q6883).
+#[cfg(test)]
+mod drawn_line_fill_tests;

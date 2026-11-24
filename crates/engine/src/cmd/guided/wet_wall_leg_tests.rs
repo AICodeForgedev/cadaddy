@@ -67,7 +67,17 @@ fn a_lavatorys_legs_stand_in_the_partition_its_plan_draws_not_at_its_middle() {
     let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
     let d = s.doc().unwrap_or_else(|e| panic!("{e}"));
     let n0 = sp.mep.runs.len();
-    let out = fixture_legs_step(&mut job, Some(d), &mut sp, &devices, &[], Some(&sch), &[], &crate::cmd::plumbing::DrainSlopes::default());
+    let out = fixture_legs_step(
+        &mut job,
+        Some(d),
+        &mut sp,
+        &BuildingFootprint::none(),
+        &devices,
+        &[],
+        Some(&sch),
+        &[],
+        &crate::cmd::plumbing::DrainSlopes::default(),
+    );
     let legs: Vec<&MepRun> = sp.mep.runs.iter().skip(n0).filter(|r| r.top_ft.is_some() && r.points.len() == 1).collect();
     assert_eq!(legs.len(), 4, "{out} {legs:?}");
     // CHECK: every vertical leg stands in the south partition (its middle line at y -2.25),

@@ -2645,8 +2645,27 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         }
         // A floor with no water plan: the water its derived mains don't reach, inferred from its
         // fixtures and its rooms' branches.
+        // Where the building stands: no pipe is inferred to a fixture read outside it (Q6883).
+        // (The shells the build traced: the spec holds them only once `model.build` has run.)
+        let footprint = match super::bspec::current(s, "bim_build") {
+            Ok((sp, true)) => {
+                let (shell, found) = match &shells {
+                    Some(sh) => (sh.clone(), circulation.clone()),
+                    None => {
+                        let (sh, found, _) = building_shells(s, &sp, job);
+                        (sh, found)
+                    }
+                };
+                match s.doc() {
+                    Ok(d) => BuildingFootprint::of_shells(d, &sp, &shell, &found),
+                    Err(_) => BuildingFootprint::none(),
+                }
+            }
+            _ => BuildingFootprint::none(),
+        };
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let inferred = infer_missing_water(job, &mut sp, &no_water_levels, &fed_water, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
+            let inferred =
+                infer_missing_water(job, &mut sp, &footprint, &no_water_levels, &fed_water, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if inferred.as_object().is_some_and(|o| !o.is_empty()) {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
@@ -2654,7 +2673,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         // The rest of the fill-in pass (Q6216): each fixture's waste and vent no drain or vent
         // line of its floor reaches, each air terminal no duct of its system reaches.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
-            let filled = fill_in_rest(job, &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
+            let filled = fill_in_rest(job, &mut sp, &footprint, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
             if filled.get("runs").and_then(Value::as_u64).unwrap_or(0) > 0 {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
@@ -2714,12 +2733,33 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             // connection, and up through the roof, before the fixtures' vents look for them.
             let vents = super::plumbing::vent_stacks(&mut sp, &same_storey);
             progress_line(&format!("  vent stacks: {vents}"));
-            let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &devices, &fixture_fits, schedule.as_ref(), &rough_in, &slopes);
+            let legs = fixture_legs_step(job, s.doc().ok(), &mut sp, &footprint, &devices, &fixture_fits, schedule.as_ref(), &rough_in, &slopes);
             let bases = super::plumbing::vent_stack_bases(&mut sp, &same_storey);
             progress_line(&format!("  vent stack branches and bases: {bases}"));
             vent_stack_finding(job, &vents, &bases);
             s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             progress_line(&format!("  fixture legs (vertical pipe from each fixture's rough-in to its runs): {legs}"));
+            // What of the plumbing was inferred, and why (Q6883).
+            let inferred = inferred_pipe_report(&sp);
+            progress_line(&format!("  inferred plumbing pipe (ft): {inferred}"));
+            if inferred["vertical_ft"].as_f64().unwrap_or(0.0) + inferred["horizontal_ft"].as_f64().unwrap_or(0.0) > 0.0 {
+                job.add_finding(
+                    StageName::BimBuild,
+                    &format!(
+                        "Plumbing pipe inferred: {:.0} ft vertical, {:.0} ft horizontal",
+                        inferred["vertical_ft"].as_f64().unwrap_or(0.0),
+                        inferred["horizontal_ft"].as_f64().unwrap_or(0.0)
+                    ),
+                    &format!(
+                        "Marked inferred, never reported as drawn. Vertical by system {} and by reason {}; horizontal by system {} and by reason {}",
+                        inferred["vertical_by_system"], inferred["vertical_by_reason"], inferred["horizontal_by_system"], inferred["horizontal_by_reason"]
+                    ),
+                    1,
+                    vec!["Check the inferred horizontal pipe against the plumbing plans: a line they draw is inferred only as the fixtures' legs and arms".into()],
+                    None,
+                    false,
+                );
+            }
             let check = super::plumbing::slope_check(&sp, &slopes);
             progress_line(&format!("  gravity pipe falls checked: {check}"));
             slope_findings(job, &falls, &check);
@@ -5973,6 +6013,7 @@ pub(super) fn gear_space_finding(job: &mut GuidedJob, g: &Value, when: &str) {
 pub(super) fn fill_in_rest(
     job: &mut GuidedJob,
     sp: &mut cadaddy_walk3d::BuildingSpec,
+    fp: &BuildingFootprint,
     devices: &[super::readers::ReadDevice],
     fits: &[super::fixturefit::Fit],
     schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
@@ -5988,6 +6029,10 @@ pub(super) fn fill_in_rest(
     // copies set into the rooms of their type), and a read one no tag stands for.
     let mut floors: BTreeMap<String, (String, Vec<super::fillin::FixtureAt>)> = BTreeMap::new();
     for (level, tag, at) in super::fillin::built_fixtures(sp, devices).into_iter().take(100_000) {
+        // Outside the building: misplaced, nothing inferred to it (Q6883).
+        if fp.outside_ft(&level, at).is_some() {
+            continue;
+        }
         let key = storey_key(&level);
         let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
         let words = row.map_or_else(|| tag.clone(), |r| format!("{tag} {} {}", r.fixture, r.description));
@@ -6020,6 +6065,13 @@ pub(super) fn fill_in_rest(
     let mut per_floor = serde_json::Map::new();
     for (key, (level, fixtures)) in &floors {
         let on: Vec<&cadaddy_walk3d::MepRun> = sp.mep.runs.iter().filter(|r| storey_key(&r.level) == *key).collect();
+        // A line a plan of the floor draws: only each fixture's leg and arm to it (Q6883).
+        let drawn = super::waterfill::drawn_systems(on.iter().copied());
+        let fixtures: Vec<super::fillin::FixtureAt> = fixtures
+            .iter()
+            .map(|f| super::fillin::FixtureAt { lines: f.lines.iter().filter(|l| !drawn.contains(*l)).cloned().collect(), ..f.clone() })
+            .collect();
+        let fixtures = &fixtures;
         let mut here = serde_json::Map::new();
         for rule in &rules {
             let vents = if rule.systems.iter().any(|s| drains.contains(s)) { Vec::new() } else { drains.clone() };
