@@ -1232,6 +1232,14 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
         });
     }
     let n_circulation = out.len();
+    // Every number the plans print (a room's tag, a door's mark), for the doors numbered after
+    // their rooms (Q6857).
+    let marks: Vec<(String, Vec2)> = texts
+        .iter()
+        .filter(|(_, t, _, _)| super::perceive::geometry::room_number(t) && !callouts.is_callout(t))
+        .map(|(_, t, at, _)| (t.trim().to_string(), *at))
+        .take(MAX_ROOMS * 10)
+        .collect();
     for (h, text, at, text_h) in texts {
         if out.len() >= MAX_ROOMS {
             break;
@@ -1473,6 +1481,45 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
             "{divided} room(s) open to the next room (no door or wall across, no wall line to close it) were divided from the floor they share at the narrowest place between their tags (a room separation line across the opening)."
         ));
     }
+    // The floor no label traced that holds a door numbered after a room (its back door) and
+    // touches that room joins it, whatever else it touches (Q6857).
+    let door_marks = door_marks(&out, &marks, &sp.levels);
+    let mut marked: Vec<String> = Vec::new();
+    for (key, f) in floors.iter_mut() {
+        let Some(f) = f.as_mut() else { continue };
+        let keep_out = missed_labels.get(key).map(Vec::as_slice).unwrap_or_default();
+        let here: Vec<(usize, Vec2)> = door_marks.iter().filter(|m| m.level == *key).map(|m| (m.room, m.at)).collect();
+        if here.is_empty() {
+            continue;
+        }
+        let changed: Vec<(usize, Vec<[Vec2; 2]>)> = f.join_marked(&here, keep_out).into_iter().map(|(n, r)| (n, r.to_vec())).collect();
+        for (n, rects) in changed {
+            let mut texts: Vec<&str> = door_marks.iter().filter(|m| m.level == *key && m.room == n).map(|m| m.text.as_str()).collect();
+            texts.sort_unstable();
+            texts.dedup();
+            let basis = format!(
+                "the floor no room label traces beside it, open to it and holding the door marked {}: a door is numbered after its room (drafting convention), so that floor is this room's",
+                texts.join(", ")
+            );
+            if refit_floor_room(&mut out, key, n, &rects) > 0 {
+                for t in out.iter_mut().filter(|t| t.on_floor && !t.circulation && t.floor_room == Some(n) && t.level.eq_ignore_ascii_case(key)) {
+                    if t.basis.is_none() {
+                        t.basis = Some(basis.clone());
+                    }
+                    if marked.len() < 20 {
+                        marked.push(format!("{} (door {})", t.number.as_deref().or(t.name.as_deref()).unwrap_or("?"), texts.join(", ")));
+                    }
+                }
+            }
+        }
+    }
+    if !marked.is_empty() {
+        notes.push(format!(
+            "{} room(s) took in the floor no label traced that holds a door numbered after them (a back door, its corridor or work area open to the room): {}.",
+            marked.len(),
+            marked.join("; ")
+        ));
+    }
     // The floor no label traced: a pocket a room's own door or a narrow passage cut off (its bath,
     // its entry) joins the one room it opens onto (Q6160).
     let mut joined = 0usize;
@@ -1480,16 +1527,7 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
         let Some(f) = f.as_mut() else { continue };
         let keep_out = missed_labels.get(key).map(Vec::as_slice).unwrap_or_default();
         for (n, rects) in f.join_pockets(keep_out) {
-            let outline = rects_outline(rects);
-            if outline.len() < 3 {
-                continue;
-            }
-            for t in out.iter_mut().filter(|t| t.on_floor && !t.circulation && t.floor_room == Some(n) && t.level.eq_ignore_ascii_case(key)) {
-                t.cached_area = cadaddy_geom::shoelace(&outline).abs();
-                t.cached_bounds = cadaddy_geom::Bounds2::from_points(outline.iter().copied());
-                t.outline = outline.clone();
-                joined += 1;
-            }
+            joined += refit_floor_room(&mut out, key, n, rects);
         }
     }
     if joined > 0 {
@@ -1517,6 +1555,79 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
         }
     }
     Ok(out)
+}
+
+/// The rooms traced on storey `key`'s floor grid as its room `n` (rectangles `rects` now) given
+/// that outline: how many.
+fn refit_floor_room(out: &mut [Traced], key: &str, n: usize, rects: &[[Vec2; 2]]) -> usize {
+    let outline = rects_outline(rects);
+    if outline.len() < 3 {
+        return 0;
+    }
+    let mut changed = 0;
+    for t in out.iter_mut().filter(|t| t.on_floor && !t.circulation && t.floor_room == Some(n) && t.level.eq_ignore_ascii_case(key)) {
+        t.cached_area = cadaddy_geom::shoelace(&outline).abs();
+        t.cached_bounds = cadaddy_geom::Bounds2::from_points(outline.iter().copied());
+        t.outline = outline.clone();
+        changed += 1;
+    }
+    changed
+}
+
+/// Whether `mark` numbers a door of room `number`: its number, or its number and one letter
+/// (`N`, `NA`, `N-B` for room `N`).
+fn door_of_room(mark: &str, number: &str) -> bool {
+    let (m, n) = (mark.trim(), number.trim());
+    if n.is_empty() {
+        return false;
+    }
+    if m.eq_ignore_ascii_case(n) {
+        return true;
+    }
+    let Some(rest) = m.get(..n.len()).filter(|h| h.eq_ignore_ascii_case(n)).and_then(|_| m.get(n.len()..)) else { return false };
+    let rest = rest.strip_prefix(['-', '.']).unwrap_or(rest);
+    // The room's number ends in a digit, so the letter is the door's, not part of the number.
+    n.ends_with(|c: char| c.is_ascii_digit()) && rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// A door mark of a room traced on a storey's floor grid, standing outside that room.
+struct DoorMark {
+    /// The storey's key (its name in capitals).
+    level: String,
+    /// The room of the storey's floor grid.
+    room: usize,
+    at: Vec2,
+    text: String,
+}
+
+/// The door marks (`marks`: the plans' numbers, where) of the rooms traced on a storey's floor
+/// grid, each outside its room. A door is numbered after its room; a number standing outside the
+/// room it numbers is that room's door (or its number printed again on a part of it the trace
+/// left out) (Q6857).
+fn door_marks(out: &[Traced], marks: &[(String, Vec2)], levels: &[Level]) -> Vec<DoorMark> {
+    let mut found = Vec::new();
+    for (text, at) in marks {
+        let Some(level) = level_at(levels, at.x, at.y) else { continue };
+        let rooms: Vec<&Traced> = out
+            .iter()
+            .filter(|t| {
+                t.on_floor
+                    && !t.circulation
+                    && t.floor_room.is_some()
+                    && t.level.eq_ignore_ascii_case(&level.name)
+                    && t.number.as_deref().is_some_and(|n| door_of_room(text, n))
+            })
+            .collect();
+        // One room of that number on the storey, the mark outside it.
+        let [room] = rooms[..] else { continue };
+        if cadaddy_geom::point_in_polygon(&room.outline, *at) {
+            continue;
+        }
+        if let Some(n) = room.floor_room {
+            found.push(DoorMark { level: level.name.to_ascii_uppercase(), room: n, at: *at, text: text.clone() });
+        }
+    }
+    found
 }
 
 /// The closed outline drawn round a room label at `at`: the smallest loop holding it, or, when

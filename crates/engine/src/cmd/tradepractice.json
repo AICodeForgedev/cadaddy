@@ -48,6 +48,19 @@
       "min_length_ft": 1.0
     },
     {
+      "id": "S-STAIR-FRAMING",
+      "trade": "structural",
+      "fills": "the members a floor's framing layout or plan draws over the stair that rises to the floor (Q6864): a member mostly over the stair's built treads and landings (over_share of its length, pad_in past their sides) that would stand in the stair's clear headroom where the floor lays its members is the stair's framing, not the floor's: over a flight its top on the line through the flight's nosings less the finish, from the landing or floor at the flight's foot (its underside seated on it) to the one at its head, its depth square to its slope; over a landing flat, its top the landing's surface less the finish; the finish is the floor's own build-up over its framing (subfloor and underlayment). A stair is read off its built body: a flat top tread_max_in deep or shallower is a tread, landing_min_in deep both ways a landing, treads in line a riser apart (riser_max_in at most) one flight; it rises to the floor whose surface is no more than top_reach_in over its top tread. A member left in the headroom_in clear headroom over a flight's nosings or a landing is said, as drawn",
+      "basis": "trade practice: a stair's stringers (carriages) run from the landing or floor at a flight's foot, seat-cut on it, to the landing or header at its head along the flight's rise and run, the treads on them; a mid landing is framed at its own height, its top the landing's finished surface less the finish laid on it; code: a stair's clear headroom is at least 80 in, measured vertically from a sloped line through the tread nosings or from a landing's surface (IBC 1011.3)",
+      "headroom_in": 80.0,
+      "pad_in": 3.0,
+      "over_share": 0.75,
+      "tread_max_in": 18.0,
+      "landing_min_in": 30.0,
+      "riser_max_in": 9.0,
+      "top_reach_in": 12.0
+    },
+    {
       "id": "S-FLOOR-JOIST-BEARING",
       "trade": "structural",
       "fills": "where a framed floor's joists bear between its outside walls: each joist line is cut at the bearing lines of the storey's walls under it that run across the joists, and each span is its own piece (numbers: line_fraction, the share of the floor's length a line of walls runs to be a bearing line; line_tol_in, walls this close are one line; angle_tol_deg, a wall this near square to the joists runs across them; min_span_ft, the shortest span kept; end_bearing_ft, a bearing line this near the floor's edge is the joists' end bearing, the joists running on over it to the edge in one piece (a cantilever); turn_span_share, where no framing layout draws the floor, its joists run the long way (between bearing lines across the floor's length) instead of across its shorter side when that way's longest span is at most this share of the other's (Q6688); words: bearing_words a wall type that carries the floor, non_bearing_words one that doesn't)",
