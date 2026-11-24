@@ -46,7 +46,7 @@ use super::{
     lighting, lightsched, loadcalc, loosesym, manifolds, memstat, mep, mepatoms, modify, mountlist, onelinegear, panelsched, perceive, planscale,
     plumbing, plumbproducts, powerpacks, printcond, printfp, printmep, printset, products, propfill, propuse, provenance, reach, readers, recess,
     requirements, revcurrency, rooms3d, runtidy, schedequip, schedules, scope, sheetanswers, sheetcheck, sheetreg, sitegrade, sitereg, sitework,
-    spec_import, spelled, stairs, strokesheets, submittals, symbolshape, symtable, throughwall, tradeatoms, traderooms, trusslayout, ugcircuit,
+    spec_import, spelled, stackfit, stairs, strokesheets, submittals, symbolshape, symtable, throughwall, tradeatoms, traderooms, trusslayout, ugcircuit,
     ugplan, ugsheets, unitmarks, unplacedequip, utilityxfmr, validate, validate_gear, validate_height, valueeng, wallbuildup, wallcheck, wallgen,
     walllayout, walltypes, waterfill, windowtypes, wiretable, wordrules,
 };

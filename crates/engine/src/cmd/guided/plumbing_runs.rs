@@ -447,6 +447,13 @@ pub(super) fn plumbing_feed_notes(
     regions: &[SheetRegion],
     fw: &super::waterfill::FeedWords,
 ) -> Vec<super::waterfill::FeedNote> {
+    plumbing_notes_where(d, regions, &|t| super::waterfill::feed_line(t, fw))
+}
+
+/// The plumbing sheets' notes on the job's drawing with a line `hit` says yes to, each joined
+/// whole ([`super::keynotes::notes_matching`]), with the storeys of the plan they are on (as
+/// [`plumbing_feed_notes`] gives them).
+pub(super) fn plumbing_notes_where(d: &cadaddy_doc::Drawing, regions: &[SheetRegion], hit: &dyn Fn(&str) -> bool) -> Vec<super::waterfill::FeedNote> {
     let plumbing: Vec<&SheetRegion> = regions.iter().filter(|r| r.discipline.eq_ignore_ascii_case("P")).take(MAX_LEVELS_REPORTED * 8).collect();
     if plumbing.is_empty() {
         return Vec::new();
@@ -490,7 +497,7 @@ pub(super) fn plumbing_feed_notes(
     }
     let mut out: Vec<super::waterfill::FeedNote> = Vec::new();
     for ((sheet, _), (on, texts)) in groups {
-        for (_, text) in super::keynotes::notes_matching(&texts, |t| super::waterfill::feed_line(t, fw)) {
+        for (_, text) in super::keynotes::notes_matching(&texts, hit) {
             if out.len() < MAX_FEED_NOTES_READ && !out.iter().any(|n| n.sheet == sheet && n.text == text) {
                 out.push(super::waterfill::FeedNote { sheet: sheet.clone(), on: on.iter().cloned().collect(), text });
             }
@@ -507,6 +514,12 @@ pub(super) const MAX_FEED_SHEET_TEXTS: usize = 50_000;
 /// The plumbing general-note sheets' notes on the water feed (sheets the job's drawing doesn't
 /// hold: read again from their files), each a note of every floor.
 pub(super) fn general_feed_notes(job: &GuidedJob, fw: &super::waterfill::FeedWords) -> Vec<super::waterfill::FeedNote> {
+    general_notes_where(job, &|t| super::waterfill::feed_line(t, fw))
+}
+
+/// The plumbing general-note sheets' notes with a line `hit` says yes to (sheets the job's
+/// drawing doesn't hold: read again from their files), each a note of every floor.
+pub(super) fn general_notes_where(job: &GuidedJob, hit: &dyn Fn(&str) -> bool) -> Vec<super::waterfill::FeedNote> {
     let held: BTreeSet<&str> = job.sheet_regions.iter().map(|r| r.number.as_str()).collect();
     let notes = |number: &str, discipline: &str, kind: &str, title: &str| {
         discipline.eq_ignore_ascii_case("p") && !held.contains(number) && (kind.contains("note") || title.to_ascii_uppercase().contains("NOTES"))
@@ -514,7 +527,7 @@ pub(super) fn general_feed_notes(job: &GuidedJob, fw: &super::waterfill::FeedWor
     let mut out = Vec::new();
     for (sheet, page) in pages_where(job, &notes) {
         let texts = cadaddy_mepfix::sheet_facts::texts(&page);
-        for (_, text) in super::keynotes::notes_matching(&texts, |t| super::waterfill::feed_line(t, fw)) {
+        for (_, text) in super::keynotes::notes_matching(&texts, hit) {
             if out.len() < MAX_FEED_NOTES_READ {
                 out.push(super::waterfill::FeedNote { sheet: sheet.clone(), on: Vec::new(), text });
             }
@@ -1239,6 +1252,85 @@ pub(super) fn fixture_walls(
         out.extend(read.into_iter().map(|(a, b, thick)| super::plumbing::PlanWall { level: f.level.clone(), a: [a.x, a.y], b: [b.x, b.y], thick }));
     }
     out
+}
+
+/// The fittings a plumbing note asks for at every stack (Q6919, [`super::stackfit`]): the
+/// plumbing sheets' notes on the job's drawing and its general-note sheets read for one ("provide
+/// a wall cleanout at the base of each waste stack, 12 in above floor"); one fitting at each stack
+/// base it names, on the face of the wall that holds the stack (the walls of the storey's plan,
+/// [`super::wallgen::planned_walls`]), at its height, and never two at one stack (a mirrored
+/// room's copy on the wall's other face, a neighbour's wall). `schedule`: its rows' words name the
+/// fitting's marks. What it did, and a finding naming the stacks and the note.
+pub(super) fn stack_fittings_step(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
+) -> Result<Value> {
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(Value::Null) };
+    let hit = |t: &str| super::stackfit::note_line(t);
+    let mut read = plumbing_notes_where(s.doc()?, &job.sheet_regions, &hit);
+    read.extend(general_notes_where(job, &hit));
+    let notes = super::stackfit::per_stack_notes(&read);
+    // The walls of the storeys whose stacks a note names (only those are fitted).
+    let mut walls: Vec<super::plumbing::PlanWall> = Vec::new();
+    if !notes.is_empty() {
+        let systems: BTreeSet<&str> = notes.iter().flat_map(|n| n.systems.iter().map(String::as_str)).collect();
+        let levels: BTreeSet<String> =
+            sp.mep.runs.iter().take(500_000).filter(|r| r.top_ft.is_some() && systems.contains(r.system.as_str())).map(|r| r.level.clone()).collect();
+        for level in levels.iter().take(MAX_LEVELS_REPORTED) {
+            let read = super::wallgen::planned_walls(s.doc()?, &sp, level);
+            walls.extend(read.into_iter().map(|(a, b, thick)| super::plumbing::PlanWall {
+                level: level.clone(),
+                a: [a.x, a.y],
+                b: [b.x, b.y],
+                thick,
+            }));
+        }
+    }
+    let row_words: BTreeMap<String, String> = schedule
+        .map(|sch| sch.rows.iter().map(|r| (r.tag.trim().to_ascii_uppercase(), format!("{} {}", r.fixture, r.description))).collect())
+        .unwrap_or_default();
+    let out = super::stackfit::fit_stacks(&mut sp, &notes, &walls, &row_words, &same_storey);
+    let fittings: Vec<&Value> = out.get("fittings").and_then(Value::as_array).into_iter().flatten().collect();
+    let n = |f: &Value, k: &str| f.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let changed = out.get("relaid").and_then(Value::as_u64).unwrap_or(0) > 0
+        || fittings.iter().any(|f| n(f, "added") + n(f, "removed") + n(f, "heights_from_note") > 0);
+    if changed {
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    }
+    for f in &fittings {
+        let said: Vec<&str> = f.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(4).collect();
+        if said.is_empty() && n(f, "removed") == 0 {
+            continue;
+        }
+        let kind = f.get("fitting").and_then(Value::as_str).unwrap_or("fitting");
+        let list =
+            |k: &str| f.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(20).collect::<Vec<_>>().join("; ");
+        job.add_finding(
+            StageName::BimBuild,
+            &format!(
+                "{kind}s at the stack bases: {} of {} noted stack bases have one ({} laid in by the note, {} as the plans show them); {} shown twice at one stack taken out",
+                n(f, "at_noted_bases"),
+                n(f, "noted_bases"),
+                n(f, "added"),
+                n(f, "kept_from_plans"),
+                n(f, "removed")
+            ),
+            &format!(
+                "{}. Each laid in is marked derived, the note its basis, never reported as drawn. Notes: {}. Laid in: {}. Taken out ({}): {}.",
+                f.get("basis").and_then(Value::as_str).unwrap_or(""),
+                if said.is_empty() { "none (only the doubles taken out)".to_string() } else { said.join(" | ") },
+                list("added_listed"),
+                f.get("one_basis").and_then(Value::as_str).unwrap_or(""),
+                list("removed_listed")
+            ),
+            1,
+            vec![format!("Check the {kind}s at the stacks against the plumbing riser diagram and the wet walls' access")],
+            None,
+            false,
+        );
+    }
+    Ok(out)
 }
 
 /// The pipes of the guest rooms the plumbing plans show (an enlarged plan draws one or two rooms
