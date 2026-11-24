@@ -1707,6 +1707,7 @@
 	Point Light	Luz puntual
 	Spotlight	Foco
 	Distant Light	Luz distante
+	Area Light	Luz de área
 	Change Lights	Cambiar luces
 	Section Plane	Plano de sección
 	Live Section	Sección dinámica
@@ -2815,6 +2816,7 @@
 	Link 4D Task	Vincular tarea 4D
 	4D State at a Date	Estado 4D en una fecha
 	Export 4D Video	Exportar vídeo 4D
+	Export Tour Video	Exportar vídeo del recorrido
 	Clear 4D Schedule	Borrar programación 4D
 	Import Schedule...	Importar programación...
 	Export Video...	Exportar vídeo...
@@ -3534,3 +3536,31 @@
 	Conduit Runs	Tramos de conducto
 	Conduit Run Edits	Ediciones de tramos de conducto
 	Read Slab and Foundation Design	Leer el diseño de losa y cimentación
+	Multiple Insert	Inserción múltiple
+	List Job Questions	Listar las preguntas del trabajo
+	Review Job Sheet Reading	Revisar la lectura del plano del trabajo
+	Save changes to block "{name}"?	¿Guardar los cambios en el bloque "{name}"?
+	Enter number of rows (---)	Indique el número de filas (---)
+	Enter number of columns (|||)	Indique el número de columnas (|||)
+	Enter distance between rows or specify unit cell (---)	Indique la distancia entre filas o designe la celda unidad (---)
+	Specify distance between columns (|||)	Precise la distancia entre columnas (|||)
+	Specify X scale factor	Precise el factor de escala X
+	Enter X scale factor, specify opposite corner	Indique el factor de escala X, precise la esquina opuesta
+	Specify Z scale factor or	Precise el factor de escala Z o
+	Specify included angle for arc	Precise el ángulo incluido del arco
+	The object is minserted.	El objeto es una inserción múltiple.
+	Enter choice, 1 to 5	Indique una opción, de 1 a 5
+	Enter denominator of smallest fraction to display	Indique el denominador de la fracción más pequeña que se mostrará
+	Enter number of digits to right of decimal point (0 to 8)	Indique el número de decimales (0 a 8)
+	Enter number of fractional places for display of angles (0 to 8)	Indique el número de decimales de los ángulos (0 a 8)
+	Measure angles clockwise?	¿Medir los ángulos en sentido horario?
+	Invalid choice.	Opción no válida.
+	Requires an integer value.	Se requiere un número entero.
+	Requires valid numeric angle or two points.	Se requiere un ángulo numérico válido o dos puntos.
+	The Block Editor is already editing "{current}".	El Editor de bloques ya está editando "{current}".
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Fuentes que AutoCAD en Windows no tiene: {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS con portableFonts escribe fuentes de Windows para las que tienen una.
+	Read Accessory and Casework Schedules	Leer cuadros de accesorios y mobiliario fijo
+	`plane` is xy, yz or zx	`plane` es xy, yz o zx
+	give `axis` or `plane`, not both	indique `axis` o `plane`, no ambos
+	Rewire Run	Recablear tramo

@@ -21,8 +21,9 @@
 //! Where no ceiling is built on a level the build laid ceilings out on (a space no room was
 //! traced in), the ceiling is its level's, as model.clashes measures it. What stays: an area the reflected ceiling plans leave open to the
 //! structure is exposed, so what is in it keeps its height. A terminal kind the rule names as not
-//! set in a ceiling (a sidewall register, a floor grille) keeps its height, and so does a height
-//! an edit set (its `bottom_ft` correction). A duct height a document gives stays too
+//! set in a ceiling (a sidewall register, a floor grille) keeps its height; one its air device
+//! schedule mounts on a wall or a duct is set at its mounting height ([`super::airmount`], Q6849).
+//! A height an edit set (its `bottom_ft` correction) stays. A duct height a document gives stays too
 //! (model.clashes reports one below the ceiling), as do risers, the roof's runs and a run with no
 //! height source (a spec written by hand gives its heights).
 //!
@@ -97,6 +98,8 @@ pub(crate) struct Seated {
     pub terminals_checked: usize,
     /// Terminals set into the ceiling over them.
     pub terminals: usize,
+    /// Wall- and duct-mounted terminals set at their mounting height (Q6849).
+    pub on_walls: usize,
     /// Duct runs with no height of their own raised over the ceilings they pass under.
     pub runs: usize,
     /// Duct runs with no height of their own brought down out of the structure over them.
@@ -112,7 +115,7 @@ pub(crate) struct Seated {
 
 impl Seated {
     pub(crate) fn moved(&self) -> usize {
-        self.terminals + self.runs + self.lowered
+        self.terminals + self.on_walls + self.runs + self.lowered
     }
 
     pub(crate) fn json(&self) -> Value {
@@ -120,6 +123,7 @@ impl Seated {
             "rule": RULE,
             "terminals_checked": self.terminals_checked,
             "terminals_set_in_ceiling": self.terminals,
+            "terminals_set_on_walls": self.on_walls,
             "ducts_raised_over_ceiling": self.runs,
             "ducts_lowered_under_structure": self.lowered,
             "ducts_too_deep_for_plenum": self.tight,
@@ -222,7 +226,28 @@ pub(crate) fn seat_with(
 ) -> Seated {
     let mut out = Seated::default();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    // A wall- or duct-mounted terminal (its schedule's mounting, Q6849) is no ceiling one: its
+    // height is its schedule's, else the sidewall rule's under the ceiling where it is (its
+    // level's where none is built) or low over the floor.
+    let side = super::airmount::Rule::load();
+    let schedule = std::mem::take(&mut sp.mep.air_device_schedule);
+    let level_ceilings: BTreeMap<String, f64> =
+        sp.levels.iter().filter(|l| l.ceiling_ft.is_finite() && l.ceiling_ft > 0.0).map(|l| (l.name.to_ascii_lowercase(), l.ceiling_ft)).collect();
     for t in sp.mep.terminals.iter_mut().take(MAX_ITEMS) {
+        if side.on_a_side(&schedule, t) {
+            if !t.bottom_ft.is_finite() || t.corrections.iter().any(|c| c.key == "bottom_ft") {
+                continue;
+            }
+            let c = ceiling(&t.level, t.at).or_else(|| level_ceilings.get(&t.level.to_ascii_lowercase()).copied());
+            if let Some((b, _)) = side.bottom_ft(&schedule, t, c)
+                && (t.bottom_ft - b).abs() > SLACK_FT
+            {
+                out.list(&t.terminal_kind, &t.level, [t.at[0] / upf, t.at[1] / upf], t.bottom_ft, b);
+                t.bottom_ft = b;
+                out.on_walls += 1;
+            }
+            continue;
+        }
         if !rule.in_ceiling(&t.terminal_kind) || !t.bottom_ft.is_finite() || t.corrections.iter().any(|c| c.key == "bottom_ft") {
             continue;
         }
@@ -235,6 +260,7 @@ pub(crate) fn seat_with(
             out.by_level.entry(t.level.clone()).or_default()[0] += 1;
         }
     }
+    sp.mep.air_device_schedule = schedule;
     let ducts: Vec<String> = sp.mep.systems.iter().filter(|s| s.kind == MepKind::Duct).map(|s| s.name.clone()).collect();
     let step = STEP_FT * upf;
     for r in sp.mep.runs.iter_mut().take(MAX_ITEMS) {
@@ -377,15 +403,17 @@ mod tests {
         };
         let got = seat_with(&mut sp, &rule(), &ceiling, &|_: &str| None);
         let t: Vec<f64> = sp.mep.terminals.iter().map(|t| (t.bottom_ft * 1000.0).round() / 1000.0).collect();
-        // Down into room A's ceiling from the level's, up into room B's; the sidewall register, the
-        // VAV box over the ceiling, a grille in the exposed space and a height an edit set stay.
-        assert_eq!(t, vec![7.833, 8.5, 7.0, 9.5, 9.0, 8.25]);
+        // Down into room A's ceiling from the level's, up into room B's; the VAV box over the
+        // ceiling, a grille in the exposed space and a height an edit set stay. The sidewall
+        // register is no ceiling one: on its wall, its 6" face's top 6" under room A's ceiling
+        // (M-TERMINAL-SIDEWALL, Q6849), not left where its 7' was read.
+        assert_eq!(t, vec![7.833, 8.5, 6.833, 9.5, 9.0, 8.25]);
         let b: Vec<f64> = sp.mep.runs.iter().map(|r| (r.bottoms_ft[0] * 1000.0).round() / 1000.0).collect();
         // The inferred branch over room B's 8'-6" (and the clearance); the default main over the
         // highest it passes under (room B's); a tagged height, one already over the ceiling, one
         // in the exposed space and a pipe stay.
         assert_eq!(b, vec![8.75, 8.75, 7.5, 9.5, 6.0, 7.0]);
-        assert_eq!((got.terminals, got.runs, got.terminals_checked), (2, 2, 2));
+        assert_eq!((got.terminals, got.on_walls, got.runs, got.terminals_checked), (2, 1, 2, 2));
         assert_eq!(got.json()["by_level"]["Level 1"], json!({"terminals": 2, "ducts": 2}));
         let again = seat_with(&mut sp, &rule(), &ceiling, &|_: &str| None);
         assert_eq!(again.moved(), 0, "once");

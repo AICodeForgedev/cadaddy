@@ -148,10 +148,16 @@ impl EntityKind {
                 sp.transform(m);
                 return true;
             }
-            // A light is a point in space and where it points: both follow any transform.
+            // A light is a point in space and where it points: both follow any transform; an area
+            // light's face turns and scales with them.
             EntityKind::Light(l) => {
+                let (u, w) = l.area_axes();
+                let (u2, w2) = (lin(m, u), lin(m, w));
                 p(&mut l.position);
                 p(&mut l.target);
+                l.width *= u2.len();
+                l.length *= w2.len();
+                l.set_width_axis(u2);
                 return true;
             }
             EntityKind::Ray(r) | EntityKind::XLine(r) => {

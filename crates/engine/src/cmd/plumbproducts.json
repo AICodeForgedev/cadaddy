@@ -61,5 +61,17 @@
     "depth": ["D", "DEPTH", "DEEP", "PROJ", "PROJECTION", "FRONT TO BACK"],
     "height": ["H", "HEIGHT", "HIGH", "TALL"]
   },
-  "dimension_source": "A fixture cut sheet prints its overall size after a label (`Overall Dimensions: 20-1/2\" W x 28-3/4\" D x 30\" H`): its width along its wall, its depth out from it, its height. Sides named by these words go where they say; unnamed ones are read in that order (width, depth, height), as cut sheets print them. Millimetres in brackets beside the inches are the same size. The body is built that size (Q6808): what was bought, not a usual size."
+  "dimension_source": "A fixture cut sheet prints its overall size after a label (`Overall Dimensions: 20-1/2\" W x 28-3/4\" D x 30\" H`): its width along its wall, its depth out from it, its height. Sides named by these words go where they say; unnamed ones are read in that order (width, depth, height), as cut sheets print them. Millimetres in brackets beside the inches are the same size. The body is built that size (Q6808): what was bought, not a usual size.",
+  "unit_shell": {
+    "_what": "A bath or shower unit bought with its walls (Q6850): a tub/shower module or wall set whose schedule row or approved cut sheet says it comes with its own walls is built with them, each wall up from the floor to the height its cut sheet prints, on the tub's closed sides (its back and its ends against the room's walls; the open side is its apron's). Its body stands as high as the apron its cut sheet prints (`16\" apron`), not a usual tub's.",
+    "kinds": ["shower"],
+    "apron_words": ["APRON"],
+    "wall_words": ["BATH/SHOWER MODULE", "TUB/SHOWER MODULE", "SHOWER MODULE", "BATH MODULE", "WALL SET", "WALL KIT", "WALL SURROUND", "SURROUND", "INTEGRAL WALLS", "TONGUE-AND-GROOVE WALLS", "3 WALLS", "THREE WALLS"],
+    "count_words": {"2": 2, "TWO": 2, "3": 3, "THREE": 3, "4": 4, "FOUR": 4},
+    "walls_default": 3,
+    "wall_height_in": [60.0, 96.0],
+    "usual_wall_in": 72.0,
+    "usual_basis": "trade practice: a one-piece or sectional bath/shower wall set stands about 72 in over the floor (its cut sheet prints no height)",
+    "source": "A cut sheet prints the unit's overall height as its tallest dimension (the walls' top, `74-1/4\"`), taller than the unit is long or wide; the number of walls by its words (`3 WALLS`, `three-wall`), else an alcove unit's three (its back and both ends)."
+  }
 }

@@ -70,6 +70,12 @@ fn fact_for<'a>(f: &Field, header: &'a BTreeMap<String, String>) -> Option<(&'a 
     f.labels.iter().find_map(|l| header.iter().find(|(k, v)| usable(k, v) && has_phrase(k, l)).map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
+/// The header fact that gives a panel property (`bus_amps`, `main`, `voltage`, `phase`: the
+/// rules' `key`), as printed. (label, value).
+pub(crate) fn header_fact<'a>(key: &str, header: &'a BTreeMap<String, String>) -> Option<(&'a str, &'a str)> {
+    rules().fields.iter().find(|f| f.key == key).and_then(|f| fact_for(f, header))
+}
+
 /// The first number of a text (`225A` → 225; `1,200 A` → 1200).
 fn first_number(t: &str) -> Option<f64> {
     let s: String = t.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.').collect();
@@ -304,6 +310,22 @@ mod tests {
         let ps = props_of(&s, false);
         assert!(get(&ps, "bus_amps").is_none(), "{ps:?}");
         assert_eq!(ps.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["schedule"]);
+    }
+
+    /// Headers labelled as some sets label them (Q6709): `MAIN OCPD`, `MAIN BUS RATING` (the bus,
+    /// not the main), `SYSTEM`; a grounding system is no system voltage.
+    #[test]
+    fn main_ocpd_main_bus_rating_and_system_labels() {
+        let h: BTreeMap<String, String> =
+            [("main bus rating", "225 A"), ("main ocpd", "MLO"), ("system", "120/208V - 3P"), ("grounding system", "UFER")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        assert_eq!(header_fact("main", &h), Some(("main ocpd", "MLO")));
+        assert_eq!(header_fact("bus_amps", &h), Some(("main bus rating", "225 A")));
+        assert_eq!(header_fact("voltage", &h), Some(("system", "120/208V - 3P")));
+        let g: BTreeMap<String, String> = [("grounding system".to_string(), "UFER".to_string())].into_iter().collect();
+        assert_eq!(header_fact("voltage", &g), None);
     }
 
     /// A typical schedule is every panel of its type's: a room panel whose record names it, or

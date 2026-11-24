@@ -1,0 +1,23 @@
+{
+  "_doc": "Q6828: a window's frame depth and the plane it is set at, read off the window details and the approved window submittals, else the window's kind (its schedule row's words), else the trade default below. Words are matched whole (a word's ends are not letters or digits).",
+  "window_words": ["WINDOW", "WINDOWS", "WDW", "WDWS", "WIN", "FENESTRATION", "GLAZED UNIT", "SASH"],
+  "depth_words": ["FRAME DEPTH", "JAMB DEPTH", "FRAME", "DEEP", "DEPTH"],
+  "depth_reach_chars": 24,
+  "depth_range_in": [1.5, 12.0],
+  "planes": [
+    {"plane": "sheathing", "words": ["NAILING FIN", "NAIL FIN", "NAILING FLANGE", "NAIL FLANGE", "MOUNTING FIN", "MOUNTING FLANGE", "INSTALLATION FLANGE", "INTEGRAL FIN", "FIN"]},
+    {"plane": "centre", "words": ["CENTERED IN WALL", "CENTER OF WALL", "CENTERED IN OPENING", "CENTRED IN WALL", "CENTRE OF WALL"]},
+    {"plane": "interior_face", "words": ["FLUSH WITH INTERIOR", "FLUSH W/ INTERIOR", "INTERIOR FACE OF WALL", "FLUSH WITH FINISH"]},
+    {"plane": "exterior_face", "words": ["FLUSH WITH EXTERIOR", "FLUSH W/ EXTERIOR", "EXTERIOR FACE OF WALL"]}
+  ],
+  "mark_words": ["TYPE", "TYPES", "MARK", "TAG", "WINDOW", "WDW"],
+  "submittal_name_words": ["WINDOW", "WINDOWS", "WDW", "FENESTRATION"],
+  "sent_back_words": ["REJECTED", "REVISE AND RESUBMIT", "REVISE & RESUBMIT", "NOT APPROVED", "AMEND AND RESUBMIT"],
+  "max_submittal_files": 40,
+  "max_submittal_pages": 30,
+  "kinds": [
+    {"name": "storefront", "words": ["STOREFRONT", "STORE FRONT"], "depth_in": 4.5, "plane": "centre", "basis": "assumed (trade practice): a storefront frame is 4 1/2\" deep, set in the middle of its opening; no window detail or approved product gives this window's frame"}
+  ],
+  "default": {"name": "flanged window", "depth_in": 3.25, "plane": "sheathing", "basis": "assumed (trade practice): a flanged window's frame is 3 1/4\" deep, its nailing fin lapped onto the wall's sheathing; no window detail or approved product gives this window's frame"},
+  "source": "the window details and approved window submittals (their sheet or file and words); else trade practice for the window's kind"
+}

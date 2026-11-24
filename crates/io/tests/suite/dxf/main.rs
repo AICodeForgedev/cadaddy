@@ -38,6 +38,9 @@ mod hatch_pattern_def;
 mod headernan;
 mod helix_roundtrip;
 mod hidden_objects_roundtrip;
+// The IFC seeds the `fuzz` example uses too (a WALLGEN-style building written by `write_ifc`).
+#[path = "../../../examples/common/ifc_seed.rs"]
+mod ifc_seed;
 mod layer_filters_roundtrip;
 mod layout_image_origin_roundtrip;
 mod leader_vertex_elevation;

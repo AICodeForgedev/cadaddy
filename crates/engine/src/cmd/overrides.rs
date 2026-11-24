@@ -74,6 +74,7 @@ const MOVING: [&str; 7] = ["move", "3dmove", "stretch", "align", "grip.move", "g
 /// steps after the build, not what it reads ([`build_input`]).
 const COPIED_BY_HAND: &str = "copied by hand";
 const MOVED_BY_HAND: &str = "moved by hand";
+const BROUGHT_BACK: &str = "a hand-made element brought back";
 const FOUND_AT_REBUILD: &str = "a copy made by hand before copies were recorded: kept at the rebuild";
 const LIST: &str = "override.list";
 const REVERT: &str = "override.revert";
@@ -405,13 +406,43 @@ fn apply(d: &mut Drawing, o: &mut Override, h: Option<Handle>, touched: &mut Vec
             if !overrides::applied_ids(&e.common.xdata).contains(&id) {
                 before.clear();
             }
+            let old_ty = store.get("type").map(cadaddy_doc::props::Prop::text).unwrap_or_default();
             for en in props.iter() {
                 if !before.iter().any(|(k, _)| k.eq_ignore_ascii_case(&en.key)) {
                     before.push((en.key.clone(), store.get(&en.key).cloned()));
                 }
                 store.set(&en.key, en.prop.clone());
             }
-            d.modify_entity(h, |e| e.common.xdata = overrides::mark(&cadaddy_doc::props::write(&e.common.xdata, &store), id).into()).ok()?;
+            // A piece of a run re-typed takes its new type's item (Q6848); taking the override
+            // off puts the old item back.
+            let followed = if props.iter().any(|en| en.key.eq_ignore_ascii_case("type")) {
+                super::mepatoms::retype::follow_type(&mut store, &old_ty, super::mepatoms::rules())
+            } else {
+                Vec::new()
+            };
+            for (k, was) in &followed {
+                if !before.iter().any(|(b, _)| b.eq_ignore_ascii_case(k)) {
+                    before.push((k.to_string(), was.clone()));
+                }
+            }
+            // A type or size set re-types its build record (Q6842); what the record said is kept
+            // with the rest of `before`, so taking the override back puts it back.
+            let rec_edits = super::bimlook::followed_edits(props, &store, &followed);
+            let rec = super::bimlook::record_edits(&e.common.xdata, &rec_edits);
+            for (k, _) in &rec {
+                let key = format!("{}{k}", super::bimlook::RECORD_BEFORE);
+                if !before.iter().any(|(b, _)| b.eq_ignore_ascii_case(&key)) {
+                    let was = super::bimlook::record_tag(&e.common.xdata, k)
+                        .map(|v| cadaddy_doc::props::Prop::new(v, cadaddy_doc::props::Source::computed()));
+                    before.push((key, was));
+                }
+            }
+            let set: Vec<(&str, Option<String>)> = rec.into_iter().map(|(k, v)| (k, Some(v))).collect();
+            d.modify_entity(h, |e| {
+                let x = super::bimlook::set_record(&cadaddy_doc::props::write(&e.common.xdata, &store), &set);
+                e.common.xdata = overrides::mark(&x, id).into();
+            })
+            .ok()?;
             touched.push(h);
             Some(h)
         }
@@ -488,7 +519,16 @@ fn unapply(d: &mut Drawing, o: &Override, touched: &mut Vec<Handle>) -> Option<H
         Change::Props { before, .. } => {
             let h = marked(d, o)?;
             let mut store = d.entity(h).map(|e| cadaddy_doc::props::read(&e.common.xdata)).unwrap_or_default();
-            for (k, was) in before {
+            // The build record's tags as they were before the re-type (Q6842).
+            let mut record: Vec<(&str, Option<String>)> = Vec::new();
+            for (k, was) in before.iter() {
+                if let Some(tag) = k.strip_prefix(super::bimlook::RECORD_BEFORE)
+                    && let Some(key) = super::bimlook::RECORD_KEYS.iter().find(|r| r.eq_ignore_ascii_case(tag))
+                {
+                    record.push((key, was.as_ref().map(cadaddy_doc::props::Prop::text)));
+                }
+            }
+            for (k, was) in before.iter().filter(|(k, _)| !k.starts_with(super::bimlook::RECORD_BEFORE)) {
                 match was {
                     Some(p) => {
                         store.set(k, p.clone());
@@ -498,7 +538,11 @@ fn unapply(d: &mut Drawing, o: &Override, touched: &mut Vec<Handle>) -> Option<H
                     }
                 }
             }
-            d.modify_entity(h, |e| e.common.xdata = overrides::unmark(&cadaddy_doc::props::write(&e.common.xdata, &store), id).into()).ok()?;
+            d.modify_entity(h, |e| {
+                let x = super::bimlook::set_record(&cadaddy_doc::props::write(&e.common.xdata, &store), &record);
+                e.common.xdata = overrides::unmark(&x, id).into();
+            })
+            .ok()?;
             touched.push(h);
             Some(h)
         }
@@ -609,6 +653,8 @@ pub(crate) fn after_build(s: &mut Session) {
         && let Some(built) = &built
     {
         super::hostfollow::follow(built, d);
+        // Their trade pieces are laid again where the walls stand now (Q6839).
+        let _ = super::tradeatoms::wall_pieces_follow(built, d);
         // The rooms the moved walls bound and their finishes follow them too (Q6816).
         let _ = super::tradeatoms::finishes_follow(built, d);
     }
@@ -866,15 +912,33 @@ pub(crate) fn record(s: &mut Session, p: &Value) -> Result<Value> {
 /// added are copies a person made, recorded as such; a hand-made copy changed since is kept as
 /// it is now (its `add` override's object), and one erased is let go (its override taken away).
 pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Drawing>>) {
-    if !s.journal.at_top() {
+    if !s.journal.outermost() {
         return;
     }
     let Some(before) = before else { return };
     let cmd = s.outer_command.to_ascii_lowercase();
+    // Hand-made elements made and erased again inside this one command (a script, LISP, a batch
+    // of calls): the model before it and after it never shows them, so the comparison below
+    // can't give their overrides back (Q6844).
+    let unplaced = match s.doc() {
+        Ok(d) if !std::ptr::eq(before.as_ref(), d) && !d.overrides.same(&before.overrides) && vanished(d, before) => unplaced_adds(d, before),
+        _ => Ok(Vec::new()),
+    };
+    match unplaced {
+        Ok(ids) if !ids.is_empty() => {
+            if let Err(e) = s.doc_mut().map_err(|e| e.to_string()).and_then(|d| let_go(d, &ids).map(|_| ())) {
+                s.echo(e);
+            }
+        }
+        Ok(_) => {}
+        Err(e) => s.echo(e),
+    }
     let Ok(d) = s.doc() else { return };
     // Nothing to record (no copying or moving command), and no hand-made copy to follow (no
     // overrides at all): no comparing the model with the one before.
-    let acts = COPYING.contains(&cmd.as_str()) || MOVING.contains(&cmd.as_str()) || cmd.starts_with("grip");
+    // OOPS may bring back a hand-made element whose override went with its erasing (the last
+    // one leaves no store at all).
+    let acts = COPYING.contains(&cmd.as_str()) || MOVING.contains(&cmd.as_str()) || cmd.starts_with("grip") || cmd == "oops";
     if (!acts && d.overrides.is_none()) || std::ptr::eq(before.as_ref(), d) || d.model.unchanged_from(&before.model) {
         return;
     }
@@ -884,7 +948,13 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
         if copying { added.iter().copied().filter(|h| d.model.get(*h).is_some_and(|e| wallgen::made_as(e).is_some())).collect() } else { Vec::new() };
     let hand = |dr: &Drawing, h: &Handle| dr.model.get(*h).is_some_and(|e| hand_made(e));
     let changed: Vec<Handle> = modified.iter().chain(&added).copied().filter(|h| !copies.contains(h) && hand(d, h)).collect();
-    let gone: Vec<Handle> = erased.iter().copied().filter(|h| hand(before, h)).collect();
+    // Erased: hand-made, or a hand-drawn object registered as an added item (`override.add`
+    // kind add: marked, with no build tag).
+    let gone: Vec<Handle> = erased
+        .iter()
+        .copied()
+        .filter(|h| hand(before, h) || before.model.get(*h).is_some_and(|e| !overrides::applied_ids(&e.common.xdata).is_empty()))
+        .collect();
     let built = |dr: &Drawing, h: &Handle| dr.model.get(*h).is_some_and(|e| super::revise3d::built_object(e));
     // Generated elements a person moved (Q6620): moved again after every rebuild.
     let moves: Vec<(Handle, [f64; 3])> = if MOVING.contains(&cmd.as_str()) {
@@ -925,14 +995,20 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
     // Still in the model under the mark (a rebuild put it back elsewhere): not erased.
     let present: std::collections::HashSet<u32> =
         if gone_ids.is_empty() { Default::default() } else { d.model.iter().flat_map(|e| overrides::applied_ids(&e.common.xdata)).collect() };
-    for id in gone_ids {
+    // Hidden: the added items were taken out by hiding them (override.show), not erased.
+    let hidden = ov.hidden;
+    for id in gone_ids.into_iter().filter(|_| !hidden) {
         if !present.contains(&id) && matches!(ov.get(id).map(|o| &o.change), Some(Change::Add { .. })) {
             ov.remove(id);
             dirty = true;
         }
     }
+    // Hand-made elements back in the model with no `add` override of their own (OOPS after an
+    // ERASE gave theirs back, Q6844): recorded again, else no override keeps them.
+    let mut unkept = Vec::new();
     for h in changed {
         let Some(e) = d.model.get(h) else { continue };
+        let mut kept = false;
         for id in overrides::applied_ids(&e.common.xdata) {
             if let Some(o) = ov.get_mut(id)
                 && let Change::Add { entity } = &mut o.change
@@ -940,12 +1016,59 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
                 **entity = (**e).clone();
                 o.applied = Some(h);
                 dirty = true;
+                kept = true;
             }
+        }
+        if !kept && !ov.hidden {
+            unkept.push(h);
         }
     }
     if dirty && let Ok(t) = ov.to_json() {
         d.overrides = Some(t).into();
     }
+    if !unkept.is_empty()
+        && let Err(e) = adopt(d, &unkept, Author::User, &format!("{BROUGHT_BACK} ({cmd})"))
+    {
+        s.echo(e);
+    }
+}
+
+/// Whether an object made since `before` is no longer in `d` (a handle handed out since then
+/// that no model object holds; handles that went to other things count too, so this may say yes
+/// when nothing vanished, never no when something did): what [`unplaced_adds`] looks for.
+fn vanished(d: &Drawing, before: &Drawing) -> bool {
+    let issued = d.handseed.saturating_sub(before.handseed);
+    issued > 0 && (d.model.iter().filter(|e| e.handle.0 >= before.handseed).count() as u64) < issued
+}
+
+/// The `add` overrides recorded since `before` whose element is no longer in `d` (made and
+/// erased again by one command): an erased hand-made element leaves nothing to keep, and a
+/// rebuild would otherwise put it back ([`let_go`] takes them away).
+fn unplaced_adds(d: &Drawing, before: &Drawing) -> std::result::Result<Vec<u32>, String> {
+    let ov = load(d)?;
+    if ov.hidden {
+        return Ok(Vec::new());
+    }
+    let missing: Vec<u32> = ov
+        .items
+        .iter()
+        .filter(|o| matches!(o.change, Change::Add { .. }) && o.applied.is_some_and(|h| d.entity(h).is_none()))
+        .map(|o| o.id)
+        .collect();
+    if missing.is_empty() {
+        return Ok(missing);
+    }
+    // Put back under another handle (marked with it): still placed.
+    let present: std::collections::HashSet<u32> = d.model.iter().flat_map(|e| overrides::applied_ids(&e.common.xdata)).collect();
+    let mut gone: Vec<u32> = missing.into_iter().filter(|id| !present.contains(id)).collect();
+    if gone.is_empty() {
+        return Ok(gone);
+    }
+    // Only the ones this command recorded: an older one's element erased now is in the model
+    // before, and the comparison of the two lets it go.
+    let old: std::collections::HashSet<u32> = load(before)?.items.iter().map(|o| o.id).collect();
+    gone.retain(|id| !old.contains(id));
+    Ok(gone)
 }
 
 /// How far `b` (in `db`) stands from `a` (in `da`) when it is `a` displaced and nothing else: a

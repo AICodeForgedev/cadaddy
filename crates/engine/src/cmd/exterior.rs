@@ -1311,20 +1311,89 @@ pub(crate) fn area_member(t: &str, sheet: &str) -> Option<cadaddy_walk3d::AreaMe
     })
 }
 
+/// A line of a note this many of its heights under the line above it, at most, is the same note
+/// ([`stacked_notes`], Q6822).
+const STACKED_LINE_HEIGHTS: f64 = 4.0;
+/// Lines of either kind [`stacked_notes`] pairs, at most (hostile drawings).
+const MAX_STACKED_LINES: usize = 2_000;
+
+/// The notes a plan prints over two lines, a member over its spacing (`2X8 JOISTS` over
+/// `@16" OC.`, Q6822), each as one text with where its lower line is: each line that starts with
+/// its spacing (`@`, which never starts a note of its own) and names no member, after the nearest
+/// line above it that names a sawn member and no spacing, as tall as it (within a quarter), no
+/// more than [`STACKED_LINE_HEIGHTS`] of its height over it and overlapping it across (within a
+/// height). An upper line joins one lower line at most.
+fn stacked_notes(d: &Drawing, ents: &[&Arc<Entity>]) -> Vec<(String, Vec2)> {
+    let lines: Vec<(String, Bounds2, f64, Vec2)> = ents
+        .iter()
+        .filter_map(|e| {
+            let (t, h, at) = match &e.kind {
+                EntityKind::Text(t) => (t.value.trim().to_string(), t.height, t.justify_point()),
+                _ => return None,
+            };
+            let b = cadaddy_doc::entity_bounds(d, e, 0);
+            (h.is_finite() && h > 0.0 && !b.is_empty() && !t.is_empty()).then_some((t.to_ascii_uppercase(), b, h, at))
+        })
+        .take(MAX_FRAMING_NOTES)
+        .collect();
+    let names_member = |t: &str| super::tradeatoms::sawn(t).is_some_and(|s| s.2.is_some());
+    let lower: Vec<usize> =
+        (0..lines.len()).filter(|i| lines.get(*i).is_some_and(|l| l.0.starts_with('@') && !names_member(&l.0))).take(MAX_STACKED_LINES).collect();
+    let upper: Vec<usize> =
+        (0..lines.len()).filter(|i| lines.get(*i).is_some_and(|l| !l.0.contains('@') && names_member(&l.0))).take(MAX_STACKED_LINES).collect();
+    let mut used = vec![false; lines.len()];
+    let mut out = Vec::new();
+    for i in lower {
+        let Some((t, b, h, at)) = lines.get(i) else { continue };
+        let best = upper
+            .iter()
+            .filter(|j| !used.get(**j).copied().unwrap_or(true))
+            .filter_map(|j| lines.get(*j).map(|u| (*j, u)))
+            .filter(|(_, (_, ub, uh, _))| {
+                let dy = ub.center().y - b.center().y;
+                (uh - h).abs() <= 0.25 * h.max(*uh)
+                    && dy > 0.5 * h
+                    && dy <= STACKED_LINE_HEIGHTS * h
+                    && ub.min.x <= b.max.x + h
+                    && ub.max.x >= b.min.x - h
+            })
+            .min_by(|a, b2| (a.1.1.center().y - b.center().y).total_cmp(&(b2.1.1.center().y - b.center().y)));
+        if let Some((j, (ut, ..))) = best {
+            if let Some(u) = used.get_mut(j) {
+                *u = true;
+            }
+            out.push((format!("{ut} {t}"), *at));
+        }
+    }
+    out
+}
+
 /// A floor's framing as the notes in `regions` (its framing plans, `(sheet, area)` each) say: the
 /// floor's typical framing note (`TYP.`, `U.N.O.`) before the others, one giving the depth and
 /// spacing before one giving either; what that note leaves out from another note of the same
 /// member; the trade rules' usual values for what none gives. None when no note names a truss or
-/// joist with its depth or spacing.
-pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], level: &str) -> Option<RoofFraming> {
+/// joist with its depth or spacing. The members its notes label over areas, a note printed over
+/// two lines among them ([`stacked_notes`]), never from inside `other_views` (another view of
+/// its sheets, an enlarged plan of a stair: its notes label that part, Q6822).
+pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], other_views: &[Bounds2], level: &str) -> Option<RoofFraming> {
     let rule = framing_rule();
     let mut notes: Vec<(String, Option<f64>, Option<f64>, bool, String)> = Vec::new();
     // The other members its notes label over areas (Q6742), with how often each is printed.
     let mut areas: Vec<(cadaddy_walk3d::AreaMember, usize, usize)> = Vec::new();
+    let mut add_area = |m: cadaddy_walk3d::AreaMember| {
+        let same = |x: &cadaddy_walk3d::AreaMember| x.size == m.size && x.spacing_in == m.spacing_in && x.plies == m.plies;
+        let k = areas.len();
+        if let Some(a) = areas.iter_mut().find(|a| same(&a.0)) {
+            a.1 += 1;
+        } else if k < 64 {
+            areas.push((m, 1, k));
+        }
+    };
+    let elsewhere = |p: Vec2| other_views.iter().take(256).any(|v| v.contains(p));
     let mut looked = 0usize;
     for (sheet, b) in regions.iter().take(64) {
         let ents = objects_in(d, b);
-        for (_, t, _, _) in texts(&ents) {
+        for (_, t, at, _) in texts(&ents) {
             looked += 1;
             if looked > MAX_FRAMING_NOTES || notes.len() >= 1000 {
                 break;
@@ -1332,14 +1401,13 @@ pub(crate) fn read_floor_framing(d: &Drawing, regions: &[(String, Bounds2)], lev
             if let Some((member, depth, spacing, typical)) = floor_framing_note(&rule, &t) {
                 notes.push((member, depth, spacing, typical, format!("{sheet}: {}", t.chars().take(120).collect::<String>())));
             }
-            if let Some(m) = area_member(&t, sheet) {
-                let same = |x: &cadaddy_walk3d::AreaMember| x.size == m.size && x.spacing_in == m.spacing_in && x.plies == m.plies;
-                let k = areas.len();
-                if let Some(a) = areas.iter_mut().find(|a| same(&a.0)) {
-                    a.1 += 1;
-                } else if k < 64 {
-                    areas.push((m, 1, k));
-                }
+            if let Some(m) = area_member(&t, sheet).filter(|_| !elsewhere(at)) {
+                add_area(m);
+            }
+        }
+        for (t, at) in stacked_notes(d, &ents) {
+            if let Some(m) = area_member(&t, sheet).filter(|_| !elsewhere(at)) {
+                add_area(m);
             }
         }
     }

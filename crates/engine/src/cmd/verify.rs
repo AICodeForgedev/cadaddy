@@ -39,6 +39,10 @@ const MAX_HANDLES: usize = 50;
 const MAX_WALLS: usize = 20_000;
 /// Largest image side.
 const MAX_PX: u32 = 4096;
+/// A camera pose's field of view across the image unless `fov` or `lens` says (degrees).
+const FOV_DEG: f64 = 60.0;
+/// How far in front of a camera pose's eye its perspective starts (feet): nearer is left out.
+const NEAR_FT: f64 = 0.25;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -46,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{kind?: leak|opening_not_in_wall|window_not_in_wall|window_inside_building (a built window in no wall, or in a wall inside the building, not an outside wall)|wall_without_height|walls_overlap|fixture_above_ceiling|fixture_below_floor|level_unmatched|not_built|outside_building|roof_off_walls (a roof standing over its walls on nothing, or off their outline), limit?: 1–1000 (100), cursor?: from `next`, bcf?: bool (a BCF topic per matching issue, up to 500), bcf_path?: .bcf file (those topics exported)} → {issues: [{kind, message, level?, at?, handles}] (a page: `limit` from `cursor`), total, byKind, next? (the cursor of the next page), bcf?: {created, topics, skipped, path?}}")
             .files(),
         CommandSpec::new("model.render", "Render Model View", run_render)
-            .params("{force?: bool (replace an existing file; otherwise it is refused), path?: PNG file (else the PNG comes back as base64), output?: same as path, width?, height? (800×600), style?: bim (default: trade colours, shaded with edges, the shell ghosted from outside)|realistic|shaded|shadedwithedges|hidden|wireframe, ghost?: bool, level?: name (an axonometric of its storey: what stands between its floor and the floor above, from every level, runs cut at the floor above), room?: name or number, eye?: [x,y,z], target?: [x,y,z] (a camera pose), dir?: [x,y,z] (view direction towards the viewer), around?: [x0,y0,x1,y1] (only the model inside this plan box: a close-up), mark?: [x,y] (a red post at this plan point on `level`'s floor), fidelity?: auto|building|floor|room|detail (draw the built model as the 3D view's fidelity tier does: auto by the view's height), view?: systems|architectural|mep|floor|room (draw this BIM view without changing the drawing's), section?: {min: [x,y,z], max: [x,y,z]} | bool (only the model inside this box, drawing units; default the coordination section box while it is on, false: none)} → {path?|png, width, height, triangles, fidelity?, storey?: {level, floor_ft, top_ft} (a level's or room's: the floor above it is cut at, null at the top), view?, drawn?, switches?, legend?: [{key, label, group, color, count}]}: the whole building (or a `view`) exactly as the 3D BIM view draws it (bim.view and bim.look)")
+            .params("{force?: bool (replace an existing file; otherwise it is refused), path?: PNG file (else the PNG comes back as base64), output?: same as path, width?, height? (800×600), style?: bim (default: trade colours, shaded with edges, the shell ghosted from outside)|realistic|shaded|shadedwithedges|hidden|wireframe, ghost?: bool, level?: name (an axonometric of its storey: what stands between its floor and the floor above, from every level, runs cut at the floor above), room?: name or number, eye?: [x,y,z], target?: [x,y,z] (a camera pose: the perspective from the eye, what is behind it left out, e.g. a room at eye height), projection?: perspective (default with a camera pose) | parallel (the pose's direction, everything ahead framed), fov?: degrees across the image (1–170, 60), lens?: mm on a 36 mm frame (in place of fov), dir?: [x,y,z] (view direction towards the viewer), around?: [x0,y0,x1,y1] (only the model inside this plan box: a close-up), mark?: [x,y] (a red post at this plan point on `level`'s floor), fidelity?: auto|building|floor|room|detail (draw the built model as the 3D view's fidelity tier does: auto by the view's height), view?: systems|architectural|mep|floor|room (draw this BIM view without changing the drawing's), section?: {min: [x,y,z], max: [x,y,z]} | bool (only the model inside this box, drawing units; default the coordination section box while it is on, false: none)} → {path?|png, width, height, triangles, projection: perspective|parallel, fov? (degrees, a perspective's), fidelity?, storey?: {level, floor_ft, top_ft} (a level's or room's: the floor above it is cut at, null at the top), view?, drawn?, switches?, legend?: [{key, label, group, color, count}]}: the whole building (or a `view`) exactly as the 3D BIM view draws it (bim.view and bim.look)")
             .noundo(),
         CommandSpec::new("model.overlay", "Model Overlay", run_overlay)
             .params("{force?: bool (replace an existing file; otherwise it is refused), path?: PNG file (else base64), output?: same as path, width?, height? (1200×900), level?: name} → {path?|png, footprints, differences: [{kind: wall_not_built|opening_not_built|wall_not_in_plan, handle, at}]}")
@@ -1306,10 +1310,29 @@ fn vec3(p: &Value, key: &str) -> Result<Option<Vec3>> {
     }
 }
 
+/// A camera pose's field of view across the image (radians): `fov` degrees, else what a lens of
+/// `lens` mm takes in across a 36 mm frame, else [`FOV_DEG`].
+fn fov_param(p: &Value) -> Result<f64> {
+    let num = |k: &str| -> Result<Option<f64>> {
+        match p.get(k).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => v.as_f64().filter(|x| x.is_finite()).map(Some).ok_or_else(|| bad("model.render", format!("`{k}` must be a number"))),
+        }
+    };
+    if let Some(f) = num("fov")? {
+        return if (1.0..=170.0).contains(&f) { Ok(f.to_radians()) } else { Err(bad("model.render", "`fov` must be 1–170 degrees")) };
+    }
+    match num("lens")? {
+        Some(l) if (1.0..=100_000.0).contains(&l) => Ok(2.0 * (18.0 / l).atan()),
+        Some(_) => Err(bad("model.render", "`lens` must be 1–100000 (mm)")),
+        None => Ok(FOV_DEG.to_radians()),
+    }
+}
+
 fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
     super::exchange::guard_params(s, "model.render", p, &["path", "output"])?;
     use cadaddy_render::model3::{self, Aabb};
-    use cadaddy_render::shade::{VisualStyle, fit, fit_bounds, rasterize};
+    use cadaddy_render::shade::{ShadeView, VisualStyle, clip_scene, fit, fit_bounds, rasterize};
     use std::sync::atomic::AtomicUsize;
     let (w, h) = size("model.render", p, 800, 600)?;
     // The BIM view's look unless another style is asked for.
@@ -1356,6 +1379,20 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let eye = vec3(p, "eye")?;
     let target = vec3(p, "target")?;
+    // A camera pose is seen in perspective from its eye unless the parallel projection is asked
+    // for (an elevation of what is ahead of it).
+    let perspective = match p.get("projection").filter(|v| !v.is_null()) {
+        None => eye.is_some() && target.is_some(),
+        Some(v) => match v.as_str().map(str::trim) {
+            Some(n) if n.eq_ignore_ascii_case("perspective") => true,
+            Some(n) if n.eq_ignore_ascii_case("parallel") => false,
+            _ => return Err(bad("model.render", "`projection` must be perspective or parallel")),
+        },
+    };
+    if perspective && (eye.is_none() || target.is_none()) {
+        return Err(bad("model.render", "a perspective view needs a camera pose (`eye` and `target`)"));
+    }
+    let fov = fov_param(p)?;
     // Only the built model: a level's or room's objects without their ceilings (to see in).
     let only = level.clone().or_else(|| room.as_ref().map(|r| r.1.clone()));
     // A level's floor: the slab over it (the next level's floor, tagged with this one) is left
@@ -1436,7 +1473,7 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let mut md = Drawing::new_imperial();
         md.layers = d.layers.clone();
-        let offsets = if whole { super::bimlook::stack_offsets(d) } else { Vec::new() };
+        let stacking = if whole { super::bimlook::Stacking::of(d) } else { super::bimlook::Stacking::default() };
         // The storey's other levels' objects after its own.
         let from_others: Vec<Handle> = match &storey {
             Some(st) => {
@@ -1457,7 +1494,7 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     None => (**e).clone(),
                 };
-                if let Some(o) = super::bimlook::stack_move(offsets.iter().find(|(n, _)| n.eq_ignore_ascii_case(&level)).map(|o| o.1), e) {
+                if let Some(o) = stacking.move_of(d, e, &level) {
                     c.kind.transform(&cadaddy_geom::Mat3::translate(o));
                 }
                 md.model.push(c);
@@ -1579,6 +1616,16 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
         ]);
     }
     let proj = Projection::new(dir);
+    // A perspective's view stands at the eye whatever the model holds; it sees only what is in
+    // front of it, inside its field of view.
+    let camera = match (perspective, eye, target) {
+        (true, Some(e), Some(t)) => {
+            let v = ShadeView::perspective(e, t, fov, NEAR_FT * upf, w, h).ok_or_else(|| bad("model.render", "`eye` and `target` must differ"))?;
+            keep_in.extend(v.frustum().into_iter().flatten());
+            Some(v)
+        }
+        _ => None,
+    };
     // Compute the view from the frame (if framing) or the model's bounds, not from the full
     // triangle list — this lets us pick LODs and cull before flattening the scene.
     let view_bounds = frame
@@ -1614,27 +1661,10 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, _) => m3.flatten(),
     };
-    // Clip by the half-spaces (room box, camera front, building frame, plan box).
-    if !keep_in.is_empty() {
-        let tris = std::mem::take(&mut sc.tris);
-        for t in tris {
-            let poly = clip_tri(&t.p, &keep_in);
-            for k in 1..poly.len().saturating_sub(1) {
-                if let (Some(a), Some(b), Some(c)) = (poly.first(), poly.get(k), poly.get(k + 1)) {
-                    sc.tris.push(if bim {
-                        cadaddy_render::shade::Tri { p: [*a, *b, *c], ..t }
-                    } else {
-                        cadaddy_render::shade::Tri::plain([*a, *b, *c], t.color)
-                    });
-                }
-            }
-        }
-        let lines = std::mem::take(&mut sc.lines);
-        for l in lines {
-            if let Some((a, b)) = keep_seg(l.a, l.b, &keep_in) {
-                sc.lines.push(cadaddy_render::shade::Line3 { a, b, ..l });
-            }
-        }
+    // Clip by the half-spaces (room box, camera front and field of view, building frame, plan
+    // box).
+    if let std::borrow::Cow::Owned(kept) = clip_scene(&sc, &keep_in) {
+        sc = kept;
     }
     if sc.tris.is_empty() && sc.lines.is_empty() {
         return Err(bad("model.render", "nothing of the model is in view"));
@@ -1656,8 +1686,11 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
         sc.tris.push(cadaddy_render::shade::Tri::plain([at(a, top), at(b, top), at(cc, top)], red));
         sc.tris.push(cadaddy_render::shade::Tri::plain([at(a, top), at(cc, top), at(dd, top)], red));
     }
-    // Final fit on the clipped scene for pixel-precise framing.
-    let view = fit(&sc, proj, w, h).ok_or_else(|| bad("model.render", "nothing to fit in the view"))?;
+    // Final fit on the clipped scene for pixel-precise framing (a perspective's view is its eye's).
+    let view = match camera {
+        Some(v) => v,
+        None => fit(&sc, proj, w, h).ok_or_else(|| bad("model.render", "nothing to fit in the view"))?,
+    };
     let systems = drew.as_ref().is_some_and(|(_, v, _)| *v == super::bimviews::View::Systems);
     let raster = if systems {
         let min_px = super::bimviews::Rules::of(d).0.systems_min_px;
@@ -1675,7 +1708,11 @@ fn run_render(s: &mut Session, p: &Value) -> Result<Value> {
         "instances": m3.instances.len(),
         "prototypes": m3.protos.len(),
         "style": if bim { "bim" } else { style.name() },
+        "projection": if camera.is_some() { "perspective" } else { "parallel" },
     });
+    if camera.is_some() {
+        out["fov"] = json!(fov.to_degrees());
+    }
     if let Some(t) = tier_drawn {
         out["fidelity"] = json!(t.name());
     }
@@ -1726,42 +1763,6 @@ fn section_box(d: &Drawing, p: &Value) -> Result<Option<(Vec3, Vec3)>> {
         Some(v) if v.is_object() => both(v).map(Some).ok_or_else(|| bad("model.render", "`section` must be {min: [x, y, z], max: [x, y, z]}")),
         Some(_) => Err(bad("model.render", "`section` must be {min: [x, y, z], max: [x, y, z]} or true/false")),
     }
-}
-
-/// The part of a triangle in all the half-spaces (a convex polygon; clipped plane by plane).
-pub(crate) fn clip_tri(t: &[Vec3; 3], planes: &[(Vec3, f64)]) -> Vec<Vec3> {
-    let mut poly: Vec<Vec3> = t.to_vec();
-    for (n, c) in planes {
-        if poly.is_empty() {
-            break;
-        }
-        let input = std::mem::take(&mut poly);
-        for (k, &p) in input.iter().enumerate() {
-            let q = input.get((k + input.len() - 1) % input.len()).copied().unwrap_or(p);
-            let (dp, dq) = (n.dot(p) - c, n.dot(q) - c);
-            if (dp >= 0.0) != (dq >= 0.0) {
-                poly.push(q + (p - q) * (dq / (dq - dp)));
-            }
-            if dp >= 0.0 {
-                poly.push(p);
-            }
-        }
-    }
-    poly
-}
-
-/// The part of a segment in all the half-spaces.
-pub(crate) fn keep_seg(mut a: Vec3, mut b: Vec3, planes: &[(Vec3, f64)]) -> Option<(Vec3, Vec3)> {
-    for (n, c) in planes {
-        let (da, db) = (n.dot(a) - c, n.dot(b) - c);
-        match (da >= 0.0, db >= 0.0) {
-            (false, false) => return None,
-            (true, false) => b = a + (b - a) * (da / (da - db)),
-            (false, true) => a = a + (b - a) * (da / (da - db)),
-            _ => {}
-        }
-    }
-    Some((a, b))
 }
 
 // ---------------- model.overlay ----------------

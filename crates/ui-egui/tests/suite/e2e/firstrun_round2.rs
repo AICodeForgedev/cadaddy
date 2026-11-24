@@ -88,7 +88,7 @@ fn xattach_from_the_menu_asks_only_where() {
     let picked = site.display().to_string();
     e.app.services.pick_open = Some(Box::new(move || Some(picked.clone())));
     e.menu("xattach");
-    assert_eq!(prompt(&mut e), "XATTACH Specify insertion point or [Basepoint/Scale/Rotate]:");
+    assert_eq!(prompt(&mut e), "XATTACH Specify insertion point or [Basepoint/Scale/X/Y/Z/Rotate]:");
     e.ok("ui.pointer", json!({ "x": 500, "y": 0 }));
     assert_eq!(prompt(&mut e), "Command:", "one pick and it's placed");
     let d = e.ok("drawing.inspect", json!({ "entities": true }));
@@ -120,7 +120,7 @@ fn xattach_rotation_is_absolute_zero_regardless_of_angbase_and_angdir() {
     let picked = site.display().to_string();
     e.app.services.pick_open = Some(Box::new(move || Some(picked.clone())));
     e.menu("xattach");
-    assert_eq!(prompt(&mut e), "XATTACH Specify insertion point or [Basepoint/Scale/Rotate]:");
+    assert_eq!(prompt(&mut e), "XATTACH Specify insertion point or [Basepoint/Scale/X/Y/Z/Rotate]:");
     e.ok("ui.pointer", json!({ "x": 200, "y": 0 }));
     assert_eq!(prompt(&mut e), "Command:", "one pick and it's placed");
     let d = e.ok("drawing.inspect", json!({ "entities": true }));

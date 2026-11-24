@@ -133,7 +133,7 @@ menu	Modify	Edita
 	Center, Start, Angle	Centro, inizio, angolo
 	Center, Start, End	Centro, inizio, fine
 	Center, Start, Length	Centro, inizio, lunghezza
-	Chamfer	Cima
+	Chamfer	Smusso
 	Change Space	Cambia spazio
 	Change to Current Layer	Cambia al layer corrente
 	Changed: {n}	Modificati: {n}
@@ -912,8 +912,8 @@ menu	Modify	Edita
 	Specify fillet radius	Specificare il raggio di raccordo
 	Specify fillet radius for rectangles	Specificare il raggio di raccordo dei rettangoli
 	Specify first angle endpoint	Specificare il primo estremo dell'angolo
-	Specify first chamfer distance	Specificare la prima distanza di cimatura
-	Specify first chamfer distance for rectangles	Specificare la prima distanza di cimatura dei rettangoli
+	Specify first chamfer distance	Specificare la prima distanza di smusso
+	Specify first chamfer distance for rectangles	Specificare la prima distanza di smusso dei rettangoli
 	Specify first constraint point	Specificare il primo punto del vincolo
 	Specify first corner	Specificare il primo angolo
 	Specify first corner point	Specificare il primo angolo
@@ -998,7 +998,7 @@ menu	Modify	Edita
 	Specify scale factor	Specificare il fattore di scala
 	Specify second angle endpoint	Specificare il secondo estremo dell'angolo
 	Specify second break point	Specificare il secondo punto di interruzione
-	Specify second chamfer distance for rectangles	Specificare la seconda distanza di cimatura dei rettangoli
+	Specify second chamfer distance for rectangles	Specificare la seconda distanza di smusso dei rettangoli
 	Specify second constraint point	Specificare il secondo punto del vincolo
 	Specify second destination point	Specificare il secondo punto di destinazione
 	Specify second end point of circle's diameter	Specificare il secondo estremo del diametro del cerchio
@@ -1699,6 +1699,7 @@ menu	Modify	Edita
 	Point Light	Luce puntiforme
 	Spotlight	Faretto
 	Distant Light	Luce distante
+	Area Light	Luce ad area
 	Change Lights	Modifica luci
 	Section Plane	Piano di sezione
 	Live Section	Sezione dinamica
@@ -2806,6 +2807,7 @@ menu	Modify	Edita
 	Link 4D Task	Collega attività 4D
 	4D State at a Date	Stato 4D a una data
 	Export 4D Video	Esporta video 4D
+	Export Tour Video	Esporta video del tour
 	Clear 4D Schedule	Cancella programma 4D
 	Import Schedule...	Importa programma...
 	Export Video...	Esporta video...
@@ -3600,3 +3602,31 @@ menu	Modify	Edita
 	Conduit Runs	Tratti di tubo
 	Conduit Run Edits	Modifiche ai tratti di tubo
 	Read Slab and Foundation Design	Leggi il progetto di platea e fondazioni
+	Multiple Insert	Inserimento multiplo
+	List Job Questions	Elenca le domande del lavoro
+	Review Job Sheet Reading	Rivedi la lettura della tavola del lavoro
+	Save changes to block "{name}"?	Salvare le modifiche al blocco "{name}"?
+	Enter number of rows (---)	Immettere il numero di righe (---)
+	Enter number of columns (|||)	Immettere il numero di colonne (|||)
+	Enter distance between rows or specify unit cell (---)	Immettere la distanza tra le righe o specificare la cella unitaria (---)
+	Specify distance between columns (|||)	Specificare la distanza tra le colonne (|||)
+	Specify X scale factor	Specificare il fattore di scala X
+	Enter X scale factor, specify opposite corner	Immettere il fattore di scala X, specificare l'angolo opposto
+	Specify Z scale factor or	Specificare il fattore di scala Z o
+	Specify included angle for arc	Specificare l'angolo incluso dell'arco
+	The object is minserted.	L'oggetto è un inserimento multiplo.
+	Enter choice, 1 to 5	Immettere una scelta, da 1 a 5
+	Enter denominator of smallest fraction to display	Immettere il denominatore della frazione più piccola da visualizzare
+	Enter number of digits to right of decimal point (0 to 8)	Immettere il numero di cifre decimali (da 0 a 8)
+	Enter number of fractional places for display of angles (0 to 8)	Immettere il numero di cifre decimali degli angoli (da 0 a 8)
+	Measure angles clockwise?	Misurare gli angoli in senso orario?
+	Invalid choice.	Scelta non valida.
+	Requires an integer value.	È richiesto un numero intero.
+	Requires valid numeric angle or two points.	È richiesto un angolo numerico valido o due punti.
+	The Block Editor is already editing "{current}".	L'Editor blocchi sta già modificando "{current}".
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Font che AutoCAD su Windows non ha: {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS con portableFonts scrive font Windows per quelli che ne hanno uno.
+	Read Accessory and Casework Schedules	Leggi abachi accessori e arredi fissi
+	`plane` is xy, yz or zx	`plane` è xy, yz o zx
+	give `axis` or `plane`, not both	indicare `axis` o `plane`, non entrambi
+	Rewire Run	Ricablare il tratto

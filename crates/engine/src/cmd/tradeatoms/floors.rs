@@ -1028,6 +1028,25 @@ fn slab_on_grade(
             }
         }
     }
+    // The granular base under the slab and its vapor barrier, as its notes give it (none where
+    // nothing does).
+    if let Some(f) = r.fact("concrete.base_in")
+        && let Some(b) = f.number.filter(|b| b.is_finite() && *b > 0.0 && *b <= 48.0)
+    {
+        let what = f.value.split_once("\" ").map_or("granular base", |(_, w)| w).to_string();
+        let mut g = Piece::new("concrete", "base", format!("{} {what} under the slab", inches_text(b)), level, f.source_of());
+        g.host = Some(host);
+        g.size = inches_text(b);
+        g.area_sf = area / (upf * upf);
+        g.volume_cf = g.area_sf * b / 12.0;
+        g = g.with("thickness_in", num_text(b), f.source_of());
+        let gi = batch.push(g);
+        if let Some(last) = batch.pieces.get_mut(gi) {
+            last.extra.push(("body", "the built floor's outline".into(), Source::computed()));
+            last.custom = Some(prism(polys, top - t - b / 12.0 * upf, top - t));
+        }
+        batch.link(gi, pi);
+    }
     let _ = cr;
 }
 
@@ -2145,7 +2164,8 @@ fn panels(
         let mut x = lo.x;
         while x < hi.x - 1e-6 && n < MAX_PER_ELEMENT * 4 {
             let (a, b) = (Vec2::new(x, y), Vec2::new((x + pl).min(hi.x), (y + pw).min(hi.y)));
-            let land: f64 = polys.iter().map(|p| cadaddy_geom::shoelace(&clip_box(p, a, b)).abs()).sum();
+            let cut: Vec<Vec<Vec2>> = polys.iter().map(|p| clip_box(p, a, b)).filter(|c| c.len() >= 3).collect();
+            let land: f64 = cut.iter().map(|c| cadaddy_geom::shoelace(c).abs()).sum();
             if land > 0.01 * upf * upf {
                 let mut p = Piece::new(trade, kind, format!("{item}, {}x{}", num_text(pw / upf), num_text(pl / upf)), level, r.source(thick_path));
                 p.host = Some(host);
@@ -2159,6 +2179,11 @@ fn panels(
                 let cy = (a.y + b.y) / 2.0;
                 let (z0, z1) = z(a, b);
                 p.blocks.push(Block::new(Vec2::new(a.x, cy), Vec2::new(b.x, cy), b.y - a.y, z0, z1));
+                // A panel the outline cuts is the part of the sheet inside it, never the whole
+                // sheet past the floor's or roof's edge (Q6845).
+                if land < pw * pl * 0.999 {
+                    p.custom = Some(prism(&cut, z0, z1));
+                }
                 batch.push(p);
             }
             x += pl;

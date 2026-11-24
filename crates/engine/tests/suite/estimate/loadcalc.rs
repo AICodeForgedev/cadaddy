@@ -305,7 +305,8 @@ fn typical_unit_panels_roll_up_through_their_feeders_with_the_code_sheet_s_occup
     let dp = v["panels"].as_array().unwrap().iter().find(|p| p["panel"] == "DP").unwrap();
     assert_eq!(dp["units_under"], json!(6), "{dp}");
     assert_eq!(dp["connected_va"]["model"], json!(6.0 * 6_360.0), "{dp}");
-    let steps = dp["demand_steps"].as_array().unwrap();
+    // The model's calculation (its devices first, beside the documents').
+    let steps = dp["model"]["demand_steps"].as_array().unwrap();
     let general = steps.iter().find(|s| s["what"].as_str().unwrap().starts_with("general lighting")).unwrap();
     assert!(general["cite"].as_str().unwrap().contains("Table 220.42, hotels"), "{general}");
     assert_eq!(
@@ -314,6 +315,12 @@ fn typical_unit_panels_roll_up_through_their_feeders_with_the_code_sheet_s_occup
         "the units' receptacles and small-appliance circuits in their general lighting: {general}"
     );
     assert_eq!(general["demand_va"], json!(7_380.0), "{general}");
+    // The calculation: each circuit's load as the unit's schedule prints it (1,000 VA of
+    // luminaires and receptacles, the counter's 1,500 VA), under the same rules.
+    assert_eq!(dp["connected_va"]["calculated"], json!(6.0 * 6_400.0), "{dp}");
+    let general = dp["demand_steps"].as_array().unwrap().iter().find(|s| s["what"].as_str().unwrap().starts_with("general lighting")).unwrap();
+    assert_eq!(general["connected_va"], json!(6.0 * 2_500.0), "{general}");
+    assert_eq!(general["demand_va"], json!(7_500.0), "{general}");
     // The documents' demand calculation uses the multifamily optional method on a hotel.
     let doc = find(&v, "E-LOAD-SCHEDULE", "DP", "");
     assert!(doc.iter().any(|f| f["likely_wrong"] == "documents" && f["message"].as_str().unwrap().contains("220.84")), "{doc:?}");
@@ -343,9 +350,13 @@ fn the_dwelling_rules_and_a_unit_count_the_feeders_dont_match() {
     let v = s.execute("bim.loadcalc", &json!({"occupancy": "R-2"})).unwrap();
     assert_eq!(v["occupancy"]["id"], "dwelling");
     let dp = v["panels"].as_array().unwrap().iter().find(|p| p["panel"] == "DP").unwrap();
-    let general = dp["demand_steps"].as_array().unwrap().iter().find(|s| s["what"].as_str().unwrap().starts_with("general lighting")).unwrap();
-    // 5 units x 2,460 VA: 3,000 VA at 100%, the rest at 35%.
+    let general =
+        dp["model"]["demand_steps"].as_array().unwrap().iter().find(|s| s["what"].as_str().unwrap().starts_with("general lighting")).unwrap();
+    // The model's: 5 units x 2,460 VA: 3,000 VA at 100%, the rest at 35%.
     assert_eq!(general["demand_va"], json!(6_255.0), "{general}");
+    // The schedules': 5 x 2,500 VA.
+    let general = dp["demand_steps"].as_array().unwrap().iter().find(|s| s["what"].as_str().unwrap().starts_with("general lighting")).unwrap();
+    assert_eq!(general["demand_va"], json!(6_325.0), "{general}");
     // The documents' optional method needs units with cooking: these have none.
     let doc = find(&v, "E-LOAD-SCHEDULE", "DP", "");
     assert!(
@@ -430,7 +441,10 @@ fn guest_suites_with_cooking_are_dwelling_units_and_take_the_optional_method() {
     let cite = opt["cite"].as_str().unwrap();
     assert!(cite.contains("220.84") && cite.contains("210.18"), "{cite}");
     // Every load of the units is under the factor: no other step for them.
-    assert_eq!(opt["connected_va"], dp["connected_va"]["model"], "{dp}");
+    assert_eq!(opt["connected_va"], dp["connected_va"]["calculated"], "{dp}");
+    let mopt = &dp["model"]["demand_steps"][0];
+    assert!(mopt["what"].as_str().unwrap().starts_with("6 units by the optional method (44%)"), "{mopt}");
+    assert_eq!(mopt["connected_va"], dp["connected_va"]["model"], "{dp}");
     assert!(steps.iter().all(|s| !s["what"].as_str().unwrap().starts_with("general lighting")), "{steps:?}");
     // The documents use the same method: no finding about it; their amps against the model's
     // say which method the model took.
@@ -526,4 +540,131 @@ fn equipment_on_several_circuits_counts_on_each_of_them() {
     assert_eq!(p["connected_va"]["model"], json!(3.0 * 1_200.0 + 2.0 * 4_992.0), "{p:#}");
     let no_load = v["findings"].as_array().unwrap().iter().any(|f| f["message"].as_str().is_some_and(|m| m.contains("no load data")));
     assert!(!no_load, "{:#}", v["findings"]);
+}
+
+/// A small restaurant's service as its schedules print it (Q6709): the main board feeds two
+/// panels and a rooftop unit, every circuit's load is printed, the header's facts are labelled
+/// as some sets label them (`MAIN OCPD`, `VOLTAGE` + `PHASE/WIRE`), and the model links only two
+/// receptacles to a circuit.
+fn restaurant_spec(loads: bool, printed_demand: Option<f64>) -> Value {
+    let l = |v: f64| loads.then_some(v);
+    let header = json!({"main ocpd": "400 A", "main bus rating": "400 A", "voltage": "208Y/120 V", "phase/wire": "3 PH / 4 W"});
+    let mut msb = json!({"panel": "MSB", "source": "X-5", "header": header,
+        "circuits": [ckt("1", "PANEL PA", "100", 3, l(19_240.0)), ckt("2", "PANEL PB", "60", 3, l(5_400.0)), ckt("7", "RTU-1", "50", 3, l(12_000.0))]});
+    if let Some(d) = printed_demand {
+        msb["totals"] = json!({"demand_va": d});
+    }
+    json!({
+        "units_per_foot": 12,
+        "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12}],
+        "mep": {"panel_schedules": [
+            msb,
+            {"panel": "PA", "source": "X-5", "header": {"main ocpd": "MLO", "main bus rating": "100 A", "voltage": "208Y/120 V", "phase/wire": "3 PH / 4 W"},
+             "circuits": [
+                ckt("1", "LIGHTING DINING", "20", 1, l(1_800.0)),
+                ckt("3", "RECEPTACLES KITCHEN", "20", 1, l(1_440.0)),
+                ckt("5", "FRYER", "60", 3, l(15_000.0)),
+                ckt("11", "SPARE", "20", 1, l(0.0))
+             ]},
+            {"panel": "PB", "source": "X-5", "header": {"main ocpd": "MLO", "main bus rating": "60 A", "voltage": "208Y/120 V", "phase/wire": "3 PH / 4 W"},
+             "circuits": [ckt("1", "RECEPTACLES OFFICE", "20", 1, l(900.0)), ckt("2", "WATER HEATER", "30", 3, l(4_500.0))]}
+        ]}
+    })
+}
+
+fn restaurant(loads: bool, printed_demand: Option<f64>) -> Session {
+    let mut d = Drawing::new_imperial();
+    devices(&mut d, "receptacle", "PA", "PA-3", 2, "109");
+    session(restaurant_spec(loads, printed_demand), d)
+}
+
+/// The service is calculated from the panel schedules' loads (the documents first): the two
+/// receptacles the model links to a circuit don't stand for the circuit's printed 1,440 VA, nor
+/// the unlinked circuits for nothing. The model's own calculation stays beside it as its check.
+#[test]
+fn the_service_starts_from_the_panel_schedules_loads_not_the_few_devices_linked() {
+    let mut s = restaurant(true, None);
+    let v = s.execute("bim.loadcalc", &json!({})).unwrap();
+    let svc = &v["service"];
+    assert_eq!(svc["panel"], "MSB", "{svc:#}");
+    // The header's facts by their labels: the main breaker's rating, the system.
+    assert_eq!(svc["rating_a"], json!(400.0), "{svc:#}");
+    assert_eq!(svc["rating_from"], "main 400 A");
+    assert_eq!(svc["system"], "208Y/120 V, 3 PH / 4 W");
+    // 1,800 VA lighting + 2,340 VA receptacles + the fryer's 15,000 (one kitchen unit) + the
+    // rooftop unit's 12,000 + the water heater's 4,500 = 35,640 VA; the continuous loads'
+    // (lighting, the water heater) extra 25% 1,575; the largest motor's 25% 3,000.
+    assert_eq!(svc["connected_va"]["calculated"], json!(35_640.0), "{svc:#}");
+    assert_eq!(svc["demand_va"], json!(40_215.0), "{svc:#}");
+    assert_eq!(svc["demand_a"], json!(111.6), "{svc:#}");
+    // The model's: its two receptacles (360 VA) on the kitchen circuit instead of 1,440.
+    assert_eq!(svc["model"]["connected_va"], json!(34_560.0), "{svc:#}");
+    assert_eq!(svc["model"]["demand_va"], json!(39_135.0), "{svc:#}");
+    let pa = v["panels"].as_array().unwrap().iter().find(|p| p["panel"] == "PA").unwrap();
+    assert_eq!(pa["used_from"]["schedule"], json!(4), "{pa:#}");
+    // The model's load on the circuit stays its check.
+    let f = find(&v, "E-LOAD-SCHEDULE", "PA", "3");
+    assert!(f.first().is_some_and(|f| f["message"].as_str().unwrap().contains("the schedule gives 1,440 VA, the model 360 VA")), "{f:?}");
+    // Nothing here says the service is underloaded.
+    assert!(find(&v, "E-LOAD-RATING", "MSB", "").is_empty(), "{:#}", v["findings"]);
+}
+
+/// The schedule's own demand far from the calculation is a finding; within tolerance none.
+#[test]
+fn the_schedule_s_printed_demand_is_checked_against_the_calculation() {
+    let mut s = restaurant(true, Some(60_000.0));
+    let v = s.execute("bim.loadcalc", &json!({})).unwrap();
+    let f = find(&v, "E-LOAD-SCHEDULE", "MSB", "");
+    assert!(
+        f.iter().any(|f| f["message"].as_str().unwrap().contains("the schedule prints a demand of 60,000 VA; this calculation gives 40,215 VA")),
+        "{f:?}"
+    );
+    let mut s = restaurant(true, Some(41_000.0));
+    let v = s.execute("bim.loadcalc", &json!({})).unwrap();
+    let f = find(&v, "E-LOAD-SCHEDULE", "MSB", "");
+    assert!(f.iter().all(|f| !f["message"].as_str().unwrap().contains("prints a demand")), "{f:?}");
+}
+
+/// Schedules whose loads were not read and a model with two linked receptacles: a few amps on a
+/// 400 A service is a finding saying loads are missing, never a silent answer.
+#[test]
+fn a_service_calculated_at_a_sliver_of_its_rating_says_loads_are_missing() {
+    let mut s = restaurant(false, None);
+    let v = s.execute("bim.loadcalc", &json!({})).unwrap();
+    assert!(v["service"]["demand_a"].as_f64().unwrap() < 5.0, "{:#}", v["service"]);
+    let f = find(&v, "E-LOAD-RATING", "MSB", "");
+    assert!(
+        f.iter()
+            .any(|f| f["likely_wrong"] == "model" && f["message"].as_str().unwrap().contains("of its 400 A rating (main 400 A): loads are missing")),
+        "{f:?}"
+    );
+}
+
+/// A feeder row that is only the fed panel's tag (`QB` on a three-pole breaker) feeds it: the
+/// panel's loads are under the service once, not a second service beside it (Q6709). On one
+/// pole the same text is a load of its own.
+#[test]
+fn a_row_that_is_only_a_panel_s_tag_on_a_multi_pole_breaker_feeds_that_panel() {
+    let spec = |poles: u32| {
+        json!({
+            "units_per_foot": 12,
+            "levels": [{"name": "L1", "elevation_ft": 0, "height_ft": 12}],
+            "mep": {"panel_schedules": [
+                {"panel": "QA", "source": "X-6", "header": {"main size and type": "225 AMPERE MAIN CB", "volts/phase/wire": "120/208V, 3 PH 4 WIRE"},
+                 "circuits": [ckt("1", "QB", "100", poles, Some(15_000.0)), ckt("3", "LIGHTING SALES", "20", 1, Some(900.0))]},
+                {"panel": "QB", "source": "X-6", "circuits": [ckt("1", "FRYER", "60", 3, Some(15_000.0))]}
+            ]}
+        })
+    };
+    let mut s = session(spec(3), Drawing::new_imperial());
+    let v = s.execute("bim.loadcalc", &json!({})).unwrap();
+    assert_eq!(v["service"]["panel"], "QA", "{:#}", v["service"]);
+    assert_eq!(v["service"]["connected_va"]["calculated"], json!(15_900.0), "{:#}", v["service"]);
+    assert_eq!(v["service"]["rating_a"], json!(225.0), "{:#}", v["service"]);
+    let qa = v["panels"].as_array().unwrap().iter().find(|p| p["panel"] == "QA").unwrap();
+    assert_eq!(qa["used_from"]["feeder"], json!(1), "{qa:#}");
+    let mut s = session(spec(1), Drawing::new_imperial());
+    let v = s.execute("bim.loadcalc", &json!({})).unwrap();
+    let qa = v["panels"].as_array().unwrap().iter().find(|p| p["panel"] == "QA").unwrap();
+    assert_eq!(qa["used_from"]["feeder"], json!(0), "{qa:#}");
 }

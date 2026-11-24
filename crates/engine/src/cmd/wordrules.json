@@ -2345,7 +2345,7 @@
    ]
   },
   "equipment.tags": {
-   "source": "Marks that tag mechanical equipment (`HP` over its number: heat pump 3). A device so marked is that equipment's electrical connection. (trade practice; moved from guided.rs `EQUIPMENT_TAGS`)",
+   "source": "Marks that tag mechanical equipment (`HP` over its number: heat pump 3). A device so marked is that equipment's electrical connection. (trade practice; moved from guided.rs `EQUIPMENT_TAGS`; AC an air curtain or air-conditioning unit, `AC-#` in a mechanical schedule, Q6672)",
    "words": [
     "HP",
     "AHU",
@@ -2368,7 +2368,8 @@
     "AHP",
     "DOAS",
     "OAU",
-    "FCU"
+    "FCU",
+    "AC"
    ]
   },
   "equipment.typical_load_words": {
@@ -3130,6 +3131,13 @@
     "WATER HEATER",
     "ICE MAKER",
     "COFFEE"
+   ]
+  },
+  "notes.gang_marks.switch": {
+   "source": "drafting convention: an architect's enlarged plan letters a wall switch as `$` (a stroked `$` is read as `S`); marks lettered together under one mounting-height note (`$$`, `S-S` under `48\" AFF`) are one gang of that many switches in one box at the note's height (Q6675, guided `typical_heights`)",
+   "words": [
+    "$",
+    "S"
    ]
   },
   "notes.appliance_kinds": {
@@ -4510,6 +4518,20 @@
     "MEZZ PLAN"
    ]
   },
+  "rooms.no_room_names_plan_title_words": {
+   "source": "A plan of a level whose title says it names no room of its own: a code, life safety, egress or occupancy plan labels its spaces by occupancy and load, a key or demolition plan by what it marks. Another plan of a level its floor plan names no room on is read for the room names only when its title (its view's) has none of these (Q6854). (drafting convention: general, no job's title)",
+   "words": [
+    "LIFE SAFETY",
+    "CODE",
+    "EGRESS",
+    "OCCUPANCY",
+    "OCCUPANT",
+    "KEY PLAN",
+    "DEMOLITION",
+    "DEMO",
+    "SIGNAGE"
+   ]
+  },
   "sheets.not_floor_plan_title_words": {
    "source": "An architectural plan title that names another kind of plan than the level's floor plan: a level shown only by these is not built from them (Q6517). (drafting convention: general, no job's title)",
    "words": [
@@ -4611,6 +4633,14 @@
     "M"
    ]
   },
+  "schedules.alternate_words": {
+   "source": "(bid documents convention, Q6703: a schedule, a panel or a note marked ALTERNATE / ADD ALTERNATE / DEDUCT ALTERNATE / ALT. is priced apart from the base bid; ALTERNATIVE (an equal product) is not one)",
+   "words": [
+    "ALTERNATE",
+    "ALTERNATES",
+    "ALT."
+   ]
+  },
   "schedules.panel_title_not_tags": {
    "source": "(panel schedule convention: words that follow PANEL in a heading, a label or a header field but are not the panel's tag: PANEL SCHEDULE, PANEL NAME:, PANELBOARD NOTES, PANEL SIZE & TYPE:, PANEL LOCATION:)",
    "words": [
@@ -4686,6 +4716,31 @@
     "TYPE",
     "VA",
     "WIRE"
+   ]
+  },
+  "schedules.panel_load_kind_heads": {
+   "source": "(panel schedule convention: a side's load split by kind under LOAD (VA) or LOAD (KVA), one column each: LTG | PWR | CO (lighting, power, convenience outlets), REC, MISC; the circuit's load is the sum of its cells)",
+   "words": [
+    "LTG",
+    "LIGHT",
+    "LIGHTS",
+    "LIGHTING",
+    "PWR",
+    "POWER",
+    "CO",
+    "REC",
+    "RCPT",
+    "RECEP",
+    "RECEPT",
+    "MISC",
+    "MTR",
+    "MOTOR",
+    "HVAC",
+    "KIT",
+    "KITCHEN",
+    "APPL",
+    "EQUIP",
+    "OTHER"
    ]
   },
   "sheets.subdiscipline_codes": {
@@ -5512,6 +5567,18 @@
     "DWGS"
    ]
   },
+  "specs.other_documents": {
+   "source": "The words a file name in a project's specifications folder says it is another kind of document by (calculations, a geotechnical or soils report, energy-code compliance), matched at a word's start (`calc` = Calcs, Calculations); such a file is not read as the specification (Q6681). (construction document practice)",
+   "words": [
+    "calc",
+    "geotech",
+    "soils report",
+    "subsurface",
+    "comcheck",
+    "energy compliance",
+    "energy code compliance"
+   ]
+  },
   "specs.product_divisions": {
    "source": "The CSI divisions whose sections speak for the model's devices, fixtures and equipment. (MasterFormat divisions; moved from products.rs `PRODUCT_DIVISIONS`)",
    "words": [
@@ -5750,6 +5817,37 @@
     "GUEST ROOM"
    ]
   },
+  "walls.wall_above_words": {
+   "source": "drafting convention: a note on a floor plan by a dashed outline over an opening saying a wall (or soffit, bulkhead) stops above it at a head height and runs on to the ceiling (`LINE OF WALL ABOVE`, `SOFFIT ABOVE`); the outline is built as a wall from the opening's head up (Q6823, wallgen/above.rs). Compared word for word, punctuation ignored, never after NO or NOT",
+   "words": [
+    "WALL ABOVE",
+    "WALL ABV",
+    "WALL OVER",
+    "SOFFIT ABOVE",
+    "SOFFIT ABV",
+    "SOFFIT OVER",
+    "BULKHEAD ABOVE",
+    "BULKHEAD ABV",
+    "FURR DOWN ABOVE",
+    "FURRDOWN ABOVE",
+    "PARTITION ABOVE"
+   ]
+  },
+  "walls.wall_above_height_words": {
+   "source": "drafting convention: the line under a wall-above note giving the height its wall stops at over the opening (`AT 7'-6\" A.F.F.`, `@ 8'-0\"`, `B.O. SOFFIT 7'-6\"`); a figure under the note without one of these (a room's ceiling height, a tag) is not the note's (Q6823, wallgen/above.rs). Compared word for word, punctuation ignored",
+   "words": [
+    "AT",
+    "AFF",
+    "A F F",
+    "ABOVE FINISH FLOOR",
+    "ABOVE FINISHED FLOOR",
+    "B O",
+    "BOTTOM",
+    "BOT",
+    "HEAD",
+    "HT"
+   ]
+  },
   "walls.room_side_words": {
    "source": "trade practice: the room names either side of an untagged wall that pick its type, per wall use (value: corridor, wet, acoustic) (moved from wall_reader.rs)",
    "groups": [
@@ -5801,6 +5899,190 @@
       "SOUND"
      ]
     }
+   ]
+  },
+  "accessories.table_titles": {
+   "source": "drafting convention: the titles of the tables a set prints for its toilet accessories, toilet partitions, countertops and casework (Q6798, accsched.rs): an accessory schedule, a restroom fixture schedule's accessories, an interior elevation sheet's equipment key, a countertop or millwork schedule; a title of a few words holding one is read as such a table, its rows sorted by trade by their own words",
+   "words": [
+    "ACCESSORY SCHEDULE",
+    "ACCESSORIES SCHEDULE",
+    "TOILET ACCESSORIES",
+    "TOILET ACCESSORY",
+    "RESTROOM ACCESSORIES",
+    "RESTROOM ACCESSORY",
+    "TOILET ROOM ACCESSORIES",
+    "BATH ACCESSORIES",
+    "BATHROOM ACCESSORIES",
+    "ACCESSORY LIST",
+    "ACCESSORY LEGEND",
+    "ACCESSORIES LEGEND",
+    "EQUIPMENT KEY",
+    "RESTROOM FIXTURE SCHEDULE",
+    "TOILET ROOM FIXTURE SCHEDULE",
+    "SPECIALTIES SCHEDULE",
+    "SPECIALTY SCHEDULE",
+    "TOILET PARTITION SCHEDULE",
+    "TOILET COMPARTMENT SCHEDULE",
+    "COUNTERTOP SCHEDULE",
+    "COUNTERTOP / MILLWORK SCHEDULE",
+    "COUNTERTOP/MILLWORK SCHEDULE",
+    "MILLWORK SCHEDULE",
+    "CASEWORK SCHEDULE",
+    "CABINET SCHEDULE",
+    "CASEWORK LEGEND",
+    "MILLWORK LEGEND"
+   ]
+  },
+  "accessories.mark_headings": {
+   "source": "drafting convention: the heading of a schedule's key column (Q6798, accsched.rs): the column of marks the plans and elevations tag",
+   "words": [
+    "MARK",
+    "TAG",
+    "ID",
+    "ID.",
+    "NO",
+    "NO.",
+    "#",
+    "KEY",
+    "SYMBOL",
+    "ITEM",
+    "TYPE"
+   ]
+  },
+  "accessories.qty_headings": {
+   "source": "drafting convention: the heading of a schedule's quantity column (Q6798, accsched.rs)",
+   "words": [
+    "QTY",
+    "QTY.",
+    "QUANTITY",
+    "QUAN.",
+    "COUNT",
+    "NO. REQ'D",
+    "REQ'D"
+   ]
+  },
+  "accessories.partition_words": {
+   "source": "trade names of toilet compartments and urinal screens (Q6798, accsched.rs; ADA 604.8 compartments): a schedule row naming one is the partitions built by the stall layout",
+   "words": [
+    "TOILET PARTITION",
+    "TOILET PARTITIONS",
+    "TOILET COMPARTMENT",
+    "TOILET COMPARTMENTS",
+    "HDPE PARTITION",
+    "HDPE PARTITIONS",
+    "HPDE PARTITION",
+    "HPDE PARTITIONS",
+    "PHENOLIC PARTITION",
+    "PHENOLIC PARTITIONS",
+    "SOLID PLASTIC PARTITION",
+    "SOLID PLASTIC PARTITIONS",
+    "PLASTIC LAMINATE PARTITIONS",
+    "STAINLESS STEEL PARTITIONS",
+    "POWDER COATED PARTITIONS",
+    "BAKED ENAMEL PARTITIONS",
+    "STALL PARTITION",
+    "STALL PARTITIONS",
+    "URINAL SCREEN",
+    "URINAL SCREENS",
+    "URINAL PARTITION",
+    "PRIVACY SCREEN"
+   ]
+  },
+  "accessories.countertop_words": {
+   "source": "trade names of countertops (Q6798, accsched.rs): a schedule row naming one is a countertop",
+   "words": [
+    "COUNTERTOP",
+    "COUNTERTOPS",
+    "COUNTER TOP",
+    "COUNTER TOPS",
+    "SERVICE COUNTER",
+    "COUNTER",
+    "VANITY TOP",
+    "SOLID SURFACE TOP",
+    "WORK SURFACE",
+    "TRANSACTION TOP",
+    "BAR TOP"
+   ]
+  },
+  "accessories.casework_words": {
+   "source": "trade names of casework and millwork (Q6798, accsched.rs): a schedule row naming one is casework",
+   "words": [
+    "CASEWORK",
+    "CABINET",
+    "CABINETS",
+    "CABINETRY",
+    "MILLWORK",
+    "BASE CABINET",
+    "WALL CABINET",
+    "UPPER CABINET",
+    "TALL CABINET",
+    "OPEN SHELVING",
+    "SHELVING",
+    "BOOKCASE",
+    "LOCKER",
+    "LOCKERS",
+    "WARDROBE"
+   ]
+  },
+  "accessories.not_used_words": {
+   "source": "drafting convention: the words a schedule row says it isn't part of this job by (Q6798, accsched.rs): read and listed, never built",
+   "words": [
+    "NOT APPLICABLE",
+    "NOT USED",
+    "N.I.C.",
+    "NIC",
+    "NOT IN CONTRACT",
+    "NOT IN SCOPE",
+    "NOT INCLUDED"
+   ]
+  },
+  "accessories.not_title_words": {
+   "source": "drafting convention: a heading with one of these words over a set's accessory or casework words is a block of notes, mounting heights or details, not a schedule (Q6798, accsched.rs)",
+   "words": [
+    "NOTE",
+    "NOTES",
+    "HEIGHT",
+    "HEIGHTS",
+    "DETAIL",
+    "DETAILS",
+    "ELEVATION",
+    "ELEVATIONS"
+   ]
+  },
+  "accessories.other_title_words": {
+   "source": "drafting convention: a heading with one of these words is another table's or note block's title: an accessory or casework table read above it ends there (Q6798, accsched.rs)",
+   "words": [
+    "SCHEDULE",
+    "LEGEND",
+    "NOTES",
+    "KEYNOTES",
+    "KEY"
+   ]
+  },
+  "accessories.page_disciplines": {
+   "source": "the disciplines whose sheets print a set's accessory, partition, countertop and casework tables (Q6798, guided.rs accessory_pages): architectural, interiors, plumbing, equipment, general, kitchen",
+   "words": [
+    "A",
+    "I",
+    "P",
+    "Q",
+    "G",
+    "K"
+   ]
+  },
+  "accessories.page_title_words": {
+   "source": "the words a sheet title names where a set prints its accessory, partition, countertop and casework tables (Q6798, guided.rs accessory_pages): interior elevations, accessories, toilet rooms, casework, millwork, equipment, schedules, enlarged plans",
+   "words": [
+    "INTERIOR",
+    "ACCESSOR",
+    "TOILET",
+    "RESTROOM",
+    "REST ROOM",
+    "CASEWORK",
+    "MILLWORK",
+    "EQUIPMENT",
+    "SCHEDULE",
+    "ENLARGED"
    ]
   }
  }

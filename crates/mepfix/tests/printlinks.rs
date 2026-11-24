@@ -727,3 +727,29 @@ fn two_enlarged_views_joined_by_a_break_line_are_each_their_own() {
     let storage = l.enlarged.iter().find(|e| e.detail == "2").expect("view 2");
     assert_eq!(storage.level, "1", "{storage:#?}");
 }
+
+/// With no callout and no level, an enlarged power plan registers on its own sub-discipline's
+/// plan of the floor (`EP501` on `EP201`), not on the lighting plan (`EL201`) that shares the
+/// same grid lines (Q6802).
+#[test]
+fn an_enlarged_power_plan_registers_on_the_power_plan_not_the_lighting_plan() {
+    let drawings = linkset::drawings();
+    let e1 = drawings.iter().find(|(n, _)| *n == "E-1").map(|(_, d)| d.clone()).expect("E-1");
+    let enlarged = linkset::enlarged_sheet(Some(("ENLARGED STORAGE POWER PLAN", true)));
+    let sheet = |n: &str, ty: &str, level: &str| SetSheet {
+        number: n.into(),
+        title: String::new(),
+        discipline: "E".into(),
+        sheet_type: ty.into(),
+        level: level.into(),
+    };
+    let sheets = vec![sheet("EP201", "plan", "1"), sheet("EL201", "plan", "1"), sheet("EP501", "enlarged_plan", "")];
+    let pages: Vec<LinkPage> = [("EP201", &e1), ("EL201", &e1), ("EP501", &enlarged)]
+        .iter()
+        .map(|(n, d)| LinkPage { sheet: sheets.iter().find(|s| s.number == *n).cloned().unwrap_or_default(), read: printlinks::read_page(d, n) })
+        .collect();
+    let l = printlinks::link_set(&sheets, &pages);
+    let e = l.enlarged.iter().find(|e| e.sheet == "EP501").expect("EP501's view");
+    assert!(e.registered, "{e:#?}");
+    assert_eq!((e.overall_sheet.as_str(), e.method.as_str()), ("EP201", "grids"), "{e:#?}");
+}

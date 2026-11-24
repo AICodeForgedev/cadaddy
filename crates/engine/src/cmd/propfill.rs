@@ -1362,7 +1362,7 @@ fn unit_of(text: &str) -> Option<Vec2> {
 }
 
 /// A size written `w x d x h` (or with commas), inches; a missing height is 0.
-fn size3(text: &str) -> Option<[f64; 3]> {
+pub(crate) fn size3(text: &str) -> Option<[f64; 3]> {
     let v: Vec<f64> = text.split(['x', 'X', ',']).filter_map(|x| x.trim().parse::<f64>().ok()).collect();
     let ok = |a: &f64| a.is_finite() && *a >= 0.0;
     match v.as_slice() {
@@ -1616,14 +1616,13 @@ fn piece_of_face<'a>(
 /// data `box.per_gang_in`), its box within the wall. Opposite faces of one wall are never a split
 /// gang (boxes back to back). Each moved device's mesh, seat and placement say so. How many moved.
 fn gang_on_one_face(d: &mut Drawing, pieces: &[HostPiece], seated: &[Seated], upf: f64) -> usize {
-    let (w, l) = (BOX_IN[0] * upf / 12.0, BOX_IN[1] * upf / 12.0);
     let step = super::walllayout::box_per_gang_in() / 12.0 * upf;
-    let slack = PIECE_SLACK_IN / 12.0 * upf;
     let mut moved = 0usize;
     for g in drawn_gangs(seated, upf) {
         let members: Vec<&Seated> = g.iter().filter_map(|i| seated.get(*i)).collect();
         let walls: BTreeSet<Handle> = members.iter().map(|m| m.seat.wall).collect();
         if walls.len() < 2 {
+            moved += spread_on_one_face(d, pieces, &members, upf);
             continue;
         }
         // The face its devices that stay put are on, else the face most are on; a tie, the face
@@ -1659,55 +1658,131 @@ fn gang_on_one_face(d: &mut Drawing, pieces: &[HostPiece], seated: &[Seated], up
                 k += 1.0;
                 target = anchor.seat.centre + along * (dir * k * step);
             }
-            let Some((piece, _, u, side)) = piece_of_face(pieces, &anchor.level, anchor.seat.wall, anchor.seat.out, target, m.z[1], slack) else {
-                continue;
-            };
-            let len = piece.a.dist(piece.b);
-            let t = (target - piece.a).dot(u);
-            let t = if len >= l { t.clamp(l / 2.0, len - l / 2.0) } else { len / 2.0 };
-            let out = Vec2::new(-u.y, u.x) * side;
-            let face_at = piece.a + u * t + out * piece.half;
-            let centre = face_at - out * (w / 2.0);
-            let from = face_at.dist(m.read);
-            // Not where its symbol was drawn after all (too far, or behind that face): left as
-            // seated.
-            let behind = (m.read - face_at).dot(out) < -piece.half * 2.0;
-            if !from.is_finite() || from > HOST_SNAP_FT * upf || behind || taken.iter().any(|c| c.dist(centre) < step * 0.5) {
-                continue;
-            }
-            let Some(e) = d.model.get(m.handle) else { continue };
-            let off = super::bspec::stacked_by(e);
-            let mut mesh = super::wallgen::empty_mesh();
-            let c = centre + off;
-            super::wallgen::add_box(&mut mesh, c - u * (l / 2.0), c + u * (l / 2.0), w, m.z[0], m.z[2]);
-            if mesh.faces.is_empty() {
-                continue;
-            }
-            let st = Seat { wall: piece.wall, centre, along: u, out, moved: from, side_why: anchor.seat.side_why, far: false };
-            let mut store = props::read(&e.common.xdata);
-            st.store(&mut store, upf);
-            store.set(
-                "placement",
-                Prop::new(
-                    format!(
-                        "in its wall, its face flush with the wall's face, set beside the {others} other device(s) drawn with it in one box on one face ({} from where its symbol was read; its symbol alone was nearer another wall): {}",
-                        super::walltypes::frac(from / upf * 12.0),
-                        GANG_FACE_RULE
-                    ),
-                    Source::from_doc(SourceKind::Rule, GANG_FACE_DOC),
-                ),
+            let why = format!(
+                "set beside the {others} other device(s) drawn with it in one box on one face ({{from}} from where its symbol was read; its symbol alone was nearer another wall): {GANG_FACE_RULE}"
             );
-            store.set("location", location_prop(centre.x, centre.y, m.z[1], upf));
-            let xdata = props::write(&e.common.xdata, &store);
-            let _ = d.modify_entity(m.handle, |x| {
-                x.kind = EntityKind::Mesh(mesh);
-                x.common.xdata = xdata.into();
-            });
+            if let Some(centre) = set_on_face(d, pieces, anchor, m, target, &taken, &why, upf) {
+                taken.push(centre);
+                moved += 1;
+            }
+        }
+    }
+    moved
+}
+
+/// A drawn gang [`seat`] put on one face, symbols read apart but seated at one spot (each box
+/// pushed off the stretch of the face another wall is built into, to the same free end: two
+/// symbols drawn by a corner):
+/// its devices set side by side there, the box's per-gang width apart, in the order drawn, away
+/// from where the seat pushed them from (the free side), those that stay put holding their
+/// spots. How many moved.
+fn spread_on_one_face(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated], upf: f64) -> usize {
+    let step = super::walllayout::box_per_gang_in() / 12.0 * upf;
+    let Some(first) = members.first() else { return 0 };
+    if members.iter().any(|m| m.face() != first.face()) {
+        return 0;
+    }
+    // Read apart but seated at one spot; a gang with one symbol read twice (two readings of one
+    // spot, said stacked by the layout) is left as it is.
+    let pairs = || members.iter().enumerate().flat_map(|(i, a)| members.iter().skip(i + 1).map(move |b| (*a, *b)));
+    let pushed_together = pairs().any(|(a, b)| a.seat.centre.dist(b.seat.centre) < step * 0.5 && a.read.dist(b.read) >= step * 0.5);
+    let read_twice = pairs().any(|(a, b)| a.read.dist(b.read) < step * 0.5);
+    if !pushed_together || read_twice {
+        return 0;
+    }
+    let along = first.seat.along;
+    let n = members.len() as f64;
+    let mid = members.iter().fold(Vec2::new(0.0, 0.0), |a, m| a + m.seat.centre) * (1.0 / n);
+    let read = members.iter().fold(Vec2::new(0.0, 0.0), |a, m| a + m.read) * (1.0 / n);
+    // The way the seat pushed them (off another wall's stretch): the free side; none, both ways
+    // from the middle.
+    let pushed = (mid - read).dot(along);
+    let free = if pushed.abs() >= step * 0.5 { pushed.signum() } else { 0.0 };
+    let mut order: Vec<&Seated> = members.to_vec();
+    order.sort_by(|a, b| a.read.dot(along).total_cmp(&b.read.dot(along)));
+    if free < 0.0 {
+        order.reverse();
+    }
+    let slot = |rank: usize| {
+        let k = rank as f64;
+        if free == 0.0 { mid + along * ((k - (n - 1.0) / 2.0) * step) } else { mid + along * (free * k * step) }
+    };
+    let mut taken: Vec<Vec2> = members.iter().filter(|m| m.fixed).map(|m| m.seat.centre).collect();
+    let mut moved = 0usize;
+    let others = members.len() - 1;
+    let why = format!(
+        "set beside the {others} other device(s) of its gang in one box ({{from}} from where its symbol was read; seated alone, each box was pushed to one spot off the stretch another wall is built into): {GANG_FACE_RULE}"
+    );
+    for (rank, m) in order.iter().enumerate().filter(|(_, m)| !m.fixed) {
+        let target = slot(rank);
+        if target.dist(m.seat.centre) < 1e-6 * upf {
+            taken.push(target);
+            continue;
+        }
+        if let Some(centre) = set_on_face(d, pieces, first, m, target, &taken, &why, upf) {
             taken.push(centre);
             moved += 1;
         }
     }
     moved
+}
+
+/// Sets device `m` in its box on `anchor`'s face nearest `target` (its box within the wall's
+/// piece), unless that is too far from where its symbol was read, behind that face, or a box in
+/// `taken` is there: its mesh, seat, placement (`why`, its `{from}` the distance from its symbol)
+/// and location say so. Where its box's middle went.
+#[allow(clippy::too_many_arguments)]
+fn set_on_face(
+    d: &mut Drawing,
+    pieces: &[HostPiece],
+    anchor: &Seated,
+    m: &Seated,
+    target: Vec2,
+    taken: &[Vec2],
+    why: &str,
+    upf: f64,
+) -> Option<Vec2> {
+    let (w, l) = (BOX_IN[0] * upf / 12.0, BOX_IN[1] * upf / 12.0);
+    let step = super::walllayout::box_per_gang_in() / 12.0 * upf;
+    let slack = PIECE_SLACK_IN / 12.0 * upf;
+    let (piece, _, u, side) = piece_of_face(pieces, &anchor.level, anchor.seat.wall, anchor.seat.out, target, m.z[1], slack)?;
+    let len = piece.a.dist(piece.b);
+    let t = (target - piece.a).dot(u);
+    let t = if len >= l { t.clamp(l / 2.0, len - l / 2.0) } else { len / 2.0 };
+    let out = Vec2::new(-u.y, u.x) * side;
+    let face_at = piece.a + u * t + out * piece.half;
+    let centre = face_at - out * (w / 2.0);
+    let from = face_at.dist(m.read);
+    // Not where its symbol was drawn after all (too far, or behind that face): left as seated.
+    let behind = (m.read - face_at).dot(out) < -piece.half * 2.0;
+    if !from.is_finite() || from > HOST_SNAP_FT * upf || behind || taken.iter().any(|c| c.dist(centre) < step * 0.5) {
+        return None;
+    }
+    let e = d.model.get(m.handle)?;
+    let off = super::bspec::stacked_by(e);
+    let mut mesh = super::wallgen::empty_mesh();
+    let c = centre + off;
+    super::wallgen::add_box(&mut mesh, c - u * (l / 2.0), c + u * (l / 2.0), w, m.z[0], m.z[2]);
+    if mesh.faces.is_empty() {
+        return None;
+    }
+    let st = Seat { wall: piece.wall, centre, along: u, out, moved: from, side_why: anchor.seat.side_why, far: false };
+    let mut store = props::read(&e.common.xdata);
+    st.store(&mut store, upf);
+    store.set(
+        "placement",
+        Prop::new(
+            format!("in its wall, its face flush with the wall's face, {}", why.replace("{from}", &super::walltypes::frac(from / upf * 12.0))),
+            Source::from_doc(SourceKind::Rule, GANG_FACE_DOC),
+        ),
+    );
+    store.set("location", location_prop(centre.x, centre.y, m.z[1], upf));
+    let xdata = props::write(&e.common.xdata, &store);
+    let _ = d.modify_entity(m.handle, |x| {
+        x.kind = EntityKind::Mesh(mesh);
+        x.common.xdata = xdata.into();
+    });
+    Some(centre)
 }
 
 /// The wall devices already standing in a wall face the build chose (its `host_wall` note), as
@@ -1760,6 +1835,9 @@ fn seated_of_built(d: &Drawing, sp: &BuildingSpec, sides: &Sides, skip: &BTreeSe
 fn rules_max_slots() -> usize {
     super::mepatoms::rules().gang.max.clamp(2, 16)
 }
+
+/// The source of a gang key a plan's lettering gives (no keynote).
+const PLAN_GANG_DOC: &str = "the architecture's plan letters the devices as one gang under one height note";
 
 /// Why a drawn gang's devices stand on one face.
 const GANG_FACE_RULE: &str = "devices drawn as one gang (symbols of one family drawn together, within the rules' gang reach) stand in one box on one wall face; seated alone each took the wall nearest its own symbol";
@@ -1930,6 +2008,49 @@ pub(crate) fn resize_body(d: &mut Drawing, h: Handle, size: [f64; 3], doc: &str,
     );
     let at = c - off;
     store.set("location", location_prop(at.x, at.y, (z0 + z1) / 2.0, upf));
+    let xdata = props::write(&e.common.xdata, &store);
+    d.modify_entity(h, |x| {
+        x.kind = EntityKind::Mesh(mesh);
+        x.common.xdata = xdata.into();
+    })
+    .is_ok()
+}
+
+/// A bath or shower unit's built body made as high as the apron its cut sheet prints (Q6850:
+/// `apron_in`, `doc` the cut sheet): its bottom kept, its top there. Whether it changed (a body a
+/// person sized is kept).
+pub(crate) fn body_height(d: &mut Drawing, h: Handle, apron_in: f64, doc: &str, upf: f64) -> bool {
+    let Some(e) = d.model.get(h) else { return false };
+    let EntityKind::Mesh(m) = &e.kind else { return false };
+    let mut store = props::read(&e.common.xdata);
+    let Some([w, dp, oh]) = body_size(&store) else { return false };
+    if store.get("body_size_in").is_some_and(|p| p.source.kind == SourceKind::User) {
+        return false;
+    }
+    if !(apron_in.is_finite() && (1.0..=120.0).contains(&apron_in)) || (apron_in - oh).abs() < 0.05 || m.vertices.is_empty() {
+        return false;
+    }
+    let (z0, z1) = m.vertices.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v.z), b.max(v.z)));
+    if !(z0.is_finite() && z1.is_finite() && z1 > z0) {
+        return false;
+    }
+    let inch = if upf.is_finite() && upf > 0.0 { upf / 12.0 } else { 1.0 };
+    let top = z0 + apron_in * inch;
+    let k = (top - z0) / (z1 - z0);
+    let mut mesh = m.clone();
+    for v in &mut mesh.vertices {
+        v.z = z0 + (v.z - z0) * k;
+    }
+    let src = Source::from_doc(SourceKind::Submittal, doc);
+    store.set(
+        "body_size_in",
+        Prop::new(format!("{} x {} x {}", round2(w), round2(dp), round2(apron_in)), src.clone())
+            .with_unit("in")
+            .with_note("width along its wall (plan x where it is on none), depth out from it, height"),
+    );
+    let basis = store.get("body_basis").map(Prop::text).unwrap_or_default();
+    let kept: String = basis.split("; its height").next().unwrap_or_default().to_string();
+    store.set("body_basis", Prop::new(format!("{kept}; its height the {apron_in} in apron its cut sheet prints ({doc})"), src));
     let xdata = props::write(&e.common.xdata, &store);
     d.modify_entity(h, |x| {
         x.kind = EntityKind::Mesh(mesh);
@@ -2809,6 +2930,8 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
             symbol_facing(&pieces, &level.name, p, zc, drawn_in, drawn_facing, deep, placed_on.map(|st| st.out), upf)
         });
         let product = field(t, "product_size_in").and_then(|v| size3(&v));
+        let apron = field(t, "product_apron_in").and_then(|v| v.trim().parse::<f64>().ok());
+        let apron_doc = field(t, "product_apron_doc").unwrap_or_else(|| "the approved submittal".to_string());
         let product_doc = field(t, "product_size_doc").unwrap_or_else(|| "the approved submittal".to_string());
         let drawn_ao = match &symbol_face {
             Some(sf) => drawn_in.map(|d| super::fixturebody::drawn_along_out(d, sf.facing)),
@@ -2822,6 +2945,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 drawn_in: drawn_ao,
                 on_wall: placed_on.is_some() || symbol_face.is_some(),
                 product: product.map(|v| (v, product_doc.as_str())),
+                apron: apron.map(|a| (a, apron_doc.as_str())),
             })
         });
         // Where its body's middle stands on its symbol (Q6808).
@@ -2897,6 +3021,11 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
             store.set("type", Prop::new(field(t, "device_type").unwrap_or_else(|| kind.to_string()), printed()));
             store.set("type_mark", Prop::new(mark.clone(), printed()));
         }
+        // The mark printed by its symbol, as its tag (Q6684): none when it was found by its
+        // drawing alone.
+        if let Some(tag) = field(t, "tag").filter(|v| !v.trim().is_empty()) {
+            store.set("tag", Prop::new(tag, printed()));
+        }
         if let Some(v) = &site {
             store.set(super::sitework::MARK, Prop::new(v.clone(), printed()));
         }
@@ -2905,6 +3034,11 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
             if let Some(v) = field(t, k) {
                 store.set(k, Prop::new(v, Source::from_doc(SourceKind::Rule, "code rules")));
             }
+        }
+        // Ganged by its plan with no keynote saying so (Q6675: the architecture's plan letters its
+        // gang under one note): the key its gang shares, the plan its source.
+        if let Some(g) = field(t, "gang_with").filter(|_| t.fields.get("gang_with").is_some_and(|f| f.source == "plan")) {
+            store.set("gang_with", Prop::new(g, Source::from_doc(SourceKind::Print, PLAN_GANG_DOC)));
         }
         // What its sheet's keynote asks of it (a unit's receptacle: its rating, poles, orientation
         // and place), the keynote its source; what is asked about it, a rule's.
@@ -3379,10 +3513,20 @@ pub(crate) fn wall_footprints_on_plans(d: &Drawing) -> Vec<WallPiece> {
     wall_pieces(d, true)
 }
 
+/// The plan footprints of the built elements made as `part` (`soffit`), as
+/// [`wall_footprints_on_plans`] gives the walls'.
+pub(crate) fn footprints_on_plans_made_as(d: &Drawing, part: &str) -> Vec<WallPiece> {
+    pieces_made_as(d, part, true)
+}
+
 fn wall_pieces(d: &Drawing, on_plans: bool) -> Vec<WallPiece> {
+    pieces_made_as(d, "wall", on_plans)
+}
+
+fn pieces_made_as(d: &Drawing, part: &str, on_plans: bool) -> Vec<WallPiece> {
     d.model
         .iter()
-        .filter(|e| super::wallgen::made_as(e).as_deref() == Some("wall"))
+        .filter(|e| super::wallgen::made_as(e).as_deref() == Some(part))
         .filter_map(|e| match &e.kind {
             EntityKind::Mesh(m) => Some((e, m)),
             _ => None,
@@ -4411,8 +4555,8 @@ fn window_props(
             put(store, "assembly", Prop::new("storefront", src), tally);
         }
     }
-    // Its width along the wall (the opening it fills).
-    let width = b.width().max(b.height()) / upf * 12.0;
+    // Its width along the wall (the opening it fills): its frame's long side at any angle.
+    let width = super::wallgen::opening_plan_width(e).map_or(b.width().max(b.height()), |(w, ..)| w) / upf * 12.0;
     if width.is_finite() && width > 0.0 {
         let src = match row.and_then(|r| r.width_in) {
             Some(w) if (w - width).abs() <= 1.0 => {
@@ -4516,7 +4660,11 @@ fn wall_type_data(
         return;
     };
     let legend = if a.source.trim().is_empty() { format!("wall type {}", wt.name) } else { a.source.chars().take(200).collect() };
-    let src = if said {
+    let src = if super::wallbuildup::is_derived(a) {
+        // A build-up no legend gives, derived from the other documents (Q6712): a rule's, with
+        // its basis.
+        Source::from_doc(SourceKind::Rule, &legend)
+    } else if said {
         Source::from_doc(SourceKind::Legend, &legend)
     } else {
         Source::from_doc(SourceKind::Rule, &format!("{legend}; the wall's type is not tagged on the plan (its layer's, or a guess)"))
@@ -5111,7 +5259,8 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                         }
                     }
                 }
-                let width = b.width().max(b.height()) / upf * 12.0;
+                // Its width between its jambs (its box also holds its leaf standing open).
+                let width = super::wallgen::opening_plan_width(e).map_or(b.width().max(b.height()), |(w, ..)| w) / upf * 12.0;
                 if width.is_finite() && width > 0.0 {
                     put(&mut store, "width", Prop::new(round2(width), Source::computed()).with_unit("in"), tally);
                 }
@@ -7065,6 +7214,43 @@ mod tests {
         assert!((s3.2.x - (14.0 - step)).abs() < 1e-6 && (s3.2.y + 2.0).abs() < 1e-6, "{s3:?}");
         assert!(s3.3.contains("drawn with it in one box on one face") && s3.3.contains("nearer another wall"), "{}", s3.3);
         assert!(!sd.3.contains("drawn with it"), "the one on its face keeps its spot: {}", sd.3);
+        assert_eq!(r.gang_faced, 1);
+    }
+
+    /// Q6675: two switches drawn together by a tee, both by the stretch of the face the other wall
+    /// dies into: each box seated alone is pushed off that stretch to the same free spot; they
+    /// stand side by side there instead, in the order drawn, the one drawn nearer the tee at the
+    /// free spot.
+    #[test]
+    fn a_drawn_gang_pushed_to_one_spot_by_a_tee_stands_side_by_side() {
+        let v = |x: &str| json!({"value": x, "source": "print"});
+        let dev = |id: &str, mark: &str, at: [f64; 2]| json!({"id": id, "kind": "switch", "level": "L1", "at_ft": at, "fields": {"symbol": v("1"), "type": v(mark), "sheet": v("X-9")}});
+        let sp: BuildingSpec = serde_json::from_value(json!({
+            "version": 1, "units_per_foot": 12.0,
+            "levels": [{"name": "L1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0}],
+            "tags": [dev("device:L1:a", "SD", [7.5 / 12.0, -3.2 / 12.0]), dev("device:L1:b", "S3", [6.5 / 12.0, -3.2 / 12.0])],
+        }))
+        .unwrap();
+        let mut d = Drawing::new_imperial();
+        let a = built_wall(&mut d, (0.6, 0.0), (120.0, 0.0), 6.0);
+        built_wall(&mut d, (10.0, -120.0), (10.0, -3.0), 4.0);
+        // Alone, each is pushed to one spot west of the tee.
+        let pieces = host_pieces(&d, 12.0);
+        let one = |x: f64| seat(&pieces, "L1", Vec2::new(x, -3.2), 46.0, &[], 12.0, true, None).map(|s| s.centre);
+        let (p, q) = (one(7.5).expect("SD seated"), one(6.5).expect("S3 seated"));
+        assert!(p.dist(q) < 1e-6, "{p:?} {q:?}");
+        let r = build_devices(&mut d, &sp);
+        assert_eq!((r.built, r.in_wall), (2, 2), "{:#}", r.to_json());
+        let sw = switches(&d);
+        let (sd, s3) = (sw.get("SD").expect("SD built"), sw.get("S3").expect("S3 built"));
+        assert_eq!((sd.0.as_str(), s3.0.as_str()), (a.hex().as_str(), a.hex().as_str()), "{sw:#?}");
+        assert_eq!(sd.1, s3.1);
+        let step = super::super::walllayout::box_per_gang_in();
+        assert!((sd.2.dist(s3.2) - step).abs() < 1e-6, "{sw:#?}");
+        // The dimmer (drawn nearer the tee) at the free spot, the three-way west of it.
+        assert!((sd.2.x - p.x).abs() < 1e-6 && (s3.2.x - (p.x - step)).abs() < 1e-6, "{sw:#?}");
+        assert!(s3.3.contains("of its gang in one box") && s3.3.contains("another wall is built into"), "{}", s3.3);
+        assert!(!sd.3.contains("of its gang"), "{}", sd.3);
         assert_eq!(r.gang_faced, 1);
     }
 

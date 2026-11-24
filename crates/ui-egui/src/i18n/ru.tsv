@@ -1473,6 +1473,7 @@
 	Point Light	Точечный источник
 	Spotlight	Прожектор
 	Distant Light	Удалённый источник
+	Area Light	Площадной источник
 	Change Lights	Изменить источники света
 	Section Plane	Секущая плоскость
 	Live Section	Динамическое сечение
@@ -2595,6 +2596,7 @@
 	Link 4D Task	Связать 4D-задачу
 	4D State at a Date	4D-состояние на дату
 	Export 4D Video	Экспорт 4D-видео
+	Export Tour Video	Экспорт видео тура
 	Clear 4D Schedule	Очистить 4D-график
 	Import Schedule...	Импорт графика...
 	Export Video...	Экспорт видео...
@@ -3317,3 +3319,31 @@
 	Conduit Runs	Трассы труб
 	Conduit Run Edits	Правки трасс труб
 	Read Slab and Foundation Design	Прочитать проект плиты и фундамента
+	Multiple Insert	Множественная вставка
+	List Job Questions	Список вопросов задания
+	Review Job Sheet Reading	Проверить чтение листа задания
+	Save changes to block "{name}"?	Сохранить изменения в блоке «{name}»?
+	Enter number of rows (---)	Введите число рядов (---)
+	Enter number of columns (|||)	Введите число столбцов (|||)
+	Enter distance between rows or specify unit cell (---)	Введите расстояние между рядами или укажите ячейку (---)
+	Specify distance between columns (|||)	Укажите расстояние между столбцами (|||)
+	Specify X scale factor	Укажите масштаб по X
+	Enter X scale factor, specify opposite corner	Введите масштаб по X, укажите противоположный угол
+	Specify Z scale factor or	Укажите масштаб по Z или
+	Specify included angle for arc	Укажите центральный угол дуги
+	The object is minserted.	Объект вставлен командой МН-ВСТАВИТЬ.
+	Enter choice, 1 to 5	Введите вариант, от 1 до 5
+	Enter denominator of smallest fraction to display	Введите знаменатель наименьшей отображаемой дроби
+	Enter number of digits to right of decimal point (0 to 8)	Введите число знаков после запятой (от 0 до 8)
+	Enter number of fractional places for display of angles (0 to 8)	Введите число знаков после запятой для углов (от 0 до 8)
+	Measure angles clockwise?	Измерять углы по часовой стрелке?
+	Invalid choice.	Недопустимый вариант.
+	Requires an integer value.	Требуется целое число.
+	Requires valid numeric angle or two points.	Требуется допустимый числовой угол или две точки.
+	The Block Editor is already editing "{current}".	Редактор блоков уже редактирует «{current}».
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Шрифты, которых нет в AutoCAD для Windows: {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS с portableFonts записывает шрифты Windows для тех, у которых они есть.
+	Read Accessory and Casework Schedules	Прочитать спецификации аксессуаров и встроенной мебели
+	`plane` is xy, yz or zx	`plane` — это xy, yz или zx
+	give `axis` or `plane`, not both	укажите `axis` или `plane`, но не оба
+	Rewire Run	Переложить провода трассы

@@ -27,7 +27,7 @@ About 57,000 lines of Rust in 12 library crates, 3 apps and `xtask` (counted 202
 | L6 | `mcp` | 559 | MCP server (JSON-RPC 2.0 over stdio) on a headless session or bridged to a running app |
 | app | `cadaddy` | 1,102 | Desktop app (eframe/wgpu; DirectX 12 by default on Windows) |
 | app | `cadaddy-cli` | 823 | `info`, `convert`, `run` (scripts), `commands`, `sample`, `mcp` |
-| app | `cadaddy-web` | 88 | WASM build of the same UI (no DWG) |
+| app | `cadaddy-web` | 88 | WASM build of the same UI (DWG through the same bridge, in the page) |
 | tool | `xtask` | 1,064 | `ci`, `layers`, `assets`, `wasm`, `parity`, `version`, `stats`, icon generation |
 
 `cargo xtask layers` enforces the layering: nothing below L6 depends on egui, eframe, winit,

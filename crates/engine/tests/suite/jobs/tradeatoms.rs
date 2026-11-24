@@ -175,14 +175,16 @@ fn the_build_lays_out_every_trade_and_the_index_counts_it() {
     // Its sheets: 4' columns of one 10' sheet (the wall is 10' high) on each face.
     let cols = (dx.max(dy) / 4.0).ceil();
     assert_eq!(n(&c2, "count"), 2.0 * cols, "{c2}");
-    // On level 1 the door takes its opening out of both faces.
+    // On level 1 the door takes its rough opening out of both faces (Q6826): the leaf and the
+    // frame allowance the trade rules give an assumed hollow metal frame (1 1/8" each side, 2"
+    // over the leaf).
     let c1 = count(&mut s, json!({"trade": "drywall", "kind": "sheet", "type": "Type C", "level": "1"}));
     let doors = extents(&s, "door", None, "1");
     assert_eq!(doors.len(), 1, "the gap is a door: {doors:?}");
     // Level 1's partition is two walls either side of the door (one with the header over it).
     let p1 = extents(&s, "wall", Some("P1"), "1");
     let face1: f64 = p1.iter().map(|e| e[0].max(e[1])).sum::<f64>() * p1[0][2];
-    let opening = 3.0 * 7.0;
+    let opening = (36.0 + 2.0 * 1.125) * (84.0 + 2.0) / 144.0;
     assert!((n(&c1, "area_sf") - 2.0 * (face1 - opening)).abs() < 0.6, "Type C on level 1: {c1} vs 2 x ({face1} - {opening})");
     // Studs: the partition's at 16" (steel), the exterior's at 24" (wood, from its text).
     let steel = count(&mut s, json!({"trade": "framing", "kind": "studs", "type": "steel 20 ga", "level": "2"}));
@@ -356,7 +358,8 @@ fn the_documents_set_the_pieces_and_their_quantities_are_compared() {
     let coats = count(&mut s, json!({"trade": "finishes", "kind": "paint", "level": "2", "group_by": "type"}));
     let primer = coats["rows"].as_array().unwrap().iter().find(|r| r["type"] == json!("primer")).map(|r| n(r, "area_sf")).unwrap();
     let finish = coats["rows"].as_array().unwrap().iter().find(|r| r["type"] == json!("finish coat")).map(|r| n(r, "area_sf")).unwrap();
-    assert!((finish - 2.0 * primer).abs() < 0.01, "{coats}");
+    // (each total rounded to the hundredth: up to 0.015 apart)
+    assert!((finish - 2.0 * primer).abs() < 0.02, "{coats}");
     let fl = count(&mut s, json!({"trade": "finishes", "kind": "flooring", "level": "1"}));
     assert!(n(&fl, "pieces") >= n(&fl, "area_sf") / 1.5, "{fl}");
     // The report: per level and trade, and the documents' quantities beside the model's.
@@ -1158,16 +1161,19 @@ fn text_of(ps: &cadaddy_doc::props::Props, key: &str) -> String {
     ps.get(key).map(|p| p.text()).unwrap_or_default()
 }
 
-/// The built wall of a type tag on a level.
+/// The built wall of a type tag on a level (the type it was built as: a retype moves its
+/// `type:` tag and keeps the built one as `built_type:`, Q6842).
 fn wall_of(s: &Session, ty: &str, level: &str) -> String {
     let d = s.doc().unwrap();
-    let tag = format!("type:{ty}");
+    let built = format!("built_type:{ty}");
     d.model
         .iter()
         .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("wall"))
         .find(|e| {
             let tags: Vec<String> = e.common.xdata.iter().map(|t| t.value.to_string()).collect();
-            tags.get(2).is_some_and(|l| l == level) && tags.iter().any(|x| x == &tag)
+            let as_built = tags.iter().find(|x| x.starts_with("built_type:")).map_or(format!("type:{ty}"), |b| b.replace("built_", ""));
+            tags.get(2).is_some_and(|l| l == level)
+                && (tags.iter().any(|x| x == &built) || (as_built == format!("type:{ty}") && tags.iter().any(|x| x == &as_built)))
         })
         .map(|e| e.handle.hex())
         .unwrap_or_else(|| panic!("a {ty} wall on level {level}"))
@@ -1398,4 +1404,333 @@ fn rooms_and_finishes_follow_their_walls_and_ceilings() {
     let floor = finishes_of(&s, "flooring", "201");
     let area: f64 = text_of(&floor[0].0, "area_sf").parse().unwrap();
     assert!((area - (2240.0 - T / 2.0 - 2000.0 - T) * (hi - lo) / 144.0).abs() < 0.05, "{area}");
+}
+
+/// Every finishes piece: handle, kind, item, face, host and box.
+type FinishPiece = (cadaddy_doc::Handle, String, String, String, String, [f64; 3], [f64; 3]);
+
+fn finish_pieces(s: &Session) -> Vec<FinishPiece> {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("atom") && prop(e, "trade") == "finishes")
+        .filter_map(|e| {
+            let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { return None };
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for v in &m.vertices {
+                for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+                    lo[i] = lo[i].min(c);
+                    hi[i] = hi[i].max(c);
+                }
+            }
+            let kind = e.common.xdata.iter().find_map(|t| t.value.strip_prefix("part:atom:").map(str::to_string)).unwrap_or_default();
+            Some((e.handle, kind, prop(e, "item").to_ascii_lowercase(), prop(e, "face"), prop(e, "host"), lo, hi))
+        })
+        .collect()
+}
+
+/// Pairs of finishes pieces of one kind and item on one host face whose boxes overlap by more
+/// than 1 sq in (the two largest sides of their common box; coats laid one on the other only
+/// touch).
+fn doubled(pieces: &[FinishPiece]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, a) in pieces.iter().enumerate() {
+        for b in pieces.iter().skip(i + 1) {
+            if (&a.1, &a.2, &a.3, &a.4) != (&b.1, &b.2, &b.3, &b.4) {
+                continue;
+            }
+            let mut sides: Vec<f64> = (0..3).map(|k| a.6[k].min(b.6[k]) - a.5[k].max(b.5[k])).collect();
+            if sides.iter().any(|x| *x < 0.005) {
+                continue;
+            }
+            sides.sort_by(|x, y| y.total_cmp(x));
+            if sides[0] * sides[1] > 1.0 {
+                out.push(format!("{} {} {} on {} face {:?}: {:?}-{:?} and {:?}-{:?}", a.1, a.2, a.0.hex(), a.4, a.3, a.5, a.6, b.5, b.6));
+            }
+        }
+    }
+    out
+}
+
+/// Q6821: a follow re-lay replaces, it never adds. Level 2's partition between rooms 201 and
+/// 202, one coat of paint on its face in 201 moved 0.1" by hand; then the partition moved 1/2"
+/// and back, two commands. No finish piece is added, none of one item on one face overlaps
+/// another, the hand-edited coat stays where the person put it, and the rooms, their areas and
+/// their ceilings are where they were.
+#[test]
+fn a_net_zero_wall_edit_relays_finishes_without_doubling_kept_pieces() {
+    let mut s = building();
+    let wall = wall_of(&s, "P1", "2");
+    let before = finish_pieces(&s);
+    assert!(doubled(&before).is_empty(), "as built: {:?}", doubled(&before));
+    let (rooms_a, rooms_b) = (room_outline(&s, "201"), room_outline(&s, "202"));
+    let (ceil_a, ceil_b) = (ceiling_of(&s, "201"), ceiling_of(&s, "202"));
+    // A coat of paint on the partition's face in room 201, moved 0.1" off the face by hand.
+    let coat = before
+        .iter()
+        .filter(|p| p.1 == "paint" && p.4 == wall && p.6[0] < 2240.0)
+        .min_by(|a, b| a.0.hex().cmp(&b.0.hex()))
+        .unwrap_or_else(|| panic!("paint on the partition in 201: {before:?}"))
+        .clone();
+    s.execute("3dmove", &json!({"handles": [coat.0.hex()], "delta": [-0.1, 0.0, 0.0]})).unwrap();
+    let edited = finish_pieces(&s);
+    assert_eq!(edited.len(), before.len());
+    for dx in [0.5, -0.5] {
+        s.execute("3dmove", &json!({"handles": [wall], "delta": [dx, 0.0, 0.0]})).unwrap();
+        let now = finish_pieces(&s);
+        assert!(doubled(&now).is_empty(), "after moving the partition {dx}\": {:#?}", doubled(&now));
+        assert_eq!(now.len(), before.len(), "after moving the partition {dx}\": as many finish pieces as before");
+        let kept = now.iter().find(|p| p.0 == coat.0).unwrap_or_else(|| panic!("the hand-edited coat kept after {dx}\""));
+        assert!((kept.5[0] - (coat.5[0] - 0.1)).abs() < 1e-6, "the hand-edited coat where the person put it: {kept:?}");
+    }
+    // Back where they were: rooms, ceilings, finishes.
+    let close =
+        |a: &[[f64; 2]], b: &[[f64; 2]]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p[0] - q[0]).abs() < 1e-3 && (p[1] - q[1]).abs() < 1e-3);
+    assert!(close(&room_outline(&s, "201"), &rooms_a), "201 back: {:?} was {rooms_a:?}", room_outline(&s, "201"));
+    assert!(close(&room_outline(&s, "202"), &rooms_b), "202 back: {:?} was {rooms_b:?}", room_outline(&s, "202"));
+    for (was, number) in [(ceil_a, "201"), (ceil_b, "202")] {
+        let now = ceiling_of(&s, number);
+        assert!(close(&[now.1, now.2], &[was.1, was.2]) && (now.3 - was.3).abs() < 1e-6, "ceiling {number} back: {now:?} was {was:?}");
+    }
+    let now = finish_pieces(&s);
+    for p in &edited {
+        let same = now.iter().any(|q| {
+            (&q.1, &q.2, &q.3, &q.4) == (&p.1, &p.2, &p.3, &p.4) && (0..3).all(|k| (q.5[k] - p.5[k]).abs() < 1e-3 && (q.6[k] - p.6[k]).abs() < 1e-3)
+        });
+        assert!(same, "{} {} on {} face {:?} back where it was: {:?}-{:?}", p.1, p.2, p.4, p.3, p.5, p.6);
+    }
+}
+
+/// A polygon without the points that lie on the line between their neighbours.
+fn corners(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let n = pts.len();
+    (0..n)
+        .filter_map(|i| {
+            let (a, p, b) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+            let cross = (p[0] - a[0]) * (b[1] - p[1]) - (p[1] - a[1]) * (b[0] - p[0]);
+            (cross.abs() > 1e-6).then_some(p)
+        })
+        .collect()
+}
+
+/// Q6821, as a hand-corrected model has it: the partition's face in room 201 painted by one piece
+/// a person placed for both coats (a copy of the first thickened across the second, the coats
+/// erased),
+/// room 202 moved 3" east by hand, so its west edge stands off the partition's face and its
+/// east edge inside the exterior wall, and 201's base length and item corrected as properties. The partition moved 1/2" and back: no coat is laid inside the
+/// person's piece, the finishes and both rooms end as they started (the corrected base kept), and
+/// the edges along walls the edits left alone never moved.
+#[test]
+fn a_piece_drawn_for_every_coat_and_a_room_off_its_faces_survive_a_net_zero_edit() {
+    let mut s = building();
+    let wall = wall_of(&s, "P1", "2");
+    let coats: Vec<FinishPiece> = finish_pieces(&s).into_iter().filter(|p| p.1 == "paint" && p.4 == wall && p.6[0] < 2240.0).collect();
+    assert_eq!(coats.len(), 2, "two coats on the face in 201: {coats:?}");
+    let (outer, inner) = if coats[0].5[0] < coats[1].5[0] { (&coats[0], &coats[1]) } else { (&coats[1], &coats[0]) };
+    // A copy of the coat on the board (a piece placed by hand), thickened across the coat over
+    // it; both coats go.
+    let r = s.execute("copy", &json!({"handles": [inner.0.hex()], "delta": [0.0, 0.0, 1.0]})).unwrap();
+    let mine = cadaddy_doc::Handle::parse_hex(r["handles"][0].as_str().unwrap_or_else(|| panic!("the copy: {r}"))).unwrap();
+    s.execute("3dmove", &json!({"handles": [mine.hex()], "delta": [0.0, 0.0, -1.0]})).unwrap();
+    let factor = (inner.6[0] - outer.5[0]) / (inner.6[0] - inner.5[0]);
+    s.execute("3dscale", &json!({"handles": [mine.hex()], "base": [inner.6[0], 0.0, 0.0], "factor": factor, "axis": "x"})).unwrap();
+    s.execute("erase", &json!({"handles": [outer.0.hex(), inner.0.hex()]})).unwrap();
+    let room = |s: &Session, number: &str| -> cadaddy_doc::Handle {
+        let d = s.doc().unwrap();
+        d.model
+            .iter()
+            .find(|e| {
+                cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("room")
+                    && e.common.xdata.iter().any(|t| t.value == format!("number:{number}"))
+            })
+            .map(|e| e.handle)
+            .unwrap()
+    };
+    let r202 = room(&s, "202");
+    s.execute("3dmove", &json!({"handles": [r202.hex()], "delta": [3.0, 0.0, 0.0]})).unwrap();
+    // A person's correction of 201's base: its length and its item, as properties.
+    let base_of = |s: &Session| -> (cadaddy_doc::Handle, cadaddy_doc::props::Props) {
+        let d = s.doc().unwrap();
+        d.model
+            .iter()
+            .filter(|e| e.common.xdata.iter().any(|t| t.value == "part:atom:base") && prop(e, "room").contains("201"))
+            .map(|e| (e.handle, cadaddy_doc::props::read(&e.common.xdata)))
+            .next()
+            .unwrap_or_else(|| panic!("the base in 201"))
+    };
+    let (b201, _) = base_of(&s);
+    s.execute("bim.props.set", &json!({"handles": [b201.hex()], "key": "length_ft", "value": 61.25})).unwrap();
+    s.execute("bim.props.set", &json!({"handles": [b201.hex()], "key": "item", "value": "RB-1 rubber base"})).unwrap();
+    let start = finish_pieces(&s);
+    let (rooms_a, rooms_b) = (corners(&room_outline(&s, "201")), corners(&room_outline(&s, "202")));
+    assert!((span(&rooms_b, 0).0 - (2240.0 + HALF + 3.0)).abs() < 1e-6, "202 moved by hand: {rooms_b:?}");
+    for dx in [0.5, -0.5] {
+        s.execute("3dmove", &json!({"handles": [wall], "delta": [dx, 0.0, 0.0]})).unwrap();
+        let now = finish_pieces(&s);
+        assert!(doubled(&now).is_empty(), "after moving the partition {dx}\": {:#?}", doubled(&now));
+        // The person's piece stays where they put it (and stands in for its own coat while the
+        // face is away from it); back on the face, it paints it alone.
+        let on: Vec<&FinishPiece> = now.iter().filter(|p| p.1 == "paint" && p.4 == wall && p.6[0] < 2240.0).collect();
+        assert!(on.iter().any(|p| p.0 == mine), "the person's piece kept after {dx}\": {on:?}");
+        if dx < 0.0 {
+            assert_eq!(on.len(), 1, "the person's piece paints the face alone: {on:?}");
+        }
+        // 202's east edge (along the exterior wall, left alone) never moved.
+        assert!(
+            (span(&room_outline(&s, "202"), 0).1 - span(&rooms_b, 0).1).abs() < 1e-6,
+            "202's east edge after {dx}\": {:?}",
+            room_outline(&s, "202")
+        );
+    }
+    let close = |a: &[[f64; 2]], b: &[[f64; 2]]| {
+        a.len() == b.len() && a.iter().all(|p| b.iter().any(|q| (p[0] - q[0]).abs() < 1e-3 && (p[1] - q[1]).abs() < 1e-3))
+    };
+    let (a, b) = (corners(&room_outline(&s, "201")), corners(&room_outline(&s, "202")));
+    assert!(close(&a, &rooms_a), "201 back: {a:?} was {rooms_a:?}");
+    assert!(close(&b, &rooms_b), "202 back: {b:?} was {rooms_b:?}");
+    // The base a person corrected is theirs now (an override): kept with their length.
+    let (h, ps) = base_of(&s);
+    assert_eq!((h, text_of(&ps, "length_ft").as_str()), (b201, "61.25"), "the person's base: {ps:?}");
+    let now = finish_pieces(&s);
+    assert_eq!(now.len(), start.len(), "as many finish pieces as before the edits");
+    for p in &start {
+        let same = now.iter().any(|q| {
+            (&q.1, &q.2, &q.3, &q.4) == (&p.1, &p.2, &p.3, &p.4) && (0..3).all(|k| (q.5[k] - p.5[k]).abs() < 1e-3 && (q.6[k] - p.6[k]).abs() < 1e-3)
+        });
+        assert!(same, "{} {} on {} face {:?} back where it was: {:?}-{:?}", p.1, p.2, p.4, p.3, p.5, p.6);
+    }
+}
+
+/// Every trade piece hosted on a wall other than its finishes (they follow by Q6816): handle,
+/// trade, kind, plan-and-height box.
+type WallPiece = (cadaddy_doc::Handle, String, String, [f64; 3], [f64; 3]);
+
+fn wall_pieces(s: &Session, wall: &str) -> Vec<WallPiece> {
+    let d = s.doc().unwrap();
+    d.model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("atom"))
+        .filter(|e| prop(e, "host") == wall && prop(e, "trade") != "finishes")
+        .filter_map(|e| {
+            let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { return None };
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for v in &m.vertices {
+                for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+                    lo[i] = lo[i].min(c);
+                    hi[i] = hi[i].max(c);
+                }
+            }
+            let kind = e.common.xdata.iter().find_map(|t| t.value.strip_prefix("part:atom:").map(str::to_string)).unwrap_or_default();
+            Some((e.handle, prop(e, "trade"), kind, lo, hi))
+        })
+        .collect()
+}
+
+/// A built element's plan-and-height box.
+fn element_box(s: &Session, h: &str) -> ([f64; 3], [f64; 3]) {
+    let d = s.doc().unwrap();
+    let e = d.model.get(cadaddy_doc::Handle::parse_hex(h).unwrap()).unwrap();
+    let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { panic!("a mesh") };
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for v in &m.vertices {
+        for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+            lo[i] = lo[i].min(c);
+            hi[i] = hi[i].max(c);
+        }
+    }
+    (lo, hi)
+}
+
+/// The pieces of a wall standing outside its body (its plan box now): a tape, compound or screw
+/// marker stands up to 1" off its face.
+fn outside_body(s: &Session, wall: &str, pieces: &[WallPiece]) -> Vec<String> {
+    let (lo, hi) = element_box(s, wall);
+    let tol = 1.0 / 32.0;
+    pieces
+        .iter()
+        .filter(|p| {
+            let m = if matches!(p.2.as_str(), "tape" | "compound" | "screws") { 1.0 + tol } else { tol };
+            (0..2).any(|k| p.3[k] < lo[k] - m || p.4[k] > hi[k] + m)
+        })
+        .map(|p| {
+            format!(
+                "{} {} x {:.3}..{:.3} y {:.3}..{:.3} (wall x {:.3}..{:.3} y {:.3}..{:.3})",
+                p.1, p.2, p.3[0], p.4[0], p.3[1], p.4[1], lo[0], hi[0], lo[1], hi[1]
+            )
+        })
+        .collect()
+}
+
+/// Q6839: a wall edit is a scoped re-layout of that wall. Moved across its length, thickened about
+/// its room face and shortened at one end, every trade piece hosted on it (studs, tracks, board,
+/// batts) stands in its body and between its ends after each edit, the type's build-up on its
+/// centreline now; a stud a person edited moves with it; the other partition is untouched; undo
+/// puts every piece back.
+#[test]
+fn a_wall_edit_carries_its_trade_pieces() {
+    let mut s = building();
+    let wall = wall_of(&s, "P1", "2");
+    let other = wall_of(&s, "P1", "1");
+    let start = wall_pieces(&s, &wall);
+    let other_start = wall_pieces(&s, &other);
+    assert!(start.iter().any(|p| p.1 == "framing") && start.iter().any(|p| p.1 == "drywall"), "{start:?}");
+    let bad = outside_body(&s, &wall, &start);
+    assert!(bad.is_empty(), "as built: {bad:#?}");
+    // A stud a person edited (an override on it).
+    let stud = start.iter().filter(|p| p.1 == "framing" && p.2 == "stud" && p.3[1] > 100.0).map(|p| p.0).min().expect("a stud");
+    let stud_x = start.iter().find(|p| p.0 == stud).map(|p| p.3[0]).unwrap();
+    s.execute("bim.props.set", &json!({"handle": stud.hex(), "key": "field_note", "value": "checked on site"})).unwrap();
+
+    // Moved 1" across its length.
+    s.execute("3dmove", &json!({"handles": [wall], "delta": [1.0, 0.0, 0.0]})).unwrap();
+    let now = wall_pieces(&s, &wall);
+    let bad = outside_body(&s, &wall, &now);
+    assert!(bad.is_empty(), "after the move, {} of {} pieces off the wall: {bad:#?}", bad.len(), now.len());
+    let st = now.iter().find(|p| p.0 == stud).unwrap_or_else(|| panic!("the edited stud kept: {now:?}"));
+    assert!((st.3[0] - (stud_x + 1.0)).abs() < 1e-6, "the edited stud moved with its wall: {st:?} was {stud_x}");
+
+    // Thickened from 4 7/8" to 5 1/2" about its face in room 201.
+    let face = 2241.0 - HALF;
+    s.execute("3dscale", &json!({"handles": [wall], "base": [face, 0.0, 0.0], "factor": 5.5 / 4.875, "axis": "x"})).unwrap();
+    let (lo, hi) = element_box(&s, &wall);
+    assert!((lo[0] - face).abs() < 1e-6 && (hi[0] - (face + 5.5)).abs() < 1e-6, "{lo:?} {hi:?}");
+    let now = wall_pieces(&s, &wall);
+    let bad = outside_body(&s, &wall, &now);
+    assert!(bad.is_empty(), "after the re-face, {} of {} pieces off the wall: {bad:#?}", bad.len(), now.len());
+    // The type's build-up (4 7/8") centred on the new centreline, each layer its own size (Q6764).
+    let centre = face + 2.75;
+    let sheets: Vec<&WallPiece> = now.iter().filter(|p| p.2 == "sheet").collect();
+    assert!(
+        sheets.iter().all(|p| p.3[0] >= centre - HALF - 1e-6 && p.4[0] <= centre + HALF + 1e-6),
+        "board in the build-up about {centre}: {sheets:?}"
+    );
+    assert!(sheets.iter().any(|p| (p.4[0] - (centre + HALF)).abs() < 1e-6), "side 2 board moved with the centreline: {sheets:?}");
+    assert!(sheets.iter().any(|p| (p.3[0] - (centre - HALF)).abs() < 1e-6), "side 1 board moved with the centreline: {sheets:?}");
+    let studs: Vec<&WallPiece> = now.iter().filter(|p| p.2 == "stud").collect();
+    assert!(studs.iter().all(|p| ((p.3[0] + p.4[0]) / 2.0 - centre).abs() < 1e-6), "studs on the centreline {centre}: {studs:?}");
+
+    // Its north end pulled back 12".
+    let (y0, y1) = (lo[1], hi[1]);
+    s.execute("3dscale", &json!({"handles": [wall], "base": [0.0, y0, 0.0], "factor": (y1 - 12.0 - y0) / (y1 - y0), "axis": "y"})).unwrap();
+    let (_, hi2) = element_box(&s, &wall);
+    assert!((hi2[1] - (y1 - 12.0)).abs() < 1e-6, "{hi2:?}");
+    let now = wall_pieces(&s, &wall);
+    let bad = outside_body(&s, &wall, &now);
+    assert!(bad.is_empty(), "after the end moved, {} of {} pieces past the wall: {bad:#?}", bad.len(), now.len());
+
+    // That wall only.
+    let o = wall_pieces(&s, &other);
+    assert_eq!(o.len(), other_start.len(), "the other partition's pieces untouched");
+    // Undo puts every piece back.
+    for _ in 0..4 {
+        s.execute("undo", &json!({})).unwrap();
+    }
+    let back = wall_pieces(&s, &wall);
+    assert_eq!(back.len(), start.len(), "undone: as many pieces");
+    for p in &start {
+        assert!(
+            back.iter().any(|q| q.1 == p.1 && q.2 == p.2 && (0..3).all(|k| (q.3[k] - p.3[k]).abs() < 1e-6 && (q.4[k] - p.4[k]).abs() < 1e-6)),
+            "{p:?} back"
+        );
+    }
 }

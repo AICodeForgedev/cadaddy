@@ -633,6 +633,11 @@ fn build_impl(
     fid: Option<(&Classifier<'_>, FidOptions)>,
 ) -> Model3 {
     let Some(store) = d.space(space) else { return Model3::default() };
+    // What cuts the model: the space's live section planes and the extra planes (a section box).
+    // The base scene meets the live ones itself (its drawing keeps the SECTIONPLANEs); instances
+    // and streamed cells are cut by all of them here.
+    let mut cuts = crate::live::live_sections(d, space);
+    cuts.extend_from_slice(extra_planes);
     // The blocks referenced from the space, each built once.
     let mut names: Vec<String> = Vec::new();
     for e in store.iter() {
@@ -652,8 +657,9 @@ fn build_impl(
         if b.xref_path.is_some() {
             continue;
         }
-        // Prototypes are whole; a section box drops the instances outside it and draws the ones
-        // it cuts through, placed and clipped, in the base scene (below).
+        // Prototypes are whole. The cutting planes (live section planes and a section box) are
+        // met per placement below: one wholly cut away is dropped, one a plane passes through is
+        // drawn placed and clipped in the base scene, not as an instance.
         let full = scene(&with_model(d, b.entities.iter().map(|x| (**x).clone())), &Space::Model, tol, bg);
         // Only blocks with surfaces: flat symbols keep drawing as the plan does.
         if full.tris.is_empty() {
@@ -676,7 +682,7 @@ fn build_impl(
     let mut rest = Vec::new();
     // The tiers of the objects in `rest` that draw at some only.
     let mut rest_show: std::collections::HashMap<Handle, Show> = std::collections::HashMap::new();
-    // Placements the section box cuts through: (reference, prototype, placement).
+    // Placements the cutting planes pass through: (reference, prototype, placement).
     let mut cut_through: Vec<(cadaddy_doc::Handle, u32, Mat4)> = Vec::new();
     for e in store.iter() {
         let class = match fid {
@@ -717,7 +723,7 @@ fn build_impl(
                         el.tris = el.tris.saturating_add(pr.map_or(0, |pr| pr.lods[0].tris.len() as u32));
                         el.held = Held::Instance;
                     }
-                    match box_side(&bounds, extra_planes) {
+                    match box_side(&bounds, &cuts) {
                         Side::Inside => instances.push(Instance { proto: p, m, bounds, show }),
                         Side::Outside => {}
                         Side::Cut => cut_through.push((e.handle, p, m)),
@@ -751,7 +757,7 @@ fn build_impl(
         rest.push((**e).clone());
     }
     // Meshes: repeated shapes are instances of one prototype; the finer tiers' others stream;
-    // the rest (and what the section box cuts) are triangles in the base.
+    // the rest (and what the cutting planes pass through) are triangles in the base.
     let mut streamed: Vec<Arc<Entity>> = Vec::new();
     if let Some((_, opts)) = fid {
         progress.fetch_add(1, Ordering::Relaxed);
@@ -779,7 +785,7 @@ fn build_impl(
             }
             for (idx, e, o) in list {
                 let Some(el) = elems.get_mut(idx as usize) else { continue };
-                let side = box_side(&el.bounds, extra_planes);
+                let side = box_side(&el.bounds, &cuts);
                 if side == Side::Outside {
                     el.held = Held::Outside;
                     continue;
@@ -805,12 +811,12 @@ fn build_impl(
     // The base scene is clipped by the section box planes (if any).
     let mut base = scene_clipped(&with_model(d, rest.into_iter()), &Space::Model, tol, bg, extra_planes);
     base.lighting = Some(crate::light::Lighting::of(d, space));
-    // What the box cuts through: the prototype's triangles and edges placed, clipped, in the base.
+    // What the planes cut through: the prototype's triangles and edges placed, clipped, in the base.
     for (h, p, m) in &cut_through {
         let Some(full) = protos.get(*p as usize).and_then(|pr| pr.lods.first()) else { continue };
         base.owner_now = *h;
         for t in &full.tris {
-            let pts = crate::live::clip_polygon(t.p.iter().map(|q| m.apply(*q)).collect(), extra_planes);
+            let pts = crate::live::clip_polygon(t.p.iter().map(|q| m.apply(*q)).collect(), &cuts);
             for k in 1..pts.len().saturating_sub(1) {
                 if let (Some(a), Some(b), Some(c)) = (pts.first(), pts.get(k), pts.get(k + 1)) {
                     crate::shade::push_tri(&mut base, Tri { p: [*a, *b, *c], mat: crate::shade::NO_SURFACE, ..*t });
@@ -818,7 +824,7 @@ fn build_impl(
             }
         }
         for l in &full.lines {
-            if let Some((a, b)) = crate::live::clip_segment(m.apply(l.a), m.apply(l.b), extra_planes) {
+            if let Some((a, b)) = crate::live::clip_segment(m.apply(l.a), m.apply(l.b), &cuts) {
                 crate::shade::push_line(&mut base, Line3 { a, b, ..*l });
             }
         }
@@ -898,7 +904,8 @@ fn build_impl(
         }
         f.tol = tol;
         f.bg = bg;
-        f.planes = extra_planes.to_vec();
+        // Streamed cells are built from a drawing without the SECTIONPLANEs: all the planes.
+        f.planes = cuts;
         Arc::new(f)
     });
     Model3 { base, chunks, protos, instances, bounds, fid }
@@ -1040,6 +1047,100 @@ mod tests {
         assert_eq!(box_side(&b(Vec3::new(11.0, 1.0, 1.0), Vec3::new(12.0, 2.0, 2.0)), &planes), Side::Outside);
         assert_eq!(box_side(&b(Vec3::new(9.0, 1.0, 1.0), Vec3::new(12.0, 2.0, 2.0)), &planes), Side::Cut);
         assert_eq!(box_side(&b(Vec3::new(11.0, 1.0, 1.0), Vec3::new(12.0, 2.0, 2.0)), &[]), Side::Inside);
+    }
+
+    /// Every placed triangle corner `vis` draws, instances and base chunks alike.
+    fn drawn_points(m: &Model3, vis: &Visible) -> Vec<Vec3> {
+        m.flatten_visible(vis).tris.iter().flat_map(|t| t.p).collect()
+    }
+
+    #[test]
+    fn section_box_keeps_only_the_instances_inside() {
+        let (p, t) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        // A box round x, y 0..50 (and the fixtures' height): the fixtures at 0, 10 .. 40 are in
+        // it, the ones at 50 (50..51) cross its faces, the rest are outside.
+        let (lo, hi) = (Vec3::new(0.0, 0.0, -0.5), Vec3::new(50.0, 50.0, 2.0));
+        let m = build_clipped(&drawing(), &Space::Model, 0.01, Rgb(0, 0, 0), &p, &t, &box_planes(lo, hi));
+        assert_eq!(m.instances.len(), 25);
+        let meets = |b: &Aabb| b.lo.x <= hi.x && b.hi.x >= lo.x && b.lo.y <= hi.y && b.hi.y >= lo.y && b.lo.z <= hi.z && b.hi.z >= lo.z;
+        // Seen whole, and seen round the box: the instances drawn are the box's only.
+        for v in [view(Vec2::new(500.0, 500.0), 1000.0, 500, 500), view(Vec2::new(25.0, 25.0), 60.0, 500, 500)] {
+            let vis = m.visible(&v);
+            let drawn: Vec<u32> = vis.instances.iter().flat_map(|g| g.2.iter().copied()).collect();
+            assert!((25..=36).contains(&drawn.len()), "{}", drawn.len());
+            for i in &drawn {
+                let b = m.instances[*i as usize].bounds;
+                assert!(meets(&b), "instance {i} at {:?} is drawn outside the box", b.lo);
+            }
+            // Not one triangle drawn beyond the box (the cut fixtures and the slab are clipped).
+            let eps = 1e-6;
+            let pts = drawn_points(&m, &vis);
+            assert!(!pts.is_empty());
+            assert!(
+                pts.iter().all(|q| q.x >= lo.x - eps && q.x <= hi.x + eps && q.y >= lo.y - eps && q.y <= hi.y + eps && q.z <= hi.z + eps),
+                "geometry outside the box"
+            );
+        }
+        // The fixtures the box cuts are drawn, clipped at its faces (x 50, y 50).
+        assert!(m.base.tris.iter().flat_map(|t| t.p).any(|q| q.x > 49.5 && q.z > 0.5));
+        // A view of the plan away from the box draws no instance and no triangle.
+        let away = m.visible(&view(Vec2::new(500.0, 500.0), 50.0, 500, 500));
+        assert_eq!(away.instances.iter().map(|g| g.2.len()).sum::<usize>(), 0);
+        assert!(drawn_points(&m, &away).is_empty());
+    }
+
+    /// `d` with a section plane through `origin` keeping the side `normal` points to.
+    fn with_plane(mut d: Drawing, origin: Vec3, normal: Vec3, live: bool) -> Drawing {
+        let sp = cadaddy_doc::SectionPlane { origin, normal, width: 2000.0, height: 2000.0, live, name: "A".into() };
+        d.add(&Space::Model, Common::default(), EntityKind::SectionPlane(sp)).unwrap();
+        d
+    }
+
+    fn with_live_plane(d: Drawing, origin: Vec3, normal: Vec3) -> Drawing {
+        with_plane(d, origin, normal, true)
+    }
+
+    #[test]
+    fn live_section_plane_cuts_instances() {
+        let (p, t) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let whole = view(Vec2::new(500.0, 500.0), 1000.0, 500, 500);
+        let eps = 1e-6;
+        // A live plane at x 500 keeping x ≤ 500: the 50 columns at x 0 .. 490 stay instances; the
+        // column at 500 (500..501) touches the plane and is cut to its face, the rest are gone.
+        let d = with_live_plane(drawing(), Vec3::new(500.0, 500.0, 0.0), Vec3::new(-1.0, 0.0, 0.0));
+        let m = build(&d, &Space::Model, 0.01, Rgb(0, 0, 0), &p, &t);
+        assert_eq!(m.instances.len(), 5_000);
+        assert!(m.instances.iter().all(|i| i.bounds.hi.x <= 500.0));
+        let vis = m.visible(&whole);
+        assert_eq!(vis.instances.iter().map(|g| g.2.len()).sum::<usize>(), 5_000);
+        let pts = drawn_points(&m, &vis);
+        assert!(pts.iter().any(|q| q.x > 400.0), "the kept side is drawn");
+        assert!(pts.iter().all(|q| q.x <= 500.0 + eps), "geometry beyond the live plane");
+        // Turned round (keeping x ≥ 500.5): the columns at 510 .. 990 stay; the one at 500 is cut
+        // through its middle and drawn clipped in the base, not whole.
+        let d = with_live_plane(drawing(), Vec3::new(500.5, 500.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        let m = build(&d, &Space::Model, 0.01, Rgb(0, 0, 0), &p, &t);
+        assert_eq!(m.instances.len(), 4_900);
+        assert!(m.instances.iter().all(|i| i.bounds.lo.x >= 510.0));
+        let pts = drawn_points(&m, &m.visible(&whole));
+        assert!(pts.iter().all(|q| q.x >= 500.5 - eps), "geometry beyond the live plane");
+        let cut_tops = m.base.tris.iter().flat_map(|t| t.p).filter(|q| q.x < 501.0 + eps && q.z > 0.5).count();
+        assert!(cut_tops > 0, "the column the plane passes through is drawn, clipped");
+        // A plane that is not live cuts nothing.
+        let d = with_plane(drawing(), Vec3::new(500.0, 500.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), false);
+        assert_eq!(build(&d, &Space::Model, 0.01, Rgb(0, 0, 0), &p, &t).instances.len(), 10_000);
+    }
+
+    #[test]
+    fn live_plane_and_section_box_cut_instances_together() {
+        let (p, t) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        // The box round x, y 0..50 and a live plane keeping x ≤ 25: columns 0, 10, 20 by rows 0 .. 40.
+        let d = with_live_plane(drawing(), Vec3::new(25.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0));
+        let planes = box_planes(Vec3::new(0.0, 0.0, -0.5), Vec3::new(50.0, 50.0, 2.0));
+        let m = build_clipped(&d, &Space::Model, 0.01, Rgb(0, 0, 0), &p, &t, &planes);
+        assert_eq!(m.instances.len(), 15);
+        let pts = drawn_points(&m, &m.visible(&view(Vec2::new(500.0, 500.0), 1000.0, 500, 500)));
+        assert!(pts.iter().all(|q| q.x <= 25.0 + 1e-6 && q.y <= 50.0 + 1e-6));
     }
 
     #[test]

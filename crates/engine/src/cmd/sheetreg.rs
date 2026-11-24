@@ -36,6 +36,8 @@ const TEMPLATE_SHARE: f64 = 0.7;
 const MAX_SHEET_POINTS: usize = 200_000;
 /// Fewest points (after the template is left out) on each side for a judgement or a fit.
 pub(crate) const MIN_POINTS: usize = 200;
+/// Points of a sheet's whole drawing kept for where a placement lands it (Q6801).
+const MAX_LAND_POINTS: usize = 4_000;
 /// A frame placement holds when this share of each side's linework lies on the other's: the
 /// sheet's lines on the plan's, and the plan's lines (under the sheet) on the sheet's. One way
 /// alone is no test: a dense electrical plan covers half of any plan by chance (a plan of another
@@ -97,6 +99,10 @@ pub(crate) struct SheetLines {
     pts: Vec<Vec<Vec2>>,
     /// Whether the sheet's template was known (else its points are all its lines).
     stripped: Vec<bool>,
+    /// Each sheet's whole drawing, its template too, a sample of at most [`MAX_LAND_POINTS`]
+    /// (for where a placement lands it, Q6801: a sheet whose plan is drawn where the other
+    /// sheets of its size draw theirs loses the plan from its own linework).
+    whole: Vec<Vec<Vec2>>,
     k_in: f64,
 }
 
@@ -152,6 +158,13 @@ impl SheetLines {
             })
             .collect();
         drop(on);
+        let whole: Vec<Vec<Vec2>> = pts
+            .iter()
+            .map(|all| {
+                let stride = all.len().div_ceil(MAX_LAND_POINTS).max(1);
+                all.iter().copied().step_by(stride).collect()
+            })
+            .collect();
         // The sheets of each size, and the spots of the page most of them draw.
         let cell = step;
         let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -167,6 +180,8 @@ impl SheetLines {
             }
         }
         let mut stripped = vec![false; rects.len()];
+        // Each group's template: the group's first sheet's width, and its spots.
+        let mut templates: Vec<(f64, f64, HashSet<(i64, i64)>)> = Vec::new();
         for g in groups.iter().filter(|g| g.len() >= TEMPLATE_MIN_SHEETS) {
             let rel = |i: usize, p: &Vec2| (((p.x - rects[i][0]) / cell).floor() as i64, ((p.y - rects[i][1]) / cell).floor() as i64);
             let mut count: HashMap<(i64, i64), usize> = HashMap::new();
@@ -184,8 +199,32 @@ impl SheetLines {
                 pts[i].retain(|p| !near(rel(i, p)));
                 stripped[i] = true;
             }
+            if let Some(r) = g.first().and_then(|j| rects.get(*j)) {
+                templates.push((r[2] - r[0], r[3] - r[1], template));
+            }
         }
-        SheetLines { rects: rects.to_vec(), pts, stripped, k_in }
+        // A sheet of no group of its size whose paper is a group's (its plans drawn at another
+        // scale than theirs: the page came in at another size): their template at its size
+        // (Q6854: a 3/8" equipment plan among 1/4" sheets could be fitted onto its floor's plan
+        // neither whole nor view by view).
+        for (i, r) in rects.iter().enumerate() {
+            let (w, h) = (r[2] - r[0], r[3] - r[1]);
+            if stripped.get(i).copied().unwrap_or(true) || !(w > 0.0 && h > 0.0) {
+                continue;
+            }
+            let shape = |tw: f64, th: f64| (w / h - tw / th).abs() <= 0.01 * (tw / th);
+            let Some((tw, _, template)) = templates.iter().find(|(tw, th, _)| *th > 0.0 && shape(*tw, *th)) else { continue };
+            let k = tw / w;
+            let rel = |p: &Vec2| ((((p.x - r[0]) * k) / cell).floor() as i64, (((p.y - r[1]) * k) / cell).floor() as i64);
+            let near = |c: (i64, i64)| (-1..=1).any(|dx| (-1..=1).any(|dy| template.contains(&(c.0 + dx, c.1 + dy))));
+            if let Some(v) = pts.get_mut(i) {
+                v.retain(|p| !near(rel(p)));
+            }
+            if let Some(s) = stripped.get_mut(i) {
+                *s = true;
+            }
+        }
+        SheetLines { rects: rects.to_vec(), pts, stripped, whole, k_in }
     }
 
     /// Sheet `i`'s linework inside `region` (all of it with none).
@@ -232,6 +271,19 @@ impl SheetLines {
         let under: Vec<Vec2> = tgt.iter().copied().filter(|p| b.contains(*p)).collect();
         let on_sheet = if under.len() < MIN_POINTS { 0.0 } else { super::grids::overlay_share(&under, &placed, self.k_in) };
         Some((on_plan, on_sheet))
+    }
+
+    /// The share of sheet `i`'s whole drawing (its template too: what its own linework leaves
+    /// out can be its plan) that `m` puts where `lands` says (on the building, Q6801); `None`
+    /// when the sheet has too little linework to say. Its border and title block land nowhere
+    /// whatever places it, so shares are only weighed against each other's.
+    pub(crate) fn land_share(&self, i: usize, m: &Sim, lands: &dyn Fn([f64; 2]) -> bool) -> Option<f64> {
+        let src = self.whole.get(i).filter(|w| !w.is_empty()).or(self.pts.get(i))?;
+        if src.len() < MIN_POINTS {
+            return None;
+        }
+        let on = src.iter().filter(|p| lands(m.apply([p.x, p.y]))).count();
+        Some(on as f64 / src.len() as f64)
     }
 
     /// Sheet `i` placed through sheet `j` that `j_fit` already places: by their frames, if the
@@ -631,6 +683,7 @@ mod tests {
             (0..600).map(f64::from).map(|n| Vec2::new(x0 + phase + 150.0 * (n % 6.0), 5.0 * (n / 6.0).floor())).collect()
         };
         SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 1000.0, 600.0], [2000.0, 0.0, 3000.0, 600.0], [4000.0, 0.0, 5000.0, 600.0]],
             pts: vec![drawing(0.0, 20.0), drawing(2000.0, 20.0), drawing(4000.0, 95.0)],
             stripped: vec![true, true, true],
@@ -670,6 +723,7 @@ mod tests {
         let mut other = floor(0.55, [10500.0, 700.0]);
         other.extend(pipes(10000.0));
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2400.0, 1600.0], [5000.0, 0.0, 7400.0, 1600.0], [10000.0, 0.0, 12400.0, 1600.0]],
             pts: vec![plan.clone(), trade, other],
             stripped: vec![true, true, true],
@@ -684,6 +738,60 @@ mod tests {
         // the sheet's lines on the plan alone, or chance's half of the plan, never.
         assert!(frame_holds(0.45, 0.5) && frame_holds(0.1, 0.95));
         assert!(!frame_holds(0.95, 0.3) && !frame_holds(0.3, 0.6) && !frame_holds(0.2, 0.2));
+    }
+
+    /// Q6854: a sheet of a set's paper whose plans print another scale than the set's (the page
+    /// came in at two thirds of their size) has their template all the same, at its size: it is
+    /// left out of its linework, and its plan stays. A sheet of another shape has none.
+    #[test]
+    fn a_sheet_at_another_scale_on_the_sets_paper_loses_the_sets_template() {
+        let mut d = Drawing::default();
+        let mut line = |a: [f64; 2], b: [f64; 2]| {
+            let l = cadaddy_doc::Line { a: cadaddy_geom::Vec3::new(a[0], a[1], 0.0), b: cadaddy_geom::Vec3::new(b[0], b[1], 0.0) };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Line(l)).ok();
+        };
+        // The template at (x0, 0), `k` of the set's size: a border, the title block's strip and
+        // its rows; and a plan's box at `plan` (sheet units of the set's size).
+        let mut sheet = |x0: f64, k: f64, plan: [f64; 2]| {
+            let p = |x: f64, y: f64| [x0 + k * x, k * y];
+            for [a, b] in [
+                [(20.0, 20.0), (1708.0, 20.0)],
+                [(1708.0, 20.0), (1708.0, 1132.0)],
+                [(1708.0, 1132.0), (20.0, 1132.0)],
+                [(20.0, 1132.0), (20.0, 20.0)],
+                [(1550.0, 20.0), (1550.0, 1132.0)],
+            ] {
+                line(p(a.0, a.1), p(b.0, b.1));
+            }
+            for y in [200.0, 400.0, 600.0] {
+                line(p(1550.0, y), p(1708.0, y));
+            }
+            let [x, y] = plan;
+            for [a, b] in [
+                [(x, y), (x + 500.0, y)],
+                [(x + 500.0, y), (x + 500.0, y + 300.0)],
+                [(x + 500.0, y + 300.0), (x, y + 300.0)],
+                [(x, y + 300.0), (x, y)],
+            ] {
+                line(p(a.0, a.1), p(b.0, b.1));
+            }
+        };
+        let plans = [[100.0, 100.0], [400.0, 600.0], [800.0, 200.0], [200.0, 700.0]];
+        for (i, plan) in plans.iter().enumerate() {
+            sheet(2000.0 * i as f64, 1.0, *plan);
+        }
+        // At two thirds of the set's size, and a square sheet of another shape.
+        sheet(10_000.0, 2.0 / 3.0, [600.0, 450.0]);
+        let mut rects: Vec<[f64; 4]> = (0..4).map(|i| [2000.0 * f64::from(i), 0.0, 2000.0 * f64::from(i) + 1728.0, 1152.0]).collect();
+        rects.push([10_000.0, 0.0, 11_152.0, 768.0]);
+        let lines = SheetLines::new(&d, &rects, 1.0);
+        assert!((0..5).all(|i| lines.stripped(i)), "every sheet's template known");
+        let strip = [10_000.0 + 1500.0 * 2.0 / 3.0, -10.0, 11_160.0, 780.0];
+        assert_eq!(lines.count(4, Some(&strip)), 0, "its title block left out");
+        let plan = [10_000.0 + 590.0 * 2.0 / 3.0, 440.0 * 2.0 / 3.0, 10_000.0 + 1110.0 * 2.0 / 3.0, 760.0 * 2.0 / 3.0];
+        assert!(lines.count(4, Some(&plan)) > 10, "its plan kept");
+        let square = SheetLines::new(&d, &[rects[0], rects[1], rects[2], rects[3], [10_000.0, 0.0, 10_768.0, 768.0]], 1.0);
+        assert!(!square.stripped(4), "a sheet of another shape has none of their template");
     }
 
     /// A made-up floor's walls (inches, 150' by 100'), sampled every 6": an outline and
@@ -719,6 +827,7 @@ mod tests {
     fn a_small_buildings_sheet_whose_fit_is_flat_over_scales_is_placed_at_its_printed_scale() {
         let plan = floor(0.15, [100.0, 50.0]);
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 400.0, 300.0], [5000.0, 0.0, 5400.0, 300.0]],
             pts: vec![plan.clone(), floor(0.15, [5100.0, 60.0])],
             stripped: vec![true, true],
@@ -738,6 +847,7 @@ mod tests {
         let plan = floor(1.0, [100.0, 50.0]);
         for (drawn, placed) in [(0.96, true), (1.045, true), (0.85, false)] {
             let lines = SheetLines {
+                whole: Vec::new(),
                 rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
                 pts: vec![plan.clone(), floor(1.0 / drawn, [5200.0, 100.0])],
                 stripped: vec![true, true],
@@ -755,6 +865,7 @@ mod tests {
         }
         // At its printed scale: placed at the ratio, nothing off.
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), floor(1.0, [5200.0, 100.0])],
             stripped: vec![true, true],
@@ -772,6 +883,7 @@ mod tests {
     fn a_sheet_that_fits_nowhere_is_weighed_once_and_says_why() {
         let plan = floor(1.0, [100.0, 50.0]);
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), floor(1.0 / 0.85, [5200.0, 100.0])],
             stripped: vec![true, true],
@@ -792,6 +904,7 @@ mod tests {
         // A sheet that fits: on the plan made ready once too (its best scale a tie off the ratio,
         // it is weighed against the off-scale trial).
         let at = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), floor(1.0, [5200.0, 100.0])],
             stripped: vec![true, true],
@@ -816,6 +929,7 @@ mod tests {
     fn a_sheet_fits_onto_a_plan_at_the_ratio_of_their_scales() {
         let plan = floor(1.0, [100.0, 50.0]);
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), floor(2.0, [5200.0, 100.0])],
             stripped: vec![true, true],
@@ -838,6 +952,7 @@ mod tests {
             })
             .collect();
         let other = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), scatter],
             stripped: vec![true, true],
@@ -849,6 +964,7 @@ mod tests {
         assert!((k / 0.5 - 1.0).abs() <= 0.036, "{tried}");
         // A sheet placed through a sibling fitted at the ratio keeps its scale.
         let (m, _, _) = SheetLines {
+            whole: Vec::new(),
             rects: vec![[5000.0, 0.0, 9000.0, 2800.0], [10000.0, 0.0, 14000.0, 2800.0]],
             pts: vec![floor(2.0, [5200.0, 100.0]), floor(2.0, [10200.0, 100.0])],
             stripped: vec![true, true],
@@ -873,6 +989,7 @@ mod tests {
         // and 250 past its right: the view is a third wider than its floor.
         view.extend((0..=160).map(|k| Vec2::new(4850.0 + 15.0 * f64::from(k), 1330.0)));
         let lines = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [4000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), view],
             stripped: vec![true, true],
@@ -883,6 +1000,7 @@ mod tests {
         assert!((q[0] - 100.0).abs() <= 18.0 && (q[1] - 50.0).abs() <= 18.0, "{q:?}");
         // Twice the plan's size at one to one: nothing to weigh, and why.
         let twice = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 2000.0, 1400.0], [5000.0, 0.0, 9000.0, 2800.0]],
             pts: vec![plan.clone(), floor(2.0, [5200.0, 100.0])],
             stripped: vec![true, true],
@@ -900,7 +1018,8 @@ mod tests {
         let mut two = floor(1.0, [5200.0, 100.0]);
         two.extend(floor(1.0, [7400.0, 100.0]));
         two.extend(floor(0.1, [9600.0, 1500.0]).into_iter().step_by(5));
-        let blocks = SheetLines { rects: vec![[5000.0, 0.0, 9500.0, 2800.0]], pts: vec![two], stripped: vec![true], k_in: 1.0 }.view_blocks(0);
+        let blocks = SheetLines { whole: Vec::new(), rects: vec![[5000.0, 0.0, 9500.0, 2800.0]], pts: vec![two], stripped: vec![true], k_in: 1.0 }
+            .view_blocks(0);
         assert_eq!(blocks.len(), 2, "{blocks:?}");
         assert!(blocks.iter().any(|r| (r[0] - 5200.0).abs() < 1.0 && (r[2] - 7000.0).abs() < 1.0), "{blocks:?}");
         assert!(blocks.iter().any(|r| (r[0] - 7400.0).abs() < 1.0 && (r[2] - 9200.0).abs() < 1.0), "{blocks:?}");
@@ -954,6 +1073,7 @@ mod tests {
         let mut sheet = walls(100.0);
         let table: Vec<Vec2> = (0..40).flat_map(|r| (0..40).map(move |c| Vec2::new(2000.0 + f64::from(c) * 20.0, f64::from(r) * 12.0))).collect();
         let whole_is_too_wide = SheetLines {
+            whole: Vec::new(),
             rects: vec![[0.0, 0.0, 3000.0, 600.0]],
             pts: vec![{
                 sheet.extend(table);

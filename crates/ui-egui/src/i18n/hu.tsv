@@ -1783,6 +1783,7 @@
 	Point Light	Pontfény
 	Spotlight	Reflektorfény
 	Distant Light	Távoli fény
+	Area Light	Felületi fény
 	Change Lights	Fények módosítása
 	Section Plane	Metszősík
 	Live Section	Élő metszet

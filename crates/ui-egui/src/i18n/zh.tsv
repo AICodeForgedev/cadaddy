@@ -449,6 +449,7 @@
 	Multiline Text	多行文字
 	Multiline Text...	多行文字...
 	Multiple	多个
+	Multiple Insert	多重插入
 	Multiple Point	多点
 	My	我的
 	My properties: not available yet	我的属性：暂不可用
@@ -1162,7 +1163,7 @@
 	Support CADaddy...	支持 CADaddy...
 	Array (classic)	阵列（经典）
 	Change	更改
-	Change Properties	更改特性
+	Change Properties	修改特性
 	Quick Leader	快速引线
 	Symbol...	符号...
 	List Symbols	列出符号
@@ -1256,7 +1257,7 @@
 	Alternate tolerance zero suppression	换算公差消零
 	Linear jog height (× text height)	线性折弯高度（× 文字高度）
 	Break size	打断大小
-	Express Tools	Express 工具
+	Express Tools	扩展工具
 	Break-line Symbol	折断线符号
 	Replace Block...	替换块...
 	Move/Copy/Rotate	移动/复制/旋转
@@ -1577,6 +1578,7 @@
 	Point Light	点光源
 	Spotlight	聚光灯
 	Distant Light	平行光
+	Area Light	面光源
 	Change Lights	更改光源
 	Section Plane	截面平面
 	Live Section	活动截面
@@ -2689,6 +2691,7 @@
 	Link 4D Task	链接 4D 任务
 	4D State at a Date	某日期的 4D 状态
 	Export 4D Video	导出 4D 视频
+	Export Tour Video	导出漫游视频
 	Clear 4D Schedule	清除 4D 进度计划
 	Import Schedule...	导入进度计划...
 	Export Video...	导出视频...
@@ -3602,3 +3605,109 @@
 	Conduit Runs	导管线路
 	Conduit Run Edits	导管线路编辑
 	Read Slab and Foundation Design	读取底板与基础设计
+	Align Multileaders	对齐多重引线
+	Analyze Usage	分析使用情况
+	Clear Recent Files	清除最近的文件
+	Close Block Editor	关闭块编辑器
+	Collect	合并
+	Collect Multileaders	合并多重引线
+	Convert Text to Mtext	将文字转换为多行文字
+	Drag Dynamic Grip	拖动动态夹点
+	Dynamic Block Data	动态块数据
+	Dynamic Block Grips	动态块夹点
+	Dynamic Block Reference	动态块参照
+	Edit Command Aliases (PGP)...	编辑命令别名 (PGP)...
+	Edit Multileader	编辑多重引线
+	Evaluate LISP	求值 LISP
+	Explode Attributes to Text	将属性分解为文字
+	Groups	编组
+	Hatch Pick	拾取图案填充
+	Implied Loops	隐含环
+	Justify	对正
+	Save Block	保存块
+	Save Block As	块另存为
+	Save Layout as Template	将布局另存为样板
+	Set Dynamic Property	设置动态特性
+	Add…	添加…
+	Alias file: {file}	别名文件：{file}
+	AutoLISP (LSP)	AutoLISP (LSP)
+	B	B
+	Choose the command the alias starts.	选择别名要启动的命令。
+	Click the ruler to add a tab stop, right-click to remove one	单击标尺可添加制表位，右键单击可将其删除
+	Crossing selection color:	交叉选择颜色：
+	Define each corner of the selection window with a separate click.	分别单击以定义选择窗口的各个角点。
+	Discard	放弃
+	Edit…	编辑…
+	Exclude:	排除：
+	Grips	夹点
+	Hatches	图案填充
+	Imperial (inches)	英制（英寸）
+	Indicate selection area	指示选择区域
+	Interface scale	界面缩放
+	Island	孤岛
+	Italic	斜体
+	Metric (millimetres)	公制（毫米）
+	More than {n} aliases.	超过 {n} 个别名。
+	Multiline text	多行文字
+	New and the first drawing at startup use these units unless a default template is set (QNEWTEMPLATE).	启动时的新建图形和第一个图形使用这些单位，除非设置了默认样板 (QNEWTEMPLATE)。
+	New block	新建块
+	No alias file loaded. REINIT replaces these aliases with a file's.	未加载别名文件。REINIT 将用文件中的别名替换这些别名。
+	Object grouping	对象编组
+	Object selection limit for display of grips	显示夹点时对象选择的数目上限
+	Objects on locked layers	锁定图层上的对象
+	Origin: {x}, {y}	原点：{x}, {y}
+	Overline	上划线
+	Save alias	保存别名
+	Save changes to block "{name}"?	保存对块“{name}”的更改吗？
+	Select boundaries to remove	选择要删除的边界
+	Select using two clicks only	仅用两次单击选择
+	Selection Area Effect	选择区域效果
+	Selection Preview Filter	选择预览过滤器
+	Selection area opacity:	选择区域不透明度：
+	Selection effect color	选择效果颜色
+	Selection modes	选择模式
+	Selection preview	选择预览
+	Show grips	显示夹点
+	Text color	文字颜色
+	Type an alias name.	输入别名名称。
+	Underline	下划线
+	Units of new drawings	新图形的单位
+	Unsaved changes	未保存的更改
+	Visual Effect Settings	视觉效果设置
+	Visual Effect Settings...	视觉效果设置...
+	When a command is active	命令处于活动状态时
+	When no command is active	无活动命令时
+	Window selection color:	窗口选择颜色：
+	X	X
+	Y	Y
+	built-in	内置
+	contains authoring elements. Open in Block Editor?	包含编写元素。在块编辑器中打开吗？
+	overrides built-in	覆盖内置
+	{alias} is already defined; select it and use Edit.	{alias} 已定义；请选择它并使用编辑。
+	{command} is an unknown command.	{command} 是未知命令。
+	List Job Questions	列出作业问题
+	Review Job Sheet Reading	审查作业图纸读取
+	Enter number of rows (---)	输入行数 (---)
+	Enter number of columns (|||)	输入列数 (|||)
+	Enter distance between rows or specify unit cell (---)	输入行间距或指定单位单元 (---)
+	Specify distance between columns (|||)	指定列间距 (|||)
+	Specify X scale factor	指定 X 比例因子
+	Enter X scale factor, specify opposite corner	输入 X 比例因子，指定对角点
+	Specify Z scale factor or	指定 Z 比例因子或
+	Specify included angle for arc	指定圆弧的包含角
+	The object is minserted.	该对象是多重插入的。
+	Enter choice, 1 to 5	输入选择，1 到 5
+	Enter denominator of smallest fraction to display	输入要显示的最小分数的分母
+	Enter number of digits to right of decimal point (0 to 8)	输入小数点后的位数 (0 到 8)
+	Enter number of fractional places for display of angles (0 to 8)	输入角度显示的小数位数 (0 到 8)
+	Measure angles clockwise?	顺时针测量角度？
+	Invalid choice.	选择无效。
+	Requires an integer value.	需要整数值。
+	Requires valid numeric angle or two points.	需要有效的数值角度或两个点。
+	The Block Editor is already editing "{current}".	块编辑器已在编辑“{current}”。
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Windows 上的 AutoCAD 没有的字体：{list}。{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 使用 portableFonts 的 SAVEAS 会为有对应字体的写入 Windows 字体。
+	Read Accessory and Casework Schedules	读取配件和固定家具表
+	`plane` is xy, yz or zx	`plane` 为 xy、yz 或 zx
+	give `axis` or `plane`, not both	请给出 `axis` 或 `plane`，不要同时给出
+	Rewire Run	重新穿线（线路）

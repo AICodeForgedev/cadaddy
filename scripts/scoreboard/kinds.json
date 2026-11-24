@@ -1,0 +1,35 @@
+{
+  "_doc": "Scoreboard rules (scripts/scoreboard/score.py). axis plan: a length kind runs in plan, so its line is the longer plan axis of its box (a short wall piece is taller than it is long). z bottom: the line is compared at the box bottom, its base, not at its mid-height, so a wall of another height still matches on its line. measure: point (one object = one, matched by its centre), length (matched by overlapping length on the same line, whatever the piece cuts), area (matched by overlapping plan area). trade: a fixed trade, or trade_by {field, match prefix|contains, rules [[pattern, trade]], default}. Patterns compare case-blind. dump_kinds maps a dump set whose objects are told apart by a field (e.g. conduit pieces by their atom) onto scorer kinds; values not listed are left out.",
+  "tolerance_in": {"plan": 6.0, "z": 3.0},
+  "sample_in": 6.0,
+  "area_cell_in": 6.0,
+  "other_trade": "Other",
+  "dump_kinds": {
+    "conduit": {"field": "atom", "map": {"conduit": "conduit_stick", "box": "box"}}
+  },
+  "kinds": {
+    "wall": {"measure": "length", "axis": "plan", "z": "bottom", "trade": "Architecture"},
+    "door": {"measure": "point", "trade": "Architecture"},
+    "window": {"measure": "point", "trade": "Architecture"},
+    "door_hardware": {"measure": "point", "trade": "Architecture"},
+    "ceiling": {"measure": "area", "trade": "Architecture"},
+    "floor": {"measure": "area", "trade": "Architecture"},
+    "drywall": {"measure": "area", "trade": "Architecture"},
+    "finish": {"measure": "area", "trade": "Architecture"},
+    "casework": {"measure": "point", "trade": "Cabinets"},
+    "furniture": {"measure": "point", "trade": "Furniture"},
+    "joist": {"measure": "length", "axis": "plan", "trade": "Structure"},
+    "truss": {"measure": "length", "axis": "plan", "trade": "Structure"},
+    "header": {"measure": "length", "axis": "plan", "trade": "Structure"},
+    "stud": {"measure": "point", "trade": "Structure"},
+    "light_fixture": {"measure": "point", "trade": "Electrical"},
+    "device": {"measure": "point", "trade": "Electrical"},
+    "box": {"measure": "point", "trade": "Electrical"},
+    "conduit_stick": {"measure": "length", "trade": "Electrical"},
+    "plumbing_fixture": {"measure": "point", "trade": "Plumbing"},
+    "fixture": {"measure": "point", "trade_by": {"field": "type", "match": "contains", "rules": [["sprinkler", "Fire Protection"]], "default": "Mechanical"}},
+    "pipe": {"measure": "length", "trade_by": {"field": "system", "match": "prefix", "rules": [["FP", "Fire Protection"], ["RL", "Mechanical"], ["RS", "Mechanical"], ["REF", "Mechanical"]], "default": "Plumbing"}},
+    "duct": {"measure": "length", "trade": "Mechanical"},
+    "equipment": {"measure": "point", "trade_by": {"field": "layer", "match": "prefix", "rules": [["E-", "Electrical"], ["FA", "Electrical"], ["M-", "Mechanical"], ["P-", "Plumbing"], ["FP", "Fire Protection"], ["CASE", "Cabinets"]], "default": "Equipment (all trades)"}}
+  }
+}

@@ -390,6 +390,12 @@ fn trade_piece_class(kind: &str) -> (Class, &'static str, &'static str) {
         "frame" => (Class::BuildingElementPart, "USERDEFINED", "DOOR FRAME"),
         "firestop" => (Class::DiscreteAccessory, "USERDEFINED", "FIRESTOP"),
         "hardware_set" => (Class::DiscreteAccessory, "USERDEFINED", "DOOR HARDWARE"),
+        // A door hardware set's pieces, each laid on its door (Q6835).
+        "continuous_hinge" | "pivot" | "hinge" | "exit_trim" | "exit_device" | "flush_bolt" | "deadbolt" | "electric_strike" | "strike"
+        | "card_reader" | "lockset" | "coordinator" | "closer" | "holder" | "stop" | "viewer" | "door_bottom" | "gasketing" | "guard"
+        | "threshold" | "silencer" | "kick_plate" | "push_pull" | "astragal" | "hardware_item" => {
+            (Class::DiscreteAccessory, "USERDEFINED", "DOOR HARDWARE")
+        }
         "accessory" => (Class::DiscreteAccessory, "USERDEFINED", "ACCESSORY"),
         "corner_bead" | "tape" | "compound" | "screws" => (Class::DiscreteAccessory, "USERDEFINED", "FINISHING"),
         _ => (Class::Proxy, "NOTDEFINED", ""),
@@ -1660,7 +1666,7 @@ impl Lexer<'_> {
         while self.b.get(self.at).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
             self.at += 1;
         }
-        String::from_utf8_lossy(&self.b[start..self.at]).to_ascii_uppercase()
+        String::from_utf8_lossy(self.b.get(start..self.at).unwrap_or_default()).to_ascii_uppercase()
     }
 
     fn param(&mut self, depth: usize) -> Option<P> {
@@ -1893,10 +1899,13 @@ fn parse(bytes: &[u8]) -> Result<(Model, Damage)> {
         while lx.b.get(lx.at).is_some_and(u8::is_ascii_digit) {
             lx.at += 1;
         }
-        let id: Option<u64> = std::str::from_utf8(&lx.b[s..lx.at]).ok().and_then(|t| t.parse().ok());
+        let id: Option<u64> = lx.b.get(s..lx.at).and_then(|t| std::str::from_utf8(t).ok()).and_then(|t| t.parse().ok());
         lx.skip();
+        // Only an `=` is stepped over: a file cut off after the number has nothing left to step on.
         let ok = lx.b.get(lx.at) == Some(&b'=');
-        lx.at += 1;
+        if ok {
+            lx.at += 1;
+        }
         lx.skip();
         let name = lx.word();
         lx.skip();
@@ -3114,6 +3123,18 @@ mod tests {
         let ifc = b"ISO-10303-21;\nDATA;\n#1=IFCREPRESENTATIONMAP($,#2);\n#2=IFCSHAPEREPRESENTATION($,'Body','M',(#3));\n\
             #3=IFCMAPPEDITEM(#1,$);\n#5=IFCPRODUCTDEFINITIONSHAPE($,$,(#2));\n#6=IFCWALL('w',$,$,$,$,$,#5,$,$);\nENDSEC;\n";
         assert!(read_ifc(ifc).is_err(), "no faces");
+    }
+
+    #[test]
+    fn a_file_cut_off_after_an_instance_number_is_refused() {
+        // Cut after `#1`, after its space, inside a comment, and before the `(`: no instance reads.
+        for cut in
+            [&b"ISO-10303-21;\nDATA;\n#1"[..], b"ISO-10303-21;\nDATA;\n#1 ", b"ISO-10303-21;\nDATA;\n#1/* x", b"ISO-10303-21;\nDATA;\n#12=IFCWALL"]
+        {
+            let r = std::panic::catch_unwind(|| read_ifc(cut).map(|_| ()));
+            let Ok(r) = r else { panic!("{:?} panicked", String::from_utf8_lossy(cut)) };
+            assert!(r.is_err(), "{:?} read", String::from_utf8_lossy(cut));
+        }
     }
 
     /// Three walls (each a triangulated body) in STEP text; `lines` replaces or adds instances.

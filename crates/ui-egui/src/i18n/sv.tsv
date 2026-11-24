@@ -1707,6 +1707,7 @@ menu	Modify	Ändra
 	Point Light	Punktljus
 	Spotlight	Spotlight
 	Distant Light	Avlägset ljus
+	Area Light	Ytljus
 	Change Lights	Ändra ljus
 	Section Plane	Snittplan
 	Live Section	Levande snitt
@@ -2293,7 +2294,7 @@ menu	Modify	Ändra
 	Printable area	Utskrivbart område
 	Paper border	Papperskant
 	Text properties	Textegenskaper
-	Font	Teckensnitt
+	Font	Typsnitt
 	Single line plot stamp	Stämpel på en rad
 	Units	Enheter
 	Inches	Tum
@@ -2814,6 +2815,7 @@ menu	Modify	Ändra
 	Link 4D Task	Länka 4D-aktivitet
 	4D State at a Date	4D-läge vid ett datum
 	Export 4D Video	Exportera 4D-video
+	Export Tour Video	Exportera rundturvideo
 	Clear 4D Schedule	Rensa 4D-tidplan
 	Import Schedule...	Importera tidplan...
 	Export Video...	Exportera video...
@@ -3561,12 +3563,12 @@ menu	Modify	Ändra
 	A recovery copy of the drawing with unsaved changes was autosaved.	En återställningskopia av ritningen med osparade ändringar sparades automatiskt.
 	Autosave failed	Automatisk sparning misslyckades
 	Autosave failed: {message}	Automatisk sparning misslyckades: {message}
-	Backup copies are off, so the current file will be replaced.	Säkerhetskopior är avstängda, så den aktuella filen ersätts.
+	Backup copies are off, so the current file will be replaced.	Säkerhetskopior är avstängda, så den aktuella filen kommer att ersättas.
 	Backup copy	Säkerhetskopia
 	CADaddy could not write a recovery copy, so recent changes would be lost if the app stopped now.	CADaddy kunde inte skriva en återställningskopia, så de senaste ändringarna går förlorade om appen stoppas nu.
 	CADaddy has to close	CADaddy måste stängas
 	Close CADaddy	Stäng CADaddy
-	Create backup copy with each save	Skapa en säkerhetskopia vid varje sparning
+	Create backup copy with each save	Skapa en säkerhetskopia vid varje sparande
 	DXF keeps them. Use Save As to keep them in the drawing.	DXF behåller dem. Använd Spara som för att behålla dem i ritningen.
 	Details	Detaljer
 	Dismiss	Stäng
@@ -3577,13 +3579,13 @@ menu	Modify	Ändra
 	Part of CADaddy keeps failing, so it can't continue.	En del av CADaddy fortsätter att misslyckas, så det kan inte fortsätta.
 	Recovery copies of {count} drawings with unsaved changes were autosaved.	Återställningskopior av {count} ritningar med osparade ändringar sparades automatiskt.
 	Save Anyway	Spara ändå
-	Save cancelled: {path} was not changed.	Sparningen avbröts: {path} ändrades inte.
+	Save cancelled: {path} was not changed.	Sparandet avbröts: {path} ändrades inte.
 	Save your work and restart CADaddy.	Spara ditt arbete och starta om CADaddy.
 	Save your work. Autosave tries again after the SAVETIME interval; its folder is in Options.	Spara ditt arbete. Automatisk sparning försöker igen efter SAVETIME-intervallet; dess mapp finns i Alternativ.
-	Saving {name} will remove content	Om {name} sparas tas innehåll bort
-	The current file doesn't look whole, so {name} stays as it is and the current file will be replaced.	Den aktuella filen ser inte hel ut, så {name} förblir som den är och den aktuella filen ersätts.
-	The current file is kept as {name} until the next save.	Den aktuella filen behålls som {name} till nästa sparning.
-	This format can't keep these objects yet: {objects}.	Det här formatet kan inte behålla de här objekten än: {objects}.
+	Saving {name} will remove content	Om du sparar {name} tas innehåll bort
+	The current file doesn't look whole, so {name} stays as it is and the current file will be replaced.	Den aktuella filen verkar inte vara hel, så {name} lämnas som den är och den aktuella filen kommer att ersättas.
+	The current file is kept as {name} until the next save.	Den aktuella filen sparas som {name} till nästa sparande.
+	This format can't keep these objects yet: {objects}.	Det här formatet kan ännu inte behålla följande objekt: {objects}.
 	{count} more types	{count} typer till
 	Review by Impact	Granskning efter påverkan
 	Resolve Review Item by Impact	Lös granskningspunkt efter påverkan
@@ -3691,3 +3693,34 @@ menu	Modify	Ändra
 	Conduit Runs	Rörsträckor
 	Conduit Run Edits	Ändringar av rörsträckor
 	Read Slab and Foundation Design	Läs plattans och grundläggningens dimensionering
+	Associate	Associera
+	Save Layout as Template	Spara layout som mall
+	Save changes to block "{name}"?	Spara ändringar i blocket "{name}"?
+	DXF 2010 and earlier keep them. Use Save As to keep them in the drawing.	DXF 2010 och tidigare behåller dem. Använd Spara som för att behålla dem i ritningen.
+	Multiple Insert	Infoga flera
+	List Job Questions	Lista jobbets frågor
+	Review Job Sheet Reading	Granska jobbets bladläsning
+	Enter number of rows (---)	Ange antal rader (---)
+	Enter number of columns (|||)	Ange antal kolumner (|||)
+	Enter distance between rows or specify unit cell (---)	Ange avstånd mellan rader eller ange enhetscell (---)
+	Specify distance between columns (|||)	Ange avstånd mellan kolumner (|||)
+	Specify X scale factor	Ange X-skalfaktor
+	Enter X scale factor, specify opposite corner	Ange X-skalfaktor, ange motsatt hörn
+	Specify Z scale factor or	Ange Z-skalfaktor eller
+	Specify included angle for arc	Ange inneslutande vinkel för bågen
+	The object is minserted.	Objektet är infogat med MINSERT.
+	Enter choice, 1 to 5	Ange val, 1 till 5
+	Enter denominator of smallest fraction to display	Ange nämnare för minsta bråk som visas
+	Enter number of digits to right of decimal point (0 to 8)	Ange antal decimaler (0 till 8)
+	Enter number of fractional places for display of angles (0 to 8)	Ange antal decimaler för vinklar (0 till 8)
+	Measure angles clockwise?	Mäta vinklar medurs?
+	Invalid choice.	Ogiltigt val.
+	Requires an integer value.	Kräver ett heltal.
+	Requires valid numeric angle or two points.	Kräver en giltig numerisk vinkel eller två punkter.
+	The Block Editor is already editing "{current}".	Blockredigeraren redigerar redan "{current}".
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Teckensnitt som AutoCAD i Windows saknar: {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS med portableFonts skriver Windows-teckensnitt för dem som har ett.
+	Read Accessory and Casework Schedules	Läs förteckningar över tillbehör och fast inredning
+	`plane` is xy, yz or zx	`plane` är xy, yz eller zx
+	give `axis` or `plane`, not both	ange `axis` eller `plane`, inte båda
+	Rewire Run	Dra om ledarna i sträckan

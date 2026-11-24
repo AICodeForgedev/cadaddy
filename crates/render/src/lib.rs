@@ -10,6 +10,7 @@
 pub mod ao;
 pub mod bimview;
 mod cache;
+pub mod cascade;
 pub use cache::{ChunkCache, build_cached, build_cached_into};
 pub mod clip;
 pub mod clouds;
@@ -682,7 +683,7 @@ impl Builder<'_> {
                     self.tris_at(ctx, color, &mesh.triangles, xf);
                     mesh.triangles.len()
                 } else {
-                    let tris = fill::triangulate_evenodd(g);
+                    let tris = crate::text::triangulate_placed(g);
                     self.tris(ctx, color, &tris);
                     tris.len()
                 };
@@ -1842,11 +1843,7 @@ fn entity_parts(b: &mut Builder, ctx: &Ctx, e: &Entity) {
                 _ => true,
             };
             if frame {
-                let mut pts = w.boundary.clone();
-                if let Some(f) = pts.first().copied() {
-                    pts.push(f);
-                }
-                b.polyline(ctx, rgb, lw, &pts);
+                b.polyline(ctx, rgb, lw, &w.closed_boundary());
             }
         }
         EntityKind::Image(i) => image(b, ctx, i, rgb, lw),
@@ -2431,7 +2428,7 @@ pub fn set_underlay_loader(f: UnderlayLoader) {
 /// what the view shows), in the scan's colours, its intensity, by elevation or the object's
 /// colour; its box when the file can't be read.
 fn point_cloud(b: &mut Builder, ctx: &Ctx, pc: &cadaddy_doc::pointcloud::PointCloud, rgb: Ink, lw: f32) {
-    let cloud = if ctx.depth < cadaddy_doc::MAX_BLOCK_DEPTH { clouds::cloud(&pc.path) } else { None };
+    let cloud = if ctx.depth < cadaddy_doc::MAX_BLOCK_DEPTH { clouds::cloud(&pc.path).ok() } else { None };
     let Some(cloud) = cloud else {
         let c = pc.extents().corners();
         let mut frame: Vec<Vec2> = c.iter().map(|p| ctx.xf.apply(*p)).collect();
@@ -2446,8 +2443,7 @@ fn point_cloud(b: &mut Builder, ctx: &Ctx, pc: &cadaddy_doc::pointcloud::PointCl
     });
     let single = [rgb.rgb.0, rgb.rgb.1, rgb.rgb.2];
     for i in cloud.lod(clouds::DRAW_BUDGET, view) {
-        let Some(p) = cloud.points.get(i) else { continue };
-        let own = cadaddy_geom::Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+        let Some(own) = cloud.point(i) else { continue };
         if !pc.shows(own) {
             continue;
         }

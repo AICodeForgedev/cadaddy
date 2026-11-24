@@ -7,6 +7,11 @@
 //! with a stride, stand for it at coarse levels; `lod` walks the tree breadth first until the
 //! point budget is spent, so a whole cloud draws with a fixed number of points and zooming in
 //! brings the detail of what is on screen.
+//!
+//! Survey scans sit at site coordinates (state-plane feet, UTM metres: millions of units from
+//! zero), where an `f32` steps by a tenth of a unit or more. So a cloud keeps an `f64` origin
+//! near its points and stores each point as an `f32` offset from it; [`Cloud::point`] and
+//! [`Cloud::bounds`] add the origin back in `f64`.
 
 use std::sync::Arc;
 
@@ -92,17 +97,42 @@ impl PointCloud {
     }
 }
 
+/// Most points drawn for one cloud in one view (2D, shaded 3D and Walk).
+pub const DRAW_BUDGET: usize = 200_000;
+
+/// Most points read from one file (the rest are counted: [`Cloud::in_file`]).
+pub const MAX_POINTS: u64 = 50_000_000;
+
+/// Origins sit on a grid this coarse ([`origin_near`]), so a cloud near zero keeps origin 0 and
+/// its points read back exactly as written.
+pub const ORIGIN_GRID: f64 = 4096.0;
+
+/// An origin for points around `p`: `p` moved toward zero onto the [`ORIGIN_GRID`]. Points within
+/// a cloud's extent of `p` are then less than the extent plus one grid step from the origin,
+/// where an `f32` keeps them to well under a millimetre for any scan of a few kilometres.
+pub fn origin_near(p: [f64; 3]) -> [f64; 3] {
+    p.map(|v| if v.is_finite() { (v / ORIGIN_GRID).trunc() * ORIGIN_GRID } else { 0.0 })
+}
+
 /// The points of a scan.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cloud {
+    /// Where the points are measured from (the scan's own coordinates, `f64`): a point's own
+    /// coordinates are `origin + points[i]` ([`Cloud::point`]).
+    pub origin: [f64; 3],
+    /// Offsets from [`Cloud::origin`].
     pub points: Vec<[f32; 3]>,
     /// Per point, when the file has colours.
     pub colors: Vec<[u8; 3]>,
     /// Per point, 0..=65535, when the file has intensities.
     pub intensity: Vec<u16>,
+    /// Points the file says it holds (its header's count, or its point lines), when more than
+    /// were read: the reader's limit or a file cut short. 0: all of them were read.
+    pub in_file: u64,
     /// Octree runs: per level, (start, len, Morton prefix) of each non-empty node, in Morton
     /// order.
     levels: Vec<Vec<(u32, u32, u64)>>,
+    /// The points' box, as offsets from the origin.
     pub min: [f32; 3],
     pub max: [f32; 3],
     /// The octree's cube side (the largest extent).
@@ -185,7 +215,23 @@ impl Cloud {
         self
     }
 
-    /// The plan box of node `code` at `level`.
+    /// Point `i` in the scan's own coordinates (the origin added back in `f64`).
+    pub fn point(&self, i: usize) -> Option<Vec3> {
+        let p = self.points.get(i)?;
+        Some(Vec3::new(self.origin[0] + f64::from(p[0]), self.origin[1] + f64::from(p[1]), self.origin[2] + f64::from(p[2])))
+    }
+
+    /// Points the file holds: [`Cloud::in_file`] when the read stopped short, else those read.
+    pub fn points_in_file(&self) -> u64 {
+        self.in_file.max(self.points.len() as u64)
+    }
+
+    /// Whether fewer points were read than the file holds.
+    pub fn truncated(&self) -> bool {
+        self.points_in_file() > self.points.len() as u64
+    }
+
+    /// The plan box of node `code` at `level` (own coordinates).
     fn node_box(&self, level: usize, code: u64) -> (Vec2, Vec2) {
         let (mut x, mut y) = (0u64, 0u64);
         for b in 0..level {
@@ -193,7 +239,7 @@ impl Cloud {
             y |= ((code >> (3 * b + 1)) & 1) << b;
         }
         let size = f64::from(self.side) / (1u64 << level.min(62)) as f64;
-        let lo = Vec2::new(f64::from(self.min[0]) + x as f64 * size, f64::from(self.min[1]) + y as f64 * size);
+        let lo = Vec2::new(self.origin[0] + f64::from(self.min[0]) + x as f64 * size, self.origin[1] + f64::from(self.min[1]) + y as f64 * size);
         (lo, lo + Vec2::new(size, size))
     }
 
@@ -202,7 +248,7 @@ impl Cloud {
         a.x <= hi.x && b.x >= lo.x && a.y <= hi.y && b.y >= lo.y
     }
 
-    /// Up to `max` points inside the plan box (own coordinates): the nodes of the level whose
+    /// Up to `max` points inside the plan box (own coordinates, as [`Cloud::point`]): the nodes of the level whose
     /// cells are about the box's size that meet it, every point of them tested.
     pub fn points_in(&self, lo: Vec2, hi: Vec2, max: usize) -> Vec<usize> {
         let span = (hi.x - lo.x).max(hi.y - lo.y).max(1e-12);
@@ -252,7 +298,7 @@ impl Cloud {
     }
 
     fn in_view(&self, i: usize, (lo, hi): (Vec2, Vec2)) -> bool {
-        self.points.get(i).is_some_and(|p| f64::from(p[0]) >= lo.x && f64::from(p[0]) <= hi.x && f64::from(p[1]) >= lo.y && f64::from(p[1]) <= hi.y)
+        self.point(i).is_some_and(|p| p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y)
     }
 
     /// The colour of point `i` in `mode` (`single` for [`ColorMode::Single`]).
@@ -275,15 +321,17 @@ impl Cloud {
         }
     }
 
-    /// The bounds as the object keeps them.
+    /// The bounds as the object keeps them (own coordinates, the origin added back).
     pub fn bounds(&self) -> [Vec3; 2] {
-        let v = |a: [f32; 3]| Vec3::new(f64::from(a[0]), f64::from(a[1]), f64::from(a[2]));
+        let o = self.origin;
+        let v = |a: [f32; 3]| Vec3::new(o[0] + f64::from(a[0]), o[1] + f64::from(a[1]), o[2] + f64::from(a[2]));
         [v(self.min), v(self.max)]
     }
 }
 
-/// Reads a scan file into a [`Cloud`] (installed by the host: the file formats live in `io`).
-pub type CloudLoader = fn(&str) -> Option<Arc<Cloud>>;
+/// Reads a scan file into a [`Cloud`] (installed by the host: the file formats live in `io`);
+/// the error says why it can't be read and what to do.
+pub type CloudLoader = fn(&str) -> Result<Arc<Cloud>, String>;
 
 #[cfg(test)]
 mod tests {
@@ -347,5 +395,30 @@ mod tests {
         assert_eq!(c.color(0, ColorMode::Single, [1, 2, 3]), [1, 2, 3]);
         let lo = c.points.iter().position(|p| p[2] == 0.0).unwrap();
         assert_eq!(c.color(lo, ColorMode::Elevation, [0; 3])[2], 255, "low is blue");
+    }
+
+    #[test]
+    fn site_coordinates_keep_their_precision() {
+        // Near zero the origin stays 0 (points read back as written); far out it lands within a
+        // grid step, toward zero.
+        assert_eq!(origin_near([501.5, -2.0, 3.0]), [0.0; 3]);
+        assert_eq!(origin_near([2_000_000.25, -600_000.5, 300.0]), [1_998_848.0, -598_016.0, 0.0]);
+        assert_eq!(origin_near([f64::NAN, f64::INFINITY, 5000.0]), [0.0, 0.0, 4096.0]);
+        // A point 2 000 000.123 m out keeps its millimetres as an offset; as a plain f32 it
+        // wouldn't (the step there is 0.125).
+        let truth = Vec3::new(2_000_000.123, 600_000.456, 300.789);
+        let origin = origin_near([truth.x, truth.y, truth.z]);
+        let mut c = Cloud { origin, ..Cloud::default() };
+        c.points.push([(truth.x - origin[0]) as f32, (truth.y - origin[1]) as f32, (truth.z - origin[2]) as f32]);
+        let c = c.build();
+        let p = c.point(0).unwrap();
+        assert!((p - truth).len() < 1e-3, "{p:?}");
+        assert!((f64::from(truth.x as f32) - truth.x).abs() > 1e-3);
+        let [lo, hi] = c.bounds();
+        assert!((lo - truth).len() < 1e-3 && (hi - truth).len() < 1e-3);
+        // Boxes and level of detail in the scan's own coordinates.
+        assert_eq!(c.points_in(Vec2::new(truth.x - 0.5, truth.y - 0.5), Vec2::new(truth.x + 0.5, truth.y + 0.5), 10), [0]);
+        assert_eq!(c.lod(10, Some((Vec2::new(truth.x - 1.0, truth.y - 1.0), Vec2::new(truth.x + 1.0, truth.y + 1.0)))), [0]);
+        assert!(c.lod(10, Some((Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)))).is_empty());
     }
 }

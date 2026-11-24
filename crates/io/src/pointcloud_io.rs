@@ -2,11 +2,15 @@
 //! LAS Specification 1.4 R15, which is public), and PTS / XYZ text. Compressed LAZ is refused.
 //! Written: LAS 1.2, point format 2 (coordinates, intensity, colour), which every LAS reader
 //! takes.
+//!
+//! Points are kept as offsets from an `f64` origin near them ([`Cloud::origin`]): a LAS file's
+//! from its points' lowest corner, a text file's from its first point, so site coordinates keep
+//! their survey precision.
 
-use cadaddy_doc::pointcloud::Cloud;
+use cadaddy_doc::pointcloud::{Cloud, origin_near};
 
 /// Most points read from one file.
-pub const MAX_POINTS: u64 = 50_000_000;
+pub const MAX_POINTS: u64 = cadaddy_doc::pointcloud::MAX_POINTS;
 
 fn u16le(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
@@ -55,7 +59,7 @@ fn min_record(format: u8) -> Option<usize> {
 /// Read a LAS file.
 pub fn read_las(b: &[u8]) -> Result<Cloud, String> {
     if b.get(..4) != Some(b"LASF") {
-        return Err("not a LAS file".into());
+        return Err("not a LAS file (it doesn't start with LASF); check it is the scan's LAS export".into());
     }
     let bad = || "a damaged LAS header".to_string();
     let (major, minor) = (*b.get(24).ok_or_else(bad)?, *b.get(25).ok_or_else(bad)?);
@@ -82,8 +86,22 @@ pub fn read_las(b: &[u8]) -> Result<Cloud, String> {
     // What the file really holds bounds what it claims.
     let fits = (b.len().saturating_sub(offset) / len) as u64;
     let n = count.min(fits).min(MAX_POINTS) as usize;
+    let at_k = |at: usize| -> Option<[f64; 3]> {
+        let (x, y, z) = (i32le(b, at)?, i32le(b, at + 4)?, i32le(b, at + 8)?);
+        Some([f64::from(x) * sx + ox, f64::from(y) * sy + oy, f64::from(z) * sz + oz])
+    };
+    // The origin: the points' lowest corner (a first pass over the records' coordinates).
+    let mut low = [f64::MAX; 3];
+    for p in (0..n).map_while(|i| at_k(offset + i * len)) {
+        for k in 0..3 {
+            low[k] = low[k].min(p[k]);
+        }
+    }
     let rgb = rgb_offset(format);
     let mut cloud = Cloud::default();
+    cloud.origin = if n == 0 { [0.0; 3] } else { origin_near(low) };
+    cloud.in_file = count;
+    let o = cloud.origin;
     cloud.points.reserve(n);
     cloud.intensity.reserve(n);
     if rgb.is_some() {
@@ -92,8 +110,8 @@ pub fn read_las(b: &[u8]) -> Result<Cloud, String> {
     let mut raw_colors: Vec<[u16; 3]> = Vec::new();
     for i in 0..n {
         let at = offset + i * len;
-        let (Some(x), Some(y), Some(z)) = (i32le(b, at), i32le(b, at + 4), i32le(b, at + 8)) else { break };
-        cloud.points.push([(f64::from(x) * sx + ox) as f32, (f64::from(y) * sy + oy) as f32, (f64::from(z) * sz + oz) as f32]);
+        let Some(p) = at_k(at) else { break };
+        cloud.points.push([(p[0] - o[0]) as f32, (p[1] - o[1]) as f32, (p[2] - o[2]) as f32]);
         cloud.intensity.push(u16le(b, at + 12).unwrap_or(0));
         if let Some(c) = rgb {
             raw_colors.push([u16le(b, at + c).unwrap_or(0), u16le(b, at + c + 2).unwrap_or(0), u16le(b, at + c + 4).unwrap_or(0)]);
@@ -110,6 +128,7 @@ pub fn read_text(text: &str, pts: bool) -> Result<Cloud, String> {
     let mut cloud = Cloud::default();
     let mut has_color = true;
     let mut has_intensity = pts;
+    let mut in_file = 0u64;
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
@@ -123,10 +142,20 @@ pub fn read_text(text: &str, pts: bool) -> Result<Cloud, String> {
         if !(x.is_finite() && y.is_finite() && z.is_finite()) {
             continue;
         }
-        if cloud.points.len() as u64 >= MAX_POINTS {
-            break;
+        if cloud.points.is_empty() {
+            cloud.origin = origin_near([*x, *y, *z]);
         }
-        cloud.points.push([*x as f32, *y as f32, *z as f32]);
+        let o = cloud.origin;
+        let q = [(x - o[0]) as f32, (y - o[1]) as f32, (z - o[2]) as f32];
+        if !q.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        // Past the limit the points are only counted (the cloud says it was cut).
+        in_file += 1;
+        if cloud.points.len() as u64 >= MAX_POINTS {
+            continue;
+        }
+        cloud.points.push(q);
         let (intensity, rgb) = if pts { (rest.first(), rest.get(1..4)) } else { (None, rest.get(0..3)) };
         match intensity {
             // PTS intensities run -2048..2047.
@@ -139,8 +168,9 @@ pub fn read_text(text: &str, pts: bool) -> Result<Cloud, String> {
         }
     }
     if cloud.points.is_empty() {
-        return Err("no points in the file".into());
+        return Err("no points in the file (each line should hold x y z); check it is the scan's text export".into());
     }
+    cloud.in_file = in_file;
     if !has_color {
         cloud.colors.clear();
     }
@@ -159,7 +189,7 @@ pub fn read(bytes: &[u8], name: &str) -> Result<Cloud, String> {
         "pts" => read_text(&String::from_utf8_lossy(bytes), true),
         "xyz" | "txt" | "csv" => read_text(&String::from_utf8_lossy(bytes), false),
         _ if bytes.starts_with(b"LASF") => read_las(bytes),
-        other => Err(format!("`{other}` point clouds can't be read (LAS, PTS or XYZ)")),
+        other => Err(format!("`{other}` point clouds can't be read; export the scan as LAS (or PTS or XYZ text) and attach that")),
     }
 }
 
@@ -168,10 +198,11 @@ pub fn write_las(cloud: &Cloud) -> Vec<u8> {
     let n = cloud.points.len();
     let mut min = [f64::MAX; 3];
     let mut max = [f64::MIN; 3];
+    let o = cloud.origin;
     for p in &cloud.points {
         for k in 0..3 {
-            min[k] = min[k].min(f64::from(p[k]));
-            max[k] = max[k].max(f64::from(p[k]));
+            min[k] = min[k].min(o[k] + f64::from(p[k]));
+            max[k] = max[k].max(o[k] + f64::from(p[k]));
         }
     }
     if n == 0 {
@@ -204,7 +235,7 @@ pub fn write_las(cloud: &Cloud) -> Vec<u8> {
     out.reserve(n * 26);
     for (i, p) in cloud.points.iter().enumerate() {
         for k in 0..3 {
-            let v = ((f64::from(p[k]) - min[k]) / scale).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            let v = ((o[k] + f64::from(p[k]) - min[k]) / scale).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.extend_from_slice(&cloud.intensity.get(i).copied().unwrap_or(0).to_le_bytes());

@@ -276,6 +276,51 @@ fn a_room_only_another_trade_tags_is_traced_from_its_tag() {
     assert_eq!(rooms.len(), 2, "{list}");
 }
 
+/// Q6854: a room the floor plan doesn't label, named only on another plan of its level (its spec
+/// room has a name, no number and where that plan's name puts it on the floor plan): the build
+/// traces it from its name put there, and names it so.
+#[test]
+fn a_room_named_only_on_another_plan_of_its_level_is_traced_from_its_name_put_there() {
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    s.execute("layer.new", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    floor(&mut s, 0.0, 0.0, 1.0, &["STORAGE", "101"], &[]);
+    let levels = json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0, "region": L1}]);
+    s.execute("bspec.draft", &json!({"store": true, "levels": levels, "stack": true})).unwrap();
+    let mut spec = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+    spec["rooms"] = json!([{"name": "STORAGE", "number": "101"}, {"name": "PRODUCTION", "at": [340.0, 200.0]}]);
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    s.execute("model.build", &json!({})).unwrap();
+    let list = s.execute("rooms.list", &json!({"outline": false})).unwrap();
+    let rooms = list["rooms"].as_array().unwrap();
+    let production = rooms.iter().find(|x| x["name"] == json!("PRODUCTION")).unwrap_or_else(|| panic!("{list}"));
+    assert!(production["at"][0].as_f64().unwrap() > 240.0, "{list}");
+    let want = 232.0 * 348.0 / 144.0;
+    assert!((production["areaSqFt"].as_f64().unwrap() - want).abs() < 0.05 * want, "{list}");
+    assert_eq!(rooms.len(), 2, "{list}");
+}
+
+/// Q6854: a plan that names its rooms with no numbers (`rooms.list` `unnumbered_names`): a name
+/// with no room word is a room's when it traces one, and an equipment mark under it (`EQ15`)
+/// numbers no room. Read as a floor plan's names, the same name needs a number.
+#[test]
+fn a_plan_naming_its_rooms_with_no_numbers_reads_them_with_unnumbered_names() {
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    s.execute("layer.new", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    floor(&mut s, 0.0, 0.0, 1.0, &["PRODUCTION"], &["COOLER", "EQ15"]);
+    let region = json!([[-100.0, -100.0, 600.0, 500.0]]);
+    let plain = s.execute("rooms.list", &json!({"outline": false, "regions": region})).unwrap();
+    assert!(!plain["rooms"].as_array().unwrap().iter().any(|r| r["name"] == json!("PRODUCTION")), "{plain}");
+    let unnumbered = s.execute("rooms.list", &json!({"outline": false, "regions": region, "unnumbered_names": true})).unwrap();
+    let rooms = unnumbered["rooms"].as_array().unwrap();
+    for name in ["PRODUCTION", "COOLER"] {
+        let r = rooms.iter().find(|r| r["name"] == json!(name)).unwrap_or_else(|| panic!("{name}: {unnumbered}"));
+        assert!(r["number"].as_str().is_none_or(|n| n.is_empty()), "{unnumbered}");
+    }
+    assert_eq!(rooms.len(), 2, "{unnumbered}");
+}
+
 /// A corridor, stair or hoistway of the spec's circulation (traced before the rooms) is the room
 /// its traced floor is: lines across it don't cut it, it keeps its number even when its number
 /// tag sits on a piece of it past a wall line (no "Room 100" there), and a stair's DN is no room.
@@ -593,6 +638,83 @@ fn a_small_buildings_rooms_are_traced_on_its_floor_without_circulation() {
     }
     assert_eq!(rooms.len(), 2, "{list}");
     assert!(!r["notes"].to_string().contains("not inside built walls"), "{r}");
+}
+
+/// A 60' × 30' floor (inches), 6" outside walls; a 4" partition from the north wall at x 360
+/// that stops 24' short of the south wall (a 5' stub): the two rooms either side of it are open
+/// to each other wider than the stub's line runs on to close, each tagged with its name and
+/// number. No corridor, stair or hoistway.
+fn open_plan_floor(s: &mut Session) {
+    s.execute("layer.current", &json!({"name": "A-WALL"})).unwrap();
+    rect(s, 0.0, 0.0, 720.0, 360.0);
+    rect(s, 6.0, 6.0, 714.0, 354.0);
+    line(s, [358.0, 294.0], [358.0, 354.0]);
+    line(s, [362.0, 294.0], [362.0, 354.0]);
+    line(s, [358.0, 294.0], [362.0, 294.0]);
+    s.execute("layer.current", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    for (x, name, number) in [(100.0, "DINING", "110"), (600.0, "SERVERY", "120")] {
+        text(s, [x, 200.0], name);
+        text(s, [x, 170.0], number);
+    }
+    // The dining room's printed area under its tag, and a number no room of the spec has (a
+    // keynote's) in the servery.
+    text(s, [100.0, 140.0], "870 SF");
+    text(s, [600.0, 80.0], "130");
+}
+
+/// Q6708: two numbered rooms open to each other (no door, no wall across, no wall line that
+/// closes the opening) trace as one floor. Each is built on its own part of it, divided between
+/// their tags, named by the label on its part, with its basis: not one room over both with the
+/// other's number left without a room (and later laid on a box round its tag). A stray number
+/// divides nothing. The area printed in a room is kept beside its traced one.
+#[test]
+fn rooms_open_to_each_other_share_out_the_floor_between_their_tags() {
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({"name": "A-WALL", "current": true})).unwrap();
+    s.execute("layer.new", &json!({"name": "A-AREA-IDEN"})).unwrap();
+    open_plan_floor(&mut s);
+    let levels = json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0, "region": L1}]);
+    s.execute("bspec.draft", &json!({"store": true, "levels": levels})).unwrap();
+    let mut spec = s.execute("bspec.get", &json!({})).unwrap()["spec"].clone();
+    spec["rooms"] = json!([{"name": "DINING", "number": "110"}, {"name": "SERVERY", "number": "120"}]);
+    spec["shells"] = json!({"Level 1": [[0.0, 0.0, 720.0, 360.0]]});
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
+    let r = s.execute("model.build", &json!({})).unwrap();
+    let list = s.execute("rooms.list", &json!({"outline": false})).unwrap();
+    let rooms = list["rooms"].as_array().unwrap();
+    // The floor inside the walls: 59' × 29' less the stub; nothing narrows between the tags, so
+    // each room is about half of it.
+    let floor = 708.0 * 348.0 / 144.0;
+    let mut total = 0.0;
+    for (number, name) in [("110", "DINING"), ("120", "SERVERY")] {
+        let room = rooms.iter().find(|x| x["number"] == json!(number)).unwrap_or_else(|| panic!("room {number}: {list} {r}"));
+        assert_eq!(room["name"], json!(name), "{list}");
+        let area = room["areaSqFt"].as_f64().unwrap();
+        assert!(area > 0.4 * floor && area < 0.6 * floor, "room {number}: {area} sf of the {floor:.0} sf floor: {list}");
+        total += area;
+    }
+    assert!(total > 0.97 * floor && total <= floor + 1.0, "the rooms cover {total} of {floor:.0} sf: {list}");
+    assert_eq!(rooms.len(), 2, "{list}");
+    assert!(r["notes"].to_string().contains("divided from the floor they share"), "{r}");
+    // The room made by dividing says how: derived, the floor divided between the tags.
+    let d = s.doc().unwrap();
+    let tags: Vec<Vec<String>> = d
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("room"))
+        .map(|e| e.common.xdata.iter().map(|t| t.value.clone()).collect())
+        .collect();
+    let derived: Vec<&Vec<String>> = tags.iter().filter(|x| x.iter().any(|t| t == "status:derived")).collect();
+    assert_eq!(derived.len(), 1, "{tags:?}");
+    assert!(derived.iter().all(|x| x.iter().any(|t| t.starts_with("basis:") && t.contains("narrowest place between their tags"))), "{tags:?}");
+    assert!(derived.iter().all(|x| x.iter().any(|t| t == "number:120")), "the room divided off is the second number's: {tags:?}");
+    let printed: Vec<String> = d
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::wallgen::made_as(e).as_deref() == Some("room"))
+        .flat_map(|e| e.common.xdata.iter().filter(|t| t.value.starts_with("printed_area_sf:")).map(|t| t.value.clone()).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(printed, ["printed_area_sf:870.00"], "the dining room's printed area");
 }
 
 /// Q6365: linework read as letters on a print (`JL TL YL KJ`, `Kkkkkkkk`) is no room's name. Read

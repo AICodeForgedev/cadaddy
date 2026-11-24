@@ -39,9 +39,11 @@ pub(crate) mod follow;
 pub(crate) mod jboxaccess;
 pub(crate) mod joinfix;
 pub(crate) mod place;
+pub(crate) mod retype;
 pub(crate) mod splices;
 pub(crate) mod supportfollow;
 pub(crate) mod supports;
+pub(crate) mod wirefollow;
 
 /// The rules data.
 const RULES: &str = include_str!("mepatoms.json");
@@ -62,11 +64,14 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{kind?: conduit|coupling|connector|elbow|bend|offset|strap|locknut|bushing|box|ring|cable|wire|breaker (a panel's, from its schedule row), a building piece (pour, rebar, mesh, tendon, anchor, chair, vapor_barrier, stud, track, plate, header, blocking, backing, sheathing, furring, joist, rim, truss, cmu, sheet, corner_bead, tape, compound, screws, batt, board, firestop, paint, flooring, base, tile, grid_main, grid_tee, wall_angle, frame, hardware_set, accessory, casework), a door or window, or a device kind (receptacle, switch, luminaire and the like), trade?: concrete|framing|drywall|insulation|firestopping|finishes|openings|specialties|masonry, item?: part of what it is bought as, size?: trade or conductor size (1\", #12, 4\" square, 5/8\", 3 5/8\"), type?: part of the type (EMT, NM 12/2, THHN, Type X), level?, room?, circuit?: panel and circuit (LP1-3), system?, made?: drawn|derived|inferred, group_by?: kind|item|size|type|level|room|circuit|system|trade|made, verify?: bool (recount every element and compare), refresh?: bool (rebuild the stored index from the elements)} → {count, length_ft, estimated (how many of them are on an estimated route), by_made: {drawn, derived, inferred} (each a total: what the documents draw, what was derived from a matching source, what a rule inferred), area_sf?, volume_cf?, volume_cy?, weight_lb?, pieces? (when an element stands for several: a box of screws, a run of chairs), rows?: [{value of the group_by dimension, count, length_ft, estimated, area_sf?, volume_cf?, volume_cy?, weight_lb?, pieces?}], from: index|recount, index_rows, ms, verify?: {count, length_ft, matches, recount_ms}}: counts of the built model's pieces from its stored index, no recompute")
             .noundo(),
         CommandSpec::new("bim.atoms.edit", "Edit Model Piece", run_edit)
-            .params("{handle, length_ft?: feet (a conduit stick, a cable, a wire: its new length), size?: text (trade size, conductor size), type?: text (material, cable type)} → {handle, kind, before: {size, type, length_ft}, after: {size, type, length_ft}, bends?: {before, after} (a stick's bends: kept where they are, its last leg longer or shorter; a length that would cut a bend off is refused), index: {rows, count}}: change one piece of a run; its 3D body and the model's count index follow"),
+            .params("{handle, length_ft?: feet (a conduit stick, a cable, a wire: its new length), size?: text (trade size, conductor size), type?: text (material, cable type: a piece of a raceway or cable takes its new type's item, as if laid with it; a type the rules do not know is refused)} → {handle, kind, before: {size, type, item, length_ft}, after: {size, type, item, length_ft}, followed: [{handle, kind, before: {type, item}, after: {type, item}}] (a stick re-typed: its couplings, connectors, straps and field bends, a coupling to a piece of another type a combination coupling), bends?: {before, after} (a stick's bends: kept where they are, its last leg longer or shorter; a length that would cut a bend off is refused), index: {rows, count}}: change one piece of a run; its 3D body and the model's count index follow"),
         CommandSpec::new("bim.chain", "Walk the Feed", run_chain)
             .params("{handle, limit?: elements (2000)} → {from, breaker?: {handle, type, trip_a, poles, load, panel, source_row} (its circuit's breaker in the panel), path: [{handle, kind, item, size, circuit}], source: {handle, kind, tag}?, upstream: [{handle, tag}] (gear above the panel), circuit?: {system, name, source} (a fire alarm element's circuit), length_ft (raceway or cable on the path)}: from a device (or any piece) back to its panel through its box, raceway or cable, then up the feeders; a fire alarm device along its own circuit's cable to the power supply or control panel that circuit leaves, then up to the panel")
             .noundo(),
     ]
+    .into_iter()
+    .chain(wirefollow::specs())
+    .collect()
 }
 
 // ─── Rules ───────────────────────────────────────────────────────────────────
@@ -1587,10 +1592,21 @@ pub(crate) fn handles_by_key(d: &Drawing, per_key: usize) -> BTreeMap<Key, Vec<S
 /// The drawing's stored index, if it has one.
 /// The raceway supports check of a built model (Q6819): every support on its stick, every end
 /// of a strapped raceway at a box with a support within its rule's distance, no raceway ending
-/// inside another's stick. `{supports, supportsOffStick, offByKind, supportsNoStick, boxEnds,
-/// boxEndsUnsupported, joinsInStick, samples, rule}`.
+/// inside another's stick; and where the trapezes stand (Q6847): no trapeze piece inside a wall's
+/// body, no rod through the floor over its storey. `{supports, supportsOffStick, offByKind,
+/// supportsNoStick, boxEnds, boxEndsUnsupported, joinsInStick, samples, rule, placement:
+/// {trapezePieces, supportsInWall, inWallByKind, rods, rodsThroughFloor, samples, rule}}`.
 pub fn support_check(d: &Drawing) -> serde_json::Value {
-    supportfollow::check(d).json()
+    let mut v = supportfollow::check(d).json();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("placement".into(), supportfollow::placement(d));
+    }
+    v
+}
+
+/// The check that every wire lies inside its run's sticks end to end (Q6851), as JSON.
+pub fn wire_check(d: &Drawing) -> serde_json::Value {
+    wirefollow::check(d).json()
 }
 
 pub(crate) fn stored(d: &Drawing) -> Option<Index> {
@@ -1656,6 +1672,11 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
         (Some(b), Ok(st)) if uid.is_none_or(|u| u == st.uid) && !std::sync::Arc::ptr_eq(b, &st.doc) => supportfollow::touched_supports(b, &st.doc),
         _ => Default::default(),
     };
+    // And the wires it made or moved itself (Q6851).
+    let hand_wires = match (before, s.state()) {
+        (Some(b), Ok(st)) if uid.is_none_or(|u| u == st.uid) && !std::sync::Arc::ptr_eq(b, &st.doc) => wirefollow::touched_wires(b, &st.doc),
+        _ => Default::default(),
+    };
     // First the boxes follow the devices the command moved (Q6725): the index takes them in.
     follow::after_command(s, before, uid);
     // Then each box the command could have changed takes its devices' circuits (Q6807).
@@ -1675,6 +1696,8 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&std::sync::Arc<Draw
     }
     // A stick laid again, made or taken away: its raceway's supports laid again on it (Q6819).
     supportfollow::after_command(s, before, &hand);
+    // A run's sticks laid again, made or taken away: its wires laid again along them (Q6851).
+    wirefollow::after_command(s, before, &hand_wires);
     // The firestops follow the crossings of the runs and rated walls it changed (Q6781).
     super::tradeatoms::firestops_after_command(s, Some(before), uid);
     let Ok(st) = s.state() else { return };
@@ -2101,9 +2124,12 @@ fn uncounted_elements(d: &Drawing, k: &str) -> Option<(String, usize)> {
 }
 
 /// The atom property values an edit can change, before and after.
+/// The kinds of piece whose item is their type's (a raceway's or a cable's pieces).
+const TYPED_ITEMS: [&str; 8] = ["conduit", "coupling", "connector", "elbow", "offset", "bend", "strap", "cable"];
+
 fn atom_view(ps: &cadaddy_doc::props::Props) -> Value {
     let t = |k: &str| ps.get(k).map(Prop::text).unwrap_or_default();
-    json!({ "size": t("size"), "type": t("type"), "length_ft": ps.get("length_ft").map(Prop::text).and_then(|v| v.parse::<f64>().ok()) })
+    json!({ "size": t("size"), "type": t("type"), "item": t("item"), "length_ft": ps.get("length_ft").map(Prop::text).and_then(|v| v.parse::<f64>().ok()) })
 }
 
 fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2153,8 +2179,24 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(z) = &size {
         ps2.set("size", Prop::new(z.clone(), user()));
     }
+    // A piece re-typed takes its new type's item, as if laid with it (Q6848).
+    let old_ty = ps.get("type").map(Prop::text).unwrap_or_default();
+    let mut followed_keys = Vec::new();
     if let Some(t) = &ty {
+        let rl = rules();
+        if retype::rule_of(t, rl).is_none() && TYPED_ITEMS.contains(&old_key.kind.as_str()) && retype::rule_of(&old_ty, rl).is_some() {
+            let known: Vec<&str> = rl.raceways.keys().chain(rl.cables.keys()).map(String::as_str).collect();
+            return Err(bad(
+                CMD,
+                format!(
+                    "the rules know no raceway or cable type `{t}`, so a {} of it could not be bought: give one of {}",
+                    old_key.kind,
+                    known.join(", ")
+                ),
+            ));
+        }
         ps2.set("type", Prop::new(t.clone(), user()));
+        followed_keys = retype::follow_type(&mut ps2, &old_ty, rl);
     }
     // A stick's body follows its new length: from its start, along its centreline, every bend
     // kept where it is (its last leg longer or shorter); a cut that would take off a bend is
@@ -2193,7 +2235,14 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((_, b2)) = &new_mesh {
         ps2.set("end", Prop::new(format!("{:.4},{:.4},{:.4}", b2.x, b2.y, b2.z), Source::computed()));
     }
-    let xdata = props::write(&e.common.xdata, &ps2);
+    // A new size or type re-types the piece's build record: what it is reported as (Q6842); a
+    // piece its new type gave a new item is reported by the item, as a build writes it (Q6848).
+    let edits: Vec<props::Entry> = [("size", &size), ("type", &ty)]
+        .into_iter()
+        .filter_map(|(k, v)| v.as_ref().map(|v| props::Entry { key: k.to_string(), prop: Prop::new(v.clone(), user()) }))
+        .collect();
+    let edits = super::bimlook::followed_edits(&edits, &ps2, &followed_keys);
+    let xdata = super::bimlook::retype_record(&props::write(&e.common.xdata, &ps2), &edits);
     let d = s.doc_mut()?;
     d.modify_entity(h, |e| {
         e.common.xdata = xdata.into();
@@ -2202,13 +2251,24 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     })
     .map_err(|err| bad(CMD, err.to_string()))?;
-    // The index: out with the old key, in with the new.
+    // A stick re-typed: its own fittings follow it.
+    let followed = if ty.is_some() { retype::follow_fittings(d, h, &old_ty, rules()) } else { Vec::new() };
+    // The index: out with the old keys, in with the new.
     let e2 = d.model.get(h).cloned();
     let mut ix = stored(d).unwrap_or_else(|| Index::of(d));
     if stored(d).is_some() {
         ix.remove(&old_key, &old_m);
         if let Some((k, m)) = e2.as_deref().and_then(counted) {
             ix.add(k, &m);
+        }
+        for f in &followed {
+            let Some(fe) = d.model.get(f.handle) else { continue };
+            if let Some((k, m)) = counted_with(fe, &f.before) {
+                ix.remove(&k, &m);
+            }
+            if let Some((k, m)) = counted(fe) {
+                ix.add(k, &m);
+            }
         }
     }
     let rows = ix.rows.len();
@@ -2221,6 +2281,7 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
         "before": before,
         "after": atom_view(&ps2),
         "bends": bends.map(|(b, a)| json!({ "before": b, "after": a })),
+        "followed": followed.iter().map(retype::Followed::json).collect::<Vec<_>>(),
         "index": { "rows": rows, "count": total },
     }))
 }

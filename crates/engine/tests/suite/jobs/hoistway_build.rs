@@ -6,7 +6,7 @@
 
 use cadaddy_engine::Session;
 use cadaddy_engine::cmd::wallgen::made_as;
-use cadaddy_engine::doc::{Drawing, Entity, EntityKind, Handle, Line};
+use cadaddy_engine::doc::{Arc, Drawing, Entity, EntityKind, Handle, Line};
 use cadaddy_engine::geom::Vec3;
 use serde_json::{Value, json};
 
@@ -34,19 +34,43 @@ const STEP: f64 = 3000.0;
 /// The shaft's clear box on each plan (inches, before the plan's x offset): 7'-4" x 5'-11".
 const CLEAR: ((f64, f64), (f64, f64)) = ((300.0, 200.0), (388.0, 271.0));
 
+/// The landing door's opening in the shaft's south wall (inches across, before the plan's x
+/// offset): 3' wide.
+const DOOR: (f64, f64) = (326.0, 362.0);
+
 /// A storey: a 40' x 30' building of 8" walls, the hoistway's 8" walls (`east`: whether its east
-/// wall is drawn) and the car drawn inside it as a 4" double outline.
-fn storey(d: &mut Drawing, ox: f64, east: bool) {
+/// wall is drawn; `door`: its south wall has the landing's door drawn, a swing door opening out)
+/// and the car drawn inside it as a 4" double outline.
+fn storey_with(d: &mut Drawing, ox: f64, east: bool, door: bool) {
     let all = [true; 4];
     sides(d, "A-WALL", (ox, 0.0), (ox + 480.0, 360.0), all);
     sides(d, "A-WALL", (ox + 8.0, 8.0), (ox + 472.0, 352.0), all);
     let ((x0, y0), (x1, y1)) = CLEAR;
-    let keep = [true, east, true, true];
+    let keep = [!door, east, true, true];
     sides(d, "A-WALL", (ox + x0 - 8.0, y0 - 8.0), (ox + x1 + 8.0, y1 + 8.0), keep);
     sides(d, "A-WALL", (ox + x0, y0), (ox + x1, y1), keep);
+    if door {
+        for y in [y0 - 8.0, y0] {
+            line_in(d, "A-WALL", (ox + x0 - if y < y0 { 8.0 } else { 0.0 }, y), (ox + DOOR.0, y));
+            line_in(d, "A-WALL", (ox + DOOR.1, y), (ox + x1 + if y < y0 { 8.0 } else { 0.0 }, y));
+        }
+        // The leaf hinged at the west jamb, open out to the landing, and its swing.
+        let hinge = (ox + DOOR.0, y0 - 8.0);
+        line_in(d, "A-DOOR", hinge, (hinge.0, hinge.1 - 36.0));
+        let h = Handle(d.handseed.max(0x100));
+        d.handseed = h.0 + 1;
+        let center = Vec3 { x: hinge.0, y: hinge.1, z: 0.0 };
+        let mut e = Entity::new(h, EntityKind::Arc(Arc { center, radius: 36.0, start: 1.5 * std::f64::consts::PI, end: 2.0 * std::f64::consts::PI }));
+        e.common.layer = "A-DOOR".into();
+        d.model.push(e);
+    }
     // The car: 4" walls, 12" off the shaft's faces.
     sides(d, "A-WALL", (ox + x0 + 12.0, y0 + 12.0), (ox + x1 - 12.0, y1 - 12.0), all);
     sides(d, "A-WALL", (ox + x0 + 16.0, y0 + 16.0), (ox + x1 - 16.0, y1 - 16.0), all);
+}
+
+fn storey(d: &mut Drawing, ox: f64, east: bool) {
+    storey_with(d, ox, east, false);
 }
 
 /// The test building, its spec stored; the session. `stray`: Level 1 draws another wall 1'-4"
@@ -252,4 +276,142 @@ HOISTWAY DEPTH 5'-11\"
     }
     assert_eq!(h["pits"], json!(1), "{h}");
     assert_eq!(h["overruns"], json!(1), "{h}");
+}
+
+/// The building with every storey's landing door drawn in the shaft's south wall: a swing door,
+/// as plans draw the hoistway's landing openings. Doors are read from the plan's door layer.
+fn building_with_landing_doors() -> Session {
+    let mut d = Drawing::default();
+    for i in 0..3 {
+        storey_with(&mut d, STEP * i as f64, true, true);
+    }
+    let mut s = Session::empty();
+    s.open_drawing(d, "Sample Floor Plan", None);
+    let ((x0, y0), (x1, y1)) = CLEAR;
+    let mut levels = Vec::new();
+    let mut circulation = Vec::new();
+    for (i, (name, elev)) in [("Level 1", 0.0), ("Level 2", 10.0), ("Level 3", 20.0), ("Roof", 30.0)].into_iter().enumerate() {
+        let ox = STEP * i as f64;
+        levels.push(json!({"name": name, "elevation_ft": elev, "height_ft": 10, "ceiling_ft": 9, "base": [ox, 0], "region": [ox - 100.0, -100, ox + 1000.0, 1000]}));
+        if i < 3 {
+            circulation.push(json!({"kind": "hoistway", "level": name, "name": "ELEV.", "at": [ox + 344.0, 237.0],
+                "rects": [[[ox + x0 + 16.0, y0 + 16.0], [ox + x1 - 16.0, y1 - 16.0]]]}));
+        }
+    }
+    let spec = json!({
+        "version": 1, "units_per_foot": 12, "stack": false,
+        "levels": levels,
+        "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "CMU-8"}, {"layer": "A-DOOR", "role": "door"}],
+        "wall_types": [{"name": "CMU-8", "thickness_in": 8}],
+        "openings": {"enabled": true, "min_ft": 1.5, "max_ft": 16.0, "door_head_ft": 7.0, "window_head_ft": 7.0, "window_sill_ft": 2.0},
+        "circulation": circulation,
+    });
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).expect("spec");
+    s
+}
+
+/// All the parts made as `part`, any level.
+fn made_any(s: &Session, part: &str) -> Vec<(Handle, [f64; 4], (f64, f64), Entity)> {
+    ["Level 1", "Level 2", "Level 3", "Roof"].iter().flat_map(|l| made(s, part, l)).collect()
+}
+
+/// Q6863: what the elevator's shop drawings draw in the hoistway is built, not the shaft alone: an
+/// entrance at every landing in the wall its landing door is drawn in (the plan's swing door
+/// there replaced, kept as the design value), the car's and the counterweight's rails the
+/// hoistway's full height at the DBG the submittal gives, the counterweight, the buffers, the pit
+/// ladder, a hall station at every landing, the hoist beam.
+#[test]
+fn the_hoistways_entrances_rails_and_equipment_are_built_from_the_shop_drawings() {
+    let mut s = building_with_landing_doors();
+    // Doors are read at the shaft: the swing doors the plan draws there.
+    let text = "--- page 3 of 9 ---\nHOISTWAY 7'-4\" x 5'-11\", PIT 4'-8\", OVERHEAD 13'-10\"\n3'-2\" CLEAR OPENING   OPENING HEIGHT 7'-1\"\nLABELS - 1-1/2 HOUR U.L.\nCAR DBG 5'-2\"\nCWT DBG 2'-1\"\nSIDE COUNTERWEIGHT\n";
+    let read = s.execute("elevator.read", &json!({"text": text})).expect("elevator.read");
+    assert_eq!(read["elevator_data"]["car_dbg_ft"], json!(62.0 / 12.0), "{read}");
+    let built = s.execute("model.build", &json!({})).expect("build");
+    let h = &built["hoistways"];
+    let eq = &h["equipment"];
+    assert_eq!(eq["elevators"], json!(1), "{eq}");
+    let el = &eq["elevator"][0];
+    // Every landing has an entrance, on the south wall its door is drawn in.
+    assert_eq!(el["landings"], json!(3), "{el}");
+    assert_eq!(el["entrances"], json!(3), "{el}");
+    assert_eq!(el["entrance_sides"], json!(["south", "south", "south"]), "{el}");
+    for (i, l) in ["Level 1", "Level 2", "Level 3"].iter().enumerate() {
+        let ox = STEP * i as f64;
+        for part in ["elevator-sill", "elevator-header", "elevator-door-panel", "elevator-frame-head", "elevator-hall-station"] {
+            assert_eq!(made(&s, part, l).len(), 1, "{l} {part}: {eq}");
+        }
+        assert_eq!(made(&s, "elevator-frame-jamb", l).len(), 2, "{l}: {eq}");
+        // The panel closes the drawn opening's middle (3'-2" clear, 1" lap each side), at the
+        // shaft's south face, from the landing floor to the opening's height.
+        let (_, b, z, e) = &made(&s, "elevator-door-panel", l)[0];
+        let mid = (DOOR.0 + DOOR.1) / 2.0;
+        assert!(near((b[0] + b[2]) / 2.0, ox + mid, 0.5) && near(b[2] - b[0], 38.0 + 2.0, 0.5), "{b:?}");
+        assert!(near(b[1], 200.0, 0.5), "{b:?}");
+        assert!(near(z.0, 120.0 * i as f64, 0.01) && near(z.1, 120.0 * i as f64 + 85.0, 0.01), "{z:?}");
+        assert!(xdata_has(e, "fire_rating") && xdata_has(e, "1-1/2 hr") && xdata_has(e, "derived"), "{:?}", e.common.xdata);
+        // The swing door the plan drew there is gone, kept on the entrance as the design value.
+        assert!(xdata_has(e, "design:landing_door"), "{:?}", e.common.xdata);
+        let doors: Vec<_> =
+            made(&s, "door", l).into_iter().filter(|(_, b, _, _)| b[1] > 150.0 && b[3] < 210.0 && b[0] > ox + 290.0 && b[2] < ox + 400.0).collect();
+        assert!(doors.is_empty(), "{l}: {doors:?}");
+    }
+    assert_eq!(eq["doorsReplaced"], json!(3), "{eq}");
+    // Four rails, each the hoistway's height: the pit floor (4'-8" under Level 1) to its ceiling
+    // (13'-10" over Level 3); the car's blades 5'-2" apart.
+    let rails = made(&s, "elevator-rail", "Level 1");
+    assert_eq!(rails.len(), 4, "{eq}");
+    let ceiling = (20.0 * 12.0) + 166.0;
+    for (_, _, z, e) in &rails {
+        assert!(near(z.0, -56.0, 0.01) && near(z.1, ceiling, 0.01), "{z:?}");
+        assert!(xdata_has(e, "length"), "{:?}", e.common.xdata);
+    }
+    assert!(near(el["rail_length_ft"].as_f64().unwrap(), (56.0 + 240.0 + 166.0) / 12.0, 0.01), "{el}");
+    let car: Vec<_> = rails.iter().filter(|r| xdata_has(&r.3, "\"value\":\"car\"")).collect();
+    assert_eq!(car.len(), 2, "{eq}");
+    let (a, b) = (car[0].1, car[1].1);
+    let gap = if a[0] < b[0] { b[0] - a[2] } else { a[0] - b[2] };
+    assert!(near(gap, 62.0, 0.01), "{gap}");
+    // Inside the shaft.
+    for (_, b, _, _) in &rails {
+        assert!(b[0] >= 300.0 - 0.01 && b[2] <= 388.0 + 0.01 && b[1] >= 200.0 - 0.01 && b[3] <= 271.0 + 0.01, "{b:?}");
+    }
+    // The counterweight between its rails, at the top of its travel; the buffers on the pit
+    // floor (two under the car, one under the counterweight); the ladder from the pit floor; the
+    // hoist beam under the hoistway's ceiling.
+    assert_eq!(made(&s, "elevator-counterweight", "Level 1").len(), 1, "{eq}");
+    let bufs = made(&s, "elevator-buffer", "Level 1");
+    assert_eq!(bufs.len(), 3, "{eq}");
+    assert!(bufs.iter().all(|(_, _, z, _)| near(z.0, -56.0, 0.01)), "{bufs:?}");
+    let ladder = made(&s, "pit-ladder", "Level 1");
+    assert_eq!(ladder.len(), 1, "{eq}");
+    assert!(near(ladder[0].2.0, -56.0, 0.01) && near(ladder[0].2.1, 48.0, 0.01), "{:?}", ladder[0].2);
+    let beam = made(&s, "hoist-beam", "Level 1");
+    assert_eq!(beam.len(), 1, "{eq}");
+    assert!(beam[0].2.1 < ceiling && beam[0].2.1 > ceiling - 24.0, "{:?}", beam[0].2);
+    // Every part answers to its hoistway.
+    for p in ["elevator-rail", "elevator-sill", "pit-ladder", "hoist-beam"] {
+        assert!(made_any(&s, p).iter().all(|x| xdata_has(&x.3, "hoistway:ELEV.")), "{p}");
+    }
+}
+
+/// With no shop drawing and no landing door drawn, each landing still gets its entrance (on the
+/// shaft's side facing the floor, the wall opened for it) and the rest of the hoistway, every
+/// part marked inferred with its trade-practice basis.
+#[test]
+fn with_no_shop_drawing_the_hoistway_equipment_follows_trade_practice() {
+    let mut s = building();
+    let built = s.execute("model.build", &json!({})).expect("build");
+    let eq = &built["hoistways"]["equipment"];
+    let el = &eq["elevator"][0];
+    assert_eq!(el["entrances"], json!(3), "{eq}");
+    assert_eq!(el["entrance_sides"], json!(["south", "south", "south"]), "{eq}");
+    assert!(eq["wallsOpened"].as_u64().unwrap() >= 3, "{eq}");
+    assert_eq!(el["rails"], json!(4), "{eq}");
+    for part in ["elevator-door-panel", "elevator-rail", "elevator-counterweight", "pit-ladder"] {
+        let all = made_any(&s, part);
+        assert!(!all.is_empty(), "{part}: {eq}");
+        assert!(all.iter().all(|x| xdata_has(&x.3, "inferred") && xdata_has(&x.3, "trade practice")), "{part}: {:?}", all[0].3.common.xdata);
+    }
+    assert!(eq["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap_or("").contains("no landing door")), "{eq}");
 }

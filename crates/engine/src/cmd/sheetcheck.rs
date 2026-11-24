@@ -316,9 +316,104 @@ pub struct SheetCorrection {
     pub not_built: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tables: Option<SheetTables>,
+    /// What each rectangle of the sheet is (Q6836): its plan views (each with its level) and the
+    /// others (a detail, a schedule, notes…), whose contents are kept out of the reading as the
+    /// rule data says for their kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub views: Option<Vec<ViewAnswer>>,
+    /// Linework (a picked rectangle or a layer) that is no wall, no device or nothing at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_linework: Option<Vec<NotLinework>>,
+    /// Point pairs between this sheet and the plan it lies on: the registration the placer takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<Registration>,
+    /// Legend symbols given from their picture: the drawing in a rectangle of this sheet is a kind
+    /// (with its mark and mounting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbols: Option<Vec<SymbolAnswer>>,
     /// Where the corrections came from: `answer`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
+    /// Who gave the last of them (`agent`, `user`, a name the caller gave, `carried`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by: String,
+    /// When (ISO 8601).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
+    /// The earlier job they were carried from (its file), for an answer carried to a revision.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub carried_from: String,
+    /// The sheet as the readers read it when the first correction was given: what a revision's
+    /// sheet must match for the answers to carry to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_as: Option<ReadAs>,
+}
+
+/// One rectangle of a sheet as an answer names it (sheet inches from the lower-left corner).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ViewAnswer {
+    pub rect: [f64; 4],
+    /// `plan`, `enlarged_plan`, `rcp`, `detail`, `section`, `elevation`, `schedule`, `legend`,
+    /// `notes`… (rule data `sheetanswers.json` `view_kinds`).
+    pub is: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Linework an answer says is not something: in a rectangle of the sheet, or on a layer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NotLinework {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    /// `wall`, `device` or `any` (rule data `not_kinds`).
+    pub not: String,
+}
+
+/// A sheet's registration onto a plan sheet, from point pairs an answer picked on both.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Registration {
+    /// The plan sheet's number.
+    pub to: String,
+    pub pairs: Vec<RegPair>,
+    /// The one view of the sheet it places (an enlarged view beside the floor plan, at its own
+    /// scale), sheet inches; none: the whole sheet. With a view, `to` may be the sheet itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<[f64; 4]>,
+}
+
+/// One matching point: on this sheet and on the plan sheet, sheet inches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RegPair {
+    pub sheet: [f64; 2],
+    pub plan: [f64; 2],
+}
+
+/// A legend symbol an answer reads off its picture.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SymbolAnswer {
+    /// The symbol's drawing on this sheet, sheet inches.
+    pub rect: [f64; 4],
+    /// The object kind its copies are (`receptacle`, `smoke_detector`).
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounting: Option<String>,
+}
+
+/// The sheet as the readers read it (before any answer).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReadAs {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub discipline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper: Option<[f64; 2]>,
 }
 
 /// Tables an answer gives for a sheet the readers could not read, as the readers produce them.
@@ -331,6 +426,13 @@ pub struct SheetTables {
     /// Legend or schedule rows by type tag: what the row says after the tag.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub legend: BTreeMap<String, String>,
+    /// Door and window schedule rows (Q6836), as the spec's schedule holds them (size, type,
+    /// frame, rating, hardware set).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opening_schedule: Vec<cadaddy_walk3d::ScheduleRow>,
+    /// Room finish schedule rows (Q6836): number, name, floor, base, walls, ceiling and its height.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) finish_schedule: Vec<super::finishsched::RoomRow>,
 }
 
 /// What a table row given in an answer names as its source.
@@ -340,11 +442,31 @@ fn answer_source(number: &str) -> String {
 
 impl SheetCorrection {
     /// Fields `other` gives replace this one's.
-    fn merge(&mut self, other: SheetCorrection) {
+    pub(crate) fn merge(&mut self, other: SheetCorrection) {
         macro_rules! take {
             ($($f:ident),*) => { $( if other.$f.is_some() { self.$f = other.$f; } )* };
         }
-        take!(kind, level, title, discipline, scale, scale_text, plan_view, not_built, tables);
+        take!(kind, level, title, discipline, scale, scale_text, plan_view, not_built, tables, views, not_linework, registration, symbols, read_as);
+        if !other.by.is_empty() {
+            self.by = other.by;
+        }
+        if !other.at.is_empty() {
+            self.at = other.at;
+        }
+        if !other.carried_from.is_empty() {
+            self.carried_from = other.carried_from;
+        }
+    }
+
+    /// The same corrections without the ones tied to where things are on the page (rectangles,
+    /// points): what carries to a revision printed on other paper.
+    pub(crate) fn without_places(mut self) -> SheetCorrection {
+        self.plan_view = None;
+        self.views = None;
+        self.not_linework = self.not_linework.map(|n| n.into_iter().filter(|x| x.rect.is_none()).collect::<Vec<_>>()).filter(|n| !n.is_empty());
+        self.registration = None;
+        self.symbols = None;
+        self
     }
 
     /// The fields it sets, for the packet and the effect line.
@@ -359,6 +481,10 @@ impl SheetCorrection {
             (self.plan_view.is_some(), "plan_view"),
             (self.not_built.is_some(), "not_built"),
             (self.tables.is_some(), "tables"),
+            (self.views.is_some(), "views"),
+            (self.not_linework.is_some(), "not_linework"),
+            (self.registration.is_some(), "registration"),
+            (self.symbols.is_some(), "symbols"),
         ] {
             if on {
                 f.push(name);
@@ -389,8 +515,23 @@ fn sheet_paper(job: &GuidedJob, number: &str) -> Option<[f64; 2]> {
     Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?])
 }
 
+/// A sheet's paper, inches (the first copy's page).
+pub(crate) fn sheet_paper_of(job: &GuidedJob, number: &str) -> Option<[f64; 2]> {
+    sheet_paper(job, number)
+}
+
+/// The page facts classify kept of a sheet (its first copy's).
+pub(crate) fn sheet_page_of<'a>(job: &'a GuidedJob, number: &str) -> Option<&'a Value> {
+    sheet_page(job, number)
+}
+
+/// The picture of a sheet's page, when classify drew one.
+pub(crate) fn sheet_picture(job: &GuidedJob, number: &str) -> Option<String> {
+    sheet_page(job, number)?.get("picture").and_then(Value::as_str).map(str::to_string)
+}
+
 /// The packet's page facts of a sheet's current copy.
-fn sheet_page<'a>(job: &'a GuidedJob, number: &str) -> Option<&'a Value> {
+pub(crate) fn sheet_page<'a>(job: &'a GuidedJob, number: &str) -> Option<&'a Value> {
     let index = job.index.as_ref()?.get("sheets")?.as_array()?;
     let sh = index.iter().find(|s| s.get("number").and_then(Value::as_str).is_some_and(|n| same_sheet(n, number)))?;
     let source = sh.get("sources").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str)?;
@@ -471,14 +612,7 @@ pub fn parse_corrections(job: &GuidedJob, answer: &Value) -> std::result::Result
                 }
                 "level" => {
                     let t = text().ok_or_else(|| format!("sheet {shown}: level must be text (like \"2\" or \"Level 2\")"))?;
-                    let code = t.strip_prefix("Level").or_else(|| t.strip_prefix("LEVEL")).map_or(t.as_str(), str::trim).to_string();
-                    if code.is_empty() || code.chars().count() > 12 || !code.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == ' ') {
-                        return Err(format!(
-                            "sheet {shown}: level '{}' is not a level code (like 2, R or B1)",
-                            t.chars().take(30).collect::<String>()
-                        ));
-                    }
-                    c.level = Some(code.to_ascii_uppercase());
+                    c.level = Some(level_code(&t).map_err(|e| format!("sheet {shown}: {e}"))?);
                 }
                 "title" => c.title = Some(text().ok_or_else(|| format!("sheet {shown}: title must be text"))?.chars().take(200).collect()),
                 "discipline" => {
@@ -515,9 +649,25 @@ pub fn parse_corrections(job: &GuidedJob, answer: &Value) -> std::result::Result
                 }
                 "not_built" => c.not_built = Some(v.as_bool().ok_or_else(|| format!("sheet {shown}: not_built must be true or false"))?),
                 "tables" => c.tables = Some(parse_tables(&number, v).map_err(|e| format!("sheet {shown}: {e}"))?),
+                "views" => {
+                    c.views = Some(super::sheetanswers::parse_views(v, sheet_paper(job, &number)).map_err(|e| format!("sheet {shown}: {e}"))?);
+                }
+                "not_linework" => {
+                    c.not_linework =
+                        Some(super::sheetanswers::parse_not_linework(v, sheet_paper(job, &number)).map_err(|e| format!("sheet {shown}: {e}"))?);
+                }
+                "registration" => {
+                    let numbers_known = |n: &str| numbers.iter().find(|x| same_sheet(x, n)).cloned();
+                    let r = super::sheetanswers::parse_registration(v, &number, sheet_paper(job, &number), &numbers_known, &|n| sheet_paper(job, n))
+                        .map_err(|e| format!("sheet {shown}: {e}"))?;
+                    c.registration = Some(r);
+                }
+                "symbols" => {
+                    c.symbols = Some(super::sheetanswers::parse_symbols(v, sheet_paper(job, &number)).map_err(|e| format!("sheet {shown}: {e}"))?);
+                }
                 other => {
                     return Err(format!(
-                        "sheet {shown}: '{}' is not a sheet field (type, level, title, discipline, scale, plan_view, not_built, tables)",
+                        "sheet {shown}: '{}' is not a sheet field (type, level, title, discipline, scale, plan_view, not_built, tables, views, not_linework, registration, symbols)",
                         other.chars().take(30).collect::<String>()
                     ));
                 }
@@ -531,9 +681,21 @@ pub fn parse_corrections(job: &GuidedJob, answer: &Value) -> std::result::Result
     Ok(out)
 }
 
+/// A level as an answer gives it (`2`, `Level 2`, `R`, `B1`) as its code, upper case.
+pub(crate) fn level_code(t: &str) -> std::result::Result<String, String> {
+    let t = t.trim();
+    let code = t.strip_prefix("Level").or_else(|| t.strip_prefix("LEVEL")).map_or(t, str::trim).to_string();
+    if code.is_empty() || code.chars().count() > 12 || !code.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == ' ') {
+        return Err(format!("level '{}' is not a level code (like 2, R or B1)", t.chars().take(30).collect::<String>()));
+    }
+    Ok(code.to_ascii_uppercase())
+}
+
 /// Table rows an answer gives, in the readers' shape, each with the answer as its source.
 fn parse_tables(number: &str, v: &Value) -> std::result::Result<SheetTables, String> {
-    let Some(o) = v.as_object() else { return Err("tables must be {panel_schedules?, fixture_schedule?, legend?}".into()) };
+    let Some(o) = v.as_object() else {
+        return Err("tables must be {panel_schedules?, fixture_schedule?, legend?, opening_schedule?, finish_schedule?}".into());
+    };
     let mut t = SheetTables::default();
     for (k, rows) in o {
         let count = rows.as_array().map_or_else(|| rows.as_object().map_or(0, serde_json::Map::len), Vec::len);
@@ -583,8 +745,30 @@ fn parse_tables(number: &str, v: &Value) -> std::result::Result<SheetTables, Str
                 }
                 t.legend = rows;
             }
+            "opening_schedule" => {
+                t.opening_schedule = serde_json::from_value(rows.clone()).map_err(|e| {
+                    format!("tables.opening_schedule: {e} (give the door and window schedules' rows: {{kind: door|window, mark, width_in?, height_in?, type?, frame?, fire_rating?, hardware?}})")
+                })?;
+                if t.opening_schedule.iter().any(|r| r.mark.trim().is_empty() || r.mark.chars().count() > 20) {
+                    return Err("tables.opening_schedule: every row needs its mark (20 characters at most)".into());
+                }
+            }
+            "finish_schedule" => {
+                t.finish_schedule = serde_json::from_value(rows.clone()).map_err(|e| {
+                    format!("tables.finish_schedule: {e} (give the room finish schedule's rows: {{number, name?, floor?, base?, walls?: [...], ceiling?, ceiling_ft?}})")
+                })?;
+                for r in &mut t.finish_schedule {
+                    if r.number.trim().is_empty() {
+                        return Err("tables.finish_schedule: every row needs its room's number".into());
+                    }
+                    r.source = answer_source(number);
+                }
+            }
             other => {
-                return Err(format!("tables: '{}' is none of panel_schedules, fixture_schedule, legend", other.chars().take(30).collect::<String>()));
+                return Err(format!(
+                    "tables: '{}' is none of panel_schedules, fixture_schedule, legend, opening_schedule, finish_schedule",
+                    other.chars().take(30).collect::<String>()
+                ));
             }
         }
     }
@@ -605,14 +789,24 @@ pub fn learned(job: &GuidedJob) -> BTreeMap<String, SheetCorrection> {
 
 /// Learn the corrections (each merged into the sheet's earlier ones) and put them into the
 /// job's sheet index. Returns the effect line.
-pub fn learn(job: &mut GuidedJob, corrections: Vec<(String, SheetCorrection)>, from: &str) -> String {
+pub fn learn(job: &mut GuidedJob, corrections: Vec<(String, SheetCorrection)>, from: &str, by: &str) -> String {
     let mut known = learned(job);
     let mut said = Vec::new();
     for (number, c) in corrections {
         said.push(format!("{number}: {}", c.fields().join(", ")));
+        // The sheet as the readers read it, before its first correction (a revision's sheet
+        // matches it for the answers to carry).
+        let read_as = known.get(&number).and_then(|k| k.read_as.clone()).unwrap_or_else(|| read_as(job, &number));
         let merged = known.entry(number.clone()).or_default();
         merged.merge(c);
         merged.source = "answer".into();
+        merged.read_as = Some(read_as);
+        if !by.is_empty() {
+            merged.by = by.chars().take(60).collect();
+        }
+        if merged.at.is_empty() || !by.is_empty() {
+            merged.at = super::guided::now_iso();
+        }
         let value = serde_json::to_string(merged).unwrap_or_default();
         job.learn_rule(&format!("{RULE_PREFIX}{number}"), &value, from, StageName::Classify);
     }
@@ -625,6 +819,23 @@ pub fn learn(job: &mut GuidedJob, corrections: Vec<(String, SheetCorrection)>, f
         }
     }
     format!("sheet index corrected ({}): the job builds on it", said.join("; "))
+}
+
+/// The sheet `number` as the readers read it: its title and discipline in the index (a sheet no
+/// answer corrected yet) and its paper.
+fn read_as(job: &GuidedJob, number: &str) -> ReadAs {
+    let sh = job
+        .index
+        .as_ref()
+        .and_then(|i| i.get("sheets"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find(|s| s.get("number").and_then(Value::as_str).is_some_and(|n| same_sheet(n, number))));
+    let corrected = |f: &str| sh.and_then(|s| s.get("corrected")).and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| x == f));
+    ReadAs {
+        title: sh.filter(|_| !corrected("title")).map(|s| str_of(s, "title").to_string()).unwrap_or_default(),
+        discipline: sh.filter(|_| !corrected("discipline")).map(|s| str_of(s, "discipline").to_string()).unwrap_or_default(),
+        paper: sheet_paper(job, number),
+    }
 }
 
 /// Put the learned corrections into the job's sheet lists (the index and the current sheets):
@@ -663,12 +874,25 @@ pub fn apply(job: &mut GuidedJob) {
             if let Some(nb) = c.not_built {
                 o.insert("not_built".into(), json!(nb));
             }
+            if let Some(views) = &c.views {
+                let plans = super::sheetanswers::plan_views(views);
+                if !plans.is_empty() {
+                    o.insert("plan_views".into(), json!(plans));
+                }
+            }
             o.insert("corrected".into(), json!(c.fields()));
         }
     }
-    // The levels: each corrected sheet on the level it shows now.
+    // The levels: each corrected sheet on the level it shows now (a sheet of several plan views
+    // given: on each view's level).
     let plan = |t: &str| matches!(t, "plan" | "enlarged_plan" | "rcp");
-    let moved: Vec<(String, Option<String>)> = job
+    let view_levels = |sh: &Value| -> Vec<String> {
+        sh.get("plan_views")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.get("level").and_then(Value::as_str)).filter(|l| !l.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let moved: Vec<(String, Vec<String>)> = job
         .index
         .as_ref()
         .and_then(|i| i.get("sheets"))
@@ -679,18 +903,30 @@ pub fn apply(job: &mut GuidedJob) {
                 .filter_map(|sh| {
                     let number = sh.get("number")?.as_str()?.to_string();
                     let kind = sh.get("type").and_then(Value::as_str).unwrap_or("");
-                    let level = sh.get("level").and_then(Value::as_str).filter(|l| !l.is_empty() && plan(kind)).map(str::to_string);
+                    let mut on: Vec<String> = view_levels(sh);
+                    if on.is_empty()
+                        && let Some(l) = sh.get("level").and_then(Value::as_str).filter(|l| !l.is_empty() && plan(kind))
+                    {
+                        on.push(l.to_string());
+                    }
+                    if !plan(kind) {
+                        on.clear();
+                    }
                     let not_built = sh.get("not_built").and_then(Value::as_bool).unwrap_or(false);
-                    Some((number, level.filter(|_| !not_built)))
+                    if not_built {
+                        on.clear();
+                    }
+                    on.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+                    Some((number, on))
                 })
                 .collect()
         })
         .unwrap_or_default();
     let Some(levels) = job.index.as_mut().and_then(|i| i.get_mut("levels")).and_then(Value::as_array_mut) else { return };
     let named = |v: &Value| v.as_str().map(str::to_string).or_else(|| v.get("sheet").and_then(Value::as_str).map(str::to_string));
-    for (number, level) in &moved {
+    for (number, on) in &moved {
         for l in levels.iter_mut() {
-            let here = l.get("name").and_then(Value::as_str).is_some_and(|n| level.as_deref().is_some_and(|lv| lv.eq_ignore_ascii_case(n)));
+            let here = l.get("name").and_then(Value::as_str).is_some_and(|n| on.iter().any(|lv| lv.eq_ignore_ascii_case(n)));
             if here {
                 continue;
             }
@@ -698,7 +934,7 @@ pub fn apply(job: &mut GuidedJob) {
                 sheets.retain(|v| !named(v).is_some_and(|n| same_sheet(&n, number)));
             }
         }
-        if let Some(level) = level {
+        for level in on {
             match levels.iter_mut().find(|l| l.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(level))) {
                 Some(l) => {
                     if let Some(sheets) = l.get_mut("sheets").and_then(Value::as_array_mut)
@@ -783,7 +1019,9 @@ pub fn levels_without_floor_plan(job: &GuidedJob) -> Vec<(String, Vec<String>)> 
             .filter(|sh| !sh.get("not_built").and_then(Value::as_bool).unwrap_or(false))
             .filter(|sh| levels_of(sh).iter().any(|l| l.eq_ignore_ascii_case(&level)))
             .collect();
-        let answered = |sh: &Value| sh.get("corrected").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x == "type" || x == "plan_view"));
+        let answered = |sh: &Value| {
+            sh.get("corrected").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x == "type" || x == "plan_view" || x == "views"))
+        };
         if !arch.iter().any(|sh| is_floor_plan_title(str_of(sh, "title")) || answered(sh)) {
             out.push((level, arch.iter().map(|sh| str_of(sh, "number").to_string()).collect()));
         }
@@ -957,6 +1195,7 @@ pub fn flags(job: &GuidedJob) -> Vec<Flag> {
         }
         // 6. a plan sheet that also prints details, sections or elevations at another scale
         if !answered(sh, "plan_view")
+            && !answered(sh, "views")
             && let Some(p) = page(sh)
         {
             let views = p.get("views").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1091,6 +1330,7 @@ pub fn write_packet(job: &GuidedJob, dir: &Path) -> Value {
                         "not_built": sh.get("not_built"),
                         "corrected": given.map(|c| json!(c)),
                         "flags": flags.iter().filter(|f| same_sheet(&f.sheet, number) && !f.sheet.is_empty()).map(|f| f.kind).collect::<Vec<_>>(),
+                        "confidence": super::sheetanswers::sheet_confidence(&flags, number, &levels_of(sh)),
                     })
                 })
                 .collect()
@@ -1100,8 +1340,11 @@ pub fn write_packet(job: &GuidedJob, dir: &Path) -> Value {
     let packet = json!({
         "about": "The job's reading of every sheet, before it builds (Q6517). Check each against its picture; correct what is wrong in one answer.",
         "coordinates": "sheet inches from the page's lower-left corner as displayed; a picture pixel (px, py) from its top-left is (px / px_per_inch, paper_h - py / px_per_inch)",
-        "answer": "job.sheets.set {\"<number>\": {type?, level?, title?, discipline?, scale? (a note like 1/4\\\" = 1'-0\\\", or drawing inches a sheet inch), plan_view? [x0, y0, x1, y1], not_built?, tables? {panel_schedules?, fixture_schedule?, legend?}}} or job.answer on the checkpoint question with that object; \"Correct\" builds on the reading as it is",
+        "answer": super::sheetanswers::ANSWER_FORM,
         "sheet_types": SHEET_TYPES,
+        "view_kinds": super::sheetanswers::view_kinds(),
+        "confidence_bar": super::sheetanswers::bar(job),
+        "below_bar": super::sheetanswers::below_bar(job),
         "sheets": sheets,
         "levels": index.and_then(|i| i.get("levels")),
         "flags": flags,
@@ -1115,7 +1358,8 @@ pub fn write_packet(job: &GuidedJob, dir: &Path) -> Value {
         "pictures": dir.to_string_lossy(),
         "sheets": packet["sheets"].as_array().map_or(0, Vec::len),
         "flags": packet["flags"].clone(),
-        "corrections": rules.iter().map(|(n, c)| json!({"sheet": n, "fields": c.fields()})).collect::<Vec<_>>(),
+        "below_bar": packet["below_bar"].clone(),
+        "corrections": rules.iter().map(|(n, c)| json!({"sheet": n, "fields": c.fields(), "by": c.by, "at": c.at})).collect::<Vec<_>>(),
     })
 }
 
@@ -1141,15 +1385,32 @@ pub fn report(job: &GuidedJob) -> Value {
         "flags": flags.iter().take(MAX_REPORTED).collect::<Vec<_>>(),
         "flags_total": flags.len(),
         "unchecked": unchecked,
-        "corrections": learned(job).iter().map(|(n, c)| json!({"sheet": n, "fields": c.fields()})).collect::<Vec<_>>(),
+        "corrections": learned(job)
+            .iter()
+            .map(|(n, c)| json!({"sheet": n, "fields": c.fields(), "by": c.by, "at": c.at, "carried_from": c.carried_from}))
+            .collect::<Vec<_>>(),
+        "confidence_bar": super::sheetanswers::bar(job),
+        "below_bar": super::sheetanswers::below_bar(job),
         "levels_not_built": levels_without_floor_plan(job).iter().map(|(l, _)| l.clone()).collect::<Vec<_>>(),
     })
 }
 
 /// The tables answers gave, every sheet's: panel schedules, fixture types and legend rows by
 /// the sheet they are of.
+/// A legend symbol given with its mark (Q6836) is a legend row of its sheet too: the mark reads as
+/// its kind and mounting.
 pub fn answered_tables(job: &GuidedJob) -> Vec<(String, SheetTables)> {
-    learned(job).into_iter().filter_map(|(n, c)| c.tables.map(|t| (n, t))).collect()
+    learned(job)
+        .into_iter()
+        .filter_map(|(n, c)| {
+            let rows = super::sheetanswers::symbol_legend_rows(c.symbols.as_deref().unwrap_or_default());
+            let mut t = c.tables.or_else(|| (!rows.is_empty()).then(SheetTables::default))?;
+            for (mark, line) in rows {
+                t.legend.entry(mark).or_insert(line);
+            }
+            Some((n, t))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1204,7 +1465,7 @@ mod tests {
         )
         .expect("good corrections");
         assert_eq!(c.len(), 3);
-        let effect = learn(&mut job, c, "Q-classify-1");
+        let effect = learn(&mut job, c, "Q-classify-1", "agent");
         assert!(effect.contains("A-2: type, level"), "{effect}");
         let i = job.index.as_ref().expect("index");
         let a2 = i["sheets"].as_array().and_then(|a| a.iter().find(|s| s["number"] == "A-2")).cloned().unwrap_or_default();
@@ -1226,7 +1487,7 @@ mod tests {
         assert!(job.rules.iter().any(|r| r.key == "sheet:A-2"), "learned as a rule");
         // A second answer adds to the sheet's corrections.
         let more = parse_corrections(&job, &json!({"A-2": {"title": "SECOND FLOOR PLAN"}})).expect("title");
-        learn(&mut job, more, "job.sheets.set");
+        learn(&mut job, more, "job.sheets.set", "agent");
         let a2 = learned(&job).get("A-2").cloned().unwrap_or_default();
         assert_eq!((a2.kind.as_deref(), a2.title.as_deref()), (Some("plan"), Some("SECOND FLOOR PLAN")));
     }
@@ -1274,6 +1535,29 @@ mod tests {
         assert_eq!(t.panel_schedules.first().map(|p| p.source.as_str()), Some("E-601 (answer, from the sheet image)"));
         assert_eq!(t.fixture_schedule.first().map(|f| f.source.as_str()), Some("E-601 (answer, from the sheet image)"));
         assert_eq!(t.legend.get("OS").map(String::as_str), Some("OCCUPANCY SENSOR"));
+        // Door, window and room finish schedule rows (Q6836).
+        let c = parse_corrections(
+            &job,
+            &json!({"E-601": {"tables": {
+                "opening_schedule": [{"kind": "door", "mark": "101A", "width_in": 36.0, "height_in": 84.0, "hardware": "HW-2"}, {"kind": "window", "mark": "W1", "sill_ft": 3.0}],
+                "finish_schedule": [{"number": "101", "name": "OFFICE", "floor": "CPT-1", "walls": ["PT-1"], "ceiling": "ACT-1", "ceiling_ft": 9.0}]
+            }}}),
+        )
+        .expect("schedules");
+        let t = c.first().and_then(|(_, c)| c.tables.clone()).unwrap_or_default();
+        assert_eq!(
+            t.opening_schedule.iter().map(|r| (r.mark.as_str(), r.hardware.as_deref())).collect::<Vec<_>>(),
+            [("101A", Some("HW-2")), ("W1", None)]
+        );
+        assert_eq!(t.finish_schedule.first().map(|r| (r.number.as_str(), r.source.as_str())), Some(("101", "E-601 (answer, from the sheet image)")));
+        for (bad, says) in [
+            (json!({"E-601": {"tables": {"opening_schedule": [{"kind": "door", "mark": ""}]}}}), "needs its mark"),
+            (json!({"E-601": {"tables": {"opening_schedule": [{"kind": "gate", "mark": "G1"}]}}}), "tables.opening_schedule"),
+            (json!({"E-601": {"tables": {"finish_schedule": [{"name": "OFFICE"}]}}}), "room's number"),
+        ] {
+            let e = parse_corrections(&job, &bad).expect_err("refused");
+            assert!(e.contains(says), "{bad} → {e}");
+        }
     }
 
     #[test]
@@ -1323,7 +1607,7 @@ mod tests {
         assert_eq!(nb, [("A-1", ""), ("A-3", NO_FLOOR_PLAN), ("E-201", "")], "the finish plan is refused, the trade plan read");
         // The answer: the finish plan is the level's plan after all (built), the trade plan left out.
         let c = parse_corrections(&job, &json!({"A-3": {"type": "plan"}, "E-201": {"not_built": true}})).expect("answer");
-        learn(&mut job, c, "Q-classify-1");
+        learn(&mut job, c, "Q-classify-1", "agent");
         let sheets: Vec<Value> = job.sheets.as_ref().and_then(|s| s["sheets"].as_array().cloned()).unwrap_or_default();
         let refs: Vec<&Value> = sheets.iter().collect();
         let out = super::super::guided::answered_regions(&job, regions, &refs, &[]);
@@ -1336,7 +1620,7 @@ mod tests {
         let mut job = job_with_index(index());
         job.sheets = Some(json!({"sheets": index()["sheets"].clone()}));
         let c = parse_corrections(&job, &json!({"A-1": {"plan_view": [1.0, 2.0, 11.0, 12.0]}})).expect("answer");
-        learn(&mut job, c, "job.sheets.set");
+        learn(&mut job, c, "job.sheets.set", "agent");
         let sheets: Vec<Value> = job.sheets.as_ref().and_then(|s| s["sheets"].as_array().cloned()).unwrap_or_default();
         let refs: Vec<&Value> = sheets.iter().collect();
         let scales = vec![SheetScale {
@@ -1365,7 +1649,7 @@ mod tests {
             }}}),
         )
         .expect("tables");
-        learn(&mut job, c, "Q-classify-1");
+        learn(&mut job, c, "Q-classify-1", "agent");
         let read = vec![
             cadaddy_walk3d::PanelSchedule { panel: "p1".into(), source: "E-601".into(), ..Default::default() },
             cadaddy_walk3d::PanelSchedule { panel: "P2".into(), source: "E-601".into(), ..Default::default() },

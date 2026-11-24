@@ -1,0 +1,42 @@
+{
+  "about": "The job's answers channel (Q6836): how sure the job is of each sheet's reading, the bar under which it asks instead of building on it, and what an answer may say a rectangle or linework is. Rule data, not job values.",
+  "confidence_bar": 0.5,
+  "flag_weights_note": "A flag the job settles or asks about itself later weighs under the bar: a plan's scale (fitted to its floor's plan or its peers at import, else the always-asked no-scale question) and a level with no floor plan (not built from finish plans, reported). A plan sheet read as no plan weighs over the bar when a level of the set has no floor plan (heavier_together): it may be that floor plan, and no later step looks for it; alone (an enlarged plans sheet typed as a schedule, whose typical-room views the job reads all the same) it is read on.",
+  "flag_weights": {
+    "plan_title_not_plan": 0.3,
+    "plan_at_paper_size": 0.4,
+    "no_floor_plan": 0.4,
+    "plan_off_scale": 0.4,
+    "mixed_sheet": 0.3,
+    "trade_plan_no_level": 0.3,
+    "table_no_rows": 0.3
+  },
+  "heavier_together": [
+    {"flag": "plan_title_not_plan", "when_set_has": "no_floor_plan", "weight": 0.6}
+  ],
+  "view_kinds": {
+    "plan": "plan",
+    "enlarged_plan": "plan",
+    "rcp": "plan",
+    "detail": "any",
+    "section": "any",
+    "elevation": "any",
+    "key_plan": "any",
+    "diagram": "any",
+    "schedule": "wall",
+    "legend": "wall",
+    "notes": "wall",
+    "title_block": "wall",
+    "other": "none"
+  },
+  "not_kinds": {
+    "wall": "its linework is no wall: straight pieces at least wall_min_sheet_in long are left out of the reading (lettering and symbols stay)",
+    "device": "nothing there is a device: lettering, blocks and pieces no bigger than device_max_sheet_in are left out (long linework stays)",
+    "any": "nothing there is building: every object is left out of the reading"
+  },
+  "wall_min_sheet_in": 0.5,
+  "device_max_sheet_in": 0.75,
+  "same_paper_in": 0.5,
+  "min_registration_pairs": 2,
+  "registration_residual_sheet_in": 0.25
+}

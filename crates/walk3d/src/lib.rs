@@ -26,6 +26,7 @@ mod openings;
 pub mod package;
 mod pick;
 pub mod pipeservice;
+pub mod raster;
 pub mod rfi;
 mod rules;
 mod sbox;
@@ -40,7 +41,9 @@ pub mod video;
 mod walker;
 pub mod walledits;
 
-pub use derive::{DeviceInfo, LevelInfo, Owner, Part, Room, Scene, Seg, Vertex, derive, derive_set, level_bases, rooms};
+pub use derive::{
+    CloudSource, DeviceInfo, LevelInfo, Owner, Part, Room, Scene, Seg, Vertex, derive, derive_set, level_bases, rooms, set_cloud_source,
+};
 pub use doors::DoorLeaf;
 pub use ground::Ground;
 pub use levels::{Datum, DatumKind, LevelNote, ShaftMark, ShaftRun, SheetLink};

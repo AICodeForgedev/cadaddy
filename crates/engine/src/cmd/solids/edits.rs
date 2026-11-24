@@ -293,10 +293,10 @@ fn run_solidedit(s: &mut Session, p: &Value) -> Result<Value> {
             let dist =
                 p.get("distance").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("solidedit", "`distance` is required"))?;
             let tags: Vec<u64> = faces.iter().map(|f| found(&so, *f).map(|x| x.0)).collect::<Result<_>>()?;
-            let mut done: Vec<(u32, u32)> = Vec::new();
+            let mut done: Vec<u64> = Vec::new();
             for t in tags {
-                // The faces of a cylinder are found in parts; each face once.
-                let key = (cadaddy_doc::tag_leaf(t), cadaddy_doc::tag_face(t).min(2));
+                // A cylinder's wall is found in parts; each face once, every face of a box.
+                let key = so.whole_face(t);
                 if done.contains(&key) {
                     continue;
                 }
@@ -530,7 +530,8 @@ impl Interactive for SliceM {
             return Prompt::new("Select objects to slice", Accept::SELECT);
         }
         if self.plane.is_some() {
-            return Prompt::new("Specify a point on desired side or [keep Both sides]", Accept::POINT).kw(&["Both"]).default("Both");
+            // Typed `x,y,z` keeps its height: the way to keep the top of an XY slice.
+            return Prompt::new("Specify a point on desired side or [keep Both sides]", Accept::POINT).kw(&["Both"]).default("Both").point3();
         }
         match (self.named, self.first) {
             // A typed point here would lose its Z: the plane's level is asked for as a number.
@@ -565,8 +566,9 @@ impl Interactive for SliceM {
         if self.plane.is_some() {
             return match i {
                 Input::Point(p) => self.run(s, json!([p.x, p.y, 0.0])),
-                Input::Enter => self.run(s, json!("both")),
-                Input::Keyword(_) | Input::Text(_) => self.run(s, json!("both")),
+                Input::Point3(p) => self.run(s, json!([p.x, p.y, p.z])),
+                Input::Enter | Input::Keyword(_) => self.run(s, json!("both")),
+                // Anything else is asked again, never taken as "both".
                 _ => Ok(Step::Continue),
             };
         }

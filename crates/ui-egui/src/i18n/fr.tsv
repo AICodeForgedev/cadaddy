@@ -1472,6 +1472,7 @@
 	Point Light	Lumière ponctuelle
 	Spotlight	Projecteur
 	Distant Light	Lumière distante
+	Area Light	Lumière surfacique
 	Change Lights	Modifier les lumières
 	Section Plane	Plan de coupe
 	Live Section	Coupe active
@@ -2594,6 +2595,7 @@
 	Link 4D Task	Lier une tâche 4D
 	4D State at a Date	État 4D à une date
 	Export 4D Video	Exporter la vidéo 4D
+	Export Tour Video	Exporter la vidéo de la visite
 	Clear 4D Schedule	Effacer le planning 4D
 	Import Schedule...	Importer un planning...
 	Export Video...	Exporter la vidéo...
@@ -3316,3 +3318,31 @@
 	Conduit Runs	Tronçons de conduit
 	Conduit Run Edits	Modifications de tronçons de conduit
 	Read Slab and Foundation Design	Lire la conception de la dalle et des fondations
+	Multiple Insert	Insertion multiple
+	List Job Questions	Lister les questions de la tâche
+	Review Job Sheet Reading	Vérifier la lecture d'une feuille de la tâche
+	Save changes to block "{name}"?	Enregistrer les modifications du bloc « {name} » ?
+	Enter number of rows (---)	Entrez le nombre de rangées (---)
+	Enter number of columns (|||)	Entrez le nombre de colonnes (|||)
+	Enter distance between rows or specify unit cell (---)	Entrez la distance entre les rangées ou spécifiez une cellule unité (---)
+	Specify distance between columns (|||)	Spécifiez la distance entre les colonnes (|||)
+	Specify X scale factor	Spécifiez le facteur d'échelle X
+	Enter X scale factor, specify opposite corner	Entrez le facteur d'échelle X, spécifiez le coin opposé
+	Specify Z scale factor or	Spécifiez le facteur d'échelle Z ou
+	Specify included angle for arc	Spécifiez l'angle inclus de l'arc
+	The object is minserted.	L'objet est une insertion multiple.
+	Enter choice, 1 to 5	Entrez un choix, de 1 à 5
+	Enter denominator of smallest fraction to display	Entrez le dénominateur de la plus petite fraction à afficher
+	Enter number of digits to right of decimal point (0 to 8)	Entrez le nombre de décimales (0 à 8)
+	Enter number of fractional places for display of angles (0 to 8)	Entrez le nombre de décimales des angles (0 à 8)
+	Measure angles clockwise?	Mesurer les angles dans le sens horaire ?
+	Invalid choice.	Choix non valide.
+	Requires an integer value.	Nécessite un nombre entier.
+	Requires valid numeric angle or two points.	Nécessite un angle numérique valide ou deux points.
+	The Block Editor is already editing "{current}".	L'éditeur de blocs modifie déjà « {current} ».
+	Fonts AutoCAD on Windows doesn't have: {list}.{hint}	Polices absentes d'AutoCAD sous Windows : {list}.{hint}
+	 SAVEAS with portableFonts writes Windows fonts for those that have one.	 SAVEAS avec portableFonts écrit des polices Windows pour celles qui en ont une.
+	Read Accessory and Casework Schedules	Lire les tableaux des accessoires et des meubles intégrés
+	`plane` is xy, yz or zx	`plane` vaut xy, yz ou zx
+	give `axis` or `plane`, not both	donnez `axis` ou `plane`, pas les deux
+	Rewire Run	Recâbler le tracé

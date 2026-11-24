@@ -470,3 +470,120 @@ fn the_overlay_checks_each_symbol_where_the_job_placed_its_sheet() {
     assert!((missing.len() as u64) * 2 < checked, "most symbols find their devices: {} missing of {checked} checked", missing.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Q6684: a device the job places from a mark printed by its symbol keeps that mark as its tag
+/// (the field Validate's tags check reads), with its sheet as the source: no "expected tag X,
+/// found tag (none)" for a mark the plan prints.
+#[test]
+fn a_device_placed_from_a_printed_mark_keeps_it_as_its_tag() {
+    let _g = serial();
+    hooks();
+    let dir = job_folder("tags", &["A-101", "E-201"]);
+    let mut s = Session::new();
+    let st =
+        s.execute("job.start", &json!({"pdfs": dir.display().to_string(), "goal": "takeoff", "auto": true, "checkpoint": false})).expect("job.start");
+    assert_eq!(st["done"], json!(true), "{st}");
+    assert!(count(&summary(&mut s), "device") > 0, "the job built devices");
+    let r = s.execute("bim.validate", &json!({"checks": ["tags"], "limit": 2000})).expect("validate");
+    let failures = r["failures"].as_array().expect("failures");
+    let untagged: Vec<&Value> = failures.iter().filter(|f| f["rule"] == "wrong_tag" && f["found"] == "tag (none)").collect();
+    assert!(
+        untagged.is_empty(),
+        "{} devices placed from a printed mark have no tag: {:#}",
+        untagged.len(),
+        untagged.first().map_or(&Value::Null, |f| *f)
+    );
+    assert!(r["checked"]["tags"].as_u64().unwrap_or(0) > 0, "{r:#}");
+    // The tag is the element's own property, its source the sheet it was read on.
+    let d = s.doc().expect("doc");
+    let tagged: Vec<(String, String)> = d
+        .model
+        .iter()
+        .filter(|e| made_as(e).as_deref() == Some("device"))
+        .filter_map(|e| {
+            let ps = cadaddy_engine::doc::props::read(&e.common.xdata);
+            let tag = ps.get("tag")?;
+            Some((tag.text(), tag.source.doc.clone().unwrap_or_default()))
+        })
+        .collect();
+    assert!(!tagged.is_empty(), "the job's devices carry their printed marks as tags");
+    assert!(tagged.iter().all(|(t, src)| !t.trim().is_empty() && src == "E-201"), "{tagged:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The provenance check's failures of `bim.validate`, and how many elements it checked.
+fn provenance_failures(s: &mut Session) -> (u64, Vec<Value>) {
+    let r = s.execute("bim.validate", &json!({"checks": ["provenance"], "limit": 2000})).expect("validate");
+    let fs: Vec<Value> = r["failures"].as_array().cloned().unwrap_or_default().into_iter().filter(|f| f["check"] == "provenance").collect();
+    (r["checked"]["provenance"].as_u64().unwrap_or(0), fs)
+}
+
+/// Q6682: every device a guided job places carries a status Validate reads (the build's mark:
+/// drawn is fixed, derived or inferred is rule), set where its source is. Before, each one read
+/// "a source but no status" and the provenance check failed every element of every set.
+#[test]
+fn every_device_the_job_places_carries_a_status_validate_reads() {
+    let _g = serial();
+    hooks();
+    let dir = job_folder("status", &["A-101", "E-201"]);
+    let mut s = Session::new();
+    let st =
+        s.execute("job.start", &json!({"pdfs": dir.display().to_string(), "goal": "takeoff", "auto": true, "checkpoint": false})).expect("job.start");
+    assert_eq!(st["done"], json!(true), "{st}");
+    let devices = count(&summary(&mut s), "device");
+    assert!(devices > 0, "the job built devices");
+    let (checked, fs) = provenance_failures(&mut s);
+    assert!(checked >= devices, "every placed device is checked: {checked} of {devices}");
+    let unmarked: Vec<&Value> = fs.iter().filter(|f| f["rule"] == "no_status" || f["rule"] == "untraced").collect();
+    assert!(
+        unmarked.is_empty(),
+        "{} of {checked} placed elements have no status: {:#}",
+        unmarked.len(),
+        unmarked.first().map_or(&Value::Null, |f| *f)
+    );
+    assert!(fs.is_empty(), "each placed device's status agrees with its source: {fs:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Q6682: Validate reads a built element's status from its build mark. A drawn device is fixed and
+/// its sheet the source; one a rule laid in (inferred, its basis why) is rule and needs no sheet;
+/// a drawn one whose sheet is lost is "fixed with no source", never "no status".
+#[test]
+fn validate_reads_a_built_elements_status_from_its_build_mark() {
+    use cadaddy_engine::doc::{RawTag, props};
+    let _g = serial();
+    let Set { mut s, .. } = set(None);
+    read(&mut s, json!({"preview": false}));
+    let symbol = json!({"sheet": "E-101", "level": "L1", "kind": "receptacle", "at": [5.0, 1.0]});
+    s.execute("bim.prints", &json!({"prints": {"symbols": [symbol]}})).expect("prints");
+    let (checked, fs) = provenance_failures(&mut s);
+    assert_eq!(checked, 6, "the six read devices are checked");
+    assert!(fs.is_empty(), "drawn devices read off their sheets are fixed, their sheet the source: {fs:#?}");
+
+    let mut devices: Vec<Handle> = s.doc().expect("doc").model.iter().filter(|e| made_as(e).as_deref() == Some("device")).map(|e| e.handle).collect();
+    devices.sort();
+    let (Some(&inferred), Some(&lost)) = (devices.first(), devices.get(1)) else { panic!("two devices: {devices:?}") };
+    let d = s.doc_mut().expect("doc");
+    let without_sheet = |x: &[RawTag]| {
+        let mut ps = props::read(x);
+        ps.remove("sheet");
+        props::write(x, &ps)
+    };
+    d.modify_entity(inferred, |e| {
+        let mut x = without_sheet(&e.common.xdata);
+        // The build's mark goes in its own group (up to the next application's tags).
+        let at = x.iter().position(|t| t.code == 1001 && t.value == cadaddy_engine::cmd::wallgen::APP).expect("build tags");
+        let end = x.iter().skip(at + 1).position(|t| t.code == 1001).map_or(x.len(), |k| at + 1 + k);
+        x.insert(end, RawTag { code: 1000, value: "basis:R-1: one every 12 ft of wall (made-up spacing rule)".into() });
+        x.insert(end, RawTag { code: 1000, value: "status:inferred".into() });
+        e.common.xdata = x.into();
+    })
+    .expect("mark inferred");
+    d.modify_entity(lost, |e| e.common.xdata = without_sheet(&e.common.xdata).into()).expect("lose the sheet");
+    let (checked, fs) = provenance_failures(&mut s);
+    assert_eq!(checked, 6);
+    assert_eq!(fs.len(), 1, "only the drawn device with no sheet fails: {fs:#?}");
+    let f = &fs[0];
+    assert_eq!((f["rule"].as_str(), f["element"].as_str()), (Some("no_source"), Some(lost.hex().as_str())), "{f:#}");
+    assert_eq!(f["found"], "fixed with no source", "{f:#}");
+}

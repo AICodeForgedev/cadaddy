@@ -20,6 +20,12 @@
 //! - **E-GEAR-SIZE**: the model's enclosure (its built box: height, width, depth) against the
 //!   submittal's, re-read from the job's gear submittals when they are on this machine, else as the
 //!   build recorded it (`BOX`, citing the submittal).
+//! - **E-GEAR-BATH** (NEC 240.24(E), the code's words and the bathroom's fixtures as data in
+//!   `coderules.json` E-OCPD-BATH): a panel or load center in a guest room, guest suite or dwelling
+//!   unit (the rule's `code` rooms, a typical unit) whose front — the side it faces, out from its
+//!   face — is in a bathroom fails, with that side and the fixtures that make the space one as
+//!   evidence ([`super::bathgear`]: a basin and a toilet, urinal, tub or shower on the fixtures the
+//!   plans draw, no wall or door between); only fixtures at their tags, or a split bath, unsure.
 //!
 //! The build's own `conflict` review items about gear come in as `conflict` findings (source
 //! `build`). Packets for areas holding gear carry each piece's facts, its gear submittal pages,
@@ -41,8 +47,12 @@ use super::validate_rules::Effective;
 pub const SPACE: &str = "E-GEAR-SPACE";
 pub const FILL: &str = "E-GEAR-FILL";
 pub const SIZE: &str = "E-GEAR-SIZE";
+/// NEC 240.24(E): no panel's front in a bathroom of a guest room or dwelling ([`super::bathgear`]).
+pub const BATH: &str = "E-GEAR-BATH";
 /// The verdicts the gear rules give.
 pub const VERDICTS: [&str; 4] = ["pass", "fail", "unsure", "conflict"];
+/// The verdicts E-GEAR-BATH gives.
+pub const BATH_VERDICTS: [&str; 3] = ["pass", "fail", "unsure"];
 
 /// Gear checked per screen, at most.
 const MAX_GEAR: usize = 5_000;
@@ -399,6 +409,9 @@ pub(crate) struct Space {
     pub need_in: [f64; 2],
     pub blocked_by: Option<String>,
     pub front: &'static str,
+    /// The front face's middle and the way it faces (a unit vector), feet.
+    pub front_at: [f64; 2],
+    pub out: [f64; 2],
     pub doors: Vec<Value>,
     pub why: String,
 }
@@ -585,6 +598,11 @@ pub(crate) fn working_space(
         need_in: need_in.unwrap_or([0.0, 0.0]),
         blocked_by: if clear_in < REACH_FT * 12.0 { blocked_by } else { None },
         front,
+        front_at: g.at(0.0, sign * g.hd),
+        out: {
+            let v = g.v();
+            [v[0] * sign, v[1] * sign]
+        },
         doors: door_json,
         why,
     }
@@ -636,6 +654,9 @@ pub(crate) struct ClearFace {
     /// there was fine).
     pub was_ducted: bool,
     pub now_clear_in: f64,
+    /// Where it was read its front was in a bathroom of a guest room or dwelling (NEC 240.24(E)):
+    /// what made it one.
+    pub was_in_bathroom: Option<String>,
 }
 
 /// What a panel needs in front of it, for [`clear_face`].
@@ -647,6 +668,9 @@ pub(crate) struct FaceNeed {
     /// The ducts' and pipes' paths (feet) low enough to pass through its dedicated space (its
     /// footprint to 6 ft over it): a face with none over it is taken before one with one.
     pub overhead: Vec<Vec<[f64; 2]>>,
+    /// Its room is one NEC 240.24(E) covers (a guest room, a dwelling): the bathroom fixtures
+    /// near it (drawing units); no face whose front is in a bathroom is taken.
+    pub bath: Option<super::bathgear::Near>,
 }
 
 /// How far along a wall a panel is looked for either way, in steps of [`FACE_STEP_IN`].
@@ -674,9 +698,11 @@ fn piece_obstacle(handle: cadaddy_doc::Handle, poly: &[Vec2], z: [f64; 2], floor
 
 /// A panel whose place (lettering, a proposal: not a located symbol) leaves it no working space,
 /// stands it on no wall (a panelboard hangs on one; no wall within the build's reach of where
-/// it was read), or puts a duct or pipe through its dedicated space (NEC 110.26(E)): the wall
-/// face near where it was read, in its own room, that has its working space. Nearest first, sound
-/// over unsure; for a duct, only a face with none over it and space as good. `None` when its own
+/// it was read), puts a duct or pipe through its dedicated space (NEC 110.26(E)), or puts its
+/// front in a bathroom of a guest room or dwelling (NEC 240.24(E), `need.bath`): the wall face
+/// near where it was read, in its own room, that has its working space and whose front is in no
+/// such bathroom (never taken, whatever else it has). Nearest first, sound over unsure; for a
+/// duct, only a face with none over it and space as good. `None` when its own
 /// place is on a wall and fails neither, or no face does better. Plan coordinates
 /// (drawing units): the walls' pieces where the plans draw them, `others` and `doors` in feet.
 #[allow(clippy::too_many_arguments)]
@@ -728,6 +754,22 @@ pub(crate) fn clear_face(
     };
     // Its place now: as the build would put it.
     let own: Vec<super::propfill::WallPiece> = here.iter().map(|p| (*p).clone()).collect();
+    // A face whose front is in a bathroom (its room one NEC 240.24(E) covers): the fixtures seen
+    // from where someone stands at it, no wall or door between (drawing units).
+    let barriers: Vec<super::bathgear::Barrier> = if need.bath.is_some() {
+        let mut b: Vec<super::bathgear::Barrier> =
+            here.iter().flat_map(|(_, _, poly, _)| super::bathgear::outline_sides(&poly.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>())).collect();
+        b.extend(doors.iter().flat_map(|d| super::bathgear::box_sides([d.min[0] * upf, d.min[1] * upf], [d.max[0] * upf, d.max[1] * upf])));
+        b
+    } else {
+        Vec::new()
+    };
+    let in_bath = |mid: Vec2, out: Vec2| -> Option<super::bathgear::Found> {
+        let b = need.bath.as_ref()?;
+        let front = mid + out * (dp / 2.0 + b.rule.front_in.max(0.0) * inch);
+        let blocked = |p: [f64; 2], q: [f64; 2]| super::bathgear::through(p, q, &barriers, upf);
+        super::bathgear::bathroom_at([front.x, front.y], &e.level, &b.fixtures, &b.rule, upf, &super::guided::same_storey, &blocked)
+    };
     // On no wall: any face of its room within the working space's reach (the room keeps it home).
     let rank_of = |verdict: &str| match verdict {
         "pass" => Some(2u8),
@@ -736,17 +778,20 @@ pub(crate) fn clear_face(
     };
     // Under a duct with its space: only a face as sound and with none over it, anywhere in its
     // room (the room keeps it home).
-    let (was, face_reach, ducted_floor) = match super::propfill::wall_face(&own, &e.level, read_at, reach, Some(z_mid)) {
+    // In a bathroom with its space: any face not in one, in its room (else the wall's other face).
+    let (was, face_reach, ducted_floor, was_wet) = match super::propfill::wall_face(&own, &e.level, read_at, reach, Some(z_mid)) {
         Some(now) => {
-            let (_, here_box) = box_on(now.at, now.along, now.out);
+            let (here_mid, here_box) = box_on(now.at, now.along, now.out);
             let was = space(&here_box);
+            let wet = in_bath(here_mid, now.out).map(|f| format!("{}: {}", need.bath.as_ref().map_or("", |b| b.why_room.as_str()), f.why));
             match rank_of(was.verdict) {
-                None => (Some(was.clear_in), reach, None),
-                Some(r) if ducted(&here_box) && room.is_some() => (Some(was.clear_in), REACH_FT * upf, Some(r)),
+                None => (Some(was.clear_in), reach, None, wet),
+                Some(_) if wet.is_some() => (Some(was.clear_in), if room.is_some() { REACH_FT * upf } else { reach }, None, wet),
+                Some(r) if ducted(&here_box) && room.is_some() => (Some(was.clear_in), REACH_FT * upf, Some(r), None),
                 Some(_) => return None,
             }
         }
-        None if room.is_some() => (None, REACH_FT * upf, None),
+        None if room.is_some() => (None, REACH_FT * upf, None, None),
         None => return None,
     };
     let mut best: Option<(u8, f64, ClearFace)> = None;
@@ -812,6 +857,9 @@ pub(crate) fn clear_face(
                 }
                 let ws = space(&obb);
                 let Some(sound) = rank_of(ws.verdict) else { continue };
+                if in_bath(mid, out).is_some() {
+                    continue;
+                }
                 let under = ducted(&obb);
                 if ducted_floor.is_some_and(|f| under || sound < f) {
                     continue;
@@ -832,6 +880,7 @@ pub(crate) fn clear_face(
                             was_clear_in: was,
                             was_ducted: ducted_floor.is_some(),
                             now_clear_in: ws.clear_in,
+                            was_in_bathroom: was_wet.clone(),
                         },
                     ));
                 }
@@ -1238,19 +1287,51 @@ fn ceiling_at(cx: &Ctx, level: &str, at: [f64; 2]) -> Option<(f64, String)> {
     cx.sp.level(level).map(|l| l.ceiling_ft).filter(|h| h.is_finite() && *h > 0.0).map(|h| (h, format!("level {level}'s ceiling")))
 }
 
-/// Check every piece of gear in scope (E-GEAR-SPACE, E-GEAR-FILL, E-GEAR-SIZE).
-pub(crate) fn check(cx: &Ctx, space: Option<&Effective>, fill: Option<&Effective>, size: Option<&Effective>) -> Checked {
+/// The side a face looks to on the plan (its unit direction): `plan east` and so on, by its larger
+/// part.
+fn plan_side(out: [f64; 2]) -> &'static str {
+    match (out[0].abs() >= out[1].abs(), out[0] >= 0.0, out[1] >= 0.0) {
+        (true, true, _) => "plan east (+x)",
+        (true, false, _) => "plan west (-x)",
+        (false, _, true) => "plan north (+y)",
+        (false, _, false) => "plan south (-y)",
+    }
+}
+
+/// Check every piece of gear in scope (E-GEAR-SPACE, E-GEAR-FILL, E-GEAR-SIZE, E-GEAR-BATH).
+pub(crate) fn check(cx: &Ctx, space: Option<&Effective>, fill: Option<&Effective>, size: Option<&Effective>, bath: Option<&Effective>) -> Checked {
     let mut out = Checked::default();
-    if space.is_none() && fill.is_none() && size.is_none() {
+    if space.is_none() && fill.is_none() && size.is_none() && bath.is_none() {
         return out;
     }
     let (gear, not) = placed(cx.d, cx.sp, cx.frame);
     for (_, why) in &not {
-        for id in [space.map(|_| SPACE), fill.map(|_| FILL), size.map(|_| SIZE)].into_iter().flatten() {
+        for id in [space.map(|_| SPACE), fill.map(|_| FILL), size.map(|_| SIZE), bath.map(|_| BATH)].into_iter().flatten() {
             *out.unmeasured.entry(id.to_string()).or_default().entry(why.clone()).or_default() += 1;
         }
     }
-    let (obstacles, doors) = if space.is_some() { level_things(cx, &gear) } else { (BTreeMap::new(), BTreeMap::new()) };
+    let (obstacles, doors) = if space.is_some() || bath.is_some() { level_things(cx, &gear) } else { (BTreeMap::new(), BTreeMap::new()) };
+    // E-GEAR-BATH: the code's bathroom (rules data), its fixtures on the plan (feet), the walls and
+    // doors that close a space, and the typical units.
+    let bath_code = super::bathgear::code();
+    let bath = bath.filter(|r| r.rule.code.is_some() && bath_code.bathroom.is_some());
+    let wet: Vec<super::bathgear::Wet> = match (bath, bath_code.bathroom.as_ref()) {
+        (Some(_), Some(b)) => super::bathgear::fixtures(cx.sp, b, &|lv, p| cx.frame.to_ft_on(lv, Vec2::new(p[0], p[1]))),
+        _ => Vec::new(),
+    };
+    let barriers: BTreeMap<String, Vec<super::bathgear::Barrier>> = if bath.is_some() {
+        let mut m: BTreeMap<String, Vec<super::bathgear::Barrier>> = BTreeMap::new();
+        for (lv, list) in &obstacles {
+            m.entry(lv.clone()).or_default().extend(list.iter().filter(|o| o.what.starts_with("wall ")).map(|o| (o.a, o.b, o.half_ft)));
+        }
+        for (lv, list) in &doors {
+            m.entry(lv.clone()).or_default().extend(list.iter().flat_map(|d| super::bathgear::box_sides(d.min, d.max)));
+        }
+        m
+    } else {
+        BTreeMap::new()
+    };
+    let units = if bath.is_some() { super::validate_prescreen::Units::of(cx.d) } else { super::validate_prescreen::Units::default() };
     let code = super::coderules::rules().into_iter().find(|r| r.id == "E-WORKSPACE").unwrap_or_default();
     let tables = super::gear::Rules::of(cx.sp);
     let systems: BTreeMap<String, MepKind> = cx.sp.mep.systems.iter().map(|s| (s.name.to_ascii_lowercase(), s.kind)).collect();
@@ -1435,6 +1516,86 @@ pub(crate) fn check(cx: &Ctx, space: Option<&Effective>, fill: Option<&Effective
                 format!("{} through it, {} at an unknown height", through.len(), unknown.len()),
                 json!({"zone_top_in": r2(top), "through": through, "unknown_height": unknown}),
             );
+        }
+        // ---- E-GEAR-BATH
+        if let (Some(r), Some(rule), Some(scope)) = (bath, bath_code.bathroom.as_ref(), bath.and_then(|r| r.rule.code.as_ref()))
+            && super::bathgear::covers(&bath_code, &g.e.kind)
+        {
+            // Its front: the face away from the wall it is on, and where someone stands at it.
+            let lv = g.level.to_ascii_lowercase();
+            let mine: Vec<Obstacle> = obstacles
+                .get(&lv)
+                .map(|v| v.iter().filter(|o| !o.what.eq_ignore_ascii_case(&format!("equipment {tag}"))).cloned().collect())
+                .unwrap_or_default();
+            let ws = working_space(
+                &g.obb,
+                gear_need(cx.sp, g.e, &code),
+                code.width_in.unwrap_or(30.0),
+                code.height_in.unwrap_or(78.0).max(g.z_in[1]),
+                &mine,
+                doors.get(&lv).map_or(&[][..], Vec::as_slice),
+                area.and_then(|a| a.number.as_deref()),
+            );
+            let step = rule.front_in.max(0.0) / 12.0;
+            let front = [ws.front_at[0] + ws.out[0] * step, ws.front_at[1] + ws.out[1] * step];
+            // The room it is worked from: the one its front stands in, else its own, else the
+            // nearest within a foot (a panel set in a wall is in no room's outline).
+            let level_areas: Vec<&Area> = cx.areas.iter().filter(|a| a.level.eq_ignore_ascii_case(&g.level)).collect();
+            let home = level_areas
+                .iter()
+                .copied()
+                .find(|a| a.outline.len() >= 3 && point_in(&a.outline, front))
+                .or(area)
+                .or_else(|| super::validate_packet::home_of(&level_areas, at).and_then(|i| level_areas.get(i).copied()));
+            let covers_area = |a: &Area| super::validate_tr::required_in(scope, a, units.get(&a.level, a.number.as_deref()), None);
+            // A bathroom traced as a room of its own: the unit room beside it that the code covers.
+            let beside = |a: &Area| -> Option<String> {
+                let name = a.name.as_deref().filter(|n| super::bathgear::names_bath(rule, n))?;
+                level_areas
+                    .iter()
+                    .filter(|o| o.id != a.id)
+                    .filter(|o| super::bathgear::off_outline(&o.outline, g.obb.c) <= rule.reach_ft)
+                    .find_map(|o| covers_area(o))
+                    .map(|w| format!("a bathroom ({name}) of the unit beside it: {w}"))
+            };
+            match home.map(|a| covers_area(a).or_else(|| beside(a))) {
+                None => {
+                    *out.unmeasured
+                        .entry(BATH.to_string())
+                        .or_default()
+                        .entry("not in a room: whether NEC 240.24(E) covers it isn't known".into())
+                        .or_default() += 1
+                }
+                Some(None) => {}
+                Some(Some(why_room)) => {
+                    let walls = barriers.get(&lv).map_or(&[][..], Vec::as_slice);
+                    let blocked = |p: [f64; 2], q: [f64; 2]| super::bathgear::through(p, q, walls, 1.0);
+                    let found = super::bathgear::bathroom_at(front, &g.level, &wet, rule, 1.0, &super::guided::same_storey, &blocked);
+                    let side = plan_side(ws.out);
+                    let (verdict, issue, found_words) = match &found {
+                        Some(f) if f.sure => {
+                            ("fail", format!("{tag} faces {side} into a bathroom: {}", f.why), "its front in a bathroom".to_string())
+                        }
+                        Some(f) => ("unsure", format!("{tag} faces {side}: {}", f.why), "its front maybe in a bathroom".to_string()),
+                        None => ("pass", format!("{tag}'s front ({side}) is in no bathroom"), "its front in no bathroom".to_string()),
+                    };
+                    push(
+                        BATH,
+                        r,
+                        "bathroom",
+                        verdict,
+                        issue,
+                        format!("no overcurrent device in a bathroom of a guest room or dwelling ({}): {why_room}", scope.cite),
+                        found_words,
+                        json!({
+                            "faces": side, "front": ws.front, "face_at": pt([r2(ws.front_at[0]), r2(ws.front_at[1])]),
+                            "stands_at": pt([r2(front[0]), r2(front[1])]), "worked_from": home.map(|a| a.id.clone()), "covered_because": why_room,
+                            "bathroom": found.as_ref().map(|f| f.evidence()), "why": found.as_ref().map(|f| f.why.clone()),
+                            "definition": rule.definition, "code": scope.cite,
+                        }),
+                    );
+                }
+            }
         }
         // ---- E-GEAR-SIZE
         if let Some(r) = size {
@@ -2226,7 +2387,7 @@ mod tests {
     }
 
     fn need(recessed: bool) -> FaceNeed {
-        FaceNeed { need_in: Some([36.0, 36.0]), width_in: 30.0, height_in: 78.0, recessed, overhead: Vec::new() }
+        FaceNeed { need_in: Some([36.0, 36.0]), width_in: 30.0, height_in: 78.0, recessed, overhead: Vec::new(), bath: None }
     }
 
     #[test]
@@ -2239,6 +2400,68 @@ mod tests {
         assert_eq!(f.wall, cadaddy_doc::Handle(1), "{f:?}");
         assert!((f.max[0] - 104.2).abs() < 1e-6 && (f.min[0] - 100.2).abs() < 1e-6, "flush with the east face: {f:?}");
         assert!(f.was_clear_in.is_some_and(|c| c < 36.0) && f.now_clear_in >= 36.0, "{f:?}");
+    }
+
+    /// A guest unit's bath (west of a 4" partition at x 100, inside 0..100 x 0..120) with its
+    /// lavatory and water closet; the bedroom east of the partition.
+    fn guest_bath(drawn: bool) -> (Vec<super::super::propfill::WallPiece>, super::super::bathgear::Near) {
+        use super::super::bathgear::{Near, Role, Wet};
+        let walls = vec![
+            piece(1, [100.0, -6.0], [104.0, 200.0]),
+            piece(2, [-6.0, -6.0], [0.0, 126.0]),
+            piece(3, [0.0, -6.0], [100.0, 0.0]),
+            piece(4, [0.0, 120.0], [100.0, 126.0]),
+        ];
+        let wet = |id: &str, family: &str, role: Role, at: [f64; 2]| Wet { id: id.into(), level: "L".into(), at, family: family.into(), role, drawn };
+        let rule = super::super::bathgear::code().bathroom.expect("its data");
+        let near = Near {
+            rule,
+            fixtures: vec![wet("device:P-1", "lavatory", Role::Basin, [24.0, 100.0]), wet("device:P-2", "water closet", Role::Other, [20.0, 30.0])],
+            why_room: "room 201 is a guest or dwelling unit".into(),
+        };
+        (walls, near)
+    }
+
+    #[test]
+    fn a_panel_lettered_on_the_bath_side_of_a_guest_partition_takes_the_bedroom_face() {
+        // Lettered on the partition's bath face: its working space there is clear (the bath is
+        // 100 in deep), so only NEC 240.24(E) moves it.
+        let (walls, near) = guest_bath(true);
+        let e = lettered([94.0, 93.0], [100.0, 107.0]);
+        assert_eq!(clear_face(&e, &walls, &[], &[], None, 0.0, &need(false), 12.0), None, "no bathroom rule: it stays");
+        let mut n = need(false);
+        n.bath = Some(near);
+        let f = clear_face(&e, &walls, &[], &[], None, 0.0, &n, 12.0).expect("onto the bedroom face");
+        assert_eq!(f.wall, cadaddy_doc::Handle(1), "{f:?}");
+        assert!((f.min[0] - 104.0).abs() < 1e-6 && (f.max[0] - 110.0).abs() < 1e-6, "on the partition's east face: {f:?}");
+        let why = f.was_in_bathroom.clone().unwrap_or_default();
+        assert!(why.contains("lavatory device:P-1") && why.contains("water closet device:P-2") && why.contains("room 201"), "{f:?}");
+        // Lettered on the bedroom face already: it stays.
+        let e2 = lettered([104.0, 93.0], [110.0, 107.0]);
+        assert_eq!(clear_face(&e2, &walls, &[], &[], None, 0.0, &n, 12.0), None);
+        // The fixtures only at their tags (nothing drawn near them): still kept out of the bath.
+        let (_, tags) = guest_bath(false);
+        n.bath = Some(tags);
+        assert!(clear_face(&e, &walls, &[], &[], None, 0.0, &n, 12.0).is_some_and(|f| f.min[0] >= 104.0 - 1e-6));
+    }
+
+    #[test]
+    fn a_panel_with_no_space_never_moves_into_a_guest_bath_but_past_it() {
+        // Lettered on the bedroom face with a closet's walls 14 in in front of it (and 22 in past
+        // that): the nearest face with its working space is the bath's, which it may not take; the
+        // next is the bath's north wall, outside the bath.
+        let (mut walls, near) = guest_bath(true);
+        walls.push(piece(5, [124.0, -6.0], [128.0, 200.0]));
+        walls.push(piece(6, [150.0, -6.0], [154.0, 200.0]));
+        let e = lettered([104.0, 93.0], [110.0, 107.0]);
+        let f = clear_face(&e, &walls, &[], &[], None, 0.0, &need(false), 12.0).expect("without the rule, the bath face");
+        assert!(f.max[0] <= 100.0 + 1e-6, "{f:?}");
+        let mut n = need(false);
+        n.bath = Some(near);
+        let g = clear_face(&e, &walls, &[], &[], None, 0.0, &n, 12.0).expect("a face outside the bath");
+        assert_eq!(g.wall, cadaddy_doc::Handle(4), "{g:?}");
+        assert!(g.min[1] >= 126.0 - 1e-6, "on the bath's north wall, facing out of it: {g:?}");
+        assert!(g.was_in_bathroom.is_none() && g.was_clear_in.is_some_and(|c| c < 36.0), "{g:?}");
     }
 
     #[test]

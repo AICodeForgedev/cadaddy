@@ -84,6 +84,28 @@ pub struct BakeReport {
     pub seconds: f64,
 }
 
+/// The scene's surfaces don't fit one atlas even with every cell at its smallest: nothing was
+/// baked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Overflow {
+    /// Triangles to bake (each takes two cells: its front and its back).
+    pub triangles: usize,
+    /// Most triangles one atlas holds at the smallest cells.
+    pub most: usize,
+}
+
+impl std::fmt::Display for Overflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} triangles of surfaces don't fit one lightmap, which holds at most {} at the smallest cells", self.triangles, self.most)
+    }
+}
+
+/// Most triangles an atlas of `texels` holds with every cell at its smallest (two cells each).
+pub fn most_triangles(texels: usize) -> usize {
+    let s = (MIN_CELL + 2) as usize;
+    (ATLAS_W as usize / s) * (texels / ATLAS_W as usize / s) / 2
+}
+
 /// FNV-1a.
 fn fnv(bytes: &[u8], mut h: u64) -> u64 {
     for b in bytes {
@@ -104,11 +126,30 @@ pub fn object_hash(d: &Drawing, e: &Entity) -> u64 {
     fnv(mat.as_bytes(), h)
 }
 
-/// What lights a drawing's space, for the bake.
+/// What lights a drawing's space, for the bake: everything the bake's paths read of `lit` — the
+/// sun (and its size, which softens what it casts), the sky, the lights, and the environment map
+/// (IBL) that every ray leaving the scene sees in place of the sky ([`crate::light::env_or_sky`]).
 pub fn lighting_hash(lit: &Lighting) -> u64 {
     let mut h = fnv(format!("{:?}", lit.sun).as_bytes(), FNV0);
     h = fnv(format!("{:?}", lit.sky).as_bytes(), h);
-    fnv(format!("{:?}", lit.lights).as_bytes(), h)
+    h = fnv(format!("{:?}", lit.lights).as_bytes(), h);
+    h = fnv(&lit.sun_size.to_le_bytes(), h);
+    match &lit.env_map {
+        Some(env) => env_hash(env, fnv(b"env", h)),
+        None => h,
+    }
+}
+
+/// An environment map's content (not where it was read from): its size, up to 65,536 of its
+/// values spread over it, and the sum of all of them.
+fn env_hash(env: &crate::hdr::HdrImage, h: u64) -> u64 {
+    let mut h = fnv(&env.width.to_le_bytes(), h);
+    h = fnv(&env.height.to_le_bytes(), h);
+    for v in env.data.iter().step_by((env.data.len() / 65_536).max(1)) {
+        h = fnv(&v.to_bits().to_le_bytes(), h);
+    }
+    let sum: f64 = env.data.iter().map(|v| f64::from(*v)).sum();
+    fnv(&sum.to_bits().to_le_bytes(), h)
 }
 
 /// The cells each object's triangles have in the scene (ordinal within the object → scene
@@ -133,16 +174,20 @@ fn texel_point(i: u32, j: u32, n: u32) -> (f64, f64) {
     let nf = f64::from(n);
     let (mut u, mut v) = ((f64::from(i) + 0.5) / nf, (f64::from(j) + 0.5) / nf);
     let s = u + v;
-    if s > 1.0 {
-        // Past the long edge: onto it.
-        u /= s;
-        v /= s;
+    // On or past the long edge: half a texel inside it, as the texels along the other two edges
+    // are. On the edge itself a floor's point lies in the wall standing on it, and half its paths
+    // would leave through the wall and see the sky.
+    let most = 1.0 - 0.5 / nf;
+    if s > most {
+        u *= most / s;
+        v *= most / s;
     }
     (u, v)
 }
 
-/// Shelf-pack cells of the given sizes (border included); `None` when they don't fit.
-fn pack(sizes: &[u32]) -> Option<(Vec<Cell>, u32, u32)> {
+/// Shelf-pack cells of the given sizes (border included) into at most `most` texels; `None` when
+/// they don't fit.
+fn pack(sizes: &[u32], most: usize) -> Option<(Vec<Cell>, u32, u32)> {
     let mut cells = Vec::with_capacity(sizes.len());
     let (mut x, mut y, mut shelf) = (0u32, 0u32, 0u32);
     for &n in sizes {
@@ -157,12 +202,31 @@ fn pack(sizes: &[u32]) -> Option<(Vec<Cell>, u32, u32)> {
         shelf = shelf.max(s);
     }
     let h = y.checked_add(shelf)?.max(1);
-    ((ATLAS_W as usize) * (h as usize) <= MAX_TEXELS).then_some((cells, ATLAS_W, h))
+    ((ATLAS_W as usize) * (h as usize) <= most).then_some((cells, ATLAS_W, h))
 }
 
 /// Bake `scene`'s objects (all, or with `previous`, only those changed or near a change), lit by
-/// `lit`. `hashes`: each object's [`object_hash`] now.
-pub fn bake(scene: &Scene, lit: &Lighting, hashes: &HashMap<Handle, u64>, previous: Option<&Lightmap>, o: &BakeOptions) -> (Lightmap, BakeReport) {
+/// `lit`. `hashes`: each object's [`object_hash`] now. [`Overflow`] when the cells can't fit one
+/// atlas ([`MAX_TEXELS`]) even at their smallest: then nothing is baked.
+pub fn bake(
+    scene: &Scene,
+    lit: &Lighting,
+    hashes: &HashMap<Handle, u64>,
+    previous: Option<&Lightmap>,
+    o: &BakeOptions,
+) -> Result<(Lightmap, BakeReport), Overflow> {
+    bake_within(scene, lit, hashes, previous, o, MAX_TEXELS)
+}
+
+/// [`bake`] into an atlas of at most `most` texels.
+fn bake_within(
+    scene: &Scene,
+    lit: &Lighting,
+    hashes: &HashMap<Handle, u64>,
+    previous: Option<&Lightmap>,
+    o: &BakeOptions,
+    most: usize,
+) -> Result<(Lightmap, BakeReport), Overflow> {
     #[cfg(not(target_arch = "wasm32"))]
     let started = web_time::Instant::now();
     let tris = object_tris(scene);
@@ -204,9 +268,11 @@ pub fn bake(scene: &Scene, lit: &Lighting, hashes: &HashMap<Handle, u64>, previo
         })
         .map(|(h, _)| *h)
         .collect();
-    let redo = if removed.is_empty() { redo } else { tris.keys().copied().collect() };
+    let mut redo = if removed.is_empty() { redo } else { tris.keys().copied().collect() };
 
-    // Cell sizes: kept objects keep theirs; the texel grows until everything fits.
+    // Cell sizes: kept objects keep theirs; the texel grows until everything fits. Once every cell
+    // being baked is at its smallest, the kept objects are baked again too (their cells can then
+    // shrink); if that doesn't fit either, nothing is baked.
     let mut texel = o.texel.max(1e-9);
     let (order, cells, w, h) = loop {
         let mut order: Vec<(Handle, usize)> = Vec::new();
@@ -223,10 +289,16 @@ pub fn bake(scene: &Scene, lit: &Lighting, hashes: &HashMap<Handle, u64>, previo
                 sizes.push(n);
             }
         }
-        match pack(&sizes) {
-            Some((cells, w, h)) => break (order, cells, w, h),
-            None if texel < 1e12 => texel *= 1.5,
-            None => break (Vec::new(), Vec::new(), 1, 1),
+        if let Some((cells, w, h)) = pack(&sizes, most) {
+            break (order, cells, w, h);
+        }
+        let shrinks = sizes.iter().zip(&order).any(|(n, (hd, _))| *n > MIN_CELL && redo.contains(hd));
+        if shrinks && texel < 1e12 {
+            texel *= 1.5;
+        } else if redo.len() < tris.len() {
+            redo = tris.keys().copied().collect();
+        } else {
+            return Err(Overflow { triangles: tris.values().map(Vec::len).sum(), most: most_triangles(most) });
         }
     };
     let mut lm =
@@ -334,7 +406,7 @@ pub fn bake(scene: &Scene, lit: &Lighting, hashes: &HashMap<Handle, u64>, previo
     {
         report.seconds = started.elapsed().as_secs_f64();
     }
-    (lm, report)
+    Ok((lm, report))
 }
 
 /// Copy a cell's edge texels into its one-texel border.
@@ -511,14 +583,14 @@ mod tests {
         let d = room();
         let s = scene(&d, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
         let lit = s.lighting.clone().unwrap();
-        let (a, ra) = bake(&s, &lit, &hashes(&d), None, &opts());
-        let (b, _) = bake(&s, &lit, &hashes(&d), None, &opts());
+        let (a, ra) = bake(&s, &lit, &hashes(&d), None, &opts()).unwrap();
+        let (b, _) = bake(&s, &lit, &hashes(&d), None, &opts()).unwrap();
         assert_eq!(a, b, "the same light every time");
         assert_eq!((ra.objects, ra.baked, ra.kept), (5, 5, 0));
         assert!(ra.texels > 0 && a.texels.iter().all(|t| t.iter().all(|c| c.is_finite() && *c >= 0.0)));
         assert!(a.texels.iter().any(|t| t[0] > 0.01), "light arrives");
         // Nothing changed: everything kept, the same texels.
-        let (c, rc) = bake(&s, &lit, &hashes(&d), Some(&a), &opts());
+        let (c, rc) = bake(&s, &lit, &hashes(&d), Some(&a), &opts()).unwrap();
         assert_eq!((rc.baked, rc.kept), (0, 5));
         assert_eq!(c.texels.iter().map(|t| t[0]).sum::<f32>(), a.texels.iter().map(|t| t[0]).sum::<f32>());
         // A new object 10 m away (millimetre drawing) bakes alone; the room keeps its light.
@@ -531,12 +603,12 @@ mod tests {
         )
         .unwrap();
         let fs = scene(&far, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
-        let (_, rf) = bake(&fs, &lit, &hashes(&far), Some(&a), &opts());
+        let (_, rf) = bake(&fs, &lit, &hashes(&far), Some(&a), &opts()).unwrap();
         assert_eq!((rf.baked, rf.kept), (1, 5));
         // Other light: everything again.
         let mut night = lit.clone();
         night.sun = None;
-        let (_, rn) = bake(&s, &night, &hashes(&d), Some(&a), &opts());
+        let (_, rn) = bake(&s, &night, &hashes(&d), Some(&a), &opts()).unwrap();
         assert_eq!(rn.baked, 5);
     }
 
@@ -545,7 +617,7 @@ mod tests {
         let d = room();
         let mut s = scene(&d, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
         let lit = s.lighting.clone().unwrap();
-        let (map, _) = bake(&s, &lit, &hashes(&d), None, &opts());
+        let (map, _) = bake(&s, &lit, &hashes(&d), None, &opts()).unwrap();
         let view = fit(&s, Projection::new(Vec3::new(-1.0, -1.5, 1.2)), 120, 90).unwrap();
         let lum = |r: &crate::images::Raster| r.rgba.chunks(4).map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])).sum::<u64>() as f64;
         let plain = rasterize(&s, &view, VisualStyle::Realistic, cadaddy_doc::color::Rgb(0, 0, 0));
@@ -567,6 +639,265 @@ mod tests {
         assert_eq!(stale.cells.iter().filter(|c| c.is_none()).count(), 2, "one quad = two triangles");
     }
 
+    /// A closed room, 4 m wide, 5 m deep and 3 m high (millimetres): floor, ceiling, three plain
+    /// walls and a south wall (y = 0) with one window 2 m wide and 1.5 m high, sill at 0.9 m; one
+    /// mesh each. The sun stands due south 50° up, so it comes through the window onto the floor
+    /// 0.76–2.01 m in (x 1–3 m) and nowhere else. `shade`: every surface that colour.
+    fn closed_room(shade: Option<cadaddy_doc::color::Color>) -> (Drawing, Lighting) {
+        let mut d = Drawing::new_metric();
+        d.sun.on = true;
+        d.sun.minutes = 13 * 60;
+        let v = |x: f64, y: f64, z: f64| Vec3::new(x * 1000.0, y * 1000.0, z * 1000.0);
+        let quad = |q: [Vec3; 4]| (q.to_vec(), vec![MeshFace { v: vec![0, 1, 2, 3], hidden: 0 }]);
+        let mut window_wall = (Vec::new(), Vec::new());
+        for q in [
+            [v(0.0, 0.0, 0.0), v(4.0, 0.0, 0.0), v(4.0, 0.0, 0.9), v(0.0, 0.0, 0.9)],
+            [v(0.0, 0.0, 2.4), v(4.0, 0.0, 2.4), v(4.0, 0.0, 3.0), v(0.0, 0.0, 3.0)],
+            [v(0.0, 0.0, 0.9), v(1.0, 0.0, 0.9), v(1.0, 0.0, 2.4), v(0.0, 0.0, 2.4)],
+            [v(3.0, 0.0, 0.9), v(4.0, 0.0, 0.9), v(4.0, 0.0, 2.4), v(3.0, 0.0, 2.4)],
+        ] {
+            let k = window_wall.0.len() as u32;
+            window_wall.0.extend(q);
+            window_wall.1.push(MeshFace { v: vec![k, k + 1, k + 2, k + 3], hidden: 0 });
+        }
+        let surfaces = [
+            quad([v(0.0, 0.0, 0.0), v(4.0, 0.0, 0.0), v(4.0, 5.0, 0.0), v(0.0, 5.0, 0.0)]),
+            quad([v(0.0, 0.0, 3.0), v(4.0, 0.0, 3.0), v(4.0, 5.0, 3.0), v(0.0, 5.0, 3.0)]),
+            quad([v(4.0, 0.0, 0.0), v(4.0, 5.0, 0.0), v(4.0, 5.0, 3.0), v(4.0, 0.0, 3.0)]),
+            quad([v(4.0, 5.0, 0.0), v(0.0, 5.0, 0.0), v(0.0, 5.0, 3.0), v(4.0, 5.0, 3.0)]),
+            quad([v(0.0, 5.0, 0.0), v(0.0, 0.0, 0.0), v(0.0, 0.0, 3.0), v(0.0, 5.0, 3.0)]),
+            window_wall,
+        ];
+        let common = Common { color: shade.unwrap_or_default(), ..Common::default() };
+        for (vertices, faces) in surfaces {
+            d.add(&Space::Model, common.clone(), EntityKind::Mesh(Mesh { vertices, faces, kind: MeshKind::Polyface })).unwrap();
+        }
+        let s = scene(&d, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
+        let mut lit = s.lighting.clone().unwrap();
+        let (_, rgb) = lit.sun.unwrap();
+        let el = 50f64.to_radians();
+        lit.sun = Some((Vec3::new(0.0, -el.cos(), el.sin()), rgb));
+        (d, lit)
+    }
+
+    /// The light baked at point `p` of the scene's surfaces, on the side facing `towards`.
+    fn baked_at(s: &Scene, b: &Baked, p: Vec3, towards: Vec3) -> f32 {
+        for (ti, t) in s.tris.iter().enumerate() {
+            let (e1, e2, w) = (t.p[1] - t.p[0], t.p[2] - t.p[0], p - t.p[0]);
+            let n = e1.cross(e2);
+            if n.len() < 1e-9 || (w.dot(n) / n.len()).abs() > 1.0 {
+                continue;
+            }
+            let (d11, d12, d22, w1, w2) = (e1.dot(e1), e1.dot(e2), e2.dot(e2), w.dot(e1), w.dot(e2));
+            let det = d11 * d22 - d12 * d12;
+            let (u, v) = ((w1 * d22 - w2 * d12) / det, (w2 * d11 - w1 * d12) / det);
+            if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                let c = b.at(ti, u, v, n.dot(towards) < 0.0).unwrap();
+                return (c[0] + c[1] + c[2]) / 3.0;
+            }
+        }
+        panic!("no surface at {p:?}");
+    }
+
+    /// What the closed-room test reads off a bake: the light baked on the floor and wall by the
+    /// window (both in shade) and on the floor in the far corner.
+    struct RoomLight {
+        floor_near: f32,
+        wall_near: f32,
+        corner: f32,
+    }
+
+    impl RoomLight {
+        fn of(s: &Scene, b: &Baked) -> RoomLight {
+            let at = |x: f64, y: f64, z: f64, towards: Vec3| baked_at(s, b, Vec3::new(x * 1000.0, y * 1000.0, z * 1000.0), towards);
+            RoomLight {
+                floor_near: at(2.0, 0.35, 0.0, Vec3::Z),
+                wall_near: at(0.0, 0.8, 1.2, Vec3::new(1.0, 0.0, 0.0)),
+                corner: at(3.7, 4.7, 0.0, Vec3::Z),
+            }
+        }
+
+        /// The truth a bake of the room must hold: by the window at least twice the far corner's
+        /// light, and the far corner — which the sun never reaches and which sees the sky only
+        /// at a glance through the window — still lit by what bounces off the room
+        /// ([`MIN_BOUNCED`]).
+        fn truth(&self) -> Result<(), String> {
+            let ratio = self.floor_near.min(self.wall_near) / self.corner.max(1e-9);
+            if ratio < 2.0 {
+                return Err(format!(
+                    "by the window {} / {} is only {ratio:.2} times the far corner's {}",
+                    self.floor_near, self.wall_near, self.corner
+                ));
+            }
+            if self.corner < MIN_BOUNCED {
+                return Err(format!("the far corner gets {} < {MIN_BOUNCED}: no light bounced there", self.corner));
+            }
+            Ok(())
+        }
+    }
+
+    /// Least light (radiance) baked in the closed room's far corner: what bounces there off its
+    /// grey surfaces is ~0.02; with nothing bouncing (black surfaces) it is ~0.005, the sky seen at
+    /// a glance through the window.
+    const MIN_BOUNCED: f32 = 0.01;
+
+    #[test]
+    fn a_closed_room_bakes_light_the_way_it_falls() {
+        let grey = Some(cadaddy_doc::color::Color::True(cadaddy_doc::color::Rgb(180, 180, 180)));
+        let (d, lit) = closed_room(grey);
+        let s = scene(&d, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
+        let o = BakeOptions { samples: 256, bounces: 3, texel: 250.0, seed: 3 };
+        let (map, r) = bake(&s, &lit, &hashes(&d), None, &o).unwrap();
+        assert_eq!((r.objects, r.baked), (6, 6));
+        let b = Baked::of(&s, Arc::new(map), &hashes(&d));
+        let room = RoomLight::of(&s, &b);
+        room.truth().unwrap();
+
+        // The thresholds catch a bake that isn't the truth. The sky's ambient everywhere (what
+        // the Realistic style guesses without a bake): no darker corner.
+        let ambient = crate::light::ambient(&lit, Vec3::Z, &crate::light::Surface { base: [1.0; 3], roughness: 1.0, metallic: 0.0 });
+        let mut flat = (*b.map).clone();
+        flat.texels.iter_mut().for_each(|t| *t = ambient);
+        let flat = Baked { map: Arc::new(flat), cells: b.cells.clone() };
+        assert!(RoomLight::of(&s, &flat).truth().is_err(), "the sky's ambient isn't the room's light");
+        // No bounces (every surface black: light reaches a point only from the sky through the
+        // window): the far corner is left dark.
+        let (dark, _) = closed_room(Some(cadaddy_doc::color::Color::True(cadaddy_doc::color::Rgb(0, 0, 0))));
+        let ds = scene(&dark, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
+        let (dmap, _) = bake(&ds, &lit, &hashes(&dark), None, &o).unwrap();
+        let unbounced = RoomLight::of(&ds, &Baked::of(&ds, Arc::new(dmap.clone()), &hashes(&dark)));
+        assert!(unbounced.truth().is_err(), "without bounces the corner gets {}", unbounced.corner);
+
+        // The Realistic CPU render, from above with the ceiling left out (the bake had it), of the
+        // floor in shade beside the sun patch.
+        let mut open = d.clone();
+        let ceiling = open.model.iter().nth(1).map(|e| e.handle).unwrap();
+        open.remove_entity(ceiling);
+        let mut os = scene(&open, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
+        os.lighting = Some(lit.clone());
+        let view = ShadeView::new(None, Vec2::new(2000.0, 2500.0), 5400.0, 220, 220);
+        let mean = |r: &crate::images::Raster, lo: (f64, f64), hi: (f64, f64)| {
+            let (a, b) = (view.screen(Vec3::new(lo.0 * 1000.0, hi.1 * 1000.0, 0.0)), view.screen(Vec3::new(hi.0 * 1000.0, lo.1 * 1000.0, 0.0)));
+            let (mut sum, mut n) = (0.0, 0.0);
+            for y in a.1.ceil() as usize..b.1.floor() as usize {
+                for x in a.0.ceil() as usize..b.0.floor() as usize {
+                    let i = (y * 220 + x) * 4;
+                    sum += f64::from(r.rgba[i]) + f64::from(r.rgba[i + 1]) + f64::from(r.rgba[i + 2]);
+                    n += 3.0;
+                }
+            }
+            sum / n
+        };
+        let shot = |baked: Option<Baked>| {
+            let mut sc = os.clone();
+            sc.baked = baked;
+            mean(&rasterize(&sc, &view, VisualStyle::Realistic, cadaddy_doc::color::Rgb(0, 0, 0)), (0.25, 1.0), (0.75, 1.8))
+        };
+        let cells = Baked::of(&os, b.map.clone(), &hashes(&open)).cells;
+        assert!(cells.iter().all(Option::is_some));
+        // The black room's bake lies out the same (same shapes and texel size): its light on this
+        // room's cells is the bake without bounces.
+        assert_eq!(
+            dmap.objects.values().map(|o| o.cells.clone()).collect::<Vec<_>>(),
+            b.map.objects.values().map(|o| o.cells.clone()).collect::<Vec<_>>()
+        );
+        let lit_shot = shot(Some(Baked { map: b.map.clone(), cells: cells.clone() }));
+        let unbounced_shot = shot(Some(Baked { map: Arc::new(dmap), cells }));
+        let plain = shot(None);
+        // The light bounced off the room shows: that floor is at least 1.5 times as bright with
+        // it as with the bake without bounces (~2.2 times).
+        assert!(lit_shot >= 1.5 * unbounced_shot, "bounced {lit_shot} vs without bounces {unbounced_shot}");
+        // And the room is closed: its shade gets a fraction of the open sky's light, which the
+        // style without a bake lights every surface with (~0.17 of it here).
+        assert!(lit_shot <= 0.5 * plain, "baked {lit_shot} vs the open sky's ambient {plain}");
+    }
+
+    /// One mesh of `n` × `n` unit squares (two triangles each) at `x0` along X.
+    fn grid(d: &mut Drawing, n: u32, x0: f64) {
+        let mut vertices = Vec::new();
+        for j in 0..=n {
+            for i in 0..=n {
+                vertices.push(Vec3::new(x0 + f64::from(i), f64::from(j), 0.0));
+            }
+        }
+        let faces = (0..n)
+            .flat_map(|j| (0..n).map(move |i| (i, j)))
+            .map(|(i, j)| {
+                let k = j * (n + 1) + i;
+                MeshFace { v: vec![k, k + 1, k + n + 2, k + n + 1], hidden: 0 }
+            })
+            .collect();
+        d.add(&Space::Model, Common::default(), EntityKind::Mesh(Mesh { vertices, faces, kind: MeshKind::Polyface })).unwrap();
+    }
+
+    #[test]
+    fn cells_that_cannot_fit_bake_nothing_and_say_so() {
+        // An atlas of 2048 × 32 texels holds 2,048 triangles at the smallest cells.
+        let most = 2048 * 32;
+        assert_eq!(most_triangles(most), 2048);
+        assert_eq!(most_triangles(MAX_TEXELS), 524_288);
+        let o = BakeOptions { samples: 1, bounces: 1, texel: 0.5, seed: 1 };
+        // 40 × 40 squares: 3,200 triangles. Nothing baked, no 1 × 1 map, the counts said.
+        let mut big = Drawing::new_metric();
+        grid(&mut big, 40, 0.0);
+        let s = scene(&big, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
+        let lit = s.lighting.clone().unwrap();
+        assert_eq!(bake_within(&s, &lit, &hashes(&big), None, &o, most).err(), Some(Overflow { triangles: 3200, most: 2048 }));
+        // 30 × 30 (1,800 triangles) fits, every object counted.
+        let mut fits = Drawing::new_metric();
+        grid(&mut fits, 30, 0.0);
+        let s = scene(&fits, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
+        let (m, r) = bake_within(&s, &lit, &hashes(&fits), None, &o, most).unwrap();
+        assert_eq!((r.objects, r.baked, r.kept), (1, 1, 0));
+        assert_eq!(m.objects.values().map(|c| c.cells.len()).sum::<usize>(), 3600);
+        // Kept objects hold their large cells; when only shrinking them makes room, they are
+        // baked again too rather than nothing fitting. The room (cells of 10–12 texels at a 0.5
+        // texel) and, far off, 30 × 30 squares that fit only beside the room's smallest cells.
+        let d = room();
+        let s = scene(&d, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
+        let (first, _) = bake_within(&s, &lit, &hashes(&d), None, &o, most).unwrap();
+        assert!(first.objects.values().flat_map(|c| &c.cells).all(|c| c.n >= 10));
+        let mut more = d.clone();
+        grid(&mut more, 30, 10_000.0);
+        let cramped: Vec<u32> =
+            first.objects.values().flat_map(|c| c.cells.iter().map(|c| c.n)).chain(std::iter::repeat_n(MIN_CELL, 30 * 30 * 4)).collect();
+        assert!(pack(&cramped, most).is_none(), "beside the room's first cells it doesn't fit");
+        let ms = scene(&more, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
+        let (m, r) = bake_within(&ms, &lit, &hashes(&more), Some(&first), &o, most).unwrap();
+        assert_eq!((r.objects, r.baked, r.kept), (6, 6, 0), "the room baked again at smaller cells");
+        assert_eq!(m.objects.values().map(|c| c.cells.len()).sum::<usize>(), 20 + 30 * 30 * 4);
+    }
+
+    #[test]
+    fn a_new_environment_map_bakes_everything_again() {
+        let d = room();
+        let s = scene(&d, &Space::Model, 0.01, cadaddy_doc::color::Rgb(0, 0, 0));
+        let lit = s.lighting.clone().unwrap();
+        let (a, _) = bake(&s, &lit, &hashes(&d), None, &opts()).unwrap();
+        let env = |v: f32| Arc::new(crate::hdr::HdrImage { width: 4, height: 2, data: vec![v; 24] });
+        // The environment map alone (the sky left as it was): every ray leaving sees it.
+        let mut ibl = lit.clone();
+        ibl.env_map = Some(env(2.0));
+        let (b, r) = bake(&s, &ibl, &hashes(&d), Some(&a), &opts()).unwrap();
+        assert_eq!((r.objects, r.baked, r.kept), (5, 5, 0));
+        assert_ne!(a.lighting, b.lighting);
+        // The same picture read again: kept.
+        let mut same = lit.clone();
+        same.env_map = Some(env(2.0));
+        assert_eq!(bake(&s, &same, &hashes(&d), Some(&b), &opts()).unwrap().1.kept, 5);
+        // Another picture, or set as RENDERENVIRONMENT sets it (its sky too): everything again.
+        let mut other = lit.clone();
+        other.env_map = Some(env(0.5));
+        assert_eq!(bake(&s, &other, &hashes(&d), Some(&b), &opts()).unwrap().1.baked, 5);
+        let mut set = lit.clone();
+        set.set_env_map(env(2.0));
+        assert_eq!(bake(&s, &set, &hashes(&d), Some(&b), &opts()).unwrap().1.baked, 5);
+        // The sun's size softens what it casts: also the light.
+        let mut soft = lit.clone();
+        soft.sun_size += 1.0;
+        assert_eq!(bake(&s, &soft, &hashes(&d), Some(&a), &opts()).unwrap().1.baked, 5);
+    }
+
     #[test]
     fn rgbm_keeps_the_light() {
         let lm = Lightmap { width: 2, height: 1, texels: vec![[0.25, 1.5, 7.0], [0.0, 0.01, 0.002]], objects: BTreeMap::new(), lighting: 0 };
@@ -578,7 +909,7 @@ mod tests {
         }
         assert!(to_png(&lm).is_some());
         // Hostile: nothing to pack, and a huge cell list.
-        assert!(pack(&[]).is_some());
-        assert!(pack(&vec![MAX_CELL; 2_000_000]).is_none());
+        assert!(pack(&[], MAX_TEXELS).is_some());
+        assert!(pack(&vec![MAX_CELL; 2_000_000], MAX_TEXELS).is_none());
     }
 }

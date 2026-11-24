@@ -141,6 +141,49 @@
       ]
     },
     {
+      "id": "E-OCPD-BATH",
+      "cite": "NEC 240.24(E)",
+      "kinds": [
+        "panel",
+        "panelboard",
+        "panel_board",
+        "load_center",
+        "distribution_panel",
+        "mdp",
+        "switchboard",
+        "meter_center"
+      ],
+      "sets": "not_in_bathroom",
+      "rule": "Overcurrent devices, other than supplementary overcurrent protection, are not located in the bathrooms of dwelling units, dormitories, or guest rooms and guest suites of hotels and motels. A panel the plans only letter, or that CADaddy lays out, takes a wall face whose front is not in such a bathroom; a placed one there fails Validate (E-GEAR-BATH). Other occupancies are not covered.",
+      "rooms": {
+        "unit_rooms": true,
+        "name_words": [
+          "GUEST",
+          "SUITE",
+          "DWELLING",
+          "APARTMENT",
+          "DORMITORY",
+          "DORM",
+          "SLEEPING",
+          "LODGING"
+        ]
+      },
+      "bathroom": {
+        "definition": "NEC Article 100, Bathroom: an area including a basin with one or more of a toilet, a urinal, a tub, a shower, a bidet or similar plumbing fixtures.",
+        "basin": ["lavatory"],
+        "with": ["water closet", "urinal", "tub", "shower"],
+        "_families": "Fixture families of fixturefit.json: a fixture's schedule name gives its family.",
+        "front_in": 18.0,
+        "_front_in": "The point in front of a panel's face that says which space it is in: out from its face by this much (where someone stands to work on it).",
+        "reach_ft": 12.0,
+        "_reach_ft": "A fixture farther than this from that point is in another space: a guest or dwelling bathroom, an accessible one included, is smaller.",
+        "room_words": ["BATH", "BATHROOM"],
+        "_room_words": "A bathroom traced as a room of its own (its name has one of these words) is the bathroom of the unit room within reach_ft of it that the code covers.",
+        "split_unsure": true,
+        "_split_unsure": "A water closet, tub or shower in that space with no basin (a split bath: the vanity outside the bathroom door) is unsure, not a pass: whether such a compartment is a bathroom under the definition is the authority's call. The placer keeps panels out of it all the same (the usual practice)."
+      }
+    },
+    {
       "id": "E-EQUIP-ELEC",
       "cite": "NEC 110.3(B), 110.10, 240.4, 409.22, 430.22, 440.33, 620.13, 620.16",
       "kinds": [

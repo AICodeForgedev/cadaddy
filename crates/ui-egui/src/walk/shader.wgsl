@@ -5,19 +5,27 @@ struct U {
     eye: vec4<f32>,
     // x: cut height (fragments above it are dropped), y: fog distance
     params: vec4<f32>,
+    // Baked light (LIGHTBAKE): x gain, y 1 when the atlas holds it, z the RGBM range.
+    bake: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var lightmap: texture_2d<f32>;
+@group(0) @binding(2) var lightmap_s: sampler;
 
 struct VI {
     @location(0) p: vec3<f32>,
     @location(1) n: vec3<f32>,
     @location(2) c: vec4<f32>,
+    // The baked light's atlas places: on the side the normal faces (xy), on the other (zw);
+    // negative without baked light.
+    @location(3) l: vec4<f32>,
 };
 struct VO {
     @builtin(position) pos: vec4<f32>,
     @location(0) c: vec4<f32>,
     @location(1) n: vec3<f32>,
     @location(2) w: vec3<f32>,
+    @location(3) l: vec4<f32>,
 };
 
 fn lin(c: vec3<f32>) -> vec3<f32> {
@@ -30,6 +38,7 @@ fn shade_vertex(v: VI) -> VO {
     o.c = vec4<f32>(lin(v.c.rgb), v.c.a);
     o.n = v.n;
     o.w = v.p;
+    o.l = v.l;
     return o;
 }
 
@@ -62,7 +71,15 @@ fn fs_tri(o: VO) -> @location(0) vec4<f32> {
         discard;
     }
     let d = abs(dot(n, normalize(u.light.xyz)));
-    let col = o.c.rgb * (0.38 + 0.62 * d);
+    var col = o.c.rgb * (0.38 + 0.62 * d);
+    // Baked light in place of the fixed light: the cell on the side the eye is on, scaled and
+    // eased as the CPU's (`WalkLight::factor`).
+    let uv = select(o.l.zw, o.l.xy, dot(n, u.eye.xyz - o.w) >= 0.0);
+    let t = textureSampleLevel(lightmap, lightmap_s, uv, 0.0);
+    if (u.bake.y > 0.5 && o.l.x >= 0.0) {
+        let k = max(t.rgb * t.a * u.bake.z * u.bake.x, vec3<f32>(0.0));
+        col = o.c.rgb * (1.5 * k / (1.0 + 0.5 * k));
+    }
     return vec4<f32>(fogged(col, o.w), 1.0);
 }
 

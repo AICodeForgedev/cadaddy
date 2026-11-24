@@ -4,7 +4,7 @@
 use crate::derive::{LevelInfo, Scene, Vertex};
 
 impl Scene {
-    /// This scene with only the triangles and edges whose centre is inside the section box
+    /// This scene with only the triangles, edges and cloud points whose centre is inside the section box
     /// `lo`..`hi` (drawing units of the sheets: a scene point `p` on level `i` is at
     /// `levels[i].base + p * units_per_foot` on its sheet, its height `p.z * units_per_foot`).
     /// Owners and parts stay with their triangles; the rest of the scene is kept as it is.
@@ -43,6 +43,7 @@ impl Scene {
             }
         }
         out.edges = self.edges.as_chunks::<2>().0.iter().filter(|e| inside(e.as_slice())).flatten().copied().collect();
+        out.points = self.points.iter().filter(|p| inside(std::slice::from_ref(*p))).copied().collect();
         out
     }
 }

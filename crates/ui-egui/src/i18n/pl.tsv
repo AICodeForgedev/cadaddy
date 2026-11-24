@@ -1781,6 +1781,7 @@
 	Point Light	Światło punktowe
 	Spotlight	Reflektor
 	Distant Light	Światło odległe
+	Area Light	Światło powierzchniowe
 	Change Lights	Zmień światła
 	Section Plane	Płaszczyzna przekroju
 	Live Section	Przekrój na żywo

@@ -25,6 +25,7 @@ mod secrets;
 mod signing;
 mod smoke;
 mod soak;
+mod srcsize;
 mod stats;
 mod supplychain;
 mod updategate;
@@ -41,13 +42,13 @@ commands:
   assets          check that every icon/image/font/asset is attributed in ATTRIBUTION.md
   layers          enforce the crate dependency layering (plan/architecture.md §3)
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates
-  ci              fmt --check, clippy -D warnings, test, assets, layers, wasm, perf, web, soak (2 min
-                  headless), supplychain, advisories, corpus (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, assets, layers, source-size, wasm, perf, web,
+                  soak (2 min headless), supplychain, advisories, corpus (stops at first failure)
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite
-  corpus synthetic [--sizes 10000,100000] [--seed N] [--out DIR] [--keep]
+  corpus synthetic [--sizes 10000,100000] [--seed N] [--out DIR] [--keep] [--strict]
                   made-up floor plans of 10k-500k objects (seeded) round-tripped through DXF, DWG
-                  and .cdy: exact differences and save/open/regen times against budgets (warnings);
+                  and .cdy: exact differences and save/open/regen times against budgets (warnings; --strict exits 1 on a DWG scaling flag);
                   report in target/corpus/report.md
   merge-check <base> <head> [--stage merge|after|all] [--dry-run] [--slow-secs S] [--cap-gb N] ...
                   verify a merge batch: clippy once for the packages the batch can affect (changed +
@@ -107,6 +108,8 @@ commands:
   sbom [--out FILE]
                   CycloneDX 1.5 SBOM of the shipped crates (default target/sbom/cadaddy-<version>.cdx.json),
                   to attach to the release
+  source-size     no file under crates/engine/src/cmd over 8,000 lines (split by stage, as
+                  cmd/guided/); today's other big files are allowed in xtask/src/srcsize.rs
   secrets         scan the tree for credentials (keys, tokens, private keys); exceptions in .secrets-allow
   signing [--require]
                   what a release built now would be signed with on each platform (Windows Authenticode,
@@ -118,7 +121,7 @@ commands:
                   on every row and refuses any electrical labor
   fuzz [TARGET|all] [seconds]
                   mutation-fuzz the readers (default all, 60 s each): dxf dwg dwgnative pdf svg image
-                  cdy shx las pts xyz cdywalk markups stl obj gltf xlsx zip lisp; crashes and hangs are
+                  cdy shx las pts xyz cdywalk markups stl obj gltf ifc xlsx zip lisp; crashes and hangs are
                   saved in target/fuzz-findings/ (coverage-guided targets: fuzz/, nightly)
   repro FILE [--save OUT]
                   replay a recorded journal (.scr) or action macro (.actm) headless through
@@ -186,6 +189,7 @@ fn main() -> ExitCode {
         Some("advisories") => supplychain::advisories(&root(), &rest),
         Some("sbom") => supplychain::sbom(&root(), &rest),
         Some("secrets") => secrets::run(&root()),
+        Some("source-size") => srcsize::run(&root()),
         Some("signing") => signing::run(&rest),
         Some("update-gate") => updategate::run(&root(), &rest),
         Some("-h" | "--help" | "help") | None => {
@@ -355,6 +359,7 @@ fn cmd_ci() -> Result<(), String> {
         ),
         ("assets", Box::new(|| assets::run(&root()))),
         ("layers", Box::new(cmd_layers)),
+        ("source-size", Box::new(|| srcsize::run(&root()))),
         ("wasm", Box::new(cmd_wasm)),
         ("perf", Box::new(|| perf::run(&root(), &[]))),
         // The web build in a headless browser (skipped where there is none).
@@ -387,13 +392,13 @@ fn cmd_ci() -> Result<(), String> {
 
 /// The synthetic corpus (`crates/engine/examples/corpus.rs`), built and run in release.
 fn cmd_corpus_synthetic(args: &[&str]) -> Result<(), String> {
-    const FLAGS: &[&str] = &["--sizes", "--seed", "--out", "--keep"];
+    const FLAGS: &[&str] = &["--sizes", "--seed", "--out", "--keep", "--strict"];
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if !FLAGS.contains(a) {
             return Err(format!("corpus synthetic: unknown option {a}\n{USAGE}"));
         }
-        if *a != "--keep" && it.next().is_none() {
+        if *a != "--keep" && *a != "--strict" && it.next().is_none() {
             return Err(format!("corpus synthetic: {a} needs a value"));
         }
     }

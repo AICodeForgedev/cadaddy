@@ -640,11 +640,21 @@ fn entity(kind: &str, tags: &[Tag]) -> Option<(Common, EntityKind)> {
             // Clip vertices are in pixel space: origin at the image's top-left corner, y pointing down.
             let mut pts: Vec<Vec2> = t.pts(14).into_iter().map(|q| o.xy() + u.xy() * (q.x + 0.5) + v.xy() * (0.5 - q.y)).collect();
             // A polygon's closing vertex (the first one repeated, as files write it) isn't a corner.
+            // When the corner before it lies on the first one too (a corner edited onto the
+            // first), it stays, as the exact closing marker, so the two corners stay separate
+            // (`Wipeout::vertices` leaves the marker out; #2256).
+            let near = |a: Vec2, b: Vec2| (a - b).len() <= 1e-9 * (1.0 + a.len());
             if pts.len() > 3
-                && let (Some(f), Some(l)) = (pts.first(), pts.last())
-                && (*f - *l).len() <= 1e-9 * (1.0 + f.len())
+                && let Some(f) = pts.first().copied()
+                && pts.last().is_some_and(|l| near(f, *l))
             {
-                pts.pop();
+                if pts.len() > 1 && pts.get(pts.len() - 2).is_some_and(|p| *p == f) {
+                    if let Some(l) = pts.last_mut() {
+                        *l = f;
+                    }
+                } else {
+                    pts.pop();
+                }
             }
             EntityKind::Wipeout(Wipeout { boundary: pts })
         }
@@ -675,21 +685,7 @@ fn entity(kind: &str, tags: &[Tag]) -> Option<(Common, EntityKind)> {
                 text: t.s(1).unwrap_or_default().chars().take(MAX_FRAME_CHARS).collect(),
             })
         }
-        "LIGHT" => EntityKind::Light(
-            cadaddy_doc::lighting::Light {
-                name: t.s(1).unwrap_or_default(),
-                kind: cadaddy_doc::lighting::LightKind::from_dxf(t.i(70).unwrap_or(2)),
-                on: t.i(290).unwrap_or(1) != 0,
-                position: t.p(10),
-                target: t.p(11),
-                intensity: t.fd(40, 1500.0),
-                attenuation: cadaddy_doc::lighting::Attenuation::from_dxf(t.i(72).unwrap_or(2)),
-                hotspot: t.fd(50, 45.0),
-                falloff: t.fd(51, 50.0),
-                shadows: t.i(293).unwrap_or(1) != 0,
-            }
-            .sane(),
-        ),
+        "LIGHT" => EntityKind::Light(light(&t, tags)),
         other => EntityKind::Unknown(Unknown {
             dxf_type: other.to_string(),
             tags: tags.iter().map(|tg| RawTag { code: tg.code, value: tg.str() }).collect(),
@@ -1074,6 +1070,39 @@ fn pattern_definition(tags: &[Tag], scale: f64, angle: f64, origin: Vec2) -> Vec
             }
         })
         .collect()
+}
+
+/// A LIGHT (DXF Reference). DXF has no area light: CADaddy writes one as a spot aimed along its
+/// face with `CADADDY` xdata `1000 AREALIGHT`, `1040` width, length, luminance and twist
+/// (radians). A light type DXF doesn't define reads as a point light.
+fn light(t: &T, tags: &[Tag]) -> cadaddy_doc::lighting::Light {
+    use cadaddy_doc::lighting::{Attenuation, Light, LightKind};
+    let mut l = Light {
+        name: t.s(1).unwrap_or_default(),
+        kind: LightKind::from_dxf(t.i(70).unwrap_or(2)).unwrap_or(LightKind::Point),
+        on: t.i(290).unwrap_or(1) != 0,
+        position: t.p(10),
+        target: t.p(11),
+        intensity: t.fd(40, 1500.0),
+        attenuation: Attenuation::from_dxf(t.i(72).unwrap_or(2)),
+        hotspot: t.fd(50, 45.0),
+        falloff: t.fd(51, 50.0),
+        shadows: t.i(293).unwrap_or(1) != 0,
+        ..Light::default()
+    };
+    let x = crate::dxf_ext::xdata(tags, crate::dxf_ext::APP);
+    if let Some(at) = x.iter().position(|t| t.code == 1000 && t.str() == "AREALIGHT") {
+        let nums: Vec<f64> = x.iter().skip(at + 1).take_while(|t| t.code == 1040).map(Tag::f64).collect();
+        l.kind = LightKind::Area;
+        if let [w, len, rest @ ..] = nums.as_slice() {
+            (l.width, l.length) = (*w, *len);
+            if let [lum, more @ ..] = rest {
+                l.intensity = *lum;
+                l.twist = more.first().copied().unwrap_or(0.0);
+            }
+        }
+    }
+    l.sane()
 }
 
 /// A point cloud written by CADaddy as a POINT with `CADADDY` xdata: `1000 POINTCLOUD` then its
@@ -1625,8 +1654,14 @@ fn style_font(tags: &[Tag], file: String) -> String {
         _ => None,
     });
     let stem = file.trim().to_ascii_lowercase();
+    let base = stem.rsplit(['/', '\\']).next().unwrap_or_default();
     match own {
-        Some(name) if !name.trim().is_empty() && (stem == "txt" || stem == "txt.shx") => name,
+        // The font file is the `txt` or the Windows font written for other readers.
+        Some(name)
+            if !name.trim().is_empty() && (stem == "txt" || stem == "txt.shx" || cadaddy_fonts::windows::windows_font(&name) == Some(base)) =>
+        {
+            name
+        }
         _ => file,
     }
 }
@@ -1851,9 +1886,10 @@ fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) {
                 let camera = field("CAMERA")
                     .map(|_| cadaddy_doc::ViewCamera { position: t.p(12) + t.p(11), target: t.p(12), lens: t.fd(42, 50.0) })
                     .filter(|c| c.position.is_finite() && c.target.is_finite() && c.distance() > 1e-9 && c.lens.is_finite() && c.lens > 0.0);
-                // The view centre 10/20 is in display coordinates, whose origin is the target
-                // 12/22/32; CADaddy's camera views keep their target there and the centre as is.
-                let center = if camera.is_some() { center } else { view_center(center, t.p(12).xy()) };
+                // The view centre 10/20 is in display coordinates (turned by the twist), whose
+                // origin is the target 12/22/32; CADaddy's camera views keep their target there and
+                // the centre as is.
+                let center = if camera.is_some() { center } else { view_center(crate::dxf_ext::dcs_center_to_model(center, twist), t.p(12).xy()) };
                 let v = NamedView {
                     name: name.clone(),
                     center,
@@ -1951,8 +1987,12 @@ const MAX_VPORT_TILES: usize = 64;
 /// are fractions of the drawing area; unusable tiles are skipped.
 fn vport_record(d: &mut Drawing, t: &T) {
     let name = t.s(2).map(|n| n.trim().to_string()).unwrap_or_default();
-    // The view centre 12/22 is in display coordinates, whose origin is the view target 17/27/37.
-    let (min, max, center) = (t.p(10).xy(), t.p(11).xy(), view_center(t.p(12).xy(), t.p(17).xy()));
+    // View twist (group 51, degrees), within one turn.
+    let twist = t.f(51).filter(|a| a.is_finite()).map_or(0.0, |a| cadaddy_geom::norm_angle(a.to_radians()));
+    // The view centre 12/22 is in display coordinates (turned by the twist), whose origin is the
+    // view target 17/27/37.
+    let center = view_center(crate::dxf_ext::dcs_center_to_model(t.p(12).xy(), twist), t.p(17).xy());
+    let (min, max) = (t.p(10).xy(), t.p(11).xy());
     let height = t.fd(40, 0.0);
     let unit = |v: f64| v.is_finite() && (-1e-9..=1.0 + 1e-9).contains(&v);
     let ok = [min.x, min.y, max.x, max.y].into_iter().all(unit)
@@ -1966,8 +2006,6 @@ fn vport_record(d: &mut Drawing, t: &T) {
     }
     let aspect = t.f(41).filter(|a| a.is_finite() && *a > 0.0).unwrap_or(0.0);
     let clamp = |p: Vec2| Vec2::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
-    // View twist (group 51, degrees), within one turn.
-    let twist = t.f(51).filter(|a| a.is_finite()).map_or(0.0, |a| cadaddy_geom::norm_angle(a.to_radians()));
     let tile = VportTile { min: clamp(min), max: clamp(max), center, height, aspect, twist };
     let name = if name.eq_ignore_ascii_case(VportConfig::ACTIVE) { VportConfig::ACTIVE.to_string() } else { name };
     let room = d.vports.len() < MAX_OBJECTS;

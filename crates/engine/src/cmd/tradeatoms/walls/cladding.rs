@@ -72,7 +72,12 @@ impl System {
             None => (4.0, 8.0),
         };
         Some(System {
-            trade: if s("trade") == "masonry" { "masonry" } else { "cladding" },
+            trade: match s("trade").as_str() {
+                "masonry" => "masonry",
+                // An interior panel finish (FRP) is the finishes trade's (Q6712).
+                "finishes" => "finishes",
+                _ => "cladding",
+            },
             kind: match s("kind").as_str() {
                 "plaster" => "plaster",
                 "panel" => "panel",

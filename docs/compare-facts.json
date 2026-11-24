@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1300,
-    "count": 1300,
+    "callableAsJson": 1308,
+    "count": 1308,
     "ids": [
       "-attedit",
       "-block",
@@ -13,6 +13,7 @@
       "-plot",
       "-plottermanager",
       "-style",
+      "-units",
       "-vports",
       "-wblock",
       "-xref",
@@ -27,6 +28,7 @@
       "3drotate",
       "3dscale",
       "3dwalk",
+      "accessories.read",
       "actbasepoint",
       "actions",
       "activity",
@@ -67,6 +69,7 @@
       "arch.read",
       "arctext",
       "area",
+      "arealight",
       "array",
       "array.grip",
       "array.grips",
@@ -298,6 +301,7 @@
       "conduit.read",
       "conduit.reroute",
       "conduit.reroute_run",
+      "conduit.rewire",
       "conduit.route",
       "conduit.run_edits",
       "conduit.runs",
@@ -595,9 +599,11 @@
       "job.answer",
       "job.explain",
       "job.next",
+      "job.questions",
       "job.report",
       "job.rules",
       "job.set_mode",
+      "job.sheets.review",
       "job.sheets.set",
       "job.start",
       "job.status",
@@ -722,6 +728,7 @@
       "mep.read_devices",
       "mep.resize",
       "mep.set",
+      "minsert",
       "mirror",
       "mkltype",
       "mkshape",
@@ -1160,6 +1167,7 @@
       "torient",
       "torus",
       "tour.create",
+      "tour.export",
       "tour.list",
       "tour.rooms",
       "tour.timing",
@@ -1304,8 +1312,8 @@
       "zoom.realtime",
       "zoom.window"
     ],
-    "inMenus": 550,
-    "typed": 565
+    "inMenus": 551,
+    "typed": 568
   },
   "features": {
     "ifcExport": true,

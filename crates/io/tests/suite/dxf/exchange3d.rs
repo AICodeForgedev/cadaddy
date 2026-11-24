@@ -3,10 +3,10 @@
 //! are refused without panicking.
 
 use cadaddy_color::Rgb;
-use cadaddy_doc::material::Material;
+use cadaddy_doc::material::{Material, Texture};
 use cadaddy_doc::*;
 use cadaddy_geom::Vec3;
-use cadaddy_io::mesh3d_io::{read_gltf, read_obj, read_stl, write_glb, write_gltf, write_obj, write_stl};
+use cadaddy_io::mesh3d_io::{MAX_TRIS, read_gltf, read_obj, read_stl, write_glb, write_gltf, write_obj, write_stl};
 use serde_json::Value;
 
 fn boxmesh(lo: Vec3, hi: Vec3) -> Mesh {
@@ -184,4 +184,118 @@ fn hostile_files_are_refused() {
     let mut lying = vec![0u8; 84];
     lying[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(read_stl(&lying).is_err());
+}
+
+/// Base64 for a data URI.
+fn b64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            out.push(if i <= c.len() { char::from(A[((n >> shift) & 63) as usize]) } else { '=' });
+        }
+    }
+    out
+}
+
+#[test]
+fn gltf_triangle_budget_is_for_the_whole_file() {
+    // One mesh: a 72 x 72 vertex grid, 10,082 triangles, in a ~180 KB data URI.
+    let side = 72u16;
+    let mut bin = Vec::new();
+    for y in 0..side {
+        for x in 0..side {
+            for v in [f32::from(x), 0.0, f32::from(y)] {
+                bin.extend(v.to_le_bytes());
+            }
+        }
+    }
+    let pos_len = bin.len();
+    let mut tris_per_mesh = 0usize;
+    for y in 0..side - 1 {
+        for x in 0..side - 1 {
+            let i = y * side + x;
+            for k in [i, i + 1, i + side, i + 1, i + side + 1, i + side] {
+                bin.extend(k.to_le_bytes());
+            }
+            tris_per_mesh += 2;
+        }
+    }
+    assert!(tris_per_mesh >= 10_000);
+    let idx_len = bin.len() - pos_len;
+    // 17 levels, each node listing the next one twice and every node drawing the mesh: 131,071
+    // node visits, over a billion triangles if the budget were per mesh.
+    let levels = 17;
+    let nodes: Vec<Value> = (0..levels)
+        .map(|i| if i + 1 < levels { serde_json::json!({ "mesh": 0, "children": [i + 1, i + 1] }) } else { serde_json::json!({ "mesh": 0 }) })
+        .collect();
+    let doc = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": nodes,
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": usize::from(side) * usize::from(side), "type": "VEC3",
+              "min": [0.0, 0.0, 0.0], "max": [f32::from(side - 1), 0.0, f32::from(side - 1)] },
+            { "bufferView": 1, "componentType": 5123, "count": tris_per_mesh * 3, "type": "SCALAR" }
+        ],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": pos_len },
+            { "buffer": 0, "byteOffset": pos_len, "byteLength": idx_len }
+        ],
+        "buffers": [{ "byteLength": bin.len(), "uri": format!("data:application/octet-stream;base64,{}", b64(&bin)) }],
+    });
+    let file = serde_json::to_vec(&doc).unwrap();
+    assert!(file.len() < 400_000, "{}", file.len());
+    let start = std::time::Instant::now();
+    let got = read_gltf(&file, "fanout.gltf");
+    let took = start.elapsed();
+    if let Ok(d) = got {
+        let (n, _, _) = summary(&d);
+        assert!(n <= MAX_TRIS, "{n} triangles from a {} byte file", file.len());
+        // The budget is spent, not stopped at the first node.
+        assert!(n > MAX_TRIS - tris_per_mesh, "{n}");
+    }
+    assert!(took.as_secs() < 60, "{took:?}");
+}
+
+#[test]
+fn textures_go_out_with_glb_and_obj() {
+    let mut d = Drawing::new_metric();
+    d.header.set_i64("INSUNITS", 4);
+    let mut m = Material::new("Brick wall");
+    m.color_map = Some(Texture::Library("brick-red".into()));
+    d.materials.push(m);
+    let c = Common { material: Some("Brick wall".into()).into(), ..Common::default() };
+    d.add(&Space::Model, c, EntityKind::Mesh(boxmesh(Vec3::ZERO, Vec3::new(1000.0, 200.0, 1000.0)))).unwrap();
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    // GLB: material -> texture -> image -> buffer view holding a PNG.
+    let glb = write_glb(&d);
+    let u32_at = |o: usize| u32::from_le_bytes([glb[o], glb[o + 1], glb[o + 2], glb[o + 3]]) as usize;
+    let jlen = u32_at(12);
+    let doc: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+    let bin = &glb[28 + jlen..];
+    for key in ["images", "textures", "samplers"] {
+        assert!(doc[key].as_array().is_some_and(|a| !a.is_empty()), "{key}: {doc}");
+    }
+    let brick = doc["materials"].as_array().unwrap().iter().find(|m| m["name"] == "Brick wall").unwrap();
+    let ti = brick["pbrMetallicRoughness"]["baseColorTexture"]["index"].as_u64().unwrap() as usize;
+    let tex = &doc["textures"][ti];
+    assert!(tex["sampler"].as_u64().is_some_and(|s| (s as usize) < doc["samplers"].as_array().unwrap().len()));
+    let image = &doc["images"][tex["source"].as_u64().unwrap() as usize];
+    assert_eq!(image["mimeType"], "image/png");
+    let view = &doc["bufferViews"][image["bufferView"].as_u64().unwrap() as usize];
+    let (off, len) = (view["byteOffset"].as_u64().unwrap_or(0) as usize, view["byteLength"].as_u64().unwrap() as usize);
+    assert!(len > PNG.len() && off + len <= bin.len());
+    assert_eq!(&bin[off..off + PNG.len()], PNG);
+    // OBJ: the MTL names the PNG, which comes with it.
+    let out = write_obj(&d, "model.mtl");
+    let map = out.mtl.lines().find_map(|l| l.strip_prefix("map_Kd ")).unwrap_or_else(|| panic!("{}", out.mtl));
+    assert!(map.starts_with("model-") && map.ends_with(".png"), "{map}");
+    assert!(map["model-".len()..map.len() - 4].parse::<usize>().is_ok(), "{map}");
+    let (_, png) = out.textures.iter().find(|(n, _)| n == map).unwrap();
+    assert!(png.len() > PNG.len());
+    assert_eq!(&png[..PNG.len()], PNG);
 }

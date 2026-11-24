@@ -70,7 +70,17 @@ struct Grid {
     /// Its line is drawn (a line or polyline run from its bubble); else laid across its row of
     /// bubbles (a dashed grid's pieces too short to be its line).
     drawn: bool,
+    /// How far its bubble stands off its line (drawing units; 0 on it): a bubble the drafter
+    /// moved aside on a jogged leader, and what put the line elsewhere than through the bubble.
+    bubble_off: f64,
+    off_by: Option<&'static str>,
 }
+
+/// A bubble's line reached by its leader ([`leader_line`]).
+const BY_LEADER: &str = "leader";
+/// A bubble's line where the dimension strings and the level's other sheets put it
+/// ([`settle_displaced`]).
+const BY_DIMENSIONS: &str = "dimensions and other sheets";
 
 /// A grid label: 1–4 letters, digits and dots (`A`, `12`, `C.1`, `AA`).
 fn grid_label(t: &str) -> bool {
@@ -134,8 +144,12 @@ fn bubbles(d: &Drawing, ents: &[&Arc<Entity>], k: f64) -> Vec<Bubble> {
                     .filter_map(|be| match &be.kind {
                         EntityKind::Circle(c) => Some((c.center.xy(), c.radius)),
                         EntityKind::LwPolyline(pl) if pl.closed && (5..=12).contains(&pl.vertices.len()) => {
-                            let c = pl.vertices.iter().fold(Vec2::new(0.0, 0.0), |a, v| a + v.p) * (1.0 / pl.vertices.len() as f64);
-                            Some((c, pl.vertices.iter().map(|v| v.p.dist(c)).fold(0.0, f64::max)))
+                            // Its corners once each: a closing corner drawn twice pulls the mean off.
+                            let ring = distinct_ring(&pl.vertices.iter().map(|v| v.p).collect::<Vec<_>>());
+                            (ring.len() >= 3).then(|| {
+                                let c = ring.iter().fold(Vec2::new(0.0, 0.0), |a, p| a + *p) * (1.0 / ring.len() as f64);
+                                (c, ring.iter().map(|p| p.dist(c)).fold(0.0, f64::max))
+                            })
                         }
                         // A circle drawn as a path, made a symbol block by the PDF import.
                         EntityKind::LwPolyline(pl) if pl.vertices.len() > 12 => round_path(&pl.vertices.iter().map(|v| v.p).collect::<Vec<_>>()),
@@ -283,6 +297,202 @@ fn pointing(lines: &[(Vec2, Vec2)], b: &Bubble) -> Option<(Vec2, Vec2)> {
         .map(|&(a, c)| if a.dist(b.at) <= c.dist(b.at) { (a, c) } else { (c, a) })
 }
 
+/// How far `p` stands off the line through `a` and `b`.
+fn off_line(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let len = a.dist(b);
+    if len > 1e-12 { (b - a).cross(p - a).abs() / len } else { p.dist(a) }
+}
+
+/// Straight pieces read at most for leaders and dashed grid lines.
+const MAX_SEGMENTS: usize = 400_000;
+
+/// The straight pieces of some objects: lines and the straight segments of open polylines (a
+/// dashed grid line's dashes, a bubble's leader, whole grid lines).
+fn segments(ents: &[&Arc<Entity>]) -> Vec<(Vec2, Vec2)> {
+    let mut out = Vec::new();
+    for e in ents {
+        if out.len() >= MAX_SEGMENTS {
+            break;
+        }
+        match &e.kind {
+            EntityKind::Line(l) => out.push((l.a.xy(), l.b.xy())),
+            EntityKind::LwPolyline(pl) if !pl.closed => {
+                for w in pl.vertices.windows(2).take(MAX_ITEMS) {
+                    if let [v, u] = w
+                        && v.bulge.abs() <= 1e-9
+                        && v.p.dist(u.p) > 1e-9
+                    {
+                        out.push((v.p, u.p));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.retain(|(a, b)| a.is_finite() && b.is_finite() && a.dist(*b) > 1e-9);
+    out
+}
+
+/// A bubble's leader is this many pieces at most ...
+const MAX_LEADER_PIECES: usize = 3;
+/// ... and this many bubble radii long at most, all told.
+const MAX_LEADER_RADII: f64 = 6.0;
+/// A dashed grid line's gaps are this long at most (inches).
+const MAX_DASH_GAP_IN: f64 = 48.0;
+
+/// The stretches (`t0`, `t1` along unit `u` from `p`) where the pieces of `segs` lying on the line
+/// through `p` (parallel and within 1" of it, `k` units an inch; not those of `skip`) run on with gaps of at most
+/// [`MAX_DASH_GAP_IN`]: a dashed grid line's dashes make one stretch, as a whole line does.
+fn runs_on(p: Vec2, u: Vec2, segs: &[(Vec2, Vec2)], skip: &[usize], k: f64) -> Vec<(f64, f64)> {
+    let mut iv: Vec<(f64, f64)> = segs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !skip.contains(i))
+        .map(|(_, s)| s)
+        .filter(|(a, b)| {
+            let v = *b - *a;
+            u.cross(v).abs() <= 1e-3 * v.len() && u.cross(*a - p).abs() <= k && u.cross(*b - p).abs() <= k
+        })
+        .map(|(a, b)| {
+            let (s, t) = ((*a - p).dot(u), (*b - p).dot(u));
+            (s.min(t), s.max(t))
+        })
+        .collect();
+    iv.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let gap = MAX_DASH_GAP_IN * k;
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (s, t) in iv {
+        match out.last_mut() {
+            Some(last) if s <= last.1 + gap => last.1 = last.1.max(t),
+            _ => out.push((s, t)),
+        }
+    }
+    out
+}
+
+/// The grid line a bubble's leader reaches: a chain of up to [`MAX_LEADER_PIECES`] short straight
+/// pieces (all told [`MAX_LEADER_RADII`] radii at most) from the bubble's edge, ending where a grid
+/// line 10' or more starts (one line, or dashes in a row) that runs away from the bubble and does
+/// not point through its centre: the drafter moved the bubble aside on a jog. Its ends, the
+/// leader's end first. None for a bubble whose line points through it ([`pointing`]'s case).
+fn leader_line(b: &Bubble, segs: &[(Vec2, Vec2)], k: f64) -> Option<(Vec2, Vec2)> {
+    if !(k.is_finite() && k > 0.0 && b.r > 0.0) {
+        return None;
+    }
+    let (tol, max_len, edge) = (0.15 * b.r, MAX_LEADER_RADII * b.r, 1.3 * b.r);
+    // Leaders so far: the pieces used, where it ends, how long it is.
+    let mut todo: Vec<(Vec<usize>, Vec2, f64)> = segs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(a, c))| {
+            let len = a.dist(c);
+            let out = if a.dist(b.at) <= edge && c.dist(b.at) > edge {
+                c
+            } else if c.dist(b.at) <= edge && a.dist(b.at) > edge {
+                a
+            } else {
+                return None;
+            };
+            (len <= max_len).then(|| (vec![i], out, len))
+        })
+        .take(16)
+        .collect();
+    let mut looked = 0usize;
+    while !todo.is_empty() && looked < 64 {
+        let mut next = Vec::new();
+        for (used, p, len) in todo {
+            looked += 1;
+            // Pieces starting at the leader's end: a grid line's first dash (or whole line), or
+            // the leader's next piece.
+            let from_p: Vec<(usize, Vec2)> = segs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !used.contains(i))
+                .filter_map(|(i, &(a, c))| {
+                    if a.dist(p) <= tol {
+                        Some((i, c))
+                    } else if c.dist(p) <= tol {
+                        Some((i, a))
+                    } else {
+                        None
+                    }
+                })
+                .take(16)
+                .collect();
+            for &(i, far) in &from_p {
+                let u = (far - p).normalized();
+                if !u.is_finite() {
+                    continue;
+                }
+                let run = runs_on(p, u, segs, &used, k).into_iter().find(|&(s, t)| s >= -tol && s <= tol && t >= 120.0 * k);
+                if let Some((_, t)) = run {
+                    let q = p + u * t;
+                    // Away from the bubble, and not through it (then its line ends at it).
+                    if (b.at - p).dot(u) <= b.r && off_line(b.at, p, q) > GRID_THROUGH * b.r && off_line(b.at, p, q) <= max_len {
+                        return Some((p, q));
+                    }
+                    continue;
+                }
+                let more = segs.get(i).map_or(f64::INFINITY, |(a, c)| a.dist(*c));
+                if used.len() < MAX_LEADER_PIECES && len + more <= max_len && far.dist(b.at) > edge {
+                    let mut u2 = used.clone();
+                    u2.push(i);
+                    next.push((u2, far, len + more));
+                }
+            }
+        }
+        todo = next;
+    }
+    None
+}
+
+/// A led grid line is at least this share of its row's grid lines' length.
+const LED_ROW_SHARE: f64 = 0.2;
+
+/// Whether the line `p`–`q` a bubble's leader reaches is drawn like its row's grids: at least
+/// [`LED_ROW_SHARE`] of the median length of the lines of the nearest grid bubbles in its row (the
+/// same family, beside it across the line's direction), each measured from its own bubble (a line
+/// ending at it, or a whole line or dashes starting by it). False when fewer than two of them show
+/// a line (a grid's bubble stands in a row of grids).
+fn like_its_row(b: &Bubble, (p, q): (Vec2, Vec2), all: &[Bubble], lines: &[(Vec2, Vec2)], segs: &[(Vec2, Vec2)], k: f64) -> bool {
+    let u = (q - p).normalized();
+    if !u.is_finite() {
+        return false;
+    }
+    let family = |l: &str| l.chars().next().is_some_and(|c| c.is_ascii_digit());
+    let mut row: Vec<&Bubble> = all
+        .iter()
+        .filter(|o| {
+            !o.label.eq_ignore_ascii_case(&b.label)
+                && family(&o.label) == family(&b.label)
+                && model_grid_label(&o.label)
+                && ((o.at - b.at).dot(u)).abs() <= 2.0 * b.r
+                && o.at.dist(b.at) > b.r
+        })
+        .collect();
+    row.sort_by(|x, y| x.at.dist(b.at).total_cmp(&y.at.dist(b.at)));
+    let mut lens: Vec<f64> = row
+        .into_iter()
+        .take(4)
+        .filter_map(|o| {
+            if let Some((a, c)) = pointing(lines, o) {
+                return Some(a.dist(c));
+            }
+            // Its line on the same side as the led one, starting within a few radii of it.
+            runs_on(o.at, u, segs, &[], k)
+                .into_iter()
+                .find(|&(s, t)| s <= MAX_LEADER_RADII * o.r && t >= 120.0 * k + s.max(0.0))
+                .map(|(s, t)| t - s.max(0.0))
+        })
+        .collect();
+    if lens.len() < 2 {
+        return false;
+    }
+    lens.sort_by(f64::total_cmp);
+    let mid = lens.get(lens.len() / 2).copied().unwrap_or(0.0);
+    p.dist(q) >= LED_ROW_SHARE * mid
+}
+
 /// A bubble at the other end of a grid line the sheet's grids (`sure`) label: the line pointing
 /// through it runs to a grid bubble of the same label (a grid bubbled at both ends, the row at
 /// this end cut off).
@@ -351,18 +561,61 @@ fn grid_ordinal(label: &str) -> Option<i64> {
 /// A grid line points through its bubble's centre: off it by at most this share of its radius.
 const GRID_THROUGH: f64 = 0.25;
 
+/// The points of a closed path once each: a repeated point, and the last one where it is the
+/// first again (a PDF closes a circle's path by drawing its first point a second time).
+fn distinct_ring(pts: &[Vec2]) -> Vec<Vec2> {
+    let mut out: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if out.last().is_none_or(|q| q.dist(*p) > 1e-9) {
+            out.push(*p);
+        }
+    }
+    while out.len() > 1 && out.first().zip(out.last()).is_some_and(|(a, b)| a.dist(*b) <= 1e-9) {
+        out.pop();
+    }
+    out
+}
+
 /// The centre and radius of a path drawn as a circle: every point within 6% of one radius from
-/// the centre and the points going at least 300° round it.
+/// the centre and the points going at least 300° round it. The circle is fitted to the points by
+/// least squares, so neither the path's closing point (its first one drawn again) nor points
+/// spaced unevenly round it pull the centre off (Q6837: the mean of a 27-point path put a grid
+/// bubble's centre, and the dashed grid laid through it, 0.94" off the drawn line).
 pub(crate) fn round_path(pts: &[Vec2]) -> Option<(Vec2, f64)> {
-    let o = pts.iter().fold(Vec2::new(0.0, 0.0), |a, p| a + *p) * (1.0 / pts.len() as f64);
-    let rs: Vec<f64> = pts.iter().map(|p| p.dist(o)).collect();
-    let r = rs.iter().sum::<f64>() / rs.len() as f64;
-    if !(r.is_finite() && r > 0.0) || rs.iter().any(|x| (x - r).abs() > 0.06 * r) {
+    let ps = distinct_ring(pts);
+    if ps.len() < 3 {
         return None;
     }
-    let mut angles: Vec<f64> = pts.iter().map(|p| (p.y - o.y).atan2(p.x - o.x)).collect();
+    let n = ps.len() as f64;
+    let m = ps.iter().fold(Vec2::new(0.0, 0.0), |a, p| a + *p) * (1.0 / n);
+    // The algebraic circle fit about the points' mean: (u − a)² + (v − b)² = r².
+    let (mut suu, mut suv, mut svv, mut suuu, mut svvv, mut suvv, mut svuu) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for p in &ps {
+        let (u, v) = (p.x - m.x, p.y - m.y);
+        suu += u * u;
+        suv += u * v;
+        svv += v * v;
+        suuu += u * u * u;
+        svvv += v * v * v;
+        suvv += u * v * v;
+        svuu += v * u * u;
+    }
+    let det = suu * svv - suv * suv;
+    if det.is_nan() || det.abs() <= 1e-12 * (suu + svv).powi(2) {
+        return None;
+    }
+    let (bu, bv) = (0.5 * (suuu + suvv), 0.5 * (svvv + svuu));
+    let (a, b) = ((bu * svv - bv * suv) / det, (bv * suu - bu * suv) / det);
+    let o = m + Vec2::new(a, b);
+    let rs: Vec<f64> = ps.iter().map(|p| p.dist(o)).collect();
+    let r = rs.iter().sum::<f64>() / n;
+    if !(r.is_finite() && r > 0.0 && o.x.is_finite() && o.y.is_finite()) || rs.iter().any(|x| (x - r).abs() > 0.06 * r) {
+        return None;
+    }
+    let mut angles: Vec<f64> = ps.iter().map(|p| (p.y - o.y).atan2(p.x - o.x)).collect();
     angles.sort_by(f64::total_cmp);
-    let gap = angles.windows(2).map(|w| w[1] - w[0]).chain([angles[0] + std::f64::consts::TAU - angles[angles.len() - 1]]).fold(0.0, f64::max);
+    let (Some(first), Some(last)) = (angles.first().copied(), angles.last().copied()) else { return None };
+    let gap = angles.windows(2).map(|w| w[1] - w[0]).chain([first + std::f64::consts::TAU - last]).fold(0.0, f64::max);
     (gap <= std::f64::consts::TAU / 6.0).then_some((o, r))
 }
 
@@ -408,6 +661,68 @@ fn grid_lines(ents: &[&Arc<Entity>], k: f64) -> Vec<(Vec2, Vec2)> {
     out
 }
 
+/// The short straight pieces of a set of objects (a dashed line's dashes: lines 1" to 10' long).
+fn dash_pieces(ents: &[&Arc<Entity>], k: f64) -> Vec<(Vec2, Vec2)> {
+    let mut out = Vec::new();
+    for e in ents {
+        if out.len() >= MAX_ITEMS * 20 {
+            break;
+        }
+        let piece = match &e.kind {
+            EntityKind::Line(l) => Some((l.a.xy(), l.b.xy())),
+            EntityKind::LwPolyline(pl) if !pl.closed && pl.vertices.len() == 2 && pl.vertices.iter().all(|v| v.bulge.abs() <= 1e-9) => {
+                pl.vertices.first().zip(pl.vertices.last()).map(|(a, b)| (a.p, b.p))
+            }
+            _ => None,
+        };
+        if let Some((a, b)) = piece.filter(|(a, b)| a.dist(*b) >= k && a.dist(*b) < 120.0 * k) {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+/// Fewest dashes in line for a dashed grid to be set on them.
+const MIN_GRID_DASHES: usize = 3;
+
+/// The drawn place of a dashed grid laid through its bubble `o` (radius `r`) along `a`–`b`: the
+/// line of the dashes beyond the bubble that run along it within [`GRID_THROUGH`] of its radius,
+/// at least [`MIN_GRID_DASHES`] of them on one line (within 1/32"), the most so; the offset to it.
+/// A bubble is not always drawn centred on its grid line (Q6837: 0.15" off on a set's floor plan);
+/// the grid is where its line is drawn.
+fn dashed_offset(dashes: &[(Vec2, Vec2)], o: Vec2, r: f64, a: Vec2, b: Vec2, reach: f64, k: f64) -> Option<Vec2> {
+    let len = a.dist(b);
+    if len <= 1e-9 {
+        return None;
+    }
+    let u = (b - a) * (1.0 / len);
+    let n = Vec2::new(-u.y, u.x);
+    let mut offs: Vec<f64> = dashes
+        .iter()
+        .filter(|(p, q)| {
+            let v = *q - *p;
+            let l = v.len();
+            l > 1e-9 && u.cross(v).abs() <= 1e-3 * l && {
+                let (sp, sq) = ((*p - o).dot(u), (*q - o).dot(u));
+                sp.min(sq).abs().min(sp.max(sq).abs()) > r && sp.abs().max(sq.abs()) <= reach
+            }
+        })
+        .map(|(p, q)| ((*p - o).dot(n) + (*q - o).dot(n)) / 2.0)
+        .filter(|d| d.abs() <= GRID_THROUGH * r)
+        .collect();
+    offs.sort_by(f64::total_cmp);
+    let tol = k / 32.0;
+    let (mut best, mut at) = (0usize, 0.0);
+    for (i, d) in offs.iter().enumerate() {
+        let group: Vec<f64> = offs.iter().skip(i).take_while(|e| **e - d <= tol).copied().collect();
+        if group.len() > best {
+            best = group.len();
+            at = group.iter().sum::<f64>() / group.len() as f64;
+        }
+    }
+    (best >= MIN_GRID_DASHES).then_some(n * at)
+}
+
 /// Whether the line `a`–`b` lies along grid `g`: parallel, and within 1" of its line.
 fn along(g: &Grid, a: Vec2, b: Vec2, k: f64) -> bool {
     let r = g.b - g.a;
@@ -430,6 +745,8 @@ fn grids(d: &Drawing, ents: &[&Arc<Entity>], k: f64) -> Vec<Grid> {
 /// window tags, section marks).
 fn grids_with(d: &Drawing, ents: &[&Arc<Entity>], k: f64, placing: bool, one_floor: bool) -> Vec<Grid> {
     let lines = grid_lines(ents, k);
+    let dashes = dash_pieces(ents, k);
+    let segs = std::cell::OnceCell::new();
     let mut out: Vec<Grid> = Vec::new();
     let mut all = bubbles(d, ents, k);
     if one_floor {
@@ -466,11 +783,46 @@ fn grids_with(d: &Drawing, ents: &[&Arc<Entity>], k: f64, placing: bool, one_flo
                 Some((Vec2::new(o.x + reach, o.y), Vec2::new(o.x - reach, o.y)))
             }
         };
+        // No line ends at the bubble: the drafter may have moved it aside on a short jogged
+        // leader, and its line is the grid line the leader reaches, along its row's direction
+        // (fix-grid-bubble-jogged-leader: the line through such a bubble put a grid 24" off).
+        // Only a grid's bubble (a grid label) beside grids of its row, its line along theirs and
+        // drawn like theirs: a tag or keynote on a leader to a short line is no grid. (Not by
+        // the whole row's sequence: a level drawn on several sheets repeats its labels along it.)
+        let led = if touching.is_none() && model_grid_label(&label) {
+            let segs = segs.get_or_init(|| segments(ents));
+            leader_line(bubble, segs, k).filter(|&(p, q)| {
+                from_row().is_some_and(|(ra, rb)| {
+                    let (u, v) = (q - p, rb - ra);
+                    u.cross(v).abs() <= 0.02 * u.len() * v.len()
+                }) && like_its_row(bubble, (p, q), &all, &lines, segs, k)
+            })
+        } else {
+            None
+        };
         // The row of bubbles first (a wall or leader passing a bubble is no grid), its own line
-        // for a bubble alone.
-        let (row, drawn) = (if placing { from_row() } else { None }, touching);
-        let line = row.map(|l| (l, false)).or(drawn.map(|l| (l, true))).or_else(|| from_row().map(|l| (l, false)));
+        // for a bubble alone. Placing, a led bubble's row line is moved onto the line it marks.
+        let row = if placing {
+            from_row().map(|(ra, rb)| match led {
+                Some((p, _)) => {
+                    let u = (rb - ra).normalized();
+                    let shift = (p - o) - u * (p - o).dot(u);
+                    (ra + shift, rb + shift)
+                }
+                None => (ra, rb),
+            })
+        } else {
+            None
+        };
+        let line = row.map(|l| (l, false)).or(touching.map(|l| (l, true))).or(led.map(|l| (l, true))).or_else(|| from_row().map(|l| (l, false)));
         let Some(((a, b), drawn)) = line else { continue };
+        // Laid through its bubble, a dashed grid goes onto its dashes.
+        let (a, b) = match (!drawn).then(|| dashed_offset(&dashes, o, r, a, b, reach, k)).flatten() {
+            Some(shift) => (a + shift, b + shift),
+            None => (a, b),
+        };
+        let bubble_off = if led.is_some() { off_line(o, a, b) } else { 0.0 };
+        let off_by = led.is_some().then_some(BY_LEADER);
         // From the bubble end to the far end.
         let (a, b) = if a.dist(o) <= b.dist(o) { (a, b) } else { (b, a) };
         // Placing, a grid runs across the whole plan: a dashed one's first piece is only its direction.
@@ -485,9 +837,12 @@ fn grids_with(d: &Drawing, ents: &[&Arc<Entity>], k: f64, placing: bool, one_flo
             g.a = a0 + u * lo;
             g.b = a0 + u * hi;
             g.drawn |= drawn;
+            if bubble_off > g.bubble_off {
+                (g.bubble_off, g.off_by) = (bubble_off, off_by);
+            }
             continue;
         }
-        out.push(Grid { label, a, b, bubble: o, drawn });
+        out.push(Grid { label, a, b, bubble: o, drawn, bubble_off, off_by });
         if out.len() >= MAX_ITEMS {
             break;
         }
@@ -515,7 +870,11 @@ fn drop_rivals(out: Vec<Grid>, all: &[Bubble], ents: &[&Arc<Entity>], k: f64) ->
         let (lu, lv) = (u.len(), v.len());
         lu > 1e-9 && lv > 1e-9 && g.label.eq_ignore_ascii_case(&h.label) && u.cross(v).abs() <= 0.02 * lu * lv && {
             let off = (h.a - g.a).cross(u).abs() / lu;
-            off > k && off <= RIVAL_WITHIN_IN * k
+            // Side by side along a stretch of both: the same grid on two views of the sheet,
+            // each drawn over its own view only, is no rival.
+            let w = u * (1.0 / lu);
+            let (s0, s1) = ((h.a - g.a).dot(w), (h.b - g.a).dot(w));
+            off > k && off <= RIVAL_WITHIN_IN * k && s0.max(s1) > 0.0 && s0.min(s1) < lu
         }
     };
     let any = out.iter().enumerate().any(|(i, g)| out.iter().skip(i + 1).any(|h| rivals(g, h)));
@@ -715,6 +1074,89 @@ fn dim_checks(gs: &[Grid], dims: &[DimSpan], k: f64) -> Vec<DimCheck> {
     out
 }
 
+/// A grid laid through its bubble (no line of its own reached it) whose spacings disagree with
+/// the plan's dimension strings ([`dim_checks`], every one naming it by the same shift, more than
+/// [`DIM_AGREE_IN`]), where at least one of the level's other sheets ([`CrossSheet`]) puts it off
+/// by that much, is moved onto the grid line the plan draws there (10' or more, a whole line or
+/// dashes, no other grid's), its bubble reported as displaced. Whether any was moved.
+fn settle_displaced(gs: &mut [Grid], checks: &[DimCheck], cross: &[CrossSheet], ents: &[&Arc<Entity>], k: f64) -> bool {
+    if checks.is_empty() || !(k.is_finite() && k > 0.0) {
+        return false;
+    }
+    let mut segs: Option<Vec<(Vec2, Vec2)>> = None;
+    let mut moved = false;
+    for i in 0..gs.len() {
+        let Some(g) = gs.get(i).cloned() else { continue };
+        if g.drawn {
+            continue;
+        }
+        let u = (g.b - g.a).normalized();
+        if !u.is_finite() {
+            continue;
+        }
+        // Each check naming it: the shift (inches, across the dimension) that would make it right.
+        let shifts: Vec<f64> = checks
+            .iter()
+            .filter_map(|c| {
+                let off = c.drawn_in - c.dimension_in;
+                if c.grids.1.eq_ignore_ascii_case(&g.label) {
+                    Some(-off)
+                } else if c.grids.0.eq_ignore_ascii_case(&g.label) {
+                    Some(off)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let Some(&shift) = shifts.first() else { continue };
+        if shift.abs() <= DIM_AGREE_IN || shifts.iter().any(|s| (s - shift).abs() > DIM_AGREE_IN) {
+            continue;
+        }
+        let sheet_says = cross
+            .iter()
+            .filter(|c| c.note.is_none())
+            .any(|c| c.off.iter().any(|(l, o)| l.eq_ignore_ascii_case(&g.label) && (o - shift.abs()).abs() <= DIM_AGREE_IN));
+        if !sheet_says {
+            continue;
+        }
+        // The dimensions' direction is the one the checks measure along: across the grid, in the
+        // order of the two grids' places. The grid's place grows along `n`.
+        let mut n = Vec2::new(-u.y, u.x);
+        let others: Vec<&Grid> = gs.iter().filter(|h| !h.label.eq_ignore_ascii_case(&g.label) && grid_at(h, n).is_some()).collect();
+        // Signs: a check (low, high) has the low grid at the lower place along the dimension; make
+        // `n` point from the low neighbour towards the grid.
+        if let Some(c) = checks.iter().find(|c| c.grids.1.eq_ignore_ascii_case(&g.label))
+            && let Some(lo) = others.iter().find(|h| h.label.eq_ignore_ascii_case(&c.grids.0))
+            && (g.a - lo.a).dot(n) < 0.0
+        {
+            n = n * -1.0;
+        } else if let Some(c) = checks.iter().find(|c| c.grids.0.eq_ignore_ascii_case(&g.label))
+            && let Some(hi) = others.iter().find(|h| h.label.eq_ignore_ascii_case(&c.grids.1))
+            && (hi.a - g.a).dot(n) < 0.0
+        {
+            n = n * -1.0;
+        }
+        let p = g.a + n * (shift * k);
+        let segs = segs.get_or_insert_with(|| segments(ents));
+        let Some((s, t)) =
+            runs_on(p, u, segs, &[], k).into_iter().filter(|(s, t)| t - s >= 120.0 * k).max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))
+        else {
+            continue;
+        };
+        let (a, b) = (p + u * s, p + u * t);
+        // Another grid's line is not this one's.
+        if others.iter().any(|h| (h.b - h.a).cross(u).abs() <= 0.02 * h.a.dist(h.b) && off_line(a, h.a, h.b) <= k) {
+            continue;
+        }
+        let (a, b) = if a.dist(g.bubble) <= b.dist(g.bubble) { (a, b) } else { (b, a) };
+        if let Some(m) = gs.get_mut(i) {
+            *m = Grid { a, b, drawn: true, bubble_off: off_line(g.bubble, a, b), off_by: Some(BY_DIMENSIONS), ..g };
+            moved = true;
+        }
+    }
+    moved
+}
+
 /// Where two grid lines cross (within a few feet of both), and its label (letters first).
 fn intersections(gs: &[Grid], k: f64) -> Vec<(String, Vec2)> {
     let mut out: Vec<(String, Vec2)> = Vec::new();
@@ -838,20 +1280,26 @@ fn cross_sheets(d: &Drawing, sp: &BuildingSpec, level: &str, all: &[&Arc<Entity>
         match consensus(&their_xs, &xs, k) {
             Consensus::Found { s, t, agree, .. } => {
                 row.agreeing = agree.len();
-                for g in grids {
-                    let u = g.b - g.a;
-                    let lu = u.len();
-                    let Some(o) = theirs.iter().find(|o| {
-                        o.label.eq_ignore_ascii_case(&g.label) && lu > 1e-9 && {
-                            let v = o.b - o.a;
-                            v.len() > 1e-9 && u.cross(v).abs() <= 0.02 * lu * v.len()
-                        }
-                    }) else {
-                        continue;
-                    };
-                    let off = ((o.a * s + t) - g.a).cross(u).abs() / lu / k;
-                    if off > DIM_AGREE_IN && row.off.len() < MAX_ITEMS {
-                        row.off.push((g.label.clone(), off));
+                // Each of its grids against the nearest line of that label on the level's plan
+                // (a level drawn on several views repeats its grids: another view's copy is not
+                // where this sheet puts it).
+                for o in &theirs {
+                    let v = o.b - o.a;
+                    let lv = v.len();
+                    let off = grids
+                        .iter()
+                        .filter(|g| {
+                            let u = g.b - g.a;
+                            g.label.eq_ignore_ascii_case(&o.label) && lv > 1e-9 && u.len() > 1e-9 && u.cross(v).abs() <= 0.02 * u.len() * lv
+                        })
+                        .map(|g| ((o.a * s + t) - g.a).cross((g.b - g.a).normalized()).abs() / k)
+                        .min_by(f64::total_cmp);
+                    if let Some(off) = off
+                        && off > DIM_AGREE_IN
+                        && row.off.len() < MAX_ITEMS
+                        && !row.off.iter().any(|(l, _)| l.eq_ignore_ascii_case(&o.label))
+                    {
+                        row.off.push((o.label.clone(), off));
                     }
                 }
             }
@@ -1017,8 +1465,15 @@ fn levels_grids(d: &Drawing, host: Option<&str>, sp: &BuildingSpec, discipline: 
                 let (mine, plan) = level_objects(d, sp, l, &all, discipline);
                 row.grids = grids(d, &mine, k);
                 if checked {
-                    row.checks = dim_checks(&row.grids, &dim_spans(&mine, k), k);
+                    let dims = dim_spans(&mine, k);
+                    row.checks = dim_checks(&row.grids, &dims, k);
                     row.cross = cross_sheets(d, sp, &l.name, &all, &plan, &row.grids, k);
+                    // A bubble moved aside with no leader to follow: its line where the dimensions
+                    // and another sheet put it, when the plan draws one there.
+                    if settle_displaced(&mut row.grids, &row.checks, &row.cross, &mine, k) {
+                        row.checks = dim_checks(&row.grids, &dims, k);
+                        row.cross = cross_sheets(d, sp, &l.name, &all, &plan, &row.grids, k);
+                    }
                 }
                 row.plan = plan;
             }
@@ -1056,6 +1511,19 @@ fn pt(p: Vec2) -> Value {
     json!([(p.x * 1e6).round() / 1e6, (p.y * 1e6).round() / 1e6])
 }
 
+/// A detected grid: its label, line and bubble, and how far the bubble stands off the line (and
+/// what put the line there) when the drafter moved it aside.
+fn grid_json(g: &Grid, k: f64) -> Value {
+    let mut v = json!({"label": g.label, "from": pt(g.a), "to": pt(g.b), "bubble": pt(g.bubble)});
+    if g.bubble_off > 0.0 && k > 0.0 {
+        v["bubbleOffset_in"] = json!((g.bubble_off / k * 100.0).round() / 100.0);
+        if let Some(by) = g.off_by {
+            v["lineBy"] = json!(by);
+        }
+    }
+    v
+}
+
 fn run_detect(s: &mut Session, p: &Value) -> Result<Value> {
     let (sp, _) = current(s, "grids.detect")?;
     let only = str_param(p, "level");
@@ -1069,7 +1537,7 @@ fn run_detect(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|l| {
             let mut row = json!({
                 "level": l.level,
-                "grids": l.grids.iter().map(|g| json!({"label": g.label, "from": pt(g.a), "to": pt(g.b), "bubble": pt(g.bubble)})).collect::<Vec<_>>(),
+                "grids": l.grids.iter().map(|g| grid_json(g, l.k)).collect::<Vec<_>>(),
                 "intersections": l.xs.iter().map(|(n, p)| json!({"label": n, "at": pt(*p)})).collect::<Vec<_>>(),
             });
             if let Some(f) = l.sheet {
@@ -1303,22 +1771,163 @@ fn run_align(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "reference": reference, "levels": rows, "applied": apply }))
 }
 
-/// Fewest grid intersections agreeing for a job to move a storey by them.
-const MIN_STOREY_GRID_PAIRS: usize = 4;
+/// Fewest grid lines of a direction agreeing for a job to fix a storey across them.
+const MIN_STOREY_GRID_LINES: usize = 2;
 
-/// The job build's storeys onto each other by their architectural plans' grids: each storey
-/// drawn in `d` with a base (from its shell's corner, or its rooms) gets the base its grid
-/// intersections give onto the lowest storey with grids, where at least
-/// [`MIN_STOREY_GRID_PAIRS`] agree within 1" on a fit at the same scale, spread across both
-/// ways, moving it at most `max_move` (drawing units). The storeys moved (and by how much, in
-/// inches), why the others weren't, and the storeys whose grids put them further off than
-/// `max_move` (their name and how far, inches: a stack the grids don't confirm, Q6735).
+/// Two grid lines this close to parallel (the sine of the angle between them) are of one direction.
+const GRID_PARALLEL: f64 = 0.01;
+
+/// A grid line's matches whose shifts are within this (inches) vote for one shift.
+const GRID_VOTE_IN: f64 = 1.0;
+
+/// A grid line may miss a storey's registration by this much (inches): more, it is left out of it
+/// and named (Q6837: per floor, the drawn grid lines land on the model's within 1/8").
+const GRID_FIT_IN: f64 = 0.125;
+
+/// Most matched grid line pairs looked at for a storey's registration.
+const MAX_LINE_PAIRS: usize = 4096;
+
+/// A storey's registration onto another by their grid lines ([`grid_line_shift`]).
+#[derive(Debug, PartialEq)]
+struct LineShift {
+    /// The shift taking the storey's drawing onto the reference's (`q = p + t`).
+    t: Vec2,
+    /// The grid lines it rests on, by label.
+    lines: Vec<String>,
+    /// Their largest miss after it (drawing units).
+    worst: f64,
+    /// The lines that agreed with the vote but miss the fit by over [`GRID_FIT_IN`], by label.
+    left_out: Vec<String>,
+}
+
+/// The unit direction of a grid line, pointing into the half plane `x > 0` (or straight up).
+fn grid_dir(g: &Grid) -> Option<Vec2> {
+    let v = g.b - g.a;
+    let l = v.len();
+    if !(l.is_finite() && l > 1e-9) {
+        return None;
+    }
+    let u = v * (1.0 / l);
+    Some(if u.x < -1e-12 || (u.x.abs() <= 1e-12 && u.y < 0.0) { u * -1.0 } else { u })
+}
+
+/// The shift (no scale: storeys share one drawing scale) taking a storey's grid lines `mine` onto
+/// the reference's `reference` by their DRAWN lines: each line matched with the reference's of
+/// its label and direction gives the shift across that direction; per direction, the shift the
+/// most labels agree with within [`GRID_VOTE_IN`] (a tag read as a bubble, a grid label read off
+/// another view, agrees with none; two copies of the reference's plan agreeing equally: the one
+/// nearer `guess`, where the storey stands now); then the least-squares shift over all the lines
+/// agreeing, every line within [`GRID_FIT_IN`] of it (those further are left out and named).
+/// Two directions apart by 30° or more, each with [`MIN_STOREY_GRID_LINES`] lines, are needed.
+fn grid_line_shift(mine: &[Grid], reference: &[Grid], guess: Vec2, k: f64) -> std::result::Result<LineShift, String> {
+    // Per direction (the normal across it): each label's shifts across it.
+    let mut fams: Vec<(Vec2, Vec<(String, f64)>)> = Vec::new();
+    let mut pairs = 0usize;
+    'outer: for g in mine.iter().take(MAX_ITEMS) {
+        let Some(u) = grid_dir(g) else { continue };
+        for h in reference.iter().take(MAX_ITEMS).filter(|h| h.label.eq_ignore_ascii_case(&g.label)) {
+            let Some(w) = grid_dir(h) else { continue };
+            if u.cross(w).abs() > GRID_PARALLEL {
+                continue;
+            }
+            pairs += 1;
+            if pairs > MAX_LINE_PAIRS {
+                break 'outer;
+            }
+            let n = Vec2::new(-w.y, w.x);
+            let d = n.dot(h.a - g.a);
+            let label = g.label.to_ascii_uppercase();
+            match fams.iter_mut().find(|(m, _)| m.cross(n).abs() <= GRID_PARALLEL) {
+                Some((m, list)) => list.push((label, if m.dot(n) < 0.0 { -d } else { d })),
+                None => fams.push((n, vec![(label, d)])),
+            }
+        }
+    }
+    let tol = GRID_VOTE_IN * k;
+    // Per direction, the shift most labels agree with and each label's line nearest it.
+    let mut rows: Vec<(Vec2, String, f64)> = Vec::new();
+    let mut dirs: Vec<Vec2> = Vec::new();
+    for (n, list) in &fams {
+        let want = n.dot(guess);
+        let labels_near = |d: f64| {
+            let mut ls: Vec<&str> = list.iter().filter(|(_, e)| (e - d).abs() <= tol).map(|(l, _)| l.as_str()).collect();
+            ls.sort_unstable();
+            ls.dedup();
+            ls.len()
+        };
+        let Some(&(_, best)) =
+            list.iter().max_by(|a, b| labels_near(a.1).cmp(&labels_near(b.1)).then_with(|| (b.1 - want).abs().total_cmp(&(a.1 - want).abs())))
+        else {
+            continue;
+        };
+        if labels_near(best) < MIN_STOREY_GRID_LINES {
+            continue;
+        }
+        let mut each: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();
+        for (l, e) in list.iter().filter(|(_, e)| (e - best).abs() <= tol) {
+            if each.get(l.as_str()).is_none_or(|x| (e - best).abs() < (x - best).abs()) {
+                each.insert(l.as_str(), *e);
+            }
+        }
+        rows.extend(each.into_iter().map(|(l, e)| (*n, l.to_string(), e)));
+        dirs.push(*n);
+    }
+    // The least-squares shift of the lines kept; a line missing it by over GRID_FIT_IN out, once.
+    let solve = |rows: &[(Vec2, String, f64)]| -> Option<Vec2> {
+        let (mut a, mut b, mut c, mut p, mut q) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (n, _, d) in rows {
+            a += n.x * n.x;
+            b += n.x * n.y;
+            c += n.y * n.y;
+            p += n.x * d;
+            q += n.y * d;
+        }
+        let det = a * c - b * b;
+        // The normals are unit vectors: two directions apart make the system well posed.
+        (det > 1e-6 * (a + c).powi(2)).then(|| Vec2::new((p * c - q * b) / det, (q * a - p * b) / det)).filter(|t| t.x.is_finite() && t.y.is_finite())
+    };
+    let spread = |rows: &[(Vec2, String, f64)]| {
+        // Two directions 30° or more apart, each with enough lines.
+        let count = |m: &Vec2| rows.iter().filter(|(n, _, _)| n.cross(*m).abs() <= GRID_PARALLEL).count();
+        dirs.iter()
+            .filter(|m| count(m) >= MIN_STOREY_GRID_LINES)
+            .any(|m| dirs.iter().any(|o| o.cross(*m).abs() >= 0.5 && count(o) >= MIN_STOREY_GRID_LINES))
+    };
+    if !spread(&rows) {
+        let agree = rows.len();
+        return Err(format!("only {agree} grid lines agree, not {MIN_STOREY_GRID_LINES} in each of two directions"));
+    }
+    let Some(t0) = solve(&rows) else { return Err("its grid lines fix no shift".into()) };
+    let fit_tol = GRID_FIT_IN * k;
+    let (kept, out): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(n, _, d)| (n.dot(t0) - d).abs() <= fit_tol);
+    let mut left_out: Vec<String> = out.into_iter().map(|(_, l, _)| l).collect();
+    left_out.sort();
+    left_out.dedup();
+    if !spread(&kept) {
+        return Err(format!("its grid lines miss each other by over {GRID_FIT_IN}\" ({} left out: {})", left_out.len(), some_labels(&left_out)));
+    }
+    let Some(t) = solve(&kept) else { return Err("its grid lines fix no shift".into()) };
+    let worst = kept.iter().map(|(n, _, d)| (n.dot(t) - d).abs()).fold(0.0, f64::max);
+    let mut lines: Vec<String> = kept.into_iter().map(|(_, l, _)| l).collect();
+    lines.sort();
+    Ok(LineShift { t, lines, worst, left_out })
+}
+
+/// The job build's storeys onto each other by their architectural plans' DRAWN grid lines: each
+/// storey drawn in `d` with a base (from its shell's corner, or its rooms) gets the base its grid
+/// lines give onto the lowest storey with grids ([`grid_line_shift`]: a shift, no scale; every
+/// line used within 1/8" of it), moving it at most `max_move` (drawing units). The storeys moved
+/// (and by how much, in inches), why the others weren't, and the storeys whose grids put them
+/// further off than `max_move` (their name and how far, inches: a stack the grids don't confirm,
+/// Q6735). Q6837: by intersections matched by label with a free scale, a storey whose region
+/// also holds an enlarged plan's grids or tags read as bubbles found no fit (or a scale a hair
+/// off 1 that moved a base far from the origin by an inch), and kept its rooms' place.
 pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -> (Vec<String>, Vec<String>, Vec<(String, f64)>) {
     let found = levels_grids(d, None, sp, PLAN_DISCIPLINE, false);
     // The storeys drawn here with a base and grids: name, elevation, base.
     let usable: Vec<(&LevelGrids, f64, Vec2)> = found
         .iter()
-        .filter(|l| l.xs.len() >= MIN_STOREY_GRID_PAIRS)
+        .filter(|l| l.grids.len() >= 2 * MIN_STOREY_GRID_LINES)
         .filter_map(|l| {
             let x = sp.level(&l.level).filter(|x| x.sheet.is_none() && x.region.is_some())?;
             let b = x.base?;
@@ -1329,29 +1938,15 @@ pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -
     let k = reference.k;
     let (mut moved, mut not, mut off) = (Vec::new(), Vec::new(), Vec::new());
     for &(l, _, old) in usable.iter().filter(|u| u.0.level != reference.level) {
-        let (s, t, agree) = match consensus(&l.xs, &reference.xs, k) {
-            Consensus::Found { s, t, agree, .. } => (s, t, agree),
-            Consensus::Ambiguous => {
-                not.push(format!("{}: two grid fits agree equally", l.level));
-                continue;
-            }
-            Consensus::None => {
-                not.push(format!("{}: no grid fit onto {}", l.level, reference.level));
+        // Where it stands now: its base on the reference's.
+        let shift = match grid_line_shift(&l.grids, &reference.grids, ref_base - old, k) {
+            Ok(f) => f,
+            Err(why) => {
+                not.push(format!("{}: {why} with {}'s", l.level, reference.level));
                 continue;
             }
         };
-        // Agreeing crossings along one grid line fix it along that line only.
-        let at: Vec<Vec2> = l.xs.iter().filter(|(n, _)| agree.contains(n)).map(|(_, p)| *p).collect();
-        let spread = cadaddy_geom::Bounds2::from_points(at.iter().copied());
-        if agree.len() < MIN_STOREY_GRID_PAIRS || spread.is_empty() || spread.width() <= 2.0 * k || spread.height() <= 2.0 * k {
-            not.push(format!("{}: only {} grid intersections agree with {}'s", l.level, agree.len(), reference.level));
-            continue;
-        }
-        if (s - 1.0).abs() > 1e-3 {
-            not.push(format!("{}: its grids are at {s:.4}× {}'s scale", l.level, reference.level));
-            continue;
-        }
-        let base = (ref_base - t) * (1.0 / s);
+        let base = ref_base - shift.t;
         let by = base.dist(old);
         if by > max_move {
             not.push(format!("{}: its grids put it {:.1}\" off its base, more than {:.1}\"", l.level, by / k, max_move / k));
@@ -1363,14 +1958,19 @@ pub(crate) fn align_storeys(d: &Drawing, sp: &mut BuildingSpec, max_move: f64) -
         }
         if let Some(x) = sp.levels.iter_mut().find(|x| x.name == l.level) {
             x.base = Some([(base.x * 1e6).round() / 1e6, (base.y * 1e6).round() / 1e6]);
-            moved.push(format!(
-                "{} by ({:.2}\", {:.2}\") onto {} ({} grid intersections)",
+            let mut said = format!(
+                "{} by ({:.2}\", {:.2}\") onto {} ({} grid lines, within {:.2}\")",
                 l.level,
                 (base.x - old.x) / k,
                 (base.y - old.y) / k,
                 reference.level,
-                agree.len()
-            ));
+                shift.lines.len(),
+                shift.worst / k
+            );
+            if !shift.left_out.is_empty() {
+                said.push_str(&format!("; left out, over {GRID_FIT_IN}\" off: {}", some_labels(&shift.left_out)));
+            }
+            moved.push(said);
         }
     }
     (moved, not, off)
@@ -1601,14 +2201,18 @@ fn plan_grid(d: &Drawing, ents: &[&Arc<Entity>], k: f64) -> Vec<Grid> {
             ok.push((b.at, b.r, b.label.clone()));
         }
     }
-    // A grid bubble of its label on the grid's line (at either end).
+    // A grid bubble of its label on the grid's line (at either end), or the bubble it was read
+    // from when that was moved aside on a leader.
     let on_line = |g: &Grid| {
         let (u, len) = (g.b - g.a, g.a.dist(g.b));
         ok.iter().any(|(at, r, l)| {
-            l.eq_ignore_ascii_case(&g.label) && len > 1e-9 && u.cross(*at - g.a).abs() / len <= *r && {
-                let t = u.dot(*at - g.a) / len;
-                t >= -2.0 * r && t <= len + 2.0 * r
-            }
+            l.eq_ignore_ascii_case(&g.label)
+                && len > 1e-9
+                && ((g.bubble_off > 0.0 && at.dist(g.bubble) <= 0.5 * r)
+                    || u.cross(*at - g.a).abs() / len <= *r && {
+                        let t = u.dot(*at - g.a) / len;
+                        t >= -2.0 * r && t <= len + 2.0 * r
+                    })
         })
     };
     let mut one: Vec<(Grid, (bool, usize))> = Vec::new();
@@ -2815,7 +3419,7 @@ mod tests {
             let d = s.doc().unwrap();
             let (moved, not, off) = align_storeys(d, &mut sp, 36.0);
             assert!(off.is_empty(), "{off:?}");
-            assert_eq!(moved, vec!["L2 by (1.50\", 1.50\") onto L1 (9 grid intersections)".to_string()], "{arch_links}: {not:?}");
+            assert_eq!(moved, vec!["L2 by (1.50\", 1.50\") onto L1 (6 grid lines, within 0.00\")".to_string()], "{arch_links}: {not:?}");
             assert_eq!(sp.level("L2").and_then(|l| l.base), Some([5005.0, -1.0]), "the grids' place, not the shell's corner");
             assert_eq!(sp.level("L1").and_then(|l| l.base), Some([-8.0, -8.0]), "the lowest storey stays");
             // A storey the grids would move further than a sheet is drawn off stays.
@@ -2825,6 +3429,155 @@ mod tests {
             assert!(off.len() == 1 && off[0].0 == "L2" && (off[0].1 - 1.5 * 2f64.sqrt()).abs() < 0.01, "{off:?}");
             assert_eq!(sp.level("L2").and_then(|l| l.base), Some([5003.5, -2.5]));
         }
+    }
+
+    /// A grid bubble as a PDF draws it: a path of `n` points round `c` from angle 0, closed by its
+    /// first point drawn again.
+    fn pdf_ring(c: [f64; 2], r: f64, n: i32) -> Vec<[f64; 2]> {
+        let mut pts: Vec<[f64; 2]> =
+            (0..n).map(|i| f64::from(i) * std::f64::consts::TAU / f64::from(n)).map(|a| [c[0] + r * a.cos(), c[1] + r * a.sin()]).collect();
+        pts.push([c[0] + r, c[1]]);
+        pts
+    }
+
+    /// Grids as a PDF draws them (Q6837): dashed lines, each bubble a 26-point path closed on its
+    /// first point, its label inside; vertical grids `xs` bubbled below, horizontal `ys` left, at
+    /// `o` scaled `k`.
+    fn pdf_closed_grid_view(s: &mut crate::Session, o: [f64; 2], k: f64, xs: &[(f64, &str)], ys: &[(f64, &str)]) {
+        let p = |x: f64, y: f64| [o[0] + x * k, o[1] + y * k];
+        let dashes = |s: &mut crate::Session, a: [f64; 2], b: [f64; 2]| {
+            let n = 40;
+            for i in (0..n).step_by(2) {
+                let t = |j: i32| [a[0] + (b[0] - a[0]) * f64::from(j) / f64::from(n), a[1] + (b[1] - a[1]) * f64::from(j) / f64::from(n)];
+                s.execute("line", &json!({"points": [t(i), t(i + 1)]})).unwrap();
+            }
+        };
+        for &(x, label) in xs {
+            dashes(s, p(x, -70.0), p(x, 700.0));
+            s.execute("pline", &json!({"points": pdf_ring(p(x, -96.0), 25.5 * k, 26)})).unwrap();
+            s.execute("text", &json!({"at": p(x - 4.0, -100.0), "text": label, "height": 18.0 * k})).unwrap();
+        }
+        for &(y, label) in ys {
+            dashes(s, p(-70.0, y), p(1000.0, y));
+            s.execute("pline", &json!({"points": pdf_ring(p(-96.0, y), 25.5 * k, 26)})).unwrap();
+            s.execute("text", &json!({"at": p(-100.0, y - 4.0), "text": label, "height": 18.0 * k})).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_pdf_bubble_closed_on_its_first_point_puts_its_dashed_grid_on_the_drawn_line() {
+        // The circle's centre, not the mean of its points (the first one counted twice).
+        let (o, r) =
+            round_path(&pdf_ring([348.638, 1525.777], 25.5, 26).iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>()).expect("a bubble");
+        assert!(o.dist(Vec2::new(348.638, 1525.777)) < 1e-9 && (r - 25.5).abs() < 1e-9, "{o:?} {r}");
+        // Unevenly spaced points round it (a PDF's curves tessellated) don't pull it either.
+        let uneven: Vec<Vec2> = [0.0_f64, 0.1, 0.2, 0.3, 0.5, 1.0, 1.6, 2.4, 3.3, 4.2, 5.0, 5.6, 6.0, 6.1, 6.2]
+            .iter()
+            .map(|a| Vec2::new(10.0 + 30.0 * a.cos(), -4.0 + 30.0 * a.sin()))
+            .collect();
+        assert!(round_path(&uneven).is_some_and(|(o, _)| o.dist(Vec2::new(10.0, -4.0)) < 1e-9));
+        // grids.detect's dashed grids lie on their drawn dashes.
+        let mut s = crate::Session::new();
+        let (gx, gy) = ([(0.0, "1"), (153.375, "2"), (303.375, "3")], [(0.0, "A"), (52.64, "B"), (103.68, "C")]);
+        pdf_closed_grid_view(&mut s, [348.638, 1000.0], 1.0, &gx, &gy);
+        let d = s.doc().unwrap();
+        let k = units_per_inch(d);
+        let gs = grids(d, &plan_objects(d), k);
+        assert_eq!(gs.len(), 6, "{gs:?}");
+        for g in &gs {
+            let drawn = gx
+                .iter()
+                .find(|(_, l)| *l == g.label)
+                .map(|(x, _)| (true, 348.638 + x))
+                .or_else(|| gy.iter().find(|(_, l)| *l == g.label).map(|(y, _)| (false, 1000.0 + y)));
+            let Some((vertical, at)) = drawn else { panic!("{}", g.label) };
+            let got = if vertical { g.a.x } else { g.a.y };
+            assert!((got - at).abs() <= 0.125 * k, "grid {} at {got}, drawn at {at}", g.label);
+        }
+        // A bubble drawn 0.15" off its dashed line: the grid is where its line is drawn.
+        let mut s = crate::Session::new();
+        for (x, label) in [(100.0, "1"), (250.0, "2"), (400.0, "3")] {
+            for i in 0..12 {
+                let y = -70.0 + f64::from(i) * 60.0;
+                s.execute("line", &json!({"points": [[x, y], [x, y + 48.0]]})).unwrap();
+            }
+            s.execute("pline", &json!({"points": pdf_ring([x + 0.15, -96.0], 25.5, 26)})).unwrap();
+            s.execute("text", &json!({"at": [x - 4.0, -100.0], "text": label, "height": 18.0})).unwrap();
+        }
+        let d = s.doc().unwrap();
+        let gs = grids(d, &plan_objects(d), units_per_inch(d));
+        assert_eq!(gs.len(), 3, "{gs:?}");
+        for g in &gs {
+            let at = match g.label.as_str() {
+                "1" => 100.0,
+                "2" => 250.0,
+                _ => 400.0,
+            };
+            assert!((g.a.x - at).abs() < 1e-6 && (g.b.x - at).abs() < 1e-6, "grid {} at {:?}, drawn at {at}", g.label, g.a);
+        }
+    }
+
+    /// A tag in a circle (a window or wall type, `W1`) as a PDF draws it, its leader under it.
+    fn pdf_tag(s: &mut crate::Session, at: [f64; 2], label: &str) {
+        s.execute("pline", &json!({"points": pdf_ring(at, 9.0, 26)})).unwrap();
+        s.execute("text", &json!({"at": [at[0] - 4.0, at[1] - 4.0], "text": label, "height": 8.0})).unwrap();
+    }
+
+    #[test]
+    fn storeys_register_by_their_drawn_grid_lines_through_other_views_and_tags() {
+        // Each storey's region holds its plan, the views linked to every storey (a copy of the
+        // plan at the plan's scale, an enlarged plan at twice it) and tags read as bubbles. The
+        // second floor's sheet lies far from the first's, 0.37", 0.61" off a whole number, and
+        // the PDF drew it a hair larger (1.0000116×: 0.03" over 230'), as a set's sheets are
+        // (Q6837: a fit with a free scale moved that floor's base by most of an inch).
+        let mut s = crate::Session::new();
+        let gx = [(0.0, "1"), (153.375, "2"), (303.375, "3"), (453.375, "4"), (1353.375, "10"), (2766.75, "19")];
+        let gy = [(0.0, "A"), (52.64, "B"), (103.68, "C"), (373.68, "D"), (823.68, "H")];
+        let (l1, l2, k2) = ([0.0, 0.0], [66000.37, 0.61], 1.000_011_6);
+        for (floor, (o, k)) in [(l1, 1.0), (l2, k2)].into_iter().enumerate() {
+            pdf_closed_grid_view(&mut s, o, k, &gx, &gy);
+            pdf_closed_grid_view(&mut s, [o[0] + 4000.0, o[1]], k, &gx, &gy);
+            pdf_closed_grid_view(&mut s, [o[0] + 8000.0, o[1] - 300.0], 2.0 * k, &gx[..2], &gy[..2]);
+            // Each floor's tags where its windows are.
+            let f = f64::from(floor as u8);
+            for (i, t) in [[60.0, 20.0], [230.0, 300.0], [400.0, 80.0]].iter().enumerate() {
+                pdf_tag(&mut s, [o[0] + t[0] + 97.0 * f, o[1] + t[1] + f64::from(i as u8) * 7.0 + 31.0 * f], "W1");
+            }
+        }
+        let sp_json = |b2: [f64; 2]| {
+            json!({"levels": [
+                {"name": "L1", "elevation_ft": 0, "height_ft": 10, "region": [-500, -500, 12000, 1500], "base": [-8.0, -8.0]},
+                {"name": "L2", "elevation_ft": 10, "height_ft": 10, "region": [65000, -500, 78000, 1500], "base": b2}
+            ], "sheets": [
+                {"number": "SA-1", "discipline": "A", "level": "L1", "rect": [-500, -500, 12000, 1500]},
+                {"number": "SA-2", "discipline": "A", "level": "L2", "rect": [65000, -500, 78000, 1500]}
+            ]})
+            .to_string()
+        };
+        // Its rooms put it about an inch off.
+        let mut sp = BuildingSpec::from_json(&sp_json([66000.37 - 8.0 + 1.1, 0.61 - 8.0 - 0.8])).unwrap();
+        let d = s.doc().unwrap();
+        let (moved, not, off) = align_storeys(d, &mut sp, 36.0);
+        assert!(off.is_empty() && not.is_empty(), "{not:?} {off:?}");
+        assert!(moved.len() == 1 && moved[0].contains("grid lines, within 0.0"), "{moved:?}");
+        let b = sp.level("L2").and_then(|l| l.base).unwrap_or_default();
+        // Stacked: every one of the second floor's grid lines on the first's within 1/8".
+        for (x, label) in gx {
+            let (first, second) = (x + 8.0, l2[0] + x * k2 - b[0]);
+            assert!((first - second).abs() <= 0.125, "grid {label}: {first} on the first floor, {second} on the second ({moved:?})");
+        }
+        for (y, label) in gy {
+            let (first, second) = (y + 8.0, l2[1] + y * k2 - b[1]);
+            assert!((first - second).abs() <= 0.125, "grid {label}: {first} on the first floor, {second} on the second ({moved:?})");
+        }
+        // Placed nearer the plan's copy, it goes onto the copy's grids: the copy nearer it wins.
+        let mut sp = BuildingSpec::from_json(&sp_json([66000.37 - 4008.0 + 0.5, 0.61 - 8.0])).unwrap();
+        let (moved, not, off) = align_storeys(d, &mut sp, 36.0);
+        let b = sp.level("L2").and_then(|l| l.base).unwrap_or_default();
+        assert!(
+            moved.len() == 1 && (b[0] - (66000.37 - 4008.0)).abs() < 0.125 && (b[1] - (0.61 - 8.0)).abs() < 0.125,
+            "{moved:?} {not:?} {off:?} {b:?}"
+        );
     }
 
     #[test]

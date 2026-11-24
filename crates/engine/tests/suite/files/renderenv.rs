@@ -100,6 +100,8 @@ fn two_boxes() -> Session {
     let mut s = Session::new();
     s.execute("box", &json!({ "corner": [0, 0, 0], "length": 10, "width": 10, "height": 10 })).unwrap();
     s.execute("box", &json!({ "corner": [20, 0, 0], "length": 10, "width": 10, "height": 1 })).unwrap();
+    // RENDER traces the plan view the user sees: framed on both boxes.
+    s.execute("view.set", &json!({ "center": [15, 5], "height": 15.6 })).unwrap();
     s
 }
 

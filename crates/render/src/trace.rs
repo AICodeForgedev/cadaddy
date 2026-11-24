@@ -59,6 +59,23 @@ impl Preset {
 pub const MAX_SAMPLES: u32 = 4096;
 pub const MAX_BOUNCES: u32 = 32;
 
+/// Most pixels one render holds: 4096 × 4096. A [`Render`] keeps 56 bytes a pixel (sum 12, sum
+/// of squares 4, normal 24, depth 4, albedo 12) and [`Render::image`] about 70 more while it
+/// filters, so this keeps a render near 2 GB at its largest.
+pub const MAX_PIXELS: u64 = 4096 * 4096;
+
+/// Whether a `w` × `h` image is within [`MAX_PIXELS`]; the refusal says the budget.
+pub fn pixel_budget(w: u32, h: u32) -> Result<(), String> {
+    let n = u64::from(w) * u64::from(h);
+    if n <= MAX_PIXELS {
+        Ok(())
+    } else {
+        Err(format!(
+            "{w} × {h} is {n} pixels; a render holds at most {MAX_PIXELS} (4096 × 4096, about 2 GB of working memory): ask for a smaller width and height"
+        ))
+    }
+}
+
 /// `f` over `range`, in parallel where threads are available (not in the browser).
 pub(crate) fn par_map<T: Send>(range: std::ops::Range<usize>, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -413,6 +430,9 @@ pub struct Render {
     far: f64,
 }
 
+/// One image row's pixel buffers, as [`Render::pass`] traces into them.
+type Row<'a> = (((&'a mut [[f32; 3]], &'a mut [f32]), &'a mut [Vec3]), (&'a mut [f32], &'a mut [[f32; 3]]));
+
 /// One path's light, and on the first bounce the surface it hit (normal, depth, albedo).
 struct PathOut {
     rgb: [f32; 3],
@@ -545,7 +565,13 @@ impl Render {
                 }
             }
             for light in &self.lit.lights {
-                if let Some((dir, rgb, dist)) = incoming(light, p, self.lit.unit_m)
+                // An area light from a random point of its face (its shadows soften as they should).
+                let got = if light.kind == cadaddy_doc::lighting::LightKind::Area {
+                    crate::light::area_sample(light, p, rng.f(), rng.f())
+                } else {
+                    incoming(light, p, n, v, self.lit.unit_m)
+                };
+                if let Some((dir, rgb, dist)) = got
                     && n.dot(dir) > 0.0
                     && !self.bvh.occluded(off, dir, if dist.is_finite() { dist - self.eps * 2.0 } else { self.far * 2.0 })
                 {
@@ -623,25 +649,34 @@ impl Render {
         let px = v.height / f64::from(v.height_px);
         let sample = self.samples;
         let seed = self.opts.seed;
+        // The pixel buffers are taken out while the rows are traced into them in place (the
+        // tracer reads the rest of `self`), then put back.
+        let (mut sum, mut sum2, mut normal, mut depth, mut albedo) = (
+            std::mem::take(&mut self.sum),
+            std::mem::take(&mut self.sum2),
+            std::mem::take(&mut self.normal),
+            std::mem::take(&mut self.depth),
+            std::mem::take(&mut self.albedo),
+        );
         let this = &*self;
-        let rows: Vec<(usize, Vec<PathOut>)> = par_map(y0..y1, |y| {
+        let trace_row = |y: usize, (((sum, sum2), normal), (depth, albedo)): Row<'_>| {
             let mut rng = Rng::new(seed ^ (u64::from(sample) << 32), (y as u64) << 1);
             let row_t = 1.0 - (y as f32 + 0.5) / h as f32;
-            let outs = (x0..x1)
-                .map(|x| {
-                    let (jx, jy) = (rng.f(), rng.f());
-                    let sx = (x as f64 + jx - w as f64 / 2.0) * px + v.center.x;
-                    let sy = (h as f64 / 2.0 - y as f64 - jy) * px + v.center.y;
-                    let o = v.right * sx + v.up * sy + v.dir * this.far;
-                    this.path(o, v.dir * -1.0, &mut rng, ((x as f32 + 0.5) / w as f32, row_t), false)
-                })
-                .collect();
-            (y, outs)
-        });
-        for (y, outs) in rows {
-            for (k, out) in outs.into_iter().enumerate() {
-                let i = y * w + x0 + k;
-                if let (Some(s), Some(s2)) = (self.sum.get_mut(i), self.sum2.get_mut(i)) {
+            for x in x0..x1 {
+                let (jx, jy) = (rng.f(), rng.f());
+                let sx = (x as f64 + jx - w as f64 / 2.0) * px + v.center.x;
+                let sy = (h as f64 / 2.0 - y as f64 - jy) * px + v.center.y;
+                // A parallel view's rays run along it from behind the scene; a perspective view's
+                // leave its eye through the pixel on the plane a unit in front of it.
+                let (o, d) = match v.eye {
+                    None => (v.right * sx + v.up * sy + v.dir * this.far, v.dir * -1.0),
+                    Some(e) => {
+                        let d = (v.right * sx + v.up * sy - v.dir).normalized();
+                        (e.at + d * e.near, d)
+                    }
+                };
+                let out = this.path(o, d, &mut rng, ((x as f32 + 0.5) / w as f32, row_t), false);
+                if let (Some(s), Some(s2)) = (sum.get_mut(x), sum2.get_mut(x)) {
                     for (a, b) in s.iter_mut().zip(out.rgb) {
                         *a += b;
                     }
@@ -649,13 +684,37 @@ impl Render {
                 }
                 if sample == 0
                     && let Some((n, z, a)) = out.first
+                    && let (Some(pn), Some(pz), Some(pa)) = (normal.get_mut(x), depth.get_mut(x), albedo.get_mut(x))
                 {
-                    self.normal[i] = n;
-                    self.depth[i] = z;
-                    self.albedo[i] = a;
+                    (*pn, *pz, *pa) = (n, z, a);
                 }
             }
+        };
+        let row = w.max(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            sum.par_chunks_mut(row)
+                .zip(sum2.par_chunks_mut(row))
+                .zip(normal.par_chunks_mut(row))
+                .zip(depth.par_chunks_mut(row).zip(albedo.par_chunks_mut(row)))
+                .enumerate()
+                .skip(y0)
+                .take(y1.saturating_sub(y0))
+                .for_each(|(y, r)| trace_row(y, r));
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            sum.chunks_mut(row)
+                .zip(sum2.chunks_mut(row))
+                .zip(normal.chunks_mut(row))
+                .zip(depth.chunks_mut(row).zip(albedo.chunks_mut(row)))
+                .enumerate()
+                .skip(y0)
+                .take(y1.saturating_sub(y0))
+                .for_each(|(y, r)| trace_row(y, r));
+        }
+        (self.sum, self.sum2, self.normal, self.depth, self.albedo) = (sum, sum2, normal, depth, albedo);
         self.samples += 1;
         self.seconds += start.elapsed().as_secs_f64();
     }
@@ -681,14 +740,17 @@ impl Render {
             let var: Vec<f32> = self.sum.iter().zip(&self.sum2).map(|(s, s2)| (s2 * k - (lum(*s) * k).powi(2)).max(0.0) * k).collect();
             c = denoise(&c, &var, &self.normal, &self.depth, &self.albedo, w as usize, h as usize);
         }
-        // Fog: by the first hit's distance from the front of the scene (rays start `far` along
-        // the view, so a hit `t` away lies at depth `far − t`), in linear light.
+        // Fog: by the first hit's distance from the front of the scene (a parallel view's rays
+        // start `far` along the view, so a hit `t` away lies at depth `far − t`; a perspective
+        // view's at its eye), in linear light.
         if let Some(fog) = &self.lit.fog {
-            let front = crate::light::fog_front(&self.lit, self.view.dir.normalized());
+            let dir = self.view.dir.normalized();
+            let front = crate::light::fog_front(&self.lit, dir);
+            let start = self.view.eye.map_or(self.far, |e| e.at.dot(dir));
             for (i, px) in c.iter_mut().enumerate() {
                 let t = self.depth.get(i).copied().unwrap_or(f32::INFINITY);
                 if t.is_finite() {
-                    *px = crate::light::apply_fog(*px, (front - self.far + f64::from(t)) as f32, fog);
+                    *px = crate::light::apply_fog(*px, (front - start + f64::from(t)) as f32, fog);
                 }
             }
         }
@@ -830,6 +892,7 @@ mod tests {
                 attenuation: Attenuation::InverseSquare,
                 cos_inner: 0.0,
                 cos_outer: -1.0,
+                ..PointLight::default()
             }],
             exposure: 1.0,
             unit_m: 1.0,
@@ -852,6 +915,7 @@ mod tests {
             height: 1.0,
             width_px: px,
             height_px: px,
+            eye: None,
         };
         Render::new(scene, view, lit, TraceOptions { bounces: 4, denoise: false, crop: None, seed: 7 })
     }
@@ -882,6 +946,30 @@ mod tests {
             assert!((brute - fast).abs() < 1e-9, "{brute} vs {fast}");
             assert_eq!(bvh.occluded(o, d, f64::MAX), brute < f64::MAX);
         }
+    }
+
+    #[test]
+    fn a_perspective_view_traces_from_its_eye() {
+        // Standing inside the box near its open side, 90° across: every ray leaves the eye and
+        // meets the room, the side walls at the image's sides, the ceiling above, the back wall
+        // ahead (a parallel view along +Y shows only the back wall).
+        let mut r = cornell(24);
+        r.view = ShadeView::perspective(Vec3::new(0.5, 0.1, 0.5), Vec3::new(0.5, 1.0, 0.5), std::f64::consts::FRAC_PI_2, 0.01, 24, 24).unwrap();
+        r.opts.bounces = 0;
+        r.pass();
+        assert!(r.depth.iter().all(|t| t.is_finite()), "a ray missed the room");
+        let n = |x: usize, y: usize| r.normal[y * 24 + x];
+        assert!(n(0, 12).x.abs() > 0.99 && n(23, 12).x.abs() > 0.99, "side walls: {:?} {:?}", n(0, 12), n(23, 12));
+        assert!(n(12, 0).z.abs() > 0.99, "ceiling: {:?}", n(12, 0));
+        assert!(n(12, 12).y.abs() > 0.99, "back wall: {:?}", n(12, 12));
+        // Nearer the back wall it fills more of the image.
+        let back = |r: &Render| r.normal.iter().filter(|n| n.y.abs() > 0.99).count();
+        let far_off = back(&r);
+        let mut near = cornell(24);
+        near.view = ShadeView::perspective(Vec3::new(0.5, 0.6, 0.5), Vec3::new(0.5, 1.0, 0.5), std::f64::consts::FRAC_PI_2, 0.01, 24, 24).unwrap();
+        near.opts.bounces = 0;
+        near.pass();
+        assert!(back(&near) > far_off * 2, "{} vs {far_off}", back(&near));
     }
 
     #[test]
@@ -926,5 +1014,39 @@ mod tests {
         assert!(c.sum[0] == [0.0; 3] && c.sum[3 * 12 + 3] != [0.0; 3]);
         assert!(encode(&c.image(), false).is_some_and(|b| b.starts_with(&[0x89, b'P', b'N', b'G'])));
         assert!(encode(&c.image(), true).is_some_and(|b| b.starts_with(&[0xFF, 0xD8])));
+    }
+
+    #[test]
+    fn a_render_is_held_to_the_pixel_budget() {
+        assert!(pixel_budget(4096, 4096).is_ok(), "at the budget");
+        assert!(pixel_budget(8192, 2048).is_ok() && pixel_budget(1, 1).is_ok());
+        for (w, h) in [(4096, 4097), (8192, 8192), (8192, 4096)] {
+            let e = pixel_budget(w, h).unwrap_err();
+            assert!(e.contains(&MAX_PIXELS.to_string()) && e.contains("smaller"), "{e}");
+        }
+        assert_eq!(MAX_PIXELS, 16_777_216);
+    }
+
+    /// Rows traced in place give the same samples, run after run, crop or not.
+    #[test]
+    fn passes_are_deterministic_and_stay_in_the_crop() {
+        let (mut a, mut b) = (cornell(10), cornell(10));
+        a.opts.crop = Some((3, 1, 7, 9));
+        b.opts.crop = Some((3, 1, 7, 9));
+        for _ in 0..2 {
+            a.pass();
+            b.pass();
+        }
+        assert_eq!(a.sum, b.sum);
+        assert_eq!(a.depth, b.depth);
+        let mut lit = 0;
+        for (i, s) in a.sum.iter().enumerate() {
+            let (x, y) = (i % 10, i / 10);
+            let inside = (3..7).contains(&x) && (1..9).contains(&y);
+            assert!(inside || *s == [0.0; 3], "pixel {x},{y} outside the crop");
+            assert_eq!(a.depth[i].is_finite(), inside, "guide at {x},{y}");
+            lit += usize::from(*s != [0.0; 3]);
+        }
+        assert!(lit > 16, "most of the 32 crop pixels see light: {lit}");
     }
 }

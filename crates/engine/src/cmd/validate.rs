@@ -314,8 +314,51 @@ pub(crate) fn provenance(e: &Entity) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// An element's tag: as its provenance says (a review's), else its own `tag` property (the mark
+/// printed by its symbol, Q6684; a tag given when it was placed by hand).
+fn element_tag(e: &Entity, prov: &BTreeMap<String, String>) -> Option<String> {
+    prov.get("tag")
+        .cloned()
+        .or_else(|| cadaddy_doc::props::read(&e.common.xdata).get("tag").map(|p| p.text().trim().to_string()).filter(|t| !t.is_empty()))
+}
+
 pub(crate) fn has_override(e: &Entity) -> bool {
     e.common.xdata.iter().any(|t| t.code == 1001 && t.value.trim().eq_ignore_ascii_case(cadaddy_doc::overrides::OVERRIDE_APP))
+}
+
+/// Where an element was read: its provenance's source, else the sheet the build (or a person)
+/// says it is from (its `sheet` property).
+fn source_of(e: &Entity, prov: &BTreeMap<String, String>) -> Option<String> {
+    prov.get("source").cloned().or_else(|| cadaddy_doc::props::read(&e.common.xdata).get("sheet").map(|p| p.text()).filter(|t| !t.trim().is_empty()))
+}
+
+/// The placement status a build's mark means (Q6682). The build marks what an element is by
+/// the documents ([`cadaddy_walk3d::Made`], `bim.provenance`); Validate's status says how it
+/// was placed. One mapping, the reverse of the one Validate's packet uses (`validate_basis`):
+/// - drawn → `fixed`: placed where its sheet draws it;
+/// - derived → `rule`: copied from a matching source (another floor's plan, a typical room, a
+///   note at each host), so placed by the rule that matched it;
+/// - inferred → `rule`: laid in by a rule of the code or of trade practice (its basis).
+pub(crate) fn status_of_made(m: cadaddy_walk3d::Made) -> Status {
+    match m {
+        cadaddy_walk3d::Made::Drawn => Status::Fixed,
+        cadaddy_walk3d::Made::Derived | cadaddy_walk3d::Made::Inferred => Status::Rule,
+    }
+}
+
+/// An element's placement status as Validate reads it: a person's override; else the status a
+/// review or `bim.source` gave it (its provenance group); else, for an element a build made,
+/// what the build marked it ([`status_of_made`]), so an element a guided job places carries a
+/// status from the step that recorded its source (Q6682: every placed element had a source and
+/// no status). None: an element nothing placed or marked (a plain drawing's own block).
+pub(crate) fn status_of(d: &Drawing, e: &Entity, prov: &BTreeMap<String, String>) -> Option<Status> {
+    if has_override(e) {
+        return Some(Status::Override);
+    }
+    if let Some(s) = prov.get("status").and_then(|s| Status::parse(s)) {
+        return Some(s);
+    }
+    super::provenance::resolve_one(d, e).map(|(m, _)| status_of_made(m))
 }
 
 /// The drawing's BIM types: mark → fields (with `category`).
@@ -366,7 +409,7 @@ pub(crate) fn model_of(d: &Drawing, sp: &BuildingSpec) -> (Model, Frame) {
         // sheet's), else its type, else its symbol's name.
         let built_kind = cadaddy_doc::props::read(&e.common.xdata).get("kind").map(|p| p.text()).filter(|k| !k.trim().is_empty());
         let kind = prov.get("kind").cloned().or(built_kind).or_else(|| ty_attr.clone()).unwrap_or_else(|| dev.block.clone()).to_ascii_lowercase();
-        let tag = prov.get("tag").cloned().or_else(|| dev.attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("TAG")).map(|(_, v)| v.clone()));
+        let tag = element_tag(e, &prov).or_else(|| dev.attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("TAG")).map(|(_, v)| v.clone()));
         let mut fields =
             mark.as_ref().and_then(|mk| types.iter().find(|(k, _)| k.eq_ignore_ascii_case(mk))).map(|(_, f)| f.clone()).unwrap_or_default();
         for (k, val) in prov.iter().filter(|(k, _)| k.starts_with("field.")) {
@@ -402,8 +445,8 @@ pub(crate) fn model_of(d: &Drawing, sp: &BuildingSpec) -> (Model, Frame) {
             mounting: if dev.ceiling { Mounting::Ceiling } else { Mounting::Wall },
             box_depth_in: prov.get("boxdepth").and_then(|v| v::parse_inches(v)),
             wall: None,
-            status: if has_override(e) { Some(Status::Override) } else { prov.get("status").and_then(|s| Status::parse(s)) },
-            source: prov.get("source").cloned(),
+            status: status_of(d, e, &prov),
+            source: source_of(e, &prov),
             fields,
         });
     }
@@ -488,13 +531,13 @@ pub(crate) fn model_of(d: &Drawing, sp: &BuildingSpec) -> (Model, Frame) {
                         mounting: v::mounting_of(&kind),
                         kind,
                         mark: Some(mk.clone()),
-                        tag: prov.get("tag").cloned(),
+                        tag: element_tag(e, &prov),
                         level,
                         at,
                         z_in: None,
                         box_depth_in: None,
                         wall: None,
-                        status: if has_override(e) { Some(Status::Override) } else { prov.get("status").and_then(|s| Status::parse(s)) },
+                        status: status_of(d, e, &prov),
                         source: prov.get("source").cloned(),
                         fields,
                     });
@@ -528,7 +571,7 @@ pub(crate) fn model_of(d: &Drawing, sp: &BuildingSpec) -> (Model, Frame) {
             mark,
             homerun: prov.get("homerun").cloned(),
             conductors,
-            status: if has_override(e) { Some(Status::Override) } else { prov.get("status").and_then(|s| Status::parse(s)) },
+            status: status_of(d, e, &prov),
             source: prov.get("source").cloned(),
             fields,
         });
@@ -606,16 +649,15 @@ fn built_device(d: &Drawing, e: &Entity, frame: &Frame, types: &BTreeMap<String,
         id: e.handle.hex(),
         kind,
         mark,
-        tag: prov.get("tag").cloned(),
+        tag: element_tag(e, &prov),
         level,
         at,
         z_in,
         mounting,
         box_depth_in: prov.get("boxdepth").and_then(|v| v::parse_inches(v)),
         wall: stored_host(e),
-        status: if has_override(e) { Some(Status::Override) } else { prov.get("status").and_then(|s| Status::parse(s)) },
-        // Where it was read: its provenance's, else the sheet the build says it is from.
-        source: prov.get("source").cloned().or_else(|| props.get("sheet").map(|p| p.text()).filter(|t| !t.trim().is_empty())),
+        status: status_of(d, e, &prov),
+        source: source_of(e, &prov),
         fields,
     })
 }
@@ -1214,7 +1256,7 @@ pub(crate) fn prints_from_job(s: &Session, frame: &Frame) -> Option<Prints> {
             level,
             kind: dev.tag.to_ascii_lowercase(),
             mark: None,
-            tag: if dev.tag.is_empty() { None } else { Some(dev.tag.clone()) },
+            tag: dev.printed_mark().map(str::to_string),
             at: at_ft,
             mounting_in: None,
         });
@@ -1364,7 +1406,9 @@ pub(crate) fn placed_prints_from_job(s: &Session, frame: &Frame) -> Option<Print
                 level: level.clone(),
                 kind: kind.clone(),
                 mark: (!dev.tag.trim().is_empty()).then(|| dev.tag.clone()),
-                tag: if dev.tag.is_empty() { None } else { Some(dev.tag.clone()) },
+                // Its tag is the mark printed by it: a device found by its drawing alone has
+                // none to expect, never its kind's name (Q6684).
+                tag: dev.printed_mark().map(str::to_string),
                 at: at_ft,
                 mounting_in: None,
             });

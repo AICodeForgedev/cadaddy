@@ -361,6 +361,61 @@ pub(crate) fn dash_flags(segs: &[Seg], k: f64) -> Vec<bool> {
     dash
 }
 
+/// The dashed lines among `segs` ([`dash_flags`]), each from its first dash's end to its last's:
+/// the dashes on one line joined while the space to the next is a dashed line's
+/// ([`DASH_GAP_MAX_IN`]). `k` is drawing units per inch. At most [`MAX_DASH_LINES`] lines.
+pub(crate) fn dashed_lines(segs: &[Seg], k: f64) -> Vec<(Vec2, Vec2)> {
+    use std::f64::consts::PI;
+    let flags = dash_flags(segs, k);
+    if !(k.is_finite() && k > 0.0 && flags.iter().any(|f| *f)) {
+        return Vec::new();
+    }
+    let (max_gap, line_tol) = (DASH_GAP_MAX_IN * k, 0.5 * k);
+    // The dashes by line, as [`dash_flags`] files them: (direction bucket, offset) → (along from,
+    // along to); the line's direction and offset kept to put the ends back.
+    let mut lines: std::collections::BTreeMap<(i64, i64), (Vec2, f64, Vec<(f64, f64)>)> = std::collections::BTreeMap::new();
+    for (sg, _) in segs.iter().zip(&flags).filter(|(_, f)| **f) {
+        let d = sg.b - sg.a;
+        let len = d.len();
+        if !(len > 1e-9 && len.is_finite()) {
+            continue;
+        }
+        let ang = d.y.atan2(d.x).rem_euclid(PI);
+        let bucket = ((ang.to_degrees() * 2.0).round() as i64).rem_euclid(360);
+        let u = Vec2::new((bucket as f64 / 2.0).to_radians().cos(), (bucket as f64 / 2.0).to_radians().sin());
+        let off = u.perp().dot(sg.a.mid(sg.b));
+        let key = (bucket, (off / line_tol).round() as i64);
+        if lines.len() >= MAX_DASH_LINES && !lines.contains_key(&key) {
+            continue;
+        }
+        let (s0, s1) = minmax(u.dot(sg.a), u.dot(sg.b));
+        lines.entry(key).or_insert_with(|| (u, off, Vec::new())).2.push((s0, s1));
+    }
+    let mut out = Vec::new();
+    for (u, off, mut run) in lines.into_values() {
+        run.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cur: Option<(f64, f64)> = None;
+        let at = |s: f64| u * s + u.perp() * off;
+        for (s0, s1) in run {
+            cur = match cur {
+                Some((c0, c1)) if s0 - c1 <= max_gap => Some((c0, c1.max(s1))),
+                Some((c0, c1)) => {
+                    out.push((at(c0), at(c1)));
+                    Some((s0, s1))
+                }
+                None => Some((s0, s1)),
+            };
+        }
+        if let Some((c0, c1)) = cur {
+            out.push((at(c0), at(c1)));
+        }
+        if out.len() >= MAX_DASH_LINES {
+            break;
+        }
+    }
+    out
+}
+
 /// A revision cloud's scallop turns at least this much along its pieces, degrees.
 const SCALLOP_TURN_MIN_DEG: f64 = 30.0;
 /// Cells of the grid lone pieces are looked up in, inches.
@@ -1734,6 +1789,25 @@ pub(crate) fn drop_symbol_pairs(segs: &[Seg], found: &mut Vec<Pair>, marks: &[Ma
     before - found.len()
 }
 
+/// Drops the pairs of `found` held in a symbol's outline ([`symbol_box`]) with a mark of `marks`
+/// inside that is no fill (a basin's or a sink's rim, a faucet, lettering), whatever they join: a
+/// fixture or a cabinet drawn against a wall stands at its end or beside it, so joining a wall
+/// shows nothing about these (Q6276). A fill is left out: a wall's poché fills its outline. For
+/// pairs already known to be no wall's but a piece of one (a screened pair in line with a wall's
+/// end); [`drop_symbol_pairs`] is the test for walls at large. Returns how many were dropped.
+pub(crate) fn drop_held_symbols(segs: &[Seg], found: &mut Vec<Pair>, marks: &[Mark], k: f64) -> usize {
+    let marks: Vec<Mark> = marks.iter().filter(|m| !m.fill).map(|m| Mark { lo: m.lo, hi: m.hi, fill: false }).collect();
+    if found.is_empty() || marks.is_empty() || !(k.is_finite() && k > 0.0) {
+        return 0;
+    }
+    let cell = 24.0 * k;
+    let seg_ix = CellIndex::new(cell, segs.iter().map(|s| (s.a.min(s.b), s.a.max(s.b))));
+    let mark_ix = CellIndex::new(cell, marks.iter().map(|m| (m.lo, m.hi)));
+    let before = found.len();
+    found.retain(|p| symbol_box(segs, &seg_ix, &marks, &mark_ix, p, k).is_none());
+    before - found.len()
+}
+
 /// Two faces measured as a wall: the gap between their lines, their overlap and the centreline.
 struct FacePair {
     gap: f64,
@@ -1951,6 +2025,22 @@ pub(crate) fn openings(d: &Drawing, ents: &[&std::sync::Arc<Entity>], segs: &[Se
             });
         }
     }
+    // Arcs that are pieces of one circle drawn around something are no door swings (Q6756).
+    let swung: Vec<(usize, (Vec2, f64, [Vec2; 2]))> =
+        items.iter().enumerate().filter_map(|(i, o)| o.swing.map(|(_, ends)| (i, (o.at, o.width, ends)))).collect();
+    let arcs: Vec<(Vec2, f64, [Vec2; 2])> = swung.iter().map(|(_, s)| *s).collect();
+    let mut piece = vec![false; items.len()];
+    for (p, (i, _)) in circle_pieces(&arcs, k).iter().zip(&swung) {
+        if let Some(slot) = piece.get_mut(*i) {
+            *slot = *p;
+        }
+    }
+    let mut n = 0;
+    items.retain(|_| {
+        let keep = !piece.get(n).copied().unwrap_or(false);
+        n += 1;
+        keep
+    });
     items
 }
 
@@ -2207,6 +2297,65 @@ pub(crate) fn door_leaves(d: &Drawing, k: f64) -> Vec<(Common, cadaddy_doc::Line
 /// ([`arc_runs`]). Each one's centre (the hinge), radius, sweep in degrees and two ends.
 pub(crate) fn flat_swings(pts: &[Vec2]) -> Vec<(Vec2, f64, f64, [Vec2; 2])> {
     arc_runs(pts).into_iter().filter(|(_, _, deg, _)| (60.0..=SWING_MAX_DEG).contains(deg)).collect()
+}
+
+/// Swings looked at for pieces of one circle, at most (a sheet; hostile drawings). Past it every
+/// swing is kept.
+const MAX_CIRCLE_PIECE_SWINGS: usize = 5_000;
+/// Two swings are on one circle when their centres are this near and their radii this alike
+/// (inches, or this share of the radius when larger).
+const CIRCLE_PIECE_TOL_IN: f64 = 1.0;
+const CIRCLE_PIECE_TOL_SHARE: f64 = 0.04;
+/// Pieces of one circle stand apart by at least this angle at both ends (degrees): arcs that
+/// meet or overlap are a swing drawn twice or two leaves at one post, not a broken circle.
+const CIRCLE_PIECE_GAP_DEG: f64 = 8.0;
+
+/// Which of `swings` (each a centre, radius and its arc's two ends) are pieces of one circle drawn
+/// around something (Q6756): two or more arcs with one centre and one radius, standing apart with
+/// a gap at both ends of each, are a round outline broken into arcs (a kettle's or a round
+/// fixture's clearance, a turning circle, a round table), not doors. A door swings about its hinge
+/// from its jamb; no second door swings about the same hinge on the same circle with air between
+/// the two sweeps. A double-acting door drawn both ways (its arcs meet where the leaf shuts), two
+/// leaves on one post (their arcs meet open) and one swing drawn twice (overlapping) are no
+/// pieces. `k`: units per inch.
+pub(crate) fn circle_pieces(swings: &[(Vec2, f64, [Vec2; 2])], k: f64) -> Vec<bool> {
+    let mut piece = vec![false; swings.len()];
+    if swings.len() < 2 || swings.len() > MAX_CIRCLE_PIECE_SWINGS || !(k.is_finite() && k > 0.0) {
+        return piece;
+    }
+    use std::f64::consts::{PI, TAU};
+    // Each swing's sweep about its centre: where it starts (counter-clockwise) and how far.
+    let sweep = |&(c, _, ends): &(Vec2, f64, [Vec2; 2])| -> Option<(f64, f64)> {
+        let (a, b) = (ends[0] - c, ends[1] - c);
+        let (ta, tb) = (a.y.atan2(a.x), b.y.atan2(b.x));
+        let d = (tb - ta + PI).rem_euclid(TAU) - PI;
+        (ta.is_finite() && d.is_finite() && d.abs() > 1e-6).then_some(if d > 0.0 { (ta, d) } else { (tb, -d) })
+    };
+    let gap = CIRCLE_PIECE_GAP_DEG.to_radians();
+    let apart = |(s0, l0): (f64, f64), (s1, l1): (f64, f64)| {
+        let g1 = (s1 - (s0 + l0)).rem_euclid(TAU);
+        let g2 = (s0 - (s1 + l1)).rem_euclid(TAU);
+        // Disjoint: the two sweeps and the two gaps go once round the circle.
+        (g1 + g2 + l0 + l1 - TAU).abs() < 1e-6 && g1 >= gap && g2 >= gap
+    };
+    for (i, si) in swings.iter().enumerate() {
+        let Some(wi) = sweep(si) else { continue };
+        for (j, sj) in swings.iter().enumerate().skip(i + 1) {
+            let tol = (CIRCLE_PIECE_TOL_IN * k).max(CIRCLE_PIECE_TOL_SHARE * si.1.max(sj.1));
+            if !(si.0.dist(sj.0) <= tol && (si.1 - sj.1).abs() <= tol) {
+                continue;
+            }
+            let Some(wj) = sweep(sj) else { continue };
+            if apart(wi, wj) {
+                for n in [i, j] {
+                    if let Some(p) = piece.get_mut(n) {
+                        *p = true;
+                    }
+                }
+            }
+        }
+    }
+    piece
 }
 
 /// Names traced between two progress lines of the room trace.
@@ -2751,6 +2900,23 @@ pub(crate) fn area_figure(t: &str) -> bool {
     cadaddy_mepfix::wordrules::words("rooms.area_units").contains(&unit.as_str())
 }
 
+/// The square feet a room's printed area says ([`area_figure`]: `1,960 S.F.`, `11 m2`); None for
+/// any other text.
+pub(crate) fn area_figure_sf(t: &str) -> Option<f64> {
+    if !area_figure(t) {
+        return None;
+    }
+    let up = t.trim().to_ascii_uppercase();
+    let figure: String = up.chars().take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.').collect();
+    let v: f64 = figure.replace(',', "").trim_end_matches('.').parse().ok().filter(|v: &f64| v.is_finite() && *v > 0.0)?;
+    let unit: String = up.get(figure.len()..).unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let metric = unit.starts_with('M') || unit.ends_with('M') || up.contains('\u{b2}');
+    Some(if metric { v * SQ_FT_PER_M2 } else { v })
+}
+
+/// Square feet in a square metre.
+const SQ_FT_PER_M2: f64 = 10.763_910_4;
+
 pub(crate) fn room_name_score(t: &str) -> u8 {
     // Letters one by one (`L J`): a fragment of vertical or spaced text, no name.
     let letters_only = tag_words(t).iter().all(|w| w.chars().count() <= 1);
@@ -3032,9 +3198,27 @@ pub struct TraceCache {
     read: usize,
     /// What a job's rooms stage read, while the job's later steps run ([`settle_rooms`]).
     settled: Option<SettledRooms>,
-    /// The latest traces by what was asked (space, regions, numbered tags only), whichever
-    /// drawing state they were traced in: after a job's rooms stage, the stage's own trace.
-    last_asked: Vec<(cadaddy_doc::Space, Option<Vec<[f64; 4]>>, bool, std::sync::Arc<RoomTrace>)>,
+    /// The latest traces by what was asked (space, regions, which names), whichever drawing
+    /// state they were traced in: after a job's rooms stage, the stage's own trace.
+    last_asked: Vec<(cadaddy_doc::Space, Option<Vec<[f64; 4]>>, NameRule, std::sync::Arc<RoomTrace>)>,
+}
+
+/// Which labels a room trace takes for names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NameRule {
+    /// A room or unit-type word, or another name printed with its room number or whose room holds
+    /// one (a floor plan's names, Q6324).
+    #[default]
+    Any,
+    /// Only names printed with their room number: another trade's plan of a floor, which may
+    /// number the rooms the architectural plan names, never name them from its notes and legends
+    /// (Q6324).
+    Numbered,
+    /// A plan that names its rooms with no numbers (Q6854: an equipment plan naming a small
+    /// building's rooms, its floor plan naming none): a name with no room word is a room's when it
+    /// traces one, with or without a number in it. Notes, sentences, equipment and device tags are
+    /// no names all the same, and a name that closes no room makes none.
+    Unnumbered,
 }
 
 /// Traces remembered by what was asked ([`TraceCache::last_asked`]).
@@ -3082,13 +3266,13 @@ pub(crate) struct TraceInputs {
     header: cadaddy_doc::Header,
     layers: Vec<cadaddy_doc::Layer>,
     blocks: cadaddy_doc::shared::Shared<std::collections::BTreeMap<String, std::sync::Arc<cadaddy_doc::Block>>>,
-    /// Traced from numbered tags only ([`room_trace_numbered_in`]).
-    numbered: bool,
+    /// Which labels were taken for names.
+    rule: NameRule,
 }
 
 impl TraceInputs {
     fn same_as(&self, o: &TraceInputs) -> bool {
-        self.numbered == o.numbered
+        self.rule == o.rule
             && self.k.to_bits() == o.k.to_bits()
             && self.sheet.to_bits() == o.sheet.to_bits()
             && self.names == o.names
@@ -3108,8 +3292,8 @@ struct Trace {
     state: std::sync::Weak<Drawing>,
     space: cadaddy_doc::Space,
     regions: Option<Vec<[f64; 4]>>,
-    /// Traced from numbered tags only ([`room_trace_numbered_in`]).
-    numbered: bool,
+    /// Which labels were taken for names.
+    rule: NameRule,
     rooms: std::sync::Arc<RoomTrace>,
 }
 
@@ -3133,9 +3317,9 @@ impl TraceCache {
         d: &std::sync::Arc<Drawing>,
         space: &cadaddy_doc::Space,
         regions: Option<&[[f64; 4]]>,
-        numbered: bool,
+        rule: NameRule,
     ) -> Option<std::sync::Arc<RoomTrace>> {
-        let same_ask = |t: &&Trace| t.space == *space && t.regions.as_deref() == regions && t.numbered == numbered;
+        let same_ask = |t: &&Trace| t.space == *space && t.regions.as_deref() == regions && t.rule == rule;
         let exact = self.traces.iter().filter(same_ask).find(|t| std::ptr::eq(t.state.as_ptr(), std::sync::Arc::as_ptr(d)));
         // In paper space only the very same state: its objects are a layout's, not compared here.
         let holds =
@@ -3147,7 +3331,7 @@ impl TraceCache {
         d: &std::sync::Arc<Drawing>,
         space: cadaddy_doc::Space,
         regions: Option<&[[f64; 4]]>,
-        numbered: bool,
+        rule: NameRule,
         rooms: std::sync::Arc<RoomTrace>,
     ) {
         // States nothing holds any more can't be asked about again.
@@ -3155,7 +3339,7 @@ impl TraceCache {
         if self.traces.len() >= TRACES_KEPT {
             self.traces.remove(0);
         }
-        self.traces.push(Trace { state: std::sync::Arc::downgrade(d), space, regions: regions.map(<[_]>::to_vec), numbered, rooms });
+        self.traces.push(Trace { state: std::sync::Arc::downgrade(d), space, regions: regions.map(<[_]>::to_vec), rule, rooms });
     }
     /// The rooms last traced from these inputs (in this space and regions).
     fn by_inputs(&self, space: &cadaddy_doc::Space, regions: Option<&[[f64; 4]]>, inputs: &TraceInputs) -> Option<std::sync::Arc<RoomTrace>> {
@@ -3188,19 +3372,19 @@ impl TraceCache {
         self.read
     }
     /// The latest trace asked this way, in any drawing state.
-    fn asked(&self, space: &cadaddy_doc::Space, regions: Option<&[[f64; 4]]>, numbered: bool) -> Option<std::sync::Arc<RoomTrace>> {
+    fn asked(&self, space: &cadaddy_doc::Space, regions: Option<&[[f64; 4]]>, rule: NameRule) -> Option<std::sync::Arc<RoomTrace>> {
         self.last_asked
             .iter()
             .rev()
-            .find(|(sp, rs, n, _)| sp == space && rs.as_deref() == regions && *n == numbered)
+            .find(|(sp, rs, n, _)| sp == space && rs.as_deref() == regions && *n == rule)
             .map(|(.., t)| std::sync::Arc::clone(t))
     }
-    fn put_asked(&mut self, space: cadaddy_doc::Space, regions: Option<&[[f64; 4]]>, numbered: bool, trace: std::sync::Arc<RoomTrace>) {
-        self.last_asked.retain(|(sp, rs, n, _)| !(*sp == space && rs.as_deref() == regions && *n == numbered));
+    fn put_asked(&mut self, space: cadaddy_doc::Space, regions: Option<&[[f64; 4]]>, rule: NameRule, trace: std::sync::Arc<RoomTrace>) {
+        self.last_asked.retain(|(sp, rs, n, _)| !(*sp == space && rs.as_deref() == regions && *n == rule));
         if self.last_asked.len() >= ASKED_KEPT {
             self.last_asked.remove(0);
         }
-        self.last_asked.push((space, regions.map(<[_]>::to_vec), numbered, trace));
+        self.last_asked.push((space, regions.map(<[_]>::to_vec), rule, trace));
     }
 }
 
@@ -3212,17 +3396,16 @@ pub(crate) fn rooms_found_in(s: &mut Session, regions: Option<&[[f64; 4]]>) -> R
 
 /// [`rooms_found_in`] with the names whose search stopped at its reach ([`RoomTrace`]).
 pub(crate) fn room_trace_in(s: &mut Session, regions: Option<&[[f64; 4]]>) -> Result<std::sync::Arc<RoomTrace>> {
-    room_trace_of(s, regions, false)
+    room_trace_of(s, regions, NameRule::Any)
 }
 
-/// [`room_trace_in`] from numbered room tags only: a plain name is traced only printed with its
-/// room number (another trade's plan of a floor, which may number the rooms the architectural
-/// plan names, never name them from its notes and legends: Q6324).
-pub(crate) fn room_trace_numbered_in(s: &mut Session, regions: Option<&[[f64; 4]]>) -> Result<std::sync::Arc<RoomTrace>> {
-    room_trace_of(s, regions, true)
+/// [`room_trace_in`] taking the names `rule` says ([`NameRule::Unnumbered`]: a plan that names its
+/// rooms with no numbers).
+pub(crate) fn room_trace_by(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule) -> Result<std::sync::Arc<RoomTrace>> {
+    room_trace_of(s, regions, rule)
 }
 
-fn room_trace_of(s: &mut Session, regions: Option<&[[f64; 4]]>, numbered: bool) -> Result<std::sync::Arc<RoomTrace>> {
+fn room_trace_of(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule) -> Result<std::sync::Arc<RoomTrace>> {
     let space = s.space();
     // After a job's rooms stage: what it read (no rooms: none; the whole drawing: its views).
     let settled = if space.is_paper() { None } else { s.state()?.room_trace.settled.clone() };
@@ -3232,32 +3415,32 @@ fn room_trace_of(s: &mut Session, regions: Option<&[[f64; 4]]>, numbered: bool) 
         _ => regions,
     };
     let state = std::sync::Arc::clone(&s.state()?.doc);
-    if let Some(trace) = s.state()?.room_trace.get(&state, &space, regions, numbered) {
+    if let Some(trace) = s.state()?.room_trace.get(&state, &space, regions, rule) {
         return Ok(trace);
     }
     // The rooms stage's own trace (the plan as it read it: the job's later steps add the model,
     // not the plan's rooms).
     if settled.is_some()
-        && let Some(trace) = s.state()?.room_trace.asked(&space, regions, numbered)
+        && let Some(trace) = s.state()?.room_trace.asked(&space, regions, rule)
     {
         return Ok(trace);
     }
     if let Ok(st) = s.state_mut() {
         st.room_trace.read = st.room_trace.read.saturating_add(1);
     }
-    let trace = std::sync::Arc::new(trace_rooms_in(s, regions, numbered)?);
+    let trace = std::sync::Arc::new(trace_rooms_in(s, regions, rule)?);
     if let Ok(st) = s.state_mut() {
-        st.room_trace.put_asked(space.clone(), regions, numbered, std::sync::Arc::clone(&trace));
+        st.room_trace.put_asked(space.clone(), regions, rule, std::sync::Arc::clone(&trace));
         // Traced in the state it was asked in (the trace changes nothing): remembered for it.
         if std::sync::Arc::ptr_eq(&st.doc, &state) {
-            st.room_trace.put(&state, space, regions, numbered, std::sync::Arc::clone(&trace));
+            st.room_trace.put(&state, space, regions, rule, std::sync::Arc::clone(&trace));
         }
     }
     Ok(trace)
 }
 
 /// The rooms around the plan's name labels, traced.
-fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, numbered: bool) -> Result<RoomTrace> {
+fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule) -> Result<RoomTrace> {
     // Several sheets: each traced on its own objects. A room left open on one (a doorway the
     // print draws no leaf across) widens its search window to the plan's extents: those of the
     // one sheet, not of every sheet side by side (where one open room searched them all).
@@ -3284,7 +3467,7 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, numbered: bool)
             if earlier.contains(r) {
                 continue;
             }
-            let found = trace_rooms_in(s, Some(std::slice::from_ref(r)), numbered)?;
+            let found = trace_rooms_in(s, Some(std::slice::from_ref(r)), rule)?;
             out.candidates.add_region(&found.candidates);
             out.rooms.extend(found.rooms.into_iter().filter(|f| !earlier.iter().any(|e| inside(e, f.at))));
             out.beyond_reach.extend(found.beyond_reach.into_iter().filter(|(_, at, _)| !earlier.iter().any(|e| inside(e, *at))));
@@ -3477,11 +3660,14 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, numbered: bool)
                 None => match score(l) {
                     0 => Some("equipment_or_device_tag"),
                     // Numbered tags only: a name printed with its number.
-                    _ if numbered && !numbers_by_y.printed_with(*at, *height, t.chars().count()) => Some("not_printed_with_a_number"),
+                    _ if rule == NameRule::Numbered && !numbers_by_y.printed_with(*at, *height, t.chars().count()) => {
+                        Some("not_printed_with_a_number")
+                    }
                     // No room word and no number printed by it: a room's name only if the room it
                     // traces holds a room number of its size (a tag's name drawn from its left end,
                     // its number in the room's middle), checked once it is traced.
-                    1 if !numbers_by_y.printed_with(*at, *height, t.chars().count()) => {
+                    // (A plan that names its rooms with no numbers: none to check.)
+                    1 if rule != NameRule::Unnumbered && !numbers_by_y.printed_with(*at, *height, t.chars().count()) => {
                         needs_number.insert(*h);
                         None
                     }
@@ -3576,7 +3762,7 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, numbered: bool)
             header: pd.header.clone(),
             layers: pd.layers.clone(),
             blocks: pd.blocks.clone(),
-            numbered,
+            rule,
         }
     };
     if let Some(rooms) = s.state()?.room_trace.by_inputs(&s.space(), regions, &inputs) {
@@ -3838,6 +4024,9 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, numbered: bool)
                 .map(|(_, t, _, _, _)| t.clone())
         };
         let number = inside_numbers(true).or_else(beside);
+        // A plan that names its rooms with no numbers: an equipment mark under a name (`COOLER`
+        // over `EQ15`) numbers no room (rule data `rooms.equipment_number_prefixes`).
+        let number = number.filter(|n| rule != NameRule::Unnumbered || !equipment_mark_number(n));
         // A name with no room word whose room holds no number of its size: a callout or a
         // note's words (`FLOOR SINK`), no room (Q6324).
         if number.as_deref().is_none_or(equipment_mark_number) && needs_number.contains(&h) {
@@ -3861,6 +4050,13 @@ fn trace_rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>, numbered: bool)
     for (i, t) in any_size {
         if let Some(r) = out.get_mut(i).filter(|r| r.number.is_none()) {
             r.number = Some(t);
+        }
+    }
+    // A plan that names its rooms with no numbers: an equipment mark in a room, however it was
+    // taken (the tag nearest, any size), numbers no room either.
+    if rule == NameRule::Unnumbered {
+        for r in out.iter_mut().filter(|r| r.number.as_deref().is_some_and(equipment_mark_number)) {
+            r.number = None;
         }
     }
     if !shared.is_empty() {
@@ -4219,6 +4415,38 @@ mod tests {
         assert_eq!(runs.len(), 1, "{runs:?}");
     }
 
+    /// Q6276: a pair held in a closed-off outline with a fixture's mark inside (a basin's rim,
+    /// lettering) is dropped whatever it joins; a fill inside is no fixture's (a wall's poché), and
+    /// an empty outline holds nothing.
+    #[test]
+    fn a_pair_round_a_basin_is_a_fixture_but_round_a_fill_is_not() {
+        let seg = |a: (f64, f64), b: (f64, f64)| Seg {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+            layer: "A-WALL".into(),
+            outline_width: f64::INFINITY,
+            unit_run: false,
+            weight: 0,
+        };
+        // A 48" x 20" vanity's outline.
+        let segs = vec![seg((0.0, 0.0), (48.0, 0.0)), seg((48.0, 0.0), (48.0, 20.0)), seg((48.0, 20.0), (0.0, 20.0)), seg((0.0, 20.0), (0.0, 0.0))];
+        let lim = Limits { min_thick: 2.5, max_thick: 20.0, min_len: 12.0 };
+        let found = pairs(&Drawing::default(), &segs, &lim);
+        assert_eq!(found.len(), 1, "the vanity's long sides pair up");
+        let mark = |lo: (f64, f64), hi: (f64, f64), fill: bool| Mark { lo: Vec2::new(lo.0, lo.1), hi: Vec2::new(hi.0, hi.1), fill };
+        let left = |marks: &[Mark]| {
+            let mut f = pairs(&Drawing::default(), &segs, &lim);
+            drop_held_symbols(&segs, &mut f, marks, 1.0);
+            f.len()
+        };
+        assert_eq!(left(&[mark((16.0, 4.0), (32.0, 14.0), false)]), 0, "round a basin");
+        assert_eq!(left(&[mark((24.0, 10.0), (24.0, 10.0), false)]), 0, "round lettering");
+        assert_eq!(left(&[mark((0.0, 0.0), (48.0, 20.0), true)]), 1, "filled: a wall's poché");
+        assert_eq!(left(&[]), 1, "nothing in it");
+        assert_eq!(left(&[mark((60.0, 4.0), (70.0, 14.0), false)]), 1, "a basin beside it");
+        assert_eq!(left(&[mark((f64::NAN, 4.0), (32.0, f64::INFINITY), false)]), 1, "hostile numbers");
+    }
+
     /// Q6487: a door swing printed dashed arrives dash by dash (each a short line): the dashes
     /// chain into one run and the swing is read, its door found; hatching (short lines side by
     /// side), a dashed straight line and hostile numbers make no swing.
@@ -4282,7 +4510,13 @@ mod tests {
         }
         for t in ["BAKING", "SF OFFICE", "105", "ROOM 105"] {
             assert!(!area_figure(t), "{t}");
+            assert_eq!(area_figure_sf(t), None, "{t}");
         }
+        // What each says, in square feet (Q6708).
+        for (t, sf) in [("105 SF", 105.0), ("1,960 S.F.", 1960.0), ("12 SQ FT", 12.0), ("58 sf", 58.0), ("1,234.5 SF", 1234.5)] {
+            assert_eq!(area_figure_sf(t), Some(sf), "{t}");
+        }
+        assert!(area_figure_sf("11 m2").is_some_and(|v| (v - 118.4).abs() < 0.1));
     }
 
     use super::*;
@@ -4999,7 +5233,7 @@ mod tests {
         ]);
         let all = room_trace_in(&mut s, None).unwrap();
         assert_eq!(all.rooms.len(), 3, "read as a floor plan, every room word names: {:?}", all.rooms);
-        let numbered = room_trace_numbered_in(&mut s, None).unwrap();
+        let numbered = room_trace_by(&mut s, None, NameRule::Numbered).unwrap();
         let names: Vec<(&str, Option<&str>)> = numbered.rooms.iter().map(|r| (r.name.as_str(), r.number.as_deref())).collect();
         assert_eq!(names, [("OFFICE", Some("101"))]);
         assert_eq!(numbered.candidates.dropped.get("not_printed_with_a_number"), Some(&2), "{:?}", numbered.candidates);

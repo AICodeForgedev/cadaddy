@@ -1,5 +1,5 @@
-//! Lighting for rendered views: LIGHT objects (point, spot and distant lights, an entity like any
-//! other: its colour is the object's colour) and the drawing's sun (SUNPROPERTIES: date, time and
+//! Lighting for rendered views: LIGHT objects (point, spot, distant and rectangular area lights,
+//! an entity like any other: its colour is the object's colour) and the drawing's sun (SUNPROPERTIES: date, time and
 //! place, so the sun stands where it would) with the exposure rendered views use
 //! (RENDEREXPOSURE) and how the Realistic style finishes its image ([`Look`]).
 
@@ -18,23 +18,30 @@ pub enum LightKind {
     Point,
     /// From a point towards its target, within a cone.
     Spot,
+    /// A rectangle (`width` × `length`, centred on the position) that glows on the side facing
+    /// its target, like a troffer or a light panel.
+    Area,
 }
 
 impl LightKind {
-    /// The DXF code (group 70: 1 distant, 2 point, 3 spot).
+    /// The DXF code (group 70: 1 distant, 2 point, 3 spot). DXF has no area light: one is
+    /// written as a spot aimed along its face (what other programs show) and CADaddy's xdata
+    /// says it is an area light and its size.
     pub fn dxf(self) -> i64 {
         match self {
             LightKind::Distant => 1,
             LightKind::Point => 2,
-            LightKind::Spot => 3,
+            LightKind::Spot | LightKind::Area => 3,
         }
     }
 
-    pub fn from_dxf(v: i64) -> LightKind {
+    /// The kind of DXF code `v`; `None` for a code DXF doesn't define.
+    pub fn from_dxf(v: i64) -> Option<LightKind> {
         match v {
-            1 => LightKind::Distant,
-            3 => LightKind::Spot,
-            _ => LightKind::Point,
+            1 => Some(LightKind::Distant),
+            2 => Some(LightKind::Point),
+            3 => Some(LightKind::Spot),
+            _ => None,
         }
     }
 
@@ -43,6 +50,7 @@ impl LightKind {
             "distant" | "d" => Some(LightKind::Distant),
             "point" | "p" => Some(LightKind::Point),
             "spot" | "s" => Some(LightKind::Spot),
+            "area" | "a" | "rectangle" => Some(LightKind::Area),
             _ => None,
         }
     }
@@ -52,6 +60,7 @@ impl LightKind {
             LightKind::Distant => "distant",
             LightKind::Point => "point",
             LightKind::Spot => "spot",
+            LightKind::Area => "area",
         }
     }
 }
@@ -95,13 +104,22 @@ pub struct Light {
     pub position: Vec3,
     /// Where a spot or distant light points.
     pub target: Vec3,
-    /// Intensity (candela for point and spot lights at 1 m; a factor of the sun for distant).
+    /// Intensity: candela for point and spot lights (at 1 m); for an area light its luminance,
+    /// candela per square metre of the glowing face (so a bigger panel at the same intensity gives
+    /// more light); a factor of the sun for distant lights.
     pub intensity: f64,
     pub attenuation: Attenuation,
     /// Spot cone: full brightness within the hotspot, none beyond the falloff (degrees).
     pub hotspot: f64,
     pub falloff: f64,
     pub shadows: bool,
+    /// An area light's size (drawing units): `width` along its face's first axis
+    /// ([`Light::area_axes`]), `length` along the second.
+    pub width: f64,
+    pub length: f64,
+    /// An area light's turn about its face normal (radians, counterclockwise seen from the side
+    /// it lights): 0 puts the width along [`Light::area_axes`]' default.
+    pub twist: f64,
 }
 
 impl Default for Light {
@@ -117,13 +135,23 @@ impl Default for Light {
             hotspot: 45.0,
             falloff: 50.0,
             shadows: true,
+            width: 1.0,
+            length: 1.0,
+            twist: 0.0,
         }
     }
 }
 
 impl Light {
+    /// Largest area light side (drawing units).
+    pub const MAX_SIZE: f64 = 1e6;
+
     /// The light with values in range (hostile input made safe).
     pub fn sane(mut self) -> Light {
+        let side = |v: f64| if v.is_finite() && v > 0.0 { v.min(Light::MAX_SIZE) } else { 1.0 };
+        self.width = side(self.width);
+        self.length = side(self.length);
+        self.twist = if self.twist.is_finite() { self.twist.rem_euclid(std::f64::consts::TAU) } else { 0.0 };
         let ang = |v: f64, d: f64| if v.is_finite() { v.clamp(0.0, 160.0) } else { d };
         self.name = self.name.trim().chars().take(255).collect();
         self.intensity = if self.intensity.is_finite() { self.intensity.clamp(0.0, 1e9) } else { 1500.0 };
@@ -143,6 +171,43 @@ impl Light {
         let d = self.target - self.position;
         let l = d.len();
         if l > 1e-12 && l.is_finite() { d * (1.0 / l) } else { Vec3::new(0.0, 0.0, -1.0) }
+    }
+
+    /// An area light's face axes (unit, across its `direction`): `width` runs along the first,
+    /// `length` along the second. Untwisted, facing up or down, the width runs along X; facing
+    /// sideways, it runs level and the length upright. The twist turns both about the face
+    /// normal.
+    pub fn area_axes(&self) -> (Vec3, Vec3) {
+        let n = self.direction();
+        let first = if n.z.abs() > 0.9 { Vec3::new(1.0, 0.0, 0.0) - n * n.x } else { Vec3::Z.cross(n) };
+        let u0 = first.normalized();
+        let w0 = n.cross(u0).normalized();
+        let t = if self.twist.is_finite() { self.twist } else { 0.0 };
+        let u = u0 * t.cos() + w0 * t.sin();
+        (u, n.cross(u).normalized())
+    }
+
+    /// Twist an area light so its width runs along `u` (projected onto its face; a `u` across the
+    /// face leaves it as it is). Moves and turns keep a panel's width where they put it.
+    pub fn set_width_axis(&mut self, u: Vec3) {
+        let n = self.direction();
+        let along = u - n * u.dot(n);
+        if !(along.is_finite() && along.len() > 1e-9) {
+            return;
+        }
+        let saved = self.twist;
+        self.twist = 0.0;
+        let (u0, w0) = self.area_axes();
+        let t = along.dot(w0).atan2(along.dot(u0));
+        self.twist = if t.is_finite() { t.rem_euclid(std::f64::consts::TAU) } else { saved };
+    }
+
+    /// An area light's corners, counterclockwise seen from the side it lights.
+    pub fn area_corners(&self) -> [Vec3; 4] {
+        let (u, w) = self.area_axes();
+        let (a, b) = (u * (self.width / 2.0), w * (self.length / 2.0));
+        let c = self.position;
+        [c - a - b, c + a - b, c + a + b, c - a + b]
     }
 }
 
@@ -491,6 +556,43 @@ mod tests {
         let l = Light { intensity: f64::NAN, hotspot: 300.0, falloff: 10.0, position: Vec3::new(f64::NAN, 0.0, 0.0), ..Light::default() }.sane();
         assert_eq!((l.intensity, l.hotspot, l.falloff, l.position), (1500.0, 160.0, 160.0, Vec3::ZERO));
         assert!((l.direction().len() - 1.0).abs() < 1e-12);
-        assert_eq!(LightKind::from_dxf(LightKind::Spot.dxf()), LightKind::Spot);
+        assert_eq!(LightKind::from_dxf(LightKind::Spot.dxf()), Some(LightKind::Spot));
+        assert_eq!(LightKind::from_dxf(9), None);
+        // Area light sizes: none, negative, not a number or huge are made safe.
+        for (bad, want) in [(0.0, 1.0), (-2.0, 1.0), (f64::NAN, 1.0), (1e300, Light::MAX_SIZE), (2.5, 2.5)] {
+            let a = Light { kind: LightKind::Area, width: bad, length: bad, ..Light::default() }.sane();
+            assert_eq!((a.width, a.length), (want, want), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_area_light_faces_its_target() {
+        // Facing down: the width along X, corners counterclockwise seen from below.
+        let down = Light {
+            kind: LightKind::Area,
+            position: Vec3::new(1.0, 2.0, 3.0),
+            target: Vec3::new(1.0, 2.0, 0.0),
+            width: 2.0,
+            length: 4.0,
+            ..Light::default()
+        };
+        let (u, w) = down.area_axes();
+        assert!((u - Vec3::new(1.0, 0.0, 0.0)).len() < 1e-12, "{u:?}");
+        assert!((u.cross(w) - down.direction()).len() < 1e-12);
+        let c = down.area_corners();
+        let normal = (c[1] - c[0]).cross(c[2] - c[0]).normalized();
+        assert!((normal - down.direction()).len() < 1e-12, "{normal:?}");
+        assert!(((c[2] - c[0]).len() - 20f64.sqrt()).abs() < 1e-12);
+        // Facing sideways: the width level, the length upright.
+        let side = Light { target: Vec3::new(5.0, 2.0, 3.0), ..down.clone() };
+        let (u, w) = side.area_axes();
+        assert!(u.z.abs() < 1e-12 && w.z.abs() > 0.999, "{u:?} {w:?}");
+        // Twisted to run its width along Y; a width axis across the face changes nothing.
+        let mut turned = down;
+        turned.set_width_axis(Vec3::new(0.0, 1.0, 0.0));
+        assert!((turned.area_axes().0 - Vec3::new(0.0, 1.0, 0.0)).len() < 1e-9, "{:?}", turned.area_axes());
+        let before = turned.twist;
+        turned.set_width_axis(Vec3::Z);
+        assert_eq!(turned.twist, before);
     }
 }

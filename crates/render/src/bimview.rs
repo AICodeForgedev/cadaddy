@@ -259,7 +259,7 @@ fn draw_weighted<'a>(
     let mut any = false;
     for l in lines {
         let lc = ink(l);
-        walk_wide(v.screen(l.a), v.screen(l.b), pen(l), w, h, |k, z, cov| {
+        walk_wide(v.screen_line(l.a), v.screen_line(l.b), pen(l), w, h, |k, z, cov| {
             if depth.get(k).is_some_and(|d| z + bias >= *d)
                 && let Some(px) = layer.get_mut(k)
                 && cov >= px[0]
@@ -289,6 +289,12 @@ fn pen_of(l: &Line3, o: &BimShade) -> f64 {
 
 /// Each pixel of the segment `a`–`b` (pixel x, y, depth): `(index, depth)`.
 fn walk(a: (f64, f64, f64), b: (f64, f64, f64), w: usize, h: usize, mut f: impl FnMut(usize, f32)) {
+    walk_at(a, b, w, h, |k, _, _, z| f(k, z as f32));
+}
+
+/// Each pixel of the segment `a`–`b` (pixel x, y, depth): `(index, x, y, depth)` with the point
+/// itself (not rounded to the pixel).
+fn walk_at(a: (f64, f64, f64), b: (f64, f64, f64), w: usize, h: usize, mut f: impl FnMut(usize, f64, f64, f64)) {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let steps = dx.abs().max(dy.abs()).ceil();
     if !steps.is_finite() || steps > 1e6 {
@@ -301,12 +307,14 @@ fn walk(a: (f64, f64, f64), b: (f64, f64, f64), w: usize, h: usize, mut f: impl 
         if x < 0.0 || y < 0.0 || x >= w as f64 || y >= h as f64 {
             continue;
         }
-        f(y as usize * w + x as usize, z as f32);
+        f(y as usize * w + x as usize, x, y, z);
     }
 }
 
 /// Draw `scene` the BIM view's way on `bg`.
 pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Raster {
+    let seen = crate::shade::in_view(scene, v);
+    let scene = seen.as_ref();
     let (w, h) = (v.width_px as usize, v.height_px as usize);
     let blank = || Raster { width: 1, height: 1, rgba: vec![bg.0, bg.1, bg.2, 255] };
     if w.saturating_mul(h) > MAX_PIXELS || w == 0 || h == 0 {
@@ -316,7 +324,6 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
         let s = o.sun.normalized();
         if s.is_finite() { s } else { Vec3::Z }
     };
-    let px = v.height / f64::from(v.height_px.max(1));
     let to_screen = |t: &Tri| -> Option<ScreenTri> {
         let n = (t.p[1] - t.p[0]).cross(t.p[2] - t.p[0]);
         let len = n.len();
@@ -324,7 +331,7 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
             return None;
         }
         let n = n * (1.0 / len);
-        let n = if n.dot(v.dir) < 0.0 { -n } else { n };
+        let n = if n.dot(v.toward_viewer((t.p[0] + t.p[1] + t.p[2]) * (1.0 / 3.0))) < 0.0 { -n } else { n };
         Some(ScreenTri { s: t.p.map(|p| v.screen(p)), n, color: t.color, alpha: opacity(scene, t) })
     };
     let (mut solid, mut clear): (Vec<ScreenTri>, Vec<ScreenTri>) = (Vec::new(), Vec::new());
@@ -356,7 +363,8 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
         Some([t.n.dot(v.right), t.n.dot(v.up), t.n.dot(v.dir)])
     };
     let reach = o.ao_reach.unwrap_or_else(|| crate::shade::scene_diag(scene) / 60.0);
-    let open = crate::ao::occlusion(&depth, view_normal, w, h, px, reach, o.ao);
+    let (ao_z, px) = crate::shade::ao_depth(v, &depth);
+    let open = crate::ao::occlusion(&ao_z, view_normal, w, h, px, reach, o.ao);
     let bgf = [f64::from(bg.0), f64::from(bg.1), f64::from(bg.2)];
     let mut color: Vec<[f64; 3]> = vec![bgf; w * h];
     for (k, c) in color.iter_mut().enumerate() {
@@ -368,7 +376,7 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
         let (lo, hi) = depth.iter().filter(|z| z.is_finite()).fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), z| (a.min(*z), b.max(*z)));
         if hi > lo { f64::from(hi - lo) } else { 1.0 }
     };
-    let bias = (range * 2e-3 + px * 1.5) as f32;
+    let bias = v.line_slack(range);
     // The opaque surfaces' edges, those behind a surface left out: the surface's own colour
     // darkened (a thin pipe's facets read as its colour, not as black).
     // In the Systems look each run at its own weight (its role's minimum, Q6663).
@@ -392,7 +400,7 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
     } else if o.edges {
         for l in scene.lines.iter().filter(|l| l.edge && !l.faint) {
             let lc = [f64::from(l.color.0) * EDGE_SHADE, f64::from(l.color.1) * EDGE_SHADE, f64::from(l.color.2) * EDGE_SHADE];
-            walk(v.screen(l.a), v.screen(l.b), w, h, |k, z| {
+            walk(v.screen_line(l.a), v.screen_line(l.b), w, h, |k, z| {
                 if depth.get(k).is_some_and(|d| z + bias >= *d)
                     && let Some(c) = color.get_mut(k)
                 {
@@ -428,7 +436,7 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
     for l in scene.lines.iter().filter(|l| see_through(l) && (o.edges || !l.edge)) {
         let rgb = byte3(if l.edge { edge_ink(l) } else { [f64::from(l.color.0), f64::from(l.color.1), f64::from(l.color.2)] });
         let key = Layer::key(l.color, l.alpha);
-        walk_wide(v.screen(l.a), v.screen(l.b), pen_of(l, o), w, h, |k, z, cov| {
+        walk_wide(v.screen_line(l.a), v.screen_line(l.b), pen_of(l, o), w, h, |k, z, cov| {
             if depth.get(k).is_some_and(|d| z + bias >= *d) {
                 let a = (f32::from(l.alpha) * cov.clamp(0.0, 1.0)).round() as u8;
                 slots(&mut layers, k, Layer { key, z, rgb, a });
@@ -450,7 +458,7 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
         let faint = crate::shade::faint_ink(o.ink, bg);
         let fc = [f64::from(faint.0), f64::from(faint.1), f64::from(faint.2)];
         for l in scene.lines.iter().filter(|l| l.edge && l.faint && !see_through(l)) {
-            walk(v.screen(l.a), v.screen(l.b), w, h, |k, z| {
+            walk(v.screen_line(l.a), v.screen_line(l.b), w, h, |k, z| {
                 if depth.get(k).is_some_and(|d| z + bias >= *d)
                     && let Some(c) = color.get_mut(k)
                 {
@@ -469,10 +477,11 @@ pub fn rasterize_bim(scene: &Scene, v: &ShadeView, bg: Rgb, o: &BimShade) -> Ras
         let ink = |l: &Line3| [f64::from(l.color.0), f64::from(l.color.1), f64::from(l.color.2)];
         draw_weighted(scene.lines.iter().filter(|l| !l.edge && weighted(l)), v, w, h, &depth, bias, &mut color, |l| pen_of(l, o), ink);
     }
+    let member = v.member_test(range);
     for l in scene.lines.iter().filter(|l| !l.edge && !weighted(l) && !see_through(l)) {
         let lc = [f64::from(l.color.0), f64::from(l.color.1), f64::from(l.color.2)];
-        walk(v.screen(l.a), v.screen(l.b), w, h, |k, z| {
-            if depth.get(k).is_some_and(|d| z + bias >= *d)
+        walk_at(v.line_end(l.a, &member), v.line_end(l.b, &member), w, h, |k, x, y, z| {
+            if crate::shade::line_shows(&depth, w, h, x, y, z, &member)
                 && let Some(c) = color.get_mut(k)
             {
                 *c = lc;

@@ -23,6 +23,45 @@ fn opening_of(e: &cadaddy_doc::Entity) -> Option<(Vec2, f64, f64, f64, Vec2)> {
     Some((c, dx.max(dy), hi[2] - lo[2], lo[2], along))
 }
 
+/// How much longer than deep an opening's plan box is before its long side is taken as the line
+/// of its wall (a window's frame; a door's box with its leaf standing open is about square).
+const LINED_RATIO: f64 = 1.5;
+/// The least cosine between an opening's line and a wall's for the wall to run along it (25°).
+const PARALLEL_COS: f64 = 0.9;
+
+/// Where an opening stands, to find its wall by: its middle, its line and width (a door's jambs,
+/// else its box's long side), and whether that line is known (`lined`).
+struct Host {
+    at: Vec2,
+    along: Vec2,
+    width: f64,
+    lined: bool,
+}
+
+/// An opening's wall (Q6827): the wall whose line it sits on, the nearest across of those, never
+/// the first one near it. When the opening's line is known, the wall runs along it and its
+/// length reaches the opening: a wall meeting the outside wall at a window's jamb (built through
+/// to the outside face, its span over the window's middle) is not the window's wall, so the
+/// window is never measured across it (its width the wall's thickness). Otherwise (a door's box
+/// with its leaf open), the nearest wall whose length passes its middle within its width.
+fn host_wall<'a>(walls: &'a [super::walls::Wall], level: &str, h: &Host) -> Option<&'a super::walls::Wall> {
+    walls
+        .iter()
+        .filter(|w| w.level.eq_ignore_ascii_case(level))
+        .filter_map(|w| {
+            let s = (h.at - w.o).dot(w.u);
+            let across = (h.at - w.o).dot(w.n).abs();
+            let fits = if h.lined {
+                w.u.dot(h.along).abs() >= PARALLEL_COS && s + h.width / 2.0 >= w.s0 - 1e-6 && s - h.width / 2.0 <= w.s1 + 1e-6 && across <= w.t
+            } else {
+                s >= w.s0 - 1e-6 && s <= w.s1 + 1e-6 && across < w.t.max(h.width)
+            };
+            (fits && across.is_finite()).then_some((w, across))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(w, _)| w)
+}
+
 /// A size as a door schedule writes it: `3-0 X 7-0`.
 fn ft_in(v_ft: f64) -> String {
     let total = (v_ft * 12.0).round() as i64;
@@ -300,6 +339,7 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
     // Each set's openings left to hand out.
     let mut left: Vec<f64> = sets.iter().map(|(f, _)| f.number.unwrap_or(0.0)).collect();
     let mut updates: Vec<(Handle, Vec<(&'static str, String, Source)>)> = Vec::new();
+    let mut hw = HwTally::default();
     let els: Vec<(Handle, String, String)> = d
         .model
         .iter()
@@ -312,12 +352,23 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
     for (h, part, level) in els {
         let Some(e) = d.model.get(h) else { continue };
         let Some((c0, width0, height, bottom, along0)) = opening_of(e) else { continue };
+        // A built door's jambs on its wall's line (its box also holds the leaf standing open; the
+        // jambs are on its level's plan, the walls where the build moved them).
+        let jambs = super::super::wallgen::door_opening(e).filter(|[a, b]| part == "door" && a.dist(*b) > 1e-6);
+        let host = match (jambs, super::super::wallgen::opening_plan_width(e)) {
+            (Some([a, b]), _) => Host {
+                at: Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0) + super::super::bspec::stacked_by(e),
+                along: (b - a) * (1.0 / a.dist(b)),
+                width: a.dist(b),
+                lined: true,
+            },
+            // Else its frame's line: the long side of the smallest rectangle round it.
+            (None, Some((w, depth, along))) => Host { at: c0, along, width: w, lined: w >= LINED_RATIO * depth },
+            (None, None) => Host { at: c0, along: along0, width: width0, lined: false },
+        };
         // Its wall: the one whose line it sits on; its width along that wall (an open leaf
         // stands out across it).
-        let wall = walls.iter().filter(|w| w.level.eq_ignore_ascii_case(&level)).find(|w| {
-            let s = (c0 - w.o).dot(w.u);
-            s >= w.s0 - 1e-6 && s <= w.s1 + 1e-6 && (c0 - w.o).dot(w.n).abs() < w.t.max(width0)
-        });
+        let wall = host_wall(&walls, &level, &host);
         let (c, width, along) = match (wall, &e.kind) {
             (Some(w), EntityKind::Mesh(m)) => {
                 // The frame and leaf in the wall's thickness: their extent along it.
@@ -332,16 +383,21 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                     let mid = (a + b) / 2.0;
                     (w.o + w.u * mid + w.n * (c0 - w.o).dot(w.n), b - a, w.u)
                 } else {
-                    (c0, width0, along0)
+                    (c0, host.width, host.along)
                 }
             }
-            _ => (c0, width0, along0),
+            _ => (c0, host.width, host.along),
         };
         // A built door's opening (its jambs on the wall's line) is where its frame and leaf are:
         // its mesh's box also holds the leaf standing open across the wall.
-        let (c, width, along) = match super::super::wallgen::door_opening(e).filter(|_| part == "door") {
-            Some([a, b]) if a.dist(b) > 1e-6 => (Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), a.dist(b), (b - a) * (1.0 / a.dist(b))),
-            _ => (c, width, along),
+        // Its opening and swing are recorded on its level's plan: a stacked level's door has moved
+        // by the stacking move it records (Q6835: laid again after the build, an upper storey's
+        // hardware stood on the unstacked plan, far off its door).
+        let moved = super::super::bspec::stacked_by(e);
+        let moved = if moved.is_finite() { moved } else { Vec2::ZERO };
+        let (c, width, along) = match jambs.map(|ps| ps.map(|p| p + moved)) {
+            Some([a, b]) => (Vec2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), a.dist(b), (b - a) * (1.0 / a.dist(b))),
+            None => (c, width, along),
         };
         let (wf, hf) = (width / upf, height / upf);
         let size = format!("{} x {}", ft_in(wf), ft_in(hf));
@@ -365,30 +421,53 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                     && !r.words("framing.steel_words").iter().any(|w| u.contains(w.as_str()))
             })
         });
-        // Its hardware set: the door list's for its number; else one of the schedule's of its
-        // size with openings left, else the first with openings left.
-        let number = props::read(&e.common.xdata).get("number").map(Prop::text).unwrap_or_default();
-        let listed = (!number.trim().is_empty())
-            .then(|| r.facts_of("openings.door_set").find(|f| f.scope.eq_ignore_ascii_case(number.trim())))
-            .flatten()
-            .and_then(|f| f.value.rsplit("set ").next().map(str::to_string))
-            .and_then(|set| {
-                // The set's group of the door's size, else its first.
-                let of_set = |f: &Fact| f.scope.split('|').next().is_some_and(|id| id.eq_ignore_ascii_case(&set));
-                let fits = |sz: &Option<(f64, f64)>| sz.is_some_and(|(w, hh)| (w - wf).abs() < 0.35 && (hh - hf).abs() < 0.6);
+        // Its hardware set: the door list's for its number (or its mark or type, as a
+        // specification's set lists a typical door); else the set its door schedule row names;
+        // else one of a hardware schedule's of its size with openings left, else the first with
+        // openings left; else none (a trade-practice set, below).
+        let store = props::read(&e.common.xdata);
+        let own = |key: &str| {
+            store.get(key).filter(|p| p.source.kind != SourceKind::Computed).map(Prop::text).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+        };
+        let number = store.get("number").map(Prop::text).unwrap_or_default();
+        let marks: Vec<String> =
+            [Some(number.trim().to_string()), super::super::bimlook::made_tag(e, "mark").map(|m| m.trim().to_string()), own("type")]
+                .into_iter()
+                .flatten()
+                .filter(|m| !m.is_empty())
+                .collect();
+        let fits = |sz: &Option<(f64, f64)>| sz.is_some_and(|(w, hh)| (w - wf).abs() < 0.35 && (hh - hf).abs() < 0.6);
+        // A set by its id: its group of the door's size, else its first; an id the door schedule
+        // writes short (`2`) is the set its specification numbers `2.1`.
+        let set_by_id = |set: &str| {
+            let exact = |f: &Fact| f.scope.split('|').next().is_some_and(|id| id.eq_ignore_ascii_case(set));
+            let under =
+                |f: &Fact| f.scope.split('|').next().is_some_and(|id| id.to_ascii_uppercase().starts_with(&format!("{}.", set.to_ascii_uppercase())));
+            let find_by = |of_set: &dyn Fn(&Fact) -> bool| {
                 sets.iter()
                     .enumerate()
                     .find(|(_, (f, sz))| of_set(f) && fits(sz))
                     .or_else(|| sets.iter().enumerate().find(|(_, (f, _))| of_set(f)))
                     .map(|(i, x)| (i, x.0))
-            });
+            };
+            find_by(&exact).or_else(|| find_by(&under))
+        };
+        let listed = marks
+            .iter()
+            .find_map(|m| r.facts_of("openings.door_set").find(|f| f.scope.eq_ignore_ascii_case(m)))
+            .and_then(|f| f.value.rsplit("set ").next().map(str::to_string))
+            .and_then(|set| set_by_id(&set));
+        let scheduled = if listed.is_none() { own("hardware_set").and_then(|set| set_by_id(&set)) } else { None };
         let by_list = listed.is_some();
-        let pick = listed.or_else(|| {
+        let by_schedule = scheduled.is_some();
+        // A set that lists its doors (a specification's) is theirs alone.
+        let free = |f: &Fact| !f.scope.ends_with('|');
+        let pick = listed.or(scheduled).or_else(|| {
             sets.iter()
                 .enumerate()
-                .filter(|(i, _)| left.get(*i).is_some_and(|n| *n >= 1.0))
-                .find(|(_, (_, sz))| sz.is_some_and(|(w, hh)| (w - wf).abs() < 0.35 && (hh - hf).abs() < 0.6))
-                .or_else(|| sets.iter().enumerate().find(|(i, _)| left.get(*i).is_some_and(|n| *n >= 1.0)))
+                .filter(|(i, (f, _))| free(f) && left.get(*i).is_some_and(|n| *n >= 1.0))
+                .find(|(_, (_, sz))| fits(sz))
+                .or_else(|| sets.iter().enumerate().find(|(i, (f, _))| free(f) && left.get(*i).is_some_and(|n| *n >= 1.0)))
                 .map(|(i, x)| (i, x.0))
         });
         if let Some((i, _)) = pick
@@ -416,14 +495,18 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
         fp.blocks.push(Block::new(c + half - along * fw, c + half, t + 1.5 * k, bottom, bottom + height));
         fp.blocks.push(Block::new(c - half, c + half, t + 1.5 * k, bottom + height - fw, bottom + height));
         let fi = batch.push(fp);
+        // A door the documents give no set: the set trade practice hangs on any door, inferred,
+        // and asked about (Q6835).
+        let practice = pick.is_none();
+        let practice_basis = r.source_text("openings.practice_set");
         let (item, h_src, set_id) = match pick {
             Some((_, f)) => {
                 let id = f.scope.split('|').next().unwrap_or_default().to_string();
                 (format!("{} {id}", r.text("openings.hardware_item")), f.source_of(), id)
             }
             None => (
-                format!("{} (no hardware schedule read)", r.text("openings.hardware_item")),
-                Source::from_doc(SourceKind::Default, "no door hardware schedule in the documents read"),
+                format!("{} ({})", r.text("openings.hardware_item"), r.text("openings.practice_set_name")),
+                Source::from_doc(SourceKind::Rule, &practice_basis),
                 String::new(),
             ),
         };
@@ -435,20 +518,48 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
             hp = hp.computed("set", set_id.clone()).computed(
                 "assigned",
                 if by_list {
-                    "the hardware schedule's door list, by the door's number"
+                    "the hardware schedule's door list, by the door's number or mark"
+                } else if by_schedule {
+                    "the set the door schedule's row names for this door"
                 } else {
                     "by the door's size among the schedule's sets (the door has no number in the door list)"
                 },
             );
+        } else {
+            hp = hp.computed("assigned", r.text("openings.practice_set_question"));
+            hp.inferred = Some(practice_basis.clone());
         }
         let lever = c + half * 0.8;
         hp.blocks.push(Block::new(lever - along * (1.0 * k), lever + along * (1.0 * k), t + 3.0 * k, bottom + 36.0 * k, bottom + 40.0 * k));
         let hi = batch.push(hp);
         batch.link(fi, hi);
-        // The set's items, each its own piece on the door, as many as the schedule lists for
-        // one door, where trade practice puts it, sided by the door's swing.
-        if !set_id.is_empty() {
-            let swing = super::super::wallgen::door_swing(e);
+        hw.doors += 1;
+        if by_list {
+            hw.by_list += 1;
+        } else if by_schedule {
+            hw.by_schedule += 1;
+        } else if practice {
+            hw.practice += 1;
+            if hw.practice_doors.len() < 40 && !number.trim().is_empty() {
+                hw.practice_doors.push(number.trim().to_string());
+            }
+        } else {
+            hw.by_size += 1;
+        }
+        // The set's items (the trade-practice set's for a door with none), each its own piece on
+        // the door, as many as the schedule lists for one door, where trade practice puts it,
+        // sided by the door's swing.
+        let items: Vec<(super::docs::HwItem, Source)> = if practice {
+            practice_items(r, hf * 12.0).into_iter().map(|it| (it, Source::from_doc(SourceKind::Rule, &practice_basis))).collect()
+        } else {
+            r.facts_of("openings.hardware_item")
+                .filter(|f| f.scope.split('|').next().is_some_and(|x| x.eq_ignore_ascii_case(&set_id)))
+                .take(200)
+                .filter_map(|f| super::docs::HwItem::of(f).map(|it| (it, f.source_of())))
+                .collect()
+        };
+        if !items.is_empty() {
+            let swing = super::super::wallgen::door_swing(e).map(|ps| ps.map(|p| p + moved));
             let hs = swing.map_or(-1.0, |[a, _, _]| if (a - c).dot(along) < 0.0 { -1.0 } else { 1.0 });
             let perp = Vec2::new(-along.y, along.x);
             let ns = swing.map_or(1.0, |[a, b, _]| if (b - a).dot(perp) < 0.0 { -1.0 } else { 1.0 });
@@ -466,9 +577,8 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
             let pairs = r.words("openings.hardware_pair_units");
             let most = r.num("openings.hardware_most_per_door", 24.0).clamp(1.0, 200.0) as usize;
             let place_src = r.source_text("openings.hardware_kinds");
-            let items = r.facts_of("openings.hardware_item").filter(|f| f.scope.split('|').next().is_some_and(|x| x.eq_ignore_ascii_case(&set_id)));
-            for f in items.take(200) {
-                let Some(it) = super::docs::HwItem::of(f) else { continue };
+            let set_name = if practice { r.text("openings.practice_set_name") } else { set_id.clone() };
+            for (it, src) in items {
                 let hk = hardware_kind(r, &it.ty, &format!("{} {}", it.ty, it.model)).unwrap_or(HwKind {
                     kind: "hardware_item",
                     place: "latch".into(),
@@ -486,14 +596,15 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                 let item = if it.model.is_empty() { it.ty.clone() } else { format!("{} {}", it.ty, it.model).trim().to_string() };
                 let basis = if hk.place == "hinges" { r.source_text("openings.hinge_source") } else { place_src.clone() };
                 for blocks in hardware_blocks(&lf, &hk, r, pieces) {
-                    let mut p = Piece::new("openings", hk.kind, item.clone(), &level, f.source_of())
-                        .computed("set", set_id.clone())
+                    let mut p = Piece::new("openings", hk.kind, item.clone(), &level, src.clone())
+                        .computed("set", set_name.clone())
                         .computed("qty_per_door", num_text(it.qty))
                         .computed("position", basis.clone())
-                        .computed("hand", hand.clone());
+                        .computed("hand", hand.clone())
+                        .computed("family", DOOR_HARDWARE_FAMILY);
                     for (key, v) in [("model", &it.model), ("finish", &it.finish), ("manufacturer", &it.mfr), ("unit", &it.uom)] {
                         if !v.is_empty() {
-                            p = p.with(key, v.clone(), f.source_of());
+                            p = p.with(key, v.clone(), src.clone());
                         }
                     }
                     p.ty = it.ty.clone();
@@ -501,6 +612,12 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
                     p.room = room.clone();
                     p.qty = each;
                     p.blocks = blocks;
+                    if practice {
+                        p.inferred = Some(practice_basis.clone());
+                        hw.practice_items += 1;
+                    } else {
+                        hw.items += 1;
+                    }
                     let pi = batch.push(p);
                     batch.link(hi, pi);
                     if let Some(p) = batch.pieces.get_mut(pi) {
@@ -540,6 +657,60 @@ fn doors_and_windows(d: &mut Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, b
     if unused >= 1.0 {
         batch.notes.push(format!("{unused} openings of the hardware schedule's sets have no door in the model"));
     }
+    if hw.practice > 0 {
+        let some = if hw.practice_doors.is_empty() { String::new() } else { format!(" (doors {})", hw.practice_doors.join(", ")) };
+        batch.notes.push(format!(
+            "RFI: {} door(s){some} have no hardware set the documents read give them; each took the trade-practice set ({}), inferred: confirm their sets",
+            hw.practice,
+            r.source_text("openings.practice_set")
+        ));
+    }
+    if hw.doors > 0 {
+        batch.checks.insert("doorHardware".into(), hw.json(sets.len()));
+    }
+}
+
+/// The family a door hardware item is placed by hand under (`element.add`, elementadd.json):
+/// each laid item says it, so the element finder takes them as one kind (Q6835).
+pub(crate) const DOOR_HARDWARE_FAMILY: &str = "door_hardware";
+
+/// How the doors got their hardware, for the build's report.
+#[derive(Default)]
+struct HwTally {
+    doors: usize,
+    by_list: usize,
+    by_schedule: usize,
+    by_size: usize,
+    practice: usize,
+    practice_doors: Vec<String>,
+    items: usize,
+    practice_items: usize,
+}
+
+impl HwTally {
+    fn json(&self, sets: usize) -> Value {
+        json!({
+            "doors": self.doors, "sets_read": sets,
+            "set_by_door_list": self.by_list, "set_by_door_schedule": self.by_schedule, "set_by_size": self.by_size,
+            "trade_practice_set": self.practice, "items_from_sets": self.items, "items_trade_practice": self.practice_items,
+        })
+    }
+}
+
+/// The trade-practice set a door with no set takes (rules data `openings.practice_set`): each
+/// item with its quantity, hinges by the leaf's height (`height_in`).
+fn practice_items(r: &Rules, height_in: f64) -> Vec<super::docs::HwItem> {
+    let mut out = Vec::new();
+    for v in r.list("openings.practice_set").iter().take(40) {
+        let Some(ty) = v.get("item").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) else { continue };
+        let n = |key: &str| v.get(key).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0 && *x <= 100.0);
+        let qty = match n("per_height_in") {
+            Some(per) if height_in.is_finite() && height_in > 0.0 => (height_in / per).ceil().clamp(n("min").unwrap_or(1.0), 20.0),
+            _ => n("qty").unwrap_or(1.0),
+        };
+        out.push(super::docs::HwItem { qty, uom: "EA".into(), ty: ty.chars().take(60).collect(), ..Default::default() });
+    }
+    out
 }
 
 /// A piece of a run as a segment: its two ends (a stick's stored ends where they lie in its
@@ -881,5 +1052,96 @@ mod tests {
         assert_eq!(set_size("nothing"), None);
         assert_eq!(ft_in(3.0), "3-0");
         assert_eq!(ft_in(2.5), "2-6");
+    }
+
+    /// A built wall along `a`-`b` on level `L1`, `t` thick.
+    fn wall_on(a: Vec2, b: Vec2, t: f64, id: u64) -> super::super::walls::Wall {
+        let len = a.dist(b);
+        let u = (b - a) * (1.0 / len);
+        super::super::walls::Wall {
+            handle: Handle(id),
+            level: "L1".into(),
+            wall_type: String::new(),
+            o: a,
+            u,
+            n: u.perp(),
+            s0: 0.0,
+            s1: len,
+            t,
+            zf: 0.0,
+            zt: 120.0,
+            holes: Vec::new(),
+        }
+    }
+
+    /// Q6827: a window's wall is the one along it, nearest across, never the first wall near it.
+    /// A 72" window in an outside wall along x at y 0 (its middle at x 36): a partition along y
+    /// meets that wall at the window's jamb, built through to the outside face (its length
+    /// passes the window's middle, its line 39" off it, within the window's width), listed first;
+    /// the outside wall's piece ends at the window's middle and the next piece goes on from there.
+    #[test]
+    fn a_windows_wall_runs_along_it_not_across_it() {
+        let partition = wall_on(Vec2::new(75.0, -4.0), Vec2::new(75.0, 200.0), 7.25, 1);
+        let piece = wall_on(Vec2::new(-40.0, 0.0), Vec2::new(35.6, 0.0), 7.84, 2);
+        let next = wall_on(Vec2::new(35.6, 0.0), Vec2::new(300.0, 0.0), 7.84, 3);
+        let inner = wall_on(Vec2::new(-40.0, 3.9), Vec2::new(300.0, 3.9), 14.0, 4);
+        let window = Host { at: Vec2::new(36.0, 0.0), along: Vec2::new(1.0, 0.0), width: 72.0, lined: true };
+        let walls = vec![partition.clone(), piece.clone(), inner.clone()];
+        assert_eq!(host_wall(&walls, "L1", &window).map(|w| w.handle), Some(Handle(2)), "the piece along it, ending at its middle");
+        let walls = vec![partition.clone(), inner.clone(), next.clone()];
+        assert_eq!(host_wall(&walls, "L1", &window).map(|w| w.handle), Some(Handle(3)), "the nearest along it across, not the inner layer");
+        // With no wall along it, none: its box's long side gives its width.
+        assert!(host_wall(std::slice::from_ref(&partition), "L1", &window).is_none());
+        // On another level, none.
+        assert!(host_wall(&walls, "L2", &window).is_none());
+        // A door's box with its leaf open (not lined): the nearest wall whose length passes its
+        // middle within its width.
+        let door = Host { at: Vec2::new(30.0, 18.0), along: Vec2::new(1.0, 0.0), width: 36.0, lined: false };
+        let walls = vec![partition, piece, next];
+        assert_eq!(host_wall(&walls, "L1", &door).map(|w| w.handle), Some(Handle(2)));
+        // Hostile numbers find nothing and never panic.
+        let nan = Host { at: Vec2::new(f64::NAN, 0.0), along: Vec2::new(1.0, 0.0), width: f64::NAN, lined: true };
+        assert!(host_wall(&walls, "L1", &nan).is_none());
+    }
+
+    /// A box mesh `w` along `u` by `d` across it, centred on `c`, 0-60 high.
+    fn box_entity(c: Vec2, u: Vec2, w: f64, d: f64) -> cadaddy_doc::Entity {
+        let n = u.perp();
+        let mut vertices = Vec::new();
+        for z in [0.0, 60.0] {
+            for (a, b) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+                let p = c + u * (a * w) + n * (b * d);
+                vertices.push(cadaddy_geom::Vec3 { x: p.x, y: p.y, z });
+            }
+        }
+        cadaddy_doc::Entity::new(Handle(0x50), EntityKind::Mesh(cadaddy_doc::Mesh { vertices, faces: Vec::new(), kind: Default::default() }))
+    }
+
+    /// Q6827: an opening's plan width is along its own line at any angle (never the box's x or y
+    /// extent), a door's between its jambs; its size text and width property both read it.
+    #[test]
+    fn an_openings_plan_width_is_along_its_line() {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        // A 72" x 9 1/4" frame along y: 72 wide, 9 1/4 deep (its x extent is the depth).
+        let (w, d, u) =
+            super::super::super::wallgen::opening_plan_width(&box_entity(Vec2::new(5.0, 7.0), Vec2::new(0.0, 1.0), 72.0, 9.25)).expect("width");
+        assert!(near(w, 72.0) && near(d, 9.25) && near(u.x.abs(), 0.0), "{w} {d} {u:?}");
+        // On a wall at 30°: still 72 x 9 1/4 (its box is about 67 x 44).
+        let at30 = Vec2::new(30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let (w, d, u) = super::super::super::wallgen::opening_plan_width(&box_entity(Vec2::new(-3.0, 40.0), at30, 72.0, 9.25)).expect("width");
+        assert!(near(w, 72.0) && near(d, 9.25) && near(u.dot(at30).abs(), 1.0), "{w} {d} {u:?}");
+        // A door: its jambs 36" apart, its box (leaf open) 43" x 43".
+        let mut door = box_entity(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), 43.0, 43.0);
+        door.common.xdata.push(cadaddy_doc::RawTag { code: 1000, value: "opening:-18,0,18,0".into() });
+        let (w, _, u) = super::super::super::wallgen::opening_plan_width(&door).expect("width");
+        assert!(near(w, 36.0) && near(u.x.abs(), 1.0), "{w} {u:?}");
+        // No mesh, or hostile points: none, never a panic.
+        let mut bad = box_entity(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), 1.0, 1.0);
+        if let EntityKind::Mesh(m) = &mut bad.kind {
+            for v in &mut m.vertices {
+                v.x = f64::NAN;
+            }
+        }
+        assert!(super::super::super::wallgen::opening_plan_width(&bad).is_none());
     }
 }

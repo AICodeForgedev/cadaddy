@@ -9,13 +9,13 @@
 //! Finishes: schedule row (floor/base/wall/ceiling) + spec materials + finish codes written
 //! inside the room (`CPT-1`, `VCT-2`…). Each ceiling and finish carries its source.
 
+use super::perceive::geometry::NameRule;
 use cadaddy_doc::{Common, EntityKind, Handle, Mesh, MeshFace, MeshKind, RawTag, Space};
 use cadaddy_geom::{Bounds2, Vec2, Vec3};
 use cadaddy_mepfix::arch_reader::{RoomFinish, find_finish_schedule};
 use cadaddy_walk3d::BuildingSpec;
 use serde_json::{Value, json};
 
-use super::perceive::geometry::rooms_found_in;
 use super::perceive::{feet_inches, finish_codes, objects, pt, round, texts, units_per_inch};
 use super::*;
 use crate::{Result, Session};
@@ -31,10 +31,10 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("rooms", "Rooms", run_list)
             .menu(&["Tools", "Building", "Rooms"])
-            .params("{level?: name, outline?: bool (default true), regions?: [[x0, y0, x1, y1], ...], numbered_only?: bool (as rooms.list)} → as rooms.list (typed or from the menu: the Rooms palette)")
+            .params("{level?: name, outline?: bool (default true), regions?: [[x0, y0, x1, y1], ...], numbered_only?: bool (as rooms.list), unnumbered_names?: bool (as rooms.list)} → as rooms.list (typed or from the menu: the Rooms palette)")
             .noundo(),
         CommandSpec::new("rooms.list", "List Rooms", run_list)
-            .params("{level?: name (only that level's rooms), outline?: bool (default true), regions?: [[x0, y0, x1, y1], ...] (read the labels only inside these sheet rectangles, each sheet in full), numbered_only?: bool (default false: only names printed with their room number, as another trade's plan numbers rooms)} → {rooms: [{name, number, area, areaSqFt, areaM2, perimeter, ceiling, ceilingFt, ceilingSource, elevation, volume, volumeCuFt, volumeM3, finishes, finishDetail, materials, level, label, at, outline}], count, nameCandidates?: {texts, outside_plan_views, numbers, kept, dropped: {reason: count}, examples} (traced, not built)}: a built model's rooms at and outline where the 3D model draws them (the levels stacked), else on the sheet")
+            .params("{level?: name (only that level's rooms), outline?: bool (default true), regions?: [[x0, y0, x1, y1], ...] (read the labels only inside these sheet rectangles, each sheet in full), numbered_only?: bool (default false: only names printed with their room number, as another trade's plan numbers rooms), unnumbered_names?: bool (default false: a plan that names its rooms with no numbers, any name that traces a room is one)} → {rooms: [{name, number, area, areaSqFt, areaM2, perimeter, ceiling, ceilingFt, ceilingSource, elevation, volume, volumeCuFt, volumeM3, finishes, finishDetail, materials, level, label, at, outline}], count, nameCandidates?: {texts, outside_plan_views, numbers, kept, dropped: {reason: count}, examples} (traced, not built)}: a built model's rooms at and outline where the 3D model draws them (the levels stacked), else on the sheet")
             .noundo(),
         CommandSpec::new("rooms.get", "Room", run_get).params("{name? | number? | label?} → the room (as rooms.list's)").noundo(),
         CommandSpec::new("rooms.goto", "Go to Room", run_goto).params("{name? | number? | label?} → {name, window}: the view shows the room").noundo(),
@@ -106,16 +106,16 @@ pub fn built(s: &mut Session) -> Result<Vec<Room3>> {
 /// [`rooms`]; before a build, with `regions` (sheet rectangles), the labels are read only inside
 /// them, sheet by sheet (a whole print set's floors, each read in full).
 pub fn rooms_in(s: &mut Session, regions: Option<&[[f64; 4]]>) -> Result<Vec<Room3>> {
-    rooms_traced_in(s, regions, false)
+    rooms_traced_in(s, regions, NameRule::Any)
 }
 
-/// [`rooms_in`]; `numbered`: traced from numbered room tags only
-/// ([`super::perceive::geometry::room_trace_numbered_in`]).
-fn rooms_traced_in(s: &mut Session, regions: Option<&[[f64; 4]]>, numbered: bool) -> Result<Vec<Room3>> {
+/// [`rooms_in`] taking the names `rule` says ([`NameRule::Numbered`]: traced from numbered room
+/// tags only).
+fn rooms_traced_in(s: &mut Session, regions: Option<&[[f64; 4]]>, rule: NameRule) -> Result<Vec<Room3>> {
     if let Some(built) = built_rooms(s)? {
         return Ok(built);
     }
-    let found = if numbered { super::perceive::geometry::room_trace_numbered_in(s, regions)?.rooms.clone() } else { rooms_found_in(s, regions)? };
+    let found = super::perceive::geometry::room_trace_by(s, regions, rule)?.rooms.clone();
     let (d, ents) = objects(s)?;
     let k = units_per_inch(d);
     let ft = 12.0 * k;
@@ -457,21 +457,23 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     };
-    let numbered = bool_or(p, "numbered_only", false);
+    let rule = if bool_or(p, "numbered_only", false) {
+        NameRule::Numbered
+    } else if bool_or(p, "unnumbered_names", false) {
+        NameRule::Unnumbered
+    } else {
+        NameRule::Any
+    };
     let (mut rs, built) = match built_rooms(s)? {
         Some(rs) => (rs, true),
-        None => (rooms_traced_in(s, regions.as_deref(), numbered)?, false),
+        None => (rooms_traced_in(s, regions.as_deref(), rule)?, false),
     };
     // Traced (not built): the names whose search stopped at its reach (read again, not traced).
     // Traced (not built): the texts read as names, kept or dropped and why.
     let (beyond, candidates) = if built {
         (Vec::new(), None)
     } else {
-        let t = if numbered {
-            super::perceive::geometry::room_trace_numbered_in(s, regions.as_deref())?
-        } else {
-            super::perceive::geometry::room_trace_in(s, regions.as_deref())?
-        };
+        let t = super::perceive::geometry::room_trace_by(s, regions.as_deref(), rule)?;
         (t.beyond_reach.clone(), Some(t.candidates.to_json()))
     };
     if let Some(l) = &level {
@@ -507,15 +509,17 @@ fn run_list(s: &mut Session, p: &Value) -> Result<Value> {
 /// where they are in the drawing: its level's stacking (`stack_offsets`) less what
 /// `model.build` already moved them. Levels it draws where they are are not listed.
 fn render_shifts(d: &cadaddy_doc::Drawing) -> Vec<(String, Vec2)> {
-    super::bimlook::stack_offsets(d)
-        .into_iter()
-        .filter_map(|(level, o)| {
+    let stacking = super::bimlook::Stacking::of(d);
+    stacking
+        .offsets
+        .iter()
+        .filter_map(|(level, _)| {
             let e = d
                 .model
                 .iter()
                 .take(2_000_000)
-                .find(|e| super::wallgen::made_as(e).is_some() && super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(&level)))?;
-            super::bimlook::stack_move(Some(o), e).map(|m| (level, m))
+                .find(|e| super::wallgen::made_as(e).is_some() && super::bspec::made_level(e).is_some_and(|l| l.eq_ignore_ascii_case(level)))?;
+            stacking.move_of(d, e, level).map(|m| (level.clone(), m))
         })
         .collect()
 }

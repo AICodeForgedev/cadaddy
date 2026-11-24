@@ -1,8 +1,46 @@
-//! Clipping against axis-aligned rectangles (viewport contents, plot sheets) and against
-//! arbitrary polygons (clipped viewports, [`PolyClip`]).
+//! Clipping against axis-aligned rectangles (viewport contents, plot sheets), against
+//! arbitrary polygons (clipped viewports, [`PolyClip`]) and against half-spaces in 3D (a camera's
+//! view, a section box: [`clip_tri`], [`keep_seg`]).
 
 use cadaddy_doc::EntityKind;
-use cadaddy_geom::{Bounds2, Polyline, Vec2};
+use cadaddy_geom::{Bounds2, Polyline, Vec2, Vec3};
+
+/// The part of triangle `t` in every half-space `n · p >= c` of `planes`: a convex polygon
+/// (empty when none of it is).
+pub fn clip_tri(t: &[Vec3; 3], planes: &[(Vec3, f64)]) -> Vec<Vec3> {
+    let mut poly: Vec<Vec3> = t.to_vec();
+    for (n, c) in planes {
+        if poly.is_empty() {
+            break;
+        }
+        let input = std::mem::take(&mut poly);
+        for (k, &p) in input.iter().enumerate() {
+            let q = input.get((k + input.len() - 1) % input.len()).copied().unwrap_or(p);
+            let (dp, dq) = (n.dot(p) - c, n.dot(q) - c);
+            if (dp >= 0.0) != (dq >= 0.0) {
+                poly.push(q + (p - q) * (dq / (dq - dp)));
+            }
+            if dp >= 0.0 {
+                poly.push(p);
+            }
+        }
+    }
+    poly
+}
+
+/// The part of the segment `a`–`b` in every half-space `n · p >= c` of `planes`.
+pub fn keep_seg(mut a: Vec3, mut b: Vec3, planes: &[(Vec3, f64)]) -> Option<(Vec3, Vec3)> {
+    for (n, c) in planes {
+        let (da, db) = (n.dot(a) - c, n.dot(b) - c);
+        match (da >= 0.0, db >= 0.0) {
+            (false, false) => return None,
+            (true, false) => b = a + (b - a) * (da / (da - db)),
+            (false, true) => a = a + (b - a) * (da / (da - db)),
+            _ => {}
+        }
+    }
+    Some((a, b))
+}
 
 /// Clip the segment `a`→`b` to `r` (Liang–Barsky). Returns the parameter range kept.
 fn clip_params(a: Vec2, d: Vec2, r: &Bounds2, mut t0: f64, mut t1: f64) -> Option<(f64, f64)> {

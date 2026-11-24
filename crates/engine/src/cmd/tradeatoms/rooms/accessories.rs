@@ -19,6 +19,8 @@
 
 use super::*;
 
+pub(super) mod unitfinish;
+
 /// Most fixtures and walls looked at; most places one kind lists.
 const MAX_FIXTURES: usize = 100_000;
 const MAX_WALLS: usize = 200_000;
@@ -31,6 +33,15 @@ pub(super) struct Fixture {
     /// Its kind by the rules (`water closet`, `tub`), and its own words.
     pub kind: String,
     pub text: String,
+    /// All its words (type, schedule row, description, remarks) and its tag (`P-3`).
+    pub words: String,
+    pub mark: String,
+    pub handle: Handle,
+    /// Its body's bottom and top.
+    pub z0: f64,
+    pub z1: f64,
+    /// The walls its unit comes with (Q6850): how many, how tall (inches), and why that height.
+    pub surround: Option<(u32, f64, String)>,
     /// The room it says it stands in (its `room` property: the room's number), if one.
     pub room: String,
     pub lo: Vec2,
@@ -79,7 +90,32 @@ pub(super) struct Kind {
     /// Length along the wall, depth out from it, height (inches).
     size_in: (f64, f64, f64),
     accessible_first: bool,
+    /// One a room, not one a fixture (a towel dispenser, a hand dryer): a print schedule's row
+    /// takes one per room of it (Q6798).
+    per_room: bool,
     why: String,
+}
+
+impl Kind {
+    /// The fixture kinds it is set by, in its places' order (each once).
+    pub(super) fn set_by(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for p in &self.places {
+            if !out.contains(&p.at.as_str()) {
+                out.push(p.at.as_str());
+            }
+        }
+        out
+    }
+    pub(super) fn per_room(&self) -> bool {
+        self.per_room
+    }
+    pub(super) fn accessible_first(&self) -> bool {
+        self.accessible_first
+    }
+    pub(super) fn why(&self) -> &str {
+        &self.why
+    }
 }
 
 fn upper_words(v: Option<&Value>) -> Vec<String> {
@@ -156,10 +192,27 @@ pub(super) fn kinds(r: &Rules) -> Vec<Kind> {
                 note_words: upper_words(v.get("note_words")),
                 size_in: (n(0, 6.0), n(1, 4.0), n(2, 6.0)),
                 accessible_first: v.get("accessible_first").and_then(Value::as_bool).unwrap_or(false),
+                per_room: v.get("per").and_then(Value::as_str) == Some("room"),
                 why: v.get("why").and_then(Value::as_str).unwrap_or_default().to_string(),
             })
         })
         .collect()
+}
+
+/// Every accessory kind's words (each once), for sorting a schedule's rows by trade (Q6798).
+pub(super) fn all_words(r: &Rules) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in kinds(r).into_iter().flat_map(|k| k.words) {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// The kind of a name whose length range takes `len_in` (a grab bar's 42 in side wall bar).
+pub(super) fn kind_sized<'a>(ks: &'a [Kind], name: &str, len_in: f64) -> Option<&'a Kind> {
+    ks.iter().find(|k| k.kind == name && k.min_len_in.is_none_or(|m| len_in >= m) && k.max_len_in.is_none_or(|m| len_in < m))
 }
 
 /// A length in inches its item names (`GB 36`, `PFGB18BS4`): the first run of digits from 12 to
@@ -188,6 +241,8 @@ fn length_in(item: &str) -> Option<f64> {
 pub(super) fn kind_of<'a>(ks: &'a [Kind], scope: &str, item: &str) -> Option<&'a Kind> {
     let named = scope.rsplit_once('(').and_then(|(_, k)| k.strip_suffix(')')).map(str::trim).filter(|k| !k.is_empty()).map(str::to_string);
     let p = padded(&format!("{item} {scope}"));
+    // (a plural names its kind too: `HAND DRYERS`, Q6798)
+    let p = format!("{p}{}", super::super::super::accsched::singular(&p));
     let name = named.or_else(|| ks.iter().find(|k| names(&p, &k.words)).map(|k| k.kind.clone()));
     let len = length_in(item);
     let fits = |k: &Kind| match len {
@@ -220,10 +275,31 @@ pub(super) fn fixtures(d: &Drawing, r: &Rules) -> Vec<Fixture> {
         let Some(k) = fk.iter().find(|k| names(&p, &k.words)) else { continue };
         let Some((lo, hi)) = super::super::super::fieldview::mesh_box(e) else { continue };
         let level = super::super::super::bspec::made_level(e).unwrap_or_default();
+        let words = ["type", "fixture", "description", "remarks", "parts", "accessories"]
+            .iter()
+            .filter_map(|k| ps.get(k).map(Prop::text))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(1_000)
+            .collect();
+        let number = |k: &str| ps.get(k).and_then(|p| p.text().trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+        let surround = match (number("surround_walls"), number("surround_height_in")) {
+            (Some(n), Some(h)) => {
+                Some((n.round().clamp(1.0, 4.0) as u32, h, ps.get("surround_height_in").and_then(|p| p.note.clone()).unwrap_or_default()))
+            }
+            _ => None,
+        };
         out.push(Fixture {
             level,
             kind: k.kind.clone(),
             accessible: names(&p, &acc),
+            words,
+            mark: ps.get("type_mark").map(Prop::text).unwrap_or_default().trim().to_string(),
+            handle: e.handle,
+            z0: lo[2],
+            z1: hi[2],
+            surround,
             text: text.chars().take(80).collect(),
             room: ps.get("room").map(Prop::text).unwrap_or_default().trim().to_string(),
             lo: Vec2::new(lo[0], lo[1]),
@@ -468,7 +544,7 @@ fn spot(pl: &Place, fr: &Frame, walls: &[Wall], k: f64) -> Option<Spot> {
 
 /// The mounting height of a kind (inches above the floor, to its datum), and its source: the
 /// sheets' note naming it (the accessible height in an accessible room), else the rule.
-fn height(kind: &Kind, notes: &[cadaddy_walk3d::MountNote], accessible: bool) -> (f64, String, String) {
+fn height_of(kind: &Kind, notes: &[cadaddy_walk3d::MountNote], accessible: bool) -> (f64, String, String) {
     let note = notes.iter().take(2_000).find(|n| names(&padded(&n.subject), &kind.note_words));
     if let Some(n) = note {
         let h = if accessible { n.ada_inches.or(n.inches) } else { n.inches.or(n.ada_inches) };
@@ -479,6 +555,55 @@ fn height(kind: &Kind, notes: &[cadaddy_walk3d::MountNote], accessible: bool) ->
     }
     let h = if accessible { kind.ada_height_in.unwrap_or(kind.height_in) } else { kind.height_in };
     (h, kind.datum.clone(), format!("rule: {}", kind.why))
+}
+
+/// Most fixtures looked at for one room's stall layout.
+const MAX_STALLS: usize = 64;
+
+/// Toilet partitions' sizes and heights, inches (rules `specialties.partition_*`).
+pub(super) struct PartitionRule {
+    depth_in: f64,
+    bottom_in: f64,
+    height_in: f64,
+    thick_in: f64,
+    end_half_in: f64,
+    wall_reach_in: f64,
+    screen_depth_in: f64,
+    screen_bottom_in: f64,
+    screen_height_in: f64,
+    pub why: String,
+    pub screen_why: String,
+}
+
+impl PartitionRule {
+    pub(super) fn of(r: &Rules) -> PartitionRule {
+        let n = |k: &str, d: f64| {
+            let v = r.num(&format!("specialties.partition_{k}"), d);
+            if v.is_finite() && v > 0.0 { v } else { d }
+        };
+        let w = |k: &str| r.text(&format!("specialties.partition_{k}"));
+        PartitionRule {
+            depth_in: n("depth_in", 60.0),
+            bottom_in: n("bottom_in", 12.0),
+            height_in: n("height_in", 58.0),
+            thick_in: n("thick_in", 1.0),
+            end_half_in: n("end_half_in", 18.0),
+            wall_reach_in: n("wall_reach_in", 48.0),
+            screen_depth_in: n("screen_depth_in", 18.0),
+            screen_bottom_in: n("screen_bottom_in", 12.0),
+            screen_height_in: n("screen_height_in", 48.0),
+            why: w("why"),
+            screen_why: w("screen_why"),
+        }
+    }
+}
+
+/// One toilet compartment or urinal screen laid out: its panels, what it is and where.
+pub(super) struct Stall {
+    pub blocks: Vec<Block>,
+    pub screen: bool,
+    pub position: String,
+    pub wall: Option<Handle>,
 }
 
 /// One accessory placed in a room: the piece's body and what it says about where it went.
@@ -522,16 +647,13 @@ impl<'a> Among<'a> {
             .collect()
     }
 
-    /// Place one accessory of `kind` in a room; `nth` spreads a room's pieces with no fixture
-    /// along its longest wall.
-    pub(super) fn place(&self, kind: &Kind, rm: &RoomEl, accessible: bool, nth: usize, k: f64) -> Placed {
-        // The wall faces by the room (its box and 2 ft round it).
+    /// The wall faces by a room (its box and 2 ft round it).
+    pub(super) fn room_walls(&self, rm: &RoomEl, k: f64) -> Vec<Wall> {
         let (lo, hi) = rm.outline.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |a, p| {
             (Vec2::new(a.0.x.min(p.x), a.0.y.min(p.y)), Vec2::new(a.1.x.max(p.x), a.1.y.max(p.y)))
         });
         let m = 24.0 * k;
-        let walls: Vec<Wall> = self
-            .walls
+        self.walls
             .get(&rm.level.to_ascii_lowercase())
             .into_iter()
             .flatten()
@@ -540,10 +662,154 @@ impl<'a> Among<'a> {
                 w.a.x.min(b.x) <= hi.x + m && w.a.x.max(b.x) >= lo.x - m && w.a.y.min(b.y) <= hi.y + m && w.a.y.max(b.y) >= lo.y - m
             })
             .copied()
+            .collect()
+    }
+
+    /// The toilet compartments and urinal screens of a room by its stall layout (Q6798): a room
+    /// with two water closets or more, or one beside a urinal (a single-user room's walls are its
+    /// compartment: none). The fixtures standing on one wall line, in order along it, are split
+    /// half way between neighbours; each water closet's compartment runs from its back wall out
+    /// its depth, a side panel at each split it owns (the one to its right; the one to its left
+    /// beside a urinal) and at an open end (no wall within reach there: half a compartment's
+    /// width out), its front (pilasters, panels and door) across its whole width. Two urinals side
+    /// by side get a screen between them; a urinal by a compartment has its panel. Sizes and
+    /// heights are the rules' (`specialties.partition_*`: IPC 405.3.4 and 405.3.5, ADA 604.8).
+    pub(super) fn stalls(&self, rm: &RoomEl, pr: &PartitionRule, k: f64) -> Vec<Stall> {
+        let here = self.in_room(rm);
+        let wcs = here.iter().filter(|f| f.kind == "water closet").count();
+        let urinals = here.iter().filter(|f| f.kind == "urinal").count();
+        if wcs == 0 || wcs + urinals < 2 {
+            return Vec::new();
+        }
+        let walls = self.room_walls(rm, k);
+        let framed: Vec<(&Fixture, Frame)> = here
+            .iter()
+            .copied()
+            .filter(|f| f.kind == "water closet" || f.kind == "urinal")
+            .take(MAX_STALLS)
+            .filter_map(|f| frame(f, &self.fk, &walls, k, self.reach_in).map(|fr| (f, fr)))
             .collect();
+        // The fixtures on one wall line: their back faces face the same way, on one line.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, (_, fr)) in framed.iter().enumerate() {
+            let line = groups.iter_mut().find(|g| {
+                g.first().and_then(|j| framed.get(*j)).is_some_and(|(_, o)| o.back.n.dot(fr.back.n) > 0.99 && o.back.out(fr.back.o).abs() < 6.0 * k)
+            });
+            match line {
+                Some(g) => g.push(i),
+                None => groups.push(vec![i]),
+            }
+        }
+        let (z0, z1) = (rm.z + pr.bottom_in * k, rm.z + (pr.bottom_in + pr.height_in) * k);
+        let (sz0, sz1) = (rm.z + pr.screen_bottom_in * k, rm.z + (pr.screen_bottom_in + pr.screen_height_in) * k);
+        let t = pr.thick_in * k;
+        let mut out = Vec::new();
+        for g in groups {
+            let Some(face) = g.first().and_then(|j| framed.get(*j)).map(|(_, fr)| fr.back) else { continue };
+            let s_of = |fr: &Frame| face.s(fr.back.o + fr.back.u * fr.centre_s);
+            let mut line: Vec<(&Fixture, &Frame, f64)> = g.iter().filter_map(|j| framed.get(*j)).map(|(f, fr)| (*f, fr, s_of(fr))).collect();
+            line.sort_by(|a, b| a.2.total_cmp(&b.2));
+            if !line.iter().any(|(f, _, _)| f.kind == "water closet") || line.len() < 2 {
+                continue;
+            }
+            let at = |s: f64, out: f64| face.o + face.u * s + face.n * out;
+            for (i, (f, fr, s)) in line.iter().enumerate() {
+                let prev = if i > 0 { line.get(i - 1) } else { None };
+                let next = line.get(i + 1);
+                if f.kind == "urinal" {
+                    if let Some((nf, _, ns)) = next
+                        && nf.kind == "urinal"
+                    {
+                        let m = (s + ns) / 2.0;
+                        out.push(Stall {
+                            blocks: vec![Block::new(at(m, 0.0), at(m, pr.screen_depth_in * k), t, sz0, sz1)],
+                            screen: true,
+                            position: format!(
+                                "between two urinals on one wall, {} in out from it (rule: {})",
+                                num_text(pr.screen_depth_in),
+                                pr.screen_why
+                            ),
+                            wall: face.wall,
+                        });
+                    }
+                    continue;
+                }
+                // Its ends along the wall: half way to a neighbour, else a wall closing that end
+                // within reach, else half a compartment out (with a panel).
+                let end = |dir: f64, nb: Option<&(&Fixture, &Frame, f64)>| -> (f64, bool, bool) {
+                    if let Some((_, _, ns)) = nb {
+                        return ((s + ns) / 2.0, true, false);
+                    }
+                    let wall = fr
+                        .sides
+                        .iter()
+                        .filter(|w| w.n.dot(face.u) * dir < 0.0)
+                        .map(|w| face.s(w.o))
+                        .filter(|ws| (ws - s) * dir > 0.0 && (ws - s).abs() <= pr.wall_reach_in * k)
+                        .min_by(|a, b| (a - s).abs().total_cmp(&(b - s).abs()));
+                    match wall {
+                        Some(ws) => (ws, false, true),
+                        None => (s + dir * pr.end_half_in * k, false, false),
+                    }
+                };
+                let (l, l_nb, l_wall) = end(-1.0, prev);
+                let (r, r_nb, r_wall) = end(1.0, next);
+                let depth = pr.depth_in * k;
+                let mut blocks = Vec::new();
+                // The left split's panel is its own beside a urinal (no compartment there).
+                if (l_nb && prev.is_some_and(|(pf, _, _)| pf.kind == "urinal")) || (!l_nb && !l_wall) {
+                    blocks.push(Block::new(at(l, 0.0), at(l, depth), t, z0, z1));
+                }
+                if r_nb || !r_wall {
+                    blocks.push(Block::new(at(r, 0.0), at(r, depth), t, z0, z1));
+                }
+                blocks.push(Block::new(at(l, depth), at(r, depth), t, z0, z1));
+                out.push(Stall {
+                    blocks,
+                    screen: false,
+                    position: format!(
+                        "compartment {} in wide by {} in deep round the water closet ({}), {} fixtures on its wall (rule: {})",
+                        num_text(((r - l) / k).round()),
+                        num_text(pr.depth_in),
+                        f.text.trim(),
+                        line.len(),
+                        pr.why
+                    ),
+                    wall: face.wall,
+                });
+            }
+        }
+        out
+    }
+
+    /// Place one accessory of `kind` in a room; `nth` spreads a room's pieces with no fixture
+    /// along its longest wall.
+    pub(super) fn place(&self, kind: &Kind, rm: &RoomEl, accessible: bool, nth: usize, k: f64) -> Placed {
+        self.place_at(kind, rm, accessible, 0, nth, k, None)
+    }
+
+    /// [`Among::place`] by the fixture `skip` of those its kind is set by in the room (the second
+    /// water closet's tissue holder: 1), at the height `height` gives (inches, the part it is
+    /// measured to or empty for its kind's, its source: a schedule row's own words, Q6798) else
+    /// its kind's.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place_at(
+        &self,
+        kind: &Kind,
+        rm: &RoomEl,
+        accessible: bool,
+        skip: usize,
+        nth: usize,
+        k: f64,
+        height: Option<(f64, String, String)>,
+    ) -> Placed {
+        let walls = self.room_walls(rm, k);
         let walls = walls.as_slice();
         let here = self.in_room(rm);
-        let (h_in, datum, h_src) = height(kind, self.notes, accessible);
+        let (h_in, datum, h_src) = match height {
+            Some((h, datum, src)) if h.is_finite() && h > 0.0 => (h, if datum.is_empty() { kind.datum.clone() } else { datum }, src),
+            _ => height_of(kind, self.notes, accessible),
+        };
         let (len, depth, tall) = kind.size_in;
         let (len, tall) = (len * k, tall * k);
         let depth = depth * k;
@@ -559,7 +825,7 @@ impl<'a> Among<'a> {
             if kind.accessible_first {
                 of_kind.sort_by_key(|f| !f.accessible);
             }
-            for f in of_kind.into_iter().take(16) {
+            for f in of_kind.into_iter().skip(skip).take(16) {
                 let Some(fr) = frame(f, &self.fk, walls, k, self.reach_in) else { continue };
                 let Some(sp) = spot(pl, &fr, walls, k) else { continue };
                 let off = sp.face.n * (depth / 2.0);
@@ -582,39 +848,7 @@ impl<'a> Among<'a> {
         // No fixture it is set by (or no wall by it): on the room's longest wall face (a built
         // wall's face whose room side is in the room), else its outline's longest side; the
         // room's pieces side by side.
-        let inside = |p: Vec2| cadaddy_geom::point_in_polygon(&rm.outline, p);
-        let face = walls
-            .iter()
-            .filter_map(|w| {
-                let mid = w.a + w.u * (w.len / 2.0);
-                let f = [w.u.perp(), w.u.perp() * -1.0].into_iter().find(|n| inside(mid + *n * (6.0 * k)))?;
-                // The room's face of its wall: no face of the same wall line just in front of it.
-                let covered = walls.iter().any(|g| {
-                    let gm = g.a + g.u * (g.len / 2.0);
-                    let ahead = (gm - mid).dot(f);
-                    g.u.dot(w.u).abs() > 0.99
-                        && ahead > 0.1 * k
-                        && ahead < 12.0 * k
-                        && ((gm - w.a).dot(w.u) - w.len / 2.0).abs() < (w.len + g.len) / 2.0
-                });
-                if covered {
-                    return None;
-                }
-                Some((w.len, Face { o: w.a, u: w.u, n: f, s0: 0.0, s1: w.len, wall: Some(w.handle) }))
-            })
-            .max_by(|x, y| x.0.total_cmp(&y.0))
-            .map(|x| x.1);
-        let face = face.unwrap_or_else(|| {
-            let n = rm.outline.len();
-            let longest = (0..n)
-                .filter_map(|i| Some((*rm.outline.get(i)?, *rm.outline.get((i + 1) % n)?)))
-                .max_by(|a, b| a.0.dist(a.1).total_cmp(&b.0.dist(b.1)));
-            let (a, b) = longest.unwrap_or((Vec2::ZERO, Vec2::new(1.0, 0.0)));
-            let l = a.dist(b).max(1e-9);
-            let u = (b - a) * (1.0 / l);
-            let nrm = if inside((a + b) * 0.5 + u.perp() * k) { u.perp() } else { u.perp() * -1.0 };
-            Face { o: a, u, n: nrm, s0: 0.0, s1: l, wall: None }
-        });
+        let face = longest_face(rm, walls, k);
         let l = face.s1 - face.s0;
         let mid = face.o + face.u * ((face.s0 + face.s1) / 2.0);
         let step = len.max(6.0 * k) + 6.0 * k;
@@ -639,4 +873,60 @@ impl<'a> Among<'a> {
             by_fixture: false,
         }
     }
+
+    /// A run of casework or a countertop `len` long and `depth` deep, from `z0` to `z1`, on a
+    /// room's longest wall face (Q6798): the room's `nth` run along it, from the room's corner;
+    /// the length of the face along the room too.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_on_wall(&self, rm: &RoomEl, len: f64, depth: f64, z0: f64, z1: f64, nth: usize, k: f64) -> (Block, Option<Handle>, f64) {
+        let walls = self.room_walls(rm, k);
+        let face = longest_face(rm, &walls, k);
+        // The face where it runs along the room (its outline's span along the face): a wall face
+        // runs on past the room into the walls at its ends.
+        let (olo, ohi) = rm.outline.iter().map(|p| face.s(*p)).fold((f64::INFINITY, f64::NEG_INFINITY), |a, s| (a.0.min(s), a.1.max(s)));
+        let (lo, hi) = if olo.is_finite() && ohi.is_finite() { (face.s0.max(olo), face.s1.min(ohi)) } else { (face.s0, face.s1) };
+        let (lo, hi) = if hi > lo { (lo, hi) } else { (face.s0, face.s1) };
+        let l = (hi - lo).max(0.0);
+        let len = len.min(l).max(1e-6);
+        // From the room's corner, the room's runs one after another.
+        let step = len + 12.0 * k;
+        let a = (lo + nth as f64 * step).min(hi - len).max(lo);
+        let off = face.n * (depth / 2.0);
+        let (p, q) = (face.o + face.u * a, face.o + face.u * (a + len));
+        (Block::new(p + off, q + off, depth, z0, z1), face.wall, l)
+    }
+}
+
+/// A room's longest wall face (a built wall's face whose room side is in the room, no face of the
+/// same wall line just in front of it), else its outline's longest side.
+fn longest_face(rm: &RoomEl, walls: &[Wall], k: f64) -> Face {
+    let inside = |p: Vec2| cadaddy_geom::point_in_polygon(&rm.outline, p);
+    let face = walls
+        .iter()
+        .filter_map(|w| {
+            let mid = w.a + w.u * (w.len / 2.0);
+            let f = [w.u.perp(), w.u.perp() * -1.0].into_iter().find(|n| inside(mid + *n * (6.0 * k)))?;
+            // The room's face of its wall: no face of the same wall line just in front of it.
+            let covered = walls.iter().any(|g| {
+                let gm = g.a + g.u * (g.len / 2.0);
+                let ahead = (gm - mid).dot(f);
+                g.u.dot(w.u).abs() > 0.99 && ahead > 0.1 * k && ahead < 12.0 * k && ((gm - w.a).dot(w.u) - w.len / 2.0).abs() < (w.len + g.len) / 2.0
+            });
+            if covered {
+                return None;
+            }
+            Some((w.len, Face { o: w.a, u: w.u, n: f, s0: 0.0, s1: w.len, wall: Some(w.handle) }))
+        })
+        .max_by(|x, y| x.0.total_cmp(&y.0))
+        .map(|x| x.1);
+    face.unwrap_or_else(|| {
+        let n = rm.outline.len();
+        let longest =
+            (0..n).filter_map(|i| Some((*rm.outline.get(i)?, *rm.outline.get((i + 1) % n)?))).max_by(|a, b| a.0.dist(a.1).total_cmp(&b.0.dist(b.1)));
+        let (a, b) = longest.unwrap_or((Vec2::ZERO, Vec2::new(1.0, 0.0)));
+        let l = a.dist(b).max(1e-9);
+        let u = (b - a) * (1.0 / l);
+        let nrm = if inside((a + b) * 0.5 + u.perp() * k) { u.perp() } else { u.perp() * -1.0 };
+        Face { o: a, u, n: nrm, s0: 0.0, s1: l, wall: None }
+    })
 }
