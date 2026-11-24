@@ -4731,8 +4731,10 @@ mod tests {
         let sleeve = thing("wall sleeve", (99.0, 141.0), (-face, face), (18.0, 34.0));
         let bx = thing("box", (30.0, 34.0), (face - 2.5, face), (40.0, 44.0));
         let light = thing("light", (180.0, 190.0), (face, face + 4.0), (90.0, 100.0));
+        // A conduit stick standing in the covering is a run laid wrong, not a thing set in it.
+        let stick = thing("conduit", (60.0, 61.0), (face - 0.75, face), (0.0, 120.0));
         let none = lay_at(&wall(20.0, vec![window]), asm.clone(), &Rules::default(), None, Vec::new()).pieces;
-        let other = lay_at(&wall(20.0, vec![window]), asm.clone(), &Rules::default(), None, vec![sleeve, bx, light]).pieces;
+        let other = lay_at(&wall(20.0, vec![window]), asm.clone(), &Rules::default(), None, vec![sleeve, bx, light, stick]).pieces;
         for kind in ["plaster", "lath", "weather_barrier", "sheathing"] {
             assert!((sum(&other, kind, |x| x.area_sf) - sum(&none, kind, |x| x.area_sf)).abs() < 1e-6, "{kind}");
         }

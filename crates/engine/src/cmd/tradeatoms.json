@@ -300,6 +300,8 @@
     "screed_item": "weep screed, 26 ga, corrosion resistant",
     "screed_source": "IBC 2512.1.2 / trade practice: a corrosion-resistant 26 ga weep screed at or below the foundation plate line, and one at each floor line above as the frame's shrinkage joint",
     "face_cutout_tolerance_in": 0.5,
+    "face_cutout_not": ["conduit"],
+    "face_cutout_not_source": "trade practice: a run standing in the covering (a conduit stick) is laid wrong, not set in it: it goes into the wall, the covering is not cut round it",
     "face_cutout_source": "ASTM C1063 / IBC 1403.2 / trade practice: a thing set in the exterior covering (an outside grille or louvre cover, a recessed light, a sign) is a cut-out of the covering and its lath, cased with bead round it; the water-resistive barrier stays continuous behind the covering and it, the sheathing and the layers behind run through: only an opening through the wall cuts them (a thing reaching more than the tolerance behind the covering stands in the wall itself)",
     "casing_bead_item": "casing bead",
     "casing_bead_source": "ASTM C1063 / trade practice: casing bead round every opening and at the plaster's free ends, stopping it at the frame",

@@ -507,8 +507,9 @@ impl Face<'_> {
         }
         let tol = self.r.num("cladding.face_cutout_tolerance_in", 0.5).clamp(0.0, 6.0) * self.k;
         let min_into = (0.125 * self.k).min((outer - inner) / 2.0);
+        let not = self.r.words("cladding.face_cutout_not");
         let mut out = Vec::new();
-        for t in self.things.iter() {
+        for t in self.things.iter().filter(|t| !not.contains(&t.what.trim().to_ascii_uppercase())) {
             if out.len() >= MAX_CUTOUTS {
                 break;
             }
