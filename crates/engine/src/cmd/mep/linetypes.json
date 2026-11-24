@@ -64,8 +64,8 @@
     "system": "CW"
   },
   "mechanical_plan_pipe_systems": {
-    "source": "drafting convention: a mechanical plan (or a combined MEP plan) draws the gas and the condensate piping to its units; read there when no plumbing plan of the level draws that service (Q6891)",
-    "systems": ["G", "CD"]
+    "source": "drafting convention: a mechanical plan draws the gas piping to its units, sized and lettered (`1\" G`); read there when no plumbing plan of the level draws gas (Q6891). Not condensate: a mechanical plan's `CD` is its ceiling diffusers' mark",
+    "systems": ["G"]
   },
   "combined_disciplines": {
     "source": "sheet designators of combined MEP sheets (`ME3 MEP ROOF PLAN`): their piping is read as a plumbing plan's (Q6891)",

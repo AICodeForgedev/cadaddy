@@ -551,7 +551,11 @@ fn read_sheet_with(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64, legend:
                     // Its gas and condensate piping (Q6891): kept where no plumbing plan of the
                     // level draws that service ([`read_sheets`]).
                     let (piped, runs): (Vec<MepRun>, Vec<MepRun>) = runs.into_iter().partition(|r| {
-                        super::mep::linetypes::mechanical_plan_pipe(&r.system)
+                        // (Sized by its own tag, or followed on from a sized one: a mark's
+                        // letter alone, a grille's `G`, is no gas line.)
+                        let sized = r.size_source == "tag" || (r.size_source.starts_with("followed from") && r.size_source.contains('"'));
+                        sized
+                            && super::mep::linetypes::mechanical_plan_pipe(&r.system)
                             && systems.iter().any(|s| s.name == r.system && s.kind == MepKind::Pipe)
                     });
                     for sy in systems.iter().filter(|s| s.kind == MepKind::Pipe && piped.iter().any(|r| r.system == s.name)) {
