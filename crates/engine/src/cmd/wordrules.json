@@ -4753,6 +4753,20 @@
     "DIRECTORY"
    ]
   },
+  "schedules.panel_designation_captions": {
+   "source": "(panel schedule convention: the caption of the cell a schedule prints its panel's name in, under or over the name, no colon: PANELBOARD DESIGNATION, PANEL NAME)",
+   "words": [
+    "PANELBOARD DESIGNATION",
+    "PANEL DESIGNATION",
+    "PANEL BOARD DESIGNATION",
+    "PANELBOARD NAME",
+    "PANEL NAME",
+    "PANELBOARD TAG",
+    "PANEL TAG",
+    "PANEL ID",
+    "PANELBOARD ID"
+   ]
+  },
   "schedules.panel_circuit_headings": {
    "source": "(panel schedule convention: the heading over the circuit-number column, as sets print it: CKT, CIR, CIRC, CIRCUIT, CKT #, CKT NO.)",
    "words": [

@@ -1663,6 +1663,14 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     let (found_schedule, schedule_pages) = find_plumbing_schedule(s.doc()?, job);
     // The rough-in table beside it: what sizes a fixture's waste and vent filled in.
     let rough_in = found_schedule.as_ref().map(|(_, page, _)| rough_in_table(job, page)).unwrap_or_default();
+    // read off a picture (a schedule printed as an image, Q6895): its fixtures say so
+    let schedule_picture = found_schedule.as_ref().and_then(|(sch, page, sheet)| {
+        let (all, picture, sure, _) = super::schedule_tables::picture_texts(page, Some(sch.extent));
+        super::schedule_tables::picture_basis(sheet, picture, sure, all)
+    });
+    if let Some(basis) = &schedule_picture {
+        progress_line(&format!("  plumbing fixture schedule {basis}"));
+    }
     let schedule = found_schedule.map(|(sch, _, _)| sch);
     let mut fixtures_read = match &schedule {
         Some(sch) => format!("the plumbing fixture schedule lists {} tags", sch.rows.len()),
@@ -1804,7 +1812,12 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // its tag (recorded on the model's fixtures once they are in it).
     let mut fixture_fits: Vec<super::fixturefit::Fit> = Vec::new();
     if let Some(sch) = &schedule {
-        let (fixtures, left) = plumbing_fixtures_in(s.doc()?, job, sch, &sheet_views);
+        let (mut fixtures, left) = plumbing_fixtures_in(s.doc()?, job, sch, &sheet_views);
+        if let Some(basis) = &schedule_picture {
+            for f in fixtures.iter_mut() {
+                f.notes.push((super::schedule_tables::PICTURE_READ.into(), format!("plumbing fixture schedule {basis}")));
+            }
+        }
         progress_line(&format!(
             "  plumbing fixture schedule: {} tags; fixtures the plumbing plans tag: {}; tags that are no fixture (in a riser, isometric, schedule or detail view; a keynote's marker): {}",
             sch.rows.len(),
@@ -3565,6 +3578,18 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             schedules.iter().map(|p| p.panel.as_str()).collect::<Vec<_>>().join(", ")
         ));
         result["panel_schedules"] = json!(schedules.len());
+        let off_pictures: Vec<String> = schedules
+            .iter()
+            .filter(|p| p.header.contains_key(super::schedule_tables::PICTURE_READ))
+            .map(|p| format!("{} ({})", p.panel, p.source))
+            .collect();
+        if !off_pictures.is_empty() {
+            progress_line(&format!(
+                "  panel schedules read off pictures (raster OCR of schedules printed as images; derived, flagged on each panel): {}",
+                off_pictures.join(", ")
+            ));
+            result["panel_schedules_off_pictures"] = json!(off_pictures);
+        }
         sp.mep.panel_schedules = schedules;
         // The load summaries and demand calculations beside them (the load calculation's check).
         let lc = super::loadcalc::rules();

@@ -549,7 +549,7 @@ fn line_2d(bits: &mut Bits, reference: &[usize], columns: usize) -> Option<Vec<u
 /// Decodes CCITT fax data. `None` only when nothing decodes at all.
 pub(crate) fn decode(data: &[u8], p: &FaxParams, max_rows: usize) -> Option<Vec<u8>> {
     let columns = p.columns;
-    if columns == 0 || columns > MAX_COLUMNS {
+    if columns == 0 || columns > MAX_COLUMNS || !tables().sound {
         return None;
     }
     let row_bytes = columns.div_ceil(8);

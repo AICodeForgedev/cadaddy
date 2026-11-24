@@ -1148,3 +1148,39 @@ fn an_item_numbered_equipment_schedule_types_the_plans_prefixed_marks() {
     assert_eq!(got.keys().map(String::as_str).collect::<Vec<_>>(), ["K12", "K21B", "K30"], "{got:?}");
     assert!(got.get("K21B").is_some_and(|(sh, r)| sh == "QE-2" && r.description.starts_with("SOUP WELL")), "{got:?}");
 }
+
+/// Q6895: a schedule whose lettering was read off its picture (a raster table, read by the PDF
+/// import into texts of the picture style) carries how it was read: derived, read off a
+/// picture, on its sheet; one lettered as text carries nothing of the kind.
+#[test]
+fn a_panel_schedule_read_off_a_picture_says_so() {
+    let page = |style: &str| {
+        let mut d = cadaddy_doc::Drawing::default();
+        for t in crate::cmd::panelsched::tests::designated_panel() {
+            let text = cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(t.at.x, t.at.y, 0.0),
+                align_pt: None,
+                height: t.height,
+                value: t.value.clone(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: style.into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(text)).expect("text");
+        }
+        d
+    };
+    let read = super::super::schedule_tables::panel_schedules(&[("E-6".to_string(), page(cadaddy_io::pdf_pictures::PICTURE_TEXT_STYLE))]);
+    let bg = read.iter().find(|p| p.panel == "BG").expect("BG read");
+    let how = bg.header.get(super::super::schedule_tables::PICTURE_READ).expect("read off a picture");
+    assert!(how.starts_with("derived: read off a picture") && how.contains("E-6"), "{how}");
+    let text = super::super::schedule_tables::panel_schedules(&[("E-6".to_string(), page("Standard"))]);
+    assert!(text.iter().all(|p| !p.header.contains_key(super::super::schedule_tables::PICTURE_READ)), "{text:#?}");
+    // the share and sureness of a page's picture lettering
+    let (all, picture, sure, values) = super::super::schedule_tables::picture_texts(&page(cadaddy_io::pdf_pictures::PICTURE_UNSURE_STYLE), None);
+    assert_eq!((picture, sure), (all, 0));
+    assert!(values.contains("WATER HEATER EWH-2"));
+}

@@ -348,6 +348,30 @@ fn tables(across: &[Rule], down: &[Rule], w: usize, h: usize) -> Vec<[usize; 4]>
     out
 }
 
+/// Regions grown by `pad` pixels each way (inside the picture), overlapping ones merged.
+fn pad_regions(regions: &[[usize; 4]], pad: usize, w: usize, h: usize) -> Vec<[usize; 4]> {
+    let mut out: Vec<[usize; 4]> =
+        regions.iter().map(|r| [r[0].saturating_sub(pad), r[1].saturating_sub(pad), (r[2] + pad).min(w), (r[3] + pad).min(h)]).collect();
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..out.len() {
+            for j in i + 1..out.len() {
+                let (Some(a), Some(b)) = (out.get(i).copied(), out.get(j).copied()) else { continue };
+                if a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3] {
+                    if let Some(x) = out.get_mut(i) {
+                        *x = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                    }
+                    out.swap_remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------
 // Templates and matching
 // ---------------------------------------------------------------------------------------------
@@ -872,14 +896,24 @@ fn lines(comps: &[Comp], cand: &[usize], mask: &Ink) -> Vec<Vec<usize>> {
     let mut parent: Vec<usize> = (0..n).collect();
     fn root(p: &mut [usize], i: usize) -> usize {
         let mut r = i;
-        for _ in 0..64 {
+        for _ in 0..p.len() {
             match p.get(r) {
                 Some(&q) if q != r => r = q,
                 _ => break,
             }
         }
-        if let Some(x) = p.get_mut(i) {
-            *x = r;
+        // every step on the way points at the root (paths stay short)
+        let mut j = i;
+        for _ in 0..p.len() {
+            match p.get(j).copied() {
+                Some(q) if q != r => {
+                    if let Some(x) = p.get_mut(j) {
+                        *x = r;
+                    }
+                    j = q;
+                }
+                _ => break,
+            }
         }
         r
     }
@@ -1101,9 +1135,9 @@ pub struct PictureRead {
     pub tables: Vec<[usize; 4]>,
     /// The rules found (across, down).
     pub rules: [usize; 2],
-    /// Per character readings, for tuning (tests only).
-    #[cfg(test)]
-    pub debug: Vec<String>,
+    /// The tables' rules as centre lines `[x0, y0, x1, y1]`, picture pixels: the table's
+    /// structure for readers that take a table's columns from its rules.
+    pub segments: Vec<[f64; 4]>,
 }
 
 /// A shape group: copies of one shape and its reading.
@@ -1133,20 +1167,43 @@ pub fn read_tables(ink: &Ink) -> PictureRead {
     let down = rules(ink, min_len, true);
     out.rules = [across.len(), down.len()];
     let regions = tables(&across, &down, ink.w, ink.h);
-    out.tables = regions.clone();
     if regions.is_empty() {
         return out;
+    }
+    // a table's header and title rows sit just outside its rule clusters (a band between two
+    // ruled blocks, a title over the frame): each region padded, and those that then touch
+    // made one
+    let regions = pad_regions(&regions, (letter * 3).max(12), ink.w, ink.h);
+    out.tables = regions.clone();
+    let inside = |x: f64, y: f64| regions.iter().any(|r| x >= r[0] as f64 && x <= r[2] as f64 && y >= r[1] as f64 && y <= r[3] as f64);
+    for r in &across {
+        let y = (r.at[0] + r.at[1] + 1) as f64 / 2.0;
+        let (x0, x1) = (r.lo as f64, r.hi as f64 + 1.0);
+        if inside((x0 + x1) / 2.0, y) {
+            out.segments.push([x0, y, x1, y]);
+        }
+    }
+    for r in &down {
+        let x = (r.at[0] + r.at[1] + 1) as f64 / 2.0;
+        let (y0, y1) = (r.lo as f64, r.hi as f64 + 1.0);
+        if inside(x, (y0 + y1) / 2.0) {
+            out.segments.push([x, y0, x, y1]);
+        }
     }
     let mut clean = ink.clone();
     let mut mask = Ink { w: ink.w, h: ink.h, on: vec![false; ink.on.len()] };
     remove_rules(&mut clean, &mut mask, &across, false);
     remove_rules(&mut clean, &mut mask, &down, true);
-    let mut all: Vec<(Vec<Line>, Ink, Turn, [usize; 4])> = Vec::new();
-    for r in &regions {
-        let quarter = direction(&clean, *r);
-        // read both ways up, keep the better
-        let mut best: Option<(f64, Vec<Line>, Ink, Turn)> = None;
-        for q in [quarter, (quarter + 2) % 4] {
+    // which way the picture reads: its regions' letters say together (one picture is pasted
+    // one way); then which way up, by how well the letters read either way
+    let (side, stacked) = regions.iter().map(|r| direction(&clean, *r)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let quarter: u8 = if stacked > side * 2 { 1 } else { 0 };
+    let per_region = (400 / regions.len().max(1)).max(40);
+    let mut best: Option<(f64, Vec<(Vec<Line>, Ink, Turn, [usize; 4])>)> = None;
+    for q in [quarter, (quarter + 2) % 4] {
+        let mut read: Vec<(Vec<Line>, Ink, Turn, [usize; 4])> = Vec::new();
+        let mut scores: Vec<f64> = Vec::new();
+        for r in &regions {
             let up = clean.crop_turned(*r, q);
             let m = mask.crop_turned(*r, q);
             let (comps, _) = components(&up);
@@ -1155,8 +1212,6 @@ pub fn read_tables(ink: &Ink) -> PictureRead {
                 (0..comps.len()).filter(|&i| comps.get(i).is_some_and(|c| c.h() <= max_h && c.w() <= 3 * max_h && c.n >= 3)).collect();
             let mut ls: Vec<Line> = lines(&comps, &cand, &m).iter().filter_map(|g| make_line(&up, &comps, g)).collect();
             ls.truncate(MAX_LINES);
-            // the sample's mean best score
-            let mut total = 0.0;
             let mut n = 0usize;
             'sample: for l in &ls {
                 if l.chars.len() < 3 {
@@ -1164,25 +1219,23 @@ pub fn read_tables(ink: &Ink) -> PictureRead {
                 }
                 for c in &l.chars {
                     if let Some(s) = shape(&up, &comps, c, l.base, l.cap, l.pen) {
-                        total += readings(&s).first().map_or(4.0, |r| r.1);
+                        scores.push(readings(&s).first().map_or(4.0, |r| r.1));
                         n += 1;
                     }
-                    if n >= 120 {
+                    if n >= per_region {
                         break 'sample;
                     }
                 }
             }
-            let mean = if n == 0 { f64::INFINITY } else { total / n as f64 };
-            let turn = Turn { quarter: q, w: r[2] - r[0], h: r[3] - r[1] };
-            if best.as_ref().is_none_or(|b| mean < b.0) {
-                // keep comps with the lines: store the upright ink, recomputed below
-                best = Some((mean, ls, up, turn));
-            }
+            read.push((ls, up, Turn { quarter: q, w: r[2] - r[0], h: r[3] - r[1] }, *r));
         }
-        if let Some((_, ls, up, turn)) = best {
-            all.push((ls, up, turn, *r));
+        scores.sort_by(f64::total_cmp);
+        let median = scores.get(scores.len() / 2).copied().unwrap_or(f64::INFINITY);
+        if best.as_ref().is_none_or(|b| median < b.0) {
+            best = Some((median, read));
         }
     }
+    let mut all = best.map(|b| b.1).unwrap_or_default();
     // touching letters (`TT`, `/T`) are one blob: cut where the cut halves read better
     for (ls, up, _, _) in all.iter_mut() {
         let (comps, _) = components(up);
@@ -1356,26 +1409,10 @@ pub fn read_tables(ink: &Ink) -> PictureRead {
                         text.push(' ');
                     }
                     last = Some(ch);
-                    #[cfg(test)]
-                    if let Some(gr) = groups.get(c.shape) {
-                        let r: Vec<String> = gr.readings.iter().take(4).map(|(c, v)| format!("{c}{v:.2}")).collect();
-                        out.debug.push(format!(
-                            "  '{ch}' g{} w{:.1} lo{:.1} hi{:.1} pen{} cap{:.0} [{}]",
-                            c.shape,
-                            gr.rep.width,
-                            gr.rep.lo,
-                            gr.rep.hi,
-                            l.pen,
-                            l.cap,
-                            r.join(" ")
-                        ));
-                    }
                     text.push(if confidence(s) < 0.15 { '?' } else { ch });
                     conf += confidence(s);
                 }
                 let conf = conf / part.len() as f64;
-                #[cfg(test)]
-                out.debug.push(format!("LINE {text}"));
                 let text = fix_quotes(&text);
                 if text.trim().is_empty() || conf < 0.3 {
                     continue;
@@ -1492,9 +1529,9 @@ fn fix_quotes(s: &str) -> String {
     s.replace("''", "\"")
 }
 
-/// Which way a region's text runs: quarter turns clockwise that make it read left to right
-/// (0 or 1; the other two are tried by the reader).
-fn direction(ink: &Ink, r: [usize; 4]) -> u8 {
+/// Which way a region's text runs: how many close neighbours its letter-sized blobs have side
+/// by side, and over one another.
+fn direction(ink: &Ink, r: [usize; 4]) -> (usize, usize) {
     let crop = ink.crop_turned(r, 0);
     let (comps, _) = components(&crop);
     let small: Vec<&Comp> = comps.iter().filter(|c| c.h() >= 4 && c.w() >= 2 && c.h() <= 120 && c.w() <= 120).collect();
@@ -1528,7 +1565,7 @@ fn direction(ink: &Ink, r: [usize; 4]) -> u8 {
             }
         }
     }
-    if stacked > side * 2 { 1 } else { 0 }
+    (side, stacked)
 }
 
 #[cfg(test)]
@@ -1603,71 +1640,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn debug_bar() {
-        let mut ink = Ink { w: 80, h: 80, on: vec![false; 6400] };
-        rule(&mut ink, 20, 20, 23, 47);
-        rule(&mut ink, 40, 20, 43, 47);
-        rule(&mut ink, 52, 20, 55, 47);
-        rule(&mut ink, 44, 32, 51, 35);
-        let (comps, _) = components(&ink);
-        let all: Vec<usize> = (0..comps.len()).collect();
-        let l = make_line(&ink, &comps, &all).expect("line");
-        let sh = shape(&ink, &comps, &l.chars[0], l.base, l.cap, l.pen).expect("shape");
-        eprintln!("pen {} cap {} base {} pts {:?}", l.pen, l.cap, l.base, sh.pts);
-        for t in templates().iter().filter(|t| t.ch == 'I' || t.ch == '1') {
-            eprintln!("{} w{} -> {}", t.ch, t.width, score(&sh, t));
-        }
-    }
-
-    #[test]
-    #[ignore]
-    fn debug_letters() {
-        for ch in ["H", "B", "K", "D", "1", "I", "O", "0", "2", "Z", "M", "W", "X", "4"] {
-            let mut ink = Ink { w: 80, h: 80, on: vec![false; 6400] };
-            letter(&mut ink, ch, 20.0, 50.0, 22.0, 2.75);
-            let (comps, _) = components(&ink);
-            let all: Vec<usize> = (0..comps.len()).collect();
-            let l = make_line(&ink, &comps, &all).expect("line");
-            let c = &l.chars[0];
-            let sh = shape(&ink, &comps, c, l.base, l.cap, l.pen).expect("shape");
-            let r = readings(&sh);
-            let t = templates().iter().find(|t| t.ch.to_string() == ch).expect("t");
-            eprintln!("{ch}: comps {:?} chars {:?}", comps, l.chars);
-            let mut grid = vec![vec![' '; GRID_W]; GRID_H];
-            for p in &t.pts {
-                if let Some(r) = grid.get_mut(p[1] as usize) {
-                    if let Some(c) = r.get_mut(p[0] as usize) {
-                        *c = 'o';
-                    }
-                }
-            }
-            for p in &sh.pts {
-                if let Some(r) = grid.get_mut(p[1] as usize) {
-                    if let Some(c) = r.get_mut(p[0] as usize) {
-                        *c = if *c == 'o' { '#' } else { 'x' };
-                    }
-                }
-            }
-            for r in grid.iter().rev() {
-                eprintln!("|{}|", r.iter().collect::<String>());
-            }
-            eprintln!(
-                "{ch}: base {} cap {} w {:.1} lo {:.1} hi {:.1} (t w {:.1} lo {:.1} hi {:.1}) -> {:?}",
-                l.base,
-                l.cap,
-                sh.width,
-                sh.lo,
-                sh.hi,
-                t.width,
-                t.lo,
-                t.hi,
-                &r[..4]
-            );
-        }
-    }
-
-    #[test]
     fn a_ruled_table_reads_cell_by_cell() {
         let rows: &[&[&str]] = &[
             &["CKT", "BREAKER", "DESCRIPTION"],
@@ -1702,6 +1674,17 @@ pub(crate) mod tests {
         assert!(l.dir[1] > 0.99, "{:?}", l.dir);
     }
 
+    /// A cell's line of more than 64 characters reads as one line (letters were chained into lines
+    /// by a union-find whose root search stopped at 64 steps, cutting long lines in two).
+    #[test]
+    fn a_long_line_reads_as_one() {
+        let long = "WALL MOUNTED STAINLESS STEEL WATER CLOSET - STANDARD HEIGHT - FLUSH VALVE - SEE ARCHITECTURAL";
+        let ink = table(&[&["TAG", "DESCRIPTION"], &["WC-2", long], &["WC-3", "FLOOR MOUNTED"]], &[90, 1700], 16.0);
+        let r = read_tables(&ink);
+        let texts: Vec<&str> = r.lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.contains(&long), "{texts:?}");
+    }
+
     #[test]
     fn a_picture_without_a_table_reads_nothing() {
         let mut ink = Ink { w: 400, h: 200, on: vec![false; 80_000] };
@@ -1717,64 +1700,5 @@ pub(crate) mod tests {
         let _ = read_tables(&Ink { w: 50, h: 50, on: vec![true; 2500] });
         let noise: Vec<bool> = (0..300 * 300).map(|i: usize| (i.wrapping_mul(2_654_435_761) >> 7) % 3 == 0).collect();
         let _ = read_tables(&Ink { w: 300, h: 300, on: noise });
-    }
-}
-
-#[cfg(test)]
-mod probe {
-    /// `PROBE_PNG=a.png,b.png cargo test -p cadaddy-io --lib probe_picture -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn probe_picture() {
-        let Ok(list) = std::env::var("PROBE_PNG") else { return };
-        for f in list.split(',') {
-            let bytes = std::fs::read(f).expect("png");
-            let r = cadaddy_render::images::decode(&bytes).expect("decode");
-            let ink = super::Ink::from_rgba(&r.rgba, r.width as usize, r.height as usize).expect("ink");
-            let t = std::time::Instant::now();
-            let read = super::read_tables(&ink);
-            eprintln!(
-                "{f}: {}x{} rules {:?} tables {:?} lines {} in {:?}",
-                r.width,
-                r.height,
-                read.rules,
-                read.tables,
-                read.lines.len(),
-                t.elapsed()
-            );
-            for l in &read.lines {
-                eprintln!(
-                    "  {:>6.0},{:>6.0} d{:>4.1},{:>4.1} h{:>3.0} c{:.2} {}",
-                    l.origin[0], l.origin[1], l.dir[0], l.dir[1], l.height, l.confidence, l.text
-                );
-            }
-            if let Ok(want) = std::env::var("PROBE_DEBUG") {
-                let mut on = false;
-                for d in &read.debug {
-                    if d.starts_with("LINE") {
-                        on = want.split('|').any(|w| d.contains(w));
-                        if on {
-                            eprintln!("{d}");
-                        }
-                    }
-                }
-                // the readings come before their LINE: print the block before a matching LINE
-                let mut block: Vec<&String> = Vec::new();
-                for d in &read.debug {
-                    if d.starts_with("LINE") {
-                        if want.split('|').any(|w| d.contains(w)) {
-                            eprintln!("{d}");
-                            for b in &block {
-                                eprintln!("{b}");
-                            }
-                        }
-                        block.clear();
-                    } else {
-                        block.push(d);
-                    }
-                }
-                let _ = on;
-            }
-        }
     }
 }

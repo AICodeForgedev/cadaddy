@@ -52,6 +52,7 @@ pub(crate) mod pdf_image;
 pub(crate) mod pdf_jbig2;
 pub mod pdf_markups;
 pub mod pdf_merge;
+pub mod pdf_pictures;
 pub mod pdf_read;
 pub mod plotter;
 pub mod pointcloud_io;

@@ -1897,7 +1897,73 @@ pub(crate) fn panel_schedules(pages: &[(String, cadaddy_doc::Drawing)]) -> Vec<c
     let texts: Vec<(&str, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
         pages.iter().map(|(number, sub)| (number.as_str(), super::panelsched::sheet_texts(sub))).collect();
     let set: Vec<(&str, &[cadaddy_mepfix::sheet_facts::TextItem])> = texts.iter().map(|(n, t)| (*n, t.as_slice())).collect();
-    super::panelsched::read_set(&set)
+    let mut out = super::panelsched::read_set(&set);
+    mark_picture_panels(&mut out, pages);
+    out
+}
+
+/// The header fact a schedule read off a picture carries (Q6895): how it was read, `derived`,
+/// and how many of its readings were sure. It goes onto its panel's element with its other
+/// header facts.
+pub(crate) const PICTURE_READ: &str = "schedule read";
+
+/// What a page's lettering read off pictures (raster OCR, Q6895) holds inside `within` (the
+/// whole page when `None`): (texts, of them read off a picture, of those read sure), and the
+/// values read off a picture.
+pub(crate) fn picture_texts(d: &cadaddy_doc::Drawing, within: Option<[f64; 4]>) -> (usize, usize, usize, BTreeSet<String>) {
+    let (mut all, mut picture, mut sure) = (0usize, 0usize, 0usize);
+    let mut values = BTreeSet::new();
+    for e in d.model.iter().take(2_000_000) {
+        let cadaddy_doc::EntityKind::Text(t) = &e.kind else { continue };
+        let at = t.insert.xy();
+        if within.is_some_and(|[x0, y0, x1, y1]| at.x < x0 || at.x > x1 || at.y < y0 || at.y > y1) {
+            continue;
+        }
+        all += 1;
+        if cadaddy_io::pdf_pictures::is_picture_style(&t.style) {
+            picture += 1;
+            if !t.style.eq_ignore_ascii_case(cadaddy_io::pdf_pictures::PICTURE_UNSURE_STYLE) {
+                sure += 1;
+            }
+            values.insert(t.value.trim().to_ascii_uppercase());
+        }
+    }
+    (all, picture, sure, values)
+}
+
+/// How a table whose lettering is mostly read off a picture was read: `None` when it was read
+/// from the sheet's own text.
+pub(crate) fn picture_basis(sheet: &str, picture: usize, sure: usize, of: usize) -> Option<String> {
+    (picture > 0 && 2 * picture >= of)
+        .then(|| format!("derived: read off a picture (raster OCR of the table printed as an image on {sheet}; {sure} of {picture} readings sure)"))
+}
+
+/// Marks the schedules whose circuits were read off a picture on their sheet ([`PICTURE_READ`]).
+fn mark_picture_panels(out: &mut [cadaddy_walk3d::PanelSchedule], pages: &[(String, cadaddy_doc::Drawing)]) {
+    for p in out.iter_mut() {
+        let Some((_, page)) = pages.iter().find(|(n, _)| n.eq_ignore_ascii_case(&p.source)) else { continue };
+        let (_, picture, sure, values) = picture_texts(page, None);
+        if picture == 0 {
+            continue;
+        }
+        // the circuits whose description or breaker is a reading off the picture
+        let lettered: Vec<&cadaddy_walk3d::PanelCircuit> = p.circuits.iter().filter(|c| !c.description.trim().is_empty()).collect();
+        let read = lettered
+            .iter()
+            .filter(|c| {
+                values.contains(&c.description.trim().to_ascii_uppercase())
+                    || values.iter().any(|v| v.contains(&c.description.trim().to_ascii_uppercase()))
+            })
+            .count();
+        if !lettered.is_empty() && 2 * read >= lettered.len() {
+            let basis = format!(
+                "derived: read off a picture (raster OCR of the schedule printed as an image on {}; {read} of its {} circuits' descriptions read off it, {sure} of the sheet's {picture} picture readings sure)",
+                p.source,
+                lettered.len()
+            );
+            p.header.insert(PICTURE_READ.into(), basis);
+        }
+    }
 }
 
 /// One sheet's legend rows into `out` ([`legend_symbols`]).
