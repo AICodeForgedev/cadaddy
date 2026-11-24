@@ -348,7 +348,7 @@ fn named_items(body: &str) -> Vec<(String, String)> {
     let (mut p1, mut p2) = (' ', ' ');
     while let Some(c) = chars.next() {
         // A full stop ends a clause, not an abbreviation's (`B.O.`, `C.L.`).
-        let sentence_end = c == '.' && chars.peek().is_none_or(|n| n.is_whitespace()) && !(p1.is_ascii_alphabetic() && !p2.is_ascii_alphanumeric());
+        let sentence_end = c == '.' && chars.peek().is_none_or(|n| n.is_whitespace()) && (!p1.is_ascii_alphabetic() || p2.is_ascii_alphanumeric());
         (p2, p1) = (p1, c);
         if matches!(c, ',' | ';' | ':') || sentence_end {
             clauses.push((std::mem::take(&mut cur), c));
