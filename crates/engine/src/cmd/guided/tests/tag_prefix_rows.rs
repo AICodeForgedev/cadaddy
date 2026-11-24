@@ -20,7 +20,7 @@ fn plumbing_sheet(job: &mut GuidedJob, number: &str, lo: u64, hi: u64) {
 
 #[test]
 fn tag_letters_are_a_fixture_marks_shape_only() {
-    for (tag, want) in [("WC-1", Some("WC")), ("HB1", Some("HB")), ("EWH-6", Some("EWH")), ("LAV-2A", Some("LAV")), ("FD12", Some("FD"))] {
+    for (tag, want) in [("WC-1", Some("WC")), ("HB2", Some("HB")), ("EWH-3", Some("EWH")), ("LAV-2A", Some("LAV")), ("FD12", Some("FD"))] {
         assert_eq!(fixture_tag_letters(tag), want, "{tag}");
     }
     for tag in ["WC", "WATER", "WC-", "WC-1234", "WC-1AB", "2\" CW", "wc-1", "ABCDE-1", ""] {
@@ -106,7 +106,7 @@ fn a_read_schedule_keeps_its_rows_and_only_the_rest_are_inferred() {
         s.execute("text", &json!({"at": [x, 100.0], "text": v, "height": 3.0})).unwrap();
     }
     let hi = s.doc().unwrap().handseed;
-    plumbing_sheet(&mut job, "P-201", lo, hi);
+    plumbing_sheet(&mut job, "P-7", lo, hi);
     let known: BTreeSet<String> = ["WC-1".to_string()].into_iter().collect();
     let rows = rows_by_tag_prefix(s.doc().unwrap(), &job, &known);
     let got: Vec<(&str, &str)> = rows.rows.iter().map(|r| (r.tag.as_str(), r.fixture.as_str())).collect();
@@ -139,4 +139,67 @@ fn an_inferred_rows_fixture_is_marked_inferred_in_the_spec() {
     assert_eq!(field("device:1", "fixture").map(|f| f.1), Some("rule".to_string()));
     assert_eq!(field("device:2", "fixture").map(|f| f.1), Some("schedule".to_string()));
     assert!(field("device:2", "made").is_none());
+}
+
+/// Letters the trade uses for two things: a `WH` tag among hot water, gas and an expansion tank is
+/// a water heater; one on an outside wall with cold water only is a wall hydrant, the other reading
+/// noted in its basis.
+#[test]
+fn ambiguous_letters_are_read_by_what_is_lettered_beside_the_tag() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let lo = s.doc().unwrap().handseed;
+    let t = |s: &mut crate::Session, at: [f64; 2], v: &str| {
+        s.execute("text", &json!({"at": at, "text": v, "height": 4.0})).unwrap();
+    };
+    // A mechanical room: two heaters, their pipes and tank lettered by them.
+    t(&mut s, [100.0, 100.0], "WH-7");
+    t(&mut s, [130.0, 110.0], "1 1/2\" HW");
+    t(&mut s, [100.0, 140.0], "WH-8");
+    t(&mut s, [80.0, 160.0], "ET-2");
+    // Far off along the outside wall: a hydrant with its cold water.
+    t(&mut s, [2000.0, 100.0], "WH-9");
+    t(&mut s, [2030.0, 110.0], "3/4\" CW");
+    let hi = s.doc().unwrap().handseed;
+    plumbing_sheet(&mut job, "P-7", lo, hi);
+    let rows = rows_by_tag_prefix(s.doc().unwrap(), &job, &BTreeSet::new());
+    let got: BTreeMap<&str, &str> = rows.rows.iter().map(|r| (r.tag.as_str(), r.fixture.as_str())).collect();
+    let want: BTreeMap<&str, &str> = [("WH-7", "WATER HEATER"), ("WH-8", "WATER HEATER"), ("WH-9", "WALL HYDRANT")].into_iter().collect();
+    assert_eq!(got, want, "{rows:#?}");
+    assert!(rows.basis.get("WH-7").is_some_and(|b| b.contains("HW") && b.contains("plumbing.tag_prefix_by_context")), "{:?}", rows.basis);
+    assert!(rows.basis.get("WH-9").is_some_and(|b| b.contains("may name a water heater")), "{:?}", rows.basis);
+}
+
+/// A numbered equipment mark no schedule lists, lettered on the water, gas and waste plans of one
+/// level, is one unit; one plan lettering it twice is two; fixtures are never merged so.
+#[test]
+fn an_equipment_mark_on_several_plans_of_a_level_is_one_unit() {
+    let rows = TagPrefixRows {
+        rows: vec![
+            cadaddy_mepfix::fixture_schedule::ScheduledFixture { tag: "WH-4".into(), fixture: "WATER HEATER".into(), ..Default::default() },
+            cadaddy_mepfix::fixture_schedule::ScheduledFixture { tag: "WC-3".into(), fixture: "WATER CLOSET".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let dv = |tag: &str, sheet: &str, level: &str, h: &str| super::super::readers::ReadDevice {
+        tag: tag.into(),
+        sheet: sheet.into(),
+        level: level.into(),
+        handle: h.into(),
+        kind: "plumbing fixture".into(),
+        ..Default::default()
+    };
+    let mut fixtures = vec![
+        dv("WH-4", "P-7", "Level 1", "A1"),
+        dv("WH-4", "P-8", "Level 1", "A2"),
+        dv("WH-4", "P-9", "Level 1", "A3"),
+        dv("WH-4", "P-7", "Level 1", "A4"),
+        dv("WH-4", "P-17", "Level 2", "A5"),
+        dv("WC-3", "P-7", "Level 1", "B1"),
+        dv("WC-3", "P-8", "Level 1", "B2"),
+    ];
+    let gone = one_unit_per_mark(&mut fixtures, &rows);
+    let kept: Vec<&str> = fixtures.iter().map(|f| f.handle.as_str()).collect();
+    assert_eq!(kept, ["A1", "A4", "A5", "B1", "B2"], "{gone:?}");
+    assert_eq!(gone.iter().map(|g| (g.0.as_str(), g.1.as_str())).collect::<Vec<_>>(), [("A2", "A1"), ("A3", "A1")]);
 }

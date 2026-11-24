@@ -1847,6 +1847,16 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 f.derived = why.clone();
             }
         }
+        let units = one_unit_per_mark(&mut fixtures, &prefix_rows);
+        if !units.is_empty() {
+            progress_line(&format!(
+                "  equipment tags no schedule lists lettered on several plans of a level, one unit kept: {} left out",
+                units.len()
+            ));
+        }
+        for (gone, kept, why) in &units {
+            fate(job, gone, MarkFate::duplicate("plumbing fixture", kept, why));
+        }
         progress_line(&format!(
             "  plumbing fixture schedule: {} tags; fixtures the plumbing plans tag: {}; tags that are no fixture (in a riser, isometric, schedule or detail view; a keynote's marker): {}",
             sch.rows.len(),

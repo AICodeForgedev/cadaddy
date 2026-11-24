@@ -1851,6 +1851,12 @@ pub(super) const TAG_PREFIX_BASIS: &str = "tag prefix, no schedule row read";
 pub(super) const MAX_PREFIX_TAGS: usize = 2_000;
 /// Lettering with a bracket looked at for a note naming a tag's letters, at most.
 pub(super) const MAX_PREFIX_NOTES: usize = 4_000;
+/// Lettering of the plumbing sheets kept for the words beside a tag, at most.
+pub(super) const MAX_PREFIX_LETTERING: usize = 400_000;
+/// Places of one tag whose neighbouring words are looked at, at most.
+const MAX_CONTEXT_PLACES: usize = 8;
+/// Words lettered within this many of a tag's heights are beside it.
+const CONTEXT_REACH_H: f64 = 15.0;
 /// Words of a note looked at before its bracketed tag, at most.
 const MAX_NOTE_WORDS: usize = 12;
 
@@ -1868,8 +1874,8 @@ pub(super) struct TagPrefixRows {
 }
 
 /// A plan tag's letters when it is shaped like a plumbing fixture's mark: one to four capitals,
-/// a dash or none, one to three digits and at most one letter after them (`WC-1`, `HB1`,
-/// `EWH-6`, `LV-2A`). Not a word, a size or a sheet's long number.
+/// a dash or none, one to three digits and at most one letter after them (`WC-1`, `HB2`,
+/// `EWH-3`, `LV-2A`). Not a word, a size or a sheet's long number.
 pub(super) fn fixture_tag_letters(tag: &str) -> Option<&str> {
     let t = tag.trim();
     let letters = t.chars().take_while(char::is_ascii_uppercase).count();
@@ -1912,7 +1918,10 @@ pub(super) fn noted_fixtures(notes: &[String], names: &[&str]) -> BTreeMap<Strin
             rest = next;
             let inside = inside.trim().to_ascii_uppercase();
             // `EWH-X`, `FD-#`, `HB-N`: the letters with a placeholder for the number.
-            let generic = inside.rsplit_once('-').filter(|(_, n)| matches!(*n, "X" | "XX" | "#" | "N")).map(|(l, _)| l.to_string());
+            let generic = inside
+                .rsplit_once('-')
+                .filter(|(_, n)| cadaddy_mepfix::wordrules::words("plumbing.tag_number_placeholders").contains(n))
+                .map(|(l, _)| l.to_string());
             let letters = match generic {
                 Some(l) if (1..=4).contains(&l.len()) && l.chars().all(|c| c.is_ascii_uppercase()) => l,
                 _ => match fixture_tag_letters(&inside) {
@@ -1969,18 +1978,28 @@ pub(super) fn rows_by_tag_prefix(d: &cadaddy_doc::Drawing, job: &GuidedJob, know
         )
         .collect();
     let mut notes: Vec<String> = Vec::new();
-    let mut tags: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Each tag: its sheets and where it is lettered (sheet, point, height), a few places.
+    let mut tags: BTreeMap<String, (BTreeSet<String>, Vec<(String, cadaddy_geom::Vec2, f64)>)> = BTreeMap::new();
+    // Each plumbing sheet's lettering (value, point), for the words beside a tag.
+    let mut lettering: BTreeMap<&str, Vec<(String, cadaddy_geom::Vec2)>> = BTreeMap::new();
+    let mut lettered_count = 0usize;
     for e in d.model.iter() {
         let Some((sheet, _, _)) = spans.iter().find(|(_, lo, hi)| (*lo..*hi).contains(&e.handle.0)) else { continue };
-        let lettered: Vec<&str> = match &e.kind {
-            cadaddy_doc::EntityKind::Text(t) => vec![t.value.as_str()],
-            cadaddy_doc::EntityKind::MText(t) => vec![t.contents.as_str()],
-            cadaddy_doc::EntityKind::Insert(ins) => ins.attribs.iter().take(8).map(|a| a.text.value.as_str()).collect(),
+        let lettered: Vec<(&str, cadaddy_geom::Vec2, f64)> = match &e.kind {
+            cadaddy_doc::EntityKind::Text(t) => vec![(t.value.as_str(), t.insert.xy(), t.height)],
+            cadaddy_doc::EntityKind::MText(t) => vec![(t.contents.as_str(), t.insert.xy(), t.height)],
+            cadaddy_doc::EntityKind::Insert(ins) => {
+                ins.attribs.iter().take(8).map(|a| (a.text.value.as_str(), a.text.insert.xy(), a.text.height)).collect()
+            }
             _ => continue,
         };
-        for v in lettered {
+        for (v, at, h) in lettered {
             if v.contains('(') && notes.len() < MAX_PREFIX_NOTES {
                 notes.push(v.to_ascii_uppercase());
+            }
+            if lettered_count < MAX_PREFIX_LETTERING && at.is_finite() {
+                lettered_count += 1;
+                lettering.entry(sheet).or_default().push((v.to_ascii_uppercase(), at));
             }
             let value = cadaddy_walk3d::marks::bare_mark(v);
             let Some(letters) = fixture_tag_letters(value) else { continue };
@@ -1995,7 +2014,11 @@ pub(super) fn rows_by_tag_prefix(d: &cadaddy_doc::Drawing, job: &GuidedJob, know
             if tags.len() >= MAX_PREFIX_TAGS && !tags.contains_key(value) {
                 continue;
             }
-            tags.entry(value.to_string()).or_default().insert((*sheet).to_string());
+            let entry = tags.entry(value.to_string()).or_default();
+            entry.0.insert((*sheet).to_string());
+            if entry.1.len() < MAX_CONTEXT_PLACES && at.is_finite() && h.is_finite() && h > 0.0 {
+                entry.1.push(((*sheet).to_string(), at, h));
+            }
         }
     }
     if tags.is_empty() {
@@ -2005,18 +2028,56 @@ pub(super) fn rows_by_tag_prefix(d: &cadaddy_doc::Drawing, job: &GuidedJob, know
     names.sort_unstable();
     names.dedup();
     let noted = noted_fixtures(&notes, &names);
-    for (tag, sheets) in tags {
+    let by_context = cadaddy_mepfix::wordrules::rules("plumbing.tag_prefix_by_context");
+    for (tag, (sheets, places)) in tags {
         let Some(letters) = fixture_tag_letters(&tag) else { continue };
-        let (fixture, why) = match noted.get(letters) {
-            Some((name, said)) => (name.clone(), format!("{TAG_PREFIX_BASIS}: {letters} is {} by the plan's note \"{said}\"", with_article(name))),
-            None => match table.iter().find(|(p, _)| *p == letters) {
-                Some((_, name)) => (
-                    (*name).to_string(),
-                    format!(
-                        "{TAG_PREFIX_BASIS}: {letters} is the trade's abbreviation for {} (rules data plumbing.fixture_by_tag_prefix)",
-                        with_article(name)
-                    ),
+        // Letters the trade uses for two things (`WH`: a wall hydrant, a water heater): the words
+        // lettered beside the tag (within [`CONTEXT_REACH_H`] of its height) say which.
+        let ruled = if by_context.iter().any(|r| r.also == letters) {
+            let mut words: BTreeSet<String> = BTreeSet::new();
+            for (sheet, at, h) in &places {
+                for (v, p) in lettering.get(sheet.as_str()).into_iter().flatten() {
+                    let dd = (*p - *at).len();
+                    if dd > 1e-9 && dd <= CONTEXT_REACH_H * h {
+                        words.extend(note_words(v));
+                    }
+                }
+            }
+            by_context.iter().find(|r| r.also == letters && r.matches(|w| words.contains(w))).map(|r| {
+                let seen: Vec<&str> = r.any.iter().copied().filter(|w| words.contains(*w)).take(4).collect();
+                (r.value, seen.join(", "))
+            })
+        } else {
+            None
+        };
+        let (fixture, why) = match (noted.get(letters), ruled) {
+            (Some((name, said)), _) => {
+                (name.clone(), format!("{TAG_PREFIX_BASIS}: {letters} is {} by the plan's note \"{said}\"", with_article(name)))
+            }
+            (None, Some((name, seen))) => (
+                name.to_string(),
+                format!(
+                    "{TAG_PREFIX_BASIS}: {letters} is {} here by what is lettered beside it ({seen}; rules data plumbing.tag_prefix_by_context)",
+                    with_article(name)
                 ),
+            ),
+            (None, None) => match table.iter().find(|(p, _)| *p == letters) {
+                Some((_, name)) => {
+                    // The other reading the trade gives the same letters, noted beside the one taken.
+                    let other: Vec<String> = by_context.iter().filter(|r| r.also == letters).map(|r| with_article(r.value)).take(2).collect();
+                    let alternative = if other.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; the same letters may name {} (nothing lettered beside it says so)", other.join(" or "))
+                    };
+                    (
+                        (*name).to_string(),
+                        format!(
+                            "{TAG_PREFIX_BASIS}: {letters} is the trade's abbreviation for {} (rules data plumbing.fixture_by_tag_prefix){alternative}",
+                            with_article(name)
+                        ),
+                    )
+                }
                 None => continue,
             },
         };
@@ -2026,6 +2087,51 @@ pub(super) fn rows_by_tag_prefix(d: &cadaddy_doc::Drawing, job: &GuidedJob, know
     }
     out.noted = noted.into_iter().map(|(l, (n, _))| (l, n)).collect();
     out
+}
+
+/// The fixtures read from tags [`rows_by_tag_prefix`] named a piece of equipment (a water heater:
+/// `plumbing.equipment_fixture_words`), one per tag and level: a numbered equipment mark names one
+/// unit, lettered again on each plan that shows it (the water, gas and waste plans), never one unit
+/// per plan (Q6878). The first plan's are kept (that plan lettering the mark twice is two units); each
+/// one left out (its handle, the kept one's, why).
+pub(super) fn one_unit_per_mark(fixtures: &mut Vec<super::readers::ReadDevice>, rows: &TagPrefixRows) -> Vec<(String, String, String)> {
+    let words = cadaddy_mepfix::wordrules::words("plumbing.equipment_fixture_words");
+    let units: BTreeSet<&str> = rows
+        .rows
+        .iter()
+        .filter(|r| {
+            let f = r.fixture.to_ascii_uppercase();
+            words.iter().any(|w| f.contains(w))
+        })
+        .map(|r| r.tag.as_str())
+        .collect();
+    if units.is_empty() {
+        return Vec::new();
+    }
+    let mut first: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    let mut gone: Vec<(String, String, String)> = Vec::new();
+    fixtures.retain(|f| {
+        if !units.contains(f.tag.as_str()) {
+            return true;
+        }
+        match first.get(&(f.tag.clone(), f.level.clone())) {
+            None => {
+                first.insert((f.tag.clone(), f.level.clone()), (f.handle.clone(), f.sheet.clone()));
+                true
+            }
+            // The same plan lettering it again (two units of one mark, a tag with two leaders): kept.
+            Some((_, sheet)) if sheet_key(sheet) == sheet_key(&f.sheet) => true,
+            Some((kept, sheet)) => {
+                gone.push((
+                    f.handle.clone(),
+                    kept.clone(),
+                    format!("one unit with the {} tag on {sheet}: a numbered equipment mark lettered again on {}", f.tag, f.sheet),
+                ));
+                false
+            }
+        }
+    });
+    gone
 }
 
 /// Tags one RFI lists by name, at most.
