@@ -46,7 +46,7 @@ const PLENUM_CLEAR_FT: f64 = 0.25;
 const CEILING_STEP_FT: f64 = 2.0;
 
 /// The reflected ceiling plans' areas of each level (by its lowercased name): outline and height.
-fn ceiling_areas(sp: &BuildingSpec, more: &[cadaddy_walk3d::CeilingArea]) -> BTreeMap<String, Vec<(Vec<Vec2>, f64)>> {
+pub(crate) fn ceiling_areas(sp: &BuildingSpec, more: &[cadaddy_walk3d::CeilingArea]) -> BTreeMap<String, Vec<(Vec<Vec2>, f64)>> {
     let mut out: BTreeMap<String, Vec<(Vec<Vec2>, f64)>> = BTreeMap::new();
     for c in sp.rcp.ceilings.iter().chain(more).filter(|c| c.outline.len() >= 3 && c.height_ft.is_finite() && c.height_ft > 0.0) {
         out.entry(c.level.to_ascii_lowercase()).or_default().push((c.outline.iter().map(|p| Vec2::new(p[0], p[1])).collect(), c.height_ft));
@@ -3478,7 +3478,7 @@ fn add_round_segment(m: &mut Mesh, a: Vec2, b: Vec2, radius: f64, z0: f64, z1: f
 }
 
 /// [`add_round_segment`] with its `b` end `fall` lower than its `a` end (a sloped drain).
-fn add_round_segment_falling(m: &mut Mesh, a: Vec2, b: Vec2, radius: f64, z0: f64, z1: f64, fall: f64) {
+pub(crate) fn add_round_segment_falling(m: &mut Mesh, a: Vec2, b: Vec2, radius: f64, z0: f64, z1: f64, fall: f64) {
     let len = a.dist(b);
     if len <= 1e-9 || radius <= 1e-9 {
         return;

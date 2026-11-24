@@ -118,6 +118,7 @@ mod perceive;
 mod piece_edits;
 mod piece_elevation;
 mod piece_retype;
+mod pipe_accessories;
 mod pipe_layer_service;
 mod planview;
 mod progress_hotel;

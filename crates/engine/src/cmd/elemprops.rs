@@ -141,7 +141,11 @@ fn kind_of_part<'a>(e: &Entity, part: &'a str) -> &'a str {
         "mep" => {
             let kind = super::bimlook::made_tag(e, "kind").unwrap_or("").to_ascii_lowercase();
             let mpart = super::bimlook::made_tag(e, "part").unwrap_or("").to_ascii_lowercase();
-            if mpart.starts_with("equipment") || kind == "equipment" {
+            if let Some(piece) = super::pipeaccess::accessory_of(e) {
+                // A pipe's or duct's insulation, hanger or riser clamp (Q6915): its own kind,
+                // never a pipe or a duct.
+                piece
+            } else if mpart.starts_with("equipment") || kind == "equipment" {
                 "equipment"
             } else if mpart.starts_with("terminal") {
                 if matches!(kind.as_str(), "duct" | "pipe") { "fixture" } else { "device" }

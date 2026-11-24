@@ -190,6 +190,25 @@ pub struct Element {
 /// as discrete accessories; the strut straps and riser clamps are their raceway's fittings.
 pub const RACEWAY_SUPPORT_PARTS: &[&str] = &["strut", "rod", "support_anchor", "strut_nut", "roof_support"];
 
+/// The atom parts a pipe or duct carries (Q6915, the engine's `pipeaccess`): its hangers and
+/// riser clamps (discrete accessories) and its insulation (a covering). None is a member of the
+/// run's distribution system, as IFC groups only distribution elements in a system: a task's
+/// `system` filter takes the run, never these (a `class` filter does).
+pub const PIPE_ACCESSORY_PARTS: &[&str] = &["pipe_hanger", "riser_clamp", "pipe_insulation", "duct_insulation"];
+
+/// The IFC class of a pipe's or duct's atom part, when it is one of [`PIPE_ACCESSORY_PARTS`].
+pub fn pipe_accessory_class(kind: Option<&str>, mep_part: &str) -> Option<&'static str> {
+    if !matches!(kind, Some("pipe" | "duct")) {
+        return None;
+    }
+    let piece = mep_part.strip_prefix("atom:")?.trim();
+    Some(match piece {
+        "pipe_hanger" | "riser_clamp" => "IfcDiscreteAccessory",
+        "pipe_insulation" | "duct_insulation" => "IfcCovering",
+        _ => return None,
+    })
+}
+
 /// What a model-space object is as a 4D element: the IFC class IFC export writes it as (the
 /// same table as `cadaddy-io`'s IFC writer, checked against it there), its storey, its name (a
 /// run's system, a piece of equipment's tag, a room's name, else its layer) and its systems.
@@ -253,6 +272,10 @@ pub fn element_of(e: &Entity) -> Element {
                 "batt" | "board" | "cmu" | "frame" => "IfcBuildingElementPart",
                 _ => "IfcDiscreteAccessory",
             },
+            // A pipe's or duct's hanger, riser clamp or insulation (Q6915).
+            "mep" if pipe_accessory_class(kind.as_deref(), &mep_part).is_some() => {
+                pipe_accessory_class(kind.as_deref(), &mep_part).unwrap_or("IfcBuildingElementProxy")
+            }
             // A piece of an electrical run (Q6157), as the IFC export writes it.
             "mep" if mep_part.starts_with("atom:") => match mep_part.strip_prefix("atom:").unwrap_or_default() {
                 "conduit" => "IfcCableCarrierSegment",
@@ -284,7 +307,15 @@ pub fn element_of(e: &Entity) -> Element {
             _ => "IfcBuildingElementProxy",
         };
         out.class = class.into();
-        if part == "room" {
+        if part == "mep" && pipe_accessory_class(kind.as_deref(), &mep_part).is_some() {
+            // Named for the run it serves and what it is (`CW pipe hanger`), in no system.
+            let piece = mep_part.strip_prefix("atom:").unwrap_or_default().replace('_', " ");
+            out.name = match out.systems.first() {
+                Some(sys) => format!("{sys} {piece}"),
+                None => piece,
+            };
+            out.systems.clear();
+        } else if part == "room" {
             out.name = extra("name:").unwrap_or_else(|| "Room".into());
         } else if part != "mep" || kind.as_deref() != Some("equipment") {
             out.name = out.systems.first().cloned().unwrap_or_else(|| part.to_string());

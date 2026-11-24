@@ -6555,7 +6555,7 @@ fn concealment(
 /// An MEP run's piece (a stick, fitting, box, cable, wire): not a building trade's (studs,
 /// sheets, joists are atoms too, and a reroute keeps them).
 pub(crate) fn mep_piece(e: &Entity) -> bool {
-    super::mepatoms::is_atom(e) && !super::tradeatoms::is_trade_piece(e) && !super::breakers::is_breaker(e)
+    super::mepatoms::is_atom(e) && !super::tradeatoms::is_trade_piece(e) && !super::breakers::is_breaker(e) && !super::pipeaccess::is_accessory(e)
 }
 
 /// The sheet a circuit was read on (its tag's), for the run's source.
