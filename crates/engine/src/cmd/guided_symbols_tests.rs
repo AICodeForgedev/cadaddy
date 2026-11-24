@@ -862,38 +862,93 @@ fn receptacles_drawn_with_bars_of_any_length_are_found_by_the_librarys_form() {
 }
 
 /// Inside a registered enlarged plan's boundary on its overall plan the enlarged plan is the
-/// authority (Q6767): the devices stage moved its devices there and left the overall plan's own
-/// copies out, so the form search takes a copy it finds there for one read already, not a new
-/// device. A boundary of an enlarged plan that shows no devices, one that registered nowhere, and
-/// one on another overall plan leave the copies under them alone.
+/// authority (Q6767): the devices stage moved its devices there, so the form search takes a copy
+/// it finds there of a device of the same kind the view shows at that spot for one read already,
+/// not a new device (Q6873: only then). A boundary where the view shows nothing, a view that shows
+/// only another kind there (a power plan registered onto a data plan), one whose device of the
+/// kind is far off, one on another overall plan and one registered nowhere leave the copies under
+/// them alone.
 #[test]
 fn a_copy_inside_an_enlarged_plans_boundary_on_its_overall_plan_is_read_already() {
     let mut set = Set::new();
     form_plan(&mut set);
-    let view = |overall: &str, registered: bool, devices: usize, boundary: [f64; 4]| {
-        json!({"on_sheet": "E-501", "target_sheet": overall, "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
+    let view = |on: &str, overall: &str, registered: bool, devices: usize, boundary: [f64; 4]| {
+        json!({"on_sheet": on, "target_sheet": overall, "detail": "1", "title": "ENLARGED POWER PLAN", "level": "1",
                "registered": registered, "devices": devices, "boundary": boundary})
     };
     set.job.links = Some(json!({"enlarged": [
-        // Round the ring on the left wall (2.16, 8.0): the enlarged plan shows its devices.
-        view("E-101", true, 2, [1.0, 6.0, 4.0, 10.0]),
+        // Round the ring on the left wall (2.16, 8.0): the enlarged plan shows a receptacle there.
+        view("E-501", "E-101", true, 2, [1.0, 6.0, 4.0, 10.0]),
         // Round the ring on the top wall (6.0, 19.82): an enlarged plan that shows no devices.
-        view("E-101", true, 0, [5.0, 18.0, 7.0, 21.0]),
-        // Round the ring on the bottom wall (12.0, 2.19): registered onto another overall plan.
-        view("E-102", true, 2, [11.0, 1.0, 13.0, 4.0]),
+        view("E-502", "E-101", true, 0, [5.0, 18.0, 7.0, 21.0]),
+        // Round the ring on the bottom wall (12.0, 2.19): a plan that shows a data outlet there.
+        view("E-503", "E-101", true, 2, [11.0, 1.0, 13.0, 4.0]),
+        // ... and registered onto another overall plan.
+        view("E-501", "E-102", true, 2, [11.0, 1.0, 13.0, 4.0]),
         // Round the quad on the right wall (29.84, 14.0): registered nowhere.
-        view("E-101", false, 2, [28.0, 12.0, 31.0, 16.0]),
+        view("E-504", "E-101", false, 2, [28.0, 12.0, 31.0, 16.0]),
     ]}));
+    // The devices the devices stage moved off the enlarged plans onto E-101.
+    let moved = |sheet: &str, kind: &str, at: [f64; 2], h: &str| crate::cmd::readers::ReadDevice {
+        tag: kind.to_ascii_uppercase(),
+        kind: kind.into(),
+        at,
+        sheet: sheet.into(),
+        handle: h.into(),
+        level: "1".into(),
+        ..Default::default()
+    };
+    set.job.devices = vec![moved("E-501", "receptacle", [2.3, 8.1], "AA1"), moved("E-503", "data_outlet", [12.0, 2.3], "AA2")];
     let found = set.search(&shipped(), None);
     assert_eq!(found.enlarged_authority, 1, "{:#?}", found.added);
+    assert_eq!(found.enlarged_by.get("receptacle on E-101"), Some(&1), "{:?}", found.enlarged_by);
     assert!(!found.added.iter().any(|dv| (dv.at[0] - 2.16).abs() < 0.01), "{:#?}", found.added);
     let mut at: Vec<[i64; 2]> = found.added.iter().map(|dv| [(dv.at[0] * 100.0).round() as i64, (dv.at[1] * 100.0).round() as i64]).collect();
     at.sort_unstable();
     assert_eq!(at, [[600, 1982], [1200, 219], [2984, 1400]], "{:#?}", found.added);
+    // With the enlarged plan's receptacle gone, the copy stays.
+    set.job.devices = vec![moved("E-503", "data_outlet", [12.0, 2.3], "AA2")];
+    let none = set.search(&shipped(), None);
+    assert_eq!((none.added.len(), none.enlarged_authority), (4, 0), "{:#?}", none.added);
     // With no sheet map, all four as before.
     set.job.links = None;
     let all = set.search(&shipped(), None);
     assert_eq!((all.added.len(), all.enlarged_authority), (4, 0), "{:#?}", all.added);
+}
+
+/// Q6873: a detail of a part of the floor at a larger scale beside the overall plan on its own
+/// sheet, which the overall plan calls out (the sheet map registered it into the callout's
+/// boundary), is searched for devices though the sheet is read in its overall plan's view only,
+/// and the overall plan's copy at the spot the detail's device lands on is left out. With no
+/// sheet map, only the overall plan's device is found.
+#[test]
+fn a_called_out_detail_on_the_overall_plans_sheet_is_searched_and_its_copies_left_out() {
+    let mut set = Set::new();
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let r = 0.055;
+        // The overall plan (x 2..18) and the detail (x 22..34), a room each, a
+        // receptacle on each room's left wall.
+        for (lo, hi) in [([x0 + 2.0, 2.0], [x0 + 18.0, 20.0]), ([x0 + 22.0, 4.0], [x0 + 34.0, 20.0])] {
+            let (lo, _) = set.room(lo, hi);
+            let b = [lo[0] + 0.1, 8.0];
+            set.ring_outline(b, r, 24, true);
+            set.bars(b, 0.035, -0.1, 0.1, false);
+        }
+    });
+    if let Some(r) = set.job.sheet_regions.last_mut() {
+        r.area = Some([0.0, 0.0, 20.0, 24.0]);
+    }
+    let alone = set.search(&shipped(), None);
+    assert_eq!(alone.added.len(), 1, "{:#?}", alone.added);
+    // The detail (x 21..35) laid onto the overall plan's left wall: one to one, 20 to the left.
+    set.job.links = Some(json!({"enlarged": [
+        {"on_sheet": "E-101", "target_sheet": "E-101", "detail": "2", "title": "POWER PLAN - SERVICE COUNTER DETAIL", "level": "1",
+         "registered": true, "devices": 0, "boundary": [1.0, 1.0, 15.0, 21.0], "reach": [21.0, 2.5, 35.0, 21.0], "fit": [1.0, 0.0, -20.0, 0.0]}
+    ]}));
+    let found = set.search(&shipped(), None);
+    assert_eq!((found.added.len(), found.enlarged_authority), (1, 1), "{:#?}", found.added);
+    let dv = found.added.first().map(|d| d.at).unwrap_or_default();
+    assert!((dv[0] - 22.16).abs() < 0.05 && (dv[1] - 8.0).abs() < 0.05, "the detail's device, at its sheet point: {dv:?}");
 }
 
 /// A switch is a lighting or power plan's (Q6707): an `S` on a mechanical or plumbing plan (a

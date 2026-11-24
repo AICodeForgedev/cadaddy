@@ -753,3 +753,71 @@ fn an_enlarged_power_plan_registers_on_the_power_plan_not_the_lighting_plan() {
     assert!(e.registered, "{e:#?}");
     assert_eq!((e.overall_sheet.as_str(), e.method.as_str()), ("EP201", "grids"), "{e:#?}");
 }
+
+/// A plan sheet with its overall plan at 1/4" and, beside it, a detail of a part of the floor at
+/// 1/2" that the overall plan calls out (its bubble `2` over the sheet's own number by the dashed
+/// boundary drawn round that part): `called` keeps the bubble, `ratio` the detail's scale.
+fn called_detail(called: bool, detail_scale: &str) -> SheetLinks {
+    let sheet = SetSheet { number: "E-2".into(), title: "POWER PLAN".into(), discipline: "E".into(), sheet_type: "plan".into(), level: "1".into() };
+    let view = |number: &str, title: &str, scale: &str, region: [f64; 4]| printlinks::PageView {
+        number: number.into(),
+        title: title.into(),
+        scale_text: Some(scale.into()),
+        region: Some(region),
+        ..Default::default()
+    };
+    let device = |h: &str, at: [f64; 2]| printlinks::PageDevice { tag: "K1".into(), at, handle: h.into() };
+    let mut read = printlinks::PageRead {
+        views: vec![
+            view("1", "POWER FLOOR PLAN", "1/4\" = 1'-0\"", [10.0, 1.0, 30.0, 15.0]),
+            view("2", "POWER PLAN - SERVICE COUNTER DETAIL", detail_scale, [1.0, 2.0, 9.0, 8.0]),
+        ],
+        // The sheet's border and the counter's dashed outline on the overall plan.
+        boxes: vec![[0.0, 0.0, 36.0, 24.0]],
+        dash_boxes: vec![[18.0, 8.0, 22.0, 11.0]],
+        // Two devices the detail draws, one the overall plan draws outside the counter.
+        devices: vec![device("D1", [3.0, 4.0]), device("D2", [7.0, 6.0]), device("D3", [12.0, 12.0])],
+        legend_types: ["K1".to_string()].into_iter().collect(),
+        scale: 0.25,
+        ..Default::default()
+    };
+    if called {
+        read.callouts.push(printlinks::Callout {
+            kind: "detail_bubble".into(),
+            detail: "2".into(),
+            target_sheet: "E-2".into(),
+            at: [22.5, 11.5],
+            radius: 0.25,
+            size: 0.25,
+            divider: true,
+            shape_kind: "detail_bubble".into(),
+            ..Default::default()
+        });
+    }
+    let sheets = vec![sheet.clone()];
+    printlinks::link_set(&sheets, &[LinkPage { sheet, read }])
+}
+
+/// Q6873: a detail of a part of the floor at a larger scale that the overall plan calls out is an
+/// enlarged view of that part, though it is on the overall plan's own sheet and titled no
+/// ENLARGED: placed into the callout's boundary at the printed scales' ratio (2:1), its devices
+/// its own. Not called out, or printed at the overall plan's scale, it is no enlarged view.
+#[test]
+fn a_called_out_detail_on_the_overall_plans_own_sheet_registers_into_its_boundary() {
+    let l = called_detail(true, "1/2\" = 1'-0\"");
+    let e = l.enlarged.iter().find(|e| e.detail == "2").unwrap_or_else(|| panic!("{:#?}", l.enlarged));
+    assert!(e.registered, "{e:#?}");
+    assert_eq!((e.sheet.as_str(), e.overall_sheet.as_str(), e.method.as_str(), e.scale), ("E-2", "E-2", "boundary", Some(2.0)), "{e:#?}");
+    assert_eq!(e.boundary, Some([18.0, 8.0, 22.0, 11.0]));
+    assert_eq!(e.devices, 2, "{e:#?}");
+    // The detail's middle lands on the counter's.
+    let mid = e.place([5.0, 5.0]).unwrap_or_default();
+    assert!((mid[0] - 20.0).abs() < 1e-6 && (mid[1] - 9.5).abs() < 1e-6, "{mid:?}");
+    // The level's devices: the overall plan's one outside the counter and the detail's two, once.
+    let level = l.levels.iter().find(|v| v.level == "1").map_or(0, |v| v.devices);
+    assert_eq!(level, 3, "{:#?}", l.levels);
+    assert!(called_detail(false, "1/2\" = 1'-0\"").enlarged.is_empty());
+    assert!(called_detail(true, "1/4\" = 1'-0\"").enlarged.is_empty());
+    // A construction detail's plan section (3" of a 1/4" plan) is no enlarged view either.
+    assert!(called_detail(true, "3\" = 1'-0\"").enlarged.is_empty());
+}

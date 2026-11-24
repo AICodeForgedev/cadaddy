@@ -69,13 +69,52 @@ pub(super) fn enlarged_fits(job: &GuidedJob) -> Vec<EnlargedFit> {
 /// Registered enlarged views the placer takes at most.
 pub(super) const MAX_ENLARGED_FITS: usize = 500;
 
-/// Where an enlarged plan is the authority on its overall plan (Q6767): the boundary (overall plan
-/// units) of each registered enlarged view that shows devices, with its overall plan's sheet
-/// (normalised), as the devices stage's [`enlarged_authority`] took them (not a typical room's or
-/// one room's view: those are stamped into their rooms). Its devices were moved there and the
-/// overall plan's own copies inside it left out, so anything found there on the overall plan
-/// later is a copy read already.
-pub(super) fn enlarged_authority_boundaries(job: &GuidedJob) -> Vec<(String, [f64; 4])> {
+/// A registered enlarged view of a part of a floor, where it is the authority on its overall plan
+/// (Q6767): its boundary (overall plan units) on that plan's sheet, and its own sheet, the reach
+/// of its items there (less the smaller views inside it) and its fit onto the overall plan, all
+/// sheets normalised. Not a typical room's or one room's view: those are stamped into their rooms.
+pub(super) struct EnlargedCopyView {
+    pub(super) overall: String,
+    pub(super) boundary: [f64; 4],
+    pub(super) sheet: String,
+    pub(super) reach: Option<[f64; 4]>,
+    pub(super) inner: Vec<[f64; 4]>,
+    pub(super) fit: Option<cadaddy_mepfix::tagid::Sim>,
+}
+
+impl EnlargedCopyView {
+    /// Where a point of the view's sheet is on its overall plan, when the view holds it.
+    pub(super) fn place(&self, sheet: &str, at: [f64; 2]) -> Option<[f64; 2]> {
+        let inside = |r: &[f64; 4]| at[0] >= r[0] && at[0] <= r[2] && at[1] >= r[1] && at[1] <= r[3];
+        let sheet = cadaddy_mepfix::printlinks::norm_sheet(sheet.split('/').next().unwrap_or(sheet));
+        (sheet == self.sheet && self.reach.as_ref().is_some_and(inside) && !self.inner.iter().any(inside)).then_some(())?;
+        Some(self.fit?.apply(at))
+    }
+
+    /// Whether a point of a sheet lies inside the view's boundary on its overall plan.
+    pub(super) fn covers(&self, sheet: &str, at: [f64; 2]) -> bool {
+        let b = &self.boundary;
+        cadaddy_mepfix::printlinks::norm_sheet(sheet.split('/').next().unwrap_or(sheet)) == self.overall
+            && at[0] >= b[0]
+            && at[0] <= b[2]
+            && at[1] >= b[1]
+            && at[1] <= b[3]
+    }
+}
+
+/// Whether two devices' kinds can be one device that an enlarged view and its overall plan both
+/// draw (Q6873): the same kind, or kinds of one trade (both low-voltage outlets, or both power
+/// devices: one plan's quad receptacle, the other's duplex, as two readers name one symbol), or a
+/// mark neither reader resolved. A data outlet is never a copy of a receptacle beside it.
+pub(super) fn copy_kinds(a: &str, b: &str) -> bool {
+    let generic = |k: &str| k.trim().is_empty() || k.trim().eq_ignore_ascii_case("device");
+    a == b || generic(a) || generic(b) || super::keynotes::lv_kind(a) == super::keynotes::lv_kind(b)
+}
+
+/// The job's registered enlarged views of a part of a floor with a boundary on their overall plan
+/// ([`EnlargedCopyView`]), whether or not the sheet map read devices on them by their marks (a
+/// view whose devices are drawn as symbols alone is the authority there all the same).
+pub(super) fn enlarged_copy_views(job: &GuidedJob) -> Vec<EnlargedCopyView> {
     let Some(enlarged) = job.links.as_ref().and_then(|l| l.get("enlarged")).and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -85,15 +124,25 @@ pub(super) fn enlarged_authority_boundaries(job: &GuidedJob) -> Vec<(String, [f6
         let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
         <[f64; 4]>::try_from(a).ok().filter(|r| r.iter().all(|x| x.is_finite()) && r[0] <= r[2] && r[1] <= r[3])
     };
+    let four = |v: &Value| -> Option<[f64; 4]> {
+        let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
+        <[f64; 4]>::try_from(a).ok().filter(|r| r.iter().all(|x| x.is_finite()))
+    };
+    let norm = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(cadaddy_mepfix::printlinks::norm_sheet);
     enlarged
         .iter()
         .filter(|e| e.get("registered").and_then(Value::as_bool) == Some(true))
-        .filter(|e| e.get("devices").and_then(Value::as_u64).is_some_and(|n| n > 0))
         .filter(|e| !room_view(e.get("title").and_then(Value::as_str).unwrap_or(""), &types, &vocabulary))
         .filter_map(|e| {
-            let overall =
-                e.get("target_sheet").or_else(|| e.get("overall_sheet")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
-            Some((cadaddy_mepfix::printlinks::norm_sheet(overall), rect(e.get("boundary")?)?))
+            let fit = e.get("fit").and_then(four).map(|f| cadaddy_mepfix::tagid::Sim { a: f[0], b: f[1], tx: f[2], ty: f[3] });
+            Some(EnlargedCopyView {
+                overall: norm(e.get("target_sheet").or_else(|| e.get("overall_sheet")))?,
+                boundary: rect(e.get("boundary")?)?,
+                sheet: norm(e.get("on_sheet").or_else(|| e.get("sheet")))?,
+                reach: e.get("reach").and_then(rect),
+                inner: e.get("inner").and_then(Value::as_array).map(|v| v.iter().filter_map(rect).collect()).unwrap_or_default(),
+                fit: fit.filter(|f| f.scale().is_finite() && f.scale() > 0.0),
+            })
         })
         .take(MAX_ENLARGED_FITS)
         .collect()
@@ -202,9 +251,9 @@ pub(super) fn enlarged_authority(job: &GuidedJob, links: &cadaddy_mepfix::printl
     };
     let (mut moved, mut dropped) = (0usize, 0usize);
     let mut keep = Vec::with_capacity(census.placed.len());
-    // The devices moved off each enlarged plan (its sheet, tag, where on the overall plan, handle),
-    // and the overall plan's copies left out (with their enlarged plan): one object each.
-    let mut moved_off: Vec<(&str, String, [f64; 2], String)> = Vec::new();
+    // The devices moved off each enlarged plan (its sheet, tag, where on the overall plan, handle,
+    // kind), and the overall plan's copies left out (with their enlarged plan): one object each.
+    let mut moved_off: Vec<(&str, String, [f64; 2], String, String)> = Vec::new();
     let mut left_out: Vec<(super::readers::ReadDevice, &str)> = Vec::new();
     let parts = super::hoistway::rules().parts;
     for mut dv in std::mem::take(&mut census.placed) {
@@ -220,31 +269,48 @@ pub(super) fn enlarged_authority(job: &GuidedJob, links: &cadaddy_mepfix::printl
                 dv.hoistway_view = format!("{} view {} \"{}\"", e.sheet, e.detail, e.title.trim());
             }
             moved += 1;
-            moved_off.push((e.sheet.as_str(), dv.tag.clone(), at, dv.handle.clone()));
+            moved_off.push((e.sheet.as_str(), dv.tag.clone(), at, dv.handle.clone(), super::unitmarks::kind_of(&dv)));
         } else if let Some(e) = ignored.get(dv.handle.as_str()) {
-            if let Some(n) = census.by_type.get_mut(&dv.tag) {
-                *n = n.saturating_sub(1);
-            }
-            dropped += 1;
             left_out.push((dv, e.sheet.as_str()));
             continue;
         }
         keep.push(dv);
     }
+    // An overall plan's device of a kind its enlarged plan shows none of ([`copy_kinds`]) is no
+    // copy of the enlarged plan's (Q6873: a power plan registered onto the data plan of its floor
+    // leaves the data outlets there): it stays.
+    let mut kept_kinds: BTreeMap<String, usize> = BTreeMap::new();
     for (dv, sheet) in left_out {
+        let kind = super::unitmarks::kind_of(&dv);
+        if !moved_off.iter().any(|(s, _, _, _, k)| *s == sheet && copy_kinds(k, &kind)) {
+            *kept_kinds.entry(format!("{kind} on {}", dv.sheet)).or_default() += 1;
+            keep.push(dv);
+            continue;
+        }
+        if let Some(n) = census.by_type.get_mut(&dv.tag) {
+            *n = n.saturating_sub(1);
+        }
+        dropped += 1;
         let Ok(h) = u64::from_str_radix(&dv.handle, 16) else { continue };
         let gap = |at: &[f64; 2]| (at[0] - dv.at[0]).hypot(at[1] - dv.at[1]);
-        let kept = moved_off.iter().filter(|(s, t, _, _)| *s == sheet && *t == dv.tag).min_by(|a, b| gap(&a.2).total_cmp(&gap(&b.2)));
-        let kind = if dv.kind.is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.as_str() };
+        let kept = moved_off.iter().filter(|(s, t, _, _, _)| *s == sheet && *t == dv.tag).min_by(|a, b| gap(&a.2).total_cmp(&gap(&b.2)));
         let f = match kept {
-            Some(k) => MarkFate::duplicate(kind, &k.3, &format!("the enlarged plan {sheet} shows it: the overall plan's copy is left out")),
+            Some(k) => MarkFate::duplicate(&kind, &k.3, &format!("the enlarged plan {sheet} shows it: the overall plan's copy is left out")),
             None => MarkFate::left_out(
-                kind,
+                &kind,
                 super::inventory::NOT_BUILT,
-                &format!("the enlarged plan {sheet} is the authority there but shows no {}: the overall plan's is left out", dv.tag),
+                &format!(
+                    "the enlarged plan {sheet} is the authority there and shows its {kind}s, but not this {}: the overall plan's is left out",
+                    dv.tag
+                ),
             ),
         };
         census.fates.push((h, f));
+    }
+    if !kept_kinds.is_empty() {
+        progress_line(&format!(
+            "  overall plans' devices inside an enlarged plan's boundary kept (the enlarged plan shows none of their kind): {kept_kinds:?}"
+        ));
     }
     census.by_type.retain(|_, n| *n > 0);
     census.placed = keep;
