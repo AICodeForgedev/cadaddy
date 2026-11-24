@@ -221,6 +221,8 @@ pub(crate) struct SheetRead {
     /// Pipe sheets: runs followed on past their tags' reach (Q6181) and their length.
     pub followed_runs: usize,
     pub followed_ft: f64,
+    /// Pipe sheets: the plan's marks its pipe reading left out (Q6890).
+    pub marks: super::mep::Marks,
 }
 
 impl SheetRead {
@@ -242,6 +244,13 @@ impl SheetRead {
             );
             out["followed_runs"] = json!(self.followed_runs);
             out["followed_ft"] = json!(r1(self.followed_ft));
+            let m = &self.marks;
+            if m.total_ft() > 0.0 {
+                out["marks_ft"] = json!({
+                    "curves": r1(m.curves_ft), "rings": m.rings, "rings_ft": r1(m.rings_ft), "leaders": r1(m.leaders_ft),
+                    "outlines": r1(m.outlines_ft), "hatching": r1(m.hatch_ft),
+                });
+            }
         }
         out
     }
@@ -288,6 +297,10 @@ impl SetRead {
     }
     pub fn runs(&self, trade: &str) -> usize {
         self.sheets.iter().filter(|s| s.trade == trade).map(|s| s.runs).sum()
+    }
+    /// The plumbing plans' marks their pipe reading left out, all sheets together.
+    pub fn marks(&self) -> super::mep::Marks {
+        self.sheets.iter().map(|s| s.marks).fold(super::mep::Marks::default(), |a, b| a.plus(&b))
     }
     pub fn to_json(&self) -> Value {
         json!({
@@ -567,8 +580,9 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             };
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
-            match super::mep::read_with(&t, &spec, None, title) {
-                Ok((systems, runs)) => {
+            match super::mep::read_with_marks(&t, &spec, None, title) {
+                Ok((systems, runs, marks)) => {
+                    read.marks = marks;
                     let pipes: Vec<String> = systems.iter().filter(|s| s.kind == MepKind::Pipe).map(|s| s.name.clone()).collect();
                     let mut m = Mep {
                         runs: runs.into_iter().filter(|r| pipes.contains(&r.system)).collect(),
@@ -700,6 +714,8 @@ pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Opti
                 by_system: read.by_system.clone(),
                 followed_runs: read.followed_runs,
                 followed_ft: read.followed_ft,
+                // (Its marks are counted once, with the level it was read for.)
+                marks: super::mep::Marks::default(),
             });
             let room = MAX_SET_RUNS.saturating_sub(out.mep.runs.len());
             if room == 0 {
