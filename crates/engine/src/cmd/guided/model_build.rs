@@ -1842,8 +1842,11 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             rows: sch.rows.iter().filter(|r| !prefix_rows.basis.contains_key(&r.tag)).cloned().collect(),
             ..sch.clone()
         };
-        let (fixtures, left) =
-            if read_rows.rows.is_empty() { (Vec::new(), Vec::new()) } else { plumbing_fixtures_in(s.doc()?, job, &read_rows, &sheet_views, fixture_tag.as_ref()) };
+        let (fixtures, left) = if read_rows.rows.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            plumbing_fixtures_in(s.doc()?, job, &read_rows, &sheet_views, fixture_tag.as_ref())
+        };
         progress_line(&format!(
             "  plumbing fixture schedule: {} tags; fixtures the plumbing plans tag: {}; tags that are no fixture (in a riser, isometric, schedule or detail view; a keynote's marker): {}",
             read_rows.rows.len(),
