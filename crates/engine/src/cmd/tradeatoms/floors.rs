@@ -390,6 +390,10 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             .map(|(lo, hi)| (Vec2::new(lo[0], lo[1]), Vec2::new(hi[0], hi[1])))
             .take(10_000)
             .collect();
+        // The stairs as built (Q6864): the members a floor's layout draws over the stair that
+        // rises to it are the stair's framing.
+        let stair_rule = super::stairframe::Numbers::of_rule();
+        let stairs = super::stairframe::stairs_of(d, upf, &stair_rule);
         // The walls the floors bear on: each floor's joists span between the lines of the
         // storey's walls under it that carry them.
         let walls: Vec<super::walls::Wall> = if joists {
@@ -432,7 +436,20 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                     }
                 });
                 let first = batch.pieces.len();
-                framed_floor(lv, *h, polys, *z, built.get(h), &under, sp, r, upf, drawn.as_ref().map(|(l, p, b)| (*l, p, *b)), &openings, batch);
+                framed_floor(
+                    lv,
+                    *h,
+                    polys,
+                    *z,
+                    built.get(h),
+                    &under,
+                    sp,
+                    r,
+                    upf,
+                    drawn.as_ref().map(|(l, p, b)| (*l, p, *b)),
+                    (&openings, &stairs, &stair_rule),
+                    batch,
+                );
                 // The sections' typical details along the walls of their condition (Q6789).
                 super::sections::lay_in(lv, *h, polys, &under, &ctx.rooms, r, first, upf, batch);
                 framed += 1;
@@ -1436,7 +1453,7 @@ fn framed_floor(
     r: &Rules,
     upf: f64,
     drawn: Option<(&super::layout::Layout, &super::layout::Placed, Option<f64>)>,
-    openings: &[(Vec2, Vec2)],
+    (openings, stairs, stair_rule): (&[(Vec2, Vec2)], &[super::stairframe::Stair], &super::stairframe::Numbers),
     batch: &mut Batch,
 ) {
     if bounds_of(polys).is_none() {
@@ -1479,7 +1496,10 @@ fn framed_floor(
     let deck_top = top - top_t;
     let (z1, z0) = (deck_top - sub_t, deck_top - sub_t - dz);
     if let Some((l, placed, below_top)) = drawn {
-        drawn_framing(level, host, l, placed, below_top, fj.depth, z1, upf, batch);
+        // The stair rising to the floor (Q6864): its members laid under its flights and landings,
+        // the floor's build-up over its framing their finish.
+        let to_floor: Vec<&super::stairframe::Stair> = stairs.iter().filter(|s| s.rises_to(top, upf, stair_rule)).collect();
+        drawn_framing(level, host, l, placed, below_top, fj.depth, z1, upf, (&to_floor, stairs, stair_rule, top - z1), batch);
         // What the layout leaves out of the floor, framed by the engineer's plans (Q6742).
         let members: Vec<(Vec2, Vec2, f64)> = placed.members.iter().map(|m| (m.a, m.b, m.w)).collect();
         let area_members = sp.floor_framing_of(level).map(|f| f.area_members.as_slice()).unwrap_or_default();
@@ -1662,7 +1682,10 @@ fn rule_joists(
 /// A floor framed as its framing layout draws it (Q6688): each drawn member one piece of its
 /// table row's kind, depth, product and plies at its drawn place, length and turn (a rim board
 /// longer than its stock cut to it); a column from the floor under up to the member it carries.
-/// Each label's pieces are checked against the table's count.
+/// Each label's pieces are checked against the table's count. A member over the stair rising to
+/// the floor (`to_floor`) that would stand in its headroom is laid as the stair's framing, under
+/// its flights and landings less the floor's `finish` (Q6864); a member left in the clear
+/// headroom over any of the `stairs` is said.
 #[allow(clippy::too_many_arguments)]
 fn drawn_framing(
     level: &str,
@@ -1673,6 +1696,7 @@ fn drawn_framing(
     default_depth: f64,
     z1: f64,
     upf: f64,
+    (to_floor, stairs, stair_rule, finish): (&[&super::stairframe::Stair], &[super::stairframe::Stair], &super::stairframe::Numbers, f64),
     batch: &mut Batch,
 ) {
     let kind_of = |k: &str| -> &'static str {
@@ -1718,6 +1742,11 @@ fn drawn_framing(
     };
     let mut drawn: BTreeMap<String, f64> = BTreeMap::new();
     let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+    // The stair framing laid (by part, and the stairs), and each member's body for the headroom
+    // check: its label, plan line, width and its underside and top at each end.
+    let mut stair_parts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut stair_names: BTreeSet<String> = BTreeSet::new();
+    let mut bodies: Vec<(String, Vec2, Vec2, f64, [f64; 4])> = Vec::new();
     for m in &placed.members {
         let Some(row) = l.rows.get(m.row) else { continue };
         let kind = kind_of(&row.kind);
@@ -1727,8 +1756,71 @@ fn drawn_framing(
         let item =
             if plies > 1.0 { format!("{} {what}, {}-ply", inches_text(depth), num_text(plies)) } else { format!("{} {what}", inches_text(depth)) };
         let src = Source::from_doc(doc_kind(&l.source), &format!("{} (the layout draws {})", l.source, row.label));
+        let piece = |length_ft: f64| {
+            let mut p = Piece::new("framing", kind, item.clone(), level, src.clone());
+            p.host = Some(host);
+            p.size = inches_text(depth);
+            p.ty = what.clone();
+            p.length_ft = length_ft;
+            if plies > 1.0 {
+                p.qty = plies;
+            }
+            p = p.with("label", row.label.clone(), src.clone()).with("depth_in", num_text(depth), src.clone());
+            if plies > 1.0 {
+                p = p.with("plies", num_text(plies), src.clone());
+            }
+            if row.by_others {
+                p = p.with("scope", "by others", src.clone());
+            }
+            p
+        };
+        // A member of the stair rising to the floor: under its flight or landing (Q6864).
+        let dz = depth / 12.0 * upf;
+        if kind != "column"
+            && let Some(laid) = to_floor.iter().find_map(|s| s.lay(m.a, m.b, m.w, z1, dz, finish, upf, stair_rule))
+        {
+            let plan = m.a.dist(m.b);
+            let end = if plan > 1e-9 { m.b } else { m.a + Vec2::new(m.w, 0.0) };
+            let slope = if plan > 1e-9 { (laid.zb - laid.za) / plan } else { 0.0 };
+            let stretch = (1.0 + slope * slope).sqrt();
+            let mesh = super::stairframe::sloped_box(m.a, end, m.w, (laid.za, laid.zb), dz * stretch, (laid.floor_a, laid.floor_b));
+            let z = |i: usize| mesh.vertices.get(i).map_or(f64::NAN, |v| v.z);
+            let (ba, bb, ta, tb) = (z(0), z(1), z(4), z(5));
+            if ![ba, bb, ta, tb].iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let what_part = match laid.part {
+                "stringer" => "a stringer along its flight, its top on the line through the flight's nosings less the finish",
+                "flight" => "framing across its flight, its top on the line through the flight's nosings less the finish",
+                _ => "its landing's framing, its top the landing's surface less the finish",
+            };
+            let mut p = piece(plan * stretch / upf).with("stair", laid.stair.clone(), src.clone()).computed("stair_part", laid.part).computed(
+                "body",
+                format!("{}'s {what_part}: the finish is the floor's build-up over its framing, {}", laid.stair, inches_text(finish / upf * 12.0)),
+            );
+            p.derived = Some(format!("{}: the member it draws over {}, laid as {what_part} ({})", l.source, laid.stair, super::stairframe::RULE));
+            p.blocks.push(Block::new(m.a, end, m.w, ba.min(bb), ta.max(tb)));
+            p.custom = Some(mesh);
+            batch.push(p);
+            bodies.push((row.label.clone(), m.a, end, m.w, [ba, bb, ta, tb]));
+            *drawn.entry(row.label.clone()).or_default() += plies;
+            *by_kind.entry(kind).or_default() += 1;
+            *stair_parts.entry(laid.part).or_default() += 1;
+            stair_names.insert(laid.stair);
+            continue;
+        }
         let (zb, zt) = if kind == "column" {
-            let top = z1 - carried(m.a.mid(m.b), m.w).max(default_depth) / 12.0 * upf;
+            let over = carried(m.a.mid(m.b), m.w);
+            // A post under the stair's landing stops under the landing's framing (Q6864).
+            let landing = to_floor.iter().find_map(|s| s.lay(m.a, m.b, m.w, z1, dz, finish, upf, stair_rule)).filter(|l| l.part == "landing");
+            let top = match landing {
+                Some(l) => {
+                    *stair_parts.entry("landing post").or_default() += 1;
+                    stair_names.insert(l.stair);
+                    l.za - if over > 0.0 { over } else { default_depth } / 12.0 * upf
+                }
+                None => z1 - over.max(default_depth) / 12.0 * upf,
+            };
             (below_top.unwrap_or(top - 9.0 * upf), top)
         } else {
             (z1 - depth / 12.0 * upf, z1)
@@ -1746,23 +1838,13 @@ fn drawn_framing(
         let mut at = m.a;
         for cut in cuts {
             let end = at + dir * (cut * upf);
-            let mut p = Piece::new("framing", kind, item.clone(), level, src.clone());
-            p.host = Some(host);
-            p.size = inches_text(depth);
-            p.ty = what.clone();
-            p.length_ft = if kind == "column" { (zt - zb) / upf } else { cut };
-            if plies > 1.0 {
-                p.qty = plies;
-            }
-            p = p.with("label", row.label.clone(), src.clone()).with("depth_in", num_text(depth), src.clone());
-            if plies > 1.0 {
-                p = p.with("plies", num_text(plies), src.clone());
-            }
-            if row.by_others {
-                p = p.with("scope", "by others", src.clone());
-            }
-            p.blocks.push(Block::new(at, if end.dist(at) > 1e-9 { end } else { at + dir * m.w }, m.w, zb, zt));
+            let mut p = piece(if kind == "column" { (zt - zb) / upf } else { cut });
+            let to = if end.dist(at) > 1e-9 { end } else { at + dir * m.w };
+            p.blocks.push(Block::new(at, to, m.w, zb, zt));
             batch.push(p);
+            if kind != "column" {
+                bodies.push((row.label.clone(), at, to, m.w, [zb, zb, zt, zt]));
+            }
             *drawn.entry(row.label.clone()).or_default() += plies;
             *by_kind.entry(kind).or_default() += 1;
             at = end;
@@ -1772,6 +1854,33 @@ fn drawn_framing(
     batch
         .notes
         .push(format!("{level}: framed as its framing layout draws it ({}; scale from {}; laid on {}): {kinds}", l.source, l.scale_from, placed.how));
+    if !stair_parts.is_empty() {
+        let n: usize = stair_parts.values().sum();
+        let parts = stair_parts.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ");
+        let names = stair_names.into_iter().collect::<Vec<_>>().join(", ");
+        batch.notes.push(format!(
+            "{level}: {n} members the layout draws over {names} laid as the stair's framing, not the floor's ({parts}; {})",
+            super::stairframe::RULE
+        ));
+    }
+    // A member left in the clear headroom over a stair's flight or landing.
+    let mut in_headroom: BTreeMap<String, usize> = BTreeMap::new();
+    for (label, a, b, w, [ba, bb, ta, tb]) in &bodies {
+        let bottom = |t: f64| ba + (bb - ba) * t;
+        let top = |t: f64| ta + (tb - ta) * t;
+        if stairs.iter().any(|s| !s.clashes(*a, *b, *w, &bottom, &top, upf, stair_rule).is_empty()) {
+            *in_headroom.entry(label.clone()).or_default() += 1;
+        }
+    }
+    if !in_headroom.is_empty() {
+        let n: usize = in_headroom.values().sum();
+        let labels = in_headroom.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ");
+        batch.notes.push(format!(
+            "{level}: {n} members the layout draws stand in the {}\" clear headroom over a stair ({labels}): laid as drawn; check them against the stair ({})",
+            num_text(stair_rule.headroom_in),
+            super::stairframe::RULE
+        ));
+    }
     // Each label's pieces against the table's count.
     let mut checks = Vec::new();
     let mut off = Vec::new();

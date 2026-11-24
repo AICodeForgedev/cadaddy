@@ -73,6 +73,7 @@ mod rooms;
 mod scope;
 pub(crate) mod sections;
 pub(crate) mod shear;
+mod stairframe;
 mod standin;
 mod wallfollow;
 mod wallpacks;
