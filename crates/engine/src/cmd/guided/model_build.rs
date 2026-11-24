@@ -2260,6 +2260,23 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 if doubled > 0 {
                     progress_line(&format!("  equipment connections two plans tag, one kept: {doubled}"));
                 }
+                // One mark two sheets tag at one place (an architectural food-service plan's and
+                // the electrical plan's) is one connection, the electrical plan's (Q6880).
+                let electrical_sheet = |sheet: &str| {
+                    let number = sheet.split('/').next().unwrap_or(sheet);
+                    job.sheet_regions
+                        .iter()
+                        .find(|r| r.number.eq_ignore_ascii_case(number))
+                        .map_or_else(|| number.trim().to_ascii_uppercase().starts_with('E'), |r| r.discipline.eq_ignore_ascii_case("E"))
+                };
+                let across = one_connection_across_sheets(&mut out, SAME_CONNECTION_ACROSS_SHEETS_FT * upf_dev, &electrical_sheet);
+                if !across.is_empty() {
+                    progress_line(&format!("  equipment connections two sheets tag at one place, one kept: {}", across.len()));
+                    for (gone, kept, sheet) in &across {
+                        let why = format!("one equipment connection tagged on two sheets: {sheet}'s copy kept");
+                        fate(job, gone, MarkFate::duplicate("equipment connection", kept, &why));
+                    }
+                }
                 // A fixture both an enlarged plumbing plan and the floor's plan tag is one fixture.
                 let near = DUPLICATE_FIXTURE_FT * upf_dev;
                 // (And one tag in one unit from two sheets, the enlarged plan's and the floor's,
@@ -3215,6 +3232,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // every run, before the build lays the trades' pieces out. The window details and approved
     // window submittals too: each window's frame depth and plane (Q6828).
     layer_documents_step(s, job)?;
+    // What a general note calls for at every exposed corner (Q6869: corner guards), before the
+    // build lays the specialties out.
+    corner_documents_step(s, job)?;
     // Whose work each element is (Q6167): the notes, specifications and submittals read for who
     // furnishes and installs what another trade may own, the fire alarm devices given their kinds
     // by the legends. Before the build: its pieces leave out a box that isn't ours.

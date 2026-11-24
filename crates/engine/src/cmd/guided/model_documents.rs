@@ -2490,6 +2490,96 @@ pub(super) fn layer_documents_step(s: &mut Session, job: &GuidedJob) -> Result<(
     Ok(())
 }
 
+/// The notes that call for an item at every exposed corner (Q6869: `PROVIDE … CORNER GUARDS AT
+/// ALL EXPOSED CORNERS`) and for a rail on the walls of a room type (Q6914: `BUMPER ON WALLS IN
+/// CORRIDOR`), read off the plans of the disciplines the rules name (each plan's note covers its
+/// levels; a finish plan's general notes also the floors no finish plan is drawn for) and off
+/// their sheets that aren't plans (a general sheet's covers every level), and kept in the spec
+/// (`trades.corner_notes`, `trades.wall_notes`) for the specialties' layout. Read every run (a
+/// resumed job's spec may predate the reader).
+pub(super) fn corner_documents_step(s: &mut Session, job: &GuidedJob) -> Result<()> {
+    use super::tradeatoms::{corners, wallnotes};
+    let t = web_time::Instant::now();
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(()) };
+    let r = super::tradeatoms::Rules::default();
+    let discs = r.words("specialties.corner_note_disciplines");
+    let is_disc = |d: &str| discs.iter().any(|x| x.eq_ignore_ascii_case(d));
+    let finish_words = r.words("specialties.wall_rail_finish_plan_words");
+    let is_finish_plan = |title: &str| {
+        let t = title.to_ascii_uppercase();
+        finish_words.iter().any(|w| t.contains(w.as_str()))
+    };
+    let mut docs = corners::Docs::default();
+    let mut rails = wallnotes::Docs::default();
+    // The levels the set's finish plans are of.
+    let mut finish_levels: Vec<String> = Vec::new();
+    let (mut plans, mut others) = (0usize, 0usize);
+    // Each plan sheet once (its views share its notes), its notes over every building level its
+    // views are of.
+    {
+        let d = s.doc()?;
+        let refs: Vec<super::printmep::SheetRef> = job_sheet_refs(job).into_iter().filter(|x| is_disc(&x.discipline) && x.is_plan()).collect();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for x in refs.iter().take(MAX_STRUCTURAL_PLANS * 4) {
+            if !seen.insert(x.number.to_ascii_uppercase()) {
+                continue;
+            }
+            let mut levels: Vec<String> = Vec::new();
+            for v in refs.iter().filter(|v| v.number.eq_ignore_ascii_case(&x.number) && v.builds()) {
+                for code in std::iter::once(&v.level).chain(&v.levels) {
+                    if !super::printmep::building_level(code) {
+                        continue;
+                    }
+                    let name = super::printmep::level_name(code);
+                    let level = sp.levels.iter().find(|l| same_level_name(&l.name, &name)).map_or(name, |l| l.name.clone());
+                    if !levels.iter().any(|l| l.eq_ignore_ascii_case(&level)) {
+                        levels.push(level);
+                    }
+                }
+            }
+            if levels.is_empty() {
+                continue;
+            }
+            let whole = super::printmep::SheetRef { view: None, ..x.clone() };
+            let sub = super::printmep::sheet_drawing(d, &whole);
+            let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
+            plans += 1;
+            docs.extend(corners::read_notes(&x.number, &levels, &texts, &r));
+            let finish_plan = x.kind == "plan" && is_finish_plan(&x.title);
+            if finish_plan {
+                for l in &levels {
+                    if !finish_levels.iter().any(|f| f.eq_ignore_ascii_case(l)) {
+                        finish_levels.push(l.clone());
+                    }
+                }
+            }
+            rails.extend(wallnotes::read_notes(&x.number, &levels, finish_plan, &texts, &r));
+        }
+    }
+    // The general sheets and the disciplines' other sheets: every level.
+    let cap = r.num("specialties.corner_note_max_pages", 12.0).clamp(0.0, 60.0) as usize;
+    let rank = |_: &str, d: &str, _: &str, _: &str| is_disc(d).then_some(0u8);
+    for (number, d) in sheet_pages_ranked(job, &rank, false, cap, &BTreeSet::new()) {
+        others += 1;
+        let texts = cadaddy_mepfix::sheet_facts::texts(&d);
+        docs.extend(corners::read_notes(&number, &[], &texts, &r));
+        rails.extend(wallnotes::read_notes(&number, &[], false, &texts, &r));
+    }
+    // A finish plan's general notes cover the floors no finish plan is drawn for.
+    let building: Vec<String> = sp.levels.iter().filter(|l| !super::wallgen::roof_level(&sp.levels, &l.name)).map(|l| l.name.clone()).collect();
+    rails.cover_undrawn_floors(&building, &finish_levels, &r.source_text("specialties.wall_rail_finish_plan_source"));
+    progress_line(&format!(
+        "  notes for every exposed corner and on the walls of a room type ({plans} plans, {others} other sheets read): {}; {} ({:.1} s)",
+        docs.summary(),
+        rails.summary(),
+        t.elapsed().as_secs_f64()
+    ));
+    docs.store(&mut sp);
+    rails.store(&mut sp);
+    s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    Ok(())
+}
+
 pub(super) fn roof_documents(s: &mut Session, job: &GuidedJob) -> Result<Value> {
     let (mut sp, true) = super::bspec::current(s, "bim_build")? else { return Ok(Value::Null) };
     let roofs: Vec<String> = sp.levels.iter().filter(|l| super::wallgen::roof_level(&sp.levels, &l.name)).map(|l| l.name.clone()).collect();

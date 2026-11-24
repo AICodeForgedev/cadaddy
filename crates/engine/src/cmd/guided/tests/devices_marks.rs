@@ -3462,3 +3462,133 @@ fn a_low_voltage_set_numbered_in_the_landscape_series_reads_its_devices_on_each_
     let before = build(false);
     assert!(before.placed.is_empty(), "{:#?}", before.placed);
 }
+
+/// Q6880 (fix-foodservice-rows-without-power-connected): an architectural food-service plan's
+/// equipment schedule lists a dishwasher, a work table and a sink with no electrical data (their
+/// category, size, maker and model) and a fryer with its voltage and load. Its marks are on the
+/// plan. Only an electrical sheet makes a no-data row's mark a connection: the electrical plan
+/// draws the dishwasher's mark on the level (that copy is the connection, the architectural
+/// copy none), a panel schedule names the sink's (the architectural copy is its connection), and
+/// the work table's mark is on no electrical sheet (the equipment, no connection). The fryer's
+/// row carries its electrical data: its mark is a connection where the architecture draws it.
+#[test]
+fn an_equipment_rows_mark_is_a_connection_only_with_electrical_data_or_an_electrical_sheet() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [
+        {"number": "QA-1", "discipline": "A", "sheet_type": "plan", "level": "1"},
+        {"number": "QE-1", "discipline": "E", "sheet_type": "plan", "level": "1"},
+        {"number": "QE-2", "discipline": "E", "sheet_type": "schedule"}
+    ]}));
+    job.sheets_loaded = true;
+    let span = |s: &mut crate::Session, job: &mut GuidedJob, number: &str, texts: &[(&str, f64, f64, f64)], marks: &[(&str, f64, f64)]| {
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        add_sheet(s, texts, marks);
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: number.into(), lo, hi });
+    };
+    let arch = [
+        ("KITCHEN EQUIPMENT PLAN", 300.0, 900.0, 8.0),
+        ("FOOD SERVICE EQUIPMENT SCHEDULE", 600.0, 800.0, 8.0),
+        ("K10", 600.0, 780.0, 5.0),
+        ("DISHWASHER, UNDERCOUNTER", 640.0, 780.0, 5.0),
+        ("MAKER ONE", 760.0, 780.0, 5.0),
+        ("K20", 600.0, 768.0, 5.0),
+        ("TABLE, WORK; 30 X 72", 640.0, 768.0, 5.0),
+        ("MAKER TWO", 760.0, 768.0, 5.0),
+        ("K30", 600.0, 756.0, 5.0),
+        ("FRYER, COUNTERTOP", 640.0, 756.0, 5.0),
+        ("208V 1PH", 760.0, 756.0, 5.0),
+        ("5.6 KW", 820.0, 756.0, 5.0),
+        ("K40", 600.0, 744.0, 5.0),
+        ("SINK, SCULLERY, 3 COMPARTMENTS", 640.0, 744.0, 5.0),
+        ("MAKER TWO", 760.0, 744.0, 5.0),
+    ];
+    let arch_marks = [("K10", 100.0, 300.0), ("K20", 160.0, 300.0), ("K20", 220.0, 300.0), ("K30", 280.0, 300.0), ("K40", 340.0, 300.0)];
+    span(&mut s, &mut job, "QA-1", &arch, &arch_marks);
+    job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("QA-1", "1", "A", "plan", 0.0) });
+    // The electrical plan draws the dishwasher's mark; its schedules sheet's panel schedule names
+    // the sink's load.
+    // It also tags three items of its own kitchen schedule by their numbers (`K51` for item 51),
+    // and the dishwasher's (`K10`, item 10, its volts there).
+    let e1_marks = [("K10", 2100.0, 300.0), ("K51", 2200.0, 300.0), ("K52", 2260.0, 300.0), ("K53", 2320.0, 300.0)];
+    span(&mut s, &mut job, "QE-1", &[("POWER PLAN", 2300.0, 900.0, 8.0)], &e1_marks);
+    job.sheet_regions.push(SheetRegion { rect: [2000.0, 0.0, 3000.0, 1000.0], ..region("QE-1", "1", "E", "plan", 2000.0) });
+    let mut e2 = vec![("PANEL Q1", 4100.0, 600.0, 5.0), ("K40 - BOOSTER SINK HEATER", 4100.0, 580.0, 5.0)];
+    e2.extend([("KITCHEN ELECTRICAL SCHEDULE", 4400.0, 900.0, 10.0), ("ITEM", 4300.0, 880.0, 4.0)]);
+    for (i, (k, d)) in
+        [("10", "DISHWASHER 30 120/208 1"), ("51", "HOT WELL 1.2 120 1 5-15P"), ("52", "MIXER 2.1 115 1 5-15P"), ("53", "COOLER 5 115 1 5-15P")]
+            .into_iter()
+            .enumerate()
+    {
+        let y = 860.0 - 20.0 * i as f64;
+        e2.push((k, 4300.0, y, 4.0));
+        e2.push((d, 4330.0, y, 4.0));
+    }
+    span(&mut s, &mut job, "QE-2", &e2, &[]);
+    job.sheet_regions.push(SheetRegion { rect: [4000.0, 0.0, 5000.0, 1000.0], ..region("QE-2", "", "E", "schedule", 4000.0) });
+    let census = device_census(&s, &job, &[], &[]);
+    let of = |tag: &str, sheet: &str| census.placed.iter().filter(|d| d.tag == tag && d.sheet == sheet).collect::<Vec<_>>();
+    let kinds: Vec<(String, String, String)> = census.placed.iter().map(|d| (d.tag.clone(), d.sheet.clone(), d.kind.clone())).collect();
+    assert!(of("K20", "QA-1").is_empty(), "a work table's mark on no electrical sheet is no connection: {kinds:?}");
+    assert!(of("K10", "QA-1").is_empty(), "the electrical plan's copy is the connection: {kinds:?}");
+    assert!(of("K10", "QE-1").len() == 1 && of("K10", "QE-1").iter().all(|d| d.kind == "equipment connection"), "{kinds:?}");
+    assert!(
+        of("K40", "QA-1").len() == 1 && of("K40", "QA-1").iter().all(|d| d.kind == "equipment connection"),
+        "listed on an electrical sheet: {kinds:?}"
+    );
+    assert!(
+        of("K30", "QA-1").len() == 1 && of("K30", "QA-1").iter().all(|d| d.kind == "equipment connection"),
+        "its row's electrical data: {kinds:?}"
+    );
+    for m in ["K51", "K52", "K53"] {
+        assert!(
+            of(m, "QE-1").len() == 1
+                && of(m, "QE-1").iter().all(|d| d.kind == "equipment connection" && d.kind_source.starts_with("QE-2 KITCHEN ELECTRICAL SCHEDULE")),
+            "an item of the electrical schedule by its number: {kinds:?}"
+        );
+    }
+    assert!(
+        of("K10", "QE-1").iter().all(|d| d.kind_source.starts_with("QE-2 KITCHEN ELECTRICAL SCHEDULE: K10 DISHWASHER 30")),
+        "{:?}",
+        of("K10", "QE-1")
+    );
+    assert_eq!(census.not_device.get(UNPOWERED_ROW_WHY), Some(&2), "{:?}", census.not_device);
+    assert_eq!(census.not_device.get(UNPOWERED_ROW_DRAWN_WHY), Some(&1), "{:?}", census.not_device);
+}
+
+/// Q6880: two sheets' copies of one equipment connection within 3 ft are one, the electrical
+/// sheet's kept with its place (a circuit only the other carried taken over); a copy farther off,
+/// another mark, or two copies on one sheet (a schedule's quantity of 2) stay.
+#[test]
+fn one_equipment_connection_per_mark_and_spot_across_sheets() {
+    let dv = |sheet: &str, tag: &str, at: [f64; 2], circuit: &str, handle: &str| super::super::readers::ReadDevice {
+        tag: tag.into(),
+        at,
+        sheet: sheet.into(),
+        level: "1".into(),
+        circuit: circuit.into(),
+        handle: handle.into(),
+        kind: "equipment connection".into(),
+        ..super::super::readers::ReadDevice::default()
+    };
+    let mut devices = vec![
+        dv("QA-1", "K10", [100.0, 100.0], "Q1-3", "a1"),
+        dv("QE-1", "K10", [106.0, 100.0], "", "e1"),
+        dv("QA-1", "K23", [300.0, 100.0], "", "a2"),
+        dv("QA-1", "K23", [310.0, 100.0], "", "a3"),
+        dv("QE-1", "K23", [302.0, 100.0], "", "e2"),
+        dv("QA-1", "K31", [500.0, 100.0], "", "a4"),
+        dv("QE-1", "K31", [600.0, 100.0], "", "e3"),
+    ];
+    let electrical = |sheet: &str| sheet.starts_with("QE");
+    let gone = one_connection_across_sheets(&mut devices, 3.0 * 12.0, &electrical);
+    let left: Vec<&str> = devices.iter().map(|d| d.handle.as_str()).collect();
+    assert_eq!(left, ["e1", "a3", "e2", "a4", "e3"], "{gone:?}");
+    assert!(gone.iter().any(|(g, k, sh)| g == "a1" && k == "e1" && sh == "QE-1") && gone.iter().any(|(g, k, _)| g == "a2" && k == "e2"), "{gone:?}");
+    assert_eq!(
+        devices.first().map(|d| (d.at, d.circuit.as_str())),
+        Some(([106.0, 100.0], "Q1-3")),
+        "the electrical copy's place, the other's circuit"
+    );
+}

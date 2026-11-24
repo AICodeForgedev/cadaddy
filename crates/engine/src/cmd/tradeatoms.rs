@@ -58,6 +58,7 @@ use crate::{Result, Session};
 mod assemblies;
 mod bearings;
 mod ceilboard;
+pub(crate) mod corners;
 pub(crate) mod details;
 mod docs;
 mod finishfollow;
@@ -72,8 +73,10 @@ mod rooms;
 mod scope;
 pub(crate) mod sections;
 pub(crate) mod shear;
+mod stairframe;
 mod standin;
 mod wallfollow;
+pub(crate) mod wallnotes;
 mod wallpacks;
 mod walls;
 
@@ -857,7 +860,9 @@ fn lay(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&BTreeSet
 fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&BTreeSet<String>>, focus: Option<Focus>) -> (Batch, Value) {
     let want = |t: &str| only.is_none_or(|o| o.contains(t));
     let mut batch = Batch::default();
-    let mut ctx = Ctx::new(d, sp, want("framing"));
+    // What stands in the walls is looked up for the stud layout, and for the covering's cut-outs
+    // (Q6865).
+    let mut ctx = Ctx::new(d, sp, want("framing") || want("cladding"));
     let floors = focus.as_ref().is_none_or(|f| !f.skip_floors);
     ctx.focus = focus;
     if want("framing") || want("drywall") || want("insulation") || want("masonry") || want("cladding") || want("finishes") {
@@ -878,6 +883,9 @@ fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&
     }
     if want("openings") || want("firestopping") {
         openings::lay_out(d, sp, rules, &ctx, &mut batch, &want);
+    }
+    if want("openings") && want("specialties") {
+        rooms::one_threshold_a_door(&mut batch);
     }
     // What the legends and typical details say of the layers, over the type's defaults (Q6780).
     details::apply(d, sp, rules, &ctx, &mut batch, &want);

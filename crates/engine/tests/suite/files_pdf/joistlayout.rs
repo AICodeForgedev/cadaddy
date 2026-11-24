@@ -85,6 +85,11 @@ fn storey(s: &mut Session, ox: f64) {
 }
 
 fn building() -> Session {
+    building_with(None)
+}
+
+/// The building, with `stair` (a building spec stair) on its lower storey when given.
+fn building_with(stair: Option<Value>) -> Session {
     let mut s = Session::new();
     let mut levels = Vec::new();
     for (i, name) in ["1", "2"].iter().enumerate() {
@@ -94,11 +99,14 @@ fn building() -> Session {
             json!({"name": name, "elevation_ft": i as f64 * 10.0, "height_ft": 10, "ceiling_ft": 9, "region": [ox - 100.0, -100, ox + 1600.0, 900]}),
         );
     }
-    let spec = json!({
+    let mut spec = json!({
         "version": 1, "units_per_foot": 12, "stack": true, "levels": levels,
         "layers": [{"layer": "A-WALL", "role": "wall", "wall_type": "X1"}],
         "wall_types": [{"name": "X1", "thickness_in": 7.25, "from": "pairs"}],
     });
+    if let Some(st) = stair {
+        spec["stairs"] = json!([st]);
+    }
     s.execute("bspec.set", &json!({"replace": true, "spec": spec})).unwrap();
     s.execute("model.build", &json!({})).unwrap();
     s
@@ -187,10 +195,21 @@ fn layout_pdf() -> (Vec<u8>, Drawn) {
 
 /// A colour the layout draws the members it leaves to others in.
 const OTHERS: u8 = 1;
+/// The colours of the stair's stringers and its landing's framing (Q6864).
+const STRINGER: u8 = 4;
+const LANDING: u8 = 5;
+const POST: u8 = 2;
 
 /// The upper floor's layout as a PDF; with `by_others`, also two 2-ply 2x12 ledgers along the
 /// south corridor wall in another colour, labelled as by others (Q6742).
 fn layout_pdf_with(by_others: bool) -> (Vec<u8>, Drawn) {
+    layout_pdf_opts(by_others, false)
+}
+
+/// The upper floor's layout as a PDF; with `stair`, the second bay's south joists leave the
+/// stair's well open and the layout draws the stair's framing in it (Q6864): three stringers
+/// along each flight of [`STAIR`] and its landing's rims and joists.
+fn layout_pdf_opts(by_others: bool, stair: bool) -> (Vec<u8>, Drawn) {
     let mut d = Drawing::new_imperial();
     let mut n = Drawn::default();
     let h = 0.045;
@@ -205,8 +224,11 @@ fn layout_pdf_with(by_others: bool) -> (Vec<u8>, Drawn) {
         for (y0, y1) in sides {
             let mut y = y0;
             while y < y1 - 0.5 {
-                member(&mut d, JOIST, [w[0] + 0.05, y], [w[1] - 0.05, y], 2.5);
-                n.joists += 1;
+                let well = stair && w[0] > 12.0 && w[0] < 13.0 && y0 < 2.0 && (4.0..=16.5).contains(&y);
+                if !well {
+                    member(&mut d, JOIST, [w[0] + 0.05, y], [w[1] - 0.05, y], 2.5);
+                    n.joists += 1;
+                }
                 y += 2.0;
             }
             // Its label in the bay, turned with the sheet.
@@ -248,10 +270,29 @@ fn layout_pdf_with(by_others: bool) -> (Vec<u8>, Drawn) {
         }
         text(&mut d, paper([4.0, CORRIDOR_FT[0] + 0.1]), "(2) 2X12 BY OTHERS", h, quarter);
     }
+    if stair {
+        let ft = |v: f64| v / 12.0;
+        for x in [183.5, 204.0, 224.5, 231.5, 252.0, 272.5] {
+            member(&mut d, STRINGER, [ft(x), ft(60.0)], [ft(x), ft(148.0)], 1.75);
+        }
+        for x in [214.0, 262.0] {
+            text(&mut d, paper([ft(x), ft(100.0)]), "ST1", h, quarter);
+        }
+        for y in [149.0, 191.0] {
+            member(&mut d, LANDING, [ft(182.0), ft(y)], [ft(274.0), ft(y)], 1.75);
+        }
+        for x in [194.0, 218.0, 242.0, 266.0] {
+            member(&mut d, LANDING, [ft(x), ft(150.5)], [ft(x), ft(189.5)], 1.75);
+        }
+        text(&mut d, paper([ft(230.0), ft(176.0)]), "LF1", h, quarter);
+        // A post under the landing's outer rim.
+        member(&mut d, POST, [ft(228.0 - 1.75), ft(191.0)], [ft(228.0 + 1.75), ft(191.0)], 3.5);
+        text(&mut d, paper([ft(228.0), ft(196.0)]), "PC2", h, 0.0);
+    }
     // Heading, scale note and material table.
     text(&mut d, [1.0, 20.5], "2ND FLOOR FRAMING", 0.27, 0.0);
     text(&mut d, [18.5, 20.5], "Scale 1/8 inch : 1 ft.", 0.09, 0.0);
-    let rows: Vec<(&str, Vec<[String; 7]>)> = vec![
+    let mut rows: Vec<(&str, Vec<[String; 7]>)> = vec![
         ("Floor I-Joists", vec![["JA1".into(), "XJ 40".into(), "2.5".into(), "16".into(), String::new(), n.joists.to_string(), "14-0-0".into()]]),
         (
             "LVL Beams",
@@ -264,6 +305,17 @@ fn layout_pdf_with(by_others: bool) -> (Vec<u8>, Drawn) {
         ),
         ("Column", vec![["PC1".into(), "GLULAM COLUMN".into(), "5.25".into(), "5.25".into(), String::new(), "2".into(), "9-0-0".into()]]),
     ];
+    if stair {
+        rows.push((
+            "LSL Stair Stringers",
+            vec![["ST1".into(), "1.75 LSL".into(), "1.75".into(), "11.875".into(), String::new(), "6".into(), "10-0-0".into()]],
+        ));
+        rows.push((
+            "LVL Landing Framing",
+            vec![["LF1".into(), "1.75 LVL".into(), "1.75".into(), "9.5".into(), String::new(), "6".into(), "8-0-0".into()]],
+        ));
+        rows.push(("Landing Column", vec![["PC2".into(), "PSL POST".into(), "3.5".into(), "3.5".into(), String::new(), "1".into(), "6-0-0".into()]]));
+    }
     let cols = [0.0, 0.5, 2.6, 3.3, 4.0, 4.6, 5.3];
     let heads = ["Label", "Description", "Width", "Depth", "Plies", "Pcs", "Length"];
     let mut y = 19.5;
@@ -787,5 +839,175 @@ fn members_the_layout_marks_by_others_are_built_as_its_label_says() {
         .collect();
     assert_eq!(others.len(), 2, "{others:?}; {notes}");
     assert!(others.iter().all(|t| t.contains("2X12") && t.contains("11 1/4")), "{others:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ─── Q6864: the stair's framing the layout draws ───────────────────────────
+//
+// A switchback stair in the second bay's south side climbs from the lower floor to the upper
+// one: two 8-tread runs of 11" side by side, 44" wide, a 44" landing between, 18 risers over the
+// 10' storey. The upper floor's layout leaves its well open and draws its framing: three
+// stringers along each flight and the landing's rims and joists. Before, every one of them was
+// laid flat at the upper floor's joist depth, in the headroom of the flight under it.
+
+/// The stair, drawing inches on the lower storey's plan.
+const STAIR: &str = r#"{"name": "STAIR 1", "level": "1", "width_in": 44, "confirmed": true,
+    "runs": [{"from": [204, 60], "to": [204, 148], "treads": 8}, {"from": [252, 148], "to": [252, 60], "treads": 8}]}"#;
+/// The stair's riser, inches.
+const RISER: f64 = 120.0 / 18.0;
+
+/// The building with the stair, its upper floor's layout read.
+fn stair_building(dir: &std::path::Path) -> Session {
+    let mut s = building_with(Some(serde_json::from_str::<Value>(STAIR).unwrap()));
+    let (pdf, _) = layout_pdf_opts(false, true);
+    std::fs::write(dir.join("Submittal 061750-1 Sample I-Joist Layout.pdf"), pdf).unwrap();
+    s.execute("bim.atoms.docs", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    s
+}
+
+/// The stair's plan offset in the model (its body's lowest corner against the plan's).
+fn stair_offset(s: &Session) -> [f64; 2] {
+    let d = s.doc().unwrap();
+    let e = d.model.iter().find(|e| e.common.xdata.get(1).is_some_and(|t| t.value == "stair")).expect("the stair is built");
+    let cadaddy_engine::doc::EntityKind::Mesh(m) = &e.kind else { panic!("a mesh") };
+    let lo = m.vertices.iter().fold([f64::INFINITY; 2], |l, v| [l[0].min(v.x), l[1].min(v.y)]);
+    [lo[0] - 182.0, lo[1] - 60.0]
+}
+
+/// The clear headroom's floor over the stair at plan `(x, y)` (drawing inches on its plan): the
+/// line through a flight's nosings or the landing's surface.
+fn walking(x: f64, y: f64) -> Option<f64> {
+    let nosing = |s: f64| (RISER + RISER * s / 11.0).min(9.0 * RISER);
+    if (182.0..=226.0).contains(&x) && (60.0..=148.0).contains(&y) {
+        Some(nosing(y - 60.0))
+    } else if (230.0..=274.0).contains(&x) && (60.0..=148.0).contains(&y) {
+        Some(60.0 + nosing(148.0 - y))
+    } else if (182.0..=274.0).contains(&x) && (148.0..=192.0).contains(&y) {
+        Some(60.0)
+    } else {
+        None
+    }
+}
+
+/// One framing piece over the stair: its plan ends (on the stair's plan), and its underside and
+/// top at each end (inches).
+#[derive(Debug)]
+struct OverStair {
+    a: [f64; 2],
+    b: [f64; 2],
+    bottom: [f64; 2],
+    top: [f64; 2],
+}
+
+/// The upper floor's framing pieces whose middle is over the stair's treads or landing.
+fn over_stair(s: &Session) -> Vec<OverStair> {
+    let off = stair_offset(s);
+    let d = s.doc().unwrap();
+    let mut out = Vec::new();
+    for e in d.model.iter().filter(|e| e.common.xdata.iter().any(|t| t.value.starts_with("part:atom:"))) {
+        let member = ["joist", "beam", "rim", "blocking"].iter().any(|k| e.common.xdata.iter().any(|t| t.value == format!("part:atom:{k}")));
+        if !member || e.common.xdata.get(2).is_none_or(|t| t.value != "2") {
+            continue;
+        }
+        let cadaddy_engine::doc::EntityKind::Mesh(m) = &e.kind else { continue };
+        let pts: Vec<[f64; 3]> = m.vertices.iter().map(|v| [v.x - off[0], v.y - off[1], v.z]).collect();
+        let (lo, hi) = pts.iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(l, h), p| {
+            ([l[0].min(p[0]), l[1].min(p[1]), l[2].min(p[2])], [h[0].max(p[0]), h[1].max(p[1]), h[2].max(p[2])])
+        });
+        let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+        // Sheathing panels over the whole floor are no member.
+        if walking(mid[0], mid[1]).is_none() || (hi[0] - lo[0]).min(hi[1] - lo[1]) > 6.0 {
+            continue;
+        }
+        let along = if hi[0] - lo[0] >= hi[1] - lo[1] { 0 } else { 1 };
+        let ends = [lo[along], hi[along]];
+        let at_end = |i: usize| {
+            let ps: Vec<&[f64; 3]> = pts.iter().filter(|p| (p[along] - ends[i]).abs() < 0.01).collect();
+            (ps.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min), ps.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max))
+        };
+        let (b0, t0) = at_end(0);
+        let (b1, t1) = at_end(1);
+        let mut a = mid;
+        let mut b = mid;
+        a[along] = ends[0];
+        b[along] = ends[1];
+        out.push(OverStair { a, b, bottom: [b0, b1], top: [t0, t1] });
+    }
+    out
+}
+
+/// The pieces that stand in the stair's 80" clear headroom somewhere along them.
+fn in_headroom(pieces: &[OverStair]) -> usize {
+    pieces
+        .iter()
+        .filter(|p| {
+            (1..20).any(|i| {
+                let t = i as f64 / 20.0;
+                let (x, y) = (p.a[0] + (p.b[0] - p.a[0]) * t, p.a[1] + (p.b[1] - p.a[1]) * t);
+                let (lo, hi) = (p.bottom[0] + (p.bottom[1] - p.bottom[0]) * t, p.top[0] + (p.top[1] - p.top[0]) * t);
+                walking(x, y).is_some_and(|z| hi > z + 0.1 && lo < z + 80.0 - 0.1)
+            })
+        })
+        .count()
+}
+
+#[test]
+fn a_stair_s_stringers_slope_along_its_flights_and_its_landing_is_framed_at_its_height() {
+    let _g = serial();
+    real_pdf_reader();
+    let dir = folder("stair");
+    let mut s = stair_building(&dir);
+    let b = s.execute("bim.atoms.build", &json!({"trades": ["framing"]})).unwrap();
+    let notes = b["notes"].to_string();
+    assert!(notes.contains("2: framed as its framing layout draws it"), "{notes}");
+    let pieces = over_stair(&s);
+    let clashes = in_headroom(&pieces);
+    let stringers: Vec<&OverStair> = pieces.iter().filter(|p| (p.a[0] - p.b[0]).abs() < 1.0 && p.b[1] <= 149.0).collect();
+    let landing: Vec<&OverStair> = pieces.iter().filter(|p| p.a[1] >= 148.0).collect();
+    let said = format!("{} members over the stair, {clashes} in its headroom: {pieces:?}; {notes}", pieces.len());
+    assert_eq!((stringers.len(), landing.len()), (6, 6), "{said}");
+    // No member in the 80" clear headroom over a flight's nosings or the landing.
+    assert_eq!(clashes, 0, "{said}");
+    // Each stringer from the surface at its flight's foot to the one at its head, under the
+    // nosings by the floor's 3/4" subfloor.
+    for p in &stringers {
+        let (foot, head) = if p.a[0] < 228.0 { (RISER, 60.0) } else { (60.0 + RISER, 120.0) };
+        let (low, high) = (p.top[0].min(p.top[1]), p.top[0].max(p.top[1]));
+        assert!((low - (foot - 0.75)).abs() < 0.3 && (high - (head - 0.75)).abs() < 0.3, "a stringer along its flight: {p:?}; {said}");
+        assert!(p.bottom[0].min(p.bottom[1]) >= (if p.a[0] < 228.0 { 0.0 } else { 60.0 }) - 0.01, "seated on its foot: {p:?}");
+    }
+    // The landing's rims and joists: their top the landing's 60" less the finish.
+    for p in &landing {
+        assert!(p.top.iter().all(|z| (z - 59.25).abs() < 0.3), "landing framing at its height: {p:?}; {said}");
+    }
+    assert!(notes.contains("13 members the layout draws over STAIR 1 laid as the stair's framing"), "{notes}");
+    assert!(notes.contains("6 landing") && notes.contains("6 stringer") && notes.contains("1 landing post"), "{notes}");
+    // The post under the landing: from the floor under it up to the landing's 9 1/2" framing.
+    let off = stair_offset(&s);
+    let post: Vec<[f64; 2]> = {
+        let d = s.doc().unwrap();
+        d.model
+            .iter()
+            .filter(|e| e.common.xdata.iter().any(|t| t.value == "part:atom:column") && e.common.xdata.get(2).is_some_and(|t| t.value == "2"))
+            .filter_map(|e| {
+                let cadaddy_engine::doc::EntityKind::Mesh(m) = &e.kind else { return None };
+                let near = m.vertices.iter().all(|v| (v.x - off[0] - 228.0).abs() < 3.0 && (v.y - off[1] - 191.0).abs() < 3.0);
+                near.then(|| m.vertices.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |z, v| [z[0].min(v.z), z[1].max(v.z)]))
+            })
+            .collect()
+    };
+    assert_eq!(post.len(), 1, "{post:?}; {notes}");
+    assert!((post[0][0] - 0.0).abs() < 0.3 && (post[0][1] - 49.75).abs() < 0.3, "the post stops under the landing: {post:?}");
+    assert!(!notes.contains("clear headroom over a stair"), "{notes}");
+    // Its place the layout's, its height the stair's: derived by the rule, never inferred.
+    let d = s.doc().unwrap();
+    let tags: Vec<String> = d
+        .model
+        .iter()
+        .filter(|e| e.common.xdata.iter().any(|t| t.value.contains("S-STAIR-FRAMING")))
+        .map(|e| e.common.xdata.iter().map(|t| t.value.clone()).collect::<Vec<_>>().join(" | "))
+        .collect();
+    assert_eq!(tags.len(), 12, "{tags:?}");
+    assert!(tags.iter().all(|t| t.contains("status:derived") && t.contains("Sample I-Joist Layout")), "{tags:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

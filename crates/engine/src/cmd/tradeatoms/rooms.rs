@@ -1,5 +1,6 @@
 //! The rooms' pieces: flooring by each room's finish (pieces by the product's size the
-//! documents give), base by length round the room less its doors, each ceiling's boards (with
+//! documents give), base as runs along its wall faces broken at its doors and at what stands
+//! against its walls ([`base`], Q6866), each ceiling's boards (with
 //! their tape, compound, screws and paint) or its tiles, mains, tees and wall angle, and the
 //! toilet accessories the submittals list, in the rooms they name, and those a print set's
 //! schedules list, with its toilet partitions, in its toilet rooms by their fixtures (Q6798).
@@ -7,7 +8,10 @@
 use super::*;
 
 mod accessories;
+mod actgrid;
+mod base;
 mod membrane;
+mod rails;
 mod zones;
 
 /// Most rooms and ceilings laid out.
@@ -65,6 +69,9 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         .take(MAX_ELEMENTS)
         .collect();
     if want("finishes") {
+        let base_rules = base::BaseRules::of(r);
+        let base_walls = accessories::walls(d);
+        let base_standing = base::standing(d, &base_rules);
         let piece_sf = r.facts_of("finishes.flooring_piece_sf").filter_map(|f| f.number.map(|n| (f.clone(), n))).collect::<Vec<_>>();
         for rm in ctx.rooms.iter().take(MAX_ROOMS).filter(|rm| ctx.lays_room(rm.handle)) {
             let label = Ctx::room_label(rm);
@@ -115,13 +122,11 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             }
             p.custom = Some(plate(&rm.outline, rm.z, 0.25 * k));
             batch.push(p);
-            // Base round the room on its wall faces: its outline less what is in its doors'
-            // openings and swings (a door between two rooms comes off both).
-            let per = perimeter(&rm.outline);
-            let here: Vec<&DoorZone> = doors.iter().filter(|(lv, _)| lv.eq_ignore_ascii_case(&rm.level)).map(|(_, z)| z).collect();
-            let cut = base_cut(&rm.outline, &here, upf).min(per);
-            let len = ((per - cut) / upf).max(0.0);
-            if len > 0.5 {
+            // Base as runs along its wall faces: broken at its doors' openings and swings (a door
+            // between two rooms in both), where nothing faces it, and where something fixed stands
+            // against the wall (Q6866).
+            let laid = base_of(d, rm, &doors, &base_walls, &base_standing, &base_rules, upf);
+            if laid.length() / upf > 0.5 {
                 let base_room = sp
                     .rooms
                     .iter()
@@ -133,21 +138,58 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
                     continue;
                 }
                 let base_doc = base_room.and_then(|x| x.finishes_source.clone()).unwrap_or_else(|| "the room finish schedule's base".into());
+                let scheduled = base_item.is_some();
                 let (item, src) = match base_item {
                     Some(b) => (b, Source::from_doc(SourceKind::Schedule, &base_doc)),
-                    None => (
-                        format!("{} {}", inches_text(r.num("finishes.base_height_in", 4.0)), r.text("finishes.base_item")),
-                        r.source("finishes.base_height_in"),
-                    ),
+                    None => (format!("{} {}", inches_text(base_rules.height_in), r.text("finishes.base_item")), r.source("finishes.base_height_in")),
                 };
-                let mut b = Piece::new("finishes", "base", item, &rm.level, src);
-                b.host = Some(rm.handle);
-                b.room = label.clone();
-                b.length_ft = len;
-                b = b.computed("doors_less_ft", num_text(cut / upf));
-                let c = centroid(&rm.outline);
-                b.blocks.push(marker(c, 2.0 * k, rm.z, 4.0 * k));
-                batch.push(b);
+                // Its height: the scheduled base's (`6" RUBBER BASE`), else the rules'.
+                let (height_in, height_src) = match super::super::finishsched::base_height_in(&item) {
+                    Some(h) if scheduled => (h, src.clone()),
+                    _ => (base_rules.height_in, r.source("finishes.base_height_in")),
+                };
+                let t = base_rules.thick_in * k;
+                let behind = laid.behind.iter().map(|(w, l)| format!("{w} {}", num_text(*l / upf))).collect::<Vec<_>>().join("; ");
+                let basis = format!(
+                    "{} base along the room's wall faces at the floor: its perimeter {} ft less its doors {} ft, what stands against its walls {} ft{}, sides with no wall face or too short to lay {} ft and its butt joints at inside corners {} ft ({})",
+                    if scheduled { "the scheduled" } else { "the rules'" },
+                    num_text(laid.perimeter / upf),
+                    num_text(laid.doors / upf),
+                    num_text(laid.behind_total() / upf),
+                    if behind.is_empty() { String::new() } else { format!(" ({behind})") },
+                    num_text((laid.open + laid.short) / upf),
+                    num_text(laid.butt / upf),
+                    base_rules.why,
+                );
+                let n = laid.runs.len();
+                for (i, run) in laid.runs.iter().enumerate() {
+                    let mut b = Piece::new("finishes", "base", item.clone(), &rm.level, src.clone());
+                    b.host = Some(rm.handle);
+                    b.room = label.clone();
+                    b.length_ft = run.a.dist(run.b) / upf;
+                    b.touches = run.walls.clone();
+                    b = b
+                        .computed("run", format!("{} of {n}", i + 1))
+                        .computed("ends", run.ends.join(" / "))
+                        .with("height_in", num_text(height_in), height_src.clone())
+                        .with("thick_in", num_text(base_rules.thick_in), r.source("finishes.base_thick_in"))
+                        .computed("room_perimeter_ft", num_text(laid.perimeter / upf))
+                        .computed("doors_less_ft", num_text(laid.doors / upf))
+                        .computed("behind_less_ft", num_text(laid.behind_total() / upf))
+                        .computed("open_less_ft", num_text((laid.open + laid.short) / upf))
+                        .computed("butt_less_ft", num_text(laid.butt / upf));
+                    if !behind.is_empty() {
+                        b = b.computed("behind", behind.clone());
+                    }
+                    if scheduled {
+                        b.derived = Some(basis.clone());
+                    } else {
+                        b.inferred = Some(basis.clone());
+                    }
+                    let off = run.n * (t / 2.0);
+                    b.blocks.push(Block::new(run.a + off, run.b + off, t, rm.z, rm.z + height_in * k));
+                    batch.push(b);
+                }
             }
         }
     }
@@ -157,7 +199,47 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     if want("specialties") {
         accessories(d, sp, r, ctx, batch, k);
         fixture_parts(d, sp, r, ctx, batch, k);
+        // What a general note calls for at every exposed corner (Q6869).
+        super::corners::lay_out(d, sp, r, ctx, batch);
+        // What a general finish note calls for on the walls of a room type (Q6914).
+        rails::lay_out(d, sp, r, ctx, batch, &doors, upf);
     }
+}
+
+/// The base round a room ([`base::lay`]): its level's `doors`, the wall faces by it of `walls`
+/// (by level, lower case), what of `standing` stands by it, and its body's floor.
+fn base_of(
+    d: &Drawing,
+    rm: &RoomEl,
+    doors: &[(String, DoorZone)],
+    walls: &BTreeMap<String, Vec<accessories::Wall>>,
+    standing: &[base::Standing],
+    br: &base::BaseRules,
+    upf: f64,
+) -> base::Laid {
+    let here: Vec<&DoorZone> = doors.iter().filter(|(lv, _)| lv.eq_ignore_ascii_case(&rm.level)).map(|(_, z)| z).collect();
+    let level = rm.level.to_ascii_lowercase();
+    let (lo, hi) = rm.outline.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |a, p| {
+        (Vec2::new(a.0.x.min(p.x), a.0.y.min(p.y)), Vec2::new(a.1.x.max(p.x), a.1.y.max(p.y)))
+    });
+    let m = upf;
+    let faces: Vec<base::FaceLine> = walls
+        .get(&level)
+        .into_iter()
+        .flatten()
+        .map(|w| w.line())
+        .map(|(a, u, len, wall, z0, z1)| base::FaceLine { a, u, len, wall, z0, z1 })
+        .filter(|f| {
+            let e = f.a + f.u * f.len;
+            f.a.x.min(e.x) <= hi.x + m && f.a.x.max(e.x) >= lo.x - m && f.a.y.min(e.y) <= hi.y + m && f.a.y.max(e.y) >= lo.y - m
+        })
+        .collect();
+    let standing: Vec<&base::Standing> = standing.iter().filter(|x| x.level == level && x.near(lo, hi, m)).collect();
+    let region = d.model.get(rm.handle).and_then(|e| match &e.kind {
+        EntityKind::Mesh(m) => base::Region::of(m),
+        _ => None,
+    });
+    base::lay(&rm.outline, &here, &faces, &standing, region.as_ref(), rm.z, br, upf)
 }
 
 /// What comes with the rooms' tubs and showers (Q6850): a unit's own walls, a curtain set
@@ -173,6 +255,13 @@ fn fixture_parts(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &m
     batch.checks.insert("fixture_parts".into(), v);
     let v = accessories::unitfinish::unit_codes(d, sp, ctx, &among, batch, k);
     batch.checks.insert("unit_codes".into(), v);
+}
+
+/// One threshold an opening (Q6914): a finish plan's threshold code at a door whose hardware set
+/// holds one marks the set's ([`accessories::unitfinish::one_threshold_a_door`]). After the
+/// openings are laid.
+pub(super) fn one_threshold_a_door(batch: &mut Batch) {
+    accessories::unitfinish::one_threshold_a_door(batch);
 }
 
 /// How far past its wall's half thickness a room's outline may lie in a door's opening and still
@@ -262,14 +351,6 @@ impl DoorZone {
             })
     }
 
-    /// The fallback for a door with no recorded opening or swing: its width, when its box's middle
-    /// is within a foot of a side of the room's `outline`.
-    fn boxed_cut(&self, outline: &[Vec2], upf: f64) -> f64 {
-        let n = outline.len();
-        let near = (0..n).filter_map(|i| Some((*outline.get(i)?, *outline.get((i + 1) % n)?))).any(|(a, b)| seg_dist(self.boxed.0, a, b) < 1.0 * upf);
-        if near { self.boxed.1 } else { 0.0 }
-    }
-
     /// A box round the door's zone: `[x0, y0, x1, y1]`.
     fn extent(&self, upf: f64) -> [f64; 4] {
         let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -287,47 +368,12 @@ impl DoorZone {
 }
 
 /// The length of a room's `outline` in the zones of its level's `doors` (`upf`: units per foot),
-/// and the widths of the doors with no recorded zone whose box is by it: what the base round the
-/// room leaves out.
+/// and the widths of the doors with no recorded zone by it: what the base round the room leaves
+/// out at its doors.
+#[cfg(test)]
 fn base_cut(outline: &[Vec2], doors: &[&DoorZone], upf: f64) -> f64 {
-    let n = outline.len();
-    let sides: Vec<(Vec2, Vec2)> = (0..n).filter_map(|i| Some((*outline.get(i)?, *outline.get((i + 1) % n)?))).collect();
-    let fallback: f64 = doors.iter().filter(|z| !z.recorded()).map(|z| z.boxed_cut(outline, upf)).sum();
-    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for p in outline {
-        (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
-    }
-    let zones: Vec<(&DoorZone, [f64; 4])> = doors
-        .iter()
-        .filter(|z| z.recorded())
-        .map(|z| (*z, z.extent(upf)))
-        .filter(|(_, e)| e[0] <= x1 && e[2] >= x0 && e[1] <= y1 && e[3] >= y0)
-        .collect();
-    if zones.is_empty() {
-        return fallback;
-    }
-    let total: f64 = sides.iter().map(|(a, b)| a.dist(*b)).filter(|l| l.is_finite()).sum();
-    let step = (BASE_STEP_IN * upf / 12.0).max(total / MAX_BASE_STEPS as f64);
-    if !(step.is_finite() && step > 0.0) {
-        return fallback;
-    }
-    let mut cut = 0.0;
-    for (a, b) in sides {
-        let l = a.dist(b);
-        if !(l.is_finite() && l > 1e-12) {
-            continue;
-        }
-        let (sx0, sy0, sx1, sy1) = (a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
-        let near: Vec<&DoorZone> = zones.iter().filter(|(_, e)| e[0] <= sx1 && e[2] >= sx0 && e[1] <= sy1 && e[3] >= sy0).map(|(z, _)| *z).collect();
-        if near.is_empty() {
-            continue;
-        }
-        // Each step's middle in a zone: the step is the door's, not a wall face's.
-        let k = (l / step).ceil().clamp(1.0, MAX_BASE_STEPS as f64) as usize;
-        let piece = l / k as f64;
-        cut += (0..k).filter(|i| near.iter().any(|z| z.holds(a.lerp(b, (*i as f64 + 0.5) / k as f64), (a, b), upf))).count() as f64 * piece;
-    }
-    cut + fallback
+    let laid = base::lay(outline, doors, &[], &[], None, 0.0, &base::BaseRules::of(&Rules::default()), upf);
+    laid.doors
 }
 
 fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -404,7 +450,8 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
                 Some(r) => std::slice::from_ref(&r.outline),
                 None => &zone.own,
             };
-            let wall_angle = zones::along(&zone, walls, upf) / upf;
+            let wall_runs = zones::along_runs(&zone, walls, upf);
+            let wall_angle = wall_runs.iter().map(|(a, b)| a.dist(*b)).sum::<f64>() / upf;
             let tile = ct.and_then(|t| t.grid_in).unwrap_or_else(|| {
                 let v = r.nums("finishes.act_tile_in");
                 [v.first().copied().unwrap_or(24.0), v.get(1).copied().unwrap_or(24.0)]
@@ -415,6 +462,11 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
                 r.source("finishes.act_tile_in")
             };
             let tile_sf = (tile[0] * tile[1] / 144.0).max(0.1);
+            let main_sp = r.num("finishes.grid_main_spacing_ft", 4.0).max(1.0);
+            // Laid at the module over its whole zone (Q6870): every part of it tiled, its grid
+            // lines the zone's length; too big or complex a zone keeps its quantities by area.
+            let (th, z0) = (0.75 * k, z - 0.75 * k);
+            let layout = actgrid::lay(&zone, tile, main_sp * upf, upf, z0, th);
             let mut p =
                 Piece::new("finishes", "tile", format!("acoustical ceiling tile {}x{}", num_text(tile[0]), num_text(tile[1])), &level, t_src.clone());
             p.host = Some(e.handle);
@@ -423,29 +475,81 @@ fn ceilings(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batch: &mut Ba
             p.qty = (area / tile_sf).ceil();
             p.ty = ty_name.clone();
             p = zone_props(p, &zone, area, upf);
-            p.custom = Some(plate(zone.main_loop(), z - 0.75 * k, 0.75 * k));
+            match layout.as_ref().filter(|l| !l.tiles.faces.is_empty()) {
+                Some(l) => {
+                    let r2 = |v: f64| num_text((v * 100.0).round() / 100.0);
+                    p = p
+                        .computed("tiles_laid", l.cells.to_string())
+                        .computed("field_sf", r2(l.laid / (upf * upf)))
+                        .computed("module_in", format!("{}x{}", num_text(l.along / k), num_text(l.across / k)));
+                    p.custom = Some(l.tiles.clone());
+                }
+                None => p.custom = Some(plate(zone.main_loop(), z0, th)),
+            }
             let ti = batch.push(p);
-            let mains = area / r.num("finishes.grid_main_spacing_ft", 4.0).max(1.0);
-            let short = tile[0].min(tile[1]) / 12.0;
-            let tees = area / short.max(0.5);
-            for (kind, item, len) in [
-                ("grid_main", "ceiling grid main runner", mains),
-                ("grid_tee", "ceiling grid cross tee", tees),
-                ("wall_angle", "ceiling wall angle", wall_angle),
-            ] {
-                let mut g = Piece::new("finishes", kind, item, &level, r.source("finishes.grid_main_spacing_ft"));
+            let g_src = r.source("finishes.grid_main_spacing_ft");
+            let Some(l) = layout else {
+                // By area: one piece of each, its body a marker.
+                let mains = area / main_sp;
+                let short = tile[0].min(tile[1]) / 12.0;
+                let tees = area / short.max(0.5);
+                for (kind, item, len) in [
+                    ("grid_main", "ceiling grid main runner", mains),
+                    ("grid_tee", "ceiling grid cross tee", tees),
+                    ("wall_angle", "ceiling wall angle", wall_angle),
+                ] {
+                    let mut g = Piece::new("finishes", kind, item, &level, g_src.clone());
+                    g.host = Some(e.handle);
+                    g.room = room.clone();
+                    g.length_ft = len;
+                    g = zone_props(g, &zone, area, upf).computed("laid_as", "by area: the zone too big or complex to lay out at the module");
+                    g.blocks.push(marker(c0, 1.0 * k, z - 2.0 * k, 1.0 * k));
+                    let gi = batch.push(g);
+                    batch.link(gi, ti);
+                }
+                continue;
+            };
+            // Each main runner a run of its line across the zone (spliced from its stock), each
+            // cross tee a piece between the mains, the short tees between those; the tee's face
+            // flush with the tile's underside.
+            let main_stock = r.num("finishes.grid_main_stock_ft", 12.0).max(1.0);
+            let angle_stock = r.num("finishes.wall_angle_stock_ft", 12.0).max(1.0);
+            let tee_size = |m: f64| format!("{}'", num_text((m / upf * 100.0).round() / 100.0));
+            let sets: [(&'static str, &str, &[actgrid::Seg], f64, String); 3] = [
+                ("grid_main", "ceiling grid main runner", &l.mains, 1.5, String::new()),
+                ("grid_tee", "ceiling grid cross tee", &l.tees, 1.5, tee_size(main_sp * upf)),
+                ("grid_tee", "ceiling grid cross tee", &l.short_tees, 1.0, tee_size(l.along)),
+            ];
+            for (kind, item, segs, h_in, size) in sets {
+                for (a, b) in segs {
+                    let len = a.dist(*b) / upf;
+                    let mut g = Piece::new("finishes", kind, item, &level, g_src.clone());
+                    g.host = Some(e.handle);
+                    g.room = room.clone();
+                    g.length_ft = len;
+                    g.size = size.clone();
+                    g.ty = ty_name.clone();
+                    if kind == "grid_main" {
+                        g.qty = (len / main_stock - 1e-6).ceil().max(1.0);
+                        g = g.computed("spacing_ft", num_text(main_sp));
+                    }
+                    g.blocks.push(Block::new(*a, *b, 0.9375 * k, z0, z0 + h_in * k));
+                    let gi = batch.push(g);
+                    batch.link(gi, ti);
+                }
+            }
+            for (a, b) in &wall_runs {
+                let len = a.dist(*b) / upf;
+                let mut g = Piece::new("finishes", "wall_angle", "ceiling wall angle", &level, g_src.clone());
                 g.host = Some(e.handle);
                 g.room = room.clone();
                 g.length_ft = len;
-                if kind == "wall_angle" {
-                    g = g
-                        .computed("zone_perimeter_ft", num_text((per * 100.0).round() / 100.0))
-                        .computed("along_walls_ft", num_text((wall_angle * 100.0).round() / 100.0))
-                        .computed("walls_from", if room_el.is_some() { "its room's outline" } else { "its own outline (no room)" });
-                } else {
-                    g = zone_props(g, &zone, area, upf);
-                }
-                g.blocks.push(marker(c0, 1.0 * k, z - 2.0 * k, 1.0 * k));
+                g.qty = (len / angle_stock - 1e-6).ceil().max(1.0);
+                g = g
+                    .computed("zone_perimeter_ft", num_text((per * 100.0).round() / 100.0))
+                    .computed("along_walls_ft", num_text((wall_angle * 100.0).round() / 100.0))
+                    .computed("walls_from", if room_el.is_some() { "its room's outline" } else { "its own outline (no room)" });
+                g.blocks.push(Block::new(*a, *b, 0.875 * k, z0, z0 + 0.875 * k));
                 let gi = batch.push(g);
                 batch.link(gi, ti);
             }
@@ -1395,6 +1499,72 @@ fn toilet_partitions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hotel probe (Q6866): `Q6866_CDY=<built .cdy>`, `Q6866_ROOMS=103,201` (room numbers):
+    /// each room's base as laid now, its runs and where its outline has no wall face.
+    #[test]
+    #[ignore]
+    fn probe_base_of_rooms() {
+        let Ok(path) = std::env::var("Q6866_CDY") else { return };
+        let want: Vec<String> = std::env::var("Q6866_ROOMS").unwrap_or_default().split(',').map(|x| x.trim().to_string()).collect();
+        crate::cmd::file::set_io(crate::cmd::file::IoHooks {
+            read: |b, n| cadaddy_io::read(b, n).map_err(|e| e.to_string()),
+            write: |d, n| cadaddy_io::write(d, n).map_err(|e| e.to_string()),
+            plot: None,
+            read_pdf: None,
+            read_dwf: None,
+            write_dwfx: None,
+        });
+        let mut s = crate::Session::new();
+        let o = s.execute("open", &json!({"path": path}));
+        eprintln!("open: {}", o.map(|v| v.to_string().chars().take(120).collect::<String>()).unwrap_or_else(|e| e.to_string()));
+        let d = s.doc().cloned().unwrap_or_default();
+        let Some(sp) = d.building_spec.as_deref().and_then(|j| BuildingSpec::from_json(j).ok()) else { return };
+        let r = Rules::of(&d, &sp);
+        let ctx = Ctx::new(&d, &sp, false);
+        let upf = ctx.upf;
+        let doors: Vec<(String, DoorZone)> = d
+            .model
+            .iter()
+            .filter(|e| super::super::super::wallgen::made_as(e).as_deref() == Some("door"))
+            .filter_map(|e| Some((super::super::super::bspec::made_level(e).unwrap_or_default(), DoorZone::of(e)?)))
+            .collect();
+        let br = base::BaseRules::of(&r);
+        let walls = accessories::walls(&d);
+        let standing = base::standing(&d, &br);
+        eprintln!("standing: {} ({:?})", standing.len(), standing.iter().map(|x| x.what.as_str()).collect::<std::collections::BTreeSet<_>>());
+        for rm in ctx.rooms.iter().filter(|rm| want.contains(&rm.number)) {
+            let laid = base_of(&d, rm, &doors, &walls, &standing, &br, upf);
+            let f = |v: f64| v * 12.0 / upf;
+            eprintln!(
+                "room {} {} {}: perimeter {:.1}\" doors {:.1} behind {:?} open {:.1} short {:.1} butt {:.2}; {} runs",
+                rm.level,
+                rm.number,
+                rm.name,
+                f(laid.perimeter),
+                f(laid.doors),
+                laid.behind,
+                f(laid.open),
+                f(laid.short),
+                f(laid.butt),
+                laid.runs.len()
+            );
+            for (a, b) in &laid.open_at {
+                eprintln!("   open ({:.1}, {:.1})-({:.1}, {:.1}) {:.1}\"", a.x, a.y, b.x, b.y, f(a.dist(*b)));
+            }
+            for run in &laid.runs {
+                eprintln!("   run ({:.1}, {:.1})-({:.1}, {:.1}) {:?}", run.a.x, run.a.y, run.b.x, run.b.y, run.ends);
+            }
+            eprintln!("   outline {:?}", rm.outline.iter().map(|p| (p.x.round(), p.y.round())).collect::<Vec<_>>());
+            let (lo, hi) =
+                rm.outline.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |a, p| {
+                    (Vec2::new(a.0.x.min(p.x), a.0.y.min(p.y)), Vec2::new(a.1.x.max(p.x), a.1.y.max(p.y)))
+                });
+            for x in standing.iter().filter(|x| x.near(lo, hi, 3.0 * upf)) {
+                eprintln!("   standing {x:?}");
+            }
+        }
+    }
 
     #[test]
     fn perimeters_and_plates() {

@@ -55,6 +55,8 @@ pub(crate) struct KindRule {
     /// Where it goes: `window`, `counter`.
     pub(crate) at: String,
     words: Vec<String>,
+    /// The letters its codes are lettered with where no legend row tells them (`TH`).
+    prefixes: Vec<String>,
     note_words: Vec<String>,
     material_words: Vec<String>,
     pub(crate) reach_in: f64,
@@ -76,6 +78,16 @@ pub(crate) fn code_rules() -> CodeRules {
 
 /// The code a text is, written plain (`WP - 001` → `WP-001`), if it is one by the rules' shape.
 pub(crate) fn code_of(r: &CodeRules, text: &str) -> Option<String> {
+    code_shape(r, text, r.code.min_digits)
+}
+
+/// A code of the rules' shape with fewer digits than a code has (`TH-1`): a finish code only where
+/// the set tells what it is (its legend row, its letters a kind's).
+fn short_code_of(r: &CodeRules, text: &str) -> Option<String> {
+    code_shape(r, text, 1).filter(|_| code_of(r, text).is_none())
+}
+
+fn code_shape(r: &CodeRules, text: &str, min_digits: usize) -> Option<String> {
     let t: String = text.chars().filter(|c| !c.is_whitespace()).take(16).collect::<String>().to_ascii_uppercase();
     let (head, tail) = t.split_once('-')?;
     let letters = head.chars().count();
@@ -84,11 +96,17 @@ pub(crate) fn code_of(r: &CodeRules, text: &str) -> Option<String> {
     }
     let digits = tail.chars().take_while(char::is_ascii_digit).count();
     let suffix = tail.chars().skip(digits).count();
-    let ok = digits >= r.code.min_digits
+    let ok = digits >= min_digits.max(1)
         && digits <= r.code.max_digits
         && suffix <= r.code.max_suffix_letters
         && tail.chars().skip(digits).all(|c| c.is_ascii_alphabetic());
     ok.then_some(t)
+}
+
+/// The kind a code's letters say it is (`TH-001`: a threshold), where a kind's rules name them.
+fn kind_by_letters<'a>(r: &'a CodeRules, code: &str) -> Option<&'a KindRule> {
+    let head = code.split('-').next().unwrap_or_default();
+    r.kinds.iter().find(|k| k.prefixes.iter().any(|p| p.trim().eq_ignore_ascii_case(head)))
 }
 
 /// Whether `text` (padded, upper case) says one of `words` whole.
@@ -108,17 +126,22 @@ fn padded(t: &str) -> String {
 fn legend_rows(texts: &[cadaddy_mepfix::sheet_facts::TextItem], sheet: &str, r: &CodeRules, out: &mut BTreeMap<String, (String, String)>) {
     let reach = if r.legend_reach_h > 0.0 { r.legend_reach_h } else { 80.0 };
     for t in texts.iter().filter(|t| t.rotation.abs() < 0.05).take(50_000) {
-        let Some(code) = code_of(r, &t.value) else { continue };
+        let (code, short) = match (code_of(r, &t.value), short_code_of(r, &t.value)) {
+            (Some(c), _) => (c, false),
+            (None, Some(c)) => (c, true),
+            _ => continue,
+        };
         let h = t.height.max(1e-9);
         let mut row: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = texts
             .iter()
             .filter(|o| o.rotation.abs() < 0.05 && (o.at.y - t.at.y).abs() <= 0.6 * h && o.at.x > t.at.x + 0.5 * h && o.at.x - t.at.x <= reach * h)
-            .filter(|o| code_of(r, &o.value).is_none())
+            .filter(|o| code_of(r, &o.value).is_none() && short_code_of(r, &o.value).is_none())
             .collect();
         row.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
         let words: String = row.iter().map(|o| o.value.trim()).collect::<Vec<_>>().join(" ");
         let n = words.split_whitespace().filter(|w| w.chars().any(|c| c.is_ascii_alphabetic())).count();
-        if n < 2 {
+        // (a short code's row only where it names a kind: `P-3 WATER CLOSET` is a fixture's tag)
+        if n < 2 || (short && kind_by_words(r, &words).is_none()) {
             continue;
         }
         let better = out.get(&code).is_none_or(|(w, _)| w.split_whitespace().count() < words.split_whitespace().count());
@@ -246,6 +269,15 @@ pub(super) fn read_codes(d: &cadaddy_doc::Drawing, job: &GuidedJob, r: &CodeRule
             let material = k.material_words.iter().find(|w| p.contains(&format!(" {} ", w.to_ascii_uppercase()))).cloned().unwrap_or_default();
             return Some((k, format!("{from} legend: {code} {words}"), material, "legend".into()));
         }
+        // Its letters (`TH`), where no legend row tells it: the product undefined.
+        if let Some(k) = kind_by_letters(r, code) {
+            return Some((
+                k,
+                format!("{sheet}: {code}, lettered as a {}'s code (no legend row tells its product)", k.item),
+                String::new(),
+                "letters".into(),
+            ));
+        }
         // (A note tells only a kind whose place the build can check the code against: a sill's
         // window.)
         let n = notes.get(sheet)?;
@@ -256,17 +288,48 @@ pub(super) fn read_codes(d: &cadaddy_doc::Drawing, job: &GuidedJob, r: &CodeRule
     // Plan codes, laid into their rooms.
     // (A code repeated on a sheet is often a symbol block's tag: its tags are read too.)
     let has = |_: &[cadaddy_mepfix::sheet_facts::TextItem]| true;
+    // The kind a code is by its legend row, else its letters (a door's code follows its leader).
+    let told = |code: &str| legends.get(code).and_then(|(words, _)| kind_by_words(r, words)).or_else(|| kind_by_letters(r, code));
     let marks = |sub: &cadaddy_doc::Drawing, _: &[cadaddy_mepfix::sheet_facts::TextItem]| -> Vec<ViewMark<String>> {
-        cadaddy_mepfix::sheet_facts::texts_with_tags(sub)
+        let texts = cadaddy_mepfix::sheet_facts::texts_with_tags(sub);
+        let codes: Vec<(&cadaddy_mepfix::sheet_facts::TextItem, String)> = texts
             .iter()
             .filter_map(|t| {
-                let code = code_of(r, &t.value)?;
-                // The code's middle (a mark points from where it is printed).
-                let w = NOTE_CHAR_W * t.height * code.chars().count() as f64 * 0.5;
-                let at = t.at + cadaddy_geom::Vec2::from_angle(t.rotation) * w;
-                Some(ViewMark { view_at: at, at, what: code })
+                let code = code_of(r, &t.value).or_else(|| short_code_of(r, &t.value).filter(|c| told(c).is_some()))?;
+                Some((t, code))
             })
             .take(MAX_CODES * 4)
+            .collect();
+        // A code of something in a door's opening is set off it on a leader (its tip in the
+        // opening): the sheet's leaders, only where such a code is printed.
+        let at_door = |c: &str| told(c).is_some_and(|k| k.at == "door");
+        // (a PDF import's symbol block drawn from its first copy holds that copy's leader)
+        let leaders = codes.iter().any(|(_, c)| at_door(c)).then(|| {
+            let h = codes.iter().map(|(t, _)| t.height).filter(|h| h.is_finite() && *h > 0.0).fold(f64::INFINITY, f64::min);
+            let lettering: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = texts.iter().collect();
+            let drawn = super::labelspot::drawn_copies(sub);
+            let mut pieces: Vec<cadaddy_doc::EntityKind> = Vec::new();
+            for e in sub.model.iter() {
+                super::labelspot::leader_pieces(sub, e, &drawn, &mut pieces);
+            }
+            super::labelspot::Leaders::of(pieces.iter(), if h.is_finite() { 4.0 * h } else { 1.0 }).with_lettering(&lettering)
+        });
+        codes
+            .into_iter()
+            .map(|(t, code)| {
+                // The code's middle (a mark points from where it is printed), else its leader's tip.
+                // A door's code set off where its view ends (by the wall its door is in) is that
+                // view's by where it starts.
+                let w = NOTE_CHAR_W * t.height * code.chars().count() as f64 * 0.5;
+                let mid = t.at + cadaddy_geom::Vec2::from_angle(t.rotation) * w;
+                if !at_door(&code) {
+                    return ViewMark { view_at: mid, at: mid, what: code };
+                }
+                match leaders.as_ref().and_then(|l| l.leader_end(t, &[])) {
+                    Some(tip) => ViewMark { view_at: tip, at: tip, what: code },
+                    None => ViewMark { view_at: t.at, at: mid, what: code },
+                }
+            })
             .collect()
     };
     let mut groups: BTreeMap<(String, String, String), Vec<Value>> = BTreeMap::new();
@@ -345,9 +408,9 @@ pub(super) fn read_codes(d: &cadaddy_doc::Drawing, job: &GuidedJob, r: &CodeRule
             unread.insert(e.code.clone());
             continue;
         };
-        // An elevation's item is one where it stands up the wall: a sill's code on an elevation
-        // is its plan's.
-        if k.at == "window" {
+        // An elevation's item is one where it stands up the wall: a sill's or a threshold's code
+        // on an elevation is its plan's.
+        if matches!(k.at.as_str(), "window" | "door") {
             continue;
         }
         let type_rooms: Vec<Value> = rooms
