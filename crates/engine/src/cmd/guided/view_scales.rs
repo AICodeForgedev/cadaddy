@@ -1084,7 +1084,7 @@ pub(super) fn level_codes(level: &str) -> BTreeSet<String> {
 
 /// The levels a view's title names, its typical-floor mark left out (a typical floor is any of
 /// several: it names no one level).
-fn title_levels(title: &str) -> BTreeSet<String> {
+pub(super) fn title_levels(title: &str) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = cadaddy_mepfix::sheet_reader::detect_levels(title).into_iter().collect();
     out.remove(TYPICAL_CODE);
     out

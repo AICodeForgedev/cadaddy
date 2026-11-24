@@ -1319,10 +1319,21 @@ fn a_level_is_registered_by_the_view_its_title_names_never_by_another_levels_pla
     let q = [kitchen_at[0] + dx, kitchen_at[1] + dy];
     assert_eq!(place(q, "Mezzanine"), None, "{:#?}", logged());
     assert_eq!(place(q, "M"), None, "{:#?}", logged());
-    // The mezzanine's equipment view lands on the mezzanine by its own fit.
+    // The mezzanine's equipment view lands on the mezzanine by its own fit; the log says the
+    // sheet is placed onto the mezzanine by that view alone, and no sheet went through it.
     let r = [upper_at[0] + dx, upper_at[1] + dy];
     let got = place(r, "Mezzanine").map(|m| m.apply(r)).unwrap_or_else(|| panic!("{r:?} not placed: {:#?}", logged()));
     assert!((got[0] - 10400.0 - dx).abs() < 24.0 && (got[1] - 800.0 - dy).abs() < 24.0, "{got:?}: {:#?}", logged());
+    let l = logged();
+    assert!(
+        l.iter().any(|v| v["sheet"] == "K-102"
+            && v["level"] == "Mezzanine"
+            && v["method"] == "views by level"
+            && v["level_views"] == json!(["MEZZANINE EQUIPMENT PLAN"])
+            && v["other_views"] == json!(["KITCHEN EQUIPMENT PLAN"])),
+        "{l:#?}"
+    );
+    assert!(!l.iter().any(|v| v["method"] == "sibling" && v["onto"] == "K-102"), "{l:#?}");
     // Asked for the floor below, the kitchen plan goes there.
     let got = place(q, "Level 1").map(|m| m.apply(q)).unwrap_or_else(|| panic!("{q:?} not placed on Level 1: {:#?}", logged()));
     assert!((got[0] - 400.0 - dx).abs() < 18.0 && (got[1] - 800.0 - dy).abs() < 18.0, "{got:?}: {:#?}", logged());

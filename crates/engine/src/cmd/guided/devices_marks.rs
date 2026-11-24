@@ -2806,6 +2806,8 @@ pub(super) struct ReadMark {
     pub(super) kind: String,
     /// The circuit it was read with (a receptacle read from its circuit label: that label).
     pub(super) circuit: String,
+    /// The symbol block it was read from (upper-case hex), if any.
+    pub(super) handle: String,
     pub(super) taken: bool,
 }
 
@@ -2921,22 +2923,28 @@ pub(super) fn tagged_mark_of<'a>(
 }
 
 /// The marks a sheet's symbol blocks carry as their `TAG` (the PDF import puts the mark printed by
-/// a repeated drawing there, sometimes into a neighbour's block): each a text where it is printed.
-pub(super) fn tag_texts(d: &cadaddy_doc::Drawing) -> Vec<cadaddy_mepfix::sheet_facts::TextItem> {
+/// a repeated drawing there, sometimes into a neighbour's block): each a text where it is printed,
+/// with the handle of the symbol block carrying it (upper-case hex).
+pub(super) fn tag_texts_of_blocks(d: &cadaddy_doc::Drawing) -> Vec<(cadaddy_mepfix::sheet_facts::TextItem, String)> {
     d.model
         .iter()
         .filter_map(|e| match &e.kind {
-            cadaddy_doc::EntityKind::Insert(ins) => Some(ins),
+            cadaddy_doc::EntityKind::Insert(ins) => Some((ins, e.handle.hex().to_ascii_uppercase())),
             _ => None,
         })
-        .flat_map(|ins| ins.attribs.iter().filter(|a| a.tag.eq_ignore_ascii_case("TAG") && !a.invisible))
-        .filter(|a| a.text.height.is_finite() && a.text.height > 0.0 && !a.text.value.trim().is_empty())
+        .flat_map(|(ins, h)| ins.attribs.iter().filter(|a| a.tag.eq_ignore_ascii_case("TAG") && !a.invisible).map(move |a| (a, h.clone())))
+        .filter(|(a, _)| a.text.height.is_finite() && a.text.height > 0.0 && !a.text.value.trim().is_empty())
         .take(MAX_SHEET_TEXTS)
-        .map(|a| cadaddy_mepfix::sheet_facts::TextItem {
-            value: a.text.value.trim().to_string(),
-            at: a.text.insert.xy(),
-            height: a.text.height,
-            rotation: a.text.rotation,
+        .map(|(a, h)| {
+            (
+                cadaddy_mepfix::sheet_facts::TextItem {
+                    value: a.text.value.trim().to_string(),
+                    at: a.text.insert.xy(),
+                    height: a.text.height,
+                    rotation: a.text.rotation,
+                },
+                h,
+            )
         })
         .collect()
 }
@@ -2951,6 +2959,8 @@ pub(super) const MAX_TAGGED_HANDLES: usize = 16;
 /// little further off); a copy left with no mark of its own takes the nearest one (a mark
 /// printed once for a pair). An entry known by its lettering (a switch's `S`) is what its
 /// lettering says, and the set's own legend drawings are what their rows say: neither looks.
+/// With each mark, the symbol block whose `TAG` it is when it is one (Q6887: the copy is then
+/// that block's device, which the devices stage may have read already).
 pub(super) fn library_copy_marks<'a>(
     d: &cadaddy_doc::Drawing,
     hits: &[super::symtable::Hit],
@@ -2958,8 +2968,8 @@ pub(super) fn library_copy_marks<'a>(
     texts: &[cadaddy_mepfix::sheet_facts::TextItem],
     sheet: &cadaddy_doc::Drawing,
     scheduled: &'a BTreeMap<String, ScheduledMark>,
-) -> BTreeMap<usize, (String, &'a ScheduledMark)> {
-    let mut out: BTreeMap<usize, (String, &'a ScheduledMark)> = BTreeMap::new();
+) -> BTreeMap<usize, CopyMark<'a>> {
+    let mut out: BTreeMap<usize, CopyMark<'a>> = BTreeMap::new();
     if scheduled.is_empty() {
         return out;
     }
@@ -2973,8 +2983,8 @@ pub(super) fn library_copy_marks<'a>(
     let mut open: Vec<usize> = Vec::new();
     for i in eligible {
         match hits.get(i).and_then(|h| tagged_mark_of(d, &h.handles, scheduled)) {
-            Some(m) => {
-                out.insert(i, m);
+            Some((mark, m)) => {
+                out.insert(i, (mark, m, None));
             }
             None => open.push(i),
         }
@@ -2983,21 +2993,22 @@ pub(super) fn library_copy_marks<'a>(
         return out;
     }
     // The scheduled marks printed on the sheet: its lettering and its symbol blocks' tags.
-    let tags = tag_texts(sheet);
-    let marks: Vec<(String, (cadaddy_geom::Vec2, cadaddy_geom::Vec2), f64)> = texts
+    let tags = tag_texts_of_blocks(sheet);
+    let marks: Vec<(String, (cadaddy_geom::Vec2, cadaddy_geom::Vec2), f64, Option<&String>)> = texts
         .iter()
-        .chain(&tags)
+        .map(|t| (t, None))
+        .chain(tags.iter().map(|(t, h)| (t, Some(h))))
         .take(MAX_SHEET_TEXTS)
-        .filter_map(|t| {
+        .filter_map(|(t, block)| {
             // (A mark printed in quotes or brackets is the mark inside them, Q6745.)
             let mark = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
-            scheduled.contains_key(&mark).then(|| (mark, text_box(t), t.height))
+            scheduled.contains_key(&mark).then(|| (mark, text_box(t), t.height, block))
         })
         .collect();
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
     for &i in &open {
         let Some(h) = hits.get(i) else { continue };
-        for (j, (_, b, height)) in marks.iter().enumerate() {
+        for (j, (_, b, height, _)) in marks.iter().enumerate() {
             let gap = box_gap((h.at, h.at), *b);
             if gap.is_finite() && gap <= super::symtable::TAG_REACH * h.size.max(1e-9).max(*height) && pairs.len() < MAX_MARK_PAIRS {
                 pairs.push((gap, i, j));
@@ -3006,11 +3017,11 @@ pub(super) fn library_copy_marks<'a>(
     }
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut used: BTreeSet<usize> = BTreeSet::new();
-    let take = |i: usize, j: usize, out: &mut BTreeMap<usize, (String, &'a ScheduledMark)>| {
-        if let Some((mark, _, _)) = marks.get(j)
+    let take = |i: usize, j: usize, out: &mut BTreeMap<usize, CopyMark<'a>>| {
+        if let Some((mark, _, _, block)) = marks.get(j)
             && let Some(m) = scheduled.get(mark)
         {
-            out.insert(i, (mark.clone(), m));
+            out.insert(i, (mark.clone(), m, block.cloned()));
         }
     };
     for &(_, i, j) in &pairs {
@@ -3026,6 +3037,10 @@ pub(super) fn library_copy_marks<'a>(
     }
     out
 }
+
+/// A shared-library copy's mark ([`library_copy_marks`]): the mark, its schedule's row, and the
+/// symbol block whose `TAG` it is, if it is one.
+pub(super) type CopyMark<'a> = (String, &'a ScheduledMark, Option<String>);
 
 /// Copy-and-mark pairs within reach weighed on one sheet, at most.
 pub(super) const MAX_MARK_PAIRS: usize = 200_000;
@@ -3175,6 +3190,7 @@ pub(super) fn plan_symbols(
             tag: dv.tag.trim().to_ascii_uppercase(),
             kind,
             circuit: dv.circuit.trim().to_ascii_uppercase(),
+            handle: dv.handle.trim().to_ascii_uppercase(),
             taken: false,
         });
     }
@@ -3324,11 +3340,20 @@ pub(super) fn plan_symbols(
                 out.read_already += 1;
                 continue;
             }
+            // A copy whose mark is a symbol block's tag the devices stage read as a device (Q6887: a
+            // track head drawn beside its tagged symbol, the tag the head's mark): that device, once.
+            if let Some((_, _, Some(block))) = marked.get(&hit_i)
+                && let Some(m) = read_marks.get_mut(&key).and_then(|v| v.iter_mut().find(|m| !m.taken && m.handle == *block))
+            {
+                m.taken = true;
+                out.read_already += 1;
+                continue;
+            }
             // A shared-library drawing with a luminaire schedule's mark printed by it (Q6701): a
             // luminaire of that type. The library only says what the drawing looks like; the
             // printed mark and its schedule row say what it is (a track head drawn like the
             // library's data outlet is the schedule's track head).
-            let typed = marked.get(&hit_i).cloned();
+            let typed = marked.get(&hit_i).map(|(mark, m, _)| (mark.clone(), *m));
             let low_voltage = e.low_voltage && typed.is_none();
             // Its circuit: the nearest circuit label by it no other copy took (`A-22`, `P1-22`), or
             // a panel's letter printed over its circuit's number (`A` over `22`, Q6707).
