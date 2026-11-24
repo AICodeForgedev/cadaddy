@@ -157,6 +157,8 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     if want("specialties") {
         accessories(d, sp, r, ctx, batch, k);
         fixture_parts(d, sp, r, ctx, batch, k);
+        // What a general note calls for at every exposed corner (Q6869).
+        super::corners::lay_out(d, sp, r, ctx, batch);
     }
 }
 
