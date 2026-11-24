@@ -1817,7 +1817,7 @@ pub(super) fn arch_placer(
         let said: std::sync::Mutex<BTreeSet<(usize, String)>> = Default::default();
         std::sync::Arc::new(move |i: usize, p: Option<[f64; 2]>, level: &str| -> ViewLevel {
             // A sheet of no titled plan view (the architect's own, a sheet of blocks) is free.
-            if !trade_views.get(i).is_some_and(|t| !t.0.is_empty()) {
+            if trade_views.get(i).is_none_or(|t| t.0.is_empty()) {
                 return ViewLevel::Free;
             }
             let cut = cut_of(i);
