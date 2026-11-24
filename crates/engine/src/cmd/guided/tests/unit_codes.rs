@@ -126,3 +126,93 @@ fn a_typical_units_finish_codes_are_read_into_its_rooms() {
     // Codes of another kind's place, or with no legend, are no backsplash.
     assert!(!elevation.iter().any(|c| c["kind"] == "window_sill"), "{elevation:?}");
 }
+
+/// Q6914: a typical unit's finish plan tags `TH-1` off its entry door with a leader whose tip is
+/// in the door's opening, and a legend row tells TH-1 a marble threshold (a one-digit code is a
+/// finish code where the set tells what it is); `TH-002` is printed with no legend row (its
+/// letters are a threshold's, its product undefined); `P-3` is a fixture's tag its schedule names,
+/// no finish code. The threshold's point is its leader's tip, laid into every room of the type
+/// its view lies on.
+#[test]
+fn a_threshold_code_is_read_at_its_leaders_tip_in_a_door_opening() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let line = |s: &mut crate::Session, a: [f64; 2], b: [f64; 2]| {
+        s.execute("line", &json!({"points": [a, b]})).unwrap();
+    };
+    let text = |s: &mut crate::Session, at: [f64; 2], t: &str, h: f64| {
+        s.execute("text", &json!({"at": at, "text": t, "height": h})).unwrap();
+    };
+    // The unit (as the sill test's): 12' x 24', cross lines every 4', stubs telling its ends.
+    let unit = |s: &mut crate::Session, o: [f64; 2]| {
+        let mut segs = vec![((0.0, 0.0), (144.0, 0.0)), ((144.0, 0.0), (144.0, 288.0)), ((144.0, 288.0), (0.0, 288.0)), ((0.0, 288.0), (0.0, 0.0))];
+        for k in 1..6 {
+            segs.push(((0.0, 48.0 * f64::from(k)), (144.0, 48.0 * f64::from(k))));
+        }
+        segs.push(((0.0, 100.0), (60.0, 100.0)));
+        segs.push(((100.0, 210.0), (144.0, 210.0)));
+        for ((ax, ay), (bx, by)) in segs {
+            line(s, [o[0] + ax, o[1] + ay], [o[0] + bx, o[1] + by]);
+        }
+    };
+    let xa = 7000.0;
+    let lo = s.doc().unwrap().handseed;
+    for (a, b) in [([0.0, 0.0], [2000.0, 0.0]), ([2000.0, 0.0], [2000.0, 1400.0]), ([2000.0, 1400.0], [0.0, 1400.0]), ([0.0, 1400.0], [0.0, 0.0])] {
+        line(&mut s, [xa + a[0], a[1]], [xa + b[0], b[1]]);
+    }
+    let w = [xa + 300.0, 200.0];
+    unit(&mut s, w);
+    // TH-1 printed up in the room, its leader slanting down to the entry in the south wall.
+    text(&mut s, [w[0] + 100.0, w[1] + 20.0], "TH-1", 4.0);
+    line(&mut s, [w[0] + 99.0, w[1] + 19.0], [w[0] + 120.0, w[1] + 0.5]);
+    // TH-002 by the north wall (no leader), P-3 in the middle.
+    text(&mut s, [w[0] + 40.0, w[1] + 280.0], "TH-002", 4.0);
+    text(&mut s, [w[0] + 70.0, w[1] + 150.0], "P-3", 4.0);
+    text(&mut s, [w[0], w[1] - 19.0], "UNIT FINISH PLAN - TWIN SUITE", 7.4);
+    text(&mut s, [w[0], w[1] - 28.0], "SCALE: 1/4\" = 1'-0\"", 4.6);
+    // The legend rows.
+    text(&mut s, [xa + 1200.0, 600.0], "TH-1", 4.0);
+    text(&mut s, [xa + 1240.0, 600.0], "MARBLE THRESHOLD AT UNIT ENTRY", 4.0);
+    text(&mut s, [xa + 1200.0, 560.0], "P-3", 4.0);
+    text(&mut s, [xa + 1240.0, 560.0], "WATER CLOSET TANK TYPE", 4.0);
+    let hi = s.doc().unwrap().handseed;
+    unit(&mut s, [10_000.0, 0.0]);
+    unit(&mut s, [20_000.0, 0.0]);
+    job.sheet_regions = vec![SheetRegion {
+        number: "A-77".into(),
+        level: "T".into(),
+        discipline: "A".into(),
+        kind: "enlarged_plan".into(),
+        rect: [xa, 0.0, xa + 2000.0, 1400.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    }];
+    job.sheet_spans = vec![SheetSpan { sheet: "A-77".into(), lo, hi }];
+    let room = |n: &str, x: f64| json!({"name": "TWIN SUITE", "number": n, "level": "Level 2", "outline": [[x, 0], [x + 144.0, 0], [x + 144.0, 288], [x, 288]]});
+    if let Some(st) = job.stage_mut(StageName::Rooms) {
+        st.result = Some(json!({"rooms": [room("201", 10_000.0), room("202", 20_000.0)]}));
+    }
+    let r = super::super::unit_codes::code_rules();
+    let (plan, _, unread) = super::super::unit_codes::read_codes(s.doc().unwrap(), &job, &r);
+    let th = plan.iter().find(|c| c["code"] == "TH-1").unwrap_or_else(|| panic!("{plan:?}"));
+    assert_eq!(
+        (th["kind"].as_str(), th["at"].as_str(), th["by"].as_str(), th["material"].as_str()),
+        (Some("threshold"), Some("door"), Some("legend"), Some("MARBLE")),
+        "{th}"
+    );
+    let rooms = th["rooms"].as_array().expect("rooms");
+    assert_eq!(rooms.len(), 2, "{th}");
+    for rv in rooms {
+        let at = rv["plan_at"].as_array().expect("at");
+        let (x, y) = (at[0].as_f64().unwrap(), at[1].as_f64().unwrap());
+        let ox = if rv["room"] == "201" { 10_000.0 } else { 20_000.0 };
+        assert!((x - (ox + 120.0)).abs() < 2.0 && (y - 0.5).abs() < 2.0, "at its leader's tip in the entry, not where it is printed: {rv}");
+    }
+    let th2 = plan.iter().find(|c| c["code"] == "TH-002").unwrap_or_else(|| panic!("{plan:?}"));
+    assert_eq!((th2["kind"].as_str(), th2["by"].as_str()), (Some("threshold"), Some("letters")), "{th2}");
+    assert!(th2["said"].as_str().is_some_and(|t| t.contains("no legend row")), "{th2}");
+    assert!(!plan.iter().any(|c| c["code"] == "P-3") && !unread.contains("P-3"), "a fixture's tag: {plan:?} {unread:?}");
+}

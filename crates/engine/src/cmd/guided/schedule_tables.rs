@@ -249,6 +249,193 @@ pub(super) fn row_kind(row: &cadaddy_mepfix::device_types::LegendRow, plumbing: 
     None
 }
 
+/// Whether a schedule row's words carry electrical data (Q6880): a voltage, phase, amps, kW, HP
+/// or VA by a number (`115V`, `27.0 KW`, `1/2 HP`, `120/208`), a NEMA configuration (`5-15P`,
+/// `14-50R`), or words that say it is wired (`HARDWIRED`, `CIRCUIT`, `PROVIDE POWER`): rules data
+/// `schedules.electrical_data_units`, `schedules.electrical_data_words`. A food-service row of a
+/// work table, a wire shelf or a sink (its category, size, maker and model) carries none.
+pub(super) fn row_has_electrical_data(description: &str) -> bool {
+    let u = description.to_ascii_uppercase();
+    if cadaddy_mepfix::wordrules::words("schedules.electrical_data_words").iter().any(|w| contains_word(&u, w)) {
+        return true;
+    }
+    let units = cadaddy_mepfix::wordrules::words("schedules.electrical_data_units");
+    let tokens: Vec<&str> = u.split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '(' || c == ')').filter(|t| !t.is_empty()).collect();
+    let number = |t: &str| !t.is_empty() && t.chars().any(|c| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '/');
+    for (i, t) in tokens.iter().enumerate() {
+        // A NEMA configuration: digits, a dash, digits, P or R (`5-15P`, `L14-30R`).
+        let bare = t.strip_prefix('L').unwrap_or(t);
+        if let Some((a, b)) = bare.split_once('-')
+            && !a.is_empty()
+            && a.chars().all(|c| c.is_ascii_digit())
+            && let Some(n) = b.strip_suffix('P').or_else(|| b.strip_suffix('R'))
+            && !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+        // A voltage pair (`120/208`, `120/240V`).
+        if let Some((a, b)) = t.trim_end_matches('V').split_once('/')
+            && [a, b].iter().all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return true;
+        }
+        // A number with its unit, written together (`115V`, `20A`) or apart (`27.0 KW`).
+        let digits = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '/').count();
+        if digits > 0
+            && let Some(unit) = t.get(digits..)
+            && number(t.get(..digits).unwrap_or(""))
+            && units.contains(&unit)
+        {
+            return true;
+        }
+        // Apart, a one-letter unit is no unit (`1200 W ELM`, a street in a title block's
+        // address on the row's line).
+        if number(t) && tokens.get(i + 1).is_some_and(|n| n.len() > 1 && units.contains(n)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Item-numbered tables looked at per page, at most.
+pub(super) const MAX_ITEM_TABLES: usize = 16;
+/// An item-numbered table's rows looked at, at most.
+pub(super) const MAX_ITEM_ROWS: usize = 200;
+/// How far under its heading an item table's `ITEM` column header is looked for (heading heights).
+pub(super) const ITEM_HEADER_DEPTH_H: f64 = 30.0;
+/// How far left and right of its heading an item table's `ITEM` header may stand (heading
+/// heights): a title is centred over a wide table.
+pub(super) const ITEM_HEADER_REACH_H: f64 = 80.0;
+/// A gap between two items' rows wider than this many of their text heights ends the table
+/// (a schedule leaves blank lines between its rows).
+pub(super) const ITEM_ROW_GAP_H: f64 = 24.0;
+/// How far right of its item number a row's words reach (item text heights).
+pub(super) const ITEM_ROW_REACH_H: f64 = 160.0;
+
+/// The rows of the equipment schedules that number their items (Q6880): a table whose heading
+/// names an equipment schedule (rules data `schedules.equipment_table_words`: `KITCHEN
+/// ELECTRICAL SCHEDULE`), its first column headed `ITEM` and holding bare item numbers (`12`,
+/// `21B`) that the plans tag with a letter before them (`K12`). Each row's words left to right
+/// on its line, by its item number.
+pub(super) fn item_schedule_rows(texts: &[cadaddy_mepfix::sheet_facts::TextItem]) -> BTreeMap<String, cadaddy_mepfix::device_types::LegendRow> {
+    let words = cadaddy_mepfix::wordrules::words("schedules.equipment_table_words");
+    let upper = |t: &cadaddy_mepfix::sheet_facts::TextItem| t.value.trim().to_ascii_uppercase();
+    let item_key = |v: &str| {
+        let v = v.trim();
+        let digits = v.chars().take_while(char::is_ascii_digit).count();
+        (1..=3).contains(&digits) && v.len() - digits <= 1 && v.chars().skip(digits).all(|c| c.is_ascii_uppercase())
+    };
+    let mut out = BTreeMap::new();
+    let headings = texts.iter().filter(|t| {
+        let u = upper(t);
+        u.contains("SCHEDULE") && u.len() <= 60 && words.iter().any(|w| u.contains(w)) && t.height.is_finite() && t.height > 0.0
+    });
+    for h in headings.take(MAX_ITEM_TABLES) {
+        let hh = h.height;
+        // Each `ITEM` column under it (a two-sided schedule has two, side by side).
+        let headers: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = texts
+            .iter()
+            .filter(|t| {
+                let u = upper(t);
+                (u == "ITEM" || u.starts_with("ITEM ") || u.starts_with("ITEM#"))
+                    && t.at.y < h.at.y
+                    && h.at.y - t.at.y <= ITEM_HEADER_DEPTH_H * hh
+                    && (t.at.x - h.at.x).abs() <= ITEM_HEADER_REACH_H * hh
+                    && t.height.is_finite()
+                    && t.height > 0.0
+            })
+            .take(MAX_ITEM_TABLES)
+            .collect();
+        for item in headers {
+            let ih = item.height;
+            let mut keys: Vec<&cadaddy_mepfix::sheet_facts::TextItem> =
+                texts.iter().filter(|t| t.at.y < item.at.y && (t.at.x - item.at.x).abs() <= 2.0 * ih && item_key(&t.value)).collect();
+            keys.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
+            let mut last_y = item.at.y;
+            for k in keys.into_iter().take(MAX_ITEM_ROWS) {
+                let kh = k.height.max(1e-6);
+                if last_y - k.at.y > ITEM_ROW_GAP_H * kh.max(ih) {
+                    break;
+                }
+                last_y = k.at.y;
+                let mut row: Vec<&cadaddy_mepfix::sheet_facts::TextItem> = texts
+                    .iter()
+                    .filter(|t| {
+                        !std::ptr::eq(*t, k) && (t.at.y - k.at.y).abs() <= 0.5 * kh && t.at.x > k.at.x && t.at.x - k.at.x <= ITEM_ROW_REACH_H * kh
+                    })
+                    .collect();
+                row.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+                let mut description = row.iter().map(|t| t.value.trim()).filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" ");
+                if description.len() > MAX_ITEM_DESCRIPTION {
+                    let cut = (0..=MAX_ITEM_DESCRIPTION).rev().find(|i| description.is_char_boundary(*i)).unwrap_or(0);
+                    description.truncate(cut);
+                }
+                if description.chars().any(char::is_alphabetic) {
+                    out.entry(k.value.trim().to_string())
+                        .or_insert(cadaddy_mepfix::device_types::LegendRow { table: h.value.trim().to_string(), description });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Longest description kept from an item table's row.
+pub(super) const MAX_ITEM_DESCRIPTION: usize = 200;
+/// Marks of one letter prefix an electrical plan prints that name an item table's numbers, at
+/// least, before that prefix is read as the items' tag (`K12`, `K21B`, `K30`: item 12, 21B, 30).
+pub(super) const MIN_ITEM_FAMILY: usize = 3;
+
+/// The marks an electrical plan prints for an item-numbered schedule's rows (Q6880): each mark of
+/// one to three letters before an item number of `items` (`K30` for item `30`), where at least
+/// [`MIN_ITEM_FAMILY`] marks of that prefix do; marks `listed` already (a legend's or another
+/// schedule's own row) keep theirs. Each mark with its item's row.
+pub(super) fn item_marks<'a>(
+    marks: impl Iterator<Item = &'a str>,
+    items: &BTreeMap<String, (String, cadaddy_mepfix::device_types::LegendRow)>,
+    listed: &dyn Fn(&str) -> bool,
+) -> BTreeMap<String, (String, cadaddy_mepfix::device_types::LegendRow)> {
+    let mut by_prefix: BTreeMap<String, BTreeMap<String, (String, cadaddy_mepfix::device_types::LegendRow)>> = BTreeMap::new();
+    for m in marks {
+        let m = m.trim().to_ascii_uppercase();
+        let letters = m.chars().take_while(char::is_ascii_uppercase).count();
+        if !(1..=3).contains(&letters) || listed(&m) {
+            continue;
+        }
+        let (prefix, rest) = m.split_at(letters);
+        if let Some(row) = items.get(rest) {
+            by_prefix.entry(prefix.to_string()).or_default().insert(m.clone(), row.clone());
+        }
+    }
+    by_prefix.into_values().filter(|f| f.len() >= MIN_ITEM_FAMILY).flatten().collect()
+}
+
+/// Whether `text` holds `word` as whole words (not inside another word).
+fn contains_word(text: &str, word: &str) -> bool {
+    let w = word.trim();
+    if w.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    text.match_indices(w).any(|(i, _)| {
+        let before = i.checked_sub(1).and_then(|j| bytes.get(j)).is_none_or(|b| !b.is_ascii_alphanumeric());
+        let after = bytes.get(i + w.len()).is_none_or(|b| !b.is_ascii_alphanumeric());
+        before && after
+    })
+}
+
+/// Whether a schedule row is a piece of equipment that carries no electrical data (Q6880): a row
+/// of an equipment schedule (a food-service equipment schedule's work table, shelf, rack or sink)
+/// that [`row_kind`] would make an equipment connection only by its table's title, with nothing in
+/// its words that names a device or gives a voltage, a load, a plug or a circuit. Such a row is
+/// an electrical connection only where an electrical sheet lists or draws its mark.
+pub(super) fn unpowered_equipment_row(row: &cadaddy_mepfix::device_types::LegendRow) -> bool {
+    row_kind(row, false) == Some(("equipment connection", ""))
+        && legend_kind(&row.description).is_none()
+        && !row_has_electrical_data(&row.description)
+}
+
 /// The mechanical equipment a mark tags (`HP`, `HP3`) with its number (`HP-3`): the mark's own
 /// digits, else a one- or two-digit number printed by the mark (an equipment tag's number under
 /// its letters; a room's three-digit number by its name is none).
