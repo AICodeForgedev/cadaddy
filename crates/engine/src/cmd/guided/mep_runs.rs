@@ -10,6 +10,10 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
     let refs = job_sheet_refs(job);
     let upf = job_units_per_foot(s);
     let read = super::printmep::read_sheets(s.doc()?, &refs, upf, None);
+    // Each plumbing plan's self-check (pipe on its pipe pen over a screened background).
+    for c in read.sheets.iter().filter_map(|r| r.pen_check.as_deref()) {
+        progress_line(&format!("  {c}"));
+    }
     // The electrical plans: drawn conduit, homeruns, panels, and an estimated route for each
     // circuit the devices print (Q6007).
     let cond = super::printcond::read_sheets(s.doc()?, &refs, upf, &job.devices);

@@ -221,6 +221,9 @@ pub(crate) struct SheetRead {
     /// Pipe sheets: runs followed on past their tags' reach (Q6181) and their length.
     pub followed_runs: usize,
     pub followed_ft: f64,
+    /// Pipe sheets read over a screened background: the self-check's line (its pipe on its pipe
+    /// pen, else nothing built from it: [`super::mep::PenCheck`]).
+    pub pen_check: Option<String>,
 }
 
 impl SheetRead {
@@ -242,6 +245,9 @@ impl SheetRead {
             );
             out["followed_runs"] = json!(self.followed_runs);
             out["followed_ft"] = json!(r1(self.followed_ft));
+            if let Some(c) = &self.pen_check {
+                out["pen_check"] = json!(c);
+            }
         }
         out
     }
@@ -567,8 +573,15 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             };
             let mut t = Session::empty();
             t.open_drawing(sub, &sh.number, None);
-            match super::mep::read_with(&t, &spec, None, title) {
-                Ok((systems, runs)) => {
+            match super::mep::read_with_check(&t, &spec, None, title) {
+                Ok((systems, runs, check)) => {
+                    if let Some(c) = check {
+                        let line = c.line(&sh.number);
+                        if !c.kept {
+                            read.warnings.push(line.clone());
+                        }
+                        read.pen_check = Some(line);
+                    }
                     let pipes: Vec<String> = systems.iter().filter(|s| s.kind == MepKind::Pipe).map(|s| s.name.clone()).collect();
                     let mut m = Mep {
                         runs: runs.into_iter().filter(|r| pipes.contains(&r.system)).collect(),
@@ -700,6 +713,7 @@ pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Opti
                 by_system: read.by_system.clone(),
                 followed_runs: read.followed_runs,
                 followed_ft: read.followed_ft,
+                pen_check: read.pen_check.clone(),
             });
             let room = MAX_SET_RUNS.saturating_sub(out.mep.runs.len());
             if room == 0 {
