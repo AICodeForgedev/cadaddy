@@ -313,8 +313,10 @@ impl LegendTag {
 /// (`plumbing_page`) one of `schedules.fixture_tag_legend`'s with no luminaire's word.
 pub(crate) fn is_fixture_tag_label(value: &str, plumbing_page: bool) -> bool {
     let t: String = value.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
-    let has = |list: &str| cadaddy_mepfix::wordrules::words(list).iter().any(|w| t.contains(&w.to_ascii_uppercase()));
-    has("schedules.plumbing_fixture_tag_legend") || (plumbing_page && has("schedules.fixture_tag_legend") && !has("fixtures.luminaire_words"))
+    let has = |list: &[&str]| list.iter().any(|w| t.contains(&w.to_ascii_uppercase()));
+    use cadaddy_mepfix::wordrules;
+    has(wordrules::words("schedules.plumbing_fixture_tag_legend"))
+        || (plumbing_page && has(wordrules::words("schedules.fixture_tag_legend")) && !has(wordrules::words("fixtures.luminaire_words")))
 }
 
 /// The fixture tag the legend on page `d` (sheet `sheet`) draws: beside a line naming it
