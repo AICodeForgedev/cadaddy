@@ -657,8 +657,8 @@ pub(super) fn device_census(
             }
         }
     }
-    // A luminaire type the set schedules in a circuit's shape (`F3-5`: the fifth of the F3
-    // family) is that luminaire's mark, not panel F3's circuit 5, unless the electrical sheets
+    // A luminaire type the set schedules in a circuit's shape (`W7-5`: the fifth of the W7
+    // family) is that luminaire's mark, not panel W7's circuit 5, unless the electrical sheets
     // letter that panel's other circuits (a circuit of that head that is no luminaire type).
     let panel_heads = circuit_heads(&electrical_listed, &luminaire_mark);
     let scheduled_type = |tag: &str| is_circuit_tag(tag) && luminaire_mark(tag) && !panel_heads.contains(&circuit_head(tag));
@@ -1994,14 +1994,14 @@ pub(crate) fn is_circuit_tag(tag: &str) -> bool {
     tag.rsplit_once('-').is_some_and(|(head, n)| !head.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A circuit-shaped tag's panel (`F3` of `F3-5`), upper case.
+/// A circuit-shaped tag's panel (`W7` of `W7-5`), upper case.
 fn circuit_head(tag: &str) -> String {
     tag.trim().rsplit_once('-').map_or_else(String::new, |(head, _)| head.trim().to_ascii_uppercase())
 }
 
 /// The panels the electrical sheets letter circuits of (Q6887): the head of every circuit-shaped
-/// word or tag that is no luminaire type. A head only scheduled types carry (`F3` of `F3-3` and
-/// `F3-5`, the rows of a fixture schedule) is a type family, no panel.
+/// word or tag that is no luminaire type. A head only scheduled types carry (`W7` of `W7-3` and
+/// `W7-5`, the rows of a fixture schedule) is a type family, no panel.
 fn circuit_heads(words: &BTreeSet<String>, luminaire_mark: &dyn Fn(&str) -> bool) -> BTreeSet<String> {
     words.iter().filter(|w| is_circuit_tag(w) && !luminaire_mark(w)).map(|w| circuit_head(w)).filter(|h| !h.is_empty()).collect()
 }
