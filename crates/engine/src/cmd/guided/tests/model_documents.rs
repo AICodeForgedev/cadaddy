@@ -867,3 +867,63 @@ fn floor_documents_read_each_storeys_floor_notes_from_its_own_sheets() {
     assert_eq!(n1, vec!["S-0: 5\" CONCRETE SLAB ON GRADE".to_string()]);
     assert!(sp2.floor_notes_of("Level 2").is_empty());
 }
+
+/// The hotel probe (Q6869): `Q6869_CDY=<built job .cdy>` (`Q6869_SAVE=<out .cdy>` to keep it):
+/// the corner notes the job's sheets give, then the specialties laid again and their corner
+/// guards counted by level and room.
+#[test]
+#[ignore]
+fn probe_corner_notes_of_a_built_job() {
+    let Ok(path) = std::env::var("Q6869_CDY") else { return };
+    crate::cmd::file::set_io(crate::cmd::file::IoHooks {
+        read: |b, n| cadaddy_io::read(b, n).map_err(|e| e.to_string()),
+        write: |d, n| cadaddy_io::write(d, n).map_err(|e| e.to_string()),
+        plot: None,
+        read_pdf: Some(cadaddy_io::pdf_read::read_json),
+        read_dwf: None,
+        write_dwfx: None,
+    });
+    let mut s = crate::Session::new();
+    let t = web_time::Instant::now();
+    let o = s.execute("open", &json!({"path": path}));
+    eprintln!(
+        "open: {} ({:.1} s)",
+        o.map(|v| v.to_string().chars().take(120).collect::<String>()).unwrap_or_else(|e| e.to_string()),
+        t.elapsed().as_secs_f64()
+    );
+    let Ok(Some(job)) = load_job(&s) else {
+        eprintln!("no job in the model");
+        return;
+    };
+    let t = web_time::Instant::now();
+    let r = corner_documents_step(&mut s, &job);
+    eprintln!("step: {r:?} ({:.1} s)", t.elapsed().as_secs_f64());
+    if let Ok((sp, _)) = super::bspec::current(&s, "bim_build") {
+        eprintln!("notes: {}", serde_json::to_string_pretty(&sp.trades["corner_notes"]).unwrap_or_default());
+    }
+    let t = web_time::Instant::now();
+    match s.execute("bim.atoms.build", &json!({"trades": ["specialties"]})) {
+        Ok(v) => {
+            eprintln!("checks: {}", serde_json::to_string_pretty(&v["checks"]["corner_guards"]).unwrap_or_default());
+            for n in v["notes"].as_array().into_iter().flatten().filter(|n| n.as_str().is_some_and(|t| t.contains("corner"))) {
+                eprintln!("note: {n}");
+            }
+        }
+        Err(e) => eprintln!("atoms: {e}"),
+    }
+    eprintln!("atoms ({:.1} s)", t.elapsed().as_secs_f64());
+    // Every guard: its level, room, corner and height (`Q6869_OUT`: a JSON file of them).
+    if let (Ok(out), Ok(d)) = (std::env::var("Q6869_OUT"), s.doc()) {
+        let mut rows = Vec::new();
+        for e in d.model.iter() {
+            let ps = cadaddy_doc::props::read(&e.common.xdata);
+            if ps.get("at").map(cadaddy_doc::props::Prop::text).as_deref() != Some("exposed outside corner") {
+                continue;
+            }
+            let g = |k: &str| ps.get(k).map(cadaddy_doc::props::Prop::text).unwrap_or_default();
+            rows.push(json!({"level": super::bspec::made_level(e), "room": g("room"), "corner": g("corner"), "length_ft": g("length_ft"), "top": g("top"), "bottom": g("bottom"), "wall_type": g("wall_type"), "box": super::fieldview::mesh_box(e)}));
+        }
+        let _ = std::fs::write(&out, serde_json::to_string_pretty(&rows).unwrap_or_default());
+        eprintln!("{} guards written", rows.len());
+    }
+}

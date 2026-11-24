@@ -46,6 +46,7 @@ mod clash_framing;
 mod clash_named;
 mod clash_normal;
 mod completebuilding;
+mod concealed;
 mod concrete;
 mod conduitjob;
 mod conduitroute;

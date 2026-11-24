@@ -135,13 +135,17 @@ fn lay_in_quantities_come_from_the_lay_in_zone_not_the_room() {
         assert!((num(t[0], "zone_area_sf") - zone_sf).abs() < 0.5, "its zone's area, said: {:?}", t[0]);
         // The wall angle: the lay-in zone's edges along the walls (both long walls to the
         // gypsum zone and the partition), not its edge against the gypsum, nor the room's.
+        // A stick run per edge along a wall (Q6870): the two long walls and the partition.
         let wa = of_room(&pieces(&s, "wall_angle"), room).into_iter().map(|p| num(p, "length_ft")).collect::<Vec<_>>();
         let want = (2.0 * (ZONE_X - X0) + (Y1 - Y0)) / 12.0;
-        assert_eq!(wa.len(), 1, "{wa:?}");
-        assert!((wa[0] - want).abs() < 0.6, "room {room}: wall angle {want:.2} ft along the walls: {}", wa[0]);
-        // Grid by the zone's area too.
-        let mains = of_room(&pieces(&s, "grid_main"), room).into_iter().map(|p| num(p, "length_ft")).sum::<f64>();
-        assert!((mains - zone_sf / 4.0).abs() < 0.5, "main runners by the zone (4' o.c.): {mains}");
+        assert_eq!(wa.len(), 3, "{wa:?}");
+        let got: f64 = wa.iter().sum();
+        assert!((got - want).abs() < 0.6, "room {room}: wall angle {want:.2} ft along the walls: {got}");
+        // Grid by the zone too: each main runner its length (the long way, y), 4' o.c. across
+        // its 13' width (3 lines).
+        let mains = of_room(&pieces(&s, "grid_main"), room).into_iter().map(|p| num(p, "length_ft")).collect::<Vec<_>>();
+        assert_eq!(mains.len(), 3, "main runners 4' o.c. across the zone: {mains:?}");
+        assert!(mains.iter().all(|m| (m - (Y1 - Y0) / 12.0).abs() < 0.1), "each the zone's length: {mains:?}");
     }
     // The check: every ceiling counted once against its room.
     let c = &b["tradeChecks"]["ceilingZones"];
@@ -171,4 +175,117 @@ fn a_ceiling_drawn_twice_or_split_by_hand_is_counted_once() {
     let zone_sf = (ZONE_X - X0) * (Y1 - Y0) / 144.0;
     assert_eq!(t2.len(), 1, "{t2:?} {b}");
     assert!((t2[0] - zone_sf).abs() < 0.5, "the split-out part no longer tiled: {} vs {zone_sf}", t2[0]);
+}
+
+/// A trade piece's body: its properties, its plan bounds and the area of its top faces
+/// (sheet units).
+struct Body {
+    props: props::Props,
+    lo: [f64; 2],
+    hi: [f64; 2],
+    top: f64,
+}
+
+impl Body {
+    fn length(&self) -> f64 {
+        (self.hi[0] - self.lo[0]).max(self.hi[1] - self.lo[1])
+    }
+    fn centre(&self) -> [f64; 2] {
+        [(self.lo[0] + self.hi[0]) / 2.0, (self.lo[1] + self.hi[1]) / 2.0]
+    }
+}
+
+fn bodies(s: &Session, kind: &str, room: &str) -> Vec<Body> {
+    use cadaddy_engine::doc::EntityKind;
+    let tag = format!("part:atom:{kind}");
+    let mut out = Vec::new();
+    for e in s.doc().unwrap().model.iter().filter(|e| e.common.xdata.iter().any(|t| t.value == tag)) {
+        let p = props::read(&e.common.xdata);
+        if !p.get("room").is_some_and(|r| r.text().contains(room)) {
+            continue;
+        }
+        let EntityKind::Mesh(m) = &e.kind else { panic!("a trade piece is a mesh") };
+        let zmax = m.vertices.iter().map(|v| v.z).fold(f64::MIN, f64::max);
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for v in &m.vertices {
+            lo = [lo[0].min(v.x), lo[1].min(v.y)];
+            hi = [hi[0].max(v.x), hi[1].max(v.y)];
+        }
+        let mut top = 0.0;
+        for f in &m.faces {
+            let pts: Vec<_> = f.v.iter().map(|i| m.vertices[*i as usize]).collect();
+            if pts.len() >= 3 && pts.iter().all(|q| (q.z - zmax).abs() < 1e-6) {
+                let n = pts.len();
+                top += ((0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum::<f64>() / 2.0).abs();
+            }
+        }
+        out.push(Body { props: p, lo, hi, top });
+    }
+    out
+}
+
+/// Q6870 fix-act-corridor-grid-stubs: a lay-in zone that a gypsum landing cuts in two is still
+/// one tile field over all of its zone (both parts), and its grid is laid at the module: main
+/// runners 4' o.c. the zone's full length, cross tees between them at the tile module, the wall
+/// angle along the walls, each piece a body of its own length (never a stub at one spot).
+#[test]
+fn lay_in_zone_gets_its_whole_tile_field_and_grid_at_the_module() {
+    const GAP0: f64 = 330.0;
+    const GAP1: f64 = 380.0;
+    let zones = json!([
+        {"level": "1", "room": "102", "outline": sq(X0, Y0, X1, Y1), "height_ft": 8, "ceiling_type": "T1", "source": "sample RCP"},
+        {"level": "1", "room": "102", "outline": sq(GAP0, Y0, GAP1, Y1), "height_ft": 9, "ceiling_type": "G1", "source": "sample RCP"},
+    ]);
+    let (s, _) = building(zones);
+    let zone_sf = ((X1 - X0) - (GAP1 - GAP0)) * (Y1 - Y0) / 144.0;
+    let in_gap = |x: f64| x > GAP0 + 1.0 && x < GAP1 - 1.0;
+    // The tiles: one field over both parts of the zone, its body's area the zone's.
+    let tiles = bodies(&s, "tile", "102");
+    assert_eq!(tiles.len(), 1, "one lay-in ceiling");
+    let t = &tiles[0];
+    assert!((num(&t.props, "area_sf") - zone_sf).abs() < 0.5, "tile area = zone area {zone_sf:.1}: {:?}", t.props);
+    assert!(
+        (t.top / 144.0 - zone_sf).abs() < 0.5,
+        "the tile field covers the whole zone ({zone_sf:.1} sf), not one strip of it: {:.1} sf",
+        t.top / 144.0
+    );
+    assert!(t.lo[0] < X0 + 0.5 && t.hi[0] > X1 - 0.5, "both parts tiled: x {:.1}..{:.1}", t.lo[0], t.hi[0]);
+    // Main runners: the zone's full length (along its long side, y), 4' o.c., in both parts.
+    let mains = bodies(&s, "grid_main", "102");
+    assert!(mains.len() >= 4, "mains in both parts at 4' o.c.: {}", mains.len());
+    for m in &mains {
+        assert!((m.length() - (Y1 - Y0)).abs() < 1.0, "a main runs the zone's length {:.1}\": {:.1}\" at {:?}", Y1 - Y0, m.length(), m.centre());
+        assert!((num(&m.props, "length_ft") * 12.0 - m.length()).abs() < 1.0, "its length is its body's: {:?}", m.props);
+        assert!(!in_gap(m.centre()[0]), "no main over the gypsum landing: {:?}", m.centre());
+    }
+    for part in [(X0, GAP0), (GAP1, X1)] {
+        let mut xs: Vec<f64> = mains.iter().map(|m| m.centre()[0]).filter(|x| *x > part.0 && *x < part.1).collect();
+        xs.sort_by(f64::total_cmp);
+        assert!(!xs.is_empty(), "mains in part {part:?}");
+        for w in xs.windows(2) {
+            assert!((w[1] - w[0] - 48.0).abs() < 0.5, "mains 4' o.c.: {xs:?}");
+        }
+    }
+    let main_ft: f64 = mains.iter().map(|m| num(&m.props, "length_ft")).sum();
+    // Cross tees: pieces at most 4' long, inside the zone, between the mains.
+    let tees = bodies(&s, "grid_tee", "102");
+    assert!(tees.len() > 20, "cross tees at the 2' module: {}", tees.len());
+    for c in &tees {
+        assert!(c.length() <= 48.5 && c.length() > 0.5, "a cross tee is at most 4': {:.1}\"", c.length());
+        assert!((num(&c.props, "length_ft") * 12.0 - c.length()).abs() < 1.0, "its length is its body's: {:?}", c.props);
+        let [x, y] = c.centre();
+        assert!(!in_gap(x) && x > X0 - 0.5 && x < X1 + 0.5 && y > Y0 - 0.5 && y < Y1 + 0.5, "inside the zone: {:?}", c.centre());
+    }
+    // A 2x2 grid: about 1 ft of grid per sq ft (the border rows decide the rest).
+    let tee_ft: f64 = tees.iter().map(|c| num(&c.props, "length_ft")).sum();
+    let grid = main_ft + tee_ft;
+    assert!(grid > 0.8 * zone_sf && grid < 1.2 * zone_sf, "grid {grid:.1} ft over {zone_sf:.1} sf (mains {main_ft:.1}, tees {tee_ft:.1})");
+    // Wall angle: along the walls only (not the edges against the landing), each run a body.
+    let wa = bodies(&s, "wall_angle", "102");
+    let want = (2.0 * (GAP0 - X0) + 2.0 * (X1 - GAP1) + 2.0 * (Y1 - Y0)) / 12.0;
+    let got: f64 = wa.iter().map(|w| num(&w.props, "length_ft")).sum();
+    assert!((got - want).abs() < 0.6, "wall angle {want:.2} ft along the walls: {got:.2}");
+    for w in &wa {
+        assert!((num(&w.props, "length_ft") * 12.0 - w.length()).abs() < 1.0, "its length is its body's: {:?}", w.props);
+    }
 }
