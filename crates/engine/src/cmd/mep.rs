@@ -2331,7 +2331,9 @@ fn read_pipes_from_tags(
             if let Some(k) = coarse_key(ci) {
                 *votes.entry(k).or_default().entry(t.system).or_default() += 1;
             }
-            if let Some((k, _)) = pen_key(ci).filter(|_| !fragment(ci)) {
+            // (Only a dash-dot kind's: a solid or dashed line is the pen's as it always was.)
+            let dotted = patterns.get(ci).is_some_and(|p| matches!(p.kind, linetypes::Kind::DashDot | linetypes::Kind::DashDotDot));
+            if let Some((k, _)) = pen_key(ci).filter(|_| dotted && !fragment(ci)) {
                 *fine.entry(k).or_default().entry(t.system).or_default() += 1;
             }
         }
