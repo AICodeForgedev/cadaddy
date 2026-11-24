@@ -573,6 +573,8 @@ fn one_spot(a: &TextItem, b: &TextItem) -> bool {
 fn views_and_notes(d: &Drawing, texts: &[TextItem]) -> (Vec<ViewTitle>, Vec<ScaleNote>) {
     let regions = view_regions(d);
     let mut out: Vec<ViewTitle> = Vec::new();
+    // each view's title height, beside it
+    let mut heights: Vec<f64> = Vec::new();
     let mut notes: Vec<ScaleNote> = Vec::new();
     // The sheet's horizontal rules, gathered the first time a title bar is looked for.
     let mut rules: Option<Vec<[f64; 3]>> = None;
@@ -660,7 +662,9 @@ fn views_and_notes(d: &Drawing, texts: &[TextItem]) -> (Vec<ViewTitle>, Vec<Scal
             at: [title.at.x, title.at.y],
             region: region_for(&regions, title.at, th),
         });
+        heights.push(th);
     }
+    far_regions(&mut out, &heights, &regions, texts);
     out.sort_by(|a, b| a.number.as_deref().unwrap_or("~").cmp(b.number.as_deref().unwrap_or("~")).then(a.title.cmp(&b.title)));
     // A reading of a note whose title is out of its reach (the shorter lettering of two readings)
     // is the view's its other reading at that spot titles.
@@ -694,6 +698,66 @@ fn region_for(regions: &[([f64; 4], usize)], at: Vec2, h: f64) -> Option<[f64; 4
         .filter(|(r, _)| drawn(r) && r[1] >= at.y && r[1] - at.y <= 12.0 * h && r[0] <= at.x + 4.0 * h && at.x <= r[2])
         .min_by(|a, b| (a.0[1] - at.y).total_cmp(&(b.0[1] - at.y)))
         .map(|(r, _)| *r)
+}
+
+/// The block of a titled view whose linework stands farther above its title than
+/// [`region_for`] reaches (its dimension strings, bollards and notes between): the nearest block
+/// right above the title that spans its start, that no other view has and that no other view's
+/// title stands under (Q6854: a 3/8" equipment plan's building was four inches over its title, so
+/// the sheet's plans were weighed by its 1/2" inset alone and came in at the inset's scale). So
+/// too for a view whose block is its title's own furniture ([`title_furniture`]: its bar, bubble
+/// and graphic scale), never its view. Only a plan's title ([`names_a_plan`]), and only a block
+/// of a view's size ([`FAR_VIEW_SHARE`] of the sheet's largest at least): a title block's rows
+/// over its sheet title are no view.
+fn far_regions(views: &mut [ViewTitle], heights: &[f64], regions: &[([f64; 4], usize)], texts: &[TextItem]) {
+    let mut claimed: Vec<[f64; 4]> = views.iter().filter_map(|v| v.region).collect();
+    let titles: Vec<[f64; 2]> = views.iter().map(|v| v.at).collect();
+    let largest = regions.iter().map(|(_, n)| *n).max().unwrap_or(0);
+    for (i, h) in heights.iter().enumerate() {
+        let Some(at) = views.get(i).filter(|v| names_a_plan(&v.title) && v.region.is_none_or(|r| title_furniture(&r, v.at, *h, texts))).map(|v| v.at)
+        else {
+            continue;
+        };
+        let own = views.get(i).and_then(|v| v.region);
+        let drawn = |r: &[f64; 4]| r[3] - r[1] > 8.0 * h && r[2] - r[0] > 8.0 * h;
+        // another view's title between the block and this one: the block is that view's
+        let titled_between =
+            |r: &[f64; 4]| titles.iter().enumerate().any(|(j, t)| j != i && t[0] >= r[0] && t[0] <= r[2] && t[1] > at[1] && t[1] < r[1]);
+        let pick = regions
+            .iter()
+            .filter(|(_, n)| *n as f64 >= FAR_VIEW_SHARE * largest as f64)
+            .map(|(r, _)| *r)
+            .filter(|r| {
+                drawn(r) && r[1] > at[1] && r[0] <= at[0] + 4.0 * h && at[0] <= r[2] && Some(*r) != own && !claimed.contains(r) && !titled_between(r)
+            })
+            .min_by(|a, b| a[1].total_cmp(&b[1]));
+        if let (Some(r), Some(v)) = (pick, views.get_mut(i)) {
+            v.region = Some(r);
+            claimed.push(r);
+        }
+    }
+}
+
+/// A block taken for a view far over its title ([`far_regions`]) has at least this share of the
+/// cells of the sheet's largest block.
+const FAR_VIEW_SHARE: f64 = 0.25;
+
+/// A view title's block at most this many title heights tall, holding no more than
+/// [`TITLE_FURNITURE_TEXTS`] texts, is the title's own furniture ([`title_furniture`]).
+const TITLE_FURNITURE_HEIGHTS: f64 = 16.0;
+const TITLE_FURNITURE_TEXTS: usize = 8;
+
+/// Whether the block `r` holding a view's title (at `at`, `h` high) is the title's own furniture
+/// (its bar, its number's bubble, its graphic scale), not the view: a thin block holding no more
+/// texts than a title's (its name, number, scale and the graphic scale's figures). A view's
+/// linework holds its labels and dimension strings (Q6854: a plan's title bar and graphic scale
+/// were taken for the plan).
+fn title_furniture(r: &[f64; 4], at: [f64; 2], h: f64, texts: &[TextItem]) -> bool {
+    let holds = r[0] <= at[0] && at[0] <= r[2] && r[1] <= at[1] && at[1] <= r[3];
+    holds
+        && r[3] - r[1] <= TITLE_FURNITURE_HEIGHTS * h
+        && texts.iter().filter(|t| t.at.x >= r[0] && t.at.x <= r[2] && t.at.y >= r[1] && t.at.y <= r[3]).take(TITLE_FURNITURE_TEXTS + 1).count()
+            <= TITLE_FURNITURE_TEXTS
 }
 
 /// Blocks of linework on the sheet: connected areas of an occupancy grid, with their cell
@@ -1203,13 +1267,15 @@ pub fn names_a_plan(title: &str) -> bool {
 const MAX_SCALE_VIEWS: usize = 500;
 
 /// The scale a sheet's plans print at (sheet inches per foot: 0.125 for `1/8" = 1'-0"`) and the
-/// biggest plan view printing it. Where every plan view's region was found: the scale of the plan
-/// views ([`names_a_plan`]) that draw the most of the building, each view's area on the sheet
-/// over its scale squared (a 1/4" power plan draws the whole floor, the two 1/2" enlarged plans
-/// beside it a room each, however many there are and however much of the sheet they take,
-/// Q6498). Else, and between scales that draw as much, the scale more of its plan views print,
-/// then the one whose views cover more of the sheet. A view not to scale or whose note doesn't
-/// read has no say. `None` without a plan view at a scale.
+/// biggest plan view printing it. Where every plan view's region was found: the scale of the
+/// sheet's biggest plan view ([`names_a_plan`]), unless the plan views of another scale draw
+/// [`OVERVIEW_DRAWN`] times as much of the building or more, each view's area on the sheet over
+/// its scale squared (a 1/4" power plan draws the whole floor, the two 1/2" enlarged plans beside
+/// it a room each, however many there are and however much of the sheet they take, Q6498; a
+/// 1/8" life safety plan in the corner of a 3/8" plan draws the same floor again, Q6854). Else
+/// the scale more of its plan views print, then the one whose views cover more of the sheet. A
+/// view not to scale or whose note doesn't read has no say. `None` without a plan view at a
+/// scale.
 pub fn plan_print_scale(views: &[ViewTitle]) -> Option<(f64, &ViewTitle)> {
     // (scale, views, their area, the biggest of them and its area, the building they draw)
     let mut by: Vec<(f64, usize, f64, &ViewTitle, f64, f64)> = Vec::new();
@@ -1236,8 +1302,24 @@ pub fn plan_print_scale(views: &[ViewTitle]) -> Option<(f64, &ViewTitle)> {
         }
     }
     let drawn = |e: &(f64, usize, f64, &ViewTitle, f64, f64)| if all_regions { e.5 } else { 0.0 };
-    by.into_iter().max_by(|a, b| drawn(a).total_cmp(&drawn(b)).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2))).map(|e| (e.0, e.3))
+    let most = by.iter().max_by(|a, b| drawn(a).total_cmp(&drawn(b)).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)))?;
+    // The scale of the sheet's biggest plan view, unless another scale's views draw far more of
+    // the building: a plan drawn again smaller in a corner (a life safety or code plan of the
+    // same floor) is an overview of the sheet's plan, never its scale (Q6854: a 3/8" equipment
+    // plan's sheet came in at its 1/8" life safety plan's scale, whose region reached a little
+    // past its building); an enlarged plan draws a part of the floor however big it is (Q6498).
+    let biggest = by.iter().filter(|_| all_regions).max_by(|a, b| a.4.total_cmp(&b.4));
+    let pick = match biggest {
+        Some(b) if drawn(most) < OVERVIEW_DRAWN * drawn(b) => b,
+        _ => most,
+    };
+    Some((pick.0, pick.3))
 }
+
+/// The views of another scale than a sheet's biggest plan view draw at least this many times as
+/// much of the building before theirs is the sheet's plans' scale ([`plan_print_scale`]): the
+/// same building drawn twice (a plan and its overview) draws about as much at either scale.
+const OVERVIEW_DRAWN: f64 = 2.0;
 
 /// The scale a view prints (sheet inches per foot), when it is to scale and its note reads.
 fn view_scale(v: &ViewTitle) -> Option<f64> {
@@ -1261,6 +1343,10 @@ pub struct SheetScales {
     pub view: ViewTitle,
     pub plan_views: Vec<f64>,
     pub other_views: Vec<f64>,
+    /// Every plan view's block on the sheet was found, so `plans` is its biggest plan view's
+    /// scale (or the one whose views draw far more of the building), never a guess by count: a
+    /// reading at another plan view's scale is that view's, not the sheet's plans' (Q6854).
+    pub weighed: bool,
 }
 
 impl SheetScales {
@@ -1304,7 +1390,8 @@ pub fn sheet_scales(d: &Drawing) -> Option<SheetScales> {
             list.push(k);
         }
     }
-    Some(SheetScales { plans, view, plan_views, other_views })
+    let weighed = views.iter().take(MAX_SCALE_VIEWS).filter(|v| plan_view_scale(v).is_some()).all(|v| v.region.is_some());
+    Some(SheetScales { plans, view, plan_views, other_views, weighed })
 }
 
 /// The title of a view that is no plan (a detail, a section, an elevation) printing `k` sheet
@@ -1414,6 +1501,15 @@ mod tests {
         // As often: the bigger.
         let tie = [view("FLOOR PLAN", Some("1/4\" = 1'-0\""), 500.0), view("ENLARGED PLAN", Some("1/2\" = 1'-0\""), 300.0)];
         assert_eq!(plan_print_scale(&tie).map(|(k, _)| k), Some(0.25));
+        // Q6854: a 3/8" plan with its floor drawn again at 1/8" in a corner (a life safety plan,
+        // its block reaching a little past the building) prints 3/8": the overview draws about as
+        // much of the building, not twice as much.
+        let overview = [
+            view("EQUIPMENT PLAN", Some("3/8\" = 1'-0\""), 1000.0),
+            view("LIFE SAFETY PLAN", Some("1/8\" = 1'-0\""), 170.0),
+            view("ENLARGED COOLER PLAN", Some("1/2\" = 1'-0\""), 240.0),
+        ];
+        assert_eq!(plan_print_scale(&overview).map(|(k, v)| (k, v.title.clone())), Some((0.375, "EQUIPMENT PLAN".to_string())));
         // None to scale, or none a plan: nothing.
         let mut nts = view("FLOOR PLAN", None, 100.0);
         nts.not_to_scale = true;
@@ -1728,6 +1824,50 @@ mod tests {
         assert!(det.not_to_scale && det.scale_text.is_none());
         let r2 = det.region.expect("detail region");
         assert!(r2[0] >= 850.0 && r2[2] <= 1110.0 && r2[3] >= 800.0 && r2[1] >= 550.0, "{r2:?}");
+    }
+
+    /// Q6854: a sheet whose plan stands far over its boxed title (bollards and dimension strings
+    /// between), with a 1/2" enlarged plan and a 1/8" overview of the floor beside it: the plan's
+    /// title takes the block above it that no other view has (not its own box), and the sheet's
+    /// plans print its 3/8".
+    #[test]
+    fn a_plan_far_over_its_title_is_its_view_and_gives_the_sheets_scale() {
+        let mut d = bordered();
+        // the plan, 180 units over its title (24 title heights), bollards between
+        plan(&mut d, 600.0, 300.0, 700.0, 500.0);
+        for x in [700.0, 900.0, 1100.0] {
+            line(&mut d, (x, 200.0), (x + 10.0, 200.0));
+            line(&mut d, (x + 10.0, 200.0), (x + 10.0, 210.0));
+            line(&mut d, (x + 10.0, 210.0), (x, 210.0));
+            line(&mut d, (x, 210.0), (x, 200.0));
+        }
+        text(&mut d, "EQUIPMENT PLAN", 900.0, 120.0, 7.4);
+        text(&mut d, "SCALE: 3/8\" = 1'-0\"", 900.0, 111.0, 4.6);
+        // its title boxed with its graphic scale: a block of its own holding the title, ten title
+        // heights tall, no view
+        line(&mut d, (860.0, 90.0), (1060.0, 90.0));
+        line(&mut d, (1060.0, 90.0), (1060.0, 165.0));
+        line(&mut d, (1060.0, 165.0), (860.0, 165.0));
+        line(&mut d, (860.0, 165.0), (860.0, 90.0));
+        text(&mut d, "0", 1000.0, 95.0, 3.0);
+        text(&mut d, "8'", 1040.0, 95.0, 3.0);
+        // the enlarged plan, its block right over its title
+        plan(&mut d, 100.0, 300.0, 200.0, 200.0);
+        text(&mut d, "ENLARGED COOLER PLAN", 100.0, 270.0, 7.4);
+        text(&mut d, "SCALE: 1/2\" = 1'-0\"", 100.0, 261.0, 4.6);
+        // the floor again at 1/8", its block a little past a third of the plan's each way
+        plan(&mut d, 100.0, 1050.0, 260.0, 180.0);
+        text(&mut d, "LIFE SAFETY PLAN", 100.0, 1020.0, 7.4);
+        text(&mut d, "SCALE: 1/8\" = 1'-0\"", 100.0, 1011.0, 4.6);
+        let v = view_titles(&d, &texts(&d));
+        let region = |t: &str| v.iter().find(|x| x.title == t).and_then(|x| x.region);
+        let r = region("EQUIPMENT PLAN").expect("the plan's block");
+        assert!(r[0] <= 600.0 && r[2] >= 1300.0 && r[1] <= 300.0 && r[1] > 250.0 && r[3] >= 800.0, "{r:?}");
+        let cooler = region("ENLARGED COOLER PLAN").expect("the enlarged plan's block");
+        assert!(cooler[2] <= 310.0 && cooler[3] <= 510.0, "{cooler:?}");
+        assert_eq!(sheet_plan_print_scale(&d).map(|(k, v)| (k, v.title)), Some((0.375, "EQUIPMENT PLAN".to_string())));
+        let sc = sheet_scales(&d).expect("three scales");
+        assert!(sc.weighed);
     }
 
     /// A made-up 42x30 sheet's border (spans the sheet: not a view).

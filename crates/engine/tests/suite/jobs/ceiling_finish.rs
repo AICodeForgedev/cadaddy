@@ -304,3 +304,133 @@ fn the_ceiling_moved_up_keeps_its_height_over_boards_a_little_off() {
     // it ends 1.5" up, not 0.9".
     moved_over_stale_boards(-0.6, 1.5);
 }
+
+/// The suspended ceiling's height (inches): well under the rated membrane on the joists.
+const SUSPENDED_IN: f64 = 95.0;
+
+/// Q6862 fix-board-move-drags-ceiling: room 101's ceiling suspended at 95" under the rated
+/// membrane (two layers stacked under the joists, as built), with its own board hung `gap` inches
+/// under it (0: on it), numbered layer 1 the way a board hung by hand is (so the membrane's layer
+/// 2 is the highest number). Set straight into the drawing so no edit follow-up sees it. The
+/// ceiling, its membrane sheets and its suspended boards.
+fn suspended_under_membrane(gap: f64) -> (Session, Handle, Vec<Handle>, Vec<Handle>) {
+    let (mut s, _) = building();
+    let c = ceiling_at(s.doc().unwrap(), [120.0, 120.0]);
+    let membrane = sheets(s.doc().unwrap());
+    let face = board_face(s.doc().unwrap());
+    let d = s.doc_mut().unwrap();
+    let cz = bx(d.model.get(c).unwrap()).0[2];
+    d.modify_entity(c, |e| {
+        if let EntityKind::Mesh(m) = &mut e.kind {
+            for v in &mut m.vertices {
+                v.z += SUSPENDED_IN - cz;
+            }
+        }
+    })
+    .unwrap();
+    // Its board: a copy of each membrane sheet of the last layer, each plate a little smaller (so
+    // the membrane's layer 1 weighs most, as where a ceiling's own boards are fewer than the
+    // membrane's sheets), hung at the ceiling.
+    let last: Vec<Entity> = membrane.iter().map(|h| Entity::clone(d.model.get(*h).unwrap())).filter(|e| get(&ps(e), "layer") == "2").collect();
+    assert!(!last.is_empty(), "the membrane's last layer");
+    let mut boards = Vec::new();
+    for mut e in last {
+        let mut p = ps(&e);
+        p.set("layer", props::Prop::new("1", props::Source::computed()));
+        e.common.xdata = props::write(&e.common.xdata, &p).into();
+        if let EntityKind::Mesh(m) = &mut e.kind {
+            shrink_plates(m, 0.9);
+            for v in &mut m.vertices {
+                v.z += SUSPENDED_IN - gap - face;
+            }
+        }
+        boards.push(d.add(&cadaddy_engine::doc::Space::Model, e.common.clone(), e.kind.clone()).unwrap());
+    }
+    (s, c, membrane, boards)
+}
+
+/// Each plate of a sheet mesh (the vertices its faces join) scaled by `f` in plan about its centre.
+fn shrink_plates(m: &mut cadaddy_engine::doc::Mesh, f: f64) {
+    let n = m.vertices.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            i = p[i];
+        }
+        i
+    }
+    for face in &m.faces {
+        let vs: Vec<usize> = face.v.iter().map(|v| *v as usize).collect();
+        for w in vs.windows(2) {
+            let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+            parent[b] = a;
+        }
+    }
+    let mut ext: std::collections::HashMap<usize, [f64; 4]> = std::collections::HashMap::new();
+    for i in 0..n {
+        let r = root(&mut parent, i);
+        let v = m.vertices[i];
+        let x = ext.entry(r).or_insert([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY]);
+        *x = [x[0].min(v.x), x[1].min(v.y), x[2].max(v.x), x[3].max(v.y)];
+    }
+    for i in 0..n {
+        let x = ext[&root(&mut parent, i)];
+        let (cx, cy) = ((x[0] + x[2]) / 2.0, (x[1] + x[3]) / 2.0);
+        let v = &mut m.vertices[i];
+        v.x = cx + (v.x - cx) * f;
+        v.y = cy + (v.y - cy) * f;
+    }
+}
+
+fn ceiling_z(s: &Session, c: Handle) -> f64 {
+    bx(s.doc().unwrap().model.get(c).unwrap()).0[2]
+}
+
+fn move_z(s: &mut Session, hs: &[Handle], dz: f64) {
+    let hs: Vec<String> = hs.iter().map(|h| h.hex()).collect();
+    s.execute("3dmove", &json!({"handles": hs, "delta": [0.0, 0.0, dz]})).expect("3dmove");
+}
+
+#[test]
+fn moving_the_rated_membrane_leaves_the_suspended_ceiling_under_it() {
+    let (mut s, c, membrane, _) = suspended_under_membrane(0.0);
+    assert!((ceiling_z(&s, c) - SUSPENDED_IN).abs() < 1e-6);
+    // The membrane down 2" and back up: the ceiling under it never moves.
+    move_z(&mut s, &membrane, -2.0);
+    assert!((ceiling_z(&s, c) - SUSPENDED_IN).abs() < 1.0 / 64.0, "membrane down 2\": the ceiling at {}", ceiling_z(&s, c));
+    move_z(&mut s, &membrane, 2.0);
+    assert!((ceiling_z(&s, c) - SUSPENDED_IN).abs() < 1.0 / 64.0, "membrane back up: the ceiling at {}", ceiling_z(&s, c));
+}
+
+#[test]
+fn a_board_moved_onto_its_ceiling_leaves_the_ceiling_where_it_is() {
+    // The ceiling's own board hung 2" under it, raised onto it (the membrane with it, onto the
+    // joists from 2" under them): the gap is closed, the ceiling stays at 95".
+    let (mut s, c, membrane, boards) = suspended_under_membrane(2.0);
+    move_z(&mut s, &membrane, -2.0);
+    let both: Vec<Handle> = membrane.iter().chain(boards.iter()).copied().collect();
+    s.log.clear();
+    move_z(&mut s, &both, 2.0);
+    assert!((ceiling_z(&s, c) - SUSPENDED_IN).abs() < 1.0 / 64.0, "boards closed onto it: the ceiling at {}", ceiling_z(&s, c));
+    let log = s.log.join("\n");
+    assert!(log.contains("left where"), "the boards not followed are said: {log}");
+    // Its board alone, closing the gap: the same.
+    let (mut s, c, _, boards) = suspended_under_membrane(2.0);
+    move_z(&mut s, &boards, 2.0);
+    assert!((ceiling_z(&s, c) - SUSPENDED_IN).abs() < 1.0 / 64.0, "board closed onto it: the ceiling at {}", ceiling_z(&s, c));
+}
+
+#[test]
+fn the_suspended_ceilings_own_board_moved_away_takes_it_along() {
+    // The person moves the ceiling by its board: down 1", the ceiling with it (not up onto the
+    // membrane, whose layer number is the higher).
+    let (mut s, c, _, boards) = suspended_under_membrane(0.0);
+    move_z(&mut s, &boards, -1.0);
+    assert!((ceiling_z(&s, c) - (SUSPENDED_IN - 1.0)).abs() < 1.0 / 64.0, "the ceiling at {}", ceiling_z(&s, c));
+    let p = ps(s.doc().unwrap().model.get(c).unwrap());
+    assert!((get(&p, "boards_in").parse::<f64>().unwrap() - 0.625).abs() < 1e-6, "its own board's depth, not up to the membrane: {p:?}");
+    for h in devices(s.doc().unwrap()) {
+        let top = bx(s.doc().unwrap().model.get(h).unwrap()).1[2];
+        assert!((top - (SUSPENDED_IN - 1.0)).abs() < 0.1, "device top at {top}");
+    }
+}

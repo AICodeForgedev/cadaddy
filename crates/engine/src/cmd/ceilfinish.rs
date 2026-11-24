@@ -20,6 +20,10 @@
 //!   as after any device move. A ceiling moved by hand keeps the height it was given (Q6852):
 //!   the pieces laid on it are laid again at its face, never the ceiling set back on its pieces,
 //!   and pieces that were off it before the edit are reported, their offset not carried along.
+//!   A ceiling follows its boards only where the command took its finished face (the boards
+//!   nothing of it hangs under) away from it (Q6862): a board moved onto the ceiling closes a gap,
+//!   and the membrane or channel of the assembly over a suspended ceiling is not its face; those
+//!   ceilings stay where they are, and the command line says so.
 //!
 //! `bim.atoms.build` (and `model.build`'s trade pieces) runs [`settle`] once the boards are laid.
 //! The rule is general: nothing here is a job's value. Nothing here panics; every scan is capped.
@@ -54,6 +58,8 @@ const MOUNTED_IN: f64 = 12.0;
 const SLACK_IN: f64 = 1.0 / 64.0;
 /// A box this far from its device in plan (inches) is not over it (a wall box).
 const BOX_REACH_IN: f64 = 12.0;
+/// Most parts of one ceiling compared with one another for what hangs under what.
+const MAX_STACK_PARTS: usize = 4_000;
 
 /// The notes on the boxes and raceway ends that followed a device set flush with its ceiling.
 const FOLLOWED: Why = Why {
@@ -239,14 +245,47 @@ fn usual(vals: &[(f64, f64)], step: f64) -> Option<f64> {
     best.map(|(_, v)| v)
 }
 
-/// A ceiling's finished face from its sheets: the underside of its last layer and the top of its
-/// first (drawing units).
+/// The plan area two parts share (their extents').
+fn overlap(a: &Sheet, b: &Sheet) -> f64 {
+    let w = a.max[0].min(b.max[0]) - a.min[0].max(b.min[0]);
+    let h = a.max[1].min(b.max[1]) - a.min[1].max(b.min[1]);
+    if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
+}
+
+/// Which of a ceiling's sheet parts are its finished face (Q6862): the ones not mostly over other
+/// parts of it, whatever layer number they carry (a board hung under a rated membrane is the face,
+/// the membrane on the joists over it is not). Too many to compare: its last layer's.
+fn exposed(sheets: &[Sheet], k: f64) -> Vec<bool> {
+    if sheets.len() > MAX_STACK_PARTS {
+        let last = sheets.iter().map(|s| s.layer).max().unwrap_or(1);
+        return sheets.iter().map(|s| s.layer == last).collect();
+    }
+    let eps = k / 64.0;
+    sheets
+        .iter()
+        .map(|s| {
+            let own = ((s.max[0] - s.min[0]) * (s.max[1] - s.min[1])).max(0.0);
+            let under: f64 = sheets.iter().filter(|t| t.hi <= s.lo + eps && t.lo < s.lo - eps).map(|t| overlap(s, t)).sum();
+            under < 0.5 * own
+        })
+        .collect()
+}
+
+/// A ceiling's finished face from its sheets: the usual underside of the parts that are its face
+/// ([`exposed`]), and the top of the stack laid over that face, layer on layer (drawing units).
 fn face_of(sheets: &[Sheet], k: f64) -> Option<(f64, f64)> {
-    let last = sheets.iter().map(|s| s.layer).max()?;
-    let first = sheets.iter().map(|s| s.layer).min()?;
     let step = k / 32.0;
-    let face = usual(&sheets.iter().filter(|s| s.layer == last).map(|s| (s.lo, s.area)).collect::<Vec<_>>(), step)?;
-    let top = usual(&sheets.iter().filter(|s| s.layer == first).map(|s| (s.hi, s.area)).collect::<Vec<_>>(), step)?;
+    let open = exposed(sheets, k);
+    let faces: Vec<(f64, f64)> = sheets.iter().zip(&open).filter(|(_, o)| **o).map(|(s, _)| (s.lo, s.area)).collect();
+    let face = usual(&faces, step)?;
+    let his = |lo: f64| sheets.iter().filter(|s| (s.lo - lo).abs() <= step).map(|s| (s.hi, s.area)).collect::<Vec<_>>();
+    let mut top = usual(&his(face), step)?;
+    for _ in 0..64 {
+        match usual(&his(top), step) {
+            Some(t) if t > top + step => top = t,
+            _ => break,
+        }
+    }
     (top > face).then_some((face, top))
 }
 
@@ -312,14 +351,14 @@ struct SetCeiling {
     was: f64,
     face: f64,
     boards_in: f64,
-    /// Its last layer's sheets: the face over a point is the one over it (a ceiling stepped
-    /// under a beam or a lower member).
+    /// Its finished face's sheets ([`exposed`]): the face over a point is the one over it (a
+    /// ceiling stepped under a beam or a lower member).
     last: Vec<Sheet>,
 }
 
 impl SetCeiling {
-    /// The finished face over plan point `p`: the underside of the last layer's sheet over it,
-    /// else the ceiling's.
+    /// The finished face over plan point `p`: the underside of the face's sheet over it, else the
+    /// ceiling's.
     fn face_at(&self, p: cadaddy_geom::Vec2) -> f64 {
         self.last.iter().filter(|s| s.covers(p)).map(|s| s.lo).reduce(f64::min).unwrap_or(self.face)
     }
@@ -384,8 +423,7 @@ fn set_ceilings(
                 moved += 1;
             }
         }
-        let last_layer = sheets.iter().map(|s| s.layer).max().unwrap_or(1);
-        let last: Vec<Sheet> = sheets.iter().filter(|s| s.layer == last_layer).copied().collect();
+        let last: Vec<Sheet> = sheets.iter().zip(exposed(&sheets, k)).filter(|(_, o)| *o).map(|(s, _)| *s).collect();
         out.push(SetCeiling { handle: host, was: was.get(&host).copied().unwrap_or(z), face, boards_in: boards, last });
     }
     (out, moved)
@@ -636,8 +674,9 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
     let Some(sp) = d.building_spec.as_deref().and_then(|j| BuildingSpec::from_json(j).ok()) else { return };
     let k = upf_of(&sp) / 12.0;
     let slack = SLACK_IN * k;
-    // The ceilings whose boards the command moved, and the ceilings it moved itself (how far).
-    let mut boards_moved: BTreeSet<Handle> = BTreeSet::new();
+    // The sheet parts the command moved (the ceiling each hangs on, before, after), and the
+    // ceilings it moved itself (how far).
+    let mut parts_moved: Vec<(Handle, Sheet, Sheet)> = Vec::new();
     let mut ceilings_moved: BTreeMap<Handle, f64> = BTreeMap::new();
     let mut was: HashMap<Handle, f64> = HashMap::new();
     let mut ceilings: Option<Ceilings> = None;
@@ -649,8 +688,10 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
             for (sa, sb) in pa.iter().zip(pb.iter()) {
                 if (sa.lo - sb.lo).abs() > slack || (sa.hi - sb.hi).abs() > slack {
                     let cs = ceilings.get_or_insert_with(|| Ceilings::of(&d));
-                    if let Some(h) = cs.own(super::bspec::made_level(b).as_deref(), sb) {
-                        boards_moved.insert(h);
+                    if let Some(h) = cs.own(super::bspec::made_level(b).as_deref(), sb)
+                        && parts_moved.len() < MAX_ELEMENTS
+                    {
+                        parts_moved.push((h, *sa, *sb));
                     }
                 }
             }
@@ -663,7 +704,41 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
             was.insert(*h, za);
         }
     }
+    // A ceiling follows its boards where the command took its finished face away from it (the
+    // person moved the ceiling by its board); a board moved onto it closes a gap, and a board
+    // with the ceiling's face under it (the membrane on the joists over a suspended ceiling)
+    // is not its face: those ceilings stay.
+    let mut boards_moved: BTreeSet<Handle> = BTreeSet::new();
+    let hosts_moved: BTreeSet<Handle> = parts_moved.iter().map(|p| p.0).collect();
+    if !hosts_moved.is_empty() {
+        let faces: HashMap<Handle, Vec<Sheet>> = sheets_by_ceiling(before, Some(&hosts_moved))
+            .into_iter()
+            .map(|(c, ss)| {
+                let open = exposed(&ss, k);
+                (c, ss.into_iter().zip(open).filter(|(_, o)| *o).map(|(s, _)| s).collect())
+            })
+            .collect();
+        let same = |a: &Sheet, b: &Sheet| {
+            [a.lo - b.lo, a.hi - b.hi, a.min[0] - b.min[0], a.min[1] - b.min[1], a.max[0] - b.max[0], a.max[1] - b.max[1]]
+                .iter()
+                .all(|v| v.abs() < 1e-9)
+        };
+        for (c, sa, sb) in &parts_moved {
+            let Some(zc) = before.model.get(*c).and_then(|e| ceiling_z(e)) else { continue };
+            let face = faces.get(c).is_some_and(|fs| fs.iter().any(|f| same(f, sa)));
+            if face && (sb.lo - zc).abs() > (sa.lo - zc).abs() + slack {
+                boards_moved.insert(*c);
+            }
+        }
+    }
+    let left: usize = hosts_moved.iter().filter(|c| !boards_moved.contains(*c) && !ceilings_moved.contains_key(*c)).count();
+    let left_said = format!(
+        "{left} ceiling(s) left where they are: the boards moved were not their finished face (the assembly's layers over them) or were moved onto it"
+    );
     if boards_moved.is_empty() && ceilings_moved.is_empty() {
+        if left > 0 {
+            s.echo(left_said);
+        }
         return;
     }
     for c in &boards_moved {
@@ -737,7 +812,7 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
     let hosts: BTreeSet<Handle> = boards_moved.iter().chain(ceilings_moved.keys()).copied().collect();
     let (set, moved) = set_ceilings(dm, &sp, Some(&hosts), &was, &kept);
     let lifted = lift_devices(dm, &sp, &set, &touched).into_iter().filter(|l| l.moved).count();
-    if moved > 0 || lifted > 0 || !along.is_empty() || !stale.is_empty() {
+    if moved > 0 || lifted > 0 || !along.is_empty() || !stale.is_empty() || left > 0 {
         let mut said: Vec<String> = Vec::new();
         if !kept.is_empty() {
             said.push(format!(
@@ -759,6 +834,9 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
             ));
         }
         said.push(format!("{lifted} device(s) set flush with them"));
+        if left > 0 {
+            said.push(left_said);
+        }
         s.echo(said.join("; "));
     }
 }
@@ -798,6 +876,29 @@ mod tests {
         let (face, top) = face_of(&sheets, 1.0).unwrap();
         assert!((face - 99.375).abs() < 1e-9 && (top - 100.625).abs() < 1e-9);
         assert_eq!(face_of(&[], 1.0), None);
+    }
+
+    #[test]
+    fn the_face_is_the_board_nothing_hangs_under_whatever_its_layer_number() {
+        // A rated membrane (layers 1 and 2, staggered) on the joists at 108, and the suspended
+        // ceiling's own board numbered layer 1 at 95: the face is 95, the boards 5/8" deep.
+        let s = |layer: u32, lo: f64, hi: f64, x0: f64, x1: f64| Sheet {
+            host: Handle(1),
+            layer,
+            lo,
+            hi,
+            area: (x1 - x0) * 48.0,
+            min: [x0, 0.0],
+            max: [x1, 48.0],
+        };
+        let sheets =
+            [s(1, 107.375, 108.0, 0.0, 96.0), s(2, 106.75, 107.375, 0.0, 48.0), s(2, 106.75, 107.375, 48.0, 96.0), s(1, 95.0, 95.625, 0.0, 96.0)];
+        assert_eq!(exposed(&sheets, 1.0), vec![false, false, false, true]);
+        let (face, top) = face_of(&sheets, 1.0).unwrap();
+        assert!((face - 95.0).abs() < 1e-9 && (top - 95.625).abs() < 1e-9, "{face} {top}");
+        // Side by side (a ceiling stepped under a beam): both faces.
+        let step = [s(1, 100.0, 100.625, 0.0, 48.0), s(1, 90.0, 90.625, 48.0, 96.0)];
+        assert_eq!(exposed(&step, 1.0), vec![true, true]);
     }
 
     #[test]

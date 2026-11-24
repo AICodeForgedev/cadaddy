@@ -11,6 +11,8 @@ mod conformance;
 mod dwg_acds;
 mod dwg_active_layout;
 mod dwg_anonymous_block_names;
+#[cfg(not(target_arch = "wasm32"))]
+mod dwg_bridge_raw_keep;
 mod dwg_ctrl_chars;
 mod dwg_damaged;
 mod dwg_dim_null_block;
