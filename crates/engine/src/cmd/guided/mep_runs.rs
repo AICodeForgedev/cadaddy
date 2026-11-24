@@ -10,7 +10,9 @@ pub(crate) fn set_pipe_legend(job: &GuidedJob) -> Vec<super::mep::linetypes::Leg
     let piping = |number: &str, discipline: &str, kind: &str, _: &str| {
         !loaded.contains(&number.trim().to_ascii_uppercase())
             && !kind.contains("plan")
-            && (discipline.eq_ignore_ascii_case("P") || super::mep::linetypes::combined_discipline(discipline))
+            && (discipline.eq_ignore_ascii_case("P")
+                || super::mep::linetypes::combined_discipline(discipline)
+                || super::mep::linetypes::combined_discipline(&cadaddy_mepfix::sheet_facts::designator_letters(number)))
     };
     let mut out: Vec<super::mep::linetypes::LegendLine> = Vec::new();
     for (_, d) in pages_where(job, &piping) {

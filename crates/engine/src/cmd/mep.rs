@@ -1660,6 +1660,12 @@ const DASH_GAP_PER_DASH: f64 = 1.5;
 const DASHED_MIN_PIECES: usize = 3;
 /// A piece no longer than this (feet, on the plan) is a dot: a dash-dot line's dot.
 const DOT_MAX_FT: f64 = 0.02;
+/// A line of fewer pieces than [`DASHED_MIN_PIECES`] shorter than this (feet, on the plan) says
+/// no line type: a tag nearest it votes for none.
+const FRAGMENT_FT: f64 = 2.5;
+/// A line type of a pen is a service by its tags when at least this many of them (most of them
+/// one service's) are on its lines: fewer leave it to the pen's.
+const LINE_TYPE_MIN_VOTES: usize = 3;
 /// How far (degrees) a dash and the gap to the next may turn from each other.
 const DASH_TURN_DEG: f64 = 10.0;
 /// A joined line runs straight on through a point where it turns less than this (degrees).
@@ -2019,14 +2025,30 @@ fn read_pipes_from_tags(
             size_lettering.push((*h, t.chars().count()));
         }
     }
+    // The plan's piping legend line types (Q6891), then the set's: how a line no tag names is
+    // typed by its line type, and the letters a legend prints in a line (`—— D ——`).
+    let legend: Vec<linetypes::LegendLine> = {
+        let mut l = linetypes::read_legend(ents, notes);
+        l.extend(title.legend.iter().cloned());
+        l
+    };
+    let legend_letters = |code: &str| -> Option<&'static str> {
+        legend.iter().find(|l| l.lettered && !l.letters.is_empty() && l.letters.eq_ignore_ascii_case(code)).map(|l| l.code)
+    };
     // A code too short to be a tag alone (`V`, `G`, `GW`): its line's when lettered in a break of
     // it (`—V—`, step 2b). (Not fire protection's `F`: the sprinkler reader's, and a lone letter.)
+    // And the letters the legend prints in a line of a service (`D` for its condensate).
     let mut letter_tags: Vec<(PipeTag, (f64, usize))> = Vec::new();
+    // (Of them, the legend's letters: each names its own line, not its pen.)
+    let mut by_legend_letters: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (hd, t, at, h) in notes {
         let code = t.trim();
+        let by_code = || if size_only_code(code) { system_code(code).filter(|s| *s != "FP") } else { None };
+        if by_code().is_none() && parse_pipe_tag(t).is_none() && legend_letters(code).is_some() {
+            by_legend_letters.insert(code.to_ascii_uppercase());
+        }
         if parse_pipe_tag(t).is_none()
-            && size_only_code(code)
-            && let Some(system) = system_code(code).filter(|s| *s != "FP")
+            && let Some(system) = by_code().or_else(|| legend_letters(code))
         {
             let line = label_line(by_handle.get(hd).copied(), *at, *h, code.chars().count());
             letter_tags.push((PipeTag { at: *at, line, system, also: None, size_in: None, text: t.clone() }, (*h, code.chars().count())));
@@ -2120,11 +2142,20 @@ fn read_pipes_from_tags(
             }
         }
         // ... and its dark lines on the walls' layer are not walls drawn dark (their two faces).
-        let dark_walls: Vec<&Arc<Entity>> = ents
-            .iter()
-            .copied()
-            .filter(|e| e.common.layer.eq_ignore_ascii_case("A-WALL") && !screened(&e.common.color) && !leaders.contains(&e.handle))
-            .collect();
+        // (Lines in a pattern, dashed or dash-dot side by side, are no wall's two faces: a
+        // trade's pen the import put on the walls' layer, Q6891.)
+        let dark_walls: Vec<&Arc<Entity>> = {
+            let all: Vec<&Arc<Entity>> = ents
+                .iter()
+                .copied()
+                .filter(|e| e.common.layer.eq_ignore_ascii_case("A-WALL") && !screened(&e.common.color) && !leaders.contains(&e.handle))
+                .collect();
+            let same_pen = |_: &Handle| Some(String::new());
+            let (joined, kinds) = join_dashes(chains(&all), &same_pen, upf, &[], false);
+            let patterned: std::collections::HashSet<Handle> =
+                joined.iter().zip(&kinds).filter(|(_, k)| k.patterned()).flat_map(|((_, hs), _)| hs.iter().copied()).collect();
+            all.into_iter().filter(|e| !patterned.contains(&e.handle)).collect()
+        };
         all > 0.0 && grey >= TRADE_OVER_SCREEN_SHARE * all && !faced(&super::perceive::geometry::segments(&dark_walls), upf)
     };
     let linework: Vec<&Arc<Entity>> = ents
@@ -2161,7 +2192,11 @@ fn read_pipes_from_tags(
     let twin_lines: Vec<&Arc<Entity>> = dark.iter().copied().filter(|e| !e.common.layer.eq_ignore_ascii_case("A-WALL")).collect();
     // Read off all its linework (its tags off its dark pen): the screened walls' faces stay out.
     let mut all_lines = false;
+    // (A plan read as double lines is typed only by its tags and title: with none, its single
+    // lines are read, which their line types may type, Q6891.)
+    let typed_by_tags = !(pipe_tags.is_empty() && letter_tags.is_empty() && untagged.is_none());
     let twin_read = twin_chains(&twin_lines, upf)
+        .filter(|_| typed_by_tags)
         .filter(|(c, _)| {
             twin_by_labels(c, &join_dashes(chains(&dark), &dash_pen, upf, &breaks, false).0, &tag_points, 2.0 * upf, SIZE_LABEL_REACH_FT * upf)
         })
@@ -2262,19 +2297,47 @@ fn read_pipes_from_tags(
     let mut pen_system: std::collections::HashMap<String, &'static str> = std::collections::HashMap::new();
     // The pens typed by the legend's line types, and why (each run of them says so).
     let mut legend_why: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut legend_pen: std::collections::HashMap<String, &'static str> = std::collections::HashMap::new();
+    // The pen and whether it is drawn in a pattern, as a key: the system most of its tags give
+    // it, where its line types' own tags ([`LINE_TYPE_MIN_VOTES`] and more, `pen_system`) don't
+    // give one (Q6891: a pen drawing several services tells them apart by line type).
+    let coarse_key = |ci: usize| -> Option<String> {
+        let first = all_chains.get(ci)?.1.first()?;
+        Some(format!("{}|{}", pen_of(first)?, patterns.get(ci).is_some_and(linetypes::Pattern::patterned)))
+    };
+    let mut coarse_system: std::collections::HashMap<String, &'static str> = std::collections::HashMap::new();
+    // A piece too short to say its line type (a dash or two by a label) votes for none.
+    let fragment = |ci: usize| {
+        all_chains
+            .get(ci)
+            .is_some_and(|(pts, hs)| hs.len() < DASHED_MIN_PIECES && pts.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>() < FRAGMENT_FT * upf)
+            && !patterns.get(ci).is_some_and(linetypes::Pattern::patterned)
+    };
     if !twin {
+        let majority = |votes: std::collections::HashMap<String, BTreeMap<&'static str, usize>>,
+                        into: &mut std::collections::HashMap<String, &'static str>,
+                        least: usize| {
+            for (k, v) in votes {
+                let n: usize = v.values().sum();
+                if let Some((sys, _)) = v.into_iter().max_by_key(|(_, c)| *c).filter(|(_, c)| 2 * *c > n && n >= least) {
+                    into.insert(k, sys);
+                }
+            }
+        };
         let mut votes: std::collections::HashMap<String, BTreeMap<&'static str, usize>> = std::collections::HashMap::new();
-        for t in &pipe_tags {
-            if let Some((k, _)) = nearest(t.line).and_then(pen_key) {
+        let mut fine: std::collections::HashMap<String, BTreeMap<&'static str, usize>> = std::collections::HashMap::new();
+        for t in pipe_tags.iter().filter(|t| !by_legend_letters.contains(&t.text.trim().to_ascii_uppercase())) {
+            let Some(ci) = nearest(t.line) else { continue };
+            if let Some(k) = coarse_key(ci) {
                 *votes.entry(k).or_default().entry(t.system).or_default() += 1;
             }
-        }
-        for (k, v) in votes {
-            let n: usize = v.values().sum();
-            if let Some((sys, _)) = v.into_iter().max_by_key(|(_, c)| *c).filter(|(_, c)| 2 * *c > n) {
-                pen_system.insert(k, sys);
+            if let Some((k, _)) = pen_key(ci).filter(|_| !fragment(ci)) {
+                *fine.entry(k).or_default().entry(t.system).or_default() += 1;
             }
         }
+        let voted: std::collections::HashSet<String> = fine.keys().cloned().collect();
+        majority(votes, &mut coarse_system, 1);
+        majority(fine, &mut pen_system, LINE_TYPE_MIN_VOTES);
         // A pen no tag names, whose lines carry sizes: the service of its line type by the
         // plan's piping legend, else the set's (Q6891). Not the screened background's.
         let mut sizes_of: std::collections::HashMap<String, Vec<f64>> = std::collections::HashMap::new();
@@ -2283,13 +2346,18 @@ fn read_pipes_from_tags(
                 sizes_of.entry(k).or_default().push(z);
             }
         }
-        if !sizes_of.is_empty() {
-            let mut legend = linetypes::read_legend(ents, notes);
-            legend.extend(title.legend.iter().cloned());
-            if !legend.is_empty() {
+        // (A pen its tags name, even by no majority, is theirs: the legend types only pens no tag
+        // names, and never over a tag: tags outrank the pattern.)
+        if !sizes_of.is_empty() && !legend.is_empty() {
+            {
                 for ci in 0..all_chains.len() {
                     let Some((k, _)) = pen_key(ci) else { continue };
-                    if pen_system.contains_key(&k) || table.get(ci).copied().unwrap_or(false) || walls.get(ci).copied().unwrap_or(false) {
+                    if voted.contains(&k)
+                        || legend_pen.contains_key(&k)
+                        || coarse_key(ci).is_some_and(|c| coarse_system.contains_key(&c))
+                        || table.get(ci).copied().unwrap_or(false)
+                        || walls.get(ci).copied().unwrap_or(false)
+                    {
                         continue;
                     }
                     let Some(sizes) = sizes_of.get(&k).filter(|z| z.len() >= LEGEND_MIN_SIZES) else { continue };
@@ -2299,7 +2367,7 @@ fn read_pipes_from_tags(
                     }
                     let (Some(p), w) = (patterns.get(ci).copied(), first.and_then(|e| linetypes::weight(e))) else { continue };
                     if let Some((sys, why)) = linetypes::legend_system(&legend, p, w, title.family, sizes) {
-                        pen_system.insert(k.clone(), sys);
+                        legend_pen.insert(k.clone(), sys);
                         legend_why.insert(k, why);
                     }
                 }
@@ -2309,17 +2377,25 @@ fn read_pipes_from_tags(
         // waste below the slab beside a thinner, shorter dashed vent (drafting convention).
         let heavy_dash: Option<String> = title.dashed_vent.then(|| heavy_long_dash(&all_chains, &patterns, &pen_key, &by_handle)).flatten();
         for (t, l) in std::mem::take(&mut size_tags).into_iter().zip(std::mem::take(&mut size_lettering)) {
-            let Some((k, dash)) = nearest(t.line).and_then(pen_key) else { continue };
+            let Some(ci) = nearest(t.line) else { continue };
+            let Some((k, dash)) = pen_key(ci) else { continue };
             let dwv = |k: &str| if heavy_dash.as_deref() == Some(k) { linetypes::rules().dwv_heavy_dash.system.as_str() } else { "V" };
-            let Some(system) = pen_system.get(&k).copied().or_else(|| if dash && title.dashed_vent { system_code(dwv(&k)) } else { untagged }) else {
+            let Some(system) = pen_system
+                .get(&k)
+                .or_else(|| coarse_key(ci).and_then(|c| coarse_system.get(&c)))
+                .or_else(|| legend_pen.get(&k))
+                .copied()
+                .or_else(|| if dash && title.dashed_vent { system_code(dwv(&k)) } else { untagged })
+            else {
                 continue;
             };
             pipe_tags.push(PipeTag { system, ..t });
             lettering.push(l);
         }
     }
-    let chain_pen_system: Vec<Option<&'static str>> =
-        (0..all_chains.len()).map(|ci| pen_key(ci).and_then(|(k, _)| pen_system.get(&k).copied())).collect();
+    let chain_pen_system: Vec<Option<&'static str>> = (0..all_chains.len())
+        .map(|ci| pen_key(ci).and_then(|(k, _)| pen_system.get(&k).copied()).or_else(|| coarse_key(ci).and_then(|c| coarse_system.get(&c).copied())))
+        .collect();
 
     // The numbered tag bubbles: a sheet-number-shaped tag (`P-7`, `P-2`: a callout's, a fixture's;
     // lettered or a symbol's attribute) with a number (one or two digits) just over it.
@@ -2672,12 +2748,11 @@ fn read_pipes_from_tags(
                 *slot = Some(ci);
             }
         }
-        let mut legend = Vec::new();
         for (ri, r) in runs.iter_mut().enumerate() {
             let ci = chain_of.get(ri).copied().flatten();
             let key = ci.and_then(pen_key).map(|(k, _)| k);
             if let Some(why) = key.as_ref().and_then(|k| legend_why.get(k))
-                && key.as_ref().and_then(|k| pen_system.get(k)).is_some_and(|s| *s == r.system)
+                && key.as_ref().and_then(|k| legend_pen.get(k)).is_some_and(|s| *s == r.system)
                 && r.basis.is_empty()
             {
                 r.basis = format!("{LEGEND_BASIS}: {why}");
@@ -2689,10 +2764,6 @@ fn read_pipes_from_tags(
             else {
                 continue;
             };
-            if legend.is_empty() {
-                legend = linetypes::read_legend(ents, notes);
-                legend.extend(title.legend.iter().cloned());
-            }
             let water = linetypes::rules().families.iter().find(|f| f.name == "water");
             let first = ci.and_then(|ci| all_chains.get(ci)).and_then(|(_, hs)| hs.first()).and_then(|h| by_handle.get(h));
             let by_type = ci
@@ -6329,9 +6400,10 @@ mod printed_plan_tests {
     }
 
     /// Q6891 (09's one-pen plan): every pipe one pen, its service only in its line type. A
-    /// solid main broken in pieces of every length where other lines cross it is solid (not a
-    /// dashed vent); a dash-dot line is not the dashed vent's pen. Sizes printed alone take the
-    /// service of their line's type, and two lines of two types side by side are both built.
+    /// dash-dot line is not the dashed vent's line type: tagged on three of its lines, its sizes
+    /// printed alone are its service's, though the vent's tags are most of the pen's patterned
+    /// lines'. A solid main broken in pieces where other lines cross it, beside the vent, is the
+    /// solid line type's (the waste's), not the vent tags' beside it.
     #[test]
     fn one_pens_lines_are_typed_by_their_own_line_type() {
         let mut p = Plan::new();
@@ -6339,23 +6411,24 @@ mod printed_plan_tests {
             // A solid branch tagged as the waste; the main beside the vent, sized only.
             .line((0.0, 0.0), (240.0, 0.0), "PDF-GEOMETRY", BLACK)
             .text((100.0, 2.0), "4\" SAN")
-            .pieces(120.0, 0.0, 360.0, &[30.0, 6.0, 40.0, 5.0, 28.0, 11.0, 35.0, 2.6], 5.0)
+            .pieces(120.0, 0.0, 360.0, &[30.0, 46.0, 35.0, 27.0, 41.0], 5.0)
             .text((150.0, 122.0), "4\"")
-            .dashed(132.0, 0.0, 360.0, 9.0, 6.0, "PDF-GEOMETRY")
-            .text((50.0, 134.0), "2\" V")
-            .text((250.0, 134.0), "2\" V")
-            // The cold water dash-dot, tagged once; another of its lines sized only.
-            .pieces(240.0, 0.0, 360.0, &[13.5, 2.2], 2.2)
-            .text((60.0, 242.0), "2\" DCW")
-            .pieces(300.0, 0.0, 360.0, &[13.5, 2.2], 2.2)
-            .text((100.0, 302.0), "3/4\"");
+            .dashed(132.0, 0.0, 360.0, 9.0, 6.0, "PDF-GEOMETRY");
+        for x in [30.0, 120.0, 210.0, 300.0] {
+            p.text((x, 134.0), "2\" V");
+        }
+        // The cold water dash-dot, tagged on three lines; another of its lines sized only.
+        for y in [240.0, 270.0, 330.0] {
+            p.pieces(y, 0.0, 360.0, &[13.5, 2.2], 2.2).text((60.0, y + 2.0), "2\" DCW");
+        }
+        p.pieces(300.0, 0.0, 360.0, &[13.5, 2.2], 2.2).text((100.0, 302.0), "3/4\"");
         let runs = p.read(PlanTitle::default());
         let (san, san_sizes) = feet(&runs, "SAN");
         let (vent, _) = feet(&runs, "V");
         let (cw, cw_sizes) = feet(&runs, "CW");
-        assert!(san > 48.0 && san_sizes == [4.0], "the branch and the main beside the vent: {san} {runs:#?}");
-        assert!((vent - 30.0).abs() < 1.5, "the vent alone: {vent}");
-        assert!(cw > 58.0, "both dash-dot lines: {cw} {runs:#?}");
+        assert!(san > 45.0 && san_sizes == [4.0], "the branch and the main beside the vent: {san} {runs:#?}");
+        assert!((vent - 30.0).abs() < 1.5, "the vent alone: {vent} {runs:#?}");
+        assert!(cw > 118.0, "all four dash-dot lines: {cw} {runs:#?}");
         assert_eq!(cw_sizes, [0.75, 2.0]);
     }
 

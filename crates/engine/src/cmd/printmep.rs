@@ -173,6 +173,11 @@ impl SheetRef {
     pub fn builds(&self) -> bool {
         self.is_plan() && building_level(&self.level)
     }
+    /// Whether it is a combined MEP sheet by its number's letters (`ME3`) or its discipline.
+    pub fn combined(&self) -> bool {
+        super::mep::linetypes::combined_discipline(&self.discipline)
+            || super::mep::linetypes::combined_discipline(&cadaddy_mepfix::sheet_facts::designator_letters(&self.number))
+    }
     /// The trade read on this sheet: ducts on mechanical plans, pipes on plumbing plans and on
     /// combined MEP plans (`ME3 MEP ROOF PLAN`, Q6891: rules data `linetypes.json`).
     pub fn trade(&self) -> Option<MepKind> {
@@ -546,6 +551,8 @@ fn read_sheet_with(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64, legend:
             // other piping is left to its own readers).
             let mut t = Session::empty();
             t.open_drawing(sub.clone(), &sh.number, None);
+            // A combined MEP sheet classified mechanical (`ME3`): all its sized piping.
+            let combined = sh.combined();
             match super::mep::read_with(&t, &spec, None, super::mep::PlanTitle { legend: legend.to_vec(), ..super::mep::PlanTitle::default() }) {
                 Ok((systems, runs)) => {
                     // Its gas and condensate piping (Q6891): kept where no plumbing plan of the
@@ -555,7 +562,7 @@ fn read_sheet_with(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64, legend:
                         // letter alone, a grille's `G`, is no gas line.)
                         let sized = r.size_source == "tag" || (r.size_source.starts_with("followed from") && r.size_source.contains('"'));
                         sized
-                            && super::mep::linetypes::mechanical_plan_pipe(&r.system)
+                            && (combined || super::mep::linetypes::mechanical_plan_pipe(&r.system))
                             && systems.iter().any(|s| s.name == r.system && s.kind == MepKind::Pipe)
                     });
                     for sy in systems.iter().filter(|s| s.kind == MepKind::Pipe && piped.iter().any(|r| r.system == s.name)) {

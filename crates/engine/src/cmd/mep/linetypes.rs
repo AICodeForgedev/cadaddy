@@ -102,13 +102,14 @@ pub(crate) struct Rules {
     /// A length group with fewer than this share of the pieces is odd pieces (two dashes run
     /// together where a line crosses), not a group of the pattern.
     pub odd_share: f64,
-    /// Short pieces per long one of a dash-dot line, and of a dash-dot-dot line.
-    pub dash_dot_counts: [f64; 2],
-    pub dash_dot_dot_counts: [f64; 2],
     /// A line whose gaps hold dots (zero-length marks) in this share of them is dotted.
     pub dotted_gap_share: f64,
     /// Lines of one kind whose dashes are within this ratio are one line type.
     pub cluster_ratio: f64,
+    /// A dash-dot line's long dash may be this many times a dashed line's longest dash.
+    pub long_dash_max: f64,
+    /// A piping legend lists at least this many services.
+    pub min_codes: usize,
     /// A legend row matches a line better than the next row by at least this (log ratio).
     pub match_margin: f64,
     pub legend: LegendRules,
@@ -152,12 +153,15 @@ impl Kind {
     }
 }
 
-/// A line's type: its kind, its (long) dash's length in drawing units, and that dash's length
-/// over the gap after it (or over the short dash, for a dash-dot line): a figure of the pen's
-/// pattern whatever the sheet's scale. Zero when not measured (a line type known by its name).
+/// A line's type: its kind; for a dash-dot line, how many short pieces (dots, or short dashes)
+/// stand between its long dashes (`shorts`: 1 a dash-dot line, 2 a dash-dot-dot one, 3 ...); its
+/// (long) dash's length in drawing units; and that dash's length over the gap after it (dashed)
+/// or over its short pieces (dash-dot): a figure of the pen's pattern whatever the sheet's
+/// scale. Zero when not measured (a line type known by its name).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Pattern {
     pub kind: Kind,
+    pub shorts: u8,
     pub dash: f64,
     pub ratio: f64,
 }
@@ -169,7 +173,15 @@ impl Pattern {
     }
     /// Dashed by its line type's name (`DASHED`, `HIDDEN`): not measured.
     pub(crate) fn dashed_by_name() -> Pattern {
-        Pattern { kind: Kind::Dashed, dash: 0.0, ratio: 0.0 }
+        Pattern { kind: Kind::Dashed, shorts: 0, dash: 0.0, ratio: 0.0 }
+    }
+    /// Its name and short pieces (`dash-dot-dot3`: three between its long dashes).
+    pub(crate) fn name(&self) -> String {
+        if self.shorts > 2 { format!("{}{}", self.kind.name(), self.shorts) } else { self.kind.name().to_string() }
+    }
+    fn dotted(shorts: usize, dash: f64, ratio: f64) -> Pattern {
+        let kind = if shorts >= 2 { Kind::DashDotDot } else { Kind::DashDot };
+        Pattern { kind, shorts: u8::try_from(shorts).unwrap_or(u8::MAX), dash, ratio }
     }
 }
 
@@ -189,37 +201,47 @@ fn tight(v: &[f64], ratio: f64) -> bool {
     lo > 0.0 && hi / lo <= ratio
 }
 
+/// The most common of `v` and its share.
+fn mode(v: &[usize]) -> Option<(usize, f64)> {
+    let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for x in v {
+        *counts.entry(*x).or_default() += 1;
+    }
+    let (m, c) = counts.into_iter().max_by_key(|(k, c)| (*c, std::cmp::Reverse(*k)))?;
+    Some((m, c as f64 / v.len().max(1) as f64))
+}
+
 /// A line's type from its pieces' lengths in order along it, the gaps between them (one fewer)
-/// and the dots in each gap (zero-length marks a print draws a dash-dot line's dots as).
-/// `dash_max`: no dash is longer (drawing units). A line of fewer than `min_pieces`, or whose
-/// pieces are of no pattern (a solid line broken where others cross it), is solid.
+/// and the dots in each gap (zero-length marks a print may draw a dash-dot line's dots as).
+/// `dash_max`: no dash of a dashed line is longer (drawing units; a dash-dot line's long dash
+/// may be up to [`Rules::long_dash_max`] times it). Dash-dot: short pieces of one length, the
+/// same number of them between each two long dashes (the long ones may run together where a
+/// fitting joins them). Dashed: pieces of one length (a few run together where a line crosses
+/// it). A line of fewer than `min_pieces`, or whose pieces are of no pattern (a solid line broken
+/// where others cross it), is solid.
 pub(crate) fn classify(pieces: &[f64], gaps: &[f64], dots: &[usize], min_pieces: usize, dash_max: f64) -> Pattern {
     let r = rules();
     let solid = Pattern::default();
     let n = pieces.len().min(MAX_PIECES);
-    if n < min_pieces.max(2) {
+    let seq: Vec<f64> = pieces.iter().take(n).copied().filter(|l| l.is_finite() && *l > 0.0).collect();
+    if seq.len() < min_pieces.max(2) {
         return solid;
     }
-    // (A line's end pieces may be cut short: its middle ones say what it is.)
-    let inner: Vec<f64> = if n >= 5 { pieces.get(1..n - 1).unwrap_or_default().to_vec() } else { pieces.get(..n).unwrap_or_default().to_vec() };
-    let mut sorted: Vec<f64> = inner.iter().copied().filter(|l| l.is_finite() && *l > 0.0).collect();
-    if sorted.len() < 2 {
-        return solid;
-    }
+    let mut sorted = seq.clone();
     sorted.sort_by(f64::total_cmp);
     let mut gaps_sorted: Vec<f64> = gaps.iter().copied().filter(|g| g.is_finite() && *g > 0.0).collect();
     let gap = median(&mut gaps_sorted);
-    // Dots in its gaps: a dash-dot (one a gap) or dash-dot-dot line (two) of dashes of one length.
+    let long_max = r.long_dash_max * dash_max;
+    // Dots in its gaps: as many in each (one: dash-dot), its dashes of one length.
     let dotted: Vec<usize> = dots.iter().copied().filter(|d| *d > 0).collect();
     if !gaps.is_empty() && dotted.len() as f64 >= r.dotted_gap_share * gaps.len() as f64 && tight(&sorted, r.tight_ratio) {
-        let mut d: Vec<f64> = dotted.iter().map(|k| *k as f64).collect();
-        let per = median(&mut d);
         let dash = median(&mut sorted.clone());
-        if dash > dash_max {
-            return solid;
+        if let Some((per, share)) = mode(&dotted)
+            && dash <= long_max
+            && share >= r.dotted_gap_share
+        {
+            return Pattern::dotted(per, dash, if gap > 0.0 { dash / gap } else { 0.0 });
         }
-        let kind = if per >= 2.0 { Kind::DashDotDot } else { Kind::DashDot };
-        return Pattern { kind, dash, ratio: if gap > 0.0 { dash / gap } else { 0.0 } };
     }
     // Two lengths: where the sorted lengths jump the most.
     let jump = sorted
@@ -231,63 +253,84 @@ pub(crate) fn classify(pieces: &[f64], gaps: &[f64], dots: &[usize], min_pieces:
     let odd = |k: usize| (k as f64) < r.odd_share * m as f64;
     if let Some((i, _)) = jump.filter(|(_, ratio)| *ratio >= r.split_ratio) {
         let (short, long) = sorted.split_at(i + 1);
-        if !odd(short.len()) && !odd(long.len()) {
-            if !(tight(short, r.tight_ratio) && tight(long, r.tight_ratio)) {
-                return solid;
+        let cut = short.last().copied().unwrap_or(0.0);
+        if !odd(short.len()) && !odd(long.len()) && tight(short, r.tight_ratio) {
+            // The short pieces between each two long ones, along the line.
+            let mut runs: Vec<usize> = Vec::new();
+            let mut k = 0usize;
+            let mut seen_long = false;
+            for l in &seq {
+                if *l <= cut {
+                    k += 1;
+                } else {
+                    if seen_long && k > 0 {
+                        runs.push(k);
+                    }
+                    seen_long = true;
+                    k = 0;
+                }
             }
-            let per = short.len() as f64 / long.len().max(1) as f64;
             let dash = median(&mut long.to_vec());
-            if dash > dash_max {
-                return solid;
+            if let Some((per, share)) = mode(&runs)
+                && share >= r.dotted_gap_share
+                && dash <= long_max
+            {
+                return Pattern::dotted(per, dash, dash / median(&mut short.to_vec()).max(1e-12));
             }
-            let ratio = dash / median(&mut short.to_vec()).max(1e-12);
-            let between = |[lo, hi]: [f64; 2]| per >= lo && per <= hi;
-            return if between(r.dash_dot_counts) {
-                Pattern { kind: Kind::DashDot, dash, ratio }
-            } else if between(r.dash_dot_dot_counts) {
-                Pattern { kind: Kind::DashDotDot, dash, ratio }
-            } else {
-                solid
-            };
         }
-        // One group and a few odd pieces: the pattern is the group's.
-        let main = if odd(short.len()) { long } else { short };
-        return dashes(main, gap, dash_max);
     }
-    dashes(&sorted, gap, dash_max)
+    // Else dashed as a print's dashes are: short on average.
+    dashes(&seq, gap, dash_max)
 }
 
-/// Dashes of one length (`sorted`), `gap` apart: dashed when they are of one length and no
-/// longer than `dash_max`.
-fn dashes(sorted: &[f64], gap: f64, dash_max: f64) -> Pattern {
-    if !tight(sorted, rules().tight_ratio) {
+/// Dashes (`pieces`), `gap` apart: dashed when they are no longer than `dash_max` on average
+/// (a solid line broken at a fitting or two has long pieces), the pattern's dash their median.
+fn dashes(pieces: &[f64], gap: f64, dash_max: f64) -> Pattern {
+    let drawn: f64 = pieces.iter().sum();
+    if pieces.is_empty() || drawn > dash_max * pieces.len() as f64 {
         return Pattern::default();
     }
-    let dash = median(&mut sorted.to_vec());
-    if !(dash > 0.0 && dash <= dash_max) {
-        return Pattern::default();
-    }
-    Pattern { kind: Kind::Dashed, dash, ratio: if gap > 0.0 { dash / gap } else { 0.0 } }
+    let dash = median(&mut pieces.to_vec());
+    Pattern { kind: Kind::Dashed, shorts: 0, dash, ratio: if gap > 0.0 { dash / gap } else { 0.0 } }
 }
 
-/// Each line's line type as a key: lines of one kind whose dashes are within
-/// [`Rules::cluster_ratio`] of each other share it (`dashed#0`, `dashed#1`, `solid`).
+/// Clusters of `v` (index, value) whose values are within `ratio` of the next: each index's.
+fn clusters(mut v: Vec<(usize, f64)>, ratio: f64) -> Vec<(usize, usize)> {
+    v.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut out = Vec::with_capacity(v.len());
+    let mut c = 0usize;
+    let mut prev: Option<f64> = None;
+    for (i, x) in v {
+        if prev.is_some_and(|p| x / p.max(1e-12) > ratio) {
+            c += 1;
+        }
+        prev = Some(x);
+        out.push((i, c));
+    }
+    out
+}
+
+/// Each line's line type as a key: `solid`, `dashed`, and for a dash-dot kind its number of
+/// short pieces and their length, within [`Rules::cluster_ratio`] (a dot and a short dash are two
+/// types): `dash-dot#0`, `dash-dot-dot3#1`.
 pub(crate) fn keys(patterns: &[Pattern]) -> Vec<String> {
     let r = rules();
-    let mut out: Vec<String> = patterns.iter().map(|p| p.kind.name().to_string()).collect();
-    for kind in [Kind::Dashed, Kind::DashDot, Kind::DashDotDot] {
-        let mut idx: Vec<(usize, f64)> =
-            patterns.iter().enumerate().filter(|(_, p)| p.kind == kind && p.dash > 0.0).map(|(i, p)| (i, p.dash)).collect();
-        idx.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let mut cluster = 0usize;
-        let mut prev: Option<f64> = None;
-        for (i, d) in idx {
-            if prev.is_some_and(|p| d / p.max(1e-12) > r.cluster_ratio) {
-                cluster += 1;
-            }
-            prev = Some(d);
+    let mut out: Vec<String> = patterns.iter().map(Pattern::name).collect();
+    let mut kinds: Vec<(Kind, u8)> = patterns.iter().filter(|p| p.patterned() && p.dash > 0.0).map(|p| (p.kind, p.shorts)).collect();
+    kinds.sort();
+    kinds.dedup();
+    for (kind, shorts) in kinds {
+        let mine: Vec<(usize, &Pattern)> =
+            patterns.iter().enumerate().filter(|(_, p)| p.kind == kind && p.shorts == shorts && p.dash > 0.0).collect();
+        // (A pen's dashed lines are one type: their dashes run together where lines cross.)
+        if kind == Kind::Dashed {
+            continue;
+        }
+        let by_short = clusters(mine.iter().map(|(i, p)| (*i, if p.ratio > 0.0 { p.dash / p.ratio } else { 0.0 })).collect(), r.cluster_ratio);
+        for (i, c) in by_short {
+            let name = patterns.get(i).map(Pattern::name).unwrap_or_default();
             if let Some(slot) = out.get_mut(i) {
-                *slot = format!("{}#{cluster}", kind.name());
+                *slot = format!("{name}#{c}");
             }
         }
     }
@@ -314,6 +357,8 @@ pub(crate) struct LegendLine {
     /// Letters are printed in the sample's line (`—— D ——`): its plan lines carry them too,
     /// and are read by them.
     pub lettered: bool,
+    /// Those letters (`D`), when lettered.
+    pub letters: String,
 }
 
 /// The system a legend row's text names: by the rules data's names (longest first, whole
@@ -479,13 +524,18 @@ pub(crate) fn read_legend(ents: &[&Arc<Entity>], notes: &[(Handle, String, Vec2,
             // (A legend's sample: any dash is short beside the sample.)
             let pattern = classify(&lens, &gaps, &dots, 3, f64::INFINITY);
             // Letters printed in the sample's line.
-            let lettered = notes.iter().any(|(_, t, a, th)| {
-                let w = super::LABEL_CHAR_W * th * t.trim().chars().count() as f64;
-                let m = Vec2::new(a.x + 0.5 * w, a.y + 0.5 * th);
-                !t.trim().is_empty() && t.trim().len() <= 3 && m.x > x0 && m.x < x1 && (m.y - mid).abs() <= band
-            });
+            let letters = notes
+                .iter()
+                .find(|(_, t, a, th)| {
+                    let w = super::LABEL_CHAR_W * th * t.trim().chars().count() as f64;
+                    let m = Vec2::new(a.x + 0.5 * w, a.y + 0.5 * th);
+                    !t.trim().is_empty() && t.trim().len() <= 3 && m.x > x0 && m.x < x1 && (m.y - mid).abs() <= band
+                })
+                .map(|(_, t, ..)| t.trim().to_ascii_uppercase());
+            let lettered = letters.is_some();
+            let letters = letters.unwrap_or_default();
             let weight = sample.iter().find_map(|p| p.weight);
-            let line = LegendLine { code, name: text.trim().to_string(), pattern, weight, lettered };
+            let line = LegendLine { code, name: text.trim().to_string(), pattern, weight, lettered, letters };
             // (The sample before the name first: a legend's usual way.)
             best = Some((if side < 0.0 { x1 } else { x0 }, line));
             break;
@@ -501,7 +551,15 @@ pub(crate) fn read_legend(ents: &[&Arc<Entity>], notes: &[(Handle, String, Vec2,
         let mut hs = heights;
         median(&mut hs)
     };
-    rows.iter().filter(|r| col(r, h) >= lr.min_rows).map(|(_, l)| l.clone()).collect()
+    let kept: Vec<LegendLine> = rows.iter().filter(|r| col(r, h) >= lr.min_rows).map(|(_, l)| l.clone()).collect();
+    // (A legend of pipes lists several services: two rows of one name are a detail's notes.)
+    let mut codes: Vec<&str> = kept.iter().map(|l| l.code).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    if codes.len() < rules().min_codes {
+        return Vec::new();
+    }
+    kept
 }
 
 /// [`read_legend`] of a whole sheet's drawing (a legend sheet the job reads again, a plan).
@@ -560,16 +618,20 @@ pub(crate) fn legend_system(
     sizes: &[f64],
 ) -> Option<(&'static str, String)> {
     let r = rules();
+    let dotted = |k: Kind| matches!(k, Kind::DashDot | Kind::DashDotDot);
+    let same = |q: &Pattern| {
+        if dotted(q.kind) && dotted(p.kind) { (i32::from(q.shorts) - i32::from(p.shorts)).abs() <= 1 } else { q.kind == p.kind }
+    };
     let mut cands: Vec<&LegendLine> = legend
         .iter()
-        .filter(|l| !l.lettered && l.pattern.kind == p.kind)
+        .filter(|l| !l.lettered && same(&l.pattern))
         .filter(|l| family.is_none_or(|f| f.systems.iter().any(|s| s.eq_ignore_ascii_case(l.code))))
         .collect();
     if cands.is_empty() {
         return None;
     }
     let score = |l: &LegendLine| {
-        let mut s = 0.0;
+        let mut s = f64::from((i32::from(l.pattern.shorts) - i32::from(p.shorts)).unsigned_abs());
         if p.ratio > 0.0 && l.pattern.ratio > 0.0 {
             s += (p.ratio / l.pattern.ratio).ln().abs();
         }
@@ -588,7 +650,7 @@ pub(crate) fn legend_system(
         v.dedup();
         v
     };
-    let kind = p.kind.name();
+    let kind = p.name();
     // The rows as close as the best.
     let best = cands.first().map_or(0.0, |l| score(l));
     let close: Vec<&LegendLine> = cands.iter().copied().filter(|l| score(l) - best < r.match_margin).collect();
@@ -655,22 +717,37 @@ mod tests {
         (pieces, gaps)
     }
 
+    fn kind_of(p: &[f64]) -> (Kind, u8) {
+        let c = classify(p, &vec![2.2; p.len().saturating_sub(1)], &[], 3, 24.0);
+        (c.kind, c.shorts)
+    }
+
     #[test]
     fn a_lines_pieces_say_its_type() {
         let (p, g) = line_of(&[4.4], 2.2, 20);
         let d = classify(&p, &g, &[], 3, 24.0);
-        assert_eq!(d.kind, Kind::Dashed);
+        assert_eq!((d.kind, d.shorts), (Kind::Dashed, 0));
         assert!((d.dash - 4.4).abs() < 1e-9 && (d.ratio - 2.0).abs() < 1e-9, "{d:?}");
-        let (p, g) = line_of(&[13.5, 2.2], 2.2, 12);
-        assert_eq!(classify(&p, &g, &[], 3, 24.0).kind, Kind::DashDot);
-        let (p, g) = line_of(&[13.5, 2.2, 2.2], 2.2, 10);
-        assert_eq!(classify(&p, &g, &[], 3, 24.0).kind, Kind::DashDotDot);
+        let (p, _) = line_of(&[13.5, 2.2], 2.2, 12);
+        assert_eq!(kind_of(&p), (Kind::DashDot, 1));
+        let (p, _) = line_of(&[13.5, 2.2, 2.2], 2.2, 10);
+        assert_eq!(kind_of(&p), (Kind::DashDotDot, 2));
+        // A legend that tells its services by the dots between long dashes: one, two, three.
+        let (p, _) = line_of(&[26.0, 1.0, 1.0, 1.0], 3.0, 8);
+        assert_eq!(kind_of(&p), (Kind::DashDotDot, 3));
+        // Long dashes run together where fittings join them: still the dots between them.
+        let p = [13.5, 2.2, 24.0, 2.2, 13.5, 2.2, 30.1, 2.2, 13.5, 2.2, 9.6, 2.2, 13.5];
+        assert_eq!(kind_of(&p), (Kind::DashDot, 1));
+        // A dash-dot line's long dash may be longer than any dashed line's dash.
+        let (p, _) = line_of(&[30.0, 1.0], 3.0, 8);
+        assert_eq!(kind_of(&p), (Kind::DashDot, 1));
+        // One period of a legend's sample.
+        assert_eq!(kind_of(&[0.55, 0.02, 0.55]), (Kind::DashDot, 1));
+        assert_eq!(kind_of(&[0.47, 0.02, 0.02, 0.02, 0.47]), (Kind::DashDotDot, 3));
         // Dots (zero-length marks) in the gaps of dashes of one length.
         let (p, g) = line_of(&[13.5], 6.0, 10);
-        let dots = vec![1; g.len()];
-        assert_eq!(classify(&p, &g, &dots, 3, 24.0).kind, Kind::DashDot);
-        let dots = vec![2; g.len()];
-        assert_eq!(classify(&p, &g, &dots, 3, 24.0).kind, Kind::DashDotDot);
+        assert_eq!(classify(&p, &g, &vec![1; g.len()], 3, 24.0).kind, Kind::DashDot);
+        assert_eq!(classify(&p, &g, &vec![2; g.len()], 3, 24.0).shorts, 2);
         // A solid line broken in pieces of every length where other lines cross it.
         let p = [30.7, 46.0, 11.0, 2.6, 35.2, 26.5, 5.5, 6.0, 22.9];
         assert_eq!(classify(&p, &[4.9; 8], &[], 3, 24.0).kind, Kind::Solid);
@@ -678,23 +755,30 @@ mod tests {
         let mut p = vec![4.4; 30];
         p[7] = 8.8;
         p[19] = 8.8;
-        assert_eq!(classify(&p, &[2.2; 29], &[], 3, 24.0).kind, Kind::Dashed);
+        assert_eq!(kind_of(&p), (Kind::Dashed, 0));
         // Too few pieces, or dashes longer than any dash: solid.
-        assert_eq!(classify(&[4.0, 4.0], &[2.0], &[], 3, 24.0).kind, Kind::Solid);
-        let (p, g) = line_of(&[40.0], 3.0, 6);
-        assert_eq!(classify(&p, &g, &[], 3, 24.0).kind, Kind::Solid);
+        assert_eq!(kind_of(&[4.0, 4.0]).0, Kind::Solid);
+        let (p, _) = line_of(&[40.0], 3.0, 6);
+        assert_eq!(kind_of(&p).0, Kind::Solid);
+    }
+
+    fn pat(kind: Kind, shorts: u8, dash: f64, ratio: f64) -> Pattern {
+        Pattern { kind, shorts, dash, ratio }
     }
 
     #[test]
     fn lines_of_one_kind_and_dash_share_a_key() {
         let k = keys(&[
-            Pattern { kind: Kind::Dashed, dash: 4.4, ratio: 2.0 },
-            Pattern { kind: Kind::Dashed, dash: 4.6, ratio: 2.0 },
-            Pattern { kind: Kind::Dashed, dash: 12.0, ratio: 3.0 },
+            pat(Kind::Dashed, 0, 4.4, 2.0),
+            pat(Kind::Dashed, 0, 4.6, 2.0),
+            pat(Kind::Dashed, 0, 12.0, 3.0),
             Pattern::default(),
-            Pattern { kind: Kind::DashDot, dash: 13.0, ratio: 6.0 },
+            pat(Kind::DashDot, 1, 13.0, 6.0),
+            // A short dash, not a dot, between the same long dashes: another type.
+            pat(Kind::DashDot, 1, 13.0, 2.0),
+            pat(Kind::DashDotDot, 3, 13.0, 6.0),
         ]);
-        assert_eq!(k, ["dashed#0", "dashed#0", "dashed#1", "solid", "dash-dot#0"]);
+        assert_eq!(k, ["dashed#0", "dashed#0", "dashed#1", "solid", "dash-dot#0.0", "dash-dot#0.1", "dash-dot-dot3#0.0"]);
     }
 
     #[test]
@@ -702,32 +786,35 @@ mod tests {
         assert_eq!(legend_code("COLD WATER (CW)"), Some("CW"));
         assert_eq!(legend_code("HOT WATER RETURN (HWR)"), Some("HWR"));
         assert_eq!(legend_code("HOT WATER (HW)"), Some("HW"));
+        assert_eq!(legend_code("DOMESTIC HOT WATER RECIRCULATION"), Some("HWR"));
         assert_eq!(legend_code("PLUMBING VENT (V)"), Some("V"));
         assert_eq!(legend_code("CONDENSATE LINE (D)"), Some("CD"));
         assert_eq!(legend_code("FILTERED WATER SUPPLY (FW)"), Some("FV"));
+        assert_eq!(legend_code("ROOF DRAIN - BELOW FLOOR"), Some("ST"));
         assert_eq!(legend_code("(DCW)"), Some("CW"));
         assert_eq!(legend_code("2\" CW"), None, "a pipe's tag, not a legend row");
         assert_eq!(legend_code("FLOOR DRAIN"), None);
     }
 
-    fn row(code: &'static str, kind: Kind, ratio: f64) -> LegendLine {
-        LegendLine { code, name: code.into(), pattern: Pattern { kind, dash: 10.0, ratio }, weight: None, lettered: false }
+    fn row(code: &'static str, kind: Kind, shorts: u8, ratio: f64) -> LegendLine {
+        LegendLine { code, name: code.into(), pattern: pat(kind, shorts, 10.0, ratio), weight: None, lettered: false, letters: String::new() }
     }
 
     #[test]
     fn a_pen_takes_the_legend_row_of_its_line_type() {
         let legend = [
-            row("CW", Kind::Solid, 0.0),
-            row("SAN", Kind::Solid, 0.0),
-            row("HW", Kind::DashDot, 5.0),
-            row("HWR", Kind::DashDotDot, 5.0),
-            row("V", Kind::Dashed, 1.0),
-            row("SAN", Kind::Dashed, 4.0),
+            row("CW", Kind::Solid, 0, 0.0),
+            row("SAN", Kind::Solid, 0, 0.0),
+            row("HW", Kind::DashDot, 1, 5.0),
+            row("HWR", Kind::DashDotDot, 2, 5.0),
+            row("V", Kind::Dashed, 0, 1.0),
+            row("SAN", Kind::Dashed, 0, 4.0),
         ];
         let water = rules().families.iter().find(|f| f.name == "water");
         let drain = rules().families.iter().find(|f| f.name == "drainage");
-        let dd = Pattern { kind: Kind::DashDot, dash: 9.0, ratio: 6.0 };
+        let dd = pat(Kind::DashDot, 1, 9.0, 6.0);
         assert_eq!(legend_system(&legend, dd, None, None, &[]).map(|x| x.0), Some("HW"));
+        assert_eq!(legend_system(&legend, pat(Kind::DashDotDot, 2, 9.0, 6.0), None, None, &[]).map(|x| x.0), Some("HWR"));
         // Solid on a water plan is the cold water; on a waste plan the sanitary.
         assert_eq!(legend_system(&legend, Pattern::default(), None, water, &[]).map(|x| x.0), Some("CW"));
         assert_eq!(legend_system(&legend, Pattern::default(), None, drain, &[]).map(|x| x.0), Some("SAN"));
@@ -735,14 +822,24 @@ mod tests {
         assert_eq!(legend_system(&legend, Pattern::default(), None, None, &[0.75, 1.0]).map(|x| x.0), Some("CW"));
         assert_eq!(legend_system(&legend, Pattern::default(), None, None, &[4.0]).map(|x| x.0), Some("SAN"));
         // Two dashed rows: the nearer by the dash over its gap.
-        let short = Pattern { kind: Kind::Dashed, dash: 4.0, ratio: 1.1 };
-        let long = Pattern { kind: Kind::Dashed, dash: 12.0, ratio: 4.5 };
+        let short = pat(Kind::Dashed, 0, 4.0, 1.1);
+        let long = pat(Kind::Dashed, 0, 12.0, 4.5);
         assert_eq!(legend_system(&legend, short, None, None, &[]).map(|x| x.0), Some("V"));
         assert_eq!(legend_system(&legend, long, None, None, &[]).map(|x| x.0), Some("SAN"));
+        // Rows told apart by their dots: one, two, three; and a dot from a short dash.
+        let dots = [
+            row("CW", Kind::DashDot, 1, 27.0),
+            row("HW", Kind::DashDotDot, 2, 27.0),
+            row("HWR", Kind::DashDotDot, 3, 27.0),
+            row("SAN", Kind::DashDot, 1, 5.5),
+        ];
+        assert_eq!(legend_system(&dots, pat(Kind::DashDotDot, 3, 26.0, 26.0), None, None, &[]).map(|x| x.0), Some("HWR"));
+        assert_eq!(legend_system(&dots, pat(Kind::DashDot, 1, 26.0, 26.0), None, None, &[]).map(|x| x.0), Some("CW"));
+        assert_eq!(legend_system(&dots, pat(Kind::DashDot, 1, 26.0, 5.0), None, None, &[]).map(|x| x.0), Some("SAN"));
         // Never a line the legend does not list.
         assert_eq!(legend_system(&legend[..2], dd, None, None, &[]), None);
         // A lettered row names no unlettered line.
-        let lettered = [LegendLine { lettered: true, ..row("G", Kind::Solid, 0.0) }];
+        let lettered = [LegendLine { lettered: true, ..row("G", Kind::Solid, 0, 0.0) }];
         assert_eq!(legend_system(&lettered, Pattern::default(), None, None, &[]), None);
     }
 
