@@ -4555,6 +4555,20 @@ fn window_props(
             put(store, "assembly", Prop::new("storefront", src), tally);
         }
     }
+    // A glazed opening built as a storefront assembly by its width (Q6904), with the mullions the
+    // plan draws in it.
+    if made(e, "assembly").as_deref() == Some("storefront") && !mark.as_deref().is_some_and(|m| super::wallgen::storefront_mark(m, row)) {
+        let src = Source::from_doc(SourceKind::Rule, &super::wallgen::storefront_rule_basis());
+        put(store, "assembly", Prop::new("storefront", src), tally);
+    }
+    if let Some(n) = made(e, "mullions").and_then(|v| v.parse::<u32>().ok()) {
+        put(
+            store,
+            "mullions",
+            Prop::new(f64::from(n), Source::print(&sheet, None)).with_note("vertical mullions the plan draws in the storefront"),
+            tally,
+        );
+    }
     // Its width along the wall (the opening it fills): its frame's long side at any angle.
     let width = super::wallgen::opening_plan_width(e).map_or(b.width().max(b.height()), |(w, ..)| w) / upf * 12.0;
     if width.is_finite() && width > 0.0 {
