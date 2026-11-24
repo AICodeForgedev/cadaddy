@@ -694,7 +694,7 @@ fn openings(d: &Drawing, k: f64) -> Vec<Opening> {
                     u.dot(along).abs() > 0.99
                         && jambs.iter().any(|p| {
                             let s = (*p - w.a).dot(u);
-                            s >= -1.0 * k && s <= len + 1.0 * k && (*p - w.a).cross(u).abs() <= w.t / 2.0 + 0.5 * k
+                            s >= -k && s <= len + k && (*p - w.a).cross(u).abs() <= w.t / 2.0 + 0.5 * k
                         })
                 })
                 .map(|w| w.t)

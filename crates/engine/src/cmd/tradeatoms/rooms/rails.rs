@@ -128,7 +128,7 @@ fn joined(mut runs: Vec<base::Run>, bridge: f64, k: f64) -> Vec<base::Run> {
                 let same_way = lb > 1e-9 && ((b.b - b.a) * (1.0 / lb)).dot(u) > 0.999 && a.n.dot(b.n) > 0.999;
                 let on_line = (b.a - a.a).dot(a.n).abs() <= 0.25 * k;
                 let gap = (b.a - a.b).dot(u);
-                if !(same_way && on_line && gap >= -1.0 * k && gap <= bridge.max(1.0 * k)) {
+                if !(same_way && on_line && gap >= -k && gap <= bridge.max(k)) {
                     continue;
                 }
                 let (end, end_why, mut walls) = (b.b, b.ends[1].clone(), b.walls.clone());
