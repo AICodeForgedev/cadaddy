@@ -2843,8 +2843,19 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
         }
+        // The fittings a plumbing note asks for at every stack, one a stack (Q6919): after the
+        // stacks and the devices are in the model.
+        let stack_fittings = if placed_now.is_ok() {
+            stack_fittings_step(s, job, schedule.as_ref()).unwrap_or_else(|e| json!({"error": e.to_string()}))
+        } else {
+            Value::Null
+        };
+        if !stack_fittings.is_null() {
+            progress_line(&format!("  fittings at the stack bases a plumbing note asks for: {stack_fittings}"));
+        }
         match placed_now {
             Ok(mut v) => {
+                v["stack_fittings"] = stack_fittings;
                 // What the devices stage read and the model doesn't hold, and what typical-room
                 // plans added: read = inserted + not placed - stamped.
                 v["not_placed"] = json!(counts.0);

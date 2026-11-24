@@ -152,7 +152,7 @@ const VENT_BASE: &str = "vent stack base:";
 const VENT_BASE_ARM: &str = "inferred (vent stack base";
 
 /// How the height source of a stack offset [`drain_stacks`] lays in begins.
-const OFFSET_SOURCE: &str = "inferred (stack offset";
+pub(crate) const OFFSET_SOURCE: &str = "inferred (stack offset";
 
 /// Where a stack carried down from a storey stops ([`descend`]): the storey it stands on (index
 /// into the storeys), the drawn stack of the storey under that one it is offset to (on the plan of
@@ -1065,7 +1065,7 @@ const MAX_LEG_FIXTURES: usize = 100_000;
 const MAX_UNSERVED_LISTED: usize = 40;
 
 /// The building's storeys lowest first: name, elevation (feet), and where its plan sits.
-fn storey_anchors(sp: &BuildingSpec) -> Vec<(String, f64, Vec2)> {
+pub(crate) fn storey_anchors(sp: &BuildingSpec) -> Vec<(String, f64, Vec2)> {
     storeys(sp).into_iter().filter_map(|l| Some((l.name.clone(), l.elevation_ft, anchor(l)?))).collect()
 }
 
@@ -1984,7 +1984,7 @@ fn vent_storeys(sp: &BuildingSpec) -> (Vec<VentStorey>, Option<f64>) {
 
 /// Whether a run is a stack of one of `systems`: a vertical run (one plan point, a top) that is
 /// no fixture's leg.
-fn is_stack_of(systems: &[String], run: &cadaddy_walk3d::MepRun) -> bool {
+pub(crate) fn is_stack_of(systems: &[String], run: &cadaddy_walk3d::MepRun) -> bool {
     systems.contains(&run.system)
         && run.points.len() == 1
         && run.top_ft.is_some_and(f64::is_finite)
