@@ -109,6 +109,7 @@ mod meppipe_build;
 mod mepreview;
 mod ocrreviewtags;
 mod opening_size_text;
+mod openings_on_drawn_jambs;
 mod override_cap;
 mod parapetsteps;
 mod pdfocrjunk;

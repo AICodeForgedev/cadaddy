@@ -1076,3 +1076,75 @@ fn a_legend_row_of_no_known_kind_mints_its_kind() {
     assert_eq!(kind_of_row(&row("LIGHTING FIXTURE SCHEDULE", "2X4 LED TROFFER"), false).as_deref(), Some("luminaire"));
     assert_eq!(kind_of_row(&row("LEGEND", "Glow   Marker / Wall"), false).as_deref(), Some("legend:glow marker wall"));
 }
+
+/// Q6880: a schedule row's words carry electrical data by a voltage, a load, a plug or wiring
+/// words; a food-service row's category, size, maker, model and a title block's address on its
+/// line carry none.
+#[test]
+fn a_schedule_rows_electrical_data_is_read_from_its_words() {
+    for with in [
+        "ICE MACHINE 6.0 115 1 5-15P",
+        "OVEN, CONVECTION, ELECTRIC 22.0 4.6 208V 1",
+        "DISHWASHER 30 AMPS 120/208 1",
+        "MIXER 1/2 HP",
+        "GRIDDLE 12 KW 3PH",
+        "DISPLAY CASE, HARDWIRED",
+        "PANINI PRESS PROVIDE POWER FOR 2 PRESSES",
+        "HOT WELL L14-30R",
+    ] {
+        assert!(row_has_electrical_data(with), "{with}");
+    }
+    for without in [
+        "TABLE, WORK; 30 X 72 W/ CASTERS MAKER ONE WT-3072 KITCHEN EQUIPMENT SUPPLIER",
+        "SHELVING, WIRE; 18 X 48 WALL SHELF WS-1848",
+        "SINK, SCULLERY, 3 COMPARTMENTS 318-24-3-20 1200 W ELM STREET P: 555-010-0199",
+        "CO2 TANK OWNER",
+        "LID W/ PUMP (FITS #10 CAN) LP-10 12000",
+        "RACK, DUNNAGE; 18 X 48 CUSTOM",
+    ] {
+        assert!(!row_has_electrical_data(without), "{without}");
+    }
+    let row = |table: &str, description: &str| cadaddy_mepfix::device_types::LegendRow { table: table.into(), description: description.into() };
+    let r = |d: &str| row("FOOD SERVICE EQUIPMENT SCHEDULE", d);
+    assert!(unpowered_equipment_row(&r("TABLE, WORK; 24 X 60")));
+    assert!(!unpowered_equipment_row(&r("FRYER, COUNTERTOP 208V 1PH 5.6 KW")));
+    assert!(!unpowered_equipment_row(&r("DUPLEX RECEPTACLE")), "a row naming a device is that device");
+    assert!(!unpowered_equipment_row(&row("SYMBOL LEGEND", "TABLE")), "not an equipment table");
+}
+
+/// Q6880: an electrical sheet's kitchen schedule numbers its items under an `ITEM` header, two
+/// sides of it side by side, rows a few blank lines apart: each item's row by its number with
+/// its words left to right. The plan's marks of one letter prefix that name three or more of the
+/// numbers are those items' tags; a prefix only one or two marks share is not, and a mark another
+/// electrical row lists keeps its own.
+#[test]
+fn an_item_numbered_equipment_schedule_types_the_plans_prefixed_marks() {
+    use cadaddy_mepfix::sheet_facts::TextItem;
+    let t = |v: &str, x: f64, y: f64, h: f64| TextItem { value: v.into(), at: cadaddy_geom::Vec2::new(x, y), height: h, rotation: 0.0 };
+    let mut texts = vec![t("KITCHEN ELECTRICAL SCHEDULE", 300.0, 1000.0, 12.0), t("PLAN NOTES", 1500.0, 1000.0, 6.0)];
+    for (x0, items) in [
+        (100.0, [("3", "ICE MACHINE", "X"), ("6", "STEAMER", "208"), ("12", "DISHWASHER", "120/208")]),
+        (600.0, [("21B", "SOUP WELL", "120"), ("30", "REACH-IN FREEZER", "115"), ("36", "BEVERAGE COOLER", "115")]),
+    ] {
+        texts.push(t("ITEM", x0, 970.0, 4.0));
+        texts.push(t("NO", x0, 964.0, 4.0));
+        for (i, (k, d, v)) in items.iter().enumerate() {
+            let y = 940.0 - 50.0 * i as f64;
+            texts.push(t(k, x0, y, 4.0));
+            texts.push(t(d, x0 + 30.0, y, 4.0));
+            texts.push(t(v, x0 + 300.0, y, 4.0));
+        }
+    }
+    // A keyed note list's numbers far off the table's columns are no items.
+    texts.push(t("7", 1500.0, 940.0, 4.0));
+    texts.push(t("ROUTE CABLE TO THE NETWORK BOX", 1520.0, 940.0, 4.0));
+    let rows = item_schedule_rows(&texts);
+    assert_eq!(rows.keys().map(String::as_str).collect::<Vec<_>>(), ["12", "21B", "3", "30", "36", "6"], "{rows:?}");
+    assert!(rows.get("30").is_some_and(|r| r.table == "KITCHEN ELECTRICAL SCHEDULE" && r.description == "REACH-IN FREEZER 115"), "{rows:?}");
+    let items: BTreeMap<String, (String, cadaddy_mepfix::device_types::LegendRow)> =
+        rows.into_iter().map(|(k, r)| (k, ("QE-2".to_string(), r))).collect();
+    let marks = ["K12", "K21B", "K30", "K36", "K30", "P3", "P6", "Q7"];
+    let got = item_marks(marks.iter().copied(), &items, &|m| m == "K36");
+    assert_eq!(got.keys().map(String::as_str).collect::<Vec<_>>(), ["K12", "K21B", "K30"], "{got:?}");
+    assert!(got.get("K21B").is_some_and(|(sh, r)| sh == "QE-2" && r.description.starts_with("SOUP WELL")), "{got:?}");
+}

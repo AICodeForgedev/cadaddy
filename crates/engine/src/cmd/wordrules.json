@@ -1219,6 +1219,13 @@
      ]
     },
     {
+     "value": "door_hardware",
+     "words": [
+      "DOOR HARDWARE",
+      "FINISH HARDWARE"
+     ]
+    },
+    {
      "value": "pull_station",
      "words": [
       "PULL STATION",
@@ -3983,7 +3990,59 @@
     "FAN",
     "PUMP",
     "HEATER",
-    "UNIT SCHEDULE"
+    "UNIT SCHEDULE",
+    "KITCHEN",
+    "FOOD SERVICE"
+   ]
+  },
+  "schedules.electrical_data_units": {
+   "source": "drafting convention (Q6880): the units an equipment schedule writes its electrical data in, by a number (115V, 27.0 KW, 1/2 HP, 3PH): a row with one carries electrical data",
+   "words": [
+    "V",
+    "VAC",
+    "VDC",
+    "VOLT",
+    "VOLTS",
+    "A",
+    "AMP",
+    "AMPS",
+    "KW",
+    "KVA",
+    "HP",
+    "VA",
+    "W",
+    "WATT",
+    "WATTS",
+    "PH",
+    "PHASE",
+    "MCA",
+    "MOCP",
+    "FLA"
+   ]
+  },
+  "schedules.electrical_data_words": {
+   "source": "drafting convention (Q6880): words by which an equipment schedule row says the item is powered or wired: a row with none of them and no voltage, load or plug is equipment with no electrical connection",
+   "words": [
+    "VOLTS",
+    "VOLTAGE",
+    "AMPS",
+    "PHASE",
+    "HARDWIRED",
+    "HARD WIRED",
+    "HARD-WIRED",
+    "CORD AND PLUG",
+    "CORD & PLUG",
+    "CORD/PLUG",
+    "PLUG-IN",
+    "NEMA",
+    "CIRCUIT",
+    "PROVIDE POWER",
+    "POWER CONNECTION",
+    "ELECTRICAL CONNECTION",
+    "J-BOX",
+    "JUNCTION BOX",
+    "DISCONNECT",
+    "RECEPTACLE"
    ]
   },
   "schedules.luminaire_table_words": {
@@ -4620,6 +4679,24 @@
    "source": "The disciplines whose sheets that aren't plans print the wood header schedule and the typical opening details (drafting convention: the structural typical details and schedules).",
    "words": [
     "S"
+   ]
+  },
+  "devices.mount_item_lists": {
+   "source": "The headings of a note that lists several items' heights by name, each written NAME = height (DOOR HARDWARE (TO CENTER OF HARDWARE): PUSH PLATES = 42\", KNOBS/LEVERS = 40\", PANIC EXIT = 42\" ...): each item is read as its own entry, under the heading (drafting convention: an accessibility or general-notes sheet's door hardware heights)",
+   "words": [
+    "DOOR HARDWARE",
+    "FINISH HARDWARE"
+   ]
+  },
+  "devices.mount_item_size_words": {
+   "source": "The last words of a NAME = value clause in a by-name height list that give the item's size, not its mounting height (WIDTH = 36\", HEIGHT = 7'-0\"): left out of the list (drafting convention; moved from mountlist.rs `SIZE_WORDS`)",
+   "words": [
+    "WIDTH",
+    "HEIGHT",
+    "DEPTH",
+    "LENGTH",
+    "SIZE",
+    "THICKNESS"
    ]
   },
   "sheets.mount_note_disciplines": {
