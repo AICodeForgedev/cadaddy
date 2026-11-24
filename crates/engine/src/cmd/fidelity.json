@@ -27,6 +27,8 @@
     { "kinds": ["coupling", "connector", "locknut", "bushing", "strap", "ring", "hanger", "support", "clip", "anchor", "fastener", "screw", "nail", "seam", "tape"], "tier": "detail", "why": "fittings, supports and fasteners: only seen up close" },
     { "atoms": true, "kinds": ["conduit", "cable", "elbow", "bend", "offset"], "tier": "room", "line_from": "floor", "why": "raceway and cable pieces: at floor scale the run shows as a line" },
     { "atoms": true, "kinds": ["box"], "tier": "room", "why": "outlet and junction boxes" },
+    { "atoms": true, "kinds": ["pipe_hanger", "riser_clamp"], "tier": "detail", "why": "pipe hangers and riser clamps: supports, only seen up close" },
+    { "atoms": true, "kinds": ["pipe_insulation", "duct_insulation"], "tier": "room", "why": "insulation round a pipe or duct: seen with the run's pieces in a room's view" },
     { "atoms": true, "kinds": ["joist", "rim", "beam", "girder", "truss", "column", "post", "header", "brace"], "min_extent_ft": 2, "tier": "building", "why": "structural members 2 ft and longer: structure is a system of the whole-building view (Q6689), a joist is 12-18 ft" },
     { "kinds": ["stud", "track", "joist", "header", "sheet", "drywall", "rebar", "mesh", "block", "brick", "insulation"], "tier": "room", "why": "framing, sheets and reinforcement as pieces" },
     { "atoms": true, "kinds": ["plate", "blocking", "backing", "furring", "sheathing", "batt", "board", "cmu", "rim", "truss", "tendon", "pour"], "tier": "room", "why": "the trades' pieces inside walls, floors and the roof" },

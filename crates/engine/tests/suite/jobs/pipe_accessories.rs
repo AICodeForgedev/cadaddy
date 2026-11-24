@@ -208,3 +208,134 @@ fn a_stack_drawn_on_each_storeys_own_plan_is_clamped_at_each_floor() {
     assert_eq!(by_level, vec![("L1".to_string(), 1), ("L2".to_string(), 1), ("L3".to_string(), 1)], "each on its storey's piece: {c}");
     assert_eq!(count(&mut s, "pipe_hanger", Some("SAN")).0, 0, "{acc}");
 }
+
+/// Q6915: a pipe's hangers, riser clamps and insulation are elements of their own kind, never its
+/// pipe (the takeoff's pipe feet, the sequence, 4D's system links and the ceiling-space fit),
+/// carry the provenance of the run they serve (a drawn run's pieces are drawn work; the
+/// documents or the code only say how it is hung, in each piece's `placement`), each names its
+/// fidelity rule.
+#[test]
+fn the_pieces_are_their_own_kind_with_their_runs_provenance() {
+    let (mut s, built) = building(Some(SPEC));
+    let acc = &built["pipeAccessories"];
+    let hangers = pieces(&mut s, "pipe_hanger");
+    let clamps = pieces(&mut s, "riser_clamp");
+    let insulation = pieces(&mut s, "pipe_insulation");
+    assert!(hangers.len() == 30 && clamps.len() == 5 && insulation.len() >= 3, "{} {} {}", hangers.len(), clamps.len(), insulation.len());
+    // Their own kind.
+    for (want, list) in [("pipe_hanger", &hangers), ("riser_clamp", &clamps), ("pipe_insulation", &insulation)] {
+        assert!(list.iter().all(|e| e["kind"] == want), "{want}: {:?}", list.iter().map(|e| &e["kind"]).collect::<Vec<_>>());
+    }
+    let summary = s.execute("bim.props.summary", &json!({})).expect("summary");
+    assert_eq!(summary["kinds"]["pipe_hanger"]["count"].as_u64(), Some(30), "{}", summary["kinds"]);
+    // The takeoff's pipe: the runs' feet, none of their pieces' (60' + 25' of cold water).
+    let q = s.execute("mep.qty", &json!({})).expect("qty");
+    let cw: f64 = q["pipes"].as_array().into_iter().flatten().filter(|r| r["system"] == "DCW").filter_map(|r| r["length_ft"].as_f64()).sum();
+    assert!((cw - 85.0).abs() < 0.6, "{}", q["pipes"]);
+    // The run's provenance: these runs are drawn, so are their pieces; how each is placed is the
+    // spec's line (copper, read) or the code's (the sanitary's PVC, no spec table).
+    for k in ["pipe_hanger", "riser_clamp", "pipe_insulation", "duct_insulation"] {
+        for made in ["derived", "inferred"] {
+            let c = s.execute("bim.count", &json!({"kind": k, "made": made})).expect("count");
+            assert_eq!(c["count"].as_u64(), Some(0), "{k} {made}: {c}");
+        }
+    }
+    let d = s.doc().expect("doc");
+    let status_of = |h: &str| -> Vec<String> {
+        let e = d.model.iter().find(|e| e.handle.hex() == h).expect("element");
+        e.common.xdata.iter().filter(|t| t.value.starts_with("status:") || t.value.starts_with("basis:")).map(|t| t.value.clone()).collect()
+    };
+    for e in hangers.iter().chain(&clamps).chain(&insulation) {
+        assert_eq!(status_of(e["handle"].as_str().unwrap_or_default()), vec!["status:drawn".to_string()], "{e}");
+    }
+    let placed = |sys: &str| -> Vec<String> {
+        hangers
+            .iter()
+            .filter(|e| e["props"]["system"]["value"] == sys)
+            .map(|e| e["props"]["placement"]["source"]["kind"].as_str().unwrap_or("?").to_string())
+            .collect()
+    };
+    assert!(placed("DCW").len() == 13 && placed("DCW").iter().all(|k| k == "spec"), "{:?} {}", placed("DCW"), hangers[0]);
+    assert!(placed("SAN").len() == 11 && placed("SAN").iter().all(|k| k == "rule"), "{:?}", placed("SAN"));
+    assert!(acc["hangers"]["rod_ft"].as_f64().unwrap_or(0.0) > 0.0, "{acc}");
+    // 4D: a task by system takes the run, not its pieces (they are no members of the system); a
+    // task by class takes them, named for the run they serve.
+    let rows = json!([
+        ["ID", "Task", "Start", "Finish", "Level", "Filter"],
+        ["P1", "Cold water", "2026-03-02", "2026-03-03", "", "system=DCW"],
+        ["P2", "Pipe supports", "2026-03-02", "2026-03-03", "", "class=DiscreteAccessory; name=DCW*"],
+        ["P3", "Pipe insulation", "2026-03-04", "2026-03-05", "", "class=Covering; name=DCW*"],
+    ]);
+    s.execute("fourd.import", &json!({"rows": rows})).expect("4d");
+    let list = s.execute("fourd.list", &json!({})).expect("list");
+    let n = |id: &str| list["tasks"].as_array().into_iter().flatten().find(|t| t["id"] == id).and_then(|t| t["elements"].as_u64()).unwrap_or(0);
+    let d = s.doc().expect("doc");
+    let runs = d
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::bimlook::made_tag(e, "system") == Some("DCW"))
+        .filter(|e| !cadaddy_engine::cmd::bimlook::made_tag(e, "part").is_some_and(|p| p.starts_with("atom:")))
+        .count() as u64;
+    let dcw_insulation = insulation.iter().filter(|e| e["props"]["system"]["value"] == "DCW").count() as u64;
+    assert!(runs > 0 && dcw_insulation > 0, "{runs} {dcw_insulation}");
+    assert_eq!((n("P1"), n("P2"), n("P3")), (runs, 13 + 5, dcw_insulation), "{list}");
+    // The ceiling space: what governs is runs, never a hanger's rod or a jacket.
+    let fit = s.execute("schedule.fit", &json!({})).expect("fit");
+    let governing: Vec<&str> = fit["areas"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|a| a["governing"]["elements"].as_array().into_iter().flatten())
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert!(!governing.is_empty() && governing.iter().all(|k| matches!(*k, "pipe" | "duct")), "{fit}");
+    // The sequence: hangers with the plumbing rough-in, insulation its own activity, the pipe's
+    // feet only the pipe's.
+    let seq = s.execute("schedule.build", &json!({"start": "2026-03-02", "apply4d": false})).expect("sequence");
+    let kinds: Vec<&str> = seq["list"].as_array().into_iter().flatten().filter_map(|a| a["kind"].as_str()).collect();
+    assert!(kinds.contains(&"insulation") && kinds.contains(&"plumbing"), "{kinds:?}");
+    // Fidelity: each piece names its rule; supports only up close.
+    let handles: Vec<Value> = hangers.iter().chain(&insulation).map(|e| e["handle"].clone()).collect();
+    let f = s.execute("view.fidelity", &json!({"of": handles})).expect("fidelity");
+    let els = f["elements"].as_array().cloned().unwrap_or_default();
+    assert_eq!(els.len(), handles.len(), "{f}");
+    assert!(els.iter().all(|e| e["rule"].is_string()), "{f}");
+    assert!(els.iter().filter(|e| e["kind"] == "pipe_hanger").all(|e| e["tier"] == "detail"), "{f}");
+}
+
+/// Q6915: a hanger's rod hangs from the underside of the structure over its storey (here the
+/// slab over it, no framing documented), never up through that floor to the next storey's top.
+#[test]
+fn a_hangers_rod_ends_under_the_structure_over_it() {
+    let mut s = Session::empty();
+    s.open_drawing(Drawing::new_imperial(), "Sample Floor Plan", None);
+    let spec = json!({
+        "version": 1, "units_per_foot": 12,
+        "levels": [
+            {"name": "L1", "elevation_ft": 0, "height_ft": 12, "ceiling_ft": 8, "base": [0, 0]},
+            {"name": "L2", "elevation_ft": 12, "height_ft": 12, "ceiling_ft": 8, "base": [0, 0]}
+        ],
+        "mep": {
+            "systems": [{"name": "DCW", "layer": "P-DCW", "kind": "pipe", "size_in": [1, 0], "bottom_ft": 9}],
+            "runs": [{"system": "DCW", "level": "L1", "points": [[0, 0], [360, 0]], "size_in": [1, 0], "bottoms_ft": [9], "size_source": "tag", "height_source": "tag"}]
+        }
+    });
+    s.execute("bspec.set", &json!({"replace": true, "spec": spec})).expect("spec");
+    s.execute("model.build", &json!({"route": false})).expect("build");
+    let tops: Vec<f64> = s
+        .doc()
+        .expect("doc")
+        .model
+        .iter()
+        .filter(|e| cadaddy_engine::cmd::bimlook::made_tag(e, "part") == Some("atom:pipe_hanger"))
+        .filter_map(|e| match &e.kind {
+            cadaddy_engine::doc::EntityKind::Mesh(m) => m.vertices.iter().map(|v| v.z).filter(|z| z.is_finite()).reduce(f64::max),
+            _ => None,
+        })
+        .collect();
+    assert!(!tops.is_empty(), "hangers on the main");
+    // The slab over Level 1 is under 12': its underside, not 12'.
+    assert!(tops.iter().all(|z| *z < 12.0 * 12.0 - 1.0 && *z > 9.0 * 12.0 + 1.0), "rod tops (in): {tops:?}");
+    let first = tops[0];
+    assert!(tops.iter().all(|z| (z - first).abs() < 1e-6), "all at the one underside: {tops:?}");
+}

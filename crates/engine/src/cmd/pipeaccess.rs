@@ -14,9 +14,14 @@
 //!   along each straight piece above the floor at the table's spacing for its material and size,
 //!   one within reach of each end (its fittings); a riser clamp where a vertical pipe passes each
 //!   floor and between floors at the vertical spacing. Where the documents are silent the code's
-//!   table and the trade's practice (`pipeaccess.json`) fill in, marked inferred with the basis.
+//!   table and the trade's practice (`pipeaccess.json`) fill in; each piece's `placement`
+//!   property names the spec line or the rule (its source a spec or a rule).
 //!   Every piece is counted in the model's index (`bim.count {kind: pipe_insulation |
 //!   duct_insulation | pipe_hanger | riser_clamp}`).
+//! - **What a piece is** (Q6915): an element of its own kind ([`accessory_of`]: the 3D view,
+//!   the sequence, 4D and fidelity never take it for its pipe or duct), with the provenance of the
+//!   run it serves (on a drawn run it is drawn work: the run is, and the documents or the code
+//!   say how it is hung and wrapped), its rod up to the underside of the structure over it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -900,11 +905,25 @@ pub(crate) fn job_step(s: &mut Session, specs: &[String]) {
 
 // ---- Building -----------------------------------------------------------------------------------
 
+/// The pieces [`build`] lays on a pipe or duct (its `part:atom:<piece>`): each an element kind
+/// of its own, never the run's.
+pub(crate) const PIECES: [&str; 4] = ["pipe_insulation", "duct_insulation", "pipe_hanger", "riser_clamp"];
+
+/// What a pipe's or duct's insulation, hanger or riser clamp is (laid by [`build`]): its piece
+/// ([`PIECES`]); None for anything else (the pipe or duct itself, a raceway's pieces).
+pub(crate) fn accessory_of(e: &cadaddy_doc::Entity) -> Option<&'static str> {
+    use super::bimlook::made_tag;
+    if !matches!(made_tag(e, "kind"), Some("pipe" | "duct")) {
+        return None;
+    }
+    let piece = made_tag(e, "part")?.strip_prefix("atom:")?;
+    PIECES.iter().copied().find(|p| p.eq_ignore_ascii_case(piece.trim()))
+}
+
 /// Whether an element is a pipe's or duct's insulation, hanger or riser clamp (laid by
 /// [`build`]; a raceway's pieces cut again leave it alone).
 pub(crate) fn is_accessory(e: &cadaddy_doc::Entity) -> bool {
-    use super::bimlook::made_tag;
-    matches!(made_tag(e, "kind"), Some("pipe" | "duct")) && made_tag(e, "part").is_some_and(|p| p.starts_with("atom:"))
+    accessory_of(e).is_some()
 }
 
 /// A built pipe or duct piece the accessories go on.
@@ -926,6 +945,8 @@ struct Host {
     drop: Option<(Vec2, f64, f64)>,
     /// Where its height came from (its `elevation` property's source): its pieces' heights follow it.
     height_source: Option<Source>,
+    /// What it is by the documents and why (Q6915): its pieces are what it is.
+    made: (Made, String),
 }
 
 fn host_of(e: &cadaddy_doc::Entity, upf: f64) -> Option<Host> {
@@ -982,6 +1003,7 @@ fn host_of(e: &cadaddy_doc::Entity, upf: f64) -> Option<Host> {
         legs,
         drop,
         height_source: props::read(&e.common.xdata).get("elevation").map(|p| p.source.clone()),
+        made: super::provenance::of_element(e).unwrap_or((Made::Drawn, String::new())),
     })
 }
 
@@ -1109,6 +1131,8 @@ struct Laid {
     item: String,
     ty: String,
     mesh: Mesh,
+    /// Whether the documents gave how it is laid (else the code or the trade's practice), and the
+    /// line or rule: its `placement` property (its provenance is its run's, Q6915).
     made: Made,
     basis: String,
     props: Vec<(&'static str, Prop)>,
@@ -1137,8 +1161,26 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         .collect();
     floors.sort_by(|a, b| a.1.total_cmp(&b.1));
     let floor_of = |level: &str| sp.level(level).map_or(0.0, |l| if l.elevation_ft.is_finite() { l.elevation_ft * upf } else { 0.0 });
-    // The structure over a point at height z: the next floor up, else its own storey's top.
+    // The underside of the structure over each level (Q6915: a rod hangs from it, never through
+    // the floor over it), as the raceways' supports find it: the documented framing, the floor
+    // assembly built over it, else the slab.
+    let heights = super::ceilheight::Rule::load();
+    let framed = super::mepatoms::build::framed_floors(d);
+    let undersides: BTreeMap<String, f64> = sp
+        .levels
+        .iter()
+        .take(MAX_LEVELS)
+        .filter_map(|l| {
+            let (u, _) = super::mepatoms::build::structure_top(&framed, sp, l, &heights)?;
+            (u.is_finite()).then(|| (l.name.to_ascii_lowercase(), u * upf))
+        })
+        .collect();
+    // The structure over a point at height z: its level's structure's underside over it, else the
+    // next floor up, else its own storey's top.
     let deck_over = |level: &str, z: f64| -> f64 {
+        if let Some(u) = undersides.get(&level.to_ascii_lowercase()).copied().filter(|u| *u > z + inch) {
+            return u;
+        }
         floors
             .iter()
             .map(|f| f.1)
@@ -1473,7 +1515,9 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
             x.push(t(format!("carries:{}", h.service)));
         }
         x.push(t(format!("mepid:{}", p.id)));
-        x.extend(super::provenance::tags(p.made, &p.basis));
+        // What the run it serves is (Q6915): a drawn pipe's hanger is drawn work, the documents
+        // or the code only say how it is hung; a filled-in run's pieces are filled in with it.
+        x.extend(super::provenance::tags(h.made.0, &h.made.1));
         let mut ps = Props::default();
         ps.set(super::mepatoms::ATOM_KEY, Prop::new(p.atom, Source::computed()));
         ps.set("item", Prop::new(p.item.clone(), Source::computed()));
@@ -1483,6 +1527,8 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         let trade = if h.kind == "duct" { "mechanical" } else { cadaddy_walk3d::pipeservice::service_trade(&h.service) };
         ps.set("trade", Prop::new(trade, Source::computed()));
         ps.set("host", Prop::new(h.handle.hex(), Source::computed()));
+        let placed = if p.made == Made::Derived { SourceKind::Spec } else { SourceKind::Rule };
+        ps.set("placement", Prop::new(p.basis.chars().take(240).collect::<String>(), Source::from_doc(placed, &p.basis)));
         // Its height above its level, by its own body; its source the run's height's.
         let (lo, hi) =
             p.mesh.vertices.iter().filter(|v| v.z.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v.z), b.max(v.z)));
