@@ -657,6 +657,12 @@ pub(super) fn device_census(
             }
         }
     }
+    // A luminaire type the set schedules in a circuit's shape (`F3-5`: the fifth of the F3
+    // family) is that luminaire's mark, not panel F3's circuit 5, unless the electrical sheets
+    // letter that panel's other circuits (a circuit of that head that is no luminaire type).
+    let panel_heads = circuit_heads(&electrical_listed, &luminaire_mark);
+    let scheduled_type = |tag: &str| is_circuit_tag(tag) && luminaire_mark(tag) && !panel_heads.contains(&circuit_head(tag));
+    let circuit_tag = |tag: &str| is_circuit_tag(tag) && !scheduled_type(tag);
     let mut label_h: BTreeMap<String, f64> = BTreeMap::new();
     for (g, syms) in symbols.iter().enumerate() {
         if spans.get(g).is_some_and(|sp| ceiling_plans.contains(sp.sheet.split('/').next().unwrap_or(&sp.sheet))) {
@@ -795,7 +801,7 @@ pub(super) fn device_census(
         if electrical(&sheet) && kind.is_empty() && !glyphs.is_empty() {
             for (tag, _, h, tag_at) in syms {
                 let tag = compound.get(h).unwrap_or(tag);
-                if !is_circuit_tag(tag) {
+                if !circuit_tag(tag) {
                     continue;
                 }
                 let Some(e) = d.model.get(*h) else { continue };
@@ -827,7 +833,7 @@ pub(super) fn device_census(
             // (On an electrical plan only: another trade's tags read like circuits, `P-3`. And a
             // luminaire's mark only, one the lighting submittals list: a note by a receptacle,
             // `HOR`, is no type.)
-            let marked = if electrical(&sheet) && kind.is_empty() && is_circuit_tag(tag) && !legend.covers(*at) && !refused.contains(tag.as_str()) {
+            let marked = if electrical(&sheet) && kind.is_empty() && circuit_tag(tag) && !legend.covers(*at) && !refused.contains(tag.as_str()) {
                 type_mark_by(*at, *h, *tag_at).filter(|m| luminaire_mark(m))
             } else {
                 None
@@ -864,7 +870,7 @@ pub(super) fn device_census(
             } else if tag.is_empty() {
                 c.untagged += 1;
                 c.fates.push((h.0, MarkFate::unexplained("a repeated symbol with no mark by it: nothing says what it is")));
-            } else if is_circuit_tag(tag) {
+            } else if circuit_tag(tag) {
                 c.circuit += 1;
                 // On an electrical plan a symbol only its circuit labels is a receptacle on that
                 // circuit (a GFCI one when GFCI is printed by it): receptacles carry no type mark.
@@ -1024,8 +1030,12 @@ pub(super) fn device_census(
                 ));
             } else {
                 // A mark with its subscript is the device its base mark says.
+                // So is a luminaire type in a circuit's shape (Q6887), the submittals' or the
+                // schedules'.
                 let raw = if compound.contains_key(h) {
                     TagVerdict::Device(tag.clone())
+                } else if scheduled_type(tag) && !sheet_numbers.contains(tag.trim()) {
+                    TagVerdict::Device(cadaddy_walk3d::marks::bare_mark(tag).to_string())
                 } else {
                     device_types::tag_verdict_listed(tag, &listed, !c.legend_types.is_empty(), learned, &sheet_numbers)
                 };
@@ -1982,6 +1992,18 @@ pub(crate) fn label_circuit(label: &str) -> String {
 
 pub(crate) fn is_circuit_tag(tag: &str) -> bool {
     tag.rsplit_once('-').is_some_and(|(head, n)| !head.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A circuit-shaped tag's panel (`F3` of `F3-5`), upper case.
+fn circuit_head(tag: &str) -> String {
+    tag.trim().rsplit_once('-').map_or_else(String::new, |(head, _)| head.trim().to_ascii_uppercase())
+}
+
+/// The panels the electrical sheets letter circuits of (Q6887): the head of every circuit-shaped
+/// word or tag that is no luminaire type. A head only scheduled types carry (`F3` of `F3-3` and
+/// `F3-5`, the rows of a fixture schedule) is a type family, no panel.
+fn circuit_heads(words: &BTreeSet<String>, luminaire_mark: &dyn Fn(&str) -> bool) -> BTreeSet<String> {
+    words.iter().filter(|w| is_circuit_tag(w) && !luminaire_mark(w)).map(|w| circuit_head(w)).filter(|h| !h.is_empty()).collect()
 }
 
 /// How far from an occupancy sensor its leg letter is printed, in the letter's heights.
