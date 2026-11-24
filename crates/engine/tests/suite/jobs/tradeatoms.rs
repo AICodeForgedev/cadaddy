@@ -1979,3 +1979,171 @@ fn a_general_notes_corner_guards_are_built_at_the_exposed_corners_it_covers() {
     assert!(notes.contains("typical units") && notes.contains("KING-A"), "{notes}");
     assert_eq!(r["checks"]["corner_guards"]["corners"]["in typical units their sheets leave out"], json!(2), "{}", r["checks"]["corner_guards"]);
 }
+
+/// The pieces of `kind` (an atom): each one's properties, tags and box.
+fn atoms_of(s: &Session, kind: &str) -> Vec<(cadaddy_engine::doc::props::Props, Vec<String>, [f64; 3], [f64; 3])> {
+    let d = s.doc().unwrap();
+    let tag = format!("part:atom:{kind}");
+    d.model
+        .iter()
+        .filter(|e| e.common.xdata.iter().any(|t| t.value == tag))
+        .filter_map(|e| {
+            let cadaddy_doc::EntityKind::Mesh(m) = &e.kind else { return None };
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for v in &m.vertices {
+                for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+                    lo[i] = lo[i].min(c);
+                    hi[i] = hi[i].max(c);
+                }
+            }
+            let tags = e.common.xdata.iter().map(|t| t.value.to_string()).collect();
+            Some((cadaddy_engine::doc::props::read(&e.common.xdata), tags, lo, hi))
+        })
+        .collect()
+}
+
+/// Level 2's east room split by a cross partition at y = 150 with a 3' door from x = 2320 to 2356
+/// (its leaf swinging south, into 202): room 203 north of it, a corridor.
+fn with_cross_door(edit: impl Fn(&mut Value)) -> Session {
+    building_drawn(
+        |s| {
+            layer(s, "A-WALL");
+            for dy in [-HALF, HALF] {
+                line(s, [2240.0 + HALF, 150.0 + dy], [2320.0, 150.0 + dy]);
+                line(s, [2356.0, 150.0 + dy], [2480.0 - T, 150.0 + dy]);
+            }
+            // Its leaf drawn open and its swing.
+            line(s, [2320.0, 150.0], [2320.0, 114.0]);
+            s.execute("arc", &json!({"center": [2320.0, 150.0], "radius": 36.0, "start": 270.0, "end": 360.0})).unwrap();
+            // The threshold's line across the opening (where the rooms' floors meet).
+            layer(s, "A-FLOR-THRS");
+            line(s, [2320.0, 150.0], [2356.0, 150.0]);
+            layer(s, "A-ROOM-NAME");
+            text(s, [2360.0, 220.0], "203");
+        },
+        |sp| {
+            sp["walls"].as_array_mut().unwrap().push(json!({"level": "2", "a": [2240.0 + HALF, 150.0], "b": [2480.0 - T, 150.0], "wall_type": "P1"}));
+            sp["rooms"].as_array_mut().unwrap().push(json!({"name": "CORRIDOR", "number": "203", "level": "2", "materials": {"floor": "LVT-1"}}));
+            sp["circulation"] = json!([{"kind": "corridor", "level": "2", "name": "CORRIDOR", "at": [2360.0, 220.0],
+                "rects": [[[2240.0 + HALF, 150.0 + HALF], [2480.0 - T, 288.0 - T]]]}]);
+            edit(sp);
+        },
+    )
+}
+
+/// A typical unit's finish plan tags `TH-1` with its leader's tip in a door's opening (the job's
+/// reader lays the tip into the room, Q6850), its legend row a marble threshold: the code as the
+/// spec keeps it for the build (room 203's door).
+fn threshold_code(sp: &mut Value) {
+    sp["trades"] = json!({"unit_codes": {"plan": [{
+        "code": "TH-1", "kind": "threshold", "at": "door", "by": "legend", "said": "A-77 legend: TH-1 MARBLE THRESHOLD AT UNIT ENTRY",
+        "material": "MARBLE", "sheet": "A-77", "view": "UNIT FINISH PLAN - KING",
+        "rooms": [{"room": "203", "level": "2", "plan_at": [2338.0, 151.0]}],
+        "type_rooms": [{"room": "203", "level": "2"}]
+    }], "elevation": []}});
+}
+
+/// Q6914: a finish code whose leader ends in a door's opening is a threshold in that opening: the
+/// opening's width jamb to jamb, through the wall's depth, on the finished floor, with the legend
+/// row's product and the code, derived from the plan.
+#[test]
+fn a_finish_tag_at_a_door_opening_is_a_threshold_in_it() {
+    let mut s = with_cross_door(threshold_code);
+    let r = s.execute("bim.atoms.build", &json!({"trades": ["specialties"]})).unwrap();
+    let th = atoms_of(&s, "threshold");
+    assert_eq!(th.len(), 1, "one threshold in the tagged opening: {}", r["checks"]["unit_codes"]);
+    let (ps, tags, lo, hi) = &th[0];
+    let p = |k: &str| ps.get(k).map(|v| v.text()).unwrap_or_default();
+    // The cross partition's door: its opening along y = 150 from x = 2320 to 2356, the partition
+    // 4 7/8" thick, on level 2's floor (10').
+    assert!((lo[0] - 2320.0).abs() < 0.5 && (hi[0] - 2356.0).abs() < 0.5, "jamb to jamb: {lo:?} {hi:?}");
+    assert!((lo[1] - (150.0 - HALF)).abs() < 0.2 && (hi[1] - (150.0 + HALF)).abs() < 0.2, "through the wall: {lo:?} {hi:?}");
+    assert!((lo[2] - 120.0).abs() < 1e-6 && (hi[2] - 120.5).abs() < 1e-6, "on the floor, 1/2\" high: {lo:?} {hi:?}");
+    assert!(p("room").contains("203"), "{}", p("room"));
+    assert_eq!(p("mark"), "TH-1");
+    assert!(p("item").contains("marble") && p("item").contains("threshold"), "{}", p("item"));
+    assert_eq!(p("trade"), "specialties");
+    assert!(tags.iter().any(|t| t == "status:derived"), "{tags:?}");
+    assert!(tags.iter().any(|t| t.starts_with("basis:") && t.contains("TH-1")), "{tags:?}");
+    assert_eq!(r["checks"]["unit_codes"]["thresholds"], json!(1), "{}", r["checks"]["unit_codes"]);
+    // Built again: still one.
+    s.execute("bim.atoms.build", &json!({"trades": ["specialties"]})).unwrap();
+    assert_eq!(atoms_of(&s, "threshold").len(), 1);
+}
+
+/// Q6914: where the door's hardware set already holds a threshold, that is the opening's one
+/// threshold: the finish code marks it and lays no second one (also when the specialties are laid
+/// again on their own).
+#[test]
+fn a_door_whose_hardware_set_has_a_threshold_gets_no_second_one() {
+    let mut s = with_cross_door(threshold_code);
+    let dir = std::env::temp_dir().join(format!("cadaddy-q6914-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let schedule = "--- page 1 of 1 ---\nFinish Hardware Schedule\nHardware Set#: 4\nQty Units   Door#   Door Location   Hand   Label\n\
+2 Single   D1   Office To Unit   RH\n--------------------------\n2 Single   Size: 3-0 X 7-0 X 1 3/4   Wood Door X HM Frame\n\
+Tot Qty Qty   UOM   Manf   Item Type   Item Series/Description   Finish\n\
+6   3   EA   MK1   Hinge - 4-1/2 x 4-1/2   H-100 4.5x4.5   F1\n\
+2   1   EA   MK5   Threshold   T-50   ALUM\n\
+___________________________\n";
+    std::fs::write(dir.join("Sample Doors Frames and Hardware.txt"), schedule).unwrap();
+    s.execute("bim.atoms.docs", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    s.execute("bim.atoms.build", &json!({"trades": ["openings", "specialties"]})).unwrap();
+    // (the one in the tagged door's opening, on level 2)
+    let at_door = |s: &Session| -> Vec<(cadaddy_engine::doc::props::Props, Vec<String>, [f64; 3], [f64; 3])> {
+        atoms_of(s, "threshold").into_iter().filter(|t| t.2[2] > 100.0).collect()
+    };
+    let th = at_door(&s);
+    assert_eq!(th.len(), 1, "one threshold: {:?}", th.iter().map(|t| (t.0.get("trade").map(|v| v.text()), t.2, t.3)).collect::<Vec<_>>());
+    let p = |k: &str| th[0].0.get(k).map(|v| v.text()).unwrap_or_default();
+    assert_eq!((p("trade"), p("mark")), ("openings".to_string(), "TH-1".to_string()));
+    assert!(p("finish_code").contains("hardware set"), "{}", p("finish_code"));
+    let r = s.execute("bim.atoms.build", &json!({"trades": ["specialties"]})).unwrap();
+    assert_eq!(at_door(&s).len(), 1, "{}", r["checks"]["unit_codes"]);
+    assert_eq!(r["checks"]["unit_codes"]["thresholds_in_hardware_sets"], json!(1), "{}", r["checks"]["unit_codes"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Q6914: a general finish note `BUMPER ON WALLS IN CORRIDOR, RE: MANUF.` builds a bumper rail
+/// along every wall face of the corridor, continuous, broken at the door's frame (2" past its
+/// opening each side), at the rules' height (8" to 12", 1" off the wall: unsure, none given), its
+/// product undefined; derived from the note. Other rooms get none.
+#[test]
+fn a_general_notes_corridor_bumper_runs_on_every_wall_face_broken_at_doors() {
+    let mut s = with_cross_door(|sp| {
+        sp["trades"] = json!({"wall_notes": {"notes": [{
+            "sheet": "A-123", "levels": [], "note": "4. BUMPER ON WALLS IN CORRIDOR, RE: MANUF.", "item": "BUMPER", "kind": "bumper rail",
+            "rooms": ["CORRIDOR"], "by_maker": true, "finish_plan": true
+        }]}});
+    });
+    let r = s.execute("bim.atoms.build", &json!({"trades": ["specialties"]})).unwrap();
+    let runs = atoms_of(&s, "wall_rail");
+    let boxes: Vec<([f64; 3], [f64; 3])> = runs.iter().map(|r| (r.2, r.3)).collect();
+    assert_eq!(runs.len(), 5, "four walls, the partition's broken at its door: {boxes:?}; {}", r["checks"]["wall_rails"]);
+    let (x0, x1, y0, y1) = (2240.0 + HALF, 2480.0 - T, 150.0 + HALF, 288.0 - T);
+    let mut len = 0.0;
+    for (ps, tags, lo, hi) in &runs {
+        let p = |k: &str| ps.get(k).map(|v| v.text()).unwrap_or_default();
+        assert!(p("room").contains("203"), "the corridor's: {}", p("room"));
+        assert!((lo[2] - 128.0).abs() < 1e-6 && (hi[2] - 132.0).abs() < 1e-6, "8\" to 12\" up: {lo:?} {hi:?}");
+        let (dx, dy) = (hi[0] - lo[0], hi[1] - lo[1]);
+        assert!((dx.min(dy) - 1.0).abs() < 1e-6, "1\" off the wall: {lo:?} {hi:?}");
+        // On a wall face of the corridor.
+        let on = (lo[0] - x0).abs() < 0.01 || (hi[0] - x1).abs() < 0.01 || (lo[1] - y0).abs() < 0.01 || (hi[1] - y1).abs() < 0.01;
+        assert!(on, "on a face: {lo:?} {hi:?}");
+        len += dx.max(dy);
+        assert!(p("product").starts_with("undefined"), "{}", p("product"));
+        assert!(!p("unsure").is_empty(), "its height is the rules': unsure");
+        assert!(tags.iter().any(|t| t == "status:derived"), "{tags:?}");
+        assert!(tags.iter().any(|t| t.starts_with("basis:") && t.contains("BUMPER ON WALLS IN CORRIDOR")), "{tags:?}");
+    }
+    // Broken at the door: its frame 2" past the opening (2320" to 2356") each side.
+    let south: Vec<&([f64; 3], [f64; 3])> = boxes.iter().filter(|(lo, hi)| (lo[1] - y0).abs() < 0.01 && hi[1] - lo[1] < 2.0).collect();
+    assert_eq!(south.len(), 2, "{boxes:?}");
+    assert!(south.iter().any(|(_, hi)| (hi[0] - 2318.0).abs() < 1.0) && south.iter().any(|(lo, _)| (lo[0] - 2358.0).abs() < 1.0), "{south:?}");
+    // The perimeter less the opening, its frames and the butt joints at the corners.
+    let perimeter = 2.0 * ((x1 - x0) + (y1 - y0));
+    assert!((len - (perimeter - 36.0 - 4.0)).abs() < 6.0, "{len} of {perimeter}");
+    assert!(boxes.iter().all(|(lo, _)| lo[1] > 140.0 && lo[0] > 2000.0), "none in the other rooms");
+    assert_eq!(r["checks"]["wall_rails"]["runs"], json!(5), "{}", r["checks"]["wall_rails"]);
+}

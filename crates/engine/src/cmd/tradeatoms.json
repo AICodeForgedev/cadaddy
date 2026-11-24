@@ -563,6 +563,27 @@
     "corner_guard_standing_in": 2,
     "corner_guard_faces": ["GYP", "GWB", "DRYWALL", "WALLBOARD", "PLASTERBOARD"],
     "corner_guard_clear_source": "trade practice: an exposed corner is an outside corner of full-height wall whose three open sides are clear of every wall for 2 1/2 in (a gap under 1/2 in between two walls is a joint, a jog under that is the wall's own), on a gypsum board face, not a door's or window's jamb: the unit within 6 in of the corner (its frame and casing past the opening; a built door body may stand a few inches off the wall's end) or standing in the opening within 14 in past the wall's end (the frame wraps the wall's end; a window's return takes corner bead) and not behind casework, a fixture or equipment within 2 in; two walls' boxes sharing a corner within 3 in get one guard",
+    "wall_rail_kinds": [
+      {"kind": "bumper rail", "words": ["BUMPER RAIL", "BUMPER GUARD", "BUMPERGUARD", "CRASH RAIL", "RUB RAIL", "WALL GUARD", "WALL PROTECTION RAIL", "BUMPER"], "bottom_in": 8, "height_in": 4, "projection_in": 1,
+       "source": "company default where no note, detail or specification gives it: a corridor bumper rail 4 in tall standing 1 in off the wall, its bottom 8 in over the floor (where carts and luggage strike); unsure: the alternative is a crash rail at 30 to 36 in"},
+      {"kind": "chair rail", "words": ["CHAIR RAIL"], "bottom_in": 32, "height_in": 3.5, "projection_in": 0.75,
+       "source": "company default where no note, detail or specification gives it: a chair rail 3 1/2 in tall standing 3/4 in off the wall, its bottom 32 in over the floor (chair backs); unsure"}
+    ],
+    "wall_rail_not_before": ["DOOR", "WALL", "CORNER", "PARKING", "CONCRETE", "WHEEL", "DOCK", "TRUCK", "CAR"],
+    "wall_rail_not_after": ["POST", "POSTS", "STOP", "STOPS", "BLOCK", "BLOCKS", "PAD", "PADS"],
+    "wall_rail_area_words": ["IN", "AT", "OF", "THROUGHOUT", "ALONG", "WITHIN"],
+    "wall_rail_area_skip": ["ALL", "THE", "AND", "WALL", "WALLS", "AREA", "AREAS", "SPACE", "SPACES", "ROOM", "ROOMS", "ON", "BOTH", "SIDE", "SIDES", "EACH", "FACE", "FACES", "UNLESS", "NOTED", "OTHERWISE", "U.N.O", "UNO", "PER", "SEE", "TYP", "TYPICAL", "PUBLIC", "LENGTH", "FULL"],
+    "wall_rail_mount_words": ["AFF", "A.F.F.", "A.F.F", "ABOVE FINISHED FLOOR", "ABOVE FINISH FLOOR", "ABOVE THE FLOOR", "ABOVE FLOOR"],
+    "wall_rail_mount_source": "drafting convention: a rail's height over the floor as a note prints it (`@ 10\" AFF`) is to its centre line",
+    "wall_rail_size_words": ["HIGH", "TALL"],
+    "wall_rail_maker_words": ["MANUF", "MANUFACTURER", "MFR", "MFG"],
+    "wall_rail_finish_plan_words": ["FINISH PLAN", "FINISH FLOOR PLAN", "FINISHES PLAN"],
+    "wall_rail_finish_plan_source": "drafting convention: the general notes of a set's finish plans govern the finishes of every floor that has no finish plan of its own (a typical floor drawn once)",
+    "wall_rail_frame_in": 2,
+    "wall_rail_min_run_in": 6,
+    "wall_rail_bridge_in": 4,
+    "wall_rail_bridge_source": "trade practice: a rail runs continuous along a straight wall face, over a joint's notch or a jog of the outline shorter than 4 in; a door or anything wider breaks it",
+    "wall_rail_source": "drafting convention: a general finish note naming a wall-mounted protection item in a room type (`BUMPER ON WALLS IN CORRIDOR`) builds it on every wall face of those rooms, continuous, broken at each door's frame (its casing past the opening), where nothing faces the room and where something fixed stands against the wall",
     "partition_screen_why": "IPC 405.3.5: a urinal partition from no higher than 12 in to at least 60 in above the floor, at least 18 in out from the wall"
   },
   "layer_docs": {
