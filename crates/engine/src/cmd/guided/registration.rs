@@ -1342,7 +1342,9 @@ pub(super) fn arch_placer(
     lap("sheets' views read");
     let mut grid_views = sheet_plan_views(sheet_views, d, &others);
     grid_views.extend(view_rects.iter().map(|(_, r)| *r));
-    let grid = super::grids::GridPlacer::new(d, upf, &plans, &others, &grid_views);
+    let grid = std::sync::Arc::new(super::grids::GridPlacer::new(d, upf, &plans, &others, &grid_views));
+    // A view's own grid lines place its points on a sheet placed view by view too (Q6887).
+    let grid_v = grid.clone();
     lap("grid intersections read");
     progress_line(&format!("  grid intersections: {}", grid.summary()));
     // Each sheet's linework, its border and title block left out, and each level's plan's: to
@@ -2036,6 +2038,13 @@ pub(super) fn arch_placer(
             if !v.plan || v.whole || titled_as_another || of_rooms || view_rects.iter().any(|(vk, vr)| *vk != key && inside(vr, mid(&v.seed))) {
                 return None;
             }
+            // A mark outside the view's drawing (a legend's list of tags, a schedule beside the
+            // plan) is none of the view's: its fit places what its linework holds (Q6887).
+            let margin = VIEW_MARK_REACH_FT * 12.0 * lines.k_in();
+            let d = v.drawn;
+            if p[0] < d[0] - margin || p[0] > d[2] + margin || p[1] < d[1] - margin || p[1] > d[3] + margin {
+                return None;
+            }
             let id = (i, vi, key.clone());
             if let Some(f) = fits.lock().ok()?.get(&id) {
                 return *f;
@@ -2219,6 +2228,14 @@ pub(super) fn arch_placer(
             whole_sheet
                 .then(|| place(p, level, lands))
                 .flatten()
+                // On a sheet placed view by view, the grid lines its own view shows.
+                .or_else(|| {
+                    (!whole_sheet)
+                        .then(|| grid_v.place(p, &key))
+                        .flatten()
+                        .map(|(k, t)| cadaddy_mepfix::tagid::Sim::scale_offset(k, t))
+                        .filter(|m| lands(m))
+                })
                 .or_else(|| {
                     // An enlarged view the sheet map registered on its overall plan (by the box drawn
                     // round its part of the floor): onto that plan, then from there as its points go.

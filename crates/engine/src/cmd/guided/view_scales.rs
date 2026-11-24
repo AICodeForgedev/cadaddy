@@ -1001,6 +1001,8 @@ pub(super) struct SheetCut {
     pub(super) plan: bool,
     pub(super) pts: Vec<cadaddy_geom::Vec2>,
     pub(super) whole: bool,
+    /// The extent of its linework (`pts`; its seed with none): where the view is drawn.
+    pub(super) drawn: [f64; 4],
 }
 
 /// Sheet `i`'s views ([`SheetCut`]): each titled view (`views`: plan views with titles, and the
@@ -1057,7 +1059,9 @@ pub(super) fn sheet_cut(lines: &super::sheetreg::SheetLines, i: usize, views: &T
                 pts
             };
             let whole = most(pts.len());
-            SheetCut { seed, title, plan, pts, whole }
+            let b = cadaddy_geom::Bounds2::from_points(pts.iter().copied());
+            let drawn = if b.is_empty() { seed } else { [b.min.x, b.min.y, b.max.x, b.max.y] };
+            SheetCut { seed, title, plan, pts, whole, drawn }
         })
         .collect()
 }
@@ -1066,6 +1070,11 @@ pub(super) fn sheet_cut(lines: &super::sheetreg::SheetLines, i: usize, views: &T
 /// Q6887): the region is the linework over the title (each line of it whole), so a foot past it
 /// is margin enough, never the schedule a few feet beside it.
 pub(super) const VIEW_REACH_FT: f64 = 1.0;
+
+/// How far past a view's linework a mark is still the view's when the view alone places it
+/// (Q6887): a wall pack or a receptacle on the outside face of the plan's outer wall is, a
+/// legend's list of tags or a schedule a few feet beside the plan is not.
+pub(super) const VIEW_MARK_REACH_FT: f64 = 3.0;
 
 /// Views a trade sheet is cut into at most for fitting view by view (Q6640).
 pub(super) const MAX_SHEET_CUT_VIEWS: usize = 24;
@@ -1090,6 +1099,12 @@ pub(super) fn title_levels(title: &str) -> BTreeSet<String> {
     out
 }
 
+/// Whether a view's title is words: a word of at least three letters (`KITCHEN EQUIPMENT PLAN`),
+/// not an OCR reading of a few strokes (`1.""`, `J'-`).
+fn titled_in_words(title: &str) -> bool {
+    title.split(|c: char| !c.is_ascii_alphabetic()).any(|w| w.len() >= 3)
+}
+
 /// [`cadaddy_mepfix::sheet_reader::detect_levels`]'s mark for a typical floor.
 const TYPICAL_CODE: &str = "T";
 
@@ -1107,13 +1122,21 @@ pub(super) enum ViewLevel {
     Never,
 }
 
-/// The view of `cut` ([`sheet_cut`]) holding `p`, by its index in `cut`: the one whose region is
-/// nearest (as the sheet's linework is shared out among its views; a title's region can be a part
-/// of its view), the smallest of those whose regions hold it.
+/// The view of `cut` ([`sheet_cut`]) holding `p`, by its index in `cut`: the smallest of those
+/// drawn round it (each view's share of the sheet's linework; a title's region can be a part of
+/// its view: a row of rooms a corridor parts from the next), else the one whose region is nearest
+/// (as the linework is shared out).
 pub(super) fn view_at(cut: &[SheetCut], p: [f64; 2]) -> Option<usize> {
     let far = |r: &[f64; 4]| (r[0] - p[0]).max(p[0] - r[2]).max(0.0).hypot((r[1] - p[1]).max(p[1] - r[3]).max(0.0));
     let area = |r: &[f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).abs();
-    cut.iter().enumerate().min_by(|a, b| far(&a.1.seed).total_cmp(&far(&b.1.seed)).then(area(&a.1.seed).total_cmp(&area(&b.1.seed)))).map(|(k, _)| k)
+    let drawn_round =
+        cut.iter().enumerate().filter(|(_, v)| far(&v.drawn) <= 0.0).min_by(|a, b| area(&a.1.drawn).total_cmp(&area(&b.1.drawn))).map(|(k, _)| k);
+    drawn_round.or_else(|| {
+        cut.iter()
+            .enumerate()
+            .min_by(|a, b| far(&a.1.seed).total_cmp(&far(&b.1.seed)).then(area(&a.1.seed).total_cmp(&area(&b.1.seed))))
+            .map(|(k, _)| k)
+    })
 }
 
 /// [`ViewLevel`] of a point of a sheet cut into `cut` ([`sheet_cut`]) lying in its view `at`
@@ -1142,7 +1165,12 @@ pub(super) fn view_level(cut: &[SheetCut], at: Option<usize>, codes: &BTreeSet<S
     }
     let another_levels = titled.iter().any(|(k, names)| {
         let Some(v) = cut.get(*k) else { return false };
-        if names.is_empty() { v.pts.len() >= super::sheetreg::MIN_POINTS && !part_of_plan(&v.pts, plan) } else { !here(names) }
+        if names.is_empty() {
+            // Titled in words (an OCR reading of a few strokes is no title), drawn a whole floor's size.
+            v.title.as_deref().is_some_and(titled_in_words) && v.pts.len() >= super::sheetreg::MIN_POINTS && !part_of_plan(&v.pts, plan)
+        } else {
+            !here(names)
+        }
     });
     match (another_levels, at) {
         (false, _) => ViewLevel::Free,

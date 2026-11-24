@@ -1284,7 +1284,7 @@ fn a_level_is_registered_by_the_view_its_title_names_never_by_another_levels_pla
         "units_per_foot": 12.0,
         "levels": [
             {"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [350, 750, 2650, 1570]},
-            {"name": "Mezzanine", "elevation_ft": 12.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [10350, 750, 11330, 1570]}
+            {"name": "Mezzanine", "elevation_ft": 12.0, "height_ft": 12.0, "ceiling_ft": 9.0, "region": [10350, 750, 13000, 1570]}
         ],
         "sheets": [
             {"number": "A-101", "discipline": "A", "level": "Level 1", "rect": [0, 0, 6000, 2000]},
@@ -1308,6 +1308,10 @@ fn a_level_is_registered_by_the_view_its_title_names_never_by_another_levels_pla
         let got = place(p, level).map(|m| m.apply(p)).unwrap_or_else(|| panic!("{p:?} not placed on {level}: {:#?}", logged()));
         assert!((got[0] - 10400.0 - dx).abs() < 24.0 && (got[1] - 800.0 - dy).abs() < 24.0, "{got:?}: {:#?}", logged());
     }
+    // A tag on the schedule beside the plan is none of the plan's: the plan's fit doesn't place it
+    // (it would land on the mezzanine's plan region, past its walls).
+    let t = [light_at[0] + 1300.0, light_at[1] + 400.0];
+    assert_eq!(place(t, "Mezzanine"), None, "{:#?}", logged());
     assert!(
         logged()
             .iter()
@@ -1358,6 +1362,7 @@ fn view_titles_say_which_level_a_sheets_point_may_go_onto() {
         plan: true,
         pts: square(x0, side),
         whole: false,
+        drawn: [x0, 0.0, x0 + side, side],
     };
     let plan = square(0.0, 900.0);
     let m = level_codes("Mezzanine");
@@ -1375,4 +1380,13 @@ fn view_titles_say_which_level_a_sheets_point_may_go_onto() {
     assert_eq!(view_level(&cut, view_at(&cut, [100.0, 100.0]), &m, &plan), ViewLevel::Never);
     assert_eq!(view_level(&cut, view_at(&cut, [100.0, 100.0]), &level_codes("Level 1"), &plan), ViewLevel::Free);
     assert_eq!(view_level(&cut, view_at(&cut, [100.0, 100.0]), &level_codes("Penthouse"), &plan), ViewLevel::Free);
+    // A view whose title is an OCR reading of a few strokes is no other level's plan.
+    let cut = vec![view(0.0, 2000.0, Some("1.\"\"")), view(3000.0, 900.0, Some("MEZZANINE EQUIPMENT PLAN"))];
+    assert_eq!(view_level(&cut, view_at(&cut, [3100.0, 100.0]), &m, &plan), ViewLevel::Free);
+    // A point in a view's drawing beyond its title's region is that view's.
+    let mut cut = vec![view(0.0, 2000.0, Some("KITCHEN EQUIPMENT PLAN")), view(3000.0, 900.0, Some("MEZZANINE EQUIPMENT PLAN"))];
+    if let Some(v) = cut.get_mut(1) {
+        v.seed = [3000.0, 0.0, 3900.0, 300.0];
+    }
+    assert_eq!(view_at(&cut, [3100.0, 800.0]), Some(1));
 }
