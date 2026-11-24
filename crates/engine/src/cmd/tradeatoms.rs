@@ -857,7 +857,9 @@ fn lay(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&BTreeSet
 fn lay_focused(d: &mut Drawing, sp: &BuildingSpec, rules: &Rules, only: Option<&BTreeSet<String>>, focus: Option<Focus>) -> (Batch, Value) {
     let want = |t: &str| only.is_none_or(|o| o.contains(t));
     let mut batch = Batch::default();
-    let mut ctx = Ctx::new(d, sp, want("framing"));
+    // What stands in the walls is looked up for the stud layout, and for the covering's cut-outs
+    // (Q6865).
+    let mut ctx = Ctx::new(d, sp, want("framing") || want("cladding"));
     let floors = focus.as_ref().is_none_or(|f| !f.skip_floors);
     ctx.focus = focus;
     if want("framing") || want("drywall") || want("insulation") || want("masonry") || want("cladding") || want("finishes") {

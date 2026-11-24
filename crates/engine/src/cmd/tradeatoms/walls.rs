@@ -1293,6 +1293,26 @@ fn facing_of(w: &Wall, asm: &Assembly, ctx: &Ctx) -> Facing {
     }
 }
 
+/// Whether the outside face's layers over the framing run on over the floor or roof framing the
+/// wall stops under (Q6865): an exterior type with its outside face (side 1, turned so) facing
+/// no room, unless the rules turn it off (`framing.exterior_over_framing`).
+fn outside_over_framing(asm: &Assembly, facing: Facing, r: &Rules) -> bool {
+    asm.external && facing != Facing::RoomsBothSides && r.get("framing.exterior_over_framing").and_then(Value::as_bool) != Some(false)
+}
+
+/// The pieces from `from` on that run up past `cut_top` (the framing's top, sheet units) over the
+/// framing there: each says how far (`over_framing_in`) and why (Q6865).
+fn mark_over_framing(batch: &mut Batch, from: usize, cut_top: f64, k: f64, r: &Rules) {
+    let tol = 0.05 * k;
+    for p in batch.pieces.iter_mut().skip(from) {
+        let top = p.blocks.iter().map(|b| b.z1).fold(f64::NEG_INFINITY, f64::max);
+        if top.is_finite() && top > cut_top + tol {
+            let inches = ((top - cut_top) / k.max(1e-9) * 100.0).round() / 100.0;
+            p.extra.push(("over_framing_in", num_text(inches), r.source("framing.exterior_over_framing")));
+        }
+    }
+}
+
 /// What every piece of `w` carries: its wall (the host) and the wall's type and fire rating.
 fn piece_base<'a>(w: &'a Wall, wt: &'a cadaddy_walk3d::WallType, asm: &Assembly, src: &'a Source) -> impl Fn(Piece) -> Piece + 'a {
     let rating = asm.fire_rating.clone().unwrap_or_default();
@@ -1571,6 +1591,20 @@ fn lay_walls(
             format!("{stuck}: in an opening's jamb stud, or with no spot for a stud beside them; move them into the bay beside the stud"),
         );
     }
+    let cut_outs = tallied("cutout:");
+    if !cut_outs.is_empty() {
+        batch.notes.push(format!(
+            "cut-outs in the exterior covering for what is set in it (by what: {cut_outs}): the covering and its lath cut round them and cased, the water-resistive barrier and the layers behind run through: {}",
+            r.source_text("cladding.face_cutout")
+        ));
+    }
+    let over = batch.pieces.iter().filter(|p| p.extra.iter().any(|(k, _, _)| *k == "over_framing_in")).count();
+    if over > 0 {
+        batch.notes.push(format!(
+            "{over} pieces of the outside faces (sheathing, exterior insulation, barrier, covering) run on over the floor or roof framing their walls stop under, up to the head the wall is drawn to: {}",
+            r.source_text("framing.exterior_over_framing")
+        ));
+    }
     if turned > 0 {
         batch
             .notes
@@ -1821,12 +1855,15 @@ fn lay_wall_planned(
     let flipped = Wall { n: -w.n, ..w.clone() };
     let w = if turned { &flipped } else { w };
     // Its framing stops under the floor or roof framing over it (Q6768), and nothing of it runs
-    // into that framing: the framing layers go to that top; the rest stop under it too.
+    // into that framing: the framing layers go to that top; the rest stop under it too, but for
+    // the outside face's layers over the framing, which run on over it (Q6865).
     let design_top = w.zt;
+    let drawn = w;
     let framed_wall = top.map(|t| heads::with_top(w, t.z));
     let cut_wall = top.filter(|t| t.z < w.zt).map(|t| heads::with_top(w, t.z));
     let wf = framed_wall.as_ref().unwrap_or(w);
     let w = cut_wall.as_ref().unwrap_or(w);
+    let over_band = cut_wall.is_some() && outside_over_framing(asm, facing, r);
     let src = type_source(wt, asm);
     let placed = place_layers(asm, k);
     let upf = ctx.upf;
@@ -1859,7 +1896,13 @@ fn lay_wall_planned(
     // Every layer laid over the framing (and its masonry) stops at each door's and window's rough
     // opening, whether or not the wall was built with a gap there (Q6826).
     let (layered, layered_f) = (with_unit_openings(w, &ctx.units, r, k, false), with_unit_openings(wf, &ctx.units, r, k, true));
+    // The outside face's layers over the framing (sheathing, exterior insulation board, furring,
+    // the barrier and the covering) run on past the floor or roof framing the wall stops under,
+    // up to the head it is drawn to: the floor line's rim is sheathed and wrapped like the wall
+    // (Q6865). Side 1 is the outside face of an exterior type (turned so when drawn the other way).
+    let layered_out = over_band.then(|| with_unit_openings(drawn, &ctx.units, r, k, false));
     let (w, wf) = (&layered, &layered_f);
+    let face_wall = |side: LayerSide| if side == LayerSide::Side1 { layered_out.as_ref().unwrap_or(w) } else { w };
     if want("masonry") {
         for pl in placed.iter().filter(|p| p.layer.category == "masonry") {
             masonry(w, pl, r, k, upf, batch, &base, &src);
@@ -1872,7 +1915,9 @@ fn lay_wall_planned(
                 batts(wf, pl, r, k, upf, batch, &base, &src, &studs, flange, plates_h);
             } else if !pl.layer.in_cavity {
                 let side = pl.layer.side;
-                sheets(w, pl, r, k, upf, batch, &base, &src, "insulation", "board", side, 1, ctx, 0);
+                let from = batch.pieces.len();
+                sheets(face_wall(side), pl, r, k, upf, batch, &base, &src, "insulation", "board", side, 1, ctx, 0);
+                mark_over_framing(batch, from, w.zt, k, r);
             }
         }
     }
@@ -1890,12 +1935,14 @@ fn lay_wall_planned(
             face_bare[si] = rm.bare_walls;
         }
         if want("framing") {
+            let from = batch.pieces.len();
             for pl in face_layers(&placed, side, &["sheathing"]) {
-                sheets(w, pl, r, k, upf, batch, &base, &src, "framing", "sheathing", side, 1, ctx, 0);
+                sheets(face_wall(side), pl, r, k, upf, batch, &base, &src, "framing", "sheathing", side, 1, ctx, 0);
             }
             for pl in face_layers(&placed, side, &["furring"]) {
-                furring(w, pl, r, k, upf, batch, &base, &src, side, &face_room[si]);
+                furring(face_wall(side), pl, r, k, upf, batch, &base, &src, side, &face_room[si]);
             }
+            mark_over_framing(batch, from, w.zt, k, r);
         }
         if want("drywall") || want("finishes") {
             face_runs[si] = finish_runs(w, ctx, sign, look);
@@ -1930,7 +1977,27 @@ fn lay_wall_planned(
     }
     // ── Exterior finish layers ──
     if want("cladding") || want("masonry") {
-        cladding::Face { w, r, k, upf, base: &base, src: &src, want, jn, corner_mine, ground, run, rooms: face_room.clone() }.lay(&placed, batch);
+        let things = face_things(w, ctx);
+        for side in [LayerSide::Side1, LayerSide::Side2] {
+            let from = batch.pieces.len();
+            let face = cladding::Face {
+                w: face_wall(side),
+                r,
+                k,
+                upf,
+                base: &base,
+                src: &src,
+                want,
+                jn,
+                corner_mine,
+                ground,
+                run,
+                rooms: face_room.clone(),
+                things: &things,
+            };
+            face.lay_face(&placed, side, batch);
+            mark_over_framing(batch, from, w.zt, k, r);
+        }
     }
     // ── Corner bead and inside-corner tape ──
     if want("drywall") {
@@ -3539,6 +3606,39 @@ fn in_wall_things(w: &Wall, ctx: &Ctx, pl: &Placed, z0: f64, z1: f64, min_into: 
     out
 }
 
+/// The things other trades set at `w` (Q6865: those in a face's covering are cut out of it), in
+/// its frame: within its length and height, and no further off its centreline than its faces and
+/// a foot.
+fn face_things(w: &Wall, ctx: &Ctx) -> Vec<cladding::FaceThing> {
+    let [p, q] = w.ends();
+    let pad = w.t.abs() + ctx.upf;
+    let lo = Vec2::new(p.x.min(q.x) - pad, p.y.min(q.y) - pad);
+    let hi = Vec2::new(p.x.max(q.x) + pad, p.y.max(q.y) + pad);
+    let mut out = Vec::new();
+    for it in ctx.in_wall.near(&w.level, lo, hi) {
+        if out.len() >= MAX_THINGS {
+            break;
+        }
+        if it.hi.z <= w.zf || it.lo.z >= w.zt {
+            continue;
+        }
+        let (mut a, mut b, mut na, mut nb) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for v in &it.pts {
+            let d = Vec2::new(v.x, v.y) - w.o;
+            let (s, n) = (d.dot(w.u), d.dot(w.n));
+            a = a.min(s);
+            b = b.max(s);
+            na = na.min(n);
+            nb = nb.max(n);
+        }
+        if !(a.is_finite() && b.is_finite() && na.is_finite() && nb.is_finite()) || b <= w.s0 || a >= w.s1 || nb < -pad || na > pad {
+            continue;
+        }
+        out.push(cladding::FaceThing { s0: a, s1: b, z0: it.lo.z, z1: it.hi.z, n0: na, n1: nb, what: it.what.clone() });
+    }
+    out
+}
+
 /// Where a stud the layout puts at `s` (from `za` to `zb`) stands clear of the things in the wall.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Clear {
@@ -4544,6 +4644,152 @@ mod tests {
         // Every piece is the wall's and has a body; the board and framing are still laid out.
         assert!(p.iter().filter(|x| x.trade == "cladding").all(|x| x.host == Some(Handle(0x42)) && !x.blocks.is_empty()));
         assert!(count(&p, "sheathing") > 0 && count(&p, "board") > 0 && count(&p, "sheet") > 0 && count(&p, "stud") > 0);
+    }
+
+    /// [`lay`] with the wall's framing stopped under floor framing whose underside is `top_z`.
+    fn lay_under(w: &Wall, asm: Assembly, r: &Rules, top_z: f64) -> Vec<Piece> {
+        lay_at(w, asm, r, Some(top_z), Vec::new()).pieces
+    }
+
+    /// [`lay`] with things set in or at the wall (`things`) and, `top_z`, the framing stopped under
+    /// floor framing whose underside is there; every trade.
+    fn lay_at(w: &Wall, asm: Assembly, r: &Rules, top_z: Option<f64>, things: Vec<(String, InWall)>) -> Batch {
+        let wt = cadaddy_walk3d::WallType {
+            name: "P9".into(),
+            height_ft: None,
+            thickness_in: 4.875,
+            from: cadaddy_walk3d::WallFrom::Pairs,
+            assembly: Some(asm.clone()),
+        };
+        let ctx = Ctx {
+            upf: 12.0,
+            rooms: Vec::new(),
+            devices: Vec::new(),
+            in_wall: InWallIndex::new(things, 12.0),
+            units: InWallIndex::default(),
+            ceilings: Vec::new(),
+            over: Default::default(),
+            focus: None,
+        };
+        let top = top_z.map(|z| heads::Top { z, why: "under the joists over it".into(), bearing: true });
+        let mut batch = Batch::default();
+        let all = |_: &str| true;
+        lay_wall(
+            w,
+            top.as_ref(),
+            &wt,
+            &asm,
+            r,
+            &ctx,
+            1.0,
+            &mut batch,
+            &all,
+            [EndJoin::default(); 2],
+            [true, true],
+            false,
+            cladding::Run::default(),
+            &[],
+            &Look::default(),
+        );
+        batch
+    }
+
+    #[test]
+    fn a_thing_set_in_the_covering_cuts_the_covering_not_the_barrier_behind_it() {
+        // Q6865: an exterior stucco wall (20' x 10', a 4' window) with an outside grille 42" x 16"
+        // under the window, set 1" into the covering's face: the stucco (7/8") and its lath are cut
+        // round it and cased; the barrier, the insulation board and the sheathing run through.
+        let window = Hole { s0: 96.0, s1: 144.0, z0: 36.0, z1: 84.0 };
+        let asm = Assembly { external: true, ..stucco_wall() };
+        // The build-up is 8.25" centred on the wall's centreline: its outside face at 4.125".
+        let face = 4.125;
+        let grille = thing("outside grille", (99.0, 141.0), (face - 1.0, face), (18.0, 34.0));
+        let b = lay_at(&wall(20.0, vec![window]), asm.clone(), &Rules::default(), None, vec![grille]);
+        let p = &b.pieces;
+        let net = 200.0 - 16.0;
+        let cut = 42.0 * 16.0 / 144.0;
+        assert!((sum(p, "plaster", |x| x.area_sf) - (net - cut)).abs() < 1e-6, "{}", sum(p, "plaster", |x| x.area_sf));
+        assert!((sum(p, "lath", |x| x.area_sf) - (net - cut)).abs() < 1e-6, "{}", sum(p, "lath", |x| x.area_sf));
+        // The check of the finding: barrier per ply = sheathing area = the wall less its opening.
+        assert!((sum(p, "weather_barrier", |x| x.area_sf) - 2.0 * net).abs() < 1e-6, "{}", sum(p, "weather_barrier", |x| x.area_sf));
+        assert!((sum(p, "sheathing", |x| x.area_sf) - net).abs() < 1e-6);
+        let ins: f64 = p.iter().filter(|x| x.trade == "insulation" && x.kind == "board").map(|x| x.area_sf).sum();
+        assert!((ins - net).abs() < 1e-6, "{ins}");
+        // The stucco's pieces round it and the barrier courses behind it say so, with the rule.
+        assert!(p.iter().any(|x| x.kind == "plaster" && has(x, "cut_out_for", "outside grille")));
+        assert!(p.iter().any(|x| x.kind == "weather_barrier" && has(x, "runs_behind", "outside grille")));
+        // Casing bead round the window, round the cut-out (2 x 16" + 2 x 42": 9.67') and at the
+        // two free ends.
+        let casing: Vec<&Piece> = p.iter().filter(|x| x.kind == "casing_bead").collect();
+        assert_eq!(casing.len(), 4);
+        let round = casing.iter().find(|x| has(x, "at", "cut-out")).expect("cased round the cut-out");
+        assert!(has(round, "cut_out_for", "outside grille") && (round.length_ft - (2.0 * 16.0 + 2.0 * 42.0) / 12.0).abs() < 1e-6, "{round:?}");
+        // Counted for the build's note.
+        assert_eq!(b.tally.get("cutout:outside grille"), Some(&1), "{:?}", b.tally);
+        // A sleeve through the wall, a box set 2.5" in and a light on the face (proud of it) are
+        // no cut-outs of the covering: it is laid as with nothing there.
+        let sleeve = thing("wall sleeve", (99.0, 141.0), (-face, face), (18.0, 34.0));
+        let bx = thing("box", (30.0, 34.0), (face - 2.5, face), (40.0, 44.0));
+        let light = thing("light", (180.0, 190.0), (face, face + 4.0), (90.0, 100.0));
+        let none = lay_at(&wall(20.0, vec![window]), asm.clone(), &Rules::default(), None, Vec::new()).pieces;
+        let other = lay_at(&wall(20.0, vec![window]), asm.clone(), &Rules::default(), None, vec![sleeve, bx, light]).pieces;
+        for kind in ["plaster", "lath", "weather_barrier", "sheathing"] {
+            assert!((sum(&other, kind, |x| x.area_sf) - sum(&none, kind, |x| x.area_sf)).abs() < 1e-6, "{kind}");
+        }
+        assert!(other.iter().all(|x| x.extra.iter().all(|(k, _, _)| *k != "cut_out_for" && *k != "runs_behind")));
+        assert!((sum(&none, "plaster", |x| x.area_sf) - net).abs() < 1e-6);
+        // The grille on the room face of the wall (side 2, gypsum board, no covering) cuts nothing.
+        let inside = thing("outside grille", (99.0, 141.0), (-face, 1.0 - face), (18.0, 34.0));
+        let ins_p = lay_at(&wall(20.0, vec![window]), asm, &Rules::default(), None, vec![inside]).pieces;
+        assert!((sum(&ins_p, "plaster", |x| x.area_sf) - net).abs() < 1e-6);
+        assert!((sum(&ins_p, "sheet", |x| x.area_sf) - sum(&none, "sheet", |x| x.area_sf)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_outside_faces_layers_run_over_the_floor_framing_at_the_floor_line() {
+        // Q6865: a 20' exterior stucco wall drawn 10' to the floor line above, a 4' window; the
+        // floor framing over it is 12" deep, so its framing (and its inside board) stops at 9'.
+        let window = Hole { s0: 96.0, s1: 144.0, z0: 36.0, z1: 84.0 };
+        let asm = Assembly { external: true, ..stucco_wall() };
+        let p = lay_under(&wall(20.0, vec![window]), asm.clone(), &Rules::default(), 108.0);
+        let net_full = 200.0 - 16.0;
+        let net_cut = 180.0 - 16.0;
+        // The outside face is sheathed, insulated, wrapped and finished up to the floor line: the
+        // 12" band over the rim too (the field sheathes and wraps it with the wall).
+        assert!((sum(&p, "sheathing", |x| x.area_sf) - net_full).abs() < 1e-6, "{}", sum(&p, "sheathing", |x| x.area_sf));
+        let ins: f64 = p.iter().filter(|x| x.trade == "insulation" && x.kind == "board").map(|x| x.area_sf).sum();
+        assert!((ins - net_full).abs() < 1e-6, "{ins}");
+        assert!((sum(&p, "weather_barrier", |x| x.area_sf) - 2.0 * net_full).abs() < 1e-6, "{}", sum(&p, "weather_barrier", |x| x.area_sf));
+        assert!((sum(&p, "plaster", |x| x.area_sf) - net_full).abs() < 1e-6);
+        assert!((sum(&p, "lath", |x| x.area_sf) - net_full).abs() < 1e-6);
+        // The check of the finding: barrier per ply = sheathing area (both less the window).
+        assert!((sum(&p, "weather_barrier", |x| x.area_sf) / 2.0 - sum(&p, "sheathing", |x| x.area_sf)).abs() < 1e-6);
+        // The pieces that reach over the framing say how far and why.
+        let over: Vec<&Piece> = p.iter().filter(|x| x.extra.iter().any(|(k, _, _)| *k == "over_framing_in")).collect();
+        assert!(over.iter().any(|x| x.kind == "sheathing") && over.iter().any(|x| x.kind == "weather_barrier"));
+        assert!(over.iter().all(|x| has(x, "over_framing_in", "12")));
+        assert!(
+            over.iter().all(|x| x.extra.iter().any(|(k, _, src)| *k == "over_framing_in" && src.doc.as_deref().is_some_and(|d| d.contains("R703"))))
+        );
+        // The framing and the inside face stop under the floor framing.
+        assert!(p.iter().filter(|x| matches!(x.kind, "stud" | "plate" | "sheet")).all(|x| x.blocks.iter().all(|b| b.z1 <= 108.0 + 1e-6)));
+        assert!((sum(&p, "sheet", |x| x.area_sf) - net_cut).abs() < 1e-6, "{}", sum(&p, "sheet", |x| x.area_sf));
+        assert!(over.iter().all(|x| x.kind != "sheet" && x.kind != "stud"));
+        // A wall type that is not exterior, or the rule turned off: every layer stops under it.
+        let inner = lay_under(&wall(20.0, vec![window]), stucco_wall(), &Rules::default(), 108.0);
+        assert!((sum(&inner, "sheathing", |x| x.area_sf) - net_cut).abs() < 1e-6);
+        let mut off = Rules::default();
+        if let Some(fr) = off.v.get_mut("framing") {
+            fr["exterior_over_framing"] = json!(false);
+        }
+        let off_p = lay_under(&wall(20.0, vec![window]), asm.clone(), &off, 108.0);
+        assert!((sum(&off_p, "sheathing", |x| x.area_sf) - net_cut).abs() < 1e-6);
+        assert!((sum(&off_p, "weather_barrier", |x| x.area_sf) - 2.0 * net_cut).abs() < 1e-6);
+        assert!(off_p.iter().all(|x| x.extra.iter().all(|(k, _, _)| *k != "over_framing_in")));
+        // Framing that stops at the drawn head: no band, nothing marked.
+        let at_head = lay_under(&wall(20.0, vec![window]), asm, &Rules::default(), 120.0);
+        assert!((sum(&at_head, "sheathing", |x| x.area_sf) - net_full).abs() < 1e-6);
+        assert!(at_head.iter().all(|x| x.extra.iter().all(|(k, _, _)| *k != "over_framing_in")));
     }
 
     #[test]
