@@ -538,7 +538,7 @@ fn wall_solids(d: &Drawing, sp: &BuildingSpec, cr: &CornerRules, k: f64) -> (BTr
 /// fixtures and equipment standing on the floor.
 fn things(d: &Drawing) -> Vec<Thing> {
     let mut out = Vec::new();
-    for e in d.model.iter().take(MAX_ELEMENTS * 4) {
+    for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).is_some()) {
         let Some(part) = super::super::wallgen::made_as(e) else { continue };
         let jamb = matches!(part.as_str(), "door" | "window");
         if !(jamb || matches!(part.as_str(), "casework" | "device" | "mep")) {
@@ -638,7 +638,10 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
     let k = ctx.upf / 12.0;
     let cr = CornerRules::of(r);
     let (by_level, walls) = wall_solids(d, sp, &cr, k);
-    let things = things(d);
+    let mut things_at: BTreeMap<String, Vec<Thing>> = BTreeMap::new();
+    for t in things(d) {
+        things_at.entry(t.level.clone()).or_default().push(t);
+    }
     let units = unit_sheets(sp);
     let mut tally: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut unit_left: BTreeSet<String> = BTreeSet::new();
@@ -650,6 +653,7 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
         let corners = exposed_corners(solids, &cr, k);
         *tally.entry("exposed corners").or_default() += corners.len();
         let mut laid: Vec<Vec2> = Vec::new();
+        let things = things_at.get(level).map_or(&[][..], Vec::as_slice);
         for c in corners {
             let Some(s) = solids.get(c.solid) else { continue };
             let Some(w) = walls.get(s.wall) else { continue };
@@ -657,15 +661,14 @@ pub(super) fn lay_out(d: &Drawing, sp: &BuildingSpec, r: &Rules, ctx: &Ctx, batc
             // opening past the wall's end (its frame wraps the end); something standing at it.
             let band: Vec<Vec2> =
                 (0..=MAX_BAND_STEPS).map(|i| c.at - c.off * s.half + c.along * (cr.band_in * k * i as f64 / MAX_BAND_STEPS as f64)).collect();
-            let at_jamb = things.iter().any(|t| {
-                t.jamb && t.level == *level && t.z0 < s.z0 + 84.0 * k && (t.near(c.at, cr.jamb_in * k) || band.iter().any(|p| t.near(*p, 1.0 * k)))
-            });
+            let at_jamb =
+                things.iter().any(|t| t.jamb && t.z0 < s.z0 + 84.0 * k && (t.near(c.at, cr.jamb_in * k) || band.iter().any(|p| t.near(*p, 1.0 * k))));
             if at_jamb {
                 *tally.entry("door or window jambs").or_default() += 1;
                 continue;
             }
             let probe = c.at + (c.along + c.off) * (cr.probe_in * k * std::f64::consts::FRAC_1_SQRT_2);
-            let behind = things.iter().find(|t| !t.jamb && t.level == *level && t.near(c.at, cr.standing_in * k) && t.z0 < s.z0 + 48.0 * k);
+            let behind = things.iter().find(|t| !t.jamb && t.near(c.at, cr.standing_in * k) && t.z0 < s.z0 + 48.0 * k);
             if let Some(b) = behind {
                 if behind_what.len() < 24 {
                     behind_what.insert(b.what.clone());
@@ -884,7 +887,7 @@ mod tests {
         let l = vec![solid((0.0, 2.5), (120.0, 2.5), 5.0), solid((2.5, 5.0), (2.5, 120.0), 5.0)];
         let c = at(&exposed_corners(&l, &cr, 1.0));
         assert!(c.contains(&(0, 0)), "the L's outside corner: {c:?}");
-        assert!(!c.iter().any(|p| *p == (5, 5)), "its inside corner is no corner: {c:?}");
+        assert!(!c.contains(&(5, 5)), "its inside corner is no corner: {c:?}");
         // The free ends: both corners of each.
         assert!(c.contains(&(120, 0)) && c.contains(&(120, 5)) && c.contains(&(0, 120)) && c.contains(&(5, 120)), "{c:?}");
         assert_eq!(c.len(), 5, "{c:?}");
