@@ -2517,6 +2517,122 @@
     "ENAMEL"
    ]
   },
+  "plumbing.equipment_fixture_words": {
+   "source": "MasterFormat: a water heater is plumbing equipment (22 33 00 / 22 34 00), not a plumbing fixture (22 40 00): a fixture schedule's or a tag's water heater is taken off under plumbing equipment (Q6878)",
+   "words": [
+    "WATER HEATER"
+   ]
+  },
+  "plumbing.tag_prefix_by_context": {
+   "source": "trade practice: tag letters the trade uses for two things (WH: a wall hydrant on an outside wall, or a water heater among its hot water, gas, expansion tank, mixing valve and its rating in MBH or gallons); a tag of those letters (`also`) with one of the `any` words lettered beside it is the row's fixture instead of plumbing.fixture_by_tag_prefix's (Q6878)",
+   "rules": [
+    {
+     "value": "WATER HEATER",
+     "also": "WH",
+     "any": [
+      "HW",
+      "HWR",
+      "DHW",
+      "HWC",
+      "GAS",
+      "ET",
+      "TMV",
+      "FLUE",
+      "RECIRC",
+      "EXPANSION",
+      "SHW",
+      "NG",
+      "MBH",
+      "BTU",
+      "BTUH",
+      "GAL",
+      "GALLON"
+     ]
+    }
+   ]
+  },
+  "plumbing.tag_number_placeholders": {
+   "source": "drafting practice: what a note writes in place of a tag's number when it names every tag of those letters (EWH-X, FD-#, HB-N): the note names the letters' fixture (Q6878)",
+   "words": [
+    "X",
+    "XX",
+    "#",
+    "N"
+   ]
+  },
+  "plumbing.fixture_by_tag_prefix": {
+   "source": "trade practice: the standard plumbing abbreviations a plan's fixture tag starts with and the fixture they name (WC-1 a water closet, LV-1 a lavatory, FD-1 a floor drain, HB-1 a hose bibb, WH-1 a wall hydrant, EWH-1 an electric water heater): what a tag builds when no fixture schedule row is read for it (Q6878); the plan's own legend or note naming the tag's letters (a note's FLOOR SINK (FD-X)) overrides it",
+   "pairs": [
+    [
+     "WC",
+     "WATER CLOSET"
+    ],
+    [
+     "UR",
+     "URINAL"
+    ],
+    [
+     "LV",
+     "LAVATORY"
+    ],
+    [
+     "LAV",
+     "LAVATORY"
+    ],
+    [
+     "SK",
+     "SINK"
+    ],
+    [
+     "MSB",
+     "MOP SERVICE SINK"
+    ],
+    [
+     "MS",
+     "MOP SINK"
+    ],
+    [
+     "SB",
+     "SERVICE SINK"
+    ],
+    [
+     "FD",
+     "FLOOR DRAIN"
+    ],
+    [
+     "FS",
+     "FLOOR SINK"
+    ],
+    [
+     "HB",
+     "HOSE BIBB"
+    ],
+    [
+     "WH",
+     "WALL HYDRANT"
+    ],
+    [
+     "WHY",
+     "WALL HYDRANT"
+    ],
+    [
+     "EWH",
+     "ELECTRIC WATER HEATER"
+    ],
+    [
+     "DF",
+     "DRINKING FOUNTAIN"
+    ],
+    [
+     "EWC",
+     "ELECTRIC WATER COOLER"
+    ],
+    [
+     "SH",
+     "SHOWER"
+    ]
+   ]
+  },
   "fixtures.emergency_words": {
    "source": "trade practice: a fixture type whose description or lamp has one of these is emergency or exit lighting; the first found is the reason given (moved from lighting.rs)",
    "words": [
