@@ -1085,11 +1085,16 @@ fn a_library_copy_typed_by_a_read_symbols_tag_is_that_device() {
     assert!(!outlet.is_empty());
     let mut tagged = String::new();
     let mut tag_at = [0.0, 0.0];
+    let mut device_at = [0.0, 0.0];
     set.sheet("E-101", "plan", true, |set, x0| {
         let (lo, _) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
-        // The head beside a symbol block tagged `T7` (the block draws a small mark of its own).
+        // The head beside a symbol block tagged `T7` (the block draws a small mark of its own),
+        // its tag a fifth of an inch off the head and its insertion point (where the devices
+        // stage put its device) further on, beyond the head's own size.
         set.draw(&outlet, [lo[0] + 0.09, 6.0], 1);
-        tag_at = [lo[0] + 0.2, 5.95];
+        tag_at = [lo[0] + 0.3, 5.95];
+        let insert_at = [lo[0] + 0.38, 6.0];
+        device_at = insert_at;
         let Ok(d) = set.s.doc_mut() else { panic!("no drawing") };
         let mut b = Block::new("PDF-SYM-41");
         b.entities.push(cadaddy_doc::Entity {
@@ -1121,7 +1126,7 @@ fn a_library_copy_typed_by_a_read_symbols_tag_is_that_device() {
         };
         let ins = Insert {
             block: "PDF-SYM-41".into(),
-            insert: Vec3::new(tag_at[0], tag_at[1], 0.0),
+            insert: Vec3::new(insert_at[0], insert_at[1], 0.0),
             scale: Vec3::new(1.0, 1.0, 1.0),
             rotation: 0.0,
             attribs: vec![attrib],
@@ -1140,7 +1145,7 @@ fn a_library_copy_typed_by_a_read_symbols_tag_is_that_device() {
     // The devices stage read the tagged symbol as a T7 luminaire.
     set.job.devices = vec![ReadDevice {
         tag: "T7".into(),
-        at: tag_at,
+        at: device_at,
         sheet: "E-101".into(),
         level: "1".into(),
         kind: "luminaire".into(),
