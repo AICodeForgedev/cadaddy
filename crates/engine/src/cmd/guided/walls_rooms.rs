@@ -2545,12 +2545,16 @@ pub(super) fn build_kept_rooms(
         };
         let off = offset(&spec_level);
         let b = bounds(&outline);
-        let middle = b.center();
+        // Its box's middle stands for it only inside it: an outline round a corner (a patio
+        // traced round the building, an L-shaped room) has its middle on another room's floor
+        // (Q6856).
+        let middle = Some(b.center()).filter(|c| cadaddy_geom::point_in_polygon(&outline, *c));
+        let inside = |o: &[cadaddy_geom::Vec2]| cadaddy_geom::point_in_polygon(o, at) || middle.is_some_and(|c| cadaddy_geom::point_in_polygon(o, c));
         let same_number = |m: &ModelRoom| !number.is_empty() && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(&number));
         // Over it: holding its label's point or its middle, or (an unnumbered element: the same
         // room traced again) overlapping its box; another number's room only by holding it (a
         // small room inside its box is beside it, not over it).
-        let holds = |m: &ModelRoom| cadaddy_geom::point_in_polygon(&m.outline, at) || cadaddy_geom::point_in_polygon(&m.outline, middle);
+        let holds = |m: &ModelRoom| inside(&m.outline);
         let over = |m: &ModelRoom| holds(m) || overlap(&bounds(&m.outline), &b);
         let on_level: Vec<usize> = (0..model.len()).filter(|i| model.get(*i).is_some_and(|m| m.level.eq_ignore_ascii_case(&spec_level))).collect();
         let have = on_level
@@ -2567,12 +2571,7 @@ pub(super) fn build_kept_rooms(
         for i in overs {
             let Some(m) = model.get(i) else { continue };
             let (m_name, other) = (m.name.clone(), m.number.clone().unwrap_or_default());
-            let own = traced.iter().find(|(l, n, o, _)| {
-                l.eq_ignore_ascii_case(&spec_level)
-                    && n.eq_ignore_ascii_case(other.trim())
-                    && !cadaddy_geom::point_in_polygon(o, at)
-                    && !cadaddy_geom::point_in_polygon(o, middle)
-            });
+            let own = traced.iter().find(|(l, n, o, _)| l.eq_ignore_ascii_case(&spec_level) && n.eq_ignore_ascii_case(other.trim()) && !inside(o));
             let relaid = match own {
                 Some((_, _, o, own_sheet)) => relay_room(s, &sp, m, o, off, own_sheet, &number)?,
                 None => false,
@@ -2590,9 +2589,10 @@ pub(super) fn build_kept_rooms(
             report(why);
             continue;
         }
-        let outside = shells
-            .and_then(|sh| sh.iter().find(|(l, _)| l.eq_ignore_ascii_case(&spec_level)))
-            .is_some_and(|(_, rects)| !rects.iter().any(|[a, z]| middle.x >= a.x && middle.x <= z.x && middle.y >= a.y && middle.y <= z.y));
+        let outside = shells.and_then(|sh| sh.iter().find(|(l, _)| l.eq_ignore_ascii_case(&spec_level))).is_some_and(|(_, rects)| {
+            let c = b.center();
+            !rects.iter().any(|[a, z]| c.x >= a.x && c.x <= z.x && c.y >= a.y && c.y <= z.y)
+        });
         if outside {
             report(format!("outside the exterior walls of {spec_level}"));
             continue;
