@@ -4041,6 +4041,24 @@
     "DWELLING"
    ]
   },
+  "rooms.exterior_words": {
+   "source": "trade practice: a word of a room's label that makes it a room outside the building (a patio, a deck, a porch): its floor is outside the walls, bounded by its drawn slab edge, railing or fence and the building face it touches, never by the plan's border (Q6855, bspec.rs). Compared word for word, punctuation ignored",
+   "words": [
+    "PATIO",
+    "PATIOS",
+    "DECK",
+    "TERRACE",
+    "PORCH",
+    "VERANDA",
+    "VERANDAH",
+    "BALCONY",
+    "COURTYARD",
+    "PLAZA",
+    "YARD",
+    "LANAI",
+    "OUTDOOR"
+   ]
+  },
   "rooms.space_kind_words": {
    "source": "trade practice: the first word of a space's name that makes it a corridor, a stair or a hoistway (value: corridor, stair, hoistway) (moved from wallgen.rs)",
    "groups": [
