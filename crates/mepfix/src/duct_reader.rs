@@ -69,6 +69,23 @@ pub struct DetectedTerminal {
     pub size_in: Option<[f64; 2]>,
     /// Its plan tag's airflow, CFM.
     pub cfm: Option<f64>,
+    /// Its outline is drawn dashed: above the ceiling or concealed (in a chase, behind a wall).
+    pub concealed: bool,
+    /// Why it is where it is when no outline of it is drawn (its tag at a duct's open end: the
+    /// device on the duct's end, sized from the tag). Empty: drawn.
+    pub basis: String,
+}
+
+/// An air device tag (the `MARK / size / CFM` label form) that names no drawn object: no box of
+/// its own beside it or at its leader's end, no open duct end by it. Reported, never dropped.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UnbuiltAirTag {
+    /// Its type mark (`WG7`).
+    pub mark: String,
+    /// Where its lettering stands (its mark's place).
+    pub at: Vec2,
+    pub size_in: Option<[f64; 2]>,
+    pub cfm: Option<f64>,
 }
 
 /// What an air device's plan tag says: its type mark, size and airflow. The tag is the mark
@@ -76,14 +93,21 @@ pub struct DetectedTerminal {
 /// the type, size and CFM), or one line (`SD-4 10x6 260 CFM`). A bare number is an airflow
 /// only in a stack under (or over) a mark.
 pub fn tag_block(texts: &[(String, Vec2, String, f64)], i: usize) -> (String, Option<[f64; 2]>, Option<f64>) {
-    let Some((t0, at0, _, h0)) = texts.get(i) else { return (String::new(), None, None) };
+    let (mark, size, cfm, _) = tag_block_lines(texts, i);
+    (mark, size, cfm)
+}
+
+/// [`tag_block`], with the lines of `texts` the tag is made of (`i` first).
+fn tag_block_lines(texts: &[(String, Vec2, String, f64)], i: usize) -> (String, Option<[f64; 2]>, Option<f64>, Vec<usize>) {
+    let Some((t0, at0, _, h0)) = texts.get(i) else { return (String::new(), None, None, Vec::new()) };
+    let mut lines = vec![i];
     let h = if h0.is_finite() && *h0 > 0.0 { *h0 } else { 1.0 };
     let mut mark = t0.split_whitespace().find(|w| is_terminal_tag(w) && !w.to_ascii_uppercase().contains("CFM")).unwrap_or("").to_ascii_uppercase();
     let mut size = parse_size(t0);
     let mut cfm = cfm_value(t0);
     // The lines stacked on it, nearest first: as tall as it, in line with it, a line or two
     // above or below; a line that is another air device's mark starts another tag.
-    let mut stack: Vec<(f64, &str)> = texts
+    let mut stack: Vec<(f64, &str, usize)> = texts
         .iter()
         .enumerate()
         .filter(|(j, (t, at, _, th))| {
@@ -92,14 +116,15 @@ pub fn tag_block(texts: &[(String, Vec2, String, f64)], i: usize) -> (String, Op
                 (0.6..=1.6).contains(&r)
             }
         })
-        .map(|(_, (t, at, ..))| ((at.y - at0.y).abs(), t.as_str()))
+        .map(|(j, (t, at, ..))| ((at.y - at0.y).abs(), t.as_str(), j))
         .collect();
     stack.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, t) in stack.into_iter().take(4) {
+    for (_, t, j) in stack.into_iter().take(4) {
         let other_mark = t.split_whitespace().any(|w| is_terminal_tag(w) && !w.to_ascii_uppercase().contains("CFM"));
         if other_mark {
             if mark.is_empty() {
                 mark = t.split_whitespace().find(|w| is_terminal_tag(w)).unwrap_or("").to_ascii_uppercase();
+                lines.push(j);
                 continue;
             }
             break;
@@ -107,14 +132,18 @@ pub fn tag_block(texts: &[(String, Vec2, String, f64)], i: usize) -> (String, Op
         if size.is_none() {
             size = parse_size(t);
             if size.is_some() {
+                lines.push(j);
                 continue;
             }
         }
         if cfm.is_none() {
             cfm = cfm_value(t).or_else(|| (!mark.is_empty()).then(|| bare_airflow(t)).flatten());
+            if cfm.is_some() {
+                lines.push(j);
+            }
         }
     }
-    (mark, size, cfm)
+    (mark, size, cfm, lines)
 }
 
 /// An airflow in a text: `150 CFM`, `CFM: 150`, `1,480CFM`.
@@ -193,6 +222,10 @@ pub struct DuctRun {
     pub has_tag: bool,
     /// `"tag"`, `"default"`, `"estimated-route"` — where the height came from.
     pub height_source: String,
+    /// Where an untagged run's size came from when the reader settled it (a branch read off its
+    /// two drawn lines: their measured width, or the air device it ends at); empty otherwise
+    /// (a tag's, or the default).
+    pub size_basis: String,
 }
 
 /// The full duct network read from a single mechanical sheet.
@@ -205,6 +238,8 @@ pub struct DuctNetwork {
     pub tags: Vec<DetectedTag>,
     pub legend: Vec<DetectedLegend>,
     pub abbreviations: BTreeMap<String, String>,
+    /// The air device tags that name no drawn object (no device built for them).
+    pub unbuilt_tags: Vec<UnbuiltAirTag>,
 }
 
 impl DuctNetwork {
@@ -786,6 +821,7 @@ fn chain_runs(pairs: &[DuctPair], o: &DuctOptions) -> Vec<DuctRun> {
             source_sheet: None,
             has_tag: false,
             height_source: "default".into(),
+            size_basis: String::new(),
         });
     }
     runs
@@ -1003,8 +1039,27 @@ fn detect_fittings(d: &Drawing, runs: &[DuctRun], all_layers: bool, pdf_filter: 
 // ---- Terminal detection ----------------------------------------------------
 
 /// Detect terminals (diffusers, grilles) from DEVICE layer (or any layer in all_layers mode).
+#[cfg(test)]
 fn detect_terminals(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<DetectedTerminal> {
-    detect_terminals_with(d, all_layers, pdf_filter, &std::collections::BTreeSet::new())
+    detect_terminals_with(d, all_layers, pdf_filter, &std::collections::BTreeSet::new()).0
+}
+
+/// An air device tag in the `MARK / size / CFM` label form no drawn box took (Q6871): where its
+/// lettering stands and where its leaders point, for the duct end it may name.
+#[derive(Clone, Debug)]
+struct LooseLabel {
+    mark: String,
+    size_in: Option<[f64; 2]>,
+    cfm: Option<f64>,
+    /// Its mark's place.
+    at: Vec2,
+    /// The box round its lines.
+    lo: Vec2,
+    hi: Vec2,
+    /// Its lettering's height.
+    h: f64,
+    /// The points its leaders' arrowheads mark.
+    tips: Vec<Vec2>,
 }
 
 /// A mark as the schedules and plans print it, compared: capitals, no hyphen, space or dot
@@ -1062,7 +1117,7 @@ pub fn air_devices_marked(d: &Drawing, units_per_ft: Option<f64>, marks: &[Strin
     };
     let pdf_filter = at.layers.iter().any(|l| l.name.to_ascii_uppercase().starts_with("PDF-BLACK"));
     let mut out: Vec<DetectedTerminal> =
-        detect_terminals_with(at, true, pdf_filter, &keys).into_iter().filter(|t| keys.contains(&mark_key(&t.mark))).collect();
+        detect_terminals_with(at, true, pdf_filter, &keys).0.into_iter().filter(|t| keys.contains(&mark_key(&t.mark))).collect();
     if let Some(up) = up {
         for t in &mut out {
             t.at = t.at * (1.0 / up);
@@ -1073,7 +1128,14 @@ pub fn air_devices_marked(d: &Drawing, units_per_ft: Option<f64>, marks: &[Strin
 
 /// [`detect_terminals`], `marks` ([`mark_key`] form) being the set's own air device marks: each
 /// is an air device's tag whatever its letters (an attribute of a symbol, lettering beside one).
-fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks: &std::collections::BTreeSet<String>) -> Vec<DetectedTerminal> {
+/// With the tags in the `MARK / size / CFM` label form no drawn box took (on a sheet of any
+/// layer), for the duct ends they may name.
+fn detect_terminals_with(
+    d: &Drawing,
+    all_layers: bool,
+    pdf_filter: bool,
+    marks: &std::collections::BTreeSet<String>,
+) -> (Vec<DetectedTerminal>, Vec<LooseLabel>) {
     let listed = |t: &str| !marks.is_empty() && marks.contains(&mark_key(t));
     let mut terminals = Vec::new();
     // A print that draws its work over a screened background: the background's lines and words
@@ -1122,6 +1184,31 @@ fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks:
             } else if let Some((lo, hi)) = outline_box(&pts, p.closed) {
                 device_rects.push((lo, hi, true, None));
                 pieced.push((lo, hi));
+            }
+        }
+    }
+    // Boxes drawn in loose pieces: four lines, or an outline drawn dashed (its corners drawn, gaps
+    // along its sides), as a device above the ceiling or in a chase is drawn (Q6871).
+    let (mut dashed, mut loose_boxes): (Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>) = (Vec::new(), Vec::new());
+    if all_layers {
+        // (A box round lettering is the lettering's frame: a tag's, a room's number.)
+        let lettering = lettering_middles(d);
+        for (lo, hi, gaps) in boxes_of_pieces(&device_lines, MAX_DEVICE_SIDE) {
+            if device_rects.len() >= MAX_INSERTS * 2 {
+                break;
+            }
+            let tol = BOX_SAME_SHARE * (hi - lo).len();
+            if device_rects.iter().any(|(a, b, ..)| a.dist(lo) <= tol && b.dist(hi) <= tol) {
+                continue;
+            }
+            if lettering.iter().any(|m| m.x > lo.x && m.x < hi.x && m.y > lo.y && m.y < hi.y) {
+                continue;
+            }
+            device_rects.push((lo, hi, true, None));
+            pieced.push((lo, hi));
+            loose_boxes.push((lo, hi));
+            if gaps {
+                dashed.push((lo, hi));
             }
         }
     }
@@ -1253,8 +1340,16 @@ fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks:
     } else {
         (Vec::new(), Vec::new())
     };
+    // The size each tag's label gives its device, where it gives one: a box reaches a tag as a
+    // box of at most [`LABEL_SIZE_REACH`] times that size (Q6871: a louver's frame by a
+    // grille's label is not that grille, though a diffuser's face is bigger than its neck).
+    let label_size: BTreeMap<usize, f64> =
+        tag_ix.iter().filter_map(|j| tag_block(&texts, *j).1.map(|s| (*j, s[0].max(s[1])))).filter(|(_, s)| s.is_finite() && *s > 0.0).collect();
+    let reach_of = |j: usize, size: f64, h: f64| label_size.get(&j).map_or(size, |s| size.min(LABEL_SIZE_REACH * s)) * 1.5 + h.max(0.0) * 6.0;
     // Each device read, with the tag it took (and how far from it) where it needed one.
     let mut read: Vec<(DetectedTerminal, Option<(usize, f64)>)> = Vec::new();
+    // Each one's size.
+    let mut read_size: Vec<f64> = Vec::new();
     for (i, (min, max, kind, needs_tag, owner)) in candidates.iter().enumerate() {
         if near.get(i).copied().unwrap_or(0) >= 2 {
             continue;
@@ -1262,13 +1357,22 @@ fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks:
         // A supply diffuser's inner frame is part of it, not an air device of its own.
         let inside =
             |(lo, hi): (Vec2, Vec2)| lo.x <= min.x && lo.y <= min.y && hi.x >= max.x && hi.y >= max.y && (hi - lo).len() > (*max - *min).len() * 1.2;
-        if candidates.iter().any(|(lo, hi, ..)| inside((*lo, *hi))) {
+        // (A box of loose pieces round it is no frame of it: a duct's sides closed by its cross
+        // lines round a grille at its end.)
+        let is_loose = |lo: &Vec2, hi: &Vec2| loose_boxes.iter().any(|(a, b)| a == lo && b == hi);
+        if candidates.iter().any(|(lo, hi, ..)| inside((*lo, *hi)) && !is_loose(lo, hi)) {
+            continue;
+        }
+        // A box of loose pieces over another's box is that device drawn again (its frame, its
+        // neck): no device of its own.
+        let overlaps = |lo: &Vec2, hi: &Vec2| lo.x < max.x && hi.x > min.x && lo.y < max.y && hi.y > min.y;
+        if is_loose(min, max) && candidates.iter().any(|(lo, hi, ..)| !is_loose(lo, hi) && overlaps(lo, hi)) {
             continue;
         }
         if *needs_tag {
             let size = (max.x - min.x).max(max.y - min.y);
             let mine = || tags.iter().filter(|(j, ..)| tags_box(*j, *owner));
-            let tagged = mine().any(|(_, at, h)| box_gap(*at, *min, *max) <= size * 1.5 + h * 6.0);
+            let tagged = mine().any(|(j, at, h)| box_gap(*at, *min, *max) <= reach_of(*j, size, *h));
             let nearest_tag = mine().map(|(_, at, _)| box_gap(*at, *min, *max)).fold(f64::INFINITY, f64::min);
             let equipment = pieced.iter().any(|(lo, hi)| lo == min && hi == max)
                 && equipment_marks.iter().any(|at| box_gap(*at, *min, *max) < nearest_tag.min(size));
@@ -1283,19 +1387,37 @@ fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks:
             continue;
         }
         // Its tag: the nearest air device tag in a tag's reach of it.
-        let reach = |h: f64| size * 1.5 + h.max(0.0) * 6.0;
         let tag = tag_ix
             .iter()
             .filter(|j| tags_box(**j, *owner))
             .filter_map(|j| texts.get(*j).map(|(_, p, _, h)| (*j, box_gap(*p, *min, *max), *h)))
-            .filter(|(_, gap, h)| *gap <= reach(*h))
+            .filter(|(j, gap, h)| *gap <= reach_of(*j, size, *h))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(j, gap, _)| (j, gap));
         let (mark, size_in, cfm) = tag.map(|(j, _)| tag_block(&texts, j)).unwrap_or_default();
         // A symbol taken for an air device by its mark alone (its bubble, its lettering) stands
         // behind a box drawn by the mark: the drawn box is the device when one took the mark.
-        let tag = tag.map(|(j, gap)| (j, if i >= by_mark_from { gap + MARK_ONLY_BEHIND } else { gap }));
-        read.push((DetectedTerminal { kind: (*kind).into(), at, confidence: 0.7, mark, size_in, cfm }, tag.filter(|_| *needs_tag)));
+        // A box drawn in loose pieces stands behind both (Q6871): it is the device only by a tag no
+        // other took.
+        let loose_box = is_loose(min, max);
+        let tag = tag.map(|(j, gap)| {
+            (
+                j,
+                if loose_box {
+                    gap + 2.0 * MARK_ONLY_BEHIND
+                } else if i >= by_mark_from {
+                    gap + MARK_ONLY_BEHIND
+                } else {
+                    gap
+                },
+            )
+        });
+        let concealed = dashed.iter().any(|(lo, hi)| lo == min && hi == max);
+        read_size.push(size);
+        read.push((
+            DetectedTerminal { kind: (*kind).into(), at, confidence: 0.7, mark, size_in, cfm, concealed, basis: String::new() },
+            tag.filter(|_| *needs_tag),
+        ));
         if read.len() >= MAX_TERMINALS {
             break;
         }
@@ -1303,26 +1425,186 @@ fn detect_terminals_with(d: &Drawing, all_layers: bool, pdf_filter: bool, marks:
     // A tag names one air device: of the boxes that took the same tag (the pieces one symbol
     // is drawn in, a duct's end or a neighbour's frame beside it), the one nearest the tag is
     // the device. A tag that says it stands for several (`TYP`, `TYP OF 4`) names each.
+    // (Of two as near, the smaller: a grille at a duct's end, not the duct's stretch round it.)
     let mut nearest: BTreeMap<usize, (usize, f64)> = BTreeMap::new();
+    let size_of = |k: usize| read_size.get(k).copied().unwrap_or(f64::INFINITY);
     for (k, (_, tag)) in read.iter().enumerate() {
         if let Some((j, gap)) = tag
-            && nearest.get(j).is_none_or(|(_, g)| gap < g)
+            && nearest.get(j).is_none_or(|(first, g)| gap < g || (gap == g && size_of(k) < size_of(*first)))
         {
             nearest.insert(*j, (k, *gap));
         }
     }
-    for (k, (t, tag)) in read.into_iter().enumerate() {
-        let named = tag.is_none_or(|(j, _)| nearest.get(&j).is_some_and(|(first, _)| *first == k) || tag_says_several(&texts, j));
-        if named {
-            terminals.push(t);
+    // (A tag that stands for several names no box of loose pieces but its nearest, Q6871: a
+    // typical tag by duct accessories drawn across a duct.)
+    let named = |k: usize, tag: &Option<(usize, f64)>| {
+        tag.is_none_or(|(j, gap)| {
+            nearest.get(&j).is_some_and(|(first, _)| *first == k) || (gap < 2.0 * MARK_ONLY_BEHIND && tag_says_several(&texts, j))
+        })
+    };
+    let mut took: Vec<usize> = Vec::new();
+    for (k, (t, tag)) in read.iter().enumerate() {
+        if named(k, tag) {
+            took.extend(tag.map(|(j, _)| j));
+            terminals.push(t.clone());
         }
     }
-    terminals
+    let loose = if all_layers { loose_labels(&texts, &tag_ix, &took, &device_lines) } else { Vec::new() };
+    (terminals, loose)
 }
+
+/// Of the air device tags `tag_ix` (indices in `texts`), those in the `MARK / size / CFM` label
+/// form (a mark with its size or airflow stacked on it) of which no line was taken by a drawn
+/// box (`took`), with where `lines`' leaders from each point.
+fn loose_labels(texts: &[(String, Vec2, String, f64)], tag_ix: &[usize], took: &[usize], lines: &[&LineSeg]) -> Vec<LooseLabel> {
+    let used: std::collections::BTreeSet<usize> = took.iter().flat_map(|j| tag_block_lines(texts, *j).3).collect();
+    let mut out: Vec<LooseLabel> = Vec::new();
+    for &j in tag_ix {
+        if used.contains(&j) || out.len() >= MAX_TERMINALS {
+            continue;
+        }
+        let Some((t, at, _, th)) = texts.get(j) else { continue };
+        // Its own lettering is a mark (an airflow line is read with the mark it stands under).
+        if !t.split_whitespace().any(|w| is_terminal_tag(w) && !w.to_ascii_uppercase().contains("CFM")) {
+            continue;
+        }
+        // The same lettering a device took, printed twice (a symbol's attribute over the page's
+        // text of it, the hidden words under the drawn ones): that tag.
+        let twice = 2.0 * th.max(0.0);
+        if took.iter().filter_map(|k| texts.get(*k)).any(|(u, p, ..)| u.trim().eq_ignore_ascii_case(t.trim()) && p.dist(*at) <= twice) {
+            continue;
+        }
+        let (mark, size_in, cfm, block) = tag_block_lines(texts, j);
+        if mark.is_empty() || (size_in.is_none() && cfm.is_none()) || block.iter().any(|l| used.contains(l)) {
+            continue;
+        }
+        // The same label reached from another of its lines.
+        if out.iter().any(|o| o.at.dist(*at) < 1e-9) {
+            continue;
+        }
+        let (mut lo, mut hi, mut h) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), 0.0f64);
+        for (t, p, _, th) in block.iter().filter_map(|l| texts.get(*l)) {
+            let th = if th.is_finite() && *th > 0.0 { *th } else { 1.0 };
+            let w = 0.7 * th * t.trim().chars().count() as f64;
+            lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+            hi = Vec2::new(hi.x.max(p.x + w), hi.y.max(p.y + th));
+            h = h.max(th);
+        }
+        if !(lo.is_finite() && hi.is_finite() && h > 0.0) {
+            continue;
+        }
+        let tips = leader_tips(lines, lo, hi, h);
+        out.push(LooseLabel { mark, size_in, cfm, at: *at, lo, hi, h, tips });
+    }
+    out
+}
+
+/// The most lines [`leader_tips`] looks at for one label.
+const MAX_LEADER_LOOK: usize = 400;
+
+/// Where the leaders drawn from a label (its lettering in `lo..hi`, `h` tall) point: a line
+/// starting by the label (or a short level shoulder, then a line from its end) whose far end
+/// carries an arrowhead, two short strokes meeting there.
+fn leader_tips(lines: &[&LineSeg], lo: Vec2, hi: Vec2, h: f64) -> Vec<Vec2> {
+    let near_label = |p: Vec2| box_gap(p, lo, hi) <= 1.5 * h;
+    let longest = 30.0 * h;
+    // The lines a leader of it (up to two pieces, and its arrowhead) may be made of.
+    let reach = 2.0 * longest + 3.0 * h;
+    let lines: Vec<&LineSeg> =
+        lines.iter().copied().filter(|s| box_gap(s.a, lo, hi) <= reach || box_gap(s.b, lo, hi) <= reach).take(MAX_LEADER_LOOK * 8).collect();
+    let lines = lines.as_slice();
+    let starts: Vec<(Vec2, Vec2)> = lines
+        .iter()
+        .filter_map(|s| {
+            let len = s.a.dist(s.b);
+            if !(1.5 * h..=longest).contains(&len) {
+                return None;
+            }
+            match (near_label(s.a), near_label(s.b)) {
+                (true, false) => Some((s.a, s.b)),
+                (false, true) => Some((s.b, s.a)),
+                _ => None,
+            }
+        })
+        .take(MAX_LEADER_LOOK)
+        .collect();
+    let arrowhead = |tip: Vec2, from: Vec2| {
+        lines
+            .iter()
+            .filter(|s| {
+                let len = s.a.dist(s.b);
+                len > 0.1 * h && len <= 2.5 * h && (s.a.dist(tip) <= 0.3 * h || s.b.dist(tip) <= 0.3 * h) && seg_dist(from, s.a, s.b) > 1e-9
+            })
+            .take(8)
+            .count()
+            >= 2
+    };
+    let mut tips: Vec<Vec2> = Vec::new();
+    for (a, b) in starts {
+        if arrowhead(b, a) {
+            tips.push(b);
+            continue;
+        }
+        // A shoulder, then the leader from its end.
+        let next = lines.iter().take(MAX_SEGS).find_map(|s| {
+            let len = s.a.dist(s.b);
+            if !(1.5 * h..=longest).contains(&len) {
+                return None;
+            }
+            let (from, to) = if s.a.dist(b) <= 0.1 * h {
+                (s.a, s.b)
+            } else if s.b.dist(b) <= 0.1 * h {
+                (s.b, s.a)
+            } else {
+                return None;
+            };
+            (to.dist(a) > from.dist(a) && !near_label(to) && arrowhead(to, from)).then_some(to)
+        });
+        tips.extend(next);
+        if tips.len() >= 8 {
+            break;
+        }
+    }
+    tips
+}
+
+/// A box reaches a tag as a box of at most this many times the size the tag's label gives.
+const LABEL_SIZE_REACH: f64 = 2.5;
 
 /// How much farther than its gap a symbol taken for an air device by its mark alone stands from
 /// that mark, beside a drawn box that took it ([`detect_terminals_with`]).
 const MARK_ONLY_BEHIND: f64 = 1.0e6;
+
+/// The most letterings [`lettering_middles`] gives (hostile drawings).
+const MAX_LETTERING: usize = 100_000;
+
+/// The middle of each lettering on the sheet, of any style or layer (the words a print's stroke
+/// lettering was read as too), and of each visible attribute.
+fn lettering_middles(d: &Drawing) -> Vec<Vec2> {
+    let middle = |t: &cadaddy_doc::Text| {
+        let h = if t.height.is_finite() && t.height > 0.0 { t.height } else { 0.0 };
+        let w = 0.7 * h * t.value.trim().chars().count() as f64;
+        let at = t.insert.xy();
+        let (sn, cs) = t.rotation.to_radians().sin_cos();
+        let (dx, dy) = (0.5 * w, 0.5 * h);
+        Vec2::new(at.x + dx * cs - dy * sn, at.y + dx * sn + dy * cs)
+    };
+    let mut out = Vec::new();
+    for e in d.model.iter() {
+        match &e.kind {
+            EntityKind::Text(t) if !t.value.trim().is_empty() => out.push(middle(t)),
+            EntityKind::Insert(ins) => {
+                out.extend(ins.attribs.iter().filter(|a| !a.invisible && !a.text.value.trim().is_empty()).map(|a| middle(&a.text)))
+            }
+            _ => {}
+        }
+        if out.len() >= MAX_LETTERING {
+            break;
+        }
+    }
+    out.retain(|p| p.is_finite());
+    out
+}
 
 /// The extent of the PDF symbol block reference `o` (a `PDF-SYM-n` of at most 64 pieces), where
 /// it is placed.
@@ -1655,6 +1937,204 @@ fn outline_box(pts: &[Vec2], closed: bool) -> Option<(Vec2, Vec2)> {
         total += got;
     }
     (total >= OUTLINE_SHARE * 2.0 * (w + h)).then_some((lo, hi))
+}
+
+/// The largest side of an air device's box (drawing units of a sheet read in building inches).
+const MAX_DEVICE_SIDE: f64 = 200.0;
+/// Boxes whose corners lie within this share of their diagonal of each other are one box.
+const BOX_SAME_SHARE: f64 = 0.03;
+/// Least share of each of its sides a box drawn in loose pieces draws.
+const LOOSE_SIDE_SHARE: f64 = 0.5;
+/// A side drawn over less than this share of its length has gaps; every side with gaps: a dashed
+/// outline (one side open is a device's neck or a symbol's style).
+const DASHED_SIDE_SHARE: f64 = 0.95;
+/// The most level and plumb pieces [`boxes_of_pieces`] joins, the most corners it pairs, the
+/// most boxes it gives and the most candidate corners it tries from each corner (hostile input).
+const MAX_BOX_PIECES: usize = 60_000;
+const MAX_BOX_CORNERS: usize = 60_000;
+const MAX_LOOSE_BOXES: usize = 5_000;
+const BOX_TRIES: usize = 4;
+
+/// The upright boxes drawn in loose pieces among `lines`: each corner a level and a plumb piece
+/// meeting end to end (one path or two lines) or one ending on the other (a box between two
+/// longer lines), each side drawn over at least [`LOOSE_SIDE_SHARE`] of its length by pieces
+/// that lie on it; with whether it is dashed (every side drawn under [`DASHED_SIDE_SHARE`]).
+/// Sides up to `max_side`, neither under a fifth of the other.
+fn boxes_of_pieces(lines: &[&LineSeg], max_side: f64) -> Vec<(Vec2, Vec2, bool)> {
+    // Level pieces as (from, to, at) along x at height `at`; plumb ones along y at x `at`.
+    let (mut flat, mut tall): (Vec<(f64, f64, f64)>, Vec<(f64, f64, f64)>) = (Vec::new(), Vec::new());
+    for s in lines {
+        let d = s.b - s.a;
+        let len = d.len();
+        if !(len.is_finite() && len > 0.0 && len <= max_side) {
+            continue;
+        }
+        if d.y.abs() <= 0.02 * len {
+            flat.push((s.a.x.min(s.b.x), s.a.x.max(s.b.x), (s.a.y + s.b.y) * 0.5));
+        } else if d.x.abs() <= 0.02 * len {
+            tall.push((s.a.y.min(s.b.y), s.a.y.max(s.b.y), (s.a.x + s.b.x) * 0.5));
+        }
+        if flat.len() + tall.len() >= MAX_BOX_PIECES {
+            break;
+        }
+    }
+    if flat.is_empty() || tall.is_empty() {
+        return Vec::new();
+    }
+    flat.sort_by(|a, b| a.2.total_cmp(&b.2));
+    tall.sort_by(|a, b| a.2.total_cmp(&b.2));
+    // The plumb pieces' ends by x: (x, y, goes up from it, length).
+    let mut tall_ends: Vec<(f64, f64, bool, f64)> = tall.iter().flat_map(|&(y0, y1, x)| [(x, y0, true, y1 - y0), (x, y1, false, y1 - y0)]).collect();
+    tall_ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Corners: a level and a plumb piece meeting end to end, or one ending on the other (a box
+    // drawn between two longer lines, a device in a chase). Each kind (by the way its level
+    // piece goes, right or left, and its plumb piece, up or down) with its shorter leg's length.
+    let (mut bottom_left, mut bottom_right, mut top_left, mut top_right): (Vec<Corner>, Vec<Corner>, Vec<Corner>, Vec<Corner>) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut count = 0usize;
+    let mut corner = |at: Vec2, right: bool, up: bool, leg: f64| {
+        let c = Corner { at, leg };
+        match (right, up) {
+            (true, true) => bottom_left.push(c),
+            (false, true) => bottom_right.push(c),
+            (true, false) => top_left.push(c),
+            (false, false) => top_right.push(c),
+        }
+        count += 1;
+        count < MAX_BOX_CORNERS
+    };
+    'pieces: for &(x0, x1, y) in &flat {
+        let lf = x1 - x0;
+        for (x, right) in [(x0, true), (x1, false)] {
+            let tol = 0.1 * lf;
+            let from = tall_ends.partition_point(|e| e.0 < x - tol);
+            for &(tx, ty, up, lt) in tall_ends.iter().skip(from).take_while(|e| e.0 <= x + tol) {
+                let leg = lf.min(lt);
+                if (tx - x).abs() <= 0.1 * leg && (ty - y).abs() <= 0.1 * leg && !corner(Vec2::new(x, y), right, up, leg) {
+                    break 'pieces;
+                }
+            }
+            // The level piece ending on a plumb one that goes on past it, both ways.
+            let from = tall.partition_point(|t| t.2 < x - tol);
+            for &(y0, y1, _) in tall.iter().skip(from).take_while(|t| t.2 <= x + tol) {
+                if y > y0 + tol && y < y1 - tol && (!corner(Vec2::new(x, y), right, true, lf) || !corner(Vec2::new(x, y), right, false, lf)) {
+                    break 'pieces;
+                }
+            }
+        }
+    }
+    // A plumb piece ending on a level one that goes on past it, both ways.
+    'ends: for &(x, y, up, lt) in &tall_ends {
+        let tol = 0.1 * lt;
+        let from = flat.partition_point(|f| f.2 < y - tol);
+        for &(x0, x1, _) in flat.iter().skip(from).take_while(|f| f.2 <= y + tol) {
+            if x > x0 + tol && x < x1 - tol && (!corner(Vec2::new(x, y), true, up, lt) || !corner(Vec2::new(x, y), false, up, lt)) {
+                break 'ends;
+            }
+        }
+    }
+    // Rows (by y, then x) for the corners found along a side, columns (by x) for those up one.
+    let by_row = |v: &mut Vec<Corner>| v.sort_by(|a, b| a.at.y.total_cmp(&b.at.y).then(a.at.x.total_cmp(&b.at.x)));
+    by_row(&mut bottom_right);
+    by_row(&mut top_right);
+    top_left.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+    // How much of the line from `a` to `b` at `at` the `pieces` (sorted by `at`) draw, lying on
+    // it (a longer line drawing it over its length).
+    let drawn = |pieces: &[(f64, f64, f64)], at: f64, a: f64, b: f64, tol: f64| -> f64 {
+        let from = pieces.partition_point(|p| p.2 < at - tol);
+        let mut spans: Vec<(f64, f64)> = pieces
+            .iter()
+            .skip(from)
+            .take_while(|p| p.2 <= at + tol)
+            .filter(|(u, v, _)| *v > a + tol && *u < b - tol)
+            .map(|(u, v, _)| (u.max(a), v.min(b)))
+            .take(256)
+            .collect();
+        spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let (mut total, mut end) = (0.0, f64::NEG_INFINITY);
+        for (u, v) in spans {
+            let from = u.max(end);
+            if v > from {
+                total += v - from;
+            }
+            end = end.max(v);
+        }
+        total
+    };
+    let mut out: Vec<(Vec2, Vec2, bool)> = Vec::new();
+    let mut work = 0usize;
+    'corners: for bl in &bottom_left {
+        let (p, tol) = (bl.at, 0.1 * bl.leg);
+        // The bottom-right corners along its row, nearest first.
+        let from = bottom_right.partition_point(|c| c.at.y < p.y - tol);
+        let mut rights: Vec<Vec2> = bottom_right
+            .iter()
+            .skip(from)
+            .take_while(|c| c.at.y <= p.y + tol)
+            .map(|c| c.at)
+            .filter(|q| q.x > p.x && q.x <= p.x + max_side)
+            .take(64)
+            .collect();
+        rights.sort_by(|a, b| a.x.total_cmp(&b.x));
+        rights.truncate(BOX_TRIES);
+        // The top-left corners up its column, nearest first.
+        let from = top_left.partition_point(|c| c.at.x < p.x - tol);
+        let mut ups: Vec<Vec2> = top_left
+            .iter()
+            .skip(from)
+            .take_while(|c| c.at.x <= p.x + tol)
+            .map(|c| c.at)
+            .filter(|q| q.y > p.y && q.y <= p.y + max_side)
+            .take(64)
+            .collect();
+        ups.sort_by(|a, b| a.y.total_cmp(&b.y));
+        ups.truncate(BOX_TRIES);
+        for br in &rights {
+            for tl in &ups {
+                work += 1;
+                if work > MAX_BOX_CORNERS * BOX_TRIES {
+                    break 'corners;
+                }
+                let (w, h) = (br.x - p.x, tl.y - p.y);
+                let t = 0.03 * w.max(h);
+                if w.min(h) < 0.2 * w.max(h) || (br.y - p.y).abs() > t || (tl.x - p.x).abs() > t {
+                    continue;
+                }
+                let from = top_right.partition_point(|c| c.at.y < tl.y - t);
+                if !top_right.iter().skip(from).take_while(|c| c.at.y <= tl.y + t).any(|c| (c.at.x - br.x).abs() <= t) {
+                    continue;
+                }
+                let (lo, hi) = (Vec2::new(p.x, p.y), Vec2::new(br.x, tl.y));
+                let shares = [
+                    drawn(&flat, lo.y, lo.x, hi.x, t) / w,
+                    drawn(&flat, hi.y, lo.x, hi.x, t) / w,
+                    drawn(&tall, lo.x, lo.y, hi.y, t) / h,
+                    drawn(&tall, hi.x, lo.y, hi.y, t) / h,
+                ];
+                if shares.iter().any(|s| *s < LOOSE_SIDE_SHARE) {
+                    continue;
+                }
+                let same = BOX_SAME_SHARE * (hi - lo).len();
+                if !out.iter().any(|(a, b, _)| a.dist(lo) <= same && b.dist(hi) <= same) {
+                    out.push((lo, hi, shares.iter().all(|s| *s < DASHED_SIDE_SHARE)));
+                    if out.len() >= MAX_LOOSE_BOXES {
+                        break 'corners;
+                    }
+                }
+                // The smallest box from this corner.
+                continue 'corners;
+            }
+        }
+    }
+    out
+}
+
+/// A corner of a box drawn in loose pieces ([`boxes_of_pieces`]): where its two pieces meet,
+/// and the shorter one's length.
+#[derive(Clone, Copy, Debug)]
+struct Corner {
+    at: Vec2,
+    leg: f64,
 }
 
 /// Whether the strokes inside a box (`lo..hi`) frame a smaller box in it: level strokes at two
@@ -2364,7 +2844,10 @@ fn infer_depths_and_snap(runs: &mut [DuctRun]) {
 // ---- System inference from equipment and terminals -------------------------
 
 /// Infer system codes from equipment labels (AHU→SA, exhaust_fan→EA) and nearby terminals.
-fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment], terms: &[DetectedTerminal]) {
+/// `inches` (measured at building scale): a system is also carried across the joints a branch
+/// or a transition makes ([`end_meets`]: a tap into a duct's side, an elbow, a duct in line past
+/// a transition), so a trunk takes the system of its branches and of the duct it carries on to.
+fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment], terms: &[DetectedTerminal], inches: bool) {
     let reach = 40.0; // model inches
 
     // Assign SA to runs near AHU/VAV equipment.
@@ -2441,6 +2924,30 @@ fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment
                 }
             }
         }
+        if inches && !changed {
+            // Across the joints (Q6882): each run with no system, from one it joins or that
+            // joins it.
+            let n = runs.len().min(MAX_BRANCH_LOOK);
+            let mut set: Vec<(usize, String)> = Vec::new();
+            for i in 0..n {
+                let Some(a) = runs.get(i).filter(|r| r.system.is_none()) else { continue };
+                let from = (0..n).filter(|&j| j != i).find_map(|j| {
+                    let b = runs.get(j)?;
+                    let sys = b.system.as_ref()?;
+                    let joined = (0..2).any(|k| end_meets(a, k, b, false).is_some() || end_meets(b, k, a, false).is_some());
+                    joined.then(|| sys.clone())
+                });
+                if let Some(sys) = from {
+                    set.push((i, sys));
+                }
+            }
+            for (i, sys) in set {
+                if let Some(r) = runs.get_mut(i) {
+                    r.system = Some(sys);
+                    changed = true;
+                }
+            }
+        }
     }
 }
 
@@ -2481,6 +2988,7 @@ fn add_centreline_runs(runs: &mut Vec<DuctRun>, segs: &[LineSeg], all_layers: bo
             source_sheet: None,
             has_tag: false,
             height_source: "default".into(),
+            size_basis: String::new(),
         });
         if runs.len() >= MAX_RUNS {
             break;
@@ -2522,7 +3030,17 @@ fn is_equip_word(text: &str, word: &str) -> bool {
 /// A run is "contextual" if it has a tag, has a system, or connects (within `tol`)
 /// to a contextual run.  Non-contextual runs in all-layers mode are false positives
 /// from wall/grid/border lines.
-fn filter_runs_by_context(runs: &mut Vec<DuctRun>, equip: &[DetectedEquipment], terms: &[DetectedTerminal], scale: f64) {
+/// `branch_lines`: the drawing is in building inches with measured widths, where an untagged
+/// branch joined to a kept duct and reaching an air device is kept as drawn ductwork
+/// ([`keep_drawn_branches`]); these are the lines of the pen its sides are drawn in, and where
+/// the drawing's lettering stands.
+fn filter_runs_by_context(
+    runs: &mut Vec<DuctRun>,
+    equip: &[DetectedEquipment],
+    terms: &[DetectedTerminal],
+    scale: f64,
+    branch_lines: Option<(&[&LineSeg], &[Vec2])>,
+) {
     if runs.is_empty() {
         return;
     }
@@ -2604,22 +3122,379 @@ fn filter_runs_by_context(runs: &mut Vec<DuctRun>, equip: &[DetectedEquipment], 
         }
     }
 
+    // Phase 2b (Q6882): the double-line branches no label sizes, off the kept ducts to the air
+    // devices: drawn ductwork, read like the labelled ducts (their size derived).
+    let branch = match branch_lines {
+        Some((lines, lettering)) => keep_drawn_branches(runs, &mut contextual, terms, lines, lettering),
+        None => vec![false; runs.len()],
+    };
+
     // Phase 3: remove non-contextual runs and short untagged runs (noise from wall segments).
-    // Real duct runs are at least a few feet long; short untagged pairs are likely wall fragments.
+    // Real duct runs are at least a few feet long; short untagged pairs are likely wall fragments
+    // (a branch joined at both ends, to its duct and its device, is short by its nature).
     let min_len = if scale < 0.5 { 2.0 } else { 36.0 };
     let mut keep = Vec::new();
     for (i, run) in runs.drain(..).enumerate() {
-        if !contextual[i] {
+        if !contextual.get(i).copied().unwrap_or(false) {
             continue;
         }
         // Compute run length.
         let len: f64 = run.points.windows(2).map(|w| if let (Some(a), Some(b)) = (w.first(), w.get(1)) { a.dist(*b) } else { 0.0 }).sum();
-        if len < min_len && !run.has_tag {
+        if len < min_len && !run.has_tag && !branch.get(i).copied().unwrap_or(false) {
             continue; // too short and no tag — likely noise
         }
         keep.push(run);
     }
     *runs = keep;
+}
+
+/// The narrowest branch read with no size label (inches): narrower pairs of lines are a symbol's
+/// frame or a leader's, and a duct that small carries its label.
+const MIN_BRANCH_IN: f64 = 6.0;
+/// Most untagged runs [`keep_drawn_branches`] weighs (hostile drawings).
+const MAX_BRANCH_LOOK: usize = 2_000;
+/// How far (inches) past the duct it joins a branch's drawn lines may stop: the shoe, elbow or
+/// transition between them that no pair of parallel lines draws.
+const BRANCH_JOIN_IN: f64 = 6.0;
+/// The most a duct's branch is wider than the duct it leaves (inches): a tap no wider than its
+/// duct's side.
+const BRANCH_OVER_IN: f64 = 2.0;
+/// How far (inches) beyond a branch's side an air device it ends at may stand.
+const DEVICE_REACH_IN: f64 = 12.0;
+/// How far (inches, at least; else half its width) outside a branch's side another line along it
+/// makes the pair one of a stack of parallel lines (a hood's, a counter's, a unit's outline).
+const CLEAR_SIDE_IN: f64 = 4.0;
+
+/// Whether lettering stands inside `r` (between its two lines, along it): a box drawn round a tag
+/// or a schedule's cell, not a duct (`lettering`: what is no duct size label).
+fn holds_lettering(r: &DuctRun, lettering: &[Vec2]) -> bool {
+    let half = r.width_in / 2.0;
+    lettering.iter().any(|t| {
+        r.points.windows(2).any(|w| {
+            let (Some(&p), Some(&q)) = (w.first(), w.get(1)) else { return false };
+            let d = q - p;
+            let l = d.len();
+            if !(l.is_finite() && l > 1e-9) {
+                return false;
+            }
+            let u = d * (1.0 / l);
+            let along = (*t - p).dot(u);
+            along >= 0.0 && along <= l && (*t - p).cross(u).abs() < half
+        })
+    })
+}
+
+/// Whether a branch drawn `drawn` inches wide is its air device's neck `neck` wide (the plan draws
+/// a branch at its width, the neck's first number): within 15% or 2".
+fn neck_agrees(drawn: f64, neck: f64) -> bool {
+    drawn.is_finite() && neck.is_finite() && (drawn - neck).abs() <= (0.15 * neck).max(2.0)
+}
+
+/// Whether `r` is one of a stack of parallel lines, not a duct standing alone: another line of
+/// its pen (`lines`) runs along one of its segments, outside its side by no more than
+/// [`CLEAR_SIDE_IN`] (or half its width), over at least half that segment's length.
+fn crowded(r: &DuctRun, lines: &[&LineSeg]) -> bool {
+    let half = r.width_in / 2.0;
+    let margin = CLEAR_SIDE_IN.max(half);
+    r.points.windows(2).any(|w| {
+        let (Some(&p), Some(&q)) = (w.first(), w.get(1)) else { return false };
+        let d = q - p;
+        let l = d.len();
+        if !(l.is_finite() && l > 1e-9) {
+            return false;
+        }
+        let u = d * (1.0 / l);
+        // (A stack's lines often come in sections: their overlaps together.)
+        let along: f64 = lines
+            .iter()
+            .filter_map(|s| {
+                let e = s.b - s.a;
+                let le = e.len();
+                if !(le.is_finite() && le > 1e-9) || (u.cross(e) / le).abs() > 0.05 {
+                    return None;
+                }
+                let off = (s.a - p).cross(u).abs();
+                if off <= half + 0.5 || off > half + margin {
+                    return None;
+                }
+                let (a0, a1) = minmax(u.dot(s.a - p), u.dot(s.b - p));
+                Some((a1.min(l) - a0.max(0.0)).max(0.0))
+            })
+            .sum();
+        along >= 0.5 * l
+    })
+}
+
+/// A run's end `k` (0 its first point, else its last) and the unit direction it points out of the
+/// run.
+fn run_end(r: &DuctRun, k: usize) -> Option<(Vec2, Vec2)> {
+    let n = r.points.len();
+    let (e, prev) = if k == 0 { (r.points.first()?, r.points.get(1)?) } else { (r.points.last()?, r.points.get(n.checked_sub(2)?)?) };
+    let d = *e - *prev;
+    let l = d.len();
+    (l.is_finite() && l > 1e-9).then(|| (*e, d * (1.0 / l)))
+}
+
+/// Where run `a`'s end `k` joins run `b` (drawing inches, widths measured), when it does:
+/// - in line with `b`, past one of its ends by no more than a transition (one and a half times
+///   the wider duct, plus [`BRANCH_JOIN_IN`]): `b`'s end;
+/// - across `b` (a tap into its side, or an elbow), its centreline stopping short of `b`'s by no
+///   more than both half widths and [`BRANCH_JOIN_IN`] (a shoe or an elbow's throat), within
+///   `b`'s length: where its centreline meets `b`'s (`to_side`: `b`'s side, the tap's mouth).
+fn end_meets(a: &DuctRun, k: usize, b: &DuctRun, to_side: bool) -> Option<Vec2> {
+    let (e, u) = run_end(a, k)?;
+    let (ha, hb) = (a.width_in / 2.0, b.width_in / 2.0);
+    if !(ha.is_finite() && hb.is_finite() && ha > 0.0 && hb > 0.0) {
+        return None;
+    }
+    let mut best: Option<(f64, Vec2)> = None;
+    for w in b.points.windows(2) {
+        let (Some(&p), Some(&q)) = (w.first(), w.get(1)) else { continue };
+        let d = q - p;
+        let l = d.len();
+        if !(l.is_finite() && l > 1e-9) {
+            continue;
+        }
+        let v = d * (1.0 / l);
+        let sin = u.cross(v);
+        if sin.abs() < 0.17 {
+            // In line: on `b`'s centreline, short of one of its ends.
+            if (e - p).cross(v).abs() > ha.max(hb) * 0.5 + 1.0 {
+                continue;
+            }
+            for c in [p, q] {
+                let gap = c.dist(e);
+                if gap <= 1.5 * a.width_in.max(b.width_in) + BRANCH_JOIN_IN && (c - e).dot(u) >= -ha && best.is_none_or(|(g, _)| gap < g) {
+                    best = Some((gap, c));
+                }
+            }
+            continue;
+        }
+        // Across: `e + u t` meets `p + v s`.
+        let t = (p - e).cross(v) / sin;
+        let s = (p - e).cross(u) / sin;
+        let side = hb / sin.abs();
+        if !(t.is_finite() && s.is_finite())
+            || t < -side
+            || t > side + ha + BRANCH_JOIN_IN
+            || s < -(ha + BRANCH_JOIN_IN)
+            || s > l + ha + BRANCH_JOIN_IN
+        {
+            continue;
+        }
+        let along = if to_side { (t - side).max(0.0) } else { t.max(0.0) };
+        let gap = t.abs();
+        if best.is_none_or(|(g, _)| gap < g) {
+            best = Some((gap, e + u * along));
+        }
+    }
+    best.map(|(_, x)| x)
+}
+
+/// The air device standing on `r` (within its half width and [`DEVICE_REACH_IN`] of its
+/// centreline; `at_end`: of one of its ends, the device it ends at), nearest first.
+fn device_on<'a>(r: &DuctRun, terms: &'a [DetectedTerminal], at_end: bool) -> Option<&'a DetectedTerminal> {
+    let reach = r.width_in / 2.0 + DEVICE_REACH_IN;
+    let ends = [r.points.first().copied(), r.points.last().copied()];
+    terms
+        .iter()
+        .take(MAX_TERMINALS)
+        .filter_map(|t| {
+            let d = if at_end {
+                ends.iter().flatten().map(|e| e.dist(t.at)).fold(f64::INFINITY, f64::min)
+            } else {
+                r.points.windows(2).filter_map(|w| Some(seg_dist(t.at, *w.first()?, *w.get(1)?))).fold(f64::INFINITY, f64::min)
+            };
+            (d <= reach).then_some((d, t))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, t)| t)
+}
+
+/// The double-line branch ducts no size label names (rule, Q6882: drawn ductwork with no label is
+/// read like labelled ductwork, its size derived): the untagged runs (`!contextual`) that, alone
+/// or joined to one another end to side (elbows) or in line, tap a kept duct (`contextual`) no
+/// narrower than they are and reach an air device (`terms`). Each is kept (`contextual` set), its
+/// ends carried to the duct's side and to its elbows' corners (the drawn lines stop at the shoe
+/// and the elbow), its size its air device's where the measured width agrees with the device's
+/// neck (a device at the end of a piece of it: a device beside it is a sidewall register on it,
+/// smaller than the duct), else the measured width at the nominal size, with that basis. A piece
+/// lying along a kept duct is that duct again, one narrower than [`MIN_BRANCH_IN`] or shorter than a foot (or its own width) is a
+/// fitting's lines, one with another line of its pen (`lines`) close outside its side is one of
+/// a stack of parallel lines (a hood, a counter, a unit), one with lettering inside it is a tag's
+/// box, and pieces joined round in a loop are a symbol's frame: never a branch (a branch is a tree
+/// off its duct). Returns which runs are such branches.
+fn keep_drawn_branches(
+    runs: &mut [DuctRun],
+    contextual: &mut [bool],
+    terms: &[DetectedTerminal],
+    lines: &[&LineSeg],
+    lettering: &[Vec2],
+) -> Vec<bool> {
+    let n = runs.len().min(contextual.len());
+    let mut branch = vec![false; runs.len()];
+    let len = |r: &DuctRun| r.points.windows(2).filter_map(|w| Some(w.first()?.dist(*w.get(1)?))).sum::<f64>();
+    let kept: Vec<usize> = (0..n).filter(|&j| contextual.get(j).copied().unwrap_or(false)).collect();
+    // Along a kept duct (its middle inside that duct's width, running its way): that duct again.
+    let along_kept = |r: &DuctRun| {
+        let (Some(&a), Some(&b)) = (r.points.first(), r.points.last()) else { return true };
+        let mid = (a + b) * 0.5;
+        let dir = b - a;
+        kept.iter().filter_map(|&j| runs.get(j)).any(|k| {
+            k.points.windows(2).any(|w| {
+                let (Some(&p), Some(&q)) = (w.first(), w.get(1)) else { return false };
+                let v = q - p;
+                let parallel = dir.len() > 1e-9 && v.len() > 1e-9 && (dir.cross(v) / (dir.len() * v.len())).abs() < 0.17;
+                parallel && seg_dist(mid, p, q) <= k.width_in / 2.0 + 1.0
+            })
+        })
+    };
+    let cand: Vec<usize> = (0..n)
+        .filter(|&i| {
+            runs.get(i).is_some_and(|r| {
+                !contextual.get(i).copied().unwrap_or(true)
+                    && !r.has_tag
+                    && r.width_in.is_finite()
+                    && r.width_in >= MIN_BRANCH_IN
+                    && len(r) >= r.width_in.max(12.0)
+                    && !along_kept(r)
+                    && !crowded(r, lines)
+                    && !holds_lettering(r, lettering)
+            })
+        })
+        .take(MAX_BRANCH_LOOK)
+        .collect();
+    if cand.is_empty() {
+        return branch;
+    }
+    // Its taps into the kept ducts, and its joints with the other candidates of its width.
+    let mut joints: Vec<(usize, usize, Vec2, Option<usize>)> = Vec::new();
+    let mut taps = vec![false; runs.len()];
+    for &i in &cand {
+        let Some(a) = runs.get(i) else { continue };
+        for k in 0..2 {
+            let tap = kept
+                .iter()
+                .filter_map(|&j| runs.get(j))
+                .find_map(|b| (a.width_in <= b.width_in + BRANCH_OVER_IN).then(|| end_meets(a, k, b, true)).flatten());
+            if let Some(x) = tap {
+                if let Some(t) = taps.get_mut(i) {
+                    *t = true;
+                }
+                joints.push((i, k, x, None));
+            }
+        }
+    }
+    let mut links: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &i in &cand {
+        for &j in &cand {
+            let (Some(a), Some(b)) = (runs.get(i), runs.get(j)) else { continue };
+            if i == j || (a.width_in - b.width_in).abs() > 0.25 * a.width_in.max(b.width_in) + 1.0 {
+                continue;
+            }
+            for k in 0..2 {
+                if let Some(x) = end_meets(a, k, b, false) {
+                    links.entry(i).or_default().push(j);
+                    links.entry(j).or_default().push(i);
+                    joints.push((i, k, x, Some(j)));
+                }
+            }
+        }
+    }
+    // Each group of joined candidates: kept when one taps a kept duct and one reaches a device.
+    let mut group = vec![false; runs.len()];
+    let mut accepted = vec![false; runs.len()];
+    for &start in &cand {
+        if group.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut members = vec![start];
+        if let Some(g) = group.get_mut(start) {
+            *g = true;
+        }
+        let mut at = 0;
+        while let Some(&i) = members.get(at) {
+            at += 1;
+            for &j in links.get(&i).map(Vec::as_slice).unwrap_or(&[]) {
+                if group.get(j).copied() == Some(false) {
+                    if let Some(g) = group.get_mut(j) {
+                        *g = true;
+                    }
+                    members.push(j);
+                }
+            }
+        }
+        let tapped = members.iter().any(|&i| taps.get(i).copied().unwrap_or(false));
+        // Joined round in a loop (as many joints as pieces): a symbol's frame.
+        let joints_in: std::collections::BTreeSet<(usize, usize)> =
+            members.iter().flat_map(|&i| links.get(&i).map(Vec::as_slice).unwrap_or(&[]).iter().map(move |&j| (i.min(j), i.max(j)))).collect();
+        if joints_in.len() >= members.len() {
+            continue;
+        }
+        let device = members.iter().filter_map(|&i| runs.get(i)).find_map(|r| device_on(r, terms, false));
+        if device.is_none() || !tapped {
+            continue;
+        }
+        // The device a piece ends at sizes the branch (when its width agrees).
+        let dev = members.iter().filter_map(|&i| runs.get(i)).find_map(|r| device_on(r, terms, true)).cloned();
+        for &i in &members {
+            if let Some(a) = accepted.get_mut(i) {
+                *a = true;
+            }
+            let Some(r) = runs.get_mut(i) else { continue };
+            let neck = dev
+                .as_ref()
+                .and_then(|d| d.size_in)
+                .filter(|z| z[0].is_finite() && z[0] > 0.0 && z[1].is_finite() && z[1] >= 0.0 && neck_agrees(r.width_in, z[0]));
+            let mark = dev.as_ref().map_or_else(String::new, |d| if d.mark.is_empty() { d.kind.replace('_', " ") } else { d.mark.clone() });
+            match neck {
+                Some(z) => {
+                    r.size_basis = format!(
+                        "drawn branch, no size label: its air device's ({mark}) size, {}, which its two lines' measured {:.0}\" width agrees with",
+                        if z[1] > 0.0 { format!("{}x{}", z[0], z[1]) } else { format!("{}\" round", z[0]) },
+                        r.width_in
+                    );
+                    r.width_in = z[0];
+                    r.depth_in = z[1];
+                    r.shape = if z[1] > 0.0 { "rect" } else { "round" }.into();
+                }
+                None => {
+                    r.size_basis = format!(
+                        "drawn branch, no size label: the measured width between its two lines at the plan's scale, {:.0}\" (nominal {:.0}x{:.0})",
+                        r.width_in, r.width_in, r.depth_in
+                    );
+                }
+            }
+        }
+    }
+    // Their ends carried to the duct's side (a tap) and to each elbow's corner.
+    let mut moved = vec![[false; 2]; runs.len()];
+    for (i, k, x, other) in joints {
+        if !accepted.get(i).copied().unwrap_or(false) || other.is_some_and(|j| !accepted.get(j).copied().unwrap_or(false)) {
+            continue;
+        }
+        let Some(m) = moved.get_mut(i).and_then(|m| m.get_mut(k)) else { continue };
+        if *m {
+            continue;
+        }
+        *m = true;
+        let Some(r) = runs.get_mut(i) else { continue };
+        let at = if k == 0 { r.points.first_mut() } else { r.points.last_mut() };
+        if let Some(p) = at {
+            *p = x;
+        }
+    }
+    for (i, a) in accepted.iter().enumerate() {
+        if *a {
+            if let Some(c) = contextual.get_mut(i) {
+                *c = true;
+            }
+            if let Some(b) = branch.get_mut(i) {
+                *b = true;
+            }
+        }
+    }
+    branch
 }
 
 /// Whether one of `run`'s ends goes into `eq`'s box: the end within `reach` of the box, on
@@ -2708,25 +3583,187 @@ pub fn read_ducts_with(d: &Drawing, _sh: &Sheet, o: &DuctOptions) -> DuctNetwork
     infer_depths_and_snap(&mut runs);
 
     // 7. Detect fittings, terminals, equipment.
-    let terminals = detect_terminals(d, al, pf);
+    let (mut terminals, loose) = detect_terminals_with(d, al, pf, &std::collections::BTreeSet::new());
 
     // 7b. In all-layers mode, filter out runs that have no tag/system/equipment evidence.
     // This removes false positives from wall/grid/border line pairs.
+    // Measured at building scale (drawing inches): a pair's gap is its duct's width, so an
+    // untagged branch drawn off a kept duct to an air device is read as drawn ductwork.
+    let inches = measured.is_some_and(|k| (k - 1.0).abs() < 1e-9);
     if al {
-        filter_runs_by_context(&mut runs, &equipment, &terminals, scale);
+        // The lines a duct's side may be drawn with (as the pairs were taken from).
+        let pen: Vec<&LineSeg> = if !inches {
+            Vec::new()
+        } else if pf {
+            segs.iter().filter(|s| is_pdf_mep_line(&s.layer)).take(MAX_SEGS).collect()
+        } else {
+            segs.iter().filter(|s| !(is_content_exclude(&s.layer) || (bg && s.screened))).take(MAX_SEGS).collect()
+        };
+        // (A duct's own size label inside it, one no run took, says it is a duct.)
+        let lettering: Vec<Vec2> = if inches {
+            text_entities(d).into_iter().filter(|t| parse_size_as(&t.0, true).is_none()).map(|t| t.1).take(MAX_ATTRIB_TEXTS).collect()
+        } else {
+            Vec::new()
+        };
+        filter_runs_by_context(&mut runs, &equipment, &terminals, scale, inches.then_some((pen.as_slice(), lettering.as_slice())));
     }
 
     let fittings = detect_fittings(d, &runs, al, pf);
 
     // 8. Infer systems from equipment proximity and terminal tags.
-    infer_systems_from_equipment(&mut runs, &equipment, &terminals);
+    infer_systems_from_equipment(&mut runs, &equipment, &terminals, inches);
+
+    // 8b. An air device tag that took no drawn box names the open end of a duct it stands by
+    // or its leader points at: the device on the duct's end, of the duct's air system, sized
+    // from the tag (Q6871). One that names nothing is reported.
+    let unbuilt_tags = at_duct_ends(&runs, &mut terminals, loose, if al { scale } else { 1.0 });
 
     // 9. Mark runs without height tags as estimated-route.
     mark_estimated_routes(&mut runs);
 
     let abbreviations = abbr_map;
 
-    DuctNetwork { runs, fittings, terminals, equipment, tags, legend, abbreviations }
+    DuctNetwork { runs, fittings, terminals, equipment, tags, legend, abbreviations, unbuilt_tags }
+}
+
+/// How many times its reach a device of a tag's own mark may stand from it and still be its
+/// device ([`at_duct_ends`]).
+const SAME_MARK_REACH: f64 = 3.0;
+
+/// The most runs [`at_duct_ends`] steps through for a run's air system.
+const MAX_SYSTEM_HOPS: usize = 12;
+
+/// The air device tags `labels` (no drawn box took them) placed at the open ends of `runs`
+/// (drawing units, `scale` of them per building inch): each at the nearest open end its
+/// lettering stands by (within its size and half again, and six letter heights, as a tag of a
+/// box) or one of its leaders points at (within the duct's half width and two letter heights),
+/// one device to a tag and to an end, of the duct's air system (else its mark's), sized from the
+/// tag. The tags that name no end, as read.
+fn at_duct_ends(runs: &[DuctRun], terminals: &mut Vec<DetectedTerminal>, labels: Vec<LooseLabel>, scale: f64) -> Vec<UnbuiltAirTag> {
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    let k = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let half = |r: &DuctRun| 0.5 * if r.width_in.is_finite() && r.width_in > 0.0 { r.width_in } else { 12.0 } * k;
+    let near_run = |p: Vec2, r: &DuctRun| {
+        r.points.windows(2).map(|w| seg_dist(p, w[0], w[1])).fold(r.points.first().map_or(f64::INFINITY, |q| q.dist(p)), f64::min)
+    };
+    // Each run's open ends (no other run at it): (where, run).
+    let mut ends: Vec<(Vec2, usize)> = Vec::new();
+    for (i, r) in runs.iter().enumerate().take(MAX_RUNS) {
+        let (Some(a), Some(b)) = (r.points.first(), r.points.last()) else { continue };
+        for e in [*a, *b] {
+            let joined = runs.iter().enumerate().any(|(j, o)| j != i && near_run(e, o) <= half(r) + half(o) + 2.0 * k);
+            if !joined && !ends.iter().any(|(q, _)| q.dist(e) < 1e-9) {
+                ends.push((e, i));
+            }
+        }
+    }
+    // The air system of a run: its own, else that of the nearest run joined to it, run by run
+    // (a branch's main, the trunk the branch's main comes off).
+    let system_of = |i: usize| -> Option<String> {
+        let mut seen = vec![false; runs.len()];
+        let mut ring = vec![i];
+        for _ in 0..MAX_SYSTEM_HOPS {
+            let mut next = Vec::new();
+            for &a in &ring {
+                let Some(r) = runs.get(a) else { continue };
+                if let Some(s) = &r.system {
+                    return Some(s.clone());
+                }
+                if let Some(x) = seen.get_mut(a) {
+                    *x = true;
+                }
+                let ends = [r.points.first(), r.points.last()];
+                for (j, o) in runs.iter().enumerate() {
+                    if seen.get(j).copied().unwrap_or(true) || next.contains(&j) {
+                        continue;
+                    }
+                    if ends.iter().flatten().any(|e| near_run(**e, o) <= half(r) + half(o) + 2.0 * k) {
+                        next.push(j);
+                    }
+                }
+            }
+            if next.is_empty() {
+                return None;
+            }
+            ring = next;
+        }
+        None
+    };
+    // Every (tag, end) pair in reach, nearest first; a tag with a device in its reach already
+    // (its own, its lettering printed twice), or one of its own mark a little farther, names no
+    // end.
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    let mut tag_done = vec![false; labels.len()];
+    for (li, l) in labels.iter().enumerate() {
+        let size = l.size_in.map_or(0.0, |s| s[0].max(s[1]));
+        let own = (if size > 0.0 { size * k } else { 12.0 * k }) * 1.5 + 6.0 * l.h;
+        // (One of its own mark farther off: its device on a leader, the mark printed on it too.)
+        let key = mark_key(&l.mark);
+        let mine = |t: &DetectedTerminal| {
+            box_gap(t.at, l.lo, l.hi) <= own || (mark_key(&t.mark) == key && box_gap(t.at, l.lo, l.hi) <= SAME_MARK_REACH * own)
+        };
+        if terminals.iter().any(mine) {
+            if let Some(d) = tag_done.get_mut(li) {
+                *d = true;
+            }
+            continue;
+        }
+        for (ei, (e, ri)) in ends.iter().enumerate() {
+            let Some(r) = runs.get(*ri) else { continue };
+            let by_label = box_gap(*e, l.lo, l.hi);
+            let by_leader = l.tips.iter().map(|t| t.dist(*e)).fold(f64::INFINITY, f64::min);
+            let size = if size > 0.0 { size * k } else { 2.0 * half(r) };
+            if by_label <= size * 1.5 + 6.0 * l.h || by_leader <= half(r) + 2.0 * l.h {
+                pairs.push((by_label.min(by_leader), li, ei));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut end_done = vec![false; ends.len()];
+    for (_, li, ei) in pairs {
+        if tag_done.get(li).copied().unwrap_or(true) || end_done.get(ei).copied().unwrap_or(true) {
+            continue;
+        }
+        let (Some(l), Some((e, ri))) = (labels.get(li), ends.get(ei)) else { continue };
+        // An end that has its device already.
+        let w = runs.get(*ri).map_or(12.0 * k, |r| 2.0 * half(r));
+        if terminals.iter().any(|t| t.at.dist(*e) <= w) {
+            if let Some(d) = end_done.get_mut(ei) {
+                *d = true;
+            }
+            continue;
+        }
+        let kind = match system_of(*ri).as_deref() {
+            Some("EA") => "exhaust_grille",
+            Some("RA") => "return_grille",
+            Some("SA") => "supply_diffuser",
+            _ => kind_of_mark(&l.mark),
+        };
+        terminals.push(DetectedTerminal {
+            kind: kind.into(),
+            at: *e,
+            confidence: 0.6,
+            mark: l.mark.clone(),
+            size_in: l.size_in,
+            cfm: l.cfm,
+            concealed: false,
+            basis: format!("its tag {} at the open end of a drawn duct: the device on the duct's end, sized from its tag", l.mark),
+        });
+        if let Some(d) = tag_done.get_mut(li) {
+            *d = true;
+        }
+        if let Some(d) = end_done.get_mut(ei) {
+            *d = true;
+        }
+    }
+    labels
+        .into_iter()
+        .zip(tag_done)
+        .filter(|(_, done)| !done)
+        .map(|(l, _)| UnbuiltAirTag { mark: l.mark, at: l.at, size_in: l.size_in, cfm: l.cfm })
+        .collect()
 }
 
 /// Read ducts from a drawing with all-layers mode (for PDF-imported mechanical sheets).
@@ -2785,8 +3822,9 @@ pub fn read_ducts_any_layer_at(d: &Drawing, units_per_ft: Option<f64>) -> DuctNe
         // filter can still inflate duct footage.  Drop short untagged runs (< 5 ft building).
         if !pdf_filter {
             let five_ft = 60.0 * known.unwrap_or(1.0);
+            // (A branch kept for joining its duct to its air device is no wall pair, Q6882.)
             net.runs.retain(|r| {
-                r.confidence >= 0.85 || {
+                r.confidence >= 0.85 || !r.size_basis.is_empty() || {
                     let len: f64 = r.points.windows(2).map(|w| w[0].dist(w[1])).sum();
                     len >= five_ft
                 }
@@ -2833,6 +3871,9 @@ fn read_scaled(d: &Drawing, up: f64) -> DuctNetwork {
         e.max = down(e.max);
     }
     for t in &mut net.tags {
+        t.at = down(t.at);
+    }
+    for t in &mut net.unbuilt_tags {
         t.at = down(t.at);
     }
     net
@@ -3642,6 +4683,178 @@ mod tests {
         for t in ["RETURN GRILLE", "VAV-1", "AHU-2", "EF-1", "24x12", "CFM", "A-101", "SA", "TYP"] {
             assert!(!is_terminal_tag(t), "{t}");
         }
+    }
+
+    /// A path of `pts` on a print's page, in the trade's pen.
+    fn print_path(p: &mut Print, pts: &[[f64; 2]], closed: bool) {
+        let vertices = pts.iter().map(|q| cadaddy_geom::PolyVertex::new(Vec2::new(q[0], q[1]))).collect();
+        let kind = EntityKind::LwPolyline(cadaddy_doc::LwPolyline { vertices, closed, const_width: 0.0, elevation: 0.0, plinegen: false });
+        p.d.add(&cadaddy_doc::Space::Model, Print::common(false, "PDF-GEOMETRY"), kind).expect("path");
+    }
+
+    /// An air device label in its `MARK / size / CFM` form, its lines `h` tall from `at` down.
+    fn label(p: &mut Print, lines: &[&str], at: [f64; 2], h: f64) {
+        for (i, t) in lines.iter().enumerate() {
+            p.text(false, "TEXT", t, [at[0], at[1] - 1.4 * h * i as f64], h);
+        }
+    }
+
+    /// Air devices drawn with no one closed outline (Q6871), each tagged by its label:
+    /// - a grille above the ceiling drawn dashed (its four corners drawn, a gap along every side,
+    ///   its diagonal broken): an exhaust grille, concealed;
+    /// - one drawn between a chase's two longer lines (its sides theirs, a gap in its top): an
+    ///   exhaust grille, not concealed;
+    /// - one at a duct's end, the duct's sides closed by a cross line behind it into a stretch
+    ///   round it: the grille, not the stretch, and not left out as the stretch's inner frame;
+    /// - a grille's outline drawn again in loose lines over it: one grille;
+    /// - a louver well beyond the reach of a box two and a half times its label's size: no
+    ///   device by that label, however large the louver;
+    /// - lettering framed by loose lines (a tag's box), strokes across it: no device.
+    #[test]
+    fn air_devices_drawn_dashed_in_a_chase_or_at_a_ducts_end_are_read_and_their_labels_reach_their_size() {
+        let mut p = Print::new().with_both_pens();
+        // Dashed, at (1000, 500): an L at each corner, the diagonal in two pieces.
+        let (cx, cy, r, leg) = (1000.0, 500.0, 5.0, 3.5);
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let corner = [cx + sx * r, cy + sy * r];
+            print_path(&mut p, &[[corner[0] - sx * leg, corner[1]], corner, [corner[0], corner[1] - sy * leg]], false);
+        }
+        p.line(false, [cx - r, cy + r], [cx - 1.0, cy + 1.0]);
+        p.line(false, [cx + 1.0, cy - 1.0], [cx + r, cy - r]);
+        label(&mut p, &["WG7", "10x10", "300 CFM"], [cx + 12.0, cy + 10.0], 4.5);
+        // In a chase at (2000, 500): its sides the chase's lines, a gap in its top.
+        let (hx, hy) = (2000.0, 500.0);
+        p.line(false, [hx - r, hy - r], [hx - r, hy + 40.0]);
+        p.line(false, [hx + r, hy - r], [hx + r, hy + 40.0]);
+        p.line(false, [hx - r, hy - r], [hx + r, hy - r]);
+        p.line(false, [hx - r, hy + r], [hx - 2.0, hy + r]);
+        p.line(false, [hx + 1.0, hy + r], [hx + r, hy + r]);
+        p.line(false, [hx - r, hy + r], [hx - 1.0, hy + 1.0]);
+        p.line(false, [hx + 1.0, hy - 1.0], [hx + r, hy - r]);
+        label(&mut p, &["KG3", "10x10", "200 CFM"], [hx + 12.0, hy + 10.0], 4.5);
+        // At a duct's end at (3000, 500): the duct's sides from 2920, a cross line there, the
+        // grille's near side in two pieces, its diagonal.
+        let (ex, ey) = (3000.0, 500.0);
+        p.line(false, [ex - 80.0, ey - r], [ex + r, ey - r]);
+        p.line(false, [ex - 80.0, ey + r], [ex + r, ey + r]);
+        p.line(false, [ex - 80.0, ey - r], [ex - 80.0, ey + r]);
+        p.line(false, [ex + r, ey - r], [ex + r, ey + r]);
+        p.line(false, [ex - r, ey - r], [ex - r, ey - 2.0]);
+        p.line(false, [ex - r, ey + 2.0], [ex - r, ey + r]);
+        p.line(false, [ex - r, ey + r], [ex - 1.0, ey + 1.0]);
+        p.line(false, [ex + 1.0, ey - 1.0], [ex + r, ey - r]);
+        label(&mut p, &["KG3", "10x10", "300 CFM"], [ex + 12.0, ey + 10.0], 4.5);
+        // A grille by its label at (4000, 525), its outline drawn again in loose lines over it (a
+        // neck, a frame offset a little); a 40x12 louver with bars 75 below the label, in the
+        // reach of a box its size but not of one two and a half times the label's 10x10.
+        let (gx, gy) = (4000.0, 525.0);
+        print_path(&mut p, &[[gx - r, gy - r], [gx + r, gy - r], [gx + r, gy + r], [gx - r, gy + r]], true);
+        p.line(false, [gx - r, gy - r], [gx + r, gy + r]);
+        p.line(false, [gx - r, gy + r], [gx + r, gy - r]);
+        for (a, b) in [
+            ([-4.0, -3.0], [8.0, -3.0]),
+            ([8.0, -3.0], [8.0, 7.0]),
+            ([8.0, 7.0], [-4.0, 7.0]),
+            ([-4.0, 7.0], [-4.0, -3.0]),
+            ([-4.0, 3.0], [8.0, 3.0]),
+        ] {
+            p.line(false, [gx + a[0], gy + a[1]], [gx + b[0], gy + b[1]]);
+        }
+        label(&mut p, &["KG3", "10x10", "200 CFM"], [gx + 12.0, gy - 5.0], 4.5);
+        let louver_top = gy - 5.0 - 2.0 * 1.4 * 4.5 - 75.0;
+        print_path(&mut p, &[[gx - 20.0, louver_top - 12.0], [gx + 20.0, louver_top - 12.0], [gx + 20.0, louver_top], [gx - 20.0, louver_top]], true);
+        for y in [louver_top - 9.0, louver_top - 6.0, louver_top - 3.0] {
+            p.line(false, [gx - 20.0, y], [gx + 20.0, y]);
+        }
+        // Lettering in a frame of loose lines, its strokes across it (a tag's box): no device.
+        for (a, b) in [
+            ([4990.0, 495.0], [5030.0, 495.0]),
+            ([5030.0, 495.0], [5030.0, 507.0]),
+            ([5030.0, 507.0], [4990.0, 507.0]),
+            ([4990.0, 507.0], [4990.0, 495.0]),
+        ] {
+            p.line(false, a, b);
+        }
+        p.line(false, [4991.0, 499.0], [5029.0, 499.0]);
+        p.line(false, [4991.0, 503.0], [5029.0, 503.0]);
+        p.text(false, "TEXT", "RR-7", [4998.0, 498.0], 4.5);
+        let mut got: Vec<(String, [f64; 2], String, bool)> =
+            detect_terminals(&p.d, true, false).into_iter().map(|t| (t.kind, [t.at.x.round(), t.at.y.round()], t.mark, t.concealed)).collect();
+        got.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        let want = [
+            ("exhaust_grille", [cx, cy], "WG7", true),
+            ("exhaust_grille", [hx, hy], "KG3", false),
+            ("exhaust_grille", [ex, ey], "KG3", false),
+            ("exhaust_grille", [gx, gy], "KG3", false),
+        ];
+        assert_eq!(got, want.map(|(k, at, m, c)| (k.to_string(), at, m.to_string(), c)));
+    }
+
+    /// An air device label by a duct's open end, no box drawn for it (Q6871: the duct turns up
+    /// into a chase, the grille on its end), is the device there: of the duct's air system
+    /// whatever its mark's letters, sized and rated from the label, derived (its basis said).
+    /// So is one whose leader's arrow points at another duct's end from afar. A label naming no
+    /// drawn object is reported, never dropped.
+    #[test]
+    fn a_label_at_a_ducts_open_end_is_the_device_there_and_one_naming_nothing_is_reported() {
+        let mut d = Drawing::new_imperial();
+        let mut add = |kind: EntityKind| {
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), kind).expect("add");
+        };
+        let line = |a: [f64; 2], b: [f64; 2]| {
+            EntityKind::Line(cadaddy_doc::Line { a: cadaddy_geom::Vec3::new(a[0], a[1], 0.0), b: cadaddy_geom::Vec3::new(b[0], b[1], 0.0) })
+        };
+        let text = |v: &str, at: [f64; 2], h: f64| {
+            EntityKind::Text(cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(at[0], at[1], 0.0),
+                align_pt: None,
+                height: h,
+                value: v.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::Left,
+                valign: cadaddy_doc::VAlign::Baseline,
+            })
+        };
+        // Two 50 ft exhaust ducts, 12" wide, tagged.
+        for y in [0.0, 300.0] {
+            add(line([0.0, y], [600.0, y]));
+            add(line([0.0, y + 12.0], [600.0, y + 12.0]));
+            add(text("EA 24x12", [300.0, y + 16.0], 4.0));
+        }
+        // By the first's west end.
+        for (i, t) in ["WG7", "10x10", "200 CFM"].iter().enumerate() {
+            add(text(t, [-40.0, 26.0 - 6.0 * i as f64], 4.0));
+        }
+        // Far from the second's west end, its leader's arrow at it.
+        for (i, t) in ["WG9", "8x8", "120 CFM"].iter().enumerate() {
+            add(text(t, [-150.0, 340.0 - 7.0 * i as f64], 5.0));
+        }
+        add(line([-128.0, 334.0], [-2.0, 306.0]));
+        add(line([-2.0, 306.0], [-8.0, 310.0]));
+        add(line([-2.0, 306.0], [-8.0, 303.0]));
+        // Naming nothing.
+        for (i, t) in ["WG8", "10x10", "150 CFM"].iter().enumerate() {
+            add(text(t, [2000.0, 2000.0 - 6.0 * i as f64], 4.0));
+        }
+        let net = read_ducts_any_layer_at(&d, Some(12.0));
+        assert_eq!(net.runs.len(), 2, "{:?}", net.runs);
+        let mut got: Vec<(String, [f64; 2], String, Option<[f64; 2]>, Option<f64>, bool)> = net
+            .terminals
+            .iter()
+            .map(|t| (t.kind.clone(), [t.at.x.round(), t.at.y.round()], t.mark.clone(), t.size_in, t.cfm, t.basis.contains("open end")))
+            .collect();
+        got.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+        assert_eq!(
+            got,
+            [
+                ("exhaust_grille".to_string(), [0.0, 6.0], "WG7".to_string(), Some([10.0, 10.0]), Some(200.0), true),
+                ("exhaust_grille".to_string(), [0.0, 306.0], "WG9".to_string(), Some([8.0, 8.0]), Some(120.0), true),
+            ]
+        );
+        assert_eq!(net.unbuilt_tags.iter().map(|t| t.mark.as_str()).collect::<Vec<_>>(), ["WG8"]);
     }
 
     #[test]

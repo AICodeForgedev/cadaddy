@@ -39,6 +39,9 @@ pub(crate) const MAX_RUNS: usize = 20_000;
 pub(crate) const TERMINAL_MARK: &str = "TYPE MARK";
 /// The build property a terminal's plan-tag airflow goes in (`prop:CFM=260`).
 pub(crate) const TERMINAL_CFM: &str = "CFM";
+/// The build property saying an air device's outline is drawn dashed (Q6871): above the ceiling
+/// or concealed (`prop:CONCEALED=drawn dashed: above the ceiling or concealed`).
+pub(crate) const TERMINAL_CONCEALED: &str = "CONCEALED";
 const MAX_SEGS: usize = 200_000;
 /// The next floor's slab depth under its level, feet (as WALLGEN builds it).
 pub(crate) const SLAB_FT: f64 = 0.5;
@@ -1140,13 +1143,16 @@ pub(crate) fn read(s: &Session, sp: &BuildingSpec, only: Option<&str>) -> Result
 }
 
 /// What a plumbing plan's titles say of its piping ([`plan_system`]).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PlanTitle {
     /// The one system of all its untagged piping: a sanitary plan's `SAN`.
     pub system: Option<&'static str>,
     /// A waste and vent plan: its dashed piping is the vent (drafting convention), where its
     /// tags give that pen no system of its own.
     pub dashed_vent: bool,
+    /// The service letters the set's legend gives its line types (Q6872: `—— D —— CONDENSATE
+    /// LINE (D)`), taken for the codes it decides.
+    pub legend: super::linelegend::LineLegend,
 }
 
 /// [`read`], with what the plan's titles say of its piping: the system of its untagged piping
@@ -1389,7 +1395,7 @@ const PIPE_SYSTEMS: &[(&str, &str, &str, f64, f64)] = &[
 
 /// The system a printed code names: ours ([`PIPE_SYSTEMS`]), else the rules data's printed
 /// letters (`pipes.system_letters`: `DCW` → `CW`, `GW` → `SAN`), when the code they give is ours.
-fn system_code(w: &str) -> Option<&'static str> {
+pub(crate) fn system_code(w: &str) -> Option<&'static str> {
     let s = w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
     if let Some(c) = PIPE_SYSTEMS.iter().find(|(abbr, ..)| abbr.eq_ignore_ascii_case(s)).map(|(_, code, ..)| *code) {
         return Some(c);
@@ -1401,7 +1407,7 @@ fn system_code(w: &str) -> Option<&'static str> {
 /// Whether a code names a system only after a size (`1" G`, `4"GW`): too short, or a word of
 /// its own, to be a tag alone (a grid label, a note's word); the rules data's
 /// `pipes.size_only_letters`.
-fn size_only_code(w: &str) -> bool {
+pub(crate) fn size_only_code(w: &str) -> bool {
     cadaddy_mepfix::wordrules::words("pipes.size_only_letters").iter().any(|a| a.eq_ignore_ascii_case(w))
 }
 
@@ -1528,7 +1534,7 @@ fn parse_pipe_tag(t: &str) -> Option<(Option<f64>, &'static str, Option<&'static
 
 /// The system a word that writes a piping system out names (`SANITARY` → `SAN`), by the rules
 /// data's `pipes.size_label_system_names`: only after a size (a plan's title says `SANITARY` too).
-fn system_name(w: &str) -> Option<&'static str> {
+pub(crate) fn system_name(w: &str) -> Option<&'static str> {
     let s = w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
     let code =
         cadaddy_mepfix::wordrules::pairs("pipes.size_label_system_names").iter().find(|(name, _)| name.eq_ignore_ascii_case(s)).map(|(_, c)| *c)?;
@@ -1547,6 +1553,104 @@ fn parse_pipe_size_str(s: &str) -> Option<f64> {
         s.parse::<f64>().ok()
     }
 }
+
+/// A size with a code the set's legend decides after it (`3/4" D`, `3/4"D`, Q6872): its inches
+/// and the legend's system. None for any other label (`1" CW & G` is the trade's two systems),
+/// and with no legend.
+fn legend_tag(t: &str, legend: &super::linelegend::LineLegend) -> Option<(f64, &'static str)> {
+    if legend.is_empty() {
+        return None;
+    }
+    let up = tag_text(t);
+    let up = up.trim();
+    let (size, code) = match up.rsplit_once(char::is_whitespace) {
+        Some((size, code)) => (size.trim().to_string(), code),
+        None => up.split_once('"').map(|(a, b)| (format!("{a}\""), b))?,
+    };
+    let system = legend.system(code)?;
+    // (The size alone before the code: figures, its fraction and its inch mark.)
+    if !size.chars().all(|c| c.is_ascii_digit() || matches!(c, '/' | '.' | ' ' | '-' | '"')) {
+        return None;
+    }
+    parse_size_label(&size).map(|z| (z, system))
+}
+
+/// A drainage line printed smaller than the least drain (plumbing rules data `least_drain`: no
+/// trap or fixture drain is under 1-1/4"): the service its pen draws that small instead (a
+/// condensate, an indirect waste), and the correction that says so beside what was read.
+fn least_drain_fix(code: &'static str, size_in: f64) -> Option<(&'static str, cadaddy_walk3d::RunCorrection)> {
+    let r = super::plumbing::least_drain();
+    if !(size_in.is_finite() && size_in > 0.0 && size_in < r.size_in - 1e-9 && r.systems.iter().any(|s| s.eq_ignore_ascii_case(code))) {
+        return None;
+    }
+    let to = system_code(&r.service).filter(|to| *to != code)?;
+    let (size, least) = (super::printmep::size_label(size_in), super::printmep::size_label(r.size_in));
+    Some((
+        to,
+        cadaddy_walk3d::RunCorrection {
+            key: "system".into(),
+            design: format!("{code} {size}"),
+            corrected: format!("{to} {size}"),
+            reason: format!("read as {code} drainage at {size}: no drainage line is under {least}, so a line that small in its pen is {to}"),
+            rule: r.source.clone(),
+        },
+    ))
+}
+
+/// Whether a label is a piece of equipment's mark (`AHU-1`, `AHU` in its hexagon, `WH-2`): its
+/// first word one of the rules data's `pipes.equipment_outline_marks`.
+fn equipment_mark(t: &str) -> bool {
+    let up = t.trim();
+    if up.is_empty() || up.chars().count() > EQUIPMENT_MARK_MAX_CHARS {
+        return false;
+    }
+    let head = up.split(['-', ' ']).next().unwrap_or("");
+    cadaddy_mepfix::wordrules::words("pipes.equipment_outline_marks").iter().any(|w| w.eq_ignore_ascii_case(head))
+}
+
+/// Whether a chain goes round an equipment mark (its outline): it winds at least
+/// [`OUTLINE_WIND`] of a turn round one of `marks` inside its box, the box no more than the
+/// following rules' `equipment_outline_max_ft` across, and it comes back to within
+/// [`OUTLINE_GAP_SHARE`] of the box's side of where it started (a pipe carried round three sides
+/// of a unit ends a side away).
+fn rings_equipment(pts: &[Vec2], marks: &[Vec2], upf: f64) -> bool {
+    let (Some(a), Some(b)) = (pts.first(), pts.last()) else { return false };
+    if pts.len() < 4 || marks.is_empty() {
+        return false;
+    }
+    let (mut lo, mut hi) = (*a, *a);
+    for p in pts.iter().take(MAX_OUTLINE_POINTS) {
+        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+    }
+    let side = (hi.x - lo.x).max(hi.y - lo.y);
+    let most = super::pipefollow::rules().equipment_outline_max_ft * upf;
+    if !(side.is_finite() && side > 0.0 && side <= most) || a.dist(*b) > OUTLINE_GAP_SHARE * side {
+        return false;
+    }
+    marks.iter().filter(|m| m.x > lo.x && m.x < hi.x && m.y > lo.y && m.y < hi.y).any(|m| {
+        let turn: f64 = pts
+            .windows(2)
+            .take(MAX_OUTLINE_POINTS)
+            .map(|w| {
+                let (u, v) = (w[0] - *m, w[1] - *m);
+                (u.x * v.y - u.y * v.x).atan2(u.x * v.x + u.y * v.y)
+            })
+            .filter(|a| a.is_finite())
+            .sum();
+        turn.abs() >= OUTLINE_WIND * std::f64::consts::TAU
+    })
+}
+
+/// The longest equipment mark looked at (`AHU-12A`).
+const EQUIPMENT_MARK_MAX_CHARS: usize = 8;
+
+/// How much of a turn round an equipment mark makes a chain its outline (three sides).
+const OUTLINE_WIND: f64 = 0.75;
+
+/// How near its start an equipment outline ends (of its box's side): the gap where a pipe
+/// joins it, a corner symbol.
+const OUTLINE_GAP_SHARE: f64 = 0.5;
 
 /// Whether a chain of linework is an outline, not a pipe: it comes back to (within 6") a point it
 /// passed, having gone round an area at least 3' across both ways (a callout's box, a shape's
@@ -1943,6 +2047,7 @@ fn read_pipes_from_tags(
     title: PlanTitle,
 ) -> (Vec<MepSystem>, Vec<MepRun>, Marks) {
     let untagged = title.system;
+    let legend = &title.legend;
     // Step 1: find all pipe-system text tags and their positions.
     struct PipeTag {
         at: Vec2,
@@ -1960,7 +2065,9 @@ fn read_pipes_from_tags(
     let mut lettering: Vec<(f64, usize)> = Vec::new();
     let by_handle: std::collections::HashMap<Handle, &Entity> = ents.iter().map(|e| (e.handle, e.as_ref())).collect();
     for (note, (hd, t, at, h)) in notes.iter().enumerate() {
-        if let Some((sz, sys, also)) = parse_pipe_tag(t)
+        // (A size with a code the set's legend decides: `3/4" D` is condensate where its legend
+        // says so.)
+        if let Some((sz, sys, also)) = legend_tag(t, legend).map(|(z, sys)| (Some(z), sys, None)).or_else(|| parse_pipe_tag(t))
             && !sys.is_empty()
         {
             // A sized label is lettered along its pipe; a bare code may be a word's fragment.
@@ -1976,20 +2083,23 @@ fn read_pipes_from_tags(
     for (note, (hd, t, at, h)) in notes.iter().enumerate() {
         if let Some(z) = parse_size_label(t)
             && parse_pipe_tag(t).is_none()
+            && legend_tag(t, legend).is_none()
         {
             let line = label_line(by_handle.get(hd).copied(), *at, *h, t.chars().count());
             size_tags.push(PipeTag { at: *at, line, system: "", also: None, size_in: Some(z), text: t.clone(), note });
             size_lettering.push((*h, t.chars().count()));
         }
     }
-    // A code too short to be a tag alone (`V`, `G`, `GW`): its line's when lettered in a break of
-    // it (`—V—`, step 2b). (Not fire protection's `F`: the sprinkler reader's, and a lone letter.)
+    // A code too short to be a tag alone (`V`, `G`, `GW`), or one the set's legend gives a line
+    // type (`D`: its condensate, Q6872): its line's when lettered in a break of it (`—V—`, step
+    // 2b). (Not fire protection's `F`: the sprinkler reader's, and a lone letter.)
     let mut letter_tags: Vec<(PipeTag, (f64, usize))> = Vec::new();
     for (note, (hd, t, at, h)) in notes.iter().enumerate() {
         let code = t.trim();
+        let by_legend = legend.system(code);
         if parse_pipe_tag(t).is_none()
-            && size_only_code(code)
-            && let Some(system) = system_code(code).filter(|s| *s != "FP")
+            && (by_legend.is_some() || size_only_code(code))
+            && let Some(system) = by_legend.or_else(|| system_code(code)).filter(|s| *s != "FP")
         {
             let line = label_line(by_handle.get(hd).copied(), *at, *h, code.chars().count());
             letter_tags.push((PipeTag { at: *at, line, system, also: None, size_in: None, text: t.clone(), note }, (*h, code.chars().count())));
@@ -2200,7 +2310,26 @@ fn read_pipes_from_tags(
     // ones its waste).
     let label_reach = SIZE_LABEL_REACH_FT * upf;
     // A ruled table's rules (a schedule on the plan's sheet) are no pipe: no tag names them.
-    let table = table_rules(&all_chains, upf);
+    let mut table = table_rules(&all_chains, upf);
+    // Nor is a piece of equipment's outline round its mark, drawn in a pipe's pen (an air
+    // handler's cassette round its `AHU-1` hexagon, Q6872): no tag names it, and no pipe is
+    // followed on along it.
+    if !twin {
+        let marks: Vec<Vec2> = notes
+            .iter()
+            .filter(|(_, t, ..)| equipment_mark(t))
+            .map(|(hd, t, at, h)| {
+                let [a, b] = label_line(by_handle.get(hd).copied(), *at, *h, t.trim().chars().count());
+                (a + b) * 0.5
+            })
+            .take(MAX_OUTLINE_POINTS)
+            .collect();
+        for (slot, (pts, _)) in table.iter_mut().zip(&all_chains) {
+            if !*slot && rings_equipment(pts, &marks, upf) {
+                *slot = true;
+            }
+        }
+    }
     let walls = if all_lines {
         let grey: Vec<bool> =
             all_chains.iter().map(|(_, hs)| hs.first().and_then(|h| by_handle.get(h)).is_some_and(|e| screened(&e.common.color))).collect();
@@ -2463,13 +2592,16 @@ fn read_pipes_from_tags(
             }
             // The tag it was read from, when the run is that tag's system.
             let tag_index = tag_index.filter(|k| pipe_tags.get(*k).is_some_and(|t| t.system == sys_code));
+            // Its own tag's size (a branch is not the size of the main whose tag it took).
+            let tag_size = own_tag.and_then(|t| t.size_in);
+            // A drainage line printed smaller than any drain is the other service its pen draws
+            // (a condensate, an indirect waste), kept beside what was read (Q6872).
+            let drain_fix = tag_size.and_then(|z| least_drain_fix(sys_code, z));
+            let sys_code = drain_fix.as_ref().map_or(sys_code, |(code, _)| *code);
             systems_seen.insert(sys_code, true);
 
             let (_, _, _, default_size, default_bottom) =
                 PIPE_SYSTEMS.iter().find(|(_, code, ..)| *code == sys_code).copied().unwrap_or(("", sys_code, "", 2.0, 10.0));
-
-            // Its own tag's size (a branch is not the size of the main whose tag it took).
-            let tag_size = own_tag.and_then(|t| t.size_in);
             // A pipe drawn to scale is its size: its outside diameter, as wide as it is drawn.
             let drawn = width.and_then(|w| twinline::nominal_from_width(w / upf * 12.0));
             let size_in = tag_size.or(drawn).unwrap_or(default_size);
@@ -2531,7 +2663,7 @@ fn read_pipes_from_tags(
                 slope_in_per_ft: 0.0,
                 made: Default::default(),
                 basis: String::new(),
-                corrections: Vec::new(),
+                corrections: drain_fix.map(|(_, c)| vec![c]).unwrap_or_default(),
                 storey_points: Default::default(),
             });
             if let Some(slot) = run_of.get_mut(ci) {
@@ -2595,7 +2727,7 @@ fn read_pipes_from_tags(
                 slope_in_per_ft: seed.slope_in_per_ft,
                 made: Default::default(),
                 basis: String::new(),
-                corrections: Vec::new(),
+                corrections: seed.corrections.clone(),
                 storey_points: Default::default(),
             });
             tag_of_run.push(None);
@@ -4544,6 +4676,9 @@ pub(crate) fn build_with(d: &mut Drawing, sp: &BuildingSpec, atoms: bool) -> Val
             if let Some(c) = term.cfm.filter(|c| c.is_finite() && *c > 0.0) {
                 x.push(t(1000, format!("prop:{TERMINAL_CFM}={c}")));
             }
+            if term.concealed {
+                x.push(t(1000, format!("prop:{TERMINAL_CONCEALED}=drawn dashed: above the ceiling or concealed")));
+            }
             // On its wall, soffit or duct (Q6849): its mounting, the face it throws from, its host
             // and the rule that set it there.
             if let Some(p) = &placed {
@@ -6052,7 +6187,7 @@ mod printed_plan_tests {
             .text((200.0, 2.0), "4\"")
             .dashed(48.0, 0.0, 480.0, 9.0, 6.0, "PDF-GEOMETRY")
             .text((200.0, 50.0), "2\"");
-        let runs = p.read(PlanTitle { system: Some("SAN"), dashed_vent: true });
+        let runs = p.read(PlanTitle { system: Some("SAN"), dashed_vent: true, ..PlanTitle::default() });
         let (san, san_sizes) = feet(&runs, "SAN");
         let (vent, vent_sizes) = feet(&runs, "V");
         assert!((san - 40.0).abs() < 0.5 && san_sizes == [4.0], "{runs:?}");
@@ -6168,7 +6303,7 @@ mod printed_plan_tests {
             p.line((x, 600.0), (x, 660.0), "PDF-GEOMETRY", BLACK);
         }
         p.text((1090.0, 602.0), "4\"").text((1090.0, 614.0), "3\"").text((1170.0, 626.0), "4\" SAN");
-        let runs = p.read(PlanTitle { system: Some("SAN"), dashed_vent: false });
+        let runs = p.read(PlanTitle { system: Some("SAN"), dashed_vent: false, ..PlanTitle::default() });
         let (ft, _) = feet(&runs, "SAN");
         assert!((ft - 40.0).abs() < 0.5, "the plan's pipe only: {runs:?}");
         assert!(table_rules(&[(vec![Vec2::new(0.0, 0.0), Vec2::new(240.0, 0.0)], vec![])], 12.0) == [false]);
@@ -6216,6 +6351,89 @@ mod printed_plan_tests {
         let runs = p.read(PlanTitle::default());
         let (ft, _) = feet(&runs, "V");
         assert!((ft - 39.0).abs() < 1.5, "the broken line only: {runs:?}");
+    }
+
+    /// R07's condensate (Q6872): a 3/4" line in the pen the plan's storm tags give, broken by the
+    /// `D` letters the set's legend gives condensate (`—— D —— CONDENSATE LINE (D)`), is
+    /// condensate; with no legend its letters name nothing, and a 3/4" line is still no storm
+    /// drain (the next test).
+    #[test]
+    fn a_line_lettered_with_a_legends_code_is_that_service() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 2.0), "4\" ST")
+            .text((300.0, 2.0), "4\" ST")
+            .line((0.0, 120.0), (228.0, 120.0), "PDF-GEOMETRY", BLACK)
+            .line((240.0, 120.0), (480.0, 120.0), "PDF-GEOMETRY", BLACK)
+            .text((231.9, 117.0), "D")
+            .text((100.0, 122.0), "3/4\" D");
+        let legend = super::super::linelegend::LineLegend {
+            codes: vec![super::super::linelegend::LegendCode { code: "D".into(), system: "CD", words: "CONDENSATE LINE (D)".into() }],
+        };
+        let runs = p.read(PlanTitle { legend, ..PlanTitle::default() });
+        let (cd, cd_sizes) = feet(&runs, "CD");
+        let (st, st_sizes) = feet(&runs, "ST");
+        assert!((cd - 40.0).abs() < 1.5 && cd_sizes == [0.75], "the lettered line is condensate, {cd} ft: {runs:?}");
+        assert!((st - 40.0).abs() < 0.5 && st_sizes == [4.0], "the storm main stays storm, {st} ft: {runs:?}");
+        assert!(runs.iter().all(|r| r.corrections.is_empty()), "read as condensate, nothing to correct: {runs:?}");
+    }
+
+    /// A line in a drainage pen tagged smaller than any drain (3/4" under the storm's tags) is
+    /// no storm drain: it is condensate, the storm reading kept beside it as the correction.
+    #[test]
+    fn a_drainage_line_smaller_than_any_drain_is_condensate() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((0.0, 0.0), (480.0, 0.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 2.0), "4\" ST")
+            .text((300.0, 2.0), "4\" ST")
+            .line((0.0, 120.0), (480.0, 120.0), "PDF-GEOMETRY", BLACK)
+            .text((100.0, 122.0), "3/4\"");
+        let runs = p.read(PlanTitle::default());
+        let (cd, cd_sizes) = feet(&runs, "CD");
+        let (st, st_sizes) = feet(&runs, "ST");
+        assert!((cd - 40.0).abs() < 0.5 && cd_sizes == [0.75], "{cd} ft of condensate: {runs:?}");
+        assert!((st - 40.0).abs() < 0.5 && st_sizes == [4.0], "no 3/4\" storm: {runs:?}");
+        let fixed = runs.iter().find(|r| r.system == "CD").map(|r| r.corrections.clone()).unwrap_or_default();
+        assert_eq!(fixed.len(), 1, "{runs:?}");
+        assert!(
+            fixed.iter().all(|c| c.key == "system" && c.design == "ST 3/4\"" && c.corrected == "CD 3/4\"" && c.rule.contains("IPC")),
+            "{fixed:?}"
+        );
+    }
+
+    /// An air handler's cassette drawn in the condensate's pen round its `AHU-1` mark, open where
+    /// the condensate meets it (R07, Q6872): the outline is the unit's, not 12 ft of pipe.
+    #[test]
+    fn an_equipment_outline_round_its_mark_is_no_pipe() {
+        let mut p = Plan::new();
+        p.screened_background()
+            .line((237.0, -200.0), (237.0, -18.0), "PDF-GEOMETRY", BLACK)
+            .open(&[(240.0, -18.0), (246.0, -18.0), (246.0, 18.0), (210.0, 18.0), (210.0, -18.0), (234.0, -18.0)], "PDF-GEOMETRY")
+            .text((241.0, -40.0), "3/4\" CD")
+            .text((214.0, -3.0), "AHU-1");
+        let runs = p.read(PlanTitle::default());
+        let (cd, _) = feet(&runs, "CD");
+        assert!((cd - 182.0 / 12.0).abs() < 0.5, "the condensate only, {cd} ft: {runs:?}");
+        assert!(runs.iter().all(|r| r.points.iter().all(|q| q[1] <= -17.0)), "no pipe round the unit: {runs:?}");
+    }
+
+    /// A size with a code the legend decides after it is a tag of the legend's service; with no
+    /// legend, or a code it doesn't decide, it is not.
+    #[test]
+    fn a_size_and_a_legends_code_is_a_tag() {
+        let legend = super::super::linelegend::LineLegend {
+            codes: vec![super::super::linelegend::LegendCode { code: "D".into(), system: "CD", words: String::new() }],
+        };
+        assert_eq!(legend_tag("3/4\" D", &legend), Some((0.75, "CD")));
+        assert_eq!(legend_tag("3/4\"D", &legend), Some((0.75, "CD")));
+        assert_eq!(legend_tag("1 1/4\" D", &legend), Some((1.25, "CD")));
+        assert_eq!(legend_tag("3/4\" D", &super::super::linelegend::LineLegend::default()), None);
+        assert_eq!(legend_tag("3/4\" CW", &legend), None);
+        assert_eq!(legend_tag("D", &legend), None, "a code alone only in a break of its line");
+        assert_eq!(legend_tag("1\" CW & D", &legend), None, "two systems: the trade's reading");
+        assert_eq!(legend_tag("2\" BELOW GRADE D", &legend), None);
     }
 
     /// A revision cloud drawn round part of a gas plan, a gas tag lettered beside its scallops:

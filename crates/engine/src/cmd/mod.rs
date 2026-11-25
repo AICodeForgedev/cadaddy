@@ -195,6 +195,7 @@ pub mod lightbake;
 pub mod lighting;
 pub mod lights;
 pub mod lightsched;
+pub(crate) mod linelegend;
 mod lisp;
 pub mod loadcalc;
 pub(crate) mod manifolds;

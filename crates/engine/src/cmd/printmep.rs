@@ -223,6 +223,9 @@ pub(crate) struct SheetRead {
     pub followed_ft: f64,
     /// Pipe sheets: the plan's marks its pipe reading left out (Q6890).
     pub marks: super::mep::Marks,
+    /// Duct sheets: the air device tags naming no drawn device or duct end, none built for
+    /// them (Q6871), as `WG7 (10x10, 200 CFM)`.
+    pub unbuilt_air_tags: Vec<String>,
 }
 
 impl SheetRead {
@@ -232,6 +235,9 @@ impl SheetRead {
             "length_ft": r1(self.length_ft), "terminals": self.terminals,
             "equipment": self.equipment, "warnings": self.warnings,
         });
+        if !self.unbuilt_air_tags.is_empty() {
+            out["unbuilt_air_device_tags"] = json!(self.unbuilt_air_tags);
+        }
         if self.trade == "pipe" {
             out["by_system"] = json!(
                 self.by_system
@@ -257,7 +263,7 @@ impl SheetRead {
 }
 
 /// A pipe's size as a plan prints it (`4"`, `1-1/2"`, `0.75"`).
-fn size_label(inches: f64) -> String {
+pub(crate) fn size_label(inches: f64) -> String {
     let whole = inches.trunc();
     let frac = inches - whole;
     let eighths = (frac * 8.0).round();
@@ -479,7 +485,7 @@ fn plan_title(sub: &Drawing) -> super::mep::PlanTitle {
         let has = |w: &str| up.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
         has("VENT") && cadaddy_mepfix::wordrules::words("pipes.sanitary_title_words").iter().any(|w| has(w))
     });
-    super::mep::PlanTitle { system, dashed_vent }
+    super::mep::PlanTitle { system, dashed_vent, ..Default::default() }
 }
 
 /// The regions of a sheet's riser and isometric diagrams (titled with no scale line,
@@ -539,8 +545,29 @@ pub(crate) fn runs_off_diagrams(runs: Vec<MepRun>, diagrams: &[[f64; 4]], upf: f
     (kept, left)
 }
 
+/// The most unbuilt air device tags listed for one sheet.
+const MAX_UNBUILT_LISTED: usize = 50;
+
+/// An air device tag no device was built for, as listed: `WG7 (10x10, 200 CFM)`.
+fn unbuilt_air_tag(t: &cadaddy_mepfix::duct_reader::UnbuiltAirTag) -> String {
+    let mut what: Vec<String> = Vec::new();
+    if let Some([w, h]) = t.size_in.filter(|s| s.iter().all(|v| v.is_finite())) {
+        what.push(if h > 0.0 { format!("{w}x{h}") } else { format!("{w} round") });
+    }
+    if let Some(c) = t.cfm.filter(|c| c.is_finite()) {
+        what.push(format!("{c} CFM"));
+    }
+    if what.is_empty() { t.mark.clone() } else { format!("{} ({})", t.mark, what.join(", ")) }
+}
+
 /// Read one sheet's trade into spec parts in `d`'s units (`upf` per foot).
+#[cfg(test)]
 fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, SheetRead) {
+    read_sheet_with(d, sh, trade, upf, &super::linelegend::LineLegend::default())
+}
+
+/// [`read_sheet`], with the line-type codes the set's legend gives (Q6872).
+fn read_sheet_with(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64, legend: &super::linelegend::LineLegend) -> (Mep, SheetRead) {
     let level = level_name(&sh.level);
     let mut read = SheetRead {
         sheet: sh.number.clone(),
@@ -597,6 +624,9 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             // scale (its printed plan scale when left at paper size), so a pair's gap is a duct
             // width its size tag can confirm.
             let net = if plain.runs.is_empty() { cadaddy_mepfix::duct_reader::read_ducts_any_layer_at(&sub, Some(sheet_upf)) } else { plain };
+            // The air device tags that name no drawn device or duct end (Q6871): none is built
+            // for them, so each is reported.
+            read.unbuilt_air_tags = net.unbuilt_tags.iter().take(MAX_UNBUILT_LISTED).map(unbuilt_air_tag).collect();
             let mut m = super::readers::duct_mep(&net, &level, &sh.number, &spec);
             // A fuel-burning appliance's vent and combustion-air intake the mechanical plan
             // draws (Q6813): read by the pipe reader, kept as the appliance venting systems (its
@@ -625,7 +655,7 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             m
         }
         _ => {
-            let title = plan_title(&sub);
+            let title = super::mep::PlanTitle { legend: legend.clone(), ..plan_title(&sub) };
             // The inverts the sheet prints (`24" INVERT`): where its drains' depths come from.
             let invert_notes: Vec<InvertNote> = invert_notes(&sub);
             // The manifold bars it draws (fix-manifolds-not-from-plan-symbols): a plan of one
@@ -664,6 +694,20 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
                         }
                     }
                     m.runs = super::runtidy::tidy_runs(std::mem::take(&mut m.runs), sheet_upf);
+                    // What was read as drainage too small to be one (Q6872).
+                    let small: Vec<&MepRun> = m.runs.iter().filter(|r| r.corrections.iter().any(|c| c.key == "system")).collect();
+                    if let Some(c) = small.first().and_then(|r| r.corrections.first()) {
+                        let ft: f64 = small.iter().map(|r| path_ft(&r.points, sheet_upf)).sum();
+                        read.warnings.push(format!(
+                            "{}: {} ft read as drainage under the least drain size taken for {} ({} -> {}: {})",
+                            sh.number,
+                            r1(ft),
+                            c.corrected.split_whitespace().next().unwrap_or(""),
+                            c.design,
+                            c.corrected,
+                            c.rule
+                        ));
+                    }
                     // Each drawn manifold bar and its valve, the pipe feeding it joined to it.
                     m.equipment.extend(super::manifolds::equipment(bars, &mut m.runs, &level, &sh.number, sheet_upf));
                     // An invert is a drain's: one by a drainage run (within reach of its text or
@@ -790,12 +834,18 @@ pub(crate) fn duct_end_notes(sub: &Drawing, mep: &Mep, level: &str, sheet: &str,
 /// Read every mechanical plan's ducts and plumbing plan's pipes among `sheets` of `d` (`upf`
 /// drawing units per foot); `only`: one trade.
 pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Option<MepKind>) -> SetRead {
+    read_sheets_with(d, sheets, upf, only, &super::linelegend::LineLegend::default())
+}
+
+/// [`read_sheets`], the pipe plans read with the line-type codes the set's legend gives (Q6872:
+/// `—— D —— CONDENSATE LINE (D)`).
+pub(crate) fn read_sheets_with(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Option<MepKind>, legend: &super::linelegend::LineLegend) -> SetRead {
     let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
     let mut out = SetRead::default();
     let mine: Vec<&SheetRef> = sheets.iter().filter(|s| s.trade().is_some_and(|t| only.is_none_or(|o| o == t))).take(MAX_SHEETS).collect();
     for sh in mine {
         let Some(trade) = sh.trade() else { continue };
-        let (mep, read) = read_sheet(d, sh, trade, upf);
+        let (mep, read) = read_sheet_with(d, sh, trade, upf, legend);
         out.warnings.extend(read.warnings.iter().cloned());
         // Typical-floor replication: if the sheet covers several levels, clone the MEP
         // for each additional level (the first is the primary, already read).
@@ -815,8 +865,9 @@ pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Opti
                 by_system: read.by_system.clone(),
                 followed_runs: read.followed_runs,
                 followed_ft: read.followed_ft,
-                // (Its marks are counted once, with the level it was read for.)
+                // (Its marks are counted once, with the level it was read for, as its tags.)
                 marks: super::mep::Marks::default(),
+                unbuilt_air_tags: Vec::new(),
             });
             let room = MAX_SET_RUNS.saturating_sub(out.mep.runs.len());
             if room == 0 {
@@ -880,6 +931,7 @@ pub(crate) fn marked_air_devices(d: &Drawing, sheets: &[SheetRef], upf: f64, mar
                     corrections: Vec::new(),
                     tag: t.mark.clone(),
                     cfm: t.cfm.filter(|c| c.is_finite() && *c > 0.0),
+                    concealed: t.concealed,
                 });
             }
         }

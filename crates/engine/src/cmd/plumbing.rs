@@ -21,6 +21,7 @@ use super::propfill::WithNote;
 #[serde(default)]
 struct Rules {
     drainage_systems: Vec<String>,
+    least_drain: LeastDrain,
     drainage_slope: Vec<Slope>,
     below_slab_invert_in: f64,
     below_slab_why: String,
@@ -36,6 +37,8 @@ struct Rules {
     stack_join_ft: f64,
     connect_reach_ft: f64,
     needs: Vec<Need>,
+    /// Which of its lines a fixture's schedule row decides ([`fixture_services`]).
+    schedule_services: ScheduleServices,
     system_names: BTreeMap<String, String>,
     /// The systems whose drawn pipe on a storey means fixtures there (`fixture_systems_basis`).
     fixture_systems: Vec<String>,
@@ -440,7 +443,175 @@ struct Need {
     systems: Vec<String>,
 }
 
+/// The rules data of the lines a fixture's schedule row decides (`plumbing.json`
+/// `schedule_services`, Q6877).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ScheduleServices {
+    /// Each system and the schedule's connection columns that give it (`SAN` → `waste`, `trap`).
+    columns: BTreeMap<String, Vec<String>>,
+    /// The systems a fixture keeps where its row leaves the column blank, the name rule giving it
+    /// them, and why (code: a fixture's waste).
+    required: Vec<String>,
+    required_basis: String,
+    basis: String,
+    /// The fixtures whose drain is the storm system's: their row's drain columns give it.
+    storm: StormFixtures,
+}
+
+/// The fixtures a schedule lists whose drain is storm, not sanitary (`schedule_services.storm`):
+/// by their words, the drain system their row's columns give and the one it is instead.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StormFixtures {
+    words: Vec<String>,
+    drain: String,
+    system: String,
+    basis: String,
+}
+
+/// The lines a fixture takes ([`fixture_services`]) and how they were decided.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Services {
+    /// The systems (`SAN`, `V`, `CW`, `HW`) it is connected to.
+    pub(crate) lines: Vec<String>,
+    /// Whether its schedule row decided them (it fills a connection column), else the name rule.
+    pub(crate) by_row: bool,
+    /// The name rule's lines its row's blank cell (`-`) makes no connection.
+    pub(crate) none: Vec<String>,
+    /// The lines its row's cells give that the name rule doesn't (a floor sink's trap primer).
+    pub(crate) added: Vec<String>,
+    /// The name rule's lines its row leaves blank that the code keeps ([`ScheduleServices::required`]).
+    pub(crate) kept: Vec<String>,
+    /// Whether its drain columns gave its storm line (a roof drain's, a downspout's).
+    pub(crate) storm: bool,
+}
+
+/// The lines (systems) a fixture takes (Q6877). Where its schedule row fills any connection column
+/// they are the services its row fills: a column the schedule has (`columns`, from
+/// `FixtureSchedule::connection_columns`) left blank (`-`, `—`, `N/A`) in its row is no connection
+/// of that service, unless the code requires it (rules data: its waste), and a filled one is a
+/// connection even where its name gives it none; a service the schedule has no column for is
+/// the name's. A fixture with no row, or a row that fills no connection column, takes its name's
+/// lines ([`fixture_lines`]: code and trade practice).
+pub(crate) fn fixture_services(
+    words: &str,
+    row: Option<&cadaddy_mepfix::fixture_schedule::ScheduledFixture>,
+    columns: &BTreeSet<String>,
+) -> Services {
+    let r = rules();
+    let base = needs(&r, words).to_vec();
+    let ss = &r.schedule_services;
+    // A storm fixture's drain columns give its storm line (rules data), not the sanitary.
+    let up = words.to_ascii_uppercase();
+    let storm = !ss.storm.system.is_empty() && ss.storm.words.iter().any(|w| up.contains(&w.to_ascii_uppercase()));
+    let map: BTreeMap<String, &Vec<String>> =
+        ss.columns.iter().map(|(sys, cols)| (if storm && *sys == ss.storm.drain { ss.storm.system.clone() } else { sys.clone() }, cols)).collect();
+    let fills = |sys: &str| row.is_some_and(|row| map.get(sys).is_some_and(|cols| cols.iter().any(|c| row.fills(c))));
+    let has_column = |sys: &str| map.get(sys).is_some_and(|cols| cols.iter().any(|c| columns.contains(c)));
+    if !map.keys().any(|sys| fills(sys)) {
+        return Services { lines: base, ..Services::default() };
+    }
+    let mut out = Services { by_row: true, storm, ..Services::default() };
+    for sys in &base {
+        if !map.contains_key(sys) || fills(sys) || !has_column(sys) {
+            out.lines.push(sys.clone());
+        } else if ss.required.contains(sys) {
+            out.kept.push(sys.clone());
+            out.lines.push(sys.clone());
+        } else {
+            out.none.push(sys.clone());
+        }
+    }
+    for sys in map.keys() {
+        if fills(sys) && !base.contains(sys) {
+            out.added.push(sys.clone());
+            out.lines.push(sys.clone());
+        }
+    }
+    out
+}
+
+/// Each plumbing fixture of the model whose schedule row (by its `type_mark`) decides its lines
+/// ([`fixture_services`], Q6877) records them as `services`, with the row's blank cells and the
+/// waste the code keeps noted, so [`connect`] joins it to those and asks about no other. A
+/// fixture its row doesn't decide keeps none (its kind's lines). How many were stamped.
+pub(crate) fn stamp_services(d: &mut Drawing, schedule: &cadaddy_mepfix::fixture_schedule::FixtureSchedule) -> usize {
+    let columns = schedule.connection_columns();
+    let (_, kept_basis, storm_basis) = fixture_services_basis();
+    let mut writes: Vec<(Handle, Option<Prop>)> = Vec::new();
+    for e in d.model.iter().take(MAX_ITEMS) {
+        let ps = props::read(&e.common.xdata);
+        if ps.get("kind").map(Prop::text).as_deref() != Some("plumbing_fixture") {
+            continue;
+        }
+        let tag = ps.get("type_mark").map(Prop::text).unwrap_or_default();
+        let tag = tag.trim();
+        let row = (!tag.is_empty()).then(|| schedule.rows.iter().find(|r| r.tag.trim().eq_ignore_ascii_case(tag))).flatten();
+        let services = row.map(|r| fixture_services(&format!("{tag} {} {}", r.fixture, r.description), Some(r), &columns));
+        let prop = services.filter(|s| s.by_row && !s.lines.is_empty()).map(|s| {
+            let mut notes: Vec<String> = Vec::new();
+            if !s.none.is_empty() {
+                notes.push(format!("no connection (its schedule row's cell blank): {}", s.none.join(", ")));
+            }
+            if !s.kept.is_empty() {
+                notes.push(format!("kept where its schedule row's cell is blank: {} ({kept_basis})", s.kept.join(", ")));
+            }
+            if s.storm {
+                notes.push(format!("its drain is the storm line ({storm_basis})"));
+            }
+            let p = Prop::new(s.lines.join(" "), Source::from_doc(SourceKind::Schedule, "plumbing fixture schedule"));
+            if notes.is_empty() { p } else { p.with_note(&notes.join("; ")) }
+        });
+        if prop.is_some() || ps.get("services").is_some() {
+            writes.push((e.handle, prop));
+        }
+    }
+    let mut stamped = 0usize;
+    for (h, prop) in writes {
+        stamped += usize::from(prop.is_some());
+        let _ = d.modify_entity(h, |e| {
+            let mut ps = props::read(&e.common.xdata);
+            match prop {
+                Some(p) => {
+                    ps.set("services", p);
+                }
+                None => {
+                    ps.remove("services");
+                }
+            }
+            let x = props::write(&e.common.xdata, &ps);
+            e.common.xdata = x.into();
+        });
+    }
+    stamped
+}
+
+/// Why [`fixture_services`] decides a fixture's lines as it does: the rule, and the code that
+/// keeps a blank cell's waste.
+pub(crate) fn fixture_services_basis() -> (String, String, String) {
+    let r = rules();
+    (r.schedule_services.basis, r.schedule_services.required_basis, r.schedule_services.storm.basis)
+}
+
 const RULES: &str = include_str!("plumbing.json");
+
+/// The least drain (`least_drain`, Q6872): no drainage line (`systems`) is smaller than
+/// `size_in`; a line read as one smaller is `service`, by `source`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct LeastDrain {
+    pub size_in: f64,
+    pub systems: Vec<String>,
+    pub service: String,
+    pub source: String,
+}
+
+/// The least drain of the rules data, read once (the pipe reader asks it of every run).
+pub(crate) fn least_drain() -> &'static LeastDrain {
+    static L: std::sync::OnceLock<LeastDrain> = std::sync::OnceLock::new();
+    L.get_or_init(|| rules().least_drain)
+}
 
 /// The drainage systems of the rules data (`SAN`, `ST`): a vent's stack vent is a riser of one.
 pub(crate) fn drainage_systems() -> Vec<String> {
@@ -3060,7 +3231,7 @@ pub(crate) fn connect(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let pipes_sys: Vec<&str> = sp.mep.systems.iter().filter(|s| s.kind == cadaddy_walk3d::MepKind::Pipe).map(|s| s.name.as_str()).collect();
     let mut pipes: Vec<PipeEl> = Vec::new();
-    let mut fixtures: Vec<(Handle, String, Vec2, String)> = Vec::new();
+    let mut fixtures: Vec<(Handle, String, Vec2, String, Option<Vec<String>>)> = Vec::new();
     // The built elements (the drawing also holds the prints' objects: many more).
     for e in d.model.iter().filter(|e| super::bimlook::made_tags(e).is_some()).take(MAX_ITEMS) {
         if let Some(sys) = super::bimlook::made_tag(e, "system").filter(|s| pipes_sys.contains(s))
@@ -3102,7 +3273,10 @@ pub(crate) fn connect(d: &mut Drawing, sp: &BuildingSpec) -> Value {
         let off = super::bspec::stacked_by(e);
         let b = Bounds2 { min: b.min - off, max: b.max - off };
         let words = ["fixture", "type", "device_type", "type_mark"].iter().filter_map(|k| ps.get(k).map(Prop::text)).collect::<Vec<_>>().join(" ");
-        fixtures.push((e.handle, level, b.center(), words));
+        // The lines its schedule row decided (Q6877), else its kind's.
+        let services: Option<Vec<String>> =
+            ps.get("services").map(|p| p.text().split_whitespace().map(str::to_string).collect::<Vec<_>>()).filter(|l| !l.is_empty());
+        fixtures.push((e.handle, level, b.center(), words, services));
     }
     let reach = r.connect_reach_ft * upf;
     let cell = reach.max(1e-9);
@@ -3147,8 +3321,8 @@ pub(crate) fn connect(d: &mut Drawing, sp: &BuildingSpec) -> Value {
     const ORDER: [&str; 3] = [super::waterfill::DRAWN, super::waterfill::DERIVED, super::waterfill::INFERRED];
     let rank = |p: &str| ORDER.iter().position(|o| *o == p).unwrap_or(0);
     let mut writes: Vec<(Handle, Vec<(String, Handle, String)>, Vec<String>)> = Vec::new();
-    for (h, level, at, words) in &fixtures {
-        let want = needs(&r, words);
+    for (h, level, at, words, services) in &fixtures {
+        let want = services.as_deref().unwrap_or_else(|| needs(&r, words));
         if want.is_empty() {
             continue;
         }
@@ -3255,8 +3429,13 @@ pub(crate) fn connect(d: &mut Drawing, sp: &BuildingSpec) -> Value {
 /// The storeys with drawn pipe of the systems that serve fixtures (rules data `fixture_systems`)
 /// and no plumbing fixture: level → system → about how many feet of it (each piece's longer
 /// side; risers through the storey left out: a stack passes floors with nothing on it).
-fn fixtureless_levels(r: &Rules, pipes: &[PipeEl], fixtures: &[(Handle, String, Vec2, String)], upf: f64) -> BTreeMap<String, BTreeMap<String, f64>> {
-    let furnished: std::collections::BTreeSet<&str> = fixtures.iter().map(|(_, level, _, _)| level.as_str()).collect();
+fn fixtureless_levels(
+    r: &Rules,
+    pipes: &[PipeEl],
+    fixtures: &[(Handle, String, Vec2, String, Option<Vec<String>>)],
+    upf: f64,
+) -> BTreeMap<String, BTreeMap<String, f64>> {
+    let furnished: std::collections::BTreeSet<&str> = fixtures.iter().map(|(_, level, ..)| level.as_str()).collect();
     let mut out: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
     for p in pipes.iter().filter(|p| {
         !p.riser && p.provenance == super::waterfill::DRAWN && r.fixture_systems.contains(&p.system) && !furnished.contains(p.level.as_str())
@@ -3480,7 +3659,7 @@ mod tests {
             pipe("SAN", "Level 3", 120.0, true, super::super::waterfill::DRAWN),
             pipe("CW", "Level 3", 120.0, false, super::super::waterfill::INFERRED),
         ];
-        let fixtures = vec![(Handle(2), "Level 1".to_string(), Vec2::new(0.0, 0.0), "WATER CLOSET".to_string())];
+        let fixtures = vec![(Handle(2), "Level 1".to_string(), Vec2::new(0.0, 0.0), "WATER CLOSET".to_string(), None)];
         let got = fixtureless_levels(&r, &pipes, &fixtures, 12.0);
         assert_eq!(got.keys().collect::<Vec<_>>(), ["Level 2"], "{got:?}");
         assert_eq!(got.get("Level 2").and_then(|m| m.get("CW")).copied(), Some(20.0));
@@ -3879,6 +4058,91 @@ mod tests {
         assert_eq!(lr.rough_for("T-1 TUB/SHOWER").map(|r| r.1), Some(0.0));
         assert!(lr.rough_for("ANYTHING").is_some(), "a fixture no row names takes the usual one");
         assert!(!lr.leg_basis.is_empty() && !lr.rough_in_basis.is_empty() && lr.joint_ft > 0.0);
+    }
+
+    /// A schedule row that fills connection columns decides a fixture's lines (Q6877): a blank
+    /// cell in a column the schedule has is no connection, the waste the code keeps; a service
+    /// the schedule has no column for is the kind's; a row filling none leaves the kind's lines.
+    #[test]
+    fn a_schedule_row_decides_the_fixtures_lines() {
+        let row = |cells: &[(&str, &str)]| cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+            connections: cells.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+            ..Default::default()
+        };
+        let cols = |c: &[&str]| c.iter().map(|s| (*s).to_string()).collect::<BTreeSet<String>>();
+        let all = cols(&["waste", "vent", "cw", "hw"]);
+        // A floor sink's trap primer: its cold water and its waste, no vent, no hot water.
+        let fs = row(&[("waste", "-"), ("vent", "-"), ("cw", "1/2\""), ("hw", "-")]);
+        let got = fixture_services("FS-9 FLOOR SINK", Some(&fs), &all);
+        assert_eq!(got.lines, ["SAN", "CW"]);
+        assert!(got.by_row && got.kept == ["SAN"] && got.added == ["CW"] && got.none.is_empty(), "{got:?}");
+        // A sink the name gives hot water to, whose row leaves it out.
+        let cold = row(&[("waste", "1-1/2\""), ("vent", "1-1/4\""), ("cw", "1/2\"")]);
+        let got = fixture_services("S-3 SINK", Some(&cold), &all);
+        assert_eq!(got.lines, ["SAN", "V", "CW"]);
+        assert_eq!(got.none, ["HW"]);
+        // A schedule with water columns only: the waste and vent stay the kind's.
+        let got = fixture_services("S-3 SINK", Some(&row(&[("cw", "1/2\"")])), &cols(&["cw", "hw"]));
+        assert_eq!(got.lines, ["SAN", "V", "CW"]);
+        // No row, or a row that fills no connection: the kind's lines.
+        for r in [None, Some(&row(&[])), Some(&row(&[("cw", "—"), ("hw", "N/A")]))] {
+            let got = fixture_services("L-1 LAVATORY", r, &all);
+            assert!(!got.by_row && got.lines == ["SAN", "V", "CW", "HW"], "{got:?}");
+        }
+        // A schedule writing `0"` for none: an interceptor's row gives its waste only.
+        let rd = row(&[("waste", "4\""), ("vent", "0\""), ("cw", "0\""), ("hw", "0\"")]);
+        assert_eq!(fixture_services("GI-9 GREASE INTERCEPTOR", Some(&rd), &all).lines, ["SAN"]);
+        // A roof drain's or a downspout's drain column sizes its storm leader, not a waste.
+        for words in ["RD-9 ROOF DRAIN", "DS-9 PRIMARY RAINWATER DOWNSPOUT"] {
+            assert_eq!(fixture_services(words, Some(&rd), &all).lines, ["ST"], "{words}");
+        }
+        // A fixture its name gives nothing, its row giving the cold water.
+        assert_eq!(fixture_services("TP-1 TRAP PRIMER", Some(&row(&[("cw", "1/2\"")])), &all).lines, ["CW"]);
+    }
+
+    /// Each built fixture its schedule row decides records the lines it is connected by (Q6877);
+    /// one its row doesn't decide records none, an old record of it removed.
+    #[test]
+    fn a_fixtures_schedule_row_decides_the_lines_it_is_connected_by() {
+        use cadaddy_doc::{Common, EntityKind, Line, Space};
+        use cadaddy_mepfix::fixture_schedule::{FixtureSchedule, ScheduledFixture};
+        let mut d = Drawing::default();
+        let mut add = |mark: &str, old: Option<&str>| {
+            let mut store = props::Props::default();
+            store.set("type_mark", Prop::new(mark, Source::print("P-501", None)));
+            store.set("kind", Prop::new("plumbing_fixture", Source::print("P-501", None)));
+            if let Some(o) = old {
+                store.set("services", Prop::new(o, Source::print("P-501", None)));
+            }
+            let line = Line { a: cadaddy_geom::Vec3::new(0.0, 0.0, 0.0), b: cadaddy_geom::Vec3::new(1.0, 0.0, 0.0) };
+            d.add(&Space::Model, Common { xdata: props::write(&[], &store).into(), ..Common::default() }, EntityKind::Line(line))
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let (fs, lav, co) = (add("FS-2", None), add("L-3", None), add("CO-1", Some("SAN V")));
+        let row = |tag: &str, fixture: &str, cells: &[(&str, &str)]| ScheduledFixture {
+            tag: tag.into(),
+            fixture: fixture.into(),
+            connections: cells.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+            ..ScheduledFixture::default()
+        };
+        let sch = FixtureSchedule {
+            rows: vec![
+                row("FS-2", "FLOOR SINK", &[("cw", "1/2\"")]),
+                row("L-3", "LAVATORY", &[("waste", "2\""), ("vent", "1-1/2\""), ("cw", "1/2\"")]),
+                row("CO-1", "CLEANOUT", &[]),
+            ],
+            headers: vec!["MARK".into(), "FIXTURE".into(), "W".into(), "V".into(), "CW".into(), "HW".into()],
+            ..FixtureSchedule::default()
+        };
+        assert_eq!(stamp_services(&mut d, &sch), 2);
+        let got = |h: Handle| d.model.get(h).and_then(|e| props::read(&e.common.xdata).get("services").cloned());
+        let fs_p = got(fs).unwrap_or_else(|| panic!("FS-2 services"));
+        assert_eq!(fs_p.text(), "SAN CW");
+        assert!(fs_p.note.as_deref().is_some_and(|n| n.contains("kept") && n.contains("IPC 301.3")), "{fs_p:?}");
+        let lav_p = got(lav).unwrap_or_else(|| panic!("L-3 services"));
+        assert_eq!(lav_p.text(), "SAN V CW");
+        assert!(lav_p.note.as_deref().is_some_and(|n| n.contains("no connection") && n.contains("HW")), "{lav_p:?}");
+        assert!(got(co).is_none(), "a row deciding nothing leaves its kind's lines");
     }
 
     #[test]

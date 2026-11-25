@@ -569,6 +569,20 @@ pub(super) fn device_census(
         .filter(|sh| sh.get("title").and_then(Value::as_str).is_some_and(|t| t.to_ascii_uppercase().contains("FIRE ALARM")))
         .filter_map(|sh| sh.get("number").and_then(Value::as_str).map(|n| n.trim().to_ascii_uppercase()))
         .collect();
+    // The lighting plans (Q6885): a sheet whose title names lighting and no power or device
+    // plan (`LEVEL 1 LIGHTING PLAN`, not `LIGHTING AND POWER PLAN`). Their circuit labels name
+    // the circuits of the fixtures on their runs; they draw no receptacles of their own.
+    let lighting_plans: BTreeSet<String> = job
+        .index
+        .as_ref()
+        .and_then(|i| i.get("sheets"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(job.sheets.as_ref().and_then(|i| i.get("sheets")).and_then(Value::as_array).into_iter().flatten())
+        .filter(|sh| sh.get("title").and_then(Value::as_str).is_some_and(lighting_plan_title))
+        .filter_map(|sh| sh.get("number").and_then(Value::as_str).map(|n| n.trim().to_ascii_uppercase()))
+        .collect();
     let electrical = |sheet: &str| {
         let number = sheet.split('/').next().unwrap_or(sheet);
         job.sheet_regions
@@ -675,6 +689,9 @@ pub(super) fn device_census(
     let panel_heads = circuit_heads(&electrical_listed, &luminaire_mark);
     let scheduled_type = |tag: &str| is_circuit_tag(tag) && luminaire_mark(tag) && !panel_heads.contains(&circuit_head(tag));
     let circuit_tag = |tag: &str| is_circuit_tag(tag) && !scheduled_type(tag);
+    // Lettering that is a circuit label (`L2-8`, `Q-3,a`): a scheduled luminaire type in a
+    // circuit's shape (`EM-2` over `L2-8`) is that luminaire's type mark, not a label (Q6885).
+    let circuit_like = |v: &str| (circuit_text(v, &sheet_numbers) || is_circuit_tag(v)) && !scheduled_type(v.trim());
     let mut label_h: BTreeMap<String, f64> = BTreeMap::new();
     // Scheduled luminaire marks printed alone that no outline or leader ties to a drawing.
     let mut unlocated: Vec<super::readers::ReadDevice> = Vec::new();
@@ -763,7 +780,7 @@ pub(super) fn device_census(
         let labelled_apart = |t: &TextItem, label: Option<(cadaddy_geom::Vec2, f64)>| {
             page_texts.iter().any(|u| {
                 let dy = t.at.y - u.at.y;
-                (circuit_text(&u.value, &sheet_numbers) || is_circuit_tag(&u.value))
+                circuit_like(&u.value)
                     && dy > 0.3 * t.height
                     && dy <= MARK_OVER_LABEL_H * t.height
                     && (u.at.x - t.at.x).abs() <= t.height
@@ -778,12 +795,13 @@ pub(super) fn device_census(
                 .filter(|t| {
                     label_h.is_none_or(|lh| t.height >= TYPE_MARK_MIN_H * lh && t.height <= TYPE_MARK_MAX_H * lh)
                         && t.at.dist(at) <= TYPE_MARK_REACH_H * height.max(t.height)
-                        && !circuit_text(&t.value, &sheet_numbers)
-                        && !is_circuit_tag(&t.value)
+                        && !circuit_like(&t.value)
                         && !labelled_apart(t, label)
                 })
                 .filter_map(|t| match device_types::tag_verdict(&t.value, &c.legend_types, learned, &sheet_numbers) {
                     TagVerdict::Device(m) => Some((t, m)),
+                    // A luminaire schedule's mark is a type mark whatever its shape (`EM-2`, Q6885).
+                    _ if luminaire_mark(&t.value) => Some((t, cadaddy_walk3d::marks::bare_mark(&t.value).to_string())),
                     _ => None,
                 })
                 .filter(|(t, _)| !syms.iter().any(|(_, o, oh, _)| *oh != h && o.dist(t.at) < at.dist(t.at)))
@@ -910,15 +928,15 @@ pub(super) fn device_census(
                             && (q.x - p.x).abs() <= lh
                             && height >= TYPE_MARK_MIN_H * lh
                             && height <= TYPE_MARK_MAX_H * lh
-                            && !circuit_text(v, &sheet_numbers)
-                            && !is_circuit_tag(v)
+                            && !circuit_like(v)
                             && receptacle_designations(&[v]).is_empty()
-                            && matches!(device_types::tag_verdict(v, &c.legend_types, learned, &sheet_numbers), TagVerdict::Device(_))
+                            && (matches!(device_types::tag_verdict(v, &c.legend_types, learned, &sheet_numbers), TagVerdict::Device(_))
+                                || luminaire_mark(v))
                             // A mark with another circuit label of its own under it (`H` over
                             // `K-1,a`) is that label's, not this one's.
                             && !page_texts.iter().any(|u| {
                                 let du = q.y - u.at.y;
-                                (circuit_text(&u.value, &sheet_numbers) || is_circuit_tag(&u.value))
+                                circuit_like(&u.value)
                                     && du > 0.3 * height
                                     && du <= MARK_OVER_LABEL_H * height
                                     && (u.at.x - q.x).abs() <= height
@@ -948,6 +966,20 @@ pub(super) fn device_census(
                     ),
                     _ => None,
                 };
+                // Its receptacle designations printed by it (GFCI, WP, USB…).
+                let near: Vec<&str> = tag_at
+                    .map(|(p, h)| {
+                        texts.get(g).into_iter().flatten().filter(|t| t.at.dist(p) <= RECEPTACLE_NOTE_H * h).map(|t| t.value.as_str()).collect()
+                    })
+                    .unwrap_or_default();
+                let marks = receptacle_designations(&near);
+                // On a lighting plan (Q6885) a circuit label is wiring annotation (a homerun's,
+                // a fixture's): it makes a receptacle only by the legend's receptacle drawing or
+                // a receptacle's designation printed by it.
+                let lighting_label = lighting_plans.contains(&sheet.split('/').next().unwrap_or(&sheet).trim().to_ascii_uppercase())
+                    && marks.is_empty()
+                    && drawn_as != Some(&LabelledGlyph::Outlet);
+                let not_outlet = not_outlet.or_else(|| lighting_label.then(|| LIGHTING_LABEL_WHY.to_string()));
                 let fate = if bubble {
                     MarkFate::not_object("a callout bubble: its sheet reference reads like a circuit")
                 } else if !electrical(&sheet) {
@@ -968,7 +1000,9 @@ pub(super) fn device_census(
                     MarkFate::object("receptacle", "a symbol its circuit labels: a receptacle")
                 };
                 c.fates.push((h.0, fate));
-                if not_outlet.is_some() {
+                if lighting_label && not_outlet.as_deref() == Some(LIGHTING_LABEL_WHY) {
+                    *c.not_device.entry(LIGHTING_LABEL_WHY).or_default() += 1;
+                } else if not_outlet.is_some() {
                     *c.not_device.entry("a circuit label by another drawing than the legend's receptacle").or_default() += 1;
                 }
                 if electrical(&sheet)
@@ -979,13 +1013,7 @@ pub(super) fn device_census(
                     && not_outlet.is_none()
                     && circuit_text(tag, &sheet_numbers)
                 {
-                    // Its designations printed by it (GFCI, WP, USB…), else a plain one.
-                    let near: Vec<&str> = tag_at
-                        .map(|(p, h)| {
-                            texts.get(g).into_iter().flatten().filter(|t| t.at.dist(p) <= RECEPTACLE_NOTE_H * h).map(|t| t.value.as_str()).collect()
-                        })
-                        .unwrap_or_default();
-                    let marks = receptacle_designations(&near);
+                    // Its designations printed by it, else a plain one.
                     let mark = if marks.is_empty() { "REC".to_string() } else { marks.join("/") };
                     let mark = mark.as_str();
                     c.placed.push(super::readers::ReadDevice {
@@ -2117,6 +2145,30 @@ fn circuit_heads(words: &BTreeSet<String>, luminaire_mark: &dyn Fn(&str) -> bool
 
 /// How far from an occupancy sensor its leg letter is printed, in the letter's heights.
 pub(super) const SENSOR_LEG_H: f64 = 4.0;
+/// The devices `devices` read on each sheet, by kind: `{sheet: {kind: count}}` (Q6885).
+pub(super) fn devices_by_sheet(devices: &[super::readers::ReadDevice]) -> serde_json::Map<String, Value> {
+    let mut by: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for d in devices {
+        let sheet = d.sheet.split('/').next().unwrap_or(&d.sheet).trim();
+        let kind = if d.kind.trim().is_empty() { "device" } else { d.kind.trim() };
+        *by.entry(sheet.to_string()).or_default().entry(kind.to_string()).or_default() += 1;
+    }
+    by.into_iter().map(|(sheet, kinds)| (sheet, json!(kinds))).collect()
+}
+
+/// Why a circuit label on a lighting plan by no receptacle's drawing is no receptacle (Q6885).
+pub(super) const LIGHTING_LABEL_WHY: &str = "a circuit label on a lighting plan: the circuit of the fixtures on its run (a homerun's or a fixture's label), not a receptacle (no receptacle drawing or mark by it)";
+
+/// A lighting plan's title (Q6885): it names lighting (`LIGHTING PLAN`, `LTG PLAN`) and no power
+/// or device plan beside it (`LIGHTING AND POWER PLAN` is a combined plan: its circuit labels
+/// may be receptacles'). The words are rules data.
+pub(super) fn lighting_plan_title(title: &str) -> bool {
+    let words: Vec<String> = title.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    has(cadaddy_mepfix::wordrules::words("sheets.lighting_plan_title_words"))
+        && !has(cadaddy_mepfix::wordrules::words("sheets.not_lighting_only_title_words"))
+}
+
 /// How far from a receptacle's circuit label a note on it (GFCI) is printed, in its heights.
 pub(super) const RECEPTACLE_NOTE_H: f64 = 4.0;
 /// How far a symbol's type mark is printed from it, in the mark's text heights (over or beside
@@ -2781,6 +2833,12 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
     // Every confirmed device goes in the model on its sheet's level (MUST 1): now when there is
     // a building model, and again by the bim_build stage after it drafts the spec.
     job.devices = census.placed.clone();
+    // The devices each sheet gave, by kind (Q6885): a lighting plan that yields receptacles shows.
+    let by_sheet = devices_by_sheet(&job.devices);
+    if !by_sheet.is_empty() {
+        progress_line(&format!("  devices read by sheet and kind: {}", Value::Object(by_sheet.clone())));
+        results["devices_by_sheet"] = Value::Object(by_sheet);
+    }
     job.enlarged_left_out = std::mem::take(&mut census.enlarged_left_out);
     // Read again: the last build's placement of the devices no longer holds (Q6645).
     job.device_placement = None;
@@ -2826,7 +2884,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
                 )
             })
             .collect();
-        progress_line(&format!("  window types read off sheets the drawing doesn't hold: {rows} rows: {}", list.join("; ")));
+        progress_line(&format!("  window types and door schedules read off sheets the drawing doesn't hold: {rows} rows: {}", list.join("; ")));
         if !results.get("schedules").is_some_and(Value::is_object) {
             results["schedules"] = json!({"schedules": [], "tags": []});
         }

@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// The line-type codes the set's plumbing legends give (Q6872: `—— D —— CONDENSATE LINE (D)`,
+/// [`crate::cmd::linelegend`]): read off its plumbing sheets, the plans in the job's drawing and the
+/// others read again from their files. None for a set with no plumbing plan.
+pub(crate) fn plumbing_line_legend(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> crate::cmd::linelegend::LineLegend {
+    if !job_sheet_refs(job).iter().any(|r| r.trade() == Some(cadaddy_walk3d::MepKind::Pipe)) {
+        return crate::cmd::linelegend::LineLegend::default();
+    }
+    let legend = crate::cmd::linelegend::read_pages(&discipline_pages(d, job, "P"));
+    if !legend.is_empty() {
+        progress_line(&format!("  the plumbing legend's line types: {}", legend.said()));
+    }
+    legend
+}
+
 /// Run the MEP read stage: ducts on each mechanical plan and pipes on each plumbing plan of
 /// the set (never on the other sheets), each on its sheet's level; a per-trade summary and a
 /// question for each plan that read nothing.
@@ -9,7 +23,14 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
     ensure_sheets_loaded(s, job)?;
     let refs = job_sheet_refs(job);
     let upf = job_units_per_foot(s);
-    let read = super::printmep::read_sheets(s.doc()?, &refs, upf, None);
+    // The line types the set's plumbing legend letters (Q6872: `—— D —— CONDENSATE LINE (D)`).
+    let legend = plumbing_line_legend(s.doc()?, job);
+    let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend);
+    // The plans' drainage read too small to be drainage, built as what it is (Q6872): the log
+    // says so, each run keeping what was read beside it.
+    for w in read.warnings.iter().filter(|w| read.mep.runs.iter().any(|r| r.corrections.iter().any(|c| c.key == "system" && w.contains(&c.design)))) {
+        progress_line(&format!("  {w}"));
+    }
     // The electrical plans: drawn conduit, homeruns, panels, and an estimated route for each
     // circuit the devices print (Q6007).
     let cond = super::printcond::read_sheets(s.doc()?, &refs, upf, &job.devices);
@@ -68,6 +89,25 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
         );
     }
 
+    // The air device tags that name no drawn device or duct end (Q6871): never dropped silently.
+    let unbuilt: Vec<String> =
+        read.sheets.iter().filter(|r| !r.unbuilt_air_tags.is_empty()).map(|r| format!("{}: {}", r.sheet, r.unbuilt_air_tags.join(", "))).collect();
+    if !unbuilt.is_empty() {
+        let n: usize = read.sheets.iter().map(|r| r.unbuilt_air_tags.len()).sum();
+        progress_line(&format!("  air device tags naming no drawn device or duct end, none built for them: {n} ({})", unbuilt.join("; ")));
+        job.add_finding(
+            StageName::MepRead,
+            &format!("{n} air device tag(s) on the mechanical plans name no drawn device"),
+            &format!(
+                "no outline (solid or dashed) by the tag or at its leader's end and no open duct end by it, so no device is built for it: {}",
+                unbuilt.join("; ")
+            ),
+            1,
+            vec!["Check the air devices these tags name on the mechanical plans".into()],
+            None,
+            false,
+        );
+    }
     // What the plumbing plans' pipe reading left out as their marks (Q6890).
     let marks = read.marks();
     if marks.total_ft() > 0.0 {
