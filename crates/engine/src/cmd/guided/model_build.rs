@@ -4019,6 +4019,11 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             result["props"] = v;
             // The plumbing fixtures, now their kinds are filled: each connected to its lines.
             if let Ok((sp, _)) = super::bspec::current(s, "bim_build") {
+                // The lines each fixture's schedule row decides (Q6877), the ones it joins.
+                if let Some(sch) = schedule.as_ref() {
+                    let stamped = super::plumbing::stamp_services(s.doc_mut()?, sch);
+                    progress_line(&format!("  plumbing fixtures whose schedule row decides their lines: {stamped}"));
+                }
                 let c = super::plumbing::connect(s.doc_mut()?, &sp);
                 progress_line(&format!("  plumbing fixtures connected to their lines: {c}"));
                 // typed by a schedule read off a picture: they say so (Q6895)
@@ -6447,15 +6452,15 @@ pub(super) fn fill_in_rest(
     // The fixtures are the ones the model builds: the spec's fixture tags (the read ones and the
     // copies set into the rooms of their type), and a read one no tag stands for.
     let mut floors: BTreeMap<String, (String, Vec<super::fillin::FixtureAt>)> = BTreeMap::new();
+    let columns = schedule.map(cadaddy_mepfix::fixture_schedule::FixtureSchedule::connection_columns).unwrap_or_default();
     for (level, tag, at) in super::fillin::built_fixtures(sp, devices).into_iter().take(100_000) {
         // Outside the building: misplaced, nothing inferred to it (Q6883).
         if fp.outside_ft(&level, at).is_some() {
             continue;
         }
         let key = storey_key(&level);
-        let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
-        let words = row.map_or_else(|| tag.clone(), |r| format!("{tag} {} {}", r.fixture, r.description));
-        let (lines, _) = super::plumbing::fixture_lines(&words);
+        let (row, words, services) = super::plumbing_runs::fixture_row_services(schedule, &columns, &tag);
+        let lines = services.lines;
         let name = || {
             sp.mep
                 .runs
