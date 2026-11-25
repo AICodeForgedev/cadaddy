@@ -633,7 +633,7 @@ pub(crate) mod tests {
     impl Writer {
         pub fn put(&mut self, code: u16, len: u8) {
             for i in (0..len).rev() {
-                if self.n % 8 == 0 {
+                if self.n.is_multiple_of(8) {
                     self.bytes.push(0);
                 }
                 if (code >> i) & 1 == 1 {

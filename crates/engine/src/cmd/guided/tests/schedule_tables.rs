@@ -1174,7 +1174,7 @@ fn a_panel_schedule_read_off_a_picture_says_so() {
         d
     };
     let read = super::super::schedule_tables::panel_schedules(&[("E-6".to_string(), page(cadaddy_io::pdf_pictures::PICTURE_TEXT_STYLE))]);
-    let bg = read.iter().find(|p| p.panel == "BG").expect("BG read");
+    let bg = read.iter().find(|p| p.panel == "LP3").expect("LP3 read");
     let how = bg.header.get(super::super::schedule_tables::PICTURE_READ).expect("read off a picture");
     assert!(how.starts_with("derived: read off a picture") && how.contains("E-6"), "{how}");
     let text = super::super::schedule_tables::panel_schedules(&[("E-6".to_string(), page("Standard"))]);
@@ -1182,5 +1182,5 @@ fn a_panel_schedule_read_off_a_picture_says_so() {
     // the share and sureness of a page's picture lettering
     let (all, picture, sure, values) = super::super::schedule_tables::picture_texts(&page(cadaddy_io::pdf_pictures::PICTURE_UNSURE_STYLE), None);
     assert_eq!((picture, sure), (all, 0));
-    assert!(values.contains("WATER HEATER EWH-2"));
+    assert!(values.contains("WATER HEATER WH-2"));
 }

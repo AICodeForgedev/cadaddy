@@ -702,7 +702,7 @@ fn sample(d: &[f32], p: [f64; 2]) -> f64 {
         return 8.0 * SCORE_UNIT;
     }
     // a point within a cell's reach of a stroke is on it (the grid's own coarseness)
-    d.get(y as usize * GRID_W + x as usize).map_or(8.0 * SCORE_UNIT, |&v| (f64::from(v) - 0.75).max(0.0).min(8.0 * SCORE_UNIT))
+    d.get(y as usize * GRID_W + x as usize).map_or(8.0 * SCORE_UNIT, |&v| (f64::from(v) - 0.75).clamp(0.0, 8.0 * SCORE_UNIT))
 }
 
 /// Thins a small bitmap to its centre lines (Zhang–Suen).
@@ -1342,8 +1342,7 @@ pub fn read_tables(ink: &Ink) -> PictureRead {
         let mut v = (0.0, 0.0);
         for step in [-1i64, 1] {
             let mut k = i as i64;
-            loop {
-                let (Some(c), Some(n)) = (l.chars.get(k as usize), usize::try_from(k + step).ok().and_then(|j| l.chars.get(j))) else { break };
+            while let (Some(c), Some(n)) = (l.chars.get(k as usize), usize::try_from(k + step).ok().and_then(|j| l.chars.get(j))) {
                 let gap = if step < 0 { c.lo - n.hi } else { n.lo - c.hi };
                 if gap > word_gap(l, c, n) {
                     break;
@@ -1758,7 +1757,7 @@ pub(crate) mod tests {
         let _ = read_tables(&Ink::default());
         let _ = read_tables(&Ink { w: 10, h: 10, on: vec![true; 3] });
         let _ = read_tables(&Ink { w: 50, h: 50, on: vec![true; 2500] });
-        let noise: Vec<bool> = (0..300 * 300).map(|i: usize| (i.wrapping_mul(2_654_435_761) >> 7) % 3 == 0).collect();
+        let noise: Vec<bool> = (0..300 * 300).map(|i: usize| (i.wrapping_mul(2_654_435_761) >> 7).is_multiple_of(3)).collect();
         let _ = read_tables(&Ink { w: 300, h: 300, on: noise });
     }
 }

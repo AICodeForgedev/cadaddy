@@ -641,8 +641,7 @@ fn decode_symbols(mq: &mut Mq, sd: &SymDict, input: &[Bitmap], depth: usize) -> 
         height += iadh.decode(mq)?;
         let h = usize::try_from(height).ok()?;
         let mut width: i64 = 0;
-        loop {
-            let Some(dw) = iadw.decode(mq) else { break };
+        while let Some(dw) = iadw.decode(mq) {
             width += dw;
             let w = usize::try_from(width).ok()?;
             if (new.len() as u32) >= sd.new {

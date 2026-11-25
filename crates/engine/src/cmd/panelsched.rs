@@ -4009,7 +4009,7 @@ pub(crate) mod tests {
     pub(crate) fn designated_panel() -> Vec<TextItem> {
         let mut v = vec![
             t(223.0, 1526.0, "PANELBOARD SCHEDULE", 9.4),
-            t(749.0, 1523.0, "BG", 9.4),
+            t(749.0, 1523.0, "LP3", 9.4),
             t(691.0, 1505.0, "PANELBOARD DESIGNATION", 6.5),
             t(648.0, 1469.0, "VOLTAGE", 6.5),
             t(749.0, 1469.0, "277/480", 6.5),
@@ -4028,9 +4028,9 @@ pub(crate) mod tests {
             t(871.0, 1316.0, "*", 7.7),
         ];
         let rows = [
-            ("1", "WATER HEATER EWH-2", "O", "20A-1P", "2", "LIGHTING ROOM 101", "L", "20A-1P"),
-            ("3", "WATER HEATER EWH-3", "O", "20A-1P", "4", "LIGHTING ROOM 102", "L", "20A-1P"),
-            ("5", "SPACE HEATER EH-1", "O", "20A-1P", "6", "EXTERIOR LIGHTS", "L", "20A-1P"),
+            ("1", "WATER HEATER WH-2", "O", "20A-1P", "2", "LIGHTING ROOM 101", "L", "20A-1P"),
+            ("3", "WATER HEATER WH-3", "O", "20A-1P", "4", "LIGHTING ROOM 102", "L", "20A-1P"),
+            ("5", "UNIT HEATER UH-1", "O", "20A-1P", "6", "EXTERIOR LIGHTS", "L", "20A-1P"),
             ("7", "SPARE", "", "30A-1P", "8", "SPARE", "", "20A-1P"),
         ];
         for (i, (ln, ld, lc, lb, rn, rd, rc, rb)) in rows.iter().enumerate() {
@@ -4052,10 +4052,10 @@ pub(crate) mod tests {
         let s = read(&designated_panel(), "E-6");
         assert_eq!(s.len(), 1, "{s:#?}");
         let bg = &s[0];
-        assert_eq!(bg.panel, "BG");
+        assert_eq!(bg.panel, "LP3");
         let c = |n: &str| bg.circuits.iter().find(|c| c.number == n).unwrap_or_else(|| panic!("circuit {n}: {:#?}", bg.circuits));
         assert_eq!(bg.circuits.len(), 8, "{:#?}", bg.circuits);
-        assert_eq!((c("1").description.as_str(), c("1").breaker.as_str(), c("1").poles), ("WATER HEATER EWH-2", "20", 1));
+        assert_eq!((c("1").description.as_str(), c("1").breaker.as_str(), c("1").poles), ("WATER HEATER WH-2", "20", 1));
         assert_eq!((c("2").description.as_str(), c("2").breaker.as_str()), ("LIGHTING ROOM 101", "20"), "the load code is no word of it");
         assert_eq!((c("7").description.as_str(), c("7").breaker.as_str()), ("SPARE", "30"));
         assert_eq!(c("6").description, "EXTERIOR LIGHTS");
