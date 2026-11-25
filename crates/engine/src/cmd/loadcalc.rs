@@ -25,6 +25,7 @@ pub(crate) mod arith;
 mod read;
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_walk3d::{BuildingSpec, EquipmentElectrical, Feeder, LoadSummary, PanelCircuit, PanelSchedule};
@@ -289,10 +290,10 @@ fn model_devices(d: &cadaddy_doc::Drawing, rules: &Rules) -> BTreeMap<(String, S
             continue;
         }
         let kind = super::elemprops::reported_kind(e, base.clone());
-        let kind_l = kind.to_ascii_lowercase();
+        let kind_l = kind.as_str().to_ascii_lowercase();
         // A piece of equipment by the kind its build made it (`equipment:sign`): the rules name
         // kinds, not `equipment`.
-        let part_kind = (base == "equipment")
+        let part_kind = (base == Kind::Equipment)
             .then(|| super::bimlook::made_tag(e, "part").and_then(|p| p.strip_prefix("equipment:")).map(|k| k.trim().to_ascii_lowercase()))
             .flatten()
             .filter(|k| !k.is_empty());
@@ -308,7 +309,7 @@ fn model_devices(d: &cadaddy_doc::Drawing, rules: &Rules) -> BTreeMap<(String, S
             let v = p.value.as_f64().or_else(|| first_number(&p.text())).filter(|v| v.is_finite() && *v >= 0.0 && *v < 1e9)?;
             Some((v, *k))
         });
-        let cat = if base == "light_fixture" { Cat::Lighting } else { rule.map_or(Cat::Unknown, |r| Cat::of(&r.category)) };
+        let cat = if base == Kind::LightFixture { Cat::Lighting } else { rule.map_or(Cat::Unknown, |r| Cat::of(&r.category)) };
         let dev = match own {
             Some((va, key)) => {
                 let doc = doc_of(key);

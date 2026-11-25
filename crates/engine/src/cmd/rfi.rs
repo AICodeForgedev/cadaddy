@@ -13,6 +13,7 @@
 use cadaddy_doc::{Common, Drawing, EntityKind, Image, Line, Space, Text};
 use cadaddy_geom::{Bounds2, Vec2, Vec3};
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use cadaddy_walk3d::{BuildingSpec, Rfi, RfiKind, RfiStatus, Severity};
 use serde_json::{Value, json};
 
@@ -60,7 +61,7 @@ pub(crate) fn facts(d: &Drawing, sp: &BuildingSpec) -> Option<BuildingSpec> {
             break;
         }
         let EntityKind::Mesh(m) = &e.kind else { continue };
-        if super::elemprops::element_kind(e).as_deref() != Some("wall") {
+        if super::elemprops::element_kind(e) != Some(Kind::Wall) {
             continue;
         }
         seen += 1;

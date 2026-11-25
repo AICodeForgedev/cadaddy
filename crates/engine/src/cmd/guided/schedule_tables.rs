@@ -2,6 +2,7 @@
 
 use super::*;
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// The per-type table (Q6159): for each unit type, what its typical views show by kind (each
 /// symbol read in them, taken as the model takes it: the kind its stamped copies ended with) and
@@ -544,7 +545,7 @@ pub(super) fn resolve_mark(
 /// kind (`legend:night light`), the row as its source. Whether it did.
 pub(super) fn mint_kind(dv: &mut super::readers::ReadDevice, sheet: &str, r: &cadaddy_mepfix::device_types::LegendRow) -> bool {
     let Some(kind) = super::inventory::legend_kind(&r.description) else { return false };
-    dv.kind = kind;
+    dv.kind = kind.into();
     dv.kind_source = format!("{sheet} {}: {} {}", r.table, dv.tag.trim(), r.description).trim().to_string();
     true
 }
@@ -678,7 +679,7 @@ pub(super) fn designation_report(devices: &[super::readers::ReadDevice]) -> Vec<
             *by.entry((dv.tag.clone(), "UNRESOLVED".into(), dv.sheet.clone())).or_default() += 1;
         } else if super::readers::device_kind(&dv.tag) == "device" && !dv.kind_source.is_empty() {
             let source = dv.kind_source.split(':').next().unwrap_or("").to_string();
-            *by.entry((dv.tag.clone(), dv.kind.clone(), source)).or_default() += 1;
+            *by.entry((dv.tag.clone(), dv.kind.to_string(), source)).or_default() += 1;
         }
     }
     by.into_iter().take(MAX_REPORTED_MARKS).map(|((tag, kind, source), n)| format!("{tag}: {kind} from {source}, {n}")).collect()
@@ -2042,7 +2043,7 @@ pub(crate) fn mark_picture_fixtures(d: &mut cadaddy_doc::Drawing, tags: &BTreeSe
         [key::TYPE_MARK, "tag"].iter().any(|k| ps.get(k).map(Prop::text).is_some_and(|v| tags.contains(&v.trim().to_ascii_uppercase())))
     };
     let handles: Vec<cadaddy_doc::Handle> =
-        super::elemprops::elements(d).filter(|(e, base)| base == "plumbing_fixture" && marks(e)).map(|(e, _)| e.handle).take(200_000).collect();
+        super::elemprops::elements(d).filter(|(e, base)| *base == Kind::PlumbingFixture && marks(e)).map(|(e, _)| e.handle).take(200_000).collect();
     let mut n = 0usize;
     for h in handles {
         let done = d.modify_entity(h, |e| {
@@ -2628,7 +2629,7 @@ pub(super) fn kinds_from_legend(
     let mut n = 0usize;
     let mut shapes: BTreeMap<String, Option<Shape>> = BTreeMap::new();
     for dv in devices.iter_mut() {
-        if !(dv.kind.is_empty() || dv.kind == "device") {
+        if !(dv.kind.is_empty() || dv.kind == Kind::Device) {
             continue;
         }
         let Some(cadaddy_doc::EntityKind::Insert(ins)) = cadaddy_doc::Handle::parse_hex(&dv.handle).and_then(|h| d.model.get(h)).map(|e| &e.kind)

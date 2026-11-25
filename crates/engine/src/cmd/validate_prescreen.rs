@@ -809,7 +809,7 @@ fn items(d: &Drawing, sp: &BuildingSpec, model: &Model, frame: &Frame, kinds: &K
             || (mounting == Mounting::Floor && device && record.as_ref().is_some_and(|r| !r.assumed));
         let c = super::bimlook::classify(d, e);
         let mark = super::validate_kind::mark_of(e);
-        let r = kinds.resolve(&kind, mark.as_deref(), Some(e));
+        let r = kinds.resolve(kind.as_str(), mark.as_deref(), Some(e));
         out.push(Item {
             handle: e.handle.hex(),
             kind: r.kind,

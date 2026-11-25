@@ -440,7 +440,7 @@ fn product_element(e: &Entity) -> Option<(String, &'static str)> {
     let store = props::read(&e.common.xdata);
     let mark = store.get(key::TYPE_MARK).filter(|p| p.has_value())?.text();
     let mark = mark.trim();
-    (!mark.is_empty()).then(|| (mark.to_string(), element_category(e, &kind, &store)))
+    (!mark.is_empty()).then(|| (mark.to_string(), element_category(e, kind.as_str(), &store)))
 }
 
 /// The submittal category of an element of kind `kind` (Q6588): a light fixture a `luminaire`,

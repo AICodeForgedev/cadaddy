@@ -22,6 +22,7 @@
 //! Rectangles and points are sheet inches from the page's lower-left corner, as in the packet.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -915,7 +916,7 @@ pub(crate) fn review(job: &GuidedJob, number: &str) -> std::result::Result<Value
     let devices: Vec<&super::readers::ReadDevice> = job.devices.iter().filter(|dv| base(&dv.sheet) == want).collect();
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
     for dv in &devices {
-        *by_kind.entry(if dv.kind.trim().is_empty() { "unknown".to_string() } else { dv.kind.clone() }).or_default() += 1;
+        *by_kind.entry(if dv.kind.as_str().trim().is_empty() { Kind::Unknown.to_string() } else { dv.kind.to_string() }).or_default() += 1;
     }
     let open: Vec<Value> = job
         .stages

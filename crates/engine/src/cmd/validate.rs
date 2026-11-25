@@ -33,6 +33,7 @@
 //! the edit is undone and refused.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -627,7 +628,7 @@ fn built_device(d: &Drawing, e: &Entity, frame: &Frame, types: &BTreeMap<String,
     let kind = prov
         .get(key::KIND)
         .cloned()
-        .unwrap_or_else(|| super::elemprops::reported_kind(e, super::elemprops::element_kind(e).unwrap_or_else(|| "device".into())));
+        .unwrap_or_else(|| super::elemprops::reported_kind(e, super::elemprops::element_kind(e).unwrap_or_else(|| Kind::Device)).into());
     let kind = super::validate_kind::words(&kind);
     let mark = cadaddy_doc::bimspec::entity_type_mark(&e.common.xdata)
         .map(str::to_string)

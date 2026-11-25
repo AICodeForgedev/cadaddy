@@ -2183,7 +2183,7 @@ fn run(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_jso
         let slot = on.entry((panel, n)).or_default();
         slot.0 += 1;
         slot.1.insert(text(key::ROOM));
-        *slot.2.entry(kind).or_default() += 1;
+        *slot.2.entry(kind.into()).or_default() += 1;
     }
     let mut panels = Vec::new();
     let mut csv =

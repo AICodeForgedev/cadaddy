@@ -2,6 +2,7 @@
 
 use super::*;
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// An unlisted tag printed by several symbols: a question with a crop.
 #[derive(Clone, Debug, Default)]
@@ -888,7 +889,7 @@ pub(super) fn device_census(
                     level: job.level_at([at.x, at.y]).map_or_else(String::new, |r| r.level.clone()),
                     circuit: tag.clone(),
                     handle: h.hex(),
-                    kind: lum,
+                    kind: lum.into(),
                     kind_source: source,
                     connection,
                     ..super::readers::ReadDevice::default()
@@ -1178,7 +1179,7 @@ pub(super) fn device_census(
                             level: job.level_at([at.x, at.y]).map_or_else(String::new, |r| r.level.clone()),
                             circuit: super::readers::circuit_of(sheet_texts, &circuits, tag, *tag_at, *at),
                             handle: h.hex(),
-                            kind: kind_of_tag(&t),
+                            kind: kind_of_tag(&t).into(),
                             ..super::readers::ReadDevice::default()
                         };
                         let own = legend.rows.get(&t).map(|row| (sheet.as_str(), row));
@@ -1237,7 +1238,7 @@ pub(super) fn device_census(
                         // the equipment, not its electrical connection (Q6880): a connection only
                         // where an electrical sheet lists its mark, and there the electrical
                         // plan's own copy, where one draws it on this level, is the connection.
-                        if dv.kind == "equipment connection"
+                        if dv.kind == Kind::EquipmentConnectionWords
                             && !electrical(&sheet)
                             && dv.equipment.is_empty()
                             && let Some((row_sheet, r)) = own.or(other).filter(|(_, r)| unpowered_equipment_row(r))
@@ -1263,7 +1264,7 @@ pub(super) fn device_census(
                         // switch leg) is that luminaire's connection: a luminaire built into
                         // casework or millwork, which the plan draws only as its box. Built as
                         // that luminaire there, on that circuit (Q6354).
-                        let junction = super::readers::device_kind(&t).contains("junction") || dv.kind.contains("junction");
+                        let junction = super::readers::device_kind(&t).contains("junction") || dv.kind.as_str().contains("junction");
                         if junction && electrical(&sheet) && kind.is_empty() {
                             let others: Vec<cadaddy_geom::Vec2> = syms.iter().filter(|(_, _, oh, _)| oh != h).map(|(_, o, _, _)| *o).collect();
                             let label_h = tag_at.map_or(DEFAULT_MARK_HEIGHT, |(_, lh)| lh);
@@ -1274,13 +1275,13 @@ pub(super) fn device_census(
                                 }
                                 dv.connection = junction_connection(&sheet, &t, &m, &dv.circuit);
                                 dv.tag = m;
-                                dv.kind = lum;
+                                dv.kind = lum.into();
                                 dv.kind_source = source;
                                 dv.ifc_class = "IfcLightFixture".into();
                             }
                         }
                         let t = dv.tag.clone();
-                        let k = if dv.kind.is_empty() { super::readers::device_kind(&t).to_string() } else { dv.kind.clone() };
+                        let k = if dv.kind.is_empty() { super::readers::device_kind(&t).to_string() } else { dv.kind.to_string() };
                         // A low-voltage outlet carries no branch circuit: a circuit label read by
                         // it is a power device's drawn with it (the import may make one symbol of
                         // a TV outlet, the receptacle beside it and the furniture round them). The
@@ -1505,7 +1506,7 @@ pub(super) fn device_census(
                     // (A fixture read anywhere along a strip is that strip: its middle is far from
                     // where the other reading put it.)
                     let read = |dv: &super::readers::ReadDevice| {
-                        let fixture = dv.kind.is_empty() || dv.kind.contains("luminaire");
+                        let fixture = dv.kind.is_empty() || dv.kind.as_str().contains("luminaire");
                         let p = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
                         let on_strip = strip.is_some_and(|o| {
                             let m = STRIP_TAKEN_H * h;
@@ -1533,7 +1534,7 @@ pub(super) fn device_census(
                         at: [at.x, at.y],
                         sheet: sheet.clone(),
                         level: job.level_at([t.at.x, t.at.y]).map_or_else(String::new, |r| r.level.clone()),
-                        kind: lum,
+                        kind: lum.into(),
                         kind_source: source,
                         leg,
                         label_at: Some([t.at.x, t.at.y]),
@@ -1556,8 +1557,8 @@ pub(super) fn device_census(
                 let spot = cadaddy_geom::Vec2::new((t.at.x + label.at.x) / 2.0, (t.at.y + label.at.y) / 2.0);
                 let read = |dv: &super::readers::ReadDevice| {
                     let p = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
-                    let fixture = dv.kind.is_empty() || dv.kind.contains("luminaire");
-                    (dv.kind.contains("luminaire") && p.dist(t.at) <= reach) || (fixture && p.dist(spot) <= LONE_SYMBOL_H * t.height)
+                    let fixture = dv.kind.is_empty() || dv.kind.as_str().contains("luminaire");
+                    (dv.kind.as_str().contains("luminaire") && p.dist(t.at) <= reach) || (fixture && p.dist(spot) <= LONE_SYMBOL_H * t.height)
                 };
                 if c.placed.iter().filter(|dv| dv.sheet == sheet).any(read) || lone.iter().any(read) {
                     continue;
@@ -1607,7 +1608,7 @@ pub(super) fn device_census(
                     sheet: sheet.clone(),
                     level: job.level_at([t.at.x, t.at.y]).map_or_else(String::new, |r| r.level.clone()),
                     circuit,
-                    kind: lum,
+                    kind: lum.into(),
                     kind_source: source,
                     connection,
                     label_at: Some([label.at.x, label.at.y]),
@@ -1697,7 +1698,7 @@ pub(super) fn device_census(
                     level: level.map_or_else(String::new, |r| r.level.clone()),
                     leg,
                     handle: if text_handle == 0 { String::new() } else { cadaddy_doc::Handle(text_handle).hex() },
-                    kind,
+                    kind: kind.into(),
                     kind_source,
                     label_at: Some([t.at.x, t.at.y]),
                     spot: spot.basis(&t.value, &sheet),
@@ -1837,7 +1838,7 @@ pub(super) fn plan_tag_devices(s: &Session, job: &GuidedJob, census: &DeviceCens
 
 /// Whether `dv` is a plumbing fixture (or stack) by the kind its schedule row gave it.
 pub(super) fn plumbing_kind(dv: &super::readers::ReadDevice) -> bool {
-    dv.kind == "plumbing fixture" || dv.kind == "plumbing stack"
+    dv.kind == Kind::PlumbingFixtureWords || dv.kind == Kind::PlumbingStackWords
 }
 
 /// A plumbing fixture is the plumbing trade's (Q6829): on a level whose plumbing plan shows
@@ -1874,7 +1875,7 @@ pub(super) fn plumbing_plan_authority(plumbing: &BTreeSet<String>, c: &mut Devic
         }
         if let Ok(h) = u64::from_str_radix(&dv.handle, 16) {
             let why = format!("the plumbing plan {kept_sheet} shows this level's {} fixtures: this plan's symbol is a copy of one of them", dv.tag);
-            c.fates.push((h, MarkFate::duplicate(&dv.kind, kept_handle, &why)));
+            c.fates.push((h, MarkFate::duplicate(dv.kind.as_str(), kept_handle, &why)));
         }
     }
     c.placed = keep;
@@ -1916,7 +1917,7 @@ pub(super) fn leg_of(label: &str) -> &str {
 
 /// Whether a read device is a luminaire.
 pub(super) fn read_luminaire(dv: &super::readers::ReadDevice) -> bool {
-    dv.kind.contains("luminaire") || dv.ifc_class == "IfcLightFixture"
+    dv.kind.as_str().contains("luminaire") || dv.ifc_class == "IfcLightFixture"
 }
 
 /// Each lighting control (an occupancy sensor) on the circuit of the luminaires it controls
@@ -1928,7 +1929,7 @@ pub(super) fn read_luminaire(dv: &super::readers::ReadDevice) -> bool {
 pub(super) fn lighting_controls_on_luminaire_circuits(placed: &mut [super::readers::ReadDevice], label_h: &BTreeMap<String, f64>) {
     let rules = super::keynotes::branch_circuits();
     let kind_of =
-        |dv: &super::readers::ReadDevice| if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.clone() };
+        |dv: &super::readers::ReadDevice| if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.to_string() };
     let controls: Vec<usize> =
         (0..placed.len()).filter(|i| placed.get(*i).is_some_and(|dv| super::keynotes::lighting_control_kind(&kind_of(dv)))).collect();
     if controls.is_empty() {
@@ -2162,7 +2163,7 @@ pub(super) fn devices_by_sheet(devices: &[super::readers::ReadDevice]) -> serde_
     let mut by: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     for d in devices {
         let sheet = d.sheet.split('/').next().unwrap_or(&d.sheet).trim();
-        let kind = if d.kind.trim().is_empty() { "device" } else { d.kind.trim() };
+        let kind = if d.kind.as_str().trim().is_empty() { Kind::Device.as_str() } else { d.kind.as_str().trim() };
         *by.entry(sheet.to_string()).or_default().entry(kind.to_string()).or_default() += 1;
     }
     by.into_iter().map(|(sheet, kinds)| (sheet, json!(kinds))).collect()
@@ -2488,7 +2489,7 @@ pub(super) fn casework_luminaires(
     let mut marks: Vec<String> = groups
         .iter()
         .flat_map(|g| g.iter())
-        .filter(|dv| !dv.connection.trim().is_empty() && dv.kind.contains("luminaire"))
+        .filter(|dv| !dv.connection.trim().is_empty() && dv.kind.as_str().contains("luminaire"))
         .map(|dv| dv.tag.trim().to_ascii_uppercase())
         .collect();
     marks.sort();
@@ -2652,7 +2653,7 @@ pub(super) fn drop_other_trade_switches(job: &GuidedJob, devices: &mut Vec<super
     }
     let before = devices.len();
     devices.retain(|dv| {
-        let kind = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.trim() };
+        let kind = if dv.kind.as_str().trim().is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.as_str().trim() };
         let sheet = sheet_key(dv.sheet.split('/').next().unwrap_or(&dv.sheet));
         kind != "switch" || disciplines.get(&sheet).or_else(|| disciplines.get(&sheet_key(&dv.sheet))).is_none_or(|d| electrical.contains(d))
     });
@@ -3706,7 +3707,8 @@ pub(super) fn plan_symbols(
     let mut read_marks: BTreeMap<String, Vec<ReadMark>> = BTreeMap::new();
     for dv in job.devices.iter().chain(typical.added.iter()) {
         read.entry(sheet_key(&dv.sheet)).or_default().push(dv.at);
-        let kind = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.trim().to_string() };
+        let kind =
+            if dv.kind.as_str().trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.as_str().trim().to_string() };
         read_marks.entry(sheet_key(&dv.sheet)).or_default().push(ReadMark {
             at: dv.at,
             tag: dv.tag.trim().to_ascii_uppercase(),
@@ -4071,7 +4073,7 @@ pub(super) fn plan_symbols(
                 level,
                 circuit: circuit.unwrap_or_default(),
                 handle,
-                kind,
+                kind: kind.into(),
                 kind_source,
                 ifc_class: ifc,
                 derived: derived.unwrap_or_default(),
@@ -4796,7 +4798,7 @@ pub(super) fn book_into_units(
     for pass in 0..2 {
         for (i, dv) in devices.iter_mut().enumerate().filter(|(_, dv)| dv.room.trim().is_empty()) {
             // Another system's plan of the unit gives these: its plumbing, its fire alarm devices.
-            let plumbing = dv.kind.starts_with("plumbing") || dv.kind.starts_with("fire alarm");
+            let plumbing = dv.kind.as_str().starts_with("plumbing") || dv.kind.as_str().starts_with("fire alarm");
             // A tag the unit's plans show, off a sheet of their trade (an `F` on a mechanical plan is
             // not the electrical plan's wall light).
             let mine = format!("{}@{}", dv.tag.trim().to_ascii_uppercase(), units_trade(&dv.sheet));
@@ -4848,7 +4850,7 @@ pub(super) fn book_into_units(
         }
         let mut best: Option<(usize, String, f64)> = None;
         for &i in &booked {
-            let Some(dv) = devices.get(i).filter(|dv| dv.kind.starts_with("plumbing")) else { continue };
+            let Some(dv) = devices.get(i).filter(|dv| dv.kind.as_str().starts_with("plumbing")) else { continue };
             let (room, mine) = key(dv);
             if count.get(&(room.clone(), mine.clone())).copied().unwrap_or(0) < 2 {
                 continue;
@@ -4929,7 +4931,7 @@ pub(super) fn one_connection_across_sheets(
     reach: f64,
     electrical: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, String, String)> {
-    let connection = |dv: &super::readers::ReadDevice| dv.kind == "equipment connection" && !dv.tag.trim().is_empty();
+    let connection = |dv: &super::readers::ReadDevice| dv.kind == Kind::EquipmentConnectionWords && !dv.tag.trim().is_empty();
     // Electrical sheets' copies first, so they are the ones kept.
     let mut order: Vec<usize> = (0..devices.len()).filter(|&i| devices.get(i).is_some_and(connection)).collect();
     order.sort_by_key(|&i| devices.get(i).map_or(1, |dv| u8::from(!electrical(&dv.sheet))));
@@ -5032,7 +5034,7 @@ pub(crate) fn circuit_and_leg(label: &str) -> (String, String) {
 
 /// A luminaire: by its kind or its IFC class as read.
 pub(crate) fn is_fixture(dv: &super::readers::ReadDevice) -> bool {
-    dv.kind.to_ascii_lowercase().contains("luminaire") || dv.ifc_class.eq_ignore_ascii_case("IfcLightFixture")
+    dv.kind.as_str().to_ascii_lowercase().contains("luminaire") || dv.ifc_class.eq_ignore_ascii_case("IfcLightFixture")
 }
 
 /// Two copies of one luminaire's tag on one circuit in one room this near (feet) are one fixture
@@ -5204,7 +5206,7 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
         let is_lum = matches!(kind.as_str(), "luminaire" | "wall_luminaire" | "light_fixture");
         let is_ctl = matches!(kind.as_str(), "switch" | "3way_switch" | "dimmer" | "occupancy_sensor");
         let way_out = matches!(kind.as_str(), "exit_sign" | "emergency_light");
-        if !is_lum && !is_ctl && !way_out && !super::elemprops::is_device_kind(&base) && base != "equipment" {
+        if !is_lum && !is_ctl && !way_out && !super::elemprops::is_device_kind(&base) && base != Kind::Equipment {
             continue;
         }
         let mut store = props::read(&e.common.xdata);
@@ -5225,7 +5227,7 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
             room: text(&store, key::ROOM).to_ascii_uppercase(),
             leg: text(&store, key::SWITCH_LEG).to_ascii_lowercase(),
             mark: mark.clone(),
-            kind: kind.clone(),
+            kind: kind.to_string(),
             dimming: text(&store, key::DIMMING),
             product: format!(
                 "{} {} {} {} {}",

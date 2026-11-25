@@ -31,6 +31,7 @@ mod set;
 mod usdz;
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::{Drawing, Entity, EntityKind, Handle};
@@ -936,8 +937,8 @@ fn kind_of(e: &Entity, part: &str) -> String {
     if let Some(piece) = mep_piece(e).filter(|p| !p.is_empty()) {
         return piece;
     }
-    let base = super::elemprops::element_kind(e).unwrap_or_else(|| part.to_string());
-    super::elemprops::reported_kind(e, base)
+    let base = super::elemprops::element_kind(e).unwrap_or_else(|| Kind::parse(part));
+    super::elemprops::reported_kind(e, base).into()
 }
 
 /// Mark which of `list`'s words `words` match, and keep the names `seen` (at most a few hundred).

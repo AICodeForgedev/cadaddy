@@ -193,10 +193,10 @@ impl<'a> Model<'a> {
     pub fn of(d: &'a Drawing, keep: impl Fn(&str) -> bool) -> Model<'a> {
         let upf = super::elemprops::units_per_foot(d);
         let mut els = Vec::new();
-        for (e, kind) in super::elemprops::elements(d).filter(|(_, k)| keep(k)) {
+        for (e, kind) in super::elemprops::elements(d).filter(|(_, k)| keep(k.as_str())) {
             let props = super::elemprops::effective(e, &kind, upf);
             let (lo, hi) = bounds3(d, e);
-            els.push(El { e, kind, props, lo, hi });
+            els.push(El { e, kind: kind.into(), props, lo, hi });
         }
         let mut by_handle = BTreeMap::new();
         let mut by_tag = BTreeMap::new();

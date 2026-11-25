@@ -2,6 +2,7 @@
 
 use super::*;
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// One box a keynote asks for, where it is.
 pub(super) struct KeynoteBox {
@@ -984,7 +985,7 @@ pub(super) fn scoped_keynotes_step(s: &mut Session, pages: &[(String, cadaddy_do
     {
         let d = s.doc()?;
         for (e, base) in super::elemprops::elements(d).take(MAX_SCOPED_ELEMENTS) {
-            if base != "device" {
+            if base != Kind::Device {
                 continue;
             }
             let kind = super::elemprops::reported_kind(e, base.clone());
@@ -997,13 +998,13 @@ pub(super) fn scoped_keynotes_step(s: &mut Session, pages: &[(String, cadaddy_do
             let name = names.get(&room).cloned().unwrap_or_default();
             let before = store.clone();
             for (cite, k, rooms, q) in &notes {
-                if !kind.replace('_', " ").contains(k.as_str()) {
+                if !kind.as_str().replace('_', " ").contains(k.as_str()) {
                     continue;
                 }
                 if !room_in_scope(rooms, &room, &name, &units, &guest_words) {
                     continue;
                 }
-                let feats = q.features_for(&kind);
+                let feats = q.features_for(kind.as_str());
                 if feats.is_empty() {
                     continue;
                 }

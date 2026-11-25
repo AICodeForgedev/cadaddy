@@ -70,6 +70,7 @@
 
 use cadaddy_doc::projrules::{RuleDomain, RuleValue};
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -411,7 +412,7 @@ fn product_index(d: &cadaddy_doc::Drawing) -> (BTreeMap<String, Product>, BTreeM
         if let Some(id) = super::bimlook::made_tag(e, key::DEVID) {
             by_tag.insert(id.to_string(), element_product(e));
         } else if let Some(name) = super::bimlook::made_name(e)
-            && super::elemprops::element_kind(e).is_some_and(|k| k == "equipment")
+            && super::elemprops::element_kind(e).is_some_and(|k| k == Kind::Equipment)
         {
             let p = element_product(e);
             if !p.is_empty() {

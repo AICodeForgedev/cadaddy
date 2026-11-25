@@ -2,6 +2,7 @@
 
 use super::*;
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// The devices of the typical-room plans (UNIT ELECTRICAL PLAN - DOUBLE QUEEN, ENLARGED ACC.
 /// QUEEN) that no plan registration placed: each put into every room of the type its view's
@@ -2439,7 +2440,7 @@ pub(super) fn device_note(text: &str) -> Option<super::keynotes::DeviceReq> {
 
 /// A read device's kind: its read kind, else its mark's.
 pub(super) fn read_kind(dv: &super::readers::ReadDevice) -> String {
-    if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.clone() }
+    if dv.kind.as_str().trim().is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.to_string() }
 }
 
 /// Whether a keynote's requirement is one a device of this kind takes: a gang note any device
@@ -2614,7 +2615,7 @@ pub(super) const KEYNOTE_DEVICE_FT: f64 = 3.0;
 
 /// Whether a read device is a receptacle (its read kind, else its mark's).
 pub(super) fn receptacle_read(dv: &super::readers::ReadDevice) -> bool {
-    let k = if dv.kind.trim().is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.as_str() };
+    let k = if dv.kind.as_str().trim().is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.as_str() };
     k.contains("receptacle")
 }
 
@@ -3557,7 +3558,7 @@ pub(super) fn copy_room_fixtures(
     let rooms = job_rooms(job);
     let (types, vocabulary) = room_types(&rooms);
     let fixtures: Vec<&super::readers::ReadDevice> =
-        placed.iter().filter(|dv| dv.kind == "plumbing fixture" || dv.kind == "plumbing stack").collect();
+        placed.iter().filter(|dv| dv.kind == Kind::PlumbingFixtureWords || dv.kind == Kind::PlumbingStackWords).collect();
     if types.is_empty() || fixtures.is_empty() {
         return (out, report);
     }
@@ -3589,7 +3590,7 @@ pub(super) fn copy_room_fixtures(
     let views = typical_views(d, job, &types, &vocabulary, upf);
     let room_boxes: Vec<[f64; 4]> = rooms.iter().map(|(_, _, o, _)| bbox(o)).collect();
     let fill = super::waterfill::rules();
-    let plumbing = |dv: &&super::readers::ReadDevice| dv.kind == "plumbing fixture" || dv.kind == "plumbing stack";
+    let plumbing = |dv: &&super::readers::ReadDevice| dv.kind == Kind::PlumbingFixtureWords || dv.kind == Kind::PlumbingStackWords;
     let present: Vec<&super::readers::ReadDevice> = fixtures.iter().copied().chain(already.iter().filter(plumbing)).collect();
     let held = RoomFixtures::new(&rooms, &room_boxes, &present, names, fill.room_own_reach_ft.max(0.0) * upf);
     let clear = fill.stack_clear_ft.max(0.0) * upf;

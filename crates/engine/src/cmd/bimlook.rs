@@ -22,6 +22,7 @@
 //! copied), its layers coloured by trade, the ghosted trades see-through.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -672,9 +673,9 @@ pub fn classify(d: &Drawing, e: &Entity) -> Option<Class> {
             // A luminaire or a plumbing fixture the build made (its element kind, Q6315), else its
             // layer's trade.
             let kind = super::elemprops::element_kind(e).unwrap_or_default();
-            if kind == "light_fixture" || layer.contains("LIGHT") || layer.contains("LTG") {
+            if kind == Kind::LightFixture || layer.contains("LIGHT") || layer.contains("LTG") {
                 mk("lights", "Light Fixtures", ty)
-            } else if kind == "plumbing_fixture" || layer.contains("PLUMB") || layer.contains("FIXT") {
+            } else if kind == Kind::PlumbingFixture || layer.contains("PLUMB") || layer.contains("FIXT") {
                 mk("fixtures", "Plumbing Fixtures", ty)
             } else if layer.contains("SPRINK") || layer.contains("FIRE") {
                 mk("fire", "Sprinklers", ty)

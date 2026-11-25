@@ -14,6 +14,7 @@
 //!   puts it on the dimmer (`dimming`) and the takeoff buys dimmers by it.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::BTreeMap;
 
 use cadaddy_doc::props::{self, SourceKind};
@@ -212,7 +213,8 @@ fn read_legs(d: &Drawing) -> Legs {
         // A switch or sensor (or a device its legend calls a dimmer, not a luminaire): the leg it
         // controls.
         let item = text("type").unwrap_or_default();
-        if matches!(super::propfill::kind_of(&mark), "switch" | "occupancy sensor") || (kind == "device" && control_dims(&mark, &item) == Some(true))
+        if matches!(super::propfill::kind_of(&mark), "switch" | "occupancy sensor")
+            || (kind == Kind::Device && control_dims(&mark, &item) == Some(true))
         {
             if let (Some(leg), Some(at)) = (text(key::SWITCH_LEG), super::bspec::centre(d, e)) {
                 kept += 1;

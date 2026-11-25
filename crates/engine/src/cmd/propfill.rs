@@ -32,6 +32,7 @@
 //! model gives is `computed`, and a person's value (`user`) is never replaced.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -715,7 +716,7 @@ fn built_ceilings_at(d: &Drawing, on_plans: bool) -> Vec<BuiltCeiling> {
 fn built_ceilings_where(d: &Drawing, on_plans: bool, grids: bool) -> Vec<BuiltCeiling> {
     d.model
         .iter()
-        .filter(|e| super::elemprops::element_kind(e).as_deref() == Some("ceiling"))
+        .filter(|e| super::elemprops::element_kind(e) == Some(Kind::Ceiling))
         .filter(|e| grids || super::wallgen::made_as(e).as_deref() != Some("grid"))
         .filter_map(|e| {
             let grid = super::wallgen::made_as(e).as_deref() == Some("grid");
@@ -2283,7 +2284,7 @@ pub(crate) fn rehost_devices(d: &mut Drawing, sp: &BuildingSpec) -> usize {
         let circuit = t.fields.get(key::CIRCUIT).map(|f| split_switch_leg(f.value.trim()).0);
         let others = circuit_near(&by_circuit, circuit.as_deref(), &t.level, p, upf);
         let mut store = props::read(&e.common.xdata);
-        let known = !matches!(t.kind.trim(), "" | "device");
+        let known = !(t.kind.trim().is_empty() || Kind::parse(t.kind.trim()) == Kind::Device);
         let documented_room = t.fields.get(key::ROOM).map(|f| f.value.trim().to_string()).filter(|r| !r.is_empty());
         match seat(&pieces, &level.name, p, (z0 + z1) / 2.0, &others, upf, known, Some((&sides, documented_room.as_deref()))) {
             Some(st) => {
@@ -2724,10 +2725,9 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         let Some(level) = sp.level(&t.level).filter(|l| l.sheet.is_none()) else { continue };
         let mark = field(t, "type").unwrap_or_default();
         // What its sheet made it (a fire alarm plan's `S`), else what its mark says.
-        let kind = match t.kind.replace('_', " ").as_str() {
-            "fire alarm device" => "fire alarm device",
-            "plumbing fixture" => "plumbing fixture",
-            _ => kind_of(&mark),
+        let kind = match Kind::parse(&t.kind.replace('_', " ")) {
+            k @ (Kind::FireAlarmDeviceWords | Kind::PlumbingFixtureWords) => k,
+            _ => Kind::parse(kind_of(&mark)),
         };
         let vkind = ask_kind(t);
         let name = field(t, "fixture").or_else(|| field(t, key::DEVICE_TYPE));
@@ -2739,7 +2739,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         // How it is mounted: as read (a luminaire's submittal, a detector's sheet), a fire alarm
         // detector its legend calls one, a fixture set on the floor, a floor box.
         let fixture_words = format!("{} {} {mark}", name.clone().unwrap_or_default(), field(t, key::DEVICE_TYPE).unwrap_or_default());
-        let detector = kind == "fire alarm device"
+        let detector = kind == Kind::FireAlarmDeviceWords
             && (legend_words.contains("SMOKE DETECTOR") || legend_words.contains("HEAT DETECTOR") || legend_words.contains("DETECTOR AND"))
             && !legend_words.contains("DUCT");
         // A luminaire built into casework or millwork (its plan draws its junction box): in the
@@ -2755,8 +2755,8 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
             Some("floor") => Mount::Floor,
             _ if detector => Mount::Ceiling,
             // An exhaust fan's connection is at the fan, in the ceiling.
-            _ if kind == "equipment connection" && mark.to_ascii_uppercase().starts_with("EF") => Mount::Ceiling,
-            _ if kind == "plumbing fixture" && floor_fixture(&fixture_words) => Mount::Floor,
+            _ if kind == Kind::EquipmentConnectionWords && mark.to_ascii_uppercase().starts_with("EF") => Mount::Ceiling,
+            _ if kind == Kind::PlumbingFixtureWords && floor_fixture(&fixture_words) => Mount::Floor,
             _ if fixture_words.to_ascii_uppercase().contains("FLOOR BOX") => Mount::Floor,
             _ => Mount::Wall,
         };
@@ -2857,13 +2857,13 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 .unwrap_or_default()
         };
         // An exit sign no document gives a height goes over its door's head (Q6737).
-        let exit_sign = exit_rule.is_exit_sign(&[kind, vkind.as_str()], &format!("{fixture_words} {legend_words} {described}"));
+        let exit_sign = exit_rule.is_exit_sign(&[kind.as_str(), vkind.as_str()], &format!("{fixture_words} {legend_words} {described}"));
         let stated_wall = field(t, "mount").as_deref() == Some("wall");
         let gap_ft = wall_face_gap(&pieces, &level.name, Vec2::new(x, y), (level.elevation_ft + WALL_BOX_FT) * upf).map(|g| g / upf);
         let hung = (mount == Mount::Wall
             && !in_casework
             && gap_ft.is_some_and(|g| g > clear_rule.wall_ft)
-            && clear_rule.can_hang(&[kind, vkind.as_str()], &format!("{fixture_words} {legend_words} {described}"))
+            && clear_rule.can_hang(&[kind.as_str(), vkind.as_str()], &format!("{fixture_words} {legend_words} {described}"))
             && (!stated_wall || clear_rule.allows_ceiling(&format!("{installation} {fixture_words} {legend_words}")))
             && documented().is_none_or(|c| c.inches >= WALL_BOX_FT * 12.0))
         .then(|| {
@@ -2887,7 +2887,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         // The connection of a piece of ceiling equipment (a ceiling exhaust fan's): at its
         // housing, above the ceiling over it, as the equipment and the ceiling stand on this
         // build, never at a height fixed earlier (Q6521).
-        let at_equipment = (kind == "equipment connection" || t.kind == "equipment_connection")
+        let at_equipment = (kind == Kind::EquipmentConnectionWords || Kind::parse(&t.kind) == Kind::EquipmentConnection)
             .then(|| {
                 let floor = level.elevation_ft * upf;
                 let over = |q: Vec2| ceiling_over(&ceilings, &level.name, q, floor, upf);
@@ -2909,7 +2909,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 // else the underside of the ceiling over it (the smallest: a soffit in a room),
                 // else its level's ceiling.
                 let over = ceiling_over(&ceilings, &level.name, Vec2::new(x, y), floor, upf);
-                let what = if kind == "fire alarm device" {
+                let what = if kind == Kind::FireAlarmDeviceWords {
                     "a detector"
                 } else if hung.is_some() {
                     "a device drawn clear of the walls"
@@ -2933,7 +2933,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                     },
                     None if exit_sign => exit_rule.over_door(&pieces, &level.name, Vec2::new(x, y), floor, upf, build_head_ft),
                     None => {
-                        let (inches, datum, why) = rules_default(kind, &fixture_words);
+                        let (inches, datum, why) = rules_default(kind.as_str(), &fixture_words);
                         Chosen { inches, from: "default", source: SourceKind::Default, doc: format!("rules data: {why}"), datum }
                     }
                 })
@@ -2979,9 +2979,9 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
                 // Its legend row's words count for which usual height it takes (a wall-switch
                 // sensor's switch box, Q6520); a plumbing fixture's go by its own name only.
                 let default_words =
-                    if kind == "plumbing fixture" { fixture_words.clone() } else { format!("{fixture_words} {legend_words} {described}") };
+                    if kind == Kind::PlumbingFixtureWords { fixture_words.clone() } else { format!("{fixture_words} {legend_words} {described}") };
                 documented().filter(|c| c.inches >= lowest || its_own(c)).or(wall_light).unwrap_or_else(|| {
-                    let (inches, datum, why) = rules_default(if in_casework { CASEWORK_LUMINAIRE } else { kind }, &default_words);
+                    let (inches, datum, why) = rules_default(if in_casework { CASEWORK_LUMINAIRE } else { kind.as_str() }, &default_words);
                     Chosen { inches, from: "default", source: SourceKind::Default, doc: format!("rules data: {why}"), datum }
                 })
             }
@@ -3011,7 +3011,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         *report.heights.entry(height.from).or_default() += 1;
         if height.source == SourceKind::Default {
             *report.defaults.entry(vkind.clone()).or_default() += 1;
-            if kind == "plumbing fixture" && report.fixture_defaults.len() < MAX_FIXTURE_DEFAULT_TYPES {
+            if kind == Kind::PlumbingFixtureWords && report.fixture_defaults.len() < MAX_FIXTURE_DEFAULT_TYPES {
                 let ty = [mark.trim(), name.as_deref().unwrap_or("").trim()].iter().filter(|w| !w.is_empty()).copied().collect::<Vec<_>>().join(" ");
                 *report.fixture_defaults.entry(if ty.is_empty() { "untyped".into() } else { ty }).or_default() += 1;
             }
@@ -3027,8 +3027,14 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         };
         let zc = (z0 + z1) / 2.0;
         // A wall device in its wall: the piece there at its height, its side.
-        let wall_kind = matches!(kind, "device" | "switch" | "low voltage outlet" | "fire alarm device" | "thermostat" | "plumbing fixture")
-            || field(t, "mount").as_deref() == Some("wall")
+        let wall_kind = kind.is_any(&[
+            Kind::Device,
+            Kind::Switch,
+            Kind::LowVoltageOutletWords,
+            Kind::FireAlarmDeviceWords,
+            Kind::Thermostat,
+            Kind::PlumbingFixtureWords,
+        ]) || field(t, "mount").as_deref() == Some("wall")
             || (exit_sign && mount == Mount::Wall);
         // A wall device up to 8' high; one a document puts higher (a wall pack at 8'-0", a high
         // sconce) up to its level's next floor.
@@ -3066,12 +3072,12 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
             let ty = super::lightsched::type_of(&mark);
             sp.mep.fixture_schedule.iter().find(|r| !ty.is_empty() && r.tag == ty)
         };
-        let (what, by_schedule) = if !(own.trim().is_empty() || own == "device") {
+        let (what, by_schedule) = if !(own.trim().is_empty() || Kind::parse(&own) == Kind::Device) {
             (own, false)
         } else if let Some(k) = field(t, key::DEVICE_KIND) {
             (k, false)
-        } else if kind == "device" && lum_row.is_some() {
-            ("luminaire".to_string(), true)
+        } else if kind == Kind::Device && lum_row.is_some() {
+            (Kind::Luminaire.to_string(), true)
         } else {
             (kind.to_string(), false)
         };
@@ -5102,10 +5108,10 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
     let cells = super::circuitcell::Panels::of(&sp);
     // The walls, for the devices' host walls.
     let mut walls: Vec<(Handle, Option<String>, Bounds2)> = Vec::new();
-    let mut work: Vec<(Handle, String)> = Vec::new();
+    let mut work: Vec<(Handle, Kind)> = Vec::new();
     for e in d.model.iter().take(MAX_ELEMENTS * 4) {
         let Some(kind) = super::elemprops::element_kind(e) else { continue };
-        if kind == "wall"
+        if kind == Kind::Wall
             && let Some((b, _, _)) = extent(d, e)
         {
             walls.push((e.handle, super::bspec::made_level(e), b));
@@ -5118,7 +5124,7 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
     // The panels and other equipment by tag, for the devices' fed_from.
     let gear: HashMap<String, Handle> = work
         .iter()
-        .filter(|(_, k)| k == "equipment")
+        .filter(|(_, k)| *k == Kind::Equipment)
         .filter_map(|(h, _)| d.model.get(*h).and_then(|e| made(e, "tag")).map(|t| (t.trim().to_ascii_uppercase(), *h)))
         .collect();
     let room_level = |label: &str| rooms3.iter().find(|r| room_label(r.number.as_deref(), &r.name).eq_ignore_ascii_case(label));
@@ -5184,14 +5190,14 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
         let Some(e) = d.model.get(*h) else { continue };
         let mut store = props::read(&e.common.xdata);
         let before = store.clone();
-        let tally = filled.entry(kind.clone()).or_default();
+        let tally = filled.entry(kind.to_string()).or_default();
         let level = super::bspec::made_level(e);
         let lvl = level.as_deref();
         let ext = extent(d, e);
         let level_z = lvl.and_then(|l| sp.level(l)).map_or(0.0, |l| l.elevation_ft * upf);
         let shift = super::bspec::stacked_by(e);
-        match kind.as_str() {
-            k if super::elemprops::is_device_kind(k) && (made(e, DEVID).is_some() || kind == "device") => {
+        match &kind {
+            k if super::elemprops::is_device_kind(k) && (made(e, DEVID).is_some() || matches!(k, Kind::Device)) => {
                 let Some((b, z0, z1)) = ext else { continue };
                 let c = b.center();
                 // Said again below while it is still in no room.
@@ -5383,7 +5389,7 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                     put(&mut store, "location", location_prop(c.x, c.y, (z0 + z1) / 2.0, upf), tally);
                 }
             }
-            "room" => {
+            Kind::Room => {
                 let label = super::rooms3d::room_of(&e.common).unwrap_or_default();
                 let number = e
                     .common
@@ -5411,7 +5417,7 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                     put(&mut store, key, Prop::new(f.code.clone(), source_said(&f.source, "finish schedule")), tally);
                 }
             }
-            "door" => {
+            Kind::Door => {
                 let Some((b, z0, z1)) = ext else { continue };
                 // The number printed at the opening (on the plan: the build moved stacked levels)
                 // and its door schedule row (the printed number's, else the tag's), as assigned.
@@ -5514,11 +5520,11 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                     doors.push(DoorSeen { handle: *h, number, served, row: row.is_some(), numbered_here: numbered });
                 }
             }
-            "window" => {
+            Kind::Window => {
                 let Some((b, _, _)) = ext else { continue };
                 window_props(&mut store, e, &b, &sp, lvl, shift, upf, &rooms, tally);
             }
-            "wall" => {
+            Kind::Wall => {
                 let Some((b, z0, z1)) = ext else { continue };
                 let made_type = made(e, "type");
                 let mut type_printed = false;
@@ -5564,7 +5570,7 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                 }
             }
             // A piece of a run (Q6157) carries its own properties from the build.
-            "duct" | "pipe" | "conduit" | "fixture" | "equipment"
+            Kind::Duct | Kind::Pipe | Kind::Conduit | Kind::Fixture | Kind::Equipment
                 if super::wallgen::made_as(e).as_deref() == Some("mep") && !super::mepatoms::is_atom(e) =>
             {
                 let part = made(e, "part").unwrap_or_default();
@@ -5583,7 +5589,7 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                     put(&mut store, "shape", Prop::new(if size.contains('x') { "rectangular" } else { "round" }, src), tally);
                 }
                 if let Some((b, z0, _)) = ext {
-                    if kind == "duct" || kind == "pipe" || kind == "conduit" {
+                    if kind.is_any(&[Kind::Duct, Kind::Pipe, Kind::Conduit]) {
                         let src = run.map_or_else(|| Source::of(SourceKind::Default), |r| source_said(&r.height_source, &sheet));
                         put(
                             &mut store,
@@ -5808,7 +5814,7 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
             }
             // A piece a run is cut into (a stick, fitting, box, strap, wire: Q6592): its
             // elevation from its own body, as the cut wrote it, and current after an edit moved it.
-            "duct" | "pipe" | "conduit" if super::mepatoms::is_atom(e) => {
+            Kind::Duct | Kind::Pipe | Kind::Conduit if super::mepatoms::is_atom(e) => {
                 if let Some((_, z0, z1)) = ext {
                     let vertical = store.get("vertical").is_some_and(|p| p.text() == "true");
                     for (key, p) in super::mepatoms::build::elevation_props(z0, z1, level_z, upf, vertical, &Source::computed()) {
@@ -5819,7 +5825,7 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
             _ => {}
         }
         // A luminaire: its schedule row by its type mark (Q6590).
-        if matches!(super::elemprops::reported_kind(e, kind.clone()).as_str(), "luminaire" | "wall_luminaire" | "light_fixture") {
+        if super::elemprops::reported_kind(e, kind.clone()).is_any(&[Kind::Luminaire, Kind::WallLuminaire, Kind::LightFixture]) {
             lum.fill(&mut store, &sp.mep.fixture_schedule, &no_spec, &doc_order, e.handle, tally);
         }
         if store != before {
@@ -6128,7 +6134,7 @@ struct DoorTag<'a> {
 impl<'a> DoorTags<'a> {
     /// The doors of `work` (by their plan middles: the build moved stacked levels), the plan's
     /// texts (`grid`) and the door schedule (`schedule`; `upf` units per foot).
-    fn assign(d: &Drawing, work: &[(Handle, String)], grid: &TextGrid, schedule: &'a cadaddy_walk3d::Schedule, upf: f64) -> Self {
+    fn assign(d: &Drawing, work: &[(Handle, Kind)], grid: &TextGrid, schedule: &'a cadaddy_walk3d::Schedule, upf: f64) -> Self {
         // The door rows by mark (the first of a mark), so a tag's row is one look-up.
         let mut rows: HashMap<String, &'a cadaddy_walk3d::ScheduleRow> = HashMap::new();
         for r in schedule.rows.iter().filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Door) {
@@ -6139,7 +6145,7 @@ impl<'a> DoorTags<'a> {
         // whatever else is printed near it.
         let doors: Vec<(Handle, Vec2, Option<String>, Option<String>)> = work
             .iter()
-            .filter(|(_, k)| k == "door")
+            .filter(|(_, k)| *k == Kind::Door)
             .filter_map(|(h, _)| {
                 let e = d.model.get(*h)?;
                 let (b, _, _) = extent(d, e)?;
@@ -6327,7 +6333,7 @@ pub(crate) fn panel_heights(s: &mut Session, top_in: f64, doc: &str) -> Result<u
     let mut changes: Vec<(Handle, Props)> = Vec::new();
     // The whole model, as `fill` looks at it (a print set's imported sheets come first).
     for e in d.model.iter().take(MAX_ELEMENTS * 4) {
-        if super::elemprops::element_kind(e).as_deref() != Some("equipment") {
+        if super::elemprops::element_kind(e) != Some(Kind::Equipment) {
             continue;
         }
         let Some(tag) = made(e, "tag").map(|t| t.trim().to_ascii_uppercase()) else { continue };

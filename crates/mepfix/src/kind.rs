@@ -25,10 +25,10 @@ macro_rules! kinds {
             $(#[doc = concat!("`", $t, "`")] $v,)*
             /// A kind a document defines: a legend row's description. Holds the whole text,
             /// `legend:<desc>` ([`Kind::legend`] makes one).
-            Legend(String),
+            Legend(Carried),
             /// A kind the code doesn't name (read from a file, a rule data file or a command's
             /// parameters), carried as its text. Empty: no kind given.
-            Other(String),
+            Other(Carried),
         }
 
         impl Kind {
@@ -47,7 +47,7 @@ macro_rules! kinds {
             pub fn as_str(&self) -> &str {
                 match self {
                     $(Kind::$v => $t,)*
-                    Kind::Legend(t) | Kind::Other(t) => t,
+                    Kind::Legend(t) | Kind::Other(t) => &t.0,
                 }
             }
         }
@@ -59,6 +59,7 @@ kinds! {
     Device = "device",
     Equipment = "equipment",
     Fixture = "fixture",
+    Atom = "atom",
     Unknown = "unknown",
     NotDevice = "not_device",
     Room = "room",
@@ -412,6 +413,17 @@ kinds! {
     ShowerRodWords = "shower rod",
 }
 
+/// The text of a kind the code doesn't name. Only this module makes one ([`Kind::parse`]), so a
+/// [`Kind::Other`] never holds a named kind's text and a match on the named variants is sound.
+#[derive(Clone, Debug)]
+pub struct Carried(String);
+
+impl Carried {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The prefix of a kind a legend row defines.
 pub const LEGEND_PREFIX: &str = "legend:";
 
@@ -444,18 +456,18 @@ impl Kind {
     }
 
     fn carried(text: String) -> Kind {
-        if text.starts_with(LEGEND_PREFIX) { Kind::Legend(text) } else { Kind::Other(text) }
+        if text.starts_with(LEGEND_PREFIX) { Kind::Legend(Carried(text)) } else { Kind::Other(Carried(text)) }
     }
 
     /// The kind a legend row's description defines (`legend:<desc>`).
     pub fn legend(desc: &str) -> Kind {
-        Kind::Legend(format!("{LEGEND_PREFIX}{desc}"))
+        Kind::Legend(Carried(format!("{LEGEND_PREFIX}{desc}")))
     }
 
     /// A legend kind's description (the text after `legend:`).
     pub fn legend_desc(&self) -> Option<&str> {
         match self {
-            Kind::Legend(t) => t.strip_prefix(LEGEND_PREFIX),
+            Kind::Legend(t) => t.0.strip_prefix(LEGEND_PREFIX),
             _ => None,
         }
     }
@@ -479,7 +491,7 @@ impl Kind {
 impl Default for Kind {
     /// No kind given.
     fn default() -> Self {
-        Kind::Other(String::new())
+        Kind::Other(Carried(String::new()))
     }
 }
 
@@ -542,7 +554,7 @@ impl From<&String> for Kind {
 impl From<Kind> for String {
     fn from(k: Kind) -> Self {
         match k {
-            Kind::Legend(t) | Kind::Other(t) => t,
+            Kind::Legend(t) | Kind::Other(t) => t.0,
             named => named.as_str().to_string(),
         }
     }
@@ -601,8 +613,9 @@ mod tests {
         assert_eq!(Kind::legend("x"), Kind::parse("legend:x"));
         assert!(matches!(Kind::parse("legend:x"), Kind::Legend(_)));
         assert!(Kind::default().is_empty());
-        // Equality goes by the text: a carried copy of a named kind's text is that kind.
-        assert_eq!(Kind::Other("receptacle".into()), Kind::Receptacle);
+        // Equality goes by the text, even for a carried copy of a named kind's text (which only
+        // this module could make).
+        assert_eq!(Kind::Other(Carried("receptacle".into())), Kind::Receptacle);
     }
 
     #[test]

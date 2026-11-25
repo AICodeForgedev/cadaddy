@@ -23,6 +23,7 @@
 //! a side with no room (a wall, or outside the building), is reported.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -181,7 +182,16 @@ fn elements(d: &Drawing, sp: Option<&BuildingSpec>, sheets: &[SheetBox]) -> Vec<
             }),
             _ => prop_text(&store, "number").and_then(|n| tagid::tag_key(&n).or(Some(n.to_ascii_uppercase()))),
         };
-        out.push(Element { handle: Some(e.handle), tag_id: None, kind, level, number, sort: String::new(), at, sheet: sheet_at(sheets, at) });
+        out.push(Element {
+            handle: Some(e.handle),
+            tag_id: None,
+            kind: kind.into(),
+            level,
+            number,
+            sort: String::new(),
+            at,
+            sheet: sheet_at(sheets, at),
+        });
     }
     if let Some(sp) = sp {
         for t in sp.tags.iter().filter(|t| t.id.starts_with("device:")) {
@@ -732,10 +742,10 @@ pub(crate) fn graph_with(s: &mut Session, set: bool, built_only: bool) -> Result
     let (mut reported, mut swung) = (0usize, 0usize);
     let mut listed: Vec<Value> = Vec::new();
     for e in d.model.iter() {
-        if super::elemprops::element_kind(e).as_deref() != Some("door") {
+        if super::elemprops::element_kind(e) != Some(Kind::Door) {
             continue;
         }
-        let store = super::elemprops::effective(e, "door", upf);
+        let store = super::elemprops::effective(e, &Kind::Door, upf);
         let level = prop_text(&store, key::LEVEL);
         let Some((sides, swing_known)) = door_sides(d, e, upf) else { continue };
         let room_at = |p: Vec2| {

@@ -14,6 +14,7 @@
 //! `bim.inventory` lists the marks by sheet, level, kind and status, with the coverage.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -332,11 +333,11 @@ fn elements_by_source(d: &Drawing) -> HashMap<u64, Vec<Made>> {
     for e in d.model.iter() {
         let Some(tags) = super::bimlook::made_tags(e) else { continue };
         let Some(source) = tags.get(2).and_then(|t| u64::from_str_radix(t.value.trim(), 16).ok()).filter(|h| *h != 0) else { continue };
-        let kind = super::elemprops::element_kind(e).or_else(|| tags.first().map(|t| t.value.clone())).unwrap_or_default();
+        let kind = super::elemprops::element_kind(e).or_else(|| tags.first().map(|t| Kind::parse(&t.value))).unwrap_or_default();
         let kind = super::elemprops::reported_kind(e, kind);
         let props = cadaddy_doc::props::read(&e.common.xdata);
         let from = props.get(key::KIND_SOURCE).map(|p| p.text()).unwrap_or_default();
-        out.entry(source).or_default().push((e.handle, kind, from));
+        out.entry(source).or_default().push((e.handle, kind.into(), from));
     }
     out
 }

@@ -15,6 +15,7 @@
 //! the rule's (the breaker's row cited), never a person's; a person's values stay.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::Handle;
@@ -390,7 +391,7 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
     let mut sinks: Vec<([f64; 3], String, Handle)> = Vec::new();
     for (e, base) in super::elemprops::elements(d).take(MAX_ELEMENTS) {
         let store = props::read(&e.common.xdata);
-        if base == "fixture" || base == "plumbing_fixture" {
+        if base == Kind::Fixture || base == Kind::PlumbingFixture {
             let name = format!("{} {} {} {}", text(&store, key::TYPE_MARK), text(&store, "type"), text(&store, "description"), text(&store, "name"))
                 .to_ascii_uppercase();
             let words: BTreeSet<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
@@ -401,16 +402,16 @@ fn run(s: &mut Session, _p: &Value) -> Result<Value> {
             }
             continue;
         }
-        if base != "device" {
+        if base != Kind::Device {
             continue;
         }
         let kind = super::elemprops::reported_kind(e, base.clone());
-        if !tr.kinds.iter().chain(gf.kinds.iter()).any(|k| *k == kind) {
+        if !tr.kinds.iter().chain(gf.kinds.iter()).any(|k| k.as_str() == kind.as_str()) {
             continue;
         }
         let mark = format!("{} {} {}", text(&store, key::TYPE_MARK), text(&store, "type"), text(&store, "description")).to_ascii_uppercase();
         let words: BTreeSet<&str> = mark.split(|c: char| !c.is_ascii_alphanumeric()).collect();
-        let tagged = kind == "gfci_receptacle" || gf.tags.iter().any(|t| words.contains(t.as_str()));
+        let tagged = kind == Kind::GfciReceptacle || gf.tags.iter().any(|t| words.contains(t.as_str()));
         let gb = store.get("gfci_breaker").filter(|p| p.has_value());
         let gfci_breaker = gb.map(|p| p.text().eq_ignore_ascii_case("yes"));
         let breaker_src = gb.map(|p| p.source.clone());

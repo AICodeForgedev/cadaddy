@@ -66,6 +66,7 @@
 //! the room or the mark: a reading aid, never a measurement.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -1340,10 +1341,10 @@ fn built_parts(d: &Drawing, sp: &BuildingSpec, frame: &Frame, area: &Area, reach
             _ => None,
         };
         let mark = super::validate_kind::mark_of(e);
-        let r = kinds.resolve(&kind, mark.as_deref(), Some(e));
+        let r = kinds.resolve(kind.as_str(), mark.as_deref(), Some(e));
         out.push(BuiltPart {
             handle: e.handle.hex(),
-            kind_read: (r.kind != kind).then_some(kind),
+            kind_read: (r.kind != kind.as_str()).then(|| kind.to_string()),
             kind: r.kind,
             kind_from: r.from,
             category: r.category,
@@ -1782,7 +1783,7 @@ fn in_area(
         let mut props: Vec<(String, String)> = Vec::new();
         let mut print_src: Option<Value> = None;
         if let Some(ent) = ent {
-            for (k, pr, _) in super::elemprops::effective(ent, &b.kind, upf).into_iter().take(200) {
+            for (k, pr, _) in super::elemprops::effective(ent, &Kind::parse(&b.kind), upf).into_iter().take(200) {
                 if pr.has_value() {
                     if print_src.is_none() && pr.source.kind == SourceKind::Print {
                         print_src = Some(json!({"sheet": pr.source.doc, "at": pr.source.at.map(pt)}));
@@ -3777,7 +3778,7 @@ fn applied_submittals(d: &Drawing, kinds: &Kinds) -> BTreeMap<String, Applied> {
         if let Some(m) = mark.as_ref().filter(|m| !m.trim().is_empty()) {
             a.marks.insert(m.trim().to_ascii_uppercase());
         }
-        *a.kinds.entry(kinds.resolve(&kind, mark.as_deref(), Some(e)).kind).or_insert(0) += 1;
+        *a.kinds.entry(kinds.resolve(kind.as_str(), mark.as_deref(), Some(e)).kind).or_insert(0) += 1;
     }
     out
 }

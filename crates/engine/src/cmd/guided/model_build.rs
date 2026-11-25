@@ -2,6 +2,7 @@
 
 use super::*;
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// The requirements pass on the built model (Q6619): each object kind's requirements over its
 /// objects, the objects the documents leave open completed by the build's proposals (marked
@@ -1914,13 +1915,13 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         let plain_rows: BTreeSet<&str> = sch.rows.iter().filter(|r| r.electrical.is_empty()).map(|r| r.tag.trim()).collect();
         let on_plumbing = plumbing_sheets(job);
         let others_mark = |dv: &super::readers::ReadDevice| {
-            !dv.kind.starts_with("plumbing")
-                && !dv.kind.contains("equipment")
+            !dv.kind.as_str().starts_with("plumbing")
+                && !dv.kind.as_str().contains("equipment")
                 && (fixture_handles.contains(&dv.handle.to_ascii_uppercase())
                     || (plain_rows.contains(dv.tag.trim()) && on_plumbing.contains(&sheet_key(&dv.sheet))))
         };
         let taken: Vec<(String, String, String)> =
-            all_devices.iter().filter(|dv| others_mark(dv)).map(|dv| (dv.handle.clone(), dv.tag.clone(), dv.kind.clone())).collect();
+            all_devices.iter().filter(|dv| others_mark(dv)).map(|dv| (dv.handle.clone(), dv.tag.clone(), dv.kind.to_string())).collect();
         if !taken.is_empty() {
             all_devices.retain(|dv| !others_mark(dv));
             job.devices.retain(|dv| !others_mark(dv));
@@ -2097,7 +2098,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 let out: Vec<_> = out
                     .into_iter()
                     .filter(|dv| {
-                        if dv.kind != "plumbing fixture" || !outside_shell(shells.as_deref().unwrap_or(&[]), &dv.level, dv.at, upf_dev) {
+                        if dv.kind != Kind::PlumbingFixtureWords || !outside_shell(shells.as_deref().unwrap_or(&[]), &dv.level, dv.at, upf_dev) {
                             return true;
                         }
                         let why = format!(
@@ -2414,7 +2415,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 let mut gone: BTreeMap<usize, usize> = BTreeMap::new();
                 for i in 0..out.len() {
                     let Some(dv) = out.get(i) else { break };
-                    if dv.kind != "plumbing fixture" && dv.kind != "plumbing stack" {
+                    if dv.kind != Kind::PlumbingFixtureWords && dv.kind != Kind::PlumbingStackWords {
                         continue;
                     }
                     let same = |o: &super::readers::ReadDevice| {
@@ -2610,7 +2611,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         // Per mark: the tags the plumbing plans print, and the fixtures that came of them (Q6893).
         if !tags_by_mark.is_empty() {
             let mut placed: BTreeMap<String, usize> = BTreeMap::new();
-            for dv in devices.iter().filter(|dv| dv.kind == "plumbing fixture") {
+            for dv in devices.iter().filter(|dv| dv.kind == Kind::PlumbingFixtureWords) {
                 *placed.entry(dv.tag.clone()).or_default() += 1;
             }
             let mut marks: Vec<&String> = tags_by_mark.keys().chain(placed.keys()).collect();
@@ -2687,7 +2688,8 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             let n = kinds_from_legend(s.doc()?, &legend, &mut devices);
             let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
             for dv in &devices {
-                *kinds.entry(if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.clone() }).or_default() += 1;
+                *kinds.entry(if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.to_string() }).or_default() +=
+                    1;
             }
             progress_line(&format!(
                 "  device kinds from the legends: {} symbols in {} rows; {n} devices took theirs; by kind {kinds:?}",
@@ -2760,7 +2762,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         }
         // The stacks are pipes through the storey, not devices.
         let (stacks, mut devices): (Vec<super::readers::ReadDevice>, Vec<super::readers::ReadDevice>) =
-            devices.into_iter().partition(|dv| dv.kind == "plumbing stack");
+            devices.into_iter().partition(|dv| dv.kind == Kind::PlumbingStackWords);
         if !stacks.is_empty()
             && let Ok((mut sp, true)) = super::bspec::current(s, "bim_build")
         {
@@ -5226,7 +5228,7 @@ pub(super) struct SprinklerFa {
 
 /// What a read device is: its sheet's or legend's kind, else its mark's.
 pub(crate) fn device_kind_of(dv: &super::readers::ReadDevice) -> &str {
-    if dv.kind.is_empty() { super::readers::device_kind(&dv.tag) } else { &dv.kind }
+    if dv.kind.is_empty() { super::readers::device_kind(&dv.tag) } else { dv.kind.as_str() }
 }
 
 /// What the readers decided about each mark (by handle): the device census again (each symbol's
@@ -6309,7 +6311,7 @@ pub(super) fn architect_objects_step(
                     at: x.at,
                     sheet: x.sheet.clone(),
                     level: x.level.clone(),
-                    kind: build.kind.clone(),
+                    kind: build.kind.clone().into(),
                     kind_source: format!("{} legend: {}", x.sheet, x.what),
                     ifc_class: build.ifc.clone(),
                     derived: format!(

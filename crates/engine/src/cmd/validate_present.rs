@@ -24,6 +24,7 @@
 //! the job's placing code; it reads what the job stored.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::BTreeSet;
 
 use cadaddy_doc::Drawing;
@@ -289,7 +290,12 @@ fn job_symbols(d: &Drawing) -> Vec<(String, String, String, [f64; 2])> {
         one_fixture_per_spot(&read, super::guided::SAME_FIXTURE_FT * super::elemprops::units_per_foot(d))
             .into_iter()
             .map(|dv| {
-                (if dv.kind.trim().is_empty() { "device".to_string() } else { dv.kind.clone() }, dv.tag.trim().to_string(), dv.sheet.clone(), dv.at)
+                (
+                    if dv.kind.as_str().trim().is_empty() { Kind::Device.to_string() } else { dv.kind.to_string() },
+                    dv.tag.trim().to_string(),
+                    dv.sheet.clone(),
+                    dv.at,
+                )
             })
             .collect();
     let mep = job.get("mep");

@@ -15,6 +15,7 @@
 //! schedules, the breakers the model's.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cadaddy_doc::props::{self, Prop, Props, Source, SourceKind};
@@ -64,7 +65,7 @@ fn lookup(d: &Drawing) -> Lookup {
             }
             continue;
         }
-        if super::elemprops::element_kind(e).as_deref() == Some("equipment")
+        if super::elemprops::element_kind(e) == Some(Kind::Equipment)
             && let Some(t) = super::bimlook::made_tag(e, "tag").map(str::trim).filter(|t| !t.is_empty())
         {
             gear.entry(t.to_ascii_uppercase()).or_insert(e.handle);

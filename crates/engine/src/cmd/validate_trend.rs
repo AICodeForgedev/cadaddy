@@ -424,7 +424,7 @@ fn element_kinds(m: &mut BTreeMap<String, f64>, d: &cadaddy_doc::Drawing) {
     for e in d.model.iter().take(MAX_ENTITIES) {
         if let Some(k) = super::elemprops::element_kind(e) {
             let k = super::elemprops::reported_kind(e, k);
-            add(&mut by, format!("elements.{}", part(&k)), 1.0);
+            add(&mut by, format!("elements.{}", part(k.as_str())), 1.0);
         }
     }
     put(m, "elements.total", by.values().sum());

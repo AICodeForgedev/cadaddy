@@ -459,7 +459,7 @@ impl Marks {
             .iter()
             .take(MAX_SCAN)
             .filter(|e| super::wallgen::made_as(e).is_some())
-            .filter(|e| super::elemprops::element_kind(e).is_some_and(|k| kinds.iter().any(|w| w.eq_ignore_ascii_case(&k))));
+            .filter(|e| super::elemprops::element_kind(e).is_some_and(|k| kinds.iter().any(|w| w.eq_ignore_ascii_case(k.as_str()))));
         for e in symbols.take(MAX_LABELS).chain(built).chain(texts) {
             if n >= MAX_LABELS {
                 break;

@@ -19,6 +19,7 @@
 //! `PDF-UNDERLAY <sheet>` layer.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_2;
 
@@ -433,7 +434,7 @@ fn generate_device_plan(d: &mut Drawing, el: &ModelElement, level: &str, counts:
 /// The shared library's drawing a device is shown with (its `symbol_shown_as`, Q6484), and its
 /// quarter turn.
 fn library_symbol(d: &Drawing, e: &Entity) -> Option<(Vec<super::symtable::Stroke>, u8)> {
-    let props = super::elemprops::effective(e, "device", super::elemprops::units_per_foot(d));
+    let props = super::elemprops::effective(e, &Kind::Device, super::elemprops::units_per_foot(d));
     let get = |key: &str| props.iter().find(|(k, p, _)| k.eq_ignore_ascii_case(key) && p.has_value()).map(|(_, p, _)| p.text());
     let name = get("symbol_shown_as")?;
     let turn = get("symbol_turn").and_then(|t| t.trim().parse::<u8>().ok()).unwrap_or(0);

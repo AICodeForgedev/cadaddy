@@ -2,6 +2,7 @@
 
 use super::*;
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// A view of a typical room or of one room (stamped into its rooms, not placed as a part of the
 /// floor): its title names one of the job's room types (the words of a name several rooms carry:
@@ -1265,7 +1266,7 @@ pub(super) fn symbol_insert(d: &cadaddy_doc::Drawing, h: cadaddy_doc::Handle) ->
 /// Whether a read "receptacle" is a circuit or panel name in a keynote's box (its number drawn in
 /// it): its symbol block is a plain box ([`plain_box`]; `shapes` caches each block's answer).
 pub(super) fn keynote_receptacle(d: &cadaddy_doc::Drawing, dv: &super::readers::ReadDevice, shapes: &mut BTreeMap<String, bool>) -> bool {
-    if dv.kind != "receptacle" {
+    if dv.kind != Kind::Receptacle {
         return false;
     }
     let Some(cadaddy_doc::EntityKind::Insert(ins)) = cadaddy_doc::Handle::parse_hex(&dv.handle).and_then(|h| d.model.get(h)).map(|e| &e.kind) else {

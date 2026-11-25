@@ -1306,7 +1306,11 @@ pub(crate) fn documents_pass(devices: &[super::readers::ReadDevice]) -> Value {
         let mut missing = 0usize;
         let mut sample: Vec<String> = Vec::new();
         for d in devices.iter().take(MAX_OBJECTS) {
-            let kind = if d.kind.trim().is_empty() { super::readers::device_kind(&d.tag).to_string() } else { d.kind.to_ascii_lowercase() };
+            let kind = if d.kind.as_str().trim().is_empty() {
+                super::readers::device_kind(&d.tag).to_string()
+            } else {
+                d.kind.as_str().to_ascii_lowercase()
+            };
             let fits = if luminaire(&kind) {
                 kinds.iter().any(|k| k == "light_fixture")
             } else {

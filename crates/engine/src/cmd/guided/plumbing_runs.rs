@@ -2,6 +2,7 @@
 
 use super::*;
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 
 /// One unit type's plumbing set (Q6317): its rooms and the bath fixtures by kind most of them hold.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -73,7 +74,7 @@ pub(super) fn unit_plumbing_check(
     let (types, _) = room_types(&rooms);
     let fixtures: Vec<(&super::readers::ReadDevice, String)> = devices
         .iter()
-        .filter(|dv| dv.kind == "plumbing fixture")
+        .filter(|dv| dv.kind == Kind::PlumbingFixtureWords)
         .filter_map(|dv| {
             let name = names.get(dv.tag.trim())?;
             Some((dv, super::fixturefit::family_of(rules, name)?.1.fixture.clone()))
@@ -833,7 +834,7 @@ pub(super) fn infer_missing_water(
     // Each floor with fixtures, by its storey, named as its runs name it where it has no water
     // plan, else as the building's levels do (else its runs, else its fixtures).
     let mut floors: BTreeMap<String, (String, bool)> = BTreeMap::new();
-    for d in devices.iter().filter(|d| d.kind == "plumbing fixture") {
+    for d in devices.iter().filter(|d| d.kind == Kind::PlumbingFixtureWords) {
         let key = storey_key(&d.level);
         if floors.contains_key(&key) {
             continue;
@@ -859,7 +860,7 @@ pub(super) fn infer_missing_water(
         let mut drain_points: Vec<[f64; 2]> = Vec::new();
         let fixtures: Vec<super::waterfill::Fixture> = devices
             .iter()
-            .filter(|d| d.kind == "plumbing fixture" && storey_key(&d.level) == *key)
+            .filter(|d| d.kind == Kind::PlumbingFixtureWords && storey_key(&d.level) == *key)
             .filter(|d| match fp.outside_ft(&d.level, d.at) {
                 Some(ft) => {
                     if outside.len() < MAX_OUTSIDE_LISTED {
@@ -3023,7 +3024,7 @@ pub(super) fn numbered_marks_off_fixtures(
     devices
         .iter()
         .enumerate()
-        .filter(|(_, dv)| dv.kind == "plumbing fixture" && cadaddy_mepfix::fixture_schedule::is_numbered_tag(&dv.tag))
+        .filter(|(_, dv)| dv.kind == Kind::PlumbingFixtureWords && cadaddy_mepfix::fixture_schedule::is_numbered_tag(&dv.tag))
         .filter_map(|(i, dv)| {
             let fit = fits.iter().find(|f| f.handle.eq_ignore_ascii_case(&dv.handle) && near(&f.at, &dv.at))?;
             (fit.provenance != "drawn" && drawn_levels.contains(fit.level.as_str())).then(|| {

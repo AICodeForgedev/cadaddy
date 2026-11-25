@@ -6,6 +6,7 @@
 
 use cadaddy_mepfix::duct_reader::{self, DuctNetwork};
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use cadaddy_mepfix::printset::{self as mep_printset, PrintSetProject};
 use cadaddy_walk3d::{DuctType, MepEquipment, MepKind, MepRun, MepSystem, MepTerminal};
 use serde_json::{Value, json};
@@ -198,7 +199,7 @@ fn current_plan(s: &Session, level: Option<&str>) -> Result<Option<(super::print
                 level: name.clone(),
                 circuit: f(key::CIRCUIT),
                 handle: f("symbol"),
-                kind: t.kind.clone(),
+                kind: Kind::parse(&t.kind),
                 leg: f(key::SWITCH_LEG),
                 room: String::new(),
                 aff_in: None,
@@ -1640,8 +1641,8 @@ pub struct ReadDevice {
     pub handle: String,
     /// What kind of device the model says it is (`receptacle`), when it says; empty: what its
     /// tag says ([`device_kind`]).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub kind: String,
+    #[serde(default, skip_serializing_if = "Kind::is_empty")]
+    pub kind: Kind,
     /// A switch's or sensor's leg: the lower-case letter of the fixtures it controls.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub leg: String,
@@ -1751,7 +1752,7 @@ impl ReadDevice {
     /// alone, whose `tag` is only its kind's name (`RECEPTACLE`, `DATA_OUTLET`), printed nowhere.
     pub fn printed_mark(&self) -> Option<&str> {
         let tag = self.tag.trim();
-        let kind_name = self.symbol.is_some() && tag.eq_ignore_ascii_case(self.kind.trim());
+        let kind_name = self.symbol.is_some() && tag.eq_ignore_ascii_case(self.kind.as_str().trim());
         (!tag.is_empty() && !kind_name).then_some(tag)
     }
 }
@@ -1812,8 +1813,8 @@ pub struct FireAlarmFacts {
     pub design: String,
     /// The device its legend row names (`fire_alarm.shop_kinds`: `monitor_module`,
     /// `door_holder`; Q6691); empty for a notification appliance.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub kind: String,
+    #[serde(default, skip_serializing_if = "Kind::is_empty")]
+    pub kind: Kind,
 }
 
 /// A switch designation printed by a switch symbol, as (tag, leg): `D,b` a dimmer (`SD`) on leg
@@ -1949,7 +1950,7 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         }
         // What its sheet or its submittal says it is (a fire alarm plan's `S`, a luminaire), else
         // what its mark says. A luminaire and a fire alarm detector are on the ceiling.
-        let read = dv.kind.trim();
+        let read = dv.kind.as_str().trim();
         let luminaire = matches!(read, "luminaire" | "wall luminaire");
         // A luminaire is a `device` element whatever another device its mark usually is (an `S`
         // the set's fixture schedule lists is no switch): its `device_kind` says luminaire.
@@ -1979,7 +1980,7 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         let detector = read == "fire alarm device"
             && up.chars().count() <= 2
             && up.starts_with(['S', 'H', 'D'])
-            && dv.fire_alarm.as_ref().is_none_or(|f| f.kind.is_empty() || f.kind.ends_with("detector"));
+            && dv.fire_alarm.as_ref().is_none_or(|f| f.kind.is_empty() || f.kind.as_str().ends_with("detector"));
         // A luminaire its plan draws only as the junction box it connects at is built into
         // casework or millwork: there, not at the ceiling, its connection said (Q6354).
         let casework = luminaire && !dv.connection.trim().is_empty();

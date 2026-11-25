@@ -690,8 +690,8 @@ fn part_names(e: &Entity) -> Vec<String> {
     let Some(part) = wallgen::made_as(e) else { return Vec::new() };
     let mut out = vec![part.to_ascii_lowercase()];
     if let Some(kind) = super::elemprops::element_kind(e) {
-        out.push(kind.to_ascii_lowercase());
-        out.push(super::elemprops::reported_kind(e, kind).to_ascii_lowercase());
+        out.push(kind.as_str().to_ascii_lowercase());
+        out.push(super::elemprops::reported_kind(e, kind).as_str().to_ascii_lowercase());
     }
     if part == super::hoistway::PIT || part == super::hoistway::OVERRUN || super::bimlook::made_tag(e, "hoistway").is_some() {
         out.push("hoistway".into());

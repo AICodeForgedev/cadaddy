@@ -28,6 +28,7 @@
 //! `baseline`, a gate that fails when a kind's required-field fill drops.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -306,8 +307,8 @@ impl ValueCheck {
     /// Why `value` cannot be property `key` of element `e` (of kind `base`, as
     /// [`super::elemprops::element_kind`] names it), by the field of its form that holds `key`:
     /// `None` when it can, or when no field holds the key.
-    pub fn refuses(&mut self, e: &Entity, base: &str, key: &str, value: &Value) -> Option<String> {
-        let kind = form_kind(e, base.to_string());
+    pub fn refuses(&mut self, e: &Entity, base: &Kind, key: &str, value: &Value) -> Option<String> {
+        let kind = form_kind(e, base.clone());
         let form = form_of(&self.store, &kind, &self.templates, &mut self.made);
         form.field(key).and_then(|f| f.refuses(value)).map(|why| format!("{why} on {kind}'s form"))
     }
@@ -607,9 +608,9 @@ pub fn template_for<'a>(ts: &'a [Template], kind: &str) -> Option<&'a Template> 
 
 /// The kind of form an element takes: a device's own kind (`receptacle`), a scheduled
 /// equipment's or terminal's kind (`ptac`, `grille`), else the model's kind.
-pub fn form_kind(e: &Entity, base: String) -> String {
+pub fn form_kind(e: &Entity, base: Kind) -> String {
     let k = super::elemprops::reported_kind(e, base);
-    if matches!(k.as_str(), "equipment" | "fixture" | "plumbing_fixture" | "device")
+    if k.is_any(&[Kind::Equipment, Kind::Fixture, Kind::PlumbingFixture, Kind::Device])
         && let Some(part) = super::bimlook::made_tag(e, "part")
     {
         let p = part.trim().to_ascii_lowercase();
@@ -617,7 +618,7 @@ pub fn form_kind(e: &Entity, base: String) -> String {
             return norm_kind(x);
         }
     }
-    norm_kind(&k)
+    norm_kind(k.as_str())
 }
 
 /// A value's status.
@@ -677,7 +678,7 @@ fn value_status(p: &Prop) -> (Status, Option<String>) {
 
 /// An element's values: its properties (stored and computed) and what the model says of it
 /// (its kind, where it is, the sheet object it came from).
-pub fn values(d: &Drawing, e: &Entity, base: &str, kind: &str, upf: f64) -> Vec<(String, Prop)> {
+pub fn values(d: &Drawing, e: &Entity, base: &Kind, kind: &str, upf: f64) -> Vec<(String, Prop)> {
     let mut out: Vec<(String, Prop)> =
         super::elemprops::effective(e, base, upf).into_iter().filter(|(_, p, _)| p.has_value()).map(|(k, p, _)| (k, p)).collect();
     let has = |out: &[(String, Prop)], k: &str| out.iter().any(|(q, _)| q.eq_ignore_ascii_case(k));

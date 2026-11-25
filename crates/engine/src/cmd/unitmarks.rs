@@ -26,6 +26,7 @@
 //! holds the reading; the job gives it the views, their lettering and linework, the devices
 //! already read and the legend's rows.
 
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::EntityKind;
@@ -916,7 +917,7 @@ const LINE_DY_H: f64 = 0.5;
 
 /// A read device's kind: the one read, else what its tag says.
 pub(crate) fn kind_of(dv: &ReadDevice) -> String {
-    if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.clone() }
+    if dv.kind.is_empty() { super::readers::device_kind(&dv.tag).to_string() } else { dv.kind.to_string() }
 }
 
 /// A symbol drawn in a view: where its middle is, its size, the kind and IFC class it is and
@@ -975,7 +976,7 @@ pub(crate) fn read_view(view: &View, symbols: &[Symbol], marks: &Marks) -> Vec<R
         at: [at.x, at.y],
         sheet: view.sheet.to_string(),
         level: view.level.to_string(),
-        kind: kind.to_string(),
+        kind: Kind::parse(kind),
         kind_source: why.to_string(),
         ..ReadDevice::default()
     };

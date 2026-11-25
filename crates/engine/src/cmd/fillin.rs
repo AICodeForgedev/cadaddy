@@ -15,6 +15,7 @@
 //! devices to a panel, terminals to a duct.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use cadaddy_doc::props::{self, Prop};
@@ -164,7 +165,7 @@ pub(crate) fn built_fixtures(sp: &BuildingSpec, read: &[super::readers::ReadDevi
         })
         .collect();
     let n_tags = out.len();
-    for d in read.iter().filter(|d| d.kind == "plumbing fixture").take(MAX_ITEMS * 5) {
+    for d in read.iter().filter(|d| d.kind == Kind::PlumbingFixtureWords).take(MAX_ITEMS * 5) {
         let standing =
             out.iter().take(n_tags).any(|(l, _, p)| super::guided::same_storey(l, &d.level) && (p[0] - d.at[0]).hypot(p[1] - d.at[1]) <= upf);
         if !standing {

@@ -375,7 +375,7 @@ pub(super) fn doc_objects_step(
                 if let Some(row) = scheduled.as_ref().and_then(|m| schedule.get(m)) {
                     ty = format!("{ty} {row}");
                 }
-                if !r.classes.iter().any(|c| dob::is_class(c, &kind, &ty)) {
+                if !r.classes.iter().any(|c| dob::is_class(c, kind.as_str(), &ty)) {
                     return None;
                 }
                 let level = super::elemprops::level_of(e)?;
@@ -391,7 +391,7 @@ pub(super) fn doc_objects_step(
                         .find(|t| !t.is_empty() && t.len() <= r.legend_code_chars.max(1) + 2 && !t.contains(' '))
                         .unwrap_or_default()
                 });
-                Some((kind, ty, level, b.center() - super::bspec::stacked_by(e), mark))
+                Some((kind.to_string(), ty, level, b.center() - super::bspec::stacked_by(e), mark))
             })
             .take(200_000)
             .collect()
@@ -859,7 +859,7 @@ pub(super) fn doc_objects_step(
             .take(2_000_000)
             .filter_map(|e| {
                 let kind = super::elemprops::element_kind(e)?;
-                if !super::elemprops::reported_kind(e, kind).to_ascii_lowercase().contains("receptacle") {
+                if !super::elemprops::reported_kind(e, kind).as_str().to_ascii_lowercase().contains("receptacle") {
                     return None;
                 }
                 let level = super::elemprops::level_of(e)?;
@@ -1905,7 +1905,7 @@ pub(super) fn model_hosts(
             continue;
         }
         let Some(kind) = super::elemprops::element_kind(e) else { continue };
-        let kind = super::elemprops::reported_kind(e, kind).to_ascii_lowercase();
+        let kind = super::elemprops::reported_kind(e, kind).as_str().to_ascii_lowercase();
         if dob::is_run_kind(&kind) || r.host_not_kinds.iter().any(|k| k.eq_ignore_ascii_case(&kind)) {
             continue;
         }

@@ -29,6 +29,7 @@
 //! - `view.fidelity.report {width?, height?, room?}`: what each tier holds and draws, measured.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -376,7 +377,11 @@ pub fn facts(d: &Drawing, e: &Entity, upf: f64) -> Option<Facts> {
     let atom_kind = prop("atom").or_else(|| made("part").and_then(|p| p.strip_prefix("atom:").map(str::to_string)));
     let kind = match &atom_kind {
         Some(k) => k.to_ascii_lowercase(),
-        None => super::elemprops::element_kind(e).map(|k| super::elemprops::reported_kind(e, k)).unwrap_or_else(|| part.clone()).to_ascii_lowercase(),
+        None => super::elemprops::element_kind(e)
+            .map(|k| super::elemprops::reported_kind(e, k))
+            .unwrap_or_else(|| Kind::parse(&part))
+            .as_str()
+            .to_ascii_lowercase(),
     };
     let mut text = [
         Some(kind.clone()),
