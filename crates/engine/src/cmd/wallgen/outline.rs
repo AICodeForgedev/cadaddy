@@ -56,8 +56,9 @@ pub(super) fn building(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64
 /// labels open to the storey under it (each label's insertion point, and the plan's other lines
 /// that may edge such a space: a guardrail, a slab edge, centreline ends, sheet units, which are
 /// no walls); its rooms (traced outlines, sheet units: each has floor under it, Q6879); its
-/// window panes (centreline ends and thickness: no way into a space); and the tread lines of the
-/// stair flights going down from it (none on the lowest storey: no floor over them).
+/// window panes (centreline ends and thickness: no way into a space); the tread lines of the
+/// stair flights going down from it (none on the lowest storey: no floor over them); and whether
+/// it is a deck in a storey (a mezzanine: its floor is its rooms and the spaces open to them).
 #[derive(Clone, Copy, Default)]
 pub(super) struct PlateHints<'a> {
     pub at: &'a [Vec2],
@@ -65,6 +66,7 @@ pub(super) struct PlateHints<'a> {
     pub rooms: &'a [Vec<Vec2>],
     pub panes: &'a [(Vec2, Vec2, f64)],
     pub flights: &'a [(Vec2, Vec2)],
+    pub deck: bool,
 }
 
 /// What [`building_open`] did with the spaces labelled open to below, the rooms and the spaces
@@ -406,7 +408,9 @@ fn plate_with(
             // The storey's floor (Q6879): its rooms all on it, the spaces closed off from it and
             // the strips hung off its faces not.
             fill = with_rooms(fill, fills.get(pick + 1..).unwrap_or_default(), &wall, g, upf, open.rooms, tally);
-            fill = less_closed(fill, &wall, g, upf, open, tally);
+            if open.deck {
+                fill = less_closed(fill, &wall, g, upf, open, tally);
+            }
             fill = trimmed(fill, g, upf, tally);
             fill = less_flights(fill, &wall, g, upf, open.flights, tally);
         }
@@ -700,7 +704,9 @@ fn with_rooms(mut fill: Vec<bool>, wider: &[Vec<bool>], wall: &[bool], g: Grid, 
             .copied()
             .filter(|&k| {
                 let (i, j) = (k % nx, k / nx);
-                [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)].iter().any(|&(a, b)| a >= nx || b >= ny || !inside.contains(&(b * nx + a)))
+                [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)]
+                    .iter()
+                    .any(|&(a, b)| a >= nx || b >= ny || !inside.contains(&(b * nx + a)))
             })
             .collect();
         let walled = edge.iter().filter(|k| near_wall.get(**k) == Some(&true)).count();
@@ -732,14 +738,15 @@ fn with_rooms(mut fill: Vec<bool>, wider: &[Vec<bool>], wall: &[bool], g: Grid, 
     fill
 }
 
-/// `fill` less the spaces on it closed off from the rest and hung off its outside (Q6879): no gap
-/// of [`CLOSED_GAP_FT`] or more in their walls (window panes, `hints.panes`, count as wall) leads
-/// into them from the building or the outside, no room (`hints.rooms`, half its cells) or
-/// open-to-below label is in them, and more than [`CLOSED_OUT_SHARE`] of what lies past their
-/// walls is off the plate: a low roof a mezzanine's plan draws beside it, a canopy's or a frame's
-/// outline. A shaft or chase inside the building keeps its floor, and none bigger than
-/// [`MAX_CLOSED_SHARE`] of the plate goes (the building's own rooms, cut up by linework read as
-/// walls). The walls round a space left out go with it where no floor kept is beside them.
+/// A deck's `fill` (a mezzanine's, Q6879: its rooms and the spaces open to them) less the spaces
+/// on it closed off from the rest and hung off its outside: no gap of [`CLOSED_GAP_FT`] or more in
+/// their walls (window panes, `hints.panes`, count as wall) leads into them from the deck or the
+/// outside, no room (`hints.rooms`, half its cells) or open-to-below label is in them, and more
+/// than [`CLOSED_OUT_SHARE`] of what lies past their walls is off the plate: a low roof the
+/// mezzanine's plan draws beside it, a box round the storey's own walls. A shaft or chase inside
+/// keeps its floor, and none bigger than [`MAX_CLOSED_SHARE`] of the plate goes (the deck's own
+/// rooms, cut up by linework read as walls). The walls round a space left out go with it where no
+/// floor kept is beside them. (A storey's closed tower or shaft is its floor still.)
 fn less_closed(mut fill: Vec<bool>, wall: &[bool], g: Grid, upf: f64, hints: &PlateHints, tally: &mut OpenTally) -> Vec<bool> {
     let Grid { nx, ny, cell, origin } = g;
     let panes: Vec<(Vec2, Vec2, f64)> = hints.panes.iter().take(MAX_OPEN_EDGES).copied().collect();
@@ -3050,7 +3057,12 @@ mod tests {
     /// plan's linework never made a wall.
     fn back_of_house() -> Vec<(Vec2, Vec2, f64)> {
         let mut walls = ring(&[(0.25, 0.25), (59.75, 0.25), (59.75, 39.75), (0.25, 39.75)]);
-        walls.extend([wall((0.25, 10.0), (-12.0, 10.0)), wall((0.25, 30.0), (-12.0, 30.0)), wall((-12.0, 10.0), (-12.0, 15.5)), wall((-12.0, 24.5), (-12.0, 30.0))]);
+        walls.extend([
+            wall((0.25, 10.0), (-12.0, 10.0)),
+            wall((0.25, 30.0), (-12.0, 30.0)),
+            wall((-12.0, 10.0), (-12.0, 15.5)),
+            wall((-12.0, 24.5), (-12.0, 30.0)),
+        ]);
         // Its door into the building.
         walls.retain(|(a, b, _)| !(a.x.abs() < 6.0 && b.x.abs() < 6.0));
         walls.extend([wall((0.25, 0.25), (0.25, 18.0)), wall((0.25, 21.0), (0.25, 39.75))]);
@@ -3077,7 +3089,10 @@ mod tests {
         assert!((sf(&plate) - want).abs() < 0.02 * want, "{} sf, want {want}", sf(&plate));
         // A room on the plate already, or one in the outside (no wider gap closes round it), adds
         // nothing.
-        let elsewhere = [outline_ft(&[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)]), outline_ft(&[(70.0, 0.0), (80.0, 0.0), (80.0, 10.0), (70.0, 10.0)])];
+        let elsewhere = [
+            outline_ft(&[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)]),
+            outline_ft(&[(70.0, 0.0), (80.0, 0.0), (80.0, 10.0), (70.0, 10.0)]),
+        ];
         let (p, t) = building_open(&walls, lo, hi, 12.0, &PlateHints { rooms: &elsewhere, ..PlateHints::default() });
         assert_eq!(t.rooms_added, 0, "{t:?}");
         assert!((sf(&p.unwrap()) - sf(&plain)).abs() < 1.0);
@@ -3104,13 +3119,14 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_box_hung_off_the_outside_is_no_floor() {
+    fn a_closed_box_hung_off_a_mezzanine_is_no_floor() {
         // Q6879: a mezzanine plan draws the low roof beside it (a closed outline of walls, no door,
         // no room): it was floored. A 40' × 60' deck with a 30' × 10' box on its north side.
         let mut walls = ring(&[(0.25, 0.25), (39.75, 0.25), (39.75, 59.75), (0.25, 59.75)]);
         walls.extend([wall((0.25, 59.75), (0.25, 69.75)), wall((0.25, 69.75), (30.0, 69.75)), wall((30.0, 69.75), (30.0, 59.75))]);
         let (lo, hi) = faces(&walls);
-        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &PlateHints::default());
+        let deck = PlateHints { deck: true, ..PlateHints::default() };
+        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &deck);
         let plate = plate.unwrap();
         assert_eq!((tally.closed, tally.rooms_added), (1, 0), "{tally:?}");
         assert!(covered(&plate, 1.0, 61.0, 29.0, 69.0) < 0.02, "the box is no floor: {tally:?}");
@@ -3121,22 +3137,26 @@ mod tests {
         assert!((sf(&plate) - want).abs() < 0.02 * want, "{} sf, want {want}", sf(&plate));
         // With a room in it, a door into it (a 3' gap) or a window pane across a gap into it, …
         let room = [outline_ft(&[(1.0, 60.5), (29.5, 60.5), (29.5, 69.5), (1.0, 69.5)])];
-        let (p, t) = building_open(&walls, lo, hi, 12.0, &PlateHints { rooms: &room, ..PlateHints::default() });
+        let (p, t) = building_open(&walls, lo, hi, 12.0, &PlateHints { rooms: &room, ..deck });
         assert!(t.closed == 0 && covered(&p.unwrap(), 1.0, 61.0, 29.0, 69.0) > 0.98, "a room's box is floor: {t:?}");
         let mut door = walls.clone();
         door.retain(|(a, b, _)| !(a.y == 59.75 * 12.0 && b.y == 59.75 * 12.0));
         door.extend([wall((0.25, 59.75), (10.0, 59.75)), wall((13.0, 59.75), (39.75, 59.75))]);
-        let (p, t) = building_open(&door, lo, hi, 12.0, &PlateHints::default());
+        let (p, t) = building_open(&door, lo, hi, 12.0, &deck);
         assert!(t.closed == 0 && covered(&p.unwrap(), 1.0, 61.0, 29.0, 69.0) > 0.98, "a door's box is floor: {t:?}");
         let pane = [(Vec2::new(10.0 * 12.0, 59.75 * 12.0), Vec2::new(13.0 * 12.0, 59.75 * 12.0), 6.0)];
-        let (p, t) = building_open(&door, lo, hi, 12.0, &PlateHints { panes: &pane, ..PlateHints::default() });
+        let (p, t) = building_open(&door, lo, hi, 12.0, &PlateHints { panes: &pane, ..deck });
         assert!(t.closed == 1 && covered(&p.unwrap(), 1.0, 61.0, 29.0, 69.0) < 0.02, "a window is no way in: {t:?}");
         // … and a shaft inside the building (closed, no door) keeps its floor.
         let mut shaft = ring(&[(0.25, 0.25), (39.75, 0.25), (39.75, 59.75), (0.25, 59.75)]);
         shaft.extend(ring(&[(15.0, 25.0), (21.0, 25.0), (21.0, 31.0), (15.0, 31.0)]));
         let (lo, hi) = faces(&shaft);
-        let (p, t) = building_open(&shaft, lo, hi, 12.0, &PlateHints::default());
+        let (p, t) = building_open(&shaft, lo, hi, 12.0, &deck);
         assert!(t.closed == 0 && covered(&p.unwrap(), 16.0, 26.0, 20.0, 30.0) > 0.99, "{t:?}");
+        // A storey (no deck): its closed tower off the face is its floor still.
+        let (lo, hi) = faces(&walls);
+        let (p, t) = building_open(&walls, lo, hi, 12.0, &PlateHints::default());
+        assert!(t.closed == 0 && covered(&p.unwrap(), 1.0, 61.0, 29.0, 69.0) > 0.98, "{t:?}");
     }
 
     #[test]

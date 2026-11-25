@@ -621,7 +621,8 @@ pub(crate) fn build(s: &mut Session, g: &WallGen) -> Result<Value> {
 /// Whether a room's name is an outdoor space's (rule data `levels.outdoor_room_words`, a word of
 /// the name: `UPPER PATIO`, `TERRACE 210`): its slab is its own, never the storey's floor.
 pub(crate) fn outdoor_room(name: &str) -> bool {
-    let words: Vec<String> = name.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let words: Vec<String> =
+        name.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
     cadaddy_mepfix::wordrules::words("levels.outdoor_room_words").iter().any(|w| words.iter().any(|x| x.eq_ignore_ascii_case(w)))
 }
 
@@ -782,7 +783,8 @@ pub(crate) fn build_with_progress(
         // A flight going down from an upper floor is an opening in it; the lowest stands on its.
         let upper = scene.levels.get(*si).is_some_and(|l| l.elevation_ft > lowest + 1e-6);
         let flights: &[(Vec2, Vec2)] = if upper { &pl.treads } else { &[] };
-        let open = outline::PlateHints { at, edges, rooms: &level_rooms, panes: &panes, flights };
+        let open =
+            outline::PlateHints { at, edges, rooms: &level_rooms, panes: &panes, flights, deck: cadaddy_walk3d::levels::is_mezzanine(level_name) };
         let (plate, tally) = outline::building_open(&walls, lo, hi, upf, &open);
         if let Some(level) = scene.levels.get(*si) {
             if tally.rooms_added > 0 {
@@ -793,7 +795,7 @@ pub(crate) fn build_with_progress(
             }
             if tally.closed > 0 {
                 notes.push(format!(
-                    "{}: {} closed space(s) ({} sq ft) with no way in, no room in them and mostly the outside past their walls left out of its floor (a low roof drawn beside a mezzanine, a canopy's or a frame's outline: not the building's).",
+                    "{}: {} closed space(s) ({} sq ft) with no way in, no room in them and mostly the outside past their walls left out of the mezzanine's floor (its floor is its rooms and the spaces open to them: a low roof drawn beside it is none).",
                     level.name, tally.closed, tally.closed_sf
                 ));
             }
@@ -967,7 +969,8 @@ pub(crate) fn build_with_progress(
             if plates.get(si).is_some_and(|o| share_on_plate(o, &r.outline, upf) >= OUTDOOR_ON_FLOOR) {
                 continue;
             }
-            if !(cadaddy_geom::shoelace(&r.outline).abs() <= floor_area) {
+            let area = cadaddy_geom::shoelace(&r.outline).abs();
+            if !area.is_finite() || area > floor_area {
                 leaked.push(r.name.clone());
                 continue;
             }
@@ -976,9 +979,14 @@ pub(crate) fn build_with_progress(
             let name: String = r.name.replace(':', " -").chars().take(100).collect();
             let mut xdata = tag(Part::Floor, &level.name, Handle(0));
             xdata.extend(
-                ["floor:slab".to_string(), format!("thick_in:{}", (t / upf * 12.0 * 1000.0).round() / 1000.0), "thick_from:default".to_string(), format!("outdoor:{name}")]
-                    .into_iter()
-                    .map(|value| RawTag { code: 1000, value }),
+                [
+                    "floor:slab".to_string(),
+                    format!("thick_in:{}", (t / upf * 12.0 * 1000.0).round() / 1000.0),
+                    "thick_from:default".to_string(),
+                    format!("outdoor:{name}"),
+                ]
+                .into_iter()
+                .map(|value| RawTag { code: 1000, value }),
             );
             xdata.extend(super::provenance::tags(
                 cadaddy_walk3d::Made::Derived,
@@ -991,7 +999,12 @@ pub(crate) fn build_with_progress(
             }
         }
         if !made.is_empty() {
-            notes.push(format!("{}: {} outdoor room(s) given a slab of their own, not the storey's floor: {}.", level.name, made.len(), made.join(", ")));
+            notes.push(format!(
+                "{}: {} outdoor room(s) given a slab of their own, not the storey's floor: {}.",
+                level.name,
+                made.len(),
+                made.join(", ")
+            ));
         }
         if !leaked.is_empty() {
             notes.push(format!(

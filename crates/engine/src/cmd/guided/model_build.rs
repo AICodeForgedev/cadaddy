@@ -4729,8 +4729,11 @@ pub(super) fn floor_check(s: &Session, job: &mut GuidedJob, result: &mut Value) 
         result["rooms_off_floor"] = json!(each);
     }
     // Each storey's floor beside the area its documents print.
-    let ents: Vec<&std::sync::Arc<cadaddy_doc::Entity>> =
-        d.model.iter().filter(|e| super::wallgen::made_as(e).is_none() && matches!(e.kind, cadaddy_doc::EntityKind::Text(_) | cadaddy_doc::EntityKind::MText(_))).collect();
+    let ents: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = d
+        .model
+        .iter()
+        .filter(|e| super::wallgen::made_as(e).is_none() && matches!(e.kind, cadaddy_doc::EntityKind::Text(_) | cadaddy_doc::EntityKind::MText(_)))
+        .collect();
     let texts: Vec<(String, cadaddy_geom::Vec2, f64)> = super::perceive::texts(&ents).into_iter().map(|(_, t, at, h)| (t, at, h)).collect();
     let printed = fc::printed_level_areas(&texts);
     let mut each = Vec::new();
@@ -4740,7 +4743,12 @@ pub(super) fn floor_check(s: &Session, job: &mut GuidedJob, result: &mut Value) 
         let p = key.as_ref().and_then(|k| printed.iter().find(|p| p.level == *k));
         match p {
             Some(p) => {
-                each.push(format!("{level} {sq_ft:.0} sq ft (printed {:.0} sq ft, {}: {:+.0}%)", p.sq_ft, p.label, 100.0 * (sq_ft - p.sq_ft) / p.sq_ft));
+                each.push(format!(
+                    "{level} {sq_ft:.0} sq ft (printed {:.0} sq ft, {}: {:+.0}%)",
+                    p.sq_ft,
+                    p.label,
+                    100.0 * (sq_ft - p.sq_ft) / p.sq_ft
+                ));
                 said.push(json!({"level": level, "floor_sq_ft": sq_ft.round(), "printed_sq_ft": p.sq_ft.round(), "printed_as": p.label}));
             }
             None => {
