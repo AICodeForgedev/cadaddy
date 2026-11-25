@@ -106,6 +106,14 @@ impl El {
     fn kind(&self) -> &str {
         self.tag("kind")
     }
+    /// The kind of the run a pipe's or duct's insulation, hanger or riser clamp serves (Q6915),
+    /// else its own.
+    fn run_kind(&self) -> &str {
+        match self.tag("serves") {
+            "" => self.kind(),
+            k => k,
+        }
+    }
     fn system(&self) -> &str {
         self.tag("system")
     }
@@ -131,6 +139,13 @@ fn read_elements(d: &Drawing) -> Vec<El> {
             if let Some((k, v)) = t.split_once(':') {
                 el.tags.entry(k.trim().to_ascii_lowercase()).or_insert_with(|| v.trim().to_string());
             }
+        }
+        // A pipe's or duct's insulation, hanger or riser clamp (Q6915): a kind of its own (not a
+        // pipe's length or a run in the ceiling space), the run it serves kept.
+        if let Some(piece) = super::pipeaccess::accessory_of(e) {
+            let run = el.tag("kind").to_string();
+            el.tags.insert("serves".into(), run);
+            el.tags.insert("kind".into(), piece.into());
         }
         if el.part == "device" {
             // A device's kind is in its properties (`mep.read_devices`, `model.build`).
@@ -455,7 +470,7 @@ fn pipe_is_mechanical(e: &El) -> bool {
 /// The trade an element belongs to in the ceiling space (for overlap and order checks).
 fn el_trade(e: &El) -> Option<&'static str> {
     match e.part.as_str() {
-        "mep" => Some(match e.kind() {
+        "mep" => Some(match e.run_kind() {
             "duct" => "Mechanical",
             "pipe" if is_fire(e.system()) => "Fire Protection",
             // Refrigerant, condensate and hydronic piping (Q6492) by what its build said it carries.
@@ -594,6 +609,26 @@ fn mep(c: &Ctx, e: &El) -> Vec<Contribution> {
         return mk(Kind::TrimOut, "Diffuser", String::new(), "each", 1.0, 0.5);
     }
     let fitting = piece.starts_with("fitting:");
+    // A pipe's or duct's insulation (after the rough-in's inspection, before the cover) and its
+    // hangers and riser clamps (hung with the run's rough-in), Q6915: never its pipe or duct.
+    match kind {
+        "pipe_insulation" | "duct_insulation" => {
+            let item = if kind == "duct_insulation" { "Duct insulation" } else { "Pipe insulation" };
+            return mk(Kind::Insulation, item, String::new(), "ft", len, 0.06);
+        }
+        "pipe_hanger" | "riser_clamp" => {
+            let k = if is_fire(e.system()) {
+                Kind::Sprinkler
+            } else if overhead {
+                Kind::Plumbing
+            } else {
+                Kind::InWallPlumbing
+            };
+            let item = if kind == "riser_clamp" { "Riser clamp" } else { "Pipe hanger" };
+            return mk(k, item, inch_size(e.tag("size")), "each", 1.0, 0.25);
+        }
+        _ => {}
+    }
     match kind {
         "duct" if fitting => mk(Kind::Duct, "Duct fitting", String::new(), "each", 1.0, 0.5),
         "duct" => mk(Kind::Duct, "Duct", String::new(), "ft", len, 0.25),

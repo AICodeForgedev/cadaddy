@@ -152,7 +152,7 @@ const VENT_BASE: &str = "vent stack base:";
 const VENT_BASE_ARM: &str = "inferred (vent stack base";
 
 /// How the height source of a stack offset [`drain_stacks`] lays in begins.
-const OFFSET_SOURCE: &str = "inferred (stack offset";
+pub(crate) const OFFSET_SOURCE: &str = "inferred (stack offset";
 
 /// Where a stack carried down from a storey stops ([`descend`]): the storey it stands on (index
 /// into the storeys), the drawn stack of the storey under that one it is offset to (on the plan of
@@ -399,6 +399,10 @@ struct LegRules {
     /// vent keeping the centre.
     spread_in: BTreeMap<String, f64>,
     wall_basis: String,
+    /// The longest level arm (feet) joining a fixture's leg to a run or riser of its line; a
+    /// fixture farther from every one is not joined (a gap asked about, Q6883), and why.
+    arm_max_ft: f64,
+    arm_max_basis: String,
 }
 
 /// A fixture's usual rough-in heights by the words of its name (inches above its floor).
@@ -1065,7 +1069,7 @@ const MAX_LEG_FIXTURES: usize = 100_000;
 const MAX_UNSERVED_LISTED: usize = 40;
 
 /// The building's storeys lowest first: name, elevation (feet), and where its plan sits.
-fn storey_anchors(sp: &BuildingSpec) -> Vec<(String, f64, Vec2)> {
+pub(crate) fn storey_anchors(sp: &BuildingSpec) -> Vec<(String, f64, Vec2)> {
     storeys(sp).into_iter().filter_map(|l| Some((l.name.clone(), l.elevation_ft, anchor(l)?))).collect()
 }
 
@@ -1223,6 +1227,9 @@ fn nearest_on_run(run: &cadaddy_walk3d::MepRun, p: [f64; 2], upf: f64) -> Option
     best
 }
 
+/// The lines [`fixture_legs`] lists as too far from a run of theirs to join, at most.
+pub(crate) const MAX_FAR_LISTED: usize = 2_000;
+
 /// Every plumbing fixture connection's vertical leg to the run that serves it (the plans draw the
 /// mains and branches in plan; the field drops each line to the fixture): for each line a fixture
 /// takes (rules data `needs`), the nearest run of its system on the fixture's storey within the
@@ -1246,7 +1253,9 @@ fn nearest_on_run(run: &cadaddy_walk3d::MepRun, p: [f64; 2], upf: f64) -> Option
 /// size, else the code's fixture branch size. Every run laid in is marked inferred with its basis;
 /// a leg or arm already there (a rerun) is not laid twice. `same_floor`: whether two level names
 /// are one storey. A gravity line's arm falls at its documents' or code's fall (`slopes`, Q6760).
-/// The counts.
+/// A line whose nearest run or riser is farther than the longest arm (`arm_max_ft`) is joined to
+/// none, nothing laid: listed in `far` (with those no run reaches at all) to be asked about, never
+/// a branch invented (Q6883). The counts.
 pub(crate) fn fixture_legs(
     sp: &mut BuildingSpec,
     fixtures: &[LegFixture],
@@ -1265,6 +1274,7 @@ pub(crate) fn fixture_legs(
     let min_leg = lr.min_leg_in.max(0.0) / 12.0;
     let wall_reach = lr.wall_reach_in.max(0.0) * inch;
     let end_clear = lr.end_clear_in.max(0.0) * inch;
+    let arm_max = if lr.arm_max_ft.is_finite() && lr.arm_max_ft > 0.0 { lr.arm_max_ft * upf } else { f64::INFINITY };
     let dist = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
     // The pipe runs by their storey name (a handful of names; each fixture's storey's are looked
     // up once by name).
@@ -1285,6 +1295,10 @@ pub(crate) fn fixture_legs(
     let mut unserved: Vec<String> = Vec::new();
     let mut free_listed: Vec<String> = Vec::new();
     let mut n_unserved = 0usize;
+    // The lines no run of theirs comes within the longest arm of (Q6883): each its level, fixture,
+    // line, how far off its nearest run is (none in reach: null) and where its leg would stand.
+    let mut far: Vec<Value> = Vec::new();
+    let mut n_far = 0usize;
     let mut laid: Vec<cadaddy_walk3d::MepRun> = Vec::new();
     let rough_note = "rough-in by plumbing.json fixture_legs (company default)";
     let wall_leg_basis = format!("{} {}", lr.leg_basis, lr.wall_basis);
@@ -1406,13 +1420,21 @@ pub(crate) fn fixture_legs(
                 (b, Some((d, p, lo, hi, i))) if b.is_none_or(|b| d < b.0) => {
                     let Some(template) = sp.mep.runs.get(i) else { continue };
                     let z = rough_w.clamp(lo, hi);
+                    // Farther than the longest arm: a gap asked about, nothing laid (Q6883).
+                    let d = dist(base, p);
+                    if d > near && d > arm_max {
+                        n_far += 1;
+                        if far.len() < MAX_FAR_LISTED {
+                            far.push(json!({"level": f.level, "what": what, "system": sys, "ft": (d / upf * 10.0).round() / 10.0, "at": base}));
+                        }
+                        continue;
+                    }
                     if stub {
                         let s = stub_run(template);
                         *stubs_ft.entry(sys.clone()).or_default() += stub_len / upf;
                         stubs += 1;
                         laid.push(s);
                     }
-                    let d = dist(base, p);
                     if d > near {
                         let fall = slope / 12.0 * d / upf;
                         let mut arm = leg_run(template, &floor_name, vec![base, p], size_in, z + fall - half_ft, None);
@@ -1453,6 +1475,14 @@ pub(crate) fn fixture_legs(
                     }
                     // Where the run passes the leg's place.
                     let Some((d, q, z_run)) = nearest_on_run(template, base, upf) else { continue };
+                    // Farther than the longest arm: a gap asked about, nothing laid (Q6883).
+                    if d > near && d > arm_max {
+                        n_far += 1;
+                        if far.len() < MAX_FAR_LISTED {
+                            far.push(json!({"level": f.level, "what": what, "system": sys, "ft": (d / upf * 10.0).round() / 10.0, "at": base}));
+                        }
+                        continue;
+                    }
                     if stub {
                         let s = stub_run(template);
                         *stubs_ft.entry(sys.clone()).or_default() += stub_len / upf;
@@ -1507,6 +1537,10 @@ pub(crate) fn fixture_legs(
                         if unserved.len() < MAX_UNSERVED_LISTED {
                             unserved.push(format!("{} {what} {sys}: no {sys} run within {:.0} ft", f.level, r.connect_reach_ft));
                         }
+                        n_far += 1;
+                        if far.len() < MAX_FAR_LISTED {
+                            far.push(json!({"level": f.level, "what": what, "system": sys, "ft": null, "at": base}));
+                        }
                     }
                 }
             }
@@ -1520,6 +1554,7 @@ pub(crate) fn fixture_legs(
         "stub_outs": stubs, "stub_outs_ft": round(stubs_ft),
         "arms": arms, "arms_ft": round(arms_ft), "to_risers": to_risers, "stack_vented": stack_vented,
         "already": already, "unserved": n_unserved, "unserved_listed": unserved,
+        "beyond_arm": n_far, "arm_max_ft": lr.arm_max_ft, "arm_max_basis": lr.arm_max_basis, "far": far,
         "basis": format!("{} {} {}", lr.leg_basis, lr.wall_basis, lr.rough_in_basis),
     })
 }
@@ -1984,7 +2019,7 @@ fn vent_storeys(sp: &BuildingSpec) -> (Vec<VentStorey>, Option<f64>) {
 
 /// Whether a run is a stack of one of `systems`: a vertical run (one plan point, a top) that is
 /// no fixture's leg.
-fn is_stack_of(systems: &[String], run: &cadaddy_walk3d::MepRun) -> bool {
+pub(crate) fn is_stack_of(systems: &[String], run: &cadaddy_walk3d::MepRun) -> bool {
     systems.contains(&run.system)
         && run.points.len() == 1
         && run.top_ft.is_some_and(f64::is_finite)
@@ -2969,7 +3004,17 @@ struct PipeEl {
 /// The lines (systems) a fixture takes, by the words of its schedule name (rules data `needs`).
 fn needs<'a>(r: &'a Rules, words: &str) -> &'a [String] {
     let up = format!(" {} ", words.to_ascii_uppercase());
-    r.needs.iter().find(|n| n.words.iter().any(|w| up.contains(&w.to_ascii_uppercase()))).map_or(&[], |n| n.systems.as_slice())
+    // The first entry whose word the words hold, unless another's word they hold holds that one
+    // (a FLOOR SINK is no SINK, Q6883).
+    let hits: Vec<(String, &Need)> =
+        r.needs.iter().flat_map(|n| n.words.iter().map(move |w| (w.to_ascii_uppercase(), n))).filter(|(w, _)| up.contains(w.as_str())).collect();
+    let Some((first, mut pick)) = hits.first().map(|(w, n)| (w.clone(), *n)) else { return &[] };
+    let mut word = first;
+    while let Some((w, n)) = hits.iter().find(|(w, _)| w.len() > word.len() && w.contains(word.as_str())) {
+        word.clone_from(w);
+        pick = n;
+    }
+    pick.systems.as_slice()
 }
 
 /// The lines (systems) a fixture takes by the words of its tag and schedule row, and how far its
@@ -3471,6 +3516,12 @@ mod tests {
             // drawn under the floor upstairs.
             sp.mep.runs.push(level_run("SAN", 400.0, 3.0, if k == 0 { 0.0 } else { -0.8 }));
             sp.mep.runs.push(run("SAN", level, vec![[x + 300.0, 500.0]], 4.0, Some(10.0)));
+            // The tub's water branches, off the mains 13 ft from it (an arm is at most 10 ft, Q6883).
+            for (system, y) in [("CW", 480.0), ("HW", 492.0)] {
+                let mut r = run(system, level, vec![[x + 800.0, 560.0], [x + 800.0, y], [x + 1000.0, y]], 0.75, None);
+                r.bottoms_ft = vec![9.3, 9.3];
+                sp.mep.runs.push(r);
+            }
             for (what, at) in [("LAVATORY", [x + 240.0, 520.0]), ("WATER CLOSET", [x + 300.0, 470.0]), ("TUB", [x + 900.0, 405.0])] {
                 let (lines, _) = fixture_lines(what);
                 let mut sizes = BTreeMap::new();
@@ -3568,6 +3619,19 @@ mod tests {
         // The underground plan carries the stack on below the slab, never a fixture's vent leg
         // standing on the ground floor (the water closet's and tub's).
         assert_eq!(super::super::ugplan::stack_bases(&sp, true).len(), 1);
+    }
+
+    #[test]
+    fn a_floor_sink_takes_the_floor_drains_lines_not_a_sinks() {
+        // Q6883: FLOOR SINK holds SINK; the longer word that holds it names the fixture.
+        let lines = |w: &str| fixture_lines(w).0;
+        assert_eq!(lines("FS-1 FLOOR SINK JAY R. SMITH 3150Y"), ["SAN"]);
+        assert_eq!(lines("S-2 SINK"), ["SAN", "V", "CW", "HW"]);
+        assert_eq!(lines("L-1 LAVATORY WALL HUNG"), ["SAN", "V", "CW", "HW"]);
+        // A word another entry's word only shares a part of keeps the first entry.
+        assert_eq!(lines("MS-1 MOP SINK WITH HOSE"), ["SAN", "V", "CW", "HW"]);
+        assert_eq!(lines("WC-1 WATER CLOSET"), ["SAN", "V", "CW"]);
+        assert!(lines("X-1 ROOF HATCH").is_empty());
     }
 
     #[test]

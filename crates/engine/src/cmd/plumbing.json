@@ -46,7 +46,7 @@
   "needs": [
     {"words": ["WATER CLOSET", "TOILET", "URINAL"], "systems": ["SAN", "V", "CW"]},
     {"words": ["LAVATORY", "SINK", "TUB", "SHOWER", "WASHING MACHINE", "LAUNDRY", "MOP", "SERVICE BASIN"], "systems": ["SAN", "V", "CW", "HW"]},
-    {"words": ["FLOOR DRAIN", "CLEANOUT", "CLEAN OUT", "INTERCEPTOR", "SUMP"], "systems": ["SAN"]},
+    {"words": ["FLOOR DRAIN", "FLOOR SINK", "CLEANOUT", "CLEAN OUT", "INTERCEPTOR", "SUMP"], "systems": ["SAN"]},
     {"words": ["HOSE", "EYEWASH", "MIXING VALVE", "WATER VALVE", "BOOSTER", "EXPANSION TANK"], "systems": ["CW"]}
   ],
   "system_names": {"SAN": "waste", "V": "vent", "CW": "cold_water", "HW": "hot_water"},
@@ -127,6 +127,8 @@
     "floor_outlet_in": 0.0,
     "end_clear_in": 2.0,
     "spread_in": {"HW": -4.0, "CW": 4.0},
+    "arm_max_ft": 10.0,
+    "arm_max_basis": "trade practice: where a plan draws the line, a fixture is joined to it by its own leg and an arm of a few feet at most (its stub-out and the wet wall behind it); a fixture farther than 10 ft from every run of its line is a gap in the documents (a branch not drawn, or not read), asked as an RFI, never invented as a branch the plans don't show (Q6883)",
     "wall_basis": "trade practice: a fixture's water drops and its vent rise in the wall behind it (the stud cavity or chase), at its supply and trap position projected onto that wall, each joined to the fixture by its horizontal stub-out (the trap arm for its waste); hot on the left and cold on the right as one faces the fixture; only a floor outlet (a water closet's, a tub's or shower's drain, a floor drain) drops through the floor at the fixture's outlet; a leg never stands free in a room"
   },
   "fixture_systems": ["CW", "HW", "SAN"],
@@ -171,6 +173,9 @@
     "gear_clear_ft": 0.5,
     "gear_clear_basis": "NEC 110.26(E)(1)(a): the space over electrical gear (its footprint, from the floor to 6 ft above it or the structural ceiling) is dedicated to it and no foreign piping may run there; a filled-in pipe that would is offset past the gear's side, as the field runs it",
     "reach_ft": 150.0,
+    "outside_ft": 5.0,
+    "outside_basis": "a fixture read more than 5 ft outside its level's footprint (the shell its exterior walls close, its floors once built) is misplaced (a tag off its fixture, a sheet not registered onto the plan): no pipe is inferred to it; it is flagged for review. The shell is traced on the walls before the floors are built and can stand a wall and a fixture's depth inside the slab's edge, hence 5 ft, not the 2 ft the built-model check uses (Q6883)",
+    "drawn_basis": "the documents first: where a plan of a level draws a line (any of its runs on that level), the plans are its routing; nothing of that line is inferred on the level but each fixture's leg and arm to the nearest run (fixture_legs arm_max_ft), a fixture farther off asked as an RFI; only a line no plan of the level draws is inferred from the nearest pipe (Q6883)",
     "share_ft": 8.0,
     "joint_ft": 1.0,
     "exact_joint_in": 1.0,

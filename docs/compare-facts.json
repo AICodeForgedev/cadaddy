@@ -1,7 +1,7 @@
 {
   "commands": {
-    "callableAsJson": 1308,
-    "count": 1308,
+    "callableAsJson": 1309,
+    "count": 1309,
     "ids": [
       "-attedit",
       "-block",
@@ -833,6 +833,7 @@
       "pdflayers",
       "pedit",
       "pickstyle",
+      "pipes.accessories.read",
       "pipes.read",
       "plan",
       "plan.classify",

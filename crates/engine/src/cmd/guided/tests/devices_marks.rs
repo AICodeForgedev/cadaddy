@@ -426,7 +426,7 @@ fn a_plumbing_legend_not_loaded_does_not_type_an_electrical_plans_marks() {
     let legend = |sheet: &str| {
         let rows: BTreeMap<String, LegendRow> =
             [("G".to_string(), LegendRow { table: "PIPING LEGEND".into(), description: "NATURAL GAS".into() })].into_iter().collect();
-        (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows })
+        (sheet.to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() })
     };
     let gas = |c: &DeviceCensus| {
         c.placed.iter().filter(|d| d.tag == "G" && format!("{} {}", d.kind, d.kind_source).to_ascii_uppercase().contains("GAS")).count()
@@ -1147,7 +1147,7 @@ fn a_keyed_mark_on_a_power_plan_survives_the_second_count() {
     // The schedule on a sheet not loaded: one luminaire type.
     let rows: BTreeMap<String, LegendRow> =
         [("LA-1".to_string(), LegendRow { table: "LIGHTING FIXTURE SCHEDULE".into(), description: "LED STRIP 120V".into() })].into_iter().collect();
-    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows };
+    let schedule = Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() };
     let first = device_census(&s, &job, &[], &[]);
     let second = device_census(&s, &job, &[], &[("E-6".to_string(), schedule)]);
     for (count, c) in [("first", &first), ("second", &second)] {
@@ -1806,6 +1806,45 @@ fn a_circuit_label_under_a_luminaires_type_mark_is_no_receptacle() {
         job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| (d.tag.clone(), d.circuit.clone())).collect();
     receptacles.sort();
     assert_eq!(receptacles, [("GFCI".to_string(), "Q-7".to_string()), ("REC".to_string(), "Q-5".to_string())], "{r:#}");
+}
+
+/// Q6887: a luminaire type the set schedules in a circuit's shape (`W7-3`, `W7-5`: a family of
+/// wall lights) is that luminaire's mark where no electrical sheet letters another circuit of
+/// panel `W7`: the symbol it tags is that luminaire, not a receptacle on circuit 5. Where the
+/// plans do letter that panel's circuits (`Q-5`, a receptacle's), a scheduled `Q-4` stays a
+/// circuit label, as before.
+#[test]
+fn a_scheduled_type_shaped_like_a_circuit_is_that_luminaire() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan"}]}));
+    job.sheets_loaded = true;
+    job.luminaire_types = vec!["W7-3".into(), "W7-5".into(), "Q-4".into()];
+    let syms: Vec<(&str, f64, f64)> =
+        vec![("W7-3", 300.0, 502.0), ("W7-5", 500.0, 502.0), ("W7-5", 700.0, 502.0), ("Q-5", 900.0, 502.0), ("Q-4", 1100.0, 502.0)];
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &[], &syms);
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+    job.sheet_regions.push(SheetRegion {
+        number: "E-1".into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [0.0, 0.0, 2000.0, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    });
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let mut luminaires: Vec<String> = job.devices.iter().filter(|d| d.kind.contains("luminaire")).map(|d| d.tag.clone()).collect();
+    luminaires.sort();
+    assert_eq!(luminaires, ["W7-3", "W7-5", "W7-5"], "{r:#}");
+    let mut receptacles: Vec<String> = job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.clone()).collect();
+    receptacles.sort();
+    assert_eq!(receptacles, ["Q-4", "Q-5"], "{r:#}");
 }
 
 /// A lone fixture mark is printed as the schedule prints its type, in its label's lettering: a

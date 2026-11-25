@@ -4096,7 +4096,7 @@ fn wall_bodies_by_level(d: &Drawing, upf: f64) -> HashMap<String, std::sync::Arc
 /// no framing member is built over it (Q6747): its documented framing (the next storey's floor
 /// framing or the roof's, [`ceilheight::structure_over`]); else the floor over it as built from
 /// its documents (its topping, deck and the members its notes name under them); else the slab.
-fn structure_top(
+pub(crate) fn structure_top(
     floors: &HashMap<String, f64>,
     sp: &BuildingSpec,
     l: &cadaddy_walk3d::Level,
@@ -4118,7 +4118,7 @@ fn structure_top(
 /// Each level's framed floor as built (by its lowercased name): the deepest of its floor
 /// elements' build-ups whose documents name the members under the deck (Q6408), inches: topping,
 /// deck and members.
-fn framed_floors(d: &Drawing) -> HashMap<String, f64> {
+pub(crate) fn framed_floors(d: &Drawing) -> HashMap<String, f64> {
     let mut out: HashMap<String, f64> = HashMap::new();
     for e in d.model.iter().filter(|e| super::super::wallgen::made_as(e).as_deref() == Some("floor")).take(MAX_FLOORS_LOOKED) {
         let Some(level) = super::super::bspec::made_level(e) else { continue };

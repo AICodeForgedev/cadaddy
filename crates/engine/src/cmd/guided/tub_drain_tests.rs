@@ -99,14 +99,14 @@ fn a_tubs_waste_arm_runs_from_the_stack_behind_its_drain_end_to_its_drain() {
     let (mut sp, devices, _) = bath(drains());
     let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
     let n0 = sp.mep.runs.len();
-    let _ = fill_in_rest(&mut job, &mut sp, &devices, &[], Some(&sch), &[]);
+    let _ = fill_in_rest(&mut job, &mut sp, &BuildingFootprint::none(), &devices, &[], Some(&sch), &[]);
     assert!(arms(&sp, n0, [5.0, 15.0]).is_empty(), "the tub's arm was left out: {:?}", &sp.mep.runs[n0..]);
     // Now: its drain is where the plan draws it, and its arm runs there from the stack.
     let (mut sp, devices, fits) = bath(drains());
     let dr = fixturefit::drain_at(&fits, "Level 2", [30.0, 15.0], 0.12, &|a, b| a == b).expect("its drain");
     assert_eq!((dr.at, dr.provenance), ([5.0, 15.0], "drawn"));
     let n0 = sp.mep.runs.len();
-    let _ = fill_in_rest(&mut job, &mut sp, &devices, &fits, Some(&sch), &[]);
+    let _ = fill_in_rest(&mut job, &mut sp, &BuildingFootprint::none(), &devices, &fits, Some(&sch), &[]);
     let laid = arms(&sp, n0, [5.0, 15.0]);
     assert_eq!(laid.len(), 1, "one arm: {:?}", &sp.mep.runs[n0..]);
     let (end, len) = laid[0];
@@ -119,31 +119,46 @@ fn a_tubs_waste_arm_runs_from_the_stack_behind_its_drain_end_to_its_drain() {
 
 #[test]
 fn a_tubs_arm_from_a_drain_line_out_of_reach_ends_at_its_drain_end_not_its_middle() {
-    // The floor's drain line runs along the corridor, 20 ft from the tub.
-    let drains = || vec![run("SAN", vec![[-120.0, -240.0], [600.0, -240.0]], None)];
+    // The floor's drain line runs along the corridor, 20 ft from the tub, copied from the floor
+    // below's plan (no plan of this floor draws its waste, so the fill-in runs: Q6883).
+    let drains = || {
+        let mut r = run("SAN", vec![[-120.0, -240.0], [600.0, -240.0]], None);
+        r.made = cadaddy_walk3d::Made::Derived;
+        vec![r]
+    };
     let sch = schedule();
     let none: BTreeMap<String, (String, String)> = BTreeMap::new();
     // As it was: the arm to the tub's middle, 30 in along it (25 in from its drain).
     let (mut sp, devices, _) = bath(drains());
     let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
     let n0 = sp.mep.runs.len();
-    let _ = infer_missing_water(&mut job, &mut sp, &[], &none, &devices, &[], Some(&sch), &[]);
+    let _ = infer_missing_water(&mut job, &mut sp, &BuildingFootprint::none(), &[], &none, &devices, &[], Some(&sch), &[]);
     let before = arms(&sp, n0, [30.0, 15.0]);
     assert!(!before.is_empty() && before.iter().all(|(end, _)| *end <= 0.5), "the arm went to its middle: {before:?}");
     // Now: to its drain end.
     let (mut sp, devices, fits) = bath(drains());
     let n0 = sp.mep.runs.len();
-    let _ = infer_missing_water(&mut job, &mut sp, &[], &none, &devices, &fits, Some(&sch), &[]);
+    let _ = infer_missing_water(&mut job, &mut sp, &BuildingFootprint::none(), &[], &none, &devices, &fits, Some(&sch), &[]);
     let after = arms(&sp, n0, [5.0, 15.0]);
     assert!(!after.is_empty() && after.iter().all(|(end, _)| *end <= 3.0), "every tub arm ends at its drain end: {after:?}");
     // The fill-in leaves it no second waste arm.
     let n1 = sp.mep.runs.len();
-    let _ = fill_in_rest(&mut job, &mut sp, &devices, &fits, Some(&sch), &[]);
+    let _ = fill_in_rest(&mut job, &mut sp, &BuildingFootprint::none(), &devices, &fits, Some(&sch), &[]);
     assert!(arms(&sp, n1, [5.0, 15.0]).is_empty(), "{:?}", &sp.mep.runs[n1..]);
     // Its trap's leg stands at its drain, and its water's (its valve on the drain end's wall)
     // there too: none at its middle.
     let n2 = sp.mep.runs.len();
-    let _ = fixture_legs_step(&mut job, None, &mut sp, &devices, &fits, Some(&sch), &[], &crate::cmd::plumbing::DrainSlopes::default());
+    let _ = fixture_legs_step(
+        &mut job,
+        None,
+        &mut sp,
+        &BuildingFootprint::none(),
+        &devices,
+        &fits,
+        Some(&sch),
+        &[],
+        &crate::cmd::plumbing::DrainSlopes::default(),
+    );
     let legs: Vec<&MepRun> = sp.mep.runs.iter().skip(n2).filter(|r| r.top_ft.is_some()).collect();
     let at = |r: &MepRun, p: [f64; 2]| r.points.first().is_some_and(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= 1.0);
     assert!(legs.iter().any(|r| r.system == "SAN" && at(r, [5.0, 15.0])), "the waste leg at the drain: {legs:?}");
