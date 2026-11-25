@@ -1585,9 +1585,12 @@ fn unheaded_circuit_columns(words: &[TextItem]) -> Vec<TextItem> {
             }
             let x = col.iter().map(|(t, _)| t.at.x).fold(f64::INFINITY, f64::min);
             // nothing heads it already: a circuit heading near it, whole or cut short (`C...`)
+            // (`NO... C...`: two headings cut short in one text)
             let heading = |v: &str| {
                 let u = v.trim().to_ascii_uppercase();
-                headings.contains(&u.as_str()) || cut_short(&u).is_some_and(|stem| headings.iter().any(|w| w.starts_with(stem)))
+                headings.contains(&u.as_str())
+                    || u.split_whitespace()
+                        .any(|w| headings.contains(&w) || cut_short(w).is_some_and(|stem| headings.iter().any(|h| h.starts_with(stem))))
             };
             let headed =
                 flat.iter().any(|t| (t.at.y - y).abs() <= 0.6 * h.max(t.height) && (t.at.x - x).abs() <= HEADED_REACH * h && heading(&t.value));
@@ -4058,8 +4061,7 @@ pub(crate) mod tests {
     fn number_columns_under_headings_cut_short_are_headed() {
         let mut v = vec![t(2.31, 9.67, "Panel: C", 0.19)];
         for (x, w) in [
-            (2.16, "NO..."),
-            (2.4, "C..."),
+            (2.16, "NO... C..."),
             (2.75, "CIRCUIT DESCRIPTION"),
             (4.1, "WIRE"),
             (4.4, "BRKR"),
@@ -4068,8 +4070,7 @@ pub(crate) mod tests {
             (7.3, "BRKR"),
             (7.6, "WIRE"),
             (8.19, "CIRCUIT DESCRIPTION"),
-            (9.64, "C..."),
-            (9.9, "NO..."),
+            (9.64, "C... NO..."),
         ] {
             v.push(t(x, 8.98, w, 0.08));
         }

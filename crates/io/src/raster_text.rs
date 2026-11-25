@@ -282,6 +282,8 @@ fn remove_rules(ink: &mut Ink, mask: &mut Ink, rules: &[Rule], down: bool) {
     }
 }
 
+/// Lettering under this cap height (pixels) is too small to read (specks, a seal's texture).
+const MIN_CAP_PX: f64 = 8.0;
 /// A table's row is at most this many letters tall (a cell's lines wrapped, its padding).
 const ROW_LETTERS: usize = 8;
 
@@ -1426,7 +1428,9 @@ pub fn read_tables(ink: &Ink) -> PictureRead {
                 }
                 let conf = conf / part.len() as f64;
                 let text = fix_quotes(&text);
-                if text.trim().is_empty() || conf < 0.3 {
+                // nothing worth a text: specks under a legible size, marks alone, a lone bar
+                let bare = text.trim();
+                if bare.is_empty() || conf < 0.3 || l.cap < MIN_CAP_PX || !bare.chars().any(|c| c.is_ascii_alphanumeric()) || bare == "I" {
                     continue;
                 }
                 let (lo, hi) = (part.first().map_or(0.0, |c| c.lo), part.last().map_or(0.0, |c| c.hi));
