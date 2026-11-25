@@ -137,6 +137,24 @@ pub(crate) struct BuildingLight {
     pub source: String,
 }
 
+/// A site plan laid by the luminaires it draws on the building (`building_lights_fit`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct BuildingLightsFit {
+    /// Building-mounted luminaires the sheet must draw to be laid by them.
+    pub min_lights: usize,
+    pub on_wall_ft: f64,
+    /// Their share within `on_wall_ft` of the model's walls for the fit to be sure.
+    pub min_share: f64,
+    /// The model's walls sampled every this many feet.
+    pub sample_ft: f64,
+    /// The search's steps, coarse to fine, ft.
+    pub step_ft: Vec<f64>,
+    /// Two luminaires put on the building are never closer than this unless drawn so, ft.
+    pub spacing_ft: f64,
+    pub source: String,
+}
+
 /// The rules data (`sitework.json`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -176,6 +194,7 @@ pub(crate) struct Rules {
     pub building_mount_source: String,
     pub mount_codes: MountCodes,
     pub building_light: BuildingLight,
+    pub building_lights_fit: BuildingLightsFit,
     pub building_only_words: Vec<String>,
     pub building_only_source: String,
     pub tag_heads_source: String,
@@ -1768,6 +1787,20 @@ pub(crate) fn read_laid(
             Err(why) => Fit { why: format!("{}; not laid by the civil sheets' site lines: {why}", fit.why), ..fit },
         }
     };
+    // Its outline not on the model's walls: laid by the luminaires it draws on the building
+    // (by the building's walls on its linework round them, else by those luminaires).
+    let fit = if fit.fitted() || !sheet_real {
+        fit
+    } else {
+        let texts: Vec<TextItem> = cadaddy_mepfix::sheet_facts::texts_with_tags(page)
+            .into_iter()
+            .filter(|t| {
+                t.at.x >= area[0].min(area[2]) && t.at.x <= area[0].max(area[2]) && t.at.y >= area[1].min(area[3]) && t.at.y <= area[1].max(area[3])
+            })
+            .take(MAX_TEXTS)
+            .collect();
+        by_building_lights(&out, &texts, sp, slab, sheet_real, fit)
+    };
     let laid = Some(fit.reg.scale()).filter(|s| fit.fitted() && positive(s)).map(|s| model_upf / s);
     let tolerance = rules().register.scale_tolerance;
     out.feet = if full_size {
@@ -2006,6 +2039,190 @@ pub(crate) fn register(read: &SiteRead, sp: &BuildingSpec, slab: &str, sheet_rea
         )
     };
     Fit { reg: SheetRegistration { method: method.into(), ..reg }, method, why, outline, sheet_outline: poly.clone(), site: None }
+}
+
+/// How a sheet laid by its building-mounted luminaires is named (`Fit::method`).
+pub(crate) const BY_LIGHTS: &str = "building luminaires";
+/// The same, its luminaires too few on the model's walls to be sure.
+pub(crate) const BY_LIGHTS_UNSURE: &str = "building luminaires, unsure";
+
+/// The spots of the luminaires a site plan draws that their schedule rows mount on the building
+/// (each head's, sheet units).
+pub(crate) fn mounted_spots(read: &SiteRead, sp: &BuildingSpec) -> Vec<[f64; 2]> {
+    read.lights
+        .iter()
+        .filter(|l| !l.existing && !l.mark.is_empty() && mounting(sp, &l.mark).row_building)
+        .flat_map(|l| if l.heads_at.is_empty() { vec![l.at] } else { l.heads_at.clone() })
+        .filter(|p| p.iter().all(|v| v.is_finite()))
+        .take(MAX_ITEMS)
+        .collect()
+}
+
+/// The model's wall faces of the slab level, sampled (the footprint's edges where no walls are
+/// known).
+fn wall_points(sp: &BuildingSpec, slab: &str, step: f64, upf: f64) -> Vec<[f64; 2]> {
+    let Some(fp) = super::ugplan::slab_box(sp, slab) else { return Vec::new() };
+    super::civilsvc::wall_samples(sp, slab, fp, step.max(0.1 * upf), 0.1 * upf).into_iter().map(|(p, _)| p).collect()
+}
+
+/// The share of `pts` within `tol` of `walls`, and their mean distance (each capped at 4 `tol`).
+fn on_walls(pts: &[[f64; 2]], walls: &[[f64; 2]], tol: f64) -> (f64, f64) {
+    if pts.is_empty() || walls.is_empty() {
+        return (0.0, f64::INFINITY);
+    }
+    let d: Vec<f64> = pts.iter().map(|p| walls.iter().map(|w| dist(*w, *p)).fold(f64::INFINITY, f64::min)).collect();
+    let n = d.len() as f64;
+    (d.iter().filter(|x| **x <= tol).count() as f64 / n, d.iter().map(|x| x.min(4.0 * tol)).sum::<f64>() / n)
+}
+
+/// A site plan at its printed scale whose building outline is not on the model's walls, laid by
+/// the luminaires it draws on the building instead: by the building's walls on its linework round
+/// them, else by those luminaires on the model's walls (`building_lights_fit`). The fit that puts
+/// more of them on the walls is taken; `prior` stays when neither puts more there than it does.
+pub(crate) fn by_building_lights(read: &SiteRead, texts: &[TextItem], sp: &BuildingSpec, slab: &str, sheet_real: bool, prior: Fit) -> Fit {
+    let br = &rules().building_lights_fit;
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let spots = mounted_spots(read, sp);
+    if !sheet_real || spots.len() < br.min_lights.max(2) {
+        return prior;
+    }
+    let walls = wall_points(sp, slab, br.sample_ft.max(0.25) * upf, upf);
+    let tol = br.on_wall_ft.max(0.5) * upf;
+    let share_of = |f: &Fit| {
+        let pts: Vec<[f64; 2]> = spots.iter().map(|p| f.to_model(*p)).collect();
+        on_walls(&pts, &walls, tol)
+    };
+    let centre_at = centre(&bbox_of(&spots));
+    let anchor = [(centre_at, format!("the {} luminaire(s) its schedule mounts on the building", spots.len()))];
+    let mut best = (share_of(&prior), prior);
+    let better = |a: (f64, f64), b: (f64, f64)| a.0 > b.0 + 1e-9 || ((a.0 - b.0).abs() <= 1e-9 && a.1 < b.1 - 0.1 * upf);
+    if let Some(f) = super::civilsvc::register_by_linework_at(read, texts, sp, slab, sheet_real, &anchor) {
+        let sc = share_of(&f);
+        if better(sc, best.0) {
+            best = (sc, f);
+        }
+    }
+    // The luminaires' own fit over the walls' on the linework only when it puts more of them on
+    // the walls.
+    let by_linework = best.1.method == "building linework";
+    if let Some(f) = register_by_lights(&spots, read, sp, slab, &walls, &best.1) {
+        let sc = share_of(&f);
+        if if by_linework { sc.0 > best.0.0 + 1e-9 } else { better(sc, best.0) } {
+            best = (sc, f);
+        }
+    }
+    best.1
+}
+
+/// The sheet laid by its building-mounted luminaires `spots` (sheet units, at its printed scale):
+/// turned square to the model's walls by the sheet's lines round them, at the place where most of
+/// them land on the model's walls.
+fn register_by_lights(spots: &[[f64; 2]], read: &SiteRead, sp: &BuildingSpec, slab: &str, walls: &[[f64; 2]], prior: &Fit) -> Option<Fit> {
+    let br = &rules().building_lights_fit;
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let fp = super::ugplan::slab_box(sp, slab)?;
+    if walls.len() < 8 || spots.len() < 2 {
+        return None;
+    }
+    let every = walls.len().div_ceil(800).max(1);
+    let walls: Vec<[f64; 2]> = walls.iter().step_by(every).copied().collect();
+    let tol = br.on_wall_ft.max(0.5) * upf;
+    let fc = centre(&fp);
+    let sc = centre(&bbox_of(spots));
+    let reach = (fp[2] - fp[0]).abs().max((fp[3] - fp[1]).abs());
+    // The sheet's lines' direction round the luminaires, and the model's walls'.
+    let near: Vec<([f64; 2], [f64; 2])> =
+        read.segs.iter().chain(&read.edges).filter(|g| dist(g.a, sc) <= reach || dist(g.b, sc) <= reach).take(100_000).map(|g| (g.a, g.b)).collect();
+    let sheet_angle = if near.is_empty() { 0.0 } else { super::civilsvc::main_angle(near.iter()) };
+    let model_angle = {
+        let edges: Vec<([f64; 2], [f64; 2])> = super::civilsvc::wall_samples(sp, slab, fp, br.sample_ft.max(0.25) * upf, 0.1 * upf)
+            .into_iter()
+            .take(20_000)
+            .map(|(p, d)| (p, [p[0] + d[0], p[1] + d[1]]))
+            .collect();
+        if edges.is_empty() { 0.0 } else { super::civilsvc::main_angle(edges.iter()) }
+    };
+    let mut turns: Vec<f64> = (0..4)
+        .map(|k| {
+            let mut phi = model_angle - sheet_angle + f64::from(k) * std::f64::consts::FRAC_PI_2;
+            while phi > std::f64::consts::PI {
+                phi -= 2.0 * std::f64::consts::PI;
+            }
+            while phi <= -std::f64::consts::PI {
+                phi += 2.0 * std::f64::consts::PI;
+            }
+            phi
+        })
+        .collect();
+    // The least turn first: a symmetric set of luminaires keeps it.
+    turns.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+    let place = |phi: f64, t: [f64; 2]| -> Vec<[f64; 2]> {
+        let (c, s) = (phi.cos(), phi.sin());
+        spots
+            .iter()
+            .map(|p| {
+                let (dx, dy) = (p[0] - sc[0], p[1] - sc[1]);
+                [fc[0] + t[0] + c * dx - s * dy, fc[1] + t[1] + s * dx + c * dy]
+            })
+            .collect()
+    };
+    let better = |a: (f64, f64), b: (f64, f64)| a.0 > b.0 + 1e-9 || ((a.0 - b.0).abs() <= 1e-9 && a.1 < b.1 - 1e-9);
+    let mut best: Option<((f64, f64), f64, [f64; 2])> = None;
+    for phi in turns {
+        let mut here = (on_walls(&place(phi, [0.0, 0.0]), &walls, tol), [0.0, 0.0]);
+        let mut span = reach / 2.0;
+        for step in br.step_ft.iter().map(|f| f.max(0.05) * upf) {
+            let n = ((span / step).ceil() as i64).clamp(1, 60);
+            let c0 = here.1;
+            for i in -n..=n {
+                for j in -n..=n {
+                    let t = [c0[0] + i as f64 * step, c0[1] + j as f64 * step];
+                    let v = on_walls(&place(phi, t), &walls, tol);
+                    if better(v, here.0) {
+                        here = (v, t);
+                    }
+                }
+            }
+            span = 2.0 * step;
+        }
+        // Another turn only when it puts more of them on the walls, or as many clearly nearer.
+        let wins = best.as_ref().is_none_or(|(b, _, _)| here.0.0 > b.0 + 1e-9 || ((here.0.0 - b.0).abs() <= 1e-9 && here.0.1 < b.1 - 0.25 * upf));
+        if wins {
+            best = Some((here.0, phi, here.1));
+        }
+    }
+    let ((share, mean), phi, t) = best?;
+    let (a, b) = (phi.cos(), phi.sin());
+    // p ↦ R(φ)(p − sc) + fc + t.
+    let reg = SheetRegistration {
+        reference: prior.reg.reference.clone(),
+        method: String::new(),
+        a,
+        b,
+        tx: fc[0] + t[0] - (a * sc[0] - b * sc[1]),
+        ty: fc[1] + t[1] - (b * sc[0] + a * sc[1]),
+        matched: spots.len(),
+        residual: mean.is_finite().then_some(mean),
+    };
+    let outline: Vec<[f64; 2]> = vec![[fp[0], fp[1]], [fp[2], fp[1]], [fp[2], fp[3]], [fp[0], fp[3]]];
+    let sheet_outline: Vec<[f64; 2]> = outline.iter().filter_map(|p| reg.to_sheet(*p)).collect();
+    if sheet_outline.len() != 4 {
+        return None;
+    }
+    let sure = share + 1e-9 >= br.min_share;
+    let method = if sure { BY_LIGHTS } else { BY_LIGHTS_UNSURE };
+    let why = format!(
+        "laid on {slab} by the {} luminaire(s) its schedule mounts on the building, at its printed scale: {:.0}% of them within {} ft of the model's walls ({:.1} ft off on average), turned {:.1} deg{} ({}); its drawn outline put it elsewhere ({})",
+        spots.len(),
+        share * 100.0,
+        ft(br.on_wall_ft),
+        mean / upf,
+        phi.to_degrees(),
+        if sure { "" } else { ": too few on the walls to be sure, verify where the site work stands" },
+        br.source,
+        prior.method
+    );
+    Some(Fit { reg: SheetRegistration { method: method.into(), ..reg }, method, why, outline, sheet_outline, site: None })
 }
 
 // ---------------- the drawn lines ----------------
@@ -2380,6 +2597,58 @@ fn stub(slab: &str, sheet: &str, at: [f64; 2], size: f64, top_ft: f64, made: Mad
 }
 
 /// Everything one site sheet builds on the slab level `slab`: `fit` lays it onto the model.
+/// The wall point nearest `drawn` that `ok` takes (the nearest when none does).
+fn free_spot(walls: &[[f64; 2]], drawn: [f64; 2], ok: &dyn Fn([f64; 2]) -> bool) -> [f64; 2] {
+    let mut order: Vec<(f64, [f64; 2])> = walls.iter().map(|w| (dist(*w, drawn), *w)).collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    order.iter().take(20_000).find(|(_, w)| ok(*w)).or(order.first()).map_or(drawn, |(_, w)| *w)
+}
+
+/// What a site luminaire's documents say of its mounting: its pole light (by its label), its
+/// type's schedule row (by its mark, else its pole light's luminaire type) and whether they put it
+/// on a pole or on the building.
+pub(crate) struct Mounting<'a> {
+    pub pl: Option<&'a cadaddy_walk3d::PoleLightType>,
+    pub row: Option<&'a cadaddy_walk3d::FixtureType>,
+    /// The row's words, upper case (description, installation, notes, model).
+    pub words: String,
+    pub row_cite: String,
+    pub install_up: String,
+    /// The row's mounting code (`PL`; `WS`, `CS`): what its mounting column says by it.
+    pub coded: Option<bool>,
+    pub row_pole: bool,
+    pub pl_building: bool,
+    /// A wall pack or a canopy light: the building's, never a pole's.
+    pub row_building: bool,
+}
+
+pub(crate) fn mounting<'a>(sp: &'a BuildingSpec, mark: &str) -> Mounting<'a> {
+    let r = rules();
+    let pl = pole_light(sp, mark);
+    let row = {
+        let ty = mark_key(&super::lightsched::type_of(mark));
+        let fixture = pl.map(|p| mark_key(&p.fixture)).unwrap_or_default();
+        sp.mep
+            .fixture_schedule
+            .iter()
+            .find(|x| !ty.is_empty() && mark_key(&x.tag) == ty)
+            .or_else(|| sp.mep.fixture_schedule.iter().find(|x| !fixture.is_empty() && mark_key(&x.tag) == fixture))
+    };
+    let words = row.map(|x| format!("{} {} {} {}", x.description, x.installation, x.notes, x.model).to_ascii_uppercase()).unwrap_or_default();
+    let row_cite = row.map(|x| format!("{} type {}", x.source, x.tag)).unwrap_or_else(|| format!("type {mark}"));
+    let pl_building = pl.is_some_and(|p| mounts_on_building(&p.pole));
+    let install_up = row.map(|x| x.installation.to_ascii_uppercase()).unwrap_or_default();
+    let coded = mount_code(&install_up);
+    let row_pole = (pl.is_some() && !pl_building) || coded == Some(true) || pole_height_ft(&words).is_some() || has_any(&words, &r.pole.words);
+    let row_building = pl_building
+        || (!row_pole
+            && (coded == Some(false)
+                || has_any(&words, &r.building_mount_words)
+                || words_of(&words).iter().any(|w| r.building_only_words.iter().any(|x| x == w))
+                || words_of(&install_up).iter().any(|w| r.building_mount_installs.iter().any(|x| x == w))));
+    Mounting { pl, row, words, row_cite, install_up, coded, row_pole, pl_building, row_building }
+}
+
 pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, seq: &mut Seq) -> Built {
     let r = rules();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
@@ -2415,6 +2684,13 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
     // heads and the first's aim (radians).
     let mut multi: Vec<(usize, usize, [f64; 2], f64, f64)> = Vec::new();
     let mut mounted: Vec<String> = Vec::new();
+    // The luminaires put on the building here (where, and where drawn), its walls' faces, and
+    // whether the sheet is laid on the building well enough to place them by it.
+    let mut taken: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let walls = wall_points(sp, slab, 0.5 * upf, upf);
+    let spacing = r.building_lights_fit.spacing_ft.max(0.0) * upf;
+    let sure = fit.fitted() || fit.method == "building linework" || fit.method == BY_LIGHTS;
+    let mut unsure = 0usize;
     out.existing = read.existing;
     for (i, l) in read.lights.iter().enumerate() {
         let m = to_model(l.at);
@@ -2504,18 +2780,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         let l = &Light { mark: mark.clone(), ..l.clone() };
         // Its pole light by its label (an arrangement, a mounting height: Q6787), and its type's
         // schedule row (by its mark, else its pole light's luminaire type).
-        let pl = pole_light(sp, &l.mark);
-        let row = {
-            let ty = mark_key(&super::lightsched::type_of(&l.mark));
-            let fixture = pl.map(|p| mark_key(&p.fixture)).unwrap_or_default();
-            sp.mep
-                .fixture_schedule
-                .iter()
-                .find(|x| !ty.is_empty() && mark_key(&x.tag) == ty)
-                .or_else(|| sp.mep.fixture_schedule.iter().find(|x| !fixture.is_empty() && mark_key(&x.tag) == fixture))
-        };
-        let words = row.map(|x| format!("{} {} {} {}", x.description, x.installation, x.notes, x.model).to_ascii_uppercase()).unwrap_or_default();
-        let row_cite = row.map(|x| format!("{} type {}", x.source, x.tag)).unwrap_or_else(|| format!("type {}", l.mark));
+        let Mounting { pl, row, words, row_cite, install_up, coded, row_pole, pl_building, row_building } = mounting(sp, &l.mark);
         let at_ft = [m[0] / upf, m[1] / upf];
         let mut e = ElementTag {
             id: format!("device:{slab}:{:.1},{:.1}", at_ft[0], at_ft[1]),
@@ -2549,18 +2814,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             continue;
         }
         // A pole only where the schedule names one, or a light no row mounts stands clear of the
-        // building in the lot: a wall pack or a canopy light is the building's.
-        let pl_building = pl.is_some_and(|p| mounts_on_building(&p.pole));
-        let install_up = row.map(|x| x.installation.to_ascii_uppercase()).unwrap_or_default();
-        // The row's mounting code (`PL`; `WS`, `CS`): what its mounting column says by it.
-        let coded = mount_code(&install_up);
-        let row_pole = (pl.is_some() && !pl_building) || coded == Some(true) || pole_height_ft(&words).is_some() || has_any(&words, &r.pole.words);
-        let row_building = pl_building
-            || (!row_pole
-                && (coded == Some(false)
-                    || has_any(&words, &r.building_mount_words)
-                    || words_of(&words).iter().any(|w| r.building_only_words.iter().any(|x| x == w))
-                    || words_of(&install_up).iter().any(|w| r.building_mount_installs.iter().any(|x| x == w))));
+        // building in the lot: a wall pack or a canopy light is the building's ([`mounting`]).
         let clear_ft = if building.len() >= 3 { nearest_on(&building, m).map_or(f64::INFINITY, |q| dist(q, m) / upf) } else { f64::INFINITY };
         if drawn_on || row_building || (!row_pole && clear_ft < r.pole_clear_ft) {
             out.lights_on_building += 1;
@@ -2598,7 +2852,20 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
                 let spots: Vec<[f64; 2]> = if l.heads_at.is_empty() { vec![l.at] } else { l.heads_at.clone() };
                 for at in spots.into_iter().take(r.max_heads.max(1)) {
                     let drawn = to_model(at);
-                    let Some(q) = (if drawn_on { Some(drawn) } else { nearest_on(&building, drawn) }) else { continue };
+                    // A wall light on the exterior wall face nearest where it is drawn; under the
+                    // canopy where it is drawn on the building, else on its outline's nearest point.
+                    // Never two on one spot the plan draws apart (`building_lights_fit`).
+                    let apart = |q: [f64; 2]| taken.iter().all(|(t, td)| dist(*t, q) >= spacing || dist(*td, drawn) < spacing);
+                    let (q, on_face) = if on_wall && !walls.is_empty() {
+                        (free_spot(&walls, drawn, &apart), true)
+                    } else {
+                        match if drawn_on { Some(drawn) } else { nearest_on(&building, drawn) } {
+                            Some(q) if apart(q) || walls.is_empty() => (q, false),
+                            Some(_) => (free_spot(&walls, drawn, &apart), true),
+                            None => continue,
+                        }
+                    };
+                    taken.push((q, drawn));
                     let q_ft = [q[0] / upf, q[1] / upf];
                     let mut b = ElementTag { id: format!("device:{slab}:{:.1},{:.1}", q_ft[0], q_ft[1]), at_ft: q_ft, ..e.clone() };
                     if let (true, Some(m), Some(p)) = (on_wall, pl_height, pl) {
@@ -2617,7 +2884,9 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
                         "position_basis",
                         format!(
                             "derived: drawn on {placed_by} {} ({})",
-                            if drawn_on {
+                            if on_face {
+                                format!("{} ft from the building's exterior wall face, put on it at the nearest free point", ft(dist(drawn, q) / upf))
+                            } else if drawn_on {
                                 "on the building, where it is drawn".to_string()
                             } else {
                                 format!("{} ft from the building, put on its outline at the nearest point", ft(dist(drawn, q) / upf))
@@ -2626,6 +2895,18 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
                         ),
                         "rule",
                     );
+                    if !sure {
+                        b.set(
+                            "position_unsure",
+                            format!(
+                                "where on the building is it? {sheet} is not laid on the building ({}): put on the wall nearest the side it is drawn on, unsure",
+                                fit.method
+                            ),
+                            "rule",
+                        );
+                        b.issues.push("position_unsure".into());
+                        unsure += 1;
+                    }
                     out.tags.push(b);
                     out.lights_built_on_building += 1;
                 }
@@ -2819,6 +3100,12 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         out.heads += heads;
         multi.push((out.tags.len(), heads, m, spread.to_radians(), away));
         out.tags.push(e);
+    }
+    if unsure > 0 {
+        out.findings.push(format!(
+            "{sheet}: {unsure} luminaire(s) on the building put on the wall nearest the side each is drawn on, unsure: the sheet is not laid on the building ({}; where on the building is each?)",
+            fit.method
+        ));
     }
     if !mounted.is_empty() {
         out.findings.push(format!(
@@ -5155,6 +5442,130 @@ mod tests {
             .map(|t| (mount(t), t.fields.get("mount_height_in").map(|f| f.value.clone()).unwrap_or_default()))
             .collect();
         assert_eq!(c1, [("wall".to_string(), "216".to_string())]);
+    }
+
+    /// fix-site-wall-lights-stacked-one-spot: a site plan at its printed scale drawing no outline
+    /// of its building, and a closed box elsewhere on the sheet
+    /// about the footprint's size. Its wall lights ring the building: 3 south, 2 east, 2 north,
+    /// 1 west, and a canopy light north; one pole light in the lot.
+    fn stray_outline_sheet() -> (Drawing, [f64; 4], BuildingSpec) {
+        let mut d = Drawing::default();
+        let h = 18.0;
+        // The box elsewhere (a detail's frame): 1100 x 520, nearly the footprint's area.
+        pline(&mut d, "0", &[[30_000.0, 9_000.0], [31_100.0, 9_000.0], [31_100.0, 9_520.0], [30_000.0, 9_520.0]], true);
+        // The building stands at [20000, 5000] to [20960, 5600]; none of its walls is drawn.
+        let lamp = |d: &mut Drawing, c: [f64; 2], half: f64, mark: &str| {
+            pline(d, "E-SITE", &square(c, half), true);
+            text(d, mark, c[0] + half + 15.0, c[1] - 10.0, h);
+        };
+        for c in [
+            [20_200.0, 4_988.0],
+            [20_500.0, 4_988.0],
+            [20_800.0, 4_988.0],
+            [20_972.0, 5_150.0],
+            [20_972.0, 5_450.0],
+            [20_300.0, 5_612.0],
+            [20_700.0, 5_612.0],
+            [19_988.0, 5_300.0],
+        ] {
+            lamp(&mut d, c, 10.0, "W1");
+        }
+        lamp(&mut d, [20_480.0, 5_700.0], 10.0, "C1");
+        lamp(&mut d, [21_600.0, 4_400.0], 25.0, "SL1");
+        let area = [19_000.0, 4_000.0, 32_000.0, 10_000.0];
+        let mut sp = spec_with_slab();
+        for (tag, install, words) in [("W1", "WS", "LED WALL PACK"), ("C1", "CS", "LED CANOPY DOWNLIGHT")] {
+            sp.mep.fixture_schedule.push(cadaddy_walk3d::FixtureType {
+                tag: tag.into(),
+                description: words.into(),
+                installation: install.into(),
+                source: "E-601 LIGHT FIXTURE SCHEDULE".into(),
+                ..cadaddy_walk3d::FixtureType::default()
+            });
+        }
+        (d, area, sp)
+    }
+
+    /// The building's wall face nearest `p` in the spec's walls (80 x 50 ft: 100..1060 x
+    /// 100..700, 6 in thick), and its side.
+    fn face_side(p: [f64; 2]) -> (f64, char) {
+        [(p[1] - 100.0).abs(), (p[0] - 1_060.0).abs(), (p[1] - 700.0).abs(), (p[0] - 100.0).abs()]
+            .into_iter()
+            .zip(['S', 'E', 'N', 'W'])
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((f64::INFINITY, '?'))
+    }
+
+    #[test]
+    fn building_lights_off_a_stray_outline_lay_the_sheet_and_land_apart_on_their_walls() {
+        let (d, area, sp) = stray_outline_sheet();
+        let types: BTreeSet<String> = sp.mep.fixture_schedule.iter().map(|f| f.tag.clone()).collect();
+        let real = super::super::guided::SheetScale { scale: 120.0, source: "scale note 1\" = 10'-0\"".into(), ..paper_size() };
+        // The box elsewhere alone would place it by its centre.
+        let read_only = read("E-101", &d, area, &types, 12.0);
+        assert_eq!(register(&read_only, &sp, "Level 1", true).method, "outline centre");
+        let (read, fit) = read_laid("E-101", &d, area, &types, &sp, "Level 1", Some(&real), &[]);
+        assert_eq!(fit.method, BY_LIGHTS, "{}", fit.why);
+        let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
+        let of = |mark: &str| -> Vec<[f64; 2]> {
+            built
+                .tags
+                .iter()
+                .filter(|t| t.fields.get("type").is_some_and(|f| f.value == mark))
+                .map(|t| [t.at_ft[0] * 12.0, t.at_ft[1] * 12.0])
+                .collect()
+        };
+        let walls = of("W1");
+        assert_eq!(walls.len(), 8, "{:#?}", built.tags);
+        // Each on its wall's face, on the side the plan draws it, at its own place along it.
+        let mut sides: BTreeMap<char, usize> = BTreeMap::new();
+        for p in &walls {
+            let (off, side) = face_side(*p);
+            assert!(off <= 6.0, "{p:?} is {off} in off its wall");
+            *sides.entry(side).or_default() += 1;
+        }
+        assert_eq!(sides, [('E', 2), ('N', 2), ('S', 3), ('W', 1)].into_iter().collect());
+        // Where each is drawn, on the face it is drawn by (the sheet's building at [20000, 5000]
+        // is the model's at [100, 100]).
+        for want in
+            [[300.0, 100.0], [600.0, 100.0], [900.0, 100.0], [1_060.0, 250.0], [1_060.0, 550.0], [400.0, 700.0], [800.0, 700.0], [100.0, 400.0]]
+        {
+            assert!(walls.iter().any(|q| dist(*q, want) <= 18.0), "none at {want:?}: {walls:?}");
+        }
+        let all: Vec<[f64; 2]> = walls.iter().copied().chain(of("C1")).collect();
+        for (i, a) in all.iter().enumerate() {
+            for b in all.iter().skip(i + 1) {
+                assert!(dist(*a, *b) >= 24.0, "{a:?} and {b:?} on one spot");
+            }
+        }
+        // The canopy light under the canopy north of the building; the pole in the lot.
+        assert!(of("C1").first().is_some_and(|p| p[1] >= 700.0 && p[1] <= 820.0), "{:?}", of("C1"));
+        assert_eq!(built.equipment.iter().filter(|e| e.kind == "pole").count(), 1);
+        assert!(built.tags.iter().all(|t| !t.fields.contains_key("position_unsure")));
+    }
+
+    #[test]
+    fn building_lights_on_a_sheet_not_laid_are_never_stacked_and_are_asked() {
+        let (d, area, sp) = stray_outline_sheet();
+        let types: BTreeSet<String> = sp.mep.fixture_schedule.iter().map(|f| f.tag.clone()).collect();
+        let read = read("E-101", &d, area, &types, 12.0);
+        // Laid by the box elsewhere: every light lands off one side of the building.
+        let fit = register(&read, &sp, "Level 1", true);
+        assert_eq!(fit.method, "outline centre", "{}", fit.why);
+        let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
+        let on: Vec<&ElementTag> = built.tags.iter().filter(|t| t.fields.get("type").is_some_and(|f| f.value == "W1" || f.value == "C1")).collect();
+        assert_eq!(on.len(), 9);
+        let at: Vec<[f64; 2]> = on.iter().map(|t| [t.at_ft[0] * 12.0, t.at_ft[1] * 12.0]).collect();
+        for (i, a) in at.iter().enumerate() {
+            for b in at.iter().skip(i + 1) {
+                assert!(dist(*a, *b) >= 24.0, "{a:?} and {b:?} on one spot");
+            }
+        }
+        for t in &on {
+            assert!(t.issues.iter().any(|x| x == "position_unsure"), "{t:#?}");
+            assert!(t.fields.get("position_unsure").is_some_and(|f| f.value.starts_with("where on the building")), "{t:#?}");
+        }
+        assert!(built.findings.iter().any(|f| f.contains("9 luminaire(s) on the building") && f.contains("unsure")), "{:?}", built.findings);
     }
 
     /// fix-site-poles-followup: a count before the mark is the pole's heads (`(2)Q`); a height after
