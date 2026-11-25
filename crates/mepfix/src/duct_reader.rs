@@ -3428,10 +3428,19 @@ mod tests {
         p.text(false, "TEXT", "FCU-1", [3500.0, 300.0], 4.6);
         p.text(false, "TEXT", "T", [3522.0, 301.0], 4.6);
         p.text(false, "TEXT", "FCU-2", [3524.0, 293.0], 4.6);
+        // A kitchen exhaust fan's tag alone (a floor plan's label at its duct).
+        p.text(false, "TEXT", "KEF-6", [4000.0, 300.0], 4.6);
         let (units, controls) = detect_units_and_controls(&p.d, true, false);
         let mut got: Vec<(String, String)> = units.iter().map(|e| (e.kind.clone(), e.tag.clone())).collect();
         got.sort();
-        assert_eq!(got, [("exhaust_fan".to_string(), "KEF-3".to_string()), ("outdoor_air_unit".to_string(), "OAU-1".to_string())]);
+        assert_eq!(
+            got,
+            [
+                ("exhaust_fan".to_string(), "KEF-3".to_string()),
+                ("exhaust_fan".to_string(), "KEF-6".to_string()),
+                ("outdoor_air_unit".to_string(), "OAU-1".to_string())
+            ]
+        );
         let mut c: Vec<(String, String, String, [f64; 2])> =
             controls.iter().map(|c| (c.kind.clone(), c.mark.clone(), c.serves.clone(), [c.at.x.round(), c.at.y.round()])).collect();
         c.sort_by(|a, b| a.2.cmp(&b.2));
