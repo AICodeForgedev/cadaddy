@@ -190,18 +190,67 @@ fn returns_air(sp: &BuildingSpec, kind: &str, system: &str) -> bool {
         || sp.mep.systems.iter().any(|y| y.name == system && y.duct_type == Some(cadaddy_walk3d::DuctType::Return))
 }
 
+/// The duct systems that say no air of their own (`M-DUCT`: a duct the reader found no system
+/// for): their drawn ducts may be any terminal's.
+fn untyped_ducts(sp: &BuildingSpec) -> Vec<&str> {
+    sp.mep.systems.iter().filter(|s| s.kind == MepKind::Duct && s.duct_type.is_none()).map(|s| s.name.as_str()).collect()
+}
+
+/// Whether a run was laid in by a rule (inferred), not drawn or derived from a document.
+fn inferred_run(r: &MepRun) -> bool {
+    super::provenance::made_of_run(r) == cadaddy_walk3d::Made::Inferred
+}
+
+/// The ducts of `level` (`same_floor`) a terminal of system `sys` may be connected from, each as
+/// a run of `sys`: its system's, and the drawn ones of a duct system that says no air of its own
+/// (`untyped`). `all`: every duct of the floor, whatever it carries (what no inferred duct may run
+/// along, Q6882).
+fn floor_ducts(
+    sp: &BuildingSpec,
+    sys: &str,
+    level: &str,
+    untyped: &[&str],
+    ducts: &[&str],
+    all: bool,
+    same_floor: &dyn Fn(&str, &str) -> bool,
+) -> Vec<MepRun> {
+    sp.mep
+        .runs
+        .iter()
+        .filter(|r| {
+            r.system == sys
+                || (untyped.contains(&r.system.as_str()) && !inferred_run(r))
+                || (all && ducts.contains(&r.system.as_str()) && !inferred_run(r))
+        })
+        .filter(|r| same_floor(&r.level, level))
+        .take(MAX_ITEMS)
+        .map(|r| {
+            let mut c = r.clone();
+            c.system = sys.to_string();
+            c
+        })
+        .collect()
+}
+
 /// Each air terminal with no duct of its system within the rule's connect reach on its floor
 /// (`same_floor`), a branch duct laid to it off the nearest duct of its system there (the rule's
 /// reach): its neck size (else the rule's size for its kind), at the duct's height, marked
 /// inferred with the rule's basis. Per floor and system.
+/// Q6882: a drawn duct the reader found no system for (`M-DUCT`) is a duct of the terminal's
+/// system here (it starts at the nearest drawn duct, never only at the one by the fan); no
+/// inferred piece runs along any drawn duct of the floor (within the widest one's width: where its
+/// path meets a drawn run it joins it, only the missing part is laid); and a main carried on past
+/// its end to the terminal is laid at the terminal's size (`carry_at_need_size`).
 pub(crate) fn terminal_ducts(sp: &BuildingSpec, rule: &PracticeRule, same_floor: &dyn Fn(&str, &str) -> bool) -> BTreeMap<(String, String), Filled> {
     let mut out = BTreeMap::new();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let ducts = duct_systems(sp);
+    let untyped = untyped_ducts(sp);
     let reach = rule.connect_reach_ft.max(0.0) * upf;
     let mut groups: BTreeMap<(String, String), Vec<Need>> = BTreeMap::new();
     for t in sp.mep.terminals.iter().take(MAX_ITEMS).filter(|t| air_terminal(&t.terminal_kind) && ducts.contains(&t.system.as_str())) {
-        let floor: Vec<&MepRun> = sp.mep.runs.iter().filter(|r| r.system == t.system && same_floor(&r.level, &t.level)).take(MAX_ITEMS).collect();
+        let floor = floor_ducts(sp, &t.system, &t.level, &untyped, &ducts, false, same_floor);
+        let floor: Vec<&MepRun> = floor.iter().collect();
         if reached(&floor, &t.system, &[], t.at, reach) {
             continue;
         }
@@ -219,20 +268,158 @@ pub(crate) fn terminal_ducts(sp: &BuildingSpec, rule: &PracticeRule, same_floor:
     }
     for ((level, sys), needs) in groups {
         let n = needs.len();
-        let mains: Vec<&MepRun> = sp.mep.runs.iter().filter(|r| r.system == sys && same_floor(&r.level, &level)).take(MAX_ITEMS).collect();
+        let mains = floor_ducts(sp, &sys, &level, &untyped, &ducts, false, same_floor);
+        let mains: Vec<&MepRun> = mains.iter().collect();
+        let along = floor_ducts(sp, &sys, &level, &untyped, &ducts, true, same_floor);
+        let along: Vec<&MepRun> = along.iter().collect();
         let mut ru = fill_rules(rule, &sys);
         // A duct's branch is never larger than the duct it leaves, and its main is carried on
-        // only to a terminal a document draws (Q6554).
+        // only to a terminal a document draws (Q6554), at the terminal's size (Q6882).
         let data = super::provenance::rule_data(&rule.id);
         ru.main_to_drawn_only = data.get("main_to_drawn_only").and_then(Value::as_bool).unwrap_or(false);
         ru.branch_within_run_basis = data.get("branch_within_run_basis").and_then(Value::as_str).unwrap_or_default().chars().take(400).collect();
-        let inf = super::waterfill::infer(&level, &mains, &mains, needs, upf, &ru);
+        ru.carry_at_need_size = data.get("carry_at_need_size").and_then(Value::as_bool).unwrap_or(false);
+        // Along a drawn duct: within the widest one's width of its line.
+        let widest = along.iter().map(|r| r.size_in[0]).filter(|w| w.is_finite() && *w > 0.0).fold(0.0, f64::max);
+        ru.along_ft = ru.along_ft.max((widest / 12.0).min(MAX_ALONG_FT));
+        let inf = super::waterfill::infer(&level, &mains, &along, needs, upf, &ru);
         // A return grille no return duct reaches returns through the plenum (the usual; a ducted
         // return is the alternative).
         let (plenum, unserved): (Vec<String>, Vec<String>) = inf.unserved.into_iter().partition(|u| returns_air(sp, u, &sys));
         out.insert((level, sys), Filled { needs: n, served: inf.served, runs: inf.runs, unserved, plenum });
     }
     out
+}
+
+/// The widest a drawn duct counts for what an inferred piece may not run along (feet).
+const MAX_ALONG_FT: f64 = 6.0;
+/// Inferred duct shorter than this left beside a drawn duct is dropped with it (feet).
+const MIN_LEFT_FT: f64 = 0.5;
+/// Most samples taken along one inferred segment.
+const MAX_SAMPLES: usize = 20_000;
+
+/// Rule (Q6882): no inferred duct lies on a drawn one. Each stretch of an inferred duct run that
+/// runs along (within 10 degrees of its line) a drawn or derived duct of its floor (`same_floor`),
+/// within both ducts' half widths of its centreline, is dropped: that duct is drawn there. What is
+/// left of the run stays (pieces of at least [`MIN_LEFT_FT`]). Returns the runs cut, the feet
+/// dropped and where.
+pub(crate) fn drop_inferred_on_drawn(sp: &mut BuildingSpec, same_floor: &dyn Fn(&str, &str) -> bool) -> Value {
+    let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+    let ducts: Vec<String> = duct_systems(sp).into_iter().map(str::to_string).collect();
+    let is_duct = |r: &MepRun| ducts.contains(&r.system) && r.points.len() >= 2;
+    // The drawn ducts' segments: level, ends, half width (drawing units).
+    let drawn: Vec<(String, [f64; 2], [f64; 2], f64)> = sp
+        .mep
+        .runs
+        .iter()
+        .filter(|r| is_duct(r) && !inferred_run(r))
+        .take(MAX_ITEMS)
+        .flat_map(|r| {
+            let half = if r.size_in[0].is_finite() && r.size_in[0] > 0.0 { r.size_in[0] / 24.0 * upf } else { 0.0 };
+            r.points.windows(2).map(move |w| (r.level.clone(), w[0], w[1], half))
+        })
+        .take(MAX_ITEMS * 4)
+        .collect();
+    let sin_max = 10f64.to_radians().sin();
+    let (mut cut, mut ft) = (0usize, 0.0f64);
+    let mut listed: Vec<String> = Vec::new();
+    if drawn.is_empty() {
+        return json!({"runs_cut": 0, "dropped_ft": 0.0, "where": []});
+    }
+    let runs = std::mem::take(&mut sp.mep.runs);
+    let mut kept: Vec<MepRun> = Vec::with_capacity(runs.len());
+    for r in runs {
+        if !(is_duct(&r) && inferred_run(&r)) {
+            kept.push(r);
+            continue;
+        }
+        let half = if r.size_in[0].is_finite() && r.size_in[0] > 0.0 { r.size_in[0] / 24.0 * upf } else { 0.0 };
+        let near: Vec<&(String, [f64; 2], [f64; 2], f64)> = drawn.iter().filter(|d| same_floor(&d.0, &r.level)).collect();
+        // Each segment's open stretches (not on a drawn duct), joined across its vertices.
+        let mut pieces: Vec<(Vec<[f64; 2]>, Vec<f64>)> = Vec::new();
+        let mut cur: (Vec<[f64; 2]>, Vec<f64>) = (Vec::new(), Vec::new());
+        let mut cur_seg: Option<usize> = None;
+        let mut on_ft = 0.0;
+        for (i, w) in r.points.windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
+            let bottom = r.bottoms_ft.get(i).or(r.bottoms_ft.last()).copied().unwrap_or(0.0);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = dx.hypot(dy);
+            if !(len.is_finite() && len > 0.0) {
+                continue;
+            }
+            let lying: Vec<&&(String, [f64; 2], [f64; 2], f64)> = near
+                .iter()
+                .filter(|(_, p, q, _)| {
+                    let (ex, ey) = (q[0] - p[0], q[1] - p[1]);
+                    let l = ex.hypot(ey);
+                    l > 0.0 && (dx * ey - dy * ex).abs() / (len * l) <= sin_max
+                })
+                .collect();
+            let on = |m: [f64; 2]| {
+                lying.iter().any(|(_, p, q, h)| {
+                    let (d, _, u) = super::waterfill::to_segment(m, *p, *q);
+                    u > 1e-9 && u < 1.0 - 1e-9 && d <= (h + half).max(1e-9)
+                })
+            };
+            let step = (0.25 * upf).max(1e-9);
+            let n = ((len / step).ceil() as usize).clamp(1, MAX_SAMPLES);
+            let at = |t: f64| [a[0] + dx * t, a[1] + dy * t];
+            for k in 0..n {
+                let (t0, t1) = (k as f64 / n as f64, (k + 1) as f64 / n as f64);
+                if !lying.is_empty() && on(at((t0 + t1) / 2.0)) {
+                    on_ft += len / n as f64 / upf;
+                    let done = std::mem::take(&mut cur);
+                    if done.0.len() >= 2 {
+                        pieces.push(done);
+                    }
+                    cur_seg = None;
+                    continue;
+                }
+                if cur.0.is_empty() {
+                    cur.0.push(at(t0));
+                }
+                if cur_seg == Some(i) {
+                    if let Some(last) = cur.0.last_mut() {
+                        *last = at(t1);
+                    }
+                } else {
+                    cur.0.push(at(t1));
+                    cur.1.push(bottom);
+                    cur_seg = Some(i);
+                }
+            }
+        }
+        if cur.0.len() >= 2 {
+            pieces.push(cur);
+        }
+        if on_ft <= 1e-6 {
+            kept.push(r);
+            continue;
+        }
+        cut += 1;
+        ft += on_ft;
+        if listed.len() < MAX_LISTED {
+            listed.push(format!("{} {} {:.1} ft", r.level, r.system, on_ft));
+        }
+        for (pts, bottoms) in pieces {
+            let l: f64 = pts.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>() / upf;
+            if l < MIN_LEFT_FT {
+                ft += l;
+                continue;
+            }
+            let mut c = r.clone();
+            c.bottoms_ft = if bottoms.len() + 1 == pts.len() {
+                bottoms
+            } else {
+                vec![r.bottoms_ft.first().copied().unwrap_or(0.0); pts.len().saturating_sub(1).max(1)]
+            };
+            c.points = pts;
+            kept.push(c);
+        }
+    }
+    sp.mep.runs = kept;
+    json!({"runs_cut": cut, "dropped_ft": (ft * 10.0).round() / 10.0, "where": listed})
 }
 
 // ─── The measure ─────────────────────────────────────────────────────────────
@@ -546,11 +733,106 @@ mod tests {
                 r.size_source
             );
         }
-        // No 18x18 main carried on toward the grille no document draws; to the drawn one it is.
-        let mains: Vec<&MepRun> = f.runs.iter().filter(|r| r.size_in == [18.0, 18.0]).collect();
+        // No main carried on toward the grille no document draws; to the drawn one it is, at the
+        // grille's 10" (never the 18x18 main's size, Q6882).
+        let mains: Vec<&MepRun> = f.runs.iter().filter(|r| r.size_source.contains("main carried on")).collect();
         assert_eq!(mains.len(), 1, "one main carried on, to the drawn grille: {mains:?}");
-        assert!(mains.iter().all(|r| r.size_source.contains("main carried on")), "{mains:?}");
+        assert!(mains.iter().all(|r| r.size_in == [10.0, 0.0] && near(r, -20.0, 100.0)), "{mains:?}");
+        assert!(!f.runs.iter().any(|r| r.size_in == [18.0, 18.0]), "{:?}", f.runs);
         let to_copied: Vec<&MepRun> = f.runs.iter().filter(|r| near(r, 60.0, 102.0)).collect();
         assert!(!to_copied.is_empty() && to_copied.iter().all(|r| r.size_in[0] <= 10.0 && r.size_in[1] == 0.0), "{to_copied:?}");
+    }
+
+    /// Q6882: a restroom exhaust trunk drawn in three sizes, the two nearest the grilles typed by
+    /// no system (`M-DUCT`: the reader found none), the one at the fan `EA`; a grille 11 ft off
+    /// the trunk's side, another past its far end. Before the fix the grilles were fed off the
+    /// fan's 24x14 duct, carried on 26 ft along the drawn trunk at 24x14.
+    #[test]
+    fn a_terminal_is_fed_off_the_nearest_drawn_duct_never_along_one_and_at_its_own_size() {
+        let mut sp = BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+        for (name, ty) in [("EA", Some("exhaust")), ("M-DUCT", None)] {
+            sp.mep.systems.push(
+                serde_json::from_value(
+                    json!({"name": name, "layer": format!("M-{name}"), "kind": "duct", "size_in": [12, 12], "bottom_ft": 9.0, "duct_type": ty}),
+                )
+                .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        let sized = |sys: &str, x0: f64, x1: f64, z: [f64; 2]| {
+            let mut r = run(sys, &[[x0, 70.0], [x1, 70.0]]);
+            r.size_in = z;
+            r
+        };
+        sp.mep.runs =
+            vec![sized("M-DUCT", 94.0, 78.0, [12.0, 10.0]), sized("M-DUCT", 98.5, 95.0, [18.0, 12.0]), sized("EA", 104.0, 99.5, [24.0, 14.0])];
+        let t = |x: f64, y: f64| -> cadaddy_walk3d::MepTerminal {
+            serde_json::from_value(json!({"system": "EA", "level": "2", "at": [x * 12.0, y * 12.0], "size_in": [10, 10], "bottom_ft": 8.5,
+                "terminal_kind": "exhaust_grille", "made": "drawn"}))
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        sp.mep.terminals = vec![t(86.0, 59.0), t(74.0, 58.0)];
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let rule = super::super::provenance::rule("M-BRANCH-DUCT");
+        let got = terminal_ducts(&sp, &rule, &same);
+        let f = got.get(&("2".to_string(), "EA".to_string())).unwrap_or_else(|| panic!("{got:?}"));
+        let said: Vec<String> = f
+            .runs
+            .iter()
+            .map(|r| format!("{:?} {:?} {}", r.size_in, r.points.iter().map(|p| [p[0] / 12.0, p[1] / 12.0]).collect::<Vec<_>>(), r.size_source))
+            .collect();
+        assert_eq!((f.needs, f.served), (2, 2), "{said:?}");
+        // At the grilles' size, never the fan's duct's.
+        assert!(f.runs.iter().all(|r| r.size_in == [10.0, 0.0] && r.system == "EA" && r.made == Made::Inferred), "{said:?}");
+        // Nothing laid along the drawn trunk (y 70 from x 78 to 104).
+        let along = |r: &MepRun| {
+            r.points.windows(2).any(|w| {
+                (w[0][1] - 70.0 * 12.0).abs() < 1.0 && (w[1][1] - 70.0 * 12.0).abs() < 1.0 && {
+                    let (a, b) = (w[0][0].min(w[1][0]) / 12.0, w[0][0].max(w[1][0]) / 12.0);
+                    b.min(104.0) - a.max(78.0) > 0.1
+                }
+            })
+        };
+        assert!(!f.runs.iter().any(along), "{said:?}");
+        // The one beside the trunk teed off it (11 ft down); the one past its end off the 12x10's
+        // end (4 ft on, 12 ft down): about 27 ft in all, not the 38 ft over the fan's duct.
+        let ft = f.feet(12.0);
+        assert!((ft - 27.0).abs() < 1.0, "{ft} {said:?}");
+    }
+
+    /// Q6882 rule 3: an inferred duct piece lying on a drawn duct is dropped and reported; what
+    /// runs past the drawn duct's end and off it at right angles stays.
+    #[test]
+    fn an_inferred_duct_lying_on_a_drawn_one_is_dropped_and_reported() {
+        let mut sp = BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+        sp.mep.systems.push(
+            serde_json::from_value(
+                json!({"name": "EA", "layer": "M-EA", "kind": "duct", "size_in": [12, 10], "bottom_ft": 9.0, "duct_type": "exhaust"}),
+            )
+            .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let mut drawn = run("EA", &[[0.0, 0.0], [40.0, 0.0]]);
+        drawn.size_in = [12.0, 10.0];
+        let mut laid = run("EA", &[[-10.0, 0.0], [30.0, 0.0], [30.0, 10.0]]);
+        laid.size_in = [10.0, 0.0];
+        laid.bottoms_ft = vec![9.0, 9.0];
+        super::super::provenance::set_run(&mut laid, Made::Inferred, "inferred: test");
+        let pipe = run("SAN", &[[0.0, 0.0], [40.0, 0.0]]);
+        let mut pipe_laid = pipe.clone();
+        super::super::provenance::set_run(&mut pipe_laid, Made::Inferred, "inferred: test");
+        sp.mep.runs = vec![drawn, laid, pipe, pipe_laid];
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let report = drop_inferred_on_drawn(&mut sp, &same);
+        assert_eq!(report["runs_cut"], json!(1), "{report}");
+        assert!((report["dropped_ft"].as_f64().unwrap_or(0.0) - 30.0).abs() < 0.6, "{report}");
+        let left: Vec<Vec<[f64; 2]>> = sp
+            .mep
+            .runs
+            .iter()
+            .filter(|r| r.system == "EA" && r.made == Made::Inferred)
+            .map(|r| r.points.iter().map(|p| [(p[0] / 12.0 * 4.0).round() / 4.0, (p[1] / 12.0 * 4.0).round() / 4.0]).collect())
+            .collect();
+        assert_eq!(left, vec![vec![[-10.0, 0.0], [0.0, 0.0]], vec![[30.0, 0.0], [30.0, 10.0]]], "{left:?}");
+        // A pipe is no duct: left alone.
+        assert_eq!(sp.mep.runs.iter().filter(|r| r.system == "SAN").count(), 2);
     }
 }

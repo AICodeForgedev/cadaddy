@@ -2816,7 +2816,8 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         // line of its floor reaches, each air terminal no duct of its system reaches.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
             let filled = fill_in_rest(job, &mut sp, &footprint, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
-            if filled.get("runs").and_then(Value::as_u64).unwrap_or(0) > 0 {
+            let cut = filled.pointer("/inferred_duct_on_drawn/runs_cut").and_then(Value::as_u64).unwrap_or(0);
+            if filled.get("runs").and_then(Value::as_u64).unwrap_or(0) > 0 || cut > 0 {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
             progress_line(&format!("  filled in where no plan connects it: {filled}"));
@@ -6572,9 +6573,30 @@ pub(super) fn fill_in_rest(
     }
     let n = laid.len();
     sp.mep.runs.extend(laid);
+    // No inferred duct lies on a drawn one (Q6882): what does is that duct, dropped and reported.
+    let on_drawn = super::fillin::drop_inferred_on_drawn(sp, &|a, b| storey_key(a) == storey_key(b));
+    if on_drawn.get("runs_cut").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!(
+                "Inferred duct lying on drawn duct dropped: {} ft from {} run(s)",
+                on_drawn.get("dropped_ft").and_then(Value::as_f64).unwrap_or(0.0),
+                on_drawn.get("runs_cut").and_then(Value::as_u64).unwrap_or(0)
+            ),
+            &format!(
+                "An inferred duct never runs along a drawn one (within both ducts' half widths of its line): there the drawn duct is the duct, and only the part no plan draws stays inferred. Where: {}",
+                on_drawn.get("where").map(Value::to_string).unwrap_or_default()
+            ),
+            1,
+            vec!["Check the drawn ducts these inferred connections join against the mechanical plans".into()],
+            None,
+            false,
+        );
+    }
     json!({
         "runs": n, "plumbing_runs": n_plumbing, "plumbing": by_system.iter().map(|(k, (n, s, ft))| (k.clone(), json!({"needs": n, "served": s, "ft": (ft * 10.0).round() / 10.0}))).collect::<serde_json::Map<_, _>>(),
         "by_floor": per_floor, "terminals": {"needs": t_needs, "served": t_served, "ft": (t_ft * 10.0).round() / 10.0, "plenum_return": t_plenum, "left": t_left.len()},
+        "inferred_duct_on_drawn": on_drawn,
     })
 }
 
