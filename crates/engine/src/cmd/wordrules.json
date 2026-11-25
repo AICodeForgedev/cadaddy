@@ -3611,6 +3611,10 @@
     ]
    ]
   },
+  "pipes.legend_line_words": {
+   "source": "drafting convention: a plumbing or mechanical legend row naming a line type (`FW  FILTERED WATER PIPING`, `GW  GREASE WASTE PIPING`) keys the letters printed in that line's breaks and along it: the line's label, never a device or fixture mark (Q6894)",
+   "words": ["PIPING", "PIPE"]
+  },
   "pipes.water_systems": {
    "source": "(trade practice: the water systems a floor's plumbing plan draws; moved from guided.rs `WATER`)",
    "words": [

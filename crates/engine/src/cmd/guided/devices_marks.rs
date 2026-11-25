@@ -1133,6 +1133,17 @@ pub(super) fn device_census(
                         *c.not_device.entry(NOT_ELECTRICAL_SWITCH_WHY).or_default() += 1;
                         c.fates.push((h.0, MarkFate::not_object(NOT_ELECTRICAL_SWITCH_WHY)));
                     }
+                    // A pipe system's letters in a line's breaks or along it (`FW`), on a plan
+                    // that isn't electrical, label the line, even where a legend lists them as
+                    // its line type (Q6894).
+                    TagVerdict::Device(t)
+                        if !electrical(&sheet)
+                            && !fire_alarm_sheet
+                            && pipe_line_label(&t, legend.rows.get(&t).or_else(|| shared_rows.get(&t).map(|(_, r)| r)), plumbing) =>
+                    {
+                        *c.not_device.entry(PIPE_LINE_LABEL_WHY).or_default() += 1;
+                        c.fates.push((h.0, MarkFate::not_object(PIPE_LINE_LABEL_WHY)));
+                    }
                     // A sheet of no level (uncertain, not answered) or on the site datum is a
                     // reference sheet: nothing on it is a model element.
                     TagVerdict::Device(t) if !building_at(&sheet, [at.x, at.y]) => {

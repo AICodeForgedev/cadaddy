@@ -222,6 +222,30 @@ pub(super) fn apply_symbol_list(sp: &mut cadaddy_walk3d::BuildingSpec, rows: &[S
     n
 }
 
+/// Why a mark that labels a pipe line is no device.
+pub(super) const PIPE_LINE_LABEL_WHY: &str =
+    "a pipe line's label (its system's letters, printed in the line's breaks or along it): no device or fixture";
+
+/// Whether a mark on a plan that isn't electrical labels a pipe line (Q6894) rather than tagging
+/// a device: its legend row (`row`, when one lists it) names a line type (`FILTERED WATER
+/// PIPING`: rules data `pipes.legend_line_words`), or, on a plumbing plan, it is a pipe
+/// system's letters (`FW`, `GW`, `CW`: `pipes.system_letters`) and no legend row makes it a
+/// device (`EWF  ELECTRIC WATER FOUNTAIN` would).
+pub(super) fn pipe_line_label(tag: &str, row: Option<&cadaddy_mepfix::device_types::LegendRow>, plumbing: bool) -> bool {
+    let line_row = |r: &cadaddy_mepfix::device_types::LegendRow| {
+        let words: Vec<String> = r.description.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_ascii_uppercase).collect();
+        cadaddy_mepfix::wordrules::words("pipes.legend_line_words").iter().any(|w| words.iter().any(|x| x == w))
+    };
+    if row.is_some_and(line_row) {
+        return true;
+    }
+    let t = tag.trim();
+    plumbing
+        && !t.is_empty()
+        && cadaddy_mepfix::wordrules::pairs("pipes.system_letters").iter().any(|(code, _)| code.eq_ignore_ascii_case(t))
+        && row.is_none_or(|r| legend_kind(&r.description).is_none())
+}
+
 pub(super) fn row_kind(row: &cadaddy_mepfix::device_types::LegendRow, plumbing: bool) -> Option<(&'static str, &'static str)> {
     let table = row.table.to_ascii_uppercase();
     // A plumbing fixture schedule's row: a plumbing fixture (its own schedule names it later).
