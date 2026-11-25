@@ -617,12 +617,70 @@ pub fn builds_so_far() -> usize {
 
 /// Build the drawing's 3D building from `g`; the counts.
 pub(crate) fn build(s: &mut Session, g: &WallGen) -> Result<Value> {
-    build_with_progress(s, g, &(web_time::Instant::now() + std::time::Duration::from_secs(3600)), &[])
+    build_with_progress(s, g, &(web_time::Instant::now() + std::time::Duration::from_secs(3600)), &[], &[])
 }
 
-/// [`build`] with per-level progress events and a deadline (Q6029 MUST 2/3), and the traced
-/// rooms' ceilings the walls built to the ceiling stop at.
-pub(crate) fn build_with_progress(s: &mut Session, g: &WallGen, deadline: &web_time::Instant, ceilings: &[RoomCeiling]) -> Result<Value> {
+/// Whether a room's name is an outdoor space's (rule data `levels.outdoor_room_words`, a word of
+/// the name: `UPPER PATIO`, `TERRACE 210`): its slab is its own, never the storey's floor.
+pub(crate) fn outdoor_room(name: &str) -> bool {
+    let words: Vec<String> =
+        name.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    cadaddy_mepfix::wordrules::words("levels.outdoor_room_words").iter().any(|w| words.iter().any(|x| x.eq_ignore_ascii_case(w)))
+}
+
+/// A traced room a level's floor is under (Q6879): its level, outline (sheet units) and name,
+/// and whether it is outdoors ([`outdoor_room`]: a slab of its own).
+pub(crate) struct RoomFloor {
+    pub level: String,
+    pub outline: Vec<Vec2>,
+    pub name: String,
+    pub outdoor: bool,
+}
+
+/// Most outdoor rooms given a slab of their own on one level.
+const MAX_OUTDOOR_SLABS: usize = 200;
+/// An outdoor room this much on its storey's floor already gets no slab of its own.
+const OUTDOOR_ON_FLOOR: f64 = 0.5;
+
+/// The share of `outline` (sampled on a grid of about 50 a side, at least `step` apart) inside
+/// the plate `o`'s rectangles.
+fn share_on_plate(o: &outline::Outline, outline: &[Vec2], step: f64) -> f64 {
+    let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for p in outline {
+        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+    }
+    let step = step.max((hi.x - lo.x).max(hi.y - lo.y) / 50.0);
+    if !(step.is_finite() && step > 0.0) {
+        return 0.0;
+    }
+    let (mut all, mut on) = (0usize, 0usize);
+    let mut y = lo.y + step / 2.0;
+    while y < hi.y {
+        let mut x = lo.x + step / 2.0;
+        while x < hi.x {
+            let p = Vec2::new(x, y);
+            if cadaddy_geom::point_in_polygon(outline, p) {
+                all += 1;
+                on += usize::from(o.rects.iter().any(|[a, b]| p.x >= a.x && p.x <= b.x && p.y >= a.y && p.y <= b.y));
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if all == 0 { 0.0 } else { on as f64 / all as f64 }
+}
+
+/// [`build`] with per-level progress events and a deadline (Q6029 MUST 2/3), the traced rooms'
+/// ceilings the walls built to the ceiling stop at, and the traced rooms (outdoor ones not) the
+/// floors are under.
+pub(crate) fn build_with_progress(
+    s: &mut Session,
+    g: &WallGen,
+    deadline: &web_time::Instant,
+    ceilings: &[RoomCeiling],
+    rooms: &[RoomFloor],
+) -> Result<Value> {
     BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let scene = cadaddy_walk3d::derive(s.doc()?, &g.rules);
     let upf = if scene.units_per_foot.is_finite() && scene.units_per_foot > 0.0 { scene.units_per_foot } else { 12.0 };
@@ -718,8 +776,44 @@ pub(crate) fn build_with_progress(s: &mut Session, g: &WallGen, deadline: &web_t
     for (si, pl) in &planned {
         let Some((lo, hi)) = pl.footprint() else { continue };
         let walls: Vec<(Vec2, Vec2, f64)> = pl.walls.iter().map(|w| (w.a, w.b, w.thickness)).collect();
-        let open = open_below.get(si).map_or_else(outline::OpenBelow::default, |(at, edges)| outline::OpenBelow { at, edges });
+        let level_name = scene.levels.get(*si).map_or("", |l| l.name.as_str());
+        // Its rooms (each has floor under it) and window panes (no way into a space), Q6879.
+        let level_rooms: Vec<Vec<Vec2>> = rooms.iter().filter(|r| r.level == level_name && !r.outdoor).map(|r| r.outline.clone()).collect();
+        let panes: Vec<(Vec2, Vec2, f64)> =
+            pl.leaves.iter().filter(|l| l.window).map(|l| l.frame.map_or((l.a, l.b, l.thickness), |(a, b)| (a, b, l.thickness))).collect();
+        let (at, edges) = open_below.get(si).map_or((&[][..], &[][..]), |(at, edges)| (at.as_slice(), edges.as_slice()));
+        // A flight going down from an upper floor is an opening in it; the lowest stands on its.
+        let upper = scene.levels.get(*si).is_some_and(|l| l.elevation_ft > lowest + 1e-6);
+        let flights: &[(Vec2, Vec2)] = if upper { &pl.treads } else { &[] };
+        let open =
+            outline::PlateHints { at, edges, rooms: &level_rooms, panes: &panes, flights, deck: cadaddy_walk3d::levels::is_mezzanine(level_name) };
         let (plate, tally) = outline::building_open(&walls, lo, hi, upf, &open);
+        if let Some(level) = scene.levels.get(*si) {
+            if tally.rooms_added > 0 {
+                notes.push(format!(
+                    "{}: its floor slab takes in {} space(s) ({} sq ft) with a room in them that its walls close round only across a gap wider than a door (an outside wall the plan's linework leaves open): every room has floor under it.",
+                    level.name, tally.rooms_added, tally.rooms_sf
+                ));
+            }
+            if tally.closed > 0 {
+                notes.push(format!(
+                    "{}: {} closed space(s) ({} sq ft) with no way in, no room in them and mostly the outside past their walls left out of the mezzanine's floor (its floor is its rooms and the spaces open to them: a low roof drawn beside it is none).",
+                    level.name, tally.closed, tally.closed_sf
+                ));
+            }
+            if tally.flights_sf > 0 {
+                notes.push(format!(
+                    "{}: {} sq ft of stair flights going down from it left out of its floor (the flight's opening).",
+                    level.name, tally.flights_sf
+                ));
+            }
+            if tally.trimmed_sf > 0 {
+                notes.push(format!(
+                    "{}: {} sq ft of strips narrower than 2' hung off the walls' outside faces trimmed off its floor slab.",
+                    level.name, tally.trimmed_sf
+                ));
+            }
+        }
         if tally.missed > 0
             && let Some(level) = scene.levels.get(*si)
         {
@@ -860,6 +954,67 @@ pub(crate) fn build_with_progress(s: &mut Session, g: &WallGen, deadline: &web_t
         let common = Common { layer: layer_of(grp.part).into(), xdata: xdata.into(), ..Common::default() };
         if d.add(&cadaddy_doc::Space::Model, common, EntityKind::Mesh(m)).is_ok() {
             *counts.entry(part_name(grp.part)).or_insert(0) += 1;
+        }
+    }
+    // Each outdoor room's slab (a patio, a terrace, Q6879): an element of its own under the room
+    // the plan draws and tags, at its storey's floor and its slab's thickness, never part of the
+    // storey's floor inside the walls.
+    for (si, pl) in &planned {
+        let Some(level) = scene.levels.get(*si) else { continue };
+        let t = slab_of(&level.name);
+        let mut made = Vec::new();
+        let mut leaked = Vec::new();
+        // The storey's floor, square sheet units: an outdoor room traced bigger is a trace that got
+        // out into the site, no patio.
+        let floor_area = plates.get(si).map_or(0.0, |o| o.rects.iter().map(|[a, b]| (b.x - a.x) * (b.y - a.y)).sum::<f64>());
+        for r in rooms.iter().filter(|r| r.outdoor && r.level == level.name).take(MAX_OUTDOOR_SLABS) {
+            if plates.get(si).is_some_and(|o| share_on_plate(o, &r.outline, upf) >= OUTDOOR_ON_FLOOR) {
+                continue;
+            }
+            let area = cadaddy_geom::shoelace(&r.outline).abs();
+            if !area.is_finite() || area > floor_area {
+                leaked.push(r.name.clone());
+                continue;
+            }
+            let Some(m) = super::bspec::prism(&r.outline, pl.z0 - t.max(0.0), pl.z0) else { continue };
+            let inches = cadaddy_walk3d::inches(t / upf * 12.0);
+            let name: String = r.name.replace(':', " -").chars().take(100).collect();
+            let mut xdata = tag(Part::Floor, &level.name, Handle(0));
+            xdata.extend(
+                [
+                    "floor:slab".to_string(),
+                    format!("thick_in:{}", (t / upf * 12.0 * 1000.0).round() / 1000.0),
+                    "thick_from:default".to_string(),
+                    format!("outdoor:{name}"),
+                ]
+                .into_iter()
+                .map(|value| RawTag { code: 1000, value }),
+            );
+            xdata.extend(super::provenance::tags(
+                cadaddy_walk3d::Made::Derived,
+                &format!("a slab of its own under the outdoor room {name} the plan draws and tags ({inches}: the storey's slab, no slab note of its own read)"),
+            ));
+            let common = Common { layer: layer_of(Part::Floor).into(), xdata: xdata.into(), ..Common::default() };
+            if d.add(&cadaddy_doc::Space::Model, common, EntityKind::Mesh(m)).is_ok() {
+                *counts.entry(part_name(Part::Floor)).or_insert(0) += 1;
+                made.push(name);
+            }
+        }
+        if !made.is_empty() {
+            notes.push(format!(
+                "{}: {} outdoor room(s) given a slab of their own, not the storey's floor: {}.",
+                level.name,
+                made.len(),
+                made.join(", ")
+            ));
+        }
+        if !leaked.is_empty() {
+            notes.push(format!(
+                "{}: {} outdoor room(s) traced bigger than the storey's floor (the trace got out into the site) given no slab: {}.",
+                level.name,
+                leaked.len(),
+                leaked.join(", ")
+            ));
         }
     }
     let c = |k: &str| counts.get(k).copied().unwrap_or(0);
@@ -1406,7 +1561,7 @@ const MAX_OPEN_BELOW_LABELS: usize = 64;
 
 /// Where a level's plan (inside its region) labels a space open to the storey under it (rule data
 /// `levels.open_below_words`, the whole label word for word): its insertion point.
-fn open_below_labels(d: &Drawing, level: &cadaddy_walk3d::Level) -> Vec<Vec2> {
+pub(crate) fn open_below_labels(d: &Drawing, level: &cadaddy_walk3d::Level) -> Vec<Vec2> {
     let words = |t: &str| t.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     let list: Vec<String> = cadaddy_mepfix::wordrules::words("levels.open_below_words").iter().map(|w| words(w)).collect();
     let ents: Vec<&Arc<Entity>> =
@@ -2229,6 +2384,9 @@ struct PlanLevel {
     door_tags: doortags::DoorTagReport,
     /// What sets each window's frame: its depth and the plane it stands at (Q6828).
     frames: Arc<winframe::Frames>,
+    /// The tread lines of the stair flights the plan draws (Q6879): no floor over a flight
+    /// going down from an upper floor.
+    treads: Vec<(Vec2, Vec2)>,
 }
 
 /// A box on the centreline `a`–`b`, `t` thick, from `z0` up to `z1`, added to `m`.
@@ -2303,6 +2461,7 @@ pub(crate) fn wall_with_window(a: Vec2, b: Vec2, t: f64, top: f64, cut: (f64, f6
         window_tally: WindowTally::default(),
         door_tags: doortags::DoorTagReport::default(),
         frames: Arc::default(),
+        treads: Vec::new(),
     };
     pl.meshes().into_iter().map(|(p, m, ..)| (part_name(p), m)).collect()
 }
@@ -3682,6 +3841,7 @@ fn plan_level_with(
         window_tally: WindowTally::default(),
         door_tags: doortags::DoorTagReport::default(),
         frames: Arc::new(winframe::Frames::of(g.spec.as_ref())),
+        treads: Vec::new(),
     };
     // The level's objects: those inside its region (all of model space without one).
     let ents: Vec<&Arc<Entity>> = d
@@ -3862,7 +4022,8 @@ fn plan_level_with(
     segs.truncate(own_segs);
     // A stair drawn as linework (no stair block): its tread lines a tread apart pair up like a
     // wall's faces. They are the stair's, read by the stair reader (Q6429).
-    let treads = drop_stair_treads(&segs, &mut found, k);
+    let (treads, tread_lines) = drop_stair_treads(&segs, &mut found, k);
+    pl.treads = tread_lines;
     // Nor are short pairs side by side in a ladder (a flight's tread lines between a stringer and
     // the wall) jambs.
     drop_ladders(&mut squat, k);
@@ -8115,10 +8276,15 @@ fn drop_ladders(squat: &mut Vec<super::perceive::geometry::Pair>, k: f64) -> usi
 
 /// Line pairs that are no wall: both faces tread lines of one stair flight
 /// ([`super::stairs::tread_lines`]: a row of four or more equal lines a tread apart, stopping on
-/// the stringers or the enclosure's walls at both ends). How many were dropped.
-pub(crate) fn drop_stair_treads(segs: &[super::perceive::geometry::Seg], found: &mut Vec<super::perceive::geometry::Pair>, k: f64) -> usize {
+/// the stringers or the enclosure's walls at both ends). How many were dropped, and the tread
+/// lines (a flight's footprint, Q6879).
+pub(crate) fn drop_stair_treads(
+    segs: &[super::perceive::geometry::Seg],
+    found: &mut Vec<super::perceive::geometry::Pair>,
+    k: f64,
+) -> (usize, Vec<(Vec2, Vec2)>) {
     if found.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     let lines: Vec<(Vec2, Vec2)> = segs.iter().map(|s| (s.a, s.b)).collect();
     let treads = super::stairs::tread_lines(&lines, k);
@@ -8128,7 +8294,8 @@ pub(crate) fn drop_stair_treads(segs: &[super::perceive::geometry::Seg], found: 
         let [a, b] = p.faces;
         !(tread(a) && tread(b))
     });
-    before - found.len()
+    let tread_lines = lines.iter().zip(&treads).filter(|(_, t)| **t).map(|(l, _)| *l).collect();
+    (before - found.len(), tread_lines)
 }
 
 /// Keep the building on a plan drawn in `region` (sheet units, `upf` per foot). The building is
@@ -8656,6 +8823,18 @@ fn open_walls_across_doors(walls: &mut Vec<PlanWall>, leaves: &[Leaf], k: f64) -
 
 #[cfg(test)]
 mod tests {
+    /// Q6879: an outdoor room (a patio, a terrace) has a slab of its own, never the storey's
+    /// floor; a room named for something else is indoors.
+    #[test]
+    fn a_patio_is_an_outdoor_room() {
+        for name in ["Upper Patio", "TERRACE 210", "Covered Porch", "BALCONY"] {
+            assert!(outdoor_room(name), "{name}");
+        }
+        for name in ["Dishwash", "Mechanical Room", "Patisserie", "DECKING STORAGE", ""] {
+            assert!(!outdoor_room(name), "{name}");
+        }
+    }
+
     /// Q6410: a floor plate tiled in rectangles that meet in a T (one rectangle's side runs past
     /// two others') draws its outline only, facing up or down, as a sheet or a slab.
     #[test]
@@ -11499,6 +11678,7 @@ mod tests {
             window_tally: WindowTally::default(),
             door_tags: doortags::DoorTagReport::default(),
             frames: Arc::default(),
+            treads: Vec::new(),
         }
     }
 

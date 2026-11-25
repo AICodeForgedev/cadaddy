@@ -4625,6 +4625,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // A storey whose rooms cover far less than its floor: rooms built to their casework, or left
     // out (Q6487).
     under_roomed_check(s, job, &mut result)?;
+    // Every room on its storey's floor, and each storey's floor beside the area its code sheet
+    // prints (Q6879).
+    floor_check(s, job, &mut result)?;
     bim_step(s, job, "wall plausibility", t);
     Ok(result)
 }
@@ -4779,6 +4782,98 @@ pub(super) fn under_roomed_check(s: &Session, job: &mut GuidedJob, result: &mut 
                 .collect::<Vec<_>>()
         );
     }
+    Ok(())
+}
+
+/// Each storey's floor against its rooms and the area its documents print (Q6879): the rooms with
+/// no floor under most of them ([`super::floorcheck::off_floor`]) a finding, each level's floor
+/// area beside the cover or code sheet's figure ([`super::floorcheck::printed_level_areas`]).
+pub(super) fn floor_check(s: &Session, job: &mut GuidedJob, result: &mut Value) -> Result<()> {
+    use super::floorcheck as fc;
+    let d = s.doc()?;
+    let upf = super::elemprops::units_per_foot(d);
+    if !(upf.is_finite() && upf > 0.0) {
+        return Ok(());
+    }
+    // Each level's floor: its area and its up-facing triangles in plan.
+    let mut floors: std::collections::BTreeMap<String, (f64, Vec<[cadaddy_geom::Vec2; 3]>)> = std::collections::BTreeMap::new();
+    for e in super::bimwork::elements(d).iter().filter(|e| e.category == "floor") {
+        let Some(x) = d.entity(e.handle) else { continue };
+        let cadaddy_doc::EntityKind::Mesh(m) = &x.kind else { continue };
+        let entry = floors.entry(e.level.clone()).or_default();
+        // An outdoor room's slab of its own is under its room, not the storey's floor.
+        if !x.common.xdata.iter().any(|t| t.code == 1000 && t.value.starts_with("outdoor:")) {
+            entry.0 += super::bimlook::plan_area(m) / (upf * upf);
+        }
+        for t in m.triangles().into_iter().take(400_000) {
+            let n = (t[1] - t[0]).cross(t[2] - t[0]);
+            if n.is_finite() && n.len() > 0.0 && n.z / n.len() > 0.7 {
+                entry.1.push([t[0].xy(), t[1].xy(), t[2].xy()]);
+            }
+        }
+    }
+    if floors.is_empty() {
+        return Ok(());
+    }
+    // The rooms off their floor.
+    let mut off: Vec<String> = Vec::new();
+    for r in super::bspec::room_elements(d) {
+        let Some((_, tris)) = floors.get(&r.level) else { continue };
+        if let Some(share) = fc::share_on_floor(&r.outline, tris, upf)
+            && fc::off_floor(share)
+        {
+            let label = r.number.as_deref().map_or_else(|| r.name.clone(), |n| format!("{} {n}", r.name));
+            off.push(format!("{} {label} ({:.0}% on the floor)", r.level, 100.0 * share));
+        }
+    }
+    if !off.is_empty() {
+        let each: Vec<String> = off.iter().take(MAX_QUESTIONS_PER_STAGE).cloned().collect();
+        progress_line(&format!("  rooms not over their floor: {}", each.join("; ")));
+        job.add_finding(
+            StageName::BimBuild,
+            &format!("{} room(s) with no floor under most of them", off.len()),
+            &format!(
+                "Every room of a storey stands on its floor: the floor's outline left these out (an outside wall the plan's linework leaves open, a room traced outdoors): {}",
+                each.join("; ")
+            ),
+            3,
+            vec!["Check the level's outside walls (wallgen.plan) and the room's outline (rooms.list)".into()],
+            None,
+            false,
+        );
+        result["rooms_off_floor"] = json!(each);
+    }
+    // Each storey's floor beside the area its documents print.
+    let ents: Vec<&std::sync::Arc<cadaddy_doc::Entity>> = d
+        .model
+        .iter()
+        .filter(|e| super::wallgen::made_as(e).is_none() && matches!(e.kind, cadaddy_doc::EntityKind::Text(_) | cadaddy_doc::EntityKind::MText(_)))
+        .collect();
+    let texts: Vec<(String, cadaddy_geom::Vec2, f64)> = super::perceive::texts(&ents).into_iter().map(|(_, t, at, h)| (t, at, h)).collect();
+    let printed = fc::printed_level_areas(&texts);
+    let mut each = Vec::new();
+    let mut said = Vec::new();
+    for (level, (sq_ft, _)) in &floors {
+        let key = cadaddy_walk3d::levels::canonical_level(level).map(|(c, _)| c);
+        let p = key.as_ref().and_then(|k| printed.iter().find(|p| p.level == *k));
+        match p {
+            Some(p) => {
+                each.push(format!(
+                    "{level} {sq_ft:.0} sq ft (printed {:.0} sq ft, {}: {:+.0}%)",
+                    p.sq_ft,
+                    p.label,
+                    100.0 * (sq_ft - p.sq_ft) / p.sq_ft
+                ));
+                said.push(json!({"level": level, "floor_sq_ft": sq_ft.round(), "printed_sq_ft": p.sq_ft.round(), "printed_as": p.label}));
+            }
+            None => {
+                each.push(format!("{level} {sq_ft:.0} sq ft"));
+                said.push(json!({"level": level, "floor_sq_ft": sq_ft.round()}));
+            }
+        }
+    }
+    progress_line(&format!("  floors by level: {}", each.join("; ")));
+    result["floors_by_level"] = json!(said);
     Ok(())
 }
 
