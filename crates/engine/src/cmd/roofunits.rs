@@ -32,7 +32,7 @@ const MAX_DROPS: usize = 4;
 /// What [`to_roof`] did.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct RoofUnits {
-    /// Floor plans' readings of units the roof has (`RTU-1 (Level 1, M101)`): taken out.
+    /// Floor plans' readings of units the roof has (`RTU-1 (Level 1, M-1)`): taken out.
     pub dropped: Vec<String>,
     /// Rooftop units only a floor plan tags, now on the roof over that spot.
     pub moved: Vec<String>,
