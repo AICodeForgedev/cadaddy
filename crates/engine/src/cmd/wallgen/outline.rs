@@ -1326,7 +1326,13 @@ impl Floors {
     /// opening. Room `n` keeps the first seed's part; the others become rooms of their own. For
     /// each seed its room (None: a tag off the room's floor, on the same spot as another, or
     /// whose part would be smaller than a room ([`ROOM_SF`])); empty when nothing changed.
-    pub(crate) fn divide(&mut self, n: usize, seeds: &[Vec2]) -> Vec<Option<usize>> {
+    ///
+    /// `printed`: the area each seed's room prints (square feet; None: none printed), `gap` the
+    /// most a part may be off its share of them (a fraction). Where every tag of a floor prints
+    /// one, a narrowing parts them only where its parts agree with their printed areas, and tags
+    /// no such narrowing parts are parted by straight lines across the open floor, each part as
+    /// near its printed share of the floor as the lines can make it ([`cut_to_printed`], Q6856).
+    pub(crate) fn divide(&mut self, n: usize, seeds: &[Vec2], printed: &[Option<f64>], gap: f64) -> Vec<Option<usize>> {
         let (nx, ny, cell) = (self.nx, self.ny, self.cell);
         let Ok(id) = u32::try_from(n + 1) else { return Vec::new() };
         if self.rooms.get(n).is_none() || seeds.len() < 2 || seeds.len() > MAX_DIVIDE_SEEDS || cell.is_nan() || cell <= 0.0 {
@@ -1389,7 +1395,9 @@ impl Floors {
             if live.len() < 2 {
                 return Vec::new();
             }
-            part = divide_cells(&room, w, h, &live, max_r);
+            let shares: Vec<Option<f64>> =
+                starts.iter().enumerate().filter(|(_, s)| s.is_some()).map(|(i, _)| printed.get(i).copied().flatten()).collect();
+            part = divide_cells(&room, w, h, &live, max_r, &Printed { sf: &shares, gap });
             let mut sizes = vec![0usize; live.len()];
             for p in part.iter().flatten() {
                 if let Some(s) = sizes.get_mut(*p) {
@@ -1499,7 +1507,12 @@ const MAX_DIVIDE_SEEDS: usize = 64;
 /// with tags takes the floor nearest it through the room (the narrowed floor between them shared
 /// out from both sides), each part divided again until one tag is left on it. Tags no width
 /// parts share their floor out by distance through the room.
-fn divide_cells(room: &[bool], w: usize, h: usize, starts: &[usize], max_r: usize) -> Vec<Option<usize>> {
+///
+/// Where every tag of a part prints its room's area (`printed`), a width parts them only where
+/// each piece's floor is within half the gap ([`NARROW_FIT`]) of the tags' printed share of the
+/// part, and tags no width parts that way are parted by straight lines to their printed shares
+/// ([`cut_to_printed`]).
+fn divide_cells(room: &[bool], w: usize, h: usize, starts: &[usize], max_r: usize, printed: &Printed) -> Vec<Option<usize>> {
     let n = w * h;
     let mut out: Vec<Option<usize>> = vec![None; n];
     if room.len() != n || starts.is_empty() {
@@ -1620,7 +1633,22 @@ fn divide_cells(room: &[bool], w: usize, h: usize, starts: &[usize], max_r: usiz
             // join the nearest.
             let sources: Vec<(usize, usize)> =
                 (0..n).filter_map(|k| piece[k].and_then(|p| kinds.iter().position(|x| *x == p)).map(|g| (k, g))).collect();
-            parted = Some(flood(&mask, &sources));
+            let shared = flood(&mask, &sources);
+            // Printed areas on every tag: a narrowing whose pieces disagree with them is no
+            // place the rooms meet (a counter, an island, equipment the floor goes round).
+            if let Some(sf) = printed.of(&tags) {
+                let total: f64 = tags.iter().zip(&of).zip(&sf).filter(|((_, o), _)| o.is_some()).map(|(_, v)| *v).sum();
+                let cells = shared.iter().filter(|x| x.is_some()).count() as f64;
+                let agree = kinds.iter().enumerate().all(|(g, kind)| {
+                    let want: f64 = of.iter().zip(&sf).filter(|(o, _)| **o == Some(*kind)).map(|(_, v)| *v).sum::<f64>() / total * cells;
+                    let got = shared.iter().filter(|x| **x == Some(g)).count() as f64;
+                    (got - want).abs() <= NARROW_FIT * printed.gap * want
+                });
+                if !agree {
+                    continue;
+                }
+            }
+            parted = Some(shared);
             for (g, kind) in kinds.iter().enumerate() {
                 let group: Vec<usize> = tags.iter().zip(&of).filter(|(_, o)| **o == Some(*kind)).map(|(t, _)| *t).collect();
                 let sub: Vec<bool> = parted.as_ref().map(|pp| pp.iter().map(|x| *x == Some(g)).collect()).unwrap_or_default();
@@ -1629,7 +1657,18 @@ fn divide_cells(room: &[bool], w: usize, h: usize, starts: &[usize], max_r: usiz
             // A tag that reached no piece (on a sliver the narrowing took): the nearest tag's.
             break;
         }
-        if parted.is_none() {
+        if parted.is_none()
+            && let Some(sf) = printed.of(&tags)
+        {
+            // No width parts them, and every tag prints its area: straight lines across the
+            // floor to their printed shares.
+            let at: Vec<(usize, usize, f64)> = tags.iter().zip(&sf).filter_map(|(t, v)| starts.get(*t).map(|k| (*t, *k, *v))).collect();
+            for (k, g) in cut_to_printed(&mask, w, h, &at).iter().enumerate() {
+                if let (Some(o), Some(g)) = (out.get_mut(k), g) {
+                    *o = Some(*g);
+                }
+            }
+        } else if parted.is_none() {
             // No width parts them: by distance through the part from each tag.
             let sources: Vec<(usize, usize)> = tags.iter().filter_map(|t| starts.get(*t).map(|k| (*k, *t))).collect();
             let got = flood(&mask, &sources);
@@ -1637,6 +1676,158 @@ fn divide_cells(room: &[bool], w: usize, h: usize, starts: &[usize], max_r: usiz
                 if let (Some(o), Some(g)) = (out.get_mut(k), g) {
                     *o = Some(*g);
                 }
+            }
+        }
+    }
+    out
+}
+
+/// The areas a floor's tags print, for [`divide_cells`]: each tag's square feet (None: none
+/// printed) and how far off its share a part may be (a fraction).
+struct Printed<'a> {
+    sf: &'a [Option<f64>],
+    gap: f64,
+}
+
+impl Printed<'_> {
+    /// The printed area of each of `tags` (indices into the tags), when every one prints one.
+    fn of(&self, tags: &[usize]) -> Option<Vec<f64>> {
+        if !(self.gap.is_finite() && self.gap > 0.0) {
+            return None;
+        }
+        tags.iter().map(|t| self.sf.get(*t).copied().flatten().filter(|v| v.is_finite() && *v > 0.0)).collect()
+    }
+}
+
+/// The part of the printed-area gap a narrowing's pieces may be off their tags' printed shares
+/// and still be where the rooms meet ([`divide_cells`]): half, so a room fitted to its walls'
+/// faces afterwards stays within the gap.
+const NARROW_FIT: f64 = 0.5;
+
+/// How far off its share of the floor (a fraction of the smaller side's share) a straight cut
+/// may leave its two sides and still count as fitting the printed areas ([`cut_to_printed`]).
+const CUT_FIT: f64 = 0.05;
+
+/// A floor (`mask`, a `w` x `h` grid) shared out among tags that each print their room's area
+/// (`tags`: tag, its cell, its printed square feet) where nothing narrows between them: parted
+/// by straight lines across it, one at a time, each line along a row or column of cells between
+/// the tags on its two sides, where the floor on each side comes nearest the printed share of
+/// the tags there. Of the lines that fit (within [`CUT_FIT`] of the smaller side's share), the
+/// one farthest from the tags nearest it (a room's tag stands in its middle); none fitting, the
+/// nearest.
+/// Each side is parted again until one tag is left on it. A side's floor the line cuts off its
+/// tag (round a corner) goes to the part it touches. For each cell, which tag's part (None: off
+/// the floor).
+fn cut_to_printed(mask: &[bool], w: usize, h: usize, tags: &[(usize, usize, f64)]) -> Vec<Option<usize>> {
+    let n = w * h;
+    let mut out: Vec<Option<usize>> = vec![None; n];
+    if mask.len() != n || tags.is_empty() {
+        return out;
+    }
+    let mut todo: Vec<(Vec<bool>, Vec<(usize, usize, f64)>)> = vec![(mask.to_vec(), tags.to_vec())];
+    let mut rounds = 0usize;
+    while let Some((m, ts)) = todo.pop() {
+        rounds += 1;
+        let cells = m.iter().filter(|x| **x).count();
+        let total: f64 = ts.iter().map(|t| t.2).sum();
+        // (fits, clearance, -error, axis, line, the tags below it)
+        let mut best: Option<(bool, usize, f64, usize, usize, Vec<usize>)> = None;
+        if ts.len() > 1 && rounds <= 4 * tags.len() + 4 && cells > 0 && total.is_finite() && total > 0.0 {
+            for axis in 0..2 {
+                let (len, coord) = if axis == 0 { (w, 0usize) } else { (h, 1usize) };
+                let at = |k: usize| if coord == 0 { k % w } else { k / w };
+                // Cells of the floor below each line (coordinate < c).
+                let mut below = vec![0usize; len + 1];
+                for (k, x) in m.iter().enumerate() {
+                    if *x && let Some(b) = below.get_mut(at(k) + 1) {
+                        *b += 1;
+                    }
+                }
+                for c in 1..below.len() {
+                    let prev = below.get(c - 1).copied().unwrap_or(0);
+                    if let Some(b) = below.get_mut(c) {
+                        *b += prev;
+                    }
+                }
+                let mut order: Vec<usize> = (0..ts.len()).collect();
+                order.sort_by_key(|i| ts.get(*i).map_or(0, |t| at(t.1)));
+                for split in 1..order.len() {
+                    let (lo, hi) = order.split_at(split);
+                    let a = lo.iter().filter_map(|i| ts.get(*i)).map(|t| at(t.1)).max().unwrap_or(0);
+                    let b = hi.iter().filter_map(|i| ts.get(*i)).map(|t| at(t.1)).min().unwrap_or(0);
+                    if a >= b {
+                        continue;
+                    }
+                    let want = lo.iter().filter_map(|i| ts.get(*i)).map(|t| t.2).sum::<f64>() / total * cells as f64;
+                    let smaller = want.min(cells as f64 - want).max(1.0);
+                    for c in a + 1..=b {
+                        let err = (below.get(c).copied().unwrap_or(0) as f64 - want).abs() / smaller;
+                        let clear = (c - a).min(b + 1 - c);
+                        let cand = (err <= CUT_FIT, clear, -err, axis, c, lo.to_vec());
+                        let better = best.as_ref().is_none_or(|bb| match (cand.0, bb.0) {
+                            (true, false) => true,
+                            (false, true) => false,
+                            (true, true) => (cand.1, cand.2) > (bb.1, bb.2),
+                            (false, false) => cand.2 > bb.2,
+                        });
+                        if better {
+                            best = Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+        let Some((_, _, _, axis, c, lo)) = best else {
+            let t = ts.first().map(|t| t.0);
+            for (k, x) in m.iter().enumerate() {
+                if *x && let Some(o) = out.get_mut(k) {
+                    *o = t;
+                }
+            }
+            continue;
+        };
+        let side = |k: usize| (if axis == 0 { k % w } else { k / w }) < c;
+        let low: Vec<bool> = m.iter().enumerate().map(|(k, x)| *x && side(k)).collect();
+        let high: Vec<bool> = m.iter().enumerate().map(|(k, x)| *x && !side(k)).collect();
+        let tl: Vec<(usize, usize, f64)> = ts.iter().enumerate().filter(|(i, _)| lo.contains(i)).map(|(_, t)| *t).collect();
+        let th: Vec<(usize, usize, f64)> = ts.iter().enumerate().filter(|(i, _)| !lo.contains(i)).map(|(_, t)| *t).collect();
+        todo.push((low, tl));
+        todo.push((high, th));
+    }
+    // Each part keeps the floor joined to its tag; the floor a line cut off it goes to the part
+    // it touches.
+    let near = |k: usize| {
+        let (i, j) = (k % w, k / w);
+        [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)].into_iter().filter(|(x, y)| *x < w && *y < h).map(|(x, y)| y * w + x)
+    };
+    let mut kept = vec![false; n];
+    for &(t, k0, _) in tags {
+        if out.get(k0).copied().flatten() != Some(t) || kept.get(k0).copied().unwrap_or(true) {
+            continue;
+        }
+        kept[k0] = true;
+        let mut q = VecDeque::from([k0]);
+        while let Some(k) = q.pop_front() {
+            for x in near(k) {
+                if out.get(x).copied().flatten() == Some(t) && kept.get(x) == Some(&false) {
+                    kept[x] = true;
+                    q.push_back(x);
+                }
+            }
+        }
+    }
+    let mut q: VecDeque<usize> = (0..n).filter(|k| kept.get(*k).copied().unwrap_or(false)).collect();
+    for (k, o) in out.iter_mut().enumerate() {
+        if !kept.get(k).copied().unwrap_or(false) {
+            *o = None;
+        }
+    }
+    while let Some(k) = q.pop_front() {
+        let p = out.get(k).copied().flatten();
+        for x in near(k) {
+            if mask.get(x).copied().unwrap_or(false) && out.get(x).is_some_and(Option::is_none) {
+                out[x] = p;
+                q.push_back(x);
             }
         }
     }
@@ -2389,10 +2580,10 @@ mod tests {
         let whole = sf_of(rects);
         assert_eq!(f.room_at(east).unwrap().0, n, "one floor");
         // One tag, or tags on one spot: nothing to divide.
-        assert!(f.divide(n, &[west]).is_empty());
-        assert!(f.divide(n, &[west, west]).is_empty());
+        assert!(f.divide(n, &[west], &[], 0.0).is_empty());
+        assert!(f.divide(n, &[west, west], &[], 0.0).is_empty());
         assert_eq!(sf_of(f.rects(n).unwrap()), whole);
-        let got = f.divide(n, &[west, east]);
+        let got = f.divide(n, &[west, east], &[], 0.0);
         assert_eq!(got.first().copied().flatten(), Some(n), "{got:?}");
         let e = got.get(1).copied().flatten().expect("the east room");
         let (w_sf, e_sf) = (sf_of(f.rects(n).unwrap()), sf_of(f.rects(e).unwrap()));
@@ -2406,8 +2597,8 @@ mod tests {
         assert_eq!(f.room_at(west).unwrap().0, n);
         // Hostile tags change nothing.
         let before = (sf_of(f.rects(n).unwrap()), sf_of(f.rects(e).unwrap()));
-        assert!(f.divide(n, &[Vec2::new(f64::NAN, 0.0), east]).is_empty());
-        assert!(f.divide(99, &[west, east]).is_empty());
+        assert!(f.divide(n, &[Vec2::new(f64::NAN, 0.0), east], &[], 0.0).is_empty());
+        assert!(f.divide(99, &[west, east], &[], 0.0).is_empty());
         assert_eq!((sf_of(f.rects(n).unwrap()), sf_of(f.rects(e).unwrap())), before);
     }
 
@@ -2423,7 +2614,7 @@ mod tests {
         let (a, b, c, d) = (p(10.0, 10.0), p(29.6, 10.0), p(30.0, 10.0), p(30.4, 10.0));
         let (n, rects) = f.room_at(a).unwrap();
         let whole = sf_of(rects);
-        let got = f.divide(n, &[a, b, c, d]);
+        let got = f.divide(n, &[a, b, c, d], &[], 0.0);
         assert_eq!(got.len(), 4, "{got:?}");
         assert_eq!(got.first().copied().flatten(), Some(n));
         assert_eq!(got.get(2).copied().flatten(), None, "c's part is a sliver: {got:?}");
@@ -2431,6 +2622,102 @@ mod tests {
         assert_eq!(parts.len(), 3, "{got:?}");
         assert!(parts.iter().all(|x| *x >= ROOM_SF.0), "{parts:?}");
         assert!((parts.iter().sum::<f64>() - whole).abs() < 1e-6, "{parts:?} of {whole}");
+    }
+
+    /// Q6856: two rooms open to each other where nothing narrows between them (one open hall)
+    /// each print their area. The floor is parted by a straight line where each part comes
+    /// nearest its printed share, not halfway between the tags (by distance each would be about
+    /// half). Without printed areas, by distance as before.
+    #[test]
+    fn rooms_printing_their_areas_are_parted_to_them_where_nothing_narrows() {
+        let p = |x: f64, y: f64| Vec2::new(x * 12.0, y * 12.0);
+        let walls = ring(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)]);
+        let shell = vec![[p(0.0, 0.0), p(40.0, 20.0)]];
+        let (a, b) = (p(8.0, 10.0), p(32.0, 10.0));
+        // By distance: about half each.
+        let mut f = Floors::new(&walls, &shell, 12.0, &[]).unwrap();
+        let (n, rects) = f.room_at(a).unwrap();
+        let whole = sf_of(rects);
+        let got = f.divide(n, &[a, b], &[Some(250.0), None], 0.15);
+        let m = got.get(1).copied().flatten().expect("b's room");
+        let (sa, sb) = (sf_of(f.rects(n).unwrap()), sf_of(f.rects(m).unwrap()));
+        assert!((sa - sb).abs() < 0.1 * whole, "one printed area divides by distance: {sa} / {sb}");
+        // Both printed (250 and 550 of the 800 the plan prints): parted to them.
+        let mut f = Floors::new(&walls, &shell, 12.0, &[]).unwrap();
+        let (n, _) = f.room_at(a).unwrap();
+        let got = f.divide(n, &[a, b], &[Some(250.0), Some(550.0)], 0.15);
+        let m = got.get(1).copied().flatten().expect("b's room");
+        let (sa, sb) = (sf_of(f.rects(n).unwrap()), sf_of(f.rects(m).unwrap()));
+        assert!((sa + sb - whole).abs() < 1e-6, "{sa} + {sb} of {whole}");
+        for (got, printed) in [(sa, 250.0), (sb, 550.0)] {
+            let want = printed / 800.0 * whole;
+            assert!((got - want).abs() <= 0.05 * want, "{got} sf, its share {want:.0}: {sa} / {sb}");
+        }
+        // A straight line across: each part one rectangle, the full depth of the hall.
+        assert_eq!(f.rects(n).unwrap().len(), 1, "{:?}", f.rects(n));
+        assert_eq!(f.rects(m).unwrap().len(), 1, "{:?}", f.rects(m));
+        assert_eq!(f.room_at(a).unwrap().0, n);
+        assert_eq!(f.room_at(b).unwrap().0, m);
+    }
+
+    /// Q6856: a counter's ends narrow a floor near one tag (a 7' pass between two stubs) that the
+    /// printed areas say is no place the rooms meet: the floor is parted to the printed areas
+    /// instead. Where the narrowing's parts agree with the printed areas, it is kept.
+    #[test]
+    fn a_narrowing_the_printed_areas_disagree_with_is_not_where_rooms_meet() {
+        let p = |x: f64, y: f64| Vec2::new(x * 12.0, y * 12.0);
+        let mut walls = ring(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)]);
+        walls.push((p(10.0, 0.0), p(10.0, 6.5), 6.0));
+        walls.push((p(10.0, 13.5), p(10.0, 20.0), 6.0));
+        let shell = vec![[p(0.0, 0.0), p(40.0, 20.0)]];
+        let (a, b) = (p(5.0, 10.0), p(32.0, 10.0));
+        let divided = |printed: [f64; 2]| {
+            let mut f = Floors::new(&walls, &shell, 12.0, &[]).unwrap();
+            let (n, rects) = f.room_at(a).unwrap();
+            let whole = sf_of(rects);
+            let got = f.divide(n, &[a, b], &printed.map(Some), 0.15);
+            let m = got.get(1).copied().flatten().expect("b's room");
+            let reach = f.rects(n).unwrap().iter().map(|r| r[1].x).fold(f64::NEG_INFINITY, f64::max) / 12.0;
+            (sf_of(f.rects(n).unwrap()), sf_of(f.rects(m).unwrap()), whole, reach)
+        };
+        // The stubs' line: about 10' x 19' west of it.
+        let (sa, sb, whole, reach) = divided([190.0, 570.0]);
+        assert!(reach <= 10.5, "printed areas that agree keep the narrowing: west reaches {reach}' ({sa} / {sb})");
+        assert!((sa + sb - whole).abs() < 1e-6);
+        // 500 / 260: the west room runs past the stubs, to about 25'.
+        let (sa, sb, whole, reach) = divided([500.0, 260.0]);
+        assert!((sa + sb - whole).abs() < 1e-6, "{sa} + {sb} of {whole}");
+        for (got, printed) in [(sa, 500.0), (sb, 260.0)] {
+            let want = printed / 760.0 * whole;
+            assert!((got - want).abs() <= 0.075 * want, "{got} sf, its share {want:.0}: {sa} / {sb}");
+        }
+        assert!(reach > 20.0, "the west room stops at the stubs ({reach}'): {sa} / {sb}");
+    }
+
+    /// Q6856: straight cuts on an L-shaped floor, four tags printing their areas: each part
+    /// keeps the floor joined to its tag, and each is within a few percent of its share.
+    #[test]
+    fn straight_cuts_share_an_l_shaped_floor_to_printed_areas() {
+        // 40 x 30 cells: the top 12 rows the full width, below them the west 20 columns only.
+        let (w, h) = (40usize, 30usize);
+        let mask: Vec<bool> = (0..w * h).map(|k| k / w >= 18 || k % w < 20).collect();
+        let cells = mask.iter().filter(|x| **x).count() as f64;
+        let at = |i: usize, j: usize| j * w + i;
+        let tags = [(0usize, at(32, 24), 300.0), (1, at(6, 26), 350.0), (2, at(3, 4), 90.0), (3, at(14, 4), 160.0)];
+        let total: f64 = tags.iter().map(|t| t.2).sum();
+        let out = cut_to_printed(&mask, w, h, &tags);
+        for (k, m) in mask.iter().enumerate() {
+            assert_eq!(out.get(k).copied().flatten().is_some(), *m, "cell {k}");
+        }
+        for (t, k0, sf) in tags {
+            let got = out.iter().filter(|o| **o == Some(t)).count() as f64;
+            let want = sf / total * cells;
+            assert!((got - want).abs() <= 0.08 * want, "tag {t}: {got} cells, its share {want:.0}");
+            assert_eq!(out.get(k0).copied().flatten(), Some(t), "its own cell");
+        }
+        // Hostile input: nothing.
+        assert!(cut_to_printed(&mask, w + 1, h, &tags).iter().all(Option::is_none));
+        assert!(cut_to_printed(&mask, w, h, &[]).iter().all(Option::is_none));
     }
 
     #[test]

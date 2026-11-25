@@ -477,6 +477,58 @@ fn a_room_another_rooms_trace_ran_over_is_built_and_that_room_laid_on_its_own_tr
     assert!(not_built.first().and_then(|r| r["why"].as_str()).is_some_and(|w| w.contains("inside room HALL 201")), "{not_built:?}");
 }
 
+/// Q6856: a room the stage traced round a corner of the building (a patio wrapping two sides)
+/// has its box's middle on a room inside the building, though the middle is no point of the
+/// patio. The patio is built, and the room inside keeps its own floor: it is not laid again on
+/// its rooms-stage trace (a sliver round its tag) as though its floor ran over the patio.
+#[test]
+fn a_room_traced_round_a_corner_runs_over_no_room_holding_its_box_middle() {
+    let sp = cadaddy_walk3d::BuildingSpec::from_json(
+        &json!({"units_per_foot": 12.0, "levels": [{"name": "Level 1", "elevation_ft": 0, "height_ft": 10, "attr": "1"}]}).to_string(),
+    )
+    .unwrap();
+    let v = cadaddy_geom::Vec2::new;
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1)];
+    let pts = |o: &[cadaddy_geom::Vec2]| -> Vec<[f64; 2]> { o.iter().map(|p| [p.x, p.y]).collect() };
+    let mut s = Session::empty();
+    s.execute("new", &json!({})).unwrap();
+    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
+    // A work room at the building's south-east corner (360..480 x 0..120).
+    let room = super::super::bspec::add_room_element(
+        s.doc_mut().unwrap(),
+        &sp,
+        "Level 1",
+        &rect(360.0, 0.0, 480.0, 120.0),
+        "WORK ROOM",
+        v(0.0, 0.0),
+        &["number:204".to_string()],
+    );
+    assert!(room.is_some());
+    // The patio, 120" wide, wraps the building's south and east sides: its box 240..600 x
+    // -120..240 has its middle (420, 60) in the work room; its tag south of the building.
+    let patio = vec![v(240.0, -120.0), v(600.0, -120.0), v(600.0, 240.0), v(480.0, 240.0), v(480.0, 0.0), v(240.0, 0.0)];
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    if let Some(st) = job.stage_mut(StageName::Rooms) {
+        st.result = Some(json!({ "rooms": [
+            {"name": "PATIO", "number": "201", "level": "1", "sheet": "A-1", "at": [300.0, -60.0], "outline": pts(&patio)},
+            {"name": "WORK ROOM", "number": "204", "level": "1", "sheet": "A-1", "at": [420.0, 60.0], "outline": pts(&rect(400.0, 40.0, 440.0, 80.0))},
+        ] }));
+    }
+    let shells = vec![("Level 1".to_string(), vec![[v(-10.0, -10.0), v(1000.0, 1000.0)]])];
+    let (n, not_built) = build_kept_rooms(&mut s, &job, Some(&shells)).unwrap();
+    assert_eq!((n, not_built.len()), (1, 0), "the patio built: {not_built:?}");
+    let mut got: Vec<(String, f64)> = super::super::bspec::room_elements(s.doc().unwrap())
+        .into_iter()
+        .map(|r| (r.name.clone(), cadaddy_geom::shoelace(&r.outline).abs()))
+        .collect();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        got,
+        vec![("PATIO".to_string(), cadaddy_geom::shoelace(&patio).abs()), ("WORK ROOM".to_string(), 120.0 * 120.0)],
+        "the work room keeps its own floor"
+    );
+}
+
 #[test]
 fn a_roof_plan_reads_no_rooms_but_a_one_level_set_named_roof_does() {
     let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
