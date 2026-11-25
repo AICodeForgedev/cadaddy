@@ -1,12 +1,12 @@
 //! Finds bare copies of the property names in `cadaddy_mepfix::key` in Rust sources (Q6211), and
 //! rewrites them to the constants. Shared by the check (`crates/mepfix/tests/keys.rs`) and its
-//! fixer (`cargo xtask propkeys --fix`), so both see exactly the same literals.
+//! fixer (`PROPKEYS_FIX=1`), so both see exactly the same literals.
 //!
 //! A literal is a bare copy when it is a whole normal string literal whose text is a key, in
 //! code that isn't a test (`#[cfg(test)]` items, files of tests) or a comment, and where a
 //! constant can stand: not in an attribute, not a format string, not inside a macro that needs
-//! literals (`concat!`, …) or one this file doesn't know, and not a kind's value (`kind ==
-//! "room"`, `"kind": "panel"`: a kind, not a key, though its text is one).
+//! literals (`concat!`, …) or one this file doesn't know. A text that is a kind's too (`room`,
+//! `panel`, `circuit`) is a key only where it names a property ([`names_a_property`]).
 
 #![allow(dead_code)]
 
@@ -28,17 +28,39 @@ const OPEN_MACROS: &[&str] = &["json", "vec", "matches"];
 /// Macros whose first argument (after the writer, for `write!`) is a format string.
 const FORMAT_MACROS: &[&str] = &["format", "print", "println", "eprint", "eprintln", "format_args", "panic"];
 const WRITE_MACROS: &[&str] = &["write", "writeln"];
+/// Methods taking a text to look for in another (`item.contains("panel")`): a word, not a property.
+const TEXT_METHODS: &[&str] = &[
+    "contains",
+    "starts_with",
+    "ends_with",
+    "find",
+    "rfind",
+    "split",
+    "rsplit",
+    "split_once",
+    "rsplit_once",
+    "replace",
+    "strip_prefix",
+    "strip_suffix",
+    "trim_start_matches",
+    "trim_end_matches",
+    "matches",
+];
 /// Words before a `!` that are no macro's name (`if !(…)`).
 const KEYWORDS: &[&str] = &[
-    "if", "while", "match", "return", "in", "else", "let", "for", "loop", "mut", "ref", "move", "as", "where", "break", "continue", "await",
-    "true", "false", "self", "Self", "super", "crate", "dyn", "impl",
+    "if", "while", "match", "return", "in", "else", "let", "for", "loop", "mut", "ref", "move", "as", "where", "break", "continue", "await", "true",
+    "false", "self", "Self", "super", "crate", "dyn", "impl",
 ];
 
 #[derive(Clone, Debug)]
 struct Frame {
+    /// Where it opens in the source.
+    open: usize,
     close: u8,
     /// The macro this delimiter opens the arguments of.
     mac: Option<String>,
+    /// The function or method whose call's arguments these parentheses hold.
+    callee: Option<String>,
     /// Top-level commas seen in it, and whether a token came since the last one.
     commas: usize,
     since_comma: bool,
@@ -172,7 +194,12 @@ pub fn scan(src: &str, keys: &[&str], kinds: &[&str]) -> Vec<Hit> {
             }
             let end = j.min(s.len());
             let text = src.get(start + 1..end.saturating_sub(1)).unwrap_or("");
-            if keys.contains(&text) && !in_attr && !in_test && allowed_in_macros(&stack) && !kind_value(src, start, text, kinds) {
+            if keys.contains(&text)
+                && !in_attr
+                && !in_test
+                && allowed_in_macros(&stack)
+                && (!kinds.contains(&text) || names_a_property(s, start, end, &stack))
+            {
                 hits.push(Hit { start, end, line, text: text.to_string(), nested: stack.iter().any(|f| f.module) });
             }
             line += lines;
@@ -237,7 +264,17 @@ pub fn scan(src: &str, keys: &[&str], kinds: &[&str]) -> Vec<Hit> {
                     j += 1;
                 }
                 if s.get(j) == Some(&b'[') {
-                    stack.push(Frame { close: b']', mac: None, commas: 0, since_comma: false, attr: true, module: false, test: false });
+                    stack.push(Frame {
+                        open: i,
+                        close: b']',
+                        mac: None,
+                        callee: None,
+                        commas: 0,
+                        since_comma: false,
+                        attr: true,
+                        module: false,
+                        test: false,
+                    });
                     attr_text.clear();
                     i = j + 1;
                     continue;
@@ -254,8 +291,10 @@ pub fn scan(src: &str, keys: &[&str], kinds: &[&str]) -> Vec<Hit> {
                 if in_attr {
                     attr_text.push(b as char);
                 }
+                let after_ident = prev_sig == b'a' && !KEYWORDS.contains(&last_ident.as_str());
                 mark_token(&mut stack, &mut prev_sig, b);
                 let mac = (bang && prev_is_bang(s, i)).then(|| last_ident.clone());
+                let callee = (b == b'(' && mac.is_none() && after_ident).then(|| last_ident.clone());
                 let test = b == b'{' && test_next && !in_attr;
                 if test {
                     test_next = false;
@@ -264,7 +303,7 @@ pub fn scan(src: &str, keys: &[&str], kinds: &[&str]) -> Vec<Hit> {
                 if b == b'{' {
                     mod_next = false;
                 }
-                stack.push(Frame { close, mac, commas: 0, since_comma: false, attr: false, module, test });
+                stack.push(Frame { open: i, close, mac, callee, commas: 0, since_comma: false, attr: false, module, test });
                 bang = false;
                 prev_sig = b;
                 i += 1;
@@ -369,28 +408,29 @@ fn allowed_in_macros(stack: &[Frame]) -> bool {
     true
 }
 
-/// Whether the literal at `start` is a kind's value (`kind == "room"`, `"kind": "panel"`).
-fn kind_value(src: &str, start: usize, text: &str, kinds: &[&str]) -> bool {
-    if !kinds.contains(&text) {
+/// Whether a literal whose text is a kind's as well as a key's (`room`, `panel`) names a property
+/// there: an object's key in `json!` (`"room": …`), or a call's argument (`p.get("room")`) other
+/// than a kind's value (`set("kind", "room")`). Elsewhere (`kind == "room"`, a match on a kind,
+/// a list of kinds) it is a kind.
+fn names_a_property(s: &[u8], start: usize, end: usize, stack: &[Frame]) -> bool {
+    let next = s.get(end..).and_then(|t| t.iter().position(|b| !b.is_ascii_whitespace()).map(|p| end + p));
+    if let Some(n) = next {
+        if s.get(n) == Some(&b':') && s.get(n + 1) != Some(&b':') {
+            return true;
+        }
+    }
+    let Some(f) = stack.last() else { return false };
+    let Some(callee) = f.callee.as_deref() else { return false };
+    if f.close != b')' || matches!(callee, "Some" | "Ok" | "Err") || TEXT_METHODS.contains(&callee) {
         return false;
     }
-    let line_start = src.get(..start).and_then(|t| t.rfind('\n')).map_or(0, |p| p + 1);
-    let before = src.get(line_start..start).unwrap_or("").trim_end();
-    let before = before.strip_suffix("Some(").unwrap_or(before).trim_end();
-    let tail: String = before.chars().rev().take(48).collect::<Vec<_>>().into_iter().rev().collect();
-    let t = tail.as_str();
-    if t.ends_with("\"kind\":") || t.ends_with("key::KIND:") || t.ends_with("\"kind\",") || t.ends_with("key::KIND,") {
-        return true;
+    // A comparison inside an argument (`filter(|t| t.kind == "circuit")`).
+    let before = s.get(..start).map(|t| String::from_utf8_lossy(t).trim_end().to_string()).unwrap_or_default();
+    if before.ends_with("==") || before.ends_with("!=") {
+        return false;
     }
-    let cmp = t.strip_suffix("==").or_else(|| t.strip_suffix("!="));
-    if let Some(lhs) = cmp {
-        let lhs = lhs.trim_end();
-        let lhs = lhs.strip_suffix(".as_str()").or_else(|| lhs.strip_suffix(".as_deref()")).unwrap_or(lhs);
-        let lhs = lhs.strip_suffix(".as_str()").unwrap_or(lhs);
-        let word: String = lhs.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
-        return word.contains("kind");
-    }
-    false
+    let args = s.get(f.open..end).map(String::from_utf8_lossy).unwrap_or_default();
+    !(args.contains("\"kind\"") || args.contains("KIND"))
 }
 
 /// The Rust files of a source tree that aren't tests (no `tests` folder, no `test` in the name).

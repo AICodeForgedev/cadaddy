@@ -5,7 +5,7 @@
 //! compile error instead of a property nobody finds. The text of each is what is stored in a
 //! model and shown in JSON, so nothing stored or shown changes. `crates/mepfix/tests/keys.rs`
 //! rejects a bare copy of any of them in the engine's and this crate's non-test sources
-//! (`cargo xtask propkeys --fix` rewrites them).
+//! (`PROPKEYS_FIX=1` on that test rewrites them).
 
 /// The level (storey) an element stands on.
 pub const LEVEL: &str = "level";

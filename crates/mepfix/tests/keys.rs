@@ -30,10 +30,7 @@ fn scan(src: &str) -> Vec<String> {
 
 fn roots() -> Vec<(PathBuf, &'static str, &'static str)> {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    vec![
-        (here.join("src"), "crate::key", "use crate::key;"),
-        (here.join("../engine/src"), "cadaddy_mepfix::key", "use cadaddy_mepfix::key;"),
-    ]
+    vec![(here.join("src"), "crate::key", "use crate::key;"), (here.join("../engine/src"), "cadaddy_mepfix::key", "use cadaddy_mepfix::key;")]
 }
 
 /// The files the check skips: the constants themselves and the kind list.
@@ -55,10 +52,8 @@ fn no_bare_property_names_in_sources() {
             let Ok(src) = std::fs::read_to_string(&p) else { continue };
             files += 1;
             let rel = p.strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-            let hits: Vec<keyscan::Hit> = keyscan::scan(&src, &keys(), &kinds())
-                .into_iter()
-                .filter(|h| !ALLOWED.iter().any(|(f, k)| *f == rel && *k == h.text))
-                .collect();
+            let hits: Vec<keyscan::Hit> =
+                keyscan::scan(&src, &keys(), &kinds()).into_iter().filter(|h| !ALLOWED.iter().any(|(f, k)| *f == rel && *k == h.text)).collect();
             if hits.is_empty() {
                 continue;
             }
@@ -78,19 +73,15 @@ fn no_bare_property_names_in_sources() {
         }
     }
     assert!(files > 500, "{files} source files found");
-    assert!(
-        bad.is_empty(),
-        "bare property names (use the cadaddy_mepfix::key constants; PROPKEYS_FIX=1 rewrites them):\n{}",
-        bad.join("\n")
-    );
+    assert!(bad.is_empty(), "bare property names (use the cadaddy_mepfix::key constants; PROPKEYS_FIX=1 rewrites them):\n{}", bad.join("\n"));
 }
 
 #[test]
 fn the_scan_finds_bare_keys_in_code() {
     assert_eq!(scan(r#"fn f(p: &P) { p.get("level"); p.set("kind", x); }"#), ["level", "kind"]);
     assert_eq!(scan(r#"fn f() { json!({"level": 1, "room": r}) }"#), ["level", "room"]);
-    assert_eq!(scan(r#"fn f(k: &str) { match k { "circuit" | "panel" => 1, _ => 2 } }"#), ["circuit", "panel"]);
-    assert_eq!(scan(r#"fn f() { format!("{}", "level"); write!(w, "{}", "room"); }"#), ["level", "room"]);
+    assert_eq!(scan(r#"fn f(k: &str) { match k { "level" | "type_mark" => 1, _ => 2 } }"#), ["level", "type_mark"]);
+    assert_eq!(scan(r#"fn f() { format!("{}", "level"); write!(w, "{}", "type_mark"); }"#), ["level", "type_mark"]);
     assert_eq!(scan(r#"fn f() { if !("level" == x) {} }"#), ["level"]);
 }
 
@@ -109,6 +100,14 @@ fn the_scan_skips_what_no_constant_can_stand_for() {
     // A kind's value whose text is a key.
     assert!(scan(r#"fn f() { if kind == "room" {} if e.kind.as_str() != "panel" {} json!({key::KIND: "circuit"}); }"#).is_empty());
     assert_eq!(scan(r#"fn f() { json!({"kind": "circuit"}); }"#), ["kind"]);
+    // Such a text names a property as an object's key or a call's argument; elsewhere it is a kind.
+    assert_eq!(scan(r#"fn f(p: &P) { p.get("room"); g(x, "panel"); json!({"circuit": c}); }"#), ["room", "panel", "circuit"]);
+    assert!(
+        scan(r#"fn f() { matches!(t.kind.as_str(), "circuit" | "homerun"); T { kind: "circuit".into() }; ["panel", "panelboard"]; }"#).is_empty()
+    );
+    assert!(scan(r#"fn f() { match k { "room" => 1, _ => 2 }; Some("panel"); }"#).is_empty());
+    assert!(scan(r#"fn f() { v.filter(|t| t.kind == "circuit"); item.contains("panel"); }"#).is_empty());
+    assert_eq!(scan(r#"fn f(e: &mut E) { e.set("kind", "room", s); e.set(key::KIND, "panel", s); }"#), ["kind"]);
     // Char literals and lifetimes don't confuse it.
     assert_eq!(scan(r#"fn f<'a>(x: &'a str) { let q = '"'; let e = '\''; g("level"); }"#), ["level"]);
 }
