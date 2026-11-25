@@ -754,6 +754,13 @@ fn an_unlabelled_branch_drawn_off_a_labelled_duct_to_a_grille_is_read_as_drawn_d
     one_pen::line(&mut d, [195.0, 300.0], [195.0, 340.0]);
     one_pen::line(&mut d, [205.0, 300.0], [205.0, 340.0]);
     grille(&mut d, [195.0, 340.0], [215.0, 344.0]);
+    // Nor a tag's box by the trunk, split down its middle (its lines pair up 10" apart), with its
+    // lettering inside, a grille just past it.
+    one_pen::boxed(&mut d, [250.0, -50.0], [270.0, -12.0]);
+    one_pen::line(&mut d, [260.0, -50.0], [260.0, -12.0]);
+    one_pen::text(&mut d, [251.0, -30.0], "R9");
+    one_pen::text(&mut d, [261.0, -30.0], "120");
+    grille(&mut d, [255.0, -64.0], [275.0, -80.0]);
     let net = duct_reader::read_ducts_any_layer_at(&d, Some(12.0));
     let runs: Vec<String> = net
         .runs
@@ -773,7 +780,7 @@ fn an_unlabelled_branch_drawn_off_a_labelled_duct_to_a_grille_is_read_as_drawn_d
     let east = branches.iter().find(|r| r.points.iter().all(|p| (p.y + 53.0).abs() < 0.5)).unwrap_or_else(|| panic!("{runs:?} {terms:?}"));
     assert!(down.points.iter().any(|p| (p.y + 6.0).abs() < 0.5) && down.points.iter().any(|p| (p.y + 53.0).abs() < 0.5), "{runs:?}");
     assert!(east.points.iter().any(|p| (p.x - 340.0).abs() < 0.5) && east.points.iter().any(|p| p.x >= 419.5), "{runs:?}");
-    // Nothing else: no stub to nowhere, no branch that meets no duct.
+    // Nothing else: no stub to nowhere, no branch that meets no duct, no tag's box.
     assert_eq!(branches.len(), 3, "{runs:?}");
     // Each piece of the network carries the grilles' exhaust, the trunk too.
     assert!(net.runs.iter().all(|r| r.system.as_deref() == Some("EA")), "{runs:?}");

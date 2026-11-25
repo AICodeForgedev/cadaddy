@@ -2557,13 +2557,14 @@ fn is_equip_word(text: &str, word: &str) -> bool {
 /// from wall/grid/border lines.
 /// `branch_lines`: the drawing is in building inches with measured widths, where an untagged
 /// branch joined to a kept duct and reaching an air device is kept as drawn ductwork
-/// ([`keep_drawn_branches`]); these are the lines of the pen its sides are drawn in.
+/// ([`keep_drawn_branches`]); these are the lines of the pen its sides are drawn in, and where
+/// the drawing's lettering stands.
 fn filter_runs_by_context(
     runs: &mut Vec<DuctRun>,
     equip: &[DetectedEquipment],
     terms: &[DetectedTerminal],
     scale: f64,
-    branch_lines: Option<&[&LineSeg]>,
+    branch_lines: Option<(&[&LineSeg], &[Vec2])>,
 ) {
     if runs.is_empty() {
         return;
@@ -2649,7 +2650,7 @@ fn filter_runs_by_context(
     // Phase 2b (Q6882): the double-line branches no label sizes, off the kept ducts to the air
     // devices: drawn ductwork, read like the labelled ducts (their size derived).
     let branch = match branch_lines {
-        Some(lines) => keep_drawn_branches(runs, &mut contextual, terms, lines),
+        Some((lines, lettering)) => keep_drawn_branches(runs, &mut contextual, terms, lines, lettering),
         None => vec![false; runs.len()],
     };
 
@@ -2685,6 +2686,25 @@ const DEVICE_REACH_IN: f64 = 12.0;
 /// How far (inches, at least; else half its width) outside a branch's side another line along it
 /// makes the pair one of a stack of parallel lines (a hood's, a counter's, a unit's outline).
 const CLEAR_SIDE_IN: f64 = 4.0;
+
+/// Whether lettering stands inside `r` (between its two lines, along it): a box drawn round a tag
+/// or a schedule's cell, not a duct (`lettering`: what is no duct size label).
+fn holds_lettering(r: &DuctRun, lettering: &[Vec2]) -> bool {
+    let half = r.width_in / 2.0;
+    lettering.iter().any(|t| {
+        r.points.windows(2).any(|w| {
+            let (Some(&p), Some(&q)) = (w.first(), w.get(1)) else { return false };
+            let d = q - p;
+            let l = d.len();
+            if !(l.is_finite() && l > 1e-9) {
+                return false;
+            }
+            let u = d * (1.0 / l);
+            let along = (*t - p).dot(u);
+            along >= 0.0 && along <= l && (*t - p).cross(u).abs() < half
+        })
+    })
+}
 
 /// Whether a branch drawn `drawn` inches wide is its air device's neck `neck` wide (the plan draws
 /// a branch at its width, the neck's first number): within 15% or 2".
@@ -2817,10 +2837,11 @@ fn device_on<'a>(r: &DuctRun, terms: &'a [DetectedTerminal], at_end: bool) -> Op
 /// neck (a device at the end of a piece of it: a device beside it is a sidewall register on it,
 /// smaller than the duct), else the measured width at the nominal size, with that basis. A piece
 /// lying along a kept duct is that duct again, one shorter than a foot (or its own width) is a
-/// fitting's lines, and one with another line of its pen (`lines`) close outside its side is one of
-/// a stack of parallel lines (a hood, a counter, a unit), never a branch. Returns which runs are
-/// such branches.
-fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[DetectedTerminal], lines: &[&LineSeg]) -> Vec<bool> {
+/// fitting's lines, one with another line of its pen (`lines`) close outside its side is one of
+/// a stack of parallel lines (a hood, a counter, a unit), one with lettering inside it is a tag's
+/// box, and pieces joined round in a loop are a symbol's frame: never a branch (a branch is a tree
+/// off its duct). Returns which runs are such branches.
+fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[DetectedTerminal], lines: &[&LineSeg], lettering: &[Vec2]) -> Vec<bool> {
     let n = runs.len().min(contextual.len());
     let mut branch = vec![false; runs.len()];
     let len = |r: &DuctRun| r.points.windows(2).filter_map(|w| Some(w.first()?.dist(*w.get(1)?))).sum::<f64>();
@@ -2849,6 +2870,7 @@ fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[D
                     && len(r) >= r.width_in.max(12.0)
                     && !along_kept(r)
                     && !crowded(r, lines)
+                    && !holds_lettering(r, lettering)
             })
         })
         .take(MAX_BRANCH_LOOK)
@@ -2914,6 +2936,14 @@ fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[D
             }
         }
         let tapped = members.iter().any(|&i| taps.get(i).copied().unwrap_or(false));
+        // Joined round in a loop (as many joints as pieces): a symbol's frame.
+        let joints_in: std::collections::BTreeSet<(usize, usize)> = members
+            .iter()
+            .flat_map(|&i| links.get(&i).map(Vec::as_slice).unwrap_or(&[]).iter().map(move |&j| (i.min(j), i.max(j))))
+            .collect();
+        if joints_in.len() >= members.len() {
+            continue;
+        }
         let device = members.iter().filter_map(|&i| runs.get(i)).find_map(|r| device_on(r, terms, false));
         if device.is_none() || !tapped {
             continue;
@@ -3082,7 +3112,13 @@ pub fn read_ducts_with(d: &Drawing, _sh: &Sheet, o: &DuctOptions) -> DuctNetwork
         } else {
             segs.iter().filter(|s| !(is_content_exclude(&s.layer) || (bg && s.screened))).take(MAX_SEGS).collect()
         };
-        filter_runs_by_context(&mut runs, &equipment, &terminals, scale, inches.then_some(pen.as_slice()));
+        // (A duct's own size label inside it, one no run took, says it is a duct.)
+        let lettering: Vec<Vec2> = if inches {
+            text_entities(d).into_iter().filter(|t| parse_size_as(&t.0, true).is_none()).map(|t| t.1).take(MAX_ATTRIB_TEXTS).collect()
+        } else {
+            Vec::new()
+        };
+        filter_runs_by_context(&mut runs, &equipment, &terminals, scale, inches.then_some((pen.as_slice(), lettering.as_slice())));
     }
 
     let fittings = detect_fittings(d, &runs, al, pf);
