@@ -2019,6 +2019,10 @@ fn control_of(texts: &[(String, Vec2, String, f64)], i: usize) -> Option<Detecte
     Some(DetectedControl { kind: kind.to_string(), mark, serves, at: mark_at })
 }
 
+/// A unit's box this many times its kind's usual size (either way) is something else's outline
+/// its tag was read by (a hood's, a room's).
+const OVERSIZE_BOX: f64 = 2.0;
+
 /// The tallest a unit's tag is, in the sheet's usual lettering heights.
 const TAG_HEIGHT_MAX: f64 = 4.0;
 /// A unit's outline is at most this many times longer than wide (a rooftop unit, an air handler,
@@ -2467,25 +2471,38 @@ fn infer_depths_and_snap(runs: &mut [DuctRun]) {
 // ---- System inference from equipment and terminals -------------------------
 
 /// Infer system codes from equipment labels (AHU→SA, exhaust_fan→EA) and nearby terminals.
-fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment], terms: &[DetectedTerminal]) {
+fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment], terms: &[DetectedTerminal], scale: f64) {
     let reach = 40.0; // model inches
 
-    // Assign from the units: an air handler's or terminal unit's duct SA, an exhaust fan's EA:
-    // a run ending at the unit's box (within reach of it), never one only passing by it (a hood's
-    // outline read as its fan's box has the make-up air's supply beside it, Q6897).
+    // Assign SA to runs near AHU/VAV equipment, EA near an exhaust fan. A box far bigger than its
+    // kind's unit (a kitchen hood's outline its fan's tag was read by) gives its system only to
+    // the runs ending at it, never to the ducts passing by (the make-up air's supply beside the
+    // hood, Q6897).
+    let per_inch = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     for eq in equip {
+        let center = (eq.min + eq.max) * 0.5;
         let sys = match eq.kind.as_str() {
             "ahu" | "vav" => "SA",
             "exhaust_fan" => "EA",
             _ => continue,
         };
+        let usual = crate::equip_reader::rule_size(&eq.kind);
+        let (w, h) = ((eq.max.x - eq.min.x).abs(), (eq.max.y - eq.min.y).abs());
+        let (big, small) = (usual[0].max(usual[1]) * 12.0 * per_inch, usual[0].min(usual[1]) * 12.0 * per_inch);
+        // (a drawn outline only: a box made round a tag read alone is no size of anything)
+        let oversize = eq.confidence >= 0.7 && (w.max(h) > OVERSIZE_BOX * big || w.min(h) > OVERSIZE_BOX * small);
         let (lo, hi) = (eq.min - Vec2::new(reach, reach), eq.max + Vec2::new(reach, reach));
         let at_box = |p: &Vec2| p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y;
         for run in runs.iter_mut() {
             if run.system.is_some() {
                 continue;
             }
-            if run.points.first().is_some_and(at_box) || run.points.last().is_some_and(at_box) {
+            let near = if oversize {
+                run.points.first().is_some_and(at_box) || run.points.last().is_some_and(at_box)
+            } else {
+                run.points.iter().any(|p| p.dist(center) < reach + (eq.max - eq.min).len())
+            };
+            if near {
                 run.system = Some(sys.to_string());
             }
         }
@@ -2826,7 +2843,7 @@ pub fn read_ducts_with(d: &Drawing, _sh: &Sheet, o: &DuctOptions) -> DuctNetwork
     let fittings = detect_fittings(d, &runs, al, pf);
 
     // 8. Infer systems from equipment proximity and terminal tags.
-    infer_systems_from_equipment(&mut runs, &evidence, &terminals);
+    infer_systems_from_equipment(&mut runs, &evidence, &terminals, scale);
 
     // 9. Mark runs without height tags as estimated-route.
     mark_estimated_routes(&mut runs);
