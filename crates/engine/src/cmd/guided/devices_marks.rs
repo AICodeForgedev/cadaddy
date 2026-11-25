@@ -3816,12 +3816,11 @@ pub(super) fn plan_symbols(
         } else {
             let leaders = super::circuit_labels::sheet_leaders(&sub, &scene.texts, lettering_h);
             // The copies (by their index), then the devices read already. A copy that is no
-            // powered device (a known non-device, a low-voltage outlet, another trade's drawing on
-            // a low-voltage plan) names no circuit: left out (no spot).
+            // powered device (a known non-device, a low-voltage outlet not typed a luminaire by a
+            // schedule's mark, any copy on a low-voltage plan: its own devices carry no circuit,
+            // another trade's drawings on it are background) names no circuit: left out (no spot).
             let powered = |i: usize, h: &super::symtable::Hit| {
-                table.entries.get(h.entry).is_some_and(|e| {
-                    e.kind != "not_device" && (!e.low_voltage || marked.contains_key(&i)) && !(low_voltage_plan && !low_voltage_entry(e))
-                })
+                !low_voltage_plan && table.entries.get(h.entry).is_some_and(|e| e.kind != "not_device" && (!e.low_voltage || marked.contains_key(&i)))
             };
             let nowhere = cadaddy_geom::Vec2::new(f64::NAN, f64::NAN);
             let spots: Vec<super::circuit_labels::Spot> = found
