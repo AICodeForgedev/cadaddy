@@ -4736,6 +4736,28 @@
     "SPECIFICATION"
    ]
   },
+  "sheets.lighting_plan_title_words": {
+   "source": "A word of a sheet title that names a lighting plan (`LEVEL 1 LIGHTING PLAN`, `LTG PLAN`): its circuit labels are the lighting runs' wiring annotation, a homerun's or a fixture's circuit, and make no receptacle by themselves (Q6885). (drafting convention: general, no job's title)",
+   "words": [
+    "LIGHTING",
+    "LTG"
+   ]
+  },
+  "sheets.not_lighting_only_title_words": {
+   "source": "A word of a sheet title that names a power or device plan beside its lighting (`LIGHTING AND POWER PLAN`, `LIGHTING & DEVICE PLAN`): such a combined plan draws receptacles too, so its circuit labels may be receptacles' (Q6885). (drafting convention: general, no job's title)",
+   "words": [
+    "POWER",
+    "PWR",
+    "RECEPTACLE",
+    "RECEPTACLES",
+    "DEVICE",
+    "DEVICES",
+    "SYSTEM",
+    "SYSTEMS",
+    "SIGNAL",
+    "AUXILIARY"
+   ]
+  },
   "sheets.legend_notes_heading_words": {
    "source": "A heading word of a legend, a notes list, an abbreviation list or a specification printed on a sheet (`ELECTRICAL SYMBOL LEGEND`, `GENERAL NOTES`): a sheet of these with no plan view is a legend/notes sheet whatever its title or number says (Q6361). (drafting convention: general, no job's title)",
    "words": [
