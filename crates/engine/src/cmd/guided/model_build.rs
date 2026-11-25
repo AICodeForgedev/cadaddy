@@ -1805,6 +1805,11 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             found.asked,
             symbols_clock.elapsed().as_secs_f64()
         ));
+        // Q6884: how the copies found their printed circuits.
+        progress_line(&format!(
+            "  circuit labels by leader: {}, by distance: {}, unread: {} (devices found by their drawings; unread = plan labels no device took)",
+            found.circuits_by_leader, found.circuits_by_distance, found.circuit_labels_unread
+        ));
         if !found.enlarged_by.is_empty() {
             progress_line(&format!("  overall plan copies an enlarged plan shows, by kind and sheet: {:?}", found.enlarged_by));
         }
@@ -1839,6 +1844,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             "derived": derived,
             "by_kind": kinds,
             "keyed": found.keyed,
+            "circuit_labels": {"by_leader": found.circuits_by_leader, "by_distance": found.circuits_by_distance, "unread": found.circuit_labels_unread},
             "read_already": found.read_already,
             "enlarged_plan_copies": found.enlarged_authority,
             "no_second_cue": found.uncued,
