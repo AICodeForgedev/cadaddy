@@ -740,7 +740,7 @@ fn thin(px: &mut [bool], w: usize, h: usize) {
                         continue;
                     }
                     let (p2, p4, p6, p8) = (n[0], n[2], n[4], n[6]);
-                    let ok = if step == 0 { !(p2 && p4 && p6) && !(p4 && p6 && p8) } else { !(p2 && p4 && p8) && !(p2 && p6 && p8) };
+                    let ok = if step == 0 { !p4 || !p6 || (!p2 && !p8) } else { !p2 || !p8 || (!p4 && !p6) };
                     if ok {
                         del.push(y as usize * w + x as usize);
                     }

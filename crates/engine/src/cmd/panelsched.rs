@@ -1118,7 +1118,7 @@ fn read_ckt(
             } else if letters(v)
                 && v.chars().count() == 1
                 && side.description.is_some_and(|d| (x - d).abs() > COLUMN_REACH * row_h)
-                && !side.left == (x < side.num)
+                && side.left != (x < side.num)
             {
                 // A lone letter away from the description's column, between it and the breaker:
                 // a code column's (a load's kind, `*`), no word of the description (Q6895).
