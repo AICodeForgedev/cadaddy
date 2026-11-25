@@ -1480,7 +1480,7 @@ const DESIGNATION_REACH: f64 = 4.0;
 const DESIGNATION_TABLE_REACH: f64 = 60.0;
 
 /// A schedule whose panel's name is printed in a cell of its own, captioned under or over it
-/// without a colon (`BG` over `PANELBOARD DESIGNATION`, `schedules.panel_designation_captions`):
+/// without a colon (`LP3` over `PANELBOARD DESIGNATION`, `schedules.panel_designation_captions`):
 /// the schedule's title, `PANEL <name> SCHEDULE`, at the name, as tall as it must be to reach the
 /// table's header line under the header facts that stand between them (Q6895).
 fn designation_titles(words: &[TextItem]) -> Vec<TextItem> {

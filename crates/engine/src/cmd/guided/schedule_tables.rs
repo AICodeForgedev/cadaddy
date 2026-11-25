@@ -1941,6 +1941,31 @@ pub(crate) fn picture_basis(sheet: &str, picture: usize, sure: usize, of: usize)
         .then(|| format!("derived: read off a picture (raster OCR of the table printed as an image on {sheet}; {sure} of {picture} readings sure)"))
 }
 
+/// Marks the plumbing fixtures a fixture schedule read off a picture types (Q6895): each built
+/// fixture whose mark one of `tags` is takes [`PICTURE_READ_PROP`], `basis`, the schedule's
+/// sheet its source. How many were marked.
+pub(crate) fn mark_picture_fixtures(d: &mut cadaddy_doc::Drawing, tags: &BTreeSet<String>, basis: &str, sheet: &str) -> usize {
+    use cadaddy_doc::props::{self, Prop, Source, SourceKind};
+    let marks = |e: &cadaddy_doc::Entity| {
+        let ps = props::read(&e.common.xdata);
+        ["type_mark", "tag"].iter().any(|k| ps.get(k).map(Prop::text).is_some_and(|v| tags.contains(&v.trim().to_ascii_uppercase())))
+    };
+    let handles: Vec<cadaddy_doc::Handle> =
+        super::elemprops::elements(d).filter(|(e, base)| base == "plumbing_fixture" && marks(e)).map(|(e, _)| e.handle).take(200_000).collect();
+    let mut n = 0usize;
+    for h in handles {
+        let done = d.modify_entity(h, |e| {
+            let mut ps = props::read(&e.common.xdata);
+            ps.set(PICTURE_READ_PROP, Prop::new(basis.to_string(), Source::from_doc(SourceKind::Schedule, sheet)));
+            e.common.xdata = props::write(&e.common.xdata, &ps).into();
+        });
+        if done.is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Marks the schedules whose circuits were read off a picture on their sheet ([`PICTURE_READ`]).
 fn mark_picture_panels(out: &mut [cadaddy_walk3d::PanelSchedule], pages: &[(String, cadaddy_doc::Drawing)]) {
     for p in out.iter_mut() {

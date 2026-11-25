@@ -1671,6 +1671,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     if let Some(basis) = &schedule_picture {
         progress_line(&format!("  plumbing fixture schedule {basis}"));
     }
+    let schedule_sheet = found_schedule.as_ref().map(|(_, _, sheet)| sheet.clone()).unwrap_or_default();
     let schedule = found_schedule.map(|(sch, _, _)| sch);
     let mut fixtures_read = match &schedule {
         Some(sch) => format!("the plumbing fixture schedule lists {} tags", sch.rows.len()),
@@ -3778,6 +3779,22 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             if let Ok((sp, _)) = super::bspec::current(s, "bim_build") {
                 let c = super::plumbing::connect(s.doc_mut()?, &sp);
                 progress_line(&format!("  plumbing fixtures connected to their lines: {c}"));
+                // typed by a schedule read off a picture: they say so (Q6895)
+                if let (Some(basis), Some(sch)) = (&schedule_picture, &schedule) {
+                    let tags: BTreeSet<String> = sch
+                        .rows
+                        .iter()
+                        .flat_map(|r| cadaddy_mepfix::fixture_schedule::tags_of(&r.tag))
+                        .map(|t| t.trim().to_ascii_uppercase())
+                        .collect();
+                    let n = super::schedule_tables::mark_picture_fixtures(
+                        s.doc_mut()?,
+                        &tags,
+                        &format!("plumbing fixture schedule {basis}"),
+                        &schedule_sheet,
+                    );
+                    progress_line(&format!("  plumbing fixtures typed by the schedule read off a picture, marked so: {n}"));
+                }
                 fixtureless_finding(job, &c, &fixtures_read);
                 result["plumbing"] = c;
             }
