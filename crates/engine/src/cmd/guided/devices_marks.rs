@@ -1452,11 +1452,12 @@ pub(super) fn device_census(
                     // With no outline and no leader the mark still tags a scheduled fixture: kept
                     // aside, placed at the mark (unsure) only if its type ends up on no plan
                     // otherwise (Q6906).
-                    let (at, how, sure) = match super::labelspot::locate(t, &[], Some(leaders_of(h)), &outline.into_iter().collect::<Vec<_>>(), f64::MAX) {
-                        (p, super::labelspot::Spot::Leader) => (p, "at the end of the leader from it", true),
-                        (p, super::labelspot::Spot::Symbol) => (p, "at the fixture outline it is printed by", true),
-                        _ => (t.at, AT_MARK_SPOT, false),
-                    };
+                    let (at, how, sure) =
+                        match super::labelspot::locate(t, &[], Some(leaders_of(h)), &outline.into_iter().collect::<Vec<_>>(), f64::MAX) {
+                            (p, super::labelspot::Spot::Leader) => (p, "at the end of the leader from it", true),
+                            (p, super::labelspot::Spot::Symbol) => (p, "at the fixture outline it is printed by", true),
+                            _ => (t.at, AT_MARK_SPOT, false),
+                        };
                     // (A fixture read anywhere along a strip is that strip: its middle is far from
                     // where the other reading put it.)
                     let read = |dv: &super::readers::ReadDevice| {
@@ -1468,7 +1469,10 @@ pub(super) fn device_census(
                         });
                         fixture && (p.dist(at) <= LONE_SYMBOL_H * h || on_strip)
                     };
-                    if c.placed.iter().filter(|dv| dv.sheet == sheet).any(read) || lone.iter().any(read) || unlocated.iter().filter(|dv| dv.sheet == sheet).any(read) {
+                    if c.placed.iter().filter(|dv| dv.sheet == sheet).any(read)
+                        || lone.iter().any(read)
+                        || unlocated.iter().filter(|dv| dv.sheet == sheet).any(read)
+                    {
                         continue;
                     }
                     let tag = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
@@ -3703,9 +3707,7 @@ pub(super) fn plan_symbols(
             // A luminaire put at the mark that types this copy: this copy is its drawing.
             if let Some((mark, _)) = &typed
                 && let Some(&(i, _, _)) = at_mark.get(&key).into_iter().flatten().find(|(i, tag, p)| {
-                    tag == mark
-                        && !onto_drawing.contains_key(i)
-                        && (p[0] - at[0]).hypot(p[1] - at[1]) <= AT_MARK_DRAWING_H * reach.max(lettering_h)
+                    tag == mark && !onto_drawing.contains_key(i) && (p[0] - at[0]).hypot(p[1] - at[1]) <= AT_MARK_DRAWING_H * reach.max(lettering_h)
                 })
             {
                 onto_drawing.insert(i, (at, e.name.clone(), mark.clone()));

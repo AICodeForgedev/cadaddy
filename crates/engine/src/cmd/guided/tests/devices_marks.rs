@@ -1332,15 +1332,11 @@ fn every_tagged_schedule_mark_is_a_luminaire_whatever_its_drawing() {
         })
         .collect();
     got.sort();
-    let want: Vec<(String, String, [i64; 2], bool)> = [
-        ("DN-2", [905, 512], false),
-        ("EM-7", [292, 502], false),
-        ("LS-3", [505, 494], false),
-        ("QZ-5", [700, 500], true),
-    ]
-    .iter()
-    .map(|(t, p, u)| (t.to_string(), "luminaire".to_string(), *p, *u))
-    .collect();
+    let want: Vec<(String, String, [i64; 2], bool)> =
+        [("DN-2", [905, 512], false), ("EM-7", [292, 502], false), ("LS-3", [505, 494], false), ("QZ-5", [700, 500], true)]
+            .iter()
+            .map(|(t, p, u)| (t.to_string(), "luminaire".to_string(), *p, *u))
+            .collect();
     assert_eq!(got, want, "{:?}", c.placed);
     assert_eq!(c.by_type.get("EM-7"), Some(&1), "{:?}", c.by_type);
     assert_eq!(c.by_type.get("DN-2"), Some(&1), "{:?}", c.by_type);
