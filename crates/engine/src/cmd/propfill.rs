@@ -1738,8 +1738,8 @@ const MAX_SPOT_PAIRS: usize = 1_000_000;
 /// (fix-takeoff-devices-sharing-spot-miscounted: each box pulled to the point of a wall nearest
 /// its symbol, or pushed to one free end of it, so symbols drawn feet apart past a wall's end
 /// all landed on it): every built wall device as it stands, those of one face whose boxes stand
-/// in one another's place (closer than a box's length, but a drawn gang's devices a gang's width
-/// apart), set along it as drawn by [`spread_as_drawn`]. Two
+/// in one another's place (closer than a box's length at heights they share, but a drawn gang's
+/// devices a gang's width apart), set along it as drawn by [`spread_as_drawn`]. Two
 /// drawn devices never end on one point; devices drawn on one spot (read twice) stay as they are.
 /// How many moved.
 fn spread_collided(d: &mut Drawing, sp: &BuildingSpec, sides: &Sides, pieces: &[HostPiece], upf: f64) -> usize {
@@ -1749,12 +1749,13 @@ fn spread_collided(d: &mut Drawing, sp: &BuildingSpec, sides: &Sides, pieces: &[
     }
     let reach_gang = super::mepatoms::rules().gang.reach_in * upf / 12.0;
     let box_len = BOX_IN[1] * upf / 12.0;
-    // Two boxes in one another's place: closer than a box's length, but devices of one drawn gang
-    // a gang's width apart (one box between them).
+    // Two boxes in one another's place: closer than a box's length at heights they share, but
+    // devices of one drawn gang a gang's width apart (one box between them).
     let collide = |a: &Seated, b: &Seated| {
         let apart = a.seat.centre.dist(b.seat.centre);
         let ganged = a.family == b.family && a.read.dist(b.read) <= reach_gang && apart >= step * 0.5;
-        apart < box_len * 0.999 && !ganged
+        let level_with = a.z[0] < b.z[2] && b.z[0] < a.z[2];
+        apart < box_len * 0.999 && level_with && !ganged
     };
     let mut all = seated_of_built(d, sp, sides, &BTreeSet::new(), upf);
     for s in &mut all {
@@ -7462,6 +7463,52 @@ mod tests {
         let (rq, dq) = (sw.get("RQ").expect("RQ built"), sw.get("DQ").expect("DQ built"));
         assert_eq!((rq.0.as_str(), rq.1.as_str()), (dq.0.as_str(), dq.1.as_str()), "one face: {sw:#?}");
         assert!((rq.2.dist(dq.2) - 10.0).abs() < 1e-6, "{sw:#?}");
+    }
+
+    /// Boxes in one another's place are spread only where they share heights: a box set over
+    /// another (a data outlet at 60" above a receptacle's spot) stands clear of it.
+    #[test]
+    fn boxes_at_one_spot_but_different_heights_are_not_spread() {
+        let v = |x: &str| json!({"value": x, "source": "print"});
+        let dev = |id: &str, mark: &str, x: f64| json!({"id": id, "kind": "switch", "level": "L1", "at_ft": [x / 12.0, -4.0 / 12.0], "fields": {"symbol": v("1"), "type": v(mark), "sheet": v("X-9")}});
+        let sp: BuildingSpec = serde_json::from_value(json!({
+            "version": 1, "units_per_foot": 12.0,
+            "levels": [{"name": "L1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0}],
+            "tags": [dev("device:L1:a", "SA", 40.0), dev("device:L1:b", "SB", 80.0)],
+        }))
+        .unwrap();
+        let base = {
+            let mut d = Drawing::new_imperial();
+            built_wall(&mut d, (0.6, 0.0), (120.0, 0.0), 6.0);
+            let r = build_devices(&mut d, &sp);
+            assert_eq!((r.built, r.spread_apart), (2, 0), "{:#}", r.to_json());
+            d
+        };
+        // SB's box moved onto SA's, `dz` higher.
+        let onto = |dz: f64| {
+            let mut d = base.clone();
+            let sw = switches(&d);
+            let (a, b) = (sw.get("SA").expect("SA").2, sw.get("SB").expect("SB").2);
+            let h = d
+                .model
+                .iter()
+                .find(|e| props::read(&e.common.xdata).get("type_mark").is_some_and(|p| p.text() == "SB"))
+                .map(|e| e.handle)
+                .expect("SB element");
+            let _ = d.modify_entity(h, |x| {
+                if let EntityKind::Mesh(m) = &mut x.kind {
+                    for p in &mut m.vertices {
+                        p.x += a.x - b.x;
+                        p.y += a.y - b.y;
+                        p.z += dz;
+                    }
+                }
+            });
+            let (pieces, sides) = (host_pieces(&d, 12.0), Sides::of(&d, &sp));
+            spread_collided(&mut d, &sp, &sides, &pieces, 12.0)
+        };
+        assert_eq!(onto(0.0), 1, "level with it: in its place, spread");
+        assert_eq!(onto(60.0), 0, "60\" above it: clear of it");
     }
 
     #[test]
