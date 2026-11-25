@@ -55,8 +55,10 @@ fn read_print_set(s: &mut Session, trade: MepKind, level: Option<&str>, apply: b
             super::guided::job_sheet_refs(&job).into_iter().filter(|r| r.trade() != Some(trade) || keep(r)).collect();
         let upf = super::bspec::current(s, "print-set read")
             .map_or(12.0, |(sp, stored)| if stored && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 });
+        // (The pipe plans with the line types the set's plumbing legend letters, Q6872.)
+        let legend = if trade == MepKind::Pipe { super::guided::plumbing_line_legend(s.doc()?, &job) } else { Default::default() };
         let sp = super::bspec::current(s, "print-set read").ok().map(|(sp, _)| sp);
-        (super::printmep::read_sheets_in(s.doc()?, &refs, upf, Some(trade), sp.as_ref()), "job drawing", true)
+        (super::printmep::read_sheets_with(s.doc()?, &refs, upf, Some(trade), &legend, sp.as_ref()), "job drawing", true)
     } else if let Ok(pr) = project(s) {
         let empty = s.doc().map_or(true, |d| d.model.is_empty());
         if !empty && other_trade_sheet(s, want, "").is_none() {
@@ -717,7 +719,14 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
             objects: Vec::new(),
             id: String::new(),
             encased: false,
-            size_source: if run.confidence >= 0.85 { "tag" } else { "default" }.to_string(),
+            // A branch drawn with no size label: drawn work, its size derived (Q6882).
+            size_source: if run.confidence >= 0.85 {
+                "tag".to_string()
+            } else if !run.size_basis.is_empty() {
+                format!("derived: {}", run.size_basis)
+            } else {
+                "default".to_string()
+            },
             height_source: run.height_source.clone(),
             reviewed: false,
             edited_by: String::new(),
@@ -778,11 +787,14 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
             terminal_kind: kind,
             objects: Vec::new(),
             source_sheet: sheet.to_string(),
-            made: Default::default(),
-            basis: String::new(),
+            // One no outline of which is drawn (its tag at a duct's open end, Q6871) is derived,
+            // with why it is there.
+            made: if dt.basis.trim().is_empty() { Default::default() } else { cadaddy_walk3d::Made::Derived },
+            basis: dt.basis.clone(),
             corrections: Vec::new(),
             tag: dt.mark.clone(),
             cfm: dt.cfm.filter(|c| c.is_finite() && *c > 0.0),
+            concealed: dt.concealed,
         });
     }
     for de in &net.equipment {

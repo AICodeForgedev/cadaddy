@@ -258,3 +258,43 @@ fn gear_laid_out_after_the_build_has_the_pipe_through_its_space_offset_and_built
     assert!(r.points.len() > 2 && r.corrections.iter().any(|c| c.key == "route"), "{r:?}");
     assert!(job.findings.iter().any(|f| f.description.contains("gear laid out or moved after the build")), "{:?}", job.findings);
 }
+
+/// Q6874: every door schedule row is one door; the report gives the rows, how many a built door
+/// carries the mark of, the missing ones (and whether a plan tags them) and the doors no row
+/// names (a mark of none, or no mark).
+#[test]
+fn the_door_schedule_is_told_against_the_doors_built() {
+    let row = |m: &str, kind: cadaddy_walk3d::FamilyKind| cadaddy_walk3d::ScheduleRow {
+        kind,
+        mark: m.into(),
+        width_in: Some(36.0),
+        height_in: Some(84.0),
+        sill_ft: None,
+        head_ft: None,
+        kind_type: None,
+        frame: None,
+        fire_rating: None,
+        hardware: None,
+    };
+    let door = cadaddy_walk3d::FamilyKind::Door;
+    // A mark printed twice (two sheets' schedules) is one row; a window row is no door's.
+    let rows =
+        vec![row("100", door), row("101", door), row("103", door), row("108", door), row("101", door), row("W1", cadaddy_walk3d::FamilyKind::Window)];
+    let tags = vec![cadaddy_walk3d::OpeningTag { mark: "108".into(), at: [0.0, 0.0], ..Default::default() }];
+    let built = vec![Some("100".to_string()), Some(" 101 ".to_string()), Some("104".to_string()), None];
+    let t = door_schedule_tally(&rows, &tags, &built);
+    assert_eq!(
+        t,
+        DoorTally {
+            rows: 4,
+            built: 2,
+            missing: vec![("103".into(), false), ("108".into(), true)],
+            unscheduled: 2,
+            unscheduled_list: vec!["104".into(), "unnumbered".into()]
+        }
+    );
+    assert_eq!(t.line(), "door schedule rows: 4, built 2, missing [103 (no tag on the plans), 108]; built doors no row names: 2");
+    assert_eq!(t.to_json()["missing"], json!([{"mark": "103", "tagged": false}, {"mark": "108", "tagged": true}]));
+    let none = door_schedule_tally(&[], &[], &built);
+    assert_eq!(none.line(), "door schedule rows: 0 (no door schedule read), built doors no row names: 4");
+}

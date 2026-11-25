@@ -97,6 +97,59 @@ pub(super) fn tags_with_no_room(job: &mut GuidedJob, rooms: &[Value]) {
     );
 }
 
+/// Whether a rooms stage room is a room tag no outline was traced round on the plan
+/// ([`add_untraced_tags`]): the build traces it on its storey's floor from where the tag is.
+pub(super) fn untraced_tag(r: &Value) -> bool {
+    r.get("traced").and_then(Value::as_bool) == Some(false)
+}
+
+/// The room tags `rooms.list` read in the plans' tag style with no outline traced round them
+/// (`untraced`) into its rooms (Q6899): a room is its tag, so each is a room of the stage, with no
+/// area here and `traced: false`; the build traces it on its storey's floor. A number a room
+/// already has is not added again. How many were added.
+pub(super) fn add_untraced_tags(rooms_result: &mut Value) -> usize {
+    let Some(o) = rooms_result.as_object_mut() else { return 0 };
+    let Some(Value::Array(tags)) = o.remove("untraced") else { return 0 };
+    let key = |r: &Value| r.get("number").and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
+    let Some(list) = o.get_mut("rooms").and_then(Value::as_array_mut) else { return 0 };
+    let mut have: BTreeSet<String> = list.iter().map(key).filter(|n| !n.is_empty()).collect();
+    let mut added = 0usize;
+    let point = |v: Option<&Value>| v.and_then(|a| Some(cadaddy_geom::Vec2::new(a.get(0)?.as_f64()?, a.get(1)?.as_f64()?))).filter(|p| p.is_finite());
+    for t in tags {
+        let n = key(&t);
+        if n.is_empty() || !have.insert(n) {
+            continue;
+        }
+        // A room traced with no number round the tag is the tag's room: it takes the number.
+        let at = point(t.get("at"));
+        let holder = list.iter_mut().find(|r| {
+            key(r).is_empty()
+                && at.is_some_and(|at| {
+                    let outline: Vec<cadaddy_geom::Vec2> =
+                        r.get("outline").and_then(Value::as_array).into_iter().flatten().filter_map(|q| point(Some(q))).collect();
+                    outline.len() >= 3 && cadaddy_geom::point_in_polygon(&outline, at)
+                })
+        });
+        if let Some(r) = holder.and_then(Value::as_object_mut) {
+            r.insert("number".into(), t.get("number").cloned().unwrap_or(Value::Null));
+            continue;
+        }
+        list.push(json!({
+            "name": t.get("name").cloned().unwrap_or(Value::Null),
+            "number": t.get("number").cloned().unwrap_or(Value::Null),
+            "at": t.get("at").cloned().unwrap_or(Value::Null),
+            "area": 0.0,
+            "areaSqFt": 0.0,
+            "traced": false,
+            "basis": t.get("basis").cloned().unwrap_or(Value::Null),
+        }));
+        added += 1;
+    }
+    let n = list.len();
+    o.insert("count".into(), json!(n));
+    added
+}
+
 /// A finish or material tag (GYP 01, CPT-1, VCT 2, ACT-1) traced in its room: a room read with a
 /// finish code for a name and a short number, or none.
 pub(super) fn finish_tag(r: &Value) -> bool {
@@ -136,8 +189,9 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
         .take(MAX_QUESTIONS_PER_STAGE)
         .collect();
     let (regions, read_on) = room_regions(job);
-    // With outlines: the typical-room plans' devices are stamped into each room of the type.
-    let mut params = json!({"outline": true});
+    // With outlines: the typical-room plans' devices are stamped into each room of the type. And
+    // the room tags no outline traces round on the plan: a room is its tag (Q6899).
+    let mut params = json!({"outline": true, "untraced_tags": true});
     if !regions.is_empty() {
         params["regions"] = json!(regions);
     }
@@ -154,6 +208,7 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     };
     clock.done("rooms traced on the floor plans");
     let name_candidates = rooms_result.as_object_mut().and_then(|o| o.remove("nameCandidates"));
+    let untraced = add_untraced_tags(&mut rooms_result);
     if let Some(c) = &name_candidates {
         let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
         progress_line(&format!(
@@ -307,15 +362,23 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
     let rooms = rooms_result.get("rooms").and_then(Value::as_array);
     let room_count = rooms.map_or(0, Vec::len);
     {
-        let mut by: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut by: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
         for r in rooms.into_iter().flatten() {
             let e = by.entry(r.get("level").and_then(Value::as_str).unwrap_or("?").to_string()).or_default();
             e.0 += 1;
             if r.get("number").and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty()) {
                 e.1 += 1;
             }
+            if untraced_tag(r) {
+                e.2 += 1;
+            }
         }
-        progress_line(&format!("  rooms per level (rooms, with a number): {by:?}"));
+        progress_line(&format!(
+            "  rooms per level (rooms, with a number, room tags with no outline traced on the plan: the build traces them on the floor): {by:?}"
+        ));
+        if untraced > 0 {
+            progress_line(&format!("  room tags in the plans' tag style with no outline traced round them, kept as rooms: {untraced}"));
+        }
     }
 
     // MUST 1: No empty success — 0 rooms is a finding.
@@ -411,7 +474,8 @@ pub(super) fn run_rooms(s: &mut Session, job: &mut GuidedJob) -> Result<Value> {
 
         // Verify samples: the rooms read with an outline. A tag whose room traces to nothing
         // (0 sq ft) is one finding, never a "name and area right?" sample (Q6582).
-        tags_with_no_room(job, rooms);
+        let traced: Vec<Value> = rooms.iter().filter(|r| !untraced_tag(r)).cloned().collect();
+        tags_with_no_room(job, &traced);
         for room in rooms.iter().filter(|r| room_sq_ft(r) > 0.0).take(MAX_VERIFY_SAMPLES) {
             let name = room.get("name").and_then(Value::as_str).unwrap_or("?");
             let number = room.get("number").and_then(Value::as_str).unwrap_or("");
@@ -2360,6 +2424,28 @@ pub(super) fn building_shells(
     (shells, circulation, corners)
 }
 
+/// Per level of the rooms stage: (room tags read, rooms of the model holding their number), for
+/// the report of tags read against rooms built (Q6899). Levels as the stage names them.
+pub(super) fn tags_read_vs_built(s: &Session, job: &GuidedJob) -> BTreeMap<String, (usize, usize)> {
+    let mut out: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let Ok(d) = s.doc() else { return out };
+    let sp = d.building_spec.as_deref().and_then(|t| cadaddy_walk3d::BuildingSpec::from_json(t).ok());
+    let model = super::bspec::room_elements(d);
+    let read = job.stage(StageName::Rooms).and_then(|st| st.result.as_ref()).and_then(|r| r.get("rooms")).and_then(Value::as_array);
+    for r in read.into_iter().flatten().filter(|r| r.get("other_trade").and_then(Value::as_bool) != Some(true)) {
+        let Some(number) = r.get("number").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else { continue };
+        let level = r.get("level").and_then(Value::as_str).unwrap_or("?").to_string();
+        let spec_level = sp.as_ref().and_then(|sp| sp.level(&level)).map_or_else(|| level.clone(), |l| l.name.clone());
+        let built = model
+            .iter()
+            .any(|m| m.level.eq_ignore_ascii_case(&spec_level) && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(number)));
+        let e = out.entry(level).or_default();
+        e.0 += 1;
+        e.1 += usize::from(built);
+    }
+    out
+}
+
 /// The most rooms the rooms stage kept that are checked against the model (and reported).
 pub(super) const MAX_KEPT_ROOMS: usize = 5_000;
 /// The share of the smaller box two rooms' boxes must overlap to be one room.
@@ -2428,6 +2514,22 @@ pub(super) fn build_kept_rooms(
     for r in kept {
         let outline: Vec<cadaddy_geom::Vec2> = r.get("outline").and_then(Value::as_array).into_iter().flatten().filter_map(pt).collect();
         if outline.len() < 3 {
+            // A room tag no outline traced round on the plan (Q6899): the build traced it on its
+            // storey's floor from where the tag is; one no room element of its level has is
+            // reported (nothing to build it from).
+            let (number, level) = (text(r, "number"), text(r, "level"));
+            let in_model = || {
+                let spec_level = sp.level(&level).map(|l| l.name.clone()).unwrap_or_default();
+                model
+                    .iter()
+                    .any(|m| m.level.eq_ignore_ascii_case(&spec_level) && m.number.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(&number)))
+            };
+            if untraced_tag(r) && !number.is_empty() && !in_model() {
+                not_built.push(json!({
+                    "name": text(r, "name"), "number": number, "level": level, "sheet": text(r, "sheet"),
+                    "why": "its tag closes no room: no closed outline round it on the plan, and no floor on its storey's walls (a space narrower than a door's width, on a wall, or outside the shell)",
+                }));
+            }
             continue;
         }
         let (name, number, level, sheet) = (text(r, "name"), text(r, "number"), text(r, "level"), text(r, "sheet"));

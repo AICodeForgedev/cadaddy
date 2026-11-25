@@ -109,6 +109,11 @@ pub struct PdfOptions {
     /// left at paper size, as one whose notes don't read is: for a plan whose only notes are its
     /// details' (Q6518).
     pub scale_notes: bool,
+    /// Read the tables the page prints as pictures (a schedule pasted as an image, scanned, or
+    /// cut in strips) into text, in style [`crate::pdf_pictures::PICTURE_TEXT_STYLE`] (on by
+    /// default, with `text` and `recover_text`). Pictures are decoded for it even when `images`
+    /// is off.
+    pub picture_text: bool,
 }
 
 /// The largest side (sheet inches) of a fill [`PdfOptions::merge_small_fills`] merges: smaller
@@ -171,7 +176,9 @@ pub const MASK_LAYER: &str = "PDF-MASK";
 /// weighs a plan's linework (how much of it is screened, say) leaves these out.
 pub fn is_non_drawing_layer(layer: &str) -> bool {
     [ContentClass::Text, ContentClass::TitleBlock, ContentClass::Hatch].into_iter().any(|c| layer.eq_ignore_ascii_case(content_class_layer(c)))
-        || [MASK_LAYER, SHX_SOURCE_LAYER, OCR_REVIEW_LAYER, "Defpoints"].iter().any(|l| layer.eq_ignore_ascii_case(l))
+        || [MASK_LAYER, SHX_SOURCE_LAYER, OCR_REVIEW_LAYER, crate::pdf_pictures::PICTURE_TEXT_LAYER, "Defpoints"]
+            .iter()
+            .any(|l| layer.eq_ignore_ascii_case(l))
 }
 
 impl Default for PdfOptions {
@@ -193,6 +200,7 @@ impl Default for PdfOptions {
             e_sheet_at_note_scale: false,
             merge_small_fills: false,
             scale_notes: true,
+            picture_text: true,
         }
     }
 }
@@ -491,6 +499,8 @@ struct Out {
     fills: Vec<Fill>,
     texts: Vec<TextOut>,
     images: Vec<ImageOut>,
+    /// Pictures decoded only to read the tables they print (images not wanted).
+    pictures: Vec<ImageOut>,
     /// Images left out, by why.
     image_failures: BTreeMap<&'static str, usize>,
     /// Pixel bytes held by `images` (bounded: [`MAX_IMAGE_BYTES`]).
@@ -1016,6 +1026,9 @@ struct Interp<'a> {
     ocg_names: HashMap<ObjectId, String>,
     want_text: bool,
     want_images: bool,
+    /// Decode the pictures big enough to hold a table (into [`Out::pictures`]) when images
+    /// aren't wanted, for reading tables printed as pictures.
+    want_pictures: bool,
     /// Everything drawn goes on this layer (annotations).
     force_layer: Option<String>,
     /// About how many bytes of a content stream are decoded at once ([`CONTENT_PIECE_BYTES`]).
@@ -1537,7 +1550,28 @@ impl<'a> Interp<'a> {
 
     /// Decode an image (XObject or inline) and keep it with where it lands.
     fn image(&mut self, dict: &Dictionary, raw: &[u8], resources: Option<&Dictionary>, gs: &Gs, layer: Option<String>) {
-        if !self.want_images || !gs.ctm.finite() {
+        if !gs.ctm.finite() {
+            return;
+        }
+        if !self.want_images {
+            // only to read a table printed as a picture: big pictures, decoded quietly
+            if !self.want_pictures || !crate::pdf_pictures::worth_reading(&gs.ctm.0) {
+                return;
+            }
+            if let Ok(raster) = crate::pdf_image::decode(self.doc, dict, raw, resources, rgb8(gs.fill))
+                && self.out.image_bytes.saturating_add(raster.rgba.len()) <= MAX_IMAGE_BYTES
+            {
+                self.out.image_bytes += raster.rgba.len();
+                self.out.pictures.push(ImageOut {
+                    ctm: gs.ctm,
+                    raster: std::sync::Arc::new(raster),
+                    layer,
+                    clip: None,
+                    transp: transp(gs.fill_alpha),
+                    order: self.out.seq,
+                });
+                self.out.seq += 1;
+            }
             return;
         }
         match crate::pdf_image::decode(self.doc, dict, raw, resources, rgb8(gs.fill)) {
@@ -7127,6 +7161,7 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
         ocg_names: ocg_names.clone(),
         want_text: opts.text,
         want_images: opts.images,
+        want_pictures: opts.picture_text && opts.text && opts.recover_text,
         force_layer: None,
         piece_bytes: CONTENT_PIECE_BYTES,
     };
@@ -7345,6 +7380,15 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
         }
     }
 
+    // tables printed as pictures, read before the images are cut to the page and stitched
+    let (picture_texts, picture_report) = if opts.picture_text && opts.text && opts.recover_text {
+        let source = if opts.images { &out.images } else { &out.pictures };
+        let placed: Vec<crate::pdf_pictures::Placed> =
+            source.iter().map(|im| crate::pdf_pictures::Placed { m: im.ctm.0, raster: &im.raster }).collect();
+        crate::pdf_pictures::read(&placed)
+    } else {
+        (Vec::new(), crate::pdf_pictures::PictureReport::default())
+    };
     // page clip images: discard raster pieces entirely outside the page box
     let clipped_images: Vec<ImageOut> = out
         .images
@@ -7765,6 +7809,10 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
         if kind == "shx_source" {
             layer_set.entry(SHX_SOURCE_LAYER.into()).or_insert((Color::Index(8), Lineweight::Default));
             return (SHX_SOURCE_LAYER.into(), color, lw);
+        }
+        if kind == "picture_text" {
+            layer_set.entry(crate::pdf_pictures::PICTURE_TEXT_LAYER.into()).or_insert((Color::Index(8), Lineweight::Default));
+            return (crate::pdf_pictures::PICTURE_TEXT_LAYER.into(), Color::ByLayer, Lineweight::ByLayer);
         }
         if kind == "ocr_review" {
             layer_set.entry(OCR_REVIEW_LAYER.into()).or_insert((Color::Index(8), Lineweight::Default));
@@ -8277,6 +8325,75 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
     if recovered_count > 0 {
         stats.insert("SHX recovered texts".into(), recovered_count);
     }
+    // the lines read off the page's pictures, where the pictures print them
+    let mut picture_count = 0usize;
+    let mut picture_sure = 0.0;
+    for pt in &picture_texts {
+        let (layer, color, lw) = place("picture_text", Pen { rgb: [0, 0, 0], lw: 0, transp: 0 }, &None);
+        let p = sp(pt.at.0, pt.at.1);
+        let q = sp(pt.at.0 + pt.dir.0 * 10.0, pt.at.1 + pt.dir.1 * 10.0);
+        let rotation = (q.y - p.y).atan2(q.x - p.x);
+        let style = if pt.confidence >= crate::pdf_pictures::SURE {
+            crate::pdf_pictures::PICTURE_TEXT_STYLE
+        } else {
+            crate::pdf_pictures::PICTURE_UNSURE_STYLE
+        };
+        if !(p.is_finite() && rotation.is_finite() && pt.height.is_finite() && pt.height > 0.0) {
+            continue;
+        }
+        if !d.text_styles.iter().any(|st| st.name.eq_ignore_ascii_case(style)) {
+            d.text_styles.push(TextStyle { name: style.into(), ..TextStyle::default() });
+        }
+        let text = Text {
+            insert: Vec3::new(p.x, p.y, 0.0),
+            align_pt: None,
+            height: pt.height / 72.0 * k,
+            value: pt.value.clone(),
+            rotation,
+            width_factor: 1.0,
+            oblique: 0.0,
+            style: style.into(),
+            halign: HAlign::default(),
+            valign: VAlign::default(),
+        };
+        add(&mut d, layer, color, lw, 0, EntityKind::Text(text));
+        picture_count += 1;
+        picture_sure += pt.confidence;
+    }
+    // the tables' rules, so a reader that takes columns from rules sees the table as drawn
+    if picture_count > 0 {
+        for r in &picture_report.rules {
+            let (a, b) = (sp(r.a.0, r.a.1), sp(r.b.0, r.b.1));
+            if !(a.is_finite() && b.is_finite()) {
+                continue;
+            }
+            // exactly along an axis when the picture is square to the sheet (its readers ask)
+            let (a, b) = if (a.x - b.x).abs() < 1e-6 * (a.y - b.y).abs().max(1.0) {
+                (a, Vec2::new(a.x, b.y))
+            } else if (a.y - b.y).abs() < 1e-6 * (a.x - b.x).abs().max(1.0) {
+                (a, Vec2::new(b.x, a.y))
+            } else {
+                (a, b)
+            };
+            let (layer, color, lw) = place("picture_text", Pen { rgb: [0, 0, 0], lw: 0, transp: 0 }, &None);
+            add(&mut d, layer, color, lw, 0, EntityKind::Line(Line { a: Vec3::new(a.x, a.y, 0.0), b: Vec3::new(b.x, b.y, 0.0) }));
+        }
+        stats.insert("picture table rules".into(), picture_report.rules.len());
+        let pct = (picture_sure / picture_count as f64 * 100.0).round().clamp(0.0, 100.0) as usize;
+        stats.insert("picture texts read".into(), picture_count);
+        stats.insert("picture tables".into(), picture_report.tables);
+        stats.insert("picture text mean confidence %".into(), pct);
+        notes.push(format!(
+            "tables printed as pictures: {picture_count} line(s) read from {} table(s) in {} picture(s) (mean confidence {pct}%), style {} on layer {}",
+            picture_report.tables,
+            picture_report.pictures,
+            crate::pdf_pictures::PICTURE_TEXT_STYLE,
+            crate::pdf_pictures::PICTURE_TEXT_LAYER
+        ));
+    }
+    if picture_report.too_large > 0 {
+        notes.push(format!("{} picture(s) too large to read for tables", picture_report.too_large));
+    }
     if let Some((at, read, clusters, glyphs, strokes_went)) = ocr_note {
         let pct = (ocr_report.mean_confidence() * 100.0).round().clamp(0.0, 100.0) as usize;
         stats.insert("SHX OCR mean confidence %".into(), pct);
@@ -8439,6 +8556,12 @@ pub fn read(bytes: &[u8], opts: &PdfOptions) -> Result<PdfImport> {
     }
     for l in d.layers.iter_mut().filter(|l| l.name == HIDDEN_TEXT_LAYER || l.name == SHX_SOURCE_LAYER || l.name == OCR_REVIEW_LAYER) {
         l.on = false;
+    }
+    // the pictures drawn show their lettering: the reading stays for the readers, off
+    if opts.images {
+        for l in d.layers.iter_mut().filter(|l| l.name == crate::pdf_pictures::PICTURE_TEXT_LAYER) {
+            l.on = false;
+        }
     }
     if added >= MAX_OBJECTS {
         notes.push(format!("stopped at {MAX_OBJECTS} objects"));
@@ -9005,6 +9128,7 @@ pub fn read_json(bytes: &[u8], p: &serde_json::Value) -> std::result::Result<(Dr
     o.e_sheet_at_note_scale = true;
     o.merge_small_fills = p.get("fills").and_then(Value::as_str).is_some_and(|f| f.eq_ignore_ascii_case("merge"));
     o.scale_notes = flag("scaleNotes", true);
+    o.picture_text = flag("pictureText", true);
     o.image_folder = p.get("imageFolder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(str::to_string);
     if let Some(prefix) = p.get("imagePrefix").and_then(Value::as_str) {
         let clean: String = prefix.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
@@ -10621,6 +10745,7 @@ mod tests {
                 ocg_names: HashMap::new(),
                 want_text: true,
                 want_images: false,
+                want_pictures: false,
                 force_layer: None,
                 piece_bytes,
             };

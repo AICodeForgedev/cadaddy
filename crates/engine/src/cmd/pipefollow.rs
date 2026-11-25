@@ -91,6 +91,10 @@ pub(crate) struct Rules {
     pub trade_pen_layers: Vec<String>,
     /// Where `trade_pen_layers` comes from.
     pub trade_pen_source: String,
+    /// The widest box (feet) a line going round an equipment mark is that equipment's outline
+    /// in (Q6872), and where that comes from.
+    pub equipment_outline_max_ft: f64,
+    pub equipment_outline_source: String,
 }
 
 impl Default for Rules {
@@ -121,6 +125,8 @@ impl Default for Rules {
             max_followed: 20_000,
             trade_pen_layers: Vec::new(),
             trade_pen_source: String::new(),
+            equipment_outline_max_ft: 20.0,
+            equipment_outline_source: String::new(),
         }
     }
 }

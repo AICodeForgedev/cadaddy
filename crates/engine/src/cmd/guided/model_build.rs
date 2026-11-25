@@ -705,9 +705,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             // How many rooms of a level carry each name: a name several carry is a unit type
             // (every DOUBLE Q of the floor), one a single room carries is that room's (LOBBY).
             let mut named: BTreeMap<(String, String), usize> = BTreeMap::new();
+            // And those of the rooms traced on the plan alone (Q6899: a name the room tags no
+            // outline was traced round give it too).
+            let mut named_traced: BTreeMap<(String, String), usize> = BTreeMap::new();
             for r in &read {
                 let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
                 let name = r.get("name").and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
+                if !super::walls_rooms::untraced_tag(r) {
+                    *named_traced.entry((level.clone(), name.clone())).or_default() += 1;
+                }
                 *named.entry((level, name)).or_default() += 1;
             }
             let found: Vec<cadaddy_walk3d::SpecRoom> = read
@@ -719,9 +725,19 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     // label would claim the first room so named. The traced room takes its name
                     // from the labels in its outline.
                     let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
-                    let type_name = named.get(&(level, name.to_ascii_uppercase())).is_some_and(|n| *n > 1);
-                    let name = if number.is_some() && type_name { String::new() } else { name };
-                    (!name.is_empty() || number.is_some()).then(|| cadaddy_walk3d::SpecRoom { name, number, ..Default::default() })
+                    let key = (level, name.to_ascii_uppercase());
+                    let type_name = named.get(&key).is_some_and(|n| *n > 1);
+                    // A room tag no outline was traced round on the plan: traced on its storey's
+                    // floor from where the tag is (Q6899). Put there, its name claims no other
+                    // room of it: it keeps its name. So does a numbered room whose name only those
+                    // tags print again (its tag's place given too).
+                    let shared_with_untraced = number.is_some() && type_name && named_traced.get(&key).is_some_and(|n| *n <= 1);
+                    let at = r
+                        .get("at")
+                        .and_then(|a| Some([a.get(0)?.as_f64()?, a.get(1)?.as_f64()?]))
+                        .filter(|a| a.iter().all(|v| v.is_finite()) && (super::walls_rooms::untraced_tag(r) || shared_with_untraced));
+                    let name = if number.is_some() && type_name && at.is_none() { String::new() } else { name };
+                    (!name.is_empty() || number.is_some()).then(|| cadaddy_walk3d::SpecRoom { name, number, at, ..Default::default() })
                 })
                 .collect();
             if !found.is_empty()
@@ -1663,6 +1679,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     let (found_schedule, schedule_pages) = find_plumbing_schedule(s.doc()?, job);
     // The rough-in table beside it: what sizes a fixture's waste and vent filled in.
     let rough_in = found_schedule.as_ref().map(|(_, page, _)| rough_in_table(job, page)).unwrap_or_default();
+    // read off a picture (a schedule printed as an image, Q6895): its fixtures say so
+    let schedule_picture = found_schedule.as_ref().and_then(|(sch, page, sheet)| {
+        let (all, picture, sure, _) = super::schedule_tables::picture_texts(page, Some(sch.extent));
+        super::schedule_tables::picture_basis(sheet, picture, sure, all)
+    });
+    if let Some(basis) = &schedule_picture {
+        progress_line(&format!("  plumbing fixture schedule {basis}"));
+    }
+    let schedule_sheet = found_schedule.as_ref().map(|(_, _, sheet)| sheet.clone()).unwrap_or_default();
     // The fixtures' tag as the plumbing legend draws it, where the schedule marks them with bare
     // numbers or letters other symbols share (Q6893).
     let fixture_tag = match &found_schedule {
@@ -1780,6 +1805,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             found.asked,
             symbols_clock.elapsed().as_secs_f64()
         ));
+        if !found.enlarged_by.is_empty() {
+            progress_line(&format!("  overall plan copies an enlarged plan shows, by kind and sheet: {:?}", found.enlarged_by));
+        }
         if !rows.is_empty() {
             progress_line(&format!("  symbol table hits per row: {}", rows.join("; ")));
             progress_line(&format!("  symbol table per sheet (found/devices/asked): {}", sheets.join("; ")));
@@ -2300,7 +2328,6 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         n - out.len()
                     ));
                 }
-                let before = out.len();
                 // A device of the plans in no room but in a unit's footprint (its bath, its entry:
                 // the unit's label's room leaves them out) is that unit's.
                 // (What a unit's own plans show: its stamped tags; and plumbing, which its plumbing
@@ -2431,6 +2458,8 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     progress_line(&format!("  equipment connections (EF, PTAC tags) put at their equipment: {connected}"));
                 }
                 let mut shown: Vec<(String, MarkFate)> = Vec::new();
+                // (Counted here: the steps above leave devices out of their own.)
+                let before = out.len();
                 out.retain(|dv| {
                     let Some((level, outline, _)) = room_plan_over(&authority, dv) else {
                         return true;
@@ -2787,7 +2816,8 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         // line of its floor reaches, each air terminal no duct of its system reaches.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
             let filled = fill_in_rest(job, &mut sp, &footprint, &devices, &fixture_fits, schedule.as_ref(), &rough_in);
-            if filled.get("runs").and_then(Value::as_u64).unwrap_or(0) > 0 {
+            let cut = filled.pointer("/inferred_duct_on_drawn/runs_cut").and_then(Value::as_u64).unwrap_or(0);
+            if filled.get("runs").and_then(Value::as_u64).unwrap_or(0) > 0 || cut > 0 {
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
             progress_line(&format!("  filled in where no plan connects it: {filled}"));
@@ -3572,8 +3602,14 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     }
     if let Some(db) = result.get("deviceBuild") {
         let line = format!(
-            "  device heights: {}; defaults (no document) by kind: {}; set in a wall's face: {}, no wall there: {}; drawn clear of the walls, hung from the ceiling: {}; outside their level's footprint: {}",
-            db["heights_from"], db["defaults_by_kind"], db["in_wall"], db["no_wall"], db["hung_from_ceiling"], db["misplaced"]
+            "  device heights: {}; defaults (no document) by kind: {}; set in a wall's face: {}, no wall there: {}; drawn apart but seated on one spot, spread along their face: {}; drawn clear of the walls, hung from the ceiling: {}; outside their level's footprint: {}",
+            db["heights_from"],
+            db["defaults_by_kind"],
+            db["in_wall"],
+            db["no_wall"],
+            db["spread_off_one_spot"],
+            db["hung_from_ceiling"],
+            db["misplaced"]
         );
         progress_line(&line);
         // Devices read outside the building with no circuit: not built, each a review item.
@@ -3663,6 +3699,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             not_built.len()
         ));
     }
+    // Per level: the room tags the rooms stage read against the rooms built with their numbers
+    // (Q6899).
+    let tags = tags_read_vs_built(s, job);
+    if !tags.is_empty() {
+        let each: Vec<String> = tags.iter().map(|(l, (read, built))| format!("{l}: {read} read, {built} built")).collect();
+        progress_line(&format!("  room tags read vs rooms built, by level: {}", each.join("; ")));
+        result["room_tags_by_level"] =
+            json!(tags.iter().map(|(l, (read, built))| (l.clone(), json!({"read": read, "built": built}))).collect::<serde_json::Map<_, _>>());
+    }
     // Every room element, however the build made or renamed it, with its scheduled finishes.
     let stamped = stamp_room_finishes(s)?;
     if stamped > 0 {
@@ -3679,7 +3724,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         job.add_finding(
             StageName::BimBuild,
             "Rooms read but not built",
-            &format!("{} rooms the rooms stage kept with an outline are not in the model: {why:?}", not_built.len()),
+            &format!("{} rooms the rooms stage kept (with an outline, or a room tag) are not in the model: {why:?}", not_built.len()),
             2,
             vec!["See bim_build rooms_not_built for each room and why".into()],
             None,
@@ -3777,6 +3822,18 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             schedules.iter().map(|p| p.panel.as_str()).collect::<Vec<_>>().join(", ")
         ));
         result["panel_schedules"] = json!(schedules.len());
+        let off_pictures: Vec<String> = schedules
+            .iter()
+            .filter(|p| p.header.contains_key(super::schedule_tables::PICTURE_READ))
+            .map(|p| format!("{} ({})", p.panel, p.source))
+            .collect();
+        if !off_pictures.is_empty() {
+            progress_line(&format!(
+                "  panel schedules read off pictures (raster OCR of schedules printed as images; derived, flagged on each panel): {}",
+                off_pictures.join(", ")
+            ));
+            result["panel_schedules_off_pictures"] = json!(off_pictures);
+        }
         sp.mep.panel_schedules = schedules;
         // The load summaries and demand calculations beside them (the load calculation's check).
         let lc = super::loadcalc::rules();
@@ -3963,8 +4020,29 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             result["props"] = v;
             // The plumbing fixtures, now their kinds are filled: each connected to its lines.
             if let Ok((sp, _)) = super::bspec::current(s, "bim_build") {
+                // The lines each fixture's schedule row decides (Q6877), the ones it joins.
+                if let Some(sch) = schedule.as_ref() {
+                    let stamped = super::plumbing::stamp_services(s.doc_mut()?, sch);
+                    progress_line(&format!("  plumbing fixtures whose schedule row decides their lines: {stamped}"));
+                }
                 let c = super::plumbing::connect(s.doc_mut()?, &sp);
                 progress_line(&format!("  plumbing fixtures connected to their lines: {c}"));
+                // typed by a schedule read off a picture: they say so (Q6895)
+                if let (Some(basis), Some(sch)) = (&schedule_picture, &schedule) {
+                    let tags: BTreeSet<String> = sch
+                        .rows
+                        .iter()
+                        .flat_map(|r| cadaddy_mepfix::fixture_schedule::tags_of(&r.tag))
+                        .map(|t| t.trim().to_ascii_uppercase())
+                        .collect();
+                    let n = super::schedule_tables::mark_picture_fixtures(
+                        s.doc_mut()?,
+                        &tags,
+                        &format!("plumbing fixture schedule {basis}"),
+                        &schedule_sheet,
+                    );
+                    progress_line(&format!("  plumbing fixtures typed by the schedule read off a picture, marked so: {n}"));
+                }
                 fixtureless_finding(job, &c, &fixtures_read);
                 result["plumbing"] = c;
             }
@@ -4510,6 +4588,33 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     bim_step(s, job, "documents against each other", t);
     super::bspec::recount_built(s.doc()?, &mut result);
     progress_line(&format!("  the model as built: {} walls, {} doors, {} windows", result["walls"], result["doors"], result["windows"]));
+    // Every door schedule row is one door (Q6874): the rows the documents gave against the
+    // doors built, the missing ones never dropped silently.
+    if let Some(sp) = sp_now.as_ref() {
+        let built: Vec<Option<String>> =
+            s.doc()?.model.iter().filter(|e| super::wallgen::made_as(e).as_deref() == Some("door")).map(|e| door_mark(e)).collect();
+        let tally = door_schedule_tally(&sp.schedule.rows, &sp.schedule.tags, &built);
+        progress_line(&format!("  {}", tally.line()));
+        result["doorSchedule"] = tally.to_json();
+        // A drawn door the schedule has no row for, where a schedule was read: unsure (a door
+        // the schedule left out, or a cabinet's or equipment's leaf), asked, never priced as a
+        // scheduled door without a look.
+        if tally.rows > 0 && tally.unscheduled > 0 {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!(
+                    "{} built door(s) no door schedule row names: {}",
+                    tally.unscheduled,
+                    tally.unscheduled_list.iter().take(MAX_DOOR_ROWS_LISTED).cloned().collect::<Vec<_>>().join(", ")
+                ),
+                "Every row of the door schedule is one door; a drawn door with no tag and no row of its size is unsure: a door the schedule leaves out, or a cabinet's, counter's or equipment's leaf. It is built as drawn and kept for review.",
+                2,
+                vec!["Check the door on the plan: give it a schedule row (its mark) or remove it if it is no door".into()],
+                None,
+                false,
+            );
+        }
+    }
     // A level whose walls total a few feet inside a few square feet is a plan at the wrong
     // scale, not a building (Q6360): a high finding, always asked before the takeoff.
     let t = web_time::Instant::now();
@@ -4522,6 +4627,88 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     under_roomed_check(s, job, &mut result)?;
     bim_step(s, job, "wall plausibility", t);
     Ok(result)
+}
+
+/// A built door's mark: its door schedule mark, else its number.
+fn door_mark(e: &cadaddy_doc::Entity) -> Option<String> {
+    super::bimlook::made_tag(e, "mark")
+        .map(str::to_string)
+        .or_else(|| cadaddy_doc::props::read(&e.common.xdata).get("number").map(cadaddy_doc::props::Prop::text))
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+}
+
+/// Door schedule rows listed in a report, at most.
+const MAX_DOOR_ROWS_LISTED: usize = 60;
+
+/// The door schedule against the model (Q6874): its rows (one door each, a pair one opening),
+/// those a built door carries the mark of, the missing ones (whether the plans tag them), and
+/// the built doors no row names.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DoorTally {
+    pub rows: usize,
+    pub built: usize,
+    /// Each missing row's mark, and whether a plan prints its tag.
+    pub missing: Vec<(String, bool)>,
+    /// Built doors whose mark no row has, or with no mark at all; and their marks (`unnumbered`
+    /// for none).
+    pub unscheduled: usize,
+    pub unscheduled_list: Vec<String>,
+}
+
+impl DoorTally {
+    pub(crate) fn line(&self) -> String {
+        if self.rows == 0 {
+            return format!("door schedule rows: 0 (no door schedule read), built doors no row names: {}", self.unscheduled);
+        }
+        let missing: Vec<String> = self
+            .missing
+            .iter()
+            .take(MAX_DOOR_ROWS_LISTED)
+            .map(|(m, tagged)| if *tagged { m.clone() } else { format!("{m} (no tag on the plans)") })
+            .collect();
+        format!(
+            "door schedule rows: {}, built {}, missing [{}]; built doors no row names: {}",
+            self.rows,
+            self.built,
+            missing.join(", "),
+            self.unscheduled
+        )
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "rows": self.rows,
+            "built": self.built,
+            "missing": self.missing.iter().take(MAX_DOOR_ROWS_LISTED).map(|(m, tagged)| json!({"mark": m, "tagged": tagged})).collect::<Vec<_>>(),
+            "missing_count": self.missing.len(),
+            "unscheduled": self.unscheduled,
+        })
+    }
+}
+
+/// [`DoorTally`] of the spec's schedule `rows` and `tags` against the marks of the doors built
+/// (`None`: a door with no mark or number).
+pub(crate) fn door_schedule_tally(rows: &[cadaddy_walk3d::ScheduleRow], tags: &[cadaddy_walk3d::OpeningTag], built: &[Option<String>]) -> DoorTally {
+    let key = |m: &str| m.trim().to_ascii_uppercase();
+    let mut marks: Vec<String> = Vec::new();
+    for r in rows.iter().filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Door) {
+        let m = r.mark.trim().to_string();
+        if !m.is_empty() && !marks.iter().any(|x| key(x) == key(&m)) {
+            marks.push(m);
+        }
+    }
+    let built_keys: BTreeSet<String> = built.iter().flatten().map(|m| key(m)).collect();
+    let row_keys: BTreeSet<String> = marks.iter().map(|m| key(m)).collect();
+    let tagged: BTreeSet<String> = tags.iter().map(|t| key(&t.mark)).collect();
+    let missing: Vec<(String, bool)> =
+        marks.iter().filter(|m| !built_keys.contains(&key(m))).map(|m| (m.clone(), tagged.contains(&key(m)))).collect();
+    let unscheduled_list: Vec<String> = built
+        .iter()
+        .filter(|m| m.as_ref().is_none_or(|m| !row_keys.contains(&key(m))))
+        .map(|m| m.as_ref().map_or_else(|| "unnumbered".to_string(), |m| m.trim().to_string()))
+        .collect();
+    DoorTally { rows: marks.len(), built: marks.len() - missing.len(), missing, unscheduled: unscheduled_list.len(), unscheduled_list }
 }
 
 /// The storeys whose built rooms cover far less than their floor
@@ -6266,15 +6453,15 @@ pub(super) fn fill_in_rest(
     // The fixtures are the ones the model builds: the spec's fixture tags (the read ones and the
     // copies set into the rooms of their type), and a read one no tag stands for.
     let mut floors: BTreeMap<String, (String, Vec<super::fillin::FixtureAt>)> = BTreeMap::new();
+    let columns = schedule.map(cadaddy_mepfix::fixture_schedule::FixtureSchedule::connection_columns).unwrap_or_default();
     for (level, tag, at) in super::fillin::built_fixtures(sp, devices).into_iter().take(100_000) {
         // Outside the building: misplaced, nothing inferred to it (Q6883).
         if fp.outside_ft(&level, at).is_some() {
             continue;
         }
         let key = storey_key(&level);
-        let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
-        let words = row.map_or_else(|| tag.clone(), |r| format!("{tag} {} {}", r.fixture, r.description));
-        let (lines, _) = super::plumbing::fixture_lines(&words);
+        let (row, words, services) = super::plumbing_runs::fixture_row_services(schedule, &columns, &tag);
+        let lines = services.lines;
         let name = || {
             sp.mep
                 .runs
@@ -6386,9 +6573,30 @@ pub(super) fn fill_in_rest(
     }
     let n = laid.len();
     sp.mep.runs.extend(laid);
+    // No inferred duct lies on a drawn one (Q6882): what does is that duct, dropped and reported.
+    let on_drawn = super::fillin::drop_inferred_on_drawn(sp, &|a, b| storey_key(a) == storey_key(b));
+    if on_drawn.get("runs_cut").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        job.add_finding(
+            StageName::BimBuild,
+            &format!(
+                "Inferred duct lying on drawn duct dropped: {} ft from {} run(s)",
+                on_drawn.get("dropped_ft").and_then(Value::as_f64).unwrap_or(0.0),
+                on_drawn.get("runs_cut").and_then(Value::as_u64).unwrap_or(0)
+            ),
+            &format!(
+                "An inferred duct never runs along a drawn one (within both ducts' half widths of its line): there the drawn duct is the duct, and only the part no plan draws stays inferred. Where: {}",
+                on_drawn.get("where").map(Value::to_string).unwrap_or_default()
+            ),
+            1,
+            vec!["Check the drawn ducts these inferred connections join against the mechanical plans".into()],
+            None,
+            false,
+        );
+    }
     json!({
         "runs": n, "plumbing_runs": n_plumbing, "plumbing": by_system.iter().map(|(k, (n, s, ft))| (k.clone(), json!({"needs": n, "served": s, "ft": (ft * 10.0).round() / 10.0}))).collect::<serde_json::Map<_, _>>(),
         "by_floor": per_floor, "terminals": {"needs": t_needs, "served": t_served, "ft": (t_ft * 10.0).round() / 10.0, "plenum_return": t_plenum, "left": t_left.len()},
+        "inferred_duct_on_drawn": on_drawn,
     })
 }
 

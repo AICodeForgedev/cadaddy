@@ -1142,7 +1142,7 @@ mod tests {
         let read = |kind: &str, mark: &str| -> cadaddy_walk3d::ScheduleRow {
             serde_json::from_value(json!({"kind": kind, "mark": mark, "width_in": 30.0})).expect("row")
         };
-        let mut sched = cadaddy_walk3d::Schedule { rows: vec![read("door", "1"), read("door", "2")], tags: Vec::new() };
+        let mut sched = cadaddy_walk3d::Schedule { rows: vec![read("door", "1"), read("door", "2")], tags: Vec::new(), window_tag: None };
         assert_eq!(merge_openings(&mut sched, answered_openings(&job)), 2);
         let got: Vec<(String, Option<f64>, Option<String>)> = sched.rows.iter().map(|r| (r.mark.clone(), r.width_in, r.hardware.clone())).collect();
         assert_eq!(got, [("1".into(), Some(36.0), Some("HW-9".into())), ("2".into(), Some(30.0), None), ("A".into(), Some(48.0), None)]);

@@ -1343,3 +1343,36 @@ fn a_levels_rooms_named_only_on_its_other_plan_are_read_there() {
     assert_eq!(rooms_on_other_plans(&mut s, &job, &mut named_level, &read).unwrap_or_else(|e| panic!("{e}")), 0);
     assert_eq!(named_level["rooms"].as_array().map(Vec::len), Some(1));
 }
+
+#[test]
+fn a_room_tag_no_outline_traces_round_is_a_room_of_the_stage() {
+    // Q6899: the tags `rooms.list` read in the plans' tag style with no outline round them go
+    // into the stage's rooms, untraced; a number a room has is not added again, and a room traced
+    // with no number round the tag takes its number.
+    let mut result = json!({
+        "rooms": [
+            {"name": "OFFICE", "number": "101", "at": [10.0, 10.0], "areaSqFt": 100.0, "outline": [[0, 0], [20, 0], [20, 20], [0, 20]]},
+            {"name": "KITCHEN", "number": null, "at": [50.0, 10.0], "areaSqFt": 100.0, "outline": [[40, 0], [60, 0], [60, 20], [40, 20]]},
+        ],
+        "count": 2,
+        "untraced": [
+            {"name": "OFFICE", "number": "101", "at": [12.0, 8.0]},
+            {"name": "KITCHEN", "number": "109", "at": [51.0, 9.0]},
+            {"name": "PREP", "number": "110", "at": [90.0, 10.0], "basis": "its room tag"},
+            {"name": "", "number": "", "at": [95.0, 10.0]},
+        ],
+    });
+    assert_eq!(add_untraced_tags(&mut result), 1);
+    assert!(result.get("untraced").is_none(), "taken in: {result}");
+    let rooms = result["rooms"].as_array().cloned().unwrap_or_default();
+    let numbers: Vec<(&str, &str, bool)> =
+        rooms.iter().map(|r| (r["name"].as_str().unwrap_or(""), r["number"].as_str().unwrap_or(""), untraced_tag(r))).collect();
+    assert_eq!(numbers, [("OFFICE", "101", false), ("KITCHEN", "109", false), ("PREP", "110", true)]);
+    assert_eq!(result["count"], json!(3));
+    // Untraced rooms say no enclosed room on the plan: no "tag with no enclosed room" finding (the
+    // build traces them on the floor).
+    assert_eq!(rooms.iter().filter(|r| room_sq_ft(r) <= 0.0).count(), 1);
+    // Nothing to take in, or no rooms list: nothing.
+    assert_eq!(add_untraced_tags(&mut json!({"rooms": []})), 0);
+    assert_eq!(add_untraced_tags(&mut json!({"untraced": [{"number": "1"}]})), 0);
+}

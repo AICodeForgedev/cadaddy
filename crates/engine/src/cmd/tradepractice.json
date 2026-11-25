@@ -331,6 +331,7 @@
       ],
       "default_size_in": 8.0,
       "main_to_drawn_only": true,
+      "carry_at_need_size": true,
       "branch_within_run_basis": "trade practice: a branch is never larger than the duct it leaves (a tap no wider than the duct's side; the sheet metal worker reduces the neck at the terminal); a duct main is carried on past its end only to a terminal the documents draw, a terminal no document draws takes a branch off the main's end"
     },
     {

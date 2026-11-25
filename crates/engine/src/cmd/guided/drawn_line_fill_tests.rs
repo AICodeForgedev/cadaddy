@@ -113,3 +113,35 @@ fn a_line_no_plan_of_the_level_draws_is_still_inferred_from_the_nearest_pipe() {
     // The waste of the two lavatories it passes farther off than a fixture's connection reaches.
     assert_eq!(inferred["Level 1"]["drawn_left_to_legs"], json!(2), "{inferred}");
 }
+
+/// A service a fixture's schedule row leaves blank is asked about nowhere (Q6877): with no water
+/// drawn on the floor, the lavatory whose row fills its hot water is asked for it, the cold-only
+/// one whose row's hot water cell is `-` is not (its cold water still is).
+#[test]
+fn a_service_the_fixtures_row_leaves_blank_is_not_asked_for() {
+    let mut sp = BuildingSpec { units_per_foot: 12.0, ..BuildingSpec::default() };
+    sp.levels = serde_json::from_value(json!([{"name": "Level 1", "elevation_ft": 0.0, "height_ft": 12.0}])).unwrap_or_else(|e| panic!("{e}"));
+    sp.shells.insert("Level 1".into(), vec![[-12.0, -12.0, 612.0, 400.0]]);
+    sp.mep.runs = ["SAN", "V"].iter().map(|s| run(s, vec![[0.0, 0.0], [600.0, 0.0]])).collect();
+    let mut cold_only = lavatory([300.0, 30.0]);
+    cold_only.tag = "L-2".into();
+    cold_only.handle = "1B".into();
+    let devices = vec![lavatory([120.0, 30.0]), cold_only];
+    let row = |tag: &str, hw: &str| ScheduledFixture {
+        tag: tag.into(),
+        fixture: "LAVATORY".into(),
+        connections: [("waste", "1-1/2\""), ("vent", "1-1/4\""), ("cw", "1/2\""), ("hw", hw)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ..ScheduledFixture::default()
+    };
+    let sch = FixtureSchedule { rows: vec![row("L-1", "1/2\""), row("L-2", "-")], ..FixtureSchedule::default() };
+    let fp = BuildingFootprint::of(&cadaddy_doc::Drawing::default(), &sp);
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Bim);
+    let none: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let inferred = infer_missing_water(&mut job, &mut sp, &fp, &[], &none, &devices, &[], Some(&sch), &[]);
+    let text = inferred.to_string();
+    assert!(text.contains("HW for fixture L-1") && text.contains("CW for fixture L-2"), "{inferred}");
+    assert!(!text.contains("HW for fixture L-2"), "a blank cell is no connection, nothing asked: {inferred}");
+}

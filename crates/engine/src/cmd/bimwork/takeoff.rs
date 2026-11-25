@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new(CMD, "Model Takeoff", run)
             .alias(&["takeoffmodel"])
-            .params("{force?: bool (replace an existing file; otherwise it is refused), group_by?: level|trade|system|type|circuit (default level; circuit: each level's lines per branch circuit) | [property key] (by the elements' properties, e.g. [\"level\", \"circuit\"]), filter?: {trade?, level?, category?, circuit?, text?} | text | {kind?, where?, key: value…} (by the elements' properties: e.g. {kind: \"device\", type: \"duplex\"}), compare_to?: {lines} (else the last takeoff), keep?: bool (keep this takeoff as the last; default true), file?: .csv|.xlsx} → {lines: [{key, level (one of the model's levels, else \"(unassigned level)\"), circuit?, trade, system, category, item, size, unit, qty, count?, length_ft?, area_sf?, volume_cy?, weight_lb?, elements (exactly the elements counted on it), element_count, elements_unresolved? (named elements the model has none of), status (\"by others\": another trade's devices, never priced; \"field work\": the model's field bends and offsets, the crew's labor, nothing bought, never priced), scope?, owner?, made: drawn|derived|inferred}], totals: {count, length_ft, area_sf, volume_cy, by_made: {drawn, derived, inferred} (each the same totals), by_others: {lines, count}, field_work: {lines, count}} (our lines: another trade's and the field work are apart), devices?: {built, on_lines, by_others, not_on_a_line, not_on_a_line_first} (every built device on a line, unfiltered), levels, unassigned_level?: {level, lines, elements} (the lines on no one level of the model), changes?: {added, removed, changed}, revision, csv, path?}")
+            .params("{force?: bool (replace an existing file; otherwise it is refused), group_by?: level|trade|system|type|circuit (default level; circuit: each level's lines per branch circuit) | [property key] (by the elements' properties, e.g. [\"level\", \"circuit\"]), filter?: {trade?, level?, category?, circuit?, text?} | text | {kind?, where?, key: value…} (by the elements' properties: e.g. {kind: \"device\", type: \"duplex\"}), compare_to?: {lines} (else the last takeoff), keep?: bool (keep this takeoff as the last; default true), file?: .csv|.xlsx} → {lines: [{key, level (one of the model's levels, else \"(unassigned level)\"), circuit?, trade, system, category, item, size, unit, qty, count?, length_ft?, area_sf?, volume_cy?, weight_lb?, elements (exactly the elements counted on it), element_count, elements_unresolved? (named elements the model has none of), status (\"by others\": another trade's devices, never priced; \"field work\": the model's field bends and offsets, the crew's labor, nothing bought, never priced), scope?, owner?, made: drawn|derived|inferred}], totals: {count, length_ft, area_sf, volume_cy, by_made: {drawn, derived, inferred} (each the same totals), by_others: {lines, count}, field_work: {lines, count}} (our lines: another trade's and the field work are apart), devices?: {built, on_lines, by_others, not_on_a_line, not_on_a_line_first, qty_gap?, qty_gap_note?} (every built device on a line, unfiltered; qty_gap: the device lines' quantity less the built devices on them, when not 0), levels, unassigned_level?: {level, lines, elements} (the lines on no one level of the model), changes?: {added, removed, changed}, revision, csv, path?}")
             .noundo(),
         CommandSpec::new(CMD_SHOW, "Show Takeoff Line", run_show)
             .params("{line: key or index (of the last takeoff) | elements: [handle]} → {key?, selected, handles, min, max, viewpoint} — selects the elements (marked in 3D) and points the 3D camera at them")
@@ -216,7 +216,11 @@ fn lines_of(s: &mut Session, group_by: &str, filter: &Value, others: bool) -> Re
         // The BOM gives them as handles, with the ids it counted by that are not (`sources`)
         // and how many of those it found no object for.
         let ids = |k: &str| -> Vec<&str> { l[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default() };
-        let named_els: Vec<&str> = ids("elements").into_iter().chain(ids("sources")).collect();
+        // A source that is the spec device one of its own elements was built from is that element
+        // (fix-takeoff-devices-sharing-spot-miscounted): never every element built on its spot.
+        let own = ids("elements");
+        let own_devices: BTreeSet<&str> = own.iter().filter_map(|h| refs.devid_of(h)).collect();
+        let named_els: Vec<&str> = own.iter().copied().chain(ids("sources").into_iter().filter(|s| !own_devices.contains(s.trim()))).collect();
         let mut unresolved = 0usize;
         let mut elems: Vec<String> = Vec::new();
         for h in &named_els {
@@ -438,9 +442,50 @@ fn device_check(built: &[String], lines: &[Value], filter: &Value) -> Option<Val
     let unlisted: Vec<&String> = built.iter().filter(|h| !ours.contains(h.as_str()) && !theirs.contains(h.as_str())).collect();
     let on_lines = built.len() - unlisted.len();
     let by_others = built.iter().filter(|h| theirs.contains(h.as_str())).count();
-    Some(json!({"built": built.len(), "on_lines": on_lines, "by_others": by_others, "not_on_a_line": unlisted.len(),
-        "not_on_a_line_first": unlisted.into_iter().take(MAX_UNLISTED).collect::<Vec<_>>()}))
+    let mut out = json!({"built": built.len(), "on_lines": on_lines, "by_others": by_others, "not_on_a_line": unlisted.len(),
+        "not_on_a_line_first": unlisted.into_iter().take(MAX_UNLISTED).collect::<Vec<_>>()});
+    // Each device counted once (fix-takeoff-devices-sharing-spot-miscounted): the device lines'
+    // quantity against the built devices on them; a gap is said. An inferred line naming devices
+    // that have their own line is a part of them (a sensor zone's power pack), not their count.
+    let built_set: BTreeSet<&str> = built.iter().map(String::as_str).collect();
+    let device_lines: Vec<(&Value, Vec<&str>)> = lines
+        .iter()
+        .filter(|l| DEVICE_CATEGORIES.contains(&l["category"].as_str().unwrap_or_default()))
+        .map(|l| {
+            (
+                l,
+                l["elements"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|h| built_set.contains(h))
+                    .collect(),
+            )
+        })
+        .filter(|(_, on): &(&Value, Vec<&str>)| !on.is_empty())
+        .collect();
+    let inferred = |l: &Value| l["made"] == "inferred";
+    let own: BTreeSet<&str> = device_lines.iter().filter(|(l, _)| !inferred(l)).flat_map(|(_, on)| on.iter().copied()).collect();
+    let (mut qty, mut counted) = (0.0, BTreeSet::new());
+    for (l, on) in &device_lines {
+        if inferred(l) && on.iter().all(|h| own.contains(h)) {
+            continue;
+        }
+        qty += l["qty"].as_f64().filter(|q| q.is_finite()).unwrap_or(0.0);
+        counted.extend(on.iter().copied());
+    }
+    let gap = r3(qty - counted.len() as f64);
+    if gap != 0.0 {
+        out["qty_gap"] = json!(gap);
+        out["qty_gap_note"] = json!(format!("the device lines count {} for the {} built devices on them", r3(qty), counted.len()));
+    }
+    Some(out)
 }
+
+/// The takeoff categories whose lines count devices, one per element.
+const DEVICE_CATEGORIES: [&str; 4] = ["devices", "fixtures", "plumbing fixtures", "plumbing equipment"];
 
 /// A built wall's length along the floor and its height, feet: the farthest two of its points in
 /// plan (its box's diagonal for a wall of many points), and its height span.

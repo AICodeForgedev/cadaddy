@@ -828,6 +828,7 @@ pub(super) fn infer_missing_water(
     let products = super::plumbproducts::rules();
     let lowest = super::plumbing::lowest_storey(sp).map(|l| storey_key(&l));
     let (_, reach_ft) = super::plumbing::fixture_lines("");
+    let columns = schedule.map(cadaddy_mepfix::fixture_schedule::FixtureSchedule::connection_columns).unwrap_or_default();
     // Each floor with fixtures, by its storey, named as its runs name it where it has no water
     // plan, else as the building's levels do (else its runs, else its fixtures).
     let mut floors: BTreeMap<String, (String, bool)> = BTreeMap::new();
@@ -868,9 +869,8 @@ pub(super) fn infer_missing_water(
                 None => true,
             })
             .flat_map(|d| {
-                let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(d.tag.trim())));
-                let words = row.map_or_else(|| d.tag.clone(), |r| format!("{} {} {}", d.tag, r.fixture, r.description));
-                let (lines, _) = super::plumbing::fixture_lines(&words);
+                let (row, words, services) = fixture_row_services(schedule, &columns, &d.tag);
+                let lines = services.lines;
                 let sizes = fixture_doc_sizes(&fill, &products, row, rough_in, lowest.as_deref() == Some(key.as_str()));
                 let drain = super::fixturefit::drain_at(fits, &d.level, d.at, 0.01 * upf, &|a, b| storey_key(a) == storey_key(b));
                 match drain {
@@ -1056,6 +1056,73 @@ pub(super) fn vent_stack_finding(job: &mut GuidedJob, vents: &Value, bases: &Val
 /// Fixtures outside the building listed by one floor, at most.
 const MAX_OUTSIDE_LISTED: usize = 40;
 
+/// A built fixture's schedule row (by its tag), the words its lines are found by (its tag, the
+/// row's fixture and description) and its lines ([`super::plumbing::fixture_services`]: the
+/// services its row fills, else its kind's, Q6877). `columns` are the schedule's connection columns.
+pub(super) fn fixture_row_services<'a>(
+    schedule: Option<&'a cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
+    columns: &BTreeSet<String>,
+    tag: &str,
+) -> (Option<&'a cadaddy_mepfix::fixture_schedule::ScheduledFixture>, String, super::plumbing::Services) {
+    let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
+    let words = row.map_or_else(|| tag.to_string(), |r| format!("{tag} {} {}", r.fixture, r.description));
+    let services = super::plumbing::fixture_services(&words, row, columns);
+    (row, words, services)
+}
+
+/// How the built fixtures' lines were decided, by fixture tag (the log of [`fixture_legs_step`]):
+/// by their schedule row or by their kind, and the row's blank cells taken as no connection, the
+/// lines its cells add and the waste the code keeps.
+#[derive(Default)]
+struct ServicesLog {
+    by_row: BTreeSet<String>,
+    by_kind: BTreeSet<String>,
+    none: BTreeSet<String>,
+    added: BTreeSet<String>,
+    kept: BTreeSet<String>,
+    storm: BTreeSet<String>,
+    fixtures_by_row: usize,
+    fixtures_by_kind: usize,
+}
+
+/// Fixture tags (or tag and line) a services log lists, at most per list.
+const MAX_SERVICES_LISTED: usize = 40;
+
+impl ServicesLog {
+    fn add(&mut self, tag: &str, s: &super::plumbing::Services) {
+        let tag = tag.trim().to_string();
+        if s.by_row {
+            self.fixtures_by_row += 1;
+            self.by_row.insert(tag.clone());
+        } else {
+            self.fixtures_by_kind += 1;
+            self.by_kind.insert(tag.clone());
+        }
+        if s.storm {
+            self.storm.insert(tag.clone());
+        }
+        for (set, lines) in [(&mut self.none, &s.none), (&mut self.added, &s.added), (&mut self.kept, &s.kept)] {
+            set.extend(lines.iter().map(|l| format!("{tag} {l}")));
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let list = |s: &BTreeSet<String>| s.iter().take(MAX_SERVICES_LISTED).cloned().collect::<Vec<_>>();
+        let (basis, kept_basis, storm_basis) = super::plumbing::fixture_services_basis();
+        json!({
+            "by_schedule_row": {"fixtures": self.fixtures_by_row, "tags": list(&self.by_row)},
+            "by_kind_no_row_connections": {"fixtures": self.fixtures_by_kind, "tags": list(&self.by_kind)},
+            "no_connection_blank_cell": list(&self.none),
+            "added_by_row": list(&self.added),
+            "kept_by_code_blank_cell": list(&self.kept),
+            "drain_to_storm": list(&self.storm),
+            "storm_basis": storm_basis,
+            "basis": basis,
+            "kept_basis": kept_basis,
+        })
+    }
+}
+
 /// Each built plumbing fixture's vertical legs to the runs that serve it
 /// ([`super::plumbing::fixture_legs`]): the fixtures the model builds (the spec's fixture tags and
 /// the read ones no tag stands for), their lines by their schedule row, each leg sized from the
@@ -1081,6 +1148,8 @@ pub(super) fn fixture_legs_step(
     let lowest = super::plumbing::lowest_storey(sp).map(|l| storey_key(&l));
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let mut outside = 0usize;
+    let columns = schedule.map(cadaddy_mepfix::fixture_schedule::FixtureSchedule::connection_columns).unwrap_or_default();
+    let mut services_log = ServicesLog::default();
     let fixtures: Vec<super::plumbing::LegFixture> = super::fillin::built_fixtures(sp, devices)
         .into_iter()
         .take(100_000)
@@ -1090,9 +1159,9 @@ pub(super) fn fixture_legs_step(
             !out
         })
         .flat_map(|(level, tag, at)| {
-            let row = schedule.and_then(|s| s.rows.iter().find(|r| r.tag.eq_ignore_ascii_case(tag.trim())));
-            let words = row.map_or_else(|| tag.clone(), |r| format!("{tag} {} {}", r.fixture, r.description));
-            let (lines, _) = super::plumbing::fixture_lines(&words);
+            let (row, words, services) = fixture_row_services(schedule, &columns, &tag);
+            services_log.add(&tag, &services);
+            let lines = services.lines;
             let mut sizes = fixture_doc_sizes(&fill, &products, row, rough_in, lowest.as_deref() == Some(storey_key(&level).as_str()));
             if let Some(row) = row {
                 for (sys, col) in [("CW", "cw"), ("HW", "hw")] {
@@ -1125,10 +1194,11 @@ pub(super) fn fixture_legs_step(
         })
         .collect();
     if fixtures.is_empty() {
-        return json!({"legs": 0, "arms": 0});
+        return json!({"legs": 0, "arms": 0, "services": services_log.to_json()});
     }
     let walls = d.map(|d| fixture_walls(d, sp, &fixtures)).unwrap_or_default();
     let mut out = super::plumbing::fixture_legs(sp, &fixtures, &walls, &same_storey, slopes);
+    out["services"] = services_log.to_json();
     let far: Vec<Value> = out.get("far").and_then(Value::as_array).cloned().unwrap_or_default();
     let arm_max_ft = out.get("arm_max_ft").and_then(Value::as_f64).unwrap_or(0.0);
     let arm_basis = out.get("arm_max_basis").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1740,19 +1810,22 @@ pub(super) fn find_plumbing_schedule(
     }
     // The loaded plumbing sheets, then every other loaded sheet that prints the title.
     let refs = job_sheet_refs(job);
-    let mut loaded = |r: &&super::printmep::SheetRef| r.view.is_none() && seen.insert(sheet_key(&r.number));
+    // (a plan read in its plan's view only is read whole here: its schedules print beside the
+    // plan, Q6895)
+    let mut whole = |r: &&super::printmep::SheetRef| seen.insert(sheet_key(&r.number));
     for r in refs
         .iter()
         .filter(|r| r.discipline.eq_ignore_ascii_case("P") || plumbing.contains(&sheet_key(&r.number)) || titled.contains(&sheet_key(&r.number)))
-        .filter(|r| loaded(r))
+        .filter(|r| whole(r))
         .take(MAX_LEGEND_SHEETS)
     {
         looked += 1;
-        let sd = super::printmep::sheet_drawing(d, r);
+        let sd = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
         if let Some(s) = read_page(&r.number, &sd) {
             return (Some((s, sd, r.number.clone())), looked);
         }
     }
+    let mut loaded = |r: &&super::printmep::SheetRef| r.view.is_none() && seen.insert(sheet_key(&r.number));
     let titles: Vec<(u64, cadaddy_geom::Vec2)> = d
         .model
         .iter()
