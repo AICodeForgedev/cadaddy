@@ -511,6 +511,50 @@ fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
     assert!(sc.rows.iter().all(|r| r.kind == cadaddy_walk3d::FamilyKind::Window));
 }
 
+/// Q6874: a door schedule printed on a sheet the job's drawing doesn't hold is the set's door
+/// schedule: its rows come back with the window types, a mark an earlier sheet gave once; a
+/// sheet titled for doors is read first.
+#[test]
+fn a_door_schedule_sheet_the_drawing_lacks_gives_the_door_rows() {
+    let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
+    assert_eq!(window_type_sheet_rank(&loaded, "QA-611", "a", "detail", "DOOR SCHEDULE AND DETAILS"), Some(0));
+    let page = |marks: &[(&str, &str, &str)]| {
+        let mut d = cadaddy_doc::Drawing::default();
+        let mut put = |v: &str, x: f64, y: f64| {
+            let t = cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(x, y, 0.0),
+                align_pt: None,
+                height: 0.1,
+                value: v.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(t)).ok();
+        };
+        put("DOOR SCHEDULE", 21.5, 19.0);
+        for (v, x) in [("DOOR NO.", 21.0), ("WIDTH", 22.0), ("HEIGHT", 23.0)] {
+            put(v, x, 18.3);
+        }
+        for (i, (m, w, h)) in marks.iter().enumerate() {
+            for (v, x) in [(*m, 21.0), (*w, 22.0), (*h, 23.0)] {
+                put(v, x, 18.0 - 0.3 * i as f64);
+            }
+        }
+        d
+    };
+    let a = page(&[("101", "3'-0\"", "8'-0\""), ("102", "3'-0\"", "7'-0\"")]);
+    let b = page(&[("102", "2'-8\"", "7'-0\""), ("103", "6'-0\"", "7'-0\"")]);
+    let typed = window_types_on(&[("QA-611".into(), "DOOR SCHEDULE".into(), &a), ("QA-612".into(), "SCHEDULES".into(), &b)]);
+    assert!(typed.iter().all(|t| t["kind"] == "door"), "{typed:#?}");
+    let sc = super::super::schedules::read_back(&json!({"schedules": typed, "tags": []})).unwrap_or_default();
+    let got: Vec<(&str, Option<f64>, Option<f64>)> = sc.rows.iter().map(|r| (r.mark.as_str(), r.width_in, r.height_in)).collect();
+    assert_eq!(got, [("101", Some(36.0), Some(96.0)), ("102", Some(36.0), Some(84.0)), ("103", Some(72.0), Some(84.0))]);
+}
+
 /// A fire alarm symbol list as E-7 prints it: each row's letters (an `S` with its subscript
 /// `R`), description and mounting; a mark two rows give is left out.
 #[test]

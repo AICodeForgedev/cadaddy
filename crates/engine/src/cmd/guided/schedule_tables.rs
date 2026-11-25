@@ -1220,18 +1220,20 @@ pub(super) fn window_type_sheet_rank(loaded: &BTreeSet<String>, number: &str, di
 
 /// The window types on sheets read again off their files (`pages`: number, title, drawing), as
 /// `schedules.read` schedules: each sheet's window tables, then the types it draws as
-/// elevations whose marks no table (of this or an earlier sheet) gave.
+/// elevations whose marks no table (of this or an earlier sheet) gave; and each sheet's door
+/// tables (Q6874), a mark an earlier sheet's row gave left out.
 pub(super) fn window_types_on(pages: &[(String, String, &cadaddy_doc::Drawing)]) -> Vec<Value> {
     let mut out = Vec::new();
     let mut marks: BTreeSet<String> = BTreeSet::new();
+    let mut door_marks: BTreeSet<String> = BTreeSet::new();
     for (number, title, d) in pages {
         for (kind, table_title, from, rows) in super::schedules::sheet_schedules(d) {
-            if kind != cadaddy_walk3d::FamilyKind::Window {
-                continue;
-            }
-            let rows: Vec<cadaddy_walk3d::ScheduleRow> = rows.into_iter().filter(|r| marks.insert(r.mark.trim().to_ascii_uppercase())).collect();
+            // A door schedule printed on a sheet the drawing doesn't hold is the set's door
+            // schedule too (Q6874: every row of it is one door, its size and type the row's).
+            let (seen, name) = if kind == cadaddy_walk3d::FamilyKind::Window { (&mut marks, "window") } else { (&mut door_marks, "door") };
+            let rows: Vec<cadaddy_walk3d::ScheduleRow> = rows.into_iter().filter(|r| seen.insert(r.mark.trim().to_ascii_uppercase())).collect();
             if !rows.is_empty() {
-                out.push(json!({"kind": "window", "title": format!("{number}: {table_title}"), "from": from, "rows": rows}));
+                out.push(json!({"kind": name, "title": format!("{number}: {table_title}"), "from": from, "rows": rows}));
             }
         }
         let drawn: Vec<cadaddy_walk3d::ScheduleRow> =

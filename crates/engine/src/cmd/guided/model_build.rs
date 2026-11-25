@@ -4510,6 +4510,33 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     bim_step(s, job, "documents against each other", t);
     super::bspec::recount_built(s.doc()?, &mut result);
     progress_line(&format!("  the model as built: {} walls, {} doors, {} windows", result["walls"], result["doors"], result["windows"]));
+    // Every door schedule row is one door (Q6874): the rows the documents gave against the
+    // doors built, the missing ones never dropped silently.
+    if let Some(sp) = sp_now.as_ref() {
+        let built: Vec<Option<String>> =
+            s.doc()?.model.iter().filter(|e| super::wallgen::made_as(e).as_deref() == Some("door")).map(|e| door_mark(e)).collect();
+        let tally = door_schedule_tally(&sp.schedule.rows, &sp.schedule.tags, &built);
+        progress_line(&format!("  {}", tally.line()));
+        result["doorSchedule"] = tally.to_json();
+        // A drawn door the schedule has no row for, where a schedule was read: unsure (a door
+        // the schedule left out, or a cabinet's or equipment's leaf), asked, never priced as a
+        // scheduled door without a look.
+        if tally.rows > 0 && tally.unscheduled > 0 {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!(
+                    "{} built door(s) no door schedule row names: {}",
+                    tally.unscheduled,
+                    tally.unscheduled_list.iter().take(MAX_DOOR_ROWS_LISTED).cloned().collect::<Vec<_>>().join(", ")
+                ),
+                "Every row of the door schedule is one door; a drawn door with no tag and no row of its size is unsure: a door the schedule leaves out, or a cabinet's, counter's or equipment's leaf. It is built as drawn and kept for review.",
+                2,
+                vec!["Check the door on the plan: give it a schedule row (its mark) or remove it if it is no door".into()],
+                None,
+                false,
+            );
+        }
+    }
     // A level whose walls total a few feet inside a few square feet is a plan at the wrong
     // scale, not a building (Q6360): a high finding, always asked before the takeoff.
     let t = web_time::Instant::now();
@@ -4522,6 +4549,88 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     under_roomed_check(s, job, &mut result)?;
     bim_step(s, job, "wall plausibility", t);
     Ok(result)
+}
+
+/// A built door's mark: its door schedule mark, else its number.
+fn door_mark(e: &cadaddy_doc::Entity) -> Option<String> {
+    super::bimlook::made_tag(e, "mark")
+        .map(str::to_string)
+        .or_else(|| cadaddy_doc::props::read(&e.common.xdata).get("number").map(cadaddy_doc::props::Prop::text))
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+}
+
+/// Door schedule rows listed in a report, at most.
+const MAX_DOOR_ROWS_LISTED: usize = 60;
+
+/// The door schedule against the model (Q6874): its rows (one door each, a pair one opening),
+/// those a built door carries the mark of, the missing ones (whether the plans tag them), and
+/// the built doors no row names.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DoorTally {
+    pub rows: usize,
+    pub built: usize,
+    /// Each missing row's mark, and whether a plan prints its tag.
+    pub missing: Vec<(String, bool)>,
+    /// Built doors whose mark no row has, or with no mark at all; and their marks (`unnumbered`
+    /// for none).
+    pub unscheduled: usize,
+    pub unscheduled_list: Vec<String>,
+}
+
+impl DoorTally {
+    pub(crate) fn line(&self) -> String {
+        if self.rows == 0 {
+            return format!("door schedule rows: 0 (no door schedule read), built doors no row names: {}", self.unscheduled);
+        }
+        let missing: Vec<String> = self
+            .missing
+            .iter()
+            .take(MAX_DOOR_ROWS_LISTED)
+            .map(|(m, tagged)| if *tagged { m.clone() } else { format!("{m} (no tag on the plans)") })
+            .collect();
+        format!(
+            "door schedule rows: {}, built {}, missing [{}]; built doors no row names: {}",
+            self.rows,
+            self.built,
+            missing.join(", "),
+            self.unscheduled
+        )
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "rows": self.rows,
+            "built": self.built,
+            "missing": self.missing.iter().take(MAX_DOOR_ROWS_LISTED).map(|(m, tagged)| json!({"mark": m, "tagged": tagged})).collect::<Vec<_>>(),
+            "missing_count": self.missing.len(),
+            "unscheduled": self.unscheduled,
+        })
+    }
+}
+
+/// [`DoorTally`] of the spec's schedule `rows` and `tags` against the marks of the doors built
+/// (`None`: a door with no mark or number).
+pub(crate) fn door_schedule_tally(rows: &[cadaddy_walk3d::ScheduleRow], tags: &[cadaddy_walk3d::OpeningTag], built: &[Option<String>]) -> DoorTally {
+    let key = |m: &str| m.trim().to_ascii_uppercase();
+    let mut marks: Vec<String> = Vec::new();
+    for r in rows.iter().filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Door) {
+        let m = r.mark.trim().to_string();
+        if !m.is_empty() && !marks.iter().any(|x| key(x) == key(&m)) {
+            marks.push(m);
+        }
+    }
+    let built_keys: BTreeSet<String> = built.iter().flatten().map(|m| key(m)).collect();
+    let row_keys: BTreeSet<String> = marks.iter().map(|m| key(m)).collect();
+    let tagged: BTreeSet<String> = tags.iter().map(|t| key(&t.mark)).collect();
+    let missing: Vec<(String, bool)> =
+        marks.iter().filter(|m| !built_keys.contains(&key(m))).map(|m| (m.clone(), tagged.contains(&key(m)))).collect();
+    let unscheduled_list: Vec<String> = built
+        .iter()
+        .filter(|m| m.as_ref().is_none_or(|m| !row_keys.contains(&key(m))))
+        .map(|m| m.as_ref().map_or_else(|| "unnumbered".to_string(), |m| m.trim().to_string()))
+        .collect();
+    DoorTally { rows: marks.len(), built: marks.len() - missing.len(), missing, unscheduled: unscheduled_list.len(), unscheduled_list }
 }
 
 /// The storeys whose built rooms cover far less than their floor

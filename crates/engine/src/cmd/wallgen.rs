@@ -195,6 +195,8 @@ const OPENING_TAG: &str = "opening:";
 /// (sheet units).
 const MARK_TAG: &str = "mark:";
 const FOUND_TAG: &str = "found:";
+/// How a drawn door no tag names was given its door schedule row: by its size (Q6874).
+pub(crate) const SCHEDULE_SIZE_FOUND: &str = "schedule_size";
 const SILL_TAG: &str = "sill:";
 /// A built window that is a storefront assembly (`assembly:storefront`), and the mullions the plan
 /// draws in it (`mullions:<n>`, Q6904).
@@ -2455,6 +2457,13 @@ impl PlanLevel {
                     extra.push(format!("{FRAME_STATUS_TAG}{}", f.made.as_str()));
                     extra.push(format!("{FRAME_BASIS_TAG}{}", f.basis.chars().take(240).collect::<String>()));
                 }
+            } else if let Some(m) = l.mark.as_ref().filter(|_| l.at_tag.is_none()) {
+                // A drawn door no tag names, given the door row no plan tags by its size (Q6874):
+                // its mark, how it was found and its provenance (inferred: no tag ties them).
+                extra.push(format!("{MARK_TAG}{m}"));
+                extra.push(format!("{FOUND_TAG}{SCHEDULE_SIZE_FOUND}"));
+                let why = format!("door schedule mark {m}: no plan tags it, and this is the one drawn door no tag names of its row's width");
+                extra.extend(super::provenance::tags(cadaddy_walk3d::Made::Inferred, &why).into_iter().map(|t| t.value));
             } else if let Some(t) = &l.at_tag {
                 // A door built at its schedule tag (Q6609): its mark, how it was placed and opens,
                 // whether it closes onto a counter, its provenance, its sill and head.
@@ -4259,8 +4268,10 @@ fn plan_level_with(
     // Tagged openings take their schedule row's size and heights — AFTER the swing pass so a
     // scheduled width is not overwritten by the drawn swing radius.
     let mut op_marks: HashMap<Handle, String> = HashMap::new();
+    // The drawn doors a door row no plan tags went to by their size (Q6874): they carry its mark.
+    let mut by_size: std::collections::HashSet<Handle> = std::collections::HashSet::new();
     if let Some(sp) = &g.spec {
-        super::schedules::size_openings(sp, &mut ops, &mut fitted, &mut op_marks, upf);
+        super::schedules::size_openings(sp, &mut ops, &mut fitted, &mut op_marks, &mut by_size, upf);
     }
     let (mut doors, mut windows) = (0, 0);
     let mut not_doors = 0usize;
@@ -4451,7 +4462,7 @@ fn plan_level_with(
                     along,
                     pair: pair_leaf,
                     frame,
-                    mark: None,
+                    mark: op_marks.get(&o.handle).filter(|_| by_size.contains(&o.handle)).cloned(),
                     basis: None,
                     at_tag: None,
                     lift: 0.0,

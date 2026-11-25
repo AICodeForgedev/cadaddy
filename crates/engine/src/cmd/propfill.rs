@@ -4344,6 +4344,12 @@ impl TextGrid {
 
 /// Whether `t` reads as a door number (`101`, `101A`, `D-12`, `1-104B`): short, with a digit,
 /// letters and digits and at most two dashes; not a dimension or a size.
+/// Whether a door's `found:` tag says its door schedule row gave its mark: built at its tag
+/// (Q6609), or a drawn door the row no plan tags went to by its size (Q6874).
+fn schedule_found(found: &str) -> bool {
+    found.starts_with("schedule_tag") || found == super::wallgen::SCHEDULE_SIZE_FOUND
+}
+
 pub fn door_number(t: &str) -> bool {
     let t = t.trim();
     !t.is_empty()
@@ -5238,7 +5244,7 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                 // and its door schedule row (the printed number's, else the tag's), as assigned.
                 // A door built at its door schedule tag where the plan draws no opening (Q6609)
                 // is that tag's: its mark is its number, whatever else is printed near it.
-                let at_tag = made(e, "mark").filter(|_| made(e, "found").is_some_and(|f| f.starts_with("schedule_tag")));
+                let at_tag = made(e, "mark").filter(|_| made(e, "found").is_some_and(|f| schedule_found(&f)));
                 let assigned = door_tags.get(h);
                 let printed = assigned.and_then(|a| a.printed.clone());
                 let row = assigned.and_then(|a| a.row);
@@ -5255,7 +5261,9 @@ pub(crate) fn fill(s: &mut Session, built_only: bool) -> Result<Value> {
                 if let Some((r, q)) = row {
                     let src = || Source::from_doc(SourceKind::Schedule, "door schedule");
                     if printed.is_none() {
-                        let note = if at_tag.is_some() {
+                        let note = if made(e, "found").as_deref() == Some(super::wallgen::SCHEDULE_SIZE_FOUND) {
+                            "the door schedule's row no plan tags: the one drawn door no tag names of its width"
+                        } else if at_tag.is_some() {
                             "the door schedule's tag: no opening is drawn, the door is built at its tag"
                         } else {
                             "the door schedule's tag at the opening"
@@ -5963,7 +5971,7 @@ impl<'a> DoorTags<'a> {
                 let e = d.model.get(*h)?;
                 let (b, _, _) = extent(d, e)?;
                 let at = b.center() - super::bspec::stacked_by(e);
-                let at_tag = made(e, "mark").filter(|_| made(e, "found").is_some_and(|f| f.starts_with("schedule_tag")));
+                let at_tag = made(e, "mark").filter(|_| made(e, "found").is_some_and(|f| schedule_found(&f)));
                 at.is_finite().then(|| (*h, at, super::bspec::made_level(e), at_tag))
             })
             .collect();

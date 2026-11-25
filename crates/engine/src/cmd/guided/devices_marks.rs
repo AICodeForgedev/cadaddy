@@ -2664,7 +2664,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
                 )
             })
             .collect();
-        progress_line(&format!("  window types read off sheets the drawing doesn't hold: {rows} rows: {}", list.join("; ")));
+        progress_line(&format!("  window types and door schedules read off sheets the drawing doesn't hold: {rows} rows: {}", list.join("; ")));
         if !results.get("schedules").is_some_and(Value::is_object) {
             results["schedules"] = json!({"schedules": [], "tags": []});
         }
