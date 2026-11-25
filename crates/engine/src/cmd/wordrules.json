@@ -4378,6 +4378,30 @@
     "LUMINAIRES"
    ]
   },
+  "schedules.plumbing_fixture_tag_legend": {
+   "source": "drafting convention: a plumbing legend's line for the fixtures' tag (PLUMBING FIXTURE PLAN MARK TAG beside an X in a square); the shape drawn beside it is the one a bare-number or letter fixture mark is drawn in on the plans, as other numbered symbols (plan notes in hexagons, detail callouts in circles) never are (Q6893)",
+   "words": [
+    "PLUMBING FIXTURE PLAN MARK",
+    "PLUMBING FIXTURE MARK",
+    "PLUMBING FIXTURE TAG",
+    "PLUMBING FIXTURE DESIGNATION",
+    "PLUMBING FIXTURE IDENTIFICATION",
+    "PLUMBING FIXTURE ID",
+    "PLUMBING FIXTURE TYPE TAG",
+    "PLUMBING FIXTURE TYPE MARK"
+   ]
+  },
+  "schedules.fixture_tag_legend": {
+   "source": "drafting convention: the same line on a plumbing sheet's own legend, the trade left unsaid (FIXTURE TAG, FIXTURE PLAN MARK); a luminaire's (fixtures.luminaire_words) is never it (Q6893)",
+   "words": [
+    "FIXTURE PLAN MARK",
+    "FIXTURE MARK",
+    "FIXTURE TAG",
+    "FIXTURE DESIGNATION",
+    "FIXTURE ID",
+    "FIXTURE TYPE TAG"
+   ]
+  },
   "schedules.plumbing_fixture_titles": {
    "source": "drafting convention: the titles of a plumbing fixture schedule; read on any trade's sheet, not only the plumbing sheets (fix-plumbing-fixtures-zero)",
    "words": [
@@ -4934,6 +4958,22 @@
     "APPL",
     "EQUIP",
     "OTHER"
+   ]
+  },
+  "sheets.combined_mep_title_words": {
+   "source": "drafting convention: a small set's combined trades' sheet titles (MEP ROOF PLAN, M/E/P PLAN); such a plan tags plumbing fixtures as a plumbing plan does (Q6893: the roof hydrant tagged on an MEP roof plan)",
+   "words": [
+    "MEP",
+    "M/E/P",
+    "M.E.P.",
+    "M.E.P",
+    "MECHANICAL ELECTRICAL & PLUMBING",
+    "MECHANICAL ELECTRICAL AND PLUMBING",
+    "MECHANICAL & PLUMBING",
+    "MECHANICAL AND PLUMBING",
+    "MECHANICAL/PLUMBING",
+    "M/P",
+    "P/M"
    ]
   },
   "sheets.subdiscipline_codes": {

@@ -1,0 +1,13 @@
+{
+  "_doc": "Q6904: glazed openings in outside walls. An opening the plan spans with glazing linework (one to three thin lines along the wall's axis inside the gap, usually broken or ticked at its mullions) is a window or a storefront however wide, never an open hole. Trade practice and drafting convention; no job's values.",
+  "storefront_min_ft": 8.0,
+  "storefront_basis": "trade practice: a glazed opening in an outside wall wider than 8'-0\" is a storefront assembly (aluminium frame, mullions, glazing), not a single window unit",
+  "max_glazed_opening_ft": 60.0,
+  "max_glazed_opening_basis": "drafting convention: a storefront or curtain-wall run drawn across one wall gap, between two wall ends, is at most this wide; a wider gap is no one opening",
+  "mullion_break_max_in": 8.0,
+  "mullion_break_share": 0.2,
+  "mullion_basis": "drafting convention: a storefront's pane lines stop at each mullion (a break no wider than a mullion, or a tick drawn across the frame there), not dashes (breaks as long as a dash)",
+  "type_width_tol_in": 6.0,
+  "type_width_basis": "a glazed opening with no tag of its own is the scheduled type whose width is nearest its plan width, within 6 in (the plan's rough opening against the type's frame size)",
+  "frame_basis": "frame lf = the assembly's perimeter (head, sill, two jambs) and one vertical mullion its height tall for each mullion the plan draws"
+}

@@ -175,6 +175,7 @@ mod tagidentity;
 mod takeoff_drywall_pieces;
 mod takeoff_one_source;
 mod takeoff_piece_handles;
+mod takeoff_storefront;
 mod takeoff_trade_pieces;
 mod takeoff_windows;
 mod tradeatoms;
