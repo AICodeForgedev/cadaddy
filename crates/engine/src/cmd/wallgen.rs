@@ -4437,6 +4437,9 @@ fn plan_level_with(
     let swing_rule = swings::SwingRule::load();
     let scheduled_rows: &[cadaddy_walk3d::ScheduleRow] = g.spec.as_ref().map_or(&[], |sp| sp.schedule.rows.as_slice());
     let narrowest = swing_rule.map(|r| r.narrowest_in(scheduled_rows) * k);
+    // A set with a door schedule (Q6903): a swing it lists nowhere is a door only in a wall a
+    // door frame is set in.
+    let listed = swings::lists_doors(scheduled_rows);
     let untagged_swing = |o: &super::perceive::geometry::Opening| drawn(&o) && !op_marks.contains_key(&o.handle);
     // The untagged swings whose hinge is on a line too thin to frame a door in (by their index in
     // `ops`), and which of them stand in a row: toilet stalls.
@@ -4468,7 +4471,11 @@ fn plan_level_with(
         .map(|r| swings::in_rows(&thin.iter().map(|t| t.1).collect::<Vec<_>>(), r.stall_row_ft * upf, r.pair_meet_in * k, r.stall_row_min))
         .unwrap_or_default();
     let stalls: std::collections::HashSet<usize> = thin.iter().zip(&rows).filter(|(_, row)| **row).map(|(t, _)| t.0).collect();
-    let (mut narrow_swings, mut stall_swings) = (0usize, 0usize);
+    // A lone swing on such a line, the set's door schedule listing it nowhere: a toilet
+    // partition's door (an accessible stall's, hung off a panel's end), not the building's.
+    let partition_doors: std::collections::HashSet<usize> =
+        if listed { thin.iter().map(|t| t.0).filter(|i| !stalls.contains(i)).collect() } else { std::collections::HashSet::new() };
+    let (mut narrow_swings, mut stall_swings, mut partition_swings) = (0usize, 0usize, 0usize);
     // The swings those are: the gaps hang no door from them either.
     let mut not_door_swings: std::collections::HashSet<Handle> = std::collections::HashSet::new();
     let mut skipped: Vec<Skipped> = Vec::new();
@@ -4481,6 +4488,12 @@ fn plan_level_with(
         let drawn_swing = if drawn(&o) { o.swing.map(|(_, ends)| ends) } else { None };
         if stalls.contains(&oi) {
             stall_swings += 1;
+            not_door_swings.insert(o.handle);
+            skip(o, Skip::NotADoor);
+            continue;
+        }
+        if partition_doors.contains(&oi) {
+            partition_swings += 1;
             not_door_swings.insert(o.handle);
             skip(o, Skip::NotADoor);
             continue;
@@ -4597,6 +4610,13 @@ fn plan_level_with(
     if stall_swings > 0 {
         notes.push(format!(
             "{}: {stall_swings} swings in a row on lines too thin to frame a door in (no door schedule tag) not taken for doors: toilet stall doors, part of the toilet partitions ({}).",
+            level.name,
+            swings::RULE_ID
+        ));
+    }
+    if partition_swings > 0 {
+        notes.push(format!(
+            "{}: {partition_swings} swings on lines too thin to frame a door in, the door schedule listing them nowhere, not taken for doors: toilet partition doors, part of the partitions ({}).",
             level.name,
             swings::RULE_ID
         ));
@@ -10054,6 +10074,11 @@ mod tests {
 
     /// The level planned from `lines` (as [`plan_lines`]) and the notes.
     fn plan_lines_level(lines: Vec<(&str, EntityKind)>) -> (PlanLevel, Vec<String>) {
+        plan_lines_level_with(lines, None)
+    }
+
+    /// The level planned from `lines` with the building spec `spec` (its schedules), and the notes.
+    fn plan_lines_level_with(lines: Vec<(&str, EntityKind)>, spec: Option<cadaddy_walk3d::BuildingSpec>) -> (PlanLevel, Vec<String>) {
         let mut d = Drawing::new_imperial();
         for (layer, kind) in lines {
             let h = Handle(d.handseed);
@@ -10069,7 +10094,7 @@ mod tests {
         }))
         .unwrap();
         let level = rules.levels[0].clone();
-        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec: None };
+        let g = WallGen { rules, auto: false, slab_ft: 0.0, layers: None, spec };
         let mut notes = Vec::new();
         let pl = plan_level(&d, &g, &level, 12.0, &mut notes);
         (pl, notes)
@@ -10208,6 +10233,53 @@ mod tests {
         assert!(doors.iter().any(|d| (d.0 - 30.0).abs() < 1.0), "the lone door in the thin wall: {doors:?}");
         assert!(notes.iter().any(|n| n.contains("1 swings narrower than a door")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("3 swings in a row") && n.contains("toilet stall")), "{notes:?}");
+    }
+
+    /// Q6903: in a set with a door schedule, a swing it lists nowhere is a building door only in
+    /// a wall a door frame is set in: a lone stall's door hung off a thin partition panel is not
+    /// (before, it was built, with a frame and a trade-practice hardware set). A 2'-6" leaf by
+    /// 3'-0" doors stays a door (an unlisted closet's), and with no door schedule the stall's
+    /// door stays one too.
+    #[test]
+    fn a_set_with_a_door_schedule_builds_no_partition_door_it_does_not_list() {
+        let mut lines = Vec::new();
+        lines.extend(wall_x(0.25, 6.0, 0.0, 40.0, &[]));
+        lines.extend(wall_x(29.75, 6.0, 0.0, 40.0, &[]));
+        lines.extend(wall_y(0.25, 6.0, 0.0, 30.0, &[]));
+        lines.extend(wall_y(39.75, 6.0, 0.0, 30.0, &[]));
+        // An inside wall on y = 15: a 3'-0" door at x 5, a 2'-6" leaf at x 20.
+        lines.extend(wall_x(15.0, 6.0, 0.5, 39.5, &[(5.0, 8.0), (20.0, 22.5)]));
+        lines.push(swing_ft((5.0, 15.0), 3.0, 0.0, 90.0));
+        lines.push(swing_ft((20.0, 15.0), 2.5, 0.0, 90.0));
+        // A 3" partition panel on x = 30 with one 3'-0" door hung off its end: alone.
+        lines.extend(wall_y(30.0, 3.0, 0.5, 15.0, &[(5.0, 8.0)]));
+        lines.push(swing_ft((30.0, 5.0), 3.0, 90.0, 180.0));
+        let doors = |pl: &PlanLevel| -> Vec<(f64, f64)> { pl.leaves.iter().filter(|l| !l.window).map(|l| (l.a.x / 12.0, l.a.y / 12.0)).collect() };
+        // No door schedule: three doors, as before.
+        let (pl, notes) = plan_lines_level_with(lines.clone(), None);
+        assert_eq!(doors(&pl).len(), 3, "{:?} {notes:?}", doors(&pl));
+        // A door schedule of 3'-0" doors, none tagged on the plan.
+        let row = |mark: &str| cadaddy_walk3d::ScheduleRow {
+            kind: cadaddy_walk3d::FamilyKind::Door,
+            mark: mark.into(),
+            width_in: Some(36.0),
+            height_in: Some(84.0),
+            sill_ft: None,
+            head_ft: None,
+            kind_type: None,
+            frame: None,
+            fire_rating: None,
+            hardware: None,
+        };
+        let mut sp = cadaddy_walk3d::BuildingSpec::default();
+        sp.schedule.rows = vec![row("101"), row("102"), row("103")];
+        let (pl, notes) = plan_lines_level_with(lines, Some(sp));
+        let built = doors(&pl);
+        assert_eq!(built.len(), 2, "{built:?} {notes:?}");
+        assert!(built.iter().any(|d| (d.1 - 15.0).abs() < 1.0 && (d.0 - 5.0).abs() < 1.0), "the 3' door: {built:?}");
+        assert!(built.iter().any(|d| (d.1 - 15.0).abs() < 1.0 && (d.0 - 20.0).abs() < 1.0), "the 2'-6\" door: {built:?}");
+        assert!(!built.iter().any(|d| (d.0 - 30.0).abs() < 1.0), "the partition's door: {built:?}");
+        assert!(notes.iter().any(|n| n.contains("1 swings on lines too thin") && n.contains("toilet partition doors")), "{notes:?}");
     }
 
     #[test]

@@ -7,7 +7,9 @@
 //! panel's 13"–20" leaf is no door. A row of swings hung on one thin line, too thin to frame a
 //! door in (a toilet partition's panel), none of them tagged from the door schedule, is the
 //! stalls' doors: part of the toilet partitions, not doors of the building. A swing the door
-//! schedule tags is always a door (its row sizes it).
+//! schedule tags is always a door (its row sizes it). In a set with a door schedule (Q6903), a
+//! swing it lists nowhere is a door only in a wall a door frame is set in: a lone stall's door hung
+//! off a partition panel is the partition's.
 //!
 //! The numbers are the trade practice rule [`RULE_ID`] (`tradepractice.json`); with no such rule
 //! every swing stays a door, as before.
@@ -70,6 +72,11 @@ impl SwingRule {
             .fold(f64::INFINITY, f64::min);
         (self.min_door_width_in.min(scheduled) - self.width_slack_in).max(0.0)
     }
+}
+
+/// Whether the schedule rows list any door: a set with a door schedule, whose doors are its rows.
+pub(crate) fn lists_doors(rows: &[ScheduleRow]) -> bool {
+    rows.iter().any(|r| r.kind == FamilyKind::Door)
 }
 
 /// A swing hung on a thin line: its hinge, its arc's ends, and the line's ends and thickness
@@ -171,6 +178,8 @@ mod tests {
         let mut w = door_row("W1", 12.0);
         w.kind = FamilyKind::Window;
         assert!((r.narrowest_in(&[w]) - none).abs() < 1e-9);
+        // Q6903: whether a set has a door schedule.
+        assert!(lists_doors(&[door_row("1", 36.0)]) && !lists_doors(&[]));
     }
 
     #[test]
