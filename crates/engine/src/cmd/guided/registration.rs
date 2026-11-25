@@ -1342,7 +1342,9 @@ pub(super) fn arch_placer(
     lap("sheets' views read");
     let mut grid_views = sheet_plan_views(sheet_views, d, &others);
     grid_views.extend(view_rects.iter().map(|(_, r)| *r));
-    let grid = super::grids::GridPlacer::new(d, upf, &plans, &others, &grid_views);
+    let grid = std::sync::Arc::new(super::grids::GridPlacer::new(d, upf, &plans, &others, &grid_views));
+    // A view's own grid lines place its points on a sheet placed view by view too (Q6887).
+    let grid_v = grid.clone();
     lap("grid intersections read");
     progress_line(&format!("  grid intersections: {}", grid.summary()));
     // Each sheet's linework, its border and title block left out, and each level's plan's: to
@@ -1786,6 +1788,68 @@ pub(super) fn arch_placer(
             got
         }
     };
+    // Each trade sheet cut into its views ([`sheet_cut`]), once per sheet: for fitting a view on
+    // its own, and for what the views' titles say of the levels the sheet draws (Q6887).
+    let trade_views = std::sync::Arc::new(trade_views);
+    let cut_of = {
+        let (lines, trade_views) = (lines.clone(), trade_views.clone());
+        let cuts: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<Vec<SheetCut>>>> = Default::default();
+        std::sync::Arc::new(move |i: usize| -> std::sync::Arc<Vec<SheetCut>> {
+            let Ok(mut c) = cuts.lock() else { return std::sync::Arc::new(trade_views.get(i).map_or_else(Vec::new, |t| sheet_cut(&lines, i, t))) };
+            match c.get(&i) {
+                Some(v) => std::sync::Arc::clone(v),
+                None => {
+                    let v = std::sync::Arc::new(trade_views.get(i).map_or_else(Vec::new, |t| sheet_cut(&lines, i, t)));
+                    c.insert(i, std::sync::Arc::clone(&v));
+                    v
+                }
+            }
+        })
+    };
+    // What a sheet's view titles say of placing a point of it (`Some`), or the sheet as a whole
+    // (`None`: [`ViewLevel::Never`] for a sheet of this level's view beside another level's plan),
+    // onto a level (Q6887: a kitchen equipment sheet filed on the mezzanine for its small mezzanine
+    // view had its kitchen plan laid on the mezzanine's walls); once per sheet, level and view. A
+    // sheet of this level's view beside another level's plan is said once per level.
+    let view_level_of = {
+        let (cut_of, target, log, names) = (cut_of.clone(), target_v.clone(), log.clone(), sheet_names.clone());
+        let memo: std::sync::Mutex<std::collections::HashMap<(usize, String, Option<usize>), ViewLevel>> = Default::default();
+        let said: std::sync::Mutex<BTreeSet<(usize, String)>> = Default::default();
+        std::sync::Arc::new(move |i: usize, p: Option<[f64; 2]>, level: &str| -> ViewLevel {
+            // A sheet of no titled plan view (the architect's own, a sheet of blocks) is free.
+            if trade_views.get(i).is_none_or(|t| t.0.is_empty()) {
+                return ViewLevel::Free;
+            }
+            let cut = cut_of(i);
+            let at = p.and_then(|p| view_at(&cut, p));
+            let id = (i, level.to_string(), at);
+            if let Some(v) = memo.lock().ok().and_then(|m| m.get(&id).copied()) {
+                return v;
+            }
+            let (codes, plan) = (level_codes(level), target(&level_key(level)));
+            let v = view_level(&cut, at, &codes, &plan);
+            if let Ok(mut m) = memo.lock() {
+                m.insert(id, v);
+            }
+            if said.lock().is_ok_and(|mut s| s.insert((i, level.to_string()))) && view_level(&cut, None, &codes, &plan) == ViewLevel::Never {
+                let titles = |here: bool| -> Vec<String> {
+                    cut.iter().filter(|v| v.plan).filter_map(|v| v.title.clone()).filter(|t| title_levels(t).is_disjoint(&codes) != here).collect()
+                };
+                let number = names.get(i).cloned().unwrap_or_default();
+                progress_line(&format!(
+                    "  placer: {number} on {level}: its view {:?} is this level's, beside another level's plan {:?}: only that view's own fit places it onto {level}, nothing else on the sheet",
+                    titles(true),
+                    titles(false)
+                ));
+                log_sheet(
+                    &log,
+                    json!({"sheet": number, "level": level, "method": "views by level", "level_views": titles(true), "other_views": titles(false),
+                        "used": true, "why": "a sheet of this level's view beside another level's plan: never registered whole onto this level"}),
+                );
+            }
+            v
+        })
+    };
     // A sheet its own linework can't place, through another trade's sheet of the level that its
     // own places, when the two lie on each other by their frames: one consultant's sheets draw
     // the same background in the same spot on the page, and a dense plan can leave one of them
@@ -1797,8 +1861,8 @@ pub(super) fn arch_placer(
     let sheet_levels: Vec<String> = super::identity::sheets_of(Some(sp)).into_iter().map(|b| level_key(&b.level)).collect();
     let sheet_boxes: Vec<[f64; 4]> = sheet_rects.iter().map(|(_, r)| *r).collect();
     let chained: std::sync::Mutex<std::collections::HashMap<(usize, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
-    let (lines_c, log_c, names_c, lands_c, level_views_c, level_view_fit_c) =
-        (lines.clone(), log_p.clone(), sheet_names.clone(), lands_at.clone(), level_views.clone(), level_view_fit.clone());
+    let (lines_c, log_c, names_c, lands_c, level_views_c, level_view_fit_c, view_level_c) =
+        (lines.clone(), log_p.clone(), sheet_names.clone(), lands_at.clone(), level_views.clone(), level_view_fit.clone(), view_level_of.clone());
     let fit_of = move |i: usize, level: &str, key: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
         let id = (i, key.to_string());
         if let Some(f) = chained.lock().ok()?.get(&id) {
@@ -1819,8 +1883,16 @@ pub(super) fn arch_placer(
         // lines stays, and its siblings are not fitted for it.)
         let mut through: Vec<(usize, cadaddy_mepfix::tagid::Sim, f64, f64, f64)> = Vec::new();
         let look = own.is_none() || sibling_lands_better(own_land, 1.0);
-        for j in
-            (0..names_c.len()).filter(|j| look && *j != i && !other(i, *j) && sheet_levels.get(*j).is_some_and(|l| l == key)).take(MAX_SIBLING_SHEETS)
+        // Never through a sheet of this level's view beside another level's plan (Q6887): its own
+        // fit is the whole sheet's, no fit of this level's view.
+        for j in (0..names_c.len())
+            .filter(|j| {
+                look && *j != i
+                    && !other(i, *j)
+                    && sheet_levels.get(*j).is_some_and(|l| l == key)
+                    && view_level_c(*j, None, level) != ViewLevel::Never
+            })
+            .take(MAX_SIBLING_SHEETS)
         {
             let views = sheet_boxes.get(j).map_or_else(Vec::new, |b| {
                 (0..level_views_c.len())
@@ -1951,22 +2023,11 @@ pub(super) fn arch_placer(
         let (lines, log, names) = (lines.clone(), log.clone(), sheet_names.clone());
         let view_rects = view_rects_v;
         let fits: std::sync::Mutex<std::collections::HashMap<(usize, usize, String), Option<cadaddy_mepfix::tagid::Sim>>> = Default::default();
-        let cuts: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<Vec<SheetCut>>>> = Default::default();
         move |p: [f64; 2], level: &str| -> Option<cadaddy_mepfix::tagid::Sim> {
             let key = level_key(level);
             let i = lines.sheet_at(p)?;
             // The sheet's views, once.
-            let cut = {
-                let mut c = cuts.lock().ok()?;
-                match c.get(&i) {
-                    Some(v) => std::sync::Arc::clone(v),
-                    None => {
-                        let v = std::sync::Arc::new(trade_views.get(i).map_or_else(Vec::new, |t| sheet_cut(&lines, i, t)));
-                        c.insert(i, std::sync::Arc::clone(&v));
-                        v
-                    }
-                }
-            };
+            let cut = cut_of(i);
             let far = |r: &[f64; 4]| (r[0] - p[0]).max(p[0] - r[2]).max(0.0).hypot((r[1] - p[1]).max(p[1] - r[3]).max(0.0));
             let vi = (0..cut.len()).min_by(|a, b| far(&cut[*a].seed).total_cmp(&far(&cut[*b].seed)))?;
             let v = cut.get(vi)?;
@@ -1975,6 +2036,13 @@ pub(super) fn arch_placer(
             });
             let of_rooms = v.title.as_deref().is_some_and(|t| room_view(t, &room_types.0, &room_types.1));
             if !v.plan || v.whole || titled_as_another || of_rooms || view_rects.iter().any(|(vk, vr)| *vk != key && inside(vr, mid(&v.seed))) {
+                return None;
+            }
+            // A mark outside the view's drawing (a legend's list of tags, a schedule beside the
+            // plan) is none of the view's: its fit places what its linework holds (Q6887).
+            let margin = VIEW_MARK_REACH_FT * 12.0 * lines.k_in();
+            let d = v.drawn;
+            if p[0] < d[0] - margin || p[0] > d[2] + margin || p[1] < d[1] - margin || p[1] > d[3] + margin {
                 return None;
             }
             let id = (i, vi, key.clone());
@@ -2034,6 +2102,7 @@ pub(super) fn arch_placer(
             got
         }
     };
+    let lines_pl = lines.clone();
     let place = move |p: [f64; 2], level: &str, lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
         place(p, level)
             .filter(|m| lands(m))
@@ -2143,12 +2212,30 @@ pub(super) fn arch_placer(
     // the ways (a second level's view of a sheet goes to its own fit, not the sheet's), it never
     // takes a registered sheet's patio, entry canopy or walk by the door off the floor. A mark off
     // the plan altogether (a title block, a key plan) still lands nowhere.
+    // A point in a view titled for another level is never placed onto this one; on a sheet of
+    // this level's view beside another level's plan, the view's own fit alone places it, and
+    // nothing else on that sheet goes onto this level (Q6887, [`view_level`]).
     let placed = move |p: [f64; 2], level: &str| {
         let key = level_key(level);
+        let rule = lines_pl.sheet_at(p).map_or(ViewLevel::Free, |i| view_level_of(i, Some(p), level));
+        if rule == ViewLevel::Never {
+            return None;
+        }
+        let whole_sheet = rule == ViewLevel::Free;
         let lands = |m: &cadaddy_mepfix::tagid::Sim| lands_at(&key, m.apply(p));
         let on_plan = |m: &cadaddy_mepfix::tagid::Sim| on_plan_at(&key, m.apply(p));
         let ways = |lands: &dyn Fn(&cadaddy_mepfix::tagid::Sim) -> bool| {
-            place(p, level, lands)
+            whole_sheet
+                .then(|| place(p, level, lands))
+                .flatten()
+                // On a sheet placed view by view, the grid lines its own view shows.
+                .or_else(|| {
+                    (!whole_sheet)
+                        .then(|| grid_v.place(p, &key))
+                        .flatten()
+                        .map(|(k, t)| cadaddy_mepfix::tagid::Sim::scale_offset(k, t))
+                        .filter(|m| lands(m))
+                })
                 .or_else(|| {
                     // An enlarged view the sheet map registered on its overall plan (by the box drawn
                     // round its part of the floor): onto that plan, then from there as its points go.

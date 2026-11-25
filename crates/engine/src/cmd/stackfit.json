@@ -1,0 +1,28 @@
+{
+  "about": "Fittings a plumbing note asks for at every stack (Q6919): 'provide a cleanout at the base of each waste/vent stack, 12 in above floor'. Such a note puts one fitting at every stack base it names, on the accessible face of the wall that holds the stack, at the noted height; a fitting the plans tag there is that stack's (it only refines the face), and a stack never takes two. How a note is read, which stacks it names, and how near a fitting must be to be a stack's are this data, never a job's values.",
+  "fittings": [
+    {
+      "kind": "cleanout",
+      "words": ["CLEANOUT", "CLEANOUTS", "CLEAN OUT", "CLEAN OUTS", "C.O."],
+      "marks": ["WCO", "CO", "FCO"],
+      "wall_words": ["WALL"],
+      "mark": "WCO",
+      "description": "wall cleanout",
+      "systems": ["SAN"]
+    }
+  ],
+  "each_words": ["EACH", "EVERY", "ALL"],
+  "stack_words": ["STACK", "STACKS"],
+  "base_words": ["BASE", "BASES", "FOOT", "BOTTOM"],
+  "services": [
+    {"words": ["WASTE", "SOIL", "SANITARY", "DWV", "W/V", "DRAINAGE"], "systems": ["SAN"]},
+    {"words": ["STORM", "RAIN", "LEADER", "LEADERS", "ROOF DRAIN"], "systems": ["ST"]},
+    {"words": ["VENT"], "systems": []}
+  ],
+  "same_stack_in": 18.0,
+  "wall_reach_in": 2.0,
+  "face_clear_in": 0.5,
+  "fixture_reach_ft": 15.0,
+  "basis": "the plumbing note asks for one at the base of each stack it names (IPC 708 and trade practice: the stack's base is where its line is rodded from); set on the accessible face of the wall that holds the stack, at the note's height",
+  "one_basis": "trade practice: one cleanout opens a stack's base; a second one tagged or copied at the same stack (the two faces of one wall, a neighbour's wall) is the same fitting shown twice"
+}

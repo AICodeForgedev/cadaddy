@@ -447,6 +447,13 @@ pub(super) fn plumbing_feed_notes(
     regions: &[SheetRegion],
     fw: &super::waterfill::FeedWords,
 ) -> Vec<super::waterfill::FeedNote> {
+    plumbing_notes_where(d, regions, &|t| super::waterfill::feed_line(t, fw))
+}
+
+/// The plumbing sheets' notes on the job's drawing with a line `hit` says yes to, each joined
+/// whole ([`super::keynotes::notes_matching`]), with the storeys of the plan they are on (as
+/// [`plumbing_feed_notes`] gives them).
+pub(super) fn plumbing_notes_where(d: &cadaddy_doc::Drawing, regions: &[SheetRegion], hit: &dyn Fn(&str) -> bool) -> Vec<super::waterfill::FeedNote> {
     let plumbing: Vec<&SheetRegion> = regions.iter().filter(|r| r.discipline.eq_ignore_ascii_case("P")).take(MAX_LEVELS_REPORTED * 8).collect();
     if plumbing.is_empty() {
         return Vec::new();
@@ -490,7 +497,7 @@ pub(super) fn plumbing_feed_notes(
     }
     let mut out: Vec<super::waterfill::FeedNote> = Vec::new();
     for ((sheet, _), (on, texts)) in groups {
-        for (_, text) in super::keynotes::notes_matching(&texts, |t| super::waterfill::feed_line(t, fw)) {
+        for (_, text) in super::keynotes::notes_matching(&texts, hit) {
             if out.len() < MAX_FEED_NOTES_READ && !out.iter().any(|n| n.sheet == sheet && n.text == text) {
                 out.push(super::waterfill::FeedNote { sheet: sheet.clone(), on: on.iter().cloned().collect(), text });
             }
@@ -507,6 +514,12 @@ pub(super) const MAX_FEED_SHEET_TEXTS: usize = 50_000;
 /// The plumbing general-note sheets' notes on the water feed (sheets the job's drawing doesn't
 /// hold: read again from their files), each a note of every floor.
 pub(super) fn general_feed_notes(job: &GuidedJob, fw: &super::waterfill::FeedWords) -> Vec<super::waterfill::FeedNote> {
+    general_notes_where(job, &|t| super::waterfill::feed_line(t, fw))
+}
+
+/// The plumbing general-note sheets' notes with a line `hit` says yes to (sheets the job's
+/// drawing doesn't hold: read again from their files), each a note of every floor.
+pub(super) fn general_notes_where(job: &GuidedJob, hit: &dyn Fn(&str) -> bool) -> Vec<super::waterfill::FeedNote> {
     let held: BTreeSet<&str> = job.sheet_regions.iter().map(|r| r.number.as_str()).collect();
     let notes = |number: &str, discipline: &str, kind: &str, title: &str| {
         discipline.eq_ignore_ascii_case("p") && !held.contains(number) && (kind.contains("note") || title.to_ascii_uppercase().contains("NOTES"))
@@ -514,7 +527,7 @@ pub(super) fn general_feed_notes(job: &GuidedJob, fw: &super::waterfill::FeedWor
     let mut out = Vec::new();
     for (sheet, page) in pages_where(job, &notes) {
         let texts = cadaddy_mepfix::sheet_facts::texts(&page);
-        for (_, text) in super::keynotes::notes_matching(&texts, |t| super::waterfill::feed_line(t, fw)) {
+        for (_, text) in super::keynotes::notes_matching(&texts, hit) {
             if out.len() < MAX_FEED_NOTES_READ {
                 out.push(super::waterfill::FeedNote { sheet: sheet.clone(), on: Vec::new(), text });
             }
@@ -1241,6 +1254,85 @@ pub(super) fn fixture_walls(
     out
 }
 
+/// The fittings a plumbing note asks for at every stack (Q6919, [`super::stackfit`]): the
+/// plumbing sheets' notes on the job's drawing and its general-note sheets read for one ("provide
+/// a wall cleanout at the base of each waste stack, 12 in above floor"); one fitting at each stack
+/// base it names, on the face of the wall that holds the stack (the walls of the storey's plan,
+/// [`super::wallgen::planned_walls`]), at its height, and never two at one stack (a mirrored
+/// room's copy on the wall's other face, a neighbour's wall). `schedule`: its rows' words name the
+/// fitting's marks. What it did, and a finding naming the stacks and the note.
+pub(super) fn stack_fittings_step(
+    s: &mut Session,
+    job: &mut GuidedJob,
+    schedule: Option<&cadaddy_mepfix::fixture_schedule::FixtureSchedule>,
+) -> Result<Value> {
+    let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") else { return Ok(Value::Null) };
+    let hit = |t: &str| super::stackfit::note_line(t);
+    let mut read = plumbing_notes_where(s.doc()?, &job.sheet_regions, &hit);
+    read.extend(general_notes_where(job, &hit));
+    let notes = super::stackfit::per_stack_notes(&read);
+    // The walls of the storeys whose stacks a note names (only those are fitted).
+    let mut walls: Vec<super::plumbing::PlanWall> = Vec::new();
+    if !notes.is_empty() {
+        let systems: BTreeSet<&str> = notes.iter().flat_map(|n| n.systems.iter().map(String::as_str)).collect();
+        let levels: BTreeSet<String> =
+            sp.mep.runs.iter().take(500_000).filter(|r| r.top_ft.is_some() && systems.contains(r.system.as_str())).map(|r| r.level.clone()).collect();
+        for level in levels.iter().take(MAX_LEVELS_REPORTED) {
+            let read = super::wallgen::planned_walls(s.doc()?, &sp, level);
+            walls.extend(read.into_iter().map(|(a, b, thick)| super::plumbing::PlanWall {
+                level: level.clone(),
+                a: [a.x, a.y],
+                b: [b.x, b.y],
+                thick,
+            }));
+        }
+    }
+    let row_words: BTreeMap<String, String> = schedule
+        .map(|sch| sch.rows.iter().map(|r| (r.tag.trim().to_ascii_uppercase(), format!("{} {}", r.fixture, r.description))).collect())
+        .unwrap_or_default();
+    let out = super::stackfit::fit_stacks(&mut sp, &notes, &walls, &row_words, &same_storey);
+    let fittings: Vec<&Value> = out.get("fittings").and_then(Value::as_array).into_iter().flatten().collect();
+    let n = |f: &Value, k: &str| f.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let changed = out.get("relaid").and_then(Value::as_u64).unwrap_or(0) > 0
+        || fittings.iter().any(|f| n(f, "added") + n(f, "removed") + n(f, "heights_from_note") > 0);
+    if changed {
+        s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+    }
+    for f in &fittings {
+        let said: Vec<&str> = f.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(4).collect();
+        if said.is_empty() && n(f, "removed") == 0 {
+            continue;
+        }
+        let kind = f.get("fitting").and_then(Value::as_str).unwrap_or("fitting");
+        let list =
+            |k: &str| f.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(20).collect::<Vec<_>>().join("; ");
+        job.add_finding(
+            StageName::BimBuild,
+            &format!(
+                "{kind}s at the stack bases: {} of {} noted stack bases have one ({} laid in by the note, {} as the plans show them); {} shown twice at one stack taken out",
+                n(f, "at_noted_bases"),
+                n(f, "noted_bases"),
+                n(f, "added"),
+                n(f, "kept_from_plans"),
+                n(f, "removed")
+            ),
+            &format!(
+                "{}. Each laid in is marked derived, the note its basis, never reported as drawn. Notes: {}. Laid in: {}. Taken out ({}): {}.",
+                f.get("basis").and_then(Value::as_str).unwrap_or(""),
+                if said.is_empty() { "none (only the doubles taken out)".to_string() } else { said.join(" | ") },
+                list("added_listed"),
+                f.get("one_basis").and_then(Value::as_str).unwrap_or(""),
+                list("removed_listed")
+            ),
+            1,
+            vec![format!("Check the {kind}s at the stacks against the plumbing riser diagram and the wet walls' access")],
+            None,
+            false,
+        );
+    }
+    Ok(out)
+}
+
 /// The pipes of the guest rooms the plumbing plans show (an enlarged plan draws one or two rooms
 /// a floor with their waste, vent and water lines): each room of the same type and size that
 /// holds no pipe of a system gets that system's pipes of the room of its type on its own floor
@@ -1582,6 +1674,32 @@ pub(super) fn plumbing_sheets(job: &GuidedJob) -> BTreeSet<String> {
     out
 }
 
+/// The sheets plumbing fixture tags are read on (Q6893): the plumbing sheets ([`plumbing_sheets`])
+/// save the architectural series' (an architect's `DIMENSIONED PLUMBING PLAN` locates the
+/// fixtures the plumbing plan tags, under its own notes' numbers), and the combined trades' plans
+/// titled so (`sheets.combined_mep_title_words`: an `MEP ROOF PLAN` tags the roof's hydrant).
+pub(super) fn fixture_tag_sheets(job: &GuidedJob) -> BTreeSet<String> {
+    let mut out = plumbing_sheets(job);
+    out.retain(|k| !cadaddy_mepfix::sheet_facts::discipline_of(k).eq_ignore_ascii_case("A"));
+    let combined = cadaddy_mepfix::wordrules::words("sheets.combined_mep_title_words");
+    for c in job.sheets.as_ref().and_then(|v| v.get("sheets")).and_then(Value::as_array).into_iter().flatten() {
+        let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
+        let number = sheet_key(text("number"));
+        // The title's words, spaced, so a designation is matched whole (`MEP`, not a word's start).
+        let words: Vec<String> = text("title")
+            .to_ascii_uppercase()
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '/' || ch == '&' || ch == '.'))
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect();
+        let title = format!(" {} ", words.join(" "));
+        if !number.is_empty() && combined.iter().any(|w| title.contains(&format!(" {w} "))) {
+            out.insert(number);
+        }
+    }
+    out
+}
+
 /// The set's plumbing fixture schedule: on a plumbing sheet that isn't a plan, else on a
 /// plumbing plan, else under a plumbing fixture schedule's title on any other trade's sheet
 /// (`schedules.plumbing_fixture_titles`: an architectural sheet's schedules, a combined schedules
@@ -1680,6 +1798,52 @@ pub(super) fn find_plumbing_schedule(
     (None, looked)
 }
 
+/// The plumbing fixture tag the set's legend draws ([`super::fixturetags::legend_tag`]), looked
+/// for when the schedule marks its fixtures with bare numbers or letters (Q6893): on the
+/// schedule's page (`page`, of sheet `sheet`), the loaded plumbing sheets, then the sheets that
+/// aren't plans of the piping trades (`piping_legend_disciplines`) and of the mechanical series
+/// (a small set's combined MEP legend), read again from their files.
+pub(super) fn fixture_tag_legend(
+    d: &cadaddy_doc::Drawing,
+    job: &GuidedJob,
+    schedule: &cadaddy_mepfix::fixture_schedule::FixtureSchedule,
+    page: &cadaddy_doc::Drawing,
+    sheet: &str,
+) -> Option<super::fixturetags::LegendTag> {
+    use super::fixturetags as ft;
+    if !schedule.rows.iter().any(|r| ft::is_bare_mark(&r.tag)) {
+        return None;
+    }
+    let plumbing = plumbing_sheets(job);
+    if let Some(t) = ft::legend_tag(sheet, page, plumbing.contains(&sheet_key(sheet))) {
+        return Some(t);
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::from([sheet_key(sheet)]);
+    for r in job_sheet_refs(job).iter().filter(|r| plumbing.contains(&sheet_key(&r.number))).take(MAX_LEGEND_SHEETS) {
+        if !seen.insert(sheet_key(&r.number)) {
+            continue;
+        }
+        let sub = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
+        if let Some(t) = ft::legend_tag(&r.number, &sub, true) {
+            return Some(t);
+        }
+    }
+    let piping = super::symtable::piping_legend_disciplines();
+    let rank = |number: &str, discipline: &str, _: &str, _: &str| {
+        let dsc = discipline.trim().to_ascii_uppercase();
+        if seen.contains(&sheet_key(number)) {
+            None
+        } else if piping.contains(&dsc) {
+            Some(0)
+        } else {
+            dsc.starts_with('M').then_some(1)
+        }
+    };
+    sheet_pages_ranked(job, &rank, false, MAX_PAGES_READ_AGAIN, &BTreeSet::new())
+        .into_iter()
+        .find_map(|(n, page)| ft::legend_tag(&n, &page, plumbing.contains(&sheet_key(&n))))
+}
+
 /// The set's sheets whose own title (as classify read it) names a plumbing fixture schedule
 /// ([`cadaddy_mepfix::fixture_schedule::is_plumbing_title`]): their numbers, as [`sheet_key`]
 /// gives them.
@@ -1773,6 +1937,9 @@ pub(super) const MAX_FIXTURES: usize = 20_000;
 /// Lettered numbers (a numbered schedule's tags on the plans) checked against the plans' grid
 /// bubbles, at most: each check looks at the whole drawing once.
 pub(super) const MAX_NUMBERED_BUBBLE_CHECKS: usize = 400;
+/// A fixture tag this many of its letter heights or nearer a riser or isometric diagram (outside
+/// every plan view) labels the diagram's symbol, not a fixture of the plan (Q6896).
+pub(super) const DIAGRAM_TAG_REACH: f64 = 6.0;
 
 /// Numbers past a numbered schedule's last mark a shape must hold to be taken for its sheet's
 /// note markers' shape (Q6755).
@@ -1789,7 +1956,7 @@ pub(super) fn plumbing_fixtures(
     job: &GuidedJob,
     schedule: &cadaddy_mepfix::fixture_schedule::FixtureSchedule,
 ) -> Vec<super::readers::ReadDevice> {
-    plumbing_fixtures_in(d, job, schedule, &SheetViews::default()).0
+    plumbing_fixtures_in(d, job, schedule, &SheetViews::default(), None).0
 }
 
 /// The plumbing fixtures the plumbing plans tag: each tag the schedule lists, lettered on a
@@ -1800,15 +1967,19 @@ pub(super) fn plumbing_fixtures(
 /// fixtures again, never more of them (Q6705). Not a bare number the sheet's keynote list numbers
 /// that is printed as its keynote marker, where its schedule row's fixture is of no family the
 /// architectural plans draw (a drawn one is kept for the fit to judge: [`numbered_marks_off_fixtures`]).
-/// With the marks left out and why (handle, reason).
+/// Where the plumbing legend draws the fixtures' tag (`tag`, [`super::fixturetags::legend_tag`]),
+/// a bare mark (a number, a letter: [`super::fixturetags::is_bare_mark`]) is a fixture's only
+/// in that tag's outline, about its size: not in a hexagon, a circle or a diamond, not lettered
+/// plain (Q6893). With the marks left out and why (handle, reason).
 pub(super) fn plumbing_fixtures_in(
     d: &cadaddy_doc::Drawing,
     job: &GuidedJob,
     schedule: &cadaddy_mepfix::fixture_schedule::FixtureSchedule,
     views: &SheetViews,
+    tag: Option<&super::fixturetags::LegendTag>,
 ) -> (Vec<super::readers::ReadDevice>, Vec<(String, String)>) {
     let tags: BTreeSet<&str> = schedule.rows.iter().map(|r| r.tag.as_str()).collect();
-    let plumbing = plumbing_sheets(job);
+    let plumbing = fixture_tag_sheets(job);
     let spans: Vec<(&str, u64, u64)> =
         job.sheet_spans.iter().filter(|sp| plumbing.contains(&sheet_key(&sp.sheet))).map(|sp| (sp.sheet.as_str(), sp.lo, sp.hi)).collect();
     // A detail callout's bubble (`7` over `P-7`) names a sheet of the set under its view number: not
@@ -1918,20 +2089,20 @@ pub(super) fn plumbing_fixtures_in(
     {
         // The whole sheet (a sheet read in its plan's view is cut to it otherwise).
         let sub = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
-        let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
-        let found_here: Vec<[f64; 4]> = cadaddy_mepfix::sheet_facts::diagram_titles(&sub, &texts)
-            .into_iter()
-            .filter_map(|v| v.region)
-            .filter(|g| g.iter().all(|x| x.is_finite()))
-            .collect();
+        // The pipe read's diagrams (Q6896): the same regions cut its runs, so the two agree.
+        let found_here = super::printmep::diagram_regions(&sub);
         if !found_here.is_empty() {
             diagrams.entry(sheet_key(&r.number)).or_default().extend(found_here);
         }
     }
-    found.retain(|(tag, at, _, sheet, handle)| {
+    found.retain(|(tag, at, h, sheet, handle)| {
         let Some(rect) = rects.get(&sheet_key(sheet)).and_then(|rs| rs.iter().find(|r| inside(r, at))) else { return true };
         let (plans, others) = sheet_views.entry(rect.map(f64::to_bits)).or_insert_with(|| own_views_titled(views, d, rect));
-        let in_diagram = diagrams.get(&sheet_key(sheet)).is_some_and(|gs| gs.iter().any(|g| inside(g, at)));
+        // An isometric's tag stands beside the symbol it labels, past the diagram's linework (a
+        // trench drain's grate is a fill, Q6896): within reach of the diagram it is the diagram's.
+        let reach = DIAGRAM_TAG_REACH * h.max(0.0);
+        let near = |g: &[f64; 4]| inside(&[g[0] - reach, g[1] - reach, g[2] + reach, g[3] + reach], at);
+        let in_diagram = diagrams.get(&sheet_key(sheet)).is_some_and(|gs| gs.iter().any(near));
         if plans.iter().any(|(r, _)| inside(r, at)) || !(in_diagram || others.iter().any(|r| inside(r, at))) {
             return true;
         }
@@ -1951,6 +2122,8 @@ pub(super) fn plumbing_fixtures_in(
         .iter()
         .filter(|f| cadaddy_mepfix::fixture_schedule::is_numbered_tag(&f.0) && !drawn_family(&f.0))
         .map(|f| sheet_key(&f.3))
+        .collect::<BTreeSet<String>>()
+        .into_iter()
         .take(MAX_LEGEND_SHEETS)
         .collect();
     if !numbered_sheets.is_empty() {
@@ -2080,6 +2253,27 @@ pub(super) fn plumbing_fixtures_in(
             });
         }
     }
+    // A table's column of marks printed on the plan sheet (a rough-in table's MARK column) is no
+    // fixture (Q6893).
+    let column = table_key_columns(&found);
+    if !column.is_empty() {
+        let mut k = 0usize;
+        found.retain(|(mark, _, _, sheet, handle)| {
+            let keep = !column.contains(&k);
+            k += 1;
+            if !keep {
+                left.push((
+                    handle.hex(),
+                    format!("the {mark} on {sheet} is one of a column of different marks lettered one under another: a table's key column (a schedule's, a rough-in table's), not a fixture's tag"),
+                ));
+            }
+            keep
+        });
+    }
+    // A bare mark outside the legend's fixture tag is another symbol's number (Q6893).
+    if let Some(tag) = tag {
+        found = in_legend_tags(d, job, tag, found, &mut left);
+    }
     // One tag with a leader to each of several fixtures (two washer boxes drawn, one tag between
     // them) names every one (Q6761).
     let found = fixtures_on_leaders(d, &spans, found);
@@ -2177,7 +2371,7 @@ pub(super) fn plan_tag_fixtures(
         return (rows, Vec::new(), Vec::new());
     }
     let schedule = cadaddy_mepfix::fixture_schedule::FixtureSchedule { rows: rows.rows.clone(), ..Default::default() };
-    let (mut fixtures, not_fixtures) = plumbing_fixtures_in(d, job, &schedule, &SheetViews::default());
+    let (mut fixtures, not_fixtures) = plumbing_fixtures_in(d, job, &schedule, &SheetViews::default(), None);
     for f in &mut fixtures {
         if let Some(why) = rows.basis.get(&f.tag) {
             f.made = "inferred".into();
@@ -2495,6 +2689,123 @@ pub(super) fn prefix_rows_rfi(sp: &mut cadaddy_walk3d::BuildingSpec, rows: &TagP
         None => return None,
     }
     Some(id)
+}
+
+/// Different marks in one column a table's key column has, at least: a plan tags a row of
+/// fixtures with one mark again and again, a table lists each mark once.
+pub(super) const TABLE_COLUMN_MARKS: usize = 4;
+
+/// The fixture tags of `found` (their indexes) that are a table's key column, not tags on the
+/// plan (Q6893: a rough-in table's MARK | CW | HW | WASTE | VENT printed on each plumbing plan):
+/// [`TABLE_COLUMN_MARKS`] different marks or more lettered one under another on one sheet, as
+/// tall as one another, their middles in line within half a letter, each within a few lines of
+/// the next (a row the plans tag no fixture with leaves a gap), never one mark twice.
+pub(super) fn table_key_columns(found: &[FixtureTag]) -> BTreeSet<usize> {
+    let mut out: BTreeSet<usize> = BTreeSet::new();
+    let middle = |f: &FixtureTag| super::fixturetags::middle(cadaddy_geom::Vec2::new(f.1[0], f.1[1]), f.2, &f.0);
+    // By sheet, top to bottom.
+    let mut by_sheet: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, f) in found.iter().enumerate().filter(|(_, f)| f.2.is_finite() && f.2 > 0.0 && f.1.iter().all(|v| v.is_finite())) {
+        by_sheet.entry(sheet_key(&f.3)).or_default().push(i);
+    }
+    for list in by_sheet.values() {
+        let mut used: BTreeSet<usize> = BTreeSet::new();
+        for &start in list {
+            if used.contains(&start) {
+                continue;
+            }
+            let Some(first) = found.get(start) else { continue };
+            let h = first.2;
+            let x = middle(first).x;
+            // The column down from this tag: the nearest tag below in line each time.
+            let mut chain: Vec<usize> = vec![start];
+            let mut at = first.1[1];
+            loop {
+                let next = list
+                    .iter()
+                    .filter_map(|&j| Some((j, found.get(j)?)))
+                    .filter(|(j, f)| {
+                        !chain.contains(j)
+                            && (f.2 - h).abs() <= 0.15 * h
+                            && (middle(f).x - x).abs() <= 0.5 * h
+                            && f.1[1] < at - 0.5 * h
+                            && at - f.1[1] <= 7.0 * h
+                    })
+                    .max_by(|a, b| a.1.1[1].total_cmp(&b.1.1[1]));
+                let Some((j, f)) = next else { break };
+                chain.push(j);
+                at = f.1[1];
+                if chain.len() > MAX_TAGS_PER_SHEET {
+                    break;
+                }
+            }
+            used.extend(chain.iter().copied());
+            let marks: BTreeSet<&str> = chain.iter().filter_map(|j| found.get(*j)).map(|f| f.0.as_str()).collect();
+            if chain.len() >= TABLE_COLUMN_MARKS && marks.len() == chain.len() {
+                out.extend(chain);
+            }
+        }
+    }
+    out
+}
+
+/// The fixture tags of `found` with the bare marks (a number, a letter) not drawn in the legend's
+/// fixture tag (`tag`: its kind of outline, about its size) left out into `left`, each with why:
+/// a number in a hexagon is a plan note's, in a circle a detail's, lettered with no outline a
+/// table's or a dimension's (Q6893).
+pub(super) fn in_legend_tags(
+    d: &cadaddy_doc::Drawing,
+    job: &GuidedJob,
+    tag: &super::fixturetags::LegendTag,
+    found: Vec<FixtureTag>,
+    left: &mut Vec<(String, String)>,
+) -> Vec<FixtureTag> {
+    use super::fixturetags as ft;
+    // Each sheet's pieces once, for so many sheets at most (not so many tags).
+    let sheets: BTreeSet<String> = found
+        .iter()
+        .filter(|f| ft::is_bare_mark(&f.0))
+        .map(|f| sheet_key(&f.3))
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .take(MAX_LEGEND_SHEETS)
+        .collect();
+    if sheets.is_empty() {
+        return found;
+    }
+    let mut pieces: BTreeMap<String, ft::Pieces> = BTreeMap::new();
+    for r in job_sheet_refs(job).iter().filter(|r| sheets.contains(&sheet_key(&r.number))) {
+        if pieces.contains_key(&sheet_key(&r.number)) {
+            continue;
+        }
+        let sub = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
+        pieces.insert(sheet_key(&r.number), ft::Pieces::of(&sub, r.rect));
+    }
+    found
+        .into_iter()
+        .filter(|(mark, at, h, sheet, handle)| {
+            if !ft::is_bare_mark(mark) {
+                return true;
+            }
+            let Some(p) = pieces.get(&sheet_key(sheet)) else { return true };
+            let o = ft::outline(ft::middle(cadaddy_geom::Vec2::new(at[0], at[1]), *h, mark), *h, p);
+            if tag.takes(o.as_ref(), mark.trim().chars().count()) {
+                return true;
+            }
+            let drawn = match &o {
+                Some(o) => format!("in a {} {:.1} x {:.1} letters high", o.kind.name(), o.w, o.h),
+                None => "lettered with no outline round it".to_string(),
+            };
+            left.push((
+                handle.hex(),
+                format!(
+                    "the {mark} on {sheet} is {drawn}, not in the legend's plumbing fixture tag ({}): another symbol's number, not a fixture's mark",
+                    tag.said()
+                ),
+            ));
+            false
+        })
+        .collect()
 }
 
 /// A plumbing fixture tag as [`plumbing_fixtures_in`] finds it: its mark, where it is lettered,

@@ -25,6 +25,7 @@ mod doortags;
 mod freestanding;
 mod heads;
 mod outline;
+mod storefront;
 mod swings;
 pub(crate) mod winframe;
 
@@ -195,6 +196,10 @@ const OPENING_TAG: &str = "opening:";
 const MARK_TAG: &str = "mark:";
 const FOUND_TAG: &str = "found:";
 const SILL_TAG: &str = "sill:";
+/// A built window that is a storefront assembly (`assembly:storefront`), and the mullions the plan
+/// draws in it (`mullions:<n>`, Q6904).
+const ASSEMBLY_TAG: &str = "assembly:";
+const MULLIONS_TAG: &str = "mullions:";
 const HEAD_TAG: &str = "head:";
 /// A window's frame (Q6828): its depth (inches), the plane it is set at, what it is by the
 /// documents (`derived` from a detail or an approved product, `inferred` from trade practice)
@@ -2077,6 +2082,9 @@ struct Leaf {
     /// How far above its level's floor the floor it serves stands (sheet units): 0 but for a
     /// mezzanine's opening re-hosted in the storey's full-height wall (Q6451).
     lift: f64,
+    /// A glazed opening built as a storefront assembly by its width (Q6904): the mullions the
+    /// plan draws in it. `None` for a window (a storefront by its mark is told by its mark).
+    storefront: Option<usize>,
 }
 
 /// How a window was found where it is (`found:` tag on the built element).
@@ -2277,6 +2285,7 @@ pub(crate) fn wall_with_window(a: Vec2, b: Vec2, t: f64, top: f64, cut: (f64, f6
         basis: None,
         at_tag: None,
         lift: 0.0,
+        storefront: None,
     };
     let pl = PlanLevel {
         walls: vec![wall],
@@ -2429,6 +2438,13 @@ impl PlanLevel {
                     extra.push(format!("{FOUND_TAG}{}", b.as_str()));
                     extra.extend(super::provenance::tags(b.made(), b.why()).into_iter().map(|t| t.value));
                 }
+                // A storefront assembly (by its width, its mark or its type's words, Q6904) and
+                // the mullions the plan draws in it.
+                if l.storefront.is_some() || self.frames.storefront(l.mark.as_deref()) || l.mark.as_deref().is_some_and(|m| storefront_mark(m, None))
+                {
+                    extra.push(format!("{ASSEMBLY_TAG}storefront"));
+                    extra.extend(l.storefront.map(|m| format!("{MULLIONS_TAG}{m}")));
+                }
                 // Above the floor it serves (a mezzanine's, for one re-hosted in the storey's wall).
                 extra.push(format!("{SILL_TAG}{}", lo - self.z0 - l.lift));
                 extra.push(format!("{HEAD_TAG}{}", hi - self.z0 - l.lift));
@@ -2518,7 +2534,7 @@ impl PlanLevel {
     /// none: the outside face), the outside or inside face, or the middle. A wall with walls
     /// beyond both faces, or neither, has no outside: the frame is centred and its basis says so.
     fn window_set(&self, l: &Leaf) -> (Vec2, f64, winframe::Frame) {
-        let mut f = self.frames.frame(l.mark.as_deref());
+        let mut f = self.frames.frame_as(l.mark.as_deref(), l.storefront.is_some());
         let (a, b) = l.frame.unwrap_or((l.a, l.b));
         let len = a.dist(b);
         let t = l.thickness.max(0.0);
@@ -4090,10 +4106,19 @@ fn plan_level_with(
     }
     // Openings: each cuts the wall it lies in (found here: their doors hold the walls they hang in).
     let mut ops = openings(d, &ents, &all_segs, k);
+    // The plan's lines by place, for glazing across gaps wider than an opening; the wall ends
+    // either side of such a storefront run hold their pieces as a door's jambs do (Q6904: the
+    // piers beside a 28' storefront are no stubs with a free end).
+    let glass = GlassIndex::new(&all_segs, WIDE_GLASS_CELL_FT * upf, storefront::rules().max_glazed_opening_ft * upf);
+    let storefront_ends = wide_glazed_ends(&pl.walls, &glass, (oz.max_ft * upf, storefront::rules().max_glazed_opening_ft * upf), k);
     // Pieces standing free inside the building, no end meeting another wall, the outside or a
     // door, small: the equipment, shelving or casework drawn there, no walls (Q6637).
-    let doors: Vec<Vec2> =
-        ops.iter().flat_map(|o| std::iter::once(o.at).chain(o.swing.iter().flat_map(|s| s.1))).chain(jambs.iter().copied()).collect();
+    let doors: Vec<Vec2> = ops
+        .iter()
+        .flat_map(|o| std::iter::once(o.at).chain(o.swing.iter().flat_map(|s| s.1)))
+        .chain(jambs.iter().copied())
+        .chain(storefront_ends)
+        .collect();
     let wc = super::wallcheck::rules();
     let sizes = freestanding::Sizes {
         max_side: wc.free_standing_max_ft * upf,
@@ -4430,6 +4455,7 @@ fn plan_level_with(
                     basis: None,
                     at_tag: None,
                     lift: 0.0,
+                    storefront: None,
                 });
                 doors += 1;
             }
@@ -4462,6 +4488,7 @@ fn plan_level_with(
                     mark: mark.filter(|_| window),
                     at_tag: None,
                     lift: 0.0,
+                    storefront: None,
                 });
             }
         }
@@ -4522,74 +4549,99 @@ fn plan_level_with(
             !in_corridor_air(&corridors, (*g0 + *g1) * 0.5, u.perp(), t)
         })
         .collect();
-    for i in 0..n {
-        let a = &pl.walls[i];
-        let la = a.a.dist(a.b);
-        if la <= 1e-9 {
-            continue;
-        }
-        // From either end of the piece: which end a face pair starts at is the pair's, not the
-        // line's, so the two pieces either side of an opening may both start at it, or both end
-        // there (Q6311: half a level's window openings were never looked at).
-        for (start, end) in [(a.a, a.b), (a.b, a.a)] {
-            let u = (end - start) * (1.0 / la);
-            for &j in gap_grid.at(end) {
-                if j >= n || i == j {
-                    continue;
-                }
-                let b = &pl.walls[j];
-                let lb = b.a.dist(b.b);
-                if lb <= 1e-9
-                    || u.cross((b.b - b.a) * (1.0 / lb)).abs() > 0.01
-                    || u.perp().dot(b.a - start).abs() > a.thickness.max(b.thickness) / 2.0
-                {
-                    continue;
-                }
-                // `b` starts past `a`'s end, with nothing of the line between.
-                let (b0, b1) = (u.dot(b.a - start).min(u.dot(b.b - start)), u.dot(b.a - start).max(u.dot(b.b - start)));
-                let gap = b0 - la;
-                if gap < min_gap || gap > max_gap || b1 <= la {
-                    continue;
-                }
-                let (g0, g1) = (end, end + u * gap);
-                // Each gap once (found from both its pieces when both point at it), on its own
-                // wall line: a wall lying face to face with this one has its own (Q6452).
-                let t = a.thickness.max(b.thickness);
-                if gaps.iter().any(|(_, x0, x1, xt, ..): &(usize, Vec2, Vec2, f64, bool, bool)| gap_found_again((*x0, *x1, *xt), (g0, g1), t, k)) {
-                    continue;
-                }
-                let gap_mid = end + u * (gap * 0.5);
-                let between = gap_grid.at(gap_mid).iter().any(|&kk| {
-                    kk < n && kk != i && kk != j && {
-                        let c = &pl.walls[kk];
-                        u.cross(c.b - c.a).abs() <= 0.01 * c.a.dist(c.b) && u.perp().dot(c.a - start).abs() <= a.thickness / 2.0 && {
-                            let (c0, c1) = (u.dot(c.a - start).min(u.dot(c.b - start)), u.dot(c.a - start).max(u.dot(c.b - start)));
-                            c1 > la + 1e-6 && c0 < b0 - 1e-6
-                        }
+    // Openings wider than the widest door or window opening (`openings.max_ft`) up to a
+    // storefront run's (Q6904): gaps too when glazing broken at a mullion is drawn across them
+    // (a 28' storefront between two wall ends is a storefront, never a gap left out).
+    let wide_max = storefront::rules().max_glazed_opening_ft * upf;
+    let wide_grid = (wide_max > max_gap).then(|| WallGrid::build(&pl.walls[..n], wide_max.max(max_thick)));
+    let passes: Vec<(&WallGrid, bool)> = std::iter::once((&gap_grid, false)).chain(wide_grid.as_ref().map(|g| (g, true))).collect();
+    let mut wide_glazed = 0usize;
+    for (grid, wide) in passes {
+        for i in 0..n {
+            let a = &pl.walls[i];
+            let la = a.a.dist(a.b);
+            if la <= 1e-9 {
+                continue;
+            }
+            // From either end of the piece: which end a face pair starts at is the pair's, not the
+            // line's, so the two pieces either side of an opening may both start at it, or both end
+            // there (Q6311: half a level's window openings were never looked at).
+            for (start, end) in [(a.a, a.b), (a.b, a.a)] {
+                let u = (end - start) * (1.0 / la);
+                for &j in grid.at(end) {
+                    if j >= n || i == j {
+                        continue;
                     }
-                });
-                if between {
-                    continue;
-                }
-                // Another wall running across the gap (a corridor's walls between two rooms'
-                // walls that happen to line up, a demising wall between two units' bath walls),
-                // or the gap in a corridor's air (two units' entry or bath walls lined up across
-                // it): no header spans it. A door swing hung there or the outside beyond it still
-                // make it a door or a window (Q6160). Between two walls crossing its line at its
-                // ends (a corridor between lined-up walls when the corridor wasn't traced): as in
-                // the corridor's air.
-                let corridor_air = in_corridor_air(&corridors, gap_mid, u.perp(), a.thickness);
-                let crossing = !corridor_air && gap_between_crossing_walls(&pl.walls[..n], i, j, g0, g1, a.thickness.max(b.thickness));
-                if crossing && crossing_gaps.len() < MAX_OBJECTS && !crossing_gaps.iter().any(|o| same_gap(*o, (g0, g1), k)) {
-                    crossing_gaps.push((g0, g1));
-                }
-                let in_air = corridor_air || crossing;
-                let no_header = in_air || gap_crossed(&pl.walls[..n], i, j, g0, g1);
-                if gaps.len() < MAX_OBJECTS {
-                    gaps.push((i, g0, g1, a.thickness, no_header, in_air));
+                    let b = &pl.walls[j];
+                    let lb = b.a.dist(b.b);
+                    if lb <= 1e-9
+                        || u.cross((b.b - b.a) * (1.0 / lb)).abs() > 0.01
+                        || u.perp().dot(b.a - start).abs() > a.thickness.max(b.thickness) / 2.0
+                    {
+                        continue;
+                    }
+                    // `b` starts past `a`'s end, with nothing of the line between.
+                    let (b0, b1) = (u.dot(b.a - start).min(u.dot(b.b - start)), u.dot(b.a - start).max(u.dot(b.b - start)));
+                    let gap = b0 - la;
+                    if b1 <= la || if wide { gap <= max_gap || gap > wide_max } else { gap < min_gap || gap > max_gap } {
+                        continue;
+                    }
+                    let (g0, g1) = (end, end + u * gap);
+                    // Each gap once (found from both its pieces when both point at it), on its own
+                    // wall line: a wall lying face to face with this one has its own (Q6452).
+                    let t = a.thickness.max(b.thickness);
+                    if gaps.iter().any(|(_, x0, x1, xt, ..): &(usize, Vec2, Vec2, f64, bool, bool)| gap_found_again((*x0, *x1, *xt), (g0, g1), t, k))
+                    {
+                        continue;
+                    }
+                    let gap_mid = end + u * (gap * 0.5);
+                    let between = grid.at(gap_mid).iter().any(|&kk| {
+                        kk < n && kk != i && kk != j && {
+                            let c = &pl.walls[kk];
+                            u.cross(c.b - c.a).abs() <= 0.01 * c.a.dist(c.b) && u.perp().dot(c.a - start).abs() <= a.thickness / 2.0 && {
+                                let (c0, c1) = (u.dot(c.a - start).min(u.dot(c.b - start)), u.dot(c.a - start).max(u.dot(c.b - start)));
+                                c1 > la + 1e-6 && c0 < b0 - 1e-6
+                            }
+                        }
+                    });
+                    if between {
+                        continue;
+                    }
+                    // A wide one only with glazing drawn across it, parted at a mullion at least (no
+                    // pane spans a storefront run).
+                    if wide {
+                        if glazing(&glass.near(g0, g1, t, k), g0, g1, t, k).is_none_or(|m| m == 0) {
+                            continue;
+                        }
+                        wide_glazed += 1;
+                    }
+                    // Another wall running across the gap (a corridor's walls between two rooms'
+                    // walls that happen to line up, a demising wall between two units' bath walls),
+                    // or the gap in a corridor's air (two units' entry or bath walls lined up across
+                    // it): no header spans it. A door swing hung there or the outside beyond it still
+                    // make it a door or a window (Q6160). Between two walls crossing its line at its
+                    // ends (a corridor between lined-up walls when the corridor wasn't traced): as in
+                    // the corridor's air.
+                    let corridor_air = in_corridor_air(&corridors, gap_mid, u.perp(), a.thickness);
+                    let crossing = !corridor_air && gap_between_crossing_walls(&pl.walls[..n], i, j, g0, g1, a.thickness.max(b.thickness));
+                    if crossing && crossing_gaps.len() < MAX_OBJECTS && !crossing_gaps.iter().any(|o| same_gap(*o, (g0, g1), k)) {
+                        crossing_gaps.push((g0, g1));
+                    }
+                    let in_air = corridor_air || crossing;
+                    let no_header = in_air || gap_crossed(&pl.walls[..n], i, j, g0, g1);
+                    if gaps.len() < MAX_OBJECTS {
+                        gaps.push((i, g0, g1, a.thickness, no_header, in_air));
+                    }
                 }
             }
         }
+    }
+    if wide_glazed > 0 {
+        notes.push(format!(
+            "{}: {wide_glazed} gaps in a wall line wider than an opening ({:.0}') with glazing drawn across them, parted at mullions, taken as openings (a storefront run, Q6904).",
+            level.name,
+            oz.max_ft
+        ));
     }
     // Each slot filled full height (found from either piece: filled once).
     let mut filled: Vec<(Vec2, Vec2)> = Vec::new();
@@ -4919,6 +4971,7 @@ fn plan_level_with(
                     basis: None,
                     at_tag: None,
                     lift: 0.0,
+                    storefront: None,
                 });
                 doors += 1;
             }
@@ -4974,6 +5027,10 @@ fn plan_level_with(
                     (true, Some((h, sl))) => (h, sl, if basis == WindowBasis::Glazing { WindowBasis::GlazingTypeHeights } else { basis }),
                     _ => (head, sill, basis),
                 };
+                // A glazed opening wider than a window unit is a storefront assembly (Q6904): the
+                // mullions the plan draws in it; one of no type stands on the floor.
+                let storefront = storefront::wide_enough(a.dist(b) / k).then(|| glazing(&glaze_segs, a, b, t, k).unwrap_or(0));
+                let sill = if storefront.is_some() && mark.is_none() && sill.is_none() { Some(0.0) } else { sill };
                 extra.push((a, b, z0, z0 + sill.unwrap_or(pl.sill)));
                 extra.push((a, b, z0 + head.unwrap_or(pl.head), top));
                 pl.leaves.push(Leaf {
@@ -4991,6 +5048,7 @@ fn plan_level_with(
                     basis: Some(basis),
                     at_tag: None,
                     lift: 0.0,
+                    storefront,
                 });
                 windows += 1;
             }
@@ -5201,6 +5259,7 @@ fn plan_level_with(
                     basis: Some(WindowBasis::TagOpenEnd),
                     at_tag: None,
                     lift: 0.0,
+                    storefront: None,
                 });
                 windows += 1;
                 open_ends += 1;
@@ -6306,6 +6365,7 @@ fn set_window(
         basis: Some(basis),
         at_tag: None,
         lift: 0.0,
+        storefront: None,
     });
     true
 }
@@ -6360,11 +6420,12 @@ fn window_types(spec: Option<&cadaddy_walk3d::BuildingSpec>, k: f64) -> Vec<(Str
 }
 
 /// The type a window `w` wide drawn with no tag is (Q6711): the scheduled type of its width
-/// (within [`TYPE_WIDTH_TOL_IN`]), the nearest; the first listed of two as near.
+/// (within `storefront.json` `type_width_tol_in`, 6": the plan's rough opening against the type's
+/// frame size, Q6904), the nearest; the first listed of two as near.
 fn type_of_width(types: &[(String, f64)], w: f64, k: f64) -> Option<String> {
     types
         .iter()
-        .filter(|(_, tw)| (tw - w).abs() <= TYPE_WIDTH_TOL_IN * k)
+        .filter(|(_, tw)| (tw - w).abs() <= storefront::rules().type_width_tol_in * k)
         .min_by(|a, b| (a.1 - w).abs().total_cmp(&(b.1 - w).abs()))
         .map(|(m, _)| m.clone())
 }
@@ -6386,10 +6447,6 @@ fn usual_type_heights(spec: Option<&cadaddy_walk3d::BuildingSpec>, types: &[(Str
     seen.iter().max_by(|a, b| a.1.cmp(&b.1)).map(|x| x.2)
 }
 
-/// How far (inches) a window drawn with no tag may be from a scheduled type's width and still be
-/// that type: a plan's opening is the type's rough opening give or take its frame's shims.
-const TYPE_WIDTH_TOL_IN: f64 = 3.0;
-
 /// Highest head or sill a schedule may give an opening above its floor, feet.
 const MAX_OPENING_FT: f64 = 40.0;
 
@@ -6402,6 +6459,17 @@ pub(crate) fn storefront_mark(mark: &str, row: Option<&cadaddy_walk3d::ScheduleR
         return true;
     }
     mark_with_prefix(mark, cadaddy_mepfix::wordrules::words("openings.storefront_mark_prefixes"))
+}
+
+/// Why a glazed opening with no storefront mark is a storefront assembly (rule data
+/// `storefront.json`, Q6904).
+pub(crate) fn storefront_rule_basis() -> String {
+    storefront::rules().storefront_basis.clone()
+}
+
+/// A storefront's frame length, feet ([`storefront::frame_lf`]), and why.
+pub(crate) fn storefront_frame_lf(width_ft: f64, height_ft: f64, mullions: usize) -> (f64, &'static str) {
+    (storefront::frame_lf(width_ft, height_ft, mullions), storefront::rules().frame_basis.as_str())
 }
 
 /// Whether `mark` is a window's or a storefront's by its prefix alone (`W5`, `W-2`, `SF1`; rule
@@ -6455,7 +6523,7 @@ impl WindowTally {
                 *t.by_basis.entry(b.as_str()).or_default() += 1;
             }
             let row = l.mark.as_deref().and_then(|m| spec.and_then(|sp| sp.schedule.row(m)));
-            if l.mark.as_deref().is_some_and(|m| storefront_mark(m, row)) {
+            if l.storefront.is_some() || l.mark.as_deref().is_some_and(|m| storefront_mark(m, row)) {
                 t.storefront += 1;
             }
         }
@@ -6539,44 +6607,93 @@ fn same_gap(a: (Vec2, Vec2), b: (Vec2, Vec2), k: f64) -> bool {
 /// most of the opening: one line, or the pieces of one pane line broken at its mullions (each a
 /// pane's width at least, Q6369). A bare gap has none (Q6293).
 fn glazed(segs: &[super::perceive::geometry::Seg], a: Vec2, b: Vec2, t: f64, k: f64) -> bool {
+    glazing(segs, a, b, t, k).is_some()
+}
+
+/// [`glazed`], and how many mullions the plan draws in it: `None` when no glazing is drawn.
+/// A pane line may be broken at its mullions into any number of pieces, however wide the opening
+/// (Q6904: a 15' storefront's pane lines stop at five mullions, each piece under a quarter of the
+/// opening): each break no wider than a mullion ([`storefront::Rules::mullion_break_max_in`]),
+/// and either a tick drawn across the frame at it or short beside the panes it parts (a dash's
+/// break is as long as a dash). Its mullions: those breaks and the ticks drawn across the frame
+/// inside the opening.
+fn glazing(segs: &[super::perceive::geometry::Seg], a: Vec2, b: Vec2, t: f64, k: f64) -> Option<usize> {
     let len = a.dist(b);
     if !(len.is_finite() && len > 1e-9) {
-        return false;
+        return None;
     }
     let u = (b - a) * (1.0 / len);
     let n = u.perp();
+    let rules = storefront::rules();
     // Strictly between the wall's faces (a face line running through is the wall, not glass).
     let band = (t / 2.0 - 0.25 * k).max(0.0);
     let reach = t + 2.0 * k;
     // The smallest piece of a pane line: a pane between mullions, not a dash.
     let piece = (GLAZING_PIECE * len).max(GLAZING_PIECE_MIN_IN * k);
-    // Each line in the opening: its offset from the wall's line and its stretch along the opening.
+    let (pane_min, ticked_min) = (GLAZING_PANE_MIN_IN * k, GLAZING_PIECE_MIN_IN * k);
+    let edge = 0.5 * ticked_min;
+    // Each line in the opening: its offset from the wall's line and its stretch along the opening;
+    // and the ticks across the frame inside it (where along).
     let mut pieces: Vec<(f64, f64, f64)> = Vec::new();
+    let mut ticks: Vec<f64> = Vec::new();
+    let mut whole = false;
     for sg in segs.iter().take(MAX_OBJECTS) {
         let d = sg.b - sg.a;
         let l = d.len();
-        if !(l.is_finite() && l >= piece.min(GLAZING_COVER * len)) || u.cross(d).abs() > 0.02 * l {
+        if !l.is_finite() || l <= 1e-9 {
             continue;
         }
         let (o0, o1) = (n.dot(sg.a - a), n.dot(sg.b - a));
+        let (p0, p1) = (u.dot(sg.a - a).min(u.dot(sg.b - a)), u.dot(sg.a - a).max(u.dot(sg.b - a)));
+        // A tick: square to the opening, no longer than the wall is deep and a little, across
+        // the frame (inside the wall's depth), inside the opening (not at a jamb).
+        if u.dot(d).abs() <= 0.1 * l && l >= 0.5 * k && l <= t + 2.0 * reach {
+            let m = (p0 + p1) / 2.0;
+            let (lo, hi) = (o0.min(o1), o0.max(o1));
+            if lo < t / 2.0 && hi > -t / 2.0 && m > edge && m < len - edge && ticks.len() < MAX_GLAZING_PIECES {
+                ticks.push(m);
+            }
+            continue;
+        }
+        if l < ticked_min.min(GLAZING_COVER * len) || u.cross(d).abs() > 0.02 * l {
+            continue;
+        }
         if o0.abs() >= band || o1.abs() >= band {
             continue;
         }
-        let (p0, p1) = (u.dot(sg.a - a).min(u.dot(sg.b - a)), u.dot(sg.a - a).max(u.dot(sg.b - a)));
         if p0 < -reach || p1 > len + reach {
             continue;
         }
         let (c0, c1) = (p0.max(0.0), p1.min(len));
         if c1 - c0 >= GLAZING_COVER * len {
-            return true;
+            whole = true;
         }
-        if c1 - c0 >= piece && pieces.len() < MAX_GLAZING_PIECES {
+        if c1 - c0 >= ticked_min && pieces.len() < MAX_GLAZING_PIECES {
             pieces.push(((o0 + o1) / 2.0, c0, c1));
         }
+    }
+    let tick_at = |x0: f64, x1: f64| ticks.iter().any(|m| *m >= x0 - k && *m <= x1 + k);
+    // The mullions: the breaks of the line found, and the ticks (each mullion once).
+    let mullions = |breaks: &[f64]| {
+        let mut at: Vec<f64> = breaks.iter().chain(&ticks).copied().filter(|m| m.is_finite()).collect();
+        at.sort_by(f64::total_cmp);
+        let mut n = 0usize;
+        let mut last = f64::NEG_INFINITY;
+        for m in at {
+            if m - last > rules.mullion_break_max_in * k {
+                n += 1;
+                last = m;
+            }
+        }
+        n.min(storefront::MAX_MULLIONS)
+    };
+    if whole {
+        return Some(mullions(&[]));
     }
     // The pieces of one pane line (the same offset, within a quarter inch) together.
     pieces.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.total_cmp(&y.1)));
     let tol = 0.25 * k;
+    let (break_max, share) = (rules.mullion_break_max_in * k, rules.mullion_break_share);
     let mut i = 0;
     while i < pieces.len() {
         let Some(&(off, ..)) = pieces.get(i) else { break };
@@ -6584,8 +6701,9 @@ fn glazed(segs: &[super::perceive::geometry::Seg], a: Vec2, b: Vec2, t: f64, k: 
         i += line.len().max(1);
         let mut line = line;
         line.sort_by(|x, y| x.0.total_cmp(&y.0));
+        // Pieces a pane's width at least, wherever they are (Q6369).
         let (mut covered, mut to) = (0.0f64, f64::NEG_INFINITY);
-        for (c0, c1) in line {
+        for &(c0, c1) in line.iter().filter(|(c0, c1)| c1 - c0 >= piece) {
             let from = c0.max(to);
             if c1 > from {
                 covered += c1 - from;
@@ -6593,16 +6711,159 @@ fn glazed(segs: &[super::perceive::geometry::Seg], a: Vec2, b: Vec2, t: f64, k: 
             to = to.max(c1);
         }
         if covered >= GLAZING_COVER * len {
-            return true;
+            return Some(mullions(&[]));
+        }
+        // One run of panes parted at mullions (Q6904): each break a mullion's.
+        let mut run: Option<(f64, f64, f64, Vec<f64>)> = None;
+        for &(c0, c1) in &line {
+            run = match run.take() {
+                None => Some((c0, c1, c1 - c0, Vec::new())),
+                Some((s, e, last, mut breaks)) => {
+                    let gap = c0 - e;
+                    let this = c1 - c0;
+                    if gap <= tol {
+                        Some((s, e.max(c1), this, breaks))
+                    } else {
+                        let ticked = tick_at(e, c0);
+                        let short = gap <= share * last.min(this) && last >= pane_min && this >= pane_min;
+                        if gap <= break_max && (ticked || short) {
+                            if breaks.len() < storefront::MAX_MULLIONS {
+                                breaks.push((e + c0) / 2.0);
+                            }
+                            Some((s, e.max(c1), this, breaks))
+                        } else {
+                            if e - s >= GLAZING_COVER * len {
+                                return Some(mullions(&breaks));
+                            }
+                            Some((c0, c1, this, Vec::new()))
+                        }
+                    }
+                }
+            };
+        }
+        if let Some((s, e, _, breaks)) = run
+            && e - s >= GLAZING_COVER * len
+        {
+            return Some(mullions(&breaks));
         }
     }
-    false
+    None
+}
+
+/// The cells (feet) the plan's lines are indexed by when looking for glazing across a gap wider
+/// than an opening (Q6904).
+const WIDE_GLASS_CELL_FT: f64 = 10.0;
+
+/// The plan's lines by the cells they cross (built on first use), for the glazing across gaps
+/// wider than an opening (Q6904): a whole level's lines are looked at once per gap otherwise.
+struct GlassIndex<'a> {
+    segs: &'a [super::perceive::geometry::Seg],
+    cell: f64,
+    longest: f64,
+    cells: std::cell::OnceCell<HashMap<(i64, i64), Vec<usize>>>,
+}
+
+impl<'a> GlassIndex<'a> {
+    fn new(segs: &'a [super::perceive::geometry::Seg], cell: f64, longest: f64) -> Self {
+        Self { segs, cell: cell.max(1.0), longest, cells: std::cell::OnceCell::new() }
+    }
+
+    fn at(&self, p: Vec2) -> (i64, i64) {
+        ((p.x / self.cell).floor() as i64, (p.y / self.cell).floor() as i64)
+    }
+
+    /// The lines by the gap `g0`–`g1` of a wall `t` thick (`k` units per inch).
+    fn near(&self, g0: Vec2, g1: Vec2, t: f64, k: f64) -> Vec<super::perceive::geometry::Seg> {
+        let cells = self.cells.get_or_init(|| {
+            let mut m: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+            for (si, sg) in self.segs.iter().enumerate().take(MAX_OBJECTS) {
+                let l = sg.a.dist(sg.b);
+                if !(l.is_finite() && l <= self.longest * 1.1 + self.cell) {
+                    continue;
+                }
+                let ((x0, y0), (x1, y1)) =
+                    (self.at(Vec2::new(sg.a.x.min(sg.b.x), sg.a.y.min(sg.b.y))), self.at(Vec2::new(sg.a.x.max(sg.b.x), sg.a.y.max(sg.b.y))));
+                if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > MAX_GLASS_CELLS {
+                    continue;
+                }
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        m.entry((x, y)).or_default().push(si);
+                    }
+                }
+            }
+            m
+        });
+        let pad = t.max(0.0) + 4.0 * k;
+        let ((x0, y0), (x1, y1)) =
+            (self.at(Vec2::new(g0.x.min(g1.x) - pad, g0.y.min(g1.y) - pad)), self.at(Vec2::new(g0.x.max(g1.x) + pad, g0.y.max(g1.y) + pad)));
+        let mut ids: Vec<usize> = Vec::new();
+        if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) <= MAX_GLASS_CELLS {
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    ids.extend(cells.get(&(x, y)).into_iter().flatten().copied());
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter().filter_map(|si| self.segs.get(si).cloned()).collect()
+    }
+}
+
+/// Most cells one line or one gap looks at in a [`GlassIndex`].
+const MAX_GLASS_CELLS: i64 = 400;
+
+/// The ends of the wall pieces either side of a gap in their line wider than an opening
+/// (`max_gap`) and up to a storefront run (`wide_max`), that glazing parted at a mullion at least
+/// spans ([`glazing`], Q6904). `k`: units per inch.
+fn wide_glazed_ends(walls: &[PlanWall], glass: &GlassIndex, (max_gap, wide_max): (f64, f64), k: f64) -> Vec<Vec2> {
+    let mut out = Vec::new();
+    if !(wide_max.is_finite() && max_gap.is_finite() && wide_max > max_gap) {
+        return out;
+    }
+    let n = walls.len().min(10_000);
+    let Some(walls) = walls.get(..n) else { return out };
+    let grid = WallGrid::build(walls, wide_max);
+    for (i, a) in walls.iter().enumerate() {
+        let la = a.a.dist(a.b);
+        if !(la.is_finite() && la > 1e-9) {
+            continue;
+        }
+        for (start, end) in [(a.a, a.b), (a.b, a.a)] {
+            let u = (end - start) * (1.0 / la);
+            for &j in grid.at(end) {
+                let Some(b) = walls.get(j).filter(|_| j != i) else { continue };
+                let lb = b.a.dist(b.b);
+                if !(lb.is_finite() && lb > 1e-9)
+                    || u.cross((b.b - b.a) * (1.0 / lb)).abs() > 0.01
+                    || u.perp().dot(b.a - start).abs() > a.thickness.max(b.thickness) / 2.0
+                {
+                    continue;
+                }
+                let (b0, b1) = (u.dot(b.a - start).min(u.dot(b.b - start)), u.dot(b.a - start).max(u.dot(b.b - start)));
+                let gap = b0 - la;
+                if b1 <= la || gap <= max_gap || gap > wide_max {
+                    continue;
+                }
+                let (g0, g1) = (end, end + u * gap);
+                let t = a.thickness.max(b.thickness);
+                if out.len() < MAX_OBJECTS && glazing(&glass.near(g0, g1, t, k), g0, g1, t, k).is_some_and(|m| m > 0) {
+                    out.push(g0);
+                    out.push(g1);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A pane line broken at mullions: each piece covers at least this share of the opening …
 const GLAZING_PIECE: f64 = 0.25;
-/// … and at least this (inches).
+/// … and at least this (inches); a pane parted from the next by a break with no tick drawn
+/// across it is at least [`GLAZING_PANE_MIN_IN`] wide (Q6904).
 const GLAZING_PIECE_MIN_IN: f64 = 6.0;
+const GLAZING_PANE_MIN_IN: f64 = 12.0;
 /// Most pieces of glazing weighed in one opening (hostile drawings).
 const MAX_GLAZING_PIECES: usize = 256;
 
@@ -6844,6 +7105,8 @@ const FRAME_SILL_IN: f64 = 6.0;
 
 /// Most pairs looked at as a window's frame across a gap (a level; hostile drawings).
 const MAX_FRAME_CANDIDATES: usize = 200_000;
+/// Most rounds a frame broken at its mullions is followed along (Q6904).
+const MAX_FRAME_RUN: usize = 64;
 
 /// Which of the pairs `cands` (faces in `faces`) are a window drawn across a gap in a wall, not a
 /// wall bridging it (Q6424). A window's gap: a pair of `cands` lies between the ends of two of the
@@ -6874,6 +7137,7 @@ fn frames_in_gaps(
     }
     let (reach, tol, sill) = (FRAME_REACH_IN * k, 0.5 * k, FRAME_SILL_IN * k);
     let longest = max_gap + 2.0 * reach;
+    let (break_max, wide_max) = (storefront::rules().mullion_break_max_in * k, (storefront::rules().max_glazed_opening_ft * 12.0 * k).max(max_gap));
     let seg_len = |i: usize| faces.get(i).map(|s| s.a.dist(s.b));
     // A pair no longer than an opening, nor are its faces.
     let short = |p: &super::perceive::geometry::Pair| {
@@ -6942,9 +7206,79 @@ fn frames_in_gaps(
         // thickness, host) — before its start, and past its end.
         type Side = Option<(f64, f64, f64, usize)>;
         let (mut before, mut after): (Side, Side) = (None, None);
+        // A frame broken at its mullions (Q6904): the pairs in line with it (its offset and
+        // depth), each a mullion's break from the next, are one frame, its walls at the run's
+        // ends: (start, end) along it.
+        let (mut cs, mut ce) = (0.0f64, len);
+        // A joint at `j` (along it) is a mullion's: a pane line between the frame's faces, at
+        // one offset, runs up to it on one side and on from it on the other (a pier between two
+        // windows has no pane line through it).
+        let pane_across = |j: f64| -> bool {
+            let at = c.c0 + u * j;
+            let r = Vec2::new(break_max + cell, break_max + cell);
+            let band = (c.thickness / 2.0 - 0.25 * k).max(0.0);
+            let (mut left, mut right): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+            for li in near(&line_cells, at - r, at + r) {
+                let Some(sg) = lines.get(li) else { continue };
+                let d = sg.b - sg.a;
+                let l = d.len();
+                if !(l.is_finite() && l > 1e-9) || u.cross(d).abs() > 0.02 * l {
+                    continue;
+                }
+                let (o0, o1) = (n.dot(sg.a - c.c0), n.dot(sg.b - c.c0));
+                if o0.abs() >= band || o1.abs() >= band {
+                    continue;
+                }
+                let (p0, p1) = (u.dot(sg.a - c.c0).min(u.dot(sg.b - c.c0)), u.dot(sg.a - c.c0).max(u.dot(sg.b - c.c0)));
+                let off = (o0 + o1) / 2.0;
+                if p0 < j - 6.0 * k && p1 > j + 6.0 * k {
+                    left.push(off);
+                    right.push(off);
+                    continue;
+                }
+                if p1 >= j - break_max - tol && p1 <= j + break_max && p0 < j - 6.0 * k {
+                    left.push(off);
+                }
+                if p0 <= j + break_max + tol && p0 >= j - break_max && p1 > j + 6.0 * k {
+                    right.push(off);
+                }
+            }
+            left.iter().any(|a| right.iter().any(|b| (a - b).abs() <= 0.25 * k))
+        };
+        for _ in 0..MAX_FRAME_RUN {
+            let pad = Vec2::new(break_max + longest / 2.0 + cell, break_max + longest / 2.0 + cell);
+            let (p, q) = (c.c0 + u * cs, c.c0 + u * ce);
+            let (lo, hi) = (Vec2::new(p.x.min(q.x), p.y.min(q.y)) - pad, Vec2::new(p.x.max(q.x), p.y.max(q.y)) + pad);
+            let mut grew = false;
+            for di in near(&cand_cells, lo, hi) {
+                let Some(dp) = cands.get(di) else { continue };
+                let dl = dp.c0.dist(dp.c1);
+                if !(dl.is_finite() && dl > 1e-9)
+                    || u.cross((dp.c1 - dp.c0) * (1.0 / dl)).abs() > 0.02
+                    || n.dot(dp.c0 - c.c0).abs() > tol
+                    || (dp.thickness - c.thickness).abs() > tol
+                {
+                    continue;
+                }
+                let (d0, d1) = (u.dot(dp.c0 - c.c0).min(u.dot(dp.c1 - c.c0)), u.dot(dp.c0 - c.c0).max(u.dot(dp.c1 - c.c0)));
+                if d1 > ce + tol && d0 > cs && d0 <= ce + break_max && pane_across((ce + d0.max(ce - tol)) / 2.0) {
+                    ce = d1;
+                    grew = true;
+                }
+                if d0 < cs - tol && d1 < ce && d1 >= cs - break_max && pane_across((cs + d1.min(cs + tol)) / 2.0) {
+                    cs = d0;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let broken = cs < -tol || ce > len + tol;
         let r = Vec2::new(reach + cell, reach + cell);
-        let mut by: Vec<usize> = near(&host_cells, c.c0 - r, c.c0 + r);
-        by.extend(near(&host_cells, c.c1 - r, c.c1 + r));
+        let (from, to) = (c.c0 + u * cs, c.c0 + u * ce);
+        let mut by: Vec<usize> = near(&host_cells, from - r, from + r);
+        by.extend(near(&host_cells, to - r, to + r));
         for hi in by {
             let Some(h) = hosts.get(hi) else { continue };
             let hl = h.c0.dist(h.c1);
@@ -6962,15 +7296,16 @@ fn frames_in_gaps(
                 Some(x) if x.2 >= h.thickness => Some(x),
                 _ => Some((end, off, h.thickness, hi)),
             };
-            if s1.abs() <= reach && s0 < -reach {
+            if (s1 - cs).abs() <= reach && s0 < cs - reach {
                 before = pick(before, s1);
-            } else if (s0 - len).abs() <= reach && s1 > len + reach {
+            } else if (s0 - ce).abs() <= reach && s1 > ce + reach {
                 after = pick(after, s0);
             }
         }
         let (Some((g0, off0, t0, h0)), Some((g1, off1, t1, h1))) = (before, after) else { continue };
         let gap = g1 - g0;
-        if gap < min_gap || gap > max_gap {
+        // A frame parted at mullions may span a storefront run, wider than an opening.
+        if gap < min_gap || gap > if broken { wide_max } else { max_gap } {
             continue;
         }
         // Both faces wholly within the gap's extent.
@@ -6989,7 +7324,7 @@ fn frames_in_gaps(
         let pad = Vec2::new(t + reach, t + reach);
         let (lo, hi) = (Vec2::new(a.x.min(b.x), a.y.min(b.y)) - pad, Vec2::new(a.x.max(b.x), a.y.max(b.y)) + pad);
         let here: Vec<super::perceive::geometry::Seg> = near(&line_cells, lo, hi).into_iter().filter_map(|i| lines.get(i).cloned()).collect();
-        if glazed(&here, a, b, t, k) {
+        if glazing(&here, a, b, t, k).is_some_and(|mullions| gap <= max_gap || mullions > 0) {
             if let Some(x) = pieces.get_mut(ci) {
                 *x = true;
             }
@@ -9318,6 +9653,82 @@ mod tests {
         assert_eq!(windows, 0, "{notes:?}");
     }
 
+    /// Q6904: a pane line broken at its mullions into pieces each under a quarter of the
+    /// opening (a 15' storefront of five bays) is glazing, however many the mullions; ticked
+    /// breaks and short breaks count as mullions, dashes (breaks as long as a dash) don't.
+    #[test]
+    fn a_pane_line_parted_at_mullions_is_glazing_however_wide() {
+        use super::super::perceive::geometry::Seg;
+        let seg = |a: (f64, f64), b: (f64, f64)| Seg {
+            a: Vec2::new(a.0 * 12.0, a.1 * 12.0),
+            b: Vec2::new(b.0 * 12.0, b.1 * 12.0),
+            layer: "A-GLAZ".into(),
+            outline_width: f64::INFINITY,
+            unit_run: false,
+            weight: 0,
+        };
+        // Pieces between mullions every 3' along 0–15', broken `brk` inches, with ticks or not.
+        let parted = |brk: f64, ticks: bool| -> Vec<Seg> {
+            let mut v = Vec::new();
+            let mut from = 0.0;
+            for m in 1..=4 {
+                let at = 3.0 * f64::from(m);
+                v.push(seg((from, 0.0), (at - brk / 24.0, 0.0)));
+                if ticks {
+                    v.push(seg((at, -0.15), (at, 0.15)));
+                }
+                from = at + brk / 24.0;
+            }
+            v.push(seg((from, 0.0), (15.0, 0.0)));
+            v
+        };
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(180.0, 0.0));
+        assert_eq!(glazing(&parted(2.0, true), a, b, 6.0, 1.0), Some(4), "ticked mullions");
+        assert_eq!(glazing(&parted(2.0, false), a, b, 6.0, 1.0), Some(4), "2\" breaks between 3' panes");
+        assert_eq!(glazing(&parted(10.0, true), a, b, 6.0, 1.0), None, "a break wider than a mullion");
+        // One line drawn through with mullion ticks across it.
+        let mut through = vec![seg((0.0, 0.0), (15.0, 0.0))];
+        through.extend((1..=4).map(|m| seg((3.0 * f64::from(m), -0.15), (3.0 * f64::from(m), 0.15))));
+        assert_eq!(glazing(&through, a, b, 6.0, 1.0), Some(4));
+        assert_eq!(glazing(&through[..1], a, b, 6.0, 1.0), Some(0));
+        // Dashes: 12" dashes, 6" breaks.
+        let dashes: Vec<Seg> = (0..10).map(|i| seg((1.5 * f64::from(i), 0.0), (1.5 * f64::from(i) + 1.0, 0.0))).collect();
+        assert_eq!(glazing(&dashes, a, b, 6.0, 1.0), None);
+        // A plan: the 15' gap in the room's south wall parted at mullions is a window (before,
+        // its pieces were each under the quarter of the opening a piece had to be: an open hole).
+        let mut glass = Vec::new();
+        let mut from = 2.5;
+        for m in 1..=4 {
+            let at = 2.5 + 3.0 * f64::from(m);
+            glass.push(("A-GLAZ", line_ft((from, 0.25), (at - 1.0 / 12.0, 0.25))));
+            glass.push(("A-GLAZ", line_ft((at, 0.15), (at, 0.35))));
+            from = at + 1.0 / 12.0;
+        }
+        glass.push(("A-GLAZ", line_ft((from, 0.25), (17.5, 0.25))));
+        let (pl, notes) = plan_room(&[(2.5, 17.5)], &[], glass, &|_| {});
+        assert_eq!(windows_of(&pl), [(180.0, Some("glazing"))], "{notes:?}");
+        assert!(pl.window_tally.open_holes.is_empty(), "{notes:?}");
+        assert_eq!(pl.window_tally.storefront, 1, "wider than 8': a storefront assembly");
+        let l = pl.leaves.iter().find(|l| l.window);
+        assert_eq!(l.and_then(|l| l.storefront), Some(4), "its four mullions");
+        assert_eq!(l.and_then(|l| l.sill), Some(0.0), "a storefront of no type stands on the floor");
+    }
+
+    /// Q6904: glazing with no tag is the scheduled type whose width is nearest within 6" (a
+    /// 13'-10" opening is the 13'-6" type, not left untyped as at 3"), the type's heights.
+    #[test]
+    fn untagged_glazing_takes_the_nearest_type_within_six_inches() {
+        let glass = vec![("A-GLAZ", line_ft((2.0, 0.25), (15.0 + 10.0 / 12.0, 0.25))), ("A-GLAZ", line_ft((9.0, 0.15), (9.0, 0.35)))];
+        let sp = window_spec(&[("T-1", 162.0, ""), ("T-2", 214.0, ""), ("T-3", 172.0, "")]);
+        let (pl, notes) = plan_room_with(&[(2.0, 15.0 + 10.0 / 12.0)], &[], glass, &|_| {}, Some(sp));
+        let got: Vec<(f64, Option<String>)> = pl.leaves.iter().filter(|l| l.window).map(|l| (l.a.dist(l.b).round(), l.mark.clone())).collect();
+        assert_eq!(got, [(166.0, Some("T-1".into()))], "{notes:?}");
+        // Farther than 6" from every type: untyped.
+        let glass = vec![("A-GLAZ", line_ft((2.0, 0.25), (16.5, 0.25)))];
+        let (pl, notes) = plan_room_with(&[(2.0, 16.5)], &[], glass, &|_| {}, Some(window_spec(&[("T-1", 162.0, ""), ("T-2", 214.0, "")])));
+        assert_eq!(pl.leaves.iter().filter(|l| l.window).map(|l| l.mark.clone()).collect::<Vec<_>>(), [None], "{notes:?}");
+    }
+
     #[test]
     fn a_window_tag_marks_its_gap_and_its_width_stands_for_the_typical_ones() {
         // Two 4' gaps in the south wall, one tagged W5 outside it; a 6' gap in the north wall.
@@ -9715,6 +10126,7 @@ mod tests {
             basis: None,
             at_tag: None,
             lift: 0.0,
+            storefront: None,
         };
         assert!(swing_hangs_a_door(&sw, &[door(Vec2::new(30.0, 30.0), Vec2::new(60.0, 30.0), 7)], k));
         assert!(swing_hangs_a_door(&sw, &[door(Vec2::new(0.0, -0.9), Vec2::new(36.0, -0.9), 9)], k));
@@ -10832,6 +11244,7 @@ mod tests {
             basis: window.then_some(WindowBasis::Glazing),
             at_tag: None,
             lift: 0.0,
+            storefront: None,
         }
     }
 

@@ -1663,6 +1663,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     let (found_schedule, schedule_pages) = find_plumbing_schedule(s.doc()?, job);
     // The rough-in table beside it: what sizes a fixture's waste and vent filled in.
     let rough_in = found_schedule.as_ref().map(|(_, page, _)| rough_in_table(job, page)).unwrap_or_default();
+    // The fixtures' tag as the plumbing legend draws it, where the schedule marks them with bare
+    // numbers or letters other symbols share (Q6893).
+    let fixture_tag = match &found_schedule {
+        Some((sch, page, sheet)) => fixture_tag_legend(s.doc()?, job, sch, page, sheet),
+        None => None,
+    };
+    if let Some(t) = &fixture_tag {
+        progress_line(&format!("  plumbing fixture tag the legend draws: {}", t.said()));
+    }
     let mut schedule = found_schedule.map(|(sch, _, _)| sch);
     let schedule_read = schedule.is_some();
     let mut fixtures_read = match &schedule {
@@ -1825,14 +1834,19 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // Where each plumbing fixture went: onto the fixture the architectural plan draws, or left at
     // its tag (recorded on the model's fixtures once they are in it).
     let mut fixture_fits: Vec<super::fixturefit::Fit> = Vec::new();
+    // The plumbing plans' fixture tags read, by mark: what each mark's fixtures came to (Q6893).
+    let mut tags_by_mark: BTreeMap<String, usize> = BTreeMap::new();
     if let Some(sch) = &schedule {
         // The schedule's own rows: the plan tags' fixtures are the devices stage's already (Q6916).
         let read_rows = cadaddy_mepfix::fixture_schedule::FixtureSchedule {
             rows: sch.rows.iter().filter(|r| !prefix_rows.basis.contains_key(&r.tag)).cloned().collect(),
             ..sch.clone()
         };
-        let (fixtures, left) =
-            if read_rows.rows.is_empty() { (Vec::new(), Vec::new()) } else { plumbing_fixtures_in(s.doc()?, job, &read_rows, &sheet_views) };
+        let (fixtures, left) = if read_rows.rows.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            plumbing_fixtures_in(s.doc()?, job, &read_rows, &sheet_views, fixture_tag.as_ref())
+        };
         progress_line(&format!(
             "  plumbing fixture schedule: {} tags; fixtures the plumbing plans tag: {}; tags that are no fixture (in a riser, isometric, schedule or detail view; a keynote's marker): {}",
             read_rows.rows.len(),
@@ -1841,6 +1855,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         ));
         fixtures_read = format!("{fixtures_read}; the plumbing plans ({} sheets) tag {} of them", plumbing_sheets(job).len(), fixtures.len());
         for f in &fixtures {
+            *tags_by_mark.entry(f.tag.clone()).or_default() += 1;
             fate(job, &f.handle, MarkFate::object("plumbing fixture", &format!("a tag the plumbing fixture schedule lists ({})", f.tag)));
         }
         for (handle, why) in &left {
@@ -2026,6 +2041,42 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         &format!("{n} devices land more than {OUTSIDE_SHELL_FT} ft outside their storey's walls and off its plan (site lighting, or a sheet placed wrong); they are not in the model"),
                         2,
                         vec!["Check those sheets' registration onto the plans".into()],
+                        None,
+                        false,
+                    );
+                }
+                // A plumbing fixture whose tag lands outside the building is misplaced (a number
+                // read off a table or a site plan, its sheet placed wrong): flagged, never built
+                // out there (Q6893).
+                let mut outside_fixtures: BTreeMap<String, usize> = BTreeMap::new();
+                let out: Vec<_> = out
+                    .into_iter()
+                    .filter(|dv| {
+                        if dv.kind != "plumbing fixture" || !outside_shell(shells.as_deref().unwrap_or(&[]), &dv.level, dv.at, upf_dev) {
+                            return true;
+                        }
+                        let why = format!(
+                            "its tag {} lands more than {OUTSIDE_SHELL_FT} ft outside its storey's walls: a fixture's tag maps inside the building, so this one is misplaced (read off a table, a site plan, or its sheet placed wrong)",
+                            dv.tag
+                        );
+                        fate(job, &dv.handle, MarkFate::left_out("plumbing fixture", super::inventory::NOT_BUILT, &why));
+                        *outside_fixtures.entry(dv.tag.clone()).or_default() += 1;
+                        false
+                    })
+                    .collect();
+                if !outside_fixtures.is_empty() {
+                    let n: usize = outside_fixtures.values().sum();
+                    progress_line(&format!(
+                        "  plumbing fixtures whose tags land outside the building (more than {OUTSIDE_SHELL_FT}' past its storey's shell), left out: {n} {outside_fixtures:?}"
+                    ));
+                    job.add_finding(
+                        StageName::BimBuild,
+                        "Plumbing fixtures outside the building",
+                        &format!(
+                            "{n} plumbing fixture tags land more than {OUTSIDE_SHELL_FT} ft outside their storey's walls (by mark: {outside_fixtures:?}); a fixture is inside the building, so they are not built there"
+                        ),
+                        2,
+                        vec!["Check the plumbing sheets' registration onto the plans, and whether those marks are fixture tags".into()],
                         None,
                         false,
                     );
@@ -2453,8 +2504,10 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     }
                     fixture_fits = rep.fits;
                     // A bare number with no fixture drawn beside it, where its level's plans draw
-                    // them, is a note's number (Q6705).
-                    let notes = numbered_marks_off_fixtures(&out, &fixture_fits, rules.reach_ft);
+                    // them, is a note's number (Q6705): unless it is drawn in the fixture tag the
+                    // legend shows, which says it is a fixture's whether or not the architectural
+                    // plan draws one there (Q6893: a sink the architect left off is still tagged).
+                    let notes = if fixture_tag.is_some() { Vec::new() } else { numbered_marks_off_fixtures(&out, &fixture_fits, rules.reach_ft) };
                     if !notes.is_empty() {
                         let gone: BTreeSet<usize> = notes.iter().map(|(i, _)| *i).collect();
                         for (i, why) in &notes {
@@ -2508,6 +2561,21 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             }
             _ => all_devices.clone(),
         };
+        // Per mark: the tags the plumbing plans print, and the fixtures that came of them (Q6893).
+        if !tags_by_mark.is_empty() {
+            let mut placed: BTreeMap<String, usize> = BTreeMap::new();
+            for dv in devices.iter().filter(|dv| dv.kind == "plumbing fixture") {
+                *placed.entry(dv.tag.clone()).or_default() += 1;
+            }
+            let mut marks: Vec<&String> = tags_by_mark.keys().chain(placed.keys()).collect();
+            marks.sort_by(|a, b| (a.len(), a.as_str()).cmp(&(b.len(), b.as_str())));
+            marks.dedup();
+            let per: Vec<String> = marks
+                .iter()
+                .map(|m| format!("{m}: {} -> {}", tags_by_mark.get(*m).copied().unwrap_or(0), placed.get(*m).copied().unwrap_or(0)))
+                .collect();
+            progress_line(&format!("  plumbing fixtures by mark (tags read -> placed): {}", per.join(", ")));
+        }
         // A stamped room's circuits are its own (a guest room's own panel, in the room's wall):
         // their routes in the room, where the sheet's reading can't put them.
         if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
@@ -2911,8 +2979,19 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 s.doc_mut()?.building_spec = Some(sp.to_json()).into();
             }
         }
+        // The fittings a plumbing note asks for at every stack, one a stack (Q6919): after the
+        // stacks and the devices are in the model.
+        let stack_fittings = if placed_now.is_ok() {
+            stack_fittings_step(s, job, schedule.as_ref()).unwrap_or_else(|e| json!({"error": e.to_string()}))
+        } else {
+            Value::Null
+        };
+        if !stack_fittings.is_null() {
+            progress_line(&format!("  fittings at the stack bases a plumbing note asks for: {stack_fittings}"));
+        }
         match placed_now {
             Ok(mut v) => {
+                v["stack_fittings"] = stack_fittings;
                 // What the devices stage read and the model doesn't hold, and what typical-room
                 // plans added: read = inserted + not placed - stamped.
                 v["not_placed"] = json!(counts.0);
@@ -3180,6 +3259,62 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 &unvented.join("; "),
                 2,
                 vec!["Route each one's vent on the mechanical plans, or confirm it is a vent-free appliance".into()],
+                None,
+                false,
+            );
+        }
+    }
+    // Each duct that ends at an outside wall ends in its termination (Q6918): a wall cap, dryer
+    // vent hood or intake hood on the outside face, centred on the duct, its product as the note
+    // at its end or its fan's schedule row names it, else the usual one for what it carries
+    // (inferred, with its basis). After the shells are in the spec: the faces are theirs.
+    if let Ok((mut sp, true)) = super::bspec::current(s, "bim_build") {
+        let capped = super::ductcaps::cap_ends(&mut sp);
+        let n = |k: &str| capped.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let listed = |k: &str| capped.get(k).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        if n("ends_at_outside") > 0 || n("typical_copies_dropped") > 0 || listed("notes_at_no_wall") {
+            s.doc_mut()?.building_spec = Some(sp.to_json()).into();
+        }
+        progress_line(&format!("  duct terminations at outside walls: {capped}"));
+        if n("inferred") > 0 {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!("Duct terminations inferred: {} of {} duct end(s) at outside walls", n("inferred"), n("ends_at_outside")),
+                "Each exhaust, dryer or outside-air duct ending at an outside wall gets its termination on the outside face (a wall cap with backdraft damper, a dryer vent hood, an intake hood); where no note at its end and no schedule row names the product, the usual one for what the duct carries is built, marked inferred with its basis",
+                1,
+                vec!["Check each inferred termination's product against the mechanical keynotes, the fan schedule and the specifications".into()],
+                None,
+                false,
+            );
+        }
+        let unseated: Vec<String> = capped
+            .get("notes_at_no_wall")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        if !unseated.is_empty() {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!("{} keynoted duct termination(s) at no outside wall", unseated.len()),
+                &unseated.iter().take(20).cloned().collect::<Vec<_>>().join("; "),
+                2,
+                vec!["Check which duct each note's marker points at and that the duct reaches the outside wall on the mechanical plan".into()],
+                None,
+                false,
+            );
+        }
+        let open: Vec<String> = capped
+            .get("open")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        if !open.is_empty() {
+            job.add_finding(
+                StageName::BimBuild,
+                &format!("{} duct end(s) at outside walls with no termination", open.len()),
+                &open.iter().take(20).cloned().collect::<Vec<_>>().join("; "),
+                2,
+                vec!["Say what each duct carries (its system on the mechanical plans) or key its termination".into()],
                 None,
                 false,
             );

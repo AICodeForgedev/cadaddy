@@ -285,7 +285,7 @@ fn box_dist(p: P, lo: P, hi: P) -> f64 {
 }
 
 /// The storey's footprint: its shell boxes (`[x0, y0, x1, y1]`), else the box round its walls.
-fn footprint(sp: &BuildingSpec, level: &str) -> Vec<[f64; 4]> {
+pub(crate) fn footprint(sp: &BuildingSpec, level: &str) -> Vec<[f64; 4]> {
     let ok = |b: &[f64; 4]| b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1];
     if let Some(boxes) = sp.shells.iter().find(|(k, _)| k.trim().eq_ignore_ascii_case(level.trim())).map(|(_, v)| v) {
         let b: Vec<[f64; 4]> = boxes.iter().filter(|b| ok(b)).take(10_000).copied().collect();
@@ -311,7 +311,7 @@ fn footprint(sp: &BuildingSpec, level: &str) -> Vec<[f64; 4]> {
 /// The nearest point of the footprint's outside face to `p` within `reach` (plan units), and
 /// its outward direction: a point on a box's edge whose outward ray meets no box (an edge inside
 /// the footprint, or facing a wing of the building across a court, is no outside face).
-fn nearest_outside(boxes: &[[f64; 4]], p: P, reach: f64, step: f64) -> Option<(P, P)> {
+pub(crate) fn nearest_outside(boxes: &[[f64; 4]], p: P, reach: f64, step: f64) -> Option<(P, P)> {
     let clear = |c: P, n: P| -> bool {
         let eps = step * 0.05;
         let o = add(c, mul(n, eps));
