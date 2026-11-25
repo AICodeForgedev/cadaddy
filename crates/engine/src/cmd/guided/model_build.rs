@@ -3601,8 +3601,14 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     }
     if let Some(db) = result.get("deviceBuild") {
         let line = format!(
-            "  device heights: {}; defaults (no document) by kind: {}; set in a wall's face: {}, no wall there: {}; drawn clear of the walls, hung from the ceiling: {}; outside their level's footprint: {}",
-            db["heights_from"], db["defaults_by_kind"], db["in_wall"], db["no_wall"], db["hung_from_ceiling"], db["misplaced"]
+            "  device heights: {}; defaults (no document) by kind: {}; set in a wall's face: {}, no wall there: {}; drawn apart but seated on one spot, spread along their face: {}; drawn clear of the walls, hung from the ceiling: {}; outside their level's footprint: {}",
+            db["heights_from"],
+            db["defaults_by_kind"],
+            db["in_wall"],
+            db["no_wall"],
+            db["spread_off_one_spot"],
+            db["hung_from_ceiling"],
+            db["misplaced"]
         );
         progress_line(&line);
         // Devices read outside the building with no circuit: not built, each a review item.
