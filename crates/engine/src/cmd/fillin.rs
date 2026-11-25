@@ -721,11 +721,95 @@ mod tests {
                 r.size_source
             );
         }
-        // No 18x18 main carried on toward the grille no document draws; to the drawn one it is.
-        let mains: Vec<&MepRun> = f.runs.iter().filter(|r| r.size_in == [18.0, 18.0]).collect();
+        // No main carried on toward the grille no document draws; to the drawn one it is, at the
+        // grille's 10" (never the 18x18 main's size, Q6882).
+        let mains: Vec<&MepRun> = f.runs.iter().filter(|r| r.size_source.contains("main carried on")).collect();
         assert_eq!(mains.len(), 1, "one main carried on, to the drawn grille: {mains:?}");
-        assert!(mains.iter().all(|r| r.size_source.contains("main carried on")), "{mains:?}");
+        assert!(mains.iter().all(|r| r.size_in == [10.0, 0.0] && near(r, -20.0, 100.0)), "{mains:?}");
+        assert!(!f.runs.iter().any(|r| r.size_in == [18.0, 18.0]), "{:?}", f.runs);
         let to_copied: Vec<&MepRun> = f.runs.iter().filter(|r| near(r, 60.0, 102.0)).collect();
         assert!(!to_copied.is_empty() && to_copied.iter().all(|r| r.size_in[0] <= 10.0 && r.size_in[1] == 0.0), "{to_copied:?}");
+    }
+
+    /// Q6882: a restroom exhaust trunk drawn in three sizes, the two nearest the grilles typed by
+    /// no system (`M-DUCT`: the reader found none), the one at the fan `EA`; a grille 11 ft off
+    /// the trunk's side, another past its far end. Before the fix the grilles were fed off the
+    /// fan's 22x14 duct, carried on 26 ft along the drawn trunk at 22x14.
+    #[test]
+    fn a_terminal_is_fed_off_the_nearest_drawn_duct_never_along_one_and_at_its_own_size() {
+        let mut sp = BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+        for (name, ty) in [("EA", Some("exhaust")), ("M-DUCT", None)] {
+            sp.mep.systems.push(
+                serde_json::from_value(json!({"name": name, "layer": format!("M-{name}"), "kind": "duct", "size_in": [12, 12], "bottom_ft": 9.0, "duct_type": ty}))
+                    .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        let sized = |sys: &str, x0: f64, x1: f64, z: [f64; 2]| {
+            let mut r = run(sys, &[[x0, 70.0], [x1, 70.0]]);
+            r.size_in = z;
+            r
+        };
+        sp.mep.runs = vec![sized("M-DUCT", 94.0, 78.0, [10.0, 12.0]), sized("M-DUCT", 98.5, 95.0, [16.0, 12.0]), sized("EA", 104.0, 99.5, [22.0, 14.0])];
+        let t = |x: f64, y: f64| -> cadaddy_walk3d::MepTerminal {
+            serde_json::from_value(json!({"system": "EA", "level": "2", "at": [x * 12.0, y * 12.0], "size_in": [10, 10], "bottom_ft": 8.5,
+                "terminal_kind": "exhaust_grille", "made": "drawn"}))
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        sp.mep.terminals = vec![t(86.0, 59.0), t(74.0, 58.0)];
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let rule = super::super::provenance::rule("M-BRANCH-DUCT");
+        let got = terminal_ducts(&sp, &rule, &same);
+        let f = got.get(&("2".to_string(), "EA".to_string())).unwrap_or_else(|| panic!("{got:?}"));
+        let said: Vec<String> = f.runs.iter().map(|r| format!("{:?} {:?} {}", r.size_in, r.points.iter().map(|p| [p[0] / 12.0, p[1] / 12.0]).collect::<Vec<_>>(), r.size_source)).collect();
+        assert_eq!((f.needs, f.served), (2, 2), "{said:?}");
+        // At the grilles' size, never the fan's duct's.
+        assert!(f.runs.iter().all(|r| r.size_in == [10.0, 0.0] && r.system == "EA" && r.made == Made::Inferred), "{said:?}");
+        // Nothing laid along the drawn trunk (y 70 from x 78 to 104).
+        let along = |r: &MepRun| {
+            r.points.windows(2).any(|w| (w[0][1] - 70.0 * 12.0).abs() < 1.0 && (w[1][1] - 70.0 * 12.0).abs() < 1.0 && {
+                let (a, b) = (w[0][0].min(w[1][0]) / 12.0, w[0][0].max(w[1][0]) / 12.0);
+                b.min(104.0) - a.max(78.0) > 0.1
+            })
+        };
+        assert!(!f.runs.iter().any(along), "{said:?}");
+        // The one beside the trunk teed off it (11 ft down); the one past its end off the 10x12's
+        // end (4 ft on, 12 ft down): about 27 ft in all, not the 38 ft over the fan's duct.
+        let ft = f.feet(12.0);
+        assert!((ft - 27.0).abs() < 1.0, "{ft} {said:?}");
+    }
+
+    /// Q6882 rule 3: an inferred duct piece lying on a drawn duct is dropped and reported; what
+    /// runs past the drawn duct's end and off it at right angles stays.
+    #[test]
+    fn an_inferred_duct_lying_on_a_drawn_one_is_dropped_and_reported() {
+        let mut sp = BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+        sp.mep.systems.push(
+            serde_json::from_value(json!({"name": "EA", "layer": "M-EA", "kind": "duct", "size_in": [12, 10], "bottom_ft": 9.0, "duct_type": "exhaust"}))
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let mut drawn = run("EA", &[[0.0, 0.0], [40.0, 0.0]]);
+        drawn.size_in = [12.0, 10.0];
+        let mut laid = run("EA", &[[-10.0, 0.0], [30.0, 0.0], [30.0, 10.0]]);
+        laid.size_in = [10.0, 0.0];
+        laid.bottoms_ft = vec![9.0, 9.0];
+        super::super::provenance::set_run(&mut laid, Made::Inferred, "inferred: test");
+        let pipe = run("SAN", &[[0.0, 0.0], [40.0, 0.0]]);
+        let mut pipe_laid = pipe.clone();
+        super::super::provenance::set_run(&mut pipe_laid, Made::Inferred, "inferred: test");
+        sp.mep.runs = vec![drawn, laid, pipe, pipe_laid];
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let report = drop_inferred_on_drawn(&mut sp, &same);
+        assert_eq!(report["runs_cut"], json!(1), "{report}");
+        assert!((report["dropped_ft"].as_f64().unwrap_or(0.0) - 30.0).abs() < 0.6, "{report}");
+        let left: Vec<Vec<[f64; 2]>> = sp
+            .mep
+            .runs
+            .iter()
+            .filter(|r| r.system == "EA" && r.made == Made::Inferred)
+            .map(|r| r.points.iter().map(|p| [(p[0] / 12.0 * 4.0).round() / 4.0, (p[1] / 12.0 * 4.0).round() / 4.0]).collect())
+            .collect();
+        assert_eq!(left, vec![vec![[-10.0, 0.0], [0.0, 0.0]], vec![[30.0, 0.0], [30.0, 10.0]]], "{left:?}");
+        // A pipe is no duct: left alone.
+        assert_eq!(sp.mep.runs.iter().filter(|r| r.system == "SAN").count(), 2);
     }
 }
