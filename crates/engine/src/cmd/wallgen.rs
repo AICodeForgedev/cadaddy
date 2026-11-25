@@ -7132,6 +7132,14 @@ fn room_names(ents: &[&Arc<Entity>]) -> Vec<Vec2> {
 
 /// Two dimension strings side by side stand at least this far apart, inches.
 const DIMENSION_STRINGS_APART_IN: f64 = 10.0;
+/// A wall along a dimension line beside it runs parallel to it: their directions' cross product
+/// at most this (about 1°).
+const STRING_WALL_PARALLEL: f64 = 0.02;
+/// The wall a dimension line runs beside is at least this thick, inches (a partition's studs and
+/// boards; thinner pairs are the string's own linework: its figure's box, a tick).
+const STRING_WALL_MIN_IN: f64 = 2.0;
+/// A wall's face on a dimension string's line: this far off it at most, inches.
+const STRING_LINE_TOL_IN: f64 = 0.75;
 
 /// A text that is a figure in feet (`12'-6"`, `38'-8 3/8"`, `3'`): a dimension's.
 fn is_dimension_figure(e: &Entity) -> bool {
@@ -7163,19 +7171,55 @@ fn drop_dimension_strings(found: &mut Vec<super::perceive::geometry::Pair>, figu
     // Two strings stand at least this far apart: closer, a figure between the lines is one
     // lettered across a wall.
     let is_string = |p: &super::perceive::geometry::Pair| p.thickness >= DIMENSION_STRINGS_APART_IN * k && figures.iter().any(|f| between(p, *f));
-    let strings: Vec<(Vec2, Vec2, f64)> = found.iter().filter(|p| is_string(p)).map(|p| (p.c0, p.c1, p.thickness)).collect();
+    let strings: Vec<&super::perceive::geometry::Pair> = found.iter().filter(|p| is_string(p)).collect();
     if strings.is_empty() {
         return 0;
     }
+    // A dimension line run beside a wall pairs with the wall's face, its figure between them: that
+    // pair is no wall, but the wall whose face it took stays (Q6900: a partition's run beside a
+    // dimension string was dropped with it, and the two rooms either side traced as one). The
+    // wall: a pair as thick as one ([`STRING_WALL_MIN_IN`] up to two strings' spacing), no figure
+    // between its own lines (not the box round the figure), along the string, a face of it on one
+    // of the string's lines (the wall drawn in pieces: each piece's).
+    let face_of_string = |q: &super::perceive::geometry::Pair| {
+        let lq = q.c0.dist(q.c1);
+        if is_string(q)
+            || !(lq.is_finite() && lq > 0.0)
+            || q.thickness < STRING_WALL_MIN_IN * k
+            || q.thickness >= DIMENSION_STRINGS_APART_IN * k
+            || figures.iter().any(|f| between(q, *f))
+        {
+            return false;
+        }
+        let uq = (q.c1 - q.c0) * (1.0 / lq);
+        let tol = STRING_LINE_TOL_IN * k;
+        strings.iter().any(|p| {
+            let len = p.c0.dist(p.c1);
+            if !(len.is_finite() && len > 0.0) || ((p.c1 - p.c0) * (1.0 / len)).cross(uq).abs() > STRING_WALL_PARALLEL {
+                return false;
+            }
+            // Across the string (from its middle line): its two lines, and the wall's.
+            let u = (p.c1 - p.c0) * (1.0 / len);
+            let off = (q.c0.mid(q.c1) - p.c0).cross(u);
+            let lines = [-p.thickness / 2.0, p.thickness / 2.0];
+            p.faces.iter().any(|f| q.faces.contains(f))
+                || lines.iter().any(|l| (off - q.thickness / 2.0 - l).abs() <= tol || (off + q.thickness / 2.0 - l).abs() <= tol)
+        })
+    };
+    let kept: Vec<bool> = found.iter().map(face_of_string).collect();
+    let strings: Vec<(Vec2, Vec2, f64)> = strings.iter().map(|p| (p.c0, p.c1, p.thickness)).collect();
     let before = found.len();
     let side = |p: Vec2, q: Vec2, r: Vec2| (q - p).cross(r - p);
+    let mut spared = kept.iter();
     found.retain(|p| {
+        let spare = spared.next().copied().unwrap_or(false);
         !is_string(p)
-            && !strings.iter().any(|&(a, b, t)| {
-                // Reaching the string: an end within its width, or crossing it.
-                let crosses = side(a, b, p.c0) * side(a, b, p.c1) < 0.0 && side(p.c0, p.c1, a) * side(p.c0, p.c1, b) < 0.0;
-                crosses || seg_dist(p.c0, a, b) <= t / 2.0 || seg_dist(p.c1, a, b) <= t / 2.0
-            })
+            && (spare
+                || !strings.iter().any(|&(a, b, t)| {
+                    // Reaching the string: an end within its width, or crossing it.
+                    let crosses = side(a, b, p.c0) * side(a, b, p.c1) < 0.0 && side(p.c0, p.c1, a) * side(p.c0, p.c1, b) < 0.0;
+                    crosses || seg_dist(p.c0, a, b) <= t / 2.0 || seg_dist(p.c1, a, b) <= t / 2.0
+                }))
     });
     before - found.len()
 }
@@ -8160,6 +8204,9 @@ mod tests {
     }
 
     fn line_pair(a: [f64; 2], b: [f64; 2], thickness: f64) -> crate::cmd::perceive::geometry::Pair {
+        // Each pair its own two lines, as a reading gives them (Q6900 looks at the lines pairs share).
+        static FACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let f = FACES.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
         let (c0, c1) = (Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]));
         crate::cmd::perceive::geometry::Pair {
             layer: "0".into(),
@@ -8168,7 +8215,7 @@ mod tests {
             thickness,
             length: c0.dist(c1),
             confidence: 1.0,
-            faces: [0, 1],
+            faces: [f, f + 1],
             weights: [0, 0],
         }
     }
@@ -11230,6 +11277,53 @@ mod tests {
         // The same line with no ticks and no figure is a wall's other face (a wall it is).
         let walls = planned_room_with(&|add| add(q6713_line((-6.0, -10.0), (366.0, -10.0))));
         assert!(walls.len() > 4 || walls.iter().any(|w| w.thickness > 9.0), "{}", q6713_listed(&walls));
+    }
+
+    /// Q6900: the walls planned on the room split by an 8" partition (x 176-184), its faces drawn
+    /// in three pieces (cut at y 60 and 120 by what meets them), with a dimension string inside
+    /// the east room 12" off the partition along the middle piece (no ticks the dimension-line
+    /// pass knows), its figure lettered between the line and the partition.
+    fn planned_with_a_string_beside_a_partition(dimension: bool) -> Vec<PlanWall> {
+        planned_room_with(&|add| {
+            for x in [176.0, 184.0] {
+                for (y0, y1) in [(8.0, 60.0), (60.0, 120.0), (120.0, 232.0)] {
+                    add(q6713_line((x, y0), (x, y1)));
+                }
+            }
+            if dimension {
+                add(q6713_line((196.0, 60.0), (196.0, 120.0)));
+                add(EntityKind::Text(cadaddy_doc::Text {
+                    insert: Vec3::new(190.0, 80.0, 0.0),
+                    align_pt: None,
+                    height: 4.0,
+                    value: "5'-0\"".into(),
+                    rotation: std::f64::consts::FRAC_PI_2,
+                    width_factor: 1.0,
+                    oblique: 0.0,
+                    style: "Standard".into(),
+                    halign: Default::default(),
+                    valign: Default::default(),
+                }));
+            }
+        })
+    }
+
+    #[test]
+    fn a_dimension_string_beside_a_partition_leaves_the_partition_whole() {
+        // The partition runs wall to wall without the string; with it, still: its middle piece
+        // (the stretch beside the string) is no "two strings side by side" (Q6900: the stretch
+        // was dropped, the gap built as an opening and the two rooms traced as one).
+        let covers = |walls: &[PlanWall], y: f64| {
+            walls.iter().any(|w| {
+                (w.a.x - 180.0).abs() < 2.0 && (w.b.x - 180.0).abs() < 2.0 && w.a.y.min(w.b.y) <= y && w.a.y.max(w.b.y) >= y && w.thickness < 10.0
+            })
+        };
+        let plain = planned_with_a_string_beside_a_partition(false);
+        assert!([30.0, 90.0, 200.0].iter().all(|y| covers(&plain, *y)), "{}", q6713_listed(&plain));
+        let walls = planned_with_a_string_beside_a_partition(true);
+        assert!([30.0, 90.0, 200.0].iter().all(|y| covers(&walls, *y)), "the partition beside the string: {}", q6713_listed(&walls));
+        // The string's line and the partition's face are no wall of their own either.
+        assert!(!walls.iter().any(|w| w.a.x.min(w.b.x) > 185.0 && w.a.x.max(w.b.x) < 200.0), "{}", q6713_listed(&walls));
     }
 
     #[test]
