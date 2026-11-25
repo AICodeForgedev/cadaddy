@@ -383,7 +383,7 @@
     {
       "id": "A-CEILING-HEIGHT",
       "trade": "architecture",
-      "fills": "each room's ceiling height, from the first source in `order` that gives one (numbers: clear_ft, the least ceiling height a derived one is set to; default_size_in, the depth of the floor/ceiling or roof/ceiling assembly over a room when its framing is not read; deck_in, the deck or topping over the members; membrane_in, the ceiling's channel and board under them)",
+      "fills": "each room's ceiling height, from the first source in `order` that gives one (numbers: clear_ft, the least ceiling height a derived one is set to; default_size_in, the depth of the floor/ceiling or roof/ceiling assembly over a room when its framing is not read; deck_in, the deck or topping over the members; membrane_in, the ceiling's channel and board under them; one_storey_most_ft, the most a derived ceiling is in a one-storey building, where no RCP prints a higher one: over it the storey runs up to its roof, parapet or canopy and the room is left at its level's ceiling and asked; least_tag_ft, the least height a ceiling plan's bare height tag is read as a ceiling at, where its view is read whole or names no level: under it the tag is a note's mounting height, the code's least ceiling being 7 ft in baths and storage, IBC 1208.2)",
       "basis": "trade practice: the reflected ceiling plans set ceiling heights; a room takes its own RCP tag or note first, then the enlarged plan or unit RCP of its room type, then its ceiling type's legend, then a section or interior elevation that dimensions it; only where none gives one is it derived, at the underside of the assembly over the room (the floor to floor less the members, deck and ceiling membrane), never under the least ceiling height the code allows (IBC 1208.2: 7'-6\" in habitable spaces and corridors); a derived height is inferred, marked as such with its basis, and asked of the architect; alternative: the height the architect gives",
       "order": [
         {"key": "room_rcp", "label": "room RCP"},
@@ -395,7 +395,9 @@
       "clear_ft": 7.5,
       "default_size_in": 24.0,
       "deck_in": 1.5,
-      "membrane_in": 1.5
+      "membrane_in": 1.5,
+      "one_storey_most_ft": 14.0,
+      "least_tag_ft": 7.0
     },
     {
       "id": "A-MEZZANINE",

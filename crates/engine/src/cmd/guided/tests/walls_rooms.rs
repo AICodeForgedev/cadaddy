@@ -1376,3 +1376,165 @@ fn a_room_tag_no_outline_traces_round_is_a_room_of_the_stage() {
     assert_eq!(add_untraced_tags(&mut json!({"rooms": []})), 0);
     assert_eq!(add_untraced_tags(&mut json!({"untraced": [{"number": "1"}]})), 0);
 }
+
+/// Q6898: a one-storey building's ceiling plan, 5000" right of its floor plan, five 200" rooms
+/// in a row (101-105), each numbered on both, with its title lettered `title_h` high over its
+/// scale line (4.6). Its height tags: `10' - 0"` with `A.F.F.` beside it in 101 and 102, `8' - 0"`
+/// in 103, `ACT-2` over `9' - 10"` in 104; a bare dimension `9' - 6"` and a note's
+/// `6'-6" A.F.F.` in 105. And the RCP sheet and the building's spec. `plan`: the floor plan
+/// draws the rooms' walls and prints no numbers (the RCP only lies on it by its linework).
+fn one_storey_rcp(title: &str, title_h: f64, plan: bool) -> (crate::Session, SheetRegion, cadaddy_walk3d::BuildingSpec) {
+    let mut s = crate::Session::new();
+    let text = |s: &mut crate::Session, at: [f64; 2], t: &str, h: f64| {
+        s.execute("text", &json!({"at": at, "text": t, "height": h})).unwrap();
+    };
+    let rooms = ["101", "102", "103", "104", "105"];
+    let rcp_x = 5000.0;
+    for (i, n) in rooms.iter().enumerate() {
+        let x = 200.0 * i as f64 + 100.0;
+        if !plan {
+            text(&mut s, [x, 140.0 + 10.0 * i as f64], n, 4.6);
+        }
+        text(&mut s, [rcp_x + x, 140.0 + 10.0 * i as f64], n, 4.6);
+    }
+    // The rooms' walls in short pieces (a view's linework), inside the sheet's border; on the
+    // floor plan too when it draws them. A notch in 103 tells the rooms apart.
+    for ox in if plan { vec![0.0, rcp_x] } else { vec![rcp_x] } {
+        let line = |s: &mut crate::Session, a: [f64; 2], b: [f64; 2]| {
+            s.execute("line", &json!({"points": [[ox + a[0], a[1]], [ox + b[0], b[1]]]})).unwrap();
+        };
+        for i in 0..5 {
+            let x = 200.0 * f64::from(i);
+            line(&mut s, [x, 0.0], [x + 200.0, 0.0]);
+            line(&mut s, [x, 200.0], [x + 200.0, 200.0]);
+        }
+        for i in 0..6 {
+            let x = 200.0 * f64::from(i);
+            line(&mut s, [x, 0.0], [x, 100.0]);
+            line(&mut s, [x, 100.0], [x, 200.0]);
+        }
+        line(&mut s, [400.0, 130.0], [470.0, 130.0]);
+        line(&mut s, [470.0, 130.0], [470.0, 200.0]);
+    }
+    let line = |s: &mut crate::Session, a: [f64; 2], b: [f64; 2]| {
+        s.execute("line", &json!({"points": [[rcp_x + a[0], a[1]], [rcp_x + b[0], b[1]]]})).unwrap();
+    };
+    for (a, b) in [
+        ([-100.0, -100.0], [1300.0, -100.0]),
+        ([1300.0, -100.0], [1300.0, 400.0]),
+        ([1300.0, 400.0], [-100.0, 400.0]),
+        ([-100.0, 400.0], [-100.0, -100.0]),
+    ] {
+        line(&mut s, a, b);
+    }
+    for (x, h) in [(80.0, "10' - 0\""), (280.0, "10' - 0\""), (480.0, "8' - 0\"")] {
+        text(&mut s, [rcp_x + x, 60.0], h, 4.6);
+        text(&mut s, [rcp_x + x + 22.0, 60.0], "A.F.F.", 4.6);
+    }
+    text(&mut s, [rcp_x + 680.0, 60.0], "9' - 10\"", 4.6);
+    text(&mut s, [rcp_x + 681.0, 67.0], "ACT-2", 4.6);
+    text(&mut s, [rcp_x + 880.0, 60.0], "9' - 6\"", 4.6);
+    text(&mut s, [rcp_x + 860.0, 100.0], "6'-6\"", 4.6);
+    text(&mut s, [rcp_x + 860.0, 93.0], "A.F.F.", 4.6);
+    text(&mut s, [rcp_x + 100.0, -40.0], title, title_h);
+    text(&mut s, [rcp_x + 100.0, -48.0], "1/4\" = 1'-0\"", 4.6);
+    text(&mut s, [rcp_x + 1100.0, -40.0], "REFLECTED CEILING PLAN", 4.6);
+    let sheet = SheetRegion {
+        number: "A105".into(),
+        level: String::new(),
+        discipline: "A".into(),
+        kind: "rcp".into(),
+        rect: [rcp_x - 100.0, -100.0, rcp_x + 1300.0, 400.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    };
+    let room = |n: &str, i: usize| {
+        let x = 200.0 * i as f64;
+        json!({"kind": "corridor", "level": "Level 1", "name": n, "at": [x + 100.0, 100.0], "rects": [[[x, 0.0], [x + 200.0, 200.0]]]})
+    };
+    let sp: cadaddy_walk3d::BuildingSpec = serde_json::from_value(json!({
+        "units_per_foot": 12.0,
+        "levels": [
+            {"name": "Level 1", "elevation_ft": 0.0, "height_ft": 27.0, "ceiling_ft": 9.0, "region": [-50.0, -50.0, 1050.0, 250.0]},
+            {"name": "Roof", "elevation_ft": 27.0, "height_ft": 10.0, "ceiling_ft": 8.0}
+        ],
+        "circulation": rooms.iter().enumerate().map(|(i, n)| room(n, i)).collect::<Vec<_>>()
+    }))
+    .unwrap();
+    (s, sheet, sp)
+}
+
+/// The heights each room's ceiling area got.
+fn rcp_heights(areas: &[cadaddy_walk3d::CeilingArea]) -> Vec<(Option<&str>, f64)> {
+    areas.iter().map(|a| (a.room.as_deref(), (a.height_ft * 12.0).round() / 12.0)).collect()
+}
+
+/// Q6898: a one-storey building's ceiling plan whose view title is lettered no larger than the
+/// scale line under it (no view title is read on the sheet) is read whole, on the level its RCP
+/// title names: each height printed as a ceiling tag sets its room's area; a bare dimension and a
+/// note's mounting height are none.
+#[test]
+fn a_ceiling_plan_no_view_title_reads_is_read_whole() {
+    let (s, sheet, sp) = one_storey_rcp("LEVEL 1 - FF - REFLECTED CEILING PLAN", 4.6, false);
+    // No view title read: before Q6898 the sheet gave nothing, and said nothing.
+    let texts = cadaddy_mepfix::sheet_facts::texts(s.doc().unwrap());
+    assert!(
+        !cadaddy_mepfix::sheet_facts::view_titles(s.doc().unwrap(), &texts).iter().any(|v| v.title.contains("REFLECTED")),
+        "the test needs an RCP no view title reads"
+    );
+    let (areas, read) = rcp_ceiling_areas(s.doc().unwrap(), &sp, &[&sheet], &[]);
+    assert_eq!(rcp_heights(&areas), [(Some("101"), 10.0), (Some("102"), 10.0), (Some("103"), 8.0), (Some("104"), 9.0 + 10.0 / 12.0)], "{read:?}");
+    assert!(areas.iter().all(|a| a.level == "Level 1"));
+    let src = areas[0].source.clone().unwrap_or_default();
+    assert!(src.contains("A105 LEVEL 1 - FF - REFLECTED CEILING PLAN") && src.contains("read whole"), "{src}");
+    assert!(
+        read.iter().any(|l| l.contains("4 ceiling areas from 4 height tags") && l.ends_with("101 10'-0\", 102 10'-0\", 103 8'-0\", 104 9'-10\"")),
+        "{read:?}"
+    );
+    // A storey with no floor grid and no circulation: each tag's room as the rooms stage traced it.
+    let mut bare = sp.clone();
+    bare.circulation.clear();
+    let traced: Vec<(String, Vec<[f64; 2]>, String)> = (0..5)
+        .map(|i| {
+            let x = 200.0 * f64::from(i);
+            ("Level 1".to_string(), vec![[x, 0.0], [x + 200.0, 0.0], [x + 200.0, 200.0], [x, 200.0]], format!("10{}", i + 1))
+        })
+        .collect();
+    let (none, _) = rcp_ceiling_areas(s.doc().unwrap(), &bare, &[&sheet], &[]);
+    assert!(none.is_empty(), "{none:?}");
+    let (areas, read) = rcp_ceiling_areas(s.doc().unwrap(), &bare, &[&sheet], &traced);
+    assert_eq!(rcp_heights(&areas), [(Some("101"), 10.0), (Some("102"), 10.0), (Some("103"), 8.0), (Some("104"), 9.0 + 10.0 / 12.0)], "{read:?}");
+}
+
+/// Q6898: a ceiling plan view titled with no level (`REFLECTED CEILING PLAN`) in a one-storey
+/// building is its one storey's, read as strictly as a sheet read whole.
+#[test]
+fn a_ceiling_plan_titled_with_no_level_is_the_one_storeys() {
+    let (s, sheet, sp) = one_storey_rcp("REFLECTED CEILING PLAN", 7.4, false);
+    let texts = cadaddy_mepfix::sheet_facts::texts(s.doc().unwrap());
+    let views = cadaddy_mepfix::sheet_facts::view_titles(s.doc().unwrap(), &texts);
+    assert!(views.iter().any(|v| v.title == "REFLECTED CEILING PLAN" && v.region.is_some()), "the test needs a titled RCP view: {views:?}");
+    let (areas, read) = rcp_ceiling_areas(s.doc().unwrap(), &sp, &[&sheet], &[]);
+    assert_eq!(rcp_heights(&areas), [(Some("101"), 10.0), (Some("102"), 10.0), (Some("103"), 8.0), (Some("104"), 9.0 + 10.0 / 12.0)], "{read:?}");
+    assert!(areas.iter().all(|a| a.level == "Level 1" && a.source.as_deref().is_some_and(|x| !x.contains("read whole"))), "{areas:?}");
+    // Two storeys: a title naming no level is no storey's.
+    let mut two = sp.clone();
+    two.levels.insert(1, serde_json::from_value(json!({"name": "Level 2", "elevation_ft": 14.0, "height_ft": 13.0, "ceiling_ft": 9.0})).unwrap());
+    two.levels[0].height_ft = 14.0;
+    let (areas, read) = rcp_ceiling_areas(s.doc().unwrap(), &two, &[&sheet], &[]);
+    assert!(areas.is_empty(), "{areas:?}");
+    assert!(read.iter().any(|l| l.contains("REFLECTED CEILING PLAN: no level")), "{read:?}");
+}
+
+/// Q6898: a ceiling plan whose room numbers don't register it on the floor plan (here the plan
+/// prints none) is laid on the plan by its linework, one to one.
+#[test]
+fn a_ceiling_plan_the_room_numbers_dont_register_is_laid_by_its_linework() {
+    let (s, sheet, sp) = one_storey_rcp("LEVEL 1 - FF - REFLECTED CEILING PLAN", 4.6, true);
+    let (areas, read) = rcp_ceiling_areas(s.doc().unwrap(), &sp, &[&sheet], &[]);
+    assert_eq!(rcp_heights(&areas), [(Some("101"), 10.0), (Some("102"), 10.0), (Some("103"), 8.0), (Some("104"), 9.0 + 10.0 / 12.0)], "{read:?}");
+    assert!(read.iter().any(|l| l.contains("laid on the plan by its linework")), "{read:?}");
+}
