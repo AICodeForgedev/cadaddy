@@ -1478,6 +1478,17 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     if fitted > 0 {
                         progress_line(&format!("  equipment boxes far bigger than the unit, set to its size: {fitted}"));
                     }
+                    // Each unit's own system from its row or its kind, never a run passing it
+                    // (Q6876: a water heater is hot water, not the return duct ending by it).
+                    let owned = super::schedequip::own_systems(&mut sp);
+                    if owned.changed > 0 {
+                        progress_line(&format!(
+                            "  equipment given its own system (its schedule row or kind), others' runs taken off: {} ({}); systems added {:?}",
+                            owned.changed,
+                            owned.list.iter().take(10).cloned().collect::<Vec<_>>().join("; "),
+                            owned.added
+                        ));
+                    }
                     // Each unit's box from its approved submittal (a substitution's too), its
                     // roof curb's height from the same; the schedule's size beside it (Q6655).
                     let before = super::equipsize::basis_counts(&sp.mep.equipment);

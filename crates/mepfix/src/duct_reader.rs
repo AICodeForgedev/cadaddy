@@ -1838,7 +1838,9 @@ fn detect_equipment(d: &Drawing, all_layers: bool, pdf_filter: bool) -> Vec<Dete
                     Some((n, _)) => format!("{}-{n}", t.trim().trim_end_matches(['-', ' '])),
                     None => t.clone(),
                 };
-                (t, k.to_string())
+                // The mark without the quotes or brackets it is lettered in (`"WH1"` is WH1,
+                // Q6876): the unit its schedule lists, never a second one.
+                (cadaddy_walk3d::marks::bare_mark(&t).to_string(), k.to_string())
             }
             None => continue,
         };
@@ -3331,6 +3333,20 @@ mod tests {
         p.text(false, "TEXT", "1", [329.0, 311.0], 4.0);
         let got: Vec<(String, String)> = detect_equipment(&p.d, true, false).iter().map(|e| (e.kind.clone(), e.tag.clone())).collect();
         assert_eq!(got, [("ahu".to_string(), "AHU-1".to_string())]);
+    }
+
+    #[test]
+    fn a_unit_tagged_in_quotes_is_read_by_its_mark_alone() {
+        // A boxed water heater lettered `"WH1"` (Q6876): its tag is WH1, the mark its schedule
+        // lists, never a second spelling.
+        let mut p = Print::new().with_both_pens();
+        let corners = [[300.0, 300.0], [330.0, 300.0], [330.0, 330.0], [300.0, 330.0]];
+        let vertices = corners.iter().map(|q| cadaddy_geom::PolyVertex::new(Vec2::new(q[0], q[1]))).collect();
+        let outline = EntityKind::LwPolyline(cadaddy_doc::LwPolyline { vertices, closed: true, const_width: 0.0, elevation: 0.0, plinegen: false });
+        p.d.add(&cadaddy_doc::Space::Model, Print::common(false, "PDF-GEOMETRY"), outline).expect("unit");
+        p.text(false, "TEXT", "\"WH1\"", [310.0, 315.0], 4.0);
+        let got: Vec<String> = detect_equipment(&p.d, true, false).iter().map(|e| e.tag.clone()).collect();
+        assert_eq!(got, ["WH1"]);
     }
 
     #[test]
