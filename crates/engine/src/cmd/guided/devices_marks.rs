@@ -3793,10 +3793,14 @@ pub(super) fn plan_symbols(
         out.uncued += found.uncued;
         let counts = out.report.by_sheet.entry(number.clone()).or_default();
         counts[0] += found.hits.len();
-        let mut circuits_taken: BTreeSet<usize> = BTreeSet::new();
+        // The luminaire schedule's marks printed with the shared library's copies (a low-voltage
+        // plan draws low-voltage devices: a letter by its outlet is the outlet's).
+        let marked =
+            if low_voltage_plan { BTreeMap::new() } else { library_copy_marks(d, &found.hits, &table.entries, &scene.texts, &sub, &scheduled) };
         // The sheet's circuit labels (Q6884): a text that is one, a panel's name over its number
         // (checked by the set's panel schedules); each one a leader from it ends on a copy (or on a
-        // device read already) is that one's, whatever is nearer.
+        // device read already) is that one's, whatever is nearer; the others each the nearest
+        // device's within its reach, one label to one device.
         let circuit_of = |v: &str| circuit_text(v, &sheet_numbers);
         let mut labels = super::circuit_labels::sheet_labels(&scene.texts, circuit_of, &sheet_numbers, &super::circuit_labels::PanelRows::default());
         if labels.iter().any(|l| l.stacked) {
@@ -3807,26 +3811,38 @@ pub(super) fn plan_symbols(
             }
         }
         let read_on_sheet: Vec<&ReadMark> = read_marks.get(&key).into_iter().flatten().collect();
-        let (by_leader, bound) = if labels.is_empty() || found.hits.is_empty() {
-            (BTreeMap::new(), BTreeSet::new())
+        let (by_leader, bound, by_distance) = if labels.is_empty() || found.hits.is_empty() {
+            (BTreeMap::new(), BTreeSet::new(), BTreeMap::new())
         } else {
             let leaders = super::circuit_labels::sheet_leaders(&sub, &scene.texts, lettering_h);
-            let spots: Vec<(cadaddy_geom::Vec2, f64)> = found
+            // The copies (by their index), then the devices read already. A copy that is no
+            // powered device (a known non-device, a low-voltage outlet, another trade's drawing on
+            // a low-voltage plan) names no circuit: left out (no spot).
+            let powered = |i: usize, h: &super::symtable::Hit| {
+                table.entries.get(h.entry).is_some_and(|e| {
+                    e.kind != "not_device" && (!e.low_voltage || marked.contains_key(&i)) && !(low_voltage_plan && !low_voltage_entry(e))
+                })
+            };
+            let nowhere = cadaddy_geom::Vec2::new(f64::NAN, f64::NAN);
+            let spots: Vec<super::circuit_labels::Spot> = found
                 .hits
                 .iter()
-                .map(|h| (h.at, h.size))
-                .chain(read_on_sheet.iter().map(|m| (cadaddy_geom::Vec2::new(m.at[0], m.at[1]), 0.0)))
+                .enumerate()
+                .map(|(i, h)| super::circuit_labels::Spot { at: if powered(i, h) { h.at } else { nowhere }, reach: h.size, circuit: None })
+                .chain(read_on_sheet.iter().map(|m| super::circuit_labels::Spot {
+                    at: cadaddy_geom::Vec2::new(m.at[0], m.at[1]),
+                    reach: 0.0,
+                    circuit: (!m.circuit.is_empty()).then(|| m.circuit.clone()),
+                }))
                 .collect();
-            super::circuit_labels::by_leader(&labels, &scene.texts, &leaders, &spots)
+            let (to, bound) = super::circuit_labels::by_leader(&labels, &scene.texts, &leaders, &spots);
+            let near = super::circuit_labels::by_distance(&labels, &spots, &to, &bound);
+            (to, bound, near)
         };
-        let bound_texts: BTreeSet<usize> = bound.iter().filter_map(|i| labels.get(*i)).flat_map(|l| l.texts.iter().copied()).collect();
+        let named: BTreeSet<usize> = by_leader.values().chain(by_distance.values()).copied().collect();
         let read_circuits: BTreeSet<String> = read_on_sheet.iter().map(|m| m.circuit.clone()).filter(|c| !c.is_empty()).collect();
         // The copies taken on this sheet so far: where, and the objects drawing them.
         let mut taken_here: Vec<([f64; 2], Vec<u64>)> = Vec::new();
-        // The luminaire schedule's marks printed with the shared library's copies (a low-voltage
-        // plan draws low-voltage devices: a letter by its outlet is the outlet's).
-        let marked =
-            if low_voltage_plan { BTreeMap::new() } else { library_copy_marks(d, &found.hits, &table.entries, &scene.texts, &sub, &scheduled) };
         for (hit_i, hit) in found.hits.iter().enumerate() {
             let Some(e) = table.entries.get(hit.entry) else { continue };
             *hits_by_entry.entry(hit.entry).or_default() += 1;
@@ -3892,39 +3908,15 @@ pub(super) fn plan_symbols(
                 continue;
             }
             let low_voltage = e.low_voltage && typed.is_none();
-            // Its circuit (Q6884): the label a leader from it ends on this copy by; else the nearest
-            // circuit label by it no other copy took and no leader takes to another device (`A-22`,
-            // `P1-22`), or a panel's name printed over its circuit's number (`A` over `22`, Q6707).
+            // Its circuit (Q6884): the label a leader from it ends on this copy by; else the label
+            // nearest it within its reach no leader ties elsewhere, one label to one device
+            // (`A-22`, `P1-22`; a panel's name printed over its circuit's number, `A` over `22`).
             let leader = if low_voltage { None } else { by_leader.get(&hit_i).and_then(|li| labels.get(*li)) };
-            let circuit = scene
-                .texts
-                .iter()
-                .enumerate()
-                .filter(|(i, t)| {
-                    leader.is_none()
-                        && !circuits_taken.contains(i)
-                        && !bound_texts.contains(i)
-                        && !low_voltage
-                        && t.at.dist(hit.at) <= 3.0 * reach.max(t.height)
-                        && circuit_text(&t.value, &sheet_numbers)
-                        && !sheet_numbers.contains(&t.value.trim().to_ascii_uppercase())
-                })
-                .min_by(|a, b| a.1.at.dist(hit.at).total_cmp(&b.1.at.dist(hit.at)));
-            let stacked = if leader.is_none() && circuit.is_none() && !low_voltage {
-                super::circuit_labels::nearest(&labels, hit.at, 3.0 * reach, true, |li, l| {
-                    !bound.contains(&li) && !l.texts.iter().any(|t| circuits_taken.contains(t))
-                })
-                .and_then(|li| labels.get(li))
-            } else {
-                None
-            };
+            let near = if low_voltage || leader.is_some() { None } else { by_distance.get(&hit_i).and_then(|li| labels.get(*li)) };
             // A receptacle the devices stage read from the copy's circuit label (put by the label,
             // farther off than the symbol's reach); with no label by the copy, one read from a label
             // printed farther off: this copy, once (Q6707).
-            let label: Option<(String, f64)> = leader
-                .map(|l| (l.circuit.clone(), l.h))
-                .or_else(|| circuit.map(|(_, t)| (t.value.trim().to_string(), t.height)))
-                .or_else(|| stacked.map(|l| (l.circuit.clone(), 0.0)));
+            let label: Option<(String, f64)> = leader.or(near).map(|l| (l.circuit.clone(), l.h));
             if !low_voltage
                 && let Some(m) = read_marks.get_mut(&key).and_then(|v| {
                     read_by_label(v, e, at, label.as_ref().map(|l| l.0.as_str()), LABEL_READ_REACH * reach.max(label.as_ref().map_or(0.0, |l| l.1)))
@@ -3939,23 +3931,16 @@ pub(super) fn plan_symbols(
             if typed.is_some() {
                 out.by_schedule_mark += 1;
             }
-            let circuit = match (leader, circuit, stacked) {
-                (Some(l), _, _) => {
-                    circuits_taken.extend(l.texts.iter().copied());
+            let circuit = match (leader, near) {
+                (Some(l), _) => {
                     out.circuits_by_leader += 1;
                     Some(l.circuit.clone())
                 }
-                (None, Some((i, t)), _) => {
-                    circuits_taken.insert(i);
-                    out.circuits_by_distance += 1;
-                    Some(t.value.trim().to_string())
-                }
-                (None, None, Some(l)) => {
-                    circuits_taken.extend(l.texts.iter().copied());
+                (None, Some(l)) => {
                     out.circuits_by_distance += 1;
                     Some(l.circuit.clone())
                 }
-                (None, None, None) => None,
+                (None, None) => None,
             };
             let level = job.level_at(at).map_or_else(|| sh.level.clone(), |r| r.level.clone());
             let mut drawn_as = if e.origin == "legend" { e.name.clone() } else { format!("{} ({})", e.name, e.source) };
@@ -4054,7 +4039,7 @@ pub(super) fn plan_symbols(
                 inside(l.at, &scene.area)
                     && !scene.exclude.iter().any(|r| inside(l.at, r))
                     && !bound.contains(li)
-                    && !l.texts.iter().any(|t| circuits_taken.contains(t))
+                    && !named.contains(li)
                     && !read_circuits.contains(&l.circuit.to_ascii_uppercase())
             })
             .count();

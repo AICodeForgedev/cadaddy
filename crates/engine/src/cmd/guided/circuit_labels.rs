@@ -6,7 +6,8 @@
 //! leader drawn from the label to the device. The rule is the drafting convention, not a set's:
 //!
 //! 1. a label belongs to the device a leader drawn from it ends on (an arrowhead or the line's end
-//!    within the device's reach); a leader always outranks distance;
+//!    within the device's reach; a plain level or plumb line is a leader only when it ends on the
+//!    device's own symbol, as many sets draw them); a leader always outranks distance;
 //! 2. without a leader, to the nearest device within the label's reach;
 //! 3. a stacked pair names a circuit only when its panel is one of the set's panel schedules and
 //!    each number a row of that panel (a letter over a number is also a room's tag, a keynote's
@@ -33,6 +34,15 @@ const STACK_BELOW_MAX_H: f64 = 2.0;
 const STACK_ACROSS_H: f64 = 1.0;
 /// A label's letters are about this share of its height wide, to its middle.
 const HALF_CHAR_W_H: f64 = 0.3;
+/// A plain line's tip (level or plumb, no arrowhead) within this many label heights of a
+/// device's middle, or within its symbol's reach, ends on it.
+const PLAIN_TIP_H: f64 = 1.5;
+/// A label names a device within this many of its lettering heights without a leader (Q6884: set
+/// a foot or three off its device on paper at the usual scales, clear of the wall and the symbol).
+pub(crate) const LABEL_REACH_H: f64 = 12.0;
+/// Devices of one sheet looked at for labels, and label-device pairs weighed, at most.
+const MAX_SPOTS: usize = 200_000;
+const MAX_PAIRS: usize = 2_000_000;
 /// Two lines of lettering of one label are printed at one angle (radians).
 const SAME_ANGLE: f64 = 1e-3;
 
@@ -230,56 +240,118 @@ pub(crate) fn sheet_labels(texts: &[TextItem], circuit: impl Fn(&str) -> bool, s
     out
 }
 
-/// The labels whose leaders end on a device (`spots`: each device's middle and its reach; the
-/// devices read already among them, so a label drawn to one of those is no other's): for each
-/// device, the label a leader from it ends on it (the nearest tip when two do), and every label a
-/// leader of it ends on some device by.
+/// A device a circuit label may name: its middle, its symbol's reach, and the circuit it was read
+/// with already (such a device takes only a label of that circuit by distance).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Spot {
+    pub at: Vec2,
+    pub reach: f64,
+    pub circuit: Option<String>,
+}
+
+/// Devices filed by cells, to find those near a point.
+struct Spots<'a> {
+    spots: &'a [Spot],
+    cell: f64,
+    grid: HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl<'a> Spots<'a> {
+    /// Filed by cells a few of their reaches across (or half a label's reach, `h` the usual label
+    /// height), whichever is larger.
+    fn new(spots: &'a [Spot], h: f64) -> Spots<'a> {
+        let mut reaches: Vec<f64> = spots.iter().map(|s| s.reach).filter(|r| r.is_finite() && *r > 0.0).collect();
+        reaches.sort_by(f64::total_cmp);
+        let by_reach = 4.0 * reaches.get(reaches.len() / 2).copied().unwrap_or(0.0);
+        let by_label = if h.is_finite() && h > 0.0 { 0.5 * LABEL_REACH_H * h } else { 0.0 };
+        let cell = by_reach.max(by_label);
+        let cell = if cell.is_finite() && cell > 0.0 { cell } else { 1.0 };
+        let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        for (k, sp) in spots.iter().enumerate().take(MAX_SPOTS) {
+            if sp.at.is_finite() {
+                grid.entry(Self::key(sp.at, cell)).or_default().push(k);
+            }
+        }
+        Spots { spots, cell, grid }
+    }
+
+    fn key(p: Vec2, cell: f64) -> (i64, i64) {
+        ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64)
+    }
+
+    /// The devices within `r` of `p` (and their distances).
+    fn within(&self, p: Vec2, r: f64) -> Vec<(usize, f64)> {
+        if !(p.is_finite() && r.is_finite() && r >= 0.0) {
+            return Vec::new();
+        }
+        let (x0, y0) = Self::key(p - Vec2::new(r, r), self.cell);
+        let (x1, y1) = Self::key(p + Vec2::new(r, r), self.cell);
+        let mut out: Vec<(usize, f64)> = Vec::new();
+        if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 400 {
+            return out;
+        }
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for &k in self.grid.get(&(x, y)).into_iter().flatten() {
+                    if let Some(sp) = self.spots.get(k) {
+                        let d = sp.at.dist(p);
+                        if d <= r {
+                            out.push((k, d));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The usual height of the labels' lettering.
+fn usual_h(labels: &[Label]) -> f64 {
+    let mut hs: Vec<f64> = labels.iter().map(|l| l.h).filter(|h| h.is_finite() && *h > 0.0).collect();
+    hs.sort_by(f64::total_cmp);
+    hs.get(hs.len() / 2).copied().unwrap_or(1.0)
+}
+
+/// The labels whose leaders end on a device (`spots`, the devices read already among them, so a
+/// label drawn to one of those is no other's): for each device, the label a leader from it ends on
+/// it by (the nearest tip when two do), and every label a leader of it ends on some device by. A
+/// leader is a slanted or arrowed one ([`super::labelspot::Leaders::leader_ends`]), its tip by the
+/// device; or a plain level or plumb line ending on the device's own symbol
+/// ([`super::labelspot::Leaders::plain_ends`]).
 pub(crate) fn by_leader(
     labels: &[Label],
     texts: &[TextItem],
     leaders: &super::labelspot::Leaders,
-    spots: &[(Vec2, f64)],
+    spots: &[Spot],
 ) -> (BTreeMap<usize, usize>, BTreeSet<usize>) {
     let mut best: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
     let mut bound: BTreeSet<usize> = BTreeSet::new();
     if spots.is_empty() {
         return (BTreeMap::new(), bound);
     }
-    // The spots filed by cells of the usual reach.
-    let mut reaches: Vec<f64> = spots.iter().map(|s| s.1).filter(|r| r.is_finite() && *r > 0.0).collect();
-    reaches.sort_by(f64::total_cmp);
-    let cell = 4.0 * reaches.get(reaches.len() / 2).copied().unwrap_or(1.0);
-    let key = |p: Vec2| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
-    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-    for (k, (at, _)) in spots.iter().enumerate() {
-        if at.is_finite() {
-            grid.entry(key(*at)).or_default().push(k);
-        }
-    }
+    let grid = Spots::new(spots, usual_h(labels));
+    let max_reach = spots.iter().map(|s| s.reach).filter(|r| r.is_finite()).fold(0.0, f64::max);
+    // The device a tip at `p` ends on (within its reach or `snap`), the nearest.
+    let on = |p: Vec2, snap: f64| {
+        grid.within(p, snap.max(max_reach))
+            .into_iter()
+            .filter(|(k, d)| spots.get(*k).is_some_and(|sp| *d <= sp.reach.max(snap)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    };
     for (li, l) in labels.iter().enumerate() {
         let Some(main) = l.texts.first().and_then(|i| texts.get(*i)) else { continue };
         let with: Vec<&TextItem> = l.texts.iter().skip(1).filter_map(|i| texts.get(*i)).collect();
-        for tip in leaders.leader_ends(main, &with) {
-            let snap = super::labelspot::LEADER_SNAP_H * l.h;
-            let r = snap.max(cell);
-            let (x0, y0) = key(tip - Vec2::new(r, r));
-            let (x1, y1) = key(tip + Vec2::new(r, r));
-            if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 400 {
-                continue;
-            }
-            let mut near: Option<(f64, usize)> = None;
-            for x in x0..=x1 {
-                for y in y0..=y1 {
-                    for &k in grid.get(&(x, y)).into_iter().flatten() {
-                        let Some((at, reach)) = spots.get(k) else { continue };
-                        let d = at.dist(tip);
-                        if d <= reach.max(snap) && near.is_none_or(|(g, _)| d < g) {
-                            near = Some((d, k));
-                        }
-                    }
-                }
-            }
-            if let Some((d, k)) = near {
+        let snap = super::labelspot::LEADER_SNAP_H * l.h;
+        let plain_snap = PLAIN_TIP_H * l.h;
+        let tips: Vec<(Vec2, f64)> = leaders
+            .leader_ends(main, &with)
+            .into_iter()
+            .map(|t| (t, snap))
+            .chain(leaders.plain_ends(main, &with, &|p| on(p, plain_snap).is_some()).into_iter().map(|t| (t, plain_snap)))
+            .collect();
+        for (tip, r) in tips {
+            if let Some((k, d)) = on(tip, r) {
                 bound.insert(li);
                 if best.get(&k).is_none_or(|(g, _)| d < *g) {
                     best.insert(k, (d, li));
@@ -290,16 +362,40 @@ pub(crate) fn by_leader(
     (best.into_iter().map(|(k, (_, li))| (k, li)).collect(), bound)
 }
 
-/// The nearest label by `at` within `reach` (its middle; a label's own height when larger) whose
-/// lettering is free (`free`: no device took it, no leader of it ends on another device), of
-/// those of `stacked` form.
-pub(crate) fn nearest(labels: &[Label], at: Vec2, reach: f64, stacked: bool, free: impl Fn(usize, &Label) -> bool) -> Option<usize> {
-    labels
-        .iter()
-        .enumerate()
-        .filter(|(i, l)| l.stacked == stacked && l.at.dist(at) <= reach.max(l.h) && free(*i, l))
-        .min_by(|a, b| a.1.at.dist(at).total_cmp(&b.1.at.dist(at)))
-        .map(|(i, _)| i)
+/// The labels no leader takes, each to the device nearest it (Q6884): every label and device
+/// within the label's reach ([`LABEL_REACH_H`] of its heights, or three of the device's own
+/// reaches when larger), nearest first, one label to one device, none to a device a leader names
+/// (`taken`) nor a label a leader of it ties elsewhere (`bound`); a device read with a circuit
+/// takes only that circuit's label. By device.
+pub(crate) fn by_distance(labels: &[Label], spots: &[Spot], taken: &BTreeMap<usize, usize>, bound: &BTreeSet<usize>) -> BTreeMap<usize, usize> {
+    let grid = Spots::new(spots, usual_h(labels));
+    let max_reach = spots.iter().map(|s| s.reach).filter(|r| r.is_finite()).fold(0.0, f64::max);
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (li, l) in labels.iter().enumerate() {
+        if bound.contains(&li) {
+            continue;
+        }
+        let r = LABEL_REACH_H * l.h;
+        for (k, d) in grid.within(l.at, r.max(3.0 * max_reach)) {
+            let Some(sp) = spots.get(k) else { continue };
+            if taken.contains_key(&k) || d > r.max(3.0 * sp.reach) || sp.circuit.as_ref().is_some_and(|c| !c.eq_ignore_ascii_case(&l.circuit)) {
+                continue;
+            }
+            if pairs.len() < MAX_PAIRS {
+                pairs.push((d, li, k));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let (mut used_l, mut out): (BTreeSet<usize>, BTreeMap<usize, usize>) = (BTreeSet::new(), BTreeMap::new());
+    for (_, li, k) in pairs {
+        if used_l.contains(&li) || out.contains_key(&k) {
+            continue;
+        }
+        used_l.insert(li);
+        out.insert(k, li);
+    }
+    out
 }
 
 /// A sheet's leaders as a label's are followed (lines, short open polylines, arrowheads; a symbol
@@ -398,12 +494,32 @@ mod tests {
             vec![(Vec2::new(1.2, 1.4), Vec2::new(4.0, -1.0)), (Vec2::new(4.0, -1.0), Vec2::new(6.0, -1.0))],
             4.0,
         );
-        let spots = [(Vec2::new(0.3, -0.5), 0.5), (Vec2::new(6.3, -1.1), 0.5)];
+        let spot = |x: f64, y: f64| Spot { at: Vec2::new(x, y), reach: 0.5, circuit: None };
+        let spots = [spot(0.3, -0.5), spot(6.3, -1.1)];
         let (to, bound) = by_leader(&labels, &texts, &leaders, &spots);
         assert_eq!(to.get(&1), Some(&0), "{to:?}");
         assert!(!to.contains_key(&0) && bound.contains(&0));
-        // By distance alone the left one is nearer.
-        assert_eq!(nearest(&labels, spots[0].0, 3.0, true, |_, _| true), Some(0));
-        assert_eq!(nearest(&labels, spots[0].0, 3.0, true, |i, _| !bound.contains(&i)), None);
+        // By distance alone the left one is nearer; tied by its leader, it is no other's.
+        assert_eq!(by_distance(&labels, &spots, &BTreeMap::new(), &BTreeSet::new()).get(&0), Some(&0));
+        assert!(by_distance(&labels, &spots, &to, &bound).is_empty());
+        // A plain level line from the lettering to the right one's symbol is its leader too; one
+        // ending short of any symbol is a cabinet's edge.
+        let plain = super::super::labelspot::Leaders::new(vec![(Vec2::new(1.4, 1.0), Vec2::new(5.9, 1.0))], 4.0);
+        assert_eq!(by_leader(&labels, &texts, &plain, &[spot(0.3, -0.5), spot(6.3, 1.0)]).0.get(&1), Some(&0));
+        assert!(by_leader(&labels, &texts, &plain, &[spot(0.3, -0.5), spot(9.0, 1.0)]).0.is_empty());
+    }
+
+    #[test]
+    fn labels_go_to_their_nearest_devices_one_to_one() {
+        // Two labels, three devices: each label its nearest (one to one, nearest pair first: the
+        // second label's nearest is taken, it goes to the next); a device read with a circuit
+        // takes only its own; past the label's reach, none.
+        let label = |c: &str, x: f64| Label { texts: vec![], circuit: c.into(), at: Vec2::new(x, 0.0), h: 1.0, stacked: true };
+        let labels = [label("Q-1", 0.0), label("Q-2", 3.0)];
+        let spot = |x: f64, c: Option<&str>| Spot { at: Vec2::new(x, -4.0), reach: 0.5, circuit: c.map(str::to_string) };
+        let got = by_distance(&labels, &[spot(1.0, None), spot(7.0, None), spot(30.0, None)], &BTreeMap::new(), &BTreeSet::new());
+        assert_eq!(got, BTreeMap::from([(0, 0), (1, 1)]));
+        let read = by_distance(&labels, &[spot(1.0, Some("Q-2")), spot(7.0, None)], &BTreeMap::new(), &BTreeSet::new());
+        assert_eq!(read, BTreeMap::from([(0, 1), (1, 0)]), "the read device takes its own circuit's label");
     }
 }

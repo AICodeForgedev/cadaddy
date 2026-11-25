@@ -1566,7 +1566,9 @@ fn many_plan_sheets_never_crowd_out_a_low_voltage_legend_page() {
 /// Four receptacles along a wall 6 ft apart, each one's circuit printed as the panel's name over
 /// the number on a leader drawn to it (Q6884): three labels printed under the next receptacle
 /// along, so the nearest receptacle to each label is its neighbour; the fourth set far below, its
-/// leader a plumb line ending in an arrowhead. Each receptacle takes the label its leader ends on.
+/// leader a plumb line ending in an arrowhead; a fifth's label 5 ft off to its side, its leader a
+/// plain level line ending on the ring (no arrowhead: a leader because it ends on the symbol).
+/// Each receptacle takes the label its leader ends on.
 #[test]
 fn a_circuit_label_on_a_leader_names_the_device_it_ends_on_not_the_nearest() {
     let mut set = Set::new();
@@ -1594,12 +1596,50 @@ fn a_circuit_label_on_a_leader_names_the_device_it_ends_on_not_the_nearest() {
         stacked(set, [x - 0.03, y - 0.9], "7");
         set.line([x, y - 0.76], [x, y - 0.09]);
         set.s.execute("pline", &json!({"vertices": [[x - 0.02, y - 0.11], [x + 0.02, y - 0.11], [x, y - 0.07]], "closed": true})).unwrap();
+        // The fifth, its label 0.6" to the right, a plain level line from it to the ring.
+        let x = xs[3] + 1.5;
+        set.circle([x, y], 0.055);
+        set.bars([x, y], 0.035, 0.12, -0.052, true);
+        spots.push([x, y]);
+        stacked(set, [x + 0.6, y - 0.03], "9");
+        set.line([x + 0.56, y - 0.02], [x + 0.07, y - 0.02]);
     });
     let found = set.search(&shipped(), None);
     let circuit = |p: [f64; 2]| {
         found.added.iter().find(|dv| (dv.at[0] - p[0]).hypot(dv.at[1] - p[1]) <= 0.01).map(|dv| dv.circuit.clone()).unwrap_or_else(|| "none".into())
     };
     let got: Vec<String> = spots.iter().map(|p| circuit(*p)).collect();
-    assert_eq!(got, ["Q-1", "Q-3", "Q-5", "Q-7"], "{:#?}", found.added);
-    assert_eq!((found.circuits_by_leader, found.circuits_by_distance, found.circuit_labels_unread), (4, 0, 0));
+    assert_eq!(got, ["Q-1", "Q-3", "Q-5", "Q-7", "Q-9"], "{:#?}", found.added);
+    assert_eq!((found.circuits_by_leader, found.circuits_by_distance, found.circuit_labels_unread), (5, 0, 0));
+}
+
+/// Without a leader a circuit label is the nearest device's within its reach on paper (Q6884:
+/// printed a foot or three off it, past three of the symbol's sizes), one label to one device: two
+/// receptacles 6 ft apart, each label 5 ft under its own; a third label 2" (16 ft) off any names
+/// none.
+#[test]
+fn a_circuit_label_without_a_leader_names_the_nearest_device_within_its_reach() {
+    let mut set = Set::new();
+    let mut spots: Vec<[f64; 2]> = Vec::new();
+    set.sheet("E-101", "plan", true, |set, x0| {
+        let (_, hi) = set.room([x0 + 2.0, 2.0], [x0 + 30.0, 20.0]);
+        let y = hi[1] - 0.12;
+        for (k, number) in ["11", "13"].iter().enumerate() {
+            let x = x0 + 6.0 + 0.75 * k as f64;
+            set.circle([x, y], 0.055);
+            set.bars([x, y], 0.035, 0.12, -0.052, true);
+            spots.push([x, y]);
+            set.text([x - 0.03, y - 0.6], "Q");
+            set.text([x - 0.06, y - 0.74], number);
+        }
+        set.text([x0 + 6.4, y - 2.6], "Q");
+        set.text([x0 + 6.37, y - 2.74], "15");
+    });
+    let found = set.search(&shipped(), None);
+    let circuit = |p: [f64; 2]| {
+        found.added.iter().find(|dv| (dv.at[0] - p[0]).hypot(dv.at[1] - p[1]) <= 0.01).map(|dv| dv.circuit.clone()).unwrap_or_else(|| "none".into())
+    };
+    let got: Vec<String> = spots.iter().map(|p| circuit(*p)).collect();
+    assert_eq!(got, ["Q-11", "Q-13"], "{:#?}", found.added);
+    assert_eq!((found.circuits_by_leader, found.circuits_by_distance, found.circuit_labels_unread), (0, 2, 1));
 }
