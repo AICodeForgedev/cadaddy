@@ -193,6 +193,10 @@ pub struct DuctRun {
     pub has_tag: bool,
     /// `"tag"`, `"default"`, `"estimated-route"` — where the height came from.
     pub height_source: String,
+    /// Where an untagged run's size came from when the reader settled it (a branch read off its
+    /// two drawn lines: their measured width, or the air device it ends at); empty otherwise
+    /// (a tag's, or the default).
+    pub size_basis: String,
 }
 
 /// The full duct network read from a single mechanical sheet.
@@ -786,6 +790,7 @@ fn chain_runs(pairs: &[DuctPair], o: &DuctOptions) -> Vec<DuctRun> {
             source_sheet: None,
             has_tag: false,
             height_source: "default".into(),
+            size_basis: String::new(),
         });
     }
     runs
@@ -2364,7 +2369,10 @@ fn infer_depths_and_snap(runs: &mut [DuctRun]) {
 // ---- System inference from equipment and terminals -------------------------
 
 /// Infer system codes from equipment labels (AHU→SA, exhaust_fan→EA) and nearby terminals.
-fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment], terms: &[DetectedTerminal]) {
+/// `inches` (measured at building scale): a system is also carried across the joints a branch
+/// or a transition makes ([`end_meets`]: a tap into a duct's side, an elbow, a duct in line past
+/// a transition), so a trunk takes the system of its branches and of the duct it carries on to.
+fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment], terms: &[DetectedTerminal], inches: bool) {
     let reach = 40.0; // model inches
 
     // Assign SA to runs near AHU/VAV equipment.
@@ -2441,6 +2449,30 @@ fn infer_systems_from_equipment(runs: &mut [DuctRun], equip: &[DetectedEquipment
                 }
             }
         }
+        if inches && !changed {
+            // Across the joints (Q6882): each run with no system, from one it joins or that
+            // joins it.
+            let n = runs.len().min(MAX_BRANCH_LOOK);
+            let mut set: Vec<(usize, String)> = Vec::new();
+            for i in 0..n {
+                let Some(a) = runs.get(i).filter(|r| r.system.is_none()) else { continue };
+                let from = (0..n).filter(|&j| j != i).find_map(|j| {
+                    let b = runs.get(j)?;
+                    let sys = b.system.as_ref()?;
+                    let joined = (0..2).any(|k| end_meets(a, k, b, false).is_some() || end_meets(b, k, a, false).is_some());
+                    joined.then(|| sys.clone())
+                });
+                if let Some(sys) = from {
+                    set.push((i, sys));
+                }
+            }
+            for (i, sys) in set {
+                if let Some(r) = runs.get_mut(i) {
+                    r.system = Some(sys);
+                    changed = true;
+                }
+            }
+        }
     }
 }
 
@@ -2481,6 +2513,7 @@ fn add_centreline_runs(runs: &mut Vec<DuctRun>, segs: &[LineSeg], all_layers: bo
             source_sheet: None,
             has_tag: false,
             height_source: "default".into(),
+            size_basis: String::new(),
         });
         if runs.len() >= MAX_RUNS {
             break;
@@ -2522,7 +2555,10 @@ fn is_equip_word(text: &str, word: &str) -> bool {
 /// A run is "contextual" if it has a tag, has a system, or connects (within `tol`)
 /// to a contextual run.  Non-contextual runs in all-layers mode are false positives
 /// from wall/grid/border lines.
-fn filter_runs_by_context(runs: &mut Vec<DuctRun>, equip: &[DetectedEquipment], terms: &[DetectedTerminal], scale: f64) {
+/// `inches`: the drawing is in building inches with measured widths, where an untagged branch
+/// joined to a kept duct and reaching an air device is kept as drawn ductwork
+/// ([`keep_drawn_branches`]).
+fn filter_runs_by_context(runs: &mut Vec<DuctRun>, equip: &[DetectedEquipment], terms: &[DetectedTerminal], scale: f64, inches: bool) {
     if runs.is_empty() {
         return;
     }
@@ -2604,22 +2640,275 @@ fn filter_runs_by_context(runs: &mut Vec<DuctRun>, equip: &[DetectedEquipment], 
         }
     }
 
+    // Phase 2b (Q6882): the double-line branches no label sizes, off the kept ducts to the air
+    // devices: drawn ductwork, read like the labelled ducts (their size derived).
+    let branch = if inches { keep_drawn_branches(runs, &mut contextual, terms) } else { vec![false; runs.len()] };
+
     // Phase 3: remove non-contextual runs and short untagged runs (noise from wall segments).
-    // Real duct runs are at least a few feet long; short untagged pairs are likely wall fragments.
+    // Real duct runs are at least a few feet long; short untagged pairs are likely wall fragments
+    // (a branch joined at both ends, to its duct and its device, is short by its nature).
     let min_len = if scale < 0.5 { 2.0 } else { 36.0 };
     let mut keep = Vec::new();
     for (i, run) in runs.drain(..).enumerate() {
-        if !contextual[i] {
+        if !contextual.get(i).copied().unwrap_or(false) {
             continue;
         }
         // Compute run length.
         let len: f64 = run.points.windows(2).map(|w| if let (Some(a), Some(b)) = (w.first(), w.get(1)) { a.dist(*b) } else { 0.0 }).sum();
-        if len < min_len && !run.has_tag {
+        if len < min_len && !run.has_tag && !branch.get(i).copied().unwrap_or(false) {
             continue; // too short and no tag — likely noise
         }
         keep.push(run);
     }
     *runs = keep;
+}
+
+/// Most untagged runs [`keep_drawn_branches`] weighs (hostile drawings).
+const MAX_BRANCH_LOOK: usize = 2_000;
+/// How far (inches) past the duct it joins a branch's drawn lines may stop: the shoe, elbow or
+/// transition between them that no pair of parallel lines draws.
+const BRANCH_JOIN_IN: f64 = 6.0;
+/// The most a duct's branch is wider than the duct it leaves (inches): a tap no wider than its
+/// duct's side.
+const BRANCH_OVER_IN: f64 = 2.0;
+/// How far (inches) beyond a branch's side an air device it ends at may stand.
+const DEVICE_REACH_IN: f64 = 12.0;
+
+/// A run's end `k` (0 its first point, else its last) and the unit direction it points out of the
+/// run.
+fn run_end(r: &DuctRun, k: usize) -> Option<(Vec2, Vec2)> {
+    let n = r.points.len();
+    let (e, prev) = if k == 0 { (r.points.first()?, r.points.get(1)?) } else { (r.points.last()?, r.points.get(n.checked_sub(2)?)?) };
+    let d = *e - *prev;
+    let l = d.len();
+    (l.is_finite() && l > 1e-9).then(|| (*e, d * (1.0 / l)))
+}
+
+/// Where run `a`'s end `k` joins run `b` (drawing inches, widths measured), when it does:
+/// - in line with `b`, past one of its ends by no more than a transition (one and a half times
+///   the wider duct, plus [`BRANCH_JOIN_IN`]): `b`'s end;
+/// - across `b` (a tap into its side, or an elbow), its centreline stopping short of `b`'s by no
+///   more than both half widths and [`BRANCH_JOIN_IN`] (a shoe or an elbow's throat), within
+///   `b`'s length: where its centreline meets `b`'s (`to_side`: `b`'s side, the tap's mouth).
+fn end_meets(a: &DuctRun, k: usize, b: &DuctRun, to_side: bool) -> Option<Vec2> {
+    let (e, u) = run_end(a, k)?;
+    let (ha, hb) = (a.width_in / 2.0, b.width_in / 2.0);
+    if !(ha.is_finite() && hb.is_finite() && ha > 0.0 && hb > 0.0) {
+        return None;
+    }
+    let mut best: Option<(f64, Vec2)> = None;
+    for w in b.points.windows(2) {
+        let (Some(&p), Some(&q)) = (w.first(), w.get(1)) else { continue };
+        let d = q - p;
+        let l = d.len();
+        if !(l.is_finite() && l > 1e-9) {
+            continue;
+        }
+        let v = d * (1.0 / l);
+        let sin = u.cross(v);
+        if sin.abs() < 0.17 {
+            // In line: on `b`'s centreline, short of one of its ends.
+            if (e - p).cross(v).abs() > ha.max(hb) * 0.5 + 1.0 {
+                continue;
+            }
+            for c in [p, q] {
+                let gap = c.dist(e);
+                if gap <= 1.5 * a.width_in.max(b.width_in) + BRANCH_JOIN_IN && (c - e).dot(u) >= -ha && best.is_none_or(|(g, _)| gap < g) {
+                    best = Some((gap, c));
+                }
+            }
+            continue;
+        }
+        // Across: `e + u t` meets `p + v s`.
+        let t = (p - e).cross(v) / sin;
+        let s = (p - e).cross(u) / sin;
+        let side = hb / sin.abs();
+        if !(t.is_finite() && s.is_finite()) || t < -side || t > side + ha + BRANCH_JOIN_IN || s < -(ha + BRANCH_JOIN_IN) || s > l + ha + BRANCH_JOIN_IN {
+            continue;
+        }
+        let along = if to_side { (t - side).max(0.0) } else { t.max(0.0) };
+        let gap = t.abs();
+        if best.is_none_or(|(g, _)| gap < g) {
+            best = Some((gap, e + u * along));
+        }
+    }
+    best.map(|(_, x)| x)
+}
+
+/// The air device standing on `r` (within its half width and [`DEVICE_REACH_IN`] of its
+/// centreline), nearest first.
+fn device_on<'a>(r: &DuctRun, terms: &'a [DetectedTerminal]) -> Option<&'a DetectedTerminal> {
+    let reach = r.width_in / 2.0 + DEVICE_REACH_IN;
+    terms
+        .iter()
+        .take(MAX_TERMINALS)
+        .filter_map(|t| {
+            let d = r.points.windows(2).filter_map(|w| Some(seg_dist(t.at, *w.first()?, *w.get(1)?))).fold(f64::INFINITY, f64::min);
+            (d <= reach).then_some((d, t))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, t)| t)
+}
+
+/// The double-line branch ducts no size label names (rule, Q6882: drawn ductwork with no label is
+/// read like labelled ductwork, its size derived): the untagged runs (`!contextual`) that, alone
+/// or joined to one another end to side (elbows) or in line, tap a kept duct (`contextual`) no
+/// narrower than they are and reach an air device (`terms`). Each is kept (`contextual` set), its
+/// ends carried to the duct's side and to its elbows' corners (the drawn lines stop at the shoe
+/// and the elbow), its size its air device's where the measured width agrees with the device's
+/// neck, else the measured width at the nominal size, with that basis. A piece lying along a kept
+/// duct is that duct again, and one shorter than a foot (or its own width) is a fitting's lines,
+/// never a branch. Returns which runs are such branches.
+fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[DetectedTerminal]) -> Vec<bool> {
+    let n = runs.len().min(contextual.len());
+    let mut branch = vec![false; runs.len()];
+    let len = |r: &DuctRun| r.points.windows(2).filter_map(|w| Some(w.first()?.dist(*w.get(1)?))).sum::<f64>();
+    let kept: Vec<usize> = (0..n).filter(|&j| contextual.get(j).copied().unwrap_or(false)).collect();
+    // Along a kept duct (its middle inside that duct's width, running its way): that duct again.
+    let along_kept = |r: &DuctRun| {
+        let (Some(&a), Some(&b)) = (r.points.first(), r.points.last()) else { return true };
+        let mid = (a + b) * 0.5;
+        let dir = b - a;
+        kept.iter().filter_map(|&j| runs.get(j)).any(|k| {
+            k.points.windows(2).any(|w| {
+                let (Some(&p), Some(&q)) = (w.first(), w.get(1)) else { return false };
+                let v = q - p;
+                let parallel = dir.len() > 1e-9 && v.len() > 1e-9 && (dir.cross(v) / (dir.len() * v.len())).abs() < 0.17;
+                parallel && seg_dist(mid, p, q) <= k.width_in / 2.0 + 1.0
+            })
+        })
+    };
+    let cand: Vec<usize> = (0..n)
+        .filter(|&i| {
+            runs.get(i).is_some_and(|r| {
+                !contextual.get(i).copied().unwrap_or(true)
+                    && !r.has_tag
+                    && r.width_in.is_finite()
+                    && r.width_in >= 2.0 * MIN_HALF_IN
+                    && len(r) >= r.width_in.max(12.0)
+                    && !along_kept(r)
+            })
+        })
+        .take(MAX_BRANCH_LOOK)
+        .collect();
+    if cand.is_empty() {
+        return branch;
+    }
+    // Its taps into the kept ducts, and its joints with the other candidates of its width.
+    let mut joints: Vec<(usize, usize, Vec2, Option<usize>)> = Vec::new();
+    let mut taps = vec![false; runs.len()];
+    for &i in &cand {
+        let Some(a) = runs.get(i) else { continue };
+        for k in 0..2 {
+            let tap = kept
+                .iter()
+                .filter_map(|&j| runs.get(j))
+                .find_map(|b| (a.width_in <= b.width_in + BRANCH_OVER_IN).then(|| end_meets(a, k, b, true)).flatten());
+            if let Some(x) = tap {
+                if let Some(t) = taps.get_mut(i) {
+                    *t = true;
+                }
+                joints.push((i, k, x, None));
+            }
+        }
+    }
+    let mut links: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &i in &cand {
+        for &j in &cand {
+            let (Some(a), Some(b)) = (runs.get(i), runs.get(j)) else { continue };
+            if i == j || (a.width_in - b.width_in).abs() > 0.25 * a.width_in.max(b.width_in) + 1.0 {
+                continue;
+            }
+            for k in 0..2 {
+                if let Some(x) = end_meets(a, k, b, false) {
+                    links.entry(i).or_default().push(j);
+                    links.entry(j).or_default().push(i);
+                    joints.push((i, k, x, Some(j)));
+                }
+            }
+        }
+    }
+    // Each group of joined candidates: kept when one taps a kept duct and one reaches a device.
+    let mut group = vec![false; runs.len()];
+    let mut accepted = vec![false; runs.len()];
+    for &start in &cand {
+        if group.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut members = vec![start];
+        if let Some(g) = group.get_mut(start) {
+            *g = true;
+        }
+        let mut at = 0;
+        while let Some(&i) = members.get(at) {
+            at += 1;
+            for &j in links.get(&i).map(Vec::as_slice).unwrap_or(&[]) {
+                if group.get(j).copied() == Some(false) {
+                    if let Some(g) = group.get_mut(j) {
+                        *g = true;
+                    }
+                    members.push(j);
+                }
+            }
+        }
+        let tapped = members.iter().any(|&i| taps.get(i).copied().unwrap_or(false));
+        let device = members.iter().filter_map(|&i| runs.get(i)).find_map(|r| device_on(r, terms));
+        let Some(dev) = device.filter(|_| tapped) else { continue };
+        for &i in &members {
+            if let Some(a) = accepted.get_mut(i) {
+                *a = true;
+            }
+            let Some(r) = runs.get_mut(i) else { continue };
+            let neck = dev.size_in.filter(|z| z[0].is_finite() && z[0] > 0.0 && z[1].is_finite() && z[1] >= 0.0 && width_agrees(r.width_in, *z));
+            let mark = if dev.mark.is_empty() { dev.kind.replace('_', " ") } else { dev.mark.clone() };
+            match neck {
+                Some(z) => {
+                    r.size_basis = format!(
+                        "drawn branch, no size label: its air device's ({mark}) size, {}, which its two lines' measured {:.0}\" width agrees with",
+                        if z[1] > 0.0 { format!("{}x{}", z[0], z[1]) } else { format!("{}\" round", z[0]) },
+                        r.width_in
+                    );
+                    r.width_in = z[0];
+                    r.depth_in = z[1];
+                    r.shape = if z[1] > 0.0 { "rect" } else { "round" }.into();
+                }
+                None => {
+                    r.size_basis = format!(
+                        "drawn branch, no size label: the measured width between its two lines at the plan's scale, {:.0}\" (nominal {:.0}x{:.0})",
+                        r.width_in, r.width_in, r.depth_in
+                    );
+                }
+            }
+        }
+    }
+    // Their ends carried to the duct's side (a tap) and to each elbow's corner.
+    let mut moved = vec![[false; 2]; runs.len()];
+    for (i, k, x, other) in joints {
+        if !accepted.get(i).copied().unwrap_or(false) || other.is_some_and(|j| !accepted.get(j).copied().unwrap_or(false)) {
+            continue;
+        }
+        let Some(m) = moved.get_mut(i).and_then(|m| m.get_mut(k)) else { continue };
+        if *m {
+            continue;
+        }
+        *m = true;
+        let Some(r) = runs.get_mut(i) else { continue };
+        let at = if k == 0 { r.points.first_mut() } else { r.points.last_mut() };
+        if let Some(p) = at {
+            *p = x;
+        }
+    }
+    for (i, a) in accepted.iter().enumerate() {
+        if *a {
+            if let Some(c) = contextual.get_mut(i) {
+                *c = true;
+            }
+            if let Some(b) = branch.get_mut(i) {
+                *b = true;
+            }
+        }
+    }
+    branch
 }
 
 /// Whether one of `run`'s ends goes into `eq`'s box: the end within `reach` of the box, on
@@ -2712,14 +3001,17 @@ pub fn read_ducts_with(d: &Drawing, _sh: &Sheet, o: &DuctOptions) -> DuctNetwork
 
     // 7b. In all-layers mode, filter out runs that have no tag/system/equipment evidence.
     // This removes false positives from wall/grid/border line pairs.
+    // Measured at building scale (drawing inches): a pair's gap is its duct's width, so an
+    // untagged branch drawn off a kept duct to an air device is read as drawn ductwork.
+    let inches = measured.is_some_and(|k| (k - 1.0).abs() < 1e-9);
     if al {
-        filter_runs_by_context(&mut runs, &equipment, &terminals, scale);
+        filter_runs_by_context(&mut runs, &equipment, &terminals, scale, inches);
     }
 
     let fittings = detect_fittings(d, &runs, al, pf);
 
     // 8. Infer systems from equipment proximity and terminal tags.
-    infer_systems_from_equipment(&mut runs, &equipment, &terminals);
+    infer_systems_from_equipment(&mut runs, &equipment, &terminals, inches);
 
     // 9. Mark runs without height tags as estimated-route.
     mark_estimated_routes(&mut runs);
@@ -2785,8 +3077,9 @@ pub fn read_ducts_any_layer_at(d: &Drawing, units_per_ft: Option<f64>) -> DuctNe
         // filter can still inflate duct footage.  Drop short untagged runs (< 5 ft building).
         if !pdf_filter {
             let five_ft = 60.0 * known.unwrap_or(1.0);
+            // (A branch kept for joining its duct to its air device is no wall pair, Q6882.)
             net.runs.retain(|r| {
-                r.confidence >= 0.85 || {
+                r.confidence >= 0.85 || !r.size_basis.is_empty() || {
                     let len: f64 = r.points.windows(2).map(|w| w[0].dist(w[1])).sum();
                     len >= five_ft
                 }

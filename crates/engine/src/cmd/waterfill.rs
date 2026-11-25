@@ -126,6 +126,10 @@ pub(crate) struct FillRules {
     /// down to it, and why (Q6554: the duct fill-in, `M-BRANCH-DUCT` `branch_within_run_basis`).
     /// Empty: a branch takes its own size.
     pub branch_within_run_basis: String,
+    /// A main carried on past its end to a need is laid at the need's size (its branch size,
+    /// never larger than the main), not the main's: an air terminal's connection is sized by the
+    /// terminal's neck, never the fan outlet's (Q6882: `M-BRANCH-DUCT` `carry_at_need_size`).
+    pub carry_at_need_size: bool,
     /// The words of the plumbing notes that say how a floor with no water plan of its own is
     /// fed (Q6738): from another floor's service, or as a typical floor of one ([`feed_of`]).
     pub feed: FeedWords,
@@ -1344,7 +1348,8 @@ pub(crate) fn infer_clear(
                 // A main is carried on only to what a document draws, where the rules say so; off
                 // a riser to a fixture's drain connection, the leg is the fixture's arm.
                 laid.push(if off_main && !squared && (need.drawn || !ru.main_to_drawn_only) && !(need.exact && l <= 1e-9) {
-                    (lay(vec![q, corner], t.size_in, format!("inferred: {} ({sys} main carried on to {})", ru.main_basis, need.what)), true)
+                    let (carry, at) = if ru.carry_at_need_size { ([size, 0.0], format!(" at its size, {size}\"{cut}")) } else { (t.size_in, String::new()) };
+                    (lay(vec![q, corner], carry, format!("inferred: {} ({sys} main carried on to {}{at})", ru.main_basis, need.what)), true)
                 } else {
                     (lay(vec![q, corner], [size, 0.0], branch(&need.what)), false)
                 });

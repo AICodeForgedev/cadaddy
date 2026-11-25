@@ -710,7 +710,14 @@ pub(crate) fn duct_mep(net: &DuctNetwork, level: &str, sheet: &str, sp: &cadaddy
             objects: Vec::new(),
             id: String::new(),
             encased: false,
-            size_source: if run.confidence >= 0.85 { "tag" } else { "default" }.to_string(),
+            // A branch drawn with no size label: drawn work, its size derived (Q6882).
+            size_source: if run.confidence >= 0.85 {
+                "tag".to_string()
+            } else if !run.size_basis.is_empty() {
+                format!("derived: {}", run.size_basis)
+            } else {
+                "default".to_string()
+            },
             height_source: run.height_source.clone(),
             reviewed: false,
             edited_by: String::new(),
