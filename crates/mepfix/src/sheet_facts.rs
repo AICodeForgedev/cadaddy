@@ -279,11 +279,9 @@ fn spot(p: Vec2) -> (i64, i64) {
 }
 
 /// [`identify_sheet`]; `ocr`: where the page's OCR lettering stands ([`ocr_lettering`]). A title
-/// block whose label the OCR read is lettered in strokes, and its lettering is read back line by line (its cells' spacing kept,
-/// none of its alignment): the first title line may stand further below the label than its
-/// lines stand apart, each next one lines up with the line over it (a cell centring its lines
-/// under a label set at its left), and pieces on one baseline run on as one line (Q6905). A page
-/// lettered in text keeps the plain rules: its sheet reader reads such titles.
+/// block whose label the OCR read is lettered in strokes: where the plain rules find no title
+/// under its label, the looser ones read it ([`title_lines`]) and the ident says so
+/// ([`SheetIdent::loose`]), Q6905.
 pub fn identify_sheet_in(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Option<SheetIdent> {
     let label = texts.iter().filter(|t| horizontal(t)).find(|t| {
         let u = t.value.to_ascii_uppercase();
@@ -300,65 +298,13 @@ pub fn identify_sheet_in(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Optio
             .max_by(|a, b| {
                 designator_prefix(number_text(&a.value)).cmp(&designator_prefix(number_text(&b.value))).then(a.height.total_cmp(&b.height))
             });
-        // The title: the lines right under the label, top down, until a gap or the number.
-        let reach = if stroked { TITLE_COLUMN_REACH } else { 3.0 };
-        let mut lines: Vec<&TextItem> = texts
-            .iter()
-            .filter(|t| {
-                horizontal(t)
-                    && ((t.at.x - l.at.x).abs() <= reach * h || (centre_x(t) - centre_x(l)).abs() <= 3.0 * h)
-                    && t.at.y < l.at.y
-                    && t.at.y > l.at.y - 14.0 * h
-                    && t.height >= 0.9 * h
-                    && !is_sheet_number(number_text(&t.value))
-            })
-            .collect();
-        // top down, and along each line (its baseline to half the label's height)
-        let row = |t: &TextItem| (-(t.at.y / (0.5 * h)).round() as i64, t.at.x);
-        if stroked {
-            lines.sort_by(|a, b| row(a).0.cmp(&row(b).0).then(row(a).1.total_cmp(&row(b).1)));
-        } else {
-            lines.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
-        }
-        let lined_up = |t: &TextItem, over: &TextItem, tol: f64| (t.at.x - over.at.x).abs() <= tol || (centre_x(t) - centre_x(over)).abs() <= tol;
-        // a piece right after the line's last one on its baseline
-        let runs_on = |t: &TextItem, last: &TextItem| {
-            let end = last.at.x + last.value.chars().count().min(200) as f64 * AVG_LETTER_WIDTH * last.height;
-            (t.at.y - last.at.y).abs() <= 0.3 * last.height && t.at.x > last.at.x && t.at.x - end <= 2.0 * last.height
-        };
-        let mut title: Vec<&str> = Vec::new();
-        let mut last_y = l.at.y;
-        let (mut first_of_line, mut last): (Option<&TextItem>, Option<&TextItem>) = (None, None);
-        for t in lines {
-            if !stroked {
-                if last_y - t.at.y > 3.0 * t.height.max(h) {
-                    break;
-                }
-                title.push(&t.value);
-                last_y = t.at.y;
-                continue;
-            }
-            // (the label sits at the top of its cell, the title lower in it: the first line may
-            // stand further below the label than the lines stand apart)
-            let gap = if title.is_empty() { FIRST_TITLE_LINE_GAP } else { 3.0 };
-            if last_y - t.at.y > gap * t.height.max(h) {
-                break;
-            }
-            if last.is_some_and(|p| runs_on(t, p)) {
-                title.push(&t.value);
-                last = Some(t);
-                continue;
-            }
-            let aligned = match first_of_line {
-                None => lined_up(t, l, 3.0 * h),
-                Some(o) => lined_up(t, o, 3.0 * t.height.max(o.height)),
-            };
-            if !aligned {
-                continue;
-            }
-            title.push(&t.value);
-            last_y = t.at.y;
-            (first_of_line, last) = (Some(t), Some(t));
+        // The title: the lines right under the label, top down, until a gap or the number; a
+        // title block lettered in strokes whose lines the plain rules find none of, by the looser
+        // ones.
+        let mut title = title_lines(texts, l, false);
+        let loose = stroked && title.is_empty();
+        if loose {
+            title = title_lines(texts, l, true);
         }
         if let Some(n) = number {
             return Some(SheetIdent {
@@ -366,7 +312,7 @@ pub fn identify_sheet_in(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Optio
                 title: title.join(" "),
                 discipline: discipline_of(number_text(&n.value)),
                 source: "title_block".into(),
-                loose: stroked,
+                loose,
             });
         }
     }
@@ -413,6 +359,72 @@ pub fn identify_sheet_in(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Optio
             source: "largest_number".into(),
             loose: false,
         })
+}
+
+/// The title lines under a title block's label `l`, top down, until a gap or the number. Plain
+/// (`loose` false): lines lined up with the label, each within three line heights of the one
+/// over it. Loose (a title block lettered in strokes, read back with its lines' spacing kept
+/// and none of its alignment, Q6905): the first line may stand further below the label, each
+/// next one lines up with the line over it, and pieces on one baseline run on as one line.
+fn title_lines<'a>(texts: &'a [TextItem], l: &TextItem, loose: bool) -> Vec<&'a str> {
+    let h = l.height;
+    let reach = if loose { TITLE_COLUMN_REACH } else { 3.0 };
+    let mut lines: Vec<&TextItem> = texts
+        .iter()
+        .filter(|t| {
+            horizontal(t)
+                && ((t.at.x - l.at.x).abs() <= reach * h || (centre_x(t) - centre_x(l)).abs() <= 3.0 * h)
+                && t.at.y < l.at.y
+                && t.at.y > l.at.y - 14.0 * h
+                && t.height >= 0.9 * h
+                && !is_sheet_number(number_text(&t.value))
+        })
+        .collect();
+    let mut title: Vec<&str> = Vec::new();
+    let mut last_y = l.at.y;
+    if !loose {
+        lines.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
+        for t in lines {
+            if last_y - t.at.y > 3.0 * t.height.max(h) {
+                break;
+            }
+            title.push(&t.value);
+            last_y = t.at.y;
+        }
+        return title;
+    }
+    // top down, and along each line (its baseline to half the label's height)
+    let row = |t: &TextItem| -(t.at.y / (0.5 * h)).round() as i64;
+    lines.sort_by(|a, b| row(a).cmp(&row(b)).then(a.at.x.total_cmp(&b.at.x)));
+    let lined_up = |t: &TextItem, over: &TextItem, tol: f64| (t.at.x - over.at.x).abs() <= tol || (centre_x(t) - centre_x(over)).abs() <= tol;
+    // a piece right after the line's last one on its baseline
+    let runs_on = |t: &TextItem, last: &TextItem| {
+        let end = last.at.x + last.value.chars().count().min(200) as f64 * AVG_LETTER_WIDTH * last.height;
+        (t.at.y - last.at.y).abs() <= 0.3 * last.height && t.at.x > last.at.x && t.at.x - end <= 2.0 * last.height
+    };
+    let (mut first_of_line, mut last): (Option<&TextItem>, Option<&TextItem>) = (None, None);
+    for t in lines {
+        // (the label sits at the top of its cell, the title lower in it)
+        let gap = if title.is_empty() { FIRST_TITLE_LINE_GAP } else { 3.0 };
+        if last_y - t.at.y > gap * t.height.max(h) {
+            break;
+        }
+        if last.is_some_and(|p| runs_on(t, p)) {
+            title.push(&t.value);
+            last = Some(t);
+            continue;
+        }
+        let aligned = match first_of_line {
+            None => lined_up(t, l, 3.0 * h),
+            Some(o) => lined_up(t, o, 3.0 * t.height.max(o.height)),
+        };
+        if aligned {
+            title.push(&t.value);
+            last_y = t.at.y;
+            (first_of_line, last) = (Some(t), Some(t));
+        }
+    }
+    title
 }
 
 /// How far (label heights) to either side of a title block's label its title lines are looked for.

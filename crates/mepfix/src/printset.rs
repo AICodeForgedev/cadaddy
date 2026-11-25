@@ -1268,10 +1268,15 @@ pub fn run_classify_prints(
                     rec.number = id.number.clone();
                 }
                 // A title block's address or phone line read as its title is no title (Q6582).
-                // A title block lettered in strokes whose title is a part of the sheet reader's
-                // (its words in order, fewer of them: a line of the title read alone) leaves the
-                // reader's whole title (Q6905).
-                let part = id.loose && title_part_of(&id.title, &rec.title);
+                // A title read by the looser rules of a title block lettered in strokes (Q6905)
+                // takes the sheet reader's place only where the reader's names no kind of sheet,
+                // or no plan where it names one, and never when it is a part of the reader's (its
+                // words in order, fewer of them: a line of the title read alone).
+                let part = id.loose
+                    && (title_part_of(&id.title, &rec.title) || {
+                        let (mine, reader) = (classify_sheet_type(&id.number, &id.title), classify_sheet_type(&id.number, &rec.title));
+                        !(rec.title.trim().is_empty() || reader == "unknown" || (is_plan_type(&mine) && !is_plan_type(&reader)))
+                    });
                 if !id.title.is_empty() && !view && !part && !crate::sheet_facts::is_address_line(&id.title) {
                     rec.title = id.title.clone();
                 }
