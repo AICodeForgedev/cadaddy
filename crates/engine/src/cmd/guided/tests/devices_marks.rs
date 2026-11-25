@@ -3371,6 +3371,38 @@ fn the_lighting_step_gives_luminaires_their_documents_fields_links_controls_and_
     assert_eq!(again["total"], rfis["total"]);
 }
 
+/// fix-tagged-luminaires-dropped-ex1-regression (Q6906): an exit sign built by its own kind (a
+/// symbol read as an exit sign) whose mark the fixture schedule lists is one of the schedule's
+/// luminaires: on the plans, unswitched by its row, never a scheduled type on no plan. Before
+/// the fix the lighting step looked at luminaire kinds only, so the type was asked about.
+#[test]
+fn a_scheduled_exit_sign_built_as_its_kind_is_on_the_plans() {
+    use cadaddy_doc::props;
+    let mut s = crate::Session::new();
+    s.execute("new", &json!({})).unwrap();
+    let row = |tag: &str, desc: &str| cadaddy_walk3d::FixtureType {
+        tag: tag.into(),
+        description: desc.into(),
+        source: "E-9 LIGHT FIXTURE SCHEDULE".into(),
+        ..Default::default()
+    };
+    let mut sp = cadaddy_walk3d::BuildingSpec { units_per_foot: 12.0, ..Default::default() };
+    sp.mep.fixture_schedule = vec![row("Q1", "OFFICE TROFFER"), row("W4", "LED EXIT SIGN, SINGLE FACE, BATTERY")];
+    s.doc_mut().unwrap().building_spec = Some(sp.to_json()).into();
+    lit_device(&mut s, "luminaire", "Q1", "A1", "", [0.0, 0.0], &[]);
+    let exit = lit_device(&mut s, "exit_sign", "W4", "A1", "", [6.0, 0.0], &[]);
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let mut result = json!({});
+    lighting_step(&mut s, &mut job, &[], &mut result).unwrap();
+    let rfis = s.execute("rfi.list", &json!({"kind": "conflict"})).unwrap();
+    let no_plan: Vec<&Value> =
+        rfis["items"].as_array().into_iter().flatten().filter(|r| r["topic"] == "lighting: scheduled type on no plan").collect();
+    assert!(no_plan.is_empty(), "{no_plan:?}");
+    let d = s.doc().unwrap();
+    let unswitched = d.model.get(exit).and_then(|e| props::read(&e.common.xdata).get("unswitched").map(|p| p.text()));
+    assert_eq!(unswitched.as_deref(), Some("yes"), "{}", result["lighting"]);
+}
+
 /// fix-lum-schedule-type-column-wrong: a schedule with a QTY column: the takeoff shows each
 /// type's luminaires in the model beside the schedule's quantity (neither replaces the other)
 /// and a difference is a review item.

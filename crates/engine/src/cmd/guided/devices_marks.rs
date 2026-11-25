@@ -1445,7 +1445,7 @@ pub(super) fn device_census(
                     let (at, how, sure) = match super::labelspot::locate(t, &[], Some(leaders_of(h)), &outline.into_iter().collect::<Vec<_>>(), f64::MAX) {
                         (p, super::labelspot::Spot::Leader) => (p, "at the end of the leader from it", true),
                         (p, super::labelspot::Spot::Symbol) => (p, "at the fixture outline it is printed by", true),
-                        _ => (t.at, "at the mark itself (no fixture outline or leader found by it; unsure)", false),
+                        _ => (t.at, AT_MARK_SPOT, false),
                     };
                     // (A fixture read anywhere along a strip is that strip: its middle is far from
                     // where the other reading put it.)
@@ -2136,6 +2136,13 @@ pub(super) const OUTLINE_REACH_H: f64 = 1.5;
 pub(super) const STRIP_PARALLEL_SIN: f64 = 0.03;
 pub(super) const STRIP_END_H: f64 = 0.3;
 pub(super) const MAX_STRIP_PIECES: usize = 400;
+/// Where a scheduled luminaire whose tag no drawing could be tied to is put (Q6906): its tag. The
+/// symbol table's search, which reads the plans' drawings later, moves it onto the drawing it
+/// finds typed by that tag.
+pub(super) const AT_MARK_SPOT: &str = "at the mark itself (no fixture outline or leader found by it; unsure)";
+/// A luminaire put at its tag is the symbol table's copy typed by that mark within this many
+/// lettering heights of the tag.
+pub(super) const AT_MARK_DRAWING_H: f64 = 4.0;
 /// A fixture read within this many of the mark's heights of a strip's outline is that strip.
 pub(super) const STRIP_TAKEN_H: f64 = 1.0;
 /// A text's letters are about this share of its height wide.
@@ -3485,6 +3492,15 @@ pub(super) fn plan_symbols(
             taken: false,
         });
     }
+    // The luminaires put at their tags for want of a drawing (Q6906), by sheet: each one the
+    // drawing this search finds typed by its tag is (moved onto it, once).
+    let mut at_mark: BTreeMap<String, Vec<(usize, String, [f64; 2])>> = BTreeMap::new();
+    for (i, dv) in job.devices.iter().enumerate() {
+        if let Some(p) = dv.label_at.filter(|_| dv.spot.starts_with(AT_MARK_SPOT)) {
+            at_mark.entry(sheet_key(&dv.sheet)).or_default().push((i, dv.tag.trim().to_ascii_uppercase(), p));
+        }
+    }
+    let mut onto_drawing: BTreeMap<usize, ([f64; 2], String, String)> = BTreeMap::new();
     // Each drawing nothing explained: its copies (sheet, middle, size, handles, its pieces and
     // its sheet's units).
     type Copy = (String, cadaddy_geom::Vec2, f64, Vec<u64>, Vec<super::symtable::Stroke>, super::symtable::SheetUnits, Option<(u64, u64)>);
@@ -3588,6 +3604,7 @@ pub(super) fn plan_symbols(
             low_voltage_plan,
             tags: symbol_lettering(sub.model.iter().map(|e| &**e)),
         };
+        let lettering_h = scene.units.lettering_h.unwrap_or(DEFAULT_MARK_HEIGHT);
         let found = super::symtable::search(&table, &scene);
         out.uncued += found.uncued;
         let counts = out.report.by_sheet.entry(number.clone()).or_default();
@@ -3636,6 +3653,18 @@ pub(super) fn plan_symbols(
             // printed mark and its schedule row say what it is (a track head drawn like the
             // library's data outlet is the schedule's track head).
             let typed = marked.get(&hit_i).cloned();
+            // A luminaire put at the mark that types this copy: this copy is its drawing.
+            if let Some((mark, _)) = &typed
+                && let Some(&(i, _, _)) = at_mark.get(&key).into_iter().flatten().find(|(i, tag, p)| {
+                    tag == mark
+                        && !onto_drawing.contains_key(i)
+                        && (p[0] - at[0]).hypot(p[1] - at[1]) <= AT_MARK_DRAWING_H * reach.max(lettering_h)
+                })
+            {
+                onto_drawing.insert(i, (at, e.name.clone(), mark.clone()));
+                out.read_already += 1;
+                continue;
+            }
             let low_voltage = e.low_voltage && typed.is_none();
             // Its circuit: the nearest circuit label by it no other copy took (`A-22`, `P1-22`), or
             // a panel's letter printed over its circuit's number (`A` over `22`, Q6707).
@@ -3776,6 +3805,13 @@ pub(super) fn plan_symbols(
             if list.len() < 200 {
                 list.push((number.clone(), c.at, c.size, c.handles, c.strokes, units, sh.span));
             }
+        }
+    }
+    for (i, (at, name, mark)) in onto_drawing {
+        if let Some(dv) = job.devices.get_mut(i) {
+            dv.at = at;
+            dv.notes.retain(|(k, v)| !(k == "confidence" && v == "unsure"));
+            dv.spot = format!("at the {name} drawing the symbol table found on {} typed by its mark {mark} printed by it", dv.sheet);
         }
     }
     // The legend rows no plan draws.
@@ -4905,7 +4941,8 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
         let kind = super::elemprops::reported_kind(e, base.clone());
         let is_lum = matches!(kind.as_str(), "luminaire" | "wall_luminaire" | "light_fixture");
         let is_ctl = matches!(kind.as_str(), "switch" | "3way_switch" | "dimmer" | "occupancy_sensor");
-        if !is_lum && !is_ctl && !super::elemprops::is_device_kind(&base) && base != "equipment" {
+        let way_out = matches!(kind.as_str(), "exit_sign" | "emergency_light");
+        if !is_lum && !is_ctl && !way_out && !super::elemprops::is_device_kind(&base) && base != "equipment" {
             continue;
         }
         let mut store = props::read(&e.common.xdata);
@@ -4914,6 +4951,10 @@ pub(super) fn lighting_step(s: &mut Session, job: &mut GuidedJob, pages: &[(Stri
             let m = text(&store, "type_mark");
             lt_type(if m.is_empty() { text(&store, "type") } else { m })
         };
+        // An exit sign or emergency unit built by its own kind whose mark the fixture schedule
+        // lists is one of the schedule's luminaires (Q6906): in the count, unswitched by its row,
+        // never a scheduled type on no plan.
+        let is_lum = is_lum || (way_out && !mark.is_empty() && types.iter().any(|t| t.tag == mark));
         let circuit = text(&store, "circuit");
         let number = circuit.rsplit_once(['-', '/', '.']).map_or(String::new(), |(_, n)| n.trim().to_string());
         let hex = e.handle.hex();
