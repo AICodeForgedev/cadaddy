@@ -1737,8 +1737,9 @@ const MAX_SPOT_PAIRS: usize = 1_000_000;
 /// Wall devices drawn apart that their seats put on one spot of one face
 /// (fix-takeoff-devices-sharing-spot-miscounted: each box pulled to the point of a wall nearest
 /// its symbol, or pushed to one free end of it, so symbols drawn feet apart past a wall's end
-/// all landed on it): every built wall device as it stands, those of one face whose boxes are
-/// within half a gang's width of each other, set along it as drawn by [`spread_as_drawn`]. Two
+/// all landed on it): every built wall device as it stands, those of one face whose boxes stand
+/// in one another's place (closer than a box's length, but a drawn gang's devices a gang's width
+/// apart), set along it as drawn by [`spread_as_drawn`]. Two
 /// drawn devices never end on one point; devices drawn on one spot (read twice) stay as they are.
 /// How many moved.
 fn spread_collided(d: &mut Drawing, sp: &BuildingSpec, sides: &Sides, pieces: &[HostPiece], upf: f64) -> usize {
@@ -1746,6 +1747,15 @@ fn spread_collided(d: &mut Drawing, sp: &BuildingSpec, sides: &Sides, pieces: &[
     if !(step.is_finite() && step > 0.0) {
         return 0;
     }
+    let reach_gang = super::mepatoms::rules().gang.reach_in * upf / 12.0;
+    let box_len = BOX_IN[1] * upf / 12.0;
+    // Two boxes in one another's place: closer than a box's length, but devices of one drawn gang
+    // a gang's width apart (one box between them).
+    let collide = |a: &Seated, b: &Seated| {
+        let apart = a.seat.centre.dist(b.seat.centre);
+        let ganged = a.family == b.family && a.read.dist(b.read) <= reach_gang && apart >= step * 0.5;
+        apart < box_len * 0.999 && !ganged
+    };
     let mut all = seated_of_built(d, sp, sides, &BTreeSet::new(), upf);
     for s in &mut all {
         s.fixed = false;
@@ -1764,7 +1774,7 @@ fn spread_collided(d: &mut Drawing, sp: &BuildingSpec, sides: &Sides, pieces: &[
                     break;
                 }
                 let (Some(a), Some(b)) = (all.get(i), all.get(j)) else { continue };
-                if a.seat.centre.dist(b.seat.centre) < step * 0.5 {
+                if collide(a, b) {
                     let (ra, rb) = (uf_root(&mut parent, i), uf_root(&mut parent, j));
                     if let Some(x) = parent.get_mut(ra.max(rb)) {
                         *x = ra.min(rb);
@@ -1777,8 +1787,6 @@ fn spread_collided(d: &mut Drawing, sp: &BuildingSpec, sides: &Sides, pieces: &[
     for i in 0..all.len() {
         spots.entry(uf_root(&mut parent, i)).or_default().push(i);
     }
-    let reach_gang = super::mepatoms::rules().gang.reach_in * upf / 12.0;
-    let box_len = BOX_IN[1] * upf / 12.0;
     let mut moved = 0usize;
     for group in spots.values().filter(|g| g.len() >= 2) {
         let members: Vec<&Seated> = group.iter().filter_map(|i| all.get(*i)).collect();
@@ -1788,15 +1796,16 @@ fn spread_collided(d: &mut Drawing, sp: &BuildingSpec, sides: &Sides, pieces: &[
 }
 
 /// Why devices drawn apart stand apart on one face, and the rule's source.
-const SPOT_RULE: &str = "devices drawn apart keep the order and spacing they are drawn at along the face they are set in (a gang's width apart where drawn as one gang, else their drawn distance, never under a box's length); two drawn devices never stand on one point";
-const SPOT_DOC: &str = "rules data: mepatoms.json gang (reach_in), layout_rules.json box.per_gang_in";
+const SPOT_RULE: &str = "devices drawn apart keep the order and spacing they are drawn at along the face they are set in (a gang's width apart where drawn as one gang, up to the most a gang holds, else their drawn distance, never under a box's length); two drawn devices never stand on one point";
+const SPOT_DOC: &str = "rules data: mepatoms.json gang (reach_in, max), layout_rules.json box.per_gang_in";
 
-/// The devices of one spot [`spread_collided`] found (seated on one face within half a gang's
-/// width of each other), read apart: set along that face in the order drawn, each the distance
-/// it is drawn from the one before it (the gang's width where that is within the gang reach,
-/// never under `box_len`), from the spot toward the side the seats pushed them from (off a
-/// wall's end or another wall's stretch), or both ways from it. Devices read on one spot (read
-/// twice, stacked by the layout) are left as they are. How many moved.
+/// The devices of one spot [`spread_collided`] found (seated on one face in one another's
+/// place), read apart: set along that face in the order drawn, each the distance it is drawn
+/// from the one before it (the gang's width where it is of the same gang family within the gang
+/// reach, up to the rules' most devices a gang holds, else never under `box_len`), from the spot
+/// toward the side the seats pushed them from (off a wall's end or another wall's stretch), or
+/// both ways from it. Devices read on one spot (read twice, stacked by the layout) are left as
+/// they are. How many moved.
 fn spread_as_drawn(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated], step: f64, reach_gang: f64, box_len: f64, upf: f64) -> usize {
     let Some(first) = members.first() else { return 0 };
     let pairs = || members.iter().enumerate().flat_map(|(i, a)| members.iter().skip(i + 1).map(move |b| (*a, *b)));
@@ -1816,14 +1825,19 @@ fn spread_as_drawn(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated], s
     if free < 0.0 {
         order.reverse();
     }
-    let mut at = vec![0.0];
+    // A gang holds the rules' most devices (`gang.max`): the next one drawn within its reach
+    // starts the next box, its drawn distance on.
+    let most = super::mepatoms::rules().gang.max.max(1);
+    let (mut at, mut ganged) = (vec![0.0], 1usize);
     for w in order.windows(2) {
         let (a, b) = match w {
             [a, b] => (a, b),
             _ => continue,
         };
         let drawn = a.read.dist(b.read);
-        let gap = if drawn <= reach_gang { step } else { drawn.max(box_len) };
+        let gang = a.family == b.family && drawn <= reach_gang && ganged < most;
+        ganged = if gang { ganged + 1 } else { 1 };
+        let gap = if gang { step } else { drawn.max(box_len) };
         at.push(at.last().copied().unwrap_or(0.0) + gap);
     }
     let span = at.last().copied().unwrap_or(0.0);
@@ -7425,6 +7439,29 @@ mod tests {
         assert!((sa.2.dist(spots[0]) < 1e-6) && (sa.2.x - sb.2.x - 26.0).abs() < 1e-6 && (sa.2.y - sb.2.y).abs() < 1e-6, "{sw:#?}");
         assert!(sb.3.contains("set along its face as drawn") && !sa.3.contains("as drawn"), "{}", sb.3);
         assert_eq!(r.to_json()["spread_off_one_spot"], 1);
+    }
+
+    /// A receptacle and a data outlet drawn 10" apart past a wall's end (within the gang reach,
+    /// but power and low voltage never share a box) seat on one point: they stand their drawn
+    /// distance apart, two boxes, never in one another's place.
+    #[test]
+    fn devices_of_two_gang_families_on_one_point_stand_their_drawn_distance_apart() {
+        let v = |x: &str| json!({"value": x, "source": "print"});
+        let dev = |id: &str, kind: &str, mark: &str, y: f64| json!({"id": id, "kind": kind, "level": "L1", "at_ft": [128.0 / 12.0, y / 12.0], "fields": {"symbol": v("1"), "type": v(mark), "sheet": v("X-9")}});
+        let sp: BuildingSpec = serde_json::from_value(json!({
+            "version": 1, "units_per_foot": 12.0,
+            "levels": [{"name": "L1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0}],
+            "tags": [dev("device:L1:a", "receptacle", "RQ", -4.0), dev("device:L1:b", "data_outlet", "DQ", -14.0)],
+        }))
+        .unwrap();
+        let mut d = Drawing::new_imperial();
+        built_wall(&mut d, (0.6, 0.0), (120.0, 0.0), 6.0);
+        let r = build_devices(&mut d, &sp);
+        assert_eq!((r.built, r.in_wall, r.spread_apart), (2, 2, 1), "{:#}", r.to_json());
+        let sw = switches(&d);
+        let (rq, dq) = (sw.get("RQ").expect("RQ built"), sw.get("DQ").expect("DQ built"));
+        assert_eq!((rq.0.as_str(), rq.1.as_str()), (dq.0.as_str(), dq.1.as_str()), "one face: {sw:#?}");
+        assert!((rq.2.dist(dq.2) - 10.0).abs() < 1e-6, "{sw:#?}");
     }
 
     #[test]
