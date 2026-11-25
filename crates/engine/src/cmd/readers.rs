@@ -55,7 +55,9 @@ fn read_print_set(s: &mut Session, trade: MepKind, level: Option<&str>, apply: b
             super::guided::job_sheet_refs(&job).into_iter().filter(|r| r.trade() != Some(trade) || keep(r)).collect();
         let upf = super::bspec::current(s, "print-set read")
             .map_or(12.0, |(sp, stored)| if stored && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 });
-        (super::printmep::read_sheets(s.doc()?, &refs, upf, Some(trade)), "job drawing", true)
+        // (The pipe plans with the line types the set's plumbing legend letters, Q6872.)
+        let legend = if trade == MepKind::Pipe { super::guided::plumbing_line_legend(s.doc()?, &job) } else { Default::default() };
+        (super::printmep::read_sheets_with(s.doc()?, &refs, upf, Some(trade), &legend), "job drawing", true)
     } else if let Ok(pr) = project(s) {
         let empty = s.doc().map_or(true, |d| d.model.is_empty());
         if !empty && other_trade_sheet(s, want, "").is_none() {

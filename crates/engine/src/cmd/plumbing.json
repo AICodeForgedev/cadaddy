@@ -1,5 +1,6 @@
 {
   "drainage_systems": ["SAN", "ST"],
+  "least_drain": {"size_in": 1.25, "systems": ["SAN", "ST"], "service": "CD", "source": "IPC Table 709.1 (the smallest trap and fixture drain is 1-1/4 inch) and IMC 307.2.2 (a condensate drain is at least 3/4 inch): a line a plan draws as drainage smaller than any drain is a condensate or indirect waste line (Q6872)"},
   "drainage_slope": [
     {"max_size_in": 2.5, "in_per_ft": 0.25, "source": "IPC 704.1: horizontal drainage 2-1/2 inches or less, 1/4 inch per foot"},
     {"max_size_in": 6.0, "in_per_ft": 0.125, "source": "IPC 704.1: horizontal drainage 3 to 6 inches, 1/8 inch per foot"},
