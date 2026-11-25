@@ -363,6 +363,9 @@ pub(crate) struct DeviceBuild {
     /// Wall devices of a gang drawn together that their own seats put on another wall, set
     /// beside the rest of their gang on one face (Q6561).
     pub gang_faced: usize,
+    /// Wall devices drawn apart that their seats put on one spot, spread side by side there
+    /// (fix-takeoff-devices-sharing-spot-miscounted).
+    pub spread_apart: usize,
 }
 
 impl DeviceBuild {
@@ -388,6 +391,7 @@ impl DeviceBuild {
             "connections_moved_to_equipment": self.moved_to_equipment,
             "connections_off_equipment": self.off_equipment,
             "gang_set_on_one_face": self.gang_faced,
+            "spread_off_one_spot": self.spread_apart,
         })
     }
 }
@@ -1661,7 +1665,7 @@ fn gang_on_one_face(d: &mut Drawing, pieces: &[HostPiece], seated: &[Seated], up
             let why = format!(
                 "set beside the {others} other device(s) drawn with it in one box on one face ({{from}} from where its symbol was read; its symbol alone was nearer another wall): {GANG_FACE_RULE}"
             );
-            if let Some(centre) = set_on_face(d, pieces, anchor, m, target, &taken, &why, upf) {
+            if let Some(centre) = set_on_face(d, pieces, anchor, m, target, &taken, (&why, GANG_FACE_DOC), HOST_SNAP_FT * upf, upf) {
                 taken.push(centre);
                 moved += 1;
             }
@@ -1719,7 +1723,124 @@ fn spread_on_one_face(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated]
             taken.push(target);
             continue;
         }
-        if let Some(centre) = set_on_face(d, pieces, first, m, target, &taken, &why, upf) {
+        if let Some(centre) = set_on_face(d, pieces, first, m, target, &taken, (&why, GANG_FACE_DOC), HOST_SNAP_FT * upf, upf) {
+            taken.push(centre);
+            moved += 1;
+        }
+    }
+    moved
+}
+
+/// Most wall devices of one face [`spread_collided`] pairs up (hostile specs).
+const MAX_SPOT_PAIRS: usize = 1_000_000;
+
+/// Wall devices drawn apart that their seats put on one spot of one face
+/// (fix-takeoff-devices-sharing-spot-miscounted: each box pulled to the point of a wall nearest
+/// its symbol, or pushed to one free end of it, so symbols drawn feet apart past a wall's end
+/// all landed on it): every built wall device as it stands, those of one face whose boxes are
+/// within half a gang's width of each other, set along it as drawn by [`spread_as_drawn`]. Two
+/// drawn devices never end on one point; devices drawn on one spot (read twice) stay as they are.
+/// How many moved.
+fn spread_collided(d: &mut Drawing, sp: &BuildingSpec, sides: &Sides, pieces: &[HostPiece], upf: f64) -> usize {
+    let step = super::walllayout::box_per_gang_in() / 12.0 * upf;
+    if !(step.is_finite() && step > 0.0) {
+        return 0;
+    }
+    let mut all = seated_of_built(d, sp, sides, &BTreeSet::new(), upf);
+    for s in &mut all {
+        s.fixed = false;
+    }
+    let mut by_face: BTreeMap<(String, (Handle, i64, i64)), Vec<usize>> = BTreeMap::new();
+    for (i, s) in all.iter().enumerate() {
+        by_face.entry((s.level.clone(), s.face())).or_default().push(i);
+    }
+    let mut parent: Vec<usize> = (0..all.len()).collect();
+    let mut pairs = 0usize;
+    for list in by_face.values() {
+        for (k, &i) in list.iter().enumerate() {
+            for &j in list.iter().skip(k + 1) {
+                pairs += 1;
+                if pairs > MAX_SPOT_PAIRS {
+                    break;
+                }
+                let (Some(a), Some(b)) = (all.get(i), all.get(j)) else { continue };
+                if a.seat.centre.dist(b.seat.centre) < step * 0.5 {
+                    let (ra, rb) = (uf_root(&mut parent, i), uf_root(&mut parent, j));
+                    if let Some(x) = parent.get_mut(ra.max(rb)) {
+                        *x = ra.min(rb);
+                    }
+                }
+            }
+        }
+    }
+    let mut spots: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..all.len() {
+        spots.entry(uf_root(&mut parent, i)).or_default().push(i);
+    }
+    let reach_gang = super::mepatoms::rules().gang.reach_in * upf / 12.0;
+    let box_len = BOX_IN[1] * upf / 12.0;
+    let mut moved = 0usize;
+    for group in spots.values().filter(|g| g.len() >= 2) {
+        let members: Vec<&Seated> = group.iter().filter_map(|i| all.get(*i)).collect();
+        moved += spread_as_drawn(d, pieces, &members, step, reach_gang, box_len, upf);
+    }
+    moved
+}
+
+/// Why devices drawn apart stand apart on one face, and the rule's source.
+const SPOT_RULE: &str = "devices drawn apart keep the order and spacing they are drawn at along the face they are set in (a gang's width apart where drawn as one gang, else their drawn distance, never under a box's length); two drawn devices never stand on one point";
+const SPOT_DOC: &str = "rules data: mepatoms.json gang (reach_in), layout_rules.json box.per_gang_in";
+
+/// The devices of one spot [`spread_collided`] found (seated on one face within half a gang's
+/// width of each other), read apart: set along that face in the order drawn, each the distance
+/// it is drawn from the one before it (the gang's width where that is within the gang reach,
+/// never under `box_len`), from the spot toward the side the seats pushed them from (off a
+/// wall's end or another wall's stretch), or both ways from it. Devices read on one spot (read
+/// twice, stacked by the layout) are left as they are. How many moved.
+fn spread_as_drawn(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated], step: f64, reach_gang: f64, box_len: f64, upf: f64) -> usize {
+    let Some(first) = members.first() else { return 0 };
+    let pairs = || members.iter().enumerate().flat_map(|(i, a)| members.iter().skip(i + 1).map(move |b| (*a, *b)));
+    if members.iter().any(|m| m.face() != first.face()) || pairs().any(|(a, b)| a.read.dist(b.read) < step * 0.5) {
+        return 0;
+    }
+    let along = first.seat.along;
+    let across = along.perp();
+    let n = members.len() as f64;
+    let mid = members.iter().fold(Vec2::new(0.0, 0.0), |a, m| a + m.seat.centre) * (1.0 / n);
+    let read = members.iter().fold(Vec2::new(0.0, 0.0), |a, m| a + m.read) * (1.0 / n);
+    let pushed = (mid - read).dot(along);
+    let free = if pushed.abs() >= step * 0.5 { pushed.signum() } else { 0.0 };
+    // In the order drawn along the face (a column drawn square to it: by how far out from it).
+    let mut order: Vec<&Seated> = members.to_vec();
+    order.sort_by(|a, b| a.read.dot(along).total_cmp(&b.read.dot(along)).then(a.read.dot(across).total_cmp(&b.read.dot(across))));
+    if free < 0.0 {
+        order.reverse();
+    }
+    let mut at = vec![0.0];
+    for w in order.windows(2) {
+        let (a, b) = match w {
+            [a, b] => (a, b),
+            _ => continue,
+        };
+        let drawn = a.read.dist(b.read);
+        let gap = if drawn <= reach_gang { step } else { drawn.max(box_len) };
+        at.push(at.last().copied().unwrap_or(0.0) + gap);
+    }
+    let span = at.last().copied().unwrap_or(0.0);
+    let (dir, from) = if free == 0.0 { (1.0, span / 2.0) } else { (free, 0.0) };
+    let mut taken: Vec<Vec2> = Vec::new();
+    let mut moved = 0usize;
+    let why = format!(
+        "set along its face as drawn beside the {} other device(s) its seat put on one spot with it ({{from}} from where its symbol was read): {SPOT_RULE}",
+        members.len() - 1
+    );
+    for (m, off) in order.iter().zip(at) {
+        let target = mid + along * (dir * (off - from));
+        if target.dist(m.seat.centre) < 1e-6 * upf {
+            taken.push(target);
+            continue;
+        }
+        if let Some(centre) = set_on_face(d, pieces, first, m, target, &taken, (&why, SPOT_DOC), m.seat.moved + span + step, upf) {
             taken.push(centre);
             moved += 1;
         }
@@ -1728,9 +1849,9 @@ fn spread_on_one_face(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated]
 }
 
 /// Sets device `m` in its box on `anchor`'s face nearest `target` (its box within the wall's
-/// piece), unless that is too far from where its symbol was read, behind that face, or a box in
-/// `taken` is there: its mesh, seat, placement (`why`, its `{from}` the distance from its symbol)
-/// and location say so. Where its box's middle went.
+/// piece), unless that is farther than `reach` from where its symbol was read, behind that face,
+/// or a box in `taken` is there: its mesh, seat, placement (`why`, its `{from}` the distance from
+/// its symbol, and the rule's source document) and location say so. Where its box's middle went.
 #[allow(clippy::too_many_arguments)]
 fn set_on_face(
     d: &mut Drawing,
@@ -1739,7 +1860,8 @@ fn set_on_face(
     m: &Seated,
     target: Vec2,
     taken: &[Vec2],
-    why: &str,
+    (why, doc): (&str, &str),
+    reach: f64,
     upf: f64,
 ) -> Option<Vec2> {
     let (w, l) = (BOX_IN[0] * upf / 12.0, BOX_IN[1] * upf / 12.0);
@@ -1755,7 +1877,7 @@ fn set_on_face(
     let from = face_at.dist(m.read);
     // Not where its symbol was drawn after all (too far, or behind that face): left as seated.
     let behind = (m.read - face_at).dot(out) < -piece.half * 2.0;
-    if !from.is_finite() || from > HOST_SNAP_FT * upf || behind || taken.iter().any(|c| c.dist(centre) < step * 0.5) {
+    if !from.is_finite() || from > reach || behind || taken.iter().any(|c| c.dist(centre) < step * 0.5) {
         return None;
     }
     let e = d.model.get(m.handle)?;
@@ -1773,7 +1895,7 @@ fn set_on_face(
         "placement",
         Prop::new(
             format!("in its wall, its face flush with the wall's face, {}", why.replace("{from}", &super::walltypes::frac(from / upf * 12.0))),
-            Source::from_doc(SourceKind::Rule, GANG_FACE_DOC),
+            Source::from_doc(SourceKind::Rule, doc),
         ),
     );
     store.set("location", location_prop(centre.x, centre.y, m.z[1], upf));
@@ -2178,6 +2300,7 @@ pub(crate) fn rehost_devices(d: &mut Drawing, sp: &BuildingSpec) -> usize {
         let mut all = seated_of_built(d, sp, &sides, &orphan_set, upf);
         all.extend(seated);
         gang_on_one_face(d, &pieces, &all, upf);
+        spread_collided(d, sp, &sides, &pieces, upf);
     }
     moved
 }
@@ -3460,6 +3583,7 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
     }
     // Devices drawn as one gang that their own seats split onto two walls: on one face (Q6561).
     report.gang_faced = gang_on_one_face(d, &pieces, &seated, upf);
+    report.spread_apart = spread_collided(d, sp, &sides, &pieces, upf);
     for ((sheet, level), (n, near, far)) in views {
         let (all, _, _) = sheet_outside.get(&(sheet.clone(), level.clone())).copied().unwrap_or_default();
         let view = if sheet.is_empty() { "a sheet with no number".to_string() } else { format!("sheet {sheet}") };
@@ -7266,6 +7390,41 @@ mod tests {
         assert!(s3.3.contains("of its gang in one box") && s3.3.contains("another wall is built into"), "{}", s3.3);
         assert!(!sd.3.contains("of its gang"), "{}", sd.3);
         assert_eq!(r.gang_faced, 1);
+    }
+
+    /// fix-takeoff-devices-sharing-spot-miscounted: two switches drawn 26" apart in a column past
+    /// a wall's end (farther apart than the rules' gang reach: no drawn gang) each seat alone at
+    /// the wall's end, on one point. They stand along the wall as drawn instead (their drawn
+    /// distance apart, in the order drawn), never two on one point.
+    #[test]
+    fn devices_drawn_apart_that_seat_on_one_point_are_spread_along_the_face() {
+        let v = |x: &str| json!({"value": x, "source": "print"});
+        let dev = |id: &str, mark: &str, at: [f64; 2]| json!({"id": id, "kind": "switch", "level": "L1", "at_ft": at, "fields": {"symbol": v("1"), "type": v(mark), "sheet": v("X-9")}});
+        let at = |y: f64| [128.0 / 12.0, y / 12.0];
+        let sp: BuildingSpec = serde_json::from_value(json!({
+            "version": 1, "units_per_foot": 12.0,
+            "levels": [{"name": "L1", "elevation_ft": 0.0, "height_ft": 10.0, "ceiling_ft": 9.0}],
+            "tags": [dev("device:L1:a", "SA", at(-4.0)), dev("device:L1:b", "SB", at(-30.0))],
+        }))
+        .unwrap();
+        let mut d = Drawing::new_imperial();
+        let a = built_wall(&mut d, (0.6, 0.0), (120.0, 0.0), 6.0);
+        // Alone, each takes the wall's end: one point.
+        let pieces = host_pieces(&d, 12.0);
+        let one = |y: f64| seat(&pieces, "L1", Vec2::new(128.0, y), 46.0, &[], 12.0, true, None).map(|s| s.centre);
+        let spots: Vec<Vec2> = [-4.0, -30.0].into_iter().map(|y| one(y).expect("seated")).collect();
+        assert!(spots.iter().all(|p| p.dist(spots[0]) < 1e-6), "{spots:?}");
+        let r = build_devices(&mut d, &sp);
+        assert_eq!((r.built, r.in_wall), (2, 2), "{:#}", r.to_json());
+        assert_eq!(r.spread_apart, 1, "{:#}", r.to_json());
+        let sw = switches(&d);
+        let (sa, sb) = (sw.get("SA").expect("SA built"), sw.get("SB").expect("SB built"));
+        // Both on the wall's one face, as far apart as drawn (26": farther than a gang, so two
+        // boxes), the one drawn nearer the wall at the spot, the other along the wall's run.
+        assert!(sw.values().all(|s| s.0 == a.hex() && s.1 == "0.000,-1.000"), "{sw:#?}");
+        assert!((sa.2.dist(spots[0]) < 1e-6) && (sa.2.x - sb.2.x - 26.0).abs() < 1e-6 && (sa.2.y - sb.2.y).abs() < 1e-6, "{sw:#?}");
+        assert!(sb.3.contains("set along its face as drawn") && !sa.3.contains("as drawn"), "{}", sb.3);
+        assert_eq!(r.to_json()["spread_off_one_spot"], 1);
     }
 
     #[test]
