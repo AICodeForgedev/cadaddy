@@ -32,6 +32,9 @@ use cadaddy_mepfix::tagid::Sim;
 const TEMPLATE_MIN_SHEETS: usize = 4;
 /// The share of a size's sheets that must draw a spot of the page for it to be template.
 const TEMPLATE_SHARE: f64 = 0.7;
+/// The share of a level's plan's own lines (in its region) the template may take and still be
+/// a frame round it: more, and the sheets of its size share the floor plan there ([`SheetLines::new`]).
+const PLAN_TAKEN_SHARE: f64 = 0.5;
 /// Most line points kept for one sheet.
 const MAX_SHEET_POINTS: usize = 200_000;
 /// Fewest points (after the template is left out) on each side for a judgement or a fit.
@@ -120,8 +123,12 @@ pub(crate) struct LineworkFit {
 }
 
 impl SheetLines {
-    /// The linework of the sheets `rects` (drawing units, `k_in` units per inch).
-    pub(crate) fn new(d: &Drawing, rects: &[[f64; 4]], k_in: f64) -> Self {
+    /// The linework of the sheets `rects` (drawing units, `k_in` units per inch). `plans` are the
+    /// levels' plan regions (drawing units, each on the sheet holding its middle): where the
+    /// template would take most of a plan's own lines, the spots of its region are no template
+    /// (Q6905: a set whose trade plans print the floor plan's background where the architectural
+    /// plan draws it lost the floor's walls from every sheet, the plan's own too).
+    pub(crate) fn new(d: &Drawing, rects: &[[f64; 4]], k_in: f64, plans: &[[f64; 4]]) -> Self {
         let k_in = if k_in.is_finite() && k_in > 0.0 { k_in } else { 1.0 };
         let step = 24.0 * k_in;
         // Each object onto the sheet holding its middle (sheets lie side by side: by their left
@@ -192,7 +199,21 @@ impl SheetLines {
                 }
             }
             let need = ((g.len() as f64 * TEMPLATE_SHARE).ceil() as usize).max(3);
-            let template: HashSet<(i64, i64)> = count.into_iter().filter(|(_, n)| *n >= need).map(|(c, _)| c).collect();
+            let mut template: HashSet<(i64, i64)> = count.into_iter().filter(|(_, n)| *n >= need).map(|(c, _)| c).collect();
+            // A level's plan region on a sheet of the group whose own lines the template would
+            // take most of: the sheets share the floor plan there (trade plans printing it as
+            // their background), not a frame; its spots stay (the frame round it goes).
+            for p in plans {
+                let c = Vec2::new(0.5 * (p[0] + p[2]), 0.5 * (p[1] + p[3]));
+                let Some(i) = g.iter().copied().find(|i| inside(&rects[*i], c)) else { continue };
+                let (a, b) = (rel(i, &Vec2::new(p[0].min(p[2]), p[1].min(p[3]))), rel(i, &Vec2::new(p[0].max(p[2]), p[1].max(p[3]))));
+                let in_area = |c: &(i64, i64)| c.0 >= a.0 && c.0 <= b.0 && c.1 >= a.1 && c.1 <= b.1;
+                let own: Vec<(i64, i64)> = pts[i].iter().map(|q| rel(i, q)).filter(in_area).collect();
+                let taken = own.iter().filter(|c| template.contains(c)).count();
+                if !own.is_empty() && taken as f64 > PLAN_TAKEN_SHARE * own.len() as f64 {
+                    template.retain(|c| !in_area(c));
+                }
+            }
             // A spot next to the template is its (lines a little off from sheet to sheet).
             let near = |c: (i64, i64)| (-1..=1).any(|dx| (-1..=1).any(|dy| template.contains(&(c.0 + dx, c.1 + dy))));
             for &i in g {
@@ -789,14 +810,57 @@ mod tests {
         sheet(10_000.0, 2.0 / 3.0, [600.0, 450.0]);
         let mut rects: Vec<[f64; 4]> = (0..4).map(|i| [2000.0 * f64::from(i), 0.0, 2000.0 * f64::from(i) + 1728.0, 1152.0]).collect();
         rects.push([10_000.0, 0.0, 11_152.0, 768.0]);
-        let lines = SheetLines::new(&d, &rects, 1.0);
+        let lines = SheetLines::new(&d, &rects, 1.0, &[]);
         assert!((0..5).all(|i| lines.stripped(i)), "every sheet's template known");
         let strip = [10_000.0 + 1500.0 * 2.0 / 3.0, -10.0, 11_160.0, 780.0];
         assert_eq!(lines.count(4, Some(&strip)), 0, "its title block left out");
         let plan = [10_000.0 + 590.0 * 2.0 / 3.0, 440.0 * 2.0 / 3.0, 10_000.0 + 1110.0 * 2.0 / 3.0, 760.0 * 2.0 / 3.0];
         assert!(lines.count(4, Some(&plan)) > 10, "its plan kept");
-        let square = SheetLines::new(&d, &[rects[0], rects[1], rects[2], rects[3], [10_000.0, 0.0, 10_768.0, 768.0]], 1.0);
+        let square = SheetLines::new(&d, &[rects[0], rects[1], rects[2], rects[3], [10_000.0, 0.0, 10_768.0, 768.0]], 1.0, &[]);
         assert!(!square.stripped(4), "a sheet of another shape has none of their template");
+    }
+
+    /// Q6905: four sheets of one size that all draw the floor's plan in the same spot (the
+    /// architectural plan and three trade plans printing it as their background): the border
+    /// and title block they share are the template, the plan where the level's plan region is
+    /// is not, and every sheet keeps it. Without the region, the plan goes with the template.
+    #[test]
+    fn a_floor_plan_every_sheet_prints_in_one_spot_is_no_template() {
+        let mut d = Drawing::default();
+        let mut line = |a: [f64; 2], b: [f64; 2]| {
+            let l = cadaddy_doc::Line { a: cadaddy_geom::Vec3::new(a[0], a[1], 0.0), b: cadaddy_geom::Vec3::new(b[0], b[1], 0.0) };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Line(l)).ok();
+        };
+        for i in 0..4 {
+            let x0 = 2000.0 * f64::from(i);
+            for [a, b] in [
+                [(20.0, 20.0), (1708.0, 20.0)],
+                [(1708.0, 20.0), (1708.0, 1132.0)],
+                [(1708.0, 1132.0), (20.0, 1132.0)],
+                [(20.0, 1132.0), (20.0, 20.0)],
+                [(1550.0, 20.0), (1550.0, 1132.0)],
+                // the floor's walls: an outline and a partition
+                [(200.0, 200.0), (1000.0, 200.0)],
+                [(1000.0, 200.0), (1000.0, 800.0)],
+                [(1000.0, 800.0), (200.0, 800.0)],
+                [(200.0, 800.0), (200.0, 200.0)],
+                [(600.0, 200.0), (600.0, 800.0)],
+            ] {
+                line([x0 + a.0, a.1], [x0 + b.0, b.1]);
+            }
+        }
+        let rects: Vec<[f64; 4]> = (0..4).map(|i| [2000.0 * f64::from(i), 0.0, 2000.0 * f64::from(i) + 1728.0, 1152.0]).collect();
+        let plan = [150.0, 150.0, 1050.0, 850.0];
+        let strip = |i: usize| [2000.0 * i as f64 + 1500.0, -10.0, 2000.0 * i as f64 + 1740.0, 1160.0];
+        let walls = |i: usize| [2000.0 * i as f64 + 150.0, 150.0, 2000.0 * i as f64 + 1050.0, 850.0];
+        let lines = SheetLines::new(&d, &rects, 1.0, &[plan]);
+        for i in 0..4 {
+            assert!(lines.stripped(i), "{i}");
+            assert_eq!(lines.count(i, Some(&strip(i))), 0, "sheet {i}: its title block left out");
+            assert!(lines.count(i, Some(&walls(i))) > 50, "sheet {i}: the floor's walls kept: {}", lines.count(i, Some(&walls(i))));
+        }
+        let before = SheetLines::new(&d, &rects, 1.0, &[]);
+        assert_eq!(before.count(0, Some(&walls(0))), 0, "with no plan region the walls are template");
     }
 
     /// A made-up floor's walls (inches, 150' by 100'), sampled every 6": an outline and

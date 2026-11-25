@@ -1350,7 +1350,8 @@ pub(super) fn arch_placer(
     // Each sheet's linework, its border and title block left out, and each level's plan's: to
     // check a placement by the frame and to fit a sheet nothing else places (Q6284).
     let k_in0 = super::perceive::units_per_inch(d);
-    let lines = std::sync::Arc::new(super::sheetreg::SheetLines::new(d, &sheets.iter().map(|b| b.rect).collect::<Vec<_>>(), k_in0));
+    let plan_regions: Vec<[f64; 4]> = plans.iter().map(|(_, r)| *r).collect();
+    let lines = std::sync::Arc::new(super::sheetreg::SheetLines::new(d, &sheets.iter().map(|b| b.rect).collect::<Vec<_>>(), k_in0, &plan_regions));
     // A level's plan linework leaves out what its sheet's other views draw (an elevation or a
     // detail beside the plan, Q6396: a trade's roof plan fitted onto the roof sheet's elevation
     // of a screen wall), each sheet's views read off it alone. A point in a plan view stays.
