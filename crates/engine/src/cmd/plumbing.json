@@ -49,6 +49,12 @@
     {"words": ["FLOOR DRAIN", "FLOOR SINK", "CLEANOUT", "CLEAN OUT", "INTERCEPTOR", "SUMP"], "systems": ["SAN"]},
     {"words": ["HOSE", "EYEWASH", "MIXING VALVE", "WATER VALVE", "BOOSTER", "EXPANSION TANK"], "systems": ["CW"]}
   ],
+  "schedule_services": {
+    "columns": {"SAN": ["waste", "waste_below", "trap"], "V": ["vent"], "CW": ["cw"], "HW": ["hw"]},
+    "required": ["SAN"],
+    "required_basis": "code: every plumbing fixture that receives water or waste discharges to the sanitary drainage system (IPC 301.3), so a fixture the trade connects to the waste keeps its waste where its schedule row leaves the waste cell blank (an omission of the schedule, corrected for the field and noted)",
+    "basis": "the documents: a fixture's connections are the services its fixture schedule row fills; a blank cell (-, N/A, nothing) in a connection column of a row that fills other columns is no connection of that service, nothing built or asked for it; a fixture with no row, or a row that fills no connection column, takes the code and trade practice connections of its kind"
+  },
   "system_names": {"SAN": "waste", "V": "vent", "CW": "cold_water", "HW": "hot_water"},
   "drain_stacks": {
     "about": "Drainage above grade leaves its storey only by a stack (fix-plumbing-no-vertical-pipe): each connected set of a storey's drains (its waste mains and branches, drawn or filled in) that no stack or riser of their system serves is carried down by one to the building drain; a set within reach of a stack is joined to it by a level arm",
