@@ -2141,7 +2141,7 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
                 .sum::<f64>()
                 / upf;
             lines.push(format!(
-                "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans, {} of the luminaires mounted on it), {} pole(s) and base(s) carrying {} head(s), {} existing left out, {} site equipment ({} moved to where it is drawn), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
+                "{} ({}): {} luminaire(s) ({} luminaire(s) and {} equipment on the building left to its plans, {} of the luminaires mounted on it), {} pole(s) and base(s) carrying {} head(s), {} existing left out, {} site equipment ({} moved to where it is drawn; {} box mark(s) read: {} box(es) built one per drawn symbol, {} at an outline no box symbol's size and {} with no symbol by them not built, {} in a legend or note), {} drawn run(s), {} called, {} inferred, {:.0} ft of buried conduit; circuits {:?}; sizes on the sheet {}",
                 number,
                 fit.method,
                 built.tags.len(),
@@ -2153,6 +2153,11 @@ pub(crate) fn site_work_step(s: &mut Session, job: &mut GuidedJob, result: &mut 
                 built.existing,
                 built.equipment.iter().filter(|e| e.kind != "pole").count() + built.moved.len(),
                 built.moved.len(),
+                read.boxes.read,
+                read.boxes.built,
+                read.boxes.refused,
+                read.boxes.bare,
+                read.boxes.legend,
                 built.drawn_runs,
                 built.called_runs,
                 built.inferred_runs,

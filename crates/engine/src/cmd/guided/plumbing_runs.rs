@@ -1778,7 +1778,70 @@ pub(super) fn fixture_tag_sheets(job: &GuidedJob) -> BTreeSet<String> {
 /// its table's header (Q6705). A schedule an agent read off a sheet's picture (a schedule printed
 /// as an image: [`picture_plumbing_schedules`]) is taken first. With the page it is on, its sheet
 /// and how many pages were looked at.
+///
+/// A tag the plumbing trade's own fixture tables list (its sheets that aren't plans:
+/// [`cadaddy_mepfix::equip_reader::fixture_names`]) that the schedule found has no row for (a
+/// copy of the schedule on another trade's sheet printing that row with no name) joins it, named
+/// as that table names it (Q6894; [`find_plumbing_schedule_added`] says which).
 pub(super) fn find_plumbing_schedule(
+    d: &cadaddy_doc::Drawing,
+    job: &GuidedJob,
+) -> (Option<(cadaddy_mepfix::fixture_schedule::FixtureSchedule, cadaddy_doc::Drawing, String)>, usize) {
+    let (found, looked, _) = find_plumbing_schedule_added(d, job);
+    (found, looked)
+}
+
+/// [`find_plumbing_schedule`], with the rows the plumbing tables added (each: tag, name, and the
+/// sheet and table naming it).
+#[allow(clippy::type_complexity)]
+pub(super) fn find_plumbing_schedule_added(
+    d: &cadaddy_doc::Drawing,
+    job: &GuidedJob,
+) -> (
+    Option<(cadaddy_mepfix::fixture_schedule::FixtureSchedule, cadaddy_doc::Drawing, String)>,
+    usize,
+    Vec<cadaddy_mepfix::equip_reader::ListedFixture>,
+) {
+    let (mut found, looked) = find_plumbing_schedule_read(d, job);
+    let mut added = Vec::new();
+    if let Some((sch, _, _)) = &mut found {
+        let mut tables = Vec::new();
+        for (number, page) in non_plan_pages(job, "P") {
+            tables.extend(cadaddy_mepfix::equip_reader::read_tables(&page, &number));
+        }
+        added = add_listed_fixtures(sch, &cadaddy_mepfix::equip_reader::fixture_names(&tables));
+    }
+    (found, looked, added)
+}
+
+/// The fixtures `listed` names that `sch` has no row for, added to it (each its listed name and
+/// remarks): those added.
+pub(super) fn add_listed_fixtures(
+    sch: &mut cadaddy_mepfix::fixture_schedule::FixtureSchedule,
+    listed: &[cadaddy_mepfix::equip_reader::ListedFixture],
+) -> Vec<cadaddy_mepfix::equip_reader::ListedFixture> {
+    let have: BTreeSet<String> = sch.rows.iter().map(|r| r.tag.trim().to_ascii_uppercase()).collect();
+    let mut added = Vec::new();
+    for f in listed {
+        if have.contains(&f.tag) || sch.rows.len() >= MAX_LISTED_ROWS {
+            continue;
+        }
+        sch.rows.push(cadaddy_mepfix::fixture_schedule::ScheduledFixture {
+            tag: f.tag.clone(),
+            fixture: f.fixture.clone(),
+            remarks: f.remarks.clone(),
+            ..Default::default()
+        });
+        added.push(f.clone());
+    }
+    added
+}
+
+/// Most rows a plumbing fixture schedule is grown to by [`add_listed_fixtures`].
+const MAX_LISTED_ROWS: usize = 2_000;
+
+/// [`find_plumbing_schedule`] before the plumbing tables' rows join it.
+fn find_plumbing_schedule_read(
     d: &cadaddy_doc::Drawing,
     job: &GuidedJob,
 ) -> (Option<(cadaddy_mepfix::fixture_schedule::FixtureSchedule, cadaddy_doc::Drawing, String)>, usize) {

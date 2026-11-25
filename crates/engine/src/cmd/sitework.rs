@@ -137,6 +137,91 @@ pub(crate) struct BuildingLight {
     pub source: String,
 }
 
+/// A box mark's letters and the box they name (`J` a junction box, `PB` a pull box).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct BoxMark {
+    pub mark: String,
+    pub kind: String,
+}
+
+/// A box kind's size where no document gives one, and how it is mounted.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct BoxSize {
+    pub kind: String,
+    pub size_in: [f64; 2],
+    pub height_in: f64,
+    pub mounting: String,
+    pub source: String,
+}
+
+/// The site boxes a plan marks (`J`, `PB`, `HH`, Q6901): each at the one small symbol its mark
+/// sits in or touches, its size by its note or its kind's default.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Boxes {
+    pub marks: Vec<BoxMark>,
+    pub marks_source: String,
+    /// How far from its mark its symbol may be, in text heights.
+    pub touch_h: f64,
+    /// Its symbol's least size: in, and in text heights (the larger rules).
+    pub symbol_min_in: f64,
+    pub symbol_min_h: f64,
+    /// Its symbol's largest size: ft, and in text heights (the larger rules).
+    pub symbol_max_ft: f64,
+    pub symbol_max_h: f64,
+    pub symbol_source: String,
+    /// How far from its symbol a key note's number marker ties it, in text heights.
+    pub keynote_reach_h: f64,
+    /// How far from its symbol an equipment label ties it, in text heights.
+    pub tie_reach_h: f64,
+    pub tie_source: String,
+    pub sizes: Vec<BoxSize>,
+    /// The largest box a note may size, ft (a vault).
+    pub noted_max_ft: f64,
+    pub size_source: String,
+}
+
+impl Boxes {
+    /// The box kind a mark names (`J` → `junction_box`).
+    pub(crate) fn kind_of(&self, mark: &str) -> Option<&str> {
+        self.marks.iter().find(|m| m.mark.eq_ignore_ascii_case(mark)).map(|m| m.kind.as_str())
+    }
+    /// A box kind's default size (`pull_box`).
+    pub(crate) fn size_of(&self, kind: &str) -> Option<&BoxSize> {
+        self.sizes.iter().find(|s| s.kind == kind)
+    }
+}
+
+/// The box size (in) a label or note prints: `17"X30"`, `17" x 30"`, `4'X4'`, `2'-0" X 3'-0"`;
+/// the first two sides of the first such size, each over 2 in and up to `max_in`.
+pub(crate) fn noted_box_in(text: &str, max_in: f64) -> Option<[f64; 2]> {
+    let up = foot_marks(text).to_ascii_uppercase();
+    // `17" X 30"` read as one token.
+    let joined = up.replace(" X ", "X").replace(" X", "X").replace("X ", "X");
+    let side = |v: &str| -> Option<f64> {
+        let v = v.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '.')).trim_end_matches('.');
+        if let Some((ft, rest)) = v.split_once('\'') {
+            let ft: f64 = ft.parse().ok()?;
+            let inch = rest.trim_start_matches('-').trim_end_matches('"');
+            let inch: f64 = if inch.is_empty() { 0.0 } else { inch.parse().ok()? };
+            Some(ft * 12.0 + inch)
+        } else {
+            v.strip_suffix('"')?.parse().ok()
+        }
+    };
+    joined.split_whitespace().take(400).find_map(|tok| {
+        let parts: Vec<&str> = tok.split('X').collect();
+        if !(2..=3).contains(&parts.len()) {
+            return None;
+        }
+        let a = side(parts.first()?)?;
+        let b = side(parts.get(1)?)?;
+        [a, b].iter().all(|v| v.is_finite() && *v > 2.0 && *v <= max_in).then_some([a, b])
+    })
+}
+
 /// The rules data (`sitework.json`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -211,7 +296,7 @@ pub(crate) struct Rules {
     pub legend_row_chars: usize,
     pub legend_source: String,
     pub ground_words: Vec<String>,
-    pub box_marks: Vec<String>,
+    pub boxes: Boxes,
     pub site_light_words: Vec<String>,
     pub site_type_words: Vec<String>,
     pub site_type_source: String,
@@ -720,6 +805,30 @@ pub(crate) struct Equip {
     pub height_in: f64,
     /// The circuit tags printed by it (`LP-11`).
     pub circuits: Vec<String>,
+    /// The box size (in) its label or key note prints (`17"X30"`).
+    pub noted_in: Option<[f64; 2]>,
+    /// Where its kind and size were told (a box's key note, the label it is tied to).
+    pub told_by: Option<String>,
+    /// What a box serves: the equipment label or key note it is tied to (a sign's junction box).
+    pub serves: Option<String>,
+}
+
+/// What the box marks on a sheet came to (Q6901): one box per drawn symbol, the rest counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BoxMarks {
+    /// Box marks read (`J`, `PB`, `HH` standing alone on the plan).
+    pub read: usize,
+    /// Boxes built, one per drawn symbol.
+    pub built: usize,
+    /// Marks whose only outline by them is no box symbol's size (a dot, a landscape island, a
+    /// curb) or a hatch's piece: not built.
+    pub refused: usize,
+    /// Marks with no closed shape by them: not built.
+    pub bare: usize,
+    /// Marks in a legend's or schedule's row: no box.
+    pub legend: usize,
+    /// Marks at a symbol another mark already built.
+    pub same_symbol: usize,
 }
 
 /// A conduit note and where its lines are.
@@ -763,6 +872,8 @@ pub(crate) struct SiteRead {
     /// A photometric plan's view beside the site plan on its sheet (`views_source`): a pole of
     /// its within `same_pole_ft` of one of its type already built is that pole.
     pub photometric_view: bool,
+    /// What its box marks came to.
+    pub boxes: BoxMarks,
 }
 
 pub(crate) fn bbox_of(pts: &[[f64; 2]]) -> [f64; 4] {
@@ -1354,38 +1465,80 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
         }
     }
     out.lights = one_pole_heads(std::mem::take(&mut out.lights), r.head_spread_ft * upf, r.max_heads);
-    // The boxes in grade their marks name (`J`, `PB`), at the symbol by each.
-    let pull_box = r.equipment.iter().find(|k| k.kind == "pull_box");
+    // The boxes their marks name (`J`, `PB`, `HH`, Q6901): each at the one small closed shape its
+    // mark sits in or touches, never a cluster of the linework round it; its kind and size told
+    // by its key note or the label it is tied to after the labels are read.
+    // The sheet's key note lists: their notes are no labels at a symbol (a note naming a handhole
+    // is told to the box its number marks).
+    let key_lists = super::keynotes::any_lists(&all);
+    let in_list = |t: &TextItem| key_lists.iter().any(|l| in_area(&l.area, [t.at.x, t.at.y]));
+    let bx = &r.boxes;
+    let mut legend_rows: BTreeSet<usize> = BTreeSet::new();
+    let (box_min, box_max) = ((bx.symbol_min_in / 12.0 * upf).max(bx.symbol_min_h * h), (bx.symbol_max_ft * upf).max(bx.symbol_max_h * h));
     for t in &texts {
         let mark = t.value.trim().to_ascii_uppercase();
-        if out.equipment.len() >= MAX_ITEMS || !r.box_marks.contains(&mark) {
+        let Some(kind) = bx.kind_of(&mark) else { continue };
+        if out.equipment.len() >= MAX_ITEMS {
+            break;
+        }
+        out.boxes.read += 1;
+        if in_list(t) || legend_row(&texts, t, r.legend_row_chars) {
+            out.boxes.legend += 1;
+            // Its row's description (`JUNCTION BOX`) is no label at a symbol either.
+            let tb = text_box(t);
+            legend_rows.extend(
+                texts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| (o.at.y - t.at.y).abs() < 0.5 * t.height && o.at.x > tb[2] - 0.1 * t.height && o.at.x - tb[2] < 6.0 * t.height)
+                    .map(|(j, _)| j),
+            );
             continue;
         }
         let tb = text_box(t);
-        if let Some((bb, members)) = cluster_near(&shapes, &used, &tb, reach, join, symbol_max, &big)
-            && let Some(symbol) = members.first().copied()
-        {
-            used.extend(members);
-            if labelled_existing(&texts, &union(bb, tb), 3.0 * h) {
-                out.existing += 1;
-                continue;
+        let mid = centre(&tb);
+        let touch = bx.touch_h * h;
+        // The closed shapes it sits in or touches, the one holding it first, then the nearest.
+        let mut by: Vec<(&Shape, bool, f64)> =
+            shapes.iter().map(|s| (s, gap(&s.bbox(), mid) <= 0.0, box_gap(&tb, &s.bbox()))).filter(|(_, _, g)| *g <= touch).collect();
+        by.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.total_cmp(&b.2)).then(a.0.size().total_cmp(&b.0.size())));
+        let fits = |s: &Shape| s.size() >= box_min && s.size() <= box_max && !big(s);
+        let Some(&(sym, ..)) = by.iter().find(|(s, ..)| fits(s)) else {
+            if by.is_empty() {
+                out.boxes.bare += 1;
+            } else {
+                out.boxes.refused += 1;
             }
-            out.equipment.push(Equip {
-                kind: "pull_box".into(),
-                label: mark,
-                bbox: bb,
-                symbol,
-                utility: false,
-                height_in: pull_box.map_or(24.0, |k| k.height_in),
-                circuits: Vec::new(),
-            });
+            continue;
+        };
+        if used.contains(&sym.handle) {
+            out.boxes.same_symbol += 1;
+            continue;
         }
+        used.insert(sym.handle);
+        let bb = sym.bbox();
+        if labelled_existing(&texts, &union(bb, tb), 3.0 * h) {
+            out.existing += 1;
+            continue;
+        }
+        out.equipment.push(Equip {
+            kind: kind.to_string(),
+            label: mark,
+            bbox: bb,
+            symbol: sym.handle,
+            utility: false,
+            height_in: bx.size_of(kind).map_or(24.0, |k| k.height_in),
+            circuits: Vec::new(),
+            noted_in: None,
+            told_by: None,
+            serves: None,
+        });
     }
     // The site equipment its labels name, at the symbol by each.
     let equip_words: BTreeSet<&str> = r.equipment.iter().flat_map(|k| k.words.iter().flat_map(|w| words_of(w))).collect();
-    let mut labelled: BTreeSet<usize> = BTreeSet::new();
+    let mut labelled: BTreeSet<usize> = legend_rows;
     for (i, t) in texts.iter().enumerate() {
-        if out.equipment.len() >= MAX_ITEMS || labelled.contains(&i) {
+        if out.equipment.len() >= MAX_ITEMS || labelled.contains(&i) || in_list(t) {
             continue;
         }
         // A line with a word of an equipment's name (`MONUMENT` over `SIGN`): its label read.
@@ -1404,6 +1557,9 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
         let Some(kind) = r.equipment.iter().find(|k| has_any(&label_up, &k.words)) else { continue };
         let lb = lines.iter().filter_map(|j| texts.get(*j)).map(|x| text_box(x)).fold(text_box(t), union);
         let max_ft = if kind.max_ft > 0.0 { kind.max_ft.min(r.equipment_max_ft) } else { r.equipment_max_ft };
+        // A box its label sizes (`4'X6' VAULT`) may be drawn as large.
+        let noted_in = bx.size_of(&kind.kind).and_then(|_| noted_box_in(&label_up, bx.noted_max_ft * 12.0));
+        let max_ft = noted_in.map_or(max_ft, |n| max_ft.max(n[0].max(n[1]) / 12.0 * 1.25));
         let fits = |s: &&Shape| {
             let size = s.size();
             size >= r.equipment_min_ft * upf && size <= max_ft * upf && !big(s) && !used.contains(&s.handle)
@@ -1444,11 +1600,60 @@ pub(crate) fn read(sheet: &str, page: &Drawing, area: [f64; 4], lum_types: &BTre
                     utility: has_any(&label_up, &r.utility_words),
                     height_in: kind.height_in,
                     circuits: Vec::new(),
+                    told_by: noted_in.map(|_| format!("its label \"{}\"", label.chars().take(r.label_max_chars).collect::<String>())),
+                    noted_in,
+                    serves: None,
                 });
             }
             None => out.unplaced_labels.push(label),
         }
     }
+    // Each marked box told by its key note's marker by it (the note's kind and size) and tied to
+    // the equipment labelled beside it (a sign's junction box), Q6901.
+    let pull_kind = r.equipment.iter().find(|k| k.kind == "pull_box");
+    let marked: Vec<usize> = (0..out.equipment.len()).filter(|k| out.equipment.get(*k).is_some_and(|q| bx.kind_of(&q.label).is_some())).collect();
+    for k in marked {
+        let Some(bb) = out.equipment.get(k).map(|q| q.bbox) else { continue };
+        let note = key_lists
+            .iter()
+            .flat_map(|l| {
+                texts.iter().filter(move |t| !in_area(&l.area, [t.at.x, t.at.y])).filter_map(move |t| {
+                    let n = l.notes.iter().find(|n| n.number == t.value.trim())?;
+                    let ok = t.height >= 0.6 * l.number_h && t.height <= 1.6 * l.number_h;
+                    ok.then(|| (n, box_gap(&text_box(t), &bb)))
+                })
+            })
+            .filter(|(_, g)| *g <= bx.keynote_reach_h * h)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(n, _)| n.clone());
+        let device = out
+            .equipment
+            .iter()
+            .filter(|o| bx.size_of(&o.kind).is_none())
+            .map(|o| (o, box_gap(&o.bbox, &bb)))
+            .filter(|(_, g)| *g <= bx.tie_reach_h * h)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(o, _)| o.label.clone());
+        let Some(q) = out.equipment.get_mut(k) else { continue };
+        if let Some(n) = note {
+            let up = n.text.to_ascii_uppercase();
+            let cite = format!("key note {}: {}", n.number, n.text.chars().take(r.label_max_chars).collect::<String>());
+            if pull_kind.is_some_and(|pk| has_any(&up, &pk.words)) {
+                q.kind = "pull_box".into();
+                q.height_in = bx.size_of("pull_box").map_or(q.height_in, |s| s.height_in);
+            } else if q.kind == "junction_box" {
+                q.serves = Some(cite.clone());
+            }
+            q.noted_in = noted_box_in(&up, bx.noted_max_ft * 12.0);
+            q.told_by = Some(cite);
+        }
+        if q.kind == "junction_box"
+            && let Some(d) = device
+        {
+            q.serves = Some(d);
+        }
+    }
+    out.boxes.built = out.equipment.iter().filter(|q| bx.kind_of(&q.label).is_some()).count();
     // The panel circuit tags: a column of them (a sign's three circuits) or a line of several is
     // one group. A group by a piece of site equipment (a sign, a box) gives it its circuits (side
     // by side by boxes side by side, each its own); one by a symbol no type mark names marks that
@@ -2872,12 +3077,41 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
                 format!("SITE-{}-{}", q.kind.to_ascii_uppercase().replace('_', "-"), seq.equipment)
             };
         let in_grade = q.kind == "pull_box";
+        // A box (Q6901): where its symbol is drawn, its size its note's or its kind's default,
+        // never the extent of what is drawn round it.
+        let box_size = r.boxes.size_of(&q.kind);
+        let (mb, size_from) = match box_size {
+            Some(bs) => {
+                let [w, d] = q.noted_in.unwrap_or(bs.size_in);
+                let (hw, hd) = (w / 24.0 * upf, d / 24.0 * upf);
+                let from = match (&q.noted_in, &q.told_by) {
+                    (Some(_), Some(by)) => format!("noted: {by} ({})", r.boxes.size_source),
+                    _ => format!("rule: {}", bs.source),
+                };
+                ([mc[0] - hw, mc[1] - hd, mc[0] + hw, mc[1] + hd], from)
+            }
+            None => (mb, format!("drawn: its symbol on {sheet}")),
+        };
         let mut props = BTreeMap::new();
         props.insert("NAME".into(), q.label.clone());
         props.insert("PROVENANCE".into(), "drawn".into());
         props.insert("TRADE".into(), "electrical".into());
-        props.insert("BASIS".into(), format!("drawn on {placed_by}; its height the kind's usual: {}", r.equipment_source));
-        props.insert("MOUNTING".into(), if in_grade { "in grade".into() } else { "on a concrete pad".into() });
+        let basis = match (box_size, &q.told_by) {
+            (Some(_), Some(by)) => format!("drawn on {placed_by} (its mark at its symbol); told by {by}; {}", r.boxes.tie_source),
+            (Some(_), None) => format!("drawn on {placed_by} (its mark at its symbol); {}", r.boxes.marks_source),
+            _ => format!("drawn on {placed_by}; its height the kind's usual: {}", r.equipment_source),
+        };
+        props.insert("BASIS".into(), basis);
+        let mounting = match (box_size, &q.serves) {
+            (Some(bs), Some(on)) if !in_grade => format!("{} ({on})", bs.mounting),
+            (Some(bs), _) => bs.mounting.clone(),
+            _ if in_grade => "in grade".into(),
+            _ => "on a concrete pad".into(),
+        };
+        props.insert("MOUNTING".into(), mounting);
+        if let Some(on) = &q.serves {
+            props.insert("SERVES".into(), on.chars().take(r.label_max_chars).collect());
+        }
         if q.utility {
             props.insert("FURNISHED BY".into(), super::utilityxfmr::rules().furnished_by.clone());
         }
@@ -2885,7 +3119,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
         sources.insert(super::utilityxfmr::SITE_SOURCE.to_string(), "outside the building".to_string());
         sources.insert(MARK.to_string(), sheet.to_string());
         sources.insert("position".into(), format!("drawn: {placed_by}"));
-        sources.insert("size".into(), format!("drawn: its symbol on {sheet}"));
+        sources.insert("size".into(), size_from);
         sources.insert("symbol".into(), q.symbol.hex());
         sources.insert("height".into(), format!("rule: {}", r.equipment_source));
         let height_ft = q.height_in / 12.0;
@@ -2903,7 +3137,7 @@ pub(crate) fn plan(sp: &BuildingSpec, read: &SiteRead, fit: &Fit, slab: &str, se
             confidence: 0.7,
             ..MepEquipment::default()
         });
-        if !in_grade {
+        if !in_grade && box_size.is_none() {
             let x = super::utilityxfmr::rules();
             out.pads.push(PadDecision {
                 equipment: tag.clone(),
@@ -4674,7 +4908,7 @@ mod tests {
         pline(&mut d, "E-SITE", &square([11_600.0, 3_250.0], 12.0), true);
         text(&mut d, "SP-13", 11_640.0, 3_245.0, h);
         pline(&mut d, "E-SITE", &square([10_500.0, 3_200.0], 12.0), true);
-        text(&mut d, "J", 10_520.0, 3_195.0, h);
+        text(&mut d, "PB", 10_520.0, 3_195.0, h);
         pline(&mut d, "E-POWR", &square([11_400.0, 2_200.0], 50.0), true);
         text(&mut d, "UTILITY CO. PAD MOUNTED", 11_480.0, 2_210.0, h);
         text(&mut d, "TRANSFORMER.", 11_480.0, 2_180.0, h);
@@ -4906,7 +5140,7 @@ mod tests {
         // Two boxes in grade, a line of two tags over them.
         for x in [11_000.0, 11_080.0] {
             pline(&mut d, "E-SITE", &square([x, 2_800.0], 12.0), true);
-            text(&mut d, "J", x - 4.0, 2_780.0, h);
+            text(&mut d, "PB", x - 4.0, 2_780.0, h);
         }
         text(&mut d, "SP-17,19 SP-21,23", 10_975.0, 2_830.0, h);
         // A transformer pad far from its label, its leader reaching it.
@@ -5289,6 +5523,95 @@ mod tests {
         let fit = register(&read, &sp, "Level 1", true);
         let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
         assert_eq!(built.equipment.iter().filter(|e| e.kind == "pull_box").count(), 1);
+    }
+
+    /// Q6901: a site plan's box marks build a box only at the one small symbol each mark sits in
+    /// or touches. A circled `J` against a sign's pad, and one in a hexagon beside a key note's
+    /// marker and a curb's pieces, were read as the cluster of everything drawn round them (boxes
+    /// 10 ft across, the sign's own pad taken); a stray letter in a landscape island and one on a
+    /// dot-sized square were pull boxes 8 by 10 ft and 3 in. Now: the sign's and the detector's
+    /// junction boxes at grade on them, the key note's handhole in grade at its noted size, every
+    /// box its note's or its kind's size (none over 3 ft), the rest counted, not built.
+    #[test]
+    fn box_marks_build_one_box_at_their_own_symbol_sized_by_note_or_rule() {
+        let mut d = Drawing::default();
+        let h = 18.0;
+        pline(&mut d, "-BASEC-BUILD", &[[10_000.0, 2_000.0], [10_960.0, 2_000.0], [10_960.0, 2_600.0], [10_000.0, 2_600.0]], true);
+        let ring = |c: [f64; 2], r: f64, n: u32| -> Vec<[f64; 2]> {
+            (0..n).map(|k| f64::from(k) * std::f64::consts::TAU / f64::from(n)).map(|a| [c[0] + r * a.cos(), c[1] + r * a.sin()]).collect()
+        };
+        // A sign's pad with its label, a circled J against it.
+        pline(&mut d, "0", &square([11_600.0, 3_000.0], 40.0), true);
+        text(&mut d, "MONUMENT SIGN", 11_660.0, 2_990.0, h);
+        pline(&mut d, "0", &ring([11_535.0, 3_000.0], 14.0, 16), true);
+        text(&mut d, "J", 11_530.0, 2_992.0, h);
+        // A detector's J in a circle, its key note's hexagon against it and curb pieces round both.
+        pline(&mut d, "0", &ring([10_500.0, 3_300.0], 14.0, 16), true);
+        text(&mut d, "J", 10_495.0, 3_292.0, h);
+        pline(&mut d, "0", &ring([10_535.0, 3_300.0], 18.0, 6), true);
+        text(&mut d, "2", 10_530.0, 3_292.0, h);
+        for k in 0..4 {
+            let x = 10_420.0 + 60.0 * f64::from(k);
+            pline(&mut d, "0", &[[x, 3_330.0], [x + 50.0, 3_330.0], [x + 50.0, 3_336.0], [x, 3_336.0]], true);
+        }
+        // A J the key note calls a handhole, its size printed in the note.
+        pline(&mut d, "0", &square([12_300.0, 3_600.0], 12.0), true);
+        text(&mut d, "J", 12_295.0, 3_592.0, h);
+        pline(&mut d, "0", &ring([12_340.0, 3_600.0], 18.0, 6), true);
+        text(&mut d, "3", 12_335.0, 3_592.0, h);
+        // A landscape island with a stray letter OCR read in it; a dot-sized square by another.
+        pline(&mut d, "0", &[[12_800.0, 2_200.0], [12_896.0, 2_200.0], [12_896.0, 2_320.0], [12_800.0, 2_320.0]], true);
+        text(&mut d, "J", 12_840.0, 2_250.0, h);
+        pline(&mut d, "0", &square([13_200.0, 2_500.0], 1.5), true);
+        text(&mut d, "J", 13_202.0, 2_496.0, h);
+        // A J with nothing drawn by it, and the legend's row.
+        text(&mut d, "J", 9_400.0, 4_600.0, h);
+        pline(&mut d, "0", &ring([9_410.0, 1_300.0], 14.0, 16), true);
+        text(&mut d, "J", 9_405.0, 1_292.0, h);
+        text(&mut d, "JUNCTION BOX AT GRADE", 9_440.0, 1_292.0, h);
+        // The key notes.
+        text(&mut d, "KEYNOTES:", 13_300.0, 4_800.0, h);
+        text(&mut d, "1. MARQUEE SIGN, SEE ELEVATIONS.", 13_300.0, 4_760.0, h);
+        text(&mut d, "2. DRIVE-THRU VEHICLE DETECTOR LOOP.", 13_300.0, 4_730.0, h);
+        text(&mut d, "3. 24\"X36\" HANDHOLE IN GRADE.", 13_300.0, 4_700.0, h);
+        let read = read("E-001", &d, [9_000.0, 1_000.0, 14_000.0, 5_000.0], &BTreeSet::new(), 12.0);
+        let of = |k: &str| read.equipment.iter().filter(|q| q.kind == k).collect::<Vec<_>>();
+        assert_eq!(of("pull_box").len(), 1, "{:?}", read.equipment);
+        assert_eq!(of("junction_box").len(), 2, "{:?}", read.equipment);
+        assert_eq!(of("sign").len(), 1, "the sign keeps its pad: {:?} {:?}", read.equipment, read.unplaced_labels);
+        assert!(of("pull_box").iter().all(|q| q.noted_in == Some([24.0, 36.0])), "{:?}", of("pull_box"));
+        let serves: Vec<Option<String>> = of("junction_box").iter().map(|q| q.serves.clone()).collect();
+        assert!(serves.iter().any(|s| s.as_deref() == Some("MONUMENT SIGN")), "{serves:?}");
+        assert!(serves.iter().any(|s| s.as_deref().is_some_and(|v| v.starts_with("key note 2: DRIVE-THRU"))), "{serves:?}");
+        assert_eq!(read.boxes, BoxMarks { read: 7, built: 3, refused: 2, bare: 1, legend: 1, same_symbol: 0 }, "{:?}", read.boxes);
+
+        let sp = spec_with_slab();
+        let fit = register(&read, &sp, "Level 1", true);
+        let built = plan(&sp, &read, &fit, "Level 1", &mut Seq::default());
+        let boxes: Vec<&MepEquipment> = built.equipment.iter().filter(|e| e.kind == "pull_box" || e.kind == "junction_box").collect();
+        assert_eq!(boxes.len(), 3, "{boxes:?}");
+        // None over 3 ft; each sized by its note or its kind's default, never by what is drawn round it.
+        let side = |e: &MepEquipment| (e.max[0] - e.min[0]).abs().max((e.max[1] - e.min[1]).abs()) / sp.units_per_foot;
+        assert!(boxes.iter().all(|e| side(e) <= 3.0), "{boxes:?}");
+        let pb = boxes.iter().find(|e| e.kind == "pull_box");
+        assert!(pb.is_some_and(|e| e.bottom_ft < 0.0 && (side(e) - 3.0).abs() < 1e-6), "{pb:?}");
+        assert!(pb.is_some_and(|e| e.sources.get("size").is_some_and(|v| v.starts_with("noted: key note 3"))), "{pb:?}");
+        for e in boxes.iter().filter(|e| e.kind == "junction_box") {
+            assert!(e.bottom_ft == 0.0 && (side(e) - 0.5).abs() < 1e-6, "{e:?}");
+            assert!(e.sources.get("size").is_some_and(|v| v.starts_with("rule: trade practice")), "{e:?}");
+            assert!(e.properties.get("MOUNTING").is_some_and(|m| m.starts_with("at grade on the device")), "{e:?}");
+            assert!(!built.pads.iter().any(|p| p.equipment == e.tag), "a junction box stands on no pad: {:?}", built.pads);
+        }
+    }
+
+    #[test]
+    fn a_box_size_is_read_from_its_note() {
+        assert_eq!(noted_box_in("PROVIDE 17\"X30\" HANDHOLE", 144.0), Some([17.0, 30.0]));
+        assert_eq!(noted_box_in("17\" x 30\" x 18\" PULL BOX", 144.0), Some([17.0, 30.0]));
+        assert_eq!(noted_box_in("4'X6' VAULT", 144.0), Some([48.0, 72.0]));
+        assert_eq!(noted_box_in("2'-0\" X 3'-0\" BOX", 144.0), Some([24.0, 36.0]));
+        assert_eq!(noted_box_in("24X36 BOX", 144.0), None);
+        assert_eq!(noted_box_in("20'X30' PAD", 144.0), None);
     }
 
     /// Q6786: a civil grading plan at 1" = 20' beside the trade's site plan: the building's

@@ -3243,12 +3243,49 @@
    ]
   },
   "levels.open_below_words": {
-   "source": "drafting convention: a label on a mezzanine's (or any upper floor's) plan marking a space with no floor, open to the storey under it (`OPEN TO BELOW`); the space is left out of the level's floor slab (Q6322, wallgen.rs). Compared word for word, punctuation ignored",
+   "source": "drafting convention: a label on a mezzanine's (or any upper floor's) plan marking a space with no floor, open to the storey under it (`OPEN TO BELOW`), or no room of the deck (`UNOCCUPIED`, `VOID`, `OPEN`: Q6879); the space is left out of the level's floor slab (Q6322, wallgen.rs). Compared word for word, punctuation ignored",
    "words": [
     "OPEN TO BELOW",
     "OPEN BELOW",
     "OPEN TO FLOOR BELOW",
-    "OPEN TO LEVEL BELOW"
+    "OPEN TO LEVEL BELOW",
+    "OPEN",
+    "OPEN AREA",
+    "VOID",
+    "UNOCCUPIED",
+    "UNOCCUPIED SPACE",
+    "UNOCCUPIED AREA"
+   ]
+  },
+  "levels.printed_area_words": {
+   "source": "drafting convention: the heading a cover or code sheet prints each storey's floor area under (`ACTUAL AREA:` then `FIRST FLOOR: 4,814 SF`); the built floor is reported beside each storey's figure (Q6879, floorcheck.rs). The heading's words, punctuation ignored",
+   "words": [
+    "ACTUAL AREA",
+    "ACTUAL AREAS",
+    "ACTUAL BUILDING AREA",
+    "BUILDING AREA",
+    "BUILDING AREAS",
+    "GROSS AREA",
+    "GROSS FLOOR AREA",
+    "GROSS BUILDING AREA",
+    "FLOOR AREA",
+    "FLOOR AREAS"
+   ]
+  },
+  "levels.outdoor_room_words": {
+   "source": "drafting convention and trade practice: a room tagged with one of these words is an outdoor space with a slab or deck of its own where the plan draws it (`UPPER PATIO 126`), never part of the storey's floor inside its exterior walls (Q6879, wallgen.rs `outdoor_room`). A word of the room's name",
+   "words": [
+    "PATIO",
+    "TERRACE",
+    "PORCH",
+    "STOOP",
+    "BALCONY",
+    "VERANDA",
+    "VERANDAH",
+    "LANAI",
+    "COURTYARD",
+    "PLAZA",
+    "YARD"
    ]
   },
   "levels.plate_mark_words": {
@@ -3573,6 +3610,10 @@
      "ST"
     ]
    ]
+  },
+  "pipes.legend_line_words": {
+   "source": "drafting convention: a plumbing or mechanical legend row naming a line type (`FW  FILTERED WATER PIPING`, `GW  GREASE WASTE PIPING`) keys the letters printed in that line's breaks and along it: the line's label, never a device or fixture mark (Q6894)",
+   "words": ["PIPING", "PIPE"]
   },
   "pipes.water_systems": {
    "source": "(trade practice: the water systems a floor's plumbing plan draws; moved from guided.rs `WATER`)",
@@ -3969,7 +4010,8 @@
     "EQ",
     "SIM",
     "DN",
-    "SIZE"
+    "SIZE",
+    "UNOCCUPIED"
    ]
   },
   "rooms.no_fixture_rooms": {

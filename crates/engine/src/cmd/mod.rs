@@ -170,6 +170,7 @@ pub(crate) mod fixturebody;
 pub(crate) mod fixturefit;
 pub(crate) mod fixturetags;
 pub(crate) mod floorasm;
+pub(crate) mod floorcheck;
 pub(crate) mod floortypes;
 pub mod fourd;
 pub(crate) mod fpsupervise;

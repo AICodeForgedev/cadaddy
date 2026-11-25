@@ -580,6 +580,60 @@ fn a_fixture_schedules_equipment_rows_are_equipment() {
     assert_eq!(got, want);
 }
 
+/// Q6894: a plumbing fixture's tag is a fixture wherever a table lists it. A table of no
+/// equipment title whose rows a `FIXTURE` column names (a sanitary sizing table) is fixtures, not
+/// equipment by its tags' prefix (`P-` is the plumbing schedule's, never `pump`); nor is a tag
+/// the fixture schedule lists when another table prints it. An equipment row of the fixture
+/// schedule, named in its model column, is still that equipment by its words.
+#[test]
+fn a_plumbing_fixtures_tag_is_no_equipment_by_its_prefix() {
+    use cadaddy_mepfix::equip_reader::{Table, fixture_names, fixture_tags, scheduled};
+    let table = |title: &str, columns: &[&str], rows: &[&[&str]]| Table {
+        sheet: "Q-0".into(),
+        title: title.into(),
+        columns: columns.iter().map(|c| c.to_string()).collect(),
+        rows: rows.iter().map(|r| columns.iter().zip(r.iter()).map(|(c, v)| (c.to_string(), v.to_string())).collect()).collect(),
+    };
+    let fixtures = table(
+        "SCHEDULE OF FIXTURES",
+        &["MARK", "MODEL NUMBER", "REMARKS"],
+        &[
+            &["P-1", "WATER CLOSET WC-100 ELONGATED", "WITH THE WATER HEATER SHUT-OFF"],
+            &["P-4", "TWO BOWL SINK BY OWNER", ""],
+            &["P-6", "WATER HEATER - TANK MODEL-W", ""],
+            &["P-9", "BOOSTER PUMP MODEL-B", ""],
+            // A row naming only who supplies it names no fixture.
+            &["P-20", "BY OTHERS", ""],
+        ],
+    );
+    // A table naming its rows' fixtures, under a title that names no kind.
+    let sizing = table(
+        "DRAINAGE LOAD TABULATION",
+        &["FIXTURE", "DESIGNATION", "DFU", "QUANTITY"],
+        &[&["WATER CLOSET", "P-1", "4", "1"], &["TWO BOWL SINK", "P-4", "3", "1"], &["FLOOR DRAIN", "P-7", "2", "3"]],
+    );
+    // A table with no title kind and no fixture column, that only prints the tags.
+    let other = table("CONNECTION LIST", &["TAG", "SUPPLY"], &[&["P-4", "1/2"], &["P-12", "3/4"]]);
+    assert_eq!(fixture_tags(std::slice::from_ref(&fixtures)).into_iter().collect::<Vec<_>>(), ["P-1", "P-20", "P-4"].map(String::from).to_vec());
+    // Before the fix the sizing table's P-1, P-4 and P-7 and the list's P-4 were pumps by the `P`.
+    for order in [vec![sizing.clone(), fixtures.clone(), other.clone()], vec![fixtures, other, sizing]] {
+        let got: Vec<(String, String)> = scheduled(&order).into_iter().map(|x| (x.tag, x.kind)).collect();
+        assert!(!got.iter().any(|(t, _)| ["P-1", "P-4", "P-7"].contains(&t.as_str())), "{got:?}");
+        // A tag no fixture table lists keeps what its letters say.
+        assert!(got.contains(&("P-12".to_string(), "pump".to_string())), "{got:?}");
+        // Each fixture named as its schedule names it (its model column's words before the
+        // model number), else as the other table does; the equipment rows are none.
+        let names: Vec<(String, String, String)> = fixture_names(&order).into_iter().map(|f| (f.tag, f.fixture, f.title)).collect();
+        let want = [
+            ("P-1", "WATER CLOSET", "SCHEDULE OF FIXTURES"),
+            ("P-4", "TWO BOWL SINK", "SCHEDULE OF FIXTURES"),
+            ("P-7", "FLOOR DRAIN", "DRAINAGE LOAD TABULATION"),
+        ];
+        assert_eq!(names, want.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect::<Vec<_>>());
+        assert!(fixture_names(&order).iter().any(|f| f.tag == "P-4" && f.remarks == "BY OWNER"), "the supplier kept with its remarks");
+    }
+}
+
 /// Q6579: two schedules each printing a bare `1` in their tag columns (an air handling unit's,
 /// an exhaust fan's) are two units, each of its own table's kind; a tag with letters printed
 /// twice is still one.

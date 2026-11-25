@@ -36,6 +36,10 @@ const LEADER_SLANT: f64 = 0.17;
 /// overlapping it by at least half) is a wall's line, no leader.
 const WALL_FACE_MIN_H: f64 = 0.15;
 const WALL_FACE_MAX_H: f64 = 3.0;
+/// A plain leader (level or plumb, no arrowhead: [`Leaders::plain_ends`]) starts within this many
+/// label heights of its lettering (Q6884: a little farther off than a slanted one, as it is set
+/// clear of the lettering's line).
+pub(crate) const PLAIN_START_H: f64 = 2.2;
 /// A symbol within this many label heights of a leader's tip is the one it points at.
 pub(crate) const LEADER_SNAP_H: f64 = 2.0;
 /// A label's letters are about this share of its height wide.
@@ -263,6 +267,11 @@ impl Leaders {
     /// Whether a piece is a wall's face: another piece parallel to it a wall's thickness off,
     /// overlapping it.
     fn walled(&self, i: usize, h: f64) -> bool {
+        self.walled_but(i, h, &|_, _| false)
+    }
+
+    /// The same, a parallel piece `but` says of (by its ends) not counted.
+    fn walled_but(&self, i: usize, h: f64, but: &dyn Fn(Vec2, Vec2) -> bool) -> bool {
         let Some(&(a, b)) = self.segs.get(i) else { return false };
         let len = a.dist(b);
         if len <= 0.0 {
@@ -283,7 +292,7 @@ impl Leaders {
                 return false;
             }
             let off = (c - a).cross(u).abs();
-            if off < WALL_FACE_MIN_H * h || off > WALL_FACE_MAX_H * h {
+            if off < WALL_FACE_MIN_H * h || off > WALL_FACE_MAX_H * h || but(c, d) {
                 return false;
             }
             let (t0, t1) = ((c - a).dot(u), (d - a).dot(u));
@@ -314,6 +323,53 @@ impl Leaders {
         for tip in self.tips(label, with) {
             if !out.iter().any(|t| t.dist(tip) <= h) && out.len() < MAX_TAG_LEADERS {
                 out.push(tip);
+            }
+        }
+        out
+    }
+
+    /// The far ends of the plain lines from a label's lettering (or from one of `with`) that land
+    /// on a symbol (`on`: whether a point is on one of the kind the label names), which
+    /// [`Leaders::leader_ends`] leaves out (Q6884): one straight piece, level or plumb, no
+    /// arrowhead, starting within [`PLAIN_START_H`] label heights of the lettering. Alone such a
+    /// line is as likely a cabinet's or a door's edge as a leader; ending on the symbol it is the
+    /// leader many sets draw. Leaders drawn side by side (labels printed next to each other, each
+    /// to its own device) are no wall's two faces: a parallel piece that also ends on a symbol
+    /// doesn't make one a wall's.
+    pub(crate) fn plain_ends(&self, label: &TextItem, with: &[&TextItem], on: &dyn Fn(Vec2) -> bool) -> Vec<Vec2> {
+        let h = label.height;
+        if !h.is_finite() || h <= 0.0 {
+            return Vec::new();
+        }
+        let boxes: Vec<(Vec2, Vec2, f64)> = std::iter::once(label).chain(with.iter().copied()).map(baseline).collect();
+        let by_lettering = |p: Vec2, r: f64| boxes.iter().any(|(s, e, th)| seg_dist(p, *s, *e) <= r + 0.5 * th);
+        let mut starts: BTreeSet<usize> = BTreeSet::new();
+        for t in std::iter::once(label).chain(with.iter().copied()) {
+            let (s, e, th) = baseline(t);
+            starts.extend(self.ending_near(s.mid(e), 0.5 * s.dist(e) + PLAIN_START_H * h + th));
+        }
+        let mut out: Vec<Vec2> = Vec::new();
+        for i in starts {
+            let Some(&(a, b)) = self.segs.get(i) else { continue };
+            let len = a.dist(b);
+            if len < LEADER_MIN_H * h || len > LEADER_MAX_H * h {
+                continue;
+            }
+            let (near, far) = match (by_lettering(a, PLAIN_START_H * h), by_lettering(b, PLAIN_START_H * h)) {
+                (true, false) => (a, b),
+                (false, true) => (b, a),
+                _ => continue,
+            };
+            if slant((far - near) * (1.0 / len), label.rotation)
+                || self.head_at(near, h)
+                || !on(far)
+                || self.tip_on_lettering(far, &boxes)
+                || self.walled_but(i, h, &|c, d| on(c) || on(d))
+            {
+                continue;
+            }
+            if !out.iter().any(|t| t.dist(far) <= h) && out.len() < MAX_TAG_LEADERS {
+                out.push(far);
             }
         }
         out
@@ -378,7 +434,10 @@ impl Leaders {
                 dir = d;
                 slanted |= slant(d, label.rotation);
             }
-            if !slanted || self.tip_on_lettering(tip, &boxes) {
+            // A level or plumb line is a leader too when it ends in an arrowhead away from the
+            // lettering (Q6884: a circuit label set off its device, the arrow ending on it); a bare
+            // one is a wall's, a cabinet's or a door's edge.
+            if !(slanted || self.head_at(tip, h)) || self.tip_on_lettering(tip, &boxes) {
                 continue;
             }
             tips.push(tip);
@@ -419,7 +478,8 @@ pub(crate) fn leader_pieces(
 ) {
     let leaderish = |k: &cadaddy_doc::EntityKind| match k {
         cadaddy_doc::EntityKind::Line(_) => true,
-        cadaddy_doc::EntityKind::LwPolyline(pl) => !pl.closed && pl.vertices.len() <= MAX_LEADER_CORNERS,
+        // (An outlined arrowhead is a closed polyline of three corners, Q6884.)
+        cadaddy_doc::EntityKind::LwPolyline(pl) => (!pl.closed && pl.vertices.len() <= MAX_LEADER_CORNERS) || arrowhead(k).is_some(),
         _ => arrowhead(k).is_some(),
     };
     if out.len() >= MAX_LEADER_SEGS {
@@ -1122,6 +1182,45 @@ mod tests {
         // A symbol drawn by the tip is the one it points at.
         let (at, _) = locate(&l, &[], Some(&leaders), &[Vec2::new(42.0, -31.0), Vec2::new(2.0, 1.0)], 6.0);
         assert!(at.dist(Vec2::new(42.0, -31.0)) < 1e-9, "{at:?}");
+    }
+
+    #[test]
+    fn a_level_line_ending_in_an_arrowhead_is_a_leader() {
+        // `X-7` at (0,0), a level line from the lettering's end to (40,2) with a filled arrowhead
+        // there: a leader; with the head at the lettering's end instead, it points at the label.
+        let l = text("X-7", 0.0, 0.0);
+        let head = |c: [f64; 2]| {
+            cadaddy_doc::EntityKind::Solid(cadaddy_doc::Solid {
+                corners: [
+                    cadaddy_geom::Vec3::new(c[0], c[1] - 1.0, 0.0),
+                    cadaddy_geom::Vec3::new(c[0] + 2.0, c[1], 0.0),
+                    cadaddy_geom::Vec3::new(c[0], c[1] + 1.0, 0.0),
+                    cadaddy_geom::Vec3::new(c[0], c[1] + 1.0, 0.0),
+                ],
+            })
+        };
+        let line = cadaddy_doc::EntityKind::Line(cadaddy_doc::Line {
+            a: cadaddy_geom::Vec3::new(11.0, 2.0, 0.0),
+            b: cadaddy_geom::Vec3::new(40.0, 2.0, 0.0),
+        });
+        let leaders = Leaders::of([line.clone(), head([39.0, 2.0])].iter(), 8.0);
+        assert_eq!(locate(&l, &[], Some(&leaders), &[], 6.0).1, Spot::Leader);
+        let backwards = Leaders::of([line.clone(), head([10.0, 2.0])].iter(), 8.0);
+        assert_eq!(locate(&l, &[], Some(&backwards), &[], 6.0).1, Spot::Label);
+        // With no head it is a plain line: no leader, unless it ends on a symbol the caller knows.
+        let bare = Leaders::of([line.clone()].iter(), 8.0);
+        let on = |p: Vec2| p.dist(Vec2::new(41.0, 2.0)) <= 3.0;
+        assert!(bare.leader_ends(&l, &[]).is_empty() && bare.plain_ends(&l, &[], &|_| false).is_empty());
+        assert_eq!(bare.plain_ends(&l, &[], &on), [Vec2::new(40.0, 2.0)]);
+        // Beside another leader to a symbol (labels side by side) it is no wall's face; beside a
+        // wall's other face that ends on nothing it is.
+        let twin = cadaddy_doc::EntityKind::Line(cadaddy_doc::Line {
+            a: cadaddy_geom::Vec3::new(20.0, 10.0, 0.0),
+            b: cadaddy_geom::Vec3::new(40.0, 10.0, 0.0),
+        });
+        let on_both = |p: Vec2| on(p) || p.dist(Vec2::new(41.0, 10.0)) <= 3.0;
+        assert_eq!(Leaders::of([line.clone(), twin.clone()].iter(), 8.0).plain_ends(&l, &[], &on_both), [Vec2::new(40.0, 2.0)]);
+        assert!(Leaders::of([line, twin].iter(), 8.0).plain_ends(&l, &[], &on).is_empty());
     }
 
     #[test]
