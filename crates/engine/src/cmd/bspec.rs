@@ -3097,6 +3097,23 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
     let mut notes: Vec<String> = Vec::new();
     s.event("build.progress", json!({"step": "trace_rooms", "detail": "tracing room outlines"}));
     let mut rooms = trace_rooms(s, &sp, &mut notes)?;
+    // A room traced in a space its upper floor's plan labels open to below or unoccupied (Q6879):
+    // that space has no floor, so no room.
+    {
+        let d = s.doc()?;
+        let levels = g.rules.levels.iter().filter(|l| l.sheet.is_none());
+        let lowest = levels.clone().map(|l| l.elevation_ft).fold(f64::INFINITY, f64::min);
+        let open: Vec<(&str, Vec<Vec2>)> =
+            levels.filter(|l| l.elevation_ft > lowest + 1e-6).map(|l| (l.name.as_str(), wallgen::open_below_labels(d, l))).filter(|(_, at)| !at.is_empty()).collect();
+        let before = rooms.len();
+        rooms.retain(|t| !open.iter().any(|(level, at)| *level == t.level && at.iter().any(|p| cadaddy_geom::point_in_polygon(&t.outline, *p))));
+        if rooms.len() < before {
+            notes.push(format!(
+                "{} room(s) traced in a space the plan labels open to below or unoccupied left out: no floor there, no room.",
+                before - rooms.len()
+            ));
+        }
+    }
     build_step(s, "rooms traced", build_start);
     let trace_ms = build_start.elapsed().as_millis();
     s.event("build.progress", json!({"step": "trace_rooms_done", "rooms": rooms.len(), "ms": trace_ms}));
@@ -3124,7 +3141,20 @@ pub(crate) fn build_spec_with_budget(s: &mut Session, g: &WallGen, budget_s: u64
             Some(wallgen::RoomCeiling { level: t.level.clone(), outline: t.outline.clone(), area: t.cached_area, ceiling_ft, source })
         })
         .collect();
-    let mut r = wallgen::build_with_progress(s, g, &deadline, &ceilings)?;
+    // The traced rooms the floors are under (Q6879): an outdoor one (a patio, a terrace) on a
+    // slab of its own.
+    let floors_under: Vec<wallgen::RoomFloor> = rooms
+        .iter()
+        .map(|t| {
+            let name = t.room.and_then(|i| sp.rooms.get(i)).map(|r| r.name.as_str()).or(t.name.as_deref()).unwrap_or_default();
+            let label = match t.number.as_deref().filter(|n| !n.trim().is_empty()) {
+                Some(n) => format!("{name} {n}"),
+                None => name.to_string(),
+            };
+            wallgen::RoomFloor { level: t.level.clone(), outline: t.outline.clone(), outdoor: wallgen::outdoor_room(name), name: label }
+        })
+        .collect();
+    let mut r = wallgen::build_with_progress(s, g, &deadline, &ceilings, &floors_under)?;
     build_step(s, "walls built", build_start);
     let wall_ms = build_start.elapsed().as_millis();
     s.event("build.progress", json!({"step": "walls_done", "ms": wall_ms, "walls": r["walls"]}));

@@ -49,21 +49,39 @@ impl Outline {
 /// foot) stand round, inside `lo`–`hi` (their faces' extents); none when they do not enclose it.
 #[cfg(test)]
 pub(super) fn building(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64) -> Option<Outline> {
-    building_with(walls, lo, hi, upf, false, &OpenBelow::default()).0
+    building_with(walls, lo, hi, upf, false, &PlateHints::default()).0
 }
 
-/// The spaces a plan labels open to the storey under it ([`building_open`]): each label's
-/// insertion point, and the plan's other lines that may edge such a space (a guardrail, a slab
-/// edge: centreline ends, sheet units), which are no walls.
+/// What a level's plan says of its floor besides its walls ([`building_open`]): the spaces it
+/// labels open to the storey under it (each label's insertion point, and the plan's other lines
+/// that may edge such a space: a guardrail, a slab edge, centreline ends, sheet units, which are
+/// no walls); its rooms (traced outlines, sheet units: each has floor under it, Q6879); its
+/// window panes (centreline ends and thickness: no way into a space); and the tread lines of the
+/// stair flights going down from it (none on the lowest storey: no floor over them).
 #[derive(Clone, Copy, Default)]
-pub(super) struct OpenBelow<'a> {
+pub(super) struct PlateHints<'a> {
     pub at: &'a [Vec2],
     pub edges: &'a [(Vec2, Vec2)],
+    pub rooms: &'a [Vec<Vec2>],
+    pub panes: &'a [(Vec2, Vec2, f64)],
+    pub flights: &'a [(Vec2, Vec2)],
 }
 
-/// What [`building_open`] did with the spaces labelled open to below.
+/// What [`building_open`] did with the spaces labelled open to below, the rooms and the spaces
+/// closed off from the floor (Q6879; areas in square feet).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct OpenTally {
+    /// Spaces the walls close round only across a wider gap than the plate's, taken in for the
+    /// rooms in them ([`with_rooms`]), and their area.
+    pub rooms_added: usize,
+    pub rooms_sf: usize,
+    /// Closed spaces left out of the floor ([`less_closed`]), and their area.
+    pub closed: usize,
+    pub closed_sf: usize,
+    /// Strips hung off the walls' faces trimmed ([`trimmed`]), square feet.
+    pub trimmed_sf: usize,
+    /// Stair flights' openings left out ([`less_flights`]), square feet.
+    pub flights_sf: usize,
     /// Spaces left out of the plate.
     pub carved: usize,
     /// Labels on the plate whose space could not be traced to an edge (it gets out to most of the
@@ -83,14 +101,14 @@ pub(super) struct OpenTally {
 /// alone; one that gets out to most of the plate or is smaller than a room stays floor. When the
 /// walls do not close round the building (its open side has no wall), the plate is the walls'
 /// extents less the spaces, and none when no space is left out.
-pub(super) fn building_open(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64, open: &OpenBelow) -> (Option<Outline>, OpenTally) {
+pub(super) fn building_open(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64, open: &PlateHints) -> (Option<Outline>, OpenTally) {
     building_with(walls, lo, hi, upf, false, open)
 }
 
 /// [`building`] with every gap up to the widest closed ([`CLOSE_FT`]): the whole building, a
 /// corridor open at its ends to the outside included (what may stand in it, not its slab).
 pub(super) fn building_whole(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64) -> Option<Outline> {
-    building_with(walls, lo, hi, upf, true, &OpenBelow::default()).0
+    building_with(walls, lo, hi, upf, true, &PlateHints::default()).0
 }
 
 /// A group of joined wall pieces smaller than this share of the largest group (by its cells) is
@@ -277,7 +295,7 @@ fn loop_groups(walls: &[(Vec2, Vec2, f64)], group: &[usize], sizes: &[usize], g:
     kept
 }
 
-fn building_with(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64, whole: bool, open: &OpenBelow) -> (Option<Outline>, OpenTally) {
+fn building_with(walls: &[(Vec2, Vec2, f64)], lo: Vec2, hi: Vec2, upf: f64, whole: bool, open: &PlateHints) -> (Option<Outline>, OpenTally) {
     let mut tally = OpenTally::default();
     let o = plate_with(walls, lo, hi, upf, whole, false, open, &mut tally);
     (o, tally)
@@ -293,7 +311,7 @@ fn plate_with(
     upf: f64,
     whole: bool,
     wide: bool,
-    open: &OpenBelow,
+    open: &PlateHints,
     tally: &mut OpenTally,
 ) -> Option<Outline> {
     let (w, h) = (hi.x - lo.x, hi.y - lo.y);
@@ -326,7 +344,8 @@ fn plate_with(
             raster(&lines, origin, cell, nx, ny).map(|e| e.iter().zip(&wall).map(|(e, w)| *e || *w).collect::<Vec<bool>>())
         };
         let (f, t) = carve_open(fill, &wall, edge.as_deref(), g, upf, open.at);
-        *tally = t;
+        tally.carved = t.carved;
+        tally.missed = t.missed;
         f
     };
     let less;
@@ -365,9 +384,17 @@ fn plate_with(
         tally.on_extents = true;
     } else {
         let pick = if whole { fills.len().checked_sub(1)? } else { fills.iter().position(|g| total(g) as f64 >= 0.8 * widest as f64)? };
-        let fill = fills.into_iter().nth(pick)?;
+        let mut fill = fills.get(pick)?.clone();
         if wide && bridged_share(&fill, &wall, nx, ny) > MAX_BRIDGED_SHARE {
             return None;
+        }
+        if !whole {
+            // The storey's floor (Q6879): its rooms all on it, the spaces closed off from it and
+            // the strips hung off its faces not.
+            fill = with_rooms(fill, fills.get(pick + 1..).unwrap_or_default(), g, upf, open.rooms, tally);
+            fill = less_closed(fill, &wall, g, upf, open, tally);
+            fill = trimmed(fill, g, upf, tally);
+            fill = less_flights(fill, &wall, g, upf, open.flights, tally);
         }
         less = if open.at.is_empty() { fill } else { carve(&fill, tally) };
     }
@@ -558,6 +585,356 @@ fn carve_open(fill: &[bool], wall: &[bool], edge: Option<&[bool]>, g: Grid, upf:
         }
     }
     (out, tally)
+}
+
+/// Most rooms weighed on one plate.
+const MAX_PLATE_ROOMS: usize = 5_000;
+/// A space the walls close round only across a wider gap than the plate's is the floor's when
+/// it holds at least this share of a room's cells off the plate (Q6879), …
+const ROOM_SHARE: f64 = 0.5;
+/// … the room lying mostly off the plate: at least this share of it (a room on the plate whose
+/// trace leaked out through a gap takes in no more floor).
+const ROOM_OFF_SHARE: f64 = 0.5;
+/// ... and is no more than this share of the plate (a court the wide gaps close is no room's).
+const MAX_ROOM_SPACE_SHARE: f64 = 0.5;
+/// Gaps narrower than this, feet, are no way into a space (corners that do not quite meet, a
+/// joint): a door is wider.
+const CLOSED_GAP_FT: f64 = 1.5;
+/// A closed space with more than this share of what lies past its walls off the plate hangs off
+/// the building's outside.
+const CLOSED_OUT_SHARE: f64 = 0.5;
+/// Most of the plate one closed space left out of it may be.
+const MAX_CLOSED_SHARE: f64 = 0.25;
+/// No part of a grid's cells ([`components`]).
+const NO_PART: usize = usize::MAX;
+
+/// Square feet of `cells` cells of `g`.
+fn sq_ft(cells: usize, g: Grid, upf: f64) -> usize {
+    let sf = cells as f64 * g.cell * g.cell / (upf * upf);
+    if sf.is_finite() { sf.round() as usize } else { 0 }
+}
+
+/// `fill` with each space a wider gap's plate (`wider`, narrowest first) adds that holds most of
+/// one of `rooms` lying mostly off the plate (Q6879): a room's floor is the storey's, though the
+/// plan leaves its outside wall open wider than a door (a stretch the linework draws as no wall).
+/// A space that is more than [`MAX_ROOM_SPACE_SHARE`] of the plate is no room's.
+fn with_rooms(mut fill: Vec<bool>, wider: &[Vec<bool>], g: Grid, upf: f64, rooms: &[Vec<Vec2>], tally: &mut OpenTally) -> Vec<bool> {
+    let Grid { nx, ny, .. } = g;
+    if rooms.is_empty() || wider.is_empty() {
+        return fill;
+    }
+    let plate = fill.iter().filter(|f| **f).count();
+    for w in wider {
+        let extra: Vec<bool> = w.iter().zip(&fill).map(|(w, f)| *w && !*f).collect();
+        if !extra.iter().any(|e| *e) {
+            continue;
+        }
+        let (label, sizes) = components(&extra, nx, ny);
+        let mut take = vec![false; sizes.len()];
+        for room in rooms.iter().take(MAX_PLATE_ROOMS) {
+            let off = polygon_cells(room, g, |k| fill.get(k) == Some(&false));
+            if off.is_empty() || (off.len() as f64) < ROOM_OFF_SHARE * polygon_cells(room, g, |_| true).len() as f64 {
+                continue;
+            }
+            let mut per: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            for k in &off {
+                if let Some(&l) = label.get(*k)
+                    && l != NO_PART
+                {
+                    *per.entry(l).or_default() += 1;
+                }
+            }
+            for (l, n) in per {
+                if n as f64 >= ROOM_SHARE * off.len() as f64
+                    && sizes.get(l).is_some_and(|s| *s as f64 <= MAX_ROOM_SPACE_SHARE * plate as f64)
+                    && let Some(t) = take.get_mut(l)
+                {
+                    *t = true;
+                }
+            }
+        }
+        for (l, t) in take.iter().enumerate() {
+            if *t {
+                tally.rooms_added += 1;
+                tally.rooms_sf += sq_ft(sizes.get(l).copied().unwrap_or(0), g, upf);
+            }
+        }
+        for (f, l) in fill.iter_mut().zip(&label) {
+            if *l != NO_PART && take.get(*l) == Some(&true) {
+                *f = true;
+            }
+        }
+    }
+    fill
+}
+
+/// `fill` less the spaces on it closed off from the rest and hung off its outside (Q6879): no gap
+/// of [`CLOSED_GAP_FT`] or more in their walls (window panes, `hints.panes`, count as wall) leads
+/// into them from the building or the outside, no room (`hints.rooms`, half its cells) or
+/// open-to-below label is in them, and more than [`CLOSED_OUT_SHARE`] of what lies past their
+/// walls is off the plate: a low roof a mezzanine's plan draws beside it, a canopy's or a frame's
+/// outline. A shaft or chase inside the building keeps its floor, and none bigger than
+/// [`MAX_CLOSED_SHARE`] of the plate goes (the building's own rooms, cut up by linework read as
+/// walls). The walls round a space left out go with it where no floor kept is beside them.
+fn less_closed(mut fill: Vec<bool>, wall: &[bool], g: Grid, upf: f64, hints: &PlateHints, tally: &mut OpenTally) -> Vec<bool> {
+    let Grid { nx, ny, cell, origin } = g;
+    let panes: Vec<(Vec2, Vec2, f64)> = hints.panes.iter().take(MAX_OPEN_EDGES).copied().collect();
+    let solid: Vec<bool> = match (!panes.is_empty()).then(|| raster(&panes, origin, cell, nx, ny)).flatten() {
+        Some(p) => wall.iter().zip(&p).map(|(w, p)| *w || *p).collect(),
+        None => wall.to_vec(),
+    };
+    let r = ((CLOSED_GAP_FT / 2.0) * upf / cell).ceil().max(1.0) as usize;
+    let free: Vec<bool> = grow(&solid, nx, ny, r).into_iter().map(|b| !b).collect();
+    let (label, sizes) = components(&free, nx, ny);
+    if sizes.len() < 2 {
+        return fill;
+    }
+    let mut border = vec![false; sizes.len()];
+    let mut on = vec![0usize; sizes.len()];
+    let mut boxes = vec![(usize::MAX, usize::MAX, 0usize, 0usize); sizes.len()];
+    for (k, &l) in label.iter().enumerate() {
+        if l == NO_PART {
+            continue;
+        }
+        let (i, j) = (k % nx, k / nx);
+        if (i == 0 || j == 0 || i + 1 == nx || j + 1 == ny)
+            && let Some(b) = border.get_mut(l)
+        {
+            *b = true;
+        }
+        if fill.get(k) == Some(&true)
+            && let Some(n) = on.get_mut(l)
+        {
+            *n += 1;
+        }
+        if let Some(b) = boxes.get_mut(l) {
+            *b = (b.0.min(i), b.1.min(j), b.2.max(i), b.3.max(j));
+        }
+    }
+    let plate = fill.iter().filter(|f| **f).count();
+    let rooms: Vec<Vec<usize>> =
+        hints.rooms.iter().take(MAX_PLATE_ROOMS).map(|o| polygon_cells(o, g, |k| fill.get(k) == Some(&true))).filter(|c| !c.is_empty()).collect();
+    let labels: Vec<usize> = hints
+        .at
+        .iter()
+        .filter_map(|p| {
+            let (fi, fj) = ((p.x - origin.x) / cell, (p.y - origin.y) / cell);
+            (fi >= 0.0 && fj >= 0.0 && (fi as usize) < nx && (fj as usize) < ny).then(|| fj as usize * nx + fi as usize)
+        })
+        .collect();
+    let k_wall = (OPEN_WALL_FT * upf / cell).ceil() as usize;
+    let pad = r + k_wall + 2;
+    let mut out = vec![false; nx * ny];
+    for (l, &size) in sizes.iter().enumerate() {
+        let here = on.get(l).copied().unwrap_or(0);
+        if border.get(l) != Some(&false) || here == 0 || here * 2 < size {
+            continue;
+        }
+        let Some(&(bi0, bj0, bi1, bj1)) = boxes.get(l) else { continue };
+        // The space round the part, back out to its walls' faces, in a window round it.
+        let (i0, j0) = (bi0.saturating_sub(pad), bj0.saturating_sub(pad));
+        let (i1, j1) = ((bi1 + pad).min(nx - 1), (bj1 + pad).min(ny - 1));
+        let (w, h) = (i1 - i0 + 1, j1 - j0 + 1);
+        let at = |li: usize, lj: usize| (j0 + lj) * nx + i0 + li;
+        let part: Vec<bool> = (0..w * h).map(|q| label.get(at(q % w, q / w)) == Some(&l)).collect();
+        let space: Vec<bool> = grow(&part, w, h, r)
+            .into_iter()
+            .enumerate()
+            .map(|(q, v)| v && fill.get(at(q % w, q / w)) == Some(&true) && solid.get(at(q % w, q / w)) == Some(&false))
+            .collect();
+        let cells: Vec<usize> = space.iter().enumerate().filter(|(_, v)| **v).map(|(q, _)| at(q % w, q / w)).collect();
+        if cells.is_empty() || cells.len() as f64 > MAX_CLOSED_SHARE * plate as f64 {
+            continue;
+        }
+        let inside: std::collections::HashSet<usize> = cells.iter().copied().collect();
+        if labels.iter().any(|k| inside.contains(k)) || rooms.iter().any(|c| 2 * c.iter().filter(|k| inside.contains(k)).count() >= c.len()) {
+            continue;
+        }
+        // What lies past its walls: off the plate, or the plate's floor.
+        let (mut off, mut floor) = (0usize, 0usize);
+        for (q, v) in grow(&space, w, h, k_wall + 2).into_iter().enumerate() {
+            let k = at(q % w, q / w);
+            if !v || space.get(q) == Some(&true) || solid.get(k) == Some(&true) {
+                continue;
+            }
+            if fill.get(k) == Some(&true) {
+                floor += 1;
+            } else {
+                off += 1;
+            }
+        }
+        let hung = off as f64 > CLOSED_OUT_SHARE * (off + floor) as f64;
+        if !hung {
+            continue;
+        }
+        tally.closed += 1;
+        tally.closed_sf += sq_ft(cells.len(), g, upf);
+        for k in cells {
+            if let Some(o) = out.get_mut(k) {
+                *o = true;
+            }
+        }
+    }
+    if tally.closed == 0 {
+        return fill;
+    }
+    // The walls round a space left out go with it where no floor kept is beside them.
+    let kept: Vec<bool> = fill.iter().zip(&out).zip(&solid).map(|((f, o), s)| *f && !*o && !*s).collect();
+    let (near_kept, near_out) = (grow(&kept, nx, ny, k_wall), grow(&out, nx, ny, k_wall));
+    for (q, f) in fill.iter_mut().enumerate() {
+        let wall_gone = solid.get(q) == Some(&true) && near_out.get(q) == Some(&true) && near_kept.get(q) != Some(&true);
+        if out.get(q) == Some(&true) || wall_gone {
+            *f = false;
+        }
+    }
+    fill
+}
+
+/// The widest gap between a flight's tread lines, feet (a tread is 8"–14" deep).
+const TREAD_GAP_FT: f64 = 1.25;
+/// The largest landing, square feet: a part of the floor reached only down a flight and no
+/// bigger than this is the landing's, not the floor's.
+const MAX_LANDING_SF: f64 = 120.0;
+
+/// `fill` less the stair flights going down from it (`flights`: their tread lines, Q6879): the
+/// treads and the run between them, not the walls, are an opening in an upper floor.
+fn less_flights(mut fill: Vec<bool>, wall: &[bool], g: Grid, upf: f64, flights: &[(Vec2, Vec2)], tally: &mut OpenTally) -> Vec<bool> {
+    let Grid { nx, ny, cell, origin } = g;
+    if flights.is_empty() {
+        return fill;
+    }
+    let lines: Vec<(Vec2, Vec2, f64)> = flights.iter().take(MAX_OPEN_EDGES).map(|(a, b)| (*a, *b, 0.0)).collect();
+    let Some(treads) = raster(&lines, origin, cell, nx, ny) else { return fill };
+    // Closed across the run between treads: grown, then shrunk back.
+    let r = ((TREAD_GAP_FT / 2.0) * upf / cell).ceil() as usize;
+    let grown: Vec<bool> = grow(&treads, nx, ny, r).into_iter().map(|v| !v).collect();
+    let run: Vec<bool> = grow(&grown, nx, ny, r).into_iter().map(|v| !v).collect();
+    let mut gone = 0usize;
+    let mut cut = vec![false; fill.len()];
+    for (((f, w), o), c) in fill.iter_mut().zip(wall).zip(&run).zip(cut.iter_mut()) {
+        if *f && *o && !*w {
+            *f = false;
+            *c = true;
+            gone += 1;
+        }
+    }
+    // A landing the floor reaches only down a flight (a half landing, the foot of the flight) is
+    // another level's: of the floor's parts beside a flight, all but the largest go when they are
+    // landing-sized.
+    if gone > 0 {
+        let floor: Vec<bool> = fill.iter().zip(wall).map(|(f, w)| *f && !*w).collect();
+        let (label, sizes) = components(&floor, nx, ny);
+        let beside = grow(&cut, nx, ny, 1);
+        let mut touching: Vec<usize> = label.iter().zip(&beside).filter(|(l, b)| **b && **l != NO_PART).map(|(l, _)| *l).collect();
+        touching.sort_unstable();
+        touching.dedup();
+        let largest = touching.iter().copied().max_by_key(|l| sizes.get(*l).copied().unwrap_or(0));
+        let max_cells = MAX_LANDING_SF * upf * upf / (cell * cell);
+        let drop: Vec<usize> =
+            touching.into_iter().filter(|l| Some(*l) != largest && sizes.get(*l).is_some_and(|s| *s as f64 <= max_cells)).collect();
+        if !drop.is_empty() {
+            for (f, l) in fill.iter_mut().zip(&label) {
+                if *l != NO_PART && drop.contains(l) {
+                    *f = false;
+                    gone += 1;
+                }
+            }
+        }
+    }
+    tally.flights_sf += sq_ft(gone, g, upf);
+    fill
+}
+
+/// `fill` less its strips narrower than twice [`LOOP_STRIP_FT`] (opened: shrunk, then grown
+/// back, Q6879): a wall piece or a frame hung off the outside face carries no floor past it.
+fn trimmed(fill: Vec<bool>, g: Grid, upf: f64, tally: &mut OpenTally) -> Vec<bool> {
+    let Grid { nx, ny, cell, .. } = g;
+    let k = (LOOP_STRIP_FT * upf / cell).ceil() as usize;
+    let shrunk: Vec<bool> = grow(&fill.iter().map(|v| !v).collect::<Vec<bool>>(), nx, ny, k).into_iter().map(|v| !v).collect();
+    let opened: Vec<bool> = grow(&shrunk, nx, ny, k).into_iter().zip(&fill).map(|(o, f)| o && *f).collect();
+    let (before, after) = (fill.iter().filter(|v| **v).count(), opened.iter().filter(|v| **v).count());
+    if after == 0 {
+        return fill;
+    }
+    tally.trimmed_sf += sq_ft(before - after, g, upf);
+    opened
+}
+
+/// The 4-connected parts of `mask`: each cell's part ([`NO_PART`] off the mask) and each part's
+/// size in cells.
+fn components(mask: &[bool], nx: usize, ny: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut label = vec![NO_PART; mask.len()];
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for start in 0..mask.len() {
+        if mask.get(start) != Some(&true) || label.get(start) != Some(&NO_PART) {
+            continue;
+        }
+        let id = sizes.len();
+        let mut size = 0usize;
+        if let Some(l) = label.get_mut(start) {
+            *l = id;
+        }
+        queue.push_back(start);
+        while let Some(k) = queue.pop_front() {
+            size += 1;
+            let (i, j) = (k % nx, k / nx);
+            for (a, b) in [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)] {
+                if a >= nx || b >= ny {
+                    continue;
+                }
+                let q = b * nx + a;
+                if mask.get(q) == Some(&true)
+                    && let Some(l) = label.get_mut(q)
+                    && *l == NO_PART
+                {
+                    *l = id;
+                    queue.push_back(q);
+                }
+            }
+        }
+        sizes.push(size);
+    }
+    (label, sizes)
+}
+
+/// The cells of `g` whose centre lies inside `outline` (even–odd) and that `keep` takes; none for
+/// an outline of fewer than three points or one that is not finite.
+fn polygon_cells(outline: &[Vec2], g: Grid, keep: impl Fn(usize) -> bool) -> Vec<usize> {
+    let Grid { nx, ny, cell, origin } = g;
+    if outline.len() < 3 || outline.iter().any(|p| !p.is_finite()) {
+        return Vec::new();
+    }
+    let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for p in outline {
+        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+    }
+    let idx = |v: f64, o: f64, n: usize| ((v - o) / cell).floor().clamp(0.0, n.saturating_sub(1) as f64) as usize;
+    let (i0, i1) = (idx(lo.x, origin.x, nx), idx(hi.x, origin.x, nx));
+    let (j0, j1) = (idx(lo.y, origin.y, ny), idx(hi.y, origin.y, ny));
+    let mut out = Vec::new();
+    for j in j0..=j1 {
+        for i in i0..=i1 {
+            let k = j * nx + i;
+            if !keep(k) {
+                continue;
+            }
+            let p = Vec2::new(origin.x + (i as f64 + 0.5) * cell, origin.y + (j as f64 + 0.5) * cell);
+            let mut inside = false;
+            let mut prev = outline.last().copied().unwrap_or(p);
+            for &q in outline {
+                if (q.y > p.y) != (prev.y > p.y) && p.x < (prev.x - q.x) * (p.y - q.y) / (prev.y - q.y) + q.x {
+                    inside = !inside;
+                }
+                prev = q;
+            }
+            if inside {
+                out.push(k);
+            }
+        }
+    }
+    out
 }
 
 /// The cells of `fill` as rectangles: each row's runs, a run carried up while the rows above
@@ -1921,7 +2298,7 @@ mod tests {
         ];
         walls.extend([wall((99.75, 4.25), (99.75, 44.0)), wall((99.75, 44.0), (0.25, 44.0)), wall((0.25, 44.0), (0.25, 4.25))]);
         let (lo, hi) = faces(&walls);
-        let (o, tally) = building_open(&walls, lo, hi, 12.0, &OpenBelow::default());
+        let (o, tally) = building_open(&walls, lo, hi, 12.0, &PlateHints::default());
         let o = o.expect("traced across the entry");
         assert!(tally.bridged && !tally.on_extents, "{tally:?}");
         let want = 100.0 * 40.0 + 30.0 * 4.0;
@@ -1932,7 +2309,7 @@ mod tests {
         // A plan whose walls close with a door's gap closed is traced as before, not bridged.
         walls.push(wall((35.0, 0.25), (48.0, 0.25)));
         walls.push(wall((51.0, 0.25), (65.0, 0.25)));
-        let (o, tally) = building_open(&walls, lo, hi, 12.0, &OpenBelow::default());
+        let (o, tally) = building_open(&walls, lo, hi, 12.0, &PlateHints::default());
         assert!(o.is_some() && !tally.bridged, "{tally:?}");
         // Walls that close round nothing even across the widest bridged gap: none.
         assert!(building(&[wall((0.0, 0.0), (50.0, 0.0))], Vec2::new(0.0, -3.0), Vec2::new(600.0, 3.0), 12.0).is_none());
@@ -2066,9 +2443,9 @@ mod tests {
         let (lo, hi) = (Vec2::new(0.0, 0.0), Vec2::new(720.0, 480.0));
         let whole = building(&walls, lo, hi, 12.0).unwrap();
         let label = [Vec2::new(20.0 * 12.0, 20.0 * 12.0)];
-        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &label, edges: &[] });
+        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &PlateHints { at: &label, edges: &[], ..PlateHints::default() });
         let plate = plate.unwrap();
-        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: false, bridged: false });
+        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: false, ..OpenTally::default() });
         assert!((sf(&whole) - 2400.0).abs() < 30.0, "{} sf", sf(&whole));
         // The mezzanine's floor: its 20' (and the guardrail's and outer wall's width), no more.
         assert!(sf(&plate) > 19.0 * 40.0 && sf(&plate) < 21.0 * 40.0, "{} sf", sf(&plate));
@@ -2079,13 +2456,13 @@ mod tests {
         // plate) leaves the plate whole and is counted untraced; a label off the plate is no
         // space's, and no label leaves nothing out.
         let open_ring = ring(&[(0.25, 0.25), (59.75, 0.25), (59.75, 39.75), (0.25, 39.75)]);
-        let (p, t) = building_open(&open_ring, lo, hi, 12.0, &OpenBelow { at: &label, edges: &[] });
-        assert_eq!(t, OpenTally { carved: 0, missed: 1, on_extents: false, bridged: false });
+        let (p, t) = building_open(&open_ring, lo, hi, 12.0, &PlateHints { at: &label, edges: &[], ..PlateHints::default() });
+        assert_eq!(t, OpenTally { carved: 0, missed: 1, on_extents: false, ..OpenTally::default() });
         assert!((sf(&p.unwrap()) - 2400.0).abs() < 30.0);
-        let (p, t) = building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &[Vec2::new(-500.0, 240.0)], edges: &[] });
+        let (p, t) = building_open(&walls, lo, hi, 12.0, &PlateHints { at: &[Vec2::new(-500.0, 240.0)], edges: &[], ..PlateHints::default() });
         assert_eq!(t, OpenTally::default());
         assert!((sf(&p.unwrap()) - 2400.0).abs() < 30.0);
-        assert_eq!(building_open(&walls, lo, hi, 12.0, &OpenBelow::default()).1, OpenTally::default());
+        assert_eq!(building_open(&walls, lo, hi, 12.0, &PlateHints::default()).1, OpenTally::default());
     }
 
     /// Feet → a line's ends in sheet units (12 per foot).
@@ -2102,20 +2479,20 @@ mod tests {
         let (lo, hi) = (Vec2::new(0.0, 0.0), Vec2::new(720.0, 480.0));
         let edges = [edge((40.0, 0.5), (40.0, 39.5)), edge((10.0, 30.0), (30.0, 30.0))];
         let label = [Vec2::new(20.0 * 12.0, 20.0 * 12.0)];
-        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &label, edges: &edges });
+        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &PlateHints { at: &label, edges: &edges, ..PlateHints::default() });
         let plate = plate.unwrap();
-        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: false, bridged: false });
+        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: false, ..OpenTally::default() });
         assert!(sf(&plate) > 19.0 * 40.0 && sf(&plate) < 21.0 * 40.0, "{} sf", sf(&plate));
         assert!(plate.rects.iter().all(|[a, _]| a.x >= 38.0 * 12.0), "no strip of slab along the stray line: {:?}", plate.rects);
         // A second label in the same space is that space's.
         let two = [label[0], Vec2::new(20.0 * 12.0, 10.0 * 12.0)];
-        assert_eq!(building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &two, edges: &edges }).1.carved, 1);
-        assert_eq!(building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &two, edges: &edges }).1.missed, 0);
+        assert_eq!(building_open(&walls, lo, hi, 12.0, &PlateHints { at: &two, edges: &edges, ..PlateHints::default() }).1.carved, 1);
+        assert_eq!(building_open(&walls, lo, hi, 12.0, &PlateHints { at: &two, edges: &edges, ..PlateHints::default() }).1.missed, 0);
         // Lines that leave no space round the label (a hatch's, 2' apart) fall back to the walls'
         // trace: here it gets out to the whole plate, so the label is untraced.
         let hatch: Vec<(Vec2, Vec2)> = (1..20).map(|k| edge((2.0 * k as f64, 0.5), (2.0 * k as f64, 39.5))).collect();
-        let (_, t) = building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &label, edges: &hatch });
-        assert_eq!(t, OpenTally { carved: 0, missed: 1, on_extents: false, bridged: false });
+        let (_, t) = building_open(&walls, lo, hi, 12.0, &PlateHints { at: &label, edges: &hatch, ..PlateHints::default() });
+        assert_eq!(t, OpenTally { carved: 0, missed: 1, on_extents: false, ..OpenTally::default() });
     }
 
     #[test]
@@ -2127,15 +2504,15 @@ mod tests {
         assert!(building(&walls, lo, hi, 12.0).is_none());
         let edges = [edge((40.0, 0.5), (40.0, 39.5))];
         let label = [Vec2::new(20.0 * 12.0, 20.0 * 12.0)];
-        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &label, edges: &edges });
-        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: true, bridged: false });
+        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &PlateHints { at: &label, edges: &edges, ..PlateHints::default() });
+        assert_eq!(tally, OpenTally { carved: 1, missed: 0, on_extents: true, ..OpenTally::default() });
         let plate = plate.unwrap();
         assert!(sf(&plate) > 19.0 * 40.0 && sf(&plate) < 21.0 * 40.0, "{} sf", sf(&plate));
         // No space left out (no edge drawn): no plate, the build's extents as before (a side of
         // the plan missing is no entry to bridge, Q6845).
-        assert!(building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &label, edges: &[] }).0.is_none());
+        assert!(building_open(&walls, lo, hi, 12.0, &PlateHints { at: &label, edges: &[], ..PlateHints::default() }).0.is_none());
         // Nor without a label.
-        assert!(building_open(&walls, lo, hi, 12.0, &OpenBelow { at: &[], edges: &edges }).0.is_none());
+        assert!(building_open(&walls, lo, hi, 12.0, &PlateHints { at: &[], edges: &edges, ..PlateHints::default() }).0.is_none());
     }
 
     /// A storey 130' × 46': a stair (0–10') behind a 3' door at the west end of a 6' corridor
@@ -2586,4 +2963,146 @@ mod tests {
         let area = sf_of(f.room_at(p(15.0, 10.0)).unwrap().1);
         assert!((area - 29.5 * 19.5).abs() < 10.0, "{area} sf");
     }
+
+    /// The plate's share of the rectangle `x0`–`x1`, `y0`–`y1` (feet): how much of it has floor.
+    fn covered(o: &Outline, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+        let (a0, b0, a1, b1) = (x0 * 12.0, y0 * 12.0, x1 * 12.0, y1 * 12.0);
+        let mut on = 0.0;
+        for [a, b] in &o.rects {
+            let w = (b.x.min(a1) - a.x.max(a0)).max(0.0);
+            let h = (b.y.min(b1) - a.y.max(b0)).max(0.0);
+            on += w * h;
+        }
+        on / ((a1 - a0) * (b1 - b0))
+    }
+
+    /// Feet → an outline in sheet units (12 per foot).
+    fn outline_ft(pts: &[(f64, f64)]) -> Vec<Vec2> {
+        pts.iter().map(|(x, y)| Vec2::new(x * 12.0, y * 12.0)).collect()
+    }
+
+    /// A 60' × 40' building with a back-of-house strip 12' deep along its west side (x -12–0',
+    /// y 10–30'), its outside wall drawn only in two 6' pieces either end: a 9' stretch of it the
+    /// plan's linework never made a wall.
+    fn back_of_house() -> Vec<(Vec2, Vec2, f64)> {
+        let mut walls = ring(&[(0.25, 0.25), (59.75, 0.25), (59.75, 39.75), (0.25, 39.75)]);
+        walls.extend([wall((0.25, 10.0), (-12.0, 10.0)), wall((0.25, 30.0), (-12.0, 30.0)), wall((-12.0, 10.0), (-12.0, 15.5)), wall((-12.0, 24.5), (-12.0, 30.0))]);
+        // Its door into the building.
+        walls.retain(|(a, b, _)| !(a.x.abs() < 6.0 && b.x.abs() < 6.0));
+        walls.extend([wall((0.25, 0.25), (0.25, 18.0)), wall((0.25, 21.0), (0.25, 39.75))]);
+        walls
+    }
+
+    #[test]
+    fn a_room_behind_an_outside_wall_left_open_has_floor_under_it() {
+        // Q6879: the BOH rooms of a restaurant whose outside wall the plan's linework leaves open
+        // for 9' had no slab: the plate closes gaps up to a door's, and the strip was less than a
+        // fifth of the building, so the narrowest plate won. A traced room there takes it in.
+        let walls = back_of_house();
+        let (lo, hi) = faces(&walls);
+        let (plain, t) = building_open(&walls, lo, hi, 12.0, &PlateHints::default());
+        let plain = plain.unwrap();
+        assert!(covered(&plain, -11.0, 11.0, -1.0, 29.0) < 0.1, "no rooms: the strip stays out ({t:?})");
+        let rooms = [outline_ft(&[(-11.75, 10.25), (0.0, 10.25), (0.0, 29.75), (-11.75, 29.75)])];
+        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &PlateHints { rooms: &rooms, ..PlateHints::default() });
+        let plate = plate.unwrap();
+        assert!(covered(&plate, -11.0, 11.0, -1.0, 29.0) > 0.98, "{tally:?}");
+        assert_eq!(tally.rooms_added, 1, "{tally:?}");
+        assert!((tally.rooms_sf as f64 - 12.0 * 20.0).abs() < 25.0, "{tally:?}");
+        let want = 60.0 * 40.0 + 12.0 * 20.0;
+        assert!((sf(&plate) - want).abs() < 0.02 * want, "{} sf, want {want}", sf(&plate));
+        // A room on the plate already, or one in the outside (no wider gap closes round it), adds
+        // nothing.
+        let elsewhere = [outline_ft(&[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)]), outline_ft(&[(70.0, 0.0), (80.0, 0.0), (80.0, 10.0), (70.0, 10.0)])];
+        let (p, t) = building_open(&walls, lo, hi, 12.0, &PlateHints { rooms: &elsewhere, ..PlateHints::default() });
+        assert_eq!(t.rooms_added, 0, "{t:?}");
+        assert!((sf(&p.unwrap()) - sf(&plain)).abs() < 1.0);
+        // A room on the plate whose trace leaked out through the gap (most of it inside) takes
+        // in no more floor.
+        let leaked = [outline_ft(&[(-6.0, 12.0), (16.0, 12.0), (16.0, 28.0), (-6.0, 28.0)])];
+        let (p, t) = building_open(&walls, lo, hi, 12.0, &PlateHints { rooms: &leaked, ..PlateHints::default() });
+        assert_eq!(t.rooms_added, 0, "{t:?}");
+        assert!((sf(&p.unwrap()) - sf(&plain)).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_closed_box_hung_off_the_outside_is_no_floor() {
+        // Q6879: a mezzanine plan draws the low roof beside it (a closed outline of walls, no door,
+        // no room): it was floored. A 40' × 60' deck with a 30' × 10' box on its north side.
+        let mut walls = ring(&[(0.25, 0.25), (39.75, 0.25), (39.75, 59.75), (0.25, 59.75)]);
+        walls.extend([wall((0.25, 59.75), (0.25, 69.75)), wall((0.25, 69.75), (30.0, 69.75)), wall((30.0, 69.75), (30.0, 59.75))]);
+        let (lo, hi) = faces(&walls);
+        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &PlateHints::default());
+        let plate = plate.unwrap();
+        assert_eq!((tally.closed, tally.rooms_added), (1, 0), "{tally:?}");
+        assert!(covered(&plate, 1.0, 61.0, 29.0, 69.0) < 0.02, "the box is no floor: {tally:?}");
+        assert!(covered(&plate, 1.0, 1.0, 39.0, 59.0) > 0.99);
+        // The box's own walls go with it (the deck's north wall, beside its floor, stays).
+        assert!(covered(&plate, 0.0, 69.5, 30.0, 70.0) < 0.05 && covered(&plate, 1.0, 59.5, 39.0, 60.0) > 0.95);
+        let want = 40.0 * 60.0;
+        assert!((sf(&plate) - want).abs() < 0.02 * want, "{} sf, want {want}", sf(&plate));
+        // With a room in it, a door into it (a 3' gap) or a window pane across a gap into it, …
+        let room = [outline_ft(&[(1.0, 60.5), (29.5, 60.5), (29.5, 69.5), (1.0, 69.5)])];
+        let (p, t) = building_open(&walls, lo, hi, 12.0, &PlateHints { rooms: &room, ..PlateHints::default() });
+        assert!(t.closed == 0 && covered(&p.unwrap(), 1.0, 61.0, 29.0, 69.0) > 0.98, "a room's box is floor: {t:?}");
+        let mut door = walls.clone();
+        door.retain(|(a, b, _)| !(a.y == 59.75 * 12.0 && b.y == 59.75 * 12.0));
+        door.extend([wall((0.25, 59.75), (10.0, 59.75)), wall((13.0, 59.75), (39.75, 59.75))]);
+        let (p, t) = building_open(&door, lo, hi, 12.0, &PlateHints::default());
+        assert!(t.closed == 0 && covered(&p.unwrap(), 1.0, 61.0, 29.0, 69.0) > 0.98, "a door's box is floor: {t:?}");
+        let pane = [(Vec2::new(10.0 * 12.0, 59.75 * 12.0), Vec2::new(13.0 * 12.0, 59.75 * 12.0), 6.0)];
+        let (p, t) = building_open(&door, lo, hi, 12.0, &PlateHints { panes: &pane, ..PlateHints::default() });
+        assert!(t.closed == 1 && covered(&p.unwrap(), 1.0, 61.0, 29.0, 69.0) < 0.02, "a window is no way in: {t:?}");
+        // … and a shaft inside the building (closed, no door) keeps its floor.
+        let mut shaft = ring(&[(0.25, 0.25), (39.75, 0.25), (39.75, 59.75), (0.25, 59.75)]);
+        shaft.extend(ring(&[(15.0, 25.0), (21.0, 25.0), (21.0, 31.0), (15.0, 31.0)]));
+        let (lo, hi) = faces(&shaft);
+        let (p, t) = building_open(&shaft, lo, hi, 12.0, &PlateHints::default());
+        assert!(t.closed == 0 && covered(&p.unwrap(), 16.0, 26.0, 20.0, 30.0) > 0.99, "{t:?}");
+    }
+
+    #[test]
+    fn strips_hung_off_the_outside_faces_carry_no_floor() {
+        // Q6879: two pieces 9" apart sticking 5' out of the east face (a frame, an extension
+        // line read as walls): the gap between them closes, a strip of slab hung off the face.
+        let mut walls = ring(&[(0.25, 0.25), (59.75, 0.25), (59.75, 39.75), (0.25, 39.75)]);
+        walls.extend([wall((59.75, 20.0), (65.0, 20.0)), wall((59.75, 21.25), (65.0, 21.25))]);
+        let (lo, hi) = faces(&walls);
+        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &PlateHints::default());
+        let plate = plate.unwrap();
+        assert!(covered(&plate, 60.5, 19.5, 65.0, 21.5) < 0.02, "{tally:?}");
+        assert!(tally.trimmed_sf > 0 && tally.trimmed_sf < 15, "{tally:?}");
+        assert!((sf(&plate) - 2400.0).abs() < 25.0, "{} sf", sf(&plate));
+    }
+
+    /// Tread lines 11" apart across a flight `w` feet wide from `y0` to `y1` (feet), at x `x0`.
+    fn flight(x0: f64, w: f64, y0: f64, y1: f64) -> Vec<(Vec2, Vec2)> {
+        let n = ((y1 - y0) * 12.0 / 11.0).floor() as usize;
+        (0..=n).map(|k| y0 + k as f64 * 11.0 / 12.0).map(|y| edge((x0, y), (x0 + w, y))).collect()
+    }
+
+    #[test]
+    fn a_flight_down_from_an_upper_floor_is_an_opening() {
+        // Q6879: a 40' × 30' deck with a flight going down its east side between walls (x 34–
+        // 39.5', y 5–20') from a landing open onto the deck (y 0–5') to one walled off from it
+        // (y 20–26'): the flight and the landing it reaches are no floor of the deck's.
+        let mut walls = ring(&[(0.25, 0.25), (39.75, 0.25), (39.75, 29.75), (0.25, 29.75)]);
+        walls.extend([wall((33.75, 5.0), (33.75, 26.0)), wall((33.75, 26.0), (39.75, 26.0))]);
+        let treads = flight(33.75, 6.0, 5.0, 20.0);
+        let (lo, hi) = faces(&walls);
+        let (low, _) = building_open(&walls, lo, hi, 12.0, &PlateHints::default());
+        let low = low.unwrap();
+        let (plate, tally) = building_open(&walls, lo, hi, 12.0, &PlateHints { flights: &treads, ..PlateHints::default() });
+        let plate = plate.unwrap();
+        assert!(covered(&plate, 34.2, 5.5, 39.3, 19.5) < 0.02, "the flight: {tally:?}");
+        assert!(covered(&plate, 34.2, 20.5, 39.3, 25.5) < 0.02, "the landing it reaches: {tally:?}");
+        assert!(covered(&plate, 1.0, 1.0, 33.0, 29.0) > 0.99, "the deck stays: {tally:?}");
+        assert!(covered(&plate, 34.2, 0.6, 39.3, 4.5) > 0.98, "and the landing on it: {tally:?}");
+        let want = 5.5 * 21.0;
+        assert!((tally.flights_sf as f64 - want).abs() < 0.25 * want, "{tally:?}");
+        // The lowest storey (no flights given: it stands under them) keeps its floor there.
+        assert!(covered(&low, 34.2, 5.5, 39.3, 19.5) > 0.98);
+        assert!(sf(&low) - sf(&plate) > 60.0);
+    }
 }
+

@@ -767,6 +767,11 @@ mod tests {
         }
         assert!(super::room_like_name("BOH"));
         assert!(super::room_like_name("EQUIPMENT"));
+        // Q6879: a mezzanine plan's `Unoccupied` beside its `Open to below` marks a space with no
+        // floor, no room.
+        for junk in ["Unoccupied", "UNOCCUPIED SPACE"] {
+            assert!(!super::room_like_name(junk), "{junk}: no room");
+        }
     }
 
     /// Q6332: OCR misreads of linework are no room names; names with a slash, a dot or an
