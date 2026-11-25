@@ -1179,12 +1179,16 @@ pub(super) const MAX_WINDOW_TYPE_SHEETS: usize = 6;
 /// schedule, a graphical schedule, storefront elevations) first, then its other architectural
 /// schedule sheets, each read again off its file: the window rows of its tables
 /// ([`super::schedules::sheet_schedules`]), then the types it draws as elevations
-/// ([`super::windowtypes::elevation_types`]) whose marks no table gave. Each sheet's rows as a
-/// `schedules.read` schedule (`kind`, `title`, `from`, `rows`).
-pub(super) fn window_types_off_sheets(job: &GuidedJob) -> Vec<Value> {
-    let loaded: BTreeSet<String> = job_sheet_refs(job).iter().map(|r| r.number.split('/').next().unwrap_or("").trim().to_ascii_uppercase()).collect();
-    let rank = |number: &str, discipline: &str, kind: &str, title: &str| window_type_sheet_rank(&loaded, number, discipline, kind, title);
-    let pages = sheet_pages_ranked(job, &rank, false, MAX_WINDOW_TYPE_SHEETS, &BTreeSet::new());
+/// ([`super::windowtypes::elevation_types`]) whose marks no table gave. A sheet the drawing
+/// holds (`d`, the job's drawing), a plan sheet too, is read again when it prints a title naming
+/// window types (Q6910: a floor plan sheet with its window schedule drawn as elevations). Each
+/// sheet's rows as a `schedules.read` schedule (`kind`, `title`, `from`, `rows`).
+pub(super) fn window_types_off_sheets(job: &GuidedJob, d: Option<&cadaddy_doc::Drawing>) -> Vec<Value> {
+    let number_of = |n: &str| n.split('/').next().unwrap_or("").trim().to_ascii_uppercase();
+    let loaded: BTreeSet<String> = job_sheet_refs(job).iter().map(|r| number_of(&r.number)).collect();
+    let heads: BTreeSet<String> = d.map(|d| sheets_titling_window_types(d, job)).unwrap_or_default().iter().map(|n| number_of(n)).collect();
+    let rank = |number: &str, discipline: &str, kind: &str, title: &str| window_type_sheet_rank(&loaded, &heads, number, discipline, kind, title);
+    let pages = sheet_pages_ranked(job, &rank, true, MAX_WINDOW_TYPE_SHEETS, &BTreeSet::new());
     let title_of = |number: &str| -> String {
         job.sheets
             .as_ref()
@@ -1201,11 +1205,24 @@ pub(super) fn window_types_off_sheets(job: &GuidedJob) -> Vec<Value> {
 }
 
 /// Whether a sheet of the set may print its window types, and how soon to read it (lower
-/// first): one the job's drawing doesn't hold (`loaded`) and that is no plan, titled for windows,
-/// storefront or glazing (`openings.type_sheet_words`) first, else an architectural schedule
-/// sheet (`discipline`, `kind` lower case, as the classify stage files them).
-pub(super) fn window_type_sheet_rank(loaded: &BTreeSet<String>, number: &str, discipline: &str, kind: &str, title: &str) -> Option<u8> {
-    if loaded.contains(&number.trim().to_ascii_uppercase()) || kind.contains("plan") {
+/// first): a sheet the job's drawing holds that prints a title naming window types (`heads`,
+/// [`sheets_titling_window_types`]: a plan sheet too) first; else one the drawing doesn't hold
+/// (`loaded`) and that is no plan, titled for windows, storefront or glazing
+/// (`openings.type_sheet_words`) first, else an architectural schedule sheet (`discipline`,
+/// `kind` lower case, as the classify stage files them).
+pub(super) fn window_type_sheet_rank(
+    loaded: &BTreeSet<String>,
+    heads: &BTreeSet<String>,
+    number: &str,
+    discipline: &str,
+    kind: &str,
+    title: &str,
+) -> Option<u8> {
+    let n = number.trim().to_ascii_uppercase();
+    if heads.contains(&n) {
+        return Some(0);
+    }
+    if loaded.contains(&n) || kind.contains("plan") {
         return None;
     }
     let u = title.to_ascii_uppercase();
@@ -1217,6 +1234,37 @@ pub(super) fn window_type_sheet_rank(loaded: &BTreeSet<String>, number: &str, di
         None
     }
 }
+
+/// The sheets of the job's drawing `d` that print a title naming window types
+/// ([`super::windowtypes::names_window_types`]) in their drawing area, a few words long: their
+/// window types are read again off their files (Q6910).
+pub(super) fn sheets_titling_window_types(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if job.sheet_regions.is_empty() {
+        return out;
+    }
+    let inside =
+        |r: &[f64; 4], p: cadaddy_geom::Vec2| p.x >= r[0].min(r[2]) && p.x <= r[0].max(r[2]) && p.y >= r[1].min(r[3]) && p.y <= r[1].max(r[3]);
+    for t in cadaddy_mepfix::sheet_facts::texts(d) {
+        if t.rotation.abs() >= 0.05
+            || t.value.split_whitespace().count() > MAX_WINDOW_TITLE_WORDS
+            || !super::windowtypes::names_window_types(&t.value)
+        {
+            continue;
+        }
+        if let Some(r) = job
+            .sheet_regions
+            .iter()
+            .find(|r| inside(&r.rect, t.at) && r.area.is_none_or(|a| inside(&a, t.at)) && !r.title_block.is_some_and(|b| inside(&b, t.at)))
+        {
+            out.insert(r.number.clone());
+        }
+    }
+    out
+}
+
+/// A title naming window types on a plan sheet has at most this many words (more: a note).
+const MAX_WINDOW_TITLE_WORDS: usize = 6;
 
 /// The window types on sheets read again off their files (`pages`: number, title, drawing), as
 /// `schedules.read` schedules: each sheet's window tables, then the types it draws as
@@ -1234,10 +1282,16 @@ pub(super) fn window_types_on(pages: &[(String, String, &cadaddy_doc::Drawing)])
                 out.push(json!({"kind": "window", "title": format!("{number}: {table_title}"), "from": from, "rows": rows}));
             }
         }
-        let drawn: Vec<cadaddy_walk3d::ScheduleRow> =
-            super::windowtypes::elevation_types(d, title).into_iter().filter(|r| marks.insert(r.mark.trim().to_ascii_uppercase())).collect();
+        let (drawn, symbol) = super::windowtypes::elevation_types_tagged(d, title);
+        let drawn: Vec<cadaddy_walk3d::ScheduleRow> = drawn.into_iter().filter(|r| marks.insert(r.mark.trim().to_ascii_uppercase())).collect();
         if !drawn.is_empty() {
-            out.push(json!({"kind": "window", "title": format!("{number}: window types drawn as elevations"), "from": "elevations", "rows": drawn}));
+            let mut sc =
+                json!({"kind": "window", "title": format!("{number}: window types drawn as elevations"), "from": "elevations", "rows": drawn});
+            // The set's window tag symbol (Q6910): a plan's tag of these marks is a window's only in it.
+            if let Some(sym) = symbol {
+                sc["tag_symbol"] = json!(sym);
+            }
+            out.push(sc);
         }
     }
     out

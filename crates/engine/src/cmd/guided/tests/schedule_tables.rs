@@ -469,13 +469,17 @@ fn a_keynote_names_its_first_device() {
 /// another trade's schedule sheet is not read for window types.
 #[test]
 fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
-    let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-601", "a", "schedule", "WINDOW SCHEDULE"), Some(0));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-602", "a", "elevation", "STOREFRONT ELEVATIONS"), Some(0));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-603", "a", "schedule", "SCHEDULES"), Some(1));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-101", "a", "schedule", "WINDOW SCHEDULE"), None);
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-102", "a", "plan", "WINDOW PLAN"), None);
-    assert_eq!(window_type_sheet_rank(&loaded, "QM-601", "m", "schedule", "SCHEDULES"), None);
+    let loaded: BTreeSet<String> = ["QA-101".to_string(), "QA-103".to_string()].into();
+    // QA-103: a loaded floor plan sheet that prints a window schedule's title (Q6910).
+    let heads: BTreeSet<String> = ["QA-103".to_string()].into();
+    let rank = |n: &str, disc: &str, kind: &str, title: &str| window_type_sheet_rank(&loaded, &heads, n, disc, kind, title);
+    assert_eq!(rank("QA-601", "a", "schedule", "WINDOW SCHEDULE"), Some(0));
+    assert_eq!(rank("QA-602", "a", "elevation", "STOREFRONT ELEVATIONS"), Some(0));
+    assert_eq!(rank("QA-603", "a", "schedule", "SCHEDULES"), Some(1));
+    assert_eq!(rank("QA-101", "a", "schedule", "WINDOW SCHEDULE"), None);
+    assert_eq!(rank("QA-102", "a", "plan", "WINDOW PLAN"), None);
+    assert_eq!(rank("QM-601", "m", "schedule", "SCHEDULES"), None);
+    assert_eq!(rank("QA-103", "a", "plan", "FLOOR PLAN / SCHEDULES"), Some(0));
     let mut d = cadaddy_doc::Drawing::default();
     let mut put = |v: &str, x: f64, y: f64| {
         let t = cadaddy_doc::Text {

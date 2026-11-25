@@ -4260,7 +4260,18 @@ fn plan_level_with(
     // scheduled width is not overwritten by the drawn swing radius.
     let mut op_marks: HashMap<Handle, String> = HashMap::new();
     if let Some(sp) = &g.spec {
-        super::schedules::size_openings(sp, &mut ops, &mut fitted, &mut op_marks, upf);
+        // A window row's tag is the window's only in the set's window tag symbol, when its
+        // schedule draws its marks in one (Q6910: a wall type's diamond printing the same letter
+        // by a door's opening made that opening a window).
+        let shapes = sp.schedule.window_tag.as_ref().map(|_| super::windowtypes::TagShapes::of(d, &ents));
+        let keep = |t: &cadaddy_walk3d::OpeningTag, r: &cadaddy_walk3d::ScheduleRow| {
+            r.kind != cadaddy_walk3d::FamilyKind::Window
+                || window_mark_by_prefix(&r.mark)
+                || sp.schedule.window_tag.as_deref().is_none_or(|sym| {
+                    shapes.as_ref().is_some_and(|s| s.in_symbol(Vec2::new(t.at[0], t.at[1]), 0.0, &t.mark, sym, MAX_TAG_RADIUS_IN * k))
+                })
+        };
+        super::schedules::size_openings(sp, &mut ops, &mut fitted, &mut op_marks, upf, &keep);
     }
     let (mut doors, mut windows) = (0, 0);
     let mut not_doors = 0usize;
@@ -4685,16 +4696,32 @@ fn plan_level_with(
     let row_width = |mark: &str| g.spec.as_ref().and_then(|sp| window_row(sp, mark)).and_then(|r| r.width_in).map(|w| w * k);
     // A tag printed on another sheet registered onto the level's plan (an enlarged plan) is put
     // onto the plan (Q6730), as a door's is.
+    // A tag the schedules read is a window's only in the set's window tag symbol, when the
+    // schedule draws its marks in one (Q6910).
+    let tag_symbol = g.spec.as_ref().and_then(|sp| sp.schedule.window_tag.clone());
+    let symbol_shapes = tag_symbol.as_ref().map(|_| super::windowtypes::TagShapes::of(d, &ents));
     let window_tags: Vec<WindowTag> = g
         .spec
         .iter()
         .flat_map(|sp| doortags::level_tag_points(sp, level, cadaddy_walk3d::FamilyKind::Window))
         .map(|(at, tag)| (at, tag.mark.clone()))
-        .chain(window_marks_drawn(g.spec.as_ref(), &ents))
+        .filter(|(at, mark)| {
+            window_mark_by_prefix(mark)
+                || tag_symbol
+                    .as_deref()
+                    .is_none_or(|sym| symbol_shapes.as_ref().is_some_and(|s| s.in_symbol(*at, 0.0, mark, sym, MAX_TAG_RADIUS_IN * k)))
+        })
+        .chain(window_marks_drawn(d, g.spec.as_ref(), &ents))
         .filter(|(p, _)| p.is_finite())
         .take(MAX_WINDOW_TAGS)
         .map(|(at, mark)| WindowTag { at, width: row_width(&mark), mark: mark.to_ascii_uppercase() })
-        .collect();
+        .fold(Vec::new(), |mut acc: Vec<WindowTag>, t| {
+            // One tag read twice (its text and its symbol block's attribute, Q6910) is one tag.
+            if !acc.iter().any(|o| o.mark == t.mark && o.at.dist(t.at) <= SAME_TAG_IN * k) {
+                acc.push(t);
+            }
+            acc
+        });
     // Gaps between two walls crossing their line at both ends that face the outside: a window
     // there when the plan draws one in them (Q6510), whatever crosses their ends.
     let crossing_out: Vec<usize> = gaps
@@ -5687,6 +5714,13 @@ enum WindowBy {
     Typical,
 }
 
+/// A window tag's outline is at most this many inches across its middle on the plan's scale
+/// (a tag read with no lettering height of its own, Q6910).
+const MAX_TAG_RADIUS_IN: f64 = 36.0;
+
+/// A window mark read again within this many inches of the plan of itself is the same tag.
+const SAME_TAG_IN: f64 = 6.0;
+
 /// Longest text read as a window mark.
 const MAX_MARK_LEN: usize = 8;
 
@@ -5706,19 +5740,49 @@ fn is_window_mark(text: &str, schedule_marks: &[String]) -> bool {
 
 /// Where the level's texts mark a window, and the mark (see [`is_window_mark`]): its texts, and
 /// the visible attributes of its tag blocks (a print's tag symbols come in as blocks whose
-/// attribute holds the mark, Q6311).
-fn window_marks_drawn(spec: Option<&cadaddy_walk3d::BuildingSpec>, ents: &[&Arc<Entity>]) -> Vec<(Vec2, String)> {
+/// attribute holds the mark, Q6311). A one-letter text is a window tag only in a tag's outline
+/// (Q6910: a letter read off a hatch or a word is no tag). When the set's window schedule draws
+/// its marks in a symbol (`schedule.window_tag`, a hexagon), a schedule mark is a window's tag
+/// only drawn in that symbol: the same letters in another trade's tag (a wall type's diamond, a
+/// centreline mark) are no window's.
+fn window_marks_drawn(d: &Drawing, spec: Option<&cadaddy_walk3d::BuildingSpec>, ents: &[&Arc<Entity>]) -> Vec<(Vec2, String)> {
     let schedule_marks: Vec<String> =
         spec.iter().flat_map(|sp| sp.schedule.rows.iter().filter(|r| r.kind == cadaddy_walk3d::FamilyKind::Window).map(|r| r.mark.clone())).collect();
+    let symbol = spec.and_then(|sp| sp.schedule.window_tag.as_deref());
+    // Each tag's place, mark and lettering height, and the symbol its block draws (attributes).
     let attributes = ents.iter().filter_map(|e| match &e.kind {
-        EntityKind::Insert(i) => Some(i.attribs.iter().filter(|a| !a.invisible).map(|a| (a.text.justify_point(), a.text.value.trim().to_string()))),
+        EntityKind::Insert(i) => {
+            let sym = symbol.map(|_| super::windowtypes::insert_symbol(d, i));
+            Some(i.attribs.iter().filter(|a| !a.invisible).map(move |a| (a.text.justify_point(), a.text.value.trim().to_string(), sym.clone())))
+        }
         _ => None,
     });
-    super::perceive::texts(ents)
+    let one_letter = |t: &str| t.chars().count() == 1;
+    let texts: Vec<(Vec2, String, f64)> = super::perceive::texts(ents)
         .into_iter()
-        .map(|(_, text, at, _)| (at, text.trim().to_string()))
-        .chain(attributes.flatten())
-        .filter(|(_, text)| is_window_mark(text, &schedule_marks))
+        .map(|(_, text, at, h)| (at, text.trim().to_string(), h))
+        .filter(|(_, text, _)| is_window_mark(text, &schedule_marks))
+        .take(MAX_WINDOW_TAGS)
+        .collect();
+    let shapes = texts.iter().any(|(_, t, _)| one_letter(t) || symbol.is_some()).then(|| super::windowtypes::TagShapes::of(d, ents));
+    // A mark the schedule gives (no window prefix of its own) in the set's window tag symbol.
+    let in_symbol = |text: &str| symbol.is_none() || window_mark_by_prefix(text);
+    texts
+        .into_iter()
+        .filter(|(at, text, h)| {
+            let tagged = !one_letter(text) || shapes.as_ref().is_some_and(|s| s.holds(*at, *h, text));
+            let symbol_ok = in_symbol(text) || symbol.is_some_and(|sym| shapes.as_ref().is_some_and(|s| s.in_symbol(*at, *h, text, sym, 0.0)));
+            tagged && symbol_ok
+        })
+        .map(|(at, text, _)| (at, text))
+        .chain(
+            attributes
+                .flatten()
+                .filter(|(_, text, sym)| {
+                    is_window_mark(text, &schedule_marks) && (in_symbol(text) || sym.as_ref().is_some_and(|s| s.as_deref() == symbol))
+                })
+                .map(|(at, text, _)| (at, text)),
+        )
         .take(MAX_WINDOW_TAGS)
         .collect()
 }
@@ -9594,6 +9658,98 @@ mod tests {
         assert_eq!(window_spans_x(&pl), [(60.0, 184.0, Some("SF2".into()), Some("tag_opening"))], "{notes:?}");
         assert_eq!(pl.window_tally.storefront, 1);
         assert_eq!(pl.leaves.iter().find(|l| l.window).and_then(|l| l.sill), Some(0.0), "a storefront's sill at the floor");
+    }
+
+    /// Q6910 rule 4: a schedule's one-letter mark read on a plan is a window tag only in a tag's
+    /// outline (a circle, a closed outline, or lines shutting it in); a letter standing alone (a
+    /// reading off a hatch or a word) is none. Before, every lone `J` typed a window.
+    #[test]
+    fn a_one_letter_mark_is_a_window_tag_only_in_a_tag_outline() {
+        let sp = window_spec(&[("J", 48.0, ""), ("K", 48.0, ""), ("W5", 36.0, "")]);
+        let square = |x: f64, y: f64, r: f64| {
+            EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: [(x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y + r)]
+                    .iter()
+                    .map(|(a, b)| cadaddy_geom::PolyVertex { p: Vec2::new(*a, *b), ..Default::default() })
+                    .collect(),
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            })
+        };
+        let kinds = vec![
+            // Alone: no tag.
+            text_ft((10.0, 10.0), "J"),
+            // In a circle round its lettering.
+            text_ft((30.0, 10.0), "J"),
+            EntityKind::Circle(cadaddy_doc::Circle { center: Vec3::new(30.0 * 12.0 + 1.4, 10.0 * 12.0 + 2.0, 0.0), radius: 5.0 }),
+            // In a closed outline.
+            text_ft((40.0, 10.0), "K"),
+            square(40.0 * 12.0 + 1.4, 10.0 * 12.0 + 2.0, 5.0),
+            // A circle far too big for a tag (a column, a round table) is no tag's.
+            text_ft((60.0, 10.0), "K"),
+            EntityKind::Circle(cadaddy_doc::Circle { center: Vec3::new(60.0 * 12.0 + 1.4, 10.0 * 12.0 + 2.0, 0.0), radius: 40.0 }),
+            // A window mark by its prefix needs no outline.
+            text_ft((50.0, 10.0), "W5"),
+        ];
+        let ents: Vec<Arc<Entity>> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| Arc::new(Entity { handle: cadaddy_doc::Handle(i as u64 + 1), common: Default::default(), kind }))
+            .collect();
+        let refs: Vec<&Arc<Entity>> = ents.iter().collect();
+        let mut got: Vec<(i64, String)> =
+            window_marks_drawn(&Drawing::default(), Some(&sp), &refs).into_iter().map(|(p, m)| ((p.x / 12.0).round() as i64, m)).collect();
+        got.sort();
+        assert_eq!(got, [(30, "J".to_string()), (40, "K".to_string()), (50, "W5".to_string())]);
+    }
+
+    /// Q6910 rule 4: when the window schedule draws its marks in a symbol (a hexagon), a plan's
+    /// tag of a schedule mark is a window's only in that symbol: the same letter in a wall
+    /// type's diamond is none. A mark with a window prefix needs no symbol.
+    #[test]
+    fn a_schedule_mark_is_a_window_tag_only_in_the_sets_window_tag_symbol() {
+        let mut sp = window_spec(&[("B", 120.0, ""), ("W5", 36.0, "")]);
+        sp.schedule.window_tag = Some("sides:6".into());
+        let polygon = |x: f64, y: f64, r: f64, n: usize| {
+            EntityKind::LwPolyline(cadaddy_doc::LwPolyline {
+                vertices: (0..=n)
+                    .map(|i| {
+                        let a = std::f64::consts::TAU * i as f64 / n as f64;
+                        cadaddy_geom::PolyVertex { p: Vec2::new(x + r * a.cos(), y + r * a.sin()), ..Default::default() }
+                    })
+                    .collect(),
+                closed: false,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            })
+        };
+        let (c, d) = (|x: f64| x * 12.0 + 1.4, 10.0 * 12.0 + 2.0);
+        let kinds = vec![
+            // In a hexagon (drawn as an outline that comes back to its start): the window's tag.
+            text_ft((10.0, 10.0), "B"),
+            polygon(c(10.0), d, 5.0, 6),
+            // In a diamond: a wall type's tag.
+            text_ft((30.0, 10.0), "B"),
+            polygon(c(30.0), d, 5.0, 4),
+            // A window mark by its prefix, in no outline.
+            text_ft((50.0, 10.0), "W5"),
+        ];
+        let ents: Vec<Arc<Entity>> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| Arc::new(Entity { handle: cadaddy_doc::Handle(i as u64 + 1), common: Default::default(), kind }))
+            .collect();
+        let refs: Vec<&Arc<Entity>> = ents.iter().collect();
+        let mut got: Vec<(i64, String)> =
+            window_marks_drawn(&Drawing::default(), Some(&sp), &refs).into_iter().map(|(p, m)| ((p.x / 12.0).round() as i64, m)).collect();
+        got.sort();
+        assert_eq!(got, [(10, "B".to_string()), (50, "W5".to_string())]);
+        // No symbol known: both B tags are tags.
+        sp.schedule.window_tag = None;
+        assert_eq!(window_marks_drawn(&Drawing::default(), Some(&sp), &refs).len(), 3);
     }
 
     fn line_ft(a: (f64, f64), b: (f64, f64)) -> EntityKind {
