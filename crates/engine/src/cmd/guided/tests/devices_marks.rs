@@ -1945,6 +1945,91 @@ fn a_scheduled_type_shaped_like_a_circuit_is_that_luminaire() {
     assert_eq!(receptacles, ["Q-4", "Q-5"], "{r:#}");
 }
 
+/// An electrical plan's region for these tests: sheet `number` over `x0..x1` on level 1.
+fn plan_region(number: &str, x0: f64, x1: f64) -> SheetRegion {
+    SheetRegion {
+        number: number.into(),
+        level: "1".into(),
+        discipline: "E".into(),
+        kind: "plan".into(),
+        rect: [x0, 0.0, x1, 1000.0],
+        area: None,
+        title_block: None,
+        not_built: String::new(),
+        levels: Vec::new(),
+        view: None,
+    }
+}
+
+/// Q6885: a luminaire schedule's mark in a circuit's shape (`EM-2`, `XT-3`) printed over the
+/// circuit label the import tagged a symbol with (`EM-2` over `L2-8`) is that symbol's type: the
+/// symbol is that luminaire on circuit L2-8, never a receptacle on it, and the mark outranks what
+/// its drawing resembles. A symbol its circuit alone labels stays a receptacle.
+#[test]
+fn a_scheduled_mark_shaped_like_a_circuit_over_its_label_is_that_luminaire() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [{"number": "E-1", "sheet_type": "plan"}]}));
+    job.sheets_loaded = true;
+    job.luminaire_types = vec!["EM-2".into(), "XT-3".into()];
+    // Lettering 2 high: each mark printed just over its symbol's circuit label.
+    let texts: Vec<(&str, f64, f64, f64)> = vec![("EM-2", 300.0, 505.2, 2.0), ("XT-3", 700.0, 505.2, 2.0)];
+    let syms: Vec<(&str, f64, f64)> = vec![("L2-8", 300.0, 502.0), ("L2-8", 700.0, 502.0), ("L2-9", 1100.0, 502.0)];
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    add_sheet(&mut s, &texts, &syms);
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "E-1".into(), lo, hi });
+    job.sheet_regions.push(plan_region("E-1", 0.0, 2000.0));
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let mut luminaires: Vec<(String, String)> =
+        job.devices.iter().filter(|d| d.kind.contains("luminaire")).map(|d| (d.tag.clone(), d.circuit.clone())).collect();
+    luminaires.sort();
+    assert_eq!(luminaires, [("EM-2".to_string(), "L2-8".to_string()), ("XT-3".to_string(), "L2-8".to_string())], "{r:#}");
+    let receptacles: Vec<String> = job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| d.circuit.clone()).collect();
+    assert_eq!(receptacles, ["L2-9"], "{r:#}");
+}
+
+/// Q6885: on a lighting plan (its title names lighting and no power) a circuit label at a symbol
+/// no legend drawing makes a receptacle (a homerun's arrow labelled `L2-14`) is wiring
+/// annotation: the circuit of the fixtures on that run, never a receptacle. A receptacle mark
+/// printed by it (`GFCI`) still makes one, and a power plan's, or a combined lighting and power
+/// plan's, circuit label by a symbol is a receptacle as before. The devices are reported per
+/// sheet by kind.
+#[test]
+fn a_circuit_label_on_a_lighting_plan_is_no_receptacle() {
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [
+        {"number": "E-2", "sheet_type": "plan", "title": "LEVEL 1 LIGHTING PLAN"},
+        {"number": "E-3", "sheet_type": "plan", "title": "LEVEL 1 POWER PLAN"},
+        {"number": "E-4", "sheet_type": "plan", "title": "LIGHTING AND POWER PLAN"}
+    ]}));
+    job.sheets_loaded = true;
+    for (sheet, x0, texts, syms) in [
+        ("E-2", 0.0, vec![("GFCI", 1100.0, 504.5, 2.0)], vec![("L2-14", 300.0, 502.0), ("L2-15", 700.0, 502.0), ("L2-3", 1100.0, 502.0)]),
+        ("E-3", 2000.0, vec![], vec![("L2-5", 2300.0, 502.0)]),
+        ("E-4", 4000.0, vec![], vec![("L2-11", 4300.0, 502.0)]),
+    ] {
+        let lo = s.doc().map_or(0, |d| d.handseed);
+        add_sheet(&mut s, &texts, &syms);
+        let hi = s.doc().map_or(0, |d| d.handseed);
+        job.sheet_spans.push(SheetSpan { sheet: sheet.into(), lo, hi });
+        job.sheet_regions.push(plan_region(sheet, x0, x0 + 2000.0));
+    }
+    let r = run_devices(&mut s, &mut job).unwrap_or_else(|e| panic!("{e}"));
+    let mut receptacles: Vec<(String, String, String)> =
+        job.devices.iter().filter(|d| d.kind == "receptacle").map(|d| (d.sheet.clone(), d.tag.clone(), d.circuit.clone())).collect();
+    receptacles.sort();
+    let want: Vec<(String, String, String)> = [("E-2", "GFCI", "L2-3"), ("E-3", "REC", "L2-5"), ("E-4", "REC", "L2-11")]
+        .iter()
+        .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+        .collect();
+    assert_eq!(receptacles, want, "{r:#}");
+    let by_sheet = &r["devices_by_sheet"];
+    assert_eq!(by_sheet["E-2"]["receptacle"], 1, "{r:#}");
+    assert_eq!(by_sheet["E-3"]["receptacle"], 1, "{r:#}");
+}
+
 /// A lone fixture mark is printed as the schedule prints its type, in its label's lettering: a
 /// lower-case leg letter over a circuit (`d` over `Q-11`) is a switch leg, and a letter read
 /// from linework at another size is no mark: neither is a luminaire of type D.
