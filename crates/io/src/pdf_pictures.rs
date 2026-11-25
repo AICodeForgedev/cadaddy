@@ -197,7 +197,7 @@ pub(crate) fn read(placed: &[Placed]) -> (Vec<PictureText>, PictureReport) {
         .iter()
         .enumerate()
         .take(MAX_PICTURES)
-        .filter(|(_, p)| worth_reading(&p.m) && mid_tones(p.raster) <= MAX_MID_TONES)
+        .filter(|(_, p)| worth_reading(&p.m))
         .filter_map(|(i, p)| frame(p).map(|f| (i, f)))
         .filter(|(_, f)| (f.w as u64) * (f.h as u64) >= MIN_PIXELS / 8)
         .collect();
@@ -233,6 +233,19 @@ pub(crate) fn read(placed: &[Placed]) -> (Vec<PictureText>, PictureReport) {
         }
         let (cw, ch) = ((x1 - x0).round(), (y1 - y0).round());
         if !(cw.is_finite() && ch.is_finite() && cw >= 1.0 && ch >= 1.0) || (cw as u64) * (ch as u64) < MIN_PIXELS {
+            continue;
+        }
+        // a photograph or rendering: judged on the whole picture (one strip of a table can run
+        // down a column screened grey)
+        let (mut mid, mut all) = (0.0, 0.0);
+        for (i, _) in &members {
+            if let Some(p) = placed.get(*i) {
+                let n = f64::from(p.raster.width) * f64::from(p.raster.height);
+                mid += mid_tones(p.raster) * n;
+                all += n;
+            }
+        }
+        if all > 0.0 && mid / all > MAX_MID_TONES {
             continue;
         }
         report.pictures += 1;
@@ -431,6 +444,44 @@ mod tests {
         // asked not to read pictures: nothing read
         let (d, _) = crate::pdf_read::read_json(&pdf, &serde_json::json!({"page": 1, "images": false, "pictureText": false})).expect("read");
         assert!(!d.model.iter().any(|e| matches!(&e.kind, cadaddy_doc::EntityKind::Text(t) if is_picture_style(&t.style))));
+    }
+
+    /// A table cut in strips where one strip runs down a column screened grey: the picture as a
+    /// whole is paper and ink, so it is read (the strip alone looks like a photograph).
+    #[test]
+    fn a_strip_down_a_screened_column_is_read_with_the_rest() {
+        let ink = table(&rows(), &[90, 200, 520], 22.0);
+        let (w, h) = (ink.w, ink.h);
+        // three strips side by side; the narrow middle one is screened grey under its ink
+        let cuts = [0, w / 2, w / 2 + w / 5, w];
+        let mut parts = Vec::new();
+        for k in 0..3 {
+            let (x0, x1) = (cuts[k], cuts[k + 1]);
+            let rgba: Vec<u8> = (0..h)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .flat_map(|(x, y)| {
+                    let g = if ink.get(x as i64, y as i64) {
+                        0
+                    } else if k == 1 {
+                        150
+                    } else {
+                        255
+                    };
+                    [g, g, g, 255]
+                })
+                .collect();
+            parts.push((x0, Raster::new((x1 - x0) as u32, h as u32, rgba).expect("raster")));
+        }
+        assert!(mid_tones(&parts[1].1) > MAX_MID_TONES, "the strip alone looks like a photograph");
+        let px = 0.24;
+        let placed: Vec<Placed> = parts
+            .iter()
+            .map(|(x0, r)| Placed { m: [r.width as f64 * px, 0.0, 0.0, h as f64 * px, 20.0 + *x0 as f64 * px, 300.0], raster: r })
+            .collect();
+        let (texts, report) = read(&placed);
+        assert_eq!(report.pictures, 1, "{report:?}");
+        let values: Vec<&str> = texts.iter().map(|t| t.value.as_str()).collect();
+        assert!(values.contains(&"LIGHTING ROOM 104") && values.contains(&"20A-1P"), "{values:?}");
     }
 
     /// A photograph (mid-tones all over) with ruled edges in it is no table: not read.
