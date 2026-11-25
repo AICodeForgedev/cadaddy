@@ -1390,3 +1390,57 @@ fn view_titles_say_which_level_a_sheets_point_may_go_onto() {
     }
     assert_eq!(view_at(&cut, [3100.0, 800.0]), Some(1));
 }
+
+/// Q6873: inside a registered enlarged view's boundary the overall plan's device is left out as a
+/// copy only when the view shows devices of its kind; a kind it shows none of (the data outlets of
+/// a data plan a power plan was registered onto) stays on the overall plan.
+#[test]
+fn an_overall_plans_device_of_a_kind_its_enlarged_view_shows_none_of_stays() {
+    let job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    let dev = |h: &str, tag: &str, kind: &str, sheet: &str, at: [f64; 2]| super::super::readers::ReadDevice {
+        tag: tag.into(),
+        kind: kind.into(),
+        at,
+        sheet: sheet.into(),
+        handle: h.into(),
+        ..Default::default()
+    };
+    let links = cadaddy_mepfix::printlinks::SheetLinks {
+        enlarged: vec![cadaddy_mepfix::printlinks::Enlarged {
+            sheet: "E-2".into(),
+            overall_sheet: "E-3".into(),
+            title: "FIRST FLOOR POWER PLAN".into(),
+            level: "1".into(),
+            registered: true,
+            devices: 1,
+            device_handles: vec!["A1".into()],
+            ignored_handles: vec!["B1".into(), "B2".into()],
+            fit: Some(cadaddy_mepfix::tagid::Sim { tx: 1000.0, ..cadaddy_mepfix::tagid::Sim::IDENTITY }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut census = DeviceCensus {
+        placed: vec![
+            dev("A1", "R", "receptacle", "E-2", [10.0, 10.0]),
+            dev("B1", "R", "receptacle", "E-3", [1010.0, 10.0]),
+            dev("B2", "D", "data_outlet", "E-3", [1020.0, 10.0]),
+        ],
+        ..Default::default()
+    };
+    census.by_type.insert("R".into(), 2);
+    census.by_type.insert("D".into(), 1);
+    let (moved, dropped) = enlarged_authority(&job, &links, &mut census);
+    assert_eq!((moved, dropped), (1, 1), "{:#?}", census.placed);
+    let mut kept: Vec<&str> = census.placed.iter().map(|d| d.handle.as_str()).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, ["A1", "B2"]);
+    assert_eq!(census.by_type.get("D"), Some(&1));
+    // The copy left out is kept aside for the symbol search's one decision (Q6920); the data
+    // outlet kept is not among them.
+    let left: Vec<&str> = census.enlarged_left_out.iter().map(|d| d.handle.as_str()).collect();
+    assert_eq!(left, ["B1"]);
+    // Two readers' names of one device are one device; a data outlet is no receptacle.
+    assert!(copy_kinds("quad_receptacle", "receptacle") && copy_kinds("disconnect", "device") && copy_kinds("data_outlet", "tv_outlet"));
+    assert!(!copy_kinds("data_outlet", "receptacle") && !copy_kinds("receptacle", "tv_outlet"));
+}

@@ -580,6 +580,11 @@ pub struct GuidedJob {
     /// bim_build stage puts them in the model after it drafts the building spec.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<super::readers::ReadDevice>,
+    /// The overall plans' devices the devices stage left out as copies of a registered enlarged
+    /// view's (Q6920), where their overall plans draw them: the BIM build's symbol search takes
+    /// the same decision for the symbols drawing them, so the model holds what the stage counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enlarged_left_out: Vec<super::readers::ReadDevice>,
     /// The plumbing plans' fixture tags no schedule row lists that the devices stage built by
     /// their letters (Q6878, Q6916): each one's fixture, basis and sheets. Their fixtures are in
     /// [`Self::devices`] (the devices stage reads and counts them); the bim_build stage names the
@@ -907,6 +912,7 @@ impl GuidedJob {
             requirements: None,
             mark_fates: BTreeMap::new(),
             documents: None,
+            enlarged_left_out: Vec::new(),
         }
     }
 

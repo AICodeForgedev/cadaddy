@@ -78,7 +78,7 @@ pub(crate) fn role_by_name(layer: &str) -> Option<(Role, &'static str)> {
             ("E", "POWR" | "COMM" | "DATA" | "FIRE" | "SECU" | "DEVC", _) => Some(Role::Device),
             _ => None,
         };
-        return role.map(|r| (r, "NCS layer name"));
+        return role.filter(|r| wall_named(*r, layer)).map(|r| (r, "NCS layer name"));
     }
     let words: Vec<String> = up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
     let has = |w: &[&str]| words.iter().any(|x| w.contains(&x.as_str()));
@@ -108,7 +108,39 @@ pub(crate) fn role_by_name(layer: &str) -> Option<(Role, &'static str)> {
     } else {
         None
     };
-    role.map(|r| (r, "plain layer name"))
+    role.filter(|r| wall_named(*r, layer)).map(|r| (r, "plain layer name"))
+}
+
+/// A wall role by name only for a layer whose name has no word saying it holds something else
+/// ([`not_wall_word`]: `Details A-WALL-PATT`, a wall pattern's, is no wall layer; Q6909).
+fn wall_named(role: Role, layer: &str) -> bool {
+    role != Role::Wall || not_wall_word(layer).is_none()
+}
+
+/// The word of a layer's name saying it holds something other than walls (rule data
+/// `layers.not_wall_words`: dimensions, annotation, the walls' fill pattern, fixtures, equipment,
+/// counters, casework, a roof plan's lines, a walk-in box), if any (Q6909). The name's words are
+/// its parts between separators, and a part is split where a lower-case letter runs into a
+/// capital: an imported print's bound reference layer keeps its drawing's name glued on
+/// (`_Ref_PlanCOOLER` for `_Ref_Plan|COOLER`).
+pub(crate) fn not_wall_word(layer: &str) -> Option<&'static str> {
+    let list = cadaddy_mepfix::wordrules::words("layers.not_wall_words");
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in layer.chars().take(256) {
+        if (!c.is_alphanumeric() || (prev_lower && c.is_uppercase())) && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        if c.is_alphanumeric() {
+            cur.extend(c.to_uppercase());
+        }
+        prev_lower = c.is_lowercase();
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    list.iter().copied().find(|w| words.iter().any(|x| x == w))
 }
 
 /// Whether a layer is the OCR review layer: readings kept for a person to check (a lone letter, a
@@ -414,7 +446,10 @@ fn draft_levels(s: &Session, by_content: bool, given: Vec<(Level, Option<String>
             if !by_content || !shown || leftover {
                 return None;
             }
-            if found.len() >= 2 {
+            // A layer whose name says it holds something else (its dimensions, the walls' fill
+            // pattern, equipment, a counter, a walk-in box) is no wall layer, however its lines
+            // pair up (Q6909).
+            if found.len() >= 2 && not_wall_word(layer).is_none() {
                 return Some((Role::Wall, format!("{} wall face pairs on it", found.len())));
             }
             let swings = openings(d, &mine, &segs, k).iter().filter(|o| o.kind == "door" && o.swing.is_some()).count();
@@ -472,8 +507,22 @@ fn draft_levels(s: &Session, by_content: bool, given: Vec<(Level, Option<String>
     // A room's name reads as one by the rule data: a room word, or a name printed with its room
     // number: a callout's or a note's words with neither name no room (Q6324). (Given levels
     // with regions: their plans' objects only, above.)
+    // (In the plans' room tag style, Q6899: their keynotes' and detail pieces' numbers number no
+    // room.)
+    let style = {
+        let numbers: Vec<(&str, Vec2, f64)> = all_texts
+            .iter()
+            .filter(|(_, t, _, _)| room_number(t) && !super::perceive::geometry::equipment_mark_number(t))
+            .map(|(_, t, at, h)| (t.as_str(), *at, *h))
+            .collect();
+        super::perceive::geometry::tag_number_shapes(all_texts.iter().map(|(_, t, at, h)| (t.as_str(), *at, *h)), &numbers)
+    };
+    let in_style = |t: &str| style.as_ref().is_none_or(|st| st.contains(&super::perceive::geometry::number_shape(t)));
     let room_numbers = super::perceive::geometry::NumbersByY::of(
-        all_texts.iter().filter(|(_, t, _, _)| room_number(t) && !super::perceive::geometry::equipment_mark_number(t)).map(|(_, _, at, h)| (*at, *h)),
+        all_texts
+            .iter()
+            .filter(|(_, t, _, _)| room_number(t) && in_style(t) && !super::perceive::geometry::equipment_mark_number(t))
+            .map(|(_, _, at, h)| (*at, *h)),
     );
     let candidates: Vec<(cadaddy_doc::Handle, String, Vec2, f64)> = all_texts
         .iter()
@@ -496,7 +545,7 @@ fn draft_levels(s: &Session, by_content: bool, given: Vec<(Level, Option<String>
     let trace_on = bounds_plan.as_ref().unwrap_or(&plan);
     let ext = d.extents(&cadaddy_doc::Space::Model);
     let sheet = (ext.width() * ext.height()).max(1e-9);
-    let numbers: Vec<&(cadaddy_doc::Handle, String, Vec2, f64)> = all_texts.iter().filter(|(_, t, _, _)| room_number(t)).collect();
+    let numbers: Vec<&(cadaddy_doc::Handle, String, Vec2, f64)> = all_texts.iter().filter(|(_, t, _, _)| room_number(t) && in_style(t)).collect();
     let notes: Vec<(f64, Vec2)> = all_texts.iter().filter_map(|(_, t, at, _)| ceiling_note(t).map(|c| (c, *at))).collect();
     let mut outlines: Vec<Vec<Vec2>> = Vec::new();
     let mut named: Vec<(usize, cadaddy_doc::Handle, String, Vec2, f64)> = Vec::new();
@@ -524,11 +573,21 @@ fn draft_levels(s: &Session, by_content: bool, given: Vec<(Level, Option<String>
     for (i, h, name) in super::bspec::room_tags(&outlines, &named) {
         let (Some(poly), Some(at)) = (outlines.get(i), named.iter().find(|n| n.1 == h).map(|n| n.3)) else { continue };
         let poly = poly.clone();
-        let number = numbers
-            .iter()
-            .filter(|(_, _, q, _)| cadaddy_geom::point_in_polygon(&poly, *q))
-            .min_by(|a, b| a.2.dist(at).total_cmp(&b.2.dist(at)))
+        // The number printed with its name as the plans' tag style prints it (Q6899), else the
+        // nearest inside its outline.
+        let height = named.iter().find(|n| n.1 == h).map_or(f64::NAN, |n| n.4);
+        let own = style
+            .as_ref()
+            .and_then(|_| super::perceive::geometry::tag_number_of(&name, at, height, numbers.iter().map(|(_, t, q, nh)| (t.as_str(), *q, *nh))))
+            .and_then(|i| numbers.get(i))
             .map(|(_, t, _, _)| t.clone());
+        let number = own.or_else(|| {
+            numbers
+                .iter()
+                .filter(|(_, _, q, _)| cadaddy_geom::point_in_polygon(&poly, *q))
+                .min_by(|a, b| a.2.dist(at).total_cmp(&b.2.dist(at)))
+                .map(|(_, t, _, _)| t.clone())
+        });
         let ceiling = median(notes.iter().filter(|(_, q)| cadaddy_geom::point_in_polygon(&poly, *q)).map(|(c, _)| *c).collect());
         let title = name.split_whitespace().map(|w| {
             let mut c = w.chars();
@@ -815,5 +874,26 @@ mod tests {
         assert_eq!(r("0"), None);
         assert_eq!(ceiling_note("CLG 9'-0\""), Some(9.0));
         assert_eq!(ceiling_note("9'-0\""), None);
+    }
+
+    /// Q6909: the word of a layer's name saying it holds something other than walls, found in
+    /// NCS and plain names and in a bound reference layer's name glued to its drawing's.
+    #[test]
+    fn a_layer_name_says_when_it_holds_no_walls() {
+        assert_eq!(not_wall_word("A-FLOR-DIMS"), Some("DIMS"));
+        assert_eq!(not_wall_word("_Ref_PlanA-WALL-PATT"), Some("PATT"));
+        assert_eq!(not_wall_word("_Ref_PlanCOOLER"), Some("COOLER"));
+        assert_eq!(not_wall_word("_Ref_PlanA-Bar Counter"), Some("COUNTER"));
+        assert_eq!(not_wall_word("A-ROOF-EQUIP"), Some("EQUIP"));
+        assert_eq!(not_wall_word("A-ROOF-00"), Some("ROOF"));
+        assert_eq!(not_wall_word("ANNO"), Some("ANNO"));
+        for wall in ["A-WALL", "A-WALL-FULL", "_Ref_PlanA-WALL", "A-WALL-PART HT", "Interior Walls", "PDF-GEOMETRY", "0", "", "STAIRCASE"] {
+            assert_eq!(not_wall_word(wall), None, "{wall}");
+        }
+        // A wall role by name is refused to a pattern's layer.
+        assert_eq!(role_by_name("Details A-WALL-PATT"), None);
+        assert_eq!(role_by_name("_Ref_PlanA-WALL").map(|x| x.0), Some(Role::Wall));
+        // Hostile: a very long name is read in part, never panics.
+        assert_eq!(not_wall_word(&"aB".repeat(10_000)), None);
     }
 }
