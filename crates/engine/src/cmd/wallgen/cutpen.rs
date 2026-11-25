@@ -15,9 +15,14 @@
 //! counter run, which stays as long walls do), it holds a door, or the caller keeps it (a wall
 //! type's thickness, a wall a type mark names, a poché).
 //!
-//! A print the import sorted by what it draws already put its heavy cut lines on the wall layer
-//! (and a drawing made in CAD has its walls on a wall layer of their own): the caller weighs pens
-//! only on a print whose linework is on one layer.
+//! A print the import sorted by what it draws put its heavy cut lines on the wall layer, and its
+//! leftover layers' light pairs (booths, benches, a cook line) are weighed the same (Q6909). A
+//! drawing made in CAD has no pens on its lines (by layer): it is left as read.
+//!
+//! Q6909: a light piece standing inside the building (walls beyond both its faces) is weighed
+//! whatever its length, and only a cut wall crossing it or ending on its body, a door or the
+//! caller keeps it: lined up with a partition or running between two walls, it is a counter or a
+//! shelf (see [`drop_light_pen`]).
 //!
 //! The plan's wall pen (its cut pen) is read off its long walls (a room's side or longer: few of
 //! those are equipment): heaviest first, the pen at which those drawn in it or a heavier one make
@@ -41,6 +46,8 @@ const FACE_COVER: f64 = 0.5;
 /// How far from a door's hinge or the ends of its swing a piece's end holds it, inches, past
 /// half the piece's thickness.
 const DOOR_REACH_IN: f64 = 6.0;
+/// Rounds settling which long light pieces stay (each round a partition teed onto one that stays).
+const LONG_ROUNDS: usize = 8;
 /// Walls weighed at most (a level; hostile drawings): more and nothing is dropped.
 const MAX_WALLS: usize = 20_000;
 /// Lines looked at at most, each wall.
@@ -104,7 +111,7 @@ fn face_pens(w: &PlanWall, segs: &[Seg], near: &[usize], k: f64) -> [u16; 2] {
 /// The plan's wall pen: of `long` ((length, pen) each, the heavier face's pen), heaviest first,
 /// the pen at which those drawn in it or a heavier one make at least `share` of their length.
 /// None when no pen is known.
-fn plan_wall_pen(long: &[(f64, u16)], share: f64) -> Option<u16> {
+pub(super) fn plan_wall_pen(long: &[(f64, u16)], share: f64) -> Option<u16> {
     let mut by: std::collections::BTreeMap<u16, f64> = std::collections::BTreeMap::new();
     for &(len, p) in long {
         if len.is_finite() && len > 0.0 && p > 0 {
@@ -152,14 +159,30 @@ fn on_line(w: &PlanWall, o: &PlanWall, z: &Sizes) -> bool {
 /// Drops the short pieces among `walls[..droppable]` drawn lighter than the plan's wall pen (see
 /// the module). `segs`: the plan's wall lines with their pens. `kept`: walls never dropped (by
 /// index). `doors`: each door or window's hinge (or insertion point) and its swing's ends.
+/// `inside`: the walls standing inside the building (walls beyond both their faces) or out beyond
+/// it (walls beyond neither), by index: weighed strictly (below).
 /// `share`: the rules' cut pen share. Returns how many pieces were dropped, their length and the
 /// wall pen (hundredths of a millimetre; 0 when the plan has none).
+///
+/// A long piece drawn light (a room's side or longer) standing inside the building is weighed too
+/// (Q6909: a counter, a shelving run, a hood or a bench is no wall however long and straight).
+/// A light piece inside the building (any length) stays only where a cut wall crosses it or ends
+/// on its body, it runs from one wall that stays to another and is a room's side long at least (a
+/// partition drawn in a lighter pen than the outside walls), it holds a door, or the caller keeps
+/// it: lined up with a partition, or a short one between two walls, it is a counter, a shelf or a
+/// stair's tread below the cut. A light piece on the building's outside (the shell's
+/// walls drawn lighter, a storefront's glazing in the wall line) keeps the rules above; a long
+/// one there is left to the other rules. A light piece out beyond the building (no wall past either face: a site
+/// line, a canopy's edge) is weighed as one inside. Short pieces joined to a long one that goes
+/// don't stay with it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn drop_light_pen(
     walls: &mut Vec<PlanWall>,
     droppable: usize,
     segs: &[Seg],
     kept: &[bool],
     doors: &[Vec2],
+    inside: &[bool],
     share: f64,
     z: &Sizes,
 ) -> (usize, f64, u16) {
@@ -206,8 +229,9 @@ pub(super) fn drop_light_pen(
     let long: Vec<(f64, u16)> =
         walls.iter().zip(&pen).take(droppable).filter(|(w, p)| **p > 0 && w.a.dist(w.b) >= z.room_side).map(|(w, p)| (w.a.dist(w.b), *p)).collect();
     let Some(wall_pen) = plan_wall_pen(&long, share) else { return (0, 0.0, 0) };
-    // The pieces that may go: short, read off the plan's face pairs, nothing keeping them, both
-    // faces lighter than the wall pen.
+    // The pieces that may go: short (or long and inside the building), read off the plan's face
+    // pairs, nothing keeping them, both faces lighter than the wall pen.
+    let long: Vec<bool> = walls.iter().map(|w| w.a.dist(w.b) >= z.room_side).collect();
     let light: Vec<bool> = walls
         .iter()
         .enumerate()
@@ -219,7 +243,7 @@ pub(super) fn drop_light_pen(
                 && w.basis.is_none()
                 && !kept.get(i).copied().unwrap_or(false)
                 && len > 1e-9
-                && len < z.room_side
+                && (len < z.room_side || inside.get(i).copied().unwrap_or(false))
                 && p > 0
                 && p < wall_pen
         })
@@ -230,17 +254,18 @@ pub(super) fn drop_light_pen(
     let grid = WallGrid::build(walls, cell);
     let door_grid = WallGrid::of(doors.iter().take(MAX_WALLS * 4).map(|d| (*d, *d)), cell);
     let steps = (z.max_opening / cell).ceil().clamp(0.0, 64.0) as usize;
-    let mut gone = vec![false; n];
-    for (i, w) in walls.iter().enumerate() {
-        if !light.get(i).copied().unwrap_or(false) {
-            continue;
-        }
+    // Whether the piece `i` stays, weighed against the walls `counts` says stay; None past the
+    // comparison cap (hostile drawings: nothing dropped).
+    let keep = |i: usize, counts: &dyn Fn(usize) -> bool, compared: &mut usize| -> Option<bool> {
+        let Some(w) = walls.get(i) else { return Some(true) };
+        let is_long = long.get(i).copied().unwrap_or(false);
+        let is_inside = inside.get(i).copied().unwrap_or(false);
         let len = w.a.dist(w.b);
         let u = (w.b - w.a) * (1.0 / len);
         // A door holds it.
         let reach = 0.5 * w.thickness + DOOR_REACH_IN * z.k;
         if [w.a, w.b].iter().any(|p| door_grid.at(*p).iter().filter_map(|&d| doors.get(d)).any(|d| d.dist(*p) <= reach)) {
-            continue;
+            return Some(true);
         }
         // The walls that stay round it: at its ends, along its line to an opening's width, and
         // along its body.
@@ -257,14 +282,13 @@ pub(super) fn drop_light_pen(
         near.sort_unstable();
         near.dedup();
         let mut ends = [false; 2];
-        let mut needed = false;
         for j in near {
-            if j == i || light.get(j).copied().unwrap_or(true) {
+            if j == i || !counts(j) {
                 continue;
             }
-            compared += 1;
-            if compared > MAX_COMPARED {
-                return (0, 0.0, wall_pen);
+            *compared += 1;
+            if *compared > MAX_COMPARED {
+                return None;
             }
             let Some(o) = walls.get(j) else { continue };
             // On its line, crossing it, or ending on its body away from its ends (a tee).
@@ -272,9 +296,11 @@ pub(super) fn drop_light_pen(
             let tee = [o.a, o.b]
                 .into_iter()
                 .any(|p| end_meets(p, o, w, z) && seg_dist(p, w.a, w.b) <= reach && w.a.dist(p).min(w.b.dist(p)) > reach + z.corner_post);
-            if on_line(w, o, z) || crosses(w, o) || tee {
-                needed = true;
-                break;
+            // In line with a cut wall: a storefront's glazing, a window's frame or a stretch of
+            // the outside drawn lighter; inside the building, a counter or a shelf lined up
+            // with a partition (Q6909).
+            if (on_line(w, o, z) && !is_inside) || crosses(w, o) || tee {
+                return Some(true);
             }
             for (e, p) in [w.a, w.b].into_iter().enumerate() {
                 if end_meets(p, w, o, z)
@@ -283,20 +309,62 @@ pub(super) fn drop_light_pen(
                     *m = true;
                 }
             }
-            // Joined to a light wall that stays (a long counter run, a rail): the short pieces
-            // at its ends are its outline's (the run's end panels) and stay with it.
-            let light_stays = pen.get(j).is_some_and(|p| *p > 0 && *p < wall_pen);
+            // Joined to a light wall that stays (a long run, a rail): the short pieces at its
+            // ends are its outline's (the run's end panels) and stay with it.
+            let light_stays = !is_long && pen.get(j).is_some_and(|p| *p > 0 && *p < wall_pen);
             if light_stays && ([w.a, w.b].into_iter().any(|p| end_meets(p, w, o, z)) || [o.a, o.b].into_iter().any(|p| end_meets(p, o, w, z))) {
-                needed = true;
-                break;
+                return Some(true);
             }
         }
-        // Running from one wall that stays to another: a light partition closing a room.
-        if needed || ends == [true, true] {
-            continue;
+        // Running from one wall that stays to another: a light partition closing a room, a
+        // room's side long at least inside the building (shorter, a shelf or a counter in a
+        // niche, a stair's tread).
+        Some(ends == [true, true] && (is_long || !is_inside))
+    };
+    let mut gone = vec![false; n];
+    // The long pieces first, against the cut walls and the long pieces that stay (a light
+    // partition teed onto another), to a settled set; then the short ones, which may stay with a
+    // long light piece that stays.
+    let candidate = |i: usize| light.get(i).copied().unwrap_or(false);
+    let is_long = |i: usize| long.get(i).copied().unwrap_or(false);
+    let mut stays = vec![false; n];
+    for _ in 0..LONG_ROUNDS {
+        let open: Vec<usize> = (0..n).filter(|&i| candidate(i) && is_long(i) && !stays.get(i).copied().unwrap_or(true)).collect();
+        let mut now: Vec<usize> = Vec::new();
+        {
+            let counts = |j: usize| !candidate(j) || stays.get(j).copied().unwrap_or(false);
+            for i in open {
+                match keep(i, &counts, &mut compared) {
+                    None => return (0, 0.0, wall_pen),
+                    Some(true) => now.push(i),
+                    Some(false) => {}
+                }
+            }
         }
+        if now.is_empty() {
+            break;
+        }
+        for i in now {
+            if let Some(s) = stays.get_mut(i) {
+                *s = true;
+            }
+        }
+    }
+    for i in (0..n).filter(|&i| candidate(i) && is_long(i) && !stays.get(i).copied().unwrap_or(true)) {
         if let Some(g) = gone.get_mut(i) {
             *g = true;
+        }
+    }
+    let counts = |j: usize| !candidate(j) || stays.get(j).copied().unwrap_or(false);
+    for i in (0..n).filter(|&i| candidate(i) && !is_long(i)) {
+        match keep(i, &counts, &mut compared) {
+            None => return (0, 0.0, wall_pen),
+            Some(true) => {}
+            Some(false) => {
+                if let Some(g) = gone.get_mut(i) {
+                    *g = true;
+                }
+            }
         }
     }
     let mut dropped = (0usize, 0.0f64);
@@ -368,8 +436,8 @@ mod tests {
     /// other, one off the north wall and one off the partition (A, B); a storefront's glazing in
     /// the north wall's gap (C); a light partition from the partition to the 10' wall (D); a stub
     /// a door hangs from (F); a piece the short wall ends on (G); a 10' counter run drawn light
-    /// (long, so it stays) and the 3' panel at its end (P). The walls (heavy first), the lines,
-    /// and how many are heavy.
+    /// (long: it stays only on the outside, Q6909) and the 3' panel at its end (P). The walls
+    /// (heavy first), the lines, and how many are heavy.
     fn plan() -> (Vec<PlanWall>, Vec<Seg>, usize) {
         let heavy = vec![
             w((0.0, 0.0), (480.0, 0.0), 6.0),
@@ -389,7 +457,7 @@ mod tests {
             w((242.25, 60.0), (327.75, 60.0), 4.5),
             w((420.0, 200.0), (420.0, 140.0), 4.0),
             w((400.0, 250.0), (470.0, 250.0), 4.0),
-            // A counter run 10' long drawn light (long: it stays) and its 3' end panel.
+            // A counter run 10' long drawn light and its 3' end panel.
             w((60.0, 120.0), (180.0, 120.0), 4.0),
             w((180.0, 118.0), (180.0, 82.0), 4.0),
         ];
@@ -432,12 +500,16 @@ mod tests {
         assert_eq!(face_pens(&x, &segs, &[0, 1], 1.0), [9, 0]);
     }
 
+    /// The index of the 10' counter run in [`plan`].
+    const COUNTER: usize = 15;
+
     #[test]
     fn pieces_drawn_lighter_than_the_walls_and_needed_by_none_are_no_walls() {
         let (mut walls, segs, n_heavy) = plan();
         let n = walls.len();
         let door = [Vec2::new(420.0, 202.0)];
-        let (dropped, length, pen) = drop_light_pen(&mut walls, n, &segs, &vec![false; n], &door, 0.5, &sizes());
+        // Nothing long inside the building (the counter run taken for one on the outside).
+        let (dropped, length, pen) = drop_light_pen(&mut walls, n, &segs, &vec![false; n], &door, &vec![false; n], 0.5, &sizes());
         assert_eq!(pen, 35);
         // A and B (the cook line joined to the north wall and the partition) go.
         assert_eq!(dropped, 2, "{walls:?}");
@@ -458,7 +530,53 @@ mod tests {
         }
         // With no door there, F goes too.
         let (mut walls, segs, _) = plan();
-        assert_eq!(drop_light_pen(&mut walls, n, &segs, &vec![false; n], &[], 0.5, &sizes()).0, 3);
+        assert_eq!(drop_light_pen(&mut walls, n, &segs, &vec![false; n], &[], &vec![false; n], 0.5, &sizes()).0, 3);
+    }
+
+    /// Q6909: a long piece drawn light standing inside the building (a counter or shelving run) is
+    /// no wall however long: it goes, and its end panel with it. On a cut wall's line, crossed by
+    /// one or with a cut wall ending on it, it stays.
+    #[test]
+    fn a_long_light_run_inside_the_building_is_no_wall() {
+        let (mut walls, segs, n_heavy) = plan();
+        let n = walls.len();
+        assert_eq!(walls[COUNTER].a, Vec2::new(60.0, 120.0));
+        let mut inside = vec![false; n];
+        inside[COUNTER] = true;
+        let door = [Vec2::new(420.0, 202.0)];
+        let (dropped, length, _) = drop_light_pen(&mut walls, n, &segs, &vec![false; n], &door, &inside, 0.5, &sizes());
+        // A, B, the counter run and its end panel P.
+        assert_eq!(dropped, 4, "{walls:?}");
+        assert!((length - (57.0 + 65.75 + 120.0 + 36.0)).abs() < 0.01, "{length}");
+        assert!(walls.iter().take(n_heavy).all(|x| x.thickness < 7.0));
+        assert!(!walls.iter().any(|x| x.a == Vec2::new(60.0, 120.0) || x.a == Vec2::new(180.0, 118.0)), "{walls:?}");
+        // C, D, F and G stay as before.
+        for (a, b) in
+            [((100.0, 360.0), (160.0, 360.0)), ((242.25, 60.0), (327.75, 60.0)), ((420.0, 200.0), (420.0, 140.0)), ((400.0, 250.0), (470.0, 250.0))]
+        {
+            assert!(walls.iter().any(|x| x.a == Vec2::new(a.0, a.1) && x.b == Vec2::new(b.0, b.1)), "{a:?}-{b:?} kept: {walls:?}");
+        }
+        // A cut wall ending on its body (a tee): it stays, and its end panel with it.
+        let (mut walls, mut segs, _) = plan();
+        let tee = w((120.0, 3.0), (120.0, 117.0), 4.5);
+        segs.extend(faces(&tee, 35));
+        walls.push(tee);
+        let m = walls.len();
+        let mut inside = vec![false; m];
+        inside[COUNTER] = true;
+        let (dropped, _, _) = drop_light_pen(&mut walls, n, &segs, &vec![false; m], &door, &inside, 0.5, &sizes());
+        assert_eq!(dropped, 2, "{walls:?}");
+        assert!(walls.iter().any(|x| x.a == Vec2::new(60.0, 120.0)) && walls.iter().any(|x| x.a == Vec2::new(180.0, 118.0)));
+        // Kept by the caller (a wall type's thickness): it stays.
+        let (mut walls, segs, _) = plan();
+        let mut kept = vec![false; n];
+        kept[COUNTER] = true;
+        let mut inside = vec![false; n];
+        inside[COUNTER] = true;
+        assert_eq!(drop_light_pen(&mut walls, n, &segs, &kept, &door, &inside, 0.5, &sizes()).0, 2);
+        // Hostile: inside flags shorter than the walls are read as outside.
+        let (mut walls, segs, _) = plan();
+        assert_eq!(drop_light_pen(&mut walls, n, &segs, &vec![false; n], &door, &[], 0.5, &sizes()).0, 2);
     }
 
     #[test]
@@ -468,22 +586,22 @@ mod tests {
         // Every line in one pen.
         let one: Vec<Seg> = segs.iter().map(|s| Seg { weight: 25, ..s.clone() }).collect();
         let mut x = walls.clone();
-        assert_eq!(drop_light_pen(&mut x, n, &one, &vec![false; n], &[], 0.5, &sizes()).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n, &one, &vec![false; n], &[], &[], 0.5, &sizes()).0, 0);
         // No pens known (a drawing with every line by layer).
         let none: Vec<Seg> = segs.iter().map(|s| Seg { weight: 0, ..s.clone() }).collect();
         let mut x = walls.clone();
-        assert_eq!(drop_light_pen(&mut x, n, &none, &vec![false; n], &[], 0.5, &sizes()).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n, &none, &vec![false; n], &[], &[], 0.5, &sizes()).0, 0);
         // The caller keeps them (a wall type's thickness), or they are not face pairs.
         let mut x = walls.clone();
-        assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![true; n], &[], 0.5, &sizes()).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![true; n], &[], &[], 0.5, &sizes()).0, 0);
         let mut x = walls.clone();
-        assert_eq!(drop_light_pen(&mut x, n_heavy, &segs, &vec![false; n], &[], 0.5, &sizes()).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n_heavy, &segs, &vec![false; n], &[], &[], 0.5, &sizes()).0, 0);
         // Hostile sizes and shares.
         let mut x = walls.clone();
         let z = Sizes { room_side: f64::NAN, ..sizes() };
-        assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![false; n], &[], 0.5, &z).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![false; n], &[], &[], 0.5, &z).0, 0);
         let mut x = walls;
-        assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![false; n], &[], f64::INFINITY, &sizes()).0, 0);
+        assert_eq!(drop_light_pen(&mut x, n, &segs, &vec![false; n], &[], &[], f64::INFINITY, &sizes()).0, 0);
     }
 
     /// Q6857, through the plan: a 40' x 30' building of 6" walls and a partition with a door,
@@ -491,7 +609,7 @@ mod tests {
     /// north wall and another off the partition, joined at a corner. The run meets two wall lines,
     /// so neither the free-standing nor the hung-on-a-wall rule leaves it out; drawn light, it is
     /// no wall. Drawn in the walls' pen, it stays (the plan's choice); on a print sorted onto a
-    /// wall layer (`A-WALL`, the import's cut lines) the pens are the sort's and it stays too.
+    /// wall layer (`A-WALL`, the import's cut lines) it is weighed the same (Q6909).
     #[test]
     fn a_cook_line_drawn_light_off_two_walls_is_no_wall() {
         let planned_on = |cook_pen: u16, layer: &str| {
@@ -582,8 +700,9 @@ mod tests {
         // In the walls' pen it is the plan's wall: kept.
         let (walls, notes) = planned(35);
         assert_eq!(cook(&walls), 2, "{notes:?}");
-        // On a sorted print's wall layer: the sort's, kept.
+        // On a sorted print's wall layer: weighed the same (Q6909: the import sorts by pen, and a
+        // light line there is still below the cut).
         let (walls, notes) = planned_on(15, cadaddy_io::pdf_read::content_wall_layer());
-        assert_eq!(cook(&walls), 2, "{notes:?}");
+        assert_eq!(cook(&walls), 0, "{notes:?}");
     }
 }

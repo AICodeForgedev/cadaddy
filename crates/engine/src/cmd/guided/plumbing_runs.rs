@@ -1810,19 +1810,22 @@ pub(super) fn find_plumbing_schedule(
     }
     // The loaded plumbing sheets, then every other loaded sheet that prints the title.
     let refs = job_sheet_refs(job);
-    let mut loaded = |r: &&super::printmep::SheetRef| r.view.is_none() && seen.insert(sheet_key(&r.number));
+    // (a plan read in its plan's view only is read whole here: its schedules print beside the
+    // plan, Q6895)
+    let mut whole = |r: &&super::printmep::SheetRef| seen.insert(sheet_key(&r.number));
     for r in refs
         .iter()
         .filter(|r| r.discipline.eq_ignore_ascii_case("P") || plumbing.contains(&sheet_key(&r.number)) || titled.contains(&sheet_key(&r.number)))
-        .filter(|r| loaded(r))
+        .filter(|r| whole(r))
         .take(MAX_LEGEND_SHEETS)
     {
         looked += 1;
-        let sd = super::printmep::sheet_drawing(d, r);
+        let sd = super::printmep::sheet_drawing(d, &super::printmep::SheetRef { view: None, ..r.clone() });
         if let Some(s) = read_page(&r.number, &sd) {
             return (Some((s, sd, r.number.clone())), looked);
         }
     }
+    let mut loaded = |r: &&super::printmep::SheetRef| r.view.is_none() && seen.insert(sheet_key(&r.number));
     let titles: Vec<(u64, cadaddy_geom::Vec2)> = d
         .model
         .iter()

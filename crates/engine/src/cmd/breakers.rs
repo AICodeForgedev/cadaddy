@@ -1483,6 +1483,10 @@ pub(crate) fn build(d: &mut Drawing, sp: &BuildingSpec) -> Report {
             let mut t = Prop::new(u.poles_total, src);
             t.note = Some(u.poles_source.clone());
             ps.set("poles_total", t);
+            // a schedule read off its picture says so on its panel (Q6895)
+            if let Some(how) = scheds.get(&p.tag.trim().to_ascii_uppercase()).and_then(|s| s.header.get(super::guided::PICTURE_READ)) {
+                ps.set(super::guided::PICTURE_READ_PROP, Prop::new(how.clone(), Source::from_doc(SourceKind::Schedule, &u.schedule)));
+            }
             let x = props::write(&e.common.xdata, &ps);
             e.common.xdata = x.into();
         });

@@ -528,30 +528,78 @@ fn filters(doc: &Document, d: &Dictionary) -> Vec<Vec<u8>> {
 fn unfilter(doc: &Document, d: &Dictionary, raw: &[u8]) -> Result<(Vec<u8>, bool), Unsupported> {
     let fs = filters(doc, d);
     let (generic, last) = match fs.last().map(Vec::as_slice) {
-        Some(b"DCTDecode") => (&fs[..fs.len() - 1], Some(true)),
+        Some(b"DCTDecode") => (fs.get(..fs.len() - 1).unwrap_or(&[]), Some(Last::Jpeg)),
         Some(b"JPXDecode") => return Err(Unsupported::Jpeg2000),
-        Some(b"JBIG2Decode") => return Err(Unsupported::Jbig2),
-        Some(b"CCITTFaxDecode") => return Err(Unsupported::Fax),
+        Some(b"JBIG2Decode") => (fs.get(..fs.len() - 1).unwrap_or(&[]), Some(Last::Jbig2)),
+        Some(b"CCITTFaxDecode") => (fs.get(..fs.len() - 1).unwrap_or(&[]), Some(Last::Fax)),
         _ => (fs.as_slice(), None),
+    };
+    // one parameter dictionary per filter (an array), or one for a single filter
+    let parms = |i: usize| -> Option<Dictionary> {
+        match get(doc, d, b"DecodeParms")? {
+            Object::Array(a) => a.get(i).map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()).cloned(),
+            Object::Dictionary(p) if fs.len() == 1 || i == 0 => Some(p.clone()),
+            _ => None,
+        }
     };
     let data = if generic.is_empty() {
         raw.to_vec()
     } else {
         let mut sd = Dictionary::new();
         sd.set("Filter", Object::Array(generic.iter().map(|f| Object::Name(f.clone())).collect()));
-        if let Some(p) = get(doc, d, b"DecodeParms") {
-            let p = match p {
-                // one parameter dictionary per filter: the one for the (single) generic filter
-                Object::Array(a) => a.first().map(|o| deref(doc, o).clone()).unwrap_or(Object::Null),
-                p => p.clone(),
-            };
-            if matches!(p, Object::Dictionary(_)) {
-                sd.set("DecodeParms", p);
-            }
+        // the parameters of the (single) generic filter
+        if let Some(p) = parms(0) {
+            sd.set("DecodeParms", Object::Dictionary(p));
         }
         Stream::new(sd, raw.to_vec()).decompressed_content_with_limit(MAX_DECODED).map_err(|_| Unsupported::Other)?
     };
-    Ok((data, last.is_some()))
+    match last {
+        Some(Last::Fax) => {
+            let (w, h) = size(doc, d).ok_or(Unsupported::Other)?;
+            let p = parms(fs.len().saturating_sub(1)).unwrap_or_default();
+            let num = |k: &[u8]| p.get(k).ok().and_then(int);
+            let flag = |k: &[u8], or: bool| match p.get(k) {
+                Ok(Object::Boolean(b)) => *b,
+                _ => or,
+            };
+            let fax = crate::pdf_ccitt::FaxParams {
+                k: num(b"K").unwrap_or(0),
+                columns: num(b"Columns").and_then(|c| usize::try_from(c).ok()).filter(|c| *c > 0).unwrap_or(w),
+                rows: num(b"Rows").and_then(|c| usize::try_from(c).ok()).unwrap_or(0),
+                encoded_byte_align: flag(b"EncodedByteAlign", false),
+                black_is_1: flag(b"BlackIs1", false),
+            };
+            let mut out = crate::pdf_ccitt::decode(&data, &fax, h).ok_or(Unsupported::Fax)?;
+            // the image's rows, white past what the data held (columns as the image's width)
+            let (have, want) = (fax.columns.div_ceil(8), w.div_ceil(8));
+            if have != want {
+                out = out
+                    .chunks(have)
+                    .flat_map(|r| (0..want).map(move |i| r.get(i).copied().unwrap_or(if fax.black_is_1 { 0 } else { 0xFF })))
+                    .collect();
+            }
+            out.resize(want.saturating_mul(h), if fax.black_is_1 { 0 } else { 0xFF });
+            Ok((out, false))
+        }
+        Some(Last::Jbig2) => {
+            let (w, h) = size(doc, d).ok_or(Unsupported::Other)?;
+            let globals = parms(fs.len().saturating_sub(1))
+                .and_then(|p| p.get(b"JBIG2Globals").ok().map(|o| deref(doc, o).clone()))
+                .and_then(|o| o.as_stream().ok().map(|s| s.decompressed_content().unwrap_or_else(|_| s.content.clone())));
+            let out = crate::pdf_jbig2::decode(&data, globals.as_deref(), w, h).ok_or(Unsupported::Jbig2)?;
+            Ok((out, false))
+        }
+        Some(Last::Jpeg) => Ok((data, true)),
+        None => Ok((data, false)),
+    }
+}
+
+/// The last filter of an image, decoded here rather than by the generic filters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Last {
+    Jpeg,
+    Fax,
+    Jbig2,
 }
 
 /// Unpack `w × h` samples of `n` components at `bpc` bits (rows padded to bytes), as values

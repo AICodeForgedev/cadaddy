@@ -323,10 +323,47 @@ pub fn is_fixture_tag(t: &str) -> bool {
     let t = bare_mark(t);
     let letters = t.chars().take_while(char::is_ascii_uppercase).count();
     (1..=4).contains(&letters)
-        && t.len() <= 12
+        // (a list of the type's numbers, `WH-2,3,4,5,6`, is longer)
+        && (t.len() <= 12 || (t.contains(',') && t.len() <= MAX_LIST_TAG))
         && t.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-' || c == ',')
         && !t.ends_with(['-', ','])
 }
+
+/// Longest tag that lists several numbers of one type (`WH-1,2,3`).
+const MAX_LIST_TAG: usize = 32;
+
+/// A tag column's marks top down with a mark wrapped onto two lines joined: a line ending in `-`
+/// (`WH-`) and the line right under it that goes on with its number or list of numbers
+/// (`2,3,4,5,6`) are one mark, `WH-2,3,4,5,6`, where the first line is.
+fn join_wrapped_marks(below: Vec<&TextItem>, h: f64) -> Vec<TextItem> {
+    let mut out: Vec<TextItem> = Vec::with_capacity(below.len());
+    let mut i = 0usize;
+    while let Some(t) = below.get(i) {
+        let v = t.value.trim();
+        let next = below.get(i + 1).filter(|n| {
+            let nv = n.value.trim();
+            v.ends_with('-')
+                && t.at.y - n.at.y > 0.5 * h
+                && t.at.y - n.at.y <= WRAPPED_MARK_H * h
+                && nv.starts_with(|c: char| c.is_ascii_digit())
+                && nv.chars().all(|c| c.is_ascii_digit() || c == ',' || c == ' ')
+        });
+        match next {
+            Some(n) => {
+                out.push(TextItem { value: format!("{v}{}", n.value.trim().replace(' ', "")), ..(*t).clone() });
+                i += 2;
+            }
+            None => {
+                out.push((*t).clone());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A mark wrapped onto a second line lies within this many heights under its first.
+const WRAPPED_MARK_H: f64 = 3.0;
 
 /// The tags a schedule tag stands for: itself, and each number of a list (`WH-1,2,3` → `WH-1`,
 /// `WH-2`, `WH-3`).
@@ -797,6 +834,7 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, a
         let mut below: Vec<&TextItem> =
             texts.iter().filter(|t| inside(t, tag_col) && t.at.y < tag_head.at.y - 0.5 * h && t.at.y > tag_head.at.y - MAX_DEPTH_H * h).collect();
         below.sort_by(|a, b| b.at.y.total_cmp(&a.at.y));
+        let below = join_wrapped_marks(below, h);
         // Its marks are lettered (`P-1`) or numbered (`1`, the plans tagging fixtures so), as its
         // first one is: a list of numbered notes under lettered marks is no more rows.
         let numbered = below.first().is_some_and(|t| is_numbered_tag(&t.value));
@@ -805,7 +843,7 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, a
         let tag_like =
             |v: &str| (if numbered { is_numbered_tag(v) } else { is_fixture_tag(v) }) && !matches!(col_of(v), Col::Tag | Col::Fixture { .. });
         let stop_y = below.iter().find(|t| !tag_like(&t.value)).map(|t| t.at.y);
-        let tags: Vec<&TextItem> = below.into_iter().take_while(|t| tag_like(&t.value)).take(MAX_ROWS).collect();
+        let tags: Vec<&TextItem> = below.iter().take_while(|t| tag_like(&t.value)).take(MAX_ROWS).collect();
         // A header's second line (`MODEL` over `NO.`), between the header row and the first row:
         // its column's name goes on.
         let first_row = tags.first().map_or(tag_head.at.y - 2.0 * h, |t| t.at.y);
@@ -1166,6 +1204,42 @@ mod tests {
         assert!(s.extent[1] < 20.18 && s.extent[3] > 28.7);
         // A header without a FIXTURE column (a door schedule's TAG) is no plumbing schedule.
         assert!(read_lettering(&[t("TAG", 0.0, 10.0), t("WIDTH", 2.0, 10.0), t("D1", 0.0, 9.0), t("D2", 0.0, 8.0)], &[]).is_none());
+    }
+
+    /// Q6895: a mark wrapped onto two lines in its cell (`WH-` over `2,3,4,5,6`, a schedule read
+    /// off a picture prints it so) is one row's mark, the list of its numbers; the rows under it
+    /// are still read.
+    #[test]
+    fn a_mark_wrapped_onto_two_lines_is_one_rows_list_of_marks() {
+        let texts = [
+            t("PLUMBING FIXTURE SCHEDULE", 12.0, 29.0),
+            t("TAG", 11.46, 28.7),
+            t("DESCRIPTION", 13.05, 28.7),
+            t("MANUF.", 17.4, 28.7),
+            t("MODEL", 18.5, 28.7),
+            t("WH-1", 11.47, 28.4),
+            t("TANKLESS WATER HEATER", 12.9, 28.4),
+            t("MAKERA", 17.4, 28.4),
+            t("WH16", 18.5, 28.4),
+            t("WH-", 11.47, 28.1),
+            t("POINT OF USE WATER HEATER", 12.9, 28.1),
+            t("MAKERA", 17.4, 28.1),
+            t("WH3", 18.5, 28.1),
+            t("2,3,4,5,6", 11.42, 27.85),
+            t("FD-1", 11.47, 27.5),
+            t("FLOOR DRAIN", 12.9, 27.5),
+            t("MAKERB", 17.4, 27.5),
+            t("FD200", 18.5, 27.5),
+        ];
+        let rules: Vec<(f64, f64, f64)> = [11.3, 12.18, 17.2, 18.3, 19.86].iter().map(|x| (*x, 27.3, 28.86)).collect();
+        // (before Q6895 the column stopped at `WH-`: no mark, the end of the tags)
+        let s = read_lettering(&texts, &rules).expect("schedule");
+        let tags: Vec<&str> = s.rows.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(tags, ["WH-1", "WH-2,3,4,5,6", "FD-1"], "{s:#?}");
+        assert_eq!(s.rows[1].model, "WH3");
+        assert_eq!(tags_of(&s.rows[1].tag)[1..], ["WH-2", "WH-3", "WH-4", "WH-5", "WH-6"]);
+        // a line ending in a dash with words under it is no wrapped mark
+        assert!(is_fixture_tag("WH-2,3,4,5,6") && !is_fixture_tag("WH-"));
     }
 
     #[test]
