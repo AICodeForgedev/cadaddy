@@ -21,6 +21,7 @@ use super::propfill::WithNote;
 #[serde(default)]
 struct Rules {
     drainage_systems: Vec<String>,
+    least_drain: LeastDrain,
     drainage_slope: Vec<Slope>,
     below_slab_invert_in: f64,
     below_slab_why: String,
@@ -441,6 +442,23 @@ struct Need {
 }
 
 const RULES: &str = include_str!("plumbing.json");
+
+/// The least drain (`least_drain`, Q6872): no drainage line (`systems`) is smaller than
+/// `size_in`; a line read as one smaller is `service`, by `source`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct LeastDrain {
+    pub size_in: f64,
+    pub systems: Vec<String>,
+    pub service: String,
+    pub source: String,
+}
+
+/// The least drain of the rules data, read once (the pipe reader asks it of every run).
+pub(crate) fn least_drain() -> &'static LeastDrain {
+    static L: std::sync::OnceLock<LeastDrain> = std::sync::OnceLock::new();
+    L.get_or_init(|| rules().least_drain)
+}
 
 /// The drainage systems of the rules data (`SAN`, `ST`): a vent's stack vent is a riser of one.
 pub(crate) fn drainage_systems() -> Vec<String> {
