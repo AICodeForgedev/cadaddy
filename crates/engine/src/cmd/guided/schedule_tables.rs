@@ -1227,7 +1227,12 @@ pub(super) fn window_type_sheet_rank(
         return None;
     }
     let u = title.to_ascii_uppercase();
-    if cadaddy_mepfix::wordrules::words("openings.type_sheet_words").iter().any(|w| u.contains(&w.to_ascii_uppercase())) {
+    // Titled for windows, storefront or glazing, or for the doors (Q6874: the door schedule's
+    // sheet), by its words.
+    let words: Vec<&str> = u.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let for_doors =
+        cadaddy_mepfix::wordrules::words("openings.door_schedule_sheet_words").iter().any(|w| words.iter().any(|x| x.eq_ignore_ascii_case(w)));
+    if for_doors || cadaddy_mepfix::wordrules::words("openings.type_sheet_words").iter().any(|w| u.contains(&w.to_ascii_uppercase())) {
         Some(0)
     } else if kind == "schedule" && discipline.eq_ignore_ascii_case("a") {
         Some(1)

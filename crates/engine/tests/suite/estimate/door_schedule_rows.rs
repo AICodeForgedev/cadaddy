@@ -65,55 +65,36 @@ fn four_line_schedule(s: &mut Session, ox: f64, oy: f64) {
         (
             53.7,
             [
-                "100", "LOBBY", "3' - 0\"", "8' - 0\"", "0' - 2\"", "1", "AM", "AL", "DB", "GL-1", "", "AL", "DB", "5/A-901", "5/A-901", "2/A-901",
-                "GROUP 01", "",
+                "100", "HALL", "3' - 0\"", "8' - 0\"", "0' - 2\"", "1", "S", "AL", "BK", "G-9", "", "AL", "BK", "5/A-901", "5/A-901", "2/A-901",
+                "SET 1", "",
             ],
         ),
         (
             44.8,
             [
                 "101",
-                "LOBBY",
+                "HALL",
                 "6' - 0\"",
                 "8' - 0\"",
                 "0' - 1 3/4\"",
                 "2",
-                "AM / AM",
+                "S / S",
                 "AL",
-                "DB",
-                "GL-1",
+                "BK",
+                "G-9",
                 "",
                 "AL",
-                "DB",
+                "BK",
                 "5/A-901",
                 "5/A-901",
                 "2/A-901",
-                "GROUP 02",
+                "SET 2",
                 "",
             ],
         ),
         (
             35.8,
-            [
-                "103",
-                "STORAGE",
-                "3' - 0\"",
-                "8' - 0\"",
-                "0' - 1 3/4\"",
-                "1",
-                "F",
-                "HM",
-                "PT-2",
-                "",
-                "1",
-                "HM",
-                "PT-2",
-                "",
-                "",
-                "2/A-901",
-                "GROUP 06",
-                "",
-            ],
+            ["103", "STORAGE", "3' - 0\"", "8' - 0\"", "0' - 1 3/4\"", "1", "F", "HM", "X-2", "", "1", "HM", "X-2", "", "", "2/A-901", "SET 6", ""],
         ),
         (
             26.9,
@@ -126,15 +107,15 @@ fn four_line_schedule(s: &mut Session, ox: f64, oy: f64) {
                 "1",
                 "F",
                 "HM",
-                "P-3",
+                "X-3",
                 "",
                 "1",
                 "HM",
-                "P-3",
+                "X-3",
                 "3/A-902",
                 "1/A-902",
                 "",
-                "GROUP 04",
+                "SET 4",
                 "3",
             ],
         ),
@@ -149,8 +130,8 @@ fn four_line_schedule(s: &mut Session, ox: f64, oy: f64) {
     }
     // A legend and notes printed beside the table are none of it.
     put(934.6, 99.5, "DOOR AND WINDOW FINISH LEGEND");
-    put(890.0, 81.0, "DB");
-    put(903.0, 81.0, "DARK BRONZE");
+    put(890.0, 81.0, "BK");
+    put(903.0, 81.0, "BLACK");
     put(930.0, 27.0, "A. VERIFY EVERY OPENING IN THE FIELD");
 }
 
@@ -163,10 +144,10 @@ fn a_four_line_header_over_marks_written_from_their_cells_edge_gives_every_row()
     let marks: Vec<&str> = rows.iter().map(|r| r["mark"].as_str().unwrap()).collect();
     assert_eq!(marks, ["100", "101", "103", "108"], "{r}");
     // Its size and type from the row; the detail callouts are no frame, head or sill.
-    assert_eq!(row(&rows, "100"), &json!({"kind": "door", "mark": "100", "width_in": 36.0, "height_in": 96.0, "type": "AM", "hardware": "GROUP 01"}));
+    assert_eq!(row(&rows, "100"), &json!({"kind": "door", "mark": "100", "width_in": 36.0, "height_in": 96.0, "type": "S", "hardware": "SET 1"}));
     assert_eq!((row(&rows, "101")["width_in"].clone(), row(&rows, "101")["height_in"].clone()), (json!(72.0), json!(96.0)));
     assert_eq!((row(&rows, "103")["height_in"].clone(), row(&rows, "103")["type"].clone()), (json!(96.0), json!("F")));
-    assert_eq!(row(&rows, "108"), &json!({"kind": "door", "mark": "108", "width_in": 36.0, "height_in": 84.0, "type": "F", "hardware": "GROUP 04"}));
+    assert_eq!(row(&rows, "108"), &json!({"kind": "door", "mark": "108", "width_in": 36.0, "height_in": 84.0, "type": "F", "hardware": "SET 4"}));
 }
 
 fn layer(s: &mut Session, name: &str) {
@@ -217,7 +198,7 @@ fn plan() -> Session {
     text(&mut s, [92.0, 128.0], "STORAGE", 6.0);
     boxed(&mut s, [108.0, 117.0], "103", true);
     boxed(&mut s, [340.0, 120.0], "101", true);
-    text(&mut s, [355.0, 120.0], "LOBBY", 4.0);
+    text(&mut s, [355.0, 120.0], "HALL", 4.0);
     layer(&mut s, "A-SCHED");
     four_line_schedule(&mut s, 700.0, 300.0);
     s.execute(
@@ -253,6 +234,8 @@ fn tags_drawn_open_or_masked_are_read_and_a_room_number_is_no_door_tag() {
         .as_array()
         .unwrap()
         .iter()
+        // The tags naming a row (the ones that build doors).
+        .filter(|t| t["row"] == true)
         .map(|t| (t["mark"].as_str().unwrap().to_string(), t["at"][1].as_f64().unwrap().round() as i64))
         .collect();
     tags.sort();

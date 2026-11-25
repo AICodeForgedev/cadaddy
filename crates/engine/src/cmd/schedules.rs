@@ -721,7 +721,7 @@ pub(crate) fn tags(d: &Drawing, ents: &[&Arc<Entity>], skip: &[Handle]) -> Vec<(
         let span = (at.x, at.x + text_width(t, ht));
         names.iter().any(|(p, nht, nw)| {
             let rise = (p.y - at.y).abs();
-            // Over or under it, or on its line just after it (`106 OFFICE`).
+            // Over or under it, or on its line just after it (`12 STORAGE`).
             let stacked = rise > 0.3 * ht && rise <= ROOM_LABEL_LINES * ht.max(*nht) && overlaps(span, (p.x, p.x + nw), -ht);
             let beside = rise <= 0.3 * ht && p.x >= span.1 - 0.5 * ht && p.x <= span.1 + ROOM_LABEL_GAP * ht.max(*nht);
             stacked || beside
