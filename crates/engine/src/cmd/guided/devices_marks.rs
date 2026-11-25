@@ -583,6 +583,20 @@ pub(super) fn device_census(
         .filter(|sh| sh.get("title").and_then(Value::as_str).is_some_and(lighting_plan_title))
         .filter_map(|sh| sh.get("number").and_then(Value::as_str).map(|n| n.trim().to_ascii_uppercase()))
         .collect();
+    // The photometric plans (Q6888): the lighting designer's copy of the luminaires for the light
+    // calculation. A type read on one is no type read on the plans: the lighting plans' own tags
+    // of it still stand.
+    let photometric_plans: BTreeSet<String> = job
+        .index
+        .as_ref()
+        .and_then(|i| i.get("sheets"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(job.sheets.as_ref().and_then(|i| i.get("sheets")).and_then(Value::as_array).into_iter().flatten())
+        .filter(|sh| sh.get("title").and_then(Value::as_str).is_some_and(crate::cmd::sitework::photometric_title))
+        .filter_map(|sh| sh.get("number").and_then(Value::as_str).map(|n| n.trim().to_ascii_uppercase()))
+        .collect();
     let electrical = |sheet: &str| {
         let number = sheet.split('/').next().unwrap_or(sheet);
         job.sheet_regions
@@ -1698,7 +1712,14 @@ pub(super) fn device_census(
     // A scheduled luminaire type the plans tag but no device of which was read anywhere (its
     // symbol drawn as nothing the readers know): one at each of its tags, unsure, rather than a
     // type on no plan (Q6906). A type read elsewhere keeps its count: its loose marks are lettering.
-    let read_types: BTreeSet<String> = c.placed.iter().map(|dv| dv.tag.trim().to_ascii_uppercase()).collect();
+    // A photometric plan's reading of it is no reading on the plans (Q6888): its copies are not
+    // built, so the plans' tags would otherwise build nothing.
+    let read_types: BTreeSet<String> = c
+        .placed
+        .iter()
+        .filter(|dv| !photometric_plans.contains(&dv.sheet.split('/').next().unwrap_or(&dv.sheet).trim().to_ascii_uppercase()))
+        .map(|dv| dv.tag.trim().to_ascii_uppercase())
+        .collect();
     for dv in unlocated.into_iter().filter(|dv| !read_types.contains(&dv.tag)) {
         *c.by_type.entry(dv.tag.clone()).or_default() += 1;
         c.bare_marks += 1;

@@ -2027,10 +2027,46 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         sim_sheet(dv.at, &dv.level).map_or_else(|| Placed::Nowhere(unplaced_said(dv)), Placed::By)
                     }
                 }));
+                // A photometric plan's luminaires (its sheet's title, or the view of its sheet they
+                // lie in, names one): the lighting designer's copy for the light calculation (Q6888).
+                let photometric_sheets: BTreeSet<String> = job
+                    .sheets
+                    .as_ref()
+                    .and_then(|v| v.get("sheets"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c.get("title").and_then(Value::as_str).is_some_and(crate::cmd::sitework::photometric_title))
+                    .filter_map(|c| c.get("number").and_then(Value::as_str).map(sheet_key))
+                    .collect();
+                let photometric_view = |dv: &super::readers::ReadDevice| {
+                    let mut titled = titled.borrow_mut();
+                    let views = titled.entry(sheet_key(&dv.sheet)).or_insert_with(|| {
+                        sheet_boxes
+                            .iter()
+                            .find(|b| sheet_key(&b.number) == sheet_key(&dv.sheet))
+                            .map_or_else(TitledViews::default, |b| own_views_titled(&sheet_views, doc_now, &b.rect))
+                    });
+                    let inside = |r: &[f64; 4]| {
+                        dv.at[0] >= r[0].min(r[2]) && dv.at[0] <= r[0].max(r[2]) && dv.at[1] >= r[1].min(r[3]) && dv.at[1] <= r[1].max(r[3])
+                    };
+                    let area = |r: &[f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).abs();
+                    views
+                        .0
+                        .iter()
+                        .filter(|(r, _)| inside(r))
+                        .min_by(|a, b| area(&a.0).total_cmp(&area(&b.0)))
+                        .is_some_and(|(_, t)| crate::cmd::sitework::photometric_title(t))
+                };
+                let from_photometric = |dv: &super::readers::ReadDevice| {
+                    super::devices_marks::read_luminaire(dv) && (photometric_sheets.contains(&sheet_key(&dv.sheet)) || photometric_view(dv))
+                };
+                let mut photometric_flags: Vec<bool> = Vec::new();
                 let out: Vec<_> = all_devices
                     .iter()
                     .filter_map(|dv| {
                         let m = placeable(dv)?;
+                        photometric_flags.push(from_photometric(dv));
                         let mut dv = dv.clone();
                         dv.at = m.apply(dv.at);
                         Some(dv)
@@ -2039,6 +2075,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                 progress_line(&format!("  devices onto the plans: {} placed, {} not placeable", out.len(), all_devices.len() - out.len()));
                 // Nothing more than 5' outside its storey's shell (as for the MEP).
                 let upf_dev = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
+                // A photometric plan adds only the luminaires no lighting plan covers (Q6888): its
+                // copy of a lighting plan's fixture is not built again.
+                let out = drop_photometric_copies(job, out, &photometric_flags, shells.as_deref().unwrap_or(&[]), upf_dev, &mut left_out);
                 let placed_n = out.len();
                 let plan_regions = level_plan_regions(&sp);
                 let out: Vec<_> = out
@@ -5113,6 +5152,73 @@ pub(super) struct SprinklerFa {
 }
 
 /// What a read device is: its sheet's or legend's kind, else its mark's.
+/// The placed devices less the photometric plans' copies of the lighting plans' luminaires
+/// (Q6888, [`crate::cmd::sitework::photometric_copies`]): `photometric` says, device by device,
+/// which were read off a photometric plan; each copy's fate says why it is not built, and the log
+/// counts them by sheet and mark.
+pub(super) fn drop_photometric_copies(
+    job: &mut GuidedJob,
+    out: Vec<super::readers::ReadDevice>,
+    photometric: &[bool],
+    shells: &[(String, Vec<[cadaddy_geom::Vec2; 2]>)],
+    upf: f64,
+    left_out: &mut Vec<Value>,
+) -> Vec<super::readers::ReadDevice> {
+    if !photometric.iter().any(|p| *p) {
+        return out;
+    }
+    let keys: Vec<String> = out.iter().map(|dv| plan_level_key(&dv.level)).collect();
+    let lights: Vec<crate::cmd::sitework::PlacedLight<'_>> = out
+        .iter()
+        .zip(&keys)
+        .enumerate()
+        .filter(|(i, (dv, _))| super::devices_marks::read_luminaire(dv) || photometric.get(*i).copied().unwrap_or(false))
+        .map(|(i, (dv, k))| crate::cmd::sitework::PlacedLight {
+            mark: dv.tag.as_str(),
+            level: k.as_str(),
+            at: dv.at,
+            photometric: photometric.get(i).copied().unwrap_or(false),
+        })
+        .collect();
+    // Which of `out` each light is.
+    let index: Vec<usize> = (0..out.len())
+        .filter(|i| out.get(*i).is_some_and(super::devices_marks::read_luminaire) || photometric.get(*i).copied().unwrap_or(false))
+        .collect();
+    let inside = |key: &str, p: [f64; 2]| {
+        shells
+            .iter()
+            .filter(|(l, _)| plan_level_key(l) == key)
+            .any(|(_, rects)| rects.iter().any(|[a, b]| p[0] >= a.x.min(b.x) && p[0] <= a.x.max(b.x) && p[1] >= a.y.min(b.y) && p[1] <= a.y.max(b.y)))
+    };
+    let copies: BTreeMap<usize, String> =
+        crate::cmd::sitework::photometric_copies(&lights, &inside, upf).into_iter().filter_map(|(i, why)| index.get(i).map(|j| (*j, why))).collect();
+    if copies.is_empty() {
+        return out;
+    }
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
+    let mut kept = Vec::with_capacity(out.len());
+    for (i, dv) in out.into_iter().enumerate() {
+        match copies.get(&i) {
+            Some(why) => {
+                *by.entry(format!("{} {}", dv.sheet, dv.tag)).or_default() += 1;
+                fate(job, &dv.handle, MarkFate::not_object(why));
+            }
+            None => kept.push(dv),
+        }
+    }
+    let n: usize = by.values().sum();
+    progress_line(&format!(
+        "  photometric plans' copies of the lighting plans' luminaires, not built again: {n} {by:?} ({})",
+        crate::cmd::sitework::rules().photometric_copy_source
+    ));
+    left_out.push(json!({
+        "what": "photometric plan luminaires",
+        "count": n,
+        "why": "a photometric plan's copy of a luminaire its level's lighting plan draws: the same fixture, built once from the lighting plan",
+    }));
+    kept
+}
+
 pub(crate) fn device_kind_of(dv: &super::readers::ReadDevice) -> &str {
     if dv.kind.is_empty() { super::readers::device_kind(&dv.tag) } else { &dv.kind }
 }
