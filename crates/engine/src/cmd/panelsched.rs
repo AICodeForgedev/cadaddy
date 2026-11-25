@@ -1558,7 +1558,23 @@ fn unheaded_circuit_columns(words: &[TextItem]) -> Vec<TextItem> {
         }
     }
     let mut out: Vec<TextItem> = Vec::new();
+    // a circuit heading, whole or cut short (`C...`; `NO... C...`: two cut short in one text)
+    let heading = |v: &str| {
+        let u = v.trim().to_ascii_uppercase();
+        headings.contains(&u.as_str())
+            || u.split_whitespace().any(|w| headings.contains(&w) || cut_short(w).is_some_and(|stem| headings.iter().any(|h| h.starts_with(stem))))
+    };
     for (y, h) in lines {
+        // only a panel schedule's header line (a breaker's heading on it) that heads none of its
+        // circuit columns: another table's, or one that heads some of them, is left as it is
+        let on_line: Vec<&&TextItem> = flat.iter().filter(|t| (t.at.y - y).abs() <= 0.6 * h.max(t.height)).collect();
+        let breaker = on_line.iter().any(|t| {
+            let u = t.value.trim().to_ascii_uppercase();
+            u.split_whitespace().any(|w| AMP_HEADS.contains(&w) || w == "CB")
+        });
+        if !breaker || on_line.iter().any(|t| heading(&t.value)) {
+            continue;
+        }
         let nums: Vec<(&TextItem, u32)> = flat
             .iter()
             .filter(|t| t.at.y < y - 0.5 * h && t.at.y > y - NUMBER_COLUMN_REACH * h)
@@ -1584,16 +1600,8 @@ fn unheaded_circuit_columns(words: &[TextItem]) -> Vec<TextItem> {
                 continue;
             }
             let x = col.iter().map(|(t, _)| t.at.x).fold(f64::INFINITY, f64::min);
-            // nothing heads it already: a circuit heading near it, whole or cut short (`C...`)
-            // (`NO... C...`: two headings cut short in one text)
-            let heading = |v: &str| {
-                let u = v.trim().to_ascii_uppercase();
-                headings.contains(&u.as_str())
-                    || u.split_whitespace()
-                        .any(|w| headings.contains(&w) || cut_short(w).is_some_and(|stem| headings.iter().any(|h| h.starts_with(stem))))
-            };
-            let headed =
-                flat.iter().any(|t| (t.at.y - y).abs() <= 0.6 * h.max(t.height) && (t.at.x - x).abs() <= HEADED_REACH * h && heading(&t.value));
+            // nothing heads it already: a circuit heading near it
+            let headed = on_line.iter().any(|t| (t.at.x - x).abs() <= HEADED_REACH * h && heading(&t.value));
             if !headed && out.len() < MAX_SCHEDULES * 2 {
                 out.push(TextItem { value: "CKT".into(), at: cadaddy_geom::Vec2::new(x, y), height: h, rotation: 0.0 });
             }
@@ -4090,6 +4098,12 @@ pub(crate) mod tests {
         // with no headings at all, both number columns are given one
         let bare: Vec<TextItem> = v.iter().filter(|x| !x.value.ends_with("...")).cloned().collect();
         assert_eq!(unheaded_circuit_columns(&header_words(&bare)).len(), 2);
+        // one side headed: the line is left as it is
+        let one: Vec<TextItem> = v.iter().filter(|x| x.value != "C... NO...").cloned().collect();
+        assert!(unheaded_circuit_columns(&header_words(&one)).is_empty());
+        // another table (no breaker heading) with a column of rising numbers: no heading made up
+        let other: Vec<TextItem> = bare.iter().filter(|x| !x.value.contains("BRKR")).cloned().collect();
+        assert!(unheaded_circuit_columns(&header_words(&other)).is_empty());
     }
 
     #[test]

@@ -285,11 +285,11 @@ fn remove_rules(ink: &mut Ink, mask: &mut Ink, rules: &[Rule], down: bool) {
 /// Lettering under this cap height (pixels) is too small to read (specks, a seal's texture).
 const MIN_CAP_PX: f64 = 8.0;
 /// A table's row is at most this many letters tall (a cell's lines wrapped, its padding).
-const ROW_LETTERS: usize = 8;
+const ROW_LETTERS: usize = 16;
 
 /// Table regions: boxes `[x0, y0, x1, y1)` where three or more parallel rules of one extent are
 /// crossed by two or more rules the other way.
-fn tables(across: &[Rule], down: &[Rule], w: usize, h: usize, letter: usize) -> Vec<[usize; 4]> {
+fn tables(across: &[Rule], down: &[Rule], w: usize, h: usize) -> Vec<[usize; 4]> {
     let mut out: Vec<[usize; 4]> = Vec::new();
     for (rows, cols, rows_down) in [(across, down, false), (down, across, true)] {
         let tol = |len: usize| (len / 50).max(4);
@@ -305,15 +305,6 @@ fn tables(across: &[Rule], down: &[Rule], w: usize, h: usize, letter: usize) -> 
             let same: Vec<usize> =
                 order.iter().copied().filter(|&j| rows.get(j).is_some_and(|b| a.lo.abs_diff(b.lo) <= t && a.hi.abs_diff(b.hi) <= t)).collect();
             if same.len() < 3 {
-                continue;
-            }
-            // a table's rows are a few letters tall: two or more of the gaps between these rules
-            // are (a sheet's frame and its title block's long lines are far apart, a picture's
-            // repeated edges, a building's rows of windows, are no lettered rows)
-            let mut ats: Vec<usize> = same.iter().filter_map(|&j| rows.get(j)).map(|r| r.at[0]).collect();
-            ats.sort_unstable();
-            let rowlike = ats.windows(2).filter(|g| matches!(g, [a, b] if b - a >= letter && b - a <= ROW_LETTERS * letter)).count();
-            if rowlike < 2 {
                 continue;
             }
             let first = same.iter().filter_map(|&j| rows.get(j)).map(|r| r.at[0]).min().unwrap_or(0);
@@ -360,6 +351,37 @@ fn tables(across: &[Rule], down: &[Rule], w: usize, h: usize, letter: usize) -> 
         }
     }
     out
+}
+
+/// Least share of a table region's height (or width) that row-spaced rules span.
+const MIN_ROW_COVERAGE: f64 = 0.5;
+
+/// The share of a region spanned by gaps between its parallel rules that are a row's height (a
+/// letter to [`ROW_LETTERS`] letters): its rows across, or (a table turned a quarter) down.
+fn row_coverage(r: [usize; 4], across: &[Rule], down: &[Rule], letter: usize) -> f64 {
+    let [x0, y0, x1, y1] = r;
+    let share = |rules: &[Rule], down: bool| {
+        let (lo, hi, from, to) = if down { (x0, x1, y0, y1) } else { (y0, y1, x0, x1) };
+        let extent = hi.saturating_sub(lo);
+        if extent == 0 {
+            return 0.0;
+        }
+        // rules inside the region reaching a good part of its other extent
+        let mut ats: Vec<usize> = rules
+            .iter()
+            .filter(|q| q.at[0] >= lo && q.at[1] <= hi && q.hi.min(to).saturating_sub(q.lo.max(from)) * 4 >= to.saturating_sub(from))
+            .map(|q| q.at[0])
+            .collect();
+        ats.sort_unstable();
+        ats.dedup_by(|a, b| a.abs_diff(*b) <= 3);
+        let spanned: usize = ats
+            .windows(2)
+            .filter_map(|g| if let [a, b] = g { Some(b - a) } else { None })
+            .filter(|d| *d >= letter && *d <= ROW_LETTERS * letter)
+            .sum();
+        spanned as f64 / extent as f64
+    };
+    share(across, false).max(share(down, true))
 }
 
 /// Regions grown by `pad` pixels each way (inside the picture), overlapping ones merged.
@@ -1173,14 +1195,18 @@ pub fn read_tables(ink: &Ink) -> PictureRead {
     }
     // a letter's height: the median of the small blobs
     let (comps0, _) = components(ink);
-    let mut hs: Vec<usize> = comps0.iter().filter(|c| c.h() >= 6 && c.h() <= 200 && c.w() <= 3 * c.h()).map(Comp::h).collect();
+    // (specks under a legible letter's height left out)
+    let mut hs: Vec<usize> = comps0.iter().filter(|c| c.h() as f64 >= MIN_CAP_PX && c.h() <= 200 && c.w() <= 3 * c.h()).map(Comp::h).collect();
     hs.sort_unstable();
     let letter = hs.get(hs.len() / 2).copied().unwrap_or(20).max(6);
     let min_len = (letter * 4).max(40);
     let across = rules(ink, min_len, false);
     let down = rules(ink, min_len, true);
     out.rules = [across.len(), down.len()];
-    let regions = tables(&across, &down, ink.w, ink.h, letter);
+    let mut regions = tables(&across, &down, ink.w, ink.h);
+    // a table is rows of lettering: rules a few letters apart run through most of it (a sheet's
+    // frame round a small title block, a picture's repeated edges are no table)
+    regions.retain(|r| row_coverage(*r, &across, &down, letter) >= MIN_ROW_COVERAGE);
     if regions.is_empty() {
         return out;
     }
