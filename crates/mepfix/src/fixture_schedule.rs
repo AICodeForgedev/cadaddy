@@ -90,9 +90,9 @@ pub struct FixtureSchedule {
 
 impl ScheduledFixture {
     /// Whether its row fills connection column `col` (`cw`, `waste`): a size or other mark in the
-    /// cell, not a blank one (`-`, `—`, `N/A`, nothing).
+    /// cell, not a blank one (`-`, `—`, `N/A`, nothing) nor a zero size (`0"`: none).
     pub fn fills(&self, col: &str) -> bool {
-        self.connections.get(col).is_some_and(|v| !blank(v))
+        self.connections.get(col).is_some_and(|v| !blank(v) && !zero_size(v))
     }
 }
 
@@ -275,6 +275,13 @@ fn header_cells(band: &[&TextItem]) -> Vec<TextItem> {
 }
 
 /// Whether a cell says no value (`--`, `-`, `N/A`).
+/// Whether a cell is a size of zero (`0"`, `0`, `0.0 IN`): a schedule's way to say no connection.
+fn zero_size(v: &str) -> bool {
+    let t = v.trim().trim_end_matches(['"', '”', '″']).trim();
+    let t = t.strip_suffix("IN").or_else(|| t.strip_suffix("in")).unwrap_or(t).trim();
+    !t.is_empty() && t.contains('0') && t.chars().all(|c| c == '0' || c == '.')
+}
+
 fn blank(v: &str) -> bool {
     let t = v.trim();
     t.is_empty() || t.chars().all(|c| matches!(c, '-' | '–' | '—')) || t.eq_ignore_ascii_case("N/A") || t.eq_ignore_ascii_case("NA")
@@ -925,10 +932,10 @@ fn read_lettering_where(texts: &[TextItem], sheet_rules: &Rules, titled: bool, a
                 // stop the cold water, a sink's faucet the hot): the fixture's connection (Q6877).
                 for (c, col) in &keyed {
                     if let Col::Conn(k) = c
-                        && !row.connections.contains_key(*k)
+                        && !row.fills(k)
                     {
                         let v = cell_in(Some(*col), ly);
-                        if !blank(&v) {
+                        if !blank(&v) && !zero_size(&v) {
                             row.connections.insert((*k).to_string(), v);
                         }
                     }
@@ -1715,6 +1722,10 @@ mod tests {
         let sink = row("S-9", &[("waste", "—"), ("cw", "1/2\""), ("hw", "–"), ("vent", "N/A")]);
         assert!(sink.fills("cw"));
         assert!(!sink.fills("waste") && !sink.fills("hw") && !sink.fills("vent") && !sink.fills("trap"));
+        // A zero size is no connection either (`0"` in a column the schedule has).
+        let drain = row("D-9", &[("waste", "4\""), ("vent", "0\""), ("cw", "0"), ("hw", "0.0 IN")]);
+        assert!(drain.fills("waste") && !drain.fills("vent") && !drain.fills("cw") && !drain.fills("hw"));
+        assert!(row("X-9", &[("cw", "10\"")]).fills("cw"), "a size with a zero in it is a size");
         let s = FixtureSchedule {
             rows: vec![sink, row("Q-2", &[("waste", "3\""), ("vent", "2\"")])],
             extent: [0.0; 4],

@@ -4048,6 +4048,9 @@ mod tests {
             let got = fixture_services("L-1 LAVATORY", r, &all);
             assert!(!got.by_row && got.lines == ["SAN", "V", "CW", "HW"], "{got:?}");
         }
+        // A schedule writing `0"` for none: a roof drain's row gives its waste only.
+        let rd = row(&[("waste", "4\""), ("vent", "0\""), ("cw", "0\""), ("hw", "0\"")]);
+        assert_eq!(fixture_services("RD-9 ROOF DRAIN", Some(&rd), &all).lines, ["SAN"]);
         // A fixture its name gives nothing, its row giving the cold water.
         assert_eq!(fixture_services("TP-1 TRAP PRIMER", Some(&row(&[("cw", "1/2\"")])), &all).lines, ["CW"]);
     }
