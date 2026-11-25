@@ -378,7 +378,10 @@ impl Leaders {
                 dir = d;
                 slanted |= slant(d, label.rotation);
             }
-            if !slanted || self.tip_on_lettering(tip, &boxes) {
+            // A level or plumb line is a leader too when it ends in an arrowhead away from the
+            // lettering (Q6884: a circuit label set off its device, the arrow ending on it); a bare
+            // one is a wall's, a cabinet's or a door's edge.
+            if !(slanted || self.head_at(tip, h)) || self.tip_on_lettering(tip, &boxes) {
                 continue;
             }
             tips.push(tip);
@@ -419,7 +422,8 @@ pub(crate) fn leader_pieces(
 ) {
     let leaderish = |k: &cadaddy_doc::EntityKind| match k {
         cadaddy_doc::EntityKind::Line(_) => true,
-        cadaddy_doc::EntityKind::LwPolyline(pl) => !pl.closed && pl.vertices.len() <= MAX_LEADER_CORNERS,
+        // (An outlined arrowhead is a closed polyline of three corners, Q6884.)
+        cadaddy_doc::EntityKind::LwPolyline(pl) => (!pl.closed && pl.vertices.len() <= MAX_LEADER_CORNERS) || arrowhead(k).is_some(),
         _ => arrowhead(k).is_some(),
     };
     if out.len() >= MAX_LEADER_SEGS {
@@ -1122,6 +1126,31 @@ mod tests {
         // A symbol drawn by the tip is the one it points at.
         let (at, _) = locate(&l, &[], Some(&leaders), &[Vec2::new(42.0, -31.0), Vec2::new(2.0, 1.0)], 6.0);
         assert!(at.dist(Vec2::new(42.0, -31.0)) < 1e-9, "{at:?}");
+    }
+
+    #[test]
+    fn a_level_line_ending_in_an_arrowhead_is_a_leader() {
+        // `X-7` at (0,0), a level line from the lettering's end to (40,2) with a filled arrowhead
+        // there: a leader; with the head at the lettering's end instead, it points at the label.
+        let l = text("X-7", 0.0, 0.0);
+        let head = |c: [f64; 2]| {
+            cadaddy_doc::EntityKind::Solid(cadaddy_doc::Solid {
+                corners: [
+                    cadaddy_geom::Vec3::new(c[0], c[1] - 1.0, 0.0),
+                    cadaddy_geom::Vec3::new(c[0] + 2.0, c[1], 0.0),
+                    cadaddy_geom::Vec3::new(c[0], c[1] + 1.0, 0.0),
+                    cadaddy_geom::Vec3::new(c[0], c[1] + 1.0, 0.0),
+                ],
+            })
+        };
+        let line = cadaddy_doc::EntityKind::Line(cadaddy_doc::Line {
+            a: cadaddy_geom::Vec3::new(11.0, 2.0, 0.0),
+            b: cadaddy_geom::Vec3::new(40.0, 2.0, 0.0),
+        });
+        let leaders = Leaders::of([line.clone(), head([39.0, 2.0])].iter(), 8.0);
+        assert_eq!(locate(&l, &[], Some(&leaders), &[], 6.0).1, Spot::Leader);
+        let backwards = Leaders::of([line, head([10.0, 2.0])].iter(), 8.0);
+        assert_eq!(locate(&l, &[], Some(&backwards), &[], 6.0).1, Spot::Label);
     }
 
     #[test]

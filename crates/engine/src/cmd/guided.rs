@@ -19,6 +19,7 @@ use crate::{Result, Session};
 
 // ─── Job stages (one file per stage under cmd/guided/, tools/split-guided) ─────
 
+mod circuit_labels;
 mod devices_marks;
 mod keynote_steps;
 mod mech_runs;
