@@ -1870,7 +1870,7 @@ fn spread_as_drawn(d: &mut Drawing, pieces: &[HostPiece], members: &[&Seated], s
         0.0
     };
     for p in &mut targets {
-        *p = *p + u * slide;
+        *p += u * slide;
     }
     // Those already where they go hold their spots first; the rest are set there.
     let stays = |m: &Seated, t: Vec2| t.dist(m.seat.centre) < 1e-6 * upf;
