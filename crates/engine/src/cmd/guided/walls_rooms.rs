@@ -3334,7 +3334,7 @@ fn is_rcp_title(title: &str) -> bool {
 /// A ceiling word printed on its own beside a height (`A.F.F.`, `AFF`, `CLG`).
 fn is_ceiling_word(t: &str) -> bool {
     let w = t.trim().to_ascii_uppercase();
-    ["AFF", "AFF.", "A.F.F.", "A.F.F", "CLG", "CLG.", "CEILING", "CLG HT", "CLG. HT."].contains(&w.as_str())
+    cadaddy_mepfix::wordrules::words("rooms.ceiling_height_words").contains(&w.as_str())
 }
 
 /// The ceiling plan sheets no titled RCP view is on, each read whole as its own view (Q6898: an
