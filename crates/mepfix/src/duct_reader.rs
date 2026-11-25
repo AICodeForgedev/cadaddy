@@ -2555,10 +2555,16 @@ fn is_equip_word(text: &str, word: &str) -> bool {
 /// A run is "contextual" if it has a tag, has a system, or connects (within `tol`)
 /// to a contextual run.  Non-contextual runs in all-layers mode are false positives
 /// from wall/grid/border lines.
-/// `inches`: the drawing is in building inches with measured widths, where an untagged branch
-/// joined to a kept duct and reaching an air device is kept as drawn ductwork
-/// ([`keep_drawn_branches`]).
-fn filter_runs_by_context(runs: &mut Vec<DuctRun>, equip: &[DetectedEquipment], terms: &[DetectedTerminal], scale: f64, inches: bool) {
+/// `branch_lines`: the drawing is in building inches with measured widths, where an untagged
+/// branch joined to a kept duct and reaching an air device is kept as drawn ductwork
+/// ([`keep_drawn_branches`]); these are the lines of the pen its sides are drawn in.
+fn filter_runs_by_context(
+    runs: &mut Vec<DuctRun>,
+    equip: &[DetectedEquipment],
+    terms: &[DetectedTerminal],
+    scale: f64,
+    branch_lines: Option<&[&LineSeg]>,
+) {
     if runs.is_empty() {
         return;
     }
@@ -2642,7 +2648,10 @@ fn filter_runs_by_context(runs: &mut Vec<DuctRun>, equip: &[DetectedEquipment], 
 
     // Phase 2b (Q6882): the double-line branches no label sizes, off the kept ducts to the air
     // devices: drawn ductwork, read like the labelled ducts (their size derived).
-    let branch = if inches { keep_drawn_branches(runs, &mut contextual, terms) } else { vec![false; runs.len()] };
+    let branch = match branch_lines {
+        Some(lines) => keep_drawn_branches(runs, &mut contextual, terms, lines),
+        None => vec![false; runs.len()],
+    };
 
     // Phase 3: remove non-contextual runs and short untagged runs (noise from wall segments).
     // Real duct runs are at least a few feet long; short untagged pairs are likely wall fragments
@@ -2673,6 +2682,50 @@ const BRANCH_JOIN_IN: f64 = 6.0;
 const BRANCH_OVER_IN: f64 = 2.0;
 /// How far (inches) beyond a branch's side an air device it ends at may stand.
 const DEVICE_REACH_IN: f64 = 12.0;
+/// How far (inches, at least; else half its width) outside a branch's side another line along it
+/// makes the pair one of a stack of parallel lines (a hood's, a counter's, a unit's outline).
+const CLEAR_SIDE_IN: f64 = 4.0;
+
+/// Whether a branch drawn `drawn` inches wide is its air device's neck `neck` wide (the plan draws
+/// a branch at its width, the neck's first number): within 15% or 2".
+fn neck_agrees(drawn: f64, neck: f64) -> bool {
+    drawn.is_finite() && neck.is_finite() && (drawn - neck).abs() <= (0.15 * neck).max(2.0)
+}
+
+/// Whether `r` is one of a stack of parallel lines, not a duct standing alone: another line of
+/// its pen (`lines`) runs along one of its segments, outside its side by no more than
+/// [`CLEAR_SIDE_IN`] (or half its width), over at least half that segment's length.
+fn crowded(r: &DuctRun, lines: &[&LineSeg]) -> bool {
+    let half = r.width_in / 2.0;
+    let margin = CLEAR_SIDE_IN.max(half);
+    r.points.windows(2).any(|w| {
+        let (Some(&p), Some(&q)) = (w.first(), w.get(1)) else { return false };
+        let d = q - p;
+        let l = d.len();
+        if !(l.is_finite() && l > 1e-9) {
+            return false;
+        }
+        let u = d * (1.0 / l);
+        // (A stack's lines often come in sections: their overlaps together.)
+        let along: f64 = lines
+            .iter()
+            .filter_map(|s| {
+                let e = s.b - s.a;
+                let le = e.len();
+                if !(le.is_finite() && le > 1e-9) || (u.cross(e) / le).abs() > 0.05 {
+                    return None;
+                }
+                let off = (s.a - p).cross(u).abs();
+                if off <= half + 0.5 || off > half + margin {
+                    return None;
+                }
+                let (a0, a1) = minmax(u.dot(s.a - p), u.dot(s.b - p));
+                Some((a1.min(l) - a0.max(0.0)).max(0.0))
+            })
+            .sum();
+        along >= 0.5 * l
+    })
+}
 
 /// A run's end `k` (0 its first point, else its last) and the unit direction it points out of the
 /// run.
@@ -2736,14 +2789,19 @@ fn end_meets(a: &DuctRun, k: usize, b: &DuctRun, to_side: bool) -> Option<Vec2> 
 }
 
 /// The air device standing on `r` (within its half width and [`DEVICE_REACH_IN`] of its
-/// centreline), nearest first.
-fn device_on<'a>(r: &DuctRun, terms: &'a [DetectedTerminal]) -> Option<&'a DetectedTerminal> {
+/// centreline; `at_end`: of one of its ends, the device it ends at), nearest first.
+fn device_on<'a>(r: &DuctRun, terms: &'a [DetectedTerminal], at_end: bool) -> Option<&'a DetectedTerminal> {
     let reach = r.width_in / 2.0 + DEVICE_REACH_IN;
+    let ends = [r.points.first().copied(), r.points.last().copied()];
     terms
         .iter()
         .take(MAX_TERMINALS)
         .filter_map(|t| {
-            let d = r.points.windows(2).filter_map(|w| Some(seg_dist(t.at, *w.first()?, *w.get(1)?))).fold(f64::INFINITY, f64::min);
+            let d = if at_end {
+                ends.iter().flatten().map(|e| e.dist(t.at)).fold(f64::INFINITY, f64::min)
+            } else {
+                r.points.windows(2).filter_map(|w| Some(seg_dist(t.at, *w.first()?, *w.get(1)?))).fold(f64::INFINITY, f64::min)
+            };
             (d <= reach).then_some((d, t))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -2756,10 +2814,13 @@ fn device_on<'a>(r: &DuctRun, terms: &'a [DetectedTerminal]) -> Option<&'a Detec
 /// narrower than they are and reach an air device (`terms`). Each is kept (`contextual` set), its
 /// ends carried to the duct's side and to its elbows' corners (the drawn lines stop at the shoe
 /// and the elbow), its size its air device's where the measured width agrees with the device's
-/// neck, else the measured width at the nominal size, with that basis. A piece lying along a kept
-/// duct is that duct again, and one shorter than a foot (or its own width) is a fitting's lines,
-/// never a branch. Returns which runs are such branches.
-fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[DetectedTerminal]) -> Vec<bool> {
+/// neck (a device at the end of a piece of it: a device beside it is a sidewall register on it,
+/// smaller than the duct), else the measured width at the nominal size, with that basis. A piece
+/// lying along a kept duct is that duct again, one shorter than a foot (or its own width) is a
+/// fitting's lines, and one with another line of its pen (`lines`) close outside its side is one of
+/// a stack of parallel lines (a hood, a counter, a unit), never a branch. Returns which runs are
+/// such branches.
+fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[DetectedTerminal], lines: &[&LineSeg]) -> Vec<bool> {
     let n = runs.len().min(contextual.len());
     let mut branch = vec![false; runs.len()];
     let len = |r: &DuctRun| r.points.windows(2).filter_map(|w| Some(w.first()?.dist(*w.get(1)?))).sum::<f64>();
@@ -2787,6 +2848,7 @@ fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[D
                     && r.width_in >= 2.0 * MIN_HALF_IN
                     && len(r) >= r.width_in.max(12.0)
                     && !along_kept(r)
+                    && !crowded(r, lines)
             })
         })
         .take(MAX_BRANCH_LOOK)
@@ -2852,15 +2914,22 @@ fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[D
             }
         }
         let tapped = members.iter().any(|&i| taps.get(i).copied().unwrap_or(false));
-        let device = members.iter().filter_map(|&i| runs.get(i)).find_map(|r| device_on(r, terms));
-        let Some(dev) = device.filter(|_| tapped) else { continue };
+        let device = members.iter().filter_map(|&i| runs.get(i)).find_map(|r| device_on(r, terms, false));
+        if device.is_none() || !tapped {
+            continue;
+        }
+        // The device a piece ends at sizes the branch (when its width agrees).
+        let dev = members.iter().filter_map(|&i| runs.get(i)).find_map(|r| device_on(r, terms, true)).cloned();
         for &i in &members {
             if let Some(a) = accepted.get_mut(i) {
                 *a = true;
             }
             let Some(r) = runs.get_mut(i) else { continue };
-            let neck = dev.size_in.filter(|z| z[0].is_finite() && z[0] > 0.0 && z[1].is_finite() && z[1] >= 0.0 && width_agrees(r.width_in, *z));
-            let mark = if dev.mark.is_empty() { dev.kind.replace('_', " ") } else { dev.mark.clone() };
+            let neck = dev
+                .as_ref()
+                .and_then(|d| d.size_in)
+                .filter(|z| z[0].is_finite() && z[0] > 0.0 && z[1].is_finite() && z[1] >= 0.0 && neck_agrees(r.width_in, z[0]));
+            let mark = dev.as_ref().map_or_else(String::new, |d| if d.mark.is_empty() { d.kind.replace('_', " ") } else { d.mark.clone() });
             match neck {
                 Some(z) => {
                     r.size_basis = format!(
@@ -3005,7 +3074,15 @@ pub fn read_ducts_with(d: &Drawing, _sh: &Sheet, o: &DuctOptions) -> DuctNetwork
     // untagged branch drawn off a kept duct to an air device is read as drawn ductwork.
     let inches = measured.is_some_and(|k| (k - 1.0).abs() < 1e-9);
     if al {
-        filter_runs_by_context(&mut runs, &equipment, &terminals, scale, inches);
+        // The lines a duct's side may be drawn with (as the pairs were taken from).
+        let pen: Vec<&LineSeg> = if !inches {
+            Vec::new()
+        } else if pf {
+            segs.iter().filter(|s| is_pdf_mep_line(&s.layer)).take(MAX_SEGS).collect()
+        } else {
+            segs.iter().filter(|s| !(is_content_exclude(&s.layer) || (bg && s.screened))).take(MAX_SEGS).collect()
+        };
+        filter_runs_by_context(&mut runs, &equipment, &terminals, scale, inches.then_some(pen.as_slice()));
     }
 
     let fittings = detect_fittings(d, &runs, al, pf);
