@@ -283,10 +283,31 @@ fn spot(p: Vec2) -> (i64, i64) {
 /// under its label, the looser ones read it ([`title_lines`]) and the ident says so
 /// ([`SheetIdent::loose`]), Q6905.
 pub fn identify_sheet_in(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Option<SheetIdent> {
+    let mut id = labelled_sheet(texts, ocr)?;
+    // A title block that labels its title SHEET NAME (the number found as before): the lines
+    // under that label are the title, where none was read; a title so read is a looser one
+    // (the sheet reader's whole title stays over a part of it, Q6905).
+    if id.title.is_empty()
+        && let Some(l) = texts.iter().filter(|t| horizontal(t)).find(|t| t.value.to_ascii_uppercase().starts_with("SHEET NAME"))
+    {
+        let mut title = title_lines(texts, l, false);
+        if title.is_empty() && ocr.contains(&spot(l.at)) {
+            title = title_lines(texts, l, true);
+        }
+        if !title.is_empty() {
+            id.title = title.join(" ");
+            id.loose = true;
+        }
+    }
+    Some(id)
+}
+
+/// [`identify_sheet_in`] by the title block's DRAWING TITLE / SHEET TITLE label, its number
+/// label, else the largest sheet number.
+fn labelled_sheet(texts: &[TextItem], ocr: &HashSet<(i64, i64)>) -> Option<SheetIdent> {
     let label = texts.iter().filter(|t| horizontal(t)).find(|t| {
         let u = t.value.to_ascii_uppercase();
-        // (or SHEET NAME: the title block names the sheet under it, Q6905)
-        u.starts_with("DRAWING TITLE") || u.starts_with("SHEET TITLE") || u.starts_with("SHEET NAME")
+        u.starts_with("DRAWING TITLE") || u.starts_with("SHEET TITLE")
     });
     if let Some(l) = label {
         let h = l.height;
@@ -1924,7 +1945,8 @@ mod tests {
         text(&mut d, "SHEET NUMBER:", 900.0, 50.0, 4.0);
         text(&mut d, "Q1.0", 905.0, 30.0, 14.0);
         let s = identify_sheet(&texts(&d)).expect("title block");
-        assert_eq!((s.number.as_str(), s.title.as_str(), s.source.as_str()), ("Q1.0", "MECHANICAL PLAN", "title_block"));
+        // the number as the title block's number label gives it; the title a looser read
+        assert_eq!((s.number.as_str(), s.title.as_str(), s.source.as_str(), s.loose), ("Q1.0", "MECHANICAL PLAN", "number_label", true));
         assert!(ocr_lettering(&d).is_empty(), "lettered in text");
         // the lines centred in the cell under a label at its left, the first further below it
         // than the lines stand apart; a note in the next cell over is no line of it
