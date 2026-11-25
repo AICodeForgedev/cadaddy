@@ -469,13 +469,17 @@ fn a_keynote_names_its_first_device() {
 /// another trade's schedule sheet is not read for window types.
 #[test]
 fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
-    let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-601", "a", "schedule", "WINDOW SCHEDULE"), Some(0));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-602", "a", "elevation", "STOREFRONT ELEVATIONS"), Some(0));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-603", "a", "schedule", "SCHEDULES"), Some(1));
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-101", "a", "schedule", "WINDOW SCHEDULE"), None);
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-102", "a", "plan", "WINDOW PLAN"), None);
-    assert_eq!(window_type_sheet_rank(&loaded, "QM-601", "m", "schedule", "SCHEDULES"), None);
+    let loaded: BTreeSet<String> = ["QA-101".to_string(), "QA-103".to_string()].into();
+    // QA-103: a loaded floor plan sheet that prints a window schedule's title (Q6910).
+    let heads: BTreeSet<String> = ["QA-103".to_string()].into();
+    let rank = |n: &str, disc: &str, kind: &str, title: &str| window_type_sheet_rank(&loaded, &heads, n, disc, kind, title);
+    assert_eq!(rank("QA-601", "a", "schedule", "WINDOW SCHEDULE"), Some(0));
+    assert_eq!(rank("QA-602", "a", "elevation", "STOREFRONT ELEVATIONS"), Some(0));
+    assert_eq!(rank("QA-603", "a", "schedule", "SCHEDULES"), Some(1));
+    assert_eq!(rank("QA-101", "a", "schedule", "WINDOW SCHEDULE"), None);
+    assert_eq!(rank("QA-102", "a", "plan", "WINDOW PLAN"), None);
+    assert_eq!(rank("QM-601", "m", "schedule", "SCHEDULES"), None);
+    assert_eq!(rank("QA-103", "a", "plan", "FLOOR PLAN / SCHEDULES"), Some(0));
     let mut d = cadaddy_doc::Drawing::default();
     let mut put = |v: &str, x: f64, y: f64| {
         let t = cadaddy_doc::Text {
@@ -517,10 +521,10 @@ fn a_window_schedule_sheet_the_drawing_lacks_gives_the_window_types() {
 #[test]
 fn a_door_schedule_sheet_the_drawing_lacks_gives_the_door_rows() {
     let loaded: BTreeSet<String> = ["QA-101".to_string()].into();
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-611", "a", "detail", "DOOR SCHEDULE AND DETAILS"), Some(0));
+    assert_eq!(window_type_sheet_rank(&loaded, &BTreeSet::new(), "QA-611", "a", "detail", "DOOR SCHEDULE AND DETAILS"), Some(0));
     // A sheet of no type (its title misread off a note) is read after the typed ones.
-    assert_eq!(window_type_sheet_rank(&loaded, "QA-002", "a", "unknown", "BOTTOM OF SOFFIT"), Some(2));
-    assert_eq!(window_type_sheet_rank(&loaded, "QM-002", "m", "unknown", "BOTTOM OF SOFFIT"), None);
+    assert_eq!(window_type_sheet_rank(&loaded, &BTreeSet::new(), "QA-002", "a", "unknown", "BOTTOM OF SOFFIT"), Some(2));
+    assert_eq!(window_type_sheet_rank(&loaded, &BTreeSet::new(), "QM-002", "m", "unknown", "BOTTOM OF SOFFIT"), None);
     let page = |marks: &[(&str, &str, &str)]| {
         let mut d = cadaddy_doc::Drawing::default();
         let mut put = |v: &str, x: f64, y: f64| {
@@ -1381,4 +1385,40 @@ fn an_item_numbered_equipment_schedule_types_the_plans_prefixed_marks() {
     let got = item_marks(marks.iter().copied(), &items, &|m| m == "K36");
     assert_eq!(got.keys().map(String::as_str).collect::<Vec<_>>(), ["K12", "K21B", "K30"], "{got:?}");
     assert!(got.get("K21B").is_some_and(|(sh, r)| sh == "QE-2" && r.description.starts_with("SOUP WELL")), "{got:?}");
+}
+
+/// Q6895: a schedule whose lettering was read off its picture (a raster table, read by the PDF
+/// import into texts of the picture style) carries how it was read: derived, read off a
+/// picture, on its sheet; one lettered as text carries nothing of the kind.
+#[test]
+fn a_panel_schedule_read_off_a_picture_says_so() {
+    let page = |style: &str| {
+        let mut d = cadaddy_doc::Drawing::default();
+        for t in crate::cmd::panelsched::tests::designated_panel() {
+            let text = cadaddy_doc::Text {
+                insert: cadaddy_geom::Vec3::new(t.at.x, t.at.y, 0.0),
+                align_pt: None,
+                height: t.height,
+                value: t.value.clone(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: style.into(),
+                halign: cadaddy_doc::HAlign::default(),
+                valign: cadaddy_doc::VAlign::default(),
+            };
+            d.add(&cadaddy_doc::Space::Model, cadaddy_doc::Common::default(), cadaddy_doc::EntityKind::Text(text)).expect("text");
+        }
+        d
+    };
+    let read = super::super::schedule_tables::panel_schedules(&[("E-6".to_string(), page(cadaddy_io::pdf_pictures::PICTURE_TEXT_STYLE))]);
+    let bg = read.iter().find(|p| p.panel == "LP3").expect("LP3 read");
+    let how = bg.header.get(super::super::schedule_tables::PICTURE_READ).expect("read off a picture");
+    assert!(how.starts_with("derived: read off a picture") && how.contains("E-6"), "{how}");
+    let text = super::super::schedule_tables::panel_schedules(&[("E-6".to_string(), page("Standard"))]);
+    assert!(text.iter().all(|p| !p.header.contains_key(super::super::schedule_tables::PICTURE_READ)), "{text:#?}");
+    // the share and sureness of a page's picture lettering
+    let (all, picture, sure, values) = super::super::schedule_tables::picture_texts(&page(cadaddy_io::pdf_pictures::PICTURE_UNSURE_STYLE), None);
+    assert_eq!((picture, sure), (all, 0));
+    assert!(values.contains("WATER HEATER WH-2"));
 }

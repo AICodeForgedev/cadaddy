@@ -1179,12 +1179,16 @@ pub(super) const MAX_WINDOW_TYPE_SHEETS: usize = 6;
 /// schedule, a graphical schedule, storefront elevations) first, then its other architectural
 /// schedule sheets, each read again off its file: the window rows of its tables
 /// ([`super::schedules::sheet_schedules`]), then the types it draws as elevations
-/// ([`super::windowtypes::elevation_types`]) whose marks no table gave. Each sheet's rows as a
-/// `schedules.read` schedule (`kind`, `title`, `from`, `rows`).
-pub(super) fn window_types_off_sheets(job: &GuidedJob) -> Vec<Value> {
-    let loaded: BTreeSet<String> = job_sheet_refs(job).iter().map(|r| r.number.split('/').next().unwrap_or("").trim().to_ascii_uppercase()).collect();
-    let rank = |number: &str, discipline: &str, kind: &str, title: &str| window_type_sheet_rank(&loaded, number, discipline, kind, title);
-    let pages = sheet_pages_ranked(job, &rank, false, MAX_WINDOW_TYPE_SHEETS, &BTreeSet::new());
+/// ([`super::windowtypes::elevation_types`]) whose marks no table gave. A sheet the drawing
+/// holds (`d`, the job's drawing), a plan sheet too, is read again when it prints a title naming
+/// window types (Q6910: a floor plan sheet with its window schedule drawn as elevations). Each
+/// sheet's rows as a `schedules.read` schedule (`kind`, `title`, `from`, `rows`).
+pub(super) fn window_types_off_sheets(job: &GuidedJob, d: Option<&cadaddy_doc::Drawing>) -> Vec<Value> {
+    let number_of = |n: &str| n.split('/').next().unwrap_or("").trim().to_ascii_uppercase();
+    let loaded: BTreeSet<String> = job_sheet_refs(job).iter().map(|r| number_of(&r.number)).collect();
+    let heads: BTreeSet<String> = d.map(|d| sheets_titling_window_types(d, job)).unwrap_or_default().iter().map(|n| number_of(n)).collect();
+    let rank = |number: &str, discipline: &str, kind: &str, title: &str| window_type_sheet_rank(&loaded, &heads, number, discipline, kind, title);
+    let pages = sheet_pages_ranked(job, &rank, true, MAX_WINDOW_TYPE_SHEETS, &BTreeSet::new());
     let title_of = |number: &str| -> String {
         job.sheets
             .as_ref()
@@ -1201,12 +1205,25 @@ pub(super) fn window_types_off_sheets(job: &GuidedJob) -> Vec<Value> {
 }
 
 /// Whether a sheet of the set may print its window types, and how soon to read it (lower
-/// first): one the job's drawing doesn't hold (`loaded`) and that is no plan, titled for windows,
-/// storefront or glazing (`openings.type_sheet_words`) first, else an architectural schedule
-/// sheet, else an architectural sheet of no type (`discipline`, `kind` lower case, as the
-/// classify stage files them).
-pub(super) fn window_type_sheet_rank(loaded: &BTreeSet<String>, number: &str, discipline: &str, kind: &str, title: &str) -> Option<u8> {
-    if loaded.contains(&number.trim().to_ascii_uppercase()) || kind.contains("plan") {
+/// first): a sheet the job's drawing holds that prints a title naming window types (`heads`,
+/// [`sheets_titling_window_types`]: a plan sheet too) first; else one the drawing doesn't hold
+/// (`loaded`) and that is no plan, titled for windows, storefront or glazing
+/// (`openings.type_sheet_words`) first, else an architectural schedule sheet, else an
+/// architectural sheet of no type (`discipline`, `kind` lower case, as the classify stage files
+/// them).
+pub(super) fn window_type_sheet_rank(
+    loaded: &BTreeSet<String>,
+    heads: &BTreeSet<String>,
+    number: &str,
+    discipline: &str,
+    kind: &str,
+    title: &str,
+) -> Option<u8> {
+    let n = number.trim().to_ascii_uppercase();
+    if heads.contains(&n) {
+        return Some(0);
+    }
+    if loaded.contains(&n) || kind.contains("plan") {
         return None;
     }
     let u = title.to_ascii_uppercase();
@@ -1222,6 +1239,37 @@ pub(super) fn window_type_sheet_rank(loaded: &BTreeSet<String>, number: &str, di
         None
     }
 }
+
+/// The sheets of the job's drawing `d` that print a title naming window types
+/// ([`super::windowtypes::names_window_types`]) in their drawing area, a few words long: their
+/// window types are read again off their files (Q6910).
+pub(super) fn sheets_titling_window_types(d: &cadaddy_doc::Drawing, job: &GuidedJob) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if job.sheet_regions.is_empty() {
+        return out;
+    }
+    let inside =
+        |r: &[f64; 4], p: cadaddy_geom::Vec2| p.x >= r[0].min(r[2]) && p.x <= r[0].max(r[2]) && p.y >= r[1].min(r[3]) && p.y <= r[1].max(r[3]);
+    for t in cadaddy_mepfix::sheet_facts::texts(d) {
+        if t.rotation.abs() >= 0.05
+            || t.value.split_whitespace().count() > MAX_WINDOW_TITLE_WORDS
+            || !super::windowtypes::names_window_types(&t.value)
+        {
+            continue;
+        }
+        if let Some(r) = job
+            .sheet_regions
+            .iter()
+            .find(|r| inside(&r.rect, t.at) && r.area.is_none_or(|a| inside(&a, t.at)) && !r.title_block.is_some_and(|b| inside(&b, t.at)))
+        {
+            out.insert(r.number.clone());
+        }
+    }
+    out
+}
+
+/// A title naming window types on a plan sheet has at most this many words (more: a note).
+const MAX_WINDOW_TITLE_WORDS: usize = 6;
 
 /// The window types on sheets read again off their files (`pages`: number, title, drawing), as
 /// `schedules.read` schedules: each sheet's window tables, then the types it draws as
@@ -1241,10 +1289,16 @@ pub(super) fn window_types_on(pages: &[(String, String, &cadaddy_doc::Drawing)])
                 out.push(json!({"kind": name, "title": format!("{number}: {table_title}"), "from": from, "rows": rows}));
             }
         }
-        let drawn: Vec<cadaddy_walk3d::ScheduleRow> =
-            super::windowtypes::elevation_types(d, title).into_iter().filter(|r| marks.insert(r.mark.trim().to_ascii_uppercase())).collect();
+        let (drawn, symbol) = super::windowtypes::elevation_types_tagged(d, title);
+        let drawn: Vec<cadaddy_walk3d::ScheduleRow> = drawn.into_iter().filter(|r| marks.insert(r.mark.trim().to_ascii_uppercase())).collect();
         if !drawn.is_empty() {
-            out.push(json!({"kind": "window", "title": format!("{number}: window types drawn as elevations"), "from": "elevations", "rows": drawn}));
+            let mut sc =
+                json!({"kind": "window", "title": format!("{number}: window types drawn as elevations"), "from": "elevations", "rows": drawn});
+            // The set's window tag symbol (Q6910): a plan's tag of these marks is a window's only in it.
+            if let Some(sym) = symbol {
+                sc["tag_symbol"] = json!(sym);
+            }
+            out.push(sc);
         }
     }
     out
@@ -1904,7 +1958,101 @@ pub(crate) fn panel_schedules(pages: &[(String, cadaddy_doc::Drawing)]) -> Vec<c
     let texts: Vec<(&str, Vec<cadaddy_mepfix::sheet_facts::TextItem>)> =
         pages.iter().map(|(number, sub)| (number.as_str(), super::panelsched::sheet_texts(sub))).collect();
     let set: Vec<(&str, &[cadaddy_mepfix::sheet_facts::TextItem])> = texts.iter().map(|(n, t)| (*n, t.as_slice())).collect();
-    super::panelsched::read_set(&set)
+    let mut out = super::panelsched::read_set(&set);
+    mark_picture_panels(&mut out, pages);
+    out
+}
+
+/// The header fact a schedule read off a picture carries (Q6895): how it was read, `derived`,
+/// and how many of its readings were sure. It goes onto its panel's element with its other
+/// header facts.
+pub(crate) const PICTURE_READ: &str = "schedule read";
+/// The element property the same goes on (a panel built from such a schedule, a fixture typed by
+/// a fixture schedule read off a picture).
+pub(crate) const PICTURE_READ_PROP: &str = "schedule_read";
+
+/// What a page's lettering read off pictures (raster OCR, Q6895) holds inside `within` (the
+/// whole page when `None`): (texts, of them read off a picture, of those read sure), and the
+/// values read off a picture.
+pub(crate) fn picture_texts(d: &cadaddy_doc::Drawing, within: Option<[f64; 4]>) -> (usize, usize, usize, BTreeSet<String>) {
+    let (mut all, mut picture, mut sure) = (0usize, 0usize, 0usize);
+    let mut values = BTreeSet::new();
+    for e in d.model.iter().take(2_000_000) {
+        let cadaddy_doc::EntityKind::Text(t) = &e.kind else { continue };
+        let at = t.insert.xy();
+        if within.is_some_and(|[x0, y0, x1, y1]| at.x < x0 || at.x > x1 || at.y < y0 || at.y > y1) {
+            continue;
+        }
+        all += 1;
+        if cadaddy_io::pdf_pictures::is_picture_style(&t.style) {
+            picture += 1;
+            if !t.style.eq_ignore_ascii_case(cadaddy_io::pdf_pictures::PICTURE_UNSURE_STYLE) {
+                sure += 1;
+            }
+            values.insert(t.value.trim().to_ascii_uppercase());
+        }
+    }
+    (all, picture, sure, values)
+}
+
+/// How a table whose lettering is mostly read off a picture was read: `None` when it was read
+/// from the sheet's own text.
+pub(crate) fn picture_basis(sheet: &str, picture: usize, sure: usize, of: usize) -> Option<String> {
+    (picture > 0 && 2 * picture >= of)
+        .then(|| format!("derived: read off a picture (raster OCR of the table printed as an image on {sheet}; {sure} of {picture} readings sure)"))
+}
+
+/// Marks the plumbing fixtures a fixture schedule read off a picture types (Q6895): each built
+/// fixture whose mark one of `tags` is takes [`PICTURE_READ_PROP`], `basis`, the schedule's
+/// sheet its source. How many were marked.
+pub(crate) fn mark_picture_fixtures(d: &mut cadaddy_doc::Drawing, tags: &BTreeSet<String>, basis: &str, sheet: &str) -> usize {
+    use cadaddy_doc::props::{self, Prop, Source, SourceKind};
+    let marks = |e: &cadaddy_doc::Entity| {
+        let ps = props::read(&e.common.xdata);
+        ["type_mark", "tag"].iter().any(|k| ps.get(k).map(Prop::text).is_some_and(|v| tags.contains(&v.trim().to_ascii_uppercase())))
+    };
+    let handles: Vec<cadaddy_doc::Handle> =
+        super::elemprops::elements(d).filter(|(e, base)| base == "plumbing_fixture" && marks(e)).map(|(e, _)| e.handle).take(200_000).collect();
+    let mut n = 0usize;
+    for h in handles {
+        let done = d.modify_entity(h, |e| {
+            let mut ps = props::read(&e.common.xdata);
+            ps.set(PICTURE_READ_PROP, Prop::new(basis.to_string(), Source::from_doc(SourceKind::Schedule, sheet)));
+            e.common.xdata = props::write(&e.common.xdata, &ps).into();
+        });
+        if done.is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Marks the schedules whose circuits were read off a picture on their sheet ([`PICTURE_READ`]).
+fn mark_picture_panels(out: &mut [cadaddy_walk3d::PanelSchedule], pages: &[(String, cadaddy_doc::Drawing)]) {
+    for p in out.iter_mut() {
+        let Some((_, page)) = pages.iter().find(|(n, _)| n.eq_ignore_ascii_case(&p.source)) else { continue };
+        let (_, picture, sure, values) = picture_texts(page, None);
+        if picture == 0 {
+            continue;
+        }
+        // the circuits whose description or breaker is a reading off the picture
+        let lettered: Vec<&cadaddy_walk3d::PanelCircuit> = p.circuits.iter().filter(|c| !c.description.trim().is_empty()).collect();
+        let read = lettered
+            .iter()
+            .filter(|c| {
+                values.contains(&c.description.trim().to_ascii_uppercase())
+                    || values.iter().any(|v| v.contains(&c.description.trim().to_ascii_uppercase()))
+            })
+            .count();
+        if !lettered.is_empty() && 2 * read >= lettered.len() {
+            let basis = format!(
+                "derived: read off a picture (raster OCR of the schedule printed as an image on {}; {read} of its {} circuits' descriptions read off it, {sure} of the sheet's {picture} picture readings sure)",
+                p.source,
+                lettered.len()
+            );
+            p.header.insert(PICTURE_READ.into(), basis);
+        }
+    }
 }
 
 /// One sheet's legend rows into `out` ([`legend_symbols`]).

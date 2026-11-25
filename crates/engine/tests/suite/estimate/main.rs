@@ -30,6 +30,7 @@ mod schedules3d;
 mod takeoff_device_lines;
 mod takeoff_follows_elements;
 mod takeoff_mep_handles;
+mod takeoff_shared_spot;
 mod valueeng;
 mod window_types;
 mod xlsx_link;

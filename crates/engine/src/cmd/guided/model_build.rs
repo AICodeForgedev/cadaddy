@@ -705,9 +705,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             // How many rooms of a level carry each name: a name several carry is a unit type
             // (every DOUBLE Q of the floor), one a single room carries is that room's (LOBBY).
             let mut named: BTreeMap<(String, String), usize> = BTreeMap::new();
+            // And those of the rooms traced on the plan alone (Q6899: a name the room tags no
+            // outline was traced round give it too).
+            let mut named_traced: BTreeMap<(String, String), usize> = BTreeMap::new();
             for r in &read {
                 let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
                 let name = r.get("name").and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
+                if !super::walls_rooms::untraced_tag(r) {
+                    *named_traced.entry((level.clone(), name.clone())).or_default() += 1;
+                }
                 *named.entry((level, name)).or_default() += 1;
             }
             let found: Vec<cadaddy_walk3d::SpecRoom> = read
@@ -719,9 +725,19 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     // label would claim the first room so named. The traced room takes its name
                     // from the labels in its outline.
                     let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
-                    let type_name = named.get(&(level, name.to_ascii_uppercase())).is_some_and(|n| *n > 1);
-                    let name = if number.is_some() && type_name { String::new() } else { name };
-                    (!name.is_empty() || number.is_some()).then(|| cadaddy_walk3d::SpecRoom { name, number, ..Default::default() })
+                    let key = (level, name.to_ascii_uppercase());
+                    let type_name = named.get(&key).is_some_and(|n| *n > 1);
+                    // A room tag no outline was traced round on the plan: traced on its storey's
+                    // floor from where the tag is (Q6899). Put there, its name claims no other
+                    // room of it: it keeps its name. So does a numbered room whose name only those
+                    // tags print again (its tag's place given too).
+                    let shared_with_untraced = number.is_some() && type_name && named_traced.get(&key).is_some_and(|n| *n <= 1);
+                    let at = r
+                        .get("at")
+                        .and_then(|a| Some([a.get(0)?.as_f64()?, a.get(1)?.as_f64()?]))
+                        .filter(|a| a.iter().all(|v| v.is_finite()) && (super::walls_rooms::untraced_tag(r) || shared_with_untraced));
+                    let name = if number.is_some() && type_name && at.is_none() { String::new() } else { name };
+                    (!name.is_empty() || number.is_some()).then(|| cadaddy_walk3d::SpecRoom { name, number, at, ..Default::default() })
                 })
                 .collect();
             if !found.is_empty()
@@ -1663,6 +1679,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     let (found_schedule, schedule_pages) = find_plumbing_schedule(s.doc()?, job);
     // The rough-in table beside it: what sizes a fixture's waste and vent filled in.
     let rough_in = found_schedule.as_ref().map(|(_, page, _)| rough_in_table(job, page)).unwrap_or_default();
+    // read off a picture (a schedule printed as an image, Q6895): its fixtures say so
+    let schedule_picture = found_schedule.as_ref().and_then(|(sch, page, sheet)| {
+        let (all, picture, sure, _) = super::schedule_tables::picture_texts(page, Some(sch.extent));
+        super::schedule_tables::picture_basis(sheet, picture, sure, all)
+    });
+    if let Some(basis) = &schedule_picture {
+        progress_line(&format!("  plumbing fixture schedule {basis}"));
+    }
+    let schedule_sheet = found_schedule.as_ref().map(|(_, _, sheet)| sheet.clone()).unwrap_or_default();
     // The fixtures' tag as the plumbing legend draws it, where the schedule marks them with bare
     // numbers or letters other symbols share (Q6893).
     let fixture_tag = match &found_schedule {
@@ -1780,6 +1805,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             found.asked,
             symbols_clock.elapsed().as_secs_f64()
         ));
+        if !found.enlarged_by.is_empty() {
+            progress_line(&format!("  overall plan copies an enlarged plan shows, by kind and sheet: {:?}", found.enlarged_by));
+        }
         if !rows.is_empty() {
             progress_line(&format!("  symbol table hits per row: {}", rows.join("; ")));
             progress_line(&format!("  symbol table per sheet (found/devices/asked): {}", sheets.join("; ")));
@@ -2300,7 +2328,6 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         n - out.len()
                     ));
                 }
-                let before = out.len();
                 // A device of the plans in no room but in a unit's footprint (its bath, its entry:
                 // the unit's label's room leaves them out) is that unit's.
                 // (What a unit's own plans show: its stamped tags; and plumbing, which its plumbing
@@ -2431,6 +2458,8 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     progress_line(&format!("  equipment connections (EF, PTAC tags) put at their equipment: {connected}"));
                 }
                 let mut shown: Vec<(String, MarkFate)> = Vec::new();
+                // (Counted here: the steps above leave devices out of their own.)
+                let before = out.len();
                 out.retain(|dv| {
                     let Some((level, outline, _)) = room_plan_over(&authority, dv) else {
                         return true;
@@ -3572,8 +3601,14 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     }
     if let Some(db) = result.get("deviceBuild") {
         let line = format!(
-            "  device heights: {}; defaults (no document) by kind: {}; set in a wall's face: {}, no wall there: {}; drawn clear of the walls, hung from the ceiling: {}; outside their level's footprint: {}",
-            db["heights_from"], db["defaults_by_kind"], db["in_wall"], db["no_wall"], db["hung_from_ceiling"], db["misplaced"]
+            "  device heights: {}; defaults (no document) by kind: {}; set in a wall's face: {}, no wall there: {}; drawn apart but seated on one spot, spread along their face: {}; drawn clear of the walls, hung from the ceiling: {}; outside their level's footprint: {}",
+            db["heights_from"],
+            db["defaults_by_kind"],
+            db["in_wall"],
+            db["no_wall"],
+            db["spread_off_one_spot"],
+            db["hung_from_ceiling"],
+            db["misplaced"]
         );
         progress_line(&line);
         // Devices read outside the building with no circuit: not built, each a review item.
@@ -3663,6 +3698,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             not_built.len()
         ));
     }
+    // Per level: the room tags the rooms stage read against the rooms built with their numbers
+    // (Q6899).
+    let tags = tags_read_vs_built(s, job);
+    if !tags.is_empty() {
+        let each: Vec<String> = tags.iter().map(|(l, (read, built))| format!("{l}: {read} read, {built} built")).collect();
+        progress_line(&format!("  room tags read vs rooms built, by level: {}", each.join("; ")));
+        result["room_tags_by_level"] =
+            json!(tags.iter().map(|(l, (read, built))| (l.clone(), json!({"read": read, "built": built}))).collect::<serde_json::Map<_, _>>());
+    }
     // Every room element, however the build made or renamed it, with its scheduled finishes.
     let stamped = stamp_room_finishes(s)?;
     if stamped > 0 {
@@ -3679,7 +3723,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         job.add_finding(
             StageName::BimBuild,
             "Rooms read but not built",
-            &format!("{} rooms the rooms stage kept with an outline are not in the model: {why:?}", not_built.len()),
+            &format!("{} rooms the rooms stage kept (with an outline, or a room tag) are not in the model: {why:?}", not_built.len()),
             2,
             vec!["See bim_build rooms_not_built for each room and why".into()],
             None,
@@ -3777,6 +3821,18 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             schedules.iter().map(|p| p.panel.as_str()).collect::<Vec<_>>().join(", ")
         ));
         result["panel_schedules"] = json!(schedules.len());
+        let off_pictures: Vec<String> = schedules
+            .iter()
+            .filter(|p| p.header.contains_key(super::schedule_tables::PICTURE_READ))
+            .map(|p| format!("{} ({})", p.panel, p.source))
+            .collect();
+        if !off_pictures.is_empty() {
+            progress_line(&format!(
+                "  panel schedules read off pictures (raster OCR of schedules printed as images; derived, flagged on each panel): {}",
+                off_pictures.join(", ")
+            ));
+            result["panel_schedules_off_pictures"] = json!(off_pictures);
+        }
         sp.mep.panel_schedules = schedules;
         // The load summaries and demand calculations beside them (the load calculation's check).
         let lc = super::loadcalc::rules();
@@ -3965,6 +4021,22 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             if let Ok((sp, _)) = super::bspec::current(s, "bim_build") {
                 let c = super::plumbing::connect(s.doc_mut()?, &sp);
                 progress_line(&format!("  plumbing fixtures connected to their lines: {c}"));
+                // typed by a schedule read off a picture: they say so (Q6895)
+                if let (Some(basis), Some(sch)) = (&schedule_picture, &schedule) {
+                    let tags: BTreeSet<String> = sch
+                        .rows
+                        .iter()
+                        .flat_map(|r| cadaddy_mepfix::fixture_schedule::tags_of(&r.tag))
+                        .map(|t| t.trim().to_ascii_uppercase())
+                        .collect();
+                    let n = super::schedule_tables::mark_picture_fixtures(
+                        s.doc_mut()?,
+                        &tags,
+                        &format!("plumbing fixture schedule {basis}"),
+                        &schedule_sheet,
+                    );
+                    progress_line(&format!("  plumbing fixtures typed by the schedule read off a picture, marked so: {n}"));
+                }
                 fixtureless_finding(job, &c, &fixtures_read);
                 result["plumbing"] = c;
             }

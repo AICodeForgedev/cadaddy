@@ -869,7 +869,14 @@ pub(crate) fn read_back(v: &Value) -> Option<cadaddy_walk3d::Schedule> {
         })
         .take(MAX_ROWS)
         .collect();
-    Some(cadaddy_walk3d::Schedule { rows, tags })
+    // The set's window tag symbol, as its window types' marks are drawn (Q6910).
+    let window_tag = v
+        .get("schedules")?
+        .as_array()?
+        .iter()
+        .filter(|f| f.get("kind").and_then(Value::as_str) == Some("window"))
+        .find_map(|f| f.get("tag_symbol").and_then(Value::as_str).map(str::to_string));
+    Some(cadaddy_walk3d::Schedule { rows, tags, window_tag })
 }
 
 /// How far a pair's other drawn leaf's hinge may stand from the row's width off the tagged
@@ -878,9 +885,10 @@ const PAIR_HINGE_SLACK: f64 = 0.15;
 const PAIR_LEAF_SLACK: f64 = 0.25;
 
 /// WALLGEN: each opening nearest a tag (within 6 feet) takes its schedule row's kind, width and
-/// heights (sheet units above the floor), and its mark (`marks`). A pair whose two leaves the
-/// plan draws gives both leaves the row's heights and mark. A door row no plan tags goes to the
-/// one untagged drawn door of its width (`by_size`).
+/// heights (sheet units above the floor), and its mark (`marks`). `keep` says which tags are the
+/// rows' (Q6910: a window row's mark printed in another trade's tag symbol is none of its). A pair
+/// whose two leaves the plan draws gives both leaves the row's heights and mark. A door row no
+/// plan tags goes to the one untagged drawn door of its width (`by_size`, Q6874).
 pub(crate) fn size_openings(
     sp: &cadaddy_walk3d::BuildingSpec,
     ops: &mut [super::perceive::geometry::Opening],
@@ -888,13 +896,14 @@ pub(crate) fn size_openings(
     marks: &mut std::collections::HashMap<Handle, String>,
     by_size: &mut std::collections::HashSet<Handle>,
     upf: f64,
+    keep: &dyn Fn(&cadaddy_walk3d::OpeningTag, &ScheduleRow) -> bool,
 ) {
     if sp.schedule.rows.is_empty() {
         return;
     }
     let k = upf / 12.0;
     for tag in &sp.schedule.tags {
-        let Some(r) = sp.schedule.row(&tag.mark) else { continue };
+        let Some(r) = sp.schedule.row(&tag.mark).filter(|r| keep(tag, r)) else { continue };
         let at = Vec2::new(tag.at[0], tag.at[1]);
         let Some(oi) = ops
             .iter()
