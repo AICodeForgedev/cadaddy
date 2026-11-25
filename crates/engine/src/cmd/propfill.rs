@@ -3056,8 +3056,9 @@ pub(crate) fn build_devices_where(d: &mut Drawing, sp: &BuildingSpec, only: Devi
         let circuit = field(t, key::CIRCUIT).map(|c| split_switch_leg(&c).0);
         let others = circuit_near(&by_circuit, circuit.as_deref(), &t.level, p, upf);
         let documented_room = field(t, key::ROOM);
-        let placed_on =
-            on_wall.then(|| seat(&pieces, &level.name, p, zc, &others, upf, vkind != "device", Some((&sides, documented_room.as_deref())))).flatten();
+        let placed_on = on_wall
+            .then(|| seat(&pieces, &level.name, p, zc, &others, upf, !Kind::Device.is(&vkind), Some((&sides, documented_room.as_deref()))))
+            .flatten();
         let (centre, along) = match (&at_equipment, &placed_on) {
             (Some(a), _) => (a.centre, a.along),
             (None, Some(st)) => (st.centre, st.along),

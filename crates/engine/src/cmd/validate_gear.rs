@@ -32,6 +32,7 @@
 //! the riser (one-line) and the panel and feeder schedules ([`for_packet`]).
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadaddy_doc::{Drawing, EntityKind};
@@ -115,7 +116,10 @@ pub(crate) fn wanted(rules: &[Effective], only: &[String]) -> bool {
 /// Electrical gear: an equipment kind that is one, or anything with terminations.
 pub(crate) fn is_gear(e: &MepEquipment) -> bool {
     super::gear::is_gear(e)
-        || matches!(e.kind.to_ascii_lowercase().as_str(), "load_center" | "mdp" | "distribution_panel" | "panel_board" | "mcc" | "meter_center")
+        || Kind::text_is_any(
+            e.kind.to_ascii_lowercase().as_str(),
+            &[Kind::LoadCenter, Kind::Mdp, Kind::DistributionPanel, Kind::PanelBoard, Kind::Mcc, Kind::MeterCenter],
+        )
 }
 
 /// The gear tags of the spec: its gear and the panels its schedules list.
@@ -903,7 +907,7 @@ pub(crate) fn as_the_build_sets_it(
 ) -> ([f64; 2], [f64; 2]) {
     let kind = e.kind.to_ascii_lowercase();
     let (lo, hi) = (Vec2::new(e.min[0].min(e.max[0]), e.min[1].min(e.max[1])), Vec2::new(e.min[0].max(e.max[0]), e.min[1].max(e.max[1])));
-    if e.round || !matches!(kind.as_str(), "panel" | "panelboard" | "load_center") {
+    if e.round || !Kind::text_is_any(kind.as_str(), &[Kind::Panel, Kind::Panelboard, Kind::LoadCenter]) {
         return (e.min, e.max);
     }
     let z_mid = floor + (e.bottom_ft + e.height_ft / 2.0) * upf;
@@ -1254,7 +1258,7 @@ fn level_things(cx: &Ctx, gear: &[Placed]) -> (BTreeMap<String, Vec<Obstacle>>, 
             (lv, at, t)
         })
         .collect();
-    for o in cx.model.openings.iter().filter(|o| o.kind == "door").take(MAX_OBSTACLES) {
+    for o in cx.model.openings.iter().filter(|o| Kind::Door.is(&o.kind)).take(MAX_OBSTACLES) {
         let c = [(o.min[0] + o.max[0]) / 2.0, (o.min[1] + o.max[1]) / 2.0];
         let reach = (o.max[0] - o.min[0]).abs().max((o.max[1] - o.min[1]).abs()).max(3.0);
         let tag = tags
@@ -1813,7 +1817,7 @@ fn fill_checks(
         let wireway = (!fits && *side == "top")
             .then(|| {
                 let want = super::gearbuild::wireway_tag(tag);
-                cx.sp.mep.equipment.iter().find(|e| e.kind == "wireway" && e.tag.trim().eq_ignore_ascii_case(&want))
+                cx.sp.mep.equipment.iter().find(|e| Kind::Wireway.is(&e.kind) && e.tag.trim().eq_ignore_ascii_case(&want))
             })
             .flatten();
         if let Some(w) = wireway {

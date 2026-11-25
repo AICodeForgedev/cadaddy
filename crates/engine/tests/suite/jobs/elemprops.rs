@@ -119,7 +119,7 @@ fn every_kind_of_element_holds_one_store_with_its_standard_keys() {
     let ahu = element(&mut s, "M-EQPM", &["mep", "L1", "0", "kind:duct", "part:equipment:ahu"]);
     let door = element(&mut s, "3D-Doors", &["door", "L1", "0"]);
     let d = s.doc().unwrap();
-    let kind = |h: Handle| element_kind(d.entity(h).unwrap()).unwrap();
+    let kind = |h: Handle| element_kind(d.entity(h).unwrap()).unwrap().to_string();
     assert_eq!(
         [wall, dev, light, duct, pipe, conduit, ahu, door].map(kind),
         ["wall", "device", "light_fixture", "duct", "pipe", "conduit", "equipment", "door"].map(String::from)
@@ -360,7 +360,7 @@ fn another_programs_ifc_properties_merge_into_the_same_store() {
 #17=IFCRELDEFINESBYPROPERTIES('0Rel00000000000000002',$,$,$,(#11),#16);\nENDSEC;\nEND-ISO-10303-21;\n";
     let d = cadaddy_io::read(ifc.as_bytes(), "Sample Door.ifc").unwrap();
     let door = d.model.iter().next().unwrap();
-    assert_eq!(element_kind(door).as_deref(), Some("door"));
+    assert_eq!(element_kind(door).as_ref().map(|k| k.as_str()), Some("door"));
     let p = props::read(&door.common.xdata);
     let fr = p.get("fire_rating").unwrap();
     assert_eq!((fr.text(), fr.source.kind, fr.source.doc.as_deref()), ("20 MIN".into(), SourceKind::Spec, Some("IFC Pset_DoorCommon")));

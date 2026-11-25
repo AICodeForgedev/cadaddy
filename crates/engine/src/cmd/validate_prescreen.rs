@@ -100,6 +100,7 @@
 //! are the project's (`validate.rules.set`).
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::projrules::{ProjectRules, RuleDomain};
@@ -772,7 +773,7 @@ fn items(d: &Drawing, sp: &BuildingSpec, model: &Model, frame: &Frame, kinds: &K
         }
         let Some(kind) = super::elemprops::element_kind(e).filter(|k| MEP_KINDS.contains(&k.as_str())) else { continue };
         // (A built luminaire or plumbing fixture is a device the build made too.)
-        let device = matches!(kind.as_str(), "device" | "light_fixture" | "plumbing_fixture");
+        let device = Kind::text_is_any(kind.as_str(), &[Kind::Device, Kind::LightFixture, Kind::PlumbingFixture]);
         let kind = super::elemprops::reported_kind(e, kind);
         let Some(level) = super::elemprops::level_of(e) else { continue };
         let b = cadaddy_doc::entity_bounds(d, e, 0);

@@ -151,10 +151,10 @@ fn kind_of_part<'a>(e: &Entity, part: &'a str) -> &'a str {
                 // A pipe's or duct's insulation, hanger or riser clamp (Q6915): its own kind,
                 // never a pipe or a duct.
                 piece
-            } else if mpart.starts_with("equipment") || kind == "equipment" {
+            } else if mpart.starts_with("equipment") || Kind::Equipment.is(&kind) {
                 "equipment"
             } else if mpart.starts_with("terminal") {
-                if matches!(kind.as_str(), "duct" | "pipe") { "fixture" } else { "device" }
+                if Kind::text_is_any(kind.as_str(), &[Kind::Duct, Kind::Pipe]) { "fixture" } else { "device" }
             } else {
                 match kind.as_str() {
                     "duct" => "duct",
@@ -1143,7 +1143,7 @@ pub(crate) mod tests {
 
     /// What `bim.props.find` answered before the index (Q6438): every object of the model looked
     /// at again on every call. The index must give the same.
-    fn found_by_scan(d: &Drawing, f: &Filter) -> Vec<(Handle, String, Option<String>)> {
+    fn found_by_scan(d: &Drawing, f: &Filter) -> Vec<(Handle, Kind, Option<String>)> {
         let upf = units_per_foot(d);
         let modelled: BTreeSet<String> = super::super::bspec::room_elements(d)
             .into_iter()
@@ -1295,8 +1295,8 @@ pub(crate) mod tests {
             }
             assert!(answered >= filters.len() - 1, "the filters find something: {answered} of {}", filters.len());
             let d = s.doc().unwrap();
-            let by_index: Vec<(Handle, String)> = elements(d).map(|(e, k)| (e.handle, k)).collect();
-            let by_scan: Vec<(Handle, String)> = found_by_scan(d, &Filter::default()).into_iter().map(|(h, k, _)| (h, k)).collect();
+            let by_index: Vec<(Handle, Kind)> = elements(d).map(|(e, k)| (e.handle, k)).collect();
+            let by_scan: Vec<(Handle, Kind)> = found_by_scan(d, &Filter::default()).into_iter().map(|(h, k, _)| (h, k)).collect();
             assert_eq!(by_index, by_scan);
         };
         check(&s);

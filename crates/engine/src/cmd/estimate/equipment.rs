@@ -5,6 +5,7 @@
 //! `missing_equipment` finding.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -108,7 +109,7 @@ pub(super) fn facts(sp: &cadaddy_walk3d::BuildingSpec, st: &Map<String, Value>, 
             }
         }
     };
-    for t in sp.tags.iter().filter(|t| t.kind == "homerun") {
+    for t in sp.tags.iter().filter(|t| Kind::Homerun.is(&t.kind)) {
         if let Some(f) = t.fields.get(key::CONDUCTORS) {
             let n: u32 = conductors(&f.value).iter().filter(|(_, sz, g)| !g && large(sz)).map(|(n, _, _)| *n).sum();
             if n > 0 {

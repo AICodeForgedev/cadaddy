@@ -25,6 +25,7 @@
 //! is no document. Nothing here panics; every scan is capped.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, HashMap};
 
 use cadaddy_doc::projrules::{ProjectRules, RuleDomain};
@@ -1068,7 +1069,7 @@ fn kind_names(k: Option<&str>, a: &Ask) -> bool {
     use cadaddy_walk3d::validate_kinds::kind_matches;
     // A fire alarm device of no known kind takes a note for any fire alarm device (`MOUNT ALL
     // HORN/STROBES AT 80" AFF`), as its sheet only says it is one.
-    k.is_some_and(|k| kind_matches(k, a.kind) || has_words(a.kind, k) || (a.kind == "fire_alarm_device" && kind_matches(a.kind, k)))
+    k.is_some_and(|k| kind_matches(k, a.kind) || has_words(a.kind, k) || (Kind::FireAlarmDevice.is(&a.kind) && kind_matches(a.kind, k)))
 }
 
 /// The schedule row of its mark (the prints' schedules, a prints height rule for its mark).

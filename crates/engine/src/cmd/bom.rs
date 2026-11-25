@@ -776,14 +776,14 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     // A luminaire type's schedule description, from whichever tag carries it.
     let mut described: BTreeMap<String, String> = BTreeMap::new();
-    for t in sp.tags.iter().filter(|t| t.kind == "luminaire") {
+    for t in sp.tags.iter().filter(|t| Kind::Luminaire.is(&t.kind)) {
         if let (Some(ty), Some(desc)) = (t.fields.get("type"), t.fields.get("luminaire")) {
             described.entry(ty.value.clone()).or_insert_with(|| desc.value.clone());
         }
     }
     // The job's branch circuits (Q6007): label by tag id; their runs carry the id.
     let circuits: BTreeMap<&str, &cadaddy_walk3d::tags::ElementTag> =
-        sp.tags.iter().filter(|t| t.kind == "circuit").map(|t| (t.id.as_str(), t)).collect();
+        sp.tags.iter().filter(|t| Kind::Circuit.is(&t.kind)).map(|t| (t.id.as_str(), t)).collect();
     let label_of = |t: &cadaddy_walk3d::tags::ElementTag| t.fields.get(key::CIRCUIT).map_or_else(String::new, |f| f.value.clone());
     // The plaster ring each built wall box takes (its wall type's finish on the box's face).
     let rings = s.doc().map(super::propfill::ring_depths).unwrap_or_default();
@@ -940,7 +940,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                         }
                         None => ty,
                     };
-                    let plumbing = kind == "plumbing_fixture";
+                    let plumbing = Kind::PlumbingFixture.is(&kind);
                     // A plumbing fixture row that names equipment (a water heater: MasterFormat's
                     // plumbing equipment, `plumbing.equipment_fixture_words`) is taken off as such.
                     let fixture = f("fixture").map(|v| v.0.to_ascii_uppercase()).unwrap_or_default();
@@ -976,7 +976,7 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                             measures: None,
                         },
                     );
-                    if matches!(kind, "receptacle" | "switch" | "data_outlet") {
+                    if Kind::text_is_any(&kind, &[Kind::Receptacle, Kind::Switch, Kind::DataOutlet]) {
                         let rule = "one box, plaster ring and plate per wall device (company default)".to_string();
                         // The ring its wall needs (the built box's mud_ring), else the default.
                         let ring = rings.get(&t.id).map(|v| format!("1 gang, {} deep", super::walltypes::frac(*v)));
@@ -1170,7 +1170,9 @@ fn electrical(s: &Session, lines: &mut Vec<Line>, others: &mut Vec<Value>, field
                 // The homerun this route is for: its tag starts where the route does.
                 let origin = r.points.first().map(|p| [p[0] / upf, p[1] / upf]).unwrap_or([f64::NAN, f64::NAN]);
                 let tag = sp.tags.iter().find(|t| {
-                    t.kind == "homerun" && t.level.eq_ignore_ascii_case(&r.level) && (t.at_ft[0] - origin[0]).hypot(t.at_ft[1] - origin[1]) < 1.0
+                    Kind::Homerun.is(&t.kind)
+                        && t.level.eq_ignore_ascii_case(&r.level)
+                        && (t.at_ft[0] - origin[0]).hypot(t.at_ft[1] - origin[1]) < 1.0
                 });
                 let makeup = tag
                     .and_then(|t| t.fields.get(key::CONDUCTORS))
@@ -1383,7 +1385,7 @@ fn atom_lines(
     // A building trade's pieces are the trade piece lines (Q6527), never these.
     for (k, t) in ix.rows.iter().filter(|(k, _)| k.trade.is_empty()).take(MAX_LINES * 4) {
         let fire_alarm = super::conduitroute::fa::is_system(&k.system);
-        if fire_alarm && fa_theirs.is_some() && (matches!(k.kind.as_str(), "cable" | "wire") || !fa_conduit_ours) {
+        if fire_alarm && fa_theirs.is_some() && (Kind::text_is_any(k.kind.as_str(), &[Kind::Cable, Kind::Wire]) || !fa_conduit_ours) {
             let what = if k.item.is_empty() { k.kind.clone() } else { k.item.clone() };
             *theirs.entry((k.system.clone(), k.level.clone(), what)).or_default() += if t.length_ft > 0.0 { t.length_ft } else { t.count as f64 };
             continue;
@@ -1413,9 +1415,9 @@ fn atom_lines(
         }
         let net = if unit == "ft" { t.length_ft } else { t.count as f64 };
         // A cable's line is by its type (`NM-B cable`, `12/2 w/G`).
-        let size = if k.kind == "cable" { k.ty.split_once(' ').map_or_else(|| k.size.clone(), |(_, r)| r.to_string()) } else { k.size.clone() };
+        let size = if Kind::Cable.is(&k.kind) { k.ty.split_once(' ').map_or_else(|| k.size.clone(), |(_, r)| r.to_string()) } else { k.size.clone() };
         let estimated = t.estimated > 0;
-        let rule = if estimated && k.kind == "conduit" {
+        let rule = if estimated && Kind::Conduit.is(&k.kind) {
             "estimated route: the circuit's devices chained nearest-neighbour, run square just above the ceiling, a drop to each wall box (Q6007); its sticks counted in the model"
         } else if estimated {
             "counted in the model (bim.count), on an estimated route"
@@ -2587,7 +2589,7 @@ fn devices_from_drawing(s: &Session, lines: &mut Vec<Line>) -> Result<()> {
             },
         );
         // Box, plaster ring and plate for wall-mounted devices.
-        if matches!(kind.as_str(), "receptacle" | "switch" | "data_outlet") {
+        if Kind::text_is_any(kind.as_str(), &[Kind::Receptacle, Kind::Switch, Kind::DataOutlet]) {
             let rule = "one box, plaster ring and plate per wall device (company default)".to_string();
             // The rings by the depth each box's wall needs (its wall type's finish on the box's
             // face: the element's mud_ring); the rest at the company default.
@@ -2764,7 +2766,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
     };
     // Raceway and cable are taken off above, with their own fittings and supports (the
     // electrical straps): never again here, however their run was made.
-    let ours = |v: &Value| matches!(kind_of(v), "conduit" | "cable");
+    let ours = |v: &Value| Kind::text_is_any(kind_of(v), &[Kind::Conduit, Kind::Cable]);
     let trade_of = |v: &Value, or: &'static str| super::elemtrade::of_system(kind_of(v), v[key::SYSTEM].as_str().unwrap_or_default()).unwrap_or(or);
     let arr = |k: &str| q[k].as_array().cloned().unwrap_or_default();
     let st = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
@@ -3019,7 +3021,10 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
             continue;
         }
         if kind.ends_with("_damper")
-            || matches!(kind.as_str(), "damper_power_box" | "fa_control_module" | "fa_monitor_module" | "fa_tamper_switch" | "fa_flow_switch")
+            || Kind::text_is_any(
+                kind.as_str(),
+                &[Kind::DamperPowerBox, Kind::FaControlModule, Kind::FaMonitorModule, Kind::FaTamperSwitch, Kind::FaFlowSwitch],
+            )
         {
             let damper = kind.ends_with("_damper");
             let ours = prop("SCOPE").starts_with("ours");
@@ -3029,7 +3034,7 @@ fn mechanical(s: &mut Session, lines: &mut Vec<Line>, others: &mut Vec<Value>) {
                     trade: if damper && !ours { "mechanical" } else { "electrical" },
                     category: if damper {
                         "dampers"
-                    } else if kind == "damper_power_box" {
+                    } else if Kind::DamperPowerBox.is(&kind) {
                         "damper power"
                     } else {
                         "fire alarm"
@@ -3853,7 +3858,7 @@ fn trade_pieces(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> 
         let host = Handle::parse_hex(&text(key::HOST));
         // A room's flooring is bought as the room's finish is now.
         if k.trade == "finishes"
-            && k.kind == "flooring"
+            && Kind::Flooring.is(&k.kind)
             && let Some(h) = host
             && let Some(f) = finishes
                 .get_or_insert_with(|| {
@@ -3878,7 +3883,7 @@ fn trade_pieces(d: &cadaddy_doc::Drawing, sp: &cadaddy_walk3d::BuildingSpec) -> 
         if k.trade == "drywall" && k.kind == "sheet" {
             continue;
         }
-        let run = (k.trade == "framing" && matches!(k.kind.as_str(), "track" | "plate"))
+        let run = (k.trade == "framing" && Kind::text_is_any(k.kind.as_str(), &[Kind::Track, Kind::Plate]))
             .then(|| host.map(|h| (h, text("role") == "bottom")))
             .flatten()
             .filter(|_| matches!(text("role").as_str(), "top" | "bottom"));

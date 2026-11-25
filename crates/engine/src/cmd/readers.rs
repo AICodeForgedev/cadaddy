@@ -1175,7 +1175,7 @@ pub(crate) fn legend_item(tag: &str, kind: &str, designations: &BTreeMap<String,
     if let Some(m) = designations.get(&tag) {
         return Some((core(m), m.clone(), catalog(m)));
     }
-    let mut rest = tag.strip_prefix('S').filter(|r| kind == "switch" && !r.is_empty())?;
+    let mut rest = tag.strip_prefix('S').filter(|r| Kind::Switch.is(&kind) && !r.is_empty())?;
     let mut parts: Vec<&String> = Vec::new();
     while !rest.is_empty() && parts.len() < 4 {
         let (k, m) = (1..=rest.len().min(3)).rev().find_map(|n| {
@@ -1198,7 +1198,11 @@ pub(crate) fn legend_item(tag: &str, kind: &str, designations: &BTreeMap<String,
 /// devices described.
 pub(crate) fn legend_onto_devices(sp: &mut cadaddy_walk3d::BuildingSpec, designations: &BTreeMap<String, String>) -> usize {
     let mut n = 0usize;
-    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && matches!(t.kind.as_str(), "switch" | "occupancy_sensor")).take(MAX_DEVICES)
+    for t in sp
+        .tags
+        .iter_mut()
+        .filter(|t| t.id.starts_with("device:") && Kind::text_is_any(t.kind.as_str(), &[Kind::Switch, Kind::OccupancySensor]))
+        .take(MAX_DEVICES)
     {
         if t.fields.get(key::DEVICE_TYPE).is_some_and(|f| f.source == "submittal") {
             continue;
@@ -1224,7 +1228,7 @@ pub(crate) fn plumbing_onto_fixtures(
     inferred: &std::collections::BTreeMap<String, String>,
 ) -> usize {
     let mut n = 0usize;
-    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && t.kind == "plumbing_fixture").take(MAX_DEVICES) {
+    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && Kind::PlumbingFixture.is(&t.kind)).take(MAX_DEVICES) {
         let mark = t.fields.get("type").map_or_else(String::new, |f| f.value.trim().to_string());
         let Some(row) = rows.iter().find(|r| r.tag == mark) else { continue };
         // A row no schedule gave (its tag's letters named it, Q6878): the rule's, said so.
@@ -1260,7 +1264,7 @@ pub(crate) fn gfci_by_sinks(sp: &mut cadaddy_walk3d::BuildingSpec) -> (usize, us
     let sinks: Vec<(String, [f64; 2])> = sp
         .tags
         .iter()
-        .filter(|t| t.kind == "plumbing_fixture")
+        .filter(|t| Kind::PlumbingFixture.is(&t.kind))
         .filter(|t| {
             t.fields
                 .get("fixture")
@@ -1270,7 +1274,7 @@ pub(crate) fn gfci_by_sinks(sp: &mut cadaddy_walk3d::BuildingSpec) -> (usize, us
         .take(MAX_DEVICES)
         .collect();
     let (mut n, mut by) = (0usize, std::collections::BTreeSet::new());
-    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && t.kind == "receptacle").take(MAX_DEVICES) {
+    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && Kind::Receptacle.is(&t.kind)).take(MAX_DEVICES) {
         let mark = t.fields.get("type").map_or_else(String::new, |f| f.value.trim().to_ascii_uppercase());
         let marks: Vec<&str> = mark.split('/').map(str::trim).filter(|m| !m.is_empty() && *m != "REC").collect();
         if marks.contains(&"GFCI") {
@@ -1304,7 +1308,7 @@ pub(crate) fn tamper_resistant_in_rooms(sp: &mut cadaddy_walk3d::BuildingSpec, r
         a == b || a.ends_with(&format!(" {b}")) || b.ends_with(&format!(" {a}"))
     };
     let (mut n, mut hit) = (0usize, std::collections::BTreeSet::new());
-    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && t.kind == "receptacle").take(MAX_DEVICES) {
+    for t in sp.tags.iter_mut().filter(|t| t.id.starts_with("device:") && Kind::Receptacle.is(&t.kind)).take(MAX_DEVICES) {
         let mark = t.fields.get("type").map_or_else(String::new, |f| f.value.trim().to_string());
         if mark.split('/').any(|m| m.trim().eq_ignore_ascii_case("TR")) {
             continue;
@@ -2017,7 +2021,7 @@ pub(crate) fn place_devices(s: &mut Session, devices: &[ReadDevice], cmd: &str) 
         }
         // A mark nothing resolved: what a person is asked about (its sheet, symbol and the text
         // printed round it).
-        if kind == "device" && matches!(read, "" | "device") {
+        if Kind::Device.is(&kind) && (read.is_empty() || Kind::Device.is(read)) {
             e.set("unresolved", if dv.near.is_empty() { "no text near it" } else { dv.near.as_str() }, "plan");
         }
         // A luminaire stays a `device` element by its mark; what it is, said for its readers.

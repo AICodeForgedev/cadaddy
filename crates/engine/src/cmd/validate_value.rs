@@ -34,6 +34,7 @@
 //! documents don't type, a construction type not read) is `unsure`, never a pass.
 
 use cadaddy_mepfix::key;
+use cadaddy_mepfix::kind::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cadaddy_doc::props::{self, Prop};
@@ -463,7 +464,7 @@ impl<'a> Places<'a> {
         };
         let mut circuit_area: HashMap<&str, String> = HashMap::new();
         let mut groups: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
-        for t in sp.tags.iter().filter(|t| t.kind == "circuit").take(MAX_PIECES) {
+        for t in sp.tags.iter().filter(|t| Kind::Circuit.is(&t.kind)).take(MAX_PIECES) {
             let a = tag_area(t);
             if a.is_empty() {
                 continue;
@@ -476,7 +477,7 @@ impl<'a> Places<'a> {
         let homeruns: Vec<(&str, String)> = sp
             .tags
             .iter()
-            .filter(|t| t.kind == "circuit" && !circuit_area.contains_key(t.id.as_str()))
+            .filter(|t| Kind::Circuit.is(&t.kind) && !circuit_area.contains_key(t.id.as_str()))
             .take(MAX_PIECES)
             .filter_map(|t| {
                 let (_, g) = t.id.split_once(HOME_PART)?;
@@ -709,7 +710,7 @@ fn line_sums(side: &Value, skip: &[String]) -> BTreeMap<(String, String), f64> {
     let mut out = BTreeMap::new();
     for l in side["lines"].as_array().into_iter().flatten().take(MAX_LINES) {
         let kind = l[key::KIND].as_str().unwrap_or_default().to_string();
-        if kind == "firestop" || skip.contains(&kind) {
+        if Kind::Firestop.is(&kind) || skip.contains(&kind) {
             continue;
         }
         let qty = l["qty"].as_f64().filter(|q| q.is_finite()).unwrap_or(0.0);
@@ -730,7 +731,7 @@ fn piece_sums(d: &Drawing, handles: &[String], key: &str, skip: &[String]) -> (B
         if skip.contains(&kind) {
             continue;
         }
-        let by_ft = matches!(kind.as_str(), "conduit" | "cable" | "wire");
+        let by_ft = Kind::text_is_any(kind.as_str(), &[Kind::Conduit, Kind::Cable, Kind::Wire]);
         let qty = if by_ft { text(&ps, "length_ft").parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0) } else { 1.0 };
         *out.entry((kind, if by_ft { "ft".to_string() } else { "ea".to_string() })).or_default() += qty;
     }
@@ -849,13 +850,13 @@ pub(crate) fn check(cx: &Ctx, on: On) -> Checked {
                             .filter(|k| !k.is_empty())
                             .unwrap_or_else(|| text(&ps, super::mepatoms::ATOM_KEY));
                         let level = Some(text(&ps, key::LEVEL)).filter(|l| !l.is_empty()).or_else(|| super::bspec::made_level(e)).unwrap_or_default();
-                        let samples = if kind == "cable" { mesh_samples(e, SAMPLE_FT * places.upf) } else { Vec::new() };
+                        let samples = if Kind::Cable.is(&kind) { mesh_samples(e, SAMPLE_FT * places.upf) } else { Vec::new() };
                         Some(Piece { handle: e.handle, kind, level, of: text(&ps, "of"), at, z_min, samples })
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let cables: Vec<(&Piece, Place)> = pieces.iter().filter(|p| p.kind == "cable").map(|p| (p, places.place(p))).collect();
+        let cables: Vec<(&Piece, Place)> = pieces.iter().filter(|p| Kind::Cable.is(&p.kind)).map(|p| (p, places.place(p))).collect();
         // Its place in the scope: its first piece there; one with no pieces, the scope's.
         let place = pieces.iter().find_map(|p| in_scope(&p.level, p.at).map(|s| (p, s)));
         let (lead, level, at_place) = match (place, pieces.first()) {
@@ -1021,7 +1022,7 @@ pub(crate) fn check(cx: &Ctx, on: On) -> Checked {
             let mut unsure: Vec<String> = Vec::new();
             let mut notes: Vec<String> = Vec::new();
             // The specification: each area's paragraph.
-            let kind_feeder = sc.kind == "feeder";
+            let kind_feeder = Kind::Feeder.is(&sc.kind);
             let areas: Vec<&str> = by_area.keys().copied().filter(|a| *a != "unknown").collect();
             if cables.is_empty() {
                 unsure.push("none of its cable is in the model: the areas it covers can't be read".into());
@@ -1198,7 +1199,7 @@ pub(crate) fn check(cx: &Ctx, on: On) -> Checked {
                     let mut qty_rows: Vec<Value> = Vec::new();
                     if let Some(k) = sc.kept {
                         let mut skip_design = data.same_either_way.clone();
-                        if sc.kind == "feeder" {
+                        if Kind::Feeder.is(&sc.kind) {
                             // A feeder's conductors come from its schedule, not its pieces.
                             skip_design.push("wire".into());
                         }
@@ -1485,7 +1486,7 @@ pub(crate) fn check(cx: &Ctx, on: On) -> Checked {
                     .sp
                     .tags
                     .iter()
-                    .filter(|t| t.kind == "circuit" && k.circuits.contains(&t.id))
+                    .filter(|t| Kind::Circuit.is(&t.kind) && k.circuits.contains(&t.id))
                     .filter(|t| {
                         t.fields.get("value_engineering").is_some_and(|f| f.value.contains(&k.id) || (!k.rfi.is_empty() && f.value.contains(&k.rfi)))
                     })

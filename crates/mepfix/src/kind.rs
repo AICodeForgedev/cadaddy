@@ -221,6 +221,8 @@ kinds! {
     FaControlModule = "fa_control_module",
     FaMonitorModule = "fa_monitor_module",
     FaRemoteTestStation = "fa_remote_test_station",
+    FaTamperSwitch = "fa_tamper_switch",
+    FaFlowSwitch = "fa_flow_switch",
     FlowSwitch = "flow_switch",
     TamperSwitch = "tamper_switch",
     DoorHolderWords = "door holder",
@@ -485,6 +487,17 @@ impl Kind {
     /// Whether this kind is any of these.
     pub fn is_any(&self, kinds: &[Kind]) -> bool {
         kinds.iter().any(|k| k == self)
+    }
+
+    /// Whether a kind held as text (a record's field, a property's value) is exactly this kind:
+    /// `Kind::Luminaire.is(&tag.kind)`.
+    pub fn is(&self, text: &str) -> bool {
+        self.as_str() == text
+    }
+
+    /// Whether a kind held as text is exactly one of these kinds.
+    pub fn text_is_any(text: &str, kinds: &[Kind]) -> bool {
+        kinds.iter().any(|k| k.is(text))
     }
 }
 
