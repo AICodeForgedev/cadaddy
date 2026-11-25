@@ -512,14 +512,16 @@ pub(super) fn device_census(
     // The luminaire types the set's own fixture schedules and legends list (rows that say
     // luminaire, on an electrical sheet or in a luminaire schedule wherever printed), besides the
     // submittals': a type with no cut sheet among them (one the casework or millwork maker
-    // supplies) is still a luminaire's mark, its row the source (Q6354).
+    // supplies) is still a luminaire's mark, its row the source (Q6354). A row whose words name a
+    // lighting kind closer (an exit sign, an emergency twin-head) is a luminaire's too: it is in
+    // the count, unswitched (Q6906).
     let scheduled_luminaires: BTreeMap<String, String> = every_row
         .iter()
         .filter(|(k, _)| !k.trim().is_empty() && !k.chars().any(|ch| ch.is_ascii_lowercase()))
         .filter(|(_, (sh, row))| {
             let table = row.table.to_ascii_uppercase();
             (trade_of(sh) == "E" || cadaddy_mepfix::wordrules::words("schedules.luminaire_table_words").iter().any(|w| table.contains(w)))
-                && matches!(row_kind(row, false), Some(("luminaire", _)))
+                && matches!(row_kind(row, false), Some((_, "IfcLightFixture")))
         })
         .map(|(k, (sh, row))| (k.trim().to_ascii_uppercase(), format!("{sh} {}: {} {}", row.table, k.trim(), row.description).trim().to_string()))
         .collect();
@@ -664,6 +666,8 @@ pub(super) fn device_census(
         }
     }
     let mut label_h: BTreeMap<String, f64> = BTreeMap::new();
+    // Scheduled luminaire marks printed alone that no outline or leader ties to a drawing.
+    let mut unlocated: Vec<super::readers::ReadDevice> = Vec::new();
     for (g, syms) in symbols.iter().enumerate() {
         if spans.get(g).is_some_and(|sp| ceiling_plans.contains(sp.sheet.split('/').next().unwrap_or(&sp.sheet))) {
             for (_, _, h, _) in syms {
@@ -1373,6 +1377,20 @@ pub(super) fn device_census(
             // once, for marks printed with no circuit label under them.
             let outlines_g: std::cell::OnceCell<Vec<FixtureOutline>> = std::cell::OnceCell::new();
             let outlines = || outlines_g.get_or_init(|| fixture_outlines(objects.get(g).into_iter().flatten().map(|e| &e.kind)));
+            // Its straight pieces, for a linear fixture drawn as loose lines (Q6906), read once.
+            let pieces_g: std::cell::OnceCell<Vec<(cadaddy_geom::Vec2, cadaddy_geom::Vec2)>> = std::cell::OnceCell::new();
+            let pieces = || {
+                pieces_g.get_or_init(|| {
+                    let mut out = Vec::new();
+                    for e in objects.get(g).into_iter().flatten() {
+                        if out.len() >= super::gridtable::MAX_SEGMENTS {
+                            break;
+                        }
+                        super::gridtable::entity_segments(&e.kind, &mut out);
+                    }
+                    out
+                })
+            };
             for t in sheet_texts.iter().filter(|t| luminaire(&t.value) && !legend.covers(t.at) && !off_views(&sheet, t.at)) {
                 let reach = LONE_MARK_REACH_H * t.height;
                 // A read symbol's own tag: its device is made already, on the symbol, wherever the
@@ -1417,17 +1435,30 @@ pub(super) fn device_census(
                     if grid {
                         continue;
                     }
-                    let outline = bare_mark_outline(t, sheet_texts, outlines());
-                    let (at, how) = match super::labelspot::locate(t, &[], Some(leaders_of(h)), &outline.into_iter().collect::<Vec<_>>(), f64::MAX) {
-                        (p, super::labelspot::Spot::Leader) => (p, "at the end of the leader from it"),
-                        (p, super::labelspot::Spot::Symbol) => (p, "at the fixture outline it is printed by"),
-                        _ => continue,
+                    // Its outline: a closed one, else a strip drawn as loose lines closed at its ends.
+                    let closed = bare_mark_outline(t, sheet_texts, outlines());
+                    let strip = if closed.is_none() { bare_mark_shape(t, sheet_texts, &strip_outlines(t, pieces())) } else { None };
+                    let outline = closed.or_else(|| strip.map(|o| o.lo.mid(o.hi)));
+                    // With no outline and no leader the mark still tags a scheduled fixture: kept
+                    // aside, placed at the mark (unsure) only if its type ends up on no plan
+                    // otherwise (Q6906).
+                    let (at, how, sure) = match super::labelspot::locate(t, &[], Some(leaders_of(h)), &outline.into_iter().collect::<Vec<_>>(), f64::MAX) {
+                        (p, super::labelspot::Spot::Leader) => (p, "at the end of the leader from it", true),
+                        (p, super::labelspot::Spot::Symbol) => (p, "at the fixture outline it is printed by", true),
+                        _ => (t.at, "at the mark itself (no fixture outline or leader found by it; unsure)", false),
                     };
+                    // (A fixture read anywhere along a strip is that strip: its middle is far from
+                    // where the other reading put it.)
                     let read = |dv: &super::readers::ReadDevice| {
                         let fixture = dv.kind.is_empty() || dv.kind.contains("luminaire");
-                        fixture && cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]).dist(at) <= LONE_SYMBOL_H * h
+                        let p = cadaddy_geom::Vec2::new(dv.at[0], dv.at[1]);
+                        let on_strip = strip.is_some_and(|o| {
+                            let m = STRIP_TAKEN_H * h;
+                            p.x >= o.lo.x - m && p.x <= o.hi.x + m && p.y >= o.lo.y - m && p.y <= o.hi.y + m
+                        });
+                        fixture && (p.dist(at) <= LONE_SYMBOL_H * h || on_strip)
                     };
-                    if c.placed.iter().filter(|dv| dv.sheet == sheet).any(read) || lone.iter().any(read) {
+                    if c.placed.iter().filter(|dv| dv.sheet == sheet).any(read) || lone.iter().any(read) || unlocated.iter().filter(|dv| dv.sheet == sheet).any(read) {
                         continue;
                     }
                     let tag = cadaddy_walk3d::marks::bare_mark(&t.value).to_ascii_uppercase();
@@ -1439,7 +1470,7 @@ pub(super) fn device_census(
                         .filter_map(|o| leg_letter(&o.value))
                         .next()
                         .unwrap_or_default();
-                    lone.push(super::readers::ReadDevice {
+                    let dv = super::readers::ReadDevice {
                         tag: tag.clone(),
                         at: [at.x, at.y],
                         sheet: sheet.clone(),
@@ -1449,9 +1480,15 @@ pub(super) fn device_census(
                         leg,
                         label_at: Some([t.at.x, t.at.y]),
                         spot: format!("{how}: its type mark {} on {sheet} (no circuit label under it)", t.value.trim()),
+                        notes: if sure { Vec::new() } else { vec![("confidence".to_string(), "unsure".to_string())] },
                         ..super::readers::ReadDevice::default()
-                    });
-                    c.bare_marks += 1;
+                    };
+                    if sure {
+                        lone.push(dv);
+                        c.bare_marks += 1;
+                    } else if unlocated.len() < MAX_LONE_MARKS {
+                        unlocated.push(dv);
+                    }
                     continue;
                 };
                 // Read already: a luminaire of this sheet by the mark (its symbol, beside or under
@@ -1611,6 +1648,15 @@ pub(super) fn device_census(
                 *c.by_type.entry(tag).or_default() += 1;
             }
         }
+    }
+    // A scheduled luminaire type the plans tag but no device of which was read anywhere (its
+    // symbol drawn as nothing the readers know): one at each of its tags, unsure, rather than a
+    // type on no plan (Q6906). A type read elsewhere keeps its count: its loose marks are lettering.
+    let read_types: BTreeSet<String> = c.placed.iter().map(|dv| dv.tag.trim().to_ascii_uppercase()).collect();
+    for dv in unlocated.into_iter().filter(|dv| !read_types.contains(&dv.tag)) {
+        *c.by_type.entry(dv.tag.clone()).or_default() += 1;
+        c.bare_marks += 1;
+        c.placed.push(dv);
     }
     // Unlisted marks printed once or twice are stray lettering.
     for (h, t) in unlisted {
@@ -2084,6 +2130,14 @@ pub(super) const OUTLINE_MAX_H: f64 = 15.0;
 pub(super) const OUTLINE_MIN_SIDE_H: f64 = 0.3;
 /// The mark is inside its fixture's outline or within this many of its heights of it.
 pub(super) const OUTLINE_REACH_H: f64 = 1.5;
+/// A linear fixture drawn as loose lines (Q6906): its two long sides parallel within this sine,
+/// their ends level within this share of the mark's height, and at most this many straight
+/// pieces round one mark looked at.
+pub(super) const STRIP_PARALLEL_SIN: f64 = 0.03;
+pub(super) const STRIP_END_H: f64 = 0.3;
+pub(super) const MAX_STRIP_PIECES: usize = 400;
+/// A fixture read within this many of the mark's heights of a strip's outline is that strip.
+pub(super) const STRIP_TAKEN_H: f64 = 1.0;
 /// A text's letters are about this share of its height wide.
 pub(super) const MARK_CHAR_W_H: f64 = 0.7;
 /// Closed outlines of one sheet looked at, and corners of one, at most.
@@ -2160,6 +2214,76 @@ pub(super) fn box_gap(a: (cadaddy_geom::Vec2, cadaddy_geom::Vec2), b: (cadaddy_g
     dx.hypot(dy)
 }
 
+/// The rectangles drawn as loose straight pieces round a type mark (Q6906): a linear fixture
+/// (a strip, a vapour-tight wrap) drawn as two long parallel lines closed by a piece across each
+/// end, which no closed outline holds. `pieces` the sheet's straight pieces; only those within a
+/// fixture's size of the mark are looked at. Their extents, as closed outlines are given.
+pub(super) fn strip_outlines(t: &cadaddy_mepfix::sheet_facts::TextItem, pieces: &[(cadaddy_geom::Vec2, cadaddy_geom::Vec2)]) -> Vec<FixtureOutline> {
+    use cadaddy_geom::Vec2;
+    let h = t.height;
+    if !(h.is_finite() && h > 0.0) {
+        return Vec::new();
+    }
+    let mark = text_box(t);
+    let reach = (OUTLINE_REACH_H + OUTLINE_MAX_H) * h;
+    let tol = STRIP_END_H * h;
+    let near: Vec<(Vec2, Vec2)> = pieces
+        .iter()
+        .copied()
+        .filter(|(a, b)| a.is_finite() && b.is_finite() && a.dist(*b) >= OUTLINE_MIN_SIDE_H * h)
+        .filter(|(a, b)| box_gap(mark, (Vec2::new(a.x.min(b.x), a.y.min(b.y)), Vec2::new(a.x.max(b.x), a.y.max(b.y)))) <= reach)
+        .take(MAX_STRIP_PIECES)
+        .collect();
+    let cross = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
+    let dot = |u: Vec2, v: Vec2| u.x * v.x + u.y * v.y;
+    let mut out = Vec::new();
+    for (i, &(a, b)) in near.iter().enumerate() {
+        let len = a.dist(b);
+        if !(OUTLINE_MIN_H * h..=OUTLINE_MAX_H * h).contains(&len) {
+            continue;
+        }
+        let u = Vec2::new((b.x - a.x) / len, (b.y - a.y) / len);
+        for &(c, d) in near.iter().skip(i + 1) {
+            let len2 = c.dist(d);
+            if len2 <= 0.0 || cross(u, Vec2::new((d.x - c.x) / len2, (d.y - c.y) / len2)).abs() > STRIP_PARALLEL_SIN {
+                continue;
+            }
+            // The other side: as far off as a fixture is wide, its ends level with these.
+            let off = cross(u, Vec2::new(c.x - a.x, c.y - a.y));
+            if off.abs() < OUTLINE_MIN_SIDE_H * h || off.abs() > len {
+                continue;
+            }
+            let (s0, s1) = {
+                let (p, q) = (dot(u, Vec2::new(c.x - a.x, c.y - a.y)), dot(u, Vec2::new(d.x - a.x, d.y - a.y)));
+                (p.min(q), p.max(q))
+            };
+            if s0.abs() > tol || (s1 - len).abs() > tol {
+                continue;
+            }
+            // A piece across each end, reaching both sides.
+            let (lo, hi) = (off.min(0.0), off.max(0.0));
+            let capped = |at: f64| {
+                near.iter().any(|&(p, q)| {
+                    let (ap, aq) = (dot(u, Vec2::new(p.x - a.x, p.y - a.y)), dot(u, Vec2::new(q.x - a.x, q.y - a.y)));
+                    let (cp, cq) = (cross(u, Vec2::new(p.x - a.x, p.y - a.y)), cross(u, Vec2::new(q.x - a.x, q.y - a.y)));
+                    (ap - at).abs() <= tol && (aq - at).abs() <= tol && cp.min(cq) <= lo + tol && cp.max(cq) >= hi - tol
+                })
+            };
+            if !capped(0.0) || !capped(len) {
+                continue;
+            }
+            let xs = [a.x, b.x, c.x, d.x];
+            let ys = [a.y, b.y, c.y, d.y];
+            let lo = Vec2::new(xs.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MAX, f64::min));
+            let hi = Vec2::new(xs.iter().copied().fold(f64::MIN, f64::max), ys.iter().copied().fold(f64::MIN, f64::max));
+            if hi.x > lo.x && hi.y > lo.y {
+                out.push(FixtureOutline { lo, hi });
+            }
+        }
+    }
+    out
+}
+
 /// The fixture a type mark printed with no circuit label labels (Q6639): the middle of the
 /// nearest closed outline of a fixture's size the mark is inside or just beside. An outline that
 /// holds other lettering (a keynote's hexagon with its number, a room with its name) is a marker
@@ -2169,6 +2293,15 @@ pub(super) fn bare_mark_outline(
     texts: &[cadaddy_mepfix::sheet_facts::TextItem],
     outlines: &[FixtureOutline],
 ) -> Option<cadaddy_geom::Vec2> {
+    bare_mark_shape(t, texts, outlines).map(|o| o.lo.mid(o.hi))
+}
+
+/// The outline [`bare_mark_outline`] takes for a bare type mark, whole.
+pub(super) fn bare_mark_shape(
+    t: &cadaddy_mepfix::sheet_facts::TextItem,
+    texts: &[cadaddy_mepfix::sheet_facts::TextItem],
+    outlines: &[FixtureOutline],
+) -> Option<FixtureOutline> {
     let h = t.height;
     if !(h.is_finite() && h > 0.0) {
         return None;
@@ -2196,7 +2329,7 @@ pub(super) fn bare_mark_outline(
             a.0.total_cmp(&b.0)
                 .then_with(|| ((a.1.hi.x - a.1.lo.x) * (a.1.hi.y - a.1.lo.y)).total_cmp(&((b.1.hi.x - b.1.lo.x) * (b.1.hi.y - b.1.lo.y))))
         })
-        .map(|(_, o)| o.lo.mid(o.hi))
+        .map(|(_, o)| *o)
 }
 
 /// Lettering shaped like a device type mark: one to eight capitals, digits and dashes (`D`,
