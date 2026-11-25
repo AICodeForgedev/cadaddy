@@ -1780,6 +1780,9 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             found.asked,
             symbols_clock.elapsed().as_secs_f64()
         ));
+        if !found.enlarged_by.is_empty() {
+            progress_line(&format!("  overall plan copies an enlarged plan shows, by kind and sheet: {:?}", found.enlarged_by));
+        }
         if !rows.is_empty() {
             progress_line(&format!("  symbol table hits per row: {}", rows.join("; ")));
             progress_line(&format!("  symbol table per sheet (found/devices/asked): {}", sheets.join("; ")));
@@ -2300,7 +2303,6 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         n - out.len()
                     ));
                 }
-                let before = out.len();
                 // A device of the plans in no room but in a unit's footprint (its bath, its entry:
                 // the unit's label's room leaves them out) is that unit's.
                 // (What a unit's own plans show: its stamped tags; and plumbing, which its plumbing
@@ -2431,6 +2433,8 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     progress_line(&format!("  equipment connections (EF, PTAC tags) put at their equipment: {connected}"));
                 }
                 let mut shown: Vec<(String, MarkFate)> = Vec::new();
+                // (Counted here: the steps above leave devices out of their own.)
+                let before = out.len();
                 out.retain(|dv| {
                     let Some((level, outline, _)) = room_plan_over(&authority, dv) else {
                         return true;

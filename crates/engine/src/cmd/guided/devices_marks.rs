@@ -55,6 +55,10 @@ pub(super) struct DeviceCensus {
     /// What each symbol (and each switch designation read as a switch) is, by its handle: the
     /// print inventory's verdicts.
     pub(super) fates: Vec<(u64, super::inventory::MarkFate)>,
+    /// The overall plans' devices [`super::registration::enlarged_authority`] left out as copies
+    /// of a registered enlarged view's (Q6920): the job keeps them so the symbol search takes
+    /// the same decision.
+    pub(super) enlarged_left_out: Vec<super::readers::ReadDevice>,
 }
 
 /// Two air devices of one level closer than this (feet) are one device read twice (the plans'
@@ -2522,6 +2526,19 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
         let summary = super::printset::links_summary(&links);
         results["links"] = summary.clone();
         job.links = Some(summary);
+        let registered: Vec<String> = links
+            .enlarged
+            .iter()
+            .filter(|e| e.registered)
+            .take(MAX_UNREGISTERED_LISTED)
+            .map(|e| {
+                let scale = e.scale.map(|k| format!(" at {k}x")).unwrap_or_default();
+                format!("{} view {} \"{}\" onto {} by {}{scale}", e.sheet, e.detail, e.title.trim(), e.overall_sheet, e.method)
+            })
+            .collect();
+        if !registered.is_empty() {
+            progress_line(&format!("  enlarged views registered onto their overall plans: {}", registered.join("; ")));
+        }
         let (moved, dropped) = enlarged_authority(job, &links, &mut census);
         if moved + dropped > 0 {
             results["enlarged_devices"] = json!({"moved_onto_overall_plans": moved, "overall_copies_left_out": dropped});
@@ -2620,6 +2637,7 @@ pub(super) fn run_devices(s: &mut Session, job: &mut GuidedJob) -> Result<Value>
     // Every confirmed device goes in the model on its sheet's level (MUST 1): now when there is
     // a building model, and again by the bim_build stage after it drafts the spec.
     job.devices = census.placed.clone();
+    job.enlarged_left_out = std::mem::take(&mut census.enlarged_left_out);
     // Read again: the last build's placement of the devices no longer holds (Q6645).
     job.device_placement = None;
     let has_model = s.doc().is_ok_and(|d| d.building_spec.as_deref().is_some_and(|t| !t.trim().is_empty()));
@@ -2982,9 +3000,12 @@ pub(super) struct PlanSymbols {
     /// Copies of a shared-library drawing with a luminaire schedule's mark printed by them:
     /// luminaires of that type, whatever the library calls the drawing (Q6701).
     pub(super) by_schedule_mark: usize,
-    /// Copies on an overall plan inside a registered enlarged plan's boundary: the enlarged plan
-    /// is the authority there, its devices counted already (Q6767).
+    /// Copies on an overall plan inside a registered enlarged plan's boundary of a device the
+    /// enlarged plan shows there: the enlarged plan is the authority there, its devices counted
+    /// already (Q6767, [`enlarged_copies`]).
     pub(super) enlarged_authority: usize,
+    /// Those copies by kind and overall plan (`receptacle on E-101`).
+    pub(super) enlarged_by: BTreeMap<String, usize>,
     pub(super) zero_rows: Vec<String>,
     pub(super) asked: usize,
     pub(super) calibrated: usize,
@@ -2992,6 +3013,84 @@ pub(super) struct PlanSymbols {
     pub(super) timed_out: bool,
     /// Copies typed by their legend's key printed by them (fix-lv-keyed-marks-beside-drawing).
     pub(super) keyed: usize,
+}
+
+/// Whether a device read already is a copy's of a symbol table entry of `kind` by its kind: the
+/// same kind, or receptacles both (a duplex and a quad, a GFCI).
+fn same_symbol_kind(read: &str, kind: &str) -> bool {
+    read.eq_ignore_ascii_case(kind) || (read.contains("receptacle") && kind.contains("receptacle"))
+}
+
+/// Enlarged views a sheet's symbol search takes in beside the part of the sheet it reads, at most.
+const MAX_EXTRA_VIEWS: usize = 40;
+
+/// How near an enlarged view's device of its kind an overall plan's copy found by its drawing is
+/// to be that device, feet (Q6873: "about 1 ft", with the view's registration a little off).
+pub(super) const ENLARGED_COPY_FT: f64 = 1.5;
+
+/// The overall plans' copies of the devices a registered enlarged view shows (Q6767, Q6873): a
+/// device [`plan_symbols`] found inside the view's boundary on its overall plan is dropped as a
+/// copy only where the view shows a device of the same kind ([`copy_kinds`]: of its trade, as two
+/// readers may name one symbol otherwise) within [`ENLARGED_COPY_FT`] of it
+/// (one the devices stage moved there, or one found by its drawing on the view and put there by
+/// its fit). A kind the view doesn't show, or a spot where it shows none, keeps the overall plan's
+/// device: a plan registered as another's enlarged view never takes a whole sheet's devices with
+/// it. Counted by sheet and kind.
+pub(super) fn enlarged_copies(job: &mut GuidedJob, views: &[EnlargedCopyView], typical: &TypicalMarks, upf: f64, out: &mut PlanSymbols) {
+    if views.is_empty() || out.added.is_empty() {
+        return;
+    }
+    let tol = ENLARGED_COPY_FT * upf;
+    let near = |a: &[f64; 2], b: &[f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= tol;
+    // (the device left out: the one it is, its kind)
+    let mut gone: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    // Each view's devices on its overall plan: (kind, where, handle).
+    let mut shown: Vec<Vec<(String, [f64; 2], String)>> = vec![Vec::new(); views.len()];
+    for (v, list) in views.iter().zip(shown.iter_mut()) {
+        let own = |sheet: &str| cadaddy_mepfix::printlinks::norm_sheet(sheet.split('/').next().unwrap_or(sheet)) == v.sheet;
+        // The view's devices the devices stage read and moved onto the overall plan.
+        for dv in job.devices.iter().chain(typical.added.iter()).filter(|dv| own(&dv.sheet) && v.covers(&v.overall, dv.at)) {
+            list.push((super::unitmarks::kind_of(dv), dv.at, dv.handle.clone()));
+        }
+        for dv in &out.added {
+            if let Some(at) = v.place(&dv.sheet, dv.at) {
+                list.push((super::unitmarks::kind_of(dv), at, dv.handle.clone()));
+            }
+        }
+    }
+    for (i, dv) in out.added.iter().enumerate() {
+        let kind = super::unitmarks::kind_of(dv);
+        let gap = |at: &[f64; 2]| (at[0] - dv.at[0]).hypot(at[1] - dv.at[1]);
+        let of = views
+            .iter()
+            .zip(&shown)
+            .filter(|(v, _)| v.covers(&dv.sheet, dv.at))
+            .flat_map(|(_, list)| list.iter())
+            .filter(|(k, at, h)| copy_kinds(k, &kind) && *h != dv.handle && near(at, &dv.at))
+            .min_by(|a, b| gap(&a.1).total_cmp(&gap(&b.1)));
+        if let Some((_, _, h)) = of {
+            gone.insert(i, (h.clone(), kind));
+        }
+    }
+    if gone.is_empty() {
+        return;
+    }
+    for (i, (of, kind)) in &gone {
+        let Some(dv) = out.added.get(*i) else { continue };
+        let why = format!("an enlarged plan shows this {kind} at its spot: the overall plan's copy on {} is left out", dv.sheet);
+        fate(job, &dv.handle, MarkFate::duplicate(kind, of, &why));
+        out.enlarged_authority += 1;
+        *out.enlarged_by.entry(format!("{kind} on {}", dv.sheet)).or_default() += 1;
+        if let Some(c) = out.report.by_sheet.get_mut(&dv.sheet) {
+            c[1] = c[1].saturating_sub(1);
+        }
+    }
+    let mut i = 0usize;
+    out.added.retain(|_| {
+        let keep = !gone.contains_key(&i);
+        i += 1;
+        keep
+    });
 }
 
 /// A device read already on a sheet, as [`plan_symbols`] matches its copies to it: where it is,
@@ -3373,8 +3472,14 @@ pub(super) fn plan_symbols(
     let disciplines = super::symtable::plan_disciplines();
     let fire_alarm = fire_alarm_sheets(job);
     let sheet_numbers = job_sheet_numbers(job);
-    let read_handles: BTreeSet<String> = job.devices.iter().map(|dv| dv.handle.to_ascii_uppercase()).filter(|h| !h.is_empty()).collect();
+    // The devices stage's decisions stand (Q6920): the devices it kept and the overall plans'
+    // copies of an enlarged view's it left out are read already, by their symbols and their spots.
+    let read_handles: BTreeSet<String> =
+        job.devices.iter().chain(&job.enlarged_left_out).map(|dv| dv.handle.to_ascii_uppercase()).filter(|h| !h.is_empty()).collect();
     let mut read: BTreeMap<String, Vec<[f64; 2]>> = BTreeMap::new();
+    for dv in &job.enlarged_left_out {
+        read.entry(sheet_key(&dv.sheet)).or_default().push(dv.at);
+    }
     // The devices read already, by sheet: where each is, its mark and its kind, and whether a
     // copy found by its drawing was taken for it.
     let mut read_marks: BTreeMap<String, Vec<ReadMark>> = BTreeMap::new();
@@ -3397,7 +3502,7 @@ pub(super) fn plan_symbols(
     let mut hits_by_entry: BTreeMap<usize, usize> = BTreeMap::new();
     let mut done: BTreeSet<String> = BTreeSet::new();
     let refs = job_sheet_refs(job);
-    let authority = enlarged_authority_boundaries(job);
+    let authority = enlarged_copy_views(job);
     // Each sheet once, whole (a sheet of several views is a region per view).
     for sh in refs.iter().map(|r| super::printmep::SheetRef { view: None, ..r.clone() }) {
         let sh = &sh;
@@ -3417,9 +3522,7 @@ pub(super) fn plan_symbols(
         }
         out.sheets += 1;
         let low_voltage_plan = super::doc_objects::trade_of_discipline(&discipline) == "low voltage";
-        // The enlarged plans' boundaries on this sheet, where it is their overall plan.
         let here = cadaddy_mepfix::printlinks::norm_sheet(&number);
-        let enlarged_here: Vec<[f64; 4]> = authority.iter().filter(|(s, _)| *s == here).map(|(_, b)| *b).collect();
         let sub = super::printmep::sheet_drawing(d, sh);
         let texts = cadaddy_mepfix::sheet_facts::texts(&sub);
         let region = job.sheet_regions.iter().find(|r| sheet_key(&r.number) == key);
@@ -3431,14 +3534,31 @@ pub(super) fn plan_symbols(
         // Its views that draw no devices in the building (a detail, a schedule, a riser), when
         // they are a part of the sheet.
         let sheet_area = ((sh.rect[2] - sh.rect[0]) * (sh.rect[3] - sh.rect[1])).abs();
+        let mut not_plan: Vec<[f64; 4]> = Vec::new();
         for v in cadaddy_mepfix::sheet_facts::view_titles(&sub, &texts) {
             if let Some(r) = v.region
                 && super::symtable::not_a_plan_view(&v.title)
                 && ((r[2] - r[0]) * (r[3] - r[1])).abs() < NOT_PLAN_VIEW_SHARE * sheet_area
             {
-                exclude.push(r);
+                not_plan.push(r);
             }
         }
+        // The registered enlarged views of this sheet outside the part of it read (Q6873: a plan
+        // sheet read in its overall plan's view only, beside it a detail of a part of the floor at
+        // a larger scale that the overall plan calls out): searched too, their copies placed by the
+        // view's fit.
+        let within = |r: &[f64; 4], a: &[f64; 4]| {
+            let w = (r[2].min(a[2]) - r[0].max(a[0])).max(0.0) * (r[3].min(a[3]) - r[1].max(a[1])).max(0.0);
+            w >= 0.5 * ((r[2] - r[0]) * (r[3] - r[1])).abs()
+        };
+        // (Its title may call it a detail: it is a plan of that part all the same.)
+        let reaches: Vec<[f64; 4]> =
+            authority.iter().filter(|v| v.sheet == here && v.fit.is_some()).filter_map(|v| v.reach).take(MAX_EXTRA_VIEWS).collect();
+        let overlaps = |r: &[f64; 4], a: &[f64; 4]| r[0] < a[2] && a[0] < r[2] && r[1] < a[3] && a[1] < r[3];
+        not_plan.retain(|r| !reaches.iter().any(|x| overlaps(r, x)));
+        let extra: Vec<[f64; 4]> = reaches.iter().copied().filter(|r| !within(r, &area)).collect();
+        let extra_exclude: Vec<[f64; 4]> = exclude.iter().chain(&not_plan).copied().collect();
+        exclude.extend(not_plan);
         let mut pieces: Vec<(super::unitmarks::Piece, u64)> = Vec::new();
         // Its rings (a circle, or a round outline of short sides), for the library's forms (Q6707).
         let mut rings: Vec<(cadaddy_geom::Vec2, f64, u64)> = Vec::new();
@@ -3482,7 +3602,7 @@ pub(super) fn plan_symbols(
             lettering_h: heights.get(heights.len() / 2).copied(),
             width: sh.rect[2] - sh.rect[0],
         };
-        let scene = super::symtable::SheetScene {
+        let mut scene = super::symtable::SheetScene {
             pieces,
             rings,
             texts,
@@ -3493,11 +3613,25 @@ pub(super) fn plan_symbols(
             low_voltage_plan,
             tags: symbol_lettering(sub.model.iter().map(|e| &**e)),
         };
-        let found = super::symtable::search(&table, &scene);
+        let mut found = super::symtable::search(&table, &scene);
+        if !extra.is_empty() {
+            let (main_area, main_exclude) = (scene.area, std::mem::replace(&mut scene.exclude, extra_exclude));
+            let inside = |r: &[f64; 4], p: cadaddy_geom::Vec2| p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3];
+            for r in &extra {
+                scene.area = *r;
+                let more = super::symtable::search(&table, &scene);
+                out.uncued += more.uncued;
+                found.hits.extend(more.hits.into_iter().filter(|h| !inside(&main_area, h.at)));
+            }
+            scene.area = main_area;
+            scene.exclude = main_exclude;
+        }
         out.uncued += found.uncued;
         let counts = out.report.by_sheet.entry(number.clone()).or_default();
         counts[0] += found.hits.len();
         let mut circuits_taken: BTreeSet<usize> = BTreeSet::new();
+        // The copies taken on this sheet so far: where, and the objects drawing them.
+        let mut taken_here: Vec<([f64; 2], Vec<u64>)> = Vec::new();
         // The luminaire schedule's marks printed with the shared library's copies (a low-voltage
         // plan draws low-voltage devices: a letter by its outlet is the outlet's).
         let marked =
@@ -3517,15 +3651,21 @@ pub(super) fn plan_symbols(
                 continue;
             }
             let at = [hit.at.x, hit.at.y];
-            // Inside an enlarged plan's boundary on its overall plan the enlarged plan is the
-            // authority: its devices were moved there and the overall plan's own copies left out
-            // (the devices stage), so a copy found there is one of those, read already (Q6767).
-            if enlarged_here.iter().any(|b| at[0] >= b[0] && at[0] <= b[2] && at[1] >= b[1] && at[1] <= b[3]) {
-                out.enlarged_authority += 1;
-                continue;
-            }
             let reach = hit.size.max(1e-9);
-            if read.get(&key).is_some_and(|v| v.iter().any(|p| (p[0] - at[0]).hypot(p[1] - at[1]) <= reach)) {
+            let near = |p: &[f64; 2]| (p[0] - at[0]).hypot(p[1] - at[1]) <= reach;
+            // Inside a registered enlarged view (Q6873) a device read there is this copy only when
+            // it is of its kind (the view prints equipment tags and notes by its receptacles), and a
+            // copy taken already is this one only when it is about here and drawn by the same
+            // objects (the view draws two receptacles side by side, nearly touching; the import may
+            // keep a few symbols in one block).
+            let in_view = reaches.iter().any(|x| at[0] >= x[0] && at[0] <= x[2] && at[1] >= x[1] && at[1] <= x[3]);
+            let read_here = if in_view {
+                taken_here.iter().any(|(p, hs)| near(p) && hit.handles.iter().any(|h| hs.contains(h)))
+                    || read_marks.get(&key).is_some_and(|v| v.iter().any(|m| same_symbol_kind(&m.kind, &e.kind) && near(&m.at)))
+            } else {
+                read.get(&key).is_some_and(|v| v.iter().any(near))
+            };
+            if read_here {
                 out.read_already += 1;
                 continue;
             }
@@ -3585,6 +3725,7 @@ pub(super) fn plan_symbols(
                 continue;
             }
             read.entry(key.clone()).or_default().push(at);
+            taken_here.push((at, hit.handles.clone()));
             if typed.is_some() {
                 out.by_schedule_mark += 1;
             }
@@ -3692,6 +3833,7 @@ pub(super) fn plan_symbols(
             }
         }
     }
+    enlarged_copies(job, &authority, typical, 12.0 * super::perceive::units_per_inch(d), &mut out);
     // The legend rows no plan draws.
     for (i, e) in table.entries.iter().enumerate() {
         if e.origin == "legend" && !e.off && !hits_by_entry.contains_key(&i) {
