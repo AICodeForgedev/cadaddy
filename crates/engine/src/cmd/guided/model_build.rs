@@ -1676,7 +1676,17 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
     // The plumbing fixtures the plumbing plans tag (named by the set's fixture schedule) go in
     // with the devices: placed by their sheets the same way. The schedule may be on any trade's
     // sheet. What was found, for the finding when piped floors get no fixtures.
-    let (found_schedule, schedule_pages) = find_plumbing_schedule(s.doc()?, job);
+    let (found_schedule, schedule_pages, listed) = super::plumbing_runs::find_plumbing_schedule_added(s.doc()?, job);
+    if let Some((_, _, sheet)) = &found_schedule
+        && !listed.is_empty()
+    {
+        let said: Vec<String> = listed.iter().take(50).map(|f| format!("{} {} ({} {})", f.tag, f.fixture, f.sheet, f.title)).collect();
+        progress_line(&format!(
+            "  plumbing fixture schedule on {sheet}: rows it has none for, named by the plumbing sheets' fixture tables: {} [{}]",
+            listed.len(),
+            said.join("; ")
+        ));
+    }
     // The rough-in table beside it: what sizes a fixture's waste and vent filled in.
     let rough_in = found_schedule.as_ref().map(|(_, page, _)| rough_in_table(job, page)).unwrap_or_default();
     // read off a picture (a schedule printed as an image, Q6895): its fixtures say so

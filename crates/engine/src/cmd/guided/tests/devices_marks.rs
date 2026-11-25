@@ -3761,3 +3761,47 @@ fn one_equipment_connection_per_mark_and_spot_across_sheets() {
         "the electrical copy's place, the other's circuit"
     );
 }
+
+/// Q6894: a plumbing plan's pipe line labels (`FW` in a filtered water line's breaks, `GW` along a
+/// grease waste line) are no fixtures, though the plumbing legend lists them (`FW  FILTERED WATER
+/// PIPING`, `GW  GREASE WASTE`) and that legend's rows otherwise type plumbing fixtures. A mark the
+/// legend makes a fixture (`EWF`) still is one; an electrical plan's same letters are not judged
+/// by the pipe codes.
+#[test]
+fn a_plumbing_plans_pipe_line_labels_are_no_fixtures() {
+    use cadaddy_mepfix::device_types::{Legend, LegendRow};
+    let mut s = crate::Session::new();
+    let mut job = GuidedJob::new("/nonexistent/prints", JobGoal::Takeoff);
+    job.sheets = Some(json!({"sheets": [
+        {"number": "QP-1", "discipline": "P", "sheet_type": "plan", "level": "1"},
+        {"number": "QP-0", "discipline": "P", "sheet_type": "schedule", "title": "PLUMBING LEGEND AND SCHEDULES"}
+    ]}));
+    job.sheets_loaded = true;
+    let lo = s.doc().map_or(0, |d| d.handseed);
+    let mut marks: Vec<(&str, f64, f64)> = (0..4).map(|i| ("FW", 100.0 + 80.0 * f64::from(i), 300.0)).collect();
+    marks.extend((0..2).map(|i| ("GW", 100.0 + 80.0 * f64::from(i), 500.0)));
+    marks.push(("EWF", 700.0, 700.0));
+    add_sheet(&mut s, &[("PLUMBING SUPPLY PLAN", 500.0, 900.0, 8.0)], &marks);
+    let hi = s.doc().map_or(0, |d| d.handseed);
+    job.sheet_spans.push(SheetSpan { sheet: "QP-1".into(), lo, hi });
+    job.sheet_regions.push(SheetRegion { rect: [0.0, 0.0, 1000.0, 1000.0], ..region("QP-1", "1", "P", "plan", 0.0) });
+    // `GW` listed in words that name no line type: its letters are a pipe system's.
+    let rows: BTreeMap<String, LegendRow> = [("FW", "FILTERED WATER PIPING"), ("GW", "GREASE WASTE"), ("EWF", "ELECTRIC WATER FOUNTAIN")]
+        .iter()
+        .map(|(k, v)| (k.to_string(), LegendRow { table: "PLUMBING SYMBOLS LEGEND".into(), description: v.to_string() }))
+        .collect();
+    let legend = ("QP-0".to_string(), Legend { types: rows.keys().cloned().collect(), regions: Vec::new(), rows, ..Default::default() });
+    let census = device_census(&s, &job, &[], &[legend]);
+    let placed = |tag: &str| census.placed.iter().filter(|d| d.tag == tag).count();
+    assert_eq!((placed("FW"), placed("GW")), (0, 0), "line labels built as devices: {:?}", census.placed);
+    assert_eq!(placed("EWF"), 1, "the legend's fixture: {:?}", census.placed);
+    assert_eq!(census.not_device.get(PIPE_LINE_LABEL_WHY).copied(), Some(6), "{:?}", census.not_device);
+    // The predicate alone: a legend row naming a line type, or a plumbing plan's pipe code with
+    // no row making it a device; never another plan's letters with no line row.
+    let row = |d: &str| LegendRow { table: "PLUMBING SYMBOLS LEGEND".into(), description: d.into() };
+    assert!(pipe_line_label("FW", Some(&row("FILTERED WATER PIPING")), false));
+    assert!(pipe_line_label("GW", None, true));
+    assert!(!pipe_line_label("GW", None, false));
+    assert!(!pipe_line_label("EWF", Some(&row("ELECTRIC WATER FOUNTAIN")), true));
+    assert!(!pipe_line_label("CO", Some(&row("CLEAN OUT")), true));
+}
