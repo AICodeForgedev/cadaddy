@@ -103,15 +103,37 @@ slow as the Mac above at 100k; `cargo xtask corpus synthetic --sizes 100000,5000
 | bridge (default) | 4.66 s | 50.90 s | 10.9x | 5.21 s | 61.74 s | 11.8x |
 | CADaddy's codec (`CADADDY_DWG=native`) | 8.07 s | 35.39 s | 4.4x | 5.22 s | 25.69 s | 4.9x |
 
-The codec grows about linearly. The bridge does not: 5x the objects costs about 11x the time. Both
-bridge directions go through acadrust's `extension_dictionary_handle`, which, for a block record with
-no extension dictionary, scans every object in the drawing; the corpus has about one block record per
-ten objects, so the work is block records x objects. Timed inside the bridge, the DWG to DXF step is
-0.7 s read + 2.6 s DXF write at 100k and 3.3 s read + 49 s DXF write at 500k, all of the difference in
-the `BLOCK_RECORD` table; CADaddy's own DXF read and write stay linear (1.8 s to 9.7 s, 1.7 s to 9.3 s).
-That scan is inside acadrust (used unmodified), and the index that would avoid it is not public, so it
-can't be removed from CADaddy's side. The Mac 500k numbers are measured by the Mac gate; the budget
-file now fails `--strict` runs on a 500k/100k ratio over 7 and, on macOS arm64, a 500k bridge open
+The codec grows about linearly; the bridge didn't: 5x the objects cost about 11x the time. Opening
+went through acadrust's `extension_dictionary_handle`, which, for a table record with no extension
+dictionary (most block records: every dimension and anonymous block has one), scans every object in
+the drawing: block records x objects, all of it in the DXF writer's `BLOCK_RECORD` table.
+
+Since Q6858 the bridge answers that question for every table record before the DXF writer asks
+(`answer_record_dictionaries` in `crates/dwg`: one pass over the objects, and a handle that is not in
+the file for each record without a dictionary, which the writer leaves out as it does any such
+handle). The DXF is the same byte for byte (checked on 379 DWG files of acadrust's and CADaddy's
+test sets, and by `records_answered_ahead_write_the_same_dxf`). Saving gives an INSERT's attributes
+their entity mode before acadrust's DWG writer searches the block records for their owner
+(`attribute_entity_modes`; the DWG is the same byte for byte, 372 files).
+`crates/dwg/tests/open_scaling.rs` fails on a conversion that grows faster than the drawing.
+
+After it, on a second Linux x86-64 build server (release, seed 1,
+`cargo xtask corpus synthetic --sizes 100000,250000,500000 --seed 1 --strict`):
+
+| | 100k save | 500k save | ratio | 100k open | 500k open | ratio |
+|---|---|---|---|---|---|---|
+| bridge before | 3.18 s | 30.16 s | 9.5x | 3.60 s | 37.90 s | 10.5x |
+| bridge (default) | 2.92 s | 23.34 s | 8.0x | 2.66 s | 13.23 s | 5.0x |
+| CADaddy's codec (`CADADDY_DWG=native`) | 5.20 s | 26.39 s | 5.1x | 3.76 s | 18.70 s | 5.0x |
+
+Opening through the bridge is now linear and faster than the codec at 500k. Saving still isn't:
+acadrust 0.6.5's DWG writer finds each entity's mode by searching the block records for its owner
+whenever the entity doesn't carry one, and its BLOCK/ENDBLK markers, SEQENDs and polyline vertices
+never do (it builds them as it writes, out of CADaddy's reach), so the save is still markers and
+SEQENDs x block records: `--strict` flags the bridge save (8.0x). acadrust 0.6.7 looks the mode up
+once per owner ("Entity mode is looked up once per owner"); moving to it (0.6.7 changes some APIs and
+angle and name handling) removes the rest. The Mac 500k numbers are measured by the Mac gate; the
+budget file fails `--strict` runs on a 500k/100k ratio over 7 and, on macOS arm64, a 500k bridge open
 over 15 s.
 
 The target (a 500k-object plan opens and saves in under 3 s) isn't met by either yet. The codec's next
