@@ -972,6 +972,76 @@ fn props_of(pl: &Placement, sp: &BuildingSpec, mut ps: Props) -> Props {
 }
 
 /// Make sure the element's layer is there (on: a piece placed by hand is meant to be seen).
+/// Lay a placement out as a family of the rules data: its shape, part, layer and basis.
+fn adopt(pl: &mut Placement, fam: &Family) {
+    pl.family = fam.family.clone();
+    pl.shape = fam.shape.clone();
+    pl.part = fam.part.clone();
+    pl.trade = fam.trade.clone();
+    pl.atom = fam.atom.clone();
+    pl.element = fam.element.clone();
+    pl.layer = fam.layer.clone();
+    pl.rule_basis = fam.basis.clone();
+}
+
+/// What a name says a piece is: a run piece that goes in with mep.add, or a family of the rules data.
+enum Named<'a> {
+    Mep,
+    Family(&'a Family),
+}
+
+fn named_as<'a>(r: &'a Rules, words: &str) -> Option<Named<'a>> {
+    if r.is_mep(words) {
+        return Some(Named::Mep);
+    }
+    r.family(words).map(Named::Family)
+}
+
+/// The name a type starts with (`Cleanout C-1`, `Floor Drain FD-3`, `Register R-2`): the longest
+/// of its first one to three words the rules data names, and those words.
+fn type_leader<'a>(r: &'a Rules, ty: &str) -> Option<(String, Named<'a>)> {
+    let n = norm(ty);
+    let w: Vec<&str> = n.split(' ').take(3).collect();
+    (1..=w.len()).rev().find_map(|k| {
+        let lead = w.get(..k)?.join(" ");
+        named_as(r, &lead).map(|x| (lead, x))
+    })
+}
+
+/// Q6921: the kind a call names (else, for a family asked for by an alias, the name its type
+/// starts with) says what the piece is, and an alias never outranks it. `fixture` is the light's
+/// alias, so a cleanout or drain asked for as one is a plumbing fixture, and an air terminal asked
+/// for as one is refused like `family: air_terminal`. A family named by its own name (or an
+/// edit) with a kind of another family is an error, never a silent piece of the wrong trade. Only
+/// pieces placed at a point are compared, and only families that are different things (another
+/// part or another element); a kind of the same thing (a chair as furniture) stays a kind.
+fn named_family(cmd: &str, r: &Rules, pl: &mut Placement, fresh: bool, kind: Option<&str>, ty: Option<&str>) -> Result<()> {
+    let Some(cur) = r.family(&pl.family).cloned() else { return Ok(()) };
+    if cur.shape != "point" {
+        return Ok(());
+    }
+    let by_alias = fresh && norm(&pl.asked) != norm(&cur.family);
+    let named = match (kind, ty) {
+        (Some(k), _) => named_as(r, k).map(|n| (format!("kind {k:?}"), norm(k), n)),
+        (None, Some(t)) if by_alias => type_leader(r, t).map(|(w, n)| (format!("type {t:?}"), w, n)),
+        _ => None,
+    };
+    let Some((what, word, n)) = named else { return Ok(()) };
+    let asked = if pl.asked.is_empty() { pl.family.clone() } else { pl.asked.clone() };
+    match n {
+        Named::Mep => Err(bad(cmd, format!("family {asked:?} is a {}; {what} names {word:?}: {}", cur.family, r.mep.use_))),
+        Named::Family(f) if f.family == cur.family || f.shape != cur.shape || (f.part == cur.part && f.element == cur.element) => Ok(()),
+        Named::Family(f) if by_alias => {
+            adopt(pl, f);
+            if kind.is_none() {
+                pl.kind = word.replace(' ', "_");
+            }
+            Ok(())
+        }
+        Named::Family(f) => Err(bad(cmd, format!("family {asked:?} is a {}; {what} is a {}: use family {}", cur.family, f.family, f.family))),
+    }
+}
+
 fn ensure_layer(d: &mut Drawing, name: &str) {
     if d.layer(name).is_none() {
         d.ensure_layer(name);
@@ -995,16 +1065,7 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
         }
         pl.asked = asked.clone();
         match r.family(&asked) {
-            Some(fam) => {
-                pl.family = fam.family.clone();
-                pl.shape = fam.shape.clone();
-                pl.part = fam.part.clone();
-                pl.trade = fam.trade.clone();
-                pl.atom = fam.atom.clone();
-                pl.element = fam.element.clone();
-                pl.layer = fam.layer.clone();
-                pl.rule_basis = fam.basis.clone();
-            }
+            Some(fam) => adopt(&mut pl, fam),
             None => {
                 let slug: String = norm(&asked).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(40).collect();
                 let slug = slug.trim_matches('_').to_string();
@@ -1099,12 +1160,16 @@ fn resolve(cmd: &str, s: &Session, sp: &BuildingSpec, p: &Value, mut pl: Placeme
         pl.rotation_deg = a.rem_euclid(360.0);
     }
     // What: type, kind, tag, properties.
-    if let Some(t) = text(cmd, p, "type")? {
-        pl.ty = t;
+    let ty_given = text(cmd, p, "type")?;
+    if let Some(t) = &ty_given {
+        pl.ty = t.clone();
     }
-    if let Some(k) = text(cmd, p, "kind")?.filter(|k| !k.is_empty()) {
-        pl.kind = norm(&k).replace(' ', "_");
+    let kind_given = text(cmd, p, "kind")?.filter(|k| !k.is_empty());
+    if let Some(k) = &kind_given {
+        pl.kind = norm(k).replace(' ', "_");
     }
+    named_family(cmd, &r, &mut pl, fresh, kind_given.as_deref(), ty_given.as_deref())?;
+    let fam = r.family(&pl.family).cloned();
     if fam.as_ref().is_some_and(|fm| fm.atom_from_kind) && !pl.kind.is_empty() && pl.kind != pl.family {
         pl.atom = pl.kind.chars().take(MAX_KEY).collect();
     }

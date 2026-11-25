@@ -496,3 +496,53 @@ fn built_walls_of_a_type_no_wall_mark_names_are_taken_off() {
     assert!((shaft_lf["qty"].as_f64().unwrap_or(0.0) - 20.0).abs() < 0.5, "{shaft_lf}");
     assert!(shaft_lf["item"].as_str().unwrap_or_default().contains("Shaft"), "{shaft_lf}");
 }
+
+/// Q6921: an alias family (`fixture`, the light's) never outranks the kind or type a call names.
+/// A cleanout, drain or sump asked for as a `fixture` is a plumbing fixture; an air terminal named
+/// by its kind or type is refused like `family: air_terminal` (it goes in with mep.add); a family
+/// named by its own name with a kind of another family is an error, never a silent light.
+#[test]
+fn an_alias_family_never_overrides_the_kind_or_type_named() {
+    let mut s = built();
+    let base = |extra: Value| {
+        let mut p = json!({"family": "fixture", "level": "L1", "unit": "in", "at": [60, 60], "size_in": [4, 2, 4], "elevation_ft": 1.33});
+        if let (Some(o), Some(x)) = (p.as_object_mut(), extra.as_object()) {
+            o.extend(x.clone());
+        }
+        p
+    };
+    for (extra, kind) in [
+        (json!({"type": "Cleanout C-1", "kind": "cleanout"}), "cleanout"),
+        (json!({"kind": "trench_drain"}), "trench_drain"),
+        (json!({"kind": "Sump Basin"}), "sump_basin"),
+        (json!({"type": "Floor Drain FD-3"}), "floor_drain"),
+    ] {
+        let r = s.execute("element.add", &base(extra.clone())).unwrap_or_else(|e| panic!("{extra}: {e}"));
+        let el = &r["element"];
+        assert_eq!(el["family"], "plumbing_fixture", "{extra}: {el}");
+        assert_eq!(el["kind"], kind, "{extra}: {el}");
+        let h = el["handle"].as_str().unwrap_or_default().to_string();
+        let e = entity(&s, &h).expect("placed");
+        assert_ne!(e.common.layer.as_str(), "3D-Lights", "{extra}");
+        assert_ne!(prop(&s, &h, "kind"), "light_fixture", "{extra}");
+    }
+    // Air terminals: by kind or by type, through the alias, refused with the mep.add pointer.
+    for extra in [json!({"kind": "air_terminal", "type": "Register R-2"}), json!({"type": "Register R-2"}), json!({"kind": "diffuser"})] {
+        let e = s.execute("element.add", &base(extra.clone())).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("mep.add"), "{extra}: {e:?}");
+    }
+    // A family by its own name and a kind of another family: an error that names the right one.
+    let mut p = base(json!({"kind": "cleanout"}));
+    p["family"] = json!("light");
+    let e = s.execute("element.add", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("plumbing_fixture"), "{e:?}");
+    // A light asked for as a fixture is still a light; a light's own kind keeps it one.
+    for extra in [json!({}), json!({"kind": "luminaire", "type": "Type A 2x2"}), json!({"type": "Fixture B"})] {
+        let r = s.execute("element.add", &base(extra.clone())).unwrap_or_else(|e| panic!("{extra}: {e}"));
+        assert_eq!(r["element"]["family"], "light", "{extra}");
+    }
+    // An edit can't turn a placed light into a cleanout by its kind.
+    let r = s.execute("element.add", &base(json!({}))).expect("light");
+    let h = r["element"]["handle"].as_str().unwrap_or_default().to_string();
+    assert!(s.execute("element.edit", &json!({"handle": h, "kind": "cleanout"})).is_err());
+}
