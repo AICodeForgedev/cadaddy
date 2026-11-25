@@ -1005,6 +1005,8 @@ pub fn rule_size_of(kind: &str) -> Option<[f64; 3]> {
         "electric_heater" => [2.0, 0.5, 1.5],
         "air_curtain" => [4.0, 1.0, 1.0],
         "air_conditioning_unit" => [3.0, 3.0, 3.0],
+        // A wall control's cover plate (a thermostat, a space sensor), Q6897.
+        "thermostat" | "space_sensor" | "humidistat" | "co2_sensor" | "control" => [0.375, 0.125, 0.375],
         MECHANICAL_EQUIPMENT => [3.0, 3.0, 3.0],
         _ => return None,
     })

@@ -462,6 +462,12 @@
       "basis": "trade practice: where the plan and the panel schedule disagree on a circuit's conductors the field pulls the larger (never under what either document or the length table asks), the smaller kept as the design value and the difference listed for the engineer"
     },
     {
+      "id": "M-ROOF-UNIT",
+      "trade": "mechanical",
+      "fills": "where a rooftop unit goes when a floor plan tags it (its mark, equipment.rooftop_marks, or its schedule row's location says the roof): the roof plan's unit when the roof plan places it, else on the roof over the spot the floor plan tags; the floor plan's tag is its duct drop (or its sensor), never a unit on that floor; its drops from the floor's drawn ducts ending at the tag up through the roof to the unit's curb, at the drawn duct's size",
+      "basis": "trade practice: a rooftop unit stands on its curb on the roof over the supply and return drops it feeds; a floor's mechanical plan prints the unit's tag at its drops (or by the space sensor that runs it) to say which unit serves them, and the field sets the unit on the roof, the drops rising from the ceiling ducts through the roof into its curb; alternative: the roof plan's place for it, where a roof plan that lines up draws it"
+    },
+    {
       "id": "M-ROOF-CURB",
       "trade": "mechanical",
       "fills": "the roof curb a ducted rooftop unit (an outdoor air unit, a packaged rooftop unit, an air handler, an energy recovery unit, a roof exhaust fan) stands on where the schedule and plans give none (numbers: default_size_in, the curb's height above the roof; sizes: by the unit's kind or schedule words)",
@@ -539,7 +545,8 @@
         {"kinds": ["air_curtain"], "at": "floor", "bottom_in": 90.0, "height_in": 12.0, "basis": "an air curtain is on the wall over its door's head, its top at the ceiling at most"},
         {"kinds": ["duct_heater"], "at": "above_ceiling", "gap_in": 6.0, "height_in": 12.0, "basis": "a duct heater is in its duct above the ceiling, its control panel reachable"},
         {"kinds": ["electric_heater"], "words": ["CEILING"], "at": "above_ceiling", "height_in": 6.0, "basis": "a ceiling heater is recessed in the ceiling, its body above it"},
-        {"kinds": ["electric_heater"], "at": "floor", "bottom_in": 12.0, "height_in": 20.0, "basis": "an electric wall heater is recessed in its wall low over the floor"}
+        {"kinds": ["electric_heater"], "at": "floor", "bottom_in": 12.0, "height_in": 20.0, "basis": "an electric wall heater is recessed in its wall low over the floor"},
+        {"kinds": ["thermostat", "space_sensor", "humidistat", "co2_sensor", "control"], "at": "floor", "bottom_in": 44.0, "height_in": 4.0, "basis": "a room thermostat or sensor is on its wall, its top at 48 in over the floor (ICC A117.1 / 2010 ADA Standards 308: operable parts within reach); a plan note's or the schedule's height governs"}
       ]
     },
     {

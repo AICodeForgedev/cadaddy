@@ -1466,6 +1466,27 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                         merged.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
                     ));
                 }
+                // A rooftop unit a floor plan tags (at its duct drop, by its sensor) is on the roof,
+                // never on the floor below: the roof's unit kept, else moved over the tag, its drops
+                // built from the floor's drawn ducts (Q6897).
+                let roof_units = crate::cmd::roofunits::to_roof(&mut sp, &found.rows);
+                if !roof_units.is_empty() {
+                    progress_line(&format!("  rooftop units the floor plans tag: {}", roof_units.to_json()));
+                    if !roof_units.moved.is_empty() {
+                        job.add_finding(
+                            StageName::BimBuild,
+                            &format!("{} rooftop unit(s) only a floor plan tags, set on the roof over the tag", roof_units.moved.len()),
+                            &format!(
+                                "a rooftop unit stands on the roof over the drops its floor plan tags (M-ROOF-UNIT); no roof plan places these, so each is on the roof over its floor tag (inferred): {}",
+                                roof_units.moved.iter().take(20).cloned().collect::<Vec<_>>().join("; ")
+                            ),
+                            1,
+                            vec!["Check each unit's place on the roof plan".into()],
+                            None,
+                            false,
+                        );
+                    }
+                }
                 // The equipment built some other way (a typical room's stamped fan) that a
                 // schedule row lists or whose kind's row serves its room: that row's type and
                 // data on it (Q6316).

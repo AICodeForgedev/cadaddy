@@ -260,6 +260,7 @@ pub(crate) mod revcurrency;
 pub mod revise3d;
 pub(crate) mod rhai_cmd;
 pub(crate) mod risercut;
+pub(crate) mod roofunits;
 pub mod rooms3d;
 pub(crate) mod runtidy;
 pub mod sheetanswers;
