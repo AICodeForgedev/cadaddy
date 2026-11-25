@@ -1080,6 +1080,7 @@ struct ServicesLog {
     none: BTreeSet<String>,
     added: BTreeSet<String>,
     kept: BTreeSet<String>,
+    storm: BTreeSet<String>,
     fixtures_by_row: usize,
     fixtures_by_kind: usize,
 }
@@ -1097,6 +1098,9 @@ impl ServicesLog {
             self.fixtures_by_kind += 1;
             self.by_kind.insert(tag.clone());
         }
+        if s.storm {
+            self.storm.insert(tag.clone());
+        }
         for (set, lines) in [(&mut self.none, &s.none), (&mut self.added, &s.added), (&mut self.kept, &s.kept)] {
             set.extend(lines.iter().map(|l| format!("{tag} {l}")));
         }
@@ -1104,13 +1108,15 @@ impl ServicesLog {
 
     fn to_json(&self) -> Value {
         let list = |s: &BTreeSet<String>| s.iter().take(MAX_SERVICES_LISTED).cloned().collect::<Vec<_>>();
-        let (basis, kept_basis) = super::plumbing::fixture_services_basis();
+        let (basis, kept_basis, storm_basis) = super::plumbing::fixture_services_basis();
         json!({
             "by_schedule_row": {"fixtures": self.fixtures_by_row, "tags": list(&self.by_row)},
             "by_kind_no_row_connections": {"fixtures": self.fixtures_by_kind, "tags": list(&self.by_kind)},
             "no_connection_blank_cell": list(&self.none),
             "added_by_row": list(&self.added),
             "kept_by_code_blank_cell": list(&self.kept),
+            "drain_to_storm": list(&self.storm),
+            "storm_basis": storm_basis,
             "basis": basis,
             "kept_basis": kept_basis,
         })
