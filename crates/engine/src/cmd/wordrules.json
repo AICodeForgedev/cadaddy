@@ -2423,16 +2423,7 @@
      "value": "exhaust_fan",
      "any": [
       "EF-",
-      "EF ",
-      "KEF-",
-      "KEF "
-     ]
-    },
-    {
-     "value": "outdoor_air_unit",
-     "any": [
-      "OAU",
-      "DOAS"
+      "EF "
      ]
     },
     {

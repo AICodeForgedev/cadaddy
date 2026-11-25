@@ -105,11 +105,10 @@ pub(crate) fn rooftop(e: &MepEquipment, rows: &[Scheduled]) -> bool {
     let key = cadaddy_mepfix::duct_reader::mark_key(&e.tag);
     let row = rows.iter().find(|r| !r.tag.trim().is_empty() && cadaddy_mepfix::duct_reader::mark_key(&r.tag) == key);
     let place = format!("{} {}", row.map(|r| place_words(&r.properties)).unwrap_or_default(), place_words(&e.properties));
-    let words = |list: &str| cadaddy_mepfix::wordrules::words(list).iter().any(|w| has_word(&place, w));
-    if words("equipment.rooftop_words") {
+    if cadaddy_mepfix::wordrules::words("equipment.rooftop_words").iter().any(|w| has_word(&place, w)) {
         return true;
     }
-    if words("equipment.indoor_words") {
+    if cadaddy_mepfix::wordrules::words("equipment.indoor_words").iter().any(|w| has_word(&place, w)) {
         return false;
     }
     let l = letters(&e.tag);
@@ -124,6 +123,13 @@ fn roof_over(sp: &BuildingSpec, level: &str) -> Option<String> {
         .filter(|l| super::schedequip::is_roof(&l.name) && !l.name.eq_ignore_ascii_case(level) && (!at.is_finite() || l.elevation_ft >= at))
         .min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft))
         .map(|l| l.name.clone())
+}
+
+/// Whether a drawn duct of `system` can be a drop of a unit of `kind`: an exhaust fan's are its
+/// exhaust (or an unnamed duct), any other unit's never an exhaust duct.
+fn serves(kind: &str, system: &str) -> bool {
+    let exhaust = system.eq_ignore_ascii_case("EA");
+    if matches!(kind, "exhaust_fan" | "fan") { exhaust || !["SA", "RA", "OA"].iter().any(|s| system.eq_ignore_ascii_case(s)) } else { !exhaust }
 }
 
 fn centre(e: &MepEquipment) -> [f64; 2] {
@@ -156,13 +162,34 @@ fn roof_copy_over(sp: &BuildingSpec, e: &MepEquipment, roof: &str, upf: f64) -> 
     })
 }
 
+/// The marks ([`cadaddy_mepfix::duct_reader::mark_key`]) of the units the roof plans read,
+/// whether or not their sheet could be put onto the roof's plan: taken before the placing.
+pub(crate) fn roof_marks(equipment: &[MepEquipment]) -> BTreeSet<String> {
+    equipment
+        .iter()
+        .take(MAX_UNITS)
+        .filter(|e| super::schedequip::is_roof(&e.level) && movable(&e.kind) && !e.tag.trim().is_empty())
+        .map(|e| cadaddy_mepfix::duct_reader::mark_key(&e.tag))
+        .collect()
+}
+
 /// The rooftop units the floor plans tag, onto the roof (see the module doc); the drops from the
-/// floors' drawn ducts to them. `rows`: the schedules' rows (a unit's location).
-pub(crate) fn to_roof(sp: &mut BuildingSpec, rows: &[Scheduled]) -> RoofUnits {
+/// floors' drawn ducts to them. `rows`: the schedules' rows (a unit's location); `roof_read`:
+/// the marks the roof plans read ([`roof_marks`], before their sheets were placed): a tag the
+/// floors print once that the roof plan reads too is the roof's unit, though the roof's reading
+/// could not be placed (its sheet did not line up).
+pub(crate) fn to_roof(sp: &mut BuildingSpec, rows: &[Scheduled], roof_read: &BTreeSet<String>) -> RoofUnits {
     let mut out = RoofUnits::default();
     let upf = if sp.units_per_foot.is_finite() && sp.units_per_foot > 0.0 { sp.units_per_foot } else { 12.0 };
     let rule = provenance::rule(RULE);
     let n = sp.mep.equipment.len().min(MAX_UNITS);
+    // How many times the floors' plans read each mark (a typical room's fan is read in many).
+    let mut on_floors: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for e in sp.mep.equipment.iter().take(n) {
+        if !super::schedequip::is_roof(&e.level) && movable(&e.kind) && !e.tag.trim().is_empty() {
+            *on_floors.entry(cadaddy_mepfix::duct_reader::mark_key(&e.tag)).or_default() += 1;
+        }
+    }
     // The tags each roof level has, by mark.
     let on_roof: BTreeSet<(String, String)> = sp
         .mep
@@ -180,7 +207,8 @@ pub(crate) fn to_roof(sp: &mut BuildingSpec, rows: &[Scheduled]) -> RoofUnits {
         if super::schedequip::is_roof(&e.level) || !movable(&e.kind) || e.tag.trim().is_empty() {
             continue;
         }
-        let up = rooftop(e, rows);
+        let mark = cadaddy_mepfix::duct_reader::mark_key(&e.tag);
+        let up = rooftop(e, rows) || (roof_read.contains(&mark) && on_floors.get(&mark).copied() == Some(1));
         let what = format!("{} ({}, {})", e.tag.trim(), e.level, e.sources.get("sheet").map_or("?", String::as_str));
         let Some(roof) = roof_over(sp, &e.level) else {
             if up {
@@ -269,10 +297,13 @@ pub(crate) fn to_roof(sp: &mut BuildingSpec, rows: &[Scheduled]) -> RoofUnits {
 /// `rule`). None where a riser stands there already.
 fn drops_for(sp: &BuildingSpec, floor: &MepEquipment, roof: &str, rule: &PracticeRule, upf: f64) -> Vec<MepRun> {
     let (Some(lv), Some(rf)) = (sp.level(&floor.level), sp.level(roof)) else { return Vec::new() };
-    let top = rf.elevation_ft - lv.elevation_ft;
-    if !top.is_finite() || top <= 0.0 {
+    let deck = rf.elevation_ft - lv.elevation_ft;
+    if !deck.is_finite() || deck <= 0.0 {
         return Vec::new();
     }
+    // Up through the roof and the unit's curb (M-ROOF-CURB's stock height) into the unit.
+    let curb_ft = provenance::rule("M-ROOF-CURB").default_size_in / 12.0;
+    let curb_ft = if curb_ft.is_finite() && curb_ft > 0.0 { curb_ft } else { 14.0 / 12.0 };
     let ducts: BTreeSet<&str> = sp.mep.systems.iter().filter(|y| y.kind == MepKind::Duct).map(|y| y.name.as_str()).collect();
     let c = centre(floor);
     let half = ((floor.max[0] - floor.min[0]).hypot(floor.max[1] - floor.min[1]) / 2.0).max(0.0);
@@ -280,7 +311,8 @@ fn drops_for(sp: &BuildingSpec, floor: &MepEquipment, roof: &str, rule: &Practic
     // Each system's nearest duct end within reach: (system, distance, run, at the start).
     let mut best: Vec<(String, f64, usize, bool)> = Vec::new();
     for (k, r) in sp.mep.runs.iter().enumerate() {
-        if !r.level.eq_ignore_ascii_case(&floor.level) || !ducts.contains(r.system.as_str()) || r.top_ft.is_some() {
+        if !r.level.eq_ignore_ascii_case(&floor.level) || !ducts.contains(r.system.as_str()) || r.top_ft.is_some() || !serves(&floor.kind, &r.system)
+        {
             continue;
         }
         for (start, p) in [(true, r.points.first()), (false, r.points.last())] {
@@ -312,7 +344,13 @@ fn drops_for(sp: &BuildingSpec, floor: &MepEquipment, roof: &str, rule: &Practic
                 && o.level.eq_ignore_ascii_case(&floor.level)
                 && o.points.first().is_some_and(|q| (q[0] - at[0]).hypot(q[1] - at[1]) <= near)
         });
-        if riser_there || !bottom.is_finite() || *bottom >= top {
+        if riser_there || !bottom.is_finite() || *bottom < 0.0 {
+            continue;
+        }
+        // From the duct's bottom up through the roof deck (or the duct's top, where the drawn duct
+        // is at the deck already) and the curb.
+        let top = deck.max(bottom + r.size_in[1].max(r.size_in[0]).max(0.0) / 12.0) + curb_ft;
+        if !top.is_finite() {
             continue;
         }
         let mut d = r.clone();
@@ -398,7 +436,7 @@ mod tests {
         let mut sp = building();
         sp.mep.equipment.push(unit("RTU-1", "rtu", "Level 1", [100.0, 100.0], "M-1"));
         sp.mep.equipment.push(unit("RTU-1", "rtu", "Roof", [1100.0, 100.0], "M-2"));
-        let got = to_roof(&mut sp, &[]);
+        let got = to_roof(&mut sp, &[], &BTreeSet::new());
         assert_eq!(got.dropped, ["RTU-1 (Level 1, M-1)"]);
         assert!(got.moved.is_empty());
         let units: Vec<(&str, &str)> = sp.mep.equipment.iter().map(|e| (e.tag.as_str(), e.level.as_str())).collect();
@@ -410,7 +448,8 @@ mod tests {
         for r in &risers {
             assert_eq!(r.made, Made::Inferred);
             assert!(r.basis.starts_with(RULE), "{}", r.basis);
-            assert_eq!(r.top_ft, Some(16.0));
+            // Through the 16 ft roof deck and the stock 14 in curb.
+            assert!(r.top_ft.is_some_and(|t| (t - (16.0 + 14.0 / 12.0)).abs() < 1e-9), "{:?}", r.top_ft);
             assert_eq!(r.size_in, [14.0, 10.0]);
             assert!(r.shape_ok());
         }
@@ -428,7 +467,7 @@ mod tests {
         sp.mep.equipment.push(unit("EF-1", "exhaust_fan", "Roof", [1310.0, 300.0], "M-2"));
         sp.mep.equipment.push(unit("EF-2", "exhaust_fan", "Level 1", [300.0, 600.0], "M-1"));
         sp.mep.equipment.push(unit("EF-2", "exhaust_fan", "Roof", [1900.0, 900.0], "M-2"));
-        let got = to_roof(&mut sp, &[]);
+        let got = to_roof(&mut sp, &[], &BTreeSet::new());
         assert_eq!(got.dropped, ["EF-1 (Level 1, M-1)"]);
         let mut units: Vec<(&str, &str)> = sp.mep.equipment.iter().map(|e| (e.tag.as_str(), e.level.as_str())).collect();
         units.sort();
@@ -445,8 +484,8 @@ mod tests {
         sp.mep.equipment.push(unit("EF-1", "exhaust_fan", "Level 1", [300.0, 300.0], "M-1"));
         sp.mep.equipment.push(unit("MAU-1", "ventilation_unit", "Level 1", [500.0, 300.0], "M-1"));
         let mut row = Scheduled { tag: "MAU-1".into(), kind: "ventilation_unit".into(), ..Scheduled::default() };
-        row.properties.insert("LOCATION".into(), "MECH ROOM 104".into());
-        let got = to_roof(&mut sp, &[row]);
+        row.properties.insert("LOCATION".into(), "MECH ROOM B".into());
+        let got = to_roof(&mut sp, &[row], &BTreeSet::new());
         assert_eq!(got.moved, ["KEF-2 (Level 1, M-1)"]);
         let fan = sp.mep.equipment.iter().find(|e| e.tag == "KEF-2").expect("fan");
         assert_eq!(fan.level, "Roof");
@@ -462,9 +501,28 @@ mod tests {
         sp2.levels.insert(1, level("Mezzanine", 10.0, [0.0, 0.0]));
         sp2.mep.equipment.push(unit("RTU-3", "rtu", "Level 1", [100.0, 100.0], "M-1"));
         sp2.mep.equipment.push(unit("RTU-3", "rtu", "Mezzanine", [100.0, 100.0], "M-3"));
-        let got = to_roof(&mut sp2, &[]);
+        let got = to_roof(&mut sp2, &[], &BTreeSet::new());
         assert_eq!((got.moved.len(), got.dropped.len()), (1, 1), "{got:?}");
         assert_eq!(sp2.mep.equipment.iter().filter(|e| e.tag == "RTU-3").count(), 1);
+    }
+
+    #[test]
+    fn a_tag_the_floors_print_once_and_the_roof_plan_reads_is_the_roof_unit_though_its_reading_was_not_placed() {
+        // The roof plan reads EF-3 (its sheet did not line up, so its reading is not placed);
+        // the floor plan prints EF-3 once, at its duct: the fan goes on the roof over that spot.
+        // A bath fan every room's plan tags (EF-4 twice on the floors) is each room's own fan.
+        let mut sp = building();
+        sp.mep.equipment.push(unit("EF-3", "exhaust_fan", "Level 1", [100.0, 100.0], "M-1"));
+        sp.mep.equipment.push(unit("EF-4", "exhaust_fan", "Level 1", [300.0, 300.0], "M-1"));
+        sp.mep.equipment.push(unit("EF-4", "exhaust_fan", "Level 1", [600.0, 300.0], "M-1"));
+        let read: BTreeSet<String> = ["EF3", "EF4"].iter().map(|s| s.to_string()).collect();
+        let got = to_roof(&mut sp, &[], &read);
+        assert_eq!(got.moved, ["EF-3 (Level 1, M-1)"]);
+        let levels: Vec<(&str, &str)> = sp.mep.equipment.iter().map(|e| (e.tag.as_str(), e.level.as_str())).collect();
+        assert_eq!(levels, [("EF-3", "Roof"), ("EF-4", "Level 1"), ("EF-4", "Level 1")]);
+        // Its exhaust drop only: the supply and return ducts by its tag are no fan's.
+        assert_eq!(got.drops, 0, "no exhaust duct ends at its tag");
+        assert_eq!(roof_marks(&[unit("RTU-9", "rtu", "Roof", [0.0, 0.0], "M-2")]).into_iter().collect::<Vec<_>>(), ["RTU9"]);
     }
 
     #[test]
@@ -473,12 +531,12 @@ mod tests {
         sp.mep.equipment.push(unit("F-4", "fan", "Level 1", [100.0, 100.0], "M-1"));
         let mut row = Scheduled { tag: "F-4".into(), kind: "fan".into(), ..Scheduled::default() };
         row.properties.insert("MOUNTING".into(), "ROOF CURB".into());
-        assert_eq!(to_roof(&mut sp, &[row]).moved.len(), 1);
+        assert_eq!(to_roof(&mut sp, &[row], &BTreeSet::new()).moved.len(), 1);
         // No roof level: nothing to move it to; it stays, said so.
         let mut sp = building();
         sp.levels.truncate(1);
         sp.mep.equipment.push(unit("RTU-1", "rtu", "Level 1", [100.0, 100.0], "M-1"));
-        let got = to_roof(&mut sp, &[]);
+        let got = to_roof(&mut sp, &[], &BTreeSet::new());
         assert_eq!(got.kept.len(), 1);
         assert_eq!(sp.mep.equipment[0].level, "Level 1");
         // A stamp's or a sensor's equipment never moves (a control stays on its wall).

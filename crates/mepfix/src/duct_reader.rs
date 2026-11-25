@@ -1845,12 +1845,6 @@ fn detect_units_and_controls(d: &Drawing, all_layers: bool, pdf_filter: bool) ->
 
         let (tag_text, kind) = match tag {
             Some((j, (t, _, _, _))) => {
-                // The tag of a control (`RTU-1` by a sensor's `S`) labels that control, not the
-                // box by it (a duct drop, the sensor's own frame).
-                if all_layers && let Some(c) = control_of(&texts, j) {
-                    push_control(&mut controls, c);
-                    continue;
-                }
                 let up = t.to_ascii_uppercase();
                 // A `word:` entry is a whole word of the tag, any other a part of it.
                 let has = |w: &str| match w.strip_prefix("word:") {
@@ -1865,6 +1859,12 @@ fn detect_units_and_controls(d: &Drawing, all_layers: bool, pdf_filter: bool) ->
                 } else {
                     "unknown"
                 };
+                // The tag of a control (`RTU-1` by a sensor's `S`) labels that control, not the
+                // box by it (a duct drop, the sensor's own frame).
+                if all_layers && let Some(c) = control_of(&texts, j) {
+                    push_control(&mut controls, c);
+                    continue;
+                }
                 // Its letters with its number printed under them (`AHU` over `1`) are the
                 // whole tag, as the text-only reading below takes them: one tag, not two.
                 let t = match stacked_number(&texts, j) {
@@ -1962,12 +1962,18 @@ fn detect_units_and_controls(d: &Drawing, all_layers: bool, pdf_filter: bool) ->
 /// Most controls read off one sheet (hostile drawings).
 const MAX_CONTROLS: usize = 2_000;
 
-/// `c` into `controls`, once: the same control's mark read again by another box is the same one.
+/// `c` into `controls`, once: the same control's mark read again (by another box, by a second
+/// unit's tag printed at it) is the same control, serving each unit named (`FCU-1, FCU-2`).
 fn push_control(controls: &mut Vec<DetectedControl>, c: DetectedControl) {
-    if controls.len() >= MAX_CONTROLS || controls.iter().any(|o| o.serves.eq_ignore_ascii_case(&c.serves) && o.at.dist(c.at) < 1e-6) {
+    if let Some(o) = controls.iter_mut().find(|o| o.at.dist(c.at) < 1e-6 && o.mark.eq_ignore_ascii_case(&c.mark)) {
+        if !o.serves.split(", ").any(|s| s.eq_ignore_ascii_case(&c.serves)) && o.serves.len() < 200 {
+            o.serves = format!("{}, {}", o.serves, c.serves);
+        }
         return;
     }
-    controls.push(c);
+    if controls.len() < MAX_CONTROLS {
+        controls.push(c);
+    }
 }
 
 /// The control the text `i` (a unit's tag) labels ([`labels_a_control`]): its kind by its mark
@@ -1976,7 +1982,11 @@ fn push_control(controls: &mut Vec<DetectedControl>, c: DetectedControl) {
 fn control_of(texts: &[(String, Vec2, String, f64)], i: usize) -> Option<DetectedControl> {
     let (t, _, _, _) = texts.get(i)?;
     let (mark, mark_at) = control_mark(texts, i)?;
+    // The unit: the tag's first word that names one (never a control's own mark, `T`).
     let serves = t.split_whitespace().next()?.trim().to_string();
+    if !names_a_unit(&serves) && crate::wordrules::first_rule("equipment.tag_prefix_kind", |w| serves.to_ascii_uppercase().starts_with(w)).is_none() {
+        return None;
+    }
     let up = mark.to_ascii_uppercase();
     let kind = crate::wordrules::first_rule("equipment.control_kinds", |w| w.eq_ignore_ascii_case(&up)).map_or("control", |r| r.value);
     Some(DetectedControl { kind: kind.to_string(), mark, serves, at: mark_at })
@@ -3409,6 +3419,15 @@ mod tests {
         p.text(false, "TEXT", "KEF-3", [2008.0, 314.0], 4.6);
         boxed(&mut p, [2400.0, 300.0], [2460.0, 340.0]);
         p.text(false, "TEXT", "OAU-1", [2420.0, 318.0], 4.6);
+        // A thermostat symbol's own frame with its `T` (and the `T` again as its attribute): no
+        // unit's tag, so no control of a unit `T` (the electrical device is read elsewhere).
+        boxed(&mut p, [3000.0, 300.0], [3008.0, 308.0]);
+        p.text(false, "TEXT", "T", [3002.0, 302.0], 4.6);
+        p.text(false, "TEXT", "T", [3002.0, 302.0], 4.6);
+        // One thermostat two units' tags name: one control serving both.
+        p.text(false, "TEXT", "FCU-1", [3500.0, 300.0], 4.6);
+        p.text(false, "TEXT", "T", [3522.0, 301.0], 4.6);
+        p.text(false, "TEXT", "FCU-2", [3524.0, 293.0], 4.6);
         let (units, controls) = detect_units_and_controls(&p.d, true, false);
         let mut got: Vec<(String, String)> = units.iter().map(|e| (e.kind.clone(), e.tag.clone())).collect();
         got.sort();
@@ -3419,6 +3438,7 @@ mod tests {
         assert_eq!(
             c,
             [
+                ("thermostat".to_string(), "T".to_string(), "FCU-1, FCU-2".to_string(), [3522.0, 301.0]),
                 ("space_sensor".to_string(), "S".to_string(), "RTU-1".to_string(), [511.0, 522.0]),
                 ("space_sensor".to_string(), "S".to_string(), "RTU-2".to_string(), [1018.0, 462.0]),
             ]
