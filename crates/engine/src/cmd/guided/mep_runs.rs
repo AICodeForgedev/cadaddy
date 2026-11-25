@@ -25,7 +25,7 @@ pub(super) fn run_mep_read_stage(s: &mut Session, job: &mut GuidedJob) -> Result
     let upf = job_units_per_foot(s);
     // The line types the set's plumbing legend letters (Q6872: `—— D —— CONDENSATE LINE (D)`).
     let legend = plumbing_line_legend(s.doc()?, job);
-    let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend);
+    let read = super::printmep::read_sheets_with(s.doc()?, &refs, upf, None, &legend, None);
     // The plans' drainage read too small to be drainage, built as what it is (Q6872): the log
     // says so, each run keeping what was read beside it.
     for w in read.warnings.iter().filter(|w| read.mep.runs.iter().any(|r| r.corrections.iter().any(|c| c.key == "system" && w.contains(&c.design)))) {

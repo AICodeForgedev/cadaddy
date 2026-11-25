@@ -3015,12 +3015,17 @@ fn closest_on(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
     a + ab * ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
 }
 
+/// Whether one of `run`'s ends is at an air device at `at`: the duct ends at the device it feeds.
+fn ends_at(run: &DuctRun, at: Vec2) -> bool {
+    let half = run.width_in / 2.0;
+    [run.points.first(), run.points.last()].into_iter().flatten().any(|p| p.dist(at) <= RUNOUT_END_IN.max(half))
+}
+
 /// Whether `run` feeds an air device at `at`: one of its ends is at the device, or the device
 /// is on the duct itself (a grille in its side or bottom, or against its side).
 fn feeds(run: &DuctRun, at: Vec2) -> bool {
     let half = run.width_in / 2.0;
-    let end = [run.points.first(), run.points.last()].into_iter().flatten().any(|p| p.dist(at) <= RUNOUT_END_IN.max(half));
-    end || run.points.windows(2).any(|w| matches!(w, [a, b] if seg_dist(at, *a, *b) <= half + ON_DUCT_IN))
+    ends_at(run, at) || run.points.windows(2).any(|w| matches!(w, [a, b] if seg_dist(at, *a, *b) <= half + ON_DUCT_IN))
 }
 
 /// Lay the runout of each air device no duct read feeds (rule: a round runout, single or double
@@ -3380,13 +3385,6 @@ fn filter_runs_by_context(
                 }
             }
         }
-        // A duct is what it serves: a run as long as a duct's that feeds an air device (an end at
-        // it, or the device on it), read in building inches, is one, tagged or not (a print that
-        // marks its devices by the air they move, `SA-3`, `RA-5`, tags its trunks with nothing).
-        if !contextual[i] && scale >= 0.5 {
-            let len: f64 = run.points.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0.0 }).sum();
-            contextual[i] = len >= 36.0 * scale && terms.iter().any(|t| feeds(run, t.at));
-        }
     }
 
     // Phase 2: one level of propagation — untagged runs connecting to a tagged run.
@@ -3430,6 +3428,23 @@ fn filter_runs_by_context(
         Some((lines, lettering)) => keep_drawn_branches(runs, &mut contextual, terms, lines, lettering),
         None => vec![false; runs.len()],
     };
+
+    // Phase 2c: a duct is what it serves: a run as long as a duct's that ends at an air device,
+    // read in building inches, is one, tagged or not (a print that marks its devices by the air
+    // they move, `SA-3`, `RA-5`, tags its trunks with nothing). Only its end: the pairs a plan's
+    // other lines make (two neighbouring drops, a room's walls) pass devices beside them, and
+    // never end at one. After the drawn branches: a branch's last piece to its device is that
+    // branch's, its elbow's first piece off the duct with it, not a duct of its own.
+    if scale >= 0.5 {
+        for (i, run) in runs.iter().enumerate() {
+            if let Some(c) = contextual.get_mut(i)
+                && !*c
+            {
+                let len: f64 = run.points.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0.0 }).sum();
+                *c = len >= 36.0 * scale && terms.iter().any(|t| ends_at(run, t.at));
+            }
+        }
+    }
 
     // Phase 3: remove non-contextual runs and short untagged runs (noise from wall segments).
     // Real duct runs are at least a few feet long; short untagged pairs are likely wall fragments
@@ -4529,6 +4544,39 @@ mod tests {
         trunk(&mut d, "M-HVAC", -7.0, -100.0, 100.0, "14\"x12\"");
         let net = read_ducts_any_layer_at(&d, Some(12.0));
         assert!(net.runs.iter().all(|r| r.made == cadaddy_walk3d::Made::Drawn), "{:?}", net.runs);
+    }
+
+    /// Q6922: a pair of a plan's other lines (two neighbouring drops, a room's walls) passing an
+    /// air device is no duct, however long; an untagged duct that ends at its air device is one.
+    #[test]
+    fn a_pair_passing_an_air_device_is_no_duct_one_ending_at_it_is() {
+        let texts = [("S1", [30.0, 16.0]), ("10\"Ø", [30.0, 11.0]), ("S1", [278.0, -280.0]), ("10\"Ø", [278.0, -285.0])];
+        let mut d = grille_sheet("M-HVAC", &[[24.0, 0.0], [272.0, -295.0]], true, &texts);
+        // A labelled trunk far from both (the sheet draws ductwork; no runout reaches them).
+        trunk(&mut d, "M-HVAC", 1000.0, -100.0, 600.0, "14\"x12\"");
+        let line = |d: &mut Drawing, a: [f64; 2], b: [f64; 2]| {
+            let common = cadaddy_doc::Common { layer: "M-HVAC".into(), ..Default::default() };
+            d.add(
+                &cadaddy_doc::Space::Model,
+                common,
+                EntityKind::Line(cadaddy_doc::Line { a: cadaddy_geom::Vec3::new(a[0], a[1], 0.0), b: cadaddy_geom::Vec3::new(b[0], b[1], 0.0) }),
+            )
+            .expect("line");
+        };
+        // Two lines 48" apart, 20 ft long, the first diffuser between them.
+        line(&mut d, [0.0, -120.0], [0.0, 120.0]);
+        line(&mut d, [48.0, -120.0], [48.0, 120.0]);
+        // A 10" duct, 5 ft long, ending at the second.
+        line(&mut d, [200.0, -300.0], [260.0, -300.0]);
+        line(&mut d, [200.0, -290.0], [260.0, -290.0]);
+        let net = read_ducts_any_layer_at(&d, Some(12.0));
+        let drawn: Vec<&DuctRun> = net.runs.iter().filter(|r| r.made == cadaddy_walk3d::Made::Drawn).collect();
+        assert!(!drawn.iter().any(|r| (r.width_in - 48.0).abs() < 2.0), "the pair passing the diffuser: {:?}", net.runs);
+        assert!(
+            drawn.iter().any(|r| (r.width_in - 10.0).abs() < 1.0 && r.points.iter().all(|p| (p.y + 295.0).abs() < 1.0)),
+            "the duct ending at its diffuser: {:?}",
+            net.runs
+        );
     }
 
     #[test]
