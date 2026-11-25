@@ -2473,6 +2473,9 @@ const RUNOUT_REACH_IN: f64 = 120.0;
 /// The farthest a trunk read short of a device beside its line is carried on to the device's
 /// runout (building inches): the pairs of its last few feet broken by the fittings drawn on it.
 const CARRY_ON_IN: f64 = 72.0;
+/// An air device this near a duct's side (building inches) is on the duct, fed through its
+/// collar: no runout of its own.
+const ON_DUCT_IN: f64 = 6.0;
 /// A run's end this near an air device (building inches) ends at it: the device is fed.
 const RUNOUT_END_IN: f64 = 18.0;
 /// Two runs meet where one's end is within the other's half width and this (building inches): a
@@ -2506,11 +2509,11 @@ fn closest_on(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
 }
 
 /// Whether `run` feeds an air device at `at`: one of its ends is at the device, or the device
-/// is on the duct itself (a grille in its side or bottom).
+/// is on the duct itself (a grille in its side or bottom, or against its side).
 fn feeds(run: &DuctRun, at: Vec2) -> bool {
     let half = run.width_in / 2.0;
     let end = [run.points.first(), run.points.last()].into_iter().flatten().any(|p| p.dist(at) <= RUNOUT_END_IN.max(half));
-    end || run.points.windows(2).any(|w| matches!(w, [a, b] if seg_dist(at, *a, *b) <= half))
+    end || run.points.windows(2).any(|w| matches!(w, [a, b] if seg_dist(at, *a, *b) <= half + ON_DUCT_IN))
 }
 
 /// Lay the runout of each air device no duct read feeds (rule: a round runout, single or double
