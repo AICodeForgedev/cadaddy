@@ -705,9 +705,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             // How many rooms of a level carry each name: a name several carry is a unit type
             // (every DOUBLE Q of the floor), one a single room carries is that room's (LOBBY).
             let mut named: BTreeMap<(String, String), usize> = BTreeMap::new();
+            // And those of the rooms traced on the plan alone (Q6899: a name the room tags no
+            // outline was traced round give it too).
+            let mut named_traced: BTreeMap<(String, String), usize> = BTreeMap::new();
             for r in &read {
                 let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
                 let name = r.get("name").and_then(Value::as_str).unwrap_or("").trim().to_ascii_uppercase();
+                if !super::walls_rooms::untraced_tag(r) {
+                    *named_traced.entry((level.clone(), name.clone())).or_default() += 1;
+                }
                 *named.entry((level, name)).or_default() += 1;
             }
             let found: Vec<cadaddy_walk3d::SpecRoom> = read
@@ -719,9 +725,19 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
                     // label would claim the first room so named. The traced room takes its name
                     // from the labels in its outline.
                     let level = r.get("level").and_then(Value::as_str).unwrap_or("").to_string();
-                    let type_name = named.get(&(level, name.to_ascii_uppercase())).is_some_and(|n| *n > 1);
-                    let name = if number.is_some() && type_name { String::new() } else { name };
-                    (!name.is_empty() || number.is_some()).then(|| cadaddy_walk3d::SpecRoom { name, number, ..Default::default() })
+                    let key = (level, name.to_ascii_uppercase());
+                    let type_name = named.get(&key).is_some_and(|n| *n > 1);
+                    // A room tag no outline was traced round on the plan: traced on its storey's
+                    // floor from where the tag is (Q6899). Put there, its name claims no other
+                    // room of it: it keeps its name. So does a numbered room whose name only those
+                    // tags print again (its tag's place given too).
+                    let shared_with_untraced = number.is_some() && type_name && named_traced.get(&key).is_some_and(|n| *n <= 1);
+                    let at = r
+                        .get("at")
+                        .and_then(|a| Some([a.get(0)?.as_f64()?, a.get(1)?.as_f64()?]))
+                        .filter(|a| a.iter().all(|v| v.is_finite()) && (super::walls_rooms::untraced_tag(r) || shared_with_untraced));
+                    let name = if number.is_some() && type_name && at.is_none() { String::new() } else { name };
+                    (!name.is_empty() || number.is_some()).then(|| cadaddy_walk3d::SpecRoom { name, number, at, ..Default::default() })
                 })
                 .collect();
             if !found.is_empty()
@@ -3667,6 +3683,15 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
             not_built.len()
         ));
     }
+    // Per level: the room tags the rooms stage read against the rooms built with their numbers
+    // (Q6899).
+    let tags = tags_read_vs_built(s, job);
+    if !tags.is_empty() {
+        let each: Vec<String> = tags.iter().map(|(l, (read, built))| format!("{l}: {read} read, {built} built")).collect();
+        progress_line(&format!("  room tags read vs rooms built, by level: {}", each.join("; ")));
+        result["room_tags_by_level"] =
+            json!(tags.iter().map(|(l, (read, built))| (l.clone(), json!({"read": read, "built": built}))).collect::<serde_json::Map<_, _>>());
+    }
     // Every room element, however the build made or renamed it, with its scheduled finishes.
     let stamped = stamp_room_finishes(s)?;
     if stamped > 0 {
@@ -3683,7 +3708,7 @@ pub(super) fn run_bim_build(s: &mut Session, job: &mut GuidedJob) -> Result<Valu
         job.add_finding(
             StageName::BimBuild,
             "Rooms read but not built",
-            &format!("{} rooms the rooms stage kept with an outline are not in the model: {why:?}", not_built.len()),
+            &format!("{} rooms the rooms stage kept (with an outline, or a room tag) are not in the model: {why:?}", not_built.len()),
             2,
             vec!["See bim_build rooms_not_built for each room and why".into()],
             None,

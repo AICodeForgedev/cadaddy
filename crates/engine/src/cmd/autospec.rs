@@ -472,8 +472,22 @@ fn draft_levels(s: &Session, by_content: bool, given: Vec<(Level, Option<String>
     // A room's name reads as one by the rule data: a room word, or a name printed with its room
     // number: a callout's or a note's words with neither name no room (Q6324). (Given levels
     // with regions: their plans' objects only, above.)
+    // (In the plans' room tag style, Q6899: their keynotes' and detail pieces' numbers number no
+    // room.)
+    let style = {
+        let numbers: Vec<(&str, Vec2, f64)> = all_texts
+            .iter()
+            .filter(|(_, t, _, _)| room_number(t) && !super::perceive::geometry::equipment_mark_number(t))
+            .map(|(_, t, at, h)| (t.as_str(), *at, *h))
+            .collect();
+        super::perceive::geometry::tag_number_shapes(all_texts.iter().map(|(_, t, at, h)| (t.as_str(), *at, *h)), &numbers)
+    };
+    let in_style = |t: &str| style.as_ref().is_none_or(|st| st.contains(&super::perceive::geometry::number_shape(t)));
     let room_numbers = super::perceive::geometry::NumbersByY::of(
-        all_texts.iter().filter(|(_, t, _, _)| room_number(t) && !super::perceive::geometry::equipment_mark_number(t)).map(|(_, _, at, h)| (*at, *h)),
+        all_texts
+            .iter()
+            .filter(|(_, t, _, _)| room_number(t) && in_style(t) && !super::perceive::geometry::equipment_mark_number(t))
+            .map(|(_, _, at, h)| (*at, *h)),
     );
     let candidates: Vec<(cadaddy_doc::Handle, String, Vec2, f64)> = all_texts
         .iter()
@@ -496,7 +510,7 @@ fn draft_levels(s: &Session, by_content: bool, given: Vec<(Level, Option<String>
     let trace_on = bounds_plan.as_ref().unwrap_or(&plan);
     let ext = d.extents(&cadaddy_doc::Space::Model);
     let sheet = (ext.width() * ext.height()).max(1e-9);
-    let numbers: Vec<&(cadaddy_doc::Handle, String, Vec2, f64)> = all_texts.iter().filter(|(_, t, _, _)| room_number(t)).collect();
+    let numbers: Vec<&(cadaddy_doc::Handle, String, Vec2, f64)> = all_texts.iter().filter(|(_, t, _, _)| room_number(t) && in_style(t)).collect();
     let notes: Vec<(f64, Vec2)> = all_texts.iter().filter_map(|(_, t, at, _)| ceiling_note(t).map(|c| (c, *at))).collect();
     let mut outlines: Vec<Vec<Vec2>> = Vec::new();
     let mut named: Vec<(usize, cadaddy_doc::Handle, String, Vec2, f64)> = Vec::new();
@@ -524,11 +538,21 @@ fn draft_levels(s: &Session, by_content: bool, given: Vec<(Level, Option<String>
     for (i, h, name) in super::bspec::room_tags(&outlines, &named) {
         let (Some(poly), Some(at)) = (outlines.get(i), named.iter().find(|n| n.1 == h).map(|n| n.3)) else { continue };
         let poly = poly.clone();
-        let number = numbers
-            .iter()
-            .filter(|(_, _, q, _)| cadaddy_geom::point_in_polygon(&poly, *q))
-            .min_by(|a, b| a.2.dist(at).total_cmp(&b.2.dist(at)))
+        // The number printed with its name as the plans' tag style prints it (Q6899), else the
+        // nearest inside its outline.
+        let height = named.iter().find(|n| n.1 == h).map_or(f64::NAN, |n| n.4);
+        let own = style
+            .as_ref()
+            .and_then(|_| super::perceive::geometry::tag_number_of(&name, at, height, numbers.iter().map(|(_, t, q, nh)| (t.as_str(), *q, *nh))))
+            .and_then(|i| numbers.get(i))
             .map(|(_, t, _, _)| t.clone());
+        let number = own.or_else(|| {
+            numbers
+                .iter()
+                .filter(|(_, _, q, _)| cadaddy_geom::point_in_polygon(&poly, *q))
+                .min_by(|a, b| a.2.dist(at).total_cmp(&b.2.dist(at)))
+                .map(|(_, t, _, _)| t.clone())
+        });
         let ceiling = median(notes.iter().filter(|(_, q)| cadaddy_geom::point_in_polygon(&poly, *q)).map(|(c, _)| *c).collect());
         let title = name.split_whitespace().map(|w| {
             let mut c = w.chars();

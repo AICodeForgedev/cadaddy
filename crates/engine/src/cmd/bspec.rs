@@ -426,22 +426,6 @@ struct TagStyle {
     number_shapes: std::collections::HashSet<String>,
 }
 
-/// A room number's shape: each digit `9`, each letter `A`.
-fn number_shape(t: &str) -> String {
-    t.trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_digit() {
-                '9'
-            } else if c.is_alphabetic() {
-                'A'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
 /// [`TagStyle`] of the labels naming the spec's rooms; None without three of them.
 fn tag_height(sp: &BuildingSpec, texts: &[(Handle, String, Vec2, f64)]) -> Option<TagStyle> {
     let mut hs: Vec<f64> = texts
@@ -453,7 +437,8 @@ fn tag_height(sp: &BuildingSpec, texts: &[(Handle, String, Vec2, f64)]) -> Optio
         return None;
     }
     hs.sort_by(f64::total_cmp);
-    let number_shapes = sp.rooms.iter().filter_map(|r| r.number.as_deref()).filter(|n| !n.trim().is_empty()).map(number_shape).collect();
+    let number_shapes =
+        sp.rooms.iter().filter_map(|r| r.number.as_deref()).filter(|n| !n.trim().is_empty()).map(super::perceive::geometry::number_shape).collect();
     hs.get(hs.len() / 2).map(|&height| TagStyle { height, number_shapes })
 }
 
@@ -464,7 +449,7 @@ fn plan_room_tag(text: &str, height: f64, style: Option<&TagStyle>) -> bool {
     let Some(st) = style else { return false };
     let sized = height.is_finite() && height >= TAG_HEIGHT_BAND.0 * st.height && height <= TAG_HEIGHT_BAND.1 * st.height;
     let geo = |t: &str| super::perceive::geometry::room_name_score(t);
-    let number = super::perceive::geometry::room_number(text) && st.number_shapes.contains(&number_shape(text));
+    let number = super::perceive::geometry::room_number(text) && st.number_shapes.contains(&super::perceive::geometry::number_shape(text));
     sized && room_tag_text(text) && (number || (geo(text) >= 3 && super::autospec::room_like_name(text)))
 }
 
@@ -1177,10 +1162,28 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
             .map(|x| x.1.as_str()),
     );
     let spec_number = |t: &str| sp.rooms.iter().any(|r| numbers_room(r, t));
+    // The plans' room tag style (Q6899): the number shapes their room tags print (`101`, `M101`).
+    // Their other numbers (keynotes, detail and dimension pieces) number no room, and a name
+    // with no room word is a room's only printed with a number in that style. (A spec room's own
+    // number put at its tag, `Handle(0)`, is one.)
+    let style = {
+        let on_plans = |at: &Vec2| regions.is_empty() || level_at(&sp.levels, at.x, at.y).is_some();
+        let names = texts.iter().filter(|(h, _, at, _)| *h != Handle(0) && on_plans(at)).map(|(_, t, at, ht)| (t.as_str(), *at, *ht));
+        let numbers: Vec<(&str, Vec2, f64)> = texts
+            .iter()
+            .filter(|(h, t, at, _)| *h != Handle(0) && super::perceive::geometry::room_number(t) && !callouts.is_callout(t) && on_plans(at))
+            .map(|(_, t, at, ht)| (t.as_str(), *at, *ht))
+            .collect();
+        super::perceive::geometry::tag_number_shapes(names, &numbers)
+    };
+    let in_style = |h: Handle, t: &str| h == Handle(0) || style.as_ref().is_none_or(|st| st.contains(&super::perceive::geometry::number_shape(t)));
+    let styled_numbers = super::perceive::geometry::NumbersByY::of(
+        texts.iter().filter(|(h, t, _, _)| super::perceive::geometry::room_number(t) && in_style(*h, t)).map(|(_, _, at, ht)| (*at, *ht)),
+    );
     // The plans' room numbers, for a room left without one after the trace.
     let number_tags: Vec<(String, Vec2)> = texts
         .iter()
-        .filter(|(_, t, _, _)| super::perceive::geometry::room_number(t) && !callouts.is_callout(t))
+        .filter(|(h, t, _, _)| super::perceive::geometry::room_number(t) && (*h == Handle(0) || !callouts.is_callout(t)) && in_style(*h, t))
         .filter(|(_, t, _, h)| tagged || spec_number(t) || plan_room_tag(t, *h, tag_h.as_ref()))
         .map(|(_, t, at, _)| (t.trim().to_string(), *at))
         .take(MAX_ROOMS * 10)
@@ -1189,12 +1192,14 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
     // a room the spec knows by number alone.
     let name_labels: Vec<(String, Vec2)> = texts
         .iter()
-        .filter(|(_, t, _, h)| {
+        .filter(|(_, t, at, h)| {
             !super::perceive::geometry::room_number(t)
                 && room_tag_text(t)
                 && super::perceive::geometry::room_name_score(t) > 0
                 && super::autospec::room_like_name(t)
                 && tag_h.as_ref().is_none_or(|st| h.is_finite() && *h >= TAG_HEIGHT_BAND.0 * st.height && *h <= TAG_HEIGHT_BAND.1 * st.height)
+                // (No room word: a room's name only printed with its number in the tag style.)
+                && (super::perceive::geometry::room_name_score(t) >= 3 || style.is_none() || styled_numbers.printed_with(*at, *h, t.chars().count()))
         })
         .map(|(_, t, at, _)| (t.trim().to_string(), *at))
         .take(MAX_ROOMS * 10)
@@ -1245,7 +1250,9 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
             break;
         }
         let plan_tag = plan_room_tag(&text, text_h, tag_h.as_ref());
-        if super::perceive::geometry::room_number(&text) && callouts.is_callout(&text) {
+        // (A spec room's own number put at its tag is its number whatever else it reads as: rooms
+        // numbered like the set's sheets, `M101`.)
+        if super::perceive::geometry::room_number(&text) && ((h != Handle(0) && callouts.is_callout(&text)) || !in_style(h, &text)) {
             continue;
         }
         if super::perceive::geometry::room_number(&text) {
@@ -1337,8 +1344,15 @@ fn trace_rooms(s: &Session, sp: &BuildingSpec, notes: &mut Vec<String>) -> Resul
         // or number only (not a grid bubble's letter, a note's word): a note, a sentence, a stamp
         // or a title block's line is never a room.
         let score = super::perceive::geometry::room_name_score(&text);
-        let listed_or_tag =
-            if tagged { room_tag_text(&text) && (is_number || (score > 0 && super::autospec::room_like_name(&text))) } else { plan_tag };
+        let listed_or_tag = if tagged {
+            room_tag_text(&text)
+                && (is_number
+                    || (score > 0
+                        && super::autospec::room_like_name(&text)
+                        && (score >= 3 || style.is_none() || styled_numbers.printed_with(at, text_h, text.chars().count()))))
+        } else {
+            plan_tag
+        };
         if room.is_none() && !listed_or_tag {
             continue;
         }
