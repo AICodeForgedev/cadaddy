@@ -2673,6 +2673,9 @@ fn filter_runs_by_context(
     *runs = keep;
 }
 
+/// The narrowest branch read with no size label (inches): narrower pairs of lines are a symbol's
+/// frame or a leader's, and a duct that small carries its label.
+const MIN_BRANCH_IN: f64 = 6.0;
 /// Most untagged runs [`keep_drawn_branches`] weighs (hostile drawings).
 const MAX_BRANCH_LOOK: usize = 2_000;
 /// How far (inches) past the duct it joins a branch's drawn lines may stop: the shoe, elbow or
@@ -2836,7 +2839,7 @@ fn device_on<'a>(r: &DuctRun, terms: &'a [DetectedTerminal], at_end: bool) -> Op
 /// and the elbow), its size its air device's where the measured width agrees with the device's
 /// neck (a device at the end of a piece of it: a device beside it is a sidewall register on it,
 /// smaller than the duct), else the measured width at the nominal size, with that basis. A piece
-/// lying along a kept duct is that duct again, one shorter than a foot (or its own width) is a
+/// lying along a kept duct is that duct again, one narrower than [`MIN_BRANCH_IN`] or shorter than a foot (or its own width) is a
 /// fitting's lines, one with another line of its pen (`lines`) close outside its side is one of
 /// a stack of parallel lines (a hood, a counter, a unit), one with lettering inside it is a tag's
 /// box, and pieces joined round in a loop are a symbol's frame: never a branch (a branch is a tree
@@ -2866,7 +2869,7 @@ fn keep_drawn_branches(runs: &mut [DuctRun], contextual: &mut [bool], terms: &[D
                 !contextual.get(i).copied().unwrap_or(true)
                     && !r.has_tag
                     && r.width_in.is_finite()
-                    && r.width_in >= 2.0 * MIN_HALF_IN
+                    && r.width_in >= MIN_BRANCH_IN
                     && len(r) >= r.width_in.max(12.0)
                     && !along_kept(r)
                     && !crowded(r, lines)
