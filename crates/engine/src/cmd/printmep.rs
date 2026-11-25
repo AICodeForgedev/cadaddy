@@ -386,6 +386,14 @@ pub(crate) fn placement(sh: &SheetRef, k: f64) -> Placement {
     Placement { from, to: from, k }
 }
 
+/// A run's length, feet: along its path, or up a riser from its bottom to its top.
+fn run_ft(r: &MepRun, upf: f64) -> f64 {
+    match (r.top_ft, r.bottoms_ft.first()) {
+        (Some(top), Some(bottom)) if top.is_finite() && bottom.is_finite() => (top - bottom).max(0.0),
+        _ => path_ft(&r.points, upf),
+    }
+}
+
 fn path_ft(points: &[[f64; 2]], upf: f64) -> f64 {
     let mut total = 0.0;
     for w in points.windows(2) {
@@ -540,7 +548,14 @@ pub(crate) fn runs_off_diagrams(runs: Vec<MepRun>, diagrams: &[[f64; 4]], upf: f
 }
 
 /// Read one sheet's trade into spec parts in `d`'s units (`upf` per foot).
+#[cfg(test)]
 fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, SheetRead) {
+    read_sheet_at(d, sh, trade, upf, None)
+}
+
+/// [`read_sheet`], `roof_ft` the roof's height over the sheet's floor where its storey is right
+/// under the roof (its ducts' turn-up symbols then rise to the roof: [`super::ductrisers`]).
+fn read_sheet_at(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64, roof_ft: Option<f64>) -> (Mep, SheetRead) {
     let level = level_name(&sh.level);
     let mut read = SheetRead {
         sheet: sh.number.clone(),
@@ -622,6 +637,25 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
             // The terminations its notes name at its ducts' open ends (Q6918): a keynote or a
             // plan note naming a wall cap, dryer hood or intake hood there (TYP: its like ends).
             m.equipment.extend(duct_end_notes(&sub, &m, &level, &sh.number, sheet_upf));
+            // The risers its ducts go up through the roof in (Q6875): where its notes say so, and
+            // on the storey under the roof where its turn-up symbols are.
+            let whole = sh.view.map(|_| sheet_drawing(d, &SheetRef { view: None, ..sh.clone() }));
+            let place = super::ductrisers::Place {
+                level: level.clone(),
+                sheet: sh.number.clone(),
+                roof_ft,
+                storey_ft: spec.levels.first().map_or(10.0, |l| l.height_ft),
+                duct_bottom_ft: spec.mep.band_bottom_ft("duct").unwrap_or(10.0),
+                whole: whole.as_ref(),
+            };
+            let devices: Vec<[f64; 2]> = m.terminals.iter().map(|t| t.at).collect();
+            let (risers, named) = super::ductrisers::risers(&sub, &mut m.runs, &m.systems, &m.equipment, &devices, sheet_upf, &place);
+            for name in named {
+                if !m.systems.iter().any(|x| x.name == name) {
+                    m.systems.push(super::readers::duct_system(&name, [6.0, 0.0]));
+                }
+            }
+            m.runs.extend(risers);
             m
         }
         _ => {
@@ -730,13 +764,13 @@ fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, She
         super::runtidy::drop_repeats(&mut mep.runs, upf, &|_| true);
     }
     read.runs = mep.runs.len();
-    read.length_ft = mep.runs.iter().map(|r| path_ft(&r.points, upf)).sum();
+    read.length_ft = mep.runs.iter().map(|r| run_ft(r, upf)).sum();
     read.terminals = mep.terminals.len();
     read.equipment = mep.equipment.len();
     let piped = |sys: &str| trade != MepKind::Duct || mep.systems.iter().any(|x| x.name == sys && x.kind == MepKind::Pipe);
     {
         for r in mep.runs.iter().filter(|r| piped(&r.system)) {
-            let ft = path_ft(&r.points, upf);
+            let ft = run_ft(r, upf);
             *read.by_system.entry(r.system.clone()).or_default().entry(size_label(r.size_in[0])).or_insert(0.0) += ft;
             if r.size_source.starts_with("followed from") {
                 read.followed_runs += 1;
@@ -790,12 +824,19 @@ pub(crate) fn duct_end_notes(sub: &Drawing, mep: &Mep, level: &str, sheet: &str,
 /// Read every mechanical plan's ducts and plumbing plan's pipes among `sheets` of `d` (`upf`
 /// drawing units per foot); `only`: one trade.
 pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Option<MepKind>) -> SetRead {
+    read_sheets_in(d, sheets, upf, only, None)
+}
+
+/// [`read_sheets`] for the building `spec` describes (its levels' heights: a duct's riser goes up
+/// to its roof).
+pub(crate) fn read_sheets_in(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Option<MepKind>, spec: Option<&BuildingSpec>) -> SetRead {
     let upf = if upf.is_finite() && upf > 0.0 { upf } else { 12.0 };
     let mut out = SetRead::default();
     let mine: Vec<&SheetRef> = sheets.iter().filter(|s| s.trade().is_some_and(|t| only.is_none_or(|o| o == t))).take(MAX_SHEETS).collect();
     for sh in mine {
         let Some(trade) = sh.trade() else { continue };
-        let (mep, read) = read_sheet(d, sh, trade, upf);
+        let roof_ft = spec.and_then(|sp| roof_over(sp, &level_name(&sh.level)));
+        let (mep, read) = read_sheet_at(d, sh, trade, upf, roof_ft);
         out.warnings.extend(read.warnings.iter().cloned());
         // Typical-floor replication: if the sheet covers several levels, clone the MEP
         // for each additional level (the first is the primary, already read).
@@ -833,6 +874,24 @@ pub(crate) fn read_sheets(d: &Drawing, sheets: &[SheetRef], upf: f64, only: Opti
         add(&mut out.mep, mep, room);
     }
     out
+}
+
+/// The roof's height over `level`'s floor (feet) where the storey is right under the roof: the
+/// next level up is the roof, or none is above it (up its own height); none for a storey under
+/// another storey, or a level the spec does not have.
+fn roof_over(sp: &BuildingSpec, level: &str) -> Option<f64> {
+    let me = sp.level(level)?;
+    let above = sp
+        .levels
+        .iter()
+        .take(1_000)
+        .filter(|l| l.elevation_ft.is_finite() && l.elevation_ft > me.elevation_ft + 0.5)
+        .min_by(|a, b| a.elevation_ft.total_cmp(&b.elevation_ft));
+    match above {
+        Some(l) if super::schedequip::is_roof(&l.name) => Some(l.elevation_ft - me.elevation_ft),
+        Some(_) => None,
+        None => (me.height_ft.is_finite() && me.height_ft > 0.0).then_some(me.height_ft),
+    }
 }
 
 /// The air devices each mechanical plan of `sheets` draws tagged with a mark of the set's air
