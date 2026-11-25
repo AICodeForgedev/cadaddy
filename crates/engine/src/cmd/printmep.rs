@@ -223,6 +223,9 @@ pub(crate) struct SheetRead {
     pub followed_ft: f64,
     /// Pipe sheets: the plan's marks its pipe reading left out (Q6890).
     pub marks: super::mep::Marks,
+    /// Duct sheets: the air device tags naming no drawn device or duct end, none built for
+    /// them (Q6871), as `WG7 (10x10, 200 CFM)`.
+    pub unbuilt_air_tags: Vec<String>,
 }
 
 impl SheetRead {
@@ -232,6 +235,9 @@ impl SheetRead {
             "length_ft": r1(self.length_ft), "terminals": self.terminals,
             "equipment": self.equipment, "warnings": self.warnings,
         });
+        if !self.unbuilt_air_tags.is_empty() {
+            out["unbuilt_air_device_tags"] = json!(self.unbuilt_air_tags);
+        }
         if self.trade == "pipe" {
             out["by_system"] = json!(
                 self.by_system
@@ -539,6 +545,21 @@ pub(crate) fn runs_off_diagrams(runs: Vec<MepRun>, diagrams: &[[f64; 4]], upf: f
     (kept, left)
 }
 
+/// The most unbuilt air device tags listed for one sheet.
+const MAX_UNBUILT_LISTED: usize = 50;
+
+/// An air device tag no device was built for, as listed: `WG7 (10x10, 200 CFM)`.
+fn unbuilt_air_tag(t: &cadaddy_mepfix::duct_reader::UnbuiltAirTag) -> String {
+    let mut what: Vec<String> = Vec::new();
+    if let Some([w, h]) = t.size_in.filter(|s| s.iter().all(|v| v.is_finite())) {
+        what.push(if h > 0.0 { format!("{w}x{h}") } else { format!("{w} round") });
+    }
+    if let Some(c) = t.cfm.filter(|c| c.is_finite()) {
+        what.push(format!("{c} CFM"));
+    }
+    if what.is_empty() { t.mark.clone() } else { format!("{} ({})", t.mark, what.join(", ")) }
+}
+
 /// Read one sheet's trade into spec parts in `d`'s units (`upf` per foot).
 #[cfg(test)]
 fn read_sheet(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64) -> (Mep, SheetRead) {
@@ -603,6 +624,9 @@ fn read_sheet_with(d: &Drawing, sh: &SheetRef, trade: MepKind, upf: f64, legend:
             // scale (its printed plan scale when left at paper size), so a pair's gap is a duct
             // width its size tag can confirm.
             let net = if plain.runs.is_empty() { cadaddy_mepfix::duct_reader::read_ducts_any_layer_at(&sub, Some(sheet_upf)) } else { plain };
+            // The air device tags that name no drawn device or duct end (Q6871): none is built
+            // for them, so each is reported.
+            read.unbuilt_air_tags = net.unbuilt_tags.iter().take(MAX_UNBUILT_LISTED).map(unbuilt_air_tag).collect();
             let mut m = super::readers::duct_mep(&net, &level, &sh.number, &spec);
             // A fuel-burning appliance's vent and combustion-air intake the mechanical plan
             // draws (Q6813): read by the pipe reader, kept as the appliance venting systems (its
@@ -841,8 +865,9 @@ pub(crate) fn read_sheets_with(d: &Drawing, sheets: &[SheetRef], upf: f64, only:
                 by_system: read.by_system.clone(),
                 followed_runs: read.followed_runs,
                 followed_ft: read.followed_ft,
-                // (Its marks are counted once, with the level it was read for.)
+                // (Its marks are counted once, with the level it was read for, as its tags.)
                 marks: super::mep::Marks::default(),
+                unbuilt_air_tags: Vec::new(),
             });
             let room = MAX_SET_RUNS.saturating_sub(out.mep.runs.len());
             if room == 0 {
@@ -906,6 +931,7 @@ pub(crate) fn marked_air_devices(d: &Drawing, sheets: &[SheetRef], upf: f64, mar
                     corrections: Vec::new(),
                     tag: t.mark.clone(),
                     cfm: t.cfm.filter(|c| c.is_finite() && *c > 0.0),
+                    concealed: t.concealed,
                 });
             }
         }

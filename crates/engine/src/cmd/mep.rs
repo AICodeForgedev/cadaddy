@@ -39,6 +39,9 @@ pub(crate) const MAX_RUNS: usize = 20_000;
 pub(crate) const TERMINAL_MARK: &str = "TYPE MARK";
 /// The build property a terminal's plan-tag airflow goes in (`prop:CFM=260`).
 pub(crate) const TERMINAL_CFM: &str = "CFM";
+/// The build property saying an air device's outline is drawn dashed (Q6871): above the ceiling
+/// or concealed (`prop:CONCEALED=drawn dashed: above the ceiling or concealed`).
+pub(crate) const TERMINAL_CONCEALED: &str = "CONCEALED";
 const MAX_SEGS: usize = 200_000;
 /// The next floor's slab depth under its level, feet (as WALLGEN builds it).
 pub(crate) const SLAB_FT: f64 = 0.5;
@@ -4672,6 +4675,9 @@ pub(crate) fn build_with(d: &mut Drawing, sp: &BuildingSpec, atoms: bool) -> Val
             }
             if let Some(c) = term.cfm.filter(|c| c.is_finite() && *c > 0.0) {
                 x.push(t(1000, format!("prop:{TERMINAL_CFM}={c}")));
+            }
+            if term.concealed {
+                x.push(t(1000, format!("prop:{TERMINAL_CONCEALED}=drawn dashed: above the ceiling or concealed")));
             }
             // On its wall, soffit or duct (Q6849): its mounting, the face it throws from, its host
             // and the rule that set it there.
